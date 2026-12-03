@@ -2,7 +2,7 @@
 
 **MigrateRun.tla models the instances of an application that start together and each call `pgmigrate.Run` on one database, under READ COMMITTED, so that none fails on another's work ([ADR 0098](../../docs/adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: f7bbe63 (2026-12-03)
+Last verified against the code: 9074bcd (2026-12-03)
 
 Sources: `modules/pgmigrate/pgmigrate.go` (Run, step, applied)
 

@@ -4,7 +4,7 @@ go 1.27
 
 require (
 	github.com/jackc/pgx/v5 v5.10.0
-	github.com/nevindra/bites v0.0.0-20261125073123-c3bdda106442
+	github.com/nevindra/bites v0.0.0-20261203034617-9074bcddeec2
 	github.com/nevindra/bites/modules/pgnotify v0.0.0-20261203031531-96fcb3859c44
 )
 

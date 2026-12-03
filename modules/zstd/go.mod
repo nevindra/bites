@@ -4,7 +4,7 @@ go 1.27
 
 require (
 	github.com/klauspost/compress v1.20.3
-	github.com/nevindra/bites v0.0.0-20261125073123-c3bdda106442
+	github.com/nevindra/bites v0.0.0-20261203034617-9074bcddeec2
 )
 
 // While the modules live beside the core, they build against the core beside them. A release tags

@@ -3,7 +3,7 @@ module github.com/nevindra/bites/modules/redissession
 go 1.27
 
 require (
-	github.com/nevindra/bites v0.0.0-20261125073123-c3bdda106442
+	github.com/nevindra/bites v0.0.0-20261203034617-9074bcddeec2
 	github.com/redis/go-redis/v9 v9.23.0
 )
 
