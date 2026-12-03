@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -401,6 +402,69 @@ func TestAJobEnqueuedInATransactionRunsOnlyIfTheTransactionCommits(t *testing.T)
 	}
 	if counts := must(c.Counts(ctx)); len(counts) != 1 || counts[0] != (pgjobs.Count{Queue: "default", State: pgjobs.StateCompleted, Jobs: 1}) {
 		t.Fatalf("Counts = %+v: the rolled-back job was stored", counts)
+	}
+}
+
+// ADR 0112: what an event bus is for (several reactions to one change, all or none) is a function
+// that enqueues one job of each kind in the change's transaction.
+func TestSeveralKindsEnqueuedInOneTransactionAreAllStoredOrNoneIsAndRunOnlyAfterTheCommit(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	c := w.client(pgjobs.Options{})
+	var ran []string
+	record := func(name string) func(context.Context, pgjobs.Job[mail]) error {
+		return func(_ context.Context, job pgjobs.Job[mail]) error {
+			ran = append(ran, name+":"+job.Args.To)
+			return nil
+		}
+	}
+	welcome := pgjobs.Register(c, "welcome", record("welcome"))
+	audit := pgjobs.Register(c, "audit", record("audit"))
+	index := pgjobs.Register(c, "index", record("index"))
+	reactions := func(q pgjobs.Querier, to string) error {
+		for _, k := range []*pgjobs.Kind[mail]{welcome, audit, index} {
+			if _, err := k.Enqueue(ctx, q, mail{To: to}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	// The third enqueue is refused, so the caller returns the error and the transaction is rolled
+	// back: the two jobs enqueued before it are gone with it.
+	failed, err := w.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enqueue(t, welcome, failed, mail{To: "failed@example.com"})
+	enqueue(t, audit, failed, mail{To: "failed@example.com"})
+	if _, err := index.Enqueue(ctx, failed, mail{To: strings.Repeat("x", pgjobs.MaxArgs)}); err == nil {
+		t.Fatal("an enqueue over MaxArgs was accepted")
+	}
+	failed.Rollback(ctx)
+
+	tx, err := w.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reactions(tx, "ada@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if n := work(t, c); n != 0 || len(ran) != 0 {
+		t.Fatalf("Work ran %d jobs (%v) before the transaction committed", n, ran)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := work(t, c); n != 3 {
+		t.Fatalf("Work ran %d jobs after the commit, want the three reactions and nothing of the failed transaction", n)
+	}
+	slices.Sort(ran)
+	if want := []string{"audit:ada@example.com", "index:ada@example.com", "welcome:ada@example.com"}; !slices.Equal(ran, want) {
+		t.Fatalf("the handlers ran %v, want %v", ran, want)
+	}
+	if counts := must(c.Counts(ctx)); len(counts) != 1 || counts[0].Jobs != 3 {
+		t.Fatalf("Counts = %+v: a job of the rolled-back transaction was stored", counts)
 	}
 }
 

@@ -18,6 +18,7 @@ var (
 	timeType = reflect.TypeFor[time.Time]()
 	uuidType = reflect.TypeFor[uuid.UUID]()
 	dateType = reflect.TypeFor[wire.Date]()
+	ulidType = reflect.TypeFor[wire.ULID]()
 
 	jsonUnmarshalerType = reflect.TypeFor[json.Unmarshaler]()
 	fromUnmarshalerType = reflect.TypeFor[jsonv2.UnmarshalerFrom]()

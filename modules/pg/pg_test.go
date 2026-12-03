@@ -53,6 +53,10 @@ CREATE TABLE accounts (
 	id      bigint PRIMARY KEY,
 	balance bigint NOT NULL
 );
+CREATE TABLE notes (
+	id   uuid PRIMARY KEY,
+	body text NOT NULL
+);
 `
 
 func TestMain(m *testing.M) {

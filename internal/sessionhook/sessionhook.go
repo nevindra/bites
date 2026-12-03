@@ -1,0 +1,12 @@
+// Package sessionhook is the one door bitetest.ActingAs uses to make the cookie of a session
+// without a request (ADR 0027). bites sets Issue when it is imported. It is internal so that no
+// application can reach it: bitetest is the only caller, and it needs the Sessions the app
+// itself loads, whose keys are what seal the cookie.
+package sessionhook
+
+// Issue makes the session cookie that sessions (a *bites.Sessions[T]) would give a browser
+// after a sign-in that saved value (a T), by the same Save the application's handlers call, on
+// the clock of app (a *bites.App). It returns a bites.Cookie, as any, because this package cannot
+// import bites. It is an error when value is not a T, or when Save fails (a cookie over 4096
+// bytes, the Store's error).
+var Issue func(app, sessions, value any) (cookie any, err error)

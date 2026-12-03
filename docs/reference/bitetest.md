@@ -125,6 +125,8 @@ type Request struct {
 	JSON   any
 	// Remote is the client address the server sees; "203.0.113.9:4000" if empty.
 	Remote string
+	// Follow makes Client.Do follow redirects, up to ten.
+	Follow bool
 }
 ```
 
@@ -135,6 +137,7 @@ Request is one request to send.
 - `Body` is the request body as bytes: JSON that is deliberately broken, a literal `null`, a form, anything that is not JSON. `Content-Length` is set from the body unless `Header` gives `Content-Length` or `Transfer-Encoding`.
 - `JSON` is the request body as a Go value, usually the value of the route's Body section, written as a client of the app writes it: with the app's own codec and naming policy, as [`WS.SendJSON`](#bitetestwssendjson) writes a message, so a struct with no `json` tags arrives under the route's wire names, an absent `Opt` is left out and a `Null` is written as the app writes it; a map is written with its keys as they are, and a tagged union by its variant. `Content-Type` is `application/json` unless `Header` gives one. A nil `JSON` sends no body. A Request with both `Body` and `JSON` fails the test (`bitetest: the Request to POST /orders has both Body and JSON: give JSON for a Go value written as the app writes JSON, or Body for the bytes themselves, not both`), and so does a value the app's codec cannot write, a type with a channel or func field, with the reason and `send hand-written JSON in Body instead`, and a Body type of bites that is not a JSON value: a `Raw[T]` (give `in.Body.Value`), a `Form[T]` (send the encoded form in `Body`), a `Multipart[T]`, an `Upload` or a `BodyReader`. `Do` and `OpenEvents` both send it.
 - `Remote` is the client address the server sees; `203.0.113.9:4000` when empty.
+- `Follow` makes [`Client.Do`](#bitetestclientdo) follow the redirect it is answered with (301, 302, 303, 307, 308) as a browser does, up to ten, and answer the last response with the ones it followed in `Response.Redirects`. A 303, and a 301 or 302 to a POST, become a GET with no body; a 307 and a 308 keep the method and body. False answers the redirect itself. `Follow` on `Server.Do` or `OpenEvents` fails the test, since only a Client carries the cookies each redirect sets.
 
 ### `bitetest.Response`
 
@@ -143,10 +146,12 @@ type Response struct {
 	Status int
 	Header map[string][]string
 	Body   []byte
+	// Redirects are the redirects a Client followed to reach this response, first to last.
+	Redirects []Response
 }
 ```
 
-Response is one response read back. `Status` is the status code, `Header` holds the header fields with their names lower-cased, and `Body` is the body bytes (a chunked body is decoded). Use `Get` to read a header by any case of its name.
+Response is one response read back. `Status` is the status code, `Header` holds the header fields with their names lower-cased, and `Body` is the body bytes (a chunked body is decoded). `Redirects` holds the responses of the redirects a [`Client`](#bitetestclient) followed to reach this one (`Request.Follow`), each with its status, `Location` and cookies, and is nil when none was followed. Use `Get` to read a header by any case of its name.
 
 ### `bitetest.Response.JSON`
 
@@ -187,6 +192,108 @@ func (r Response) Get(name string) string
 ```
 
 Get returns the first value of a header, by any case of its name, or the empty string when there is none.
+
+## A browser: cookies, redirects and a user acted as
+
+### `bitetest.Server.Client`
+
+```go
+func (s *Server) Client() *Client
+```
+
+Client returns a [`Client`](#bitetestclient) of `s` with no cookies. `Server.Do` keeps nothing between requests, so a test that needs a session, a CSRF cookie or a redirect followed uses a Client; its [`Do`](#bitetestclientdo) takes the same `Request`. Two Clients of one Server are two browsers with their own cookies.
+
+### `bitetest.Client`
+
+```go
+type Client struct {
+	// Header is sent with every request unless the Request's own Header has the name.
+	Header map[string][]string
+	// unexported fields
+}
+```
+
+Client is a browser of a Server: it keeps the cookies the app sets and sends them back with the next request, and can follow redirects. Make one with `Server.Client`, or with [`ActingAs`](#bitetestactingas) for one that is signed in. A Client may be used from several goroutines.
+
+`Header` holds the fields sent with every request of the Client, such as the `Sec-Fetch-Site: same-origin` a page's own fetch sends and `bites.CSRF` reads. A field the Request's `Header` has too is not sent twice: the Request's wins. Nil sends none, so a Client sends no `Sec-Fetch-Site` and no `Origin` unless told to.
+
+### `bitetest.Client.Do`
+
+```go
+func (c *Client) Do(r Request) Response
+```
+
+Do sends `r` as `Server.Do` does, with the cookies the Client holds for it added, keeps what the answer sets, and with `r.Follow` follows the redirects. The jar works as a browser's at `https://test` does:
+
+- A cookie is for the host that set it (a `Host` header on the Request is another host), or for the host and its subdomains when it has a `Domain` that covers the host; its `Path` is the attribute's or the directory of the request.
+- `Max-Age` wins over `Expires`; a `Max-Age` of zero or under, or an `Expires` in the past, deletes the cookie. Both are judged on the app's `Clock`, so advancing the `Clock` expires a cookie in the Client.
+- A `Secure` cookie is stored and sent. The longest path is sent first.
+- A `Cookie` field in `r.Header` is sent as given, and the Client adds its cookies of other names.
+
+A `Set-Cookie` a browser would refuse fails the test with the line and the reason: a `Domain` that does not cover the host, a `__Host-` cookie that is not `Secure` with `Path=/` and no `Domain`, a `__Secure-` cookie that is not `Secure`, a `Max-Age` or `Expires` it cannot read. A redirect with no `Location`, one to another host, and a chain over ten fail it too, the last with the chain (`302 /a, 302 /b, ...`).
+
+```go
+c := srv.Client()
+c.Do(bitetest.Request{Method: "POST", Target: "/sign-in", JSON: creds})
+page := c.Do(bitetest.Request{Method: "GET", Target: "/old", Follow: true})
+// page.Redirects[0].Get("Location") == "/new"
+```
+
+### `bitetest.Client.Cookies`
+
+```go
+func (c *Client) Cookies() []Cookie
+```
+
+Cookies returns the cookies the Client holds now, those that have not expired on the app's clock, in the order they were first set. A test asserts on what the app set or deleted with it.
+
+### `bitetest.Client.Cookie`
+
+```go
+func (c *Client) Cookie(name string) (Cookie, bool)
+```
+
+Cookie returns the cookie called `name` and whether the Client holds one. When two have the name, for different paths, it is the one set first.
+
+### `bitetest.Cookie`
+
+```go
+type Cookie struct {
+	Name, Value      string
+	Domain           string
+	HostOnly         bool
+	Path             string
+	Expires          time.Time
+	Secure, HttpOnly bool
+}
+```
+
+Cookie is a cookie a Client keeps. `Domain` is the host that set it, or its `Domain` attribute, and `HostOnly` says it had none. `Expires` is the zero time for a cookie with neither `Max-Age` nor `Expires`.
+
+### `bitetest.ActingAs`
+
+```go
+func ActingAs[T any](srv *Server, sessions *bites.Sessions[T], value T) *Client
+```
+
+ActingAs returns a Client that is signed in as `value`, with no sign-in request. It calls `Save` on `sessions` with `value`, as a sign-in handler does, so the cookie is sealed with the app's keys and a `SessionStore` holds a real row; the app then loads it with its own `Sessions.Load`, and every Provider, Policy and middleware runs on it. A route whose Policy refuses that user answers 403, and one that needs a user the Provider cannot find answers as it does for a deleted one. It skips the sign-in and nothing after it.
+
+- `value` is what the sign-in handler saves (`Login{UserID: 7}`).
+- `sessions` must be the `Sessions` the app loads, or made with the same `Keys`, `Cookie` name and `Store`: with others the cookie does not open and the Client is a signed-out browser.
+- The cookie is as old as the app's clock says, so advancing the `Clock` past the session's `MaxAge` signs it out.
+- It panics outside a test binary, and fails the test when `sessions` is nil or the cookie cannot be made (over 4096 bytes, the Store's error).
+- A Bearer token or an API key is not a session: send one the app's own code minted, in `Request.Header` or `Client.Header`.
+
+```go
+ada := bitetest.ActingAs(srv, sessions, Login{UserID: 1})
+bob := bitetest.ActingAs(srv, sessions, Login{UserID: 2})
+if r := ada.Do(bitetest.Request{Method: "GET", Target: "/admin"}); r.Status != 200 {
+	t.Fatalf("ada: %d", r.Status)
+}
+if r := bob.Do(bitetest.Request{Method: "GET", Target: "/admin"}); r.Status != 403 {
+	t.Fatalf("bob: %d", r.Status)
+}
+```
 
 ## The WebSocket client
 

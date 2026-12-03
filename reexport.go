@@ -2,6 +2,7 @@ package bites
 
 import (
 	"time"
+	"uuid"
 
 	"github.com/nevindra/bites/internal/clock"
 	"github.com/nevindra/bites/internal/jsoncodec"
@@ -81,6 +82,36 @@ func OptOf[T any](p *T) Opt[T] { return wire.OptOf(p) }
 //	AppendText(b []byte) []byte                 YYYY-MM-DD appended to b
 //	UnmarshalText(b []byte) error               reads YYYY-MM-DD, or ErrInvalidDate (on *Date)
 type Date = wire.Date
+
+// ULID is a 128-bit identifier written as 26 characters of Crockford base32 whose first 48 bits
+// are the time in milliseconds it was made, so ULIDs made by one App sort in the order they were
+// made, as bytes, as text and as a Postgres uuid (ADR 0109). It is read from a Path, Query, Header
+// or Cookie and from a JSON body in either case, written in upper case, and described as
+// type string, format ulid with its pattern. A text that is not a ULID is a 400 naming the field
+// and saying "expected a ULID". The zero ULID is an unset field; NewULID never returns it. It
+// is stored as a Postgres uuid column, through its Value and Scan. Make one with NewULID.
+// Its methods (go doc does not list a method through an alias, so they are here):
+//
+//	String() string                   the 26 characters, in upper case
+//	MarshalText() ([]byte, error)     the 26 characters, in upper case
+//	AppendText(b []byte) []byte       the 26 characters appended to b
+//	UnmarshalText(b []byte) error     reads 26 characters in either case, or ErrInvalidULID (on *ULID)
+//	Compare(v ULID) int               -1, 0 or +1: the order they were made in
+//	IsZero() bool                     whether it is the zero ULID, an unset field
+//	UUID() uuid.UUID                  the same 128 bits as a uuid.UUID (not a version 7 UUID)
+//	Value() (driver.Value, error)     the hyphenated uuid text a database driver stores (database/sql/driver.Valuer)
+//	Scan(src any) error               reads 16 bytes, uuid text or ULID text; NULL is an error (database/sql.Scanner, on *ULID)
+type ULID = wire.ULID
+
+// ErrInvalidULID is the error ParseULID and ULID.UnmarshalText return. Its text is fixed, so it
+// is safe to send to a client from a Check method.
+var ErrInvalidULID = wire.ErrInvalidULID
+
+// ParseULID reads 26 characters of Crockford base32 in either case, or returns ErrInvalidULID.
+func ParseULID(s string) (ULID, error) { return wire.ParseULID(s) }
+
+// ULIDOf is the ULID of the same 128 bits as a uuid.UUID, as ULID.UUID is the reverse.
+func ULIDOf(u uuid.UUID) ULID { return wire.ULIDOf(u) }
 
 // ErrInvalidDate is the error NewDate, ParseDate and Date.UnmarshalText return. Its text is
 // fixed, so it is safe to send to a client from a Check method.

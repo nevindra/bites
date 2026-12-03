@@ -56,6 +56,7 @@ var (
 	timeType            = reflect.TypeFor[time.Time]()
 	uuidType            = reflect.TypeFor[uuid.UUID]()
 	dateType            = reflect.TypeFor[Date]()
+	ulidType            = reflect.TypeFor[ULID]()
 )
 
 // CompileText returns the decoder for t, or an error saying why t cannot be decoded from
@@ -86,6 +87,8 @@ func FormatError(format string) *TextError {
 		return errUUID
 	case "date":
 		return errDate
+	case "ulid":
+		return errULID
 	}
 	return &TextError{msg: "expected a valid " + format, Rule: RuleType}
 }
@@ -154,6 +157,8 @@ func compileText(t reflect.Type, f Formats) (TextDecoder, error) {
 		return decodeUUID, nil
 	case dateType:
 		return decodeDate, nil
+	case ulidType:
+		return decodeULID, nil
 	}
 	if format, ok := f[t]; ok && reflect.PointerTo(t).Implements(textUnmarshalerType) {
 		return compileUnmarshaler(t, FormatError(format)), nil

@@ -20,6 +20,7 @@ var aliasTypes = map[string]reflect.Type{
 	"Null":            reflect.TypeFor[bites.Null[int]](),
 	"RawJSON":         reflect.TypeFor[bites.RawJSON[int]](),
 	"Date":            reflect.TypeFor[bites.Date](),
+	"ULID":            reflect.TypeFor[bites.ULID](),
 	"NamingPolicy":    reflect.TypeFor[bites.NamingPolicy](),
 	"Clock":           reflect.TypeFor[bites.Clock](),
 	"NonEmpty":        reflect.TypeFor[bites.NonEmpty](),

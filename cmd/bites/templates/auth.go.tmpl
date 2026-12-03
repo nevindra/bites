@@ -94,14 +94,7 @@ func newAuth(app *bites.App, d Deps) *Auth {
 	return &Auth{
 		db:        d.DB,
 		passwords: &password.Hasher{},
-		// A session lives 30 days from its last use, and a sign-out or a password change ends it at
-		// once, since the store keeps it on the server.
-		sessions: bites.NewSessions[Login](bites.SessionOptions{
-			Keys:         [][]byte{d.SessionKey},
-			Store:        d.Sessions,
-			MaxAge:       30 * 24 * time.Hour,
-			RefreshAfter: 24 * time.Hour,
-		}),
+		sessions:  newSessions(d),
 		signer:     bites.NewSigner(d.SignKey),
 		perAccount: bites.NewRateLimiter(bites.RateLimitOptions{Limit: 5, Period: time.Minute, Store: d.AccountLimits, Name: "auth-account"}),
 		now:        app.Clock().Now,
@@ -109,6 +102,18 @@ func newAuth(app *bites.App, d Deps) *Auth {
 		deliver:    d.DeliverReset,
 		log:        log,
 	}
+}
+
+// newSessions is the sessions of the app: one lives 30 days from its last use, and a sign-out or a
+// password change ends it at once, since the store keeps it on the server. A test makes them again
+// from the same Deps, for bitetest.ActingAs to sign a client in with no sign-in request.
+func newSessions(d Deps) *bites.Sessions[Login] {
+	return bites.NewSessions[Login](bites.SessionOptions{
+		Keys:         [][]byte{d.SessionKey},
+		Store:        d.Sessions,
+		MaxAge:       30 * 24 * time.Hour,
+		RefreshAfter: 24 * time.Hour,
+	})
 }
 
 // User is the Provider of the signed-in User: a request with no session, or whose user is gone, is

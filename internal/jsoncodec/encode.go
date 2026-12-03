@@ -25,6 +25,7 @@ const (
 	eFloat
 	eString
 	eUUID
+	eULID
 	eTime
 	eDate
 	eStruct
@@ -130,6 +131,8 @@ func (c *ecompiler) compile(t reflect.Type, path string, inField bool) (*enode, 
 		return &enode{kind: eUUID, typ: t}, nil
 	case dateType:
 		return &enode{kind: eDate, typ: t}, nil
+	case ulidType:
+		return &enode{kind: eULID, typ: t}, nil
 	}
 	if _, err := wire.FormatOf(t); err != nil {
 		return nil, refusal(path, "%v", err)
@@ -315,6 +318,10 @@ func appendValue(dst []byte, n *enode, p unsafe.Pointer, depth int) ([]byte, err
 	case eUUID:
 		dst = append(dst, '"')
 		dst, _ = (*(*uuid.UUID)(p)).AppendText(dst)
+		return append(dst, '"'), nil
+	case eULID:
+		dst = append(dst, '"')
+		dst = (*(*wire.ULID)(p)).AppendText(dst)
 		return append(dst, '"'), nil
 	case eDate:
 		dst = append(dst, '"')

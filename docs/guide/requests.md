@@ -119,7 +119,7 @@ A value converts back to a plain Go value where you need one: `string(in.Body.Na
 
 ## Text values are decoded by type
 
-**A Path, Query, Header or Cookie field may be a string, a bool, an integer, a float, a `time.Time`, a `uuid.UUID`, a `Date`, a `TextUnmarshaler`, or a slice of one of these.** Anything else, such as a nested struct or a map, is refused at Registration ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)).
+**A Path, Query, Header or Cookie field may be a string, a bool, an integer, a float, a `time.Time`, a `uuid.UUID`, a `bites.ULID`, a `Date`, a `TextUnmarshaler`, or a slice of one of these.** Anything else, such as a nested struct or a map, is refused at Registration ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)).
 
 | Type | Accepts |
 |---|---|
@@ -127,6 +127,7 @@ A value converts back to a plain Go value where you need one: `string(in.Body.Na
 | integers, floats | a number; an empty value is a 400, not zero |
 | `time.Time` | RFC 3339 with an offset (`2026-01-01T10:00:00+07:00`); a date alone is a 400 |
 | `uuid.UUID` | the standard library's `uuid` package, Go 1.27, imported as `"uuid"`; it accepts what that package parses and is always written hyphenated |
+| `bites.ULID` | 26 characters of Crockford base32 in either case, stated as `format: ulid` with its pattern; a UUID, an `I`, `L`, `O` or `U`, or a first character above `7` is a 400 saying `expected a ULID` |
 | `bites.Date` | a calendar date, `YYYY-MM-DD`, stated as `format: date`; a timestamp or a day that does not exist is a 400 |
 | an enum | a named string type with a `Values` method returning its own values (`func (Stage) Values() []Stage`) or strings (`[]string`); anything not listed is a 400 |
 | `encoding.TextUnmarshaler` | what its `UnmarshalText` accepts; the client never sees its error text |

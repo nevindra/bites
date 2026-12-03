@@ -29,6 +29,7 @@ const (
 	dString
 	dEnum
 	dUUID
+	dULID
 	dTime
 	dDate
 	dStruct
@@ -158,6 +159,8 @@ func (c *dcompiler) compileValue(t reflect.Type, path string, inField bool) (*dn
 		return &dnode{kind: dUUID, typ: t}, nil
 	case dateType:
 		return &dnode{kind: dDate, typ: t}, nil
+	case ulidType:
+		return &dnode{kind: dULID, typ: t}, nil
 	}
 	if t.Kind() == reflect.Pointer {
 		if !c.opt.Undescribed {
@@ -773,6 +776,22 @@ func (s *state) value(n *dnode, dst unsafe.Pointer) (bool, error) {
 			return false, nil
 		}
 		*(*uuid.UUID)(dst) = u
+		return true, nil
+	case dULID:
+		if k != '"' {
+			return s.mismatch(msgULID)
+		}
+		raw, err := s.scalar()
+		if err != nil {
+			return false, err
+		}
+		b, _ := s.text(raw)
+		u, err := wire.ParseULID(asString(b))
+		if err != nil {
+			s.failRule("", msgULID, wire.RuleType, 0, 0)
+			return false, nil
+		}
+		*(*wire.ULID)(dst) = u
 		return true, nil
 	case dDate:
 		if k != '"' {

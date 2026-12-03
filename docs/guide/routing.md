@@ -135,6 +135,53 @@ func printRoutes(app *bites.App) {
 }
 ```
 
+## Linking to a route
+
+**A route method returns the route's `Route`, and `route.URL` writes its URL from the route's own Input type, so a `Location` header, a link in a body or the path of a signed URL is never a string you wrote by hand.** ([ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)) A route has no string name: the value the registration returned is its name, so a route that does not exist cannot be linked to, and a parameter that is not in the route's `Path` or `Query`, or has another type, does not compile. Keep the `Route` in a variable or in a field of the type that serves it, and assign it where you register the route; a handler that reads the field when it runs may link to a route registered after it.
+
+<!-- compiles: decls -->
+```go
+type GetNote struct {
+	Path  struct{ ID int64 }
+	Query struct{ Expand bites.Opt[bool] }
+}
+
+type NewNote struct {
+	Body struct{ Title string }
+}
+
+type Notes struct {
+	show bites.Route[GetNote]
+}
+
+func (n *Notes) Get(ctx context.Context, in GetNote) (string, error) { return "a note", nil }
+
+func (n *Notes) Create(ctx context.Context, in NewNote) (bites.Created[string], error) {
+	id := int64(42) // the id the store gave the note
+	loc, err := n.show.URL(func(in *GetNote) { in.Path.ID = id })
+	if err != nil {
+		return bites.Created[string]{}, err
+	}
+	return bites.Created[string]{Body: in.Body.Title, Location: loc}, nil
+}
+
+func routeNotes(app *bites.App) {
+	n := &Notes{}
+	api := app.Group("/api/v1")
+	api.Public()
+	n.show = api.Get("/notes/{id}", n.Get)
+	api.Post("/notes", n.Create)
+}
+```
+
+`URL` takes a function that receives an empty Input and sets the fields of its `Path` and `Query` sections. The result is the route's whole pattern, the prefixes of its groups included (`/api/v1/notes/42` above), then the `Query` as the route reads it: an unset `Opt` is left out, a list is repeated keys, a `CSV` is one value, a map is `filter[key]=value`. Each path value is escaped as one segment, so a slash, a `?` or a `..` in it reaches the handler as it was written, and a `{path...}` value keeps its slashes. It works as soon as the route is registered, before the app serves, so a test or a seed can use it.
+
+**The result is a path, not an absolute URL.** bites does not know the public address of the application, which behind a proxy is a per-request fact. In a handler, `req.PublicURL(path)` ([reference](../reference/middleware.md#requestpublicurl)) puts the scheme, the host and the proxy's prefix in front of it; where there is no request, a mail sent by a worker for instance, write the address of your site in front.
+
+**What it tells you instead of a 404 later.** `URL` returns a `*bites.LinkError` that names the route and the field when a path value is empty or has an empty segment in a `{rest...}`, when `fill` is nil for a route that has a path parameter, when `fill` sets a `Header`, a `Cookie`, a `Body` or a Provider's field (no URL carries one), when a `CSV` element holds a comma, and for a type that is read with `UnmarshalText` and has no `MarshalText`. A `Route` nothing assigned is the zero value and says so at the first call. It cannot tell that a field you left unset, an `int64` id for instance, should not be 0.
+
+**A route that checks a signature has no plain URL.** A route given [`SignedBy`](../reference/security.md#signedby) answers 403 to a URL without one, so `URL` refuses it and `Signer.SignURL(route, fill, expires)` writes the URL the route checks, for the route's own method, path and query; it is refused when the route is not `SignedBy`, or is `SignedBy` another Signer. `Sign` stays for a path no `Route` names: a mounted handler or a `Static` prefix. See [signed links](./security.md#signed-links).
+
 ## The order a request goes through
 
 **The order is fixed: app middleware, routing, group and route middleware, Providers and policies, decoding with `Validate`, then your handler.** ([ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md))

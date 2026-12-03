@@ -47,6 +47,7 @@ a request
 | [0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md) | how the tables the statements read are made and changed |
 | [0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md), [0088](../adr/0088-an-error-that-carries-data-states-its-type-with-error-status-and-sends-it-with-members.md) | how an error states its status and its members, which `pg`'s errors use |
 | [0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md) | why `pg` is a module with its own `go.mod` |
+| [0109](../adr/0109-a-public-id-is-a-uuid-version-7-or-a-ulid-made-on-the-apps-clock-and-ordered-by-when-it-was-made.md) | a key made by `bites.NewID` or `bites.NewULID` is a `uuid` column that is appended to and ordered by creation |
 
 ## Open questions
 

@@ -244,6 +244,66 @@ var ErrInvalidDate = wire.ErrInvalidDate
 
 ErrInvalidDate is the error `NewDate`, `ParseDate` and `Date.UnmarshalText` return. Its text, `expected a date as YYYY-MM-DD`, is fixed, so a [`Check`](#check-method) may return it and it reaches the client without the client's value.
 
+## Identifiers
+
+An identifier an application shows to its clients is a UUID version 7 or a ULID, made on the app's clock ([`NewID`](./app.md#newid), [`NewULID`](./app.md#newulid)) and read by its type ([ADR 0109](../adr/0109-a-public-id-is-a-uuid-version-7-or-a-ulid-made-on-the-apps-clock-and-ordered-by-when-it-was-made.md)). A UUID is the standard library's `uuid.UUID`, read in every Section and a JSON body, written lower case and hyphenated, and described as `format: uuid`; its 400 is `expected a UUID`. A ULID is the type below.
+
+### `ULID`
+
+```go
+type ULID = wire.ULID
+```
+
+ULID is a 128-bit identifier written as 26 characters of Crockford base32, the first 48 bits of which are the time in milliseconds it was made, so ULIDs made by one app sort in the order they were made as bytes, as text and as a Postgres `uuid`. It is read from a Path, Query, Header, Cookie, `Form` or JSON body in either case and written in upper case. The API document says `type: string, format: ulid` with `pattern: ^[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}$` and `minLength` and `maxLength` of 26, in requests and in responses. A text that is not a ULID (another length, a character outside the alphabet, `I`, `L`, `O` and `U` included, a first character above `7`, or a UUID) is a 400 with the sentence `expected a ULID: 26 characters of Crockford base32` and the rule `type`, which never contains the client's value. A ULID is a `[16]byte`: comparable with `==`, usable as a map key and in a list that states `Unique`; the zero ULID is `00000000000000000000000000`, an unset field, and [`NewULID`](./app.md#newulid) never returns it. It is decoded where it lies and costs no allocation, and it may sit in an `Opt` or a list.
+
+It is stored as a Postgres `uuid` column: `Value` gives the hyphenated uuid text and `Scan` reads 16 bytes, uuid text or ULID text and refuses NULL, with a message saying to read a nullable column into `Opt[ULID]` or `Null[ULID]`. Use a `uuid` column: a `text` column passes `pg.Check` and reads back, but a write stores 36 characters of uuid text.
+
+Methods: `String() string`, `MarshalText` and `AppendText` write the 26 upper case characters; `UnmarshalText` reads them, in either case, or returns `ErrInvalidULID`; `Compare(v ULID) int` is -1, 0 or +1 and is the order they were made in; `IsZero() bool`; `UUID() uuid.UUID` is the same 128 bits as a UUID (not a version 7 one: a ULID has no version bits); `Value() (driver.Value, error)` and `Scan(src any) error` are `database/sql`'s `driver.Valuer` and `sql.Scanner`. `WithTextFormat[ULID]` is refused: the core already reads and describes it. A ULID type of another package, such as `github.com/oklog/ulid`'s, is a registered text type like another uuid package's, and the app names it once at start with `use bites.ULID` as the way out.
+
+<!-- compiles: decls -->
+
+```go
+type ListDocs struct {
+	Path struct {
+		ID bites.ULID
+	}
+	Query struct {
+		After bites.Opt[bites.ULID]
+	}
+}
+
+func listDocs(ctx context.Context, in ListDocs) (bites.NoContent, error) {
+	if after, ok := in.Query.After.Get(); ok && after.Compare(in.Path.ID) < 0 {
+		return bites.NoContent{}, bites.Invalid("query.after", "must be after the document")
+	}
+	return bites.NoContent{}, nil
+}
+```
+
+### `ParseULID`
+
+```go
+func ParseULID(s string) (ULID, error)
+```
+
+ParseULID reads 26 characters of Crockford base32 in either case, or returns `ErrInvalidULID`.
+
+### `ULIDOf`
+
+```go
+func ULIDOf(u uuid.UUID) ULID
+```
+
+ULIDOf is the ULID of the same 128 bits as a `uuid.UUID`, as `ULID.UUID` is the reverse. It does not change the bits: a version 7 UUID becomes a ULID whose time is the same 48 bits, written in 26 characters.
+
+### `ErrInvalidULID`
+
+```go
+var ErrInvalidULID = wire.ErrInvalidULID
+```
+
+ErrInvalidULID is the error `ParseULID` and `ULID.UnmarshalText` return. Its text is fixed, so a [`Check`](#check-method) may return it and it reaches the client without the client's value.
+
 ## Constraint types
 
 The constraint types, and the application's own named types that carry a `Length`, `Range`, `Items`, `Pattern` or `Check` method, are ordinary string, integer and slice types that decoding checks in every place their base type decodes (path, query, header, cookie, JSON body, inside `Opt`, `Null` and lists), and that the API document states as `minLength`, `maxLength`, `minimum`, `maximum`, `minItems`, `maxItems` and `pattern` for a request (and `format` for a `Format` method). A handler converts them (`string(in.Body.Name)`) and nothing is allocated for them. A value that fails is a 400 at its wire location with a fixed sentence that never holds the client's value. They are not enforced on output. A constraint type as a JSON map key is refused (`a map key cannot be wire.NonEmpty: a key is not checked against a constraint, so the type would promise what nothing enforces`).
@@ -876,6 +936,9 @@ type Photo struct{ bites.FormFile }
 
 func (Photo) Accept() []string { return []string{"image/png", "image/jpeg"} }
 func (Photo) MaxSize() int64   { return 5 << 20 }
+func (Photo) Dimensions() bites.Dimensions {
+	return bites.Dimensions{MaxWidth: 4096, MaxHeight: 4096, MinWidth: 64, MinHeight: 64}
+}
 
 type NewListing struct {
 	Body bites.Multipart[struct {
@@ -892,7 +955,7 @@ Where a file lives: in memory while the request's files stay at or under 256 KiB
 
 Limits, all on by default and none a way out of `MaxBody`: the body (`MaxBody`, required on the route or a group above it, no default, 413); one file (the `MaxSize()` of its type, else `MaxBody`; 413 at `body.cover`, `the file is over 5242880 bytes`); the parts (`MaxParts`, 128, 413); one text field (`Limits.MaxFieldBytes`, 64 KiB) and all the text of a request (`Limits.MaxFormBytes`, 1 MiB), 413 at the field; the routes in flight (`MaxInFlight`). A file that would pass the memory bounds goes to disk and the client is told nothing. A part with no name, a truncated body and malformed framing are the 400 an `Upload` gives, and close the connection.
 
-The located answers: `required` for a missing field or file; `the file must be sent as image/png or image/jpeg` (400, from `Accept`: it checks the type the client declared for the part, which is data and can lie, so it guards against a mistake and not an attacker); `expected one file, got 2` for a repeated name given to a single file; `a file part needs a filename` for a plain text part sent under a file field's name; `a text field was sent as a file` for the reverse.
+The located answers: `required` for a missing field or file; `the file must be image/png or image/jpeg, and its content is application/pdf` (400, from `Accept`, which checks the first bytes of the file and never the name or the type the client declared); `the image is 5000 pixels wide, at most 4096 are allowed` (400, from `Dimensions`); `expected one file, got 2` for a repeated name given to a single file; `a file part needs a filename` for a plain text part sent under a file field's name; `a text field was sent as a file` for the reverse.
 
 
 In the API document the body is `multipart/form-data` with the object schema of `T`: a text field as in a `Form`, a file `{"type": "string", "format": "binary"}`, a list of files an array of those and not required, and an `encoding` entry for each file field whose type has `Accept` (`{"contentType": "image/png, image/jpeg"}`); `MaxSize` is stated in the field's description.
@@ -906,6 +969,8 @@ Refused at Registration (each a row of the refusal table, after the route label)
 | a `FormFile` in a `Form` | `NewListing.Body.Value.Cover is a FormFile in a Form; a Form is read as application/x-www-form-urlencoded and cannot carry a file, so make the Body a Multipart` |
 | a `FormFile` in a Query, Header, Path or Cookie Section, or in a JSON body | `NewListing.Query.Cover is a FormFile in a Query; a file is a part of a multipart body, so make the Body a Multipart` |
 | a pointer, map, array, `[]Opt[F]`, `Opt[[]F]`, `[]byte`, `*multipart.FileHeader` or `io.Reader` as a file field | `NewListing.Body.Value.Cover is a *bites.FormFile; a file field is a FormFile, an Opt of one, or a slice of one` (with `(bites has no multipart.FileHeader; FormFile.Open returns the reader)` for the last three) |
+| an `Accept` entry that bites cannot tell by content (`text/csv`, `font/*`) | `NewListing.Body.Value.Cover: Photo.Accept returns "text/csv"; the content of a file is checked, and bites can tell only image/png, image/jpeg, image/gif, image/webp, image/bmp, image/x-icon, image/avif, image/heic, application/pdf, application/zip, application/gzip, audio/mpeg, audio/wav, application/ogg, video/mp4, video/webm, text/plain, application/octet-stream: list one of those (text/plain is any text, such as CSV, JSON or HTML, so check the rest in Validate)` |
+| a `Dimensions` with no `MaxWidth` or `MaxHeight`, a minimum over its maximum, another signature, or an `Accept` that is not only `image/png`, `image/jpeg` and `image/gif` | `NewListing.Body.Value.Cover: Photo.Dimensions returns MaxWidth 0 and MaxHeight 0; both are the most pixels an image may have, and both are needed because a small file can declare a huge image (a decompression bomb)` |
 | an `Accept` entry that is not `type/subtype` or `type/*`, an empty list, or `*/*` | `NewListing.Body.Value.Cover: Photo.Accept returns "image"; an entry is a media type such as image/png or image/*` |
 | a `MaxSize` under 1 or over the route's `MaxBody` | `NewListing.Body.Value.Cover: Photo.MaxSize returns 0; it is the most bytes of the file, and at most MaxBody` |
 | `Accept` or `MaxSize` with another signature | `NewListing.Body.Value.Cover: Photo.MaxSize is func() int; it must be func() int64, the most bytes of the file` |
@@ -928,13 +993,16 @@ type FormFile struct {
 	Name        string
 	FileName    string
 	ContentType string
+	Sniffed     string
 	Size        int64
 
 	// Has unexported fields.
 }
 ```
 
-FormFile is one file received in a [`Multipart`](#multipart) body, and the type a named struct embeds when the field must say what it accepts: a method `Accept() []string` on that type lists the media types allowed (`image/png`, `image/*`), and `MaxSize() int64` the most bytes of the file. A bare `FormFile` accepts any type and is bounded by the route's `MaxBody`. `Name` is the form field the file was sent under, `FileName` and `ContentType` are what the client sent, as data (`FileName` is never a path and the framework never opens it), and `Size` is the bytes actually received, not declared.
+FormFile is one file received in a [`Multipart`](#multipart) body, and the type a named struct embeds when the field must say what it accepts. Three methods on that type state what a file must be, each checked on the file's content and never on the name or the type the client sent: `Accept() []string` lists the media types the content may be (`image/png`, `image/*`; the first bytes are sniffed, and an entry bites cannot tell apart is refused at Registration, see [`SniffedTypes`](#sniffedtypes)); `MaxSize() int64` is the most bytes of the file; `Dimensions() Dimensions` bounds the pixels of a PNG, JPEG or GIF ([`Dimensions`](#dimensions)). A bare `FormFile` accepts any type and is bounded by the route's `MaxBody`. `Name` is the form field the file was sent under, `FileName` and `ContentType` are what the client sent, as data (`FileName` is never a path, the framework never opens it, and `ContentType` is never checked), `Sniffed` is the media type of the first bytes of the file (one of `SniffedTypes`: `image/png` for a PNG whatever the client declared, `text/plain` for bytes with no binary byte such as a CSV, JSON, HTML or SVG file, `application/octet-stream` for the rest and for an empty file; empty only on the zero `FormFile`), and `Size` is the bytes actually received, not declared.
+
+A file that breaks a rule is a 400 at its field (`body.cover`) saying what was found; one over `MaxSize` is a 413. A file whose content `Accept` does not list is never kept, in memory or on disk: it is refused on its first 32 KiB and the rest is discarded as it arrives. A `Dimensions` is checked once the file is received. [ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md) decides it.
 
 A FormFile is valid only while the handler runs. After it returns, `Open` and every reader from it fail with [`ErrUploadClosed`](#erruploadclosed), in memory or on disk, so a goroutine that kept one fails the same way for a small file and a large one and never reads another request's bytes ([ADR 0008](../adr/0008-no-pooled-object-reaches-the-user.md)); a handler that wants the file after it returns copies it first. The zero FormFile (an `Opt` that was not sent) holds no file and its `Open` fails.
 
@@ -961,6 +1029,71 @@ func create(ctx context.Context, in NewListing) (bites.Created[string], error) {
 	return bites.Created[string]{Location: "/listings/1"}, nil
 }
 ```
+
+### `Dimensions`
+
+```go
+type Dimensions struct {
+	MaxWidth  int
+	MaxHeight int
+	MinWidth  int
+	MinHeight int
+}
+```
+
+Dimensions bounds the pixels of an image in a file field: it is what the method `Dimensions() Dimensions` of a file type returns (see [`FormFile`](#formfile)). Only the image's header is read for its size, never a pixel, so a small file that declares a huge image (a decompression bomb: 60000 by 60000 pixels in a few dozen bytes) is refused before anything is allocated for it. `MaxWidth` and `MaxHeight` are required and at least 1: a bound left out is a bomb let in, so zero is a refusal at Registration and not "no limit". `MinWidth` and `MinHeight` are zero or more, zero being no minimum, and at most their maximum. It applies to PNG, JPEG and GIF, the formats whose size the standard library reads (WebP is not among them), so `Accept` must list only `image/png`, `image/jpeg` and `image/gif`.
+
+<!-- compiles: decls -->
+
+```go
+type Portrait struct{ bites.FormFile }
+
+func (Portrait) Accept() []string { return []string{"image/png", "image/jpeg"} }
+func (Portrait) MaxSize() int64   { return 2 << 20 }
+func (Portrait) Dimensions() bites.Dimensions {
+	return bites.Dimensions{MaxWidth: 2048, MaxHeight: 2048, MinWidth: 64, MinHeight: 64}
+}
+```
+
+A mistake is a 400 at the field: `the image is 5000 pixels wide, at most 2048 are allowed` (also `high`, and `at least 64 are required`; the first bound broken is the one named), or `the image header cannot be read: the file is not a valid image/png`. A file with `Dimensions` costs 5 allocations more than one without ([ADR 0003](../adr/0003-the-trade-budget.md)). Decision: [ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md).
+
+### `SniffedTypes`
+
+```go
+var SniffedTypes []string
+```
+
+SniffedTypes is every media type [`FormFile.Sniffed`](#formfile) and [`SniffMediaType`](#sniffmediatype) can name, and so every type an `Accept` may list (and every major type of one followed by `/*`): image/png, image/jpeg, image/gif, image/webp, image/bmp, image/x-icon, image/avif, image/heic, application/pdf, application/zip, application/gzip, audio/mpeg, audio/wav, application/ogg, video/mp4, video/webm, text/plain, application/octet-stream. It is the list a refusal of an `Accept` prints. SVG, HTML, CSV and JSON are not on it: they are text and sniff as `text/plain`, so a file a browser would run is never taken for an image. Do not change the slice.
+
+### `SniffMediaType`
+
+```go
+func SniffMediaType(r io.Reader) (string, io.Reader, error)
+```
+
+SniffMediaType names the media type of the first bytes of `r` (at most 512 are read) and returns a reader that yields all of `r` again: the bytes read, then the rest. It is what an [`Upload`](#upload) handler uses to check a part before it stores it, with the sniffer a `FormFile`'s `Accept` uses; the type is one of [`SniffedTypes`](#sniffedtypes). Only the first 512 bytes are buffered, never the file. A read error is returned with `application/octet-stream` and a reader that yields what was read before it.
+
+<!-- compiles: decls -->
+
+```go
+// store stands for storage.Store.Put.
+func portraitUpload(store func(r io.Reader) error) func(context.Context, struct{ Body bites.Upload }) (bites.NoContent, error) {
+	return func(ctx context.Context, in struct{ Body bites.Upload }) (bites.NoContent, error) {
+		return bites.NoContent{}, in.Body.Each(func(part bites.Part) error {
+			typ, whole, err := bites.SniffMediaType(part)
+			if err != nil {
+				return err
+			}
+			if typ != "image/png" {
+				return &bites.StatusError{Status: 400, Message: "the avatar must be a PNG"}
+			}
+			return store(whole)
+		})
+	}
+}
+```
+
+Decision: [ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md).
 
 ## Methods a type can declare
 

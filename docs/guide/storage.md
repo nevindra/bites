@@ -79,6 +79,8 @@ app.Put("/users/{id}/avatar", h.UploadAvatar, bites.Policy(h.isThatUser), bites.
 
 Nothing is visible under the key until the whole body has been stored: a connection that breaks half way leaves the old avatar, or none. A multipart form works the same way with `bites.Upload`, one `Put` for each `Part`.
 
+**Check what the file is before it is stored, by its bytes.** The type the client sends is what an attacker types. With a `bites.Multipart` body, give the file type an `Accept` and read `f.Sniffed` for the extension of the key (a file that is not on the list never reaches your handler); with an `Upload`, `typ, whole, err := bites.SniffMediaType(part)` names the type from the first 512 bytes and returns a reader that yields the whole part, which you pass to `Put`. [Checking what a file is](./forms-and-uploads.md#checking-what-a-file-is) has the rules and the types.
+
 **Return what `Put` returned.** The errors that mean the client's request was wrong are statuses (`ErrInvalidKey` 400, `ErrTooLarge` 413, `ErrConflict` 409), so `return ..., err` answers correctly; everything else is a 500 whose cause is in the log, with the operation, the key and, for S3, the store's own code.
 
 ## Serving a file

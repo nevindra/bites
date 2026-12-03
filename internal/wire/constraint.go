@@ -260,11 +260,11 @@ func isUniqueSig(mt reflect.Type) bool {
 }
 
 // dupFinder returns the comparison for a list whose items are of type et, which must be a kind
-// whose equality is plain and cheap: a string, a boolean, an integer, a float or a UUID. A
+// whose equality is plain and cheap: a string, a boolean, an integer, a float, a UUID or a ULID. A
 // struct, a list, a map or an Opt has no one reading of "equal" that a client could be told, so
 // the application states which of its parts must not repeat in a Validate.
 func dupFinder(et reflect.Type) (func(unsafe.Pointer, int) int, error) {
-	if et == uuidType {
+	if et == uuidType || et == ulidType {
 		return firstDup[[16]byte], nil
 	}
 	switch et.Kind() {
@@ -297,7 +297,7 @@ func dupFinder(et reflect.Type) (func(unsafe.Pointer, int) int, error) {
 	case reflect.Float64:
 		return firstDup[float64], nil
 	}
-	return nil, fmt.Errorf("its item type %s is a %s, and only a string, boolean, number or UUID has an equality a client can be told: state which part of the item must not repeat in the Input's Validate", et, et.Kind())
+	return nil, fmt.Errorf("its item type %s is a %s, and only a string, boolean, number, UUID or ULID has an equality a client can be told: state which part of the item must not repeat in the Input's Validate", et, et.Kind())
 }
 
 // firstDup returns the index of the first of the n values at p that equals an earlier one, or -1.

@@ -404,45 +404,61 @@ func applyOptions(c *routeConfig, opts []RouteOption) error {
 // Get registers a typed handler for GET pattern (and HEAD, ADR 0018). The handler is a plain
 // function or a method value, and its Input and Output types are checked against the pattern
 // now: a mistake panics with a *RegistrationError (ADR 0007).
-func (a *App) Get[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) {
-	registerApp(a, "GET", pattern, h, opts, callerWhere())
+//
+// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
+func (a *App) Get[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
+	return registerApp(a, "GET", pattern, h, opts, callerWhere())
 }
 
 // Post registers a typed handler for POST pattern.
-func (a *App) Post[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) {
-	registerApp(a, "POST", pattern, h, opts, callerWhere())
+//
+// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
+func (a *App) Post[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
+	return registerApp(a, "POST", pattern, h, opts, callerWhere())
 }
 
 // Put registers a typed handler for PUT pattern.
-func (a *App) Put[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) {
-	registerApp(a, "PUT", pattern, h, opts, callerWhere())
+//
+// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
+func (a *App) Put[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
+	return registerApp(a, "PUT", pattern, h, opts, callerWhere())
 }
 
 // Patch registers a typed handler for PATCH pattern.
-func (a *App) Patch[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) {
-	registerApp(a, "PATCH", pattern, h, opts, callerWhere())
+//
+// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
+func (a *App) Patch[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
+	return registerApp(a, "PATCH", pattern, h, opts, callerWhere())
 }
 
 // Delete registers a typed handler for DELETE pattern.
-func (a *App) Delete[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) {
-	registerApp(a, "DELETE", pattern, h, opts, callerWhere())
+//
+// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
+func (a *App) Delete[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
+	return registerApp(a, "DELETE", pattern, h, opts, callerWhere())
 }
 
 // Head registers a typed handler for HEAD pattern, which then wins over the GET route's implicit
 // HEAD (ADR 0018). The body of its answer is not sent.
-func (a *App) Head[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) {
-	registerApp(a, "HEAD", pattern, h, opts, callerWhere())
+//
+// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
+func (a *App) Head[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
+	return registerApp(a, "HEAD", pattern, h, opts, callerWhere())
 }
 
 // Options registers a typed handler for OPTIONS pattern.
-func (a *App) Options[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) {
-	registerApp(a, "OPTIONS", pattern, h, opts, callerWhere())
+//
+// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
+func (a *App) Options[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
+	return registerApp(a, "OPTIONS", pattern, h, opts, callerWhere())
 }
 
 // Handle registers a typed handler for any method token. A typed route always has a method
 // (ADR 0018), so an empty method panics.
-func (a *App) Handle[In, Out any](method, pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) {
-	registerApp(a, method, pattern, h, opts, callerWhere())
+//
+// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
+func (a *App) Handle[In, Out any](method, pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
+	return registerApp(a, method, pattern, h, opts, callerWhere())
 }
 
 // Group is a path prefix on an App and the options its routes share (ADR 0048): limits,
@@ -550,69 +566,85 @@ func newGroup(a *App, outer string, inherited []RouteOption, prefix string, opts
 }
 
 // Get registers a typed handler for GET prefix+pattern.
-func (g *Group) Get[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) {
+//
+// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
+func (g *Group) Get[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
 	where := callerWhere()
 	g.seal("GET"+" "+g.prefix+pattern, where)
-	register(g.app, g.prefix, "GET", pattern, h, scoped(g.opts, opts), where)
+	return register(g.app, g.prefix, "GET", pattern, h, scoped(g.opts, opts), where)
 }
 
 // Post registers a typed handler for POST prefix+pattern.
-func (g *Group) Post[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) {
+//
+// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
+func (g *Group) Post[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
 	where := callerWhere()
 	g.seal("POST"+" "+g.prefix+pattern, where)
-	register(g.app, g.prefix, "POST", pattern, h, scoped(g.opts, opts), where)
+	return register(g.app, g.prefix, "POST", pattern, h, scoped(g.opts, opts), where)
 }
 
 // Put registers a typed handler for PUT prefix+pattern.
-func (g *Group) Put[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) {
+//
+// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
+func (g *Group) Put[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
 	where := callerWhere()
 	g.seal("PUT"+" "+g.prefix+pattern, where)
-	register(g.app, g.prefix, "PUT", pattern, h, scoped(g.opts, opts), where)
+	return register(g.app, g.prefix, "PUT", pattern, h, scoped(g.opts, opts), where)
 }
 
 // Patch registers a typed handler for PATCH prefix+pattern.
-func (g *Group) Patch[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) {
+//
+// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
+func (g *Group) Patch[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
 	where := callerWhere()
 	g.seal("PATCH"+" "+g.prefix+pattern, where)
-	register(g.app, g.prefix, "PATCH", pattern, h, scoped(g.opts, opts), where)
+	return register(g.app, g.prefix, "PATCH", pattern, h, scoped(g.opts, opts), where)
 }
 
 // Delete registers a typed handler for DELETE prefix+pattern.
-func (g *Group) Delete[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) {
+//
+// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
+func (g *Group) Delete[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
 	where := callerWhere()
 	g.seal("DELETE"+" "+g.prefix+pattern, where)
-	register(g.app, g.prefix, "DELETE", pattern, h, scoped(g.opts, opts), where)
+	return register(g.app, g.prefix, "DELETE", pattern, h, scoped(g.opts, opts), where)
 }
 
 // Head registers a typed handler for HEAD prefix+pattern.
-func (g *Group) Head[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) {
+//
+// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
+func (g *Group) Head[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
 	where := callerWhere()
 	g.seal("HEAD"+" "+g.prefix+pattern, where)
-	register(g.app, g.prefix, "HEAD", pattern, h, scoped(g.opts, opts), where)
+	return register(g.app, g.prefix, "HEAD", pattern, h, scoped(g.opts, opts), where)
 }
 
 // Options registers a typed handler for OPTIONS prefix+pattern.
-func (g *Group) Options[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) {
+//
+// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
+func (g *Group) Options[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
 	where := callerWhere()
 	g.seal("OPTIONS"+" "+g.prefix+pattern, where)
-	register(g.app, g.prefix, "OPTIONS", pattern, h, scoped(g.opts, opts), where)
+	return register(g.app, g.prefix, "OPTIONS", pattern, h, scoped(g.opts, opts), where)
 }
 
 // Handle registers a typed handler for method and prefix+pattern.
-func (g *Group) Handle[In, Out any](method, pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) {
+//
+// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
+func (g *Group) Handle[In, Out any](method, pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
 	where := callerWhere()
 	g.seal(method+" "+g.prefix+pattern, where)
-	register(g.app, g.prefix, method, pattern, h, scoped(g.opts, opts), where)
+	return register(g.app, g.prefix, method, pattern, h, scoped(g.opts, opts), where)
 }
 
 // registerApp registers a route made on the app itself: the app's Providers are its enclosing
 // scope.
-func registerApp[In, Out any](a *App, method, pattern string, h func(context.Context, In) (Out, error), opts []RouteOption, where string) {
+func registerApp[In, Out any](a *App, method, pattern string, h func(context.Context, In) (Out, error), opts []RouteOption, where string) Route[In] {
 	a.seal(method+" "+pattern, where)
 	a.mu.Lock()
 	enclosing := a.provOpts
 	a.mu.Unlock()
-	register(a, "", method, pattern, h, scoped(enclosing, opts), where)
+	return register(a, "", method, pattern, h, scoped(enclosing, opts), where)
 }
 
 // typedRoute is one route after Registration: the handler and the plans of its Input and Output.
@@ -628,7 +660,7 @@ type typedRoute[In, Out any] struct {
 // register is the whole of Registration (ADR 0007): add the pattern to the table (which refuses a
 // malformed or conflicting one), read the Input and Output types, and keep a closure that holds
 // the plans.
-func register[In, Out any](a *App, prefix, method, pattern string, h func(context.Context, In) (Out, error), opts []RouteOption, where string) {
+func register[In, Out any](a *App, prefix, method, pattern string, h func(context.Context, In) (Out, error), opts []RouteOption, where string) Route[In] {
 	full := prefix + pattern
 	label := method + " " + full
 	fail := func(err error) { panic(registrationFailure(label, err, where)) }
@@ -732,6 +764,7 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 	// A Provider and a policy receive the request view, which the chain builds; a route with
 	// either takes the chain's path even with no middleware.
 	rt.chain = len(cfg.mw) > 0 || len(in.provs) > 0
+	return Route[In]{p: newRoutePlan(method, full, where, in, reflect.TypeFor[In](), cfg.signer)}
 }
 
 // serve is the hot path of a typed route: run its Providers, decode the Input in place, call the

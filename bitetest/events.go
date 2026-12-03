@@ -232,6 +232,9 @@ func (c *chunked) Read(p []byte) (int, error) {
 // Body and JSON, or a JSON value the app's codec cannot write, fails the test.
 func (s *Server) requestBytes(r Request) []byte {
 	s.tb.Helper()
+	if r.Follow {
+		s.tb.Fatalf("bitetest: the Request to %s %s has Follow, which only a Client follows, with the cookies each redirect sets: send it with srv.Client().Do", r.Method, r.Target)
+	}
 	if r.JSON != nil {
 		if r.Body != nil {
 			s.tb.Fatalf("bitetest: the Request to %s %s has both Body and JSON: give JSON for a Go value written as the app writes JSON, or Body for the bytes themselves, not both", r.Method, r.Target)

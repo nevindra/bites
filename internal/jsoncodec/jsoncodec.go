@@ -138,6 +138,7 @@ const (
 	msgTime       = "expected an RFC 3339 time with an offset"
 	msgUUID       = "expected a UUID"
 	msgDate       = "expected a date as YYYY-MM-DD"
+	msgULID       = "expected a ULID: 26 characters of Crockford base32"
 	msgValid      = "expected a valid value"
 	msgEnumPrefix = "expected one of: "
 )

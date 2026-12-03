@@ -37,7 +37,18 @@ type UploadFile struct {
 	size   int64
 	closed bool
 	next   *UploadFile
+	// sniffed is the type a FileChecker named from the first bytes.
+	sniffed string
 }
+
+// FileChecker looks at the first bytes of a file as it arrives. It returns the media type of the
+// bytes, or an error that refuses the file.
+type FileChecker interface {
+	CheckHead(head []byte) (string, error)
+}
+
+// Sniffed is the media type the FileChecker named from the first bytes, or "" when none was asked.
+func (u *UploadFile) Sniffed() string { return u.sniffed }
 
 // Size is the bytes received.
 func (u *UploadFile) Size() int64 { return u.size }
@@ -251,7 +262,14 @@ func (m *Multipart) release(n int64) {
 // ReceiveFile reads the whole body of part gen into an UploadFile of at most max bytes
 // (ErrPartTooLarge past it, as the max+1th byte arrives). It is kept in memory while the request
 // and the app have room, and in an unlinked temporary file otherwise.
-func (m *Multipart) ReceiveFile(gen uint32, max int64) (*UploadFile, error) {
+//
+// chk, when not nil, is asked once about the first bytes of the file (up to the scratch window, or
+// all of it when it is shorter) before anything is kept: the type it names is kept on the file
+// (Sniffed), and an error it returns is returned as it is with nothing of the file kept, so a file
+// the caller refuses costs one window and not the file. The rest of the part is skipped by the
+// next call to Next. The slice is valid only during the call. An interface and not a closure so
+// that asking allocates nothing.
+func (m *Multipart) ReceiveFile(gen uint32, max int64, chk FileChecker) (*UploadFile, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed.Load() {
@@ -268,6 +286,13 @@ func (m *Multipart) ReceiveFile(gen uint32, max int64) (*UploadFile, error) {
 	}
 	if int64(n) > max {
 		return nil, ErrPartTooLarge
+	}
+	if chk != nil {
+		t, err := chk.CheckHead(sc[:n])
+		if err != nil {
+			return nil, err
+		}
+		u.sniffed = t
 	}
 	u.size = int64(n)
 	if done {

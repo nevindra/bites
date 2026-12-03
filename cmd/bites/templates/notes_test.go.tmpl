@@ -10,15 +10,12 @@ import (
 )
 
 // startNotes serves the app on a transaction of the test's own and answers a function that sends
-// one request to it[[if .Auth]], as a user who has just signed up[[end]].
+// one request to it[[if .Auth]], as a user who is signed in[[end]].
 func startNotes(t *testing.T) func(method, target string, body any) bitetest.Response {
 	t.Helper()
 [[- if .Auth]]
 	deps, _ := testDeps(t, testDB(t), nil)
-	b := &browser{srv: bitetest.Start(t, newApp(deps))}
-	if r := b.do("POST", "/auth/sign-up", Credentials{Email: Email(emailOf(t)), Password: "a long password"}); r.Status != 201 {
-		t.Fatalf("sign-up: %d %s", r.Status, r.Text())
-	}
+	b := actingAs(t, bitetest.Start(t, newApp(deps)), deps, emailOf(t))
 	return b.do
 [[- else]]
 	srv := bitetest.Start(t, newApp(Deps{DB: testDB(t)}))
@@ -94,17 +91,9 @@ func TestNotesAreForASignedInUserAndAnotherUsersNoteIsA404(t *testing.T) {
 	t.Parallel()
 	deps, _ := testDeps(t, testDB(t), nil)
 	srv := bitetest.Start(t, newApp(deps))
-	ada, bob := &browser{srv: srv}, &browser{srv: srv}
-	for _, b := range []struct {
-		who   *browser
-		email string
-	}{{ada, "ada." + emailOf(t)}, {bob, "bob." + emailOf(t)}} {
-		if r := b.who.do("POST", "/auth/sign-up", Credentials{Email: Email(b.email), Password: "a long password"}); r.Status != 201 {
-			t.Fatalf("sign-up: %d %s", r.Status, r.Text())
-		}
-	}
+	ada, bob := actingAs(t, srv, deps, "ada."+emailOf(t)), actingAs(t, srv, deps, "bob."+emailOf(t))
 
-	if r := (&browser{srv: srv}).do("GET", "/notes", nil); r.Status != 401 {
+	if r := newBrowser(srv).do("GET", "/notes", nil); r.Status != 401 {
 		t.Errorf("no session: %d %s", r.Status, r.Text())
 	}
 	note := bitetest.JSON[Note](t, ada.do("POST", "/notes", NoteBody{Title: "ada's"}))

@@ -1,6 +1,6 @@
 # Security
 
-**The security middleware and Providers: `SecurityHeaders`, the auth Providers `BearerAuth`, `BasicAuth`, `APIKeyAuth`, `CustomAuth` and `AnyAuth`, the `RateLimiter`, `Session` and its `Sessions`, `CSRF`, and signed URLs with `Signer` and `SignedBy`.**
+**The security middleware and Providers: `SecurityHeaders`, the auth Providers `BearerAuth`, `BasicAuth`, `APIKeyAuth`, `CustomAuth` and `AnyAuth`, the `RateLimiter`, `Session` and its `Sessions`, `CSRF`, signed URLs with `Signer` and `SignedBy`, and sealed values with `Sealer`.**
 
 **Guide:** [security](../guide/security.md) · **Design:** [security](../design/security.md)
 
@@ -546,6 +546,18 @@ Sign returns path with the query, then `expires` and `signature` added: `/files/
 
 It returns an error, naming the argument and what to change, for each of those and for a `Signer` with no key. It allocates 10 times for a query of two parameters.
 
+### `Signer.SignURL`
+
+```go
+func (s *Signer) SignURL[In any](route Route[In], fill func(*In), expires time.Time) (string, error)
+```
+
+SignURL returns the signed URL of a typed route for the values `fill` sets, valid until `expires`: the path and the query [`Route.URL`](./app.md#routeurl) builds, signed by `s` for the route's own method, then `expires` and `signature` added. It is the way to sign the URL of a typed route, because the route and not a string says the method, the path and the query that are signed. `Sign` is for a path no Route names, a mounted handler or a `Static` prefix.
+
+It returns an error for the mistakes `Route.URL` returns a `*LinkError` for, and for these: a `Signer` that is nil or has no key; a route that is not checked by `SignedBy` (`the route is not checked by SignedBy, so a signature on its URL protects nothing`); a route checked by another Signer than `s` (`its links would be a 403`); and, from `Sign`, an `expires` that is zero or before 1970 and a route registered for HEAD.
+
+Guide: [signed links](../guide/security.md#signed-links). Decision: [ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md), [ADR 0101](../adr/0101-a-signed-url-carries-an-expiry-and-a-signature-and-is-checked-before-the-input-is-decoded.md).
+
 ### `SignedBy`
 
 ```go
@@ -580,3 +592,73 @@ const SignKeyLen = 32
 ```
 
 SignKeyLen is the length of a `Signer` key. Generate one with `crypto/rand` and keep it out of the source.
+
+## Sealed values
+
+### `NewSealer`
+
+```go
+func NewSealer[T any](purpose string, keys ...[]byte) *Sealer[T]
+```
+
+NewSealer makes the `Sealer` for one purpose. The first key seals and every key opens, so a key is rotated by putting the new one first and dropping the old one once the last value it sealed has expired or been sealed again. Each key is `SealKeyLen` random bytes from `crypto/rand`, kept out of the source. The purpose says what the value is for, as `"oauth-refresh-token"`: 1 to 64 visible ASCII characters, authenticated with the value and mixed into the key it is sealed with, so a value sealed for one purpose never opens as another. It panics, naming the line, when no key is given, a key is not `SealKeyLen` bytes, a key is all zeros, two keys are equal, the purpose is empty, too long or not visible ASCII, or `T` cannot be encoded as JSON.
+
+Decision: [ADR 0108](../adr/0108-an-application-secret-is-sealed-with-aes-gcm-for-one-purpose-and-opened-with-any-key-it-has.md).
+
+### `Sealer`
+
+```go
+type Sealer[T any] struct{ /* unexported */ }
+```
+
+Sealer encrypts and signs values of type `T` for one purpose and opens them. Make one with `NewSealer` for each thing the application keeps secret and keep it for the life of the app: it holds the keys, is safe for use by many goroutines and never changes. The zero value has no key: `Seal` and `Open` on it return an error.
+
+A sealed value is a string of base64url characters, safe in a URL, a cookie, a form and a text column, holding AES-256-GCM over the value's JSON and its expiry. It is secret and tamper-evident: whoever holds it reads nothing and changes nothing. It is not revocable one at a time: whoever holds the string may present it until it expires, and a value that must be revoked is a row, not a sealed string. The guide shows [what to seal and how](../guide/security.md#sealed-values).
+
+### `Sealer.Seal`
+
+```go
+func (s *Sealer[T]) Seal(v T, expires time.Time) (string, error)
+```
+
+Seal returns `v` sealed with the first key. `expires` is the moment the value stops opening, to the second; the zero `time.Time` means it never expires, which is right for a value kept in a column and wrong for one in a link or a cookie. A nonzero time before 1970 is refused; a time already past is not, because `Seal` does not know the app's clock, and the value is `ErrSealExpired` when opened. Each call makes a different string for the same value, so two seals cannot be compared; compare the opened values. It returns an error, naming what to change, for a `Sealer` that `NewSealer` did not make, an `expires` before 1970, a value that cannot be encoded as JSON and one whose JSON is longer than `SealMaxLen`.
+
+### `Sealer.Open`
+
+```go
+func (s *Sealer[T]) Open(ctx context.Context, text string) (T, error)
+```
+
+Open returns the value sealed in `text`, if a key of the `Sealer` made it for this purpose and it has not expired. The expiry is read on the app's clock through `Now(ctx)`, so a test moves it with `bitetest.Clock`. The error is `ErrSealInvalid` for a value that is not good, whatever the reason, and `ErrSealExpired` for one that is good and ran out; the second is returned only after the value opened. Returned from a handler as it is, they are a 403 and a 410 problem+json that name no key, purpose or value; the text of the error, for the log, says what was wrong. It looks at no more text than a value of `SealMaxLen` seals to.
+
+### `ErrSealInvalid`
+
+```go
+var ErrSealInvalid error
+```
+
+ErrSealInvalid is a value that does not open: not made by this `Sealer`'s keys, changed, sealed for another purpose, not text `Seal` wrote, longer than `SealMaxLen` allows, or not a `T`. Find it with `errors.Is`. As an answer it is a 403 whose message says the value was changed, made for something else or made with a key the app no longer has, and nothing more; the error's own text names the reason for the log.
+
+### `ErrSealExpired`
+
+```go
+var ErrSealExpired error
+```
+
+ErrSealExpired is a value that is authentic and whose expiry has passed. Find it with `errors.Is`. As an answer it is a 410 that says to ask for a new one. It is returned only after the value opened, so a forged value is never told it expired.
+
+### `SealKeyLen`
+
+```go
+const SealKeyLen = 32
+```
+
+SealKeyLen is the length of a `Sealer` key. Generate one with `crypto/rand` and keep it out of the source.
+
+### `SealMaxLen`
+
+```go
+const SealMaxLen = 64 << 10
+```
+
+SealMaxLen is the most JSON a sealed value may encode to: 64 KiB. `Seal` refuses a larger value, and `Open` refuses, without decoding it, a string longer than such a value seals to.

@@ -237,6 +237,54 @@ users, err := usersFiltered.All(ctx, h.db, in.Path.OrgID, in.Query.Status, in.Qu
 
 A `?filter[status]=x` map is read by the handler into those arguments, and its allowed keys are the map key type's `Values`. Put the same conditions in a `NewFeed` or `NewPage` and the list pages. There is no filter language.
 
+## Identifiers that are not a sequence
+
+**Give a row an identifier a client cannot guess and an index can append to: make it with `bites.NewID(ctx)` or `bites.NewULID(ctx)`, and keep it in a `uuid` column.** A `bigserial` in a URL (`/orders/1043`) tells a client how many orders there are and where the next one is; a random version 4 UUID hides that and scatters every insert over the primary key index. Both generators write the time in milliseconds on the app's clock in the first 48 bits, so a row made later sorts after a row made earlier, and the rest is random ([ADR 0109](../adr/0109-a-public-id-is-a-uuid-version-7-or-a-ulid-made-on-the-apps-clock-and-ordered-by-when-it-was-made.md)).
+
+**Choose by how the identifier is shown.**
+
+| | `bites.NewID(ctx)`, a `uuid.UUID` | `bites.NewULID(ctx)`, a `bites.ULID` |
+|---|---|---|
+| Text | `0194f5a2-7c3e-7b1d-9a4e-5c6d7e8f9a0b`, 36 characters, lower case | `01ARZ3NDEKTSV4RRFFQ69G5FAV`, 26 characters, written upper case, read in either |
+| The API document | `format: uuid` | `format: ulid` with its pattern |
+| Pick it when | the identifier lives in Postgres and in other systems: a partner, a gateway or a generated client that expects a UUID | a person or a URL carries it: an order number read over the phone, a short link, a file name, a QR code |
+| A 400 says | `expected a UUID` | `expected a ULID: 26 characters of Crockford base32` |
+| Column | `uuid` | `uuid`, the same 16 bytes, so the index is as small and as ordered |
+
+An application whose identifiers are ULIDs still has a `uuid` column; only what the client sees differs. The two are never accepted for each other.
+
+```sql
+CREATE TABLE notes (
+	id   uuid PRIMARY KEY, -- or DEFAULT uuidv7() on Postgres 18, for a row a script inserts
+	body text NOT NULL
+);
+```
+
+```go
+type Note struct {
+	ID   uuid.UUID // bites.ULID in the same place for a ULID
+	Body string
+}
+
+var notes = pg.NewTable[Note]("notes")
+
+func (h *Notes) Create(ctx context.Context, in struct{ Body struct{ Body string } }) (bites.Created[Note], error) {
+	n, err := notes.Insert(ctx, h.db, Note{ID: bites.NewID(ctx), Body: in.Body.Body})
+	return bites.Created[Note]{Body: n}, err
+}
+```
+
+`pg` stores and reads both with no tag: pgx does a `uuid.UUID`, and `ULID` carries `Value` and `Scan`. A ULID over a `text` column passes `pg.Check` and reads back, but a write stores the 36 characters of uuid text, so use a `uuid` column.
+
+**What to know:**
+
+- **`ctx` is how a test fixes the time.** `bites.NewID(ctx)` reads `bites.Now(ctx)`, so under `bitetest.NewClock()` the identifiers carry the fixed time, and three rows created in one test sort in the order they were created because the counter in the identifier keeps them strictly increasing, with no sleep. Advance the clock and the next one carries the later time. A `ctx` of no app (`context.Background()`) uses the machine's clock.
+- **Do not use `uuid.New()` for a key.** It is version 4, random, and scatters the index. The identifier states when the row was made to the millisecond; if that must not show, use `uuid.NewV4()` and give up the order.
+- **Do not mix the app's identifiers and `uuidv7()` of the database in a list that must be ordered within one millisecond.** Each orders its own; across them the order inside a millisecond is not creation order.
+- **Order across instances is by time only.** Two instances in one millisecond interleave by the random bits. A total order across instances is a sequence the database owns.
+- **A zero identifier is an unset field.** `uuid.UUID{}` and `bites.ULID{}` are never made by the generators; a client that sends one gets a 404, as for any identifier no row has.
+- **One identifier per resource is a type of your own.** `bites` makes no `ID[User]`; `type UserID struct{ uuid.UUID }` registered with `bites.WithTextFormat[UserID]("uuid")` is read with `expected a UUID` and keeps a note's identifier out of a user's place.
+
 ## Seeding and factories
 
 **Load the data a development database starts from with `pg.Seed`**, from a main of its own, after the migrations:

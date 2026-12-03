@@ -28,6 +28,18 @@ _Avoid_: deep object, bracket syntax, nested query
 `Date`, a calendar date with no time of day and no zone, read and written as `YYYY-MM-DD` and described as `format: date`; it has no instant, so it has no `Time` method and `In(loc)` names the zone.
 _Avoid_: civil date type, date-only time
 
+**Route**:
+The `Route[In]` a route method returns, the one way to write the URL of that route (`route.URL(func(in *In) {...})`, or `Signer.SignURL` for a signed one) from the types of its own Input, so a `Location`, a link in a body or the path of a signed URL cannot drift from the route; it has no string name, the value is the name, and a mistake that depends on a value is a `*LinkError` ([ADR 0107](docs/adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)).
+_Avoid_: named route, route name, URL helper, path helper, reverse routing, URL generator
+
+**Identifier**:
+The key an application shows its clients, made by `bites.NewID(ctx)` (a version 7 `uuid.UUID`) or `bites.NewULID(ctx)` (a `ULID`) from the time on the app's clock and a counter, so it cannot be guessed and sorts in the order it was made; the UUID is for Postgres and other systems' vocabulary, the ULID for one a person or a URL carries, and both are kept in a `uuid` column ([ADR 0109](docs/adr/0109-a-public-id-is-a-uuid-version-7-or-a-ulid-made-on-the-apps-clock-and-ordered-by-when-it-was-made.md)).
+_Avoid_: public id, sequence number in a URL, random id, `uuid.New()` for a key, snowflake, KSUID, nanoid
+
+**ULID**:
+`bites.ULID`, a 128-bit identifier of 26 Crockford base32 characters (upper case written, either case read) whose first 48 bits are its time in milliseconds, read in every Section and a JSON body, described as `format: ulid` with a pattern, and stored as a `uuid` column; a text that is not one is a 400 saying `expected a ULID`.
+_Avoid_: ulid string, short id
+
 **Registered text type**:
 A type from another module that the app told the framework has a text form and an OpenAPI format, with `WithTextFormat[T](format)`; it decodes with its own `UnmarshalText` and says the format's sentence when a value does not.
 _Avoid_: custom scalar, type adapter
@@ -141,8 +153,16 @@ A Body type read as multipart/form-data and decoded into a struct before the han
 _Avoid_: multipart form, form upload, MultipartFormFiles
 
 **FormFile**:
-One file received by a Multipart body: its field name, the file name and content type the client sent (data, never a path), the bytes actually received, and an `Open` that returns a reader over this request's copy, in memory or in an unlinked temporary file. A FormFile works only while the handler runs; afterwards `Open` returns `ErrUploadClosed`.
+One file received by a Multipart body: its field name, the file name and content type the client sent (data, never a path, never checked), the media type of its first bytes (Sniffed), the bytes actually received, and an `Open` that returns a reader over this request's copy, in memory or in an unlinked temporary file. A FormFile works only while the handler runs; afterwards `Open` returns `ErrUploadClosed`.
 _Avoid_: file header, multipart.FileHeader, upload file
+
+**Sniffed type**:
+The media type bites names from the first 512 bytes of a file by its signature (`image/png`, `application/pdf`, `text/plain` for bytes with no binary byte, `application/octet-stream` for the rest), kept as `FormFile.Sniffed`. It is what a file is, where `ContentType` is what the client claimed. `Accept` on a file type checks it, and `SniffMediaType` gives it for an Upload part ([ADR 0044](docs/adr/0044-the-body-type-decides-how-a-body-is-read.md)).
+_Avoid_: detected type, real type, MIME check, magic bytes
+
+**Dimensions**:
+The pixels an image in a file field may have: the method `Dimensions() Dimensions` of a file type, with a required maximum width and height and optional minimums, read from the image's header and never by decoding it, so a decompression bomb is refused before it allocates. PNG, JPEG and GIF only.
+_Avoid_: image rules, size rules, ImageSize
 
 **File**:
 An output type: a file sent with its length, its validators (ETag, Last-Modified) and one Range from an `os.Root` or an `fs.FS` (so its name cannot name anything outside the directory), from an `Open` function that receives the request's context (a blob store), or from `Content` bytes in memory; it answers its own conditional requests.
@@ -382,7 +402,7 @@ _Avoid_: task, message, background job (a Worker is not one)
 
 **Job kind**:
 A name registered with `pgjobs.Register` with the Go type of its Jobs' arguments and the function that runs one; the `Kind[T]` it returns is the only way to enqueue them, so the arguments are checked by the compiler. It carries the defaults of its Jobs: their queue, attempts, timeout and back-off.
-_Avoid_: job type, handler name, task name
+_Avoid_: job type, handler name, task name, event, domain event, listener (a reaction to a change is one Job kind, enqueued in the change's transaction, [ADR 0112](docs/adr/0112-a-domain-event-is-a-function-that-enqueues-in-the-changes-transaction-and-the-framework-has-no-event-bus.md))
 
 **Job queue**:
 A name in `pgjobs.Options.Queues` with how many of its Jobs one instance runs at once. A Job kind belongs to one, and an enqueue may name another. It is a limit on workers, not a separate table.
@@ -414,7 +434,7 @@ _Avoid_: scheduled task, recurring job, cron job (that is `bites.Cron`)
 
 **Topic**:
 A set of Sockets that one published message reaches, framed once. Made with `NewTopic` and a Broker it reaches the Sockets of every instance of the application.
-_Avoid_: hub, room, channel, broadcaster
+_Avoid_: hub, room, channel, broadcaster, event bus, subscriber (a Topic reaches connected Sockets, not application code)
 
 **Topics**:
 A family of Topics named by a key known only at run time (a room per id, the frames of one User): each key is a Topic made when its first Socket subscribes and dropped when its last leaves, and `Publish(key, v)` reaches the key's Sockets on every instance even when this one has none ([ADR 0084](docs/adr/0084-a-name-made-from-data-is-a-key-of-a-topics-family.md)). A name the code knows is one Topic.
@@ -603,8 +623,16 @@ A value of the application's type kept for a browser across requests, sealed in 
 _Avoid_: session for a WebSocket's value (that is `Inbox`), session bag, flash
 
 **Signer**:
-The holder of the keys that signs a URL with an expiry (`Signer.Sign`) and checks one before the Input is decoded (the route option `SignedBy`): a link that must not be forged or kept past its time, never one that works once ([ADR 0101](docs/adr/0101-a-signed-url-carries-an-expiry-and-a-signature-and-is-checked-before-the-input-is-decoded.md)).
+The holder of the keys that signs a URL with an expiry (`Signer.Sign`, or `Signer.SignURL` for a typed route) and checks one before the Input is decoded (the route option `SignedBy`): a link that must not be forged or kept past its time, never one that works once ([ADR 0101](docs/adr/0101-a-signed-url-carries-an-expiry-and-a-signature-and-is-checked-before-the-input-is-decoded.md)).
 _Avoid_: signed route, presigned URL, token URL, Verifier (that is the function given to an auth Provider)
+
+**Sealer**:
+The holder of the keys that seals a value of the application's type for one purpose (`Sealer.Seal`) and opens it (`Sealer.Open`): a secret or tamper-evident value kept outside a session, such as a token in a URL, a refresh token in a column or a cookie of its own, as one base64url string with an optional expiry ([ADR 0108](docs/adr/0108-an-application-secret-is-sealed-with-aes-gcm-for-one-purpose-and-opened-with-any-key-it-has.md)).
+_Avoid_: encrypter, crypt, vault, cipher, MessageEncryptor, verifier (a Sealer hides and checks; a Signer only checks a URL)
+
+**Purpose**:
+The short name of what a sealed value is for, given to `NewSealer`; a value sealed for one purpose never opens as another ([ADR 0108](docs/adr/0108-an-application-secret-is-sealed-with-aes-gcm-for-one-purpose-and-opened-with-any-key-it-has.md)).
+_Avoid_: context, scope, salt, audience
 
 **Verifier**:
 The value of `modules/jwt` whose `Verify` method checks a token's algorithm, signature and claims and decodes the claims into the application's type; it is the verification function given to `BearerAuth` ([ADR 0062](docs/adr/0062-jwt-verification-is-a-module-whose-key-fixes-the-algorithm.md)).
@@ -661,6 +689,14 @@ _Avoid_: real IP middleware, proxy headers, proxy depth, trusted hops
 **Public host**:
 `Request.PublicHost`: the host, with its port, that the client asked for: the `X-Forwarded-Host` a trusted proxy wrote when the app says its proxies write it (`ForwardedHost`), the `Host` header otherwise. The `Host` header itself is what this hop was sent. With the public prefix (`Request.PublicPrefix`, the path a proxy strips, from `X-Forwarded-Prefix` under `ForwardedPrefix`) and the scheme it makes `Request.PublicURL` ([ADR 0025](docs/adr/0025-no-proxy-is-trusted-by-default.md)).
 _Avoid_: external host, real host, base path (for the prefix)
+
+**Client (of a Server)**:
+`bitetest.Client`, made by `Server.Client` or `bitetest.ActingAs`: a browser of a test Server that keeps the cookies the app sets, sends them back by a browser's rules and follows redirects when the Request says `Follow` ([ADR 0027](docs/adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)). Not the outbound `httpclient` module, and not a Client address.
+_Avoid_: cookie jar (for the type), test browser, session helper
+
+**Acting as**:
+`bitetest.ActingAs(srv, sessions, value)`: a Client signed in as `value` with no sign-in request, by saving the session the sign-in handler would save, through the application's own `Sessions`, so every Provider and Policy still runs ([ADR 0027](docs/adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)). It is a function of `bitetest` and nothing in the core turns a Policy off for it.
+_Avoid_: login helper, force login, impersonate, test user, auth bypass
 
 **Client address**:
 `Request.ClientAddr`: the peer of the connection or, when the peer is a trusted proxy, the rightmost address of `X-Forwarded-For` that is not a trusted proxy. The peer itself is the remote address.

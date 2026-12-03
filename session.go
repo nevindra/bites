@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nevindra/bites/internal/clock"
+	"github.com/nevindra/bites/internal/sessionhook"
 )
 
 // Sessions (ADR 0056): a value of the application's type T kept for a browser across requests,
@@ -604,4 +605,33 @@ func cutLine(b string) (string, string, bool) {
 		}
 	}
 	return "", "", false
+}
+
+// issuer is what a *Sessions[T] is to bitetest.ActingAs, through internal/sessionhook: it makes
+// the cookie of a session holding v with the Save a handler calls, on a's clock, and is reachable
+// from no package but bitetest.
+type issuer interface {
+	issue(a *App, v any) (Cookie, error)
+}
+
+func init() {
+	sessionhook.Issue = func(app, sessions, value any) (any, error) {
+		is, ok := sessions.(issuer)
+		if !ok {
+			return nil, fmt.Errorf("bites: %T is not a *bites.Sessions", sessions)
+		}
+		return is.issue(app.(*App), value)
+	}
+}
+
+// issue is Save on a new Session, with a context whose bites.Now is a's clock, so a Store that
+// judges expiry on it agrees with the requests of the app.
+func (s *Sessions[T]) issue(a *App, v any) (Cookie, error) {
+	t, ok := v.(T)
+	if !ok {
+		var zero T
+		return Cookie{}, fmt.Errorf("bites: the session value is a %T, and these Sessions keep a %T", v, zero)
+	}
+	ctx := context.WithValue(context.Background(), serviceAppKey{}, &a.info)
+	return Session[T]{s: s, clk: a.clk}.Save(ctx, t)
 }

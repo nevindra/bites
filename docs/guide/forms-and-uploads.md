@@ -111,7 +111,7 @@ It has the rules of an `Upload`: the route must state `MaxBody` (refused at Regi
 
 **A `Body` of type [`Multipart[T]`](../reference/input.md#multipart) is a `multipart/form-data` request decoded into a struct before the handler runs.** Ask one question to choose between it and an `Upload`: does the handler need the bytes while they arrive? If it streams a file to a store, checks a signature on the way, or takes a file larger than it can keep, the body is an `Upload`. If it wants the fields and the files together as values (a title and a photo, a CSV and its options), the body is a `Multipart[T]` ([ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md)).
 
-A text field is declared as in a `Form[T]`. A file field is a [`FormFile`](../reference/input.md#formfile), or a named struct that embeds one when the field must say what it accepts (`Accept` lists the media types and `MaxSize` the most bytes, both methods read once at Registration). A bare file is exactly one and required, `Opt[F]` is at most one, and `[]F` is any number under one name.
+A text field is declared as in a `Form[T]`. A file field is a [`FormFile`](../reference/input.md#formfile), or a named struct that embeds one when the field must say what it accepts (`Accept` lists the media types the content may be, `MaxSize` the most bytes and `Dimensions` the pixels of an image: three methods, read once at Registration). A bare file is exactly one and required, `Opt[F]` is at most one, and `[]F` is any number under one name.
 
 <!-- compiles: decls -->
 ```go
@@ -119,6 +119,9 @@ type CoverPhoto struct{ bites.FormFile }
 
 func (CoverPhoto) Accept() []string { return []string{"image/png", "image/jpeg"} }
 func (CoverPhoto) MaxSize() int64   { return 5 << 20 }
+func (CoverPhoto) Dimensions() bites.Dimensions {
+	return bites.Dimensions{MaxWidth: 4096, MaxHeight: 4096, MinWidth: 64, MinHeight: 64}
+}
 
 type NewListing struct {
 	Body bites.Multipart[struct {
@@ -151,10 +154,29 @@ Route it with `MaxBody` on the route or a group, as for an `Upload`: `app.Post("
 
 - **A file is valid only while the handler runs.** After the handler returns, `Open` and every reader from it return `ErrUploadClosed`, whether the file is small or large, so a goroutine that kept one fails the same way every time. A handler that wants the file after it returns (a queue, a worker) copies it inside the handler.
 - **Small files stay in memory and large ones go to a temporary file.** Up to 256 KiB of files a request, and 32 MiB for the whole app (`Limits.UploadMemory`), are kept in memory; a file that would pass either goes to an unlinked temporary file in `Limits.UploadDir` (`os.TempDir()` by default) and the client is told nothing. Both figures are judgements, not measurements of your workload. The framework closes the file when the request ends, so a panic or a crash leaves nothing in the directory. If the directory is on `tmpfs`, the start-up log warns that a file written there is memory.
-- **Mistakes are located and listed together.** `body.title` `required`, `body.cover` `required` for a missing file, `body.cover` `expected one file, got 2`, `body.cover` `the file must be sent as image/png or image/jpeg` (a 400: the type is the one the client declared for the part, so it guards against a mistake and not an attacker; read the first bytes in the handler when it matters), `body.price` `expected an integer`. A file over `MaxSize` is a 413 at `body.cover` and so is a text field over `Limits.MaxFieldBytes` (64 KiB) or all the text over `Limits.MaxFormBytes` (1 MiB).
+- **Mistakes are located and listed together.** `body.title` `required`, `body.cover` `required` for a missing file, `body.cover` `expected one file, got 2`, `body.cover` `the file must be image/png or image/jpeg, and its content is application/pdf` (a 400: see the next section), `body.cover` `the image is 5000 pixels wide, at most 4096 are allowed`, `body.price` `expected an integer`. A file over `MaxSize` is a 413 at `body.cover` and so is a text field over `Limits.MaxFieldBytes` (64 KiB) or all the text over `Limits.MaxFormBytes` (1 MiB).
 - **The other sections are decoded first.** A mistake in the path, the query, a header or a cookie is a 400 answered before a byte of the body is read, so a client that asked for `100-continue` never sends the body; the body mistakes are listed once those are right. `Validate` runs after the body is read and may call `Size` and `ContentType` of a file.
 - **The whole body is read before the handler.** A route that wants to refuse after the first field (a quota on the owner named in field one) pays for the whole body, where an `Upload` could stop at once.
 - `Name`, `FileName` and `ContentType` of a file are data the client sent, as for a `Part`.
+
+## Checking what a file is
+
+**`Accept` checks the bytes of the file, never its name or the type the client sent, because both are what an attacker types.** The first bytes are matched against the signatures of the types in [`SniffedTypes`](../reference/input.md#sniffedtypes) (PNG, JPEG, GIF, WebP, BMP, ICO, AVIF, HEIC, PDF, ZIP, gzip, MP3, WAV, Ogg, MP4, WebM, `text/plain` and `application/octet-stream`), so a PDF sent as `image/png` is a 400 at `body.cover` that says `its content is application/pdf`, and a PNG sent as `application/octet-stream` (what curl and many phones declare) passes. A file of a type you did not list is never kept in memory or on disk: it is refused on its first 32 KiB and the rest is discarded as it arrives.
+
+- **List the types, not the extensions.** A `.docx` or an `.xlsx` is a ZIP, so its type is `application/zip`; a CSV, a JSON document, an HTML page and an SVG are all `text/plain`. An `Accept` entry the sniffer cannot name (`text/csv`) is refused at Registration with the list it can, since it could never match. For text, list `text/plain` and check the rest in `Validate`. SVG is never an image here (it is text, and `image/*` does not admit it): a service that takes SVG must treat it as the script carrier it is.
+- **Bound the pixels with `Dimensions`.** `MaxWidth` and `MaxHeight` are required: only the header of the image is read, so a 33-byte PNG that declares 60000 by 60000 pixels is refused by the bound before anything is allocated for it. It applies to PNG, JPEG and GIF, the formats the standard library measures; WebP is not among them, so a `Dimensions` beside an `Accept` that lists anything else is refused at Registration.
+- **`f.Sniffed` is what the file is.** Use it to choose the extension of the key you store under, and `f.ContentType` only as what the client claimed. A file served back must still go out under the type of its key with `X-Content-Type-Options: nosniff`: the check says what a file starts as, not that it is harmless.
+- **An `Upload` has `bites.SniffMediaType`.** The framework does not check a part the handler reads. `typ, whole, err := bites.SniffMediaType(part)` reads at most 512 bytes, names the type, and returns a reader that yields the whole part again, so the handler refuses a type it does not store and passes `whole` to `Put` of the [storage module](./storage.md), with no buffering of the file.
+
+```go
+type Avatar struct{ bites.FormFile }
+
+func (Avatar) Accept() []string { return []string{"image/png", "image/jpeg"} }
+func (Avatar) MaxSize() int64   { return 2 << 20 }
+func (Avatar) Dimensions() bites.Dimensions {
+	return bites.Dimensions{MaxWidth: 2048, MaxHeight: 2048}
+}
+```
 
 ## Stating the limits an upload needs
 
@@ -206,7 +228,7 @@ POST /up: Up.Body is an Upload, but the route has no MaxBody: how much a route m
 - an `Upload` held by a JSON body, a list, or a text section;
 - a `BodyReader` with no `MaxBody`, on a `GET`, `HEAD` or `DELETE` route, or held by a JSON body or a list;
 - a `Multipart` with no `MaxBody`, on a `GET` route, of a type that is not a struct, held by a JSON body or a list, or beside an `Upload` in one Input;
-- a `FormFile` in a `Form`, a Query, a Header, a Path, a Cookie or a JSON body, a file field that is a pointer, a map, an array, a `[]byte`, a `*multipart.FileHeader` or an `io.Reader`, an `Accept` entry that is not a media type, and a `MaxSize` under 1 or over `MaxBody`;
+- a `FormFile` in a `Form`, a Query, a Header, a Path, a Cookie or a JSON body, a file field that is a pointer, a map, an array, a `[]byte`, a `*multipart.FileHeader` or an `io.Reader`, an `Accept` entry that is not a media type or that bites cannot tell by content, a `Dimensions` with no maximum, with a minimum over its maximum, or beside an `Accept` that lists more than PNG, JPEG and GIF, and a `MaxSize` under 1 or over `MaxBody`;
 - a `Limits.UploadMemory`, `MaxFieldBytes` or `MaxFormBytes` below zero, and a `Limits.UploadDir` that does not exist or cannot be written;
 - `MaxInFlight` or `MaxParts` with 0 or a negative number;
 - a `Form` on a `GET`, a pointer to a `Form`, and a `Null` field in a `Form`.

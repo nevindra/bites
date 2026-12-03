@@ -30,6 +30,7 @@ import (
 	"unsafe"
 
 	"github.com/nevindra/bites/internal/clock"
+	"github.com/nevindra/bites/internal/idgen"
 )
 
 // ErrClientGone is the cancel cause when the client disconnects.
@@ -85,11 +86,13 @@ type Ctx struct {
 	origin *Origin
 }
 
-// App is what a request's context knows of its app: the logger and the clock. The framework keeps
-// one for each app and a request points at it, so the Ctx holds one pointer for both.
+// App is what a request's context knows of its app: the logger, the clock and the generator of
+// identifiers (ADR 0109). The framework keeps one for each app and a request points at it, so the
+// Ctx holds one pointer for all.
 type App struct {
 	Log   *slog.Logger
 	Clock clock.Clock
+	IDs   *idgen.Gen
 }
 
 // Origin is the method a request came with and the pattern of the route it matched ("" before
@@ -129,6 +132,14 @@ func (c *Ctx) Request() (log *slog.Logger, method, route string) {
 func (c *Ctx) Clock() clock.Clock {
 	if c.app != nil {
 		return c.app.Clock
+	}
+	return nil
+}
+
+// IDs is the identifier generator of the request's app, or nil when SetRequest recorded none.
+func (c *Ctx) IDs() *idgen.Gen {
+	if c.app != nil {
+		return c.app.IDs
 	}
 	return nil
 }

@@ -29,6 +29,7 @@ const (
 	KindString
 	KindEnum
 	KindUUID
+	KindULID
 	KindTime
 	KindDate
 	KindBytes    // []byte or [N]byte, written as a base64 string
@@ -118,6 +119,8 @@ func Describe(t reflect.Type, o Options, dir Direction) (Shape, error) {
 		return Shape{Kind: KindUUID}, nil
 	case dateType:
 		return Shape{Kind: KindDate}, nil
+	case ulidType:
+		return Shape{Kind: KindULID}, nil
 	}
 	if o.Binary != nil && o.Binary(t) {
 		return Shape{Kind: KindDeclared, Declared: wire.JSONSchema{Type: "string", Format: "binary"}}, nil

@@ -25,6 +25,7 @@ import (
 	"github.com/nevindra/bites/internal/clock"
 	"github.com/nevindra/bites/internal/engine"
 	"github.com/nevindra/bites/internal/h1"
+	"github.com/nevindra/bites/internal/idgen"
 	"github.com/nevindra/bites/internal/jsoncodec"
 	"github.com/nevindra/bites/internal/openapi"
 	"github.com/nevindra/bites/internal/reqctx"
@@ -215,7 +216,7 @@ func WithNaming(p NamingPolicy) Option {
 // Cookie, and from a JSON body, with its own UnmarshalText; it is written with its own MarshalText;
 // the API document says `type: string` with the format given; and a value that does not decode is
 // told the format's sentence ("expected a UUID" for "uuid") instead of "expected a valid value".
-// A type the core already knows (time.Time, the standard library's uuid.UUID, Date) cannot be
+// A type the core already knows (time.Time, the standard library's uuid.UUID, Date, ULID) cannot be
 // registered, and neither can a type twice with two formats. Anything wrong is a panic from New
 // naming the line that registered the type.
 func WithTextFormat[T any](format string) Option {
@@ -313,7 +314,7 @@ func checkJSONSchema(t reflect.Type, s JSONSchema, a *App) error {
 
 var (
 	textMarshalerType = reflect.TypeFor[interface{ MarshalText() ([]byte, error) }]()
-	builtinTexts      = []reflect.Type{reflect.TypeFor[time.Time](), reflect.TypeFor[uuid.UUID](), reflect.TypeFor[Date]()}
+	builtinTexts      = []reflect.Type{reflect.TypeFor[time.Time](), reflect.TypeFor[uuid.UUID](), reflect.TypeFor[Date](), reflect.TypeFor[ULID]()}
 )
 
 func checkTextFormat(t reflect.Type, format string, have wire.Formats) error {
@@ -323,6 +324,8 @@ func checkTextFormat(t reflect.Type, format string, have wire.Formats) error {
 		return errors.New("the format is empty, which names no format: give the OpenAPI format, such as \"uuid\"")
 	case t.Kind() == reflect.Interface || t.Kind() == reflect.Pointer:
 		return errors.New("it is a " + t.Kind().String() + ", and the format belongs to the type a value has: register the concrete, non-pointer type")
+	case t == reflect.TypeFor[ULID]():
+		return errors.New("bites.ULID is read, written and described by the core as format \"ulid\" (ADR 0109): use it as it is, and register only a ULID type of another package")
 	case slices.Contains(builtinTexts, t):
 		return errors.New("the core already reads and describes it with a format of its own")
 	case !pt.Implements(textUnmarshalerType):
@@ -494,7 +497,7 @@ func New(opts ...Option) *App {
 	if a.clk == nil {
 		a.clk = clock.Real()
 	}
-	a.info = reqctx.App{Log: a.log, Clock: a.clk}
+	a.info = reqctx.App{Log: a.log, Clock: a.clk, IDs: new(idgen.Gen)}
 	a.runs.New = newRun(a)
 	a.limits.check()
 	a.given = a.limits
@@ -851,6 +854,10 @@ func (a *App) logSettings() {
 	log("errors listed in a 400", maxErrors, false)
 	a.formatless.Range(func(k, v any) bool {
 		t := k.(reflect.Type)
+		if t.Name() == "ULID" {
+			a.log.Info("bites: a ULID type of another package is read as text with no format: a value that does not decode is told \"expected a valid value\" and the API document says type string; use bites.ULID, which is read, written and described by the core (ADR 0109), or give the app bites.WithTextFormat["+t.String()+"](\"ulid\") to keep this type", "type", t.PkgPath()+"."+t.Name(), "first", v.(string))
+			return true
+		}
 		a.log.Info("bites: a uuid type is read as text with no format: a value that does not decode is told \"expected a valid value\" and the API document says type string; give the app bites.WithTextFormat["+t.String()+"](\"uuid\") for \"expected a UUID\" and format: uuid", "type", t.PkgPath()+"."+t.Name(), "first", v.(string))
 		return true
 	})

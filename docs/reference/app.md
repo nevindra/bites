@@ -340,6 +340,8 @@ TrustedProxies is what `WithTrustedProxies` takes. `Prefixes` are the networks t
 
 All the route methods of `App` take the same arguments: the pattern, the handler and the route options (`opts ...RouteOption`). A pattern follows `net/http.ServeMux` rules ([ADR 0018](../adr/0018-the-router-follows-servemux-rules.md)): `{name}` is a wildcard, `{name...}` matches the rest, `{$}` anchors the end of a subtree. Every wildcard must have a field of that name in the Input's `Path` section and every `Path` field a wildcard. A route registered at a line that conflicts with an earlier one is refused naming both lines.
 
+Every one returns the route's [`Route`](#route), the one way to write its URL; a caller with no use for it ignores the value.
+
 Allocations: a typed JSON request through any of these routes is 2 allocations, 3 when the handler uses the done channel of its context ([ADR 0003](../adr/0003-the-trade-budget.md)).
 
 Guide: [routing](../guide/routing.md) and [handlers](../guide/handlers.md). Decision: [ADR 0010](../adr/0010-one-input-struct-with-sections-by-field-name.md).
@@ -347,7 +349,7 @@ Guide: [routing](../guide/routing.md) and [handlers](../guide/handlers.md). Deci
 ### `App.Get`
 
 ```go
-func (a *App) Get[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption)
+func (a *App) Get[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
 Get registers a typed handler for GET and, unless a `Head` route says otherwise, for HEAD ([ADR 0018](../adr/0018-the-router-follows-servemux-rules.md)). A HEAD request to a GET route gets the head of the answer, with the same `Content-Length`, and no body. The Input of a GET route may not have a `Body` section: `GET /x: BodyOnGet.Body is a Body section, but a GET route has no request body`.
@@ -355,7 +357,7 @@ Get registers a typed handler for GET and, unless a `Head` route says otherwise,
 ### `App.Head`
 
 ```go
-func (a *App) Head[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption)
+func (a *App) Head[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
 Head registers a typed handler for HEAD, which then wins over the GET route's implicit HEAD. The body of its answer is not sent. A HEAD route may not have a `Body` section and may not return a `Stream`, `SSE` or `Events`: `HEAD /x: a HEAD route cannot return a stream: its answer has no body to stream`.
@@ -363,7 +365,7 @@ Head registers a typed handler for HEAD, which then wins over the GET route's im
 ### `App.Post`
 
 ```go
-func (a *App) Post[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption)
+func (a *App) Post[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
 Post registers a typed handler for POST. A POST route may have a `Body` section, read as the type decides ([input](./input.md#body-types)).
@@ -371,7 +373,7 @@ Post registers a typed handler for POST. A POST route may have a `Body` section,
 ### `App.Put`
 
 ```go
-func (a *App) Put[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption)
+func (a *App) Put[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
 Put registers a typed handler for PUT.
@@ -379,7 +381,7 @@ Put registers a typed handler for PUT.
 ### `App.Patch`
 
 ```go
-func (a *App) Patch[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption)
+func (a *App) Patch[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
 Patch registers a typed handler for PATCH. The field that a PATCH body may leave alone, set or clear is an `Opt[Null[T]]` ([`Null`](./input.md#null)).
@@ -387,7 +389,7 @@ Patch registers a typed handler for PATCH. The field that a PATCH body may leave
 ### `App.Delete`
 
 ```go
-func (a *App) Delete[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption)
+func (a *App) Delete[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
 Delete registers a typed handler for DELETE. Like GET and HEAD, a DELETE route may not have a `Body` section.
@@ -395,7 +397,7 @@ Delete registers a typed handler for DELETE. Like GET and HEAD, a DELETE route m
 ### `App.Options`
 
 ```go
-func (a *App) Options[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption)
+func (a *App) Options[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
 Options registers a typed handler for OPTIONS. A CORS preflight is answered by the `CORS` middleware before routing and never reaches a route ([middleware](./middleware.md#cors)); an OPTIONS request to a path with no OPTIONS route is answered by the engine with the `Allow` header.
@@ -403,10 +405,72 @@ Options registers a typed handler for OPTIONS. A CORS preflight is answered by t
 ### `App.Handle`
 
 ```go
-func (a *App) Handle[In, Out any](method, pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption)
+func (a *App) Handle[In, Out any](method, pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
 Handle registers a typed handler for any method token. A typed route always has a method, so an empty method panics, and so does one that is not an HTTP token (`invalid method "GE T" registered at file.go:N: a method is a token`). A method OpenAPI 3.1 has no name for (`PURGE`) is served but left out of the API document.
+
+### `Route`
+
+```go
+type Route[In any] struct{ /* unexported */ }
+```
+
+Route is the handle a route method returns: the one way to write the URL of a route the application registered, in a `Location` header, a link in a body or the path of a signed URL. `In` is the route's Input type, so the compiler checks that a parameter named in a fill function is a field of `In` with the type the field has. A route has no string name: the Route the registration returned is its name, so a route that does not exist cannot be linked to.
+
+Keep the Route in a variable or in a field of the type that serves the route, and assign it where the route is registered; a handler reads the field when it runs, so it may link to a route registered after it. The zero Route is no route: `URL` on it returns a `*LinkError` saying so. A Route is a small value, safe to copy and to use from many goroutines, and it works as soon as the route method returns, before the app serves. A request does not touch it, so allocations per request and memory per idle connection are unchanged.
+
+Guide: [linking to a route](../guide/routing.md#linking-to-a-route). Decision: [ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md).
+
+### `Route.URL`
+
+```go
+func (r Route[In]) URL(fill func(*In)) (string, error)
+```
+
+URL returns the path of the route with its query, for the values `fill` sets in a new Input:
+
+```go
+href, err := show.URL(func(in *ShowUser) { in.Path.ID = u.ID; in.Query.Expand = bites.Some(true) })
+```
+
+`fill` receives a zero Input and sets fields of its `Path` and `Query` sections. The result is the route's full pattern, the prefixes of its groups included, with each wildcard replaced by the escaped value of its `Path` field, then `?` and the `Query` as the route reads it ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)): a scalar as `name=value`, an unset `Opt` left out, a list as repeated keys, a `CSV` as one comma-separated value, a map as `name[key]=value`; a field that is not an `Opt` is written even when it is zero, because the route requires it. The keys are sorted, so the same values give the same URL.
+
+A path value is escaped as one segment, so `/`, `?`, `#`, a space and a non-ASCII byte reach the handler as written; a segment of only dots is written `%2E` and `%2E%2E`. A `{name...}` value is escaped by segment with its slashes kept; an empty one gives `/files/` and a trailing slash is kept.
+
+The URL is a path, not an absolute URL: bites does not know the public address of the application. In a handler give it to [`Request.PublicURL`](./middleware.md#requestpublicurl); where there is no request, write the origin in front. `fill` may be nil only for a route with no `Path` field.
+
+It returns an empty string and a `*LinkError` naming the route and the field when:
+
+- the Route is the zero value;
+- `fill` is nil and the route has a path parameter (a path parameter is not zero by default);
+- `fill` sets a field outside `Path` and `Query` (a `Header`, a `Cookie`, a `Body` or a Provider's field), which no URL carries;
+- a path value is empty, or a `{name...}` value has an empty segment (a leading slash or `//`), which the router would not match;
+- a `CSV` element holds a comma, a map key holds `[` or `]`, a required map has no member, or a float is NaN or infinite;
+- a field is of a type read with `UnmarshalText` that has no `MarshalText` to write it with;
+- the route is checked by [`SignedBy`](./security.md#signedby), whose URL needs a signature: use [`Signer.SignURL`](./security.md#signersignurl).
+
+It does not run `Validate` or any constraint on the values, so a value the route would answer 400 is written as given. A URL for a route with one path parameter and no query is 3 allocations (`TestBuildingTheURLOfARouteWithOnePathParameterAndNoQueryCostsThreeAllocations`). The route methods that return a Route are those of `App` and `Group` for a typed route; `WebSocket` and `Static` return none.
+
+### `LinkError`
+
+```go
+type LinkError struct {
+	Route  string
+	Field  string
+	Reason string
+}
+```
+
+LinkError is why a URL could not be built from a Route; find it with `errors.As`. `Route` is the label of the route, `GET /users/{id}`, and is empty for the zero Route. `Field` is the Go path of the field to blame, `ShowUser.Path.ID`, or empty when no one field is. `Reason` says what is wrong and what to change. `Error` is `bites: URL of GET /users/{id}: ShowUser.Path.ID: reason`.
+
+### `LinkError.Error`
+
+```go
+func (e *LinkError) Error() string
+```
+
+Error is `bites: URL of GET /users/{id}: ShowUser.Path.ID: reason`, without the route when `Route` is empty and without the field when `Field` is.
 
 ### `App.Group`
 
@@ -883,6 +947,32 @@ func Now(ctx context.Context) time.Time
 
 Now is the time on the clock of the app that `ctx`'s request belongs to, so a Provider, a middleware or a handler that checks a time against the request (a session's absolute lifetime, a token's expiry) moves with the clock a test moves with `WithClock`. It works on a context derived from the request's and on one kept after the request ended; on a Service's life (the `ctx` its `Start` receives) it is the app's clock too; on any other context, or a nil one, it is `time.Now()`. It costs no allocation.
 
+### `NewID`
+
+```go
+func NewID(ctx context.Context) uuid.UUID
+```
+
+NewID returns a new identifier for a row or a resource an application shows to its clients: a version 7 UUID (RFC 9562), a standard library `uuid.UUID` that every Section reads, a JSON body writes as lower case hyphenated text, the API document describes as `format: uuid` and a Postgres `uuid` column stores. Its first 48 bits are the time in milliseconds on the clock of the app `ctx` belongs to ([`Now`](#now): the one `WithClock` gave, so a test moves it), so an identifier made later sorts after one made earlier, in a b-tree index and in a list ordered by id; its other bits are a 12-bit counter and 62 random bits from `crypto/rand`, so one cannot be guessed from another.
+
+Identifiers made by one app, of this type and of [`NewULID`](#newulid), are strictly increasing, also inside one millisecond and on a clock a test never advances, and an app never makes the same one twice. A clock that reads up to a second before the last identifier keeps the order; one set back further is trusted, and what it makes sorts before. On a `ctx` that belongs to no app (`context.Background`, a nil one) it is `uuid.NewV7()` on the machine's clock. It is never the zero UUID, and it costs no allocation, about 50 ns. It states when the row was made to the millisecond: an application that must not show that uses `uuid.NewV4` and gives up the order. Do not use `uuid.New()` for a key: it is version 4, random, and scatters an index. Choose between this and a ULID by how the identifier is shown, by [ADR 0109](../adr/0109-a-public-id-is-a-uuid-version-7-or-a-ulid-made-on-the-apps-clock-and-ordered-by-when-it-was-made.md).
+
+<!-- compiles: decls -->
+
+```go
+func createNote(ctx context.Context, in struct{ Body struct{ Text string } }) (bites.Created[struct{ ID uuid.UUID }], error) {
+	return bites.Created[struct{ ID uuid.UUID }]{Body: struct{ ID uuid.UUID }{bites.NewID(ctx)}}, nil
+}
+```
+
+### `NewULID`
+
+```go
+func NewULID(ctx context.Context) ULID
+```
+
+NewULID returns a new [`ULID`](./input.md#ulid): 48 bits of the time in milliseconds on the clock of the app `ctx` belongs to, a 16-bit counter and 64 random bits, written as 26 upper case characters. It is ordered, strictly increasing, never zero, allocation-free and set back by the clock exactly as [`NewID`](#newid) is, and the two share one generator, so a test that moves the clock moves both. On a `ctx` that belongs to no app it is the bits of `uuid.NewV7()`, a ULID that sorts by time. It is stored as a Postgres `uuid` column.
+
 ### `ErrServerClosed`
 
 ```go
@@ -983,7 +1073,7 @@ A Group is made with `App.Group` or `Group.Group`. Do not copy it.
 ### `Group.Get`
 
 ```go
-func (g *Group) Get[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption)
+func (g *Group) Get[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
 Get registers a typed handler for GET (and HEAD) `prefix+pattern`. See [`App.Get`](#appget).
@@ -991,7 +1081,7 @@ Get registers a typed handler for GET (and HEAD) `prefix+pattern`. See [`App.Get
 ### `Group.Head`
 
 ```go
-func (g *Group) Head[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption)
+func (g *Group) Head[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
 Head registers a typed handler for HEAD `prefix+pattern`. See [`App.Head`](#apphead).
@@ -999,7 +1089,7 @@ Head registers a typed handler for HEAD `prefix+pattern`. See [`App.Head`](#apph
 ### `Group.Post`
 
 ```go
-func (g *Group) Post[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption)
+func (g *Group) Post[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
 Post registers a typed handler for POST `prefix+pattern`. See [`App.Post`](#apppost).
@@ -1007,7 +1097,7 @@ Post registers a typed handler for POST `prefix+pattern`. See [`App.Post`](#appp
 ### `Group.Put`
 
 ```go
-func (g *Group) Put[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption)
+func (g *Group) Put[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
 Put registers a typed handler for PUT `prefix+pattern`. See [`App.Put`](#appput).
@@ -1015,7 +1105,7 @@ Put registers a typed handler for PUT `prefix+pattern`. See [`App.Put`](#appput)
 ### `Group.Patch`
 
 ```go
-func (g *Group) Patch[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption)
+func (g *Group) Patch[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
 Patch registers a typed handler for PATCH `prefix+pattern`. See [`App.Patch`](#apppatch).
@@ -1023,7 +1113,7 @@ Patch registers a typed handler for PATCH `prefix+pattern`. See [`App.Patch`](#a
 ### `Group.Delete`
 
 ```go
-func (g *Group) Delete[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption)
+func (g *Group) Delete[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
 Delete registers a typed handler for DELETE `prefix+pattern`. See [`App.Delete`](#appdelete).
@@ -1031,7 +1121,7 @@ Delete registers a typed handler for DELETE `prefix+pattern`. See [`App.Delete`]
 ### `Group.Options`
 
 ```go
-func (g *Group) Options[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption)
+func (g *Group) Options[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
 Options registers a typed handler for OPTIONS `prefix+pattern`. See [`App.Options`](#appoptions).
@@ -1039,7 +1129,7 @@ Options registers a typed handler for OPTIONS `prefix+pattern`. See [`App.Option
 ### `Group.Handle`
 
 ```go
-func (g *Group) Handle[In, Out any](method, pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption)
+func (g *Group) Handle[In, Out any](method, pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
 Handle registers a typed handler for `method` and `prefix+pattern`. See [`App.Handle`](#apphandle).

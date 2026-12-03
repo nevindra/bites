@@ -107,6 +107,71 @@ digest.Cron("daily-digest", "0 9 * * mon-fri", jakarta, Digest{})
 
 The instance that first records a period enqueues its job, in one transaction, so a period is one job however many instances look; the job then runs, retries and fails as any other. A period that every instance missed while they were all stopped runs once when the first starts.
 
+## A change that has several reactions
+
+**When one change must be followed by several things (a mail, an audit row, a search index, a message to the clients who are watching), write one function for the change, enqueue one job of each kind in its transaction, and call that function from every place that makes the change.** There is no event to declare and no listener to register: the Laravel listener, the Rails `after_commit` callback and the Django `on_commit` hook all exist to run work after a commit that a callback deep inside a transaction cannot see, and here the transaction is a value in the signature ([ADR 0112](../adr/0112-a-domain-event-is-a-function-that-enqueues-in-the-changes-transaction-and-the-framework-has-no-event-bus.md)).
+
+```go
+// Users is every way the application makes a user. Its Kinds are given when it is built, so a
+// reaction that is missing is a field the compiler finds.
+type Users struct {
+	welcome *pgjobs.Kind[Welcome]
+	audit   *pgjobs.Kind[Audit]
+	index   *pgjobs.Kind[IndexUser]
+	live    *bites.Topic[UserJoined] // the clients watching the user list, on every instance
+}
+
+// SignUp writes the user and enqueues what must follow, all in tx. The caller commits.
+func (u *Users) SignUp(ctx context.Context, tx pgx.Tx, email string) (User, error) {
+	user, err := insertUser(ctx, tx, email) // the change
+	if err != nil {
+		return User{}, err
+	}
+	if err := writeAuditRow(ctx, tx, "user.signed-up", user.ID); err != nil { // part of the change: commits or rolls back with it
+		return User{}, err
+	}
+	if _, err := u.welcome.Enqueue(ctx, tx, Welcome{UserID: user.ID}); err != nil { // runs once the change has committed, and survives a crash
+		return User{}, err
+	}
+	if _, err := u.index.Enqueue(ctx, tx, IndexUser{UserID: user.ID}); err != nil {
+		return User{}, err
+	}
+	return user, nil
+}
+```
+
+**Say which of four things each reaction is, and use the tool of that kind:**
+
+- **Part of the change** (an audit row, a counter, a row in a table of the same database): a statement or a function with the same `tx`. It commits or rolls back with the change, and a failure returns to the caller.
+- **Work that must happen once the change has committed, even if the instance dies**: a `Kind`, enqueued in `tx` as above. The job is stored if and only if the change commits and no worker claims it before; it runs at least once, so its handler is idempotent. If one of the enqueues fails the function returns the error, the caller rolls back, and none of the others was stored.
+- **A message to clients connected now**: `Publish` on the Topic after `tx.Commit` returns nil, so no client hears of a change that rolled back. With a Broker it reaches every instance. A message is not kept, and a crash between the commit and the publish loses it, as a client that was not connected misses it, so what a client needs later is read from the database.
+- **A reaction in this process that may be lost** (drop a cache entry): the line after `tx.Commit` returns nil. If losing it would matter, it is the second kind.
+
+```go
+func signUp(users *Users, pool *pgxpool.Pool) func(context.Context, SignUpInput) (bites.Created[User], error) {
+	return func(ctx context.Context, in SignUpInput) (bites.Created[User], error) {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			return bites.Created[User]{}, err
+		}
+		defer tx.Rollback(ctx)
+		user, err := users.SignUp(ctx, tx, in.Body.Email)
+		if err != nil {
+			return bites.Created[User]{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return bites.Created[User]{}, err
+		}
+		if err := users.live.Publish(UserJoined{ID: user.ID}); err != nil { // after the commit: nobody hears of a user who was rolled back
+			slog.WarnContext(ctx, "the sign-up is stored and the message to the watchers was not sent", "user", user.ID, "err", err)
+		}
+		return bites.Created[User]{Body: user}, nil
+	}
+}
+```
+
+The admin route, the import job and the test that make a user call `users.SignUp` too, so a reaction added to the function is a reaction of all of them; a second place that inserts a user without calling it is the mistake no registry would catch either, and a code search for `insertUser` shows it. A test reads the jobs with `pgjobstest.Enqueued` for each kind and runs them with `RunDue` ([Testing](#testing)); `TestSeveralKindsEnqueuedInOneTransactionAreAllStoredOrNoneIsAndRunOnlyAfterTheCommit` in the module holds the all-or-none of the enqueues.
+
 ## Queues and how many run at once
 
 **`Options.Queues` names the queues and how many of each one instance runs at once**: `{"default": 10}` when it is empty. Give a slow kind its own queue so it cannot take every worker:

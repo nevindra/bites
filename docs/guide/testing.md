@@ -144,6 +144,85 @@ Content-Type: application/problem+json
 
 Name tests as sentences about behaviour, as above; they read as the specification of the route.
 
+## Testing as a signed-in user, with cookies and redirects
+
+**A test about a route, not about signing in, acts as a user: [`bitetest.ActingAs`](../reference/bitetest.md#bitetestactingas) returns a [`Client`](../reference/bitetest.md#bitetestclient) that is already signed in, and every request it sends runs the app's own Providers and Policies.** `Server.Do` keeps nothing between requests; a `Client` is a browser that keeps the cookies the app sets, and sends them back as a browser does.
+
+<!-- compiles -->
+```go
+package orders_test
+
+import (
+	"bytes"
+	"context"
+	"testing"
+
+	bites "github.com/nevindra/bites"
+	"github.com/nevindra/bites/bitetest"
+)
+
+type Login struct{ UserID int64 }
+
+type User struct{ ID int64 }
+
+var sessions = bites.NewSessions[Login](bites.SessionOptions{Keys: [][]byte{bytes.Repeat([]byte{7}, 32)}})
+
+func newApp() *bites.App {
+	app := bites.New()
+	app.Provide(sessions.Load)
+	app.Provide(func(_ context.Context, _ bites.Request, d struct{ Session bites.Session[Login] }) (User, error) {
+		if d.Session.IsNew() {
+			return User{}, bites.Unauthorized("sign in first")
+		}
+		return User{ID: d.Session.Value.UserID}, nil
+	})
+	adminOnly := bites.Policy(func(_ context.Context, _ bites.Request, d struct{ User User }) error {
+		if d.User.ID != 1 {
+			return bites.Forbidden("admins only")
+		}
+		return nil
+	})
+	app.Get("/admin", func(_ context.Context, in struct{ User User }) (User, error) { return in.User, nil }, adminOnly)
+	app.Get("/old", func(context.Context, struct{}) (bites.Redirect, error) {
+		return bites.Redirect{Status: 302, Location: "/admin"}, nil
+	}, bites.Public())
+	return app
+}
+
+func TestOnlyTheAdminReachesTheAdminPage(t *testing.T) {
+	srv := bitetest.Start(t, newApp())
+	admin := bitetest.ActingAs(srv, sessions, Login{UserID: 1})
+	member := bitetest.ActingAs(srv, sessions, Login{UserID: 2})
+
+	if r := admin.Do(bitetest.Request{Method: "GET", Target: "/admin"}); r.Status != 200 {
+		t.Fatalf("admin: %d %s", r.Status, r.Text())
+	}
+	if r := member.Do(bitetest.Request{Method: "GET", Target: "/admin"}); r.Status != 403 {
+		t.Fatalf("member: %d %s", r.Status, r.Text())
+	}
+	if r := srv.Client().Do(bitetest.Request{Method: "GET", Target: "/admin"}); r.Status != 401 {
+		t.Fatalf("a browser that is signed out: %d %s", r.Status, r.Text())
+	}
+}
+
+func TestAFollowedRedirectKeepsTheSession(t *testing.T) {
+	srv := bitetest.Start(t, newApp())
+	admin := bitetest.ActingAs(srv, sessions, Login{UserID: 1})
+
+	r := admin.Do(bitetest.Request{Method: "GET", Target: "/old", Follow: true})
+
+	if r.Status != 200 || len(r.Redirects) != 1 || r.Redirects[0].Get("Location") != "/admin" {
+		t.Fatalf("%d %s, redirects %+v", r.Status, r.Text(), r.Redirects)
+	}
+}
+```
+
+`ActingAs` does not skip the sign-in's checks by turning a Policy off, and the framework has no such switch: it saves the session the sign-in handler would save, with the app's own keys and `SessionStore`, and sends its cookie. Give it the `Sessions` the app loads (the generated `-auth` application makes them in one function, `newSessions`, for `main` and the tests alike), or one made with the same `Keys`, `Cookie` name and `Store`; with others the cookie does not open and the Client is a signed-out browser. The value is what the sign-in handler saves, and what a Provider looks up from it (the user's row) must exist. A test of the sign-in itself still sends it, through `Client.Do`, and the Client keeps the cookie the answer sets.
+
+A Client keeps and sends cookies by a browser's rules, judged on the app's `Clock`: advance the `Clock` past a session's `MaxAge` and the next request is signed out. `Client.Cookies()` and `Client.Cookie(name)` read what it holds, for a test that the app set or deleted a cookie. A `Cookie` of a Request's own `Header` is sent as given and the jar adds the other names; `Client.Header` is sent with every request, which is where a test of an app behind [`bites.CSRF`](../reference/security.md#csrf) puts the `Sec-Fetch-Site: same-origin` a page's own fetch sends. A `Set-Cookie` a browser would refuse fails the test with the reason, as in a browser it is dropped without a word.
+
+**A redirect is answered as it is, so a test of the redirect sees its status and `Location`; set `Follow` to get the page behind it.** `Follow` follows 301, 302, 303, 307 and 308 up to ten times, with the cookies each hop set, and `Response.Redirects` holds the hops. A 303, and a 301 or 302 to a POST, become a GET with no body. A loop, a redirect with no `Location` and a redirect to a host the Server does not answer for fail the test, the first with the chain. A route that reads a Bearer token or an API key is acted as by sending a token the app's own code minted in `Header`, since a header is what the Request already sends.
+
 ## Moving time
 
 **Give the app a [`bitetest.Clock`](../reference/bitetest.md#bitetestclock) and a timeout is reached by advancing it, with nothing to sleep for.** [`bitetest.NewClock()`](../reference/bitetest.md#bitetestnewclock) reads 2026-01-01 00:00:00 UTC and moves only when `Advance` is called. Pass it with [`WithClock`](../reference/app.md#withclock) before the app starts.

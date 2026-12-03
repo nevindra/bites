@@ -779,12 +779,14 @@ func (c *compiler) textField(kind secKind, fpath string, t reflect.Type, off uin
 	return tf, nil
 }
 
-// noteFormatless records a text field whose type is a uuid of a package other than the standard
+// noteFormatless records a text field whose type is a uuid, or a ULID, of a package other than the standard
 // library's, which the core reads as a plain TextUnmarshaler: a value that does not decode is told
 // "expected a valid value" and the document says string with no format. The app says so once per
 // type when it starts, with the option that fixes it (WithTextFormat), since nothing else would.
 func (c *compiler) noteFormatless(t reflect.Type, fpath string) {
-	if t.Name() != "UUID" || t.PkgPath() == "uuid" || !strings.Contains(t.PkgPath(), "uuid") {
+	uuidLike := t.Name() == "UUID" && t.PkgPath() != "uuid" && strings.Contains(t.PkgPath(), "uuid")
+	ulidLike := t.Name() == "ULID" && strings.Contains(t.PkgPath(), "ulid")
+	if !uuidLike && !ulidLike {
 		return
 	}
 	if _, ok := c.a.formats[t]; ok {

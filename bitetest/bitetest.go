@@ -175,6 +175,13 @@ type Request struct {
 	JSON any
 	// Remote is the client address the server sees; "203.0.113.9:4000" if empty.
 	Remote string
+	// Follow makes Client.Do follow redirects (301, 302, 303, 307, 308) as a browser does, up to
+	// ten, and answer the last response, with the ones it followed in its Redirects. A 301 or 302
+	// to a POST, and a 303, become a GET with no body; a 307 and a 308 keep the method and body.
+	// False answers the redirect itself, which is what a test of the redirect wants. Only a
+	// Client follows, since a redirect is followed with the cookies it set on the way: Follow on
+	// Server.Do or OpenEvents fails the test.
+	Follow bool
 }
 
 // Response is one response read back. Header names are lower-cased.
@@ -185,6 +192,9 @@ type Response struct {
 	Header map[string][]string
 	// Body is the body bytes, with a chunked body decoded.
 	Body []byte
+	// Redirects are the redirect responses a Client followed to reach this one (Request.Follow),
+	// first to last, each with its Location; nil when none was followed.
+	Redirects []Response
 
 	app *bites.App // the app that answered, whose codec JSON reads with; nil for a Response built by hand
 }

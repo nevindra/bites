@@ -1,6 +1,6 @@
 # Security
 
-**Put security headers on every answer, authenticate with a Bearer token (a JWT through the `jwt` module), Basic auth or an API key through a Provider, limit requests per client or per user, keep a `Session` in a sealed cookie, and refuse cross-site forgeries.**
+**Put security headers on every answer, authenticate with a Bearer token (a JWT through the `jwt` module), Basic auth or an API key through a Provider, limit requests per client or per user, keep a `Session` in a sealed cookie, seal what the application keeps secret, and refuse cross-site forgeries.**
 
 **Reference:** [Security](../reference/security.md), [`jwt`](../reference/jwt.md), [`password`](../reference/password.md) · **Design:** [Security](../design/security.md)
 
@@ -569,22 +569,25 @@ type fileIn struct {
 
 func serveFile(ctx context.Context, in fileIn) (string, error) { return in.Query.Name, nil }
 
-func fileApp(key []byte) (*bites.App, *bites.Signer) {
+func fileApp(key []byte) (*bites.App, *bites.Signer, bites.Route[fileIn]) {
 	signer := bites.NewSigner(key)
 	app := bites.New()
 	// The signature is the check: whoever holds a link signer made may follow it, so the route
 	// runs no policy of its own.
-	app.Get("/files/{id}", serveFile, bites.SignedBy(signer), bites.Public())
-	return app, signer
+	file := app.Get("/files/{id}", serveFile, bites.SignedBy(signer), bites.Public())
+	return app, signer, file
 }
 
-// fileLink is the link to put in a mail: good for 15 minutes.
-func fileLink(signer *bites.Signer, id int64, name string) (string, error) {
-	return signer.Sign("GET", fmt.Sprintf("/files/%d", id), url.Values{"name": {name}}, time.Now().Add(15*time.Minute))
+// fileLink is the link to put in a mail: good for 15 minutes. The Route the route method returned
+// says the method, the path and the query that are signed.
+func fileLink(signer *bites.Signer, file bites.Route[fileIn], id int64, name string) (string, error) {
+	return signer.SignURL(file, func(in *fileIn) { in.Path.ID = id; in.Query.Name = name }, time.Now().Add(15*time.Minute))
 }
 ```
 
-`Sign` returns `/files/7?name=a.pdf&expires=1767225600&signature=...`. The expiry is required and is the moment the link stops, as a `time.Time`; there is no link that lasts for ever and no default. A request whose URL is changed in any way (another id, another value, an added parameter, another method, a later expiry) is a **403**; one with a good signature past its expiry is a **410** that says when it expired, so your page can offer a new link. The 403 does not say which part was wrong. The expiry is read on the app's clock, so a test moves it:
+`SignURL` takes the `Route` that the route method returned ([routing](./routing.md#linking-to-a-route)), so the signed method, path and query are the route's own, and it is refused when the route is not `SignedBy` or is `SignedBy` another `Signer`. `Sign(method, path, query, expires)` is the same signing for a path no `Route` names, a mounted handler or a `Static` prefix.
+
+`SignURL` returns `/files/7?name=a.pdf&expires=1767225600&signature=...`. The expiry is required and is the moment the link stops, as a `time.Time`; there is no link that lasts for ever and no default. A request whose URL is changed in any way (another id, another value, an added parameter, another method, a later expiry) is a **403**; one with a good signature past its expiry is a **410** that says when it expired, so your page can offer a new link. The 403 does not say which part was wrong. The expiry is read on the app's clock, so a test moves it:
 
 <!-- compiles: decls -->
 ```go
@@ -627,6 +630,54 @@ func resetLink(signer *bites.Signer, userID, passwordHash string) (string, error
 ```
 
 `bites new -auth` writes this whole flow into a new application, the stamp compared under a row lock so two uses at once change the password once ([New application](./new-application.md#signing-in)). A confirmation link names the address it confirms and does nothing when it is already confirmed. A link that does something on GET (an unsubscribe) is followed by scanners: let it open a page whose button is a signed POST. Single use kept by the framework is not provided: it needs a store every instance shares, and the application's own table of tokens does it better.
+
+## Sealed values
+
+**What the application must keep secret or tamper-evident, outside a session, is a value you seal with a [`Sealer`](../reference/security.md#sealer).** A token in a URL that names an invitation, an OAuth refresh token or an API secret stored in a column, a cookie of your own: each is one string that shows nothing and cannot be changed. Make one `Sealer` for each use, from keys of 32 random bytes kept outside the source, and a purpose that says what the value is for. The purpose is required, and a value sealed for one purpose does not open as another, so an invitation token cannot be replayed as an email-change token.
+
+<!-- compiles: decls -->
+```go
+// Invite is what an invitation link holds: the team it joins and the address it was sent to.
+type Invite struct {
+	TeamID int64  `json:"team_id"`
+	Email  string `json:"email"`
+}
+
+// invites is made once, at start: it refuses a missing or short key and an empty purpose then.
+func newInvites(key []byte) *bites.Sealer[Invite] {
+	return bites.NewSealer[Invite]("team-invite", key)
+}
+
+// inviteLink is the text to put in a mail: good for a week.
+func inviteLink(invites *bites.Sealer[Invite], teamID int64, email string) (string, error) {
+	return invites.Seal(Invite{TeamID: teamID, Email: email}, time.Now().Add(7*24*time.Hour))
+}
+
+type acceptIn struct {
+	Query struct{ Token string }
+}
+
+// accept returns the error as it is: a value that does not open is a 403 and an expired one a 410,
+// both problem+json that name nothing secret.
+func accept(invites *bites.Sealer[Invite]) func(context.Context, acceptIn) (string, error) {
+	return func(ctx context.Context, in acceptIn) (string, error) {
+		invite, err := invites.Open(ctx, in.Query.Token)
+		if err != nil {
+			return "", err
+		}
+		return invite.Email, nil
+	}
+}
+```
+
+- **Sealed is secret and signed at once.** The value is AES-256-GCM over its JSON and its expiry, written as base64url, so it is safe in a URL, a cookie, a form field and a text column. A holder cannot read it or change a byte of it. There is no signed-but-readable form: a link whose parts the client must see is a [signed URL](#signed-links), which is the one way to sign.
+- **The type is the contract.** `Sealer[T]` seals the JSON of a `T` and `Open` gives a `T` back; a value that no longer decodes as `T` (the type changed since it was sealed) is invalid, and the error says so in the log. For a plain string, use `Sealer[string]`.
+- **The expiry is the second argument, and zero means never.** Give a link or a cookie a time, as `time.Now().Add(time.Hour)`. The zero `time.Time` is for a value kept in a column until you replace it, a refresh token for example: it never expires, and nothing else limits it. `Open` reads the expiry on the app's clock, so a test moves it with `bitetest.Clock`.
+- **Two errors, told apart with `errors.Is`.** `ErrSealInvalid` is a value that is not good: changed, sealed for another purpose, too long, made with a key you no longer have. `ErrSealExpired` is a good value that ran out, and is returned only after it opened, so a forged value is never told it expired. Returned from a handler as they are, they are a 403 and a 410 problem+json that name no key, no purpose and no value. The text of the error, for your log, says which of the reasons it was; a message about a key you do not have is the sign that a key was dropped too soon.
+- **Rotate keys as you do for sessions.** `bites.NewSealer[Invite]("team-invite", newKey, oldKey)` seals with `newKey` and still opens what `oldKey` sealed: the value carries the id of its key, so opening tries one key and not each. Drop `oldKey` once the last value it sealed has expired. For a value with no expiry, read each row, open it and seal it again before the key goes, since a dropped key makes its values invalid for good.
+- **One purpose, one `Sealer`, one name.** The same keys may serve several `Sealer`s, because the key each value is sealed with is derived from the key and the purpose, but two uses that share a purpose and a type open each other's values. Name the purpose after the use (`"email-change"`, `"oauth-refresh-token"`), and use a key of its own where you can, not the one for `NewSessions` or `NewSigner`: those keys open nothing a `Sealer` made, and the other way round, but one key for one job is what stays right.
+- **A sealed value is a bearer token, not a revocable one.** Whoever holds the string may present it until it expires, as often as they like. A value that must work once or be revoked one at a time is a row in a table, and what you seal is its id. A value is at most `SealMaxLen` (64 KiB) of JSON, and a cookie holds far less (4 KiB): seal an id, not a document.
+- **Sealing is not hashing.** A password is hashed with [`password`](../reference/password.md), which cannot be reversed. A refresh token you must send to another service again is sealed, because you need the value back.
 
 ## Putting it together
 

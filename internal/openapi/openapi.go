@@ -405,6 +405,8 @@ func (g *gen) buildKind(t reflect.Type, sh jsoncodec.Shape) (Schema, error) {
 			s["format"] = sh.Format
 		}
 		return s, nil
+	case jsoncodec.KindULID:
+		return Schema{"type": "string", "format": "ulid", "pattern": wire.ULIDPattern, "minLength": wire.ULIDLen, "maxLength": wire.ULIDLen}, nil
 	case jsoncodec.KindUUID:
 		return Schema{"type": "string", "format": "uuid"}, nil
 	case jsoncodec.KindTime:

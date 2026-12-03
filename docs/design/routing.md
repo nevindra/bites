@@ -35,6 +35,8 @@ A typed route always has a method. A plain `http.Handler` is mounted by `stdhttp
 6. **A `Use` or `Provide` that would not reach an existing route or child group is refused at Registration.** A group is sealed by its first route or child group, and a late call panics naming its own line, the line that sealed the scope and "move it above"; app-level `Use` is exempt because it is read at request time, app-level `Provide` is not. The options spelling cannot be late. Routes, groups and middleware cannot be added once the app serves. [ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)
 7. **A plain `http.Handler` is served by `stdhttp.Mount` as a slow path outside the allocation budget, from a package of its own.** Each such request builds an `*http.Request` and a `ResponseWriter` and runs the handler on a goroutine, so it can stream and flush; a mounted GET allocates 32 times against the typed request's 2. The other way, `stdhttp.Handler(app)` serves the whole app as an `http.Handler` by writing each request to it over a connection in memory (64 allocations a typed GET), for a `net/http` service moving route by route and for tests written with `httptest`. The core never imports `net/http` (a test checks it), and `stdhttp` is the only package that does. [ADR 0019](../adr/0019-plain-http-handlers-are-a-slow-path.md)
 
+8. **A route method returns a typed `Route`, and its URL is built from the route's own Input type.** `route.URL(func(in *In) {...})` sets the fields of the `Path` and `Query` sections and returns the pattern with the group prefixes, each wildcard escaped as one segment, and the query as the route reads it; a route that does not exist, a field that is not there or a value of the wrong type does not compile, and a route has no string name. The URL is a path, because the public origin is per request (`Request.PublicURL` adds it); a mistake that depends on a value (an empty segment, a `fill` that sets a Header or a Body, a `SignedBy` route's plain URL) is a `*LinkError` naming the field; `Signer.SignURL` signs a route's URL for the route's own method. [ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)
+
 ## Decisions
 
 | ADR | What it decides |
@@ -42,10 +44,12 @@ A typed route always has a method. A plain `http.Handler` is mounted by `stdhttp
 | [0018](../adr/0018-the-router-follows-servemux-rules.md) | ServeMux's pattern syntax, matched by our own stricter router |
 | [0019](../adr/0019-plain-http-handlers-are-a-slow-path.md) | a plain `http.Handler` is a slow path in its own package, and so is the app served as one |
 | [0048](../adr/0048-groups-and-the-order-things-run-in.md) | groups with options, the fixed order of steps and sealed scopes |
+| [0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md) | a route method returns a `Route[In]`; `Route.URL` writes its URL from the Input type, `Signer.SignURL` signs it, `*LinkError` says what is wrong |
 
 ## Open questions
 
 - **A mounted route appears in the API document and cannot be left out**, because no route option does that; and `Hijack`, trailers, 1xx responses and per-request deadlines are not supported over the engine ([ADR 0019](../adr/0019-plain-http-handlers-are-a-slow-path.md), [reference](../reference/stdhttp.md)).
 - **The rule refuses harmless code**, such as a late `Provide` of a type no earlier route asks for, and app-level `Provide` still depends on call order ([ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)).
+- **A zero value that is valid is not caught.** `Route.URL` with an `int64` `Path` field left unset builds `/users/0`, and a URL is not checked against `Validate`; `WebSocket` and `Static` return no Route ([ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)).
 - **Host patterns** are absent from the first versions ([ADR 0018](../adr/0018-the-router-follows-servemux-rules.md)).
 - **Net/http's size.** Importing it adds a few megabytes to a stripped binary, which only an app that makes no HTTP calls saves ([ADR 0019](../adr/0019-plain-http-handlers-are-a-slow-path.md)).

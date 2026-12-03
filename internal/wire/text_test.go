@@ -342,7 +342,7 @@ func (f *foreignID) UnmarshalText(b []byte) error {
 
 func TestATypeRegisteredWithAFormatSaysTheFormatsSentenceWhenItDoesNotDecode(t *testing.T) {
 	typ := reflect.TypeFor[foreignID]()
-	for format, want := range map[string]string{"uuid": "expected a UUID", "date": "expected a date as YYYY-MM-DD", "ulid": "expected a valid ulid"} {
+	for format, want := range map[string]string{"uuid": "expected a UUID", "date": "expected a date as YYYY-MM-DD", "ksuid": "expected a valid ksuid", "ulid": "expected a ULID: 26 characters of Crockford base32"} {
 		dec, err := CompileTextWith(typ, Formats{typ: format})
 		if err != nil {
 			t.Fatal(err)

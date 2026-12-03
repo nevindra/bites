@@ -135,7 +135,13 @@ func mpRequest(target, body string) string {
 	return upHead("POST", target, "Content-Length: "+strconv.Itoa(len(body))+"\r\n\r\n") + body
 }
 
-func png(name, data string) string { return fileField(name, name+".png", "image/png", data) }
+// pngMagic and jpgMagic are the first bytes of a PNG and of a JPEG: a file is checked by its content.
+const (
+	pngMagic = "\x89PNG\r\n\x1a\n"
+	jpgMagic = "\xff\xd8\xff\xe0"
+)
+
+func png(name, data string) string { return fileField(name, name+".png", "image/png", pngMagic+data) }
 
 // base is a valid form around the parts a test adds.
 func base(extra ...string) string {
@@ -180,10 +186,10 @@ func spills(t *testing.T, dir string) int {
 func TestAMultipartFormIsDecodedIntoItsFieldsAndItsFiles(t *testing.T) {
 	srv := startMP(t, mpApp(nil), bites.Limits{})
 	body := field("title", "A flat") + field("price", "1200") + field("tags", "sea") + field("tags", "quiet") +
-		png("cover", "COVER") + fileField("gallery", "g1.jpg", "image/jpeg", "ONE") + fileField("gallery", "g2.jpg", "image/jpeg", "TWO") + closing()
+		png("cover", "COVER") + fileField("gallery", "g1.jpg", "image/jpeg", jpgMagic+"ONE") + fileField("gallery", "g2.jpg", "image/jpeg", jpgMagic+"TWO") + closing()
 	r := doRaw(t, srv, mpRequest("/mp?page=2", body))
-	want := `{"title":"A flat","price":1200,"tags":["sea","quiet"],"cover":{"name":"cover","file":"cover.png","type":"image/png","size":5,"sum":"` + sumOf("COVER") +
-		`"},"gallery":[{"name":"gallery","file":"g1.jpg","type":"image/jpeg","size":3,"sum":"` + sumOf("ONE") + `"},{"name":"gallery","file":"g2.jpg","type":"image/jpeg","size":3,"sum":"` + sumOf("TWO") + `"}],"floor":null}`
+	want := `{"title":"A flat","price":1200,"tags":["sea","quiet"],"cover":{"name":"cover","file":"cover.png","type":"image/png","size":13,"sum":"` + sumOf(pngMagic+"COVER") +
+		`"},"gallery":[{"name":"gallery","file":"g1.jpg","type":"image/jpeg","size":7,"sum":"` + sumOf(jpgMagic+"ONE") + `"},{"name":"gallery","file":"g2.jpg","type":"image/jpeg","size":7,"sum":"` + sumOf(jpgMagic+"TWO") + `"}],"floor":null}`
 	if r.Status != 200 || r.Text() != want {
 		t.Fatalf("%d\n%s\nwant\n%s", r.Status, r.Text(), want)
 	}
@@ -196,7 +202,7 @@ func TestAChunkedMultipartFormIsDecodedTheSameAndTheConnectionServesTheNextReque
 	for range 2 {
 		fmt.Fprint(c, upHead("POST", "/mp", "Transfer-Encoding: chunked\r\n\r\n")+chunked(base(), 37))
 		r := srv.Read(c, false)
-		if r.Status != 200 || !strings.Contains(r.Text(), `"title":"A flat"`) || !strings.Contains(r.Text(), sumOf("COVER")) {
+		if r.Status != 200 || !strings.Contains(r.Text(), `"title":"A flat"`) || !strings.Contains(r.Text(), sumOf(pngMagic+"COVER")) {
 			t.Fatalf("%d %s", r.Status, r.Text())
 		}
 	}
@@ -210,7 +216,7 @@ func TestAFileUnder256KiBIsReadFromMemoryAndALargerOneFromAnUnlinkedTemporaryFil
 	large := filler(600 << 10)
 	for _, data := range []string{small, large} {
 		r := doRaw(t, srv, mpRequest("/mp", field("title", "x")+field("price", "1")+png("cover", data)+closing()))
-		if r.Status != 200 || !strings.Contains(r.Text(), `"sum":"`+sumOf(data)+`"`) {
+		if r.Status != 200 || !strings.Contains(r.Text(), `"sum":"`+sumOf(pngMagic+data)+`"`) {
 			t.Fatalf("%d %.300s", r.Status, r.Text())
 		}
 	}
@@ -227,9 +233,9 @@ func TestASecondFileThatWouldPassTheRequestsMemoryGoesToDiskAndTheFirstStaysInMe
 	var held int
 	srv := startMP(t, mpApp(func(mpIn) { held = spills(t, dir) }), bites.Limits{UploadDir: dir})
 	a, b := filler(150<<10), filler(150<<10)+"!"
-	body := field("title", "x") + field("price", "1") + png("cover", a) + fileField("gallery", "g.png", "image/png", b) + closing()
+	body := field("title", "x") + field("price", "1") + png("cover", a) + fileField("gallery", "g.png", "image/png", pngMagic+b) + closing()
 	r := doRaw(t, srv, mpRequest("/mp", body))
-	if r.Status != 200 || !strings.Contains(r.Text(), sumOf(a)) || !strings.Contains(r.Text(), sumOf(b)) {
+	if r.Status != 200 || !strings.Contains(r.Text(), sumOf(pngMagic+a)) || !strings.Contains(r.Text(), sumOf(pngMagic+b)) {
 		t.Fatalf("%d %.400s", r.Status, r.Text())
 	}
 	if held != 1 {
@@ -262,7 +268,7 @@ func TestTheAppsMemoryShareSpillsAFileToDiskWhenOtherRequestsHoldIt(t *testing.T
 	<-entered
 	close(hold)
 	for _, c := range []net.Conn{c1, c2} {
-		if r := srv.Read(c, false); r.Status != 200 || !strings.Contains(r.Text(), sumOf(data)) {
+		if r := srv.Read(c, false); r.Status != 200 || !strings.Contains(r.Text(), sumOf(pngMagic+data)) {
 			t.Fatalf("%d %.300s", r.Status, r.Text())
 		}
 	}
@@ -368,8 +374,8 @@ func TestAnOptionalFileThatIsMissingIsNotSetAndOneThatIsSentIs(t *testing.T) {
 	if r.Status != 200 || !strings.Contains(r.Text(), `"floor":null`) {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
-	r = doRaw(t, srv, mpRequest("/mp", base(fileField("floor", "f.png", "image/png", "PLAN"))))
-	if r.Status != 200 || !strings.Contains(r.Text(), `"floor":{"name":"floor","file":"f.png","type":"image/png","size":4`) {
+	r = doRaw(t, srv, mpRequest("/mp", base(fileField("floor", "f.png", "image/png", pngMagic+"PLAN"))))
+	if r.Status != 200 || !strings.Contains(r.Text(), `"floor":{"name":"floor","file":"f.png","type":"image/png","size":12`) {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 }
@@ -378,7 +384,7 @@ func TestSeveralFilesUnderOneNameFillAListInTheOrderSent(t *testing.T) {
 	srv := startMP(t, mpApp(nil), bites.Limits{})
 	var parts []string
 	for i := range 5 {
-		parts = append(parts, fileField("gallery", "g"+strconv.Itoa(i)+".png", "image/png", strings.Repeat("x", i)))
+		parts = append(parts, fileField("gallery", "g"+strconv.Itoa(i)+".png", "image/png", pngMagic+strings.Repeat("x", i)))
 	}
 	r := doRaw(t, srv, mpRequest("/mp", base(parts...)))
 	var names []string
@@ -411,7 +417,7 @@ func TestTwoFilesUnderANameGivenToASingleFileIsA400NamingBodyCover(t *testing.T)
 	srv := startMP(t, mpApp(nil), bites.Limits{})
 	r := doRaw(t, srv, mpRequest("/mp", base(png("cover", "AGAIN"))))
 	problemAt(t, r, 400, "body.cover", "expected one file, got 2")
-	r = doRaw(t, srv, mpRequest("/mp", base(fileField("floor", "a.png", "image/png", "1"), fileField("floor", "b.png", "image/png", "2"))))
+	r = doRaw(t, srv, mpRequest("/mp", base(fileField("floor", "a.png", "image/png", pngMagic+"1"), fileField("floor", "b.png", "image/png", pngMagic+"2"))))
 	problemAt(t, r, 400, "body.floor", "expected one file, got 2")
 }
 
@@ -439,20 +445,6 @@ func TestAFileOverMaxSizeIsA413NamingBodyCoverAndItsTemporaryFileIsClosed(t *tes
 	// A file of exactly MaxSize passes.
 	if r := doRaw(t, srv, mpRequest("/t", fileField("cover", "c.bin", "application/octet-stream", filler(1000))+closing())); r.Status != 204 {
 		t.Fatalf("a file of exactly 1000 bytes: %d %s", r.Status, r.Text())
-	}
-}
-
-func TestAFileWhoseDeclaredTypeIsNotInAcceptIsA400NamingBodyCover(t *testing.T) {
-	srv := startMP(t, mpApp(nil), bites.Limits{})
-	r := doRaw(t, srv, mpRequest("/mp", field("title", "x")+field("price", "1")+fileField("cover", "c.gif", "image/gif", "GIF")+closing()))
-	problemAt(t, r, 400, "body.cover", "the file must be sent as image/png or image/jpeg")
-	if strings.Contains(r.Text(), "required") {
-		t.Fatalf("a file refused for its type is not also missing: %s", r.Text())
-	}
-	// Case and parameters of the declared type are ignored.
-	r = doRaw(t, srv, mpRequest("/mp", field("title", "x")+field("price", "1")+fileField("cover", "c.png", "IMAGE/PNG; charset=binary", "PNG")+closing()))
-	if r.Status != 200 {
-		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 }
 
@@ -587,7 +579,7 @@ func TestValidateSeesTheFilesSizeAndTypeBeforeTheHandler(t *testing.T) {
 	}, bites.Limits{})
 	r := doRaw(t, srv, mpRequest("/v", png("cover", "12345")+closing()))
 	problemAt(t, r, 400, "body.cover", "too big for this route")
-	if mpValidateSaw.size != 5 || mpValidateSaw.typ != "image/png" || ran {
+	if mpValidateSaw.size != 13 || mpValidateSaw.typ != "image/png" || ran {
 		t.Fatalf("Validate saw %+v, handler ran %v", mpValidateSaw, ran)
 	}
 }
@@ -595,7 +587,7 @@ func TestValidateSeesTheFilesSizeAndTypeBeforeTheHandler(t *testing.T) {
 func TestATruncatedMultipartBodyIsA400AndTheConnectionCloses(t *testing.T) {
 	dir := t.TempDir()
 	srv := startMP(t, mpApp(nil), bites.Limits{UploadDir: dir})
-	body := field("title", "x") + field("price", "1") + "--" + bnd + "\r\nContent-Disposition: form-data; name=\"cover\"; filename=\"c.png\"\r\nContent-Type: image/png\r\n\r\n" + filler(300<<10)
+	body := field("title", "x") + field("price", "1") + "--" + bnd + "\r\nContent-Disposition: form-data; name=\"cover\"; filename=\"c.png\"\r\nContent-Type: image/png\r\n\r\n" + pngMagic + filler(300<<10)
 	c := srv.Dial("203.0.113.9:4000")
 	defer c.Close()
 	// The client declares more than it sends and closes its side.
@@ -660,7 +652,7 @@ func TestAClientThatSendsFilesAndStopsHoldsNoMoreThanMaxInFlightUploadsOnDisk(t 
 	head := func(n int) string {
 		return upHead("POST", "/mp", "Content-Length: "+strconv.Itoa(n)+"\r\n\r\n")
 	}
-	partial := field("title", "x") + field("price", "1") + "--" + bnd + "\r\nContent-Disposition: form-data; name=\"cover\"; filename=\"c.png\"\r\nContent-Type: image/png\r\n\r\n" + filler(300<<10)
+	partial := field("title", "x") + field("price", "1") + "--" + bnd + "\r\nContent-Disposition: form-data; name=\"cover\"; filename=\"c.png\"\r\nContent-Type: image/png\r\n\r\n" + pngMagic + filler(300<<10)
 	var conns []net.Conn
 	for i := range 2 {
 		c := srv.Dial("203.0.113.9:" + strconv.Itoa(6000+i))
@@ -700,7 +692,7 @@ func TestManyIdleConnectionsEachHoldingHalfAFileHoldNoMoreThanTheAppsMemoryShare
 	dir := t.TempDir()
 	const conns = 24
 	srv := startMP(t, mpApp(nil), bites.Limits{UploadDir: dir, UploadMemory: 1 << 20})
-	partial := field("title", "x") + field("price", "1") + "--" + bnd + "\r\nContent-Disposition: form-data; name=\"cover\"; filename=\"c.png\"\r\nContent-Type: image/png\r\n\r\n" + filler(100<<10)
+	partial := field("title", "x") + field("price", "1") + "--" + bnd + "\r\nContent-Disposition: form-data; name=\"cover\"; filename=\"c.png\"\r\nContent-Type: image/png\r\n\r\n" + pngMagic + filler(100<<10)
 	var cs []net.Conn
 	for i := range conns {
 		c := srv.Dial("203.0.113." + strconv.Itoa(10+i) + ":7000")
@@ -721,6 +713,13 @@ func TestManyIdleConnectionsEachHoldingHalfAFileHoldNoMoreThanTheAppsMemoryShare
 // The Inputs of the Multipart rows of the refusal table (refusal_test.go).
 type (
 	badAccept1  struct{ bites.FormFile }
+	badAccept4  struct{ bites.FormFile }
+	badAccept5  struct{ bites.FormFile }
+	badDimsSig  struct{ bites.FormFile }
+	badDimsZero struct{ bites.FormFile }
+	badDimsMin  struct{ bites.FormFile }
+	badDimsNone struct{ bites.FormFile }
+	badDimsWebp struct{ bites.FormFile }
 	badAccept2  struct{ bites.FormFile }
 	badAccept3  struct{ bites.FormFile }
 	badSize0    struct{ bites.FormFile }
@@ -776,6 +775,27 @@ type (
 	MPAccept1 struct {
 		Body bites.Multipart[struct{ Cover badAccept1 }]
 	}
+	MPAccept4 struct {
+		Body bites.Multipart[struct{ Cover badAccept4 }]
+	}
+	MPAccept5 struct {
+		Body bites.Multipart[struct{ Cover badAccept5 }]
+	}
+	MPDimsSig struct {
+		Body bites.Multipart[struct{ Cover badDimsSig }]
+	}
+	MPDimsZero struct {
+		Body bites.Multipart[struct{ Cover badDimsZero }]
+	}
+	MPDimsMin struct {
+		Body bites.Multipart[struct{ Cover badDimsMin }]
+	}
+	MPDimsNone struct {
+		Body bites.Multipart[struct{ Cover badDimsNone }]
+	}
+	MPDimsWebp struct {
+		Body bites.Multipart[struct{ Cover badDimsWebp }]
+	}
 	MPAccept2 struct {
 		Body bites.Multipart[struct{ Cover badAccept2 }]
 	}
@@ -820,7 +840,26 @@ type (
 	}
 )
 
-func (badAccept1) Accept() []string { return []string{"image"} }
+func (badAccept1) Accept() []string  { return []string{"image"} }
+func (badAccept4) Accept() []string  { return []string{"image/png", "text/csv"} }
+func (badAccept5) Accept() []string  { return []string{"font/*"} }
+func (badDimsSig) Accept() []string  { return []string{"image/png"} }
+func (badDimsSig) Dimensions() int   { return 5 }
+func (badDimsZero) Accept() []string { return []string{"image/png"} }
+func (badDimsZero) Dimensions() bites.Dimensions {
+	return bites.Dimensions{MinWidth: 10}
+}
+func (badDimsMin) Accept() []string { return []string{"image/png"} }
+func (badDimsMin) Dimensions() bites.Dimensions {
+	return bites.Dimensions{MaxWidth: 100, MaxHeight: 100, MinWidth: 101}
+}
+func (badDimsNone) Dimensions() bites.Dimensions {
+	return bites.Dimensions{MaxWidth: 100, MaxHeight: 100}
+}
+func (badDimsWebp) Accept() []string { return []string{"image/png", "image/webp"} }
+func (badDimsWebp) Dimensions() bites.Dimensions {
+	return bites.Dimensions{MaxWidth: 100, MaxHeight: 100}
+}
 func (badAccept2) Accept() []string { return nil }
 func (badAccept3) Accept() []string { return []string{"*/*"} }
 func (badSize0) MaxSize() int64     { return 0 }
@@ -854,7 +893,7 @@ func FuzzAMultipartForm(f *testing.F) {
 type wordFile struct{ bites.FormFile }
 
 func (wordFile) Accept() []string {
-	return []string{"application/vnd.openxmlformats-officedocument.wordprocessingml.document"}
+	return []string{"application/zip"}
 }
 func (wordFile) MaxSize() int64 { return 4 << 20 }
 
@@ -891,7 +930,7 @@ func nameWant(data string) string {
 func TestAFilesNameAndTypeSurviveTheReadingOfItsBytesWhateverItsSize(t *testing.T) {
 	srv := startMP(t, registerNameForm, bites.Limits{})
 	for _, n := range nameBodySizes {
-		data := "[Content_Types].xml" + filler(n)
+		data := "PK\x03\x04[Content_Types].xml" + filler(n)
 		body := fileField("file", "Notes.docx", docxType, data) + closing()
 		r := doRaw(t, srv, mpRequest("/word", body))
 		if r.Status != 200 || r.Text() != nameWant(data) {
@@ -918,7 +957,7 @@ func TestAFilesNameAndTypeSurviveTheReadingOfItsBytesOnARealSocket(t *testing.T)
 	go app.Serve(ln)
 	t.Cleanup(func() { app.Close() })
 	for _, n := range nameBodySizes {
-		data := "[Content_Types].xml" + filler(n)
+		data := "PK\x03\x04[Content_Types].xml" + filler(n)
 		c, err := net.Dial("tcp", ln.Addr().String())
 		if err != nil {
 			t.Fatal(err)

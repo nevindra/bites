@@ -147,29 +147,39 @@ func (o *outbox) last(t *testing.T, email string) string {
 	return query
 }
 
-// browser is a client that keeps the session cookie between requests, as a browser does, and says
-// it comes from the app's own origin, as a browser's fetch does, so CSRF lets it through.
-type browser struct {
-	srv    *bitetest.Server
-	cookie string // "__Host-session=...", or "" before a sign-in
+// browser is a bitetest.Client that says it comes from the app's own origin, as a browser's fetch
+// does, so CSRF lets it through. The Client keeps the session cookie between requests.
+type browser struct{ *bitetest.Client }
+
+func wrap(c *bitetest.Client) *browser {
+	c.Header = map[string][]string{"Sec-Fetch-Site": {"same-origin"}}
+	return &browser{c}
 }
 
+// newBrowser is a browser with no session.
+func newBrowser(srv *bitetest.Server) *browser { return wrap(srv.Client()) }
+
 func (b *browser) do(method, target string, body any) bitetest.Response {
-	h := map[string][]string{"Sec-Fetch-Site": {"same-origin"}}
-	if b.cookie != "" {
-		h["Cookie"] = []string{b.cookie}
+	return b.Do(bitetest.Request{Method: method, Target: target, JSON: body})
+}
+
+// signedIn reports whether the browser holds a session cookie.
+func (b *browser) signedIn() bool {
+	_, ok := b.Cookie("__Host-session")
+	return ok
+}
+
+// actingAs is a browser signed in as a new user of email, with no sign-in request: it saves what
+// the sign-in saves, through the app's own sessions, so the routes' policies and the User Provider
+// run as they do for a user who signed in. Use it for every test that is not about signing in,
+// since it skips the password hash.
+func actingAs(t *testing.T, srv *bitetest.Server, deps Deps, email string) *browser {
+	t.Helper()
+	acct, err := accounts.Insert(context.Background(), deps.DB, Account{Email: email, PasswordHash: "not a hash: this user signs in only through actingAs"})
+	if err != nil {
+		t.Fatal(err)
 	}
-	r := b.srv.Do(bitetest.Request{Method: method, Target: target, JSON: body, Header: h})
-	for _, c := range r.Header["set-cookie"] {
-		pair, attrs, _ := strings.Cut(c, ";")
-		if strings.HasPrefix(pair, "__Host-session=") {
-			b.cookie = pair
-			if strings.Contains(attrs, "Max-Age=0") { // the cookie of a sign-out
-				b.cookie = ""
-			}
-		}
-	}
-	return r
+	return wrap(bitetest.ActingAs(srv, newSessions(deps), Login{UserID: acct.ID}))
 }
 
 // emailOf is an address of the test's own, so tests that run at once never share an account.
