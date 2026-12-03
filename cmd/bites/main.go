@@ -8,8 +8,8 @@
 // example resource with its tests, a job queue, a binary whose first argument names what it runs
 // and its built-in commands, a Dockerfile, a CI workflow, and the AGENTS.md and skills an agent
 // reads first) into dir, the last element of the module path when dir is not given. With
-// -auth it also writes sign-up, sign-in, sign-out here and everywhere, and a password reset, as
-// code the application owns (ADR 0104). Flags:
+// -auth it also writes sign-up, sign-in, sign-out here and everywhere, a password reset and email
+// verification, as code the application owns (ADR 0104). Flags:
 //
 //	-auth        also write the sign-in code, its migration and its tests
 //	-local path  require bites from the checkout at path, through replace lines
@@ -55,7 +55,7 @@ const usage = `usage: bites new [-auth] [-local path] <module-path> [dir]
        bites ts [-o path] [document.json]
        bites mcp [-dir path]
 
-  -auth        also write sign-up, sign-in, sign-out and a password reset
+  -auth        also write sign-up, sign-in, sign-out, a password reset and email verification
   -local path  require bites from the checkout at path (replace lines)
 
 The application is written into dir, the last element of the module path when dir is not given.

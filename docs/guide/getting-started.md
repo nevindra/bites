@@ -16,6 +16,8 @@
 go get github.com/nevindra/bites
 ```
 
+**A module under `modules/` is fetched by the commit it is wanted at until the first tag** ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)): `go get github.com/nevindra/bites/modules/pgjobs@<commit>`, the newest commit of master. Import it in the code first, then fetch it, since `go mod tidy` removes a requirement no package imports. Each module requires the core, and a module beside it, at the commit it was last built against, so `go get` resolves them with no `replace`; ask for the core at the same commit when the application uses both, so the two agree: `go get github.com/nevindra/bites@<commit>`.
+
 **To start a whole application rather than this example, run `bites new`**: it writes the settings, the database, migrations, a resource with its tests, a Dockerfile, a CI workflow and the `AGENTS.md` an agent reads first ([A new application](./new-application.md)). This page builds the pieces by hand, to show what each one is.
 
 Before 1.0 a release may change an API when that makes the design cleaner, and says what to change ([ADR 0034](../adr/0034-versioning-before-1-0.md)).

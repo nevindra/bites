@@ -4,58 +4,43 @@
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/nevindra/bites.svg)](https://pkg.go.dev/github.com/nevindra/bites) [![Go version](https://img.shields.io/badge/go-1.27%2B-00ADD8?logo=go)](go.mod) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![Status: pre-1.0](https://img.shields.io/badge/status-pre--1.0-orange.svg)](docs/adr/0034-versioning-before-1-0.md)
 
-Write a plain Go function. Its input struct becomes routing, decoding, validation, a 400 that names the field a client got wrong, and the OpenAPI 3.1 document. A mistake in those types is refused when the route is registered, before the first request.
+Write a plain Go function. Its input struct becomes routing, decoding, validation, a 400 that names the field a client got wrong, and the OpenAPI 3.1 document. A mistake in those types is refused when the route is registered, before the first request. Around that core, bites ships what an application needs to be built fast: Postgres, jobs, cache, files, sign-in, and the commands a coding agent uses to read the app.
 
 > [!WARNING]
 > bites is pre-1.0 and not tagged yet. The API may change before 1.0, and every breaking change says what to change ([ADR 0034](docs/adr/0034-versioning-before-1-0.md)).
 
-**Contents:** [Why bites](#why-bites) · [Features](#features) · [Install](#install) · [Quick start](#quick-start) · [Examples](#examples) · [Modules](#modules) · [Benchmarks](#benchmarks) · [How it is verified](#how-it-is-verified) · [Principles](#principles) · [Documentation](#documentation) · [Contributing](#contributing) · [Security](#security) · [License](#license)
+**Contents:** [Start an application](#start-an-application) · [Quick start](#quick-start) · [Why bites](#why-bites) · [Built for coding agents](#built-for-coding-agents) · [Features](#features) · [Compared with](#compared-with) · [When not to use bites](#when-not-to-use-bites) · [Modules](#modules) · [Benchmarks](#benchmarks) · [How it is verified](#how-it-is-verified) · [Principles](#principles) · [Documentation](#documentation) · [Contributing](#contributing)
 
-## Why bites
-
-- **One source of truth.** The handler's types are the route, the decoder, the validation and the API document. There is no struct tag to keep in step and no spec file beside the code.
-- **Mistakes never reach production.** A route whose types cannot work panics at start-up with the route, the field and the line it was registered at, and a message that says what to change.
-- **Denied by default.** Every route states the policy that decides who may call it, or that it is `Public()`; a route that states neither does not start.
-- **Errors a client can act on.** Every error answer is `application/problem+json` that lists each field the client got wrong by its wire name (`path.id`, `body.items[2].qty`).
-- **Built to be used by AI agents and people alike.** One way to do each thing, a doc comment on every exported name, and refusals written to be read by whoever made the mistake.
-- **Fast without tricks.** Its own HTTP/1.1 engine, 2 allocations for a typed JSON request and under 1 KB per idle connection, each held by a test.
-- **No dependencies in the core.** The core imports the standard library only; anything that needs a driver or an SDK is a module with its own `go.mod`.
-
-## Features
-
-- **Typed handlers**: `func(ctx, Input) (Output, error)`, with `Path`, `Query`, `Header`, `Cookie` and `Body` sections and no struct tags
-- **Validation** as a method on the type and a few constraint types, checked at Registration
-- **Refused at start-up**: a route whose types cannot work panics at Registration, naming the field and the line
-- **problem+json errors** that list every field a client got wrong, by its wire name
-- **OpenAPI 3.1**, generated from the same types, with descriptions from doc comments
-- **Middleware, groups and Providers** for what a route needs from the request, checked at Registration
-- **Real time**: WebSockets, streaming, server-sent events and Topics shared across instances
-- **Resilience**: rate limiting, a concurrency limiter with a bounded backlog, timeouts, idempotency keys, conditional requests and ETags
-- **Policies, denied by default**: every route, group or app states who may call it (`Policy`) or that anyone may (`Public`), and a route that states neither is refused at Registration
-- **Security**: CORS, sessions, CSRF, security headers, auth Providers, TLS and mTLS
-- **Observability**: access log, Prometheus metrics, trace context, health checks
-- **Background work**: Services started with the app, cron schedules with a lock across instances, a Postgres job queue, schema migrations
-- **A new application in one command**: `bites new` writes the skeleton and its tests, and `-auth` sign-in and a password reset, as the application's own code.
-- **Testing without a port**: `bitetest` runs the whole app in memory, WebSockets included
-- **Standard library only** in the core, with its own HTTP/1.1 engine and graceful shutdown
-
-## Install
+## Start an application
 
 ```sh
-go get github.com/nevindra/bites
+go install github.com/nevindra/bites/cmd/bites@latest
+bites new -auth example.com/notes
+cd notes && go mod tidy && docker compose up -d
 ```
 
-Requires Go 1.27 or later.
+`bites new` writes an application that builds and passes its tests on the first run: typed settings, Postgres with declared statements and migrations, a job queue, one resource with its tests, a Dockerfile, a CI workflow, and the `AGENTS.md`, skills and `.mcp.json` an agent reads first. `-auth` adds sign-up, sign-in, sign-out here and everywhere, a password reset and email verification, as code the application owns ([A new application](docs/guide/new-application.md)). The README it writes has the line that runs it with its settings.
 
-A module under `modules/` (Postgres stores, the job queue, JWT, OpenTelemetry, ...) is fetched by the commit it is wanted at until the first tag ([ADR 0070](docs/adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)). Import it in the code first, then fetch it: `go mod tidy` removes a requirement no package imports, so a pin written before the import is gone at the next tidy.
+The application is one binary whose first argument names what it runs:
 
 ```sh
-go get github.com/nevindra/bites/modules/pgjobs@<commit>   # the newest commit of master
+./notes            # serve: HTTP and the background work in one process
+./notes web        # HTTP only
+./notes work       # jobs and schedules only, with /livez and /readyz
+./notes check      # is this configuration ready for production? one finding a line, exit 1 if any
+./notes openapi    # the API document, with no database
+./notes schema     # the database schema as JSON
 ```
 
-Each module requires the core, and a module beside it, at the commit it was last built against, written as a pseudo-version in its `go.mod`, so `go get` resolves them with no `replace` in the application. Ask for the core at the same commit when the application uses both, so the two agree: `go get github.com/nevindra/bites@<commit>`.
+And the API has a typed client one command away:
+
+```sh
+bites ts -o web/src/api.ts   # one TypeScript file, no dependency, fetch underneath
+```
 
 ## Quick start
+
+bites is also a library you use without the generator. `go get github.com/nevindra/bites` (Go 1.27 or later), then:
 
 <!-- compiles -->
 ```go
@@ -107,46 +92,98 @@ panic: GET /users/{id}: the pattern has {id}, but GetUser.Path has no field for 
 	registered at main.go:21
 ```
 
-More in [Getting started](docs/guide/getting-started.md).
+More in [Getting started](docs/guide/getting-started.md), which also says how to fetch a module under `modules/` before the first tag.
 
-**To start an application, let `bites new` write it**: settings, Postgres with declared statements and migrations, a resource with its tests, a Dockerfile, a CI workflow, and the `AGENTS.md` and skills an agent reads first. `-auth` adds sign-up, sign-in, sign-out here and everywhere, and a password reset, as code the application owns ([A new application](docs/guide/new-application.md)).
+## Why bites
 
-```sh
-go install github.com/nevindra/bites/cmd/bites@latest
-bites new -auth example.com/notes
-```
+- **One source of truth.** The handler's types are the route, the decoder, the validation, the API document and the TypeScript client. No struct tag to keep in step, no spec file beside the code.
+- **Mistakes never reach production.** A route whose types cannot work panics at start-up with the route, the field and the line, and a message that says what to change. A misspelled SQL column stops the start too, since every statement is checked against Postgres first.
+- **Denied by default.** Every route states the policy that decides who may call it, or that it is `Public()`; a route that states neither does not start.
+- **Errors a client can act on.** Every error answer is `application/problem+json` listing each field the client got wrong by its wire name (`path.id`, `body.items[2].qty`).
+- **Fast without tricks.** Its own HTTP/1.1 engine, 2 allocations for a typed JSON request and under 1 KB per idle connection, each held by a test.
+- **No dependencies in the core.** The core imports the standard library only; anything that needs a driver or an SDK is a module with its own `go.mod`.
 
-## Examples
+## Built for coding agents
 
-| Example | What it shows |
-|---|---|
-| [`examples/users`](examples/users/) | the quick start as a program: a typed route, a located 400, a refusal |
-| [`examples/chat`](examples/chat/README.md) | the reference workload: a JSON API over Postgres with long-lived WebSockets |
-| [`examples/shop`](examples/shop/README.md) | two services that talk over HTTP: a JWT, a located 400 after calling another service, a WebSocket that only sends |
-| [`examples/described`](examples/described/) | descriptions in the API document generated from doc comments |
+bites is designed so an agent that sees only the signatures, the doc comments and the refusals uses it right on the first try ([Principles](#principles)). An application made by `bites new` carries that further:
+
+- **`AGENTS.md` and skills** (add a resource, a migration, a job, a test) say the rules a change keeps and where the documentation of its version is.
+- **`bites mcp`**, registered by the generated `.mcp.json`, gives an agent the routes, the database schema, the readiness check, and a search over the bites documentation of the exact version the application requires ([ADR 0115](docs/adr/0115-bites-mcp-gives-a-coding-agent-the-routes-the-schema-the-readiness-and-the-docs-of-the-version-an-application-uses.md)). Each tool is also a plain command, so an agent with no MCP client runs `go run . openapi`.
+- **Refusals are written to be acted on**: each one names what to change, and each has a test that holds its exact words.
+
+## Features
+
+**HTTP**
+- **Typed handlers**: `func(ctx, Input) (Output, error)`, with `Path`, `Query`, `Header`, `Cookie` and `Body` sections and no struct tags
+- **Validation** as a method on the type and a few constraint types; uploads checked by their content, not the client's word
+- **OpenAPI 3.1** from the same types, with descriptions from doc comments, and a typed TypeScript client from `bites ts`
+- **Typed links**: a route method returns a `Route` whose URL is built from its own Input, signed with an expiry when it must not be forged
+- **Middleware, groups and Providers** for what a route needs from the request, checked at Registration
+- **Real time**: WebSockets, streaming, server-sent events and Topics shared across instances
+- **Resilience**: rate limits, a concurrency limiter with a bounded backlog, timeouts, idempotency keys, conditional requests and ETags
+
+**Data and background work**
+- **Postgres** with SQL written by hand, declared once and checked before the first request, read into structs by name, with transactions, pages, sorts, seeds and factories
+- **Migrations** applied once for every instance that starts together
+- **A job queue in Postgres**: enqueued in the transaction that made the change, retried, periodic; and cron schedules with a lock across instances
+- **Cache and locks** over memory, Postgres or Redis; **file storage** on a directory, S3-compatible stores or memory, with temporary URLs
+- **Identifiers**: UUIDv7 and ULID
+
+**Security**
+- **Policies, denied by default**, with no switch to turn the check off
+- **Sign-in**: sessions in a sealed cookie, revocable by owner, CSRF, argon2id passwords, auth Providers (bearer, basic, API key, JWT with JWKS)
+- **Secrets**: signed URLs and a `Sealer` for application values, both with key rotation
+- **Transport**: CORS, security headers, TLS and mTLS, trusted proxies and the PROXY protocol
+
+**Running and testing**
+- **Observability**: access log, Prometheus metrics, OpenTelemetry spans, trace context, health and readiness
+- **Graceful shutdown** that drains, then closes, in the order Services started
+- **`bitetest`** runs the whole app in memory, WebSockets included, with a client that keeps cookies, follows redirects and acts as a signed-in user
+
+## Compared with
+
+| | Gin, Echo, Fiber | Huma, Fuego | bites |
+|---|---|---|---|
+| Handler | `func(c Context)` reading the request | typed function | typed function |
+| Input | bound with struct tags inside the handler | struct tags | sections of the Input type, no tags |
+| API document | a separate tool (comments or a spec) | generated | generated, plus a TypeScript client |
+| A mistake in the types | found by a request | some caught at start-up | refused at start-up, each with a test of its message |
+| A route nobody guarded | open | open | does not start |
+| Engine | net/http (Fiber: fasthttp) | net/http | its own HTTP/1.1, no net/http in the core |
+| Beyond routing | middleware ecosystems | middleware | Postgres, jobs, cache, storage, sign-in, an app generator |
+
+## When not to use bites
+
+- **You serve HTML pages.** bites is a JSON API framework: no templates, no views, no flash messages ([ADR 0078](docs/adr/0078-a-page-for-a-browser-is-a-page-and-a-form-it-shows-again-is-a-submitted-body.md)).
+- **You need HTTP/2 or gRPC today.** The engine is HTTP/1.1 with TLS; HTTP/2 waits on the [roadmap](docs/roadmap.md).
+- **You need a stable API now.** bites is pre-1.0 and untagged.
+- **Your middleware is built on `net/http`.** It runs, mounted through `stdhttp`, but on a slower path ([ADR 0019](docs/adr/0019-plain-http-handlers-are-a-slow-path.md)).
+- **You cannot move to Go 1.27.** Route methods are generic methods, which 1.27 brought.
+- **bites does not send mail.** The generated sign-in hands reset and verification links to a function you replace with your provider's client.
 
 ## Modules
 
 | package | what it is |
 |---|---|
-| [`bitetest`](bitetest/) | in-memory server and WebSocket client for tests |
+| [`bitetest`](bitetest/) | in-memory server, client and WebSocket client for tests |
 | [`stdhttp`](stdhttp/) | mount a `net/http` handler inside an app, or serve the app as one |
 | [`migrate`](migrate/) | what a schema migration is: numbered SQL files read into a Set, with no driver |
-| [`modules/jwt`](modules/jwt/) | JWT verification, with JWKS |
-| [`modules/password`](modules/password/) | argon2id password hashes in one PHC string, checked in constant time, with their memory bounded |
-| [`modules/otel`](modules/otel/) | OpenTelemetry server spans |
-| [`modules/zstd`](modules/zstd/), [`modules/brotli`](modules/brotli/) | extra response encoders |
-| [`modules/docsui`](modules/docsui/) | an API documentation page |
-| [`modules/config`](modules/config/) | typed configuration from flags, the environment and files |
-| [`modules/pgnotify`](modules/pgnotify/), [`modules/natsbroker`](modules/natsbroker/) | a Topic across instances over Postgres `LISTEN`/`NOTIFY` or NATS |
+| [`cmd/bites`](cmd/bites/) | `bites new`, `bites ts` and `bites mcp` |
+| [`modules/pg`](modules/pg/) | SQL written by hand, declared once and checked against Postgres before the first request, read into structs by name, with transactions, 404/409/422 answers, pages, seeds and factories |
+| [`modules/pgmigrate`](modules/pgmigrate/) | the migrations of the application and of the modules' tables, applied once for all instances |
+| [`modules/pgjobs`](modules/pgjobs/) | background jobs in Postgres: enqueued in a transaction, retried, periodic |
+| [`modules/cache`](modules/cache/), [`modules/pgcache`](modules/pgcache/), [`modules/rediscache`](modules/rediscache/) | typed values, `Remember` once per key, counters and locks held to a spec, over memory, Postgres or Redis |
+| [`modules/storage`](modules/storage/) | files on a directory, S3-compatible stores (S3, R2, MinIO) or memory, with temporary URLs for download and direct upload |
 | [`modules/pgsession`](modules/pgsession/), [`modules/redissession`](modules/redissession/) | sessions in Postgres or Redis, revocable by owner |
 | [`modules/pgratelimit`](modules/pgratelimit/), [`modules/redisratelimit`](modules/redisratelimit/) | rate limits shared by every instance |
-| [`modules/cache`](modules/cache/), [`modules/pgcache`](modules/pgcache/), [`modules/rediscache`](modules/rediscache/) | an application cache and atomic locks: typed values, `Remember` once per key, counters, locks held to a spec, over memory, Postgres or Redis |
-| [`modules/pgjobs`](modules/pgjobs/) | background jobs in Postgres: enqueued in a transaction, retried, periodic |
-| [`modules/pgmigrate`](modules/pgmigrate/) | the migrations of the application and of the modules' tables, applied once for all instances (the types are the core's `migrate`) |
-| [`modules/pg`](modules/pg/) | SQL written by hand, declared once and checked against Postgres before the first request, read into structs by name, with transactions, 404/409/422 answers and pages |
+| [`modules/pgnotify`](modules/pgnotify/), [`modules/natsbroker`](modules/natsbroker/) | a Topic across instances over Postgres `LISTEN`/`NOTIFY` or NATS |
+| [`modules/password`](modules/password/) | argon2id password hashes in one PHC string, checked in constant time, with their memory bounded |
+| [`modules/jwt`](modules/jwt/) | JWT verification, with JWKS |
+| [`modules/config`](modules/config/) | typed settings from flags, the environment, `.env` files and secret files |
 | [`modules/httpclient`](modules/httpclient/) | an outbound HTTP client whose every failure says whether the request was sent, with opt-in bounded retries |
-| [`modules/storage`](modules/storage/) | files behind one interface: a directory, S3-compatible stores (S3, R2, MinIO) and memory, with temporary URLs for download and direct upload |
+| [`modules/otel`](modules/otel/) | OpenTelemetry server spans |
+| [`modules/docsui`](modules/docsui/) | an API documentation page |
+| [`modules/zstd`](modules/zstd/), [`modules/brotli`](modules/brotli/) | extra response encoders |
 
 Each module has its own `go.mod`, so the core stays dependency-free.
 
@@ -168,7 +205,8 @@ Idle memory is heap plus stack per connection. Full runs, spreads and method: [`
 - **Every refusal has a row.** Each way to misuse a route is a test that checks the exact message an agent or a person will read ([`refusal_test.go`](refusal_test.go), [ADR 0007](docs/adr/0007-mistakes-are-refused-at-registration.md)).
 - **The budgets are tests.** Allocations per request and memory per idle connection fail the build when they rise without a stated reason ([ADR 0003](docs/adr/0003-the-trade-budget.md)).
 - **The parsers are fuzzed.** The HTTP/1.1 parser, the JSON codec (against `encoding/json/v2`), WebSocket frames, multipart and the PROXY protocol each have fuzz targets.
-- **The rules several actors keep are model-checked.** The job queue's lease, pause and per-key limit, the migration runner, idempotency keys, the concurrency limiter and cron across instances each have a TLA+ spec. Each spec is calibrated on bugs planted on purpose, and the real code is held to it by conformance tests and by mutations that put each bug back ([`specs/`](specs/README.md), [ADR 0096](docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).
+- **The rules several actors keep are model-checked.** The job queue's lease, pause and per-key limit, the migration runner, idempotency keys, the concurrency limiter, cron across instances and the cache lock each have a TLA+ spec. Each spec is calibrated on bugs planted on purpose, and the real code is held to it by conformance tests and by mutations that put each bug back ([`specs/`](specs/README.md), [ADR 0096](docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).
+- **The generator is tested end to end.** The test of `bites new` writes both variants, builds them and runs their own tests against Postgres.
 - **The documentation is tested.** Every exported name has a reference heading, links resolve, and Go blocks marked to compile (the quick start above included) are compiled ([ADR 0050](docs/adr/0050-the-documentation-is-three-layers-held-by-tests.md)).
 
 ## Principles
@@ -176,9 +214,9 @@ Idle memory is heap plus stack per connection. Full runs, spreads and method: [`
 Four, in the order they win when they pull apart ([ADR 0077](docs/adr/0077-four-principles-in-the-order-they-win.md)):
 
 1. **AI agent first, human second.** One way to do each thing, a signature that is the whole contract, a doc comment on every exported name, and refusals that say what to change. What an agent gets right on the first try, a person does too.
-2. **Safe to use and to debug.** Mistakes are refused at Registration with the route, the field and the line; a client error names the field; limits are on by default; nothing happens in silence, and a failed request says why in the log and the span.
-3. **Covers a lot.** Breadth is a goal: what Go frameworks commonly ship goes into the core or into a module under `modules/`, so an application is built fast without a second framework beside it.
-4. **Fast and low memory, without chasing the last percent.** Allocations per request and memory per idle connection are held by tests and never rise unstated ([ADR 0003](docs/adr/0003-the-trade-budget.md)); a workload that needs the limit is nilo's, in Zig.
+2. **Safe to use and to debug.** Nothing happens in silence: what the framework does that the code did not say, it says in the refusal, the problem+json, the log or the span.
+3. **Covers a lot.** Breadth is a goal: what applications commonly need goes into the core or into a module under `modules/`, so an application is built fast without a second framework beside it.
+4. **Fast and low memory, without chasing the last percent.** The budgets are held by tests and never rise unstated; a workload that needs the limit is nilo's, in Zig.
 
 ## Documentation
 
