@@ -4,16 +4,16 @@
 
 **Guide:** [Security](../guide/security.md) · **Design:** [Security](../design/security.md)
 
-`github.com/nevindra/bites/modules/pgratelimit` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/jackc/pgx/v5` at v5.10.0. Its names are not checked by the documentation tests, which read the root, `bitetest` and `stdhttp`; its own tests are run with `cd modules/pgratelimit && go test ./...`, and the tests that need a database run when `BITES_PG_URL` names one and are skipped, with a message naming it, otherwise. The decision is [ADR 0085](../adr/0085-a-postgres-rate-limit-store-is-a-module.md); the interface it implements is [`RateLimitStore`](./security.md#ratelimitstore) ([ADR 0055](../adr/0055-rate-limiting-is-a-token-bucket-per-key-with-a-bounded-store.md)), and it passes [`bitetest.TestRateLimitStore`](./bitetest.md#bitetesttestratelimitstore).
+`github.com/nevindra/bites/modules/pgratelimit` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/jackc/pgx/v5` at v5.10.0. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/pgratelimit && go test ./...`, and the tests that need a database run when `BITES_PG_URL` names one and are skipped, with a message naming it, otherwise. The decision is [ADR 0085](../adr/0085-a-postgres-rate-limit-store-is-a-module.md); the interface it implements is [`RateLimitStore`](./security.md#ratelimitstore) ([ADR 0055](../adr/0055-rate-limiting-is-a-token-bucket-per-key-with-a-bounded-store.md)), and it passes [`bitetest.TestRateLimitStore`](./bitetest.md#bitetesttestratelimitstore).
 
 ```go
 store := pgratelimit.New(pgratelimit.Options{Pool: pool, Name: "login"})
-if err := store.CreateTable(ctx); err != nil { /* or paste store.Schema() into a migration */ }
+if err := pgmigrate.Run(ctx, pool, store.Migrations()); err != nil { /* before the app starts */ }
 app.Service(store.Service())
 perEmail := bites.NewRateLimiter(bites.RateLimitOptions{Limit: 5, Period: time.Minute, Store: store, Name: "login"})
 ```
 
-A bucket is one row, the time it is next full (GCRA, as the in-memory store keeps it). The table, as `Schema` returns it for the default name:
+A bucket is one row, the time it is next full (GCRA, as the in-memory store keeps it). The table, as version 1 of `Migrations` makes it for the default name:
 
 ```sql
 CREATE UNLOGGED TABLE IF NOT EXISTS "bites_ratelimit" (
@@ -27,7 +27,7 @@ What to know before using it:
 
 - **One round trip for each limited request** (two in the instant two instances create the same key). Measured against Postgres 17 over loopback, about 26 µs a `Take`; a network adds its round trip.
 - **The time is the application's clock**, the `now` a `Take` is given, not Postgres's. Instances whose clocks differ by `s` differ in their limits by at most `s` of bucket (`s/interval` requests): keep them within a second with NTP.
-- **The table is `UNLOGGED`**: a crash of Postgres or a failover to a replica empties it, which resets every limit once. A bucket is not worth a write-ahead log (a logged table measured about forty times slower a `Take`); an application that wants one changes the word in the `Schema` text.
+- **The table is `UNLOGGED`**: a crash of Postgres or a failover to a replica empties it, which resets every limit once. A bucket is not worth a write-ahead log (a logged table measured about forty times slower a `Take`); an application that wants one alters the table in a migration of its own.
 - **The key is stored as a hash** of the `Name` and the key, so a dump of the table shows no email or address. A key from a small space (an email) can still be tried against a list.
 - **Give each `RateLimiter` its own store with its own `Name`.** A store is not told which limiter calls it, so two limiters on one table and one `Name` share the bucket of a key (an email limited for sign-in and for invitations).
 - **Register one Service for each table, not one for each Store.** The sweep deletes the idle rows of every limiter in the table, whatever its `Name`, so the Service of any one Store on a table sweeps for all of them. Every Service is named `pgratelimit`, so the app refuses a second one (`Service "pgratelimit" is registered twice`); a Store on another table is swept by a `bites.Every` of another name that calls its `Sweep`.
@@ -94,21 +94,13 @@ type Store struct { /* unexported */ }
 
 Store implements `bites.RateLimitStore` over Postgres. Make one with `New`; the zero value is not usable. It is safe for concurrent use, and any number of instances may share a table. A Postgres error is returned wrapped, `pgratelimit: <operation>: <pgx error>`, with `errors.Is` and `errors.As` working through it; a limiter answers a store error with a 500 and so fails closed.
 
-### `pgratelimit.Store.Schema`
+### `pgratelimit.Store.Migrations`
 
 ```go
-func (s *Store) Schema() string
+func (s *Store) Migrations() migrate.Set
 ```
 
-Schema returns the SQL above for this Store's table: the unlogged table and its index, each statement with `IF NOT EXISTS`, to paste into a migration of goose, Atlas or any other tool. `IF NOT EXISTS` never converts a table that exists to or from `UNLOGGED`.
-
-### `pgratelimit.Store.CreateTable`
-
-```go
-func (s *Store) CreateTable(ctx context.Context) error
-```
-
-CreateTable runs `Schema`, for an application with no migration tool. Running it twice changes nothing. It is the same text as `Schema`, so the two cannot differ.
+Migrations is the schema of this Store's table as the [`migrate.Set`](./migrate.md#migrateset) named `pgratelimit/<table>`: version 1 is the SQL above, the unlogged table and its index, each statement with `IF NOT EXISTS`, so a table made before versions existed is taken up as version 1. `IF NOT EXISTS` never converts a table that exists to or from `UNLOGGED`. Run it with [`pgmigrate.Run`](./pgmigrate.md#pgmigraterun) before the app starts, beside the application's own set; the Service refuses to start on a table behind it ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)).
 
 ### `pgratelimit.Store.Take`
 
@@ -132,4 +124,4 @@ Sweep deletes the rows whose bucket has been full for longer than `SweepGrace`, 
 func (s *Store) Service() bites.Service
 ```
 
-Service returns the [`bites.Service`](./app.md) named `pgratelimit` that sweeps every `SweepEvery`: `app.Service(store.Service())`. `Start` returns at once and the sweeping goes on until `Stop`, which waits for a sweep in progress; the first sweep is after one `SweepEvery`, so a start never waits for the database. The Service is a [`bites.Every`](./app.md#every) and sweeps on the app's clock. A failed sweep is logged at Warn by `Every`, with the app's logger, and tried again at the next tick. `Start` called a second time without a `Stop` is an error saying to register one Service per Store. The sweep is of the whole table, every `Name` in it, so several Stores on one table register the Service of one of them only; the app refuses a second Service named `pgratelimit`.
+Service returns the [`bites.Service`](./app.md) named `pgratelimit` that sweeps every `SweepEvery`: `app.Service(store.Service())`. `Start` reads the table's version in `bites_migrations` once and returns an error naming `pgmigrate.Run` for a table behind `Migrations`; then the sweeping goes on until `Stop`, which waits for a sweep in progress, and the first sweep is after one `SweepEvery`. The Service is a [`bites.Every`](./app.md#every) and sweeps on the app's clock. A failed sweep is logged at Warn by `Every`, with the app's logger, and tried again at the next tick. `Start` called a second time without a `Stop` is an error saying to register one Service per Store. The sweep is of the whole table, every `Name` in it, so several Stores on one table register the Service of one of them only; the app refuses a second Service named `pgratelimit`.

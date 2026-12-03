@@ -297,7 +297,7 @@ func (k *Kind[T]) Name() string { return k.k.name }
 // Delay or MaxAttempts, a priority outside -100 to 100, a queue that is not one of Options.Queues,
 // a unique key over MaxUniqueKey or not UTF-8, more than one EnqueueOptions, and an error of the
 // database (which, in a transaction, has aborted it); one naming a column or table the tables
-// lack says to call Client.Migrate.
+// lack says to run pgmigrate.Run with Client.Migrations().
 func (k *Kind[T]) Enqueue(ctx context.Context, q Querier, args T, opts ...EnqueueOptions) (Enqueued, error) {
 	b, err := json.Marshal(args)
 	if err != nil {

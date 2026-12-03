@@ -48,11 +48,11 @@ func pauseWorld(t *testing.T) (*Client, *pgxpool.Pool) {
 	}
 	table := fmt.Sprintf("t_jobs_pause_%d_%s", os.Getpid(), strings.ToLower(t.Name()[len(t.Name())-12:]))
 	t.Cleanup(func() {
-		pool.Exec(context.Background(), `DROP TABLE IF EXISTS "`+table+`", "`+table+`_periodic", "`+table+`_migrations", "`+table+`_queues"`)
+		dropForTest(pool, table)
 		pool.Close()
 	})
 	c := New(Options{Pool: pool, Table: table, Log: slog.New(slog.DiscardHandler)})
-	if err := c.Migrate(ctx); err != nil {
+	if err := applyForTest(ctx, pool, c.Migrations()); err != nil {
 		t.Fatal(err)
 	}
 	k := Register(c, "k", func(context.Context, Job[struct{}]) error { return nil })

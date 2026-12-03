@@ -1,0 +1,38 @@
+# Instances running the migrations at once
+
+**MigrateRun.tla models the instances of an application that start together and each call `pgmigrate.Run` on one database, under READ COMMITTED, so that none fails on another's work ([ADR 0098](../../docs/adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
+
+Last verified against the code: f7bbe63 (2026-12-03)
+
+Sources: `modules/pgmigrate/pgmigrate.go` (Run, step, applied)
+
+## What it models
+
+One set of `Versions` versions and the instances calling `Run`. Each version is one transaction of `step`: `Begin` takes the advisory lock (`qLock`, which waits for the transaction that holds it), `Read` reads the highest version committed in `bites_migrations` (`qApplied`; all applied, the transaction commits and the run ends), `Apply` runs the next version's SQL and records it (`qRecord`), and `Commit` makes the record visible and releases the lock. The record is a row under the primary key `(set_name, version)`: an insert of a version another transaction has recorded uncommitted waits for it, and fails once that one commits, as the second `CREATE TABLE` of one name does.
+
+The property is `NoRunFails`: an instance whose `Run` fails on what another instance did breaks it.
+
+## What it leaves out
+
+Several sets (each is applied the same way, one after the other, under the same lock), a version whose own SQL fails (it rolls back alone, which `TestAFailingVersionRollsBackAloneAndTheOnesBeforeItStay` checks), the checksums, the creation of `bites_migrations` (`CREATE TABLE IF NOT EXISTS`, which `step` runs under the lock, so two first runs do not race on it), and an instance that dies (its transaction rolls back and releases the lock).
+
+## Configurations
+
+| File | Expect | Tier | What it checks |
+|---|---|---|---|
+| `MigrateRun.cfg` | ok | quick | three instances, two versions; plants `LockFirst`; 44 distinct states |
+
+## Calibration
+
+- `LockFirst = FALSE` (no advisory lock) fails `NoRunFails`: an instance applies version 1 and records it, uncommitted; a second reads no version recorded and applies version 1 too; the first commits, and the second fails on its record (in the code on the `CREATE TABLE` already, with a unique violation in `pg_type`).
+
+## Conformance
+
+The steps are statements inside one transaction, so the planted run is played with a transaction the test holds open: `TestARunThatMeetsAnotherInstancesVersionInFlightWaitsAndSucceeds` (`modules/pgmigrate/run_internal_test.go`) is the other instance, with the lock taken and version 1 applied and recorded, uncommitted; it starts `Run` beside it, commits, and asserts that `Run` succeeds with both versions recorded. The mutation in `mutations.json` takes the lock out of `step` and makes the test fail.
+
+## How to run it
+
+```sh
+cd specs && go test -run Configuration .
+cd specs && BITES_PG_URL=postgres://... go run ./cmd/mutate pgmigrate-run
+```

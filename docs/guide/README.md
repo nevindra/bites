@@ -38,3 +38,4 @@ For the pieces together in one program, [`examples/chat`](../../examples/chat/RE
 26. [Building the documentation site](./documentation-site.md): rendering these pages to static HTML.
 27. [Background jobs](./background-jobs.md): work a request starts but does not wait for, kept in Postgres with the `pgjobs` module: enqueued in the request's transaction, retried, periodic, and run in a test with `Work`.
 28. [Calling other services](./http-client.md): outbound calls with the `httpclient` module, which says on every failure whether the request was sent, retries only what is safe to repeat and logs each retry.
+29. [Migrating the database](./migrations.md): your tables as numbered SQL files, applied with the modules' tables by `pgmigrate` before the app starts, once for all instances.

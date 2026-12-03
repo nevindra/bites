@@ -26,7 +26,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/migrate"
 	"github.com/nevindra/bites/modules/pgjobs"
+	"github.com/nevindra/bites/modules/pgmigrate"
 	"github.com/nevindra/bites/specs/spectest"
 )
 
@@ -94,7 +96,8 @@ func newRig(t *testing.T) *rig {
 	ctx, cancel := context.WithCancel(context.Background())
 	r.ctx = ctx
 	t.Cleanup(func() {
-		pool.Exec(context.Background(), `DROP TABLE IF EXISTS "`+r.table+`", "`+r.table+`_periodic", "`+r.table+`_migrations", "`+r.table+`_queues", "`+r.fx+`"`)
+		pool.Exec(context.Background(), `DROP TABLE IF EXISTS "`+r.table+`", "`+r.table+`_periodic", "`+r.table+`_queues", "`+r.fx+`"`)
+		pool.Exec(context.Background(), `DELETE FROM `+migrate.Table+` WHERE set_name = $1`, "pgjobs/"+r.table)
 		pool.Close()
 	})
 	for i := range r.ops {
@@ -103,7 +106,7 @@ func newRig(t *testing.T) *rig {
 	}
 	r.c = pgjobs.New(pgjobs.Options{Pool: pool, Table: r.table, Clock: r.clk, Lease: lease, Log: discard()})
 	r.rescue = pgjobs.New(pgjobs.Options{Pool: pool, Table: r.table, Clock: r.clk, Lease: lease, Log: discard()})
-	if err := r.c.Migrate(ctx); err != nil {
+	if err := pgmigrate.Run(ctx, pool, r.c.Migrations()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, `CREATE TABLE "`+r.fx+`" (job uuid NOT NULL, run int NOT NULL)`); err != nil {

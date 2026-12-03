@@ -14,10 +14,11 @@
 // bucket full), and skipping the write-ahead log makes a Take about forty times cheaper. A crash of
 // Postgres, or a failover to a replica, empties it.
 //
-// Make the table with Schema (to paste into a migration) or CreateTable, give the Store to
+// Make the table by running Migrations with pgmigrate.Run before the app starts, give the Store to
 // bites.RateLimitOptions, and register its Service so idle rows are deleted:
 //
 //	store := pgratelimit.New(pgratelimit.Options{Pool: pool, Name: "login"})
+//	err := pgmigrate.Run(ctx, pool, store.Migrations())
 //	app.Service(store.Service())
 //	perEmail := bites.NewRateLimiter(bites.RateLimitOptions{Limit: 5, Period: time.Minute, Store: store, Name: "login"})
 package pgratelimit
@@ -38,6 +39,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/migrate"
 )
 
 // DefaultTable is the table used when Options.Table is empty.
@@ -157,17 +159,31 @@ CREATE INDEX IF NOT EXISTS "%[2]s_tat_idx" ON %[1]s (tat);
 	return s
 }
 
-// Schema returns the SQL that creates the table (UNLOGGED, so a crash of Postgres empties it and
-// every bucket is full again) and its index, each statement with IF NOT EXISTS,
-// for an application that applies its schema with a migration tool: paste it into a migration.
-// CreateTable runs the same text.
-func (s *Store) Schema() string { return s.q.schema }
+// Migrations is the schema of the Store's table as a migrate.Set named "pgratelimit/<table>": version
+// 1 creates the table (UNLOGGED, so a crash of Postgres empties it and every bucket is full again) and its index, each statement with IF NOT EXISTS, so a table made before versions existed
+// is taken up as version 1. Run it with pgmigrate.Run before the app starts, beside the
+// application's own Set; the Service refuses to start on a table behind it. A release that changes
+// the table adds a version and never changes one that was released.
+func (s *Store) Migrations() migrate.Set {
+	return migrate.Set{Name: "pgratelimit/" + s.opt.Table, Migrations: []migrate.Migration{{Version: 1, SQL: s.q.schema}}}
+}
 
-// CreateTable runs Schema, for an application that has no migration tool. Running it again, or
-// against a table that exists, changes nothing.
-func (s *Store) CreateTable(ctx context.Context) error {
-	if _, err := s.opt.Pool.Exec(ctx, s.q.schema); err != nil {
-		return fmt.Errorf("pgratelimit: create table %s: %w", s.opt.Table, err)
+// checkVersion is the Service's check at Start: an error naming pgmigrate.Run for a table behind
+// Migrations, nil otherwise.
+func (s *Store) checkVersion(ctx context.Context) error {
+	set := s.Migrations()
+	var exists bool
+	if err := s.opt.Pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, migrate.Table).Scan(&exists); err != nil {
+		return fmt.Errorf("pgratelimit: read the schema version of %s: %w", s.opt.Table, err)
+	}
+	v := 0
+	if exists {
+		if err := s.opt.Pool.QueryRow(ctx, `SELECT coalesce(max(version), 0) FROM `+migrate.Table+` WHERE set_name = $1`, set.Name).Scan(&v); err != nil {
+			return fmt.Errorf("pgratelimit: read the schema version of %s: %w", s.opt.Table, err)
+		}
+	}
+	if err := set.Behind(v); err != nil {
+		return fmt.Errorf("pgratelimit: %w", err)
 	}
 	return nil
 }
@@ -251,9 +267,9 @@ func (s *Store) Sweep(ctx context.Context) (int, error) {
 }
 
 // Service returns the bites.Service that sweeps idle rows every SweepEvery: register it with
-// app.Service. It is a bites.Every named "pgratelimit": Start returns at once and the sweeping
-// goes on until Stop, which waits for a sweep in progress. It sweeps first after one SweepEvery,
-// not at start, so a start never waits for the database, and on the app's clock. A failed sweep is
+// app.Service. It is a bites.Every named "pgratelimit": Start reads the table's schema version once,
+// refusing a table behind Migrations, and the sweeping goes on until Stop, which waits for a sweep in progress. It sweeps first after one SweepEvery,
+// not at start, and on the app's clock. A failed sweep is
 // logged at Warn by Every, with the app's logger, and tried again at the next tick. The Store
 // serves one Service at a time.
 //
@@ -279,6 +295,9 @@ func (s *Store) Service() bites.Service {
 		defer s.mu.Unlock()
 		if s.cancel != nil {
 			return errors.New("pgratelimit: the Service is already started: register one Service per Store")
+		}
+		if err := s.checkVersion(ctx); err != nil {
+			return err
 		}
 		ctx, cancel := context.WithCancel(ctx)
 		if err := start(ctx); err != nil {

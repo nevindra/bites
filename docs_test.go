@@ -396,7 +396,7 @@ func referenceHeadings(t *testing.T) (map[string]string, []string) {
 
 func TestEveryExportedNameHasItsReferenceHeading(t *testing.T) {
 	where, _ := referenceHeadings(t)
-	for _, pkg := range []struct{ dir, prefix string }{{".", ""}, {"bitetest", "bitetest."}, {"stdhttp", "stdhttp."}} {
+	for _, pkg := range []struct{ dir, prefix string }{{".", ""}, {"bitetest", "bitetest."}, {"stdhttp", "stdhttp."}, {"migrate", "migrate."}} {
 		for _, name := range exported(t, pkg.dir) {
 			if where[pkg.prefix+name] == "" {
 				t.Errorf("no heading \"### `%s`\" in docs/reference for the exported %s%s", pkg.prefix+name, pkg.prefix, name)

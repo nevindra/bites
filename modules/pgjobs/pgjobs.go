@@ -46,6 +46,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/migrate"
 	"github.com/nevindra/bites/modules/pgnotify"
 )
 
@@ -289,11 +290,7 @@ func buildQueries(table string) queries {
 	t := `"` + table + `"`
 	p := `"` + table + `_periodic"`
 	const cols = `id, kind, queue, state, args, priority, attempt, max_attempts, unique_key, scheduled_at, run_at, created_at, attempted_at, finished_at, lease_until, last_error, trace, concurrency_key`
-	m := `"` + table + `_migrations"`
 	qs := `"` + table + `_queues"`
-	record := func(v int) string {
-		return fmt.Sprintf("INSERT INTO %s (version) VALUES (%d) ON CONFLICT (version) DO NOTHING;\n", m, v)
-	}
 	const unique = `(kind, unique_key) WHERE unique_key IS NOT NULL AND state IN ('available', 'running')`
 	q := queries{
 		insert: `INSERT INTO ` + t + ` (id, kind, queue, state, args, priority, attempt, max_attempts, unique_key, scheduled_at, run_at, created_at, trace, concurrency_key)
@@ -388,11 +385,12 @@ RETURNING id, kind, queue, state, attempt`,
 		counts:   `SELECT queue, state, count(*) FROM ` + t + ` GROUP BY queue, state ORDER BY queue, state`,
 		retryJob: `UPDATE ` + t + ` SET state = 'available', attempt = 0, run_at = $2, finished_at = NULL, lease_until = NULL, claim = NULL WHERE id = $1 AND state <> 'running' RETURNING queue`,
 		cancel:   `UPDATE ` + t + ` SET state = 'cancelled', finished_at = $2, lease_until = NULL, claim = NULL WHERE id IN (SELECT id FROM ` + t + ` WHERE id = $1 AND state IN ('available', 'running') FOR UPDATE) AND state IN ('available', 'running') RETURNING true`,
-		version:  `SELECT coalesce(max(version), 0) FROM ` + m,
+		version:  `SELECT coalesce(max(version), 0) FROM ` + migrate.Table + ` WHERE set_name = $1`,
 	}
-	// Each migration records its own version, so one applied by an application's migration tool counts
-	// as one applied by Migrate. Version 1 is the schema of before versions existed, with IF NOT EXISTS,
-	// so a table made by it is taken up as version 1.
+	// Version 1 is the schema of before versions existed, with IF NOT EXISTS, so a table made by it
+	// is taken up as version 1. The later versions are written to run again on tables they already
+	// changed, since the tables of a commit before the runner (pgjobs' own Migrate) were changed
+	// without a record in migrate.Table.
 	q.migrations = []string{
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %[1]s (
 	id           uuid PRIMARY KEY,
@@ -422,121 +420,56 @@ CREATE TABLE IF NOT EXISTS %[3]s (
 	name   text PRIMARY KEY,
 	period timestamptz NOT NULL
 );
-`, t, table, p, unique) + `CREATE TABLE IF NOT EXISTS ` + m + ` (
-	version    integer PRIMARY KEY,
-	applied_at timestamptz NOT NULL DEFAULT now()
-);
-` + record(1),
+`, t, table, p, unique),
 		// Version 2: the queues, and whether each is paused (Client.Pause).
-		`CREATE TABLE ` + qs + ` (
+		`CREATE TABLE IF NOT EXISTS ` + qs + ` (
 	queue     text PRIMARY KEY,
 	paused_at timestamptz,
 	reason    text,
 	CHECK ((paused_at IS NULL) = (reason IS NULL))
 );
-` + record(2),
+`,
 		// Version 3: the concurrency key of a job (EnqueueOptions.ConcurrencyKey), and the running
 		// jobs of each key, which the claim counts.
-		`ALTER TABLE ` + t + ` ADD COLUMN concurrency_key text;
-CREATE INDEX "` + table + `_concurrency_idx" ON ` + t + ` (kind, concurrency_key) WHERE state = 'running' AND concurrency_key IS NOT NULL;
-` + record(3),
+		`ALTER TABLE ` + t + ` ADD COLUMN IF NOT EXISTS concurrency_key text;
+CREATE INDEX IF NOT EXISTS "` + table + `_concurrency_idx" ON ` + t + ` (kind, concurrency_key) WHERE state = 'running' AND concurrency_key IS NOT NULL;
+`,
 	}
 	return q
 }
 
-// Migration is one version of the schema of the jobs table: the SQL that moves the tables from the
-// version before it to this one, in statements an application's migration tool can run as one file.
-// The SQL ends by recording Version in the table of versions ("<table>_migrations"), so a migration
-// applied by the tool counts as one applied by Migrate.
-type Migration struct {
-	// Version is the schema's version once the SQL has run: 1 for the first, one more for each next.
-	Version int
-	// SQL is the statements, for the Client's Table, to be run in one transaction.
-	SQL string
-}
-
-// Migrations returns every version of the schema in order, the first creating the jobs table, its
-// indexes, the table of the periodic jobs and the table of versions. Give them to a migration tool
-// (goose, Atlas, one file per Migration, in order) when the application applies its own schema;
-// otherwise call Migrate. A release of pgjobs that needs a new column adds a Migration and never
-// changes one that was released, and the Service refuses to start on tables behind the code.
-func (c *Client) Migrations() []Migration {
-	out := make([]Migration, len(c.q.migrations))
+// Migrations is the schema of the Client's tables as a migrate.Set named "pgjobs/<table>": the
+// first version creates the jobs table, its indexes and the table of the periodic jobs, the
+// second the table of queues (Pause), the third the concurrency key. Run it with pgmigrate.Run
+// before the app starts, beside the application's own Set; the Service refuses to start on tables
+// behind it. A release of pgjobs that needs a new column adds a version and never changes one that
+// was released.
+func (c *Client) Migrations() migrate.Set {
+	s := migrate.Set{Name: "pgjobs/" + c.table}
 	for i, sql := range c.q.migrations {
-		out[i] = Migration{Version: i + 1, SQL: sql}
+		s.Migrations = append(s.Migrations, migrate.Migration{Version: i + 1, SQL: sql})
 	}
-	return out
-}
-
-// Migrate brings the Client's tables to the newest version of Migrations: each version not yet
-// recorded is run in a transaction of its own, under a lock on the table's name, so instances that
-// start together migrate once. Running it again, or on tables already at the newest version,
-// changes nothing. Tables made by CREATE TABLE IF NOT EXISTS of before versions existed are taken
-// up as version 1.
-func (c *Client) Migrate(ctx context.Context) error {
-	for {
-		done, err := c.migrateOne(ctx)
-		if err != nil || done {
-			return err
-		}
-	}
-}
-
-// migrateOne runs the first version not yet recorded, and says whether none was left.
-func (c *Client) migrateOne(ctx context.Context) (bool, error) {
-	tx, err := c.opt.Pool.Begin(ctx)
-	if err != nil {
-		return false, fmt.Errorf("pgjobs: migrate %s: %w", c.table, err)
-	}
-	defer tx.Rollback(context.WithoutCancel(ctx))
-	// One lock per table name, in the key space of hashtextextended, so two instances never run one
-	// migration at once and the second sees the version the first recorded.
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "bites/pgjobs/migrate/"+c.table); err != nil {
-		return false, fmt.Errorf("pgjobs: migrate %s: take the lock: %w", c.table, err)
-	}
-	v, err := c.versionIn(ctx, tx)
-	if err != nil {
-		return false, fmt.Errorf("pgjobs: migrate %s: %w", c.table, err)
-	}
-	if v >= len(c.q.migrations) {
-		return true, nil
-	}
-	if _, err := tx.Exec(ctx, c.q.migrations[v]); err != nil {
-		return false, fmt.Errorf("pgjobs: migrate %s to version %d: %w", c.table, v+1, err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return false, fmt.Errorf("pgjobs: migrate %s to version %d: %w", c.table, v+1, err)
-	}
-	c.log().Info("pgjobs: migrated the jobs table", "table", c.table, "version", v+1)
-	return false, nil
-}
-
-// versionIn is the newest version recorded through q, 0 when the table of versions does not exist.
-func (c *Client) versionIn(ctx context.Context, q Querier) (int, error) {
-	var exists bool
-	if err := q.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, `"`+c.table+`_migrations"`).Scan(&exists); err != nil {
-		return 0, err
-	}
-	if !exists {
-		return 0, nil
-	}
-	var v int
-	err := q.QueryRow(ctx, c.q.version).Scan(&v)
-	return v, err
+	return s
 }
 
 // checkVersion refuses tables behind the code, naming what to run, and logs tables ahead of it.
 func (c *Client) checkVersion(ctx context.Context) error {
-	v, err := c.versionIn(ctx, c.opt.Pool)
-	if err != nil {
+	set := c.Migrations()
+	var exists bool
+	if err := c.opt.Pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, migrate.Table).Scan(&exists); err != nil {
 		return fmt.Errorf("pgjobs: read the schema version of %s: %w", c.table, err)
 	}
-	want := len(c.q.migrations)
-	switch {
-	case v < want:
-		return fmt.Errorf("pgjobs: the tables of %q are at schema version %d and this pgjobs needs version %d: call Client.Migrate before the app starts, or apply Migrations() %d to %d with the application's migration tool", c.table, v, want, v+1, want)
-	case v > want:
-		c.log().Info("pgjobs: the tables are at a newer schema version than this pgjobs knows, as during a rolling deploy; the columns it does not know are left alone", "table", c.table, "version", v, "known", want)
+	v := 0
+	if exists {
+		if err := c.opt.Pool.QueryRow(ctx, c.q.version, set.Name).Scan(&v); err != nil {
+			return fmt.Errorf("pgjobs: read the schema version of %s: %w", c.table, err)
+		}
+	}
+	if err := set.Behind(v); err != nil {
+		return fmt.Errorf("pgjobs: %w", err)
+	}
+	if v > set.Version() {
+		c.log().Info("pgjobs: the tables are at a newer schema version than this pgjobs knows, as during a rolling deploy; the columns it does not know are left alone", "set", set.Name, "version", v, "known", set.Version())
 	}
 	return nil
 }

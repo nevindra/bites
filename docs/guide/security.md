@@ -317,7 +317,7 @@ app.Service(store.Service()) // deletes the rows of buckets that have been full 
 perEmail := bites.NewRateLimiter(bites.RateLimitOptions{Limit: 5, Period: time.Minute, Store: store, Name: "login"})
 ```
 
-Paste `store.Schema()` into a migration, or call `store.CreateTable(ctx)`. Keep the cheap in-memory limit by address first (`app.Use` with a limiter that has no `Store`) so a flood is stopped before it reaches the database, and use the shared store for the limits that must hold across instances. The time a bucket is measured on is the app's clock, so keep the instances' clocks within a second of each other (NTP): a skew of `s` moves a limit by `s` of bucket. The table is `UNLOGGED`, so a crash or failover of Postgres resets every limit once. A store's error is a 500: if you would rather let requests through while the database is down, make your store say so.
+Make its table with `pgmigrate.Run(ctx, pool, store.Migrations())` before the app starts ([Migrating the database](./migrations.md)). Keep the cheap in-memory limit by address first (`app.Use` with a limiter that has no `Store`) so a flood is stopped before it reaches the database, and use the shared store for the limits that must hold across instances. The time a bucket is measured on is the app's clock, so keep the instances' clocks within a second of each other (NTP): a skew of `s` moves a limit by `s` of bucket. The table is `UNLOGGED`, so a crash or failover of Postgres resets every limit once. A store's error is a 500: if you would rather let requests through while the database is down, make your store say so.
 
 **With Redis or Valkey, it is the module [`redisratelimit`](../reference/redisratelimit.md)**, which takes the application's `redis.UniversalClient` and needs no table and no Service, because Redis deletes a bucket when its TTL ends. A limit is one Lua script and one round trip, the key kept only as a hash, and the `Name` is given for the same reason as above:
 
@@ -398,7 +398,7 @@ func signOutElsewhere(ctx context.Context, login bites.Session[Login]) (int, err
 }
 ```
 
-**With Postgres, the store is the module [`pgsession`](../reference/pgsession.md).** It is an `OwnerSessionStore` over the application's `pgxpool.Pool` that keeps only the SHA-256 of each id; paste `store.Schema()` into a migration (or call `CreateTable`) and register `store.Service()`, which deletes expired rows:
+**With Postgres, the store is the module [`pgsession`](../reference/pgsession.md).** It is an `OwnerSessionStore` over the application's `pgxpool.Pool` that keeps only the SHA-256 of each id; make its table with `pgmigrate.Run(ctx, pool, store.Migrations())` before the app starts and register `store.Service()`, which deletes expired rows:
 
 ```go
 store := pgsession.New(pgsession.Options{Pool: pool})

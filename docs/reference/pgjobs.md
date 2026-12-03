@@ -4,11 +4,11 @@
 
 **Guide:** [Background jobs](../guide/background-jobs.md) · **Design:** [The engine](../design/engine.md)
 
-`github.com/nevindra/bites/modules/pgjobs` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/jackc/pgx/v5` at v5.10.0 and on `modules/pgnotify`, and adds no other dependency. Its names are not checked by the documentation tests, which read the root, `bitetest` and `stdhttp`; its own tests are run with `cd modules/pgjobs && go test ./...`, and the tests that need a database run when `BITES_PG_URL` names one and are skipped, with a message naming it, otherwise. The decision is [ADR 0095](../adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md).
+`github.com/nevindra/bites/modules/pgjobs` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/jackc/pgx/v5` at v5.10.0 and on `modules/pgnotify`, and adds no other dependency. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/pgjobs && go test ./...`, and the tests that need a database run when `BITES_PG_URL` names one and are skipped, with a message naming it, otherwise. The decision is [ADR 0095](../adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md).
 
 ```go
 jobs := pgjobs.New(pgjobs.Options{Pool: pool, Notify: broker})
-if err := jobs.Migrate(ctx); err != nil { /* or give jobs.Migrations() to a migration tool */ }
+if err := pgmigrate.Run(ctx, pool, jobs.Migrations()); err != nil { /* before the app starts */ }
 welcome := pgjobs.Register(jobs, "welcome-mail", sendWelcome)
 app.Service(jobs.Service())
 
@@ -20,7 +20,7 @@ _, err = welcome.Enqueue(ctx, tx, Welcome{UserID: id})
 
 **The Postgres floor** is the oldest version the community supports, as for pgx (15 when this was written). The SQL uses nothing newer than Postgres 9.5; the module is tested on 18.7. Ids are UUIDv7 made in Go, not `uuidv7()`, which needs 18.
 
-The tables are made and moved by versions: `Migrations` lists them and `Migrate` runs those not yet recorded in `<table>_migrations`. Version 1, for the default name:
+The tables are made and moved by the versions of `Migrations`, which [`pgmigrate.Run`](./pgmigrate.md#pgmigraterun) applies and records in `bites_migrations`. Version 1, for the default name:
 
 ```sql
 CREATE TABLE IF NOT EXISTS "bites_jobs" (
@@ -51,24 +51,19 @@ CREATE TABLE IF NOT EXISTS "bites_jobs_periodic" (
 	name   text PRIMARY KEY,
 	period timestamptz NOT NULL
 );
-CREATE TABLE IF NOT EXISTS "bites_jobs_migrations" (
-	version    integer PRIMARY KEY,
-	applied_at timestamptz NOT NULL DEFAULT now()
-);
-INSERT INTO "bites_jobs_migrations" (version) VALUES (1) ON CONFLICT (version) DO NOTHING;
 ```
 
 Version 2 adds the queues and their pauses, version 3 the concurrency key:
 
 ```sql
-CREATE TABLE "bites_jobs_queues" (
+CREATE TABLE IF NOT EXISTS "bites_jobs_queues" (
 	queue     text PRIMARY KEY,
 	paused_at timestamptz,
 	reason    text,
 	CHECK ((paused_at IS NULL) = (reason IS NULL))
 );
-ALTER TABLE "bites_jobs" ADD COLUMN concurrency_key text;
-CREATE INDEX "bites_jobs_concurrency_idx" ON "bites_jobs" (kind, concurrency_key) WHERE state = 'running' AND concurrency_key IS NOT NULL;
+ALTER TABLE "bites_jobs" ADD COLUMN IF NOT EXISTS concurrency_key text;
+CREATE INDEX IF NOT EXISTS "bites_jobs_concurrency_idx" ON "bites_jobs" (kind, concurrency_key) WHERE state = 'running' AND concurrency_key IS NOT NULL;
 ```
 
 The indexes are partial on the live states, so the claim stays an index scan however many completed jobs the table keeps: on 1,000,000 completed and 1,000 available jobs a claim of ten read 16 buffers in 0.18 to 0.24 ms ([ADR 0095](../adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md)). An application may read the table with its own SQL (a page that shows the jobs of a File, by `args->>'file_id'`) and add its own indexes; it changes the rows only through the Client.
@@ -123,29 +118,10 @@ Client is the job queue of one application on one table: its kinds, Enqueue, the
 ### `pgjobs.Client.Migrations`
 
 ```go
-func (c *Client) Migrations() []Migration
+func (c *Client) Migrations() migrate.Set
 ```
 
-Migrations returns every version of the schema in order, for the Client's table. Give them to a migration tool, one file per `Migration`, in order, when the application applies its own schema; each ends by recording its version, so it counts as one `Migrate` ran. A release adds a version and never changes a released one.
-
-### `pgjobs.Client.Migrate`
-
-```go
-func (c *Client) Migrate(ctx context.Context) error
-```
-
-Migrate runs each version of `Migrations` not yet recorded, each in a transaction of its own under an advisory lock on the table's name, so instances that start together migrate once, and logs `pgjobs: migrated the jobs table` with the version. Running it again changes nothing; tables made before versions existed are taken up as version 1. The Service's `Start` refuses tables behind the code with `pgjobs: the tables of "bites_jobs" are at schema version 1 and this pgjobs needs version 3: call Client.Migrate before the app starts, or apply Migrations() 2 to 3 with the application's migration tool`.
-
-### `pgjobs.Migration`
-
-```go
-type Migration struct {
-	Version int
-	SQL     string
-}
-```
-
-Migration is one version of the schema: `Version` (1 for the first, one more for each next) and the `SQL` that moves the tables from the version before it, to run in one transaction.
+Migrations is the schema of the Client's tables as the [`migrate.Set`](./migrate.md#migrateset) named `pgjobs/<table>`: version 1 the jobs table, its indexes and the periodic table (with `IF NOT EXISTS`, so a table made before versions existed is taken up), version 2 the table of queues (`Pause`), version 3 the concurrency key. Versions 2 and 3 run again on tables they already changed. Run it with [`pgmigrate.Run`](./pgmigrate.md#pgmigraterun) before the app starts. The Service's `Start` refuses tables behind it with `pgjobs: the tables of set "pgjobs/bites_jobs" are at version 1 and this code needs version 3: run pgmigrate.Run with this set before the app starts, which applies versions 2 to 3`; `Enqueue` and `Work` add that advice to an error of Postgres naming a column or table the tables lack. A release adds a version and never changes a released one ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)).
 
 ### `pgjobs.Client.Service`
 
@@ -153,7 +129,7 @@ Migration is one version of the schema: `Version` (1 for the first, one more for
 func (c *Client) Service() bites.Service
 ```
 
-Service returns the `bites.Service` that runs the jobs on this instance: register it with `app.Service`, after the pool's and before what the jobs need to outlive. An instance that only enqueues does not register it. It is named `pgjobs` (`pgjobs-<table>` for another table), and the Client serves one at a time: a second `Start` returns an error. `Start` returns at once and closes registration; from then on the Service claims due jobs at a notification and every `PollEvery`, extends the leases of its running jobs, takes back expired ones, enqueues due periods, and prunes once a minute. `Start` reads the schema's version once and refuses tables behind the code (`Migrate`), and logs each paused queue at Warn. Its start-up line is `pgjobs: working`, with the table, the queues, the kinds, `notify`, `poll` and `lease`. `BeforeShutdown` stops the claiming while the app still serves. `Stop` waits for the running jobs until two seconds before its context's deadline (at once under `Close`), cancels the rest with `ErrStopping`, waits up to one second more, and makes each job whose handler returned available again with its attempt given back, so another instance takes it at once; a handler that ignores its `ctx` keeps its job until the lease runs out, and its id is logged at Warn.
+Service returns the `bites.Service` that runs the jobs on this instance: register it with `app.Service`, after the pool's and before what the jobs need to outlive. An instance that only enqueues does not register it. It is named `pgjobs` (`pgjobs-<table>` for another table), and the Client serves one at a time: a second `Start` returns an error. `Start` returns at once and closes registration; from then on the Service claims due jobs at a notification and every `PollEvery`, extends the leases of its running jobs, takes back expired ones, enqueues due periods, and prunes once a minute. `Start` reads the schema's version once and refuses tables behind `Migrations`, and logs each paused queue at Warn. Its start-up line is `pgjobs: working`, with the table, the queues, the kinds, `notify`, `poll` and `lease`. `BeforeShutdown` stops the claiming while the app still serves. `Stop` waits for the running jobs until two seconds before its context's deadline (at once under `Close`), cancels the rest with `ErrStopping`, waits up to one second more, and makes each job whose handler returned available again with its attempt given back, so another instance takes it at once; a handler that ignores its `ctx` keeps its job until the lease runs out, and its id is logged at Warn.
 
 ### `pgjobs.Client.Work`
 
@@ -293,7 +269,7 @@ Name is the name the kind was registered with, for `ListOptions.Kind`.
 func (k *Kind[T]) Enqueue(ctx context.Context, q Querier, args T, opts ...EnqueueOptions) (Enqueued, error)
 ```
 
-Enqueue stores a job of the kind through `q`: the caller's `pgx.Tx`, so it is stored if and only if the transaction commits, or the pool. With `Options.Notify` a job due now also sends its wake-up through `q`. With a `UniqueKey` that an available or running job of the kind holds, nothing is stored and the result names that job with `Duplicate` set. The trace of `ctx` (`bites.TraceFrom`) is stored with the job. It returns an error beginning `pgjobs: enqueue <kind>: `, and stores nothing, for a nil `q`, arguments that do not encode or are over `MaxArgs`, `RunAt` and `Delay` both set, a negative `Delay` or `MaxAttempts`, a priority outside -100 to 100, a queue not in `Options.Queues`, a unique key over `MaxUniqueKey` or not UTF-8 with no NUL, two options values, and the database's error (which, in a transaction, has aborted it); an error naming a column or table the tables lack (42703, 42P01) adds that the tables may be behind the code and to call `Client.Migrate`, as `Work`'s does. A wake-up that fails through a pool or a `*pgx.Conn` is logged and the job is found by polling; in a transaction it is returned.
+Enqueue stores a job of the kind through `q`: the caller's `pgx.Tx`, so it is stored if and only if the transaction commits, or the pool. With `Options.Notify` a job due now also sends its wake-up through `q`. With a `UniqueKey` that an available or running job of the kind holds, nothing is stored and the result names that job with `Duplicate` set. The trace of `ctx` (`bites.TraceFrom`) is stored with the job. It returns an error beginning `pgjobs: enqueue <kind>: `, and stores nothing, for a nil `q`, arguments that do not encode or are over `MaxArgs`, `RunAt` and `Delay` both set, a negative `Delay` or `MaxAttempts`, a priority outside -100 to 100, a queue not in `Options.Queues`, a unique key over `MaxUniqueKey` or not UTF-8 with no NUL, two options values, and the database's error (which, in a transaction, has aborted it); an error naming a column or table the tables lack (42703, 42P01) adds that the tables may be behind the code and to run `pgmigrate.Run` with `Client.Migrations()`, as `Work`'s does. A wake-up that fails through a pool or a `*pgx.Conn` is logged and the job is found by polling; in a transaction it is returned.
 
 ### `pgjobs.Kind.Every`
 

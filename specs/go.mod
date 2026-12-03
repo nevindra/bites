@@ -14,6 +14,7 @@ require (
 	github.com/jackc/pgx/v5 v5.10.0
 	github.com/nevindra/bites v0.0.0-20261125073123-c3bdda106442
 	github.com/nevindra/bites/modules/pgjobs v0.0.0-00010101000000-000000000000
+	github.com/nevindra/bites/modules/pgmigrate v0.0.0-00010101000000-000000000000
 )
 
 require (
@@ -24,3 +25,5 @@ require (
 	golang.org/x/sync v0.22.0 // indirect
 	golang.org/x/text v0.41.0 // indirect
 )
+
+replace github.com/nevindra/bites/modules/pgmigrate => ../modules/pgmigrate

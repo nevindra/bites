@@ -4,7 +4,7 @@
 
 **Guide:** [observability](../guide/observability.md#opentelemetry) · **Design:** [observability](../design/observability.md)
 
-`github.com/nevindra/bites/modules/otel` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of OpenTelemetry. It depends on `go.opentelemetry.io/otel` and `go.opentelemetry.io/otel/trace` at v1.47.0; the SDK that samples and exports is the application's. Its names are not checked by the documentation tests, which read the root, `bitetest` and `stdhttp`; its own tests are run with `cd modules/otel && go test ./...`. The decision is [ADR 0063](../adr/0063-opentelemetry-is-a-module-whose-observer-records-the-server-span-and-names-it-to-the-core.md).
+`github.com/nevindra/bites/modules/otel` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of OpenTelemetry. It depends on `go.opentelemetry.io/otel` and `go.opentelemetry.io/otel/trace` at v1.47.0; the SDK that samples and exports is the application's. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/otel && go test ./...`. The decision is [ADR 0063](../adr/0063-opentelemetry-is-a-module-whose-observer-records-the-server-span-and-names-it-to-the-core.md).
 
 ```go
 app := bites.New(bites.WithObserver(otel.Tracing(otel.Config{TracerProvider: tp}), bites.AccessLog()))

@@ -25,7 +25,7 @@ type SignUp struct {
 
 func newApp(ctx context.Context, pool *pgxpool.Pool, broker *pgnotify.Broker, mail Mailer) (*bites.App, error) {
 	jobs := pgjobs.New(pgjobs.Options{Pool: pool, Notify: broker})
-	if err := jobs.Migrate(ctx); err != nil { // or give jobs.Migrations() to your migration tool
+	if err := pgmigrate.Run(ctx, pool, jobs.Migrations()); err != nil { // with your own set: Migrating the database
 		return nil, err
 	}
 	welcome := pgjobs.Register(jobs, "welcome-mail", func(ctx context.Context, job pgjobs.Job[Welcome]) error {

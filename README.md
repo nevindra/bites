@@ -126,6 +126,7 @@ Idle memory is heap plus stack per connection. Full runs, spreads and method: [`
 | [`modules/pgsession`](modules/pgsession/), [`modules/redissession`](modules/redissession/) | sessions in Postgres or Redis, revocable by owner |
 | [`modules/pgratelimit`](modules/pgratelimit/), [`modules/redisratelimit`](modules/redisratelimit/) | rate limits shared by every instance |
 | [`modules/pgjobs`](modules/pgjobs/) | background jobs in Postgres: enqueued in a transaction, retried, periodic |
+| [`modules/pgmigrate`](modules/pgmigrate/) | the migrations of the application and of the modules' tables, applied once for all instances (the types are the core's `migrate`) |
 | [`modules/httpclient`](modules/httpclient/) | an outbound HTTP client whose every failure says whether the request was sent, with opt-in bounded retries |
 
 Each module has its own `go.mod`, so the core stays dependency-free.

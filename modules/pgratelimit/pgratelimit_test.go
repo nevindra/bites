@@ -49,16 +49,16 @@ func newStore(t *testing.T, o pgratelimit.Options) (*pgratelimit.Store, *pgxpool
 		o.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	st := pgratelimit.New(o)
-	if err := st.CreateTable(context.Background()); err != nil {
+	if err := pgratelimit.ApplyForTest(context.Background(), pool, st.Migrations()); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { pool.Exec(context.Background(), `DROP TABLE IF EXISTS "`+o.Table+`"`) })
+	t.Cleanup(func() { pgratelimit.DropForTest(pool, o.Table) })
 	return st, pool
 }
 
-// tableOf reads the quoted table name out of the Schema, so a test needs no second name for it.
+// tableOf reads the quoted table name out of the first migration, so a test needs no second name for it.
 func tableOf(st *pgratelimit.Store) string {
-	s := st.Schema()
+	s := st.Migrations().Migrations[0].SQL
 	s = s[strings.Index(s, `"`):]
 	return s[:strings.Index(s[1:], `"`)+2]
 }
@@ -108,10 +108,10 @@ func TestATakeIsOneRoundTripWhetherItIsAllowedOrRefused(t *testing.T) {
 	defer pool.Close()
 	table := fmt.Sprintf("t_rl_rt_%d", os.Getpid())
 	st := pgratelimit.New(pgratelimit.Options{Pool: pool, Table: table})
-	if err := st.CreateTable(ctx); err != nil {
+	if err := pgratelimit.ApplyForTest(ctx, pool, st.Migrations()); err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Exec(ctx, `DROP TABLE IF EXISTS "`+table+`"`)
+	defer pgratelimit.DropForTest(pool, table)
 	now := time.Unix(1_700_000_000, 0)
 	st.Take(ctx, "warm", now, 1, time.Hour) // the first use prepares the statement
 	for i, want := range []bool{true, true, false, false} {
@@ -344,15 +344,40 @@ func TestSweepsOnSeveralInstancesAtOnceDeleteEachRowOnce(t *testing.T) {
 	}
 }
 
-func TestCreateTableCanRunTwiceAndSchemaNamesTheTableAndItsIndex(t *testing.T) {
+func TestMigrationsIsTheSetOfTheTableAndItsVersionOneRunsAgainOnIt(t *testing.T) {
 	t.Parallel()
-	st, _ := newStore(t, pgratelimit.Options{})
-	if err := st.CreateTable(ctx); err != nil {
-		t.Fatalf("a second CreateTable: %v", err)
+	st, pool := newStore(t, pgratelimit.Options{})
+	s := st.Migrations()
+	if err := s.Check(); err != nil || s.Name != "pgratelimit/"+tableName(st) || s.Version() != 1 {
+		t.Fatalf("Migrations() is %q at version %d (%v)", s.Name, s.Version(), err)
+	}
+	if _, err := pool.Exec(ctx, s.Migrations[0].SQL); err != nil {
+		t.Fatalf("version 1 run again on its table: %v", err)
 	}
 	for _, want := range []string{"CREATE UNLOGGED TABLE IF NOT EXISTS", "key_hash bytea PRIMARY KEY", "tat      bigint NOT NULL", "_tat_idx"} {
-		if !strings.Contains(st.Schema(), want) {
-			t.Errorf("Schema lacks %q:\n%s", want, st.Schema())
+		if !strings.Contains(s.Migrations[0].SQL, want) {
+			t.Errorf("version 1 lacks %q:\n%s", want, s.Migrations[0].SQL)
+		}
+	}
+}
+
+// ADR 0098: the Service refuses to start on a table its Migrations were not run for, naming the
+// runner.
+func TestTheServiceRefusesToStartOnATableBehindItsMigrations(t *testing.T) {
+	t.Parallel()
+	pool, err := pgxpool.New(ctx, pgURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	st := pgratelimit.New(pgratelimit.Options{Pool: pool, Table: fmt.Sprintf("t_behind_%d", os.Getpid())})
+	err = st.Service().Start(ctx)
+	if err == nil {
+		t.Fatal("the Service started on a database without its table")
+	}
+	for _, want := range []string{`set "pgratelimit/t_behind_`, "at version 0", "needs version 1", "pgmigrate.Run"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal %q does not say %q", err, want)
 		}
 	}
 }
@@ -419,10 +444,10 @@ func BenchmarkTake(b *testing.B) {
 	defer pool.Close()
 	table := fmt.Sprintf("t_rl_bench_%d", os.Getpid())
 	st := pgratelimit.New(pgratelimit.Options{Pool: pool, Table: table})
-	if err := st.CreateTable(ctx); err != nil {
+	if err := pgratelimit.ApplyForTest(ctx, pool, st.Migrations()); err != nil {
 		b.Fatal(err)
 	}
-	defer pool.Exec(ctx, `DROP TABLE IF EXISTS "`+table+`"`)
+	defer pgratelimit.DropForTest(pool, table)
 	now := time.Now()
 	b.Run("distinct keys, one caller", func(b *testing.B) {
 		for i := 0; b.Loop(); i++ {

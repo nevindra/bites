@@ -20,7 +20,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nevindra/bites/migrate"
 	"github.com/nevindra/bites/modules/pgjobs"
+	"github.com/nevindra/bites/modules/pgmigrate"
 )
 
 func main() {
@@ -33,9 +35,10 @@ func main() {
 	must(err)
 	defer pool.Close()
 	table := fmt.Sprintf("limitclaim_%d", os.Getpid())
-	defer pool.Exec(ctx, `DROP TABLE IF EXISTS "`+table+`", "`+table+`_periodic", "`+table+`_migrations", "`+table+`_queues"`)
+	defer pool.Exec(ctx, `DROP TABLE IF EXISTS "`+table+`", "`+table+`_periodic", "`+table+`_queues"`)
 	c := pgjobs.New(pgjobs.Options{Pool: pool, Table: table, Log: slog.New(slog.DiscardHandler)})
-	must(c.Migrate(ctx))
+	must(pgmigrate.Run(ctx, pool, c.Migrations()))
+	defer pool.Exec(ctx, `DELETE FROM `+migrate.Table+` WHERE set_name = $1`, "pgjobs/"+table)
 	k := pgjobs.Register(c, "upload", func(context.Context, pgjobs.Job[struct{}]) error { return nil }, pgjobs.KindOptions{MaxRunningPerKey: 1})
 	// One running job of each key puts every key at its limit.
 	for i := range *keys {

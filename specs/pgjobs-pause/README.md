@@ -14,7 +14,7 @@ The property is `NoClaimAfterPause`: a claim that commits a job after Pause has 
 
 ## What it leaves out
 
-The jobs themselves (a claim that may take a job is the worst case), `Resume`, several Pauses at once, and the claims of other queues. The claim's own snapshot rules are the ones Postgres documents for a locking clause under READ COMMITTED (the newest version of a row it waited for is re-read, "EvalPlanQual"); they are taken from Postgres, not modelled.
+The jobs themselves (a claim that may take a job is the worst case), `Resume`, several Pauses at once, and the claims of other queues. The table of queues is taken as made: version 2 of `Client.Migrations`, which `pgmigrate.Run` applies before the app starts and the Service checks at `Start` ([ADR 0098](../../docs/adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)). The claim's own snapshot rules are the ones Postgres documents for a locking clause under READ COMMITTED (the newest version of a row it waited for is re-read, "EvalPlanQual"); they are taken from Postgres, not modelled.
 
 ## Configurations
 

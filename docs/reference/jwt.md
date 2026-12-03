@@ -4,7 +4,7 @@
 
 **Guide:** [security](../guide/security.md) · **Design:** [security](../design/security.md)
 
-`github.com/nevindra/bites/modules/jwt` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. Its names are not checked by the documentation tests, which read the root, `bitetest` and `stdhttp`; its own tests are run with `cd modules/jwt && go test ./...`. The decision is [ADR 0062](../adr/0062-jwt-verification-is-a-module-whose-key-fixes-the-algorithm.md).
+`github.com/nevindra/bites/modules/jwt` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/jwt && go test ./...`. The decision is [ADR 0062](../adr/0062-jwt-verification-is-a-module-whose-key-fixes-the-algorithm.md).
 
 Every error `Verify` returns wraps `bites.ErrInvalidCredentials`, so `BearerAuth` answers 401 with `error="invalid_token"`, except a key source that could not look: that is any other error and a 500. No error text holds the token or a part of it.
 

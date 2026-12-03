@@ -20,8 +20,8 @@ import (
 // "pgjobs" ("pgjobs-<table>" for a table other than the default), and the Client serves one at a
 // time.
 //
-// Start refuses tables whose schema version is behind this pgjobs, naming Migrate (Migrations); it
-// reads the version once, and otherwise returns at once. From then on the Service claims the due jobs of each queue up to its
+// Start refuses tables whose schema version is behind this pgjobs, naming pgmigrate.Run with
+// Migrations; it reads the version once, and otherwise returns at once. From then on the Service claims the due jobs of each queue up to its
 // number of workers, as soon as a notification says one was committed and at least every
 // PollEvery; extends the lease of each running job every third of Lease; and every PollEvery takes
 // back the jobs whose lease ran out, enqueues the periodic jobs whose period has come, and once a
@@ -769,7 +769,7 @@ func (c *Client) kindNamesLocked() []string {
 func schemaBehind(c *Client, err error) error {
 	var pe *pgconn.PgError
 	if errors.As(err, &pe) && (pe.Code == "42703" || pe.Code == "42P01") {
-		return fmt.Errorf("%w; the tables of %q may be at an older schema version than this pgjobs needs (%d): call Client.Migrate before the app starts, or apply Migrations() with the application's migration tool", err, c.table, len(c.q.migrations))
+		return fmt.Errorf("%w; the tables of %q may be at an older schema version than this pgjobs needs (%d): run pgmigrate.Run with Client.Migrations() before the app starts", err, c.table, len(c.q.migrations))
 	}
 	return err
 }

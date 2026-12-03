@@ -50,10 +50,10 @@ func newStore(t *testing.T, o pgsession.Options) (*pgsession.Store, *pgxpool.Poo
 		o.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	st := pgsession.New(o)
-	if err := st.CreateTable(context.Background()); err != nil {
+	if err := pgsession.ApplyForTest(context.Background(), pool, st.Migrations()); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { pool.Exec(context.Background(), `DROP TABLE IF EXISTS "`+o.Table+`"`) })
+	t.Cleanup(func() { pgsession.DropForTest(pool, o.Table) })
 	return st, pool
 }
 
@@ -212,9 +212,9 @@ func TestTheSweepDeletesExpiredRowsAndKeepsLiveOnes(t *testing.T) {
 	}
 }
 
-// tableOf reads the quoted table name out of the Schema, so a test needs no second name for it.
+// tableOf reads the quoted table name out of the first migration, so a test needs no second name for it.
 func tableOf(st *pgsession.Store) string {
-	s := st.Schema()
+	s := st.Migrations().Migrations[0].SQL
 	s = s[strings.Index(s, `"`):]
 	return s[:strings.Index(s[1:], `"`)+2]
 }
@@ -293,15 +293,40 @@ func TestTheSessionIdIsNotStoredInTheClear(t *testing.T) {
 	}
 }
 
-func TestCreateTableCanRunTwiceAndSchemaNamesTheTableAndItsIndexes(t *testing.T) {
+func TestMigrationsIsTheSetOfTheTableAndItsVersionOneRunsAgainOnIt(t *testing.T) {
 	t.Parallel()
-	st, _ := newStore(t, pgsession.Options{})
-	if err := st.CreateTable(ctx); err != nil {
-		t.Fatalf("a second CreateTable: %v", err)
+	st, pool := newStore(t, pgsession.Options{})
+	s := st.Migrations()
+	if err := s.Check(); err != nil || s.Name != "pgsession/"+tableName(st) || s.Version() != 1 {
+		t.Fatalf("Migrations() is %q at version %d (%v)", s.Name, s.Version(), err)
+	}
+	if _, err := pool.Exec(ctx, s.Migrations[0].SQL); err != nil {
+		t.Fatalf("version 1 run again on its table: %v", err)
 	}
 	for _, want := range []string{"CREATE TABLE IF NOT EXISTS", "id_hash bytea PRIMARY KEY", "_owner_idx", "WHERE owner IS NOT NULL", "_expires_idx"} {
-		if !strings.Contains(st.Schema(), want) {
-			t.Errorf("Schema lacks %q:\n%s", want, st.Schema())
+		if !strings.Contains(s.Migrations[0].SQL, want) {
+			t.Errorf("version 1 lacks %q:\n%s", want, s.Migrations[0].SQL)
+		}
+	}
+}
+
+// ADR 0098: the Service refuses to start on a table its Migrations were not run for, naming the
+// runner.
+func TestTheServiceRefusesToStartOnATableBehindItsMigrations(t *testing.T) {
+	t.Parallel()
+	pool, err := pgxpool.New(ctx, pgURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	st := pgsession.New(pgsession.Options{Pool: pool, Table: fmt.Sprintf("t_behind_%d", os.Getpid())})
+	err = st.Service().Start(ctx)
+	if err == nil {
+		t.Fatal("the Service started on a database without its table")
+	}
+	for _, want := range []string{`set "pgsession/t_behind_`, "at version 0", "needs version 1", "pgmigrate.Run"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal %q does not say %q", err, want)
 		}
 	}
 }

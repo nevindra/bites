@@ -4,16 +4,16 @@
 
 **Guide:** [Security](../guide/security.md) · **Design:** [Security](../design/security.md)
 
-`github.com/nevindra/bites/modules/pgsession` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/jackc/pgx/v5` at v5.10.0. Its names are not checked by the documentation tests, which read the root, `bitetest` and `stdhttp`; its own tests are run with `cd modules/pgsession && go test ./...`, and the tests that need a database run when `BITES_PG_URL` names one and are skipped, with a message naming it, otherwise. The decision is [ADR 0082](../adr/0082-a-postgres-session-store-is-a-module.md); the interfaces it implements are [`SessionStore`](./security.md) and `OwnerSessionStore` ([ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md)).
+`github.com/nevindra/bites/modules/pgsession` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/jackc/pgx/v5` at v5.10.0. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/pgsession && go test ./...`, and the tests that need a database run when `BITES_PG_URL` names one and are skipped, with a message naming it, otherwise. The decision is [ADR 0082](../adr/0082-a-postgres-session-store-is-a-module.md); the interfaces it implements are [`SessionStore`](./security.md) and `OwnerSessionStore` ([ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md)).
 
 ```go
 store := pgsession.New(pgsession.Options{Pool: pool})
-if err := store.CreateTable(ctx); err != nil { /* or paste store.Schema() into a migration */ }
+if err := pgmigrate.Run(ctx, pool, store.Migrations()); err != nil { /* before the app starts */ }
 app.Service(store.Service())
 logins := bites.NewSessions[Login](bites.SessionOptions{Keys: keys, Store: store})
 ```
 
-The table, as `Schema` returns it for the default name:
+The table, as version 1 of `Migrations` makes it for the default name:
 
 ```sql
 CREATE TABLE IF NOT EXISTS "bites_sessions" (
@@ -26,7 +26,7 @@ CREATE INDEX IF NOT EXISTS "bites_sessions_owner_idx" ON "bites_sessions" (owner
 CREATE INDEX IF NOT EXISTS "bites_sessions_expires_idx" ON "bites_sessions" (expires);
 ```
 
-**Changing the table from the application.** A deletion inside the application's own statement is a plain `DELETE FROM "bites_sessions" WHERE owner = $1` for every session of an owner; for one session the key is the hash of the id, `WHERE id_hash = sha256($1::bytea)` (Postgres 11 and later), for an operator who holds an id, since the id itself is never stored and the application never sees it. An application may add its own columns, constraints or foreign keys to the table through its own migration, provided the columns pgsession uses stay as `Schema` makes them (`id_hash bytea` as the primary key, `owner text` that may be NULL, `data bytea`, `expires timestamptz`) and a column it adds either has a default or may be NULL, since pgsession's `INSERT` names only those four. A foreign key from `owner` to a users table makes a session of an unknown owner a refused `SaveOwned`.
+**Changing the table from the application.** A deletion inside the application's own statement is a plain `DELETE FROM "bites_sessions" WHERE owner = $1` for every session of an owner; for one session the key is the hash of the id, `WHERE id_hash = sha256($1::bytea)` (Postgres 11 and later), for an operator who holds an id, since the id itself is never stored and the application never sees it. An application may add its own columns, constraints or foreign keys to the table through its own migration, provided the columns pgsession uses stay as `Migrations` makes them (`id_hash bytea` as the primary key, `owner text` that may be NULL, `data bytea`, `expires timestamptz`) and a column it adds either has a default or may be NULL, since pgsession's `INSERT` names only those four. A foreign key from `owner` to a users table makes a session of an unknown owner a refused `SaveOwned`.
 
 ### `pgsession.New`
 
@@ -79,21 +79,13 @@ type Store struct { /* unexported */ }
 
 Store implements `bites.OwnerSessionStore` over Postgres. Make one with `New`; the zero value is not usable. It is safe for concurrent use, and any number of instances may share a table. A Postgres error is returned wrapped, `pgsession: <operation>: <pgx error>`, with `errors.Is` and `errors.As` working through it; the framework answers a store error with a 500.
 
-### `pgsession.Store.Schema`
+### `pgsession.Store.Migrations`
 
 ```go
-func (s *Store) Schema() string
+func (s *Store) Migrations() migrate.Set
 ```
 
-Schema returns the SQL above for this Store's table: the table and its two indexes, each statement with `IF NOT EXISTS`, to paste into a migration of goose, Atlas or any other tool.
-
-### `pgsession.Store.CreateTable`
-
-```go
-func (s *Store) CreateTable(ctx context.Context) error
-```
-
-CreateTable runs `Schema`, for an application with no migration tool. Running it twice changes nothing. It is the same text as `Schema`, so the two cannot differ.
+Migrations is the schema of this Store's table as the [`migrate.Set`](./migrate.md#migrateset) named `pgsession/<table>`: version 1 is the SQL above, the table and its two indexes, each statement with `IF NOT EXISTS`, so a table made before versions existed is taken up as version 1. Run it with [`pgmigrate.Run`](./pgmigrate.md#pgmigraterun) before the app starts, beside the application's own set; the Service refuses to start on a table behind it ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)).
 
 ### `pgsession.Store.Load`
 
@@ -170,7 +162,7 @@ _, err := sess.RevokeOthers(pgsession.WithTx(ctx, tx))
 err = tx.Commit(ctx)
 ```
 
-Only this Store reads the value: another `SessionStore`, a Service and `Sweep` ignore it, and `Sweep` and `CreateTable` always use the pool. The Store does not begin, commit or roll back `q`. A `q` whose transaction has ended makes each call return the pgx error (`pgx.ErrTxClosed`), wrapped as `pgsession: <operation>: ...`, and does not fall back to the pool. A nil `q` panics at once, `pgsession.WithTx: q is nil: give the application's pgx.Tx, such as the one pool.Begin(ctx) returns`.
+Only this Store reads the value: another `SessionStore`, a Service and `Sweep` ignore it, and `Sweep` always uses the pool. The Store does not begin, commit or roll back `q`. A `q` whose transaction has ended makes each call return the pgx error (`pgx.ErrTxClosed`), wrapped as `pgsession: <operation>: ...`, and does not fall back to the pool. A nil `q` panics at once, `pgsession.WithTx: q is nil: give the application's pgx.Tx, such as the one pool.Begin(ctx) returns`.
 
 ### `pgsession.Store.Sweep`
 
@@ -186,4 +178,4 @@ Sweep deletes the rows whose `expires` has passed on `bites.Now(ctx)` (the Servi
 func (s *Store) Service() bites.Service
 ```
 
-Service returns the [`bites.Service`](./app.md) named `pgsession` that sweeps every `SweepEvery`, built on [`bites.Every`](./app.md#every): `app.Service(store.Service())`. `Start` returns at once and the sweeping goes on until `Stop`, which waits for a sweep in progress; the first sweep is after one `SweepEvery`, so a start never waits for the database. A failed sweep is logged at Warn by `Every`, with the app's logger, and tried again at the next tick. `Start` called a second time on a Store that is running returns an error: register one Service per Store. Register it after the pool's own Service, if the application has one, so it stops first.
+Service returns the [`bites.Service`](./app.md) named `pgsession` that sweeps every `SweepEvery`, built on [`bites.Every`](./app.md#every): `app.Service(store.Service())`. `Start` reads the table's version in `bites_migrations` once and returns an error naming `pgmigrate.Run` for a table behind `Migrations`; then the sweeping goes on until `Stop`, which waits for a sweep in progress, and the first sweep is after one `SweepEvery`. A failed sweep is logged at Warn by `Every`, with the app's logger, and tried again at the next tick. `Start` called a second time on a Store that is running returns an error: register one Service per Store. Register it after the pool's own Service, if the application has one, so it stops first.

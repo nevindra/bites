@@ -4,7 +4,7 @@
 
 **Guide:** [Calling other services](../guide/http-client.md) · **Design:** [HTTP client](../design/http-client.md)
 
-`github.com/nevindra/bites/modules/httpclient` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on the core of bites, for its logger, its trace and its `Clock`, and on nothing else. Its names are not checked by the documentation tests, which read the root, `bitetest` and `stdhttp`; its own tests are run with `cd modules/httpclient && go test ./...`. The decision is [ADR 0097](../adr/0097-an-outbound-http-client-is-a-module-whose-every-failure-says-whether-the-request-was-sent.md).
+`github.com/nevindra/bites/modules/httpclient` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on the core of bites, for its logger, its trace and its `Clock`, and on nothing else. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/httpclient && go test ./...`. The decision is [ADR 0097](../adr/0097-an-outbound-http-client-is-a-module-whose-every-failure-says-whether-the-request-was-sent.md).
 
 ```go
 c := httpclient.New(httpclient.Options{Retry: httpclient.Retry{MaxAttempts: 3}})

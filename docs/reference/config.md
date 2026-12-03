@@ -4,7 +4,7 @@
 
 **Guide:** [configuration](../guide/configuration.md) · **Design:** [principles](../design/principles.md)
 
-`github.com/nevindra/bites/modules/config` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. Its names are not checked by the documentation tests, which read the root, `bitetest` and `stdhttp`; its own tests are run with `cd modules/config && go test ./...`. The decision is [ADR 0080](../adr/0080-configuration-is-a-module-that-fills-a-typed-struct-from-flags-environment-and-files.md). It depends on `go.yaml.in/yaml/v3` for YAML files, in its own `go.mod`.
+`github.com/nevindra/bites/modules/config` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/config && go test ./...`. The decision is [ADR 0080](../adr/0080-configuration-is-a-module-that-fills-a-typed-struct-from-flags-environment-and-files.md). It depends on `go.yaml.in/yaml/v3` for YAML files, in its own `go.mod`.
 
 A setting is read from the first origin that has it: flag, then environment, then file (a later file before an earlier one), then `Defaults`. The order is fixed and does not depend on the order of the options. The module reads no environment variable, no `os.Args` and no path by itself.
 

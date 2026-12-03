@@ -442,6 +442,16 @@ _Avoid_: delivered, reached, written
 An outbound request whose repeat after it was sent does the work once, as `httpclient` reads it: one declared with `httpclient.Idempotent(ctx, true)`, one that carries an Idempotency key header, or a `GET`, `HEAD`, `OPTIONS` or `TRACE`; `PUT` and `DELETE` need the declaration. Only such a request is retried after it was sent.
 _Avoid_: safe request, replayable request (that is a body with `GetBody`), retryable request
 
+## Migrations
+
+**Migration**:
+One numbered step of a schema, `migrate.Migration`: a version, counting from 1, and the SQL that moves the tables from the version before to it, applied in one transaction with its record and never changed once applied.
+_Avoid_: schema change, patch, up (there is no down)
+
+**Migration set**:
+The migrations of one owner of tables, `migrate.Set`: the application's own (read with `migrate.FS`) or a module's (`Migrations()`), named so their versions are recorded apart in `bites_migrations`.
+_Avoid_: migration group, schema (for the set), plan
+
 ## Configuration
 
 **Setting**:

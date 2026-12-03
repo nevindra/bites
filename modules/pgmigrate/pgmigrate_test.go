@@ -1,0 +1,188 @@
+package pgmigrate_test
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nevindra/bites/migrate"
+	"github.com/nevindra/bites/modules/pgmigrate"
+)
+
+var ctx = context.Background()
+
+var seq atomic.Int32
+
+// world is a pool and a name of its own to the test: its sets are named "test/<name>" and its
+// tables "<name>_...", removed at the end, so tests that share a database run in parallel.
+type world struct {
+	t    *testing.T
+	pool *pgxpool.Pool
+	name string
+}
+
+func newWorld(t *testing.T) *world {
+	t.Helper()
+	u := os.Getenv("BITES_PG_URL")
+	if u == "" {
+		t.Skip("BITES_PG_URL names no Postgres, so this test that needs one is skipped; for example BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres")
+	}
+	pool, err := pgxpool.New(ctx, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &world{t: t, pool: pool, name: fmt.Sprintf("m%d_%d", os.Getpid(), seq.Add(1))}
+	t.Cleanup(func() {
+		pool.Exec(context.Background(), `DELETE FROM `+migrate.Table+` WHERE set_name LIKE $1`, "test/"+w.name+"%")
+		pool.Exec(context.Background(), `DROP TABLE IF EXISTS `+w.name+`_a, `+w.name+`_b`)
+		pool.Close()
+	})
+	return w
+}
+
+// set is the test's set: version 1 creates table a with a row, version 2 table b. Neither is
+// idempotent, so a version applied twice fails.
+func (w *world) set() migrate.Set {
+	return migrate.Set{Name: "test/" + w.name, Migrations: []migrate.Migration{
+		{Version: 1, SQL: `CREATE TABLE ` + w.name + `_a (n int); INSERT INTO ` + w.name + `_a VALUES (1);`},
+		{Version: 2, SQL: `CREATE TABLE ` + w.name + `_b (n int);`},
+	}}
+}
+
+func (w *world) recorded(set string) []string {
+	w.t.Helper()
+	rows, err := w.pool.Query(ctx, `SELECT version || ':' || checksum FROM `+migrate.Table+` WHERE set_name = $1 ORDER BY version`, set)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		rows.Scan(&s)
+		out = append(out, s)
+	}
+	return out
+}
+
+func (w *world) count(table string) int {
+	w.t.Helper()
+	var n int
+	if err := w.pool.QueryRow(ctx, `SELECT count(*) FROM `+table).Scan(&n); err != nil {
+		w.t.Fatal(err)
+	}
+	return n
+}
+
+func TestRunAppliesEveryVersionRecordsItsChecksumAndCanRunAgain(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	s := w.set()
+	for range 2 {
+		if err := pgmigrate.Run(ctx, w.pool, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := w.recorded(s.Name)
+	want := []string{"1:" + s.Migrations[0].Checksum(), "2:" + s.Migrations[1].Checksum()}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("recorded %v, want %v", got, want)
+	}
+	if w.count(w.name+"_a") != 1 || w.count(w.name+"_b") != 0 {
+		t.Fatal("the tables are not as the two versions make them")
+	}
+}
+
+func TestInstancesRunningAtOnceApplyEachVersionOnce(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	s := w.set()
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for range 8 {
+		wg.Go(func() { errs <- pgmigrate.Run(ctx, w.pool, s) })
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("a Run beside seven others failed: %v", err)
+		}
+	}
+	if n := len(w.recorded(s.Name)); n != 2 || w.count(w.name+"_a") != 1 {
+		t.Fatalf("eight Runs at once recorded %d versions and wrote %d rows; want 2 and 1", n, w.count(w.name+"_a"))
+	}
+}
+
+func TestAMigrationChangedAfterItWasAppliedIsRefusedNamingIt(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	s := w.set()
+	if err := pgmigrate.Run(ctx, w.pool, s); err != nil {
+		t.Fatal(err)
+	}
+	s.Migrations[0].SQL += " -- edited"
+	err := pgmigrate.Run(ctx, w.pool, s)
+	if err == nil {
+		t.Fatal("a Run with version 1 edited after it was applied succeeded")
+	}
+	for _, want := range []string{`set "` + s.Name + `"`, "version 1 was changed after it was applied", "add the change as version 3"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("%q does not say %q", err, want)
+		}
+	}
+}
+
+func TestAFailingVersionRollsBackAloneAndTheOnesBeforeItStay(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	s := w.set()
+	s.Migrations = append(s.Migrations, migrate.Migration{Version: 3, SQL: `INSERT INTO ` + w.name + `_b VALUES (1); SELECT no_such_column FROM ` + w.name + `_b;`})
+	err := pgmigrate.Run(ctx, w.pool, s)
+	if err == nil || !strings.Contains(err.Error(), "version 3 failed and was rolled back") {
+		t.Fatalf("Run returned %v; want the failure of version 3 named", err)
+	}
+	if n := len(w.recorded(s.Name)); n != 2 || w.count(w.name+"_b") != 0 {
+		t.Fatalf("after a failed version 3, %d versions are recorded and table b has %d rows; want 2 and none", n, w.count(w.name+"_b"))
+	}
+}
+
+func TestRunRefusesSetsThatCannotWorkAndAppliesNothing(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	good := w.set()
+	for want, sets := range map[string][]migrate.Set{
+		"has version 3, want 2":  {good, {Name: "test/" + w.name + "x", Migrations: []migrate.Migration{{Version: 1, SQL: "SELECT 1"}, {Version: 3, SQL: "SELECT 1"}}}},
+		"two sets are named":     {good, good},
+		`the set name "" is not`: {good, {}},
+	} {
+		err := pgmigrate.Run(ctx, w.pool, sets...)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Run returned %v; want it to say %q", err, want)
+		}
+	}
+	if n := len(w.recorded(good.Name)); n != 0 {
+		t.Fatalf("a refused Run applied %d versions of the good set", n)
+	}
+}
+
+func TestADatabaseAheadOfTheCodeIsLeftAsItIs(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	s := w.set()
+	if err := pgmigrate.Run(ctx, w.pool, s); err != nil {
+		t.Fatal(err)
+	}
+	older := migrate.Set{Name: s.Name, Migrations: s.Migrations[:1]}
+	if err := pgmigrate.Run(ctx, w.pool, older); err != nil {
+		t.Fatalf("an older code's Run on a database ahead of it returned %v", err)
+	}
+	if n := len(w.recorded(s.Name)); n != 2 {
+		t.Fatalf("%d versions recorded, want the 2 left as they were", n)
+	}
+}
