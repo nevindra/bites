@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
 
+	"[[.Core]]"
 	"[[.Core]]/bitetest"
 )
 
@@ -162,8 +164,8 @@ func TestAResetIsA202WhetherTheEmailHasAnAccountOrNot(t *testing.T) {
 		t.Fatalf("known: %d %s\nunknown: %d %s", known.Status, known.Text(), unknown.Status, unknown.Text())
 	}
 	box.last(t, emailOf(t))
-	if box.count("nobody."+emailOf(t)) != 0 {
-		t.Fatal("a link was delivered for an email with no account")
+	if box.count(t, "nobody."+emailOf(t)) != 0 {
+		t.Fatal("a link was queued for an email with no account")
 	}
 }
 
@@ -224,5 +226,159 @@ func TestAResetLinkIsRefusedWhenChangedAndGoneWhenExpired(t *testing.T) {
 	clock.Advance(resetLife)
 	if r := b.do("POST", "/auth/password-reset/confirm?"+query, map[string]string{"password": "the new password"}); r.Status != 410 {
 		t.Errorf("a link past its expiry: %d %s", r.Status, r.Text())
+	}
+}
+
+func TestSigningUpQueuesAVerificationLinkAndTheUserIsNotVerifiedYet(t *testing.T) {
+	t.Parallel()
+	srv, box, _ := startAuth(t)
+	b := signUp(t, srv, emailOf(t), "a long password")
+	if n := box.verifications(t, emailOf(t)); n != 1 {
+		t.Fatalf("%d verification links were queued by the sign-up, want 1", n)
+	}
+	r := b.do("GET", "/auth/me", nil)
+	if got := bitetest.JSON[User](t, r); got.EmailVerified || !strings.Contains(r.Text(), `"email_verified":false`) {
+		t.Fatalf("me before verifying: %s", r.Text())
+	}
+}
+
+func TestAnEmailThatHasAnAccountQueuesNoVerificationLinkForTheRefusedSignUp(t *testing.T) {
+	t.Parallel()
+	srv, box, _ := startAuth(t)
+	signUp(t, srv, emailOf(t), "a long password")
+	newBrowser(srv).do("POST", "/auth/sign-up", Credentials{Email: Email(emailOf(t)), Password: "another password"})
+	if n := box.verifications(t, emailOf(t)); n != 1 {
+		t.Fatalf("%d verification links for one account, want 1", n)
+	}
+}
+
+func TestAVerificationLinkVerifiesTheEmailAndUsingItAgainIsTheSame204(t *testing.T) {
+	t.Parallel()
+	srv, box, _ := startAuth(t)
+	b := signUp(t, srv, emailOf(t), "a long password")
+	query := box.lastVerification(t, emailOf(t))
+	// The page of the front end posts the query with no session, as a link opened on a phone does.
+	for i := range 2 {
+		if r := newBrowser(srv).do("POST", "/auth/verify-email/confirm?"+query, nil); r.Status != 204 {
+			t.Fatalf("confirm number %d: %d %s", i+1, r.Status, r.Text())
+		}
+	}
+	r := b.do("GET", "/auth/me", nil)
+	if got := bitetest.JSON[User](t, r); !got.EmailVerified || !strings.Contains(r.Text(), `"email_verified":true`) {
+		t.Fatalf("me after verifying: %s", r.Text())
+	}
+}
+
+func TestAResetLinkDoesNotVerifyAndAVerificationLinkDoesNotReset(t *testing.T) {
+	t.Parallel()
+	srv, box, _ := startAuth(t)
+	signUp(t, srv, emailOf(t), "the old password")
+	b := newBrowser(srv)
+	b.do("POST", "/auth/password-reset", map[string]string{"email": emailOf(t)})
+
+	if r := b.do("POST", "/auth/verify-email/confirm?"+box.last(t, emailOf(t)), nil); r.Status != 403 {
+		t.Errorf("a reset link used to verify: %d %s", r.Status, r.Text())
+	}
+	if r := b.do("POST", "/auth/password-reset/confirm?"+box.lastVerification(t, emailOf(t)), map[string]string{"password": "an attacker's password"}); r.Status != 403 {
+		t.Errorf("a verification link used to reset: %d %s", r.Status, r.Text())
+	}
+	if r := b.do("POST", "/auth/sign-in", Credentials{Email: Email(emailOf(t)), Password: "the old password"}); r.Status != 200 {
+		t.Errorf("the password after the refused reset: %d %s", r.Status, r.Text())
+	}
+	if r := b.do("GET", "/auth/me", nil); bitetest.JSON[User](t, r).EmailVerified {
+		t.Error("the email was verified by a reset link")
+	}
+}
+
+func TestAVerificationLinkIsRefusedWhenChangedAndGoneWhenExpired(t *testing.T) {
+	t.Parallel()
+	srv, box, clock := startAuth(t)
+	signUp(t, srv, emailOf(t), "a long password")
+	b := newBrowser(srv)
+	query := box.lastVerification(t, emailOf(t))
+
+	changed := strings.Replace(query, "user=", "user=1", 1)
+	if r := b.do("POST", "/auth/verify-email/confirm?"+changed, nil); r.Status != 403 {
+		t.Errorf("a link whose user was changed: %d %s", r.Status, r.Text())
+	}
+	clock.Advance(verifyLife)
+	if r := b.do("POST", "/auth/verify-email/confirm?"+query, nil); r.Status != 410 {
+		t.Errorf("a link past its expiry: %d %s", r.Status, r.Text())
+	}
+}
+
+func TestAskingAgainQueuesANewLinkUntilTheEmailIsVerifiedAndThenNone(t *testing.T) {
+	t.Parallel()
+	srv, box, _ := startAuth(t)
+	b := signUp(t, srv, emailOf(t), "a long password")
+
+	first, second := box.lastVerification(t, emailOf(t)), ""
+	if r := b.do("POST", "/auth/verify-email", nil); r.Status != 202 {
+		t.Fatalf("resend: %d %s", r.Status, r.Text())
+	}
+	if n := box.verifications(t, emailOf(t)); n != 2 {
+		t.Fatalf("%d links after asking again, want 2", n)
+	}
+	second = box.lastVerification(t, emailOf(t))
+	if r := newBrowser(srv).do("POST", "/auth/verify-email/confirm?"+second, nil); r.Status != 204 {
+		t.Fatalf("confirm: %d %s (the first link was %s)", r.Status, r.Text(), first)
+	}
+
+	if r := b.do("POST", "/auth/verify-email", nil); r.Status != 202 {
+		t.Fatalf("resend when verified: %d %s", r.Status, r.Text())
+	}
+	if n := box.verifications(t, emailOf(t)); n != 2 {
+		t.Fatalf("%d links after asking when verified, want still 2", n)
+	}
+}
+
+func TestAskingForAVerificationLinkNeedsASessionAndIsLimitedPerUserWithA429(t *testing.T) {
+	t.Parallel()
+	srv, _, _ := startAuth(t)
+	if r := newBrowser(srv).do("POST", "/auth/verify-email", nil); r.Status != 401 {
+		t.Fatalf("with no session: %d %s", r.Status, r.Text())
+	}
+	b := signUp(t, srv, emailOf(t), "a long password")
+	for i := range 5 {
+		if r := b.do("POST", "/auth/verify-email", nil); r.Status != 202 {
+			t.Fatalf("ask %d: %d %s", i+1, r.Status, r.Text())
+		}
+	}
+	if r := b.do("POST", "/auth/verify-email", nil); r.Status != 429 || r.Get("Retry-After") == "" {
+		t.Fatalf("the sixth ask in a minute: %d %s", r.Status, r.Text())
+	}
+}
+
+func TestTheVerifiedPolicyRefusesAnUnverifiedUserWithA403SayingWhatToDoAndLetsAVerifiedOneThrough(t *testing.T) {
+	t.Parallel()
+	clock := bitetest.NewClock()
+	deps, _ := testDeps(t, testDB(t), clock)
+	app := bites.New(appOptions(deps)...)
+	app.Use(bites.CSRF(bites.CSRFOptions{Origins: deps.Origins}))
+	auth := newAuth(app, deps)
+	app.Provide(auth.sessions.Load)
+	app.Provide(bites.CustomAuth(bites.SecurityScheme{Type: "apiKey", In: "cookie", Name: "__Host-session"}, auth.User))
+	app.Get("/needs-verified", func(context.Context, struct{ User User }) (bites.NoContent, error) {
+		return bites.NoContent{}, nil
+	}, bites.Policy(verified))
+	srv := bitetest.Start(t, app)
+
+	if r := newBrowser(srv).do("GET", "/needs-verified", nil); r.Status != 401 {
+		t.Fatalf("with no session: %d %s", r.Status, r.Text())
+	}
+	b := actingAs(t, srv, deps, emailOf(t))
+	r := b.do("GET", "/needs-verified", nil)
+	if r.Status != 403 || !strings.Contains(r.Text(), "POST /auth/verify-email") {
+		t.Fatalf("an unverified user: %d %s", r.Status, r.Text())
+	}
+	acct, err := accountByEmail.One(context.Background(), deps.DB, emailOf(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := setVerified.Exec(context.Background(), deps.DB, acct.ID, clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if r := b.do("GET", "/needs-verified", nil); r.Status != 204 {
+		t.Fatalf("a verified user: %d %s", r.Status, r.Text())
 	}
 }

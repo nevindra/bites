@@ -357,6 +357,45 @@ Both state and do not check, like `ErrorStatuses`: an answer of another type, or
 
 The document says which credential each route needs, from the Providers the route runs ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)). Nothing is declared twice: a route that resolves a Provider made by `BearerAuth`, `BasicAuth`, `APIKeyAuth` or `CustomAuth`, directly or through a Provider that needs its value, has the scheme in `components.securitySchemes` and in its operation's `security`, with a 401. An `AnyAuth` lists each of its credentials as an alternative requirement, and an `Opt` field of the user's type adds the empty requirement `{}`, since the route also serves a caller who sends none. A route that asks for no credential has no `security`, even when a Provider covers its group. A `RateLimiter`'s middleware on the route, its group or the app adds a 429 with `Retry-After`, and `CSRF` adds a 403 to the methods it checks. See [security](./security.md#what-the-api-document-says-about-it).
 
+## A TypeScript client
+
+**`bites ts` writes one TypeScript file from the document: a type for each schema, a method for each operation, and a `ProblemError` for every answer that is not 2xx** ([ADR 0114](../adr/0114-bites-ts-writes-a-typed-typescript-client-from-the-api-document-and-refuses-what-it-cannot-type.md)). It is a subcommand of `bites`, next to `bites new`, and reads the document this page describes.
+
+```sh
+bites ts -o web/api.ts            # runs "go run . openapi" in the current directory
+bites ts -o web/api.ts openapi.json   # or reads a document you already have
+```
+
+Without a file it runs `go run . openapi`, which an application made by `bites new` has and which prints the document without a database; a failure shows that command and its output. Without `-o` the client goes to standard output. The file has no dependency and uses `fetch`, so it runs in a browser, Node 18 or later, Deno and Bun, and it has no timestamp, so checking it in gives a diff of exactly what changed in the API.
+
+```ts
+import { createClient, ProblemError } from "./api";
+
+const api = createClient({ baseUrl: "https://api.example.com", headers: () => ({ Authorization: "Bearer " + token() }) });
+
+const user = await api.getUsersById({ path: { id: 7 }, query: { expand: true }, header: { "Trace-Id": "t1" } });
+const made = await api.postUsers({ body: { name: "Grace", role: "member", tags: [] } });
+const found = await api.getLookUpById({ path: { id: 5 } }); // { status: 200; body: User } | { status: 204; body: undefined }
+
+try {
+  await api.postUsers({ body: { name: "", role: "member", tags: [] } });
+} catch (e) {
+  if (e instanceof ProblemError && e.status === 400) {
+    for (const err of e.errors) console.log(err.location, err.message); // body.name ...
+  }
+}
+```
+
+- **The call is the route's Input.** `path`, `query`, `header`, `cookie` and `body` are the sections of the Input, and the keys are wire names. A method is named by the operationId in camelCase, so [`OperationID`](../reference/openapi.md#operationid) is how a method is named.
+- **The result is the body, or a union by status when the document states several 2xx answers**, so a `switch` on `status` narrows `body`. A 204 is `undefined`.
+- **Every non-2xx answer throws a `ProblemError`**, with the problem+json as `problem` and `status`, `type`, `title`, `detail` and `errors` (the 400's list, located in wire names) as getters. An answer that is not problem+json is one too, with the status and the text.
+- **The options of `createClient`**: `baseUrl`; `fetch`, to use another; `headers`, an object or a function called before each request, where a credential goes (the schemes the document states are listed in the file's header); `credentials`, passed to `fetch`; and `query`, for an API key carried in the query.
+- **A format is the plain type with a comment** (`string /* date-time */`, `number /* int64 */`), and a schema with no shape is `unknown /* a free-form object */`; the client never types a value `any`.
+
+**An event stream and a WebSocket.** A route that answers `text/event-stream` has a method with its typed Input that returns the raw `Response`: read `response.body` as a stream, or open the URL with an `EventSource`. A [WebSocket route](./websockets.md) cannot be opened by `fetch`, so it has no method: the file's header comment lists it by operationId, and `bites ts` prints `bites ts: left out: <operationId> (...)` to stderr for each. Both stay in the API document.
+
+**What it refuses, naming the route or schema and what to change, all at once:** an operation with no operationId, no 2xx answer, a keyword with no TypeScript type, or a schema named like one of the client's own (`Problem`, `Client`: rename it with `Info.SchemaName`).
+
 ## What is left out
 
 **A route you leave out.** Give it [`Undocumented()`](../reference/openapi.md#undocumented), or give it to a group for all its routes: the route is served as any other and is not in the document, nor are its types. Mounted `http.Handler`s ([mounting](./mounting-net-http.md)) and the documentation page ([docsui](./api-docs-ui.md)) are left out this way already. A `Summary`, `Description` or `OperationID` on an undocumented route is refused, since the document would drop it. It hides the route from the document, not from a client: protect an internal route with middleware.

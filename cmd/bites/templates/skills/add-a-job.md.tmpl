@@ -1,0 +1,16 @@
+---
+name: add-a-job
+description: Add background work to this bites application as a job on its Postgres queue. Use when something must happen after a request answers, must be tried again when it fails, or must run on a schedule.
+---
+
+# Adding a job
+
+A job is a row in `bites_jobs`, stored in the transaction of the change it belongs to and run by `serve` or `work` (`pgjobs`). It runs at least once, so its function is safe to run twice.
+
+1. **Write the arguments type and the function** in `jobs.go`: `type Welcome struct { UserID int64 }` and `func sendWelcome(ctx context.Context, job pgjobs.Job[Welcome]) error`. Return nil when done, any error to be tried again after a back-off, `pgjobs.Fail(err)` to stop at once. Key what it writes on `job.ID`, so a second run changes nothing.
+2. **Register the kind** in `registerJobs`: a field of `Jobs` (`SendWelcome *pgjobs.Kind[Welcome]`) and `pgjobs.Register(c, "send-welcome", sendWelcome)` in the literal. Every role registers it, so `web` can enqueue it and `work` can run it. A name is used once.
+3. **Enqueue it in the handler**, with the same `DB` as the change, so the job exists if and only if the change committed: `h.jobs.SendWelcome.Enqueue(ctx, h.db, Welcome{UserID: u.ID})`. The handler's struct holds `d.Jobs`. For a schedule, call `k.Every("name", time.Hour, args)` or `k.Cron("name", "0 3 * * *", loc, args)` on the kind in `registerJobs`: every instance of `serve` and `work` shares one run per period.
+4. **Test the function directly** (`sendWelcome(ctx, pgjobs.Job[Welcome]{Args: ...})`)[[if .Auth]], as `jobs_test.go` tests `sendReset`,[[end]] and test the handler's enqueue by reading `bites_jobs` in the test's transaction[[if .Auth]] (`outbox` in `main_test.go` does it for the reset links)[[end]]. A job committed by a test needs `pgjobstest.RunDue` and a table of its own: see `docs/guide/background-jobs.md` in the bites module.
+5. **Done when** `go vet ./...` is clean and `go test ./...` passes with `TEST_DATABASE_URL` set. A new job needs no migration: the queue's tables are applied with the others at start.
+
+The queue polls once a second; give `pgjobs.Options.Notify` a `pgnotify.Broker` to wake the workers at once. Run the work apart from HTTP with `work` and `web` (AGENTS.md, "Roles").

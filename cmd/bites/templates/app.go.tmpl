@@ -1,9 +1,7 @@
 package main
 
 import (
-[[- if .Auth]]
-	"context"
-[[- end]]
+	"io"
 	"log/slog"
 	"net/netip"
 	"time"
@@ -23,8 +21,14 @@ type Deps struct {
 	Clock bites.Clock
 	// TrustedProxies are the networks of the load balancers in front of the app; none when empty.
 	TrustedProxies []netip.Prefix
+	// Jobs is the job queue and the kinds of job a handler may enqueue (jobs.go). A handler uses it
+	// with the DB of its change: Jobs.Kind.Enqueue(ctx, db, args). Nil in a test that enqueues
+	// nothing, and in the Deps that only build the API document.
+	Jobs *Jobs
+	// Out is where a command of commands.go prints its result; the process's stdout in main.
+	Out io.Writer
 [[- if .Auth]]
-	// SessionKey seals the session cookies, SignKey signs the reset links: 32 random bytes each.
+	// SessionKey seals the session cookies, SignKey signs the reset and verification links: 32 random bytes each.
 	SessionKey, SignKey []byte
 	// Sessions keeps the sessions on the server, so a sign-out ends one at once and a password
 	// change ends them all. Required.
@@ -36,15 +40,14 @@ type Deps struct {
 	Origins []string
 	// ResetPage is the page a reset link opens, in your front end.
 	ResetPage string
-	// DeliverReset hands a reset link to the person who asked for it (deliverReset in main.go).
-	DeliverReset func(ctx context.Context, email, link string) error
+	// VerifyPage is the page an email verification link opens, in your front end.
+	VerifyPage string
 [[- end]]
 }
 
-// newApp registers every route of the app. main serves what it returns and the tests build it
-// too, so a Registration mistake (a route with no policy, an Input that does not fit its pattern)
-// fails go test with the route and the line, before a deploy.
-func newApp(d Deps) *bites.App {
+// appOptions are the options of every app the binary serves, the one with the routes and the one
+// of the work role.
+func appOptions(d Deps) []bites.Option {
 	opts := []bites.Option{
 		bites.WithObserver(bites.AccessLog()),
 		bites.WithHealth(bites.Health{Live: "/livez", Ready: "/readyz"}),
@@ -61,7 +64,19 @@ func newApp(d Deps) *bites.App {
 	if len(d.TrustedProxies) > 0 {
 		opts = append(opts, bites.WithTrustedProxies(bites.TrustedProxies{Prefixes: d.TrustedProxies}))
 	}
-	app := bites.New(opts...)
+	return opts
+}
+
+// newWorkerApp is the app of the work role: none of the application's routes, only /livez and
+// /readyz for the orchestrator, and the Services main adds.
+func newWorkerApp(d Deps) *bites.App { return bites.New(appOptions(d)...) }
+
+// newApp registers every route of the app. main serves what it returns and the tests build it
+// too, so a Registration mistake (a route with no policy, an Input that does not fit its pattern)
+// fails go test with the route and the line, before a deploy. The openapi command builds it as
+// well, with Deps that connect to nothing, so Registration never touches the pool.
+func newApp(d Deps) *bites.App {
+	app := bites.New(appOptions(d)...)
 
 	// The cheap limit by client address comes first, so a flood stops before any work.
 	perAddress := bites.NewRateLimiter(bites.RateLimitOptions{Limit: 600, Period: time.Minute, Burst: 100})
@@ -89,9 +104,12 @@ func newApp(d Deps) *bites.App {
 	open.Post("/password-reset", auth.RequestReset)
 	// The signature is the check of this route: whoever holds a link the app signed may use it.
 	open.Post("/password-reset/confirm", auth.ConfirmReset, bites.SignedBy(auth.signer))
+	// The verification link is signed for this path alone, so a reset link does not open it.
+	open.Post("/verify-email/confirm", auth.ConfirmVerification, bites.SignedBy(auth.signer))
 
 	account := app.Group("/auth", bites.Policy(signedIn))
 	account.Get("/me", auth.Me)
+	account.Post("/verify-email", auth.ResendVerification)
 	account.Post("/sign-out", auth.SignOut)
 	account.Post("/sign-out-everywhere", auth.SignOutEverywhere)
 [[- end]]

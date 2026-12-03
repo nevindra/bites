@@ -1,6 +1,6 @@
 # Tools
 
-**The programs of the repository: `bites new`, which writes a new application, `bites-doc` for the API document's prose and `bites-site` for the static site, with their flags and what they refuse.**
+**The programs of the repository: `bites new`, which writes a new application, `bites mcp`, which serves it to an agent, `bites-doc` for the API document's prose and `bites-site` for the static site, with their flags and what they refuse.**
 
 **Guide:** [a new application](../guide/new-application.md), [doc comments](../guide/doc-comments.md) and [the documentation site](../guide/documentation-site.md) · **Design:** [New applications](../design/new-application.md), [Documentation tooling](../design/docs-tooling.md)
 
@@ -12,12 +12,36 @@ All three use the standard library only and live in the core module, so `go inst
 bites new [-auth] [-local path] <module-path> [dir]
 ```
 
-Writes a new application into `dir`, the last element of the module path when it is not given ([ADR 0103](../adr/0103-bites-new-writes-an-application-that-builds-tests-and-tells-an-agent-its-rules.md)): `main.go`, `app.go`, the example resource `notes.go`, the migrations, the tests, `AGENTS.md`, `CLAUDE.md`, the skills under `.agents/skills/`, a `Dockerfile`, `compose.yaml`, a CI workflow, `README.md`, `.gitignore` and `.dockerignore`. It prints each file and the next commands, starting with `go mod tidy`, and runs none of them.
+Writes a new application into `dir`, the last element of the module path when it is not given ([ADR 0103](../adr/0103-bites-new-writes-an-application-that-builds-tests-and-tells-an-agent-its-rules.md)): `main.go`, `cli.go`, `check.go`, `jobs.go`, `commands.go`, `app.go`, the example resource `notes.go`, the migrations, the tests, `AGENTS.md`, `CLAUDE.md`, the skills under `.agents/skills/`, a `Dockerfile`, `compose.yaml`, a CI workflow, `README.md`, `.gitignore` and `.dockerignore`. It prints each file and the next commands, starting with `go mod tidy`, and runs none of them.
 
-- `-auth` also writes `auth.go`, `auth_test.go` and the `users` migration: sign-up, sign-in, sign-out here and everywhere, and a password reset ([ADR 0104](../adr/0104-bites-new-auth-writes-sign-in-and-a-password-reset-as-the-applications-own-code.md)).
+- `-auth` also writes `auth.go`, `auth_test.go` and the `users` migration: sign-up, sign-in, sign-out here and everywhere, an email verification and a password reset ([ADR 0104](../adr/0104-bites-new-auth-writes-sign-in-and-a-password-reset-as-the-applications-own-code.md)).
 - `-local path` requires the core and each module at `v0.0.0` with a `replace` line to the checkout at `path`. Without it, `go.mod` requires the core at the version the binary was built from, and `go mod tidy` adds the modules at their latest.
 - A flag may come before or after the arguments, written with one dash or two.
 - It exits 2, with the usage, for no module path, a module path `go mod init` would not take, more than two arguments, an unknown flag or subcommand, a `-local` that is not a bites checkout, and a binary built from a checkout (version `(devel)` or `+dirty`) without `-local`. It exits 1, writing nothing, for a directory that exists and is not empty.
+
+The application it writes is one binary whose first argument names what it runs ([ADR 0113](../adr/0113-a-generated-application-is-one-binary-whose-first-argument-names-what-it-runs-and-its-built-in-commands-are-what-tools-read.md)). With no argument it runs `serve`; a flag after the command is a setting's (`app web -listen :9000`). Exit codes: 0, 1 for a command that failed, 2 for a command that does not exist, which is listed on stderr, one line each.
+
+| Command | Reads | Writes on stdout | Exit |
+|---|---|---|---|
+| `serve` | settings | the JSON log; HTTP and the background work in one process | 0 when stopped by SIGTERM |
+| `web` | settings | the JSON log; HTTP only, no job Service and no schedule | 0 when stopped |
+| `work` | settings | the JSON log; the job Service and the schedules, no route of the application, `/livez` and `/readyz` on `APP_LISTEN` | 0 when stopped |
+| `openapi` | nothing | the API document as JSON, as `App.OpenAPIDocument` returns it | 0 |
+| `schema` | settings, the database | the database schema as JSON ([`pg.Schema`](./pg.md#pgschema)), indented; it migrates nothing | 0 |
+| `check` | settings, the database | one finding per line, then nothing; or `ready: every check passed` | 1 with any finding, else 0 |
+| `help` | nothing | the list of commands | 0 |
+
+A line of `check` is `APP_NAME (-name): what to change` for a setting, as `config` names it, or `database:`, `migrations:`, `statements:` or `deliverReset (jobs.go):` or `deliverVerification (jobs.go):` for the part of the setup. The checks: the settings load; the database answers; every migration of every set is recorded with the checksum the code has; `pg.Check` passes; the database URL has `sslmode=require`, `verify-ca` or `verify-full` unless its host is this machine; `TrustedProxies` is stated; and with `-auth` the session and signing keys differ, `Origins`, `ResetPage` and `VerifyPage` are `https`, and `deliverReset` and `deliverVerification` are not the placeholder. A command of the application is an entry of `commands()` in `commands.go`, run as `app <name> [args]` with the `Deps` of the app; a name that a role or a built-in command has stops the binary at start, naming both.
+### `bites mcp`
+
+```text
+bites mcp [-dir path]
+```
+
+Serves the Model Context Protocol over stdio (JSON-RPC 2.0, a message a line, version `2025-06-18`) for the application in `-dir`, the current directory by default ([ADR 0115](../adr/0115-bites-mcp-gives-a-coding-agent-the-routes-the-schema-the-readiness-and-the-docs-of-the-version-an-application-uses.md)). Its tools are `routes` (`filter`), `route` (`operationId`), `schema` (`table`), `check`, `docs_search` (`query`, `count`) and `docs_read` (`path`, `heading`); the first four run `go run . openapi`, `schema` and `check` in the application, and the last two read the documentation of the bites version `go list -m -json` finds.
+
+- A failing command, an unknown tool and a bad argument are results with `isError` true that say what failed and what to change; an unknown method is the JSON-RPC method-not-found error and a line that is not JSON a parse error.
+- Logs go to stderr. It exits 1 at start for a directory with no `go.mod`, and 2 for an unknown flag.
 
 ### `bites-doc`
 

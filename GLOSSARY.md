@@ -578,9 +578,21 @@ _Avoid_: mutant (for the edit as a file), sabotage
 
 ## New applications
 
+**Role**:
+What one process of a generated application runs, named by its first argument: `serve` (HTTP and the background work), `web` (HTTP only) or `work` (the job queue and the schedules, with no route of the application) ([ADR 0113](docs/adr/0113-a-generated-application-is-one-binary-whose-first-argument-names-what-it-runs-and-its-built-in-commands-are-what-tools-read.md)).
+_Avoid_: mode, process type, worker (for the role; a Worker is a Service)
+
+**Command**:
+What a generated application's first argument names when it is not a Role: a built-in one (`openapi`, `schema`, `check`, `help`) or an entry of `commands()` in the application's `commands.go`, run with the app's Deps and its own arguments ([ADR 0113](docs/adr/0113-a-generated-application-is-one-binary-whose-first-argument-names-what-it-runs-and-its-built-in-commands-are-what-tools-read.md)).
+_Avoid_: subcommand, task, script
+
 **Skeleton**:
 The files `bites new` writes for a new application: settings, the pool, the migrations, one example resource with its tests, the deployment files, and the `AGENTS.md` and skills an agent reads first. Written once and then the application's own code, never a dependency that changes under it ([ADR 0103](docs/adr/0103-bites-new-writes-an-application-that-builds-tests-and-tells-an-agent-its-rules.md)).
 _Avoid_: scaffold, boilerplate, starter kit, template (for the result; the templates are what the command embeds)
+
+**MCP server**:
+`bites mcp`: a Model Context Protocol server over stdio that answers an agent with an application's routes, schema and readiness, and the documentation of the bites version it requires ([ADR 0115](docs/adr/0115-bites-mcp-gives-a-coding-agent-the-routes-the-schema-the-readiness-and-the-docs-of-the-version-an-application-uses.md)).
+_Avoid_: agent server, dev server, language server
 
 **Stamp**:
 A short fingerprint of the current password hash, signed into a password reset link and compared, under a row lock, when the link is used: the reset changes the hash, so the link works once and dies with any other password change ([ADR 0104](docs/adr/0104-bites-new-auth-writes-sign-in-and-a-password-reset-as-the-applications-own-code.md)).

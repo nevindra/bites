@@ -209,6 +209,97 @@ pg: 2 of 31 declarations do not fit the database:
 
 Preparing is Postgres's parse and describe of an unnamed statement in a transaction (a savepoint when db is one) rolled back after it: no row is read or written. Reported: what Postgres refuses (an unknown table or column, a syntax error, a parameter whose type it cannot work out), in its words and with its hint; a column `T` has no field for, a field no column fills, a column whose type pgx cannot read into its field; a `NewStatement` that answers rows and a `NewQuery` that answers none; for a table, a field whose type cannot be written to its column, a `NOT NULL` column with no default that `T` has no field for, and a `default` tag on a column with no default. A database it cannot reach is returned at once, as the error of the first declaration. Call it in `main` before the app starts and in a test with [`pgtest.Check`](#pgtestcheck).
 
+### `pg.ReadSchema`
+
+```go
+func ReadSchema(ctx context.Context, db DB) (Schema, error)
+```
+
+ReadSchema reads the shape of the database db reaches from Postgres's catalogs and returns it as a [`Schema`](#pgschema): in four read-only queries, with no write and no lock, the ordinary and partitioned tables of every schema but `information_schema` and Postgres's own `pg_*` schemas. The generated application's `schema` command prints it as JSON ([ADR 0113](../adr/0113-a-generated-application-is-one-binary-whose-first-argument-names-what-it-runs-and-its-built-in-commands-are-what-tools-read.md)). It returns the error of the first query that fails, and for a nil `db` an error saying to give the pool.
+
+### `pg.Schema`
+
+```go
+type Schema struct{ Tables []SchemaTable }
+```
+
+Schema is the shape of a database: its tables, ordered by schema then name. Every list in it is present when empty (`[]`, never `null`) and in a fixed order, so the same database encodes to the same JSON bytes. The member names are the tags of the fields: `tables`, and in a table `schema`, `name`, `columns`, `primary_key`, `unique`, `foreign_keys`, `indexes` and `checks`. The tables of the modules (migrations, sessions, jobs) are among them.
+
+### `pg.SchemaTable`
+
+```go
+type SchemaTable struct {
+	Schema, Name string
+	Columns      []SchemaColumn
+	PrimaryKey   []string
+	Unique       []SchemaUnique
+	ForeignKeys  []SchemaForeignKey
+	Indexes      []SchemaIndex
+	Checks       []SchemaCheck
+}
+```
+
+SchemaTable is one table of a Schema. `Columns` are in the order they were made, `PrimaryKey` is the key's columns in key order (empty for a table with none), and the constraints and indexes are ordered by name.
+
+### `pg.SchemaColumn`
+
+```go
+type SchemaColumn struct {
+	Name, Type string
+	Nullable   bool
+	Default    string
+}
+```
+
+SchemaColumn is one column: its name, its type as Postgres prints it (`bigint`, `character varying(40)`), whether it may hold NULL and its default expression as Postgres prints it (`now()`), empty for none.
+
+### `pg.SchemaUnique`
+
+```go
+type SchemaUnique struct {
+	Name    string
+	Columns []string
+}
+```
+
+SchemaUnique is a unique constraint other than the primary key, with its columns in constraint order.
+
+### `pg.SchemaForeignKey`
+
+```go
+type SchemaForeignKey struct {
+	Name                 string
+	Columns              []string
+	RefSchema, RefTable  string
+	RefColumns           []string
+	OnDelete, OnUpdate   string
+}
+```
+
+SchemaForeignKey is a foreign key: the referencing columns, the table and columns they refer to, and the actions, each of `no action`, `restrict`, `cascade`, `set null` or `set default`.
+
+### `pg.SchemaIndex`
+
+```go
+type SchemaIndex struct {
+	Name       string
+	Unique     bool
+	Primary    bool
+	Columns    []string
+	Definition string
+}
+```
+
+SchemaIndex is an index of a table, those behind its keys included. `Columns` are the plain columns it covers, in index order (an expression is not listed, and is in `Definition`, the `CREATE INDEX` statement as Postgres prints it).
+
+### `pg.SchemaCheck`
+
+```go
+type SchemaCheck struct{ Name, Definition string }
+```
+
+SchemaCheck is a check constraint: its name and its definition as Postgres prints it (`CHECK ((age >= 0))`).
+
 ### `pg.ErrNotFound`
 
 ```go

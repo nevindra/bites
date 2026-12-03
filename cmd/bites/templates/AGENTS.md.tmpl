@@ -12,22 +12,47 @@ go vet ./...
 APP_DATABASE_URL=postgres://postgres:postgres@localhost:5432/[[.DBName]] [[if .Auth]]APP_SESSION_KEY=$(openssl rand -hex 32) APP_SIGN_KEY=$(openssl rand -hex 32) [[end]]go run .
 ```
 
-The migrations run when the app starts, before it serves: there is no separate migrate command. Without `TEST_DATABASE_URL` the tests that need Postgres skip, saying so; a change is done when `go vet ./...` is clean and `go test ./...` passes **with** the database.
+The migrations run when a role starts, before it serves: there is no separate migrate command. Without `TEST_DATABASE_URL` the tests that need Postgres skip, saying so; a change is done when `go vet ./...` is clean and `go test ./...` passes **with** the database.
 
 ## Layout
 
 | File | What it holds |
 |---|---|
-| `main.go` | `Settings` (read by `config.Load` from `APP_*` variables and flags), the pool, the migrations, `pg.Check`, the Services, `app.Run` |
+| `main.go` | `Settings` (read by `config.Load` from `APP_*` variables and flags), the migrations, and `main` |
+| `cli.go` | the first argument: the roles (`serve`, `web`, `work`) and the built-in commands; the pool, the stores, `pg.Check`, the Services, `app.Run` |
+| `check.go` | the `check` command: one method per check, one line each in `checks()` |
+| `jobs.go` | the job queue (`pgjobs`): `registerJobs` lists the kinds, `backgroundServices` the Services that run them |
+| `commands.go` | the application's own commands, one `Command` each |
 | `app.go` | `Deps` and `newApp`: the middleware and **every route, with its policy**, in one function |
 | `notes.go` | the example resource: its row type, its declared statements, its Inputs and its handlers |
 [[- if .Auth]]
-| `auth.go` | sign-up, sign-in, sign-out (here and everywhere), the password reset, the `User` Provider and the `signedIn` policy |
+| `auth.go` | sign-up, sign-in, sign-out (here and everywhere), the email verification, the password reset, the `User` Provider and the `signedIn` and `verified` policies |
 [[- end]]
 | `migrations/NNNN_words.sql` | the schema, one numbered file per change |
-| `*_test.go` | one test file beside each file it tests; `main_test.go` holds `TestMain`, `testDB` and the checks of the whole app |
+| `*_test.go` | one test file beside each file it tests; `main_test.go` holds `TestMain`, `testDB` and the checks of the whole app; `cli_test.go` holds the tests of the roles and the built-in commands |
 
 One resource is one file and its test. When a resource grows past a file, it moves to `internal/<name>/` as a package with the same parts.
+
+## Roles and commands
+
+The binary's first argument says what it runs: `go run . <command> [-setting value]`. With none, `serve` runs, so the Dockerfile's `ENTRYPOINT` is the binary alone and the orchestrator's command chooses the role. Every role takes the same settings, from `APP_*` variables or flags after the command (`app web -listen :9000`), and applies the migrations when it starts.
+
+| Command | What it does |
+|---|---|
+| `serve` | HTTP and the background work (the job queue and its schedules) in one process: development and small deployments |
+| `web` | HTTP only: handlers enqueue jobs, none is run here |
+| `work` | the job queue and its schedules only, with no route of the app; it still listens (`APP_LISTEN`), so `/livez` and `/readyz` answer the orchestrator |
+| `openapi` | prints the API document as JSON on stdout, exit 0. It needs no settings and no database: this is how a tool reads the routes and their wire names |
+| `schema` | reads the settings, connects, and prints the database schema as JSON on stdout: `tables`, each with `columns` (`name`, `type`, `nullable`, `default`), `primary_key`, `unique`, `foreign_keys`, `indexes` and `checks`. It migrates nothing |
+| `check` | the deployment readiness check: one finding per line, naming the setting (`APP_TRUSTED_PROXIES (-trusted-proxies): ...`) and what to change; exit 1 if there is any, otherwise a `ready` line and exit 0. It never changes the database. It reports what the development defaults leave undone: TLS to the database, `TrustedProxies`[[if .Auth]], the keys, `https` origins, reset and verify pages, and `deliverReset` and `deliverVerification` still logging[[end]]; run it against the production settings before a deploy |
+| `help` | lists the commands; an unknown command prints the list on stderr and exits 2 |
+| `notes-count` | the example command of the app (`commands.go`) |
+
+A command of the app is an entry of `commands()` in `commands.go`: `{Name, Summary, Run func(ctx, d Deps, args []string) error}`. It gets the `Deps` of the app with the pool, prints on `d.Out`, reads its settings from `APP_*` variables only (its arguments are its own) and does not migrate. A name that a role or a built-in command has stops the binary at start, naming both. Each command has a test beside it, as `commands_test.go` shows.
+
+## Background work
+
+A job is the work a request starts but does not wait for, or a task on a schedule. The queue is `pgjobs`, in Postgres: a handler enqueues in the `DB` of its change, so the job exists if and only if the change committed, and `serve` or `work` runs it, at least once. The skill `.agents/skills/add-a-job` has the steps; `jobs.go` is where a kind is registered.[[if .Auth]] The two jobs there are deliver a link: `send-reset`, which calls `deliverReset`, and `send-verification`, which calls `deliverVerification`.[[else]] The app registers no kind yet.[[end]]
 
 ## The rules a change keeps
 
@@ -52,10 +77,16 @@ The skill `.agents/skills/add-a-resource` has the steps. In short: a migration, 
 
 `auth.go` is the application's code, changed like any other file. A session is a cookie (`__Host-session`) for 30 days from its last use, kept in Postgres by `pgsession`, so a sign-out ends it at once; `CSRF` refuses the cookie from any origin not in `APP_ORIGINS`. Sign-in has 5 tries a minute per account and 20 a minute per client address, kept in Postgres for every instance.
 
-- **The reset link is logged, not sent**: replace `deliverReset` in `main.go` with your mail provider (bites sends no mail). The link opens `APP_RESET_PAGE` with a signed query; that page posts `{"password": ...}` to `/auth/password-reset/confirm` with the same query. It works for 30 minutes and dies when the password changes.
+- **The reset link is logged, not sent**: replace `deliverReset` in `jobs.go` with your mail provider (bites sends no mail); the `send-reset` job calls it, so a failed mail is tried again, and `check` reports the placeholder until you delete the line that marks it. The link opens `APP_RESET_PAGE` with a signed query; that page posts `{"password": ...}` to `/auth/password-reset/confirm` with the same query. It works for 30 minutes and dies when the password changes.
+- **The verification link is logged, not sent**: replace `deliverVerification` in `jobs.go` with your mail provider, as for the reset; the `send-verification` job calls it, and `check` reports the placeholder. Sign-up queues the job in the transaction of the insert. The link opens `APP_VERIFY_PAGE` with a signed query; that page posts it, with no body, to `POST /auth/verify-email/confirm` (204, and the same 204 when used again). It works for 48 hours and is signed for that path only, so a reset link verifies nothing and the reverse. `POST /auth/verify-email` (signed in, 5 a minute, always 202) queues a new link while the email is not verified. `User.EmailVerified` (`email_verified` on the wire) is for a banner. Changing a user's email is not written: when you add it, set `email_verified_at` to NULL, queue a new link, and the stamp of the old one stops it working.
+- **A route that needs a verified email** states `bites.Policy(verified)` beside the group's `signedIn`: an unverified user gets a 403 whose detail says to open the link or ask for a new one. No route of the skeleton requires it; use it where the owner must be reachable (a route that sends mail to the address or shares something).
 - **A role** (an admin) is a column of `users`, a field of `User` read in the `User` Provider, and a policy beside `signedIn` that returns `bites.Forbidden` for a user without it.
 - **A front end on another origin** needs `bites.CORS` with `Credentials` before `CSRF` in `newApp`, and its origin in `APP_ORIGINS`.
 [[- end]]
+
+## Asking the application
+
+`.mcp.json` registers `bites mcp` for MCP clients, with six tools: `routes` and `route` (what is registered, from the running app), `schema` (the database), `check` (deployment readiness), `docs_search` and `docs_read` (the documentation of this version). Without an MCP client each is a plain command: `go run . openapi`, `go run . schema`, `go run . check`; the documentation is below.
 
 ## The bites documentation of this version
 
@@ -67,4 +98,4 @@ go doc github.com/nevindra/bites/modules/pg     # and modules/config, modules/pg
 ls "$(go list -m -f '{{.Dir}}' github.com/nevindra/bites)/docs/guide"   # the guides: one task each
 ```
 
-Start at the guide of the task: `database.md`, `migrations.md`, `policies.md`, `validation.md`, `errors.md`, `testing.md`, `security.md`, `configuration.md`, `deploying.md`, `new-application.md`. A guide says how, `docs/reference/` what each name is, and `docs/design/` and `docs/adr/` why.
+Start at the guide of the task: `background-jobs.md`, `database.md`, `migrations.md`, `policies.md`, `validation.md`, `errors.md`, `testing.md`, `security.md`, `configuration.md`, `deploying.md`, `new-application.md`. A guide says how, `docs/reference/` what each name is, and `docs/design/` and `docs/adr/` why.

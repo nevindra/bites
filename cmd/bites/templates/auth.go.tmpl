@@ -1,9 +1,9 @@
 package main
 
-// Signing up, in and out, and resetting a password. This is the application's code, written by
-// bites new -auth and changed like any other file: it uses the password module to hash, the
-// sessions of bites to remember a browser, the rate limiter to slow a guesser, and a signed link
-// for the reset (ADR 0104).
+// Signing up, in and out, verifying an email and resetting a password. This is the application's
+// code, written by bites new -auth and changed like any other file: it uses the password module to
+// hash, the sessions of bites to remember a browser, the rate limiter to slow a guesser, and a
+// signed link for the verification and for the reset (ADR 0104).
 
 import (
 	"context"
@@ -23,9 +23,12 @@ import (
 
 // User is the signed-in user as handlers and clients see it: never the password hash.
 type User struct {
-	ID        int64
-	Email     string
-	CreatedAt time.Time
+	ID    int64
+	Email string
+	// EmailVerified is true once the owner opened the link sent to the address: a front end shows a
+	// banner while it is false, and a route behind the verified policy answers 403 until it is true.
+	EmailVerified bool
+	CreatedAt     time.Time
 }
 
 // Account is a row of the users table, with the hash that only this file reads.
@@ -33,11 +36,16 @@ type Account struct {
 	ID           int64 `db:",default"`
 	Email        string
 	PasswordHash string
-	CreatedAt    time.Time `db:",default"`
+	// EmailVerifiedAt is absent until the link sent to the address was opened.
+	EmailVerifiedAt bites.Opt[time.Time]
+	CreatedAt       time.Time `db:",default"`
 }
 
 // User is the account as a handler may see it.
-func (a Account) User() User { return User{ID: a.ID, Email: a.Email, CreatedAt: a.CreatedAt} }
+func (a Account) User() User {
+	_, verified := a.EmailVerifiedAt.Get()
+	return User{ID: a.ID, Email: a.Email, EmailVerified: verified, CreatedAt: a.CreatedAt}
+}
 
 // Login is what a session keeps: the user it signed in. SessionOwner lets RevokeOwner find every
 // session of one user, for "sign out everywhere" and a password change.
@@ -64,14 +72,19 @@ func (Password) Length() (min, max int) { return 8, 256 }
 
 var (
 	accounts       = pg.NewTable[Account]("users")
-	accountByEmail = pg.NewQuery[Account](`SELECT id, email, password_hash, created_at FROM users WHERE email = $1`)
-	userByID       = pg.NewQuery[User](`SELECT id, email, created_at FROM users WHERE id = $1`)
-	lockAccount    = pg.NewQuery[Account](`SELECT id, email, password_hash, created_at FROM users WHERE id = $1 FOR UPDATE`)
+	accountByEmail = pg.NewQuery[Account](`SELECT id, email, password_hash, email_verified_at, created_at FROM users WHERE email = $1`)
+	userByID       = pg.NewQuery[User](`SELECT id, email, email_verified_at IS NOT NULL AS email_verified, created_at FROM users WHERE id = $1`)
+	lockAccount    = pg.NewQuery[Account](`SELECT id, email, password_hash, email_verified_at, created_at FROM users WHERE id = $1 FOR UPDATE`)
 	setPassword    = pg.NewStatement(`UPDATE users SET password_hash = $2 WHERE id = $1`)
+	// setVerified writes the time once: a second use of the link changes no row.
+	setVerified = pg.NewStatement(`UPDATE users SET email_verified_at = $2 WHERE id = $1 AND email_verified_at IS NULL`)
 )
 
-// resetLife is how long a password reset link works.
-const resetLife = 30 * time.Minute
+// resetLife is how long a password reset link works; verifyLife how long a verification link does.
+const (
+	resetLife  = 30 * time.Minute
+	verifyLife = 48 * time.Hour
+)
 
 // Auth holds what the sign-in handlers need; its methods are the handlers and the User Provider.
 type Auth struct {
@@ -82,7 +95,8 @@ type Auth struct {
 	perAccount *bites.RateLimiter
 	now        func() time.Time
 	resetPage  string
-	deliver    func(ctx context.Context, email, link string) error
+	verifyPage string
+	jobs       *Jobs
 	log        *slog.Logger
 }
 
@@ -99,7 +113,8 @@ func newAuth(app *bites.App, d Deps) *Auth {
 		perAccount: bites.NewRateLimiter(bites.RateLimitOptions{Limit: 5, Period: time.Minute, Store: d.AccountLimits, Name: "auth-account"}),
 		now:        app.Clock().Now,
 		resetPage:  d.ResetPage,
-		deliver:    d.DeliverReset,
+		verifyPage: d.VerifyPage,
+		jobs:       d.Jobs,
 		log:        log,
 	}
 }
@@ -133,6 +148,17 @@ func (a *Auth) User(ctx context.Context, _ bites.Request, deps struct{ Session b
 // User Provider has already answered 401 to a request without a session.
 func signedIn(context.Context, bites.Request, struct{ User User }) error { return nil }
 
+// verified is the policy of the routes for a user whose email address is verified: any other
+// signed-in user is a 403 that says what to do, and a request with no session is the 401 of the
+// User Provider. State it beside the group's signedIn, bites.Policy(verified), on a route or a
+// group that needs a reachable owner (one that sends mail to the address, or shares something).
+func verified(_ context.Context, _ bites.Request, in struct{ User User }) error {
+	if !in.User.EmailVerified {
+		return bites.Forbidden("verify your email first: open the link sent to " + in.User.Email + ", or ask for a new one with POST /auth/verify-email")
+	}
+	return nil
+}
+
 // Credentials are what a client sends to sign up and to sign in.
 type Credentials struct {
 	Email    Email
@@ -144,7 +170,7 @@ type SignUp struct {
 	Body    Credentials
 }
 
-// SignUp makes an account and signs it in. An email that has an account is a 409 naming the
+// SignUp makes an account, queues the link that verifies its email and signs it in. An email that has an account is a 409 naming the
 // constraint users_email_key: a sign-up cannot help telling that the address is taken, so the
 // limit by address on the route is what slows a list being checked.
 func (a *Auth) SignUp(ctx context.Context, in SignUp) (bites.Created[User], error) {
@@ -152,7 +178,17 @@ func (a *Auth) SignUp(ctx context.Context, in SignUp) (bites.Created[User], erro
 	if err != nil {
 		return bites.Created[User]{}, err
 	}
-	acct, err := accounts.Insert(ctx, a.db, Account{Email: in.Body.Email.normal(), PasswordHash: hash})
+	// The account and its verification mail are one transaction, so the job exists if and only if
+	// the account does; the mail itself is sent by deliverVerification (jobs.go) after the commit.
+	var acct Account
+	err = pg.Tx(ctx, a.db, pg.TxOptions{}, func(tx pg.DB) error {
+		var err error
+		acct, err = accounts.Insert(ctx, tx, Account{Email: in.Body.Email.normal(), PasswordHash: hash})
+		if err != nil {
+			return err
+		}
+		return a.queueVerification(ctx, tx, acct.ID, acct.Email)
+	})
 	if err != nil {
 		return bites.Created[User]{}, err
 	}
@@ -266,7 +302,7 @@ type ResetRequested struct {
 	Message string
 }
 
-// RequestReset hands a reset link to the owner of the email, when it has an account, and answers
+// RequestReset queues a reset link for the owner of the email, when it has an account, and answers
 // the same 202 whether it has one or not. Each email may be asked for 5 times a minute.
 func (a *Auth) RequestReset(ctx context.Context, in RequestReset) (bites.Accepted[ResetRequested], error) {
 	answer := bites.Accepted[ResetRequested]{Body: ResetRequested{Message: "if an account has this email, a link to reset its password is on its way"}}
@@ -289,10 +325,12 @@ func (a *Auth) RequestReset(ctx context.Context, in RequestReset) (bites.Accepte
 		return bites.Accepted[ResetRequested]{}, err
 	}
 	_, query, _ := strings.Cut(signed, "?")
-	if err := a.deliver(ctx, acct.Email, a.resetPage+"?"+query); err != nil {
+	// The link is delivered by a job (deliverReset in jobs.go), so the answer does not wait for the
+	// mail provider and a mail that fails is tried again.
+	if _, err := a.jobs.SendReset.Enqueue(ctx, a.db, ResetMail{Email: acct.Email, Link: a.resetPage + "?" + query}); err != nil {
 		// Logged, and the answer is still the 202: a 500 here would tell the client that the
 		// address has an account.
-		a.log.ErrorContext(ctx, "the password reset link was not delivered", "user", acct.ID, "error", err)
+		a.log.ErrorContext(ctx, "the password reset link was not queued", "user", acct.ID, "error", err)
 	}
 	return answer, nil
 }
@@ -339,6 +377,65 @@ func (a *Auth) ConfirmReset(ctx context.Context, in ConfirmReset) (bites.NoConte
 	// commit: if it fails the answer is a 500 and the password is changed, so the user signs in
 	// with the new one and signs out everywhere.
 	if _, err := a.sessions.RevokeOwner(ctx, owner(in.Query.User)); err != nil {
+		return bites.NoContent{}, err
+	}
+	return bites.NoContent{}, nil
+}
+
+// queueVerification signs the link that verifies email for user and queues the job that delivers
+// it, on db: the transaction of the change it belongs to. The link names the user and a stamp of
+// the address, so it stops working if the address is ever changed, and it is signed for the path
+// of the verify route alone, so a reset link opens nothing here and this one resets nothing.
+func (a *Auth) queueVerification(ctx context.Context, db pg.DB, user int64, email string) error {
+	signed, err := a.signer.Sign("POST", "/auth/verify-email/confirm",
+		url.Values{"user": {owner(user)}, "stamp": {stamp(email)}}, a.now().Add(verifyLife))
+	if err != nil {
+		return err
+	}
+	_, query, _ := strings.Cut(signed, "?")
+	_, err = a.jobs.SendVerification.Enqueue(ctx, db, VerificationMail{Email: email, Link: a.verifyPage + "?" + query})
+	return err
+}
+
+// VerificationRequested is the answer to a request for a new verification link.
+type VerificationRequested struct {
+	Message string
+}
+
+// ResendVerification queues a new verification link for the signed-in user, unless the email is
+// verified already, and answers the same 202 either way. Each user may ask 5 times a minute.
+func (a *Auth) ResendVerification(ctx context.Context, in struct{ User User }) (bites.Accepted[VerificationRequested], error) {
+	if err := a.perAccount.Allow(ctx, "verify:"+owner(in.User.ID)); err != nil {
+		return bites.Accepted[VerificationRequested]{}, err
+	}
+	if !in.User.EmailVerified {
+		if err := a.queueVerification(ctx, a.db, in.User.ID, in.User.Email); err != nil {
+			return bites.Accepted[VerificationRequested]{}, err
+		}
+	}
+	return bites.Accepted[VerificationRequested]{Body: VerificationRequested{Message: "if the email is not verified yet, a link to verify it is on its way"}}, nil
+}
+
+type ConfirmVerification struct {
+	// Query is what the link carries besides its signature, which bites.SignedBy checked.
+	Query struct {
+		User  int64
+		Stamp string
+	}
+}
+
+// ConfirmVerification marks the email of a verification link as verified. It is idempotent: the
+// link used again, or after the email was verified some other way, is the same 204. A link whose
+// account is gone, or whose address changed since it was sent, is a 410.
+func (a *Auth) ConfirmVerification(ctx context.Context, in ConfirmVerification) (bites.NoContent, error) {
+	u, err := userByID.One(ctx, a.db, in.Query.User)
+	if errors.Is(err, pg.ErrNotFound) || (err == nil && stamp(u.Email) != in.Query.Stamp) {
+		return bites.NoContent{}, bites.Gone("this link is for an address that is no longer the account's: ask for a new one")
+	}
+	if err != nil {
+		return bites.NoContent{}, err
+	}
+	if _, err := setVerified.Exec(ctx, a.db, u.ID, a.now()); err != nil {
 		return bites.NoContent{}, err
 	}
 	return bites.NoContent{}, nil

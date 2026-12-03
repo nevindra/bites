@@ -27,7 +27,11 @@ The files go into a directory named after the last element of the path, or the o
 ```text
 notes/
   go.mod
-  main.go                 Settings, the pool, the migrations, pg.Check, the Services, app.Run
+  main.go                 Settings, the migrations, main
+  cli.go                  the first argument: roles and built-in commands; the pool, pg.Check, the Services, app.Run
+  check.go                the check command: one method per check
+  jobs.go                 the job queue: registerJobs lists the kinds, backgroundServices runs them
+  commands.go             the application's own commands (one example, notes-count)
   app.go                  Deps and newApp: the middleware and every route with its policy
   notes.go                the example resource: row type, declared statements, Inputs, handlers
   notes_test.go
@@ -36,14 +40,15 @@ notes/
     0001_create_notes.sql
   AGENTS.md               the commands, the layout and the rules a change keeps
   CLAUDE.md               one line: read AGENTS.md
-  .agents/skills/         add-a-resource, add-a-migration, write-a-test
+  .mcp.json               registers bites mcp for MCP clients
+  .agents/skills/         add-a-resource, add-a-migration, add-a-job, write-a-test
   Dockerfile              a static binary on distroless, as nonroot
   compose.yaml            Postgres 18 for development
   .github/workflows/ci.yml  gofmt, go vet, go test -race with Postgres, govulncheck
   README.md  .gitignore  .dockerignore
 ```
 
-With `-auth` it also writes `auth.go`, `auth_test.go` and `migrations/0001_create_users.sql`, and the notes migration becomes `0002`.
+With `-auth` it also writes `auth.go`, `auth_test.go`, `jobs_test.go` and `migrations/0001_create_users.sql`, and the notes migration becomes `0002`.
 
 **It is one package `main`, one file a resource.** Every route and its policy are in `newApp`, so the API is read in one function, and every statement of a resource sits at the top of its file. A resource that outgrows its file moves to `internal/<name>/` as a package with the same parts: its row type, its statements, a struct holding a `pg.DB`, its handlers, and a function that registers its routes on a group `newApp` gives it.
 
@@ -51,7 +56,26 @@ With `-auth` it also writes `auth.go`, `auth_test.go` and `migrations/0001_creat
 
 **Every setting is a field of `Settings` in `main.go`, read by [`config.Load`](./configuration.md)** from a flag (`-listen`), the environment (`APP_LISTEN`) or its default, in that order. A missing, malformed or misspelled one stops the start with a message naming each, and `go run . -help` lists them. The database URL and the keys are `config.Secret`s, printed as `[redacted]` and settable from a file with `APP_DATABASE_URL_FILE`. `APP_TRUSTED_PROXIES` names the networks of the load balancers in front of the app: without it, every client has the balancer's address, and the limits by address limit them all together ([Deploying](./deploying.md#behind-a-load-balancer)).
 
-`main` opens the pool, runs the migrations of the app and of the modules it uses with `pgmigrate.Run`, prepares every declared statement with `pg.Check`, and serves until SIGTERM, then drains for up to 25 seconds. The pool is a Service registered first, so it closes last.
+A role opens the pool, runs the migrations of the app and of the modules it uses with `pgmigrate.Run`, prepares every declared statement with `pg.Check`, and serves until SIGTERM, then drains for up to 25 seconds. The pool is a Service registered first, so it closes last.
+
+## Roles and commands
+
+**The binary's first argument says what it runs** ([ADR 0113](../adr/0113-a-generated-application-is-one-binary-whose-first-argument-names-what-it-runs-and-its-built-in-commands-are-what-tools-read.md)): `serve` (also what runs with no argument) is HTTP and the background work in one process, for development and small deployments; `web` is HTTP only, and can enqueue jobs; `work` is the job queue and its schedules with no route of the application, and still listens, so `/livez` and `/readyz` answer the orchestrator. Every role takes the same settings and applies the migrations when it starts; flags follow the role (`app web -listen :9000`). In production, run `web` and `work` from one image and let the container's command name the role ([Deploying](./deploying.md#roles-of-a-generated-application)).
+
+```sh
+go run . help                   # the commands, one line each
+go run . openapi > openapi.json # the API document: no settings, no database
+go run . schema                 # the database schema as JSON
+go run . check                  # is this configuration ready to deploy?
+```
+
+`openapi` and `schema` are how a tool reads the routes with their wire names and the tables without a running server. `check` reads the settings and the database, changes nothing, and prints a finding on its own line for each thing the development defaults leave undone (TLS to the database, `APP_TRUSTED_PROXIES`, with `-auth` the keys, `https` origins, reset and verify pages, `deliverReset` and `deliverVerification`), naming the setting and the flag; it exits 1 if there is any. Run it with the production settings before each deploy. [`bites new` in the reference](../reference/tools.md#bites-new) has the contract of each command and its exit codes.
+
+**A command of your own is an entry of `commands()` in `commands.go`**: a name, a summary and `Run(ctx, d Deps, args []string) error`, which gets the `Deps` of the app (the pool, the queue, `d.Out` to print on) and its own arguments, and reads its settings from `APP_*` variables. `notes-count` is the example, with its test. A name that is a role's or a built-in command's stops the binary at start, naming both.
+
+## Background jobs
+
+**The skeleton has a job queue ([`pgjobs`](./background-jobs.md)) and registers no kind, or with `-auth` two: `send-reset` and `send-verification`, which deliver the password reset and the email verification links.** `jobs.go` is where a kind is registered (`registerJobs`) and from where `Deps.Jobs` hands it to a handler, which enqueues with the `DB` of its change so the job exists if and only if the change committed. The queue's tables are migrated with the others. The skill `.agents/skills/add-a-job` has the steps.
 
 ## The routes
 
@@ -74,21 +98,37 @@ Every route states who may call it ([Policies](./policies.md)). Without `-auth` 
 
 ## Signing in
 
-**`bites new -auth` writes sign-up, sign-in, sign-out here and everywhere, and a password reset, in `auth.go`, as the application's code** ([ADR 0104](../adr/0104-bites-new-auth-writes-sign-in-and-a-password-reset-as-the-applications-own-code.md)):
+**`bites new -auth` writes sign-up, sign-in, sign-out here and everywhere, an email verification and a password reset, in `auth.go`, as the application's code** ([ADR 0104](../adr/0104-bites-new-auth-writes-sign-in-and-a-password-reset-as-the-applications-own-code.md)):
 
 | Route | Who | What it does |
 |---|---|---|
-| `POST /auth/sign-up` | anyone | makes the account and signs it in; a taken email is a 409 naming `users_email_key` |
+| `POST /auth/sign-up` | anyone | makes the account, queues the verification link and signs it in; a taken email is a 409 naming `users_email_key` |
 | `POST /auth/sign-in` | anyone | checks the password; a wrong one and an email with no account are the same 401, in the same time; 5 tries a minute per account |
-| `POST /auth/password-reset` | anyone | always 202; for an account, hands a signed link to `deliverReset` |
+| `POST /auth/password-reset` | anyone | always 202; for an account, queues a job that hands a signed link to `deliverReset` |
 | `POST /auth/password-reset/confirm` | whoever holds the link | sets the new password and ends every session; a used or older link is a 410 |
-| `GET /auth/me` | signed in | the user |
+| `POST /auth/verify-email/confirm` | whoever holds the link | sets `email_verified_at` if it is NULL and answers 204, the same 204 when used again; a changed link is a 403, an expired one or one for another address a 410 |
+| `POST /auth/verify-email` | signed in | always 202; queues a new verification link unless the email is verified; 5 a minute per user |
+| `GET /auth/me` | signed in | the user, with `email_verified` |
 | `POST /auth/sign-out` | signed in | ends this session |
 | `POST /auth/sign-out-everywhere` | signed in | ends every session of the user, and says how many |
 
 The session is a [cookie kept in Postgres](./security.md#keeping-a-session) by `pgsession`, for 30 days from its last use, and `CSRF` admits it only from the origins in `APP_ORIGINS`. The routes for callers with no session are limited to 20 a minute per client address, and the limits are kept in Postgres by `pgratelimit`, so they hold for every instance. The keys are `APP_SESSION_KEY` and `APP_SIGN_KEY`, 64 hexadecimal characters each (`openssl rand -hex 32`).
 
-**bites sends no mail, so the reset link is logged until you replace `deliverReset` in `main.go`.** The link opens `APP_RESET_PAGE`, your front end's page, with a [signed query](./security.md#signed-links); that page posts `{"password": "..."}` to `/auth/password-reset/confirm` with the same query. The query carries a stamp of the password hash, so the link works once, for 30 minutes, and dies with any other password change. Send the mail from a job ([Background jobs](./background-jobs.md)) rather than in the request, since a request that takes longer for an address with an account tells a watcher so.
+**An email is verified by a signed link, delivered like the reset link.** Sign-up queues a `send-verification` job in the transaction of the insert, and its function calls `deliverVerification` in `jobs.go`, a placeholder that logs the link and that `check` reports until the line that marks it is deleted. The link opens `APP_VERIFY_PAGE`; that page posts the query it was opened with, and no body, to `/auth/verify-email/confirm`. It works for 48 hours and is signed for that route alone, so a reset link verifies nothing and a verification link resets nothing. `User.EmailVerified` is for a banner, and `bites.Policy(verified)`, stated beside `signedIn` on a route, answers 403 with what to do to a user whose email is not verified; no route of the skeleton states it. Changing a user's email is not written: when you add it, set `email_verified_at` to NULL and queue a new link.
+
+**bites sends no mail, so the reset link is logged until you replace `deliverReset` in `jobs.go`, which the `send-reset` job runs, so a mail that fails is tried again.** The link is kept in the job's arguments until the queue deletes the job; `check` reports the placeholder until the line that marks it is deleted. The link opens `APP_RESET_PAGE`, your front end's page, with a [signed query](./security.md#signed-links); that page posts `{"password": "..."}` to `/auth/password-reset/confirm` with the same query. The query carries a stamp of the password hash, so the link works once, for 30 minutes, and dies with any other password change. Send the mail from a job ([Background jobs](./background-jobs.md)) rather than in the request, since a request that takes longer for an address with an account tells a watcher so.
+
+## Asking the application: `bites mcp`
+
+**`bites mcp` is an MCP server an agent starts in the application's directory**, and `bites new` writes the `.mcp.json` that registers it for Claude Code and similar clients ([ADR 0115](../adr/0115-bites-mcp-gives-a-coding-agent-the-routes-the-schema-the-readiness-and-the-docs-of-the-version-an-application-uses.md)). It gives six tools: `routes` and `route` (the registered routes, and one operation in full), `schema` (the database, optionally one table), `check` (deployment readiness), and `docs_search` and `docs_read` (the bites documentation of the version `go.mod` requires, never the latest one). The first four run the application's own commands, so each is also a plain command when no MCP client is around:
+
+```sh
+go run . openapi     # the OpenAPI document
+go run . schema      # the database schema as JSON; needs APP_DATABASE_URL
+go run . check       # deployment readiness: findings, or "ready"
+```
+
+A command that fails comes back as an error result with its command line and stderr. Nothing is cached, so a call after an edit shows the edit. There is no logs tool: the application's logs are on its stdout, which you read when you run it.
 
 ## What it does not write
 

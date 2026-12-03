@@ -1,0 +1,39 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"testing"
+)
+
+func TestNotesCountPrintsTheNumberOfNotes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db := testDB(t)
+[[- if .Auth]]
+	acct, err := accounts.Insert(ctx, db, Account{Email: emailOf(t), PasswordHash: "not a hash: this user never signs in"})
+	if err != nil {
+		t.Fatal(err)
+	}
+[[- end]]
+	for _, title := range []string{"one", "two"} {
+		if _, err := notesTable.Insert(ctx, db, Note{[[if .Auth]]AuthorID: acct.ID, [[end]]Title: title}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out bytes.Buffer
+	if err := notesCount(ctx, Deps{DB: db, Out: &out}, nil); err != nil || out.String() != "2\n" {
+		t.Fatalf("notes-count printed %q, error %v; want 2", out.String(), err)
+	}
+}
+
+func TestACommandOfTheAppRunsFromTheBinaryWithTheSettingsOfTheEnvironmentOnly(t *testing.T) {
+	if testPool == nil {
+		t.Skip("TEST_DATABASE_URL is not set")
+	}
+	t.Parallel()
+	code, out, errOut := execute(t, readyEnv(testDatabaseURL), "notes-count")
+	if code != 0 || out != "0\n" {
+		t.Fatalf("exit %d, stdout %q, stderr %q; want 0 and \"0\\n\" (no test commits a note)", code, out, errOut)
+	}
+}

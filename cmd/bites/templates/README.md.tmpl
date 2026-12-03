@@ -10,4 +10,22 @@ APP_DATABASE_URL=postgres://postgres:postgres@localhost:5432/[[.DBName]] [[if .A
 curl -i localhost:8080/[[if .Auth]]auth/me[[else]]notes[[end]]
 ```
 
-The API document is served at `/openapi.json`, and `/livez` and `/readyz` answer the load balancer. Every setting is a field of `Settings` in `main.go`, set as `APP_<NAME>` in the environment; `go run . -help` lists them. AGENTS.md is the guide to the code, for people and agents alike.
+[[if .Auth]]Sign-up queues an email verification link and a password reset queues a reset link, both logged until `deliverVerification` and `deliverReset` in `jobs.go` send mail (bites sends none); `APP_VERIFY_PAGE` and `APP_RESET_PAGE` are the pages of your front end the links open.
+
+[[end]]The API document is served at `/openapi.json`, and `/livez` and `/readyz` answer the load balancer. Every setting is a field of `Settings` in `main.go`, set as `APP_<NAME>` in the environment; `go run . -help` lists them. AGENTS.md is the guide to the code, for people and agents alike.
+
+## One binary, a command for each use
+
+The first argument says what the binary runs; `go run . help` lists them.
+
+```sh
+go run . serve                  # HTTP and the background jobs in one process; also what runs with no command
+go run . web                    # HTTP only
+go run . work                   # the job queue and its schedules only, with /livez and /readyz
+go run . openapi > openapi.json # the API document: no settings, no database
+go run . schema                 # the database schema as JSON
+go run . check                  # is this configuration ready to deploy? one finding per line, exit 1 if any
+go run . notes-count            # the example command of the app (commands.go)
+```
+
+Run `check` with the production settings before a deploy. In production, run `web` and `work` from the same image: the container's command names the role.

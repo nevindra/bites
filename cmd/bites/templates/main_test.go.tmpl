@@ -5,6 +5,9 @@ import (
 	"bytes"
 [[- end]]
 	"context"
+[[- if .Auth]]
+	"encoding/json"
+[[- end]]
 	"fmt"
 [[- if .Auth]]
 	"hash/fnv"
@@ -13,7 +16,6 @@ import (
 	"os"
 [[- if .Auth]]
 	"strings"
-	"sync"
 [[- end]]
 	"testing"
 
@@ -25,6 +27,7 @@ import (
 [[- end]]
 	"[[.Core]]/modules/pg"
 	"[[.Core]]/modules/pg/pgtest"
+	"[[.Core]]/modules/pgjobs"
 	"[[.Core]]/modules/pgmigrate"
 [[- if .Auth]]
 	"[[.Core]]/modules/pgratelimit"
@@ -36,6 +39,10 @@ import (
 // the server TEST_DATABASE_URL names; nil when it is not set, and the tests that need it skip.
 var testPool *pgxpool.Pool
 
+// testDatabaseURL is the URL of the database testPool is on, for the tests of the commands that
+// are given settings; empty when TEST_DATABASE_URL is not set.
+var testDatabaseURL string
+
 func TestMain(m *testing.M) { os.Exit(runTests(m)) }
 
 func runTests(m *testing.M) int {
@@ -46,40 +53,42 @@ func runTests(m *testing.M) int {
 		return m.Run()
 	}
 	ctx := context.Background()
-	pool, err := freshDatabase(ctx, server, "[[.DBName]]_test")
+	pool, dbURL, err := freshDatabase(ctx, server, "[[.DBName]]_test")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "the test database:", err)
 		return 1
 	}
 	defer pool.Close()
-	if err := pgmigrate.Run(ctx, pool, migrations()[[if .Auth]], pgsession.New(pgsession.Options{Pool: pool}).Migrations(), pgratelimit.New(pgratelimit.Options{Pool: pool}).Migrations()[[end]]); err != nil {
+	if err := pgmigrate.Run(ctx, pool, migrations(), pgjobs.New(pgjobs.Options{Pool: pool}).Migrations()[[if .Auth]], pgsession.New(pgsession.Options{Pool: pool}).Migrations(), pgratelimit.New(pgratelimit.Options{Pool: pool}).Migrations()[[end]]); err != nil {
 		fmt.Fprintln(os.Stderr, "the migrations:", err)
 		return 1
 	}
-	testPool = pool
+	testPool, testDatabaseURL = pool, dbURL
 	return m.Run()
 }
 
 // freshDatabase drops the database name on the server, makes it again and opens it, so every run
-// starts from the migrations as a deploy to an empty database does.
-func freshDatabase(ctx context.Context, server, name string) (*pgxpool.Pool, error) {
+// starts from the migrations as a deploy to an empty database does. It answers the database's URL
+// too, for the tests of the commands that are given settings.
+func freshDatabase(ctx context.Context, server, name string) (*pgxpool.Pool, string, error) {
 	admin, err := pg.Open(ctx, server, pg.Options{})
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer admin.Close()
 	if _, err := admin.Exec(ctx, "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)"); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if _, err := admin.Exec(ctx, "CREATE DATABASE "+name); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	u, err := url.Parse(server)
 	if err != nil {
-		return nil, fmt.Errorf("TEST_DATABASE_URL is not a URL: %w", err)
+		return nil, "", fmt.Errorf("TEST_DATABASE_URL is not a URL: %w", err)
 	}
 	u.Path = "/" + name
-	return pg.Open(ctx, u.String(), pg.Options{})
+	pool, err := pg.Open(ctx, u.String(), pg.Options{})
+	return pool, u.String(), err
 }
 
 // testDB gives the test a transaction of its own, rolled back when it ends, so tests run in
@@ -94,54 +103,82 @@ func testDB(t *testing.T) pg.DB {
 [[- if .Auth]]
 
 // testDeps are the Deps of a test: its transaction, fixed keys, the session store on the test
-// database, the limits in memory, and a deliver that keeps the reset links for the test to read.
+// database, the limits in memory, and the job queue on the same tables, whose jobs the test reads
+// from its own transaction (outbox).
 func testDeps(t *testing.T, db pg.DB, clock bites.Clock) (Deps, *outbox) {
 	t.Helper()
-	box := &outbox{}
 	return Deps{
-		DB:           db,
-		Clock:        clock,
-		SessionKey:   bytes.Repeat([]byte{1}, 32),
-		SignKey:      bytes.Repeat([]byte{2}, 32),
-		Sessions:     pgsession.New(pgsession.Options{Pool: testPool}),
-		Origins:      []string{"http://localhost:3000"},
-		ResetPage:    "http://localhost:3000/reset-password",
-		DeliverReset: box.deliver,
-	}, box
+		DB:         db,
+		Clock:      clock,
+		SessionKey: bytes.Repeat([]byte{1}, 32),
+		SignKey:    bytes.Repeat([]byte{2}, 32),
+		Sessions:   pgsession.New(pgsession.Options{Pool: testPool}),
+		Origins:    []string{"http://localhost:3000"},
+		ResetPage:  "http://localhost:3000/reset-password",
+		VerifyPage: "http://localhost:3000/verify-email",
+		Jobs: registerJobs(pgjobs.New(pgjobs.Options{Pool: testPool}),
+			func(context.Context, string, string) error { return nil }, func(context.Context, string, string) error { return nil }),
+	}, &outbox{db: db}
 }
 
-// outbox keeps the reset links the app delivered.
-type outbox struct {
-	mu    sync.Mutex
-	links map[string][]string // by email
-}
+// outbox reads the links the app queued: the send-reset and send-verification jobs of the test's
+// transaction. Nothing committed them, so no worker sees them and no other test does; what a link
+// does when a worker runs it is the test of sendReset in jobs_test.go.
+type outbox struct{ db pg.DB }
 
-func (o *outbox) deliver(_ context.Context, email, link string) error {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.links == nil {
-		o.links = map[string][]string{}
-	}
-	o.links[email] = append(o.links[email], link)
-	return nil
-}
+// mail is what both kinds of link job carry in their arguments.
+type mail struct{ Email, Link string }
 
-// count is how many links were delivered to email.
-func (o *outbox) count(email string) int {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return len(o.links[email])
-}
-
-// last is the query of the last link delivered to email: what the reset page posts to
-// /auth/password-reset/confirm.
-func (o *outbox) last(t *testing.T, email string) string {
+func (o *outbox) links(t *testing.T, kind, email string) []string {
 	t.Helper()
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	links := o.links[email]
+	rows, err := o.db.Query(context.Background(), `SELECT args FROM bites_jobs WHERE kind = $1 ORDER BY created_at, id`, kind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var links []string
+	for rows.Next() {
+		var args []byte
+		if err := rows.Scan(&args); err != nil {
+			t.Fatal(err)
+		}
+		var m mail
+		if err := json.Unmarshal(args, &m); err != nil {
+			t.Fatal(err)
+		}
+		if m.Email == email {
+			links = append(links, m.Link)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return links
+}
+
+// count is how many reset links were queued for email.
+func (o *outbox) count(t *testing.T, email string) int { return len(o.links(t, "send-reset", email)) }
+
+// verifications is how many verification links were queued for email.
+func (o *outbox) verifications(t *testing.T, email string) int {
+	return len(o.links(t, "send-verification", email))
+}
+
+// last is the query of the last reset link queued for email: what the reset page posts to
+// /auth/password-reset/confirm.
+func (o *outbox) last(t *testing.T, email string) string { return o.lastOf(t, "send-reset", email) }
+
+// lastVerification is the query of the last verification link queued for email: what the verify
+// page posts to /auth/verify-email/confirm.
+func (o *outbox) lastVerification(t *testing.T, email string) string {
+	return o.lastOf(t, "send-verification", email)
+}
+
+func (o *outbox) lastOf(t *testing.T, kind, email string) string {
+	t.Helper()
+	links := o.links(t, kind, email)
 	if len(links) == 0 {
-		t.Fatalf("no reset link was delivered to %s", email)
+		t.Fatalf("no %s link was queued for %s", kind, email)
 	}
 	_, query, _ := strings.Cut(links[len(links)-1], "?")
 	return query
@@ -191,20 +228,15 @@ func emailOf(t *testing.T) string {
 [[- end]]
 
 // TestTheAppRegisters builds the app, so a Registration mistake (a route with no policy, an Input
-// that does not fit its pattern) fails here, naming the route and the line, with no database.
+// that does not fit its pattern) fails here, naming the route and the line, with no database. It
+// builds it as the openapi command does.
 func TestTheAppRegisters(t *testing.T) {
-[[- if .Auth]]
-	// pg.Open does not connect, so this pool lets the session store be made without a database.
-	pool, err := pg.Open(context.Background(), "postgres://localhost/registration-only", pg.Options{})
+	d, release, err := registrationDeps(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Close()
-	newApp(Deps{SessionKey: bytes.Repeat([]byte{1}, 32), SignKey: bytes.Repeat([]byte{2}, 32),
-		Sessions: pgsession.New(pgsession.Options{Pool: pool}), Origins: []string{"http://localhost:3000"}})
-[[- else]]
-	newApp(Deps{})
-[[- end]]
+	defer release()
+	newApp(d)
 }
 
 // TestEveryStatementFitsTheDatabase prepares every declared statement against the migrated

@@ -1,0 +1,133 @@
+package main
+
+import (
+[[- if .Auth]]
+	"context"
+	"log/slog"
+	"sync/atomic"
+[[- end]]
+
+	"[[.Core]]"
+	"[[.Core]]/modules/pgjobs"
+)
+
+// Jobs is the application's job queue: the Client, and the kind of each job the app enqueues. A
+// handler holds Deps.Jobs and enqueues with a kind's Enqueue, in the transaction of the change the
+// job belongs to, so the job exists if and only if the change does. Every role registers the kinds
+// (a process that only enqueues needs them too); only serve and work run them (backgroundServices).
+type Jobs struct {
+	// Client is the queue, on the table bites_jobs, with the one queue "default".
+	Client *pgjobs.Client
+[[- if .Auth]]
+	// SendReset delivers a password reset link, by deliverReset.
+	SendReset *pgjobs.Kind[ResetMail]
+	// SendVerification delivers an email verification link, by deliverVerification.
+	SendVerification *pgjobs.Kind[VerificationMail]
+[[- end]]
+}
+
+// registerJobs registers every kind of the application on the queue, before any Service starts.
+// A kind is a name, the type of its arguments and the function that runs one job; it is added here
+// and its type and function go beside it (AGENTS.md, skill add-a-job). A job is run at least once,
+// so its function keys what it writes on job.ID and is safe to run twice.
+func registerJobs(c *pgjobs.Client[[if .Auth]], deliverReset, deliverVerification func(ctx context.Context, email, link string) error[[end]]) *Jobs {
+[[- if .Auth]]
+	return &Jobs{
+		Client:    c,
+		SendReset: pgjobs.Register(c, "send-reset", sendReset(deliverReset), pgjobs.KindOptions{MaxAttempts: 5}),
+		SendVerification: pgjobs.Register(c, "send-verification", sendVerification(deliverVerification), pgjobs.KindOptions{MaxAttempts: 5}),
+	}
+[[- else]]
+	// No kind is registered yet: this app enqueues nothing. A kind is added as
+	//
+	//	SendWelcome: pgjobs.Register(c, "send-welcome", sendWelcome),
+	//
+	// in the literal below, with a field of Jobs for it and a function sendWelcome(ctx,
+	// pgjobs.Job[Welcome]) error. A schedule is k.Every("name", time.Hour, args) or
+	// k.Cron("name", "0 3 * * *", loc, args) on the Kind, and runs on every serve and work.
+	return &Jobs{Client: c}
+[[- end]]
+}
+
+// backgroundServices are the Services that do the application's work apart from requests: the
+// job queue, which also drives the schedules of Kind.Every and Kind.Cron, and any bites.Cron of
+// the application's own, listed here. serve runs them beside HTTP, work alone, web not at all.
+func backgroundServices(j *Jobs) []bites.Service {
+	return []bites.Service{
+		j.Client.Service(),
+		// bites.Cron("nightly-report", "0 3 * * *", loc, nightlyReport),
+	}
+}
+[[- if .Auth]]
+
+// ResetMail is the arguments of a send-reset job: who gets the link, and the link.
+type ResetMail struct {
+	Email string
+	Link  string
+}
+
+// sendReset is the function that runs a send-reset job: it hands the link to deliver, which fails
+// the attempt when the mail was not sent, so the queue tries it again after a back-off.
+func sendReset(deliver func(ctx context.Context, email, link string) error) func(context.Context, pgjobs.Job[ResetMail]) error {
+	return func(ctx context.Context, job pgjobs.Job[ResetMail]) error {
+		return deliver(ctx, job.Args.Email, job.Args.Link)
+	}
+}
+
+// resetDeliveryIsPlaceholder is true once deliverReset below was called, which only the
+// placeholder does: the check command reports it. A deliverReset that sends mail does not set it,
+// so deleting the line that does is part of replacing it.
+var resetDeliveryIsPlaceholder atomic.Bool
+
+// deliverReset hands a password reset link to the person who asked for it. It is what the
+// send-reset job runs, so a reset request answers at once and a mail that fails is tried again.
+//
+// REPLACE THIS: bites sends no mail. This one only logs the link, which is what a development
+// machine needs and what production must not do: a log is read by more people than the owner of
+// the account. Send it with your mail provider's client, and delete the line that sets
+// resetDeliveryIsPlaceholder, so the check command stops reporting it. The link is kept in the
+// job's arguments until the queue deletes the job (a day after it completes): it works for 30
+// minutes and dies when the password changes.
+func deliverReset(logger *slog.Logger) func(ctx context.Context, email, link string) error {
+	resetDeliveryIsPlaceholder.Store(true)
+	return func(ctx context.Context, email, link string) error {
+		logger.InfoContext(ctx, "password reset link: not sent, since bites sends no mail; replace deliverReset in jobs.go", "email", email, "link", link)
+		return nil
+	}
+}
+
+// VerificationMail is the arguments of a send-verification job: whose address, and the link.
+type VerificationMail struct {
+	Email string
+	Link  string
+}
+
+// sendVerification is the function that runs a send-verification job: it hands the link to
+// deliver, which fails the attempt when the mail was not sent, so the queue tries it again.
+func sendVerification(deliver func(ctx context.Context, email, link string) error) func(context.Context, pgjobs.Job[VerificationMail]) error {
+	return func(ctx context.Context, job pgjobs.Job[VerificationMail]) error {
+		return deliver(ctx, job.Args.Email, job.Args.Link)
+	}
+}
+
+// verificationDeliveryIsPlaceholder is true once deliverVerification below was called, which only
+// the placeholder does: the check command reports it, as it does resetDeliveryIsPlaceholder.
+var verificationDeliveryIsPlaceholder atomic.Bool
+
+// deliverVerification hands an email verification link to the owner of the address. It is what the
+// send-verification job runs, so a sign-up answers at once and a mail that fails is tried again.
+//
+// REPLACE THIS: bites sends no mail. This one only logs the link, which is what a development
+// machine needs and what production must not do: a log is read by more people than the owner of
+// the address. Send it with your mail provider's client, and delete the line that sets
+// verificationDeliveryIsPlaceholder, so the check command stops reporting it. The link is kept in
+// the job's arguments until the queue deletes the job (a day after it completes): it works for 48
+// hours, and all it can do is mark the address as verified.
+func deliverVerification(logger *slog.Logger) func(ctx context.Context, email, link string) error {
+	verificationDeliveryIsPlaceholder.Store(true)
+	return func(ctx context.Context, email, link string) error {
+		logger.InfoContext(ctx, "email verification link: not sent, since bites sends no mail; replace deliverVerification in jobs.go", "email", email, "link", link)
+		return nil
+	}
+}
+[[- end]]

@@ -52,6 +52,8 @@ The error answers are two shared `components.responses`, one for the 400 with it
 
 10. **A type states its own example, a route its headers with their schema, a struct its deprecated fields.** `Example() T` on a type is checked by the codec at Registration and written as `examples`; `SendsHeader[T](name, description)` replaces the names-only `SendsHeaders`; `DeprecatedFields() []string` names fields as `Descriptions` does, so each fact has one place and one spelling and a stale one is a panic ([ADR 0020](../adr/0020-descriptions-come-from-registration-and-later-from-doc-comments.md)).
 
+11. **A typed TypeScript client is written from the document by `bites ts`, and what it cannot type is refused.** One file with no dependency, a type for each schema, an Input split as bites splits it, an answer that is a union by status when the document states several, and a `ProblemError` carrying the problem+json for every non-2xx answer. An event stream's method returns the raw `Response` and a WebSocket handshake has no method, listed in the file's header and on stderr; operations with no operationId, a keyword with no TypeScript type and a name the file declares itself are errors that name the schema or route and the way out, never an `any`; the output is sorted and has no timestamp, so it diffs. It runs nothing on a request and spends none of the four axes. [ADR 0114](../adr/0114-bites-ts-writes-a-typed-typescript-client-from-the-api-document-and-refuses-what-it-cannot-type.md)
+
 ## Decisions
 
 | ADR | What it decides |
@@ -64,6 +66,7 @@ The error answers are two shared `components.responses`, one for the 400 with it
 | [0072](../adr/0072-descriptions-are-generated-from-doc-comments-by-bites-doc.md) | `bites-doc` writes the `Descriptions` methods from the doc comments of the fields |
 | [0076](../adr/0076-a-type-that-writes-its-own-json-is-described-by-a-registration-or-refused.md) | a type that writes its own JSON is described by `WithJSONSchema` or refused, never as `{}` by accident |
 | [0087](../adr/0087-a-json-value-the-app-owns-is-raw-json-bytes-documented-as-a-type.md) | a JSON value the app owns is a `RawJSON[T]`: bytes in the handler, `T` in the document, `null` allowed; `json.RawMessage` takes `null` |
+| [0114](../adr/0114-bites-ts-writes-a-typed-typescript-client-from-the-api-document-and-refuses-what-it-cannot-type.md) | `bites ts` writes a typed TypeScript client from the document, one file with no dependency, and refuses what it cannot type |
 
 ## Open questions
 

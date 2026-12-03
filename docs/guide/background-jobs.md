@@ -223,6 +223,10 @@ The claims of a queue with such a kind take a lock, one instance at a time, and 
 
 **`Shutdown` stops the claiming while the app still serves, waits for the running jobs until two seconds before its deadline, then cancels the rest and puts them back**, with their attempt given back, so another instance takes them at once. A handler that ignores its `ctx` keeps its job until the lease runs out (30 seconds by default) and is logged by id. Register the Service after the pool's, so the pool is still open when the jobs end.
 
+## In a generated application
+
+**`bites new` writes the queue into the application**: a `pgjobs.Client` whose migrations run with the others, `registerJobs` in `jobs.go` where each kind is registered, `Deps.Jobs` to hand them to handlers, and the roles `serve`, `work` and `web` ([ADR 0113](../adr/0113-a-generated-application-is-one-binary-whose-first-argument-names-what-it-runs-and-its-built-in-commands-are-what-tools-read.md)): `serve` and `work` register the Client's Service, `web` only enqueues. With `-auth` the password reset and the email verification links are jobs. [A new application](./new-application.md#background-jobs) has the files, and the skill `add-a-job` in the application the steps.
+
 ## Looking at the queue
 
 `Counts`, `List` and `Get` read the jobs for an operator page; `Retry` runs a failed job again and `Cancel` stops one. An [`Observer`](../reference/pgjobs.md#pgjobsobserver) sees each attempt, with the trace of the request that enqueued it in its `ctx`, the way the `otel` module sees a request.

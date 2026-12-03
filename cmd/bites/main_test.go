@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -78,7 +80,78 @@ func TestANewApplicationFormatsVetsBuildsAndPassesItsOwnTests(t *testing.T) {
 			goCmd(t, dir, nil, "build", "./...")
 			out := goCmd(t, dir, []string{"TEST_DATABASE_URL=" + db}, "test", "-count=1", "./...")
 			t.Logf("go test in the generated %s:\n%s", v.name, out)
+			checkTheBinary(t, dir, len(v.args) > 0)
 		})
+	}
+}
+
+// binary runs the built application with its environment cleared of every APP_ variable and then
+// given env, and answers the exit code and what it wrote. (go run reports every failure as exit 1,
+// so the contract of the exit codes is held on the binary.)
+func binary(t *testing.T, bin string, env []string, args ...string) (int, string, string) {
+	t.Helper()
+	cmd := exec.Command(bin, args...)
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "APP_") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	cmd.Env = append(cmd.Env, env...)
+	var out, errOut bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	err := cmd.Run()
+	if err == nil {
+		return 0, out.String(), errOut.String()
+	}
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		t.Fatalf("%s %s: %v", bin, strings.Join(args, " "), err)
+	}
+	return exit.ExitCode(), out.String(), errOut.String()
+}
+
+// checkTheBinary holds the built-in commands of the generated application (ADR 0113) to their
+// contract, with no database and no settings in the environment: openapi prints the document,
+// check exits 1 with a finding per line for the development defaults, an unknown command exits 2
+// listing the commands.
+func checkTheBinary(t *testing.T, dir string, auth bool) {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "app")
+	goCmd(t, dir, nil, "build", "-o", bin, ".")
+
+	code, out, errOut := binary(t, bin, nil, "openapi")
+	var doc struct {
+		OpenAPI string
+		Paths   map[string]json.RawMessage
+	}
+	if code != 0 || json.Unmarshal([]byte(out), &doc) != nil || doc.OpenAPI == "" || doc.Paths["/notes"] == nil {
+		t.Errorf("openapi with no settings: exit %d, stderr %q, stdout %.200q", code, errOut, out)
+	}
+
+	env := []string{"APP_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:1/dev"}
+	want := []string{"database: cannot connect", "APP_TRUSTED_PROXIES (-trusted-proxies): is not set"}
+	if auth {
+		env = append(env, "APP_SESSION_KEY="+strings.Repeat("ab", 32), "APP_SIGN_KEY="+strings.Repeat("cd", 32))
+		want = append(want, "APP_ORIGINS (-origins)", "APP_RESET_PAGE (-reset-page)", "APP_VERIFY_PAGE (-verify-page)", "deliverReset (jobs.go)", "deliverVerification (jobs.go)")
+	}
+	code, out, _ = binary(t, bin, env, "check")
+	if code != 1 {
+		t.Errorf("check with the development defaults: exit %d, want 1\n%s", code, out)
+	}
+	for _, w := range want {
+		if !strings.Contains(out, w) {
+			t.Errorf("check does not report %q:\n%s", w, out)
+		}
+	}
+
+	code, out, errOut = binary(t, bin, nil, "nope")
+	if code != 2 || out != "" {
+		t.Errorf("an unknown command: exit %d, stdout %q; want 2 and nothing on stdout", code, out)
+	}
+	for _, name := range []string{"serve", "web", "work", "openapi", "schema", "check", "notes-count"} {
+		if !strings.Contains(errOut, "  "+name+" ") {
+			t.Errorf("the list of commands does not name %s:\n%s", name, errOut)
+		}
 	}
 }
 
@@ -88,7 +161,7 @@ func TestBitesNewWritesTheFilesOfEachVariantAndPrintsTheNextCommands(t *testing.
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut)
 	}
-	for _, f := range []string{"go.mod", "main.go", "AGENTS.md", "CLAUDE.md", ".agents/skills/add-a-resource/SKILL.md", ".github/workflows/ci.yml", "migrations/0001_create_notes.sql"} {
+	for _, f := range []string{"go.mod", "main.go", "cli.go", "check.go", "commands.go", "jobs.go", "cli_test.go", "AGENTS.md", "CLAUDE.md", ".agents/skills/add-a-resource/SKILL.md", ".agents/skills/add-a-job/SKILL.md", ".github/workflows/ci.yml", "migrations/0001_create_notes.sql"} {
 		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
 			t.Errorf("%s was not written: %v", f, err)
 		}
@@ -105,7 +178,7 @@ func TestBitesNewWritesTheFilesOfEachVariantAndPrintsTheNextCommands(t *testing.
 	if code, _, errOut := newApp(t, "example.com/notes", authDir, "-local", repoRoot(t), "--auth"); code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut)
 	}
-	for _, f := range []string{"auth.go", "auth_test.go", "migrations/0001_create_users.sql", "migrations/0002_create_notes.sql"} {
+	for _, f := range []string{"auth.go", "auth_test.go", "jobs_test.go", "migrations/0001_create_users.sql", "migrations/0002_create_notes.sql"} {
 		if _, err := os.Stat(filepath.Join(authDir, f)); err != nil {
 			t.Errorf("-auth: %s was not written: %v", f, err)
 		}

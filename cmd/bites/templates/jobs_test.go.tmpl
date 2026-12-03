@@ -1,0 +1,64 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"strings"
+	"testing"
+
+	"[[.Core]]/modules/pgjobs"
+)
+
+func TestTheSendResetJobHandsTheLinkToDeliverAndFailsTheAttemptWhenItFails(t *testing.T) {
+	t.Parallel()
+	var email, link string
+	handle := sendReset(func(_ context.Context, e, l string) error { email, link = e, l; return nil })
+	job := pgjobs.Job[ResetMail]{Args: ResetMail{Email: "a@example.com", Link: "https://app.example.com/reset?x=1"}}
+	if err := handle(context.Background(), job); err != nil || email != "a@example.com" || link != job.Args.Link {
+		t.Fatalf("delivered %q %q, error %v", email, link, err)
+	}
+	boom := errors.New("the provider is down")
+	if err := sendReset(func(context.Context, string, string) error { return boom })(context.Background(), job); !errors.Is(err, boom) {
+		t.Fatalf("the error of a failed mail is %v, which would not retry the job", err)
+	}
+}
+
+func TestThePlaceholderDeliverResetOnlyLogsTheLinkAndMarksItselfForTheCheckCommand(t *testing.T) {
+	t.Parallel()
+	var log bytes.Buffer
+	deliver := deliverReset(slog.New(slog.NewJSONHandler(&log, nil)))
+	if !resetDeliveryIsPlaceholder.Load() {
+		t.Error("the placeholder did not mark itself, so the check command would call it ready")
+	}
+	if err := deliver(context.Background(), "a@example.com", "https://app.example.com/reset?x=1"); err != nil || !strings.Contains(log.String(), "https://app.example.com/reset?x=1") {
+		t.Fatalf("error %v, log %s", err, log.String())
+	}
+}
+
+func TestTheSendVerificationJobHandsTheLinkToDeliverAndFailsTheAttemptWhenItFails(t *testing.T) {
+	t.Parallel()
+	var email, link string
+	handle := sendVerification(func(_ context.Context, e, l string) error { email, link = e, l; return nil })
+	job := pgjobs.Job[VerificationMail]{Args: VerificationMail{Email: "a@example.com", Link: "https://app.example.com/verify-email?x=1"}}
+	if err := handle(context.Background(), job); err != nil || email != "a@example.com" || link != job.Args.Link {
+		t.Fatalf("delivered %q %q, error %v", email, link, err)
+	}
+	boom := errors.New("the provider is down")
+	if err := sendVerification(func(context.Context, string, string) error { return boom })(context.Background(), job); !errors.Is(err, boom) {
+		t.Fatalf("the error of a failed mail is %v, which would not retry the job", err)
+	}
+}
+
+func TestThePlaceholderDeliverVerificationOnlyLogsTheLinkAndMarksItselfForTheCheckCommand(t *testing.T) {
+	t.Parallel()
+	var log bytes.Buffer
+	deliver := deliverVerification(slog.New(slog.NewJSONHandler(&log, nil)))
+	if !verificationDeliveryIsPlaceholder.Load() {
+		t.Error("the placeholder did not mark itself, so the check command would call it ready")
+	}
+	if err := deliver(context.Background(), "a@example.com", "https://app.example.com/verify-email?x=1"); err != nil || !strings.Contains(log.String(), "https://app.example.com/verify-email?x=1") {
+		t.Fatalf("error %v, log %s", err, log.String())
+	}
+}

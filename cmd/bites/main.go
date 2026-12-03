@@ -2,10 +2,12 @@
 //
 //	go install github.com/nevindra/bites/cmd/bites@latest
 //	bites new [-auth] [-local path] <module-path> [dir]
+//	bites mcp [-dir path]
 //
 // It writes the skeleton every application starts from (settings, the database, migrations, one
-// example resource with its tests, a Dockerfile, a CI workflow, and the AGENTS.md and skills an
-// agent reads first) into dir, the last element of the module path when dir is not given. With
+// example resource with its tests, a job queue, a binary whose first argument names what it runs
+// and its built-in commands, a Dockerfile, a CI workflow, and the AGENTS.md and skills an agent
+// reads first) into dir, the last element of the module path when dir is not given. With
 // -auth it also writes sign-up, sign-in, sign-out here and everywhere, and a password reset, as
 // code the application owns (ADR 0104). Flags:
 //
@@ -15,6 +17,10 @@
 // The generated go.mod requires the core at the version this binary was built from. A binary
 // built from a checkout has no such version, so it needs -local, which is also how its own tests
 // run. It writes files only: the next commands, starting with go mod tidy, are printed.
+//
+//	bites ts [-o path] [document.json]
+//
+// writes a typed TypeScript client from the application's OpenAPI document (ADR 0114).
 package main
 
 import (
@@ -46,18 +52,27 @@ func main() {
 }
 
 const usage = `usage: bites new [-auth] [-local path] <module-path> [dir]
+       bites ts [-o path] [document.json]
+       bites mcp [-dir path]
 
   -auth        also write sign-up, sign-in, sign-out and a password reset
   -local path  require bites from the checkout at path (replace lines)
 
 The application is written into dir, the last element of the module path when dir is not given.
+bites mcp serves an application's routes, schema, readiness and docs to an agent (ADR 0115).
 `
 
 // run is the command, apart from the process, so a test calls it.
 func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "ts" {
+		return runTS(args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "mcp" {
+		return runMCP(args[1:], os.Stdin, stdout, stderr)
+	}
 	if len(args) == 0 || args[0] != "new" {
 		if len(args) > 0 && args[0] != "-h" && args[0] != "-help" && args[0] != "--help" && args[0] != "help" {
-			fmt.Fprintf(stderr, "bites: unknown command %q; the one command is new\n", args[0])
+			fmt.Fprintf(stderr, "bites: unknown command %q; the commands are new, ts and mcp\n", args[0])
 		}
 		fmt.Fprint(stderr, usage)
 		return 2
@@ -93,7 +108,8 @@ type options struct {
 
 // modules are the modules of the repository a generated application imports.
 func (o options) Modules() []string {
-	m := []string{"config", "pg", "pgmigrate"}
+	// pgnotify is pgjobs's own requirement; a -local checkout needs its replace line too.
+	m := []string{"config", "pg", "pgjobs", "pgmigrate", "pgnotify"}
 	if o.Auth {
 		m = append(m, "password", "pgratelimit", "pgsession")
 	}
@@ -218,7 +234,14 @@ func files(o options) []file {
 		{from: "go.mod.tmpl", to: "go.mod"},
 		{from: "main.go.tmpl", to: "main.go"},
 		{from: "app.go.tmpl", to: "app.go"},
+		{from: "cli.go.tmpl", to: "cli.go"},
+		{from: "check.go.tmpl", to: "check.go"},
+		{from: "commands.go.tmpl", to: "commands.go"},
+		{from: "jobs.go.tmpl", to: "jobs.go"},
 		{from: "main_test.go.tmpl", to: "main_test.go"},
+		{from: "cli_test.go.tmpl", to: "cli_test.go"},
+		{from: "commands_test.go.tmpl", to: "commands_test.go"},
+		{from: "jobs_test.go.tmpl", to: "jobs_test.go", auth: true},
 		{from: "notes.go.tmpl", to: "notes.go"},
 		{from: "notes_test.go.tmpl", to: "notes_test.go"},
 		{from: "auth.go.tmpl", to: "auth.go", auth: true},
@@ -226,6 +249,7 @@ func files(o options) []file {
 		{from: "users.sql.tmpl", to: "migrations/0001_create_users.sql", auth: true},
 		{from: "AGENTS.md.tmpl", to: "AGENTS.md"},
 		{from: "CLAUDE.md.tmpl", to: "CLAUDE.md"},
+		{from: "mcp.json.tmpl", to: ".mcp.json"},
 		{from: "README.md.tmpl", to: "README.md"},
 		{from: "Dockerfile.tmpl", to: "Dockerfile"},
 		{from: "dockerignore.tmpl", to: ".dockerignore"},
@@ -234,6 +258,7 @@ func files(o options) []file {
 		{from: "ci.yml.tmpl", to: ".github/workflows/ci.yml"},
 		{from: "skills/add-a-resource.md.tmpl", to: ".agents/skills/add-a-resource/SKILL.md"},
 		{from: "skills/add-a-migration.md.tmpl", to: ".agents/skills/add-a-migration/SKILL.md"},
+		{from: "skills/add-a-job.md.tmpl", to: ".agents/skills/add-a-job/SKILL.md"},
 		{from: "skills/write-a-test.md.tmpl", to: ".agents/skills/write-a-test/SKILL.md"},
 	}
 	notes := file{from: "notes.sql.tmpl", to: "migrations/0001_create_notes.sql"}

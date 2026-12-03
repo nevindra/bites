@@ -249,6 +249,10 @@ func (*Rows) NotifyStarting(context.Context, time.Time) error     { return nil }
 - **`ctx` is the service's life, and `bites.Now(ctx)` and `bites.Logger(ctx)` read the app's clock and logger.** `Stop` cancels it and waits for a call in progress, so pass `ctx` to the database call; one that ignores it is abandoned and logged when `Shutdown`'s context ends.
 - **There is no jitter option.** For a schedule at a time of day, use [`bites.Cron`](#a-schedule-at-a-time-of-day-and-one-instance-of-several).
 
+### Roles of a generated application
+
+**An application written by `bites new` runs as `serve` (HTTP and the background work, the default), `web` (HTTP only) or `work` (the job queue and the schedules, with `/livez` and `/readyz` and no route), chosen by the first argument** ([ADR 0113](../adr/0113-a-generated-application-is-one-binary-whose-first-argument-names-what-it-runs-and-its-built-in-commands-are-what-tools-read.md)). Put the role in the container's command, not in the image, so one image is both: `command: ["/app", "web"]` and `command: ["/app", "work"]` in Kubernetes, `args` after the entrypoint. Both probe `/readyz` on `APP_LISTEN`, take the same settings and apply the migrations at start under a lock, so starting them together applies each version once. Scale `web` with traffic and `work` with the queue; a `work` at zero stops the jobs and nothing else. Run `app check` with the production settings before a deploy: it reports, one line each, what the development defaults leave undone, and exits 1 if any.
+
 ### A schedule at a time of day, and one instance of several
 
 **[`bites.Cron`](../reference/app.md#cron) calls a function at the times of a cron expression, read in a time zone you name, and a [`JobLock`](../reference/app.md#joblock) makes one instance of several run each time** ([ADR 0092](../adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-a-job-lock-lets-one-instance-run-each-occurrence.md)). Use it for a report at 02:30, a digest on weekdays at nine, a purge every night; use `Every` for an interval.

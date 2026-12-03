@@ -1,0 +1,253 @@
+package main
+
+// The check command: is this configuration ready to be deployed? It is the application's own
+// check --deploy (ADR 0113): it reads the settings the way a role does, reports every finding on
+// its own line saying what to change, and exits 1 when there is any.
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"[[.Core]]/migrate"
+	"[[.Core]]/modules/pg"
+)
+
+// finding is one thing to change before a deploy, said as a line: the setting it is about, as
+// config names it (the variable and the flag), or the part of the setup, then what to change.
+type finding string
+
+// settingKey is how config names a setting in a problem: database_url, or db.pool_max.
+var settingKey = regexp.MustCompile(`^[a-z][a-z0-9_.]*$`)
+
+// setting names a setting as an operator sets it: APP_DATABASE_URL (-database-url).
+func setting(key string) string {
+	return "APP_" + strings.ToUpper(strings.ReplaceAll(key, ".", "_")) + " (-" + strings.NewReplacer(".", "-", "_", "-").Replace(key) + ")"
+}
+
+func about(subject, format string, args ...any) finding {
+	return finding(subject + ": " + fmt.Sprintf(format, args...))
+}
+
+// deployCheck is one run of check: the settings, the stack made from them, and what the first
+// checks learned for the later ones.
+type deployCheck struct {
+	s         Settings
+	st        *stack
+	reachable bool
+	pending   bool
+}
+
+// checks is the list of checks, in the order they run: add one by writing its method and adding a
+// line. Each returns its findings, none for a check that passes.
+func (k *deployCheck) checks() []func(context.Context) []finding {
+	return []func(context.Context) []finding{
+		k.databaseIsReachable,
+		k.migrationsAreApplied,
+		k.statementsFitTheDatabase,
+		k.databaseAsksForTLS,
+		k.trustedProxiesAreStated,
+[[- if .Auth]]
+		k.keysDiffer,
+		k.originsAreHTTPS,
+		k.resetPageIsHTTPS,
+		k.verifyPageIsHTTPS,
+		k.resetDeliveryIsReplaced,
+		k.verificationDeliveryIsReplaced,
+[[- end]]
+	}
+}
+
+// check prints the findings, one per line, then "ready" or exits 1: for a deploy, localhost and
+// plain http are findings too.
+func (c *cli) check(ctx context.Context, args []string) error {
+	s, err := c.settings(args)
+	if err != nil {
+		// The settings do not load: each problem is a finding, named as an operator sets it, and
+		// nothing else can be checked.
+		for _, line := range strings.Split(err.Error(), "\n") {
+			line = strings.TrimSpace(line)
+			if key, msg, ok := strings.Cut(line, ": "); ok && settingKey.MatchString(key) {
+				line = setting(key) + ": " + msg
+			} else if line == "" || strings.HasPrefix(line, "config: ") {
+				continue // the heading, "config: 3 settings are wrong"
+			}
+			fmt.Fprintln(c.stdout, line)
+		}
+		return errPrinted
+	}
+	st, err := build(ctx, c, s)
+	if err != nil {
+		fmt.Fprintln(c.stdout, "settings: "+err.Error())
+		return errPrinted
+	}
+	defer st.Pool.Close()
+	k := &deployCheck{s: s, st: st}
+	n := 0
+	for _, check := range k.checks() {
+		for _, f := range check(ctx) {
+			fmt.Fprintln(c.stdout, f)
+			n++
+		}
+	}
+	if n > 0 {
+		return errPrinted
+	}
+	fmt.Fprintln(c.stdout, "ready: every check passed")
+	return nil
+}
+
+func (k *deployCheck) databaseIsReachable(ctx context.Context) []finding {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := k.st.Pool.Ping(ctx); err != nil {
+		return []finding{about("database", "cannot connect with %s: %v; fix the URL or the network, the checks of the migrations and the statements wait for it", setting("database_url"), err)}
+	}
+	k.reachable = true
+	return nil
+}
+
+func (k *deployCheck) migrationsAreApplied(ctx context.Context) []finding {
+	if !k.reachable {
+		return nil
+	}
+	var exists bool
+	if err := k.st.Pool.QueryRow(ctx, `SELECT to_regclass($1::text) IS NOT NULL`, migrate.Table).Scan(&exists); err != nil {
+		k.pending = true
+		return []finding{about("migrations", "cannot read %s: %v", migrate.Table, err)}
+	}
+	applied := map[string]map[int]string{} // set, version, checksum
+	if exists {
+		rows, err := k.st.Pool.Query(ctx, `SELECT set_name, version, checksum FROM `+migrate.Table)
+		if err != nil {
+			k.pending = true
+			return []finding{about("migrations", "cannot read %s: %v", migrate.Table, err)}
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var set, sum string
+			var v int
+			if err := rows.Scan(&set, &v, &sum); err != nil {
+				k.pending = true
+				return []finding{about("migrations", "cannot read %s: %v", migrate.Table, err)}
+			}
+			if applied[set] == nil {
+				applied[set] = map[int]string{}
+			}
+			applied[set][v] = sum
+		}
+		if err := rows.Err(); err != nil {
+			k.pending = true
+			return []finding{about("migrations", "cannot read %s: %v", migrate.Table, err)}
+		}
+	}
+	var out []finding
+	for _, set := range k.st.sets {
+		missing := 0
+		for _, m := range set.Migrations {
+			sum, ok := applied[set.Name][m.Version]
+			switch {
+			case !ok:
+				missing++
+			case sum != m.Checksum():
+				out = append(out, about("migrations", "version %d of the set %q was changed after it was applied: bring its SQL back and add the change as version %d", m.Version, set.Name, set.Version()+1))
+			}
+		}
+		if missing > 0 {
+			out = append(out, about("migrations", "%d of %d versions of the set %q are not applied; they are applied when serve, web or work starts, so start one against this database before the traffic moves", missing, set.Version(), set.Name))
+		}
+	}
+	k.pending = len(out) > 0
+	return out
+}
+
+func (k *deployCheck) statementsFitTheDatabase(ctx context.Context) []finding {
+	if !k.reachable || k.pending {
+		return nil
+	}
+	if err := pg.Check(ctx, k.st.Pool); err != nil {
+		return []finding{about("statements", "%s", strings.Join(strings.Fields(strings.ReplaceAll(err.Error(), "\n\t", "; ")), " "))}
+	}
+	return nil
+}
+
+func (k *deployCheck) databaseAsksForTLS(context.Context) []finding {
+	u, err := url.Parse(k.s.DatabaseURL.Reveal())
+	if err != nil {
+		return nil // the connection says what is wrong with a URL that is not one
+	}
+	host := u.Hostname()
+	if q := u.Query().Get("host"); host == "" && q != "" {
+		host = q
+	}
+	if host == "" || strings.HasPrefix(host, "/") || host == "localhost" || net.ParseIP(host) != nil && net.ParseIP(host).IsLoopback() {
+		return nil // a socket or this machine: nothing travels
+	}
+	mode := u.Query().Get("sslmode")
+	if slices.Contains([]string{"require", "verify-ca", "verify-full"}, mode) {
+		return nil
+	}
+	if mode == "" {
+		mode = "unset, which is prefer"
+	}
+	return []finding{about(setting("database_url"), "sslmode is %s for the host %s, so the connection may carry the data in the clear; add ?sslmode=verify-full (or require) to the URL", mode, host)}
+}
+
+func (k *deployCheck) trustedProxiesAreStated(context.Context) []finding {
+	if _, ok := k.s.TrustedProxies.Get(); ok {
+		return nil
+	}
+	return []finding{about(setting("trusted_proxies"), "is not set, so every client has the address of the load balancer and the limits by address limit them all together; set it to the networks of the load balancers (10.0.0.0/8), or to an empty list if clients connect directly")}
+}
+[[- if .Auth]]
+
+func (k *deployCheck) keysDiffer(context.Context) []finding {
+	if k.s.SessionKey.Reveal() == k.s.SignKey.Reveal() {
+		return []finding{about(setting("sign_key"), "is the same as %s: a key that seals the session cookies must not also sign the links; make another with openssl rand -hex 32", setting("session_key"))}
+	}
+	return nil
+}
+
+func (k *deployCheck) originsAreHTTPS(context.Context) []finding {
+	var out []finding
+	for _, o := range k.s.Origins {
+		if !strings.HasPrefix(o, "https://") {
+			out = append(out, about(setting("origins"), "%q is not an https origin: a production page is served over https, and a session cookie is only sent over it; write https://app.example.com", o))
+		}
+	}
+	return out
+}
+
+func (k *deployCheck) resetPageIsHTTPS(context.Context) []finding {
+	if !strings.HasPrefix(k.s.ResetPage, "https://") {
+		return []finding{about(setting("reset_page"), "%q is not an https URL: the reset link is opened by a person and carries a token; write https://app.example.com/reset-password", k.s.ResetPage)}
+	}
+	return nil
+}
+
+func (k *deployCheck) resetDeliveryIsReplaced(context.Context) []finding {
+	if resetDeliveryIsPlaceholder.Load() {
+		return []finding{about("deliverReset (jobs.go)", "still only logs the password reset link, so no one receives it and the log holds a way into the account; replace it with your mail provider's client (REPLACE THIS in jobs.go)")}
+	}
+	return nil
+}
+
+func (k *deployCheck) verifyPageIsHTTPS(context.Context) []finding {
+	if !strings.HasPrefix(k.s.VerifyPage, "https://") {
+		return []finding{about(setting("verify_page"), "%q is not an https URL: the verification link is opened by a person and carries a signature; write https://app.example.com/verify-email", k.s.VerifyPage)}
+	}
+	return nil
+}
+
+func (k *deployCheck) verificationDeliveryIsReplaced(context.Context) []finding {
+	if verificationDeliveryIsPlaceholder.Load() {
+		return []finding{about("deliverVerification (jobs.go)", "still only logs the email verification link, so no one receives it and the log holds a way to verify an address that is not theirs; replace it with your mail provider's client (REPLACE THIS in jobs.go)")}
+	}
+	return nil
+}
+[[- end]]
