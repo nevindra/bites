@@ -43,7 +43,7 @@ func Timeout(d time.Duration) Middleware {
 		refuseMiddleware("Timeout", "the duration is %v, which is not a deadline: give a positive duration such as 2*time.Second", d)
 	}
 	var pool sync.Pool
-	return MiddlewareFunc(func(ctx context.Context, req Request, next Next) (Response, error) {
+	return timeoutMiddleware{MiddlewareFunc(func(ctx context.Context, req Request, next Next) (Response, error) {
 		a := req.run.a
 		dl, _ := pool.Get().(*deadline)
 		if dl == nil || dl.clk != a.clk {
@@ -74,7 +74,19 @@ func Timeout(d time.Duration) Middleware {
 				"method", req.Method(), "path", req.Path(), "timeout", d, "ran", ran, "request_id", req.RequestID())
 		}
 		return Problem(503, "the request did not finish in time"), nil
-	})
+	})}
+}
+
+// timeoutMiddleware is Timeout's Middleware. It declares the 503 it answers when the deadline
+// passes, so every route behind it states that answer in the API document (ADR 0069).
+type timeoutMiddleware struct{ f MiddlewareFunc }
+
+func (m timeoutMiddleware) Serve(ctx context.Context, req Request, next Next) (Response, error) {
+	return m.f(ctx, req, next)
+}
+
+func (timeoutMiddleware) Describe() MiddlewareInfo {
+	return MiddlewareInfo{Name: "Timeout", Answers: []int{503}}
 }
 
 const (

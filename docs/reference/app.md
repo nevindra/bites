@@ -827,7 +827,7 @@ func registerReport(app *bites.App) error {
 }
 ```
 
-Guide: [deploying](../guide/deploying.md#a-schedule-at-a-time-of-day). Decision: [ADR 0092](../adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-a-job-lock-lets-one-instance-run-each-occurrence.md).
+Guide: [deploying](../guide/deploying.md#a-schedule-at-a-time-of-day). Decision: [ADR 0092](../adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-one-that-must-run-once-across-instances-is-a-pgjobs-kind-cron.md).
 
 ### `ScheduledAt`
 
@@ -837,7 +837,7 @@ func ScheduledAt(ctx context.Context) time.Time
 
 ScheduledAt is the time a [`Cron`](#cron) run was due, the occurrence the run belongs to, or the zero time when `ctx` is not the `ctx` of a Cron job. It is the schedule's time and not the clock's: a run that starts a few milliseconds late, or a minute late at most, has the `ScheduledAt` its due time says. It is in UTC; call `In` for the job's zone. It is the value to key an idempotent write on, which is how a job is made safe to run twice.
 
-Guide: [deploying](../guide/deploying.md#a-schedule-at-a-time-of-day). Decision: [ADR 0092](../adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-a-job-lock-lets-one-instance-run-each-occurrence.md).
+Guide: [deploying](../guide/deploying.md#a-schedule-at-a-time-of-day). Decision: [ADR 0092](../adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-one-that-must-run-once-across-instances-is-a-pgjobs-kind-cron.md).
 
 ### `App.Shutdown`
 

@@ -725,6 +725,20 @@ func TestAMiddlewareOfTheApplicationsPutsTheStatusesItDeclaresInTheDocumentOfIts
 	}
 }
 
+func TestARouteBehindTimeoutStatesThe503ItAnswersWhenTheDeadlinePasses(t *testing.T) {
+	doc := docOf(t, func(app *bites.App) {
+		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Get("/slow", docEcho[struct{}, bites.NoContent], bites.Use(bites.Timeout(time.Second)))
+		app.Get("/fast", docEcho[struct{}, bites.NoContent])
+	})
+	if dig(doc, "paths", "/slow", "get", "responses", "503") == nil {
+		t.Error("/slow is behind Timeout and states no 503")
+	}
+	if dig(doc, "paths", "/fast", "get", "responses", "503") != nil {
+		t.Error("/fast has a 503 nothing on it answers")
+	}
+}
+
 func TestARateLimiterWrappedInAFunctionWithWrapKeepsIts429AndAMiddlewareFuncOfItDoesNot(t *testing.T) {
 	limit := bites.NewRateLimiter(bites.RateLimitOptions{Limit: 1, Period: time.Second}).Middleware()
 	logged := func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {

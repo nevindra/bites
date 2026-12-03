@@ -675,7 +675,7 @@ RequestIDOptions configures `RequestID`.
 func Timeout(d time.Duration) Middleware
 ```
 
-Timeout is the per-route timeout middleware. It is meant for a route or a group (`bites.Use(bites.Timeout(2*time.Second))`); as app middleware it covers every request, 404 included.
+Timeout is the per-route timeout middleware. It is meant for a route or a group (`bites.Use(bites.Timeout(2*time.Second))`); as app middleware it covers every request, 404 included. Its `MiddlewareInfo` declares the 503, so every route behind it states that answer in the API document.
 
 When the rest of the chain has not returned after `d`, measured on the app's clock (so a test moves `bitetest.Clock` instead of waiting), the request's context is cancelled with `context.DeadlineExceeded` as its cause, and the middleware keeps waiting. The handler is never abandoned: Go cannot stop a goroutine, and answering while it still runs would put a second goroutine on the request ([ADR 0009](../adr/0009-the-response-comes-only-from-the-return-value.md), [ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)). When the handler returns, the answer is a 503 problem+json whatever it returned (a value, an error or a Stream), and its own answer is dropped; a handler that ignores its context is therefore late, visibly. One that ran more than twice the deadline is logged at Warn with how long it ran. A handler that returns before the deadline is not affected and the timer is stopped.
 

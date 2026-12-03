@@ -311,7 +311,7 @@ Every enqueues a job of the kind with `args` once in every period of `interval`,
 func (k *Kind[T]) Cron(name, spec string, loc *time.Location, args T)
 ```
 
-Cron enqueues a job of the kind with `args` at each time of `spec` in `loc`, across every instance, with no leader: each instance runs a `bites.Cron` named `pgjobs-<name>` (its fields, zone and daylight-saving rules, [ADR 0092](../adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-a-job-lock-lets-one-instance-run-each-occurrence.md)) on the app's clock, started and stopped with the Client's Service, and the instance that first records an occurrence in the periodic table enqueues it. The job's `ScheduledAt` is the occurrence and its `UniqueKey` is `name@<Unix seconds>`. It panics with `bites.Cron`'s message for a spec or zone it refuses, and as `Every` does for the rest, naming the line of the `Kind.Cron` call.
+Cron enqueues a job of the kind with `args` at each time of `spec` in `loc`, across every instance, with no leader: each instance runs a `bites.Cron` named `pgjobs-<name>` (its fields, zone and daylight-saving rules, [ADR 0092](../adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-one-that-must-run-once-across-instances-is-a-pgjobs-kind-cron.md)) on the app's clock, started and stopped with the Client's Service, and the instance that first records an occurrence in the periodic table enqueues it. The job's `ScheduledAt` is the occurrence and its `UniqueKey` is `name@<Unix seconds>`. It panics with `bites.Cron`'s message for a spec or zone it refuses, and as `Every` does for the rest, naming the line of the `Kind.Cron` call.
 
 ### `pgjobs.Job`
 

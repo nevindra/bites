@@ -397,7 +397,7 @@ A Service that runs one function on its own goroutine for the life of the app, m
 _Avoid_: daemon, background job
 
 **Cron job**:
-A Service made with `bites.Cron` that calls a function at the times of a cron spec read in a time zone the application names, on the app's clock; `bites.Every` is the one for an interval. A time of day is run once through the nights the zone's offset changes, and a run that is still going or a time that passed in a pause is skipped and logged; it runs on every instance that registers it, and a schedule that must run once across instances is a `pgjobs` Kind.Cron ([ADR 0092](docs/adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-a-job-lock-lets-one-instance-run-each-occurrence.md)).
+A Service made with `bites.Cron` that calls a function at the times of a cron spec read in a time zone the application names, on the app's clock; `bites.Every` is the one for an interval. A time of day is run once through the nights the zone's offset changes, and a run that is still going or a time that passed in a pause is skipped and logged; it runs on every instance that registers it, and a schedule that must run once across instances is a `pgjobs` Kind.Cron ([ADR 0092](docs/adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-one-that-must-run-once-across-instances-is-a-pgjobs-kind-cron.md)).
 _Avoid_: scheduler, timer, task
 
 **Occurrence**:

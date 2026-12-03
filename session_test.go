@@ -703,7 +703,9 @@ func TestASlideThatRacesARevokeCreatesNothingAndLeavesTheSessionEnded(t *testing
 		c, err := in.S.Renew(ctx, Login{UserID: in.Path.User})
 		return bites.NoContent{Cookies: []bites.Cookie{c}}, err
 	})
-	app.Get("/me", func(_ context.Context, in struct{ S bites.Session[Login] }) (string, error) { return in.S.Value.UserID, nil })
+	app.Get("/me", func(_ context.Context, in struct{ S bites.Session[Login] }) (string, error) {
+		return in.S.Value.UserID, nil
+	})
 	srv := bitetest.Start(t, app)
 	c := sessionCookie(t, srv.Do(bitetest.Request{Method: "POST", Target: "/login/ana"}))
 	clk.Advance(90 * time.Minute) // past RefreshAfter: the next request slides the session

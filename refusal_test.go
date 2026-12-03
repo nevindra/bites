@@ -33,7 +33,8 @@ func refuseAll(r bites.RouteInfo) (bites.Middleware, error) {
 // serveNothing is a serve function for the rows of Run that are refused before it is called.
 func serveNothing() error { return nil }
 
-func hereFirst() { _, _, firstLine, _ = runtime.Caller(1) }
+// hereFirst is here for the earlier of two places a row's message names.
+func hereFirst() { firstLine = callLine() }
 
 // refusalBroker is a Broker that carries nothing, for the rows that are refused before it is used.
 type refusalBroker struct{ reject string }
@@ -204,7 +205,26 @@ func (m declared) Serve(ctx context.Context, _ bites.Request, next bites.Next) (
 
 func (m declared) Describe() bites.MiddlewareInfo { return m.d }
 
-func here() { _, _, hereLine, _ = runtime.Caller(1) }
+// here records the line of the statement it marks: its own line when it shares one with the
+// statement (here(); a.Get(...)), and the next line when gofmt has put it on a line of its own,
+// so the rows stay right whichever way the file is formatted.
+func here() { hereLine = callLine() }
+
+// callLine is the line of the statement marked by the here or hereFirst that called it.
+func callLine() int {
+	_, file, line, _ := runtime.Caller(2)
+	src, err := os.ReadFile(file)
+	if err != nil {
+		return line
+	}
+	lines := strings.Split(string(src), "\n")
+	if line-1 < len(lines) {
+		if t := strings.TrimSpace(lines[line-1]); t == "here()" || t == "hereFirst()" {
+			return line + 1
+		}
+	}
+	return line
+}
 
 // at is here() for a row gofmt keeps on several lines: it records the line it is called from,
 // which is the line of the constructor call that takes it as an argument.
@@ -1156,27 +1176,20 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			func() { hereFirst(); g.Use(passthru) }()
 		}, `group "/g": Use is called after the group "/g/c" (at refusal_test.go:%d) was registered in this group, so it would not reach it: move Use above it` + "\n\tregistered at refusal_test.go:%d", true},
 		{"a UseEach function that refuses an app route", func(a *bites.App) {
-			here()
-			a.UseEach(refuseAll)
-			hereFirst()
-			a.Get("/x", ok[Empty])
+			a.UseEach(at(refuseAll))
+			a.Get("/x", atFirst(ok[Empty]))
 		}, "GET /x: the function given to UseEach (at refusal_test.go:%d) refused the route: no permission for getX\n\tregistered at refusal_test.go:%d", true},
 		{"a UseEach function that refuses a route of a group", func(a *bites.App) {
 			g := a.Group("/g")
-			here()
-			g.UseEach(refuseAll)
-			hereFirst()
-			g.Post("/y", ok[Empty])
+			g.UseEach(at(refuseAll))
+			g.Post("/y", atFirst(ok[Empty]))
 		}, "POST /g/y: the function given to UseEach (at refusal_test.go:%d) refused the route: no permission for postGY\n\tregistered at refusal_test.go:%d", true},
 		{"a UseEach function given as an option that refuses a route", func(a *bites.App) {
-			here()
-			a.Get("/z", ok[Empty], bites.OperationID("z.get"), bites.UseEach(refuseAll))
+			a.Get("/z", ok[Empty], bites.OperationID("z.get"), bites.UseEach(at(refuseAll)))
 		}, "GET /z: the function given to UseEach (at refusal_test.go:%[1]d) refused the route: no permission for z.get\n\tregistered at refusal_test.go:%[1]d", true},
 		{"a UseEach function that refuses a WebSocket route", func(a *bites.App) {
-			here()
-			a.UseEach(refuseAll)
-			hereFirst()
-			a.WebSocket("/ws", wsOK)
+			a.UseEach(at(refuseAll))
+			a.WebSocket("/ws", atFirst(wsOK))
 		}, "WebSocket /ws: the function given to UseEach (at refusal_test.go:%d) refused the route: no permission for getWs\n\tregistered at refusal_test.go:%d", true},
 		{"a nil UseEach function on the app", func(a *bites.App) { here(); a.UseEach(nil) },
 			"app: UseEach: the function is nil", false},

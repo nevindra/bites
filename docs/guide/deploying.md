@@ -255,7 +255,7 @@ func (*Rows) NotifyStarting(context.Context, time.Time) error     { return nil }
 
 ### A schedule at a time of day
 
-**[`bites.Cron`](../reference/app.md#cron) calls a function at the times of a cron expression, read in a time zone you name, on every instance that registers it** ([ADR 0092](../adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-a-job-lock-lets-one-instance-run-each-occurrence.md)). Use it for a report at 02:30, a digest on weekdays at nine, a purge every night; use `Every` for an interval.
+**[`bites.Cron`](../reference/app.md#cron) calls a function at the times of a cron expression, read in a time zone you name, on every instance that registers it** ([ADR 0092](../adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-one-that-must-run-once-across-instances-is-a-pgjobs-kind-cron.md)). Use it for a report at 02:30, a digest on weekdays at nine, a purge every night; use `Every` for an interval.
 
 <!-- compiles: decls -->
 ```go
