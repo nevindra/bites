@@ -8,6 +8,9 @@ The TLA+ specs of bites and the tooling that holds them to the code ([ADR 0096](
 | [`pgjobs-pause`](pgjobs-pause/README.md) | once `Pause` returns no claim of the queue commits a job | claim statements of every instance, a Pause |
 | [`pgjobs-limit`](pgjobs-limit/README.md) | no more jobs of one concurrency key run than the kind's limit | claim transactions of every instance |
 | [`pgmigrate-run`](pgmigrate-run/README.md) | instances that start together apply each version once and none fails on another's work | the `pgmigrate.Run` of every instance |
+| [`idempotency`](idempotency/README.md) | a write sent again with the same key is answered with the first answer and the handler's work is done once | the requests that carry one key, the store's entry, time and eviction |
+| [`concurrency-limiter`](concurrency-limiter/README.md) | at most Limit requests run behind a `ConcurrencyLimiter`, no slot is lost to a hand-off, a timer or a context that ends, and every request that arrived runs or ends | requests, the waiters' timers, a context that ends, a release, Shutdown |
+| [`cron-joblock`](cron-joblock/README.md) | one instance runs each occurrence of a Cron job, never twice, never overlapped, never late or early, never after Stop | the instances sharing a `JobLock`, their clocks, the timers, Stop |
 
 ## Running them
 
@@ -16,6 +19,7 @@ npm ci                                                   # once: everystate, pin
 go test ./...                                            # folders, configurations, plants, drift
 BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres go test ./...   # and the conformance against Postgres
 BITES_PG_URL=... go run ./cmd/mutate pgjobs-lease pgjobs-pause pgjobs-limit pgmigrate-run   # every planted bug fails its test
+go run ./cmd/mutate idempotency concurrency-limiter cron-joblock   # the specs of the core, no Postgres needed
 go test -run Configuration . -specs.all                  # the configurations of tier full too
 ```
 

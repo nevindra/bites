@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -452,4 +453,38 @@ func TestIdempotencyOnARouteThatReturnsAStreamOrReadsAnUploadIsRefusedAtRegistra
 
 func TestTheMemoryIdempotencyStoreKeepsTheContractOfEveryIdempotencyStore(t *testing.T) {
 	bitetest.TestIdempotencyStore(t, func(*testing.T) bites.IdempotencyStore { return bites.MemoryIdempotencyStore() })
+}
+
+func TestRequestsSentTogetherWithTheSameKeyRunTheHandlerOnce(t *testing.T) {
+	const rounds, callers = 10, 8
+	for round := range rounds {
+		func() {
+			p := &payments{hold: make(chan struct{}), enter: make(chan struct{}, callers)}
+			release := sync.OnceFunc(func() { close(p.hold) })
+			defer release() // a handler the test failed on does not stay held
+			srv, _, _ := startPayments(t, bites.IdempotencyOptions{}, p)
+			answers := make(chan bitetest.Response, callers)
+			for range callers {
+				go func() { answers <- srv.Do(pay("together", `{"amount":50}`)) }()
+			}
+			<-p.enter // the one request that was claimed is in the handler, held
+			for got := 1; got < callers; got++ {
+				select {
+				case r := <-answers:
+					if r.Status != 409 || !strings.Contains(r.Text(), "is still running") {
+						t.Fatalf("round %d: a duplicate was answered %d %s", round, r.Status, r.Text())
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatalf("round %d: %d of %d requests sent with one key were answered 409 while the first ran, and the handler was entered %d times", round, got-1, callers-1, p.calls.Load())
+				}
+			}
+			if n := p.calls.Load(); n != 1 {
+				t.Fatalf("round %d: the handler was entered %d times for %d requests sent together with one key", round, n, callers)
+			}
+			release()
+			if r := <-answers; r.Status != 201 {
+				t.Fatalf("round %d: the request that ran was answered %d %s", round, r.Status, r.Text())
+			}
+		}()
+	}
 }

@@ -34,6 +34,7 @@
 
 - A handler that does part of its work and then answers a 4xx, or a 5xx after a partial write, runs again on the retry: the rule keeps only what is certain to have happened. A handler that must not repeat a half-done step is the application's to make safe, as it was without the middleware.
 - A claim past `InFlight` is lost: a handler that runs longer than a minute (the default) may be run again by a duplicate. `InFlight` is above the longest the route can take, and a `Timeout` belongs on the route.
+- One step on from that: a request whose claim lapsed and then fails releases the claim of the request that took the key after it, since `IdempotencyStore.Release` takes no token of the claim, and a third request may run beside the second. The answers stay the right ones through it (`specs/idempotency/Lapse.cfg`); only a lapsed claim leads there.
 - The in-memory store drops answers under pressure and forgets them on restart; a retry after either runs again.
 - The fingerprint ignores headers, so two requests that differ only in a header, a `Content-Type` say, are one request. The key and the body are what a client repeats.
 - The body is read whole before the Providers run (above) and held for the length of the request, as any body is.
@@ -55,3 +56,5 @@
 - **A key that is the structured-field string only, or bare only.** Clients follow the draft (`"k"`) or Stripe (`k`); accepting both as one key costs two lines.
 - **A `Methods` option, and a `Keep(status)` function**: a second way to say what the rule says. `PUT` and `DELETE` need no key, and the status rule is one sentence.
 - **A Redis or Postgres store in this change**: a module with its own `go.mod` ([ADR 0070](0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), written against the interface and the suite when an application asks.
+
+**Spec** ([ADR 0096](0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)). The claim, the answer and the replay of one key met by concurrent requests are held by `specs/idempotency` (`Idempotency.tla`, five configurations, seven plants: the fingerprint compared, the claim's lookup and write under one lock, the release at the end, a release that keeps answers, the answer kept, kept whatever the key holds, and eviction that spares claims). Its conformance drives the middleware through `bitetest` and the app's clock, and `go run ./cmd/mutate idempotency` takes each guard out; `TestRequestsSentTogetherWithTheSameKeyRunTheHandlerOnce` holds the lock of the claim, which no order from outside reaches.

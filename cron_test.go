@@ -489,3 +489,76 @@ func TestAMemoryJobLockLetsTheTwoAppsOfOneProcessShareOneRunEachMinuteOverAnHour
 		t.Fatalf("three instances ran the job %d times in 60 minutes; want 60", got)
 	}
 }
+
+// cronCaptureClock is a fake clock that keeps the function of every timer the job sets, so a test
+// can call one the way a clock whose Stop does not recall a callback that has already started
+// would: late, after the job armed another timer or after the Service stopped (CronJobLock.tla,
+// StaleFire and LateFire, which the API of the clocks of the application cannot arrive at).
+type cronCaptureClock struct {
+	*clock.Fake
+	mu  sync.Mutex
+	fns []func()
+}
+
+func (c *cronCaptureClock) AfterFunc(d time.Duration, f func()) clock.Timer {
+	c.mu.Lock()
+	c.fns = append(c.fns, f)
+	c.mu.Unlock()
+	return c.Fake.AfterFunc(d, f)
+}
+
+func (c *cronCaptureClock) timers() []func() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]func(){}, c.fns...)
+}
+
+func TestACronTimerOfAnEarlierArmingThatArrivesLateIsIgnoredAndArmsAndLogsNothing(t *testing.T) {
+	var runs atomic.Int32
+	start := cronAt("2026-01-01 00:00", time.UTC)
+	clk := &cronCaptureClock{Fake: clock.NewFake(start)}
+	lb, log := cronDebugLog()
+	app := bites.New(bites.WithClock(clk), bites.WithLogger(log))
+	app.Service(bites.Cron("job", "* * * * *", time.UTC, func(context.Context) error { runs.Add(1); return nil }))
+	bitetest.Start(t, app)
+	svcEventually(t, "the timer", func() bool { return len(clk.timers()) == 1 })
+	clk.Advance(time.Minute) // 00:01 runs, and the job arms the timer for 00:02
+	svcEventually(t, "the run at 00:01", func() bool { return runs.Load() == 1 })
+	timers := clk.timers()
+	if len(timers) != 2 {
+		t.Fatalf("the job has set %d timers after its first run; want 2, the first and the one for 00:02", len(timers))
+	}
+	timers[0]() // the first timer's callback arrives again, after the second was armed
+	time.Sleep(20 * time.Millisecond)
+	if n := len(clk.timers()); n != 2 {
+		t.Fatalf("a callback of the first timer made the job arm a timer (%d set, want 2): a timer that was replaced must change nothing", n)
+	}
+	if strings.Contains(lb.String(), "the clock went back") {
+		t.Fatalf("a callback of the first timer made the job say the clock went back; log:\n%s", lb.String())
+	}
+	if runs.Load() != 1 {
+		t.Fatalf("fn ran %d times; want 1", runs.Load())
+	}
+}
+
+func TestACronTimerCallbackThatWasAlreadyStartedWhenTheServiceStoppedStartsNoRunAndArmsNoTimer(t *testing.T) {
+	var runs atomic.Int32
+	start := cronAt("2026-01-01 00:00", time.UTC)
+	clk := &cronCaptureClock{Fake: clock.NewFake(start)}
+	app := bites.New(bites.WithClock(clk))
+	app.Service(bites.Cron("job", "* * * * *", time.UTC, func(context.Context) error { runs.Add(1); return nil }))
+	bitetest.Start(t, app)
+	svcEventually(t, "the timer", func() bool { return len(clk.timers()) == 1 })
+	if err := app.Shutdown(shutdownCtx(t)); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	clk.Advance(time.Minute) // 00:01: the stopped timer does not fire, the clock is where the callback was due
+	clk.timers()[0]()        // the callback that was already on its way when Stop ran
+	time.Sleep(20 * time.Millisecond)
+	if runs.Load() != 0 {
+		t.Fatalf("fn ran %d times after the Service stopped; want 0, no run starts after Stop", runs.Load())
+	}
+	if n := len(clk.timers()); n != 1 {
+		t.Fatalf("the job armed a timer after the Service stopped (%d set, want 1)", n)
+	}
+}

@@ -1,0 +1,86 @@
+[
+  {
+    "plant": "ClaimFirst",
+    "test": {
+      "dir": ".",
+      "run": "TestTwoInstancesRacingForTheSameMinuteRunItOnceBetweenThem"
+    },
+    "edits": [
+      {
+        "file": "cron.go",
+        "find": "\tif c.lock != nil && !c.claim(ctx, due) {\n\t\treturn\n\t}\n",
+        "replace": ""
+      }
+    ]
+  },
+  {
+    "plant": "GuardBusy",
+    "test": {
+      "dir": ".",
+      "run": "TestACronRunThatIsStillGoingWhenTheNextIsDueIsSkippedAndLoggedNeverOverlapped"
+    },
+    "edits": [
+      {
+        "file": "cron.go",
+        "find": "\tbusy := c.running\n",
+        "replace": "\tbusy := false\n"
+      }
+    ]
+  },
+  {
+    "plant": "GuardGrace",
+    "test": {
+      "dir": ".",
+      "run": "TestACronTimerThatFiresMinutesAfterItsTimeBecauseTheProcessWasPausedSkipsTheRunAndNeverBursts"
+    },
+    "edits": [
+      {
+        "file": "cron.go",
+        "find": "\trun := !busy && late <= cronGrace\n",
+        "replace": "\trun := !busy\n"
+      }
+    ]
+  },
+  {
+    "plant": "GuardBack",
+    "test": {
+      "dir": ".",
+      "run": "TestACronJobNeverRepeatsATimeWhenTheClockIsSetBack"
+    },
+    "edits": [
+      {
+        "file": "cron.go",
+        "find": "\tif now.Before(c.due) { // the clock was set back since the timer was armed\n",
+        "replace": "\tif false && now.Before(c.due) { // the clock was set back since the timer was armed\n"
+      }
+    ]
+  },
+  {
+    "plant": "GuardGen",
+    "test": {
+      "dir": ".",
+      "run": "TestACronTimerOfAnEarlierArmingThatArrivesLateIsIgnoredAndArmsAndLogsNothing"
+    },
+    "edits": [
+      {
+        "file": "cron.go",
+        "find": "\tif c.stopped || g != c.gen || c.ctx.Err() != nil {\n",
+        "replace": "\tif c.stopped || c.ctx.Err() != nil {\n"
+      }
+    ]
+  },
+  {
+    "plant": "GuardStop",
+    "test": {
+      "dir": ".",
+      "run": "TestACronTimerCallbackThatWasAlreadyStartedWhenTheServiceStoppedStartsNoRunAndArmsNoTimer"
+    },
+    "edits": [
+      {
+        "file": "cron.go",
+        "find": "\tif c.stopped || g != c.gen || c.ctx.Err() != nil {\n",
+        "replace": "\tif g != c.gen {\n"
+      }
+    ]
+  }
+]

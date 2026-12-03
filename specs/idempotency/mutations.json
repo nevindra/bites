@@ -1,0 +1,100 @@
+[
+  {
+    "plant": "CompareFingerprint",
+    "test": {
+      "dir": ".",
+      "run": "TestTheSameKeyWithAnotherBodyPathOrMethodIsA422AndTheHandlerDoesNotRun"
+    },
+    "edits": [
+      {
+        "file": "idempotency.go",
+        "find": "\tif e.Fingerprint != fp {\n",
+        "replace": "\tif e.Fingerprint != fp && false {\n"
+      }
+    ]
+  },
+  {
+    "plant": "ClaimAtomic",
+    "test": {
+      "dir": ".",
+      "run": "TestRequestsSentTogetherWithTheSameKeyRunTheHandlerOnce"
+    },
+    "edits": [
+      {
+        "file": "idempotency_mem.go",
+        "find": "\tneed := idemOverhead + len(key) + len(fp)\n\tif !s.makeRoom(need, now) {\n\t\treturn IdempotencyEntry{}, ErrIdempotencyStoreFull\n",
+        "replace": "\ts.mu.Unlock() // the lookup and the write are two steps\n\ttime.Sleep(5 * time.Millisecond)\n\ts.mu.Lock()\n\tneed := idemOverhead + len(key) + len(fp)\n\tif !s.makeRoom(need, now) {\n\t\treturn IdempotencyEntry{}, ErrIdempotencyStoreFull\n"
+      }
+    ]
+  },
+  {
+    "plant": "ReleaseOnEnd",
+    "test": {
+      "dir": ".",
+      "run": "TestAnAnswerThatIsNot2xxOr3xxIsNotKeptSoTheRetryRunsAgain"
+    },
+    "edits": [
+      {
+        "file": "idempotency.go",
+        "find": "if err := d.store.Release(store, sk); err != nil {",
+        "replace": "if err := error(nil); err != nil {"
+      }
+    ]
+  },
+  {
+    "plant": "ReleaseKeepsAnswers",
+    "test": {
+      "dir": ".",
+      "run": "TestTheMemoryIdempotencyStoreKeepsTheContractOfEveryIdempotencyStore"
+    },
+    "edits": [
+      {
+        "file": "idempotency_mem.go",
+        "find": "if e := s.m[key]; e != nil && e.claim {",
+        "replace": "if e := s.m[key]; e != nil {"
+      }
+    ]
+  },
+  {
+    "plant": "CompleteKeeps",
+    "test": {
+      "dir": ".",
+      "run": "TestAWriteSentAgainWithTheSameKeyIsAnsweredWithTheFirstAnswerAndTheHandlerRunsOnce"
+    },
+    "edits": [
+      {
+        "file": "idempotency.go",
+        "find": "d.store.Complete(store, sk, fp, ans, Now(ctx), d.ttl)",
+        "replace": "errors.New(\"the answer is not kept\" + strconv.Itoa(len(ans.Body)))"
+      }
+    ]
+  },
+  {
+    "plant": "CompleteAlways",
+    "test": {
+      "dir": ".",
+      "run": "TestTheMemoryIdempotencyStoreKeepsTheContractOfEveryIdempotencyStore"
+    },
+    "edits": [
+      {
+        "file": "idempotency_mem.go",
+        "find": "\tif e := s.m[key]; e != nil {\n\t\ts.forget(e)\n\t}\n\tneed := idemOverhead + len(key) + len(fp) + answerSize(ans)\n",
+        "replace": "\told := s.m[key]\n\tif old == nil || !old.claim {\n\t\treturn nil\n\t}\n\ts.forget(old)\n\tneed := idemOverhead + len(key) + len(fp) + answerSize(ans)\n"
+      }
+    ]
+  },
+  {
+    "plant": "EvictSparesClaims",
+    "test": {
+      "dir": ".",
+      "run": "TestTheMemoryIdempotencyStoreNeverDropsAClaimToMakeRoomForAnother"
+    },
+    "edits": [
+      {
+        "file": "idempotency_mem.go",
+        "find": "if e.claim && !now.Before(e.expires) {",
+        "replace": "if e.claim {"
+      }
+    ]
+  }
+]

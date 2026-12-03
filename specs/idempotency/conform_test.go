@@ -1,0 +1,469 @@
+// Package idempotency checks the Idempotency middleware and its in-memory store against
+// Idempotency.tla (ADR 0096): it drives the real app through every run the model gives for a
+// planted bug, through the runs of the two races the design accepts, and through seeded random
+// orders, and checks that what the requests were answered is a behaviour of the spec.
+//
+// It drives the code only through what bites and bitetest export: one HTTP request for each
+// request of the model, sent with Server.Do on a goroutine of its own, a handler held on a channel
+// that takes each step when told, and time moved with bites.WithClock and bitetest.Clock. What is
+// recorded after each step is what the code did to the requests: the answer each got (its status,
+// Idempotent-Replayed and the body, which names the request whose handler made it) and whether its
+// handler has been entered and has returned. The store's own state is not exported (the in-memory
+// store is made inside NewIdempotency), so the entry of the key is left to the checker to infer:
+// the recording leaves out entry, owner, big, expired, life and gen, and a run in which the code
+// answers a request the model could not answer from any entry fails to match.
+package idempotency
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/specs/spectest"
+)
+
+const (
+	requests  = 3 // Requests of the configurations
+	ttl       = time.Hour
+	inFlight  = time.Minute
+	maxAnswer = 100
+)
+
+func folder(t *testing.T) spectest.Folder {
+	_, file, _, _ := runtime.Caller(0)
+	f, err := spectest.Load(filepath.Dir(file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+type payIn struct {
+	Header struct{ XRun int }
+	Body   struct{ Amount int }
+}
+
+type payOut struct {
+	Run int    `json:"run"`
+	Pad string `json:"pad,omitempty"`
+}
+
+// shadow is the entry of the key as the model says it is, kept only to choose the steps the model
+// can take (an Expire needs an entry that has not run out, an Evict an answer). It is never what
+// is recorded: the recording is what the responses show.
+type shadow struct {
+	entry   string // none, claim, done
+	expired bool
+}
+
+func (s *shadow) claimed()  { *s = shadow{entry: "claim"} }
+func (s *shadow) expire()   { s.expired = true }
+func (s *shadow) evicted()  { *s = shadow{entry: "none"} }
+func (s shadow) done() bool { return s.entry == "done" }
+
+// finished is Complete (an answer that did its work replaces whatever the key holds) or the
+// deferred Release (which removes a claim, whoever's, and nothing else).
+func (s *shadow) finished(out string) {
+	switch {
+	case out == "ok" || out == "large":
+		*s = shadow{entry: "done"}
+	case s.entry == "claim":
+		*s = shadow{entry: "none"}
+	}
+}
+
+func (s shadow) canExpire(lapse bool) bool {
+	return s.entry != "none" && !s.expired && (s.entry == "done" || lapse)
+}
+
+// rig is the app of one run, the requests sent to it, and what was recorded.
+type rig struct {
+	t       *testing.T
+	srv     *bitetest.Server
+	clk     *bitetest.Clock
+	lapse   bool // the configuration's ClaimsLapse
+	evicts  bool // the configuration's Evicts
+	other   map[int]bool
+	entered chan int
+	ops     [requests + 1]chan string
+	stop    chan struct{}
+	resp    [requests + 1]chan bitetest.Response
+	phase   [requests + 1]string
+	res     [requests + 1]string
+	out     [requests + 1]string
+	from    [requests + 1]int
+	sh      shadow
+	rec     spectest.Recorder
+	sent    sync.WaitGroup // the requests in flight, which end before the test does
+}
+
+var otherRe = regexp.MustCompile(`(?m)^\s*Other\s*=\s*\{([0-9, ]*)\}`)
+
+func newRig(t *testing.T, cfg spectest.Config) *rig {
+	text, err := os.ReadFile(cfg.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &rig{t: t, clk: bitetest.NewClock(), other: map[int]bool{}, entered: make(chan int, 2*requests), stop: make(chan struct{}), sh: shadow{entry: "none"}}
+	r.lapse = regexp.MustCompile(`(?m)^\s*ClaimsLapse\s*=\s*TRUE`).Match(text)
+	r.evicts = regexp.MustCompile(`(?m)^\s*Evicts\s*=\s*TRUE`).Match(text)
+	if m := otherRe.FindSubmatch(text); m != nil {
+		for _, f := range strings.Split(string(m[1]), ",") {
+			if n, err := strconv.Atoi(strings.TrimSpace(f)); err == nil {
+				r.other[n] = true
+			}
+		}
+	}
+	opts := bites.IdempotencyOptions{TTL: ttl, InFlight: inFlight, MaxAnswer: maxAnswer}
+	if r.evicts {
+		opts.MaxKeys = 1 // a second key makes room by dropping the first one's answer
+	}
+	app := bites.New(bites.WithClock(r.clk), bites.WithLogger(slog.New(slog.DiscardHandler)))
+	app.Post("/pay", r.handle, bites.Use(bites.NewIdempotency(opts).Middleware()))
+	r.srv = bitetest.Start(t, app)
+	t.Cleanup(func() { // runs before the server is closed: the held handlers return, and their requests end
+		close(r.stop)
+		r.sent.Wait()
+	})
+	for i := range r.ops {
+		r.ops[i] = make(chan string, 1)
+		r.phase[i], r.res[i], r.out[i] = "new", "none", "none"
+	}
+	r.rec.Observe("", r.state())
+	return r
+}
+
+// handle is the route's handler: run 0 is the request of another key (the Evict step), which
+// answers at once; any other run says it has entered and does what it is told.
+func (r *rig) handle(_ context.Context, in payIn) (bites.Created[payOut], error) {
+	run := in.Header.XRun
+	if run == 0 {
+		return bites.Created[payOut]{Body: payOut{Run: 0}}, nil
+	}
+	r.entered <- run
+	var o string
+	select {
+	case o = <-r.ops[run]:
+	case <-r.stop:
+		return bites.Created[payOut]{}, errors.New("the test ended")
+	}
+	switch o {
+	case "ok":
+		return bites.Created[payOut]{Body: payOut{Run: run}}, nil
+	case "large":
+		return bites.Created[payOut]{Body: payOut{Run: run, Pad: strings.Repeat("x", 3*maxAnswer)}}, nil
+	case "panic":
+		panic("the handler panics, as the model's fail step says")
+	}
+	return bites.Created[payOut]{}, errors.New("the bank is down, as the model's fail step says")
+}
+
+func (r *rig) request(n int, key string) bitetest.Request {
+	amount := 1
+	if r.other[n] {
+		amount = 2
+	}
+	return bitetest.Request{
+		Method: "POST", Target: "/pay", Body: []byte(fmt.Sprintf(`{"amount":%d}`, amount)),
+		Header: map[string][]string{"Content-Type": {"application/json"}, "Idempotency-Key": {key}, "X-Run": {strconv.Itoa(n)}},
+	}
+}
+
+// state is the recording of the moment: what each request has been, and what it was answered.
+func (r *rig) state() map[string]any {
+	pc, res, out, from := map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{"...": 0}
+	for n := 1; n <= requests; n++ {
+		k := strconv.Itoa(n)
+		pc[k], res[k], out[k] = r.phase[n], r.res[n], r.out[n]
+		if r.from[n] != 0 {
+			from[k] = r.from[n]
+		}
+	}
+	return map[string]any{"pc": pc, "res": res, "out": out, "from": from}
+}
+
+func (r *rig) observe(action string) { r.rec.Observe(action, r.state()) }
+
+// classify reads an answer the way a client would.
+func (r *rig) classify(n int, resp bitetest.Response) {
+	r.phase[n] = "ended"
+	var body payOut
+	json.Unmarshal(resp.Body, &body)
+	replayed := resp.Get("idempotent-replayed") == "true"
+	switch {
+	case resp.Status == 201 && replayed:
+		r.res[n], r.from[n] = "replay", body.Run
+	case resp.Status == 201:
+		r.res[n], r.out[n] = "ran", "ok"
+		if body.Pad != "" {
+			r.out[n] = "large"
+		}
+	case resp.Status == 409 && strings.Contains(resp.Text(), "still running"):
+		r.res[n] = "running"
+	case resp.Status == 409 && strings.Contains(resp.Text(), "too large to keep"):
+		r.res[n] = "large"
+	case resp.Status == 422:
+		r.res[n] = "mismatch"
+	case resp.Status == 500:
+		r.res[n], r.out[n] = "ran", "fail"
+	default:
+		r.t.Fatalf("request %d was answered %d %s, which the model has no answer for; the run so far:\n%s", n, resp.Status, resp.Text(), r.rec.String())
+	}
+}
+
+// claim sends request n and waits for what the code does with it: its handler is entered (the key
+// was claimed) or an answer comes back (a duplicate).
+func (r *rig) claim(n int) {
+	if r.phase[n] != "new" {
+		return
+	}
+	ch := make(chan bitetest.Response, 1)
+	r.resp[n] = ch
+	req := r.request(n, "k")
+	r.sent.Add(1)
+	go func() {
+		defer r.sent.Done()
+		ch <- r.srv.Do(req)
+	}()
+	select {
+	case got := <-r.entered:
+		if got != n {
+			r.t.Fatalf("the handler of request %d was entered for request %d", got, n)
+		}
+		r.phase[n] = "running"
+		r.sh.claimed()
+	case resp := <-ch:
+		r.classify(n, resp)
+	case <-time.After(10 * time.Second):
+		r.t.Fatalf("request %d was neither answered nor handled; the run so far:\n%s", n, r.rec.String())
+	}
+	r.observe("Claim")
+}
+
+// finish tells the handler of request n how to end and waits for its answer.
+func (r *rig) finish(n int, o string) {
+	if r.phase[n] != "running" {
+		return // the code answered this request earlier than the planted model did
+	}
+	if o == "fail" && n%2 == 0 {
+		o = "panic" // the claim is released by the deferred call on both paths
+	}
+	r.ops[n] <- o
+	select {
+	case resp := <-r.resp[n]:
+		r.classify(n, resp)
+	case <-time.After(10 * time.Second):
+		r.t.Fatalf("request %d did not end; the run so far:\n%s", n, r.rec.String())
+	}
+	r.sh.finished(r.out[n])
+	r.observe("Finish")
+}
+
+func (r *rig) expire() {
+	if !r.sh.canExpire(r.lapse) {
+		return // no entry of the key has a time that can pass here
+	}
+	d := ttl + time.Second
+	if r.sh.entry == "claim" {
+		d = inFlight + time.Second
+	}
+	r.clk.Advance(d)
+	r.sh.expire()
+	r.rec.Observe("Expire", map[string]any{})
+}
+
+// evict makes the store drop the key's answer the way pressure does: a request of another key
+// needs the one slot of a store of MaxKeys 1. It is tried whatever the key holds, since a planted
+// run asks it of a claim too: the code answers 503 and keeps the claim, which is no step of the
+// model, and a code that dropped the claim has taken a step the model has no Evict for.
+func (r *rig) evict() {
+	if !r.evicts {
+		return
+	}
+	resp := r.srv.Do(r.request(0, "another-key"))
+	switch resp.Status {
+	case 503:
+		return // the store holds only a claim, and a claim is never dropped to make room
+	case 201:
+	default:
+		r.t.Fatalf("a request of another key was answered %d %s", resp.Status, resp.Text())
+	}
+	if r.sh.done() || (r.sh.entry == "claim" && !r.sh.expired) {
+		r.sh.evicted()
+		r.rec.Observe("Evict", map[string]any{})
+	}
+}
+
+// step drives the code through one action of the model; n is the request that takes it (0 for none)
+// and o how its handler ends, for Finish.
+func (r *rig) step(action string, n int, o string) {
+	switch action {
+	case "Claim", "Look":
+		// Look and Write are the two steps of a Claim without its lock, which cannot be held from
+		// outside: the code does both inside one critical section, so the request is claimed or
+		// answered at Look, and Write is no step.
+		r.claim(n)
+	case "Write":
+	case "Finish":
+		r.finish(n, o)
+	case "Expire":
+		r.expire()
+	case "Evict":
+		r.evict()
+	default:
+		r.t.Fatalf("the model took %q, which this test does not drive", action)
+	}
+}
+
+// probe sends one request more, which a key whose entry the code lost answers differently from
+// one it kept: the model has the key held (a duplicate answer) or free (a run) from its own
+// history, and the recording of what the code did must agree.
+func (r *rig) probe() {
+	for n := 1; n <= requests; n++ {
+		if r.phase[n] == "new" && !r.other[n] {
+			r.claim(n)
+			return
+		}
+	}
+	for n := 1; n <= requests; n++ {
+		if r.phase[n] == "new" {
+			r.claim(n)
+			return
+		}
+	}
+}
+
+func parseList(v string) []string {
+	v = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(v), "<<"), ">>")
+	var out []string
+	for _, p := range strings.Split(v, ",") {
+		out = append(out, strings.Trim(strings.TrimSpace(p), `"`))
+	}
+	return out
+}
+
+// actor is the request whose entry of pc changed from a to b, 1 based, or 0.
+func actor(a, b spectest.Step) int {
+	pa, pb := parseList(a.State["pc"]), parseList(b.State["pc"])
+	for i := range pb {
+		if i < len(pa) && pa[i] != pb[i] {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+// play drives the code through the model's run and checks the recording against cfg.
+func play(t *testing.T, f spectest.Folder, cfg spectest.Config, trace []spectest.Step) {
+	r := newRig(t, cfg)
+	for i := 1; i < len(trace); i++ {
+		n := actor(trace[i-1], trace[i])
+		o := ""
+		if n > 0 {
+			o = parseList(trace[i].State["out"])[n-1]
+		}
+		r.step(trace[i].Action, n, o)
+	}
+	r.probe()
+	spectest.Conform(t, f, cfg, &r.rec)
+}
+
+func TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug(t *testing.T) {
+	f := folder(t)
+	spectest.Checker(t)
+	for _, c := range f.Configs {
+		for _, plant := range c.Plants {
+			t.Run(c.Base()+"/"+plant, func(t *testing.T) {
+				play(t, f, c, spectest.PlantedRun(t, f, c, plant))
+			})
+		}
+	}
+}
+
+// The two races the design accepts are runs of the code too: a handler that outlives InFlight is
+// run again by a duplicate, and an answer the store dropped to make room is run again. Each run
+// is a behaviour of the configuration whose only difference is that it does not list the promise.
+func TestTheCodeDoesWhatTheAcceptedRacesSayItDoes(t *testing.T) {
+	f := folder(t)
+	spectest.Checker(t)
+	for race, ok := range map[string]string{"LapseRunsTwice.cfg": "Lapse.cfg", "Evicted.cfg": "Pressure.cfg"} {
+		t.Run(race, func(t *testing.T) {
+			c := f.ConfigNamed(t, race)
+			text, err := os.ReadFile(c.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res := spectest.Check(t, f, c.Path, string(text), func(r spectest.Result) bool { return r.Violated() })
+			if !res.Violated() {
+				t.Fatalf("%s found no violation", race)
+			}
+			play(t, f, f.ConfigNamed(t, ok), res.Trace)
+		})
+	}
+}
+
+func TestTheCodeFollowsTheModelInSeededRandomOrders(t *testing.T) {
+	f := folder(t)
+	spectest.Checker(t)
+	for _, name := range []string{"Idempotency.cfg", "Pressure.cfg", "Lapse.cfg"} {
+		c := f.ConfigNamed(t, name)
+		for seed := uint64(1); seed <= 40; seed++ {
+			t.Run(fmt.Sprintf("%s/seed=%d", name, seed), func(t *testing.T) {
+				rnd := rand.New(rand.NewPCG(seed, 97))
+				r := newRig(t, c)
+				for range 14 {
+					if !r.randomStep(rnd) {
+						break
+					}
+				}
+				spectest.Conform(t, f, c, &r.rec)
+			})
+		}
+	}
+}
+
+// randomStep takes one step the model can take now, chosen by rnd, and says whether there was one.
+func (r *rig) randomStep(rnd *rand.Rand) bool {
+	type choice struct {
+		action string
+		n      int
+		out    string
+	}
+	var cs []choice
+	for n := 1; n <= requests; n++ {
+		switch r.phase[n] {
+		case "new":
+			cs = append(cs, choice{"Claim", n, ""})
+		case "running":
+			cs = append(cs, choice{"Finish", n, "ok"}, choice{"Finish", n, "ok"}, choice{"Finish", n, "large"}, choice{"Finish", n, "fail"})
+		}
+	}
+	// Time and pressure end an answer's life, so they are taken less often than the requests are
+	// answered, which leaves runs in which a duplicate meets an answer.
+	if r.sh.canExpire(r.lapse) && rnd.IntN(4) == 0 {
+		cs = append(cs, choice{"Expire", 0, ""})
+	}
+	if r.evicts && r.sh.done() && rnd.IntN(4) == 0 {
+		cs = append(cs, choice{"Evict", 0, ""})
+	}
+	if len(cs) == 0 {
+		return false
+	}
+	c := cs[rnd.IntN(len(cs))]
+	r.step(c.action, c.n, c.out)
+	return true
+}

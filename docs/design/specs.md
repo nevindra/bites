@@ -23,7 +23,7 @@ go run ./cmd/mutate <rule>      each planted bug brought back into the code: its
 
 ## Rules
 
-1. **A change to a rule kept by more than one actor writes or keeps its spec.** Instances, workers, transactions, a socket and its frames, a retry, a lock or a lease; a change with none of these needs no spec. [ADR 0096](../adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)
+1. **A change to a rule kept by more than one actor writes or keeps its spec.** Instances, workers, transactions, a socket and its frames, a retry, a lock or a lease; a change with none of these needs no spec. The rules of code built before the specs are modelled ahead of any change, in the order of the open list below. [ADR 0096](../adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)
 2. **A spec is calibrated before its clean result counts**: it fails on a bug planted on purpose (a plant, a constant TRUE in the code whose FALSE takes a guard out) and, where there is one, on a race the design accepts (a configuration expecting its violation, with why). The tests refuse a folder with neither, and fail a plant that breaks nothing.
 3. **A violation is classified before anything changes**: real, a mistake of the model, or an accepted race. A property or a model is never weakened to get a pass.
 4. **The code is checked against the spec.** Conformance drives the real code through each planted run and through seeded orders, records the spec's variables from the code's own state, and checks the recording with `everystate conform`; steps inside a SQL statement are played with a transaction the test holds open. Each plant has a mutation of the code whose test must fail, run by `go run ./cmd/mutate`.
@@ -36,10 +36,14 @@ go run ./cmd/mutate <rule>      each planted bug brought back into the code: its
 | ADR | What it decides |
 |---|---|
 | [0096](../adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md) | a rule kept by several actors has a TLA+ spec, calibrated, checked by conformance and mutation, and kept with its code |
+| [0090](../adr/0090-a-write-sent-again-with-the-same-idempotency-key-is-answered-with-the-first-answer.md) | the `Idempotency` key's claim, answer and replay, held by `specs/idempotency` |
+| [0091](../adr/0091-a-concurrency-limiter-bounds-the-requests-running-queues-a-few-and-answers-the-rest-503.md) | the `ConcurrencyLimiter`'s slots, backlog, timers and drain, held by `specs/concurrency-limiter` |
+| [0092](../adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-a-job-lock-lets-one-instance-run-each-occurrence.md) | one instance per occurrence of a `Cron` job through a `JobLock`, held by `specs/cron-joblock` |
 | [0095](../adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md) | the job queue whose lease, fence, pause and per-key limit are the first three specs |
 
 ## Open questions
 
-- **The rules of the core that several actors keep have no spec yet**: a Topic's delivery across instances through a `Broker`, a socket's send queue against its close, the shutdown's drain against a request in flight, an idempotency key's first answer against its replay. Each gets one with the next change to it, as rule 1 says, not all at once.
+- **The rules of the core that several actors keep and that have no spec yet**, in the order they are modelled: the shutdown of the app against the requests and Services in flight ([ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)), a Topic's delivery across instances through a `Broker`, a socket's send queue against its close, a `Timeout` against the handler it ends, then the stores of the modules (`pgratelimit`, `redisratelimit`, `pgsession`, `redissession`, `pgnotify`, `natsbroker`). The `Idempotency` key, the `ConcurrencyLimiter` and `Cron` with a `JobLock` have theirs (2026-12-03).
+- **A guard inside one locked section of the core** is held by a test inside the core, since the specs module reaches only what the core exports: five plants of the limiter and two of `Cron` are.
 - **The conformance of `Client.Work` drives no heartbeat**; the heartbeat is checked by the model only.
 - **CI**: there is none in this repository yet, so `go test ./...` in `specs/` and the mutations are run by hand with each change to a spec's code, and their output is quoted in the change.

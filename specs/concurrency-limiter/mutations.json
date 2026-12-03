@@ -1,0 +1,170 @@
+[
+  {
+    "plant": "LimitGuard",
+    "test": {
+      "dir": ".",
+      "run": "TestARequestThatFindsLimitRunningWaitsInsteadOfRunningBesideThem"
+    },
+    "edits": [
+      {
+        "file": "concurrency.go",
+        "find": "if s>>32 != 0 || int(uint32(s)) >= l.limit {",
+        "replace": "if s>>32 != 0 {"
+      }
+    ]
+  },
+  {
+    "plant": "BacklogGuard",
+    "test": {
+      "dir": ".",
+      "run": "TestARequestThatFindsTheBacklogFullIsRefusedAtOnceAndNeverJoinsIt"
+    },
+    "edits": [
+      {
+        "file": "concurrency.go",
+        "find": "if l.draining || l.waiting >= l.backlog {",
+        "replace": "if l.draining {"
+      }
+    ]
+  },
+  {
+    "plant": "DrainRefuses",
+    "test": {
+      "dir": ".",
+      "run": "TestARequestThatWouldHaveToWaitAfterDrainIsRefusedAtOnce"
+    },
+    "edits": [
+      {
+        "file": "concurrency.go",
+        "find": "if l.draining || l.waiting >= l.backlog {",
+        "replace": "if l.waiting >= l.backlog {"
+      }
+    ]
+  },
+  {
+    "plant": "HandOver",
+    "test": {
+      "dir": ".",
+      "run": "TestARunningRequestThatEndsWithAWaiterHandsItsSlotToTheWaiterAtOnce"
+    },
+    "edits": [
+      {
+        "file": "concurrency.go",
+        "find": "if s>>32 != 0 {",
+        "replace": "if false {"
+      }
+    ]
+  },
+  {
+    "plant": "RecheckAfterPush",
+    "test": {
+      "dir": ".",
+      "run": "TestARequestThatFindsItsSlotFreedBetweenItsLookAndItsJoinTakesTheSlotInsteadOfWaitingForOne"
+    },
+    "edits": [
+      {
+        "file": "concurrency.go",
+        "find": "if st2 := l.state.Load(); uint32(st2) < uint32(l.limit) {",
+        "replace": "if st2 := l.state.Load(); false && uint32(st2) < uint32(l.limit) {"
+      }
+    ]
+  },
+  {
+    "plant": "LeaveUnlinks",
+    "test": {
+      "dir": ".",
+      "run": "TestAClientThatDisconnectsWhileQueuedLeavesTheBacklogAndFreesItsPlace"
+    },
+    "edits": [
+      {
+        "file": "concurrency.go",
+        "find": "case wWaiting: // the context ended first\n\t\tl.unlink(w)\n\t\tw.state = wGone",
+        "replace": "case wWaiting: // the context ended first\n\t\tw.state = wGone"
+      }
+    ]
+  },
+  {
+    "plant": "HandOnWhenCancelled",
+    "test": {
+      "dir": ".",
+      "run": "TestASlotHandedToARequestAsItsContextEndsIsHandedOnAndTheRequestNeverRuns"
+    },
+    "edits": [
+      {
+        "file": "concurrency.go",
+        "find": "if state == wGranted && ctx.Err() != nil {",
+        "replace": "if false && state == wGranted && ctx.Err() != nil {"
+      }
+    ]
+  },
+  {
+    "plant": "ExpireChecksState",
+    "test": {
+      "dir": ".",
+      "run": "TestATimerThatFiresAfterAWaiterWasGrantedItsSlotChangesNothing"
+    },
+    "edits": [
+      {
+        "file": "concurrency.go",
+        "find": "l.mu.Lock()\n\tif w.state == wWaiting {\n\t\tl.unlink(w)",
+        "replace": "l.mu.Lock()\n\tif true {\n\t\tl.unlink(w)"
+      }
+    ]
+  },
+  {
+    "plant": "PoolGuard",
+    "test": {
+      "dir": ".",
+      "run": "TestAWaiterWhoseTimerMayStillFireIsNotGivenBackToThePool"
+    },
+    "edits": [
+      {
+        "file": "concurrency.go",
+        "find": "if w.timer.Stop() || w.state == wTimedOut {",
+        "replace": "w.timer.Stop()\n\tif true {"
+      }
+    ]
+  },
+  {
+    "plant": "DrainToken",
+    "test": {
+      "dir": ".",
+      "run": "TestAWaiterGivenBackToThePoolHoldsNoTokenInItsChannel"
+    },
+    "edits": [
+      {
+        "file": "concurrency.go",
+        "find": "\t\tselect {\n\t\tcase <-w.ch:\n\t\tdefault:\n\t\t}\n\t\tl.pool.Put(w)",
+        "replace": "\t\tl.pool.Put(w)"
+      }
+    ]
+  },
+  {
+    "plant": "DrainWakes",
+    "test": {
+      "dir": ".",
+      "run": "TestShutdownSendsTheWaitingRequestsAwayAndLetsTheRunningOnesFinish"
+    },
+    "edits": [
+      {
+        "file": "concurrency.go",
+        "find": "for w := l.head; w != nil; w = l.head {",
+        "replace": "for w := l.head; false && w != nil; w = l.head {"
+      }
+    ]
+  },
+  {
+    "plant": "ArmsTimer",
+    "test": {
+      "dir": ".",
+      "run": "TestARequestThatWaitsMaxWaitIsA503AndLeavesTheBacklog"
+    },
+    "edits": [
+      {
+        "file": "concurrency.go",
+        "find": "w.arm(a.clk, l.maxWait)",
+        "replace": "w.arm(a.clk, 100*365*24*time.Hour)"
+      }
+    ]
+  }
+]

@@ -1,23 +1,40 @@
 # bites
 
-A Go HTTP framework where your types are the contract.
+**A Go HTTP framework where your types are the contract.**
+
+[![Go Reference](https://pkg.go.dev/badge/github.com/nevindra/bites.svg)](https://pkg.go.dev/github.com/nevindra/bites) [![Go version](https://img.shields.io/badge/go-1.27%2B-00ADD8?logo=go)](go.mod) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![Status: pre-1.0](https://img.shields.io/badge/status-pre--1.0-orange.svg)](docs/adr/0034-versioning-before-1-0.md)
 
 Write a plain Go function. Its input struct becomes routing, decoding, validation, a 400 that names the field a client got wrong, and the OpenAPI 3.1 document. A mistake in those types is refused when the route is registered, before the first request.
 
 > [!WARNING]
 > bites is pre-1.0 and not tagged yet. The API may change before 1.0, and every breaking change says what to change ([ADR 0034](docs/adr/0034-versioning-before-1-0.md)).
 
+**Contents:** [Why bites](#why-bites) · [Features](#features) · [Install](#install) · [Quick start](#quick-start) · [Examples](#examples) · [Modules](#modules) · [Benchmarks](#benchmarks) · [How it is verified](#how-it-is-verified) · [Principles](#principles) · [Documentation](#documentation) · [Contributing](#contributing) · [Security](#security) · [License](#license)
+
+## Why bites
+
+- **One source of truth.** The handler's types are the route, the decoder, the validation and the API document. There is no struct tag to keep in step and no spec file beside the code.
+- **Mistakes never reach production.** A route whose types cannot work panics at start-up with the route, the field and the line it was registered at, and a message that says what to change.
+- **Errors a client can act on.** Every error answer is `application/problem+json` that lists each field the client got wrong by its wire name (`path.id`, `body.items[2].qty`).
+- **Built to be used by AI agents and people alike.** One way to do each thing, a doc comment on every exported name, and refusals written to be read by whoever made the mistake.
+- **Fast without tricks.** Its own HTTP/1.1 engine, 2 allocations for a typed JSON request and under 1 KB per idle connection, each held by a test.
+- **No dependencies in the core.** The core imports the standard library only; anything that needs a driver or an SDK is a module with its own `go.mod`.
+
 ## Features
 
 - **Typed handlers**: `func(ctx, Input) (Output, error)`, with `Path`, `Query`, `Header`, `Cookie` and `Body` sections and no struct tags
+- **Validation** as a method on the type and a few constraint types, checked at Registration
 - **Refused at start-up**: a route whose types cannot work panics at Registration, naming the field and the line
 - **problem+json errors** that list every field a client got wrong, by its wire name
-- **OpenAPI 3.1**, generated from the same types
+- **OpenAPI 3.1**, generated from the same types, with descriptions from doc comments
 - **Middleware, groups and Providers** for what a route needs from the request, checked at Registration
-- **WebSockets, streaming and server-sent events**
-- **Production pieces**: CORS, sessions, CSRF, rate limiting, security headers, auth Providers, access log, Prometheus metrics, trace context, health checks, TLS and mTLS, graceful shutdown
-- **Testing without a port**: `bitetest` runs the whole app in memory
-- **Standard library only** in the core, with its own HTTP/1.1 engine
+- **Real time**: WebSockets, streaming, server-sent events and Topics shared across instances
+- **Resilience**: rate limiting, a concurrency limiter with a bounded backlog, timeouts, idempotency keys, conditional requests and ETags
+- **Security**: CORS, sessions, CSRF, security headers, auth Providers, TLS and mTLS
+- **Observability**: access log, Prometheus metrics, trace context, health checks
+- **Background work**: Services started with the app, cron schedules with a lock across instances, a Postgres job queue, schema migrations
+- **Testing without a port**: `bitetest` runs the whole app in memory, WebSockets included
+- **Standard library only** in the core, with its own HTTP/1.1 engine and graceful shutdown
 
 ## Install
 
@@ -87,29 +104,16 @@ panic: GET /users/{id}: the pattern has {id}, but GetUser.Path has no field for 
 	registered at main.go:21
 ```
 
-More in [Getting started](docs/guide/getting-started.md) and [`examples/`](examples/).
+More in [Getting started](docs/guide/getting-started.md).
 
-## Principles
+## Examples
 
-Four, in the order they win when they pull apart ([ADR 0077](docs/adr/0077-four-principles-in-the-order-they-win.md)):
-
-1. **AI agent first, human second.** One way to do each thing, a signature that is the whole contract, a doc comment on every exported name, and refusals that say what to change. What an agent gets right on the first try, a person does too.
-2. **Safe to use and to debug.** Mistakes are refused at Registration with the route, the field and the line; a client error names the field; limits are on by default; nothing happens in silence, and a failed request says why in the log and the span.
-3. **Covers a lot.** Breadth is a goal: what Go frameworks commonly ship goes into the core or into a module under `modules/`, so an application is built fast without a second framework beside it.
-4. **Fast and low memory, without chasing the last percent.** Allocations per request and memory per idle connection are held by tests and never rise unstated ([ADR 0003](docs/adr/0003-the-trade-budget.md)); a workload that needs the limit is nilo's, in Zig.
-
-## Benchmarks
-
-`GET /users/{id}` and a typed JSON `POST`, on a Ryzen 7 9700X with server and client on separate cores, mean of three interleaved rounds:
-
-| | bites | net/http | Huma |
-|---|---|---|---|
-| GET req/s | 894k | 527k | 454k |
-| GET p99 | 737 µs | 1,464 µs | 1,702 µs |
-| allocations per POST | 2 | 35 | 46 |
-| memory per idle connection | 894 B | 18.2 KB | 18.2 KB |
-
-Idle memory is heap plus stack per connection. Full runs, spreads and method: [`bench/result/milestone1.md`](bench/result/milestone1.md) and [`docs/research/parking/`](docs/research/parking/report.md).
+| Example | What it shows |
+|---|---|
+| [`examples/users`](examples/users/) | the quick start as a program: a typed route, a located 400, a refusal |
+| [`examples/chat`](examples/chat/README.md) | the reference workload: a JSON API over Postgres with long-lived WebSockets |
+| [`examples/shop`](examples/shop/README.md) | two services that talk over HTTP: a JWT, a located 400 after calling another service, a WebSocket that only sends |
+| [`examples/described`](examples/described/) | descriptions in the API document generated from doc comments |
 
 ## Modules
 
@@ -117,6 +121,7 @@ Idle memory is heap plus stack per connection. Full runs, spreads and method: [`
 |---|---|
 | [`bitetest`](bitetest/) | in-memory server and WebSocket client for tests |
 | [`stdhttp`](stdhttp/) | mount a `net/http` handler inside an app, or serve the app as one |
+| [`migrate`](migrate/) | what a schema migration is: numbered SQL files read into a Set, with no driver |
 | [`modules/jwt`](modules/jwt/) | JWT verification, with JWKS |
 | [`modules/otel`](modules/otel/) | OpenTelemetry server spans |
 | [`modules/zstd`](modules/zstd/), [`modules/brotli`](modules/brotli/) | extra response encoders |
@@ -131,20 +136,67 @@ Idle memory is heap plus stack per connection. Full runs, spreads and method: [`
 
 Each module has its own `go.mod`, so the core stays dependency-free.
 
+## Benchmarks
+
+`GET /users/{id}` and a typed JSON `POST`, on a Ryzen 7 9700X with server and client on separate cores, mean of three interleaved rounds:
+
+| | bites | net/http | Huma |
+|---|---|---|---|
+| GET req/s | 894k | 527k | 454k |
+| GET p99 | 737 µs | 1,464 µs | 1,702 µs |
+| allocations per POST | 2 | 35 | 46 |
+| memory per idle connection | 894 B | 18.2 KB | 18.2 KB |
+
+Idle memory is heap plus stack per connection. Full runs, spreads and method: [`bench/result/milestone1.md`](bench/result/milestone1.md) and [`docs/research/parking/`](docs/research/parking/report.md).
+
+## How it is verified
+
+- **Every refusal has a row.** Each way to misuse a route is a test that checks the exact message an agent or a person will read ([`refusal_test.go`](refusal_test.go), [ADR 0007](docs/adr/0007-mistakes-are-refused-at-registration.md)).
+- **The budgets are tests.** Allocations per request and memory per idle connection fail the build when they rise without a stated reason ([ADR 0003](docs/adr/0003-the-trade-budget.md)).
+- **The parsers are fuzzed.** The HTTP/1.1 parser, the JSON codec (against `encoding/json/v2`), WebSocket frames, multipart and the PROXY protocol each have fuzz targets.
+- **The rules several actors keep are model-checked.** The job queue's lease, pause and per-key limit, the migration runner, idempotency keys, the concurrency limiter and cron across instances each have a TLA+ spec. Each spec is calibrated on bugs planted on purpose, and the real code is held to it by conformance tests and by mutations that put each bug back ([`specs/`](specs/README.md), [ADR 0096](docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).
+- **The documentation is tested.** Every exported name has a reference heading, links resolve, and Go blocks marked to compile (the quick start above included) are compiled ([ADR 0050](docs/adr/0050-the-documentation-is-three-layers-held-by-tests.md)).
+
+## Principles
+
+Four, in the order they win when they pull apart ([ADR 0077](docs/adr/0077-four-principles-in-the-order-they-win.md)):
+
+1. **AI agent first, human second.** One way to do each thing, a signature that is the whole contract, a doc comment on every exported name, and refusals that say what to change. What an agent gets right on the first try, a person does too.
+2. **Safe to use and to debug.** Mistakes are refused at Registration with the route, the field and the line; a client error names the field; limits are on by default; nothing happens in silence, and a failed request says why in the log and the span.
+3. **Covers a lot.** Breadth is a goal: what Go frameworks commonly ship goes into the core or into a module under `modules/`, so an application is built fast without a second framework beside it.
+4. **Fast and low memory, without chasing the last percent.** Allocations per request and memory per idle connection are held by tests and never rise unstated ([ADR 0003](docs/adr/0003-the-trade-budget.md)); a workload that needs the limit is nilo's, in Zig.
+
 ## Documentation
 
-- [Guide](docs/guide/README.md): how to do each task
+- [Guide](docs/guide/README.md): how to do each task, from [getting started](docs/guide/getting-started.md) to [deploying](docs/guide/deploying.md)
 - [Reference](docs/reference/README.md): every exported name
 - [Design](docs/design/README.md) and [ADRs](docs/adr/): why it works this way
-- [Roadmap](docs/roadmap.md): what comes next
+- [Roadmap](docs/roadmap.md): what comes next, and what the first tag waits for
 - [Glossary](GLOSSARY.md): the words the project uses
 
-> [!NOTE]
-> bites brings the idea of [nilo](https://github.com/nevindra/nilo) (Zig) to Go, and argues each decision again with its own evidence ([ADR 0001](docs/adr/0001-independent-of-nilo.md)). If it ever stops, an ADR says why and this note says so first.
+## Contributing
+
+Issues and pull requests are welcome. For anything larger than a fix, open an issue first: most questions of "why not X?" already have an answer under "What was rejected" in an [ADR](docs/adr/), and a change that reverses one edits that ADR.
+
+Running the tests:
+
+```sh
+go test ./...                 # the core
+go test -race ./...           # and with the race detector
+cd specs && npm ci && go test ./...   # the TLA+ specs (needs Node.js)
+```
+
+The Postgres tests and the specs' conformance read `BITES_PG_URL` and are skipped without it; [`specs/README.md`](specs/README.md) has the one-line container to run. Each module under `modules/` is its own Go module, tested from its folder.
+
+A change is ready when it carries its tests (named as sentences about behaviour), its refusals, the number of any budget it moves, its spec when it touches a rule several actors keep, and its documentation: the guide or reference pages it touches and the ADR it changes, edited in place. [`CLAUDE.md`](CLAUDE.md) lists these in full and is written for human and AI contributors alike. Use the words of the [glossary](GLOSSARY.md).
 
 ## Security
 
 Report a vulnerability privately, as [SECURITY.md](SECURITY.md) says: it also states what is in scope and which versions are supported.
+
+## Acknowledgements
+
+bites brings the idea of [nilo](https://github.com/nevindra/nilo) (Zig) to Go, and argues each decision again with its own evidence ([ADR 0001](docs/adr/0001-independent-of-nilo.md)). If it ever stops, an ADR says why and this note says so first.
 
 ## License
 
