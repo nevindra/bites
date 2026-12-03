@@ -1,6 +1,6 @@
 # Security
 
-**The security middleware and Providers: `SecurityHeaders`, the auth Providers `BearerAuth`, `BasicAuth`, `APIKeyAuth`, `CustomAuth` and `AnyAuth`, the `RateLimiter`, `Session` and its `Sessions`, and `CSRF`.**
+**The security middleware and Providers: `SecurityHeaders`, the auth Providers `BearerAuth`, `BasicAuth`, `APIKeyAuth`, `CustomAuth` and `AnyAuth`, the `RateLimiter`, `Session` and its `Sessions`, `CSRF`, and signed URLs with `Signer` and `SignedBy`.**
 
 **Guide:** [security](../guide/security.md) · **Design:** [security](../design/security.md)
 
@@ -508,3 +508,75 @@ type CSRFOptions struct {
 ```
 
 CSRFOptions configures `CSRF`. `Origins` are full origins, the app's own included, matched exactly as CORS matches them and compared with `Origin`, never with `Host`. Empty means the app's list, the origins given to [`WithAllowOrigins`](./websocket.md#withalloworigins), so an app with forms and sockets names its pages once; the middleware reads them when a request arrives, and is refused when it is given to the app (`App.Use`, or a group's or a route's `Use`), not in `CSRF`,  when the app has no list (`CSRF: Origins is empty and the app has no list to take them from: ...`) or its list is `WithAllowAnyOrigin()`. A list given here is the middleware's own and is not compared with the app's. CORS's `Origins` do not default to the app's list, because they name a different trust. `Cookie` is `__Host-csrf` when empty (`csrf` with `NotSecure`); the cookie is not `HttpOnly`, because the page's script reads it and sends it back in `Header`, `X-CSRF-Token` when empty.
+
+## Signed URLs
+
+### `NewSigner`
+
+```go
+func NewSigner(keys ...[]byte) *Signer
+```
+
+NewSigner makes the `Signer` that signs URLs and checks them. The first key signs and every key verifies, so a key is rotated by putting the new one first and dropping the old one once the last URL it signed has expired. Each key is `SignKeyLen` random bytes from `crypto/rand`, kept out of the source. It panics, naming the line, when no key is given, a key is not `SignKeyLen` bytes, a key is all zeros or two keys are equal.
+
+Decision: [ADR 0101](../adr/0101-a-signed-url-carries-an-expiry-and-a-signature-and-is-checked-before-the-input-is-decoded.md).
+
+### `Signer`
+
+```go
+type Signer struct{ /* unexported */ }
+```
+
+Signer makes signed URLs with `Sign` and is the check `SignedBy` puts before a route. Make one with `NewSigner` and keep it for the life of the app: it holds the keys, is safe for use by many goroutines and never changes. The zero value has no key: `Sign` on it returns an error and `SignedBy` refuses it.
+
+A signed URL names the method, the path, the query and the moment it stops being valid, and the signature is HMAC-SHA256 over those, so a URL signed for one path or one value does not verify for another. It does not say who followed the link and it does not make a link work once: whoever holds the URL may use it, as often as they like, until it expires. A link that must work once is tied to state its use changes, as [the guide](../guide/security.md#signed-links) shows.
+
+### `Signer.Sign`
+
+```go
+func (s *Signer) Sign(method, path string, query url.Values, expires time.Time) (string, error)
+```
+
+Sign returns path with the query, then `expires` and `signature` added: `/files/7?name=a.pdf&expires=1767225600&signature=...`. Give it to [`Request.PublicURL`](./middleware.md#requestpublicurl) for the absolute URL; the scheme, the host and a proxy's prefix are not signed, the path the app routes is.
+
+- `method` is the one the link is followed with, upper case: `"GET"` for a link in a page or a mail, `"POST"` for a one-click unsubscribe. A URL signed for GET also opens a HEAD request; a URL signed for one method is a 403 on another. `"HEAD"` is refused: sign `"GET"`.
+- `path` starts with a slash and is as the client will send it, already percent-encoded, with no `?`, `#`, space, control or non-ASCII byte, and no `%` without two hex digits. It is signed as written.
+- `query` holds the parameters the route reads, or nil. It is encoded as `url.Values.Encode` encodes it, and must not hold `expires` or `signature`.
+- `expires` is the moment the URL stops working, to the second. The zero time and a time before 1970 are refused, so no URL is signed for ever. There is no longest lifetime. A time already past is not refused, since `Sign` does not know the app's clock; the URL is a 410 when followed.
+
+It returns an error, naming the argument and what to change, for each of those and for a `Signer` with no key. It allocates 10 times for a query of two parameters.
+
+### `SignedBy`
+
+```go
+func SignedBy(s *Signer) RouteOption
+```
+
+SignedBy checks the signature of every request to this route, or to every route of this group, before the Input is decoded and before any middleware or Provider given after it. A request with no `expires` or no `signature`, a repeated one, a malformed one, or a signature no key of `s` made for its method, path and query is a **403** problem+json; one whose signature is good and whose expiry has passed is a **410** that says when it expired. The expiry is read on the app's clock ([`WithClock`](./app.md#withclock)), so a test moves it with `bitetest.Clock`. The 403 does not say which part was wrong, and a forged signature is never answered 410.
+
+The two parameters are the framework's: a Query section or a Provider that reads `expires` or `signature` on the route is refused, and [`RejectUnknownQueryKeys`](./input.md#rejectunknownquerykeys) lets them through. The API document lists them as required query parameters and states 403 and 410; an `ErrorStatus` for either is refused. It works on a WebSocket handshake and on a `Static` route. A request that passes allocates nothing.
+
+It is refused when `s` is nil or has no key, and when the route is given it twice, directly or through a group: a route has one `Signer`, and a route whose links come from two keys gives that `Signer` both.
+
+<!-- compiles: decls -->
+```go
+type downloadIn struct{ Path struct{ ID int64 } }
+
+func download(ctx context.Context, in downloadIn) (string, error) { return "the file", nil }
+
+func downloads(app *bites.App, signer *bites.Signer) {
+	app.Get("/files/{id}", download, bites.SignedBy(signer))
+}
+
+func link(signer *bites.Signer, id int64) (string, error) {
+	return signer.Sign("GET", fmt.Sprintf("/files/%d", id), nil, time.Now().Add(15*time.Minute))
+}
+```
+
+### `SignKeyLen`
+
+```go
+const SignKeyLen = 32
+```
+
+SignKeyLen is the length of a `Signer` key. Generate one with `crypto/rand` and keep it out of the source.

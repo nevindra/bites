@@ -216,6 +216,7 @@ func startWS(t *testing.T, register func(app *bites.App), opts ...bites.Option) 
 	clk := bitetest.NewClock()
 	all := append([]bites.Option{bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil)))}, opts...)
 	app := bites.New(all...)
+	app.Public()
 	register(app)
 	return bitetest.Start(t, app), clk, lb
 }

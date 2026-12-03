@@ -268,7 +268,7 @@ func bodyWrapper(v any) string {
 	switch {
 	case strings.HasPrefix(name, "Raw["):
 		return "give the value it decodes, in.Body.Value, as JSON"
-	case strings.HasPrefix(name, "Form["), strings.HasPrefix(name, "Submitted["):
+	case strings.HasPrefix(name, "Form["):
 		return "a form is not JSON: send the encoded form (url.Values.Encode) in Body with Content-Type application/x-www-form-urlencoded"
 	case strings.HasPrefix(name, "Multipart["), name == "Upload", name == "BodyReader":
 		return "an upload is not JSON: send the bytes in Body with their Content-Type"

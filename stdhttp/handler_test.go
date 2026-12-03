@@ -29,7 +29,9 @@ type user struct {
 }
 
 func quietApp() *bites.App {
-	return bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
+	return app
 }
 
 func getUser(_ context.Context, in userIn) (user, error) {

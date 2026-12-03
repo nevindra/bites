@@ -61,6 +61,7 @@ func startJSON(t *testing.T, clk *bitetest.Clock, register func(*bites.App), opt
 	}
 	opts = append([]bites.Option{bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewJSONHandler(lb, nil)))}, opts...)
 	app := bites.New(opts...)
+	app.Public()
 	register(app)
 	return bitetest.Start(t, app), lb
 }
@@ -97,6 +98,7 @@ func TestTheAccessLogRecordIsTimedAtEndOnTheAppsClockAndHasNoSourceEvenWithAddSo
 	lb := &logBuf{}
 	lg := slog.New(slog.NewJSONHandler(lb, &slog.HandlerOptions{AddSource: true}))
 	app := bites.New(bites.WithClock(clk), bites.WithObserver(bites.AccessLog(bites.AccessLogOptions{Logger: lg})))
+	app.Public()
 	app.Get("/users/{id}", func(ctx context.Context, in GetUser) (User, error) {
 		clk.Advance(2 * time.Second)
 		return getUser(ctx, in)

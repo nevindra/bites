@@ -362,6 +362,7 @@ func TestAnOptBodyThatIsNotSentIsUnsetAndOneThatIsSentIsReadAsAnyBody(t *testing
 
 func TestTheAPIDocumentSaysAnOptBodyIsNotRequired(t *testing.T) {
 	app := bites.New()
+	app.Public()
 	app.Post("/spaces/{id}/restore", restore)
 	app.Post("/c", echo[Create])
 	app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
@@ -1000,6 +1001,7 @@ type foreignUUIDIn struct {
 func TestAUUIDOfAnotherPackageWithNoFormatIsNamedAtStartWithTheOptionThatGivesItOne(t *testing.T) {
 	var logs bytes.Buffer
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
+	app.Public()
 	h := func(_ context.Context, in foreignUUIDIn) (bites.NoContent, error) { return bites.NoContent{}, nil }
 	app.Get("/spaces/{id}", h)
 	app.Delete("/spaces/{id}", h)
@@ -1017,6 +1019,7 @@ func TestAUUIDOfAnotherPackageWithNoFormatIsNamedAtStartWithTheOptionThatGivesIt
 
 	logs.Reset()
 	app = bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(&logs, nil))), bites.WithTextFormat[testuuid.UUID]("uuid"))
+	app.Public()
 	app.Get("/spaces/{id}", h)
 	srv = bitetest.Start(t, app)
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/spaces/nope"}); r.Status != 400 || !strings.Contains(r.Text(), "expected a UUID") {

@@ -213,3 +213,16 @@ func TestHealthReadinessTheDocumentAndTheDocsPage(t *testing.T) {
 }
 
 var _ = bites.New
+
+func TestATokenWithoutTheWriteScopeReadsTheCatalogAndCannotChangeIt(t *testing.T) {
+	srv, _ := start(t)
+	tok := jwttest.Token(t, secret, "k1", map[string]any{"sub": "bob", "scope": "read", "exp": time.Now().Add(time.Hour).Unix()})
+	r := srv.Do(bitetest.Request{Method: "POST", Target: "/products", JSON: product("Lamp", "LMP-0001", 19.5),
+		Header: map[string][]string{"Authorization": {"Bearer " + tok}}})
+	if r.Status != 403 || !strings.Contains(r.Text(), "write scope") {
+		t.Fatalf("a read-only token creating a product: %d %s", r.Status, r.Text())
+	}
+	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/products"}); r.Status != 200 {
+		t.Fatalf("reading the catalog with no token: %d %s", r.Status, r.Text())
+	}
+}

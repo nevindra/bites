@@ -22,6 +22,7 @@ func startEcho(t *testing.T, closed chan bites.CloseInfo) (*bitetest.Server, *bi
 	t.Helper()
 	clk := bitetest.NewClock()
 	app := bites.New(bites.WithClock(clk))
+	app.Public()
 	app.WebSocket("/rooms/{id}", func(_ context.Context, _ in, s *bites.Socket[out]) (bites.Inbox[msg], error) {
 		return bites.Inbox[msg]{
 			OnMessage: func(_ context.Context, m msg) error { return s.Send(out{Text: m.Text}) },
@@ -142,6 +143,7 @@ type camelMsg struct{ ItemName string }
 func TestSendJSONWritesTheRoutesOwnTypeUnderTheAppsNamingPolicy(t *testing.T) {
 	for name, opts := range map[string][]bites.Option{"SnakeCase": nil, "CamelCase": {bites.WithNaming(bites.CamelCase)}} {
 		app := bites.New(append([]bites.Option{bites.WithClock(bitetest.NewClock())}, opts...)...)
+		app.Public()
 		app.WebSocket("/echo", func(_ context.Context, _ struct{}, s *bites.Socket[camelMsg]) (bites.Inbox[camelMsg], error) {
 			return bites.Inbox[camelMsg]{OnMessage: func(_ context.Context, m camelMsg) error { return s.Send(m) }}, nil
 		})
@@ -159,6 +161,7 @@ func TestQuietPassesForASocketTheTopicDidNotReachAndFailsNamingAMessageThatArriv
 	var members bites.Topic[out]
 	f := &fakeTB{TB: t}
 	app := bites.New()
+	app.Public()
 	app.WebSocket("/rooms/{id}", func(_ context.Context, r in, s *bites.Socket[out]) (bites.Inbox[msg], error) {
 		if r.Path.ID == 1 {
 			members.Subscribe(s)
@@ -189,6 +192,7 @@ func TestQuietPassesForASocketTheTopicDidNotReachAndFailsNamingAMessageThatArriv
 func TestPendingReturnsTheDataMessagesQueuedInOrderAndRemovesThemFromWhatIsLeftToRead(t *testing.T) {
 	var all bites.Topic[out]
 	app := bites.New()
+	app.Public()
 	app.WebSocket("/rooms/{id}", func(_ context.Context, _ in, s *bites.Socket[out]) (bites.Inbox[msg], error) {
 		all.Subscribe(s)
 		return bites.Inbox[msg]{}, nil
@@ -222,6 +226,7 @@ func TestPendingReturnsTheDataMessagesQueuedInOrderAndRemovesThemFromWhatIsLeftT
 func TestPendingReturnsAClosePastTheDataBeforeItAsTheLastMessage(t *testing.T) {
 	sockets := make(chan *bites.Socket[out], 1)
 	app := bites.New()
+	app.Public()
 	app.WebSocket("/rooms/{id}", func(_ context.Context, _ in, s *bites.Socket[out]) (bites.Inbox[msg], error) {
 		sockets <- s
 		return bites.Inbox[msg]{}, nil
@@ -244,6 +249,7 @@ func TestQuietPassesTooEarlyForAFrameAnAsyncBrokerHasNotDeliveredAndAReadOfTheEx
 	bus.Async()
 	topic := bites.NewTopic[out]("room.1", bus, bites.TopicOptions{})
 	app := bites.New()
+	app.Public()
 	app.WebSocket("/rooms/{id}", func(_ context.Context, _ in, s *bites.Socket[out]) (bites.Inbox[msg], error) {
 		topic.Subscribe(s)
 		return bites.Inbox[msg]{}, nil
@@ -299,6 +305,7 @@ func (serverFrame) Discriminator() string { return "type" }
 func TestAWebSocketMessageReadsIntoATaggedUnionWithTheAppsCodecWhateverVariantArrives(t *testing.T) {
 	clk := bitetest.NewClock()
 	app := bites.New(bites.WithClock(clk))
+	app.Public()
 	app.WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[serverFrame]) (bites.Inbox[clientFrame], error) {
 		return bites.Inbox[clientFrame]{OnMessage: func(_ context.Context, f clientFrame) error {
 			j, _ := f.Join.Get()

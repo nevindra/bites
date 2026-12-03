@@ -1,0 +1,957 @@
+package pg
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"go/parser"
+	"go/token"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/bitetest"
+)
+
+var ctx = context.Background()
+
+// The tests run in a schema of their own process, made by TestMain and dropped at the end, and
+// reach it through the pool's search_path, so the declarations below name the tables unqualified
+// as an application does, and a run with -race beside a run without does not meet it.
+var (
+	pool   *pgxpool.Pool
+	schema = fmt.Sprintf("pgtest_%d", os.Getpid())
+	noDB   string
+)
+
+const tables = `
+CREATE TABLE users (
+	id         bigserial PRIMARY KEY,
+	email      text NOT NULL,
+	name       text NOT NULL,
+	age        integer,
+	created_at timestamptz NOT NULL DEFAULT now(),
+	CONSTRAINT users_email_key UNIQUE (email)
+);
+CREATE TABLE orders (
+	id         bigserial PRIMARY KEY,
+	user_id    bigint NOT NULL REFERENCES users (id),
+	total      bigint NOT NULL CONSTRAINT orders_total_check CHECK (total >= 0),
+	note       text,
+	created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX orders_user_created ON orders (user_id, created_at, id);
+CREATE TABLE accounts (
+	id      bigint PRIMARY KEY,
+	balance bigint NOT NULL
+);
+`
+
+func TestMain(m *testing.M) {
+	u := os.Getenv("BITES_PG_URL")
+	if u == "" {
+		noDB = "BITES_PG_URL names no Postgres, so this test that needs one is skipped; for example BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres"
+		os.Exit(m.Run())
+	}
+	admin, err := pgxpool.New(ctx, u)
+	if err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
+	if _, err := admin.Exec(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE; CREATE SCHEMA `+schema+`; SET search_path = `+schema+`;`+tables); err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
+	cfg, _ := pgxpool.ParseConfig(u)
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	pool, err = pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
+	code := m.Run()
+	pool.Close()
+	admin.Exec(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
+	admin.Close()
+	os.Exit(code)
+}
+
+// begin is the test's own transaction, rolled back when it ends (pgtest.Begin, which cannot be
+// imported here without a cycle).
+func begin(t *testing.T) DB {
+	t.Helper()
+	if noDB != "" {
+		t.Skip(noDB)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { tx.Rollback(context.Background()) })
+	return tx
+}
+
+type User struct {
+	ID        int64 `db:",default"`
+	Email     string
+	Name      string
+	Age       bites.Opt[int]
+	CreatedAt time.Time `db:",default"`
+}
+
+type OrderRow struct {
+	ID        int64 `db:",default"`
+	UserID    int64
+	Total     int64
+	Note      bites.Opt[string]
+	CreatedAt time.Time `db:",default"`
+}
+
+type Account struct {
+	ID      int64
+	Balance int64
+}
+
+var (
+	users    = NewTable[User]("users")
+	orders   = NewTable[OrderRow]("orders")
+	accounts = NewTable[Account]("accounts")
+
+	findUser     = NewQuery[User](`SELECT id, email, name, age, created_at FROM users WHERE id = $1`)
+	usersNamed   = NewQuery[User](`SELECT id, email, name, age, created_at FROM users WHERE name = $1 ORDER BY id`)
+	countUsers   = NewQuery[int64](`SELECT count(*) FROM users`)
+	usersByAge   = NewQuery[User](`SELECT id, email, name, age, created_at FROM users WHERE ($1::int IS NULL OR age = $1) ORDER BY id`)
+	lockAccount  = NewQuery[Account](`SELECT id, balance FROM accounts WHERE id = $1 FOR UPDATE`)
+	lockNowait   = NewQuery[Account](`SELECT id, balance FROM accounts WHERE id = $1 FOR UPDATE NOWAIT`)
+	deleteUser   = NewStatement(`DELETE FROM users WHERE id = $1`)
+	renameAll    = NewStatement(`UPDATE users SET name = $1 WHERE name = $2`)
+	serializeErr = NewStatement(`DO $$ BEGIN RAISE EXCEPTION 'busy' USING ERRCODE = '40001'; END $$`)
+	ordersOf     = NewFeed[OrderRow](`SELECT id, user_id, total, note, created_at FROM orders WHERE user_id = $1`, Desc("created_at", "id"))
+	ordersByID   = NewPage[OrderRow](`SELECT id, user_id, total, note, created_at FROM orders WHERE user_id = $1`, Asc("id"))
+)
+
+func mustInsertUser(t *testing.T, db DB, email, name string) User {
+	t.Helper()
+	u, err := users.Insert(ctx, db, User{Email: email, Name: name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
+}
+
+func mustContain(t *testing.T, err error, parts ...string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("no error; want one containing %q", parts)
+	}
+	for _, p := range parts {
+		if !strings.Contains(err.Error(), p) {
+			t.Errorf("the error %q does not contain %q", err, p)
+		}
+	}
+}
+
+// ---- reading
+
+func TestOneReadsTheRowIntoTheStructByTheSnakeCaseOfEachField(t *testing.T) {
+	t.Parallel()
+	db := begin(t)
+	in := mustInsertUser(t, db, "ana@example.com", "Ana")
+	got, err := findUser.One(ctx, db, in.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != in.ID || got.Email != "ana@example.com" || got.Name != "Ana" || got.CreatedAt.IsZero() || got.Age.IsSet() {
+		t.Fatalf("One = %+v", got)
+	}
+}
+
+func TestOneWithNoRowIsErrNotFoundAndAnswers404WithoutTheSQL(t *testing.T) {
+	t.Parallel()
+	db := begin(t)
+	_, err := findUser.One(ctx, db, int64(-1))
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v; want ErrNotFound", err)
+	}
+	mustContain(t, err, "pg_test.go:", "pg.NewQuery[pg.User]", "SELECT id, email")
+	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
+	app.Get("/users/{id}", func(ctx context.Context, in struct{ Path struct{ ID int64 } }) (User, error) {
+		return findUser.One(ctx, db, in.Path.ID)
+	})
+	r := bitetest.Start(t, app).Do(bitetest.Request{Method: "GET", Target: "/users/12345"})
+	if r.Status != 404 || !strings.Contains(r.Text(), `"detail":"not found"`) || strings.Contains(r.Text(), "SELECT") {
+		t.Fatalf("answer %d %s; want a 404 problem+json without the SQL", r.Status, r.Text())
+	}
+}
+
+func TestOneWithMoreThanOneRowIsAnErrorAndNotTheFirstRow(t *testing.T) {
+	t.Parallel()
+	db := begin(t)
+	mustInsertUser(t, db, "a@x", "Twin")
+	mustInsertUser(t, db, "b@x", "Twin")
+	u, err := usersNamed.One(ctx, db, "Twin")
+	mustContain(t, err, "more than one row", "read the rows with All")
+	if u.ID != 0 {
+		t.Fatalf("One returned a row with the error: %+v", u)
+	}
+}
+
+func TestAllReturnsEveryRowInOrderAndAnEmptySliceForNone(t *testing.T) {
+	t.Parallel()
+	db := begin(t)
+	none, err := usersNamed.All(ctx, db, "Nobody")
+	if err != nil || none == nil || len(none) != 0 {
+		t.Fatalf("All = %v, %v; want an empty non-nil slice", none, err)
+	}
+	a := mustInsertUser(t, db, "1@x", "Same")
+	b := mustInsertUser(t, db, "2@x", "Same")
+	all, err := usersNamed.All(ctx, db, "Same")
+	if err != nil || len(all) != 2 || all[0].ID != a.ID || all[1].ID != b.ID {
+		t.Fatalf("All = %+v, %v", all, err)
+	}
+}
+
+func TestAScalarQueryReadsItsOneColumn(t *testing.T) {
+	t.Parallel()
+	db := begin(t)
+	mustInsertUser(t, db, "s@x", "S")
+	n, err := countUsers.One(ctx, db)
+	if err != nil || n < 1 {
+		t.Fatalf("count = %d, %v", n, err)
+	}
+}
+
+type userNoAge struct {
+	ID    int64
+	Email string
+}
+
+type userWithNickname struct {
+	ID       int64
+	Email    string
+	Nickname string
+}
+
+type userAgeText struct {
+	ID  int64
+	Age int
+}
+
+func TestAColumnTheTypeHasNoFieldForIsAnErrorNamingTheDeclarationTheColumnAndTheType(t *testing.T) {
+	db := begin(t)
+	q := NewQuery[userNoAge](`SELECT id, email, age FROM users`)
+	mustInsertUser(t, db, "c@x", "C")
+	_, err := q.All(ctx, db)
+	mustContain(t, err, "pg_test.go:", `answers the column "age"`, "pg.userNoAge has no field", `db:"age"`)
+}
+
+func TestAFieldNoColumnFillsIsAnErrorNamingTheField(t *testing.T) {
+	db := begin(t)
+	q := NewQuery[userWithNickname](`SELECT id, email FROM users`)
+	mustInsertUser(t, db, "d@x", "D")
+	_, err := q.All(ctx, db)
+	mustContain(t, err, `answers no column "nickname" for userWithNickname.Nickname`, `db:"-"`)
+}
+
+func TestAColumnThatCannotBeReadIntoItsFieldNamesTheColumnAndTheField(t *testing.T) {
+	db := begin(t)
+	mustInsertUser(t, db, "e@x", "E") // age is NULL
+	q := NewQuery[userAgeText](`SELECT id, age FROM users WHERE email = 'e@x'`)
+	_, err := q.One(ctx, db)
+	mustContain(t, err, `the column "age" cannot be read into userAgeText.Age (int)`, "bites.Opt")
+	q2 := NewQuery[userAgeText](`SELECT id, name AS age FROM users WHERE email = 'e@x'`)
+	_, err = q2.One(ctx, db)
+	mustContain(t, err, `the column "age" cannot be read into userAgeText.Age (int)`, "cast the column")
+}
+
+func TestAnOptFieldIsAbsentForNullAndAnOptArgumentIsNullWhenAbsent(t *testing.T) {
+	t.Parallel()
+	db := begin(t)
+	young, err := users.Insert(ctx, db, User{Email: "y@x", Name: "Young", Age: bites.Some(20)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustInsertUser(t, db, "n@x", "NoAge")
+	if a, ok := young.Age.Get(); !ok || a != 20 {
+		t.Fatalf("Age = %v; want 20", young.Age)
+	}
+	only20, err := usersByAge.All(ctx, db, bites.Some(20))
+	if err != nil || len(only20) != 1 || only20[0].ID != young.ID {
+		t.Fatalf("by age 20 = %+v, %v", only20, err)
+	}
+	every, err := usersByAge.All(ctx, db, bites.Opt[int]{})
+	if err != nil || len(every) < 2 {
+		t.Fatalf("an absent filter read %d rows, %v; want every row", len(every), err)
+	}
+}
+
+func TestTheNumberOfArgumentsIsCheckedAgainstThePlaceholdersBeforeSending(t *testing.T) {
+	t.Parallel()
+	db := begin(t)
+	_, err := findUser.One(ctx, db)
+	mustContain(t, err, "takes 1 arguments ($1 to $1) and was given 0")
+	_, err = renameAll.Exec(ctx, db, "x")
+	mustContain(t, err, "takes 2 arguments", "was given 1")
+}
+
+func TestReadSQLFindsPlaceholdersAndLocksOnlyOutsideLiteralsQuotedNamesAndComments(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		sql     string
+		params  int
+		lock    string
+		problem string
+	}{
+		{`SELECT $1, $2::int`, 2, "", ""},
+		{`SELECT '$3', "$4", $1 -- $5`, 1, "", ""},
+		{`SELECT /* $9 /* nested $8 */ still */ $2`, 2, "", ""},
+		{`SELECT $tag$ $7 FOR UPDATE $tag$, $$ $6 $$, $1`, 1, "", ""},
+		{`SELECT E'it\'s $4', 'it''s $5', a$1 FROM t`, 0, "", ""},
+		{`SELECT * FROM t WHERE id = $1 FOR UPDATE`, 1, "FOR UPDATE", ""},
+		{`SELECT * FROM t for no key update skip locked`, 0, "FOR NO KEY UPDATE", ""},
+		{`SELECT * FROM t FOR KEY SHARE NOWAIT`, 0, "FOR KEY SHARE", ""},
+		{`SELECT * FROM t FOR SHARE`, 0, "FOR SHARE", ""},
+		{`SELECT 'for update' -- FOR UPDATE`, 0, "", ""},
+		{`SELECT substring(name FOR 3) FROM t`, 0, "", ""},
+		{`SELECT 'open`, 0, "", "a string literal ' is never closed"},
+		{`SELECT "open`, 0, "", `a quoted name " is never closed`},
+		{`SELECT /* open`, 0, "", "a /* comment is never closed"},
+		{`SELECT $x$ open`, 0, "", "a dollar-quoted string $x$ is never closed"},
+	} {
+		f := readSQL(c.sql)
+		if f.params != c.params || f.lock != c.lock || f.problem != c.problem {
+			t.Errorf("readSQL(%q) = %+v; want params %d, lock %q, problem %q", c.sql, f, c.params, c.lock, c.problem)
+		}
+	}
+}
+
+func TestARowLockOutsideATransactionIsRefusedWithTheAdvice(t *testing.T) {
+	if noDB != "" {
+		t.Skip(noDB)
+	}
+	t.Parallel()
+	_, err := lockAccount.One(ctx, pool, int64(1))
+	mustContain(t, err, "takes a row lock (FOR UPDATE)", "run it inside pg.Tx")
+	db := begin(t)
+	if _, err := accounts.Insert(ctx, db, Account{ID: 1, Balance: 10}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lockAccount.One(ctx, db, int64(1)); err != nil {
+		t.Fatalf("a lock inside a transaction: %v", err)
+	}
+}
+
+// ---- writing
+
+func TestInsertLeavesOutAZeroDefaultFieldAndReturnsTheStoredRow(t *testing.T) {
+	t.Parallel()
+	db := begin(t)
+	u := mustInsertUser(t, db, "i@x", "I")
+	if u.ID == 0 || u.CreatedAt.IsZero() {
+		t.Fatalf("Insert returned %+v; want the id and created_at the database gave", u)
+	}
+	at := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	v, err := users.Insert(ctx, db, User{ID: 777777, Email: "j@x", Name: "J", CreatedAt: at})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.ID != 777777 || !v.CreatedAt.Equal(at) {
+		t.Fatalf("a set default field was not written: %+v", v)
+	}
+}
+
+func TestUpdateWritesEveryFieldButTheKeyAndAMissingRowIsErrNotFound(t *testing.T) {
+	t.Parallel()
+	db := begin(t)
+	u := mustInsertUser(t, db, "u@x", "Before")
+	created := u.CreatedAt
+	u.Name, u.Age, u.CreatedAt = "After", bites.Some(31), time.Time{}
+	got, err := users.Update(ctx, db, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "After" || got.Age.Or(0) != 31 || !got.CreatedAt.Equal(created) {
+		t.Fatalf("Update = %+v; want the new name and age, and created_at kept", got)
+	}
+	_, err = users.Update(ctx, db, User{ID: -5, Email: "z@x", Name: "Z"})
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Update of a missing row = %v; want ErrNotFound", err)
+	}
+	n, err := deleteUser.Exec(ctx, db, u.ID)
+	if err != nil || n != 1 {
+		t.Fatalf("Exec = %d, %v; want 1 row", n, err)
+	}
+}
+
+// newWriteApp is an app whose routes write through db, as an application's would.
+func newWriteApp(db DB) *bites.App {
+	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
+	g := app.Group("/api", bites.ErrorStatus[Violation](409), bites.ErrorStatus[Violation](422))
+	g.Post("/users", func(ctx context.Context, in struct{ Body User }) (bites.Created[User], error) {
+		var out User
+		err := Tx(ctx, db, TxOptions{}, func(tx DB) error {
+			var err error
+			out, err = users.Insert(ctx, tx, in.Body)
+			return err
+		})
+		return bites.Created[User]{Body: out}, err
+	})
+	g.Post("/orders", func(ctx context.Context, in struct{ Body OrderRow }) (bites.Created[OrderRow], error) {
+		var out OrderRow
+		err := Tx(ctx, db, TxOptions{}, func(tx DB) error {
+			var err error
+			out, err = orders.Insert(ctx, tx, in.Body)
+			return err
+		})
+		return bites.Created[OrderRow]{Body: out}, err
+	})
+	return app
+}
+
+func TestADuplicateIsA409AndAMissingReferredRowA422CarryingTheConstraintAndColumnsAndNoValues(t *testing.T) {
+	t.Parallel()
+	db := begin(t)
+	srv := bitetest.Start(t, newWriteApp(db))
+	if r := srv.Do(bitetest.Request{Method: "POST", Target: "/api/users", JSON: User{Email: "dup@secret.example", Name: "A"}}); r.Status != 201 {
+		t.Fatalf("first insert: %d %s", r.Status, r.Text())
+	}
+	r := srv.Do(bitetest.Request{Method: "POST", Target: "/api/users", JSON: User{Email: "dup@secret.example", Name: "B"}})
+	if r.Status != 409 || !strings.Contains(r.Text(), `"constraint":"users_email_key"`) || !strings.Contains(r.Text(), `"columns":["email"]`) || strings.Contains(r.Text(), "secret") {
+		t.Fatalf("duplicate: %d %s; want a 409 naming users_email_key and email, without the value", r.Status, r.Text())
+	}
+	r = srv.Do(bitetest.Request{Method: "POST", Target: "/api/orders", JSON: OrderRow{UserID: 999999, Total: 1}})
+	if r.Status != 422 || !strings.Contains(r.Text(), `"constraint":"orders_user_id_fkey"`) || !strings.Contains(r.Text(), `"columns":["user_id"]`) || strings.Contains(r.Text(), "999999") {
+		t.Fatalf("missing user: %d %s; want a 422 naming orders_user_id_fkey", r.Status, r.Text())
+	}
+	_, err := users.Insert(ctx, pool, User{Email: "dup2@x", Name: "C"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM users WHERE email = 'dup2@x'`) })
+	_, err = users.Insert(ctx, pool, User{Email: "dup2@x", Name: "D"})
+	var ce *ConstraintError
+	if !errors.As(err, &ce) || ce.Kind != KindUnique || ce.Table != "users" || ce.Constraint != "users_email_key" || len(ce.Columns) != 1 || ce.Columns[0] != "email" {
+		t.Fatalf("errors.As = %+v from %v", ce, err)
+	}
+	mustContain(t, err, "unique violation of users_email_key on users (email)", `pg.NewTable[pg.User]("users").Insert`)
+}
+
+func TestADeleteOfAReferredRowIsA409AndNotNullOrCheckIsA500(t *testing.T) {
+	t.Parallel()
+	db := begin(t)
+	u := mustInsertUser(t, db, "ref@x", "R")
+	if _, err := orders.Insert(ctx, db, OrderRow{UserID: u.ID, Total: 5}); err != nil {
+		t.Fatal(err)
+	}
+	var ce *ConstraintError
+	err := Tx(ctx, db, TxOptions{}, func(tx DB) error { _, err := deleteUser.Exec(ctx, tx, u.ID); return err })
+	if !errors.As(err, &ce) || ce.Kind != KindReferenced {
+		t.Fatalf("delete of a referred user = %v; want KindReferenced", err)
+	}
+	if se := statusOf(err); se == nil || se.Status != 409 {
+		t.Fatalf("status %v; want 409", se)
+	}
+	err = Tx(ctx, db, TxOptions{}, func(tx DB) error { _, err := orders.Insert(ctx, tx, OrderRow{UserID: u.ID, Total: -1}); return err })
+	if !errors.As(err, &ce) || ce.Kind != KindCheck || ce.Constraint != "orders_total_check" {
+		t.Fatalf("a negative total = %v; want KindCheck", err)
+	}
+	if se := statusOf(err); se != nil {
+		t.Fatalf("a check violation carries the status %d; want none, a 500", se.Status)
+	}
+	nullName := NewStatement(`INSERT INTO users (email, name) VALUES ($1, NULL)`)
+	err = Tx(ctx, db, TxOptions{}, func(tx DB) error { _, err := nullName.Exec(ctx, tx, "nn@x"); return err })
+	if !errors.As(err, &ce) || ce.Kind != KindNotNull || ce.Constraint != "name" || statusOf(err) != nil {
+		t.Fatalf("a NULL name = %v; want KindNotNull with no status", err)
+	}
+}
+
+// statusOf is the status error the app would answer err with, as the core finds it.
+func statusOf(err error) *bites.StatusError {
+	var se *bites.StatusError
+	if errors.As(err, &se) {
+		return se
+	}
+	return nil
+}
+
+// ---- transactions
+
+func TestTxCommitsWhenTheFunctionReturnsNilAndRollsBackOnAnErrorOrAPanic(t *testing.T) {
+	if noDB != "" {
+		t.Skip(noDB)
+	}
+	t.Parallel()
+	email := func(s string) string { return s + strconv.Itoa(os.Getpid()) + "@tx" }
+	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM users WHERE email LIKE '%@tx'`) })
+	err := Tx(ctx, pool, TxOptions{}, func(tx DB) error { _, err := users.Insert(ctx, tx, User{Email: email("kept"), Name: "K"}); return err })
+	if err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("boom")
+	err = Tx(ctx, pool, TxOptions{}, func(tx DB) error {
+		users.Insert(ctx, tx, User{Email: email("gone"), Name: "G"})
+		return boom
+	})
+	if err != boom {
+		t.Fatalf("Tx = %v; want fn's own error", err)
+	}
+	func() {
+		defer func() {
+			if p := recover(); p != "panicked" {
+				t.Fatalf("recover = %v; want the panic to go on", p)
+			}
+		}()
+		Tx(ctx, pool, TxOptions{}, func(tx DB) error {
+			users.Insert(ctx, tx, User{Email: email("panic"), Name: "P"})
+			panic("panicked")
+		})
+	}()
+	cancelled, cancel := context.WithCancel(ctx)
+	err = Tx(cancelled, pool, TxOptions{}, func(tx DB) error {
+		users.Insert(cancelled, tx, User{Email: email("cancel"), Name: "C"})
+		cancel()
+		return context.Canceled
+	})
+	if err != context.Canceled {
+		t.Fatalf("Tx = %v", err)
+	}
+	var n int
+	pool.QueryRow(ctx, `SELECT count(*) FROM users WHERE email IN ($1, $2, $3, $4)`, email("kept"), email("gone"), email("panic"), email("cancel")).Scan(&n)
+	if n != 1 {
+		t.Fatalf("%d rows kept; want the committed one only", n)
+	}
+}
+
+func TestTxInsideATransactionIsASavepointThatRollsBackAlone(t *testing.T) {
+	t.Parallel()
+	db := begin(t)
+	outer := mustInsertUser(t, db, "outer@x", "O")
+	err := Tx(ctx, db, TxOptions{}, func(tx DB) error {
+		users.Insert(ctx, tx, User{Email: "inner@x", Name: "I"})
+		_, err := users.Insert(ctx, tx, User{Email: "outer@x", Name: "dup"})
+		return err
+	})
+	var ce *ConstraintError
+	if !errors.As(err, &ce) {
+		t.Fatalf("Tx = %v; want the duplicate", err)
+	}
+	if _, err := findUser.One(ctx, db, outer.ID); err != nil {
+		t.Fatalf("the outer transaction was lost with the savepoint: %v", err)
+	}
+	inner, _ := usersNamed.All(ctx, db, "I")
+	if len(inner) != 0 {
+		t.Fatal("the savepoint's insert was kept")
+	}
+	err = Tx(ctx, db, TxOptions{Isolation: Serializable}, func(tx DB) error { return nil })
+	mustContain(t, err, "a transaction inside a transaction", "pg.TxOptions{}")
+	err = Tx(ctx, db, TxOptions{}, func(tx DB) error {
+		users.Insert(ctx, tx, User{Email: "outer@x", Name: "swallowed"})
+		return nil
+	})
+	mustContain(t, err, "the savepoint was rolled back", "return the statement's error from fn")
+	if _, err := findUser.One(ctx, db, outer.ID); err != nil {
+		t.Fatalf("the outer transaction was lost: %v", err)
+	}
+}
+
+func TestATransactionWithOptionsIsReadOnlyAndSerializable(t *testing.T) {
+	if noDB != "" {
+		t.Skip(noDB)
+	}
+	t.Parallel()
+	level := NewQuery[string](`SELECT current_setting('transaction_isolation')`)
+	err := Tx(ctx, pool, TxOptions{Isolation: Serializable, ReadOnly: true}, func(tx DB) error {
+		l, err := level.One(ctx, tx)
+		if err != nil || l != "serializable" {
+			t.Errorf("isolation %q, %v", l, err)
+		}
+		_, err = users.Insert(ctx, tx, User{Email: "ro@x", Name: "RO"})
+		return err
+	})
+	mustContain(t, err, "read-only transaction")
+}
+
+func TestASerializationFailureAndALockNotAvailableAreErrContentionAnswering503WithRetryAfter(t *testing.T) {
+	if noDB != "" {
+		t.Skip(noDB)
+	}
+	t.Parallel()
+	_, err := serializeErr.Exec(ctx, pool)
+	if !errors.Is(err, ErrContention) {
+		t.Fatalf("40001 = %v; want ErrContention", err)
+	}
+	if se := statusOf(err); se == nil || se.Status != 503 {
+		t.Fatalf("status %v; want 503", se)
+	}
+	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
+	app.Post("/busy", func(ctx context.Context, in struct{}) (bites.NoContent, error) {
+		_, err := serializeErr.Exec(ctx, pool)
+		return bites.NoContent{}, err
+	})
+	r := bitetest.Start(t, app).Do(bitetest.Request{Method: "POST", Target: "/busy"})
+	if r.Status != 503 || r.Get("retry-after") != "1" {
+		t.Fatalf("answer %d retry-after %q; want 503 with Retry-After 1", r.Status, r.Get("retry-after"))
+	}
+	id := int64(os.Getpid())
+	pool.Exec(ctx, `INSERT INTO accounts VALUES ($1, 0) ON CONFLICT DO NOTHING`, id)
+	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM accounts WHERE id = $1`, id) })
+	holder, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Rollback(ctx)
+	if _, err := lockAccount.One(ctx, holder, id); err != nil {
+		t.Fatal(err)
+	}
+	err = Tx(ctx, pool, TxOptions{}, func(tx DB) error { _, err := lockNowait.One(ctx, tx, id); return err })
+	if !errors.Is(err, ErrContention) {
+		t.Fatalf("NOWAIT on a held row = %v; want ErrContention", err)
+	}
+}
+
+// ---- pages
+
+func TestAFeedPagesInKeysetOrderAndItsLastPageHasNoNext(t *testing.T) {
+	t.Parallel()
+	db := begin(t)
+	u := mustInsertUser(t, db, "feed@x", "F")
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := range 5 {
+		// two orders share each time, so the id decides between them
+		if _, err := orders.Insert(ctx, db, OrderRow{UserID: u.ID, Total: int64(i), CreatedAt: base.Add(time.Duration(i/2) * time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var seen []int64
+	after := bites.Opt[Cursor]{}
+	for page := 0; ; page++ {
+		got, err := ordersOf.Fetch(ctx, db, after, 2, u.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, o := range got.Items {
+			seen = append(seen, o.Total)
+		}
+		c, ok := got.Next.Get()
+		if !ok {
+			break
+		}
+		if page > 5 {
+			t.Fatal("the feed never ended")
+		}
+		after = bites.Some(c)
+	}
+	if fmt.Sprint(seen) != "[4 3 2 1 0]" {
+		t.Fatalf("read %v; want [4 3 2 1 0], newest first with the id deciding a tie", seen)
+	}
+}
+
+func TestATamperedCursorIsA400AndNeverA500(t *testing.T) {
+	t.Parallel()
+	db := begin(t)
+	u := mustInsertUser(t, db, "tamper@x", "T")
+	for range 3 {
+		orders.Insert(ctx, db, OrderRow{UserID: u.ID, Total: 1})
+	}
+	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
+	type listQuery struct {
+		After bites.Opt[Cursor]
+		Limit Limit
+	}
+	app.Get("/users/{id}/orders", func(ctx context.Context, in struct {
+		Path  struct{ ID int64 }
+		Query listQuery
+	}) (Items[OrderRow], error) {
+		return ordersOf.Fetch(ctx, db, in.Query.After, in.Query.Limit, in.Path.ID)
+	})
+	srv := bitetest.Start(t, app)
+	base := "/users/" + strconv.FormatInt(u.ID, 10) + "/orders?limit=1"
+	var first Items[OrderRow]
+	r := srv.Do(bitetest.Request{Method: "GET", Target: base})
+	if r.Status != 200 || r.JSON(&first) != nil || !first.Next.IsSet() {
+		t.Fatalf("first page: %d %s", r.Status, r.Text())
+	}
+	other := foreignCursor(t)
+	for _, bad := range []string{"not*base64", "bm90IGpzb24", "WyJ4Il0", other, strings.Repeat("A", 2000)} {
+		r := srv.Do(bitetest.Request{Method: "GET", Target: base + "&after=" + bad})
+		if r.Status != 400 {
+			t.Errorf("after=%s: %d %s; want a 400", bad, r.Status, r.Text())
+		}
+	}
+	r = srv.Do(bitetest.Request{Method: "GET", Target: base + "&after=bad*"})
+	if !strings.Contains(r.Text(), "query.after") {
+		t.Errorf("a cursor that is not base64url does not name the parameter: %s", r.Text())
+	}
+	r = srv.Do(bitetest.Request{Method: "GET", Target: "/users/1/orders?limit=500"})
+	if r.Status != 400 || !strings.Contains(r.Text(), "query.limit") {
+		t.Errorf("limit=500: %d %s; want a 400 naming query.limit", r.Status, r.Text())
+	}
+}
+
+// foreignCursor is a cursor of the right shape made by another list: its tag is not ordersOf's.
+func foreignCursor(t *testing.T) string {
+	f := NewFeed[OrderRow](`SELECT id, user_id, total, note, created_at FROM orders`, Desc("created_at", "id"))
+	c, err := f.encode(OrderRow{ID: 1, CreatedAt: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(c)
+}
+
+func TestAPageCountsTheTotalInTheSameStatementAndPastTheLastRow(t *testing.T) {
+	t.Parallel()
+	db := begin(t)
+	u := mustInsertUser(t, db, "page@x", "P")
+	for i := range 5 {
+		orders.Insert(ctx, db, OrderRow{UserID: u.ID, Total: int64(i)})
+	}
+	p, err := ordersByID.Fetch(ctx, db, 2, 2, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Total != 5 || p.Offset != 2 || len(p.Items) != 2 || p.Items[0].Total != 2 {
+		t.Fatalf("page = %+v; want rows 2 and 3 of 5", p)
+	}
+	past, err := ordersByID.Fetch(ctx, db, 50, 2, u.ID)
+	if err != nil || past.Total != 5 || len(past.Items) != 0 || past.Items == nil {
+		t.Fatalf("past the end = %+v, %v; want no rows and the total 5", past, err)
+	}
+}
+
+// ADR 0099: the Feed's wrapping is flattened by Postgres, so the index on (user_id, created_at, id)
+// serves the page after a cursor. With sequential scans off the planner shows it can use the index
+// through the subquery; docs/research/pg-keyset-plan/ has the plan on a table of 200000 rows with
+// the planner left as it is.
+func TestTheFeedsWrappedQueryIsServedByTheIndex(t *testing.T) {
+	t.Parallel()
+	db := begin(t)
+	if _, err := db.Exec(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.Query(ctx, `EXPLAIN `+ordersOf.after, int64(1), time.Now(), int64(1), int64(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan []string
+	for rows.Next() {
+		var line string
+		rows.Scan(&line)
+		plan = append(plan, line)
+	}
+	rows.Close()
+	text := strings.Join(plan, "\n")
+	if !strings.Contains(text, "orders_user_created") || strings.Contains(text, "Subquery Scan") {
+		t.Fatalf("the plan does not use the index through the subquery:\n%s", text)
+	}
+}
+
+// ---- Check
+
+// withOnly runs fn with the registry holding only the given declarations, so a test of Check sees
+// what it declared and not the other tests'.
+var registryLock sync.Mutex
+
+func withOnly(t *testing.T, ds []declared, fn func()) {
+	registryLock.Lock()
+	defer registryLock.Unlock()
+	registry.mu.Lock()
+	saved := registry.list
+	registry.list = ds
+	registry.mu.Unlock()
+	defer func() {
+		registry.mu.Lock()
+		registry.list = saved
+		registry.mu.Unlock()
+	}()
+	fn()
+}
+
+type wrongTypes struct {
+	ID    int64
+	Email int64
+}
+
+type missingColumn struct {
+	ID       int64
+	Email    string
+	Name     string
+	Nickname string
+}
+
+type defaultWithout struct {
+	ID      int64
+	Balance int64 `db:",default"`
+}
+
+type lacksNotNull struct {
+	ID    int64 `db:",default"`
+	Email string
+}
+
+func TestCheckListsEveryDeclarationThatDoesNotFitWithTheLineThatDeclaredIt(t *testing.T) {
+	db := begin(t)
+	ds := []declared{
+		findUser,
+		NewQuery[User](`SELECT id, emial, name, age, created_at FROM users`),
+		NewQuery[User](`SELECT id, email, name, age, created_at FROM usres`),
+		NewQuery[wrongTypes](`SELECT id, email FROM users`),
+		NewQuery[userNoAge](`SELECT id, email, age FROM users`),
+		NewStatement(`SELECT id FROM users`),
+		NewQuery[User](`DELETE FROM users`),
+		NewTable[missingColumn]("users"),
+		NewTable[defaultWithout]("accounts"),
+		NewTable[lacksNotNull]("users"),
+		ordersOf,
+	}
+	var err error
+	withOnly(t, ds, func() { err = Check(ctx, db) })
+	mustContain(t, err,
+		"pg: 9 of 11 declarations do not fit the database",
+		`column "emial" does not exist (SQLSTATE 42703)`,
+		`relation "usres" does not exist`,
+		`the column "email" is text and cannot be read into wrongTypes.Email (int64)`,
+		`answers the column "age", which pg.userNoAge has no field for`,
+		`answers rows (id): a statement that answers rows is declared with pg.NewQuery[T]`,
+		"answers no rows: declare it with pg.NewStatement",
+		`column "nickname" of relation "users" does not exist`,
+		`defaultWithout.Balance is tagged default, and the column "balance" of accounts has no default`,
+		`the column "name" of users is NOT NULL with no default, and pg.lacksNotNull has no field for it`,
+	)
+	for _, line := range strings.Split(err.Error(), "\n")[1:] {
+		if !strings.HasPrefix(strings.TrimSpace(line), "pg_test.go:") {
+			t.Errorf("a line does not start with where it was declared: %q", line)
+		}
+	}
+	if _, err := findUser.One(ctx, db, int64(-1)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("the test's transaction was lost to a failed prepare: %v", err)
+	}
+}
+
+func TestCheckPassesWhenEveryDeclarationOfTheTestsFits(t *testing.T) {
+	db := begin(t)
+	var err error
+	withOnly(t, []declared{users, orders, accounts, findUser, usersNamed, countUsers, usersByAge, lockAccount, deleteUser, renameAll, serializeErr, ordersOf, ordersByID}, func() { err = Check(ctx, db) })
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ---- declarations that cannot work
+
+type twoOfOneColumn struct {
+	UserID int64
+	User   int64 `db:"user_id"`
+}
+
+type noKey struct{ Email string }
+
+type keyAndDefault struct {
+	ID int64 `db:",key,default"`
+}
+
+type badTag struct {
+	ID int64 `db:"Id"`
+}
+
+type badOption struct {
+	ID int64 `db:",auto"`
+}
+
+type unexported struct{ id int64 }
+
+func TestDeclarationsThatCannotWorkPanicNamingTheLineAndTheFix(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name string
+		fn   func()
+		want []string
+	}{
+		{"empty SQL", func() { NewQuery[User](" ") }, []string{"pg_test.go:", "the SQL is empty"}},
+		{"an open literal", func() { NewStatement(`UPDATE t SET a = 'x`) }, []string{"pg.NewStatement", "is never closed"}},
+		{"a pointer", func() { NewQuery[*User](`SELECT 1`) }, []string{"*pg.User is a pointer", "bites.Opt"}},
+		{"no exported field", func() { NewQuery[unexported](`SELECT 1`) }, []string{"has no exported field"}},
+		{"two fields of one column", func() { NewQuery[twoOfOneColumn](`SELECT 1`) }, []string{`are both the column "user_id"`}},
+		{"a tag in capitals", func() { NewQuery[badTag](`SELECT 1`) }, []string{`column "Id" is not a lower-case SQL name`}},
+		{"an unknown option", func() { NewQuery[badOption](`SELECT 1`) }, []string{`option "auto" is not one pg knows`}},
+		{"key and default", func() { NewTable[keyAndDefault]("t") }, []string{"tagged both key and default"}},
+		{"a table name in capitals", func() { NewTable[User]("Users") }, []string{`the table name "Users" is not a lower-case SQL name`}},
+		{"a table with no key", func() { NewTable[noKey]("t") }, []string{"has no key", `db:",key"`}},
+		{"a scalar table", func() { NewTable[int64]("t") }, []string{"is one value, not a row"}},
+		{"an order with no column", func() { NewFeed[OrderRow](`SELECT * FROM orders`, Desc()) }, []string{"the order has no column"}},
+		{"an order column not in T", func() { NewFeed[OrderRow](`SELECT * FROM orders`, Asc("placed_at")) }, []string{`the order's column "placed_at" is not a column of pg.Order`}},
+		{"an order column that may be NULL", func() { NewPage[OrderRow](`SELECT * FROM orders`, Asc("note", "id")) }, []string{`"note" is OrderRow.Note, which may be NULL`}},
+	} {
+		func() {
+			defer func() {
+				p := recover()
+				if p == nil {
+					t.Errorf("%s: no panic", c.name)
+					return
+				}
+				msg := fmt.Sprint(p)
+				for _, w := range c.want {
+					if !strings.Contains(msg, w) {
+						t.Errorf("%s: the panic %q does not contain %q", c.name, msg, w)
+					}
+				}
+			}()
+			c.fn()
+		}()
+	}
+}
+
+// ---- Open and the module's rules
+
+func TestOpenSetsTheTimeoutsByDefaultAndKeepsTheURLsOwn(t *testing.T) {
+	t.Parallel()
+	p, err := Open(ctx, "postgres://u:p@127.0.0.1:1/app", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	c := p.Config().ConnConfig
+	if c.ConnectTimeout != 5*time.Second || c.RuntimeParams["statement_timeout"] != "30000" || c.RuntimeParams["idle_in_transaction_session_timeout"] != "60000" {
+		t.Fatalf("defaults: %v %v", c.ConnectTimeout, c.RuntimeParams)
+	}
+	p2, err := Open(ctx, "postgres://u:p@127.0.0.1:1/app?statement_timeout=1000&connect_timeout=2", Options{IdleInTransactionTimeout: -1, MaxConns: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p2.Close()
+	c2 := p2.Config()
+	if c2.ConnConfig.ConnectTimeout != 2*time.Second || c2.ConnConfig.RuntimeParams["statement_timeout"] != "1000" || c2.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"] != "0" || c2.MaxConns != 3 {
+		t.Fatalf("the URL's settings or the Options were not kept: %v %v %d", c2.ConnConfig.ConnectTimeout, c2.ConnConfig.RuntimeParams, c2.MaxConns)
+	}
+	if s := Service(p); s.Name != "pg/app" || s.Stop == nil {
+		t.Fatalf("Service = %+v", s)
+	}
+}
+
+func TestTheModuleImportsOnlyTheExportedCore(t *testing.T) {
+	t.Parallel()
+	files, _ := filepath.Glob("*.go")
+	more, _ := filepath.Glob("pgtest/*.go")
+	for _, f := range append(files, more...) {
+		af, err := parser.ParseFile(token.NewFileSet(), f, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, im := range af.Imports {
+			if strings.Contains(im.Path.Value, "bites/internal") {
+				t.Errorf("%s imports %s, the core's internal packages (ADR 0070)", f, im.Path.Value)
+			}
+		}
+	}
+}

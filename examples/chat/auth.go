@@ -30,3 +30,8 @@ func toyTokens() func(context.Context, bites.Request, struct{}) (User, error) {
 		return User{Name: name}, nil
 	})
 }
+
+// signedIn is the policy of the routes that write or join (ADR 0102): it asks for the User, so
+// the toy token Provider answers 401 to a caller without a good token, and allows every caller
+// it lets through. What a signed-in caller may do to one room is the handler's to decide.
+func signedIn(context.Context, bites.Request, struct{ User User }) error { return nil }

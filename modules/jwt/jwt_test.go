@@ -457,6 +457,7 @@ type meInput struct {
 func meApp(t *testing.T, ks jwt.KeySource, c *clk) *bitetest.Server {
 	t.Helper()
 	app := bites.New(bites.WithClock(c), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	v := jwt.New[claims](jwt.Config{Keys: ks, Clock: app.Clock()})
 	app.Provide(bites.BearerAuth(v.Verify))
 	app.Get("/me", func(_ context.Context, in meInput) (claims, error) { return in.Claims, nil })

@@ -137,16 +137,16 @@ func printRoutes(app *bites.App) {
 
 ## The order a request goes through
 
-**The order is fixed: app middleware, routing, group and route middleware, Providers, decoding with `Validate`, then your handler.** ([ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md))
+**The order is fixed: app middleware, routing, group and route middleware, Providers and policies, decoding with `Validate`, then your handler.** ([ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md))
 
 1. App middleware (`app.Use`) runs before the route is matched, so it sees every request, including those that will be a 404 or 405 and a CORS preflight.
 2. The route is matched; 404 and 405 are produced here.
 3. Group and route middleware run, outermost group first.
-4. Providers the Input needs run ([ADR 0023](../adr/0023-provided-sections-are-checked-at-registration.md)).
+4. The authentication Providers the Input needs run ([ADR 0023](../adr/0023-provided-sections-are-checked-at-registration.md)), then the Providers the route's [policies](./policies.md) need, then the policies, outermost scope first, then the Input's other Providers ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)).
 5. The sections are decoded, then `Validate` runs ([ADR 0021](../adr/0021-validation-is-a-method-and-a-few-constraint-types.md)).
 6. The handler runs.
 
-So a request that fails decoding never reaches `Validate` or the handler, and a middleware that refuses a request never costs a decode. Routes, groups, middleware and Providers can be added only before the app starts serving; adding one afterwards panics.
+So a request that fails decoding never reaches `Validate` or the handler, a middleware that refuses a request never costs a decode, and a request a policy denies is answered before its Input is read. Routes, groups, middleware and Providers can be added only before the app starts serving; adding one afterwards panics.
 
 ## Where to go next
 

@@ -2,7 +2,7 @@
 
 A JSON API over Postgres with long-lived WebSockets, the workload of [ADR 0002](../../docs/adr/0002-the-reference-workload.md). It is its own Go module (its `go.mod` replaces the framework with `../..`, [ADR 0070](../../docs/adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)) so the framework's root module keeps the standard library as its only dependency; the one third-party package here is `github.com/jackc/pgx/v5`, pinned at v5.10.0.
 
-The auth is a **toy**: a token is `toy-` and a name, so `Bearer toy-ada` is the user `ada`, and anyone can mint one. It exists to show a Provider. Do not copy `auth.go`'s check; the shape around it (`BearerAuth` giving a `User` to every Input that asks) is what to keep.
+The auth is a **toy**: a token is `toy-` and a name, so `Bearer toy-ada` is the user `ada`, and anyone can mint one. It exists to show a Provider. Do not copy `auth.go`'s check; the shape around it (`BearerAuth` giving a `User` to every Input that asks, and the routes that write stating the policy `signedIn` while the reads state `Public()`, [policies](../../docs/guide/policies.md)) is what to keep.
 
 ## What it does
 

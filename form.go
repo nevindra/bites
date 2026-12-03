@@ -33,19 +33,15 @@ const (
 	msgFormFields   = "request body has too many fields"
 )
 
-// formBody compiles a Form[T] or Submitted[T] Body: T becomes a text section whose location prefix
+// formBody compiles a Form[T] Body: T becomes a text section whose location prefix
 // is body.
 func (c *compiler) formBody(goPath string, t reflect.Type, off uintptr) (*bodyPlan, error) {
-	kind := "Form"
-	if isSubmitted(t) {
-		kind = "Submitted"
-	}
 	vt := t.Field(0).Type
 	if vt.Kind() != reflect.Struct {
-		return nil, refusalf("%s is a %s of %s; a %s wraps a struct whose fields are the form fields", goPath, kind, typeLabel(vt), kind)
+		return nil, refusalf("%s is a Form of %s; a Form wraps a struct whose fields are the form fields", goPath, typeLabel(vt))
 	}
 	if k, _, _, _ := wire.PresenceOf(vt); k != wire.None {
-		return nil, refusalf("%s is a %s of %s; a %s wraps a struct whose fields are the form fields", goPath, kind, typeLabel(vt), kind)
+		return nil, refusalf("%s is a Form of %s; a Form wraps a struct whose fields are the form fields", goPath, typeLabel(vt))
 	}
 	s, err := c.section(secForm, goPath, vt, off+t.Field(0).Offset)
 	if err != nil {
@@ -53,9 +49,6 @@ func (c *compiler) formBody(goPath string, t reflect.Type, off uintptr) (*bodyPl
 	}
 	s.unknown = c.cfg.unknown
 	b := &bodyPlan{kind: bodyForm, off: off, form: s}
-	if kind == "Submitted" {
-		b.sub, b.subOff = true, t.Field(1).Offset
-	}
 	return b, nil
 }
 
@@ -87,9 +80,6 @@ func (b *bodyPlan) readForm(ex *engine.Exchange, in unsafe.Pointer, errs *jsonco
 	if maxFields > 0 && bytes.Count(body, ampersand) >= maxFields {
 		problem(ex, 413, msgFormFields)
 		return false
-	}
-	if b.sub {
-		b.keepSent(in, body)
 	}
 	decodeForm(b.form, body, in, ex.Slab(), errs)
 	return true

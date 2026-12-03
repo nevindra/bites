@@ -48,7 +48,7 @@ func newApp(ctx context.Context, pool *pgxpool.Pool, broker *pgnotify.Broker, ma
 			return bites.Created[User]{}, err
 		}
 		return bites.Created[User]{Body: user}, tx.Commit(ctx)
-	})
+	}, bites.Public()) // anyone may sign up
 	return app, nil
 }
 ```

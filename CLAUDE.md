@@ -26,10 +26,11 @@ These are the ADRs most changes run into; each is enforced by a test or a refusa
 
 - **Two guarded axes**: allocations per request (2 for a typed JSON request, 3 when its context's done channel is used) and memory per idle connection, each held by a test. Either rises only when the change states the new number, measured, and why, in its row of ADR 0003. Throughput and p99 may give up to 10% for a feature or clearly better use; past that the row says so and why ([ADR 0003](docs/adr/0003-the-trade-budget.md)).
 - **Nothing pooled reaches user code**: an Input, a string in it, a body slice, a context, a Socket ([ADR 0008](docs/adr/0008-no-pooled-object-reaches-the-user.md)). The engine pools only what the user never sees.
+- **Every route is denied by default**: it states a `Policy` or `Public()`, on itself, a group or the app, or it is refused at Registration, with no switch to turn the check off ([ADR 0102](docs/adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)).
 - **The response comes only from the return value**; a handler never holds a writer ([ADR 0009](docs/adr/0009-the-response-comes-only-from-the-return-value.md)).
 - **The core imports the standard library only, and never `net/http`** ([ADR 0006](docs/adr/0006-no-third-party-dependency-in-the-core.md), [ADR 0019](docs/adr/0019-plain-http-handlers-are-a-slow-path.md)).
 - **A refusal is output**: each Registration mistake panics with an exact message naming the route, the field and where it was registered, and has a row in the refusal table ([ADR 0007](docs/adr/0007-mistakes-are-refused-at-registration.md)).
-- **Every error answer is problem+json** with wire names ([ADR 0012](docs/adr/0012-client-errors-are-400-problem-json.md)); the one exception is a `Page` a handler returns, HTML for a browser with a 4xx, and the `Submitted[T]` form whose mistakes it shows ([ADR 0078](docs/adr/0078-a-page-for-a-browser-is-a-page-and-a-form-it-shows-again-is-a-submitted-body.md)).
+- **Every error answer is problem+json** with wire names, without exception ([ADR 0012](docs/adr/0012-client-errors-are-400-problem-json.md)); bites serves no HTML page ([ADR 0078](docs/adr/0078-a-page-for-a-browser-is-a-page-and-a-form-it-shows-again-is-a-submitted-body.md)).
 
 ## How a change is shaped
 

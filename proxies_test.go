@@ -162,6 +162,7 @@ func TestTheSchemeOfARequestOverTLSIsHttpsWhateverAForwardedProtoSays(t *testing
 	scfg, ccfg := tlsConfigs(t)
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
 		bites.WithTrustedProxies(bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}}))
+	app.Public()
 	app.Use(whoIs)
 	app.Get("/users/{id}", getUser)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -214,6 +215,7 @@ func rawAnswer(t *testing.T, c net.Conn, send string) (client, scheme, status st
 func TestBehindAPROXYProtocolBalancerTheClientItNamesIsThePeerAndItsOwnForwardingHeadersAreNotBelieved(t *testing.T) {
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
 		bites.WithTrustedProxies(bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}}))
+	app.Public()
 	app.Use(whoIs)
 	app.Get("/users/{id}", getUser)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -246,6 +248,7 @@ func TestAUnixSocketPeerIsATrustedProxyOnlyWithUnixSockets(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))), bites.WithTrustedProxies(tc.tp))
+			app.Public()
 			app.Use(whoIs)
 			app.Get("/users/{id}", getUser)
 			path := t.TempDir() + "/app.sock"
@@ -274,6 +277,7 @@ func TestAUnixSocketPeerIsATrustedProxyOnlyWithUnixSockets(t *testing.T) {
 func TestAPROXYHeaderOnATrustedUnixSocketNamesTheClient(t *testing.T) {
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
 		bites.WithTrustedProxies(bites.TrustedProxies{UnixSockets: true}))
+	app.Public()
 	app.Use(whoIs)
 	app.Get("/users/{id}", getUser)
 	path := t.TempDir() + "/app.sock"

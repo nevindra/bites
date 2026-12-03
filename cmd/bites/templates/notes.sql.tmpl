@@ -1,0 +1,25 @@
+[[if .Auth -]]
+-- A note belongs to the user who wrote it; deleting the user deletes their notes.
+CREATE TABLE notes (
+	id         bigserial   PRIMARY KEY,
+	author_id  bigint      NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+	title      text        NOT NULL,
+	body       text        NOT NULL,
+	created_at timestamptz NOT NULL DEFAULT now(),
+	updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- The list of one author's notes is read newest first by (author_id, id): this index makes every
+-- page cost what the first does.
+CREATE INDEX notes_author_id_id ON notes (author_id, id);
+[[- else -]]
+-- The example resource. Replace it with your own: a new table is a new file, 0002_..., never an
+-- edit of this one once it has run.
+CREATE TABLE notes (
+	id         bigserial   PRIMARY KEY,
+	title      text        NOT NULL,
+	body       text        NOT NULL,
+	created_at timestamptz NOT NULL DEFAULT now(),
+	updated_at timestamptz NOT NULL DEFAULT now()
+);
+[[- end]]

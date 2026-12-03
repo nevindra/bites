@@ -67,6 +67,7 @@ func captureDefault(t *testing.T) *strings.Builder {
 func TestStartLogsNothingToTheDefaultLoggerOfAnAppThatWasGivenNoLogger(t *testing.T) {
 	out := captureDefault(t)
 	app := bites.New(bites.WithClock(NewClock()))
+	app.Public()
 	app.Get("/boom", func(context.Context, struct{}) (struct{}, error) { return struct{}{}, fmt.Errorf("db down") })
 	srv := Start(t, app)
 	if r := srv.Do(Request{Method: "GET", Target: "/boom"}); r.Status != 500 {
@@ -81,6 +82,7 @@ func TestStartLogsNothingToTheDefaultLoggerOfAnAppThatWasGivenNoLogger(t *testin
 func TestStartRoutesTheLogOfAnAppWithoutALoggerIntoTheTestsOwnLog(t *testing.T) {
 	rec := &recorder{TB: t}
 	app := bites.New(bites.WithClock(NewClock()))
+	app.Public()
 	app.Get("/boom", func(context.Context, struct{}) (struct{}, error) { return struct{}{}, fmt.Errorf("db down") })
 	srv := Start(rec, app)
 	srv.Do(Request{Method: "GET", Target: "/boom"})
@@ -98,6 +100,7 @@ func TestStartKeepsTheLoggerAnAppWasGivenWithWithLogger(t *testing.T) {
 	var own strings.Builder
 	rec := &recorder{TB: t}
 	app := bites.New(bites.WithClock(NewClock()), bites.WithLogger(slog.New(slog.NewTextHandler(&own, nil))))
+	app.Public()
 	app.Get("/boom", func(context.Context, struct{}) (struct{}, error) { return struct{}{}, fmt.Errorf("db down") })
 	srv := Start(rec, app)
 	srv.Do(Request{Method: "GET", Target: "/boom"})

@@ -324,6 +324,7 @@ func TestATopicOnTheBrokerTellsItsSocketsToReloadAfterAGapAndDeliversAcrossInsta
 	for i := range topics {
 		topics[i] = bites.NewTopic[frame]("room.1", br[i], bites.TopicOptions{OnGap: func() { topics[i].PublishLocal(frame{Kind: "reload"}) }})
 		app := bites.New()
+		app.Public()
 		app.WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[frame]) (bites.Inbox[struct{}], error) {
 			topics[i].Subscribe(s)
 			return bites.Inbox[struct{}]{}, nil

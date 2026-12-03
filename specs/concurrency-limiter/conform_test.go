@@ -123,6 +123,7 @@ func newRig(t *testing.T, limit, backlog int) *rig {
 		r.gates[i] = make(chan struct{})
 	}
 	r.app = bites.New(bites.WithClock(r.clk), bites.WithLogger(discard()))
+	r.app.Public()
 	r.app.Get("/r", r.handle, bites.Use(r.lim.Middleware()))
 	r.srv = bitetest.Start(t, r.app)
 	t.Cleanup(func() {

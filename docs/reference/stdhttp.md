@@ -20,7 +20,7 @@ Not supported: `Hijack` and the deadline setters (the `ResponseController` retur
 func Mount(app *bites.App, pattern string, h http.Handler, opts ...bites.RouteOption)
 ```
 
-Mount serves `h` for every method of `Methods` on `pattern`, a path with no method in it and, to cover a subtree, a trailing slash (`"/debug/pprof/"`). The handler sees the full path; wrap it in `http.StripPrefix` to hand it the rest. `opts` are the route options of the typed routes (`MaxBody`, `Use`, `Provide`). The routes are left out of the app's API document: each carries [`bites.Undocumented`](./openapi.md#undocumented), so a `Summary` or `Description` in `opts` is refused. It panics at the line that called it for a nil handler, and with the usual Registration message for a pattern with a method, a conflict with another route or an option that cannot work.
+Mount serves `h` for every method of `Methods` on `pattern`, a path with no method in it and, to cover a subtree, a trailing slash (`"/debug/pprof/"`). The handler sees the full path; wrap it in `http.StripPrefix` to hand it the rest. `opts` are the route options of the typed routes (`MaxBody`, `Use`, `Provide`, `Policy`, `Public`), and like every route a mount states [`Policy` or `Public`](./policies.md) here, on its group or on the app, or it is refused. The routes are left out of the app's API document: each carries [`bites.Undocumented`](./openapi.md#undocumented), so a `Summary` or `Description` in `opts` is refused. It panics at the line that called it for a nil handler, and with the usual Registration message for a pattern with a method, a conflict with another route or an option that cannot work.
 
 ### `stdhttp.MountGroup`
 

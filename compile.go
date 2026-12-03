@@ -100,7 +100,7 @@ const (
 	bodyBytes
 	bodyForm      // Form[T]: see form.go
 	bodyUpload    // an Upload: read by the handler, part by part (ADR 0044)
-	bodyMultipart // Multipart[T], or a Submitted[T] with a file field: see multipart.go
+	bodyMultipart // Multipart[T]: see multipart.go
 	bodyReader    // a BodyReader: the body as an io.Reader, read by the handler as it arrives (ADR 0044)
 )
 
@@ -111,8 +111,6 @@ type bodyPlan struct {
 	rawOff uintptr      // Raw[T]: where the exact bytes are kept
 	valOff uintptr      // Raw[T]: where the decoded value is
 	form   *textSection // Form[T]: the fields, compiled like a query section
-	sub    bool         // Submitted[T]: a Form whose mistakes the handler shows (ADR 0078)
-	subOff uintptr      // Submitted[T]: where its submission pointer is
 	opt    bool         // Opt[T]: a request with no body leaves it unset (ADR 0044)
 	optOff uintptr      // Opt[T]: where its presence flag is
 }
@@ -268,6 +266,17 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 			provided = append(provided, providedField{goPath: where, t: f.Type, off: f.Offset})
 		}
 	}
+	if c.cfg.signer != nil {
+		for _, name := range []string{signExpiresParam, signSignatureParam} {
+			inQuery := false
+			if p.query != nil {
+				_, inQuery = p.query.byName[name]
+			}
+			if inQuery || slices.Contains(c.provQueryKeys, name) {
+				return nil, refusalf("%s: the route is given SignedBy, whose URL carries a query parameter %q of its own, and the Query section or a Provider also reads %q: rename that parameter, since the two would be one", c.inName, name, name)
+			}
+		}
+	}
 	if c.cfg.unknownQuery == queryReject || (c.cfg.unknownQuery == queryInherit && c.a.rejectUnknownQuery) {
 		if p.query == nil {
 			// A route without a Query section takes no query: an empty section makes the same
@@ -297,6 +306,9 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 	p.provs = steps
 	if p.query != nil && p.query.strict {
 		p.query.elsewhere = c.provQueryKeys
+		if c.cfg.signer != nil {
+			p.query.elsewhere = append(slices.Clone(c.provQueryKeys), signExpiresParam, signSignatureParam)
+		}
 	}
 	v, err := validateOf(t)
 	if err != nil {
@@ -936,9 +948,9 @@ func (c *compiler) body(goPath string, t reflect.Type, off uintptr) (*bodyPlan, 
 	switch {
 	case t == bytesType:
 		return &bodyPlan{kind: bodyBytes, off: off}, nil
-	case isMultipart(t), isSubmitted(t) && submittedHasFile(t):
+	case isMultipart(t):
 		return c.multipartBody(goPath, t, off)
-	case isOwn(t, "Form["), isSubmitted(t):
+	case isOwn(t, "Form["):
 		return c.formBody(goPath, t, off)
 	case t == uploadType:
 		return &bodyPlan{kind: bodyUpload, off: off}, nil
@@ -968,5 +980,5 @@ func (c *compiler) body(goPath string, t reflect.Type, off uintptr) (*bodyPlan, 
 		}
 		return &bodyPlan{kind: bodyJSON, off: off, dec: d}, nil
 	}
-	return nil, refusalf("%s is %s; a Body is a struct, slice or map (read as JSON), []byte, Raw[T], Form[T], Multipart[T], Submitted[T], Upload or BodyReader", goPath, t)
+	return nil, refusalf("%s is %s; a Body is a struct, slice or map (read as JSON), []byte, Raw[T], Form[T], Multipart[T], Upload or BodyReader", goPath, t)
 }

@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/nevindra/bites"
@@ -162,13 +164,27 @@ func newApp(cfg Config) *bites.App {
 	app.Provide(bites.BearerAuth(verifier.Verify))
 
 	products := &Products{store: cfg.Store}
-	app.OpenAPI("/openapi.json", bites.Info{Title: "Catalog", Version: "1.0.0"})
-	docsui.Mount(app, "/docs", docsui.Config{SpecURL: "/openapi.json", Title: "Catalog API"})
+	app.OpenAPI("/openapi.json", bites.Info{Title: "Catalog", Version: "1.0.0"}, bites.Public())
+	docsui.Mount(app, "/docs", docsui.Config{SpecURL: "/openapi.json", Title: "Catalog API"}, bites.Public())
 
-	app.Get("/products", products.List, bites.Tag("products"))
-	app.Get("/products/{id}", products.Get, bites.Tag("products"))
-	app.Post("/products", products.Create, bites.Tag("products"))
-	app.Put("/products/{id}", products.Update, bites.Tag("products"))
-	app.Delete("/products/{id}", products.Delete, bites.Tag("products"))
+	// Every route states who may call it (ADR 0102). Anyone may read the catalog; changing it
+	// takes a token with the write scope. The two groups share the prefix and differ in policy.
+	read := app.Group("/products", bites.Public(), bites.Tag("products"))
+	read.Get("", products.List)
+	read.Get("/{id}", products.Get)
+	write := app.Group("/products", bites.Policy(canWrite), bites.Tag("products"))
+	write.Post("", products.Create)
+	write.Put("/{id}", products.Update)
+	write.Delete("/{id}", products.Delete)
 	return app
+}
+
+// canWrite is the policy of the routes that change the catalog: the caller's token must carry the
+// write scope. A request with no token, or one that does not verify, is the 401 of BearerAuth,
+// which runs first because the policy asks for the Claims.
+func canWrite(_ context.Context, _ bites.Request, d struct{ Caller Claims }) error {
+	if !slices.Contains(strings.Fields(d.Caller.Scope), "write") {
+		return bites.Forbidden("changing the catalog needs a token with the write scope")
+	}
+	return nil
 }

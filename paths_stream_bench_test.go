@@ -49,6 +49,7 @@ const exploreWSHead = "GET /ws HTTP/1.1\r\nHost: test\r\nUpgrade: websocket\r\nC
 func exploreApp(b *testing.B, reg func(a *bites.App)) (*memconn.Listener, func()) {
 	b.Helper()
 	app := bites.New(bites.WithClock(clock.Real()), bites.WithLogger(quiet()))
+	app.Public()
 	reg(app)
 	ln := memconn.Listen(app.Clock())
 	go app.Serve(ln)

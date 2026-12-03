@@ -2,18 +2,19 @@
 
 Every exported name of `bites`, `bitetest` and `stdhttp`, one heading each, with its signature, its defaults, what it refuses at Registration and what it does at run time.
 
-**`go doc` reads the same comments.** `go doc github.com/nevindra/bites Page` works from any module that requires bites, and `go doc ./bitetest` from the repository's root. Each module under `modules/` has its own `go.mod` ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the root module does not contain it and `go doc ./modules/otel` from the root fails with `main module ... does not contain package`: run `go doc .` inside `modules/otel` (or `modules/otel/...`), or `go doc github.com/nevindra/bites/modules/otel` from an application whose `go.mod` requires it.
+**`go doc` reads the same comments.** `go doc github.com/nevindra/bites Form` works from any module that requires bites, and `go doc ./bitetest` from the repository's root. Each module under `modules/` has its own `go.mod` ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the root module does not contain it and `go doc ./modules/otel` from the root fails with `main module ... does not contain package`: run `go doc .` inside `modules/otel` (or `modules/otel/...`), or `go doc github.com/nevindra/bites/modules/otel` from an application whose `go.mod` requires it.
 
 | Page | Covers |
 |---|---|
 | [App, groups, options and limits](./app.md) | `New`, `App`, the route methods, `Group`, `Use`, serving on several listeners and Unix sockets, TLS certificates (`Certs`), shutdown, `Option`s, `Limits`, `Gzip` and `Compression`, `TrustedProxies`, `Clock`, naming policies, `RegistrationError` |
-| [Input types](./input.md) | the Sections, `Opt`, `Null`, the constraint types, `Form`, `Submitted`, `Raw`, `Upload` and `Part`, and the options that bound a body |
-| [Responses](./responses.md) | the status wrappers, `Text`, `Bytes`, `Page`, `File`, `Static`, `Header`, `Cookie`, `OneOf2` to `OneOf4`, `Returns`, `Stream`, `SSE`, `Events` and their errors |
+| [Input types](./input.md) | the Sections, `Opt`, `Null`, the constraint types, `Form`, `Raw`, `Upload` and `Part`, and the options that bound a body |
+| [Responses](./responses.md) | the status wrappers, `Text`, `Bytes`, `File`, `Static`, `Header`, `Cookie`, `OneOf2` to `OneOf4`, `Returns`, `Stream`, `SSE`, `Events` and their errors |
 | [Errors](./errors.md) | `StatusError` and its constructors, `Invalid` and `FieldError`, `ErrClientGone` and `Cause`, and the problem+json shape |
 | [Middleware](./middleware.md) | `Middleware`, `Request`, `Response`, `Next`, `Use`, `CORS`, `RequestID`, `Timeout` and `ConcurrencyLimiter` |
 | [Observability](./observability.md) | `Observer`, `Outcome`, `WithObserver`, `AccessLog`, `Metrics` and `ServeMetrics`, `Trace` and `WithTraceContext`, `WithHealth`, `WithShutdownDelay` and `SetReady` |
 | [Idempotency](./idempotency.md) | `Idempotency` and `NewIdempotency`, `IdempotencyOptions`, the `IdempotencyStore` interface and the types it passes |
 | [Providers](./providers.md) | `Provide` and `Override` on the app, a group and a route |
+| [Policies](./policies.md) | `Policy` and `Public` on the app, a group and a route: who may call each route |
 | [Security](./security.md) | `SecurityHeaders`, `BearerAuth`, `BasicAuth`, `APIKeyAuth`, `RateLimiter`, `Session` and `Sessions`, `CSRF` |
 | [WebSockets](./websocket.md) | `WebSocket` routes, `Socket`, `Inbox`, `Topic`, `NewTopic`, `Broker`, close information, and the origin and message limits |
 | [OpenAPI](./openapi.md) | `App.OpenAPI`, `Info`, `Summary`, `Description`, `Tag`, `Undocumented` and the `Descriptions` method |
@@ -22,6 +23,7 @@ Every exported name of `bites`, `bitetest` and `stdhttp`, one heading each, with
 | [natsbroker](./natsbroker.md) | the module that carries a Topic between instances over core NATS, at most once, with a name as its subject under a prefix |
 | [pgsession](./pgsession.md) | the module that keeps sessions in Postgres as an `OwnerSessionStore`, revocable by owner |
 | [pgjobs](./pgjobs.md) | the module that keeps background jobs in Postgres: typed kinds enqueued in the caller's transaction, claimed under a lease, retried with back-off, unique and periodic across instances |
+| [pg](./pg.md) | the module that runs SQL written by hand: statements declared at package level and checked against the database by `Check`, rows read into structs by name, `Insert` and `Update` from the struct, `Tx`, constraint errors answered 409 or 422, keyset and offset pages, a pool with limits on, and `pgtest` |
 | [httpclient](./httpclient.md) | the module that makes outbound HTTP calls whose every failure says whether the request was sent, with opt-in bounded retries, a timeout and a body cap on by default |
 | [pgratelimit](./pgratelimit.md) | the module that keeps the buckets of a `RateLimiter` in Postgres as a `RateLimitStore`, so a limit holds across instances |
 | [redissession](./redissession.md) | the module that keeps sessions in Redis or Valkey as an `OwnerSessionStore`, revocable by owner |
@@ -29,11 +31,12 @@ Every exported name of `bites`, `bitetest` and `stdhttp`, one heading each, with
 | [stdhttp](./stdhttp.md) | `Mount`, `MountGroup`, `MountMethods` and `Methods`, for serving a plain `http.Handler` |
 | [docsui](./docsui.md) | the module that serves Swagger UI or Scalar for the OpenAPI document |
 | [jwt](./jwt.md) | the module that verifies HS256, RS256 and ES256 tokens for `BearerAuth`, with fixed keys or a JWKS |
+| [password](./password.md) | the module that hashes passwords with argon2id into a PHC string, checks them in constant time, says when a stored hash is weaker than the current parameters, and bounds how many hashes run at once |
 | [otel](./otel.md) | the module whose Observer records an OpenTelemetry server span for each request |
 | [config](./config.md) | the module that fills a typed struct from flags, the environment and files, and lists every wrong setting at once |
 | [zstd](./zstd.md) | the module that adds the `zstd` content coding to response compression |
 | [brotli](./brotli.md) | the module that adds the `br` content coding to response compression |
-| [Tools](./tools.md) | the `bites-doc` and `bites-site` programs |
+| [Tools](./tools.md) | the `bites new`, `bites-doc` and `bites-site` programs |
 
 A heading is the exported name itself, so the anchor of `App.Get` is `app.md#appget`. The guide for each page is linked on its fifth line, and the map of all three layers is [the documentation map](../README.md).
 
@@ -346,13 +349,6 @@ A heading is the exported name itself, so the anchor of `App.Get` is `app.md#app
 - [A method of a rule's name with another meaning](./input.md#a-method-of-a-rules-name-with-another-meaning)
 - [Body types](./input.md#body-types)
 - [`Form`](./input.md#form)
-- [`Submitted`](./input.md#submitted)
-- [`Submitted.Valid`](./input.md#submittedvalid)
-- [`Submitted.Problems`](./input.md#submittedproblems)
-- [`Submitted.Problem`](./input.md#submittedproblem)
-- [`Submitted.Sent`](./input.md#submittedsent)
-- [`Submitted.SentAll`](./input.md#submittedsentall)
-- [`Submitted.Add`](./input.md#submittedadd)
 - [`Raw`](./input.md#raw)
 - [`RawJSON`](./input.md#rawjson)
 - [`IfMatch`](./input.md#ifmatch)
@@ -555,6 +551,57 @@ A heading is the exported name itself, so the anchor of `App.Get` is `app.md#app
 - [`otel.Tracing`](./otel.md#oteltracing)
 - [`otel.Config`](./otel.md#otelconfig)
 - [`otel.ScopeName`](./otel.md#otelscopename)
+- [`password.Hasher`](./password.md#passwordhasher)
+- [`password.Hasher.Hash`](./password.md#passwordhasherhash)
+- [`password.Hasher.Check`](./password.md#passwordhashercheck)
+- [`password.Hasher.CheckNone`](./password.md#passwordhasherchecknone)
+- [`password.Result`](./password.md#passwordresult)
+- [`password.MaxLen`](./password.md#passwordmaxlen)
+- [`password.ErrEmpty`](./password.md#passworderrempty)
+- [`password.ErrTooLong`](./password.md#passworderrtoolong)
+- [`password.ErrMalformed`](./password.md#passworderrmalformed)
+- [`password.ErrUnsupported`](./password.md#passworderrunsupported)
+- [What it costs](./password.md#what-it-costs)
+- [`pg.DB`](./pg.md#pgdb)
+- [`pg.NewQuery`](./pg.md#pgnewquery)
+- [`pg.Query`](./pg.md#pgquery)
+- [`pg.Query.All`](./pg.md#pgqueryall)
+- [`pg.Query.One`](./pg.md#pgqueryone)
+- [`pg.NewStatement`](./pg.md#pgnewstatement)
+- [`pg.Statement`](./pg.md#pgstatement)
+- [`pg.Statement.Exec`](./pg.md#pgstatementexec)
+- [`pg.NewTable`](./pg.md#pgnewtable)
+- [`pg.Table`](./pg.md#pgtable)
+- [`pg.Table.Insert`](./pg.md#pgtableinsert)
+- [`pg.Table.Update`](./pg.md#pgtableupdate)
+- [`pg.Tx`](./pg.md#pgtx)
+- [`pg.TxOptions`](./pg.md#pgtxoptions)
+- [`pg.Isolation`](./pg.md#pgisolation)
+- [`pg.Check`](./pg.md#pgcheck)
+- [`pg.ErrNotFound`](./pg.md#pgerrnotfound)
+- [`pg.ErrContention`](./pg.md#pgerrcontention)
+- [`pg.ConstraintError`](./pg.md#pgconstrainterror)
+- [`pg.ConstraintKind`](./pg.md#pgconstraintkind)
+- [`pg.Violation`](./pg.md#pgviolation)
+- [`pg.Order`](./pg.md#pgorder)
+- [`pg.Asc`](./pg.md#pgasc)
+- [`pg.Desc`](./pg.md#pgdesc)
+- [`pg.NewFeed`](./pg.md#pgnewfeed)
+- [`pg.Feed`](./pg.md#pgfeed)
+- [`pg.Feed.Fetch`](./pg.md#pgfeedfetch)
+- [`pg.Items`](./pg.md#pgitems)
+- [`pg.Cursor`](./pg.md#pgcursor)
+- [`pg.Limit`](./pg.md#pglimit)
+- [`pg.Offset`](./pg.md#pgoffset)
+- [`pg.NewPage`](./pg.md#pgnewpage)
+- [`pg.Page`](./pg.md#pgpage)
+- [`pg.Page.Fetch`](./pg.md#pgpagefetch)
+- [`pg.Counted`](./pg.md#pgcounted)
+- [`pg.Open`](./pg.md#pgopen)
+- [`pg.Options`](./pg.md#pgoptions)
+- [`pg.Service`](./pg.md#pgservice)
+- [`pgtest.Begin`](./pg.md#pgtestbegin)
+- [`pgtest.Check`](./pg.md#pgtestcheck)
 - [`pgjobs.New`](./pgjobs.md#pgjobsnew)
 - [`pgjobs.Options`](./pgjobs.md#pgjobsoptions)
 - [`pgjobs.Client`](./pgjobs.md#pgjobsclient)
@@ -660,6 +707,14 @@ A heading is the exported name itself, so the anchor of `App.Get` is `app.md#app
 - [`pgsession.WithTx`](./pgsession.md#pgsessionwithtx)
 - [`pgsession.Store.Sweep`](./pgsession.md#pgsessionstoresweep)
 - [`pgsession.Store.Service`](./pgsession.md#pgsessionstoreservice)
+- [The options](./policies.md#the-options)
+- [`Policy`](./policies.md#policy)
+- [`Public`](./policies.md#public)
+- [On the app and on a group](./policies.md#on-the-app-and-on-a-group)
+- [`App.Policy`](./policies.md#apppolicy)
+- [`App.Public`](./policies.md#apppublic)
+- [`Group.Policy`](./policies.md#grouppolicy)
+- [`Group.Public`](./policies.md#grouppublic)
 - [The option and the function](./providers.md#the-option-and-the-function)
 - [`Provide`](./providers.md#provide)
 - [`Override`](./providers.md#override)
@@ -696,7 +751,6 @@ A heading is the exported name itself, so the anchor of `App.Get` is `app.md#app
 - [Other bodies](./responses.md#other-bodies)
 - [`Text`](./responses.md#text)
 - [`Bytes`](./responses.md#bytes)
-- [`Page`](./responses.md#page)
 - [`File`](./responses.md#file)
 - [Static files](./responses.md#static-files)
 - [`Static`](./responses.md#static)
@@ -786,12 +840,19 @@ A heading is the exported name itself, so the anchor of `App.Get` is `app.md#app
 - [Cross-site request forgery](./security.md#cross-site-request-forgery)
 - [`CSRF`](./security.md#csrf)
 - [`CSRFOptions`](./security.md#csrfoptions)
+- [Signed URLs](./security.md#signed-urls)
+- [`NewSigner`](./security.md#newsigner)
+- [`Signer`](./security.md#signer)
+- [`Signer.Sign`](./security.md#signersign)
+- [`SignedBy`](./security.md#signedby)
+- [`SignKeyLen`](./security.md#signkeylen)
 - [What a mounted handler sees and can do](./stdhttp.md#what-a-mounted-handler-sees-and-can-do)
 - [`stdhttp.Mount`](./stdhttp.md#stdhttpmount)
 - [`stdhttp.MountGroup`](./stdhttp.md#stdhttpmountgroup)
 - [`stdhttp.MountMethods`](./stdhttp.md#stdhttpmountmethods)
 - [`stdhttp.Methods`](./stdhttp.md#stdhttpmethods)
 - [`stdhttp.Handler`](./stdhttp.md#stdhttphandler)
+- [`bites new`](./tools.md#bites-new)
 - [`bites-doc`](./tools.md#bites-doc)
 - [`bites-site`](./tools.md#bites-site)
 - [Registering](./websocket.md#registering)

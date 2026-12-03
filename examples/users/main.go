@@ -78,6 +78,9 @@ func itoa(n int64) string {
 // newApp builds the app without serving it, so a test can build the router (ADR 0007).
 func newApp() *bites.App {
 	app := bites.New()
+	// Every route states who may call it (ADR 0102). This demo has no sign-in, so all of them are
+	// open, said once for the app; an app with accounts gives a route or a group bites.Policy(fn).
+	app.Public()
 	users := &Users{byID: map[int64]User{1: {ID: 1, Name: "Ada"}}}
 
 	app.Get("/users/{id}", users.Get)

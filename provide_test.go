@@ -170,6 +170,7 @@ func TestAProviderOfAGroupCoversItsRoutesAndNotTheRoutesOutsideIt(t *testing.T) 
 	}
 	got := recoverMessage(func() {
 		a := bites.New(bites.WithClock(bitetest.NewClock()))
+		a.Public()
 		a.Group("/in").Provide(sessionFromHeader(nil))
 		a.Get("/out", echo[struct{ Session Session }])
 	})

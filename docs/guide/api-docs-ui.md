@@ -17,8 +17,8 @@ Until the first release tags the modules, the `go.mod` of a module in this repos
 Serve the document, then point the page at it:
 
 ```go
-app.OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1"})
-docsui.Mount(app, "/docs", docsui.Config{SpecURL: "/openapi.json", Title: "Users API"})
+app.OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1"}, bites.Public())
+docsui.Mount(app, "/docs", docsui.Config{SpecURL: "/openapi.json", Title: "Users API"}, bites.Public())
 ```
 
 `GET /docs` answers an HTML page, and Swagger UI's start script is at `/docs/init.js`. Both are fixed bytes built when `Mount` runs, so a request costs what a [`Bytes`](./responses.md) answer costs. Choose Scalar with `UI: docsui.Scalar`.
@@ -43,6 +43,6 @@ The page has no inline script, so its `Content-Security-Policy` names only `'sel
 
 ## Keeping it private
 
-`Mount` takes the route options of any route, so a middleware that answers 401 keeps the page (and its script) behind a login: `docsui.Mount(app, "/docs", cfg, bites.Use(requireStaff))`. The document is a separate route; protect it the same way if the API's shape is not public.
+Like every route the page states who may read it ([policies](./policies.md)): `bites.Public()` above, or a policy that keeps the page (and its script) behind a login: `docsui.Mount(app, "/docs", cfg, bites.Policy(staffOnly))`. The document is a separate route and states its own; give it the same policy if the API's shape is not public.
 
 The page and the script are not in the API document: `Mount` gives both routes [`bites.Undocumented()`](../reference/openapi.md#undocumented) ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)), since they are not operations of the API they show.

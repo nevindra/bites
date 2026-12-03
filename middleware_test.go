@@ -416,6 +416,7 @@ func TestMiddlewareSeesABodyRouteAndTheHandlerStillReadsItsBody(t *testing.T) {
 
 func TestAppUseAfterTheAppStartedServingPanicsNamingWhereItWasCalled(t *testing.T) {
 	app := bites.New(bites.WithClock(bitetest.NewClock()))
+	app.Public()
 	app.Get("/a/{id}", getUser)
 	srv := bitetest.Start(t, app)
 	srv.Do(req("GET", "/a/1"))
@@ -428,6 +429,7 @@ func TestAppUseAfterTheAppStartedServingPanicsNamingWhereItWasCalled(t *testing.
 func TestHeadersYieldsEveryFieldAsReceivedAndAFieldSentTwiceTwice(t *testing.T) {
 	var got []string
 	app := bites.New()
+	app.Public()
 	app.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 		for k, v := range req.Headers() {
 			got = append(got, k+"="+v)
@@ -499,6 +501,7 @@ func TestUseEachRefusesARouteTheFunctionRefusesAndNamesTheRouteAndBothLines(t *t
 	var audit trail
 	got := recoverMessage(func() {
 		app := bites.New(bites.WithClock(bitetest.NewClock()))
+		app.Public()
 		app.UseEach(permissions(map[string]string{}, nil, &audit))
 		app.Get("/orphan", getUserMw())
 	})
@@ -512,6 +515,7 @@ func TestUseEachRefusesARouteTheFunctionRefusesAndNamesTheRouteAndBothLines(t *t
 func TestUseEachIsToldTheEffectiveIdentityOfEveryKindOfRoute(t *testing.T) {
 	var seen []bites.RouteInfo
 	app := bites.New(bites.WithClock(bitetest.NewClock()))
+	app.Public()
 	app.UseEach(func(r bites.RouteInfo) (bites.Middleware, error) { seen = append(seen, r); return nil, nil })
 	g := app.Group("/api", bites.Tag("shop"))
 	g.Get("/users/{id}", getUser, bites.Tag("people"))
@@ -597,6 +601,7 @@ func guardBuiltins(exempt ...string) func(bites.RouteInfo) (bites.Middleware, er
 func TestUseEachIsToldAboutTheDocumentAndTheMetricsPageWithTheirBuiltinName(t *testing.T) {
 	var seen []bites.RouteInfo
 	app := bites.New(bites.WithClock(bitetest.NewClock()))
+	app.Public()
 	app.UseEach(func(r bites.RouteInfo) (bites.Middleware, error) { seen = append(seen, r); return nil, nil })
 	app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 	app.ServeMetrics("/metrics", bites.NewMetrics())

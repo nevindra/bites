@@ -2,7 +2,7 @@
 
 **Put security headers on every answer, authenticate with a Bearer token (a JWT through the `jwt` module), Basic auth or an API key through a Provider, limit requests per client or per user, keep a `Session` in a sealed cookie, and refuse cross-site forgeries.**
 
-**Reference:** [Security](../reference/security.md), [`jwt`](../reference/jwt.md) · **Design:** [Security](../design/security.md)
+**Reference:** [Security](../reference/security.md), [`jwt`](../reference/jwt.md), [`password`](../reference/password.md) · **Design:** [Security](../design/security.md)
 
 Each piece is a constructor that refuses a configuration that cannot work when your program starts, and each refusal of a request is a problem+json answer like every other error ([errors](./errors.md)). None of them costs the typed request an allocation; a route with a `Session` pays for its cookie ([ADR 0003](../adr/0003-the-trade-budget.md)). The examples share these types:
 
@@ -77,6 +77,8 @@ _ = isolated
 ```
 
 ## Authenticating a caller
+
+**Authenticating says who is calling; a [policy](./policies.md) says who may call each route.** Every route states one, or `Public()`, or it does not start ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)); a policy asks for the type your auth Provider makes, so a caller with no credential is the Provider's 401 and one who is not allowed the policy's 403.
 
 **An auth Provider reads the credential; your function decides whether it is good.** [`BearerAuth`](../reference/security.md#bearerauth) reads `Authorization: Bearer ...`, calls your function with the token, and gives your type to every Input that asks for it. The function is best a method of the service that owns the accounts, given as a method value as a handler is ([ADR 0014](../adr/0014-services-are-plain-go-values.md)). A route whose Input has a `User` field and no Provider covering it is refused at Registration ([providers](./providers.md)).
 
@@ -248,6 +250,47 @@ The `jwt` module uses the standard library's crypto and, for `JWKS`, `net/http`.
 The [OpenAPI document](./openapi.md) reads the security of each route from what the route runs ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)): a route whose Input asks for the `User` that `BearerAuth` provides has `security: [{"bearerAuth": []}]` and a 401, `APIKeyAuth` is an `apiKeyAuth` scheme naming its header, `BasicAuth` is `basicAuth`; an `AnyAuth` lists each of its credentials as an alternative (`[{"bearerAuth": []}, {"apiKeyAuth": []}]`), an `Opt` field adds the empty one (`[{"bearerAuth": []}, {}]`), and a `CustomAuth` states its scheme; a route behind a `RateLimiter`'s middleware has a 429 and one behind `CSRF` a 403 on its POST, PUT, PATCH and DELETE. A Provider you write yourself and do not give to `CustomAuth` is not recognised, so its routes have no `security` in the document.
 
 **A permission for every route, refused at start when one is missing, is [`UseEach`](../reference/middleware.md#useeach).** An authorization check keyed on the operation ID, with an exempt list and an audit row of the final status, is written once and built for each route; a route without an entry stops the program instead of being served open, and that includes the API document and the metrics page, which the function sees marked `Builtin`. See [Default-deny: a middleware built for each route](./middleware.md#default-deny-a-middleware-built-for-each-route).
+
+## Storing passwords
+
+The [`password` module](../reference/password.md) hashes with argon2id and checks in constant time, in three methods of a `Hasher` and no options ([ADR 0100](../adr/0100-a-password-is-hashed-with-argon2id-by-a-module-whose-hash-carries-its-parameters-and-whose-memory-is-bounded.md)). The Input bounds the field with a type of yours, so a password too long for the module is a 400 naming the field and never reaches it:
+
+```go
+import "github.com/nevindra/bites/modules/password"
+
+var passwords password.Hasher // one for the program: it holds the bound on memory
+
+type Secret string
+
+func (Secret) Length() (min, max int) { return 8, password.MaxLen }
+
+type SignUp struct {
+	Body struct {
+		Email    string `json:"email"`
+		Password Secret `json:"password"`
+	}
+}
+
+// sign-up: store the hash, never the password
+hash, err := passwords.Hash(ctx, string(in.Body.Password))
+
+// sign-in
+res, err := passwords.Check(ctx, string(in.Body.Password), user.PasswordHash)
+switch {
+case err != nil: // the stored value is damaged or not argon2id: log it, answer 500
+case !res.OK: // a wrong password is not an error: answer 401
+case res.Rehash: // right, but stored with weaker parameters: store passwords.Hash again
+}
+
+// sign-in for an e-mail that has no account: take as long as a Check, then answer the same 401
+_, err = passwords.CheckNone(ctx, string(in.Body.Password))
+```
+
+- **A wrong password is `Result{}` and a nil error.** An error is always about the stored hash (`ErrMalformed`, `ErrUnsupported`), the input (`ErrTooLong`, `ErrEmpty`) or the context.
+- **The hash carries its parameters** (`$argon2id$v=19$m=65536,t=3,p=1$salt$key`), so keep it whole in one text column. When a release raises the parameters, `Rehash` is true for the old rows at the user's next sign-in and one `UPDATE` upgrades the row; there is no migration.
+- **Each hash takes about 70 ms and 64 MiB**, and a `Hasher` runs at most 4 at once (or `GOMAXPROCS`, when lower; the bound is fixed), so a flood of sign-ins is a queue and not an out-of-memory. Pass the request's context: a client that leaves stops waiting. Put a [rate limit](#limiting-requests) under the sign-in route, per account as well as per address.
+- **Do not skip the check for an account that does not exist.** An answer that is faster for an unknown e-mail tells an attacker who is registered. When the lookup finds no user, call `passwords.CheckNone(ctx, password)`: it takes as long as a `Check`, never reports OK, and you answer the same 401.
+- **The password is its bytes.** It is not trimmed or Unicode-normalised, and a stored hash that asks for more than 128 MiB, 8 passes or 16 lanes is refused, since the column may have been written by someone else.
 
 ## Limiting requests
 
@@ -513,9 +556,81 @@ func postEventForm(srv *bitetest.Server, session string) bitetest.Response {
 
 Put `CORS` before `CSRF`, so that a refused request still carries the CORS headers and your page can read the 403.
 
+## Signed links
+
+**A link that must not be forged, or kept past its time, is a URL you sign with a [`Signer`](../reference/security.md#signer) and a route checks with [`SignedBy`](../reference/security.md#signedby).** A download, an address confirmation, an unsubscribe, a password reset you deliver yourself: bites sends no mail, so it makes the link and you send it. Make the `Signer` once from keys of 32 random bytes kept outside the source, and give it to the route; the check runs before the Input is decoded, so an unsigned URL learns nothing about the route.
+
+<!-- compiles: decls -->
+```go
+type fileIn struct {
+	Path  struct{ ID int64 }
+	Query struct{ Name string }
+}
+
+func serveFile(ctx context.Context, in fileIn) (string, error) { return in.Query.Name, nil }
+
+func fileApp(key []byte) (*bites.App, *bites.Signer) {
+	signer := bites.NewSigner(key)
+	app := bites.New()
+	// The signature is the check: whoever holds a link signer made may follow it, so the route
+	// runs no policy of its own.
+	app.Get("/files/{id}", serveFile, bites.SignedBy(signer), bites.Public())
+	return app, signer
+}
+
+// fileLink is the link to put in a mail: good for 15 minutes.
+func fileLink(signer *bites.Signer, id int64, name string) (string, error) {
+	return signer.Sign("GET", fmt.Sprintf("/files/%d", id), url.Values{"name": {name}}, time.Now().Add(15*time.Minute))
+}
+```
+
+`Sign` returns `/files/7?name=a.pdf&expires=1767225600&signature=...`. The expiry is required and is the moment the link stops, as a `time.Time`; there is no link that lasts for ever and no default. A request whose URL is changed in any way (another id, another value, an added parameter, another method, a later expiry) is a **403**; one with a good signature past its expiry is a **410** that says when it expired, so your page can offer a new link. The 403 does not say which part was wrong. The expiry is read on the app's clock, so a test moves it:
+
+<!-- compiles: decls -->
+```go
+func linkExpires(t *testing.T) {
+	clk := bitetest.NewClock()
+	signer := bites.NewSigner(bytes.Repeat([]byte{7}, bites.SignKeyLen))
+	app := bites.New(bites.WithClock(clk))
+	app.Get("/files/{id}", serveFile, bites.SignedBy(signer), bites.Public())
+	srv := bitetest.Start(t, app)
+
+	u, _ := signer.Sign("GET", "/files/7", url.Values{"name": {"a.pdf"}}, clk.Now().Add(time.Hour))
+	if r := srv.Do(bitetest.Request{Method: "GET", Target: u}); r.Status != 200 {
+		t.Fatalf("a fresh link: %d", r.Status)
+	}
+	clk.Advance(time.Hour)
+	if r := srv.Do(bitetest.Request{Method: "GET", Target: u}); r.Status != 410 {
+		t.Fatalf("an expired link: %d", r.Status)
+	}
+}
+```
+
+- **The method, the path and the query are signed.** A link signed for `"GET"` also opens a HEAD request and no other method; a one-click unsubscribe (a POST) is signed for `"POST"`. The path is the one your app routes, percent-encoded as the client will send it, and the query is as `url.Values.Encode` writes it. A mail client or proxy that re-encodes the URL breaks the signature, so test the link through the path it will take.
+- **The host is not signed.** Behind a proxy, sign the path the app routes and give the result to [`Request.PublicURL`](../reference/middleware.md#requestpublicurl), which adds the scheme, the host and the proxy's prefix. In a mail sent by a worker with no request, write the public address of the site yourself in front of the signed path.
+- **`expires` and `signature` are the framework's query parameters.** A Query section or a Provider that reads either is refused when the route is registered, `Sign` refuses a query that holds them, and `RejectUnknownQueryKeys` lets them through. The API document lists them as required and states the 403 and the 410.
+- **Rotate keys as you do for sessions.** `bites.NewSigner(newKey, oldKey)` signs with `newKey` and still accepts links made with `oldKey`; drop `oldKey` once the last link it signed has expired. Dropping a key voids every link it signed, which is how you revoke all of them. Use a key of its own for links, not the one for `NewSessions`.
+- **Keep the lifetime short.** There is no longest lifetime, and nothing makes a long one safe: a link is a bearer token, used by whoever holds it, a mail scanner and a proxy's log included. Minutes for a reset or a confirmation, hours for a download. The link opens a page that should send `Referrer-Policy: no-referrer`, which `SecurityHeaders` does by default, so it is not passed on to another site.
+
+**A signed link is not used once.** Until it expires, anyone who holds the URL can use it as often as they like, and a mail scanner often follows a link before the person does. A link that must work once is tied to state that its use changes: put in its signed query a value that your handler compares with the value now, and the change the link makes kills it.
+
+<!-- compiles: decls -->
+```go
+// resetLink signs a stamp of the password hash into the link, so the link dies when the password
+// changes: the handler compares the stamp in the link with the stamp of the hash it loads. The
+// stamp hashes the whole hash, because every argon2id hash starts with the same characters.
+func resetLink(signer *bites.Signer, userID, passwordHash string) (string, error) {
+	sum := sha256.Sum256([]byte(passwordHash))
+	stamp := hex.EncodeToString(sum[:12])
+	return signer.Sign("POST", "/reset", url.Values{"user": {userID}, "stamp": {stamp}}, time.Now().Add(30*time.Minute))
+}
+```
+
+`bites new -auth` writes this whole flow into a new application, the stamp compared under a row lock so two uses at once change the password once ([New application](./new-application.md#signing-in)). A confirmation link names the address it confirms and does nothing when it is already confirmed. A link that does something on GET (an unsubscribe) is followed by scanners: let it open a page whose button is a signed POST. Single use kept by the framework is not provided: it needs a store every instance shares, and the application's own table of tokens does it better.
+
 ## Putting it together
 
-The order, outermost first: the request id, CORS, the security headers, the limit by address, CSRF on the cookie-authenticated routes; then the Providers, where the user is authenticated and limited.
+The order, outermost first: the request id, CORS, the security headers, the limit by address, CSRF on the cookie-authenticated routes; then the Providers, where the user is authenticated and limited, and the group's [policy](./policies.md).
 
 <!-- compiles: body -->
 ```go
@@ -526,6 +641,7 @@ perUser := bites.NewRateLimiter(bites.RateLimitOptions{Limit: 60, Period: time.M
 app.Use(bites.RequestID(), bites.SecurityHeaders(), perIP.Middleware())
 api := app.Group("/api", bites.ErrorStatuses(429))
 api.Provide(limitedUsers(auth, perUser))
+api.Policy(func(context.Context, bites.Request, struct{ User User }) error { return nil }) // signed in
 api.Get("/me", profile)
 ```
 

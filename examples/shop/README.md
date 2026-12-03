@@ -9,7 +9,7 @@ It began as the application an agent built in the usability test of [ADR 0077](.
 **catalog** (`:8081`):
 
 - `GET /products?page=&per_page=&name=` lists products, `GET /products/{id}` reads one.
-- `POST /products`, `PUT /products/{id}` and `DELETE /products/{id}` need `Authorization: Bearer <token>`, an HS256 token signed with `JWT_SECRET`. A name is 2 to 80 characters, a SKU is `ABC-1234`, a price is 0.01 to 100000; a second product with one SKU is a 409.
+- `POST /products`, `PUT /products/{id}` and `DELETE /products/{id}` need `Authorization: Bearer <token>`, an HS256 token signed with `JWT_SECRET` whose `scope` holds `write`: the group that holds them states the policy `canWrite`, and the reads are a group of the same prefix that states `Public()` ([policies](../../docs/guide/policies.md)). A token without the scope is a 403. A name is 2 to 80 characters, a SKU is `ABC-1234`, a price is 0.01 to 100000; a second product with one SKU is a 409.
 - Request ID, CORS for `http://localhost:5173`, a rate limit, the access log, `/livez` and `/readyz`, `/openapi.json` and the API documentation at `/docs`.
 
 **orders** (`:8082`):

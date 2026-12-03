@@ -16,6 +16,7 @@ func metricsApp(t *testing.T, m *bites.Metrics, register func(*bites.App, *bitet
 	t.Helper()
 	clk := bitetest.NewClock()
 	app := bites.New(bites.WithClock(clk), bites.WithObserver(m))
+	app.Public()
 	app.ServeMetrics("/metrics", m)
 	register(app, clk)
 	return bitetest.Start(t, app), clk

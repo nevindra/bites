@@ -84,6 +84,7 @@ func observed(t *testing.T, rec bites.Observer, register func(*bites.App), opts 
 	clk := bitetest.NewClock()
 	all := append([]bites.Option{bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil))), bites.WithObserver(rec)}, opts...)
 	app := bites.New(all...)
+	app.Public()
 	register(app)
 	return bitetest.Start(t, app), clk, lb
 }
@@ -93,6 +94,7 @@ func TestObserversStartInTheOrderGivenAndEndInReverseEachWithTheContextItsStartR
 	var log []string
 	a, b := newRecorder("a", &mu, &log), newRecorder("b", &mu, &log)
 	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithObserver(a, b))
+	app.Public()
 	app.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 		mu.Lock()
 		log = append(log, fmt.Sprintf("middleware sees a=%v b=%v", ctx.Value(obsKey("a")), ctx.Value(obsKey("b"))))
@@ -199,6 +201,7 @@ func TestAPanicInAnObserversStartIsTheRequestsPanicAndTheObserversBeforeItStillE
 	b.panicStart = true
 	lb := &logBuf{}
 	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil))), bites.WithObserver(a, b, c))
+	app.Public()
 	app.Get("/users/{id}", getUser)
 	srv := bitetest.Start(t, app)
 	if r := srv.Do(req("GET", "/users/1")); r.Status != 500 {
@@ -221,6 +224,7 @@ func TestAPanicInAnObserversEndIsLoggedTheOthersStillEndAndTheConnectionCloses(t
 	b.panicEnd = true
 	lb := &logBuf{}
 	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil))), bites.WithObserver(a, b))
+	app.Public()
 	app.Get("/users/{id}", getUser)
 	srv := bitetest.Start(t, app)
 	c := srv.Dial("203.0.113.9:1")

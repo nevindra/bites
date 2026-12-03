@@ -75,6 +75,7 @@ func traced(t *testing.T, tc bites.TraceContext, opts ...bites.Option) (*bitetes
 	t.Helper()
 	seen := make(chan bites.Trace, 4)
 	app := bites.New(append([]bites.Option{bites.WithClock(bitetest.NewClock()), bites.WithTraceContext(tc)}, opts...)...)
+	app.Public()
 	app.Get("/t", func(ctx context.Context, _ Empty) (Empty, error) {
 		tr, ok := bites.TraceFrom(ctx)
 		if !ok {
@@ -166,6 +167,7 @@ func TestTheTraceIsSeenByObserversMiddlewareProvidersAndAContextKeptAfterTheRequ
 		got <- "end " + tr.ID.String()
 	})
 	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithTraceContext(bites.TraceContext{}), bites.WithObserver(obs))
+	app.Public()
 	app.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 		tr, _ := bites.TraceFrom(ctx)
 		got <- "middleware " + tr.ID.String()

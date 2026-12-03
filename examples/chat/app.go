@@ -41,14 +41,18 @@ func newApp(cfg Config, store Store, hub *Hub, log *slog.Logger) *bites.App {
 	// The auth Provider: an Input with a User field is refused with a 401 before its handler runs.
 	app.Provide(toyTokens())
 
+	// Every route states who may call it (ADR 0102): reading is open to anyone, and writing or
+	// joining a room needs a signed-in caller.
 	chat := &Chat{store: store, hub: hub, prefix: cfg.Prefix()}
-	app.Post("/rooms", chat.CreateRoom, bites.Summary("Create a room"), bites.Tag("rooms"))
-	app.Get("/rooms", chat.ListRooms, bites.Summary("List rooms, a page at a time"), bites.Tag("rooms"))
-	app.Post("/rooms/{id}/messages", chat.PostMessage, bites.Summary("Post a message"), bites.Tag("messages"))
-	app.Get("/rooms/{id}/messages", chat.History, bites.Summary("Read a room's history, newest first"), bites.Tag("messages"))
-	app.WebSocket("/rooms/{id}/ws", chat.Join)
+	app.Post("/rooms", chat.CreateRoom, bites.Policy(signedIn), bites.Summary("Create a room"), bites.Tag("rooms"))
+	app.Get("/rooms", chat.ListRooms, bites.Public(), bites.Summary("List rooms, a page at a time"), bites.Tag("rooms"))
+	app.Post("/rooms/{id}/messages", chat.PostMessage, bites.Policy(signedIn), bites.Summary("Post a message"), bites.Tag("messages"))
+	app.Get("/rooms/{id}/messages", chat.History, bites.Public(), bites.Summary("Read a room's history, newest first"), bites.Tag("messages"))
+	app.WebSocket("/rooms/{id}/ws", chat.Join, bites.Policy(signedIn))
 
-	app.ServeMetrics("/metrics", metrics)
+	// The metrics and the API document are open here; a deployment that must hide its metrics
+	// gives this route a Policy, or serves it from a second app on an internal listener.
+	app.ServeMetrics("/metrics", metrics, bites.Public())
 	info := bites.Info{
 		Title:       "Chat",
 		Version:     "1.0.0",
@@ -59,6 +63,6 @@ func newApp(cfg Config, store Store, hub *Hub, log *slog.Logger) *bites.App {
 		// configuration, not something read from a request (ADR 0025).
 		info.Servers = []bites.Server{{URL: cfg.PublicURL}}
 	}
-	app.OpenAPI("/openapi.json", info)
+	app.OpenAPI("/openapi.json", info, bites.Public())
 	return app
 }

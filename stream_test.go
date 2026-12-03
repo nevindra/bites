@@ -302,6 +302,7 @@ func TestAWriterUsedFromOtherGoroutinesWhileTheFunctionReturnsDoesNotRace(t *tes
 func startApp(t *testing.T, register func(a *bites.App)) (*bitetest.Server, *bites.App) {
 	t.Helper()
 	app := bites.New()
+	app.Public()
 	register(app)
 	return bitetest.Start(t, app), app
 }

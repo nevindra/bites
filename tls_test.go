@@ -129,6 +129,7 @@ func peerProvider(_ context.Context, req bites.Request, _ struct{}) (Peer, error
 
 func mtlsApp(t *testing.T) *bites.App {
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	app.Provide(peerProvider)
 	app.Get("/who", func(_ context.Context, in WhoIn) (bites.Text, error) { return bites.Text{Body: in.Peer.CN}, nil })
 	return app
@@ -216,6 +217,7 @@ func TestCertsReloadPutsTheNewCertificateInForceForTheNextHandshake(t *testing.T
 		t.Fatal(err)
 	}
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	app.Get("/x", ok[Empty])
 	addr := serveTLSApp(t, app, &tls.Config{GetCertificate: certs.GetCertificate})
 	if got := servedSerial(t, addr, ca.pool()); got.Cmp(first.Leaf.SerialNumber) != 0 {
@@ -243,6 +245,7 @@ func TestAReloadThatFailsReturnsItsErrorAndTheCertificateInForceGoesOnServing(t 
 		t.Fatal(err)
 	}
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	app.Get("/x", ok[Empty])
 	addr := serveTLSApp(t, app, &tls.Config{GetCertificate: certs.GetCertificate})
 	for _, tc := range []struct {
@@ -304,6 +307,7 @@ func TestHandshakesDuringReloadsEachGetAWholeCertificate(t *testing.T) {
 		t.Fatal(err)
 	}
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	app.Get("/x", ok[Empty])
 	addr := serveTLSApp(t, app, &tls.Config{GetCertificate: certs.GetCertificate})
 	stop := make(chan struct{})
@@ -354,6 +358,7 @@ func TestAnAppWithAcmeTLSAndGetCertificateAnswersTheChallengeAndServesHTTP11(t *
 	c, _, _ := ca.issue(t, "server", true, time.Now().Add(time.Hour))
 	certs.Set(c)
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	app.Get("/x", ok[Empty])
 	addr := serveTLSApp(t, app, &tls.Config{GetCertificate: certs.GetCertificate, NextProtos: []string{"http/1.1", "acme-tls/1"}})
 	conn, err := tls.Dial("tcp", addr, &tls.Config{RootCAs: ca.pool(), ServerName: "bites.test", NextProtos: []string{"acme-tls/1"}})

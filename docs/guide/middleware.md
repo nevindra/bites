@@ -111,13 +111,15 @@ Group and route middleware run after the match, so a request for `/admin/nothing
 1. App middleware, in the order of the `app.Use` calls.
 2. The route is matched; a 404 or a 405 is produced here.
 3. Group middleware from the outermost group inward, then the route's own.
-4. The [Providers](./providers.md) the Input needs.
+4. The [Providers](./providers.md) the Input needs, with the route's [policies](./policies.md) after the Providers they need and before the Input's other Providers.
 5. The Input is decoded and its `Validate` method runs.
 6. The handler.
 
 Because Providers and decoding come after middleware, a middleware that refuses a request spares the cost of both, and a request with a malformed body and no token is told about the token, not the body.
 
 ## Default-deny: a middleware built for each route
+
+**Every route already states who may call it, or it does not start: that is a [policy](./policies.md), and it is where a check of the caller belongs.** `UseEach` is for what a policy is not: a middleware that needs the route's identity, such as an audit row or a permission table keyed on the operation ID.
 
 **A middleware registered with `app.Use` runs before the route is matched, so it cannot know which route it is serving; [`UseEach`](../reference/middleware.md#useeach) builds a middleware for each route at Registration, from the route's identity, and can refuse the route.** That is the shape of a permission table keyed on the operation ID: every route needs an entry, a route without one must not be served, and a short exempt list skips the check ([ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)). A `Use(perm("deals.list"))` on each route cannot do it, because a route registered without it is open and nothing says so.
 

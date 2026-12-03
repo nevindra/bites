@@ -1,0 +1,259 @@
+package pg
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"sync"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// decl is what every declaration has: where it was declared, its SQL and what reading it told.
+type decl struct {
+	where string // "users.go:12 pg.NewQuery[app.User]"
+	sql   string
+	facts sqlFacts
+}
+
+// stmt is one statement pg.Check prepares for a declaration.
+type stmt struct {
+	sql   string
+	rt    *rowType    // the row its result fills; nil for a statement that answers no rows
+	extra int         // trailing columns read apart (Page's total)
+	table *tableFacts // a Table's insert, whose table Check also reads
+}
+
+// declared is a declaration pg.Check knows.
+type declared interface {
+	declaredAt() string
+	statements() []stmt
+}
+
+var registry struct {
+	mu   sync.Mutex
+	list []declared
+}
+
+func register(d declared) {
+	registry.mu.Lock()
+	registry.list = append(registry.list, d)
+	registry.mu.Unlock()
+}
+
+var pkgDir = func() string {
+	_, f, _, _ := runtime.Caller(0)
+	return filepath.Dir(f)
+}()
+
+// callerWhere is the file and line of the first caller outside this package: the declaration.
+func callerWhere() string {
+	var pcs [16]uintptr
+	n := runtime.Callers(2, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		f, more := frames.Next()
+		if f.File != "" && !(filepath.Dir(f.File) == pkgDir && !strings.HasSuffix(f.File, "_test.go")) {
+			return fmt.Sprintf("%s:%d", filepath.Base(f.File), f.Line)
+		}
+		if !more {
+			return "unknown"
+		}
+	}
+}
+
+// newDecl reads a declaration's SQL, panicking with where it was declared at a mistake of the text.
+func newDecl(kind, sql string) decl {
+	d := decl{where: callerWhere() + " " + kind, sql: sql, facts: readSQL(sql)}
+	if strings.TrimSpace(sql) == "" {
+		panic(fmt.Errorf("%s: the SQL is empty: write the statement", d.where))
+	}
+	if d.facts.problem != "" {
+		panic(fmt.Errorf("%s: %s in the SQL (%s): close it", d.where, d.facts.problem, short(sql)))
+	}
+	return d
+}
+
+func typeName[T any]() string { return reflect.TypeFor[T]().String() }
+
+// rowTypeFor describes T for a declaration, panicking with where it was declared when T cannot be
+// a row.
+func rowTypeFor[T any](where string) *rowType {
+	rt, err := rowTypeOf(reflect.TypeFor[T]())
+	if err != nil {
+		panic(fmt.Errorf("%s: %v", where, err))
+	}
+	return rt
+}
+
+// named is where a call's error says it came from: the declaration and its first line.
+func (d *decl) named() string { return d.where + " (" + short(d.sql) + ")" }
+
+// before checks a call before it is sent: the number of arguments against the placeholders of the
+// SQL, and a row lock against a DB that is not a transaction.
+func (d *decl) before(db DB, n int) error {
+	if db == nil {
+		return fmt.Errorf("pg: %s: the DB is nil: give the pool, or the transaction of pg.Tx", d.named())
+	}
+	if n != d.facts.params {
+		return fmt.Errorf("pg: %s: the SQL takes %d arguments ($1 to $%d) and was given %d: give one argument for each placeholder", d.named(), d.facts.params, d.facts.params, n)
+	}
+	if d.facts.lock != "" {
+		if _, ok := db.(pgx.Tx); !ok {
+			return fmt.Errorf("pg: %s: the SQL takes a row lock (%s), and a lock outside a transaction is released when the statement ends, so it protects nothing: run it inside pg.Tx and do the write in the same function", d.named(), d.facts.lock)
+		}
+	}
+	return nil
+}
+
+// Query is a declared statement whose rows are read into T. Make one with NewQuery at package
+// level; its zero value is not usable.
+type Query[T any] struct {
+	decl
+	rt    *rowType
+	plans planCache
+}
+
+// NewQuery declares a statement whose rows fill T, at package level so pg.Check prepares it before
+// the first request:
+//
+//	var findUser = pg.NewQuery[User](`SELECT id, email FROM users WHERE id = $1`)
+//
+// T is a struct whose exported fields are the columns (see the package doc), or one scalar type
+// (int64, string, time.Time, a type pgx reads) for a statement of one column. Placeholders are $1,
+// $2 ... and each call gives one argument for each. NewQuery panics, naming the line that declared
+// it, for empty SQL, an unterminated literal, quoted name, comment or dollar-quoted string, and a
+// T that cannot be a row (a pointer, an interface, a struct with no exported field, two fields of
+// one column, a db tag that is not a lower-case name or has an unknown option).
+func NewQuery[T any](sql string) *Query[T] {
+	q := &Query[T]{decl: newDecl("pg.NewQuery["+typeName[T]()+"]", sql)}
+	q.rt = rowTypeFor[T](q.where)
+	register(q)
+	return q
+}
+
+func (q *Query[T]) declaredAt() string { return q.where }
+func (q *Query[T]) statements() []stmt { return []stmt{{sql: q.sql, rt: q.rt}} }
+
+// All runs the statement and returns every row; no row is an empty slice, not an error. The
+// arguments fill $1, $2 ..., and a bites.Opt is NULL when absent. It returns an error before
+// sending when the number of arguments is not the number of placeholders, and when the SQL takes
+// a row lock (FOR UPDATE ...) and db is not a transaction.
+func (q *Query[T]) All(ctx context.Context, db DB, args ...any) ([]T, error) {
+	if err := q.before(db, len(args)); err != nil {
+		return nil, err
+	}
+	return readAll[T](ctx, db, &q.decl, q.rt, &q.plans, q.sql, pgArgs(args), 0, nil)
+}
+
+// One runs the statement and returns its one row. No row is an error that errors.Is ErrNotFound
+// and answers 404; more than one row is an error (a statement that should find one found several:
+// a missing condition), never the first row. The arguments are as for All.
+func (q *Query[T]) One(ctx context.Context, db DB, args ...any) (T, error) {
+	var zero T
+	if err := q.before(db, len(args)); err != nil {
+		return zero, err
+	}
+	rows, err := db.Query(ctx, q.sql, pgArgs(args)...)
+	if err != nil {
+		return zero, translate(err, q.named())
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return zero, translate(err, q.named())
+		}
+		return zero, fmt.Errorf("pg: %s: %w", q.named(), ErrNotFound)
+	}
+	p, err := q.plans.get(q.rt, rows.FieldDescriptions(), 0, q.named())
+	if err != nil {
+		return zero, err
+	}
+	s := newScanner(q.rt, p, q.named())
+	var out T
+	if err := s.scan(rows, &out); err != nil {
+		return zero, err
+	}
+	if rows.Next() {
+		return zero, fmt.Errorf("pg: %s: found more than one row where One reads one: add the condition that makes the row unique, or read the rows with All", q.named())
+	}
+	if err := rows.Err(); err != nil {
+		return zero, translate(err, q.named())
+	}
+	return out, nil
+}
+
+// pgArgs turns the arguments into what pgx encodes (see args).
+func pgArgs(in []any) []any { return args(in) }
+
+// readAll runs sql, checked by the caller, and appends every row to a slice of T. extra is 1 for
+// a Page, whose last column is its total, read into *total.
+func readAll[T any](ctx context.Context, db DB, d *decl, rt *rowType, plans *planCache, sql string, sendArgs []any, extra int, total *int64) ([]T, error) {
+	rows, err := db.Query(ctx, sql, sendArgs...)
+	if err != nil {
+		return nil, translate(err, d.named())
+	}
+	defer rows.Close()
+	out := []T{}
+	var s *scanner
+	for rows.Next() {
+		if s == nil {
+			p, err := plans.get(rt, rows.FieldDescriptions(), extra, d.named())
+			if err != nil {
+				return nil, err
+			}
+			s = newScanner(rt, p, d.named())
+		}
+		out = append(out, *new(T))
+		if err := s.scan(rows, &out[len(out)-1]); err != nil {
+			return nil, err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, translate(err, d.named())
+	}
+	if s != nil && total != nil {
+		*total = s.total
+	}
+	return out, nil
+}
+
+// Statement is a declared statement that answers no rows: an INSERT, UPDATE or DELETE without
+// RETURNING, a call. Make one with NewStatement at package level; its zero value is not usable.
+type Statement struct {
+	decl
+}
+
+// NewStatement declares a statement that answers no rows, at package level so pg.Check prepares
+// it before the first request:
+//
+//	var deleteUser = pg.NewStatement(`DELETE FROM users WHERE id = $1`)
+//
+// A statement that answers rows (a SELECT, a RETURNING) is declared with NewQuery, and pg.Check
+// says so. NewStatement panics, naming the line, for empty SQL and an unterminated literal, quoted
+// name, comment or dollar-quoted string.
+func NewStatement(sql string) *Statement {
+	s := &Statement{decl: newDecl("pg.NewStatement", sql)}
+	register(s)
+	return s
+}
+
+func (s *Statement) declaredAt() string { return s.where }
+func (s *Statement) statements() []stmt { return []stmt{{sql: s.sql}} }
+
+// Exec runs the statement and returns the number of rows it changed. No row changed is 0 and no
+// error: a DELETE of a row that is gone is a decision of the handler (bites.NotFound when it
+// matters). The arguments are as for Query.All.
+func (s *Statement) Exec(ctx context.Context, db DB, args ...any) (int64, error) {
+	if err := s.before(db, len(args)); err != nil {
+		return 0, err
+	}
+	tag, err := db.Exec(ctx, s.sql, pgArgs(args)...)
+	if err != nil {
+		return 0, translate(err, s.named())
+	}
+	return tag.RowsAffected(), nil
+}

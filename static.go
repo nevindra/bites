@@ -128,7 +128,9 @@ const (
 // Static serves the files of s under prefix (ADR 0065): "/" for the root of the app, or a path
 // such as "/assets" (a slash first, none last, no wildcard). The route is GET (and HEAD) of
 // prefix + "/{path...}", so a more specific route of the app wins over it, and it runs the app's
-// middleware and any given with Use. It is left out of the API document. A mistake panics.
+// middleware and any given with Use. Like every route it states who may read it, with Policy or
+// Public here, on its group or on the app (ADR 0102); a policy runs before the file is looked
+// for. It is left out of the API document. A mistake panics.
 func (a *App) Static(prefix string, s Static, opts ...RouteOption) {
 	where := callerWhere()
 	a.seal("Static "+prefix, where)
@@ -231,8 +233,14 @@ func registerStatic(a *App, outer, prefix string, s Static, opts []RouteOption, 
 	if err := a.bindMiddleware(cfg.mw); err != nil {
 		panic(registrationFailure(label, err, where))
 	}
+	if err := cfg.statesPolicy(howRoute); err != nil {
+		panic(registrationFailure(label, err, where))
+	}
 	a.useOn(rt, cfg.mw)
 	rt.chain = len(cfg.mw) > 0
+	if err := a.guard(rt, &cfg, label, false); err != nil {
+		panic(registrationFailure(label, err, where))
+	}
 	a.statics = append(a.statics, st)
 }
 

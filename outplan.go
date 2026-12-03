@@ -27,14 +27,13 @@ const (
 	wrapText
 	wrapBytes
 	wrapTagged // Tagged: a 200 JSON body with an ETag, a 304 when the client has it (ADR 0089)
-	wrapPage   // Page: HTML for a browser, with its own status (ADR 0078)
 	wrapFile   // File: a body of a known length from a file (ADR 0043)
 	wrapStream // Stream, SSE and Events, last: wk >= wrapStream is "a stream" (ADR 0030)
 	wrapSSE    // wk >= wrapSSE is "server-sent events"
 	wrapEvents
 )
 
-var wrapStatus = [...]int{wrapOK: 200, wrapCreated: 201, wrapAccepted: 202, wrapNoContent: 204, wrapNotModified: 304, wrapSeeOther: 303, wrapText: 200, wrapBytes: 200, wrapTagged: 200, wrapPage: 200}
+var wrapStatus = [...]int{wrapOK: 200, wrapCreated: 201, wrapAccepted: 202, wrapNoContent: 204, wrapNotModified: 304, wrapSeeOther: 303, wrapText: 200, wrapBytes: 200, wrapTagged: 200}
 
 // outPlan is how an Output type becomes a response (ADR 0009, ADR 0013). A wrapper's status,
 // headers and cookies are read at fixed offsets and its body is encoded by a plan compiled for
@@ -81,7 +80,7 @@ var wrapperNames = []struct {
 }{
 	{"OK[", wrapOK}, {"Created[", wrapCreated}, {"Accepted[", wrapAccepted},
 	{"NoContent", wrapNoContent}, {"NotModified", wrapNotModified},
-	{"SeeOther", wrapSeeOther}, {"Redirect", wrapRedirect}, {"Text", wrapText}, {"Bytes", wrapBytes}, {"Tagged[", wrapTagged}, {"Page", wrapPage},
+	{"SeeOther", wrapSeeOther}, {"Redirect", wrapRedirect}, {"Text", wrapText}, {"Bytes", wrapBytes}, {"Tagged[", wrapTagged},
 	{"File", wrapFile}, {"Stream", wrapStream}, {"SSE", wrapSSE}, {"Events[", wrapEvents},
 }
 
@@ -159,7 +158,7 @@ func (a *App) compileOutput(t reflect.Type) (*outPlan, error) {
 				}
 				return p, nil
 			}
-			if w.kind == wrapText || w.kind == wrapBytes || w.kind == wrapPage {
+			if w.kind == wrapText || w.kind == wrapBytes {
 				// A body that is written as it is, not encoded: no codec plan.
 				f, _ := t.FieldByName("Body")
 				p.bodyOff = f.Offset
@@ -171,9 +170,6 @@ func (a *App) compileOutput(t reflect.Type) (*outPlan, error) {
 			if f, ok := t.FieldByName("Body"); ok {
 				if isOneOf(f.Type) {
 					return nil, refusalf("%s is the Body of %s; a OneOf is the whole return type, and each of its variants is a wrapper of its own", oneOfName(f.Type), strings.SplitN(t.Name(), "[", 2)[0])
-				}
-				if isPageType(f.Type) {
-					return nil, refusalf("Page is the Body of %s; a Page is the whole return type, not the body of a wrapper (its status, headers and cookies are its own fields)", strings.SplitN(t.Name(), "[", 2)[0])
 				}
 				if isFileType(f.Type) {
 					return nil, refusalf("File is the Body of %s; a File is the whole return type, not the body of a wrapper (its status and headers are its own fields)", strings.SplitN(t.Name(), "[", 2)[0])
@@ -337,26 +333,12 @@ func (p *outPlan) write(a *App, ex *engine.Exchange, src unsafe.Pointer, ctx con
 				a.internalError(ex, refusalf("a Redirect has status %d; it must be 301, 302, 307 or 308", status))
 				return
 			}
-		} else if p.wk == wrapPage {
-			st, why := pageStatus(*(*int)(unsafe.Add(src, p.statOff)))
-			if why != "" {
-				a.internalError(ex, refusalf("%s", why))
-				return
-			}
-			if hasContentType(*(*Header)(unsafe.Add(src, p.hdrOff))) {
-				a.internalError(ex, refusalf("a Page has a Content-Type in its Header, but a Page is text/html; send another media type as a Bytes"))
-				return
-			}
-			status = st
 		} else {
 			status = wrapStatus[p.wk]
 		}
 	}
-	raw := p.wk == wrapText || p.wk == wrapBytes || p.wk == wrapPage
+	raw := p.wk == wrapText || p.wk == wrapBytes
 	ctype := "text/plain; charset=utf-8"
-	if p.wk == wrapPage {
-		ctype = pageType
-	}
 	if p.wk == wrapBytes {
 		ctype = *(*string)(unsafe.Add(src, p.ctOff))
 		if !validContentType(ctype) {
@@ -401,7 +383,7 @@ func (p *outPlan) write(a *App, ex *engine.Exchange, src unsafe.Pointer, ctx con
 		if p.wk == wrapText {
 			r.Reserve(len(*(*string)(unsafe.Add(src, p.bodyOff))))
 			*body = append(*body, *(*string)(unsafe.Add(src, p.bodyOff))...)
-		} else { // Bytes, Page
+		} else { // Bytes
 			r.Reserve(len(*(*[]byte)(unsafe.Add(src, p.bodyOff))))
 			*body = append(*body, *(*[]byte)(unsafe.Add(src, p.bodyOff))...)
 		}
@@ -442,34 +424,6 @@ func (p *outPlan) noteSize(n int) {
 	if d := want - h; d > h/8 || -d > h/8 {
 		p.sizeHint.Store(want)
 	}
-}
-
-// hasContentType reports whether h sets Content-Type, by any case of the name.
-func hasContentType(h Header) bool {
-	for n := range h {
-		if strings.EqualFold(n, "Content-Type") {
-			return true
-		}
-	}
-	return false
-}
-
-// answersPage reports whether the plan, or one of its variants, is a Page.
-func (p *outPlan) answersPage() bool {
-	if p.wk == wrapPage {
-		return true
-	}
-	for i := range p.variants {
-		if p.variants[i].plan.answersPage() {
-			return true
-		}
-	}
-	for i := range p.alts {
-		if p.alts[i].plan.answersPage() {
-			return true
-		}
-	}
-	return false
 }
 
 // writeHeaders writes a wrapper's Header in name order. Names the engine owns are skipped, and a

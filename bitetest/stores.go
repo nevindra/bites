@@ -1193,6 +1193,7 @@ func clockContext(t *testing.T) (context.Context, *Clock) {
 	clk := NewClock()
 	got := make(chan context.Context, 1)
 	app := bites.New(bites.WithClock(clk))
+	app.Public()
 	app.Service(bites.Service{Name: "bitetest-clock", Start: func(ctx context.Context) error {
 		got <- ctx
 		return nil

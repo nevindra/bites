@@ -95,7 +95,6 @@ func docApp(app *bites.App) {
 	app.Post("/webhooks", docEcho[struct{ Body bites.Raw[docEvent] }, bites.Accepted[docEvent]])
 	app.Post("/blobs", docEcho[struct{ Body []byte }, bites.Bytes])
 	app.Post("/login", docEcho[struct{ Body bites.Form[docLogin] }, bites.SeeOther])
-	app.Post("/signup", docEcho[struct{ Body bites.Submitted[docLogin] }, bites.OneOf2[bites.SeeOther, bites.Page]])
 	app.Post("/avatars", docEcho[struct{ Body bites.Upload }, bites.Text], bites.MaxBody(1<<20))
 	app.Put("/chunks", docEcho[struct{ Body bites.BodyReader }, bites.Text], bites.MaxBody(8<<20))
 	app.Get("/export", docEcho[struct{}, bites.File])
@@ -1104,6 +1103,7 @@ func TestTwoInputsWithTheSameAnonymousBodyHaveItWrittenInPlaceInEachOperation(t 
 
 func TestOpenAPIDocumentReturnsTheBytesTheAppServes(t *testing.T) {
 	app := bites.New()
+	app.Public()
 	app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 	app.Post("/things", ok[CreateThing])
 	before, err := app.OpenAPIDocument()

@@ -16,13 +16,15 @@ A design page is where a reader starts and an ADR is where the evidence is. Ever
 | [Routing](routing.md) | patterns, groups, the order of steps, mounting a plain `http.Handler` | 0018, 0019, 0048 |
 | [Middleware and Providers](middleware-and-providers.md) | the request view and response value, Providers, the four first-party middleware | 0022, 0023, 0032 |
 | [Observability](observability.md) | the Observer, the access log, metrics, W3C trace context, health and readiness | 0051, 0059, 0060, 0032, 0052 |
-| [Security](security.md) | trusted proxies, security headers, auth Providers, rate limiting, sessions, CSRF | 0053, 0054, 0055, 0056, 0057 |
+| [Security](security.md) | trusted proxies, security headers, auth Providers, rate limiting, sessions, CSRF, signed URLs | 0053, 0054, 0055, 0056, 0057, 0101 |
 | [Limits](limits.md) | every limit on by default, with its own status, and a limit on requests running | 0024, 0091 |
 | [WebSockets](websocket.md) | message handlers, typed routes, send queues, topics, heartbeats, origins, inbound limits | 0035, 0036, 0037, 0038, 0039, 0040, 0046, 0047 |
 | [OpenAPI](openapi.md) | the API document, built at Registration and served as fixed bytes, its prose generated from comments, its documentation UI | 0020, 0071, 0072, 0076 |
 | [Testing](testing.md) | in-memory connections, a manual clock and a WebSocket client, a snapshot of the API document | 0027, 0074, 0075 |
 | [HTTP client](http-client.md) | outbound calls whose every failure says whether the request was sent, opt-in bounded retries, idempotent requests, limits and the log | 0097, 0090, 0070 |
 | [Migrations](migrations.md) | numbered Sets the core describes, the `pgmigrate` runner, the record and its checksums, the modules' Sets and their check at start | 0098, 0095, 0082, 0085, 0070 |
+| [Database](database.md) | handlers' statements declared at package level and checked against the database, rows read by name, writes from the struct, transactions, constraint and contention errors, keyset and offset pages, the pool | 0099, 0014, 0098, 0049, 0088, 0070 |
+| [New applications](new-application.md) | `bites new`: the skeleton an application owns, held to building and passing its own tests, `AGENTS.md` and the skills, and sign-in written by `-auth` | 0103, 0104 |
 | [Documentation tooling](docs-tooling.md) | the three layers, the tests that hold them, the doc-comment generator and the static site | 0050, 0072, 0073 |
 | [Specs](specs.md) | TLA+ specs of the rules several actors keep, their calibration, conformance and mutations | 0096, 0095 |
 

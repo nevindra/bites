@@ -19,6 +19,7 @@ type docUser struct {
 
 func docApp(extra func(*bites.App)) *bites.App {
 	app := bites.New(bites.WithClock(bitetest.NewClock()))
+	app.Public()
 	app.Get("/users/{id}", func(_ context.Context, in struct{ Path struct{ ID int64 } }) (docUser, error) {
 		return docUser{ID: in.Path.ID, Name: "ada"}, nil
 	})

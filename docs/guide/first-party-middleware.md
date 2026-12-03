@@ -158,7 +158,7 @@ logged := bites.New(bites.WithObserver(bites.AccessLog(bites.AccessLogOptions{
 	Logger: slog.Default(),
 	Level:  slog.LevelInfo,
 })))
-logged.Get("/ping", ping)
+logged.Get("/ping", ping, bites.Public())
 ```
 
 [`AccessLogOptions`](../reference/observability.md#accesslogoptions) has three fields: `Logger`, which is the app's own logger ([`WithLogger`](../reference/app.md#withlogger)) when nil, `Level`, `slog.LevelInfo` by default, and `Path`, a function that replaces the path of each record, for a route whose path holds a secret (`Path: func(p string) string { if strings.HasPrefix(p, "/feed/") { return "/feed/[secret]" }; return p }`; a panic in it logs `[path function panicked]`, never the raw path). A logger that is not enabled at the level costs one `Enabled` call and nothing else. The record has these attributes:
@@ -235,8 +235,8 @@ func newApp(logger *slog.Logger) *bites.App {
 		}),
 		bites.Timeout(5*time.Second),
 	)
-	app.Get("/ping", ping)
-	app.Get("/slow", slow, bites.Use(bites.Timeout(2*time.Second)))
+	app.Get("/ping", ping, bites.Public())
+	app.Get("/slow", slow, bites.Public(), bites.Use(bites.Timeout(2*time.Second)))
 	return app
 }
 ```

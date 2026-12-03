@@ -39,6 +39,7 @@ var list = func() []item {
 func serve(t testing.TB, encs ...bites.Encoder) *bitetest.Server {
 	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
 		bites.WithCompression(bites.Compression{Encoders: encs}))
+	app.Public()
 	app.Get("/list/{n}", func(_ context.Context, in struct{ Path struct{ N int } }) ([]item, error) {
 		return list[:in.Path.N], nil
 	})
@@ -166,6 +167,7 @@ func TestATypedJSONAnswerOf4KiBCompressedWithZstdAllocatesTwice(t *testing.T) {
 
 func TestAZstdBodyIsDecodedByARouteThatOptsInAndTheDecodedSizeIsHeldToMaxBody(t *testing.T) {
 	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	app.Post("/paste", func(_ context.Context, in struct{ Body struct{ Cells []string } }) (int, error) {
 		return len(in.Body.Cells), nil
 	}, bites.Decompress(zstd.Decoder()), bites.MaxBody(1024))

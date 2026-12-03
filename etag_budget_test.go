@@ -87,6 +87,7 @@ func BenchmarkTaggedAnswers(b *testing.B) {
 			items[i] = etagBudgetDoc{ID: int64(i), Title: "title number " + strconv.Itoa(i*7919)}
 		}
 		app := New(WithClock(clock.NewFake(time.Now())), WithLogger(quiet()))
+		app.Public()
 		app.Get("/plain", func(context.Context, struct{}) (etagBenchList, error) { return etagBenchList{items}, nil })
 		app.Get("/version", func(context.Context, struct{}) (Tagged[etagBenchList], error) {
 			return Tagged[etagBenchList]{Body: etagBenchList{items}, ETag: ETag{Version: "v1"}}, nil

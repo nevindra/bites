@@ -44,6 +44,7 @@ type (
 func wireApp(t *testing.T, pattern string, opts ...bites.Option) *bites.App {
 	t.Helper()
 	app := bites.New(opts...)
+	app.Public()
 	app.Post(pattern, func(context.Context, wireOrder) (bites.Created[wireOrderOut], error) {
 		return bites.Created[wireOrderOut]{}, nil
 	})
@@ -99,6 +100,7 @@ func TestARecursiveTypeIsListedOnceInTheWireTableAndThenNamed(t *testing.T) {
 
 func TestTheWireTableListsARouteTheDocumentLeavesOut(t *testing.T) {
 	app := bites.New()
+	app.Public()
 	app.Get("/hidden/{id}", func(context.Context, struct{ Path struct{ ID string } }) (wireOrderOut, error) {
 		return wireOrderOut{}, nil
 	}, bites.Undocumented())
@@ -109,6 +111,7 @@ func TestTheWireTableListsARouteTheDocumentLeavesOut(t *testing.T) {
 
 func TestTheWireTableSaysAnOptBodyMayBeAbsentAndListsItsFields(t *testing.T) {
 	app := bites.New()
+	app.Public()
 	app.Post("/r/{id}", func(context.Context, struct {
 		Path struct{ ID int64 }
 		Body bites.Opt[struct{ Name string }]

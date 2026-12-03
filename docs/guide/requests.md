@@ -216,7 +216,7 @@ Choose another policy once, for the whole app, with [`WithNaming`](../reference/
 <!-- compiles: body -->
 ```go
 camel := bites.New(bites.WithNaming(bites.CamelCase)) // ItemID is itemId, PageSize is pageSize
-camel.Post("/shops/{shopId}/orders", placeOrder)
+camel.Post("/shops/{shopId}/orders", placeOrder, bites.Public())
 ```
 
 [`SnakeCase`](../reference/app.md#snakecase) is the default and [`CamelCase`](../reference/app.md#camelcase) the other built in. A body type that already has `json` tags keeps them, and a tag wins over the policy. Two fields that produce one wire name are refused at Registration. A name no rule produces (`$top`, `page[size]`) comes from a `WireNames() map[string]string` method on the section's struct, which Registration checks against the fields. One app has one policy; an API whose v1 is camelCase and v2 snake_case is two apps.
@@ -308,7 +308,7 @@ A `json.RawMessage` field is free-form by name and needs nothing. A type with on
 ```go
 func newPasteApp() *bites.App {
 	app := bites.New()
-	app.Post("/sheets/{id}/paste", paste, bites.Decompress(), bites.MaxBody(8<<20)) // gzip alone
+	app.Post("/sheets/{id}/paste", paste, bites.Public(), bites.Decompress(), bites.MaxBody(8<<20)) // gzip alone
 	return app
 }
 

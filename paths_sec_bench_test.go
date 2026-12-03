@@ -65,6 +65,7 @@ func getReq(target, extra string) []byte {
 // exploreMem serves register over memory and times request on one connection a goroutine.
 func exploreMem(b *testing.B, opts []Option, register func(*App), request []byte, wantStatus int) {
 	app := New(append([]Option{WithClock(clock.Real()), WithLogger(quiet())}, opts...)...)
+	app.Public()
 	register(app)
 	ln := memconn.Listen(app.Clock())
 	go app.Serve(ln)
@@ -225,6 +226,7 @@ func BenchmarkExploreSecurity(b *testing.B) {
 	b.Run("RateLimiter_10000addrs", func(b *testing.B) {
 		const n = 10000
 		app := New(WithClock(clock.Real()), WithLogger(quiet()))
+		app.Public()
 		app.Use(NewRateLimiter(RateLimitOptions{Limit: 1_000_000_000, Period: time.Second}).Middleware())
 		app.Post("/users/{id}", budgetHandler)
 		ln := memconn.Listen(app.Clock())
@@ -259,6 +261,7 @@ func BenchmarkExploreSecurity(b *testing.B) {
 	b.Run("Metrics_scrape_50routes", func(b *testing.B) {
 		mm := NewMetrics()
 		app := New(WithClock(clock.Real()), WithLogger(quiet()), WithObserver(mm))
+		app.Public()
 		app.ServeMetrics("/metrics", mm)
 		for i := range 50 {
 			app.Get("/r"+strconv.Itoa(i)+"/{id}", exploreGetHandler)
@@ -320,6 +323,7 @@ func BenchmarkExploreSecurity(b *testing.B) {
 			b.Skip(err)
 		}
 		app := New(WithLogger(quiet()))
+		app.Public()
 		app.Post("/users/{id}", budgetHandler)
 		go app.ServeTLS(ln, cfg)
 		b.Cleanup(func() { app.Close() })

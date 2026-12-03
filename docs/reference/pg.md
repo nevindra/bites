@@ -1,0 +1,445 @@
+# pg
+
+**The module that reads and writes Postgres with SQL written by hand: every statement declared at package level and checked against the database before the first request, rows read into structs by name, transactions, constraint violations answered with their status, keyset and offset pages, and a pool with limits on.**
+
+**Guide:** [Using the database](../guide/database.md) · **Design:** [Database](../design/database.md)
+
+`github.com/nevindra/bites/modules/pg` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/jackc/pgx/v5` at v5.10.0. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/pg && go test ./...`, and the tests that need a database run when `BITES_PG_URL` names one and are skipped, with a message naming it, otherwise. The decision is [ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md).
+
+```go
+type User struct {
+	ID        int64 `db:",default"`
+	Email     string
+	Age       bites.Opt[int]
+	CreatedAt time.Time `db:",default"`
+}
+
+var (
+	users    = pg.NewTable[User]("users")
+	findUser = pg.NewQuery[User](`SELECT id, email, age, created_at FROM users WHERE id = $1`)
+)
+
+type Users struct{ db pg.DB }
+
+func (h *Users) Get(ctx context.Context, in struct{ Path struct{ ID int64 } }) (User, error) {
+	return findUser.One(ctx, h.db, in.Path.ID) // no row: a 404
+}
+```
+
+**Rows and fields.** A result's columns fill the exported fields of `T` by name: a field's column is its name in snake_case (`bites.SnakeCase`: `CreatedAt` is `created_at`, `UserID` is `user_id`), or the name its `db` tag gives (`` `db:"mail"` ``). `db:"-"` leaves a field out; unexported fields are not columns; an embedded struct's fields are the row's. The tag's options are `key` and `default` (see [`pg.NewTable`](#pgnewtable)). A field that may be NULL is a `bites.Opt` (absent for NULL) or a pointer. `T` may instead be one scalar (`int64`, `string`, `bool`, `time.Time`, a type pgx reads) for a statement of one column. Errors that a result does not fit begin with the declaration:
+
+| What does not fit | Error contains |
+|---|---|
+| a column `T` has no field for | `answers the column "age", which app.User has no field for` |
+| a field no column fills | `answers no column "nickname" for User.Nickname` |
+| a column named twice | `answers the column "id" twice` |
+| a NULL into a field that is not an `Opt` | `the column "age" cannot be read into User.Age (int) ... make the field a bites.Opt` |
+| a type that cannot be read into the field | `the column "age" cannot be read into User.Age (int) ... cast the column in the SQL` |
+| a scalar `T` with several columns | `answers 2 columns (id, email) and reads them into int64, which holds one` |
+
+**Arguments.** Placeholders are `$1`, `$2` ..., and a call gives one argument for each, or is an error before sending (`the SQL takes 2 arguments ($1 to $2) and was given 1`). A `$n` inside a literal, a quoted name, a comment or a dollar-quoted string is not a placeholder. A `bites.Opt` argument is NULL when absent and its value when present.
+
+**Errors a handler returns as they are**, through the core's status walk ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)):
+
+| Error | Answer |
+|---|---|
+| [`pg.ErrNotFound`](#pgerrnotfound) | 404, detail `not found` |
+| [`pg.ConstraintError`](#pgconstrainterror) of `KindUnique`, `KindExclusion`, `KindReferenced` | 409 with the members `constraint` and `columns` |
+| `pg.ConstraintError` of `KindForeignKey` | 422 with the members `constraint` and `columns` |
+| `pg.ConstraintError` of `KindNotNull`, `KindCheck` | 500, logged with the constraint |
+| [`pg.ErrContention`](#pgerrcontention) | 503 with `Retry-After: 1` |
+| any other error of a statement | 500, logged with the declaration and Postgres's error |
+
+### `pg.DB`
+
+```go
+type DB interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+```
+
+DB is where a statement runs: a `*pgxpool.Pool`, a `pgx.Tx` or a `*pgx.Conn`. A handler's struct holds one, so a test gives it the transaction of [`pgtest.Begin`](#pgtestbegin). A DB that is a `pgx.Tx` is a transaction to `pg`: a row lock is allowed through it and [`pg.Tx`](#pgtx) makes a savepoint in it.
+
+### `pg.NewQuery`
+
+```go
+func NewQuery[T any](sql string) *Query[T]
+```
+
+NewQuery declares a statement whose rows fill `T`. It is called at package level (`var findUser = pg.NewQuery[User](...)`), so [`pg.Check`](#pgcheck) prepares it before the first request; a declaration inside a function works and is checked by the next `Check`. It records the file and line it was called from, which every error of the statement begins with (`users.go:12 pg.NewQuery[app.User] (SELECT id, email ...)`).
+
+It panics, naming the file and line, for: empty SQL (`the SQL is empty`); an unterminated literal, quoted name, comment or dollar-quoted string (`a string literal ' is never closed in the SQL`); a `T` that is a pointer (`is a pointer: give the type itself`), an interface, a func or a channel; a struct with no exported field; two fields of one column (`User.UserID and User.User are both the column "user_id"`); a `db` tag whose name is not a lower-case SQL name or whose option is not `key` or `default`; a field tagged both `key` and `default`.
+
+### `pg.Query`
+
+```go
+type Query[T any] struct { /* unexported */ }
+```
+
+Query is a declared statement whose rows are read into `T`, made by [`pg.NewQuery`](#pgnewquery). Its zero value is not usable.
+
+### `pg.Query.All`
+
+```go
+func (q *Query[T]) All(ctx context.Context, db DB, args ...any) ([]T, error)
+```
+
+All runs the statement and returns every row; no row is an empty slice, never nil and not an error. Before sending, it returns an error for a nil DB, a number of arguments other than the placeholders, and SQL that takes a row lock (`FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, `FOR KEY SHARE`) on a DB that is not a transaction (`the SQL takes a row lock (FOR UPDATE) ... run it inside pg.Tx`). The match of the result's columns to `T`'s fields is built on the first call and kept on the declaration.
+
+### `pg.Query.One`
+
+```go
+func (q *Query[T]) One(ctx context.Context, db DB, args ...any) (T, error)
+```
+
+One runs the statement and returns its one row. No row is an error that `errors.Is(err, pg.ErrNotFound)`, a 404 when returned from a handler. More than one row is an error (`found more than one row where One reads one: add the condition that makes the row unique, or read the rows with All`), never the first row. The checks before sending are those of `All`.
+
+### `pg.NewStatement`
+
+```go
+func NewStatement(sql string) *Statement
+```
+
+NewStatement declares a statement that answers no rows (`DELETE`, `UPDATE` or `INSERT` without `RETURNING`, a `CALL`), at package level as `NewQuery` is. A statement that answers rows is a `NewQuery`, and `Check` says so. It panics, naming the line, for empty SQL and an unterminated literal, quoted name, comment or dollar-quoted string.
+
+### `pg.Statement`
+
+```go
+type Statement struct { /* unexported */ }
+```
+
+Statement is a declared statement that answers no rows, made by [`pg.NewStatement`](#pgnewstatement). Its zero value is not usable.
+
+### `pg.Statement.Exec`
+
+```go
+func (s *Statement) Exec(ctx context.Context, db DB, args ...any) (int64, error)
+```
+
+Exec runs the statement and returns the number of rows it changed. No row changed is 0 and no error; a handler for which that matters returns `bites.NotFound(...)` itself. The checks before sending are those of `Query.All`.
+
+### `pg.NewTable`
+
+```go
+func NewTable[T any](name string) *Table[T]
+```
+
+NewTable declares the table `name` (a lower-case name, or `schema.name`), which rows of `T` are written to, at package level so `Check` prepares its insert and update and reads its columns. Every exported field of `T` is a column, named as in a query.
+
+- **The key** is the fields tagged `` `db:",key"` ``, or else the field whose column is `id`. `Update` finds the row by it.
+- **A field tagged `` `db:",default"` `` is left out of `Insert` and `Update` while it holds its zero value**, so the column's default applies on an insert (a `bigserial` key, `DEFAULT now()`) and the stored value stays on an update; a field that is set is written. `Check` refuses the tag on a column that has no default.
+
+It panics, naming the line, for a name that is not a lower-case SQL name or `schema.name` (`the table name "Users" is not a lower-case SQL name`), a `T` that cannot be a row (as `NewQuery`), a scalar `T`, and a `T` with no key (`has no key, so Update cannot find its row: name the key field ID, or tag the key fields db:",key"`).
+
+### `pg.Table`
+
+```go
+type Table[T any] struct { /* unexported */ }
+```
+
+Table is a declared table, made by [`pg.NewTable`](#pgnewtable). Its zero value is not usable.
+
+### `pg.Table.Insert`
+
+```go
+func (t *Table[T]) Insert(ctx context.Context, db DB, v T) (T, error)
+```
+
+Insert writes `v` as a new row, `INSERT INTO "users" ("email", ...) VALUES ($1, ...) RETURNING ...`, and returns the row as the database stored it, so a key, a default and what a trigger set come back. A `default` field that is zero is left out; an absent `bites.Opt` is NULL. A duplicate is a `ConstraintError` of `KindUnique` (409), a missing referred row one of `KindForeignKey` (422).
+
+### `pg.Table.Update`
+
+```go
+func (t *Table[T]) Update(ctx context.Context, db DB, v T) (T, error)
+```
+
+Update writes every field of `v` but the key to the row `v`'s key finds, `UPDATE "users" SET "email" = $1, ... WHERE "id" = $n RETURNING ...`, and returns the row as stored. A `default` field that is zero is left out, so the stored value stays. No row of that key is an error that `errors.Is(err, pg.ErrNotFound)`. A `T` whose fields are all key, or `default` and zero, has nothing to write and is an error. A partial update (only the fields a request sent) is a declared statement.
+
+### `pg.Tx`
+
+```go
+func Tx(ctx context.Context, db DB, opts TxOptions, fn func(tx DB) error) error
+```
+
+Tx runs fn in a transaction, committed when fn returns nil. When fn returns an error, Tx rolls back and returns that error as it is; when fn panics, Tx rolls back and the panic goes on. The rollback uses a context that is not cancelled, so a client that left does not leave the transaction open. A commit that fails returns its error, translated as a statement's (a deferred constraint is a `ConstraintError`); a transaction one of whose statements failed while fn returned nil is an error saying to return the statement's error.
+
+When db is already a transaction (a `pg.Tx` inside another, the transaction of `pgtest.Begin`), Tx makes a savepoint and gives fn the same transaction, so a failure rolls back fn's work alone and the outer transaction goes on. Options other than `TxOptions{}` there are an error, since a savepoint keeps the outer transaction's. Tx never runs fn again: a contention is `ErrContention`. A nil DB or fn is an error.
+
+### `pg.TxOptions`
+
+```go
+type TxOptions struct {
+	Isolation Isolation
+	ReadOnly  bool
+}
+```
+
+TxOptions says what the transaction is. `Isolation` is its level; the zero value is the database's default (read committed unless the server says otherwise). `ReadOnly` makes it refuse every write. The zero TxOptions is a read-write transaction at the default level. A pool or a `*pgx.Conn` begins a transaction with options; another DB is an error.
+
+### `pg.Isolation`
+
+```go
+type Isolation string
+
+const (
+	ReadCommitted  Isolation = "read committed"
+	RepeatableRead Isolation = "repeatable read"
+	Serializable   Isolation = "serializable"
+)
+```
+
+Isolation is the isolation level of a transaction `pg.Tx` begins. A serializable transaction can fail with `ErrContention`, which the client or the caller runs again.
+
+### `pg.Check`
+
+```go
+func Check(ctx context.Context, db DB) error
+```
+
+Check prepares every declaration (query, statement, table, feed, page) against the database db reaches and returns one error listing each that does not fit, every line beginning with where it was declared, or nil:
+
+```text
+pg: 2 of 31 declarations do not fit the database:
+	users.go:12 pg.NewQuery[app.User]: column "emial" does not exist (SQLSTATE 42703)
+	users.go:20 pg.NewQuery[app.Stats]: the column "total" is text and cannot be read into Stats.Total (int64): change the field's type, or cast the column in the SQL
+```
+
+Preparing is Postgres's parse and describe of an unnamed statement in a transaction (a savepoint when db is one) rolled back after it: no row is read or written. Reported: what Postgres refuses (an unknown table or column, a syntax error, a parameter whose type it cannot work out), in its words and with its hint; a column `T` has no field for, a field no column fills, a column whose type pgx cannot read into its field; a `NewStatement` that answers rows and a `NewQuery` that answers none; for a table, a field whose type cannot be written to its column, a `NOT NULL` column with no default that `T` has no field for, and a `default` tag on a column with no default. A database it cannot reach is returned at once, as the error of the first declaration. Call it in `main` before the app starts and in a test with [`pgtest.Check`](#pgtestcheck).
+
+### `pg.ErrNotFound`
+
+```go
+var ErrNotFound error
+```
+
+ErrNotFound is what `One` and `Table.Update` answer when no row was found, wrapped with the declaration: `errors.Is(err, pg.ErrNotFound)`. Returned from a handler it is a 404 problem+json with the detail `not found` (it implements `bites.HasStatus`); the SQL is in the log, never the answer. A handler that wants its own words wraps it in `bites.NotFound("no such user")`, whose status, nearer, wins.
+
+### `pg.ErrContention`
+
+```go
+var ErrContention error
+```
+
+ErrContention is what a statement or a commit answers when Postgres gave up on it because of other transactions: a serialization failure (40001), a deadlock (40P01) or a lock `NOWAIT` could not take (55P03). The transaction was rolled back and running it again may succeed. Returned from a handler it is a 503 with `Retry-After: 1`; `errors.Is(err, pg.ErrContention)` finds it for a caller that runs `pg.Tx` again itself.
+
+### `pg.ConstraintError`
+
+```go
+type ConstraintError struct {
+	Kind       ConstraintKind
+	Table      string
+	Constraint string
+	Columns    []string
+}
+```
+
+ConstraintError is a statement that broke a constraint, found with `errors.As`. `Kind` is which kind; `Table` the table the constraint is on; `Constraint` its name (for `KindNotNull`, the column's); `Columns` its columns, read from Postgres's detail without the values, and empty when the detail names none (an expression index writes the expression). Its `Error` text names the declaration, the kind, the constraint, the table and the columns; `Unwrap` gives the `*pgconn.PgError` and, for a kind the client caused, the `*bites.StatusError` the answer is made from. A handler that wants a field's location maps the constraint it knows:
+
+```go
+var ce *pg.ConstraintError
+if errors.As(err, &ce) && ce.Constraint == "users_email_key" {
+	return User{}, bites.Invalid("body.email", "is already registered")
+}
+```
+
+### `pg.ConstraintKind`
+
+```go
+type ConstraintKind string
+
+const (
+	KindUnique     ConstraintKind = "unique"      // 23505: 409
+	KindExclusion  ConstraintKind = "exclusion"   // 23P01: 409
+	KindForeignKey ConstraintKind = "foreign_key" // 23503, the referred row is missing: 422
+	KindReferenced ConstraintKind = "referenced"  // 23503, other rows still refer to it: 409
+	KindNotNull    ConstraintKind = "not_null"    // 23502: 500
+	KindCheck      ConstraintKind = "check"       // 23514: 500
+)
+```
+
+ConstraintKind is the kind of a constraint a statement broke, with the status a handler that returns the error answers. A NOT NULL or CHECK violation is a 500, logged with the constraint, since the code sent what its own schema refuses; a rule a client can break is validated in the Input first.
+
+### `pg.Violation`
+
+```go
+type Violation struct {
+	Constraint string
+	Columns    []string
+}
+```
+
+Violation is the members a 409 or 422 for a broken constraint carries, `{"constraint": "users_email_key", "columns": ["email"]}`, attached with `bites.WithMembers`. A route that writes states it with `bites.ErrorStatus[pg.Violation](409)` and `bites.ErrorStatus[pg.Violation](422)`, once on a group, so the API document describes the members; a route that does not still sends them, and the app logs a warning naming the option to add ([ADR 0088](../adr/0088-an-error-that-carries-data-states-its-type-with-error-status-and-sends-it-with-members.md)).
+
+### `pg.Order`
+
+```go
+type Order struct { /* unexported */ }
+```
+
+Order is the order of a Feed or a Page: columns of `T`, all ascending or all descending, made by [`pg.Asc`](#pgasc) or [`pg.Desc`](#pgdesc). The zero Order has no column and is refused by `NewFeed` and `NewPage`, as is a column `T` has no field for and one whose field may be NULL (an `Opt` or a pointer).
+
+### `pg.Asc`
+
+```go
+func Asc(columns ...string) Order
+```
+
+Asc orders by the columns, ascending, the first deciding. The last column must be unique among the rows (an id), or rows that tie on every column can be skipped or repeated between pages; that is not checked.
+
+### `pg.Desc`
+
+```go
+func Desc(columns ...string) Order
+```
+
+Desc orders by the columns, descending: `pg.Desc("created_at", "id")` is newest first, the id deciding a tie. The last column must be unique among the rows, as for `Asc`.
+
+### `pg.NewFeed`
+
+```go
+func NewFeed[T any](sql string, order Order) *Feed[T]
+```
+
+NewFeed declares a query read a page at a time after a cursor, at package level so `Check` prepares it. The SQL is the query without `ORDER BY` or `LIMIT`; `pg` wraps it as `SELECT * FROM (sql) AS q WHERE (q."created_at", q."id") < ($2, $3) ORDER BY q."created_at" DESC, q."id" DESC LIMIT $4` (`>` for `Asc`), which Postgres flattens, so an index whose columns end with the order's serves each page in what the first costs. It panics as `NewQuery` does, and for an order with no column, an order column `T` has no field for, and one whose field may be NULL.
+
+### `pg.Feed`
+
+```go
+type Feed[T any] struct { /* unexported */ }
+```
+
+Feed is a declared query read in keyset pages, made by [`pg.NewFeed`](#pgnewfeed). Its zero value is not usable.
+
+### `pg.Feed.Fetch`
+
+```go
+func (f *Feed[T]) Fetch(ctx context.Context, db DB, after bites.Opt[Cursor], limit Limit, args ...any) (Items[T], error)
+```
+
+Fetch reads the page after `after` (absent: the first page) of at most `limit` rows; `args` fill the declaration's own placeholders. It reads one row more than the limit to know whether a next page exists. A cursor that is not one this Feed gave (another list's, a wrong number of values, a value not of its field's type) is a 400, `the cursor is not one this list gave`. A limit outside 1 to 200 is an error.
+
+### `pg.Items`
+
+```go
+type Items[T any] struct {
+	Items []T
+	Next  bites.Opt[Cursor]
+}
+```
+
+Items is a page of a Feed, written as `{"items": [...], "next": "..."}`: the rows in the Feed's order (empty, never nil, when none), and the cursor of the next page, absent on the last.
+
+### `pg.Cursor`
+
+```go
+type Cursor string
+
+func (Cursor) Length() (min, max int) // 1, 1024
+func (Cursor) Pattern() string        // ^[A-Za-z0-9_-]+$
+```
+
+Cursor is where the next page of a Feed starts, opaque text a client sends back in a query parameter (`After bites.Opt[pg.Cursor]`). It holds the last row's order values as base64url of JSON, readable by anyone who decodes it and not signed: a changed cursor can only start the list somewhere else the declared query allows. Text outside its length or alphabet is a 400 naming the parameter, by the core's rules ([ADR 0021](../adr/0021-validation-is-a-method-and-a-few-constraint-types.md)).
+
+### `pg.Limit`
+
+```go
+type Limit int
+
+func (Limit) Range() (min, max int64) // 1, 200
+```
+
+Limit is how many rows a page holds, 1 to 200. Its default is the Query section's, so the API document states it: `func (ListQuery) Defaults() map[string]string { return map[string]string{"Limit": "50"} }` ([ADR 0041](../adr/0041-presence-is-a-type.md)); without one the parameter is required.
+
+### `pg.Offset`
+
+```go
+type Offset int
+
+func (Offset) Range() (min, max int64) // 0, 10000
+```
+
+Offset is how many rows a Page skips, 0 to 10000: a deeper offset makes Postgres read and drop every row before it, a cost the client would choose. A list read to its end is a Feed.
+
+### `pg.NewPage`
+
+```go
+func NewPage[T any](sql string, order Order) *Page[T]
+```
+
+NewPage declares a query read in pages by offset with its total, at package level. The SQL is the query without `ORDER BY`, `LIMIT` or `OFFSET`; `pg` wraps it as `SELECT q.*, count(*) OVER () AS bites_total FROM (sql) AS q ORDER BY ... LIMIT $n OFFSET $m`, so the total and the page come from one statement and cannot disagree. Counting reads every row the query matches. It panics as `NewFeed` does.
+
+### `pg.Page`
+
+```go
+type Page[T any] struct { /* unexported */ }
+```
+
+Page is a declared query read in offset pages, made by [`pg.NewPage`](#pgnewpage). Its zero value is not usable.
+
+### `pg.Page.Fetch`
+
+```go
+func (p *Page[T]) Fetch(ctx context.Context, db DB, offset Offset, limit Limit, args ...any) (Counted[T], error)
+```
+
+Fetch reads at most `limit` rows after `offset` rows, and the total; `args` fill the declaration's own placeholders. An offset past the last row is an empty page with the total, read by a second statement. A limit or offset outside its range is an error.
+
+### `pg.Counted`
+
+```go
+type Counted[T any] struct {
+	Items  []T
+	Total  int64
+	Offset Offset
+}
+```
+
+Counted is a page of a Page, written as `{"items": [...], "total": 47, "offset": 20}`: the rows (empty, never nil, when none), how many rows the query answers in all, and how many come before the page.
+
+### `pg.Open`
+
+```go
+func Open(ctx context.Context, url string, opts Options) (*pgxpool.Pool, error)
+```
+
+Open makes a pool for `url` with the limits of `opts`. It does not connect: the first statement does, so a database that is down at start fails a request and not the start. It returns pgx's own pool, which `pgjobs`, `pgsession` and `pgmigrate` take as it is. An unreadable URL is an error.
+
+### `pg.Options`
+
+```go
+type Options struct {
+	MaxConns                 int32
+	ConnectTimeout           time.Duration
+	StatementTimeout         time.Duration
+	IdleInTransactionTimeout time.Duration
+}
+```
+
+Options are the limits of the pool. `MaxConns` is the most connections; 0 is pgxpool's default, the larger of 4 and the number of CPUs. `ConnectTimeout` bounds opening one connection; 0 is 5 seconds. `StatementTimeout` is the server's `statement_timeout`; 0 is 30 seconds, negative is none. `IdleInTransactionTimeout` is the server's `idle_in_transaction_session_timeout`; 0 is 60 seconds, negative is none. A setting the URL gives (`?statement_timeout=1000&connect_timeout=2&pool_max_conns=20`) is kept where its Option is zero; an Option that is set wins.
+
+### `pg.Service`
+
+```go
+func Service(pool *pgxpool.Pool) bites.Service
+```
+
+Service is the pool as a `bites.Service` named `pg/<database>`, with nothing to start and a `Stop` that closes the pool once the app has drained: `app.Service(pg.Service(pool))`. It checks nothing at start, and readiness does not ping the database ([ADR 0052](../adr/0052-health-and-readiness-follow-shutdown.md)).
+
+### `pgtest.Begin`
+
+```go
+func Begin(t testing.TB, db pg.DB) pg.DB
+```
+
+Begin, in `github.com/nevindra/bites/modules/pg/pgtest`, begins a transaction on db and rolls it back when the test ends, so what the test writes is seen by the test alone and never kept; tests that each `Begin` run with `t.Parallel` on one database. The code under test gets it as its `pg.DB`: its `pg.Tx` makes a savepoint and its row locks are allowed. A statement that fails outside a `pg.Tx` aborts the whole transaction, as in Postgres, so a test that goes on after an expected failure runs that statement inside `pg.Tx`. A db that cannot begin fails the test.
+
+### `pgtest.Check`
+
+```go
+func Check(t testing.TB, db pg.DB)
+```
+
+Check runs `pg.Check` on db and fails the test with its list. One test per package that declares statements, or one for the app whose test binary imports them all, is enough: it checks every declaration linked into the test binary.

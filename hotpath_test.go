@@ -68,6 +68,7 @@ func BenchmarkHotPaths(b *testing.B) {
 	} {
 		b.Run(v.name, func(b *testing.B) {
 			app := New(WithClock(clock.Real()), WithLogger(quiet()))
+			app.Public()
 			v.reg(app)
 			ln := memconn.Listen(app.Clock())
 			go app.Serve(ln)

@@ -58,7 +58,9 @@ var Methods = []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
 // Mount serves h for every method of Methods on pattern, a path with no method and, to cover a
 // subtree, a trailing slash ("/debug/pprof/"). The request the handler sees has the full path;
 // wrap h in http.StripPrefix to hand it the rest. Options are the route options of the typed
-// routes (MaxBody, Use, Provide). The mounted routes are left out of the app's API document
+// routes (MaxBody, Use, Provide, Policy, Public), and like every route a mount states who may
+// call it, with Policy or Public given here, on the group or on the app, or it is refused
+// (ADR 0102): pprof behind a Policy is the usual case. The mounted routes are left out of the app's API document
 // (ADR 0069), since a handler's types do not say what it serves; a Summary or Description given
 // here is refused for that reason. A registration mistake panics at the line that called Mount,
 // like any other (ADR 0007).

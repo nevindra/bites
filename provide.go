@@ -158,31 +158,12 @@ func newProvider[T, D any](fn func(context.Context, Request, D) (T, error), over
 	if fn == nil {
 		return nil, refusalf("%s: the Provider is nil", def.verb())
 	}
-	dt := reflect.TypeFor[D]()
-	if dt.Kind() != reflect.Struct {
-		return nil, refusalf("%s: the Provider's dependencies are %s; they must be a struct whose fields are the provided types it needs, or struct{} when it needs none", def.verb(), dt)
+	deps, secs, err := readDeps(def.verb(), "Provider", reflect.TypeFor[D](), def.t,
+		"the path and the body are the Input's: ask for the value in the Input, or give the Provider a Header")
+	if err != nil {
+		return nil, err
 	}
-	for i := range dt.NumField() {
-		f := dt.Field(i)
-		if !f.IsExported() {
-			return nil, refusalf("%s: the dependency %s is unexported, so nothing can fill it", def.verb(), f.Name)
-		}
-		switch f.Name {
-		case "Header", "Cookie", "Query":
-			if f.Type.Kind() != reflect.Struct {
-				return nil, refusalf("%s: the dependency %s is a section and must be a struct, not %s", def.verb(), f.Name, f.Type)
-			}
-			kind := map[string]secKind{"Header": secHeader, "Cookie": secCookie, "Query": secQuery}[f.Name]
-			def.secs = append(def.secs, provSecDef{kind: kind, name: f.Name, t: f.Type, off: f.Offset})
-			continue
-		case "Path", "Body":
-			return nil, refusalf("%s: the dependency %s is a section a Provider cannot read; a Provider reads a Header, a Cookie or (on a route a browser opens without headers) a Query section, and the path and the body are the Input's: ask for the value in the Input, or give the Provider a Header", def.verb(), f.Name)
-		}
-		if f.Type == def.t {
-			return nil, refusalf("%s: the Provider of %s needs %s, which is a cycle; a Provider that refines a value provides a distinct type, such as Admin from User", def.verb(), typeLabel(def.t), typeLabel(def.t))
-		}
-		def.deps = append(def.deps, depField{name: f.Name, t: f.Type, off: f.Offset})
-	}
+	def.deps, def.secs = deps, secs
 	def.node = &provider[T, D]{fn: fn}
 	def.copyT = copyValue[T]
 	if f, ok := any(fn).(func(context.Context, Request, struct{}) (T, error)); ok {
@@ -198,6 +179,43 @@ func newProvider[T, D any](fn func(context.Context, Request, D) (T, error), over
 		def.auth = customAuthOf(fn)
 	}
 	return def, nil
+}
+
+// readDeps reads the dependencies D of a Provider or a policy (ADR 0023, ADR 0102): a struct whose
+// exported fields are provided types, and whose fields named Header, Cookie or Query are sections.
+// verb names the registration in a refusal ("Provide[User]", "Policy"), noun is "Provider" or
+// "policy", self is the type a Provider provides (nil for a policy), and pathBody ends the refusal
+// of a Path or Body section with what to do instead.
+func readDeps(verb, noun string, dt, self reflect.Type, pathBody string) ([]depField, []provSecDef, error) {
+	if dt.Kind() != reflect.Struct {
+		return nil, nil, refusalf("%s: the %s's dependencies are %s; they must be a struct whose fields are the provided types it needs, or struct{} when it needs none", verb, noun, dt)
+	}
+	var (
+		deps []depField
+		secs []provSecDef
+	)
+	for i := range dt.NumField() {
+		f := dt.Field(i)
+		if !f.IsExported() {
+			return nil, nil, refusalf("%s: the dependency %s is unexported, so nothing can fill it", verb, f.Name)
+		}
+		switch f.Name {
+		case "Header", "Cookie", "Query":
+			if f.Type.Kind() != reflect.Struct {
+				return nil, nil, refusalf("%s: the dependency %s is a section and must be a struct, not %s", verb, f.Name, f.Type)
+			}
+			kind := map[string]secKind{"Header": secHeader, "Cookie": secCookie, "Query": secQuery}[f.Name]
+			secs = append(secs, provSecDef{kind: kind, name: f.Name, t: f.Type, off: f.Offset})
+			continue
+		case "Path", "Body":
+			return nil, nil, refusalf("%s: the dependency %s is a section a %s cannot read; a %s reads a Header, a Cookie or (on a route a browser opens without headers) a Query section, and %s", verb, f.Name, noun, noun, pathBody)
+		}
+		if self != nil && f.Type == self {
+			return nil, nil, refusalf("%s: the Provider of %s needs %s, which is a cycle; a Provider that refines a value provides a distinct type, such as Admin from User", verb, typeLabel(self), typeLabel(self))
+		}
+		deps = append(deps, depField{name: f.Name, t: f.Type, off: f.Offset})
+	}
+	return deps, secs, nil
 }
 
 // providerOf is the Provider of t on the route: the one in force for t, or, for an Opt[X] that
@@ -307,11 +325,14 @@ func isAuthProvider(def *providerDef) bool {
 	return def.auth != nil || (def.base != nil && def.base.auth != nil)
 }
 
-// planProviders resolves the Input's provided fields on a route into the steps that run, in an
-// order where the authentication Providers come first and every Provider comes after those it
-// needs. A type no Provider covers, and a cycle, are refused naming the chain that led to them.
+// planProviders resolves the Input's provided fields and the route's policies (ADR 0102) into the
+// steps that run, in an order where the authentication Providers come first, then the Providers
+// the policies need, then the policies, outermost scope first, then the rest of the Input's
+// Providers, every Provider after those it needs. A type no Provider covers, and a cycle, are
+// refused naming the chain that led to them.
 func (c *compiler) planProviders(fields []providedField) ([]provStep, error) {
-	if len(fields) == 0 {
+	pols := c.cfg.policies
+	if len(fields) == 0 && len(pols) == 0 {
 		return nil, nil
 	}
 	var (
@@ -329,37 +350,45 @@ func (c *compiler) planProviders(fields []providedField) ([]provStep, error) {
 		}
 		state[def.t] = 1
 		chain = append(chain, typeLabel(def.t)+" (at "+def.where+")")
-		for _, d := range def.deps {
-			dep := c.providerOf(d.t)
-			if dep == nil {
-				return c.noProvider(strings.Join(append(chain, typeLabel(d.t)), " needs "), d.t)
-			}
-			if err := visit(dep, chain); err != nil {
-				return err
-			}
+		if err := c.visitDeps(def.deps, chain, visit); err != nil {
+			return err
 		}
 		state[def.t] = 2
 		slot[def.t] = len(order)
 		order = append(order, def)
 		return nil
 	}
-	// The credential is checked first: the Providers the framework made for authentication
-	// (BearerAuth, CustomAuth and the others) are visited before the rest, so a request with no
-	// credential is the 401 whatever the order of the Input's fields. The rest follow the fields'
-	// order, each after the Providers it needs.
-	for _, authFirst := range [2]bool{true, false} {
+	fieldPass := func(authFirst bool) error {
 		for _, f := range fields {
 			def := c.providerOf(f.t)
 			if def == nil {
-				return nil, c.noProvider(f.goPath+" is not a section (Path, Query, Header, Cookie or Body)", f.t)
+				return c.noProvider(f.goPath+" is not a section (Path, Query, Header, Cookie or Body)", f.t)
 			}
 			if isAuthProvider(def) != authFirst {
 				continue
 			}
 			if err := visit(def, []string{f.goPath}); err != nil {
-				return nil, err
+				return err
 			}
 		}
+		return nil
+	}
+	// The credential is checked first: the Providers the framework made for authentication
+	// (BearerAuth, CustomAuth and the others) are visited before the rest, so a request with no
+	// credential is the 401 whatever the order of the Input's fields. Then the policies, with the
+	// Providers they need, so a request the route does not allow runs nothing else of it. The rest
+	// follow the fields' order, each after the Providers it needs.
+	if err := fieldPass(true); err != nil {
+		return nil, err
+	}
+	for _, p := range pols {
+		if err := c.visitDeps(p.def.deps, []string{p.def.verb()}, visit); err != nil {
+			return nil, err
+		}
+	}
+	polAt := len(order)
+	if err := fieldPass(false); err != nil {
+		return nil, err
 	}
 	for _, def := range order {
 		if def.base != nil && state[def.base.t] == 2 {
@@ -367,42 +396,85 @@ func (c *compiler) planProviders(fields []providedField) ([]provStep, error) {
 		}
 	}
 	c.provDefs = order
-	if len(order) > maxProviders {
+	switch n := len(order) + len(pols); {
+	case n > maxProviders && len(pols) == 0:
 		return nil, refusalf("%s needs %d Providers; a route runs at most %d", c.inName, len(order), maxProviders)
+	case n > maxProviders:
+		return nil, refusalf("%s needs %d Providers and has %d policies, %d steps in all; a route runs at most %d Providers and policies together: join policies that always go together into one function", c.inName, len(order), len(pols), n, maxProviders)
 	}
-	steps := make([]provStep, len(order))
+	// A Provider at index i of order is step i before the policies and step i+len(pols) after them.
+	stepOf := func(i int) int {
+		if i >= polAt {
+			return i + len(pols)
+		}
+		return i
+	}
+	steps := make([]provStep, len(order)+len(pols))
 	for k, def := range order {
 		st := provStep{node: def.node}
-		for _, sd := range def.secs {
-			if sd.kind == secQuery && !c.browserOpened {
-				return nil, refusalf("%s: %s reads a Query section, which a Provider may read only on a route a browser opens without headers of its own, a WebSocket route or one that answers SSE or Events: elsewhere send the value in a header, or ask for it in the Input", c.inName, def.verb())
-			}
-			sec, err := c.section(sd.kind, def.verb()+" deps."+sd.name, sd.t, sd.off)
-			if err != nil {
-				return nil, err
-			}
-			switch sd.kind {
-			case secHeader:
-				st.header = sec
-			case secQuery:
-				st.query = sec
-				c.provQueryKeys = append(c.provQueryKeys, sec.keys...)
-			default:
-				st.cookie = sec
-			}
-			c.provSecs = append(c.provSecs, sec)
+		if err := c.depSections(def.verb(), "Provider", def.secs, &st); err != nil {
+			return nil, err
 		}
 		for _, d := range def.deps {
-			dep := c.providerOf(d.t)
-			st.deps = append(st.deps, depCopy{slot: slot[d.t], off: d.off, copy: dep.copyT})
+			st.deps = append(st.deps, depCopy{slot: stepOf(slot[d.t]), off: d.off, copy: c.providerOf(d.t).copyT})
 		}
-		steps[k] = st
+		steps[stepOf(k)] = st
+	}
+	for j, p := range pols {
+		st := provStep{node: p.def.node}
+		if err := c.depSections(p.def.verb(), "policy", p.def.secs, &st); err != nil {
+			return nil, err
+		}
+		for _, d := range p.def.deps {
+			st.deps = append(st.deps, depCopy{slot: stepOf(slot[d.t]), off: d.off, copy: c.providerOf(d.t).copyT})
+		}
+		steps[polAt+j] = st
 	}
 	for _, f := range fields {
-		k := slot[f.t]
+		k := stepOf(slot[f.t])
 		steps[k].into = append(steps[k].into, f.off)
 	}
 	return steps, nil
+}
+
+// visitDeps visits the Provider of each dependency, refusing one no Provider covers with the
+// chain that needs it.
+func (c *compiler) visitDeps(deps []depField, chain []string, visit func(*providerDef, []string) error) error {
+	for _, d := range deps {
+		dep := c.providerOf(d.t)
+		if dep == nil {
+			return c.noProvider(strings.Join(append(chain, typeLabel(d.t)), " needs "), d.t)
+		}
+		if err := visit(dep, chain); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// depSections compiles the Header, Cookie and Query sections of a Provider's or a policy's
+// dependencies into st, refusing a Query section where a browser sends headers of its own.
+func (c *compiler) depSections(verb, noun string, secs []provSecDef, st *provStep) error {
+	for _, sd := range secs {
+		if sd.kind == secQuery && !c.browserOpened {
+			return refusalf("%s: %s reads a Query section, which a %s may read only on a route a browser opens without headers of its own, a WebSocket route or one that answers SSE or Events: elsewhere send the value in a header, or ask for it in the Input", c.inName, verb, noun)
+		}
+		sec, err := c.section(sd.kind, verb+" deps."+sd.name, sd.t, sd.off)
+		if err != nil {
+			return err
+		}
+		switch sd.kind {
+		case secHeader:
+			st.header = sec
+		case secQuery:
+			st.query = sec
+			c.provQueryKeys = append(c.provQueryKeys, sec.keys...)
+		default:
+			st.cookie = sec
+		}
+		c.provSecs = append(c.provSecs, sec)
+	}
+	return nil
 }
 
 // provFrame is what the steps of one request share. It lives on the stack of the route's serve and

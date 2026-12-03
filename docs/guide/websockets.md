@@ -365,7 +365,7 @@ By default the origin's host and port must equal the request's `Host`, or, behin
 app = bites.New(bites.WithAllowOrigins("https://app.example.com"))
 
 // for one route, or a group; the nearest list replaces the enclosing one
-app.WebSocket("/chat", (&Chat{}).Join, bites.AllowOrigins("https://app.example.com", "http://localhost:5173"))
+app.WebSocket("/chat", (&Chat{}).Join, bites.Public(), bites.AllowOrigins("https://app.example.com", "http://localhost:5173"))
 ```
 
 [`WithAllowOrigins`](../reference/websocket.md#withalloworigins) sets the app's list, the origins of your own pages: [`CSRF`](../reference/security.md#csrfoptions) with no `Origins` takes the same list, so a page with forms and sockets is named once ([security guide](./security.md#refusing-cross-site-forgeries)). [`AllowOrigins`](../reference/websocket.md#alloworigins) sets a route's or a group's and narrows the app's: when the app has a list, an origin outside it panics at Registration (`WebSocket /chat: AllowOrigins("https://other.example") is not in the app's list ...`); to give one route an origin of its own, add it to the app's list, or give the app no list and list origins per route. Each entry is a full origin, `scheme://host[:port]`, compared exactly after lower-casing. [`AllowAnyOrigin`](../reference/websocket.md#allowanyorigin) and [`WithAllowAnyOrigin`](../reference/websocket.md#withallowanyorigin) let any site in; they are separate names so the choice shows in review, and a route that authenticates by cookie is then open to cross-site hijacking. `AllowOrigins("*")`, `"null"`, an entry with no scheme, a path or a wildcard, and `AllowAnyOrigin` beside a list are refused at Registration.

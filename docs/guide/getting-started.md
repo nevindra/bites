@@ -16,6 +16,8 @@
 go get github.com/nevindra/bites
 ```
 
+**To start a whole application rather than this example, run `bites new`**: it writes the settings, the database, migrations, a resource with its tests, a Dockerfile, a CI workflow and the `AGENTS.md` an agent reads first ([A new application](./new-application.md)). This page builds the pieces by hand, to show what each one is.
+
 Before 1.0 a release may change an API when that makes the design cleaner, and says what to change ([ADR 0034](../adr/0034-versioning-before-1-0.md)).
 
 ## Writing a first app
@@ -58,15 +60,15 @@ func (Notes) Create(ctx context.Context, in CreateNote) (bites.Created[Note], er
 func newApp() *bites.App {
 	app := bites.New()
 	notes := Notes{}
-	app.Get("/notes/{id}", notes.Get)
-	app.Post("/notes", notes.Create)
+	app.Get("/notes/{id}", notes.Get, bites.Public())
+	app.Post("/notes", notes.Create, bites.Public())
 	return app
 }
 ```
 
 `Get` returns a `Note`, which is answered as a 200 with the value as JSON. `Create` returns [`Created`](../reference/responses.md#created), a wrapper that makes the status 201 and sets the `Location` header ([ADR 0013](../adr/0013-other-statuses-are-wrapper-types.md)). `Opt` says a field may be absent ([`Opt`](../reference/input.md#opt)), and [`NonEmpty`](../reference/input.md#nonempty) says a string must not be empty. A plain field is required ([ADR 0041](../adr/0041-presence-is-a-type.md)).
 
-The routes are added with [`App.Get`](../reference/app.md#appget) and [`App.Post`](../reference/app.md#apppost) on an app made by [`New`](../reference/app.md#new). The handlers are method values of a struct, which is how a handler reaches a database: see [Handlers](./handlers.md#handlers-that-need-a-service).
+The routes are added with [`App.Get`](../reference/app.md#appget) and [`App.Post`](../reference/app.md#apppost) on an app made by [`New`](../reference/app.md#new). **Every route states who may call it**: [`Public()`](../reference/policies.md#public) says anyone may, and [`Policy(fn)`](../reference/policies.md#policy) gives the function that decides; a route that says neither is refused at start with a message that says which to add ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)). An app whose every route is open writes `app.Public()` once; see [Policies](./policies.md) for signed-in users, admin groups and the rest. The handlers are method values of a struct, which is how a handler reaches a database: see [Handlers](./handlers.md#handlers-that-need-a-service).
 
 ## Running it
 
@@ -176,6 +178,7 @@ func TestGettingANote(t *testing.T) {
 
 ## Where to go next
 
+- [A new application](./new-application.md): `bites new`, the layout of an application, and sign-in with `-auth`.
 - [Handlers](./handlers.md): the handler's shape, services, the context, and what a handler must not do.
 - [Requests](./requests.md): everything the five sections can read.
 - [Responses](./responses.md): statuses, headers and cookies.

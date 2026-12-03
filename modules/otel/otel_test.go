@@ -54,6 +54,7 @@ func serve(t *testing.T, tp trace.TracerProvider, opts ...bites.Option) (*bitete
 		bites.WithObserver(otel.Tracing(otel.Config{TracerProvider: tp}), bites.AccessLog(bites.AccessLogOptions{Logger: logger})),
 	}, opts...)
 	app := bites.New(all...)
+	app.Public()
 	s := &seen{}
 	app.Get("/users/{id}", func(ctx context.Context, in userIn) (user, error) {
 		s.mu.Lock()
@@ -325,6 +326,7 @@ func TestAClientThatLeavesMidHandlerIsRecordedAsAbandonedAndNotAsAServerError(t 
 func allocsPerRequest(t *testing.T, opts ...bites.Option) float64 {
 	t.Helper()
 	app := bites.New(append([]bites.Option{bites.WithClock(bitetest.NewClock()), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))}, opts...)...)
+	app.Public()
 	app.Get("/users/{id}", func(_ context.Context, in userIn) (user, error) { return user{ID: in.Path.ID}, nil })
 	srv := bitetest.Start(t, app)
 	r := bitetest.Request{Method: "GET", Target: "/users/7", Header: map[string][]string{"traceparent": {traceparent}}}

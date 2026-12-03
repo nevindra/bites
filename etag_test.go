@@ -474,6 +474,7 @@ func TestErrorStatusesNamingTheFramework412And428AreAcceptedAndErrorStatusWithMe
 		}
 	}()
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 	app.Put("/docs/{id}", st.put, bites.ErrorStatus[stale](412))
 	_, _ = app.OpenAPIDocument()

@@ -38,6 +38,7 @@ type none struct{}
 func startCounting(t *testing.T, e *endCounter, register func(*bites.App)) *bitetest.Server {
 	t.Helper()
 	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithObserver(e))
+	app.Public()
 	register(app)
 	return bitetest.Start(t, app)
 }

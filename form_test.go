@@ -1,10 +1,7 @@
 package bites_test
 
 import (
-	"bytes"
 	"context"
-	"html/template"
-	"io"
 	"strings"
 	"testing"
 
@@ -203,82 +200,5 @@ func TestAStringFromAFormBodyOutlivesItsRequest(t *testing.T) {
 	}
 	if kept[0] != "Ada Lovelace" || kept[1] != "x@y" {
 		t.Fatalf("%q", kept)
-	}
-}
-
-type listingForm struct {
-	Title bites.NonEmpty
-	Cover mpPhoto
-}
-
-type listingPageIn struct {
-	Body bites.Submitted[listingForm]
-}
-
-var listingTmpl = template.Must(template.New("l").Parse(`<form enctype="multipart/form-data">` +
-	`<input name="title" value="{{.Sent "title"}}"><b>{{.Problem "title"}}</b>` +
-	`<input type="file" name="cover" value="[{{.Sent "cover"}}]"><b>{{.Problem "cover"}}</b></form>`))
-
-func listingPage(_ context.Context, in listingPageIn) (bites.OneOf2[bites.SeeOther, bites.Page], error) {
-	type answer = bites.OneOf2[bites.SeeOther, bites.Page]
-	f, ok := in.Body.Valid()
-	if ok {
-		r, err := f.Cover.Open()
-		if err != nil {
-			return answer{}, err
-		}
-		defer r.Close()
-		if b, _ := io.ReadAll(r); string(b) == "REFUSED" {
-			in.Body.Add("cover", "is a picture the site does not take")
-			ok = false
-		}
-	}
-	if !ok {
-		var b bytes.Buffer
-		if err := listingTmpl.Execute(&b, in.Body); err != nil {
-			return answer{}, err
-		}
-		return answer{}.B(bites.Page{Status: 422, Body: b.Bytes()}), nil
-	}
-	return answer{}.A(bites.SeeOther{Location: "/listings/1"}), nil
-}
-
-func listingServer(t *testing.T) *bitetest.Server {
-	return startMP(t, func(a *bites.App) { a.Post("/listings", listingPage, bites.MaxBody(4<<20)) }, bites.Limits{})
-}
-
-func TestASubmittedWithAFileFieldShowsTheFormAgainWithTheTextAsTypedAndProblemNamingTheFile(t *testing.T) {
-	srv := listingServer(t)
-	r := doRaw(t, srv, mpRequest("/listings", field("title", "A <flat>")+fileField("cover", "c.gif", "image/gif", "GIF")+closing()))
-	body := r.Text()
-	if r.Status != 422 || !strings.Contains(r.Get("Content-Type"), "text/html") {
-		t.Fatalf("%d %s %s", r.Status, r.Get("Content-Type"), body)
-	}
-	for _, want := range []string{`value="A &lt;flat&gt;"`, `<b>the file must be sent as image/png or image/jpeg</b>`, `value="[]"`} {
-		if !strings.Contains(body, want) {
-			t.Errorf("the page lacks %s: %s", want, body)
-		}
-	}
-	// The handler runs whatever the form held, and sees a good file.
-	if r := doRaw(t, srv, mpRequest("/listings", field("title", "A flat")+png("cover", "FINE")+closing())); r.Status != 303 || r.Get("Location") != "/listings/1" {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
-	r = doRaw(t, srv, mpRequest("/listings", field("title", "A flat")+png("cover", "REFUSED")+closing()))
-	if r.Status != 422 || !strings.Contains(r.Text(), "<b>is a picture the site does not take</b>") {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
-	// A body over the limits is the 413 problem, since no form exists yet to show.
-	r = doRaw(t, srv, mpRequest("/listings", field("title", "A flat")+png("cover", filler(4<<20+1))+closing()))
-	if r.Status != 413 || r.Get("Content-Type") != "application/problem+json" {
-		t.Fatalf("%d %s", r.Status, r.Get("Content-Type"))
-	}
-}
-
-func TestASubmittedWithAFileFieldRefusesAnUrlencodedBodyWithA415(t *testing.T) {
-	srv := listingServer(t)
-	r2 := srv.Do(bitetest.Request{Method: "POST", Target: "/listings", Body: []byte("title=x"),
-		Header: map[string][]string{"Content-Type": {"application/x-www-form-urlencoded"}}})
-	if r2.Status != 415 || !strings.Contains(r2.Text(), "the body must be sent as multipart/form-data") {
-		t.Fatalf("%d %s", r2.Status, r2.Text())
 	}
 }

@@ -15,6 +15,7 @@ Write a plain Go function. Its input struct becomes routing, decoding, validatio
 
 - **One source of truth.** The handler's types are the route, the decoder, the validation and the API document. There is no struct tag to keep in step and no spec file beside the code.
 - **Mistakes never reach production.** A route whose types cannot work panics at start-up with the route, the field and the line it was registered at, and a message that says what to change.
+- **Denied by default.** Every route states the policy that decides who may call it, or that it is `Public()`; a route that states neither does not start.
 - **Errors a client can act on.** Every error answer is `application/problem+json` that lists each field the client got wrong by its wire name (`path.id`, `body.items[2].qty`).
 - **Built to be used by AI agents and people alike.** One way to do each thing, a doc comment on every exported name, and refusals written to be read by whoever made the mistake.
 - **Fast without tricks.** Its own HTTP/1.1 engine, 2 allocations for a typed JSON request and under 1 KB per idle connection, each held by a test.
@@ -30,9 +31,11 @@ Write a plain Go function. Its input struct becomes routing, decoding, validatio
 - **Middleware, groups and Providers** for what a route needs from the request, checked at Registration
 - **Real time**: WebSockets, streaming, server-sent events and Topics shared across instances
 - **Resilience**: rate limiting, a concurrency limiter with a bounded backlog, timeouts, idempotency keys, conditional requests and ETags
+- **Policies, denied by default**: every route, group or app states who may call it (`Policy`) or that anyone may (`Public`), and a route that states neither is refused at Registration
 - **Security**: CORS, sessions, CSRF, security headers, auth Providers, TLS and mTLS
 - **Observability**: access log, Prometheus metrics, trace context, health checks
 - **Background work**: Services started with the app, cron schedules with a lock across instances, a Postgres job queue, schema migrations
+- **A new application in one command**: `bites new` writes the skeleton and its tests, and `-auth` sign-in and a password reset, as the application's own code.
 - **Testing without a port**: `bitetest` runs the whole app in memory, WebSockets included
 - **Standard library only** in the core, with its own HTTP/1.1 engine and graceful shutdown
 
@@ -76,7 +79,7 @@ func getUser(ctx context.Context, in GetUser) (User, error) {
 
 func main() {
 	app := bites.New()
-	app.Get("/users/{id}", getUser)
+	app.Get("/users/{id}", getUser, bites.Public())
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -97,7 +100,7 @@ Content-Type: application/problem+json
 {"title":"Bad Request","status":400,"errors":[{"location":"path.id","message":"expected an integer"}]}
 ```
 
-A route that cannot work never starts:
+`bites.Public()` says anyone may call the route; a route that says neither `Public()` nor who may call it (`bites.Policy(fn)`) is refused, like any other mistake. A route that cannot work never starts:
 
 ```text
 panic: GET /users/{id}: the pattern has {id}, but GetUser.Path has no field for it
@@ -105,6 +108,13 @@ panic: GET /users/{id}: the pattern has {id}, but GetUser.Path has no field for 
 ```
 
 More in [Getting started](docs/guide/getting-started.md).
+
+**To start an application, let `bites new` write it**: settings, Postgres with declared statements and migrations, a resource with its tests, a Dockerfile, a CI workflow, and the `AGENTS.md` and skills an agent reads first. `-auth` adds sign-up, sign-in, sign-out here and everywhere, and a password reset, as code the application owns ([A new application](docs/guide/new-application.md)).
+
+```sh
+go install github.com/nevindra/bites/cmd/bites@latest
+bites new -auth example.com/notes
+```
 
 ## Examples
 
@@ -123,6 +133,7 @@ More in [Getting started](docs/guide/getting-started.md).
 | [`stdhttp`](stdhttp/) | mount a `net/http` handler inside an app, or serve the app as one |
 | [`migrate`](migrate/) | what a schema migration is: numbered SQL files read into a Set, with no driver |
 | [`modules/jwt`](modules/jwt/) | JWT verification, with JWKS |
+| [`modules/password`](modules/password/) | argon2id password hashes in one PHC string, checked in constant time, with their memory bounded |
 | [`modules/otel`](modules/otel/) | OpenTelemetry server spans |
 | [`modules/zstd`](modules/zstd/), [`modules/brotli`](modules/brotli/) | extra response encoders |
 | [`modules/docsui`](modules/docsui/) | an API documentation page |
@@ -132,6 +143,7 @@ More in [Getting started](docs/guide/getting-started.md).
 | [`modules/pgratelimit`](modules/pgratelimit/), [`modules/redisratelimit`](modules/redisratelimit/) | rate limits shared by every instance |
 | [`modules/pgjobs`](modules/pgjobs/) | background jobs in Postgres: enqueued in a transaction, retried, periodic |
 | [`modules/pgmigrate`](modules/pgmigrate/) | the migrations of the application and of the modules' tables, applied once for all instances (the types are the core's `migrate`) |
+| [`modules/pg`](modules/pg/) | SQL written by hand, declared once and checked against Postgres before the first request, read into structs by name, with transactions, 404/409/422 answers and pages |
 | [`modules/httpclient`](modules/httpclient/) | an outbound HTTP client whose every failure says whether the request was sent, with opt-in bounded retries |
 
 Each module has its own `go.mod`, so the core stays dependency-free.

@@ -1,0 +1,115 @@
+package main
+
+import (
+[[- if .Auth]]
+	"context"
+[[- end]]
+	"log/slog"
+	"net/netip"
+	"time"
+
+	"[[.Core]]"
+	"[[.Core]]/modules/pg"
+)
+
+// Deps is what the app is built from: main gives it the pool and the real stores, a test the
+// transaction of pgtest.Begin and a clock it moves.
+type Deps struct {
+	// DB is where every statement runs: the pool in main, a test's own transaction in a test.
+	DB pg.DB
+	// Logger is the app's log; slog.Default() when nil.
+	Logger *slog.Logger
+	// Clock is the app's clock; the real one when nil. A test gives a bitetest.Clock.
+	Clock bites.Clock
+	// TrustedProxies are the networks of the load balancers in front of the app; none when empty.
+	TrustedProxies []netip.Prefix
+[[- if .Auth]]
+	// SessionKey seals the session cookies, SignKey signs the reset links: 32 random bytes each.
+	SessionKey, SignKey []byte
+	// Sessions keeps the sessions on the server, so a sign-out ends one at once and a password
+	// change ends them all. Required.
+	Sessions bites.OwnerSessionStore
+	// AccountLimits and AddressLimits keep the sign-in limits, per account and per client address,
+	// for every instance together; in this process's memory when nil, as in a test.
+	AccountLimits, AddressLimits bites.RateLimitStore
+	// Origins are the origins of the pages that call the API with the session cookie.
+	Origins []string
+	// ResetPage is the page a reset link opens, in your front end.
+	ResetPage string
+	// DeliverReset hands a reset link to the person who asked for it (deliverReset in main.go).
+	DeliverReset func(ctx context.Context, email, link string) error
+[[- end]]
+}
+
+// newApp registers every route of the app. main serves what it returns and the tests build it
+// too, so a Registration mistake (a route with no policy, an Input that does not fit its pattern)
+// fails go test with the route and the line, before a deploy.
+func newApp(d Deps) *bites.App {
+	opts := []bites.Option{
+		bites.WithObserver(bites.AccessLog()),
+		bites.WithHealth(bites.Health{Live: "/livez", Ready: "/readyz"}),
+		// Every limit is on by default; this lowers the body limit to what a JSON API of small
+		// records needs. A route that takes more states its own: bites.MaxBody(n).
+		bites.WithLimits(bites.Limits{MaxBody: 64 << 10}),
+	}
+	if d.Logger != nil {
+		opts = append(opts, bites.WithLogger(d.Logger))
+	}
+	if d.Clock != nil {
+		opts = append(opts, bites.WithClock(d.Clock))
+	}
+	if len(d.TrustedProxies) > 0 {
+		opts = append(opts, bites.WithTrustedProxies(bites.TrustedProxies{Prefixes: d.TrustedProxies}))
+	}
+	app := bites.New(opts...)
+
+	// The cheap limit by client address comes first, so a flood stops before any work.
+	perAddress := bites.NewRateLimiter(bites.RateLimitOptions{Limit: 600, Period: time.Minute, Burst: 100})
+	app.Use(bites.RequestID(), bites.SecurityHeaders(), perAddress.Middleware())
+[[- if .Auth]]
+	// The session is a cookie, so another site's page must not be able to send it: CSRF lets
+	// through the app's own origins and refuses the rest.
+	app.Use(bites.CSRF(bites.CSRFOptions{Origins: d.Origins}))
+
+	auth := newAuth(app, d)
+	app.Provide(auth.sessions.Load)
+	app.Provide(bites.CustomAuth(bites.SecurityScheme{Type: "apiKey", In: "cookie", Name: "__Host-session"}, auth.User))
+[[- end]]
+
+	// Every route states who may call it, a policy or Public(), or the app does not start.
+	app.OpenAPI("/openapi.json", bites.Info{Title: "[[.Name]]", Version: "0.1.0"}, bites.Public())
+[[- if .Auth]]
+
+	// Signing up, in and the password reset are for callers with no session: each is limited per
+	// client address, and sign-in and the reset per account too, in the handler.
+	authLimit := bites.NewRateLimiter(bites.RateLimitOptions{Limit: 20, Period: time.Minute, Burst: 10, Store: d.AddressLimits, Name: "auth-address"})
+	open := app.Group("/auth", bites.Public(), bites.Use(authLimit.Middleware()), bites.ErrorStatuses(429))
+	open.Post("/sign-up", auth.SignUp, bites.ErrorStatus[pg.Violation](409))
+	open.Post("/sign-in", auth.SignIn)
+	open.Post("/password-reset", auth.RequestReset)
+	// The signature is the check of this route: whoever holds a link the app signed may use it.
+	open.Post("/password-reset/confirm", auth.ConfirmReset, bites.SignedBy(auth.signer))
+
+	account := app.Group("/auth", bites.Policy(signedIn))
+	account.Get("/me", auth.Me)
+	account.Post("/sign-out", auth.SignOut)
+	account.Post("/sign-out-everywhere", auth.SignOutEverywhere)
+[[- end]]
+
+	// The example resource; replace it with yours (AGENTS.md, "Adding a resource").
+	notes := &Notes{db: d.DB}
+[[- if .Auth]]
+	// Every route is for a signed-in user, and a note is its author's: another user's is a 404.
+	n := app.Group("/notes", bites.Policy(signedIn))
+[[- else]]
+	// There is no sign-in, so anyone may call these. A route for some callers states its policy
+	// instead, bites.Policy(fn), with fn the function that decides (bites new -auth writes one).
+	n := app.Group("/notes", bites.Public())
+[[- end]]
+	n.Post("", notes.Create, bites.SetsLocation())
+	n.Get("", notes.List)
+	n.Get("/{id}", notes.Get)
+	n.Put("/{id}", notes.Update)
+	n.Delete("/{id}", notes.Delete)
+	return app
+}

@@ -481,6 +481,7 @@ func TestTheSweepAndTheServiceJudgeIdleOnTheAppClock(t *testing.T) {
 	st, pool := newStore(t, pgratelimit.Options{SweepEvery: time.Minute})
 	clk := bitetest.NewClock() // 2026-01-01: far from the real now
 	app := bites.New(bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	app.Service(st.Service())
 	bitetest.Start(t, app)
 	// A bucket that is full from 2026-01-01 00:00:10 on the app's clock.

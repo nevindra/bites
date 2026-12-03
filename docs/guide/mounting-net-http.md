@@ -10,33 +10,48 @@ The engine is not `net/http`, and the core never imports it ([ADR 0019](../adr/0
 
 A pattern with a trailing slash covers a subtree, as in `http.ServeMux`, and the handler sees the full path.
 
-<!-- compiles: body -->
+<!-- compiles: decls -->
 ```go
-stdhttp.Mount(app, "/debug/pprof/", http.DefaultServeMux)
+// operators is the policy of the debugging routes. A real one asks for the signed-in user
+// (see Policies); a header stands in for it here.
+func operators(_ context.Context, _ bites.Request, d struct {
+	Header struct{ XOps string }
+}) error {
+	if d.Header.XOps != "on-call" {
+		return bites.Forbidden("operators only")
+	}
+	return nil
+}
 ```
 
-The `net/http/pprof` import registers its handlers on `http.DefaultServeMux`, so mounting that mux serves `/debug/pprof/` and the profiles under it. To hand a handler the path without its prefix, wrap it as you would in `net/http`:
+<!-- compiles: body -->
+```go
+stdhttp.Mount(app, "/debug/pprof/", http.DefaultServeMux, bites.Policy(operators))
+```
+
+Like every route a mount states who may call it ([policies](./policies.md)): `operators` is the application's policy here, and a mount that says neither `Policy` nor `Public()` (here, on its group or on the app) is refused. The `net/http/pprof` import registers its handlers on `http.DefaultServeMux`, so mounting that mux serves `/debug/pprof/` and the profiles under it. To hand a handler the path without its prefix, wrap it as you would in `net/http`:
 
 <!-- compiles: body -->
 ```go
 files := http.StripPrefix("/assets", http.FileServer(http.Dir("public")))
-stdhttp.Mount(app, "/assets/", files)
+stdhttp.Mount(app, "/assets/", files, bites.Public())
 ```
 
 `Mount` registers the handler for GET, POST, PUT, PATCH, DELETE and OPTIONS; a HEAD request is served by the GET route. Any other method is a 405 with an `Allow` header. [`stdhttp.MountMethods`](../reference/stdhttp.md#stdhttpmountmethods) names the methods when you want fewer (`"GET"` alone for a read-only mount) or more (PROPFIND for a WebDAV handler), and [`stdhttp.MountGroup`](../reference/stdhttp.md#stdhttpmountgroup) mounts inside a group, so the group's prefix, middleware and Providers apply. A mount is not in the [OpenAPI document](./openapi.md): its routes carry [`bites.Undocumented()`](../reference/openapi.md#undocumented), since a handler's types say nothing about what it serves.
 
 ## Protecting it
 
-A mount is a set of ordinary typed routes, so the route options of [the other pages](./middleware.md) apply. A profile endpoint should not be public:
+A mount is a set of ordinary typed routes, so the route options of [the other pages](./middleware.md) apply. A profile endpoint should not be public, so it states a [policy](./policies.md), which runs before the handler for every method:
 
 <!-- compiles: body -->
 ```go
 stdhttp.Mount(app, "/debug/pprof/", http.DefaultServeMux,
+	bites.Policy(operators),
 	bites.Use(bites.Timeout(2*time.Minute)),
 	bites.MaxBody(1<<20))
 ```
 
-Put an authentication middleware in the same `Use` to keep it private. The `MaxBody` bounds the request body a handler may read, which is read whole before the handler runs, so a mount is the wrong place for an upload that should stream (use an [`Upload`](./forms-and-uploads.md) route).
+A request the policy denies never reaches the handler. The `MaxBody` bounds the request body a handler may read, which is read whole before the handler runs, so a mount is the wrong place for an upload that should stream (use an [`Upload`](./forms-and-uploads.md) route).
 
 ## What the handler gets and what it cannot do
 

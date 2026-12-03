@@ -4,7 +4,7 @@
 
 **Reference:** [`Form`, `Upload`, `Part`](../reference/input.md) · **Design:** [Request input](../design/request-input.md)
 
-## Reading an HTML form
+## Reading a form
 
 **A `Body` of type [`Form[T]`](../reference/input.md#form) is read as `application/x-www-form-urlencoded`, and `T`'s fields decode exactly like a Query section.** `Form` wraps the struct because a Go type cannot be a bare `T`, so the handler reads `in.Body.Value.Name` ([ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md)). The same field types, `Opt`, constraint types, lists from repeated keys and wire names apply ([Requests](./requests.md#text-values-are-decoded-by-type), [ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)).
 
@@ -49,56 +49,6 @@ Content-Type: application/problem+json
 ```
 
 `T` must be a struct. A `Null` field or a nested struct in it is refused at Registration with the text a Query field gets, and so is a `Form` on a `GET` route. A form has at most 64 fields and 8 lists, and at most `Limits.MaxFields` (100) keys in a request; raise that app-wide with [`WithLimits`](../reference/app.md#withlimits) ([Limits and timeouts](./limits.md)).
-
-## Showing a form again with its mistakes
-
-**For a form a person fills in a browser, read the body as [`Submitted[T]`](../reference/input.md#submitted) and answer with a [`Page`](../reference/responses.md#page): the handler gets the mistakes and shows the form again, with 422, each mistake next to its field and what was typed still in it.** A `Form[T]` answers a bad form itself, with the 400 problem+json an API client reads; a browser would show that JSON. A `Submitted[T]` decodes the same fields the same way and hands the result to the handler ([ADR 0078](../adr/0078-a-page-for-a-browser-is-a-page-and-a-form-it-shows-again-is-a-submitted-body.md)).
-
-<!-- compiles: decls -->
-```go
-type EventForm struct {
-	Name     bites.NonEmpty
-	Capacity bites.PositiveInt
-}
-
-type NewEvent struct {
-	Body bites.Submitted[EventForm]
-}
-
-type EventAnswer = bites.OneOf2[bites.SeeOther, bites.Page]
-
-var eventForm = template.Must(template.New("event").Parse(`<form method="post">
-<ul>{{range .Problems}}<li>{{.Location}}: {{.Message}}</li>{{end}}</ul>
-<input name="name" value="{{.Sent "name"}}"> {{.Problem "name"}}
-<input name="capacity" value="{{.Sent "capacity"}}"> {{.Problem "capacity"}}
-<button>Save</button>
-</form>`))
-
-func createEvent(ctx context.Context, in NewEvent) (EventAnswer, error) {
-	f, ok := in.Body.Valid()
-	if ok && string(f.Name) == "Gala" {
-		in.Body.Add("name", "is taken: choose another name") // a mistake found against the data
-		ok = false
-	}
-	if !ok {
-		var page bytes.Buffer
-		if err := eventForm.Execute(&page, in.Body); err != nil {
-			return EventAnswer{}, err
-		}
-		return EventAnswer{}.B(bites.Page{Status: 422, Body: page.Bytes()}), nil
-	}
-	return EventAnswer{}.A(bites.SeeOther{Location: "/events"}), nil
-}
-```
-
-- `Valid()` returns the form and whether it has no problem. `Problem("capacity")` is the message for one field, `Problems()` every one (a page lists them at the top too, since an unknown field, such as a button's name the type does not declare, has no field to show its problem beside; or give the route `AcceptUnknownMembers()`), and `Sent("capacity")` and `SentAll("tags")` what was typed, even `"abc"` for a number. `html/template` escapes all of it.
-- The Input's `Validate` runs when the form decoded whole, and what it returns at `body.*` joins the form's problems instead of the 400; a mistake it finds elsewhere is the 400.
-- A mistake in the path, the query, a header or a cookie is still the 400 problem+json, and so are a body over `MaxBody` or `Limits.MaxFields` (413) and another media type (415): a browser posting the form sends neither.
-- `Page{Status: 422}` is the status to show a form again with; a sign-in form after a wrong password is a 422 page too, since a 401 must carry a `WWW-Authenticate` challenge that a page does not have, and a Page with 401 is a logged 500 that says so. A page that is not there is `Page{Status: 404}`.
-- A `Submitted` body on a route that returns no `Page` is refused at Registration: the handler would have nowhere to show the form.
-- The API document states the Page as a `200` and a `4XX` `text/html` answer, and the route has no 400 for its form.
-
-A Submitted keeps a copy of the form as sent, so a page can show it again: a valid three-field form costs 5 allocations against a Form's 2 ([ADR 0003](../adr/0003-the-trade-budget.md)).
 
 ## Receiving an upload
 
@@ -205,8 +155,6 @@ Route it with `MaxBody` on the route or a group, as for an `Upload`: `app.Post("
 - **The other sections are decoded first.** A mistake in the path, the query, a header or a cookie is a 400 answered before a byte of the body is read, so a client that asked for `100-continue` never sends the body; the body mistakes are listed once those are right. `Validate` runs after the body is read and may call `Size` and `ContentType` of a file.
 - **The whole body is read before the handler.** A route that wants to refuse after the first field (a quota on the owner named in field one) pays for the whole body, where an `Upload` could stop at once.
 - `Name`, `FileName` and `ContentType` of a file are data the client sent, as for a `Part`.
-
-A [`Submitted[T]`](#showing-a-form-again-with-its-mistakes) whose `T` has a file field is read the same way, because an HTML form with a file input is sent as `multipart/form-data`: it accepts that media type and refuses `application/x-www-form-urlencoded` with a 415. `Sent` of a file field is the empty string, because a browser never fills a file input again, and the page should say so ("choose the file again").
 
 ## Stating the limits an upload needs
 

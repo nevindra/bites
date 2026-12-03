@@ -1,0 +1,207 @@
+package main
+
+import (
+[[- if .Auth]]
+	"bytes"
+[[- end]]
+	"context"
+	"fmt"
+[[- if .Auth]]
+	"hash/fnv"
+[[- end]]
+	"net/url"
+	"os"
+[[- if .Auth]]
+	"strings"
+	"sync"
+[[- end]]
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+[[- if .Auth]]
+	"[[.Core]]"
+	"[[.Core]]/bitetest"
+[[- end]]
+	"[[.Core]]/modules/pg"
+	"[[.Core]]/modules/pg/pgtest"
+	"[[.Core]]/modules/pgmigrate"
+[[- if .Auth]]
+	"[[.Core]]/modules/pgratelimit"
+	"[[.Core]]/modules/pgsession"
+[[- end]]
+)
+
+// testPool is the database of this package's tests, made afresh from the migrations by TestMain on
+// the server TEST_DATABASE_URL names; nil when it is not set, and the tests that need it skip.
+var testPool *pgxpool.Pool
+
+func TestMain(m *testing.M) { os.Exit(runTests(m)) }
+
+func runTests(m *testing.M) int {
+	server := os.Getenv("TEST_DATABASE_URL")
+	if server == "" {
+		fmt.Println("TEST_DATABASE_URL is not set, so the tests that need Postgres are skipped: " +
+			"set it to a server, postgres://postgres:postgres@localhost:5432/postgres (docker compose up -d)")
+		return m.Run()
+	}
+	ctx := context.Background()
+	pool, err := freshDatabase(ctx, server, "[[.DBName]]_test")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "the test database:", err)
+		return 1
+	}
+	defer pool.Close()
+	if err := pgmigrate.Run(ctx, pool, migrations()[[if .Auth]], pgsession.New(pgsession.Options{Pool: pool}).Migrations(), pgratelimit.New(pgratelimit.Options{Pool: pool}).Migrations()[[end]]); err != nil {
+		fmt.Fprintln(os.Stderr, "the migrations:", err)
+		return 1
+	}
+	testPool = pool
+	return m.Run()
+}
+
+// freshDatabase drops the database name on the server, makes it again and opens it, so every run
+// starts from the migrations as a deploy to an empty database does.
+func freshDatabase(ctx context.Context, server, name string) (*pgxpool.Pool, error) {
+	admin, err := pg.Open(ctx, server, pg.Options{})
+	if err != nil {
+		return nil, err
+	}
+	defer admin.Close()
+	if _, err := admin.Exec(ctx, "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)"); err != nil {
+		return nil, err
+	}
+	if _, err := admin.Exec(ctx, "CREATE DATABASE "+name); err != nil {
+		return nil, err
+	}
+	u, err := url.Parse(server)
+	if err != nil {
+		return nil, fmt.Errorf("TEST_DATABASE_URL is not a URL: %w", err)
+	}
+	u.Path = "/" + name
+	return pg.Open(ctx, u.String(), pg.Options{})
+}
+
+// testDB gives the test a transaction of its own, rolled back when it ends, so tests run in
+// parallel and keep nothing; without TEST_DATABASE_URL the test is skipped, saying so.
+func testDB(t *testing.T) pg.DB {
+	t.Helper()
+	if testPool == nil {
+		t.Skip("TEST_DATABASE_URL is not set")
+	}
+	return pgtest.Begin(t, testPool)
+}
+[[- if .Auth]]
+
+// testDeps are the Deps of a test: its transaction, fixed keys, the session store on the test
+// database, the limits in memory, and a deliver that keeps the reset links for the test to read.
+func testDeps(t *testing.T, db pg.DB, clock bites.Clock) (Deps, *outbox) {
+	t.Helper()
+	box := &outbox{}
+	return Deps{
+		DB:           db,
+		Clock:        clock,
+		SessionKey:   bytes.Repeat([]byte{1}, 32),
+		SignKey:      bytes.Repeat([]byte{2}, 32),
+		Sessions:     pgsession.New(pgsession.Options{Pool: testPool}),
+		Origins:      []string{"http://localhost:3000"},
+		ResetPage:    "http://localhost:3000/reset-password",
+		DeliverReset: box.deliver,
+	}, box
+}
+
+// outbox keeps the reset links the app delivered.
+type outbox struct {
+	mu    sync.Mutex
+	links map[string][]string // by email
+}
+
+func (o *outbox) deliver(_ context.Context, email, link string) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.links == nil {
+		o.links = map[string][]string{}
+	}
+	o.links[email] = append(o.links[email], link)
+	return nil
+}
+
+// count is how many links were delivered to email.
+func (o *outbox) count(email string) int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.links[email])
+}
+
+// last is the query of the last link delivered to email: what the reset page posts to
+// /auth/password-reset/confirm.
+func (o *outbox) last(t *testing.T, email string) string {
+	t.Helper()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	links := o.links[email]
+	if len(links) == 0 {
+		t.Fatalf("no reset link was delivered to %s", email)
+	}
+	_, query, _ := strings.Cut(links[len(links)-1], "?")
+	return query
+}
+
+// browser is a client that keeps the session cookie between requests, as a browser does, and says
+// it comes from the app's own origin, as a browser's fetch does, so CSRF lets it through.
+type browser struct {
+	srv    *bitetest.Server
+	cookie string // "__Host-session=...", or "" before a sign-in
+}
+
+func (b *browser) do(method, target string, body any) bitetest.Response {
+	h := map[string][]string{"Sec-Fetch-Site": {"same-origin"}}
+	if b.cookie != "" {
+		h["Cookie"] = []string{b.cookie}
+	}
+	r := b.srv.Do(bitetest.Request{Method: method, Target: target, JSON: body, Header: h})
+	for _, c := range r.Header["set-cookie"] {
+		pair, attrs, _ := strings.Cut(c, ";")
+		if strings.HasPrefix(pair, "__Host-session=") {
+			b.cookie = pair
+			if strings.Contains(attrs, "Max-Age=0") { // the cookie of a sign-out
+				b.cookie = ""
+			}
+		}
+	}
+	return r
+}
+
+// emailOf is an address of the test's own, so tests that run at once never share an account.
+func emailOf(t *testing.T) string {
+	h := fnv.New64a()
+	h.Write([]byte(t.Name()))
+	return fmt.Sprintf("t%x@example.com", h.Sum64())
+}
+[[- end]]
+
+// TestTheAppRegisters builds the app, so a Registration mistake (a route with no policy, an Input
+// that does not fit its pattern) fails here, naming the route and the line, with no database.
+func TestTheAppRegisters(t *testing.T) {
+[[- if .Auth]]
+	// pg.Open does not connect, so this pool lets the session store be made without a database.
+	pool, err := pg.Open(context.Background(), "postgres://localhost/registration-only", pg.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	newApp(Deps{SessionKey: bytes.Repeat([]byte{1}, 32), SignKey: bytes.Repeat([]byte{2}, 32),
+		Sessions: pgsession.New(pgsession.Options{Pool: pool}), Origins: []string{"http://localhost:3000"}})
+[[- else]]
+	newApp(Deps{})
+[[- end]]
+}
+
+// TestEveryStatementFitsTheDatabase prepares every declared statement against the migrated
+// database, so a misspelled table or column fails here, naming its line, and not in a request.
+func TestEveryStatementFitsTheDatabase(t *testing.T) {
+	if testPool == nil {
+		t.Skip("TEST_DATABASE_URL is not set")
+	}
+	pgtest.Check(t, testPool)
+}

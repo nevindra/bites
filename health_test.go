@@ -15,6 +15,7 @@ func healthApp(t *testing.T, register func(*bites.App), opts ...bites.Option) (*
 	t.Helper()
 	clk := bitetest.NewClock()
 	app := bites.New(append([]bites.Option{bites.WithClock(clk), bites.WithHealth(bites.Health{Live: "/livez", Ready: "/readyz"})}, opts...)...)
+	app.Public()
 	if register != nil {
 		register(app)
 	}
@@ -88,6 +89,7 @@ func TestHealthIsAnsweredBeforeAppMiddlewareAndIsNotObserved(t *testing.T) {
 func TestHealthPathsAreNotInTheAPIDocument(t *testing.T) {
 	clk := bitetest.NewClock()
 	app := bites.New(bites.WithClock(clk), bites.WithHealth(bites.Health{Live: "/livez", Ready: "/readyz"}))
+	app.Public()
 	app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 	app.Get("/users/{id}", getUser)
 	srv := bitetest.Start(t, app)

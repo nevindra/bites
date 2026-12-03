@@ -1,0 +1,23 @@
+module [[.Module]]
+
+go 1.27
+[[if .Local]]
+// The replace lines take bites from a checkout: delete them and run go mod tidy for the released
+// versions.
+require (
+	[[.Core]] v0.0.0
+[[- range .Modules]]
+	[[$.Core]]/modules/[[.]] v0.0.0
+[[- end]]
+)
+
+replace (
+	[[.Core]] => [[.Local]]
+[[- range .Modules]]
+	[[$.Core]]/modules/[[.]] => [[$.Local]]/modules/[[.]]
+[[- end]]
+)
+[[else]]
+// The core is the version bites new was built from; go mod tidy adds each module at its latest.
+require [[.Core]] [[.Version]]
+[[end -]]

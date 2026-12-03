@@ -1,0 +1,159 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// newApp runs bites new with args and answers its exit code and what it printed.
+func newApp(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	code := run(append([]string{"new"}, args...), &out, &errOut)
+	return code, out.String(), errOut.String()
+}
+
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+// goCmd runs the go command in dir, failing the test with its output when it fails.
+func goCmd(t *testing.T, dir string, env []string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("go", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), append([]string{"GOWORK=off", "GOFLAGS=-mod=mod"}, env...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go %s in %s: %v\n%s", strings.Join(args, " "), dir, err, out)
+	}
+	return string(out)
+}
+
+// TestANewApplicationFormatsVetsBuildsAndPassesItsOwnTests generates both variants against this
+// checkout and holds them to what a user runs first: go mod tidy, gofmt, go vet, go build and go
+// test, with Postgres when BITES_PG_URL names one (the generated tests skip without it).
+func TestANewApplicationFormatsVetsBuildsAndPassesItsOwnTests(t *testing.T) {
+	if testing.Short() {
+		t.Skip("-short: generating and testing two applications runs the go command for a minute")
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("no go command on PATH")
+	}
+	db := os.Getenv("BITES_PG_URL")
+	if db == "" {
+		t.Log("BITES_PG_URL is not set: the generated tests that need Postgres skip")
+	}
+	for _, v := range []struct {
+		name string
+		args []string
+	}{
+		{"plain", nil},
+		{"with -auth", []string{"-auth"}},
+	} {
+		t.Run(v.name, func(t *testing.T) {
+			t.Parallel()
+			module := "example.com/gen" + strings.ReplaceAll(strings.TrimPrefix(v.name, "with -"), " ", "")
+			dir := filepath.Join(t.TempDir(), "app")
+			args := append([]string{"-local", repoRoot(t), module, dir}, v.args...)
+			if code, _, errOut := newApp(t, args...); code != 0 {
+				t.Fatalf("bites new exited %d: %s", code, errOut)
+			}
+			goCmd(t, dir, nil, "mod", "tidy")
+			cmd := exec.Command("gofmt", "-l", ".")
+			cmd.Dir = dir
+			if out, err := cmd.CombinedOutput(); err != nil || len(out) != 0 {
+				t.Fatalf("gofmt -l: %v\n%s", err, out)
+			}
+			goCmd(t, dir, nil, "vet", "./...")
+			goCmd(t, dir, nil, "build", "./...")
+			out := goCmd(t, dir, []string{"TEST_DATABASE_URL=" + db}, "test", "-count=1", "./...")
+			t.Logf("go test in the generated %s:\n%s", v.name, out)
+		})
+	}
+}
+
+func TestBitesNewWritesTheFilesOfEachVariantAndPrintsTheNextCommands(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "notes")
+	code, out, errOut := newApp(t, "-local", repoRoot(t), "example.com/notes", dir)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	for _, f := range []string{"go.mod", "main.go", "AGENTS.md", "CLAUDE.md", ".agents/skills/add-a-resource/SKILL.md", ".github/workflows/ci.yml", "migrations/0001_create_notes.sql"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
+			t.Errorf("%s was not written: %v", f, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "auth.go")); err == nil {
+		t.Error("auth.go was written without -auth")
+	}
+	if !strings.Contains(out, "go mod tidy") || !strings.Contains(out, "AGENTS.md") {
+		t.Errorf("the next commands are not printed:\n%s", out)
+	}
+
+	authDir := filepath.Join(t.TempDir(), "notes")
+	// The flag after the arguments means what it means before them.
+	if code, _, errOut := newApp(t, "example.com/notes", authDir, "-local", repoRoot(t), "--auth"); code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	for _, f := range []string{"auth.go", "auth_test.go", "migrations/0001_create_users.sql", "migrations/0002_create_notes.sql"} {
+		if _, err := os.Stat(filepath.Join(authDir, f)); err != nil {
+			t.Errorf("-auth: %s was not written: %v", f, err)
+		}
+	}
+}
+
+func TestBitesNewRefusesWhatItCannotWriteSayingWhatToChange(t *testing.T) {
+	full := t.TempDir()
+	if err := os.WriteFile(filepath.Join(full, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name string
+		args []string
+		code int
+		want string
+	}{
+		{"no module path", nil, 2, "the module path is missing"},
+		{"a module path with a space", []string{"example.com/my app"}, 2, "is not a module path"},
+		{"three arguments", []string{"example.com/a", "a", "b"}, 2, "3 arguments"},
+		{"an unknown flag", []string{"-html", "example.com/a"}, 2, "flag provided but not defined: -html"},
+		{"a -local that is not bites", []string{"-local", full, "example.com/a"}, 2, "no go.mod of github.com/nevindra/bites there"},
+		{"a directory that is not empty", []string{"-local", repoRoot(t), "example.com/a", full}, 1, "exists and is not empty"},
+		{"a build from a checkout without -local", []string{"example.com/a", filepath.Join(t.TempDir(), "a")}, 2, "pass -local <path of the checkout>"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			code, _, errOut := newApp(t, c.args...)
+			if code != c.code || !strings.Contains(errOut, c.want) {
+				t.Fatalf("exit %d, want %d; stderr:\n%s\nwant it to say %q", code, c.code, errOut, c.want)
+			}
+		})
+	}
+	if entries, _ := os.ReadDir(full); len(entries) != 1 {
+		t.Errorf("the directory that was not empty was written to: %d entries", len(entries))
+	}
+}
+
+func TestAnUnknownCommandIsRefusedWithTheUsage(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if code := run([]string{"generate"}, &out, &errOut); code != 2 || !strings.Contains(errOut.String(), `unknown command "generate"`) || !strings.Contains(errOut.String(), "usage: bites new") {
+		t.Fatalf("exit %d: %s", code, errOut.String())
+	}
+}
+
+func TestTheDatabaseNameIsAPostgresIdentifier(t *testing.T) {
+	for in, want := range map[string]string{"notes": "notes", "my-app": "my_app", "2fa": "app_2fa", "Shop.API": "shop_api"} {
+		if got := identifier(in); got != want {
+			t.Errorf("identifier(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

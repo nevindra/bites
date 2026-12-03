@@ -40,25 +40,25 @@ _Avoid_: custom JSON scalar, schema override
 A Body type, `Form[T]`, read as `application/x-www-form-urlencoded` with the text decoding of the Query section: its fields are the form's fields, a list is a repeated key, and a mistake is located as `body.name`.
 _Avoid_: form binding, form params
 
-**Submitted**:
-A Body type, `Submitted[T]`, read as a Form whose mistakes are handed to the handler instead of answered as a 400, so the handler shows the form again as a Page with each mistake beside its field and what was typed still in it.
-_Avoid_: form result, bound form, form state
-
-**Page**:
-An answer type, `Page`, an HTML page for a browser sent with its own status, 200 or a 4xx; the one answer that carries an error status in place of a returned error.
-_Avoid_: view, template response, HTML response
-
 **Provider**:
 A function registered for a type that fills Input fields of that type from the request, such as the authenticated user. It may need other provided types, which it receives as the fields of its dependency struct.
 _Avoid_: extractor, injector, resolver
 
 **Scope**:
-Where `Use`, `Provide` and `Override` apply: the app, a group, a group nested in it, or one route, each enclosing the next. A scope has one Provider for a type; an Override replaces one from an enclosing scope.
+Where `Use`, `Provide`, `Override`, `Policy` and `Public` apply: the app, a group, a group nested in it, or one route, each enclosing the next. A scope has one Provider for a type; an Override replaces one from an enclosing scope. A scope states a Policy or Public, not both.
 _Avoid_: level, layer, container
 
 **Override**:
 A Provider registered with `Override` to replace, for its scope and those inside it, the Provider of the same type from an enclosing scope; a fake user in a test is the usual case.
 _Avoid_: shadowing, rebinding
+
+**Policy**:
+The function that decides who may call a route, `func(ctx, req, deps D) error`: a Provider that returns no value, whose dependencies come from the route's Providers and whose error is the answer. Every route states one, or Public; the policies of every scope around a route all run, outermost first, and each must allow ([ADR 0102](docs/adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)).
+_Avoid_: guard, authorizer, permission middleware, access rule
+
+**Public**:
+The statement, `bites.Public()`, that anyone may call a route or every route of a scope: the route runs no Policy. Refused inside a scope that states a Policy, so a route can be closed further inside a scope and never opened ([ADR 0102](docs/adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)).
+_Avoid_: anonymous, unauthenticated, allow-all, open route
 
 **Wire name**:
 The name a client sends or receives for a field, derived from its Go name by the Naming policy or taken from a `json` tag.
@@ -452,6 +452,40 @@ _Avoid_: schema change, patch, up (there is no down)
 The migrations of one owner of tables, `migrate.Set`: the application's own (read with `migrate.FS`) or a module's (`Migrations()`), named so their versions are recorded apart in `bites_migrations`.
 _Avoid_: migration group, schema (for the set), plan
 
+## Database
+
+**Declaration**:
+A statement of the `pg` module made once at package level, `pg.NewQuery[T]`, `pg.NewStatement`, `pg.NewTable[T]`, `pg.NewFeed[T]` or `pg.NewPage[T]`, recording the line that made it, which `pg.Check` prepares against the database and every error of the statement names.
+_Avoid_: raw query, inline SQL, ORM, model, repository (for the declaration), query builder
+
+**Check (of declarations)**:
+`pg.Check`: every Declaration prepared against the live database (Postgres's parse and describe, nothing read or written) and held to its Go type, with one error listing each that does not fit; run in `main` before the app starts and in a test with `pgtest.Check`.
+_Avoid_: schema validation, introspection, dry run
+
+**Row type**:
+The `T` a Declaration reads into or writes from: a struct whose exported fields are columns by the snake_case of their names or a `db` tag, or one scalar for a statement of one column.
+_Avoid_: model, entity, record (for the type), DTO
+
+**Constraint violation**:
+A statement that broke a unique, exclusion, foreign key, NOT NULL or CHECK constraint, a `*pg.ConstraintError`: 409 for a duplicate or a still-referenced row, 422 for a missing referred row, each naming the constraint and its columns and never their values, and 500 for NOT NULL and CHECK.
+_Avoid_: duplicate key error, integrity error, conflict error (for the type)
+
+**Contention**:
+Postgres giving up on a statement because of other transactions (a serialization failure, a deadlock, a lock `NOWAIT` could not take), `pg.ErrContention`, answered 503 with `Retry-After` and never run again by `pg` itself.
+_Avoid_: retryable error, transient error
+
+**Feed**:
+A Declaration read a page at a time after a Cursor in a fixed order (keyset paging), so a deep page costs what the first does; `pg.NewFeed`, answering `pg.Items`.
+_Avoid_: infinite scroll, seek pagination, cursor pagination (for the declaration)
+
+**Cursor**:
+The opaque text a Feed's page gives for the next page, `pg.Cursor`, holding the last row's order values, readable and not signed, sent back by the client in a query parameter.
+_Avoid_: page token, continuation token, bookmark
+
+**Page (of a query)**:
+A Declaration read by offset with its total counted in the same statement, `pg.NewPage`, answering `pg.Counted`, for a list a person pages through by number; bounded at an offset of 10000.
+_Avoid_: paginator, offset pagination (for the declaration)
+
 ## Configuration
 
 **Setting**:
@@ -483,6 +517,16 @@ _Avoid_: trace test, replay
 **Mutation**:
 An edit in `mutations.json` that brings a Plant's bug back into the code, applied by `go run ./cmd/mutate` with the test that must then fail; a mutation the test survives means the test guards nothing.
 _Avoid_: mutant (for the edit as a file), sabotage
+
+## New applications
+
+**Skeleton**:
+The files `bites new` writes for a new application: settings, the pool, the migrations, one example resource with its tests, the deployment files, and the `AGENTS.md` and skills an agent reads first. Written once and then the application's own code, never a dependency that changes under it ([ADR 0103](docs/adr/0103-bites-new-writes-an-application-that-builds-tests-and-tells-an-agent-its-rules.md)).
+_Avoid_: scaffold, boilerplate, starter kit, template (for the result; the templates are what the command embeds)
+
+**Stamp**:
+A short fingerprint of the current password hash, signed into a password reset link and compared, under a row lock, when the link is used: the reset changes the hash, so the link works once and dies with any other password change ([ADR 0104](docs/adr/0104-bites-new-auth-writes-sign-in-and-a-password-reset-as-the-applications-own-code.md)).
+_Avoid_: nonce, reset token (it is not stored), version
 
 ## Documentation
 
@@ -520,6 +564,10 @@ _Avoid_: auth header, prompt
 A value of the application's type kept for a browser across requests, sealed in a cookie or held in a store, read as `Session[T]` through a Provider and changed by returning the cookie `Save` gives ([ADR 0056](docs/adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md)).
 _Avoid_: session for a WebSocket's value (that is `Inbox`), session bag, flash
 
+**Signer**:
+The holder of the keys that signs a URL with an expiry (`Signer.Sign`) and checks one before the Input is decoded (the route option `SignedBy`): a link that must not be forged or kept past its time, never one that works once ([ADR 0101](docs/adr/0101-a-signed-url-carries-an-expiry-and-a-signature-and-is-checked-before-the-input-is-decoded.md)).
+_Avoid_: signed route, presigned URL, token URL, Verifier (that is the function given to an auth Provider)
+
 **Verifier**:
 The value of `modules/jwt` whose `Verify` method checks a token's algorithm, signature and claims and decodes the claims into the application's type; it is the verification function given to `BearerAuth` ([ADR 0062](docs/adr/0062-jwt-verification-is-a-module-whose-key-fixes-the-algorithm.md)).
 _Avoid_: token parser, validator (a token that fails is an invalid credential, not invalid input)
@@ -539,6 +587,10 @@ _Avoid_: authenticator, auth middleware, guard
 **Optional credential**:
 An Input field or dependency `Opt[T]` whose `T` has an auth Provider: the Provider runs only when the request sends its credential, the field is absent otherwise, and a credential that is sent and not good is still a 401. The API document adds the empty requirement `{}` ([ADR 0069](docs/adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)).
 _Avoid_: anonymous auth, soft auth, guest mode
+
+**Password hash**:
+The PHC string `Hasher.Hash` of `modules/password` returns, `$argon2id$v=19$m=65536,t=3,p=1$salt$key`, stored whole in one column: the algorithm, its parameters, the salt and the key travel together, so `Hasher.Check` reads them from it and says through `Result.Rehash` when they are weaker than the current ones.
+_Avoid_: password digest, encrypted password, bcrypt hash
 
 **Rate limiter**:
 `RateLimiter`: a token bucket per key (the client address by default, or a user's id through `Allow` in a Provider), held in a bounded in-memory store or a shared one, which for Postgres is the module `pgratelimit` and for Redis or Valkey the module `redisratelimit` ([ADR 0055](docs/adr/0055-rate-limiting-is-a-token-bucket-per-key-with-a-bounded-store.md), [ADR 0085](docs/adr/0085-a-postgres-rate-limit-store-is-a-module.md), [ADR 0093](docs/adr/0093-redis-and-valkey-stores-are-two-modules-and-every-change-is-one-lua-script.md)).

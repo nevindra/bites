@@ -29,6 +29,7 @@ func TestChildSlowAnswer(t *testing.T) {
 		t.Skip("run by its parent")
 	}
 	app := bites.New()
+	app.Public()
 	app.Get("/slow", func(context.Context, none) (none, error) {
 		time.Sleep(300 * time.Millisecond)
 		return none{}, nil

@@ -58,6 +58,10 @@ type DeleteAccount struct {
 func deleteAccount(ctx context.Context, in DeleteAccount) (bites.NoContent, error) {
 	return bites.NoContent{}, nil
 }
+
+// adminOnly is the route's policy (ADR 0102): asking for the Admin is the check, since its
+// Provider answers 403 to a user who is not one.
+func adminOnly(context.Context, bites.Request, struct{ Admin Admin }) error { return nil }
 ```
 
 <!-- compiles: body -->
@@ -67,7 +71,7 @@ app = bites.New()
 app.Provide(session)
 app.Provide(user)
 app.Provide(admin)
-app.Delete("/accounts/{id}", deleteAccount)
+app.Delete("/accounts/{id}", deleteAccount, bites.Policy(adminOnly))
 ```
 
 What Registration refuses, as rows of the refusal table (the label is `app`, `group "/g"` or the route, and the line `registered at file.go:N` follows):
@@ -119,7 +123,7 @@ app.Provide(user)
 api := app.Group("/api", bites.Override(func(ctx context.Context, req bites.Request, _ struct{ Session Session }) (User, error) {
 	return User{ID: 99}, nil
 }))
-api.Delete("/accounts/{id}", deleteAccount, bites.Provide(admin))
+api.Delete("/accounts/{id}", deleteAccount, bites.Provide(admin), bites.Policy(adminOnly))
 ```
 
 ## On the app and on a group

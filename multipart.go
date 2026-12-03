@@ -198,11 +198,6 @@ func containsMultipart(t reflect.Type, seen map[reflect.Type]bool) bool {
 	return false
 }
 
-// submittedHasFile reports whether the form struct of a Submitted[T] has a file field.
-func submittedHasFile(t reflect.Type) bool {
-	return holdsFile(t.Field(0).Type, map[reflect.Type]bool{})
-}
-
 const (
 	msgFileNeedsName   = "a file part needs a filename"
 	msgTextSentAsFile  = "a text field was sent as a file"
@@ -211,19 +206,15 @@ const (
 	fileHeaderSentence = "(bites has no multipart.FileHeader; FormFile.Open returns the reader)"
 )
 
-// multipartBody compiles a Multipart[T], or a Submitted[T] whose T has a file field: T becomes a
+// multipartBody compiles a Multipart[T] Body: T becomes a
 // section whose location prefix is body, with files beside the text.
 func (c *compiler) multipartBody(goPath string, t reflect.Type, off uintptr) (*bodyPlan, error) {
-	kind := "Multipart"
-	if isSubmitted(t) {
-		kind = "Submitted"
-	}
 	vt := t.Field(0).Type
 	if vt.Kind() != reflect.Struct {
-		return nil, refusalf("%s is a %s of %s, but a %s wraps a struct whose fields are the form fields and files", goPath, kind, typeLabel(vt), kind)
+		return nil, refusalf("%s is a Multipart of %s, but a Multipart wraps a struct whose fields are the form fields and files", goPath, typeLabel(vt))
 	}
 	if k, _, _, _ := wire.PresenceOf(vt); k != wire.None {
-		return nil, refusalf("%s is a %s of %s, but a %s wraps a struct whose fields are the form fields and files", goPath, kind, typeLabel(vt), kind)
+		return nil, refusalf("%s is a Multipart of %s, but a Multipart wraps a struct whose fields are the form fields and files", goPath, typeLabel(vt))
 	}
 	if !c.cfg.maxBodySet {
 		return nil, refusalf("%s has no MaxBody: how much a route may receive is the application's decision (an avatar wants 2 MiB, a video 2 GiB), so there is no default; give the route or its group MaxBody", goPath)
@@ -234,9 +225,6 @@ func (c *compiler) multipartBody(goPath string, t reflect.Type, off uintptr) (*b
 	}
 	s.unknown = c.cfg.unknown
 	b := &bodyPlan{kind: bodyMultipart, off: off, form: s}
-	if kind == "Submitted" {
-		b.sub, b.subOff = true, t.Field(1).Offset
-	}
 	return b, nil
 }
 
@@ -411,7 +399,6 @@ type mpRun struct {
 	m       *engine.Multipart
 	cfg     *routeConfig
 	a       *App
-	sent    *submission
 	text    int // bytes of text so far
 	fileN   [maxSectionFields]uint8
 	fileSeq int
@@ -420,9 +407,6 @@ type mpRun struct {
 // readMultipart reads the whole body as a multipart form and decodes it into the Input. It
 // reports false when it has answered (415, 413, or a body that cannot be read).
 func (b *bodyPlan) readMultipart(a *App, ex *engine.Exchange, in unsafe.Pointer, errs *jsoncodec.Errors, cfg *routeConfig) bool {
-	if b.sub {
-		*b.submittedForm(in) = &submission{}
-	}
 	head := ex.Head()
 	if !head.Chunked && head.ContentLength == 0 {
 		decodeMultipart(b, a, nil, ex, in, errs, cfg)
@@ -474,9 +458,6 @@ func decodeMultipart(b *bodyPlan, a *App, m *engine.Multipart, ex *engine.Exchan
 	s := b.form
 	r := mpRun{ex: ex, m: m, cfg: cfg, a: a}
 	r.textRun = textRun{sec: s, base: unsafe.Add(in, s.off), slab: ex.Slab(), errs: errs, phase: 1}
-	if b.sub {
-		r.sent = *b.submittedForm(in)
-	}
 	if m != nil && !r.parts() {
 		return false
 	}
@@ -539,9 +520,6 @@ func (r *mpRun) parts() bool {
 				return r.fail(err)
 			}
 			r.text += len(text)
-			if r.sent != nil {
-				r.sent.sent = append(r.sent.sent, [2]string{f.wire, text})
-			}
 			r.storeText(idx, text)
 			continue
 		}

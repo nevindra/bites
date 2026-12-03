@@ -42,6 +42,7 @@ func startGzip(t *testing.T, g *bites.Gzip, register func(a *bites.App)) *bitete
 		opts = append(opts, bites.WithGzip(*g))
 	}
 	app := bites.New(append(opts, bites.WithLogger(quietLog()))...)
+	app.Public()
 	register(app)
 	return bitetest.Start(t, app)
 }
@@ -373,6 +374,7 @@ func (reverse) Encode(dst, src []byte) []byte {
 func startCompression(t *testing.T, c bites.Compression) *bitetest.Server {
 	t.Helper()
 	app := bites.New(bites.WithLogger(quietLog()), bites.WithCompression(c))
+	app.Public()
 	sized(app)
 	return bitetest.Start(t, app)
 }

@@ -440,6 +440,7 @@ func TestARequestThatWaitedSaysSoInTheAccessLog(t *testing.T) {
 	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "reports", Limit: 1})
 	lb := &logBuf{}
 	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithObserver(bites.AccessLog(bites.AccessLogOptions{Logger: slog.New(slog.NewTextHandler(lb, nil))})))
+	app.Public()
 	app.Get("/r", rig.handler, bites.Use(lim.Middleware()))
 	srv := bitetest.Start(t, app)
 	running := doAsync(srv, req("GET", "/r"))

@@ -45,6 +45,7 @@ In the order the guide teaches them. Each row is one guide page and the referenc
 | Topic | Reference | Design |
 |---|---|---|
 | [Getting started](./guide/getting-started.md) | [`New`, `App`, options](./reference/app.md) | [Principles](./design/principles.md) |
+| [A new application](./guide/new-application.md) | [`bites new`](./reference/tools.md#bites-new) | [New applications](./design/new-application.md) |
 | [Handlers](./guide/handlers.md) | [`App`](./reference/app.md) | [Typed handlers](./design/typed-handlers.md) |
 | [Routing](./guide/routing.md) | [`App`, `Group`](./reference/app.md) | [Routing](./design/routing.md) |
 
@@ -74,7 +75,8 @@ In the order the guide teaches them. Each row is one guide page and the referenc
 | [CORS, request IDs, access logs and timeouts](./guide/first-party-middleware.md) | [First-party middleware](./reference/middleware.md), [`AccessLog`](./reference/observability.md#accesslog) | [Middleware and Providers](./design/middleware-and-providers.md), [Observability](./design/observability.md) |
 | [Idempotency keys](./guide/idempotency.md) | [Idempotency](./reference/idempotency.md) | [Middleware and Providers](./design/middleware-and-providers.md) |
 | [Providers](./guide/providers.md) | [Providers](./reference/providers.md) | [Middleware and Providers](./design/middleware-and-providers.md) |
-| [Security](./guide/security.md) | [Security](./reference/security.md), [`jwt`](./reference/jwt.md), [`pgsession`](./reference/pgsession.md), [`pgratelimit`](./reference/pgratelimit.md), [`redissession`](./reference/redissession.md), [`redisratelimit`](./reference/redisratelimit.md) | [Security](./design/security.md) |
+| [Policies](./guide/policies.md) | [Policies](./reference/policies.md) | [Security](./design/security.md) |
+| [Security](./guide/security.md) | [Security](./reference/security.md), [`jwt`](./reference/jwt.md), [`password`](./reference/password.md), [`pgsession`](./reference/pgsession.md), [`pgratelimit`](./reference/pgratelimit.md), [`redissession`](./reference/redissession.md), [`redisratelimit`](./reference/redisratelimit.md) | [Security](./design/security.md) |
 
 ### Real time
 
@@ -97,6 +99,7 @@ In the order the guide teaches them. Each row is one guide page and the referenc
 | [Background jobs](./guide/background-jobs.md) | [`pgjobs`](./reference/pgjobs.md) | [The engine](./design/engine.md) |
 | [Calling other services](./guide/http-client.md) | [`httpclient`](./reference/httpclient.md) | [HTTP client](./design/http-client.md) |
 | [Migrating the database](./guide/migrations.md) | [`migrate`](./reference/migrate.md), [`pgmigrate`](./reference/pgmigrate.md) | [Migrations](./design/migrations.md) |
+| [Using the database](./guide/database.md) | [`pg`](./reference/pg.md) | [Database](./design/database.md) |
 | [Configuration](./guide/configuration.md) | [`config`](./reference/config.md) | [Principles](./design/principles.md) |
 | [Observability](./guide/observability.md) | [Observers, metrics, traces, health](./reference/observability.md), [`otel`](./reference/otel.md) | [Observability](./design/observability.md) |
 | [Testing](./guide/testing.md) | [`bitetest`](./reference/bitetest.md) | [Testing](./design/testing.md) |

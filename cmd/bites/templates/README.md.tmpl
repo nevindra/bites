@@ -1,0 +1,13 @@
+# [[.Name]]
+
+An HTTP/JSON API built on [bites](https://github.com/nevindra/bites) and Postgres.
+
+```sh
+go mod tidy
+docker compose up -d
+TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres go test ./...
+APP_DATABASE_URL=postgres://postgres:postgres@localhost:5432/[[.DBName]] [[if .Auth]]APP_SESSION_KEY=$(openssl rand -hex 32) APP_SIGN_KEY=$(openssl rand -hex 32) [[end]]go run .
+curl -i localhost:8080/[[if .Auth]]auth/me[[else]]notes[[end]]
+```
+
+The API document is served at `/openapi.json`, and `/livez` and `/readyz` answer the load balancer. Every setting is a field of `Settings` in `main.go`, set as `APP_<NAME>` in the environment; `go run . -help` lists them. AGENTS.md is the guide to the code, for people and agents alike.

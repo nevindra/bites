@@ -23,6 +23,7 @@ func BenchmarkAConcurrencyLimiterWithAFreeSlot(b *testing.B) {
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			app := New(WithClock(clock.NewFake(time.Now())), WithLogger(quiet()))
+			app.Public()
 			app.Get("/users/{id}", func(_ context.Context, in GetPlain) (budgetOut, error) { return budgetOut{ID: in.Path.ID}, nil }, Use(tc.mw))
 			ln := memconn.Listen(app.Clock())
 			go app.Serve(ln)

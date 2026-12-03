@@ -26,15 +26,25 @@ func getUser(ctx context.Context, in GetUser) (User, error) {
 	}
 	return User{ID: in.Path.ID, Name: "Ada"}, nil
 }
+
+// isAdmin is the policy of the admin routes (ADR 0102); a real one asks for the signed-in user.
+func isAdmin(_ context.Context, _ bites.Request, d struct {
+	Header struct{ XRole string }
+}) error {
+	if d.Header.XRole != "admin" {
+		return bites.Forbidden("administrators only")
+	}
+	return nil
+}
 ```
 
 <!-- compiles: body -->
 
 ```go
 app = bites.New(bites.WithLimits(bites.Limits{MaxBody: 64 << 10}))
-admin := app.Group("/admin", bites.MaxBody(1<<20))
+admin := app.Group("/admin", bites.MaxBody(1<<20), bites.Policy(isAdmin))
 admin.Get("/users/{id}", getUser)
-app.Get("/users/{id}", getUser, bites.Summary("One user"))
+app.Get("/users/{id}", getUser, bites.Summary("One user"), bites.Public())
 ```
 
 ## What Registration refuses

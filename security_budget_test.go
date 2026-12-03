@@ -93,6 +93,7 @@ func TestPublicHostAndPrefixAllocateNothingAndPublicURLAllocatesItsString(t *tes
 func memRigWith(t *testing.T, opts []Option, register func(*App)) net.Conn {
 	t.Helper()
 	app := New(append([]Option{WithClock(clock.NewFake(time.Now())), WithLogger(quiet())}, opts...)...)
+	app.Public()
 	register(app)
 	ln := memconn.Listen(app.Clock())
 	go app.Serve(ln)
@@ -278,6 +279,7 @@ func TestATypedRequestOverAPROXYProtocolConnectionStillAllocatesTwice(t *testing
 	}
 	app := New(WithClock(clock.NewFake(time.Now())), WithLogger(quiet()),
 		WithTrustedProxies(TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}}))
+	app.Public()
 	app.Use(readsClient)
 	app.Post("/users/{id}", budgetHandler)
 	ln := memconn.Listen(app.Clock())

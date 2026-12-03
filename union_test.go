@@ -34,6 +34,7 @@ func (ServerFrame) Discriminator() string { return "type" }
 
 func unionApp() *bites.App {
 	app := bites.New()
+	app.Public()
 	app.WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[ServerFrame]) (bites.Inbox[ClientFrame], error) {
 		return bites.Inbox[ClientFrame]{OnMessage: func(_ context.Context, f ClientFrame) error {
 			var out ServerFrame
@@ -123,6 +124,7 @@ func (RelayFrame) ServerOnly() []string  { return []string{"Ref"} }
 
 func relayApp(register func(app *bites.App), lb *logBuf) *bites.App {
 	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil))))
+	app.Public()
 	register(app)
 	app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 	return app

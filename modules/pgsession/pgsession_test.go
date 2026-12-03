@@ -394,6 +394,7 @@ func TestARevokedOwnerIsSignedOutOnTheNextRequestThroughBites(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, pgsession.Options{})
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	logins := bites.NewSessions[Login](bites.SessionOptions{Keys: [][]byte{bytes.Repeat([]byte{7}, bites.SessionKeyLen)}, Store: st})
 	app.Provide(logins.Load)
 	app.Post("/login/{user}", func(ctx context.Context, in struct {
@@ -453,6 +454,7 @@ func appCtx(t *testing.T) (context.Context, *bitetest.Clock) {
 	clk := bitetest.NewClock()
 	got := make(chan context.Context, 1)
 	app := bites.New(bites.WithClock(clk))
+	app.Public()
 	app.Service(bites.Service{Name: "clock", Start: func(c context.Context) error { got <- c; return nil }})
 	bitetest.Start(t, app)
 	select {
@@ -494,6 +496,7 @@ func TestTheServiceSweepsOnTheAppClock(t *testing.T) {
 	st, pool := newStore(t, pgsession.Options{SweepEvery: time.Minute})
 	clk := bitetest.NewClock()
 	app := bites.New(bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	app.Service(st.Service())
 	bitetest.Start(t, app)
 	// Expired for the app's clock after two minutes, live for the database's for years.
@@ -625,6 +628,7 @@ func TestAPasswordChangeEndsTheOtherSessionsOnlyWhenItsTransactionCommits(t *tes
 	t.Parallel()
 	st, pool := newStore(t, pgsession.Options{})
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	logins := bites.NewSessions[Login](bites.SessionOptions{Keys: [][]byte{bytes.Repeat([]byte{7}, bites.SessionKeyLen)}, Store: st})
 	app.Provide(logins.Load)
 	app.Post("/login/{user}", func(ctx context.Context, in struct {

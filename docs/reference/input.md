@@ -542,14 +542,14 @@ The type of the `Body` Section decides how a request body is read ([ADR 0044](..
 | `Upload` | `multipart/form-data` | a stream of parts, read by the handler |
 | `BodyReader` | any | the bytes as sent, as an `io.Reader` the handler reads while it arrives |
 
-A body whose `Content-Type` the route does not accept is a 415, a JSON body sent with none included. An empty `[]byte` body is allowed; an empty JSON or `Raw[T]` body is a 400 `required` at `body`, unless the Body is an `Opt[T]`. A body over `MaxBody` is a 413 and one that arrives too slowly is a 408. A JSON body with a member the type does not have is a 400 naming it (`unknown field`), unless the route has `AcceptUnknownMembers`. The decoder reports every error, not the first, up to 20, and nesting over `Limits.MaxDepth` is a 400 ([ADR 0015](../adr/0015-json-is-our-own-codec-on-jsontext.md)). A body that is a string, a pointer, or holds an interface is refused at Registration (`BodyString.Body is string; a Body is a struct, slice or map (read as JSON), []byte, Raw[T], Form[T], Multipart[T], Submitted[T] or Upload`).
+A body whose `Content-Type` the route does not accept is a 415, a JSON body sent with none included. An empty `[]byte` body is allowed; an empty JSON or `Raw[T]` body is a 400 `required` at `body`, unless the Body is an `Opt[T]`. A body over `MaxBody` is a 413 and one that arrives too slowly is a 408. A JSON body with a member the type does not have is a 400 naming it (`unknown field`), unless the route has `AcceptUnknownMembers`. The decoder reports every error, not the first, up to 20, and nesting over `Limits.MaxDepth` is a 400 ([ADR 0015](../adr/0015-json-is-our-own-codec-on-jsontext.md)). A body that is a string, a pointer, or holds an interface is refused at Registration (`BodyString.Body is string; a Body is a struct, slice or map (read as JSON), []byte, Raw[T], Form[T], Multipart[T] or Upload`).
 
 **An optional Body.** `Body bites.Opt[T]`, with `T` a struct, slice or map, is a JSON body that may be absent. A request with no body (no `Content-Length` above 0 and not chunked) leaves the `Opt` unset, and the handler reads `b, ok := in.Body.Get()`. A request with a body has it read exactly as a plain JSON body: the same 415 for a type that is not JSON, and a required field inside is still required (`{}` is a 400 naming `body.note` when `Note` is required). A body of `{}` is a sent body, not an absent one. In the API document the route's `requestBody.required` is false; it stays true for every other body. It costs nothing on the guarded axes ([ADR 0003](../adr/0003-the-trade-budget.md)). Refused at Registration:
 
 | Mistake | Reason in the message |
 |---|---|
 | an `Opt` Body of a scalar | `POST /x: BodyOpt.Body is Opt[string]; an Opt Body is a JSON body that may be absent, so it holds a struct, slice or map` |
-| an `Opt` Body of a `Raw`, `Form`, `Multipart`, `Submitted`, `Upload`, `BodyReader` or `[]byte` | `POST /x: BodyOptRaw.Body is Opt[Raw[struct { N int }]]; an Opt Body is a JSON body that may be absent, and a Raw[struct { N int }] is a Body of its own: give it without Opt` |
+| an `Opt` Body of a `Raw`, `Form`, `Multipart`, `Upload`, `BodyReader` or `[]byte` | `POST /x: BodyOptRaw.Body is Opt[Raw[struct { N int }]]; an Opt Body is a JSON body that may be absent, and a Raw[struct { N int }] is a Body of its own: give it without Opt` |
 
 Allocations: a typed JSON POST is 2; a body that did not all arrive with its head, or a chunked one, is 3; a `Form[T]` POST is 2; a `Multipart[T]` POST is 3, plus 2 for each file kept in memory ([ADR 0003](../adr/0003-the-trade-budget.md)).
 
@@ -566,66 +566,6 @@ type Form[T any] struct {
 Form is a Body read as `application/x-www-form-urlencoded`. `T` is a struct whose fields are decoded exactly like a Query section: the same field types, repeated keys for a list, `Opt` for a field that may be missing, the constraint types, and wire names from the naming policy or `WireNames`. The handler reads `in.Body.Value.Name`. A mistake is located as `body.name` and a list element as `body.tags[1]`. A field the type does not have is a 400 `unknown field` at `body.<name>` (unlike Query), unless the route has `AcceptUnknownMembers`. A form with more fields than `Limits.MaxFields` is a 413.
 
 Refused at Registration: a `Form` of a non-struct (`FormOfInt.Body is a Form of int; a Form wraps a struct whose fields are the form fields`), of an `Opt` or `Null`, a `Null` or nested struct field, a pointer to a `Form`, and a `Form` on a GET, HEAD or DELETE route.
-
-### `Submitted`
-
-```go
-type Submitted[T any] struct {
-	// Has unexported fields.
-}
-```
-
-Submitted is a Body read as an HTML form, `application/x-www-form-urlencoded`, decoded exactly as a [`Form`](#form), whose mistakes are handed to the handler instead of answered as a 400: the handler runs and shows the form again as a [`Page`](./responses.md#page), with each mistake next to its field and what the person typed still in it. The mistakes are those of decoding the form and those the Input's `Validate` returns at a `body` location; `Validate` runs only when decoding found none. A mistake in the path, the query, a header or a cookie is still the 400 problem+json, listing the form's mistakes too, and so are a body over the limit (413), a form over `Limits.MaxFields` (413) and another media type (415). The zero value holds no form: `Valid` reports false, with no problems and no text.
-
-Refused at Registration: a route whose handler returns no `Page` (alone, in a OneOf or among its `Returns`): `the Body is a Submitted form, whose mistakes the handler shows itself, but the handler returns struct {} and no Page to show the form in: return a Page (or a OneOf with one, such as OneOf2[SeeOther, Page]), or read the body as Form[T] and let the framework answer a bad form with the 400`; a Submitted of a non-struct (`SubmittedOfInt.Body is a Submitted of int; a Submitted wraps a struct whose fields are the form fields`), and the other refusals of a `Form`. In the API document its request body is the form's, and the route states no 400 unless another section can answer one. Allocations: a valid three-field Submitted POST is 5, a Form's 2 and 3 for the copy of the form it keeps ([ADR 0003](../adr/0003-the-trade-budget.md)). Decision: [ADR 0078](../adr/0078-a-page-for-a-browser-is-a-page-and-a-form-it-shows-again-is-a-submitted-body.md). Guide: [forms and uploads](../guide/forms-and-uploads.md#showing-a-form-again-with-its-mistakes).
-
-### `Submitted.Valid`
-
-```go
-func (s Submitted[T]) Valid() (T, bool)
-```
-
-Valid returns the decoded form and true when it has no problem. On false the value holds what could be decoded, and the page is shown again from `Problem` and `Sent`.
-
-### `Submitted.Problems`
-
-```go
-func (s Submitted[T]) Problems() []FieldError
-```
-
-Problems returns every problem of the form, in the order found, as the [`FieldError`](./errors.md#fielderror)s a 400 lists: the locations are `body.name`. At most 20 are kept from decoding, the number a 400 lists; `Add` appends past them. A page lists them at the top of the form too, since an unknown field (a submit button's name the type does not declare) has no field of its own to show its problem beside.
-
-### `Submitted.Problem`
-
-```go
-func (s Submitted[T]) Problem(name string) string
-```
-
-Problem returns the message of the first problem of the field with the wire name `name` (`"capacity"`, not `"body.capacity"`), or `""` when it has none, for a template: `{{.Form.Problem "capacity"}}`.
-
-### `Submitted.Sent`
-
-```go
-func (s Submitted[T]) Sent(name string) string
-```
-
-Sent returns the first value sent for the field with the wire name `name`, percent-decoded, or `""` when none was sent: what the person typed, to put back in the field, even when it could not be decoded (`"abc"` for a number) or had a bad escape (kept as sent). Write it through `html/template`, which escapes it. The text is a copy the handler may keep past the request.
-
-### `Submitted.SentAll`
-
-```go
-func (s Submitted[T]) SentAll(name string) []string
-```
-
-SentAll returns every value sent for the field with the wire name `name`, in order (the boxes ticked of a list), or nil when none was sent.
-
-### `Submitted.Add`
-
-```go
-func (s *Submitted[T]) Add(name, message string)
-```
-
-Add records a problem the handler found itself on the field with the wire name `name`, such as `"is booked on that date"`; `Valid` then reports false and `Problem` returns the message. It is how a handler that checks the form against its data shows the form again with that mistake. Copies of a Submitted share their problems.
 
 ### `Raw`
 
@@ -954,7 +894,6 @@ Limits, all on by default and none a way out of `MaxBody`: the body (`MaxBody`, 
 
 The located answers: `required` for a missing field or file; `the file must be sent as image/png or image/jpeg` (400, from `Accept`: it checks the type the client declared for the part, which is data and can lie, so it guards against a mistake and not an attacker); `expected one file, got 2` for a repeated name given to a single file; `a file part needs a filename` for a plain text part sent under a file field's name; `a text field was sent as a file` for the reverse.
 
-A `Submitted[T]` whose `T` has a file field is read as multipart: it accepts `multipart/form-data` and refuses `application/x-www-form-urlencoded` with a 415. `Sent` of a file field is the empty string, because a browser never fills a file input again. A mistake in another Section is the 400 listing that Section's mistakes only. A body over a limit is the 413 problem+json.
 
 In the API document the body is `multipart/form-data` with the object schema of `T`: a text field as in a `Form`, a file `{"type": "string", "format": "binary"}`, a list of files an array of those and not required, and an `encoding` entry for each file field whose type has `Accept` (`{"contentType": "image/png, image/jpeg"}`); `MaxSize` is stated in the field's description.
 
@@ -963,7 +902,7 @@ Refused at Registration (each a row of the refusal table, after the route label)
 | Mistake | Message |
 |---|---|
 | `T` not a struct, or an `Opt` or `Null` | `NewListing.Body is a Multipart of Listing, but a Multipart wraps a struct whose fields are the form fields and files` |
-| no `MaxBody` on the route or a group above it (also for a `Submitted` with a file) | `NewListing.Body has no MaxBody: how much a route may receive is the application's decision (an avatar wants 2 MiB, a video 2 GiB), so there is no default; give the route or its group MaxBody` |
+| no `MaxBody` on the route or a group above it | `NewListing.Body has no MaxBody: how much a route may receive is the application's decision (an avatar wants 2 MiB, a video 2 GiB), so there is no default; give the route or its group MaxBody` |
 | a `FormFile` in a `Form` | `NewListing.Body.Value.Cover is a FormFile in a Form; a Form is read as application/x-www-form-urlencoded and cannot carry a file, so make the Body a Multipart` |
 | a `FormFile` in a Query, Header, Path or Cookie Section, or in a JSON body | `NewListing.Query.Cover is a FormFile in a Query; a file is a part of a multipart body, so make the Body a Multipart` |
 | a pointer, map, array, `[]Opt[F]`, `Opt[[]F]`, `[]byte`, `*multipart.FileHeader` or `io.Reader` as a file field | `NewListing.Body.Value.Cover is a *bites.FormFile; a file field is a FormFile, an Opt of one, or a slice of one` (with `(bites has no multipart.FileHeader; FormFile.Open returns the reader)` for the last three) |

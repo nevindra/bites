@@ -40,6 +40,7 @@ func limiterRigPair(t *testing.T, lim *ConcurrencyLimiter) (hold, other net.Conn
 	t.Helper()
 	gate = make(chan struct{})
 	app := New(WithClock(clock.NewFake(time.Now())), WithLogger(quiet()))
+	app.Public()
 	app.Get("/hold", func(context.Context, GetPlainNoPath) (budgetOut, error) { <-gate; return budgetOut{}, nil }, Use(lim.Middleware()))
 	app.Post("/users/{id}", budgetHandler, Use(lim.Middleware()))
 	ln := memconn.Listen(app.Clock())

@@ -19,6 +19,7 @@ import (
 func start(t *testing.T, register func(*bites.App)) *bitetest.Server {
 	t.Helper()
 	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	register(app)
 	return bitetest.Start(t, app)
 }
@@ -308,6 +309,7 @@ func TestAMountInAGroupTakesTheGroupsPrefix(t *testing.T) {
 func allocs(t *testing.T, h http.Handler, method, request string) float64 {
 	t.Helper()
 	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	stdhttp.MountMethods(app, []string{method}, "/a", h)
 	srv := bitetest.Start(t, app)
 	c := srv.Dial("203.0.113.9:4000")
@@ -390,4 +392,34 @@ func TestAMountedHandlerIsAnOrdinaryRouteToUseEachWithMethodAndPatternAndNoOpera
 	if len(seen) != 1 || seen[0] != "GET /mnt/ id=" {
 		t.Fatalf("seen %q", seen)
 	}
+}
+
+func TestAMountedHandlerBehindAPolicyNeverRunsForARequestThePolicyDenies(t *testing.T) {
+	var ran int
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { ran++; fmt.Fprint(w, "pprof") })
+	ops := func(_ context.Context, _ bites.Request, d struct {
+		Header struct{ XOps string }
+	}) error {
+		if d.Header.XOps != "yes" {
+			return bites.Forbidden("operators only")
+		}
+		return nil
+	}
+	srv := start(t, func(app *bites.App) { stdhttp.Mount(app, "/debug/", h, bites.Policy(ops)) })
+	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/debug/x", Header: map[string][]string{"X-Ops": {"no"}}}); r.Status != 403 || ran != 0 {
+		t.Fatalf("a denied request: %d, the handler ran %d times", r.Status, ran)
+	}
+	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/debug/x", Header: map[string][]string{"X-Ops": {"yes"}}}); r.Status != 200 || r.Text() != "pprof" {
+		t.Fatalf("an allowed request: %d %s", r.Status, r.Text())
+	}
+}
+
+func TestAMountThatStatesNoPolicyIsRefusedLikeAnyRoute(t *testing.T) {
+	defer func() {
+		msg := fmt.Sprint(recover())
+		if !strings.HasPrefix(msg, "GET /debug/: the route states no policy: add bites.Policy(fn)") {
+			t.Fatalf("recovered %q", msg)
+		}
+	}()
+	stdhttp.Mount(bites.New(), "/debug/", http.NotFoundHandler())
 }

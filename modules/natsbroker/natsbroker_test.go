@@ -700,6 +700,7 @@ func TestAFamilyKeyReachesTheInstanceThatHoldsTheSocketFromAnInstanceThatHoldsNo
 	fa := bites.NewTopics[frame]("user.", a, bites.TopicsOptions{})
 	fb := bites.NewTopics[frame]("user.", b, bites.TopicsOptions{})
 	app := bites.New()
+	app.Public()
 	app.WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[frame]) (bites.Inbox[struct{}], error) {
 		return bites.Inbox[struct{}]{}, fb.Subscribe("42", s)
 	})

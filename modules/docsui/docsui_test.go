@@ -20,6 +20,7 @@ type user struct {
 func start(t *testing.T, cfg docsui.Config) *bitetest.Server {
 	t.Helper()
 	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	app.Get("/users", func(context.Context, struct{}) (user, error) { return user{1}, nil })
 	app.OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1"})
 	docsui.Mount(app, "/docs", cfg)
@@ -32,6 +33,7 @@ func TestThePageUnderTheDefaultSecurityHeadersStillLoadsItsPinnedCDNAssets(t *te
 	// API document names. Under "Cross-Origin-Embedder-Policy: require-corp" it would need the
 	// CDN's own Cross-Origin-Resource-Policy: cross-origin (jsdelivr sends it) and every https image.
 	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	app.Use(bites.SecurityHeaders())
 	docsui.Mount(app, "/docs", docsui.Config{SpecURL: "/openapi.json"})
 	r := bitetest.Start(t, app).Do(bitetest.Request{Method: "GET", Target: "/docs"})

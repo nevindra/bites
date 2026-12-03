@@ -76,6 +76,7 @@ func startLogged(t *testing.T, register func(app *bites.App), opts ...bites.Opti
 	lb := &logBuf{}
 	all := append([]bites.Option{bites.WithClock(bitetest.NewClock()), bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil)))}, opts...)
 	app := bites.New(all...)
+	app.Public()
 	register(app)
 	return bitetest.Start(t, app), lb
 }
@@ -128,6 +129,7 @@ func tlsConfigs(t *testing.T) (server, client *tls.Config) {
 func TestAnAppServesTypedRoutesOverTLSOnALoopbackListenerAndShutsDown(t *testing.T) {
 	scfg, ccfg := tlsConfigs(t)
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	app.Get("/users/{id}", getUser)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -221,6 +223,7 @@ func TestOneAppServesTCPTLSAndAUnixSocketAtOnceAndShutdownEndsThemAll(t *testing
 	scfg, ccfg := tlsConfigs(t)
 	lb := &logBuf{}
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil))))
+	app.Public()
 	app.Get("/addr", func(context.Context, Empty) (bites.Text, error) { return bites.Text{Body: "ok"}, nil })
 	app.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 		resp := next.Call(ctx)
@@ -283,6 +286,7 @@ func TestOneAppServesTCPTLSAndAUnixSocketAtOnceAndShutdownEndsThemAll(t *testing
 
 func TestAUnixConnectionHasNoPeerAddress(t *testing.T) {
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	var got atomic.Value
 	app.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 		got.Store(req.RemoteAddr())
@@ -309,6 +313,7 @@ func TestListenUnixRemovesASocketNobodyAnswersOnAndNothingElse(t *testing.T) {
 	ln.(*net.UnixListener).SetUnlinkOnClose(false)
 	ln.Close() // a server killed without removing its socket
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	app.Get("/x", ok[Empty])
 	t.Cleanup(func() { app.Close() })
 	go app.ListenUnix(stale, 0o600)
@@ -333,6 +338,7 @@ func TestListenUnixRemovesASocketNobodyAnswersOnAndNothingElse(t *testing.T) {
 func TestNowIsTheAppsClockInAProviderAHandlerAndAContextKeptAfterTheRequest(t *testing.T) {
 	clk := bitetest.NewClock()
 	app := bites.New(bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	type seen struct{ At time.Time }
 	var kept context.Context
 	app.Provide(func(ctx context.Context, _ bites.Request, _ struct{}) (seen, error) { return seen{bites.Now(ctx)}, nil })

@@ -11,31 +11,34 @@ For the pieces together in one program, [`examples/chat`](../../examples/chat/RE
 ## Reading order
 
 1. [Getting started](./getting-started.md): install the module, write a first app, see what a client gets for a good and a bad request, and see a Registration refusal.
-2. [Handlers](./handlers.md): the shape of a handler, its Input and output, errors, services as plain Go values, and the context.
-3. [Routing](./routing.md): patterns, methods, 404 and 405, groups, and the order a request goes through.
-4. [Requests](./requests.md): the Path, Query, Header, Cookie and Body sections, optional and nullable fields, wire names and JSON bodies.
-5. [Validation](./validation.md): the rules a type carries (`Length`, `Range`, `Format`, `Check`), the constraint types, the `Validate` method and how the 400 lists every mistake.
-6. [Forms and uploads](./forms-and-uploads.md): `Form[T]` and the `Upload` read part by part, with the limits an upload requires.
-7. [Errors](./errors.md): problem+json for every error, status errors, unknown errors, panics and the request ID.
-8. [Responses](./responses.md): status wrappers, headers, cookies, text and bytes, and handlers that return an interface.
-9. [Files](./files.md): sending a file from an `os.Root` or an `fs.FS`, and what it answers for a missing one.
-10. [Conditional requests](./conditional-requests.md): a version on an answer so a client that has it gets a 304, and a write that checks the version it read so two editors cannot overwrite each other.
-11. [Streaming and SSE](./streaming.md): responses written over time, and Server-Sent Events.
-12. [Middleware](./middleware.md): writing a middleware, where it runs and what it can see.
-13. [CORS, request IDs, access logs and timeouts](./first-party-middleware.md): the three middleware the framework ships, and its access log.
-14. [Idempotency keys](./idempotency.md): answering a write sent again with the same key with the first answer, so a payment is made once.
-15. [Providers](./providers.md): filling Input fields from the request, such as the signed-in user, and replacing them in a test.
-16. [Security](./security.md): security headers, authenticating with Bearer tokens, Basic auth and API keys, rate limiting, sessions and CSRF.
-17. [WebSockets](./websockets.md): typed WebSocket routes, sending, topics and closing.
-18. [The OpenAPI document](./openapi.md): serving the API description the types already carry, and enriching it.
-19. [Limits and timeouts](./limits.md): the limits that are on by default, and how to change them for the app, a group or a route.
-20. [Deploying](./deploying.md): listening, TLS, graceful shutdown, health and readiness, gzip and running behind a proxy.
-21. [Observability](./observability.md): Observers, the access log, Prometheus metrics and following a request across services.
-22. [Testing](./testing.md): testing an app over memory with `bitetest`, with a clock you move yourself and a WebSocket client.
-23. [Mounting an http.Handler](./mounting-net-http.md): serving pprof, a file server or any `net/http` handler on a route, as a slow path.
-24. [The API documentation UI](./api-docs-ui.md): Swagger UI or Scalar for your OpenAPI document, from the `docsui` module.
-25. [Writing descriptions as doc comments](./doc-comments.md): generating the `Descriptions` methods from the comments of your fields.
-26. [Building the documentation site](./documentation-site.md): rendering these pages to static HTML.
-27. [Background jobs](./background-jobs.md): work a request starts but does not wait for, kept in Postgres with the `pgjobs` module: enqueued in the request's transaction, retried, periodic, and run in a test with `Work`.
-28. [Calling other services](./http-client.md): outbound calls with the `httpclient` module, which says on every failure whether the request was sent, retries only what is safe to repeat and logs each retry.
-29. [Migrating the database](./migrations.md): your tables as numbered SQL files, applied with the modules' tables by `pgmigrate` before the app starts, once for all instances.
+2. [A new application](./new-application.md): `bites new` writes the skeleton (settings, the database, migrations, a resource with its tests, a Dockerfile, CI and the `AGENTS.md` an agent reads), and `-auth` adds sign-in and a password reset.
+3. [Handlers](./handlers.md): the shape of a handler, its Input and output, errors, services as plain Go values, and the context.
+4. [Routing](./routing.md): patterns, methods, 404 and 405, groups, and the order a request goes through.
+5. [Requests](./requests.md): the Path, Query, Header, Cookie and Body sections, optional and nullable fields, wire names and JSON bodies.
+6. [Validation](./validation.md): the rules a type carries (`Length`, `Range`, `Format`, `Check`), the constraint types, the `Validate` method and how the 400 lists every mistake.
+7. [Forms and uploads](./forms-and-uploads.md): `Form[T]` and the `Upload` read part by part, with the limits an upload requires.
+8. [Errors](./errors.md): problem+json for every error, status errors, unknown errors, panics and the request ID.
+9. [Responses](./responses.md): status wrappers, headers, cookies, text and bytes, and handlers that return an interface.
+10. [Files](./files.md): sending a file from an `os.Root` or an `fs.FS`, and what it answers for a missing one.
+11. [Conditional requests](./conditional-requests.md): a version on an answer so a client that has it gets a 304, and a write that checks the version it read so two editors cannot overwrite each other.
+12. [Streaming and SSE](./streaming.md): responses written over time, and Server-Sent Events.
+13. [Middleware](./middleware.md): writing a middleware, where it runs and what it can see.
+14. [CORS, request IDs, access logs and timeouts](./first-party-middleware.md): the three middleware the framework ships, and its access log.
+15. [Idempotency keys](./idempotency.md): answering a write sent again with the same key with the first answer, so a payment is made once.
+16. [Providers](./providers.md): filling Input fields from the request, such as the signed-in user, and replacing them in a test.
+17. [Policies](./policies.md): every route states who may call it, or that anyone may: a policy over the signed-in user, admin groups, a public page beside them, the check that needs the resource, and testing with a policy.
+18. [Security](./security.md): security headers, authenticating with Bearer tokens, Basic auth and API keys, rate limiting, sessions and CSRF.
+19. [WebSockets](./websockets.md): typed WebSocket routes, sending, topics and closing.
+20. [The OpenAPI document](./openapi.md): serving the API description the types already carry, and enriching it.
+21. [Limits and timeouts](./limits.md): the limits that are on by default, and how to change them for the app, a group or a route.
+22. [Deploying](./deploying.md): listening, TLS, graceful shutdown, health and readiness, gzip and running behind a proxy.
+23. [Observability](./observability.md): Observers, the access log, Prometheus metrics and following a request across services.
+24. [Testing](./testing.md): testing an app over memory with `bitetest`, with a clock you move yourself and a WebSocket client.
+25. [Mounting an http.Handler](./mounting-net-http.md): serving pprof, a file server or any `net/http` handler on a route, as a slow path.
+26. [The API documentation UI](./api-docs-ui.md): Swagger UI or Scalar for your OpenAPI document, from the `docsui` module.
+27. [Writing descriptions as doc comments](./doc-comments.md): generating the `Descriptions` methods from the comments of your fields.
+28. [Building the documentation site](./documentation-site.md): rendering these pages to static HTML.
+29. [Background jobs](./background-jobs.md): work a request starts but does not wait for, kept in Postgres with the `pgjobs` module: enqueued in the request's transaction, retried, periodic, and run in a test with `Work`.
+30. [Calling other services](./http-client.md): outbound calls with the `httpclient` module, which says on every failure whether the request was sent, retries only what is safe to repeat and logs each retry.
+31. [Migrating the database](./migrations.md): your tables as numbered SQL files, applied with the modules' tables by `pgmigrate` before the app starts, once for all instances.
+32. [Using the database](./database.md): statements declared once and checked against Postgres before the first request, rows read into structs by name, transactions, the 404, 409 and 422 a client gets, and pages, with the `pg` module.

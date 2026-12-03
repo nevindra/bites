@@ -4,8 +4,8 @@
 // from a CDN at a pinned version, so nothing is vendored and nothing is added to the core's
 // binary.
 //
-//	app.OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1"})
-//	docsui.Mount(app, "/docs", docsui.Config{SpecURL: "/openapi.json", Title: "Users API"})
+//	app.OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1"}, bites.Public())
+//	docsui.Mount(app, "/docs", docsui.Config{SpecURL: "/openapi.json", Title: "Users API"}, bites.Public())
 //
 // The page has no inline script: Scalar reads its settings from data attributes and Swagger UI
 // from a small script the module serves beside the page, so a Content-Security-Policy that names
@@ -65,8 +65,9 @@ type Config struct {
 // Mount serves the page at GET path and, for Swagger UI, its script at GET path+"/init.js". It
 // panics at the line that called it for a path that is not a plain absolute path, a missing or
 // invalid SpecURL, a version or CDN that could break out of the page, and, like any route, for a
-// path another route already has. Options are the route options of the typed routes (Use for
-// an authentication middleware that keeps the page private).
+// path another route already has. Options are the route options of the typed routes, and like
+// every route the page states who may read it (ADR 0102): bites.Public(), or bites.Policy(fn) to
+// keep it private; given here, or on the app.
 func Mount(app *bites.App, path string, cfg Config, opts ...bites.RouteOption) {
 	page, script := build(path, cfg, caller())
 	headers := bites.Header{

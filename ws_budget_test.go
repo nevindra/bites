@@ -190,6 +190,7 @@ func wsQuiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, ni
 func wsMem(t *testing.T, register func(*bites.App)) net.Conn {
 	t.Helper()
 	app := bites.New(bites.WithClock(clock.NewFake(time.Now())), bites.WithLogger(wsQuiet()))
+	app.Public()
 	register(app)
 	ln := memconn.Listen(app.Clock())
 	go app.Serve(ln)
@@ -208,6 +209,7 @@ func wsTCP(t *testing.T, register func(*bites.App)) net.Conn {
 		t.Skip(err)
 	}
 	app := bites.New(bites.WithLogger(wsQuiet()))
+	app.Public()
 	register(app)
 	go app.Serve(ln)
 	t.Cleanup(func() { app.Close() })

@@ -1,0 +1,149 @@
+package main
+
+import (
+	"context"
+	"strconv"
+	"time"
+
+	"[[.Core]]"
+	"[[.Core]]/modules/pg"
+)
+
+// Note is the example resource, one row of the notes table: a column fills the field whose name
+// in snake_case it is (CreatedAt is created_at), and a field tagged default is left to the
+// database while it is zero.
+type Note struct {
+	ID int64 `db:",default"`
+[[- if .Auth]]
+	AuthorID int64
+[[- end]]
+	Title     string
+	Body      string
+	CreatedAt time.Time `db:",default"`
+	UpdatedAt time.Time `db:",default"`
+}
+
+// Title is a note's title, 1 to 200 characters: the type carries the rule, and a title out of
+// it is a 400 naming body.title before the handler runs.
+type Title string
+
+func (Title) Length() (min, max int) { return 1, 200 }
+
+// Text is a note's body, at most 10,000 characters.
+type Text string
+
+func (Text) Length() (min, max int) { return 0, 10000 }
+
+// The statements of the notes, declared once at package level: pg.Check prepares every one
+// against the database when the app starts and in TestEveryStatementFitsTheDatabase, so a
+// misspelled column fails there, with its line, and never in a request.
+var (
+	notesTable = pg.NewTable[Note]("notes")
+[[- if .Auth]]
+	findNote   = pg.NewQuery[Note](`SELECT id, author_id, title, body, created_at, updated_at FROM notes WHERE id = $1 AND author_id = $2`)
+	notesOf    = pg.NewFeed[Note](`SELECT id, author_id, title, body, created_at, updated_at FROM notes WHERE author_id = $1`, pg.Desc("id"))
+	updateNote = pg.NewQuery[Note](`UPDATE notes SET title = $3, body = $4, updated_at = now() WHERE id = $1 AND author_id = $2
+		RETURNING id, author_id, title, body, created_at, updated_at`)
+	deleteNote = pg.NewStatement(`DELETE FROM notes WHERE id = $1 AND author_id = $2`)
+[[- else]]
+	findNote   = pg.NewQuery[Note](`SELECT id, title, body, created_at, updated_at FROM notes WHERE id = $1`)
+	allNotes   = pg.NewFeed[Note](`SELECT id, title, body, created_at, updated_at FROM notes`, pg.Desc("id"))
+	updateNote = pg.NewQuery[Note](`UPDATE notes SET title = $2, body = $3, updated_at = now() WHERE id = $1
+		RETURNING id, title, body, created_at, updated_at`)
+	deleteNote = pg.NewStatement(`DELETE FROM notes WHERE id = $1`)
+[[- end]]
+)
+
+// Notes holds what the notes handlers need; its methods are the handlers, registered in newApp.
+type Notes struct {
+	db pg.DB
+}
+
+// NoteBody is what a client sends to write a note.
+type NoteBody struct {
+	Title Title
+	Body  Text
+}
+
+// CreateNote is the Input of POST /notes: each section is named for where it is read from.
+type CreateNote struct {
+[[- if .Auth]]
+	User User // the signed-in user, from the session
+[[- end]]
+	Body NoteBody
+}
+
+func (h *Notes) Create(ctx context.Context, in CreateNote) (bites.Created[Note], error) {
+	n, err := notesTable.Insert(ctx, h.db, Note{[[if .Auth]]AuthorID: in.User.ID, [[end]]Title: string(in.Body.Title), Body: string(in.Body.Body)})
+	if err != nil {
+		return bites.Created[Note]{}, err
+	}
+	return bites.Created[Note]{Body: n, Location: "/notes/" + strconv.FormatInt(n.ID, 10)}, nil
+}
+
+// ListQuery is the query of a page of notes: ?after= is the next cursor of the page before, and
+// ?limit= is 1 to 200.
+type ListQuery struct {
+	After bites.Opt[pg.Cursor]
+	Limit pg.Limit
+}
+
+func (ListQuery) Defaults() map[string]string { return map[string]string{"Limit": "50"} }
+
+type ListNotes struct {
+[[- if .Auth]]
+	User  User
+[[- end]]
+	Query ListQuery
+}
+
+// List answers a page of notes, newest first, and the cursor of the next page, absent on the last.
+func (h *Notes) List(ctx context.Context, in ListNotes) (pg.Items[Note], error) {
+[[- if .Auth]]
+	return notesOf.Fetch(ctx, h.db, in.Query.After, in.Query.Limit, in.User.ID)
+[[- else]]
+	return allNotes.Fetch(ctx, h.db, in.Query.After, in.Query.Limit)
+[[- end]]
+}
+
+type GetNote struct {
+[[- if .Auth]]
+	User User
+[[- end]]
+	Path struct{ ID int64 }
+}
+
+// Get answers one note; a note that does not exist[[if .Auth]], or is another user's,[[end]] is a 404.
+func (h *Notes) Get(ctx context.Context, in GetNote) (Note, error) {
+	return findNote.One(ctx, h.db, in.Path.ID[[if .Auth]], in.User.ID[[end]])
+}
+
+type UpdateNote struct {
+[[- if .Auth]]
+	User User
+[[- end]]
+	Path struct{ ID int64 }
+	Body NoteBody
+}
+
+func (h *Notes) Update(ctx context.Context, in UpdateNote) (Note, error) {
+	return updateNote.One(ctx, h.db, in.Path.ID[[if .Auth]], in.User.ID[[end]], string(in.Body.Title), string(in.Body.Body))
+}
+
+type DeleteNote struct {
+[[- if .Auth]]
+	User User
+[[- end]]
+	Path struct{ ID int64 }
+}
+
+func (h *Notes) Delete(ctx context.Context, in DeleteNote) (bites.NoContent, error) {
+	n, err := deleteNote.Exec(ctx, h.db, in.Path.ID[[if .Auth]], in.User.ID[[end]])
+	if err != nil {
+		return bites.NoContent{}, err
+	}
+	if n == 0 {
+		return bites.NoContent{}, bites.NotFound("no such note")
+	}
+	return bites.NoContent{}, nil
+}

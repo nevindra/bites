@@ -1,0 +1,70 @@
+# [[.Name]]
+
+An HTTP/JSON API in Go 1.27 on [bites](https://github.com/nevindra/bites), a framework in which a handler's types are the contract, with Postgres through `modules/pg`. It was written by `bites new[[if .Auth]] -auth[[end]]`; every file is this application's own.
+
+## Commands
+
+```sh
+docker compose up -d                       # Postgres on localhost:5432
+export TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres
+go test ./...                              # the tests make a database [[.DBName]]_test of their own, from the migrations
+go vet ./...
+APP_DATABASE_URL=postgres://postgres:postgres@localhost:5432/[[.DBName]] [[if .Auth]]APP_SESSION_KEY=$(openssl rand -hex 32) APP_SIGN_KEY=$(openssl rand -hex 32) [[end]]go run .
+```
+
+The migrations run when the app starts, before it serves: there is no separate migrate command. Without `TEST_DATABASE_URL` the tests that need Postgres skip, saying so; a change is done when `go vet ./...` is clean and `go test ./...` passes **with** the database.
+
+## Layout
+
+| File | What it holds |
+|---|---|
+| `main.go` | `Settings` (read by `config.Load` from `APP_*` variables and flags), the pool, the migrations, `pg.Check`, the Services, `app.Run` |
+| `app.go` | `Deps` and `newApp`: the middleware and **every route, with its policy**, in one function |
+| `notes.go` | the example resource: its row type, its declared statements, its Inputs and its handlers |
+[[- if .Auth]]
+| `auth.go` | sign-up, sign-in, sign-out (here and everywhere), the password reset, the `User` Provider and the `signedIn` policy |
+[[- end]]
+| `migrations/NNNN_words.sql` | the schema, one numbered file per change |
+| `*_test.go` | one test file beside each file it tests; `main_test.go` holds `TestMain`, `testDB` and the checks of the whole app |
+
+One resource is one file and its test. When a resource grows past a file, it moves to `internal/<name>/` as a package with the same parts.
+
+## The rules a change keeps
+
+Each rule is held by the framework, by a test or by the start of the app; the message that refuses a change says what to do instead, so read it and do that.
+
+1. **One Input struct per handler.** A handler is `func(ctx context.Context, in X) (T, error)`, and `X` names where each field comes from by its section: `Path`, `Query`, `Header`, `Cookie`, `Body`, or a provided type such as [[if .Auth]]`User`[[else]]a `User`[[end]]. A field's own type carries its rule (`Length`, `Range`, `Format`, `Pattern`, `Check` methods); rules across fields are a `Validate() error` method. A plain field is required; `bites.Opt[T]` may be absent.
+2. **The answer is the return value.** Return the value, a wrapper (`bites.Created`, `bites.NoContent`, `bites.OK` with `Cookies`), or an error: `bites.NotFound`, `bites.Forbidden`, `bites.Conflict`, `bites.Invalid("body.title", "...")`. A `pg` error is already the right answer: no row is a 404, a unique violation a 409, a foreign key a 422. Any other error is a 500 whose text goes to the log, never to the client.
+3. **Every route states who may call it**: `bites.Policy(fn)` or `bites.Public()`, on the route or on its group in `newApp`. A route that states neither stops the app at start.[[if .Auth]] A route for a signed-in user goes on a group with `bites.Policy(signedIn)`; a check that needs the row (only the author may edit) is in the handler, which answers 404 for a row that is not the caller's, as `notes.go` does.[[end]]
+4. **SQL is declared at package level** with `pg.NewQuery[T]`, `pg.NewStatement`, `pg.NewTable[T]`, `pg.NewFeed[T]` or `pg.NewPage[T]`, and its text is fixed: a varying filter is in the SQL (`$2::text IS NULL OR status = $2`). `pg.Check` prepares every declaration at start, and `TestEveryStatementFitsTheDatabase` in the tests, so a misspelled column fails with its line. Statements that must happen together run in `pg.Tx`.
+5. **The schema changes by a new migration file**, the next number: a file that has run is never edited (the app refuses to start on a changed one).
+6. **A Registration refusal is a panic at start** naming the route, the field and the file and line, with what to change. `TestTheAppRegisters` builds the app, so `go test` shows it first.
+7. **Settings are fields of `Settings`**, read from `APP_<NAME>` or `-<name>`; a password, key or URL with a password is a `config.Secret`, printed as `[redacted]`. A misspelled variable stops the start.
+8. **Every value a handler receives is its own**: keep it, send it to a goroutine. Work that outlives the request takes `context.WithoutCancel(ctx)`, since the request's context ends with it.
+9. **A test is named as a sentence about behaviour** (`TestANoteWithAnEmptyTitleIsA400NamingTheField`), runs through `bitetest.Start` on `newApp`, and gets a transaction of its own from `testDB(t)`, rolled back at its end, so it calls `t.Parallel()`.
+
+## Adding a resource
+
+The skill `.agents/skills/add-a-resource` has the steps. In short: a migration, a file with the row type, the declared statements and the handlers, its routes with their policy in `newApp`, and a test file; done when `go test ./...` passes with `TEST_DATABASE_URL` set.
+[[- if .Auth]]
+
+## Signing in
+
+`auth.go` is the application's code, changed like any other file. A session is a cookie (`__Host-session`) for 30 days from its last use, kept in Postgres by `pgsession`, so a sign-out ends it at once; `CSRF` refuses the cookie from any origin not in `APP_ORIGINS`. Sign-in has 5 tries a minute per account and 20 a minute per client address, kept in Postgres for every instance.
+
+- **The reset link is logged, not sent**: replace `deliverReset` in `main.go` with your mail provider (bites sends no mail). The link opens `APP_RESET_PAGE` with a signed query; that page posts `{"password": ...}` to `/auth/password-reset/confirm` with the same query. It works for 30 minutes and dies when the password changes.
+- **A role** (an admin) is a column of `users`, a field of `User` read in the `User` Provider, and a policy beside `signedIn` that returns `bites.Forbidden` for a user without it.
+- **A front end on another origin** needs `bites.CORS` with `Credentials` before `CSRF` in `newApp`, and its origin in `APP_ORIGINS`.
+[[- end]]
+
+## The bites documentation of this version
+
+The version in `go.mod` is the one to read, not the latest one on the web:
+
+```sh
+go doc github.com/nevindra/bites                # every name of the core; go doc github.com/nevindra/bites.App.Get for one
+go doc github.com/nevindra/bites/modules/pg     # and modules/config, modules/pgmigrate[[if .Auth]], modules/password, modules/pgsession[[end]]
+ls "$(go list -m -f '{{.Dir}}' github.com/nevindra/bites)/docs/guide"   # the guides: one task each
+```
+
+Start at the guide of the task: `database.md`, `migrations.md`, `policies.md`, `validation.md`, `errors.md`, `testing.md`, `security.md`, `configuration.md`, `deploying.md`, `new-application.md`. A guide says how, `docs/reference/` what each name is, and `docs/design/` and `docs/adr/` why.

@@ -161,6 +161,7 @@ func main() {
 		opts = append(opts, bites.WithObserver(bites.AccessLog(bites.AccessLogOptions{Logger: quiet})))
 	}
 	app := bites.New(opts...)
+	app.Public()
 	mw := routeMiddleware()
 	switch os.Getenv("BITES_VARIANT") {
 	case "prov":

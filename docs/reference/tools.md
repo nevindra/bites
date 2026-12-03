@@ -1,10 +1,23 @@
 # Tools
 
-**The two programs in the repository that build documentation, `bites-doc` for the API document's prose and `bites-site` for the static site, with their flags and what they refuse.**
+**The programs of the repository: `bites new`, which writes a new application, `bites-doc` for the API document's prose and `bites-site` for the static site, with their flags and what they refuse.**
 
-**Guide:** [doc comments](../guide/doc-comments.md) and [the documentation site](../guide/documentation-site.md) · **Design:** [Documentation tooling](../design/docs-tooling.md)
+**Guide:** [a new application](../guide/new-application.md), [doc comments](../guide/doc-comments.md) and [the documentation site](../guide/documentation-site.md) · **Design:** [New applications](../design/new-application.md), [Documentation tooling](../design/docs-tooling.md)
 
-Both use the standard library only and live in the core module, so `go run github.com/nevindra/bites/cmd/bites-doc` works from any project that requires it, and `go run ./cmd/bites-site` from the repository. They are programs, not packages: no Go API is promised.
+All three use the standard library only and live in the core module, so `go install github.com/nevindra/bites/cmd/bites@<version>` and `go run github.com/nevindra/bites/cmd/bites-doc` work from anywhere, and `go run ./cmd/bites-site` from the repository. They are programs, not packages: no Go API is promised.
+
+### `bites new`
+
+```text
+bites new [-auth] [-local path] <module-path> [dir]
+```
+
+Writes a new application into `dir`, the last element of the module path when it is not given ([ADR 0103](../adr/0103-bites-new-writes-an-application-that-builds-tests-and-tells-an-agent-its-rules.md)): `main.go`, `app.go`, the example resource `notes.go`, the migrations, the tests, `AGENTS.md`, `CLAUDE.md`, the skills under `.agents/skills/`, a `Dockerfile`, `compose.yaml`, a CI workflow, `README.md`, `.gitignore` and `.dockerignore`. It prints each file and the next commands, starting with `go mod tidy`, and runs none of them.
+
+- `-auth` also writes `auth.go`, `auth_test.go` and the `users` migration: sign-up, sign-in, sign-out here and everywhere, and a password reset ([ADR 0104](../adr/0104-bites-new-auth-writes-sign-in-and-a-password-reset-as-the-applications-own-code.md)).
+- `-local path` requires the core and each module at `v0.0.0` with a `replace` line to the checkout at `path`. Without it, `go.mod` requires the core at the version the binary was built from, and `go mod tidy` adds the modules at their latest.
+- A flag may come before or after the arguments, written with one dash or two.
+- It exits 2, with the usage, for no module path, a module path `go mod init` would not take, more than two arguments, an unknown flag or subcommand, a `-local` that is not a bites checkout, and a binary built from a checkout (version `(devel)` or `+dirty`) without `-local`. It exits 1, writing nothing, for a directory that exists and is not empty.
 
 ### `bites-doc`
 

@@ -1,0 +1,340 @@
+package main
+
+// Signing up, in and out, and resetting a password. This is the application's code, written by
+// bites new -auth and changed like any other file: it uses the password module to hash, the
+// sessions of bites to remember a browser, the rate limiter to slow a guesser, and a signed link
+// for the reset (ADR 0104).
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"log/slog"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"[[.Core]]"
+	"[[.Core]]/modules/password"
+	"[[.Core]]/modules/pg"
+)
+
+// User is the signed-in user as handlers and clients see it: never the password hash.
+type User struct {
+	ID        int64
+	Email     string
+	CreatedAt time.Time
+}
+
+// Account is a row of the users table, with the hash that only this file reads.
+type Account struct {
+	ID           int64 `db:",default"`
+	Email        string
+	PasswordHash string
+	CreatedAt    time.Time `db:",default"`
+}
+
+// User is the account as a handler may see it.
+func (a Account) User() User { return User{ID: a.ID, Email: a.Email, CreatedAt: a.CreatedAt} }
+
+// Login is what a session keeps: the user it signed in. SessionOwner lets RevokeOwner find every
+// session of one user, for "sign out everywhere" and a password change.
+type Login struct {
+	UserID int64
+}
+
+func (l Login) SessionOwner() string { return owner(l.UserID) }
+
+func owner(id int64) string { return strconv.FormatInt(id, 10) }
+
+// Email is an email address, up to 254 characters; the framework checks its form.
+type Email string
+
+func (Email) Format() string           { return "email" }
+func (Email) Length() (min, max int)   { return 3, 254 }
+func (e Email) normal() string         { return strings.ToLower(string(e)) }
+
+// Password is a password of 8 to 256 characters, so a long one is a 400 naming the field and
+// never reaches the hasher.
+type Password string
+
+func (Password) Length() (min, max int) { return 8, 256 }
+
+var (
+	accounts       = pg.NewTable[Account]("users")
+	accountByEmail = pg.NewQuery[Account](`SELECT id, email, password_hash, created_at FROM users WHERE email = $1`)
+	userByID       = pg.NewQuery[User](`SELECT id, email, created_at FROM users WHERE id = $1`)
+	lockAccount    = pg.NewQuery[Account](`SELECT id, email, password_hash, created_at FROM users WHERE id = $1 FOR UPDATE`)
+	setPassword    = pg.NewStatement(`UPDATE users SET password_hash = $2 WHERE id = $1`)
+)
+
+// resetLife is how long a password reset link works.
+const resetLife = 30 * time.Minute
+
+// Auth holds what the sign-in handlers need; its methods are the handlers and the User Provider.
+type Auth struct {
+	db         pg.DB
+	passwords  *password.Hasher
+	sessions   *bites.Sessions[Login]
+	signer     *bites.Signer
+	perAccount *bites.RateLimiter
+	now        func() time.Time
+	resetPage  string
+	deliver    func(ctx context.Context, email, link string) error
+	log        *slog.Logger
+}
+
+func newAuth(app *bites.App, d Deps) *Auth {
+	log := d.Logger
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Auth{
+		db:        d.DB,
+		passwords: &password.Hasher{},
+		// A session lives 30 days from its last use, and a sign-out or a password change ends it at
+		// once, since the store keeps it on the server.
+		sessions: bites.NewSessions[Login](bites.SessionOptions{
+			Keys:         [][]byte{d.SessionKey},
+			Store:        d.Sessions,
+			MaxAge:       30 * 24 * time.Hour,
+			RefreshAfter: 24 * time.Hour,
+		}),
+		signer:     bites.NewSigner(d.SignKey),
+		perAccount: bites.NewRateLimiter(bites.RateLimitOptions{Limit: 5, Period: time.Minute, Store: d.AccountLimits, Name: "auth-account"}),
+		now:        app.Clock().Now,
+		resetPage:  d.ResetPage,
+		deliver:    d.DeliverReset,
+		log:        log,
+	}
+}
+
+// User is the Provider of the signed-in User: a request with no session, or whose user is gone, is
+// a 401. It reads the user on every request, so a deleted account is signed out everywhere at once.
+func (a *Auth) User(ctx context.Context, _ bites.Request, deps struct{ Session bites.Session[Login] }) (User, error) {
+	if deps.Session.IsNew() {
+		return User{}, bites.Unauthorized("sign in first")
+	}
+	u, err := userByID.One(ctx, a.db, deps.Session.Value.UserID)
+	if errors.Is(err, pg.ErrNotFound) {
+		return User{}, bites.Unauthorized("sign in first")
+	}
+	return u, err
+}
+
+// signedIn is the policy of the routes for a signed-in user. Asking for the User is the check: the
+// User Provider has already answered 401 to a request without a session.
+func signedIn(context.Context, bites.Request, struct{ User User }) error { return nil }
+
+// Credentials are what a client sends to sign up and to sign in.
+type Credentials struct {
+	Email    Email
+	Password Password
+}
+
+type SignUp struct {
+	Session bites.Session[Login]
+	Body    Credentials
+}
+
+// SignUp makes an account and signs it in. An email that has an account is a 409 naming the
+// constraint users_email_key: a sign-up cannot help telling that the address is taken, so the
+// limit by address on the route is what slows a list being checked.
+func (a *Auth) SignUp(ctx context.Context, in SignUp) (bites.Created[User], error) {
+	hash, err := a.passwords.Hash(ctx, string(in.Body.Password))
+	if err != nil {
+		return bites.Created[User]{}, err
+	}
+	acct, err := accounts.Insert(ctx, a.db, Account{Email: in.Body.Email.normal(), PasswordHash: hash})
+	if err != nil {
+		return bites.Created[User]{}, err
+	}
+	cookie, err := in.Session.Renew(ctx, Login{UserID: acct.ID})
+	if err != nil {
+		return bites.Created[User]{}, err
+	}
+	return bites.Created[User]{Body: acct.User(), Location: "/auth/me", Cookies: []bites.Cookie{cookie}}, nil
+}
+
+type SignIn struct {
+	Session bites.Session[Login]
+	Body    Credentials
+}
+
+// errSignIn is the one answer to a wrong password and to an email with no account, so the answer
+// does not tell which.
+var errSignIn = bites.Unauthorized("the email or the password is wrong")
+
+// SignIn checks the password and starts a new session. An email with no account takes as long as a
+// wrong password (CheckNone) and gets the same 401; each account has 5 tries a minute.
+func (a *Auth) SignIn(ctx context.Context, in SignIn) (bites.OK[User], error) {
+	email := in.Body.Email.normal()
+	if err := a.perAccount.Allow(ctx, "sign-in:"+email); err != nil {
+		return bites.OK[User]{}, err
+	}
+	acct, err := accountByEmail.One(ctx, a.db, email)
+	if errors.Is(err, pg.ErrNotFound) {
+		if _, err := a.passwords.CheckNone(ctx, string(in.Body.Password)); err != nil {
+			return bites.OK[User]{}, err
+		}
+		return bites.OK[User]{}, errSignIn
+	}
+	if err != nil {
+		return bites.OK[User]{}, err
+	}
+	res, err := a.passwords.Check(ctx, string(in.Body.Password), acct.PasswordHash)
+	if err != nil {
+		return bites.OK[User]{}, err // the stored hash is damaged: a 500, logged
+	}
+	if !res.OK {
+		return bites.OK[User]{}, errSignIn
+	}
+	if res.Rehash {
+		// The hash was made with weaker parameters than this release's: store a new one. A failure
+		// is logged and the sign-in goes on, since the password was right.
+		hash, err := a.passwords.Hash(ctx, string(in.Body.Password))
+		if err == nil {
+			_, err = setPassword.Exec(ctx, a.db, acct.ID, hash)
+		}
+		if err != nil {
+			a.log.WarnContext(ctx, "the password hash was not upgraded", "user", acct.ID, "error", err)
+		}
+	}
+	// Renew gives the session a new id, so an id planted in the browser before the sign-in is not
+	// the one that is signed in.
+	cookie, err := in.Session.Renew(ctx, Login{UserID: acct.ID})
+	if err != nil {
+		return bites.OK[User]{}, err
+	}
+	return bites.OK[User]{Body: acct.User(), Cookies: []bites.Cookie{cookie}}, nil
+}
+
+// Me answers the signed-in user.
+func (a *Auth) Me(ctx context.Context, in struct{ User User }) (User, error) {
+	return in.User, nil
+}
+
+type SignOut struct {
+	Session bites.Session[Login]
+}
+
+// SignOut ends this session: the store forgets it, so a copy of the cookie opens nothing.
+func (a *Auth) SignOut(ctx context.Context, in SignOut) (bites.NoContent, error) {
+	cookie, err := in.Session.Clear(ctx)
+	if err != nil {
+		return bites.NoContent{}, err
+	}
+	return bites.NoContent{Cookies: []bites.Cookie{cookie}}, nil
+}
+
+type SignOutEverywhere struct {
+	User    User
+	Session bites.Session[Login]
+}
+
+// SignedOut says how many sessions a sign-out ended.
+type SignedOut struct {
+	Sessions int
+}
+
+// SignOutEverywhere ends every session of the user, on every device, this one included.
+func (a *Auth) SignOutEverywhere(ctx context.Context, in SignOutEverywhere) (bites.OK[SignedOut], error) {
+	n, err := a.sessions.RevokeOwner(ctx, owner(in.User.ID))
+	if err != nil {
+		return bites.OK[SignedOut]{}, err
+	}
+	cookie, err := in.Session.Clear(ctx)
+	if err != nil {
+		return bites.OK[SignedOut]{}, err
+	}
+	return bites.OK[SignedOut]{Body: SignedOut{Sessions: n}, Cookies: []bites.Cookie{cookie}}, nil
+}
+
+type RequestReset struct {
+	Body struct{ Email Email }
+}
+
+// ResetRequested is the answer to every reset request, whatever the email.
+type ResetRequested struct {
+	Message string
+}
+
+// RequestReset hands a reset link to the owner of the email, when it has an account, and answers
+// the same 202 whether it has one or not. Each email may be asked for 5 times a minute.
+func (a *Auth) RequestReset(ctx context.Context, in RequestReset) (bites.Accepted[ResetRequested], error) {
+	answer := bites.Accepted[ResetRequested]{Body: ResetRequested{Message: "if an account has this email, a link to reset its password is on its way"}}
+	email := in.Body.Email.normal()
+	if err := a.perAccount.Allow(ctx, "reset:"+email); err != nil {
+		return bites.Accepted[ResetRequested]{}, err
+	}
+	acct, err := accountByEmail.One(ctx, a.db, email)
+	if errors.Is(err, pg.ErrNotFound) {
+		return answer, nil
+	}
+	if err != nil {
+		return bites.Accepted[ResetRequested]{}, err
+	}
+	// The link names the user and a stamp of the password hash it was made for, so it stops
+	// working when the password changes: once it has been used, or after any other change.
+	signed, err := a.signer.Sign("POST", "/auth/password-reset/confirm",
+		url.Values{"user": {owner(acct.ID)}, "stamp": {stamp(acct.PasswordHash)}}, a.now().Add(resetLife))
+	if err != nil {
+		return bites.Accepted[ResetRequested]{}, err
+	}
+	_, query, _ := strings.Cut(signed, "?")
+	if err := a.deliver(ctx, acct.Email, a.resetPage+"?"+query); err != nil {
+		// Logged, and the answer is still the 202: a 500 here would tell the client that the
+		// address has an account.
+		a.log.ErrorContext(ctx, "the password reset link was not delivered", "user", acct.ID, "error", err)
+	}
+	return answer, nil
+}
+
+// stamp is a short fingerprint of a password hash: it changes whenever the hash does.
+func stamp(hash string) string {
+	sum := sha256.Sum256([]byte(hash))
+	return hex.EncodeToString(sum[:12])
+}
+
+type ConfirmReset struct {
+	// Query is what the link carries besides its signature, which bites.SignedBy checked.
+	Query struct {
+		User  int64
+		Stamp string
+	}
+	Body struct{ Password Password }
+}
+
+// ConfirmReset sets the new password of a reset link and ends every session of the user. A link
+// whose password has changed since it was made, by this link or otherwise, is a 410.
+func (a *Auth) ConfirmReset(ctx context.Context, in ConfirmReset) (bites.NoContent, error) {
+	hash, err := a.passwords.Hash(ctx, string(in.Body.Password))
+	if err != nil {
+		return bites.NoContent{}, err
+	}
+	// The row is locked while the stamp is compared and the hash replaced, so two uses of one link
+	// at once change the password once and the other gets the 410.
+	err = pg.Tx(ctx, a.db, pg.TxOptions{}, func(tx pg.DB) error {
+		acct, err := lockAccount.One(ctx, tx, in.Query.User)
+		if errors.Is(err, pg.ErrNotFound) || (err == nil && stamp(acct.PasswordHash) != in.Query.Stamp) {
+			return bites.Gone("this link was used, or the password changed after it was sent: ask for a new one")
+		}
+		if err != nil {
+			return err
+		}
+		_, err = setPassword.Exec(ctx, tx, acct.ID, hash)
+		return err
+	})
+	if err != nil {
+		return bites.NoContent{}, err
+	}
+	// Every session ends, one opened by whoever knew the old password included. This runs after the
+	// commit: if it fails the answer is a 500 and the password is changed, so the user signs in
+	// with the new one and signs out everywhere.
+	if _, err := a.sessions.RevokeOwner(ctx, owner(in.Query.User)); err != nil {
+		return bites.NoContent{}, err
+	}
+	return bites.NoContent{}, nil
+}

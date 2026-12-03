@@ -112,6 +112,7 @@ func TestABodyReaderBodyOverMaxBodyIsA413ProblemJSONAsItArrivesAndBeforeContinue
 func TestABodyReaderClientThatTricklesIsA408WhenTheBodyTimeoutPasses(t *testing.T) {
 	clk := bitetest.NewClock()
 	app := bites.New(bites.WithClock(clk), bites.WithLogger(quietLog()))
+	app.Public()
 	app.Put("/files/{name}", sumBody, bites.MaxBody(1<<20), bites.BodyTimeout(10*time.Second))
 	srv := bitetest.Start(t, app)
 	c := srv.Dial("203.0.113.9:1")
@@ -256,6 +257,7 @@ func TestAByteSliceRouteWithAnEightMiBMaxBodyGetsADerivedBodyTimeoutThatIsLogged
 	clk := bitetest.NewClock()
 	lb := &logBuf{}
 	app := bites.New(bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil))))
+	app.Public()
 	echo := func(_ context.Context, in struct{ Body []byte }) (bites.Text, error) {
 		return bites.Text{Body: strconv.Itoa(len(in.Body))}, nil
 	}

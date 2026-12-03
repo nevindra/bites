@@ -417,12 +417,14 @@ func appendLabelValue(b []byte, v string) []byte {
 }
 
 // ServeMetrics answers GET path with what m counted, in the Prometheus text exposition format
-// (ADR 0060). Like the API document of OpenAPI it is a route of the app: app middleware runs
-// before it (put an auth check there, or serve it from a second App on an internal listener,
-// since one Metrics can be given to one app and served by another), it is observed like any
-// route, and it is not in the API document. It panics when m is nil, the path does not start
+// (ADR 0060). Like the API document of OpenAPI it is a route of the app: it states who may read
+// it like any route (ADR 0102), with Policy or Public in opts or on the app, and is refused with
+// neither; app middleware runs before it; it is observed like any route, and it is not in the
+// API document. To keep it off the public listener, serve it from a second App on an internal
+// one, since one Metrics can be given to one app and served by another. opts takes Policy,
+// Public, Provide, Override, Use and UseEach. It panics when m is nil, the path does not start
 // with a slash or has a wildcard, query or fragment, or a route is already at the path.
-func (a *App) ServeMetrics(path string, m *Metrics) {
+func (a *App) ServeMetrics(path string, m *Metrics, opts ...RouteOption) {
 	where := callerWhere()
 	label := "ServeMetrics " + path
 	fail := func(format string, args ...any) {
@@ -441,13 +443,13 @@ func (a *App) ServeMetrics(path string, m *Metrics) {
 	}
 	rt := a.addRoute("GET", path, label, where)
 	a.methods["GET"] = true
-	a.eachBuiltin(rt, BuiltinMetrics, path, label, where)
 	rt.serve = func(_ *App, ex *engine.Exchange, _ *router.Params, _ context.Context, _ *Request) {
 		r := ex.Respond(200)
 		r.Header("Content-Type", MetricsContentType)
 		b := r.Body()
 		*b = m.appendText(*b)
 	}
+	a.eachBuiltin(rt, BuiltinMetrics, path, label, where, opts)
 }
 
 // appendSockets writes the WebSocket families (ADR 0063), the routes sorted so that two scrapes of

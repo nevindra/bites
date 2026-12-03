@@ -24,6 +24,7 @@ type account struct {
 
 func accountApp(opts ...bites.Option) *bites.App {
 	app := bites.New(append([]bites.Option{bites.WithClock(bitetest.NewClock())}, opts...)...)
+	app.Public()
 	app.Get("/accounts/{id}", func(_ context.Context, in struct{ Path struct{ ID int64 } }) (account, error) {
 		if in.Path.ID == 0 {
 			return account{}, bites.NotFound("no such account")
@@ -109,6 +110,7 @@ func (f *exitTB) Fatalf(format string, args ...any) {
 
 func TestARequestAfterShutdownFailsSayingTheAppStoppedAndNamingWithShutdownDelay(t *testing.T) {
 	app := bites.New()
+	app.Public()
 	app.Get("/x", func(context.Context, struct{}) (bites.NoContent, error) { return bites.NoContent{}, nil })
 	tb := &exitTB{TB: t}
 	srv := bitetest.Start(tb, app)
@@ -131,6 +133,7 @@ func TestARequestAfterShutdownFailsSayingTheAppStoppedAndNamingWithShutdownDelay
 
 func TestDoReturnsTheAnswerAnAppGivesBeforeItHasReadTheBody(t *testing.T) {
 	app := bites.New(bites.WithClock(bitetest.NewClock()))
+	app.Public()
 	app.Post("/upload", func(context.Context, struct{ Body []byte }) (bites.NoContent, error) {
 		return bites.NoContent{}, nil
 	}, bites.MaxBody(1024))
@@ -143,6 +146,7 @@ func TestDoReturnsTheAnswerAnAppGivesBeforeItHasReadTheBody(t *testing.T) {
 
 func TestAHeaderGivenSeveralValuesIsSentAsThatManyLines(t *testing.T) {
 	app := bites.New(bites.WithClock(bitetest.NewClock()))
+	app.Public()
 	app.Get("/tags", func(_ context.Context, in struct{ Header struct{ XTag []string } }) ([]string, error) {
 		return in.Header.XTag, nil
 	})
@@ -155,6 +159,7 @@ func TestAHeaderGivenSeveralValuesIsSentAsThatManyLines(t *testing.T) {
 
 func TestOpenEventsReadsEachEventAndCommentAsTheAppSendsIt(t *testing.T) {
 	app := bites.New(bites.WithClock(bitetest.NewClock()))
+	app.Public()
 	publish := make(chan string)
 	app.Get("/events", func(context.Context, struct{}) (bites.SSE, error) {
 		return bites.SSE{Func: func(ctx context.Context, e bites.EventWriter) error {
@@ -189,6 +194,7 @@ func TestOpenEventsReadsEachEventAndCommentAsTheAppSendsIt(t *testing.T) {
 
 func TestOpenEventsOnAnAnswerThatIsNotAStreamFailsTheTestWithItsStatus(t *testing.T) {
 	app := bites.New(bites.WithClock(bitetest.NewClock()))
+	app.Public()
 	app.Get("/events", func(context.Context, struct{}) (bites.SSE, error) {
 		return bites.SSE{}, bites.Unauthorized("sign in")
 	})
@@ -211,6 +217,7 @@ type task struct {
 func TestJSONReadsNullOptAndDateAsTheAppWritesThem(t *testing.T) {
 	due, _ := bites.NewDate(2026, 12, 1)
 	app := bites.New(bites.WithClock(bitetest.NewClock()))
+	app.Public()
 	app.Get("/t", func(context.Context, struct{}) (task, error) {
 		return task{Title: "docs", Due: bites.NonNull(due), Note: bites.Some("soon")}, nil
 	})
@@ -229,6 +236,7 @@ type profile struct {
 
 func profileApp() *bites.App {
 	app := bites.New(bites.WithClock(bitetest.NewClock()))
+	app.Public()
 	app.Get("/profile/{id}", func(_ context.Context, in struct{ Path struct{ ID int64 } }) (profile, error) {
 		p := profile{DisplayName: "Ada"}
 		if in.Path.ID == 1 {
@@ -322,6 +330,7 @@ type order struct {
 // orderApp echoes the order it decoded, with the Content-Type it was sent with.
 func orderApp(opts ...bites.Option) *bites.App {
 	app := bites.New(append([]bites.Option{bites.WithClock(bitetest.NewClock())}, opts...)...)
+	app.Public()
 	app.Post("/orders", func(_ context.Context, in struct {
 		Header struct{ ContentType string }
 		Body   order
@@ -412,6 +421,7 @@ func (frame) Discriminator() string { return "type" }
 
 func TestRequestJSONWritesATaggedUnionByItsVariant(t *testing.T) {
 	app := bites.New(bites.WithClock(bitetest.NewClock()))
+	app.Public()
 	app.Post("/frames", func(_ context.Context, in struct{ Body frame }) (map[string]string, error) {
 		say, ok := in.Body.Say.Get()
 		return map[string]string{"say": fmt.Sprint(ok), "text": say.Text, "join": fmt.Sprint(in.Body.Join.IsSet())}, nil
@@ -426,6 +436,7 @@ func TestRequestJSONWritesATaggedUnionByItsVariant(t *testing.T) {
 
 func TestOpenEventsSendsItsRequestJSONAsDoDoes(t *testing.T) {
 	app := bites.New(bites.WithClock(bitetest.NewClock()))
+	app.Public()
 	app.Post("/watch", func(_ context.Context, in struct{ Body order }) (bites.SSE, error) {
 		return bites.SSE{Func: func(ctx context.Context, w bites.EventWriter) error {
 			return w.Send(bites.Event{Name: "hello", Data: in.Body.CustomerName})

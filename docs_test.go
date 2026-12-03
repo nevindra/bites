@@ -496,7 +496,7 @@ var importPaths = map[string]string{
 	"strings": "strings", "sync": "sync", "syscall": "syscall", "testing": "testing", "time": "time",
 	"embed": "embed", "atomic": "sync/atomic", "rand": "math/rand/v2", "sql": "database/sql", "x509": "crypto/x509",
 	"mime": "mime", "path": "path", "httptest": "net/http/httptest", "math": "math",
-	"netip": "net/netip", "template": "html/template", "uuid": "uuid", "subtle": "crypto/subtle", "sha256": "crypto/sha256", "hex": "encoding/hex", "hmac": "crypto/hmac",
+	"netip": "net/netip", "url": "net/url", "template": "html/template", "uuid": "uuid", "subtle": "crypto/subtle", "sha256": "crypto/sha256", "hex": "encoding/hex", "hmac": "crypto/hmac",
 }
 
 var selectorRe = regexp.MustCompile(`\b([a-z][a-z0-9]*)\.[A-Za-z_]`)

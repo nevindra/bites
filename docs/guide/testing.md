@@ -31,8 +31,8 @@ func slow(ctx context.Context, in struct{}) (User, error) {
 // newApp registers every route; main calls it too.
 func newApp(opts ...bites.Option) *bites.App {
 	app := bites.New(opts...)
-	app.Get("/users/{id}", getUser)
-	app.Get("/slow", slow, bites.Use(bites.Timeout(2*time.Second)))
+	app.Get("/users/{id}", getUser, bites.Public())
+	app.Get("/slow", slow, bites.Public(), bites.Use(bites.Timeout(2*time.Second)))
 	return app
 }
 ```
@@ -220,6 +220,7 @@ type Echo struct {
 func TestAWebSocketEchoesAMessageAndAnswersAClose(t *testing.T) {
 	clk := bitetest.NewClock()
 	app := bites.New(bites.WithClock(clk))
+	app.Public()
 	app.WebSocket("/echo", func(ctx context.Context, in struct{}, s *bites.Socket[Echo]) (bites.Inbox[Echo], error) {
 		return bites.Inbox[Echo]{
 			OnMessage: func(ctx context.Context, m Echo) error { return s.Send(m) },
@@ -291,6 +292,7 @@ import (
 func TestOrderEvents(t *testing.T) {
 	updates := make(chan string)
 	app := bites.New()
+	app.Public()
 	app.Get("/orders/{id}/events", func(_ context.Context, in struct{ Path struct{ ID int64 } }) (bites.SSE, error) {
 		return bites.SSE{Func: func(ctx context.Context, e bites.EventWriter) error {
 			if err := e.Comment("ready"); err != nil { // the test waits for this before it publishes
@@ -342,6 +344,7 @@ func TestReadinessFailsAndRequestsAreServedDuringTheShutdownDelay(t *testing.T) 
 		bites.WithHealth(bites.Health{Live: "/livez", Ready: "/readyz"}),
 		bites.WithShutdownDelay(5*time.Second),
 	)
+	app.Public()
 	app.Get("/orders", func(context.Context, struct{}) (bites.NoContent, error) { return bites.NoContent{}, nil })
 	srv := bitetest.Start(t, app)
 

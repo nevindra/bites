@@ -17,6 +17,7 @@ func TestTheCleanupStartRegistersLetsTheAppGoOnceItHasRun(t *testing.T) {
 	freed := make(chan struct{})
 	func() {
 		app := bites.New(bites.WithClock(NewClock()))
+		app.Public()
 		app.Get("/x", func(context.Context, struct{}) (struct{}, error) { return struct{}{}, nil })
 		runtime.AddCleanup(app, func(ch chan struct{}) { close(ch) }, freed)
 		srv := Start(rec, app)
@@ -42,6 +43,7 @@ func TestTheCleanupStartRegistersLetsTheAppGoOnceItHasRun(t *testing.T) {
 func TestCloseCalledByTheTestAndAgainByTheCleanupStopsTheServerOnce(t *testing.T) {
 	rec := &recorder{TB: t}
 	app := bites.New(bites.WithClock(NewClock()))
+	app.Public()
 	app.Get("/x", func(context.Context, struct{}) (struct{}, error) { return struct{}{}, nil })
 	srv := Start(rec, app)
 	srv.Close()

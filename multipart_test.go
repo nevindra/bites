@@ -737,9 +737,6 @@ type (
 	MPPlain struct {
 		Body bites.Multipart[struct{ Title string }]
 	}
-	MPSubFile struct {
-		Body bites.Submitted[struct{ Cover bites.FormFile }]
-	}
 	FormWithFile struct {
 		Body bites.Form[struct{ Cover bites.FormFile }]
 	}
@@ -912,6 +909,7 @@ func TestAFilesNameAndTypeSurviveTheReadingOfItsBytesWhateverItsSize(t *testing.
 
 func TestAFilesNameAndTypeSurviveTheReadingOfItsBytesOnARealSocket(t *testing.T) {
 	app := bites.New(bites.WithLimits(bites.Limits{UploadDir: t.TempDir()}))
+	app.Public()
 	registerNameForm(app)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

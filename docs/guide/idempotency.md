@@ -87,6 +87,7 @@ Send the same request twice with the same key and read `Idempotent-Replayed` on 
 func TestAChargeSentAgainIsAnsweredOnce(t *testing.T) {
 	clk := bitetest.NewClock()
 	app := bites.New(bites.WithClock(clk))
+	app.Public() // a test of the key, not of who may call
 	app.Post("/accounts/{account}/charges", charge, bites.Use(bites.NewIdempotency(bites.IdempotencyOptions{}).Middleware()))
 	srv := bitetest.Start(t, app)
 	send := func() bitetest.Response {

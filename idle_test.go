@@ -144,6 +144,7 @@ func idleMarginal(t *testing.T, useTLS, noPark, proxy bool, ceiling uint64) {
 		lopts = append(lopts, ProxyProtocol())
 	}
 	app := New(opts...)
+	app.Public()
 	app.Get("/ping/{id}", func(_ context.Context, in Ping) (Pong, error) { return Pong{ID: in.Path.ID}, nil })
 	if useTLS {
 		cfg := serverTLSConfig(t)

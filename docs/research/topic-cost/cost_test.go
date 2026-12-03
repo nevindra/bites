@@ -35,6 +35,7 @@ func heap() uint64 {
 func sockets(t *testing.T, n int) []*bites.Socket[frame] {
 	got := make(chan *bites.Socket[frame], n)
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	app.WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[frame]) (bites.Inbox[frame], error) {
 		got <- s
 		return bites.Inbox[frame]{}, nil

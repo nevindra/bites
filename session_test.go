@@ -52,6 +52,7 @@ func cartApp(t *testing.T, o bites.SessionOptions, extra ...func(*bites.App, *bi
 	t.Helper()
 	clk := bitetest.NewClock()
 	app := bites.New(bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	carts := bites.NewSessions[Cart](o)
 	app.Provide(carts.Load)
 	app.Post("/cart", addToCart)
@@ -451,6 +452,7 @@ func (l Login) SessionOwner() string { return l.UserID }
 func loginApp(t *testing.T, st bites.SessionStore) (*bitetest.Server, *bites.Sessions[Login]) {
 	t.Helper()
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	logins := bites.NewSessions[Login](bites.SessionOptions{Keys: [][]byte{key(1)}, Store: st})
 	app.Provide(logins.Load)
 	app.Post("/login/{user}", func(ctx context.Context, in struct {
@@ -691,6 +693,7 @@ func TestASlideThatRacesARevokeCreatesNothingAndLeavesTheSessionEnded(t *testing
 	clk := bitetest.NewClock()
 	var logs logBuf
 	app := bites.New(bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
+	app.Public()
 	logins := bites.NewSessions[Login](bites.SessionOptions{Keys: [][]byte{key(1)}, Store: st, MaxAge: 2 * time.Hour, RefreshAfter: time.Hour})
 	app.Provide(logins.Load)
 	app.Post("/login/{user}", func(ctx context.Context, in struct {

@@ -19,6 +19,7 @@ func limited(t *testing.T, register func(app *bites.App), opts ...bites.Option) 
 	t.Helper()
 	clk := bitetest.NewClock()
 	app := bites.New(append([]bites.Option{bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))}, opts...)...)
+	app.Public()
 	register(app)
 	app.Get("/users/{id}", getUser)
 	return bitetest.Start(t, app), clk

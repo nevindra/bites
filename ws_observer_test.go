@@ -205,6 +205,7 @@ func TestMetricsCountOpenSocketsAndClosesByReasonAndMissedPongsPerRoute(t *testi
 	clk := bitetest.NewClock()
 	e := newRoom()
 	app := bites.New(bites.WithClock(clk), bites.WithObserver(m), bites.WithLogger(slog.New(slog.NewTextHandler(&logBuf{}, nil))))
+	app.Public()
 	app.ServeMetrics("/metrics", m)
 	app.WebSocket("/rooms/{id}", e.join)
 	srv := bitetest.Start(t, app)

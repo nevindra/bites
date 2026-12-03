@@ -1,0 +1,186 @@
+// Command [[.Name]] serves the [[.Name]] API. AGENTS.md says how it is laid out and the rules a
+// change keeps.
+package main
+
+import (
+	"context"
+[[- if .Auth]]
+	"encoding/hex"
+[[- end]]
+	"embed"
+	"errors"
+	"flag"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net/netip"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"[[.Core]]"
+	"[[.Core]]/migrate"
+	"[[.Core]]/modules/config"
+	"[[.Core]]/modules/pg"
+	"[[.Core]]/modules/pgmigrate"
+[[- if .Auth]]
+	"[[.Core]]/modules/pgratelimit"
+	"[[.Core]]/modules/pgsession"
+[[- end]]
+)
+
+// Settings are what the app reads when it starts: each from a flag (-listen), the environment
+// (APP_LISTEN) or its default, in that order. A missing, malformed or misspelled setting stops the
+// start with a message naming it; a Secret is never printed.
+type Settings struct {
+	// Listen is the address the app serves on.
+	Listen string
+	// DatabaseURL is the Postgres URL, postgres://user:password@host:5432/database.
+	DatabaseURL config.Secret
+	// TrustedProxies are the networks of the load balancers in front of the app (10.0.0.0/8). Name
+	// them, or every client has the balancer's address and the limits by address limit them all
+	// together.
+	TrustedProxies bites.Opt[ []netip.Prefix]
+[[- if .Auth]]
+	// SessionKey seals the session cookies: 64 hexadecimal characters, openssl rand -hex 32.
+	SessionKey config.Secret
+	// SignKey signs the password reset links: 64 hexadecimal characters of its own.
+	SignKey config.Secret
+	// Origins are the origins of the pages that call the API with the session cookie; a request
+	// with the cookie from any other site is refused (CSRF).
+	Origins []string
+	// ResetPage is the page of your front end that a reset link opens: it shows a form for the new
+	// password and posts it to /auth/password-reset/confirm with the query it was opened with.
+	ResetPage string
+[[- end]]
+}
+
+// Defaults are the settings a development machine runs with.
+func (Settings) Defaults() map[string]string {
+	return map[string]string{
+		"Listen": ":8080",
+[[- if .Auth]]
+		"Origins":   "http://localhost:3000",
+		"ResetPage": "http://localhost:3000/reset-password",
+[[- end]]
+	}
+}
+
+// files are the migrations of the app's tables, numbered from 0001, applied in order at start.
+//
+//go:embed migrations/*.sql
+var files embed.FS
+
+// migrations is the app's set of migrations: a new table or column is a new file, never an edit
+// of one that has run.
+func migrations() migrate.Set {
+	sub, err := fs.Sub(files, "migrations")
+	if err != nil {
+		panic(err)
+	}
+	return migrate.FS("[[.DBName]]", sub)
+}
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	slog.SetDefault(logger) // the modules that log to the default log write JSON too
+	if err := run(logger); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Println(err)
+			return
+		}
+		logger.Error("the app stopped", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run(logger *slog.Logger) error {
+	s, err := config.Load[Settings](
+		config.Env("APP", os.Environ()),
+		config.Flags(os.Args[1:]),
+		config.SecretFiles(os.DirFS("/")),
+		config.Logger(logger),
+	)
+	if err != nil {
+		return err
+	}
+[[- if .Auth]]
+	sessionKey, err := key("session_key", s.SessionKey)
+	if err != nil {
+		return err
+	}
+	signKey, err := key("sign_key", s.SignKey)
+	if err != nil {
+		return err
+	}
+[[- end]]
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	pool, err := pg.Open(ctx, s.DatabaseURL.Reveal(), pg.Options{})
+	if err != nil {
+		return err
+	}
+[[- if .Auth]]
+	sessions := pgsession.New(pgsession.Options{Pool: pool, Log: logger})
+	accountLimits := pgratelimit.New(pgratelimit.Options{Pool: pool, Name: "auth-account", Log: logger})
+	addressLimits := pgratelimit.New(pgratelimit.Options{Pool: pool, Name: "auth-address", Log: logger})
+[[- end]]
+	// The tables first, once for every instance that starts together; then every declared
+	// statement is prepared against them, so a misspelled column stops the start, not a request.
+	if err := pgmigrate.Run(ctx, pool, migrations()[[if .Auth]], sessions.Migrations(), accountLimits.Migrations()[[end]]); err != nil {
+		return err
+	}
+	if err := pg.Check(ctx, pool); err != nil {
+		return err
+	}
+
+	app := newApp(Deps{
+		DB:             pool,
+		Logger:         logger,
+		TrustedProxies: s.TrustedProxies.Or(nil),
+[[- if .Auth]]
+		SessionKey:     sessionKey,
+		SignKey:        signKey,
+		Sessions:       sessions,
+		AccountLimits:  accountLimits,
+		AddressLimits:  addressLimits,
+		Origins:        s.Origins,
+		ResetPage:      s.ResetPage,
+		DeliverReset:   deliverReset(logger),
+[[- end]]
+	})
+	// Services start with the app and stop in reverse order, so the pool closes last.
+	app.Service(pg.Service(pool))
+[[- if .Auth]]
+	app.Service(sessions.Service())
+	app.Service(accountLimits.Service()) // one sweep covers the table both limits share
+[[- end]]
+	return app.Run(ctx, 25*time.Second, func() error { return app.Listen(s.Listen) })
+}
+[[- if .Auth]]
+
+// key reads a key of 32 bytes written as 64 hexadecimal characters. To rotate one, make the
+// setting a list and give every key to SessionOptions.Keys or NewSigner, the new one first.
+func key(name string, s config.Secret) ([]byte, error) {
+	k, err := hex.DecodeString(s.Reveal())
+	if err != nil || len(k) != 32 {
+		return nil, fmt.Errorf("%s: expected 64 hexadecimal characters (32 random bytes); make one with openssl rand -hex 32", name)
+	}
+	return k, nil
+}
+
+// deliverReset hands a password reset link to the person who asked for it.
+//
+// REPLACE THIS: bites sends no mail. This one only logs the link, which is what a development
+// machine needs and what production must not do: a log is read by more people than the owner of
+// the account. Send it with your mail provider's client, best from a job queue (modules/pgjobs),
+// since a send that takes longer for a known address tells a watcher the address has an account.
+func deliverReset(logger *slog.Logger) func(ctx context.Context, email, link string) error {
+	return func(ctx context.Context, email, link string) error {
+		logger.InfoContext(ctx, "password reset link: not sent, since bites sends no mail; replace deliverReset in main.go", "email", email, "link", link)
+		return nil
+	}
+}
+[[- end]]

@@ -104,6 +104,7 @@ func appCtx(t *testing.T) (context.Context, *bitetest.Clock) {
 	clk := bitetest.NewClock()
 	got := make(chan context.Context, 1)
 	app := bites.New(bites.WithClock(clk))
+	app.Public()
 	app.Service(bites.Service{Name: "clock", Start: func(c context.Context) error { got <- c; return nil }})
 	bitetest.Start(t, app)
 	select {
@@ -457,6 +458,7 @@ func TestARevokedOwnerIsSignedOutOnTheNextRequestThroughBites(t *testing.T) {
 	t.Parallel()
 	st, c, prefix := newStore(t)
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	logins := bites.NewSessions[Login](bites.SessionOptions{Keys: [][]byte{bytes.Repeat([]byte{7}, bites.SessionKeyLen)}, Store: st})
 	app.Provide(logins.Load)
 	app.Post("/login/{user}", func(ctx context.Context, in struct {

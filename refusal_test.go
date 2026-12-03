@@ -47,6 +47,10 @@ func (b refusalBroker) Accepts(string) error {
 func (refusalBroker) Publish(context.Context, string, []byte) error { return nil }
 func (refusalBroker) Subscribe(string, func([]byte), func()) func() { return func() {} }
 
+type signedClash struct {
+	Query struct{ Signature string }
+}
+
 func chanOut(context.Context, Empty) (chan int, error) { return nil, nil }
 
 func streamOut(context.Context, Empty) (bites.Stream, error)     { return bites.Stream{}, nil }
@@ -66,9 +70,6 @@ func okEventsOut(context.Context, Empty) (bites.OK[bites.Events[User]], error) {
 
 func fileOut(context.Context, Empty) (bites.File, error)     { return bites.File{}, nil }
 func filePtrOut(context.Context, Empty) (*bites.File, error) { return nil, nil }
-func okPageOut(context.Context, Empty) (bites.OK[bites.Page], error) {
-	return bites.OK[bites.Page]{}, nil
-}
 
 func okFileOut(context.Context, Empty) (bites.OK[bites.File], error) {
 	return bites.OK[bites.File]{}, nil
@@ -294,8 +295,6 @@ func provideMany(a *bites.App) {
 
 func ok[In any](context.Context, In) (struct{}, error) { return struct{}{}, nil }
 
-// okPage is ok for a route whose Input needs a Page answer.
-func okPage[In any](context.Context, In) (bites.Page, error) { return bites.Page{}, nil }
 
 // wsOK is the usual WebSocket handler of a row, short so gofmt keeps the row on one line.
 var wsOK = wsHandler[Empty, wsOut, wsMsg]
@@ -385,8 +384,6 @@ type (
 	BadEnum struct{ Query struct{ Kind emptyKind } }
 
 	FormOfInt  struct{ Body bites.Form[int] }
-	SubmittedOfInt struct{ Body bites.Submitted[int] }
-	SubmittedForm  struct{ Body bites.Submitted[struct{ N string }] }
 	FormOfOpt  struct{ Body bites.Form[bites.Opt[int]] }
 	FormNested struct {
 		Body bites.Form[struct{ Inner struct{ A string } }]
@@ -1066,11 +1063,7 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 		{"an interface in Body", func(a *bites.App) { here(); a.Post("/x", ok[BodyAny]) },
 			"POST /x: BodyAny.Body.Extra: a field of interface type cannot be decoded", false},
 		{"a Body that is a string", func(a *bites.App) { here(); a.Post("/x", ok[BodyString]) },
-			"POST /x: BodyString.Body is string; a Body is a struct, slice or map (read as JSON), []byte, Raw[T], Form[T], Multipart[T], Submitted[T], Upload or BodyReader", false},
-		{"a Submitted of an int", func(a *bites.App) { here(); a.Post("/x", okPage[SubmittedOfInt]) },
-			"POST /x: SubmittedOfInt.Body is a Submitted of int; a Submitted wraps a struct whose fields are the form fields", false},
-		{"a Submitted form on a route that answers no Page", func(a *bites.App) { here(); a.Post("/x", ok[SubmittedForm]) },
-			"POST /x: the Body is a Submitted form, whose mistakes the handler shows itself, but the handler returns struct {} and no Page to show the form in: return a Page (or a OneOf with one, such as OneOf2[SeeOther, Page]), or read the body as Form[T] and let the framework answer a bad form with the 400", false},
+			"POST /x: BodyString.Body is string; a Body is a struct, slice or map (read as JSON), []byte, Raw[T], Form[T], Multipart[T], Upload or BodyReader", false},
 		{"a Form of an int", func(a *bites.App) { here(); a.Post("/x", ok[FormOfInt]) },
 			"POST /x: FormOfInt.Body is a Form of int; a Form wraps a struct whose fields are the form fields", false},
 		{"a Form of an Opt", func(a *bites.App) { here(); a.Post("/x", ok[FormOfOpt]) },
@@ -1082,7 +1075,7 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 		{"a Form on a GET", func(a *bites.App) { here(); a.Get("/x", ok[FormOfInt]) },
 			"GET /x: FormOfInt.Body is a Body section, but a GET route has no request body", false},
 		{"a pointer to a Form", func(a *bites.App) { here(); a.Post("/x", ok[FormPtr]) },
-			"POST /x: FormPtr.Body is *bites.Form[struct { N string }]; a Body is a struct, slice or map (read as JSON), []byte, Raw[T], Form[T], Multipart[T], Submitted[T], Upload or BodyReader", false},
+			"POST /x: FormPtr.Body is *bites.Form[struct { N string }]; a Body is a struct, slice or map (read as JSON), []byte, Raw[T], Form[T], Multipart[T], Upload or BodyReader", false},
 		{"a Body that is an Opt of a scalar", func(a *bites.App) { here(); a.Post("/x", ok[BodyOpt]) },
 			"POST /x: BodyOpt.Body is Opt[string]; an Opt Body is a JSON body that may be absent, so it holds a struct, slice or map", false},
 		{"a Body that is an Opt of a Raw", func(a *bites.App) { here(); a.Post("/x", ok[BodyOptRaw]) },
@@ -1297,8 +1290,6 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			"POST /x: MPOfOpt.Body is a Multipart of Opt[int], but a Multipart wraps a struct whose fields are the form fields and files", false},
 		{"a Multipart route with no MaxBody", func(a *bites.App) { here(); a.Post("/x", ok[MPPlain]) },
 			"POST /x: MPPlain.Body has no MaxBody: how much a route may receive is the application's decision (an avatar wants 2 MiB, a video 2 GiB), so there is no default; give the route or its group MaxBody", false},
-		{"a Submitted with a file and no MaxBody", func(a *bites.App) { here(); a.Post("/x", okPage[MPSubFile]) },
-			"POST /x: MPSubFile.Body has no MaxBody: how much a route may receive is the application's decision (an avatar wants 2 MiB, a video 2 GiB), so there is no default; give the route or its group MaxBody", false},
 		{"a Multipart on a GET route", func(a *bites.App) { here(); a.Get("/x", ok[MPPlain], bites.MaxBody(1<<20)) },
 			"GET /x: MPPlain.Body is a Multipart on a GET route; a body is sent with POST, PUT or PATCH", false},
 		{"a FormFile in a Form", func(a *bites.App) { here(); a.Post("/x", ok[FormWithFile]) },
@@ -1365,8 +1356,6 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			"POST /x: MaxParts(0) is not a limit: it must be a positive number of parts", false},
 		{"a pointer to a File as the output", func(a *bites.App) { here(); a.Get("/x", filePtrOut) },
 			"GET /x: the handler returns *File; a File is returned by value, because the answer is built from its fields once", false},
-		{"a Page as the Body of a status wrapper", func(a *bites.App) { here(); a.Get("/x", okPageOut) },
-			"GET /x: Page is the Body of OK; a Page is the whole return type, not the body of a wrapper (its status, headers and cookies are its own fields)", false},
 		{"a File as the Body of a status wrapper", func(a *bites.App) { here(); a.Get("/x", okFileOut) },
 			"GET /x: File is the Body of OK; a File is the whole return type, not the body of a wrapper (its status and headers are its own fields)", false},
 		{"ServeTLS with a nil config", func(a *bites.App) { here(); a.ServeTLS(nil, nil) },
@@ -1656,21 +1645,25 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			"WithHealth: given twice (first at refusal_test.go:%d, again at refusal_test.go:%d): give one Health", true},
 		{"a route at the Live path of WithHealth is refused naming both", func(*bites.App) {
 			a := bites.New(bites.WithHealth(atFirst(bites.Health{Live: "/livez", Ready: "/readyz"})))
+			a.Public()
 			a.Get(at("/livez"), ok[Empty])
 		},
 			"GET /livez: /livez is the Live path of WithHealth (given at refusal_test.go:%[2]d), which is answered before any route, so this route would never run: give the route or Health.Live another path\n\tregistered at refusal_test.go:%[1]d", true},
 		{"a WebSocket route at the Ready path of WithHealth is refused naming both", func(*bites.App) {
 			a := bites.New(bites.WithHealth(atFirst(bites.Health{Live: "/livez", Ready: "/readyz"})))
+			a.Public()
 			a.WebSocket(at("/readyz"), wsOK)
 		},
 			"WebSocket /readyz: /readyz is the Ready path of WithHealth (given at refusal_test.go:%[2]d), which is answered before any route, so this route would never run: give the route or Health.Ready another path\n\tregistered at refusal_test.go:%[1]d", true},
 		{"a group route at the Live path of WithHealth is refused naming both", func(*bites.App) {
 			a := bites.New(bites.WithHealth(atFirst(bites.Health{Live: "/ops/livez"})))
+			a.Public()
 			a.Group("/ops").Get(at("/livez"), ok[Empty])
 		},
 			"GET /ops/livez: /ops/livez is the Live path of WithHealth (given at refusal_test.go:%[2]d), which is answered before any route, so this route would never run: give the route or Health.Live another path\n\tregistered at refusal_test.go:%[1]d", true},
 		{"the API document at the Ready path of WithHealth is refused naming both", func(*bites.App) {
 			a := bites.New(bites.WithHealth(atFirst(bites.Health{Ready: "/readyz"})))
+			a.Public()
 			a.OpenAPI(at("/readyz"), bites.Info{Title: "t", Version: "1"})
 		},
 			"OpenAPI /readyz: /readyz is the Ready path of WithHealth (given at refusal_test.go:%[2]d), which is answered before any route, so this route would never run: give the route or Health.Ready another path\n\tregistered at refusal_test.go:%[1]d", true},
@@ -1904,11 +1897,13 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			"Listen: ProxyProtocol is given but the app trusts no proxy, so no peer could send the header: name the balancers with WithTrustedProxies (ADR 0058)", false},
 		{"ProxyProtocol on a Unix socket whose peers are not trusted is refused", func(*bites.App) {
 			b := bites.New(bites.WithTrustedProxies(bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}))
+			b.Public()
 			b.ListenUnix("/nonexistent/x.sock", 0o660, at(bites.ProxyProtocol()))
 		},
 			"ListenUnix: ProxyProtocol on a Unix socket, but TrustedProxies.UnixSockets is false, so no peer on it could send the header: set UnixSockets, which trusts whoever the socket's permission bits let connect (ADR 0058)", false},
 		{"ProxyProtocol on a TCP listener when only Unix peers are trusted is refused", func(*bites.App) {
 			b := bites.New(bites.WithTrustedProxies(bites.TrustedProxies{UnixSockets: true}))
+			b.Public()
 			b.Listen("127.0.0.1:0", at(bites.ProxyProtocol()))
 		},
 			"Listen: ProxyProtocol on a TCP listener, but TrustedProxies has no Prefixes, so no peer on it could send the header: list the networks the balancer connects from (ADR 0058)", false},
@@ -2289,17 +2284,123 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			here(); a.Post("/x", ok[struct{ Body bites.Upload }], bites.MaxBody(1<<20), bites.Use(bites.NewIdempotency(bites.IdempotencyOptions{}).Middleware()))
 		},
 			"POST /x: Idempotency is on a route whose body is an Upload, a multipart form or a BodyReader, which is read part by part and cannot be compared whole: take Idempotency off this route, or have the client create the resource with a JSON request and send the file to it", false},
+		{"NewSigner with no key is refused at construction", func(*bites.App) { here(); bites.NewSigner() },
+			"NewSigner: no key is given: give at least one key of 32 random bytes (crypto/rand), kept outside the source", false},
+		{"NewSigner with a key that is not 32 bytes is refused at construction", func(*bites.App) { bites.NewSigner(at(key(1)[:16])) },
+			"NewSigner: key 1 is 16 bytes; a signing key is 32 random bytes", false},
+		{"NewSigner with a key of zeros is refused at construction", func(*bites.App) { bites.NewSigner(key(1), at(make([]byte, 32))) },
+			"NewSigner: key 2 is all zeros, a placeholder and not a key: generate 32 random bytes with crypto/rand", false},
+		{"NewSigner with the same key twice is refused at construction", func(*bites.App) { bites.NewSigner(key(1), at(key(1))) },
+			"NewSigner: key 2 is the same key as key 1", false},
+		{"SignedBy with a nil Signer is refused", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.SignedBy(nil)) },
+			"GET /x: SignedBy is given no Signer: make one with NewSigner(key) and give it here", false},
+		{"SignedBy with a Signer that has no key is refused", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.SignedBy(&bites.Signer{})) },
+			"GET /x: SignedBy is given no Signer: make one with NewSigner(key) and give it here", false},
+		{"SignedBy twice on a route is refused", func(a *bites.App) {
+			s := bites.NewSigner(key(1))
+			here(); a.Get("/x", ok[Empty], bites.SignedBy(s), bites.SignedBy(s))
+		},
+			"GET /x: SignedBy is given twice (a group may have given one): a route is checked by one Signer, so keep one SignedBy, and give its Signer the old key as a second key to rotate", false},
+		{"SignedBy on a route of a group that has it is refused", func(a *bites.App) {
+			s := bites.NewSigner(key(1))
+			g := a.Group("/g", bites.SignedBy(s))
+			here(); g.Get("/x", ok[Empty], bites.SignedBy(s))
+		},
+			"GET /g/x: SignedBy is given twice (a group may have given one): a route is checked by one Signer, so keep one SignedBy, and give its Signer the old key as a second key to rotate", false},
+		{"a Query section that reads the signature parameter of a signed route is refused", func(a *bites.App) {
+			here(); a.Get("/x", ok[signedClash], bites.SignedBy(bites.NewSigner(key(1))))
+		},
+			`GET /x: signedClash: the route is given SignedBy, whose URL carries a query parameter "signature" of its own, and the Query section or a Provider also reads "signature": rename that parameter, since the two would be one`, false},
+		{"a route that states no policy is refused, saying what to add", func(*bites.App) { b := bites.New(); here(); b.Get("/users/{id}", ok[idPathSection]) },
+			"GET /users/{id}: the route states no policy: add bites.Policy(fn) to say who may call it, or bites.Public() if anyone may; a group or the app can state it for all its routes (g.Policy(fn), app.Public())", false},
+		{"a route of a group that states no policy is refused", func(*bites.App) { b := bites.New(); g := b.Group("/g"); here(); g.Post("/x", ok[Empty]) },
+			"POST /g/x: the route states no policy: add bites.Policy(fn) to say who may call it, or bites.Public() if anyone may; a group or the app can state it for all its routes (g.Policy(fn), app.Public())", false},
+		{"a WebSocket route that states no policy is refused", func(*bites.App) { b := bites.New(); here(); b.WebSocket("/ws", wsOK) },
+			"WebSocket /ws: the route states no policy: add bites.Policy(fn) to say who may call it, or bites.Public() if anyone may; a group or the app can state it for all its routes (g.Policy(fn), app.Public())", false},
+		{"a Static route that states no policy is refused", func(*bites.App) { b := bites.New(); here(); b.Static("/assets", bites.Static{FS: fstest.MapFS{}}) },
+			"Static /assets: the route states no policy: add bites.Policy(fn) to say who may call it, or bites.Public() if anyone may; a group or the app can state it for all its routes (g.Policy(fn), app.Public())", false},
+		{"the API document's route that states no policy is refused", func(*bites.App) { b := bites.New(); here(); b.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"}) },
+			"OpenAPI /openapi.json: the route states no policy: give it bites.Policy(fn) to say who may read it, or bites.Public() if anyone may, after its other arguments, or state one for the whole app with app.Policy(fn) or app.Public() above it", false},
+		{"the metrics page that states no policy is refused", func(*bites.App) { b := bites.New(); here(); b.ServeMetrics("/metrics", bites.NewMetrics()) },
+			"ServeMetrics /metrics: the route states no policy: give it bites.Policy(fn) to say who may read it, or bites.Public() if anyone may, after its other arguments, or state one for the whole app with app.Policy(fn) or app.Public() above it", false},
+		{"an option that describes an operation, given to the API document's route, is refused", func(a *bites.App) { here(); a.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"}, bites.Summary("the doc")) },
+			"OpenAPI /openapi.json: an option that describes an operation (Summary, Description, OperationID, Tag, Deprecated, Undocumented) is not an option of a route the app registers for itself, which is not in the API document and has no Input: it takes Policy, Public, Provide, Override, Use and UseEach", false},
+		{"a nil policy as an option is refused", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.Policy[struct{}](nil)) },
+			"GET /x: Policy: the policy is nil: give the function that decides who may call the route, or Public() if anyone may", false},
+		{"a nil policy on the app is refused", func(*bites.App) { b := bites.New(); here(); b.Policy[struct{}](nil) },
+			"app: Policy: the policy is nil: give the function that decides who may call the route, or Public() if anyone may", false},
+		{"a nil policy on a group is refused", func(a *bites.App) { g := a.Group("/g"); here(); g.Policy[struct{}](nil) },
+			`group "/g": Policy: the policy is nil: give the function that decides who may call the route, or Public() if anyone may`, false},
+		{"Public and then Policy on one route is refused", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.Public(), bites.Policy(allowAll)) },
+			"GET /x: Policy: this scope also states Public (at refusal_test.go:%[1]d); a scope states who may call its routes (Policy) or that anyone may (Public), not both: keep the one you mean\n\tregistered at refusal_test.go:%[1]d", true},
+		{"Policy and then Public on one route is refused", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.Policy(allowAll), bites.Public()) },
+			"GET /x: Public: this scope also states Policy (at refusal_test.go:%[1]d); a scope states who may call its routes (Policy) or that anyone may (Public), not both: keep the one you mean\n\tregistered at refusal_test.go:%[1]d", true},
+		{"Public and Policy on the app are refused", func(*bites.App) { b := bites.New(); hereFirst(); b.Public(); here(); b.Policy(allowAll) },
+			"app: Policy: this scope also states Public (at refusal_test.go:%[2]d); a scope states who may call its routes (Policy) or that anyone may (Public), not both: keep the one you mean\n\tregistered at refusal_test.go:%[1]d", true},
+		{"a Public route in a group that states a policy is refused, saying where to register it", func(*bites.App) {
+			b := bites.New()
+			hereFirst(); g := b.Group("/admin", bites.Policy(allowAll))
+			here(); g.Post("/sign-in", ok[Empty], bites.Public())
+		},
+			"POST /admin/sign-in: Public: an enclosing scope states Policy (at refusal_test.go:%[2]d), and a route inside it cannot be opened: register this route outside that scope, on the app or on a group made with Public() (a group may have the same prefix: app.Group(prefix, bites.Public()))\n\tregistered at refusal_test.go:%[1]d", true},
+		{"a Public group inside an app that states a policy is refused", func(*bites.App) {
+			b := bites.New()
+			hereFirst(); b.Policy(allowAll)
+			here(); b.Group("/open", bites.Public())
+		},
+			`group "/open": Public: an enclosing scope states Policy (at refusal_test.go:%[2]d), and a route inside it cannot be opened: register this route outside that scope, on the app or on a group made with Public() (a group may have the same prefix: app.Group(prefix, bites.Public()))` + "\n\tregistered at refusal_test.go:%[1]d", true},
+		{"Group.Public inside a group that states a policy is refused", func(*bites.App) {
+			b := bites.New()
+			hereFirst(); g := b.Group("/admin", bites.Policy(allowAll)).Group("/open")
+			here(); g.Public()
+		},
+			`group "/admin/open": Public: an enclosing scope states Policy (at refusal_test.go:%[2]d), and a route inside it cannot be opened: register this route outside that scope, on the app or on a group made with Public() (a group may have the same prefix: app.Group(prefix, bites.Public()))` + "\n\tregistered at refusal_test.go:%[1]d", true},
+		{"a policy's dependency that no Provider covers is refused, naming the policy", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.Policy(needsUser)) },
+			"GET /x: Policy (at refusal_test.go:%[1]d) needs User, and no Provider of User covers this route\n\tregistered at refusal_test.go:%[1]d", true},
+		{"a Path section in a policy's dependencies is refused", func(a *bites.App) { here(); a.Get("/x/{id}", ok[Empty], bites.Policy(pathPolicy)) },
+			"GET /x/{id}: Policy: the dependency Path is a section a policy cannot read; a policy reads a Header, a Cookie or (on a route a browser opens without headers) a Query section, and the path and the body are the Input's, decoded after the policy has allowed the request: a check that needs the resource the route loads (its owner) belongs in the handler, which returns Forbidden", false},
+		{"a Body section in a policy's dependencies is refused", func(a *bites.App) { here(); a.Post("/x", ok[Empty], bites.Policy(bodyPolicy)) },
+			"POST /x: Policy: the dependency Body is a section a policy cannot read; a policy reads a Header, a Cookie or (on a route a browser opens without headers) a Query section, and the path and the body are the Input's, decoded after the policy has allowed the request: a check that needs the resource the route loads (its owner) belongs in the handler, which returns Forbidden", false},
+		{"a Query section in a policy's dependencies on a route a browser sends headers to is refused", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.Policy(queryPolicy)) },
+			"GET /x: Empty: Policy (at refusal_test.go:%[1]d) reads a Query section, which a policy may read only on a route a browser opens without headers of its own, a WebSocket route or one that answers SSE or Events: elsewhere send the value in a header, or ask for it in the Input\n\tregistered at refusal_test.go:%[1]d", true},
+		{"a policy whose dependencies are not a struct is refused", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.Policy(intPolicy)) },
+			"GET /x: Policy: the policy's dependencies are int; they must be a struct whose fields are the provided types it needs, or struct{} when it needs none", false},
+		{"an unexported dependency of a policy is refused", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.Policy(hiddenPolicy)) },
+			"GET /x: Policy: the dependency user is unexported, so nothing can fill it", false},
+		{"a route with more than 16 Providers and policies together is refused", func(a *bites.App) { here(); a.Get("/x", ok[Empty], seventeen()...) },
+			"GET /x: Empty needs 0 Providers and has 17 policies, 17 steps in all; a route runs at most 16 Providers and policies together: join policies that always go together into one function", false},
+		{"app Policy after a route is refused", func(*bites.App) {
+			b := bites.New()
+			b.Public()
+			hereFirst(); b.Get("/x", ok[Empty])
+			here(); b.Policy(allowAll)
+		},
+			"app: Policy is called after GET /x (at refusal_test.go:%[2]d) was registered, which was checked without it: move Policy above it\n\tregistered at refusal_test.go:%[1]d", true},
+		{"app Public after the API document's route is refused", func(*bites.App) {
+			b := bites.New()
+			hereFirst(); b.OpenAPI("/d", bites.Info{Title: "t", Version: "1"}, bites.Public())
+			here(); b.Public()
+		},
+			"app: Public is called after OpenAPI /d (at refusal_test.go:%[2]d) was registered, which was checked without it: move Public above it\n\tregistered at refusal_test.go:%[1]d", true},
+		{"group Policy after a route of the group is refused", func(a *bites.App) {
+			g := a.Group("/g")
+			hereFirst(); g.Get("/x", ok[Empty])
+			here(); g.Policy(allowAll)
+		},
+			`group "/g": Policy is called after GET /g/x (at refusal_test.go:%[2]d) was registered in this group, so it would not reach it: move Policy above it` + "\n\tregistered at refusal_test.go:%[1]d", true},
 		{"CSRF with no origin on an app with no list is refused when the app gets it", func(a *bites.App) { here(); a.Use(bites.CSRF(bites.CSRFOptions{})) },
 			`app: Use: CSRF: Origins is empty and the app has no list to take them from: list the full origins of the pages that send forms and scripts to this app ("https://app.example.com"), its own included, in CSRFOptions.Origins, or once for the app, WebSocket routes too, with WithAllowOrigins`, false},
 		{"CSRF with no origin on a route of an app with no list is refused at the route", func(a *bites.App) { here(); a.Post("/x", ok[Empty], bites.Use(bites.CSRF(bites.CSRFOptions{}))) },
 			`POST /x: CSRF: Origins is empty and the app has no list to take them from: list the full origins of the pages that send forms and scripts to this app ("https://app.example.com"), its own included, in CSRFOptions.Origins, or once for the app, WebSocket routes too, with WithAllowOrigins`, false},
 		{"CSRF with no origin on an app that allows any origin is refused when the app gets it", func(*bites.App) {
 			a := bites.New(bites.WithAllowAnyOrigin())
+			a.Public()
 			a.Use(at(bites.CSRF(bites.CSRFOptions{})))
 		},
 			"app: Use: CSRF: Origins is empty and the app's list is WithAllowAnyOrigin(), which would let every site send requests with the user's cookies: list the origins in CSRFOptions.Origins, or give the app WithAllowOrigins instead", false},
 		{"a WebSocket route listing an origin outside the app's list is refused", func(*bites.App) {
 			a := bites.New(bites.WithAllowOrigins(atFirst("https://app.example.com")))
+			a.Public()
 			a.WebSocket("/x", wsOK, at(bites.AllowOrigins("https://other.example")))
 		},
 			`WebSocket /x: AllowOrigins("https://other.example") is not in the app's list (WithAllowOrigins at refusal_test.go:%[2]d): add it there, or give the app no list and list origins per route
@@ -2727,6 +2828,7 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
 			a := bites.New(bites.WithClock(bitetest.NewClock()))
+			a.Public()
 			got := recoverMessage(func() { row.reg(a) })
 			if got == "" {
 				t.Fatal("registered without a panic")
@@ -3072,6 +3174,7 @@ func TestAJSONSchemaMethodThatCannotBeReadIsRefusedNamingWhatToChange(t *testing
 				}
 			}()
 			app := bites.New(c.opts...)
+			app.Public()
 			c.reg(app)
 		})
 	}

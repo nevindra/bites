@@ -1,0 +1,244 @@
+package pg
+
+import (
+	"context"
+	"fmt"
+	"reflect"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+// Table is a declared table that rows of T are inserted into and updated in, with SQL built from
+// T's fields. Make one with NewTable at package level; its zero value is not usable.
+type Table[T any] struct {
+	where string
+	name  string // as given: "users" or "app.users"
+	ref   string // quoted: "users" or "app"."users"
+	rt    *rowType
+	keys  []int    // the key fields, in declaration order
+	defs  []int    // the fields tagged default, in declaration order
+	sqls  sync.Map // kind and mask -> SQL
+	plans planCache
+}
+
+// NewTable declares the table name, which rows of T are written to, at package level so pg.Check
+// compares it with the database before the first request:
+//
+//	type User struct {
+//		ID        int64     `db:",default"` // the key: a field ID, or the fields tagged key
+//		Email     string
+//		CreatedAt time.Time `db:",default"` // left out while zero, so the column's default applies
+//	}
+//
+//	var users = pg.NewTable[User]("users")
+//
+// Every exported field of T is a column, named as in a query. The key is the fields tagged
+// db:",key", or else the field whose column is id; Update finds the row by it. A field tagged
+// db:",default" is left out of Insert and Update while it holds its zero value, so the column's
+// default applies on an insert and the stored value stays on an update; pg.Check refuses the tag
+// on a column that has no default.
+//
+// NewTable panics, naming the line, for a name that is not a lower-case SQL name or schema.name,
+// a T that cannot be a row (as NewQuery), and a T with no key.
+func NewTable[T any](name string) *Table[T] {
+	where := callerWhere() + " pg.NewTable[" + typeName[T]() + "](" + strconv.Quote(name) + ")"
+	schema, table, qualified := strings.Cut(name, ".")
+	if !isIdent(schema) || (qualified && !isIdent(table)) {
+		panic(fmt.Errorf("%s: the table name %q is not a lower-case SQL name or schema.name (letters, digits and _): Postgres folds an unquoted name to lower case, so give the name the table has", where, name))
+	}
+	t := &Table[T]{where: where, name: name, ref: quote(schema)}
+	if qualified {
+		t.ref += "." + quote(table)
+	}
+	t.rt = rowTypeFor[T](where)
+	if t.rt.scalar {
+		panic(fmt.Errorf("%s: %s is one value, not a row: give a struct whose exported fields are the table's columns", where, t.rt.t))
+	}
+	for i, f := range t.rt.fields {
+		if f.key {
+			t.keys = append(t.keys, i)
+		}
+		if f.def {
+			t.defs = append(t.defs, i)
+		}
+	}
+	if len(t.keys) == 0 {
+		if i, ok := t.rt.byCol["id"]; ok {
+			t.keys = []int{i}
+		}
+	}
+	if len(t.keys) == 0 {
+		panic(fmt.Errorf("%s: %s has no key, so Update cannot find its row: name the key field ID, or tag the key fields db:\",key\"", where, t.rt.t))
+	}
+	if len(t.defs) > 64 {
+		panic(fmt.Errorf("%s: %s has %d fields tagged default, more than 64", where, t.rt.t, len(t.defs)))
+	}
+	register(t)
+	return t
+}
+
+func (t *Table[T]) declaredAt() string { return t.where }
+
+func (t *Table[T]) statements() []stmt {
+	return []stmt{
+		{sql: t.insertSQL(0), rt: t.rt, table: &tableFacts{ref: t.ref, name: t.name, rt: t.rt}},
+		{sql: t.updateSQL(0), rt: t.rt},
+	}
+}
+
+// mask has a bit set for each default field left out because it is zero.
+func (t *Table[T]) mask(row reflect.Value) uint64 {
+	var m uint64
+	for b, i := range t.defs {
+		if row.FieldByIndex(t.rt.fields[i].index).IsZero() {
+			m |= 1 << b
+		}
+	}
+	return m
+}
+
+func (t *Table[T]) skipped(m uint64, i int) bool {
+	for b, d := range t.defs {
+		if d == i {
+			return m&(1<<b) != 0
+		}
+	}
+	return false
+}
+
+func (t *Table[T]) cached(kind byte, m uint64, build func() string) string {
+	key := uint64(kind)<<56 ^ m
+	if s, ok := t.sqls.Load(key); ok {
+		return s.(string)
+	}
+	s := build()
+	t.sqls.Store(key, s)
+	return s
+}
+
+func (t *Table[T]) insertSQL(m uint64) string {
+	return t.cached('i', m, func() string {
+		var cols, vals []string
+		for i, f := range t.rt.fields {
+			if t.skipped(m, i) {
+				continue
+			}
+			cols = append(cols, quote(f.column))
+			vals = append(vals, "$"+strconv.Itoa(len(vals)+1))
+		}
+		if len(cols) == 0 {
+			return "INSERT INTO " + t.ref + " DEFAULT VALUES RETURNING " + t.rt.columns("")
+		}
+		return "INSERT INTO " + t.ref + " (" + strings.Join(cols, ", ") + ") VALUES (" + strings.Join(vals, ", ") + ") RETURNING " + t.rt.columns("")
+	})
+}
+
+func (t *Table[T]) updateSQL(m uint64) string {
+	return t.cached('u', m, func() string {
+		var sets, where []string
+		n := 0
+		for i, f := range t.rt.fields {
+			if f.key || t.isKey(i) || t.skipped(m, i) {
+				continue
+			}
+			n++
+			sets = append(sets, quote(f.column)+" = $"+strconv.Itoa(n))
+		}
+		for _, i := range t.keys {
+			n++
+			where = append(where, quote(t.rt.fields[i].column)+" = $"+strconv.Itoa(n))
+		}
+		if len(sets) == 0 {
+			return ""
+		}
+		return "UPDATE " + t.ref + " SET " + strings.Join(sets, ", ") + " WHERE " + strings.Join(where, " AND ") + " RETURNING " + t.rt.columns("")
+	})
+}
+
+func (t *Table[T]) isKey(i int) bool {
+	for _, k := range t.keys {
+		if k == i {
+			return true
+		}
+	}
+	return false
+}
+
+// Insert writes v as a new row and returns the row as the database stored it (RETURNING every
+// column of T), so a key, a default and what a trigger set come back. A field tagged default is
+// left out while zero; a bites.Opt that is absent is NULL. A broken constraint is a
+// *ConstraintError: a duplicate a 409, a missing referred row a 422.
+func (t *Table[T]) Insert(ctx context.Context, db DB, v T) (T, error) {
+	row := reflect.ValueOf(&v).Elem()
+	m := t.mask(row)
+	var a []any
+	for i := range t.rt.fields {
+		if !t.skipped(m, i) {
+			a = append(a, t.rt.fields[i].value(row))
+		}
+	}
+	return t.write(ctx, db, t.insertSQL(m), a, "Insert")
+}
+
+// Update writes every field of v but the key to the row v's key finds, and returns the row as the
+// database stored it. A field tagged default is left out while zero, so the stored value stays. No
+// row of that key is an error that errors.Is ErrNotFound and answers 404. A T whose fields are all
+// key, or default and zero, has nothing to write and is an error.
+func (t *Table[T]) Update(ctx context.Context, db DB, v T) (T, error) {
+	row := reflect.ValueOf(&v).Elem()
+	m := t.mask(row)
+	sql := t.updateSQL(m)
+	if sql == "" {
+		var zero T
+		return zero, fmt.Errorf("pg: %s: Update has no column to write: every field of %s is the key, or tagged default and zero", t.where, t.rt.t)
+	}
+	var a []any
+	for i := range t.rt.fields {
+		if !t.isKey(i) && !t.skipped(m, i) {
+			a = append(a, t.rt.fields[i].value(row))
+		}
+	}
+	for _, i := range t.keys {
+		a = append(a, t.rt.fields[i].value(row))
+	}
+	return t.write(ctx, db, sql, a, "Update")
+}
+
+func (t *Table[T]) write(ctx context.Context, db DB, sql string, a []any, verb string) (T, error) {
+	var zero T
+	where := t.where + "." + verb
+	if db == nil {
+		return zero, fmt.Errorf("pg: %s: the DB is nil: give the pool, or the transaction of pg.Tx", where)
+	}
+	rows, err := db.Query(ctx, sql, a...)
+	if err != nil {
+		return zero, translate(err, where)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return zero, translate(err, where)
+		}
+		return zero, fmt.Errorf("pg: %s: %w", where, ErrNotFound)
+	}
+	p, err := t.plans.get(t.rt, rows.FieldDescriptions(), 0, where)
+	if err != nil {
+		return zero, err
+	}
+	var out T
+	if err := newScanner(t.rt, p, where).scan(rows, &out); err != nil {
+		return zero, err
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return zero, translate(err, where)
+	}
+	return out, nil
+}
+
+// tableFacts is what pg.Check compares with the table itself.
+type tableFacts struct {
+	ref, name string
+	rt        *rowType
+}

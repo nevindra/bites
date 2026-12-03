@@ -1,0 +1,122 @@
+package main
+
+import (
+	"strconv"
+	"strings"
+	"testing"
+
+	"[[.Core]]/bitetest"
+	"[[.Core]]/modules/pg"
+)
+
+// startNotes serves the app on a transaction of the test's own and answers a function that sends
+// one request to it[[if .Auth]], as a user who has just signed up[[end]].
+func startNotes(t *testing.T) func(method, target string, body any) bitetest.Response {
+	t.Helper()
+[[- if .Auth]]
+	deps, _ := testDeps(t, testDB(t), nil)
+	b := &browser{srv: bitetest.Start(t, newApp(deps))}
+	if r := b.do("POST", "/auth/sign-up", Credentials{Email: Email(emailOf(t)), Password: "a long password"}); r.Status != 201 {
+		t.Fatalf("sign-up: %d %s", r.Status, r.Text())
+	}
+	return b.do
+[[- else]]
+	srv := bitetest.Start(t, newApp(Deps{DB: testDB(t)}))
+	return func(method, target string, body any) bitetest.Response {
+		return srv.Do(bitetest.Request{Method: method, Target: target, JSON: body})
+	}
+[[- end]]
+}
+
+func TestANoteIsCreatedReadUpdatedAndDeleted(t *testing.T) {
+	t.Parallel()
+	do := startNotes(t)
+
+	r := do("POST", "/notes", NoteBody{Title: "milk", Body: "buy two"})
+	if r.Status != 201 {
+		t.Fatalf("create: %d %s", r.Status, r.Text())
+	}
+	created := bitetest.JSON[Note](t, r)
+	path := "/notes/" + strconv.FormatInt(created.ID, 10)
+	if got := r.Get("Location"); got != path {
+		t.Errorf("Location %q, want %q", got, path)
+	}
+
+	if got := bitetest.JSON[Note](t, do("GET", path, nil)); got.Title != "milk" || got.Body != "buy two" {
+		t.Errorf("read %+v", got)
+	}
+	r = do("PUT", path, NoteBody{Title: "milk", Body: "buy three"})
+	if got := bitetest.JSON[Note](t, r); r.Status != 200 || got.Body != "buy three" {
+		t.Errorf("update: %d %s", r.Status, r.Text())
+	}
+	if r := do("DELETE", path, nil); r.Status != 204 {
+		t.Errorf("delete: %d %s", r.Status, r.Text())
+	}
+	if r := do("GET", path, nil); r.Status != 404 {
+		t.Errorf("a deleted note: %d %s", r.Status, r.Text())
+	}
+	if r := do("DELETE", path, nil); r.Status != 404 {
+		t.Errorf("a note deleted twice: %d %s", r.Status, r.Text())
+	}
+}
+
+func TestNotesArePagedNewestFirstWithTheCursorOfTheNextPage(t *testing.T) {
+	t.Parallel()
+	do := startNotes(t)
+	for _, title := range []string{"one", "two", "three"} {
+		if r := do("POST", "/notes", NoteBody{Title: Title(title)}); r.Status != 201 {
+			t.Fatalf("create: %d %s", r.Status, r.Text())
+		}
+	}
+
+	first := bitetest.JSON[pg.Items[Note]](t, do("GET", "/notes?limit=2", nil))
+	next, ok := first.Next.Get()
+	if len(first.Items) != 2 || first.Items[0].Title != "three" || !ok {
+		t.Fatalf("the first page: %+v", first)
+	}
+	second := bitetest.JSON[pg.Items[Note]](t, do("GET", "/notes?limit=2&after="+string(next), nil))
+	if len(second.Items) != 1 || second.Items[0].Title != "one" || second.Next.IsSet() {
+		t.Fatalf("the last page: %+v", second)
+	}
+}
+
+func TestANoteWithAnEmptyTitleIsA400NamingTheField(t *testing.T) {
+	t.Parallel()
+	do := startNotes(t)
+	r := do("POST", "/notes", NoteBody{Title: "", Body: "no title"})
+	if r.Status != 400 || !strings.Contains(r.Text(), `"body.title"`) {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+}
+[[- if .Auth]]
+
+func TestNotesAreForASignedInUserAndAnotherUsersNoteIsA404(t *testing.T) {
+	t.Parallel()
+	deps, _ := testDeps(t, testDB(t), nil)
+	srv := bitetest.Start(t, newApp(deps))
+	ada, bob := &browser{srv: srv}, &browser{srv: srv}
+	for _, b := range []struct {
+		who   *browser
+		email string
+	}{{ada, "ada." + emailOf(t)}, {bob, "bob." + emailOf(t)}} {
+		if r := b.who.do("POST", "/auth/sign-up", Credentials{Email: Email(b.email), Password: "a long password"}); r.Status != 201 {
+			t.Fatalf("sign-up: %d %s", r.Status, r.Text())
+		}
+	}
+
+	if r := (&browser{srv: srv}).do("GET", "/notes", nil); r.Status != 401 {
+		t.Errorf("no session: %d %s", r.Status, r.Text())
+	}
+	note := bitetest.JSON[Note](t, ada.do("POST", "/notes", NoteBody{Title: "ada's"}))
+	path := "/notes/" + strconv.FormatInt(note.ID, 10)
+	if r := bob.do("GET", path, nil); r.Status != 404 {
+		t.Errorf("bob reads ada's note: %d %s", r.Status, r.Text())
+	}
+	if r := bob.do("DELETE", path, nil); r.Status != 404 {
+		t.Errorf("bob deletes ada's note: %d %s", r.Status, r.Text())
+	}
+	if list := bitetest.JSON[pg.Items[Note]](t, bob.do("GET", "/notes", nil)); len(list.Items) != 0 {
+		t.Errorf("bob's list holds ada's note: %+v", list)
+	}
+}
+[[- end]]

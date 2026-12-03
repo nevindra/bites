@@ -298,6 +298,9 @@ func newApp(cfg Config) *bites.App {
 		opts = append(opts, bites.WithLogger(cfg.Logger))
 	}
 	app := bites.New(opts...)
+	// Every route states who may call it (ADR 0102). The orders service of this example has no
+	// sign-in, so all of its routes are open, said once; the catalog shows a Policy.
+	app.Public()
 	app.Use(bites.RequestID())
 	orders := newOrders(cfg)
 	app.Post("/orders", orders.Create)

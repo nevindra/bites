@@ -48,6 +48,7 @@ func startCron(t *testing.T, start time.Time, spec string, loc *time.Location, f
 	clk := &cronClock{Fake: clock.NewFake(start)}
 	lb, log := cronDebugLog()
 	app := bites.New(bites.WithClock(clk), bites.WithLogger(log))
+	app.Public()
 	app.Service(bites.Cron("job", spec, loc, fn, bites.CronOptions{Lock: lock}))
 	bitetest.Start(t, app)
 	return clk, lb, app
@@ -155,6 +156,7 @@ func TestACronJobAtARepeatedTimeRunsOnceAndAnHourlyOneRunsTwice(t *testing.T) {
 	start := time.Date(2026, 11, 1, 4, 0, 0, 0, time.UTC) // 00:00 EDT
 	clk := &cronClock{Fake: clock.NewFake(start)}
 	app := bites.New(bites.WithClock(clk))
+	app.Public()
 	app.Service(bites.Cron("daily", "30 1 * * *", ny, func(context.Context) error { daily.Add(1); return nil }))
 	app.Service(bites.Cron("hourly", "30 * * * *", ny, func(context.Context) error { hourly.Add(1); return nil }))
 	bitetest.Start(t, app)
@@ -302,6 +304,7 @@ func TestAShutdownWhileACronRunIsGoingCancelsItsContextAndWaitsForItToReturn(t *
 	start := cronAt("2026-01-01 00:00", time.UTC)
 	clk := &cronClock{Fake: clock.NewFake(start)}
 	app := bites.New(bites.WithClock(clk))
+	app.Public()
 	app.Service(bites.Cron("job", "* * * * *", time.UTC, func(ctx context.Context) error {
 		close(entered)
 		<-ctx.Done()
@@ -339,6 +342,7 @@ func raceCron(t *testing.T, n int, lock bites.JobLock, offsets []time.Duration) 
 		clk := &cronClock{Fake: clock.NewFake(start.Add(offsets[i]))}
 		lb, log := cronDebugLog()
 		app := bites.New(bites.WithClock(clk), bites.WithLogger(log))
+		app.Public()
 		app.Service(bites.Cron("report", "* * * * *", time.UTC, func(context.Context) error { runs[i].Add(1); return nil }, bites.CronOptions{Lock: lock}))
 		bitetest.Start(t, app)
 		clks, logs = append(clks, clk), append(logs, lb)
@@ -519,6 +523,7 @@ func TestACronTimerOfAnEarlierArmingThatArrivesLateIsIgnoredAndArmsAndLogsNothin
 	clk := &cronCaptureClock{Fake: clock.NewFake(start)}
 	lb, log := cronDebugLog()
 	app := bites.New(bites.WithClock(clk), bites.WithLogger(log))
+	app.Public()
 	app.Service(bites.Cron("job", "* * * * *", time.UTC, func(context.Context) error { runs.Add(1); return nil }))
 	bitetest.Start(t, app)
 	svcEventually(t, "the timer", func() bool { return len(clk.timers()) == 1 })
@@ -546,6 +551,7 @@ func TestACronTimerCallbackThatWasAlreadyStartedWhenTheServiceStoppedStartsNoRun
 	start := cronAt("2026-01-01 00:00", time.UTC)
 	clk := &cronCaptureClock{Fake: clock.NewFake(start)}
 	app := bites.New(bites.WithClock(clk))
+	app.Public()
 	app.Service(bites.Cron("job", "* * * * *", time.UTC, func(context.Context) error { runs.Add(1); return nil }))
 	bitetest.Start(t, app)
 	svcEventually(t, "the timer", func() bool { return len(clk.timers()) == 1 })

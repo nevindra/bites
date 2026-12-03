@@ -106,6 +106,7 @@ func itoa(n int64) string {
 
 func TestRegisteringARouteAfterTheAppStartedServingPanics(t *testing.T) {
 	app := bites.New(bites.WithClock(bitetest.NewClock()))
+	app.Public()
 	app.Get("/a/{id}", getUser)
 	srv := bitetest.Start(t, app)
 	srv.Do(req("GET", "/a/1"))
@@ -126,6 +127,7 @@ func TestNewReadsNoGlobalStateTwoAppsAreIndependent(t *testing.T) {
 func TestABodyThatIsSentTooSlowlyIsA408WhenTheFakeClockPassesTheRoutesDeadline(t *testing.T) {
 	clk := bitetest.NewClock()
 	app := bites.New(bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	app.Post("/c", echo[Create], bites.BodyTimeout(2*time.Second))
 	srv := bitetest.Start(t, app)
 	c := srv.Dial("203.0.113.9:1")
@@ -146,6 +148,7 @@ func TestABodyThatIsSentTooSlowlyIsA408WhenTheFakeClockPassesTheRoutesDeadline(t
 
 func TestShutdownStopsServeWithErrServerClosed(t *testing.T) {
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	app.Get("/a/{id}", getUser)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -398,6 +401,7 @@ func TestRoutesDoesNotListTheHealthPathsAndIsEmptyForAnAppWithNoRoute(t *testing
 		t.Errorf("an app with no route: %#v, want an empty slice", got)
 	}
 	app := bites.New(bites.WithHealth(bites.Health{Live: "/livez", Ready: "/readyz"}))
+	app.Public()
 	app.Get("/x", ok[Empty])
 	if got := app.Routes(); len(got) != 1 || got[0].Pattern != "/x" {
 		t.Errorf("Routes() = %+v, want only /x", got)
@@ -406,6 +410,7 @@ func TestRoutesDoesNotListTheHealthPathsAndIsEmptyForAnAppWithNoRoute(t *testing
 
 func TestChangingWhatRoutesReturnsChangesNothingInTheAppOrASecondCall(t *testing.T) {
 	app := bites.New()
+	app.Public()
 	app.Get("/x", ok[Empty], bites.Tag("a", "b"))
 	first := app.Routes()
 	first[0].Tags[0] = "changed"
@@ -433,6 +438,7 @@ func TestRoutesIsTheSameBeforeAndWhileServing(t *testing.T) {
 
 func TestRoutesCalledFromAUseEachFunctionListsTheRoutesSoFarInsteadOfDeadlocking(t *testing.T) {
 	app := bites.New()
+	app.Public()
 	var seen [][]string
 	app.UseEach(func(r bites.RouteInfo) (bites.Middleware, error) {
 		var patterns []string
@@ -452,6 +458,7 @@ func TestRoutesCalledFromAUseEachFunctionListsTheRoutesSoFarInsteadOfDeadlocking
 
 func TestRoutesMayBeCalledFromAnotherGoroutineWhileRoutesAreRegistered(t *testing.T) {
 	app := bites.New()
+	app.Public()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

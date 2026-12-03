@@ -211,28 +211,6 @@ Bytes is a 200 with a body of any content type. The content type is a value of t
 
 `Attachment`, when it is not empty, makes the answer a download saved under that name, as on a [`File`](#file).
 
-### `Page`
-
-```go
-type Page struct {
-	Status  int
-	Body    []byte
-	Header  Header
-	Cookies []Cookie
-}
-```
-
-Page is an HTML page for a browser, sent as `text/html; charset=utf-8` with `Status`: 0 or 200, or a client error from 400 to 499. It is the one answer that carries an error status in place of a returned error, for a form shown again with its mistakes (422) or a page a browser opens that is not there (404); an API's error is still a returned error, answered as problem+json. `Body` is copied into the response before the handler's return value is gone, so render a template into a buffer and give its bytes. The zero value is an empty 200 page.
-
-Checked per response, since the values are the handler's: a `Status` of 401 or 407 is a logged 500 (`a Page has status 401, which must name a challenge (WWW-Authenticate) that a page does not have: show the form again with 422, or return Unauthorized for an API`), and so is a 3xx, a 5xx or a 2xx other than 200, and a `Content-Type` in `Header` (`a Page has a Content-Type in its Header, but a Page is text/html; send another media type as a Bytes`). Refused at Registration: a Page as the Body of a status wrapper (`Page is the Body of OK; a Page is the whole return type, not the body of a wrapper (its status, headers and cookies are its own fields)`). In the API document a Page is a `200` and a `4XX` answer of `text/html`. Allocations: none of its own, as a `Bytes`. Decision: [ADR 0078](../adr/0078-a-page-for-a-browser-is-a-page-and-a-form-it-shows-again-is-a-submitted-body.md). Guide: [forms and uploads](../guide/forms-and-uploads.md#showing-a-form-again-with-its-mistakes).
-
-<!-- compiles: body -->
-```go
-app.Get("/missing", func(ctx context.Context, in struct{}) (bites.Page, error) {
-	return bites.Page{Status: 404, Body: []byte("<h1>Not here</h1>")}, nil
-})
-```
-
 ### `File`
 
 ```go

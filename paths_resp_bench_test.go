@@ -150,6 +150,7 @@ func xrRead(br *bufio.Reader, keep *strings.Builder) (int, error) {
 // answers read, one connection a RunParallel goroutine. The status is checked once before timing.
 func xrRun(b *testing.B, request []byte, answers, wantStatus int, register func(a *bites.App), opts ...bites.Option) {
 	app := bites.New(append([]bites.Option{bites.WithClock(clock.Real()), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))}, opts...)...)
+	app.Public()
 	register(app)
 	ln := memconn.Listen(app.Clock())
 	go app.Serve(ln)
@@ -246,6 +247,7 @@ func BenchmarkExploreResponses(b *testing.B) {
 	// The ETag of small.txt, asked once from a throwaway app.
 	etag := func() string {
 		app := bites.New(bites.WithClock(clock.Real()), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+		app.Public()
 		fileRoute(app)
 		ln := memconn.Listen(app.Clock())
 		go app.Serve(ln)
@@ -337,6 +339,7 @@ func BenchmarkExploreRegistration(b *testing.B) {
 			b.ReportAllocs()
 			for range b.N {
 				app := bites.New(bites.WithClock(clock.Real()), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+				app.Public()
 				for i := range n {
 					p := fmt.Sprintf("/r%d/{id}", i)
 					switch i % 4 {

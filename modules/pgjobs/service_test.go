@@ -361,6 +361,7 @@ func TestObserversSeeEachAttemptOutermostFirstWithTheTraceOfTheRequestThatEnqueu
 
 	type signup struct{ Body mail }
 	app := bites.New(bites.WithTraceContext(bites.TraceContext{}))
+	app.Public()
 	var reqTrace bites.Trace
 	app.Post("/signup", func(ctx context.Context, in signup) (bites.Created[mail], error) {
 		reqTrace, _ = bites.TraceFrom(ctx)
@@ -412,6 +413,7 @@ func TestAnApplicationTestRunsTheJobsARequestEnqueuedWithWorkAndNoSleep(t *testi
 	})
 	type signup struct{ Body mail }
 	app := bites.New(bites.WithClock(clk))
+	app.Public()
 	app.Post("/signup", func(ctx context.Context, in signup) (bites.Created[mail], error) {
 		tx, err := w.pool.Begin(ctx)
 		if err != nil {

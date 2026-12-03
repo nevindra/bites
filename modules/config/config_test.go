@@ -498,6 +498,7 @@ type queryRules struct {
 
 func TestTheSentencesOfLengthAndRangeEqualTheOnesTheCoreAnswersInAQuery(t *testing.T) {
 	app := bites.New()
+	app.Public()
 	app.Get("/q", func(_ context.Context, in queryRules) (struct{}, error) { return struct{}{}, nil })
 	srv := bitetest.Start(t, app)
 	cases := []struct {

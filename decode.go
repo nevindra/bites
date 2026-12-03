@@ -100,14 +100,8 @@ func (p *inputPlan) decode(a *App, ex *engine.Exchange, ps *router.Params, in un
 		decodeCookies(s, head, in, slab, errs)
 	}
 	if b := p.body; b != nil {
-		before := len(errs.List)
 		if !b.read(a, ex, in, errs, cfg) {
 			return false
-		}
-		// A Submitted form keeps its own mistakes for the handler to show (ADR 0078), unless
-		// another section has one: then the 400 lists them all.
-		if b.sub && before == 0 {
-			b.keepProblems(in, errs)
 		}
 	}
 	if len(errs.List) > 0 {

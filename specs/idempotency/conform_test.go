@@ -133,6 +133,7 @@ func newRig(t *testing.T, cfg spectest.Config) *rig {
 		opts.MaxKeys = 1 // a second key makes room by dropping the first one's answer
 	}
 	app := bites.New(bites.WithClock(r.clk), bites.WithLogger(slog.New(slog.DiscardHandler)))
+	app.Public()
 	app.Post("/pay", r.handle, bites.Use(bites.NewIdempotency(opts).Middleware()))
 	r.srv = bitetest.Start(t, app)
 	t.Cleanup(func() { // runs before the server is closed: the held handlers return, and their requests end

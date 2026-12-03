@@ -15,7 +15,8 @@ import (
 )
 
 // RouteOption changes one route, or every route of a group when it is given to Group (ADR 0024,
-// ADR 0048), and so are middleware (Use) and Providers (Provide, Override).
+// ADR 0048), and so are middleware (Use), Providers (Provide, Override) and policies (Policy,
+// Public, ADR 0102).
 // Options apply in order from the app's limits inward: the group's, a nested group's, then the
 // route's own, so the innermost one wins.
 type RouteOption func(*routeConfig)
@@ -53,6 +54,10 @@ type routeConfig struct {
 	typedErrors    []typedError   // ErrorStatus: the error statuses with the type of their members, for the API document
 	mediaType      string         // MediaType: the media type of a Bytes, File or Stream answer, for the API document
 	sendsHeaders   []sentHeader   // SendsHeader: the headers a success answer carries, for the API document
+	signer         *Signer        // SignedBy: the Signer that checks the route's URL (ADR 0101)
+	policies       []policyEntry  // Policy, outermost scope first: each must allow (ADR 0102)
+	public         string         // where the innermost Public was given; "" when none was (ADR 0102)
+	publicDepth    int            // the scope that gave that Public
 	bad            string         // the first option whose value cannot work, as a sentence; empty when none
 }
 
@@ -297,13 +302,17 @@ func (a *App) Routes() []RouteInfo {
 	return out
 }
 
-// eachBuiltin applies the app-level UseEach functions to a route the app registered for itself
-// (OpenAPI, ServeMetrics), so a default-deny function sees it (ADR 0048). The Registration lock is
-// held.
-func (a *App) eachBuiltin(rt *route, builtin, path, label, where string) {
-	var cfg routeConfig
-	if err := applyOptions(&cfg, scoped(a.provOpts, nil)); err != nil {
+// eachBuiltin applies the app's options and the route's own to a route the app registered for
+// itself (OpenAPI, ServeMetrics): the app-level UseEach functions, so a default-deny function sees it
+// (ADR 0048), and the policies, which the route must state like any other (ADR 0102). rt.serve is
+// set. The Registration lock is held.
+func (a *App) eachBuiltin(rt *route, builtin, path, label, where string, opts []RouteOption) {
+	cfg := routeConfig{maxBody: a.limits.MaxBody, bodyTimeout: a.limits.BodyTimeout}
+	if err := applyOptions(&cfg, scoped(a.provOpts, opts)); err != nil {
 		panic(registrationFailure(label, err, where))
+	}
+	if name := cfg.builtinRefuses(); name != "" {
+		panic(registrationFailure(label, refusalf("%s is not an option of a route the app registers for itself, which is not in the API document and has no Input: it takes Policy, Public, Provide, Override, Use and UseEach", name), where))
 	}
 	info := RouteInfo{Method: "GET", Pattern: path, Builtin: builtin}
 	a.noteRoute(info)
@@ -313,11 +322,33 @@ func (a *App) eachBuiltin(rt *route, builtin, path, label, where string) {
 	if err := a.bindMiddleware(cfg.mw); err != nil {
 		panic(registrationFailure(label, err, where))
 	}
+	if err := cfg.statesPolicy(howBuiltin); err != nil {
+		panic(registrationFailure(label, err, where))
+	}
 	a.useOn(rt, cfg.mw)
 	rt.chain = len(cfg.mw) > 0
+	if err := a.guard(rt, &cfg, label, false); err != nil {
+		panic(registrationFailure(label, err, where))
+	}
 	if a.builtin == "" {
 		a.builtin = label + " (at " + where + ")"
 	}
+}
+
+// builtinRefuses names the first option given to a built-in route that has no effect there, or
+// "" when every one has.
+func (c *routeConfig) builtinRefuses() string {
+	switch {
+	case c.summary != "" || c.description != "" || c.operationID != "" || len(c.tags) > 0 || c.deprecated || c.undocumented:
+		return "an option that describes an operation (Summary, Description, OperationID, Tag, Deprecated, Undocumented)"
+	case len(c.returns) > 0 || c.setsLocation || c.answerOption() != "":
+		return "an option that states answers (" + c.answerOption() + ")"
+	case c.maxBodySet || c.bodyTimeoutSet || c.maxParts != 0 || c.maxInFlight != 0 || c.decodersSet || c.unknown || c.unknownQuery != queryInherit:
+		return "an option about the request's body or query"
+	case c.signer != nil:
+		return "SignedBy"
+	}
+	return ""
 }
 
 // routeOperationID is the operationId of a route as describeRoute makes it (ADR 0020), or "" for
@@ -661,9 +692,6 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 	if err := a.compileReturns(out, outT, cfg.returns, method); err != nil {
 		fail(err)
 	}
-	if in.body != nil && in.body.sub && !out.answersPage() {
-		fail(refusalf("the Body is a Submitted form, whose mistakes the handler shows itself, but the handler returns %s and no Page to show the form in: return a Page (or a OneOf with one, such as OneOf2[SeeOther, Page]), or read the body as Form[T] and let the framework answer a bad form with the 400", outT))
-	}
 	if cfg.setsLocation && !out.markLocation() {
 		fail(refusalf("SetsLocation is given, but the handler returns %s, which cannot be a Created: only a Created has a Location the handler may leave empty", outT))
 	}
@@ -696,9 +724,13 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 	if err := a.bindMiddleware(cfg.mw); err != nil {
 		fail(err)
 	}
+	// Checked last, so a route with another mistake is refused for that one first (ADR 0102).
+	if err := cfg.statesPolicy(howRoute); err != nil {
+		fail(err)
+	}
 	a.useOn(rt, cfg.mw)
-	// A Provider receives the request view, which the chain builds; a route with Providers takes
-	// the chain's path even with no middleware.
+	// A Provider and a policy receive the request view, which the chain builds; a route with
+	// either takes the chain's path even with no middleware.
 	rt.chain = len(cfg.mw) > 0 || len(in.provs) > 0
 }
 
@@ -740,15 +772,9 @@ func (rt *typedRoute[In, Out]) body(a *App, ex *engine.Exchange, ps *router.Para
 // call runs Validate and the handler on a decoded Input, and writes the answer.
 func (rt *typedRoute[In, Out]) call(a *App, ex *engine.Exchange, ctx context.Context, in In) {
 	if rt.validate != nil {
-		// A Submitted form with mistakes goes to the handler as it is; Validate runs on a form
-		// decoded whole, and its mistakes at the body join the form's (ADR 0078).
-		if b := rt.in.body; b == nil || !b.sub || b.formValid(unsafe.Pointer(&in)) {
-			if err := rt.validate(in); err != nil {
-				if b == nil || !b.sub || !b.keepValidate(unsafe.Pointer(&in), err) {
-					a.answerInvalid(ex, err)
-					return
-				}
-			}
+		if err := rt.validate(in); err != nil {
+			a.answerInvalid(ex, err)
+			return
 		}
 	}
 	out, err := rt.h(ctx, in)

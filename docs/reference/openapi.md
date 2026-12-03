@@ -95,10 +95,12 @@ What Registration refuses, as rows of the refusal table (after the route label, 
 ### `App.OpenAPI`
 
 ```go
-func (a *App) OpenAPI(path string, info Info)
+func (a *App) OpenAPI(path string, info Info, opts ...RouteOption)
 ```
 
 OpenAPI serves the API document of the app's typed routes as `application/json` at `path`, for GET and HEAD. It is opt-in: nothing is served at a default path, because an API description is a decision about what to publish. The document is built once, when the app starts serving, and served as the same bytes every time; a route added after that is refused, as always. It is a method that registers a route, so a conflict with a route of the application is raised in order, at the line that registered the second.
+
+Like every route it states who may read it ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)): give it [`Public()`](./policies.md#public) or [`Policy(fn)`](./policies.md#policy) in `opts`, or state one on the app above it; with neither it panics (`OpenAPI /openapi.json: the route states no policy: give it bites.Policy(fn) to say who may read it, or bites.Public() if anyone may, after its other arguments, or state one for the whole app with app.Policy(fn) or app.Public() above it`). `opts` takes `Policy`, `Public`, `Provide`, `Override`, `Use` and `UseEach`; an option that describes an operation, states an answer or bounds a body is refused, since the route is not in the document and has no Input.
 
 It panics when called twice, when `path` does not start with a slash or has a wildcard, a query or a fragment, when `Info.Title` or `Info.Version` is empty, or when a [`Server`](#server) URL is refused (the table above). A mistake only the whole set of types shows panics when serving starts, naming the line that asked for the document.
 

@@ -96,8 +96,8 @@ func newReported(t tracker) *bites.App {
 func newCounted() *bites.App {
 	m := bites.NewMetrics()
 	app := bites.New(bites.WithObserver(bites.AccessLog(), m))
-	app.ServeMetrics("/metrics", m)
-	app.Get("/ping", func(ctx context.Context, in struct{}) (bites.Text, error) { return bites.Text{Body: "pong"}, nil })
+	app.ServeMetrics("/metrics", m, bites.Public()) // or bites.Policy(fn) to choose who reads it
+	app.Get("/ping", func(ctx context.Context, in struct{}) (bites.Text, error) { return bites.Text{Body: "pong"}, nil }, bites.Public())
 	return app
 }
 ```
@@ -175,7 +175,7 @@ func newTraced() *bites.App {
 		bites.WithTraceContext(bites.TraceContext{Begin: true}),
 		bites.WithObserver(bites.AccessLog()),
 	)
-	app.Post("/orders", placeOrder)
+	app.Post("/orders", placeOrder, bites.Public())
 	return app
 }
 ```

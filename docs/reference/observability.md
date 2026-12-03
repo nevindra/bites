@@ -21,7 +21,7 @@ func observedApp() *bites.App {
 		bites.WithHealth(bites.Health{Live: "/livez", Ready: "/readyz"}),
 		bites.WithShutdownDelay(5*time.Second),
 	)
-	app.ServeMetrics("/metrics", m)
+	app.ServeMetrics("/metrics", m, bites.Public())
 	return app
 }
 ```
@@ -232,10 +232,10 @@ WriteTo writes the text format to `w`, the series sorted by method, route and co
 ### `App.ServeMetrics`
 
 ```go
-func (a *App) ServeMetrics(path string, m *Metrics)
+func (a *App) ServeMetrics(path string, m *Metrics, opts ...RouteOption)
 ```
 
-ServeMetrics answers `GET path` with what `m` counted. Like the API document of `OpenAPI` it is a route: app middleware runs before it, it is observed, and it is not in the API document. To serve it on an internal listener, give `m` to the public app with `WithObserver` and call `ServeMetrics` on a second `App`. It panics when `m` is nil (`ServeMetrics /metrics: the Metrics is nil: make one with NewMetrics and give the same one to WithObserver`), the path does not start with a slash or has a wildcard, query or fragment, a route is already at the path, or `WithHealth` answers it.
+ServeMetrics answers `GET path` with what `m` counted. Like the API document of `OpenAPI` it is a route: app middleware runs before it, it is observed, and it is not in the API document. Like every route it states who may read it, with [`Policy(fn)`](./policies.md#policy) or [`Public()`](./policies.md#public) in `opts` or on the app, or it panics; `opts` takes the options `OpenAPI` takes ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)). To serve it on an internal listener, give `m` to the public app with `WithObserver` and call `ServeMetrics` on a second `App`. It panics when `m` is nil (`ServeMetrics /metrics: the Metrics is nil: make one with NewMetrics and give the same one to WithObserver`), the path does not start with a slash or has a wildcard, query or fragment, a route is already at the path, or `WithHealth` answers it.
 
 The route is passed to the function of an app-level [`UseEach`](./middleware.md#useeach) with `RouteInfo.Builtin` set to `"metrics"`, so a default-deny guard sees it and must exempt it by that name or guard it; `UseEach` after `ServeMetrics` panics, as after a route. The paths of `WithHealth` are not passed, because they are answered before routing.
 

@@ -191,6 +191,7 @@ Registration refuses an `IfMatch` outside a Header section, one that is not name
 func TestTheSecondEditorIsRefused(t *testing.T) {
 	rooms := &Rooms{byID: map[int64]Room{7: {ID: 7, Name: "lobby", Version: 1}}}
 	app := bites.New()
+	app.Public() // a test of the answers, not of who may call
 	app.Get("/rooms/{id}", rooms.Get)
 	app.Put("/rooms/{id}", rooms.Update)
 	srv := bitetest.Start(t, app)

@@ -36,6 +36,7 @@ func newRaceRig(t *testing.T, o ConcurrencyOptions, timeout time.Duration) *race
 	t.Helper()
 	r := &raceRig{fake: clock.NewFake(time.Now()), lim: NewConcurrencyLimiter(o)}
 	app := New(WithClock(r.fake), WithLogger(quiet()))
+	app.Public()
 	mw := []Middleware{r.lim.Middleware()}
 	if timeout > 0 {
 		mw = []Middleware{Timeout(timeout), r.lim.Middleware()}

@@ -385,6 +385,7 @@ func TestABodyThatStopsInTheMiddleOfAPartIsA400AndTheConnectionCloses(t *testing
 func TestAClientThatTricklesItsUploadIsA408WhenTheBodyTimeoutPasses(t *testing.T) {
 	clk := bitetest.NewClock()
 	app := bites.New(bites.WithClock(clk), bites.WithLogger(quietLog()))
+	app.Public()
 	app.Post("/up", collect, bites.MaxBody(1<<20), bites.BodyTimeout(10*time.Second))
 	srv := bitetest.Start(t, app)
 	c := srv.Dial("203.0.113.9:1")
@@ -710,6 +711,7 @@ func dribble(t *testing.T, c net.Conn, s string) {
 
 func TestAnUploadOfMegabytesOverLoopbackTCPIsReadWholeWithContinueLengthAndChunked(t *testing.T) {
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	app.Post("/sum", sums, bites.MaxBody(8<<20))
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

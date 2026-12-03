@@ -99,40 +99,6 @@ func TestAFormPOSTCostsWhatTheJSONPOSTCostsAndOneMorePerListItFills(t *testing.T
 	}
 }
 
-type budgetSubmittedIn struct {
-	Path struct{ ID int64 }
-	Body Submitted[struct {
-		Name  string
-		Email string
-		Age   int
-	}]
-}
-
-var budgetPage = []byte("<p>ok</p>")
-
-func budgetSubmittedHandler(_ context.Context, in budgetSubmittedIn) (Page, error) {
-	if _, ok := in.Body.Valid(); !ok {
-		return Page{Status: 422, Body: budgetPage}, nil
-	}
-	return Page{Body: budgetPage}, nil
-}
-
-// A Submitted form keeps a copy of the form as sent, for the page that shows it again (ADR 0078):
-// the copy, the submission and its index of fields are three allocations a Form does not make.
-func TestASubmittedFormCostsAFormsAllocationsAndThreeForTheCopyItKeeps(t *testing.T) {
-	if raceEnabled {
-		t.Skip("the race detector changes allocation counts")
-	}
-	c := memRig(t, func(a *App) { a.Post("/users/{id}", budgetSubmittedHandler) })
-	got := keepAlive(t, c, formPost("/users/42", "name=Ada&email=ada%40example.com&age=36"), "HTTP/1.1 200 OK")
-	t.Logf("Submitted POST, valid: %v allocations", got)
-	if got != 5 {
-		t.Errorf("a valid Submitted form: allocs/request = %v, want 5", got)
-	}
-	bad := keepAlive(t, c, formPost("/users/42", "name=Ada&email=ada%40example.com&age=x"), "HTTP/1.1 422")
-	t.Logf("Submitted POST, one mistake: %v allocations", bad)
-}
-
 type line struct {
 	Sku string
 	Qty int
@@ -185,6 +151,7 @@ func keepAlive(t *testing.T, c net.Conn, request []byte, wantStatus string) floa
 func memRig(t *testing.T, register func(*App)) net.Conn {
 	t.Helper()
 	app := New(WithClock(clock.NewFake(time.Now())), WithLogger(quiet()))
+	app.Public()
 	register(app)
 	ln := memconn.Listen(app.Clock())
 	go app.Serve(ln)
@@ -203,6 +170,7 @@ func tcpRig(t *testing.T, register func(*App)) net.Conn {
 		t.Skip(err)
 	}
 	app := New(WithLogger(quiet()))
+	app.Public()
 	register(app)
 	go app.Serve(ln)
 	t.Cleanup(func() { app.Close() })
@@ -642,6 +610,7 @@ func BenchmarkTypedPOSTBehindMiddleware(b *testing.B) {
 				ms[i] = v.mw
 			}
 			app := New(WithClock(clock.NewFake(time.Now())), WithLogger(quiet()))
+			app.Public()
 			app.Post("/users/{id}", budgetHandler, Use(ms...))
 			ln := memconn.Listen(app.Clock())
 			go app.Serve(ln)
@@ -930,6 +899,7 @@ func BenchmarkAnEvent(b *testing.B) {
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			app := New(WithClock(clock.NewFake(time.Now())), WithLogger(quiet()))
+			app.Public()
 			tc.reg(app)
 			ln := memconn.Listen(app.Clock())
 			go app.Serve(ln)
@@ -1432,8 +1402,10 @@ func TestATypedJSONAnswerOf4KiBAllocatesTwiceWithGzipOffAndWithItOnWhetherCompre
 		{"gzip on, client accepts it, body under MinSize", true, "Accept-Encoding: gzip\r\n", true, false},
 	} {
 		app := New(WithClock(clock.NewFake(time.Now())), WithLogger(quiet()))
+		app.Public()
 		if tc.gzip {
 			app = New(WithClock(clock.NewFake(time.Now())), WithLogger(quiet()), WithGzip(Gzip{}))
+			app.Public()
 		}
 		app.Get("/list/{n}", func(_ context.Context, in struct{ Path struct{ N int } }) ([]budgetOut, error) {
 			return gzipList[:in.Path.N], nil
@@ -1827,6 +1799,7 @@ func TestAnErrorMapperCostsTheSuccessPathNothingAndAMappedErrorCostsWhatTheSameS
 	rig := func(opts ...Option) net.Conn {
 		t.Helper()
 		app := New(append([]Option{WithClock(clock.NewFake(time.Now())), WithLogger(quiet())}, opts...)...)
+		app.Public()
 		app.Post("/users/{id}", budgetHandler)
 		app.Post("/fail/{id}", func(context.Context, budgetIn) (budgetOut, error) { return budgetOut{}, budgetFailDB{} })
 		app.Post("/own/{id}", func(context.Context, budgetIn) (budgetOut, error) { return budgetOut{}, budgetNoSuchRecord })
@@ -2003,6 +1976,7 @@ func TestAMultipartRequestCostsTheTextBlockAndOneBlockForEachFileKeptInMemoryAnd
 	app := func(a *App) { a.Post("/users/{id}", budgetMPHandler, MaxBody(8<<20)) }
 	c := func() net.Conn {
 		a := New(WithClock(clock.NewFake(time.Now())), WithLogger(quiet()), WithLimits(Limits{UploadDir: dir}))
+		a.Public()
 		app(a)
 		ln := memconn.Listen(a.Clock())
 		go a.Serve(ln)

@@ -842,6 +842,7 @@ func TestARouteWhoseMaxMessageIsAboveTheReassemblyBudgetIsRefusedAtRegistration(
 		}
 	}()
 	app := bites.New(bites.WithLimits(bites.Limits{ReassemblyBudget: 16 << 10}))
+	app.Public()
 	app.WebSocket("/x", newRoom().join, bites.MaxMessage(32<<10))
 }
 
@@ -917,6 +918,7 @@ func serveTCP(t *testing.T, register func(app *bites.App), opts ...bites.Option)
 	}
 	lb := &logBuf{}
 	app = bites.New(append([]bites.Option{bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil)))}, opts...)...)
+	app.Public()
 	register(app)
 	go app.Serve(ln)
 	t.Cleanup(func() { app.Close() })
@@ -974,6 +976,7 @@ func TestAWebSocketOverTLSEchoesAndBroadcastsThroughTheFlusherAlone(t *testing.T
 		t.Skip(err)
 	}
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
 	app.WebSocket("/rooms/{id}", func(ctx context.Context, in wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
 		topic.Subscribe(s)
 		return e.join(ctx, in, s)
@@ -1040,6 +1043,7 @@ func TestShutdownDropsAWebSocketThatDoesNotAnswerItsCloseAfterTheCloseTimeoutAnd
 	e := newRoom()
 	clk := bitetest.NewClock()
 	app := bites.New(bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewTextHandler(&logBuf{}, nil))))
+	app.Public()
 	app.WebSocket("/rooms/{id}", e.join)
 	srv := bitetest.Start(t, app)
 	w := memWS(t, srv, "/rooms/1")
@@ -1502,6 +1506,7 @@ func shutdownSpreadLog(t *testing.T, ctx context.Context, opts ...bites.Option) 
 	e := newRoom()
 	lb := &logBuf{}
 	app := bites.New(append([]bites.Option{bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil)))}, opts...)...)
+	app.Public()
 	app.WebSocket("/rooms/{id}", e.join)
 	srv := bitetest.Start(t, app)
 	for range 3 {
@@ -1553,6 +1558,7 @@ func TestTheStartUpSettingsMarkTheGoAwaySpreadDefaultOrCustom(t *testing.T) {
 	} {
 		lb := &logBuf{}
 		app := bites.New(append(tc.opts, bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil))))...)
+		app.Public()
 		app.WebSocket("/rooms/{id}", newRoom().join)
 		bites.StartForTest(app)
 		want := `setting="websocket shutdown close spread, at most" value=` + tc.value + " source=" + tc.source

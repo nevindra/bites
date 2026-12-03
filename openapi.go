@@ -634,9 +634,11 @@ func safeMethod(m string) bool { return m == "GET" || m == "HEAD" || m == "OPTIO
 // and HEAD. The document is built once, when the app starts serving, and served as the same
 // bytes every time; a route added after that is refused, as always. A route given Undocumented and
 // routes on a method OpenAPI 3.1 has no name for are left out of it; a WebSocket route is the get of
-// its handshake, with its messages under x-websocket. Calling OpenAPI twice, with a path
-// that is not a plain absolute path, or with no Title or Version panics.
-func (a *App) OpenAPI(path string, info Info) {
+// its handshake, with its messages under x-websocket. Like every route it states who may read it
+// (ADR 0102): bites.Public() or bites.Policy(fn) in opts, or one on the app above it, or it
+// panics; opts takes Policy, Public, Provide, Override, Use and UseEach. Calling OpenAPI twice,
+// with a path that is not a plain absolute path, or with no Title or Version panics.
+func (a *App) OpenAPI(path string, info Info, opts ...RouteOption) {
 	where := callerWhere()
 	label := "OpenAPI " + path
 	fail := func(format string, args ...any) {
@@ -672,13 +674,13 @@ func (a *App) OpenAPI(path string, info Info) {
 	rt := a.addRoute("GET", path, label, where)
 	a.methods["GET"] = true
 	a.docInfo, a.docPath, a.docWhere = &info, path, where
-	a.eachBuiltin(rt, BuiltinOpenAPI, path, label, where)
 	rt.serve = func(a *App, ex *engine.Exchange, _ *router.Params, _ context.Context, _ *Request) {
 		r := ex.Respond(200)
 		r.Header("Content-Type", "application/json")
 		b := r.Body()
 		*b = append(*b, a.doc...)
 	}
+	a.eachBuiltin(rt, BuiltinOpenAPI, path, label, where, opts)
 }
 
 // OpenAPIDocument returns the bytes of the API document, the JSON that OpenAPI serves, without
@@ -756,7 +758,7 @@ func (a *App) registry() *openapi.Registry {
 				return nil, false
 			},
 			Form: func(t reflect.Type) (reflect.Type, bool) {
-				if isOwn(t, "Form[") || isMultipart(t) || isSubmitted(t) {
+				if isOwn(t, "Form[") || isMultipart(t) {
 					return t.Field(0).Type, true
 				}
 				return nil, false
@@ -1010,6 +1012,16 @@ func (a *App) describeRoute(method, full, where string, inT reflect.Type, in *in
 			params = append(params, p)
 		}
 	}
+	if cfg.signer != nil {
+		// SignedBy (ADR 0101): the two parameters Signer.Sign adds, which the route needs whatever its Input reads.
+		for _, name := range []string{signExpiresParam, signSignatureParam} {
+			desc := "The moment the URL stops working, in Unix seconds, added by Signer.Sign."
+			if name == signSignatureParam {
+				desc = "The signature of the method, path, query and expiry, added by Signer.Sign."
+			}
+			params = append(params, map[string]any{"name": name, "in": "query", "required": true, "description": desc, "schema": map[string]any{"type": "string"}})
+		}
+	}
 	if len(params) > 0 {
 		op["parameters"] = params
 	}
@@ -1037,10 +1049,7 @@ func (a *App) describeRoute(method, full, where string, inT reflect.Type, in *in
 		}
 	}
 	statedValidators(responses, method, in, out)
-	// A Submitted form's mistakes are the handler's Page (ADR 0078), so only the other sections,
-	// or a body that is not a form, answer the 400.
-	formOnly := in.body != nil && in.body.sub
-	hasInput := in.path != nil || in.query != nil || in.header != nil || in.cookie != nil || (in.body != nil && !formOnly) || (in.validates && !formOnly) || len(provSecs) > 0
+	hasInput := in.path != nil || in.query != nil || in.header != nil || in.cookie != nil || in.body != nil || in.validates || len(provSecs) > 0
 	if hasInput {
 		responses["400"] = map[string]any{"$ref": "#/components/responses/InvalidInput"}
 	}
@@ -1058,6 +1067,10 @@ func (a *App) describeRoute(method, full, where string, inT reflect.Type, in *in
 			responses["400"] = map[string]any{"$ref": "#/components/responses/Error"}
 		}
 	}
+	if cfg.signer != nil {
+		responses["403"] = map[string]any{"$ref": "#/components/responses/Error"}
+		responses["410"] = map[string]any{"$ref": "#/components/responses/Error"}
+	}
 	if err := a.statedAnswers(reg, responses, cfg); err != nil {
 		return nil, err
 	}
@@ -1073,6 +1086,13 @@ func (a *App) describeRoute(method, full, where string, inT reflect.Type, in *in
 			return nil, err
 		}
 		responses[key] = r
+	}
+	// A route with a policy answers 403 when one says no (ADR 0102). It comes after ErrorStatus,
+	// since the policy's error is the application's own and ErrorStatus may state its members.
+	if len(cfg.policies) > 0 {
+		if _, ok := responses["403"]; !ok {
+			responses["403"] = map[string]any{"$ref": "#/components/responses/Error"}
+		}
 	}
 	// The error statuses the route says its handler returns (ErrorStatuses). A 429 is the
 	// rate limit's answer, with its headers, since RateLimiter.Allow in a Provider sends it.
@@ -1355,9 +1375,6 @@ func asDescription(err error, target **openapi.DescriptionError) bool {
 }
 
 // answer is one success response of a route.
-// pageErrors is the status of a Page's client-error answer, stated as the range 4XX.
-const pageErrors = 4
-
 type answer struct {
 	status  int
 	media   string // empty when the response has no body
@@ -1440,10 +1457,6 @@ func (a *App) responses(reg *openapi.Registry, t reflect.Type, p *outPlan) (map[
 	for status, b := range byStatus {
 		r := map[string]any{"description": engine.StatusText(status)}
 		key := strconv.Itoa(status)
-		if status == pageErrors {
-			r["description"] = "A page shown again for a client error, such as a form with what was wrong in it."
-			key = "4XX"
-		}
 		if len(b.media) > 0 {
 			content := map[string]any{}
 			for _, m := range b.media {
@@ -1545,11 +1558,6 @@ func (a *App) answersOf(reg *openapi.Registry, t reflect.Type, p *outPlan) ([]an
 		return as, nil
 	case wrapText:
 		return []answer{{status: 200, media: "text/plain", schema: map[string]any{"type": "string"}}}, nil
-	case wrapPage:
-		// A Page is the page itself on success and the form shown again on a client error
-		// (ADR 0078); which 4xx is the handler's, so the range is stated.
-		html := map[string]any{"type": "string"}
-		return []answer{{status: 200, media: "text/html", schema: html}, {status: pageErrors, media: "text/html", schema: html}}, nil
 	case wrapSSE:
 		return []answer{{status: 200, media: "text/event-stream", schema: map[string]any{"type": "string"}}}, nil
 	case wrapEvents:

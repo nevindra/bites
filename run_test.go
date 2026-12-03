@@ -71,6 +71,7 @@ func runHasNotReturned(t *testing.T, ran <-chan error) {
 func TestRunFinishesTheRequestInFlightWhenItsContextEndsAndThenReturnsNil(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	app := bites.New(bites.WithClock(bitetest.NewClock()))
+	app.Public()
 	app.Get("/slow", func(context.Context, Empty) (struct{}, error) { close(entered); <-release; return struct{}{}, nil })
 	ctx, cancel := context.WithCancel(context.Background())
 	ln, ran := runOver(t, app, ctx, 5*time.Second)
@@ -95,6 +96,7 @@ func TestRunReturnsOnlyAfterTheServicesHaveStopped(t *testing.T) {
 	var stopped atomic.Bool
 	started, stopping, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	app := bites.New(bites.WithClock(bitetest.NewClock()))
+	app.Public()
 	app.Service(bites.Service{Name: "db", Start: func(context.Context) error { close(started); return nil }, Stop: func(context.Context) error {
 		close(stopping)
 		<-release
@@ -117,6 +119,7 @@ func TestRunReturnsTheShutdownErrorWhenTheGracePeriodRunsOut(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	defer close(release)
 	app := bites.New(bites.WithClock(bitetest.NewClock()))
+	app.Public()
 	app.Get("/stuck", func(context.Context, Empty) (struct{}, error) { close(entered); <-release; return struct{}{}, nil })
 	ctx, cancel := context.WithCancel(context.Background())
 	ln, ran := runOver(t, app, ctx, 50*time.Millisecond)
@@ -136,6 +139,7 @@ func TestRunReturnsTheErrorOfAListenThatFailsWithoutWaitingForTheContext(t *test
 	}
 	defer busy.Close()
 	app := bites.New()
+	app.Public()
 	ran := make(chan error, 1)
 	go func() {
 		ran <- app.Run(context.Background(), 5*time.Second, func() error { return app.Listen(busy.Addr().String()) })
@@ -154,6 +158,7 @@ func TestRunStopsTheOtherListenersWhenOneFailsAndReturnsItsError(t *testing.T) {
 	}
 	defer busy.Close()
 	app := bites.New()
+	app.Public()
 	ln := memconn.Listen(app.Clock())
 	served := make(chan error, 1)
 	ran := make(chan error, 1)
@@ -174,6 +179,7 @@ func TestRunStopsTheOtherListenersWhenOneFailsAndReturnsItsError(t *testing.T) {
 
 func TestRunWithAContextAlreadyDoneStopsAtOnceAndReturnsNil(t *testing.T) {
 	app := bites.New(bites.WithClock(bitetest.NewClock()))
+	app.Public()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, ran := runOver(t, app, ctx, 5*time.Second)
@@ -185,6 +191,7 @@ func TestRunWithAContextAlreadyDoneStopsAtOnceAndReturnsNil(t *testing.T) {
 func TestRunReturnsNilOnceAShutdownCalledElsewhereHasReturned(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	app := bites.New(bites.WithClock(bitetest.NewClock()))
+	app.Public()
 	app.Get("/slow", func(context.Context, Empty) (struct{}, error) { close(entered); <-release; return struct{}{}, nil })
 	ln, ran := runOver(t, app, context.Background(), 5*time.Second)
 	sendOver(t, ln, "/slow")
@@ -203,6 +210,7 @@ func TestRunReturnsNilOnceAShutdownCalledElsewhereHasReturned(t *testing.T) {
 
 func TestRunReturnsAnErrorNamingAServeFunctionThatReturnedNil(t *testing.T) {
 	app := bites.New(bites.WithClock(bitetest.NewClock()))
+	app.Public()
 	ran := make(chan error, 1)
 	go func() {
 		ran <- app.Run(context.Background(), time.Second, func() error { return nil })
@@ -216,6 +224,7 @@ func TestRunReturnsAnErrorNamingAServeFunctionThatReturnedNil(t *testing.T) {
 func TestListenReturnsOnlyOnceShutdownHasReturnedSoMainCannotCutTheDrain(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	app := bites.New(bites.WithClock(bitetest.NewClock()))
+	app.Public()
 	app.Get("/slow", func(context.Context, Empty) (struct{}, error) { close(entered); <-release; return struct{}{}, nil })
 	ln := memconn.Listen(app.Clock())
 	served := make(chan error, 1)

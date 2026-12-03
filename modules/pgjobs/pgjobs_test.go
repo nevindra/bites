@@ -81,6 +81,7 @@ func (w *world) client(o pgjobs.Options) *pgjobs.Client {
 func serve(t testing.TB, c *pgjobs.Client, opts ...bites.Option) *bites.App {
 	t.Helper()
 	app := bites.New(opts...)
+	app.Public()
 	app.Service(c.Service())
 	bitetest.Start(t, app)
 	return app
