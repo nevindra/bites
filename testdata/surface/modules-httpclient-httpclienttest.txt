@@ -1,0 +1,24 @@
+field Call.Body []byte
+field Call.BodyTruncated bool
+field Call.Header http.Header
+field Call.Method string
+field Call.Pattern string
+field Call.URL *url.URL
+func Func(f func(Call) Reply) Reply
+func Hang() Reply
+func JSON(code int, v any) Reply
+func Lost() Reply
+func New(t testing.TB) *Fake
+func Refused() Reply
+func Status(code int) Reply
+func Text(code int, body string) Reply
+method Call.PathValue func(name string) string
+method Fake.Calls func() []Call
+method Fake.CallsTo func(pattern string) []Call
+method Fake.Handle func(pattern string, replies ...Reply)
+method Fake.RoundTrip func(req *http.Request) (*http.Response, error)
+method Reply.Times func(n int) Reply
+method Reply.With func(key, value string) Reply
+type Call struct
+type Fake struct
+type Reply struct

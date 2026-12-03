@@ -805,12 +805,12 @@ func TestTheListOfDeclaredQueryKeysInAnUnknownKeysMessageIsCapped(t *testing.T) 
 }
 
 func TestAnUnknownQueryKeyIsReportedOnlyAfterTheRoutesMiddlewareHasLetTheRequestIn(t *testing.T) {
-	deny := func(ctx context.Context, r bites.Request, next bites.Next) (bites.Response, error) {
+	deny := bites.MiddlewareFunc(func(ctx context.Context, r bites.Request, next bites.Next) (bites.Response, error) {
 		if r.Header("Authorization") == "" {
 			return bites.Problem(401, "sign in"), nil
 		}
 		return next.Call(ctx), nil
-	}
+	})
 	srv := start(t, func(app *bites.App) {
 		app.Get("/f", echo[accountIn], bites.RejectUnknownQueryKeys(), bites.Use(deny))
 	})

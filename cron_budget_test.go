@@ -11,7 +11,7 @@ func TestARouteBesideACronKeepsTheRequestAllocationsAtTwo(t *testing.T) {
 		t.Skip("the race detector changes allocation counts")
 	}
 	c := memRig(t, func(a *App) {
-		a.Service(Cron("nightly", "30 2 * * *", time.UTC, func(context.Context) error { return nil }, CronOptions{Lock: NewMemoryJobLock()}))
+		a.Service(Cron("nightly", "30 2 * * *", time.UTC, func(context.Context) error { return nil }))
 		a.Post("/users/{id}", budgetHandler)
 	})
 	got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")

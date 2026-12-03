@@ -715,16 +715,58 @@ func (x *SocketOwners) closeAllSpread() {
 	if len(targets) == 0 {
 		return
 	}
-	win := targets[0].GoAwayWindow(len(targets))
+	win := spreadClose(targets, 1012, "service restart")
 	x.link.log.Warn("bites: the broker may have lost sign-out orders, so every socket of this SocketOwners is closed with 1012 to be authenticated again; set SocketOwnersOptions.OnGap to check your Users instead",
 		"owners", x.link.name, "sockets", len(targets), "window", win)
+}
+
+// spreadClose closes every socket in targets with status, each after a random share of the window
+// the server allows (1 ms a socket, at most the app's go-away spread), so the clients do not
+// reconnect together; it returns the window. targets must not be empty.
+func spreadClose(targets []*engine.WS, status uint16, reason string) time.Duration {
+	win := targets[0].GoAwayWindow(len(targets))
 	for _, w := range targets {
 		if win <= 0 {
-			w.Close(1012, "service restart")
+			w.Close(status, reason)
 			continue
 		}
-		time.AfterFunc(rand.N(win), func() { w.Close(1012, "service restart") })
+		time.AfterFunc(rand.N(win), func() { w.Close(status, reason) })
 	}
+	return win
+}
+
+// closeAll closes every Socket of the Topic with 1011, spread as a go-away is: the broker ended
+// its subscription for good, so the Topic can no longer deliver to them, and a client that
+// reconnects joins again, which subscribes anew. Functions of Listen are not told; the Error
+// log of the failure names the topic.
+func (t *Topic[Out]) closeAll() {
+	t.mu.Lock()
+	targets := make([]*engine.WS, 0, len(t.subs))
+	for w := range t.subs {
+		targets = append(targets, w)
+	}
+	t.mu.Unlock()
+	if len(targets) > 0 {
+		spreadClose(targets, 1011, "the broker failed")
+	}
+}
+
+// failSockets is the Fail of a SocketOwners' subscription: the orders can no longer arrive, which
+// cannot be told from none, so every Socket is closed with 1011, the way a gap fails closed.
+func (x *SocketOwners) failSockets(err error) {
+	l := x.link
+	l.log.Error("bites: the broker ended this SocketOwners' subscription for good, so every socket it holds is closed with 1011 and the next socket added subscribes again; check the broker's own log and its credentials", "owners", l.name, "err", err)
+	go func() {
+		x.mu.Lock()
+		targets := make([]*engine.WS, 0, len(x.ownerOf))
+		for w := range x.ownerOf {
+			targets = append(targets, w)
+		}
+		x.mu.Unlock()
+		if len(targets) > 0 {
+			spreadClose(targets, 1011, "the broker failed")
+		}
+	}()
 }
 
 // sync starts or ends the broker subscription to match whether a socket is held, under the
@@ -740,7 +782,7 @@ func (x *SocketOwners) sync() {
 	n := len(x.ownerOf)
 	x.mu.Unlock()
 	if n > 0 && l.stop == nil {
-		l.stop = l.broker.Subscribe(l.name, x.deliver, x.gap)
+		l.stop = l.broker.Subscribe(l.name, Subscriber{Deliver: x.deliver, Gap: x.gap, Fail: x.failSockets})
 	} else if n == 0 && l.stop != nil {
 		l.stop()
 		l.stop = nil

@@ -27,7 +27,7 @@ func TestATypedJSONPOSTBehindAConcurrencyLimiterWithAFreeSlotStillAllocatesTwice
 		t.Fatalf("allocs/request = %v, want exactly 2: the limiter takes a free slot with no allocation", got)
 	}
 	// The route with a middleware that does nothing costs the same, so the limiter adds nothing.
-	pass := func(ctx context.Context, _ Request, next Next) (Response, error) { return next.Call(ctx), nil }
+	pass := MiddlewareFunc(func(ctx context.Context, _ Request, next Next) (Response, error) { return next.Call(ctx), nil })
 	c2 := memRig(t, func(a *App) { a.Post("/users/{id}", budgetHandler, Use(pass)) })
 	if base := keepAlive(t, c2, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK"); base != got {
 		t.Fatalf("the limiter costs %v allocations and an empty middleware %v", got, base)
@@ -166,7 +166,7 @@ func TestARequestRefusedByAConcurrencyLimiterCostsWhatAnErrorAnswerCosts(t *test
 	// refusal from a middleware costs, which the limiter must not exceed.
 	refusal := ServiceUnavailable("busy").WithHeader("Retry-After", "1")
 	c2 := memRig(t, func(a *App) {
-		a.Post("/users/{id}", budgetHandler, Use(func(context.Context, Request, Next) (Response, error) { return Response{}, refusal }))
+		a.Post("/users/{id}", budgetHandler, Use(MiddlewareFunc(func(context.Context, Request, Next) (Response, error) { return Response{}, refusal })))
 	})
 	base := keepAlive(t, c2, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 503 Service Unavailable")
 	t.Logf("a typed JSON POST refused by a ConcurrencyLimiter: %v allocations per request; refused by a middleware returning a ready 503: %v", got, base)

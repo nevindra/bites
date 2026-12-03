@@ -473,3 +473,84 @@ func TestATopicWithoutAResolveDropsAServerOnlyVariantForItsSocketsWithAWarnAndLi
 		}
 	}
 }
+
+func TestABrokerThatEndsASubscriptionForGoodClosesTheTopicsSocketsWith1011AndLogsItAndTheNextSocketSubscribesAgain(t *testing.T) {
+	bus := bitetest.NewBroker()
+	var log logBuf
+	topic := bites.NewTopic[wsOut]("room.fail", bus, bites.TopicOptions{Log: slog.New(slog.NewTextHandler(&log, nil))})
+	c := brokerApp(t, topic)
+	bus.FailSubscriptions(errors.New("authorization revoked"))
+	c.expectClose(1011)
+	c.closeWith(1011, "")
+	waitFor(t, "the topic to leave the broker", func() bool { return bus.Subscriptions("room.fail") == 0 && topic.Len() == 0 })
+	if got := log.String(); !strings.Contains(got, "level=ERROR") || !strings.Contains(got, "room.fail") || !strings.Contains(got, "authorization revoked") {
+		t.Fatalf("the failure was not logged at Error with the topic and the cause: %q", got)
+	}
+	c2 := brokerApp(t, topic)
+	if bus.Subscriptions("room.fail") != 1 {
+		t.Fatalf("the next socket did not subscribe again: %d subscriptions", bus.Subscriptions("room.fail"))
+	}
+	if err := topic.Publish(wsOut{Text: "back"}); err != nil {
+		t.Fatal(err)
+	}
+	c2.expectText(`{"text":"back"}`)
+}
+
+func TestABrokerThatEndsASubscriptionForGoodClosesEverySocketOfASocketOwnersWith1011(t *testing.T) {
+	bus := bitetest.NewBroker()
+	owners := bites.NewSocketOwners("signout.fail", bus, bites.SocketOwnersOptions{Log: slog.New(slog.NewTextHandler(&logBuf{}, nil))})
+	srv, _, _ := startWS(t, func(app *bites.App) {
+		app.WebSocket("/feed", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+			return bites.Inbox[wsMsg]{}, owners.Add("ana", s)
+		})
+	})
+	c := memWS(t, srv, "/feed")
+	waitFor(t, "the socket to be added", func() bool { return owners.Len("ana") == 1 })
+	bus.FailSubscriptions(nil)
+	c.expectClose(1011)
+}
+
+// readyBroker is a Broker with the BrokerReadiness capability whose Publish fails with err.
+type readyBroker struct {
+	*bitetest.Broker
+	listening bool
+	err       error
+}
+
+func (r readyBroker) Listening() bool                               { return r.listening }
+func (r readyBroker) Publish(context.Context, string, []byte) error { return r.err }
+
+func TestAPublishThatFailsOnABrokerThatIsNotListeningIsErrBrokerDownAndAnswers503(t *testing.T) {
+	cause := errors.New("connection refused")
+	topic := bites.NewTopic[wsOut]("down", readyBroker{Broker: bitetest.NewBroker(), err: cause}, bites.TopicOptions{})
+	err := topic.Publish(wsOut{Text: "x"})
+	if !errors.Is(err, bites.ErrBrokerDown) || !errors.Is(err, cause) {
+		t.Fatalf("a failed Publish on a broker that is not listening is %v, want ErrBrokerDown wrapping the cause", err)
+	}
+	var hs bites.HasStatus
+	if !errors.As(err, &hs) {
+		t.Fatal("ErrBrokerDown states no HTTP answer")
+	}
+	if se := hs.HTTPError(); se.Status != 503 || strings.Contains(se.Message, "refused") {
+		t.Fatalf("the answer is %d %q, want a 503 that names no cause", se.Status, se.Message)
+	}
+}
+
+func TestAPublishThatFailsOnABrokerThatIsListeningOrHasNoReadinessIsNotErrBrokerDown(t *testing.T) {
+	cause := errors.New("rejected")
+	listening := readyBroker{Broker: bitetest.NewBroker(), listening: true, err: cause}
+	if err := bites.NewTopic[wsOut]("up", listening, bites.TopicOptions{}).Publish(wsOut{}); errors.Is(err, bites.ErrBrokerDown) || !errors.Is(err, cause) {
+		t.Fatalf("a listening broker: %v", err)
+	}
+	bus := bitetest.NewBroker()
+	bus.Fail(cause)
+	if err := bites.NewTopic[wsOut]("plain", bus, bites.TopicOptions{}).Publish(wsOut{}); errors.Is(err, bites.ErrBrokerDown) || !errors.Is(err, cause) {
+		t.Fatalf("a broker with no readiness: %v", err)
+	}
+	bus.Fail(nil)
+	bus.Limit(1)
+	var pe *bites.PayloadError
+	if err := bites.NewTopic[wsOut]("big", bus, bites.TopicOptions{}).Publish(wsOut{Text: "too long"}); !errors.As(err, &pe) || errors.Is(err, bites.ErrBrokerDown) {
+		t.Fatalf("a too large message is %v, want a *PayloadError that is not ErrBrokerDown", err)
+	}
+}

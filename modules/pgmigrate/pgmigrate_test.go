@@ -9,9 +9,26 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nevindra/bites/migrate"
 	"github.com/nevindra/bites/modules/pgmigrate"
+)
+
+// pgDB has the four methods of modules/pg's DB (which this module does not import), so what
+// satisfies it, such as the transaction of pgtest.Begin, is accepted as the DB of an Options.
+type pgDB interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+var (
+	_ pgmigrate.DB = (*pgxpool.Pool)(nil)
+	_ pgmigrate.DB = pgx.Tx(nil)
+	_ pgmigrate.DB = pgDB(nil)
 )
 
 var ctx = context.Background()

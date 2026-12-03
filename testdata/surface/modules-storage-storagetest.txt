@@ -1,0 +1,4 @@
+field Options.MaxSize int64
+func TestPresigner(t *testing.T, newStore func(t *testing.T) storage.Store)
+func TestStore(t *testing.T, newStore func(t *testing.T) storage.Store, opts ...Options)
+type Options struct

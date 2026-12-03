@@ -722,15 +722,17 @@ func (a *App) unmatched(ex *engine.Exchange, res router.Result, allow string) {
 // request including a 404, a 405 and a CORS preflight. Calls add to the end of the chain, so the
 // first one given is outermost. Unlike a group's Use it may come after routes, because it is
 // read when a request arrives and a late call cannot skip a route. A nil middleware panics, and
-// so does a call after the app started serving.
+// so do one whose MiddlewareInfo says NotOnApp (Idempotency), one whose MiddlewareInfo cannot be kept,
+// and a call after the app started serving.
 func (a *App) Use(mw ...Middleware) {
 	where := callerWhere()
 	for i, m := range mw {
-		if m == nil {
-			panic(&RegistrationError{msg: fmt.Sprintf("app: Use: middleware %d is nil\n\tregistered at %s", i+1, where)})
+		d, err := checkMiddleware(m, i+1)
+		if err != nil {
+			panic(&RegistrationError{msg: "app: Use: " + err.Error() + "\n\tregistered at " + where})
 		}
-		if sameCode(m, (*Idempotency)(nil).serve) {
-			panic(&RegistrationError{msg: "app: Use: middleware " + strconv.Itoa(i+1) + " is Idempotency, which keeps an answer for each route and reads the body with the route's limits, so on the app it has no route to do either: give it to a group or a route with Use\n\tregistered at " + where})
+		if why := d.misplaced(true); why != "" {
+			panic(&RegistrationError{msg: "app: Use: middleware " + strconv.Itoa(i+1) + " is " + why + "\n\tregistered at " + where})
 		}
 	}
 	a.mu.Lock()

@@ -40,7 +40,7 @@ func newWorld(t *testing.T, clk *bitetest.Clock) world {
 		t.Fatal(err)
 	}
 	table := fmt.Sprintf("t_jobstest_%d_%d", os.Getpid(), tableSeq.Add(1))
-	c := pgjobs.New(pgjobs.Options{Pool: pool, Table: table, Clock: clk})
+	c := pgjobs.New(pgjobs.Options{DB: pool, Table: table, Clock: clk})
 	for _, m := range c.Migrations().Migrations {
 		if _, err := pool.Exec(context.Background(), m.SQL); err != nil {
 			t.Fatal(err)
@@ -200,7 +200,7 @@ func TestEnqueuedFailsTheTestSayingWhatIsWrongWhenTheStoredArgsDoNotDecode(t *te
 	type changed struct {
 		Email int `json:"email"`
 	}
-	c2 := pgjobs.New(pgjobs.Options{Pool: w.pool, Table: w.table})
+	c2 := pgjobs.New(pgjobs.Options{DB: w.pool, Table: w.table})
 	k2 := pgjobs.Register(c2, "welcome-mail", func(context.Context, pgjobs.Job[changed]) error { return nil })
 	mustContain(t, failure(t, func(tb testing.TB) { pgjobstest.Enqueued(tb, c2, k2) }), "welcome-mail", "do not decode", "a@b")
 }
@@ -237,7 +237,7 @@ func TestAHandlerTestAssertsWhatARequestEnqueuedThenRunsItAndSeesItsEffect(t *te
 func TestATableThatWasNeverMigratedFailsTheTestSayingToRunTheMigrations(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t, bitetest.NewClock())
-	bare := pgjobs.New(pgjobs.Options{Pool: w.pool, Table: "t_jobstest_never_migrated"})
+	bare := pgjobs.New(pgjobs.Options{DB: w.pool, Table: "t_jobstest_never_migrated"})
 	k := pgjobs.Register(bare, "welcome-mail", func(context.Context, pgjobs.Job[welcome]) error { return nil })
 	mustContain(t, failure(t, func(tb testing.TB) { pgjobstest.Enqueued(tb, bare, k) }), "Migrations")
 	mustContain(t, failure(t, func(tb testing.TB) { pgjobstest.RunDue(tb, bare) }), "Migrations")

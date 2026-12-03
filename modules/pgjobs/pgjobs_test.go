@@ -67,7 +67,10 @@ func newWorld(t testing.TB) *world {
 // client is a Client on the world's table, which it creates.
 func (w *world) client(o pgjobs.Options) *pgjobs.Client {
 	w.t.Helper()
-	o.Pool, o.Table = w.pool, w.table
+	if o.DB == nil {
+		o.DB = w.pool
+	}
+	o.Table = w.table
 	if o.Log == nil {
 		o.Log = slog.New(slog.NewTextHandler(w.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
@@ -160,22 +163,23 @@ func TestNewRefusesAnOptionThatCannotWorkNamingTheLine(t *testing.T) {
 		o    pgjobs.Options
 		want string
 	}{
-		"no pool":      {pgjobs.Options{}, "pgjobs.New: Pool is nil"},
-		"table":        {pgjobs.Options{Pool: pool, Table: "jobs; drop"}, `Table "jobs; drop" is not a plain identifier`},
-		"long table":   {pgjobs.Options{Pool: pool, Table: strings.Repeat("t", 41)}, "at most 40 bytes"},
-		"queue name":   {pgjobs.Options{Pool: pool, Queues: map[string]int{"a b": 1}}, `queue "a b" is not a plain name`},
-		"no workers":   {pgjobs.Options{Pool: pool, Queues: map[string]int{"mail": 0}}, `queue "mail" runs 0 jobs at once: give at least 1`},
-		"negative":     {pgjobs.Options{Pool: pool, KeepFailed: -time.Second}, "KeepFailed is -1s, which is not a time"},
-		"poll":         {pgjobs.Options{Pool: pool, PollEvery: time.Millisecond}, "PollEvery is 1ms: give at least 10ms"},
-		"lease":        {pgjobs.Options{Pool: pool, Lease: 500 * time.Millisecond}, "Lease is 500ms: give at least one second"},
-		"nil observer": {pgjobs.Options{Pool: pool, Observers: []pgjobs.Observer{nil}}, "Observers[0] is nil"},
+		"no pool":      {pgjobs.Options{}, "pgjobs.New: DB is nil"},
+		"nil pool":     {pgjobs.Options{DB: (*pgxpool.Pool)(nil)}, "pgjobs.New: DB is nil"},
+		"table":        {pgjobs.Options{DB: pool, Table: "jobs; drop"}, `Table "jobs; drop" is not a plain identifier`},
+		"long table":   {pgjobs.Options{DB: pool, Table: strings.Repeat("t", 41)}, "at most 40 bytes"},
+		"queue name":   {pgjobs.Options{DB: pool, Queues: map[string]int{"a b": 1}}, `queue "a b" is not a plain name`},
+		"no workers":   {pgjobs.Options{DB: pool, Queues: map[string]int{"mail": 0}}, `queue "mail" runs 0 jobs at once: give at least 1`},
+		"negative":     {pgjobs.Options{DB: pool, KeepFailed: -time.Second}, "KeepFailed is -1s, which is not a time"},
+		"poll":         {pgjobs.Options{DB: pool, PollEvery: time.Millisecond}, "PollEvery is 1ms: give at least 10ms"},
+		"lease":        {pgjobs.Options{DB: pool, Lease: 500 * time.Millisecond}, "Lease is 500ms: give at least one second"},
+		"nil observer": {pgjobs.Options{DB: pool, Observers: []pgjobs.Observer{nil}}, "Observers[0] is nil"},
 	} {
 		mustPanic(t, name, tc.want, func() { pgjobs.New(tc.o) })
 	}
 }
 
 func TestRegisterRefusesAKindThatCannotWorkNamingTheLine(t *testing.T) {
-	c := pgjobs.New(pgjobs.Options{Pool: lazyPool(t), Queues: map[string]int{"mail": 2}})
+	c := pgjobs.New(pgjobs.Options{DB: lazyPool(t), Queues: map[string]int{"mail": 2}})
 	ok := func(context.Context, pgjobs.Job[mail]) error { return nil }
 	pgjobs.Register(c, "send", ok, pgjobs.KindOptions{Queue: "mail"})
 	mustPanic(t, "name", `pgjobs.Register("send mail"): the name is not a plain name`, func() { pgjobs.Register(c, "send mail", ok) })
@@ -190,7 +194,7 @@ func TestRegisterRefusesAKindThatCannotWorkNamingTheLine(t *testing.T) {
 }
 
 func TestAScheduleThatCannotWorkIsRefusedNamingTheLine(t *testing.T) {
-	c := pgjobs.New(pgjobs.Options{Pool: lazyPool(t), PollEvery: time.Second})
+	c := pgjobs.New(pgjobs.Options{DB: lazyPool(t), PollEvery: time.Second})
 	k := pgjobs.Register(c, "report", func(context.Context, pgjobs.Job[mail]) error { return nil })
 	k.Every("hourly", time.Hour, mail{})
 	mustPanic(t, "short", `Kind("report").Every("fast"): the interval 500ms is under PollEvery (1s)`, func() { k.Every("fast", 500*time.Millisecond, mail{}) })
@@ -201,7 +205,7 @@ func TestAScheduleThatCannotWorkIsRefusedNamingTheLine(t *testing.T) {
 }
 
 func TestEnqueueRefusesWhatCannotWorkAndStoresNothing(t *testing.T) {
-	c := pgjobs.New(pgjobs.Options{Pool: lazyPool(t)})
+	c := pgjobs.New(pgjobs.Options{DB: lazyPool(t)})
 	k := pgjobs.Register(c, "send", func(context.Context, pgjobs.Job[mail]) error { return nil })
 	pool := lazyPool(t)
 	for name, tc := range map[string]struct {
@@ -302,7 +306,7 @@ func TestMigrationsIsTheSetOfTheTableAndItsLaterVersionsRunAgain(t *testing.T) {
 // versions existed is taken up as version 1, its jobs kept.
 func TestATableMadeBeforeVersionsExistedIsTakenUpAsVersionOne(t *testing.T) {
 	w := newWorld(t)
-	c := pgjobs.New(pgjobs.Options{Pool: w.pool, Table: w.table})
+	c := pgjobs.New(pgjobs.Options{DB: w.pool, Table: w.table})
 	if _, err := w.pool.Exec(ctx, c.Migrations().Migrations[0].SQL); err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +345,7 @@ func TestEnqueueAndWorkOnTablesBehindTheCodeSayToRunTheMigrations(t *testing.T) 
 // the error names what to run.
 func TestTheServiceRefusesToStartOnTablesBehindTheCodeNamingTheRunner(t *testing.T) {
 	w := newWorld(t)
-	c := pgjobs.New(pgjobs.Options{Pool: w.pool, Table: w.table})
+	c := pgjobs.New(pgjobs.Options{DB: w.pool, Table: w.table})
 	err := c.Service().Start(ctx)
 	if err == nil {
 		t.Fatal("the Service started on a database with no jobs table")

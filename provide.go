@@ -158,7 +158,20 @@ func newProvider[T, D any](fn func(context.Context, Request, D) (T, error), over
 	if fn == nil {
 		return nil, refusalf("%s: the Provider is nil", def.verb())
 	}
-	deps, secs, err := readDeps(def.verb(), "Provider", reflect.TypeFor[D](), def.t,
+	// An AuthProvider's dependencies are its own D inside an authDeps, at offset 0, so they are
+	// read and filled as D's are; that type, which only this package can name, is also how an
+	// AuthProvider is told from any other function (ADR 0069).
+	// A CustomAuth around another AuthProvider holds one authDeps in another, each at offset 0.
+	dt := reflect.TypeFor[D]()
+	_, isAuth := any(*new(D)).(authDepsOf)
+	for {
+		ad, ok := reflect.Zero(dt).Interface().(authDepsOf)
+		if !ok {
+			break
+		}
+		dt = ad.authDepsType()
+	}
+	deps, secs, err := readDeps(def.verb(), "Provider", dt, def.t,
 		"the path and the body are the Input's: ask for the value in the Input, or give the Provider a Header")
 	if err != nil {
 		return nil, err
@@ -166,17 +179,17 @@ func newProvider[T, D any](fn func(context.Context, Request, D) (T, error), over
 	def.deps, def.secs = deps, secs
 	def.node = &provider[T, D]{fn: fn}
 	def.copyT = copyValue[T]
-	if f, ok := any(fn).(func(context.Context, Request, struct{}) (T, error)); ok {
-		if def.auth = authOf(f); def.auth != nil {
-			alts := append(slices.Clone(def.auth.alts), authAlt{})
-			def.opt = &providerDef{
-				t: reflect.TypeFor[Opt[T]](), where: where, base: def, copyT: copyValue[Opt[T]],
-				auth: &authDoc{alts: alts},
-				node: &optProvider[T]{fn: f, doc: def.auth},
-			}
+	if !isAuth {
+		return def, nil
+	}
+	def.auth = probeAuth(fn)
+	if f, ok := any(fn).(func(context.Context, Request, authDeps[struct{}]) (T, error)); ok && def.auth != nil {
+		alts := append(slices.Clone(def.auth.alts), authAlt{})
+		def.opt = &providerDef{
+			t: reflect.TypeFor[Opt[T]](), where: where, base: def, copyT: copyValue[Opt[T]],
+			auth: &authDoc{alts: alts},
+			node: &optProvider[T]{fn: f, doc: def.auth},
 		}
-	} else {
-		def.auth = customAuthOf(fn)
 	}
 	return def, nil
 }

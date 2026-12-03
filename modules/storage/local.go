@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -51,7 +52,21 @@ type LocalOptions struct {
 // half-written file. A crash leaves a ".put-" file behind, which no listing shows and which can be
 // deleted. Files are created readable by the owner and its group (0640), folders 0750.
 //
-// Local does not store a content type, is a Presigner only when LocalOptions gives it a Signer, and a key may not be both an object and a folder
+// The content type, Cache-Control and metadata of an object are kept in a small JSON file beside the
+// objects, in the hidden folder ".meta" of the directory (".meta/a/.b.png.json" for "a/b.png"). It
+// is a file and not an extended attribute because os.Root has no way to set one, tmpfs and many
+// file systems refuse them, and a backup or an rsync of the directory would lose them silently. A
+// part of a key never starts with a dot, so no key can name the file. The file records the ETag of
+// the object it describes, and Stat ignores one whose ETag is not the object's (a Put that crashed
+// between its two renames, or a file replaced by hand): the object then has no stored type and
+// File sends the type of the key's extension. Put writes the sidecar before it renames the object
+// over the key, so a failed Put leaves the old object and its type; two Puts of one key at once
+// can leave the object of one with the sidecar of the other, which Stat then ignores. Delete
+// removes both. A listing fills no stored field, so a sidecar is read only by Stat. Put with
+// IfNoneMatch hard-links the new file to the key, so it needs a file system that has hard links
+// (every Linux and macOS one but FAT and some network mounts, where it is an error naming that).
+//
+// Local is a Presigner only when LocalOptions gives it a Signer, and a key may not be both an object and a folder
 // (ErrConflict). List is in key order whatever the file system's own order is, and its memory is a
 // folder's listing for each level of depth.
 type Local struct {
@@ -107,16 +122,77 @@ func (l *Local) object(key string, fi fs.FileInfo) Object {
 	return Object{Key: key, Size: fi.Size(), ModTime: fi.ModTime(), ETag: l.etag(fi)}
 }
 
+// sidecar is what Local keeps beside an object.
+type sidecar struct {
+	ETag  string            `json:"etag"`
+	Type  string            `json:"type,omitempty"`
+	Cache string            `json:"cache,omitempty"`
+	Meta  map[string]string `json:"meta,omitempty"`
+}
+
+// metaPath is where the sidecar of a key lives. Its last part starts with a dot, as no part of a key does.
+func metaPath(key string) string {
+	dir, base := path.Split(key)
+	return ".meta/" + dir + "." + base + ".json"
+}
+
+func (l *Local) writeSidecar(key string, sc sidecar) error {
+	b, err := json.Marshal(sc)
+	if err != nil {
+		return err
+	}
+	p := metaPath(key)
+	dir := path.Dir(p)
+	if err := l.root.MkdirAll(dir, 0o750); err != nil {
+		return err
+	}
+	tmp, f, err := l.createTemp(dir)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = l.root.Rename(tmp, p)
+	}
+	if err != nil {
+		l.root.Remove(tmp)
+	}
+	return err
+}
+
+// withSidecar fills the stored fields of o from its sidecar, when there is one that is o's.
+func (l *Local) withSidecar(o Object) Object {
+	b, err := l.root.ReadFile(metaPath(o.Key))
+	if err != nil {
+		return o
+	}
+	var sc sidecar
+	if json.Unmarshal(b, &sc) != nil || sc.ETag != o.ETag {
+		return o
+	}
+	o.ContentType, o.CacheControl, o.Metadata = sc.Type, sc.Cache, cloneMeta(sc.Meta)
+	return o
+}
+
 // Put implements Store.
-func (l *Local) Put(ctx context.Context, key string, r io.Reader, size int64) (Object, error) {
+func (l *Local) Put(ctx context.Context, key string, r io.Reader, po PutOptions) (Object, error) {
 	if err := checkKey("put", key); err != nil {
 		return Object{}, err
 	}
-	if err := checkSize("put", key, size, l.max); err != nil {
+	po, err := checkPut(key, po, l.max)
+	if err != nil {
 		return Object{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		return Object{}, refused("put", key, err)
+	}
+	if po.IfNoneMatch {
+		if fi, err := l.root.Lstat(key); err == nil && !fi.IsDir() {
+			return Object{}, newErr("put", key, ErrExists)
+		}
 	}
 	dir := path.Dir(key)
 	if dir != "." {
@@ -132,7 +208,7 @@ func (l *Local) Put(ctx context.Context, key string, r io.Reader, size int64) (O
 	if err != nil {
 		return Object{}, l.putErr(key, err)
 	}
-	b := newBody(ctx, r, size, l.max)
+	b := newBody(ctx, r, sizeOf(po), l.max)
 	buf := make([]byte, 32<<10)
 	_, err = io.CopyBuffer(f, struct{ io.Reader }{b}, buf)
 	if err == nil {
@@ -140,6 +216,14 @@ func (l *Local) Put(ctx context.Context, key string, r io.Reader, size int64) (O
 	}
 	if err == nil {
 		err = f.Sync()
+	}
+	var etag string
+	if err == nil {
+		// A rename keeps the modification time, so the ETag the object will have is known now.
+		var fi fs.FileInfo
+		if fi, err = f.Stat(); err == nil {
+			etag = l.etag(fi)
+		}
 	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
@@ -152,15 +236,38 @@ func (l *Local) Put(ctx context.Context, key string, r io.Reader, size int64) (O
 		}
 		return Object{}, newErr("put", key, err)
 	}
-	if err := l.root.Rename(tmp, key); err != nil {
+	sc := sidecar{ETag: etag, Type: po.ContentType, Cache: po.CacheControl, Meta: po.Metadata}
+	if po.IfNoneMatch {
+		// Create-only: the link fails when the key is taken, which a rename would not.
+		err := l.root.Link(tmp, key)
 		l.root.Remove(tmp)
-		return Object{}, l.putErr(key, err)
+		switch {
+		case errors.Is(err, fs.ErrExist):
+			return Object{}, newErr("put", key, ErrExists)
+		case err != nil:
+			return Object{}, l.putErr(key, fmt.Errorf("IfNoneMatch needs hard links and this file system refused one: %w", err))
+		}
+		if err := l.writeSidecar(key, sc); err != nil {
+			l.root.Remove(key)
+			return Object{}, newErr("put", key, fmt.Errorf("the content type and metadata could not be stored: %w", err))
+		}
+	} else {
+		if err := l.writeSidecar(key, sc); err != nil {
+			l.root.Remove(tmp)
+			return Object{}, newErr("put", key, fmt.Errorf("the content type and metadata could not be stored: %w", err))
+		}
+		if err := l.root.Rename(tmp, key); err != nil {
+			l.root.Remove(tmp)
+			return Object{}, l.putErr(key, err)
+		}
 	}
 	fi, err := l.root.Stat(key)
 	if err != nil {
 		return Object{}, newErr("put", key, err)
 	}
-	return l.object(key, fi), nil
+	o := l.object(key, fi)
+	o.ContentType, o.CacheControl, o.Metadata = po.ContentType, po.CacheControl, cloneMeta(po.Metadata)
+	return o, nil
 }
 
 // putErr turns the file system's refusal to hold a key into ErrConflict when that is what it is.
@@ -227,7 +334,7 @@ func (l *Local) Stat(ctx context.Context, key string) (Object, error) {
 	if !fi.Mode().IsRegular() {
 		return Object{}, newErr("stat", key, ErrNotFound)
 	}
-	return l.object(key, fi), nil
+	return l.withSidecar(l.object(key, fi)), nil
 }
 
 // Delete implements Store. A folder it leaves empty stays: removing it would race with a Put into
@@ -252,41 +359,10 @@ func (l *Local) Delete(ctx context.Context, key string) error {
 	if err := l.root.Remove(key); err != nil && !notFound(err) {
 		return newErr("delete", key, err)
 	}
-	return nil
-}
-
-// Copy implements Store.
-func (l *Local) Copy(ctx context.Context, from, to string) error {
-	if err := checkKey("copy", from); err != nil {
-		return err
-	}
-	if err := checkKey("copy", to); err != nil {
-		return err
-	}
-	o, err := l.Stat(ctx, from)
-	if err != nil {
-		return retag("copy", from, err)
-	}
-	src, err := l.Open(ctx, from)
-	if err != nil {
-		return retag("copy", from, err)
-	}
-	defer src.Close()
-	if _, err := l.Put(ctx, to, src, o.Size); err != nil {
-		return retag("copy", to, err)
+	if err := l.root.Remove(metaPath(key)); err != nil && !notFound(err) {
+		return newErr("delete", key, err)
 	}
 	return nil
-}
-
-// retag gives the error of a call made for another the name of the call the application made.
-func retag(op, key string, err error) error {
-	var e *Error
-	if errors.As(err, &e) {
-		c := *e
-		c.Op, c.Key = op, key
-		return &c
-	}
-	return newErr(op, key, err)
 }
 
 // List implements Store.

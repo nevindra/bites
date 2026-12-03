@@ -17,7 +17,7 @@
 // caller may take them. Make the table by running Migrations with pgmigrate.Run before the app
 // starts, and register the Service so expired rows are deleted:
 //
-//	store := pgcache.New(pgcache.Options{Pool: pool})
+//	store := pgcache.New(pgcache.Options{DB: pool})
 //	err := pgmigrate.Run(ctx, pool, store.Migrations())
 //	app.Service(store.Service())
 //	c := cache.New(cache.Options{Store: store})
@@ -35,7 +35,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/migrate"
 	"github.com/nevindra/bites/modules/cache"
@@ -58,11 +58,21 @@ var tableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 var _ cache.Store = (*Store)(nil)
 
+// DB is where the Store runs its statements: the two methods of pgx it calls, so a *pgxpool.Pool,
+// a pgx.Tx, a *pgx.Conn and a pg.DB (the transaction of pgtest.Begin, a pg.Observe-d pool) all
+// satisfy it, and nothing needs wrapping.
+type DB interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
 // Options are the settings of New.
 type Options struct {
-	// Pool is the application's pool. Required. The Store never closes it; stop the app (which
-	// stops the Service) before closing the pool.
-	Pool *pgxpool.Pool
+	// DB is where the Store runs its statements: the application's *pgxpool.Pool, or any pg.DB.
+	// Required. The Store never closes it; stop the app (which stops the Service) before closing a
+	// pool. The Service's sweep and the schema check run on it too, so give a pool or a
+	// connection, not a transaction that ends before the app does.
+	DB DB
 	// Table is the table the entries are kept in: a plain identifier of letters, digits and
 	// underscores that does not start with a digit, at most 50 bytes. Empty means "bites_cache".
 	// Caches that must not meet use different Prefixes, or different tables.
@@ -88,7 +98,7 @@ type Store struct {
 type queries struct{ get, set, add, del, delIf, incr, sweep, schema string }
 
 // New returns a Store; it connects nothing and creates nothing. It panics, naming the line that
-// called it, when Pool is nil, Table is not a plain identifier of at most 50 bytes, or SweepEvery is
+// called it, when DB is nil, Table is not a plain identifier of at most 50 bytes, or SweepEvery is
 // negative.
 func New(o Options) *Store {
 	_, file, line, _ := runtime.Caller(1)
@@ -96,8 +106,8 @@ func New(o Options) *Store {
 	fail := func(format string, args ...any) {
 		panic(fmt.Sprintf("pgcache.New: %s\n\tregistered at %s", fmt.Sprintf(format, args...), where))
 	}
-	if o.Pool == nil {
-		fail("Pool is nil: give the application's *pgxpool.Pool, such as pgxpool.New(ctx, url)")
+	if o.DB == nil {
+		fail("DB is nil: give the application's *pgxpool.Pool, such as pgxpool.New(ctx, url), or any pg.DB")
 	}
 	if o.Table == "" {
 		o.Table = DefaultTable
@@ -162,12 +172,12 @@ func (s *Store) Migrations() migrate.Set {
 func (s *Store) checkVersion(ctx context.Context) error {
 	set := s.Migrations()
 	var exists bool
-	if err := s.opt.Pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, migrate.Table).Scan(&exists); err != nil {
+	if err := s.opt.DB.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, migrate.Table).Scan(&exists); err != nil {
 		return fmt.Errorf("pgcache: read the schema version of %s: %w", s.opt.Table, err)
 	}
 	v := 0
 	if exists {
-		if err := s.opt.Pool.QueryRow(ctx, `SELECT coalesce(max(version), 0) FROM `+migrate.Table+` WHERE set_name = $1`, set.Name).Scan(&v); err != nil {
+		if err := s.opt.DB.QueryRow(ctx, `SELECT coalesce(max(version), 0) FROM `+migrate.Table+` WHERE set_name = $1`, set.Name).Scan(&v); err != nil {
 			return fmt.Errorf("pgcache: read the schema version of %s: %w", s.opt.Table, err)
 		}
 	}
@@ -198,7 +208,7 @@ func (s *Store) Get(ctx context.Context, key string) (cache.Entry, bool, error) 
 		v []byte
 		e int64
 	)
-	err := s.opt.Pool.QueryRow(ctx, s.q.get, key, bites.Now(ctx).UnixMicro()).Scan(&v, &e)
+	err := s.opt.DB.QueryRow(ctx, s.q.get, key, bites.Now(ctx).UnixMicro()).Scan(&v, &e)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return cache.Entry{}, false, nil
 	}
@@ -217,7 +227,7 @@ func (s *Store) Set(ctx context.Context, key string, value []byte, ttl time.Dura
 	if value == nil {
 		value = []byte{}
 	}
-	if _, err := s.opt.Pool.Exec(ctx, s.q.set, key, value, end); err != nil {
+	if _, err := s.opt.DB.Exec(ctx, s.q.set, key, value, end); err != nil {
 		return fmt.Errorf("pgcache: set: %w", err)
 	}
 	return nil
@@ -232,7 +242,7 @@ func (s *Store) Add(ctx context.Context, key string, value []byte, ttl time.Dura
 	if value == nil {
 		value = []byte{}
 	}
-	tag, err := s.opt.Pool.Exec(ctx, s.q.add, key, value, end, now)
+	tag, err := s.opt.DB.Exec(ctx, s.q.add, key, value, end, now)
 	if err != nil {
 		return false, fmt.Errorf("pgcache: add: %w", err)
 	}
@@ -245,7 +255,7 @@ func (s *Store) Delete(ctx context.Context, key string) (bool, error) {
 		return false, err
 	}
 	var live bool
-	if err := s.opt.Pool.QueryRow(ctx, s.q.del, key, bites.Now(ctx).UnixMicro()).Scan(&live); err != nil {
+	if err := s.opt.DB.QueryRow(ctx, s.q.del, key, bites.Now(ctx).UnixMicro()).Scan(&live); err != nil {
 		return false, fmt.Errorf("pgcache: delete: %w", err)
 	}
 	return live, nil
@@ -259,7 +269,7 @@ func (s *Store) DeleteIf(ctx context.Context, key string, value []byte) (bool, e
 	if value == nil {
 		value = []byte{}
 	}
-	tag, err := s.opt.Pool.Exec(ctx, s.q.delIf, key, value, bites.Now(ctx).UnixMicro())
+	tag, err := s.opt.DB.Exec(ctx, s.q.delIf, key, value, bites.Now(ctx).UnixMicro())
 	if err != nil {
 		return false, fmt.Errorf("pgcache: delete if: %w", err)
 	}
@@ -273,7 +283,7 @@ func (s *Store) Increment(ctx context.Context, key string, delta int64, ttl time
 		return 0, err
 	}
 	var n int64
-	if err := s.opt.Pool.QueryRow(ctx, s.q.incr, key, delta, now, end).Scan(&n); err != nil {
+	if err := s.opt.DB.QueryRow(ctx, s.q.incr, key, delta, now, end).Scan(&n); err != nil {
 		return 0, fmt.Errorf("pgcache: increment: the entry is not an integer, or the sum overflows an int64, so nothing changed: increment only keys that Increment made (%w)", err)
 	}
 	return n, nil
@@ -286,7 +296,7 @@ func (s *Store) Sweep(ctx context.Context) (int, error) {
 	now := bites.Now(ctx).UnixMicro()
 	total := 0
 	for {
-		tag, err := s.opt.Pool.Exec(ctx, s.q.sweep, now)
+		tag, err := s.opt.DB.Exec(ctx, s.q.sweep, now)
 		if err != nil {
 			return total, fmt.Errorf("pgcache: sweep: %w", err)
 		}
@@ -299,15 +309,15 @@ func (s *Store) Sweep(ctx context.Context) (int, error) {
 }
 
 // Service returns the bites.Service that deletes expired rows every SweepEvery: register it with
-// app.Service. It is a bites.Every named "pgcache": Start reads the table's schema version once,
+// app.Service. It is a bites.Every named "pgcache/<table>" (Options.Table, so "pgcache/bites_cache" by default): Start reads the table's schema version once,
 // refusing a table behind Migrations, and the sweeping goes on until Stop, which waits for a sweep in
 // progress. It sweeps first after one SweepEvery, and on the app's clock. A failed sweep is logged
 // by Every and tried again at the next tick. A sweep deletes the expired rows of every Cache in the
 // table, so an application with several Stores on one table registers the Service of one only
-// (every Service is named "pgcache"); Stores on different tables each register their own, wrapped
-// in a bites.Every of another name that calls Sweep. The Store serves one Service at a time.
+// (they share a name, so registering two is refused); Stores on different tables each register
+// their own, and their names differ. The Store serves one Service at a time.
 func (s *Store) Service() bites.Service {
-	svc := bites.Every("pgcache", s.opt.SweepEvery, func(ctx context.Context) error {
+	svc := bites.Every("pgcache/"+s.opt.Table, s.opt.SweepEvery, func(ctx context.Context) error {
 		n, err := s.Sweep(ctx)
 		if err != nil {
 			return fmt.Errorf("%w (table %s, %d rows deleted before it failed)", err, s.opt.Table, n)

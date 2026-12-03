@@ -1085,7 +1085,7 @@ func portraitUpload(store func(r io.Reader) error) func(context.Context, struct{
 				return err
 			}
 			if typ != "image/png" {
-				return &bites.StatusError{Status: 400, Message: "the avatar must be a PNG"}
+				return bites.BadRequest("the avatar must be a PNG")
 			}
 			return store(whole)
 		})

@@ -43,13 +43,13 @@ func cronZone(t *testing.T, name string) *time.Location {
 }
 
 // startCron serves one Cron job on a fake clock that reads start, with its log in lb.
-func startCron(t *testing.T, start time.Time, spec string, loc *time.Location, fn func(context.Context) error, lock bites.JobLock) (*cronClock, *svcLogBuf, *bites.App) {
+func startCron(t *testing.T, start time.Time, spec string, loc *time.Location, fn func(context.Context) error) (*cronClock, *svcLogBuf, *bites.App) {
 	t.Helper()
 	clk := &cronClock{Fake: clock.NewFake(start)}
 	lb, log := cronDebugLog()
 	app := bites.New(bites.WithClock(clk), bites.WithLogger(log))
 	app.Public()
-	app.Service(bites.Cron("job", spec, loc, fn, bites.CronOptions{Lock: lock}))
+	app.Service(bites.Cron("job", spec, loc, fn))
 	bitetest.Start(t, app)
 	return clk, lb, app
 }
@@ -72,7 +72,7 @@ func cronAt(s string, loc *time.Location) time.Time {
 func TestCronCallsFnAtEachTimeOfItsSpecOnTheAppsClockAndNotAtStart(t *testing.T) {
 	var runs atomic.Int32
 	start := cronAt("2026-01-01 00:00", time.UTC)
-	clk, _, _ := startCron(t, start, "*/5 * * * *", time.UTC, func(context.Context) error { runs.Add(1); return nil }, nil)
+	clk, _, _ := startCron(t, start, "*/5 * * * *", time.UTC, func(context.Context) error { runs.Add(1); return nil })
 	time.Sleep(20 * time.Millisecond)
 	if n := runs.Load(); n != 0 {
 		t.Fatalf("fn ran %d times at start; want 0, the first run is the first time after the start", n)
@@ -98,7 +98,7 @@ func TestACronJobSeesTheAppsClockAndLoggerAndTheTimeItWasDueAt(t *testing.T) {
 		bites.Logger(ctx).Info("from the job")
 		seen.Store(bites.ScheduledAt(ctx)) // last: the test waits for it, and then reads the other two
 		return nil
-	}, nil)
+	})
 	cronAdvanceTo(t, clk, cronAt("2026-05-01 09:00", jkt))
 	svcEventually(t, "the run", func() bool { return seen.Load() != nil })
 	got := seen.Load().(time.Time)
@@ -117,9 +117,9 @@ func TestACronJobSeesTheAppsClockAndLoggerAndTheTimeItWasDueAt(t *testing.T) {
 }
 
 func TestACronJobLogsItsScheduleWhenItStarts(t *testing.T) {
-	clk, lb, _ := startCron(t, cronAt("2026-01-01 00:00", time.UTC), "30 2 * * *", time.UTC, svcNoop, nil)
+	clk, lb, _ := startCron(t, cronAt("2026-01-01 00:00", time.UTC), "30 2 * * *", time.UTC, svcNoop)
 	_ = clk
-	for _, want := range []string{"bites: job scheduled", "job=job", `spec="30 2 * * *"`, "zone=UTC", "lock=none", "next=2026-01-01T02:30:00.000Z"} {
+	for _, want := range []string{"bites: job scheduled", "job=job", `spec="30 2 * * *"`, "zone=UTC", "next=2026-01-01T02:30:00.000Z"} {
 		if !strings.Contains(lb.String(), want) {
 			t.Fatalf("the start-up line lacks %q; log:\n%s", want, lb.String())
 		}
@@ -135,7 +135,7 @@ func TestACronJobAtATimeSkippedByDaylightSavingRunsOnceAtTheInstantAfterTheGap(t
 		runs.Add(1)
 		last.Store(bites.ScheduledAt(ctx))
 		return nil
-	}, nil)
+	})
 	cronAdvanceTo(t, clk, time.Date(2026, 3, 8, 7, 0, 0, 0, time.UTC)) // 03:00 EDT
 	svcEventually(t, "the run", func() bool { return runs.Load() == 1 })
 	if got := last.Load().(time.Time); !got.Equal(time.Date(2026, 3, 8, 7, 0, 0, 0, time.UTC)) {
@@ -188,7 +188,7 @@ func TestACronRunThatIsStillGoingWhenTheNextIsDueIsSkippedAndLoggedNeverOverlapp
 		<-release
 		running.Add(-1)
 		return nil
-	}, nil)
+	})
 	cronAdvanceTo(t, clk, start.Add(time.Minute))
 	svcWithin(t, "the first run to start", func() { <-entered })
 	clk.Advance(time.Minute) // 00:02 is due while the 00:01 run is going
@@ -216,7 +216,7 @@ func TestACronRunThatIsStillGoingWhenTheNextIsDueIsSkippedAndLoggedNeverOverlapp
 func TestACronTimerThatFiresMinutesAfterItsTimeBecauseTheProcessWasPausedSkipsTheRunAndNeverBursts(t *testing.T) {
 	var runs atomic.Int32
 	start := cronAt("2026-01-01 00:00", time.UTC)
-	clk, lb, _ := startCron(t, start, "* * * * *", time.UTC, func(context.Context) error { runs.Add(1); return nil }, nil)
+	clk, lb, _ := startCron(t, start, "* * * * *", time.UTC, func(context.Context) error { runs.Add(1); return nil })
 	svcEventually(t, "the timer", func() bool { _, ok := clk.Next(); return ok })
 	clk.setSkew(40*time.Minute + 30*time.Second) // the clock reads 00:41:30 when the 00:01 timer fires
 	clk.Advance(time.Minute)
@@ -244,7 +244,7 @@ func TestACronTimerThatFiresMinutesAfterItsTimeBecauseTheProcessWasPausedSkipsTh
 func TestACronRunThatIsAFewSecondsLateStillRuns(t *testing.T) {
 	var runs atomic.Int32
 	start := cronAt("2026-01-01 00:00", time.UTC)
-	clk, _, _ := startCron(t, start, "* * * * *", time.UTC, func(context.Context) error { runs.Add(1); return nil }, nil)
+	clk, _, _ := startCron(t, start, "* * * * *", time.UTC, func(context.Context) error { runs.Add(1); return nil })
 	svcEventually(t, "the timer", func() bool { _, ok := clk.Next(); return ok })
 	clk.setSkew(30 * time.Second)
 	clk.Advance(time.Minute)
@@ -254,7 +254,7 @@ func TestACronRunThatIsAFewSecondsLateStillRuns(t *testing.T) {
 func TestACronJobNeverRepeatsATimeWhenTheClockIsSetBack(t *testing.T) {
 	var runs atomic.Int32
 	start := cronAt("2026-01-01 12:00", time.UTC)
-	clk, lb, _ := startCron(t, start, "* * * * *", time.UTC, func(context.Context) error { runs.Add(1); return nil }, nil)
+	clk, lb, _ := startCron(t, start, "* * * * *", time.UTC, func(context.Context) error { runs.Add(1); return nil })
 	cronAdvanceTo(t, clk, start.Add(time.Minute))
 	svcEventually(t, "the run at 12:01", func() bool { return runs.Load() == 1 })
 	svcEventually(t, "the next timer", func() bool { _, ok := clk.Next(); return ok })
@@ -284,7 +284,7 @@ func TestAPanicAndAnErrorInACronJobAreLoggedAndTheScheduleGoesOn(t *testing.T) {
 			return errors.New("the database is down")
 		}
 		return nil
-	}, nil)
+	})
 	for i := 1; i <= 3; i++ {
 		cronAdvanceTo(t, clk, start.Add(time.Duration(i)*time.Minute))
 		svcEventually(t, "the run", func() bool { return runs.Load() == int32(i) })
@@ -332,172 +332,10 @@ func TestAShutdownWhileACronRunIsGoingCancelsItsContextAndWaitsForItToReturn(t *
 	time.Sleep(20 * time.Millisecond)
 }
 
-// raceCron serves a Cron of one spec on n instances that share lock, each on its own clock, and
-// counts the runs of each.
-func raceCron(t *testing.T, n int, lock bites.JobLock, offsets []time.Duration) (clks []*cronClock, runs []*atomic.Int32, logs []*svcLogBuf) {
-	t.Helper()
-	start := cronAt("2026-01-01 00:00", time.UTC)
-	for i := range n {
-		runs = append(runs, new(atomic.Int32))
-		clk := &cronClock{Fake: clock.NewFake(start.Add(offsets[i]))}
-		lb, log := cronDebugLog()
-		app := bites.New(bites.WithClock(clk), bites.WithLogger(log))
-		app.Public()
-		app.Service(bites.Cron("report", "* * * * *", time.UTC, func(context.Context) error { runs[i].Add(1); return nil }, bites.CronOptions{Lock: lock}))
-		bitetest.Start(t, app)
-		clks, logs = append(clks, clk), append(logs, lb)
-	}
-	return clks, runs, logs
-}
-
-func TestTwoInstancesRacingForTheSameMinuteRunItOnceBetweenThem(t *testing.T) {
-	lock := bites.NewMemoryJobLock()
-	clks, runs, _ := raceCron(t, 2, lock, []time.Duration{0, 0})
-	for _, c := range clks {
-		svcEventually(t, "the timer", func() bool { _, ok := c.Next(); return ok })
-	}
-	for minute := 1; minute <= 30; minute++ {
-		var wg sync.WaitGroup
-		for _, c := range clks { // both reach the boundary at the same moment
-			wg.Add(1)
-			go func() { defer wg.Done(); c.Advance(time.Minute) }()
-		}
-		wg.Wait()
-		want := int32(minute)
-		svcEventually(t, "one run of the minute", func() bool { return runs[0].Load()+runs[1].Load() >= want })
-		time.Sleep(2 * time.Millisecond)
-		if got := runs[0].Load() + runs[1].Load(); got != want {
-			t.Fatalf("after %d minutes the two instances ran the job %d times; want %d, once a minute between them", minute, got, want)
-		}
-	}
-	if runs[0].Load() == 0 || runs[1].Load() == 0 {
-		t.Logf("one instance won every minute (%d, %d): allowed, the lock decides", runs[0].Load(), runs[1].Load())
-	}
-}
-
-func TestAnInstanceWhoseClockIsBehindDoesNotRunAnOccurrenceTheOtherHasFinished(t *testing.T) {
-	lock := bites.NewMemoryJobLock()
-	clks, runs, logs := raceCron(t, 2, lock, []time.Duration{0, 0})
-	for _, c := range clks {
-		svcEventually(t, "the timer", func() bool { _, ok := c.Next(); return ok })
-	}
-	clks[0].Advance(time.Minute) // instance A is on time, runs and finishes
-	svcEventually(t, "A's run", func() bool { return runs[0].Load() == 1 })
-	time.Sleep(20 * time.Millisecond)
-	clks[1].Advance(time.Minute) // instance B reaches the boundary 20 ms later, after A's run ended
-	time.Sleep(50 * time.Millisecond)
-	if runs[1].Load() != 0 {
-		t.Fatalf("instance B ran an occurrence A had already run and finished; the claim must outlast the run")
-	}
-	if !strings.Contains(logs[1].String(), "another instance claimed this occurrence") {
-		t.Fatalf("B's log does not say another instance has the occurrence:\n%s", logs[1].String())
-	}
-}
-
-func TestAnInstanceThatMissesTheMinuteDoesNotMakeTheOtherRunItTwice(t *testing.T) {
-	lock := bites.NewMemoryJobLock()
-	clks, runs, _ := raceCron(t, 2, lock, []time.Duration{0, 0})
-	for _, c := range clks {
-		svcEventually(t, "the timer", func() bool { _, ok := c.Next(); return ok })
-	}
-	// Only B reaches 00:01 for now; A wakes 59 s later (within the grace) and finds it claimed.
-	clks[1].Advance(time.Minute)
-	svcEventually(t, "B's run", func() bool { return runs[1].Load() == 1 })
-	clks[0].setSkew(59 * time.Second)
-	clks[0].Advance(time.Minute)
-	time.Sleep(50 * time.Millisecond)
-	if runs[0].Load() != 0 {
-		t.Fatal("A ran an occurrence B claimed")
-	}
-}
-
-// cronBrokenLock is a JobLock whose store fails, panics or hangs on demand.
-type cronBrokenLock struct {
-	mode  atomic.Int32 // 0 works, 1 error, 2 panic, 3 hang until ctx is done
-	inner bites.JobLock
-	calls atomic.Int32
-}
-
-func (b *cronBrokenLock) Claim(ctx context.Context, key string, ttl time.Duration) (bool, error) {
-	b.calls.Add(1)
-	switch b.mode.Load() {
-	case 1:
-		return true, errors.New("connection refused") // an error with true must still not run the job
-	case 2:
-		panic("store exploded")
-	case 3:
-		<-ctx.Done()
-		return false, ctx.Err()
-	}
-	return b.inner.Claim(ctx, key, ttl)
-}
-
-func TestACronJobWhoseLockStoreFailsSkipsTheOccurrenceLogsItAndNeverRunsUnlocked(t *testing.T) {
-	lock := &cronBrokenLock{inner: bites.NewMemoryJobLock()}
-	var runs atomic.Int32
-	start := cronAt("2026-01-01 00:00", time.UTC)
-	clk, lb, _ := startCron(t, start, "* * * * *", time.UTC, func(context.Context) error { runs.Add(1); return nil }, lock)
-	lock.mode.Store(1)
-	cronAdvanceTo(t, clk, start.Add(time.Minute))
-	svcEventually(t, "the failure to be logged", func() bool { return strings.Contains(lb.String(), "the lock store failed") })
-	lock.mode.Store(2)
-	clk.Advance(time.Minute)
-	svcEventually(t, "the panic to be logged", func() bool { return strings.Contains(lb.String(), "panic: store exploded") })
-	time.Sleep(20 * time.Millisecond)
-	if n := runs.Load(); n != 0 {
-		t.Fatalf("fn ran %d times while its lock store was failing; want 0, never unlocked", n)
-	}
-	for _, want := range []string{"level=ERROR", "err=\"connection refused\"", "key=job@1767225660"} {
-		if !strings.Contains(lb.String(), want) {
-			t.Fatalf("the failure line lacks %q; log:\n%s", want, lb.String())
-		}
-	}
-	lock.mode.Store(0) // the store is back: the next occurrence runs
-	clk.Advance(time.Minute)
-	svcEventually(t, "the run after the store recovered", func() bool { return runs.Load() == 1 })
-}
-
-func TestACronJobWhoseLockStoreHangsIsSkippedWhenTheAppStops(t *testing.T) {
-	lock := &cronBrokenLock{inner: bites.NewMemoryJobLock()}
-	lock.mode.Store(3)
-	var runs atomic.Int32
-	start := cronAt("2026-01-01 00:00", time.UTC)
-	clk, lb, app := startCron(t, start, "* * * * *", time.UTC, func(context.Context) error { runs.Add(1); return nil }, lock)
-	cronAdvanceTo(t, clk, start.Add(time.Minute))
-	svcEventually(t, "the claim to be asked", func() bool { return lock.calls.Load() == 1 })
-	if err := app.Shutdown(shutdownCtx(t)); err != nil {
-		t.Fatalf("Shutdown: %v", err)
-	}
-	if runs.Load() != 0 {
-		t.Fatal("fn ran though its claim never answered")
-	}
-	if !strings.Contains(lb.String(), "bites: job skipped: the app is stopping") {
-		t.Fatalf("the skipped occurrence is not logged; log:\n%s", lb.String())
-	}
-}
-
-func TestAMemoryJobLockLetsTheTwoAppsOfOneProcessShareOneRunEachMinuteOverAnHour(t *testing.T) {
-	lock := bites.NewMemoryJobLock()
-	clks, runs, _ := raceCron(t, 3, lock, []time.Duration{0, 0, 0})
-	for _, c := range clks {
-		svcEventually(t, "the timer", func() bool { _, ok := c.Next(); return ok })
-	}
-	for minute := 1; minute <= 60; minute++ {
-		for _, c := range clks {
-			c.Advance(time.Minute)
-		}
-		svcEventually(t, "a run", func() bool { return runs[0].Load()+runs[1].Load()+runs[2].Load() >= int32(minute) })
-	}
-	time.Sleep(20 * time.Millisecond)
-	if got := runs[0].Load() + runs[1].Load() + runs[2].Load(); got != 60 {
-		t.Fatalf("three instances ran the job %d times in 60 minutes; want 60", got)
-	}
-}
-
 // cronCaptureClock is a fake clock that keeps the function of every timer the job sets, so a test
 // can call one the way a clock whose Stop does not recall a callback that has already started
-// would: late, after the job armed another timer or after the Service stopped (CronJobLock.tla,
-// StaleFire and LateFire, which the API of the clocks of the application cannot arrive at).
+// would: late, after the job armed another timer or after the Service stopped (a clock whose Stop does not
+// recall a callback that has started, which the clocks of the application never are).
 type cronCaptureClock struct {
 	*clock.Fake
 	mu  sync.Mutex

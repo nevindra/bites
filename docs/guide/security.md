@@ -322,17 +322,19 @@ Content-Type: application/problem+json
 
 <!-- compiles: decls -->
 ```go
-func limitedUsers(auth *Auth, perUser *bites.RateLimiter) func(context.Context, bites.Request, struct{}) (User, error) {
+func limitedUsers(auth *Auth, perUser *bites.RateLimiter) bites.AuthProvider[User, struct{}] {
 	bearer := bites.BearerAuth(auth.VerifyToken)
-	return func(ctx context.Context, req bites.Request, deps struct{}) (User, error) {
-		u, err := bearer(ctx, req, deps)
+	return bites.CustomAuth(bites.SecurityScheme{Type: "http", Scheme: "bearer"}, func(ctx context.Context, req bites.Request, deps struct{}) (User, error) {
+		u, err := bearer.Call(ctx, req, deps)
 		if err != nil {
 			return User{}, err
 		}
 		return u, perUser.Allow(ctx, strconv.FormatInt(u.ID, 10))
-	}
+	})
 }
 ```
+
+[`bearer.Call`](../reference/security.md#authprovidercall) runs the Provider `BearerAuth` made from inside your own, and [`CustomAuth`](../reference/security.md#customauth) keeps the Bearer scheme and its 401 in the API document for the Provider that wraps it.
 
 **A limit by a key in the body goes in the handler**, which is the only code that reads the body: a sign-in limited per email calls `Allow` with the email it decoded and returns its error, which is the same 429:
 
@@ -444,7 +446,7 @@ func signOutElsewhere(ctx context.Context, login bites.Session[Login]) (int, err
 **With Postgres, the store is the module [`pgsession`](../reference/pgsession.md).** It is an `OwnerSessionStore` over the application's `pgxpool.Pool` that keeps only the SHA-256 of each id; make its table with `pgmigrate.Run(ctx, pool, store.Migrations())` before the app starts and register `store.Service()`, which deletes expired rows:
 
 ```go
-store := pgsession.New(pgsession.Options{Pool: pool})
+store := pgsession.New(pgsession.Options{DB: pool})
 app.Service(store.Service())
 logins := bites.NewSessions[Login](bites.SessionOptions{Keys: keys, Store: store})
 ```

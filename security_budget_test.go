@@ -15,12 +15,12 @@ import (
 // and measured the same way: the typed JSON POST of ADR 0003, kept alive on one in-memory
 // connection, behind the middleware or Provider under test.
 
-func readsClient(ctx context.Context, req Request, next Next) (Response, error) {
+var readsClient = MiddlewareFunc(func(ctx context.Context, req Request, next Next) (Response, error) {
 	if !req.ClientAddr().IsValid() || req.Scheme() == "" {
 		panic("no client address")
 	}
 	return next.Call(ctx), nil
-}
+})
 
 func TestClientAddrAndSchemeAllocateNothingBehindTrustedProxies(t *testing.T) {
 	if raceEnabled {
@@ -49,17 +49,17 @@ func TestClientAddrAndSchemeAllocateNothingBehindTrustedProxies(t *testing.T) {
 
 var publicURLSink string
 
-func readsPublicHostAndPrefix(ctx context.Context, req Request, next Next) (Response, error) {
+var readsPublicHostAndPrefix = MiddlewareFunc(func(ctx context.Context, req Request, next Next) (Response, error) {
 	if req.PublicHost() == "" || req.PublicPrefix() == "" {
 		panic("no public host or prefix")
 	}
 	return next.Call(ctx), nil
-}
+})
 
-func readsPublicURL(ctx context.Context, req Request, next Next) (Response, error) {
+var readsPublicURL = MiddlewareFunc(func(ctx context.Context, req Request, next Next) (Response, error) {
 	publicURLSink = req.PublicURL("/users/42")
 	return next.Call(ctx), nil
-}
+})
 
 func TestPublicHostAndPrefixAllocateNothingAndPublicURLAllocatesItsString(t *testing.T) {
 	if raceEnabled {

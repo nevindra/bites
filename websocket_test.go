@@ -309,14 +309,14 @@ func TestMiddlewareRunsBeforeTheUpgradeCanAddAHeaderToThe101AndCanRefuseIt(t *te
 	e := newRoom()
 	srv, _, _ := startWS(t, func(app *bites.App) {
 		g := app.Group("/api")
-		g.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		g.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			if req.Header("X-Deny") != "" {
 				return bites.Problem(403, "denied by middleware"), nil
 			}
 			res := next.Call(ctx)
 			res.AddHeader("X-Seen", "yes")
 			return res, nil
-		})
+		}))
 		g.WebSocket("/rooms/{id}", e.join)
 	})
 	w := memWS(t, srv, "/api/rooms/1")

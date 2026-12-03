@@ -24,7 +24,7 @@ An entry has `location` and `message`, and may have `rule`, a machine-readable c
 
 Every other error answer (404, 405 with `Allow`, 413, 415, 431, 500, 503 and the status of a `StatusError`) has `title`, `status`, and `detail` when there is a message, and `request_id` as the last member when a middleware set one ([`RequestID`](./middleware.md#requestid)). At most 20 errors are listed, with `"truncated": true` when there were more, and a message never echoes more than 64 bytes of the client's value. Decoding does not stop at the first error; a syntax error in a JSON body is the one that ends it. The two exceptions to 400 are about the request's form: a body the route does not accept is a 415 and a request over a limit is a 413 or a 431.
 
-A handler's error is found through the whole chain (a `*StatusError`, or an error type with an `HTTPStatus` method, [`HasStatus`](#hasstatus)), so `fmt.Errorf("load user: %w", bites.NotFound("no such user"))` is a 404 and the outer text never reaches the client ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)). Then the functions given to [`WithErrorMapper`](#witherrormapper) are asked, for an error of a type the application does not own. Any error still without a status is a 500 with no message in the body, logged with the request. When the client disconnected, nothing is written and nothing is logged as an error. A `Timeout` answers 503 whatever the handler returned ([middleware](./middleware.md#timeout)). The framework maps no driver's errors: turning `sql.ErrNoRows` into a 404 is a line of the application's.
+A handler's error is found through the whole chain (a `*StatusError`, or an error type with an `HTTPError` method, [`HasStatus`](#hasstatus)), so `fmt.Errorf("load user: %w", bites.NotFound("no such user"))` is a 404 and the outer text never reaches the client ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)). Then the functions given to [`WithErrorMapper`](#witherrormapper) are asked, for an error of a type the application does not own. Any error still without a status is a 500 with no message in the body, logged with the request. When the client disconnected, nothing is written and nothing is logged as an error. A `Timeout` answers 503 whatever the handler returned ([middleware](./middleware.md#timeout)). The framework maps no driver's errors: turning `sql.ErrNoRows` into a 404 is a line of the application's.
 
 <!-- compiles: decls -->
 
@@ -125,11 +125,11 @@ Guide: [security](../guide/security.md). Decision: [ADR 0049](../adr/0049-errors
 ```go
 type HasStatus interface {
 	error
-	HTTPStatus() (status int, message string)
+	HTTPError() *StatusError
 }
 ```
 
-HasStatus is implemented by an application's own error type to say which HTTP answer it is, so a handler returns it, wrapped or not, without converting it at each return: `func (e *NotFoundError) HTTPStatus() (int, string) { return 404, e.What + " does not exist" }`. It is found by the same walk of the error chain as a [`StatusError`](#statuserror) (through `Unwrap` and through the branches of an `errors.Join`), and the nearer of the two wins: an application error wrapping a `StatusError` answers as itself, and a `StatusError` wrapping the application's error answers as the status error. The answer has the returned status and the returned message as its `detail`; the text of the errors that wrap it, and the error's own `Error()`, never reach the client. A status below 400 or above 599 is answered as a 500 and logged, as for `NewError`. The answer carries no extra members and no headers: an error that needs a machine-readable `code` or a `Retry-After` is converted with [`NewError`](#newerror), `With` and `WithHeader` in the handler. A `Verify` function given to the auth Providers may return one, and a 401 gets its `WWW-Authenticate` challenge like a `StatusError`'s. The framework still maps no driver's errors: the application implements the method on its own type.
+HasStatus is implemented by an application's own error type to say which HTTP answer it is, so a handler returns it, wrapped or not, without converting it at each return: `func (e *NotFoundError) HTTPError() *bites.StatusError { return bites.NotFound(e.What + " does not exist") }`. It is found by the same walk of the error chain as a [`StatusError`](#statuserror) (through `Unwrap` and through the branches of an `errors.Join`), and the nearer of the two wins: an application error wrapping a `StatusError` answers as itself, and a `StatusError` wrapping the application's error answers as the status error. The method returns the whole answer, so it may carry members ([`With`](#statuserrorwith), [`WithMembers`](#withmembers)) and headers ([`WithHeader`](#statuserrorwithheader)) as a `StatusError` returned by a handler does. Build the value with [`NewError`](#newerror) or a named constructor. A nil return means the error has no answer of its own, and the walk goes on to the error it wraps. The answer's `detail` is the message of the returned value; the text of the errors that wrap it, and the error's own `Error()`, never reach the client. A status below 400 or above 599 is answered as a 500 and logged, as for `NewError`. A `Verify` function given to the auth Providers may return one, and a 401 gets its `WWW-Authenticate` challenge like a `StatusError`'s. The framework still maps no driver's errors: the application implements the method on its own type, or maps a type it does not own with [`WithErrorMapper`](#witherrormapper).
 
 ### `WithErrorMapper`
 
@@ -168,7 +168,7 @@ Cost: none on a success, which stays at 2 allocations for a typed JSON request. 
 func NewError(status int, message string) *StatusError
 ```
 
-NewError returns a StatusError for `status`, which should be 400 or above; any other status is answered as a 500 and logged. Use it for a status that has no constructor here. The problem's `title` is the status's registered reason phrase (`NewError(423, "...")` is `Locked`), or `Status N` for a status IANA registers no phrase for.
+NewError returns a StatusError for `status`, which should be 400 or above; any other status is answered as a 500 and logged. Use it for a status that has no named constructor (423, 451); the named ones below cover the rest. State an answer with a constructor and not with a `&StatusError{...}` literal. The problem's `title` is the status's registered reason phrase (`NewError(423, "...")` is `Locked`), or `Status N` for a status IANA registers no phrase for.
 
 ### `BadRequest`
 
@@ -291,6 +291,70 @@ func ServiceUnavailable(message string) *StatusError
 ```
 
 ServiceUnavailable is a 503.
+
+### `MethodNotAllowed`
+
+```go
+func MethodNotAllowed(message string) *StatusError
+```
+
+MethodNotAllowed is a 405, for a handler that decides by the resource's state that the method does not apply to it. A path with no route for the method is answered by the framework, with `Allow`.
+
+### `RequestTimeout`
+
+```go
+func RequestTimeout(message string) *StatusError
+```
+
+RequestTimeout is a 408: the client took too long to send what the handler waited for.
+
+### `PayloadTooLarge`
+
+```go
+func PayloadTooLarge(message string) *StatusError
+```
+
+PayloadTooLarge is a 413, for a size the handler checks after decoding (a decoded image, a count). The framework answers a body over its limit itself.
+
+### `UnsupportedMediaType`
+
+```go
+func UnsupportedMediaType(message string) *StatusError
+```
+
+UnsupportedMediaType is a 415, for a content the handler checks after decoding. The framework answers a `Content-Type` the route does not take itself.
+
+### `InternalServerError`
+
+```go
+func InternalServerError(message string) *StatusError
+```
+
+InternalServerError is a 500 whose message the client reads, as written. An error that is not a `StatusError` is a 500 with no message, which is almost always what you want.
+
+### `NotImplemented`
+
+```go
+func NotImplemented(message string) *StatusError
+```
+
+NotImplemented is a 501: the route is declared and the application does not do this yet.
+
+### `BadGateway`
+
+```go
+func BadGateway(message string) *StatusError
+```
+
+BadGateway is a 502: a service this one called answered with something unusable.
+
+### `GatewayTimeout`
+
+```go
+func GatewayTimeout(message string) *StatusError
+```
+
+GatewayTimeout is a 504: a service this one called did not answer in time.
 
 ## Located errors
 

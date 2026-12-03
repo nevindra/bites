@@ -142,7 +142,7 @@ func (c *Client) enqueuePeriodic(ctx context.Context) error {
 // claimPeriod records period as the last of s and enqueues its job, in one transaction, unless an
 // instance recorded it (or a later one) first. It reports whether this instance enqueued it.
 func (c *Client) claimPeriod(ctx context.Context, s *schedule, period time.Time) (bool, error) {
-	tx, err := c.opt.Pool.Begin(ctx)
+	tx, err := c.opt.DB.Begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("pgjobs: schedule %s: %w", s.name, err)
 	}

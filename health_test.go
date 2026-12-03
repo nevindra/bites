@@ -72,9 +72,9 @@ func TestHealthIsAnsweredBeforeAppMiddlewareAndIsNotObserved(t *testing.T) {
 	var log []string
 	rec := newRecorder("r", &mu, &log)
 	_, srv, _ := healthApp(t, func(app *bites.App) {
-		app.Use(func(ctx context.Context, _ bites.Request, _ bites.Next) (bites.Response, error) {
+		app.Use(bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, _ bites.Next) (bites.Response, error) {
 			return bites.Problem(401, "a token is required"), nil
-		})
+		}))
 	}, bites.WithObserver(rec))
 	if r := srv.Do(req("GET", "/readyz")); r.Status != 200 {
 		t.Fatalf("an app middleware answered the probe: %d", r.Status)

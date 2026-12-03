@@ -1,0 +1,35 @@
+field Config.Audience string
+field Config.Clock bites.Clock
+field Config.Issuer string
+field Config.Keys KeySource
+field Config.Leeway time.Duration
+field Config.MaxSize int
+field JWKSOptions.Client *http.Client
+field JWKSOptions.Clock bites.Clock
+field JWKSOptions.MaxAge time.Duration
+field JWKSOptions.MaxSize int64
+field JWKSOptions.MinRefresh time.Duration
+func ES256(id string, pub *ecdsa.PublicKey) Key
+func HS256(id string, secret []byte) Key
+func JWKS(rawURL string, o JWKSOptions) KeySource
+func Keys(keys ...Key) KeySource
+func New[C any](cfg Config) *Verifier[C]
+func RS256(id string, pub *rsa.PublicKey) Key
+method Key.Algorithm func() string
+method Key.ID func() string
+method KeySource.Key func(ctx context.Context, kid string) (Key, error)
+method Verifier.Verify func(ctx context.Context, token string) (C, error)
+type Config struct
+type JWKSOptions struct
+type Key struct
+type KeySource interface
+type Verifier[C any] struct
+var ErrAlgorithm
+var ErrAudience
+var ErrExpired
+var ErrIssuer
+var ErrMalformed
+var ErrNoExpiry
+var ErrNotYetValid
+var ErrSignature
+var ErrUnknownKey

@@ -247,26 +247,26 @@ func (*Rows) NotifyStarting(context.Context, time.Time) error     { return nil }
 - **Calls are serial.** A run longer than the interval delays the next and never overlaps it; the ticks it missed are dropped, not run in a burst, and the log says at Warn how many (`bites: job took longer than its interval`). With several instances each runs the job: make it safe to run twice (a `DELETE` of old rows is; a mail is not, so guard it with a row lock or a claim in the database).
 - **An error from the function is logged at Warn and the loop goes on; a panic is recovered, logged at Error and the loop goes on.** A `Worker` that returns before `Stop`, with an error or nil, or panics, is logged at Error with its name and is not restarted: loop inside it when it must survive.
 - **`ctx` is the service's life, and `bites.Now(ctx)` and `bites.Logger(ctx)` read the app's clock and logger.** `Stop` cancels it and waits for a call in progress, so pass `ctx` to the database call; one that ignores it is abandoned and logged when `Shutdown`'s context ends.
-- **There is no jitter option.** For a schedule at a time of day, use [`bites.Cron`](#a-schedule-at-a-time-of-day-and-one-instance-of-several).
+- **There is no jitter option.** For a schedule at a time of day, use [`bites.Cron`](#a-schedule-at-a-time-of-day).
 
 ### Roles of a generated application
 
 **An application written by `bites new` runs as `serve` (HTTP and the background work, the default), `web` (HTTP only) or `work` (the job queue and the schedules, with `/livez` and `/readyz` and no route), chosen by the first argument** ([ADR 0113](../adr/0113-a-generated-application-is-one-binary-whose-first-argument-names-what-it-runs-and-its-built-in-commands-are-what-tools-read.md)). Put the role in the container's command, not in the image, so one image is both: `command: ["/app", "web"]` and `command: ["/app", "work"]` in Kubernetes, `args` after the entrypoint. Both probe `/readyz` on `APP_LISTEN`, take the same settings and apply the migrations at start under a lock, so starting them together applies each version once. Scale `web` with traffic and `work` with the queue; a `work` at zero stops the jobs and nothing else. Run `app check` with the production settings before a deploy: it reports, one line each, what the development defaults leave undone, and exits 1 if any.
 
-### A schedule at a time of day, and one instance of several
+### A schedule at a time of day
 
-**[`bites.Cron`](../reference/app.md#cron) calls a function at the times of a cron expression, read in a time zone you name, and a [`JobLock`](../reference/app.md#joblock) makes one instance of several run each time** ([ADR 0092](../adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-a-job-lock-lets-one-instance-run-each-occurrence.md)). Use it for a report at 02:30, a digest on weekdays at nine, a purge every night; use `Every` for an interval.
+**[`bites.Cron`](../reference/app.md#cron) calls a function at the times of a cron expression, read in a time zone you name, on every instance that registers it** ([ADR 0092](../adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-a-job-lock-lets-one-instance-run-each-occurrence.md)). Use it for a report at 02:30, a digest on weekdays at nine, a purge every night; use `Every` for an interval.
 
 <!-- compiles: decls -->
 ```go
-func registerSchedules(app *bites.App, lock bites.JobLock) error {
+func registerSchedules(app *bites.App) error {
 	jakarta, err := time.LoadLocation("Asia/Jakarta")
 	if err != nil {
 		return err
 	}
 	app.Service(bites.Cron("daily-report", "30 2 * * *", jakarta, func(ctx context.Context) error {
 		return buildReport(ctx, bites.ScheduledAt(ctx))
-	}, bites.CronOptions{Lock: lock}))
+	}))
 	app.Service(bites.Cron("digest", "0 9 * * mon-fri", jakarta, func(ctx context.Context) error {
 		return sendDigest(ctx)
 	}))
@@ -282,9 +282,9 @@ func sendDigest(context.Context) error             { return nil }
 - **A time of day runs once on the nights the clocks change.** On the night 02:00 becomes 03:00, `30 2 * * *` runs at 03:00, not never; on the night 02:00 becomes 01:00, `30 1 * * *` runs at its first 01:30, not twice. A spec that runs every hour (`@hourly`, `*/15 * * * *`) follows the clock: the skipped hour has no run and the repeated hour has two.
 - **There is no run at start.** The first run is the first time after the app started serving, and the start-up line says when (`bites: job scheduled`, with `next` in the job's zone). A job that must also run at start is an `Every` with `AtStart`.
 - **A run that is still going when the next is due is skipped and logged, never queued** (`bites: job skipped: its last run is still going`), and a time that passed while the machine was suspended or the clock stepped forward is skipped and logged too, never made up in a burst or run late. A clock set back never repeats a run. An error is logged at Warn and a panic at Error, and the schedule goes on.
-- **`Lock` makes one instance of several run each time.** Pass the same store to every instance: `bites.NewMemoryJobLock()` is the one of a single process (tests, and the apps of one process), and a module for Redis or Postgres is the one for several machines. Each time is claimed with the key `daily-report@<unix seconds>`, held for an hour and never released, so an instance whose clock is a few milliseconds behind cannot run a time the first has already finished; the instance that did not win logs it at Debug. A store that fails, panics or does not answer in ten seconds skips that time on that instance and logs it at Error: **the job is never run unlocked in its place**, and the next time asks again.
-- **A lock is at most once, not exactly once.** An instance that claims a time and then crashes loses it, and a store that is down skips it on every instance; a job longer than the time to its next run can overlap itself across instances. When it must happen exactly once, make the job safe to run twice and key the write on `bites.ScheduledAt(ctx)`, the time the run was due (an `INSERT ... ON CONFLICT DO NOTHING` of it, or a row lock): the same value on every instance and on a retry, whatever the clock says. When a missed run is worse than a double one, give no lock and make the job idempotent.
-- **Test it with `bitetest.Clock`.** Start the app with `bitetest.Start`, advance the clock to the time and wait for the job; two apps that share one `NewMemoryJobLock` are two instances racing for a time. `bitetest.NewClock` reads 2026-01-01 00:00 UTC, and a job set for a later time is reached by `Advance`.
+- **It runs on every instance that registers it**, and there is no lock: three instances run the job three times each time, and an instance that is down misses it. That is right for what each instance does for itself (a sweep of what is expired, a cache refreshed in memory). A schedule that must run once across instances is a [`Kind.Cron`](../reference/pgjobs.md#pgjobskindcron) of `pgjobs`: it enqueues one job for each time, a worker claims it under a lease, and a failed run is retried.
+- **A job that runs on several instances is made safe to run twice.** Key the write on `bites.ScheduledAt(ctx)`, the time the run was due (an `INSERT ... ON CONFLICT DO NOTHING` of it, or a row lock): the same value on every instance and on a retry, whatever the clock says.
+- **Test it with `bitetest.Clock`.** Start the app with `bitetest.Start`, advance the clock to the time and wait for the job; `bitetest.NewClock` reads 2026-01-01 00:00 UTC, and a job set for a later time is reached by `Advance`.
 
 ## Health, readiness and the shutdown delay
 
@@ -389,10 +389,10 @@ func newApp() *bites.App {
 }
 
 // clientIP logs the client's address on every request, as the app can trust it.
-func clientIP(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+var clientIP = bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 	req.AddLogAttrs(slog.String("client_ip", req.ClientAddr().String()))
 	return next.Call(ctx), nil
-}
+})
 ```
 
 The header is read **from the right**: each proxy appends the address it saw, so the rightmost element was written by your nearest balancer and the leftmost by whoever sent the request first, which may be a client lying. The walk skips your own balancers and stops at the first address that is not one of them. A client that sends `X-Forwarded-For: 1.2.3.4` through your balancer arrives as `1.2.3.4, 198.51.100.9`, and `ClientAddr` is `198.51.100.9`, its real address; a client that talks to the app directly is its own address, whatever it sends.

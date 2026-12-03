@@ -264,7 +264,7 @@ func TestACloseStopsRunAndEverythingAfterItIsRefused(t *testing.T) {
 	if err := b.Publish(context.Background(), "x", nil); !errors.Is(err, natsbroker.ErrClosed) {
 		t.Fatalf("Publish after Close returned %v, want ErrClosed", err)
 	}
-	b.Subscribe("x", func([]byte) { t.Error("a subscription after Close was delivered") }, func() {})() // a no-op
+	b.Subscribe("x", bites.Subscriber{Deliver: func([]byte) { t.Error("a subscription after Close was delivered") }})() // a no-op
 	late := natsbroker.New(natsbroker.Options{URL: "nats://127.0.0.1:1"})
 	late.Close()
 	if err := late.Run(context.Background()); !errors.Is(err, natsbroker.ErrClosed) {
@@ -357,7 +357,7 @@ func TestANameIsTheSubjectUnderThePrefixAndInstancesOfOtherPrefixesNeverHearIt(t
 	raw.ChanSubscribe(p+".room.7", exact)
 	raw.Flush()
 	heardByOther := make(chan []byte, 1)
-	other.Subscribe("room.7", func(b []byte) { heardByOther <- b }, func() {})
+	other.Subscribe("room.7", bites.Subscriber{Deliver: func(b []byte) { heardByOther <- b }})
 	if err := a.Publish(context.Background(), "room.7", []byte(`"hi"`)); err != nil {
 		t.Fatal(err)
 	}
@@ -378,7 +378,7 @@ func TestANameIsTheSubjectUnderThePrefixAndInstancesOfOtherPrefixesNeverHearIt(t
 	}
 	// And what a plain client publishes under the prefix reaches a Broker's subscription.
 	got := make(chan string, 1)
-	a.Subscribe("raw.in", func(b []byte) { got <- string(b) }, func() {})
+	a.Subscribe("raw.in", bites.Subscriber{Deliver: func(b []byte) { got <- string(b) }})
 	raw.Publish(p+".raw.in", []byte(`1`))
 	raw.Flush()
 	select {
@@ -400,7 +400,7 @@ func TestAMessageForANameNobodyListensToIsDroppedAndALaterSubscriptionHearsOnlyL
 	}
 	time.Sleep(100 * time.Millisecond) // the early message has reached b and been dropped there
 	got := make(chan string, 4)
-	defer b.Subscribe("room.1", func(x []byte) { got <- string(x) }, func() {})()
+	defer b.Subscribe("room.1", bites.Subscriber{Deliver: func(x []byte) { got <- string(x) }})()
 	// The subscription is live at once: the next message of a peer is heard, with no round trip to wait for.
 	if err := a.Publish(context.Background(), "room.1", []byte(`"late"`)); err != nil {
 		t.Fatal(err)
@@ -440,8 +440,8 @@ func TestAPublishOnOneInstanceReachesBothInstancesInOrderAndTheOwnOnceEach(t *te
 	a, b := newBroker(t, url, p, natsbroker.Options{}), newBroker(t, url, p, natsbroker.Options{})
 	var mu sync.Mutex
 	var onA, onB []string
-	a.Subscribe("n", func(x []byte) { mu.Lock(); onA = append(onA, string(x)); mu.Unlock() }, func() {})
-	b.Subscribe("n", func(x []byte) { mu.Lock(); onB = append(onB, string(x)); mu.Unlock() }, func() {})
+	a.Subscribe("n", bites.Subscriber{Deliver: func(x []byte) { mu.Lock(); onA = append(onA, string(x)); mu.Unlock() }})
+	b.Subscribe("n", bites.Subscriber{Deliver: func(x []byte) { mu.Lock(); onB = append(onB, string(x)); mu.Unlock() }})
 	for i := range 50 {
 		if err := a.Publish(context.Background(), "n", []byte(fmt.Sprint(i))); err != nil {
 			t.Fatal(err)
@@ -467,7 +467,7 @@ func TestSeveralSubscriptionsOfOneNameShareOneNatsSubscriptionAndEachGetsItsOwnB
 	got := make(chan []byte, 3)
 	var stops []func()
 	for range 3 {
-		stops = append(stops, b.Subscribe("n", func(x []byte) { got <- x }, func() {}))
+		stops = append(stops, b.Subscribe("n", bites.Subscriber{Deliver: func(x []byte) { got <- x }}))
 	}
 	if err := b.Publish(context.Background(), "n", []byte("abc")); err != nil {
 		t.Fatal(err)
@@ -511,8 +511,8 @@ func TestALostConnectionIsReopenedLoggedAndTellsEverySubscriptionItsGapOnceAndOn
 	peer := newBroker(t, url, p, natsbroker.Options{})
 	var gaps atomic.Int32
 	heard := make(chan string, 8)
-	b.Subscribe("room.1", func(x []byte) { heard <- string(x) }, func() { gaps.Add(1) })
-	b.Subscribe("room.2", func([]byte) {}, func() { gaps.Add(1) })
+	b.Subscribe("room.1", bites.Subscriber{Deliver: func(x []byte) { heard <- string(x) }, Gap: func() { gaps.Add(1) }})
+	b.Subscribe("room.2", bites.Subscriber{Deliver: func([]byte) {}, Gap: func() { gaps.Add(1) }})
 	if gaps.Load() != 0 {
 		t.Fatalf("a subscription made while the connection was live was told of a gap")
 	}
@@ -536,7 +536,7 @@ func TestALostConnectionIsReopenedLoggedAndTellsEverySubscriptionItsGapOnceAndOn
 		t.Fatalf("Publish while the connection was down returned %v", err)
 	}
 	// A subscription made while it is down is told of a gap too, once the connection is back.
-	b.Subscribe("room.3", func([]byte) {}, func() { gaps.Add(1) })
+	b.Subscribe("room.3", bites.Subscriber{Deliver: func([]byte) {}, Gap: func() { gaps.Add(1) }})
 	px.resume()
 	waitFor(t, "the broker to listen again", b.Listening)
 	waitFor(t, "three gaps", func() bool { return gaps.Load() == 3 })
@@ -569,7 +569,7 @@ func TestASubscriptionMadeBeforeRunConnectsIsDeliveredAfterAndToldTheGapOfTheFir
 	t.Cleanup(func() { b.Close() })
 	var gaps atomic.Int32
 	heard := make(chan string, 1)
-	b.Subscribe("room.1", func(x []byte) { heard <- string(x) }, func() { gaps.Add(1) })
+	b.Subscribe("room.1", bites.Subscriber{Deliver: func(x []byte) { heard <- string(x) }, Gap: func() { gaps.Add(1) }})
 	go b.Run(context.Background())
 	time.Sleep(100 * time.Millisecond)
 	px.resume()
@@ -596,13 +596,13 @@ func TestASubscriptionThatFellBehindIsToldItsGapWhenNatsDropsItsMessages(t *test
 	var gaps atomic.Int32
 	release := make(chan struct{})
 	first := make(chan struct{}, 1)
-	b.Subscribe("slow", func([]byte) {
+	b.Subscribe("slow", bites.Subscriber{Deliver: func([]byte) {
 		select {
 		case first <- struct{}{}:
 		default:
 		}
 		<-release
-	}, func() { gaps.Add(1) })
+	}, Gap: func() { gaps.Add(1) }})
 	raw, err := nats.Connect(url)
 	if err != nil {
 		t.Fatal(err)
@@ -633,7 +633,7 @@ func TestAConnectOptionOfTheCallerReachesTheClientAndTheBrokersOwnSettingsWin(t 
 		nats.ConnectHandler(func(*nats.Conn) { named.Store(true) }),
 	}})
 	heard := make(chan struct{}, 1)
-	b.Subscribe("n", func([]byte) { heard <- struct{}{} }, func() {})
+	b.Subscribe("n", bites.Subscriber{Deliver: func([]byte) { heard <- struct{}{} }})
 	if err := b.Publish(context.Background(), "n", []byte("1")); err != nil {
 		t.Fatal(err)
 	}
@@ -725,7 +725,7 @@ func TestConcurrentSubscribeStopAndPublishNeverRaceOrLoseTheBrokerOrLeakASubscri
 			defer wg.Done()
 			name := fmt.Sprintf("n.%d", w%3)
 			for range 100 {
-				stop := b.Subscribe(name, func([]byte) { heard.Add(1) }, func() {})
+				stop := b.Subscribe(name, bites.Subscriber{Deliver: func([]byte) { heard.Add(1) }})
 				b.Publish(context.Background(), name, []byte(`1`))
 				stop()
 				stop()
@@ -738,7 +738,7 @@ func TestConcurrentSubscribeStopAndPublishNeverRaceOrLoseTheBrokerOrLeakASubscri
 	}
 	// The broker still works.
 	got := make(chan struct{}, 1)
-	defer b.Subscribe("after", func([]byte) { got <- struct{}{} }, func() {})()
+	defer b.Subscribe("after", bites.Subscriber{Deliver: func([]byte) { got <- struct{}{} }})()
 	if err := b.Publish(context.Background(), "after", []byte(`1`)); err != nil {
 		t.Fatal(err)
 	}
@@ -746,5 +746,43 @@ func TestConcurrentSubscribeStopAndPublishNeverRaceOrLoseTheBrokerOrLeakASubscri
 	case <-got:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the Broker stopped delivering after the churn")
+	}
+}
+
+func TestAPublishWithNoConnectionIsErrNotConnectedWhichIsErrBrokerDownAndAClosedBrokerIsErrBrokerClosed(t *testing.T) {
+	b := natsbroker.New(natsbroker.Options{URL: "nats://127.0.0.1:1"})
+	err := b.Publish(context.Background(), "n", []byte(`"x"`))
+	if !errors.Is(err, natsbroker.ErrNotConnected) || !errors.Is(err, bites.ErrBrokerDown) || errors.Is(err, bites.ErrBrokerClosed) {
+		t.Fatalf("a Publish before Run connected is %v, want ErrNotConnected, which is bites.ErrBrokerDown", err)
+	}
+	failed := make(chan error, 2)
+	b.Subscribe("room.1", bites.Subscriber{Deliver: func([]byte) {}, Fail: func(err error) { failed <- err }})
+	b.Close()
+	select {
+	case err := <-failed:
+		if !errors.Is(err, natsbroker.ErrClosed) || !errors.Is(err, bites.ErrBrokerClosed) {
+			t.Fatalf("Fail was given %v, want ErrClosed, which is bites.ErrBrokerClosed", err)
+		}
+	default:
+		t.Fatal("Close ended a subscription without calling its Fail")
+	}
+	if err := b.Publish(context.Background(), "n", []byte(`"x"`)); !errors.Is(err, natsbroker.ErrClosed) || !errors.Is(err, bites.ErrBrokerClosed) {
+		t.Fatalf("Publish after Close is %v, want ErrClosed wrapping bites.ErrBrokerClosed", err)
+	}
+	b.Subscribe("room.2", bites.Subscriber{Deliver: func([]byte) {}, Fail: func(err error) { failed <- err }})
+	select {
+	case err := <-failed:
+		if !errors.Is(err, bites.ErrBrokerClosed) {
+			t.Fatalf("a Subscribe after Close was told %v", err)
+		}
+	default:
+		t.Fatal("a Subscribe on a closed Broker returned a subscription that is silently dead: Fail was not called")
+	}
+}
+
+func TestTheBrokerHasTheReadinessCapabilityOfTheCoreAndIsNotListeningBeforeRun(t *testing.T) {
+	var b bites.Broker = natsbroker.New(natsbroker.Options{URL: "nats://127.0.0.1:1"})
+	if r, ok := b.(bites.BrokerReadiness); !ok || r.Listening() {
+		t.Fatalf("a Broker that never connected: BrokerReadiness %v, Listening %v, want the capability and false", ok, ok && r.Listening())
 	}
 }

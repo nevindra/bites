@@ -66,7 +66,7 @@ func routeMiddleware() []bites.RouteOption {
 	if n <= 0 {
 		return nil
 	}
-	mw := func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+	mw := bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 		if bare {
 			return next.Call(ctx), nil
 		}
@@ -75,7 +75,7 @@ func routeMiddleware() []bites.RouteOption {
 		res := next.Call(ctx)
 		res.AddHeader("X-Served-By", "bench")
 		return res, nil
-	}
+	})
 	ms := make([]bites.Middleware, n)
 	for i := range ms {
 		ms[i] = mw

@@ -205,10 +205,10 @@ func build(ctx context.Context, c *cli, s Settings) (*stack, error) {
 	if err != nil {
 		return nil, err
 	}
-	queue := pgjobs.New(pgjobs.Options{Pool: pool, Log: c.logger})
+	queue := pgjobs.New(pgjobs.Options{DB: pool, Log: c.logger})
 	jobs := registerJobs(queue[[if .Auth]], deliverReset(c.logger), deliverVerification(c.logger)[[end]])
 [[- if .Auth]]
-	sessions := pgsession.New(pgsession.Options{Pool: pool, Log: c.logger})
+	sessions := pgsession.New(pgsession.Options{DB: pool, Log: c.logger})
 	accountLimits := pgratelimit.New(pgratelimit.Options{Pool: pool, Name: "auth-account", Log: c.logger})
 	addressLimits := pgratelimit.New(pgratelimit.Options{Pool: pool, Name: "auth-address", Log: c.logger})
 [[- end]]
@@ -264,7 +264,9 @@ func (st *stack) migrate(ctx context.Context) error {
 }
 
 // services are the Services of a role, in the order they start; they stop in reverse, so the pool
-// closes last. The HTTP side keeps its own sweeps, and only serve and work run the jobs.
+// closes last. The HTTP side keeps its own sweeps (each instance runs them, which is safe: they
+// delete what is expired, so two instances deleting at once delete it once), and only serve and
+// work run the jobs.
 func (st *stack) services(r role) []bites.Service {
 	svcs := []bites.Service{pg.Service(st.Pool)}
 	if r != roleWork {
@@ -331,7 +333,7 @@ func registrationDeps(ctx context.Context) (Deps, func(), error) {
 	d := Deps{
 		SessionKey: placeholderKey(1),
 		SignKey:    placeholderKey(2),
-		Sessions:   pgsession.New(pgsession.Options{Pool: pool}),
+		Sessions:   pgsession.New(pgsession.Options{DB: pool}),
 		Origins:    []string{"http://localhost:3000"},
 	}
 	return d, pool.Close, nil

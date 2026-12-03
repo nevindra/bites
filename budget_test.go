@@ -380,18 +380,18 @@ func TestARequestWhoseValidateFailsCostsTheErrorsItBuildsAndNothingElse(t *testi
 	}
 }
 
-func passThrough(ctx context.Context, _ Request, next Next) (Response, error) {
+var passThrough = MiddlewareFunc(func(ctx context.Context, _ Request, next Next) (Response, error) {
 	return next.Call(ctx), nil
-}
+})
 
 // readsHeader is a middleware that reads a header and a path, as most real ones do, and decorates.
-func readsHeader(ctx context.Context, req Request, next Next) (Response, error) {
+var readsHeader = MiddlewareFunc(func(ctx context.Context, req Request, next Next) (Response, error) {
 	_ = req.Header("authorization")
 	_ = req.Path()
 	res := next.Call(ctx)
 	res.AddHeader("X-Served-By", "a")
 	return res, nil
-}
+})
 
 func TestATypedJSONPOSTBehindMiddlewareStillAllocatesTwice(t *testing.T) {
 	if raceEnabled {
@@ -413,11 +413,11 @@ func TestATypedJSONPOSTBehindMiddlewareStillAllocatesTwice(t *testing.T) {
 			g.Post("/{id}", budgetHandler, Use(readsHeader))
 		}},
 		{"a request ID set and a header read", func(a *App) {
-			a.Use(func(ctx context.Context, req Request, next Next) (Response, error) {
+			a.Use(MiddlewareFunc(func(ctx context.Context, req Request, next Next) (Response, error) {
 				req.SetRequestID("fixed-id")
 				_ = req.Header("authorization")
 				return next.Call(ctx), nil
-			})
+			}))
 			a.Post("/users/{id}", budgetHandler)
 		}},
 	} {
@@ -559,6 +559,14 @@ func TestRequestIDAndARateLimiterKeepTheirRoomOnEveryPathThroughTheChain(t *test
 		{"two RateLimiters and RequestID on the route", func(a *App, l *RateLimiter) {
 			l2 := NewRateLimiter(RateLimitOptions{Limit: 1_000_000_000, Period: time.Second, Name: "second"})
 			a.Post("/users/{id}", budgetHandler, Use(RequestID(), l.Middleware(), l2.Middleware()))
+		}},
+		{"RequestID and a RateLimiter on the app, each wrapped in a function with Wrap", func(a *App, l *RateLimiter) {
+			id, limit := RequestID(), l.Middleware()
+			a.Use(Wrap(id, func(ctx context.Context, req Request, next Next) (Response, error) { return id.Serve(ctx, req, next) }),
+				Wrap(limit, func(ctx context.Context, req Request, next Next) (Response, error) {
+					return limit.Serve(ctx, req, next)
+				}))
+			a.Post("/users/{id}", budgetHandler)
 		}},
 	} {
 		l := NewRateLimiter(RateLimitOptions{Limit: 1_000_000_000, Period: time.Second})
@@ -750,12 +758,12 @@ func TestATypedJSONPOSTWhoseInputAsksForProvidedTypesStillAllocatesTwice(t *test
 			a.Post("/users/{id}", callerHandler)
 		}},
 		{"the same behind app and route middleware, with the request's attributes read", func(a *App) {
-			a.Use(func(ctx context.Context, req Request, next Next) (Response, error) {
+			a.Use(MiddlewareFunc(func(ctx context.Context, req Request, next Next) (Response, error) {
 				res := next.Call(ctx)
 				var buf [4]slog.Attr
 				_ = req.AppendLogAttrs(buf[:0])
 				return res, nil
-			})
+			}))
 			a.Provide(budgetSessionOf)
 			a.Provide(budgetCallerOf)
 			a.Post("/users/{id}", callerHandler, Use(readsHeader))

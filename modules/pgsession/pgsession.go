@@ -15,7 +15,7 @@
 // Make the table by running Migrations with pgmigrate.Run before the app starts, give the Store to
 // bites.SessionOptions, and register its Service so expired rows are deleted:
 //
-//	store := pgsession.New(pgsession.Options{Pool: pool})
+//	store := pgsession.New(pgsession.Options{DB: pool})
 //	err := pgmigrate.Run(ctx, pool, store.Migrations())
 //	app.Service(store.Service())
 //	carts := bites.NewSessions[Login](bites.SessionOptions{Keys: keys, Store: store})
@@ -35,7 +35,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/migrate"
 )
@@ -61,9 +60,11 @@ var (
 
 // Options are the settings of New.
 type Options struct {
-	// Pool is the application's pool. Required. The Store never closes it; close the Store's
-	// Service (stop the app) before the pool.
-	Pool *pgxpool.Pool
+	// DB is where the Store runs its statements: the application's *pgxpool.Pool, or any pg.DB.
+	// Required. The Store never closes it; close the Store's Service (stop the app) before a
+	// pool. Sweep and the schema check always run on it, and every other call too unless its ctx
+	// carries WithTx.
+	DB DB
 	// Table is the table the sessions are kept in: a plain identifier of letters, digits and
 	// underscores that does not start with a digit, at most 50 bytes. Empty means
 	// "bites_sessions". Applications that share a database and want separate sessions use
@@ -90,7 +91,7 @@ type Store struct {
 type queries struct{ load, save, touch, del, delOwner, sweep, schema string }
 
 // New returns a Store; it connects nothing and creates nothing. It panics, naming the line that
-// called it, when Pool is nil, Table is not a plain identifier of at most 50 bytes, or SweepEvery
+// called it, when DB is nil, Table is not a plain identifier of at most 50 bytes, or SweepEvery
 // is negative.
 func New(o Options) *Store {
 	_, file, line, _ := runtime.Caller(1)
@@ -98,8 +99,8 @@ func New(o Options) *Store {
 	fail := func(format string, args ...any) {
 		panic(fmt.Sprintf("pgsession.New: %s\n\tregistered at %s", fmt.Sprintf(format, args...), where))
 	}
-	if o.Pool == nil {
-		fail("Pool is nil: give the application's *pgxpool.Pool, such as pgxpool.New(ctx, url)")
+	if o.DB == nil {
+		fail("DB is nil: give the application's *pgxpool.Pool, such as pgxpool.New(ctx, url), or any pg.DB")
 	}
 	if o.Table == "" {
 		o.Table = DefaultTable
@@ -152,12 +153,12 @@ func (s *Store) Migrations() migrate.Set {
 func (s *Store) checkVersion(ctx context.Context) error {
 	set := s.Migrations()
 	var exists bool
-	if err := s.opt.Pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, migrate.Table).Scan(&exists); err != nil {
+	if err := s.opt.DB.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, migrate.Table).Scan(&exists); err != nil {
 		return fmt.Errorf("pgsession: read the schema version of %s: %w", s.opt.Table, err)
 	}
 	v := 0
 	if exists {
-		if err := s.opt.Pool.QueryRow(ctx, `SELECT coalesce(max(version), 0) FROM `+migrate.Table+` WHERE set_name = $1`, set.Name).Scan(&v); err != nil {
+		if err := s.opt.DB.QueryRow(ctx, `SELECT coalesce(max(version), 0) FROM `+migrate.Table+` WHERE set_name = $1`, set.Name).Scan(&v); err != nil {
 			return fmt.Errorf("pgsession: read the schema version of %s: %w", s.opt.Table, err)
 		}
 	}
@@ -167,9 +168,10 @@ func (s *Store) checkVersion(ctx context.Context) error {
 	return nil
 }
 
-// Querier is what WithTx accepts: the two methods of a pgx connection that a Store runs its
-// statements with. A pgx.Tx, a *pgxpool.Conn and a *pgxpool.Pool all satisfy it.
-type Querier interface {
+// DB is where the Store runs its statements, and what WithTx accepts: the two methods of pgx it calls, so a *pgxpool.Pool,
+// a pgx.Tx, a *pgx.Conn and a pg.DB (the transaction of pgtest.Begin, a pg.Observe-d pool) all
+// satisfy it, and nothing needs wrapping.
+type DB interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
@@ -192,19 +194,19 @@ type txKey struct{}
 // transaction has ended makes each call return the pgx error (pgx.ErrTxClosed), wrapped as
 // "pgsession: <operation>: ...", and does not fall back to the pool. It panics when q is nil, since
 // a nil would fail only at the first call, far from the line that made it.
-func WithTx(ctx context.Context, q Querier) context.Context {
+func WithTx(ctx context.Context, q DB) context.Context {
 	if q == nil {
 		panic("pgsession.WithTx: q is nil: give the application's pgx.Tx, such as the one pool.Begin(ctx) returned")
 	}
 	return context.WithValue(ctx, txKey{}, q)
 }
 
-// db is where a statement runs: the Querier WithTx put in ctx, else the pool.
-func (s *Store) db(ctx context.Context) Querier {
-	if q, ok := ctx.Value(txKey{}).(Querier); ok {
+// db is where a statement runs: the DB WithTx put in ctx, else the pool.
+func (s *Store) db(ctx context.Context) DB {
+	if q, ok := ctx.Value(txKey{}).(DB); ok {
 		return q
 	}
-	return s.opt.Pool
+	return s.opt.DB
 }
 
 // hash is the key a session is stored under: the id is never written to the table.
@@ -291,7 +293,7 @@ func (s *Store) Sweep(ctx context.Context) (int, error) {
 	now := bites.Now(ctx)
 	total := 0
 	for {
-		tag, err := s.opt.Pool.Exec(ctx, s.q.sweep, now)
+		tag, err := s.opt.DB.Exec(ctx, s.q.sweep, now)
 		if err != nil {
 			return total, fmt.Errorf("pgsession: sweep: %w", err)
 		}
@@ -304,13 +306,14 @@ func (s *Store) Sweep(ctx context.Context) (int, error) {
 }
 
 // Service returns the bites.Service that sweeps expired rows every SweepEvery: register it with
-// app.Service. It is a bites.Every named "pgsession": Start reads the table's schema version once,
+// app.Service. It is a bites.Every named "pgsession/<table>" (Options.Table, so "pgsession/bites_sessions" by default): Start reads the table's schema version once,
 // refusing a table behind Migrations, and the sweeping goes on until Stop, which waits for a sweep in progress to end. It sweeps first after one SweepEvery,
 // not at start, and on the app's clock. A failed sweep
 // is logged at Warn by Every, with the app's logger, and tried again at the next tick. The Store
-// serves one Service at a time.
+// serves one Service at a time. Stores on one table share a name and a sweep: register the
+// Service of one only.
 func (s *Store) Service() bites.Service {
-	svc := bites.Every("pgsession", s.opt.SweepEvery, func(ctx context.Context) error {
+	svc := bites.Every("pgsession/"+s.opt.Table, s.opt.SweepEvery, func(ctx context.Context) error {
 		n, err := s.Sweep(ctx)
 		if err != nil {
 			return fmt.Errorf("%w (table %s, %d rows deleted before it failed)", err, s.opt.Table, n)

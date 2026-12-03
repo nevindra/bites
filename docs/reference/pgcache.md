@@ -7,7 +7,7 @@
 `github.com/nevindra/bites/modules/pgcache` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)) that depends on `github.com/jackc/pgx/v5` and on [`cache`](./cache.md). Its tests run when `BITES_PG_URL` names a Postgres (`postgres://postgres:pg@127.0.0.1:55433/postgres`) and are skipped, with a message naming it, otherwise. The decision is [ADR 0105](../adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md). It passes [`cachetest.TestStore`](./cache.md#cachetestteststore) and [`cachetest.TestLock`](./cache.md#cachetesttestlock).
 
 ```go
-store := pgcache.New(pgcache.Options{Pool: pool})
+store := pgcache.New(pgcache.Options{DB: pool})
 if err := pgmigrate.Run(ctx, pool, store.Migrations()); err != nil { /* before the app starts */ }
 app.Service(store.Service())
 c := cache.New(cache.Options{Store: store})
@@ -43,22 +43,33 @@ New returns a Store; it connects nothing and creates nothing. It panics, `pgcach
 
 | Mistake | Message begins |
 |---|---|
-| `Pool` is nil | `Pool is nil: give the application's *pgxpool.Pool, such as pgxpool.New(ctx, url)` |
+| `DB` is nil | `DB is nil: give the application's *pgxpool.Pool, such as pgxpool.New(ctx, url), or any pg.DB` |
 | `Table` is not a plain identifier of at most 50 bytes | `Table "<t>" is not a plain identifier: give letters, digits and underscores, not starting with a digit, at most 50 bytes, or leave it empty for "bites_cache"` |
 | `SweepEvery` is negative | `SweepEvery is -1s, which is not a time: give a positive duration, or zero for 10m0s` |
+
+### `pgcache.DB`
+
+```go
+type DB interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+```
+
+DB is where the Store runs its statements: the two methods of pgx it calls. A `*pgxpool.Pool`, a `pgx.Tx`, a `*pgx.Conn` and a `pg.DB` all satisfy it, so nothing needs wrapping.
 
 ### `pgcache.Options`
 
 ```go
 type Options struct {
-	Pool       *pgxpool.Pool
+	DB         DB
 	Table      string
 	SweepEvery time.Duration
 	Log        *slog.Logger
 }
 ```
 
-`Pool` is the application's pool; required, never closed (stop the app before closing it). `Table` is the table the entries are kept in, `bites_cache` when empty. `SweepEvery` is how often the Service deletes expired rows, 10 minutes when zero; an expired row is never read, so the sweep only frees space. `Log` receives each failed sweep and each sweep that deleted rows; nil means `slog.Default()`.
+`DB` is where the Store runs its statements: the application's `*pgxpool.Pool`, or any [`pg.DB`](./pg.md#pgdb) (the transaction of `pgtest.Begin`, an observed pool); required, never closed (stop the app before closing a pool). It is the interface [`pgcache.DB`](#pgcachedb), so the module does not import `modules/pg`. `Table` is the table the entries are kept in, `bites_cache` when empty. `SweepEvery` is how often the Service deletes expired rows, 10 minutes when zero; an expired row is never read, so the sweep only frees space. `Log` receives each failed sweep and each sweep that deleted rows; nil means `slog.Default()`.
 
 ### `pgcache.DefaultTable`
 
@@ -106,4 +117,4 @@ Sweep deletes the rows whose entry has ended, in batches of 1000, and returns ho
 func (s *Store) Service() bites.Service
 ```
 
-Service returns the `bites.Service` that deletes expired rows every `SweepEvery`: register it with `app.Service`. It is a `bites.Every` named `pgcache`: `Start` reads the table's schema version once, refusing a table behind `Migrations` (the error names `pgmigrate.Run`), and the sweeping goes on until `Stop`. Stores on different tables each register their own, wrapped in a `bites.Every` of another name that calls `Sweep`. The Store serves one Service at a time: a second `Start` is an error.
+Service returns the `bites.Service` that deletes expired rows every `SweepEvery`: register it with `app.Service`. It is a `bites.Every` named `pgcache/<table>` (`pgcache/bites_cache` by default): `Start` reads the table's schema version once, refusing a table behind `Migrations` (the error names `pgmigrate.Run`), and the sweeping goes on until `Stop`. A sweep deletes the expired rows of every Cache in the table, so Stores on one table share a name and a sweep: register the Service of one only, since a second is refused at Registration as a name registered twice. Stores on different tables each register their own, and their names differ. The Store serves one Service at a time: a second `Start` is an error.

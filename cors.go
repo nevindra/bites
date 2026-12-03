@@ -205,7 +205,18 @@ func CORS(o CORSOptions) Middleware {
 		}
 	}
 	c.paths = slices.Clone(o.Paths)
-	return c.serve
+	return c
+}
+
+// Declare states that CORS belongs on the app (ADR 0022): it answers a preflight, an OPTIONS
+// request no route has, which only app middleware sees.
+func (c *cors) Describe() MiddlewareInfo {
+	return MiddlewareInfo{
+		Name:  "CORS",
+		Place: AppOnly,
+		why:   "it answers a preflight, an OPTIONS request no route has, so on a group or a route it is never reached and every preflight is a 405",
+		fix:   "give it to App.Use, with CORSOptions.Paths to limit it to a path such as /api",
+	}
 }
 
 // covers reports whether path is under one of c's Paths, or c has none.
@@ -362,7 +373,8 @@ func (c *cors) allowed(origin string) bool {
 	return c.allowFunc != nil && origin != "null" && wellFormedOrigin(origin) && c.allowFunc(origin)
 }
 
-func (c *cors) serve(ctx context.Context, req Request, next Next) (Response, error) {
+// Serve is the CORS middleware.
+func (c *cors) Serve(ctx context.Context, req Request, next Next) (Response, error) {
 	if !c.covers(req.Path()) {
 		return next.Call(ctx), nil
 	}

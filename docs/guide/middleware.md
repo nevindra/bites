@@ -23,17 +23,17 @@ func ping(ctx context.Context, in Ping) (Pong, error) {
 
 ## Answering 401 before the handler runs
 
-**A [`Middleware`](../reference/middleware.md#middleware) is a function that takes the context, a read-only [`Request`](../reference/middleware.md#request) and a [`Next`](../reference/middleware.md#next), and returns a [`Response`](../reference/middleware.md#response) and an error.** It short-circuits by returning without calling `next`, and passes the request on by calling [`next.Call`](../reference/middleware.md#nextcall) ([ADR 0022](../adr/0022-middleware-sees-a-request-view-and-returns-a-response-value.md)).
+**A [`Middleware`](../reference/middleware.md#middleware) is a value with a `Serve` method that takes the context, a read-only [`Request`](../reference/middleware.md#request) and a [`Next`](../reference/middleware.md#next), and returns a [`Response`](../reference/middleware.md#response) and an error; a function becomes one with [`bites.MiddlewareFunc`](../reference/middleware.md#middlewarefunc).** It short-circuits by returning without calling `next`, and passes the request on by calling [`next.Call`](../reference/middleware.md#nextcall) ([ADR 0022](../adr/0022-middleware-sees-a-request-view-and-returns-a-response-value.md)).
 
 <!-- compiles: decls -->
 ```go
 func requireToken(token string) bites.Middleware {
-	return func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+	return bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 		if req.Header("Authorization") != "Bearer "+token {
 			return bites.Problem(401, "missing or wrong token"), nil
 		}
 		return next.Call(ctx), nil
-	}
+	})
 }
 ```
 
@@ -62,11 +62,11 @@ Content-Type: application/problem+json
 <!-- compiles: decls -->
 ```go
 func servedBy(name string) bites.Middleware {
-	return func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+	return bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 		res := next.Call(ctx)
 		res.AddHeader("X-Served-By", name)
 		return res, nil
-	}
+	})
 }
 ```
 
@@ -74,12 +74,12 @@ func servedBy(name string) bites.Middleware {
 
 <!-- compiles: decls -->
 ```go
-func maintenance(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+var maintenance = bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 	res := bites.NewResponse(503)
 	res.SetBody("text/plain; charset=utf-8", "back soon\n")
 	res.AddHeader("Retry-After", "120")
 	return res, nil
-}
+})
 ```
 
 ## Registering middleware on the app, a group or a route
@@ -145,7 +145,7 @@ func permissionFor(audit func(op string, status int)) func(bites.RouteInfo) (bit
 			return nil, errors.New("operation " + strconv.Quote(r.OperationID) + " has no permission in the table")
 		}
 		op := r.OperationID // the middleware closes over it: no lookup at request time
-		return func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		return bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			if !strings.Contains(req.Header("X-Permissions"), perm) {
 				audit(op, 403)
 				return bites.Response{}, bites.Forbidden("missing permission " + perm)
@@ -153,7 +153,7 @@ func permissionFor(audit func(op string, status int)) func(bites.RouteInfo) (bit
 			res := next.Call(ctx)
 			audit(op, res.Status()) // the final status, as the client sees it
 			return res, nil
-		}, nil
+		}), nil
 	}
 }
 ```
@@ -196,11 +196,48 @@ On the way out, a `Response` holds the headers middleware added. A header the ha
 
 <!-- compiles: decls -->
 ```go
-func tenantAttr(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+var tenantAttr = bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 	if t := req.Header("X-Tenant"); t != "" {
 		req.AddLogAttrs(slog.String("tenant", t))
 	}
 	return next.Call(ctx), nil
+})
+```
+
+## Saying what a middleware answers and where it belongs
+
+**A middleware that may answer a status of its own, or that only makes sense on the app or only on a group or a route, says so with a [`MiddlewareInfo`](../reference/middleware.md#middlewareinfo).** Give the type a `Describe` method (the [`Describer`](../reference/middleware.md#describer) interface): the API document lists each of `Answers` on every route the middleware is on, and a `Place` of `AppOnly` or `NotOnApp` is refused anywhere else, naming the middleware by its `Name` ([ADR 0022](../adr/0022-middleware-sees-a-request-view-and-returns-a-response-value.md)). The first-party middleware state theirs the same way: a RateLimiter answers 429, CORS is `AppOnly`, Idempotency `NotOnApp`.
+
+<!-- compiles: decls -->
+```go
+// maintenanceWindow answers 503 while the database is being migrated.
+type maintenanceWindow struct{ on func() bool }
+
+func (m maintenanceWindow) Serve(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+	if m.on() {
+		return bites.Problem(503, "back soon"), nil
+	}
+	return next.Call(ctx), nil
+}
+
+func (maintenanceWindow) Describe() bites.MiddlewareInfo {
+	return bites.MiddlewareInfo{Name: "maintenanceWindow", Answers: []int{503}}
+}
+```
+
+**A first-party middleware wrapped in your own function keeps what it states when you wrap it with [`bites.Wrap`](../reference/middleware.md#wrap).** A `MiddlewareFunc` around `limiter.Middleware()` states nothing, so its 429 would leave the document; `Wrap(limit, fn)` keeps the 429, the placement check and, for `RequestID` and a RateLimiter, the room they write in the request's slab, so the wrapped one still costs no allocation:
+
+<!-- compiles: decls -->
+```go
+func countLimited(limiter *bites.RateLimiter, limited *atomic.Int64) bites.Middleware {
+	limit := limiter.Middleware()
+	return bites.Wrap(limit, func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		res, err := limit.Serve(ctx, req, next)
+		if res.Status() == 429 {
+			limited.Add(1)
+		}
+		return res, err
+	})
 }
 ```
 
@@ -208,7 +245,8 @@ func tenantAttr(ctx context.Context, req bites.Request, next bites.Next) (bites.
 
 **A middleware that could not work is refused before the first request, naming where it was registered** ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)). These mistakes are caught:
 
-- A `nil` middleware, in `app.Use`, `Group.Use` or the `Use` option, panics naming the position of the nil in the call.
+- A `nil` middleware or a nil `MiddlewareFunc`, in `app.Use`, `Group.Use` or the `Use` option, panics naming the position of the nil in the call.
+- A middleware given where its `MiddlewareInfo` says it does not belong panics naming it and where it belongs (`GET /x: Use: middleware 1 is CORS, declared AppOnly (...): give it to App.Use, ...`), and so does a `MiddlewareInfo` it cannot keep: one that states something with no `Name`, a status outside 100 to 599, a `Place` that is not one of the three.
 - A `UseEach` function that is `nil`, or an error returned by one, panics naming the route (above); `app.UseEach` after the app's first route or group, and `Group.UseEach` after the group's, panic like a late `Use`.
 - A `Group.Use` after the group's first route or first child group panics, because the middleware would silently skip what is already registered.
 
@@ -217,7 +255,7 @@ group "/g": Use is called after GET /g/x (at main.go:12) was registered in this 
 	registered at main.go:15
 ```
 
-The option spelling cannot be late, which is why a module that receives a group already holding routes can still write `g.Group("/orders", bites.Use(audit))`. `app.Use` after the app has started serving also panics, as adding a route does. What cannot be caught is what a middleware does at run time, such as a [`Timeout`](./first-party-middleware.md#cutting-off-a-slow-handler) on a route that returns a stream, because a middleware is an opaque function.
+The option spelling cannot be late, which is why a module that receives a group already holding routes can still write `g.Group("/orders", bites.Use(audit))`. `app.Use` after the app has started serving also panics, as adding a route does. What cannot be caught is what a middleware does at run time, such as a [`Timeout`](./first-party-middleware.md#cutting-off-a-slow-handler) on a route that returns a stream, because a middleware is opaque beyond what its `MiddlewareInfo` states.
 
 ## Cost
 

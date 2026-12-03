@@ -208,7 +208,7 @@ func TestAProviderAsARouteOptionCoversOnlyThatRoute(t *testing.T) {
 func TestWhatAProviderAddsToTheLogRecordIsReadByAMiddlewareThatRanBeforeIt(t *testing.T) {
 	var seen atomic.Value
 	srv := start(t, func(app *bites.App) {
-		app.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			res := next.Call(ctx)
 			var buf [4]slog.Attr
 			attrs := req.AppendLogAttrs(buf[:0])
@@ -218,7 +218,7 @@ func TestWhatAProviderAddsToTheLogRecordIsReadByAMiddlewareThatRanBeforeIt(t *te
 			}
 			seen.Store(b.String())
 			return res, nil
-		})
+		}))
 		app.Provide(sessionFromHeader(nil))
 		app.Provide(callerFromSession)
 		app.Get("/me", me)

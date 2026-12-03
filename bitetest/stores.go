@@ -862,8 +862,10 @@ type BrokerSuite struct {
 // the subscriptions of a peer and of the publishing Broker, once each, in the order of the calls
 // of one publisher; names are separate streams; each payload given to deliver is its own bytes,
 // kept when the publisher's slice is reused and when another subscriber changes its copy; a
-// payload over the limit is a *PayloadError and sends nothing; and stop ends
-// delivery to one subscription and no other. The payloads the suite publishes are JSON, as a
+// payload over the limit is a *PayloadError and sends nothing; stop ends
+// delivery to one subscription and no other, and may be called twice; a Subscriber with only
+// Deliver set works; and a Broker with the BrokerReadiness capability says it is listening once
+// it carries a payload. The payloads the suite publishes are JSON, as a
 // Topic's are, so a Broker that carries only text is checked fairly. See BrokerSuite for what the
 // suite needs.
 func TestBroker(t *testing.T, s BrokerSuite) {
@@ -905,6 +907,7 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 		}
 	}
 	gap := func() {}
+	sub := func(k *sink) bites.Subscriber { return bites.Subscriber{Deliver: deliver(k), Gap: gap} }
 	snapshot := func(k *sink) []string {
 		k.mu.Lock()
 		defer k.mu.Unlock()
@@ -960,7 +963,7 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 	}
 	run("a Publish reaches a subscription on a peer Broker", func(t *testing.T, a, b bites.Broker) {
 		k := newSink()
-		stop := b.Subscribe(name, deliver(k), gap)
+		stop := b.Subscribe(name, sub(k))
 		defer stop()
 		publish(t, a, name, json("to the peer"))
 		awaitCount(t, k, 1)
@@ -970,7 +973,7 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 	})
 	run("a Publish reaches a subscription on the publishing Broker itself", func(t *testing.T, a, b bites.Broker) {
 		k := newSink()
-		stop := a.Subscribe(name, deliver(k), gap)
+		stop := a.Subscribe(name, sub(k))
 		defer stop()
 		publish(t, a, name, json("to myself"))
 		awaitCount(t, k, 1)
@@ -981,7 +984,7 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 	run("a Publish reaches every subscription of every Broker exactly once", func(t *testing.T, a, b bites.Broker) {
 		sinks := []*sink{newSink(), newSink(), newSink(), newSink()}
 		for i, br := range []bites.Broker{a, a, b, b} {
-			defer br.Subscribe(name, deliver(sinks[i]), gap)()
+			defer br.Subscribe(name, sub(sinks[i]))()
 		}
 		publish(t, b, name, json("one"))
 		for _, k := range sinks {
@@ -997,8 +1000,8 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 	run("payloads of one publisher arrive in the order of its Publish calls, on the publisher and on a peer", func(t *testing.T, a, b bites.Broker) {
 		const n = 200
 		ka, kb := newSink(), newSink()
-		defer a.Subscribe(name, deliver(ka), gap)()
-		defer b.Subscribe(name, deliver(kb), gap)()
+		defer a.Subscribe(name, sub(ka))()
+		defer b.Subscribe(name, sub(kb))()
 		for i := range n {
 			publish(t, a, name, strconv.Itoa(i))
 		}
@@ -1020,8 +1023,8 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 	run("two publishers at once lose nothing and each one's payloads stay in order", func(t *testing.T, a, b bites.Broker) {
 		const n = 100
 		ka, kb := newSink(), newSink()
-		defer a.Subscribe(name, deliver(ka), gap)()
-		defer b.Subscribe(name, deliver(kb), gap)()
+		defer a.Subscribe(name, sub(ka))()
+		defer b.Subscribe(name, sub(kb))()
 		var wg sync.WaitGroup
 		for label, br := range map[string]bites.Broker{"a": a, "b": b} {
 			wg.Add(1)
@@ -1057,8 +1060,8 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 	run("a payload goes only to subscriptions of its name", func(t *testing.T, a, b bites.Broker) {
 		other := newSink()
 		k := newSink()
-		defer b.Subscribe(name+".other", deliver(other), gap)()
-		defer b.Subscribe(name, deliver(k), gap)()
+		defer b.Subscribe(name+".other", sub(other))()
+		defer b.Subscribe(name, sub(k))()
 		publish(t, a, name, json("mine"))
 		awaitCount(t, k, 1)
 		time.Sleep(quiet)
@@ -1074,8 +1077,8 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 	})
 	run("each payload given to deliver is its own bytes, unchanged by the publisher reusing its slice or a subscriber changing its copy", func(t *testing.T, a, b bites.Broker) {
 		k1, k2 := newSink(), newSink()
-		defer b.Subscribe(name, deliver(k1), gap)()
-		defer b.Subscribe(name, deliver(k2), gap)()
+		defer b.Subscribe(name, sub(k1))()
+		defer b.Subscribe(name, sub(k2))()
 		buf := []byte(json("first payload"))
 		if err := a.Publish(ctx, name, buf); err != nil {
 			t.Fatal(err)
@@ -1103,7 +1106,7 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 	run("a payload kept by a subscriber is not changed by later payloads", func(t *testing.T, a, b bites.Broker) {
 		const n = 50
 		k := newSink()
-		defer b.Subscribe(name, deliver(k), gap)()
+		defer b.Subscribe(name, sub(k))()
 		for i := range n {
 			publish(t, a, name, json("payload number "+strconv.Itoa(i)))
 		}
@@ -1117,8 +1120,8 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 	})
 	run("stop ends delivery to its subscription and to no other", func(t *testing.T, a, b bites.Broker) {
 		stopped, kept := newSink(), newSink()
-		stop := b.Subscribe(name, deliver(stopped), gap)
-		defer b.Subscribe(name, deliver(kept), gap)()
+		stop := b.Subscribe(name, sub(stopped))
+		defer b.Subscribe(name, sub(kept))()
 		publish(t, a, name, json("before"))
 		awaitCount(t, stopped, 1)
 		awaitCount(t, kept, 1)
@@ -1133,11 +1136,34 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 			t.Fatalf("the other subscription was delivered %q", got)
 		}
 	})
+	run("a subscription made with only Deliver set delivers, and its stop may be called twice", func(t *testing.T, a, b bites.Broker) {
+		k := newSink()
+		stop := b.Subscribe(name, bites.Subscriber{Deliver: deliver(k)})
+		publish(t, a, name, json("with no Gap and no Fail"))
+		awaitCount(t, k, 1)
+		stop()
+		stop()
+		other := newSink()
+		defer b.Subscribe(name, sub(other))()
+		publish(t, a, name, json("after a double stop"))
+		awaitCount(t, other, 1)
+	})
+	run("a Broker that implements BrokerReadiness reports it is listening once it carries a subscription", func(t *testing.T, a, b bites.Broker) {
+		k := newSink()
+		defer b.Subscribe(name, sub(k))()
+		publish(t, a, name, json("to learn the Broker is live"))
+		awaitCount(t, k, 1)
+		for _, br := range []bites.Broker{a, b} {
+			if r, ok := br.(bites.BrokerReadiness); ok && !r.Listening() {
+				t.Errorf("%T implements BrokerReadiness and delivered a payload, but Listening() is false", br)
+			}
+		}
+	})
 	run("a subscription stopped at once is delivered nothing", func(t *testing.T, a, b bites.Broker) {
 		first := newSink()
-		b.Subscribe(name, deliver(first), gap)()
+		b.Subscribe(name, sub(first))()
 		k := newSink()
-		defer b.Subscribe(name, deliver(k), gap)()
+		defer b.Subscribe(name, sub(k))()
 		publish(t, a, name, json("again"))
 		awaitCount(t, k, 1)
 		time.Sleep(quiet)
@@ -1149,7 +1175,7 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 		padded := func(n int) string { return `"` + strings.Repeat("p", n-2) + `"` }
 		run("a payload of exactly the limit is carried whole", func(t *testing.T, a, b bites.Broker) {
 			k := newSink()
-			defer b.Subscribe(name, deliver(k), gap)()
+			defer b.Subscribe(name, sub(k))()
 			want := padded(s.MaxPayload)
 			publish(t, a, name, want)
 			awaitCount(t, k, 1)
@@ -1159,8 +1185,8 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 		})
 		run("a payload over the limit is a *PayloadError naming the name, the size and the limit left to the payload, and nothing is sent", func(t *testing.T, a, b bites.Broker) {
 			k, own := newSink(), newSink()
-			defer b.Subscribe(name, deliver(k), gap)()
-			defer a.Subscribe(name, deliver(own), gap)()
+			defer b.Subscribe(name, sub(k))()
+			defer a.Subscribe(name, sub(own))()
 			over := padded(s.MaxPayload + 1)
 			err := a.Publish(ctx, name, []byte(over))
 			if err == nil {

@@ -1,0 +1,23 @@
+const MaxNotification
+field Options.Channel string
+field Options.Config *pgx.ConnConfig
+field Options.KeepAlive time.Duration
+field Options.Log *slog.Logger
+field Options.MaxBackoff time.Duration
+field Options.MinBackoff time.Duration
+field Options.OnState func(listening bool)
+field Options.Pool *pgxpool.Pool
+field Options.PublishTimeout time.Duration
+field Options.URL string
+func New(o Options) *Broker
+method Broker.Accepts func(name string) error
+method Broker.Close func() error
+method Broker.Listening func() bool
+method Broker.Publish func(ctx context.Context, name string, payload []byte) error
+method Broker.PublishTx func(ctx context.Context, tx Execer, name string, payload []byte) error
+method Broker.Run func(ctx context.Context) error
+method Broker.Subscribe func(name string, sub bites.Subscriber) func()
+type Broker struct
+type Execer = interface { Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) }
+type Options struct
+var ErrClosed

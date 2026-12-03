@@ -182,7 +182,7 @@ func SecurityHeaders(opts ...SecurityHeadersOptions) Middleware {
 			hsts += "; preload"
 		}
 	}
-	return func(ctx context.Context, req Request, next Next) (Response, error) {
+	return MiddlewareFunc(func(ctx context.Context, req Request, next Next) (Response, error) {
 		res := next.Call(ctx)
 		res.AddHeader("Content-Security-Policy", csp)
 		if frame != "" {
@@ -204,7 +204,7 @@ func SecurityHeaders(opts ...SecurityHeadersOptions) Middleware {
 			res.AddHeader("Strict-Transport-Security", hsts)
 		}
 		return res, nil
-	}
+	})
 }
 
 // checkPolicy returns v, or def when v is empty, and refuses a v that is not one of values.

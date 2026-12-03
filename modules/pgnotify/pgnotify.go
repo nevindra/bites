@@ -38,8 +38,9 @@ const MaxNotification = 7999
 // maxName is the longest Topic name carried, so a name cannot take the notification's room.
 const maxName = 255
 
-// ErrClosed is returned by Publish after Close.
-var ErrClosed = errors.New("pgnotify: the Broker is closed")
+// ErrClosed is returned by Publish after Close, and is what the Fail of a subscription receives
+// when Close ends it. It wraps bites.ErrBrokerClosed, so errors.Is finds either.
+var ErrClosed = fmt.Errorf("pgnotify: the Broker is closed: %w", bites.ErrBrokerClosed)
 
 // Options are the settings of New.
 type Options struct {
@@ -82,7 +83,7 @@ type Broker struct {
 	ownPool bool
 
 	mu        sync.RWMutex
-	subs      map[string]map[*sub]struct{}
+	subs      map[string]map[*subscriber]struct{}
 	listening bool
 	closed    bool
 
@@ -93,9 +94,10 @@ type Broker struct {
 	closeOnce sync.Once
 }
 
-type sub struct {
+type subscriber struct {
 	deliver func([]byte)
 	gap     func()
+	fail    func(error)
 	missed  bool // notifications may have been missed since it subscribed
 }
 
@@ -157,7 +159,7 @@ func New(o Options) *Broker {
 	if o.Log == nil {
 		o.Log = slog.Default()
 	}
-	b := &Broker{opt: o, pool: o.Pool, subs: map[string]map[*sub]struct{}{}, done: make(chan struct{})}
+	b := &Broker{opt: o, pool: o.Pool, subs: map[string]map[*subscriber]struct{}{}, done: make(chan struct{})}
 	b.ctx, b.cancel = context.WithCancel(context.Background())
 	if b.pool == nil {
 		// pgxpool.NewWithConfig opens no connection: the first Publish does.
@@ -201,12 +203,24 @@ func (b *Broker) Publish(ctx context.Context, name string, payload []byte) error
 	if err := b.check(name, payload); err != nil {
 		return err
 	}
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, b.opt.PublishTimeout)
 	defer cancel()
 	if _, err := b.pool.Exec(ctx, "SELECT pg_notify($1, $2)", b.opt.Channel, name+"\n"+string(payload)); err != nil {
+		if unreachable(parent, err) {
+			return fmt.Errorf("pgnotify: NOTIFY %q: %w: %w", name, bites.ErrBrokerDown, err)
+		}
 		return fmt.Errorf("pgnotify: NOTIFY %q: %w", name, err)
 	}
 	return nil
+}
+
+// unreachable reports whether a failed statement says Postgres could not be reached or did not
+// answer in time, which is bites.ErrBrokerDown: an answer from the server (a *pgconn.PgError) and
+// a caller that gave up (its own context done) are not.
+func unreachable(caller context.Context, err error) bool {
+	var pg *pgconn.PgError
+	return !errors.As(err, &pg) && caller.Err() == nil
 }
 
 // check refuses a notification Postgres cannot carry and a Broker that is closed.
@@ -224,8 +238,12 @@ func (b *Broker) check(name string, payload []byte) error {
 }
 
 // Execer is what PublishTx sends its notification through: the Exec of a pgx connection. A pgx.Tx,
-// a *pgxpool.Conn, a *pgx.Conn and a *pgxpool.Pool all satisfy it.
-type Execer interface {
+// a *pgxpool.Conn, a *pgx.Conn and a *pgxpool.Pool all satisfy it. It is an alias of the interface
+// written out, not a new named type, so that a consumer that wants to take a Broker as an interface
+// (modules/pgjobs does, as its Notifier) writes the same method signature without importing this
+// package: a named interface in a signature is a different type from the one another package
+// declares, even with the same methods.
+type Execer = interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 }
 
@@ -258,20 +276,28 @@ func (b *Broker) PublishTx(ctx context.Context, tx Execer, name string, payload 
 	return nil
 }
 
-// Subscribe registers deliver for name. Nothing is sent to Postgres: the one LISTEN connection
+// Subscribe registers sub for name. Nothing is sent to Postgres: the one LISTEN connection
 // already carries every name and the Broker keeps the ones with a subscriber. A subscription
-// made while the connection is down, or that the connection was lost under, is told by gap once
-// the connection is back and listening.
-func (b *Broker) Subscribe(name string, deliver func([]byte), gap func()) func() {
-	s := &sub{deliver: deliver, gap: gap}
+// made while the connection is down, or that the connection was lost under, is told by sub.Gap
+// once the connection is back and listening. A Broker that is closed, or closed under a
+// subscription, ends it with sub.Fail(ErrClosed), which wraps bites.ErrBrokerClosed: a lost
+// connection is never a failure, since Run opens it again until Close.
+func (b *Broker) Subscribe(name string, sub bites.Subscriber) func() {
+	s := &subscriber{deliver: sub.Deliver, gap: sub.Gap, fail: sub.Fail}
+	if s.deliver == nil {
+		s.deliver = func([]byte) {}
+	}
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
+		if s.fail != nil {
+			s.fail(ErrClosed)
+		}
 		return func() {}
 	}
 	s.missed = !b.listening
 	if b.subs[name] == nil {
-		b.subs[name] = map[*sub]struct{}{}
+		b.subs[name] = map[*subscriber]struct{}{}
 	}
 	b.subs[name][s] = struct{}{}
 	b.mu.Unlock()
@@ -342,7 +368,9 @@ func (b *Broker) setListening(up bool) {
 			for s := range set {
 				if s.missed {
 					s.missed = false
-					gaps = append(gaps, s.gap)
+					if s.gap != nil {
+						gaps = append(gaps, s.gap)
+					}
 				}
 			}
 		}
@@ -408,7 +436,7 @@ func (b *Broker) dispatch(payload string) {
 		return
 	}
 	b.mu.RLock()
-	var list []*sub
+	var list []*subscriber
 	for s := range b.subs[name] {
 		list = append(list, s)
 	}
@@ -427,16 +455,29 @@ func splitNotification(p string) (name, data string, ok bool) {
 	return "", "", false
 }
 
-// Close stops Run, waits for it to return, ends every subscription's delivery and closes the pool
-// if the Broker opened it. Publish returns ErrClosed afterwards. It is safe to call more than once.
+// Close stops Run, waits for it to return, ends every subscription's delivery (each one's Fail is
+// called with ErrClosed) and closes the pool if the Broker opened it. Publish returns ErrClosed
+// afterwards. It is safe to call more than once.
 func (b *Broker) Close() error {
 	b.closeOnce.Do(func() {
 		b.mu.Lock()
 		b.closed = true
+		var failed []func(error)
+		for _, set := range b.subs {
+			for s := range set {
+				if s.fail != nil {
+					failed = append(failed, s.fail)
+				}
+			}
+		}
+		b.subs = map[string]map[*subscriber]struct{}{}
 		b.mu.Unlock()
 		b.cancel()
 		if b.running.Load() {
 			<-b.done
+		}
+		for _, f := range failed {
+			f(ErrClosed)
 		}
 		if b.ownPool {
 			b.pool.Close()
@@ -445,4 +486,7 @@ func (b *Broker) Close() error {
 	return nil
 }
 
-var _ bites.Broker = (*Broker)(nil)
+var (
+	_ bites.Broker          = (*Broker)(nil)
+	_ bites.BrokerReadiness = (*Broker)(nil)
+)

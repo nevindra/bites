@@ -1,0 +1,118 @@
+const DefaultExpires
+const DefaultMaxSize int64
+const DefaultMemoryMaxSize int64
+const MaxCacheControlLength
+const MaxExpires
+const MaxKeyLength
+const MaxListLimit
+const MaxMetadataSize
+field Error.Code string
+field Error.Err error
+field Error.Key string
+field Error.Op string
+field Error.Sent bool
+field Error.Status int
+field GetURL.Attachment string
+field GetURL.Expires time.Duration
+field ListOptions.After string
+field ListOptions.Limit int
+field ListOptions.Prefix string
+field LocalOptions.Clock bites.Clock
+field LocalOptions.MaxSize int64
+field LocalOptions.Signer *bites.Signer
+field LocalOptions.URL string
+field MemoryOptions.Clock bites.Clock
+field MemoryOptions.MaxSize int64
+field Object.CacheControl string
+field Object.ContentType string
+field Object.ETag string
+field Object.Key string
+field Object.Metadata map[string]string
+field Object.ModTime time.Time
+field Object.Size int64
+field Page.Next string
+field Page.Objects []Object
+field PutOptions.CacheControl string
+field PutOptions.ContentType string
+field PutOptions.IfNoneMatch bool
+field PutOptions.Metadata map[string]string
+field PutOptions.Size int64
+field PutURL.Expires time.Duration
+field PutURL.Size int64
+field S3Options.AccessKey string
+field S3Options.Bucket string
+field S3Options.Clock bites.Clock
+field S3Options.Endpoint string
+field S3Options.HTTPClient *http.Client
+field S3Options.MaxSize int64
+field S3Options.Region string
+field S3Options.SecretKey string
+field S3Options.SessionToken string
+field Signed.Expires time.Time
+field Signed.Header map[string]string
+field Signed.Method string
+field Signed.URL string
+func Copy(ctx context.Context, s Store, from, to string) error
+func File(ctx context.Context, s Store, key string) (bites.File, error)
+func NewLocal(dir string, o LocalOptions) (*Local, error)
+func NewMemory(o MemoryOptions) *Memory
+func NewS3(o S3Options) *S3
+method Copier.Copy func(ctx context.Context, from, to string) error
+method Error.Error func() string
+method Error.Unwrap func() error
+method Local.Close func() error
+method Local.Delete func(ctx context.Context, key string) error
+method Local.List func(ctx context.Context, o ListOptions) (Page, error)
+method Local.Open func(ctx context.Context, key string) (io.ReadSeekCloser, error)
+method Local.PresignGet func(ctx context.Context, key string, o GetURL) (Signed, error)
+method Local.PresignPut func(ctx context.Context, key string, o PutURL) (Signed, error)
+method Local.Put func(ctx context.Context, key string, r io.Reader, po PutOptions) (Object, error)
+method Local.Stat func(ctx context.Context, key string) (Object, error)
+method Memory.Copy func(ctx context.Context, from, to string) error
+method Memory.Delete func(ctx context.Context, key string) error
+method Memory.List func(ctx context.Context, o ListOptions) (Page, error)
+method Memory.Open func(ctx context.Context, key string) (io.ReadSeekCloser, error)
+method Memory.PresignGet func(ctx context.Context, key string, o GetURL) (Signed, error)
+method Memory.PresignPut func(ctx context.Context, key string, o PutURL) (Signed, error)
+method Memory.Put func(ctx context.Context, key string, r io.Reader, po PutOptions) (Object, error)
+method Memory.Stat func(ctx context.Context, key string) (Object, error)
+method Presigner.PresignGet func(ctx context.Context, key string, o GetURL) (Signed, error)
+method Presigner.PresignPut func(ctx context.Context, key string, o PutURL) (Signed, error)
+method S3.Check func(ctx context.Context) error
+method S3.Copy func(ctx context.Context, from, to string) error
+method S3.Delete func(ctx context.Context, key string) error
+method S3.List func(ctx context.Context, o ListOptions) (Page, error)
+method S3.Open func(ctx context.Context, key string) (io.ReadSeekCloser, error)
+method S3.PresignGet func(ctx context.Context, key string, o GetURL) (Signed, error)
+method S3.PresignPut func(ctx context.Context, key string, o PutURL) (Signed, error)
+method S3.Put func(ctx context.Context, key string, r io.Reader, po PutOptions) (Object, error)
+method S3.Stat func(ctx context.Context, key string) (Object, error)
+method Store.Delete func(ctx context.Context, key string) error
+method Store.List func(ctx context.Context, o ListOptions) (Page, error)
+method Store.Open func(ctx context.Context, key string) (io.ReadSeekCloser, error)
+method Store.Put func(ctx context.Context, key string, r io.Reader, o PutOptions) (Object, error)
+method Store.Stat func(ctx context.Context, key string) (Object, error)
+type Copier interface
+type Error struct
+type GetURL struct
+type ListOptions struct
+type Local struct
+type LocalOptions struct
+type Memory struct
+type MemoryOptions struct
+type Object struct
+type Page struct
+type Presigner interface
+type PutOptions struct
+type PutURL struct
+type S3 struct
+type S3Options struct
+type Signed struct
+type Store interface
+var ErrChanged
+var ErrConflict error
+var ErrExists error
+var ErrInvalidKey error
+var ErrNotFound error
+var ErrSizeMismatch
+var ErrTooLarge error

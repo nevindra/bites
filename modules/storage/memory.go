@@ -46,9 +46,12 @@ type Memory struct {
 }
 
 type memObject struct {
-	data []byte
-	mod  time.Time
-	etag string
+	data  []byte
+	mod   time.Time
+	etag  string
+	ctype string
+	cache string
+	meta  map[string]string
 }
 
 // NewMemory returns an empty Memory disk. It panics, "storage.NewMemory: reason", when
@@ -71,20 +74,30 @@ func (m *Memory) now() time.Time {
 }
 
 func (m *Memory) object(key string, o *memObject) Object {
-	return Object{Key: key, Size: int64(len(o.data)), ModTime: o.mod, ETag: o.etag}
+	return Object{Key: key, Size: int64(len(o.data)), ModTime: o.mod, ETag: o.etag, ContentType: o.ctype, CacheControl: o.cache, Metadata: cloneMeta(o.meta)}
 }
 
 // Put implements Store.
-func (m *Memory) Put(ctx context.Context, key string, r io.Reader, size int64) (Object, error) {
+func (m *Memory) Put(ctx context.Context, key string, r io.Reader, po PutOptions) (Object, error) {
 	if err := checkKey("put", key); err != nil {
 		return Object{}, err
 	}
-	if err := checkSize("put", key, size, m.max); err != nil {
+	po, err := checkPut(key, po, m.max)
+	if err != nil {
 		return Object{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		return Object{}, refused("put", key, err)
 	}
+	if po.IfNoneMatch {
+		m.mu.RLock()
+		_, exists := m.objs[key]
+		m.mu.RUnlock()
+		if exists {
+			return Object{}, newErr("put", key, ErrExists)
+		}
+	}
+	size := sizeOf(po)
 	b := newBody(ctx, r, size, m.max)
 	var buf bytes.Buffer
 	if size > 0 {
@@ -98,11 +111,17 @@ func (m *Memory) Put(ctx context.Context, key string, r io.Reader, size int64) (
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if po.IfNoneMatch {
+		if _, exists := m.objs[key]; exists {
+			return Object{}, newErr("put", key, ErrExists)
+		}
+	}
 	if err := m.conflict(key); err != nil {
 		return Object{}, newErr("put", key, err)
 	}
 	m.seq++
-	o := &memObject{data: buf.Bytes(), mod: m.now(), etag: strconv.FormatUint(m.seq, 36) + "-" + strconv.Itoa(buf.Len())}
+	o := &memObject{data: buf.Bytes(), mod: m.now(), etag: strconv.FormatUint(m.seq, 36) + "-" + strconv.Itoa(buf.Len()),
+		ctype: po.ContentType, cache: po.CacheControl, meta: po.Metadata}
 	m.objs[key] = o
 	return m.object(key, o), nil
 }
@@ -199,7 +218,8 @@ func (m *Memory) Copy(ctx context.Context, from, to string) error {
 		}
 	}
 	m.seq++
-	m.objs[to] = &memObject{data: src.data, mod: m.now(), etag: strconv.FormatUint(m.seq, 36) + "-" + strconv.Itoa(len(src.data))}
+	m.objs[to] = &memObject{data: src.data, mod: m.now(), etag: strconv.FormatUint(m.seq, 36) + "-" + strconv.Itoa(len(src.data)),
+		ctype: src.ctype, cache: src.cache, meta: src.meta}
 	return nil
 }
 
@@ -226,7 +246,9 @@ func (m *Memory) List(ctx context.Context, o ListOptions) (Page, error) {
 		page.Next = keys[limit-1]
 	}
 	for _, k := range keys {
-		page.Objects = append(page.Objects, m.object(k, m.objs[k]))
+		ob := m.object(k, m.objs[k])
+		ob.ContentType, ob.CacheControl, ob.Metadata = "", "", nil // a listing fills no more than a store's does
+		page.Objects = append(page.Objects, ob)
 	}
 	m.mu.RUnlock()
 	return page, nil
@@ -283,3 +305,4 @@ func attachmentName(n string) string {
 
 var _ Store = (*Memory)(nil)
 var _ Presigner = (*Memory)(nil)
+var _ Copier = (*Memory)(nil)

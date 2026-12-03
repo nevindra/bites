@@ -2,8 +2,6 @@ package bites
 
 import (
 	"context"
-	"fmt"
-	"strconv"
 	"sync"
 	"time"
 
@@ -15,28 +13,9 @@ const (
 	// jumped forward or the process was paused (a suspended laptop, a stopped container), and the
 	// run is skipped and logged: a report due at 9:00 that starts at 9:40 is not the report.
 	cronGrace = time.Minute
-	// cronClaimTTL is how long a claim of an occurrence is kept in a JobLock: far longer than
-	// the lateness and clock skew between instances the claim has to outlast, and short enough
-	// that a store holds an hour of keys and no more.
-	cronClaimTTL = time.Hour
-	// cronClaimTimeout bounds one Claim, so a store that hangs skips the occurrence instead of
-	// holding the schedule.
-	cronClaimTimeout = 10 * time.Second
 	// cronCountSkipped bounds the occurrences counted for the log of a pause: "at least" this many.
 	cronCountSkipped = 10_000
 )
-
-// CronOptions are the settings of a Cron. The zero value is valid: the job runs on every
-// instance of the app.
-type CronOptions struct {
-	// Lock, when not nil, makes the job run on one instance of several: before each occurrence
-	// the job claims it in Lock, and runs it only when the claim is its own (ADR 0092). It is
-	// the same JobLock, and the same store, on every instance, and the name of the job is its
-	// identity there. A store that fails or hangs skips the occurrence and logs it; the job is
-	// never run unlocked in its place. nil (the zero value) is no lock: every instance runs
-	// every occurrence, and the start-up line of the job says "lock none".
-	Lock JobLock
-}
 
 // scheduledKey is the context key of the occurrence a Cron run is for.
 type scheduledKey struct{}
@@ -80,16 +59,17 @@ func ScheduledAt(ctx context.Context) time.Time {
 // a pause are never made up in a burst. A clock that goes back never repeats an occurrence that
 // was run: the next is the first one after the last that ran.
 //
-// Options.Lock makes one instance of several run each occurrence. An error from fn is logged at
-// Warn, a panic is recovered and logged at Error with its stack, and the schedule goes on.
+// The job runs on every instance of the application that registers it: a schedule that must run
+// once across instances is a pgjobs Kind.Cron, which enqueues one job for each time (ADR 0092).
+// An error from fn is logged at Warn, a panic is recovered and logged at Error with its stack, and the schedule goes on.
 // fn's ctx is the Service's life, with ScheduledAt; Stop cancels it and waits for a run in
 // progress, bounded as every Service function is.
 //
 // Cron panics at the call (a RegistrationError naming the line) for a name that is empty or has a
 // space, a quote or a control character, for a nil fn, for a nil loc or time.Local, for a spec
 // that is not a schedule (the message names the field and what to write) or never matches a
-// date, and when more than one CronOptions is given.
-func Cron(name, spec string, loc *time.Location, fn func(ctx context.Context) error, opts ...CronOptions) Service {
+// date.
+func Cron(name, spec string, loc *time.Location, fn func(ctx context.Context) error) Service {
 	where := callerWhere()
 	if badServiceName(name) {
 		refuseService("bites.Cron", "", where, "the name is empty or has a space, a quote or a control character: give the word the log and the errors call this job by, such as \"nightly-report\"")
@@ -107,15 +87,7 @@ func Cron(name, spec string, loc *time.Location, fn func(ctx context.Context) er
 	if err != nil {
 		refuseService("bites.Cron", name, where, "spec %q is not a schedule: %v", spec, err)
 	}
-	var o CronOptions
-	switch len(opts) {
-	case 0:
-	case 1:
-		o = opts[0]
-	default:
-		refuseService("bites.Cron", name, where, "%d options values were given; give one CronOptions", len(opts))
-	}
-	c := &cronJob{name: name, spec: spec, sched: sched, loc: loc, fn: fn, lock: o.Lock}
+	c := &cronJob{name: name, spec: spec, sched: sched, loc: loc, fn: fn}
 	return Service{
 		Name: name,
 		Start: func(ctx context.Context) error {
@@ -137,7 +109,6 @@ type cronJob struct {
 	sched *cronSpec
 	loc   *time.Location
 	fn    func(context.Context) error
-	lock  JobLock
 
 	ctx context.Context // the Service's life
 	clk clock.Clock
@@ -165,11 +136,7 @@ func (c *cronJob) begin(ctx context.Context) {
 		Logger(ctx).Error("bites: job has no time to run at and is not scheduled", "job", c.name, "spec", c.spec, "zone", c.loc.String())
 		return
 	}
-	lock := "none"
-	if c.lock != nil {
-		lock = "set"
-	}
-	Logger(ctx).Info("bites: job scheduled", "job", c.name, "spec", c.spec, "zone", c.loc.String(), "next", first.In(c.loc), "lock", lock)
+	Logger(ctx).Info("bites: job scheduled", "job", c.name, "spec", c.spec, "zone", c.loc.String(), "next", first.In(c.loc))
 	c.mu.Lock()
 	c.armLocked(first, now)
 	c.mu.Unlock()
@@ -242,7 +209,7 @@ func (c *cronJob) fire(g int64) {
 	}
 }
 
-// run claims the occurrence when there is a lock, calls fn and logs how it ended.
+// run calls fn and logs how it ended.
 func (c *cronJob) run(due time.Time) {
 	defer c.wg.Done()
 	defer func() {
@@ -251,38 +218,9 @@ func (c *cronJob) run(due time.Time) {
 		c.mu.Unlock()
 	}()
 	ctx := context.WithValue(c.ctx, scheduledKey{}, due.UTC())
-	if c.lock != nil && !c.claim(ctx, due) {
-		return
-	}
 	if err := guard(ctx, c.name, "job", c.fn); err != nil && c.ctx.Err() == nil {
 		Logger(c.ctx).Warn("bites: job failed, trying again at its next time", "job", c.name, "due", due.In(c.loc), "err", err)
 	}
-}
-
-// claim asks the lock for the occurrence and says whether this instance runs it. A store that
-// fails, panics or hangs is a skip, logged at Error; never a run without the lock.
-func (c *cronJob) claim(ctx context.Context, due time.Time) (claimed bool) {
-	log := Logger(c.ctx)
-	key := c.name + "@" + strconv.FormatInt(due.Unix(), 10)
-	cctx, cancel := context.WithTimeout(ctx, cronClaimTimeout)
-	defer cancel()
-	ok, err := func() (ok bool, err error) {
-		defer func() {
-			if v := recover(); v != nil {
-				ok, err = false, fmt.Errorf("panic: %v", v)
-			}
-		}()
-		return c.lock.Claim(cctx, key, cronClaimTTL)
-	}()
-	switch {
-	case err != nil && c.ctx.Err() != nil:
-		log.Warn("bites: job skipped: the app is stopping", "job", c.name, "due", due.In(c.loc))
-	case err != nil:
-		log.Error("bites: job skipped: the lock store failed, so this occurrence is not run here", "job", c.name, "due", due.In(c.loc), "key", key, "err", err)
-	case !ok:
-		log.Debug("bites: job not run here: another instance claimed this occurrence", "job", c.name, "due", due.In(c.loc), "key", key)
-	}
-	return err == nil && ok
 }
 
 // end stops the timer and waits for a run in progress; the app has cancelled its ctx.

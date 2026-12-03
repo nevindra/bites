@@ -162,10 +162,21 @@ func isPolicyName(s string) bool {
 // headers, and goes no further. Give it to app.Use to count every request, 404s included, or to a
 // group or route for a limit of their own. With the in-memory store and the default key it
 // allocates nothing for a key it has seen.
-func (l *RateLimiter) Middleware() Middleware { return l.serve }
+func (l *RateLimiter) Middleware() Middleware { return rateLimitMiddleware{l} }
 
-// serve is the middleware, a method value so that the API document can recognise it on a route
-// (ADR 0069).
+// rateLimitMiddleware is the RateLimiter's Middleware. It declares the 429 for the API document
+// (ADR 0069) and the room of the RateLimit header in the request's slab (ADR 0055).
+type rateLimitMiddleware struct{ l *RateLimiter }
+
+func (m rateLimitMiddleware) Serve(ctx context.Context, req Request, next Next) (Response, error) {
+	return m.l.serve(ctx, req, next)
+}
+
+func (m rateLimitMiddleware) Describe() MiddlewareInfo {
+	return MiddlewareInfo{Name: "RateLimiter", Answers: []int{429}, room: rateLimitRoom}
+}
+
+// serve is the middleware.
 func (l *RateLimiter) serve(ctx context.Context, req Request, next Next) (Response, error) {
 	var d RateLimitDecision
 	var err error

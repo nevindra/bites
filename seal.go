@@ -70,8 +70,8 @@ type sealError struct {
 	msg    string
 }
 
-func (e sealError) Error() string             { return "bites: " + e.msg }
-func (e sealError) HTTPStatus() (int, string) { return e.status, e.msg }
+func (e sealError) Error() string           { return "bites: " + e.msg }
+func (e sealError) HTTPError() *StatusError { return NewError(e.status, e.msg) }
 
 func sealFail(why string, a ...any) error {
 	return &sealDetail{base: ErrSealInvalid, why: fmt.Sprintf(why, a...)}

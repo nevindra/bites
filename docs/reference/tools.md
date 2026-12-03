@@ -1,10 +1,10 @@
 # Tools
 
-**The programs of the repository: `bites new`, which writes a new application, `bites mcp`, which serves it to an agent, `bites-doc` for the API document's prose and `bites-site` for the static site, with their flags and what they refuse.**
+**The programs of the repository: `bites new`, which writes a new application, `bites mcp`, which serves it to an agent, `bites-doc` for the API document's prose, `bites-site` for the static site and `release`, which tags a version, with their flags and what they refuse.**
 
-**Guide:** [a new application](../guide/new-application.md), [doc comments](../guide/doc-comments.md) and [the documentation site](../guide/documentation-site.md) · **Design:** [New applications](../design/new-application.md), [Documentation tooling](../design/docs-tooling.md)
+**Guide:** [a new application](../guide/new-application.md), [doc comments](../guide/doc-comments.md) and [the documentation site](../guide/documentation-site.md) and [releasing](../guide/releasing.md) · **Design:** [New applications](../design/new-application.md), [Documentation tooling](../design/docs-tooling.md)
 
-All three use the standard library only and live in the core module, so `go install github.com/nevindra/bites/cmd/bites@<version>` and `go run github.com/nevindra/bites/cmd/bites-doc` work from anywhere, and `go run ./cmd/bites-site` from the repository. They are programs, not packages: no Go API is promised.
+All of them use the standard library only and live in the core module, so `go install github.com/nevindra/bites/cmd/bites@<version>` and `go run github.com/nevindra/bites/cmd/bites-doc` work from anywhere, and `go run ./cmd/bites-site` from the repository. They are programs, not packages: no Go API is promised.
 
 ### `bites new`
 
@@ -64,3 +64,16 @@ bites-site [-src .] [-out site] [-repo-url URL] [-branch main] [-title bites]
 ```
 
 Renders `README.md`, `GLOSSARY.md` and everything under `docs/` to static HTML in `-out` ([ADR 0073](../adr/0073-the-documentation-is-rendered-to-a-static-site-by-a-program-in-the-repository.md)). Links between pages, layers and ADRs are rewritten and every anchor is checked; it exits 1 and lists each link or anchor that does not resolve. A link to a file that is not documentation points to `-repo-url` on `-branch` when given, and otherwise stays text with its target in a `title`. The site is relative-linked, has one stylesheet and no script, and nothing is published.
+
+### `release`
+
+```text
+release [-pin | -create] vX.Y.Z
+```
+
+Tags the core and every module under `modules/` for one version, in dependency order: the core as `vX.Y.Z`, then each module as `modules/<name>/vX.Y.Z` after every module it requires, all on `HEAD` ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)). Run from the repository root with `go run ./cmd/release`.
+
+- With no flag it prints the plan and the reasons the release would be refused, and creates nothing; it exits 1 when there are any.
+- `-pin` runs `go mod edit` in each module to require the core and the modules beside it at `vX.Y.Z` and to drop every `replace` of a module of the repository. It changes `go.mod` files only and commits nothing.
+- `-create` states the version and the commit, then creates the tags and prints the order to push them in. It pushes nothing, and a tag it created before a failure stays for you to delete.
+- It refuses a version that is not `vMAJOR.MINOR.PATCH` (a prerelease suffix is allowed), a working tree with uncommitted changes or untracked files, a version for which any of the tags already exists, a module whose `go.mod` requires a module of the repository at another version, and a module that still has a `replace` for one.

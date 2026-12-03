@@ -13,10 +13,3 @@ require (
 	go.uber.org/atomic v1.12.0 // indirect
 	golang.org/x/sys v0.48.0 // indirect
 )
-
-// While the modules live beside the core, they build against the core and the cache module beside
-// them. A release tags the core first, then the cache module, and replaces these lines with their
-// versions (ADR 0070).
-replace github.com/nevindra/bites => ../..
-
-replace github.com/nevindra/bites/modules/cache => ../cache

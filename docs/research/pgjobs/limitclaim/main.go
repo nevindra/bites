@@ -36,7 +36,7 @@ func main() {
 	defer pool.Close()
 	table := fmt.Sprintf("limitclaim_%d", os.Getpid())
 	defer pool.Exec(ctx, `DROP TABLE IF EXISTS "`+table+`", "`+table+`_periodic", "`+table+`_queues"`)
-	c := pgjobs.New(pgjobs.Options{Pool: pool, Table: table, Log: slog.New(slog.DiscardHandler)})
+	c := pgjobs.New(pgjobs.Options{DB: pool, Table: table, Log: slog.New(slog.DiscardHandler)})
 	must(pgmigrate.Run(ctx, pool, c.Migrations()))
 	defer pool.Exec(ctx, `DELETE FROM `+migrate.Table+` WHERE set_name = $1`, "pgjobs/"+table)
 	k := pgjobs.Register(c, "upload", func(context.Context, pgjobs.Job[struct{}]) error { return nil }, pgjobs.KindOptions{MaxRunningPerKey: 1})

@@ -26,8 +26,8 @@ func appMigrations() migrate.Set {
 
 ```go
 pool, err := pgxpool.New(ctx, os.Getenv("DATABASE_URL"))
-jobs := pgjobs.New(pgjobs.Options{Pool: pool})
-sessions := pgsession.New(pgsession.Options{Pool: pool})
+jobs := pgjobs.New(pgjobs.Options{DB: pool})
+sessions := pgsession.New(pgsession.Options{DB: pool})
 if err := pgmigrate.Run(ctx, pool, appMigrations(), jobs.Migrations(), sessions.Migrations()); err != nil {
 	log.Fatal(err)
 }

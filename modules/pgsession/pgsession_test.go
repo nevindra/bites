@@ -15,10 +15,26 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/pgsession"
+)
+
+// pgDB has the four methods of modules/pg's DB (which this module does not import), so what
+// satisfies it, such as the transaction of pgtest.Begin, is accepted as the DB of an Options.
+type pgDB interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+var (
+	_ pgsession.DB = (*pgxpool.Pool)(nil)
+	_ pgsession.DB = pgx.Tx(nil)
+	_ pgsession.DB = pgDB(nil)
 )
 
 // pgURL is the Postgres the integration tests use. They are skipped without it, with a message
@@ -44,7 +60,7 @@ func newStore(t *testing.T, o pgsession.Options) (*pgsession.Store, *pgxpool.Poo
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	o.Pool = pool
+	o.DB = pool
 	o.Table = fmt.Sprintf("t_sess_%d_%d", os.Getpid(), tableSeq.Add(1))
 	if o.Log == nil {
 		o.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -262,7 +278,7 @@ func TestSweepsOnSeveralInstancesAtOnceDeleteEachRowOnce(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			n, err := pgsession.New(pgsession.Options{Pool: pool, Table: tableName(st)}).Sweep(ctx)
+			n, err := pgsession.New(pgsession.Options{DB: pool, Table: tableName(st)}).Sweep(ctx)
 			if err != nil {
 				t.Error(err)
 			}
@@ -319,7 +335,7 @@ func TestTheServiceRefusesToStartOnATableBehindItsMigrations(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	st := pgsession.New(pgsession.Options{Pool: pool, Table: fmt.Sprintf("t_behind_%d", os.Getpid())})
+	st := pgsession.New(pgsession.Options{DB: pool, Table: fmt.Sprintf("t_behind_%d", os.Getpid())})
 	err = st.Service().Start(ctx)
 	if err == nil {
 		t.Fatal("the Service started on a database without its table")
@@ -338,7 +354,7 @@ func TestAStoreErrorIsWrappedWithTheOperation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	st := pgsession.New(pgsession.Options{Pool: pool, Table: "t_sess_never_created"})
+	st := pgsession.New(pgsession.Options{DB: pool, Table: "t_sess_never_created"})
 	_, _, err = st.Load(ctx, "x")
 	if err == nil || !strings.HasPrefix(err.Error(), "pgsession: load: ") {
 		t.Fatalf("Load on a missing table = %v", err)
@@ -363,12 +379,12 @@ func TestNewRefusesABadOptionAndSaysWhatToChange(t *testing.T) {
 		o    pgsession.Options
 		want string
 	}{
-		{"a nil pool", pgsession.Options{}, "Pool is nil: give the application's *pgxpool.Pool"},
-		{"a table with a dash", pgsession.Options{Pool: pool, Table: "my-sessions"}, `Table "my-sessions" is not a plain identifier`},
-		{"a table with a quote", pgsession.Options{Pool: pool, Table: `a"; drop table x; --`}, "is not a plain identifier"},
-		{"a table that starts with a digit", pgsession.Options{Pool: pool, Table: "1st"}, "is not a plain identifier"},
-		{"a table over 50 bytes", pgsession.Options{Pool: pool, Table: strings.Repeat("a", 51)}, "at most 50 bytes"},
-		{"a negative sweep", pgsession.Options{Pool: pool, SweepEvery: -time.Second}, "SweepEvery is -1s, which is not a time: give a positive duration, or zero for 10m0s"},
+		{"a nil pool", pgsession.Options{}, "DB is nil: give the application's *pgxpool.Pool"},
+		{"a table with a dash", pgsession.Options{DB: pool, Table: "my-sessions"}, `Table "my-sessions" is not a plain identifier`},
+		{"a table with a quote", pgsession.Options{DB: pool, Table: `a"; drop table x; --`}, "is not a plain identifier"},
+		{"a table that starts with a digit", pgsession.Options{DB: pool, Table: "1st"}, "is not a plain identifier"},
+		{"a table over 50 bytes", pgsession.Options{DB: pool, Table: strings.Repeat("a", 51)}, "at most 50 bytes"},
+		{"a negative sweep", pgsession.Options{DB: pool, SweepEvery: -time.Second}, "SweepEvery is -1s, which is not a time: give a positive duration, or zero for 10m0s"},
 	} {
 		func() {
 			defer func() {
@@ -686,5 +702,21 @@ func TestAPasswordChangeEndsTheOtherSessionsOnlyWhenItsTransactionCommits(t *tes
 	}
 	if do("GET", "/me", laptop) != "ana" {
 		t.Fatal("the session that changed the password was ended")
+	}
+}
+
+func TestTheServiceIsNamedByItsTableSoTwoTablesRegisterAndTwoStoresOfOneTableShareAName(t *testing.T) {
+	pool, err := pgxpool.New(ctx, "postgres://u@127.0.0.1:1/none")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if got := pgsession.New(pgsession.Options{DB: pool}).Service().Name; got != "pgsession/"+pgsession.DefaultTable {
+		t.Fatalf("the default table's Service is named %q", got)
+	}
+	a := pgsession.New(pgsession.Options{DB: pool, Table: "t_a"}).Service().Name
+	b := pgsession.New(pgsession.Options{DB: pool, Table: "t_b"}).Service().Name
+	if a != "pgsession/t_a" || b != "pgsession/t_b" {
+		t.Fatalf("Services are named %q and %q, want pgsession/t_a and pgsession/t_b", a, b)
 	}
 }

@@ -112,7 +112,7 @@ type Count struct {
 // by queue and state. It reads the whole table, so on a table of millions of completed jobs it
 // takes as long as a scan of them; KeepCompleted is what keeps it short.
 func (c *Client) Counts(ctx context.Context) ([]Count, error) {
-	rows, err := c.opt.Pool.Query(ctx, c.q.counts)
+	rows, err := c.opt.DB.Query(ctx, c.q.counts)
 	if err != nil {
 		return nil, fmt.Errorf("pgjobs: counts: %w", err)
 	}
@@ -174,7 +174,7 @@ func (c *Client) List(ctx context.Context, o ListOptions) ([]Record, error) {
 	}
 	args = append(args, o.Limit)
 	sql += fmt.Sprintf(" ORDER BY id DESC LIMIT $%d", len(args))
-	rows, err := c.opt.Pool.Query(ctx, sql, args...)
+	rows, err := c.opt.DB.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("pgjobs: list: %w", err)
 	}
@@ -187,7 +187,7 @@ func (c *Client) List(ctx context.Context, o ListOptions) ([]Record, error) {
 
 // Get returns the job id names, or ErrNotFound.
 func (c *Client) Get(ctx context.Context, id ID) (Record, error) {
-	r, err := scanRecord(c.opt.Pool.QueryRow(ctx, c.q.get, [16]byte(id)))
+	r, err := scanRecord(c.opt.DB.QueryRow(ctx, c.q.get, [16]byte(id)))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Record{}, ErrNotFound
 	}
@@ -204,11 +204,11 @@ func (c *Client) Get(ctx context.Context, id ID) (Record, error) {
 // of its kind now holds.
 func (c *Client) Retry(ctx context.Context, id ID) error {
 	var queue string
-	err := c.opt.Pool.QueryRow(ctx, c.q.retryJob, [16]byte(id), c.now()).Scan(&queue)
+	err := c.opt.DB.QueryRow(ctx, c.q.retryJob, [16]byte(id), c.now()).Scan(&queue)
 	var pe *pgconn.PgError
 	switch {
 	case err == nil:
-		return c.wake(ctx, c.opt.Pool, queue)
+		return c.wake(ctx, c.opt.DB, queue)
 	case errors.As(err, &pe) && pe.Code == "23505":
 		return fmt.Errorf("pgjobs: retry %s: another available or running job of its kind holds its unique key; cancel that one first, or let it finish", id)
 	case !errors.Is(err, pgx.ErrNoRows):
@@ -233,7 +233,7 @@ func (c *Client) Retry(ctx context.Context, id ID) error {
 // completed, failed or been cancelled.
 func (c *Client) Cancel(ctx context.Context, id ID) error {
 	var ok bool
-	err := c.opt.Pool.QueryRow(ctx, c.q.cancel, [16]byte(id), c.now()).Scan(&ok)
+	err := c.opt.DB.QueryRow(ctx, c.q.cancel, [16]byte(id), c.now()).Scan(&ok)
 	if err == nil {
 		c.mu.Lock()
 		r := c.run
@@ -255,7 +255,7 @@ func (c *Client) Cancel(ctx context.Context, id ID) error {
 // stateOf is the state of the job id names, or ErrNotFound.
 func (c *Client) stateOf(ctx context.Context, id ID) (State, error) {
 	var st string
-	err := c.opt.Pool.QueryRow(ctx, c.q.state, [16]byte(id)).Scan(&st)
+	err := c.opt.DB.QueryRow(ctx, c.q.state, [16]byte(id)).Scan(&st)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", ErrNotFound
 	}
@@ -326,7 +326,7 @@ func (c *Client) Pause(ctx context.Context, queue, reason string) error {
 	if strings.TrimSpace(reason) == "" {
 		return fmt.Errorf("pgjobs: Pause(%q): the reason is empty: say why the queue waits (\"the mail provider's quota is spent\"), for whoever reads the operator page", queue)
 	}
-	if _, err := c.opt.Pool.Exec(ctx, c.q.pause, queue, c.now(), clean(reason)); err != nil {
+	if _, err := c.opt.DB.Exec(ctx, c.q.pause, queue, c.now(), clean(reason)); err != nil {
 		return fmt.Errorf("pgjobs: Pause(%q): %w", queue, err)
 	}
 	c.log().Warn("pgjobs: the queue is paused; no instance claims its jobs until Resume", "table", c.table, "queue", queue, "reason", reason)
@@ -341,7 +341,7 @@ func (c *Client) Resume(ctx context.Context, queue string) error {
 		return fmt.Errorf("pgjobs: Resume(%q): not one of Options.Queues (%s)", queue, strings.Join(c.queues, ", "))
 	}
 	var resumed bool
-	err := c.opt.Pool.QueryRow(ctx, c.q.resume, queue).Scan(&resumed)
+	err := c.opt.DB.QueryRow(ctx, c.q.resume, queue).Scan(&resumed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -350,14 +350,14 @@ func (c *Client) Resume(ctx context.Context, queue string) error {
 	}
 	c.log().Info("pgjobs: the queue is resumed", "table", c.table, "queue", queue)
 	if c.opt.Notify != nil {
-		_ = c.wake(ctx, c.opt.Pool, queue)
+		_ = c.wake(ctx, c.opt.DB, queue)
 	}
 	return nil
 }
 
 // Pauses lists the paused queues, by name, for an operator page beside Counts.
 func (c *Client) Pauses(ctx context.Context) ([]Paused, error) {
-	rows, err := c.opt.Pool.Query(ctx, c.q.pauses)
+	rows, err := c.opt.DB.Query(ctx, c.q.pauses)
 	if err != nil {
 		return nil, fmt.Errorf("pgjobs: pauses: %w", err)
 	}

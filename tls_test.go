@@ -174,13 +174,13 @@ func TestACertificateAskedForButNotVerifiedIsNeverReturned(t *testing.T) {
 func TestVerifiedChainsIsNilOnAPlainConnectionAndAfterTheRequestWasAnswered(t *testing.T) {
 	var kept bites.Request
 	srv := start(t, func(a *bites.App) {
-		a.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		a.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			if req.VerifiedChains() != nil {
 				t.Error("chains on a plain connection")
 			}
 			kept = req
 			return next.Call(ctx), nil
-		})
+		}))
 		a.Get("/x", ok[Empty])
 	})
 	get(t, srv, "/x")

@@ -59,7 +59,7 @@ func runTests(m *testing.M) int {
 		return 1
 	}
 	defer pool.Close()
-	if err := pgmigrate.Run(ctx, pool, migrations(), pgjobs.New(pgjobs.Options{Pool: pool}).Migrations()[[if .Auth]], pgsession.New(pgsession.Options{Pool: pool}).Migrations(), pgratelimit.New(pgratelimit.Options{Pool: pool}).Migrations()[[end]]); err != nil {
+	if err := pgmigrate.Run(ctx, pool, migrations(), pgjobs.New(pgjobs.Options{DB: pool}).Migrations()[[if .Auth]], pgsession.New(pgsession.Options{DB: pool}).Migrations(), pgratelimit.New(pgratelimit.Options{Pool: pool}).Migrations()[[end]]); err != nil {
 		fmt.Fprintln(os.Stderr, "the migrations:", err)
 		return 1
 	}
@@ -112,11 +112,11 @@ func testDeps(t *testing.T, db pg.DB, clock bites.Clock) (Deps, *outbox) {
 		Clock:      clock,
 		SessionKey: bytes.Repeat([]byte{1}, 32),
 		SignKey:    bytes.Repeat([]byte{2}, 32),
-		Sessions:   pgsession.New(pgsession.Options{Pool: testPool}),
+		Sessions:   pgsession.New(pgsession.Options{DB: testPool}),
 		Origins:    []string{"http://localhost:3000"},
 		ResetPage:  "http://localhost:3000/reset-password",
 		VerifyPage: "http://localhost:3000/verify-email",
-		Jobs: registerJobs(pgjobs.New(pgjobs.Options{Pool: testPool}),
+		Jobs: registerJobs(pgjobs.New(pgjobs.Options{DB: testPool}),
 			func(context.Context, string, string) error { return nil }, func(context.Context, string, string) error { return nil }),
 	}, &outbox{db: db}
 }

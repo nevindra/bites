@@ -15,10 +15,38 @@ import (
 )
 
 // The auth Providers of ADR 0054: Bearer tokens, Basic auth and API keys. Each is a constructor
-// that takes the application's verification function and returns a Provider (ADR 0023), given to
-// App.Provide, Group.Provide or the Provide option. The framework reads the credential out of the
-// request and answers a missing or malformed one; the application decides whether a credential
-// is good, and what the value it stands for is.
+// that takes the application's verification function and returns an AuthProvider, a Provider
+// (ADR 0023) given to App.Provide, Group.Provide or the Provide option. The framework reads the
+// credential out of the request and answers a missing or malformed one; the application decides
+// whether a credential is good, and what the value it stands for is.
+
+// AuthProvider is a Provider of T that reads a credential whose place in the request the
+// framework knows (ADR 0054, ADR 0069): BearerAuth, BasicAuth, APIKeyAuth, CustomAuth and AnyAuth
+// return one, and nothing else can, because the type of its deps parameter is unexported. Give it
+// to Provide, App.Provide or Group.Provide as any Provider; the API document then states its
+// security scheme and its 401 on every route that runs it, an Opt[T] field gets its optional form,
+// and AnyAuth takes it as an alternative. D is the Provider's own dependencies, struct{} for all
+// but a CustomAuth Provider that needs other provided types; AnyAuth takes only those with
+// struct{}, since it calls them with nothing filled. A plain function given to AnyAuth is a compile
+// error, not a refusal: wrap it with CustomAuth and the SecurityScheme it reads.
+type AuthProvider[T, D any] func(ctx context.Context, req Request, deps authDeps[D]) (T, error)
+
+// Call runs the Provider for a request, with its dependencies deps, from a Provider of the
+// application's that builds on it: a CustomAuth that authenticates with BearerAuth and then
+// limits the user, say. It is how an AuthProvider is called outside Registration's own use.
+func (p AuthProvider[T, D]) Call(ctx context.Context, req Request, deps D) (T, error) {
+	return p(ctx, req, authDeps[D]{v: deps})
+}
+
+// authDeps holds an AuthProvider's dependencies D. It is unexported so that only this package makes
+// an AuthProvider; it holds D at offset 0, so Registration fills it as it fills D (readDeps).
+type authDeps[D any] struct{ v D }
+
+// authDepsOf is what newProvider asks of the dependencies of a Provider to tell an AuthProvider
+// from any other function, by its type and not its code: the type of the D inside.
+type authDepsOf interface{ authDepsType() reflect.Type }
+
+func (authDeps[D]) authDepsType() reflect.Type { return reflect.TypeFor[D]() }
 
 // ErrInvalidCredentials is what a verification function given to BearerAuth, BasicAuth or
 // APIKeyAuth returns, wrapped or not, for a credential that is not good: unknown, expired,
@@ -194,23 +222,20 @@ func (e *StatusError) hasHeader(name string) bool {
 //
 // It panics when verify is nil, the realm cannot be quoted, Header is set, or more than one
 // options value is given.
-//
-//go:noinline
-func BearerAuth[T any](verify func(ctx context.Context, token string) (T, error), opts ...AuthOptions) func(context.Context, Request, struct{}) (T, error) {
+func BearerAuth[T any](verify func(ctx context.Context, token string) (T, error), opts ...AuthOptions) AuthProvider[T, struct{}] {
 	p := &bearerAuth[T]{c: newAuthConfig("BearerAuth", "Bearer", verify == nil, opts), verify: verify}
 	p.c.done()
-	return p.asProvider()
+	return p.provide
 }
 
-// bearerAuth is the Provider BearerAuth returns, as a method value. The constructors are never
-// inlined, so the code of the function they return is one place for each instantiation, which
-// is how the API document recognises them among a route's Providers (ADR 0069).
+// bearerAuth is the Provider BearerAuth returns, as a method value. Called with an authProbe as
+// its context, it reports the credential it reads instead of reading a request (ADR 0069).
 type bearerAuth[T any] struct {
 	c      authConfig
 	verify func(ctx context.Context, token string) (T, error)
 }
 
-func (p *bearerAuth[T]) provide(ctx context.Context, req Request, _ struct{}) (T, error) {
+func (p *bearerAuth[T]) provide(ctx context.Context, req Request, _ authDeps[struct{}]) (T, error) {
 	var zero T
 	if pr, ok := ctx.(*authProbe); ok {
 		pr.doc = &p.c.doc
@@ -244,12 +269,10 @@ func (p *bearerAuth[T]) provide(ctx context.Context, req Request, _ struct{}) (T
 // The decoded user-id and password are in the request's slab, never in a pooled buffer
 // (ADR 0008), and are never logged. Basic auth sends the password with every request, so serve
 // it only over TLS. It panics as BearerAuth does.
-//
-//go:noinline
-func BasicAuth[T any](verify func(ctx context.Context, user, password string) (T, error), opts ...AuthOptions) func(context.Context, Request, struct{}) (T, error) {
+func BasicAuth[T any](verify func(ctx context.Context, user, password string) (T, error), opts ...AuthOptions) AuthProvider[T, struct{}] {
 	p := &basicAuth[T]{c: newAuthConfig("BasicAuth", "Basic", verify == nil, opts), verify: verify}
 	p.c.done()
-	return p.asProvider()
+	return p.provide
 }
 
 // basicAuth is the Provider BasicAuth returns, as a method value (see bearerAuth).
@@ -258,7 +281,7 @@ type basicAuth[T any] struct {
 	verify func(ctx context.Context, user, password string) (T, error)
 }
 
-func (p *basicAuth[T]) provide(ctx context.Context, req Request, _ struct{}) (T, error) {
+func (p *basicAuth[T]) provide(ctx context.Context, req Request, _ authDeps[struct{}]) (T, error) {
 	var zero T
 	if pr, ok := ctx.(*authProbe); ok {
 		pr.doc = &p.c.doc
@@ -295,12 +318,10 @@ func (p *basicAuth[T]) provide(ctx context.Context, req Request, _ struct{}) (T,
 // stored keys are not secrets and nothing compares a secret byte by byte. A key in the query is
 // not read: a query is written in access logs and browser histories. It panics as BearerAuth
 // does, and when Header is not a token or is Authorization or Cookie.
-//
-//go:noinline
-func APIKeyAuth[T any](verify func(ctx context.Context, key string) (T, error), opts ...AuthOptions) func(context.Context, Request, struct{}) (T, error) {
+func APIKeyAuth[T any](verify func(ctx context.Context, key string) (T, error), opts ...AuthOptions) AuthProvider[T, struct{}] {
 	p := &apiKeyAuth[T]{c: newAuthConfig("APIKeyAuth", "APIKey", verify == nil, opts), verify: verify}
 	p.c.done()
-	return p.asProvider()
+	return p.provide
 }
 
 // apiKeyAuth is the Provider APIKeyAuth returns, as a method value (see bearerAuth).
@@ -309,7 +330,7 @@ type apiKeyAuth[T any] struct {
 	verify func(ctx context.Context, key string) (T, error)
 }
 
-func (p *apiKeyAuth[T]) provide(ctx context.Context, req Request, _ struct{}) (T, error) {
+func (p *apiKeyAuth[T]) provide(ctx context.Context, req Request, _ authDeps[struct{}]) (T, error) {
 	var zero T
 	if pr, ok := ctx.(*authProbe); ok {
 		pr.doc = &p.c.doc
@@ -380,15 +401,13 @@ type SecurityScheme struct {
 // browser opens those without a header of its own; BearerAuth and APIKeyAuth read none, since a
 // query is kept by proxies and browser histories, so a query credential is best a short-lived
 // ticket the page fetched with its own credential.
-//
-//go:noinline
-func CustomAuth[T, D any](scheme SecurityScheme, provider func(ctx context.Context, req Request, deps D) (T, error)) func(context.Context, Request, D) (T, error) {
+func CustomAuth[T, D any](scheme SecurityScheme, provider func(ctx context.Context, req Request, deps D) (T, error)) AuthProvider[T, D] {
 	if provider == nil {
 		refuseMiddleware("CustomAuth", "the Provider is nil")
 	}
 	p := &customAuth[T, D]{c: schemeCredential(scheme), provider: provider}
 	p.doc = authDoc{alts: []authAlt{{cred: &p.c}}}
-	return p.asProvider()
+	return p.provide
 }
 
 // customAuth is the Provider CustomAuth returns, as a method value (see bearerAuth).
@@ -398,13 +417,13 @@ type customAuth[T, D any] struct {
 	provider func(context.Context, Request, D) (T, error)
 }
 
-func (p *customAuth[T, D]) provide(ctx context.Context, req Request, d D) (T, error) {
+func (p *customAuth[T, D]) provide(ctx context.Context, req Request, d authDeps[D]) (T, error) {
 	if pr, ok := ctx.(*authProbe); ok {
 		pr.doc = &p.doc
 		var zero T
 		return zero, nil
 	}
-	return p.provider(ctx, req, d)
+	return p.provider(ctx, req, d.v)
 }
 
 // schemeCredential checks a SecurityScheme and returns the credential it describes.
@@ -462,9 +481,9 @@ func schemeCredential(s SecurityScheme) credential {
 }
 
 // AnyAuth returns a Provider of T that accepts any one of several credentials (ADR 0069): Bearer
-// or an API key, a session cookie or a Bearer token. Each of providers must be one that
-// BearerAuth, BasicAuth, APIKeyAuth, CustomAuth or AnyAuth made, so that where its credential is
-// sent is known:
+// or an API key, a session cookie or a Bearer token. Each of providers is an AuthProvider with no
+// dependencies, which BearerAuth, BasicAuth, APIKeyAuth, CustomAuth or AnyAuth made, so where its
+// credential is sent is known; a plain function does not compile here:
 //
 //	app.Provide(bites.AnyAuth(bites.BearerAuth(jwt.Verify), bites.APIKeyAuth(keys.Lookup)))
 //
@@ -472,11 +491,9 @@ func schemeCredential(s SecurityScheme) credential {
 // that runs, and its answer is the answer: a credential that is not good is its 401, and the next
 // one is not tried. A request that carries none is answered by the first, whose 401 gets the
 // challenges of the others. The API document lists each credential as an alternative of the
-// route's security. It panics when fewer than two Providers are given, one is nil or was not
-// made by those five, or two read the same credential, since the second would never run.
-//
-//go:noinline
-func AnyAuth[T any](providers ...func(ctx context.Context, req Request, deps struct{}) (T, error)) func(context.Context, Request, struct{}) (T, error) {
+// route's security. It panics when fewer than two Providers are given, one is nil, or two read
+// the same credential, since the second would never run.
+func AnyAuth[T any](providers ...AuthProvider[T, struct{}]) AuthProvider[T, struct{}] {
 	if len(providers) < 2 {
 		refuseMiddleware("AnyAuth", "it chooses among two Providers or more, and %d is given: give a single one to Provide directly", len(providers))
 	}
@@ -486,21 +503,18 @@ func AnyAuth[T any](providers ...func(ctx context.Context, req Request, deps str
 			refuseMiddleware("AnyAuth", "Provider %d is nil", i+1)
 		}
 		d := authOf(fn)
-		if d == nil {
-			refuseMiddleware("AnyAuth", "Provider %d was not made by BearerAuth, BasicAuth, APIKeyAuth, CustomAuth or AnyAuth, so where its credential is sent is not known: give it to CustomAuth with its SecurityScheme", i+1)
-		}
 		for _, alt := range d.alts {
 			for j, prev := range p.alts {
 				if prev.cred.place() == alt.cred.place() {
 					refuseMiddleware("AnyAuth", "Provider %d reads %s, as Provider %d does, so it would never run: keep one of the two", i+1, alt.cred.place(), p.from[j])
 				}
 			}
-			p.alts = append(p.alts, anyAlt[T]{cred: alt.cred, fn: alt.fn.(func(context.Context, Request, struct{}) (T, error))})
+			p.alts = append(p.alts, anyAlt[T]{cred: alt.cred, fn: alt.fn.(AuthProvider[T, struct{}])})
 			p.from = append(p.from, i+1)
 			p.doc.alts = append(p.doc.alts, alt)
 		}
 	}
-	return p.asProvider()
+	return p.provide
 }
 
 // anyAuth is the Provider AnyAuth returns, as a method value (see bearerAuth). A nested AnyAuth's
@@ -513,10 +527,10 @@ type anyAuth[T any] struct {
 
 type anyAlt[T any] struct {
 	cred *credential
-	fn   func(context.Context, Request, struct{}) (T, error)
+	fn   AuthProvider[T, struct{}]
 }
 
-func (p *anyAuth[T]) provide(ctx context.Context, req Request, d struct{}) (T, error) {
+func (p *anyAuth[T]) provide(ctx context.Context, req Request, d authDeps[struct{}]) (T, error) {
 	if pr, ok := ctx.(*authProbe); ok {
 		pr.doc = &p.doc
 		var zero T
@@ -543,10 +557,10 @@ func (p *anyAuth[T]) provide(ctx context.Context, req Request, d struct{}) (T, e
 	return v, se
 }
 
-// authProbe is the context Registration passes to a Provider it has recognised, by its code, as
-// one that BearerAuth, BasicAuth, APIKeyAuth, CustomAuth or AnyAuth made, so that the Provider
-// reports the credentials it reads instead of reading a request (ADR 0069). A Provider the
-// framework did not make is never called at Registration.
+// authProbe is the context Registration passes to an AuthProvider, which only BearerAuth,
+// BasicAuth, APIKeyAuth, CustomAuth and AnyAuth make, so that the Provider reports the credentials
+// it reads instead of reading a request (ADR 0069). A Provider the framework did not make is never
+// called at Registration: its type is not an AuthProvider's.
 type authProbe struct {
 	context.Context
 	doc *authDoc
@@ -560,7 +574,7 @@ type authDoc struct {
 }
 
 // authAlt is one way through an auth Provider: the credential, nil for none, and the Provider
-// that reads it, a func(context.Context, Request, struct{}) (T, error), nil until authOf fills it.
+// that reads it, an AuthProvider[T, struct{}], nil until authOf fills it.
 type authAlt struct {
 	cred *credential
 	fn   any
@@ -576,72 +590,11 @@ func (d *authDoc) present(req Request) bool {
 	return false
 }
 
-// asProvider is the Provider each of the five returns: its provide method as a method value,
-// made at this one place, which is never inlined, so that every such Provider of one T has one
-// code address whatever its receiver (a method value made inside a generic function is a closure
-// of that place, not the method's own wrapper).
-//
-//go:noinline
-func (p *bearerAuth[T]) asProvider() func(context.Context, Request, struct{}) (T, error) {
-	return p.provide
-}
-
-//go:noinline
-func (p *basicAuth[T]) asProvider() func(context.Context, Request, struct{}) (T, error) {
-	return p.provide
-}
-
-//go:noinline
-func (p *apiKeyAuth[T]) asProvider() func(context.Context, Request, struct{}) (T, error) {
-	return p.provide
-}
-
-//go:noinline
-func (p *customAuth[T, D]) asProvider() func(context.Context, Request, D) (T, error) {
-	return p.provide
-}
-
-//go:noinline
-func (p *anyAuth[T]) asProvider() func(context.Context, Request, struct{}) (T, error) {
-	return p.provide
-}
-
-// authOf is the credentials fn reads when fn is a Provider that BearerAuth, BasicAuth,
-// APIKeyAuth, CustomAuth or AnyAuth returned, and nil otherwise. Comparing fn's code with that of
-// the Provider each of the five makes for T, through asProvider on a receiver that is never
-// used, tells them apart from every other function without calling one; only then is fn called,
-// with a probe, to read what it reads.
-func authOf[T any](fn func(context.Context, Request, struct{}) (T, error)) *authDoc {
-	switch reflect.ValueOf(fn).Pointer() {
-	case reflect.ValueOf((&bearerAuth[T]{}).asProvider()).Pointer(),
-		reflect.ValueOf((&basicAuth[T]{}).asProvider()).Pointer(),
-		reflect.ValueOf((&apiKeyAuth[T]{}).asProvider()).Pointer(),
-		reflect.ValueOf((&customAuth[T, struct{}]{}).asProvider()).Pointer(),
-		reflect.ValueOf((&anyAuth[T]{}).asProvider()).Pointer():
-	default:
-		return nil
-	}
-	pr := &authProbe{Context: context.Background()}
-	fn(pr, Request{}, struct{}{})
-	if pr.doc == nil {
-		return nil
-	}
-	alts := slices.Clone(pr.doc.alts)
-	for i := range alts {
-		if alts[i].fn == nil {
-			alts[i].fn = fn
-		}
-	}
-	return &authDoc{alts: alts}
-}
-
-// customAuthOf is the credential fn reads when fn is a Provider with dependencies that CustomAuth
-// returned, and nil otherwise; authOf is the same for a Provider with none. Such a Provider has
-// no optional form and cannot be an AnyAuth alternative, so the doc names no function to call.
-func customAuthOf[T, D any](fn func(context.Context, Request, D) (T, error)) *authDoc {
-	if reflect.ValueOf(fn).Pointer() != reflect.ValueOf((&customAuth[T, D]{}).asProvider()).Pointer() {
-		return nil
-	}
+// probeAuth is the credentials an AuthProvider reads, fn being one with its deps as the plain
+// parameter Provide receives: it calls fn with a probe, which every AuthProvider answers with
+// what it reads instead of reading a request (ADR 0069). Only an AuthProvider, which this package
+// alone makes, is ever called so: newProvider asks first whether D is an AuthProvider's deps.
+func probeAuth[T, D any](fn func(context.Context, Request, D) (T, error)) *authDoc {
 	pr := &authProbe{Context: context.Background()}
 	var zero D
 	fn(pr, Request{}, zero)
@@ -649,6 +602,18 @@ func customAuthOf[T, D any](fn func(context.Context, Request, D) (T, error)) *au
 		return nil
 	}
 	return &authDoc{alts: slices.Clone(pr.doc.alts)}
+}
+
+// authOf is the credentials fn reads, each alternative with the Provider AnyAuth calls for it:
+// fn's own, unless fn is an AnyAuth whose alternatives have theirs.
+func authOf[T any](fn AuthProvider[T, struct{}]) *authDoc {
+	d := probeAuth[T, authDeps[struct{}]](fn)
+	for i := range d.alts {
+		if d.alts[i].fn == nil {
+			d.alts[i].fn = fn
+		}
+	}
+	return d
 }
 
 // credential is where a request carries one kind of credential, as the API document states it
@@ -762,7 +727,7 @@ func hasCookie(req Request, name string) bool {
 // does not run; one that carries one runs it, and its error is the answer, so a credential that
 // is not good is still a 401.
 type optProvider[T any] struct {
-	fn  func(context.Context, Request, struct{}) (T, error)
+	fn  AuthProvider[T, struct{}]
 	doc *authDoc
 }
 
@@ -770,7 +735,7 @@ func (p *optProvider[T]) run(f *provFrame, k int) {
 	st := &f.steps[k]
 	var v Opt[T]
 	if p.doc.present(*f.req) {
-		u, err := p.fn(f.ctx, *f.req, struct{}{})
+		u, err := p.fn(f.ctx, *f.req, authDeps[struct{}]{})
 		if err != nil {
 			f.a.answerError(f.ex, err)
 			return

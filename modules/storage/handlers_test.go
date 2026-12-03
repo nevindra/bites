@@ -35,13 +35,13 @@ func TestLocalAndMemoryRefuseAKeyThatIsAlsoAFolder(t *testing.T) {
 	for name, mk := range map[string]func(*testing.T) storage.Store{"local": newLocal, "memory": newMemory} {
 		t.Run(name, func(t *testing.T) {
 			s := mk(t)
-			if _, err := s.Put(ctx, "a/b.txt", strings.NewReader("x"), 1); err != nil {
+			if _, err := s.Put(ctx, "a/b.txt", strings.NewReader("x"), storage.PutOptions{Size: 1}); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.Put(ctx, "a", strings.NewReader("x"), 1); !errors.Is(err, storage.ErrConflict) {
+			if _, err := s.Put(ctx, "a", strings.NewReader("x"), storage.PutOptions{Size: 1}); !errors.Is(err, storage.ErrConflict) {
 				t.Errorf("Put of a key that is a folder: %v, want ErrConflict", err)
 			}
-			if _, err := s.Put(ctx, "a/b.txt/c", strings.NewReader("x"), 1); !errors.Is(err, storage.ErrConflict) {
+			if _, err := s.Put(ctx, "a/b.txt/c", strings.NewReader("x"), storage.PutOptions{Size: 1}); !errors.Is(err, storage.ErrConflict) {
 				t.Errorf("Put inside an object: %v, want ErrConflict", err)
 			}
 			if got, err := s.Stat(ctx, "a/b.txt"); err != nil || got.Size != 1 {
@@ -62,8 +62,8 @@ func TestLocalLeavesNoTemporaryFileAndNeverWritesOutsideItsDirectory(t *testing.
 	}
 	defer l.Close()
 	ctx := context.Background()
-	l.Put(ctx, "a/ok.txt", strings.NewReader("1234"), 4)
-	l.Put(ctx, "a/bad.txt", strings.NewReader("12"), 4) // fails: too short
+	l.Put(ctx, "a/ok.txt", strings.NewReader("1234"), storage.PutOptions{Size: 4})
+	l.Put(ctx, "a/bad.txt", strings.NewReader("12"), storage.PutOptions{Size: 4}) // fails: too short
 	entries, _ := os.ReadDir(filepath.Join(dir, "root", "a"))
 	var names []string
 	for _, e := range entries {
@@ -81,7 +81,7 @@ func TestLocalLeavesNoTemporaryFileAndNeverWritesOutsideItsDirectory(t *testing.
 	if _, err := l.Open(ctx, "link.txt"); err == nil {
 		t.Fatal("Open followed a link out of the directory")
 	}
-	if _, err := l.Put(ctx, "link.txt", strings.NewReader("x"), 1); err == nil {
+	if _, err := l.Put(ctx, "link.txt", strings.NewReader("x"), storage.PutOptions{Size: 1}); err == nil {
 		if b, _ := os.ReadFile(secret); string(b) != "s3cret" {
 			t.Fatalf("Put wrote through the link: %q", b)
 		}
@@ -142,7 +142,7 @@ func fileApp(store storage.Store) func(a *bites.App) {
 			return storage.File(ctx, store, in.Path.Key)
 		})
 		a.Put("/files/{key...}", func(ctx context.Context, in putIn) (bites.NoContent, error) {
-			_, err := store.Put(ctx, in.Path.Key, in.Body, storage.Unknown)
+			_, err := store.Put(ctx, in.Path.Key, in.Body, storage.PutOptions{})
 			return bites.NoContent{}, err
 		}, bites.MaxBody(1<<20))
 	}
@@ -159,7 +159,7 @@ func TestAHandlerServesAStoredObjectWithRangesAndValidators(t *testing.T) {
 	for name, mk := range map[string]func(*testing.T) storage.Store{"local": newLocal, "memory": newMemory} {
 		t.Run(name, func(t *testing.T) {
 			s := mk(t)
-			s.Put(context.Background(), "docs/a.txt", strings.NewReader("0123456789"), 10)
+			s.Put(context.Background(), "docs/a.txt", strings.NewReader("0123456789"), storage.PutOptions{Size: 10})
 			srv := start(t, fileApp(s))
 			r := srv.Do(bitetest.Request{Method: "GET", Target: "/files/docs/a.txt"})
 			etag := r.Get("etag")
@@ -241,7 +241,7 @@ func TestALocalDiskServesAndTakesFilesThroughSignedURLsOfRoutesTheApplicationReg
 		return f, err
 	}, bites.SignedBy(signer), bites.Public())
 	app.Put("/files/{key...}", func(ctx context.Context, in putQ) (bites.NoContent, error) {
-		_, err := l.Put(ctx, in.Path.Key, in.Body, in.Query.Size)
+		_, err := l.Put(ctx, in.Path.Key, in.Body, storage.PutOptions{Size: in.Query.Size})
 		return bites.NoContent{}, err
 	}, bites.SignedBy(signer), bites.Public(), bites.MaxBody(smallMax))
 	srv := bitetest.Start(t, app)
@@ -307,7 +307,7 @@ func TestAPutAndAnOpenOfALargeObjectHoldOnlyABuffer(t *testing.T) {
 	runtime.GC()
 	var base runtime.MemStats
 	runtime.ReadMemStats(&base)
-	if _, err := l.Put(ctx, "big.bin", io.LimitReader(patternReader{}, size), storage.Unknown); err != nil {
+	if _, err := l.Put(ctx, "big.bin", io.LimitReader(patternReader{}, size), storage.PutOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	r, err := l.Open(ctx, "big.bin")

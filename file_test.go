@@ -211,11 +211,11 @@ func TestAFileThatChangesSizeAfterTheStatIsA500AndOneThatShrinksWhileSentClosesT
 	os.WriteFile(path, []byte("12345"), 0o644)
 	// The size is read at the stat; the handler changes the file after it by being the middleware.
 	srv, _ := startLogged(t, func(a *bites.App) {
-		a.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		a.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			resp := next.Call(ctx)
 			os.WriteFile(path, []byte("1234567890"), 0o644) // grows after the stat sized the answer
 			return resp, nil
-		})
+		}))
 		a.Get("/g", func(context.Context, Empty) (bites.File, error) {
 			return bites.File{Root: root, Name: "grow.txt"}, nil
 		})
@@ -230,11 +230,11 @@ func TestMiddlewareSeesAFileAsAStreamingResponse(t *testing.T) {
 	var streaming bool
 	var ctype string
 	srv := start(t, func(a *bites.App) {
-		a.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		a.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			resp := next.Call(ctx)
 			streaming, ctype = resp.Streaming(), resp.ContentType()
 			return resp, nil
-		})
+		}))
 		a.Get("/f", func(context.Context, Empty) (bites.File, error) {
 			return bites.File{Root: root, Name: "hello.txt"}, nil
 		})

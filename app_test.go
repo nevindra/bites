@@ -225,11 +225,11 @@ func TestOneAppServesTCPTLSAndAUnixSocketAtOnceAndShutdownEndsThemAll(t *testing
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil))))
 	app.Public()
 	app.Get("/addr", func(context.Context, Empty) (bites.Text, error) { return bites.Text{Body: "ok"}, nil })
-	app.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+	app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 		resp := next.Call(ctx)
 		resp.AddHeader("X-Remote", req.RemoteAddr().String())
 		return resp, nil
-	})
+	}))
 	plain, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Skip(err)
@@ -288,10 +288,10 @@ func TestAUnixConnectionHasNoPeerAddress(t *testing.T) {
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
 	app.Public()
 	var got atomic.Value
-	app.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+	app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 		got.Store(req.RemoteAddr())
 		return next.Call(ctx), nil
-	})
+	}))
 	app.Get("/x", ok[Empty])
 	sock := filepath.Join(shortTempDir(t), "a.sock")
 	go app.ListenUnix(sock, 0o600)

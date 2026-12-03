@@ -1,0 +1,54 @@
+const DefaultComputeTimeout
+const DefaultMaxKeyBytes
+const DefaultMaxValueBytes
+const DefaultMemoryBytes
+const DefaultMemoryEntries
+const DefaultPrefix
+field Entry.Expires time.Time
+field Entry.Value []byte
+field MemoryOptions.MaxBytes int64
+field MemoryOptions.MaxEntries int
+field MemoryStats.Bytes int64
+field MemoryStats.Entries int
+field MemoryStats.Evictions uint64
+field Options.ComputeTimeout time.Duration
+field Options.Log *slog.Logger
+field Options.MaxKeyBytes int
+field Options.MaxValueBytes int
+field Options.Prefix string
+field Options.Store Store
+func Get[T any](ctx context.Context, c *Cache, key string) (T, bool, error)
+func New(o Options) *Cache
+func NewMemory(o MemoryOptions) *Memory
+func Remember[T any](ctx context.Context, c *Cache, key string, ttl time.Duration, fn func(ctx context.Context) (T, error), opts ...RememberOption) (T, error)
+func Set[T any](ctx context.Context, c *Cache, key string, v T, ttl time.Duration) error
+func StaleFor(d time.Duration) RememberOption
+method Cache.Forget func(ctx context.Context, key string) (bool, error)
+method Cache.Increment func(ctx context.Context, key string, delta int64, ttl time.Duration) (int64, error)
+method Cache.Lock func(ctx context.Context, key string, ttl, wait time.Duration) (*Lock, error)
+method Lock.Release func(ctx context.Context) error
+method Lock.Token func() string
+method Memory.Add func(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error)
+method Memory.Delete func(ctx context.Context, key string) (bool, error)
+method Memory.DeleteIf func(ctx context.Context, key string, value []byte) (bool, error)
+method Memory.Get func(ctx context.Context, key string) (Entry, bool, error)
+method Memory.Increment func(ctx context.Context, key string, delta int64, ttl time.Duration) (int64, error)
+method Memory.Set func(ctx context.Context, key string, value []byte, ttl time.Duration) error
+method Memory.Stats func() MemoryStats
+method Store.Add func(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error)
+method Store.Delete func(ctx context.Context, key string) (bool, error)
+method Store.DeleteIf func(ctx context.Context, key string, value []byte) (bool, error)
+method Store.Get func(ctx context.Context, key string) (Entry, bool, error)
+method Store.Increment func(ctx context.Context, key string, delta int64, ttl time.Duration) (int64, error)
+method Store.Set func(ctx context.Context, key string, value []byte, ttl time.Duration) error
+type Cache struct
+type Entry struct
+type Lock struct
+type Memory struct
+type MemoryOptions struct
+type MemoryStats struct
+type Options struct
+type RememberOption func(*rememberOptions)
+type Store interface
+var ErrLockLost
+var ErrLocked

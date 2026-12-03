@@ -65,7 +65,7 @@ Run connects to NATS and keeps the connection until `ctx` is done or `Close` is 
 func (b *Broker) Close() error
 ```
 
-Close stops `Run`, waits for it to return and closes the connection. `Publish` returns `ErrClosed` afterwards and `Subscribe` delivers nothing. Safe to call more than once; it returns nil.
+Close stops `Run`, waits for it to return and closes the connection, and ends every subscription (each one's `Fail` is called with `ErrClosed`). `Publish` returns `ErrClosed` afterwards and `Subscribe` ends its subscription with `Fail`. Safe to call more than once; it returns nil.
 
 ### `natsbroker.Broker.Listening`
 
@@ -86,10 +86,10 @@ Publish sends `payload` to every instance subscribed to `name`, this one include
 ### `natsbroker.Broker.Subscribe`
 
 ```go
-func (b *Broker) Subscribe(name string, deliver func([]byte), gap func()) (stop func())
+func (b *Broker) Subscribe(name string, s bites.Subscriber) (stop func())
 ```
 
-Subscribe registers `deliver` for `name`. Nothing is sent to NATS: the one subscription to every name of the prefix is made with the connection, so a subscription made while the connection is up hears the next message published to the name. Deliveries run one at a time on a goroutine of the NATS client, in the order the server sent them; each payload is the subscriber's to keep. `gap` is called once when the connection came back after a drop, for a subscription made while it was down, and for every subscription when NATS dropped messages because the deliveries ran behind (65536 messages or 64 MiB pending); it must not block. A name `Accepts` refuses delivers nothing and is logged at Error. A Topic calls this; an application does not.
+Subscribe registers `s` for `name`. Nothing is sent to NATS: the one subscription to every name of the prefix is made with the connection, so a subscription made while the connection is up hears the next message published to the name. Deliveries run one at a time on a goroutine of the NATS client, in the order the server sent them; each payload is the subscriber's to keep. `s.Gap` is called once when the connection came back after a drop, for a subscription made while it was down, and for every subscription when NATS dropped messages because the deliveries ran behind (65536 messages or 64 MiB pending); it must not block. `s.Fail` is called with `ErrClosed` (which wraps `bites.ErrBrokerClosed`) when the Broker is closed under the subscription, when the NATS client closes the connection for good (the error then also wraps the client's last error), and when `Subscribe` is called on a closed Broker; a lost connection is never a failure, since the client reconnects until `Close`. A name `Accepts` refuses delivers nothing, is logged at Error and ends the subscription with `Fail`. A Topic calls this; an application does not.
 
 ### `natsbroker.Broker.Accepts`
 
@@ -102,15 +102,15 @@ Accepts reports whether `name` can be carried: not empty, at most 255 bytes, val
 ### `natsbroker.ErrClosed`
 
 ```go
-var ErrClosed = errors.New("natsbroker: the Broker is closed")
+var ErrClosed = fmt.Errorf("natsbroker: the Broker is closed: %w", bites.ErrBrokerClosed)
 ```
 
-ErrClosed is what `Publish` returns after `Close` or after `Run` ended, and what `Run` returns when called after `Close`.
+ErrClosed is what `Publish` returns after `Close` or after `Run` ended, what `Run` returns when called after `Close`, and what the `Fail` of a subscription receives when the Broker ends under it. It wraps [`bites.ErrBrokerClosed`](./websocket.md#errbrokerclosed), so `errors.Is` finds either.
 
 ### `natsbroker.ErrNotConnected`
 
 ```go
-var ErrNotConnected = errors.New("natsbroker: not connected to a NATS server")
+var ErrNotConnected = fmt.Errorf("natsbroker: not connected to a NATS server: %w", bites.ErrBrokerDown)
 ```
 
-ErrNotConnected is what `Publish` wraps while there is no live connection to a server: nothing was sent and nothing is kept to send later. Find it with `errors.Is`.
+ErrNotConnected is what `Publish` wraps while there is no live connection to a server: nothing was sent and nothing is kept to send later. Find it with `errors.Is`. It wraps [`bites.ErrBrokerDown`](./websocket.md#errbrokerdown), so a handler that returns it answers 503, and so does any other `Publish` failure that is not the caller's own context ending (the client refused the message, the server did not confirm it).

@@ -168,16 +168,18 @@ func AcceptUnknownQueryKeys() RouteOption {
 // Use adds middleware to a route, or to every route of a group when it is given to Group
 // (ADR 0048). It is the second spelling of Group.Use, for a module that receives a group already
 // holding routes: g.Group("/orders", Use(audit)). Options apply from the outermost group inward,
-// so the group's middleware wraps the route's. A nil middleware is refused.
+// so the group's middleware wraps the route's. A nil middleware is refused, and so are one whose
+// MiddlewareInfo says AppOnly (CORS) and one whose MiddlewareInfo cannot be kept.
 func Use(mw ...Middleware) RouteOption {
 	return func(c *routeConfig) {
 		for i, m := range mw {
-			if m == nil {
-				c.refuse("Use: middleware %d is nil", i+1)
+			d, err := checkMiddleware(m, i+1)
+			if err != nil {
+				c.refuse("Use: %s", err.Error())
 				return
 			}
-			if sameCode(m, (*cors)(nil).serve) {
-				c.refuse("Use: middleware %d is CORS, which answers a preflight, an OPTIONS request no route has, so on a group or a route it is never reached and every preflight is a 405: give it to App.Use, with CORSOptions.Paths to limit it to a path such as /api", i+1)
+			if why := d.misplaced(false); why != "" {
+				c.refuse("Use: middleware %d is %s", i+1, why)
 				return
 			}
 		}
@@ -258,12 +260,17 @@ func (c *routeConfig) addEach(info RouteInfo, label, where string) {
 		if err != nil {
 			panic(&RegistrationError{msg: label + ": the function given to UseEach (at " + h.where + ") refused the route: " + err.Error() + "\n\tregistered at " + where})
 		}
-		if sameCode(m, (*cors)(nil).serve) {
-			panic(&RegistrationError{msg: label + ": the function given to UseEach (at " + h.where + ") returned CORS, which answers a preflight, an OPTIONS request no route has, so on a route it is never reached and every preflight is a 405: give it to App.Use, with CORSOptions.Paths to limit it to a path such as /api\n\tregistered at " + where})
+		if isNilMiddleware(m) {
+			continue // none for this route
 		}
-		if m != nil {
-			c.mw = append(c.mw, m)
+		d, err := checkMiddleware(m, 1)
+		if err != nil {
+			panic(&RegistrationError{msg: label + ": the function given to UseEach (at " + h.where + ") returned a middleware that is refused: " + err.Error() + "\n\tregistered at " + where})
 		}
+		if why := d.misplaced(false); why != "" {
+			panic(&RegistrationError{msg: label + ": the function given to UseEach (at " + h.where + ") returned " + why + "\n\tregistered at " + where})
+		}
+		c.mw = append(c.mw, m)
 	}
 	c.each = nil
 }
@@ -750,7 +757,7 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 	}
 	rt.serve = tr.serve
 	rt.maxBody, rt.bodyTimeout = cfg.maxBody, cfg.bodyTimeout
-	if err := checkIdempotency(cfg.mw, in, out); err != nil {
+	if err := checkOnRoute(cfg.mw, in, out); err != nil {
 		fail(err)
 	}
 	if err := a.bindMiddleware(cfg.mw); err != nil {

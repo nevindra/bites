@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/pgjobs"
 )
@@ -136,5 +137,18 @@ func TestCountsListAndGetDescribeTheJobsOfEachQueueAndState(t *testing.T) {
 	}
 	if _, err := c.List(ctx, pgjobs.ListOptions{Limit: 1001}); err == nil {
 		t.Fatal("a limit over 1000 was taken")
+	}
+}
+
+func TestTheErrorsOfAnAdminCallThatBlameTheCallerStateTheirStatus(t *testing.T) {
+	for want, err := range map[int]error{404: pgjobs.ErrNotFound, 409: pgjobs.ErrRunning} {
+		var hs bites.HasStatus
+		if !errors.As(err, &hs) || hs.HTTPError().Status != want {
+			t.Errorf("%v: want status %d", err, want)
+		}
+	}
+	var hs bites.HasStatus
+	if !errors.As(pgjobs.ErrFinished, &hs) || hs.HTTPError().Status != 409 {
+		t.Errorf("ErrFinished is not a 409")
 	}
 }

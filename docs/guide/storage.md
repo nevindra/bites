@@ -40,7 +40,7 @@ Every disk has a `MaxSize`, 1 GiB unless you give another (64 MiB for memory), a
 
 **A key is the name of an object: `avatars/42.png`.** Every disk checks it the same way and refuses, with a 400 that names the rule, a key that is empty, over 1024 bytes, not UTF-8, with a control character or a backslash, that starts or ends with `/`, has `//`, or has a part that starts with a dot (so `..` and hidden files). A key is never changed to make it valid.
 
-**Make the key yourself, from an id and an extension you chose, and never from the client's file name.** The content type of an object is the type of its key's extension, so a client who names the file `x.html` and has it served inline has put a page on your origin. A list of the extensions you accept is the check.
+**Make the key yourself, from an id and an extension you chose, and never from the client's file name.** When you give no `ContentType`, an object is stored with the type of its key's extension, so a client who names the file `x.html` and has it served inline has put a page on your origin. A list of the extensions you accept is the check.
 
 ```go
 var types = map[string]string{"image/png": ".png", "image/jpeg": ".jpg"}
@@ -56,7 +56,7 @@ func avatarKey(userID, contentType string) (string, error) {
 
 ## Receiving a file
 
-**Give the Input a `bites.BodyReader` and hand it to `Put`.** The body is not held in memory: `Put` reads it as it arrives and the disk writes it as it reads. The route's `MaxBody` ends a body that is too large with a 413 as it arrives, and the disk's `MaxSize` does the same, so bound the route and set `MaxSize` to what an object may be. Say `storage.Unknown` for the size, or the `Content-Length` when you have read it and want a body of another length refused.
+**Give the Input a `bites.BodyReader` and hand it to `Put`.** The body is not held in memory: `Put` reads it as it arrives and the disk writes it as it reads. The route's `MaxBody` ends a body that is too large with a 413 as it arrives, and the disk's `MaxSize` does the same, so bound the route and set `MaxSize` to what an object may be. Leave `PutOptions.Size` at 0 when the length is not known, or give the `Content-Length` when you have read it and want a body of another length refused (0 means unknown, not empty). Say the type you checked in `PutOptions.ContentType`; it is stored with the object and `storage.File` serves it, so a key without an extension (`avatars/7`) still serves as `image/png`. `CacheControl`, `Metadata` (lowercase keys, printable ASCII) and `IfNoneMatch` (create only: a taken key is `ErrExists`, a 409) are the other fields; a value a disk cannot keep is an error that names it.
 
 ```go
 type UploadAvatar struct {
@@ -66,7 +66,7 @@ type UploadAvatar struct {
 
 func (h *Handlers) UploadAvatar(ctx context.Context, in UploadAvatar) (bites.NoContent, error) {
 	key := "avatars/" + in.Path.ID + ".png"
-	if _, err := h.files.Put(ctx, key, in.Body, storage.Unknown); err != nil {
+	if _, err := h.files.Put(ctx, key, in.Body, storage.PutOptions{ContentType: "image/png", CacheControl: "private, max-age=3600"}); err != nil {
 		return bites.NoContent{}, err // a 413 for too large, a 400 for a key, a 500 and a log line otherwise
 	}
 	return bites.NoContent{}, nil
@@ -147,7 +147,7 @@ app.Get("/files/{key...}", func(ctx context.Context, in GetFile) (bites.File, er
 }, bites.SignedBy(signer), bites.Public())
 
 app.Put("/files/{key...}", func(ctx context.Context, in PutFile) (bites.NoContent, error) {
-	_, err := files.Put(ctx, in.Path.Key, in.Body, in.Query.Size)
+	_, err := files.Put(ctx, in.Path.Key, in.Body, storage.PutOptions{Size: in.Query.Size})
 	return bites.NoContent{}, err
 }, bites.SignedBy(signer), bites.Public(), bites.MaxBody(100<<20))
 ```
@@ -175,7 +175,7 @@ for {
 }
 ```
 
-`Delete` of a key that holds nothing is not an error. `Copy(ctx, from, to)` is one request on S3. There is no `Move`: copy, then delete, and decide what a failure between them means.
+`Delete` of a key that holds nothing is not an error. `storage.Copy(ctx, store, from, to)` is one request on S3 and keeps the type, Cache-Control and metadata; on a disk that cannot copy itself it reads and writes. There is no `Move`: copy, then delete, and decide what a failure between them means.
 
 ## Testing
 
@@ -184,7 +184,7 @@ for {
 ```go
 func TestAvatarIsServed(t *testing.T) {
 	files := storage.NewMemory(storage.MemoryOptions{})
-	files.Put(ctx, "avatars/7.png", bytes.NewReader(png), int64(len(png)))
+	files.Put(ctx, "avatars/7.png", bytes.NewReader(png), storage.PutOptions{Size: int64(len(png)), ContentType: "image/png"})
 	srv := bitetest.Start(t, newApp(files))
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/users/7/avatar"})
 	// r.Status == 200
@@ -195,4 +195,4 @@ func TestAvatarIsServed(t *testing.T) {
 
 ## What is not here
 
-**No public files, no content type that you choose, no image variants and no resumable uploads.** A public asset is a [`Static`](./files.md) route; the type of an object is its key's extension; a variant is something you make and store under a key of its own; an upload that must resume is chunks you `Put` under keys of their own. [ADR 0106](../adr/0106-file-storage-is-a-module-with-one-interface-three-disks-and-keys-that-cannot-leave-it.md) says why each is left out.
+**No public files, no sniffing by the module, no image variants and no resumable uploads.** A public asset is a [`Static`](./files.md) route; the module stores the type you state and never guesses one from the bytes; a variant is something you make and store under a key of its own; an upload that must resume is chunks you `Put` under keys of their own. [ADR 0106](../adr/0106-file-storage-is-a-module-with-one-interface-three-disks-and-keys-that-cannot-leave-it.md) says why each is left out.

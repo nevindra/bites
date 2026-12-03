@@ -235,10 +235,10 @@ func TestTheFallbackAnswersANavigationWithTheIndexAndNeverHidesAnAPI404(t *testi
 func TestAStaticRouteOfAGroupRunsTheGroupsMiddleware(t *testing.T) {
 	var seen string
 	srv := start(t, func(a *bites.App) {
-		g := a.Group("/app", bites.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		g := a.Group("/app", bites.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			seen = req.Path()
 			return next.Call(ctx), nil
-		}))
+		})))
 		g.Static("/files", bites.Static{FS: staticFS(t)})
 	})
 	if r := doStatic(t, srv, "/app/files/style.css", nil); r.Status != 200 || r.Text() != "body{}" || seen != "/app/files/style.css" {

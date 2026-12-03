@@ -4,10 +4,10 @@
 
 **Guide:** [Background jobs](../guide/background-jobs.md) · **Design:** [The engine](../design/engine.md)
 
-`github.com/nevindra/bites/modules/pgjobs` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/jackc/pgx/v5` at v5.10.0 and on `modules/pgnotify`, and adds no other dependency. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/pgjobs && go test ./...`, and the tests that need a database run when `BITES_PG_URL` names one and are skipped, with a message naming it, otherwise. The decision is [ADR 0095](../adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md).
+`github.com/nevindra/bites/modules/pgjobs` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/jackc/pgx/v5` at v5.10.0 and on no other module: its `Notify` is an interface ([`pgjobs.Notifier`](#pgjobsnotifier)) that `modules/pgnotify`'s Broker satisfies, and its `DB` is one ([`pgjobs.DB`](#pgjobsdb)) that a pool and a `pg.DB` satisfy. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/pgjobs && go test ./...`, and the tests that need a database run when `BITES_PG_URL` names one and are skipped, with a message naming it, otherwise. The decision is [ADR 0095](../adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md).
 
 ```go
-jobs := pgjobs.New(pgjobs.Options{Pool: pool, Notify: broker})
+jobs := pgjobs.New(pgjobs.Options{DB: pool, Notify: broker})
 if err := pgmigrate.Run(ctx, pool, jobs.Migrations()); err != nil { /* before the app starts */ }
 welcome := pgjobs.Register(jobs, "welcome-mail", sendWelcome)
 app.Service(jobs.Service())
@@ -78,7 +78,7 @@ New returns a Client and connects nothing. It panics, `pgjobs.New: <reason>` and
 
 | Mistake | Message begins |
 |---|---|
-| `Pool` is nil | `Pool is nil: give the application's *pgxpool.Pool` |
+| `DB` is nil, or a nil pointer such as `(*pgxpool.Pool)(nil)` | `DB is nil: give the application's pool` |
 | `Table` is not letters, digits and underscore, starts with a digit, or is over 40 bytes | `Table "<name>" is not a plain identifier` |
 | a queue name is not a plain name | `queue "<name>" is not a plain name` |
 | a queue runs fewer than one job at once | `queue "<name>" runs 0 jobs at once: give at least 1` |
@@ -91,10 +91,10 @@ New returns a Client and connects nothing. It panics, `pgjobs.New: <reason>` and
 
 ```go
 type Options struct {
-	Pool          *pgxpool.Pool
+	DB            DB
 	Table         string
 	Queues        map[string]int
-	Notify        *pgnotify.Broker
+	Notify        Notifier
 	Clock         bites.Clock
 	PollEvery     time.Duration
 	Lease         time.Duration
@@ -105,7 +105,33 @@ type Options struct {
 }
 ```
 
-`Pool` is the application's pool; required, and never closed by the Client. `Table` is the jobs table, `bites_jobs` when empty, and the periodic jobs use the same name with `_periodic`. `Queues` names each queue and how many of its jobs one instance runs at once; empty is `{"default": 10}`; a kind's queue and an enqueue's must be one of them. `Notify` is a `pgnotify.Broker` the application runs: Enqueue sends a wake-up in the caller's transaction and the Service hears it, so a job starts as soon as it commits; nil leaves the workers to poll. `Clock` is the one clock every time of the Client is read on (run times, leases, back-offs, periods, retentions) and its timers run on; give the test's `bitetest.Clock`, nil is the real clock. With the Service running on a test clock, an `Advance` past `Lease` while a job runs takes the job back, as a dead instance's would be, so such a test gives a longer `Lease` or runs its jobs with `Work`. `PollEvery` (one second) is how often the Service claims without a notification, takes back expired leases and enqueues due periods. `Lease` (30 s) is how long a claim holds a job without a heartbeat; the Service extends it every third. `KeepCompleted` (24 hours) and `KeepFailed` (7 days, for failed and cancelled jobs) are the retentions `Prune` applies. `Observers` see each attempt. `Log` receives the Client's lines; nil is the app's logger once the Service started, else `slog.Default()`.
+`DB` is the application's pool, or anything with its four methods ([`pgjobs.DB`](#pgjobsdb)); required, and never closed by the Client. `Table` is the jobs table, `bites_jobs` when empty, and the periodic jobs use the same name with `_periodic`. `Queues` names each queue and how many of its jobs one instance runs at once; empty is `{"default": 10}`; a kind's queue and an enqueue's must be one of them. `Notify` is a [`pgjobs.Notifier`](#pgjobsnotifier), which a `*pgnotify.Broker` the application runs satisfies: Enqueue sends a wake-up in the caller's transaction and the Service hears it, so a job starts as soon as it commits; nil leaves the workers to poll. If the Notifier ends the subscription for good (`Fail`), the Service logs it at Error and goes on polling. `Clock` is the one clock every time of the Client is read on (run times, leases, back-offs, periods, retentions) and its timers run on; give the test's `bitetest.Clock`, nil is the real clock. With the Service running on a test clock, an `Advance` past `Lease` while a job runs takes the job back, as a dead instance's would be, so such a test gives a longer `Lease` or runs its jobs with `Work`. `PollEvery` (one second) is how often the Service claims without a notification, takes back expired leases and enqueues due periods. `Lease` (30 s) is how long a claim holds a job without a heartbeat; the Service extends it every third. `KeepCompleted` (24 hours) and `KeepFailed` (7 days, for failed and cancelled jobs) are the retentions `Prune` applies. `Observers` see each attempt. `Log` receives the Client's lines; nil is the app's logger once the Service started, else `slog.Default()`.
+
+### `pgjobs.DB`
+
+```go
+type DB interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+```
+
+DB is where the Client runs its statements: the four methods of a pgx pool, declared here so that pgjobs imports neither `pgxpool` for the field nor `modules/pg`. A `*pgxpool.Pool` and a `pg.DB` satisfy it, and so does a wrapper such as an observed pool. The Client runs statements from several goroutines and begins its own transactions, so give a pool and not a single `pgx.Tx` or `*pgx.Conn`, which cannot run the Service's workers at once.
+
+### `pgjobs.Notifier`
+
+```go
+type Notifier interface {
+	PublishTx(ctx context.Context, tx interface {
+		Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	}, name string, payload []byte) error
+	Subscribe(name string, s bites.Subscriber) (stop func())
+}
+```
+
+Notifier is what `Options.Notify` needs of a broker: send a notification in the caller's transaction, which Postgres delivers when it commits, and hear the notifications of a name. A `*pgnotify.Broker` satisfies it (pgnotify's tests hold the method set), and pgjobs does not import it, so a breaking change to pgnotify does not need a pgjobs tag. `modules/natsbroker` is not a Notifier: NATS cannot send in a Postgres transaction, so the compiler refuses it and the workers poll. The `tx` parameter is the interface written out, because a named interface in a method signature is a different type from the one another package declares; `pgnotify.Execer` is an alias for the same reason. The Service answers `Gap` by looking for due jobs and `Fail` by logging at Error.
 
 ### `pgjobs.Client`
 

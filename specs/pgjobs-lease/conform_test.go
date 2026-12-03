@@ -104,8 +104,8 @@ func newRig(t *testing.T) *rig {
 		r.ops[i] = make(chan op)
 		r.worked[i] = make(chan struct{})
 	}
-	r.c = pgjobs.New(pgjobs.Options{Pool: pool, Table: r.table, Clock: r.clk, Lease: lease, Log: discard()})
-	r.rescue = pgjobs.New(pgjobs.Options{Pool: pool, Table: r.table, Clock: r.clk, Lease: lease, Log: discard()})
+	r.c = pgjobs.New(pgjobs.Options{DB: pool, Table: r.table, Clock: r.clk, Lease: lease, Log: discard()})
+	r.rescue = pgjobs.New(pgjobs.Options{DB: pool, Table: r.table, Clock: r.clk, Lease: lease, Log: discard()})
 	if err := pgmigrate.Run(ctx, pool, r.c.Migrations()); err != nil {
 		t.Fatal(err)
 	}

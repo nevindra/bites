@@ -16,7 +16,7 @@ func TestAnS3PutAndOpenOfALargeObjectHoldOnlyTheBufferOfAPart(t *testing.T) {
 	}
 	const size = 128 << 20
 	ctx := context.Background()
-	for name, put := range map[string]int64{"a known size streams in one request": size, "an unknown size streams in parts of 8 MiB": storage.Unknown} {
+	for name, put := range map[string]int64{"a known size streams in one request": size, "an unknown size streams in parts of 8 MiB": 0} {
 		t.Run(name, func(t *testing.T) {
 			s := newS3(0)(t)
 			var peak uint64
@@ -37,7 +37,7 @@ func TestAnS3PutAndOpenOfALargeObjectHoldOnlyTheBufferOfAPart(t *testing.T) {
 					}
 				}
 			}()
-			_, err := s.Put(ctx, "big.bin", io.LimitReader(patternReader{}, size), put)
+			_, err := s.Put(ctx, "big.bin", io.LimitReader(patternReader{}, size), storage.PutOptions{Size: put})
 			if err != nil {
 				t.Fatal(err)
 			}

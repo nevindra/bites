@@ -95,12 +95,12 @@ func TestObserversStartInTheOrderGivenAndEndInReverseEachWithTheContextItsStartR
 	a, b := newRecorder("a", &mu, &log), newRecorder("b", &mu, &log)
 	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithObserver(a, b))
 	app.Public()
-	app.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+	app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 		mu.Lock()
 		log = append(log, fmt.Sprintf("middleware sees a=%v b=%v", ctx.Value(obsKey("a")), ctx.Value(obsKey("b"))))
 		mu.Unlock()
 		return next.Call(ctx), nil
-	})
+	}))
 	app.Get("/users/{id}", func(ctx context.Context, in GetUser) (User, error) {
 		mu.Lock()
 		log = append(log, fmt.Sprintf("handler sees b=%v", ctx.Value(obsKey("b"))))
@@ -366,8 +366,8 @@ func (e *ledgerError) Error() string { return "ledger " + e.Account + " is close
 
 type notFoundError struct{}
 
-func (notFoundError) Error() string             { return "no such invoice" }
-func (notFoundError) HTTPStatus() (int, string) { return 404, "no such invoice" }
+func (notFoundError) Error() string                 { return "no such invoice" }
+func (notFoundError) HTTPError() *bites.StatusError { return bites.NotFound("no such invoice") }
 
 func TestAReturnedErrorReachesEndAsErrWithErrorsAsIntact(t *testing.T) {
 	var mu sync.Mutex
@@ -405,9 +405,9 @@ func TestAMiddlewaresErrorReachesEndAsErr(t *testing.T) {
 	var log []string
 	rec := newRecorder("r", &mu, &log)
 	srv, _, _ := observed(t, rec, func(app *bites.App) {
-		app.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			return bites.Response{}, &ledgerError{Account: "m"}
-		})
+		}))
 		app.Get("/x", func(context.Context, Empty) (Empty, error) { return Empty{}, nil })
 	})
 	srv.Do(req("GET", "/x"))
@@ -436,14 +436,14 @@ func TestAMiddlewareThatReplacesAnErrorsAnswerWithASuccessLeavesErrNil(t *testin
 	var log []string
 	rec := newRecorder("r", &mu, &log)
 	srv, _, _ := observed(t, rec, func(app *bites.App) {
-		app.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			res := next.Call(ctx)
 			if res.Status() >= 400 {
 				res.SetBody("text/plain", "fallback")
 				res.SetStatus(200)
 			}
 			return res, nil
-		})
+		}))
 		app.Get("/x", func(context.Context, Empty) (Empty, error) { return Empty{}, &ledgerError{Account: "s"} })
 	})
 	r := srv.Do(req("GET", "/x"))
@@ -490,7 +490,7 @@ func TestAPanicInAMiddlewareGivesPanicAndAStackNamingTheFunction(t *testing.T) {
 	var log []string
 	rec := newRecorder("r", &mu, &log)
 	srv, _, _ := observed(t, rec, func(app *bites.App) {
-		app.Use(panickingMiddleware)
+		app.Use(bites.MiddlewareFunc(panickingMiddleware))
 		app.Get("/x", func(context.Context, Empty) (Empty, error) { return Empty{}, nil })
 	})
 	srv.Do(req("GET", "/x"))

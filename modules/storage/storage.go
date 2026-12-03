@@ -10,10 +10,19 @@
 //	store, err := storage.NewLocal("var/uploads", storage.LocalOptions{})
 //
 //	// in a handler whose Input has Body bites.BodyReader, with MaxBody on the route:
-//	obj, err := store.Put(ctx, "avatars/"+id+".png", in.Body, storage.Unknown)
+//	obj, err := store.Put(ctx, "avatars/"+id+".png", in.Body, storage.PutOptions{ContentType: "image/png"})
 //
 //	// in a handler that serves it, with ranges and conditional requests answered:
 //	f, err := storage.File(ctx, store, "avatars/"+id+".png")
+//
+// Store is the least a disk must do: Put, Open, Stat, Delete and List. Anything beyond that is an
+// optional interface the application asserts where it needs it, as it does Presigner: Copier (a
+// copy the store makes without moving the bytes) and Presigner (temporary URLs). A new capability
+// is added as another optional interface and never as a method of Store, so a disk written
+// against an earlier Store keeps compiling (a GCS or an Azure disk of an application's own). Copy
+// is the function Copy, which uses a Copier when the disk is one and reads and writes otherwise.
+// List stays in Store because every store lists, and a disk that cannot has nothing to give a
+// cleanup job; a write-only disk is not a Store.
 //
 // An error that means the client's request was wrong carries its status (ErrNotFound is a 404,
 // ErrInvalidKey a 400, ErrTooLarge a 413), so a handler returns it as it is. Every other error is a
@@ -29,6 +38,9 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
+	"mime"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -36,9 +48,12 @@ import (
 )
 
 const (
-	// Unknown is the size to give Put when the reader's length is not known (a chunked upload).
-	// The disk then reads up to its MaxSize and fails with ErrTooLarge past it.
-	Unknown int64 = -1
+	// MaxMetadataSize is the most bytes the keys and values of PutOptions.Metadata hold together, the
+	// limit of S3 (2 KiB).
+	MaxMetadataSize = 2048
+
+	// MaxCacheControlLength is the most bytes PutOptions.CacheControl has.
+	MaxCacheControlLength = 1024
 
 	// MaxKeyLength is the most bytes a key has, the limit of S3.
 	MaxKeyLength = 1024
@@ -64,19 +79,16 @@ const (
 // breaks the rules (see ErrInvalidKey) is refused before the disk is touched. A call stops when its
 // context is done. A Store is safe for concurrent use.
 type Store interface {
-	// Put writes the bytes of r under key, replacing what the key held, and returns the object as
-	// stored. Nothing is visible under the key until the whole body has been written: a failed Put
-	// leaves the old object, or none, and a reader that was reading the old one is not changed.
+	// Put writes the bytes of r under key with the type and headers o says, replacing what the key
+	// held (the bytes and everything stored with them), and returns the object as stored. Nothing
+	// is visible under the key until the whole body has been written: a failed Put leaves the old
+	// object, or none, and a reader that was reading the old one is not changed. See PutOptions
+	// for each field; the zero PutOptions is a body of unknown size with the type of the key's
+	// extension. A field a disk cannot keep is an error that names it, never dropped in silence.
 	//
-	// size is the exact number of bytes r holds, or Unknown. A known size over the disk's MaxSize
-	// is ErrTooLarge before a byte is read. A reader that holds more or fewer bytes than size is
-	// ErrSizeMismatch and nothing is stored. With Unknown the disk reads up to MaxSize, and a longer
-	// body is ErrTooLarge. Any other negative size is an error that says to give the byte count.
-	//
-	// The body is streamed. Local, and S3 with a known size, hold a buffer of 32 KiB; S3 with
-	// Unknown holds 8 MiB; Memory holds the object, being the disk of tests. A content type is not
-	// stored: it is the type of the key's extension (see File).
-	Put(ctx context.Context, key string, r io.Reader, size int64) (Object, error)
+	// The body is streamed. Local, and S3 with a known Size, hold a buffer of 32 KiB; S3 with an
+	// unknown Size holds 8 MiB; Memory holds the object, being the disk of tests.
+	Put(ctx context.Context, key string, r io.Reader, o PutOptions) (Object, error)
 
 	// Open returns the object's bytes. The reader is at the start, seeks (a ranged request seeks)
 	// and must be closed. A key that holds no object is ErrNotFound at Open, not at the first Read.
@@ -84,21 +96,97 @@ type Store interface {
 	// read with ErrChanged, and the bytes are never a mix of two objects.
 	Open(ctx context.Context, key string) (io.ReadSeekCloser, error)
 
-	// Stat returns the object's size, modification time and ETag without reading its bytes, or
-	// ErrNotFound.
+	// Stat returns the object's size, modification time, ETag, content type, Cache-Control and
+	// metadata without reading its bytes, or ErrNotFound.
 	Stat(ctx context.Context, key string) (Object, error)
 
 	// Delete removes the object. A key that holds none is not an error: Delete says "make it not
 	// exist", and it does not.
 	Delete(ctx context.Context, key string) error
 
-	// Copy writes the object at from under to, replacing what to held. from must exist
-	// (ErrNotFound otherwise). S3 copies inside the store without moving the bytes, up to 5 GiB.
-	Copy(ctx context.Context, from, to string) error
-
 	// List returns one page of the objects whose key starts with ListOptions.Prefix, in the order
 	// of their keys as bytes. See ListOptions and Page.
 	List(ctx context.Context, o ListOptions) (Page, error)
+}
+
+// Copier is implemented by a disk that copies an object itself, without the bytes passing through
+// the application (S3 and Memory). Call the function Copy, which uses it when the disk has it, and
+// do not assert it.
+type Copier interface {
+	// Copy writes the object at from under to, with its bytes, content type, Cache-Control and
+	// metadata, replacing what to held. from must exist (ErrNotFound otherwise).
+	Copy(ctx context.Context, from, to string) error
+}
+
+// Copy writes the object at from under to with its bytes, content type, Cache-Control and
+// metadata, replacing what to held. from must exist (ErrNotFound otherwise). S3 copies inside the
+// store without moving the bytes, up to 5 GiB; a disk that is not a Copier is read and written
+// again, so the application pays the transfer. Both keys are checked before the disk is touched.
+func Copy(ctx context.Context, s Store, from, to string) error {
+	if err := checkKey("copy", from); err != nil {
+		return err
+	}
+	if err := checkKey("copy", to); err != nil {
+		return err
+	}
+	if c, ok := s.(Copier); ok {
+		return c.Copy(ctx, from, to)
+	}
+	o, err := s.Stat(ctx, from)
+	if err != nil {
+		return retag("copy", from, err)
+	}
+	src, err := s.Open(ctx, from)
+	if err != nil {
+		return retag("copy", from, err)
+	}
+	defer src.Close()
+	if _, err := s.Put(ctx, to, src, PutOptions{Size: o.Size, ContentType: o.ContentType, CacheControl: o.CacheControl, Metadata: o.Metadata}); err != nil {
+		return retag("copy", to, err)
+	}
+	return nil
+}
+
+// retag gives the error of a call made for another the name of the call the application made.
+func retag(op, key string, err error) error {
+	var e *Error
+	if errors.As(err, &e) {
+		c := *e
+		c.Op, c.Key = op, key
+		return &c
+	}
+	return newErr(op, key, err)
+}
+
+// PutOptions say what Put stores with the bytes. The zero value is a body of unknown size, stored
+// with the type of the key's extension and no other header.
+type PutOptions struct {
+	// Size is the exact number of bytes the reader holds, or 0 when that is not known (a chunked
+	// upload, a stream). 0 means unknown and not "empty": an empty body is stored the same with
+	// either, and the only thing lost is the check that the reader really was empty. A size over
+	// the disk's MaxSize is ErrTooLarge before a byte is read. A reader that holds more or fewer
+	// bytes than a Size above 0 is ErrSizeMismatch and nothing is stored. With 0 the disk reads up
+	// to MaxSize, and a longer body is ErrTooLarge. A negative Size is refused.
+	Size int64
+	// ContentType is the media type served with the object, "image/png" or "text/html;
+	// charset=utf-8"; it must parse as one. It is stored with the object and is what File sends.
+	// Empty stores the type of the key's extension, or application/octet-stream when the
+	// extension has none: the object always has a type after a Put.
+	ContentType string
+	// CacheControl is stored with the object and sent by File as Cache-Control, for example
+	// "public, max-age=31536000, immutable". Empty stores none. It is at most MaxCacheControlLength
+	// bytes with no control character.
+	CacheControl string
+	// Metadata is application data stored with the object and returned by Stat. A key is 1 to 64
+	// bytes of lowercase letters, digits and "-" (S3 lowercases keys, so an uppercase one is
+	// refused instead of changed); a value is printable ASCII. Keys and values together are at most
+	// MaxMetadataSize bytes. Nil stores none.
+	Metadata map[string]string
+	// IfNoneMatch makes Put create the object only: when the key already holds one the Put is
+	// ErrExists and nothing is written. The check and the write are one step on Local, Memory and
+	// S3 (which sends If-None-Match: *; a store that ignores that header on a write is not held to
+	// this, so test yours). False replaces.
+	IfNoneMatch bool
 }
 
 // Presigner is implemented by a disk whose objects a client can reach itself with a temporary URL
@@ -151,7 +239,8 @@ type Signed struct {
 	Expires time.Time
 }
 
-// Object is what a disk knows of a stored object.
+// Object is what a disk knows of a stored object. List fills Key, Size, ModTime and ETag only (a
+// store does not list the rest); Put and Stat fill every field.
 type Object struct {
 	// Key is the object's key as it was given.
 	Key string
@@ -164,6 +253,15 @@ type Object struct {
 	// same on every read of it. It is opaque and has no quotes; its form depends on the disk (an MD5
 	// on S3), so compare two ETags of one disk and do not read one.
 	ETag string
+	// ContentType is the media type stored with the object. Empty only for an object written by
+	// something that stored none (a file put in a Local directory by hand): File then sends the
+	// type of the key's extension.
+	ContentType string
+	// CacheControl is the Cache-Control stored with the object, empty when none.
+	CacheControl string
+	// Metadata is the metadata stored with the object, nil when none. It is a copy: changing it
+	// changes nothing.
+	Metadata map[string]string
 }
 
 // ListOptions says which page of a listing to return.
@@ -207,7 +305,9 @@ var (
 	// "a/b"), which a file system cannot hold and S3 can. Keep keys portable by never using one as
 	// the folder of another. It is a 409.
 	ErrConflict error = &statusError{"a file and a folder have the same name", 409, nil}
-	// ErrSizeMismatch means the reader of a Put held another number of bytes than the size given.
+	// ErrExists means a Put with IfNoneMatch found an object under the key, a 409. Nothing was written.
+	ErrExists error = &statusError{"the file already exists", 409, nil}
+	// ErrSizeMismatch means the reader of a Put held another number of bytes than PutOptions.Size.
 	// It carries no status: the size came from the application, so it is a 500 and a log line.
 	ErrSizeMismatch = errors.New("the body is not as long as the size given")
 	// ErrChanged means the object was replaced between Stat or Open and a later read of it. It
@@ -222,9 +322,9 @@ type statusError struct {
 	is     error
 }
 
-func (e *statusError) Error() string             { return e.msg }
-func (e *statusError) HTTPStatus() (int, string) { return e.status, e.msg }
-func (e *statusError) Is(target error) bool      { return e.is != nil && target == e.is }
+func (e *statusError) Error() string                 { return e.msg }
+func (e *statusError) HTTPError() *bites.StatusError { return bites.NewError(e.status, e.msg) }
+func (e *statusError) Is(target error) bool          { return e.is != nil && target == e.is }
 
 // Error is the error of a call to a disk. It names the operation and the key and wraps the cause:
 // one of the sentinels above, the context's error, or a failure of the disk.
@@ -343,9 +443,75 @@ func printable(key string) string {
 	return fmt.Sprintf("%q", key)
 }
 
+// checkPut validates PutOptions for a disk with the given MaxSize and returns them with the
+// content type filled in. Every disk calls it first, so the same options are refused the same way.
+func checkPut(key string, o PutOptions, max int64) (PutOptions, error) {
+	if err := checkSize("put", key, o.Size, max); err != nil {
+		return o, err
+	}
+	if o.ContentType == "" {
+		o.ContentType = typeOf(key)
+	} else if _, _, err := mime.ParseMediaType(o.ContentType); err != nil || strings.ContainsAny(o.ContentType, "\r\n") {
+		return o, refused("put", key, fmt.Errorf("PutOptions.ContentType %q is not a media type: give \"image/png\" or \"text/html; charset=utf-8\", or leave it empty for the type of the extension", o.ContentType))
+	}
+	if len(o.CacheControl) > MaxCacheControlLength {
+		return o, refused("put", key, fmt.Errorf("PutOptions.CacheControl is %d bytes, over the %d it may have", len(o.CacheControl), MaxCacheControlLength))
+	}
+	for _, r := range o.CacheControl {
+		if r < 0x20 || r == 0x7f {
+			return o, refused("put", key, errors.New("PutOptions.CacheControl has a control character: give one header value, \"public, max-age=3600\""))
+		}
+	}
+	total := 0
+	for k, v := range o.Metadata {
+		if !metaKey(k) {
+			return o, refused("put", key, fmt.Errorf("PutOptions.Metadata key %q is not allowed: use 1 to 64 lowercase letters, digits and \"-\" (keys are not case-folded for you)", k))
+		}
+		for _, r := range v {
+			if r < 0x20 || r > 0x7e {
+				return o, refused("put", key, fmt.Errorf("PutOptions.Metadata value of %q has a character that is not printable ASCII: encode it (base64 or percent) before storing", k))
+			}
+		}
+		total += len(k) + len(v)
+	}
+	if total > MaxMetadataSize {
+		return o, refused("put", key, fmt.Errorf("PutOptions.Metadata is %d bytes, over the %d it may have", total, MaxMetadataSize))
+	}
+	o.Metadata = cloneMeta(o.Metadata)
+	return o, nil
+}
+
+func metaKey(k string) bool {
+	if k == "" || len(k) > 64 {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneMeta(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	return maps.Clone(m)
+}
+
+// sizeOf is the size a body is held to: PutOptions.Size, or -1 for unknown.
+func sizeOf(o PutOptions) int64 {
+	if o.Size == 0 {
+		return -1
+	}
+	return o.Size
+}
+
 func checkSize(op, key string, size, max int64) error {
-	if size < Unknown {
-		return refused(op, key, fmt.Errorf("size %d is not a size: give the exact byte count, or storage.Unknown when it is not known", size))
+	if size < 0 {
+		return refused(op, key, fmt.Errorf("PutOptions.Size %d is not a size: give the exact byte count, or 0 when it is not known", size))
 	}
 	if size > max {
 		return refused(op, key, fmt.Errorf("%w: %d bytes, over the %d this disk accepts (MaxSize)", ErrTooLarge, size, max))
@@ -390,8 +556,10 @@ func checkExpires(d time.Duration) (time.Duration, error) {
 // the core (ADR 0064) and a 304 or a HEAD reads nothing from the store. The body is opened only
 // when one is sent, with the request's context.
 //
-// The content type is the type of the key's extension, or application/octet-stream; set ContentType
-// on the result to say another, and Attachment to make the browser save the file. A key that holds
+// The content type and Cache-Control are the ones stored with the object (PutOptions). An object
+// that has no type stored (one put in a Local directory by hand) gets the type of the key's
+// extension, or application/octet-stream. Set ContentType on the result to say another, and
+// Attachment to make the browser save the file. A key that holds
 // no object is ErrNotFound, a 404, and a key that breaks the rules is ErrInvalidKey, a 400, so a
 // handler that serves a name from the client returns what File returned.
 //
@@ -406,12 +574,16 @@ func File(ctx context.Context, s Store, key string) (bites.File, error) {
 	if o.ETag != "" {
 		h.Set("ETag", `"`+o.ETag+`"`)
 	}
+	if o.CacheControl != "" {
+		h.Set("Cache-Control", o.CacheControl)
+	}
 	return bites.File{
-		Name:    key,
-		Size:    o.Size,
-		ModTime: o.ModTime,
-		Header:  h,
-		Open:    func(ctx context.Context) (io.ReadSeekCloser, error) { return s.Open(ctx, key) },
+		Name:        key,
+		ContentType: o.ContentType,
+		Size:        o.Size,
+		ModTime:     o.ModTime,
+		Header:      h,
+		Open:        func(ctx context.Context) (io.ReadSeekCloser, error) { return s.Open(ctx, key) },
 	}, nil
 }
 

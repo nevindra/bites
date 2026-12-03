@@ -143,12 +143,12 @@ func deprecationHeaders(r bites.RouteInfo) (bites.Middleware, error) {
 	if !r.Deprecated {
 		return nil, nil
 	}
-	return func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+	return bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 		res := next.Call(ctx)
 		res.SetHeader("Deprecation", "@1798761600")
 		res.SetHeader("Sunset", "Thu, 01 Jul 2027 00:00:00 GMT")
 		return res, nil
-	}, nil
+	}), nil
 }
 ```
 

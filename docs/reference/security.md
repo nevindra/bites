@@ -70,10 +70,26 @@ DefaultPermissionsPolicy is the `Permissions-Policy` `SecurityHeaders` sends whe
 
 ## Authentication
 
+### `AuthProvider`
+
+```go
+type AuthProvider[T, D any] func(ctx context.Context, req Request, deps authDeps[D]) (T, error)
+```
+
+AuthProvider is a Provider of `T` that reads a credential whose place in the request the framework knows ([ADR 0054](../adr/0054-auth-providers-parse-the-credential-and-the-application-verifies-it.md), [ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)). `BearerAuth`, `BasicAuth`, `APIKeyAuth`, `CustomAuth` and `AnyAuth` return one, and nothing else can, because the type of its `deps` parameter is unexported. Give it to `Provide`, `App.Provide` or `Group.Provide` as any Provider: the API document then states its security scheme and its 401 on every route that runs it, an `Opt[T]` field gets its optional form, and `AnyAuth` takes it as an alternative. `D` is the Provider's own dependencies, `struct{}` for all but a `CustomAuth` Provider that needs other provided types; `AnyAuth` takes only those with `struct{}`, since it calls them with nothing filled. A plain function given to `AnyAuth` is a compile error, not a refusal: give it to `CustomAuth` with the `SecurityScheme` it reads. Name the type when a function returns one: `func tokens() bites.AuthProvider[User, struct{}] { return bites.BearerAuth(verify) }`.
+
+### `AuthProvider.Call`
+
+```go
+func (p AuthProvider[T, D]) Call(ctx context.Context, req Request, deps D) (T, error)
+```
+
+Call runs the Provider for a request, with its dependencies `deps`, from a Provider of the application's that builds on it: a `CustomAuth` that authenticates with `BearerAuth` and then limits the user, say ([security guide](../guide/security.md)). An AuthProvider cannot be called as a plain function outside the package, since its `deps` parameter's type is unexported; Call is the way.
+
 ### `BearerAuth`
 
 ```go
-func BearerAuth[T any](verify func(ctx context.Context, token string) (T, error), opts ...AuthOptions) func(context.Context, Request, struct{}) (T, error)
+func BearerAuth[T any](verify func(ctx context.Context, token string) (T, error), opts ...AuthOptions) AuthProvider[T, struct{}]
 ```
 
 BearerAuth returns a Provider of `T` that reads a Bearer token (RFC 6750) from `Authorization` and calls `verify` with it. The scheme is matched without regard to case and the token must be a `b64token`. No `Authorization`, or another scheme, is a 401 with `WWW-Authenticate: Bearer realm="api"`; a malformed one (no token, a character a token cannot have, the header twice) is a 400 with `error="invalid_request"`. `verify` returning an error that wraps `ErrInvalidCredentials` is a 401 with `error="invalid_token"`; a `*StatusError` it returns is the answer as it is (a 401 among them given the challenge); any other error is a 500. The token is never logged nor written in an answer, and is not read from the query or a cookie. A JWT verifier is given as `verify`: [`jwt.Verifier.Verify`](./jwt.md#jwtverifierverify). A route that runs the Provider has `bearerAuth` in the API document's `security`, with a 401; `BasicAuth` and `APIKeyAuth` are described the same way ([`Undocumented`](./openapi.md#undocumented) and [ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md) have the rule).
@@ -100,7 +116,7 @@ Decision: [ADR 0054](../adr/0054-auth-providers-parse-the-credential-and-the-app
 ### `BasicAuth`
 
 ```go
-func BasicAuth[T any](verify func(ctx context.Context, user, password string) (T, error), opts ...AuthOptions) func(context.Context, Request, struct{}) (T, error)
+func BasicAuth[T any](verify func(ctx context.Context, user, password string) (T, error), opts ...AuthOptions) AuthProvider[T, struct{}]
 ```
 
 BasicAuth returns a Provider of `T` that reads Basic credentials (RFC 7617) from `Authorization` and calls `verify` with the user-id and the password. None is a 401 with `WWW-Authenticate: Basic realm="api", charset="UTF-8"`; credentials that are not base64, have no colon or are not UTF-8 are a 400; `verify`'s errors are answered as for `BearerAuth`. Compare the password's hash with `crypto/subtle.ConstantTimeCompare`, never with `==`. The decoded strings are in the request's slab, never in a pooled buffer. It panics as `BearerAuth` does.
@@ -108,7 +124,7 @@ BasicAuth returns a Provider of `T` that reads Basic credentials (RFC 7617) from
 ### `APIKeyAuth`
 
 ```go
-func APIKeyAuth[T any](verify func(ctx context.Context, key string) (T, error), opts ...AuthOptions) func(context.Context, Request, struct{}) (T, error)
+func APIKeyAuth[T any](verify func(ctx context.Context, key string) (T, error), opts ...AuthOptions) AuthProvider[T, struct{}]
 ```
 
 APIKeyAuth returns a Provider of `T` that reads an API key from a header of its own, `X-API-Key` unless `AuthOptions.Header` names another, and calls `verify` with it. None, or an empty one, is a 401 with `WWW-Authenticate: APIKey realm="api", header="X-API-Key"`; the header twice, or a key with a space or a control character, is a 400; `verify`'s errors are answered as for `BearerAuth`. Look a key up by its hash, so the stored keys are not secrets. It panics as `BearerAuth` does, and when `Header` is not a token or is `Authorization` or `Cookie`. It allocates nothing for a key that verifies.
@@ -116,10 +132,10 @@ APIKeyAuth returns a Provider of `T` that reads an API key from a header of its 
 ### `AnyAuth`
 
 ```go
-func AnyAuth[T any](providers ...func(ctx context.Context, req Request, deps struct{}) (T, error)) func(context.Context, Request, struct{}) (T, error)
+func AnyAuth[T any](providers ...AuthProvider[T, struct{}]) AuthProvider[T, struct{}]
 ```
 
-AnyAuth returns a Provider of `T` that accepts any one of several credentials: a Bearer token or an API key, a session cookie or a token ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)). Each of `providers` must be made by `BearerAuth`, `BasicAuth`, `APIKeyAuth`, [`CustomAuth`](#customauth) or `AnyAuth`, so that where its credential is sent is known; a nested `AnyAuth`'s alternatives are taken in their order. The first Provider, in the order given, whose credential the request carries runs, and its answer is the answer: a credential that is not good is its 401 or 400, and the next one is not tried. A request that carries none is answered by the first, whose 401 gets the challenges of the others (`WWW-Authenticate` once for each). The API document lists each credential as an alternative requirement of the route's `security` (`[{"bearerAuth": []}, {"apiKeyAuth": []}]`). It adds, per request, a look at where each credential before the one sent would be, and no allocation.
+AnyAuth returns a Provider of `T` that accepts any one of several credentials: a Bearer token or an API key, a session cookie or a token ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)). Each of `providers` is an [`AuthProvider`](#authprovider) with no dependencies, made by `BearerAuth`, `BasicAuth`, `APIKeyAuth`, [`CustomAuth`](#customauth) or `AnyAuth`, so where its credential is sent is known, and a plain function does not compile here; a nested `AnyAuth`'s alternatives are taken in their order. The first Provider, in the order given, whose credential the request carries runs, and its answer is the answer: a credential that is not good is its 401 or 400, and the next one is not tried. A request that carries none is answered by the first, whose 401 gets the challenges of the others (`WWW-Authenticate` once for each). The API document lists each credential as an alternative requirement of the route's `security` (`[{"bearerAuth": []}, {"apiKeyAuth": []}]`). It adds, per request, a look at where each credential before the one sent would be, and no allocation.
 
 <!-- compiles: body -->
 ```go
@@ -130,7 +146,7 @@ app.Provide(bites.AnyAuth(
 ))
 ```
 
-It panics when fewer than two Providers are given, one is nil or was not made by those five, or two read the same credential (the bearer scheme of `Authorization` from `BearerAuth` and from a `CustomAuth` of `Scheme: "bearer"`, say), since the second would never run.
+It panics when fewer than two Providers are given, one is nil, or two read the same credential (the bearer scheme of `Authorization` from `BearerAuth` and from a `CustomAuth` of `Scheme: "bearer"`, say), since the second would never run.
 
 **An optional credential is an `Opt` field.** An Input field, or a Provider's dependency, of type `Opt[T]` that no Provider of `Opt[T]` covers is filled by the optional form of the Provider of `T` when that one is made by the five constructors here: a request that carries none of its credentials gets an absent `Opt` and the Provider does not run; one that carries one runs it, and its error is the answer, so an expired token is a 401 and not an anonymous request. The document adds the empty requirement `{}` to the route's `security`. A route that needs both `T` and `Opt[T]` is refused, since the credential is required there anyway; an `Opt[T]` whose `T` has a Provider the application wrote without `CustomAuth` is refused, since where its credential is sent is not known. It allocates nothing.
 
@@ -152,10 +168,10 @@ app.Get("/articles/{id}", func(ctx context.Context, in struct {
 ### `CustomAuth`
 
 ```go
-func CustomAuth[T, D any](scheme SecurityScheme, provider func(ctx context.Context, req Request, deps D) (T, error)) func(context.Context, Request, D) (T, error)
+func CustomAuth[T, D any](scheme SecurityScheme, provider func(ctx context.Context, req Request, deps D) (T, error)) AuthProvider[T, D]
 ```
 
-CustomAuth returns `provider`, a Provider the application wrote that reads a credential, together with the [`SecurityScheme`](#securityscheme) it reads ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)). The API document states the scheme on every route that runs it, with its 401, as for `BearerAuth`; `AnyAuth` can offer it among other credentials, and an `Opt` field can make it optional, since the scheme says where the credential is sent. The Provider may have dependencies like any Provider (a user read from a session asks for `Session[Login]`); only one with none (`struct{}`) can be given to `AnyAuth` or made optional, since both call it without filling anything first. The Provider is called as it is, never at Registration, and CustomAuth adds one comparison a request and no allocation. A Provider that needs other provided types cannot be given: it calls the function of the one it needs itself (a `Sessions.Load`, say). The framework cannot read `provider`, so the scheme is the application's word for what it reads.
+CustomAuth returns `provider`, a Provider the application wrote that reads a credential, together with the [`SecurityScheme`](#securityscheme) it reads ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)). The API document states the scheme on every route that runs it, with its 401, as for `BearerAuth`; `AnyAuth` can offer it among other credentials, and an `Opt` field can make it optional, since the scheme says where the credential is sent. The Provider may have dependencies like any Provider (a user read from a session asks for `Session[Login]`); only one with none (`struct{}`) can be given to `AnyAuth`, which the type `AuthProvider[T, struct{}]` holds at compile time, or made optional, since both call it without filling anything first. The Provider is called as it is, never at Registration, and CustomAuth adds one comparison a request and no allocation. A Provider that needs other provided types cannot be given: it calls the function of the one it needs itself (a `Sessions.Load`, say). The framework cannot read `provider`, so the scheme is the application's word for what it reads.
 
 <!-- compiles: body -->
 ```go

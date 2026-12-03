@@ -1,10 +1,10 @@
 # Middleware
 
-**The Middleware type, the read-only Request view and the Response value it works with, the Use option, and the first-party middleware CORS, RequestID, Timeout and ConcurrencyLimiter.**
+**The Middleware interface, the MiddlewareFunc adapter, the MiddlewareInfo a middleware states about itself and Wrap that keeps it, the read-only Request view and the Response value it works with, the Use option, and the first-party middleware CORS, RequestID, Timeout and ConcurrencyLimiter.**
 
 **Guide:** [middleware](../guide/middleware.md) · **Design:** [middleware and Providers](../design/middleware-and-providers.md)
 
-A Middleware wraps the rest of the chain. It sees a read-only view of the request head, calls `next` to run what is inside it, and returns the Response it wants sent. It short-circuits by returning without calling `next`, and passes a value inward by calling `next` with a wrapped context ([ADR 0022](../adr/0022-middleware-sees-a-request-view-and-returns-a-response-value.md)). It holds no writer, so it cannot write twice ([ADR 0009](../adr/0009-the-response-comes-only-from-the-return-value.md)).
+A Middleware wraps the rest of the chain. Its `Serve` sees a read-only view of the request head, calls `next` to run what is inside it, and returns the Response it wants sent. It short-circuits by returning without calling `next`, and passes a value inward by calling `next` with a wrapped context ([ADR 0022](../adr/0022-middleware-sees-a-request-view-and-returns-a-response-value.md)). It holds no writer, so it cannot write twice ([ADR 0009](../adr/0009-the-response-comes-only-from-the-return-value.md)).
 
 The order a request goes through is fixed ([ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)): app middleware ([`App.Use`](./app.md#appuse)) runs before the route is matched, so it sees every request, a 404, a 405 and a CORS preflight included; the route is matched; group and route middleware run, outermost group first; then the Providers the Input needs ([providers](./providers.md)) and the route's policies, each after the Providers it needs ([policies](./policies.md)); then the Input is decoded and `Validate` runs; then the handler.
 
@@ -12,19 +12,21 @@ An error from a handler, a Provider or an inner middleware is already a problem+
 
 Allocations: a typed POST behind any number of layers of middleware, at app, group or route level, is 2, the same as without. Each of the first-party middleware adds none on its own ([ADR 0003](../adr/0003-the-trade-budget.md), [ADR 0032](../adr/0032-four-first-party-middleware.md)). The fourth, `AccessLog`, is an Observer given with `WithObserver`, not a middleware; it is on the [observability](./observability.md#accesslog) page.
 
-What Registration refuses: a nil middleware, wherever it is given (`app: Use: middleware 2 is nil`, `group "/g": Use: middleware 1 is nil`, `GET /x: Use: middleware 1 is nil`), a group `Use` after the group has a route or a child group, and `App.Use` after the app started serving. The constructors of the first-party middleware refuse a configuration that cannot work with a `RegistrationError` naming the constructor, the field and the line it was called from (below).
+What a middleware states about itself is its [`MiddlewareInfo`](#middlewareinfo), read through the optional [`Describer`](#describer) interface and nothing else: the statuses it may answer, which the API document lists on every route it is on, and where it may be given. The first-party middleware declare theirs the same way (CORS is `AppOnly`, Idempotency `NotOnApp`, a RateLimiter answers 429, a ConcurrencyLimiter 503, CSRF 403), so a middleware is never recognised by its code, and one wrapped with [`Wrap`](#wrap) keeps what it declared.
+
+What Registration refuses: a nil middleware or a nil `MiddlewareFunc`, wherever it is given (`app: Use: middleware 2 is nil`, `group "/g": Use: middleware 1 is nil`, `GET /x: Use: middleware 1 is nil`), a middleware given where its MiddlewareInfo's `Place` says it does not belong, a MiddlewareInfo it cannot keep, a group `Use` after the group has a route or a child group, and `App.Use` after the app started serving (the table under [`MiddlewareInfo`](#middlewareinfo)). The constructors of the first-party middleware refuse a configuration that cannot work with a `RegistrationError` naming the constructor, the field and the line it was called from (below).
 
 <!-- compiles: decls -->
 
 ```go
-func serverHeader(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+var serverHeader = bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 	if req.Path() == "/teapot" {
 		return bites.Problem(418, "short and stout"), nil
 	}
 	res := next.Call(ctx)
 	res.AddHeader("X-Served-By", "a")
 	return res, nil
-}
+})
 
 func wire(app *bites.App) {
 	app.Use(bites.RequestID(), serverHeader)
@@ -41,12 +43,167 @@ Guide: [middleware](../guide/middleware.md) and [CORS, request IDs, access logs 
 ### `Middleware`
 
 ```go
-type Middleware func(ctx context.Context, req Request, next Next) (Response, error)
+type Middleware interface {
+	Serve(ctx context.Context, req Request, next Next) (Response, error)
+}
 ```
 
-Middleware wraps the rest of the chain. `ctx` is the request's context, cancelled when the client leaves. `req` is a view of the head; the body is not part of it. `next` runs what is inside. The Response it returns is what is sent. A middleware that returns an error makes that error the answer, as a handler's would.
+Middleware wraps the rest of the chain. `ctx` is the request's context, cancelled when the client leaves. `req` is a view of the head; the body is not part of it. `next` runs what is inside. The Response `Serve` returns is what is sent. A middleware that returns an error makes that error the answer, as a handler's would. A function becomes one with [`MiddlewareFunc`](#middlewarefunc); a type of your own implements `Serve`, and [`Describer`](#describer) when it has something to state. The call through the interface allocates nothing: the value is boxed once, when it is given to `Use`.
 
 Order inside a scope: the first middleware given to `Use` is outermost. Options apply from the outermost group inward, so a group's middleware wraps the route's. `RequestID` goes first so every answer carries the id, and `CORS` after it so a preflight's answer carries it too; `Timeout` goes on a route or a group. `AccessLog`, an Observer, sees every answer whatever the order.
+
+### `MiddlewareFunc`
+
+```go
+type MiddlewareFunc func(ctx context.Context, req Request, next Next) (Response, error)
+```
+
+MiddlewareFunc makes a function a Middleware, as `http.HandlerFunc` makes one a Handler: `app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) { ... }))`. It declares nothing: to state an answer or a placement, implement `Describer` on a type of your own, or [`Wrap`](#wrap) the middleware whose MiddlewareInfo should be kept. A nil MiddlewareFunc is refused where it is given, as a nil Middleware is.
+
+### `MiddlewareFunc.Serve`
+
+```go
+func (f MiddlewareFunc) Serve(ctx context.Context, req Request, next Next) (Response, error)
+```
+
+Serve calls `f`.
+
+### `Describer`
+
+```go
+type Describer interface {
+	Describe() MiddlewareInfo
+}
+```
+
+Describer is a Middleware that states what Registration must know about it ([ADR 0022](../adr/0022-middleware-sees-a-request-view-and-returns-a-response-value.md)): the statuses it may answer instead of the route, for the API document, and where it may be given. `Declare` is called at Registration, each time the middleware is given to a scope and when the API document is built, and never for a request; it must return the same MiddlewareInfo each time.
+
+<!-- compiles: decls -->
+
+```go
+// paywall answers 402 to a caller with no plan, and belongs on the routes that cost money.
+type paywall struct{}
+
+func (paywall) Serve(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+	if req.Header("X-Plan") == "" {
+		return bites.Problem(402, "this route needs a plan"), nil
+	}
+	return next.Call(ctx), nil
+}
+
+func (paywall) Describe() bites.MiddlewareInfo {
+	return bites.MiddlewareInfo{Name: "paywall", Answers: []int{402}, Place: bites.NotOnApp}
+}
+
+func wirePaid(app *bites.App) {
+	paid := app.Group("/reports", bites.Use(paywall{}))
+	paid.Get("/", func(ctx context.Context, in struct{}) (bites.Text, error) {
+		return bites.Text{Body: "ok"}, nil
+	})
+}
+```
+
+Every route under `/reports` lists a 402 in the API document, and `app.Use(paywall{})` is refused at Registration: `app: Use: middleware 1 is paywall, declared NotOnApp: give it to a group or a route with Use`.
+
+### `MiddlewareInfo`
+
+```go
+type MiddlewareInfo struct {
+	// Name names the middleware in a refusal ("RateLimiter", "audit"). It is required as soon as
+	// anything else is declared.
+	Name string
+
+	// Answers are the statuses the middleware may answer instead of the route, each from 100 to
+	// 599. The API document lists each on every route the middleware is on, as a problem+json,
+	// unless the route lists that status already; a 429 is documented with the rate limit's
+	// headers, as ErrorStatuses(429) is. Nil declares none.
+	Answers []int
+
+	// Place is where the middleware may be given: AnyScope, the zero value, is anywhere; AppOnly is
+	// App.Use only; NotOnApp is a group or a route only. Given elsewhere it is refused at
+	// Registration, naming Name and where it belongs.
+	Place Placement
+
+	// Has unexported fields.
+}
+```
+
+MiddlewareInfo is what a Middleware states about itself. The zero MiddlewareInfo states nothing, as a Middleware that is not a Describer does; any other needs a `Name`, or the middleware is refused where it is given. A middleware given to `App.Use` has its answers on every route of the app, read when the document is built, so a `Use` after the routes still counts. The unexported fields are what only a first-party middleware declares, because each reaches the chain's state or the route's plan: the room `RequestID` and a RateLimiter write in the request's slab, CSRF's 403 being only for a state-changing method and its check of the app's origins, the ConcurrencyLimiter's 503 being the one with `Retry-After`, and Idempotency's check of each route it is on.
+
+What Registration refuses, after the route or scope label (`app`, `group "/g"`, `GET /x`):
+
+| Mistake | Message |
+|---|---|
+| a middleware declared `AppOnly` given with `Use` | `Use: middleware 1 is edge, declared AppOnly: give it to App.Use` |
+| a middleware declared `NotOnApp` given to `App.Use` | `app: Use: middleware 2 is audit, declared NotOnApp: give it to a group or a route with Use` |
+| a middleware declared `AppOnly` returned by a `UseEach` function | `GET /x: the function given to UseEach (at file.go:N) returned edge, declared AppOnly: give it to App.Use` |
+| a MiddlewareInfo that states something and has no `Name` | `Use: middleware 1 (main.paywall) declares something but has no MiddlewareInfo.Name: give the name a refusal calls it by, such as "audit"` |
+| an `Answers` status outside 100 to 599 | `Use: middleware 1 is pay, whose MiddlewareInfo.Answers[1] is 42, which is not a status: give statuses from 100 to 599` |
+| a `Place` that is not one of the three | `app: Use: middleware 1 is edge, whose MiddlewareInfo.Place is Placement(9): give AnyScope, AppOnly or NotOnApp` |
+| a MiddlewareInfo a `UseEach` function's middleware cannot keep | `GET /x: the function given to UseEach (at file.go:N) returned a middleware that is refused: middleware 1 (main.edge) declares something but has no MiddlewareInfo.Name: ...` |
+
+### `Placement`
+
+```go
+type Placement uint8
+```
+
+Placement is where a Middleware may be given (`MiddlewareInfo.Place`).
+
+### `AnyScope`
+
+```go
+const AnyScope Placement = 0
+```
+
+AnyScope is the zero Placement: the app, a group or a route.
+
+### `AppOnly`
+
+```go
+const AppOnly Placement = 1
+```
+
+AppOnly is `App.Use` only, for a middleware that must see requests no route matches. CORS declares it: it answers a preflight, an OPTIONS request no route has. Given with `Use` or `Group.Use`, or returned by a `UseEach` function, it is refused.
+
+### `NotOnApp`
+
+```go
+const NotOnApp Placement = 2
+```
+
+NotOnApp is a group or a route only (`Use`, `Group.Use`, `UseEach`), for a middleware that needs the route it runs for. Idempotency declares it: it keeps an answer for each route. Given to `App.Use`, it is refused.
+
+### `Placement.String`
+
+```go
+func (p Placement) String() string
+```
+
+String is the Placement's Go name, `"AnyScope"`, `"AppOnly"` or `"NotOnApp"`, as a refusal says it.
+
+### `Wrap`
+
+```go
+func Wrap(inner Middleware, fn func(ctx context.Context, req Request, next Next) (Response, error)) Middleware
+```
+
+Wrap returns a Middleware that runs `fn` in place of `inner` and keeps `inner`'s MiddlewareInfo, so a middleware wrapped in a function of the application's (to log around it, to skip it for some requests) keeps its answers in the API document, its placement check and, for a first-party one, its room in the request's slab. `fn` runs `inner` itself, by calling `inner.Serve(ctx, req, next)` where it wants it to run; Wrap cannot check that it does, so a `fn` that never runs `inner` states answers it never gives. A `MiddlewareFunc` of the same function would declare nothing. It panics when `inner` or `fn` is nil (`Wrap: the inner middleware is nil: give the Middleware whose MiddlewareInfo the wrapper keeps`, `Wrap: the function is nil: give the function that runs in place of inner and calls inner.Serve`).
+
+<!-- compiles: decls -->
+
+```go
+func wireLogged(app *bites.App, limiter *bites.RateLimiter) {
+	limit := limiter.Middleware()
+	app.Use(bites.Wrap(limit, func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		res, err := limit.Serve(ctx, req, next)
+		if res.Status() == 429 {
+			slog.InfoContext(ctx, "rate limited", "path", req.Path())
+		}
+		return res, err
+	}))
+}
+```
 
 ## The request view
 
@@ -350,7 +507,7 @@ Call runs the rest of the chain with `ctx` and returns what it produced. It neve
 func Use(mw ...Middleware) RouteOption
 ```
 
-Use adds middleware to a route, or to every route of a group when it is given to `Group`. It is the second spelling of [`Group.Use`](./app.md#groupuse), for a module that receives a group already holding routes: `g.Group("/orders", bites.Use(audit))`. Options apply from the outermost group inward, so the group's middleware wraps the route's. A nil middleware is refused, naming the route or group and its position in the call. The option cannot be late, unlike the method.
+Use adds middleware to a route, or to every route of a group when it is given to `Group`. It is the second spelling of [`Group.Use`](./app.md#groupuse), for a module that receives a group already holding routes: `g.Group("/orders", bites.Use(audit))`. Options apply from the outermost group inward, so the group's middleware wraps the route's. A nil middleware is refused, naming the route or group and its position in the call, and so is one whose [`MiddlewareInfo`](#middlewareinfo) says `AppOnly` (CORS) or cannot be kept. The option cannot be late, unlike the method.
 
 ### `RouteInfo`
 
@@ -393,7 +550,7 @@ BuiltinMetrics is the [`RouteInfo`](#routeinfo) `Builtin` of the route [`ServeMe
 func UseEach(build func(r RouteInfo) (Middleware, error)) RouteOption
 ```
 
-UseEach is the option spelling of [`App.UseEach`](./app.md#appuseeach) and [`Group.UseEach`](./app.md#groupuseeach): given to a route it builds that route's middleware, given to `Group` it builds one for every route of the group. `build` is called once for each route it reaches, at Registration, with the route's [`RouteInfo`](#routeinfo), with the Registration lock held (it must not register anything). A `Middleware` it returns runs inside every `Use` middleware of the route, next to the handler; several apply outermost scope first. A nil `Middleware` means none for this route. An error refuses the route: the program panics naming the route, the line of the `UseEach` and the line of the route, with the error's text (``GET /x: the function given to UseEach (at main.go:9) refused the route: no permission for getX``, then `registered at main.go:12`). A nil function is refused (`GET /x: UseEach: the function is nil`). The option cannot be late, unlike the methods.
+UseEach is the option spelling of [`App.UseEach`](./app.md#appuseeach) and [`Group.UseEach`](./app.md#groupuseeach): given to a route it builds that route's middleware, given to `Group` it builds one for every route of the group. `build` is called once for each route it reaches, at Registration, with the route's [`RouteInfo`](#routeinfo), with the Registration lock held (it must not register anything). A `Middleware` it returns runs inside every `Use` middleware of the route, next to the handler; several apply outermost scope first. A nil `Middleware`, or a nil `MiddlewareFunc`, means none for this route; one whose [`MiddlewareInfo`](#middlewareinfo) says `AppOnly` or cannot be kept is refused. An error refuses the route: the program panics naming the route, the line of the `UseEach` and the line of the route, with the error's text (``GET /x: the function given to UseEach (at main.go:9) refused the route: no permission for getX``, then `registered at main.go:12`). A nil function is refused (`GET /x: UseEach: the function is nil`). The option cannot be late, unlike the methods.
 
 Allocations: a route with a built middleware costs what the same route with `Use` costs, 2 for a typed JSON request; a route whose `build` returned nil costs what a route with no middleware costs ([ADR 0003](../adr/0003-the-trade-budget.md)); `build` runs at Registration only.
 
@@ -438,8 +595,8 @@ It panics with a `RegistrationError` when the options cannot work. The rows of t
 | `Paths` of `/` | `Paths[0] is "/", which is every path: leave Paths empty for that` |
 | a path in `Paths` that is not a prefix | `Paths[1] "api/" is not a path prefix: it starts with a slash, does not end with one and has no wildcard, query or fragment ("/api")` |
 | a path in `Paths` twice | `Paths[1] "/api" is given twice` |
-| `CORS` given to a group or a route (after the route or group label) | `Use: middleware 1 is CORS, which answers a preflight, an OPTIONS request no route has, so on a group or a route it is never reached and every preflight is a 405: give it to App.Use, with CORSOptions.Paths to limit it to a path such as /api` |
-| `CORS` returned by a `UseEach` function | `GET /x: the function given to UseEach (at file.go:N) returned CORS, which answers a preflight, an OPTIONS request no route has, so on a route it is never reached and every preflight is a 405: give it to App.Use, with CORSOptions.Paths to limit it to a path such as /api` |
+| `CORS` given to a group or a route, directly or through `Wrap` (after the route or group label) | `Use: middleware 1 is CORS, declared AppOnly (it answers a preflight, an OPTIONS request no route has, so on a group or a route it is never reached and every preflight is a 405): give it to App.Use, with CORSOptions.Paths to limit it to a path such as /api` |
+| `CORS` returned by a `UseEach` function | `GET /x: the function given to UseEach (at file.go:N) returned CORS, declared AppOnly (it answers a preflight, an OPTIONS request no route has, so on a group or a route it is never reached and every preflight is a 405): give it to App.Use, with CORSOptions.Paths to limit it to a path such as /api` |
 
 Guide: [CORS, request IDs, access logs and timeouts](../guide/first-party-middleware.md). Decision: [ADR 0032](../adr/0032-four-first-party-middleware.md).
 

@@ -5,7 +5,7 @@
 // to stand in for the tables, since a second implementation of the claim, the lease and the unique
 // key would be a second thing to keep true.
 //
-//	jobs := pgjobs.New(pgjobs.Options{Pool: pool, Table: "t_signup_jobs", Clock: clk})
+//	jobs := pgjobs.New(pgjobs.Options{DB: pool, Table: "t_signup_jobs", Clock: clk})
 //	welcome := pgjobs.Register(jobs, "welcome-mail", sendWelcome)
 //	// ... send POST /signup through bitetest ...
 //	got := pgjobstest.Enqueued(t, jobs, welcome) // one entry, with its typed Args

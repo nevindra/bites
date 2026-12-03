@@ -1,0 +1,20 @@
+field Options.ConnectOptions []nats.Option
+field Options.KeepAlive time.Duration
+field Options.Log *slog.Logger
+field Options.MaxBackoff time.Duration
+field Options.MinBackoff time.Duration
+field Options.OnState func(listening bool)
+field Options.Prefix string
+field Options.PublishTimeout time.Duration
+field Options.URL string
+func New(o Options) *Broker
+method Broker.Accepts func(name string) error
+method Broker.Close func() error
+method Broker.Listening func() bool
+method Broker.Publish func(ctx context.Context, name string, payload []byte) error
+method Broker.Run func(ctx context.Context) error
+method Broker.Subscribe func(name string, sub bites.Subscriber) func()
+type Broker struct
+type Options struct
+var ErrClosed
+var ErrNotConnected

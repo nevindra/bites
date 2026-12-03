@@ -13,7 +13,7 @@ import (
 // BenchmarkAConcurrencyLimiterWithAFreeSlot is the cost of the limiter's fast path under
 // parallel load, against a middleware that does nothing, on in-memory connections (ADR 0091).
 func BenchmarkAConcurrencyLimiterWithAFreeSlot(b *testing.B) {
-	pass := func(ctx context.Context, _ Request, next Next) (Response, error) { return next.Call(ctx), nil }
+	pass := MiddlewareFunc(func(ctx context.Context, _ Request, next Next) (Response, error) { return next.Call(ctx), nil })
 	for _, tc := range []struct {
 		name string
 		mw   Middleware

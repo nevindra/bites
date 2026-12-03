@@ -80,10 +80,10 @@ func TestTheRequestIDHeaderNameIsConfigurable(t *testing.T) {
 func TestTheIDIsVisibleToMiddlewareInsideItAndToThePanicAnswer(t *testing.T) {
 	var seen string
 	srv := start(t, func(app *bites.App) {
-		app.Use(bites.RequestID(), func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		app.Use(bites.RequestID(), bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			seen = req.RequestID()
 			return next.Call(ctx), nil
-		})
+		}))
 		app.Get("/boom", func(context.Context, Empty) (Empty, error) { panic("boom") })
 	})
 	r := srv.Do(bitetestWith("/boom", "X-Request-ID", "p-1"))

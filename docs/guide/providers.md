@@ -233,13 +233,13 @@ func requireSession(r bites.RouteInfo) (bites.Middleware, error) {
 	if r.OperationID == "login" || r.Builtin == bites.BuiltinOpenAPI {
 		return nil, nil // the few public routes, and the API document by its built-in name
 	}
-	return func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+	return bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 		acct, err := authenticate(ctx, req)
 		if err != nil {
 			return bites.Response{}, err // a 401 here, before any Provider or the handler
 		}
 		return next.Call(context.WithValue(ctx, accountKey{}, acct)), nil
-	}, nil
+	}), nil
 }
 
 // accountFromContext is the Provider: it does not authenticate, it reads what the guard proved.

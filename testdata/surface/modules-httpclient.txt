@@ -1,0 +1,36 @@
+const ReasonAttemptsSpent Reason
+const ReasonBodyNotReplayable Reason
+const ReasonContextDone Reason
+const ReasonPermanent Reason
+const ReasonRetriesOff Reason
+const ReasonRetryAfterTooLong Reason
+const ReasonSentNotIdempotent Reason
+field Error.Attempts int
+field Error.Err error
+field Error.Method string
+field Error.Reason Reason
+field Error.Sent bool
+field Error.URL string
+field Options.Clock bites.Clock
+field Options.IdempotencyHeader string
+field Options.Log *slog.Logger
+field Options.MaxResponseBody int64
+field Options.NoTraceparent bool
+field Options.Retry Retry
+field Options.Timeout time.Duration
+field Options.Transport http.RoundTripper
+field Retry.BaseDelay time.Duration
+field Retry.MaxAttempts int
+field Retry.MaxDelay time.Duration
+func Idempotent(ctx context.Context, idempotent bool) context.Context
+func New(o Options) *Client
+method Client.CloseIdleConnections func()
+method Client.Do func(req *http.Request) (*http.Response, error)
+method Error.Error func() string
+method Error.Unwrap func() error
+type Client struct
+type Error struct
+type Options struct
+type Reason string
+type Retry struct
+var ErrResponseTooLarge

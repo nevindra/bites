@@ -51,7 +51,7 @@ func pauseWorld(t *testing.T) (*Client, *pgxpool.Pool) {
 		dropForTest(pool, table)
 		pool.Close()
 	})
-	c := New(Options{Pool: pool, Table: table, Log: slog.New(slog.DiscardHandler)})
+	c := New(Options{DB: pool, Table: table, Log: slog.New(slog.DiscardHandler)})
 	if err := applyForTest(ctx, pool, c.Migrations()); err != nil {
 		t.Fatal(err)
 	}

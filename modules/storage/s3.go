@@ -222,6 +222,8 @@ func (s *S3) failure(c call, status int, f s3Failure) error {
 	switch {
 	case status == 404 && (f.Code == "" || f.Code == "NoSuchKey" || f.Code == "NotFound"):
 		e.Err = ErrNotFound
+	case status == 412 && c.op == "put":
+		e.Err = ErrExists
 	case status == 412:
 		e.Err = ErrChanged
 	default:
@@ -248,7 +250,15 @@ func (s *S3) failure(c call, status int, f s3Failure) error {
 func etagOf(h http.Header) string { return strings.Trim(strings.TrimPrefix(h.Get("Etag"), "W/"), `"`) }
 
 func (s *S3) object(key string, h http.Header, size int64) Object {
-	o := Object{Key: key, Size: size, ETag: etagOf(h)}
+	o := Object{Key: key, Size: size, ETag: etagOf(h), ContentType: h.Get("Content-Type"), CacheControl: h.Get("Cache-Control")}
+	for k, v := range h {
+		if name, ok := strings.CutPrefix(strings.ToLower(k), "x-amz-meta-"); ok && len(v) > 0 {
+			if o.Metadata == nil {
+				o.Metadata = map[string]string{}
+			}
+			o.Metadata[name] = v[0]
+		}
+	}
 	if t, err := http.ParseTime(h.Get("Last-Modified")); err == nil {
 		o.ModTime = t
 	} else if t, err := http.ParseTime(h.Get("Date")); err == nil {
@@ -269,21 +279,23 @@ func (s *S3) Check(ctx context.Context) error {
 }
 
 // Put implements Store.
-func (s *S3) Put(ctx context.Context, key string, r io.Reader, size int64) (Object, error) {
+func (s *S3) Put(ctx context.Context, key string, r io.Reader, po PutOptions) (Object, error) {
 	if err := checkKey("put", key); err != nil {
 		return Object{}, err
 	}
-	if err := checkSize("put", key, size, s.max); err != nil {
+	po, err := checkPut(key, po, s.max)
+	if err != nil {
 		return Object{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		return Object{}, refused("put", key, err)
 	}
+	size := sizeOf(po)
 	b := newBody(ctx, r, size, s.max)
-	if size == Unknown {
-		return s.putUnknown(ctx, key, b)
+	if size < 0 {
+		return s.putUnknown(ctx, key, b, po)
 	}
-	o, err := s.putOne(ctx, key, b, size)
+	o, err := s.putOne(ctx, key, b, size, po)
 	if err != nil {
 		return Object{}, s.putFailure(key, b, err)
 	}
@@ -304,14 +316,36 @@ func (s *S3) putFailure(key string, b *body, err error) error {
 	return err
 }
 
-func (s *S3) putOne(ctx context.Context, key string, r io.Reader, n int64) (Object, error) {
-	resp, err := s.send(ctx, call{op: "put", key: key, method: "PUT", body: r, length: n,
-		header: map[string]string{"Content-Type": typeOf(key)}})
+// putHeaders are the headers that store what PutOptions says: the type, Cache-Control and
+// metadata with the object, and a condition that it be new. The names of x-amz headers are
+// lowercase, as send signs them as given.
+func putHeaders(po PutOptions, withCondition bool) map[string]string {
+	h := map[string]string{"Content-Type": po.ContentType}
+	if po.CacheControl != "" {
+		h["Cache-Control"] = po.CacheControl
+	}
+	for k, v := range po.Metadata {
+		h["x-amz-meta-"+k] = v
+	}
+	if po.IfNoneMatch && withCondition {
+		h["If-None-Match"] = "*"
+	}
+	return h
+}
+
+// stored is the Object a successful put returns: what the store answered, and what was stored.
+func stored(o Object, po PutOptions) Object {
+	o.ContentType, o.CacheControl, o.Metadata = po.ContentType, po.CacheControl, cloneMeta(po.Metadata)
+	return o
+}
+
+func (s *S3) putOne(ctx context.Context, key string, r io.Reader, n int64, po PutOptions) (Object, error) {
+	resp, err := s.send(ctx, call{op: "put", key: key, method: "PUT", body: r, length: n, header: putHeaders(po, true)})
 	if err != nil {
 		return Object{}, err
 	}
 	resp.Body.Close()
-	return s.object(key, resp.Header, n), nil
+	return stored(Object{Key: key, Size: n, ETag: etagOf(resp.Header), ModTime: s.object(key, resp.Header, n).ModTime}, po), nil
 }
 
 type s3Part struct {
@@ -321,11 +355,11 @@ type s3Part struct {
 
 // putUnknown reads the body in parts: a body that ends inside the first part is one request, and
 // a longer one a multipart upload that is aborted when anything fails.
-func (s *S3) putUnknown(ctx context.Context, key string, b *body) (Object, error) {
+func (s *S3) putUnknown(ctx context.Context, key string, b *body, po PutOptions) (Object, error) {
 	buf := make([]byte, s3PartSize)
 	n, err := io.ReadFull(b, buf)
 	if err == io.EOF || err == io.ErrUnexpectedEOF {
-		o, err := s.putOne(ctx, key, bytes.NewReader(buf[:n]), int64(n))
+		o, err := s.putOne(ctx, key, bytes.NewReader(buf[:n]), int64(n), po)
 		if err != nil {
 			return Object{}, err
 		}
@@ -335,7 +369,7 @@ func (s *S3) putUnknown(ctx context.Context, key string, b *body) (Object, error
 		return Object{}, newErr("put", key, err)
 	}
 	resp, err := s.send(ctx, call{op: "put", key: key, method: "POST", query: url.Values{"uploads": {""}},
-		header: map[string]string{"Content-Type": typeOf(key)}})
+		header: putHeaders(po, false)})
 	if err != nil {
 		return Object{}, err
 	}
@@ -384,8 +418,12 @@ func (s *S3) putUnknown(ctx context.Context, key string, b *body) (Object, error
 		fmt.Fprintf(&doc, "<Part><PartNumber>%d</PartNumber><ETag>%s</ETag></Part>", p.N, xmlEscape(p.ETag))
 	}
 	doc.WriteString("</CompleteMultipartUpload>")
+	var cond map[string]string
+	if po.IfNoneMatch {
+		cond = map[string]string{"If-None-Match": "*"}
+	}
 	resp, err = s.send(ctx, call{op: "put", key: key, method: "POST", query: url.Values{"uploadId": {init.UploadID}},
-		body: bytes.NewReader(doc.Bytes()), length: int64(doc.Len())})
+		body: bytes.NewReader(doc.Bytes()), length: int64(doc.Len()), header: cond})
 	if err != nil {
 		abort()
 		return Object{}, err
@@ -401,7 +439,7 @@ func (s *S3) putUnknown(ctx context.Context, key string, b *body) (Object, error
 		ETag string `xml:"ETag"`
 	}
 	xml.Unmarshal(raw, &done)
-	return Object{Key: key, Size: total, ModTime: s.now(), ETag: strings.Trim(done.ETag, `"`)}, nil
+	return stored(Object{Key: key, Size: total, ModTime: s.now(), ETag: strings.Trim(done.ETag, `"`)}, po), nil
 }
 
 func xmlEscape(s string) string {
@@ -609,8 +647,8 @@ func (s *S3) List(ctx context.Context, o ListOptions) (Page, error) {
 	return page, nil
 }
 
-// PresignGet implements Presigner. The URL asks the store to answer with the type of the key's
-// extension, and with Content-Disposition when Attachment is given.
+// PresignGet implements Presigner. The store answers with the content type stored with the object,
+// and with Content-Disposition when Attachment is given.
 func (s *S3) PresignGet(ctx context.Context, key string, o GetURL) (Signed, error) {
 	if err := checkKey("presign", key); err != nil {
 		return Signed{}, err
@@ -620,8 +658,9 @@ func (s *S3) PresignGet(ctx context.Context, key string, o GetURL) (Signed, erro
 		return Signed{}, err
 	}
 	now := s.now()
-	q := url.Values{"response-content-type": {typeOf(key)}}
+	var q url.Values
 	if o.Attachment != "" {
+		q = url.Values{}
 		if name := attachmentName(o.Attachment); name != "" {
 			q.Set("response-content-disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
 		} else {
@@ -657,3 +696,4 @@ func (s *S3) PresignPut(ctx context.Context, key string, o PutURL) (Signed, erro
 
 var _ Store = (*S3)(nil)
 var _ Presigner = (*S3)(nil)
+var _ Copier = (*S3)(nil)

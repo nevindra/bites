@@ -1,0 +1,4 @@
+const ScopeName
+field Config.TracerProvider trace.TracerProvider
+func Tracing(cfg Config) bites.Observer
+type Config struct

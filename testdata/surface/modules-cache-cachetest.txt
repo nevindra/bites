@@ -1,0 +1,3 @@
+func Context(t *testing.T) (context.Context, *bitetest.Clock)
+func TestLock(t *testing.T, newStore func(t *testing.T) cache.Store)
+func TestStore(t *testing.T, newStore func(t *testing.T) cache.Store)

@@ -68,10 +68,10 @@ func TestAnAppAsAHandlerSeesTheBodyQueryHeadersHostAndTheClientAddressOverARealS
 	}
 	var remote, host string
 	app := quietApp()
-	app.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+	app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 		remote, host = req.RemoteAddr().Addr().String(), req.Host()
 		return next.Call(ctx), nil
-	})
+	}))
 	app.Post("/echo", func(_ context.Context, in echoIn) (map[string]string, error) {
 		return map[string]string{"q": in.Query.Q, "tag": in.Header.XTag, "text": in.Body.Text}, nil
 	})

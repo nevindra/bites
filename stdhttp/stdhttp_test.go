@@ -234,13 +234,13 @@ func TestAMiddlewareThatAnswersInsteadOfAStreamLeavesNoHandlerBlocked(t *testing
 		close(released)
 	})
 	srv := start(t, func(app *bites.App) {
-		stdhttp.Mount(app, "/m", h, bites.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		stdhttp.Mount(app, "/m", h, bites.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			resp := next.Call(ctx)
 			if resp.Streaming() {
 				return bites.Problem(503, "no"), nil
 			}
 			return resp, nil
-		}))
+		})))
 	})
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/m"}); r.Status != 503 {
 		t.Fatalf("%d", r.Status)
@@ -378,11 +378,11 @@ func TestAMountedHandlerIsAnOrdinaryRouteToUseEachWithMethodAndPatternAndNoOpera
 			if r.Method != "GET" {
 				return nil, fmt.Errorf("only GET is allowed")
 			}
-			return func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+			return bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
 				res := next.Call(ctx)
 				res.SetHeader("X-Audited", "yes")
 				return res, nil
-			}, nil
+			}), nil
 		})
 		stdhttp.MountMethods(app, []string{"GET"}, "/mnt/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "hi") }))
 	})

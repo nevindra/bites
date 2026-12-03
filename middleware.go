@@ -14,15 +14,23 @@ import (
 	"github.com/nevindra/bites/internal/wire"
 )
 
-// Middleware wraps the rest of the chain (ADR 0022). It sees a read-only view of the request,
-// calls next to run what is inside it, and returns the Response it wants sent. It short-circuits
-// by returning without calling next, and passes a value inward by calling next with a wrapped
-// context. An error it returns is answered as a problem+json like a handler's (ADR 0049), and
-// the middleware outside it then sees that answer as a Response.
+// Middleware wraps the rest of the chain (ADR 0022). Its Serve sees a read-only view of the
+// request, calls next to run what is inside it, and returns the Response it wants sent. It
+// short-circuits by returning without calling next, and passes a value inward by calling next
+// with a wrapped context. An error it returns is answered as a problem+json like a handler's
+// (ADR 0049), and the middleware outside it then sees that answer as a Response.
+//
+// A function is made a Middleware with MiddlewareFunc. A Middleware that may answer a status of
+// its own (a 429), or that belongs only on the app or only on a group or a route, says so by also
+// implementing Describer: the API document and the placement refusals read that MiddlewareInfo and
+// nothing else, and the first-party middleware declare theirs the same way. Wrap keeps a
+// MiddlewareInfo when a middleware is wrapped in a function.
 //
 // Order (ADR 0048): app middleware (App.Use) runs before the route is matched, so it sees 404,
 // 405 and a preflight; group and route middleware run after the match, outermost group first.
-type Middleware func(ctx context.Context, req Request, next Next) (Response, error)
+type Middleware interface {
+	Serve(ctx context.Context, req Request, next Next) (Response, error)
+}
 
 // Next runs the rest of the chain. It is a small value, not a function, because a function value
 // made for each request and layer is an allocation a request that the budget of ADR 0003 does
@@ -495,19 +503,14 @@ func (a *App) serveChain(ex *engine.Exchange, rt *route, ps *router.Params) {
 	r.finish(r.step(ctx, start))
 }
 
-// slabRoom is the room in a request's slab that the first-party middleware among mw write into:
-// the id RequestID generates (ADR 0032) and the RateLimit header of each RateLimiter (ADR 0055),
-// so that neither costs an allocation. Other middleware reserve nothing.
+// slabRoom is the room in a request's slab that the middleware among mw declared they write
+// into: the id RequestID generates (ADR 0032) and the RateLimit header of each RateLimiter
+// (ADR 0055), so that neither costs an allocation, kept through Wrap. A MiddlewareInfo made outside
+// this package cannot reserve room, so other middleware reserve nothing.
 func slabRoom(mw []Middleware) int {
-	id, limit := (*requestID)(nil).serve, (*RateLimiter)(nil).serve
 	n := 0
 	for _, m := range mw {
-		switch {
-		case sameCode(m, id):
-			n += generatedIDLen
-		case sameCode(m, limit):
-			n += rateLimitRoom
-		}
+		n += infoOf(m).room
 	}
 	return n
 }
@@ -541,7 +544,7 @@ func (r *chainRun) step(ctx context.Context, i int) Response {
 
 // call runs one middleware. Its error becomes the answer here, so the caller above sees a Response.
 func (r *chainRun) call(m Middleware, ctx context.Context, i int) Response {
-	res, err := m(ctx, r.req, Next{run: r, gen: r.gen.Load(), step: int32(i + 1)})
+	res, err := m.Serve(ctx, r.req, Next{run: r, gen: r.gen.Load(), step: int32(i + 1)})
 	if err != nil {
 		r.a.answerError(r.ex, err)
 		return r.capture()

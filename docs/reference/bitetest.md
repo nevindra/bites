@@ -822,13 +822,21 @@ func (b *Broker) Settle()
 
 Settle returns once the bus is idle: no payload is queued and none is being delivered, under `Async`. It is how a test asserts that something did not arrive without a real-time wait: publish, `Settle`, then ask the receiving side (`WS.Quiet`, a counter the subscriber would have bumped). It waits for every delivery queued before the call and for the deliveries those publish in turn, since it returns only when nothing is queued or running; a chain that never ends, or a publisher on another goroutine that keeps publishing, keeps it waiting. Without `Async` delivery has finished when Publish returns, so Settle returns at once. It does not wait for what a delivery causes after its callback returned: a frame the Topic wrote to a socket still travels through the in-memory connection, which [`WS.Quiet`](#bitetestwsquiet) and [`WS.Pending`](#bitetestwspending) wait for with a ping, so call `Settle` first and `Quiet` after it. `Gap` callbacks run on the caller of `Gap` and are not deliveries. Called from inside a subscription's callback under `Async` it panics, because it would wait for its own delivery; call it from the test's goroutine, after the Publish that started the chain.
 
+### `bitetest.Broker.FailSubscriptions`
+
+```go
+func (b *Broker) FailSubscriptions(err error)
+```
+
+FailSubscriptions tells every live subscription on the bus that the Broker can no longer deliver it, as a real broker does when it is closed or its credential is revoked: each subscription's `Fail` runs once with `err`, on the calling goroutine, and the subscription delivers nothing more (its `stop` stays safe to call). A nil `err` is `bites.ErrBrokerClosed`. A Topic closes its Sockets with 1011 in answer and the next Socket to join subscribes again, which is what a test of that path asserts. Subscriptions made afterwards are live.
+
 ### `bitetest.Broker.Subscribe`
 
 ```go
-func (b *Broker) Subscribe(name string, deliver func([]byte), gap func()) (stop func())
+func (b *Broker) Subscribe(name string, s bites.Subscriber) (stop func())
 ```
 
-Subscribe registers `deliver` and `gap` for `name`; `stop` ends the subscription and forgets it, so the Broker holds nothing of a Topic that has stopped. A Topic calls it; a test does not.
+Subscribe registers the functions of `s` for `name`; `stop` ends the subscription and forgets it, so the Broker holds nothing of a Topic that has stopped, and may be called more than once. A Topic calls it; a test does not. The Broker has no `Listening`: it has no connection to keep, so it does not implement `bites.BrokerReadiness`.
 
 ## Conformance suites
 
@@ -912,12 +920,3 @@ func TestBroker(t *testing.T, s BrokerSuite)
 
 TestBroker checks a [`bites.Broker`](./websocket.md#broker): `Accepts` is nil for a name it carries and an error for one it cannot; a Publish reaches a subscription on a peer and on the publishing Broker, every subscription exactly once; one publisher's payloads arrive in the order of its calls, and two publishers at once lose nothing; names are separate streams; each payload given to `deliver` is its own bytes, unchanged when the publisher reuses its slice, when a subscriber writes on its copy and when later payloads arrive; `stop` ends its subscription and no other; and the payload limit is an error that names it and sends nothing. The payloads are JSON, as a Topic's are, so a Broker that carries only text is checked fairly. A `gap` is not tested, since the suite cannot make a Broker lose its connection.
 
-### `bitetest.TestJobLock`
-
-```go
-func TestJobLock(t *testing.T, newLock func(t *testing.T) bites.JobLock)
-```
-
-TestJobLock checks a [`bites.JobLock`](./app.md#joblock): a key nobody holds is claimed, a held key is refused with `(false, nil)`, a claim holds until its `ttl` has passed and no longer, nothing releases it before then, each claim has the `ttl` it was made with, keys never share a claim (case and a trailing space included), any text is a key (Unicode, punctuation and 200 bytes), a done context claims nothing and returns its error, and `Claim` is atomic for a key under concurrent callers (60 rounds of 8 callers, exactly one of them claiming). The `ttl` is judged on `bites.Now(ctx)`: the suite gives every call a context of an app on a `bitetest.Clock` and moves it with `Advance`, so it never sleeps and a store that reads its own clock fails at once. A nil `newLock` fails the test.
-
-Guide: [testing](../guide/testing.md#testing-a-store-you-wrote). Decision: [ADR 0092](../adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-a-job-lock-lets-one-instance-run-each-occurrence.md), [ADR 0086](../adr/0086-a-store-is-held-to-its-interface-by-a-conformance-suite-in-bitetest.md).

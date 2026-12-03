@@ -55,7 +55,8 @@ func registerJobs(c *pgjobs.Client[[if .Auth]], deliverReset, deliverVerificatio
 func backgroundServices(j *Jobs) []bites.Service {
 	return []bites.Service{
 		j.Client.Service(),
-		// bites.Cron("nightly-report", "0 3 * * *", loc, nightlyReport),
+		// bites.Cron("nightly-report", "0 3 * * *", loc, nightlyReport) runs on every instance that
+		// serves it; a schedule that must run once across instances is a Kind.Cron above.
 	}
 }
 [[- if .Auth]]

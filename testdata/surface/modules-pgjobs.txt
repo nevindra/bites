@@ -1,0 +1,149 @@
+const DefaultKeepCompleted
+const DefaultKeepFailed
+const DefaultLease
+const DefaultMaxAttempts
+const DefaultPollEvery
+const DefaultQueue
+const DefaultTable
+const DefaultTimeout
+const DefaultWorkers
+const MaxArgs
+const MaxUniqueKey
+const StateAvailable State
+const StateCancelled State
+const StateCompleted State
+const StateFailed State
+const StateRunning State
+field Count.Jobs int
+field Count.Queue string
+field Count.State State
+field EnqueueOptions.ConcurrencyKey string
+field EnqueueOptions.Delay time.Duration
+field EnqueueOptions.MaxAttempts int
+field EnqueueOptions.Priority int
+field EnqueueOptions.Queue string
+field EnqueueOptions.RunAt time.Time
+field EnqueueOptions.UniqueKey string
+field Enqueued.Duplicate bool
+field Enqueued.ID ID
+field Job.Args T
+field Job.Attempt int
+field Job.ConcurrencyKey string
+field Job.CreatedAt time.Time
+field Job.ID ID
+field Job.Kind string
+field Job.MaxAttempts int
+field Job.Priority int
+field Job.Queue string
+field Job.ScheduledAt time.Time
+field Job.UniqueKey string
+field KindOptions.Backoff func(attempt int) time.Duration
+field KindOptions.MaxAttempts int
+field KindOptions.MaxRunningPerKey int
+field KindOptions.Queue string
+field KindOptions.Timeout time.Duration
+field ListOptions.Before ID
+field ListOptions.Kind string
+field ListOptions.Limit int
+field ListOptions.Queue string
+field ListOptions.State State
+field Options.Clock bites.Clock
+field Options.DB DB
+field Options.KeepCompleted time.Duration
+field Options.KeepFailed time.Duration
+field Options.Lease time.Duration
+field Options.Log *slog.Logger
+field Options.Notify Notifier
+field Options.Observers []Observer
+field Options.PollEvery time.Duration
+field Options.Queues map[string]int
+field Options.Table string
+field Outcome.Err error
+field Outcome.Lost bool
+field Outcome.Next time.Time
+field Outcome.Panicked bool
+field Outcome.Released bool
+field Outcome.Snoozed bool
+field Outcome.State State
+field Outcome.Took time.Duration
+field Paused.Queue string
+field Paused.Reason string
+field Paused.Since time.Time
+field Record.Args []byte
+field Record.Attempt int
+field Record.AttemptedAt time.Time
+field Record.ConcurrencyKey string
+field Record.CreatedAt time.Time
+field Record.FinishedAt time.Time
+field Record.ID ID
+field Record.Kind string
+field Record.LastError string
+field Record.LeaseUntil time.Time
+field Record.MaxAttempts int
+field Record.Priority int
+field Record.Queue string
+field Record.RunAt time.Time
+field Record.ScheduledAt time.Time
+field Record.State State
+field Record.Trace bites.Trace
+field Record.UniqueKey string
+func DefaultBackoff(attempt int) time.Duration
+func Fail(err error) error
+func New(o Options) *Client
+func ParseID(s string) (ID, error)
+func Register[T any](c *Client, name string, handle func(ctx context.Context, job Job[T]) error, opts ...KindOptions) *Kind[T]
+func Snooze(d time.Duration) error
+method Client.Cancel func(ctx context.Context, id ID) error
+method Client.Counts func(ctx context.Context) ([]Count, error)
+method Client.Get func(ctx context.Context, id ID) (Record, error)
+method Client.List func(ctx context.Context, o ListOptions) ([]Record, error)
+method Client.Migrations func() migrate.Set
+method Client.Pause func(ctx context.Context, queue, reason string) error
+method Client.Pauses func(ctx context.Context) ([]Paused, error)
+method Client.Prune func(ctx context.Context) (int, error)
+method Client.Resume func(ctx context.Context, queue string) error
+method Client.Retry func(ctx context.Context, id ID) error
+method Client.Service func() bites.Service
+method Client.Work func(ctx context.Context) (int, error)
+method DB.Begin func(ctx context.Context) (pgx.Tx, error)
+method DB.Exec func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+method DB.Query func(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+method DB.QueryRow func(ctx context.Context, sql string, args ...any) pgx.Row
+method ID.MarshalText func() ([]byte, error)
+method ID.String func() string
+method ID.UnmarshalText func(b []byte) error
+method Job.Complete func(ctx context.Context, tx pgx.Tx) error
+method Job.Fence func(ctx context.Context, tx pgx.Tx) error
+method Kind.Cron func(name, spec string, loc *time.Location, args T)
+method Kind.Enqueue func(ctx context.Context, q Querier, args T, opts ...EnqueueOptions) (Enqueued, error)
+method Kind.Every func(name string, interval time.Duration, args T)
+method Kind.Name func() string
+method Notifier.PublishTx func(ctx context.Context, tx interface { Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) }, name string, payload []byte) error
+method Notifier.Subscribe func(name string, s bites.Subscriber) (stop func())
+method Observer.End func(ctx context.Context, job Record, out Outcome)
+method Observer.Start func(ctx context.Context, job Record) context.Context
+method Querier.Exec func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+method Querier.QueryRow func(ctx context.Context, sql string, args ...any) pgx.Row
+type Client struct
+type Count struct
+type DB interface
+type EnqueueOptions struct
+type Enqueued struct
+type ID [16]byte
+type Job[T any] struct
+type KindOptions struct
+type Kind[T any] struct
+type ListOptions struct
+type Notifier interface
+type Observer interface
+type Options struct
+type Outcome struct
+type Paused struct
+type Querier interface
+type Record struct
+type State string
+var ErrFinished error
+var ErrLost
+var ErrNotFound error
+var ErrRunning error
+var ErrStopping

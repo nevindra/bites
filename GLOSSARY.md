@@ -201,8 +201,12 @@ Where a client's mistake is, as the `location` of an entry in a 400's `errors`: 
 _Avoid_: field path, JSON pointer
 
 **Middleware**:
-A function that wraps the rest of the chain: it sees a Request view, calls `next.Call(ctx)` or does not, and returns a Response value. App middleware runs before routing; group and route middleware after it.
+A value whose `Serve` wraps the rest of the chain: it sees a Request view, calls `next.Call(ctx)` or does not, and returns a Response value; a function becomes one with `MiddlewareFunc`. App middleware runs before routing; group and route middleware after it.
 _Avoid_: filter, interceptor, handler wrapper, hook
+
+**MiddlewareInfo**:
+What a Middleware states about itself through its `Describe` method: a `Name` for refusals, the statuses it may answer (into the API document) and its `Place` (`AnyScope`, `AppOnly`, `NotOnApp`). The first-party middleware state theirs the same way, and `Wrap` keeps it when a middleware is wrapped in a function ([ADR 0022](docs/adr/0022-middleware-sees-a-request-view-and-returns-a-response-value.md)). Not a Declaration, which is a pg statement.
+_Avoid_: declaration, middleware metadata, annotation
 
 **RouteInfo**:
 The copy of a route's identity (method, pattern with its groups' prefixes, operation ID, tags, whether it is a WebSocket or a Static route, and which built-in route it is, if one) that Registration gives the function of `UseEach`, which returns the Middleware for that route, none, or a refusal. It is how a middleware learns its route, since app middleware runs before the match ([ADR 0048](docs/adr/0048-groups-and-the-order-things-run-in.md)).
@@ -348,6 +352,14 @@ _Avoid_: bridge, adapter, wrap
 A feature with a third-party dependency, or one most applications do not need, kept in its own Go module under `modules/` so the core never imports it ([ADR 0070](docs/adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)).
 _Avoid_: plugin, extension, contrib
 
+**Pin**:
+The version a module's `go.mod` requires of the core, or of a module beside it: a pseudo-version of a pushed commit between releases, and the release version once `cmd/release -pin` has written it. It is what an application resolves, and `GOWORK=off` builds against it ([ADR 0070](docs/adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)).
+_Avoid_: lock, replace, version bump
+
+**Surface**:
+The exported names of a package, with the methods and fields of its exported types, as `testdata/surface/<package>.txt` records them; a name added, removed or changed fails `surface_test.go` until the file is rewritten with `BITES_SURFACE_UPDATE=1`.
+_Avoid_: API snapshot, public API list
+
 **Inbox**:
 The value a WebSocket route returns on upgrade, holding that socket's state and the functions called with its messages and its close.
 _Avoid_: session (Session means a cookie session, from milestone 3), handlers, connection, client
@@ -385,16 +397,12 @@ A Service that runs one function on its own goroutine for the life of the app, m
 _Avoid_: daemon, background job
 
 **Cron job**:
-A Service made with `bites.Cron` that calls a function at the times of a cron spec read in a time zone the application names, on the app's clock; `bites.Every` is the one for an interval. A time of day is run once through the nights the zone's offset changes, and a run that is still going or a time that passed in a pause is skipped and logged ([ADR 0092](docs/adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-a-job-lock-lets-one-instance-run-each-occurrence.md)).
+A Service made with `bites.Cron` that calls a function at the times of a cron spec read in a time zone the application names, on the app's clock; `bites.Every` is the one for an interval. A time of day is run once through the nights the zone's offset changes, and a run that is still going or a time that passed in a pause is skipped and logged; it runs on every instance that registers it, and a schedule that must run once across instances is a `pgjobs` Kind.Cron ([ADR 0092](docs/adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-a-job-lock-lets-one-instance-run-each-occurrence.md)).
 _Avoid_: scheduler, timer, task
 
 **Occurrence**:
-One time a Cron job is due, named by its due instant: `ScheduledAt(ctx)` inside a run, and the key a Job lock claims (`name@<Unix seconds>`).
+One time a Cron job is due, named by its due instant: `ScheduledAt(ctx)` inside a run, and the key an idempotent write of the run is made on.
 _Avoid_: tick, firing, execution
-
-**Job lock**:
-A `JobLock` with one method, `Claim`, that says whether this instance is the one to run an occurrence: held for its ttl and never released, so at most one run for each occurrence across instances, and a store that fails skips it. It is not a lease, so a job that must happen exactly once is made safe to run twice. `bites.NewMemoryJobLock` is the one of a process, and `bitetest.TestJobLock` holds another to the interface.
-_Avoid_: mutex, distributed lock, lease
 
 **Job**:
 One piece of work kept in Postgres by the `pgjobs` module until it has run: a row with its Job kind, its arguments as JSON, its state (available, running, completed, failed, cancelled), its attempts and its last error. It is enqueued in the transaction of the write it belongs to, so it exists exactly when that write does, and it runs at least once ([ADR 0095](docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md)). A Cron job keeps nothing; a Job is kept. A test reads the Jobs a handler enqueued and runs them on the real table with `pgjobstest.Enqueued` and `pgjobstest.RunDue`; there is no in-memory queue.
@@ -409,7 +417,7 @@ A name in `pgjobs.Options.Queues` with how many of its Jobs one instance runs at
 _Avoid_: channel, topic, pool
 
 **Lease**:
-The time a worker holds a running Job before another may take it: set when the Job is claimed and extended by the worker's heartbeat every third of it. A lease that runs out because its instance died gives the Job back to the queue, which is why a Job runs at least once. A Job lock is not a lease.
+The time a worker holds a running Job before another may take it: set when the Job is claimed and extended by the worker's heartbeat every third of it. A lease that runs out because its instance died gives the Job back to the queue, which is why a Job runs at least once.
 _Avoid_: lock, visibility timeout, reservation
 
 **Fence**:
@@ -445,7 +453,7 @@ What carries a Topic's messages between the instances of an application ([ADR 00
 _Avoid_: bus, pubsub, message queue, hub
 
 **Conformance suite**:
-A function of `bitetest` (`TestRateLimitStore`, `TestSessionStore`, `TestOwnerSessionStore`, `TestIdempotencyStore`, `TestBroker`, `TestJobLock`) that a store's or a Broker's own test calls to hold it to the promises of its interface's doc comment, one subtest each ([ADR 0086](docs/adr/0086-a-store-is-held-to-its-interface-by-a-conformance-suite-in-bitetest.md)).
+A function of `bitetest` (`TestRateLimitStore`, `TestSessionStore`, `TestOwnerSessionStore`, `TestIdempotencyStore`, `TestBroker`) that a store's or a Broker's own test calls to hold it to the promises of its interface's doc comment, one subtest each ([ADR 0086](docs/adr/0086-a-store-is-held-to-its-interface-by-a-conformance-suite-in-bitetest.md)).
 _Avoid_: contract test, compliance test, TCK
 
 **Gap**:
@@ -469,7 +477,7 @@ _Avoid_: unexpected request, unmatched request, leaked call
 ## Storing files
 
 **Store**:
-`storage.Store`: where an application keeps files, an interface of `Put`, `Open`, `Stat`, `Delete`, `Copy` and `List` that every disk keeps the same promises of; an object is named by a key and its content type is the type of the key's extension.
+`storage.Store`: where an application keeps files, an interface of `Put`, `Open`, `Stat`, `Delete` and `List` that every disk keeps the same promises of (more is an optional interface such as `Presigner` and `Copier`); an object is named by a key and stored with the content type, Cache-Control and metadata `PutOptions` gave, or the type of the key's extension when none was.
 _Avoid_: bucket (that is S3's), filesystem, blob store, Drive
 
 **Disk**:
@@ -659,7 +667,7 @@ The kind of credential the API document says a route needs (`bearerAuth`, `basic
 _Avoid_: auth type, security definition (OpenAPI 2's word)
 
 **Auth Provider**:
-A Provider the framework knows reads a credential, because `BearerAuth`, `BasicAuth`, `APIKeyAuth`, `CustomAuth` or `AnyAuth` made it: the API document states its scheme, `AnyAuth` can offer it among others, and an `Opt` field can make it optional ([ADR 0069](docs/adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)).
+A Provider the framework knows reads a credential, because `BearerAuth`, `BasicAuth`, `APIKeyAuth`, `CustomAuth` or `AnyAuth` made it, typed `AuthProvider[T, D]`, which nothing else can make: the API document states its scheme, `AnyAuth` can offer it among others, and an `Opt` field can make it optional ([ADR 0069](docs/adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)).
 _Avoid_: authenticator, auth middleware, guard
 
 **Optional credential**:

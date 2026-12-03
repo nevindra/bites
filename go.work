@@ -1,0 +1,30 @@
+go 1.27.4
+
+use (
+	.
+	./bench
+	./examples/chat
+	./examples/shop
+	./modules/brotli
+	./modules/cache
+	./modules/config
+	./modules/docsui
+	./modules/httpclient
+	./modules/jwt
+	./modules/natsbroker
+	./modules/otel
+	./modules/password
+	./modules/pg
+	./modules/pgcache
+	./modules/pgjobs
+	./modules/pgmigrate
+	./modules/pgnotify
+	./modules/pgratelimit
+	./modules/pgsession
+	./modules/rediscache
+	./modules/redisratelimit
+	./modules/redissession
+	./modules/storage
+	./modules/zstd
+	./specs
+)

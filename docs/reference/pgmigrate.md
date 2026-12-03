@@ -44,4 +44,4 @@ type DB interface {
 }
 ```
 
-DB is what `Run` applies migrations through: a `*pgxpool.Pool`, or a `*pgx.Conn`.
+DB is what `Run` applies migrations through: the one method it calls, `Begin`, since each version is a transaction of its own and its advisory lock (`pg_advisory_xact_lock`) ends with it, so no pooled connection has to be held. A `*pgxpool.Pool`, a `*pgx.Conn` and a `pg.DB` all satisfy it. `Run` takes it as an argument: there is no Options.

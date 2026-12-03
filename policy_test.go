@@ -25,7 +25,7 @@ type polUser struct {
 }
 
 // polToken is a token store: "ada" is an admin, "bob" is not, anything else is not a credential.
-func polBearer(calls *atomic.Int64) func(context.Context, bites.Request, struct{}) (polUser, error) {
+func polBearer(calls *atomic.Int64) bites.AuthProvider[polUser, struct{}] {
 	return bites.BearerAuth(func(_ context.Context, tok string) (polUser, error) {
 		if calls != nil {
 			calls.Add(1)

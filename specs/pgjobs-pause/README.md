@@ -2,7 +2,9 @@
 
 **QueuePause.tla models a `Client.Pause` of a queue racing the claim statements of every instance, under READ COMMITTED, so that once Pause has returned no claim of the queue commits a job ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 9074bcd (2026-12-03)
+Last verified against the code: e0aa12a (2026-12-03)
+
+Read again after `Options.Pool` became `Options.DB`, a field renamed and typed as an interface: `claim` and `Pause` run the same statements in the same order, so the model is unchanged.
 
 Sources: `modules/pgjobs/pgjobs.go` (buildQueries), `modules/pgjobs/service.go` (Client.claim), `modules/pgjobs/admin.go` (Client.Pause)
 

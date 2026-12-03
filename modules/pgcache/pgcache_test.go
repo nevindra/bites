@@ -11,10 +11,27 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nevindra/bites/modules/cache"
 	"github.com/nevindra/bites/modules/cache/cachetest"
 	"github.com/nevindra/bites/modules/pgcache"
+)
+
+// pgDB has the four methods of modules/pg's DB (which this module does not import), so what
+// satisfies it, such as the transaction of pgtest.Begin, is accepted as the DB of an Options.
+type pgDB interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+var (
+	_ pgcache.DB = (*pgxpool.Pool)(nil)
+	_ pgcache.DB = pgx.Tx(nil)
+	_ pgcache.DB = pgDB(nil)
 )
 
 var ctx = context.Background()
@@ -40,7 +57,7 @@ func newStore(t *testing.T, o pgcache.Options) (*pgcache.Store, *pgxpool.Pool, s
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	o.Pool = pool
+	o.DB = pool
 	o.Table = fmt.Sprintf("t_cache_%d_%d", os.Getpid(), tableSeq.Add(1))
 	if o.Log == nil {
 		o.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -80,11 +97,11 @@ func TestNewRefusesWhatCannotWork(t *testing.T) {
 		}()
 		pgcache.New(o)
 	}
-	check("pgcache.New: Pool is nil: give the application's *pgxpool.Pool", pgcache.Options{})
+	check("pgcache.New: DB is nil: give the application's *pgxpool.Pool", pgcache.Options{})
 	pool, _ := pgxpool.New(ctx, "postgres://u@127.0.0.1:1/x") // lazy: connects nothing
 	defer pool.Close()
-	check(`Table "a-b" is not a plain identifier: give letters, digits and underscores, not starting with a digit, at most 50 bytes, or leave it empty for "bites_cache"`, pgcache.Options{Pool: pool, Table: "a-b"})
-	check("SweepEvery is -1s, which is not a time", pgcache.Options{Pool: pool, SweepEvery: -time.Second})
+	check(`Table "a-b" is not a plain identifier: give letters, digits and underscores, not starting with a digit, at most 50 bytes, or leave it empty for "bites_cache"`, pgcache.Options{DB: pool, Table: "a-b"})
+	check("SweepEvery is -1s, which is not a time", pgcache.Options{DB: pool, SweepEvery: -time.Second})
 }
 
 func TestTheSweepDeletesExpiredRowsOnTheAppClockAndTheServiceStartsOnce(t *testing.T) {
@@ -120,7 +137,7 @@ func TestTheServiceRefusesToStartOnATableBehindItsMigrations(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	st := pgcache.New(pgcache.Options{Pool: pool, Table: fmt.Sprintf("t_behind_%d", os.Getpid())})
+	st := pgcache.New(pgcache.Options{DB: pool, Table: fmt.Sprintf("t_behind_%d", os.Getpid())})
 	err = st.Service().Start(ctx)
 	if err == nil {
 		t.Fatal("the Service started on a database without its table")
@@ -139,7 +156,7 @@ func TestTwoStoresOnOneTableShareTheirEntriesAndNeverBothTakeALock(t *testing.T)
 		t.Fatal(err)
 	}
 	defer other.Close()
-	b := pgcache.New(pgcache.Options{Pool: other, Table: table})
+	b := pgcache.New(pgcache.Options{DB: other, Table: table})
 	c, _ := cachetest.Context(t)
 	ca, cb := cache.New(cache.Options{Store: a}), cache.New(cache.Options{Store: b})
 	for round := range 40 {
@@ -173,7 +190,7 @@ func BenchmarkGet(b *testing.B) {
 	}
 	defer pool.Close()
 	table := fmt.Sprintf("t_cache_bench_%d", os.Getpid())
-	st := pgcache.New(pgcache.Options{Pool: pool, Table: table})
+	st := pgcache.New(pgcache.Options{DB: pool, Table: table})
 	if err := pgcache.ApplyForTest(ctx, pool, st.Migrations()); err != nil {
 		b.Fatal(err)
 	}
@@ -190,4 +207,20 @@ func TestTheStoreHoldsTheLockSpec(t *testing.T) {
 		st, _, _ := newStore(t, pgcache.Options{})
 		return st
 	})
+}
+
+func TestTheServiceIsNamedByItsTableSoTwoTablesRegisterAndTwoStoresOfOneTableShareAName(t *testing.T) {
+	pool, err := pgxpool.New(ctx, "postgres://u@127.0.0.1:1/none")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if got := pgcache.New(pgcache.Options{DB: pool}).Service().Name; got != "pgcache/"+pgcache.DefaultTable {
+		t.Fatalf("the default table's Service is named %q", got)
+	}
+	a := pgcache.New(pgcache.Options{DB: pool, Table: "t_a"}).Service().Name
+	b := pgcache.New(pgcache.Options{DB: pool, Table: "t_b"}).Service().Name
+	if a != "pgcache/t_a" || b != "pgcache/t_b" {
+		t.Fatalf("Services are named %q and %q, want pgcache/t_a and pgcache/t_b", a, b)
+	}
 }

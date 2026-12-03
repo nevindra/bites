@@ -416,9 +416,9 @@ var SniffedTypes = sniff.Types
 //		return err
 //	}
 //	if typ != "image/png" {
-//		return &bites.StatusError{Status: 400, Message: "the file must be a PNG"}
+//		return bites.BadRequest("the file must be a PNG")
 //	}
-//	_, err = store.Put(ctx, key, whole)
+//	_, err = store.Put(ctx, key, whole, storage.PutOptions{})
 //
 // Only the first 512 bytes are buffered, never the file. A file shorter than that is read whole.
 // A read error is returned with the type application/octet-stream and a reader that yields what

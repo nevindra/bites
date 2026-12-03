@@ -2,7 +2,9 @@
 
 **CacheLock.tla models the instances of an application that take one `cache.Cache` lock in a Store they share, each with a token and a ttl on the app's clock, a holder that outlives its ttl and a Release by token only ([ADR 0105](../../docs/adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 62f255d (2026-12-03)
+Last verified against the code: e0aa12a (2026-12-03)
+
+Read again for the redesign that renamed `pgcache.Options.Pool` to `DB` (a local interface of `Exec` and `QueryRow`): `Store.Add` and `Store.DeleteIf` run the same single statements as before, so the steps the spec models are unchanged. A `DB` that is a transaction would make a taken lock visible to other instances only at its commit, which the spec does not model; the `Options.DB` doc says to give a pool or a connection, never a transaction.
 
 Sources: `modules/cache/lock.go` (Cache.Lock, Lock.Release), `modules/pgcache/pgcache.go` (Store.Add, Store.DeleteIf), `modules/rediscache/rediscache.go` (Store.Add, Store.DeleteIf), `modules/cache/memory.go` (Memory.Add, Memory.DeleteIf)
 

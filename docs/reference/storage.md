@@ -9,7 +9,7 @@
 ```go
 store, err := storage.NewLocal("var/uploads", storage.LocalOptions{})
 
-obj, err := store.Put(ctx, "avatars/42.png", in.Body, storage.Unknown) // in.Body is a bites.BodyReader
+obj, err := store.Put(ctx, "avatars/42.png", in.Body, storage.PutOptions{ContentType: "image/png"}) // in.Body is a bites.BodyReader
 f, err := storage.File(ctx, store, "avatars/42.png")                   // return f from a handler
 ```
 
@@ -17,20 +17,19 @@ f, err := storage.File(ctx, store, "avatars/42.png")                   // return
 
 ```go
 type Store interface {
-	Put(ctx context.Context, key string, r io.Reader, size int64) (Object, error)
+	Put(ctx context.Context, key string, r io.Reader, o PutOptions) (Object, error)
 	Open(ctx context.Context, key string) (io.ReadSeekCloser, error)
 	Stat(ctx context.Context, key string) (Object, error)
 	Delete(ctx context.Context, key string) error
-	Copy(ctx context.Context, from, to string) error
 	List(ctx context.Context, o ListOptions) (Page, error)
 }
 ```
 
-Where an application keeps files. Every disk implements it with the same promises, held by `storagetest.TestStore`. A key that breaks the rules is `ErrInvalidKey` before the disk is touched; a call stops when its context is done; a Store is safe for concurrent use.
+Where an application keeps files; the least a disk must do. Anything beyond it is an optional interface the application asserts (`Presigner`, `Copier`), never a method added to `Store`. Every disk implements it with the same promises, held by `storagetest.TestStore`. A key that breaks the rules is `ErrInvalidKey` before the disk is touched; a call stops when its context is done; a Store is safe for concurrent use.
 
 ### `storage.Store.Put`
 
-`Put(ctx, key, r, size)` writes the bytes of `r` under `key`, replacing what the key held, and returns the Object as stored. Nothing is visible under the key until the whole body has been written: a failed Put leaves the old object, or none. `size` is the exact number of bytes `r` holds, or `storage.Unknown`. A known size over the disk's `MaxSize` is `ErrTooLarge` before a byte is read; a reader that holds more or fewer bytes than `size` is `ErrSizeMismatch` and nothing is stored; with `Unknown` the disk reads up to `MaxSize` and a longer body is `ErrTooLarge`; any other negative size is an error that says to give the byte count. The body is streamed: Local, and S3 with a known size, hold a buffer of 32 KiB, S3 with `Unknown` 8 MiB, Memory the object. A content type is not stored; it is the type of the key's extension.
+`Put(ctx, key, r, o)` writes the bytes of `r` under `key` with the type and headers `o` says, replacing what the key held (the bytes and everything stored with them), and returns the Object as stored. Nothing is visible under the key until the whole body has been written: a failed Put leaves the old object, or none. See `PutOptions` for each field; the zero `PutOptions` is a body of unknown size with the type of the key's extension. A field a disk cannot keep is an error that names it. The body is streamed: Local, and S3 with a known `Size`, hold a buffer of 32 KiB, S3 with an unknown `Size` 8 MiB, Memory the object.
 
 ### `storage.Store.Open`
 
@@ -38,15 +37,43 @@ Where an application keeps files. Every disk implements it with the same promise
 
 ### `storage.Store.Stat`
 
-`Stat(ctx, key)` returns the object's size, modification time and ETag without reading its bytes, or `ErrNotFound`.
+`Stat(ctx, key)` returns the object's size, modification time, ETag, content type, Cache-Control and metadata without reading its bytes, or `ErrNotFound`.
 
 ### `storage.Store.Delete`
 
 `Delete(ctx, key)` removes the object. A key that holds none is not an error: it says "make it not exist", and it does not.
 
-### `storage.Store.Copy`
+### `storage.Copy`
 
-`Copy(ctx, from, to)` writes the object at `from` under `to`, replacing what `to` held; `from` must exist (`ErrNotFound` otherwise). S3 copies inside the store without moving the bytes, up to 5 GiB.
+```go
+func Copy(ctx context.Context, s Store, from, to string) error
+```
+
+Writes the object at `from` under `to` with its bytes, content type, Cache-Control and metadata, replacing what `to` held; `from` must exist (`ErrNotFound` otherwise). It uses the disk's `Copier` when it has one (S3 copies inside the store without moving the bytes, up to 5 GiB; Memory copies under its lock) and otherwise reads with `Open` and writes with `Put`, so the application pays the transfer. Both keys are checked before the disk is touched.
+
+### `storage.Copier`
+
+```go
+type Copier interface {
+	Copy(ctx context.Context, from, to string) error
+}
+```
+
+Implemented by a disk that copies an object itself (S3 and Memory). Call the function `storage.Copy`, which uses it, and do not assert it. `Copy` keeps the bytes, content type, Cache-Control and metadata.
+
+### `storage.PutOptions`
+
+```go
+type PutOptions struct {
+	Size         int64
+	ContentType  string
+	CacheControl string
+	Metadata     map[string]string
+	IfNoneMatch  bool
+}
+```
+
+What `Put` stores with the bytes; the zero value is a body of unknown size, stored with the type of the key's extension and no other header. `Size` is the exact number of bytes the reader holds, or 0 when that is not known: 0 means unknown and not empty (an empty body is stored the same with either; only the check that the reader really was empty is lost). A size over `MaxSize` is `ErrTooLarge` before a byte is read; a reader with more or fewer bytes than a `Size` above 0 is `ErrSizeMismatch` and nothing is stored; with 0 the disk reads up to `MaxSize`; a negative `Size` is refused. `ContentType` is the media type served with the object and must parse as one; empty stores the type of the key's extension, or `application/octet-stream`, so an object has a type after every `Put`. `CacheControl` is stored and sent by `File`, at most 1024 bytes with no control character. `Metadata` keys are 1 to 64 bytes of lowercase letters, digits and `-` (an uppercase key is refused, not changed) and values printable ASCII, 2048 bytes together. `IfNoneMatch` makes the `Put` create-only: a key that holds an object is `ErrExists` and nothing is written. Every refusal names the field (`PutOptions.Metadata key "Upper" is not allowed: ...`) and happens before the body is read. A `Put` over a key replaces the type, Cache-Control and metadata along with the bytes.
 
 ### `storage.Store.List`
 
@@ -102,14 +129,17 @@ A request the client makes against the store itself. `Method` is `GET` or `PUT`.
 
 ```go
 type Object struct {
-	Key     string
-	Size    int64
-	ModTime time.Time
-	ETag    string
+	Key          string
+	Size         int64
+	ModTime      time.Time
+	ETag         string
+	ContentType  string
+	CacheControl string
+	Metadata     map[string]string
 }
 ```
 
-What a disk knows of a stored object. `ETag` identifies this content of the key: it changes when the object is replaced and is the same on every read of it. It is opaque and has no quotes; its form depends on the disk, so compare two ETags of one disk and do not read one. On S3 the `ModTime` of the Object that `Put` returns is the time of the store's answer; `Stat` has the store's own.
+What a disk knows of a stored object. `Put` and `Stat` fill every field; `List` fills `Key`, `Size`, `ModTime` and `ETag` only. `ContentType` is the media type stored with the object, empty only for an object written by something that stored none (a file put in a Local directory by hand), for which `File` sends the type of the key's extension. `Metadata` is a copy: changing it changes nothing. `ETag` identifies this content of the key: it changes when the object is replaced and is the same on every read of it. It is opaque and has no quotes; its form depends on the disk, so compare two ETags of one disk and do not read one. On S3 the `ModTime` of the Object that `Put` returns is the time of the store's answer; `Stat` has the store's own.
 
 ### `storage.ListOptions`
 
@@ -140,11 +170,15 @@ One page of a listing, in the order of the keys as bytes. Every key in `Objects`
 func File(ctx context.Context, s Store, key string) (bites.File, error)
 ```
 
-The answer of a handler that serves the object at `key`: a `bites.File` with its size, modification time and ETag, so ranges, `If-None-Match`, `If-Modified-Since` and `HEAD` are answered by the core and a 304 or a HEAD reads nothing from the store. The body is opened only when one is sent, with the request's context. The content type is the type of the key's extension, or `application/octet-stream`; set `ContentType` on the result to say another and `Attachment` to make the browser save the file. A key that holds no object is `ErrNotFound` (404) and a key that breaks the rules is `ErrInvalidKey` (400). The store is asked twice, by `Stat` now and by `Open` when the body is sent; an object replaced between them fails that one answer with `ErrChanged`.
+The answer of a handler that serves the object at `key`: a `bites.File` with its size, modification time and ETag, so ranges, `If-None-Match`, `If-Modified-Since` and `HEAD` are answered by the core and a 304 or a HEAD reads nothing from the store. The body is opened only when one is sent, with the request's context. The content type and Cache-Control are the ones stored with the object; an object with no stored type (one put in a Local directory by hand) gets the type of the key's extension, or `application/octet-stream`. Set `ContentType` on the result to say another and `Attachment` to make the browser save the file. A key that holds no object is `ErrNotFound` (404) and a key that breaks the rules is `ErrInvalidKey` (400). The store is asked twice, by `Stat` now and by `Open` when the body is sent; an object replaced between them fails that one answer with `ErrChanged`.
 
-### `storage.Unknown`
+### `storage.MaxMetadataSize`
 
-`const Unknown int64 = -1`: the size to give `Put` when the reader's length is not known (a chunked upload). The disk then reads up to its `MaxSize` and fails with `ErrTooLarge` past it.
+`const MaxMetadataSize = 2048`: the most bytes the keys and values of `PutOptions.Metadata` hold together, the limit of S3.
+
+### `storage.MaxCacheControlLength`
+
+`const MaxCacheControlLength = 1024`: the most bytes `PutOptions.CacheControl` has.
 
 ### `storage.MaxKeyLength`
 
@@ -186,9 +220,13 @@ An object over the disk's `MaxSize`, a 413 whose message is `file too large`. It
 
 A key on Local or Memory that is also the folder of another (`a` and `a/b`), which a file system cannot hold and S3 can: a 409. Keep keys portable by never using one as the folder of another.
 
+### `storage.ErrExists`
+
+A `Put` with `IfNoneMatch` found an object under the key: a 409 whose message is `the file already exists`. Nothing was written.
+
 ### `storage.ErrSizeMismatch`
 
-The reader of a `Put` held another number of bytes than the size given. It carries no status: the size came from the application, so it is a 500 and a log line.
+The reader of a `Put` held another number of bytes than `PutOptions.Size`. It carries no status: the size came from the application, so it is a 500 and a log line.
 
 ### `storage.ErrChanged`
 
@@ -240,7 +278,7 @@ type LocalOptions struct {
 
 ### `storage.Local`
 
-A disk that keeps objects as files in one directory: the key `a/b.png` is the file `b.png` in the folder `a`. It opens the directory as an `os.Root`, so a name that leaves it, a symbolic link that points out included, is refused by the operating system. `Put` writes a temporary file in the target's folder (named `.put-...`), writes it to disk and renames it over the key; a crash leaves a `.put-` file that no listing shows. Files are created `0640`, folders `0750`. A key that is also a folder is `ErrConflict`. `Delete` leaves an emptied folder. `List` is in the order of the keys as bytes whatever the file system's order is, and holds one folder's listing for each level of depth. It implements `Store` and `Presigner`.
+A disk that keeps objects as files in one directory: the key `a/b.png` is the file `b.png` in the folder `a`. It opens the directory as an `os.Root`, so a name that leaves it, a symbolic link that points out included, is refused by the operating system. `Put` writes a temporary file in the target's folder (named `.put-...`), writes it to disk and renames it over the key; a crash leaves a `.put-` file that no listing shows. Files are created `0640`, folders `0750`. A key that is also a folder is `ErrConflict`. `Delete` leaves an emptied folder. `List` is in the order of the keys as bytes whatever the file system's order is, and holds one folder's listing for each level of depth. It implements `Store`, `Copier` and `Presigner`. `PutOptions` become the `Content-Type`, `Cache-Control` and `x-amz-meta-*` headers of the object and `If-None-Match: *` for `IfNoneMatch`; `Stat` reads them back from the `HEAD`. The content type, Cache-Control and metadata of an object are kept in a JSON sidecar at `.meta/<dir>/.<name>.json` (no key can name it), which records the ETag of the object it describes: `Stat` ignores a sidecar that does not match (a crash between two renames, a file replaced by hand), and the object then has no stored type and `File` sends the extension's. `Delete` removes both. `IfNoneMatch` hard-links the new file to the key, so it needs a file system with hard links.
 
 ### `storage.Local.Close`
 

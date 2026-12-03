@@ -259,9 +259,26 @@ func NewIdempotency(o IdempotencyOptions) *Idempotency {
 // route's. A POST or PATCH with the key header is claimed, run and answered; every other request
 // passes through untouched. Put it inside RequestID, CORS and the rate limiter, so a replay still
 // carries the request's id and counts against the limit.
-func (d *Idempotency) Middleware() Middleware { return d.serve }
+func (d *Idempotency) Middleware() Middleware { return idempotencyMiddleware{d} }
 
-// serve is the middleware, a method value so that Registration can recognise it on a route.
+// idempotencyMiddleware is the Idempotency's Middleware. It declares that it is not for the app
+// and the check of each typed route it is on (ADR 0090).
+type idempotencyMiddleware struct{ d *Idempotency }
+
+func (m idempotencyMiddleware) Serve(ctx context.Context, req Request, next Next) (Response, error) {
+	return m.d.serve(ctx, req, next)
+}
+
+func (m idempotencyMiddleware) Describe() MiddlewareInfo {
+	return MiddlewareInfo{
+		Name:    "Idempotency",
+		Place:   NotOnApp,
+		why:     "it keeps an answer for each route and reads the body with the route's limits, so on the app it has no route to do either",
+		onRoute: checkIdempotency,
+	}
+}
+
+// serve is the middleware.
 func (d *Idempotency) serve(ctx context.Context, req Request, next Next) (Response, error) {
 	if req.method != "POST" && req.method != "PATCH" {
 		return next.Call(ctx), nil
@@ -560,14 +577,7 @@ func storeName(s IdempotencyStore) string { return fmt.Sprintf("%T", s) }
 // checkIdempotency refuses a route that cannot keep an answer or compare a body: one that returns a
 // File or a stream, whose answer is written after the chain has returned, and one whose body is an
 // Upload, a multipart form or a BodyReader, which is read part by part and never whole (ADR 0090).
-func checkIdempotency(mw []Middleware, in *inputPlan, out *outPlan) error {
-	on := false
-	for _, m := range mw {
-		on = on || sameCode(m, (*Idempotency)(nil).serve)
-	}
-	if !on {
-		return nil
-	}
+func checkIdempotency(in *inputPlan, out *outPlan) error {
 	if out.wk >= wrapFile {
 		return refusalf("Idempotency is on a route that returns a File or a stream, whose body is written after the middleware has returned, so there is no answer to keep: take Idempotency off this route, or return the answer whole")
 	}

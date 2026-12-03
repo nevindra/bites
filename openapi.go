@@ -402,9 +402,7 @@ type routeDoc struct {
 	path    string // the OpenAPI path template
 	op      map[string]any
 	tags    []string
-	limited bool // a RateLimiter's middleware is on the route: it can answer 429 (ADR 0069)
-	csrf    bool // CSRF is on the route: it can answer 403 to a state-changing method
-	shed    bool // a ConcurrencyLimiter's middleware is on the route: it can answer 503 with Retry-After (ADR 0091)
+	answers []docAnswer // what the route's middleware declared they may answer (ADR 0022, ADR 0069)
 }
 
 // OperationID sets the operationId of the route's operation in the API document, which a client
@@ -611,20 +609,28 @@ func (a *App) security(provs []*providerDef) []any {
 	return out
 }
 
-// sameCode reports whether m and ref are method values of one method, whatever their receivers:
-// the code of a method value is the method's wrapper.
-func sameCode(m Middleware, ref Middleware) bool {
-	return reflect.ValueOf(m).Pointer() == reflect.ValueOf(ref).Pointer()
-}
-
-// middlewareAnswers reports whether a RateLimiter's middleware and CSRF are among mw.
-func middlewareAnswers(mw []Middleware) (limited, csrfOn bool) {
-	limit, forgery := (*RateLimiter)(nil).serve, (*csrf)(nil).serve
-	for _, m := range mw {
-		limited = limited || sameCode(m, limit)
-		csrfOn = csrfOn || sameCode(m, forgery) || sameCode(m, (*csrf)(nil).serveAppOrigins)
+// addAnswers puts what middleware declared they may answer into the responses of an operation
+// of method (ADR 0069): a 429 is the rate limit's answer with its headers, and a 503 a
+// ConcurrencyLimiter declared is the ServiceUnavailable answer with Retry-After, each replacing
+// what the route said for that status; any other status is the plain problem+json answer, added
+// when the route does not state that status already.
+func addAnswers(rs map[string]any, method string, answers []docAnswer) {
+	for _, an := range answers {
+		if an.writesOnly && safeMethod(method) {
+			continue
+		}
+		key := strconv.Itoa(an.status)
+		switch {
+		case an.status == 429:
+			rs[key] = map[string]any{"$ref": "#/components/responses/TooManyRequests"}
+		case an.shed:
+			rs[key] = map[string]any{"$ref": "#/components/responses/ServiceUnavailable"}
+		default:
+			if _, ok := rs[key]; !ok {
+				rs[key] = map[string]any{"$ref": "#/components/responses/Error"}
+			}
+		}
 	}
-	return limited, csrfOn
 }
 
 // safeMethod is a method CSRF lets through.
@@ -1108,8 +1114,7 @@ func (a *App) describeRoute(method, full, where string, inT reflect.Type, in *in
 	responses["default"] = map[string]any{"$ref": "#/components/responses/Error"}
 	op["responses"] = responses
 	rd := &routeDoc{method: method, path: template, op: op, tags: cfg.tags}
-	rd.limited, rd.csrf = middlewareAnswers(cfg.mw)
-	rd.shed = hasConcurrencyLimiter(cfg.mw)
+	rd.answers = declaredAnswers(cfg.mw)
 	return rd, nil
 }
 
@@ -1613,24 +1618,14 @@ func (a *App) marshalDocument() ([]byte, error) {
 	reg := a.registry()
 	paths := map[string]any{}
 	var tags []string
-	// App middleware runs for every request, so a RateLimiter or CSRF given to App.Use, which may
-	// come after the routes, is read here rather than at each route's Registration.
-	appLimited, appCSRF := middlewareAnswers(a.mw)
-	appShed := hasConcurrencyLimiter(a.mw)
+	// App middleware runs for every request, so what the middleware given to App.Use declared,
+	// which may come after the routes, is read here rather than at each route's Registration.
+	appAnswers := declaredAnswers(a.mw)
 	used := map[string]bool{}
 	for _, d := range a.docs {
 		rs := d.op["responses"].(map[string]any)
-		if d.limited || appLimited {
-			rs["429"] = map[string]any{"$ref": "#/components/responses/TooManyRequests"}
-		}
-		if d.shed || appShed {
-			rs["503"] = map[string]any{"$ref": "#/components/responses/ServiceUnavailable"}
-		}
-		if (d.csrf || appCSRF) && !safeMethod(d.method) {
-			if _, ok := rs["403"]; !ok {
-				rs["403"] = map[string]any{"$ref": "#/components/responses/Error"}
-			}
-		}
+		addAnswers(rs, d.method, d.answers)
+		addAnswers(rs, d.method, appAnswers)
 		for _, r := range rs {
 			if ref, ok := r.(map[string]any)["$ref"].(string); ok {
 				used[strings.TrimPrefix(ref, "#/components/responses/")] = true

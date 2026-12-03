@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"os/exec"
 	"strings"
@@ -14,10 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/pgjobs"
-	"github.com/nevindra/bites/modules/pgnotify"
 )
 
 // TestTheChildOfTheCrashTestClaimsAJobAndHangsUntilItIsKilled is the process
@@ -30,7 +29,7 @@ func TestTheChildOfTheCrashTestClaimsAJobAndHangsUntilItIsKilled(t *testing.T) {
 	}
 	w := newWorld(t)
 	w.table = table
-	c := pgjobs.New(pgjobs.Options{Pool: w.pool, Table: table, Lease: time.Second, PollEvery: 20 * time.Millisecond})
+	c := pgjobs.New(pgjobs.Options{DB: w.pool, Table: table, Lease: time.Second, PollEvery: 20 * time.Millisecond})
 	pgjobs.Register(c, "slow", func(_ context.Context, job pgjobs.Job[mail]) error {
 		fmt.Printf("CLAIMED %s\n", job.ID)
 		select {}
@@ -203,14 +202,7 @@ func TestStopPutsBackAJobThatDidNotFinishSoAnotherInstanceTakesItAtOnce(t *testi
 func TestANotificationWakesTheWorkersOfAnotherInstanceAtOnce(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
-	channel := "jobs_" + w.table
-	broker := func() *pgnotify.Broker {
-		b := pgnotify.New(pgnotify.Options{Config: w.pool.Config().ConnConfig, Channel: channel, Pool: w.pool, Log: slog.New(slog.NewTextHandler(w.logs, nil))})
-		go b.Run(ctx)
-		t.Cleanup(func() { b.Close() })
-		waitFor(t, "the broker to listen", b.Listening)
-		return b
-	}
+	broker := func() pgjobs.Notifier { return newNotifier(w) }
 	sender := w.client(pgjobs.Options{Notify: broker()})
 	worker := w.client(pgjobs.Options{Notify: broker(), PollEvery: time.Hour})
 	done := make(chan string, 4)
@@ -526,5 +518,63 @@ func TestIDsMadeAtOneInstantStillSortInTheOrderTheyWereMade(t *testing.T) {
 			t.Fatalf("%s after %s", id, last)
 		}
 		last = id
+	}
+}
+
+// countingDB is a DB that is not a pool: a wrapper that counts the statements it forwards, as an
+// observed pool or a pg.DB would.
+type countingDB struct {
+	pgjobs.DB
+	execs atomic.Int64
+}
+
+func (c *countingDB) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	c.execs.Add(1)
+	return c.DB.Exec(ctx, sql, args...)
+}
+
+func TestAClientRunsItsStatementsThroughAnyDBAndNotOnlyAPgxPool(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	db := &countingDB{DB: w.pool}
+	c := w.client(pgjobs.Options{DB: db})
+	ran := 0
+	k := pgjobs.Register(c, "send", func(context.Context, pgjobs.Job[mail]) error { ran++; return nil })
+	e := enqueue(t, k, w.pool, mail{To: "someone"})
+	if n := work(t, c); n != 1 || ran != 1 {
+		t.Fatalf("Work ran %d jobs and the handler %d times", n, ran)
+	}
+	if r := get(t, c, e.ID); r.State != pgjobs.StateCompleted {
+		t.Fatalf("the job is %s, want completed", r.State)
+	}
+	if db.execs.Load() == 0 {
+		t.Fatal("the Client never used the DB it was given for a statement it executes")
+	}
+}
+
+// failingNotifier ends every subscription at once, as a broker does that was closed or lost its
+// credential.
+type failingNotifier struct{ *pgNotifier }
+
+func (f failingNotifier) Subscribe(_ string, s bites.Subscriber) func() {
+	s.Fail(errors.New("the broker was closed"))
+	return func() {}
+}
+
+func TestANotifierThatEndsItsSubscriptionIsLoggedAtErrorAndTheWorkersGoOnPolling(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	c := w.client(pgjobs.Options{Notify: failingNotifier{newNotifier(w)}, PollEvery: 20 * time.Millisecond})
+	done := make(chan struct{}, 1)
+	k := pgjobs.Register(c, "send", func(context.Context, pgjobs.Job[mail]) error { done <- struct{}{}; return nil })
+	serve(t, c)
+	waitFor(t, "the failure to be logged", func() bool {
+		return strings.Contains(w.logs.String(), "level=ERROR") && strings.Contains(w.logs.String(), "the notification subscription ended for good")
+	})
+	enqueue(t, k, w.pool, mail{To: "later"})
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a job was not run by polling after the notification subscription ended")
 	}
 }

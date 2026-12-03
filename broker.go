@@ -26,6 +26,13 @@ import (
 // block on the network, and the delivery functions may be called while the Broker holds no lock of
 // its own that stop needs: a Topic calls stop from the goroutine of a closing Socket, and deliver
 // may do so synchronously when a slow Socket is closed.
+//
+// The interface is the part every Broker has, and it does not grow: a feature only some Brokers
+// have is an optional interface, which a Topic finds with a type assertion on its Broker and which
+// a Broker that lacks it need not mention. The first is BrokerReadiness. Subscribe takes a
+// Subscriber struct, and not function arguments, for the same reason: a new callback is a new
+// field, which a Broker already written ignores. Every capability is stated in this doc and in
+// ADR 0081, and a capability a Topic does not look for is one a Broker cannot rely on.
 type Broker interface {
 	// Accepts reports whether the Broker can carry a Topic of this name, so a name it cannot
 	// carry (too long, a character it refuses) is refused by NewTopic and not at the first
@@ -36,17 +43,79 @@ type Broker interface {
 	// over the Broker's own limit is a *PayloadError, which a program finds with errors.As to tell
 	// "publish a reference instead" from a Broker that is down. Its Limit is the most bytes the
 	// payload may have for this name, with whatever else the Broker counts (the name, a
-	// separator) already taken off, so a program never computes it. Any other failure is any
-	// other error.
+	// separator) already taken off, so a program never computes it. A Publish that fails because
+	// the Broker cannot reach its server wraps ErrBrokerDown, and one made after the Broker was
+	// closed wraps ErrBrokerClosed, so a program finds them with errors.Is and answers 503; any
+	// other failure is any other error.
 	Publish(ctx context.Context, name string, payload []byte) error
-	// Subscribe starts delivering to deliver every payload published to name, in the order the
-	// Broker received them, and returns stop, which ends it. gap is called when the Broker may
-	// have lost payloads (a connection that dropped and came back); it may be called from any
-	// goroutine and must not block. Each payload given to deliver is deliver's to keep: the
-	// Broker gives every call bytes of its own and never changes them afterwards. Subscribe never
-	// fails: a Broker that is down delivers again when it is back.
-	Subscribe(name string, deliver func(payload []byte), gap func()) (stop func())
+	// Subscribe starts delivering to s.Deliver every payload published to name, in the order the
+	// Broker received them, and returns stop, which ends it; see Subscriber for the callbacks. A
+	// connection that dropped and came back is not a failure: the Broker delivers again when it
+	// is back and calls s.Gap. A failure that will not mend by itself (the Broker was closed, a
+	// credential was revoked) is reported once by s.Fail. Subscribe itself never returns an
+	// error, and it must not block on the network. stop is safe to call more than once, and after
+	// a Fail.
+	Subscribe(name string, s Subscriber) (stop func())
 }
+
+// Subscriber is what Broker.Subscribe is given: the functions a Broker calls for one subscription.
+// A Topic sets all three. A program that calls Subscribe itself (a Broker's own test, a module)
+// may leave Gap and Fail nil, which means the Broker ignores that event for this subscription (a
+// Broker may still log it). The zero value delivers nothing.
+type Subscriber struct {
+	// Deliver is called with every payload published to the name, one call at a time for one
+	// subscription, in the Broker's order. Each payload is Deliver's to keep: the Broker gives
+	// every call bytes of its own and never changes them afterwards. A nil Deliver is a
+	// subscription that hears nothing.
+	Deliver func(payload []byte)
+	// Gap is called when the Broker may have lost payloads for this subscription (a connection
+	// that dropped and came back), once it is delivering again. It may be called from any
+	// goroutine and must not block. Nil means the event is ignored.
+	Gap func()
+	// Fail is called at most once, from any goroutine (the one of Subscribe included, when the
+	// Broker is already closed), when the Broker can no longer deliver this subscription and will
+	// not by itself: Close was called, the credential was revoked, the server removed the
+	// subscription for good. After it the subscription delivers nothing more, and the Broker
+	// does not resubscribe it. The error says why, and wraps ErrBrokerClosed when the Broker was
+	// closed. It must not block. A Topic answers it by logging the error at Error and closing the
+	// Sockets it holds with 1011; the next Socket to join subscribes again. Nil means the failure
+	// is ignored and the subscription is simply dead.
+	Fail func(err error)
+}
+
+// BrokerReadiness is the optional capability of a Broker that knows whether it can deliver now,
+// found by a type assertion on the Broker: modules/pgnotify and modules/natsbroker have it, and a
+// Broker that has no connection to keep (bitetest.Broker) need not. Listening reports whether the
+// connection that carries the subscriptions is live. It is how readiness is wired
+// (app.SetReady(broker.Listening())), and how a Topic tells ErrBrokerDown from another failure
+// when a Publish fails with an error that does not say. It must be safe for concurrent use and
+// must not block.
+type BrokerReadiness interface {
+	Listening() bool
+}
+
+// ErrBrokerDown is what a Publish through a Broker wraps when the Broker cannot reach its server
+// (Postgres is down, the NATS connection is being re-made, Run has not connected yet). Find it
+// with errors.Is to tell "retry later" from a message that does not encode or is too large (a
+// *PayloadError). A handler that returns it answers 503 and the client reads a generic message; the
+// error's own text, which names the module and the cause, goes to the log. Nothing was sent.
+var ErrBrokerDown error = brokerError{msg: "the broker is down"}
+
+// ErrBrokerClosed is what a Publish wraps after Close was called on the Broker, and the error a
+// Subscriber's Fail receives when a Broker is closed under it. It is permanent for that Broker:
+// make another, or stop publishing. A handler that returns it answers 503.
+var ErrBrokerClosed error = brokerError{msg: "the broker is closed"}
+
+// brokerError is the sentinel type of ErrBrokerDown and ErrBrokerClosed: an error that states its
+// HTTP answer (HasStatus), whose message tells a client only that realtime messaging is
+// unavailable.
+type brokerError struct{ msg string }
+
+func (e brokerError) Error() string           { return "bites: " + e.msg }
+func (e brokerError) HTTPError() *StatusError { return errBrokerAnswer }
+
+// errBrokerAnswer is the one answer both sentinels give: made once, so stating it allocates nothing.
+var errBrokerAnswer = ServiceUnavailable("realtime messaging is unavailable: try again shortly")
 
 // TopicOptions are the settings of a Topic made with NewTopic. The zero value is valid.
 type TopicOptions struct {
@@ -101,6 +170,8 @@ type brokerLink struct {
 
 	mu   sync.Mutex // guards stop: the Topic listens while it has a subscriber
 	stop func()
+	// closeSockets closes the Sockets of the Topic with 1011; set by brokeredTopic.
+	closeSockets func()
 }
 
 // NewTopic returns a Topic that publishes through broker under name and delivers to its Sockets
@@ -153,6 +224,7 @@ func brokeredTopic[Out any](name string, broker Broker, o TopicOptions, pc *payl
 		l.log = slog.Default()
 	}
 	t := &Topic[Out]{link: l}
+	l.closeSockets = t.closeAll
 	l.deliver = func(payload []byte) {
 		if len(payload) > l.max {
 			l.log.Warn("bites: a message was dropped, it is over MaxPayload", "topic", name, "bytes", len(payload), "max", l.max)
@@ -279,6 +351,12 @@ func publishThrough(broker Broker, name string, max int, encode func(unsafe.Poin
 		if errors.As(err, &pe) {
 			return pe // the broker's own limit, said as it is, with nothing around it to read past
 		}
+		if !errors.Is(err, ErrBrokerDown) && !errors.Is(err, ErrBrokerClosed) {
+			if r, ok := broker.(BrokerReadiness); ok && !r.Listening() {
+				// A Broker that does not say so is found down by the capability it has.
+				err = fmt.Errorf("%w: the broker is not listening: %w", ErrBrokerDown, err)
+			}
+		}
 		return fmt.Errorf("bites: Topic %q: publish through the broker: %w", name, err)
 	}
 	return nil
@@ -297,6 +375,17 @@ func (l *brokerLink) gap() {
 	l.onGap()
 }
 
+// fail is the broker's word that this subscription is dead for good. It runs on any goroutine, and
+// on the goroutine of Subscribe when the broker is already closed, which holds the link's lock, so
+// the sockets are closed on a goroutine of their own: closing one makes it leave, which takes that
+// lock.
+func (l *brokerLink) fail(err error) {
+	l.log.Error("bites: the broker ended this topic's subscription for good, so its sockets are closed with 1011 and the next socket to join subscribes again; check the broker's own log and its credentials", "topic", l.name, "err", err)
+	if l.closeSockets != nil {
+		go l.closeSockets()
+	}
+}
+
 // sync starts or ends the broker subscription to match the number of local subscribers, counted
 // under the link's lock so a join and a leave that race end in the right state.
 func (l *brokerLink) sync(count func() int) {
@@ -304,7 +393,7 @@ func (l *brokerLink) sync(count func() int) {
 	defer l.mu.Unlock()
 	n := count()
 	if n > 0 && l.stop == nil {
-		l.stop = l.broker.Subscribe(l.name, l.deliver, l.gap)
+		l.stop = l.broker.Subscribe(l.name, Subscriber{Deliver: l.deliver, Gap: l.gap, Fail: l.fail})
 	} else if n == 0 && l.stop != nil {
 		l.stop()
 		l.stop = nil

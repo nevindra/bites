@@ -1,0 +1,15 @@
+const Scalar
+const ScalarVersion
+const Swagger UI
+const SwaggerVersion
+field Config.CDN string
+field Config.ScriptIntegrity string
+field Config.SpecURL string
+field Config.StyleIntegrity string
+field Config.Title string
+field Config.UI UI
+field Config.Version string
+func Mount(app *bites.App, path string, cfg Config, opts ...bites.RouteOption)
+func Page(path string, cfg Config) (page, script []byte)
+type Config struct
+type UI uint8

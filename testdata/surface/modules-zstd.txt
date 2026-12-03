@@ -1,0 +1,3 @@
+const Window
+func Decoder() bites.Decoder
+func Encoder() bites.Encoder

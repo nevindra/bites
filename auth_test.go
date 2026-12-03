@@ -248,6 +248,26 @@ func TestAnyAuthRunsTheFirstProviderWhoseCredentialTheRequestCarries(t *testing.
 	}
 }
 
+func TestAProviderOfTheApplicationsRunsBearerAuthWithCallAndKeepsItsAnswers(t *testing.T) {
+	bearer := bites.BearerAuth(verifyToken)
+	calls := 0
+	srv := start(t, authApp(func(app *bites.App) {
+		app.Provide(bites.CustomAuth(bites.SecurityScheme{Type: "http", Scheme: "bearer"}, func(ctx context.Context, req bites.Request, deps struct{}) (Principal, error) {
+			calls++
+			return bearer.Call(ctx, req, deps)
+		}))
+	}))
+	if r := srv.Do(authReq("Authorization", "Bearer "+goodToken)); r.Status != 200 || r.Text() != `{"name":"ada"}` {
+		t.Errorf("a good token: %d %s", r.Status, r.Text())
+	}
+	if r := srv.Do(authReq()); r.Status != 401 || strings.Join(headerValues(r, "WWW-Authenticate"), " | ") != `Bearer realm="api"` {
+		t.Errorf("no token: %d %q %s", r.Status, headerValues(r, "WWW-Authenticate"), r.Text())
+	}
+	if calls != 2 {
+		t.Errorf("the application's Provider ran %d times for 2 requests", calls)
+	}
+}
+
 func TestAnyAuthWithNoCredentialIsA401WithTheChallengeOfEach(t *testing.T) {
 	srv := start(t, authApp(func(app *bites.App) {
 		app.Provide(bites.AnyAuth(bites.BearerAuth(verifyToken), bites.APIKeyAuth(verifyKey)))
@@ -437,8 +457,8 @@ func TestAMethodValueOfTheShapeOfAnAuthProviderIsNeverCalledAtRegistration(t *te
 
 type revokedError struct{}
 
-func (revokedError) Error() string             { return "session store: row 7 revoked" }
-func (revokedError) HTTPStatus() (int, string) { return 401, "session revoked" }
+func (revokedError) Error() string                 { return "session store: row 7 revoked" }
+func (revokedError) HTTPError() *bites.StatusError { return bites.Unauthorized("session revoked") }
 
 func TestAVerifyErrorTypeThatSaysItsStatusIsTheAnswerAndA401OneGetsTheChallenge(t *testing.T) {
 	srv := start(t, authApp(func(app *bites.App) {

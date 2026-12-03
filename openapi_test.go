@@ -700,6 +700,59 @@ func TestAppMiddlewareGivenAfterTheRoutesStillAddsItsAnswersToEveryOperation(t *
 	}
 }
 
+// paywallMW is a middleware of the application's that declares the 402 it answers (ADR 0022).
+type paywallMW struct{}
+
+func (paywallMW) Serve(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+	return next.Call(ctx), nil
+}
+
+func (paywallMW) Describe() bites.MiddlewareInfo {
+	return bites.MiddlewareInfo{Name: "paywall", Answers: []int{402}}
+}
+
+func TestAMiddlewareOfTheApplicationsPutsTheStatusesItDeclaresInTheDocumentOfItsRoutesOnly(t *testing.T) {
+	doc := docOf(t, func(app *bites.App) {
+		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Get("/paid", docEcho[struct{}, bites.NoContent], bites.Use(paywallMW{}))
+		app.Get("/free", docEcho[struct{}, bites.NoContent])
+	})
+	if got := jsonOf(dig(doc, "paths", "/paid", "get", "responses", "402")); got != `{"$ref":"#/components/responses/Error"}` {
+		t.Errorf("402 on /paid: %s", got)
+	}
+	if dig(doc, "paths", "/free", "get", "responses", "402") != nil {
+		t.Error("/free has a 402 its middleware never declared")
+	}
+}
+
+func TestARateLimiterWrappedInAFunctionWithWrapKeepsIts429AndAMiddlewareFuncOfItDoesNot(t *testing.T) {
+	limit := bites.NewRateLimiter(bites.RateLimitOptions{Limit: 1, Period: time.Second}).Middleware()
+	logged := func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		return limit.Serve(ctx, req, next)
+	}
+	doc := docOf(t, func(app *bites.App) {
+		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Get("/wrapped", docEcho[struct{}, bites.NoContent], bites.Use(bites.Wrap(limit, logged)))
+		app.Get("/plain", docEcho[struct{}, bites.NoContent], bites.Use(bites.MiddlewareFunc(logged)))
+	})
+	if got := jsonOf(dig(doc, "paths", "/wrapped", "get", "responses", "429")); got != `{"$ref":"#/components/responses/TooManyRequests"}` {
+		t.Errorf("429 on /wrapped: %s", got)
+	}
+	if dig(doc, "paths", "/plain", "get", "responses", "429") != nil {
+		t.Error("a MiddlewareFunc declared a 429")
+	}
+}
+
+func TestAConcurrencyLimitersDeclared503IsTheServiceUnavailableAnswer(t *testing.T) {
+	doc := docOf(t, func(app *bites.App) {
+		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Get("/r", docEcho[struct{}, bites.NoContent], bites.Use(bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "r", Limit: 1}).Middleware()))
+	})
+	if got := jsonOf(dig(doc, "paths", "/r", "get", "responses", "503")); got != `{"$ref":"#/components/responses/ServiceUnavailable"}` {
+		t.Errorf("503: %s", got)
+	}
+}
+
 func TestAnUndocumentedRouteIsServedButLeftOutOfTheDocumentWithItsTypes(t *testing.T) {
 	srv, b := docBytes(t, securedApp)
 	var doc map[string]any

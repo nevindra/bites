@@ -7,7 +7,7 @@
 `github.com/nevindra/bites/modules/pgsession` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/jackc/pgx/v5` at v5.10.0. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/pgsession && go test ./...`, and the tests that need a database run when `BITES_PG_URL` names one and are skipped, with a message naming it, otherwise. The decision is [ADR 0082](../adr/0082-a-postgres-session-store-is-a-module.md); the interfaces it implements are [`SessionStore`](./security.md) and `OwnerSessionStore` ([ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md)).
 
 ```go
-store := pgsession.New(pgsession.Options{Pool: pool})
+store := pgsession.New(pgsession.Options{DB: pool})
 if err := pgmigrate.Run(ctx, pool, store.Migrations()); err != nil { /* before the app starts */ }
 app.Service(store.Service())
 logins := bites.NewSessions[Login](bites.SessionOptions{Keys: keys, Store: store})
@@ -38,7 +38,7 @@ New returns a Store and connects nothing. It panics, `pgsession.New: <reason>` a
 
 | Mistake | Message begins |
 |---|---|
-| `Pool` is nil | `Pool is nil: give the application's *pgxpool.Pool, such as pgxpool.New(ctx, url)` |
+| `DB` is nil | `DB is nil: give the application's *pgxpool.Pool, such as pgxpool.New(ctx, url), or any pg.DB` |
 | `Table` has a character other than letters, digits and underscore, starts with a digit, or is over 50 bytes | `Table "<name>" is not a plain identifier: give letters, digits and underscores, not starting with a digit, at most 50 bytes, or leave it empty for "bites_sessions"` |
 | `SweepEvery` is negative | `SweepEvery is <d>, which is not a time: give a positive duration, or zero for 10m0s` |
 
@@ -46,14 +46,14 @@ New returns a Store and connects nothing. It panics, `pgsession.New: <reason>` a
 
 ```go
 type Options struct {
-	Pool       *pgxpool.Pool
+	DB         DB
 	Table      string
 	SweepEvery time.Duration
 	Log        *slog.Logger
 }
 ```
 
-`Pool` is the application's pool; required. The Store never closes it. `Table` is the table the sessions are kept in, `bites_sessions` when empty: a plain identifier, at most 50 bytes so the index names fit Postgres's 63; applications that share a database and want separate sessions use different tables. `SweepEvery` is how often the Service deletes expired rows, 10 minutes when zero; an expired row is never loaded whether or not it was swept. `Log` receives each failed sweep (Warn) and each sweep that deleted rows (Info); `slog.Default()` when nil.
+`DB` is where the Store runs its statements: the application's `*pgxpool.Pool`, or any [`pg.DB`](./pg.md#pgdb); required. The Store never closes it. `Sweep` and the schema check always run on it, and every other call too unless its ctx carries `WithTx`. `Table` is the table the sessions are kept in, `bites_sessions` when empty: a plain identifier, at most 50 bytes so the index names fit Postgres's 63; applications that share a database and want separate sessions use different tables. `SweepEvery` is how often the Service deletes expired rows, 10 minutes when zero; an expired row is never loaded whether or not it was swept. `Log` receives each failed sweep (Warn) and each sweep that deleted rows (Info); `slog.Default()` when nil.
 
 ### `pgsession.DefaultTable`
 
@@ -135,21 +135,21 @@ func (s *Store) DeleteOwner(ctx context.Context, owner, keep string) (int, error
 
 DeleteOwner forgets every session of `owner` but the one whose id is `keep` and returns how many rows it deleted, rows that expired and were not yet swept included. An empty `keep` keeps none (`Sessions.RevokeOwner`); a `keep` that is a session of `owner` is the one `Session.RevokeOthers` leaves. An owner with no session is `(0, nil)`. The empty owner names no one: it is `(0, nil)` with no query, and `Sessions.RevokeOwner` refuses it before it gets here.
 
-### `pgsession.Querier`
+### `pgsession.DB`
 
 ```go
-type Querier interface {
+type DB interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 ```
 
-Querier is what `WithTx` accepts: the two methods a Store runs its statements with. A `pgx.Tx`, a `*pgxpool.Conn` and a `*pgxpool.Pool` all satisfy it, so nothing needs wrapping.
+DB is what `Options.DB` and `WithTx` accept: the two methods a Store runs its statements with. A `*pgxpool.Pool`, a `pgx.Tx`, a `*pgxpool.Conn`, a `*pgx.Conn` and a `pg.DB` all satisfy it, so nothing needs wrapping.
 
 ### `pgsession.WithTx`
 
 ```go
-func WithTx(ctx context.Context, q Querier) context.Context
+func WithTx(ctx context.Context, q DB) context.Context
 ```
 
 WithTx returns a ctx that makes every call of this Store made with it (`Load`, `Save`, `SaveOwned`, `Delete` and `DeleteOwner`) run on `q`, usually the application's `pgx.Tx`, instead of on the pool, so a session change commits or rolls back with the application's own statements. A password change sets the hash and ends the other sessions in one transaction, with the session id still hidden from the application:
@@ -178,4 +178,4 @@ Sweep deletes the rows whose `expires` has passed on `bites.Now(ctx)` (the Servi
 func (s *Store) Service() bites.Service
 ```
 
-Service returns the [`bites.Service`](./app.md) named `pgsession` that sweeps every `SweepEvery`, built on [`bites.Every`](./app.md#every): `app.Service(store.Service())`. `Start` reads the table's version in `bites_migrations` once and returns an error naming `pgmigrate.Run` for a table behind `Migrations`; then the sweeping goes on until `Stop`, which waits for a sweep in progress, and the first sweep is after one `SweepEvery`. A failed sweep is logged at Warn by `Every`, with the app's logger, and tried again at the next tick. `Start` called a second time on a Store that is running returns an error: register one Service per Store. Register it after the pool's own Service, if the application has one, so it stops first.
+Service returns the [`bites.Service`](./app.md) named `pgsession/<table>` (`pgsession/bites_sessions` by default) that sweeps every `SweepEvery`, built on [`bites.Every`](./app.md#every): `app.Service(store.Service())`. `Start` reads the table's version in `bites_migrations` once and returns an error naming `pgmigrate.Run` for a table behind `Migrations`; then the sweeping goes on until `Stop`, which waits for a sweep in progress, and the first sweep is after one `SweepEvery`. A failed sweep is logged at Warn by `Every`, with the app's logger, and tried again at the next tick. `Start` called a second time on a Store that is running returns an error: register one Service per Store. Stores on one table share a name and a sweep, so register the Service of one only (a second is refused at Registration as a name registered twice); Stores on different tables each register their own. Register it after the pool's own Service, if the application has one, so it stops first.

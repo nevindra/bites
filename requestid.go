@@ -37,10 +37,10 @@ const (
 // value from math/rand/v2's per-thread ChaCha8 generator. That is unique enough to find one
 // request in a log and is not a secret or a token; do not use it as one. The text is made in the
 // request's slab, so a request with a generated id costs no allocation of its own: the slab of a
-// request whose chain holds RequestID is sized with room for it at Registration. RequestID called
-// from inside another middleware is not seen there, and its generated id then costs one
-// allocation. An incoming id is a substring of the copy
-// of the head the Request already holds.
+// request whose chain holds RequestID, directly or through Wrap, is sized with room for it at
+// Registration. RequestID called from inside a middleware that does not keep its MiddlewareInfo (a
+// MiddlewareFunc) is not seen there, and its generated id then costs one allocation. An incoming
+// id is a substring of the copy of the head the Request already holds.
 //
 // Put it first in the chain (the first argument of app.Use) so that every answer written inside
 // it, a preflight or a 404 included, carries the id. The 500 the engine writes after a panic
@@ -62,14 +62,20 @@ func RequestID(opts ...RequestIDOptions) Middleware {
 	if !isToken(o.Header) {
 		refuseMiddleware("RequestID", "Header %q is not an HTTP header name: use letters, digits and the symbols of RFC 9110 token, without spaces or colons", o.Header)
 	}
-	return (&requestID{header: o.Header}).serve
+	return &requestID{header: o.Header}
 }
 
-// requestID is the RequestID middleware. It is a method value so that Registration can recognise
-// it in a chain and size the slab of that chain's requests for the id it generates (slabRoom).
+// requestID is the RequestID middleware. It declares the room of the id it generates, so the slab
+// of a request whose chain holds it is sized for that id at Registration (slabRoom).
 type requestID struct{ header string }
 
-func (m *requestID) serve(ctx context.Context, req Request, next Next) (Response, error) {
+// Declare states the room in the request's slab RequestID writes a generated id into.
+func (m *requestID) Describe() MiddlewareInfo {
+	return MiddlewareInfo{Name: "RequestID", room: generatedIDLen}
+}
+
+// Serve is the RequestID middleware.
+func (m *requestID) Serve(ctx context.Context, req Request, next Next) (Response, error) {
 	id := req.Header(m.header)
 	if !validRequestID(id) {
 		id = req.newRequestID()

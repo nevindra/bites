@@ -62,8 +62,10 @@ func TestAStatusErrorHeaderTheEngineOwnsOrThatIsNotATokenIsLeftOutAndLogged(t *t
 // missingError is an application's own error type, which says what it is on the wire (ADR 0049).
 type missingError struct{ what string }
 
-func (e *missingError) Error() string             { return "repo: " + e.what + " not found in table t_" + e.what }
-func (e *missingError) HTTPStatus() (int, string) { return 404, e.what + " does not exist" }
+func (e *missingError) Error() string { return "repo: " + e.what + " not found in table t_" + e.what }
+func (e *missingError) HTTPError() *bites.StatusError {
+	return bites.NotFound(e.what + " does not exist")
+}
 
 func TestAnErrorTypeThatSaysItsStatusIsAnsweredWithItAndNotWithItsOwnText(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
@@ -106,14 +108,16 @@ func TestTheNearerOfAStatusErrorAndAnErrorTypeThatSaysItsStatusDecides(t *testin
 
 type wrapsStatus struct{ err error }
 
-func (e *wrapsStatus) Error() string             { return "wraps: " + e.err.Error() }
-func (e *wrapsStatus) Unwrap() error             { return e.err }
-func (e *wrapsStatus) HTTPStatus() (int, string) { return 422, "cannot be done" }
+func (e *wrapsStatus) Error() string { return "wraps: " + e.err.Error() }
+func (e *wrapsStatus) Unwrap() error { return e.err }
+func (e *wrapsStatus) HTTPError() *bites.StatusError {
+	return bites.UnprocessableEntity("cannot be done")
+}
 
 type badStatus struct{}
 
-func (badStatus) Error() string             { return "bad" }
-func (badStatus) HTTPStatus() (int, string) { return 200, "fine" }
+func (badStatus) Error() string                 { return "bad" }
+func (badStatus) HTTPError() *bites.StatusError { return bites.NewError(200, "fine") }
 
 func TestAnErrorTypeWhoseStatusIsNotAnErrorStatusIsA500AndLogged(t *testing.T) {
 	srv, lb := startLogged(t, func(app *bites.App) {
@@ -126,7 +130,7 @@ func TestAnErrorTypeWhoseStatusIsNotAnErrorStatusIsA500AndLogged(t *testing.T) {
 }
 
 // dbError stands in for a driver's error type (*pgconn.PgError): a type the application does not
-// own, so it cannot give it an HTTPStatus method (ADR 0049).
+// own, so it cannot give it an HTTPError method (ADR 0049).
 type dbError struct{ Code string }
 
 func (e *dbError) Error() string { return "db: SQLSTATE " + e.Code + " in table secret_orders" }
@@ -213,9 +217,9 @@ func TestGoneAnswers410WithTheMessageAsDetail(t *testing.T) {
 func TestAProviderAndAMiddlewareErrorAreAnsweredByTheErrorMapper(t *testing.T) {
 	srv := startMapped(t, func(app *bites.App) {
 		app.Get("/mw", func(context.Context, Empty) (struct{}, error) { return struct{}{}, nil },
-			bites.Use(func(context.Context, bites.Request, bites.Next) (bites.Response, error) {
+			bites.Use(bites.MiddlewareFunc(func(context.Context, bites.Request, bites.Next) (bites.Response, error) {
 				return bites.Response{}, fmt.Errorf("lookup: %w", errNoRows)
-			}))
+			})))
 		app.Get("/prov", func(context.Context, struct{ Who Session }) (struct{}, error) { return struct{}{}, nil },
 			bites.Provide(func(context.Context, bites.Request, struct{}) (Session, error) {
 				return Session{}, fmt.Errorf("session: %w", &dbError{Code: "23505"})
@@ -415,5 +419,59 @@ func TestAMemberGivenWithWithUnderANameOfTheMembersTypeIsLeftOutAndLogged(t *tes
 	wantProblem(t, srv.Do(req("GET", "/x")), 409, `{"title":"Conflict","status":409,"detail":"c","conflicts":[]}`)
 	if !strings.Contains(lb.String(), "has a field of this name") {
 		t.Fatalf("not logged:\n%s", lb.String())
+	}
+}
+
+// busyError is an application's error that answers with a header and a member, which the old
+// two-value method could not say (ADR 0049).
+type busyError struct{ after string }
+
+func (busyError) Error() string { return "pool: all workers busy" }
+func (e busyError) HTTPError() *bites.StatusError {
+	return bites.ServiceUnavailable("busy, try later").WithHeader("Retry-After", e.after).With("code", "busy")
+}
+
+// maybeError has an answer only when it says so: a nil HTTPError leaves the walk to what it wraps.
+type maybeError struct{ err error }
+
+func (e maybeError) Error() string               { return "maybe: " + e.err.Error() }
+func (e maybeError) Unwrap() error               { return e.err }
+func (maybeError) HTTPError() *bites.StatusError { return nil }
+
+func TestAnErrorTypeThatSaysItsStatusCanSendAHeaderAndAMemberWithIt(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		app.Get("/x", func(context.Context, Empty) (struct{}, error) {
+			return struct{}{}, fmt.Errorf("work: %w", busyError{"9"})
+		})
+	})
+	r := srv.Do(req("GET", "/x"))
+	wantProblem(t, r, 503, `{"title":"Service Unavailable","status":503,"detail":"busy, try later","code":"busy"}`)
+	if r.Get("retry-after") != "9" {
+		t.Fatalf("%v", r.Header)
+	}
+}
+
+func TestAnErrorTypeThatReturnsNilFromHTTPErrorLeavesTheWalkToTheErrorItWraps(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		app.Get("/x", func(context.Context, Empty) (struct{}, error) {
+			return struct{}{}, maybeError{bites.NotFound("no such deal")}
+		})
+		app.Get("/y", func(context.Context, Empty) (struct{}, error) {
+			return struct{}{}, maybeError{errors.New("boom")}
+		})
+	})
+	wantProblem(t, srv.Do(req("GET", "/x")), 404, `{"title":"Not Found","status":404,"detail":"no such deal"}`)
+	wantProblem(t, srv.Do(req("GET", "/y")), 500, `{"title":"Internal Server Error","status":500}`)
+}
+
+func TestTheNamedConstructorsAnswerTheirOwnStatus(t *testing.T) {
+	for status, e := range map[int]*bites.StatusError{
+		405: bites.MethodNotAllowed("m"), 408: bites.RequestTimeout("m"), 413: bites.PayloadTooLarge("m"),
+		415: bites.UnsupportedMediaType("m"), 500: bites.InternalServerError("m"), 501: bites.NotImplemented("m"),
+		502: bites.BadGateway("m"), 504: bites.GatewayTimeout("m"),
+	} {
+		if e.Status != status || e.Message != "m" {
+			t.Errorf("%d: got %d %q", status, e.Status, e.Message)
+		}
 	}
 }

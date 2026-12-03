@@ -204,7 +204,19 @@ func (l *ConcurrencyLimiter) shedError(detail string) error {
 // serves, 404s included, or with Use to a group or a route to bound those. Put a RateLimiter
 // outside it: the limit protects the handler's capacity and shares it first come first served, so
 // one client's burst fills the backlog unless something per client is outside it.
-func (l *ConcurrencyLimiter) Middleware() Middleware { return l.serve }
+func (l *ConcurrencyLimiter) Middleware() Middleware { return concurrencyMiddleware{l} }
+
+// concurrencyMiddleware is the ConcurrencyLimiter's Middleware. It declares the 503 with
+// Retry-After for the API document (ADR 0069, ADR 0091).
+type concurrencyMiddleware struct{ l *ConcurrencyLimiter }
+
+func (m concurrencyMiddleware) Serve(ctx context.Context, req Request, next Next) (Response, error) {
+	return m.l.serve(ctx, req, next)
+}
+
+func (m concurrencyMiddleware) Describe() MiddlewareInfo {
+	return MiddlewareInfo{Name: "ConcurrencyLimiter", Answers: []int{503}, shed: true}
+}
 
 // Stats returns the limiter's counts now. It takes the limiter's lock briefly and is for a gauge
 // scraped every few seconds, not for every request.
@@ -570,16 +582,4 @@ func (s *limiterSet) drain() {
 	for _, l := range list {
 		l.drain()
 	}
-}
-
-// hasConcurrencyLimiter reports whether a ConcurrencyLimiter's middleware is among mw, so the API
-// document states the 503 it answers (ADR 0069, ADR 0091).
-func hasConcurrencyLimiter(mw []Middleware) bool {
-	ref := (*ConcurrencyLimiter)(nil).serve
-	for _, m := range mw {
-		if sameCode(m, ref) {
-			return true
-		}
-	}
-	return false
 }

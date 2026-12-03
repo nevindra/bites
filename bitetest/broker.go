@@ -54,6 +54,7 @@ func goid() uint64 {
 type subscription struct {
 	deliver func([]byte)
 	gap     func()
+	fail    func(error)
 	live    bool
 
 	// qmu guards queue and running, used only under Async. A worker goroutine runs while queue is
@@ -193,7 +194,36 @@ func (b *Broker) Limit(n int) {
 // that messages may have been lost: each Topic's OnGap runs, on the calling goroutine.
 func (b *Broker) Gap() {
 	for _, s := range b.live("") {
-		s.gap()
+		if s.gap != nil {
+			s.gap()
+		}
+	}
+}
+
+// FailSubscriptions tells every live subscription on the bus that the Broker can no longer deliver
+// it, as a real broker does when it is closed or its credential is revoked: each subscription's
+// Fail runs once with err, on the calling goroutine, and the subscription delivers nothing more
+// (its stop stays safe to call). A Topic closes its Sockets with 1011 in answer. A nil err is
+// bites.ErrBrokerClosed. Subscriptions made afterwards are live again.
+func (b *Broker) FailSubscriptions(err error) {
+	if err == nil {
+		err = bites.ErrBrokerClosed
+	}
+	b.bus.mu.Lock()
+	var dead []*subscription
+	for _, list := range b.bus.subs {
+		for _, s := range list {
+			if s.live {
+				s.live = false
+				dead = append(dead, s)
+			}
+		}
+	}
+	b.bus.mu.Unlock()
+	for _, s := range dead {
+		if s.fail != nil {
+			s.fail(err)
+		}
 	}
 }
 
@@ -246,20 +276,20 @@ func (b *Broker) Publish(_ context.Context, name string, payload []byte) error {
 	return nil
 }
 
-// Subscribe registers deliver and gap for name. The stop it returns forgets them, so a Topic that
-// stopped listening is not held by the bus.
-func (b *Broker) Subscribe(name string, deliver func([]byte), gap func()) func() {
-	s := &subscription{deliver: deliver, gap: gap, live: true}
+// Subscribe registers sub's functions for name. The stop it returns forgets them, so a Topic that
+// stopped listening is not held by the bus. A nil Deliver is a subscription that hears nothing.
+func (b *Broker) Subscribe(name string, sub bites.Subscriber) func() {
+	s := &subscription{deliver: sub.Deliver, gap: sub.Gap, fail: sub.Fail, live: true}
+	if s.deliver == nil {
+		s.deliver = func([]byte) {}
+	}
 	b.bus.mu.Lock()
 	b.bus.subs[name] = append(b.bus.subs[name], s)
 	b.bus.mu.Unlock()
 	return func() {
 		b.bus.mu.Lock()
 		defer b.bus.mu.Unlock()
-		if !s.live {
-			return
-		}
-		s.live = false
+		s.live = false // idempotent, and after a FailSubscriptions it still removes the subscription
 		list := b.bus.subs[name]
 		for i, x := range list {
 			if x == s {

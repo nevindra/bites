@@ -218,7 +218,7 @@ func TestMiddlewareSeesAStreamAsAStatusAndAContentTypeWithSizeZeroAndMayDecorate
 	var ctxVal atomic.Value
 	type key struct{}
 	s := start(t, func(a *bites.App) {
-		a.Use(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+		a.Use(bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
 			res := next.Call(context.WithValue(ctx, key{}, "from middleware"))
 			if res.Streaming() {
 				sawStreaming.Add(1)
@@ -227,7 +227,7 @@ func TestMiddlewareSeesAStreamAsAStatusAndAContentTypeWithSizeZeroAndMayDecorate
 			sawType.Store(res.ContentType())
 			res.AddHeader("X-Served-By", "mw")
 			return res, nil
-		})
+		}))
 		a.Get("/s", func(context.Context, Empty) (bites.SSE, error) {
 			return bites.SSE{Func: func(ctx context.Context, e bites.EventWriter) error {
 				ctxVal.Store(ctx.Value(key{}))
@@ -250,7 +250,7 @@ func TestMiddlewareSeesAStreamAsAStatusAndAContentTypeWithSizeZeroAndMayDecorate
 func TestMiddlewareThatReplacesAStreamWithAFreshResponseOrChangesItsStatusIsObeyed(t *testing.T) {
 	var ran atomic.Int64
 	s := start(t, func(a *bites.App) {
-		a.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		a.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			res := next.Call(ctx)
 			switch req.RawQuery() {
 			case "deny":
@@ -259,7 +259,7 @@ func TestMiddlewareThatReplacesAStreamWithAFreshResponseOrChangesItsStatusIsObey
 				res.SetStatus(201)
 			}
 			return res, nil
-		})
+		}))
 		a.Get("/s", func(context.Context, Empty) (bites.SSE, error) {
 			return bites.SSE{Func: func(_ context.Context, e bites.EventWriter) error {
 				ran.Add(1)
@@ -577,13 +577,13 @@ func TestMiddlewareSeesAnEventsAsAStreamOfServerSentEventsAndMayDecorateItsHead(
 	var streaming atomic.Bool
 	var ctype atomic.Value
 	s := start(t, func(a *bites.App) {
-		a.Use(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+		a.Use(bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
 			res := next.Call(ctx)
 			streaming.Store(res.Streaming())
 			ctype.Store(res.ContentType())
 			res.AddHeader("X-Served-By", "mw")
 			return res, nil
-		})
+		}))
 		a.Get("/x", func(context.Context, Empty) (bites.Events[Tick], error) {
 			return bites.Events[Tick]{Func: func(_ context.Context, e bites.EventSender[Tick]) error { return e.Send("", Tick{N: 1}) }}, nil
 		})
@@ -801,7 +801,7 @@ func TestADoneOfAStreamRunsOnceWhenAMiddlewareReplacesTheResponseOrFailsOrPanics
 		t.Run(mode, func(t *testing.T) {
 			var taken, done, ran atomic.Int64
 			s := start(t, func(a *bites.App) {
-				a.Use(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+				a.Use(bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
 					res := next.Call(ctx)
 					switch mode {
 					case "replace":
@@ -810,7 +810,7 @@ func TestADoneOfAStreamRunsOnceWhenAMiddlewareReplacesTheResponseOrFailsOrPanics
 						return res, errors.New("late failure")
 					}
 					panic("late panic")
-				})
+				}))
 				doneRoute(&taken, &done, func(context.Context, *bites.StreamWriter) error {
 					ran.Add(1)
 					return nil

@@ -1,0 +1,245 @@
+package bites
+
+import (
+	"context"
+	"reflect"
+	"strconv"
+	"strings"
+)
+
+// How a Middleware states what Registration must know about it (ADR 0022): a MiddlewareInfo, read
+// through the optional Describer interface. The first-party middleware use the same door, so a
+// middleware is never recognised by its code, and one wrapped with Wrap keeps what it declared.
+
+// MiddlewareFunc makes a function a Middleware, as http.HandlerFunc makes one a Handler:
+//
+//	app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+//		res := next.Call(ctx)
+//		res.AddHeader("X-Served-By", "a")
+//		return res, nil
+//	}))
+//
+// It declares nothing: to state an answer or a placement, implement Describer on a type of your
+// own, or Wrap the middleware whose MiddlewareInfo should be kept. A nil MiddlewareFunc is refused
+// where it is given, as a nil Middleware is.
+type MiddlewareFunc func(ctx context.Context, req Request, next Next) (Response, error)
+
+// Serve calls f.
+func (f MiddlewareFunc) Serve(ctx context.Context, req Request, next Next) (Response, error) {
+	return f(ctx, req, next)
+}
+
+// Describer is a Middleware that states what Registration must know about it (ADR 0022): the
+// statuses it may answer instead of the route, for the API document, and where it may be given.
+// Declare is called at Registration, each time the middleware is given to a scope and when the
+// API document is built, and never for a request; it must return the same MiddlewareInfo each time.
+type Describer interface {
+	Describe() MiddlewareInfo
+}
+
+// MiddlewareInfo is what a Middleware states about itself (ADR 0022). The zero MiddlewareInfo states
+// nothing, as a Middleware that is not a Describer does; any other needs a Name, or the middleware
+// is refused where it is given.
+type MiddlewareInfo struct {
+	// Name names the middleware in a refusal ("RateLimiter", "audit"). It is required as soon as
+	// anything else is declared.
+	Name string
+
+	// Answers are the statuses the middleware may answer instead of the route, each from 100 to
+	// 599. The API document lists each on every route the middleware is on, as a problem+json,
+	// unless the route lists that status already; a 429 is documented with the rate limit's
+	// headers, as ErrorStatuses(429) is. Nil declares none.
+	Answers []int
+
+	// Place is where the middleware may be given: AnyScope, the zero value, is anywhere; AppOnly is
+	// App.Use only; NotOnApp is a group or a route only. Given elsewhere it is refused at
+	// Registration, naming Name and where it belongs.
+	Place Placement
+
+	// What only a first-party middleware declares: each reaches the chain's state or the route's
+	// plan, which a middleware outside this package cannot (ADR 0022, ADR 0032).
+	room       int                                     // bytes it writes in the request's slab, reserved at Registration so they cost no allocation
+	writesOnly bool                                    // Answers are only for methods other than GET, HEAD, OPTIONS and TRACE (CSRF)
+	shed       bool                                    // its 503 is the ServiceUnavailable answer, with Retry-After (ConcurrencyLimiter)
+	why        string                                  // why Place, said in the refusal
+	fix        string                                  // what to do instead, said in the refusal in place of the plain one
+	bind       func(a *App) error                      // a check against the app's own settings (CSRF reading the app's origins)
+	onRoute    func(in *inputPlan, out *outPlan) error // a check against each typed route it is on (Idempotency)
+}
+
+// Placement is where a Middleware may be given (MiddlewareInfo.Place).
+type Placement uint8
+
+const (
+	// AnyScope is the zero Placement: the app, a group or a route.
+	AnyScope Placement = iota
+	// AppOnly is App.Use only, for a middleware that must see requests no route matches (CORS
+	// answers a preflight, an OPTIONS request no route has).
+	AppOnly
+	// NotOnApp is a group or a route only (Use, Group.Use, UseEach), for a middleware that needs
+	// the route it runs for (Idempotency keeps an answer for each route).
+	NotOnApp
+)
+
+// String is the Placement's Go name: "AnyScope", "AppOnly" or "NotOnApp".
+func (p Placement) String() string {
+	switch p {
+	case AnyScope:
+		return "AnyScope"
+	case AppOnly:
+		return "AppOnly"
+	case NotOnApp:
+		return "NotOnApp"
+	}
+	return "Placement(" + strconv.Itoa(int(p)) + ")"
+}
+
+// Wrap returns a Middleware that runs fn in place of inner and keeps inner's MiddlewareInfo, so a
+// middleware wrapped in a function of the application's (to log around it, to skip it for some
+// requests) keeps its answers in the API document, its placement check and, for a first-party
+// one, its room in the request's slab:
+//
+//	limit := limiter.Middleware()
+//	logged := bites.Wrap(limit, func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+//		res, err := limit.Serve(ctx, req, next)
+//		if res.Status() == 429 {
+//			slog.InfoContext(ctx, "rate limited", "path", req.Path())
+//		}
+//		return res, err
+//	})
+//
+// fn runs inner itself, by calling inner.Serve(ctx, req, next) where it wants it to run; Wrap
+// cannot check that it does, so a fn that never runs inner states answers it never gives. A
+// MiddlewareFunc of the same function would declare nothing. It panics when inner or fn is nil.
+func Wrap(inner Middleware, fn func(ctx context.Context, req Request, next Next) (Response, error)) Middleware {
+	switch {
+	case isNilMiddleware(inner):
+		refuseMiddleware("Wrap", "the inner middleware is nil: give the Middleware whose MiddlewareInfo the wrapper keeps")
+	case fn == nil:
+		refuseMiddleware("Wrap", "the function is nil: give the function that runs in place of inner and calls inner.Serve")
+	}
+	return &wrapped{inner: inner, fn: fn}
+}
+
+// wrapped is the Middleware Wrap returns.
+type wrapped struct {
+	inner Middleware
+	fn    func(ctx context.Context, req Request, next Next) (Response, error)
+}
+
+func (w *wrapped) Serve(ctx context.Context, req Request, next Next) (Response, error) {
+	return w.fn(ctx, req, next)
+}
+
+func (w *wrapped) Describe() MiddlewareInfo { return infoOf(w.inner) }
+
+// isNilMiddleware reports whether m is nil, or holds a nil function or pointer.
+func isNilMiddleware(m Middleware) bool {
+	if m == nil {
+		return true
+	}
+	switch v := reflect.ValueOf(m); v.Kind() {
+	case reflect.Func, reflect.Pointer, reflect.Map, reflect.Slice, reflect.Chan, reflect.Interface:
+		return v.IsNil()
+	}
+	return false
+}
+
+// infoOf is m's MiddlewareInfo, the zero one when m is not a Describer. Registration only.
+func infoOf(m Middleware) MiddlewareInfo {
+	if d, ok := m.(Describer); ok {
+		return d.Describe()
+	}
+	return MiddlewareInfo{}
+}
+
+// checkMiddleware is Registration's look at middleware number n given to a scope: it is not
+// nil, and its MiddlewareInfo can be kept. It returns the MiddlewareInfo, or the refusal.
+func checkMiddleware(m Middleware, n int) (MiddlewareInfo, error) {
+	if isNilMiddleware(m) {
+		return MiddlewareInfo{}, refusalf("middleware %d is nil", n)
+	}
+	d := infoOf(m)
+	if strings.TrimSpace(d.Name) == "" {
+		if len(d.Answers) > 0 || d.Place != AnyScope || d.room != 0 || d.bind != nil || d.onRoute != nil {
+			return d, refusalf("middleware %d (%T) declares something but has no MiddlewareInfo.Name: give the name a refusal calls it by, such as \"audit\"", n, m)
+		}
+		return d, nil
+	}
+	if d.Place > NotOnApp {
+		return d, refusalf("middleware %d is %s, whose MiddlewareInfo.Place is %s: give AnyScope, AppOnly or NotOnApp", n, d.Name, d.Place)
+	}
+	for i, st := range d.Answers {
+		if st < 100 || st > 599 {
+			return d, refusalf("middleware %d is %s, whose MiddlewareInfo.Answers[%d] is %d, which is not a status: give statuses from 100 to 599", n, d.Name, i, st)
+		}
+	}
+	return d, nil
+}
+
+// misplaced says why d may not be given to the scope, onApp being whether it is the app, and
+// what to do instead; "" when it may.
+func (d *MiddlewareInfo) misplaced(onApp bool) string {
+	var fix string
+	switch {
+	case d.Place == AppOnly && !onApp:
+		fix = "give it to App.Use"
+	case d.Place == NotOnApp && onApp:
+		fix = "give it to a group or a route with Use"
+	default:
+		return ""
+	}
+	if d.fix != "" {
+		fix = d.fix
+	}
+	why := ""
+	if d.why != "" {
+		why = " (" + d.why + ")"
+	}
+	return d.Name + ", declared " + d.Place.String() + why + ": " + fix
+}
+
+// docAnswer is a status a middleware on a route declared, as the API document states it.
+type docAnswer struct {
+	status     int
+	writesOnly bool // only on a method other than GET, HEAD, OPTIONS and TRACE
+	shed       bool // the ServiceUnavailable answer, with Retry-After
+}
+
+// declaredAnswers is what the middleware among mw declared they may answer (ADR 0069).
+func declaredAnswers(mw []Middleware) []docAnswer {
+	var out []docAnswer
+	for _, m := range mw {
+		d := infoOf(m)
+		for _, st := range d.Answers {
+			out = append(out, docAnswer{status: st, writesOnly: d.writesOnly, shed: d.shed && st == 503})
+		}
+	}
+	return out
+}
+
+// checkOnRoute runs the checks the middleware among mw declared against a typed route's plans.
+func checkOnRoute(mw []Middleware, in *inputPlan, out *outPlan) error {
+	for _, m := range mw {
+		if d := infoOf(m); d.onRoute != nil {
+			if err := d.onRoute(in, out); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// bindMiddleware is Registration's look at the middleware a scope is given against the app's own
+// settings: a CSRF with no origins of its own reads the app's list (ADR 0057). It returns the
+// refusal, or nil.
+func (a *App) bindMiddleware(mw []Middleware) error {
+	for _, m := range mw {
+		if d := infoOf(m); d.bind != nil {
+			if err := d.bind(a); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

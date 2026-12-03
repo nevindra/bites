@@ -440,9 +440,9 @@ func TestThe500AfterAPanicOnAKeptConnectionCarriesNoCORSHeaderOfTheRequestBefore
 
 func TestAPanicInAMiddlewareOutsideCORSIsA500WithNoCORSHeadersBecauseNothingWasDecided(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			panic("outer")
-		}, bites.CORS(appOrigin))
+		}), bites.CORS(appOrigin))
 		app.Get("/users/{id}", getUser)
 	})
 	r := srv.Do(from("http://localhost:5173", "GET", "/users/7"))

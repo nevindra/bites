@@ -333,11 +333,11 @@ func TestAVaryTheHandlerSetIsKeptAndAcceptEncodingIsNotAddedTwice(t *testing.T) 
 func TestMiddlewareSeesTheUncompressedSizeAndCannotSeeTheCompressedBytes(t *testing.T) {
 	var size int
 	srv := startGzip(t, &bites.Gzip{}, func(a *bites.App) {
-		a.Use(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+		a.Use(bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
 			res := next.Call(ctx)
 			size = res.Size()
 			return res, nil
-		})
+		}))
 		sized(a)
 	})
 	plain := srv.Do(bitetest.Request{Method: "GET", Target: "/rows/4096"})

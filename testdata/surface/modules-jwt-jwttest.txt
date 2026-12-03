@@ -1,0 +1,1 @@
+func Token(tb testing.TB, secret []byte, kid string, claims any) string

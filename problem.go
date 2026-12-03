@@ -97,31 +97,36 @@ func (e *StatusError) WithHeader(name, value string) *StatusError {
 // HasStatus is implemented by an application's own error type to say which HTTP answer it is,
 // so a handler returns it, wrapped or not, without converting it (ADR 0049):
 //
-//	func (e *NotFoundError) HTTPStatus() (int, string) { return 404, e.What + " does not exist" }
+//	func (e *NotFoundError) HTTPError() *bites.StatusError {
+//		return bites.NotFound(e.What + " does not exist")
+//	}
 //
+// The method returns the whole answer, so a status, a detail, members (With, WithMembers) and
+// headers (WithHeader) are all available, and one added later is not a break for an implementer.
 // It is found through the same walk of the error chain as a StatusError, and the nearer of the
-// two wins. The status should be 400 or above (any other is answered as a 500 and logged, as for
-// NewError), and the message is the whole of what the client reads: the text of the errors that
-// wrap it never reaches the client. An empty message is a body with a title and a status only. The
-// answer carries no extra members and no headers; an error that needs them is converted with
-// NewError, With and WithHeader in the handler.
+// two wins. Build the value with NewError or a named constructor (NotFound, Conflict). A nil
+// return means this error has no answer of its own: the walk goes on to the error it wraps. The
+// status should be 400 or above (any other is answered as a 500 and logged, as for NewError),
+// and the message is the whole of what the client reads: the text of the errors that wrap it, and
+// the error's own Error(), never reach the client. The method is called once per answer, on the
+// error path only.
 type HasStatus interface {
 	error
-	HTTPStatus() (status int, message string)
+	HTTPError() *StatusError
 }
 
 // findStatus looks for the status an error stands for: the nearest *StatusError or HasStatus in
 // its chain, through Unwrap and through the branches of a joined error, in the order errors.As
-// would visit them. It returns nil when the chain has none. A HasStatus costs one StatusError on
-// the way out; a success pays nothing.
+// would visit them. It returns nil when the chain has none. A success pays nothing.
 func findStatus(err error) *StatusError {
 	for err != nil {
 		switch e := err.(type) {
 		case *StatusError:
 			return e
 		case HasStatus:
-			st, msg := e.HTTPStatus()
-			return &StatusError{Status: st, Message: msg}
+			if se := e.HTTPError(); se != nil {
+				return se
+			}
 		}
 		switch u := err.(type) {
 		case interface{ Unwrap() error }:
@@ -141,7 +146,7 @@ func findStatus(err error) *StatusError {
 }
 
 // WithErrorMapper gives the app a function that turns an error of a type the application does not
-// own, and so cannot give an HTTPStatus method, into the answer it stands for (ADR 0049):
+// own, and so cannot give an HTTPError method, into the answer it stands for (ADR 0049):
 //
 //	bites.WithErrorMapper(func(err error) *bites.StatusError {
 //		var pg *pgconn.PgError
@@ -245,6 +250,35 @@ func TooManyRequests(message string) *StatusError { return NewError(429, message
 
 // ServiceUnavailable is a 503.
 func ServiceUnavailable(message string) *StatusError { return NewError(503, message) }
+
+// MethodNotAllowed is a 405, for a handler that decides by the resource's state that the method
+// does not apply to it. A path with no route for the method is answered by the framework, with
+// the Allow header.
+func MethodNotAllowed(message string) *StatusError { return NewError(405, message) }
+
+// RequestTimeout is a 408: the client took too long to send what the handler waited for.
+func RequestTimeout(message string) *StatusError { return NewError(408, message) }
+
+// PayloadTooLarge is a 413, for a size the handler checks after decoding (a decoded image, a
+// count). The framework answers a body over its limit itself.
+func PayloadTooLarge(message string) *StatusError { return NewError(413, message) }
+
+// UnsupportedMediaType is a 415, for a content the handler checks after decoding. The framework
+// answers a Content-Type the route does not take itself.
+func UnsupportedMediaType(message string) *StatusError { return NewError(415, message) }
+
+// InternalServerError is a 500 whose message the client reads, as written. An error that is not a
+// StatusError is a 500 with no message, which is almost always what you want.
+func InternalServerError(message string) *StatusError { return NewError(500, message) }
+
+// NotImplemented is a 501: the route is declared and the application does not do this yet.
+func NotImplemented(message string) *StatusError { return NewError(501, message) }
+
+// BadGateway is a 502: a service this one called answered with something unusable.
+func BadGateway(message string) *StatusError { return NewError(502, message) }
+
+// GatewayTimeout is a 504: a service this one called did not answer in time.
+func GatewayTimeout(message string) *StatusError { return NewError(504, message) }
 
 // problem writes the answer of status as problem+json: title and status always, a detail when
 // there is one (ADR 0012). It is the one place an error answer is built, so 404, 405, 413, 415,

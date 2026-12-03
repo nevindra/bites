@@ -280,8 +280,10 @@ type gatedBroker struct {
 	gate chan struct{}
 }
 
-func (g *gatedBroker) Subscribe(name string, deliver func([]byte), gap func()) func() {
-	return g.Broker.Subscribe(name, func(p []byte) { <-g.gate; deliver(p) }, gap)
+func (g *gatedBroker) Subscribe(name string, s bites.Subscriber) func() {
+	deliver := s.Deliver
+	s.Deliver = func(p []byte) { <-g.gate; deliver(p) }
+	return g.Broker.Subscribe(name, s)
 }
 
 type clientFrame struct {

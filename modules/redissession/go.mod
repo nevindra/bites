@@ -12,7 +12,3 @@ require (
 	go.uber.org/atomic v1.12.0 // indirect
 	golang.org/x/sys v0.48.0 // indirect
 )
-
-// While the modules live beside the core, they build against the core beside them. A release tags
-// the core first and replaces this line with its version (ADR 0070).
-replace github.com/nevindra/bites => ../..

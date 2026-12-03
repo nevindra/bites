@@ -24,7 +24,7 @@ type SignUp struct {
 }
 
 func newApp(ctx context.Context, pool *pgxpool.Pool, broker *pgnotify.Broker, mail Mailer) (*bites.App, error) {
-	jobs := pgjobs.New(pgjobs.Options{Pool: pool, Notify: broker})
+	jobs := pgjobs.New(pgjobs.Options{DB: pool, Notify: broker})
 	if err := pgmigrate.Run(ctx, pool, jobs.Migrations()); err != nil { // with your own set: Migrating the database
 		return nil, err
 	}
@@ -54,7 +54,7 @@ func newApp(ctx context.Context, pool *pgxpool.Pool, broker *pgnotify.Broker, ma
 ```
 
 - **The job exists if and only if the user does.** A rollback, a failed insert or a crash before the commit leaves no job; a commit leaves both. Through the pool instead of `tx`, the job is stored at once on its own.
-- **The job starts as soon as the transaction commits.** With `Options.Notify` (the [`pgnotify`](../reference/pgnotify.md) Broker the application runs for its Topics) the enqueue sends a wake-up in the same transaction, which every instance hears at the commit; without one, the workers find it at their next poll, one second by default.
+- **The job starts as soon as the transaction commits.** With `Options.Notify` (a [`pgjobs.Notifier`](../reference/pgjobs.md#pgjobsnotifier), which the [`pgnotify`](../reference/pgnotify.md) Broker the application runs for its Topics is; `natsbroker` is not, since NATS cannot send in a Postgres transaction) the enqueue sends a wake-up in the same transaction, which every instance hears at the commit; without one, the workers find it at their next poll, one second by default, and if the Notifier's subscription ends for good the Service logs it at Error and goes on polling. `Options.DB` is the pool, or a `pg.DB` that wraps it ([`pgjobs.DB`](../reference/pgjobs.md#pgjobsdb)).
 - **Every instance that registers the Service runs jobs.** Each claims due jobs with `FOR UPDATE SKIP LOCKED`, so two never take the same one, and holds each under a lease its heartbeat extends. An instance that only enqueues (a migration tool, a CLI) registers the kinds and does not register the Service.
 - **Register every kind before the app starts.** A Register after the Service started, a kind registered twice, or a queue not in `Options.Queues` is a panic naming the line, as a route's mistakes are.
 
@@ -177,7 +177,7 @@ The admin route, the import job and the test that make a user call `users.SignUp
 **`Options.Queues` names the queues and how many of each one instance runs at once**: `{"default": 10}` when it is empty. Give a slow kind its own queue so it cannot take every worker:
 
 ```go
-jobs := pgjobs.New(pgjobs.Options{Pool: pool, Notify: broker, Queues: map[string]int{"default": 10, "extract": 2}})
+jobs := pgjobs.New(pgjobs.Options{DB: pool, Notify: broker, Queues: map[string]int{"default": 10, "extract": 2}})
 extract := pgjobs.Register(jobs, "extract-text", extractText, pgjobs.KindOptions{Queue: "extract", Timeout: 5 * time.Minute})
 ```
 
@@ -238,7 +238,7 @@ The claims of a queue with such a kind take a lock, one instance at a time, and 
 ```go
 func TestSignUpSendsTheWelcomeThenTheReminderADayLater(t *testing.T) {
 	clk := bitetest.NewClock()
-	jobs := pgjobs.New(pgjobs.Options{Pool: testPool(t), Table: "t_signup_jobs", Clock: clk})
+	jobs := pgjobs.New(pgjobs.Options{DB: testPool(t), Table: "t_signup_jobs", Clock: clk})
 	welcome := pgjobs.Register(jobs, "welcome-mail", sendWelcome)
 	mail := &fakeMailer{}
 	app := newAppWith(jobs, mail, bites.WithClock(clk))

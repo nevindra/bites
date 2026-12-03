@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"reflect"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -415,8 +416,7 @@ func (c *Client) wake(ctx context.Context, q Querier, queue string) error {
 	if err == nil {
 		return nil
 	}
-	switch q.(type) {
-	case *pgxpool.Pool, *pgx.Conn:
+	if !inTransaction(c.opt.DB, q) {
 		c.log().Warn("pgjobs: the job is stored but the wake-up was not sent; the workers find it by polling", "queue", queue, "err", err)
 		return nil
 	}
@@ -460,3 +460,17 @@ func (f *failError) Error() string {
 }
 
 func (f *failError) Unwrap() error { return f.err }
+
+// inTransaction reports whether a statement through q may belong to a transaction the caller
+// holds, so that its failure aborts it: true for anything that is not the Client's own DB, a pool
+// or a plain connection. The doubt is resolved toward the error, which the caller sees.
+func inTransaction(own DB, q Querier) bool {
+	switch q.(type) {
+	case *pgxpool.Pool, *pgx.Conn:
+		return false
+	}
+	if r := reflect.TypeOf(q); r != nil && r.Comparable() && reflect.TypeOf(own) == r {
+		return any(q) != any(own)
+	}
+	return true
+}

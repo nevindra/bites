@@ -57,7 +57,7 @@ Two answers are not 400, because the request's form is wrong rather than its con
 
 ## Answering with a status
 
-**Return a [`StatusError`](../reference/errors.md#statuserror) to answer with a status and a message of your choosing.** The constructors cover the common statuses: [`BadRequest`](../reference/errors.md#badrequest) (400), [`Unauthorized`](../reference/errors.md#unauthorized) (401), [`Forbidden`](../reference/errors.md#forbidden) (403), [`NotFound`](../reference/errors.md#notfound) (404), [`Gone`](../reference/errors.md#gone) (410, a one-time or expiring link that was used or ran out, where `NotFound` would suggest a wrong address), [`Conflict`](../reference/errors.md#conflict) (409), [`PreconditionFailed`](../reference/errors.md#preconditionfailed) (412), [`PreconditionRequired`](../reference/errors.md#preconditionrequired) (428), [`UnprocessableEntity`](../reference/errors.md#unprocessableentity) (422), [`TooManyRequests`](../reference/errors.md#toomanyrequests) (429) and [`ServiceUnavailable`](../reference/errors.md#serviceunavailable) (503). [`NewError`](../reference/errors.md#newerror) takes any status from 400 to 599, and its `title` is the status's registered reason phrase (`NewError(423, ...)` is `Locked`), or `Status N` for a status with none; any other status is answered as a 500 and logged, because it can only be a mistake. The message becomes `detail`.
+**Return a [`StatusError`](../reference/errors.md#statuserror) to answer with a status and a message of your choosing.** The constructors cover the common statuses: [`BadRequest`](../reference/errors.md#badrequest) (400), [`Unauthorized`](../reference/errors.md#unauthorized) (401), [`Forbidden`](../reference/errors.md#forbidden) (403), [`NotFound`](../reference/errors.md#notfound) (404), [`Gone`](../reference/errors.md#gone) (410, a one-time or expiring link that was used or ran out, where `NotFound` would suggest a wrong address), [`Conflict`](../reference/errors.md#conflict) (409), [`PreconditionFailed`](../reference/errors.md#preconditionfailed) (412), [`PreconditionRequired`](../reference/errors.md#preconditionrequired) (428), [`UnprocessableEntity`](../reference/errors.md#unprocessableentity) (422), [`TooManyRequests`](../reference/errors.md#toomanyrequests) (429) and [`ServiceUnavailable`](../reference/errors.md#serviceunavailable) (503), and for the rest of the family [`MethodNotAllowed`](../reference/errors.md#methodnotallowed) (405), [`RequestTimeout`](../reference/errors.md#requesttimeout) (408), [`PayloadTooLarge`](../reference/errors.md#payloadtoolarge) (413), [`UnsupportedMediaType`](../reference/errors.md#unsupportedmediatype) (415), [`InternalServerError`](../reference/errors.md#internalservererror) (500), [`NotImplemented`](../reference/errors.md#notimplemented) (501), [`BadGateway`](../reference/errors.md#badgateway) (502) and [`GatewayTimeout`](../reference/errors.md#gatewaytimeout) (504). State an answer with one of them and not with a `&StatusError{...}` literal. [`NewError`](../reference/errors.md#newerror) takes any status from 400 to 599, and its `title` is the status's registered reason phrase (`NewError(423, ...)` is `Locked`), or `Status N` for a status with none; any other status is answered as a 500 and logged, because it can only be a mistake. The message becomes `detail`.
 
 <!-- compiles: decls -->
 ```go
@@ -154,7 +154,7 @@ A field of the struct that is written as `type`, `title`, `status`, `detail`, `i
 
 ## Wrapping errors and finding the status
 
-**The framework finds a status error (or an error type that has an `HTTPStatus` method) anywhere in the chain, and the client sees that error's message, never the outer text.** So wrapping adds context for your log without leaking it ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)):
+**The framework finds a status error (or an error type that has an `HTTPError` method) anywhere in the chain, and the client sees that error's message, never the outer text.** So wrapping adds context for your log without leaking it ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)):
 
 <!-- compiles: decls -->
 ```go
@@ -173,7 +173,7 @@ func isNotFound(err error) bool {
 }
 ```
 
-**Your own error types can say their status, so they need no conversion.** An error type with an `HTTPStatus() (int, string)` method is found by the same walk, and is answered with that status and that message. A service that returns `*NotFoundError` from forty places then needs no `nilohttp.Err(err)` at each handler ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)):
+**Your own error types can say their status, so they need no conversion.** An error type with an `HTTPError() *bites.StatusError` method is found by the same walk, and is answered with the answer it returns: its status, its message, and the members and headers it adds. A service that returns `*NotFoundError` from forty places then needs no `nilohttp.Err(err)` at each handler ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)):
 
 <!-- compiles: decls -->
 ```go
@@ -182,7 +182,9 @@ type NotFoundError struct{ What string }
 
 func (e *NotFoundError) Error() string { return "repo: " + e.What + " not found" }
 
-func (e *NotFoundError) HTTPStatus() (int, string) { return 404, e.What + " does not exist" }
+func (e *NotFoundError) HTTPError() *bites.StatusError {
+	return bites.NotFound(e.What + " does not exist")
+}
 
 func showDeal(ctx context.Context, in struct{}) (bites.NoContent, error) {
 	// A 404 saying "deal does not exist"; "load deal" and "repo: deal not found" stay in the log.
@@ -190,13 +192,15 @@ func showDeal(ctx context.Context, in struct{}) (bites.NoContent, error) {
 }
 ```
 
-If a chain holds both a `StatusError` and such a type, the nearer one decides. The message is all the client reads; a code or a header is added by converting in the handler with `NewError(...).With(...)`. An error without either is still a 500 with no message.
+If a chain holds both a `StatusError` and such a type, the nearer one decides. The message is all the client reads. A code or a header goes on the value the method returns (`bites.ServiceUnavailable("busy").WithHeader("Retry-After", "5").With("code", "busy")`), and a nil return says this error has no answer of its own, so the walk goes on to the error it wraps. An error without either is still a 500 with no message.
+
+A module's error that blames the client states its status the same way, so you return it as it is (`pg.ErrNotFound` is a 404, `storage.ErrTooLarge` a 413, `pgjobs.ErrNotFound` a 404); an error that means your own code was wrong, such as `password.ErrTooLong` reaching `Hash`, is a 500 and a log line, because the Input should have bounded the field and named it in a 400.
 
 The framework maps no driver's errors, because that would mean importing the driver ([ADR 0006](../adr/0006-no-third-party-dependency-in-the-core.md)). Turning `pgx.ErrNoRows` or `sql.ErrNoRows` into a 404 is yours: one line in the handler, as `pay` does above, or once for the whole app in [`WithErrorMapper`](#mapping-errors-you-do-not-own). A `StatusError` is an error whose `Error()` is the message, or `404 Not Found` when the message is empty.
 
 ## Mapping errors you do not own
 
-**A driver's error cannot have an `HTTPStatus` method, so the app says once what each one means with [`WithErrorMapper`](../reference/errors.md#witherrormapper).** The function gets the error as it was returned, wrapped or not, and returns the `StatusError` it stands for, or nil. Without it every handler converts, or every unconverted `pgx.ErrNoRows` is a 500 ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)):
+**A driver's error cannot have an `HTTPError` method, so the app says once what each one means with [`WithErrorMapper`](../reference/errors.md#witherrormapper).** The function gets the error as it was returned, wrapped or not, and returns the `StatusError` it stands for, or nil. Without it every handler converts, or every unconverted `pgx.ErrNoRows` is a 500 ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)):
 
 ```go
 app := bites.New(bites.WithErrorMapper(func(err error) *bites.StatusError {

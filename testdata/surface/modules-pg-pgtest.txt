@@ -1,0 +1,8 @@
+func Begin(t testing.TB, db pg.DB) pg.DB
+func Check(t testing.TB, db pg.DB)
+func CheckSeed(t testing.TB, db pg.DB, seeds ...pg.SeedFunc)
+func Exists[T any](t testing.TB, db pg.DB, q *pg.Query[T], args ...any)
+func Insert[T any](t testing.TB, db pg.DB, f *pg.Factory[T], overrides ...func(*T)) T
+func Missing[T any](t testing.TB, db pg.DB, q *pg.Query[T], args ...any)
+func Rows[T any](t testing.TB, db pg.DB, q *pg.Query[T], want int, args ...any)
+func Statements(t testing.TB, db pg.DB, want int, fn func(db pg.DB))

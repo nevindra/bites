@@ -267,7 +267,7 @@ func SignedBy(s *Signer) RouteOption {
 			c.refuse("SignedBy is given twice (a group may have given one): a route is checked by one Signer, so keep one SignedBy, and give its Signer the old key as a second key to rotate")
 		default:
 			c.signer = s
-			c.mw = append(c.mw, s.serve)
+			c.mw = append(c.mw, MiddlewareFunc(s.serve))
 		}
 	}
 }

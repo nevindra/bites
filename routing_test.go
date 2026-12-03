@@ -325,10 +325,10 @@ func TestAnApplicationCanBundleRouteOptionsAndKeepGivingOthersAfterThem(t *testi
 func TestOptionsGivenToAGroupApplyToEveryRouteInTheOrderTheyAreListed(t *testing.T) {
 	seen := ""
 	mark := func(s string) bites.Middleware {
-		return func(ctx context.Context, r bites.Request, next bites.Next) (bites.Response, error) {
+		return bites.MiddlewareFunc(func(ctx context.Context, r bites.Request, next bites.Next) (bites.Response, error) {
 			seen += s
 			return next.Call(ctx), nil
-		}
+		})
 	}
 	srv := start(t, func(app *bites.App) {
 		g := app.Group("/g", bites.Options(bites.Use(mark("1")), bites.Options(bites.Use(mark("2")), bites.Use(mark("3")))))

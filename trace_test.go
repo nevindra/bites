@@ -168,11 +168,11 @@ func TestTheTraceIsSeenByObserversMiddlewareProvidersAndAContextKeptAfterTheRequ
 	})
 	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithTraceContext(bites.TraceContext{}), bites.WithObserver(obs))
 	app.Public()
-	app.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+	app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 		tr, _ := bites.TraceFrom(ctx)
 		got <- "middleware " + tr.ID.String()
 		return next.Call(ctx), nil
-	})
+	}))
 	app.Provide(func(ctx context.Context, _ bites.Request, _ struct{}) (spanCtx, error) {
 		tr, _ := bites.TraceFrom(ctx)
 		got <- "provider " + tr.ID.String()

@@ -145,7 +145,11 @@ func (c *Client) start(life context.Context) error {
 		}
 	}
 	if c.opt.Notify != nil {
-		r.unsub = c.opt.Notify.Subscribe(c.topic, func([]byte) { r.poke() }, r.poke)
+		r.unsub = c.opt.Notify.Subscribe(c.topic, bites.Subscriber{
+			Deliver: func([]byte) { r.poke() },
+			Gap:     r.poke,
+			Fail:    r.notifyFailed,
+		})
 	}
 	r.loops.Add(2)
 	go r.claimLoop()
@@ -166,6 +170,13 @@ func (r *runner) poke() {
 	case r.wake <- struct{}{}:
 	default:
 	}
+}
+
+// notifyFailed is the Notifier's word that it ended the subscription for good (Fail). The Service
+// does not stop: the workers poll every PollEvery, which finds every due job, only later than a
+// notification would. It says so at Error, once, where an operator reads it.
+func (r *runner) notifyFailed(err error) {
+	r.c.log().Error("pgjobs: the notification subscription ended for good, so the workers of this instance find new jobs by polling only, within PollEvery; restart the instance or fix the broker", "poll", r.c.opt.PollEvery, "err", err)
 }
 
 // leave stops the claiming and the wake-ups; the running jobs go on.
@@ -377,7 +388,7 @@ func (r *runner) beat() {
 	until := now.Add(r.c.opt.Lease)
 	ctx, cancel := context.WithTimeout(r.vals, r.c.opt.Lease/3)
 	defer cancel()
-	rows, err := r.c.opt.Pool.Query(ctx, r.c.q.heartbeat, until, ids, claims)
+	rows, err := r.c.opt.DB.Query(ctx, r.c.q.heartbeat, until, ids, claims)
 	var kept []ID
 	if err == nil {
 		kept, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (ID, error) {
@@ -459,7 +470,7 @@ func (c *Client) claim(ctx context.Context, queue string, n int, kinds []string,
 		skip = [][16]byte{}
 	}
 	if !c.queuesMade.Load() {
-		if _, err := c.opt.Pool.Exec(ctx, c.q.ensureQueues, c.queues); err != nil {
+		if _, err := c.opt.DB.Exec(ctx, c.q.ensureQueues, c.queues); err != nil {
 			return nil, token, fmt.Errorf("make the rows of the queues: %w", err)
 		}
 		c.queuesMade.Store(true)
@@ -476,7 +487,7 @@ func (c *Client) claim(ctx context.Context, queue string, n int, kinds []string,
 	c.mu.Unlock()
 	scan := func(row pgx.CollectableRow) (Record, error) { return scanRecord(row) }
 	if len(limited) == 0 {
-		rows, err := c.opt.Pool.Query(ctx, c.q.claim, now, now.Add(c.opt.Lease), token, queue, kinds, n, skip)
+		rows, err := c.opt.DB.Query(ctx, c.q.claim, now, now.Add(c.opt.Lease), token, queue, kinds, n, skip)
 		if err != nil {
 			return nil, token, err
 		}
@@ -486,7 +497,7 @@ func (c *Client) claim(ctx context.Context, queue string, n int, kinds []string,
 	// A kind of this queue is limited per key: the lock first, in its own statement, so the claim's
 	// snapshot is taken after the claim before it has committed (specs/pgjobs-limit).
 	var recs []Record
-	err := pgx.BeginFunc(ctx, c.opt.Pool, func(tx pgx.Tx) error {
+	err := pgx.BeginFunc(ctx, c.opt.DB, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, c.q.claimLock, "bites/pgjobs/claim/"+c.table+"/"+queue); err != nil {
 			return err
 		}
@@ -597,19 +608,19 @@ func (c *Client) record(stopping context.Context, k *kind, rec Record, own *owne
 	switch {
 	case err == nil:
 		out.State = StateCompleted
-		tag, werr = c.opt.Pool.Exec(ctx, c.q.complete, id, claim, now)
+		tag, werr = c.opt.DB.Exec(ctx, c.q.complete, id, claim, now)
 	case stopping.Err() != nil && !failed:
 		out.State, out.Released, out.Next = StateAvailable, true, now
-		tag, werr = c.opt.Pool.Exec(ctx, c.q.release, id, claim, now)
+		tag, werr = c.opt.DB.Exec(ctx, c.q.release, id, claim, now)
 	case snz != nil:
 		out.State, out.Snoozed, out.Next = StateAvailable, true, now.Add(snz.d)
-		tag, werr = c.opt.Pool.Exec(ctx, c.q.snooze, id, claim, out.Next)
+		tag, werr = c.opt.DB.Exec(ctx, c.q.snooze, id, claim, out.Next)
 	case failed || rec.Attempt >= rec.MaxAttempts:
 		out.State = StateFailed
-		tag, werr = c.opt.Pool.Exec(ctx, c.q.fail, id, claim, now, clean(err.Error()))
+		tag, werr = c.opt.DB.Exec(ctx, c.q.fail, id, claim, now, clean(err.Error()))
 	default:
 		out.State, out.Next = StateAvailable, now.Add(max(k.backoff(rec.Attempt), 0))
-		tag, werr = c.opt.Pool.Exec(ctx, c.q.retry, id, claim, out.Next, clean(err.Error()))
+		tag, werr = c.opt.DB.Exec(ctx, c.q.retry, id, claim, out.Next, clean(err.Error()))
 	}
 	log := c.log().With("id", rec.ID.String(), "kind", rec.Kind, "queue", rec.Queue, "attempt", rec.Attempt)
 	switch {
@@ -619,7 +630,7 @@ func (c *Client) record(stopping context.Context, k *kind, rec Record, own *owne
 	case tag.RowsAffected() == 0:
 		var st string
 		var ours bool
-		if c.opt.Pool.QueryRow(ctx, c.q.stateOwn, id, claim).Scan(&st, &ours) == nil {
+		if c.opt.DB.QueryRow(ctx, c.q.stateOwn, id, claim).Scan(&st, &ours) == nil {
 			out.State = State(st)
 		}
 		// Job.Complete keeps the claim on the row it completes, so a completed row that still
@@ -651,7 +662,7 @@ func (c *Client) record(stopping context.Context, k *kind, rec Record, own *owne
 func (c *Client) rescue(ctx context.Context) (int, error) {
 	total := 0
 	for {
-		rows, err := c.opt.Pool.Query(ctx, c.q.rescue, c.now())
+		rows, err := c.opt.DB.Query(ctx, c.q.rescue, c.now())
 		if err != nil {
 			return total, fmt.Errorf("pgjobs: rescue: %w", err)
 		}
@@ -687,7 +698,7 @@ func (c *Client) Prune(ctx context.Context) (int, error) {
 		keep  time.Duration
 	}{{StateCompleted, c.opt.KeepCompleted}, {StateFailed, c.opt.KeepFailed}, {StateCancelled, c.opt.KeepFailed}} {
 		for {
-			tag, err := c.opt.Pool.Exec(ctx, c.q.prune, string(p.state), now.Add(-p.keep))
+			tag, err := c.opt.DB.Exec(ctx, c.q.prune, string(p.state), now.Add(-p.keep))
 			if err != nil {
 				return total, fmt.Errorf("pgjobs: prune %s jobs: %w (%d deleted before it failed)", p.state, err, total)
 			}

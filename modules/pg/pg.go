@@ -51,8 +51,8 @@ var ErrNotFound error = notFound{}
 
 type notFound struct{}
 
-func (notFound) Error() string             { return "pg: no row was found" }
-func (notFound) HTTPStatus() (int, string) { return 404, "not found" }
+func (notFound) Error() string                 { return "pg: no row was found" }
+func (notFound) HTTPError() *bites.StatusError { return bites.NotFound("not found") }
 
 // ErrContention is what a statement or a transaction answers when Postgres gave up on it because
 // of other transactions: a serialization failure (40001), a deadlock (40P01) or a lock that NOWAIT

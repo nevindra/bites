@@ -136,10 +136,10 @@ func TestTheAccessLogAddsTheAttributesAMiddlewareOrProviderAddedAfterItsOwn(t *t
 	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
 		app.Provide(sessionFromHeader(nil))
 		app.Provide(callerFromSession)
-		app.Get("/me", me, bites.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		app.Get("/me", me, bites.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			req.AddLogAttrs(slog.String("tenant", "t-9"))
 			return next.Call(ctx), nil
-		}))
+		})))
 	})
 	srv.Do(withAuth("tok"))
 	recs := waitRecords(t, srv, lb, 1)
@@ -219,9 +219,9 @@ func TestTheAccessLogSizeIsTheCompressedSizeWhenGzipCompressedTheAnswer(t *testi
 
 func TestTheAccessLogSizeOfAProblemAMiddlewareReturnedIsTheBodySent(t *testing.T) {
 	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
-		app.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			return bites.Problem(401, "a token is required"), nil
-		})
+		}))
 		app.Get("/users/{id}", getUser)
 	})
 	r := srv.Do(req("GET", "/users/1"))

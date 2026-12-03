@@ -6,7 +6,3 @@ require (
 	github.com/andybalholm/brotli v1.2.7
 	github.com/nevindra/bites v0.0.0-20261203113421-b7f574aaf6e6
 )
-
-// While the modules live beside the core, they build against the core beside them. A release tags
-// the core first and replaces this line with its version (ADR 0070).
-replace github.com/nevindra/bites => ../..

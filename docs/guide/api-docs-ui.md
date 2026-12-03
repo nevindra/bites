@@ -10,7 +10,7 @@
 go get github.com/nevindra/bites/modules/docsui
 ```
 
-Until the first release tags the modules, the `go.mod` of a module in this repository points at the core beside it, so use it from inside the repository, or with a `replace` of your own.
+Until the first release tags the modules, fetch it by commit: `go get github.com/nevindra/bites/modules/docsui@<commit>` ([Getting started](./getting-started.md)), with no `replace` of your own.
 
 ## Mounting it
 

@@ -625,11 +625,51 @@ Error says the topic's name, the size and the limit, and what to do: send less, 
 type Broker interface {
 	Accepts(name string) error
 	Publish(ctx context.Context, name string, payload []byte) error
-	Subscribe(name string, deliver func(payload []byte), gap func()) (stop func())
+	Subscribe(name string, s Subscriber) (stop func())
 }
 ```
 
-Broker carries a Topic's messages between instances. It is implemented by modules and by tests, not called by an application: the server's own code hears a Topic with [`Topic.Listen`](#topiclisten). `Accepts` reports whether a name can be carried, so `NewTopic` refuses one that cannot. `Publish` sends `payload` to every instance subscribed to `name`, this one included, returns once the broker has accepted it, and never truncates: a payload over the broker's own limit is a [`*PayloadError`](#payloaderror) whose `Limit` is what is left to the payload for `name`, with what the broker counts besides it (the name, a separator) already taken off, so a program never computes it; any other failure is any other error. `Subscribe` starts delivering every payload published to `name`, in the order the broker received them, one at a time, and returns `stop`; `gap` is called when payloads may have been lost, from any goroutine, and must not block. `Subscribe` never fails (a broker that is down delivers again when it is back), and neither `Subscribe` nor `stop` blocks on the network. `deliver` may call `stop` synchronously, so a broker must not hold a lock `stop` needs while it delivers. Each payload given to `deliver` is the delivery's to keep: the broker gives every call bytes of its own and never changes them afterwards.
+Broker carries a Topic's messages between instances. It is implemented by modules and by tests, not called by an application: the server's own code hears a Topic with [`Topic.Listen`](#topiclisten). `Accepts` reports whether a name can be carried, so `NewTopic` refuses one that cannot. `Publish` sends `payload` to every instance subscribed to `name`, this one included, returns once the broker has accepted it, and never truncates: a payload over the broker's own limit is a [`*PayloadError`](#payloaderror) whose `Limit` is what is left to the payload for `name`, with what the broker counts besides it (the name, a separator) already taken off, so a program never computes it; a failure because the broker cannot reach its server wraps [`ErrBrokerDown`](#errbrokerdown), one after the broker was closed wraps [`ErrBrokerClosed`](#errbrokerclosed), and any other failure is any other error. `Subscribe` starts delivering every payload published to `name`, in the order the broker received them, one at a time, and returns `stop`; the functions it calls are the [`Subscriber`](#subscriber). It never returns an error (a connection that dropped is not a failure: the broker delivers again when it is back and calls `Gap`), and neither `Subscribe` nor `stop` blocks on the network; a failure that will not mend is `Fail`. `stop` is safe to call more than once and after a `Fail`. `Deliver` may call `stop` synchronously, so a broker must not hold a lock `stop` needs while it delivers. Each payload given to `Deliver` is the delivery's to keep: the broker gives every call bytes of its own and never changes them afterwards.
+
+The interface does not grow. What only some brokers have is an optional interface that a Topic finds with a type assertion on its broker, and a broker that lacks it need not mention it; the first is [`BrokerReadiness`](#brokerreadiness). A new callback of `Subscribe` is a new field of `Subscriber`, which a broker already written ignores ([ADR 0081](../adr/0081-a-topic-reaches-other-instances-through-a-broker-and-postgres-is-a-module.md)).
+
+### `Subscriber`
+
+```go
+type Subscriber struct {
+	Deliver func(payload []byte)
+	Gap     func()
+	Fail    func(err error)
+}
+```
+
+Subscriber is what `Broker.Subscribe` is given. `Deliver` is called with every payload published to the name, one call at a time for one subscription, each payload its own bytes to keep; a nil `Deliver` is a subscription that hears nothing. `Gap` is called when payloads may have been lost for this subscription (a connection that dropped and came back), once the broker is delivering again; it may be called from any goroutine and must not block, and nil means the event is ignored. `Fail` is called at most once, from any goroutine (the one of `Subscribe` included, when the broker is already closed), when the broker can no longer deliver the subscription and will not by itself: `Close` was called, a credential was revoked, the server removed the subscription for good. After it the subscription delivers nothing more and is not resubscribed. The error says why, and wraps [`ErrBrokerClosed`](#errbrokerclosed) when the broker was closed. It must not block. A Topic sets all three: on `Fail` it logs the error at Error with the topic's name and closes the Sockets it holds with 1011 (reason "the broker failed"), spread as a go-away is; the next Socket to join subscribes again. A `SocketOwners` closes every Socket it holds with 1011, as it does for a gap. Functions added with `Topic.Listen` are not told: the log line is where an agent reads it. A program that calls `Subscribe` itself may leave `Gap` and `Fail` nil.
+
+### `BrokerReadiness`
+
+```go
+type BrokerReadiness interface {
+	Listening() bool
+}
+```
+
+BrokerReadiness is the optional capability of a broker that knows whether it can deliver now, found by a type assertion on the `Broker`: `modules/pgnotify` and `modules/natsbroker` have it, and a broker with no connection to keep (`bitetest.Broker`) need not. `Listening` reports whether the connection that carries the subscriptions is live, and must be safe for concurrent use and not block. It is how readiness is wired (`app.SetReady(broker.Listening())`), and when a `Publish` through a broker that implements it fails with an error that does not wrap `ErrBrokerDown` or `ErrBrokerClosed` while `Listening` is false, the Topic wraps the error with `ErrBrokerDown`, so a third-party broker is told apart from an encoding failure without writing the sentinel.
+
+### `ErrBrokerDown`
+
+```go
+var ErrBrokerDown error
+```
+
+ErrBrokerDown is what a `Publish` through a broker wraps when the broker cannot reach its server (Postgres is down, the NATS connection is being re-made, `Run` has not connected yet). Find it with `errors.Is` to tell "retry later" from a message that does not encode or is too large (a `*PayloadError`). It states its HTTP answer ([`HasStatus`](./errors.md#hasstatus)): a handler that returns it answers 503 with the generic detail "realtime messaging is unavailable: try again shortly", and the error's own text, which names the module and the cause, goes to the log. Nothing was sent.
+
+### `ErrBrokerClosed`
+
+```go
+var ErrBrokerClosed error
+```
+
+ErrBrokerClosed is what a `Publish` wraps after `Close` was called on the broker, and the error a `Subscriber`'s `Fail` receives when a broker is closed under it. It is permanent for that broker: make another, or stop publishing. A handler that returns it answers 503 as `ErrBrokerDown` does.
 
 ## Limits and origins
 

@@ -109,6 +109,7 @@ In the order the guide teaches them. Each row is one guide page and the referenc
 | [The API documentation UI](./guide/api-docs-ui.md) | [`docsui`](./reference/docsui.md) | [OpenAPI](./design/openapi.md) |
 | [Writing descriptions as doc comments](./guide/doc-comments.md) | [`bites-doc`](./reference/tools.md) | [OpenAPI](./design/openapi.md) |
 | [Building the documentation site](./guide/documentation-site.md) | [`bites-site`](./reference/tools.md) | [Documentation tooling](./design/docs-tooling.md) |
+| [Working in the repository and releasing it](./guide/releasing.md) | [`release`](./reference/tools.md) | [Principles](./design/principles.md) |
 
 ### Design pages with no guide page of their own
 

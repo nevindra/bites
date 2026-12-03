@@ -15,7 +15,7 @@ c := cache.New(cache.Options{Store: cache.NewMemory(cache.MemoryOptions{})}) // 
 A memory store is private to one process and bounded (10,000 entries and 64 MiB unless you say), so two instances each have their own. When the cache must be one for the application, use `pgcache` (Postgres, with the table from `Migrations()` and its Service) or `rediscache` (Redis or Valkey, nothing to create):
 
 ```go
-store := pgcache.New(pgcache.Options{Pool: pool})
+store := pgcache.New(pgcache.Options{DB: pool})
 err := pgmigrate.Run(ctx, pool, store.Migrations()) // before the app starts
 app.Service(store.Service())                        // deletes expired rows
 c := cache.New(cache.Options{Store: store, Prefix: "myapp"})
@@ -25,6 +25,8 @@ c := cache.New(cache.Options{Store: store, Prefix: "myapp"})
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
 c := cache.New(cache.Options{Store: rediscache.New(rediscache.Options{Client: client}), Prefix: "myapp"})
 ```
+
+`pgcache.Options.DB` takes the pool or any `pg.DB`, so a test can give it the transaction of `pgtest.Begin`. Its Service is named `pgcache/<table>`: two stores on different tables each register one, and stores that share a table are swept by one Service, so register one only (a second is refused at Registration as a name registered twice).
 
 Give the `Prefix` an application name when a Redis or a table is shared. Never put an email or a secret in a key: keys are readable in the store.
 

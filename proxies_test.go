@@ -18,12 +18,12 @@ import (
 )
 
 // whoIs answers with the ClientAddr and Scheme the app sees, as response headers.
-func whoIs(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+var whoIs = bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 	res := next.Call(ctx)
 	res.AddHeader("X-Client", req.ClientAddr().String())
 	res.AddHeader("X-Scheme", req.Scheme())
 	return res, nil
-}
+})
 
 func proxied(t *testing.T, opts ...bites.Option) *bitetest.Server {
 	t.Helper()
@@ -146,10 +146,10 @@ func TestAPrefixWithHostBitsSetIsMaskedNotRefused(t *testing.T) {
 func TestARequestKeptPastItsAnswerHasNoClientAddrAndNoScheme(t *testing.T) {
 	var kept bites.Request
 	srv := startWith(t, func(app *bites.App) {
-		app.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			kept = req
 			return next.Call(ctx), nil
-		})
+		}))
 		app.Get("/users/{id}", getUser)
 	}, balancers)
 	srv.Do(fromPeer("10.0.0.5:4000"))
@@ -303,13 +303,13 @@ func TestAPROXYHeaderOnATrustedUnixSocketNamesTheClient(t *testing.T) {
 
 // whereIs answers with the PublicHost, PublicPrefix and PublicURL the app sees, as response
 // headers.
-func whereIs(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+var whereIs = bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 	res := next.Call(ctx)
 	res.AddHeader("X-Host", req.PublicHost())
 	res.AddHeader("X-Prefix", req.PublicPrefix())
 	res.AddHeader("X-URL", req.PublicURL("/rooms/7"))
 	return res, nil
-}
+})
 
 func located(t *testing.T, opts ...bites.Option) *bitetest.Server {
 	t.Helper()
@@ -410,10 +410,10 @@ func TestAForwardedPrefixThatCouldNameAnotherHostOrClimbOutAnswersNoPrefix(t *te
 func TestARequestKeptPastItsAnswerHasNoPublicHostPrefixOrURL(t *testing.T) {
 	var kept bites.Request
 	srv := startWith(t, func(app *bites.App) {
-		app.Use(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			kept = req
 			return next.Call(ctx), nil
-		})
+		}))
 		app.Get("/users/{id}", getUser)
 	}, rewriters)
 	srv.Do(fromPeer("10.0.0.5:4000", "X-Forwarded-Host", "api.example.com", "X-Forwarded-Prefix", "/api"))

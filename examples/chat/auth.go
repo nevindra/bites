@@ -16,7 +16,7 @@ type User struct {
 // "toy-ada" is ada. Anyone can make a token for any name: it proves nothing and exists so the
 // example has a caller to show a Provider with. A real service verifies a signed token or looks a
 // hash up (docs/guide/security.md); only the function given to BearerAuth would change.
-func toyTokens() func(context.Context, bites.Request, struct{}) (User, error) {
+func toyTokens() bites.AuthProvider[User, struct{}] {
 	return bites.BearerAuth(func(ctx context.Context, token string) (User, error) {
 		name, ok := strings.CutPrefix(token, "toy-")
 		if !ok || len(name) < 2 || len(name) > 20 {

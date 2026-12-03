@@ -45,7 +45,7 @@ func (b refusalBroker) Accepts(string) error {
 	return nil
 }
 func (refusalBroker) Publish(context.Context, string, []byte) error { return nil }
-func (refusalBroker) Subscribe(string, func([]byte), func()) func() { return func() {} }
+func (refusalBroker) Subscribe(string, bites.Subscriber) func()     { return func() {} }
 
 type signedClash struct {
 	Query struct{ Signature string }
@@ -170,7 +170,9 @@ type (
 		}
 	}
 	BodyReaderIn     struct{ Body bites.BodyReader }
-	BodyReaderInJSON struct{ Body struct{ File bites.BodyReader } }
+	BodyReaderInJSON struct {
+		Body struct{ File bites.BodyReader }
+	}
 	UploadInList  struct{ Body []bites.Upload }
 	UploadInQuery struct{ Query struct{ File bites.Upload } }
 )
@@ -189,9 +191,18 @@ func basicNobody(context.Context, string, string) (Principal, error) {
 	return Principal{}, bites.ErrInvalidCredentials
 }
 
-func passthru(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+var passthru = bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+	return next.Call(ctx), nil
+})
+
+// declared is a middleware of the application's that states a MiddlewareInfo (ADR 0022).
+type declared struct{ d bites.MiddlewareInfo }
+
+func (m declared) Serve(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
 	return next.Call(ctx), nil
 }
+
+func (m declared) Describe() bites.MiddlewareInfo { return m.d }
 
 func here() { _, _, hereLine, _ = runtime.Caller(1) }
 
@@ -295,7 +306,6 @@ func provideMany(a *bites.App) {
 
 func ok[In any](context.Context, In) (struct{}, error) { return struct{}{}, nil }
 
-
 // wsOK is the usual WebSocket handler of a row, short so gofmt keeps the row on one line.
 var wsOK = wsHandler[Empty, wsOut, wsMsg]
 
@@ -333,25 +343,40 @@ type (
 	OptPath struct {
 		Path struct{ ID bites.Opt[int64] }
 	}
-	ListPath struct{ Path struct{ ID []int64 } }
+	ListPath  struct{ Path struct{ ID []int64 } }
 	CSVPath   struct{ Path struct{ ID bites.CSV[int64] } }
-	CSVCookie struct{ Cookie struct{ Ids bites.CSV[int64] } }
-	CSVForm   struct{ Body bites.Form[struct{ Ids bites.CSV[int64] }] }
-	CSVBody   struct{ Body struct{ Ids bites.CSV[int64] } }
-	CSVOfOpt  struct{ Query struct{ Ids bites.CSV[bites.Opt[int64]] } }
-	CSVOfCSV  struct{ Query struct{ Ids bites.CSV[bites.CSV[int64]] } }
+	CSVCookie struct {
+		Cookie struct{ Ids bites.CSV[int64] }
+	}
+	CSVForm struct {
+		Body bites.Form[struct{ Ids bites.CSV[int64] }]
+	}
+	CSVBody struct {
+		Body struct{ Ids bites.CSV[int64] }
+	}
+	CSVOfOpt struct {
+		Query struct{ Ids bites.CSV[bites.Opt[int64]] }
+	}
+	CSVOfCSV struct {
+		Query struct{ Ids bites.CSV[bites.CSV[int64]] }
+	}
 	DupQuery struct {
 		Query struct{ PageSize, Page_Size int }
 	}
-	HiddenQuery   struct{ Query struct{ page int } }
-	MixedEmbedIn  struct {
+	HiddenQuery  struct{ Query struct{ page int } }
+	MixedEmbedIn struct {
 		mixedSections
 	}
 	TwiceEmbedIn struct {
 		idPathSection
 		Path struct{ ID int }
 	}
-	HiddenBody    struct{ Body struct{ Name string; secret int } }
+	HiddenBody struct {
+		Body struct {
+			Name   string
+			secret int
+		}
+	}
 	HiddenNested  struct{ Body struct{ Lines []hiddenLine } }
 	EmbedPtrQuery struct{ Query struct{ *Paging } }
 	Paging        struct{ Page int }
@@ -461,7 +486,9 @@ type (
 		Body struct{ Style bites.RawJSON[*int] }
 	}
 	RawJSONFreeBody struct {
-		Body struct{ Style bites.RawJSON[json.RawMessage] }
+		Body struct {
+			Style bites.RawJSON[json.RawMessage]
+		}
 	}
 	EmptyFormatBody struct {
 		Body struct{ S emptyFormat }
@@ -1129,20 +1156,27 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			func() { hereFirst(); g.Use(passthru) }()
 		}, `group "/g": Use is called after the group "/g/c" (at refusal_test.go:%d) was registered in this group, so it would not reach it: move Use above it` + "\n\tregistered at refusal_test.go:%d", true},
 		{"a UseEach function that refuses an app route", func(a *bites.App) {
-			here(); a.UseEach(refuseAll)
-			hereFirst(); a.Get("/x", ok[Empty])
+			here()
+			a.UseEach(refuseAll)
+			hereFirst()
+			a.Get("/x", ok[Empty])
 		}, "GET /x: the function given to UseEach (at refusal_test.go:%d) refused the route: no permission for getX\n\tregistered at refusal_test.go:%d", true},
 		{"a UseEach function that refuses a route of a group", func(a *bites.App) {
 			g := a.Group("/g")
-			here(); g.UseEach(refuseAll)
-			hereFirst(); g.Post("/y", ok[Empty])
+			here()
+			g.UseEach(refuseAll)
+			hereFirst()
+			g.Post("/y", ok[Empty])
 		}, "POST /g/y: the function given to UseEach (at refusal_test.go:%d) refused the route: no permission for postGY\n\tregistered at refusal_test.go:%d", true},
 		{"a UseEach function given as an option that refuses a route", func(a *bites.App) {
-			here(); a.Get("/z", ok[Empty], bites.OperationID("z.get"), bites.UseEach(refuseAll))
+			here()
+			a.Get("/z", ok[Empty], bites.OperationID("z.get"), bites.UseEach(refuseAll))
 		}, "GET /z: the function given to UseEach (at refusal_test.go:%[1]d) refused the route: no permission for z.get\n\tregistered at refusal_test.go:%[1]d", true},
 		{"a UseEach function that refuses a WebSocket route", func(a *bites.App) {
-			here(); a.UseEach(refuseAll)
-			hereFirst(); a.WebSocket("/ws", wsOK)
+			here()
+			a.UseEach(refuseAll)
+			hereFirst()
+			a.WebSocket("/ws", wsOK)
 		}, "WebSocket /ws: the function given to UseEach (at refusal_test.go:%d) refused the route: no permission for getWs\n\tregistered at refusal_test.go:%d", true},
 		{"a nil UseEach function on the app", func(a *bites.App) { here(); a.UseEach(nil) },
 			"app: UseEach: the function is nil", false},
@@ -1164,12 +1198,16 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			func() { hereFirst(); g.UseEach(refuseAll) }()
 		}, `group "/g": UseEach is called after GET /g/x (at refusal_test.go:%d) was registered in this group, so it would not reach it: move UseEach above it` + "\n\tregistered at refusal_test.go:%d", true},
 		{"a UseEach function that refuses the API document", func(a *bites.App) {
-			here(); a.UseEach(refuseAll)
-			hereFirst(); a.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+			here()
+			a.UseEach(refuseAll)
+			hereFirst()
+			a.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 		}, "OpenAPI /openapi.json: the function given to UseEach (at refusal_test.go:%d) refused the route: no permission for \n\tregistered at refusal_test.go:%d", true},
 		{"a UseEach function that refuses the metrics page", func(a *bites.App) {
-			here(); a.UseEach(refuseAll)
-			hereFirst(); a.ServeMetrics("/metrics", bites.NewMetrics())
+			here()
+			a.UseEach(refuseAll)
+			hereFirst()
+			a.ServeMetrics("/metrics", bites.NewMetrics())
 		}, "ServeMetrics /metrics: the function given to UseEach (at refusal_test.go:%d) refused the route: no permission for \n\tregistered at refusal_test.go:%d", true},
 		{"app UseEach after OpenAPI", func(a *bites.App) {
 			func() { here(); a.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"}) }()
@@ -1193,7 +1231,8 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			"app: Provide[PA]: the dependency Path is a section a Provider cannot read; a Provider reads a Header, a Cookie or (on a route a browser opens without headers) a Query section, and the path and the body are the Input's: ask for the value in the Input, or give the Provider a Header", false},
 		{"a Provider's Query section on a route that is not a WebSocket or an event stream", func(a *bites.App) {
 			a.Provide(queryDep)
-			here(); a.Get("/x", ok[WithA])
+			here()
+			a.Get("/x", ok[WithA])
 		}, "GET /x: WithA: Provide[PA] reads a Query section, which a Provider may read only on a route a browser opens without headers of its own, a WebSocket route or one that answers SSE or Events: elsewhere send the value in a header, or ask for it in the Input", false},
 		{"a Provider whose Header section is not a struct", func(a *bites.App) { here(); a.Provide(stringHeaderDep) },
 			"app: Provide[PA]: the dependency Header is a section and must be a struct, not string", false},
@@ -1360,7 +1399,10 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			"WithLimits: Limits.MaxFieldBytes is -1, which is not a limit: a limit cannot be switched off, so give a positive number of bytes, or zero for the default of 64 KiB", false},
 		{"a negative MaxFormBytes in WithLimits is refused naming the field", func(*bites.App) { here(); bites.New(bites.WithLimits(bites.Limits{MaxFormBytes: -1})) },
 			"WithLimits: Limits.MaxFormBytes is -1, which is not a limit: a limit cannot be switched off, so give a positive number of bytes, or zero for the default of 1 MiB", false},
-		{"an UploadDir that does not exist", func(*bites.App) { here(); bites.New(bites.WithLimits(bites.Limits{UploadDir: "/nonexistent/bites-upload-dir"})) },
+		{"an UploadDir that does not exist", func(*bites.App) {
+			here()
+			bites.New(bites.WithLimits(bites.Limits{UploadDir: "/nonexistent/bites-upload-dir"}))
+		},
 			`WithLimits: Limits.UploadDir is "/nonexistent/bites-upload-dir", which cannot hold an upload: it does not exist; it is where a file too large for memory waits while a handler runs, so give a directory that exists and the process can write, or leave it empty for os.TempDir()`, false},
 		{"MaxInFlight of zero", func(a *bites.App) { here(); a.Post("/x", ok[UploadIn], bites.MaxBody(1<<20), bites.MaxInFlight(0)) },
 			"POST /x: MaxInFlight(0) is not a limit: it must be a positive number of uploads", false},
@@ -1476,35 +1518,54 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 		{"WithTextFormat for a type the core already knows", func(*bites.App) { here(); bites.New(bites.WithTextFormat[time.Time]("date-time")) },
 			"WithTextFormat[Time]: the core already reads and describes it with a format of its own", false},
 		{"WithTextFormat twice with two formats", func(*bites.App) {
-			here(); bites.New(bites.WithTextFormat[foreignText]("uuid"), bites.WithTextFormat[foreignText]("ulid"))
+			here()
+			bites.New(bites.WithTextFormat[foreignText]("uuid"), bites.WithTextFormat[foreignText]("ulid"))
 		},
 			`WithTextFormat[foreignText]: it is already registered with the format "uuid"`, false},
-		{"WithJSONSchema for a type with no JSON method", func(*bites.App) { here(); bites.New(bites.WithJSONSchema[foreignText](bites.JSONSchema{Type: "string"})) },
+		{"WithJSONSchema for a type with no JSON method", func(*bites.App) {
+			here()
+			bites.New(bites.WithJSONSchema[foreignText](bites.JSONSchema{Type: "string"}))
+		},
 			"WithJSONSchema[foreignText]: foreignText has no JSON method, so it is described by its fields and a registration would hide them: if it has a text form, use WithTextFormat", false},
 		{"WithJSONSchema with a type that is not a JSON type", func(*bites.App) { here(); bites.New(bites.WithJSONSchema[stamp](bites.JSONSchema{Type: "timestamp"})) },
 			`WithJSONSchema[stamp]: the type is "timestamp", which is not a JSON type: give one of string, number, integer, boolean, object, array, any`, false},
-		{"WithJSONSchema with no type", func(*bites.App) { here(); bites.New(bites.WithJSONSchema[stamp](bites.JSONSchema{Format: "date-time"})) },
+		{"WithJSONSchema with no type", func(*bites.App) {
+			here()
+			bites.New(bites.WithJSONSchema[stamp](bites.JSONSchema{Format: "date-time"}))
+		},
 			`WithJSONSchema[stamp]: the type is "", which is not a JSON type: give one of string, number, integer, boolean, object, array, any`, false},
-		{"WithJSONSchema with a format on an object", func(*bites.App) { here(); bites.New(bites.WithJSONSchema[stamp](bites.JSONSchema{Type: "object", Format: "date-time"})) },
+		{"WithJSONSchema with a format on an object", func(*bites.App) {
+			here()
+			bites.New(bites.WithJSONSchema[stamp](bites.JSONSchema{Type: "object", Format: "date-time"}))
+		},
 			`WithJSONSchema[stamp]: a format belongs to a string, number or integer, and the type is "object"`, false},
-		{"WithJSONSchema nullable and free-form", func(*bites.App) { here(); bites.New(bites.WithJSONSchema[stamp](bites.JSONSchema{Type: "any", Nullable: true})) },
+		{"WithJSONSchema nullable and free-form", func(*bites.App) {
+			here()
+			bites.New(bites.WithJSONSchema[stamp](bites.JSONSchema{Type: "any", Nullable: true}))
+		},
 			"WithJSONSchema[stamp]: a free-form value already admits null: drop Nullable", false},
 		{"WithJSONSchema for a pointer type", func(*bites.App) { here(); bites.New(bites.WithJSONSchema[*stamp](bites.JSONSchema{Type: "string"})) },
 			"WithJSONSchema[*bites_test.stamp]: it is a ptr, and the schema belongs to the type a value has: register the concrete, non-pointer type", false},
 		{"WithJSONSchema for a type the core already knows", func(*bites.App) { here(); bites.New(bites.WithJSONSchema[time.Time](bites.JSONSchema{Type: "string"})) },
 			"WithJSONSchema[Time]: the core already reads and describes it with a format of its own", false},
-		{"WithJSONSchema for json.RawMessage", func(*bites.App) { here(); bites.New(bites.WithJSONSchema[json.RawMessage](bites.JSONSchema{Type: "any"})) },
+		{"WithJSONSchema for json.RawMessage", func(*bites.App) {
+			here()
+			bites.New(bites.WithJSONSchema[json.RawMessage](bites.JSONSchema{Type: "any"}))
+		},
 			"WithJSONSchema[Value]: the core already describes it as free-form JSON, which needs no registration", false},
 		{"WithJSONSchema twice with two schemas", func(*bites.App) {
-			here(); bites.New(bites.WithJSONSchema[stamp](bites.JSONSchema{Type: "string"}), bites.WithJSONSchema[stamp](bites.JSONSchema{Type: "object"}))
+			here()
+			bites.New(bites.WithJSONSchema[stamp](bites.JSONSchema{Type: "string"}), bites.WithJSONSchema[stamp](bites.JSONSchema{Type: "object"}))
 		},
 			"WithJSONSchema[stamp]: it is already registered with a different schema", false},
 		{"WithJSONSchema for a type registered with WithTextFormat", func(*bites.App) {
-			here(); bites.New(bites.WithTextFormat[stampText]("date-time"), bites.WithJSONSchema[stampText](bites.JSONSchema{Type: "string"}))
+			here()
+			bites.New(bites.WithTextFormat[stampText]("date-time"), bites.WithJSONSchema[stampText](bites.JSONSchema{Type: "string"}))
 		},
 			"WithJSONSchema[stampText]: it is already registered with WithTextFormat, and a type is described one way", false},
 		{"WithTextFormat for a type registered with WithJSONSchema", func(*bites.App) {
-			here(); bites.New(bites.WithJSONSchema[stampText](bites.JSONSchema{Type: "string"}), bites.WithTextFormat[stampText]("date-time"))
+			here()
+			bites.New(bites.WithJSONSchema[stampText](bites.JSONSchema{Type: "string"}), bites.WithTextFormat[stampText]("date-time"))
 		},
 			"WithTextFormat[stampText]: it is already registered with WithJSONSchema, and a type is described one way", false},
 		{"a WebSocket route with a nil handler", func(a *bites.App) { here(); a.WebSocket[Empty, wsOut, wsMsg]("/x", nil) },
@@ -1718,19 +1779,23 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 		},
 			`NewTopic: the name is empty: give the name every instance uses for this topic, such as "room.7"`, false},
 		{"NewTopic with a nil broker is refused at construction", func(*bites.App) {
-			here(); bites.NewTopic[User]("room.1", nil, bites.TopicOptions{})
+			here()
+			bites.NewTopic[User]("room.1", nil, bites.TopicOptions{})
 		},
 			`NewTopic "room.1": the broker is nil: give the Broker this topic publishes through, or use a zero bites.Topic[Out] for a topic of this process only`, false},
 		{"NewTopic with a negative MaxPayload is refused at construction", func(*bites.App) {
-			here(); bites.NewTopic[User]("room.1", refusalBroker{}, bites.TopicOptions{MaxPayload: -1})
+			here()
+			bites.NewTopic[User]("room.1", refusalBroker{}, bites.TopicOptions{MaxPayload: -1})
 		},
 			`NewTopic "room.1": MaxPayload is -1, which is not a limit: give a positive number of bytes, or zero for 1 MiB`, false},
 		{"NewTopic with a name the broker does not carry is refused at construction", func(*bites.App) {
-			here(); bites.NewTopic[User]("room.1", refusalBroker{reject: "the name is over 63 bytes"}, bites.TopicOptions{})
+			here()
+			bites.NewTopic[User]("room.1", refusalBroker{reject: "the name is over 63 bytes"}, bites.TopicOptions{})
 		},
 			`NewTopic "room.1": the broker does not carry this name: the name is over 63 bytes`, false},
 		{"NewTopic with a message type that cannot be encoded is refused at construction", func(*bites.App) {
-			here(); bites.NewTopic[struct{ C chan int }]("room.1", refusalBroker{}, bites.TopicOptions{})
+			here()
+			bites.NewTopic[struct{ C chan int }]("room.1", refusalBroker{}, bites.TopicOptions{})
 		},
 			`NewTopic "room.1": the message type struct { C chan int } cannot be sent through a broker: struct { C chan int }.C: a field of kind chan cannot be encoded: use a type a Socket can send, without channel or function fields`, false},
 		{"NewSocketOwners with an empty name is refused at construction", func(*bites.App) {
@@ -1738,11 +1803,13 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 		},
 			`NewSocketOwners: the name is empty: give the name every instance uses for these orders, such as "signout"`, false},
 		{"NewSocketOwners with a nil broker is refused at construction", func(*bites.App) {
-			here(); bites.NewSocketOwners("signout", nil, bites.SocketOwnersOptions{})
+			here()
+			bites.NewSocketOwners("signout", nil, bites.SocketOwnersOptions{})
 		},
 			`NewSocketOwners "signout": the broker is nil: give the Broker the orders travel through, or use a zero bites.SocketOwners for sockets of this process only`, false},
 		{"NewSocketOwners with a name the broker does not carry is refused at construction", func(*bites.App) {
-			here(); bites.NewSocketOwners("signout", refusalBroker{reject: "the name is over 63 bytes"}, bites.SocketOwnersOptions{})
+			here()
+			bites.NewSocketOwners("signout", refusalBroker{reject: "the name is over 63 bytes"}, bites.SocketOwnersOptions{})
 		},
 			`NewSocketOwners "signout": the broker does not carry this name: the name is over 63 bytes`, false},
 		{"NewTopics with an empty prefix is refused at construction", func(*bites.App) {
@@ -1750,15 +1817,18 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 		},
 			`NewTopics: the prefix is empty: give the start every instance puts before a key, such as "room.", so the names of this family are not those of another`, false},
 		{"NewTopics with a nil broker is refused at construction", func(*bites.App) {
-			here(); bites.NewTopics[User]("room.", nil, bites.TopicsOptions{})
+			here()
+			bites.NewTopics[User]("room.", nil, bites.TopicsOptions{})
 		},
 			`NewTopics "room.": the broker is nil: give the Broker this family publishes through, or use a zero bites.Topics[Out] for a family of this process only`, false},
 		{"NewTopics with a negative MaxPayload is refused at construction", func(*bites.App) {
-			here(); bites.NewTopics[User]("room.", refusalBroker{}, bites.TopicsOptions{MaxPayload: -1})
+			here()
+			bites.NewTopics[User]("room.", refusalBroker{}, bites.TopicsOptions{MaxPayload: -1})
 		},
 			`NewTopics "room.": MaxPayload is -1, which is not a limit: give a positive number of bytes, or zero for 1 MiB`, false},
 		{"NewTopics with a message type that cannot be encoded is refused at construction", func(*bites.App) {
-			here(); bites.NewTopics[struct{ C chan int }]("room.", refusalBroker{}, bites.TopicsOptions{})
+			here()
+			bites.NewTopics[struct{ C chan int }]("room.", refusalBroker{}, bites.TopicsOptions{})
 		},
 			`NewTopics "room.": the message type struct { C chan int } cannot be sent through a broker: struct { C chan int }.C: a field of kind chan cannot be encoded: use a type a Socket can send, without channel or function fields`, false},
 		{"ServeMetrics with a nil Metrics", func(a *bites.App) { here(); a.ServeMetrics("/metrics", nil) },
@@ -1771,17 +1841,59 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 		},
 			`pattern "GET /metrics" (registered at refusal_test.go:%[1]d) conflicts with pattern "GET /metrics" (registered at refusal_test.go:%[2]d): they match the same requests`, true},
 		{"CORS given to a group", func(a *bites.App) { here(); a.Group("/api", bites.Use(corsMW)) },
-			`group "/api": Use: middleware 1 is CORS, which answers a preflight, an OPTIONS request no route has, so on a group or a route it is never reached and every preflight is a 405: give it to App.Use, with CORSOptions.Paths to limit it to a path such as /api`, false},
+			`group "/api": Use: middleware 1 is CORS, declared AppOnly (it answers a preflight, an OPTIONS request no route has, so on a group or a route it is never reached and every preflight is a 405): give it to App.Use, with CORSOptions.Paths to limit it to a path such as /api`, false},
 		{"CORS given to a route", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.Use(passthru, corsMW)) },
-			`GET /x: Use: middleware 2 is CORS, which answers a preflight, an OPTIONS request no route has, so on a group or a route it is never reached and every preflight is a 405: give it to App.Use, with CORSOptions.Paths to limit it to a path such as /api`, false},
+			`GET /x: Use: middleware 2 is CORS, declared AppOnly (it answers a preflight, an OPTIONS request no route has, so on a group or a route it is never reached and every preflight is a 405): give it to App.Use, with CORSOptions.Paths to limit it to a path such as /api`, false},
 		{"CORS given to Group.Use", func(a *bites.App) {
 			g := a.Group("/api")
-			here(); g.Use(corsMW)
-		}, `group "/api": Use: middleware 1 is CORS, which answers a preflight, an OPTIONS request no route has, so on a group or a route it is never reached and every preflight is a 405: give it to App.Use, with CORSOptions.Paths to limit it to a path such as /api`, false},
+			here()
+			g.Use(corsMW)
+		}, `group "/api": Use: middleware 1 is CORS, declared AppOnly (it answers a preflight, an OPTIONS request no route has, so on a group or a route it is never reached and every preflight is a 405): give it to App.Use, with CORSOptions.Paths to limit it to a path such as /api`, false},
 		{"CORS returned by a UseEach function", func(a *bites.App) {
-			here(); a.UseEach(func(bites.RouteInfo) (bites.Middleware, error) { return corsMW, nil })
-			hereFirst(); a.Get("/x", ok[Empty])
-		}, "GET /x: the function given to UseEach (at refusal_test.go:%d) returned CORS, which answers a preflight, an OPTIONS request no route has, so on a route it is never reached and every preflight is a 405: give it to App.Use, with CORSOptions.Paths to limit it to a path such as /api\n\tregistered at refusal_test.go:%d", true},
+			here()
+			a.UseEach(func(bites.RouteInfo) (bites.Middleware, error) { return corsMW, nil })
+			hereFirst()
+			a.Get("/x", ok[Empty])
+		}, "GET /x: the function given to UseEach (at refusal_test.go:%d) returned CORS, declared AppOnly (it answers a preflight, an OPTIONS request no route has, so on a group or a route it is never reached and every preflight is a 405): give it to App.Use, with CORSOptions.Paths to limit it to a path such as /api\n\tregistered at refusal_test.go:%d", true},
+		{"CORS wrapped by Wrap and given to a group", func(a *bites.App) { here(); a.Group("/api", bites.Use(bites.Wrap(corsMW, passthru))) },
+			`group "/api": Use: middleware 1 is CORS, declared AppOnly (it answers a preflight, an OPTIONS request no route has, so on a group or a route it is never reached and every preflight is a 405): give it to App.Use, with CORSOptions.Paths to limit it to a path such as /api`, false},
+		{"a middleware declared AppOnly given to a route", func(a *bites.App) {
+			here()
+			a.Get("/x", ok[Empty], bites.Use(declared{bites.MiddlewareInfo{Name: "edge", Place: bites.AppOnly}}))
+		}, "GET /x: Use: middleware 1 is edge, declared AppOnly: give it to App.Use", false},
+		{"a middleware declared NotOnApp given to the app", func(a *bites.App) {
+			here()
+			a.Use(passthru, declared{bites.MiddlewareInfo{Name: "audit", Place: bites.NotOnApp}})
+		}, "app: Use: middleware 2 is audit, declared NotOnApp: give it to a group or a route with Use", false},
+		{"a MiddlewareInfo with answers and no Name", func(a *bites.App) {
+			here()
+			a.Get("/x", ok[Empty], bites.Use(declared{bites.MiddlewareInfo{Answers: []int{402}}}))
+		}, `GET /x: Use: middleware 1 (bites_test.declared) declares something but has no MiddlewareInfo.Name: give the name a refusal calls it by, such as "audit"`, false},
+		{"a MiddlewareInfo that answers a status that is not one", func(a *bites.App) {
+			here()
+			a.Group("/x", bites.Use(declared{bites.MiddlewareInfo{Name: "pay", Answers: []int{402, 42}}}))
+		}, `group "/x": Use: middleware 1 is pay, whose MiddlewareInfo.Answers[1] is 42, which is not a status: give statuses from 100 to 599`, false},
+		{"a MiddlewareInfo with a Place that is not one", func(a *bites.App) {
+			here()
+			a.Use(declared{bites.MiddlewareInfo{Name: "edge", Place: bites.Placement(9)}})
+		}, "app: Use: middleware 1 is edge, whose MiddlewareInfo.Place is Placement(9): give AnyScope, AppOnly or NotOnApp", false},
+		{"a nil MiddlewareFunc given to a route", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.Use(bites.MiddlewareFunc(nil))) },
+			"GET /x: Use: middleware 1 is nil", false},
+		{"a middleware declared NotOnApp returned by a UseEach function is accepted, and one with no Name is refused", func(a *bites.App) {
+			a.UseEach(func(bites.RouteInfo) (bites.Middleware, error) {
+				return declared{bites.MiddlewareInfo{Name: "audit", Place: bites.NotOnApp}}, nil
+			})
+			here()
+			a.UseEach(func(bites.RouteInfo) (bites.Middleware, error) {
+				return declared{bites.MiddlewareInfo{Place: bites.AppOnly}}, nil
+			})
+			hereFirst()
+			a.Get("/x", ok[Empty])
+		}, "GET /x: the function given to UseEach (at refusal_test.go:%d) returned a middleware that is refused: middleware 1 (bites_test.declared) declares something but has no MiddlewareInfo.Name: give the name a refusal calls it by, such as \"audit\"\n\tregistered at refusal_test.go:%d", true},
+		{"Wrap of a nil middleware is refused at construction", func(*bites.App) { bites.Wrap(at[bites.Middleware](nil), passthru) },
+			"Wrap: the inner middleware is nil: give the Middleware whose MiddlewareInfo the wrapper keeps", false},
+		{"Wrap with a nil function is refused at construction", func(*bites.App) { bites.Wrap(at[bites.Middleware](passthru), nil) },
+			"Wrap: the function is nil: give the function that runs in place of inner and calls inner.Serve", false},
 		{"CORS Paths of /", func(*bites.App) {
 			bites.CORS(at(bites.CORSOptions{Origins: []string{"https://a.io"}, Paths: []string{"/"}}))
 		},
@@ -2048,10 +2160,14 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			"POST /x: Decompress: Decoders[0] is nil", false},
 		{"Decompress on an Upload route", func(a *bites.App) { here(); a.Post("/x", ok[UploadBody], bites.Decompress(), bites.MaxBody(1<<20)) },
 			"POST /x: UploadBody.Body is read as a stream, which the framework does not decode, but the route is given Decompress: a compressed Multipart, Upload or BodyReader body is not supported, so drop Decompress from this route (an app-wide WithDecompression leaves such a route alone)", false},
-		{"WithWebSocketCompression with a negative MinSize", func(*bites.App) { here(); bites.New(bites.WithWebSocketCompression(bites.WebSocketCompression{MinSize: -1})) },
+		{"WithWebSocketCompression with a negative MinSize", func(*bites.App) {
+			here()
+			bites.New(bites.WithWebSocketCompression(bites.WebSocketCompression{MinSize: -1}))
+		},
 			"WithWebSocketCompression: MinSize is -1, which is not a size: give a number of bytes, or zero for the default of 256", false},
 		{"WithWebSocketCompression given twice", func(*bites.App) {
-			here(); bites.New(bites.WithWebSocketCompression(bites.WebSocketCompression{}), bites.WithWebSocketCompression(bites.WebSocketCompression{}))
+			here()
+			bites.New(bites.WithWebSocketCompression(bites.WebSocketCompression{}), bites.WithWebSocketCompression(bites.WebSocketCompression{}))
 		},
 			"WithWebSocketCompression: it is given twice: give one WebSocketCompression", false},
 		{"APIKeyAuth with a header that is not a token is refused at construction", func(*bites.App) {
@@ -2106,10 +2222,6 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			bites.AnyAuth(at(bites.BearerAuth(verifyToken)), nil)
 		},
 			"AnyAuth: Provider 2 is nil", false},
-		{"AnyAuth of a Provider the framework did not make is refused at construction", func(*bites.App) {
-			bites.AnyAuth(at(bites.BearerAuth(verifyToken)), customWho)
-		},
-			"AnyAuth: Provider 2 was not made by BearerAuth, BasicAuth, APIKeyAuth, CustomAuth or AnyAuth, so where its credential is sent is not known: give it to CustomAuth with its SecurityScheme", false},
 		{"AnyAuth of two Providers of one credential is refused at construction", func(*bites.App) {
 			bites.AnyAuth(at(bites.BearerAuth(verifyToken)), bites.CustomAuth(bites.SecurityScheme{Type: "http", Scheme: "Bearer"}, customWho))
 		},
@@ -2291,13 +2403,15 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 		},
 			"NewIdempotency: MaxBytes is 150, under twice MaxAnswer of 100: the store must hold at least two of the largest answers, so give a larger MaxBytes or a smaller MaxAnswer", false},
 		{"Idempotency given to the app is refused", func(a *bites.App) { here(); a.Use(bites.NewIdempotency(bites.IdempotencyOptions{}).Middleware()) },
-			"app: Use: middleware 1 is Idempotency, which keeps an answer for each route and reads the body with the route's limits, so on the app it has no route to do either: give it to a group or a route with Use", false},
+			"app: Use: middleware 1 is Idempotency, declared NotOnApp (it keeps an answer for each route and reads the body with the route's limits, so on the app it has no route to do either): give it to a group or a route with Use", false},
 		{"Idempotency on a route that returns a stream is refused", func(a *bites.App) {
-			here(); a.Post("/x", streamOut, bites.Use(bites.NewIdempotency(bites.IdempotencyOptions{}).Middleware()))
+			here()
+			a.Post("/x", streamOut, bites.Use(bites.NewIdempotency(bites.IdempotencyOptions{}).Middleware()))
 		},
 			"POST /x: Idempotency is on a route that returns a File or a stream, whose body is written after the middleware has returned, so there is no answer to keep: take Idempotency off this route, or return the answer whole", false},
 		{"Idempotency on a route that reads an Upload is refused", func(a *bites.App) {
-			here(); a.Post("/x", ok[struct{ Body bites.Upload }], bites.MaxBody(1<<20), bites.Use(bites.NewIdempotency(bites.IdempotencyOptions{}).Middleware()))
+			here()
+			a.Post("/x", ok[struct{ Body bites.Upload }], bites.MaxBody(1<<20), bites.Use(bites.NewIdempotency(bites.IdempotencyOptions{}).Middleware()))
 		},
 			"POST /x: Idempotency is on a route whose body is an Upload, a multipart form or a BodyReader, which is read part by part and cannot be compared whole: take Idempotency off this route, or have the client create the resource with a JSON request and send the file to it", false},
 		{"NewSigner with no key is refused at construction", func(*bites.App) { here(); bites.NewSigner() },
@@ -2330,17 +2444,20 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			"GET /x: SignedBy is given no Signer: make one with NewSigner(key) and give it here", false},
 		{"SignedBy twice on a route is refused", func(a *bites.App) {
 			s := bites.NewSigner(key(1))
-			here(); a.Get("/x", ok[Empty], bites.SignedBy(s), bites.SignedBy(s))
+			here()
+			a.Get("/x", ok[Empty], bites.SignedBy(s), bites.SignedBy(s))
 		},
 			"GET /x: SignedBy is given twice (a group may have given one): a route is checked by one Signer, so keep one SignedBy, and give its Signer the old key as a second key to rotate", false},
 		{"SignedBy on a route of a group that has it is refused", func(a *bites.App) {
 			s := bites.NewSigner(key(1))
 			g := a.Group("/g", bites.SignedBy(s))
-			here(); g.Get("/x", ok[Empty], bites.SignedBy(s))
+			here()
+			g.Get("/x", ok[Empty], bites.SignedBy(s))
 		},
 			"GET /g/x: SignedBy is given twice (a group may have given one): a route is checked by one Signer, so keep one SignedBy, and give its Signer the old key as a second key to rotate", false},
 		{"a Query section that reads the signature parameter of a signed route is refused", func(a *bites.App) {
-			here(); a.Get("/x", ok[signedClash], bites.SignedBy(bites.NewSigner(key(1))))
+			here()
+			a.Get("/x", ok[signedClash], bites.SignedBy(bites.NewSigner(key(1))))
 		},
 			`GET /x: signedClash: the route is given SignedBy, whose URL carries a query parameter "signature" of its own, and the Query section or a Provider also reads "signature": rename that parameter, since the two would be one`, false},
 		{"a route that states no policy is refused, saying what to add", func(*bites.App) { b := bites.New(); here(); b.Get("/users/{id}", ok[idPathSection]) },
@@ -2351,11 +2468,18 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			"WebSocket /ws: the route states no policy: add bites.Policy(fn) to say who may call it, or bites.Public() if anyone may; a group or the app can state it for all its routes (g.Policy(fn), app.Public())", false},
 		{"a Static route that states no policy is refused", func(*bites.App) { b := bites.New(); here(); b.Static("/assets", bites.Static{FS: fstest.MapFS{}}) },
 			"Static /assets: the route states no policy: add bites.Policy(fn) to say who may call it, or bites.Public() if anyone may; a group or the app can state it for all its routes (g.Policy(fn), app.Public())", false},
-		{"the API document's route that states no policy is refused", func(*bites.App) { b := bites.New(); here(); b.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"}) },
+		{"the API document's route that states no policy is refused", func(*bites.App) {
+			b := bites.New()
+			here()
+			b.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		},
 			"OpenAPI /openapi.json: the route states no policy: give it bites.Policy(fn) to say who may read it, or bites.Public() if anyone may, after its other arguments, or state one for the whole app with app.Policy(fn) or app.Public() above it", false},
 		{"the metrics page that states no policy is refused", func(*bites.App) { b := bites.New(); here(); b.ServeMetrics("/metrics", bites.NewMetrics()) },
 			"ServeMetrics /metrics: the route states no policy: give it bites.Policy(fn) to say who may read it, or bites.Public() if anyone may, after its other arguments, or state one for the whole app with app.Policy(fn) or app.Public() above it", false},
-		{"an option that describes an operation, given to the API document's route, is refused", func(a *bites.App) { here(); a.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"}, bites.Summary("the doc")) },
+		{"an option that describes an operation, given to the API document's route, is refused", func(a *bites.App) {
+			here()
+			a.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"}, bites.Summary("the doc"))
+		},
 			"OpenAPI /openapi.json: an option that describes an operation (Summary, Description, OperationID, Tag, Deprecated, Undocumented) is not an option of a route the app registers for itself, which is not in the API document and has no Input: it takes Policy, Public, Provide, Override, Use and UseEach", false},
 		{"a nil policy as an option is refused", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.Policy[struct{}](nil)) },
 			"GET /x: Policy: the policy is nil: give the function that decides who may call the route, or Public() if anyone may", false},
@@ -2371,20 +2495,26 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			"app: Policy: this scope also states Public (at refusal_test.go:%[2]d); a scope states who may call its routes (Policy) or that anyone may (Public), not both: keep the one you mean\n\tregistered at refusal_test.go:%[1]d", true},
 		{"a Public route in a group that states a policy is refused, saying where to register it", func(*bites.App) {
 			b := bites.New()
-			hereFirst(); g := b.Group("/admin", bites.Policy(allowAll))
-			here(); g.Post("/sign-in", ok[Empty], bites.Public())
+			hereFirst()
+			g := b.Group("/admin", bites.Policy(allowAll))
+			here()
+			g.Post("/sign-in", ok[Empty], bites.Public())
 		},
 			"POST /admin/sign-in: Public: an enclosing scope states Policy (at refusal_test.go:%[2]d), and a route inside it cannot be opened: register this route outside that scope, on the app or on a group made with Public() (a group may have the same prefix: app.Group(prefix, bites.Public()))\n\tregistered at refusal_test.go:%[1]d", true},
 		{"a Public group inside an app that states a policy is refused", func(*bites.App) {
 			b := bites.New()
-			hereFirst(); b.Policy(allowAll)
-			here(); b.Group("/open", bites.Public())
+			hereFirst()
+			b.Policy(allowAll)
+			here()
+			b.Group("/open", bites.Public())
 		},
 			`group "/open": Public: an enclosing scope states Policy (at refusal_test.go:%[2]d), and a route inside it cannot be opened: register this route outside that scope, on the app or on a group made with Public() (a group may have the same prefix: app.Group(prefix, bites.Public()))` + "\n\tregistered at refusal_test.go:%[1]d", true},
 		{"Group.Public inside a group that states a policy is refused", func(*bites.App) {
 			b := bites.New()
-			hereFirst(); g := b.Group("/admin", bites.Policy(allowAll)).Group("/open")
-			here(); g.Public()
+			hereFirst()
+			g := b.Group("/admin", bites.Policy(allowAll)).Group("/open")
+			here()
+			g.Public()
 		},
 			`group "/admin/open": Public: an enclosing scope states Policy (at refusal_test.go:%[2]d), and a route inside it cannot be opened: register this route outside that scope, on the app or on a group made with Public() (a group may have the same prefix: app.Group(prefix, bites.Public()))` + "\n\tregistered at refusal_test.go:%[1]d", true},
 		{"a policy's dependency that no Provider covers is refused, naming the policy", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.Policy(needsUser)) },
@@ -2404,20 +2534,26 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 		{"app Policy after a route is refused", func(*bites.App) {
 			b := bites.New()
 			b.Public()
-			hereFirst(); b.Get("/x", ok[Empty])
-			here(); b.Policy(allowAll)
+			hereFirst()
+			b.Get("/x", ok[Empty])
+			here()
+			b.Policy(allowAll)
 		},
 			"app: Policy is called after GET /x (at refusal_test.go:%[2]d) was registered, which was checked without it: move Policy above it\n\tregistered at refusal_test.go:%[1]d", true},
 		{"app Public after the API document's route is refused", func(*bites.App) {
 			b := bites.New()
-			hereFirst(); b.OpenAPI("/d", bites.Info{Title: "t", Version: "1"}, bites.Public())
-			here(); b.Public()
+			hereFirst()
+			b.OpenAPI("/d", bites.Info{Title: "t", Version: "1"}, bites.Public())
+			here()
+			b.Public()
 		},
 			"app: Public is called after OpenAPI /d (at refusal_test.go:%[2]d) was registered, which was checked without it: move Public above it\n\tregistered at refusal_test.go:%[1]d", true},
 		{"group Policy after a route of the group is refused", func(a *bites.App) {
 			g := a.Group("/g")
-			hereFirst(); g.Get("/x", ok[Empty])
-			here(); g.Policy(allowAll)
+			hereFirst()
+			g.Get("/x", ok[Empty])
+			here()
+			g.Policy(allowAll)
 		},
 			`group "/g": Policy is called after GET /g/x (at refusal_test.go:%[2]d) was registered in this group, so it would not reach it: move Policy above it` + "\n\tregistered at refusal_test.go:%[1]d", true},
 		{"CSRF with no origin on an app with no list is refused when the app gets it", func(a *bites.App) { here(); a.Use(bites.CSRF(bites.CSRFOptions{})) },
@@ -2558,7 +2694,10 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			a.Post(at("/x"), ok[struct{ Body struct{ N int } }], bites.ErrorStatus[staleBlocks](413))
 		},
 			"POST /x: ErrorStatus[staleBlocks](413): the framework already answers 413 on this route with a shape of its own, so the document cannot state members for it: use a status the handler decides, such as 409 or 422", false},
-		{"ErrorStatus on an Undocumented route", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.ErrorStatus[staleBlocks](409), bites.Undocumented()) },
+		{"ErrorStatus on an Undocumented route", func(a *bites.App) {
+			here()
+			a.Get("/x", ok[Empty], bites.ErrorStatus[staleBlocks](409), bites.Undocumented())
+		},
 			"GET /x: ErrorStatus states answers in the API document, which Undocumented leaves this route out of: give one or the other", false},
 		{"MediaType given to a group", func(a *bites.App) { here(); a.Group("/g", bites.MediaType("text/csv")) },
 			`group "/g": MediaType is given to a group, but the routes of a group send different types: give it to each route`, false},
@@ -2578,21 +2717,39 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			"GET /x: SendsHeader is given Location, which SetsLocation states for a Created and a redirect states by itself: use SetsLocation", false},
 		{"SendsHeader with no description", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.SendsHeader[int]("X-Total-Count", " ")) },
 			`GET /x: SendsHeader X-Total-Count has no description: say what the header means to a client, as SendsHeader[int]("X-Total-Count", "...")`, false},
-		{"SendsHeader with one header twice", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.SendsHeader[string]("ETag", "d"), bites.SendsHeader[string]("etag", "d")) },
+		{"SendsHeader with one header twice", func(a *bites.App) {
+			here()
+			a.Get("/x", ok[Empty], bites.SendsHeader[string]("ETag", "d"), bites.SendsHeader[string]("etag", "d"))
+		},
 			"GET /x: SendsHeader is given etag twice: state a header once, on the route or on its group", false},
-		{"SendsHeader on a group and again on its route", func(a *bites.App) { here(); a.Group("/g", bites.SendsHeader[string]("ETag", "d")).Get("/x", ok[Empty], bites.SendsHeader[string]("ETag", "e")) },
+		{"SendsHeader on a group and again on its route", func(a *bites.App) {
+			here()
+			a.Group("/g", bites.SendsHeader[string]("ETag", "d")).Get("/x", ok[Empty], bites.SendsHeader[string]("ETag", "e"))
+		},
 			"GET /g/x: SendsHeader is given ETag twice: state a header once, on the route or on its group", false},
 		{"SendsHeader of a type that is not text", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.SendsHeader[[]string]("X-List", "d")) },
 			"GET /x: SendsHeader[[]string] is given for X-List, but a header value is text and []string cannot be read as text ([]string is a slice; a slice is filled from repeated keys by the section, so its element type is what decodes from text): use a string, a number, a bool or a named type of one", false},
 		{"SendsHeader on a WebSocket route", func(a *bites.App) { here(); a.WebSocket("/x", wsOK, bites.SendsHeader[string]("ETag", "d")) },
 			"WebSocket /x: SendsHeader states what a handler's answer sends, but a WebSocket route answers 101 with no body, and its messages are the Socket's type", false},
-		{"Example that its own type refuses in a Body", func(a *bites.App) { here(); a.Post("/x", docEcho[struct{ Body struct{ H exBadHandle } }, bites.NoContent]) },
+		{"Example that its own type refuses in a Body", func(a *bites.App) {
+			here()
+			a.Post("/x", docEcho[struct{ Body struct{ H exBadHandle } }, bites.NoContent])
+		},
 			"POST /x: the API description cannot describe the Body: exBadHandle.Example returns \"ab\", which its own type refuses: must be between 3 and 12 characters: change the value so the type accepts it", false},
-		{"Example that its own type refuses in a Query", func(a *bites.App) { here(); a.Get("/x", docEcho[struct{ Query struct{ H exBadHandle } }, bites.NoContent]) },
+		{"Example that its own type refuses in a Query", func(a *bites.App) {
+			here()
+			a.Get("/x", docEcho[struct{ Query struct{ H exBadHandle } }, bites.NoContent])
+		},
 			"GET /x: the API description cannot describe exBadHandle: exBadHandle.Example returns \"ab\", which its own type refuses: must be between 3 and 12 characters: change the value so the type accepts it", false},
-		{"Example that panics", func(a *bites.App) { here(); a.Get("/x", docEcho[struct{ Query struct{ P exPanicky } }, bites.NoContent]) },
+		{"Example that panics", func(a *bites.App) {
+			here()
+			a.Get("/x", docEcho[struct{ Query struct{ P exPanicky } }, bites.NoContent])
+		},
 			"GET /x: the API description cannot describe exPanicky: exPanicky.Example panicked: no example today", false},
-		{"Example that returns another type", func(a *bites.App) { here(); a.Get("/x", docEcho[struct{ Query struct{ W exWrongSig } }, bites.NoContent]) },
+		{"Example that returns another type", func(a *bites.App) {
+			here()
+			a.Get("/x", docEcho[struct{ Query struct{ W exWrongSig } }, bites.NoContent])
+		},
 			"GET /x: the API description cannot describe exWrongSig: exWrongSig.Example has the signature func() string, but an example is a method that returns the type's own value: write func (exWrongSig) Example() exWrongSig, or rename the method", false},
 		{"DeprecatedFields naming a field a Body does not have", func(a *bites.App) { here(); a.Post("/x", docEcho[struct{ Body exStaleDeprecation }, bites.NoContent]) },
 			"POST /x: the API description cannot describe the Body: exStaleDeprecation.DeprecatedFields names Nmae, which is not a field of exStaleDeprecation on the wire (its fields: Name)", false},
@@ -2773,7 +2930,8 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			`app: Service "queue" is registered twice, first at refusal_test.go:%[2]d: a name is one service; give the second its own name` + "\n\tregistered at refusal_test.go:%[1]d", true},
 		{"a Service registered after the app started serving is refused", func(a *bites.App) {
 			bites.StartForTest(a)
-			here(); a.Service(bites.Service{Name: "queue", Stop: svcNoop})
+			here()
+			a.Service(bites.Service{Name: "queue", Stop: svcNoop})
 		},
 			`app: Service "queue" registered at refusal_test.go:%d after the app started serving: services can be added only before it does`, true},
 		{"WithServiceTimeout of zero is refused", func(*bites.App) { here(); bites.New(bites.WithServiceTimeout(0)) },
@@ -2799,7 +2957,8 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 		{"an Every with a negative interval is refused", func(*bites.App) { here(); bites.Every("purge", -time.Second, svcNoop) },
 			`bites.Every("purge"): the interval -1s is not a time between calls: give a positive duration, such as time.Minute`, false},
 		{"an Every given two options values is refused", func(*bites.App) {
-			here(); bites.Every("purge", time.Minute, svcNoop, bites.EveryOptions{}, bites.EveryOptions{AtStart: true})
+			here()
+			bites.Every("purge", time.Minute, svcNoop, bites.EveryOptions{}, bites.EveryOptions{AtStart: true})
 		},
 			`bites.Every("purge"): 2 options values were given; give one EveryOptions`, false},
 		{"a Cron with no name is refused", func(*bites.App) { here(); bites.Cron("", "@daily", time.UTC, svcNoop) },
@@ -2838,10 +2997,6 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			`bites.Cron("report"): spec "@fortnightly" is not a schedule: "@fortnightly" is not a shortcut: the shortcuts are @yearly, @annually, @monthly, @weekly, @daily, @midnight and @hourly, each alone`, false},
 		{"a Cron that never matches a date is refused", func(*bites.App) { here(); bites.Cron("report", "0 0 31 2 *", time.UTC, svcNoop) },
 			`bites.Cron("report"): spec "0 0 31 2 *" is not a schedule: it never matches a date: day 31 is not in month 2, so no day of any year qualifies; check the day-of-month and month fields`, false},
-		{"a Cron given two options values is refused", func(*bites.App) {
-			here(); bites.Cron("report", "@daily", time.UTC, svcNoop, bites.CronOptions{}, bites.CronOptions{Lock: bites.NewMemoryJobLock()})
-		},
-			`bites.Cron("report"): 2 options values were given; give one CronOptions`, false},
 		{"WithGoAwaySpread of zero is refused", func(*bites.App) { here(); bites.New(bites.WithGoAwaySpread(0)) },
 			"WithGoAwaySpread: the window is 0s, which is not a window: give a positive duration such as 10*time.Second, or leave the option out for the default of 3s", false},
 		{"a negative WithGoAwaySpread is refused", func(*bites.App) { here(); bites.New(bites.WithGoAwaySpread(-time.Second)) },
@@ -2941,14 +3096,14 @@ func (s *stamp) UnmarshalJSON(b []byte) error {
 // stampText has a text form and a JSON form, so the JSON methods win and it is stamp's case.
 type stampText struct{ stamp }
 
-func (s stampText) MarshalText() ([]byte, error) { return s.at.MarshalText() }
+func (s stampText) MarshalText() ([]byte, error)  { return s.at.MarshalText() }
 func (s *stampText) UnmarshalText(b []byte) error { s.valid = true; return s.at.UnmarshalText(b) }
 
 func out[Out any](context.Context, Empty) (Out, error) { var o Out; return o, nil }
 
 type foreignText [4]byte
 
-func (f foreignText) MarshalText() ([]byte, error) { return f[:], nil }
+func (f foreignText) MarshalText() ([]byte, error)  { return f[:], nil }
 func (f *foreignText) UnmarshalText(b []byte) error { copy(f[:], b); return nil }
 
 type writeOnlyText [4]byte
@@ -3011,7 +3166,6 @@ func (twiceServerOnlyFrame) ServerOnly() []string  { return []string{"Ref", "Ref
 func (ptrServerOnlyFrame) Discriminator() string { return "type" }
 func (*ptrServerOnlyFrame) ServerOnly() []string { return []string{"Ref"} }
 
-
 // The types and Inputs of the refusals of ADR 0021's exclusive bounds, MultipleOf, Unique and Members.
 type (
 	exMinOnInt      int
@@ -3058,7 +3212,7 @@ func (exBothMax) Range() (min, max float64) {
 func (exBothMax) ExclusiveMax() float64 { return 5 }
 func (exEmpty) ExclusiveMin() float64   { return 5 }
 func (exEmpty) ExclusiveMax() float64   { return 5 }
-func (exclWrongSig) ExclusiveMin() int    { return 0 }
+func (exclWrongSig) ExclusiveMin() int  { return 0 }
 func (exOnString) ExclusiveMax() float64 {
 	return 5
 }
@@ -3152,8 +3306,8 @@ type clashingMembers struct{ Title string }
 
 // Types whose JSONSchema method is wrong in each way a refusal names (ADR 0076).
 type (
-	BodyPtrFree struct{ Body struct{ A int } }
-	UploadBody  struct{ Body bites.Upload }
+	BodyPtrFree    struct{ Body struct{ A int } }
+	UploadBody     struct{ Body bites.Upload }
 	schemaWrongSig struct{ raw []byte }
 	schemaNoJSON   struct{ A int }
 	schemaInvalid  struct{ raw []byte }

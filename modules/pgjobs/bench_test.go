@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/nevindra/bites/modules/pgjobs"
-	"github.com/nevindra/bites/modules/pgnotify"
 )
 
 // BenchmarkEnqueue is one Enqueue through the pool, one at a time, without and with the wake-up
@@ -23,11 +22,7 @@ func BenchmarkEnqueue(b *testing.B) {
 			w := newWorld(b)
 			o := pgjobs.Options{Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 			if notify {
-				br := pgnotify.New(pgnotify.Options{Config: w.pool.Config().ConnConfig, Channel: "bench_" + w.table, Pool: w.pool, Log: o.Log})
-				go br.Run(context.Background())
-				b.Cleanup(func() { br.Close() })
-				waitFor(b, "the broker to listen", br.Listening)
-				o.Notify = br
+				o.Notify = newNotifier(w)
 			}
 			c := w.client(o)
 			k := pgjobs.Register(c, "send", func(context.Context, pgjobs.Job[mail]) error { return nil })

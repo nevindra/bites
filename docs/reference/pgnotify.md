@@ -64,7 +64,7 @@ Run keeps the `LISTEN` connection until `ctx` is done or `Close` is called, and 
 func (b *Broker) Close() error
 ```
 
-Close stops `Run`, waits for it to return, and closes the pool if the Broker opened it. Publish returns `ErrClosed` afterwards. Close the Broker before the pool it was given. Safe to call more than once; it returns nil.
+Close stops `Run`, waits for it to return, ends every subscription (each one's `Fail` is called with `ErrClosed`), and closes the pool if the Broker opened it. Publish returns `ErrClosed` afterwards. Close the Broker before the pool it was given. Safe to call more than once; it returns nil.
 
 ### `pgnotify.Broker.Listening`
 
@@ -72,7 +72,7 @@ Close stops `Run`, waits for it to return, and closes the pool if the Broker ope
 func (b *Broker) Listening() bool
 ```
 
-Listening reports whether the `LISTEN` connection is live.
+Listening reports whether the `LISTEN` connection is live. It makes the Broker a [`bites.BrokerReadiness`](./websocket.md#brokerreadiness), which a compile-time assertion in the package holds.
 
 ### `pgnotify.Broker.Publish`
 
@@ -80,7 +80,7 @@ Listening reports whether the `LISTEN` connection is live.
 func (b *Broker) Publish(ctx context.Context, name string, payload []byte) error
 ```
 
-Publish sends `payload` to every instance listening on the channel, this one included. The notification is the name, a newline and the payload and must be at most `MaxNotification` (7999) bytes: a larger one is the error `pgnotify: the notification for "room.1" is 8000 bytes (name, newline and payload), over the Postgres limit of 7999: ...`, checked before the pool is used, and nothing is sent. A payload that is not valid UTF-8 or holds a NUL is refused too. Notifications of one publisher that waits for each Publish arrive in order, and two publishers are ordered by Postgres, the same on every instance. A Topic calls this; an application calls `Topic.Publish`.
+Publish sends `payload` to every instance listening on the channel, this one included. The notification is the name, a newline and the payload and must be at most `MaxNotification` (7999) bytes: a larger one is the error `pgnotify: the notification for "room.1" is 8000 bytes (name, newline and payload), over the Postgres limit of 7999: ...`, checked before the pool is used, and nothing is sent. A payload that is not valid UTF-8 or holds a NUL is refused too. Notifications of one publisher that waits for each Publish arrive in order, and two publishers are ordered by Postgres, the same on every instance. A failure to reach Postgres (the pool cannot connect, the statement times out at `PublishTimeout`) wraps [`bites.ErrBrokerDown`](./websocket.md#errbrokerdown) and the cause, so `errors.Is` tells it from a payload that is too large or not text; an answer of the server (a `*pgconn.PgError`) and a caller whose own `ctx` is done are not `ErrBrokerDown`. After `Close` it is `ErrClosed`. A Topic calls this; an application calls `Topic.Publish`.
 
 ### `pgnotify.Broker.PublishTx`
 
@@ -93,20 +93,20 @@ PublishTx is `Publish` sent through `tx`, usually the application's `pgx.Tx`, in
 ### `pgnotify.Execer`
 
 ```go
-type Execer interface {
+type Execer = interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 }
 ```
 
-Execer is what `PublishTx` sends its notification through: the `Exec` of a pgx connection. A `pgx.Tx`, a `*pgxpool.Conn`, a `*pgx.Conn` and a `*pgxpool.Pool` satisfy it.
+Execer is what `PublishTx` sends its notification through: the `Exec` of a pgx connection. A `pgx.Tx`, a `*pgxpool.Conn`, a `*pgx.Conn` and a `*pgxpool.Pool` satisfy it. It is an alias of the interface written out, so that a package that takes a Broker as an interface writes the same `PublishTx` signature without importing this one (`pgjobs.Notifier` does); a named interface in a signature is a different type from one another package declares.
 
 ### `pgnotify.Broker.Subscribe`
 
 ```go
-func (b *Broker) Subscribe(name string, deliver func([]byte), gap func()) (stop func())
+func (b *Broker) Subscribe(name string, s bites.Subscriber) (stop func())
 ```
 
-Subscribe registers `deliver` for `name`. Nothing is sent to Postgres: the one connection already carries every name. Deliveries run on the goroutine that reads the connection, one at a time, in the order Postgres sent them. A Topic calls this; an application does not.
+Subscribe registers `s` for `name`. Nothing is sent to Postgres: the one connection already carries every name. Deliveries run on the goroutine that reads the connection, one at a time, in the order Postgres sent them. `s.Gap` is called once the connection is back and listening, for a subscription that was live when it dropped or was made while it was down. `s.Fail` is called with `ErrClosed` (which wraps `bites.ErrBrokerClosed`) when the Broker is closed under the subscription, or already closed when `Subscribe` is called; a lost connection is never a failure, since `Run` opens it again until `Close`. A Topic calls this; an application does not.
 
 ### `pgnotify.Broker.Accepts`
 
@@ -127,7 +127,7 @@ MaxNotification is the largest notification Postgres accepts, in bytes: it refus
 ### `pgnotify.ErrClosed`
 
 ```go
-var ErrClosed = errors.New("pgnotify: the Broker is closed")
+var ErrClosed = fmt.Errorf("pgnotify: the Broker is closed: %w", bites.ErrBrokerClosed)
 ```
 
-ErrClosed is what `Publish` returns after `Close`.
+ErrClosed is what `Publish` returns after `Close`, and what the `Fail` of a subscription receives when `Close` ends it. It wraps [`bites.ErrBrokerClosed`](./websocket.md#errbrokerclosed), so `errors.Is` finds either, and a handler that returns it answers 503.

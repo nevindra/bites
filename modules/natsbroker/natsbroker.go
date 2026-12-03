@@ -64,14 +64,18 @@ const (
 	pendingBytes = 64 << 20
 )
 
-// ErrClosed is returned by Publish after Close, or after Run ended.
-var ErrClosed = errors.New("natsbroker: the Broker is closed")
+// ErrClosed is returned by Publish after Close, or after Run ended, and is what the Fail of a
+// subscription receives when the Broker ends under it (wrapped with the last error of the NATS
+// client when the client closed the connection for good). It wraps bites.ErrBrokerClosed, so
+// errors.Is finds either.
+var ErrClosed = fmt.Errorf("natsbroker: the Broker is closed: %w", bites.ErrBrokerClosed)
 
 // ErrNotConnected is returned by Publish while there is no live connection to a NATS server:
 // before Run has connected, while it reconnects, or after the library gave up. Nothing is sent
 // and nothing is kept to send later. It is wrapped with the connection's state, so a program
-// finds it with errors.Is.
-var ErrNotConnected = errors.New("natsbroker: not connected to a NATS server")
+// finds it with errors.Is. It wraps bites.ErrBrokerDown, so errors.Is finds either, and a handler
+// that returns it answers 503.
+var ErrNotConnected = fmt.Errorf("natsbroker: not connected to a NATS server: %w", bites.ErrBrokerDown)
 
 // Options are the settings of New.
 type Options struct {
@@ -133,12 +137,13 @@ type Broker struct {
 // entry is one name with a subscriber.
 type entry struct {
 	name string
-	subs map[*sub]struct{}
+	subs map[*subscriber]struct{}
 }
 
-type sub struct {
+type subscriber struct {
 	deliver func([]byte)
 	gap     func()
+	fail    func(error)
 	missed  bool // messages may have been lost since it subscribed
 }
 
@@ -271,43 +276,65 @@ func (b *Broker) Publish(ctx context.Context, name string, payload []byte) error
 	if st := nc.Status(); st != nats.CONNECTED {
 		return fmt.Errorf("%w (%s): the message for %q was not sent and is not kept; the client is reconnecting by itself, and OnState says when it is live", ErrNotConnected, st, name)
 	}
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, b.opt.PublishTimeout)
 	defer cancel()
 	if err := nc.Publish(b.subject(name), payload); err != nil {
 		if errors.Is(err, nats.ErrMaxPayload) {
 			return &bites.PayloadError{Name: name, Size: len(payload), Limit: int(nc.MaxPayload())}
 		}
-		return fmt.Errorf("natsbroker: publish %q: %w", name, err)
+		return fmt.Errorf("natsbroker: publish %q: %w: %w", name, down(parent), err)
 	}
 	if err := nc.FlushWithContext(ctx); err != nil {
-		return fmt.Errorf("natsbroker: publish %q: the server did not confirm the message, which may or may not have been routed: %w", name, err)
+		return fmt.Errorf("natsbroker: publish %q: the server did not confirm the message, which may or may not have been routed: %w: %w", name, down(parent), err)
 	}
 	return nil
 }
 
-// Subscribe registers deliver for name. Nothing is sent to NATS: the one subscription to every name
+// down is the sentinel a failed Publish wraps: bites.ErrBrokerDown, unless the caller's own
+// context is done, which is the caller giving up and not the server being unreachable.
+func down(caller context.Context) error {
+	if caller.Err() != nil {
+		return caller.Err()
+	}
+	return bites.ErrBrokerDown
+}
+
+// Subscribe registers sub for name. Nothing is sent to NATS: the one subscription to every name
 // of the Prefix is made when the connection is, and the Broker keeps the names with a subscriber,
 // so a subscription made while the connection is up hears the next message published to the name.
 // A subscription made while the connection is down, or that the connection was lost under, is told
-// by gap once the connection is live, and every subscription is told when NATS dropped messages
+// by sub.Gap once the connection is live, and every subscription is told when NATS dropped messages
 // because the deliveries ran behind. Deliveries run one at a time on a goroutine of the NATS
-// client, in the order the server sent them. A name Accepts refuses delivers nothing and is
-// logged at Error, since a Topic never asks for one.
-func (b *Broker) Subscribe(name string, deliver func([]byte), gap func()) func() {
+// client, in the order the server sent them. A name Accepts refuses delivers nothing, is logged at
+// Error and ends the subscription with sub.Fail, since a Topic never asks for one. A Broker that
+// is closed, or that ends under a subscription (Close, or the NATS client closing the connection
+// for good), ends it with sub.Fail(ErrClosed), which wraps bites.ErrBrokerClosed; a lost
+// connection is never a failure, since the client reconnects until Close.
+func (b *Broker) Subscribe(name string, sub bites.Subscriber) func() {
 	if err := b.Accepts(name); err != nil {
 		b.opt.Log.Error("natsbroker: Subscribe for a name Accepts refuses, which delivers nothing; call Accepts first, as bites.NewTopic does", "name", name, "err", err)
+		if sub.Fail != nil {
+			sub.Fail(fmt.Errorf("natsbroker: the name %q is not carried: %w", name, err))
+		}
 		return func() {}
 	}
-	s := &sub{deliver: deliver, gap: gap}
+	s := &subscriber{deliver: sub.Deliver, gap: sub.Gap, fail: sub.Fail}
+	if s.deliver == nil {
+		s.deliver = func([]byte) {}
+	}
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
+		if s.fail != nil {
+			s.fail(ErrClosed)
+		}
 		return func() {}
 	}
 	s.missed = b.conn == nil || !b.up
 	e := b.names[name]
 	if e == nil {
-		e = &entry{name: name, subs: map[*sub]struct{}{}}
+		e = &entry{name: name, subs: map[*subscriber]struct{}{}}
 		b.names[name] = e
 	}
 	e.subs[s] = struct{}{}
@@ -315,7 +342,7 @@ func (b *Broker) Subscribe(name string, deliver func([]byte), gap func()) func()
 	return func() { b.stop(e, s) }
 }
 
-func (b *Broker) stop(e *entry, s *sub) {
+func (b *Broker) stop(e *entry, s *subscriber) {
 	b.mu.Lock()
 	delete(e.subs, s)
 	if len(e.subs) == 0 && b.names[e.name] == e {
@@ -335,9 +362,9 @@ func (b *Broker) dispatch(m *nats.Msg) {
 	}
 	b.mu.RLock()
 	e := b.names[name]
-	var list []*sub
+	var list []*subscriber
 	if e != nil {
-		list = make([]*sub, 0, len(e.subs))
+		list = make([]*subscriber, 0, len(e.subs))
 		for s := range e.subs {
 			list = append(list, s)
 		}
@@ -471,7 +498,9 @@ func (b *Broker) onError(_ *nats.Conn, ns *nats.Subscription, err error) {
 	var gaps []func()
 	for _, e := range b.names {
 		for s := range e.subs {
-			gaps = append(gaps, s.gap)
+			if s.gap != nil {
+				gaps = append(gaps, s.gap)
+			}
 		}
 	}
 	b.mu.RUnlock()
@@ -524,7 +553,9 @@ func (b *Broker) collectLocked() (gaps []func(), live bool) {
 		for s := range e.subs {
 			if s.missed {
 				s.missed = false
-				gaps = append(gaps, s.gap)
+				if s.gap != nil {
+					gaps = append(gaps, s.gap)
+				}
 			}
 		}
 	}
@@ -553,27 +584,61 @@ func (b *Broker) isClosed() bool {
 // shutdown ends the Broker when Run ends: Publish and Subscribe are refused from now on, the
 // connection is closed and OnState hears false.
 func (b *Broker) shutdown(nc *nats.Conn) {
-	b.mu.Lock()
-	b.closed = true
-	b.mu.Unlock()
+	err := ErrClosed
+	if last := nc.LastError(); last != nil && !b.ctxDone() {
+		err = fmt.Errorf("%w: the last error of the NATS client: %w", ErrClosed, last)
+	}
+	failed := b.endSubscriptions()
 	nc.Close()
 	b.setUp(false)
+	for _, f := range failed {
+		f(err)
+	}
 }
 
-// Close stops Run and waits for it to return, which closes the connection and so every
-// subscription. Publish returns ErrClosed afterwards and Subscribe delivers nothing. It is safe to
+// endSubscriptions marks the Broker closed, forgets every subscription and returns their Fail
+// functions, to be called outside the lock.
+func (b *Broker) endSubscriptions() (failed []func(error)) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.closed = true
+	for _, e := range b.names {
+		for s := range e.subs {
+			if s.fail != nil {
+				failed = append(failed, s.fail)
+			}
+		}
+	}
+	b.names = map[string]*entry{}
+	return failed
+}
+
+// ctxDone reports whether Run is ending because Close was called, which is no error of the client.
+func (b *Broker) ctxDone() bool { return b.ctx.Err() != nil }
+
+// Close stops Run and waits for it to return, which closes the connection and ends every
+// subscription (each one's Fail is called with ErrClosed). Publish returns ErrClosed afterwards
+// and Subscribe ends its subscription with Fail. It is safe to
 // call more than once, and returns nil.
 func (b *Broker) Close() error {
 	b.closeOnce.Do(func() {
-		b.mu.Lock()
-		b.closed = true
-		b.mu.Unlock()
 		b.cancel()
 		if b.running.Load() {
+			b.mu.Lock()
+			b.closed = true
+			b.mu.Unlock()
 			<-b.done
+		}
+		// Run's shutdown ended the subscriptions it knew; this ends any left (Run never started, or
+		// returned early because the Broker was closed).
+		for _, f := range b.endSubscriptions() {
+			f(ErrClosed)
 		}
 	})
 	return nil
 }
 
-var _ bites.Broker = (*Broker)(nil)
+var (
+	_ bites.Broker          = (*Broker)(nil)
+	_ bites.BrokerReadiness = (*Broker)(nil)
+)

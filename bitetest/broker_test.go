@@ -7,13 +7,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 )
 
 func TestABrokerDeliversOnThePublishersGoroutineUntilAsyncIsCalled(t *testing.T) {
 	b := bitetest.NewBroker()
 	var got []string
-	b.Subscribe("n", func(p []byte) { got = append(got, string(p)) }, func() {})
+	b.Subscribe("n", bites.Subscriber{Deliver: func(p []byte) { got = append(got, string(p)) }})
 	b.Publish(t.Context(), "n", []byte("a"))
 	b.Publish(t.Context(), "n", []byte("b"))
 	if want := []string{"a", "b"}; !reflect.DeepEqual(got, want) {
@@ -26,7 +27,7 @@ func TestAnAsyncBrokerReturnsFromPublishBeforeASubscriptionHasTheMessageAndDeliv
 	b.Async()
 	gate := make(chan struct{})
 	got := make(chan string, 3)
-	b.Subscribe("n", func(p []byte) { <-gate; got <- string(p) }, func() {})
+	b.Subscribe("n", bites.Subscriber{Deliver: func(p []byte) { <-gate; got <- string(p) }})
 	done := make(chan struct{})
 	go func() {
 		for _, p := range []string{"a", "b", "c"} {
@@ -57,7 +58,7 @@ func TestAnAsyncBrokerDeliversNothingMoreToASubscriptionThatStopped(t *testing.T
 	b.Async()
 	gate := make(chan struct{})
 	got := make(chan string, 2)
-	stop := b.Subscribe("n", func(p []byte) { <-gate; got <- string(p) }, func() {})
+	stop := b.Subscribe("n", bites.Subscriber{Deliver: func(p []byte) { <-gate; got <- string(p) }})
 	b.Publish(t.Context(), "n", []byte("a"))
 	b.Publish(t.Context(), "n", []byte("b"))
 	stop()
@@ -74,12 +75,12 @@ func TestSettleReturnsOnlyAfterEveryDeliveryQueuedBeforeItHasRunOnAnAsyncBroker(
 	gate := make(chan struct{})
 	var mu sync.Mutex
 	var got []string
-	b.Subscribe("n", func(p []byte) {
+	b.Subscribe("n", bites.Subscriber{Deliver: func(p []byte) {
 		<-gate
 		mu.Lock()
 		got = append(got, string(p))
 		mu.Unlock()
-	}, func() {})
+	}})
 	b.Publish(t.Context(), "n", []byte("a"))
 	b.Publish(t.Context(), "n", []byte("b"))
 	settled := make(chan struct{})
@@ -95,7 +96,7 @@ func TestSettleReturnsOnlyAfterEveryDeliveryQueuedBeforeItHasRunOnAnAsyncBroker(
 
 func TestSettleOnASynchronousBrokerReturnsAtOnce(t *testing.T) {
 	b := bitetest.NewBroker()
-	b.Subscribe("n", func([]byte) {}, func() {})
+	b.Subscribe("n", bites.Subscriber{Deliver: func([]byte) {}})
 	b.Publish(t.Context(), "n", []byte("a"))
 	done := make(chan struct{})
 	go func() { b.Settle(); close(done) }()
@@ -107,14 +108,14 @@ func TestSettleWaitsForTheDeliveriesAChainOfDeliveriesPublishesInTurn(t *testing
 	b.Async()
 	var mu sync.Mutex
 	var got []string
-	b.Subscribe("first", func(p []byte) {
+	b.Subscribe("first", bites.Subscriber{Deliver: func(p []byte) {
 		b.Publish(t.Context(), "second", p)
-	}, func() {})
-	b.Subscribe("second", func(p []byte) {
+	}})
+	b.Subscribe("second", bites.Subscriber{Deliver: func(p []byte) {
 		mu.Lock()
 		got = append(got, string(p))
 		mu.Unlock()
-	}, func() {})
+	}})
 	b.Publish(t.Context(), "first", []byte("x"))
 	b.Settle()
 	mu.Lock()
@@ -128,10 +129,10 @@ func TestSettleCalledFromInsideAnAsyncCallbackPanicsNamingTheFix(t *testing.T) {
 	b := bitetest.NewBroker()
 	b.Async()
 	msg := make(chan any, 1)
-	b.Subscribe("n", func([]byte) {
+	b.Subscribe("n", bites.Subscriber{Deliver: func([]byte) {
 		defer func() { msg <- recover() }()
 		b.Settle()
-	}, func() {})
+	}})
 	b.Publish(t.Context(), "n", []byte("a"))
 	b.Settle()
 	got, _ := (<-msg).(string)

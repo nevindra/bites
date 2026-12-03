@@ -12,10 +12,10 @@
 // exponential back-off with jitter, and after its last attempt the job is kept as failed with its
 // error. Delivery is at least once: a handler must be idempotent.
 //
-// The package depends on github.com/jackc/pgx/v5 and on modules/pgnotify, whose Broker wakes the
-// workers of every instance as soon as a job is committed; without one they poll.
+// The package depends on github.com/jackc/pgx/v5 only. A Notifier, which modules/pgnotify's Broker
+// is, wakes the workers of every instance as soon as a job is committed; without one they poll.
 //
-//	jobs := pgjobs.New(pgjobs.Options{Pool: pool, Notify: broker})
+//	jobs := pgjobs.New(pgjobs.Options{DB: pool, Notify: broker})
 //	welcome := pgjobs.Register(jobs, "welcome-mail", func(ctx context.Context, job pgjobs.Job[Welcome]) error {
 //		return mailer.Send(ctx, job.Args.Email)
 //	})
@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"slices"
@@ -44,10 +45,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/migrate"
-	"github.com/nevindra/bites/modules/pgnotify"
 )
 
 // DefaultTable is the table used when Options.Table is empty. The periodic jobs keep their last
@@ -107,15 +106,28 @@ var (
 )
 
 // ErrNotFound is returned by Get, Retry and Cancel for an id that names no job: it never existed,
-// or it was pruned.
-var ErrNotFound = errors.New("pgjobs: no job has this id")
+// or it was pruned. It is a bites.HasStatus, a 404, so an admin handler that takes the id from the
+// request returns it as it is.
+var ErrNotFound error = statusError{"pgjobs: no job has this id", 404, "no job has this id"}
 
 // ErrRunning is returned by Retry for a job that is running: it is retried after it ends, by its
-// own back-off, or cancelled with Cancel first.
-var ErrRunning = errors.New("pgjobs: the job is running; wait for it to end, or Cancel it first")
+// own back-off, or cancelled with Cancel first. It is a 409.
+var ErrRunning error = statusError{"pgjobs: the job is running; wait for it to end, or Cancel it first", 409, "the job is running"}
 
 // ErrFinished is returned by Cancel for a job that has already completed, failed or been cancelled.
-var ErrFinished = errors.New("pgjobs: the job has already finished (completed, failed or cancelled)")
+// It is a 409.
+var ErrFinished error = statusError{"pgjobs: the job has already finished (completed, failed or cancelled)", 409, "the job has already finished"}
+
+// statusError is a sentinel for a mistake of the caller that also states its answer (bites.HasStatus):
+// text is for the log, detail is what the client reads.
+type statusError struct {
+	text   string
+	status int
+	detail string
+}
+
+func (e statusError) Error() string                 { return e.text }
+func (e statusError) HTTPError() *bites.StatusError { return bites.NewError(e.status, e.detail) }
 
 // ErrStopping is the cause of a running job's ctx when the Service stops and the job has not
 // returned in the time Stop could wait: context.Cause(ctx) == ErrStopping. A handler that returns
@@ -136,12 +148,39 @@ type Querier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
+// DB is where the Client runs its statements: the four methods of a pgx pool. A *pgxpool.Pool and
+// a pg.DB (modules/pg) both satisfy it, and so does anything that wraps one, such as an observed
+// pool; it is declared here so that pgjobs imports neither. The Client claims jobs, records
+// attempts and runs its housekeeping through it from several goroutines and begins its own
+// transactions, so give a pool and not a single pgx.Tx or *pgx.Conn: one connection cannot run the
+// Service's workers at once.
+type DB interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// Notifier is what Options.Notify needs of a broker: send a notification in the caller's
+// transaction, which Postgres delivers when it commits, and hear the notifications of a name. A
+// *pgnotify.Broker satisfies it (modules/pgnotify checks that in its tests), and pgjobs does not
+// import it. Both methods are the ones the Broker documents: PublishTx's checks are Publish's, and
+// Subscribe's Subscriber is bites.Subscriber, whose Gap the Service answers by looking for due
+// jobs and whose Fail it logs (the Service then polls). The tx parameter is written as the
+// interface it is, with no name, so that a named interface of the broker's own is the same type.
+type Notifier interface {
+	PublishTx(ctx context.Context, tx interface {
+		Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	}, name string, payload []byte) error
+	Subscribe(name string, s bites.Subscriber) (stop func())
+}
+
 // Options are the settings of New.
 type Options struct {
-	// Pool is the application's pool. Required. The Client claims, records attempts and runs its
-	// housekeeping on it, and never closes it: stop the app, which stops the Service, before
-	// closing the pool.
-	Pool *pgxpool.Pool
+	// DB is the application's pool, or anything with its four methods (see DB). Required. The
+	// Client claims, records attempts and runs its housekeeping on it, and never closes it: stop
+	// the app, which stops the Service, before closing the pool.
+	DB DB
 	// Table is the table the jobs are kept in: a plain identifier of letters, digits and
 	// underscores that does not start with a digit, at most 40 bytes. Empty means "bites_jobs".
 	// The periodic jobs use a second table, Table with "_periodic" added.
@@ -152,10 +191,12 @@ type Options struct {
 	// not register the Service. Empty means one queue, DefaultQueue, running DefaultWorkers at once.
 	Queues map[string]int
 	// Notify, when set, wakes the workers of every instance as soon as a due job is committed:
-	// Enqueue sends a notification in the caller's transaction (pgnotify.Broker.PublishTx) and the
-	// Service subscribes to it. The application runs the Broker, as for its Topics. Nil means the
-	// workers find new jobs by polling only, within PollEvery.
-	Notify *pgnotify.Broker
+	// Enqueue sends a notification in the caller's transaction (Notifier.PublishTx) and the
+	// Service subscribes to it. The application runs the Broker, as for its Topics. A broker that
+	// cannot send in a transaction (modules/natsbroker has no PublishTx) is not a Notifier: the
+	// compiler refuses it, and the workers poll. Nil means the workers find new jobs by polling
+	// only, within PollEvery.
+	Notify Notifier
 	// Clock is the clock every time of the Client is read on and its timers run on: a job's run
 	// time, a lease, a back-off, a period, a retention. Give the test's bitetest.Clock (the same one
 	// given to bites.WithClock) to move the queue by advancing it. Nil means the real clock. The
@@ -217,7 +258,7 @@ type queries struct {
 }
 
 // New returns a Client; it connects nothing and creates nothing. It panics, naming the line that
-// called it, when Pool is nil, Table is not a plain identifier of at most 40 bytes, a queue name
+// called it, when DB is nil, Table is not a plain identifier of at most 40 bytes, a queue name
 // is not a plain name or runs fewer than one job at once, a duration is negative, PollEvery is
 // under 10ms, Lease is under a second, or an Observer is nil.
 func New(o Options) *Client {
@@ -225,8 +266,8 @@ func New(o Options) *Client {
 	fail := func(format string, args ...any) {
 		panic(fmt.Sprintf("pgjobs.New: %s\n\tregistered at %s", fmt.Sprintf(format, args...), where))
 	}
-	if o.Pool == nil {
-		fail("Pool is nil: give the application's *pgxpool.Pool, such as pgxpool.New(ctx, url)")
+	if o.DB == nil || nilPointer(o.DB) {
+		fail("DB is nil: give the application's pool, such as the *pgxpool.Pool of pgxpool.New(ctx, url), or a pg.DB")
 	}
 	if o.Table == "" {
 		o.Table = DefaultTable
@@ -456,12 +497,12 @@ func (c *Client) Migrations() migrate.Set {
 func (c *Client) checkVersion(ctx context.Context) error {
 	set := c.Migrations()
 	var exists bool
-	if err := c.opt.Pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, migrate.Table).Scan(&exists); err != nil {
+	if err := c.opt.DB.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, migrate.Table).Scan(&exists); err != nil {
 		return fmt.Errorf("pgjobs: read the schema version of %s: %w", c.table, err)
 	}
 	v := 0
 	if exists {
-		if err := c.opt.Pool.QueryRow(ctx, c.q.version, set.Name).Scan(&v); err != nil {
+		if err := c.opt.DB.QueryRow(ctx, c.q.version, set.Name).Scan(&v); err != nil {
 			return fmt.Errorf("pgjobs: read the schema version of %s: %w", c.table, err)
 		}
 	}
@@ -603,4 +644,11 @@ func ParseID(s string) (ID, error) {
 		return ID{}, fmt.Errorf("pgjobs: %q is not a job id: %v", s, err)
 	}
 	return id, nil
+}
+
+// nilPointer reports whether v is a nil pointer held in an interface, which is not == nil: a
+// `var pool *pgxpool.Pool` given as DB would pass a nil check and fail at the first statement.
+func nilPointer(v any) bool {
+	r := reflect.ValueOf(v)
+	return r.Kind() == reflect.Pointer && r.IsNil()
 }

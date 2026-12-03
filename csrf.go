@@ -102,26 +102,27 @@ func CSRF(o CSRFOptions) Middleware {
 	if !o.NotSecure {
 		c.attrs += "; Secure"
 	}
-	if c.app {
-		return c.serveAppOrigins
-	}
-	return c.serve
+	return c
 }
 
-// bindMiddleware is Registration's look at the middleware a scope is given (ADR 0057): a CSRF with
-// no origins of its own reads the app's list when a request arrives, so there must be one. It
-// returns the refusal, or nil.
-func (a *App) bindMiddleware(mw []Middleware) error {
-	for _, m := range mw {
-		if m == nil || !sameCode(m, (*csrf)(nil).serveAppOrigins) {
-			continue
-		}
-		switch list := a.origin; {
-		case list == nil || (!list.any && len(list.list) == 0):
-			return refusalf(`CSRF: Origins is empty and the app has no list to take them from: list the full origins of the pages that send forms and scripts to this app ("https://app.example.com"), its own included, in CSRFOptions.Origins, or once for the app, WebSocket routes too, with WithAllowOrigins`)
-		case list.any:
-			return refusalf("CSRF: Origins is empty and the app's list is WithAllowAnyOrigin(), which would let every site send requests with the user's cookies: list the origins in CSRFOptions.Origins, or give the app WithAllowOrigins instead")
-		}
+// Declare states the 403 CSRF answers to a state-changing method (ADR 0069) and, for a CSRF with
+// no origins of its own, the check that the app has a list it can read when a request arrives
+// (ADR 0057).
+func (c *csrf) Describe() MiddlewareInfo {
+	d := MiddlewareInfo{Name: "CSRF", Answers: []int{403}, writesOnly: true}
+	if c.app {
+		d.bind = bindCSRF
+	}
+	return d
+}
+
+// bindCSRF refuses a CSRF with no origins of its own on an app that has no list to give it.
+func bindCSRF(a *App) error {
+	switch list := a.origin; {
+	case list == nil || (!list.any && len(list.list) == 0):
+		return refusalf(`CSRF: Origins is empty and the app has no list to take them from: list the full origins of the pages that send forms and scripts to this app ("https://app.example.com"), its own included, in CSRFOptions.Origins, or once for the app, WebSocket routes too, with WithAllowOrigins`)
+	case list.any:
+		return refusalf("CSRF: Origins is empty and the app's list is WithAllowAnyOrigin(), which would let every site send requests with the user's cookies: list the origins in CSRFOptions.Origins, or give the app WithAllowOrigins instead")
 	}
 	return nil
 }
@@ -151,18 +152,9 @@ type csrf struct {
 
 const csrfTokenLen = 43 // base64url of 32 bytes, unpadded
 
-func (c *csrf) serve(ctx context.Context, req Request, next Next) (Response, error) {
-	return c.run(ctx, req, next)
-}
-
-// serveAppOrigins is serve for a CSRF with no origins of its own: the listed origins are the
-// app's WithAllowOrigins, read through the request (ADR 0057). It is its own method so
-// Registration can tell it apart by code.
-func (c *csrf) serveAppOrigins(ctx context.Context, req Request, next Next) (Response, error) {
-	return c.run(ctx, req, next)
-}
-
-func (c *csrf) run(ctx context.Context, req Request, next Next) (Response, error) {
+// Serve is the CSRF middleware. A CSRF with no origins of its own reads the app's
+// WithAllowOrigins through the request (ADR 0057).
+func (c *csrf) Serve(ctx context.Context, req Request, next Next) (Response, error) {
 	token, hasCookies := c.token(req)
 	switch req.Method() {
 	case "GET", "HEAD", "OPTIONS", "TRACE":
