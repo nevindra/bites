@@ -16,8 +16,8 @@ func TestAPausedQueueIsNotClaimedAndItsJobsRunOnceItIsResumed(t *testing.T) {
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{Queues: map[string]int{"mail": 1, "scan": 1}})
 	ran := map[string]int{}
-	mailK := pgjobs.Register(c, "send", func(context.Context, pgjobs.Job[mail]) error { ran["mail"]++; return nil }, pgjobs.KindOptions{Queue: "mail"})
-	scanK := pgjobs.Register(c, "scan", func(context.Context, pgjobs.Job[mail]) error { ran["scan"]++; return nil }, pgjobs.KindOptions{Queue: "scan"})
+	mailK := c.Kind("send", func(context.Context, pgjobs.Job[mail]) error { ran["mail"]++; return nil }, pgjobs.KindOptions{Queue: c.Named("mail")})
+	scanK := c.Kind("scan", func(context.Context, pgjobs.Job[mail]) error { ran["scan"]++; return nil }, pgjobs.KindOptions{Queue: c.Named("scan")})
 	if err := c.Pause(ctx, "mail", "the provider's quota is spent"); err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func TestAJobAlreadyRunningGoesOnToItsEndWhenItsQueueIsPaused(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{})
-	k := pgjobs.Register(c, "pausing", func(ctx context.Context, job pgjobs.Job[mail]) error {
+	k := c.Kind("pausing", func(ctx context.Context, job pgjobs.Job[mail]) error {
 		return c.Pause(ctx, pgjobs.DefaultQueue, "paused from inside a running job")
 	})
 	e := enqueue(t, k, w.pool, mail{})
@@ -90,7 +90,7 @@ func TestPauseRefusesAnUndeclaredQueueAndAnEmptyReason(t *testing.T) {
 func TestTheServiceLogsThePausedQueuesWhenItStarts(t *testing.T) {
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{PollEvery: 10 * time.Millisecond})
-	pgjobs.Register(c, "k", func(context.Context, pgjobs.Job[mail]) error { return nil })
+	c.Kind("k", func(context.Context, pgjobs.Job[mail]) error { return nil })
 	if err := c.Pause(ctx, pgjobs.DefaultQueue, "maintenance window"); err != nil {
 		t.Fatal(err)
 	}

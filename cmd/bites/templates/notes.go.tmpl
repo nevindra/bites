@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"strconv"
 	"time"
 
 	"[[.Core]]"
@@ -56,7 +55,8 @@ var (
 
 // Notes holds what the notes handlers need; its methods are the handlers, registered in newApp.
 type Notes struct {
-	db pg.DB
+	db   pg.DB
+	show bites.Route[GetNote] // GET /notes/{id}, which the Location of a new note is built from
 }
 
 // NoteBody is what a client sends to write a note.
@@ -78,7 +78,7 @@ func (h *Notes) Create(ctx context.Context, in CreateNote) (bites.Created[Note],
 	if err != nil {
 		return bites.Created[Note]{}, err
 	}
-	return bites.Created[Note]{Body: n, Location: "/notes/" + strconv.FormatInt(n.ID, 10)}, nil
+	return bites.CreatedAt(h.show, n, func(in *GetNote) { in.Path.ID = n.ID }), nil
 }
 
 // ListQuery is the query of a page of notes: ?after= is the next cursor of the page before, and
@@ -98,7 +98,7 @@ type ListNotes struct {
 }
 
 // List answers a page of notes, newest first, and the cursor of the next page, absent on the last.
-func (h *Notes) List(ctx context.Context, in ListNotes) (pg.Items[Note], error) {
+func (h *Notes) List(ctx context.Context, in ListNotes) (pg.FeedPage[Note], error) {
 [[- if .Auth]]
 	return notesOf.Fetch(ctx, h.db, in.Query.After, in.Query.Limit, in.User.ID)
 [[- else]]

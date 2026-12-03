@@ -264,7 +264,7 @@ func isUniqueSig(mt reflect.Type) bool {
 // struct, a list, a map or an Opt has no one reading of "equal" that a client could be told, so
 // the application states which of its parts must not repeat in a Validate.
 func dupFinder(et reflect.Type) (func(unsafe.Pointer, int) int, error) {
-	if et == uuidType || et == ulidType {
+	if et == uuidType || Canonical(et) == ulidType {
 		return firstDup[[16]byte], nil
 	}
 	switch et.Kind() {
@@ -497,7 +497,7 @@ var (
 // work or a method of a bound's name that is not one, which Registration turns into a refusal
 // naming the field.
 func ConstraintOf(t reflect.Type) (Constraint, error) {
-	switch t {
+	switch Canonical(t) {
 	case nonEmptyType:
 		return Constraint{Kind: ConLength, MinLen: 1, MaxLen: -1, Message: "must not be empty", Rule: RuleNonEmpty}, nil
 	case positiveIntType, positive64Type:

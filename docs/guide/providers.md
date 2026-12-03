@@ -168,7 +168,7 @@ Content-Type: application/problem+json
 {"title":"Bad Request","status":400,"errors":[{"location":"header.X-Tenant","message":"required","rule":"required"}]}
 ```
 
-The path and the body are the Input's: a `Path` or `Body` field in a Provider's dependencies is refused, since a Provider runs on routes whose paths and bodies differ. Ask for the value in the Input, or send it in a header. A `Query` section is the one exception, on the routes a browser opens without a header of its own (a WebSocket route, and a route that answers `SSE` or `Events`, which `EventSource` opens): there a Provider may read a ticket from the query, as [WebSockets](./websockets.md#a-browser-and-its-credential) shows; on any other route a Provider's `Query` is refused, naming the route. A `Header` the Input also has is decoded twice, once for each; the document lists the parameter once.
+The path and the body are the Input's: a `Path` or `Body` field in a Provider's dependencies is refused, since a Provider runs on routes whose paths and bodies differ. Ask for the value in the Input, or send it in a header. A `Query` section is the one exception, on the routes a browser opens without a header of its own (a WebSocket route, and a route that answers `Events`, which `EventSource` opens): there a Provider may read a ticket from the query, as [WebSockets](./websockets.md#a-browser-and-its-credential) shows; on any other route a Provider's `Query` is refused, naming the route. A `Header` the Input also has is decoded twice, once for each; the document lists the parameter once.
 
 ## Providing for a group or a single route
 
@@ -276,7 +276,7 @@ The guard sees a request before the Input is decoded, so it can read headers and
 **Every way to build the graph wrongly is a panic naming the route, the field and the line.** Each refusal is a row of the refusal table ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)):
 
 ```text
-GET /me: WhoAmI.User is not a section (Path, Query, Header, Cookie or Body), and no Provider of User covers this route
+GET /me: WhoAmI.User is not a section (Path, Query, Header, Cookie, Form or Body), and no Provider of User covers this route
 	registered at main.go:21
 ```
 

@@ -25,13 +25,13 @@ func TestJobsOfOneKeyRunAtMostTheKindsLimitAtOnceAcrossInstances(t *testing.T) {
 	together, done := 0, 0
 	handle := func(ctx context.Context, job pgjobs.Job[upload]) error {
 		mu.Lock()
-		running[job.ConcurrencyKey]++
-		most[job.ConcurrencyKey] = max(most[job.ConcurrencyKey], running[job.ConcurrencyKey])
+		running[job.LimitKey]++
+		most[job.LimitKey] = max(most[job.LimitKey], running[job.LimitKey])
 		together = max(together, running["alice"]+running["bob"])
 		mu.Unlock()
 		time.Sleep(15 * time.Millisecond)
 		mu.Lock()
-		running[job.ConcurrencyKey]--
+		running[job.LimitKey]--
 		done++
 		mu.Unlock()
 		return nil
@@ -39,7 +39,7 @@ func TestJobsOfOneKeyRunAtMostTheKindsLimitAtOnceAcrossInstances(t *testing.T) {
 	var k *pgjobs.Kind[upload]
 	for i := range 2 {
 		c := w.client(pgjobs.Options{Queues: map[string]int{pgjobs.DefaultQueue: 4}, PollEvery: 10 * time.Millisecond})
-		kk := pgjobs.Register(c, "upload", handle, pgjobs.KindOptions{MaxRunningPerKey: 1})
+		kk := c.Kind("upload", handle, pgjobs.KindOptions{MaxRunningPerKey: 1})
 		if i == 0 {
 			k = kk
 		}
@@ -47,7 +47,7 @@ func TestJobsOfOneKeyRunAtMostTheKindsLimitAtOnceAcrossInstances(t *testing.T) {
 	}
 	for i := range 16 {
 		user := []string{"alice", "bob"}[i%2]
-		enqueue(t, k, w.pool, upload{User: user}, pgjobs.EnqueueOptions{ConcurrencyKey: user})
+		enqueue(t, k, w.pool, upload{User: user}, pgjobs.EnqueueOptions{LimitKey: user})
 	}
 	waitFor(t, "every job to run", func() bool { mu.Lock(); defer mu.Unlock(); return done == 16 })
 	if most["alice"] != 1 || most["bob"] != 1 {
@@ -65,13 +65,13 @@ func TestABatchClaimTakesNoMoreOfAKeyThanItsFreePlaces(t *testing.T) {
 	c := w.client(pgjobs.Options{Queues: map[string]int{pgjobs.DefaultQueue: 10}, PollEvery: 10 * time.Millisecond})
 	release := make(chan struct{})
 	started := make(chan string, 10)
-	k := pgjobs.Register(c, "upload", func(ctx context.Context, job pgjobs.Job[upload]) error {
-		started <- job.ConcurrencyKey
+	k := c.Kind("upload", func(ctx context.Context, job pgjobs.Job[upload]) error {
+		started <- job.LimitKey
 		<-release
 		return nil
 	}, pgjobs.KindOptions{MaxRunningPerKey: 2})
 	for range 5 {
-		enqueue(t, k, w.pool, upload{}, pgjobs.EnqueueOptions{ConcurrencyKey: "alice"})
+		enqueue(t, k, w.pool, upload{}, pgjobs.EnqueueOptions{LimitKey: "alice"})
 	}
 	enqueue(t, k, w.pool, upload{}, pgjobs.EnqueueOptions{})
 	serve(t, c)
@@ -97,19 +97,19 @@ func TestABatchClaimTakesNoMoreOfAKeyThanItsFreePlaces(t *testing.T) {
 
 // ADR 0095: a key on a kind with no limit, a key on another queue, and a negative limit are refused,
 // each naming what to change.
-func TestAConcurrencyKeyIsRefusedWhereNoLimitCountsIt(t *testing.T) {
+func TestALimitKeyIsRefusedWhereNoLimitCountsIt(t *testing.T) {
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{Queues: map[string]int{pgjobs.DefaultQueue: 1, "other": 1}})
-	free := pgjobs.Register(c, "free", func(context.Context, pgjobs.Job[upload]) error { return nil })
-	limited := pgjobs.Register(c, "limited", func(context.Context, pgjobs.Job[upload]) error { return nil }, pgjobs.KindOptions{MaxRunningPerKey: 1})
+	free := c.Kind("free", func(context.Context, pgjobs.Job[upload]) error { return nil })
+	limited := c.Kind("limited", func(context.Context, pgjobs.Job[upload]) error { return nil }, pgjobs.KindOptions{MaxRunningPerKey: 1})
 	for _, tc := range []struct {
 		k    *pgjobs.Kind[upload]
 		o    pgjobs.EnqueueOptions
 		want string
 	}{
-		{free, pgjobs.EnqueueOptions{ConcurrencyKey: "a"}, "the kind has no MaxRunningPerKey"},
-		{limited, pgjobs.EnqueueOptions{ConcurrencyKey: "a", Queue: "other"}, "goes on its kind's queue"},
-		{limited, pgjobs.EnqueueOptions{ConcurrencyKey: strings.Repeat("x", 513)}, "the concurrency key is 513 bytes"},
+		{free, pgjobs.EnqueueOptions{LimitKey: "a"}, "the kind has no MaxRunningPerKey"},
+		{limited, pgjobs.EnqueueOptions{LimitKey: "a", Queue: c.Named("other")}, "goes on its kind's queue"},
+		{limited, pgjobs.EnqueueOptions{LimitKey: strings.Repeat("x", 513)}, "the limit key is 513 bytes"},
 	} {
 		if _, err := tc.k.Enqueue(ctx, w.pool, upload{}, tc.o); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("Enqueue(%+v) = %v, want %q", tc.o, err, tc.want)
@@ -120,5 +120,5 @@ func TestAConcurrencyKeyIsRefusedWhereNoLimitCountsIt(t *testing.T) {
 			t.Fatalf("a negative MaxRunningPerKey panicked with %q", v)
 		}
 	}()
-	pgjobs.Register(c, "bad", func(context.Context, pgjobs.Job[upload]) error { return nil }, pgjobs.KindOptions{MaxRunningPerKey: -1})
+	c.Kind("bad", func(context.Context, pgjobs.Job[upload]) error { return nil }, pgjobs.KindOptions{MaxRunningPerKey: -1})
 }

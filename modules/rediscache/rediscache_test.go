@@ -60,6 +60,9 @@ func (s prefixed) Delete(ctx context.Context, k string) (bool, error) {
 func (s prefixed) DeleteIf(ctx context.Context, k string, v []byte) (bool, error) {
 	return s.Store.DeleteIf(ctx, s.p+k, v)
 }
+func (s prefixed) ExtendIf(ctx context.Context, k string, v []byte, ttl time.Duration) (bool, error) {
+	return s.Store.ExtendIf(ctx, s.p+k, v, ttl)
+}
 func (s prefixed) Increment(ctx context.Context, k string, d int64, ttl time.Duration) (int64, error) {
 	return s.Store.Increment(ctx, s.p+k, d, ttl)
 }
@@ -159,10 +162,10 @@ func TestTwoStoresOnOneRedisShareTheirKeysAndNeverBothTakeALock(t *testing.T) {
 			lb.Release(ctx)
 		}
 	}
-	if err := cache.Set(ctx, ca, "shared", 7, time.Minute); err != nil {
+	if err := ca.Set(ctx, "shared", 7, time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	if v, ok, err := cache.Get[int](ctx, cb, "shared"); err != nil || !ok || v != 7 {
+	if v, ok, err := cb.Get[int](ctx, "shared"); err != nil || !ok || v != 7 {
 		t.Fatalf("the other instance read (%d, %v, %v); want the value the first set", v, ok, err)
 	}
 }

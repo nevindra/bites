@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"net/url"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -31,7 +33,7 @@ type Event struct {
 	Comment string
 }
 
-// EventStream is a Server-Sent Events answer (bites.SSE or bites.Events) being read as it
+// EventStream is a Server-Sent Events answer (a bites.Events) being read as it
 // arrives. The answer's head was read by OpenEvents; its events are read with Next.
 type EventStream struct {
 	// Status is the answer's status, always 200.
@@ -235,6 +237,12 @@ func (s *Server) requestBytes(r Request) []byte {
 	if r.Follow {
 		s.tb.Fatalf("bitetest: the Request to %s %s has Follow, which only a Client follows, with the cookies each redirect sets: send it with srv.Client().Do", r.Method, r.Target)
 	}
+	if (r.Form != nil || r.Files != nil) && (r.Body != nil || r.JSON != nil) {
+		s.tb.Fatalf("bitetest: the Request to %s %s has Form or Files and also Body or JSON: give Form (with Files) for a form written as the route reads it, JSON for a Go value written as the app writes JSON, or Body for the bytes themselves, one of them", r.Method, r.Target)
+	}
+	if r.Form != nil || r.Files != nil {
+		r = s.formRequest(r)
+	}
 	if r.JSON != nil {
 		if r.Body != nil {
 			s.tb.Fatalf("bitetest: the Request to %s %s has both Body and JSON: give JSON for a Go value written as the app writes JSON, or Body for the bytes themselves, not both", r.Method, r.Target)
@@ -247,16 +255,97 @@ func (s *Server) requestBytes(r Request) []byte {
 			s.tb.Fatalf("bitetest: writing the JSON of the Request to %s %s, a %T, as the app writes JSON: %v; send hand-written JSON in Body instead", r.Method, r.Target, r.JSON, err)
 		}
 		r.Body = b
-		if !hasHeader(r.Header, "Content-Type") {
-			h := make(map[string][]string, len(r.Header)+1)
-			for k, v := range r.Header {
-				h[k] = v
-			}
-			h["Content-Type"] = []string{"application/json"}
-			r.Header = h
-		}
+		r.Header = withContentType(r.Header, "application/json")
 	}
 	return wireBytes(r)
+}
+
+// withContentType is h with Content-Type set to ct, unless h has one; h itself is not changed.
+func withContentType(h map[string][]string, ct string) map[string][]string {
+	if hasHeader(h, "Content-Type") {
+		return h
+	}
+	out := make(map[string][]string, len(h)+1)
+	for k, v := range h {
+		out[k] = v
+	}
+	out["Content-Type"] = []string{ct}
+	return out
+}
+
+// formRequest writes the Form and Files of r into its Body, as the route reads them.
+func (s *Server) formRequest(r Request) Request {
+	s.tb.Helper()
+	var pairs [][2]string
+	var fileFields []string
+	multipart := true
+	if r.Form != nil {
+		var err error
+		pairs, fileFields, multipart, err = testcodec.Form(s.app, r.Form)
+		if err != nil {
+			s.tb.Fatalf("bitetest: writing the Form of the Request to %s %s, a %T, as a client of the app writes it: %v", r.Method, r.Target, r.Form, err)
+		}
+		if !multipart && len(r.Files) > 0 {
+			s.tb.Fatalf("bitetest: the Request to %s %s has Files, but its Form, a %T, has no file field, so the route reads it as application/x-www-form-urlencoded, which carries no file: add the file field to the Form section, or drop Files", r.Method, r.Target, r.Form)
+		}
+		for _, f := range r.Files {
+			if !slices.Contains(fileFields, f.Field) {
+				s.tb.Fatalf("bitetest: the Request to %s %s sends a file under %q, which is not a file field of its Form, a %T: its file fields are %s (a Field is the wire name a client sends)", r.Method, r.Target, f.Field, r.Form, strings.Join(fileFields, ", "))
+			}
+		}
+	}
+	if !multipart {
+		var b strings.Builder
+		for i, p := range pairs {
+			if i > 0 {
+				b.WriteByte('&')
+			}
+			b.WriteString(url.QueryEscape(p[0]))
+			b.WriteByte('=')
+			b.WriteString(url.QueryEscape(p[1]))
+		}
+		r.Body = []byte(b.String())
+		r.Header = withContentType(r.Header, "application/x-www-form-urlencoded")
+		return r
+	}
+	boundary := formBoundary(pairs, r.Files)
+	var b bytes.Buffer
+	for _, p := range pairs {
+		fmt.Fprintf(&b, "--%s\r\nContent-Disposition: form-data; name=%q\r\n\r\n%s\r\n", boundary, p[0], p[1])
+	}
+	for _, f := range r.Files {
+		name, ct := f.FileName, f.ContentType
+		if name == "" {
+			name = "upload"
+		}
+		if ct == "" {
+			ct = "application/octet-stream"
+		}
+		fmt.Fprintf(&b, "--%s\r\nContent-Disposition: form-data; name=%q; filename=%q\r\nContent-Type: %s\r\n\r\n", boundary, f.Field, name, ct)
+		b.Write(f.Content)
+		b.WriteString("\r\n")
+	}
+	fmt.Fprintf(&b, "--%s--\r\n", boundary)
+	r.Body = b.Bytes()
+	r.Header = withContentType(r.Header, "multipart/form-data; boundary="+boundary)
+	return r
+}
+
+// formBoundary is a multipart boundary that appears in none of the values and files it frames.
+func formBoundary(pairs [][2]string, files []File) string {
+	for n := 0; ; n++ {
+		b := "bitetest-boundary-" + strconv.Itoa(n)
+		clash := false
+		for _, p := range pairs {
+			clash = clash || strings.Contains(p[1], b)
+		}
+		for _, f := range files {
+			clash = clash || bytes.Contains(f.Content, []byte(b))
+		}
+		if !clash {
+			return b
+		}
+	}
 }
 
 // bodyWrapper says what to send instead when v is one of the Body types of bites that wrap or
@@ -271,9 +360,7 @@ func bodyWrapper(v any) string {
 	switch {
 	case strings.HasPrefix(name, "Raw["):
 		return "give the value it decodes, in.Body.Value, as JSON"
-	case strings.HasPrefix(name, "Form["):
-		return "a form is not JSON: send the encoded form (url.Values.Encode) in Body with Content-Type application/x-www-form-urlencoded"
-	case strings.HasPrefix(name, "Multipart["), name == "Upload", name == "BodyReader":
+	case name == "Upload", name == "BodyReader":
 		return "an upload is not JSON: send the bytes in Body with their Content-Type"
 	}
 	return ""

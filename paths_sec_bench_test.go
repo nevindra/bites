@@ -173,7 +173,7 @@ func BenchmarkExploreSecurity(b *testing.B) {
 			a.Provide(carts.Load)
 			a.Get("/c/{id}", func(ctx context.Context, in budgetCartIn) (OK[budgetCart], error) {
 				c, err := in.S.Save(ctx, in.S.Value)
-				return OK[budgetCart]{Body: in.S.Value, Cookies: []Cookie{c}}, err
+				return OK[budgetCart]{Body: in.S.Value, Cookies: []SetCookie{c}}, err
 			})
 		}, getReq("/c/1", cookie)},
 		{"CSRF_POST_token", nil, func(a *App) { a.Use(csrfMW); a.Post("/users/{id}", budgetHandler) },

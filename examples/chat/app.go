@@ -49,8 +49,9 @@ func newApp(cfg Config, store Store, hub *Hub, log *slog.Logger) *bites.App {
 	app.Post("/rooms", chat.CreateRoom, bites.Policy(signedIn), bites.Summary("Create a room"), bites.Tag("rooms"))
 	app.Get("/rooms", chat.ListRooms, bites.Public(), bites.Summary("List rooms, a page at a time"), bites.Tag("rooms"))
 	app.Post("/rooms/{id}/messages", chat.PostMessage, bites.Policy(signedIn), bites.Summary("Post a message"), bites.Tag("messages"))
-	app.Get("/rooms/{id}/messages", chat.History, bites.Public(), bites.Summary("Read a room's history, newest first"), bites.Tag("messages"))
+	chat.history = app.Get("/rooms/{id}/messages", chat.History, bites.Public(), bites.Summary("Read a room's history, newest first"), bites.Tag("messages"))
 	app.WebSocket("/rooms/{id}/ws", chat.Join, bites.Policy(signedIn))
+	app.Get("/rooms/{id}/events", chat.Watch, bites.Public(), bites.Summary("Watch a room's messages as Server-Sent Events"), bites.Tag("messages"))
 
 	// The metrics and the API document are open here; a deployment that must hide its metrics
 	// gives this route a Policy, or serves it from a second app on an internal listener.
@@ -58,7 +59,7 @@ func newApp(cfg Config, store Store, hub *Hub, log *slog.Logger) *bites.App {
 	info := bites.Info{
 		Title:       "Chat",
 		Version:     "1.0.0",
-		Description: "The bites example: a JSON API over Postgres, and a WebSocket per room fed through a Broker over LISTEN/NOTIFY. The auth is a toy.",
+		Description: "The bites example: a JSON API over Postgres, and a WebSocket and an event stream per room fed through a Broker over LISTEN/NOTIFY. The auth is a toy.",
 	}
 	if cfg.PublicURL != "" {
 		// The document is fixed bytes, the same for every request, so where the API is served is

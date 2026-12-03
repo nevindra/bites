@@ -270,21 +270,21 @@ func TestA304A204AndAHEADAreNotCompressedButCarryVary(t *testing.T) {
 	}
 }
 
-func TestAStreamAnSSEAndAFileAreNeverCompressedAndCarryVary(t *testing.T) {
+func TestAStreamAnEventsAndAFileAreNeverCompressedAndCarryVary(t *testing.T) {
 	srv := startGzip(t, &bites.Gzip{}, func(a *bites.App) {
 		a.Get("/stream", func(context.Context, Empty) (bites.Stream, error) {
-			return bites.Stream{Header: bites.Header{"Content-Type": {"text/plain"}}, Func: func(_ context.Context, w *bites.StreamWriter) error {
+			return bites.Stream{Header: bites.Header{"Content-Type": {"text/plain"}}, Write: func(_ context.Context, w *bites.StreamWriter) error {
 				_, err := w.Write(bytes.Repeat([]byte("abc"), 3000))
 				return err
 			}}, nil
 		})
-		a.Get("/sse", func(context.Context, Empty) (bites.SSE, error) {
-			return bites.SSE{Func: func(_ context.Context, e bites.EventWriter) error {
-				return e.Send(bites.Event{Data: strings.Repeat("abc", 1000)})
+		a.Get("/sse", func(context.Context, Empty) (bites.Events[string], error) {
+			return bites.Events[string]{Send: func(_ context.Context, e bites.EventSender[string]) error {
+				return e.Send(strings.Repeat("abc", 1000))
 			}}, nil
 		})
 		fsys := fstest.MapFS{"f.txt": {Data: []byte(strings.Repeat("abc", 3000))}}
-		a.Get("/file", func(context.Context, Empty) (bites.File, error) { return bites.File{FS: fsys, Name: "f.txt"}, nil })
+		a.Get("/file", func(context.Context, Empty) (bites.File, error) { return bites.FileFS(fsys, "f.txt"), nil })
 	})
 	for _, p := range []string{"/stream", "/sse", "/file"} {
 		r := srv.Do(bitetest.Request{Method: "GET", Target: p, Header: map[string][]string{"Accept-Encoding": {"gzip"}}})

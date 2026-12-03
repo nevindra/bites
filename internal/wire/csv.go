@@ -1,31 +1,43 @@
 package wire
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 )
 
-// CSV is a list sent as one comma-separated value, `?stage=won,lost` (ADR 0042). It is a plain
-// slice for the handler: range, len, index and a conversion to []T all work. Only a Query or a
-// Header section reads it; a comma inside an element cannot be sent, because nothing escapes it.
-type CSV[T any] []T
-
-// CommaSeparated marks the type as a comma-separated list. A named type of the application's
-// own, `type Stages bites.CSV[Stage]`, does not inherit it and says it again with a method of
-// the same name when it wants an Items bound.
-func (CSV[T]) CommaSeparated() {}
-
-// CSVOf reports whether t is a comma-separated list: a slice type with a CommaSeparated method.
-func CSVOf(t reflect.Type) bool {
-	if t.Kind() != reflect.Slice || t.Name() == "" {
-		return false
+// CSVOf reports whether t is read as one comma-separated value, `?stage=won,lost` (ADR 0042): a
+// named slice type whose CommaSeparated method, func() bool, returns true. The rule is a method,
+// as Items and Unique are, so an application's own named type states it and nothing is inherited
+// from a marker type. A method of that name with another signature, one that returns false, or one
+// on a type that is not a slice (a struct's method is the domain's own) is an error, so that the
+// wire format of a list never changes in silence.
+func CSVOf(t reflect.Type) (bool, error) {
+	if t.Name() == "" {
+		return false, nil
 	}
-	m, ok := t.MethodByName("CommaSeparated")
-	return ok && m.Type.NumIn() == 1 && m.Type.NumOut() == 0
+	m, ok := methodOf(t, "CommaSeparated")
+	if !ok {
+		return false, nil
+	}
+	if t.Kind() == reflect.Struct {
+		return false, nil
+	}
+	if !isUniqueSig(m.Type) {
+		return false, fmt.Errorf("%s has a CommaSeparated method, so it says it is read as one comma-separated value, but CommaSeparated must be func() bool: rename the method if it means something else", PublicName(t))
+	}
+	if t.Kind() != reflect.Slice {
+		return false, fmt.Errorf("%s has a CommaSeparated method, but CommaSeparated says a list is sent as one value: it is read on a named slice type, and %s is a %s", PublicName(t), PublicName(t), t.Kind())
+	}
+	if !m.Func.Call([]reflect.Value{reflect.New(t)})[0].Bool() {
+		return false, fmt.Errorf("%s.CommaSeparated returns false, which states nothing: drop the method, since a list is read from repeated keys unless CommaSeparated returns true", PublicName(t))
+	}
+	return true, nil
 }
 
-// PublicName is t as the application writes it: a type of this package is re-exported by the
-// root package, so wire.CSV[int64] is named bites.CSV[int64] in a message.
+// PublicName is t as the application writes it: a type of this package that this tree's own tests
+// use in place of the root package's twin is named as that twin, so wire.Opt[int64] is named
+// bites.Opt[int64] in a message.
 func PublicName(t reflect.Type) string {
 	return strings.ReplaceAll(t.String(), "wire.", "bites.")
 }

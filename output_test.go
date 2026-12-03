@@ -28,21 +28,24 @@ func TestStatusWrappersSetTheStatusTheLocationTheHeadersAndTheCookies(t *testing
 				Body:     Item{ID: 7, Name: "x"},
 				Location: "/items/7",
 				Header:   bites.Header{"Cache-Control": {"no-store"}, "X-Multi": {"a", "b"}},
-				Cookies:  []bites.Cookie{{Name: "sid", Value: "abc", MaxAge: time.Hour}},
+				Cookies:  []bites.SetCookie{{Name: "sid", Value: "abc", MaxAge: time.Hour}},
 			}, nil
 		})
 		app.Get("/ok", func(context.Context, none) (bites.OK[Item], error) {
-			return bites.OK[Item]{Body: Item{ID: 1}, Header: bites.Header{"ETag": {`"v1"`}}}, nil
+			return bites.OK[Item]{Body: Item{ID: 1}, ETag: bites.ETagOf("v1")}, nil
 		})
-		app.Post("/accepted", func(context.Context, none) (bites.Accepted[Item], error) { return bites.Accepted[Item]{}, nil })
+		app.Post("/accepted", func(context.Context, none) (bites.Accepted[Item], error) {
+			return bites.Accepted[Item]{Location: "/jobs/1", ETag: bites.WeakETagOf("j1")}, nil
+		})
 		app.Delete("/items/{id}", func(context.Context, GetUser) (bites.NoContent, error) { return bites.NoContent{}, nil })
 		app.Get("/cached", func(context.Context, none) (bites.NotModified, error) {
 			return bites.NotModified{Header: bites.Header{"ETag": {`"v1"`}}}, nil
 		})
 		app.Post("/login", func(context.Context, none) (bites.SeeOther, error) { return bites.SeeOther{Location: "/home"}, nil })
-		app.Get("/old", func(context.Context, none) (bites.Redirect, error) {
-			return bites.Redirect{Status: 308, Location: "/new"}, nil
+		app.Get("/old", func(context.Context, none) (bites.RedirectPermanent, error) {
+			return bites.RedirectPermanent{Location: "/new"}, nil
 		})
+		app.Get("/now", func(context.Context, none) (bites.Redirect, error) { return bites.Redirect{Location: "/then"}, nil })
 	})
 	r := srv.Do(req("POST", "/items"))
 	if r.Status != 201 || r.Text() != `{"id":7,"name":"x"}` || r.Get("location") != "/items/7" || r.Get("content-type") != "application/json" ||
@@ -53,8 +56,8 @@ func TestStatusWrappersSetTheStatusTheLocationTheHeadersAndTheCookies(t *testing
 	if r := srv.Do(req("GET", "/ok")); r.Status != 200 || r.Get("etag") != `"v1"` || r.Text() != `{"id":1,"name":""}` {
 		t.Fatalf("%d %v %s", r.Status, r.Header, r.Text())
 	}
-	if r := srv.Do(req("POST", "/accepted")); r.Status != 202 {
-		t.Fatalf("%d", r.Status)
+	if r := srv.Do(req("POST", "/accepted")); r.Status != 202 || r.Get("location") != "/jobs/1" || r.Get("etag") != `W/"j1"` {
+		t.Fatalf("%d %v", r.Status, r.Header)
 	}
 	if r := srv.Do(req("DELETE", "/items/3")); r.Status != 204 || len(r.Body) != 0 || r.Get("content-type") != "" {
 		t.Fatalf("%d %v %q", r.Status, r.Header, r.Body)
@@ -68,17 +71,44 @@ func TestStatusWrappersSetTheStatusTheLocationTheHeadersAndTheCookies(t *testing
 	if r := srv.Do(req("GET", "/old")); r.Status != 308 || r.Get("location") != "/new" {
 		t.Fatalf("%d %v", r.Status, r.Header)
 	}
+	if r := srv.Do(req("GET", "/now")); r.Status != 307 || r.Get("location") != "/then" {
+		t.Fatalf("%d %v", r.Status, r.Header)
+	}
 }
 
-func TestARedirectWithAStatusThatIsNotARedirectIsA500NotAnAnswerWithThatStatus(t *testing.T) {
+func TestARedirectWithAnEmptyLocationIsA500NamingTheRouteAndTheType(t *testing.T) {
 	srv, logs := startLogged(t, func(app *bites.App) {
-		app.Get("/r", func(context.Context, none) (bites.Redirect, error) {
-			return bites.Redirect{Status: 200, Location: "/x"}, nil
-		})
+		app.Get("/r", func(context.Context, none) (bites.Redirect, error) { return bites.Redirect{}, nil })
+		app.Get("/p", func(context.Context, none) (bites.RedirectPermanent, error) { return bites.RedirectPermanent{}, nil })
+		app.Post("/s", func(context.Context, none) (bites.SeeOther, error) { return bites.SeeOther{}, nil })
 	})
 	wantProblem(t, srv.Do(req("GET", "/r")), 500, `{"title":"Internal Server Error","status":500}`)
-	if !strings.Contains(logs.String(), "a Redirect has status 200") {
-		t.Fatalf("log: %s", logs)
+	wantProblem(t, srv.Do(req("GET", "/p")), 500, `{"title":"Internal Server Error","status":500}`)
+	wantProblem(t, srv.Do(req("POST", "/s")), 500, `{"title":"Internal Server Error","status":500}`)
+	for _, want := range []string{"GET /r: a Redirect has an empty Location", "GET /p: a RedirectPermanent has an empty Location", "POST /s: a SeeOther has an empty Location: a redirect names where to go, so set Location"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("log lacks %q: %s", want, logs)
+		}
+	}
+}
+
+func TestAnETagInTheHeaderOfAnOKACreatedOrAnAcceptedIsALogged500NamingTheField(t *testing.T) {
+	srv, logs := startLogged(t, func(app *bites.App) {
+		app.Get("/ok", func(context.Context, none) (bites.OK[Item], error) {
+			return bites.OK[Item]{Header: bites.Header{"Etag": {`"v1"`}}}, nil
+		})
+		app.Post("/acc", func(context.Context, none) (bites.Accepted[Item], error) {
+			out := bites.Accepted[Item]{ETag: bites.ETagOf("2")}
+			out.Header.Set("ETag", `"v1"`)
+			return out, nil
+		})
+	})
+	wantProblem(t, srv.Do(req("GET", "/ok")), 500, `{"title":"Internal Server Error","status":500}`)
+	wantProblem(t, srv.Do(req("POST", "/acc")), 500, `{"title":"Internal Server Error","status":500}`)
+	for _, want := range []string{"an OK has an ETag in its Header: give it in the ETag field, as bites.ETagOf(version)", "an Accepted has an ETag in its Header"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("log lacks %q: %s", want, logs)
+		}
 	}
 }
 
@@ -97,7 +127,7 @@ func TestAHeaderTheHandlerSetsCannotBreakTheFramingAndContentTypeReplacesJSON(t 
 func TestACookieIsRefusedAs500WhenItsNameOrValueCouldSplitTheHeader(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
 		app.Get("/c", func(context.Context, none) (bites.NoContent, error) {
-			return bites.NoContent{Cookies: []bites.Cookie{{Name: "a", Value: "b;c"}}}, nil
+			return bites.NoContent{Cookies: []bites.SetCookie{{Name: "a", Value: "b;c"}}}, nil
 		})
 	})
 	wantProblem(t, srv.Do(req("GET", "/c")), 500, `{"title":"Internal Server Error","status":500}`)
@@ -106,7 +136,7 @@ func TestACookieIsRefusedAs500WhenItsNameOrValueCouldSplitTheHeader(t *testing.T
 func TestACookieLoosensItsDefaultsOnlyWhenTheCodeSaysSo(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
 		app.Get("/c", func(context.Context, none) (bites.NoContent, error) {
-			return bites.NoContent{Cookies: []bites.Cookie{
+			return bites.NoContent{Cookies: []bites.SetCookie{
 				{Name: "a", Value: "1"},
 				{Name: "b", Value: "2", Path: "/app", Domain: "example.com", SameSite: bites.Strict, NotHttpOnly: true, NotSecure: true},
 				{Name: "gone", MaxAge: -1, Expires: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)},
@@ -127,7 +157,7 @@ func TestACookieLoosensItsDefaultsOnlyWhenTheCodeSaysSo(t *testing.T) {
 func TestTextIsPlainUTF8TextAndBytesIsAnyContentTypeWrittenAsTheyAre(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
 		app.Get("/t", func(context.Context, none) (bites.Text, error) {
-			return bites.Text{Body: "café \"quoted\"\n", Header: bites.Header{"X-A": {"1"}}, Cookies: []bites.Cookie{{Name: "s", Value: "1"}}}, nil
+			return bites.Text{Body: "café \"quoted\"\n", Header: bites.Header{"X-A": {"1"}}, Cookies: []bites.SetCookie{{Name: "s", Value: "1"}}}, nil
 		})
 		app.Get("/b", func(context.Context, none) (bites.Bytes, error) {
 			return bites.Bytes{ContentType: "text/csv; charset=utf-8", Body: []byte("a,b\n1,2\n")}, nil
@@ -342,9 +372,13 @@ func TestAnInterfaceReturnOfATypeTheRouteDidNotDeclareIsALoggedA500NamingTheDecl
 	}
 }
 
-// ---- SetsLocation (ADR 0013) ----
+// ---- Created's Location (ADR 0013, ADR 0107) ----
 
-func TestACreatedOnARouteThatSetsLocationSendsItAndAnEmptyOneIsALogged500(t *testing.T) {
+type createdShow struct {
+	Path struct{ ID int64 }
+}
+
+func TestACreatedWithAnEmptyLocationIsALogged500NamingTheRoute(t *testing.T) {
 	srv, logs := startLogged(t, func(app *bites.App) {
 		app.Post("/a", func(_ context.Context, in struct {
 			Query struct{ Empty bites.Opt[bool] }
@@ -353,30 +387,81 @@ func TestACreatedOnARouteThatSetsLocationSendsItAndAnEmptyOneIsALogged500(t *tes
 				return bites.Created[User]{}, nil
 			}
 			return bites.Created[User]{Location: "/a/1"}, nil
-		}, bites.SetsLocation())
+		})
 	})
 	if r := srv.Do(bitetest.Request{Method: "POST", Target: "/a"}); r.Status != 201 || r.Get("location") != "/a/1" {
 		t.Fatalf("%d %v", r.Status, r.Header)
 	}
 	if r := srv.Do(bitetest.Request{Method: "POST", Target: "/a?empty=true"}); r.Status != 500 {
-		t.Fatalf("an empty Location on a route that said it sets one is %d, not 500", r.Status)
+		t.Fatalf("an empty Location is %d, not 500", r.Status)
 	}
-	if !strings.Contains(logs.String(), "a Created has an empty Location, but its route is registered with SetsLocation") {
+	if !strings.Contains(logs.String(), "POST /a: a Created has an empty Location: a 201 names what it made, so build the answer with bites.CreatedAt(route, body, fill)") {
 		t.Fatalf("the 500 is logged with its cause: %s", logs.String())
 	}
 }
 
-func TestACreatedOnARouteWithoutSetsLocationSendsItsLocationAndMayLeaveItEmpty(t *testing.T) {
+func TestCreatedAtWritesTheLocationFromTheTypedRoute(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Post("/a", func(context.Context, Empty) (bites.Created[User], error) {
-			return bites.Created[User]{Location: "/a/1"}, nil
+		show := app.Get("/things/{id}", func(context.Context, createdShow) (User, error) { return User{}, nil })
+		app.Post("/things", func(context.Context, Empty) (bites.Created[User], error) {
+			return bites.CreatedAt(show, User{Name: "ada"}, func(in *createdShow) { in.Path.ID = 42 }), nil
 		})
-		app.Post("/b", func(context.Context, Empty) (bites.Created[User], error) { return bites.Created[User]{}, nil })
 	})
-	if r := srv.Do(bitetest.Request{Method: "POST", Target: "/a"}); r.Status != 201 || r.Get("location") != "/a/1" {
+	r := srv.Do(bitetest.Request{Method: "POST", Target: "/things"})
+	if r.Status != 201 || r.Get("location") != "/things/42" || !strings.Contains(r.Text(), "ada") {
+		t.Fatalf("%d %v %s", r.Status, r.Header, r.Text())
+	}
+}
+
+func TestCreatedAtWhoseURLCannotBeBuiltIsALogged500CarryingTheLinkError(t *testing.T) {
+	srv, logs := startLogged(t, func(app *bites.App) {
+		show := app.Get("/things/{id}", func(context.Context, createdShow) (User, error) { return User{}, nil })
+		app.Post("/things", func(context.Context, Empty) (bites.Created[User], error) {
+			return bites.CreatedAt(show, User{}, nil), nil
+		})
+		app.Post("/zero", func(context.Context, Empty) (bites.Created[User], error) {
+			return bites.CreatedAt(bites.Route[createdShow]{}, User{}, func(in *createdShow) { in.Path.ID = 1 }), nil
+		})
+	})
+	for _, p := range []string{"/things", "/zero"} {
+		if r := srv.Do(bitetest.Request{Method: "POST", Target: p}); r.Status != 500 {
+			t.Fatalf("%s: %d", p, r.Status)
+		}
+	}
+	for _, want := range []string{"POST /things: CreatedAt could not build the Location: bites: URL of GET /things/{id}: fill is nil", "POST /zero: CreatedAt could not build the Location: bites: URL: the Route is the zero value"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("log lacks %q: %s", want, logs.String())
+		}
+	}
+}
+
+func TestAnAcceptedSendsItsLocationWhenGivenAndNoneWhenEmpty(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		app.Post("/a", func(context.Context, Empty) (bites.Accepted[User], error) {
+			return bites.Accepted[User]{Location: "/jobs/7"}, nil
+		})
+		app.Post("/b", func(context.Context, Empty) (bites.Accepted[User], error) { return bites.Accepted[User]{}, nil })
+	})
+	if r := srv.Do(bitetest.Request{Method: "POST", Target: "/a"}); r.Status != 202 || r.Get("location") != "/jobs/7" {
 		t.Fatalf("%d %v", r.Status, r.Header)
 	}
-	if r := srv.Do(bitetest.Request{Method: "POST", Target: "/b"}); r.Status != 201 || r.Get("location") != "" {
+	if r := srv.Do(bitetest.Request{Method: "POST", Target: "/b"}); r.Status != 202 || r.Get("location") != "" {
+		t.Fatalf("%d %v", r.Status, r.Header)
+	}
+}
+
+func TestTheZeroHeaderOfAWrapperTakesSetAndAddWithoutPanicking(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		app.Get("/h", func(context.Context, Empty) (bites.OK[User], error) {
+			out := bites.OK[User]{Body: User{Name: "ada"}}
+			out.Header.Set("Cache-Control", "no-store")
+			out.Header.Add("X-Tag", "a")
+			out.Header.Add("X-Tag", "b")
+			return out, nil
+		})
+	})
+	r := srv.Do(bitetest.Request{Method: "GET", Target: "/h"})
+	if r.Status != 200 || r.Get("cache-control") != "no-store" || strings.Join(r.Header["x-tag"], ",") != "a,b" {
 		t.Fatalf("%d %v", r.Status, r.Header)
 	}
 }

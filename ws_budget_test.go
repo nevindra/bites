@@ -17,6 +17,7 @@ import (
 	"github.com/nevindra/bites/internal/clock"
 	"github.com/nevindra/bites/internal/memconn"
 	"github.com/nevindra/bites/internal/ws"
+	"github.com/nevindra/bites/realtime"
 )
 
 // The allocation rows of a WebSocket (ADR 0003, ADR 0047): a message read costs the one buffer it
@@ -46,12 +47,12 @@ func budgetWS(t *testing.T, rig func(*testing.T, func(*bites.App)) net.Conn) *bu
 	r := &budgetWSRig{closeCh: make(chan bites.CloseInfo, 1)}
 	ready := make(chan struct{})
 	c := rig(t, func(a *bites.App) {
-		a.WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[budgetWSOut]) (bites.Inbox[budgetWSMsg], error) {
+		a.WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[budgetWSOut]) (bites.Inbox[budgetWSOut, budgetWSMsg], error) {
 			r.sock = s
 			close(ready)
-			return bites.Inbox[budgetWSMsg]{
-				OnMessage: func(context.Context, budgetWSMsg) error { r.got.Add(1); return nil },
-				OnClose:   func(info bites.CloseInfo) { r.closeCh <- info },
+			return bites.Inbox[budgetWSOut, budgetWSMsg]{
+				OnMessage: func(context.Context, *bites.Socket[budgetWSOut], budgetWSMsg) error { r.got.Add(1); return nil },
+				OnClose:   func(_ *bites.Socket[budgetWSOut], info bites.CloseInfo) { r.closeCh <- info },
 			}, nil
 		})
 	})
@@ -158,22 +159,22 @@ func TestAPublishToManySubscribersBuildsTheFrameOnceAndCostsTheSameForOneAsForAH
 		t.Skip("the constant fan-out cost is the inline write's, which is Linux's (ws_linux.go)")
 	}
 	measure := func(n int) float64 {
-		topic := &bites.Topic[budgetWSOut]{}
+		topic := realtime.NewTopics[budgetWSOut]("t.", realtime.NewLocalBroker(), realtime.TopicsOptions[budgetWSOut]{})
 		rigs := make([]*budgetWSRig, n)
 		for i := range rigs {
 			rigs[i] = budgetWS(t, wsTCP)
 			rigs[i].drain()
-			topic.Subscribe(rigs[i].sock)
+			topic.Subscribe("1", rigs[i].sock)
 		}
 		v := budgetWSOut{Text: "hello"}
 		for range 20 {
-			topic.Publish(v)
+			topic.Publish("1", v)
 		}
 		// Every socket is idle past the engine's 100 ms and has parked (ADR 0005), with each test
 		// server's poller made, before the count: a Publish reaches idle subscribers, and what
 		// parking costs once per connection is not a Publish's.
 		time.Sleep(300 * time.Millisecond)
-		return testing.AllocsPerRun(500, func() { topic.Publish(v) })
+		return testing.AllocsPerRun(500, func() { topic.Publish("1", v) })
 	}
 	one, ten, many, more := measure(1), measure(10), measure(100), measure(300)
 	t.Logf("allocations per Publish over TCP: 1 subscriber %v, 10 %v, 100 %v, 300 %v", one, ten, many, more)
@@ -221,8 +222,8 @@ func wsTCP(t *testing.T, register func(*bites.App)) net.Conn {
 	return c
 }
 
-// ADR 0081: a Topic with a Broker pays for the broker's encoding on top of the frame, and a Topic
-// without one pays nothing more than before (the test above holds it at exactly 1).
+// ADR 0081: a Topics with a Broker pays for the broker's encoding on top of the frame, and one on
+// a LocalBroker pays nothing more than the frame (the test above holds it at exactly 1).
 func TestABrokeredPublishCostsTheEncodingTheDeliveryAndTheFrameAndNothingPerSubscriber(t *testing.T) {
 	if bites.RaceEnabled {
 		t.Skip("the race detector changes allocation counts")
@@ -231,18 +232,18 @@ func TestABrokeredPublishCostsTheEncodingTheDeliveryAndTheFrameAndNothingPerSubs
 		t.Skip("the constant fan-out cost is the inline write's, which is Linux's (ws_linux.go)")
 	}
 	measure := func(n int) float64 {
-		topic := bites.NewTopic[budgetWSOut]("room.1", bitetest.NewBroker(), bites.TopicOptions{})
+		topic := realtime.NewTopics[budgetWSOut]("room.", bitetest.NewBroker(), realtime.TopicsOptions[budgetWSOut]{})
 		for range n {
 			r := budgetWS(t, wsTCP)
 			r.drain()
-			topic.Subscribe(r.sock)
+			topic.Subscribe("1", r.sock)
 		}
 		v := budgetWSOut{Text: "hello"}
 		for range 20 {
-			topic.Publish(v)
+			topic.Publish("1", v)
 		}
 		time.Sleep(300 * time.Millisecond)
-		return testing.AllocsPerRun(500, func() { topic.Publish(v) })
+		return testing.AllocsPerRun(500, func() { topic.Publish("1", v) })
 	}
 	one, ten := measure(1), measure(10)
 	t.Logf("allocations per brokered Publish over TCP: 1 subscriber %v, 10 %v", one, ten)

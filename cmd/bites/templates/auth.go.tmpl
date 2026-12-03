@@ -197,7 +197,7 @@ func (a *Auth) SignUp(ctx context.Context, in SignUp) (bites.Created[User], erro
 	if err != nil {
 		return bites.Created[User]{}, err
 	}
-	return bites.Created[User]{Body: acct.User(), Location: "/auth/me", Cookies: []bites.Cookie{cookie}}, nil
+	return bites.Created[User]{Body: acct.User(), Location: "/auth/me", Cookies: []bites.SetCookie{cookie}}, nil
 }
 
 type SignIn struct {
@@ -209,23 +209,19 @@ type SignIn struct {
 // does not tell which.
 var errSignIn = bites.Unauthorized("the email or the password is wrong")
 
-// SignIn checks the password and starts a new session. An email with no account takes as long as a
-// wrong password (CheckNone) and gets the same 401; each account has 5 tries a minute.
+// SignIn checks the password and starts a new session. An email with no account is checked against
+// an empty hash: Check takes as long as for a wrong password and is never OK, so it gets the same
+// 401; each account has 5 tries a minute.
 func (a *Auth) SignIn(ctx context.Context, in SignIn) (bites.OK[User], error) {
 	email := in.Body.Email.normal()
 	if err := a.perAccount.Allow(ctx, "sign-in:"+email); err != nil {
 		return bites.OK[User]{}, err
 	}
 	acct, err := accountByEmail.One(ctx, a.db, email)
-	if errors.Is(err, pg.ErrNotFound) {
-		if _, err := a.passwords.CheckNone(ctx, string(in.Body.Password)); err != nil {
-			return bites.OK[User]{}, err
-		}
-		return bites.OK[User]{}, errSignIn
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, pg.ErrNotFound) {
 		return bites.OK[User]{}, err
 	}
+	// With no account acct.PasswordHash is "".
 	res, err := a.passwords.Check(ctx, string(in.Body.Password), acct.PasswordHash)
 	if err != nil {
 		return bites.OK[User]{}, err // the stored hash is damaged: a 500, logged
@@ -233,14 +229,10 @@ func (a *Auth) SignIn(ctx context.Context, in SignIn) (bites.OK[User], error) {
 	if !res.OK {
 		return bites.OK[User]{}, errSignIn
 	}
-	if res.Rehash {
-		// The hash was made with weaker parameters than this release's: store a new one. A failure
+	if res.NewHash != "" {
+		// The hash was made with weaker parameters than this release's: store the new one. A failure
 		// is logged and the sign-in goes on, since the password was right.
-		hash, err := a.passwords.Hash(ctx, string(in.Body.Password))
-		if err == nil {
-			_, err = setPassword.Exec(ctx, a.db, acct.ID, hash)
-		}
-		if err != nil {
+		if _, err := setPassword.Exec(ctx, a.db, acct.ID, res.NewHash); err != nil {
 			a.log.WarnContext(ctx, "the password hash was not upgraded", "user", acct.ID, "error", err)
 		}
 	}
@@ -250,7 +242,7 @@ func (a *Auth) SignIn(ctx context.Context, in SignIn) (bites.OK[User], error) {
 	if err != nil {
 		return bites.OK[User]{}, err
 	}
-	return bites.OK[User]{Body: acct.User(), Cookies: []bites.Cookie{cookie}}, nil
+	return bites.OK[User]{Body: acct.User(), Cookies: []bites.SetCookie{cookie}}, nil
 }
 
 // Me answers the signed-in user.
@@ -268,7 +260,7 @@ func (a *Auth) SignOut(ctx context.Context, in SignOut) (bites.NoContent, error)
 	if err != nil {
 		return bites.NoContent{}, err
 	}
-	return bites.NoContent{Cookies: []bites.Cookie{cookie}}, nil
+	return bites.NoContent{Cookies: []bites.SetCookie{cookie}}, nil
 }
 
 type SignOutEverywhere struct {
@@ -291,7 +283,7 @@ func (a *Auth) SignOutEverywhere(ctx context.Context, in SignOutEverywhere) (bit
 	if err != nil {
 		return bites.OK[SignedOut]{}, err
 	}
-	return bites.OK[SignedOut]{Body: SignedOut{Sessions: n}, Cookies: []bites.Cookie{cookie}}, nil
+	return bites.OK[SignedOut]{Body: SignedOut{Sessions: n}, Cookies: []bites.SetCookie{cookie}}, nil
 }
 
 type RequestReset struct {

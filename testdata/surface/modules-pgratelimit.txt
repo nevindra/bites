@@ -1,6 +1,3 @@
-const DefaultSweepEvery
-const DefaultTable
-const SweepGrace
 field Options.DB DB
 field Options.Log *slog.Logger
 field Options.SweepEvery time.Duration

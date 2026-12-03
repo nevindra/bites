@@ -16,7 +16,7 @@ type formFields struct {
 	Age  bites.PositiveInt
 }
 
-type formIn struct{ Body bites.Form[formFields] }
+type formIn struct{ Form formFields }
 
 type formOut struct {
 	Name string   `json:"name"`
@@ -27,8 +27,8 @@ type formOut struct {
 }
 
 func formHandler(_ context.Context, in formIn) (formOut, error) {
-	p, set := in.Body.Value.Page.Get()
-	return formOut{string(in.Body.Value.Name), in.Body.Value.Tags.Or(nil), p, set, int(in.Body.Value.Age)}, nil
+	p, set := in.Form.Page.Get()
+	return formOut{string(in.Form.Name), in.Form.Tags.Or(nil), p, set, int(in.Form.Age)}, nil
 }
 
 func formReq(body string) bitetest.Request {
@@ -84,10 +84,10 @@ func TestAnEmptyFormBodyIsAFormWithNoFieldsSoRequiredFieldsAreMissing(t *testing
 
 func TestAFormListElementThatIsWrongNamesItsIndex(t *testing.T) {
 	type in struct {
-		Body bites.Form[struct{ N []int }]
+		Form struct{ N []int }
 	}
 	srv := start(t, func(app *bites.App) {
-		app.Post("/f", func(_ context.Context, in in) (int, error) { return len(in.Body.Value.N), nil })
+		app.Post("/f", func(_ context.Context, in in) (int, error) { return len(in.Form.N), nil })
 	})
 	r := srv.Do(formReq("n=1&n=x&n=3"))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"body.n[1]","message":"expected an integer","rule":"type"}]}`)
@@ -111,7 +111,7 @@ func TestAFormRouteGivenAnythingButAFormIsA415AndAJSONRouteGivenAFormIsA415(t *t
 		app.Post("/j", func(_ context.Context, in struct{ Body struct{ A string } }) (string, error) { return in.Body.A, nil })
 	})
 	const want = `{"title":"Unsupported Media Type","status":415,"detail":"the body must be sent as application/x-www-form-urlencoded"}`
-	for _, ct := range []string{"application/json", "multipart/form-data; boundary=x", "text/plain", ""} {
+	for _, ct := range []string{"application/json", "text/plain", ""} {
 		q := formReq("name=a&age=1")
 		delete(q.Header, "Content-Type")
 		if ct != "" {
@@ -119,7 +119,11 @@ func TestAFormRouteGivenAnythingButAFormIsA415AndAJSONRouteGivenAFormIsA415(t *t
 		}
 		wantProblem(t, srv.Do(q), 415, want)
 	}
-	q := formReq("a=b")
+	// A form with no file field is read as urlencoded only, and its 415 says why multipart is not.
+	q := formReq("name=a&age=1")
+	q.Header["Content-Type"] = []string{"multipart/form-data; boundary=x"}
+	wantProblem(t, srv.Do(q), 415, `{"title":"Unsupported Media Type","status":415,"detail":"the body must be sent as application/x-www-form-urlencoded: this form has no file field, so it is not read as multipart/form-data"}`)
+	q = formReq("a=b")
 	q.Target = "/j"
 	r := srv.Do(q)
 	if r.Status != 415 || r.Get("content-type") != "application/problem+json" {
@@ -166,11 +170,11 @@ func TestAFormBodyOverMaxBodyIsA413(t *testing.T) {
 
 func TestAFormFieldUsesTheNamingPolicyAndWireNames(t *testing.T) {
 	type in struct {
-		Body bites.Form[formNamed]
+		Form formNamed
 	}
 	srv := start(t, func(app *bites.App) {
 		app.Post("/f", func(_ context.Context, in in) (string, error) {
-			return in.Body.Value.PageSize + "/" + in.Body.Value.Odd, nil
+			return in.Form.PageSize + "/" + in.Form.Odd, nil
 		})
 	})
 	r := srv.Do(formReq("page_size=10&x-odd=7"))
@@ -190,7 +194,7 @@ func TestAStringFromAFormBodyOutlivesItsRequest(t *testing.T) {
 	var kept []string
 	srv := start(t, func(app *bites.App) {
 		app.Post("/f", func(_ context.Context, in formIn) (struct{}, error) {
-			kept = append(kept, string(in.Body.Value.Name), in.Body.Value.Tags.Or(nil)[0])
+			kept = append(kept, string(in.Form.Name), in.Form.Tags.Or(nil)[0])
 			return struct{}{}, nil
 		})
 	})

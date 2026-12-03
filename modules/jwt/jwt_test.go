@@ -100,7 +100,7 @@ func TestTheRFC7515HS256ExampleVerifiesAndItsClaimsDecode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v := jwt.New[claims](jwt.Config{Keys: jwt.Keys(jwt.HS256("", k)), Issuer: "joe", Clock: clockAt(time.Unix(1300819000, 0))})
+	v := jwt.New[claims](jwt.Config{Keys: jwt.Keys(jwt.HS256("", k)), Issuers: []string{"joe"}, Clock: clockAt(time.Unix(1300819000, 0))})
 	c, err := v.Verify(context.Background(), tok)
 	if err != nil {
 		t.Fatal(err)
@@ -295,14 +295,14 @@ func TestATokenFailsOnItsClaims(t *testing.T) {
 		{"no exp", jwt.Config{}, map[string]any{"sub": "ann"}, jwt.ErrNoExpiry},
 		{"exp a string", jwt.Config{}, good(map[string]any{"exp": "soon"}), jwt.ErrMalformed},
 		{"exp fractional", jwt.Config{}, good(map[string]any{"exp": float64(exp) + 0.5}), nil},
-		{"wrong issuer", jwt.Config{Issuer: "https://id"}, good(map[string]any{"iss": "https://evil"}), jwt.ErrIssuer},
-		{"no issuer", jwt.Config{Issuer: "https://id"}, good(nil), jwt.ErrIssuer},
-		{"right issuer", jwt.Config{Issuer: "https://id"}, good(map[string]any{"iss": "https://id"}), nil},
-		{"audience a string", jwt.Config{Audience: "api"}, good(map[string]any{"aud": "api"}), nil},
-		{"audience in an array", jwt.Config{Audience: "api"}, good(map[string]any{"aud": []string{"web", "api"}}), nil},
-		{"audience missing", jwt.Config{Audience: "api"}, good(nil), jwt.ErrAudience},
-		{"audience other", jwt.Config{Audience: "api"}, good(map[string]any{"aud": "web"}), jwt.ErrAudience},
-		{"audience a number", jwt.Config{Audience: "api"}, good(map[string]any{"aud": 3}), jwt.ErrMalformed},
+		{"wrong issuer", jwt.Config{Issuers: []string{"https://id"}}, good(map[string]any{"iss": "https://evil"}), jwt.ErrIssuer},
+		{"no issuer", jwt.Config{Issuers: []string{"https://id"}}, good(nil), jwt.ErrIssuer},
+		{"right issuer", jwt.Config{Issuers: []string{"https://id"}}, good(map[string]any{"iss": "https://id"}), nil},
+		{"audience a string", jwt.Config{Audiences: []string{"api"}}, good(map[string]any{"aud": "api"}), nil},
+		{"audience in an array", jwt.Config{Audiences: []string{"api"}}, good(map[string]any{"aud": []string{"web", "api"}}), nil},
+		{"audience missing", jwt.Config{Audiences: []string{"api"}}, good(nil), jwt.ErrAudience},
+		{"audience other", jwt.Config{Audiences: []string{"api"}}, good(map[string]any{"aud": "web"}), jwt.ErrAudience},
+		{"audience a number", jwt.Config{Audiences: []string{"api"}}, good(map[string]any{"aud": 3}), jwt.ErrMalformed},
 		{"audience not checked when unset", jwt.Config{}, good(map[string]any{"aud": "web"}), nil},
 	}
 	for _, tc := range tests {
@@ -555,6 +555,84 @@ func TestTheModuleImportsOnlyTheCoresExportedAPI(t *testing.T) {
 	for _, p := range strings.Fields(string(out)) {
 		if strings.Contains(p, "bites/internal") {
 			t.Errorf("the module imports %s", p)
+		}
+	}
+}
+
+func TestScopesReadsASpaceSeparatedStringAnArrayAndAnAbsentClaim(t *testing.T) {
+	t.Parallel()
+	type c struct {
+		Scope jwt.Scopes `json:"scope"`
+	}
+	for name, tc := range map[string]struct {
+		in   string
+		want []string
+	}{
+		"a string":       {`{"scope":"orders:read  orders:write"}`, []string{"orders:read", "orders:write"}},
+		"an array":       {`{"scope":["a","b"]}`, []string{"a", "b"}},
+		"an empty array": {`{"scope":[]}`, []string{}},
+		"null":           {`{"scope":null}`, nil},
+		"absent":         {`{}`, nil},
+	} {
+		var got c
+		if err := json.Unmarshal([]byte(tc.in), &got); err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if len(got.Scope) != len(tc.want) {
+			t.Errorf("%s: %v, want %v", name, got.Scope, tc.want)
+		}
+		for i := range tc.want {
+			if got.Scope[i] != tc.want[i] {
+				t.Errorf("%s: %v, want %v", name, got.Scope, tc.want)
+			}
+		}
+	}
+	for name, in := range map[string]string{"a number": `{"scope":3}`, "an object": `{"scope":{"a":1}}`, "a mixed array": `{"scope":["a",1]}`} {
+		var got c
+		if err := json.Unmarshal([]byte(in), &got); err == nil || !strings.Contains(err.Error(), "space-separated string or an array") {
+			t.Errorf("%s: error %v, want the advice", name, err)
+		}
+	}
+	s := jwt.Scopes{"a", "b"}
+	if !s.Has("a") || s.Has("A") || !s.HasAll("a", "b") || s.HasAll("a", "c") || !s.HasAll() {
+		t.Error("Has or HasAll answered wrong")
+	}
+}
+
+func TestAClaimsTypeWithScopesFailsVerifyAsMalformedWhenTheClaimIsANumber(t *testing.T) {
+	t.Parallel()
+	type sc struct {
+		Scope jwt.Scopes `json:"scope"`
+	}
+	v := jwt.New[sc](jwt.Config{Keys: jwt.Keys(jwt.HS256("", secret)), Clock: clockAt(base)})
+	if _, err := v.Verify(context.Background(), hsToken(secret, hs(""), good(map[string]any{"scope": 3}))); !errors.Is(err, jwt.ErrMalformed) {
+		t.Fatalf("Verify = %v, want ErrMalformed", err)
+	}
+	got, err := v.Verify(context.Background(), hsToken(secret, hs(""), good(map[string]any{"scope": "a b"})))
+	if err != nil || !got.Scope.HasAll("a", "b") {
+		t.Fatalf("Verify = %v, %v", got, err)
+	}
+}
+
+func TestSeveralIssuersAndAudiencesAreEachAcceptedAndAnyOtherIsRefused(t *testing.T) {
+	t.Parallel()
+	iss := []string{"https://a", "https://b"}
+	aud := []string{"api", "admin"}
+	for _, tc := range []struct {
+		name string
+		cfg  jwt.Config
+		pl   map[string]any
+		want error
+	}{
+		{"second issuer", jwt.Config{Issuers: iss}, good(map[string]any{"iss": "https://b"}), nil},
+		{"unlisted issuer", jwt.Config{Issuers: iss}, good(map[string]any{"iss": "https://c"}), jwt.ErrIssuer},
+		{"audience overlap", jwt.Config{Audiences: aud}, good(map[string]any{"aud": []string{"web", "admin"}}), nil},
+		{"audience no overlap", jwt.Config{Audiences: aud}, good(map[string]any{"aud": []string{"web"}}), jwt.ErrAudience},
+	} {
+		_, err := newHS(tc.cfg).Verify(context.Background(), hsToken(secret, hs(""), tc.pl))
+		if tc.want == nil && err != nil || tc.want != nil && !errors.Is(err, tc.want) {
+			t.Errorf("%s: %v, want %v", tc.name, err, tc.want)
 		}
 	}
 }

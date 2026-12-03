@@ -13,12 +13,12 @@ The one struct a typed handler takes, made of Sections.
 _Avoid_: request struct, params, DTO
 
 **Section**:
-A field of an Input named `Path`, `Query`, `Header`, `Cookie` or `Body`, whose name says which part of the request fills it.
+A field of an Input named `Path`, `Query`, `Header`, `Cookie`, `Form` or `Body`, whose name says which part of the request fills it.
 _Avoid_: binding, source, tag
 
-**CSV**:
-`CSV[T]`, a list a client sends as one comma-separated value (`?stage=won,lost`), read in a Query or a Header; a plain slice is filled from repeated keys, and an element of a CSV cannot contain a comma.
-_Avoid_: delimited list, split list
+**Comma-separated list**:
+A named slice type whose `CommaSeparated() bool` rule method returns true, which a client sends as one value (`?stage=won,lost`), read in a Query or a Header; a slice type without it is filled from repeated keys, and an element cannot contain a comma.
+_Avoid_: CSV (the type of that name is gone; the rule is a method), delimited list, split list
 
 **Query map**:
 A `map[K]V` field of a Query, read as `?filter[name]=x&filter[age]=3` (the OpenAPI `deepObject` style); a key type with `Values` lists the keys allowed, a member sent twice is a 400, and the number of members is bounded by `Members` or `MaxFields`.
@@ -49,7 +49,8 @@ A type that writes or reads its own JSON, such as a database timestamp, whose sh
 _Avoid_: custom JSON scalar, schema override
 
 **Form**:
-A Body type, `Form[T]`, read as `application/x-www-form-urlencoded` with the text decoding of the Query section: its fields are the form's fields, a list is a repeated key, and a mistake is located as `body.name`.
+The Input section named `Form`, beside Path, Query, Header, Cookie and Body: a struct whose fields are the form's fields, read as `application/x-www-form-urlencoded` with the text decoding of the Query section when it has no file field (a list is a repeated key, a mistake is located as `body.name`), and as a multipart Form when it holds a file field. A Form and a Body in one Input are refused.
+_Avoid_: `Form[T]`, `Multipart[T]`, `.Value` (they were removed)
 _Avoid_: form binding, form params
 
 **Provider**:
@@ -101,12 +102,12 @@ A generic output type such as `Created[T]` that gives a success response a statu
 _Avoid_: response object, result type
 
 **Validator**:
-The version of what an answer holds, sent as an `ETag` so a client can ask whether it changed: an `ETag{Version}` carried by a `Tagged[T]` answer, answered with a 304 when a GET already has it, and sent back by a write in `If-Match`. A version of a record the application owns, or `ETagOfBody()` when it has none.
+The version of what an answer holds, sent as an `ETag` so a client can ask whether it changed: an `ETag` made by `ETagOf(version)` and carried in the `ETag` field of an `OK[T]`, a `Created[T]` or an `Accepted[T]`, answered with a 304 when a GET of an `OK` already has it, and sent back by a write in `If-Match`. A version of a record the application owns, or `ETagOfBody()` when it has none.
 _Avoid_: etag middleware, cache key, checksum
 
-**Tagged**:
-An answer type, `Tagged[T]`, a 200 with a JSON body and the `ETag` of that body, which is required; on a GET or HEAD whose `If-None-Match` names it, the answer is a 304 with no body.
-_Avoid_: versioned response, ETagged, cached response
+**SetCookie**:
+The output type of one cookie an answer sets, a `Set-Cookie` header with safe defaults, in the `Cookies` field of a wrapper. Named for the header it becomes, so it is not taken for the Cookie Section, which reads what a request sends back.
+_Avoid_: Cookie (the Section), response cookie
 
 **IfMatch**:
 An Input field, `IfMatch`, in a write's Header section that carries the version the client read; the handler checks it against the current version with `Check`, a 412 when it is stale and a 428 when the request sent none.
@@ -120,20 +121,20 @@ _Avoid_: chunked response, writer
 The writer a Stream's function receives. It buffers up to 64 KiB, sends a chunk on `Flush`, when full and when the function returns, and fails every write after the function has returned.
 _Avoid_: response writer, ResponseWriter
 
-**SSE**:
-A Stream that is live by construction, whose function writes Events (`EventWriter.Send`, `Comment`) and not bytes.
-_Avoid_: event stream handler
-
 **Events**:
-An SSE whose events carry a value of one type `T`, written as JSON by an encoder compiled at Registration; its function sends values through an EventSender (`Send`, `SendEvent`, `Comment`), and the API document states `T` as the data of each event.
-_Avoid_: typed SSE, JSON stream
+The one Server-Sent Events response, `Events[T]`: a Stream that is live by construction, whose events carry a value of one type `T`, written as JSON by an encoder compiled at Registration. Its function `Send` sends values through an EventSender (`Send(v)`, `SendEvent(Event{ID, Name, Retry}, v)`, `Comment`), a stream of text is an `Events[string]`, and the API document states `T` as the data of each event ([ADR 0030](docs/adr/0030-streaming-is-a-return-type.md)).
+_Avoid_: SSE as the name of a type (the protocol is Server-Sent Events, the type is Events; the `SSE` type and its `EventWriter` were removed), typed SSE, JSON stream, event stream handler
+
+**Event reader**:
+One Server-Sent Events stream of a key of a Topics, the answer `Topics.Events(key)` returns: it opens with a comment, gets each message of the key encoded once for every reader, holds a queue bounded in bytes by `Limits.SendQueue`, is sent the GapNotice and ended when it falls behind, and gets a keep-alive comment every `Limits.HeartbeatInterval` ([ADR 0030](docs/adr/0030-streaming-is-a-return-type.md)).
+_Avoid_: SSE subscriber, SSE client, listener (a function that hears a key is `Listen`'s)
 
 **Going away**:
 The Close 1001 that Shutdown sends every WebSocket, each after its own random share of a window (1 ms a socket, at most 3 s, at most half of Shutdown's context), so that the clients do not reconnect together; `OnClose` sees status 1001 with `Remote` false.
 _Avoid_: shutdown close, kick
 
 **Live stream**:
-A Stream with no end of its own (every SSE and Events stream, and a Stream declared `Live`), whose context is cancelled with `ErrServerClosed` when Shutdown starts; a plain Stream is drained instead.
+A Stream with no end of its own (every Events stream, and a Stream declared `Live`), whose context is cancelled with `ErrServerClosed` when Shutdown starts; a plain Stream is drained instead.
 _Avoid_: infinite stream, long-poll
 
 **Upload**:
@@ -148,12 +149,12 @@ _Avoid_: body stream, streaming body
 One part of an Upload: a name, a file name and a content type, all data the client sent and never paths, and a body read with `Read`. It stops working when the Upload moves to the next part.
 _Avoid_: file header
 
-**Multipart**:
-A Body type read as multipart/form-data and decoded into a struct before the handler runs: text fields as a Form decodes them, and file fields as FormFiles. The route must state MaxBody. Choose it when the handler wants the fields and files together as values, and an Upload when it needs the bytes while they arrive.
-_Avoid_: multipart form, form upload, MultipartFormFiles
+**Multipart Form**:
+A Form section that holds a file field, read as multipart/form-data and decoded into its struct before the handler runs: text fields as a urlencoded Form decodes them, and file fields as FormFiles. The route's MaxBody is derived at Registration when none is given: the MaxSize of every file field (times the Items maximum for a list), plus MaxFormBytes for the text, plus 1 KiB of framing for each of MaxParts parts; a given MaxBody smaller than that is refused, and a file type with no MaxSize cannot be derived from. Choose it when the handler wants the fields and files together as values, and an Upload when it needs the bytes while they arrive.
+_Avoid_: form upload, MultipartFormFiles, Multipart
 
 **FormFile**:
-One file received by a Multipart body: its field name, the file name and content type the client sent (data, never a path, never checked), the media type of its first bytes (Sniffed), the bytes actually received, and an `Open` that returns a reader over this request's copy, in memory or in an unlinked temporary file. A FormFile works only while the handler runs; afterwards `Open` returns `ErrUploadClosed`.
+One file received by a multipart Form: its field name, the file name and content type the client sent (data, never a path, never checked), the media type of its first bytes (Sniffed), the bytes actually received, and an `Open` that returns a reader over this request's copy, in memory or in an unlinked temporary file. A FormFile works only while the handler runs; afterwards `Open` returns `ErrUploadClosed`.
 _Avoid_: file header, multipart.FileHeader, upload file
 
 **Sniffed type**:
@@ -191,6 +192,10 @@ _Avoid_: validation error (that is a client's 400), startup check
 **Problem+json**:
 The shape of every error answer, `application/problem+json` with `title`, `status`, an optional `detail`, the request ID, for a 400 `errors`, and for an error that carries data the fields of a struct given with `WithMembers` ([ADR 0012](docs/adr/0012-client-errors-are-400-problem-json.md), [ADR 0088](docs/adr/0088-an-error-that-carries-data-states-its-type-with-error-status-and-sends-it-with-members.md)).
 _Avoid_: error envelope, error JSON
+
+**Rule method**:
+A method of a fixed name and shape that Registration reads once, on a zero value, on a type an Input reaches: `Length`, `Range`, `Items`, `Unique`, `CommaSeparated`, `Values`, `Pattern`, `Format`, `Check` on a field's type, `WireNames`, `Defaults`, `Descriptions` on a section's type, `Validate` on the Input. A method one edit from a rule's name with the rule's shape is refused as a misspelling ([ADR 0021](docs/adr/0021-validation-is-a-method-and-a-few-constraint-types.md)).
+_Avoid_: marker, marker type, validation tag
 
 **Rule code**:
 The optional `rule` member of an entry in a 400's `errors` (`type`, `required`, `length`, `range`, `items`, `members`, `unique`, `multiple`, `pattern`, `nonempty`, `positive`, `values`, `check`), with `min` and `max` for `length`, `range`, `items` and `members`: a short code a client translates instead of parsing the English `message` ([ADR 0012](docs/adr/0012-client-errors-are-400-problem-json.md)).
@@ -361,7 +366,7 @@ The exported names of a package, with the methods and fields of its exported typ
 _Avoid_: API snapshot, public API list
 
 **Inbox**:
-The value a WebSocket route returns on upgrade, holding that socket's state and the functions called with its messages and its close.
+The value a WebSocket route returns on upgrade, `Inbox[Out, Msg]`: the functions the engine calls with the socket's messages (`OnMessage`, `OnMalformed`) and its close (`OnClose`), each given the socket, so they may be methods of the application's type declared once for every socket of the route.
 _Avoid_: session (Session means a cookie session, from milestone 3), handlers, connection, client
 
 **Reassembly budget**:
@@ -377,15 +382,19 @@ The app-wide cap on the bytes queued to be sent on all WebSockets together; a so
 _Avoid_: output buffer, outbound limit
 
 **Close error**:
-A `*CloseError{Status, Reason}` returned from `OnMessage` or `OnMalformed`, wrapped or not, which closes the socket with that status instead of 1011 ([ADR 0047](docs/adr/0047-a-socket-is-a-handle-and-a-topic-is-a-broadcast.md)).
+A `*CloseError{Status, Reason}` returned from `OnMessage` or `OnMalformed`, wrapped or not, which closes the socket with that status instead of `CloseInternalError` (1011) ([ADR 0047](docs/adr/0047-a-socket-is-a-handle-and-a-topic-is-a-broadcast.md)).
 _Avoid_: WSError, close code error
+
+**Close status**:
+The number of RFC 6455 a WebSocket's Close frame carries, a `uint16`. Those the framework itself sends are named constants: `CloseNormal` (1000), `CloseGoingAway` (1001), `CloseUnsupportedData` (1003), `CloseInvalidData` (1007), `ClosePolicyViolation` (1008), `CloseMessageTooBig` (1009), `CloseInternalError` (1011), `CloseServiceRestart` (1012) and `CloseTryAgainLater` (1013); any other is written as its number ([ADR 0046](docs/adr/0046-websocket-origins-and-inbound-limits.md)).
+_Avoid_: close code, magic number
 
 **Socket**:
 The typed handle a WebSocket route is given for sending to one client; it is never reused for another connection.
 _Avoid_: conn, peer, client
 
 **Owner**:
-The string that names whose a Session or a Socket is, usually the User's id: a session type states it with a `SessionOwner` method and a store that implements `OwnerSessionStore` finds every session of one, and a `SocketOwners` closes every Socket of one, on every instance when it is made with `NewSocketOwners` ([ADR 0056](docs/adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md), [ADR 0047](docs/adr/0047-a-socket-is-a-handle-and-a-topic-is-a-broadcast.md)).
+The string that names whose a Session or a Socket is, usually the User's id: a session type states it with a `SessionOwner` method and a store that implements `OwnerSessionStore` finds every session of one, and a `realtime.SocketOwners` closes every Socket of one, on every instance its Broker reaches ([ADR 0056](docs/adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md), [ADR 0047](docs/adr/0047-a-socket-is-a-handle-and-a-topic-is-a-broadcast.md)).
 _Avoid_: principal, subject, user key
 
 **Service**:
@@ -397,7 +406,7 @@ A Service that runs one function on its own goroutine for the life of the app, m
 _Avoid_: daemon, background job
 
 **Cron job**:
-A Service made with `bites.Cron` that calls a function at the times of a cron spec read in a time zone the application names, on the app's clock; `bites.Every` is the one for an interval. A time of day is run once through the nights the zone's offset changes, and a run that is still going or a time that passed in a pause is skipped and logged; it runs on every instance that registers it, and a schedule that must run once across instances is a `pgjobs` Kind.Cron ([ADR 0092](docs/adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-one-that-must-run-once-across-instances-is-a-pgjobs-kind-cron.md)).
+A Service made with `bites.Cron` that calls a function at the times of a cron spec read in the time zone the spec starts with (`"CRON_TZ=Asia/Jakarta 0 2 * * *"`, required, never the machine's), on the app's clock; `bites.Every` is the one for an interval. A time of day is run once through the nights the zone's offset changes, and a run that is still going or a time that passed in a pause is skipped and logged; it runs on every instance that registers it, and a schedule that must run once across instances is a `pgjobs` Kind.Cron ([ADR 0092](docs/adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-one-that-must-run-once-across-instances-is-a-pgjobs-kind-cron.md)).
 _Avoid_: scheduler, timer, task
 
 **Occurrence**:
@@ -409,12 +418,16 @@ One piece of work kept in Postgres by the `pgjobs` module until it has run: a ro
 _Avoid_: task, message, background job (a Worker is not one)
 
 **Job kind**:
-A name registered with `pgjobs.Register` with the Go type of its Jobs' arguments and the function that runs one; the `Kind[T]` it returns is the only way to enqueue them, so the arguments are checked by the compiler. It carries the defaults of its Jobs: their queue, attempts, timeout and back-off.
+A name registered with `queue.Kind` (a generic method of the Job queue) with the Go type of its Jobs' arguments and the function that runs one; the `Kind[T]` it returns is the only way to enqueue them, so the arguments are checked by the compiler. It carries the defaults of its Jobs: their queue, attempts, timeout and back-off.
 _Avoid_: job type, handler name, task name, event, domain event, listener (a reaction to a change is one Job kind, enqueued in the change's transaction, [ADR 0112](docs/adr/0112-a-domain-event-is-a-function-that-enqueues-in-the-changes-transaction-and-the-framework-has-no-event-bus.md))
 
 **Job queue**:
-A name in `pgjobs.Options.Queues` with how many of its Jobs one instance runs at once. A Job kind belongs to one, and an enqueue may name another. It is a limit on workers, not a separate table.
-_Avoid_: channel, topic, pool
+A `pgjobs.Queue`: the Job kinds registered on one table, `Enqueue`, the Worker that runs the Jobs and the schedules of their kinds (`queue.Worker()`, a `bites.Service`), and what an operator reads and changes. An application has one (`pgjobs.New`), in every role that enqueues or runs a Job; only the roles that run them add its Worker. It was a `Client` until the API redesign of 2026-12-03.
+_Avoid_: client, channel, topic, pool, broker (that carries Topics)
+
+**Named queue**:
+A name in `pgjobs.Options.Queues` with how many of its Jobs one instance runs at once, as a `pgjobs.NamedQueue` (`queue.Named("mail")`, refused at Registration when it is not declared). A Job kind belongs to one, and an enqueue may name another. It is a limit on workers, not a separate table.
+_Avoid_: channel, topic, pool, lane
 
 **Lease**:
 The time a worker holds a running Job before another may take it: set when the Job is claimed and extended by the worker's heartbeat every third of it. A lease that runs out because its instance died gives the Job back to the queue, which is why a Job runs at least once.
@@ -425,31 +438,43 @@ _Avoid_: lock, visibility timeout, reservation
 _Avoid_: token check, guard (for the method), fencing token (there is no token to pass)
 
 **Pause**:
-`Client.Pause(ctx, queue, reason)`: an operator's stop of a Job queue, recorded with its reason, after which no instance claims the queue's Jobs until `Resume`; Jobs already running go on and new ones wait.
+`Queue.Pause(ctx, queue, reason)`: an operator's stop of a Named queue, recorded with its reason, after which no instance claims the queue's Jobs until `Resume`; Jobs already running go on and new ones wait.
 _Avoid_: suspend, disable, freeze
 
-**Concurrency key**:
-`EnqueueOptions.ConcurrencyKey`: the key of a Job whose kind limits how many of its Jobs with one key run at once across every instance (`KindOptions.MaxRunningPerKey`). Unlike a unique key it stores every Job and keeps them from running together.
-_Avoid_: group, partition, mutex key, unique key (that is the other one)
+**Limit key**:
+`EnqueueOptions.LimitKey`: the key of a Job whose kind limits how many of its Jobs with one key run at once across every instance (`KindOptions.MaxRunningPerKey`). Unlike a unique key it stores every Job and keeps them from running together.
+_Avoid_: concurrency key (Concurrency is the word for requests in flight, the Concurrency limiter, and for nothing else), group, partition, mutex key, unique key (that is the other one)
 
 **Snooze**:
 What a Job's function returns with `pgjobs.Snooze(d)` to run the Job again after `d` without counting the attempt: a wait for something outside, not a failure.
 _Avoid_: defer, postpone, retry (a retry counts the attempt)
 
 **Periodic job**:
-A Job kind with a schedule (`Kind.Every` for an interval, `Kind.Cron` for a cron spec): each period becomes one Job, enqueued by whichever instance records the period first, with no leader, and run, retried and kept as any Job is. A Cron job runs a function on each instance's schedule and keeps nothing.
+A Job kind with a schedule (`Kind.Every` for an interval, `Kind.Cron` for a cron spec with its zone), named by its kind unless `ScheduleOptions.Name` gives a second one: each period becomes one Job, enqueued by whichever instance records the period first, with no leader, and run, retried and kept as any Job is. A Cron job runs a function on each instance's schedule and keeps nothing.
 _Avoid_: scheduled task, recurring job, cron job (that is `bites.Cron`)
 
 **Topic**:
-A set of Sockets that one published message reaches, framed once. Made with `NewTopic` and a Broker it reaches the Sockets of every instance of the application.
-_Avoid_: hub, room, channel, broadcaster, event bus, subscriber (a Topic reaches connected Sockets, not application code)
+One key of a Topics: the Sockets, event readers and `Listen` functions that one published message reaches, framed once. There is no type of its own: a name the code knows is a constant key of a family ([ADR 0047](docs/adr/0047-a-socket-is-a-handle-and-a-topic-is-a-broadcast.md)).
+_Avoid_: hub, room, channel, broadcaster, event bus, subscriber (a topic reaches connected Sockets and readers, not application code), `Topic` or `NewTopic` as a type or a constructor (removed: a single name is a key of a Topics)
 
 **Topics**:
-A family of Topics named by a key known only at run time (a room per id, the frames of one User): each key is a Topic made when its first Socket subscribes and dropped when its last leaves, and `Publish(key, v)` reaches the key's Sockets on every instance even when this one has none ([ADR 0084](docs/adr/0084-a-name-made-from-data-is-a-key-of-a-topics-family.md)). A name the code knows is one Topic.
-_Avoid_: topic map, room registry, topic per user
+The one family of topics, `realtime.Topics[Out]`, made by `NewTopics(prefix, broker, TopicsOptions[Out]{...})`: each key is a topic made when its first Socket, event reader or function joins and dropped when its last leaves, and `Publish(key, v)` reaches the key's subscribers on every instance even when this one has none ([ADR 0084](docs/adr/0084-a-name-made-from-data-is-a-key-of-a-topics-family.md)). Its options are given at construction: `Resolve`, `GapNotice`, `MaxPayload`, `Log`.
+_Avoid_: topic map, room registry, topic per user, zero Topics (one that `NewTopics` did not make returns an error from every method)
+
+**Key**:
+The string that names one topic of a Topics: a constant (`"lobby"`) for a name the code knows, or a value from the handler's Input (a room's id, the User's id) for a name made from data, never from a client's message. The broker carries it as the name `prefix+key`; an empty key, or one the broker does not carry, is the error of the call that gives it.
+_Avoid_: topic name, subject (NATS's word for the broker's name), channel
+
+**LocalBroker**:
+The Broker of one process, `realtime.NewLocalBroker()`: what is published is delivered to this process's subscriptions at once, on the publisher's goroutine, and a Topics or a SocketOwners given it encodes nothing, so a message costs what a frame costs ([ADR 0081](docs/adr/0081-a-topic-reaches-other-instances-through-a-broker-and-postgres-is-a-module.md)).
+_Avoid_: local mode, zero Topic, in-memory broker (that is `bitetest.Broker`, which has peers)
+
+**GapNotice**:
+The message of type `Out` that a family sends, from `TopicsOptions.GapNotice(key)`, to each key's Sockets, event readers and `Listen` functions on this instance when its Broker reports a Gap, and as the last event of an event reader that fell behind; usually one that tells a client to read its state again.
+_Avoid_: OnGap (removed), resync callback
 
 **Broker**:
-What carries a Topic's messages between the instances of an application ([ADR 0081](docs/adr/0081-a-topic-reaches-other-instances-through-a-broker-and-postgres-is-a-module.md)): an interface of the core that a module (`pgnotify` for Postgres `LISTEN`/`NOTIFY`, `natsbroker` for core NATS, [ADR 0094](docs/adr/0094-a-nats-broker-is-a-module-with-at-most-once-delivery-and-a-name-is-its-subject.md)) or `bitetest.Broker` implements. It delivers a message to every instance, the publisher's included.
+What carries the messages of a Topics or a SocketOwners between the instances of an application ([ADR 0081](docs/adr/0081-a-topic-reaches-other-instances-through-a-broker-and-postgres-is-a-module.md)): the interface `realtime.Broker`, implemented by LocalBroker for one process, by a module for several (`pgnotify` for Postgres `LISTEN`/`NOTIFY`, `natsbroker` for core NATS, [ADR 0094](docs/adr/0094-a-nats-broker-is-a-module-with-at-most-once-delivery-and-a-name-is-its-subject.md)), and by `bitetest.Broker` in tests. It delivers a message to every instance, the publisher's included.
 _Avoid_: bus, pubsub, message queue, hub
 
 **Conformance suite**:
@@ -457,7 +482,7 @@ A function of `bitetest` (`TestRateLimitStore`, `TestSessionStore`, `TestOwnerSe
 _Avoid_: contract test, compliance test, TCK
 
 **Gap**:
-The signal that a Broker may have lost messages (a `LISTEN` connection that dropped and came back); a Topic's `OnGap` receives it and the application tells its Sockets to read their state again.
+The signal that a Broker may have lost messages (a `LISTEN` connection that dropped and came back): a Topics sends each key's GapNotice, and a SocketOwners closes its Sockets with `CloseServiceRestart` unless its `OnGap` says otherwise.
 _Avoid_: missed event, resync (that is what the application sends in answer)
 
 ## Calling other services
@@ -469,6 +494,10 @@ _Avoid_: delivered, reached, written
 **Idempotent request**:
 An outbound request whose repeat after it was sent does the work once, as `httpclient` reads it: one declared with `httpclient.Idempotent(ctx, true)`, one that carries an Idempotency key header, or a `GET`, `HEAD`, `OPTIONS` or `TRACE`; `PUT` and `DELETE` need the declaration. Only such a request is retried after it was sent.
 _Avoid_: safe request, replayable request (that is a body with `GetBody`), retryable request
+
+**Status error**:
+`httpclient.StatusError`: what `httpclient.JSON` returns for a response whose status is not 2xx, carrying the status and, when the answer is problem+json, its `Problem` (detail, request id, the fields of a 400). It is a response the server sent; `httpclient.Error` is a call that got none.
+_Avoid_: HTTP error, response error, API error
 
 **Stray call**:
 A call of the code under test that no route of the `httpclienttest.Fake` it runs against matches, or that comes after the last reply of its route: it fails the test, naming the call and every route declared, and the fake never passes it to the network ([ADR 0097](docs/adr/0097-an-outbound-http-client-is-a-module-whose-every-failure-says-whether-the-request-was-sent.md)).
@@ -525,7 +554,7 @@ Postgres giving up on a statement because of other transactions (a serialization
 _Avoid_: retryable error, transient error
 
 **Feed**:
-A Declaration read a page at a time after a Cursor in a fixed order (keyset paging), so a deep page costs what the first does; `pg.NewFeed`, answering `pg.Items`.
+A Declaration read a page at a time after a Cursor in a fixed order (keyset paging), so a deep page costs what the first does; `pg.NewFeed`, answering `pg.FeedPage`.
 _Avoid_: infinite scroll, seek pagination, cursor pagination (for the declaration)
 
 **Cursor**:
@@ -533,11 +562,11 @@ The opaque text a Feed's page gives for the next page, `pg.Cursor`, holding the 
 _Avoid_: page token, continuation token, bookmark
 
 **Page (of a query)**:
-A Declaration read by offset with its total counted in the same statement, `pg.NewPage`, answering `pg.Counted`, for a list a person pages through by number; bounded at an offset of 10000.
+A Declaration read by offset with its total counted in the same statement, `pg.NewPage`, answering `pg.OffsetPage`, for a list a person pages through by number; bounded at an offset of 10000.
 _Avoid_: paginator, offset pagination (for the declaration)
 
 **Sort (of a list)**:
-The order a client chooses for a Feed or a Page from the columns its declaration allows, `pg.NewSortedFeed` and `pg.NewSortedPage`: a value of the Query section's own enum type, `name` ascending or `-name` descending, a 400 naming the field for any other, every order ending with a unique column.
+The order a client chooses for a Feed or a Page from the columns its declaration allows, `pg.NewSortedFeed` and `pg.NewSortedPage`: a value of `pg.Sort` of a spec that lists the columns (`pg.SortBy`), `name` ascending or `-name` descending, a 400 naming the field for any other, every order ending with a unique column.
 _Avoid_: order by (for what a client sends), sort key, sort parameter
 
 **Seed**:
@@ -675,8 +704,20 @@ An Input field or dependency `Opt[T]` whose `T` has an auth Provider: the Provid
 _Avoid_: anonymous auth, soft auth, guest mode
 
 **Password hash**:
-The PHC string `Hasher.Hash` of `modules/password` returns, `$argon2id$v=19$m=65536,t=3,p=1$salt$key`, stored whole in one column: the algorithm, its parameters, the salt and the key travel together, so `Hasher.Check` reads them from it and says through `Result.Rehash` when they are weaker than the current ones.
+The PHC string `Hasher.Hash` of `modules/password` returns, `$argon2id$v=19$m=65536,t=3,p=1$salt$key`, stored whole in one column: the algorithm, its parameters, the salt and the key travel together, so `Hasher.Check` reads them from it and hands back a `Result.NewHash` when they are weaker than the current ones.
 _Avoid_: password digest, encrypted password, bcrypt hash
+
+**Scopes**:
+`jwt.Scopes`: the scopes a token grants, a claim of the application's claims type that reads a space-separated string (`scope`) or an array (`scp`) alike and answers `Has` and `HasAll`.
+_Avoid_: permissions, roles (those are the application's own type, in a nested claim), grants
+
+**Credentials function**:
+`storage.CredentialsFunc`: the function an S3 disk calls for the keys that sign each request, so rotating credentials are the function's to cache. `storage.StaticCredentials` is the one for a key from configuration.
+_Avoid_: credential provider, credentials chain, auth config
+
+**Legacy hash**:
+A stored password hash that is not argon2id, read through `Hasher.Legacy` and always replaced: a match is `OK` with a `NewHash`.
+_Avoid_: old hash, imported hash, bcrypt hash (that is one kind)
 
 **Rate limiter**:
 `limit.Rate`: a token bucket per key (the client address by default, or a user's id through `Allow` in a Provider), held in a bounded in-memory store or a shared `limit.Store`, which for Postgres is the module `pgratelimit` and for Redis or Valkey the module `redisratelimit`. Each has a `Name`, which its `RateLimit` headers carry and a shared store keeps its buckets under; two different ones of one Name given to the app are refused at Registration ([ADR 0055](docs/adr/0055-rate-limiting-is-a-token-bucket-per-key-with-a-bounded-store.md), [ADR 0085](docs/adr/0085-a-postgres-rate-limit-store-is-a-module.md), [ADR 0093](docs/adr/0093-redis-and-valkey-stores-are-two-modules-and-every-change-is-one-lua-script.md)).
@@ -761,17 +802,21 @@ _Avoid_: benchmark, use case
 _Avoid_: cache store (that is the Store), memoizer, KV
 
 **Cache Store**:
-`cache.Store`, the six methods (`Get`, `Set`, `Add`, `Delete`, `DeleteIf`, `Increment`) a Cache keeps its bytes with, implemented by `cache.NewMemory`, `pgcache` and `rediscache` and held to its contract by `cachetest.TestStore`; it knows keys, bytes and time on the app's clock, and no types.
+`cache.Store`, the seven methods (`Get`, `Set`, `Add`, `Delete`, `DeleteIf`, `ExtendIf`, `Increment`) a Cache keeps its bytes with, implemented by `cache.NewMemory`, `pgcache` and `rediscache` and held to its contract by `cachetest.TestStore`; it knows keys, bytes and time on the app's clock, and no types.
 _Avoid_: cache driver, backend, adapter
 
 **Remember**:
-`cache.Remember`, the one way to read a cached value or compute it on a miss: the function runs once per key at a time in the process, on a context no caller can cancel, and an error is not cached.
+`Cache.Remember`, the one way to read a cached value or compute it on a miss: the function runs once per key at a time in the process (across instances with `cache.Exclusive`), on a context no caller can cancel, and an error is not cached.
 _Avoid_: fetch, get-or-set, memoize, single flight (that is how it is done)
 
 **Stale window**:
 The time `cache.StaleFor` keeps an entry after its ttl: a caller that finds it gets the old value at once and one background refresh runs.
 _Avoid_: grace, soft ttl, stale-while-revalidate (that is the name of the technique)
 
+**Exclusive**:
+`cache.Exclusive(wait)`, the option that makes a `Remember` run its function only under the key's lock in the Store, so once at a time across instances; an instance that finds it held waits up to `wait` for the value and otherwise gets `ErrLocked`, never a run of its own.
+_Avoid_: distributed single flight, global lock, stampede lock
+
 **Cache lock**:
-`cache.Lock`, a name one holder at a time has across instances, taken with a random token and a ttl and released only by that token; a lock that ended before `Release` is `ErrLockLost`. A lease, not a fence ([ADR 0105](docs/adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md), `specs/cache-lock`).
+`cache.Lock`, a name one holder at a time has across instances, taken with a random token and a ttl, extended (`Lock.Extend`) and released only by that token while it is live; a lock that ended before `Extend` or `Release` is `ErrLockLost`, and an extend never brings it back. A lease, not a fence ([ADR 0105](docs/adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md), `specs/cache-lock`).
 _Avoid_: mutex (that is in-process), semaphore, distributed lock, Redlock

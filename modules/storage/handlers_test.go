@@ -139,7 +139,7 @@ func fileApp(store storage.Store) func(a *bites.App) {
 	return func(a *bites.App) {
 		a.Public() // the application's own Policy goes here
 		a.Get("/files/{key...}", func(ctx context.Context, in getIn) (bites.File, error) {
-			return storage.File(ctx, store, in.Path.Key)
+			return storage.Serve(ctx, store, in.Path.Key)
 		})
 		a.Put("/files/{key...}", func(ctx context.Context, in putIn) (bites.NoContent, error) {
 			_, err := store.Put(ctx, in.Path.Key, in.Body, storage.PutOptions{})
@@ -236,7 +236,7 @@ func TestALocalDiskServesAndTakesFilesThroughSignedURLsOfRoutesTheApplicationReg
 		Body  bites.BodyReader
 	}
 	app.Get("/files/{key...}", func(ctx context.Context, in getQ) (bites.File, error) {
-		f, err := storage.File(ctx, l, in.Path.Key)
+		f, err := storage.Serve(ctx, l, in.Path.Key)
 		f.Attachment = in.Query.Attachment
 		return f, err
 	}, bites.SignedBy(signer), bites.Public())

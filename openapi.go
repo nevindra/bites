@@ -154,23 +154,6 @@ func Returns[T any]() RouteOption {
 // route is refused, since the document would drop it; a Tag, usually a group's, is ignored.
 func Undocumented() RouteOption { return func(c *routeConfig) { c.undocumented = true } }
 
-// SetsLocation says that every Created this route answers carries a Location (ADR 0013). The API
-// document then states the header on the 201 and marks it required, where without the option it
-// states none, because a Created sends Location only when the handler fills the field and most
-// handlers do not. A handler that returns a Created with an empty Location on such a route is a
-// logged 500, since the document promised the header; a handler that sets one on a route without
-// the option still sends it, as before. It is for a route, not a group, whose routes differ in
-// what they return, and a route whose handler cannot return a Created is refused.
-func SetsLocation() RouteOption {
-	return func(c *routeConfig) {
-		if c.inGroup {
-			c.refuse("SetsLocation is given to a group, but only some of its routes may return a Created: give it to each route that does")
-			return
-		}
-		c.setsLocation = true
-	}
-}
-
 // ErrorStatuses states the error statuses a handler on this route, or on every route of a group,
 // may return, so the API document lists them beside its own (ADR 0069): ErrorStatuses(404, 409)
 // on a route whose handler returns NotFound or Conflict. Each is documented as a problem+json
@@ -312,11 +295,11 @@ func MediaType(media string) RouteOption {
 // description. It is stated, not checked: a header not named is still sent, and a handler sends
 // one only through the Header of the value it returns, as before (ADR 0009).
 //
-//	bites.SendsHeader[string]("ETag", "The version of the record, for If-Match on the next write.")
+//	bites.SendsHeader[string]("Link", "The next page, as a link with rel=\"next\".")
 //	bites.SendsHeader[int]("X-Total-Count", "How many records match, before paging.")
 //
 // A group's and a route's headers add up. A name that is not a header name, an empty description,
-// Content-Type (MediaType states it), Location (SetsLocation states it), a name given twice
+// Content-Type (MediaType states it), Location (a Created, an Accepted and a redirect state it), a name given twice
 // (case aside, also by a group and its route) and a T that is not a text value (a struct, a
 // slice, a map) are refused. When the framework already states the header on an answer (a File's
 // ETag), this one replaces it, so its description is the one the document shows.
@@ -329,7 +312,7 @@ func SendsHeader[T any](name, description string) RouteOption {
 		case strings.EqualFold(name, "Content-Type"):
 			c.refuse("SendsHeader is given Content-Type, which the media type of the answer states: use MediaType")
 		case strings.EqualFold(name, "Location"):
-			c.refuse("SendsHeader is given Location, which SetsLocation states for a Created and a redirect states by itself: use SetsLocation")
+			c.refuse("SendsHeader is given Location, which the answer's type states: return a Created (bites.CreatedAt), an Accepted with its Location, or a redirect")
 		case strings.TrimSpace(description) == "":
 			c.refuse("SendsHeader %s has no description: say what the header means to a client, as SendsHeader[%s](%q, \"...\")", name, t, name)
 		case slices.ContainsFunc(c.sendsHeaders, func(o sentHeader) bool { return strings.EqualFold(o.name, name) }):
@@ -764,12 +747,6 @@ func (a *App) registry() *openapi.Registry {
 				}
 				return nil, false
 			},
-			Form: func(t reflect.Type) (reflect.Type, bool) {
-				if isOwn(t, "Form[") || isMultipart(t) {
-					return t.Field(0).Type, true
-				}
-				return nil, false
-			},
 			Descriptions: fileDescriptions,
 			DeprecatedFields: func(t reflect.Type) []string {
 				return slices.Sorted(maps.Keys(structFieldMap(t, fieldDeprecated)))
@@ -1033,7 +1010,10 @@ func (a *App) describeRoute(method, full, where string, inT reflect.Type, in *in
 		op["parameters"] = params
 	}
 	if in.body != nil {
-		bt, _ := inT.FieldByName("Body")
+		bt, ok := inT.FieldByName("Body")
+		if !ok {
+			bt, _ = inT.FieldByName("Form")
+		}
 		rb, err := a.requestBody(reg, in.body, bodyValueType(bt.Type), inT, cfg.unknown)
 		if err != nil {
 			return nil, err
@@ -1309,7 +1289,7 @@ func (a *App) textSchema(reg *openapi.Registry, t reflect.Type) (map[string]any,
 	return s, nil
 }
 
-// requestBody describes the Body section by the way its type is read (ADR 0044).
+// requestBody describes the Body or Form section by the way its type is read (ADR 0044).
 func (a *App) requestBody(reg *openapi.Registry, b *bodyPlan, t, input reflect.Type, unknown bool) (map[string]any, error) {
 	mode := openapi.Request
 	if unknown {
@@ -1326,9 +1306,9 @@ func (a *App) requestBody(reg *openapi.Registry, b *bodyPlan, t, input reflect.T
 	case bodyMultipart:
 		// A file is a string with format binary (OpenAPI 3.1), which the registry knows through
 		// Options.Files; an Opt of one and a list of them are described as they are for text.
-		s, _, err := reg.BodySchema(t, mode, input)
+		s, err := reg.FormSchema(t, mode, input)
 		if err != nil {
-			return nil, refusalf("the API description cannot describe the Body: %v", err)
+			return nil, refusalf("the API description cannot describe the Form: %v", err)
 		}
 		entry := map[string]any{"schema": s}
 		enc := map[string]any{}
@@ -1340,18 +1320,23 @@ func (a *App) requestBody(reg *openapi.Registry, b *bodyPlan, t, input reflect.T
 		if len(enc) > 0 {
 			entry["encoding"] = enc
 		}
-		content = map[string]any{"multipart/form-data": entry}
-	default:
-		s, media, err := reg.BodySchema(t, mode, input)
+		content = map[string]any{openapi.MediaMultipart: entry}
+	case bodyForm:
+		s, err := reg.FormSchema(t, mode, input)
 		if err != nil {
 			var de *openapi.DescriptionError
-			if b.kind == bodyForm && !asDescription(err, &de) {
-				s, media = map[string]any{"type": "object"}, openapi.MediaForm
-			} else {
-				return nil, refusalf("the API description cannot describe the Body: %v", err)
+			if asDescription(err, &de) {
+				return nil, refusalf("the API description cannot describe the Form: %v", err)
 			}
+			s = map[string]any{"type": "object"}
 		}
-		content = map[string]any{media: map[string]any{"schema": s}}
+		content = map[string]any{openapi.MediaForm: map[string]any{"schema": s}}
+	default:
+		s, err := reg.BodySchema(t, mode, input)
+		if err != nil {
+			return nil, refusalf("the API description cannot describe the Body: %v", err)
+		}
+		content = map[string]any{openapi.MediaJSON: map[string]any{"schema": s}}
 	}
 	return map[string]any{"required": !b.opt, "content": content}, nil
 }
@@ -1492,12 +1477,14 @@ func (a *App) responses(reg *openapi.Registry, t reflect.Type, p *outPlan) (map[
 			hs := map[string]any{}
 			for _, h := range b.headers {
 				hd := map[string]any{"schema": map[string]any{"type": "string"}}
-				if status == 201 && h == "Location" {
-					// Only a route registered with SetsLocation states the header at all (ADR 0013):
-					// a Created sends Location when its field is not empty, and most handlers
-					// leave it empty. Such a route sends it always, so the header is required.
+				switch {
+				case status == 201 && h == "Location":
+					// A Created always carries a Location: an empty one is a logged 500 (ADR 0013).
 					hd["description"] = "The URL of the created resource."
 					hd["required"] = true
+				case status == 202 && h == "Location":
+					// An Accepted sends Location when the handler gives one.
+					hd["description"] = "Where to ask how the accepted work is going, when the answer says."
 				}
 				hs[h] = hd
 			}
@@ -1541,15 +1528,10 @@ func (a *App) answersOf(reg *openapi.Registry, t reflect.Type, p *outPlan) ([]an
 		return []answer{{status: 200, media: openapi.MediaJSON, schema: s}}, nil
 	case wrapOK:
 		return wrapped(200)
-	case wrapTagged:
-		return wrapped(200, "ETag")
 	case wrapCreated:
-		if p.mustLoc {
-			return wrapped(201, "Location")
-		}
-		return wrapped(201)
+		return wrapped(201, "Location")
 	case wrapAccepted:
-		return wrapped(202)
+		return wrapped(202, "Location")
 	case wrapNoContent:
 		return []answer{{status: 204}}, nil
 	case wrapNotModified:
@@ -1557,15 +1539,11 @@ func (a *App) answersOf(reg *openapi.Registry, t reflect.Type, p *outPlan) ([]an
 	case wrapSeeOther:
 		return []answer{{status: 303, headers: []string{"Location"}}}, nil
 	case wrapRedirect:
-		var as []answer
-		for _, s := range []int{301, 302, 307, 308} {
-			as = append(as, answer{status: s, headers: []string{"Location"}})
-		}
-		return as, nil
+		return []answer{{status: 307, headers: []string{"Location"}}}, nil
+	case wrapRedirectPermanent:
+		return []answer{{status: 308, headers: []string{"Location"}}}, nil
 	case wrapText:
 		return []answer{{status: 200, media: "text/plain", schema: map[string]any{"type": "string"}}}, nil
-	case wrapSSE:
-		return []answer{{status: 200, media: "text/event-stream", schema: map[string]any{"type": "string"}}}, nil
 	case wrapEvents:
 		// OpenAPI 3.1 has no keyword for the items of a stream; 3.2's itemSchema is stated under
 		// the extension x-itemSchema, in the shape 3.2 gives an event, with T's JSON as its data.

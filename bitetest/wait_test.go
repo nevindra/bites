@@ -100,7 +100,7 @@ func TestWaitEndedWaitsForAStreamsLastByteAndSeesItsSize(t *testing.T) {
 	e := &endCounter{}
 	srv := startCounting(t, e, func(app *bites.App) {
 		app.Get("/s", func(context.Context, none) (bites.Stream, error) {
-			return bites.Stream{Func: func(_ context.Context, w *bites.StreamWriter) error {
+			return bites.Stream{Write: func(_ context.Context, w *bites.StreamWriter) error {
 				w.Write([]byte("hello"))
 				return nil
 			}}, nil
@@ -118,8 +118,8 @@ func TestWaitEndedWaitsForAStreamsLastByteAndSeesItsSize(t *testing.T) {
 func TestWaitEndedSeesTheEndOfAWebSocketUpgradeWithoutClosingTheSocket(t *testing.T) {
 	e := &endCounter{}
 	srv := startCounting(t, e, func(app *bites.App) {
-		app.WebSocket("/ws", func(_ context.Context, _ none, s *bites.Socket[out]) (bites.Inbox[msg], error) {
-			return bites.Inbox[msg]{OnMessage: func(_ context.Context, m msg) error { return s.Send(out{Text: m.Text}) }}, nil
+		app.WebSocket("/ws", func(_ context.Context, _ none, s *bites.Socket[out]) (bites.Inbox[out, msg], error) {
+			return bites.Inbox[out, msg]{OnMessage: func(_ context.Context, _ *bites.Socket[out], m msg) error { return s.Send(out{Text: m.Text}) }}, nil
 		})
 	})
 	w := srv.DialWS(bitetest.WSRequest{Target: "/ws"})

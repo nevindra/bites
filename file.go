@@ -22,31 +22,36 @@ import (
 // File is a 200 whose body is a file (ADR 0043), sent with its Content-Length and its
 // Last-Modified and read in chunks as it is written: a file is never held whole in memory.
 //
-// Exactly one of Root, FS, Open and Content says where the file is. Root and FS are file systems
-// and Name is the path inside them, slash separated. A Root is an os.Root, which cannot leave its directory: a Name with "..", a symbolic
-// link that points out, and an absolute Name are refused by the operating system call itself
-// (Go 1.24). An FS is checked with fs.ValidPath first, so a Name with "..", a leading slash or an
-// empty element never reaches it. Either way the file's name is data from the client at worst, and
-// it cannot name anything outside the directory. A Name that is not valid, a file that does not
-// exist or that is not a regular file (a directory, a device) is a 404 problem+json, the same for
-// each, so an answer does not say which files exist. None of the four set, or more than one, is a
-// 500 and logged, because it can only be a mistake (File is a return value, so this cannot be
-// caught at Registration). Any other failure to read the file is a 500, logged.
+// A File is made by one of four constructors, each of which says where the file is, so a File
+// with no source or two cannot be written: FileRoot and FileFS read a file system, FileOpen opens
+// bytes that are not in one (a store, a blob), and FileBytes sends bytes already in memory. The
+// result's ContentType, Attachment, Header and Cookies are then set as fields:
 //
-// Open and Content are for bytes that are not in a file system (ADR 0064). Open is called with the
-// request's context, which is cancelled when the client leaves (ADR 0016), only when a body is to
-// be sent: never for a HEAD, a 304, a 412 or a 416. It returns a reader positioned at the start,
-// and the answer closes it. Size must be the length of what Open returns; a reader whose length
-// differs is a 500 naming both. Content is the whole body, already in memory, and must not be
-// modified until the answer is sent. For both, Name is not looked up: it only gives the type
-// (through its extension) and a name for Attachment, and may be empty. ModTime gives
-// Last-Modified and the ETag; a zero ModTime gives neither, so put an ETag in Header. An Open
-// that returns an error that Is fs.ErrNotExist is a 404.
+//	f := bites.FileRoot(s.invoices, name)
+//	f.Attachment = name
+//	return f, nil
 //
-// ContentType is used when given; otherwise the type of the extension of Name (the system's MIME
-// table and a built-in one), and application/octet-stream when that has none. A Content-Type in
-// Header replaces both. A HEAD request, or the implicit HEAD of a GET route, gets the head with the
-// same Content-Length and no body.
+// The zero File has no source and is a logged 500 that names the constructors (File is a return
+// value, so this cannot be caught at Registration).
+//
+// FileRoot and FileFS take the name of the file inside the directory, slash separated. A Root is
+// an os.Root, which cannot leave its directory: a name with "..", a symbolic link that points out,
+// and an absolute name are refused by the operating system call itself (Go 1.24). An FS is checked
+// with fs.ValidPath first, so a name with "..", a leading slash or an empty element never reaches
+// it. Either way the file's name is data from the client at worst, and it cannot name anything
+// outside the directory. A name that is not valid, a file that does not exist or that is not a
+// regular file (a directory, a device) is a 404 problem+json, the same for each, so an answer does
+// not say which files exist. Any other failure to read the file is a 500, logged.
+//
+// FileOpen and FileBytes are for bytes that are not in a file system (ADR 0064); their name is not
+// looked up, it only gives the type (through its extension) and a name for Attachment, and may be
+// empty. Their modification time gives Last-Modified and the ETag; a zero time gives neither, so
+// put an ETag in Header.
+//
+// ContentType is used when given; otherwise the type of the extension of the name (the system's
+// MIME table and a built-in one), and application/octet-stream when that has none. A Content-Type
+// in Header replaces both. A HEAD request, or the implicit HEAD of a GET route, gets the head with
+// the same Content-Length and no body.
 //
 // The length and the modification time are those the first stat saw. A file that changes between
 // that and the end of the answer is not sent whole: if its size differs when it is opened the
@@ -68,44 +73,82 @@ import (
 // Middleware sees a File as a Response with Streaming() true and Size() 0 (ADR 0030): it is
 // written by the same path as a Stream, with a declared length.
 type File struct {
-	// Root is the directory the file is read from; exactly one of Root, FS, Open and Content is set.
-	Root *os.Root
-	// FS is the file system the file is read from; exactly one of Root, FS, Open and Content is set.
-	FS fs.FS
-	// Open opens the content when a body is to be sent, with the request's context, which is
-	// cancelled when the client leaves, so a store call can carry it. The reader is at the start
-	// and is closed by the answer; it is Seeked for a range. Size must be set with it, and
-	// ModTime when the content has one. An error that Is fs.ErrNotExist is a 404, any other is a
-	// 500, logged. Exactly one of Root, FS, Open and Content is set; nil is not set.
-	Open func(ctx context.Context) (io.ReadSeekCloser, error)
-	// Size is the length in bytes of what Open returns; 0 is an empty body. Used only with Open.
-	Size int64
-	// ModTime is when the content last changed; the zero Time gives no Last-Modified and no made
-	// ETag. Used only with Open and Content.
-	ModTime time.Time
-	// Content is the whole body, already in memory. It must not be modified until the answer is
-	// sent. An empty body is Content: []byte{}, since a nil Content is not set. Exactly one of
-	// Root, FS, Open and Content is set.
-	Content []byte
-	// Name is the slash separated path of the file inside Root or FS; with Open and Content it
-	// is not looked up and only gives the type by its extension and a name for Attachment.
-	Name string
-	// ContentType is the media type sent; empty infers it from the extension of Name, or uses application/octet-stream.
+	// ContentType is the media type sent; empty infers it from the extension of the name, or uses
+	// application/octet-stream.
 	ContentType string
 	// Attachment, when it is not empty, makes the answer a download saved under this name: the
 	// answer carries Content-Disposition: attachment, with the name written by the standard
 	// library's mime.FormatMediaType, which quotes it and encodes a name outside ASCII, a line
 	// break or invalid UTF-8 as filename* (RFC 2231), so no name can split the response. Only the
-	// part after the last "/" or "\" is used, so Name itself can be given ("reports/q3.pdf" is
-	// saved as "q3.pdf"); a name with nothing usable left ("dir/", ".", "..") sends "attachment"
-	// alone and the browser names the file. It is sent on a 200 and a 206, not on a 304. A
-	// Content-Disposition in Header replaces it (an "inline" one, for instance). Empty sends no
-	// Content-Disposition, and the browser shows the file when it can.
+	// part after the last "/" or "\" is used, so the file's name itself can be given
+	// ("reports/q3.pdf" is saved as "q3.pdf"); a name with nothing usable left ("dir/", ".", "..")
+	// sends "attachment" alone and the browser names the file. It is sent on a 200 and a 206, not on
+	// a 304. A Content-Disposition in Header replaces it (an "inline" one, for instance). Empty
+	// sends no Content-Disposition, and the browser shows the file when it can.
 	Attachment string
 	// Header holds the response headers; a Content-Type in it replaces ContentType.
 	Header Header
 	// Cookies are the cookies the response sets.
-	Cookies []Cookie
+	Cookies []SetCookie
+
+	src fileSource // where the file is, set by the constructor
+}
+
+// fileSourceKind is which constructor made a File; the zero kind is a File no constructor made.
+type fileSourceKind uint8
+
+const (
+	srcNone fileSourceKind = iota
+	srcRoot
+	srcFS
+	srcOpen
+	srcBytes
+)
+
+// fileSource is where a File's bytes are: the arguments of its constructor.
+type fileSource struct {
+	kind    fileSourceKind
+	root    *os.Root
+	fsys    fs.FS
+	open    func(ctx context.Context) (io.ReadSeekCloser, error)
+	content []byte
+	size    int64
+	mod     time.Time
+	name    string
+}
+
+// FileRoot is the file name inside root, read with the os.Root's own calls, which cannot leave
+// its directory (see File). name is slash separated and may come from the client. A nil root is a
+// logged 500.
+func FileRoot(root *os.Root, name string) File {
+	return File{src: fileSource{kind: srcRoot, root: root, name: name}}
+}
+
+// FileFS is the file name inside fsys, an embed.FS or any fs.FS; name is checked with
+// fs.ValidPath before it reaches fsys, and may come from the client (see File). A nil fsys is a
+// logged 500.
+func FileFS(fsys fs.FS, name string) File {
+	return File{src: fileSource{kind: srcFS, fsys: fsys, name: name}}
+}
+
+// FileOpen is a file that is not in a file system: size bytes, last changed at modTime, opened by
+// open only when a body is to be sent, never for a HEAD, a 304, a 412 or a 416 (ADR 0064). open is
+// called with the request's context, which is cancelled when the client leaves (ADR 0016), so a
+// store call can carry it; it returns a reader positioned at the start, which the answer Seeks for
+// a range and closes. A reader whose length differs from size is a 500 naming both, and so is a
+// negative size; an error that Is fs.ErrNotExist is a 404, any other a 500, logged. name is not
+// looked up: it gives the type by its extension and a name for Attachment, and may be empty. A
+// zero modTime gives no Last-Modified and no made ETag. A nil open is a logged 500.
+func FileOpen(name string, size int64, modTime time.Time, open func(ctx context.Context) (io.ReadSeekCloser, error)) File {
+	return File{src: fileSource{kind: srcOpen, open: open, size: size, mod: modTime, name: name}}
+}
+
+// FileBytes is a file already in memory: content is the whole body, nil or empty for an empty one,
+// and must not be modified until the answer is sent. name is not looked up: it gives the type by
+// its extension and a name for Attachment, and may be empty. A zero modTime gives no
+// Last-Modified and no made ETag.
+func FileBytes(name string, content []byte, modTime time.Time) File {
+	return File{src: fileSource{kind: srcBytes, content: content, mod: modTime, name: name}}
 }
 
 func isFileType(t reflect.Type) bool {
@@ -119,7 +162,7 @@ type fileAnswer struct {
 	fsys     fs.FS
 	open     func(ctx context.Context) (io.ReadSeekCloser, error)
 	content  []byte
-	hasBytes bool // content is set (a non-nil Content)
+	hasBytes bool // the File was made by FileBytes
 	size     int64
 	mod      time.Time
 	ctx      context.Context
@@ -127,7 +170,7 @@ type fileAnswer struct {
 	typeName string // the name whose extension gives the type; name when empty (a twin's original)
 	ctype    string
 	hdr      Header
-	cookies  []Cookie
+	cookies  []SetCookie
 	download string // the Attachment of a File; "" for Static
 	etag     string // a tag known before the stat (Static over an embed.FS); "" makes one
 	cache    string // the Cache-Control when hdr has none (Static)
@@ -210,7 +253,7 @@ func (f *fileRun) runOpen(w *StreamWriter) error {
 		return err
 	}
 	if end != f.size {
-		return fmt.Errorf("a File's Open returned %d bytes and its Size says %d: Size must be the length of what Open returns", end, f.size)
+		return fmt.Errorf("a FileOpen's open returned %d bytes and its size says %d: the size given to FileOpen must be the length of what open returns", end, f.size)
 	}
 	if _, err := rc.Seek(f.off, io.SeekStart); err != nil {
 		return err
@@ -258,33 +301,37 @@ func notThere(err error) bool {
 // 404 before anything is sent, and opens it only when the body is written, so a HEAD request, a
 // 304 and a 412 open nothing and a file is never left open by a response that is not written.
 func (p *outPlan) writeFile(a *App, ex *engine.Exchange, src unsafe.Pointer, ctx context.Context) {
+	fsrc := (*fileSource)(unsafe.Add(src, p.srcOff))
 	fa := fileAnswer{
-		root:     *(**os.Root)(unsafe.Add(src, p.rootOff)),
-		fsys:     *(*fs.FS)(unsafe.Add(src, p.fsOff)),
-		name:     *(*string)(unsafe.Add(src, p.nameOff)),
+		root:     fsrc.root,
+		fsys:     fsrc.fsys,
+		name:     fsrc.name,
 		ctype:    *(*string)(unsafe.Add(src, p.ctOff)),
 		hdr:      *(*Header)(unsafe.Add(src, p.hdrOff)),
-		cookies:  *(*[]Cookie)(unsafe.Add(src, p.cookOff)),
+		cookies:  *(*[]SetCookie)(unsafe.Add(src, p.cookOff)),
 		download: *(*string)(unsafe.Add(src, p.attOff)),
-		open:     *(*func(context.Context) (io.ReadSeekCloser, error))(unsafe.Add(src, p.openOff)),
-		content:  *(*[]byte)(unsafe.Add(src, p.contentOff)),
-		size:     *(*int64)(unsafe.Add(src, p.sizeOff)),
-		mod:      *(*time.Time)(unsafe.Add(src, p.modOff)),
+		open:     fsrc.open,
+		content:  fsrc.content,
+		hasBytes: fsrc.kind == srcBytes,
+		size:     fsrc.size,
+		mod:      fsrc.mod,
 		ctx:      ctx,
 	}
-	fa.hasBytes = fa.content != nil
-	set := 0
-	for _, ok := range []bool{fa.root != nil, fa.fsys != nil, fa.open != nil, fa.hasBytes} {
-		if ok {
-			set++
-		}
-	}
-	if set != 1 {
-		a.internalError(ex, refusalf("a File needs exactly one of Root, FS, Open and Content, and has %d (for an empty body in memory give Content: []byte{}, since a nil Content is not set)", set))
+	switch {
+	case fsrc.kind == srcNone:
+		a.internalError(ex, refusalf("a File was not made by a constructor, so it says no file: make it with bites.FileRoot, FileFS, FileOpen or FileBytes, then set its ContentType, Attachment, Header and Cookies"))
 		return
-	}
-	if fa.open != nil && fa.size < 0 {
-		a.internalError(ex, refusalf("a File has the Size %d with Open; Size is the length in bytes of what Open returns and cannot be negative", fa.size))
+	case fsrc.kind == srcRoot && fsrc.root == nil:
+		a.internalError(ex, refusalf("FileRoot was given a nil *os.Root: open the directory with os.OpenRoot when the app starts"))
+		return
+	case fsrc.kind == srcFS && fsrc.fsys == nil:
+		a.internalError(ex, refusalf("FileFS was given a nil fs.FS"))
+		return
+	case fsrc.kind == srcOpen && fsrc.open == nil:
+		a.internalError(ex, refusalf("FileOpen was given a nil open function"))
+		return
+	case fsrc.kind == srcOpen && fsrc.size < 0:
+		a.internalError(ex, refusalf("FileOpen was given the size %d; it is the length in bytes of what open returns and cannot be negative", fsrc.size))
 		return
 	}
 	if fa.ctype != "" && !validContentType(fa.ctype) {
@@ -433,7 +480,7 @@ func (a *App) writeValidators(r *engine.Response, fa *fileAnswer, v *validators,
 	}
 }
 
-func (a *App) writeCookies(ex *engine.Exchange, r *engine.Response, cookies []Cookie) bool {
+func (a *App) writeCookies(ex *engine.Exchange, r *engine.Response, cookies []SetCookie) bool {
 	for _, c := range cookies {
 		v, err := appendSetCookie(nil, &c)
 		if err != nil {

@@ -147,7 +147,7 @@ func serve(app *bites.App) error {
 
 `Shutdown` stops accepting, closes idle connections at once, and lets requests in flight finish, marking their connections `Connection: close`. Then:
 
-- A [live stream](./streaming.md#ending-streams-when-the-client-leaves-or-the-server-stops) (an `SSE`, or a `Stream` with `Live` set) has its context cancelled with the cause `ErrServerClosed`, so a deploy does not wait the full grace for it. A plain `Stream`, a large download, drains.
+- A [live stream](./streaming.md#ending-streams-when-the-client-leaves-or-the-server-stops) (an `Events`, or a `Stream` with `Live` set) has its context cancelled with the cause `ErrServerClosed`, so a deploy does not wait the full grace for it. A plain `Stream`, a large download, drains.
 - Every [WebSocket](./websockets.md#closing-and-the-1001-at-shutdown) is sent a close with status 1001, each after a short random delay so clients do not reconnect in the same millisecond. [How wide that delay is](#spreading-the-websocket-closes-of-a-rolling-deploy) is yours to set.
 - When the grace runs out first, whatever is still open is closed, its context cancelled, and `Run` returns an error that says so and wraps `context.DeadlineExceeded`.
 
@@ -255,30 +255,25 @@ func (*Rows) NotifyStarting(context.Context, time.Time) error     { return nil }
 
 ### A schedule at a time of day
 
-**[`bites.Cron`](../reference/app.md#cron) calls a function at the times of a cron expression, read in a time zone you name, on every instance that registers it** ([ADR 0092](../adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-one-that-must-run-once-across-instances-is-a-pgjobs-kind-cron.md)). Use it for a report at 02:30, a digest on weekdays at nine, a purge every night; use `Every` for an interval.
+**[`bites.Cron`](../reference/app.md#cron) calls a function at the times of a cron expression, read in the time zone the spec starts with, on every instance that registers it** ([ADR 0092](../adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-one-that-must-run-once-across-instances-is-a-pgjobs-kind-cron.md)). Use it for a report at 02:30, a digest on weekdays at nine, a purge every night; use `Every` for an interval.
 
 <!-- compiles: decls -->
 ```go
-func registerSchedules(app *bites.App) error {
-	jakarta, err := time.LoadLocation("Asia/Jakarta")
-	if err != nil {
-		return err
-	}
-	app.Service(bites.Cron("daily-report", "30 2 * * *", jakarta, func(ctx context.Context) error {
+func registerSchedules(app *bites.App) {
+	app.Service(bites.Cron("daily-report", "CRON_TZ=Asia/Jakarta 30 2 * * *", func(ctx context.Context) error {
 		return buildReport(ctx, bites.ScheduledAt(ctx))
 	}))
-	app.Service(bites.Cron("digest", "0 9 * * mon-fri", jakarta, func(ctx context.Context) error {
+	app.Service(bites.Cron("digest", "CRON_TZ=Asia/Jakarta 0 9 * * mon-fri", func(ctx context.Context) error {
 		return sendDigest(ctx)
 	}))
-	return nil
 }
 
 func buildReport(context.Context, time.Time) error { return nil }
 func sendDigest(context.Context) error             { return nil }
 ```
 
-- **The spec is the five fields of cron** (minute, hour, day of month, month, day of week) or `@daily`, `@hourly`, `@weekly`, `@monthly`, `@yearly`. Each field takes `*`, numbers, ranges, lists and steps (`*/15`, `10-40/10`); months and days may be `jan` and `mon`. When both the day of month and the day of week are given, a day matches either. There are no seconds, no `?`, `L`, `W` or `#`, and no `@every`. A wrong spec panics at the call and names the field and what to write: `spec "0 25 * * *" is not a schedule: hour "25": 25 is outside 0-23`.
-- **The time zone is required**, and `nil` and `time.Local` are refused: the same spec is a different schedule on another machine's zone. Give `time.UTC` or the result of `time.LoadLocation`; an image with no zone files needs `import _ "time/tzdata"`.
+- **The spec is the five fields of cron** (minute, hour, day of month, month, day of week) or `@daily`, `@hourly`, `@weekly`, `@monthly`, `@yearly`. Each field takes `*`, numbers, ranges, lists and steps (`*/15`, `10-40/10`); months and days may be `jan` and `mon`. When both the day of month and the day of week are given, a day matches either. There are no seconds, no `?`, `L`, `W` or `#`, and no `@every`. A wrong spec panics at the call and names the field and what to write: `spec "CRON_TZ=UTC 0 25 * * *" is not a schedule: hour "25": 25 is outside 0-23`.
+- **The time zone is the first word of the spec and is required**: `"CRON_TZ=Asia/Jakarta 30 2 * * *"`, or `CRON_TZ=UTC`. A spec with no zone, `CRON_TZ=Local` and a name that does not load are refused, since the same spec is a different schedule on another machine's zone. The zone is read from the machine's zoneinfo, which a slim image does not have: put `import _ "time/tzdata"` in the main package or build with `-tags timetzdata`, and the refusal for a zone that does not load names it. A [`Kind.Cron`](../reference/pgjobs.md#pgjobskindcron) takes the same spec, named by its kind.
 - **A time of day runs once on the nights the clocks change.** On the night 02:00 becomes 03:00, `30 2 * * *` runs at 03:00, not never; on the night 02:00 becomes 01:00, `30 1 * * *` runs at its first 01:30, not twice. A spec that runs every hour (`@hourly`, `*/15 * * * *`) follows the clock: the skipped hour has no run and the repeated hour has two.
 - **There is no run at start.** The first run is the first time after the app started serving, and the start-up line says when (`bites: job scheduled`, with `next` in the job's zone). A job that must also run at start is an `Every` with `AtStart`.
 - **A run that is still going when the next is due is skipped and logged, never queued** (`bites: job skipped: its last run is still going`), and a time that passed while the machine was suspended or the clock stepped forward is skipped and logged too, never made up in a burst or run late. A clock set back never repeats a run. An error is logged at Warn and a panic at Error, and the schedule goes on.

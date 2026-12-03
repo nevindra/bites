@@ -15,10 +15,11 @@ import (
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/internal/clock"
 	"github.com/nevindra/bites/limit"
+	"github.com/nevindra/bites/realtime"
 )
 
 // This file holds the conformance suites of the interfaces a module or an application implements:
-// limit.Store, bites.SessionStore, bites.OwnerSessionStore and bites.Broker. Each suite
+// limit.Store, bites.SessionStore, bites.OwnerSessionStore and realtime.Broker. Each suite
 // is a function that takes a *testing.T and a factory, and runs one subtest for each promise the
 // doc comment of its interface makes. A store written outside the core calls the suite from its own
 // test, so a promise it breaks fails with the sentence of the promise:
@@ -913,14 +914,14 @@ func TestOwnerSessionStore(t *testing.T, newStore func(t *testing.T) bites.Owner
 	})
 }
 
-// BrokerSuite is what TestBroker needs to check a bites.Broker. The zero value is not usable: New
+// BrokerSuite is what TestBroker needs to check a realtime.Broker. The zero value is not usable: New
 // is required.
 type BrokerSuite struct {
 	// New returns two Brokers that reach each other, the instances of one application: a Publish
 	// on either is heard by the subscriptions of both, as on one bus, channel or database. It is
 	// called once for each subtest, which must hear nothing of an earlier one, and it starts what
 	// the Brokers need to deliver and ends it with t.Cleanup. Required.
-	New func(t *testing.T) (a, b bites.Broker)
+	New func(t *testing.T) (a, b realtime.Broker)
 	// Name is the Topic name every subtest publishes to. It must be a name the Brokers accept.
 	// Empty means "conformance.topic".
 	Name string
@@ -928,7 +929,7 @@ type BrokerSuite struct {
 	// refuse what it cannot carry. Empty skips that subtest.
 	Refused []string
 	// MaxPayload is the largest payload, in bytes, a Publish to Name carries; the suite publishes
-	// one of that size and one a byte larger, which must be a *bites.PayloadError (found with
+	// one of that size and one a byte larger, which must be a *realtime.PayloadError (found with
 	// errors.As) with this Name, the larger size and a Limit of exactly MaxPayload, and delivers
 	// nothing. A limit that counts the Topic name, as Postgres's notification does,
 	// gives the payload room that is left. Zero means the Broker has no limit the suite can
@@ -940,7 +941,7 @@ type BrokerSuite struct {
 	Wait time.Duration
 }
 
-// TestBroker checks a bites.Broker against the contract of its doc comment, one subtest a promise:
+// TestBroker checks a realtime.Broker against the contract of its doc comment, one subtest a promise:
 // Accepts is nil for a name the Broker carries and an error for one it cannot; Publish reaches
 // the subscriptions of a peer and of the publishing Broker, once each, in the order of the calls
 // of one publisher; names are separate streams; each payload given to deliver is its own bytes,
@@ -965,7 +966,7 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 		limit, quiet = wait(t), 100*time.Millisecond
 	}
 	ctx := context.Background()
-	run := func(label string, f func(t *testing.T, a, b bites.Broker)) {
+	run := func(label string, f func(t *testing.T, a, b realtime.Broker)) {
 		t.Run(label, func(t *testing.T) {
 			a, b := s.New(t)
 			f(t, a, b)
@@ -990,7 +991,7 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 		}
 	}
 	gap := func() {}
-	sub := func(k *sink) bites.Subscriber { return bites.Subscriber{Deliver: deliver(k), Gap: gap} }
+	sub := func(k *sink) realtime.Subscriber { return realtime.Subscriber{Deliver: deliver(k), Gap: gap} }
 	snapshot := func(k *sink) []string {
 		k.mu.Lock()
 		defer k.mu.Unlock()
@@ -1017,7 +1018,7 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 			}
 		}
 	}
-	publish := func(t *testing.T, b bites.Broker, name string, payload string) {
+	publish := func(t *testing.T, b realtime.Broker, name string, payload string) {
 		t.Helper()
 		if err := b.Publish(ctx, name, []byte(payload)); err != nil {
 			t.Fatalf("Publish(%q, %s) returned the error %v", name, payload, err)
@@ -1027,16 +1028,16 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 
 	t.Run("Accepts is nil for a name the Broker carries", func(t *testing.T) {
 		a, b := s.New(t)
-		for _, br := range []bites.Broker{a, b} {
+		for _, br := range []realtime.Broker{a, b} {
 			if err := br.Accepts(name); err != nil {
 				t.Fatalf("Accepts(%q) = %v, want nil for the name the suite publishes to", name, err)
 			}
 		}
 	})
 	if len(s.Refused) > 0 {
-		run("Accepts refuses a name the Broker cannot carry, with an error", func(t *testing.T, a, b bites.Broker) {
+		run("Accepts refuses a name the Broker cannot carry, with an error", func(t *testing.T, a, b realtime.Broker) {
 			for _, n := range s.Refused {
-				for _, br := range []bites.Broker{a, b} {
+				for _, br := range []realtime.Broker{a, b} {
 					if err := br.Accepts(n); err == nil {
 						t.Errorf("Accepts(%q) = nil, want an error: NewTopic would accept a name the Broker cannot route", n)
 					}
@@ -1044,7 +1045,7 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 			}
 		})
 	}
-	run("a Publish reaches a subscription on a peer Broker", func(t *testing.T, a, b bites.Broker) {
+	run("a Publish reaches a subscription on a peer Broker", func(t *testing.T, a, b realtime.Broker) {
 		k := newSink()
 		stop := b.Subscribe(name, sub(k))
 		defer stop()
@@ -1054,7 +1055,7 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 			t.Fatalf("the peer was delivered %q", got)
 		}
 	})
-	run("a Publish reaches a subscription on the publishing Broker itself", func(t *testing.T, a, b bites.Broker) {
+	run("a Publish reaches a subscription on the publishing Broker itself", func(t *testing.T, a, b realtime.Broker) {
 		k := newSink()
 		stop := a.Subscribe(name, sub(k))
 		defer stop()
@@ -1064,9 +1065,9 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 			t.Fatalf("the publisher was delivered %q", got)
 		}
 	})
-	run("a Publish reaches every subscription of every Broker exactly once", func(t *testing.T, a, b bites.Broker) {
+	run("a Publish reaches every subscription of every Broker exactly once", func(t *testing.T, a, b realtime.Broker) {
 		sinks := []*sink{newSink(), newSink(), newSink(), newSink()}
-		for i, br := range []bites.Broker{a, a, b, b} {
+		for i, br := range []realtime.Broker{a, a, b, b} {
 			defer br.Subscribe(name, sub(sinks[i]))()
 		}
 		publish(t, b, name, json("one"))
@@ -1080,7 +1081,7 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 			}
 		}
 	})
-	run("payloads of one publisher arrive in the order of its Publish calls, on the publisher and on a peer", func(t *testing.T, a, b bites.Broker) {
+	run("payloads of one publisher arrive in the order of its Publish calls, on the publisher and on a peer", func(t *testing.T, a, b realtime.Broker) {
 		const n = 200
 		ka, kb := newSink(), newSink()
 		defer a.Subscribe(name, sub(ka))()
@@ -1103,13 +1104,13 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 			}
 		}
 	})
-	run("two publishers at once lose nothing and each one's payloads stay in order", func(t *testing.T, a, b bites.Broker) {
+	run("two publishers at once lose nothing and each one's payloads stay in order", func(t *testing.T, a, b realtime.Broker) {
 		const n = 100
 		ka, kb := newSink(), newSink()
 		defer a.Subscribe(name, sub(ka))()
 		defer b.Subscribe(name, sub(kb))()
 		var wg sync.WaitGroup
-		for label, br := range map[string]bites.Broker{"a": a, "b": b} {
+		for label, br := range map[string]realtime.Broker{"a": a, "b": b} {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -1140,7 +1141,7 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 			}
 		}
 	})
-	run("a payload goes only to subscriptions of its name", func(t *testing.T, a, b bites.Broker) {
+	run("a payload goes only to subscriptions of its name", func(t *testing.T, a, b realtime.Broker) {
 		other := newSink()
 		k := newSink()
 		defer b.Subscribe(name+".other", sub(other))()
@@ -1158,7 +1159,7 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 			t.Fatalf("a subscription was delivered a payload of another name: %q", got)
 		}
 	})
-	run("each payload given to deliver is its own bytes, unchanged by the publisher reusing its slice or a subscriber changing its copy", func(t *testing.T, a, b bites.Broker) {
+	run("each payload given to deliver is its own bytes, unchanged by the publisher reusing its slice or a subscriber changing its copy", func(t *testing.T, a, b realtime.Broker) {
 		k1, k2 := newSink(), newSink()
 		defer b.Subscribe(name, sub(k1))()
 		defer b.Subscribe(name, sub(k2))()
@@ -1186,7 +1187,7 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 			t.Fatalf("the first subscriber's second payload is %q", got[1])
 		}
 	})
-	run("a payload kept by a subscriber is not changed by later payloads", func(t *testing.T, a, b bites.Broker) {
+	run("a payload kept by a subscriber is not changed by later payloads", func(t *testing.T, a, b realtime.Broker) {
 		const n = 50
 		k := newSink()
 		defer b.Subscribe(name, sub(k))()
@@ -1201,7 +1202,7 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 			}
 		}
 	})
-	run("stop ends delivery to its subscription and to no other", func(t *testing.T, a, b bites.Broker) {
+	run("stop ends delivery to its subscription and to no other", func(t *testing.T, a, b realtime.Broker) {
 		stopped, kept := newSink(), newSink()
 		stop := b.Subscribe(name, sub(stopped))
 		defer b.Subscribe(name, sub(kept))()
@@ -1219,9 +1220,9 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 			t.Fatalf("the other subscription was delivered %q", got)
 		}
 	})
-	run("a subscription made with only Deliver set delivers, and its stop may be called twice", func(t *testing.T, a, b bites.Broker) {
+	run("a subscription made with only Deliver set delivers, and its stop may be called twice", func(t *testing.T, a, b realtime.Broker) {
 		k := newSink()
-		stop := b.Subscribe(name, bites.Subscriber{Deliver: deliver(k)})
+		stop := b.Subscribe(name, realtime.Subscriber{Deliver: deliver(k)})
 		publish(t, a, name, json("with no Gap and no Fail"))
 		awaitCount(t, k, 1)
 		stop()
@@ -1231,18 +1232,18 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 		publish(t, a, name, json("after a double stop"))
 		awaitCount(t, other, 1)
 	})
-	run("a Broker that implements BrokerReadiness reports it is listening once it carries a subscription", func(t *testing.T, a, b bites.Broker) {
+	run("a Broker that implements BrokerReadiness reports it is listening once it carries a subscription", func(t *testing.T, a, b realtime.Broker) {
 		k := newSink()
 		defer b.Subscribe(name, sub(k))()
 		publish(t, a, name, json("to learn the Broker is live"))
 		awaitCount(t, k, 1)
-		for _, br := range []bites.Broker{a, b} {
-			if r, ok := br.(bites.BrokerReadiness); ok && !r.Listening() {
+		for _, br := range []realtime.Broker{a, b} {
+			if r, ok := br.(realtime.BrokerReadiness); ok && !r.Listening() {
 				t.Errorf("%T implements BrokerReadiness and delivered a payload, but Listening() is false", br)
 			}
 		}
 	})
-	run("a subscription stopped at once is delivered nothing", func(t *testing.T, a, b bites.Broker) {
+	run("a subscription stopped at once is delivered nothing", func(t *testing.T, a, b realtime.Broker) {
 		first := newSink()
 		b.Subscribe(name, sub(first))()
 		k := newSink()
@@ -1256,7 +1257,7 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 	})
 	if s.MaxPayload > 0 {
 		padded := func(n int) string { return `"` + strings.Repeat("p", n-2) + `"` }
-		run("a payload of exactly the limit is carried whole", func(t *testing.T, a, b bites.Broker) {
+		run("a payload of exactly the limit is carried whole", func(t *testing.T, a, b realtime.Broker) {
 			k := newSink()
 			defer b.Subscribe(name, sub(k))()
 			want := padded(s.MaxPayload)
@@ -1266,7 +1267,7 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 				t.Fatalf("a payload of %d bytes, the limit, was delivered as %d bytes: a Broker must not truncate", len(want), len(got))
 			}
 		})
-		run("a payload over the limit is a *PayloadError naming the name, the size and the limit left to the payload, and nothing is sent", func(t *testing.T, a, b bites.Broker) {
+		run("a payload over the limit is a *PayloadError naming the name, the size and the limit left to the payload, and nothing is sent", func(t *testing.T, a, b realtime.Broker) {
 			k, own := newSink(), newSink()
 			defer b.Subscribe(name, sub(k))()
 			defer a.Subscribe(name, sub(own))()
@@ -1275,9 +1276,9 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 			if err == nil {
 				t.Fatalf("a payload of %d bytes, one over the limit, was accepted: a Broker must not truncate", len(over))
 			}
-			var pe *bites.PayloadError
+			var pe *realtime.PayloadError
 			if !errors.As(err, &pe) {
-				t.Fatalf("the error of a payload over the limit is %T (%v), not a *bites.PayloadError: a program cannot tell it from a Broker that is down", err, err)
+				t.Fatalf("the error of a payload over the limit is %T (%v), not a *realtime.PayloadError: a program cannot tell it from a Broker that is down", err, err)
 			}
 			if pe.Name != name || pe.Size != len(over) || pe.Limit != s.MaxPayload {
 				t.Errorf("the *PayloadError is {Name: %q, Size: %d, Limit: %d}, want {Name: %q, Size: %d, Limit: %d}: Limit is what is left to the payload of this name, with what the Broker counts besides taken off", pe.Name, pe.Size, pe.Limit, name, len(over), s.MaxPayload)

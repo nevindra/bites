@@ -1,0 +1,46 @@
+field PayloadError.Limit int
+field PayloadError.Name string
+field PayloadError.Size int
+field SocketOwnersOptions.Log *slog.Logger
+field SocketOwnersOptions.OnGap func()
+field Subscriber.Deliver func(payload []byte)
+field Subscriber.Fail func(err error)
+field Subscriber.Gap func()
+field TopicsOptions.GapNotice func(key string) Out
+field TopicsOptions.Log *slog.Logger
+field TopicsOptions.MaxPayload int
+field TopicsOptions.Resolve func(key string, v Out) (Out, bool)
+func NewLocalBroker() *LocalBroker
+func NewSocketOwners(name string, broker Broker, o SocketOwnersOptions) *SocketOwners
+func NewTopics[Out any](prefix string, broker Broker, o TopicsOptions[Out]) *Topics[Out]
+method Broker.Accepts func(name string) error
+method Broker.Publish func(ctx context.Context, name string, payload []byte) error
+method Broker.Subscribe func(name string, s Subscriber) (stop func())
+method BrokerReadiness.Listening func() bool
+method LocalBroker.Accepts func(name string) error
+method LocalBroker.Publish func(_ context.Context, name string, payload []byte) error
+method LocalBroker.Subscribe func(name string, s Subscriber) (stop func())
+method PayloadError.Error func() string
+method SocketOwners.Add func[Out any](owner string, s *bites.Socket[Out]) error
+method SocketOwners.Close func(owner string, status uint16, reason string) (int, error)
+method SocketOwners.Len func(owner string) int
+method Topics.Events func(key string) (bites.Events[Out], error)
+method Topics.Keys func() int
+method Topics.Len func(key string) int
+method Topics.Listen func(key string, fn func(Out)) (stop func(), err error)
+method Topics.Publish func(key string, v Out) error
+method Topics.PublishLocal func(key string, v Out) error
+method Topics.Subscribe func(key string, s *bites.Socket[Out]) error
+method Topics.SubscribeUnless func(key string, s *bites.Socket[Out], skip func(v Out) bool) error
+method Topics.Unsubscribe func(key string, s *bites.Socket[Out])
+type Broker interface
+type BrokerReadiness interface
+type LocalBroker struct
+type PayloadError struct
+type SocketOwners struct
+type SocketOwnersOptions struct
+type Subscriber struct
+type TopicsOptions[Out any] struct
+type Topics[Out any] struct
+var ErrBrokerClosed error
+var ErrBrokerDown error

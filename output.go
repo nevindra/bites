@@ -10,13 +10,33 @@ import (
 // Content-Length and Connection itself, and ignores those names (and Transfer-Encoding) if a
 // handler sets them, because two of them would make the response unparseable. A Content-Type
 // set here replaces the JSON one.
+//
+// The zero Header is empty and ready: Set and Add make the map on first use, so
+//
+//	out := bites.OK[Doc]{Body: d}
+//	out.Header.Set("Cache-Control", "no-store")
+//
+// works, and a wrapper that sets no header allocates nothing for it. A map literal
+// (bites.Header{"Cache-Control": {"no-store"}}) is the same value. The type shares its name with
+// the Header section of an Input on purpose: both are the header fields of a message, name to
+// values, one read from the request and one written in the answer.
 type Header map[string][]string
 
-// Set replaces name's values with one. The receiver must not be nil.
-func (h Header) Set(name, value string) { h[name] = []string{value} }
+// Set replaces name's values with one, making the map when h is nil.
+func (h *Header) Set(name, value string) {
+	if *h == nil {
+		*h = Header{}
+	}
+	(*h)[name] = []string{value}
+}
 
-// Add appends a value to name. The receiver must not be nil.
-func (h Header) Add(name, value string) { h[name] = append(h[name], value) }
+// Add appends a value to name, making the map when h is nil.
+func (h *Header) Add(name, value string) {
+	if *h == nil {
+		*h = Header{}
+	}
+	(*h)[name] = append((*h)[name], value)
+}
 
 // SameSite is a cookie's SameSite attribute. The zero value is Lax (ADR 0043).
 type SameSite uint8
@@ -30,11 +50,13 @@ const (
 	NoSameSite
 )
 
-// Cookie is a cookie a response sets, with the safe defaults of ADR 0043: HttpOnly, Secure,
-// SameSite=Lax and Path=/. Loosening any of them is written out, so a cookie that browser
-// scripts can read says so in the code that sets it. Browsers treat localhost as a secure
+// SetCookie is a cookie a response sets, one Set-Cookie header, with the safe defaults of ADR
+// 0043: HttpOnly, Secure, SameSite=Lax and Path=/. It is named for the header it becomes, so it is
+// not taken for the Cookie section of an Input, which reads the name=value pairs a request sends.
+// Loosening any of the defaults is written out, so a cookie that browser scripts can read says so
+// in the code that sets it. Browsers treat localhost as a secure
 // context, so Secure does not get in the way of development over plain HTTP.
-type Cookie struct {
+type SetCookie struct {
 	// Name is the cookie name, which must be a valid token; otherwise the answer is a 500.
 	Name string
 	// Value is the cookie value; one with a character a cookie cannot carry is a 500.
@@ -58,7 +80,7 @@ type Cookie struct {
 
 // appendSetCookie renders c as a Set-Cookie value, or says why it cannot be one. A bad name or
 // value is the handler's mistake and becomes a 500, never a header that splits the response.
-func appendSetCookie(b []byte, c *Cookie) ([]byte, error) {
+func appendSetCookie(b []byte, c *SetCookie) ([]byte, error) {
 	if !validCookieName(c.Name) {
 		return b, refusalf("the cookie name %q is not a valid token", c.Name)
 	}
@@ -148,36 +170,79 @@ func validCookieValue(s string) bool {
 // Each has Header and Cookies; the registration reads the type, never calls a method on it, so
 // the status is known before the first request.
 
-// OK is a 200 with a JSON body and, if given, headers and cookies.
+// OK is a 200 with a JSON body and, if given, its ETag, headers and cookies.
+//
+// A non-zero ETag is sent in the ETag header, and a GET or HEAD whose If-None-Match names it is
+// answered 304 with no body, so a client that already has the record does not read it again
+// (ADR 0089): when the tag is a version (ETagOf) the 304 is answered before the body is encoded,
+// and when it is ETagOfBody after.
 type OK[T any] struct {
 	// Body is the value written as JSON.
 	Body T
-	// Header holds the response headers to send.
+	// ETag is the validator of Body, sent in the ETag header; the zero ETag sends none. Make one
+	// with ETagOf, WeakETagOf or ETagOfBody.
+	ETag ETag
+	// Header holds the response headers to send. An ETag here is a logged 500: the ETag field is
+	// the one place for it.
 	Header Header
 	// Cookies are the cookies the response sets.
-	Cookies []Cookie
+	Cookies []SetCookie
 }
 
-// Created is a 201 with a JSON body and a Location header when Location is not empty.
+// Created is a 201 with a JSON body and the Location of what was made, which is required: a
+// Created with an empty Location is a logged 500 naming the route, and the API document states
+// the header as required on every route that may answer one (ADR 0013). Build it with CreatedAt,
+// which writes the Location from the typed Route of the record:
+//
+//	return bites.CreatedAt(h.show, n, func(in *GetNote) { in.Path.ID = n.ID }), nil
+//
+// A PUT that creates the record at its own URL gives that URL. ETag, when not zero, is sent in the
+// ETag header, never with a 304, since a 201 is the answer to a write.
 type Created[T any] struct {
 	// Body is the value written as JSON.
 	Body T
-	// Location is the URL sent in the Location header, which is left out when empty.
+	// Location is the URL sent in the Location header; empty is a logged 500 naming the route.
 	Location string
-	// Header holds the response headers to send.
+	// ETag is the validator of Body, sent in the ETag header; the zero ETag sends none.
+	ETag ETag
+	// Header holds the response headers to send. An ETag here is a logged 500: the ETag field is
+	// the one place for it.
 	Header Header
 	// Cookies are the cookies the response sets.
-	Cookies []Cookie
+	Cookies []SetCookie
+
+	link error // why CreatedAt could not build Location, logged as the 500
 }
 
-// Accepted is a 202 with a JSON body.
+// CreatedAt is a Created whose Location is the URL of route for the values fill sets, as
+// Route.URL builds it (ADR 0107): the URL of the record just made comes from the route that serves
+// it, never from a string written by hand, so it cannot drift from the pattern.
+//
+//	return bites.CreatedAt(h.show, n, func(in *GetNote) { in.Path.ID = n.ID }), nil
+//
+// A URL that cannot be built (the zero Route, a fill that leaves a path parameter empty, a route
+// checked by SignedBy) is not a panic in the handler: the answer is a logged 500 carrying the
+// *LinkError, which names the route and the field. Set ETag, Header and Cookies on the result.
+func CreatedAt[T, In any](route Route[In], body T, fill func(*In)) Created[T] {
+	loc, err := route.URL(fill)
+	return Created[T]{Body: body, Location: loc, link: err}
+}
+
+// Accepted is a 202 with a JSON body: the work was taken and is not done. Location, when not
+// empty, is sent in the Location header and says where the client asks how the work is going;
+// ETag, when not zero, is sent in the ETag header.
 type Accepted[T any] struct {
 	// Body is the value written as JSON.
 	Body T
-	// Header holds the response headers to send.
+	// Location is the URL of the work's status, sent in the Location header; empty sends none.
+	Location string
+	// ETag is the validator of Body, sent in the ETag header; the zero ETag sends none.
+	ETag ETag
+	// Header holds the response headers to send. An ETag here is a logged 500: the ETag field is
+	// the one place for it.
 	Header Header
 	// Cookies are the cookies the response sets.
-	Cookies []Cookie
+	Cookies []SetCookie
 }
 
 // NoContent is a 204 with no body.
@@ -185,7 +250,7 @@ type NoContent struct {
 	// Header holds the response headers to send.
 	Header Header
 	// Cookies are the cookies the response sets.
-	Cookies []Cookie
+	Cookies []SetCookie
 }
 
 // NotModified is a 304 with no body. Put the validators (ETag) the client should keep in Header.
@@ -193,30 +258,45 @@ type NotModified struct {
 	// Header holds the response headers to send, such as the validators (ETag).
 	Header Header
 	// Cookies are the cookies the response sets.
-	Cookies []Cookie
+	Cookies []SetCookie
 }
 
-// SeeOther is a 303 pointing at Location.
-type SeeOther struct {
-	// Location is the URL the client is sent to.
-	Location string
-	// Header holds the response headers to send.
-	Header Header
-	// Cookies are the cookies the response sets.
-	Cookies []Cookie
-}
+// The redirects are three types, one per status, so the status is the type and the API document
+// states it at Registration (ADR 0013). Each needs a Location; an empty one is a logged 500. 301
+// and 302 are not offered: a client may turn the POST they answer into a GET, which 303, 307 and
+// 308 each say plainly.
 
-// Redirect points at Location with Status, which must be 301, 302, 307 or 308; any other value
-// is a 500 and logged, because it can only be a mistake.
+// Redirect is a 307 Temporary Redirect to Location: the client asks there this time, with the
+// same method and body.
 type Redirect struct {
-	// Status is the redirect status: 301, 302, 307 or 308.
-	Status int
-	// Location is the URL the client is sent to.
+	// Location is the URL the client is sent to; empty is a logged 500.
 	Location string
 	// Header holds the response headers to send.
 	Header Header
 	// Cookies are the cookies the response sets.
-	Cookies []Cookie
+	Cookies []SetCookie
+}
+
+// RedirectPermanent is a 308 Permanent Redirect to Location: the resource has moved, the client
+// asks there from now on, with the same method and body.
+type RedirectPermanent struct {
+	// Location is the URL the client is sent to; empty is a logged 500.
+	Location string
+	// Header holds the response headers to send.
+	Header Header
+	// Cookies are the cookies the response sets.
+	Cookies []SetCookie
+}
+
+// SeeOther is a 303 See Other to Location: the client fetches it with a GET, the answer to a
+// POST that sends a browser to the page of what it made.
+type SeeOther struct {
+	// Location is the URL the client is sent to; empty is a logged 500.
+	Location string
+	// Header holds the response headers to send.
+	Header Header
+	// Cookies are the cookies the response sets.
+	Cookies []SetCookie
 }
 
 // Text is a 200 with a plain text body, Content-Type text/plain; charset=utf-8 (ADR 0043). The
@@ -227,13 +307,15 @@ type Text struct {
 	// Header holds the response headers to send.
 	Header Header
 	// Cookies are the cookies the response sets.
-	Cookies []Cookie
+	Cookies []SetCookie
 }
 
 // Bytes is a 200 with a body of any content type (ADR 0043): ContentType and the bytes. The
-// content type is a value of the handler's, so it cannot be checked at Registration; it is
-// checked per response, and an empty one, or one that is not type/subtype or holds a control
-// character, is a 500 and logged, because it can only be a mistake. The bytes are copied into
+// content type is a value the handler computes, and Registration sees only the type Bytes, never
+// a value, so it cannot be checked there; it is checked per response, and an empty one, or one
+// that is not type/subtype or holds a control character, is a 500 and logged, because it can
+// only be a mistake. A route whose type is the same on every answer states it with MediaType,
+// which puts it in the API document. The bytes are copied into
 // the response before the handler's return value is gone.
 type Bytes struct {
 	// ContentType is the media type of Body, checked per response; an empty one is a 500.
@@ -253,7 +335,7 @@ type Bytes struct {
 	// Header holds the response headers to send.
 	Header Header
 	// Cookies are the cookies the response sets.
-	Cookies []Cookie
+	Cookies []SetCookie
 }
 
 // validContentType accepts type/subtype with optional parameters, and nothing that could split

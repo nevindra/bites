@@ -29,8 +29,8 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:19101", "")
 	flag.Parse()
 	app := nilogo.New(nilogo.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.WebSocket("/ws/{id}", func(_ context.Context, _ In, s *nilogo.Socket[Out]) (nilogo.Inbox[Msg], error) {
-		return nilogo.Inbox[Msg]{OnMessage: func(_ context.Context, m Msg) error { return s.Send(Out{Text: m.Text}) }}, nil
+	app.WebSocket("/ws/{id}", func(_ context.Context, _ In, s *nilogo.Socket[Out]) (nilogo.Inbox[Out, Msg], error) {
+		return nilogo.Inbox[Out, Msg]{OnMessage: func(_ context.Context, s *nilogo.Socket[Out], m Msg) error { return s.Send(Out{Text: m.Text}) }}, nil
 	})
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {

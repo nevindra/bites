@@ -2,7 +2,10 @@ package password
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"runtime"
 	"slices"
@@ -71,15 +74,18 @@ func TestAHashMatchesTheArgon2ReferenceVector(t *testing.T) {
 	if err != nil || !res.OK {
 		t.Fatalf("Check of the reference vector = %+v, %v; want OK", res, err)
 	}
-	if !res.Rehash {
-		t.Fatal("the vector has 2 passes and an 8 byte salt, weaker than the current parameters: want Rehash")
+	if res.NewHash == "" {
+		t.Fatal("the vector has 2 passes and an 8 byte salt, weaker than the current parameters: want a NewHash")
+	}
+	if again, err := passwords.Check(bg, "password", res.NewHash); err != nil || again != (Result{OK: true}) {
+		t.Fatalf("Check of the NewHash = %+v, %v; want OK and nothing to replace", again, err)
 	}
 	if res, _ := passwords.Check(bg, "passwore", ref); res.OK {
 		t.Fatal("a wrong password matched the reference vector")
 	}
 }
 
-func TestACorrectPasswordOnWeakerParametersAsksForARehash(t *testing.T) {
+func TestACorrectPasswordOnWeakerParametersHandsOverANewHash(t *testing.T) {
 	for name, h := range map[string]string{
 		"less memory":  weak("pw", 19*1024, 3, 1, 16, 32),
 		"fewer passes": weak("pw", 64*1024, 2, 1, 16, 32),
@@ -87,25 +93,25 @@ func TestACorrectPasswordOnWeakerParametersAsksForARehash(t *testing.T) {
 		"shorter key":  weak("pw", 64*1024, 3, 1, 16, 16),
 	} {
 		res, err := passwords.Check(bg, "pw", h)
-		if err != nil || !res.OK || !res.Rehash {
-			t.Errorf("%s: Check = %+v, %v; want OK and Rehash", name, res, err)
+		if err != nil || !res.OK || !strings.HasPrefix(res.NewHash, "$argon2id$v=19$m=65536,t=3,p=1$") {
+			t.Errorf("%s: Check = %+v, %v; want OK and a NewHash with the current parameters", name, res, err)
 		}
 	}
 }
 
-func TestStrongerOrEqualParametersDoNotAskForARehash(t *testing.T) {
+func TestStrongerOrEqualParametersHandOverNoNewHash(t *testing.T) {
 	for name, h := range map[string]string{
 		"more memory and passes": weak("pw", 70*1024, 4, 1, 16, 32),
 		"more lanes":             weak("pw", 64*1024, 3, 2, 16, 32),
 	} {
 		res, err := passwords.Check(bg, "pw", h)
-		if err != nil || !res.OK || res.Rehash {
-			t.Errorf("%s: Check = %+v, %v; want OK without Rehash", name, res, err)
+		if err != nil || !res.OK || res.NewHash != "" {
+			t.Errorf("%s: Check = %+v, %v; want OK without a NewHash", name, res, err)
 		}
 	}
 }
 
-func TestAWrongPasswordNeverAsksForARehash(t *testing.T) {
+func TestAWrongPasswordNeverHandsOverANewHash(t *testing.T) {
 	res, _ := passwords.Check(bg, "other", weak("pw", 19*1024, 2, 1, 16, 32))
 	if res != (Result{}) {
 		t.Fatalf("Check = %+v, want the zero Result", res)
@@ -116,7 +122,6 @@ func TestAMalformedStoredHashIsErrMalformed(t *testing.T) {
 	good := weak("pw", 8*1024, 1, 1, 16, 32)
 	salt := base64.RawStdEncoding.EncodeToString(make([]byte, 16))
 	for name, h := range map[string]string{
-		"empty":                "",
 		"no dollars":           "hunter2",
 		"a plaintext password": "correct horse battery staple",
 		"no leading dollar":    strings.TrimPrefix(good, "$"),
@@ -318,10 +323,10 @@ func TestTwoHashersBoundTheirOwnHashes(t *testing.T) {
 	}
 }
 
-func TestCheckNoneNeverReportsOKAndTakesAsLongAsACheck(t *testing.T) {
+func TestAnEmptyStoredHashIsNeverOKAndTakesAsLongAsACheck(t *testing.T) {
 	var h Hasher
-	if res, err := h.CheckNone(bg, "pw"); err != nil || res != (Result{}) {
-		t.Fatalf("CheckNone = %+v, %v; want the zero Result and no error", res, err)
+	if res, err := h.Check(bg, "pw", ""); err != nil || res != (Result{}) {
+		t.Fatalf("Check against an empty hash = %+v, %v; want the zero Result and no error", res, err)
 	}
 	stored, _ := h.Hash(bg, "pw")
 	median := func(f func()) time.Duration {
@@ -335,20 +340,20 @@ func TestCheckNoneNeverReportsOKAndTakesAsLongAsACheck(t *testing.T) {
 		return d[2]
 	}
 	check := median(func() { h.Check(bg, "wrong", stored) })
-	none := median(func() { h.CheckNone(bg, "wrong") })
+	none := median(func() { h.Check(bg, "wrong", "") })
 	if none < check/2 || none > check*2 {
-		t.Fatalf("CheckNone took %v and Check %v (medians of 5); want within a factor of 2", none, check)
+		t.Fatalf("a check against an empty hash took %v and a check %v (medians of 5); want within a factor of 2", none, check)
 	}
 	for _, p := range []string{"", "pw", "a", "password"} {
-		if res, _ := h.CheckNone(bg, p); res.OK {
-			t.Fatalf("CheckNone(%q) reported OK", p)
+		if res, _ := h.Check(bg, p, ""); res.OK {
+			t.Fatalf("Check(%q, \"\") reported OK", p)
 		}
 	}
 }
 
-func TestCheckNoneRefusesALongPasswordAndAnEndedContext(t *testing.T) {
+func TestAnEmptyStoredHashRefusesALongPasswordAndAnEndedContext(t *testing.T) {
 	var h Hasher
-	if _, err := h.CheckNone(bg, strings.Repeat("a", MaxLen+1)); !errors.Is(err, ErrTooLong) {
+	if _, err := h.Check(bg, strings.Repeat("a", MaxLen+1), ""); !errors.Is(err, ErrTooLong) {
 		t.Errorf("err = %v, want ErrTooLong", err)
 	}
 	g := oneSlot()
@@ -356,8 +361,65 @@ func TestCheckNoneRefusesALongPasswordAndAnEndedContext(t *testing.T) {
 	g.slots <- struct{}{}
 	ctx, cancel := context.WithTimeout(bg, 20*time.Millisecond)
 	defer cancel()
-	if _, err := g.CheckNone(ctx, "pw"); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := g.Check(ctx, "pw", ""); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("err = %v, want a wrapped DeadlineExceeded", err)
+	}
+}
+
+// legacySum is a stand-in for a stored hash of another algorithm: "legacy$" and the SHA-256 of the
+// password in hex. A real application writes the Verifier over bcrypt.
+func legacySum(pw string) string {
+	s := sha256.Sum256([]byte(pw))
+	return "legacy$" + hex.EncodeToString(s[:])
+}
+
+func legacyHasher() *Hasher {
+	return &Hasher{Legacy: func(hash string) (Verifier, bool) {
+		if !strings.HasPrefix(hash, "legacy$") {
+			return nil, false
+		}
+		return func(_ context.Context, plain, hash string) (bool, error) {
+			return subtle.ConstantTimeCompare([]byte(legacySum(plain)), []byte(hash)) == 1, nil
+		}, true
+	}}
+}
+
+func TestALegacyHashThatMatchesIsOKWithANewArgon2idHash(t *testing.T) {
+	h := legacyHasher()
+	res, err := h.Check(bg, "pw", legacySum("pw"))
+	if err != nil || !res.OK || !strings.HasPrefix(res.NewHash, "$argon2id$v=19$m=65536,t=3,p=1$") {
+		t.Fatalf("Check = %+v, %v; want OK and an argon2id NewHash", res, err)
+	}
+	if again, err := h.Check(bg, "pw", res.NewHash); err != nil || again != (Result{OK: true}) {
+		t.Fatalf("Check of the NewHash = %+v, %v", again, err)
+	}
+	if res, err := h.Check(bg, "other", legacySum("pw")); err != nil || res != (Result{}) {
+		t.Fatalf("a wrong password against a legacy hash = %+v, %v; want the zero Result", res, err)
+	}
+}
+
+func TestAHashOfAnotherAlgorithmNoVerifierKnowsIsErrUnsupportedNamingTheField(t *testing.T) {
+	for name, h := range map[string]*Hasher{"an unknown legacy hash": legacyHasher(), "no Legacy": {}} {
+		if _, err := h.Check(bg, "pw", "$2a$10$abc"); !errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), "Hasher.Legacy") {
+			t.Errorf("%s: %v, want ErrUnsupported naming Hasher.Legacy", name, err)
+		}
+	}
+}
+
+func TestALegacyVerifierRunsInsideAHashingSlotAndItsErrorIsReturned(t *testing.T) {
+	boom := errors.New("unreadable")
+	g := oneSlot()
+	g.Legacy = func(string) (Verifier, bool) {
+		return func(context.Context, string, string) (bool, error) { return false, boom }, true
+	}
+	if _, err := g.Check(bg, "pw", "legacy$x"); !errors.Is(err, boom) {
+		t.Errorf("err = %v, want the verifier's error", err)
+	}
+	g.slots <- struct{}{}
+	ctx, cancel := context.WithTimeout(bg, 20*time.Millisecond)
+	defer cancel()
+	if _, err := g.Check(ctx, "pw", "legacy$x"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("a full Hasher: err = %v, want the wait to end with the context", err)
 	}
 }
 

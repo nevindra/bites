@@ -111,12 +111,12 @@ func TestLockStopsWaitingWhenItsContextEnds(t *testing.T) {
 
 func TestALockAndAValueOfTheSameNameDoNotMeet(t *testing.T) {
 	c, ctx, _ := newCache(t, cache.Options{})
-	cache.Set(ctx, c, "user:42", "cached", time.Minute)
+	c.Set(ctx, "user:42", "cached", time.Minute)
 	l, err := c.Lock(ctx, "user:42", time.Minute, 0)
 	if err != nil {
 		t.Fatalf("Lock of a name a value has = %v", err)
 	}
-	if v, _, _ := cache.Get[string](ctx, c, "user:42"); v != "cached" {
+	if v, _, _ := c.Get[string](ctx, "user:42"); v != "cached" {
 		t.Fatalf("Get = %q after Lock; want the value", v)
 	}
 	l.Release(ctx)
@@ -162,5 +162,60 @@ func TestManyCallersNeverHoldOneLockAtOnce(t *testing.T) {
 	wg.Wait()
 	if maxSeen != 1 || got != 80 {
 		t.Fatalf("%d holders at once at most, %d acquisitions; want 1 and 80", maxSeen, got)
+	}
+}
+
+func TestAHolderExtendsItsLockAndTheLockEndsTtlAfterTheExtend(t *testing.T) {
+	c, ctx, clk := newCache(t, cache.Options{})
+	l, _ := c.Lock(ctx, "job", time.Minute, 0)
+	clk.Advance(50 * time.Second)
+	if err := l.Extend(ctx, time.Minute); err != nil {
+		t.Fatalf("Extend of a live lock = %v; want nil", err)
+	}
+	clk.Advance(59 * time.Second)
+	if _, err := c.Lock(ctx, "job", time.Minute, 0); !errors.Is(err, cache.ErrLocked) {
+		t.Fatalf("Lock before the extended end = %v; want ErrLocked", err)
+	}
+	clk.Advance(time.Second)
+	if _, err := c.Lock(ctx, "job", time.Minute, 0); err != nil {
+		t.Fatalf("Lock at the extended end = %v; want it free", err)
+	}
+	for _, d := range []time.Duration{0, -time.Second} {
+		if err := l.Extend(ctx, d); err == nil || !strings.Contains(err.Error(), "the lock's ttl is") {
+			t.Fatalf("Extend with a ttl of %v = %v; want an error saying what to give", d, err)
+		}
+	}
+}
+
+func TestAHolderWhoseTTLEndedCannotExtendTheLockOfTheOneAfterIt(t *testing.T) {
+	c, ctx, clk := newCache(t, cache.Options{})
+	old, _ := c.Lock(ctx, "job", time.Second, 0)
+	clk.Advance(2 * time.Second)
+	cur, err := c.Lock(ctx, "job", time.Second, 0)
+	if err != nil {
+		t.Fatalf("Lock after the ttl = %v; want it acquired", err)
+	}
+	err = old.Extend(ctx, time.Hour)
+	if !errors.Is(err, cache.ErrLockLost) || !strings.Contains(err.Error(), `extend lock "job": it ended before Extend`) {
+		t.Fatalf("Extend by the old holder = %v; want ErrLockLost", err)
+	}
+	clk.Advance(time.Second)
+	if _, err := c.Lock(ctx, "job", time.Minute, 0); err != nil {
+		t.Fatalf("Lock after the new holder's ttl = %v; want it free: the old holder's Extend extended the new holder's lock", err)
+	}
+	if err := cur.Release(ctx); !errors.Is(err, cache.ErrLockLost) {
+		t.Fatalf("Release by the second holder after its ttl = %v; want ErrLockLost", err)
+	}
+}
+
+func TestAnExtendAfterReleaseIsLostAndTakesNothing(t *testing.T) {
+	c, ctx, _ := newCache(t, cache.Options{})
+	l, _ := c.Lock(ctx, "job", time.Minute, 0)
+	l.Release(ctx)
+	if err := l.Extend(ctx, time.Minute); !errors.Is(err, cache.ErrLockLost) || !strings.Contains(err.Error(), "it was released") {
+		t.Fatalf("Extend after Release = %v; want ErrLockLost saying it was released", err)
+	}
+	if _, err := c.Lock(ctx, "job", time.Minute, 0); err != nil {
+		t.Fatalf("Lock after Release and Extend = %v; want it free", err)
 	}
 }

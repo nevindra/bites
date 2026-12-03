@@ -189,19 +189,20 @@ Reading the trace costs no allocation.
 
 ## OpenTelemetry
 
-The [`otel` module](../reference/otel.md) records one OpenTelemetry server span a request ([ADR 0063](../adr/0063-opentelemetry-is-a-module-whose-observer-records-the-server-span-and-names-it-to-the-core.md)). Give your SDK's tracer provider to `otel.Tracing`, and give the Observer before `AccessLog`:
+The [`otelbites` package of `modules/otel`](../reference/otel.md) records one OpenTelemetry server span a request ([ADR 0063](../adr/0063-opentelemetry-is-a-module-whose-observer-records-the-server-span-and-names-it-to-the-core.md)). Give your SDK's tracer provider to `otelbites.Tracing`, and give the Observer before `AccessLog`:
 
 ```go
-import "github.com/nevindra/bites/modules/otel"
+import "github.com/nevindra/bites/modules/otel" // the package is named otelbites
 
 tp := sdktrace.NewTracerProvider(sdktrace.WithBatcher(exporter))
 app := bites.New(
 	bites.WithTraceContext(bites.TraceContext{}),
-	bites.WithObserver(otel.Tracing(otel.Config{TracerProvider: tp}), bites.AccessLog()),
+	bites.WithObserver(otelbites.Tracing(otelbites.Config{TracerProvider: tp}), bites.AccessLog()),
 )
 ```
 
 - **The span is the caller's child.** The `traceparent` the caller sent is its remote parent; without one the span begins a trace and your sampler decides. `WithTraceContext` is optional: without it the module reads the header itself.
+- **A noisy route can be left out.** `Config.Skip` takes the request and returns true for the ones that get no span, by path: `Skip: func(r bites.Request) bool { return r.Path() == "/metrics" }`.
 - **Your spans are its children.** The context the handler gets holds the span, so a database driver that traces with `ctx` makes child spans.
 - **One id everywhere.** The module gives the request the span's ids, so [`TraceFrom`](../reference/observability.md#tracefrom), an outgoing call's `TraceFrom(ctx).Child().Traceparent()` and the access log's `trace_id` and `span_id` name the span it records.
 - **What is recorded.** The span is named `GET /users/{id}` from the route pattern, with the method, route, status and body sizes of the HTTP semantic conventions; a 5xx and a panic are errors, a 4xx is not, and a client that left is an `abandoned` event.

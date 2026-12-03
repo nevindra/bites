@@ -38,6 +38,48 @@ var cronShortcuts = map[string]string{
 var cronMonthNames = []string{"jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"}
 var cronDayNames = []string{"sun", "mon", "tue", "wed", "thu", "fri", "sat"}
 
+// parseCronZone reads the zone a spec starts with ("CRON_TZ=Asia/Jakarta" or "TZ=UTC") and parses
+// the rest. The zone is required and never Local; the error says what to write.
+func parseCronZone(spec string) (s *cronSpec, loc *time.Location, fields string, err error) {
+	text := strings.TrimSpace(spec)
+	word, rest, _ := strings.Cut(text, " ")
+	var zone string
+	var found bool
+	for _, prefix := range []string{"CRON_TZ=", "TZ="} {
+		if z, ok := strings.CutPrefix(word, prefix); ok {
+			zone, found = z, true
+			break
+		}
+	}
+	if !found {
+		return nil, nil, "", fmt.Errorf("it names no time zone: start it with one, such as \"CRON_TZ=Asia/Jakarta %s\" or \"CRON_TZ=UTC %s\"; a zone is never assumed, because the machine's own is a different schedule on another machine", exampleCron(text), exampleCron(text))
+	}
+	switch zone {
+	case "":
+		return nil, nil, "", fmt.Errorf("the time zone after %s is empty: name a place, such as \"CRON_TZ=Asia/Jakarta %s\", or UTC", word, exampleCron(rest))
+	case "Local":
+		return nil, nil, "", fmt.Errorf("the time zone is Local, the machine's own: two machines of one app would run the job at different times; name the place, such as \"CRON_TZ=Asia/Jakarta %s\", or UTC", exampleCron(rest))
+	default:
+		if loc, err = time.LoadLocation(zone); err != nil {
+			return nil, nil, "", fmt.Errorf("the time zone %q cannot be loaded (%v): check its spelling against the IANA names, such as Asia/Jakarta; if it is spelled right the machine has no zoneinfo, so import _ \"time/tzdata\" in the main package or build with -tags timetzdata", zone, err)
+		}
+	}
+	s, err = parseCron(rest)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	return s, loc, strings.TrimSpace(rest), nil
+}
+
+// exampleCron is the fields of text for a message that shows a spec with a zone in front: text
+// itself when it looks like fields, else "30 2 * * *".
+func exampleCron(text string) string {
+	if t := strings.TrimSpace(text); t != "" && !strings.HasPrefix(t, "CRON_TZ=") && !strings.HasPrefix(t, "TZ=") {
+		return t
+	}
+	return "30 2 * * *"
+}
+
 // parseCron parses spec. The error says which field is wrong and what to write instead; Cron puts
 // the job's name and the spec before it.
 func parseCron(spec string) (*cronSpec, error) {

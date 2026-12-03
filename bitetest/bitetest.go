@@ -37,12 +37,34 @@ import (
 	"github.com/nevindra/bites/internal/wire"
 )
 
-// Clock is a clock that moves only when Advance is called. Give it to the App with
-// bites.WithClock before starting it.
-type Clock struct{ *clock.Fake }
+// Clock is a bites.Clock that moves only when Advance is called, so a timeout, an idle limit or a
+// job's interval is tested by moving time forward instead of waiting for it (ADR 0027). Give it to
+// the App with bites.WithClock before starting it. It is safe for concurrent use. Make one with
+// NewClock; the zero Clock has no time and panics when used.
+type Clock struct{ f *clock.Fake }
 
 // NewClock returns a Clock reading 2026-01-01 00:00:00 UTC.
 func NewClock() *Clock { return &Clock{clock.NewFake(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))} }
+
+// Now is the clock's time: where NewClock started it, plus every Advance since.
+func (c *Clock) Now() time.Time { return c.f.Now() }
+
+// AfterFunc schedules f to run once d has passed on this clock, that is during the Advance that
+// reaches it, on the goroutine that called Advance. A d of zero or less is due at the next Advance,
+// even Advance(0). Stop on the Timer it returns cancels a call that has not run.
+func (c *Clock) AfterFunc(d time.Duration, f func()) bites.Timer { return c.f.AfterFunc(d, f) }
+
+// Advance moves the clock forward by d and runs every function that falls due, earliest first,
+// each with Now reading its own time, before it returns. A function may set new timers, which also
+// run if they fall due within d.
+func (c *Clock) Advance(d time.Duration) { c.f.Advance(d) }
+
+// Pending is the number of functions waiting to run: a test reads it to know that the code under
+// test has set the timer it is about to expire, without sleeping.
+func (c *Clock) Pending() int { return c.f.Pending() }
+
+// Next is the time of the earliest pending function, and false when none is pending.
+func (c *Clock) Next() (time.Time, bool) { return c.f.Next() }
 
 // Server is an App being served over memory.
 type Server struct {
@@ -150,8 +172,10 @@ func (s *Server) explain(err error) error {
 }
 
 // Request is one request to send. Host is "test" and Content-Length is set from the body unless
-// Header gives them. A JSON body is given as a Go value in JSON; Body is for the bytes themselves,
-// such as JSON that is deliberately broken or a body that is not JSON.
+// Header gives them. A JSON body is given as a Go value in JSON, a form as the value of the route's
+// Form section in Form with its files in Files; Body is for the bytes themselves, such as JSON that
+// is deliberately broken or a body that is neither JSON nor a form. Give one of Body, JSON and
+// Form (with or without Files): a Request with two fails the test.
 type Request struct {
 	// Method is the HTTP method, such as GET.
 	Method string
@@ -161,7 +185,6 @@ type Request struct {
 	// several values is sent as that many lines. Host is "test" unless set here.
 	Header map[string][]string
 	// Body is the request body as bytes; Content-Length is set from it unless Header sets it.
-	// Give Body or JSON, not both: a Request with both fails the test.
 	Body []byte
 	// JSON is the request body as a Go value, usually the value of the route's Body section, written
 	// as a client of the app writes it: with the app's own codec and naming policy (ADR 0074), so a
@@ -171,8 +194,25 @@ type Request struct {
 	// Header gives one. nil sends no body; send a literal null, or any JSON a Go value cannot
 	// express, in Body. A value the app's codec cannot write (a type with a channel or func field)
 	// fails the test with the reason, and so does a Body type of bites that is not a JSON value
-	// (a Raw, whose Value is what to give, a Form, an Upload).
+	// (a Raw, whose Value is what to give, an Upload).
 	JSON any
+	// Form is the request body as the value of the route's Form section, written as a client of
+	// the app writes the form: each text field under its wire name (the app's naming policy and the
+	// type's WireNames), a list as repeated fields, an Opt that is absent left out, and a value as
+	// Route.URL writes a query parameter. The body is written as the route reads it: as
+	// multipart/form-data when the type holds a file field, with the files of Files, and as
+	// application/x-www-form-urlencoded otherwise. A file field of the value is never sent, since a
+	// FormFile holds no content a test can give: give its content in Files. Content-Type is set
+	// unless Header gives one.
+	//
+	//	srv.Do(bitetest.Request{Method: "POST", Target: "/listings",
+	//		Form:  NewListing{}.Form, // or a value of the section's named type
+	//		Files: []bitetest.File{{Field: "cover", FileName: "c.png", Content: png}}})
+	Form any
+	// Files are the files of a multipart Form, sent after its text fields in the order given. With
+	// no Form they are the whole body, as multipart/form-data. A Files with a Form whose type has no
+	// file field, or a File whose Field is not one of its file fields, fails the test, naming them.
+	Files []File
 	// Remote is the client address the server sees; "203.0.113.9:4000" if empty.
 	Remote string
 	// Follow makes Client.Do follow redirects (301, 302, 303, 307, 308) as a browser does, up to
@@ -182,6 +222,20 @@ type Request struct {
 	// Client follows, since a redirect is followed with the cookies it set on the way: Follow on
 	// Server.Do or OpenEvents fails the test.
 	Follow bool
+}
+
+// File is one file of a multipart form a Request sends (Request.Files).
+type File struct {
+	// Field is the form field the file is sent under, as a client names it: its wire name, such as
+	// "cover" for a field Cover under the default naming policy, as the location of a 400 names it.
+	Field string
+	// FileName is the file name sent with the file; "upload" when empty, since a file part needs one.
+	FileName string
+	// ContentType is the media type declared for the file; application/octet-stream when empty.
+	// bites checks the content, never this.
+	ContentType string
+	// Content is the file's bytes.
+	Content []byte
 }
 
 // Response is one response read back. Header names are lower-cased.

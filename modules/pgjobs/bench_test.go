@@ -25,7 +25,7 @@ func BenchmarkEnqueue(b *testing.B) {
 				o.Notify = newNotifier(w)
 			}
 			c := w.client(o)
-			k := pgjobs.Register(c, "send", func(context.Context, pgjobs.Job[mail]) error { return nil })
+			k := c.Kind("send", func(context.Context, pgjobs.Job[mail]) error { return nil })
 			b.ResetTimer()
 			for b.Loop() {
 				if _, err := k.Enqueue(ctx, w.pool, mail{To: "someone@example.com"}); err != nil {
@@ -61,7 +61,7 @@ func BenchmarkComplete(b *testing.B) {
 			w := newWorld(b)
 			d := &done{want: int64(b.N), ch: make(chan struct{})}
 			c := w.client(pgjobs.Options{Queues: map[string]int{"default": workers}, Observers: []pgjobs.Observer{d}, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
-			k := pgjobs.Register(c, "noop", func(context.Context, pgjobs.Job[int]) error { return nil })
+			k := c.Kind("noop", func(context.Context, pgjobs.Job[int]) error { return nil })
 			for i := range b.N {
 				enqueue(b, k, w.pool, i)
 			}
@@ -88,7 +88,7 @@ func TestTheClaimQueryIsAnIndexScanOnATableOfAMillionCompletedJobs(t *testing.T)
 	}
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{})
-	pgjobs.Register(c, "send", func(context.Context, pgjobs.Job[mail]) error { return nil })
+	c.Kind("send", func(context.Context, pgjobs.Job[mail]) error { return nil })
 	began := time.Now()
 	for _, q := range []string{
 		`INSERT INTO "` + w.table + `" (id, kind, queue, state, args, priority, attempt, max_attempts, scheduled_at, run_at, created_at, attempted_at, finished_at)

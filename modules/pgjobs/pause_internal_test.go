@@ -35,8 +35,8 @@ func TestAClaimOfAQueueWhoseRowAPauseIsMakingWaitsForThePause(t *testing.T) {
 	claimMeetsPause(t, c, pool)
 }
 
-// pauseWorld is a Client on a table of its own with one job due.
-func pauseWorld(t *testing.T) (*Client, *pgxpool.Pool) {
+// pauseWorld is a Queue on a table of its own with one job due.
+func pauseWorld(t *testing.T) (*Queue, *pgxpool.Pool) {
 	u := os.Getenv("BITES_PG_URL")
 	if u == "" {
 		t.Skip("BITES_PG_URL names no Postgres, so this test that needs one is skipped")
@@ -55,7 +55,7 @@ func pauseWorld(t *testing.T) (*Client, *pgxpool.Pool) {
 	if err := applyForTest(ctx, pool, c.Migrations()); err != nil {
 		t.Fatal(err)
 	}
-	k := Register(c, "k", func(context.Context, Job[struct{}]) error { return nil })
+	k := c.Kind("k", func(context.Context, Job[struct{}]) error { return nil })
 	if _, err := k.Enqueue(ctx, pool, struct{}{}); err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func pauseWorld(t *testing.T) (*Client, *pgxpool.Pool) {
 
 // claimMeetsPause holds a Pause uncommitted, runs Work beside it, and asserts that Work waits for
 // the Pause and, once it has committed, claims nothing.
-func claimMeetsPause(t *testing.T, c *Client, pool *pgxpool.Pool) {
+func claimMeetsPause(t *testing.T, c *Queue, pool *pgxpool.Pool) {
 	ctx := context.Background()
 	tx, err := pool.Begin(ctx)
 	if err != nil {

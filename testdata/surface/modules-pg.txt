@@ -11,17 +11,17 @@ field ConstraintError.Columns []string
 field ConstraintError.Constraint string
 field ConstraintError.Kind ConstraintKind
 field ConstraintError.Table string
-field Counted.Items []T
-field Counted.Offset Offset
-field Counted.Total int64
 field Event.Args int
 field Event.Duration time.Duration
 field Event.Err error
 field Event.Rows int64
 field Event.Verb string
 field Event.Where string
-field Items.Items []T
-field Items.Next bites.Opt[Cursor]
+field FeedPage.Items []T
+field FeedPage.Next bites.Opt[Cursor]
+field OffsetPage.Items []T
+field OffsetPage.Offset Offset
+field OffsetPage.Total int64
 field Options.ConnectTimeout time.Duration
 field Options.IdleInTransactionTimeout time.Duration
 field Options.Log *slog.Logger
@@ -58,6 +58,8 @@ field SchemaTable.Schema string
 field SchemaTable.Unique []SchemaUnique
 field SchemaUnique.Columns []string
 field SchemaUnique.Name string
+field SortBy.Columns []string
+field SortBy.Unique string
 field TxOptions.Isolation Isolation
 field TxOptions.ReadOnly bool
 field Violation.Columns []string
@@ -69,8 +71,8 @@ func NewFactory[T any](table *Table[T], build func(n int) T) *Factory[T]
 func NewFeed[T any](sql string, order Order) *Feed[T]
 func NewPage[T any](sql string, order Order) *Page[T]
 func NewQuery[T any](sql string) *Query[T]
-func NewSortedFeed[T any, S ~string](sql string, unique string, columns ...string) *SortedFeed[T, S]
-func NewSortedPage[T any, S ~string](sql string, unique string, columns ...string) *SortedPage[T, S]
+func NewSortedFeed[T any, P SortSpec](sql string) *SortedFeed[T, P]
+func NewSortedPage[T any, P SortSpec](sql string) *SortedPage[T, P]
 func NewStatement(sql string) *Statement
 func NewTable[T any](name string) *Table[T]
 func Observe(db DB, fn Observer) DB
@@ -89,32 +91,33 @@ method DB.Query func(ctx context.Context, sql string, args ...any) (pgx.Rows, er
 method DB.QueryRow func(ctx context.Context, sql string, args ...any) pgx.Row
 method Factory.Insert func(ctx context.Context, db DB, overrides ...func(*T)) (T, error)
 method Factory.Make func(overrides ...func(*T)) T
-method Feed.Fetch func(ctx context.Context, db DB, after bites.Opt[Cursor], limit Limit, args ...any) (Items[T], error)
+method Feed.Fetch func(ctx context.Context, db DB, after bites.Opt[Cursor], limit Limit, args ...any) (FeedPage[T], error)
 method Limit.Range func() (min, max int64)
 method Offset.Range func() (min, max int64)
-method Page.Fetch func(ctx context.Context, db DB, offset Offset, limit Limit, args ...any) (Counted[T], error)
+method Page.Fetch func(ctx context.Context, db DB, offset Offset, limit Limit, args ...any) (OffsetPage[T], error)
 method Query.All func(ctx context.Context, db DB, args ...any) ([]T, error)
 method Query.One func(ctx context.Context, db DB, args ...any) (T, error)
-method SortedFeed.Fetch func(ctx context.Context, db DB, sort S, after bites.Opt[Cursor], limit Limit, args ...any) (Items[T], error)
-method SortedFeed.Values func() []S
-method SortedPage.Fetch func(ctx context.Context, db DB, sort S, offset Offset, limit Limit, args ...any) (Counted[T], error)
-method SortedPage.Values func() []S
+method Sort.Values func() []Sort[P]
+method SortSpec.SortBy func() SortBy
+method SortedFeed.Fetch func(ctx context.Context, db DB, sort Sort[P], after bites.Opt[Cursor], limit Limit, args ...any) (FeedPage[T], error)
+method SortedPage.Fetch func(ctx context.Context, db DB, sort Sort[P], offset Offset, limit Limit, args ...any) (OffsetPage[T], error)
 method Statement.Exec func(ctx context.Context, db DB, args ...any) (int64, error)
+method Table.Delete func(ctx context.Context, db DB, key ...any) error
 method Table.Insert func(ctx context.Context, db DB, v T) (T, error)
 method Table.Update func(ctx context.Context, db DB, v T) (T, error)
 type ConstraintError struct
 type ConstraintKind string
-type Counted[T any] struct
 type Cursor string
 type DB interface
 type Event struct
 type Factory[T any] struct
+type FeedPage[T any] struct
 type Feed[T any] struct
 type Isolation string
-type Items[T any] struct
 type Limit int
 type Observer func(ctx context.Context, e Event)
 type Offset int
+type OffsetPage[T any] struct
 type Options struct
 type Order struct
 type Page[T any] struct
@@ -127,8 +130,11 @@ type SchemaIndex struct
 type SchemaTable struct
 type SchemaUnique struct
 type SeedFunc func(ctx context.Context, tx DB) error
-type SortedFeed[T any, S ~string] struct
-type SortedPage[T any, S ~string] struct
+type SortBy struct
+type SortSpec interface
+type Sort[P SortSpec] string
+type SortedFeed[T any, P SortSpec] struct
+type SortedPage[T any, P SortSpec] struct
 type Statement struct
 type Table[T any] struct
 type TxOptions struct

@@ -1,6 +1,6 @@
 # cache
 
-**The module that keeps typed values with a lifetime, counters and atomic locks in a Store (memory, Postgres or Redis), with a `Remember` that runs its function once per key at a time, serves a stale value while it refreshes, and bounds keys, values and time by default.**
+**The module that keeps typed values with a lifetime, counters and atomic locks in a Store (memory, Postgres or Redis), with a `Remember` that runs its function once per key at a time (across instances with `Exclusive`), serves a stale value while it refreshes, locks a holder can extend, and bounds keys, values and time by default.**
 
 **Guide:** [Caching and locks](../guide/caching.md) · **Design:** [Caching](../design/caching.md)
 
@@ -8,14 +8,14 @@
 
 ```go
 c := cache.New(cache.Options{Store: cache.NewMemory(cache.MemoryOptions{})})
-user, err := cache.Remember(ctx, c, "user:42", 5*time.Minute, func(ctx context.Context) (User, error) {
+user, err := c.Remember(ctx, "user:42", 5*time.Minute, func(ctx context.Context) (User, error) {
 	return loadUser(ctx, 42)
 })
 ```
 
 What to know before using it:
 
-- **Go does not allow a method a type parameter**, so what is typed is a function (`Get`, `Set`, `Remember`, with the `*Cache` first) and what is not is a method (`Forget`, `Increment`, `Lock`).
+- **Every call is a method of the `*Cache`.** The typed ones are generic methods: `Remember` infers its type from the function, `Set` from the value, and `Get` names it (`c.Get[User](ctx, "user:42")`).
 - **A `ttl` that is not positive is an error**: nothing is cached forever by leaving a number out.
 - **Values are encoded with `encoding/json`**, so `Remember` returns on a miss what it returns on a hit: the value as the cache holds it, decoded, never memory shared with another caller.
 - **An error is not cached; a value that means nothing is.** `Remember[*User]` returning `nil, nil` stores `null`.
@@ -96,29 +96,29 @@ const DefaultComputeTimeout = 30 * time.Second
 
 DefaultComputeTimeout is how long the function of a `Remember` may run when `Options.ComputeTimeout` is zero.
 
-### `cache.Get`
+### `cache.Cache.Get`
 
 ```go
-func Get[T any](ctx context.Context, c *Cache, key string) (T, bool, error)
+func (c *Cache) Get[T any](ctx context.Context, key string) (T, bool, error)
 ```
 
-Get returns the value cached under `key`, decoded as `T`, and whether there was one: a key that is missing or has ended is `(zero, false, nil)`. A stored value that does not decode as `T` is an error naming the key and `T`, and the entry is left as it is. A key that is empty, over the limit or not UTF-8, and a failure of the Store, are errors.
+Get returns the value cached under `key`, decoded as `T`, and whether there was one: a key that is missing or has ended is `(zero, false, nil)`. `T` is named at the call, `c.Get[User](ctx, "user:42")`, since nothing else says it. A stored value that does not decode as `T` is an error naming the key and `T`, and the entry is left as it is. A key that is empty, over the limit or not UTF-8, and a failure of the Store, are errors.
 
-### `cache.Set`
+### `cache.Cache.Set`
 
 ```go
-func Set[T any](ctx context.Context, c *Cache, key string, v T, ttl time.Duration) error
+func (c *Cache) Set[T any](ctx context.Context, key string, v T, ttl time.Duration) error
 ```
 
-Set caches `v` under `key` for `ttl`, replacing what was there. The value is encoded as JSON; one that cannot be, or whose encoding is over `MaxValueBytes`, is an error and nothing is stored. A `ttl` that is not positive is an error: `an entry lives a positive time, so give how long it may be served, such as 5*time.Minute`.
+Set caches `v` under `key` for `ttl`, replacing what was there; `T` is inferred from `v`, so the call is `c.Set(ctx, "user:42", u, time.Hour)`. The value is encoded as JSON; one that cannot be, or whose encoding is over `MaxValueBytes`, is an error and nothing is stored. A `ttl` that is not positive is an error: `an entry lives a positive time, so give how long it may be served, such as 5*time.Minute`.
 
-### `cache.Remember`
+### `cache.Cache.Remember`
 
 ```go
-func Remember[T any](ctx context.Context, c *Cache, key string, ttl time.Duration, fn func(ctx context.Context) (T, error), opts ...RememberOption) (T, error)
+func (c *Cache) Remember[T any](ctx context.Context, key string, ttl time.Duration, fn func(ctx context.Context) (T, error), opts ...RememberOption) (T, error)
 ```
 
-Remember returns the value cached under `key`, or computes it with `fn`, caches it for `ttl` and returns it. `fn` is run once per key at a time in this process, however many callers miss at once: the others wait for that run and get its value, each decoded into a value of its own. Across instances every one that misses runs it once; take a [`Lock`](#cachecachelock) around `Remember` when `fn` must not run on two at once.
+Remember returns the value cached under `key`, or computes it with `fn`, caches it for `ttl` and returns it; `T` is inferred from `fn`. `fn` is run once per key at a time in this process, however many callers miss at once: the others wait for that run and get its value, each decoded into a value of its own. Across instances every one that misses runs it once, unless the call gives [`Exclusive`](#cacheexclusive), which runs it on one instance at a time.
 
 `fn` runs on a context that keeps the caller's values (the app's clock, a trace) and that no caller can cancel, bounded by `Options.ComputeTimeout`, so a client that disconnects does not fail the callers waiting on its run; each caller waits only until its own `ctx` ends and then gets its error (`cache: waiting for the value of "k": context canceled`), and the run goes on and fills the cache. A panic in `fn` is an error returned to the callers (`the function given to Remember panicked: <value>`) and a log with the stack. An error from `fn` is returned to the callers waiting for it and is not cached. An entry that does not decode as `T` is logged at Warn and replaced. With `StaleFor`, a value past its `ttl` and inside the stale window is returned at once and refreshed once in the background; a failed refresh is logged and the stale value is served until its window ends.
 
@@ -128,7 +128,7 @@ Remember returns the value cached under `key`, or computes it with `fn`, caches 
 type RememberOption func(*rememberOptions)
 ```
 
-RememberOption changes what `Remember` does. The one there is is `StaleFor`.
+RememberOption changes what `Remember` does: `StaleFor`, `Exclusive`, or both.
 
 ### `cache.StaleFor`
 
@@ -137,6 +137,16 @@ func StaleFor(d time.Duration) RememberOption
 ```
 
 StaleFor lets `Remember` serve a value that has outlived its `ttl` for up to `d` longer while one refresh runs in the background. The entry is kept for `ttl` plus `d`. Give every call for one key the same `d`: a `Get`, or a `Remember` without `StaleFor`, treats the stale window as live time. A negative `d` is an error: `StaleFor is -1s: give a positive duration, or leave StaleFor out`.
+
+### `cache.Exclusive`
+
+```go
+func Exclusive(wait time.Duration) RememberOption
+```
+
+Exclusive makes a miss run the function on one instance at a time across every instance that shares the Store, not only once per process. The run takes a lock on the key in the Store (apart from `Cache.Lock` of the same name) for `ComputeTimeout`, runs the function and stores its value, and gives the lock back. An instance that finds the lock held never runs the function: it reads the Store, every 10 ms growing to 250 ms, for up to `wait` (real time), and returns the value once it is there, or takes the lock itself when the holder gave it back without a value (its function failed). When `wait` ends with neither, `Remember` returns an error that satisfies `errors.Is(err, ErrLocked)`: `cache: the value of "k" is being computed on another instance (Exclusive) and was not stored before the wait of 100ms ended, so the function was not run here: give Exclusive a longer wait`. Zero looks once. A negative `wait` is an error: `Exclusive's wait is -1s: give how long to wait for another instance's value, or zero to look once`.
+
+It costs a round trip to the Store for the lock on every miss. The function's context ends no later than the lock, so a function that returns when its context ends never runs beside another instance's; one that ignores its context may, and the release then logs at Warn that the lock was lost. The lock is the one of the spec `specs/cache-lock`, and the waiting is held by `cachetest.TestLock`.
 
 ### `cache.Cache.Forget`
 
@@ -152,7 +162,7 @@ Forget removes the value or counter under `key` and says whether there was one. 
 func (c *Cache) Increment(ctx context.Context, key string, delta int64, ttl time.Duration) (int64, error)
 ```
 
-Increment adds `delta` (negative to decrement) to the counter under `key` and returns the new number, atomically across every instance that shares the Store. A key with no counter starts at zero and lives `ttl` from now; a counter that exists keeps the end it had, so `ttl` is the window that opens at the first increment and is not pushed away by the next ones. Read a counter with `Get[int64]`. A key that holds a value that is not an integer, and a sum that overflows an int64, are errors that change nothing.
+Increment adds `delta` (negative to decrement) to the counter under `key` and returns the new number, atomically across every instance that shares the Store. A key with no counter starts at zero and lives `ttl` from now; a counter that exists keeps the end it had, so `ttl` is the window that opens at the first increment and is not pushed away by the next ones. Read a counter with `c.Get[int64]`. A key that holds a value that is not an integer, and a sum that overflows an int64, are errors that change nothing.
 
 ### `cache.Cache.Lock`
 
@@ -160,9 +170,9 @@ Increment adds `delta` (negative to decrement) to the counter under `key` and re
 func (c *Cache) Lock(ctx context.Context, key string, ttl, wait time.Duration) (*Lock, error)
 ```
 
-Lock acquires the lock named `key` for `ttl` and returns it, or an error that satisfies `errors.Is(err, ErrLocked)` when another holder has it for the whole of `wait`. One holder at a time has a lock across every instance that shares the Store: the acquisition is one atomic `Add` of a random token, and `Release` removes the lock only while it still holds that token ([spec](../../specs/cache-lock/README.md)).
+Lock acquires the lock named `key` for `ttl` and returns it, or an error that satisfies `errors.Is(err, ErrLocked)` when another holder has it for the whole of `wait`. One holder at a time has a lock across every instance that shares the Store: the acquisition is one atomic `Add` of a random token, and `Extend` and `Release` change the lock only while it still holds that token ([spec](../../specs/cache-lock/README.md)).
 
-`wait` is required, in real time: zero tries once and gives up; a positive wait polls, every 10 ms growing to 250 ms, until the lock is free, the wait is over or `ctx` ends (then its error, not `ErrLocked`). `ttl` is how long the lock holds if its holder never releases: a lock whose work takes longer is taken by the next caller while the work still runs, and `Release` then returns `ErrLockLost`, so make `ttl` longer than the longest the work can take. A negative `wait` and a `ttl` that is not positive are errors. A lock is a name apart from the values: `Lock("user:42")` never reads as `Get("user:42")`.
+`wait` is required, in real time: zero tries once and gives up; a positive wait polls, every 10 ms growing to 250 ms, until the lock is free, the wait is over or `ctx` ends (then its error, not `ErrLocked`). `ttl` is how long the lock holds if its holder never releases: a lock whose work takes longer is taken by the next caller while the work still runs, and `Extend` and `Release` then return `ErrLockLost`, so make `ttl` longer than the longest the work can take, or call `Extend` before it ends. A negative `wait` and a `ttl` that is not positive are errors. A lock is a name apart from the values: `Lock("user:42")` never reads as `Get("user:42")`, and apart from the lock of a `Remember` with `Exclusive` of the same key.
 
 ### `cache.Lock`
 
@@ -170,7 +180,7 @@ Lock acquires the lock named `key` for `ttl` and returns it, or an error that sa
 type Lock struct { /* unexported */ }
 ```
 
-Lock is a lock a Cache holds for one caller, from `Cache.Lock`. It is safe to call from several goroutines.
+Lock is a lock a Cache holds for one caller, from `Cache.Lock`; extend it with `Extend` while the work goes on and give it back with `Release`. It is safe to call from several goroutines.
 
 ### `cache.Lock.Token`
 
@@ -179,6 +189,14 @@ func (l *Lock) Token() string
 ```
 
 Token is the random text this holder stored, which only it knows: log it to follow one lock in the Store.
+
+### `cache.Lock.Extend`
+
+```go
+func (l *Lock) Extend(ctx context.Context, ttl time.Duration) error
+```
+
+Extend makes the lock end `ttl` from now, for work that turned out longer than the ttl it was taken with: call it before the lock ends, as often as the work needs. It is `Store.ExtendIf` of the token, so it changes the lock only while the Store still holds this holder's token and the lock has not ended: a holder whose ttl ran out never brings back a lock that ended, nor extends the lock of the one that took it after. When the lock is no longer this holder's (it ended, was released, or another holder has it), nothing changes and the error satisfies `errors.Is(err, ErrLockLost)` (`cache: extend lock "job": it ended before Extend and is free or held by another holder`, or `it was released`): stop the work, since another holder may be doing it now. The ttl is from now, not added to what was left. A `ttl` that is not positive is an error.
 
 ### `cache.Lock.Release`
 
@@ -202,7 +220,7 @@ ErrLocked is the error, found with `errors.Is`, of a `Lock` that could not be ac
 var ErrLockLost = errors.New("cache: the lock was no longer held by this holder")
 ```
 
-ErrLockLost is the error, found with `errors.Is`, of a `Release` that found the lock no longer its own: its `ttl` ended, and the key was free or another holder had taken it.
+ErrLockLost is the error, found with `errors.Is`, of an `Extend` or a `Release` that found the lock no longer its own: its `ttl` ended, and the key was free or another holder had taken it (or, for `Extend`, the lock was released).
 
 ### `cache.Store`
 
@@ -213,13 +231,16 @@ type Store interface {
 	Add(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error)
 	Delete(ctx context.Context, key string) (bool, error)
 	DeleteIf(ctx context.Context, key string, value []byte) (bool, error)
+	ExtendIf(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error)
 	Increment(ctx context.Context, key string, delta int64, ttl time.Duration) (int64, error)
 }
 ```
 
 Store is where a Cache keeps its bytes. It knows keys, bytes and time, and nothing of types. Every method is safe for concurrent use, and every method that changes a key is atomic for that key across every instance that shares the Store. Every method judges an entry with `bites.Now(ctx)`, never the clock of the database or the server. A `ttl` that is not positive is an error. A call with a done `ctx` changes nothing and returns its error. An error is an infrastructure failure, never "not found" or "not acquired".
 
-`Get` returns the live entry, and `(Entry{}, false, nil)` for none. `Set` replaces what the key held. `Add` sets the key only when no live entry holds it, and of any number of callers racing exactly one gets true. `Delete` says whether a live entry was removed. `DeleteIf` removes the key only when its live entry holds exactly `value`, and is how a lock is released by its owner and by no one else. `Increment` adds to the integer under the key, stored as decimal text, starting an absent or expired key at the delta with the new `ttl` and keeping the end of a live one. Test an implementation with [`cachetest.TestStore`](#cachetestteststore) and [`cachetest.TestLock`](#cachetesttestlock).
+`Get` returns the live entry, and `(Entry{}, false, nil)` for none. `Set` replaces what the key held. `Add` sets the key only when no live entry holds it, and of any number of callers racing exactly one gets true. `Delete` says whether a live entry was removed. `DeleteIf` removes the key only when its live entry holds exactly `value`, and is how a lock is released by its owner and by no one else. `ExtendIf` makes the live entry end `ttl` from now only when it holds exactly `value`, keeping the value; a different value, a missing key and an entry that ended are `(false, nil)` and change nothing, so an entry that ended is never brought back: it is how a lock's holder extends its own lease. `Increment` adds to the integer under the key, stored as decimal text, starting an absent or expired key at the delta with the new `ttl` and keeping the end of a live one. Test an implementation with [`cachetest.TestStore`](#cachetestteststore) and [`cachetest.TestLock`](#cachetesttestlock).
+
+The seven methods are the whole interface and it does not grow: a capability added after v0.1.0 (a batch read, a touch) is an optional interface of its own that a Store may implement and the Cache looks for, so a Store written today keeps compiling ([ADR 0105](../adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md)).
 
 ### `cache.Entry`
 
@@ -309,7 +330,7 @@ TestStore checks a `cache.Store` against the contract of its doc comment, one su
 func TestLock(t *testing.T, newStore func(t *testing.T) cache.Store)
 ```
 
-TestLock holds a Store to the rule of the spec `specs/cache-lock` through `Cache.Lock`: at most one instance inside its lease on a moving clock, a `Release` that never removes another holder's lock, `ErrLockLost` for a lock that ended, and a waiting `Lock` that takes the lock once it is free.
+TestLock holds a Store to the rule of the spec `specs/cache-lock` through `Cache.Lock`: at most one instance inside its lease on a moving clock with the holder extending at random, a `Release` that never removes and an `Extend` that never extends another holder's lock, an `Extend` after the ttl that never brings the lock back, `ErrLockLost` for a lock that ended, a waiting `Lock` that takes the lock once it is free, and a `Remember` with `Exclusive` that runs its function on one of three instances.
 
 ### `cachetest.Context`
 

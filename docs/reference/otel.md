@@ -4,13 +4,13 @@
 
 **Guide:** [observability](../guide/observability.md#opentelemetry) · **Design:** [observability](../design/observability.md)
 
-`github.com/nevindra/bites/modules/otel` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of OpenTelemetry. It depends on `go.opentelemetry.io/otel` and `go.opentelemetry.io/otel/trace` at v1.47.0; the SDK that samples and exports is the application's. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/otel && go test ./...`. The decision is [ADR 0063](../adr/0063-opentelemetry-is-a-module-whose-observer-records-the-server-span-and-names-it-to-the-core.md).
+`github.com/nevindra/bites/modules/otel` is a module of its own, and its package is named `otelbites`, so an application that sets up the SDK imports `go.opentelemetry.io/otel` as `otel` and this one as `otelbites`, with no alias; it is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of OpenTelemetry. It depends on `go.opentelemetry.io/otel` and `go.opentelemetry.io/otel/trace` at v1.47.0; the SDK that samples and exports is the application's. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/otel && go test ./...`. The decision is [ADR 0063](../adr/0063-opentelemetry-is-a-module-whose-observer-records-the-server-span-and-names-it-to-the-core.md).
 
 ```go
-app := bites.New(bites.WithObserver(otel.Tracing(otel.Config{TracerProvider: tp}), bites.AccessLog()))
+app := bites.New(bites.WithObserver(otelbites.Tracing(otelbites.Config{TracerProvider: tp}), bites.AccessLog()))
 ```
 
-### `otel.Tracing`
+### `otelbites.Tracing`
 
 ```go
 func Tracing(cfg Config) bites.Observer
@@ -20,17 +20,18 @@ Tracing returns the [Observer](./observability.md#observer) that records one ser
 
 Allocations, the module's and not the core's: 7 a request more than without it with the no-op provider, 11 with the SDK sampling nothing, 16 with the SDK sampling and recording ([ADR 0063](../adr/0063-opentelemetry-is-a-module-whose-observer-records-the-server-span-and-names-it-to-the-core.md) has the run).
 
-### `otel.Config`
+### `otelbites.Config`
 
 ```go
 type Config struct {
 	TracerProvider trace.TracerProvider
+	Skip           func(bites.Request) bool
 }
 ```
 
-`TracerProvider` makes the tracer; `otel.GetTracerProvider()` of OpenTelemetry, the global one, when nil.
+`TracerProvider` makes the tracer; `otel.GetTracerProvider()` of OpenTelemetry, the global one, when nil. `Skip`, when not nil, is asked at the start of every request, and a request it returns true for gets no span: no work is done for it and its trace is left as the core read it. It sees what is known before the router has run, the method, the path and the headers, not the route, so match a probe or a scrape by path (`func(r bites.Request) bool { return r.Path() == "/metrics" }`); keep it a comparison, since it runs on every request. Nil records a span for every request the app observes. The answers of `WithHealth` are never observed, so they need no `Skip`.
 
-### `otel.ScopeName`
+### `otelbites.ScopeName`
 
 ```go
 const ScopeName = "github.com/nevindra/bites/modules/otel"

@@ -418,7 +418,7 @@ func TestARevokedOwnerIsSignedOutOnTheNextRequestThroughBites(t *testing.T) {
 		Path struct{ User string }
 	}) (bites.NoContent, error) {
 		c, err := in.S.Renew(ctx, Login{UserID: in.Path.User})
-		return bites.NoContent{Cookies: []bites.Cookie{c}}, err
+		return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
 	})
 	app.Get("/me", func(_ context.Context, in struct{ S bites.Session[Login] }) (string, error) {
 		if in.S.IsNew() {
@@ -529,7 +529,7 @@ func TestTheServiceSweepsOnTheAppClock(t *testing.T) {
 	t.Fatal("the Service did not sweep a row that expired on the app's clock")
 }
 
-func TestATransactionOnTheCtxHoldsTheSessionChangesUntilItCommits(t *testing.T) {
+func TestAStoreBoundToATransactionHoldsTheSessionChangesUntilItCommits(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, pgsession.Options{})
 	exp := time.Now().Add(time.Hour)
@@ -542,17 +542,17 @@ func TestATransactionOnTheCtxHoldsTheSessionChangesUntilItCommits(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	txc := pgsession.WithTx(ctx, tx)
-	if n, err := st.DeleteOwner(txc, "ana", "a1"); err != nil || n != 2 {
+	bound := st.On(tx)
+	if n, err := bound.DeleteOwner(ctx, "ana", "a1"); err != nil || n != 2 {
 		t.Fatalf("DeleteOwner in the transaction = %d, %v", n, err)
 	}
-	if err := st.SaveOwned(txc, "a4", "ana", []byte("a4"), exp); err != nil {
+	if err := bound.SaveOwned(ctx, "a4", "ana", []byte("a4"), exp); err != nil {
 		t.Fatal(err)
 	}
-	if _, found, _ := st.Load(txc, "a2"); found {
+	if _, found, _ := bound.Load(ctx, "a2"); found {
 		t.Fatal("the transaction does not see its own delete")
 	}
-	if _, found, _ := st.Load(txc, "a4"); !found {
+	if _, found, _ := bound.Load(ctx, "a4"); !found {
 		t.Fatal("the transaction does not see its own save")
 	}
 	if _, found, _ := st.Load(ctx, "a2"); !found {
@@ -574,11 +574,14 @@ func TestATransactionOnTheCtxHoldsTheSessionChangesUntilItCommits(t *testing.T) 
 	}
 
 	tx, _ = pool.Begin(ctx)
-	if n, err := st.DeleteOwner(pgsession.WithTx(ctx, tx), "ana", "a1"); err != nil || n != 2 {
+	if n, err := st.On(tx).DeleteOwner(ctx, "ana", "a1"); err != nil || n != 2 {
 		t.Fatalf("DeleteOwner = %d, %v", n, err)
 	}
-	if err := st.Delete(pgsession.WithTx(ctx, tx), "b1"); err != nil {
+	if err := st.On(tx).Delete(ctx, "b1"); err != nil {
 		t.Fatal(err)
+	}
+	if ok, err := st.On(tx).Touch(ctx, "a1", exp.Add(time.Hour)); err != nil || !ok {
+		t.Fatalf("Touch in the transaction = %v, %v", ok, err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
@@ -590,20 +593,20 @@ func TestATransactionOnTheCtxHoldsTheSessionChangesUntilItCommits(t *testing.T) 
 	}
 }
 
-func TestACallOnTheCtxOfAnEndedTransactionIsTheWrappedPgxErrorAndNeverFallsBackToThePool(t *testing.T) {
+func TestACallOnAStoreBoundToAnEndedTransactionIsTheWrappedPgxErrorAndNeverFallsBackToThePool(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, pgsession.Options{})
 	st.SaveOwned(ctx, "a1", "ana", []byte("x"), time.Now().Add(time.Hour))
 	tx, _ := pool.Begin(ctx)
-	txc := pgsession.WithTx(ctx, tx)
+	bound := st.On(tx)
 	tx.Rollback(ctx)
-	if _, _, err := st.Load(txc, "a1"); !errors.Is(err, pgx.ErrTxClosed) || !strings.HasPrefix(err.Error(), "pgsession: load: ") {
+	if _, _, err := bound.Load(ctx, "a1"); !errors.Is(err, pgx.ErrTxClosed) || !strings.HasPrefix(err.Error(), "pgsession: load: ") {
 		t.Fatalf("Load = %v", err)
 	}
-	if err := st.Save(txc, "a2", nil, time.Now()); !errors.Is(err, pgx.ErrTxClosed) {
+	if err := bound.Save(ctx, "a2", nil, time.Now()); !errors.Is(err, pgx.ErrTxClosed) {
 		t.Fatalf("Save = %v", err)
 	}
-	if _, err := st.DeleteOwner(txc, "ana", ""); !errors.Is(err, pgx.ErrTxClosed) {
+	if _, err := bound.DeleteOwner(ctx, "ana", ""); !errors.Is(err, pgx.ErrTxClosed) {
 		t.Fatalf("DeleteOwner = %v", err)
 	}
 	if _, found, _ := st.Load(ctx, "a1"); !found {
@@ -611,7 +614,7 @@ func TestACallOnTheCtxOfAnEndedTransactionIsTheWrappedPgxErrorAndNeverFallsBackT
 	}
 }
 
-func TestACtxCanCarryAConnectionInsteadOfATransaction(t *testing.T) {
+func TestAStoreCanBeBoundToAConnectionInsteadOfATransaction(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, pgsession.Options{})
 	conn, err := pool.Acquire(ctx)
@@ -619,28 +622,29 @@ func TestACtxCanCarryAConnectionInsteadOfATransaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Release()
-	cc := pgsession.WithTx(ctx, conn)
-	if err := st.Save(cc, "a", []byte("x"), time.Now().Add(time.Hour)); err != nil {
+	bound := st.On(conn)
+	if err := bound.Save(ctx, "a", []byte("x"), time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if _, found, err := st.Load(cc, "a"); err != nil || !found {
+	if _, found, err := bound.Load(ctx, "a"); err != nil || !found {
 		t.Fatalf("Load on a connection = %v, %v", found, err)
 	}
 }
 
-func TestWithTxRefusesANilQuerierAndSaysWhatToGive(t *testing.T) {
+func TestOnRefusesANilDBAndSaysWhatToGive(t *testing.T) {
 	t.Parallel()
+	st, _ := newStore(t, pgsession.Options{})
 	defer func() {
 		r := fmt.Sprint(recover())
-		if !strings.Contains(r, "pgsession.WithTx: q is nil: give the application's pgx.Tx") {
+		if !strings.Contains(r, "pgsession.Store.On: db is nil: give the application's transaction") {
 			t.Fatalf("panic = %q", r)
 		}
 	}()
-	pgsession.WithTx(ctx, nil)
-	t.Fatal("WithTx(nil) did not panic")
+	st.On(nil)
+	t.Fatal("On(nil) did not panic")
 }
 
-func TestAPasswordChangeEndsTheOtherSessionsOnlyWhenItsTransactionCommits(t *testing.T) {
+func TestAPasswordChangeEndsTheSessionsOnlyWhenItsTransactionCommitsAndTheCallerStaysSignedIn(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, pgsession.Options{})
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
@@ -652,25 +656,30 @@ func TestAPasswordChangeEndsTheOtherSessionsOnlyWhenItsTransactionCommits(t *tes
 		Path struct{ User string }
 	}) (bites.NoContent, error) {
 		c, err := in.S.Renew(ctx, Login{UserID: in.Path.User})
-		return bites.NoContent{Cookies: []bites.Cookie{c}}, err
+		return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
 	})
 	app.Post("/password/{outcome}", func(ctx context.Context, in struct {
 		S    bites.Session[Login]
 		Path struct{ Outcome string }
-	}) (int, error) {
+	}) (bites.NoContent, error) {
 		tx, err := pool.Begin(ctx)
 		if err != nil {
-			return 0, err
+			return bites.NoContent{}, err
 		}
 		defer tx.Rollback(ctx)
-		n, err := in.S.RevokeOthers(pgsession.WithTx(ctx, tx))
-		if err != nil {
-			return 0, err
+		// every session of the owner ends in the transaction, this one too: the caller is signed in
+		// again with a new session once the transaction has committed
+		if _, err := st.On(tx).DeleteOwner(ctx, in.S.Value.UserID, ""); err != nil {
+			return bites.NoContent{}, err
 		}
-		if in.Path.Outcome == "commit" {
-			err = tx.Commit(ctx)
+		if in.Path.Outcome != "commit" {
+			return bites.NoContent{}, nil
 		}
-		return n, err
+		if err := tx.Commit(ctx); err != nil {
+			return bites.NoContent{}, err
+		}
+		c, err := in.S.Renew(ctx, in.S.Value)
+		return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
 	})
 	app.Get("/me", func(_ context.Context, in struct{ S bites.Session[Login] }) (string, error) {
 		if in.S.IsNew() {
@@ -683,25 +692,27 @@ func TestAPasswordChangeEndsTheOtherSessionsOnlyWhenItsTransactionCommits(t *tes
 		sc := srv.Do(bitetest.Request{Method: "POST", Target: "/login/ana"}).Get("set-cookie")
 		return strings.SplitN(sc, ";", 2)[0]
 	}
-	do := func(method, target, cookie string) string {
+	do := func(method, target, cookie string) (string, string) {
 		r := srv.Do(bitetest.Request{Method: method, Target: target, Header: map[string][]string{"Cookie": {cookie}}})
-		return strings.Trim(r.Text(), `"`)
+		return strings.Trim(r.Text(), `"`), strings.SplitN(r.Get("set-cookie"), ";", 2)[0]
 	}
 	laptop, phone := login(), login()
-	if got := do("POST", "/password/rollback", laptop); got != "1" {
-		t.Fatalf("RevokeOthers in the transaction = %q; want 1", got)
-	}
-	if do("GET", "/me", phone) != "ana" {
+	do("POST", "/password/rollback", laptop)
+	if got, _ := do("GET", "/me", phone); got != "ana" {
 		t.Fatal("the other session ended although the transaction rolled back")
 	}
-	if got := do("POST", "/password/commit", laptop); got != "1" {
-		t.Fatalf("RevokeOthers in the transaction = %q; want 1", got)
+	if got, _ := do("GET", "/me", laptop); got != "ana" {
+		t.Fatal("the session ended although the transaction rolled back")
 	}
-	if do("GET", "/me", phone) != "anonymous" {
+	_, fresh := do("POST", "/password/commit", laptop)
+	if got, _ := do("GET", "/me", phone); got != "anonymous" {
 		t.Fatal("the other session survived a committed transaction")
 	}
-	if do("GET", "/me", laptop) != "ana" {
-		t.Fatal("the session that changed the password was ended")
+	if got, _ := do("GET", "/me", laptop); got != "anonymous" {
+		t.Fatal("the old session of the caller survived a committed transaction")
+	}
+	if got, _ := do("GET", "/me", fresh); got != "ana" {
+		t.Fatalf("the caller is not signed in with the new session: %q", got)
 	}
 }
 
@@ -711,7 +722,7 @@ func TestTheServiceIsNamedByItsTableSoTwoTablesRegisterAndTwoStoresOfOneTableSha
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	if got := pgsession.New(pgsession.Options{DB: pool}).Service().Name; got != "pgsession/"+pgsession.DefaultTable {
+	if got := pgsession.New(pgsession.Options{DB: pool}).Service().Name; got != "pgsession/bites_sessions" {
 		t.Fatalf("the default table's Service is named %q", got)
 	}
 	a := pgsession.New(pgsession.Options{DB: pool, Table: "t_a"}).Service().Name

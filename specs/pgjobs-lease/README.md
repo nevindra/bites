@@ -2,9 +2,11 @@
 
 **JobLease.tla models one job of `modules/pgjobs` taken by successive runs under a lease, the handler's own transaction fenced with `Job.Fence` or completed with `Job.Complete`, and the writes that end an attempt guarded by the claim ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 9074bcd (2026-12-03)
+Last verified against the code: 2e9ce09 (2026-12-03)
 
-Sources: `modules/pgjobs/pgjobs.go` (buildQueries), `modules/pgjobs/service.go` (Client.claim, Client.record, Client.rescue, runner.beat), `modules/pgjobs/kind.go` (Job.Fence, Job.Complete), `modules/pgjobs/admin.go` (Client.Cancel)
+The queue type was renamed from Client to Queue and a job id is the standard library uuid.UUID (the conformance test uses both); the statements, the claim, the fence and the record did not change.
+
+Sources: `modules/pgjobs/pgjobs.go` (buildQueries), `modules/pgjobs/service.go` (Queue.claim, Queue.record, Queue.rescue, runner.beat), `modules/pgjobs/kind.go` (Job.Fence, Job.Complete), `modules/pgjobs/admin.go` (Queue.Cancel)
 
 ## What it models
 
@@ -12,15 +14,15 @@ One job's row (`state`, `attempt`, `claim`, whether its lease has run out, which
 
 | Action | Code |
 |---|---|
-| `Claim` | `Client.claim`: the claim statement counts the attempt and writes a new token and lease |
+| `Claim` | `Queue.claim`: the claim statement counts the attempt and writes a new token and lease |
 | `Heartbeat(r)` | `runner.beat`: extends the lease of a row that still carries the run's claim; FOR KEY SHARE does not make it wait |
 | `Expire` | time passing with no heartbeat: a slow handler, a lost connection, a dead instance |
-| `Rescue` | `Client.rescue`: an expired running job is available again, or failed on its last attempt; `FOR UPDATE SKIP LOCKED` passes over a held row |
+| `Rescue` | `Queue.rescue`: an expired running job is available again, or failed on its last attempt; `FOR UPDATE SKIP LOCKED` passes over a held row |
 | `BeginTx(r)`, `Commit(r)` | the handler's transaction and its write to the application's table |
 | `Fence(r)` | `Job.Fence`: `SELECT ... FOR KEY SHARE` under the claim |
 | `Complete(r)` | `Job.Complete`: the `completeIn` UPDATE in the handler's transaction |
-| `Cancel` | `Client.Cancel`: `queries.cancel`, whose sub-select locks the row `FOR UPDATE` and so waits for a fence or a completion not yet committed |
-| `RecordDone(r)`, `RecordError(r)`, `RecordSnooze(r)` | `Client.record` with `queries.complete`, `retry` or `fail`, `snooze`; an error or a snooze also after the handler's transaction committed |
+| `Cancel` | `Queue.Cancel`: `queries.cancel`, whose sub-select locks the row `FOR UPDATE` and so waits for a fence or a completion not yet committed |
+| `RecordDone(r)`, `RecordError(r)`, `RecordSnooze(r)` | `Queue.record` with `queries.complete`, `retry` or `fail`, `snooze`; an error or a snooze also after the handler's transaction committed |
 | `Crash(r)` | the instance dies: its transaction rolls back and nothing is recorded |
 
 The properties are the promises of ADR 0095: `NoStaleWrite` (a fenced write never lands from a run that no longer holds the job), `EndedOnlyByItsRun` (only the run whose claim the row carries ends an attempt), `EffectOnce` (with `Job.Complete` the write lands once), `AttemptsBounded`, and `CompletedStaysCompleted`.
@@ -50,7 +52,7 @@ Each plant has a mutation of the code in `mutations.json`, and the conformance t
 
 ## Conformance
 
-`conform_test.go` drives the real queue on Postgres through each planted run above and through seeded random orders, records the row after each step (`state`, `attempt`, `claim` as the run's number, `effects`, and `expired` while the job runs), and checks the recording with `everystate conform` against the configuration with its plants TRUE. It uses only what pgjobs exports: `Client.Work` on a goroutine per run, a handler held on a channel, `Options.Clock` advanced past the lease, and a second `Client` with no kinds registered, whose `Work` takes back expired leases and claims nothing. `Work` sends no heartbeat, so `Heartbeat` is checked by the model only. A `Cancel` that waits for a transaction holding the row is left pending; the `Commit` or `Crash` that ends that transaction is recorded with only what the Cancel does not change (`attempt`, `effects`), since the Cancel runs before the row can be read, and the Cancel is recorded after it, as the model takes it. Where the model's run for a planted bug goes on and the code refuses (a `Fence` that returns `ErrLost`, a rescue that passes over a held row), the test records what the code did, as an application's handler would: the run returns its error.
+`conform_test.go` drives the real queue on Postgres through each planted run above and through seeded random orders, records the row after each step (`state`, `attempt`, `claim` as the run's number, `effects`, and `expired` while the job runs), and checks the recording with `everystate conform` against the configuration with its plants TRUE. It uses only what pgjobs exports: `Queue.Work` on a goroutine per run, a handler held on a channel, `Options.Clock` advanced past the lease, and a second `Queue` with no kinds registered, whose `Work` takes back expired leases and claims nothing. `Work` sends no heartbeat, so `Heartbeat` is checked by the model only. A `Cancel` that waits for a transaction holding the row is left pending; the `Commit` or `Crash` that ends that transaction is recorded with only what the Cancel does not change (`attempt`, `effects`), since the Cancel runs before the row can be read, and the Cancel is recorded after it, as the model takes it. Where the model's run for a planted bug goes on and the code refuses (a `Fence` that returns `ErrLost`, a rescue that passes over a held row), the test records what the code did, as an application's handler would: the run returns its error.
 
 ## How to run it
 

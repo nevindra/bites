@@ -101,7 +101,7 @@ type ConcurrencyStats struct {
 // reason; errors.Is(err, ErrShed) finds it in an Outcome. A slot is released when the chain
 // inside the limiter returns, a panic included.
 //
-// A Stream or SSE that a handler returns runs after the chain has returned (ADR 0030), so it is
+// A Stream or Events that a handler returns runs after the chain has returned (ADR 0030), so it is
 // not counted: the limit bounds the time to produce the stream.
 //
 // Give a limiter to one app: its waiting requests are told of Shutdown through the app they were

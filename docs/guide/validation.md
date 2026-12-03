@@ -181,7 +181,8 @@ Content-Type: application/problem+json
 - a `Validate` whose type is not `func() error`;
 - a `Validate` with a pointer receiver, because an Input is taken by value and it would never be found;
 - a `Validate` on a section (`Body`, `Query` and the rest), which would never be called;
-- a field with a tag another framework reads for a rule or a place (`validate`, `binding`, `minLength`, `query` and the rest, listed under [Coming from Fiber or Gin](#coming-from-fiber-or-gin)), because bites would ignore it and the rule would not hold.
+- a field with a tag another framework reads for a rule or a place (`validate`, `binding`, `minLength`, `query` and the rest, listed under [Coming from Fiber or Gin](#coming-from-fiber-or-gin)), because bites would ignore it and the rule would not hold;
+- a method whose name is one edit from a rule's and whose shape is the rule's (`func (Slug) Lenght() (min, max int)`, `Item() (min, max int)` on a slice), because a rule is found by its name and the misspelled one would be read as nothing; the message says `did you mean Length?`. A method of another shape, `Item(i int) string` or `Value() (driver.Value, error)`, is yours and is left alone ([the reference](../reference/input.md#a-method-one-edit-from-a-rules-name)).
 
 ## What it does not do
 
@@ -215,7 +216,7 @@ POST /users: CreateUser.Body.Name has a validate tag, which bites does not read,
 | `oneof=admin member` | An enum: a named string type with [`Values`](../reference/input.md#values-method) |
 | `regexp` or a pattern | `Pattern() string` on a named string type, within the subset above |
 | `eqfield`, `gtfield`, `required_with` and the other cross-field tags | The Input's `Validate`, returning `bites.Invalid("body.end", "must be after body.start")` |
-| `min=1,max=8` on a comma-separated list | the same `Items`, on a named type of [`CSV[T]`](../reference/input.md#csv) that repeats its `CommaSeparated()` marker |
+| `min=1,max=8` on a comma-separated list | the same `Items`, on the named slice type whose [`CommaSeparated`](../reference/input.md#commaseparated-method) returns true |
 | `dive` | Nothing to write: a list of a named element type checks each element with that type's rule, and a nested struct is checked field by field |
 
 <!-- compiles: decls -->

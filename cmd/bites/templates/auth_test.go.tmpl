@@ -100,7 +100,7 @@ func TestAnEmailWithNoAccountGetsTheSame401AsAWrongPasswordAndTakesAsLong(t *tes
 	if wrong.Status != 401 || bitetest.JSON[problem](t, wrong) != bitetest.JSON[problem](t, unknown) {
 		t.Fatalf("a wrong password: %d %s\nno account: %d %s", wrong.Status, wrong.Text(), unknown.Status, unknown.Text())
 	}
-	// Without CheckNone an unknown email is answered in a query's time, far less than a hash's.
+	// Without the check against an empty hash an unknown email is answered in a query's time, far less than a hash's.
 	if unknownTook < wrongTook/4 {
 		t.Fatalf("no account took %v and a wrong password %v: the answer tells them apart", unknownTook, wrongTook)
 	}

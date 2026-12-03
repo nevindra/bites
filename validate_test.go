@@ -548,16 +548,22 @@ type Stage string
 
 func (Stage) Values() []Stage { return []Stage{"won", "lost", "open"} }
 
-type Stages bites.CSV[Stage]
+type Stages []Stage
 
-func (Stages) CommaSeparated()       {}
+func (Stages) CommaSeparated() bool  { return true }
 func (Stages) Items() (min, max int) { return 1, 2 }
+
+// commaList is a list read as one comma-separated value, of any element: the tests' own named
+// type that states the rule, as an application's does.
+type commaList[T any] []T
+
+func (commaList[T]) CommaSeparated() bool { return true }
 
 type CSVIn struct {
 	Query struct {
-		Stage bites.CSV[Stage]
-		IDs   bites.Opt[bites.CSV[int]]
-		Name  bites.CSV[bites.NonEmpty]
+		Stage commaList[Stage]
+		IDs   bites.Opt[commaList[int]]
+		Name  commaList[bites.NonEmpty]
 	}
 }
 
@@ -626,7 +632,7 @@ func TestACSVKeySentTwiceIsA400SentMoreThanOnce(t *testing.T) {
 }
 
 type CSVHeaderIn struct {
-	Header struct{ XIDs bites.CSV[int] }
+	Header struct{ XIDs commaList[int] }
 	Query  struct{ Stage Stages }
 }
 

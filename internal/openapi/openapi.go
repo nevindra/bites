@@ -74,9 +74,6 @@ type Options struct {
 	// type to describe instead. The app uses it to see through Raw[T] (ADR 0044), which this
 	// package cannot import.
 	Body func(reflect.Type) (reflect.Type, bool)
-	// Form, when set, is asked about the type of a request Body in BodySchema and returns the
-	// struct to describe when the body is read as a form (Form[T], ADR 0044).
-	Form func(reflect.Type) (reflect.Type, bool)
 	// Descriptions, when set, is asked about every struct type and returns its field
 	// descriptions by Go field name (ADR 0020). A name that is not a wire field of the struct
 	// is a *DescriptionError, so a description cannot outlive its field.
@@ -123,14 +120,13 @@ func (e *DescriptionError) Error() string {
 
 // Media types a request body is described with.
 const (
-	MediaJSON = "application/json"
-	MediaForm = "application/x-www-form-urlencoded"
+	MediaJSON      = "application/json"
+	MediaForm      = "application/x-www-form-urlencoded"
+	MediaMultipart = "multipart/form-data"
 )
 
-// BodySchema describes the Body section of a route's Input: the schema of the body and the
-// media type it is sent as. A form is an object with the same properties and rules as the JSON
-// body of the same struct (a list is repeated keys, which is how OpenAPI's form style reads an
-// array); any other body is JSON. m is Request or RequestOpen.
+// BodySchema describes the JSON Body section of a route's Input (application/json). m is Request
+// or RequestOpen.
 //
 // input is the Input struct that holds the Body. When the body's type is an anonymous struct and
 // the Input is named, the struct becomes a component called after the Input, Body appended
@@ -138,20 +134,27 @@ const (
 // type, and a component named after one of them would name the other's body wrongly (an update's
 // body called CreateRoomBody), so such a struct is written in place in each operation, where a
 // client generator names it after the operation.
-func (r *Registry) BodySchema(t reflect.Type, m Mode, input reflect.Type) (Schema, string, error) {
-	media := MediaJSON
-	if r.opt.Form != nil {
-		if ft, ok := r.opt.Form(t); ok {
-			t, media = ft, MediaForm
-		}
-	}
+func (r *Registry) BodySchema(t reflect.Type, m Mode, input reflect.Type) (Schema, error) {
 	if r.opt.Body != nil {
 		if bt, ok := r.opt.Body(t); ok {
 			t = bt
 		}
 	}
+	return r.sectionSchema(t, m, input, "Body")
+}
+
+// FormSchema describes the Form section of a route's Input, sent as MediaForm or, when it holds a
+// file, as multipart/form-data (ADR 0044): an object with the same properties and rules as the
+// JSON body of the same struct (a list is repeated keys, which is how OpenAPI's form style reads
+// an array, and a file is a string with format binary). An anonymous struct is named after the
+// Input as BodySchema names one, Form appended (UploadFile's is UploadFileForm).
+func (r *Registry) FormSchema(t reflect.Type, m Mode, input reflect.Type) (Schema, error) {
+	return r.sectionSchema(t, m, input, "Form")
+}
+
+func (r *Registry) sectionSchema(t reflect.Type, m Mode, input reflect.Type, suffix string) (Schema, error) {
 	if t.Kind() == reflect.Struct && t.Name() == "" && input != nil && input.Name() != "" {
-		id := ident{pkg: input.PkgPath(), name: shortName(input) + "Body"}
+		id := ident{pkg: input.PkgPath(), name: shortName(input) + suffix}
 		prev, ok := r.anon[t]
 		if ok && prev != id {
 			r.shared[t] = true
@@ -162,8 +165,7 @@ func (r *Registry) BodySchema(t reflect.Type, m Mode, input reflect.Type) (Schem
 			r.final = nil
 		}
 	}
-	s, err := r.Schema(t, m)
-	return s, media, err
+	return r.Schema(t, m)
 }
 
 // key is one component: a type in a mode, or, with v set, the variant of the tagged union t whose

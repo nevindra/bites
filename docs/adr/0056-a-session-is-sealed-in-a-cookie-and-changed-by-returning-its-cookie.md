@@ -15,7 +15,7 @@ func addItem(ctx context.Context, in struct {
 	if err != nil {
 		return bites.OK[Cart]{}, err
 	}
-	return bites.OK[Cart]{Body: Cart{Items: cart}, Cookies: []bites.Cookie{c}}, nil
+	return bites.OK[Cart]{Body: Cart{Items: cart}, Cookies: []bites.SetCookie{c}}, nil
 }
 ```
 

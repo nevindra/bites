@@ -27,6 +27,7 @@ type routeConfig struct {
 	unknown        bool
 	unknownQuery   uint8 // queryInherit, queryReject or queryAccept
 	maxBodySet     bool  // MaxBody was given by an option: an Upload route requires it (ADR 0044)
+	maxBodyDerived bool  // MaxBody was derived from the route's multipart Form (ADR 0044)
 	bodyTimeoutSet bool
 	maxParts       int            // MaxParts; zero is the default
 	decoders       []Decoder      // Decompress or WithDecompression: the codings a request body may arrive in
@@ -47,7 +48,6 @@ type routeConfig struct {
 	operationID    string         // OperationID; empty to make one from the method and path
 	tags           []string       // Tag, outermost group first, without repeats
 	returns        []reflect.Type // Returns: what an interface-typed return may hold (ADR 0013)
-	setsLocation   bool           // SetsLocation: a Created on this route always carries a Location
 	undocumented   bool           // Undocumented: the route is left out of the API document (ADR 0069)
 	deprecated     bool           // Deprecated: the operation is marked deprecated, and RouteInfo says so
 	errorStatuses  []int          // ErrorStatuses: the error statuses the handler returns, for the API document
@@ -348,7 +348,7 @@ func (c *routeConfig) builtinRefuses() string {
 	switch {
 	case c.summary != "" || c.description != "" || c.operationID != "" || len(c.tags) > 0 || c.deprecated || c.undocumented:
 		return "an option that describes an operation (Summary, Description, OperationID, Tag, Deprecated, Undocumented)"
-	case len(c.returns) > 0 || c.setsLocation || c.answerOption() != "":
+	case len(c.returns) > 0 || c.answerOption() != "":
 		return "an option that states answers (" + c.answerOption() + ")"
 	case c.maxBodySet || c.bodyTimeoutSet || c.maxParts != 0 || c.maxInFlight != 0 || c.decodersSet || c.unknown || c.unknownQuery != queryInherit:
 		return "an option about the request's body or query"
@@ -710,6 +710,8 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 	if err != nil {
 		fail(err)
 	}
+	// A multipart Form derives the route's MaxBody from its files and fields (ADR 0044).
+	cfg.maxBody, cfg.maxBodyDerived = c.cfg.maxBody, c.cfg.maxBodyDerived
 	if in.body != nil {
 		switch in.body.kind {
 		case bodyUpload, bodyMultipart, bodyReader:
@@ -731,9 +733,7 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 	if err := a.compileReturns(out, outT, cfg.returns, method); err != nil {
 		fail(err)
 	}
-	if cfg.setsLocation && !out.markLocation() {
-		fail(refusalf("SetsLocation is given, but the handler returns %s, which cannot be a Created: only a Created has a Location the handler may leave empty", outT))
-	}
+	out.nameRoute(label)
 	if out.wk >= wrapStream && method == "HEAD" {
 		fail(refusalf("a HEAD route cannot return a stream: its answer has no body to stream"))
 	}

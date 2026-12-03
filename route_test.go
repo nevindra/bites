@@ -22,7 +22,7 @@ type linkShow struct {
 	Query struct {
 		Expand bites.Opt[bool]
 		Tags   []string
-		Stages bites.CSV[string]
+		Stages commaList[string]
 		Since  bites.Opt[bites.Date]
 		Page   int
 	}
@@ -74,7 +74,7 @@ func TestARouteBuildsTheURLOfItsPatternWithTheGroupPrefixAndTheQueryTheRouteRead
 		in.Path.ID = 42
 		in.Query.Expand = bites.Some(true)
 		in.Query.Tags = []string{"a b", "c&d"}
-		in.Query.Stages = bites.CSV[string]{"won", "lost"}
+		in.Query.Stages = commaList[string]{"won", "lost"}
 		in.Query.Since = bites.Some(bites.Date{})
 		in.Query.Page = 3
 	})
@@ -196,7 +196,7 @@ func TestAMapInTheQueryIsWrittenAsItsMembersAndARequiredEmptyMapIsRefused(t *tes
 }
 
 type linkCSV struct {
-	Query struct{ Stages bites.CSV[string] }
+	Query struct{ Stages commaList[string] }
 }
 
 type linkOnlyUnmarshal struct{ v string }
@@ -211,7 +211,7 @@ func TestAnElementTheRouteCannotReadBackIsALinkErrorSayingWhatToAdd(t *testing.T
 	app := bites.New(linkQuiet())
 	app.Public()
 	c := app.Get("/c", func(context.Context, linkCSV) (string, error) { return "", nil })
-	if _, err := c.URL(func(in *linkCSV) { in.Query.Stages = bites.CSV[string]{"a,b"} }); err == nil || !strings.Contains(err.Error(), "CSV with an element holding a comma") {
+	if _, err := c.URL(func(in *linkCSV) { in.Query.Stages = commaList[string]{"a,b"} }); err == nil || !strings.Contains(err.Error(), "CSV with an element holding a comma") {
 		t.Fatalf("a CSV element with a comma: %v", err)
 	}
 	n := app.Get("/n", func(context.Context, linkNoMarshal) (string, error) { return "", nil })

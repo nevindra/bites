@@ -241,7 +241,7 @@ func BenchmarkExploreResponses(b *testing.B) {
 	defer root.Close()
 	fileRoute := func(a *bites.App) {
 		a.Get("/files/{name}", func(_ context.Context, in xrFileIn) (bites.File, error) {
-			return bites.File{Root: root, Name: in.Path.Name}, nil
+			return bites.FileRoot(root, in.Path.Name), nil
 		})
 	}
 	// The ETag of small.txt, asked once from a throwaway app.

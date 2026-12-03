@@ -55,7 +55,7 @@ func fileRoot(t *testing.T) (*os.Root, string) {
 func serveFiles(t *testing.T, root *os.Root) *bitetest.Server {
 	return start(t, func(a *bites.App) {
 		a.Get("/files/{name...}", func(_ context.Context, in FileIn) (bites.File, error) {
-			return bites.File{Root: root, Name: in.Path.Name}, nil
+			return bites.FileRoot(root, in.Path.Name), nil
 		})
 	})
 }
@@ -129,7 +129,7 @@ func TestAFileNameHandedToTheRootDirectlyCannotLeaveItEvenWhenTheRouterWouldPass
 	root, _ := fileRoot(t)
 	srv := start(t, func(a *bites.App) {
 		a.Get("/f", func(_ context.Context, in struct{ Query struct{ Name string } }) (bites.File, error) {
-			return bites.File{Root: root, Name: in.Query.Name}, nil
+			return bites.FileRoot(root, in.Query.Name), nil
 		})
 	})
 	for _, name := range []string{"../secret.txt", "sub/../../secret.txt", "/etc/passwd", "link-out", "", ".", ".."} {
@@ -149,9 +149,11 @@ func TestAFileFromAnFSIsCheckedWithValidPathAndSentTheSame(t *testing.T) {
 	var sub fs.FS = mem
 	sub, _ = fs.Sub(mem, "dir")
 	srv := start(t, func(a *bites.App) {
-		a.Get("/css", func(context.Context, Empty) (bites.File, error) { return bites.File{FS: mem, Name: "a.css"}, nil })
+		a.Get("/css", func(context.Context, Empty) (bites.File, error) { return bites.FileFS(mem, "a.css"), nil })
 		a.Get("/sub", func(_ context.Context, in struct{ Query struct{ Name string } }) (bites.File, error) {
-			return bites.File{FS: sub, Name: in.Query.Name, ContentType: "text/x-custom"}, nil
+			f := bites.FileFS(sub, in.Query.Name)
+			f.ContentType = "text/x-custom"
+			return f, nil
 		})
 	})
 	r := get(t, srv, "/css")
@@ -168,23 +170,19 @@ func TestAFileFromAnFSIsCheckedWithValidPathAndSentTheSame(t *testing.T) {
 	}
 }
 
-func TestAFileWithBothOrNeitherOfRootAndFSIsA500AndLoggedNamingAllFourSources(t *testing.T) {
+func TestAFileWithAContentTypeThatIsNotAMediaTypeIsA500AndLogged(t *testing.T) {
 	root, _ := fileRoot(t)
 	srv, lb := startLogged(t, func(a *bites.App) {
-		a.Get("/none", func(context.Context, Empty) (bites.File, error) { return bites.File{Name: "x"}, nil })
-		a.Get("/both", func(context.Context, Empty) (bites.File, error) {
-			return bites.File{Root: root, FS: fstest.MapFS{}, Name: "x"}, nil
-		})
 		a.Get("/badtype", func(context.Context, Empty) (bites.File, error) {
-			return bites.File{Root: root, Name: "hello.txt", ContentType: "nonsense"}, nil
+			f := bites.FileRoot(root, "hello.txt")
+			f.ContentType = "nonsense"
+			return f, nil
 		})
 	})
-	for _, p := range []string{"/none", "/both", "/badtype"} {
-		if r := get(t, srv, p); r.Status != 500 {
-			t.Errorf("%s: %d", p, r.Status)
-		}
+	if r := get(t, srv, "/badtype"); r.Status != 500 {
+		t.Errorf("badtype: %d", r.Status)
 	}
-	if !strings.Contains(lb.String(), "a File needs exactly one of Root, FS, Open and Content") || !strings.Contains(lb.String(), `a File has the content type \"nonsense\"`) {
+	if !strings.Contains(lb.String(), `a File has the content type \"nonsense\"`) {
 		t.Fatalf("log: %s", lb.String())
 	}
 }
@@ -193,9 +191,12 @@ func TestAFilesHeaderContentTypeAndCookiesAreUsedAndTheHeaderWins(t *testing.T) 
 	root, _ := fileRoot(t)
 	srv := start(t, func(a *bites.App) {
 		a.Get("/f", func(context.Context, Empty) (bites.File, error) {
-			return bites.File{Root: root, Name: "hello.txt", Header: bites.Header{
+			f := bites.FileRoot(root, "hello.txt")
+			f.Header = bites.Header{
 				"Content-Type": {"application/x-wins"}, "Content-Disposition": {`attachment; filename="h.txt"`}, "Content-Length": {"1"},
-			}, Cookies: []bites.Cookie{{Name: "seen", Value: "1"}}}, nil
+			}
+			f.Cookies = []bites.SetCookie{{Name: "seen", Value: "1"}}
+			return f, nil
 		})
 	})
 	r := get(t, srv, "/f")
@@ -217,7 +218,7 @@ func TestAFileThatChangesSizeAfterTheStatIsA500AndOneThatShrinksWhileSentClosesT
 			return resp, nil
 		}))
 		a.Get("/g", func(context.Context, Empty) (bites.File, error) {
-			return bites.File{Root: root, Name: "grow.txt"}, nil
+			return bites.FileRoot(root, "grow.txt"), nil
 		})
 	})
 	if r := get(t, srv, "/g"); r.Status != 500 {
@@ -236,7 +237,7 @@ func TestMiddlewareSeesAFileAsAStreamingResponse(t *testing.T) {
 			return resp, nil
 		}))
 		a.Get("/f", func(context.Context, Empty) (bites.File, error) {
-			return bites.File{Root: root, Name: "hello.txt"}, nil
+			return bites.FileRoot(root, "hello.txt"), nil
 		})
 	})
 	if r := get(t, srv, "/f"); r.Status != 200 || !streaming || !strings.HasPrefix(ctype, "text/plain") {
@@ -269,7 +270,7 @@ func TestAFileWithAModificationTimeCarriesAStrongETagOfItsTimeAndSizeAndAcceptRa
 func TestAFileFromAnFSWithNoModificationTimeHasNoETagAndNoLastModified(t *testing.T) {
 	mem := fstest.MapFS{"a.txt": {Data: []byte("abc")}}
 	srv := start(t, func(a *bites.App) {
-		a.Get("/a", func(context.Context, Empty) (bites.File, error) { return bites.File{FS: mem, Name: "a.txt"}, nil })
+		a.Get("/a", func(context.Context, Empty) (bites.File, error) { return bites.FileFS(mem, "a.txt"), nil })
 	})
 	r := get(t, srv, "/a")
 	if r.Status != 200 || r.Get("etag") != "" || r.Get("last-modified") != "" {
@@ -350,7 +351,7 @@ func TestIfNoneMatchThatMatchesOnAMethodOtherThanGetIsA412(t *testing.T) {
 	root, _ := fileRoot(t)
 	srv := start(t, func(a *bites.App) {
 		a.Post("/f", func(context.Context, Empty) (bites.File, error) {
-			return bites.File{Root: root, Name: "hello.txt"}, nil
+			return bites.FileRoot(root, "hello.txt"), nil
 		})
 	})
 	if r := doFile(t, srv, "POST", "/f", map[string]string{"If-None-Match": "*"}); r.Status != 412 {
@@ -432,13 +433,19 @@ func TestAnETagAndLastModifiedInHeaderReplaceTheMadeOnesInTheAnswerAndTheCompari
 	root, _ := fileRoot(t)
 	srv, lb := startLogged(t, func(a *bites.App) {
 		a.Get("/f", func(context.Context, Empty) (bites.File, error) {
-			return bites.File{Root: root, Name: "hello.txt", Header: bites.Header{"ETag": {`"v42"`}, "Cache-Control": {"max-age=60"}, "X-Extra": {"1"}}}, nil
+			f := bites.FileRoot(root, "hello.txt")
+			f.Header = bites.Header{"ETag": {`"v42"`}, "Cache-Control": {"max-age=60"}, "X-Extra": {"1"}}
+			return f, nil
 		})
 		a.Get("/bad", func(context.Context, Empty) (bites.File, error) {
-			return bites.File{Root: root, Name: "hello.txt", Header: bites.Header{"ETag": {"unquoted"}}}, nil
+			f := bites.FileRoot(root, "hello.txt")
+			f.Header.Set("ETag", "unquoted")
+			return f, nil
 		})
 		a.Get("/norange", func(context.Context, Empty) (bites.File, error) {
-			return bites.File{Root: root, Name: "hello.txt", Header: bites.Header{"Accept-Ranges": {"none"}}}, nil
+			f := bites.FileRoot(root, "hello.txt")
+			f.Header.Set("Accept-Ranges", "none")
+			return f, nil
 		})
 	})
 	if r := get(t, srv, "/f"); r.Get("etag") != `"v42"` || len(r.Header["etag"]) != 1 {
@@ -460,7 +467,7 @@ func TestARangeOfAFileFromAnFSWithoutSeekIsReadUpToItsStart(t *testing.T) {
 	data := []byte("0123456789abcdefghij")
 	srv := start(t, func(a *bites.App) {
 		a.Get("/n", func(context.Context, Empty) (bites.File, error) {
-			return bites.File{FS: noSeekFS{fstest.MapFS{"n.txt": {Data: data, ModTime: time.Unix(1700000000, 0)}}}, Name: "n.txt"}, nil
+			return bites.FileFS(noSeekFS{fstest.MapFS{"n.txt": {Data: data, ModTime: time.Unix(1700000000, 0)}}}, "n.txt"), nil
 		})
 	})
 	if r := doFile(t, srv, "GET", "/n", map[string]string{"Range": "bytes=10-14"}); r.Status != 206 || r.Text() != "abcde" {
@@ -488,7 +495,7 @@ func TestA206IsNeverCompressedAndA416KeepsItsContentRangeWithGzipOn(t *testing.T
 	root, _ := fileRoot(t)
 	srv := startWith(t, func(a *bites.App) {
 		a.Get("/files/{name...}", func(_ context.Context, in FileIn) (bites.File, error) {
-			return bites.File{Root: root, Name: in.Path.Name}, nil
+			return bites.FileRoot(root, in.Path.Name), nil
 		})
 	}, bites.WithGzip(bites.Gzip{}))
 	r := doFile(t, srv, "GET", "/files/big.bin", map[string]string{"Range": "bytes=0-4095", "Accept-Encoding": "gzip"})
@@ -506,7 +513,9 @@ func TestAFileWithAnAttachmentNameIsADownloadOnGetHeadRangeAndGzipButNotOnA304(t
 	srv := startWith(t, func(a *bites.App) {
 		for i, c := range downloadCases {
 			a.Get("/dl/"+strconv.Itoa(i), func(context.Context, Empty) (bites.File, error) {
-				return bites.File{Root: root, Name: "hello.txt", Attachment: c.name}, nil
+				f := bites.FileRoot(root, "hello.txt")
+				f.Attachment = c.name
+				return f, nil
 			})
 		}
 	}, bites.WithGzip(bites.Gzip{}))
@@ -545,13 +554,10 @@ type memReadSeeker struct {
 func (m memReadSeeker) Close() error { m.closed.Add(1); return nil }
 
 func blobFile(data []byte, mod time.Time, opens, closes *atomic.Int32) bites.File {
-	return bites.File{
-		Name: "blob.txt", Size: int64(len(data)), ModTime: mod,
-		Open: func(context.Context) (io.ReadSeekCloser, error) {
-			opens.Add(1)
-			return memReadSeeker{bytes.NewReader(data), closes}, nil
-		},
-	}
+	return bites.FileOpen("blob.txt", int64(len(data)), mod, func(context.Context) (io.ReadSeekCloser, error) {
+		opens.Add(1)
+		return memReadSeeker{bytes.NewReader(data), closes}, nil
+	})
 }
 
 func TestAFileFromOpenIsSentWithRangesValidatorsAndTypeAndClosedAfterwards(t *testing.T) {
@@ -619,14 +625,14 @@ func TestAFileFromContentIsSentWithRangesAndValidatorsAndAZeroModTimeGivesNone(t
 	data := []byte("0123456789abcdefghij")
 	srv := start(t, func(a *bites.App) {
 		a.Get("/c", func(context.Context, Empty) (bites.File, error) {
-			return bites.File{Content: data, Name: "snap.json", ModTime: time.Unix(1700000000, 0)}, nil
+			return bites.FileBytes("snap.json", data, time.Unix(1700000000, 0)), nil
 		})
-		a.Get("/z", func(context.Context, Empty) (bites.File, error) { return bites.File{Content: data}, nil })
-		a.Get("/e", func(context.Context, Empty) (bites.File, error) { return bites.File{Content: []byte{}}, nil })
+		a.Get("/z", func(context.Context, Empty) (bites.File, error) { return bites.FileBytes("", data, time.Time{}), nil })
+		a.Get("/e", func(context.Context, Empty) (bites.File, error) { return bites.FileBytes("", nil, time.Time{}), nil })
 		a.Get("/ze", func(context.Context, Empty) (bites.File, error) {
-			h := bites.Header{}
-			h.Set("ETag", `"v7"`)
-			return bites.File{Content: data, Header: h}, nil
+			f := bites.FileBytes("", data, time.Time{})
+			f.Header.Set("ETag", `"v7"`)
+			return f, nil
 		})
 	})
 	r := get(t, srv, "/c")
@@ -665,16 +671,15 @@ func TestAFileFromOpenThatIsEmptyWithNoModTimeIsAnswered(t *testing.T) {
 func TestAnOpenThatFailsIsA404WhenTheObjectIsGoneAndA500OtherwiseAndAWrongSizeIsA500NamingBoth(t *testing.T) {
 	srv, lb := startLogged(t, func(a *bites.App) {
 		a.Get("/gone", func(context.Context, Empty) (bites.File, error) {
-			return bites.File{Size: 3, Open: func(context.Context) (io.ReadSeekCloser, error) { return nil, fs.ErrNotExist }}, nil
+			return bites.FileOpen("", 3, time.Time{}, func(context.Context) (io.ReadSeekCloser, error) { return nil, fs.ErrNotExist }), nil
 		})
 		a.Get("/down", func(context.Context, Empty) (bites.File, error) {
-			return bites.File{Size: 3, Open: func(context.Context) (io.ReadSeekCloser, error) { return nil, errors.New("store down") }}, nil
+			return bites.FileOpen("", 3, time.Time{}, func(context.Context) (io.ReadSeekCloser, error) { return nil, errors.New("store down") }), nil
 		})
 		a.Get("/nosize", func(context.Context, Empty) (bites.File, error) {
-			var o, c atomic.Int32
-			f := blobFile([]byte("abc"), time.Time{}, &o, &c)
-			f.Size = 0
-			return f, nil
+			return bites.FileOpen("blob.txt", 0, time.Time{}, func(context.Context) (io.ReadSeekCloser, error) {
+				return memReadSeeker{bytes.NewReader([]byte("abc")), new(atomic.Int32)}, nil
+			}), nil
 		})
 	})
 	if r := get(t, srv, "/gone"); r.Status != 404 {
@@ -686,31 +691,41 @@ func TestAnOpenThatFailsIsA404WhenTheObjectIsGoneAndA500OtherwiseAndAWrongSizeIs
 	if r := get(t, srv, "/nosize"); r.Status != 500 {
 		t.Errorf("nosize: %d", r.Status)
 	}
-	if !strings.Contains(lb.String(), "store down") || !strings.Contains(lb.String(), "Open returned 3 bytes and its Size says 0: Size must be the length of what Open returns") {
+	if !strings.Contains(lb.String(), "store down") || !strings.Contains(lb.String(), "open returned 3 bytes and its size says 0: the size given to FileOpen must be the length of what open returns") {
 		t.Fatalf("log: %s", lb.String())
 	}
 }
 
-func TestAFileWithNoSourceSeveralSourcesOrANegativeSizeIsA500AndLoggedSayingWhatToChange(t *testing.T) {
-	root, _ := fileRoot(t)
+func TestAFileNoConstructorMadeANilSourceOrANegativeSizeIsA500AndLoggedSayingWhatToChange(t *testing.T) {
 	srv, lb := startLogged(t, func(a *bites.App) {
-		a.Get("/nil", func(context.Context, Empty) (bites.File, error) { return bites.File{Content: nil, Name: "x"}, nil })
-		a.Get("/two", func(context.Context, Empty) (bites.File, error) {
-			return bites.File{Root: root, Content: []byte("x"), Name: "hello.txt"}, nil
-		})
+		a.Get("/zero", func(context.Context, Empty) (bites.File, error) { return bites.File{ContentType: "text/plain"}, nil })
+		a.Get("/nilroot", func(context.Context, Empty) (bites.File, error) { return bites.FileRoot(nil, "x"), nil })
+		a.Get("/nilfs", func(context.Context, Empty) (bites.File, error) { return bites.FileFS(nil, "x"), nil })
+		a.Get("/nilopen", func(context.Context, Empty) (bites.File, error) { return bites.FileOpen("x", 1, time.Time{}, nil), nil })
 		a.Get("/neg", func(context.Context, Empty) (bites.File, error) {
-			return bites.File{Size: -1, Open: func(context.Context) (io.ReadSeekCloser, error) { return nil, nil }}, nil
+			return bites.FileOpen("", -1, time.Time{}, func(context.Context) (io.ReadSeekCloser, error) { return nil, nil }), nil
 		})
 	})
-	for _, p := range []string{"/nil", "/two", "/neg"} {
+	for _, p := range []string{"/zero", "/nilroot", "/nilfs", "/nilopen", "/neg"} {
 		if r := get(t, srv, p); r.Status != 500 {
 			t.Errorf("%s: %d", p, r.Status)
 		}
 	}
-	for _, want := range []string{"exactly one of Root, FS, Open and Content, and has 0", "and has 2", "give Content: []byte{}", "Size -1 with Open"} {
+	for _, want := range []string{"a File was not made by a constructor, so it says no file: make it with bites.FileRoot, FileFS, FileOpen or FileBytes", "FileRoot was given a nil *os.Root", "FileFS was given a nil fs.FS", "FileOpen was given a nil open function", "FileOpen was given the size -1"} {
 		if !strings.Contains(lb.String(), want) {
 			t.Errorf("log lacks %q: %s", want, lb.String())
 		}
+	}
+}
+
+func TestAFileBytesOfNilIsAnEmpty200(t *testing.T) {
+	srv := start(t, func(a *bites.App) {
+		a.Get("/nil", func(context.Context, Empty) (bites.File, error) {
+			return bites.FileBytes("x.txt", nil, time.Time{}), nil
+		})
+	})
+	if r := get(t, srv, "/nil"); r.Status != 200 || r.Get("content-length") != "0" || len(r.Body) != 0 {
+		t.Fatalf("%d %v %q", r.Status, r.Header, r.Body)
 	}
 }
 
@@ -746,10 +761,10 @@ func TestTheClientLeavingMidFileCancelsTheContextGivenToOpenAndClosesTheReader(t
 	rd := &endless{closed: make(chan struct{})}
 	srv := start(t, func(a *bites.App) {
 		a.Get("/big", func(context.Context, Empty) (bites.File, error) {
-			return bites.File{Size: 2 << 30, Open: func(ctx context.Context) (io.ReadSeekCloser, error) {
+			return bites.FileOpen("", 2<<30, time.Time{}, func(ctx context.Context) (io.ReadSeekCloser, error) {
 				opened <- ctx
 				return rd, nil
-			}}, nil
+			}), nil
 		})
 	})
 	c := srv.Dial("203.0.113.9:4000")

@@ -73,30 +73,6 @@ type DB interface {
 
 DB is the two methods of pgx the Store calls, so a `*pgxpool.Pool`, a `*pgx.Conn` and a `pg.DB` all satisfy it with nothing to wrap; the tests assert the three at compile time without importing `modules/pg`.
 
-### `pgratelimit.DefaultTable`
-
-```go
-const DefaultTable = "bites_ratelimit"
-```
-
-DefaultTable is the table used when `Options.Table` is empty.
-
-### `pgratelimit.DefaultSweepEvery`
-
-```go
-const DefaultSweepEvery = 10 * time.Minute
-```
-
-DefaultSweepEvery is how often idle rows are deleted when `Options.SweepEvery` is zero.
-
-### `pgratelimit.SweepGrace`
-
-```go
-const SweepGrace = time.Minute
-```
-
-SweepGrace is how long a bucket must have been full before the sweep deletes its row. A full bucket is what a new key gets, so deleting it loses nothing; the grace keeps that true when the clock of the instance that sweeps is ahead of the clock of the one that wrote the row.
-
 ### `pgratelimit.Store`
 
 ```go
@@ -127,7 +103,7 @@ Take spends `t.Cost` requests (one when zero) of the bucket of `t.Key` for the l
 func (s *Store) Sweep(ctx context.Context) (int, error)
 ```
 
-Sweep deletes the rows whose bucket has been full for longer than `SweepGrace`, in batches of 1000 so no sweep holds a long transaction, and returns how many. It decides with `bites.Now(ctx)`, the application's clock (the Service's ctx carries it; any other ctx reads `time.Now()`), the clock `Take` reads. The Service runs it every `SweepEvery`; call it directly to sweep at another moment. Several instances may sweep at once: each batch takes its rows with `FOR UPDATE SKIP LOCKED`, so a row one is deleting is skipped by the others and none waits.
+Sweep deletes the rows whose bucket has been full for longer than its grace of one minute, in batches of 1000 so no sweep holds a long transaction, and returns how many. It decides with `bites.Now(ctx)`, the application's clock (the Service's ctx carries it; any other ctx reads `time.Now()`), the clock `Take` reads. The Service runs it every `SweepEvery`; call it directly to sweep at another moment. Several instances may sweep at once: each batch takes its rows with `FOR UPDATE SKIP LOCKED`, so a row one is deleting is skipped by the others and none waits.
 
 ### `pgratelimit.Store.Service`
 

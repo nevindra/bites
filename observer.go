@@ -90,7 +90,7 @@ type Outcome struct {
 	Written int64
 	// Duration is the time from Start to End, on the app's clock.
 	Duration time.Duration
-	// Streamed: the answer was a Stream or an SSE (ADR 0030).
+	// Streamed: the answer was a Stream or an Events (ADR 0030).
 	Streamed bool
 	// Upgraded: the answer was the 101 of a WebSocket upgrade; the socket's life is not in it, an
 	// Observer that implements SocketObserver is told it (ADR 0051).

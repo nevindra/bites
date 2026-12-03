@@ -13,57 +13,74 @@ import (
 	"github.com/nevindra/bites/internal/wire"
 )
 
-// Validators for a JSON answer, and writes that check them (ADR 0089). A Tagged answers a GET
-// with the version of what it sends and a 304 when the client already has it; an IfMatch input
-// field carries the version a write was made against, and the handler checks it with the current
-// one before it writes. File does the same for its own answers (ADR 0064).
+// Validators for a JSON answer, and writes that check them (ADR 0089). An OK, a Created or an
+// Accepted carries the version of what it sends in its ETag field, and an OK answers a GET with a
+// 304 when the client already has it; an IfMatch input field carries the version a write was
+// made against, and the handler checks it with the current one before it writes. File does the
+// same for its own answers (ADR 0064).
 
-// maxETagVersion is the longest Version an ETag may hold: a counter, a timestamp or a hex digest
+// maxETagVersion is the longest version an ETag may hold: a counter, a timestamp or a hex digest
 // of a few dozen bytes fits, and the wire form is built in a buffer on the stack.
 const maxETagVersion = 128
 
+// etagKind says what an ETag holds. The zero kind is no tag at all.
+type etagKind uint8
+
+const (
+	etagNone   etagKind = iota // the zero ETag: no tag is sent
+	etagStrong                 // ETagOf
+	etagWeak                   // WeakETagOf
+	etagBody                   // ETagOfBody: made from the bytes of the body
+)
+
 // ETag is the validator of one version of what an answer holds (RFC 9110 section 8.8.3): the
-// opaque Version a client sends back in If-None-Match to ask "has it changed?" and in If-Match to
-// say "change it only if it is still this". It is the ETag of a Tagged and the value an
-// IfMatch.Check compares:
+// opaque version a client sends back in If-None-Match to ask "has it changed?" and in If-Match to
+// say "change it only if it is still this". It is the ETag field of an OK, a Created and an
+// Accepted, and its version is the text an IfMatch.Check compares:
 //
-//	return bites.Tagged[Doc]{Body: d, ETag: bites.ETag{Version: strconv.FormatInt(d.Version, 10)}}, nil
+//	return bites.OK[Doc]{Body: d, ETag: bites.ETagOf(strconv.FormatInt(d.Version, 10))}, nil
 //	...
 //	err := in.Header.IfMatch.Check(strconv.FormatInt(cur.Version, 10))
 //
-// Version is a record's version counter, its update time, or a digest of what the answer shows:
-// any text of 1 to 128 visible characters without a double quote, so "3", "2026-11-17T10:00:00Z"
-// and "9f86d0" are all fine. The framework puts it in quotes. The zero ETag is a mistake and the
-// answer is a logged 500; to have the framework make the tag from the bytes of the body, give
-// ETagOfBody().
+// It is made by ETagOf, WeakETagOf or ETagOfBody, and its fields are not exported, so a tag with
+// no version cannot be written as a literal. The zero ETag is no tag: the answer sends none. A
+// version that cannot be in a tag (empty, longer than 128 bytes, a double quote or a character
+// that is not visible) is a logged 500 that says what to change, because it is a value the
+// handler computes and Registration cannot see it. Two ETags are equal with == when they hold
+// the same version the same way.
 type ETag struct {
-	// Version is the opaque text of the tag, which changes whenever what the answer holds does.
-	// Empty is a logged 500, unless the ETag is ETagOfBody().
-	Version string
-	// Weak says that two answers with this tag mean the same thing and are not necessarily the
-	// same bytes (W/"3"). The zero value is a strong tag, which is the one a write can be made
-	// conditional on; a weak one is for a cache. The framework's own gzip weakens a strong tag it
-	// compresses, whatever this says (ADR 0031).
-	Weak bool
-	body bool
+	version string
+	kind    etagKind
 }
+
+// ETagOf is the strong tag of version: a record's version counter, its update time, or a digest of
+// what the answer shows, any text of 1 to 128 visible characters without a double quote, so "3",
+// "2026-11-17T10:00:00Z" and "9f86d0" are all fine. The framework puts it in quotes. A strong tag
+// is the one a write can be made conditional on with If-Match. The framework's own gzip weakens a
+// strong tag it compresses (ADR 0031).
+func ETagOf(version string) ETag { return ETag{version: version, kind: etagStrong} }
+
+// WeakETagOf is the weak tag of version (W/"3"): two answers with it mean the same thing and are
+// not necessarily the same bytes. It is for a cache that revalidates a read, never for a write.
+// The version is checked as ETagOf's is.
+func WeakETagOf(version string) ETag { return ETag{version: version, kind: etagWeak} }
 
 // ETagOfBody asks the framework to make the tag from the JSON it writes: a weak tag of a SHA-256
 // of the body, cut to 128 bits, the same on every instance and across restarts, which costs one
 // pass over the body and no allocation (ADR 0089). It is the tag to give when the handler has no
 // version of its own, for a client that revalidates a read. It cannot be the version of a write,
-// because the handler does not know it: give the version, as ETag{Version: v}, when a client will
-// send it back in If-Match.
-func ETagOfBody() ETag { return ETag{body: true} }
+// because the handler does not know it: give ETagOf(version) when a client will send it back in
+// If-Match.
+func ETagOfBody() ETag { return ETag{kind: etagBody} }
 
 // appendTo appends the wire form of the tag, W/ and quotes included. The version must have been
 // checked with validVersion.
 func (e ETag) appendTo(b []byte) []byte {
-	if e.Weak {
+	if e.kind == etagWeak {
 		b = append(b, 'W', '/')
 	}
 	b = append(b, '"')
-	b = append(b, e.Version...)
+	b = append(b, e.version...)
 	return append(b, '"')
 }
 
@@ -81,68 +98,48 @@ func validVersion(v string) bool {
 	return true
 }
 
-// Tagged is a 200 with a JSON body and the validator of what the body holds, in the ETag header
-// (ADR 0089). On a GET or HEAD whose If-None-Match names the tag, the answer is a 304 with no
-// body, so a client that already has the record does not read it again; on any other method it
-// only sends the tag, so a PUT can answer with the new version of the record it changed. The
-// handler gives the version it already knows (a counter or an update time of the row), or
-// ETagOfBody() when it has none:
-//
-//	return bites.Tagged[Doc]{Body: d, ETag: bites.ETag{Version: strconv.FormatInt(d.Version, 10)}}, nil
-//
-// An empty ETag, one with a Version that cannot be in a tag, and an ETag in Header as well are
-// each a logged 500 that says what to change. The API document states the ETag header as
-// required on the 200, and on a GET or HEAD route a 304.
-type Tagged[T any] struct {
-	// Body is the value written as JSON.
-	Body T
-	// ETag is the validator of Body: required, and never empty (see ETag).
-	ETag ETag
-	// Header holds the response headers to send; Cache-Control, Content-Location, Expires and Vary
-	// are also sent on the 304. An ETag here is a logged 500: the field above is the one place.
-	Header Header
-	// Cookies are the cookies the response sets.
-	Cookies []Cookie
-}
-
-// writeTagged answers with a Tagged (ADR 0089): its tag is checked, a GET or HEAD whose
-// If-None-Match names it is a 304 before anything is encoded when the version was given, and after
-// the encode when the tag is made from the body. It is not inlined into write, so a route that
-// does not use it carries no extra frame.
+// writeTagged answers with an OK, a Created or an Accepted whose ETag is not zero (ADR 0089): its
+// tag is checked, and for an OK a GET or HEAD whose If-None-Match names it is a 304, before
+// anything is encoded when the version was given and after the encode when the tag is made from
+// the body. It is not inlined into write, so a route that does not use it carries no extra frame.
 //
 //go:noinline
 func (p *outPlan) writeTagged(a *App, ex *engine.Exchange, src unsafe.Pointer) {
 	tag := (*ETag)(unsafe.Add(src, p.etagOff))
 	hdr := *(*Header)(unsafe.Add(src, p.hdrOff))
-	cookies := *(*[]Cookie)(unsafe.Add(src, p.cookOff))
+	cookies := *(*[]SetCookie)(unsafe.Add(src, p.cookOff))
 	switch {
-	case !tag.body && tag.Version == "":
-		a.internalError(ex, refusalf("a Tagged has an empty ETag: give the version of the record as ETag{Version: v}, or bites.ETagOfBody() to make the tag from the body"))
+	case tag.kind != etagBody && !validVersion(tag.version):
+		a.internalError(ex, refusalf("%s has the ETag version %q, which cannot be in an entity-tag: it must be 1 to %d visible characters and no double quote (hash it if it is longer)", aWrap(p.wk), clipText(tag.version, 32), maxETagVersion))
 		return
-	case !tag.body && !validVersion(tag.Version):
-		a.internalError(ex, refusalf("a Tagged has the ETag version %q, which cannot be in an entity-tag: it must be 1 to %d visible characters and no double quote (hash it if it is longer)", clipText(tag.Version, 32), maxETagVersion))
+	case len(hdr) > 0 && headerValue(hdr, "ETag") != "":
+		a.internalError(ex, errETagInHeader(p.wk))
 		return
-	case headerValue(hdr, "ETag") != "":
-		a.internalError(ex, refusalf("a Tagged has an ETag in its Header as well as in its ETag field: give it once, in the ETag field"))
+	case p.hasLoc && !p.locationOK(a, ex, src):
 		return
 	}
 	hs := ex.Head().Headers
 	method := ex.Head().Method
-	read := string(method) == "GET" || string(method) == "HEAD"
+	read := p.wk == wrapOK && (string(method) == "GET" || string(method) == "HEAD")
 	var buf [maxETagVersion + 8]byte
 	var wireTag []byte
-	if !tag.body {
+	if tag.kind != etagBody {
 		wireTag = tag.appendTo(buf[:0])
 		if read && ifNoneMatchHits(hs, wireTag) {
 			a.taggedNotModified(ex, wireTag, hdr, cookies)
 			return
 		}
 	}
-	r := ex.Respond(200)
+	r := ex.Respond(wrapStatus[p.wk])
 	jsonType := true
 	if err := writeHeaders(r, hdr, &jsonType); err != nil {
 		a.internalError(ex, err)
 		return
+	}
+	if p.hasLoc {
+		if loc := *(*string)(unsafe.Add(src, p.locOff)); loc != "" {
+			r.Header("Location", loc)
+		}
 	}
 	if !a.writeCookies(ex, r, cookies) {
 		return
@@ -162,7 +159,7 @@ func (p *outPlan) writeTagged(a *App, ex *engine.Exchange, src unsafe.Pointer) {
 	}
 	*body = nb
 	p.noteSize(len(nb) - start)
-	if tag.body {
+	if tag.kind == etagBody {
 		sum := sha256.Sum256(nb[start:])
 		wireTag = appendBodyTag(buf[:0], &sum)
 		if read && ifNoneMatchHits(hs, wireTag) {
@@ -192,9 +189,9 @@ func ifNoneMatchHits(hs []h1.Header, tag []byte) bool {
 	return present && match
 }
 
-// taggedNotModified is the 304 of a Tagged: the tag, the headers a cache updates its copy with,
+// taggedNotModified is the 304 of an OK with an ETag: the tag, the headers a cache updates its copy with,
 // the cookies, and no body (RFC 9110 section 15.4.5).
-func (a *App) taggedNotModified(ex *engine.Exchange, tag []byte, hdr Header, cookies []Cookie) {
+func (a *App) taggedNotModified(ex *engine.Exchange, tag []byte, hdr Header, cookies []SetCookie) {
 	r := ex.Respond(304)
 	needType := false
 	writeFileHeaders(r, hdr, true, &needType)
@@ -376,7 +373,7 @@ func (p *inputPlan) warnUnchecked(a *App, ex *engine.Exchange, in unsafe.Pointer
 func (c *compiler) ifMatchField(kind secKind, tf textField, name string) (textField, error) {
 	switch {
 	case kind != secHeader:
-		where := map[secKind]string{secPath: "Path", secQuery: "Query", secCookie: "Cookie", secForm: "Form", secMultipart: "Multipart"}[kind]
+		where := map[secKind]string{secPath: "Path", secQuery: "Query", secCookie: "Cookie", secForm: "Form", secMultipart: "Form"}[kind]
 		return tf, refusalf("%s is an IfMatch, which is the If-Match header, so it belongs in the Header section and not in a %s section", tf.goPath, where)
 	case !equalFold([]byte(name), "if-match"):
 		return tf, refusalf("%s is an IfMatch but its wire name is %q: an IfMatch reads the If-Match header, so name the field IfMatch and give it no other wire name", tf.goPath, name)
@@ -394,44 +391,53 @@ func (c *compiler) ifMatchField(kind secKind, tf textField, name string) (textFi
 	return tf, nil
 }
 
-// hasTagged reports whether the plan, or a variant of it, is a Tagged.
-func (p *outPlan) hasTagged() bool {
-	if p.wk == wrapTagged {
-		return true
+// mayTag reports whether the plan, or a variant of it, is an OK, a Created or an Accepted, which
+// may carry an ETag; ok reports whether one of them is an OK, which may answer a 304.
+func (p *outPlan) mayTag() (tagged, ok bool) {
+	if p.hasETag {
+		tagged, ok = true, p.wk == wrapOK
 	}
 	for i := range p.variants {
-		if p.variants[i].plan.hasTagged() {
-			return true
-		}
+		t, o := p.variants[i].plan.mayTag()
+		tagged, ok = tagged || t, ok || o
 	}
 	for i := range p.alts {
-		if p.alts[i].plan.hasTagged() {
-			return true
-		}
+		t, o := p.alts[i].plan.mayTag()
+		tagged, ok = tagged || t, ok || o
 	}
-	return false
+	return tagged, ok
 }
 
 // statedValidators adds to a route's responses what the validators of ADR 0089 send and answer:
-// the ETag of a Tagged, required on its 200 (the framework sends it on every one), and a 304 on a
-// GET or HEAD route; and the 412 and 428 that an IfMatch field makes the handler's Check return.
-// The Check itself is the handler's, so the statuses are stated from the type of the field.
+// the ETag an OK, a Created or an Accepted may carry, on its success status, and a 304 on a GET or
+// HEAD route that may answer an OK; and the 412 and 428 that an IfMatch field makes the handler's
+// Check return. The tag is a value of the handler's, so the header is stated as optional; the
+// Check itself is the handler's, so the statuses are stated from the type of the field.
 func statedValidators(responses map[string]any, method string, in *inputPlan, out *outPlan) {
-	if out != nil && out.hasTagged() {
+	tagged, okTagged := false, false
+	if out != nil {
+		tagged, okTagged = out.mayTag()
+	}
+	if tagged {
 		etag := map[string]any{
-			"description": "The version of the body: send it back in If-None-Match to ask whether it changed, and in If-Match to change this version only.",
-			"required":    true,
+			"description": "The version of the body, when the answer has one: send it back in If-None-Match to ask whether it changed, and in If-Match to change this version only.",
 			"schema":      map[string]any{"type": "string"},
 		}
-		if r, ok := responses["200"].(map[string]any); ok {
+		for _, st := range []string{"200", "201", "202"} {
+			r, ok := responses[st].(map[string]any)
+			if !ok {
+				continue
+			}
 			hs, _ := r["headers"].(map[string]any)
 			if hs == nil {
 				hs = map[string]any{}
 				r["headers"] = hs
 			}
-			hs["ETag"] = etag
+			if _, given := hs["ETag"]; !given {
+				hs["ETag"] = etag
+			}
 		}
-		if method == "GET" || method == "HEAD" {
+		if okTagged && (method == "GET" || method == "HEAD") {
 			if _, ok := responses["304"]; !ok {
 				responses["304"] = map[string]any{
 					"description": "Not Modified: the If-None-Match names the current ETag, so the client's copy is the answer and no body is sent.",

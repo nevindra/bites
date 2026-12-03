@@ -12,23 +12,27 @@ import (
 	"github.com/nevindra/bites/bitetest"
 )
 
-type UserSort string
+type UserSort struct{}
 
-func (UserSort) Values() []UserSort { return sortedUsers.Values() }
+func (UserSort) SortBy() SortBy {
+	return SortBy{Unique: "id", Columns: []string{"name", "created_at"}}
+}
 
-type NumberedSort string
+type NumberedSort struct{}
 
-func (NumberedSort) Values() []NumberedSort { return pagedUsers.Values() }
+func (NumberedSort) SortBy() SortBy {
+	return SortBy{Unique: "id", Columns: []string{"name", "id"}}
+}
 
 const userCols = `SELECT id, email, name, age, created_at FROM users WHERE email LIKE $1`
 
 var (
-	sortedUsers = NewSortedFeed[User, UserSort](userCols, "id", "name", "created_at")
-	pagedUsers  = NewSortedPage[User, NumberedSort](userCols, "id", "name", "id")
+	sortedUsers = NewSortedFeed[User, UserSort](userCols)
+	pagedUsers  = NewSortedPage[User, NumberedSort](userCols)
 )
 
 type sortedQuery struct {
-	Sort  UserSort
+	Sort  Sort[UserSort]
 	After bites.Opt[Cursor]
 	Limit Limit
 }
@@ -38,7 +42,7 @@ func (sortedQuery) Defaults() map[string]string {
 }
 
 type pagedQuery struct {
-	Sort   NumberedSort
+	Sort   Sort[NumberedSort]
 	Offset Offset
 	Limit  Limit
 }
@@ -50,10 +54,10 @@ func (pagedQuery) Defaults() map[string]string {
 func sortApp(db DB) *bites.App {
 	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
 	app.Public()
-	app.Get("/users", func(ctx context.Context, in struct{ Query sortedQuery }) (Items[User], error) {
+	app.Get("/users", func(ctx context.Context, in struct{ Query sortedQuery }) (FeedPage[User], error) {
 		return sortedUsers.Fetch(ctx, db, in.Query.Sort, in.Query.After, in.Query.Limit, "sorted-%")
 	})
-	app.Get("/paged", func(ctx context.Context, in struct{ Query pagedQuery }) (Counted[User], error) {
+	app.Get("/paged", func(ctx context.Context, in struct{ Query pagedQuery }) (OffsetPage[User], error) {
 		return pagedUsers.Fetch(ctx, db, in.Query.Sort, in.Query.Offset, in.Query.Limit, "sorted-%")
 	})
 	return app
@@ -83,7 +87,7 @@ func readAllPages(t *testing.T, srv *bitetest.Server, sort string) []User {
 	var out []User
 	target := "/users?limit=2&sort=" + sort
 	for page := 0; ; page++ {
-		var got Items[User]
+		var got FeedPage[User]
 		r := srv.Do(bitetest.Request{Method: "GET", Target: target})
 		if r.Status != 200 || r.JSON(&got) != nil {
 			t.Fatalf("sort=%s page %d: %d %s", sort, page, r.Status, r.Text())
@@ -123,7 +127,7 @@ func TestASortFromTheDefaultsIsUsedWhenNoneIsSentAndABadOneIsA400NamingQuerySort
 	t.Parallel()
 	db, _ := sortedFixture(t)
 	srv := bitetest.Start(t, sortApp(db))
-	var got Items[User]
+	var got FeedPage[User]
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/users"}); r.Status != 200 || r.JSON(&got) != nil || emails(got.Items) != "0c 2b" {
 		t.Fatalf("no sort: %d %s; want the default -name, cara and bo first", r.Status, r.Text())
 	}
@@ -139,7 +143,7 @@ func TestACursorOfOneSortSentWithAnotherIsA400AndNeverAWrongPage(t *testing.T) {
 	t.Parallel()
 	db, _ := sortedFixture(t)
 	srv := bitetest.Start(t, sortApp(db))
-	var got Items[User]
+	var got FeedPage[User]
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/users?sort=name"})
 	if r.Status != 200 || r.JSON(&got) != nil {
 		t.Fatalf("first page: %d %s", r.Status, r.Text())
@@ -158,7 +162,7 @@ func TestASortedPageSortsByTheChosenColumnAndCountsTheTotal(t *testing.T) {
 	t.Parallel()
 	db, _ := sortedFixture(t)
 	srv := bitetest.Start(t, sortApp(db))
-	var got Counted[User]
+	var got OffsetPage[User]
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/paged?sort=-id&limit=2&offset=1"})
 	if r.Status != 200 || r.JSON(&got) != nil || emails(got.Items) != "3a 2b" || got.Total != 5 || got.Offset != 1 {
 		t.Fatalf("sort=-id offset=1: %d %s; want 3a 2b of 5", r.Status, r.Text())
@@ -177,7 +181,7 @@ func TestFetchWithAnEmptyOrAnUnlistedSortSaysWhatToChange(t *testing.T) {
 	_, err := sortedUsers.Fetch(ctx, db, "", bites.Opt[Cursor]{}, 2, "x%")
 	mustContain(t, err, "the sort is empty", "Defaults", `"Sort": "name"`)
 	_, err = sortedUsers.Fetch(ctx, db, "age", bites.Opt[Cursor]{}, 2, "x%")
-	mustContain(t, err, `the sort "age" is not in the allow-list (name, -name, created_at, -created_at)`, "Values()")
+	mustContain(t, err, `the sort "age" is not in the allow-list (name, -name, created_at, -created_at)`, "Sort field must be a pg.Sort")
 	if se := statusOf(err); se == nil || se.Status != 400 {
 		t.Fatalf("status of an unlisted sort = %v; want a 400", se)
 	}
@@ -187,18 +191,46 @@ func TestFetchWithAnEmptyOrAnUnlistedSortSaysWhatToChange(t *testing.T) {
 
 func TestTheSortsAreEachColumnAscendingThenDescendingInTheOrderGiven(t *testing.T) {
 	t.Parallel()
-	if got := fmt.Sprint(sortedUsers.Values()); got != "[name -name created_at -created_at]" {
+	if got := fmt.Sprint(Sort[UserSort]("").Values()); got != "[name -name created_at -created_at]" {
 		t.Fatalf("Values = %s", got)
 	}
-	if got := fmt.Sprint(pagedUsers.Values()); got != "[name -name id -id]" {
+	if got := fmt.Sprint(Sort[NumberedSort]("").Values()); got != "[name -name id -id]" {
 		t.Fatalf("Values = %s", got)
 	}
-	v := sortedUsers.Values()
+	v := Sort[UserSort]("").Values()
 	v[0] = "changed"
-	if sortedUsers.Values()[0] != "name" {
-		t.Fatal("Values gave the declaration's own slice, which a caller could change")
+	if Sort[UserSort]("").Values()[0] != "name" {
+		t.Fatal("Values gave a slice a caller could use to change the next answer")
 	}
 }
+
+type noColumnSort struct{}
+
+func (noColumnSort) SortBy() SortBy { return SortBy{Unique: "id"} }
+
+type unknownColumnSort struct{}
+
+func (unknownColumnSort) SortBy() SortBy { return SortBy{Unique: "id", Columns: []string{"nickname"}} }
+
+type unknownUniqueSort struct{}
+
+func (unknownUniqueSort) SortBy() SortBy { return SortBy{Unique: "uuid", Columns: []string{"name"}} }
+
+type emptyUniqueSort struct{}
+
+func (emptyUniqueSort) SortBy() SortBy { return SortBy{Columns: []string{"name"}} }
+
+type twiceSort struct{}
+
+func (twiceSort) SortBy() SortBy { return SortBy{Unique: "id", Columns: []string{"name", "name"}} }
+
+type minusSort struct{}
+
+func (minusSort) SortBy() SortBy { return SortBy{Unique: "id", Columns: []string{"-name"}} }
+
+type nullableSort struct{}
+
+func (nullableSort) SortBy() SortBy { return SortBy{Unique: "id", Columns: []string{"age"}} }
 
 func TestSortedDeclarationsThatCannotWorkPanicNamingTheLineTheColumnAndTheFix(t *testing.T) {
 	t.Parallel()
@@ -207,15 +239,15 @@ func TestSortedDeclarationsThatCannotWorkPanicNamingTheLineTheColumnAndTheFix(t 
 		fn   func()
 		want []string
 	}{
-		{"no column", func() { NewSortedFeed[User, UserSort](userCols, "id") }, []string{"sort_test.go:", "no column may be sorted by"}},
-		{"a column T has no field for", func() { NewSortedFeed[User, UserSort](userCols, "id", "nickname") }, []string{`the column "nickname" is not a column of pg.User`}},
-		{"a unique column T has no field for", func() { NewSortedPage[User, UserSort](userCols, "uuid", "name") }, []string{`the column "uuid" is not a column of pg.User`}},
-		{"an empty unique column", func() { NewSortedFeed[User, UserSort](userCols, "", "name") }, []string{"the unique column is empty"}},
-		{"a column listed twice", func() { NewSortedFeed[User, UserSort](userCols, "id", "name", "name") }, []string{`the column "name" is listed twice`}},
-		{"a column with a minus sign", func() { NewSortedFeed[User, UserSort](userCols, "id", "-name") }, []string{"begins with a minus sign"}},
-		{"a column that may be NULL", func() { NewSortedFeed[User, UserSort](userCols, "id", "age") }, []string{`"age" is User.Age, which may be NULL`, `sort age`}},
-		{"a scalar T", func() { NewSortedPage[int64, UserSort](`SELECT id FROM users`, "id", "id") }, []string{"is one value, not a row"}},
-		{"SQL that cannot be wrapped", func() { NewSortedFeed[User, UserSort](`SELECT 'open`, "id", "name") }, []string{"sort_test.go:", "is never closed"}},
+		{"no column", func() { NewSortedFeed[User, noColumnSort](userCols) }, []string{"sort_test.go:", "no column may be sorted by", "pg.SortBy{Unique:"}},
+		{"a column T has no field for", func() { NewSortedFeed[User, unknownColumnSort](userCols) }, []string{`the column "nickname" is not a column of pg.User`}},
+		{"a unique column T has no field for", func() { NewSortedPage[User, unknownUniqueSort](userCols) }, []string{`the column "uuid" is not a column of pg.User`}},
+		{"an empty unique column", func() { NewSortedFeed[User, emptyUniqueSort](userCols) }, []string{"a column of SortBy is empty", "SortBy.Unique"}},
+		{"a column listed twice", func() { NewSortedFeed[User, twiceSort](userCols) }, []string{`the column "name" is listed twice`}},
+		{"a column with a minus sign", func() { NewSortedFeed[User, minusSort](userCols) }, []string{"begins with a minus sign"}},
+		{"a column that may be NULL", func() { NewSortedFeed[User, nullableSort](userCols) }, []string{`"age" is User.Age, which may be NULL`, `sort age`}},
+		{"a scalar T", func() { NewSortedPage[int64, NumberedSort](`SELECT id FROM users`) }, []string{"is one value, not a row"}},
+		{"SQL that cannot be wrapped", func() { NewSortedFeed[User, UserSort](`SELECT 'open`) }, []string{"sort_test.go:", "is never closed"}},
 	} {
 		func() {
 			defer func() {

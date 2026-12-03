@@ -43,7 +43,7 @@ Both are registered as plain functions. A function literal and a method value ar
 
 ## The Input and its sections
 
-**An Input is a struct whose fields are named after the part of the request they read.** A field named `Path`, `Query`, `Header`, `Cookie` or `Body` is a [Section](../../GLOSSARY.md); each Section is a struct (or, for `Body`, a struct, list, map, `[]byte`, `Raw[T]`, `Form[T]` or `Upload`), and each of its fields is one value of the request. The name of the Section says where the value comes from, so there are no tags to forget ([ADR 0010](../adr/0010-one-input-struct-with-sections-by-field-name.md)). A field that is not a Section is a value a Provider fills ([Providers](./providers.md)).
+**An Input is a struct whose fields are named after the part of the request they read.** A field named `Path`, `Query`, `Header`, `Cookie`, `Form` or `Body` is a [Section](../../GLOSSARY.md); each Section is a struct (or, for `Body`, a struct, list, map, `[]byte`, `Raw[T]`, `Upload` or `BodyReader`), and each of its fields is one value of the request. The name of the Section says where the value comes from, so there are no tags to forget ([ADR 0010](../adr/0010-one-input-struct-with-sections-by-field-name.md)). A field that is not a Section is a value a Provider fills ([Providers](./providers.md)).
 
 A plain field is required, `Opt[T]` may be absent, and a decoding mistake is a 400 that names the field. [Requests](./requests.md) has each Section in turn, and [Validation](./validation.md) has the rules a type cannot say.
 

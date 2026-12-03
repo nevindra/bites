@@ -6,16 +6,18 @@
 
 | what a client sends | limit | close status |
 |---|---|---|
-| a message, reassembled | 64 KiB per route | 1009 |
-| a message not finished in `MessageTimeout` | 30 s | 1008 |
-| messages being assembled, all sockets together | 64 MiB | 1013 |
-| a binary frame to a route whose message type is not `[]byte` | refused | 1003 |
-| fragments of one message | 128 | 1009 |
+| a message, reassembled | 64 KiB per route | 1009, `CloseMessageTooBig` |
+| a message not finished in `MessageTimeout` | 30 s | 1008, `ClosePolicyViolation` |
+| messages being assembled, all sockets together | 64 MiB | 1013, `CloseTryAgainLater` |
+| a binary frame to a route whose message type is not `[]byte` | refused | 1003, `CloseUnsupportedData` |
+| fragments of one message | 128 | 1009, `CloseMessageTooBig` |
 | a control frame | 125 bytes, never fragmented | 1002 |
-| pings and pongs, one bucket | burst of 32, refilled at 32 a second | 1008 |
-| a text message that is not UTF-8 | refused | 1007 |
+| pings and pongs, one bucket | burst of 32, refilled at 32 a second | 1008, `ClosePolicyViolation` |
+| a text message that is not UTF-8 | refused | 1007, `CloseInvalidData` |
 | a frame that is not masked | refused | 1002 |
 | a close handshake not finished | 5 s | connection dropped |
+
+The statuses the framework sends have names in the root package, typed `uint16` (decided 2026-12-03): `CloseNormal` (1000), `CloseGoingAway` (1001), `CloseUnsupportedData` (1003), `CloseInvalidData` (1007), `ClosePolicyViolation` (1008), `CloseMessageTooBig` (1009), `CloseInternalError` (1011), `CloseServiceRestart` (1012) and `CloseTryAgainLater` (1013), for `Socket.Close`, `CloseError`, `SocketOwners.Close` and a comparison with `CloseInfo.Status`; 1002, a protocol error, is the engine's alone and has none. Until then each was a bare number in the code, the doc comments and an application's comparisons, and an agent reading `info.Status == 1013` had to look the number up ([redesign I45](../research/api-redesign/redesign.md)). A status the framework never sends (an application's 4401) is still written as its number: a name for every status of RFC 6455 would be a list to read for no check gained.
 
 A handshake without `Sec-WebSocket-Version: 13` gets 426 with `Sec-WebSocket-Version: 13`. The handshake answers are 405 with `Allow: GET` for another method (HEAD included), 400 problem+json for a malformed handshake, 426 for another version, and 403 problem+json for a refused Origin, each with a `detail` that names the route as a WebSocket route. Outbound is bounded by [ADR 0037](0037-a-slow-reader-is-closed-not-buffered-forever.md).
 

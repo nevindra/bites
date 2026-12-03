@@ -2,6 +2,8 @@
 
 Taken on 2026-11-17, Go 1.27.4, on an AMD Ryzen 7 9700X (8 cores, 16 threads), at commit `1a466f6` with the change of [ADR 0089](../../adr/0089-an-answer-carries-a-validator-and-a-write-checks-the-version-it-read.md) in the working tree, pinned to cores 2,3,10,11 with `taskset`. The numbers are medians of the runs listed, with their spread; the machine was not otherwise idle, which shows in the large spread of the 8 KB rows.
 
+Since 2026-12-03 `Tagged[T]` is the `ETag` field of `OK[T]`, `Created[T]` and `Accepted[T]` ([ADR 0089](../../adr/0089-an-answer-carries-a-validator-and-a-write-checks-the-version-it-read.md)), and the programs below are renamed with it: `BenchmarkTaggedAnswers` is `BenchmarkETagAnswers`, and the two allocation tests are `TestAnOKWithAnETagItsMatching304ATagMadeFromTheBodyAndACreatedWithAnETagAllocateTwice` and `TestAPutThatChecksIfMatchAndAnswersAnOKWithAnETagAllocatesTwice`. The numbers are those of the commit named above.
+
 ## The hash a body tag is made of
 
 [`hash/hash_test.go`](hash/hash_test.go) is its own module and hashes a buffer of each size with four hashes, three runs each (raw output [`hash.txt`](hash.txt)), no allocation in any:

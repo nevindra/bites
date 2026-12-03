@@ -162,6 +162,12 @@
             },
             "description": "Created",
             "headers": {
+              "ETag": {
+                "description": "The version of the body, when the answer has one: send it back in If-None-Match to ask whether it changed, and in If-Match to change this version only.",
+                "schema": {
+                  "type": "string"
+                }
+              },
               "Location": {
                 "description": "The URL of the created resource.",
                 "required": true,

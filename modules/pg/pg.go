@@ -43,7 +43,7 @@ type DB interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// ErrNotFound is what One and Table.Update answer when no row was found, wrapped with the
+// ErrNotFound is what One, Table.Update and Table.Delete answer when no row was found, wrapped with the
 // declaration that found none: errors.Is(err, pg.ErrNotFound). Returned from a handler it is a 404
 // problem+json whose detail is "not found"; the SQL never reaches the client. A handler that wants
 // its own words answers bites.NotFound("no such user") when errors.Is(err, pg.ErrNotFound).

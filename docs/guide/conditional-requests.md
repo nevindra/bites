@@ -1,12 +1,12 @@
 # Conditional requests
 
-**A handler gives an answer a version with `Tagged`, so a client that already has it gets a 304 and no body, and a write checks the version the client read with `IfMatch`, so two people who edit one record cannot overwrite each other.**
+**A handler gives an answer a version in the `ETag` field of an `OK`, so a client that already has it gets a 304 and no body, and a write checks the version the client read with `IfMatch`, so two people who edit one record cannot overwrite each other.**
 
-**Reference:** [`Tagged`, `ETag`](../reference/responses.md#tagged), [`IfMatch`](../reference/input.md#ifmatch) · **Design:** [Responses](../design/responses.md)
+**Reference:** [`OK`](../reference/responses.md#ok), [`ETagOf`](../reference/responses.md#etagof), [`IfMatch`](../reference/input.md#ifmatch) · **Design:** [Responses](../design/responses.md)
 
 ## Letting a client ask "has it changed?"
 
-**Return a [`Tagged`](../reference/responses.md#tagged) with the version of the record as its `ETag`, and a GET that already has that version is answered with a 304 and no body.** The version is the text a client will send back, so it is a counter, an update time or a digest, and the framework puts the quotes on ([ADR 0089](../adr/0089-an-answer-carries-a-validator-and-a-write-checks-the-version-it-read.md)). The body is not even encoded when the version matches.
+**Return an [`OK`](../reference/responses.md#ok) whose `ETag` is [`ETagOf`](../reference/responses.md#etagof) the version of the record, and a GET that already has that version is answered with a 304 and no body.** The version is the text a client will send back, so it is a counter, an update time or a digest, and the framework puts the quotes on ([ADR 0089](../adr/0089-an-answer-carries-a-validator-and-a-write-checks-the-version-it-read.md)). The body is not even encoded when the version matches.
 
 <!-- compiles: decls -->
 ```go
@@ -25,18 +25,16 @@ type Rooms struct {
 
 type GetRoom struct{ Path struct{ ID int64 } }
 
-func (s *Rooms) Get(ctx context.Context, in GetRoom) (bites.Tagged[Room], error) {
+func (s *Rooms) Get(ctx context.Context, in GetRoom) (bites.OK[Room], error) {
 	s.mu.Lock()
 	r, ok := s.byID[in.Path.ID]
 	s.mu.Unlock()
 	if !ok {
-		return bites.Tagged[Room]{}, bites.NotFound("no such room")
+		return bites.OK[Room]{}, bites.NotFound("no such room")
 	}
-	return bites.Tagged[Room]{
-		Body:   r,
-		ETag:   bites.ETag{Version: strconv.FormatInt(r.Version, 10)},
-		Header: bites.Header{"Cache-Control": {"no-cache"}},
-	}, nil
+	out := bites.OK[Room]{Body: r, ETag: bites.ETagOf(strconv.FormatInt(r.Version, 10))}
+	out.Header.Set("Cache-Control", "no-cache")
+	return out, nil
 }
 ```
 
@@ -64,7 +62,7 @@ Cache-Control: no-cache
 
 **An answer that differs by who asks must say so.** A 304 goes to anyone who holds the tag, so a record that differs by user carries `Cache-Control: private` or a `Vary` in `Header`, which the 304 keeps; the framework does not know that the record is private.
 
-A `Tagged` on a PUT or POST only sends the tag, so a write can answer with the new version of the record it changed; `If-None-Match` is not evaluated there.
+An `OK` with an `ETag` on a PUT or POST only sends the tag, so a write can answer with the new version of the record it changed; `If-None-Match` is not evaluated there.
 
 ## A tag made from the body
 
@@ -72,7 +70,7 @@ A `Tagged` on a PUT or POST only sends the tag, so a write can answer with the n
 
 <!-- compiles: decls -->
 ```go
-func (s *Rooms) List(ctx context.Context, in struct{}) (bites.Tagged[[]Room], error) {
+func (s *Rooms) List(ctx context.Context, in struct{}) (bites.OK[[]Room], error) {
 	s.mu.Lock()
 	rooms := make([]Room, 0, len(s.byID))
 	for _, r := range s.byID {
@@ -80,7 +78,7 @@ func (s *Rooms) List(ctx context.Context, in struct{}) (bites.Tagged[[]Room], er
 	}
 	s.mu.Unlock()
 	slices.SortFunc(rooms, func(a, b Room) int { return int(a.ID - b.ID) })
-	return bites.Tagged[[]Room]{Body: rooms, ETag: bites.ETagOfBody()}, nil
+	return bites.OK[[]Room]{Body: rooms, ETag: bites.ETagOfBody()}, nil
 }
 ```
 
@@ -98,19 +96,19 @@ type UpdateRoom struct {
 	Body   struct{ Name bites.NonEmpty }
 }
 
-func (s *Rooms) Update(ctx context.Context, in UpdateRoom) (bites.Tagged[Room], error) {
+func (s *Rooms) Update(ctx context.Context, in UpdateRoom) (bites.OK[Room], error) {
 	s.mu.Lock() // the check and the write are one step under the lock
 	defer s.mu.Unlock()
 	cur, ok := s.byID[in.Path.ID]
 	if !ok {
-		return bites.Tagged[Room]{}, bites.NotFound("no such room") // before the check
+		return bites.OK[Room]{}, bites.NotFound("no such room") // before the check
 	}
 	if err := in.Header.IfMatch.Check(strconv.FormatInt(cur.Version, 10)); err != nil {
-		return bites.Tagged[Room]{}, err // a 428 with no If-Match, a 412 with a stale one
+		return bites.OK[Room]{}, err // a 428 with no If-Match, a 412 with a stale one
 	}
 	cur.Name, cur.Version = string(in.Body.Name), cur.Version+1
 	s.byID[cur.ID] = cur
-	return bites.Tagged[Room]{Body: cur, ETag: bites.ETag{Version: strconv.FormatInt(cur.Version, 10)}}, nil
+	return bites.OK[Room]{Body: cur, ETag: bites.ETagOf(strconv.FormatInt(cur.Version, 10))}, nil
 }
 ```
 
@@ -142,7 +140,7 @@ Content-Type: application/problem+json
 ```go
 n, err := res.RowsAffected() // UPDATE rooms SET name = $1, version = version + 1 WHERE id = $2 AND version = $3
 if err == nil && n == 0 {
-	return bites.Tagged[Room]{}, bites.PreconditionFailed("the record changed: GET it again and retry")
+	return bites.OK[Room]{}, bites.PreconditionFailed("the record changed: GET it again and retry")
 }
 ```
 
@@ -178,9 +176,9 @@ func (s *Rooms) Touch(ctx context.Context, in UpdateRoom) (bites.NoContent, erro
 
 ## What the document says and what Registration refuses
 
-**The API document states what the types say.** A `Tagged` has a required `ETag` header on its 200, and a GET or HEAD route a 304 that carries it. An `IfMatch` field is an optional `If-Match` header parameter, and the route has the 412 and 428 that `Check` answers.
+**The API document states what the types say.** An `OK`, a `Created` and an `Accepted` state an optional `ETag` header on their success status (the zero `ETag` sends none), and a GET or HEAD route that may answer an `OK` a 304 that carries it. A `Created` with an `ETag` is a 201 with the tag and never a 304, since it answers a write. An `IfMatch` field is an optional `If-Match` header parameter, and the route has the 412 and 428 that `Check` answers.
 
-Registration refuses an `IfMatch` outside a Header section, one that is not named `IfMatch`, an `Opt[IfMatch]` (a zero `IfMatch` is already absent) and a list of `IfMatch`. A `Tagged` with an empty `ETag`, a `Version` that cannot be in a tag (empty, over 128 bytes, a quote, a space) or an `ETag` in its `Header` as well is a logged 500 that names what to change.
+Registration refuses an `IfMatch` outside a Header section, one that is not named `IfMatch`, an `Opt[IfMatch]` (a zero `IfMatch` is already absent) and a list of `IfMatch`. The fields of an `ETag` are not exported, so a tag is made only by `ETagOf`, `WeakETagOf` or `ETagOfBody`. A version that cannot be in a tag (empty, over 128 bytes, a quote, a space) and an `ETag` in the `Header` of an `OK`, a `Created` or an `Accepted` are each a logged 500 that names what to change.
 
 ## Testing a write
 

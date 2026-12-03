@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+	"uuid"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -19,7 +20,7 @@ import (
 // Job is one job of a kind as its handler gets it: its arguments decoded into T and where it stands.
 type Job[T any] struct {
 	// ID is the job's id, the same on every attempt.
-	ID ID
+	ID uuid.UUID
 	// Kind is the name the kind was registered with.
 	Kind string
 	// Queue is the queue the job was claimed from.
@@ -37,8 +38,8 @@ type Job[T any] struct {
 	// UniqueKey is the unique key it was enqueued with, empty when none. A periodic job's is its
 	// schedule's name, "@" and the Unix seconds of its period.
 	UniqueKey string
-	// ConcurrencyKey is the key it was enqueued with, empty when none.
-	ConcurrencyKey string
+	// LimitKey is the key it was enqueued with, empty when none.
+	LimitKey string
 	// ScheduledAt is when the job was first due: the time it was enqueued, its RunAt or its Delay,
 	// or the start of its period for a periodic job. A retry or a snooze does not change it, so it
 	// is the value to key an idempotent write on ("the report of this period").
@@ -49,9 +50,9 @@ type Job[T any] struct {
 	own *owned // the attempt this Job was given to; nil for a Job a test made
 }
 
-// owned is what a Job knows of the attempt it was given to: the Client and the claim token.
+// owned is what a Job knows of the attempt it was given to: the Queue and the claim token.
 type owned struct {
-	c     *Client
+	c     *Queue
 	claim [16]byte
 }
 
@@ -116,11 +117,37 @@ func (o *owned) check(method string, tx pgx.Tx) error {
 	return nil
 }
 
-// KindOptions are the settings of one kind, given to Register. The zero value is valid.
+// NamedQueue is one of the queues the Queue was declared with (Options.Queues), made by
+// Queue.Named. KindOptions.Queue and EnqueueOptions.Queue take it and not a string, so a name that
+// is not declared is refused where Named is called, at Registration, and cannot be written at an
+// Enqueue at all: a string does not compile there. The zero value is "no queue given": the kind's
+// own for an enqueue, DefaultQueue for a kind. It is comparable, and may be kept in a variable or
+// a struct field for the life of the Queue.
+type NamedQueue struct {
+	q    *Queue
+	name string
+}
+
+// String is the queue's name, such as "mail"; empty for the zero value.
+func (n NamedQueue) String() string { return n.name }
+
+// Named returns the queue called name, one of the keys of Options.Queues, to give to
+// KindOptions.Queue and EnqueueOptions.Queue. Call it where the kinds are registered and keep the
+// value; it panics, naming the line that called it, when name is not declared (the message lists
+// the declared names and says to add it to Options.Queues).
+func (c *Queue) Named(name string) NamedQueue {
+	if _, ok := c.opt.Queues[name]; !ok {
+		panic(fmt.Sprintf("pgjobs.Queue.Named(%q): the queue is not one of Options.Queues (%s): add it there, as Queues: map[string]int{%q: <workers>}, or name one of them\n\tregistered at %s", name, strings.Join(c.queues, ", "), name, callerWhere(2)))
+	}
+	return NamedQueue{q: c, name: name}
+}
+
+// KindOptions are the settings of one kind, given to Queue.Kind. The zero value is valid.
 type KindOptions struct {
-	// Queue is the queue the kind's jobs are enqueued on unless an enqueue names another. It must
-	// be one of Options.Queues. Empty means DefaultQueue.
-	Queue string
+	// Queue is the queue the kind's jobs are enqueued on unless an enqueue names another: give
+	// q.Named("mail"), a queue of Options.Queues. The zero value means DefaultQueue, which must
+	// then be one of Options.Queues (it is when Queues is empty).
+	Queue NamedQueue
 	// MaxAttempts is how many attempts a job of the kind has unless its enqueue says. Zero means
 	// DefaultMaxAttempts (20); 1 means it is never tried again.
 	MaxAttempts int
@@ -132,10 +159,10 @@ type KindOptions struct {
 	// Backoff is how long to wait before the next attempt after attempt n failed (n is 1 after the
 	// first). Nil means DefaultBackoff. A function that returns a negative time is read as zero.
 	Backoff func(attempt int) time.Duration
-	// MaxRunningPerKey is how many jobs of the kind with one EnqueueOptions.ConcurrencyKey run at
+	// MaxRunningPerKey is how many jobs of the kind with one EnqueueOptions.LimitKey run at
 	// once, across every instance: "one upload per user at a time" is 1. A job whose key has no
 	// free place waits, available, and is claimed when one ends; it is not snoozed or counted.
-	// Zero means no limit, and an Enqueue with a ConcurrencyKey is then refused. Every instance
+	// Zero means no limit, and an Enqueue with a LimitKey is then refused. Every instance
 	// that registers the kind must give the same number. The claims of a queue that has such a
 	// kind take a lock on the queue, one instance at a time: give limited kinds a queue of their
 	// own when their queue is busy. The limit counts running rows, not handlers: a handler still at
@@ -149,22 +176,23 @@ type KindOptions struct {
 type EnqueueOptions struct {
 	// RunAt is when the job becomes due. Zero means now. A time in the past is due at once.
 	RunAt time.Time
-	// Delay makes the job due this long from now, on the Client's clock. Give RunAt or Delay, not
+	// Delay makes the job due this long from now, on the Queue's clock. Give RunAt or Delay, not
 	// both; a negative Delay is refused.
 	Delay time.Duration
-	// Queue is the queue the job goes on, one of Options.Queues. Empty means the kind's.
-	Queue string
+	// Queue is the queue the job goes on: give q.Named("mail"), made by the Queue the kind belongs
+	// to. The zero value means the kind's. One made by another Queue is refused by Enqueue.
+	Queue NamedQueue
 	// Priority orders the due jobs of one queue: a higher one is claimed first, and jobs of one
 	// priority by the time they became due, then by id. Between -100 and 100; zero by default.
 	Priority int
 	// MaxAttempts is how many attempts this job has in all. Zero means the kind's.
 	MaxAttempts int
-	// ConcurrencyKey, when not empty, limits how many jobs of the kind with this key run at once,
+	// LimitKey, when not empty, limits how many jobs of the kind with this key run at once,
 	// to the kind's MaxRunningPerKey, across every instance: the id of the user, the device, the
 	// account whose work must not run side by side. Unlike UniqueKey it stores every job; it keeps
 	// them from running together. At most 512 bytes of UTF-8 with no NUL; refused for a kind with
 	// no MaxRunningPerKey, and with a Queue other than the kind's.
-	ConcurrencyKey string
+	LimitKey string
 	// UniqueKey, when not empty, makes this Enqueue store nothing while a job of the same kind
 	// with the same key is available (due or waiting for its time, a retry included) or running:
 	// Enqueue then returns that job's id with Duplicate set. Once the job has completed, failed or
@@ -175,7 +203,7 @@ type EnqueueOptions struct {
 // Enqueued is what Enqueue did.
 type Enqueued struct {
 	// ID is the id of the job stored, or, when Duplicate, of the job that already holds the key.
-	ID ID
+	ID uuid.UUID
 	// Duplicate is true when a job of the kind with the same UniqueKey was available or running,
 	// and nothing was stored.
 	Duplicate bool
@@ -183,13 +211,13 @@ type Enqueued struct {
 
 // Kind is a registered kind of job with arguments of type T: the handle Enqueue is called on, so a
 // job can only be enqueued for a kind that exists, with arguments of its type. Make one with
-// Register.
+// Queue.Kind.
 type Kind[T any] struct {
-	c *Client
+	c *Queue
 	k *kind
 }
 
-// kind is what the Client keeps of a registered kind.
+// kind is what the Queue keeps of a registered kind.
 type kind struct {
 	name        string
 	queue       string
@@ -200,8 +228,10 @@ type kind struct {
 	run         func(ctx context.Context, r Record, own *owned) error // decodes the arguments and calls the handler
 }
 
-// Register adds a kind named name to c, whose jobs carry arguments of type T and are run by handle,
-// and returns the Kind to enqueue them with. Register every kind before the Service starts.
+// Kind adds a kind named name to the Queue, whose jobs carry arguments of type T and are run by handle,
+// and returns the Kind to enqueue them with. Register every kind before the Worker starts, in
+// every process that enqueues or runs it (a web process registers kinds to enqueue them and does
+// not add the Worker).
 //
 // handle returns nil when the job is done. Any other error is a failed attempt, tried again after
 // the kind's Backoff until its MaxAttempts are spent, after which the job is kept as failed with
@@ -213,14 +243,14 @@ type kind struct {
 // The arguments are encoded with encoding/json/v2 when enqueued and decoded into T for each
 // attempt; a job whose arguments do not decode fails at once with the decoding error.
 //
-// Register panics, naming the line that called it, when name is not a plain name (letters,
+// Kind panics, naming the line that called it, when name is not a plain name (letters,
 // digits, ".", "_", ":", "-", at most 100 bytes), a kind of that name is registered, handle is
 // nil, the zero T cannot be encoded as JSON, the queue is not one of Options.Queues, MaxAttempts
-// or Timeout is negative, more than one KindOptions is given, or c's Service has started.
-func Register[T any](c *Client, name string, handle func(ctx context.Context, job Job[T]) error, opts ...KindOptions) *Kind[T] {
+// or Timeout is negative, more than one KindOptions is given, or the Queue's Worker has started.
+func (c *Queue) Kind[T any](name string, handle func(ctx context.Context, job Job[T]) error, opts ...KindOptions) *Kind[T] {
 	where := callerWhere(2)
 	fail := func(format string, args ...any) {
-		panic(fmt.Sprintf("pgjobs.Register(%q): %s\n\tregistered at %s", name, fmt.Sprintf(format, args...), where))
+		panic(fmt.Sprintf("pgjobs.Queue.Kind(%q): %s\n\tregistered at %s", name, fmt.Sprintf(format, args...), where))
 	}
 	if !plainName.MatchString(name) {
 		fail("the name is not a plain name: give letters, digits and \".\", \"_\", \":\", \"-\", starting with a letter or digit, at most 100 bytes, such as \"send-mail\"")
@@ -240,11 +270,16 @@ func Register[T any](c *Client, name string, handle func(ctx context.Context, jo
 	if _, err := json.Marshal(zero); err != nil {
 		fail("the arguments type %T cannot be encoded as JSON: %v; give a type of JSON values, such as a struct of strings and numbers", zero, err)
 	}
-	if o.Queue == "" {
-		o.Queue = DefaultQueue
-	}
-	if _, ok := c.opt.Queues[o.Queue]; !ok {
-		fail("queue %q is not one of Options.Queues (%s): add it there, or name one of them", o.Queue, strings.Join(c.queues, ", "))
+	queue := DefaultQueue
+	switch {
+	case o.Queue.q == nil && o.Queue.name == "":
+		if _, ok := c.opt.Queues[DefaultQueue]; !ok {
+			fail("KindOptions.Queue is not given and the queue %q is not one of Options.Queues (%s): give Queue: q.Named(...) with one of them, or add %q there", DefaultQueue, strings.Join(c.queues, ", "), DefaultQueue)
+		}
+	case o.Queue.q != c:
+		fail("KindOptions.Queue %q was made by another Queue: call Named on the Queue the kind is registered on", o.Queue.name)
+	default:
+		queue = o.Queue.name
 	}
 	if o.MaxAttempts < 0 || o.Timeout < 0 {
 		fail("MaxAttempts %d or Timeout %v is negative: give a positive value, or zero for the default", o.MaxAttempts, o.Timeout)
@@ -261,7 +296,7 @@ func Register[T any](c *Client, name string, handle func(ctx context.Context, jo
 	if o.Backoff == nil {
 		o.Backoff = DefaultBackoff
 	}
-	k := &kind{name: name, queue: o.Queue, maxAttempts: o.MaxAttempts, timeout: o.Timeout, backoff: o.Backoff, maxPerKey: o.MaxRunningPerKey}
+	k := &kind{name: name, queue: queue, maxAttempts: o.MaxAttempts, timeout: o.Timeout, backoff: o.Backoff, maxPerKey: o.MaxRunningPerKey}
 	k.run = func(ctx context.Context, r Record, own *owned) error {
 		var args T
 		if err := json.Unmarshal(r.Args, &args); err != nil {
@@ -269,13 +304,13 @@ func Register[T any](c *Client, name string, handle func(ctx context.Context, jo
 		}
 		return handle(ctx, Job[T]{
 			ID: r.ID, Kind: r.Kind, Queue: r.Queue, Args: args, Attempt: r.Attempt, MaxAttempts: r.MaxAttempts,
-			Priority: r.Priority, UniqueKey: r.UniqueKey, ConcurrencyKey: r.ConcurrencyKey, ScheduledAt: r.ScheduledAt, CreatedAt: r.CreatedAt, own: own,
+			Priority: r.Priority, UniqueKey: r.UniqueKey, LimitKey: r.LimitKey, ScheduledAt: r.ScheduledAt, CreatedAt: r.CreatedAt, own: own,
 		})
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.started {
-		fail("the Client's Service has started: register every kind before the app serves")
+		fail("the Queue's Worker has started: register every kind before the app serves")
 	}
 	if _, dup := c.kinds[name]; dup {
 		fail("a kind of this name is registered: a name is one kind; give the second its own")
@@ -298,7 +333,7 @@ func (k *Kind[T]) Name() string { return k.k.name }
 // Delay or MaxAttempts, a priority outside -100 to 100, a queue that is not one of Options.Queues,
 // a unique key over MaxUniqueKey or not UTF-8, more than one EnqueueOptions, and an error of the
 // database (which, in a transaction, has aborted it); one naming a column or table the tables
-// lack says to run pgmigrate.Run with Client.Migrations().
+// lack says to run pgmigrate.Run with Queue.Migrations().
 func (k *Kind[T]) Enqueue(ctx context.Context, q Querier, args T, opts ...EnqueueOptions) (Enqueued, error) {
 	b, err := json.Marshal(args)
 	if err != nil {
@@ -316,7 +351,7 @@ func (k *Kind[T]) Enqueue(ctx context.Context, q Querier, args T, opts ...Enqueu
 }
 
 // enqueue stores a job of k with the encoded args through q.
-func (c *Client) enqueue(ctx context.Context, q Querier, k *kind, args []byte, o EnqueueOptions) (Enqueued, error) {
+func (c *Queue) enqueue(ctx context.Context, q Querier, k *kind, args []byte, o EnqueueOptions) (Enqueued, error) {
 	bad := func(format string, a ...any) (Enqueued, error) {
 		return Enqueued{}, fmt.Errorf("pgjobs: enqueue %s: %s", k.name, fmt.Sprintf(format, a...))
 	}
@@ -337,22 +372,22 @@ func (c *Client) enqueue(ctx context.Context, q Querier, k *kind, args []byte, o
 		return bad("the unique key is %d bytes, over MaxUniqueKey (%d)", len(o.UniqueKey), MaxUniqueKey)
 	case !utf8.ValidString(o.UniqueKey) || strings.IndexByte(o.UniqueKey, 0) >= 0:
 		return bad("the unique key is not UTF-8 text with no NUL")
-	case o.ConcurrencyKey != "" && k.maxPerKey == 0:
-		return bad("a ConcurrencyKey is given and the kind has no MaxRunningPerKey: set KindOptions.MaxRunningPerKey at Register to how many of one key may run at once")
-	case len(o.ConcurrencyKey) > MaxUniqueKey:
-		return bad("the concurrency key is %d bytes, over %d", len(o.ConcurrencyKey), MaxUniqueKey)
-	case !utf8.ValidString(o.ConcurrencyKey) || strings.IndexByte(o.ConcurrencyKey, 0) >= 0:
-		return bad("the concurrency key is not UTF-8 text with no NUL")
+	case o.LimitKey != "" && k.maxPerKey == 0:
+		return bad("a LimitKey is given and the kind has no MaxRunningPerKey: set KindOptions.MaxRunningPerKey at Queue.Kind to how many of one key may run at once")
+	case len(o.LimitKey) > MaxUniqueKey:
+		return bad("the limit key is %d bytes, over %d", len(o.LimitKey), MaxUniqueKey)
+	case !utf8.ValidString(o.LimitKey) || strings.IndexByte(o.LimitKey, 0) >= 0:
+		return bad("the limit key is not UTF-8 text with no NUL")
 	}
-	queue := o.Queue
-	if queue == "" {
-		queue = k.queue
+	queue := k.queue
+	if o.Queue.q != nil || o.Queue.name != "" {
+		if o.Queue.q != c {
+			return bad("Queue %q was made by another Queue: call Named on the Queue the kind is registered on", o.Queue.name)
+		}
+		queue = o.Queue.name
 	}
-	if _, ok := c.opt.Queues[queue]; !ok {
-		return bad("queue %q is not one of Options.Queues (%s)", queue, strings.Join(c.queues, ", "))
-	}
-	if o.ConcurrencyKey != "" && queue != k.queue {
-		return bad("a job with a ConcurrencyKey goes on its kind's queue %q, where the claims count its key; leave Queue empty or give %q", k.queue, k.queue)
+	if o.LimitKey != "" && queue != k.queue {
+		return bad("a job with a LimitKey goes on its kind's queue %q, where the claims count its key; leave Queue empty or give %q", k.queue, k.queue)
 	}
 	maxAttempts := o.MaxAttempts
 	if maxAttempts == 0 {
@@ -370,8 +405,8 @@ func (c *Client) enqueue(ctx context.Context, q Querier, k *kind, args []byte, o
 	if o.UniqueKey != "" {
 		key = &o.UniqueKey
 	}
-	if o.ConcurrencyKey != "" {
-		ckey = &o.ConcurrencyKey
+	if o.LimitKey != "" {
+		ckey = &o.LimitKey
 	}
 	if t, ok := bites.TraceFrom(ctx); ok {
 		s := t.Traceparent()
@@ -396,7 +431,7 @@ func (c *Client) enqueue(ctx context.Context, q Querier, k *kind, args []byte, o
 		// and the insert is tried again.
 		err = q.QueryRow(ctx, c.q.existing, k.name, o.UniqueKey).Scan(&got)
 		if err == nil {
-			return Enqueued{ID: ID(got), Duplicate: true}, nil
+			return Enqueued{ID: uuid.UUID(got), Duplicate: true}, nil
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return Enqueued{}, fmt.Errorf("pgjobs: enqueue %s: %w", k.name, err)
@@ -405,10 +440,10 @@ func (c *Client) enqueue(ctx context.Context, q Querier, k *kind, args []byte, o
 	return bad("the unique key %q was taken and freed three times while this enqueue looked; try again", o.UniqueKey)
 }
 
-// wake sends the notification that a job of queue is due, through q, when the Client has a Broker.
+// wake sends the notification that a job of queue is due, through q, when the Queue has a Broker.
 // Through the pool the job is already stored, so a failed notification is logged and the workers
 // find the job by polling; in a transaction the failure has aborted it and is returned.
-func (c *Client) wake(ctx context.Context, q Querier, queue string) error {
+func (c *Queue) wake(ctx context.Context, q Querier, queue string) error {
 	if c.opt.Notify == nil {
 		return nil
 	}
@@ -436,7 +471,7 @@ func DefaultBackoff(attempt int) time.Duration {
 }
 
 // Snooze is what a handler returns to run its job again after d, without counting an attempt: the
-// job is available again at d from now on the Client's clock, with the attempt it had. Use it for
+// job is available again at d from now on the Queue's clock, with the attempt it had. Use it for
 // a job that waits for something (a file still being uploaded, a rate limit of another service). A
 // negative d is a failed attempt naming the mistake.
 func Snooze(d time.Duration) error { return &snoozeError{d: d} }
@@ -462,7 +497,7 @@ func (f *failError) Error() string {
 func (f *failError) Unwrap() error { return f.err }
 
 // inTransaction reports whether a statement through q may belong to a transaction the caller
-// holds, so that its failure aborts it: true for anything that is not the Client's own DB, a pool
+// holds, so that its failure aborts it: true for anything that is not the Queue's own DB, a pool
 // or a plain connection. The doubt is resolved toward the error, which the caller sees.
 func inTransaction(own DB, q Querier) bool {
 	switch q.(type) {

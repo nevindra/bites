@@ -1,10 +1,10 @@
-// Package pgnotify is a bites.Broker over Postgres LISTEN and NOTIFY: a bites.Topic made with
-// bites.NewTopic and this Broker reaches the WebSockets of every instance of an application that
-// shares one Postgres (ADR 0081).
+// Package pgnotify is a realtime.Broker over Postgres LISTEN and NOTIFY: a realtime.Topics made
+// with realtime.NewTopics and this Broker reaches the WebSockets and event streams of every
+// instance of an application that shares one Postgres (ADR 0081).
 //
 // One connection of each instance does LISTEN on one channel and carries every Topic, so a Socket
 // and a Topic cost no database connection. Publishing uses a pool. The package handles what an
-// application gets wrong by hand: a payload over Postgres's limit is a *bites.PayloadError and never cut, a
+// application gets wrong by hand: a payload over Postgres's limit is a *realtime.PayloadError and never cut, a
 // LISTEN connection that drops is reopened with a growing pause and each attempt logged, and a
 // Topic is told when notifications may have been missed. It depends on github.com/jackc/pgx/v5.
 //
@@ -28,7 +28,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/realtime"
 )
 
 // MaxNotification is the largest notification Postgres accepts, in bytes: the payload must be
@@ -39,8 +39,8 @@ const MaxNotification = 7999
 const maxName = 255
 
 // ErrClosed is returned by Publish after Close, and is what the Fail of a subscription receives
-// when Close ends it. It wraps bites.ErrBrokerClosed, so errors.Is finds either.
-var ErrClosed = fmt.Errorf("pgnotify: the Broker is closed: %w", bites.ErrBrokerClosed)
+// when Close ends it. It wraps realtime.ErrBrokerClosed, so errors.Is finds either.
+var ErrClosed = fmt.Errorf("pgnotify: the Broker is closed: %w", realtime.ErrBrokerClosed)
 
 // Options are the settings of New.
 type Options struct {
@@ -76,7 +76,7 @@ type Options struct {
 	KeepAlive time.Duration
 }
 
-// Broker implements bites.Broker over Postgres.
+// Broker implements realtime.Broker over Postgres.
 type Broker struct {
 	opt     Options
 	pool    *pgxpool.Pool
@@ -190,7 +190,7 @@ func (b *Broker) Accepts(name string) error {
 
 // Publish sends payload to every instance listening on the channel, this one included, with
 // pg_notify on the pool. The notification is the name, a newline and the payload, and it must be at
-// most MaxNotification bytes: a larger one is a *bites.PayloadError whose Limit is what the name
+// most MaxNotification bytes: a larger one is a *realtime.PayloadError whose Limit is what the name
 // leaves the payload (MaxNotification less the name and the newline), and nothing is sent. It
 // returns when Postgres has accepted the notification; delivery follows when the listeners read it. Notifications of one publisher that wait for each Publish arrive in order.
 func (b *Broker) Publish(ctx context.Context, name string, payload []byte) error {
@@ -198,7 +198,7 @@ func (b *Broker) Publish(ctx context.Context, name string, payload []byte) error
 		return fmt.Errorf("pgnotify: %w", err)
 	}
 	if n := len(name) + 1 + len(payload); n > MaxNotification {
-		return &bites.PayloadError{Name: name, Size: len(payload), Limit: MaxNotification - len(name) - 1}
+		return &realtime.PayloadError{Name: name, Size: len(payload), Limit: MaxNotification - len(name) - 1}
 	}
 	if err := b.check(name, payload); err != nil {
 		return err
@@ -208,7 +208,7 @@ func (b *Broker) Publish(ctx context.Context, name string, payload []byte) error
 	defer cancel()
 	if _, err := b.pool.Exec(ctx, "SELECT pg_notify($1, $2)", b.opt.Channel, name+"\n"+string(payload)); err != nil {
 		if unreachable(parent, err) {
-			return fmt.Errorf("pgnotify: NOTIFY %q: %w: %w", name, bites.ErrBrokerDown, err)
+			return fmt.Errorf("pgnotify: NOTIFY %q: %w: %w", name, realtime.ErrBrokerDown, err)
 		}
 		return fmt.Errorf("pgnotify: NOTIFY %q: %w", name, err)
 	}
@@ -216,7 +216,7 @@ func (b *Broker) Publish(ctx context.Context, name string, payload []byte) error
 }
 
 // unreachable reports whether a failed statement says Postgres could not be reached or did not
-// answer in time, which is bites.ErrBrokerDown: an answer from the server (a *pgconn.PgError) and
+// answer in time, which is realtime.ErrBrokerDown: an answer from the server (a *pgconn.PgError) and
 // a caller that gave up (its own context done) are not.
 func unreachable(caller context.Context, err error) bool {
 	var pg *pgconn.PgError
@@ -252,7 +252,7 @@ type Execer = interface {
 // and drops it when tx rolls back, so a notification exists exactly when the write it announces
 // does and a crash between the commit and a Publish cannot lose it. Within one transaction,
 // Postgres sends identical notifications (same name and payload) once. The checks are Publish's
-// (Accepts, MaxNotification as a *bites.PayloadError, UTF-8 and NUL, ErrClosed after Close) and
+// (Accepts, MaxNotification as a *realtime.PayloadError, UTF-8 and NUL, ErrClosed after Close) and
 // are made before tx is used. It has no timeout of its own: the statement runs in the caller's
 // transaction under ctx, and PublishTimeout does not apply. The Broker does not begin, commit or
 // roll back tx. A Topic does not call this; an application or a module that writes in a
@@ -262,7 +262,7 @@ func (b *Broker) PublishTx(ctx context.Context, tx Execer, name string, payload 
 		return fmt.Errorf("pgnotify: %w", err)
 	}
 	if n := len(name) + 1 + len(payload); n > MaxNotification {
-		return &bites.PayloadError{Name: name, Size: len(payload), Limit: MaxNotification - len(name) - 1}
+		return &realtime.PayloadError{Name: name, Size: len(payload), Limit: MaxNotification - len(name) - 1}
 	}
 	if err := b.check(name, payload); err != nil {
 		return err
@@ -280,9 +280,9 @@ func (b *Broker) PublishTx(ctx context.Context, tx Execer, name string, payload 
 // already carries every name and the Broker keeps the ones with a subscriber. A subscription
 // made while the connection is down, or that the connection was lost under, is told by sub.Gap
 // once the connection is back and listening. A Broker that is closed, or closed under a
-// subscription, ends it with sub.Fail(ErrClosed), which wraps bites.ErrBrokerClosed: a lost
+// subscription, ends it with sub.Fail(ErrClosed), which wraps realtime.ErrBrokerClosed: a lost
 // connection is never a failure, since Run opens it again until Close.
-func (b *Broker) Subscribe(name string, sub bites.Subscriber) func() {
+func (b *Broker) Subscribe(name string, sub realtime.Subscriber) func() {
 	s := &subscriber{deliver: sub.Deliver, gap: sub.Gap, fail: sub.Fail}
 	if s.deliver == nil {
 		s.deliver = func([]byte) {}
@@ -487,6 +487,6 @@ func (b *Broker) Close() error {
 }
 
 var (
-	_ bites.Broker          = (*Broker)(nil)
-	_ bites.BrokerReadiness = (*Broker)(nil)
+	_ realtime.Broker          = (*Broker)(nil)
+	_ realtime.BrokerReadiness = (*Broker)(nil)
 )

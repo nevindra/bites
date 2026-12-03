@@ -1,12 +1,12 @@
 // Package pgjobstest is how a test of an application reads and runs the jobs its handlers
-// enqueued, on the real tables of a pgjobs.Client (ADR 0095). There is one way: the test gives the
-// Client a bitetest.Clock and a table of its own, sends a request, reads what was enqueued with
+// enqueued, on the real tables of a pgjobs.Queue (ADR 0095). There is one way: the test gives the
+// Queue a bitetest.Clock and a table of its own, sends a request, reads what was enqueued with
 // Enqueued, runs the due jobs with RunDue and looks at what they did. There is no in-memory queue
 // to stand in for the tables, since a second implementation of the claim, the lease and the unique
 // key would be a second thing to keep true.
 //
 //	jobs := pgjobs.New(pgjobs.Options{DB: pool, Table: "t_signup_jobs", Clock: clk})
-//	welcome := pgjobs.Register(jobs, "welcome-mail", sendWelcome)
+//	welcome := jobs.Kind("welcome-mail", sendWelcome)
 //	// ... send POST /signup through bitetest ...
 //	got := pgjobstest.Enqueued(t, jobs, welcome) // one entry, with its typed Args
 //	pgjobstest.RunDue(t, jobs)                   // runs it; fails the test if it errored
@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"uuid"
 
 	"github.com/nevindra/bites/modules/pgjobs"
 )
@@ -36,15 +37,15 @@ type Entry[A any] struct {
 // reads the committed rows, so a job enqueued in a transaction that has not committed is not seen
 // yet. It fails the test, saying why, when the table cannot be read or a stored argument does not
 // decode to A, which means the kind's arguments were changed since the job was stored. Give the
-// Client a table of the test's own (Options.Table), or the jobs of other tests are listed too.
-func Enqueued[A any](t testing.TB, c *pgjobs.Client, k *pgjobs.Kind[A]) []Entry[A] {
+// Queue a table of the test's own (Options.Table), or the jobs of other tests are listed too.
+func Enqueued[A any](t testing.TB, c *pgjobs.Queue, k *pgjobs.Kind[A]) []Entry[A] {
 	t.Helper()
 	var all []pgjobs.Record
-	var before pgjobs.ID
+	var before uuid.UUID
 	for {
 		page, err := c.List(t.Context(), pgjobs.ListOptions{Kind: k.Name(), Before: before, Limit: 1000})
 		if err != nil {
-			t.Fatalf("pgjobstest: read the jobs of kind %q: %v; give the Client the test's own table and run its Migrations first", k.Name(), err)
+			t.Fatalf("pgjobstest: read the jobs of kind %q: %v; give the Queue the test's own table and run its Migrations first", k.Name(), err)
 		}
 		all = append(all, page...)
 		if len(page) < 1000 {
@@ -63,14 +64,14 @@ func Enqueued[A any](t testing.TB, c *pgjobs.Client, k *pgjobs.Kind[A]) []Entry[
 	return out
 }
 
-// RunDue runs every job of c that is due on its clock, on the test's goroutine, as Client.Work
+// RunDue runs every job of c that is due on its clock, on the test's goroutine, as Queue.Work
 // does, and returns how many attempts ran. Unlike Work it fails the test when an attempt it ran
 // ended in an error (a handler that returned one, panicked, or timed out), naming the job and the
-// error, since the Client would otherwise only retry the job later and the test would pass without
-// the job having done its work. A test that expects a job to fail calls Client.Work and reads the
-// job with Client.Get. Give the Client a bitetest.Clock and Advance it to reach a delay or a
+// error, since the Queue would otherwise only retry the job later and the test would pass without
+// the job having done its work. A test that expects a job to fail calls Queue.Work and reads the
+// job with Queue.Get. Give the Queue a bitetest.Clock and Advance it to reach a delay or a
 // back-off.
-func RunDue(t testing.TB, c *pgjobs.Client) int {
+func RunDue(t testing.TB, c *pgjobs.Queue) int {
 	t.Helper()
 	before := snapshot(t, c)
 	n, err := c.Work(t.Context())
@@ -87,20 +88,20 @@ func RunDue(t testing.TB, c *pgjobs.Client) int {
 		}
 	}
 	if len(bad) > 0 {
-		t.Fatalf("pgjobstest: %d job(s) ended an attempt in an error:\n%s\nfix the handler, or call Client.Work and read the job with Client.Get when the test expects a failure", len(bad), strings.Join(bad, "\n"))
+		t.Fatalf("pgjobstest: %d job(s) ended an attempt in an error:\n%s\nfix the handler, or call Queue.Work and read the job with Queue.Get when the test expects a failure", len(bad), strings.Join(bad, "\n"))
 	}
 	return n
 }
 
 // snapshot reads every job of c's table by id.
-func snapshot(t testing.TB, c *pgjobs.Client) map[pgjobs.ID]pgjobs.Record {
+func snapshot(t testing.TB, c *pgjobs.Queue) map[uuid.UUID]pgjobs.Record {
 	t.Helper()
-	out := map[pgjobs.ID]pgjobs.Record{}
-	var before pgjobs.ID
+	out := map[uuid.UUID]pgjobs.Record{}
+	var before uuid.UUID
 	for {
 		page, err := c.List(t.Context(), pgjobs.ListOptions{Before: before, Limit: 1000})
 		if err != nil {
-			t.Fatalf("pgjobstest: read the jobs: %v; give the Client the test's own table and run its Migrations first", err)
+			t.Fatalf("pgjobstest: read the jobs: %v; give the Queue the test's own table and run its Migrations first", err)
 		}
 		for _, r := range page {
 			out[r.ID] = r

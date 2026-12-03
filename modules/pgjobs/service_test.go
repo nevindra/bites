@@ -12,11 +12,13 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/pgjobs"
+	"github.com/nevindra/bites/realtime"
 )
 
 // TestTheChildOfTheCrashTestClaimsAJobAndHangsUntilItIsKilled is the process
@@ -30,7 +32,7 @@ func TestTheChildOfTheCrashTestClaimsAJobAndHangsUntilItIsKilled(t *testing.T) {
 	w := newWorld(t)
 	w.table = table
 	c := pgjobs.New(pgjobs.Options{DB: w.pool, Table: table, Lease: time.Second, PollEvery: 20 * time.Millisecond})
-	pgjobs.Register(c, "slow", func(_ context.Context, job pgjobs.Job[mail]) error {
+	c.Kind("slow", func(_ context.Context, job pgjobs.Job[mail]) error {
 		fmt.Printf("CLAIMED %s\n", job.ID)
 		select {}
 	})
@@ -43,7 +45,7 @@ func TestAWorkerThatDiesMidJobLeavesItToBeRunAgainOnceItsLeaseHasRunOut(t *testi
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{Lease: time.Second})
 	var runs atomic.Int32
-	k := pgjobs.Register(c, "slow", func(_ context.Context, job pgjobs.Job[mail]) error {
+	k := c.Kind("slow", func(_ context.Context, job pgjobs.Job[mail]) error {
 		runs.Add(1)
 		if job.Attempt != 2 {
 			t.Errorf("the rerun is attempt %d, want 2: the crashed attempt counts", job.Attempt)
@@ -122,8 +124,8 @@ func TestTheHeartbeatKeepsAJobLongerThanItsLeaseFromASecondRun(t *testing.T) {
 			return context.Cause(ctx)
 		}
 	}
-	ka := pgjobs.Register(a, "long", h)
-	pgjobs.Register(b, "long", h)
+	ka := a.Kind("long", h)
+	b.Kind("long", h)
 	e := enqueue(t, ka, w.pool, mail{})
 	serve(t, a)
 	<-started
@@ -144,7 +146,7 @@ func TestStopWaitsForARunningJobToFinish(t *testing.T) {
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{PollEvery: 20 * time.Millisecond})
 	started := make(chan struct{})
-	k := pgjobs.Register(c, "short", func(context.Context, pgjobs.Job[mail]) error {
+	k := c.Kind("short", func(context.Context, pgjobs.Job[mail]) error {
 		close(started)
 		time.Sleep(300 * time.Millisecond)
 		return nil
@@ -168,7 +170,7 @@ func TestStopPutsBackAJobThatDidNotFinishSoAnotherInstanceTakesItAtOnce(t *testi
 	c := w.client(pgjobs.Options{PollEvery: 20 * time.Millisecond, Lease: time.Minute})
 	started := make(chan struct{}, 1)
 	var cause atomic.Value
-	k := pgjobs.Register(c, "hang", func(ctx context.Context, job pgjobs.Job[mail]) error {
+	k := c.Kind("hang", func(ctx context.Context, job pgjobs.Job[mail]) error {
 		started <- struct{}{}
 		<-ctx.Done()
 		cause.Store(context.Cause(ctx))
@@ -193,7 +195,7 @@ func TestStopPutsBackAJobThatDidNotFinishSoAnotherInstanceTakesItAtOnce(t *testi
 	}
 	other := w.client(pgjobs.Options{})
 	var attempt int
-	pgjobs.Register(other, "hang", func(_ context.Context, job pgjobs.Job[mail]) error { attempt = job.Attempt; return nil })
+	other.Kind("hang", func(_ context.Context, job pgjobs.Job[mail]) error { attempt = job.Attempt; return nil })
 	if n := work(t, other); n != 1 || attempt != 1 {
 		t.Fatalf("another instance ran %d jobs at once, attempt %d; it must not wait for the minute's lease", n, attempt)
 	}
@@ -207,8 +209,8 @@ func TestANotificationWakesTheWorkersOfAnotherInstanceAtOnce(t *testing.T) {
 	worker := w.client(pgjobs.Options{Notify: broker(), PollEvery: time.Hour})
 	done := make(chan string, 4)
 	h := func(_ context.Context, job pgjobs.Job[mail]) error { done <- job.Args.To; return nil }
-	k := pgjobs.Register(sender, "send", h)
-	pgjobs.Register(worker, "send", h)
+	k := sender.Kind("send", h)
+	worker.Kind("send", h)
 	serve(t, worker)
 	time.Sleep(100 * time.Millisecond) // past the worker's first claim at start
 
@@ -239,7 +241,7 @@ func TestAnAttemptPastItsTimeoutIsCancelledAndCountedAsAFailedAttempt(t *testing
 	t.Parallel()
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{})
-	k := pgjobs.Register(c, "slow", func(ctx context.Context, job pgjobs.Job[mail]) error {
+	k := c.Kind("slow", func(ctx context.Context, job pgjobs.Job[mail]) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}, pgjobs.KindOptions{Timeout: 50 * time.Millisecond})
@@ -255,7 +257,7 @@ func TestAnAttemptsTimeoutRunsOnTheTestClock(t *testing.T) {
 	w := newWorld(t)
 	clk := bitetest.NewClock()
 	c := w.client(pgjobs.Options{Clock: clk})
-	k := pgjobs.Register(c, "slow", func(ctx context.Context, job pgjobs.Job[mail]) error {
+	k := c.Kind("slow", func(ctx context.Context, job pgjobs.Job[mail]) error {
 		go clk.Advance(time.Minute)
 		<-ctx.Done()
 		return context.Cause(ctx)
@@ -271,7 +273,7 @@ func TestAPanicInAHandlerIsAFailedAttemptLoggedWithItsStack(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{})
-	k := pgjobs.Register(c, "bad", func(context.Context, pgjobs.Job[mail]) error { panic("nil map") })
+	k := c.Kind("bad", func(context.Context, pgjobs.Job[mail]) error { panic("nil map") })
 	e := enqueue(t, k, w.pool, mail{})
 	if n := work(t, c); n != 1 {
 		t.Fatalf("Work ran %d", n)
@@ -288,7 +290,7 @@ func TestArgumentsThatDoNotDecodeFailTheJobAtOnce(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{})
-	k := pgjobs.Register(c, "n", func(context.Context, pgjobs.Job[int]) error { return nil })
+	k := c.Kind("n", func(context.Context, pgjobs.Job[int]) error { return nil })
 	e := enqueue(t, k, w.pool, 1)
 	w.pool.Exec(ctx, `UPDATE "`+w.table+`" SET args = '"text"'`)
 	work(t, c)
@@ -301,8 +303,8 @@ func TestAJobOfAKindThisInstanceDoesNotKnowIsLeftForOneThatDoes(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	old, upgraded := w.client(pgjobs.Options{}), w.client(pgjobs.Options{})
-	pgjobs.Register(old, "send", func(context.Context, pgjobs.Job[mail]) error { return nil })
-	k := pgjobs.Register(upgraded, "export", func(context.Context, pgjobs.Job[mail]) error { return nil })
+	old.Kind("send", func(context.Context, pgjobs.Job[mail]) error { return nil })
+	k := upgraded.Kind("export", func(context.Context, pgjobs.Job[mail]) error { return nil })
 	e := enqueue(t, k, w.pool, mail{})
 	if n := work(t, old); n != 0 {
 		t.Fatalf("an instance ran %d jobs of a kind it does not know", n)
@@ -343,7 +345,7 @@ func TestObserversSeeEachAttemptOutermostFirstWithTheTraceOfTheRequestThatEnqueu
 	outer, inner := &recorder{name: "outer", events: &events}, &recorder{name: "inner", events: &events}
 	c := w.client(pgjobs.Options{Observers: []pgjobs.Observer{outer, inner}})
 	var inHandler bites.Trace
-	k := pgjobs.Register(c, "send", func(ctx context.Context, job pgjobs.Job[mail]) error {
+	k := c.Kind("send", func(ctx context.Context, job pgjobs.Job[mail]) error {
 		inHandler, _ = bites.TraceFrom(ctx)
 		if job.Attempt == 1 {
 			return errors.New("first try fails")
@@ -358,7 +360,7 @@ func TestObserversSeeEachAttemptOutermostFirstWithTheTraceOfTheRequestThatEnqueu
 	app.Post("/signup", func(ctx context.Context, in signup) (bites.Created[mail], error) {
 		reqTrace, _ = bites.TraceFrom(ctx)
 		_, err := k.Enqueue(ctx, w.pool, in.Body)
-		return bites.Created[mail]{Body: in.Body}, err
+		return bites.Created[mail]{Body: in.Body, Location: "/signup/1"}, err
 	})
 	srv := bitetest.Start(t, app)
 	resp := srv.Do(bitetest.Request{Method: "POST", Target: "/signup", JSON: mail{To: "a@b"}, Header: map[string][]string{
@@ -395,11 +397,11 @@ func TestAnApplicationTestRunsTheJobsARequestEnqueuedWithWorkAndNoSleep(t *testi
 	clk := bitetest.NewClock()
 	jobs := w.client(pgjobs.Options{Clock: clk})
 	var sent []string
-	welcome := pgjobs.Register(jobs, "welcome", func(_ context.Context, job pgjobs.Job[mail]) error {
+	welcome := jobs.Kind("welcome", func(_ context.Context, job pgjobs.Job[mail]) error {
 		sent = append(sent, job.Args.To)
 		return nil
 	})
-	reminder := pgjobs.Register(jobs, "reminder", func(_ context.Context, job pgjobs.Job[mail]) error {
+	reminder := jobs.Kind("reminder", func(_ context.Context, job pgjobs.Job[mail]) error {
 		sent = append(sent, "reminder:"+job.Args.To)
 		return nil
 	})
@@ -418,7 +420,7 @@ func TestAnApplicationTestRunsTheJobsARequestEnqueuedWithWorkAndNoSleep(t *testi
 		if _, err := reminder.Enqueue(ctx, tx, in.Body, pgjobs.EnqueueOptions{Delay: 24 * time.Hour}); err != nil {
 			return bites.Created[mail]{}, err
 		}
-		return bites.Created[mail]{Body: in.Body}, tx.Commit(ctx)
+		return bites.Created[mail]{Body: in.Body, Location: "/signup/1"}, tx.Commit(ctx)
 	})
 	srv := bitetest.Start(t, app)
 	srv.Do(bitetest.Request{Method: "POST", Target: "/signup", JSON: mail{To: "ada@example.com"}})
@@ -435,9 +437,9 @@ func TestCancelStopsAnAvailableJobAndTellsARunningOne(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{PollEvery: 20 * time.Millisecond})
-	running := make(chan pgjobs.ID, 1)
+	running := make(chan uuid.UUID, 1)
 	var cause atomic.Value
-	k := pgjobs.Register(c, "long", func(ctx context.Context, job pgjobs.Job[mail]) error {
+	k := c.Kind("long", func(ctx context.Context, job pgjobs.Job[mail]) error {
 		running <- job.ID
 		<-ctx.Done()
 		cause.Store(context.Cause(ctx))
@@ -467,7 +469,7 @@ func TestCancelStopsAnAvailableJobAndTellsARunningOne(t *testing.T) {
 	if err := c.Cancel(ctx, e.ID); !errors.Is(err, pgjobs.ErrFinished) {
 		t.Fatalf("a second Cancel: %v, want ErrFinished", err)
 	}
-	if err := c.Cancel(ctx, pgjobs.ID{1}); !errors.Is(err, pgjobs.ErrNotFound) {
+	if err := c.Cancel(ctx, uuid.UUID{1}); !errors.Is(err, pgjobs.ErrNotFound) {
 		t.Fatalf("Cancel of no job: %v, want ErrNotFound", err)
 	}
 }
@@ -476,15 +478,15 @@ func TestTheServiceRefusesToStartTwiceAndRegistrationClosesWhenItStarts(t *testi
 	t.Parallel()
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{})
-	k := pgjobs.Register(c, "send", func(context.Context, pgjobs.Job[mail]) error { return nil })
+	k := c.Kind("send", func(context.Context, pgjobs.Job[mail]) error { return nil })
 	serve(t, c)
-	if err := c.Service().Start(ctx); err == nil || !strings.Contains(err.Error(), "already started") {
+	if err := c.Worker().Start(ctx); err == nil || !strings.Contains(err.Error(), "already started") {
 		t.Fatalf("a second Start: %v", err)
 	}
-	mustPanic(t, "after start", "the Client's Service has started", func() {
-		pgjobs.Register(c, "late", func(context.Context, pgjobs.Job[mail]) error { return nil })
+	mustPanic(t, "after start", "the Queue's Worker has started", func() {
+		c.Kind("late", func(context.Context, pgjobs.Job[mail]) error { return nil })
 	})
-	mustPanic(t, "schedule after start", "the Client's Service has started", func() { k.Every("late", time.Hour, mail{}) })
+	mustPanic(t, "schedule after start", "the Queue's Worker has started", func() { k.Every(time.Hour, mail{}) })
 }
 
 func TestALeaseThatRunsOutOnTheLastAttemptFailsTheJobNamingWhy(t *testing.T) {
@@ -492,7 +494,7 @@ func TestALeaseThatRunsOutOnTheLastAttemptFailsTheJobNamingWhy(t *testing.T) {
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{})
 	var runs atomic.Int32
-	k := pgjobs.Register(c, "once", func(context.Context, pgjobs.Job[mail]) error { runs.Add(1); return nil }, pgjobs.KindOptions{MaxAttempts: 1})
+	k := c.Kind("once", func(context.Context, pgjobs.Job[mail]) error { runs.Add(1); return nil }, pgjobs.KindOptions{MaxAttempts: 1})
 	e := enqueue(t, k, w.pool, mail{})
 	// What a worker that died during its claim leaves: running, its one attempt counted, the lease past.
 	if _, err := w.pool.Exec(ctx, `UPDATE "`+w.table+`" SET state = 'running', attempt = 1, claim = gen_random_uuid(), lease_until = now() - interval '1 second'`); err != nil {
@@ -510,7 +512,7 @@ func TestIDsMadeAtOneInstantStillSortInTheOrderTheyWereMade(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{Clock: bitetest.NewClock()})
-	k := pgjobs.Register(c, "send", func(context.Context, pgjobs.Job[mail]) error { return nil })
+	k := c.Kind("send", func(context.Context, pgjobs.Job[mail]) error { return nil })
 	var last string
 	for range 200 {
 		id := enqueue(t, k, w.pool, mail{}).ID.String()
@@ -539,7 +541,7 @@ func TestAClientRunsItsStatementsThroughAnyDBAndNotOnlyAPgxPool(t *testing.T) {
 	db := &countingDB{DB: w.pool}
 	c := w.client(pgjobs.Options{DB: db})
 	ran := 0
-	k := pgjobs.Register(c, "send", func(context.Context, pgjobs.Job[mail]) error { ran++; return nil })
+	k := c.Kind("send", func(context.Context, pgjobs.Job[mail]) error { ran++; return nil })
 	e := enqueue(t, k, w.pool, mail{To: "someone"})
 	if n := work(t, c); n != 1 || ran != 1 {
 		t.Fatalf("Work ran %d jobs and the handler %d times", n, ran)
@@ -548,7 +550,7 @@ func TestAClientRunsItsStatementsThroughAnyDBAndNotOnlyAPgxPool(t *testing.T) {
 		t.Fatalf("the job is %s, want completed", r.State)
 	}
 	if db.execs.Load() == 0 {
-		t.Fatal("the Client never used the DB it was given for a statement it executes")
+		t.Fatal("the Queue never used the DB it was given for a statement it executes")
 	}
 }
 
@@ -556,7 +558,7 @@ func TestAClientRunsItsStatementsThroughAnyDBAndNotOnlyAPgxPool(t *testing.T) {
 // credential.
 type failingNotifier struct{ *pgNotifier }
 
-func (f failingNotifier) Subscribe(_ string, s bites.Subscriber) func() {
+func (f failingNotifier) Subscribe(_ string, s realtime.Subscriber) func() {
 	s.Fail(errors.New("the broker was closed"))
 	return func() {}
 }
@@ -566,7 +568,7 @@ func TestANotifierThatEndsItsSubscriptionIsLoggedAtErrorAndTheWorkersGoOnPolling
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{Notify: failingNotifier{newNotifier(w)}, PollEvery: 20 * time.Millisecond})
 	done := make(chan struct{}, 1)
-	k := pgjobs.Register(c, "send", func(context.Context, pgjobs.Job[mail]) error { done <- struct{}{}; return nil })
+	k := c.Kind("send", func(context.Context, pgjobs.Job[mail]) error { done <- struct{}{}; return nil })
 	serve(t, c)
 	waitFor(t, "the failure to be logged", func() bool {
 		return strings.Contains(w.logs.String(), "level=ERROR") && strings.Contains(w.logs.String(), "the notification subscription ended for good")

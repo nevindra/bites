@@ -41,7 +41,7 @@ func TestAJobCompletedInTheHandlersTransactionCommitsWithItsWriteOrNotAtAll(t *t
 	fx := w.effects()
 	c := w.client(pgjobs.Options{})
 	rollback := true
-	k := pgjobs.Register(c, "write", func(ctx context.Context, job pgjobs.Job[mail]) error {
+	k := c.Kind("write", func(ctx context.Context, job pgjobs.Job[mail]) error {
 		tx, err := w.pool.Begin(ctx)
 		if err != nil {
 			return err
@@ -83,7 +83,7 @@ func TestAnErrorAfterACommittedCompleteIsLoggedAndTheJobStaysCompleted(t *testin
 	t.Parallel()
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{})
-	k := pgjobs.Register(c, "late-error", func(ctx context.Context, job pgjobs.Job[mail]) error {
+	k := c.Kind("late-error", func(ctx context.Context, job pgjobs.Job[mail]) error {
 		tx, err := w.pool.Begin(ctx)
 		if err != nil {
 			return err
@@ -117,7 +117,7 @@ func TestARunThatLostItsJobCannotFenceOrCompleteAndItsWriteIsRefused(t *testing.
 	started := make(chan int, 2)
 	release := make(chan struct{})
 	results := make(chan error, 2)
-	k := pgjobs.Register(c, "slow", func(ctx context.Context, job pgjobs.Job[mail]) error {
+	k := c.Kind("slow", func(ctx context.Context, job pgjobs.Job[mail]) error {
 		started <- job.Attempt
 		if job.Attempt == 1 {
 			<-release
@@ -178,7 +178,7 @@ func TestAFencedJobIsNotTakenBackWhileTheTransactionIsOpen(t *testing.T) {
 	c := w.client(pgjobs.Options{Clock: clk, Lease: time.Second})
 	fenced := make(chan pgx.Tx)
 	done := make(chan struct{})
-	k := pgjobs.Register(c, "fenced", func(ctx context.Context, job pgjobs.Job[mail]) error {
+	k := c.Kind("fenced", func(ctx context.Context, job pgjobs.Job[mail]) error {
 		if job.Attempt > 1 {
 			return nil
 		}
@@ -219,7 +219,7 @@ func TestTheHeartbeatGoesOnWhileAHandlerHoldsTheFence(t *testing.T) {
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{Lease: time.Second, PollEvery: 20 * time.Millisecond})
 	outcome := make(chan error, 1)
-	k := pgjobs.Register(c, "long-fence", func(ctx context.Context, job pgjobs.Job[mail]) error {
+	k := c.Kind("long-fence", func(ctx context.Context, job pgjobs.Job[mail]) error {
 		tx, err := w.pool.Begin(ctx)
 		if err != nil {
 			return err
@@ -264,7 +264,7 @@ func TestFenceAndCompleteRefuseAJobNotGivenByPgjobsAndANilTx(t *testing.T) {
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{})
 	got := make(chan error, 1)
-	k := pgjobs.Register(c, "nil-tx", func(ctx context.Context, job pgjobs.Job[mail]) error {
+	k := c.Kind("nil-tx", func(ctx context.Context, job pgjobs.Job[mail]) error {
 		got <- job.Fence(ctx, nil)
 		return nil
 	})
@@ -284,7 +284,7 @@ func TestCancelWaitsForATransactionThatHoldsTheFence(t *testing.T) {
 	c := w.client(pgjobs.Options{})
 	fenced := make(chan pgx.Tx)
 	release := make(chan struct{})
-	k := pgjobs.Register(c, "fenced-cancel", func(ctx context.Context, job pgjobs.Job[mail]) error {
+	k := c.Kind("fenced-cancel", func(ctx context.Context, job pgjobs.Job[mail]) error {
 		tx, err := w.pool.Begin(context.WithoutCancel(ctx))
 		if err != nil {
 			return err

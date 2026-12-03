@@ -1,22 +1,27 @@
-const DefaultSweepEvery
-const DefaultTable
 field Options.DB DB
 field Options.Log *slog.Logger
 field Options.SweepEvery time.Duration
 field Options.Table string
 func New(o Options) *Store
-func WithTx(ctx context.Context, q DB) context.Context
+method Bound.Delete func(ctx context.Context, id string) error
+method Bound.DeleteOwner func(ctx context.Context, owner, keep string) (int, error)
+method Bound.Load func(ctx context.Context, id string) ([]byte, bool, error)
+method Bound.Save func(ctx context.Context, id string, data []byte, expires time.Time) error
+method Bound.SaveOwned func(ctx context.Context, id, owner string, data []byte, expires time.Time) error
+method Bound.Touch func(ctx context.Context, id string, expires time.Time) (bool, error)
 method DB.Exec func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 method DB.QueryRow func(ctx context.Context, sql string, args ...any) pgx.Row
 method Store.Delete func(ctx context.Context, id string) error
 method Store.DeleteOwner func(ctx context.Context, owner, keep string) (int, error)
 method Store.Load func(ctx context.Context, id string) ([]byte, bool, error)
 method Store.Migrations func() migrate.Set
+method Store.On func(db DB) *Bound
 method Store.Save func(ctx context.Context, id string, data []byte, expires time.Time) error
 method Store.SaveOwned func(ctx context.Context, id, owner string, data []byte, expires time.Time) error
 method Store.Service func() bites.Service
 method Store.Sweep func(ctx context.Context) (int, error)
 method Store.Touch func(ctx context.Context, id string, expires time.Time) (bool, error)
+type Bound struct
 type DB interface
 type Options struct
 type Store struct

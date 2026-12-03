@@ -158,6 +158,25 @@ func TestAMiddlewareCanChangeTheStatusAndAddHeadersToTheInnerAnswer(t *testing.T
 	}
 }
 
+func TestHeaderValuesReadsEveryValueOfAHeaderAMiddlewareAddedInOrder(t *testing.T) {
+	var got, none []string
+	read := bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+		res := next.Call(ctx)
+		res.AddHeader("Set-Cookie", "a=1")
+		res.AddHeader("X-Other", "x")
+		res.AddHeader("set-cookie", "b=2")
+		got, none = res.HeaderValues("SET-COOKIE"), res.HeaderValues("X-Absent")
+		return res, nil
+	})
+	srv := start(t, func(app *bites.App) { app.Use(read); app.Get("/users/{id}", getUser) })
+	if r := srv.Do(req("GET", "/users/9")); r.Status != 200 {
+		t.Fatalf("%d", r.Status)
+	}
+	if strings.Join(got, ",") != "a=1,b=2" || none != nil {
+		t.Fatalf("HeaderValues = %q, absent = %q", got, none)
+	}
+}
+
 func TestTheRequestIDIsInEveryProblemJSONAnswer(t *testing.T) {
 	setID := bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 		req.SetRequestID("req-" + req.Header("x-n"))

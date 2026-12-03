@@ -24,7 +24,7 @@ import (
 // drives it with httptest (ADR 0019). It is the slow path the other way round from Mount: the
 // app is not run by net/http, it is served on an in-memory listener as bitetest serves it
 // (ADR 0027), and each request is written to it as HTTP/1.1 and its answer read back, so every
-// behaviour of the app (limits, middleware, refusals, gzip, problem+json, streams and SSE)
+// behaviour of the app (limits, middleware, refusals, gzip, problem+json, streams and events)
 // is the one it has on its own listener. A request costs a connection in memory and the
 // engine's goroutine for it, outside the allocation budget of ADR 0003.
 //
@@ -37,7 +37,7 @@ import (
 //     and its RemoteAddr as the peer, so TrustedProxies decide on the real client (ADR 0025).
 //     When the client leaves, the app's context is cancelled (ADR 0016).
 //   - The answer's status, headers and body reach the ResponseWriter as the app wrote them; a
-//     body of unknown length (a Stream, an SSE) is flushed as each piece arrives. A body cut by
+//     body of unknown length (a Stream, an Events) is flushed as each piece arrives. A body cut by
 //     the app (a stream that failed) aborts the response with http.ErrAbortHandler, so the
 //     client sees a cut answer, not a complete one.
 //   - A WebSocket upgrade takes over the connection with Hijack and joins it to the app's, so a

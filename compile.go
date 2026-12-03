@@ -29,8 +29,8 @@ const (
 	secQuery
 	secHeader
 	secCookie
-	secForm      // the fields of a Form[T] body (ADR 0044)
-	secMultipart // the fields and files of a Multipart[T] body (ADR 0044)
+	secForm      // the fields of a Form section with no file, read as a urlencoded body (ADR 0044)
+	secMultipart // the fields and files of a Form section that holds a file, read as multipart (ADR 0044)
 )
 
 var secNames = [...]string{"path", "query", "header", "cookie", "body", "body"}
@@ -52,7 +52,7 @@ type textField struct {
 	csv      bool          // a CSV: one value split at commas, not repeated keys
 	items    *wire.Items   // a list: its type's Items bound (ADR 0021), nil when it has none
 	typ      reflect.Type  // the type the text holds, for the API description: the element's for an Opt, the slice for a list
-	file     *fileSpec     // Multipart: the field holds files, not text; dec is nil
+	file     *fileSpec     // a multipart Form: the field holds files, not text; dec is nil
 	ifMatch  bool          // an IfMatch: the If-Match header, which may be absent (ADR 0089)
 	hasDef   bool          // the section's Defaults names this field (ADR 0041)
 	def      string        // the default as a client would send it, decoded again on each request that omits the field
@@ -98,9 +98,9 @@ const (
 	bodyJSON bodyKind = iota
 	bodyRaw
 	bodyBytes
-	bodyForm      // Form[T]: see form.go
+	bodyForm      // a Form section with no file, urlencoded: see form.go
 	bodyUpload    // an Upload: read by the handler, part by part (ADR 0044)
-	bodyMultipart // Multipart[T]: see multipart.go
+	bodyMultipart // a Form section that holds a file, multipart: see multipart.go
 	bodyReader    // a BodyReader: the body as an io.Reader, read by the handler as it arrives (ADR 0044)
 )
 
@@ -110,7 +110,7 @@ type bodyPlan struct {
 	dec    *jsoncodec.Decoder
 	rawOff uintptr      // Raw[T]: where the exact bytes are kept
 	valOff uintptr      // Raw[T]: where the decoded value is
-	form   *textSection // Form[T]: the fields, compiled like a query section
+	form   *textSection // a Form section: the fields, compiled like a query section
 	opt    bool         // Opt[T]: a request with no body leaves it unset (ADR 0044)
 	optOff uintptr      // Opt[T]: where its presence flag is
 }
@@ -150,9 +150,9 @@ type compiler struct {
 	provQueryKeys []string
 }
 
-// eventStream reports whether t is an answer a browser reads with EventSource: SSE or Events[T].
+// eventStream reports whether t is an answer a browser reads with EventSource: an Events[T].
 func eventStream(t reflect.Type) bool {
-	return t.PkgPath() == reflect.TypeFor[SSE]().PkgPath() && (t.Name() == "SSE" || strings.HasPrefix(t.Name(), "Events["))
+	return t.PkgPath() == ownPkg && strings.HasPrefix(t.Name(), "Events[")
 }
 
 func typeLabel(t reflect.Type) string {
@@ -192,23 +192,27 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 		return nil, refusalf("the handler takes %s, a pointer; an Input is taken by value, because a pointer cannot say whether nil meant absent or null (use Opt[T] or Null[T] for a field)", t)
 	}
 	if t.Kind() != reflect.Struct {
-		return nil, refusalf("the handler's input must be a struct whose fields are the sections Path, Query, Header, Cookie and Body, not %s", t)
+		return nil, refusalf("the handler's input must be a struct whose fields are the sections Path, Query, Header, Cookie, Form and Body, not %s", t)
 	}
 	c.inName = typeLabel(t)
 	c.inValidates = hasValidate(t)
+	if err := refuseMisplacedSectionRules(t, c.inName); err != nil {
+		return nil, err
+	}
 	fields, err := c.inputFields(t)
 	if err != nil {
 		return nil, err
 	}
 	p := &inputPlan{}
 	var provided []providedField
+	var bodyAt string // the Body or Form field that read the body, for the refusal of a second one
 	for _, f := range fields {
 		where := c.inName + "." + f.Name
 		if !f.IsExported() {
 			return nil, refusalf("%s is unexported, so nothing can fill it", where)
 		}
 		switch f.Name {
-		case "Path", "Query", "Header", "Cookie", "Body":
+		case "Path", "Query", "Header", "Cookie", "Form", "Body":
 			if hasValidate(f.Type) {
 				return nil, refusalf("%s has a Validate method, but only the Input's Validate runs: move the checks to %s.Validate", where, c.inName)
 			}
@@ -241,14 +245,21 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 			default:
 				p.cookie = s
 			}
-		case "Body":
-			if bodyless[c.method] && isMultipart(f.Type) {
-				return nil, refusalf("%s is a Multipart on a %s route; a body is sent with POST, PUT or PATCH", where, c.method)
+		case "Body", "Form":
+			if bodyAt != "" {
+				return nil, refusalf("%s has both %s and %s, and a request has one body: keep Form for a form (urlencoded, or multipart when it holds a file), or Body for JSON, Raw[T], []byte, Upload or BodyReader", c.inName, bodyAt, where)
 			}
+			bodyAt = where
 			if bodyless[c.method] {
-				return nil, refusalf("%s is a Body section, but a %s route has no request body", where, c.method)
+				return nil, refusalf("%s is a %s section, but a %s route has no request body", where, f.Name, c.method)
 			}
-			b, err := c.body(where, f.Type, f.Offset)
+			var b *bodyPlan
+			var err error
+			if f.Name == "Form" {
+				b, err = c.formSection(where, f.Type, f.Offset)
+			} else {
+				b, err = c.body(where, f.Type, f.Offset)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -259,7 +270,7 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 				return nil, refusalf("%s is an Upload, but the route has no MaxBody: how much a route may receive is the application's decision (an avatar wants 2 MiB, a video 2 GiB), so there is no default; give MaxBody(n) to the route or to a group above it", where)
 			}
 			if c.cfg.decodersSet && (b.kind == bodyReader || b.kind == bodyUpload || b.kind == bodyMultipart) {
-				return nil, refusalf("%s is read as a stream, which the framework does not decode, but the route is given Decompress: a compressed Multipart, Upload or BodyReader body is not supported, so drop Decompress from this route (an app-wide WithDecompression leaves such a route alone)", where)
+				return nil, refusalf("%s is read as a stream, which the framework does not decode, but the route is given Decompress: a compressed multipart Form, Upload or BodyReader body is not supported, so drop Decompress from this route (an app-wide WithDecompression leaves such a route alone)", where)
 			}
 			p.body = b
 		default:
@@ -285,14 +296,10 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 		}
 		p.query.strict = true
 	}
-	if p.body != nil && (p.body.kind == bodyMultipart || p.body.kind == bodyUpload) {
-		other := containsUpload
-		if p.body.kind == bodyUpload {
-			other = containsMultipart
-		}
+	if p.body != nil && (p.body.kind == bodyMultipart || p.body.kind == bodyForm) {
 		for _, f := range provided {
-			if other(f.t, map[reflect.Type]bool{}) {
-				return nil, refusalf("%s holds a Multipart and an Upload; a request body is read one way", typeLabel(t))
+			if containsUpload(f.t, map[reflect.Type]bool{}) {
+				return nil, refusalf("%s holds a Form and an Upload; a request body is read one way", typeLabel(t))
 			}
 		}
 	}
@@ -309,6 +316,9 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 		if c.cfg.signer != nil {
 			p.query.elsewhere = append(slices.Clone(c.provQueryKeys), signExpiresParam, signSignatureParam)
 		}
+	}
+	if err := refuseNearRuleNames(t, c.inName); err != nil {
+		return nil, err
 	}
 	v, err := validateOf(t)
 	if err != nil {
@@ -334,7 +344,7 @@ func (c *compiler) inputFields(t reflect.Type) ([]reflect.StructField, error) {
 				if has, other := sectionsOf(f.Type); has {
 					inner := typeLabel(f.Type)
 					if other != "" {
-						return refusalf("%s embeds %s, which holds sections and also %s, which is not one: an embedded struct of an Input holds only sections (Path, Query, Header, Cookie, Body); give %s to %s itself", c.inName, inner, other, other, c.inName)
+						return refusalf("%s embeds %s, which holds sections and also %s, which is not one: an embedded struct of an Input holds only sections (Path, Query, Header, Cookie, Form, Body); give %s to %s itself", c.inName, inner, other, other, c.inName)
 					}
 					if err := walk(f.Type, off+f.Offset, inner); err != nil {
 						return err
@@ -360,7 +370,7 @@ func (c *compiler) inputFields(t reflect.Type) ([]reflect.StructField, error) {
 }
 
 func isSectionName(n string) bool {
-	return n == "Path" || n == "Query" || n == "Header" || n == "Cookie" || n == "Body"
+	return n == "Path" || n == "Query" || n == "Header" || n == "Cookie" || n == "Form" || n == "Body"
 }
 
 // sectionsOf reports whether the struct t holds a section, through its own embedded structs too,
@@ -677,7 +687,7 @@ func refuseBodyDefaults(goPath string, t reflect.Type, seen map[reflect.Type]boo
 	}
 	seen[t] = true
 	if reflect.PointerTo(t).Implements(defaulterType) {
-		return refusalf("%s: %s has a Defaults method, but a JSON Body does not read it: use Opt[T] and Or in the handler, or a Form[T], whose fields are read like a Query", goPath, typeLabel(t))
+		return refusalf("%s: %s has a Defaults method, but a JSON Body does not read it: use Opt[T] and Or in the handler, or a Form section, whose fields are read like a Query", goPath, typeLabel(t))
 	}
 	for i := range t.NumField() {
 		if f := t.Field(i); f.IsExported() {
@@ -700,14 +710,7 @@ func (c *compiler) textField(kind secKind, fpath string, t reflect.Type, off uin
 		}
 	} else if holdsFile(t, map[reflect.Type]bool{}) {
 		where := map[secKind]string{secPath: "Path", secQuery: "Query", secHeader: "Header", secCookie: "Cookie", secForm: "Form"}[kind]
-		if kind == secForm {
-			// The Body of a Form is named as the handler reads it: in.Body.Value.Cover.
-			if i := strings.LastIndexByte(fpath, '.'); i >= 0 {
-				fpath = fpath[:i] + ".Value" + fpath[i:]
-			}
-			return tf, refusalf("%s is a FormFile in a Form; a Form is read as application/x-www-form-urlencoded and cannot carry a file, so make the Body a Multipart", fpath)
-		}
-		return tf, refusalf("%s is a FormFile in a %s; a file is a part of a multipart body, so make the Body a Multipart", fpath, where)
+		return tf, refusalf("%s is a FormFile in a %s; a file is a part of a multipart body, so move the field to the Input's Form section", fpath, where)
 	}
 	if t == ifMatchType {
 		return c.ifMatchField(kind, tf, name)
@@ -733,7 +736,9 @@ func (c *compiler) textField(kind secKind, fpath string, t reflect.Type, off uin
 	if inner.Kind() == reflect.Map && !implementsText(inner) {
 		return c.mapFieldOf(kind, tf, inner, pk, off, vOff, fOff)
 	}
-	if wire.CSVOf(inner) && !implementsText(inner) {
+	if csv, err := wire.CSVOf(inner); err != nil {
+		return tf, refusalf("%s: %v", fpath, err)
+	} else if csv && !implementsText(inner) {
 		return c.csvField(kind, tf, inner, pk, off, vOff, fOff)
 	}
 	if inner.Kind() == reflect.Slice && !implementsText(inner) {
@@ -800,7 +805,7 @@ func (c *compiler) noteFormatless(t reflect.Type, fpath string) {
 // storage is a list.
 func (c *compiler) csvField(kind secKind, tf textField, t reflect.Type, pk wire.PresenceKind, off, vOff, fOff uintptr) (textField, error) {
 	if kind != secQuery && kind != secHeader {
-		where := map[secKind]string{secPath: "Path", secCookie: "Cookie", secForm: "Form", secMultipart: "Multipart"}[kind]
+		where := map[secKind]string{secPath: "Path", secCookie: "Cookie", secForm: "Form", secMultipart: "Form"}[kind]
 		return tf, refusalf("%s is a comma-separated list, which only a Query or a Header section reads; a %s holds one value, and a repeated field is a plain []%s", tf.goPath, where, typeLabel(t.Elem()))
 	}
 	et := t.Elem()
@@ -835,7 +840,7 @@ func (c *compiler) csvField(kind secKind, tf textField, t reflect.Type, pk wire.
 // with Values lists the keys that are allowed, and the value by V's, as any text value is.
 func (c *compiler) mapFieldOf(kind secKind, tf textField, t reflect.Type, pk wire.PresenceKind, off, vOff, fOff uintptr) (textField, error) {
 	if kind != secQuery {
-		where := map[secKind]string{secPath: "Path", secHeader: "Header", secCookie: "Cookie", secForm: "Form", secMultipart: "Multipart"}[kind]
+		where := map[secKind]string{secPath: "Path", secHeader: "Header", secCookie: "Cookie", secForm: "Form", secMultipart: "Form"}[kind]
 		return tf, refusalf("%s is a map, which only a Query section reads, as ?%s[key]=value; a %s holds one value for each name, so give each key its own field", tf.goPath, c.a.naming(lastName(tf.goPath)), where)
 	}
 	kt, vt := t.Key(), t.Elem()
@@ -950,10 +955,6 @@ func (c *compiler) body(goPath string, t reflect.Type, off uintptr) (*bodyPlan, 
 	switch {
 	case t == bytesType:
 		return &bodyPlan{kind: bodyBytes, off: off}, nil
-	case isMultipart(t):
-		return c.multipartBody(goPath, t, off)
-	case isOwn(t, "Form["):
-		return c.formBody(goPath, t, off)
 	case t == uploadType:
 		return &bodyPlan{kind: bodyUpload, off: off}, nil
 	case t == bodyReaderType:
@@ -962,8 +963,6 @@ func (c *compiler) body(goPath string, t reflect.Type, off uintptr) (*bodyPlan, 
 		return nil, refusalf("%s holds a BodyReader; a BodyReader is the whole Body, read as it arrives, not a field of a JSON body", goPath)
 	case containsUpload(t, map[reflect.Type]bool{}):
 		return nil, refusalf("%s holds an Upload; an Upload is the whole Body, read part by part, not a field of a JSON body", goPath)
-	case containsMultipart(t, map[reflect.Type]bool{}):
-		return nil, refusalf("%s holds a Multipart; a Multipart is the whole Body, read as a form, not a field of a JSON body", goPath)
 	case isOwn(t, "Raw["):
 		d, err := compile(t.Field(0).Type)
 		if err != nil {
@@ -972,7 +971,7 @@ func (c *compiler) body(goPath string, t reflect.Type, off uintptr) (*bodyPlan, 
 		return &bodyPlan{kind: bodyRaw, off: off, dec: d, valOff: t.Field(0).Offset, rawOff: t.Field(1).Offset}, nil
 	}
 	if p := firstFile(goPath, t, map[reflect.Type]bool{}); p != "" {
-		return nil, refusalf("%s is a FormFile in a JSON body; a file is a part of a multipart body, so make the Body a Multipart", p)
+		return nil, refusalf("%s is a FormFile in a JSON body; a file is a part of a multipart body, so move the fields to a Form section of the Input, which is read as multipart/form-data when it holds a file", p)
 	}
 	switch t.Kind() {
 	case reflect.Struct, reflect.Slice, reflect.Map, reflect.Array:
@@ -982,5 +981,5 @@ func (c *compiler) body(goPath string, t reflect.Type, off uintptr) (*bodyPlan, 
 		}
 		return &bodyPlan{kind: bodyJSON, off: off, dec: d}, nil
 	}
-	return nil, refusalf("%s is %s; a Body is a struct, slice or map (read as JSON), []byte, Raw[T], Form[T], Multipart[T], Upload or BodyReader", goPath, t)
+	return nil, refusalf("%s is %s; a Body is a struct, slice or map (read as JSON), []byte, Raw[T], Upload or BodyReader, and a form is a Form section beside it", goPath, t)
 }

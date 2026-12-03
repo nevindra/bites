@@ -41,15 +41,15 @@ func startPic(t *testing.T, l bites.Limits) func(string) string {
 	t.Helper()
 	srv := startMP(t, func(a *bites.App) {
 		a.Post("/pic", func(_ context.Context, in struct {
-			Body bites.Multipart[struct{ Pic dimPhoto }]
+			Form struct{ Pic dimPhoto }
 		}) (picOut, error) {
-			f := in.Body.Value.Pic
+			f := in.Form.Pic
 			return picOut{f.Sniffed, f.ContentType, f.Size}, nil
 		}, bites.MaxBody(8<<20))
 		a.Post("/any", func(_ context.Context, in struct {
-			Body bites.Multipart[struct{ File bites.FormFile }]
+			Form struct{ File bites.FormFile }
 		}) (picOut, error) {
-			f := in.Body.Value.File
+			f := in.Form.File
 			return picOut{f.Sniffed, f.ContentType, f.Size}, nil
 		}, bites.MaxBody(8<<20))
 	}, l)
@@ -135,9 +135,9 @@ func TestAFilesDeclaredTypeAndNameAreNeverChecked(t *testing.T) {
 func TestAnImageWildcardAcceptsEveryImageTypeTheSnifferKnowsAndNeitherSvgNorHtml(t *testing.T) {
 	srv := startMP(t, func(a *bites.App) {
 		a.Post("/img", func(_ context.Context, in struct {
-			Body bites.Multipart[struct{ F wildImage }]
+			Form struct{ F wildImage }
 		}) (picOut, error) {
-			return picOut{Sniffed: in.Body.Value.F.Sniffed}, nil
+			return picOut{Sniffed: in.Form.F.Sniffed}, nil
 		}, bites.MaxBody(1<<20))
 	}, bites.Limits{})
 	for data, want := range map[string]string{

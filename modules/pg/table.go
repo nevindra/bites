@@ -84,6 +84,7 @@ func (t *Table[T]) statements() []stmt {
 	return []stmt{
 		{sql: t.insertSQL(0), rt: t.rt, table: &tableFacts{ref: t.ref, name: t.name, rt: t.rt}},
 		{sql: t.updateSQL(0), rt: t.rt},
+		{sql: t.deleteSQL()},
 	}
 }
 
@@ -115,8 +116,11 @@ func (t *Table[T]) cached(kind byte, m uint64, build func() string) string {
 	s := build()
 	t.sqls.Store(key, s)
 	verb := ".Insert"
-	if kind == 'u' {
+	switch kind {
+	case 'u':
 		verb = ".Update"
+	case 'd':
+		verb = ".Delete"
 	}
 	noteSite(s, t.where+verb)
 	return s
@@ -161,6 +165,16 @@ func (t *Table[T]) updateSQL(m uint64) string {
 	})
 }
 
+func (t *Table[T]) deleteSQL() string {
+	return t.cached('d', 0, func() string {
+		where := make([]string, len(t.keys))
+		for n, i := range t.keys {
+			where[n] = quote(t.rt.fields[i].column) + " = $" + strconv.Itoa(n+1)
+		}
+		return "DELETE FROM " + t.ref + " WHERE " + strings.Join(where, " AND ")
+	})
+}
+
 func (t *Table[T]) isKey(i int) bool {
 	for _, k := range t.keys {
 		if k == i {
@@ -190,6 +204,21 @@ func (t *Table[T]) Insert(ctx context.Context, db DB, v T) (T, error) {
 // database stored it. A field tagged default is left out while zero, so the stored value stays. No
 // row of that key is an error that errors.Is ErrNotFound and answers 404. A T whose fields are all
 // key, or default and zero, has nothing to write and is an error.
+//
+// Update writes every column it names, not only the ones the caller changed: the last write wins on
+// all of them, so a v read earlier and written now undoes what another request changed in between,
+// with no error. A change that depends on what the row holds reads it with SELECT ... FOR UPDATE in
+// pg.Tx and writes through that transaction:
+//
+//	err := pg.Tx(ctx, db, pg.TxOptions{}, func(tx pg.DB) error {
+//		acct, err := lockAccount.One(ctx, tx, id) // SELECT ... FOR UPDATE
+//		if err != nil {
+//			return err
+//		}
+//		acct.Balance -= amount
+//		_, err = accounts.Update(ctx, tx, acct)
+//		return err
+//	})
 func (t *Table[T]) Update(ctx context.Context, db DB, v T) (T, error) {
 	row := reflect.ValueOf(&v).Elem()
 	m := t.mask(row)
@@ -208,6 +237,35 @@ func (t *Table[T]) Update(ctx context.Context, db DB, v T) (T, error) {
 		a = append(a, t.rt.fields[i].value(row))
 	}
 	return t.write(ctx, db, sql, a, "Update")
+}
+
+// Delete removes the row whose key is key and returns nil. No row of that key is an error that
+// errors.Is ErrNotFound and answers 404, so a handler that returns it answers a second DELETE of
+// the same row as the first did not. key is the value of the key field, or one value for each key
+// field in the order the fields are declared when the key is several (db:",key" on each); a
+// wrong number of values is an error that names the key fields. A row that other rows still refer
+// to is a *ConstraintError that answers 409. Delete takes no condition beyond the key: a delete of
+// many rows is a declared Statement.
+func (t *Table[T]) Delete(ctx context.Context, db DB, key ...any) error {
+	where := t.where + ".Delete"
+	if db == nil {
+		return fmt.Errorf("pg: %s: the DB is nil: give the pool, or the transaction of pg.Tx", where)
+	}
+	if len(key) != len(t.keys) {
+		names := make([]string, len(t.keys))
+		for n, i := range t.keys {
+			names[n] = t.rt.fields[i].column
+		}
+		return fmt.Errorf("pg: %s: %d key value(s) given and %s has %d key column(s) (%s): give one value for each, in that order", where, len(key), t.rt.t, len(t.keys), strings.Join(names, ", "))
+	}
+	tag, err := db.Exec(ctx, t.deleteSQL(), pgArgs(key)...)
+	if err != nil {
+		return translate(err, where)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("pg: %s: %w", where, ErrNotFound)
+	}
+	return nil
 }
 
 func (t *Table[T]) write(ctx context.Context, db DB, sql string, a []any, verb string) (T, error) {

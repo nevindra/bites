@@ -70,7 +70,7 @@ func TestTheAppRegisters(t *testing.T) {
 func TestACreatedRoomAnswers201WithItsLocation(t *testing.T) {
 	srv, _, _ := start(t)
 	r := post(srv, "/rooms", "ada", room("general"))
-	if r.Status != 201 || r.Get("location") != "/rooms/1" {
+	if r.Status != 201 || r.Get("location") != "/rooms/1/messages" {
 		t.Fatalf("%d %v %s", r.Status, r.Header, r.Text())
 	}
 	var room Room
@@ -331,7 +331,7 @@ func TestBehindAProxyThatStripsAPrefixTheLocationAndTheDocumentsServersCarryTheP
 		t.Fatal(err)
 	}
 	srv := bitetest.Start(t, newApp(cfg, &fakeStore{}, NewHub(quiet, bitetest.NewBroker()), quiet))
-	if r := post(srv, "/rooms", "ada", room("general")); r.Status != 201 || r.Get("location") != "/chat/rooms/1" {
+	if r := post(srv, "/rooms", "ada", room("general")); r.Status != 201 || r.Get("location") != "/chat/rooms/1/messages" {
 		t.Fatalf("%d %v", r.Status, r.Header)
 	}
 	var doc struct {
@@ -419,5 +419,36 @@ func TestAMessagePostedOnAnotherInstanceReachesThisInstancesSocketsOnce(t *testi
 	ada.ReadJSON(&f)
 	if f.Message == nil || f.Message.Text != "second" {
 		t.Fatalf("%+v", f)
+	}
+}
+
+func TestAWatcherOfARoomGetsEachMessagePostedOnAnyInstanceAsAnEventAndAResyncAfterAGap(t *testing.T) {
+	broker := bitetest.NewBroker()
+	store := &fakeStore{}
+	here := bitetest.Start(t, newApp(testConfig(), store, NewHub(quiet, broker), quiet))
+	there := bitetest.Start(t, newApp(testConfig(), store, NewHub(quiet, broker.Peer()), quiet))
+	post(here, "/rooms", "ada", room("general"))
+	ev := here.OpenEvents(bitetest.Request{Target: "/rooms/1/events"})
+	if first := ev.Next(); first.Comment != "open" {
+		t.Fatalf("the stream opened with %+v", first)
+	}
+	post(there, "/rooms/1/messages", "grace", message("from afar"))
+	var f Frame
+	if err := json.Unmarshal([]byte(ev.Next().Data), &f); err != nil || f.Kind != "message" || f.Message == nil || f.Message.Text != "from afar" {
+		t.Fatalf("%v %+v", err, f)
+	}
+	broker.Gap()
+	if err := json.Unmarshal([]byte(ev.Next().Data), &f); err != nil || f.Kind != "resync" {
+		t.Fatalf("%v %+v, want the resync after a gap", err, f)
+	}
+}
+
+func TestWatchingARoomThatDoesNotExistIsA404AndOpensNoStream(t *testing.T) {
+	srv, _, hub := start(t)
+	if r := get(srv, "/rooms/9/events"); r.Status != 404 {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+	if hub.Rooms() != 0 {
+		t.Fatalf("rooms with a topic: %d", hub.Rooms())
 	}
 }

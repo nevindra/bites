@@ -32,7 +32,7 @@ type AccessLogOptions struct {
 //
 //	method, path, status, size, duration, request_id (when a middleware set one),
 //	trace_id and span_id (when the request has a Trace, ADR 0059),
-//	streaming=true (an answer that is a Stream or SSE), abandoned=true (the client left),
+//	streaming=true (an answer that is a Stream or an Events), abandoned=true (the client left),
 //	panicked=true (a panic was answered with a 500),
 //	then every attribute a Provider or middleware added with Request.AddLogAttrs (ADR 0023)
 //

@@ -70,7 +70,7 @@ type Outcome struct {
 	Read      int64         // body bytes read from the client
 	Written   int64         // body bytes written, after gzip; 0 for a HEAD and when abandoned
 	Duration  time.Duration // from Start to End, on the app's clock
-	Streamed  bool          // the answer was a Stream or an SSE
+	Streamed  bool          // the answer was a Stream or an Events
 	Upgraded  bool          // the answer was the 101 of a WebSocket upgrade
 	Panicked  bool          // the handler, a middleware, a Provider, a Start or a stream's function panicked
 	Abandoned bool          // the client left, or stopped reading, before the answer reached it whole

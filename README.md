@@ -6,10 +6,34 @@
 
 Write a plain Go function. Its input struct becomes routing, decoding, validation, a 400 that names the field a client got wrong, and the OpenAPI 3.1 document. A mistake in those types is refused when the route is registered, before the first request. Around that core, bites ships what an application needs to be built fast: Postgres, jobs, cache, files, sign-in, and the commands a coding agent uses to read the app.
 
+## About bites
+
+bites is a Go framework for APIs that are right before they run. Write a function. Its types become the route, the validation, the errors and the documentation. And everything an application needs next is already here:
+
+- [Routing](docs/guide/handlers.md) that reads your types. And refuses the wrong ones before the first request.
+- [Validation](docs/guide/validation.md) that lives on the type. Not in a tag.
+- [Errors](docs/guide/errors.md) that point to the exact field. Every single time.
+- [OpenAPI and a TypeScript client](docs/guide/openapi.md), written for you. Always in sync.
+- [Policies](docs/guide/policies.md), denied by default. No route slips through.
+- [SQL](docs/guide/database.md) you write by hand. Checked by Postgres before you serve a thing.
+- [Migrations](docs/guide/migrations.md) that run once. However many instances start.
+- [Background jobs](docs/guide/background-jobs.md) that commit with your data. Or not at all.
+- [Cache and locks](docs/guide/caching.md) shared by every instance. Proven with TLA+.
+- [Real-time Topics](docs/guide/websockets.md) over WebSockets and server-sent events. Everywhere at once.
+- [Idempotent writes](docs/guide/idempotency.md). Sent twice. Charged once.
+- [Limits](docs/guide/limits.md), on by default. Before you think to add them.
+- [File storage](docs/guide/storage.md) with links that sign themselves and expire.
+- [Sign-in](docs/guide/security.md) with sessions, argon2id and rotating keys. From the very first commit.
+- [Testing](docs/guide/testing.md) of the whole app, in memory. Same engine. No server.
+- [Performance](#benchmarks) you can hold it to. 2 allocations a request, under 1 KB a connection, kept there by tests.
+- [Built for coding agents](#built-for-coding-agents). Every mistake tells it exactly what to change.
+
+bites is small where it counts, complete where it matters, and built to be right the first time.
+
 > [!WARNING]
 > bites is pre-1.0 and not tagged yet. The API may change before 1.0, and every breaking change says what to change ([ADR 0034](docs/adr/0034-versioning-before-1-0.md)).
 
-**Contents:** [Start an application](#start-an-application) · [Quick start](#quick-start) · [Why bites](#why-bites) · [Built for coding agents](#built-for-coding-agents) · [Features](#features) · [Compared with](#compared-with) · [When not to use bites](#when-not-to-use-bites) · [Modules](#modules) · [Benchmarks](#benchmarks) · [How it is verified](#how-it-is-verified) · [Principles](#principles) · [Documentation](#documentation) · [Contributing](#contributing)
+**Contents:** [About bites](#about-bites) · [Start an application](#start-an-application) · [Quick start](#quick-start) · [Why bites](#why-bites) · [Built for coding agents](#built-for-coding-agents) · [Features](#features) · [Compared with](#compared-with) · [When not to use bites](#when-not-to-use-bites) · [Modules](#modules) · [Benchmarks](#benchmarks) · [How it is verified](#how-it-is-verified) · [Principles](#principles) · [Documentation](#documentation) · [Contributing](#contributing)
 
 ## Start an application
 
@@ -176,7 +200,7 @@ bites is designed so an agent that sees only the signatures, the doc comments an
 | [`modules/storage`](modules/storage/) | files on a directory, S3-compatible stores (S3, R2, MinIO) or memory, with temporary URLs for download and direct upload |
 | [`modules/pgsession`](modules/pgsession/), [`modules/redissession`](modules/redissession/) | sessions in Postgres or Redis, revocable by owner |
 | [`modules/pgratelimit`](modules/pgratelimit/), [`modules/redisratelimit`](modules/redisratelimit/) | rate limits shared by every instance |
-| [`modules/pgnotify`](modules/pgnotify/), [`modules/natsbroker`](modules/natsbroker/) | a Topic across instances over Postgres `LISTEN`/`NOTIFY` or NATS |
+| [`modules/pgnotify`](modules/pgnotify/), [`modules/natsbroker`](modules/natsbroker/) | a `realtime.Topics` across instances over Postgres `LISTEN`/`NOTIFY` or NATS |
 | [`modules/password`](modules/password/) | argon2id password hashes in one PHC string, checked in constant time, with their memory bounded |
 | [`modules/jwt`](modules/jwt/) | JWT verification, with JWKS |
 | [`modules/config`](modules/config/) | typed settings from flags, the environment, `.env` files and secret files |

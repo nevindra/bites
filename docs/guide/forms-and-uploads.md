@@ -1,27 +1,25 @@
 # Forms and uploads
 
-**A form is read into a typed struct, and an upload is read part by part while it arrives, so a large file is never held whole in memory.**
+**A form is a `Form` section of the Input, read into a typed struct (urlencoded, or multipart when it holds a file), and an upload is read part by part while it arrives, so a large file is never held whole in memory.**
 
 **Reference:** [`Form`, `Upload`, `Part`](../reference/input.md) · **Design:** [Request input](../design/request-input.md)
 
 ## Reading a form
 
-**A `Body` of type [`Form[T]`](../reference/input.md#form) is read as `application/x-www-form-urlencoded`, and `T`'s fields decode exactly like a Query section.** `Form` wraps the struct because a Go type cannot be a bare `T`, so the handler reads `in.Body.Value.Name` ([ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md)). The same field types, `Opt`, constraint types, lists from repeated keys and wire names apply ([Requests](./requests.md#text-values-are-decoded-by-type), [ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)).
+**A [`Form`](../reference/input.md#form) section of the Input, with no file field, is read as `application/x-www-form-urlencoded`, and its fields decode exactly like a Query section.** It is a struct beside `Path`, `Query`, `Header`, `Cookie` and `Body`, so the handler reads `in.Form.Name` ([ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md)). The same field types, `Opt`, constraint types, lists from repeated keys and wire names apply ([Requests](./requests.md#text-values-are-decoded-by-type), [ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)).
 
 <!-- compiles: decls -->
 ```go
-type SignupForm struct {
-	Name bites.NonEmpty
-	Tags []string
-	Age  bites.Opt[int]
-}
-
 type Signup struct {
-	Body bites.Form[SignupForm]
+	Form struct {
+		Name bites.NonEmpty
+		Tags []string
+		Age  bites.Opt[int]
+	}
 }
 
 func signup(ctx context.Context, in Signup) (bites.SeeOther, error) {
-	f := in.Body.Value
+	f := in.Form
 	if f.Age.Or(18) < 13 {
 		return bites.SeeOther{}, bites.Forbidden("too young")
 	}
@@ -48,7 +46,7 @@ Content-Type: application/problem+json
 {"title":"Bad Request","status":400,"errors":[{"location":"body.age","message":"expected an integer"},{"location":"body.zip","message":"unknown field"}]}
 ```
 
-`T` must be a struct. A `Null` field or a nested struct in it is refused at Registration with the text a Query field gets, and so is a `Form` on a `GET` route. A form has at most 64 fields and 8 lists, and at most `Limits.MaxFields` (100) keys in a request; raise that app-wide with [`WithLimits`](../reference/app.md#withlimits) ([Limits and timeouts](./limits.md)).
+A form with no file field is read as urlencoded only: a `multipart/form-data` body sent to it is a 415 that says the form has no file field, so it is not read as multipart. It stays a body read whole, like JSON, so [`Decompress`](../reference/input.md#decompress), `Idempotency` and the allocation budget apply to it, and the API document states one media type. `Form` must be a struct taken by value, and a `Body` beside it is refused (a request has one body). A `Null` field or a nested struct in it is refused at Registration with the text a Query field gets, and so is a `Form` on a `GET` route. A form has at most 64 fields and 8 lists, and at most `Limits.MaxFields` (100) keys in a request; raise that app-wide with [`WithLimits`](../reference/app.md#withlimits) ([Limits and timeouts](./limits.md)).
 
 ## Receiving an upload
 
@@ -109,9 +107,9 @@ It has the rules of an `Upload`: the route must state `MaxBody` (refused at Regi
 
 ## Receiving a form with its files
 
-**A `Body` of type [`Multipart[T]`](../reference/input.md#multipart) is a `multipart/form-data` request decoded into a struct before the handler runs.** Ask one question to choose between it and an `Upload`: does the handler need the bytes while they arrive? If it streams a file to a store, checks a signature on the way, or takes a file larger than it can keep, the body is an `Upload`. If it wants the fields and the files together as values (a title and a photo, a CSV and its options), the body is a `Multipart[T]` ([ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md)).
+**A [`Form`](../reference/input.md#form) section that holds a file field is read as `multipart/form-data` and decoded into the struct before the handler runs.** There is no second type to choose: the file field is what makes the form multipart. Ask one question to choose between it and an `Upload`: does the handler need the bytes while they arrive? If it streams a file to a store, checks a signature on the way, or takes a file larger than it can keep, the body is an `Upload`. If it wants the fields and the files together as values (a title and a photo, a CSV and its options), the body is a multipart `Form` ([ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md)).
 
-A text field is declared as in a `Form[T]`. A file field is a [`FormFile`](../reference/input.md#formfile), or a named struct that embeds one when the field must say what it accepts (`Accept` lists the media types the content may be, `MaxSize` the most bytes and `Dimensions` the pixels of an image: three methods, read once at Registration). A bare file is exactly one and required, `Opt[F]` is at most one, and `[]F` is any number under one name.
+A text field is declared as in a urlencoded `Form`. A file field is a [`FormFile`](../reference/input.md#formfile), or a named struct that embeds one when the field must say what it accepts (`Accept` lists the media types the content may be, `MaxSize` the most bytes and `Dimensions` the pixels of an image: three methods, read once at Registration). A bare file is exactly one and required, `Opt[F]` is at most one, and `[]F` is any number under one name.
 
 <!-- compiles: decls -->
 ```go
@@ -124,19 +122,24 @@ func (CoverPhoto) Dimensions() bites.Dimensions {
 }
 
 type NewListing struct {
-	Body bites.Multipart[struct {
+	Form struct {
 		Title   bites.NonEmpty
 		Price   int64
 		Cover   CoverPhoto            // exactly one file, required
-		Gallery []CoverPhoto          // zero or more files under one name
+		Gallery Photos                // zero to 8 files under one name
 		Floor   bites.Opt[CoverPhoto] // at most one file
-	}]
+	}
 }
+
+// Photos is a list of files: its Items method says how many.
+type Photos []CoverPhoto
+
+func (Photos) Items() (min, max int) { return 0, 8 }
 
 // save stands for your storage.
 func create(save func(title string, size int64, r io.Reader) error) func(context.Context, NewListing) (bites.Created[string], error) {
 	return func(ctx context.Context, in NewListing) (bites.Created[string], error) {
-		f := in.Body.Value
+		f := in.Form
 		r, err := f.Cover.Open() // an independent reader over this request's copy
 		if err != nil {
 			return bites.Created[string]{}, err
@@ -150,7 +153,7 @@ func create(save func(title string, size int64, r io.Reader) error) func(context
 }
 ```
 
-Route it with `MaxBody` on the route or a group, as for an `Upload`: `app.Post("/listings", create(save), bites.MaxBody(20<<20))`.
+Route it with no `MaxBody` at all: `app.Post("/listings", create(save))`. **The most the route may receive is derived at Registration** from the form: the `MaxSize` of every file field (a list of files is `MaxSize` times the maximum of its `Items`, so `CoverPhoto` once, `Photos` 8 times and `Floor` once is 10 files of 5 MiB), plus `Limits.MaxFormBytes` (1 MiB by default) when the form has any text field, plus 1 KiB of framing for each of the route's `MaxParts` parts (128 by default, so 128 KiB). A browser writes about 200 bytes of framing for a part; 1 KiB covers a boundary line, a `Content-Disposition` with a 255-byte file name and a `Content-Type`. The start-up log says so, as `upload POST /listings: max body bytes, derived from the Form's MaxSize, MaxFormBytes and MaxParts` with `source=default`, and the body timeout is derived from it as for any upload. A `MaxBody` you give, on the route or a group above it, is kept when it is at least the derived number and refused, naming that number, when it is smaller; a number written by hand drifts from the types, which is why none is needed. A file type with no `MaxSize` (a bare `FormFile`), or a list of files with no `Items`, cannot be derived from, so the route is refused until it is given `MaxBody`. Files past the maximum of `Items` are a 400 at the field and are not received.
 
 - **A file is valid only while the handler runs.** After the handler returns, `Open` and every reader from it return `ErrUploadClosed`, whether the file is small or large, so a goroutine that kept one fails the same way every time. A handler that wants the file after it returns (a queue, a worker) copies it inside the handler.
 - **Small files stay in memory and large ones go to a temporary file.** Up to 256 KiB of files a request, and 32 MiB for the whole app (`Limits.UploadMemory`), are kept in memory; a file that would pass either goes to an unlinked temporary file in `Limits.UploadDir` (`os.TempDir()` by default) and the client is told nothing. Both figures are judgements, not measurements of your workload. The framework closes the file when the request ends, so a panic or a crash leaves nothing in the directory. If the directory is on `tmpfs`, the start-up log warns that a file written there is memory.
@@ -158,6 +161,8 @@ Route it with `MaxBody` on the route or a group, as for an `Upload`: `app.Post("
 - **The other sections are decoded first.** A mistake in the path, the query, a header or a cookie is a 400 answered before a byte of the body is read, so a client that asked for `100-continue` never sends the body; the body mistakes are listed once those are right. `Validate` runs after the body is read and may call `Size` and `ContentType` of a file.
 - **The whole body is read before the handler.** A route that wants to refuse after the first field (a quota on the owner named in field one) pays for the whole body, where an `Upload` could stop at once.
 - `Name`, `FileName` and `ContentType` of a file are data the client sent, as for a `Part`.
+
+Test it without building the body by hand: `srv.Do(bitetest.Request{Method: "POST", Target: "/listings", Form: listingForm{Title: "Flat"}, Files: []bitetest.File{{Field: "cover", FileName: "c.png", Content: png}}})` writes the text fields under the route's wire names and the files as parts ([Testing](./testing.md)).
 
 ## Checking what a file is
 
@@ -180,7 +185,7 @@ func (Avatar) Dimensions() bites.Dimensions {
 
 ## Stating the limits an upload needs
 
-**An `Upload` or `Multipart` route must state `MaxBody`, on the route or on a group above it, or it is refused at Registration.** How much a route may receive is the application's decision (an avatar wants 2 MiB, a video 2 GiB), so there is no default. `MaxBody` set only through `WithLimits` does not count, because it is the default for every other route ([ADR 0024](../adr/0024-limits-are-on-by-default.md)).
+**An `Upload` or `BodyReader` route must state `MaxBody`, on the route or on a group above it, or it is refused at Registration; a multipart `Form` derives it.** How much an `Upload` may receive is the application's decision (an avatar wants 2 MiB, a video 2 GiB), so there is no default; a multipart `Form` has files whose `MaxSize` the types state, so the framework adds them up. `MaxBody` set only through `WithLimits` does not count, because it is the default for every other route ([ADR 0024](../adr/0024-limits-are-on-by-default.md)).
 
 <!-- compiles: body -->
 ```go
@@ -197,7 +202,7 @@ upload.Post("/users/{id}/avatar", setAvatar(func(string) io.Writer { return io.D
 - [`MaxInFlight`](../reference/input.md#maxinflight): a request over the count is a 503 with `Retry-After` and the connection closed, before `100 Continue`, so the client never sends the body. There is no default, and it is counted per route even when given to a group.
 - [`BodyTimeout`](../reference/input.md#bodytimeout): optional; it defaults to the larger of 30 s and `MaxBody` at 128 KiB/s, and covers the whole body, started when the handler first asks for a part. A client that is slow but steady is cut when it passes.
 
-A part header block over 8 KiB or 16 fields is a 431, a boundary over 70 bytes or a missing one is a 400, and a content type other than `multipart/form-data` is a 415. The parser is the framework's own (`mime/multipart` cannot bound its parts and headers), and a body that ends inside a part is a 400. The [start-up log](./limits.md) says `unlimited` for an upload route without `MaxInFlight`.
+A part header block over 8 KiB or 16 fields is a 431, a boundary over 70 bytes or a missing one is a 400, and a content type other than `multipart/form-data` is a 415 (for a urlencoded `Form`, other than `application/x-www-form-urlencoded`). The parser is the framework's own (`mime/multipart` cannot bound its parts and headers), and a body that ends inside a part is a 400. The [start-up log](./limits.md) says `unlimited` for an upload route without `MaxInFlight`.
 
 ## Why a part cannot be kept
 
@@ -227,11 +232,12 @@ POST /up: Up.Body is an Upload, but the route has no MaxBody: how much a route m
 - an `Upload` on a `GET`, `HEAD` or `DELETE` route;
 - an `Upload` held by a JSON body, a list, or a text section;
 - a `BodyReader` with no `MaxBody`, on a `GET`, `HEAD` or `DELETE` route, or held by a JSON body or a list;
-- a `Multipart` with no `MaxBody`, on a `GET` route, of a type that is not a struct, held by a JSON body or a list, or beside an `Upload` in one Input;
-- a `FormFile` in a `Form`, a Query, a Header, a Path, a Cookie or a JSON body, a file field that is a pointer, a map, an array, a `[]byte`, a `*multipart.FileHeader` or an `io.Reader`, an `Accept` entry that is not a media type or that bites cannot tell by content, a `Dimensions` with no maximum, with a minimum over its maximum, or beside an `Accept` that lists more than PNG, JPEG and GIF, and a `MaxSize` under 1 or over `MaxBody`;
+- a `Form` on a `GET`, `HEAD` or `DELETE` route, that is not a struct taken by value, beside a `Body` or an `Upload` in one Input;
+- a multipart `Form` whose most cannot be derived (a bare `FormFile`, a file type with no `MaxSize`, a list of files with no `Items`) and has no `MaxBody`, and a `MaxBody` smaller than the derived number;
+- a `FormFile` in a Query, a Header, a Path, a Cookie or a JSON `Body`, a file field that is a pointer, a map, an array, a `[]byte`, a `*multipart.FileHeader` or an `io.Reader`, an `Accept` entry that is not a media type or that bites cannot tell by content, a `Dimensions` with no maximum, with a minimum over its maximum, or beside an `Accept` that lists more than PNG, JPEG and GIF, and a `MaxSize` under 1 or over `MaxBody`;
 - a `Limits.UploadMemory`, `MaxFieldBytes` or `MaxFormBytes` below zero, and a `Limits.UploadDir` that does not exist or cannot be written;
 - `MaxInFlight` or `MaxParts` with 0 or a negative number;
-- a `Form` on a `GET`, a pointer to a `Form`, and a `Null` field in a `Form`.
+- a `Null` field or a nested struct in a `Form`.
 
 A `MaxInFlight` on a route with no `Upload` or `BodyReader` is not refused, since a group's option reaches routes of every kind.
 
@@ -239,4 +245,4 @@ A `MaxInFlight` on a route with no `Upload` or `BodyReader` is not refused, sinc
 
 - [Limits and timeouts](./limits.md): every limit and where each is set.
 - [Errors](./errors.md): the status errors a part returns.
-- [Testing](./testing.md): sending a multipart body over memory.
+- [Testing](./testing.md): sending a form and its files over memory.

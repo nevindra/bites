@@ -95,13 +95,14 @@ func docApp(app *bites.App) {
 	app.Delete("/users/{id}", docEcho[docGetIn, bites.NoContent], bites.Tag("users"))
 	app.Post("/webhooks", docEcho[struct{ Body bites.Raw[docEvent] }, bites.Accepted[docEvent]])
 	app.Post("/blobs", docEcho[struct{ Body []byte }, bites.Bytes])
-	app.Post("/login", docEcho[struct{ Body bites.Form[docLogin] }, bites.SeeOther])
+	app.Post("/login", docEcho[struct{ Form docLogin }, bites.SeeOther])
 	app.Post("/avatars", docEcho[struct{ Body bites.Upload }, bites.Text], bites.MaxBody(1<<20))
 	app.Put("/chunks", docEcho[struct{ Body bites.BodyReader }, bites.Text], bites.MaxBody(8<<20))
 	app.Get("/export", docEcho[struct{}, bites.File])
-	app.Get("/events", docEcho[struct{}, bites.SSE])
+	app.Get("/events", docEcho[struct{}, bites.Events[string]])
 	app.Get("/feed", docEcho[struct{}, bites.Stream])
 	app.Get("/old", docEcho[struct{}, bites.Redirect])
+	app.Get("/moved", docEcho[struct{}, bites.RedirectPermanent])
 	app.Get("/me", docEcho[struct{ Admin docAdmin }, docAdmin])
 	app.WebSocket("/chat", docEcho3)
 	app.Handle("PURGE", "/cache", docEcho[struct{}, bites.NoContent])
@@ -112,8 +113,8 @@ func docApp(app *bites.App) {
 	legacy.Group("/admin").Get("/stats", docEcho[struct{}, map[string]int])
 }
 
-func docEcho3(context.Context, struct{}, *bites.Socket[docMsg]) (bites.Inbox[docMsg], error) {
-	return bites.Inbox[docMsg]{}, nil
+func docEcho3(context.Context, struct{}, *bites.Socket[docMsg]) (bites.Inbox[docMsg, docMsg], error) {
+	return bites.Inbox[docMsg, docMsg]{}, nil
 }
 
 func docBytes(t *testing.T, register func(*bites.App)) (*bitetest.Server, []byte) {
@@ -321,12 +322,47 @@ func TestEachBodyTypeIsDescribedByTheWayItIsRead(t *testing.T) {
 	}
 }
 
+// docNote and docPhotoUp are Inputs whose Form sections are anonymous structs, named after them.
+type docNote struct {
+	Form struct{ Title string }
+}
+
+type docPic struct{ bites.FormFile }
+
+func (docPic) MaxSize() int64 { return 1 << 20 }
+
+type docPhotoUp struct {
+	Form struct {
+		Title string
+		Pic   docPic
+	}
+}
+
+func TestAFormIsURLEncodedOrMultipartByWhetherItHoldsAFileAndItsStructIsNamedAfterTheInput(t *testing.T) {
+	doc := docOf(t, func(app *bites.App) {
+		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Post("/notes", docEcho[docNote, bites.NoContent])
+		app.Post("/photos", docEcho[docPhotoUp, bites.NoContent])
+	})
+	for path, want := range map[string]string{
+		"/notes":  `{"application/x-www-form-urlencoded":{"schema":{"$ref":"#/components/schemas/docNoteForm"}}}`,
+		"/photos": `{"multipart/form-data":{"schema":{"$ref":"#/components/schemas/docPhotoUpForm"}}}`,
+	} {
+		if got := jsonOf(dig(doc, "paths", path, "post", "requestBody", "content")); got != want {
+			t.Errorf("%s:\n got  %s\n want %s", path, got, want)
+		}
+	}
+	if got := jsonOf(dig(doc, "components", "schemas", "docPhotoUpForm", "properties", "pic")); !strings.Contains(got, `"format":"binary"`) {
+		t.Errorf("a file of a multipart Form is a binary string: %s", got)
+	}
+}
+
 func TestEachWrapperIsDescribedByItsStatusAndMediaType(t *testing.T) {
 	doc := docOf(t, docApp)
 	status := func(path, method string) map[string]any {
 		return dig(doc, "paths", path, method, "responses").(map[string]any)
 	}
-	if r := status("/users", "post"); dig(r, "201", "headers") != nil || dig(r, "201", "content", "application/json") == nil || r["200"] != nil {
+	if r := status("/users", "post"); dig(r, "201", "headers", "Location", "required") != true || dig(r, "201", "content", "application/json") == nil || r["200"] != nil {
 		t.Errorf("Created: %s", jsonOf(r))
 	}
 	if r := status("/users/{id}", "delete"); dig(r, "204") == nil || dig(r, "204", "content") != nil {
@@ -338,8 +374,11 @@ func TestEachWrapperIsDescribedByItsStatusAndMediaType(t *testing.T) {
 	if r := status("/login", "post"); dig(r, "303", "headers", "Location") == nil {
 		t.Errorf("SeeOther: %s", jsonOf(r))
 	}
-	if r := status("/old", "get"); len(r) != 5 || dig(r, "301", "headers", "Location") == nil || dig(r, "308") == nil {
+	if r := status("/old", "get"); len(r) != 2 || dig(r, "307", "headers", "Location") == nil || dig(r, "308") != nil {
 		t.Errorf("Redirect: %s", jsonOf(r))
+	}
+	if r := status("/moved", "get"); len(r) != 2 || dig(r, "308", "headers", "Location") == nil {
+		t.Errorf("RedirectPermanent: %s", jsonOf(r))
 	}
 	for path, want := range map[string]string{"/avatars": "text/plain", "/blobs": "*/*", "/export": "*/*", "/feed": "*/*", "/events": "text/event-stream"} {
 		method := "get"
@@ -358,13 +397,13 @@ type (
 )
 
 // eventsApp registers the ways an Events reaches the document: alone, beside a JSON value in an
-// interface return, two of them in one, and one beside an untyped SSE.
+// interface return, two of them in one, and one beside an Events of strings.
 func eventsApp(app *bites.App) {
 	app.OpenAPI("/openapi.json", bites.Info{Title: "Feeds", Version: "1"})
 	app.Get("/ticks", docEcho[struct{}, bites.Events[docTick]])
 	app.Get("/either", docEcho[struct{}, docResult], bites.Returns[docTick](), bites.Returns[bites.Events[docTick]]())
 	app.Get("/two", docEcho[struct{}, docResult], bites.Returns[bites.Events[docTick]](), bites.Returns[bites.Events[docNotice]]())
-	app.Get("/mixed", docEcho[struct{}, docResult], bites.Returns[bites.Events[docTick]](), bites.Returns[bites.SSE]())
+	app.Get("/mixed", docEcho[struct{}, docResult], bites.Returns[bites.Events[docTick]](), bites.Returns[bites.Events[string]]())
 }
 
 func TestAnEventsStatesItsEventsAndTheSchemaOfTheirDataUnderTextEventStream(t *testing.T) {
@@ -388,9 +427,9 @@ func TestAnEventsStatesItsEventsAndTheSchemaOfTheirDataUnderTextEventStream(t *t
 	if l, _ := two.([]any); len(l) != 2 {
 		t.Errorf("two Events in one interface: %s", jsonOf(two))
 	}
-	mixed := dig(doc, "paths", "/mixed", "get", "responses", "200", "content", "text/event-stream")
-	if dig(mixed, "x-itemSchema") != nil || dig(mixed, "schema") == nil {
-		t.Errorf("an Events beside an SSE states no item, since the SSE's data is any text: %s", jsonOf(mixed))
+	mixed := dig(doc, "paths", "/mixed", "get", "responses", "200", "content", "text/event-stream", "x-itemSchema", "oneOf")
+	if l, _ := mixed.([]any); len(l) != 2 || jsonOf(dig(l[1], "properties", "data", "contentSchema")) != `{"type":"string"}` {
+		t.Errorf("an Events beside an Events[string] states both items, the second's data a JSON string: %s", jsonOf(mixed))
 	}
 }
 
@@ -419,8 +458,8 @@ func TestTheDocumentOfAnAppWithEventsMatchesItsGolden(t *testing.T) {
 func TestAnInterfaceReturnIsDescribedByTheStatusOfEveryTypeItDeclared(t *testing.T) {
 	doc := docOf(t, docApp)
 	r := dig(doc, "paths", "/users/{id}", "put", "responses").(map[string]any)
-	if dig(r, "201", "headers") != nil {
-		t.Errorf("201 states a Location the route never said it sets: %s", jsonOf(r))
+	if dig(r, "201", "headers", "Location", "required") != true {
+		t.Errorf("201 states its Location as required: %s", jsonOf(r))
 	}
 	// OK[docUser] and the plain docUser are both a 200 with the same schema: listed once.
 	if got := jsonOf(dig(r, "200", "content", "application/json")); got != `{"schema":{"$ref":"#/components/schemas/docUser"}}` {
@@ -1202,7 +1241,7 @@ func TestOpenAPIDocumentWithoutOpenAPIIsAnError(t *testing.T) {
 	}
 }
 
-// ---- Created's Location is documented only for a route that says it sets one ----
+// ---- Created's Location is stated on every route that may answer one (ADR 0013) ----
 
 func locationDocOf(t *testing.T, opts ...bites.RouteOption) map[string]any {
 	t.Helper()
@@ -1219,29 +1258,42 @@ func locationDocOf(t *testing.T, opts ...bites.RouteOption) map[string]any {
 	return dig(doc, "paths", "/things", "post", "responses", "201").(map[string]any)
 }
 
-func TestACreatedRouteStatesNoLocationHeaderUnlessItSaysItSetsOne(t *testing.T) {
-	if r := locationDocOf(t); r["headers"] != nil {
-		t.Fatalf("a route without SetsLocation documents no header: %s", jsonOf(r))
-	}
-}
-
-func TestARouteThatSetsLocationDocumentsItAsARequiredHeader(t *testing.T) {
-	h := dig(locationDocOf(t, bites.SetsLocation()), "headers", "Location")
+func TestACreatedRouteStatesLocationAsARequiredHeaderWithNoOption(t *testing.T) {
+	h := dig(locationDocOf(t), "headers", "Location")
 	if h == nil || dig(h, "required") != true || dig(h, "schema", "type") != "string" {
 		t.Fatalf("Location is a required string header: %v", h)
 	}
 }
 
-func TestSetsLocationDocumentsTheHeaderOnACreatedInsideAOneOfAndAReturns(t *testing.T) {
+func TestACreatedInsideAOneOfAndAReturnsStatesItsLocationAsRequired(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
 		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Post("/a", func(context.Context, Empty) (docAnswer, error) { return docAnswer{}, nil }, bites.SetsLocation())
-		app.Post("/b", func(context.Context, Empty) (docResult, error) { return nil, nil }, bites.Returns[bites.Created[docUser]](), bites.Returns[docUser](), bites.SetsLocation())
+		app.Post("/a", func(context.Context, Empty) (docAnswer, error) { return docAnswer{}, nil })
+		app.Post("/b", func(context.Context, Empty) (docResult, error) { return nil, nil }, bites.Returns[bites.Created[docUser]](), bites.Returns[docUser]())
 	})
 	for _, p := range []string{"/a", "/b"} {
 		if dig(doc, "paths", p, "post", "responses", "201", "headers", "Location", "required") != true {
 			t.Errorf("%s: %s", p, jsonOf(dig(doc, "paths", p, "post", "responses")))
 		}
+	}
+}
+
+func TestAnAcceptedStatesItsLocationAndEveryBodyWrapperItsETagAsOptionalAndAGetOfAnOKA304(t *testing.T) {
+	doc := docOf(t, func(app *bites.App) {
+		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Post("/jobs", func(context.Context, Empty) (bites.Accepted[docUser], error) { return bites.Accepted[docUser]{}, nil })
+		app.Get("/users", func(context.Context, Empty) (bites.OK[docUser], error) { return bites.OK[docUser]{}, nil })
+		app.Post("/users", func(context.Context, Empty) (bites.OK[docUser], error) { return bites.OK[docUser]{}, nil })
+	})
+	acc := dig(doc, "paths", "/jobs", "post", "responses", "202", "headers")
+	if dig(acc, "Location", "required") != nil || dig(acc, "Location", "schema", "type") != "string" || dig(acc, "ETag", "required") != nil || dig(acc, "ETag") == nil {
+		t.Fatalf("202: %s", jsonOf(acc))
+	}
+	if dig(doc, "paths", "/users", "get", "responses", "304") == nil || dig(doc, "paths", "/users", "get", "responses", "200", "headers", "ETag") == nil {
+		t.Fatalf("GET: %s", jsonOf(dig(doc, "paths", "/users", "get", "responses")))
+	}
+	if dig(doc, "paths", "/users", "post", "responses", "304") != nil {
+		t.Fatalf("a POST answers no 304: %s", jsonOf(dig(doc, "paths", "/users", "post", "responses")))
 	}
 }
 

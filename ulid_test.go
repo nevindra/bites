@@ -35,12 +35,13 @@ type ulidSetIn struct {
 func ulidApp(clk *bitetest.Clock, made *[]bites.ULID) *bites.App {
 	app := bites.New(bites.WithClock(clk))
 	app.Public()
+	var show bites.Route[ulidGetIn]
 	app.Post("/docs", func(ctx context.Context, in ulidPostIn) (bites.Created[ulidDoc], error) {
 		d := ulidDoc{ID: bites.NewULID(ctx), Text: in.Body.Text}
 		*made = append(*made, d.ID)
-		return bites.Created[ulidDoc]{Body: d}, nil
+		return bites.CreatedAt(show, d, func(in *ulidGetIn) { in.Path.ID = d.ID }), nil
 	})
-	app.Get("/docs/{id}", func(_ context.Context, in ulidGetIn) (ulidDoc, error) {
+	show = app.Get("/docs/{id}", func(_ context.Context, in ulidGetIn) (ulidDoc, error) {
 		return ulidDoc{ID: in.Path.ID, Text: in.Query.After.Or(bites.ULID{}).String()}, nil
 	})
 	app.Put("/docs", func(_ context.Context, in ulidSetIn) (bites.NoContent, error) { return bites.NoContent{}, nil })

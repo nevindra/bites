@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nevindra/bites"
@@ -64,8 +65,8 @@ func newWorld(t testing.TB) *world {
 	return w
 }
 
-// client is a Client on the world's table, which it creates.
-func (w *world) client(o pgjobs.Options) *pgjobs.Client {
+// client is a Queue on the world's table, which it creates.
+func (w *world) client(o pgjobs.Options) *pgjobs.Queue {
 	w.t.Helper()
 	if o.DB == nil {
 		o.DB = w.pool
@@ -82,11 +83,11 @@ func (w *world) client(o pgjobs.Options) *pgjobs.Client {
 }
 
 // serve starts an app whose only Service is c's, and returns it; the test's end stops it.
-func serve(t testing.TB, c *pgjobs.Client, opts ...bites.Option) *bites.App {
+func serve(t testing.TB, c *pgjobs.Queue, opts ...bites.Option) *bites.App {
 	t.Helper()
 	app := bites.New(opts...)
 	app.Public()
-	app.Service(c.Service())
+	app.Service(c.Worker())
 	bitetest.Start(t, app)
 	return app
 }
@@ -102,7 +103,7 @@ func waitFor(t testing.TB, what string, cond func() bool) {
 	}
 }
 
-func get(t testing.TB, c *pgjobs.Client, id pgjobs.ID) pgjobs.Record {
+func get(t testing.TB, c *pgjobs.Queue, id uuid.UUID) pgjobs.Record {
 	t.Helper()
 	r, err := c.Get(context.Background(), id)
 	if err != nil {
@@ -111,7 +112,7 @@ func get(t testing.TB, c *pgjobs.Client, id pgjobs.ID) pgjobs.Record {
 	return r
 }
 
-func work(t testing.TB, c *pgjobs.Client) int {
+func work(t testing.TB, c *pgjobs.Queue) int {
 	t.Helper()
 	n, err := c.Work(context.Background())
 	if err != nil {
@@ -181,32 +182,54 @@ func TestNewRefusesAnOptionThatCannotWorkNamingTheLine(t *testing.T) {
 func TestRegisterRefusesAKindThatCannotWorkNamingTheLine(t *testing.T) {
 	c := pgjobs.New(pgjobs.Options{DB: lazyPool(t), Queues: map[string]int{"mail": 2}})
 	ok := func(context.Context, pgjobs.Job[mail]) error { return nil }
-	pgjobs.Register(c, "send", ok, pgjobs.KindOptions{Queue: "mail"})
-	mustPanic(t, "name", `pgjobs.Register("send mail"): the name is not a plain name`, func() { pgjobs.Register(c, "send mail", ok) })
-	mustPanic(t, "nil", `pgjobs.Register("x"): handle is nil`, func() { pgjobs.Register[mail](c, "x", nil) })
-	mustPanic(t, "dup", `pgjobs.Register("send"): a kind of this name is registered`, func() { pgjobs.Register(c, "send", ok, pgjobs.KindOptions{Queue: "mail"}) })
-	mustPanic(t, "queue", `queue "default" is not one of Options.Queues (mail)`, func() { pgjobs.Register(c, "y", ok) })
-	mustPanic(t, "negative", "MaxAttempts -1 or Timeout 0s is negative", func() { pgjobs.Register(c, "z", ok, pgjobs.KindOptions{Queue: "mail", MaxAttempts: -1}) })
-	mustPanic(t, "two", "2 options values were given; give one KindOptions", func() { pgjobs.Register(c, "w", ok, pgjobs.KindOptions{}, pgjobs.KindOptions{}) })
+	c.Kind("send", ok, pgjobs.KindOptions{Queue: c.Named("mail")})
+	mustPanic(t, "name", `pgjobs.Queue.Kind("send mail"): the name is not a plain name`, func() { c.Kind("send mail", ok) })
+	mustPanic(t, "nil", `pgjobs.Queue.Kind("x"): handle is nil`, func() { c.Kind[mail]("x", nil) })
+	mustPanic(t, "dup", `pgjobs.Queue.Kind("send"): a kind of this name is registered`, func() { c.Kind("send", ok, pgjobs.KindOptions{Queue: c.Named("mail")}) })
+	mustPanic(t, "queue", `KindOptions.Queue is not given and the queue "default" is not one of Options.Queues (mail)`, func() { c.Kind("y", ok) })
+	mustPanic(t, "negative", "MaxAttempts -1 or Timeout 0s is negative", func() { c.Kind("z", ok, pgjobs.KindOptions{Queue: c.Named("mail"), MaxAttempts: -1}) })
+	mustPanic(t, "two", "2 options values were given; give one KindOptions", func() { c.Kind("w", ok, pgjobs.KindOptions{}, pgjobs.KindOptions{}) })
 	mustPanic(t, "json", "the arguments type chan int cannot be encoded as JSON", func() {
-		pgjobs.Register(c, "v", func(context.Context, pgjobs.Job[chan int]) error { return nil }, pgjobs.KindOptions{Queue: "mail"})
+		c.Kind("v", func(context.Context, pgjobs.Job[chan int]) error { return nil }, pgjobs.KindOptions{Queue: c.Named("mail")})
 	})
 }
 
 func TestAScheduleThatCannotWorkIsRefusedNamingTheLine(t *testing.T) {
 	c := pgjobs.New(pgjobs.Options{DB: lazyPool(t), PollEvery: time.Second})
-	k := pgjobs.Register(c, "report", func(context.Context, pgjobs.Job[mail]) error { return nil })
-	k.Every("hourly", time.Hour, mail{})
-	mustPanic(t, "short", `Kind("report").Every("fast"): the interval 500ms is under PollEvery (1s)`, func() { k.Every("fast", 500*time.Millisecond, mail{}) })
-	mustPanic(t, "dup", `Kind("report").Every("hourly"): a schedule of this name exists`, func() { k.Every("hourly", time.Hour, mail{}) })
-	mustPanic(t, "name", `the name is not a plain name`, func() { k.Every("a b", time.Hour, mail{}) })
-	mustPanic(t, "spec", `Kind("report").Cron("bad"): bites.Cron("pgjobs-bad"): spec "0 25 * * *" is not a schedule: hour "25"`, func() { k.Cron("bad", "0 25 * * *", time.UTC, mail{}) })
-	mustPanic(t, "zone", `the time zone is nil`, func() { k.Cron("nozone", "0 2 * * *", nil, mail{}) })
+	k := c.Kind("report", func(context.Context, pgjobs.Job[mail]) error { return nil })
+	k.Every(time.Hour, mail{})
+	mustPanic(t, "short", `Kind("report").Every("fast"): the interval 500ms is under PollEvery (1s)`, func() { k.Every(500*time.Millisecond, mail{}, pgjobs.ScheduleOptions{Name: "fast"}) })
+	mustPanic(t, "dup", `Kind("report").Every("report"): a schedule named "report" exists: a schedule is named by its kind, so a second schedule of the kind needs its own name: pass ScheduleOptions{Name: "..."}`, func() { k.Every(time.Hour, mail{}) })
+	mustPanic(t, "dup cron", `Kind("report").Cron("report"): a schedule named "report" exists`, func() { k.Cron("CRON_TZ=UTC 0 2 * * *", mail{}) })
+	mustPanic(t, "dup named", `a schedule named "again" exists: a name is one schedule; give this one another ScheduleOptions.Name`, func() {
+		k.Every(time.Hour, mail{}, pgjobs.ScheduleOptions{Name: "again"})
+		k.Every(time.Hour, mail{}, pgjobs.ScheduleOptions{Name: "again"})
+	})
+	mustPanic(t, "name", `the name is not a plain name`, func() { k.Every(time.Hour, mail{}, pgjobs.ScheduleOptions{Name: "a b"}) })
+	mustPanic(t, "two", "2 options values were given; give one ScheduleOptions", func() { k.Every(time.Hour, mail{}, pgjobs.ScheduleOptions{}, pgjobs.ScheduleOptions{}) })
+	mustPanic(t, "spec", `Kind("report").Cron("bad"): bites.Cron("pgjobs-bad"): spec "CRON_TZ=UTC 0 25 * * *" is not a schedule: hour "25"`, func() { k.Cron("CRON_TZ=UTC 0 25 * * *", mail{}, pgjobs.ScheduleOptions{Name: "bad"}) })
+	mustPanic(t, "zone", `spec "0 2 * * *" is not a schedule: it names no time zone: start it with one, such as "CRON_TZ=Asia/Jakarta 0 2 * * *"`, func() { k.Cron("0 2 * * *", mail{}, pgjobs.ScheduleOptions{Name: "nozone"}) })
+	mustPanic(t, "local", `the time zone is Local`, func() { k.Cron("CRON_TZ=Local 0 2 * * *", mail{}, pgjobs.ScheduleOptions{Name: "local"}) })
+	mustPanic(t, "unknown zone", `import _ "time/tzdata"`, func() { k.Cron("CRON_TZ=Mars/Olympus 0 2 * * *", mail{}, pgjobs.ScheduleOptions{Name: "mars"}) })
+}
+
+func TestNamedRefusesAQueueThatIsNotDeclaredAndAnEnqueueRefusesAnotherQueuesName(t *testing.T) {
+	c := pgjobs.New(pgjobs.Options{DB: lazyPool(t), Queues: map[string]int{"mail": 2}})
+	mustPanic(t, "unknown", `pgjobs.Queue.Named("mial"): the queue is not one of Options.Queues (mail): add it there, as Queues: map[string]int{"mial": <workers>}, or name one of them`, func() { c.Named("mial") })
+	other := pgjobs.New(pgjobs.Options{DB: lazyPool(t), Queues: map[string]int{"mail": 2}})
+	mustPanic(t, "kind", `KindOptions.Queue "mail" was made by another Queue`, func() {
+		c.Kind("send", func(context.Context, pgjobs.Job[mail]) error { return nil }, pgjobs.KindOptions{Queue: other.Named("mail")})
+	})
+	k := c.Kind("send", func(context.Context, pgjobs.Job[mail]) error { return nil }, pgjobs.KindOptions{Queue: c.Named("mail")})
+	_, err := k.Enqueue(ctx, lazyPool(t), mail{}, pgjobs.EnqueueOptions{Queue: other.Named("mail")})
+	if err == nil || !strings.Contains(err.Error(), `Queue "mail" was made by another Queue`) {
+		t.Errorf("Enqueue with another Queue's name = %v", err)
+	}
 }
 
 func TestEnqueueRefusesWhatCannotWorkAndStoresNothing(t *testing.T) {
 	c := pgjobs.New(pgjobs.Options{DB: lazyPool(t)})
-	k := pgjobs.Register(c, "send", func(context.Context, pgjobs.Job[mail]) error { return nil })
+	k := c.Kind("send", func(context.Context, pgjobs.Job[mail]) error { return nil })
 	pool := lazyPool(t)
 	for name, tc := range map[string]struct {
 		q    pgjobs.Querier
@@ -218,7 +241,6 @@ func TestEnqueueRefusesWhatCannotWorkAndStoresNothing(t *testing.T) {
 		"delay":      {pool, []pgjobs.EnqueueOptions{{Delay: -time.Second}}, "Delay is -1s"},
 		"priority":   {pool, []pgjobs.EnqueueOptions{{Priority: 101}}, "Priority is 101: give a priority between -100 and 100"},
 		"attempts":   {pool, []pgjobs.EnqueueOptions{{MaxAttempts: -2}}, "MaxAttempts is -2"},
-		"queue":      {pool, []pgjobs.EnqueueOptions{{Queue: "nope"}}, `queue "nope" is not one of Options.Queues (default)`},
 		"key":        {pool, []pgjobs.EnqueueOptions{{UniqueKey: strings.Repeat("k", 513)}}, "the unique key is 513 bytes, over MaxUniqueKey (512)"},
 		"key nul":    {pool, []pgjobs.EnqueueOptions{{UniqueKey: "a\x00b"}}, "not UTF-8 text with no NUL"},
 		"two":        {pool, []pgjobs.EnqueueOptions{{}, {}}, "2 options values were given"},
@@ -228,31 +250,20 @@ func TestEnqueueRefusesWhatCannotWorkAndStoresNothing(t *testing.T) {
 			t.Errorf("%s: %v, want %q", name, err, tc.want)
 		}
 	}
-	big := pgjobs.Register(c, "big", func(context.Context, pgjobs.Job[string]) error { return nil })
+	big := c.Kind("big", func(context.Context, pgjobs.Job[string]) error { return nil })
 	if _, err := big.Enqueue(ctx, pool, strings.Repeat("x", pgjobs.MaxArgs)); err == nil || !strings.Contains(err.Error(), "over MaxArgs") {
 		t.Errorf("arguments over MaxArgs: %v", err)
 	}
 }
 
-func TestAnIDIsAUUIDv7InItsCanonicalTextAndReadsBack(t *testing.T) {
+func TestAJobIDIsAStandardLibraryUUIDv7WhoseTextPostgresReadsBack(t *testing.T) {
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{})
-	k := pgjobs.Register(c, "send", func(context.Context, pgjobs.Job[mail]) error { return nil })
+	k := c.Kind("send", func(context.Context, pgjobs.Job[mail]) error { return nil })
 	a, b := enqueue(t, k, w.pool, mail{}), enqueue(t, k, w.pool, mail{})
 	s := a.ID.String()
 	if len(s) != 36 || s[14] != '7' || !strings.ContainsRune("89ab", rune(s[19])) {
 		t.Fatalf("%s is not a UUIDv7 in canonical form", s)
-	}
-	back, err := pgjobs.ParseID(strings.ToUpper(s))
-	if err != nil || back != a.ID {
-		t.Fatalf("ParseID(%q) = %v, %v", s, back, err)
-	}
-	var txt pgjobs.ID
-	if err := txt.UnmarshalText([]byte(s)); err != nil || txt != a.ID {
-		t.Fatalf("UnmarshalText = %v, %v", txt, err)
-	}
-	if string(must(a.ID.MarshalText())) != s {
-		t.Fatal("MarshalText differs from String")
 	}
 	if b.ID.String() < s[:13] {
 		t.Fatalf("ids do not sort by time: %s then %s", s, b.ID)
@@ -260,11 +271,6 @@ func TestAnIDIsAUUIDv7InItsCanonicalTextAndReadsBack(t *testing.T) {
 	var probe string
 	if err := w.pool.QueryRow(ctx, `SELECT id::text FROM "`+w.table+`" WHERE id = $1::uuid`, s).Scan(&probe); err != nil || probe != s {
 		t.Fatalf("Postgres reads the id as %q, %v", probe, err)
-	}
-	for _, bad := range []string{"", "nope", strings.Repeat("g", 36), s[:35] + "-"} {
-		if _, err := pgjobs.ParseID(bad); err == nil || !strings.Contains(err.Error(), "is not a job id") {
-			t.Errorf("ParseID(%q) = %v", bad, err)
-		}
 	}
 }
 
@@ -328,16 +334,16 @@ func TestATableMadeBeforeVersionsExistedIsTakenUpAsVersionOne(t *testing.T) {
 func TestEnqueueAndWorkOnTablesBehindTheCodeSayToRunTheMigrations(t *testing.T) {
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{})
-	k := pgjobs.Register(c, "old", func(context.Context, pgjobs.Job[mail]) error { return nil })
-	if _, err := w.pool.Exec(ctx, `ALTER TABLE "`+w.table+`" DROP COLUMN concurrency_key`); err != nil {
+	k := c.Kind("old", func(context.Context, pgjobs.Job[mail]) error { return nil })
+	if _, err := w.pool.Exec(ctx, `ALTER TABLE "`+w.table+`" DROP COLUMN limit_key`); err != nil {
 		t.Fatal(err)
 	}
-	const want = "run pgmigrate.Run with Client.Migrations()"
+	const want = "run pgmigrate.Run with Queue.Migrations()"
 	if _, err := k.Enqueue(ctx, w.pool, mail{}); err == nil || !strings.Contains(err.Error(), want) {
-		t.Errorf("Enqueue on a table without concurrency_key returned %v; want it to say %q", err, want)
+		t.Errorf("Enqueue on a table without limit_key returned %v; want it to say %q", err, want)
 	}
 	if _, err := c.Work(ctx); err == nil || !strings.Contains(err.Error(), want) {
-		t.Errorf("Work on a table without concurrency_key returned %v; want it to say %q", err, want)
+		t.Errorf("Work on a table without limit_key returned %v; want it to say %q", err, want)
 	}
 }
 
@@ -346,7 +352,7 @@ func TestEnqueueAndWorkOnTablesBehindTheCodeSayToRunTheMigrations(t *testing.T) 
 func TestTheServiceRefusesToStartOnTablesBehindTheCodeNamingTheRunner(t *testing.T) {
 	w := newWorld(t)
 	c := pgjobs.New(pgjobs.Options{DB: w.pool, Table: w.table})
-	err := c.Service().Start(ctx)
+	err := c.Worker().Start(ctx)
 	if err == nil {
 		t.Fatal("the Service started on a database with no jobs table")
 	}
@@ -376,7 +382,7 @@ func TestAJobEnqueuedInATransactionRunsOnlyIfTheTransactionCommits(t *testing.T)
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{})
 	var got []string
-	k := pgjobs.Register(c, "send", func(_ context.Context, job pgjobs.Job[mail]) error {
+	k := c.Kind("send", func(_ context.Context, job pgjobs.Job[mail]) error {
 		got = append(got, job.Args.To)
 		return nil
 	})
@@ -422,9 +428,9 @@ func TestSeveralKindsEnqueuedInOneTransactionAreAllStoredOrNoneIsAndRunOnlyAfter
 			return nil
 		}
 	}
-	welcome := pgjobs.Register(c, "welcome", record("welcome"))
-	audit := pgjobs.Register(c, "audit", record("audit"))
-	index := pgjobs.Register(c, "index", record("index"))
+	welcome := c.Kind("welcome", record("welcome"))
+	audit := c.Kind("audit", record("audit"))
+	index := c.Kind("index", record("index"))
 	reactions := func(q pgjobs.Querier, to string) error {
 		for _, k := range []*pgjobs.Kind[mail]{welcome, audit, index} {
 			if _, err := k.Enqueue(ctx, q, mail{To: to}); err != nil {
@@ -482,13 +488,13 @@ func TestTwoWorkersRacingForOneJobRunItOnce(t *testing.T) {
 		return nil
 	}
 	a, b := w.client(pgjobs.Options{}), w.client(pgjobs.Options{})
-	ka := pgjobs.Register(a, "send", h)
-	pgjobs.Register(b, "send", h)
+	ka := a.Kind("send", h)
+	b.Kind("send", h)
 	for round := range 30 {
 		enqueue(t, ka, w.pool, mail{})
 		var wg sync.WaitGroup
 		var ran atomic.Int32
-		for _, c := range []*pgjobs.Client{a, b} {
+		for _, c := range []*pgjobs.Queue{a, b} {
 			wg.Go(func() { ran.Add(int32(work(t, c))) })
 		}
 		wg.Wait()
@@ -502,7 +508,7 @@ func TestTwoInstancesRunningManyJobsRunEachOnce(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	var mu sync.Mutex
-	seen := map[pgjobs.ID]int{}
+	seen := map[uuid.UUID]int{}
 	h := func(_ context.Context, job pgjobs.Job[int]) error {
 		mu.Lock()
 		seen[job.ID]++
@@ -511,8 +517,8 @@ func TestTwoInstancesRunningManyJobsRunEachOnce(t *testing.T) {
 	}
 	o := pgjobs.Options{PollEvery: 20 * time.Millisecond, Queues: map[string]int{"default": 4}}
 	a, b := w.client(o), w.client(o)
-	ka := pgjobs.Register(a, "count", h)
-	pgjobs.Register(b, "count", h)
+	ka := a.Kind("count", h)
+	b.Kind("count", h)
 	const n = 400
 	for i := range n {
 		enqueue(t, ka, w.pool, i)

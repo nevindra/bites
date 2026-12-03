@@ -1,4 +1,4 @@
-package otel_test
+package otelbites_test
 
 import (
 	"bytes"
@@ -51,7 +51,7 @@ func serve(t *testing.T, tp trace.TracerProvider, opts ...bites.Option) (*bitete
 	all := append([]bites.Option{
 		bites.WithClock(bitetest.NewClock()),
 		bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
-		bites.WithObserver(otel.Tracing(otel.Config{TracerProvider: tp}), bites.AccessLog(bites.AccessLogOptions{Logger: logger})),
+		bites.WithObserver(otelbites.Tracing(otelbites.Config{TracerProvider: tp}), bites.AccessLog(bites.AccessLogOptions{Logger: logger})),
 	}, opts...)
 	app := bites.New(all...)
 	app.Public()
@@ -350,7 +350,7 @@ func TestTheAllocationsTheObserverAddsToARequestAreMeasured(t *testing.T) {
 		{"SDK, never sampled", dropped, 20},
 		{"SDK, sampled, recorded", sampled, 60},
 	} {
-		got := allocsPerRequest(t, bites.WithObserver(otel.Tracing(otel.Config{TracerProvider: tc.tp})))
+		got := allocsPerRequest(t, bites.WithObserver(otelbites.Tracing(otelbites.Config{TracerProvider: tc.tp})))
 		t.Logf("%s: %.0f allocations a request more than without the Observer (%.0f against %.0f)", tc.name, got-base, got, base)
 		if got-base > tc.max {
 			t.Errorf("%s: %.0f more allocations than without the Observer, over %.0f", tc.name, got-base, tc.max)
@@ -385,5 +385,36 @@ func TestA5xxSpanRecordsTheApplicationsErrorAndAPanicItsValueAndStack(t *testing
 	e := event(serverSpan(t, rec), "exception")
 	if e == nil || e["exception.message"] != "boom" || e["exception.type"] != "string" || !strings.Contains(e["exception.stacktrace"], "otel_test") {
 		t.Errorf("a panic: %v", e)
+	}
+}
+
+func TestARequestConfigSkipPassesOverGetsNoSpanAndTheNextRequestStillDoes(t *testing.T) {
+	rec, tp := recorder()
+	app := bites.New(
+		bites.WithClock(bitetest.NewClock()),
+		bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+		bites.WithObserver(otelbites.Tracing(otelbites.Config{
+			TracerProvider: tp,
+			Skip:           func(r bites.Request) bool { return r.Path() == "/ping" },
+		})),
+	)
+	app.Public()
+	app.Get("/ping", func(context.Context, struct{}) (user, error) { return user{}, nil })
+	app.Get("/users/{id}", func(_ context.Context, in userIn) (user, error) { return user{ID: in.Path.ID}, nil })
+	srv := bitetest.Start(t, app)
+	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/ping"}); r.Status != 200 {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/users/7"}); r.Status != 200 {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+	s := serverSpan(t, rec)
+	if s.Name() != "GET /users/{id}" {
+		t.Errorf("the first server span is %q, want the one of /users/{id}", s.Name())
+	}
+	for _, e := range rec.Ended() {
+		if e.Name() == "GET /ping" || attrs(e)["url.path"].AsString() == "/ping" {
+			t.Errorf("a span was recorded for /ping: %q", e.Name())
+		}
 	}
 }

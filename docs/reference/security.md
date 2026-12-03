@@ -396,7 +396,7 @@ Decision: [ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-
 func (s *Sessions[T]) RevokeOwner(ctx context.Context, owner string) (int, error)
 ```
 
-RevokeOwner ends every session of `owner` at once and returns how many it ended: "sign out everywhere", and a User who has been disabled. `T` must have `func (T) SessionOwner() string` and the `Store` must be an `OwnerSessionStore`, both checked by `NewSessions`; for a `T` without `SessionOwner` it returns an error saying what to add, and an empty owner is an error too, since it names no one. A browser that holds the cookie of an ended session is a new session on its next request. A request that loaded the session before the call and saves it after puts it back, so the Provider of the User must refuse a disabled User on every request. To close the User's sockets as well, call [`SocketOwners.Close`](./websocket.md#socketownersclose) after this.
+RevokeOwner ends every session of `owner` at once and returns how many it ended: "sign out everywhere", and a User who has been disabled. `T` must have `func (T) SessionOwner() string` and the `Store` must be an `OwnerSessionStore`, both checked by `NewSessions`; for a `T` without `SessionOwner` it returns an error saying what to add, and an empty owner is an error too, since it names no one. A browser that holds the cookie of an ended session is a new session on its next request. A request that loaded the session before the call and saves it after puts it back, so the Provider of the User must refuse a disabled User on every request. To close the User's sockets as well, call [`realtime.SocketOwners.Close`](./realtime.md#realtimesocketownersclose) after this.
 
 ```go
 func (l Login) SessionOwner() string { return l.UserID }

@@ -1,0 +1,418 @@
+package realtime
+
+import (
+	"errors"
+	"log/slog"
+	"math/rand/v2"
+	"sync"
+	"time"
+	"unsafe"
+
+	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/internal/engine"
+	"github.com/nevindra/bites/internal/jsoncodec"
+	"github.com/nevindra/bites/internal/realtimehook"
+)
+
+// topic is one key of a Topics: the Sockets, the event readers and the functions of Listen that
+// one published message reaches (ADR 0047, ADR 0038). PublishLocal encodes and frames the message
+// once for the Sockets and once for the readers and queues the same bytes on every one of them; a
+// Socket leaves every topic it is in when it closes, so nothing of the application's leaks a
+// closed socket. Every Socket of a topic must be a Socket[Out] of the same app, and so must every
+// reader's stream: the first one's encoder is used.
+type topic[Out any] struct {
+	ts   *Topics[Out]
+	key  string
+	name string // the prefix and the key: the name on the broker
+
+	mu      sync.Mutex
+	subs    map[*engine.WS]*realtimehook.Socket
+	skips   map[*engine.WS]func(Out) bool // SubscribeUnless's functions, only for the Sockets that have one
+	fns     map[*listener[Out]]struct{}
+	readers map[*reader]struct{}
+	leaveFn func(*engine.WS)
+	pool    sync.Pool // *snapshot[Out], the list of sockets a publish walks
+	onEmpty func()    // the family's: called when the last Socket, reader or function leaves
+
+	lmu  sync.Mutex // guards stop: the topic listens to the broker while it has a subscriber
+	stop func()
+}
+
+// listener is one function Listen added; its address is its identity, so the same function
+// listened to twice is two listeners, each stopped by its own stop.
+type listener[Out any] struct{ fn func(Out) }
+
+// snapshot is held by pointer so putting it back in the pool does not allocate. skip is filled,
+// beside ws, only when a Socket of the topic has a SubscribeUnless function.
+type snapshot[Out any] struct {
+	ws      []*engine.WS
+	skip    []func(Out) bool
+	readers []*reader
+}
+
+func (t *topic[Out]) log() *slog.Logger { return t.ts.o.Log }
+
+func (t *topic[Out]) leave() func(*engine.WS) {
+	if t.leaveFn == nil {
+		t.leaveFn = func(w *engine.WS) {
+			t.mu.Lock()
+			delete(t.subs, w)
+			delete(t.skips, w)
+			t.mu.Unlock()
+			t.changed()
+		}
+	}
+	return t.leaveFn
+}
+
+// changed follows a Socket, a reader or a function joining or leaving: the topic listens to its
+// broker while it has one, and is dropped from its family when it has none.
+func (t *topic[Out]) changed() {
+	t.sync()
+	if t.onEmpty != nil && t.count() == 0 {
+		t.onEmpty()
+	}
+}
+
+// count is what keeps a topic listening and held: its Sockets, its readers and its functions.
+func (t *topic[Out]) count() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.subs) + len(t.fns) + len(t.readers)
+}
+
+func (t *topic[Out]) len() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.subs)
+}
+
+func (t *topic[Out]) subscribe(s *realtimehook.Socket, skip func(Out) bool) {
+	t.mu.Lock()
+	if t.subs == nil {
+		t.subs = map[*engine.WS]*realtimehook.Socket{}
+	}
+	_, had := t.subs[s.W]
+	t.subs[s.W] = s
+	if skip != nil {
+		if t.skips == nil {
+			t.skips = map[*engine.WS]func(Out) bool{}
+		}
+		t.skips[s.W] = skip
+	} else if t.skips != nil {
+		delete(t.skips, s.W)
+	}
+	fn := t.leave()
+	t.mu.Unlock()
+	if !had {
+		s.W.Join(t, fn) // a socket that has ended leaves again at once
+	}
+	t.sync()
+}
+
+func (t *topic[Out]) unsubscribe(s *realtimehook.Socket) {
+	t.mu.Lock()
+	_, had := t.subs[s.W]
+	delete(t.subs, s.W)
+	delete(t.skips, s.W)
+	t.mu.Unlock()
+	if had {
+		s.W.Forget(t)
+	}
+	t.changed()
+}
+
+func (t *topic[Out]) listen(fn func(Out)) (stop func()) {
+	l := &listener[Out]{fn: fn}
+	t.mu.Lock()
+	if t.fns == nil {
+		t.fns = map[*listener[Out]]struct{}{}
+	}
+	t.fns[l] = struct{}{}
+	t.mu.Unlock()
+	t.sync()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			t.mu.Lock()
+			delete(t.fns, l)
+			t.mu.Unlock()
+			t.changed()
+		})
+	}
+}
+
+func (t *topic[Out]) addReader(r *reader) {
+	t.mu.Lock()
+	if t.readers == nil {
+		t.readers = map[*reader]struct{}{}
+	}
+	t.readers[r] = struct{}{}
+	t.mu.Unlock()
+	t.sync()
+}
+
+func (t *topic[Out]) removeReader(r *reader) {
+	t.mu.Lock()
+	delete(t.readers, r)
+	t.mu.Unlock()
+	t.changed()
+}
+
+// publishLocal sends v to the Sockets and the readers of this instance and never blocks: a Socket
+// or a reader whose queue is full is closed (ADR 0037) and does not hold the others. The functions
+// Listen added are called with v too, after the Sockets and readers have it queued. The error is
+// the encoding's.
+func (t *topic[Out]) publishLocal(v Out) error {
+	t.mu.Lock()
+	if len(t.fns) > 0 {
+		defer t.callListeners(v)
+	}
+	if len(t.subs) == 0 && len(t.readers) == 0 {
+		t.mu.Unlock()
+		return nil
+	}
+	snap, ok := t.pool.Get().(*snapshot[Out])
+	if !ok {
+		snap = &snapshot[Out]{}
+	}
+	targets, skips, rs := snap.ws[:0], snap.skip[:0], snap.readers[:0]
+	var first *realtimehook.Socket
+	for w, s := range t.subs {
+		targets = append(targets, w)
+		first = s
+	}
+	if len(t.skips) > 0 {
+		for _, w := range targets {
+			skips = append(skips, t.skips[w])
+		}
+	}
+	for r := range t.readers {
+		rs = append(rs, r)
+	}
+	t.mu.Unlock()
+	var err error
+	if kept := t.unskipped(targets, skips, v); len(kept) > 0 {
+		var f []byte
+		f, _, err = first.Frame(nil, noescapeP(unsafe.Pointer(&v))) // its own buffer: every subscriber's queue may keep it
+		if err == nil {
+			engine.Broadcast(kept, f)
+		}
+	}
+	if len(rs) > 0 {
+		f, rerr := rs[0].ev.Frame(noescapeP(unsafe.Pointer(&v))) // one buffer every reader's queue shares
+		if rerr == nil {
+			for _, r := range rs {
+				r.push(f)
+			}
+		} else if err == nil {
+			err = rerr
+		}
+	}
+	clear(targets)
+	clear(skips)
+	clear(rs)
+	snap.ws, snap.skip, snap.readers = targets, skips, rs
+	t.pool.Put(snap)
+	return err
+}
+
+// unskipped is targets without the Sockets whose SubscribeUnless function leaves them out of v,
+// in place; skips is empty when no Socket has one, or holds each target's function or nil.
+func (t *topic[Out]) unskipped(targets []*engine.WS, skips []func(Out) bool, v Out) []*engine.WS {
+	if len(skips) == 0 {
+		return targets
+	}
+	kept := targets[:0]
+	for i, w := range targets {
+		if f := skips[i]; f == nil || !t.runSkip(f, v) {
+			kept = append(kept, w)
+		}
+	}
+	return kept
+}
+
+// runSkip calls a SubscribeUnless function; a panic is logged and leaves the Socket out.
+func (t *topic[Out]) runSkip(f func(Out) bool, v Out) (skip bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.log().Error("realtime: a function given to Topics.SubscribeUnless panicked; the socket was left out of the message", "topic", t.name, "panic", r)
+			skip = true
+		}
+	}()
+	return f(v)
+}
+
+// callListeners calls each function Listen added with v, taking the list under the lock and
+// calling outside it, so a function may call Listen, stop or Publish.
+func (t *topic[Out]) callListeners(v Out) {
+	var buf [4]*listener[Out]
+	t.mu.Lock()
+	ls := buf[:0]
+	for l := range t.fns {
+		ls = append(ls, l)
+	}
+	t.mu.Unlock()
+	for _, l := range ls {
+		t.mu.Lock()
+		_, live := t.fns[l]
+		t.mu.Unlock()
+		if live {
+			t.callOne(l, v)
+		}
+	}
+}
+
+func (t *topic[Out]) callOne(l *listener[Out], v Out) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.log().Error("realtime: a function given to Topics.Listen panicked", "topic", t.name, "panic", r)
+		}
+	}()
+	l.fn(v)
+}
+
+// resolve runs the family's Resolve on v, recovering a panic, which drops the message.
+func (t *topic[Out]) resolve(v Out) (out Out, ok bool) {
+	fn := t.ts.o.Resolve
+	if fn == nil {
+		return v, true
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			t.log().Error("realtime: TopicsOptions.Resolve panicked; the message was dropped on this instance", "topic", t.name, "panic", r)
+			ok = false
+		}
+	}()
+	return fn(t.key, v)
+}
+
+// deliver is what the broker hands every payload of this topic to.
+func (t *topic[Out]) deliver(payload []byte) {
+	ts := t.ts
+	if len(payload) > ts.o.MaxPayload {
+		t.log().Warn("realtime: a message was dropped, it is over MaxPayload", "topic", t.name, "bytes", len(payload), "max", ts.o.MaxPayload)
+		return
+	}
+	var v Out
+	if err := decodePayload(ts.codec.dec, payload, unsafe.Pointer(&v)); err != nil {
+		t.log().Warn("realtime: a message was dropped, it did not decode as the family's type; every instance must use the same Out type", "topic", t.name, "bytes", len(payload), "err", err)
+		return
+	}
+	t.deliverValue(v)
+}
+
+// deliverValue resolves v and gives it to this instance's Sockets, readers and functions.
+func (t *topic[Out]) deliverValue(v Out) error {
+	v, ok := t.resolve(v)
+	if !ok {
+		return nil
+	}
+	err := t.publishLocal(v)
+	if err != nil {
+		var so *jsoncodec.ServerOnlyError
+		if errors.As(err, &so) {
+			t.log().Warn("realtime: a message holding a server-only variant was not sent to the sockets and readers of this instance, which still pass it to Listen; give the Topics a Resolve that turns it into a variant a client is sent", "topic", t.name, "variant", so.Variant, "union", so.Union.String())
+		} else {
+			t.log().Warn("realtime: a delivered message could not be encoded for the sockets and readers", "topic", t.name, "err", err)
+		}
+	}
+	return err
+}
+
+// gap is the broker's word that payloads of this topic may have been lost.
+func (t *topic[Out]) gap() {
+	ts := t.ts
+	if ts.o.GapNotice == nil {
+		now := time.Now().UnixNano()
+		last := ts.gapLog.Load()
+		if now-last < int64(time.Second) || !ts.gapLog.CompareAndSwap(last, now) {
+			return
+		}
+		t.log().Warn("realtime: the broker may have lost messages; set TopicsOptions.GapNotice to tell clients to reload", "topics", ts.prefix)
+		return
+	}
+	v, ok := t.notice()
+	if !ok {
+		return
+	}
+	if err := t.publishLocal(v); err != nil {
+		t.log().Warn("realtime: the gap notice could not be encoded for the sockets and readers", "topic", t.name, "err", err)
+	}
+}
+
+// notice calls GapNotice for this key, recovering a panic.
+func (t *topic[Out]) notice() (v Out, ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.log().Error("realtime: TopicsOptions.GapNotice panicked", "topic", t.name, "panic", r)
+			ok = false
+		}
+	}()
+	return t.ts.o.GapNotice(t.key), true
+}
+
+// fail is the broker's word that this subscription is dead for good. It runs on any goroutine, and
+// on the goroutine of Subscribe when the broker is already closed, which holds the topic's lmu, so
+// the sockets are closed on a goroutine of their own: closing one makes it leave, which takes that
+// lock.
+func (t *topic[Out]) fail(err error) {
+	t.log().Error("realtime: the broker ended this topic's subscription for good, so its sockets are closed with 1011, its event readers are ended, and the next one to join subscribes again; check the broker's own log and its credentials", "topic", t.name, "err", err)
+	go t.closeAll()
+}
+
+// closeAll closes every Socket of the topic with 1011, spread as a go-away is, and ends every
+// reader: the broker ended the subscription for good, so the topic can no longer deliver to them,
+// and a client that reconnects joins again, which subscribes anew. Functions of Listen are not
+// told; the Error log of the failure names the topic.
+func (t *topic[Out]) closeAll() {
+	t.mu.Lock()
+	targets := make([]*engine.WS, 0, len(t.subs))
+	for w := range t.subs {
+		targets = append(targets, w)
+	}
+	rs := make([]*reader, 0, len(t.readers))
+	for r := range t.readers {
+		rs = append(rs, r)
+	}
+	t.mu.Unlock()
+	if len(targets) > 0 {
+		spreadClose(targets, bites.CloseInternalError, "the broker failed")
+	}
+	for _, r := range rs {
+		r.end(readerFailed)
+	}
+}
+
+// sync starts or ends the broker subscription to match the number of local subscribers, counted
+// under lmu so a join and a leave that race end in the right state. A family on a LocalBroker
+// subscribes to nothing: its Publish reaches the topic directly.
+func (t *topic[Out]) sync() {
+	if t.ts.local {
+		return
+	}
+	t.lmu.Lock()
+	defer t.lmu.Unlock()
+	n := t.count()
+	if n > 0 && t.stop == nil {
+		t.stop = t.ts.broker.Subscribe(t.name, Subscriber{Deliver: t.deliver, Gap: t.gap, Fail: t.fail})
+	} else if n == 0 && t.stop != nil {
+		t.stop()
+		t.stop = nil
+	}
+}
+
+// spreadClose closes every socket in targets with status, each after a random share of the window
+// the server allows (1 ms a socket, at most the app's go-away spread), so the clients do not
+// reconnect together; it returns the window. targets must not be empty.
+func spreadClose(targets []*engine.WS, status uint16, reason string) time.Duration {
+	win := targets[0].GoAwayWindow(len(targets))
+	for _, w := range targets {
+		if win <= 0 {
+			w.Close(status, reason)
+			continue
+		}
+		time.AfterFunc(rand.N(win), func() { w.Close(status, reason) })
+	}
+	return win
+}

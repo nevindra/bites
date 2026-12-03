@@ -7,7 +7,8 @@
 // bitetest.Clock moves it and instances whose clocks differ differ in their entries by that skew.
 // Every change is one statement and so one round trip, atomic for the key across every instance: an
 // INSERT ... ON CONFLICT DO UPDATE that takes the row lock decides who adds a free key and how a
-// counter adds up, and a DELETE that names the value is how a lock is released by its owner only. An
+// counter adds up, and a DELETE or an UPDATE that names the value is how a lock is released or
+// extended by its owner only. An
 // expired row is never returned; the Service deletes it to free the space. The package depends on
 // github.com/jackc/pgx/v5.
 //
@@ -95,7 +96,7 @@ type Store struct {
 	cancel context.CancelFunc
 }
 
-type queries struct{ get, set, add, del, delIf, incr, sweep, schema string }
+type queries struct{ get, set, add, del, delIf, extendIf, incr, sweep, schema string }
 
 // New returns a Store; it connects nothing and creates nothing. It panics, naming the line that
 // called it, when DB is nil, Table is not a plain identifier of at most 50 bytes, or SweepEvery is
@@ -139,6 +140,8 @@ ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires = excluded.expir
 ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires = excluded.expires WHERE t.expires <= $4`,
 		del:   `WITH d AS (DELETE FROM ` + t + ` WHERE key = $1 RETURNING expires) SELECT coalesce(bool_or(expires > $2), false) FROM d`,
 		delIf: `DELETE FROM ` + t + ` WHERE key = $1 AND value = $2 AND expires > $3`,
+		// $1 key, $2 value, $3 now, $4 the new end: only a live row holding the value moves.
+		extendIf: `UPDATE ` + t + ` SET expires = $4 WHERE key = $1 AND expires > $3 AND value = $2`,
 		// $1 key, $2 delta, $3 now, $4 the end of a new counter. A new or expired counter starts
 		// at the delta and takes the new end; a live one adds and keeps its end. The cast refuses
 		// a value that is not an integer and a sum past an int64, and the statement then changes
@@ -272,6 +275,22 @@ func (s *Store) DeleteIf(ctx context.Context, key string, value []byte) (bool, e
 	tag, err := s.opt.DB.Exec(ctx, s.q.delIf, key, value, bites.Now(ctx).UnixMicro())
 	if err != nil {
 		return false, fmt.Errorf("pgcache: delete if: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// ExtendIf makes key's live entry end ttl from now only when it holds exactly value: one UPDATE.
+func (s *Store) ExtendIf(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error) {
+	now, end, err := when(ctx, ttl)
+	if err != nil {
+		return false, err
+	}
+	if value == nil {
+		value = []byte{}
+	}
+	tag, err := s.opt.DB.Exec(ctx, s.q.extendIf, key, value, now, end)
+	if err != nil {
+		return false, fmt.Errorf("pgcache: extend if: %w", err)
 	}
 	return tag.RowsAffected() == 1, nil
 }

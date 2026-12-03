@@ -31,7 +31,7 @@ type LocalOptions struct {
 	// route the application registers. URL is where the route lives, "/files" or
 	// "https://app.example.com/files": the URL of an object is URL + "/" + the key, percent-encoded,
 	// and the route is "GET /files/{key...}" given bites.SignedBy(Signer) and bites.Public(), which
-	// returns storage.File (and, for an upload, "PUT /files/{key...}" with a bites.BodyReader and a
+	// returns storage.Serve (and, for an upload, "PUT /files/{key...}" with a bites.BodyReader and a
 	// MaxBody, which calls Put with the "size" query parameter). Both are given or neither: Local with
 	// neither answers PresignGet and PresignPut with an error that says so. URL has no query, no
 	// fragment and no trailing "/".
@@ -459,7 +459,7 @@ func (l *Local) now() time.Time {
 	return time.Now()
 }
 
-var errNoSigner = errors.New("this Local has no Signer: give LocalOptions a Signer and the URL of the route that serves it to make temporary URLs, or serve the file through a handler that returns storage.File")
+var errNoSigner = errors.New("this Local has no Signer: give LocalOptions a Signer and the URL of the route that serves it to make temporary URLs, or serve the file through a handler that returns storage.Serve")
 
 // signURL signs the URL of an object for a method. The path and query are signed; the scheme and
 // host of URL are not, and are put back in front.

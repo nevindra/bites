@@ -13,21 +13,12 @@ import (
 	"github.com/nevindra/bites"
 )
 
-// aliasTypes is every alias the root package declares, at a type argument where it is generic.
+// aliasTypes is every alias the root package declares. The value types an application holds (Opt,
+// Null, RawJSON, Date, ULID, the constraint types, Clock, NamingPolicy, JSONSchema) are types of
+// the root package, whose methods go doc lists; what is left is the realtime engine's types and
+// the codec's error, and Timer, which names an interface literal go doc prints whole.
 var aliasTypes = map[string]reflect.Type{
-	"Opt":             reflect.TypeFor[bites.Opt[int]](),
-	"CSV":             reflect.TypeFor[bites.CSV[int]](),
-	"Null":            reflect.TypeFor[bites.Null[int]](),
-	"RawJSON":         reflect.TypeFor[bites.RawJSON[int]](),
-	"Date":            reflect.TypeFor[bites.Date](),
-	"ULID":            reflect.TypeFor[bites.ULID](),
-	"NamingPolicy":    reflect.TypeFor[bites.NamingPolicy](),
-	"Clock":           reflect.TypeFor[bites.Clock](),
-	"NonEmpty":        reflect.TypeFor[bites.NonEmpty](),
-	"PositiveInt":     reflect.TypeFor[bites.PositiveInt](),
-	"PositiveInt64":   reflect.TypeFor[bites.PositiveInt64](),
-	"JSONSchema":      reflect.TypeFor[bites.JSONSchema](),
-	"JSONProperty":    reflect.TypeFor[bites.JSONProperty](),
+	"Timer":           reflect.TypeFor[bites.Timer](),
 	"StreamWriter":    reflect.TypeFor[bites.StreamWriter](),
 	"CloseInfo":       reflect.TypeFor[bites.CloseInfo](),
 	"ServerOnlyError": reflect.TypeFor[bites.ServerOnlyError](),

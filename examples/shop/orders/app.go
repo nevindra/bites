@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/realtime"
 )
 
 // Status is where an order is in its life.
@@ -67,15 +68,17 @@ type Orders struct {
 	mu     sync.Mutex
 	next   int64
 	orders map[int64]*Order
-	topics map[int64]*bites.Topic[StatusChange]
+	watch  *realtime.Topics[StatusChange] // the sockets watching an order, keyed by its id
 	subs   map[chan StatusChange]struct{}
+
+	show bites.Route[GetOrder] // the route of one order, which Create's Location is built from (ADR 0107)
 }
 
 func newOrders(cfg Config) *Orders {
 	if cfg.HTTP == nil {
 		cfg.HTTP = http.DefaultClient
 	}
-	return &Orders{cfg: cfg, next: 1, orders: map[int64]*Order{}, topics: map[int64]*bites.Topic[StatusChange]{}, subs: map[chan StatusChange]struct{}{}}
+	return &Orders{cfg: cfg, next: 1, orders: map[int64]*Order{}, watch: realtime.NewTopics("order.", realtime.NewLocalBroker(), realtime.TopicsOptions[StatusChange]{}), subs: map[chan StatusChange]struct{}{}}
 }
 
 type catalogProduct struct {
@@ -131,7 +134,7 @@ func (s *Orders) Create(ctx context.Context, in CreateOrder) (bites.Created[Orde
 	s.next++
 	s.orders[o.ID] = o
 	s.mu.Unlock()
-	return bites.Created[Order]{Body: *o, Location: "/orders/" + strconv.FormatInt(o.ID, 10)}, nil
+	return bites.CreatedAt(s.show, *o, func(in *GetOrder) { in.Path.ID = o.ID }), nil
 }
 
 type GetOrder struct {
@@ -163,17 +166,6 @@ type SetStatus struct {
 	Body struct{ Status Status }
 }
 
-func (s *Orders) topic(id int64) *bites.Topic[StatusChange] {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	t, ok := s.topics[id]
-	if !ok {
-		t = &bites.Topic[StatusChange]{}
-		s.topics[id] = t
-	}
-	return t
-}
-
 func (s *Orders) SetStatus(ctx context.Context, in SetStatus) (Order, error) {
 	o, err := s.get(in.Path.ID)
 	if err != nil {
@@ -190,28 +182,28 @@ func (s *Orders) SetStatus(ctx context.Context, in SetStatus) (Order, error) {
 		}
 	}
 	s.mu.Unlock()
-	if err := s.topic(o.ID).Publish(ch); err != nil {
+	if err := s.watch.Publish(strconv.FormatInt(o.ID, 10), ch); err != nil {
 		return Order{}, err
 	}
 	return out, nil
 }
 
 // Watch is the WebSocket route. The socket only sends, so its message type is struct{} and its
-// Inbox has no OnMessage: a client that sends anything is closed with 1003.
+// Inbox has no OnMessage: a client that sends anything is closed with
+// bites.CloseUnsupportedData.
 type Watch struct {
 	Path struct{ ID int64 }
 }
 
-func (s *Orders) Watch(ctx context.Context, in Watch, sock *bites.Socket[StatusChange]) (bites.Inbox[struct{}], error) {
+func (s *Orders) Watch(ctx context.Context, in Watch, sock *bites.Socket[StatusChange]) (bites.Inbox[StatusChange, struct{}], error) {
 	if _, err := s.get(in.Path.ID); err != nil {
-		return bites.Inbox[struct{}]{}, err
+		return bites.Inbox[StatusChange, struct{}]{}, err
 	}
-	s.topic(in.Path.ID).Subscribe(sock)
-	return bites.Inbox[struct{}]{}, nil
+	return bites.Inbox[StatusChange, struct{}]{}, s.watch.Subscribe(strconv.FormatInt(in.Path.ID, 10), sock)
 }
 
 func (s *Orders) Events(ctx context.Context, in struct{}) (bites.Events[StatusChange], error) {
-	return bites.Events[StatusChange]{Func: func(ctx context.Context, e bites.EventSender[StatusChange]) error {
+	return bites.Events[StatusChange]{Send: func(ctx context.Context, e bites.EventSender[StatusChange]) error {
 		ch := make(chan StatusChange, 16)
 		s.mu.Lock()
 		s.subs[ch] = struct{}{}
@@ -229,7 +221,7 @@ func (s *Orders) Events(ctx context.Context, in struct{}) (bites.Events[StatusCh
 			case <-ctx.Done():
 				return nil
 			case c := <-ch:
-				if err := e.Send("status", c); err != nil {
+				if err := e.SendEvent(bites.Event{Name: "status"}, c); err != nil {
 					return err
 				}
 			}
@@ -285,7 +277,9 @@ func (s *Orders) DownloadInvoice(ctx context.Context, in GetOrder) (bites.File, 
 	if name == "" {
 		return bites.File{}, bites.NotFound("this order has no invoice")
 	}
-	return bites.File{Root: s.cfg.Invoices, Name: name, ContentType: "application/pdf", Attachment: name}, nil
+	f := bites.FileRoot(s.cfg.Invoices, name)
+	f.ContentType, f.Attachment = "application/pdf", name
+	return f, nil
 }
 
 // newApp registers every route; main and the tests both call it.
@@ -304,7 +298,7 @@ func newApp(cfg Config) *bites.App {
 	app.Use(bites.RequestID())
 	orders := newOrders(cfg)
 	app.Post("/orders", orders.Create)
-	app.Get("/orders/{id}", orders.Get)
+	orders.show = app.Get("/orders/{id}", orders.Get)
 	app.Put("/orders/{id}/status", orders.SetStatus)
 	app.WebSocket("/orders/{id}/ws", orders.Watch)
 	app.Get("/events", orders.Events)

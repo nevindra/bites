@@ -6,7 +6,7 @@
 
 ## One Input with every section
 
-**A section is a field of the Input named `Path`, `Query`, `Header`, `Cookie` or `Body`.** Each is a struct of the values it reads; the field names inside become the names the client uses ([Wire names](#wire-names)). The running example of this page reads an order:
+**A section is a field of the Input named `Path`, `Query`, `Header`, `Cookie`, `Form` or `Body`.** Each is a struct of the values it reads; the field names inside become the names the client uses ([Wire names](#wire-names)). The running example of this page reads an order:
 
 <!-- compiles: decls -->
 ```go
@@ -109,7 +109,7 @@ A value converts back to a plain Go value where you need one: `string(in.Body.Na
 
 ## Reading a query parameter
 
-**A Query field is read from the query string by its wire name, and a key the Input does not name is ignored unless you ask for it to be refused.** A repeated key fills a list: `?coupon=a&coupon=b` gives `Coupon` two values. A comma is not a separator, because values contain commas ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)). An API that already sends `?stage=won,lost` makes the field a [`CSV`](#a-list-sent-as-one-comma-separated-value) instead, and `?filter[name]=x&filter[age]=3` is a [map](#a-map-in-the-query).
+**A Query field is read from the query string by its wire name, and a key the Input does not name is ignored unless you ask for it to be refused.** A repeated key fills a list: `?coupon=a&coupon=b` gives `Coupon` two values. A comma is not a separator, because values contain commas ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)). An API that already sends `?stage=won,lost` gives the field's type a [`CommaSeparated`](#a-list-sent-as-one-comma-separated-value) method instead, and `?filter[name]=x&filter[age]=3` is a [map](#a-map-in-the-query).
 
 **An ignored key hides a misspelled filter.** `?knid=government` against a `Kind` field returns every row, and the answer looks exactly like a filter that worked. [`RejectUnknownQueryKeys()`](../reference/input.md#rejectunknownquerykeys) on a route or a group, or [`WithRejectUnknownQueryKeys()`](../reference/app.md#withrejectunknownquerykeys) for the whole app, makes each such key a 400 located `query.knid` with the sentence `unknown query parameter` and what the route takes (`; did you mean "kind"?; this route takes kind, page, tags`: the nearest declared key when one is close, then the declared keys), and [`AcceptUnknownQueryKeys()`](../reference/input.md#acceptunknownquerykeys) takes one route back out (a link shortener adds parameters to URLs your API did not ask for). The app-wide switch holds a route with no `Query` section too: it takes no query at all. The default stays lenient because the parameters a proxy or an analytics tag adds would otherwise break working clients ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)).
 
@@ -132,7 +132,7 @@ A value converts back to a plain Go value where you need one: `string(in.Body.Na
 | an enum | a named string type with a `Values` method returning its own values (`func (Stage) Values() []Stage`) or strings (`[]string`); anything not listed is a 400 |
 | `encoding.TextUnmarshaler` | what its `UnmarshalText` accepts; the client never sees its error text |
 | a slice | the repeated key, one element each |
-| a `CSV[T]` | one value split at commas, in a Query or a Header: `?stage=won,lost` |
+| a named slice type with `CommaSeparated() bool` | one value split at commas, in a Query or a Header: `?stage=won,lost` |
 
 **`uuid.UUID` means the standard library's.** Go 1.27 has a `uuid` package of its own, and the framework knows that type and no other: `import "uuid"`, then `ID uuid.UUID` in a Path, a Query or a Body. A uuid type from a module, such as `github.com/google/uuid`'s, is a `TextUnmarshaler` like any other: it decodes, but it answers `expected a valid value of type uuid.UUID`, naming the Go type but not a format, and the API document calls it a plain string. Tell the app what it is once, with [`WithTextFormat`](../reference/app.md#withtextformat), and it gets the sentence `expected a UUID` and `format: uuid` everywhere, in requests and in responses:
 
@@ -152,7 +152,7 @@ A repeated key for a field that is not a slice is a 400, never first-wins or las
 
 ## A list sent as one comma-separated value
 
-**A field of type `bites.CSV[T]` reads `?stage=won,lost` as a list of two, for an API whose clients already send lists that way.** It is the opt-in; a plain `[]T` is still filled from repeated keys. The handler uses it as a slice:
+**A named slice type whose `CommaSeparated` method returns true reads `?stage=won,lost` as a list of two, for an API whose clients already send lists that way.** The method is the opt-in, a rule like `Items` and `Unique`, so it is the type that says how its list is sent and every field of that type agrees; a slice type without it is still filled from repeated keys. The handler uses it as a slice:
 
 <!-- compiles: decls -->
 ```go
@@ -160,17 +160,25 @@ type Stage string
 
 func (Stage) Values() []Stage { return []Stage{"won", "lost", "open"} }
 
+type Stages []Stage
+
+func (Stages) CommaSeparated() bool { return true }
+
+type IDs []int64
+
+func (IDs) CommaSeparated() bool { return true }
+
 type ListDeals struct {
 	Query struct {
-		Stage bites.CSV[Stage]
-		Ids   bites.Opt[bites.CSV[int64]]
+		Stage Stages
+		Ids   bites.Opt[IDs]
 	}
 }
 ```
 
-Each element is decoded by `T` with its rules, so `?stage=won,bogus` is a 400 at `query.stage[1]` with `expected one of: won, lost, open`. `?stage=` is an empty list, an empty element (`won,,lost`) is decoded as the empty string and refused by a type that does not accept it, and `?stage=won&stage=lost` is a 400 `sent more than once`: one wire form per field. The API document says `type: array`, `style: form`, `explode: false`.
+Each element is decoded by its type with its rules, so `?stage=won,bogus` is a 400 at `query.stage[1]` with `expected one of: won, lost, open`. `?stage=` is an empty list, an empty element (`won,,lost`) is decoded as the empty string and refused by a type that does not accept it, and `?stage=won&stage=lost` is a 400 `sent more than once`: one wire form per field. The API document says `type: array`, `style: form`, `explode: false`.
 
-**The price is that an element cannot contain a comma**, because nothing escapes it; if a value can, keep the repeated-key slice. `CSV` is refused in `Path`, `Cookie`, a `Form` and a JSON body, where a list is an array. In a `Header` it reads one line, `X-Ids: 1, 2, 3`, trimming the spaces. To bound the count, name the type and repeat the marker: `type Stages bites.CSV[Stage]` with `CommaSeparated()` and `Items() (min, max int)` methods.
+**The price is that an element cannot contain a comma**, because nothing escapes it; if a value can, keep the repeated-key slice. Such a list is refused in `Path`, `Cookie`, a `Form` and a JSON body, where a list is an array, and so is a `CommaSeparated` that returns false or is not `func() bool`. In a `Header` it reads one line, `X-Ids: 1, 2, 3`, trimming the spaces. To bound the count, give the same type `Items() (min, max int)`.
 
 ## A map in the query
 
@@ -204,7 +212,7 @@ type ListAccounts struct {
 - [`Null[T]`](../reference/input.md#null): a body field sent as `null`. The zero value is null; [`NonNull`](../reference/input.md#nonnull) makes one with a value. In a text section `Null` is refused, because text has no null.
 - `Opt[Null[T]]` is the PATCH field: absent leaves the stored value, `null` clears it, a value sets it.
 
-**A field that has a default is optional for the client and present for the handler.** Say the default on the Section's struct with a `Defaults` method, in the text a client would send, and keep the field a plain type (a method needs a named type, so an inline `Query struct{ Limit int }` cannot have one: declare `type listQuery struct{ Limit int }` and write `Query listQuery`): `in.Query.Limit` is 50 when the request omits it, there is no `Or(50)` to disagree with the document, and the API document gives the parameter `default: 50`. Registration holds the default to the field type's own rules, so a `Limit` with `Range() (1, 100)` refuses a default of `"500"` before the first request. It works in `Query`, `Header`, `Cookie` and a `Form[T]`; a path parameter, an `Opt`, a list and a JSON body member have none (see [`Defaults`](../reference/input.md#defaults-method)). Use `Opt` instead when the handler acts on the absence itself.
+**A field that has a default is optional for the client and present for the handler.** Say the default on the Section's struct with a `Defaults` method, in the text a client would send, and keep the field a plain type (a method needs a named type, so an inline `Query struct{ Limit int }` cannot have one: declare `type listQuery struct{ Limit int }` and write `Query listQuery`; a `Defaults` written on the Input instead is refused, saying so): `in.Query.Limit` is 50 when the request omits it, there is no `Or(50)` to disagree with the document, and the API document gives the parameter `default: 50`. Registration holds the default to the field type's own rules, so a `Limit` with `Range() (1, 100)` refuses a default of `"500"` before the first request. It works in `Query`, `Header`, `Cookie` and a `Form` section; a path parameter, an `Opt`, a list and a JSON body member have none (see [`Defaults`](../reference/input.md#defaults-method)). Use `Opt` instead when the handler acts on the absence itself.
 
 A list is required too, so a request without `?coupon=` is a 400 unless the field is `Opt[[]string]`. A `json:",omitempty"` tag does not make a request field optional; only `Opt` does.
 
@@ -318,7 +326,7 @@ func paste(ctx context.Context, in struct{ Body struct{ Cells []string } }) (int
 }
 ```
 
-[`MaxBody`](../reference/input.md#maxbody) counts the decoded size, never the compressed one, so a small body that expands a thousandfold is a 413 at the limit. A coding the route does not list is a 415 that says which it accepts, and a body that is not valid in its coding is a 400. `zstd.Decoder()` and `brotli.Decoder()` from the modules add `zstd` and `br`: `bites.Decompress(zstd.Decoder(), bites.GzipDecoder())`. Give every route the same codings with [`WithDecompression`](../reference/app.md#withdecompression). A `Multipart`, `Upload` or `BodyReader` body is a stream and is not decoded. See [`Decompress`](../reference/input.md#decompress).
+[`MaxBody`](../reference/input.md#maxbody) counts the decoded size, never the compressed one, so a small body that expands a thousandfold is a 413 at the limit. A coding the route does not list is a 415 that says which it accepts, and a body that is not valid in its coding is a 400. `zstd.Decoder()` and `brotli.Decoder()` from the modules add `zstd` and `br`: `bites.Decompress(zstd.Decoder(), bites.GzipDecoder())`. Give every route the same codings with [`WithDecompression`](../reference/app.md#withdecompression). A multipart `Form`, `Upload` or `BodyReader` body is a stream and is not decoded. See [`Decompress`](../reference/input.md#decompress).
 
 ## A body that may be absent
 
@@ -350,7 +358,7 @@ An `Opt` of a scalar, of a `Raw`, a `Form` or an `Upload` is refused at Registra
 | a struct, slice or map | `application/json` or `*+json` | JSON |
 | [`Raw[T]`](../reference/input.md#raw) | the same | JSON, and the exact bytes kept: `in.Body.Bytes()` |
 | `[]byte` | any | the bytes as sent |
-| [`Form[T]`](../reference/input.md#form) | `application/x-www-form-urlencoded` | form fields |
+| [`Form`](../reference/input.md#form) (a section, beside `Body`) | `application/x-www-form-urlencoded`, or `multipart/form-data` when it holds a file | form fields and files |
 | [`Upload`](../reference/input.md#upload) | `multipart/form-data` | parts, read by the handler |
 
 `Raw[T]` is for webhooks: Stripe and GitHub sign the exact bytes, and re-encoding the decoded value does not reproduce them. Check [`Raw.Bytes`](../reference/input.md#rawbytes) against the signature. The body is decoded before the handler runs, as every section is, so an unsigned body that is not the type's JSON is a 400 before the handler can check the signature; a caller without the secret learns the body's shape from it, never more. A webhook that must check the signature before anything is decoded takes `Body []byte` and decodes it itself after the check. **The signature header is an `Opt`.** A plain `string` header is required, so a request without it is a 400 naming the header before the handler runs, and the 401 a missing credential should get is never reached; with `Opt[string]` the absent header reaches the handler, which answers 401 for it and for a wrong one alike. A credential the framework can read without the body (a Bearer token, an API key) belongs in an auth Provider instead, which answers 401 on its own ([security](./security.md)).
@@ -383,7 +391,7 @@ func store(ctx context.Context, in Blob) (bites.Created[int], error) {
 }
 ```
 
-A form is read by `Form[T]` and a multipart body by `Upload`: see [Forms and uploads](./forms-and-uploads.md).
+A form is read by the `Form` section (multipart when it holds a file) and a multipart body streamed by `Upload`: see [Forms and uploads](./forms-and-uploads.md).
 
 ## Limits on the request
 

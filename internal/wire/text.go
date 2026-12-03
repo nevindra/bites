@@ -150,7 +150,7 @@ func compileText(t reflect.Type, f Formats) (TextDecoder, error) {
 			return nil
 		}, nil
 	}
-	switch t {
+	switch Canonical(t) {
 	case timeType:
 		return decodeTime, nil
 	case uuidType:

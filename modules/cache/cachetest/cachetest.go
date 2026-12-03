@@ -20,8 +20,8 @@ import (
 
 // TestStore checks a cache.Store against the contract of its doc comment, one subtest a promise:
 // a miss is (false, nil), an entry lives for its whole ttl and no longer, judged on bites.Now(ctx),
-// Add and Increment are atomic for a key under concurrent callers, DeleteIf removes only an equal
-// value, a counter keeps its end, and a done context changes nothing. newStore is called once for
+// Add and Increment are atomic for a key under concurrent callers, DeleteIf removes and ExtendIf
+// extends only a live entry of an equal value, a counter keeps its end, and a done context changes nothing. newStore is called once for
 // each subtest and must return a store with no state of any earlier one (a new table, a new key
 // prefix); it may call t.Cleanup. Each subtest hands the store a context that carries a
 // bitetest.Clock and moves it with Advance, so the suite never sleeps and a store that reads its
@@ -262,6 +262,70 @@ func TestStore(t *testing.T, newStore func(t *testing.T) cache.Store) {
 			t.Fatalf("Get = (%q, %v); want the new holder's entry kept", v, ok)
 		}
 	})
+	run("ExtendIf moves the end of a live entry holding the value to ttl from now and keeps the value", func(t *testing.T, ctx context.Context, clk *bitetest.Clock, s cache.Store) {
+		set(t, ctx, s, "k", "mine", ttl)
+		clk.Advance(ttl / 2)
+		now := bites.Now(ctx)
+		if ok, err := s.ExtendIf(ctx, "k", []byte("mine"), ttl); err != nil || !ok {
+			t.Fatalf("ExtendIf with the value = (%v, %v); want (true, nil)", ok, err)
+		}
+		e, ok, err := s.Get(ctx, "k")
+		if err != nil || !ok || string(e.Value) != "mine" {
+			t.Fatalf("Get after ExtendIf = (%q, %v, %v); want the value kept", e.Value, ok, err)
+		}
+		if d := e.Expires.Sub(now.Add(ttl)); d < -time.Millisecond || d > time.Millisecond {
+			t.Fatalf("Expires is %v after ExtendIf, want %v: ttl from now on bites.Now(ctx), not from the first end", e.Expires, now.Add(ttl))
+		}
+		clk.Advance(ttl - time.Millisecond)
+		if _, ok := get(t, ctx, s, "k"); !ok {
+			t.Fatal("the entry ended at its first end although ExtendIf moved it")
+		}
+		if ok, err := s.ExtendIf(ctx, "k", []byte("mine"), time.Second); err != nil || !ok {
+			t.Fatalf("ExtendIf to a shorter ttl = (%v, %v); want (true, nil)", ok, err)
+		}
+		clk.Advance(time.Second)
+		if _, ok := get(t, ctx, s, "k"); ok {
+			t.Fatal("the entry outlived the shorter ttl ExtendIf gave it: the ttl is from now, not added")
+		}
+	})
+	run("ExtendIf changes nothing for another value, a prefix of it, or a missing key", func(t *testing.T, ctx context.Context, _ *bitetest.Clock, s cache.Store) {
+		set(t, ctx, s, "k", "mine", ttl)
+		before, _, _ := s.Get(ctx, "k")
+		for _, v := range []string{"yours", "min", "mine ", ""} {
+			if ok, err := s.ExtendIf(ctx, "k", []byte(v), time.Hour); err != nil || ok {
+				t.Fatalf("ExtendIf with %q = (%v, %v); want (false, nil): the value is compared whole", v, ok, err)
+			}
+		}
+		if after, _, _ := s.Get(ctx, "k"); !after.Expires.Equal(before.Expires) || string(after.Value) != "mine" {
+			t.Fatalf("Get = (%q, %v) after refused ExtendIfs; want (\"mine\", %v): a refused ExtendIf changes nothing", after.Value, after.Expires, before.Expires)
+		}
+		if ok, err := s.ExtendIf(ctx, "nobody", []byte("mine"), ttl); err != nil || ok {
+			t.Fatalf("ExtendIf of a missing key = (%v, %v); want (false, nil)", ok, err)
+		}
+		if _, ok := get(t, ctx, s, "nobody"); ok {
+			t.Fatal("ExtendIf of a missing key made an entry")
+		}
+	})
+	run("ExtendIf never brings back an entry that ended, nor extends a newer holder's", func(t *testing.T, ctx context.Context, clk *bitetest.Clock, s cache.Store) {
+		s.Add(ctx, "lock", []byte("old"), time.Second)
+		clk.Advance(time.Second)
+		if ok, err := s.ExtendIf(ctx, "lock", []byte("old"), ttl); err != nil || ok {
+			t.Fatalf("ExtendIf of an entry whose ttl ended = (%v, %v); want (false, nil): an entry that ended is never revived", ok, err)
+		}
+		if _, ok := get(t, ctx, s, "lock"); ok {
+			t.Fatal("Get found the entry ExtendIf was refused for: it was brought back")
+		}
+		if ok, _ := s.Add(ctx, "lock", []byte("new"), time.Second); !ok {
+			t.Fatal("Add of a key whose entry ended was refused after an ExtendIf: the ExtendIf revived it")
+		}
+		before, _, _ := s.Get(ctx, "lock")
+		if ok, err := s.ExtendIf(ctx, "lock", []byte("old"), time.Hour); err != nil || ok {
+			t.Fatalf("ExtendIf by the holder whose ttl ended = (%v, %v); want (false, nil): it must never extend the lock of the holder after it", ok, err)
+		}
+		if after, ok, _ := s.Get(ctx, "lock"); !ok || string(after.Value) != "new" || !after.Expires.Equal(before.Expires) {
+			t.Fatalf("Get = (%q, %v, %v); want the new holder's entry with its own end %v", after.Value, after.Expires, ok, before.Expires)
+		}
+	})
 	run("Increment starts at the delta, adds, and counts down", func(t *testing.T, ctx context.Context, _ *bitetest.Clock, s cache.Store) {
 		for i, step := range []struct{ delta, want int64 }{{1, 1}, {1, 2}, {5, 7}, {-3, 4}, {-10, -6}, {0, -6}} {
 			if got := incr(t, ctx, s, "n", step.delta); got != step.want {
@@ -329,8 +393,13 @@ func TestStore(t *testing.T, newStore func(t *testing.T) cache.Store) {
 			t.Fatalf("Get = %q after %d concurrent Increments; want \"%d\": Increment is atomic for a key", v, callers*each, callers*each)
 		}
 	})
-	run("a ttl that is not positive is an error from Set, Add and Increment and stores nothing", func(t *testing.T, ctx context.Context, _ *bitetest.Clock, s cache.Store) {
+	run("a ttl that is not positive is an error from Set, Add, ExtendIf and Increment and stores nothing", func(t *testing.T, ctx context.Context, _ *bitetest.Clock, s cache.Store) {
+		set(t, ctx, s, "x", "v", ttl)
+		before, _, _ := s.Get(ctx, "x")
 		for _, d := range []time.Duration{0, -time.Second} {
+			if ok, err := s.ExtendIf(ctx, "x", []byte("v"), d); err == nil || ok {
+				t.Errorf("ExtendIf with a ttl of %v = (%v, %v); want (false, error)", d, ok, err)
+			}
 			if err := s.Set(ctx, "k", []byte("v"), d); err == nil {
 				t.Errorf("Set with a ttl of %v returned no error", d)
 			}
@@ -343,6 +412,9 @@ func TestStore(t *testing.T, newStore func(t *testing.T) cache.Store) {
 		}
 		if _, ok := get(t, ctx, s, "k"); ok {
 			t.Fatal("a call with a ttl that is not positive stored an entry")
+		}
+		if after, ok, _ := s.Get(ctx, "x"); !ok || !after.Expires.Equal(before.Expires) {
+			t.Fatal("an ExtendIf with a ttl that is not positive changed the entry")
 		}
 	})
 	run("a done context changes nothing and returns its error", func(t *testing.T, ctx context.Context, _ *bitetest.Clock, s cache.Store) {
@@ -366,6 +438,13 @@ func TestStore(t *testing.T, newStore func(t *testing.T) cache.Store) {
 		}
 		if _, err := s.Increment(done, "n", 1, ttl); err == nil {
 			t.Error("Increment with a done ctx returned no error")
+		}
+		before, _, _ := s.Get(ctx, "k")
+		if ok, err := s.ExtendIf(done, "k", []byte("v"), time.Hour); err == nil || ok {
+			t.Errorf("ExtendIf with a done ctx = (%v, %v); want (false, error)", ok, err)
+		}
+		if after, _, _ := s.Get(ctx, "k"); !after.Expires.Equal(before.Expires) {
+			t.Error("an ExtendIf with a done ctx moved the entry's end")
 		}
 		if _, ok := get(t, ctx, s, "j"); ok {
 			t.Error("a Set with a done ctx stored an entry")

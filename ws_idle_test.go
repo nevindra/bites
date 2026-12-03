@@ -104,8 +104,8 @@ func wsIdleMarginal(t *testing.T, noPark bool, ceiling uint64) {
 	}
 	app := bites.New(opts...)
 	app.Public()
-	app.WebSocket("/ws/{id}", func(_ context.Context, _ idleWSIn, s *bites.Socket[idleWSOut]) (bites.Inbox[idleWSMsg], error) {
-		return bites.Inbox[idleWSMsg]{OnMessage: func(context.Context, idleWSMsg) error { return nil }}, nil
+	app.WebSocket("/ws/{id}", func(_ context.Context, _ idleWSIn, s *bites.Socket[idleWSOut]) (bites.Inbox[idleWSOut, idleWSMsg], error) {
+		return bites.Inbox[idleWSOut, idleWSMsg]{OnMessage: func(context.Context, *bites.Socket[idleWSOut], idleWSMsg) error { return nil }}, nil
 	})
 	go app.Serve(ln)
 	defer app.Close()

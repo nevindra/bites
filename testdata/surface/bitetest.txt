@@ -7,11 +7,10 @@ const UpdateEnv
 const WaitEnv
 field BrokerSuite.MaxPayload int
 field BrokerSuite.Name string
-field BrokerSuite.New func(t *testing.T) (a, b bites.Broker)
+field BrokerSuite.New func(t *testing.T) (a, b realtime.Broker)
 field BrokerSuite.Refused []string
 field BrokerSuite.Wait time.Duration
 field Client.Header map[string][]string
-field Clock.Fake *clock.Fake
 field Cookie.Domain string
 field Cookie.Expires time.Time
 field Cookie.HostOnly bool
@@ -27,6 +26,10 @@ field Event.Name string
 field Event.Retry time.Duration
 field EventStream.Header map[string][]string
 field EventStream.Status int
+field File.Content []byte
+field File.ContentType string
+field File.Field string
+field File.FileName string
 field Message.Code uint16
 field Message.Data []byte
 field Message.Kind Kind
@@ -34,7 +37,9 @@ field Message.Reason string
 field OwnerSessionSuite.NoEmptyOwner bool
 field OwnerSessionSuite.Owner func(t *testing.T, s bites.OwnerSessionStore, name string) string
 field Request.Body []byte
+field Request.Files []File
 field Request.Follow bool
+field Request.Form any
 field Request.Header map[string][]string
 field Request.JSON any
 field Request.Method string
@@ -71,11 +76,16 @@ method Broker.Limit func(n int)
 method Broker.Peer func() *Broker
 method Broker.Publish func(_ context.Context, name string, payload []byte) error
 method Broker.Settle func()
-method Broker.Subscribe func(name string, sub bites.Subscriber) func()
+method Broker.Subscribe func(name string, sub realtime.Subscriber) func()
 method Broker.Subscriptions func(name string) int
 method Client.Cookie func(name string) (Cookie, bool)
 method Client.Cookies func() []Cookie
 method Client.Do func(r Request) Response
+method Clock.Advance func(d time.Duration)
+method Clock.AfterFunc func(d time.Duration, f func()) bites.Timer
+method Clock.Next func() (time.Time, bool)
+method Clock.Now func() time.Time
+method Clock.Pending func() int
 method EventStream.Close func()
 method EventStream.Next func() Event
 method EventStream.TryNext func(d time.Duration) (Event, error)
@@ -120,6 +130,7 @@ type Clock struct
 type Cookie struct
 type Event struct
 type EventStream struct
+type File struct
 type Kind uint8
 type Message struct
 type OwnerSessionSuite struct

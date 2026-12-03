@@ -264,7 +264,21 @@
                 }
               }
             },
-            "description": "Accepted"
+            "description": "Accepted",
+            "headers": {
+              "ETag": {
+                "description": "The version of the body, when the answer has one: send it back in If-None-Match to ask whether it changed, and in If-Match to change this version only.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Location": {
+                "description": "Where to ask how the accepted work is going, when the answer says.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "$ref": "#/components/responses/Error"
@@ -444,7 +458,22 @@
                 }
               }
             },
-            "description": "Created"
+            "description": "Created",
+            "headers": {
+              "ETag": {
+                "description": "The version of the body, when the answer has one: send it back in If-None-Match to ask whether it changed, and in If-Match to change this version only.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Location": {
+                "description": "The URL of the created resource.",
+                "required": true,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "$ref": "#/components/responses/InvalidInput"

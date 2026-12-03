@@ -6,13 +6,13 @@ import (
 	"runtime"
 	"sync"
 
-	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/realtime"
 )
 
-// Broker is an in-memory bites.Broker for tests (ADR 0081): the instances of an application that
-// share one bus, in one process. A test makes one with NewBroker, gives it to the Topics of one
-// instance, and gives Peer() to the Topics of another; a Publish on either reaches the Sockets of
-// both, in the order of the calls, on the publisher's goroutine, so the test needs no sleep. Async
+// Broker is an in-memory realtime.Broker for tests (ADR 0081): the instances of an application that
+// share one bus, in one process. A test makes one with NewBroker, gives it to the realtime.Topics
+// of one instance, and gives Peer() to the Topics of another; a Publish on either reaches the
+// Sockets and readers of both, in the order of the calls, on the publisher's goroutine, so the test needs no sleep. Async
 // makes each subscription deliver on a goroutine of its own instead, as modules/pgnotify does: use
 // it for a test of a path that production reaches through such a Broker. The zero value is not
 // usable.
@@ -148,7 +148,7 @@ func (b *Broker) Async() {
 // so does a publisher on another goroutine that keeps publishing. Without Async, delivery runs on
 // the publisher's goroutine and has finished when Publish returns, so Settle returns at once.
 //
-// It does not wait for what a delivery causes after the callback returned: a frame the Topic
+// It does not wait for what a delivery causes after the callback returned: a frame the Topics
 // wrote to a Socket still travels through the in-memory connection to the client, which WS.Quiet
 // and WS.Pending wait for with a ping (call Settle first, then Quiet). Gap callbacks, which run on
 // the caller of Gap, are not deliveries.
@@ -162,7 +162,7 @@ func (b *Broker) Settle() {
 	defer bu.mu.Unlock()
 	if bu.async {
 		if _, in := bu.workers[goid()]; in {
-			panic("bitetest.Broker.Settle: called from inside a subscription's callback, which would wait for its own delivery: call Settle from the test's goroutine after the Publish that started the chain, not from a Topic's OnMessage or a Subscribe callback ")
+			panic("bitetest.Broker.Settle: called from inside a subscription's callback, which would wait for its own delivery: call Settle from the test's goroutine after the Publish that started the chain, not from an OnMessage or a Subscribe callback")
 		}
 	}
 	for bu.pending > 0 {
@@ -178,7 +178,7 @@ func (b *Broker) Fail(err error) {
 	b.bus.mu.Unlock()
 }
 
-// Limit makes every Publish on the bus of a payload over n bytes return a *bites.PayloadError, as
+// Limit makes every Publish on the bus of a payload over n bytes return a *realtime.PayloadError, as
 // a Broker with a limit of its own does (Postgres takes under 8000), and send nothing. Zero, the
 // state of a new bus, is no limit; a negative n panics.
 func (b *Broker) Limit(n int) {
@@ -191,7 +191,7 @@ func (b *Broker) Limit(n int) {
 }
 
 // Gap tells every subscription on the bus, as a real broker does after its connection came back,
-// that messages may have been lost: each Topic's OnGap runs, on the calling goroutine.
+// that messages may have been lost: each Topics sends its GapNotice, on the calling goroutine.
 func (b *Broker) Gap() {
 	for _, s := range b.live("") {
 		if s.gap != nil {
@@ -203,11 +203,11 @@ func (b *Broker) Gap() {
 // FailSubscriptions tells every live subscription on the bus that the Broker can no longer deliver
 // it, as a real broker does when it is closed or its credential is revoked: each subscription's
 // Fail runs once with err, on the calling goroutine, and the subscription delivers nothing more
-// (its stop stays safe to call). A Topic closes its Sockets with 1011 in answer. A nil err is
-// bites.ErrBrokerClosed. Subscriptions made afterwards are live again.
+// (its stop stays safe to call). A Topics closes the Sockets of the key with 1011 and ends its readers in answer. A nil err is
+// realtime.ErrBrokerClosed. Subscriptions made afterwards are live again.
 func (b *Broker) FailSubscriptions(err error) {
 	if err == nil {
-		err = bites.ErrBrokerClosed
+		err = realtime.ErrBrokerClosed
 	}
 	b.bus.mu.Lock()
 	var dead []*subscription
@@ -227,8 +227,9 @@ func (b *Broker) FailSubscriptions(err error) {
 	}
 }
 
-// Subscriptions is how many subscriptions to name are live on the bus. A Topic subscribes while
-// it has a Socket and stops when its last one leaves, so this is the number of Topics listening.
+// Subscriptions is how many subscriptions to name are live on the bus. A key of a Topics
+// subscribes while it has a Socket, a reader or a function and stops when its last one leaves, so
+// this is the number of keys listening to name.
 func (b *Broker) Subscriptions(name string) int {
 	return len(b.live(name))
 }
@@ -255,7 +256,7 @@ func (b *Broker) Accepts(string) error { return nil }
 
 // Publish delivers payload to every live subscription to name, this Broker's included, on the
 // calling goroutine, or on the goroutine of each subscription after Async. It returns
-// the error given to Fail, and a *bites.PayloadError for a payload over Limit.
+// the error given to Fail, and a *realtime.PayloadError for a payload over Limit.
 func (b *Broker) Publish(_ context.Context, name string, payload []byte) error {
 	b.bus.mu.Lock()
 	err, max, async := b.bus.fail, b.bus.max, b.bus.async
@@ -264,7 +265,7 @@ func (b *Broker) Publish(_ context.Context, name string, payload []byte) error {
 		return err
 	}
 	if max > 0 && len(payload) > max {
-		return &bites.PayloadError{Name: name, Size: len(payload), Limit: max}
+		return &realtime.PayloadError{Name: name, Size: len(payload), Limit: max}
 	}
 	for _, s := range b.live(name) {
 		if async {
@@ -276,9 +277,9 @@ func (b *Broker) Publish(_ context.Context, name string, payload []byte) error {
 	return nil
 }
 
-// Subscribe registers sub's functions for name. The stop it returns forgets them, so a Topic that
+// Subscribe registers sub's functions for name. The stop it returns forgets them, so a key that
 // stopped listening is not held by the bus. A nil Deliver is a subscription that hears nothing.
-func (b *Broker) Subscribe(name string, sub bites.Subscriber) func() {
+func (b *Broker) Subscribe(name string, sub realtime.Subscriber) func() {
 	s := &subscription{deliver: sub.Deliver, gap: sub.Gap, fail: sub.Fail, live: true}
 	if s.deliver == nil {
 		s.deliver = func([]byte) {}
@@ -306,5 +307,5 @@ func (b *Broker) Subscribe(name string, sub bites.Subscriber) func() {
 }
 
 var (
-	_ bites.Broker = (*Broker)(nil)
+	_ realtime.Broker = (*Broker)(nil)
 )

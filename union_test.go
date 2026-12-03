@@ -35,8 +35,8 @@ func (ServerFrame) Discriminator() string { return "type" }
 func unionApp() *bites.App {
 	app := bites.New()
 	app.Public()
-	app.WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[ServerFrame]) (bites.Inbox[ClientFrame], error) {
-		return bites.Inbox[ClientFrame]{OnMessage: func(_ context.Context, f ClientFrame) error {
+	app.WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[ServerFrame]) (bites.Inbox[ServerFrame, ClientFrame], error) {
+		return bites.Inbox[ServerFrame, ClientFrame]{OnMessage: func(_ context.Context, _ *bites.Socket[ServerFrame], f ClientFrame) error {
 			var out ServerFrame
 			if j, ok := f.Join.Get(); ok {
 				out.Joined.Set(Joined{Room: j.Room})
@@ -132,8 +132,8 @@ func relayApp(register func(app *bites.App), lb *logBuf) *bites.App {
 
 func TestTheAPIDocumentOmitsAServerOnlyVariantFromTheUnionAndItsMapping(t *testing.T) {
 	app := relayApp(func(app *bites.App) {
-		app.WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[RelayFrame]) (bites.Inbox[RelayFrame], error) {
-			return bites.Inbox[RelayFrame]{}, nil
+		app.WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[RelayFrame]) (bites.Inbox[RelayFrame, RelayFrame], error) {
+			return bites.Inbox[RelayFrame, RelayFrame]{}, nil
 		})
 	}, &logBuf{})
 	doc, err := app.OpenAPIDocument()
@@ -167,8 +167,8 @@ func TestTheAPIDocumentOmitsAServerOnlyVariantFromTheUnionAndItsMapping(t *testi
 func TestSendRefusesAServerOnlyVariantNamingItAndSendsNothing(t *testing.T) {
 	var sendErr error
 	app := relayApp(func(app *bites.App) {
-		app.WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[RelayFrame]) (bites.Inbox[RelayFrame], error) {
-			return bites.Inbox[RelayFrame]{OnMessage: func(_ context.Context, f RelayFrame) error {
+		app.WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[RelayFrame]) (bites.Inbox[RelayFrame, RelayFrame], error) {
+			return bites.Inbox[RelayFrame, RelayFrame]{OnMessage: func(_ context.Context, _ *bites.Socket[RelayFrame], f RelayFrame) error {
 				var out RelayFrame
 				out.Ref.Set(RefOnly{ID: "n1"})
 				sendErr = s.Send(out)

@@ -19,6 +19,7 @@ import (
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/idempotency"
 	"github.com/nevindra/bites/limit"
+	"github.com/nevindra/bites/realtime"
 )
 
 // The refusal table of ADR 0007: one row per mistake, each asserting the whole message, route and
@@ -51,7 +52,10 @@ func (b refusalBroker) Accepts(string) error {
 	return nil
 }
 func (refusalBroker) Publish(context.Context, string, []byte) error { return nil }
-func (refusalBroker) Subscribe(string, bites.Subscriber) func()     { return func() {} }
+func (refusalBroker) Subscribe(string, realtime.Subscriber) func()  { return func() {} }
+
+// formPolicy asks for a Form section, which a policy cannot read.
+func formPolicy(context.Context, bites.Request, struct{ Form struct{ A int } }) error { return nil }
 
 type signedClash struct {
 	Query struct{ Signature string }
@@ -61,9 +65,8 @@ func chanOut(context.Context, Empty) (chan int, error) { return nil, nil }
 
 func streamOut(context.Context, Empty) (bites.Stream, error)     { return bites.Stream{}, nil }
 func streamPtrOut(context.Context, Empty) (*bites.Stream, error) { return nil, nil }
-func ssePtrOut(context.Context, Empty) (*bites.SSE, error)       { return nil, nil }
-func okStreamOut(context.Context, Empty) (bites.OK[bites.SSE], error) {
-	return bites.OK[bites.SSE]{}, nil
+func okStreamOut(context.Context, Empty) (bites.OK[bites.Stream], error) {
+	return bites.OK[bites.Stream]{}, nil
 }
 
 func eventsOut[T any](context.Context, Empty) (bites.Events[T], error) {
@@ -117,6 +120,28 @@ type (
 	}
 )
 
+// The types of the CSV and near-name rows (ADR 0042, ADR 0021): a CommaSeparated that is not the
+// rule, and a method one edit from a rule's name with the rule's shape.
+type (
+	csvNoResult       []int64
+	csvFalse          []int64
+	csvScalar         int64
+	typoSlug          string
+	typoTags          []string
+	typoQty           int
+	typoDefaultsQuery struct{ Limit int }
+)
+
+func (csvNoResult) CommaSeparated()                  {}
+func (csvFalse) CommaSeparated() bool                { return false }
+func (csvScalar) CommaSeparated() bool               { return true }
+func (typoSlug) Lenght() (min, max int)              { return 3, 40 }
+func (typoTags) Item() (min, max int)                { return 1, 5 }
+func (typoQty) Rnage() (min, max int64)              { return 1, 99 }
+func (typoDefaultsQuery) Default() map[string]string { return map[string]string{"Limit": "20"} }
+func (InputDefaults) Defaults() map[string]string    { return map[string]string{"Limit": "20"} }
+func (InputWireNames) WireNames() map[string]string  { return map[string]string{"PerPage": "per-page"} }
+
 // The Inputs of the Defaults rows (ADR 0041).
 type (
 	defTypoQuery struct{ Limit dfltPage }
@@ -128,7 +153,7 @@ type (
 	defListQuery struct{ Tags []string }
 	DefListIn    struct{ Query defListQuery }
 
-	defCSVQuery struct{ Stages bites.CSV[int] }
+	defCSVQuery struct{ Stages commaList[int] }
 	DefCSVIn    struct{ Query defCSVQuery }
 
 	defPathParams struct{ ID int }
@@ -335,8 +360,8 @@ func ok[In any](context.Context, In) (struct{}, error) { return struct{}{}, nil 
 var wsOK = wsHandler[Empty, wsOut, wsMsg]
 
 // wsHandler is a WebSocket handler of the types a row names, for a refusal that never runs it.
-func wsHandler[In, Out, Msg any](context.Context, In, *bites.Socket[Out]) (bites.Inbox[Msg], error) {
-	return bites.Inbox[Msg]{}, nil
+func wsHandler[In, Out, Msg any](context.Context, In, *bites.Socket[Out]) (bites.Inbox[Out, Msg], error) {
+	return bites.Inbox[Out, Msg]{}, nil
 }
 
 type (
@@ -369,21 +394,36 @@ type (
 		Path struct{ ID bites.Opt[int64] }
 	}
 	ListPath  struct{ Path struct{ ID []int64 } }
-	CSVPath   struct{ Path struct{ ID bites.CSV[int64] } }
+	CSVPath   struct{ Path struct{ ID commaList[int64] } }
 	CSVCookie struct {
-		Cookie struct{ Ids bites.CSV[int64] }
+		Cookie struct{ Ids commaList[int64] }
 	}
 	CSVForm struct {
-		Body bites.Form[struct{ Ids bites.CSV[int64] }]
+		Form struct{ Ids commaList[int64] }
 	}
 	CSVBody struct {
-		Body struct{ Ids bites.CSV[int64] }
+		Body struct{ Ids commaList[int64] }
 	}
 	CSVOfOpt struct {
-		Query struct{ Ids bites.CSV[bites.Opt[int64]] }
+		Query struct{ Ids commaList[bites.Opt[int64]] }
 	}
 	CSVOfCSV struct {
-		Query struct{ Ids bites.CSV[bites.CSV[int64]] }
+		Query struct{ Ids commaList[commaList[int64]] }
+	}
+	CSVSigIn   struct{ Query struct{ Ids csvNoResult } }
+	CSVFalseIn struct{ Query struct{ Ids csvFalse } }
+	CSVScalar  struct{ Query struct{ ID csvScalar } }
+	TypoLength struct{ Query struct{ Slug typoSlug } }
+	TypoItems  struct{ Body struct{ Tags typoTags } }
+	TypoInBody struct {
+		Body struct{ Lines []struct{ Qty typoQty } }
+	}
+	TypoDefaults  struct{ Query typoDefaultsQuery }
+	InputDefaults struct {
+		Query struct{ Limit int }
+	}
+	InputWireNames struct {
+		Query struct{ PerPage int }
 	}
 	DupQuery struct {
 		Query struct{ PageSize, Page_Size int }
@@ -433,16 +473,16 @@ type (
 	}
 	BadEnum struct{ Query struct{ Kind emptyKind } }
 
-	FormOfInt  struct{ Body bites.Form[int] }
-	FormOfOpt  struct{ Body bites.Form[bites.Opt[int]] }
+	FormOfInt  struct{ Form int }
+	FormOfOpt  struct{ Form bites.Opt[int] }
 	FormNested struct {
-		Body bites.Form[struct{ Inner struct{ A string } }]
+		Form struct{ Inner struct{ A string } }
 	}
 	FormNull struct {
-		Body bites.Form[struct{ N bites.Null[string] }]
+		Form struct{ N bites.Null[string] }
 	}
 	FormPtr struct {
-		Body *bites.Form[struct{ N string }]
+		Form *struct{ N string }
 	}
 )
 
@@ -834,9 +874,9 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 		{"a Body on HEAD", func(a *bites.App) { here(); a.Head("/x", ok[BodyOnGet]) },
 			"HEAD /x: BodyOnGet.Body is a Body section, but a HEAD route has no request body", false},
 		{"a field that is not a section", func(a *bites.App) { here(); a.Get("/x", ok[WithAuth]) },
-			"GET /x: WithAuth.Auth is not a section (Path, Query, Header, Cookie or Body), and no Provider of string covers this route", false},
+			"GET /x: WithAuth.Auth is not a section (Path, Query, Header, Cookie, Form or Body), and no Provider of string covers this route", false},
 		{"an Input that is not a struct", func(a *bites.App) { here(); a.Get("/x", ok[int]) },
-			"GET /x: the handler's input must be a struct whose fields are the sections Path, Query, Header, Cookie and Body, not int", false},
+			"GET /x: the handler's input must be a struct whose fields are the sections Path, Query, Header, Cookie, Form and Body, not int", false},
 		{"an Input that is a pointer", func(a *bites.App) { here(); a.Get("/x", ok[*GetUser]) },
 			"GET /x: the handler takes *bites_test.GetUser, a pointer; an Input is taken by value, because a pointer cannot say whether nil meant absent or null (use Opt[T] or Null[T] for a field)", false},
 		{"a validate tag on a Body field, with no Validate to read it", func(a *bites.App) { here(); a.Post("/x", ok[tagValidate]) },
@@ -870,7 +910,7 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 		{"a map in Cookie", func(a *bites.App) { here(); a.Get("/x", ok[MapCookie]) },
 			"GET /x: MapCookie.Cookie.Filter is a map, which only a Query section reads, as ?filter[key]=value; a Cookie holds one value for each name, so give each key its own field", false},
 		{"a map in a Form", func(a *bites.App) { here(); a.Post("/x", ok[MapForm]) },
-			"POST /x: MapForm.Body.Filter is a map, which only a Query section reads, as ?filter[key]=value; a Form holds one value for each name, so give each key its own field", false},
+			"POST /x: MapForm.Form.Filter is a map, which only a Query section reads, as ?filter[key]=value; a Form holds one value for each name, so give each key its own field", false},
 		{"a map of Opt in Query", func(a *bites.App) { here(); a.Get("/x", ok[MapOfOpt]) },
 			"GET /x: MapOfOpt.Query.Filter: a map value cannot be Opt[int], absence means nothing there", false},
 		{"a map of lists in Query", func(a *bites.App) { here(); a.Get("/x", ok[MapOfList]) },
@@ -902,13 +942,31 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 		{"a CSV in Cookie", func(a *bites.App) { here(); a.Get("/x", ok[CSVCookie]) },
 			"GET /x: CSVCookie.Cookie.Ids is a comma-separated list, which only a Query or a Header section reads; a Cookie holds one value, and a repeated field is a plain []int64", false},
 		{"a CSV in a Form", func(a *bites.App) { here(); a.Post("/x", ok[CSVForm]) },
-			"POST /x: CSVForm.Body.Ids is a comma-separated list, which only a Query or a Header section reads; a Form holds one value, and a repeated field is a plain []int64", false},
+			"POST /x: CSVForm.Form.Ids is a comma-separated list, which only a Query or a Header section reads; a Form holds one value, and a repeated field is a plain []int64", false},
 		{"a CSV in a JSON Body", func(a *bites.App) { here(); a.Post("/x", ok[CSVBody]) },
-			"POST /x: CSVBody.Body.Ids: bites.CSV[int64] is a comma-separated list, which only a Query or a Header section reads; in JSON a list is an array, so use []int64", false},
+			"POST /x: CSVBody.Body.Ids: bites_test.commaList[int64] is a comma-separated list, which only a Query or a Header section reads; in JSON a list is an array, so use []int64", false},
 		{"a CSV of Opt", func(a *bites.App) { here(); a.Get("/x", ok[CSVOfOpt]) },
 			"GET /x: CSVOfOpt.Query.Ids: a list element cannot be Opt[int64], absence means nothing there", false},
 		{"a CSV of CSV", func(a *bites.App) { here(); a.Get("/x", ok[CSVOfCSV]) },
-			"GET /x: CSVOfCSV.Query.Ids: bites.CSV[int64] is a slice; a slice is filled from repeated keys by the section, so its element type is what decodes from text", false},
+			"GET /x: CSVOfCSV.Query.Ids: bites_test.commaList[int64] is a slice; a slice is filled from repeated keys by the section, so its element type is what decodes from text", false},
+		{"a CommaSeparated method that is not func() bool", func(a *bites.App) { here(); a.Get("/x", ok[CSVSigIn]) },
+			"GET /x: CSVSigIn.Query.Ids: bites_test.csvNoResult has a CommaSeparated method, so it says it is read as one comma-separated value, but CommaSeparated must be func() bool: rename the method if it means something else", false},
+		{"a CommaSeparated method that returns false", func(a *bites.App) { here(); a.Get("/x", ok[CSVFalseIn]) },
+			"GET /x: CSVFalseIn.Query.Ids: bites_test.csvFalse.CommaSeparated returns false, which states nothing: drop the method, since a list is read from repeated keys unless CommaSeparated returns true", false},
+		{"a CommaSeparated method on a type that is not a slice", func(a *bites.App) { here(); a.Get("/x", ok[CSVScalar]) },
+			"GET /x: CSVScalar.Query.ID: bites_test.csvScalar has a CommaSeparated method, but CommaSeparated says a list is sent as one value: it is read on a named slice type, and bites_test.csvScalar is a int64", false},
+		{"a method one edit from Length", func(a *bites.App) { here(); a.Get("/x", ok[TypoLength]) },
+			"GET /x: TypoLength.Query.Slug: typoSlug has a method Lenght, one edit from the rule Length, which Registration reads and would not find; did you mean Length? Rename it Length if it states the rule, or give it a name that is not one edit from a rule's if it means something else", false},
+		{"a method one edit from Items in a JSON Body", func(a *bites.App) { here(); a.Post("/x", ok[TypoItems]) },
+			"POST /x: TypoItems.Body.Tags: typoTags has a method Item, one edit from the rule Items, which Registration reads and would not find; did you mean Items? Rename it Items if it states the rule, or give it a name that is not one edit from a rule's if it means something else", false},
+		{"a method one edit from Range on a list element", func(a *bites.App) { here(); a.Post("/x", ok[TypoInBody]) },
+			"POST /x: TypoInBody.Body.Lines.Qty: typoQty has a method Rnage, one edit from the rule Range, which Registration reads and would not find; did you mean Range? Rename it Range if it states the rule, or give it a name that is not one edit from a rule's if it means something else", false},
+		{"a method one edit from Defaults on a section", func(a *bites.App) { here(); a.Get("/x", ok[TypoDefaults]) },
+			"GET /x: TypoDefaults.Query: typoDefaultsQuery has a method Default, one edit from the rule Defaults, which Registration reads and would not find; did you mean Defaults? Rename it Defaults if it states the rule, or give it a name that is not one edit from a rule's if it means something else", false},
+		{"a Defaults method on the Input", func(a *bites.App) { here(); a.Get("/x", ok[InputDefaults]) },
+			"GET /x: InputDefaults has a Defaults method, but Defaults is read on a section's own type, and the Input is not one: declare the section as a named type (type listQuery struct{ ... }, then Query listQuery) and give that type the method, since an inline Query struct{ ... } cannot carry a method", false},
+		{"a WireNames method on the Input", func(a *bites.App) { here(); a.Get("/x", ok[InputWireNames]) },
+			"GET /x: InputWireNames has a WireNames method, but WireNames is read on a section's own type, and the Input is not one: declare the section as a named type (type listQuery struct{ ... }, then Query listQuery) and give that type the method, since an inline Query struct{ ... } cannot carry a method", false},
 		{"two fields with one wire name", func(a *bites.App) { here(); a.Get("/x", ok[DupQuery]) },
 			`GET /x: DupQuery.Query.PageSize and DupQuery.Query.Page_Size both have the wire name "page_size"`, false},
 		{"an unexported field in Query", func(a *bites.App) { here(); a.Get("/x", ok[HiddenQuery]) },
@@ -918,7 +976,7 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 		{"an unexported field in a struct nested in a JSON Body", func(a *bites.App) { here(); a.Post("/x", ok[HiddenNested]) },
 			"POST /x: hiddenLine.note: it is unexported, so nothing can fill it: give it an exported name, or tag it json:\"-\" to leave it out on purpose", false},
 		{"an embedded struct of sections that also holds another field", func(a *bites.App) { here(); a.Get("/x/{id}", ok[MixedEmbedIn]) },
-			"GET /x/{id}: MixedEmbedIn embeds mixedSections, which holds sections and also Me, which is not one: an embedded struct of an Input holds only sections (Path, Query, Header, Cookie, Body); give Me to MixedEmbedIn itself", false},
+			"GET /x/{id}: MixedEmbedIn embeds mixedSections, which holds sections and also Me, which is not one: an embedded struct of an Input holds only sections (Path, Query, Header, Cookie, Form, Body); give Me to MixedEmbedIn itself", false},
 		{"a section an embedded struct and the Input both give", func(a *bites.App) { here(); a.Get("/x/{id}", ok[TwiceEmbedIn]) },
 			"GET /x/{id}: TwiceEmbedIn gets a Path section from both idPathSection and TwiceEmbedIn, and Go would read one and hide the other: keep one", false},
 		{"an embedded pointer in Query", func(a *bites.App) { here(); a.Get("/x", ok[EmbedPtrQuery]) },
@@ -1101,7 +1159,7 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 		{"a checked Format on an enum", func(a *bites.App) { here(); a.Post("/x", ok[CheckedFormatOnEnumBody]) }, `POST /x: CheckedFormatOnEnumBody.Body.S: bites_test.checkedFormatOnEnum has a Format method naming "uuid", which the framework checks, and a Values method, but an enum lists every value it accepts: drop the Format or the Values`, false},
 		{"a checked Format on a type that decodes itself", func(a *bites.App) { here(); a.Post("/x", ok[CheckedFormatOnTextBody]) }, `POST /x: CheckedFormatOnTextBody.Body.S: bites_test.checkedFormatOnText has a Format method naming "hostname", which the framework checks, but it decodes itself, so its format would not be checked: drop the Format or check in its UnmarshalText`, false},
 		{"a constraint type as a map key", func(a *bites.App) { here(); a.Post("/x", ok[KeyedBody]) },
-			"POST /x: KeyedBody.Body.ByName: a map key cannot be wire.NonEmpty: a key is not checked against a constraint, so the type would promise what nothing enforces", false},
+			"POST /x: KeyedBody.Body.ByName: a map key cannot be bites.NonEmpty: a key is not checked against a constraint, so the type would promise what nothing enforces", false},
 		{"a pointer in Body", func(a *bites.App) { here(); a.Post("/x", ok[BodyPtr]) },
 			"POST /x: BodyPtr.Body.Note: a pointer cannot say whether nil meant absent or null, use Opt[T] or Null[T]", false},
 		{"a Body field that decodes itself and has no registered schema", func(a *bites.App) { here(); a.Post("/x", ok[BodyStamp]) },
@@ -1115,19 +1173,19 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 		{"an interface in Body", func(a *bites.App) { here(); a.Post("/x", ok[BodyAny]) },
 			"POST /x: BodyAny.Body.Extra: a field of interface type cannot be decoded", false},
 		{"a Body that is a string", func(a *bites.App) { here(); a.Post("/x", ok[BodyString]) },
-			"POST /x: BodyString.Body is string; a Body is a struct, slice or map (read as JSON), []byte, Raw[T], Form[T], Multipart[T], Upload or BodyReader", false},
+			"POST /x: BodyString.Body is string; a Body is a struct, slice or map (read as JSON), []byte, Raw[T], Upload or BodyReader, and a form is a Form section beside it", false},
 		{"a Form of an int", func(a *bites.App) { here(); a.Post("/x", ok[FormOfInt]) },
-			"POST /x: FormOfInt.Body is a Form of int; a Form wraps a struct whose fields are the form fields", false},
+			"POST /x: FormOfInt.Form is int; a Form is a struct whose fields are the form fields, and a field that may be missing is an Opt inside it", false},
 		{"a Form of an Opt", func(a *bites.App) { here(); a.Post("/x", ok[FormOfOpt]) },
-			"POST /x: FormOfOpt.Body is a Form of Opt[int]; a Form wraps a struct whose fields are the form fields", false},
+			"POST /x: FormOfOpt.Form is Opt[int]; a Form is a struct whose fields are the form fields, and a field that may be missing is an Opt inside it", false},
 		{"a Form with a struct field", func(a *bites.App) { here(); a.Post("/x", ok[FormNested]) },
-			"POST /x: FormNested.Body.Inner: struct { A string } is a struct; text holds one scalar, give it an UnmarshalText method or use a type of its own", false},
+			"POST /x: FormNested.Form.Inner: struct { A string } is a struct; text holds one scalar, give it an UnmarshalText method or use a type of its own", false},
 		{"a Form with a Null field", func(a *bites.App) { here(); a.Post("/x", ok[FormNull]) },
-			"POST /x: FormNull.Body.N is a Null; text has no null, so the type would promise a state no request can produce: use Opt[T] for a value that may be missing", false},
+			"POST /x: FormNull.Form.N is a Null; text has no null, so the type would promise a state no request can produce: use Opt[T] for a value that may be missing", false},
 		{"a Form on a GET", func(a *bites.App) { here(); a.Get("/x", ok[FormOfInt]) },
-			"GET /x: FormOfInt.Body is a Body section, but a GET route has no request body", false},
+			"GET /x: FormOfInt.Form is a Form section, but a GET route has no request body", false},
 		{"a pointer to a Form", func(a *bites.App) { here(); a.Post("/x", ok[FormPtr]) },
-			"POST /x: FormPtr.Body is *bites.Form[struct { N string }]; a Body is a struct, slice or map (read as JSON), []byte, Raw[T], Form[T], Multipart[T], Upload or BodyReader", false},
+			"POST /x: FormPtr.Form is a pointer; a section is a struct taken by value, and a pointer cannot say whether nil meant absent or null", false},
 		{"a Body that is an Opt of a scalar", func(a *bites.App) { here(); a.Post("/x", ok[BodyOpt]) },
 			"POST /x: BodyOpt.Body is Opt[string]; an Opt Body is a JSON body that may be absent, so it holds a struct, slice or map", false},
 		{"a Body that is an Opt of a Raw", func(a *bites.App) { here(); a.Post("/x", ok[BodyOptRaw]) },
@@ -1251,7 +1309,7 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			a.Provide(queryDep)
 			here()
 			a.Get("/x", ok[WithA])
-		}, "GET /x: WithA: Provide[PA] reads a Query section, which a Provider may read only on a route a browser opens without headers of its own, a WebSocket route or one that answers SSE or Events: elsewhere send the value in a header, or ask for it in the Input", false},
+		}, "GET /x: WithA: Provide[PA] reads a Query section, which a Provider may read only on a route a browser opens without headers of its own, a WebSocket route or one that answers Events: elsewhere send the value in a header, or ask for it in the Input", false},
 		{"a Provider whose Header section is not a struct", func(a *bites.App) { here(); a.Provide(stringHeaderDep) },
 			"app: Provide[PA]: the dependency Header is a section and must be a struct, not string", false},
 		{"a nil Provider", func(a *bites.App) { here(); a.Provide[PA, struct{}](nil) },
@@ -1303,10 +1361,8 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 		}, `app: Provide is called after the group "/g" (at refusal_test.go:%d) was registered, which was checked without it: move Provide above it` + "\n\tregistered at refusal_test.go:%d", true},
 		{"a pointer to a Stream as the output", func(a *bites.App) { here(); a.Get("/x", streamPtrOut) },
 			"GET /x: the handler returns *Stream; a stream is returned by value, because its function and its writer live for one response", false},
-		{"a pointer to an SSE as the output", func(a *bites.App) { here(); a.Get("/x", ssePtrOut) },
-			"GET /x: the handler returns *SSE; a stream is returned by value, because its function and its writer live for one response", false},
 		{"a stream as the Body of a status wrapper", func(a *bites.App) { here(); a.Get("/x", okStreamOut) },
-			"GET /x: SSE is the Body of OK; a stream is the whole return type, not the body of a wrapper (its status and headers are its own fields)", false},
+			"GET /x: Stream is the Body of OK; a stream is the whole return type, not the body of a wrapper (its status and headers are its own fields)", false},
 		{"a HEAD route that returns a stream", func(a *bites.App) { here(); a.Head("/x", streamOut) },
 			"HEAD /x: a HEAD route cannot return a stream: its answer has no body to stream", false},
 		{"a pointer to an Events as the output", func(a *bites.App) { here(); a.Get("/x", eventsPtrOut) },
@@ -1318,7 +1374,7 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 		{"an Events whose event type cannot be written as JSON", func(a *bites.App) { here(); a.Get("/x", eventsOut[chan int]) },
 			"GET /x: the handler returns Events[chan int], whose event type cannot be written as JSON: chan int: a field of kind chan cannot be encoded", false},
 		{"an Events of []byte", func(a *bites.App) { here(); a.Get("/x", eventsOut[[]byte]) },
-			"GET /x: the handler returns Events[[]byte]; an event's data is text, and []byte would be sent as base64 JSON: send bytes as text with an SSE and its EventWriter", false},
+			"GET /x: the handler returns Events[[]byte]; an event's data is text, and []byte would be sent as base64 JSON: send text as an Events[string], or a struct that holds it", false},
 		{"an Events of one of the framework's response types", func(a *bites.App) { here(); a.Get("/x", eventsOut[bites.Text]) },
 			"GET /x: the handler returns Events[Text]; Text is one of the framework's response types, and an event's data is a plain value, written as JSON, with no status or headers", false},
 		{"an Events of an Events", func(a *bites.App) { here(); a.Get("/x", eventsOut[bites.Events[User]]) },
@@ -1341,76 +1397,74 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			"POST /x: UploadInList.Body holds an Upload; an Upload is the whole Body, read part by part, not a field of a JSON body", false},
 		{"an Upload in a text section", func(a *bites.App) { here(); a.Post("/x", ok[UploadInQuery], bites.MaxBody(1<<20)) },
 			"POST /x: UploadInQuery.Query.File: bites.Upload is a struct; text holds one scalar, give it an UnmarshalText method or use a type of its own", false},
-		{"a Multipart of an int", func(a *bites.App) { here(); a.Post("/x", ok[MPOfInt], bites.MaxBody(1<<20)) },
-			"POST /x: MPOfInt.Body is a Multipart of int, but a Multipart wraps a struct whose fields are the form fields and files", false},
-		{"a Multipart of an Opt", func(a *bites.App) { here(); a.Post("/x", ok[MPOfOpt], bites.MaxBody(1<<20)) },
-			"POST /x: MPOfOpt.Body is a Multipart of Opt[int], but a Multipart wraps a struct whose fields are the form fields and files", false},
-		{"a Multipart route with no MaxBody", func(a *bites.App) { here(); a.Post("/x", ok[MPPlain]) },
-			"POST /x: MPPlain.Body has no MaxBody: how much a route may receive is the application's decision (an avatar wants 2 MiB, a video 2 GiB), so there is no default; give the route or its group MaxBody", false},
-		{"a Multipart on a GET route", func(a *bites.App) { here(); a.Get("/x", ok[MPPlain], bites.MaxBody(1<<20)) },
-			"GET /x: MPPlain.Body is a Multipart on a GET route; a body is sent with POST, PUT or PATCH", false},
-		{"a FormFile in a Form", func(a *bites.App) { here(); a.Post("/x", ok[FormWithFile]) },
-			"POST /x: FormWithFile.Body.Value.Cover is a FormFile in a Form; a Form is read as application/x-www-form-urlencoded and cannot carry a file, so make the Body a Multipart", false},
+		{"a Form on a GET route whose file would make it multipart", func(a *bites.App) { here(); a.Get("/x", ok[FormWithFile], bites.MaxBody(1<<20)) },
+			"GET /x: FormWithFile.Form is a Form section, but a GET route has no request body", false},
+		{"a bare FormFile in a Form on a route with no MaxBody", func(a *bites.App) { here(); a.Post("/x", ok[FormWithFile]) },
+			"POST /x: FormWithFile.Form.Cover is a bare FormFile, which has no MaxSize, so the most the route may receive cannot be derived from FormWithFile.Form: make it a type that embeds FormFile with a method MaxSize() int64, or give the route or its group MaxBody", false},
+		{"a file type with no MaxSize in a Form on a route with no MaxBody", func(a *bites.App) { here(); a.Post("/x", ok[MPNoSizeNamed]) },
+			"POST /x: MPNoSizeNamed.Form.Cover is a noSizeFile, which has no MaxSize, so the most the route may receive cannot be derived from MPNoSizeNamed.Form: give noSizeFile a method MaxSize() int64, or give the route or its group MaxBody", false},
+		{"a list of files with no Items on a route with no MaxBody", func(a *bites.App) { here(); a.Post("/x", ok[MPListNoItems]) },
+			"POST /x: MPListNoItems.Form.Pics is a list of files with no Items method, so how many files it holds, and the most the route may receive, cannot be derived from MPListNoItems.Form: make it a named slice type with a method Items() (min, max int), or give the route or its group MaxBody", false},
+		{"a list of files with a Unique method", func(a *bites.App) { here(); a.Post("/x", ok[MPListUnique]) },
+			"POST /x: MPListUnique.Form.Pics: bites_test.uniquePics.Unique cannot be checked: its item type bites_test.sizedPic is a struct, and only a string, boolean, number, UUID or ULID has an equality a client can be told: state which part of the item must not repeat in the Input's Validate", false},
+		{"a MaxBody smaller than what the Form's files and fields derive", func(a *bites.App) { here(); a.Post("/x", ok[MPSized], bites.MaxBody(1<<20)) },
+			"POST /x: MPSized.Form: the route is given MaxBody(1048576), but a valid request to this form can be 1703936 bytes (the MaxSize of its files, 1048576 bytes of text by Limits.MaxFormBytes when it has a text field, and 1024 bytes of framing for each of 128 parts by MaxParts): leave MaxBody off the route so it is derived, or give at least MaxBody(1703936)", false},
+		{"an Input with both a Body and a Form", func(a *bites.App) { here(); a.Post("/x", ok[BodyAndForm]) },
+			"POST /x: BodyAndForm has both BodyAndForm.Body and BodyAndForm.Form, and a request has one body: keep Form for a form (urlencoded, or multipart when it holds a file), or Body for JSON, Raw[T], []byte, Upload or BodyReader", false},
 		{"a FormFile in a Query", func(a *bites.App) { here(); a.Post("/x", ok[QueryFile]) },
-			"POST /x: QueryFile.Query.Cover is a FormFile in a Query; a file is a part of a multipart body, so make the Body a Multipart", false},
+			"POST /x: QueryFile.Query.Cover is a FormFile in a Query; a file is a part of a multipart body, so move the field to the Input's Form section", false},
 		{"a FormFile in a Header", func(a *bites.App) { here(); a.Post("/x", ok[HeaderFile]) },
-			"POST /x: HeaderFile.Header.Cover is a FormFile in a Header; a file is a part of a multipart body, so make the Body a Multipart", false},
+			"POST /x: HeaderFile.Header.Cover is a FormFile in a Header; a file is a part of a multipart body, so move the field to the Input's Form section", false},
 		{"a FormFile in a JSON body", func(a *bites.App) { here(); a.Post("/x", ok[JSONFile]) },
-			"POST /x: JSONFile.Body.Cover is a FormFile in a JSON body; a file is a part of a multipart body, so make the Body a Multipart", false},
+			"POST /x: JSONFile.Body.Cover is a FormFile in a JSON body; a file is a part of a multipart body, so move the fields to a Form section of the Input, which is read as multipart/form-data when it holds a file", false},
 		{"a pointer to a FormFile", func(a *bites.App) { here(); a.Post("/x", ok[MPPtrFile], bites.MaxBody(1<<20)) },
-			"POST /x: MPPtrFile.Body.Value.Cover is a *bites.FormFile; a file field is a FormFile, an Opt of one, or a slice of one", false},
+			"POST /x: MPPtrFile.Form.Cover is a *bites.FormFile; a file field is a FormFile, an Opt of one, or a slice of one", false},
 		{"a map of FormFile", func(a *bites.App) { here(); a.Post("/x", ok[MPMapFile], bites.MaxBody(1<<20)) },
-			"POST /x: MPMapFile.Body.Value.Cover is a map[string]bites.FormFile; a file field is a FormFile, an Opt of one, or a slice of one", false},
+			"POST /x: MPMapFile.Form.Cover is a map[string]bites.FormFile; a file field is a FormFile, an Opt of one, or a slice of one", false},
 		{"an array of FormFile", func(a *bites.App) { here(); a.Post("/x", ok[MPArrayFile], bites.MaxBody(1<<20)) },
-			"POST /x: MPArrayFile.Body.Value.Cover is a [2]bites.FormFile; a file field is a FormFile, an Opt of one, or a slice of one", false},
+			"POST /x: MPArrayFile.Form.Cover is a [2]bites.FormFile; a file field is a FormFile, an Opt of one, or a slice of one", false},
 		{"an Opt of a slice of FormFile", func(a *bites.App) { here(); a.Post("/x", ok[MPOptList], bites.MaxBody(1<<20)) },
-			"POST /x: MPOptList.Body.Value.Cover is a bites.Opt[[]bites.FormFile]; a file field is a FormFile, an Opt of one, or a slice of one", false},
+			"POST /x: MPOptList.Form.Cover is a bites.Opt[[]bites.FormFile]; a file field is a FormFile, an Opt of one, or a slice of one", false},
 		{"a slice of Opt of FormFile", func(a *bites.App) { here(); a.Post("/x", ok[MPListOpt], bites.MaxBody(1<<20)) },
-			"POST /x: MPListOpt.Body.Value.Cover is a []bites.Opt[bites.FormFile]; a file field is a FormFile, an Opt of one, or a slice of one", false},
+			"POST /x: MPListOpt.Form.Cover is a []bites.Opt[bites.FormFile]; a file field is a FormFile, an Opt of one, or a slice of one", false},
 		{"a []byte as a file field", func(a *bites.App) { here(); a.Post("/x", ok[MPBytes], bites.MaxBody(1<<20)) },
-			"POST /x: MPBytes.Body.Value.Cover is a []uint8; a file field is a FormFile, an Opt of one, or a slice of one (bites has no multipart.FileHeader; FormFile.Open returns the reader)", false},
+			"POST /x: MPBytes.Form.Cover is a []uint8; a file field is a FormFile, an Opt of one, or a slice of one (bites has no multipart.FileHeader; FormFile.Open returns the reader)", false},
 		{"a multipart.FileHeader as a file field", func(a *bites.App) { here(); a.Post("/x", ok[MPHeader], bites.MaxBody(1<<20)) },
-			"POST /x: MPHeader.Body.Value.Cover is a *multipart.FileHeader; a file field is a FormFile, an Opt of one, or a slice of one (bites has no multipart.FileHeader; FormFile.Open returns the reader)", false},
+			"POST /x: MPHeader.Form.Cover is a *multipart.FileHeader; a file field is a FormFile, an Opt of one, or a slice of one (bites has no multipart.FileHeader; FormFile.Open returns the reader)", false},
 		{"an io.Reader as a file field", func(a *bites.App) { here(); a.Post("/x", ok[MPReader], bites.MaxBody(1<<20)) },
-			"POST /x: MPReader.Body.Value.Cover is a io.Reader; a file field is a FormFile, an Opt of one, or a slice of one (bites has no multipart.FileHeader; FormFile.Open returns the reader)", false},
+			"POST /x: MPReader.Form.Cover is a io.Reader; a file field is a FormFile, an Opt of one, or a slice of one (bites has no multipart.FileHeader; FormFile.Open returns the reader)", false},
 		{"an Accept entry that is not a media type", func(a *bites.App) { here(); a.Post("/x", ok[MPAccept1], bites.MaxBody(1<<20)) },
-			`POST /x: MPAccept1.Body.Value.Cover: badAccept1.Accept returns "image"; an entry is a media type such as image/png or image/*`, false},
+			`POST /x: MPAccept1.Form.Cover: badAccept1.Accept returns "image"; an entry is a media type such as image/png or image/*`, false},
 		{"an Accept entry whose content bites cannot tell", func(a *bites.App) { here(); a.Post("/x", ok[MPAccept4], bites.MaxBody(1<<20)) },
-			`POST /x: MPAccept4.Body.Value.Cover: badAccept4.Accept returns "text/csv"; the content of a file is checked, and bites can tell only image/png, image/jpeg, image/gif, image/webp, image/bmp, image/x-icon, image/avif, image/heic, application/pdf, application/zip, application/gzip, audio/mpeg, audio/wav, application/ogg, video/mp4, video/webm, text/plain, application/octet-stream: list one of those (text/plain is any text, such as CSV, JSON or HTML, so check the rest in Validate)`, false},
+			`POST /x: MPAccept4.Form.Cover: badAccept4.Accept returns "text/csv"; the content of a file is checked, and bites can tell only image/png, image/jpeg, image/gif, image/webp, image/bmp, image/x-icon, image/avif, image/heic, application/pdf, application/zip, application/gzip, audio/mpeg, audio/wav, application/ogg, video/mp4, video/webm, text/plain, application/octet-stream: list one of those (text/plain is any text, such as CSV, JSON or HTML, so check the rest in Validate)`, false},
 		{"an Accept of a major type bites cannot tell", func(a *bites.App) { here(); a.Post("/x", ok[MPAccept5], bites.MaxBody(1<<20)) },
-			`POST /x: MPAccept5.Body.Value.Cover: badAccept5.Accept returns "font/*"; the content of a file is checked, and bites can tell only image/png, image/jpeg, image/gif, image/webp, image/bmp, image/x-icon, image/avif, image/heic, application/pdf, application/zip, application/gzip, audio/mpeg, audio/wav, application/ogg, video/mp4, video/webm, text/plain, application/octet-stream: list one of those (text/plain is any text, such as CSV, JSON or HTML, so check the rest in Validate)`, false},
+			`POST /x: MPAccept5.Form.Cover: badAccept5.Accept returns "font/*"; the content of a file is checked, and bites can tell only image/png, image/jpeg, image/gif, image/webp, image/bmp, image/x-icon, image/avif, image/heic, application/pdf, application/zip, application/gzip, audio/mpeg, audio/wav, application/ogg, video/mp4, video/webm, text/plain, application/octet-stream: list one of those (text/plain is any text, such as CSV, JSON or HTML, so check the rest in Validate)`, false},
 		{"a Dimensions that is not func() bites.Dimensions", func(a *bites.App) { here(); a.Post("/x", ok[MPDimsSig], bites.MaxBody(1<<20)) },
-			"POST /x: MPDimsSig.Body.Value.Cover: badDimsSig.Dimensions is func() int; it must be func() bites.Dimensions, the pixels an image may have", false},
+			"POST /x: MPDimsSig.Form.Cover: badDimsSig.Dimensions is func() int; it must be func() bites.Dimensions, the pixels an image may have", false},
 		{"a Dimensions with no maximum", func(a *bites.App) { here(); a.Post("/x", ok[MPDimsZero], bites.MaxBody(1<<20)) },
-			"POST /x: MPDimsZero.Body.Value.Cover: badDimsZero.Dimensions returns MaxWidth 0 and MaxHeight 0; both are the most pixels an image may have, and both are needed because a small file can declare a huge image (a decompression bomb)", false},
+			"POST /x: MPDimsZero.Form.Cover: badDimsZero.Dimensions returns MaxWidth 0 and MaxHeight 0; both are the most pixels an image may have, and both are needed because a small file can declare a huge image (a decompression bomb)", false},
 		{"a Dimensions with a minimum over its maximum", func(a *bites.App) { here(); a.Post("/x", ok[MPDimsMin], bites.MaxBody(1<<20)) },
-			"POST /x: MPDimsMin.Body.Value.Cover: badDimsMin.Dimensions returns MinWidth 101, MinHeight 0, MaxWidth 100 and MaxHeight 100; a minimum is zero or more and at most its maximum", false},
+			"POST /x: MPDimsMin.Form.Cover: badDimsMin.Dimensions returns MinWidth 101, MinHeight 0, MaxWidth 100 and MaxHeight 100; a minimum is zero or more and at most its maximum", false},
 		{"a Dimensions with no Accept", func(a *bites.App) { here(); a.Post("/x", ok[MPDimsNone], bites.MaxBody(1<<20)) },
-			"POST /x: MPDimsNone.Body.Value.Cover: badDimsNone.Dimensions needs badDimsNone.Accept to list only image/png, image/jpeg and image/gif, the formats whose size the standard library reads (image/webp is not among them)", false},
+			"POST /x: MPDimsNone.Form.Cover: badDimsNone.Dimensions needs badDimsNone.Accept to list only image/png, image/jpeg and image/gif, the formats whose size the standard library reads (image/webp is not among them)", false},
 		{"a Dimensions with an Accept the standard library cannot measure", func(a *bites.App) { here(); a.Post("/x", ok[MPDimsWebp], bites.MaxBody(1<<20)) },
-			"POST /x: MPDimsWebp.Body.Value.Cover: badDimsWebp.Dimensions needs badDimsWebp.Accept to list only image/png, image/jpeg and image/gif, the formats whose size the standard library reads (image/webp is not among them)", false},
+			"POST /x: MPDimsWebp.Form.Cover: badDimsWebp.Dimensions needs badDimsWebp.Accept to list only image/png, image/jpeg and image/gif, the formats whose size the standard library reads (image/webp is not among them)", false},
 		{"an Accept with no entry", func(a *bites.App) { here(); a.Post("/x", ok[MPAccept2], bites.MaxBody(1<<20)) },
-			"POST /x: MPAccept2.Body.Value.Cover: badAccept2.Accept returns an empty list; an entry is a media type such as image/png or image/*", false},
+			"POST /x: MPAccept2.Form.Cover: badAccept2.Accept returns an empty list; an entry is a media type such as image/png or image/*", false},
 		{"an Accept of */*", func(a *bites.App) { here(); a.Post("/x", ok[MPAccept3], bites.MaxBody(1<<20)) },
-			`POST /x: MPAccept3.Body.Value.Cover: badAccept3.Accept returns "*/*"; an entry is a media type such as image/png or image/*`, false},
+			`POST /x: MPAccept3.Form.Cover: badAccept3.Accept returns "*/*"; an entry is a media type such as image/png or image/*`, false},
 		{"a MaxSize of zero", func(a *bites.App) { here(); a.Post("/x", ok[MPSize0], bites.MaxBody(1<<20)) },
-			"POST /x: MPSize0.Body.Value.Cover: badSize0.MaxSize returns 0; it is the most bytes of the file, and at most MaxBody", false},
+			"POST /x: MPSize0.Form.Cover: badSize0.MaxSize returns 0; it is the most bytes of the file, and at most MaxBody", false},
 		{"a MaxSize over MaxBody", func(a *bites.App) { here(); a.Post("/x", ok[MPSizeBig], bites.MaxBody(1<<20)) },
-			"POST /x: MPSizeBig.Body.Value.Cover: badSizeBig.MaxSize returns 2097152; it is the most bytes of the file, and at most MaxBody", false},
+			"POST /x: MPSizeBig.Form.Cover: badSizeBig.MaxSize returns 2097152; it is the most bytes of the file, and at most MaxBody", false},
 		{"a MaxSize that is not func() int64", func(a *bites.App) { here(); a.Post("/x", ok[MPSizeType], bites.MaxBody(1<<20)) },
-			"POST /x: MPSizeType.Body.Value.Cover: badSizeType.MaxSize is func() int; it must be func() int64, the most bytes of the file", false},
+			"POST /x: MPSizeType.Form.Cover: badSizeType.MaxSize is func() int; it must be func() int64, the most bytes of the file", false},
 		{"a file type with fields besides the FormFile", func(a *bites.App) { here(); a.Post("/x", ok[MPExtra], bites.MaxBody(1<<20)) },
-			"POST /x: MPExtra.Body.Value.Cover is a extraFile with fields besides the embedded FormFile; a file type is a FormFile or a struct whose only field is an embedded FormFile", false},
-		{"a Multipart with more than 8 lists", func(a *bites.App) { here(); a.Post("/x", ok[MPNineLists], bites.MaxBody(1<<20)) },
-			"POST /x: MPNineLists.Body.Value.I has more than 8 lists", false},
-		{"a Multipart and an Upload in one Input", func(a *bites.App) { here(); a.Post("/x", ok[MPAndUpload], bites.MaxBody(1<<20)) },
-			"POST /x: MPAndUpload holds a Multipart and an Upload; a request body is read one way", false},
-		{"an Upload Body and a Multipart in one Input", func(a *bites.App) { here(); a.Post("/x", ok[UploadAndMP], bites.MaxBody(1<<20)) },
-			"POST /x: UploadAndMP holds a Multipart and an Upload; a request body is read one way", false},
-		{"a Multipart as a field of a JSON body", func(a *bites.App) { here(); a.Post("/x", ok[MPInJSON], bites.MaxBody(1<<20)) },
-			"POST /x: MPInJSON.Body holds a Multipart; a Multipart is the whole Body, read as a form, not a field of a JSON body", false},
-		{"a list of Multipart as the Body", func(a *bites.App) { here(); a.Post("/x", ok[MPInSlice], bites.MaxBody(1<<20)) },
-			"POST /x: MPInSlice.Body holds a Multipart; a Multipart is the whole Body, read as a form, not a field of a JSON body", false},
+			"POST /x: MPExtra.Form.Cover is a extraFile with fields besides the embedded FormFile; a file type is a FormFile or a struct whose only field is an embedded FormFile", false},
+		{"a multipart Form with more than 8 lists", func(a *bites.App) { here(); a.Post("/x", ok[MPNineLists], bites.MaxBody(1<<20)) },
+			"POST /x: MPNineLists.Form.I has more than 8 lists", false},
+		{"a Form and an Upload in one Input", func(a *bites.App) { here(); a.Post("/x", ok[MPAndUpload], bites.MaxBody(1<<20)) },
+			"POST /x: MPAndUpload holds a Form and an Upload; a request body is read one way", false},
 		{"a negative UploadMemory in WithLimits is refused naming the field", func(*bites.App) { here(); bites.New(bites.WithLimits(bites.Limits{UploadMemory: -1})) },
 			"WithLimits: Limits.UploadMemory is -1, which is not a limit: a limit cannot be switched off, so give a positive number of bytes, or zero for the default of 32 MiB", false},
 		{"a negative MaxFieldBytes in WithLimits is refused naming the field", func(*bites.App) { here(); bites.New(bites.WithLimits(bites.Limits{MaxFieldBytes: -1})) },
@@ -1605,15 +1659,13 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 		{"a WebSocket route whose Input has a Body", func(a *bites.App) { here(); a.WebSocket("/x", wsHandler[BodyOnGet, wsOut, wsMsg]) },
 			"WebSocket /x: BodyOnGet.Body is a Body section, but a GET route has no request body", false},
 		{"a WebSocket route whose Input asks for a type no Provider covers", func(a *bites.App) { here(); a.WebSocket("/x", wsHandler[WithAuth, wsOut, wsMsg]) },
-			"WebSocket /x: WithAuth.Auth is not a section (Path, Query, Header, Cookie or Body), and no Provider of string covers this route", false},
+			"WebSocket /x: WithAuth.Auth is not a section (Path, Query, Header, Cookie, Form or Body), and no Provider of string covers this route", false},
 		{"a Socket that sends a status wrapper", func(a *bites.App) { here(); a.WebSocket("/x", wsHandler[Empty, bites.OK[wsOut], wsMsg]) },
 			"WebSocket /x: the handler's Socket sends OK[github.com/nevindra/bites_test.wsOut], one of the framework's response types; a WebSocket message is a plain value, written as JSON (or []byte, written as a binary frame), and has no status or headers", false},
 		{"a Socket that sends a channel", func(a *bites.App) { here(); a.WebSocket("/x", wsHandler[Empty, chan int, wsMsg]) },
 			"WebSocket /x: the Socket's message type cannot be written as JSON: chan int: a field of kind chan cannot be encoded", false},
 		{"an Inbox whose message is a number", func(a *bites.App) { here(); a.WebSocket("/x", wsHandler[Empty, wsOut, int]) },
 			"WebSocket /x: the Inbox's message type is int; a message is a struct, slice or map (read as JSON), []byte or Raw[T]", false},
-		{"an Inbox whose message is a Form", func(a *bites.App) { here(); a.WebSocket("/x", wsHandler[Empty, wsOut, bites.Form[wsMsg]]) },
-			"WebSocket /x: the Inbox's message type holds Form[github.com/nevindra/bites_test.wsMsg], which is a kind of request body; a message is JSON, []byte or Raw[T]", false},
 		{"an Inbox whose message holds an Upload", func(a *bites.App) { here(); a.WebSocket("/x", wsHandler[Empty, wsOut, UploadInJSON]) },
 			"WebSocket /x: the Inbox's message type holds UploadInJSON, which is a kind of request body; a message is JSON, []byte or Raw[T]", false},
 		{"an Inbox whose message has a channel field", func(a *bites.App) { here(); a.WebSocket("/x", wsHandler[Empty, wsOut, struct{ C chan int }]) },
@@ -1792,63 +1844,39 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			bites.NewMetrics(at(bites.MetricsOptions{MaxSeries: -1}))
 		},
 			"NewMetrics: MaxSeries is -1, which is not a limit: give a positive number of series, or zero for the default of 10,000", false},
-		{"NewTopic with an empty name is refused at construction", func(*bites.App) {
-			bites.NewTopic[User]("", at(refusalBroker{}), bites.TopicOptions{})
+		{"realtime.NewSocketOwners with an empty name is refused at construction", func(*bites.App) {
+			realtime.NewSocketOwners("", at(refusalBroker{}), realtime.SocketOwnersOptions{})
 		},
-			`NewTopic: the name is empty: give the name every instance uses for this topic, such as "room.7"`, false},
-		{"NewTopic with a nil broker is refused at construction", func(*bites.App) {
+			`realtime.NewSocketOwners: the name is empty: give the name every instance uses for these orders, such as "signout"`, false},
+		{"realtime.NewSocketOwners with a nil broker is refused at construction", func(*bites.App) {
 			here()
-			bites.NewTopic[User]("room.1", nil, bites.TopicOptions{})
+			realtime.NewSocketOwners("signout", nil, realtime.SocketOwnersOptions{})
 		},
-			`NewTopic "room.1": the broker is nil: give the Broker this topic publishes through, or use a zero bites.Topic[Out] for a topic of this process only`, false},
-		{"NewTopic with a negative MaxPayload is refused at construction", func(*bites.App) {
+			`realtime.NewSocketOwners "signout": the broker is nil: give the Broker the orders travel through, realtime.NewLocalBroker() for an application of one process`, false},
+		{"realtime.NewSocketOwners with a name the broker does not carry is refused at construction", func(*bites.App) {
 			here()
-			bites.NewTopic[User]("room.1", refusalBroker{}, bites.TopicOptions{MaxPayload: -1})
+			realtime.NewSocketOwners("signout", refusalBroker{reject: "the name is over 63 bytes"}, realtime.SocketOwnersOptions{})
 		},
-			`NewTopic "room.1": MaxPayload is -1, which is not a limit: give a positive number of bytes, or zero for 1 MiB`, false},
-		{"NewTopic with a name the broker does not carry is refused at construction", func(*bites.App) {
+			`realtime.NewSocketOwners "signout": the broker does not carry this name: the name is over 63 bytes`, false},
+		{"realtime.NewTopics with an empty prefix is refused at construction", func(*bites.App) {
+			realtime.NewTopics[User]("", at(refusalBroker{}), realtime.TopicsOptions[User]{})
+		},
+			`realtime.NewTopics: the prefix is empty: give the start every instance puts before a key, such as "room.", so the names of this family are not those of another`, false},
+		{"realtime.NewTopics with a nil broker is refused at construction", func(*bites.App) {
 			here()
-			bites.NewTopic[User]("room.1", refusalBroker{reject: "the name is over 63 bytes"}, bites.TopicOptions{})
+			realtime.NewTopics[User]("room.", nil, realtime.TopicsOptions[User]{})
 		},
-			`NewTopic "room.1": the broker does not carry this name: the name is over 63 bytes`, false},
-		{"NewTopic with a message type that cannot be encoded is refused at construction", func(*bites.App) {
+			`realtime.NewTopics "room.": the broker is nil: give the Broker this family publishes through, realtime.NewLocalBroker() for an application of one process`, false},
+		{"realtime.NewTopics with a negative MaxPayload is refused at construction", func(*bites.App) {
 			here()
-			bites.NewTopic[struct{ C chan int }]("room.1", refusalBroker{}, bites.TopicOptions{})
+			realtime.NewTopics[User]("room.", refusalBroker{}, realtime.TopicsOptions[User]{MaxPayload: -1})
 		},
-			`NewTopic "room.1": the message type struct { C chan int } cannot be sent through a broker: struct { C chan int }.C: a field of kind chan cannot be encoded: use a type a Socket can send, without channel or function fields`, false},
-		{"NewSocketOwners with an empty name is refused at construction", func(*bites.App) {
-			bites.NewSocketOwners("", at(refusalBroker{}), bites.SocketOwnersOptions{})
-		},
-			`NewSocketOwners: the name is empty: give the name every instance uses for these orders, such as "signout"`, false},
-		{"NewSocketOwners with a nil broker is refused at construction", func(*bites.App) {
+			`realtime.NewTopics "room.": MaxPayload is -1, which is not a limit: give a positive number of bytes, or zero for 1 MiB`, false},
+		{"realtime.NewTopics with a message type that cannot be encoded is refused at construction", func(*bites.App) {
 			here()
-			bites.NewSocketOwners("signout", nil, bites.SocketOwnersOptions{})
+			realtime.NewTopics[struct{ C chan int }]("room.", refusalBroker{}, realtime.TopicsOptions[struct{ C chan int }]{})
 		},
-			`NewSocketOwners "signout": the broker is nil: give the Broker the orders travel through, or use a zero bites.SocketOwners for sockets of this process only`, false},
-		{"NewSocketOwners with a name the broker does not carry is refused at construction", func(*bites.App) {
-			here()
-			bites.NewSocketOwners("signout", refusalBroker{reject: "the name is over 63 bytes"}, bites.SocketOwnersOptions{})
-		},
-			`NewSocketOwners "signout": the broker does not carry this name: the name is over 63 bytes`, false},
-		{"NewTopics with an empty prefix is refused at construction", func(*bites.App) {
-			bites.NewTopics[User]("", at(refusalBroker{}), bites.TopicsOptions{})
-		},
-			`NewTopics: the prefix is empty: give the start every instance puts before a key, such as "room.", so the names of this family are not those of another`, false},
-		{"NewTopics with a nil broker is refused at construction", func(*bites.App) {
-			here()
-			bites.NewTopics[User]("room.", nil, bites.TopicsOptions{})
-		},
-			`NewTopics "room.": the broker is nil: give the Broker this family publishes through, or use a zero bites.Topics[Out] for a family of this process only`, false},
-		{"NewTopics with a negative MaxPayload is refused at construction", func(*bites.App) {
-			here()
-			bites.NewTopics[User]("room.", refusalBroker{}, bites.TopicsOptions{MaxPayload: -1})
-		},
-			`NewTopics "room.": MaxPayload is -1, which is not a limit: give a positive number of bytes, or zero for 1 MiB`, false},
-		{"NewTopics with a message type that cannot be encoded is refused at construction", func(*bites.App) {
-			here()
-			bites.NewTopics[struct{ C chan int }]("room.", refusalBroker{}, bites.TopicsOptions{})
-		},
-			`NewTopics "room.": the message type struct { C chan int } cannot be sent through a broker: struct { C chan int }.C: a field of kind chan cannot be encoded: use a type a Socket can send, without channel or function fields`, false},
+			`realtime.NewTopics "room.": the message type struct { C chan int } cannot be sent through a broker: struct { C chan int }.C: a field of kind chan cannot be encoded: use a type a Socket can send, without channel or function fields`, false},
 		{"ServeMetrics with a nil Metrics", func(a *bites.App) { here(); a.ServeMetrics("/metrics", nil) },
 			"ServeMetrics /metrics: the Metrics is nil: make one with NewMetrics and give the same one to WithObserver", false},
 		{"ServeMetrics at a path with no slash", func(a *bites.App) { here(); a.ServeMetrics("metrics", bites.NewMetrics()) },
@@ -2177,7 +2205,7 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 		{"Decompress with a nil Decoder", func(a *bites.App) { here(); a.Post("/x", ok[BodyPtrFree], bites.Decompress(nil)) },
 			"POST /x: Decompress: Decoders[0] is nil", false},
 		{"Decompress on an Upload route", func(a *bites.App) { here(); a.Post("/x", ok[UploadBody], bites.Decompress(), bites.MaxBody(1<<20)) },
-			"POST /x: UploadBody.Body is read as a stream, which the framework does not decode, but the route is given Decompress: a compressed Multipart, Upload or BodyReader body is not supported, so drop Decompress from this route (an app-wide WithDecompression leaves such a route alone)", false},
+			"POST /x: UploadBody.Body is read as a stream, which the framework does not decode, but the route is given Decompress: a compressed multipart Form, Upload or BodyReader body is not supported, so drop Decompress from this route (an app-wide WithDecompression leaves such a route alone)", false},
 		{"WithWebSocketCompression with a negative MinSize", func(*bites.App) {
 			here()
 			bites.New(bites.WithWebSocketCompression(bites.WebSocketCompression{MinSize: -1}))
@@ -2553,8 +2581,10 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			"GET /x/{id}: Policy: the dependency Path is a section a policy cannot read; a policy reads a Header, a Cookie or (on a route a browser opens without headers) a Query section, and the path and the body are the Input's, decoded after the policy has allowed the request: a check that needs the resource the route loads (its owner) belongs in the handler, which returns Forbidden", false},
 		{"a Body section in a policy's dependencies is refused", func(a *bites.App) { here(); a.Post("/x", ok[Empty], bites.Policy(bodyPolicy)) },
 			"POST /x: Policy: the dependency Body is a section a policy cannot read; a policy reads a Header, a Cookie or (on a route a browser opens without headers) a Query section, and the path and the body are the Input's, decoded after the policy has allowed the request: a check that needs the resource the route loads (its owner) belongs in the handler, which returns Forbidden", false},
+		{"a Form section in a policy's dependencies is refused", func(a *bites.App) { here(); a.Post("/x", ok[Empty], bites.Policy(formPolicy)) },
+			"POST /x: Policy: the dependency Form is a section a policy cannot read; a policy reads a Header, a Cookie or (on a route a browser opens without headers) a Query section, and the path and the body are the Input's, decoded after the policy has allowed the request: a check that needs the resource the route loads (its owner) belongs in the handler, which returns Forbidden", false},
 		{"a Query section in a policy's dependencies on a route a browser sends headers to is refused", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.Policy(queryPolicy)) },
-			"GET /x: Empty: Policy (at refusal_test.go:%[1]d) reads a Query section, which a policy may read only on a route a browser opens without headers of its own, a WebSocket route or one that answers SSE or Events: elsewhere send the value in a header, or ask for it in the Input\n\tregistered at refusal_test.go:%[1]d", true},
+			"GET /x: Empty: Policy (at refusal_test.go:%[1]d) reads a Query section, which a policy may read only on a route a browser opens without headers of its own, a WebSocket route or one that answers Events: elsewhere send the value in a header, or ask for it in the Input\n\tregistered at refusal_test.go:%[1]d", true},
 		{"a policy whose dependencies are not a struct is refused", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.Policy(intPolicy)) },
 			"GET /x: Policy: the policy's dependencies are int; they must be a struct whose fields are the provided types it needs, or struct{} when it needs none", false},
 		{"an unexported dependency of a policy is refused", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.Policy(hiddenPolicy)) },
@@ -2646,8 +2676,8 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			"GET /x: Returns[interface {}] names an interface; declare the concrete types the handler returns", false},
 		{"a Returns of a type that cannot be written as JSON", func(a *bites.App) { here(); a.Get("/x", anyOut, bites.Returns[chan int]()) },
 			"GET /x: Returns[chan int]: the output type cannot be written as JSON: chan int: a field of kind chan cannot be encoded", false},
-		{"a Returns of a stream on a HEAD route", func(a *bites.App) { here(); a.Head("/x", anyOut, bites.Returns[bites.SSE]()) },
-			"HEAD /x: Returns[bites.SSE]: a HEAD route cannot return a stream: its answer has no body to stream", false},
+		{"a Returns of a stream on a HEAD route", func(a *bites.App) { here(); a.Head("/x", anyOut, bites.Returns[bites.Events[string]]()) },
+			"HEAD /x: Returns[bites.Events[string]]: a HEAD route cannot return a stream: its answer has no body to stream", false},
 		{"a Returns on a WebSocket route", func(a *bites.App) { here(); a.WebSocket("/x", wsOK, bites.Returns[User]()) },
 			"WebSocket /x: Returns lists the answers of a handler that returns an interface, but a WebSocket handler returns an Inbox and answers 101: its messages are the Socket's and the Inbox's types", false},
 		{"a OneOf variant that cannot be written as JSON", func(a *bites.App) { here(); a.Get("/x", outOf[bites.OneOf2[chan int, User]]) },
@@ -2660,8 +2690,8 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			"GET /x: variant A of the OneOf2 is *bites_test.User, a pointer: name bites_test.User, which the OneOf holds by value", false},
 		{"a OneOf variant that is an interface", func(a *bites.App) { here(); a.Get("/x", outOf[bites.OneOf2[User, any]]) },
 			"GET /x: variant B of the OneOf2 is interface {}, an interface: a OneOf names the concrete types the handler returns", false},
-		{"a OneOf variant that is a stream on a HEAD route", func(a *bites.App) { here(); a.Head("/x", outOf[bites.OneOf2[bites.NoContent, bites.SSE]]) },
-			"HEAD /x: variant B of the OneOf2, bites.SSE: a HEAD route cannot return a stream: its answer has no body to stream", false},
+		{"a OneOf variant that is a stream on a HEAD route", func(a *bites.App) { here(); a.Head("/x", outOf[bites.OneOf2[bites.NoContent, bites.Events[string]]]) },
+			"HEAD /x: variant B of the OneOf2, bites.Events[string]: a HEAD route cannot return a stream: its answer has no body to stream", false},
 		{"a Returns on a route whose output is a OneOf", func(a *bites.App) { here(); a.Get("/x", outOf[bites.OneOf2[User, Empty]], bites.Returns[User]()) },
 			"GET /x: Returns[bites_test.User] is given, but the handler returns a OneOf2, whose type arguments already say what it may return: drop the Returns", false},
 		{"a Returns of a OneOf", func(a *bites.App) { here(); a.Get("/x", anyOut, bites.Returns[bites.OneOf2[User, Empty]]()) },
@@ -2744,7 +2774,7 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 		{"SendsHeader with Content-Type", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.SendsHeader[string]("content-type", "d")) },
 			"GET /x: SendsHeader is given Content-Type, which the media type of the answer states: use MediaType", false},
 		{"SendsHeader with Location", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.SendsHeader[string]("Location", "d")) },
-			"GET /x: SendsHeader is given Location, which SetsLocation states for a Created and a redirect states by itself: use SetsLocation", false},
+			"GET /x: SendsHeader is given Location, which the answer's type states: return a Created (bites.CreatedAt), an Accepted with its Location, or a redirect", false},
 		{"SendsHeader with no description", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.SendsHeader[int]("X-Total-Count", " ")) },
 			`GET /x: SendsHeader X-Total-Count has no description: say what the header means to a client, as SendsHeader[int]("X-Total-Count", "...")`, false},
 		{"SendsHeader with one header twice", func(a *bites.App) {
@@ -2785,16 +2815,6 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			"POST /x: the API description cannot describe the Body: exStaleDeprecation.DeprecatedFields names Nmae, which is not a field of exStaleDeprecation on the wire (its fields: Name)", false},
 		{"DeprecatedFields naming a field a Query does not have", func(a *bites.App) { here(); a.Get("/x", docEcho[struct{ Query exStaleSection }, bites.NoContent]) },
 			"GET /x: struct { Query bites_test.exStaleSection }.Query.DeprecatedFields names Nmae, which is not a field of exStaleSection (its fields: Name)", false},
-		{"SetsLocation given to a group", func(a *bites.App) { here(); a.Group("/g", bites.SetsLocation()) },
-			`group "/g": SetsLocation is given to a group, but only some of its routes may return a Created: give it to each route that does`, false},
-		{"SetsLocation on a route that cannot return a Created", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.SetsLocation()) },
-			"GET /x: SetsLocation is given, but the handler returns struct {}, which cannot be a Created: only a Created has a Location the handler may leave empty", false},
-		{"SetsLocation on a WebSocket route", func(a *bites.App) { here(); a.WebSocket("/x", wsOK, bites.SetsLocation()) },
-			"WebSocket /x: SetsLocation is given to a WebSocket route, which answers 101 and has no Created to carry a Location", false},
-		{"SetsLocation on a Static route", func(a *bites.App) {
-			a.Static("/s", at(bites.Static{FS: fstest.MapFS{}}), bites.SetsLocation())
-		},
-			"Static /s: SetsLocation is given to a static route, which answers files and has no Created to carry a Location", false},
 		{"a nil option in Options", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.Options(bites.Tag("t"), nil)) },
 			"GET /x: Options: option 2 is nil", false},
 		{"a Summary inside an Options given to a group", func(a *bites.App) { here(); a.Group("/g", bites.Options(bites.Tag("t"), bites.Summary("s"))) },
@@ -2819,7 +2839,7 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			a.Provide(atFirst(customWho))
 			a.Get(at("/x"), maybeWho)
 		},
-			"GET /x: MaybeWho.P is not a section (Path, Query, Header, Cookie or Body), and no Provider of Opt[Principal] covers this route; the Provider of Principal (at refusal_test.go:%[2]d) does not read a credential the framework knows, so it has no optional form: make it with BearerAuth, BasicAuth, APIKeyAuth, CustomAuth or AnyAuth, or provide Opt[Principal] itself\n\tregistered at refusal_test.go:%[1]d", true},
+			"GET /x: MaybeWho.P is not a section (Path, Query, Header, Cookie, Form or Body), and no Provider of Opt[Principal] covers this route; the Provider of Principal (at refusal_test.go:%[2]d) does not read a credential the framework knows, so it has no optional form: make it with BearerAuth, BasicAuth, APIKeyAuth, CustomAuth or AnyAuth, or provide Opt[Principal] itself\n\tregistered at refusal_test.go:%[1]d", true},
 		{"a route that needs a credential and the same one as optional", func(a *bites.App) {
 			a.Provide(bites.BearerAuth(verifyToken))
 			a.Get(at("/x"), ok[BothWho])
@@ -2858,9 +2878,9 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 		{"a default that is not a value of its type", func(a *bites.App) { here(); a.Get("/x", ok[DefIntIn]) },
 			"GET /x: DefIntIn.Query.N has the default \"ten\", which its own type refuses: expected an integer", false},
 		{"a Defaults method on a JSON Body", func(a *bites.App) { here(); a.Post("/x", ok[DefBodyIn]) },
-			"POST /x: DefBodyIn.Body: defBodyType has a Defaults method, but a JSON Body does not read it: use Opt[T] and Or in the handler, or a Form[T], whose fields are read like a Query", false},
+			"POST /x: DefBodyIn.Body: defBodyType has a Defaults method, but a JSON Body does not read it: use Opt[T] and Or in the handler, or a Form section, whose fields are read like a Query", false},
 		{"a Defaults method on a type nested in a JSON Body", func(a *bites.App) { here(); a.Post("/x", ok[DefNestedIn]) },
-			"POST /x: DefNestedIn.Body: defInnerBody has a Defaults method, but a JSON Body does not read it: use Opt[T] and Or in the handler, or a Form[T], whose fields are read like a Query", false},
+			"POST /x: DefNestedIn.Body: defInnerBody has a Defaults method, but a JSON Body does not read it: use Opt[T] and Or in the handler, or a Form section, whose fields are read like a Query", false},
 		{"a section field description that names no field", func(a *bites.App) { here(); a.Get("/x", ok[TypoQueryIn]) },
 			"GET /x: TypoQueryIn.Query.Descriptions names Pag, which is not a field of typoQuery (its fields: Page)", false},
 		{"two paths that differ only in their wildcard names", func(a *bites.App) {
@@ -2991,42 +3011,46 @@ func TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testin
 			bites.Every("purge", time.Minute, svcNoop, bites.EveryOptions{}, bites.EveryOptions{AtStart: true})
 		},
 			`bites.Every("purge"): 2 options values were given; give one EveryOptions`, false},
-		{"a Cron with no name is refused", func(*bites.App) { here(); bites.Cron("", "@daily", time.UTC, svcNoop) },
+		{"a Cron with no name is refused", func(*bites.App) { here(); bites.Cron("", "CRON_TZ=UTC @daily", svcNoop) },
 			`bites.Cron: the name is empty or has a space, a quote or a control character: give the word the log and the errors call this job by, such as "nightly-report"`, false},
-		{"a Cron with a nil fn is refused", func(*bites.App) { here(); bites.Cron("report", "@daily", time.UTC, nil) },
+		{"a Cron with a nil fn is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC @daily", nil) },
 			`bites.Cron("report"): fn is nil: give the function called at each time of the schedule`, false},
-		{"a Cron with no time zone is refused", func(*bites.App) { here(); bites.Cron("report", "@daily", nil, svcNoop) },
-			`bites.Cron("report"): the time zone is nil: give the place the times are read in, such as time.UTC or the result of time.LoadLocation("Asia/Jakarta"); a zone is never assumed`, false},
-		{"a Cron in time.Local is refused", func(*bites.App) { here(); bites.Cron("report", "@daily", time.Local, svcNoop) },
-			`bites.Cron("report"): the time zone is time.Local, the machine's own: two machines of one app would run the job at different times; name the place, such as time.LoadLocation("Asia/Jakarta"), or give time.UTC`, false},
-		{"a Cron with an empty spec is refused", func(*bites.App) { here(); bites.Cron("report", "", time.UTC, svcNoop) },
-			`bites.Cron("report"): spec "" is not a schedule: the spec is empty: give five fields (minute hour day-of-month month day-of-week) such as "30 2 * * *", or a shortcut such as "@daily"`, false},
-		{"a Cron with four fields is refused", func(*bites.App) { here(); bites.Cron("report", "0 9 * *", time.UTC, svcNoop) },
-			`bites.Cron("report"): spec "0 9 * *" is not a schedule: it has 4 fields, want 5 (minute hour day-of-month month day-of-week)`, false},
-		{"a Cron with a seconds field is refused", func(*bites.App) { here(); bites.Cron("report", "0 0 9 * * *", time.UTC, svcNoop) },
-			`bites.Cron("report"): spec "0 0 9 * * *" is not a schedule: it has 6 fields, want 5 (minute hour day-of-month month day-of-week): a sixth field for seconds is not supported, the smallest step is a minute; use bites.Every for a shorter interval`, false},
-		{"a Cron with an hour out of range is refused naming the field", func(*bites.App) { here(); bites.Cron("report", "0 25 * * *", time.UTC, svcNoop) },
-			`bites.Cron("report"): spec "0 25 * * *" is not a schedule: hour "25": 25 is outside 0-23`, false},
-		{"a Cron with a step of zero is refused", func(*bites.App) { here(); bites.Cron("report", "*/0 * * * *", time.UTC, svcNoop) },
-			`bites.Cron("report"): spec "*/0 * * * *" is not a schedule: minute "*/0": the step: a step of 0 does nothing: give 1 or more`, false},
-		{"a Cron with a step on a single number is refused with the range to write", func(*bites.App) { here(); bites.Cron("report", "5/15 * * * *", time.UTC, svcNoop) },
-			`bites.Cron("report"): spec "5/15 * * * *" is not a schedule: minute "5/15": a step needs a range or *: write 5-59/15`, false},
-		{"a Cron with a range that runs backwards is refused", func(*bites.App) { here(); bites.Cron("report", "0 22-2 * * *", time.UTC, svcNoop) },
-			`bites.Cron("report"): spec "0 22-2 * * *" is not a schedule: hour "22-2": the range 22-2 runs backwards: write it as two ranges, such as 22-23,0-2`, false},
-		{"a Cron with a month that is not a name is refused", func(*bites.App) { here(); bites.Cron("report", "0 0 1 july *", time.UTC, svcNoop) },
-			`bites.Cron("report"): spec "0 0 1 july *" is not a schedule: month "july": "july" is not a number or a three-letter name such as "feb"`, false},
-		{"a Cron with ? is refused", func(*bites.App) { here(); bites.Cron("report", "0 0 ? * *", time.UTC, svcNoop) },
-			`bites.Cron("report"): spec "0 0 ? * *" is not a schedule: day of month "?": ? is not supported: write * for any value`, false},
-		{"a Cron with L is refused", func(*bites.App) { here(); bites.Cron("report", "0 0 L * *", time.UTC, svcNoop) },
-			`bites.Cron("report"): spec "0 0 L * *" is not a schedule: day of month "L": "L" is not supported: the last day, the nearest weekday and the nth weekday are not part of the syntax`, false},
-		{"a Cron with @every is refused pointing at Every", func(*bites.App) { here(); bites.Cron("report", "@every 5m", time.UTC, svcNoop) },
-			`bites.Cron("report"): spec "@every 5m" is not a schedule: @every is not a cron spec: an interval is bites.Every(name, interval, fn), which has no clock time to line up and so cannot share one run between instances`, false},
-		{"a Cron with @reboot is refused", func(*bites.App) { here(); bites.Cron("report", "@reboot", time.UTC, svcNoop) },
-			`bites.Cron("report"): spec "@reboot" is not a schedule: @reboot is not supported: a job at start is bites.EveryOptions{AtStart: true} on bites.Every, or a bites.Service Start`, false},
-		{"a Cron with an unknown shortcut is refused listing the shortcuts", func(*bites.App) { here(); bites.Cron("report", "@fortnightly", time.UTC, svcNoop) },
-			`bites.Cron("report"): spec "@fortnightly" is not a schedule: "@fortnightly" is not a shortcut: the shortcuts are @yearly, @annually, @monthly, @weekly, @daily, @midnight and @hourly, each alone`, false},
-		{"a Cron that never matches a date is refused", func(*bites.App) { here(); bites.Cron("report", "0 0 31 2 *", time.UTC, svcNoop) },
-			`bites.Cron("report"): spec "0 0 31 2 *" is not a schedule: it never matches a date: day 31 is not in month 2, so no day of any year qualifies; check the day-of-month and month fields`, false},
+		{"a Cron whose spec names no time zone is refused showing the spec with one", func(*bites.App) { here(); bites.Cron("report", "30 2 * * *", svcNoop) },
+			`bites.Cron("report"): spec "30 2 * * *" is not a schedule: it names no time zone: start it with one, such as "CRON_TZ=Asia/Jakarta 30 2 * * *" or "CRON_TZ=UTC 30 2 * * *"; a zone is never assumed, because the machine's own is a different schedule on another machine`, false},
+		{"a Cron in Local is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=Local @daily", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=Local @daily" is not a schedule: the time zone is Local, the machine's own: two machines of one app would run the job at different times; name the place, such as "CRON_TZ=Asia/Jakarta @daily", or UTC`, false},
+		{"a Cron with an empty time zone is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ= @daily", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ= @daily" is not a schedule: the time zone after CRON_TZ= is empty: name a place, such as "CRON_TZ=Asia/Jakarta @daily", or UTC`, false},
+		{"a Cron with a time zone that does not load is refused naming zoneinfo", func(*bites.App) { here(); bites.Cron("report", "TZ=Mars/Olympus @daily", svcNoop) },
+			`bites.Cron("report"): spec "TZ=Mars/Olympus @daily" is not a schedule: the time zone "Mars/Olympus" cannot be loaded (unknown time zone Mars/Olympus): check its spelling against the IANA names, such as Asia/Jakarta; if it is spelled right the machine has no zoneinfo, so import _ "time/tzdata" in the main package or build with -tags timetzdata`, false},
+		{"a Cron with an empty spec is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC" is not a schedule: the spec is empty: give five fields (minute hour day-of-month month day-of-week) such as "30 2 * * *", or a shortcut such as "@daily"`, false},
+		{"a Cron with four fields is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC 0 9 * *", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC 0 9 * *" is not a schedule: it has 4 fields, want 5 (minute hour day-of-month month day-of-week)`, false},
+		{"a Cron with a seconds field is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC 0 0 9 * * *", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC 0 0 9 * * *" is not a schedule: it has 6 fields, want 5 (minute hour day-of-month month day-of-week): a sixth field for seconds is not supported, the smallest step is a minute; use bites.Every for a shorter interval`, false},
+		{"a Cron with an hour out of range is refused naming the field", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC 0 25 * * *", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC 0 25 * * *" is not a schedule: hour "25": 25 is outside 0-23`, false},
+		{"a Cron with a step of zero is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC */0 * * * *", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC */0 * * * *" is not a schedule: minute "*/0": the step: a step of 0 does nothing: give 1 or more`, false},
+		{"a Cron with a step on a single number is refused with the range to write", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC 5/15 * * * *", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC 5/15 * * * *" is not a schedule: minute "5/15": a step needs a range or *: write 5-59/15`, false},
+		{"a Cron with a range that runs backwards is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC 0 22-2 * * *", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC 0 22-2 * * *" is not a schedule: hour "22-2": the range 22-2 runs backwards: write it as two ranges, such as 22-23,0-2`, false},
+		{"a Cron with a month that is not a name is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC 0 0 1 july *", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC 0 0 1 july *" is not a schedule: month "july": "july" is not a number or a three-letter name such as "feb"`, false},
+		{"a Cron with ? is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC 0 0 ? * *", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC 0 0 ? * *" is not a schedule: day of month "?": ? is not supported: write * for any value`, false},
+		{"a Cron with L is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC 0 0 L * *", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC 0 0 L * *" is not a schedule: day of month "L": "L" is not supported: the last day, the nearest weekday and the nth weekday are not part of the syntax`, false},
+		{"a Cron with @every is refused pointing at Every", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC @every 5m", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC @every 5m" is not a schedule: @every is not a cron spec: an interval is bites.Every(name, interval, fn), which has no clock time to line up and so cannot share one run between instances`, false},
+		{"a Cron with @reboot is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC @reboot", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC @reboot" is not a schedule: @reboot is not supported: a job at start is bites.EveryOptions{AtStart: true} on bites.Every, or a bites.Service Start`, false},
+		{"a Cron with an unknown shortcut is refused listing the shortcuts", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC @fortnightly", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC @fortnightly" is not a schedule: "@fortnightly" is not a shortcut: the shortcuts are @yearly, @annually, @monthly, @weekly, @daily, @midnight and @hourly, each alone`, false},
+		{"a Cron that never matches a date is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC 0 0 31 2 *", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC 0 0 31 2 *" is not a schedule: it never matches a date: day 31 is not in month 2, so no day of any year qualifies; check the day-of-month and month fields`, false},
 		{"WithGoAwaySpread of zero is refused", func(*bites.App) { here(); bites.New(bites.WithGoAwaySpread(0)) },
 			"WithGoAwaySpread: the window is 0s, which is not a window: give a positive duration such as 10*time.Second, or leave the option out for the default of 3s", false},
 		{"a negative WithGoAwaySpread is refused", func(*bites.App) { here(); bites.New(bites.WithGoAwaySpread(-time.Second)) },

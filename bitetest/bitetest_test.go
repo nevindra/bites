@@ -161,17 +161,17 @@ func TestOpenEventsReadsEachEventAndCommentAsTheAppSendsIt(t *testing.T) {
 	app := bites.New(bites.WithClock(bitetest.NewClock()))
 	app.Public()
 	publish := make(chan string)
-	app.Get("/events", func(context.Context, struct{}) (bites.SSE, error) {
-		return bites.SSE{Func: func(ctx context.Context, e bites.EventWriter) error {
+	app.Get("/events", func(context.Context, struct{}) (bites.Events[string], error) {
+		return bites.Events[string]{Send: func(ctx context.Context, e bites.EventSender[string]) error {
 			if err := e.Comment("ready"); err != nil {
 				return err
 			}
 			for text := range publish {
-				if err := e.Send(bites.Event{ID: "7", Name: "status", Data: text}); err != nil {
+				if err := e.SendEvent(bites.Event{ID: "7", Name: "status"}, text); err != nil {
 					return err
 				}
 			}
-			return e.Send(bites.Event{Retry: 3 * time.Second})
+			return e.SendEvent(bites.Event{Retry: 3 * time.Second}, "")
 		}}, nil
 	})
 	srv := bitetest.Start(t, app)
@@ -180,11 +180,11 @@ func TestOpenEventsReadsEachEventAndCommentAsTheAppSendsIt(t *testing.T) {
 		t.Fatalf("first: %+v", c)
 	}
 	publish <- "paid\nshipped"
-	if ev := events.Next(); ev.ID != "7" || ev.Name != "status" || ev.Data != "paid\nshipped" {
+	if ev := events.Next(); ev.ID != "7" || ev.Name != "status" || ev.Data != `"paid\nshipped"` { // a string's data is its JSON
 		t.Fatalf("%+v", ev)
 	}
 	close(publish)
-	if ev := events.Next(); ev.Retry != 3*time.Second || ev.Data != "" {
+	if ev := events.Next(); ev.Retry != 3*time.Second || ev.Data != `""` {
 		t.Fatalf("%+v", ev)
 	}
 	if _, err := events.TryNext(0); err != io.EOF {
@@ -195,8 +195,8 @@ func TestOpenEventsReadsEachEventAndCommentAsTheAppSendsIt(t *testing.T) {
 func TestOpenEventsOnAnAnswerThatIsNotAStreamFailsTheTestWithItsStatus(t *testing.T) {
 	app := bites.New(bites.WithClock(bitetest.NewClock()))
 	app.Public()
-	app.Get("/events", func(context.Context, struct{}) (bites.SSE, error) {
-		return bites.SSE{}, bites.Unauthorized("sign in")
+	app.Get("/events", func(context.Context, struct{}) (bites.Events[string], error) {
+		return bites.Events[string]{}, bites.Unauthorized("sign in")
 	})
 	ft := &fatalTB{TB: t}
 	bitetest.Start(ft, app).OpenEvents(bitetest.Request{Target: "/events"})
@@ -405,9 +405,102 @@ func TestARequestJSONThatIsABodyWrapperOfBitesFailsTheTestNamingWhatToSend(t *te
 	if !strings.HasPrefix(msg, "bitetest: the JSON of the Request to POST /orders is a bites.Raw[") || !strings.HasSuffix(msg, "a Body type of bites and not a JSON value: give the value it decodes, in.Body.Value, as JSON") {
 		t.Fatalf("a Raw: the failure was %q", msg)
 	}
-	msg = failsWith(t, bitetest.Request{Method: "POST", Target: "/orders", JSON: bites.Form[order]{}})
-	if !strings.HasSuffix(msg, "a form is not JSON: send the encoded form (url.Values.Encode) in Body with Content-Type application/x-www-form-urlencoded") {
-		t.Fatalf("a Form: the failure was %q", msg)
+	msg = failsWith(t, bitetest.Request{Method: "POST", Target: "/orders", JSON: bites.Upload{}})
+	if !strings.HasSuffix(msg, "an upload is not JSON: send the bytes in Body with their Content-Type") {
+		t.Fatalf("an Upload: the failure was %q", msg)
+	}
+}
+
+// listingForm is the Form section of a route that takes a listing with its photos.
+type listingForm struct {
+	ShortTitle string
+	Price      int64
+	Tags       []string
+	Note       bites.Opt[string]
+	Cover      listingPhoto
+	Gallery    bites.Opt[listingPhoto]
+}
+
+type listingPhoto struct{ bites.FormFile }
+
+func (listingPhoto) MaxSize() int64 { return 1 << 20 }
+
+// noteForm is a Form section with no file field, read as urlencoded.
+type noteForm struct {
+	ShortTitle string
+	Tags       []string
+	Note       bites.Opt[string]
+}
+
+func formApp() *bites.App {
+	app := bites.New(bites.WithClock(bitetest.NewClock()))
+	app.Public()
+	app.Post("/notes", func(_ context.Context, in struct {
+		Header struct{ ContentType string }
+		Form   noteForm
+	}) (map[string]string, error) {
+		return map[string]string{"title": in.Form.ShortTitle, "tags": strings.Join(in.Form.Tags, ","), "note": fmt.Sprint(in.Form.Note.IsSet()), "content_type": in.Header.ContentType}, nil
+	})
+	app.Post("/listings", func(_ context.Context, in struct{ Form listingForm }) (map[string]string, error) {
+		r, err := in.Form.Cover.Open()
+		if err != nil {
+			return nil, err
+		}
+		defer r.Close()
+		b, err := io.ReadAll(r)
+		return map[string]string{"title": in.Form.ShortTitle, "price": fmt.Sprint(in.Form.Price), "tags": strings.Join(in.Form.Tags, ","), "cover": in.Form.Cover.FileName + " " + in.Form.Cover.ContentType + " " + string(b), "gallery": fmt.Sprint(in.Form.Gallery.IsSet())}, err
+	})
+	return app
+}
+
+func TestARequestFormWithNoFileFieldIsWrittenURLEncodedUnderTheAppsWireNames(t *testing.T) {
+	srv := bitetest.Start(t, formApp())
+	r := srv.Do(bitetest.Request{Method: "POST", Target: "/notes", Form: noteForm{ShortTitle: "a & b", Tags: []string{"x", "y"}}})
+	got := bitetest.JSON[map[string]string](t, r)
+	if r.Status != 200 || got["title"] != "a & b" || got["tags"] != "x,y" || got["note"] != "false" || got["content_type"] != "application/x-www-form-urlencoded" {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+}
+
+func TestARequestFormWithAFileFieldIsWrittenAsMultipartWithTheFilesOfFiles(t *testing.T) {
+	srv := bitetest.Start(t, formApp())
+	r := srv.Do(bitetest.Request{Method: "POST", Target: "/listings",
+		Form:  listingForm{ShortTitle: "Flat", Price: 1200, Tags: []string{"a", "b"}},
+		Files: []bitetest.File{{Field: "cover", FileName: "c.png", ContentType: "image/png", Content: []byte("the cover")}}})
+	got := bitetest.JSON[map[string]string](t, r)
+	if r.Status != 200 || got["title"] != "Flat" || got["price"] != "1200" || got["tags"] != "a,b" || got["cover"] != "c.png image/png the cover" || got["gallery"] != "false" {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+	// A file part needs a file name and the route sniffs the content: both have defaults.
+	r = srv.Do(bitetest.Request{Method: "POST", Target: "/listings", Form: listingForm{ShortTitle: "Flat", Tags: []string{"a"}}, Files: []bitetest.File{{Field: "cover", Content: []byte("x")}}})
+	if got := bitetest.JSON[map[string]string](t, r); r.Status != 200 || got["cover"] != "upload application/octet-stream x" {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+}
+
+func TestFilesForAFormWithNoFileFieldOrUnderANameItDoesNotHaveFailTheTestNamingThem(t *testing.T) {
+	fails := func(r bitetest.Request) string {
+		tb := &exitTB{TB: t}
+		srv := bitetest.Start(tb, formApp())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.Do(r)
+		}()
+		<-done
+		return tb.msg
+	}
+	msg := fails(bitetest.Request{Method: "POST", Target: "/notes", Form: noteForm{}, Files: []bitetest.File{{Field: "cover"}}})
+	if msg != "bitetest: the Request to POST /notes has Files, but its Form, a bitetest_test.noteForm, has no file field, so the route reads it as application/x-www-form-urlencoded, which carries no file: add the file field to the Form section, or drop Files" {
+		t.Fatalf("Files with a form of no file field: %q", msg)
+	}
+	msg = fails(bitetest.Request{Method: "POST", Target: "/listings", Form: listingForm{}, Files: []bitetest.File{{Field: "Cover"}}})
+	if msg != `bitetest: the Request to POST /listings sends a file under "Cover", which is not a file field of its Form, a bitetest_test.listingForm: its file fields are cover, gallery (a Field is the wire name a client sends)` {
+		t.Fatalf("a file under the Go name: %q", msg)
+	}
+	msg = fails(bitetest.Request{Method: "POST", Target: "/notes", Form: noteForm{}, Body: []byte("x")})
+	if !strings.HasPrefix(msg, "bitetest: the Request to POST /notes has Form or Files and also Body or JSON") {
+		t.Fatalf("Form and Body: %q", msg)
 	}
 }
 
@@ -437,14 +530,14 @@ func TestRequestJSONWritesATaggedUnionByItsVariant(t *testing.T) {
 func TestOpenEventsSendsItsRequestJSONAsDoDoes(t *testing.T) {
 	app := bites.New(bites.WithClock(bitetest.NewClock()))
 	app.Public()
-	app.Post("/watch", func(_ context.Context, in struct{ Body order }) (bites.SSE, error) {
-		return bites.SSE{Func: func(ctx context.Context, w bites.EventWriter) error {
-			return w.Send(bites.Event{Name: "hello", Data: in.Body.CustomerName})
+	app.Post("/watch", func(_ context.Context, in struct{ Body order }) (bites.Events[string], error) {
+		return bites.Events[string]{Send: func(ctx context.Context, w bites.EventSender[string]) error {
+			return w.SendEvent(bites.Event{Name: "hello"}, in.Body.CustomerName)
 		}}, nil
 	})
 	srv := bitetest.Start(t, app)
 	events := srv.OpenEvents(bitetest.Request{Method: "POST", Target: "/watch", JSON: order{CustomerName: "Ada"}})
-	if ev := events.Next(); ev.Name != "hello" || ev.Data != "Ada" {
+	if ev := events.Next(); ev.Name != "hello" || ev.Data != `"Ada"` {
 		t.Fatalf("%+v", ev)
 	}
 }

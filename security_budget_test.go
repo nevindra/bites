@@ -233,7 +233,7 @@ func TestASessionCostsTheAllocationsADR0056Names(t *testing.T) {
 		a.Provide(carts.Load)
 		a.Get("/c/{id}", func(ctx context.Context, in budgetCartIn) (OK[budgetCart], error) {
 			c, err := in.S.Save(ctx, in.S.Value)
-			return OK[budgetCart]{Body: in.S.Value, Cookies: []Cookie{c}}, err
+			return OK[budgetCart]{Body: in.S.Value, Cookies: []SetCookie{c}}, err
 		})
 	})
 	gotSave := keepAlive(t, saved, get("/c/1"), "HTTP/1.1 200 OK")

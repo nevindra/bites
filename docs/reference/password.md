@@ -11,10 +11,13 @@ There are no options and no package-level state ([ADR 0026](../adr/0026-no-globa
 ### `password.Hasher`
 
 ```go
-type Hasher struct { /* unexported */ }
+type Hasher struct {
+	Legacy func(hash string) (Verifier, bool)
+	// unexported fields
+}
 ```
 
-Hasher hashes and checks passwords, and holds the bound on how many run at once. The zero value is ready to use and has no settings: at most 4 hashes run at once, or `GOMAXPROCS` when that is lower, so the peak is 64 MiB for each, 256 MiB at most. Make one for the program at start (`var passwords password.Hasher`) and share it, since the bound is the `Hasher`'s: two of them each allow their own hashes. It must not be copied after first use, and `go vet` reports a copy.
+Hasher hashes and checks passwords, and holds the bound on how many run at once. The zero value is ready to use and has one optional setting, `Legacy` (below): at most 4 hashes run at once, or `GOMAXPROCS` when that is lower, so the peak is 64 MiB for each, 256 MiB at most. Make one for the program at start (`var passwords password.Hasher`) and share it, since the bound is the `Hasher`'s: two of them each allow their own hashes. It must not be copied after first use, and `go vet` reports a copy.
 
 ### `password.Hasher.Hash`
 
@@ -30,30 +33,16 @@ Hash returns the argon2id PHC string of plain with a new random salt, to be stor
 func (h *Hasher) Check(ctx context.Context, plain, encoded string) (Result, error)
 ```
 
-Check reports whether plain matches encoded, a string `Hash` returned, and whether encoded should be replaced. A wrong password is `Result{}` with a nil error. The error is only for a stored hash that cannot be checked (`ErrMalformed`, `ErrUnsupported`), a password over `MaxLen` (`ErrTooLong`, returned before the stored hash is read), or ctx done while waiting for a hashing slot. The comparison takes constant time. An account that does not exist has no stored hash: call `CheckNone` for it, never skip the check.
+Check reports whether plain matches encoded, a string `Hash` returned (or one `Legacy` reads), and hands the replacement in `Result.NewHash` when encoded should be replaced. A wrong password is `Result{}` with a nil error. The error is only for a stored hash that cannot be checked (`ErrMalformed`, `ErrUnsupported`), a password over `MaxLen` (`ErrTooLong`), or a context that ended while waiting for a hashing slot. The comparison takes constant time.
+
+**An empty `encoded` is an account that does not exist.** The password is checked against a hash nobody knows the password of, with the current parameters, so the call takes as long as for a real account and is never OK; the error is nil, so it is a wrong password. The first call that needs it also makes that hash, which costs one more hash. Pass `user.PasswordHash` whether or not the lookup found the user (the zero value is `""`) and answer the same 401.
 
 ```go
-res, err := passwords.Check(ctx, in.Body.Password, user.PasswordHash)
+res, err := passwords.Check(ctx, in.Body.Password, user.PasswordHash) // "" when there is no such user
 switch {
 case err != nil: // a 500 for a bad stored hash, a 400 for ErrTooLong
-case !res.OK: // 401
-case res.Rehash: // sign in, then store a new Hash of the same password
-}
-```
-
-### `password.Hasher.CheckNone`
-
-```go
-func (h *Hasher) CheckNone(ctx context.Context, plain string) (Result, error)
-```
-
-CheckNone is the check for a sign-in whose account does not exist: it takes as long as a `Check` against a hash with the current parameters and never reports OK, so the time of the answer does not tell an attacker which e-mails are registered. Call it with the password that was sent and answer 401 as for a wrong password. It returns `ErrTooLong` and the context's error like `Check` and `Result{}` otherwise. The first call also makes the fixed hash it checks against (a hash of 32 random bytes nobody holds), which costs one more hash.
-
-```go
-user, found := lookup(in.Body.Email)
-if !found {
-	_, err := passwords.CheckNone(ctx, in.Body.Password)
-	// answer 401, as for a wrong password (or the error's status if err != nil)
+case !res.OK: // 401, for a wrong password and for no such user
+case res.NewHash != "": // sign in, then store res.NewHash where the old hash was
 }
 ```
 
@@ -61,12 +50,37 @@ if !found {
 
 ```go
 type Result struct {
-	OK     bool
-	Rehash bool
+	OK      bool
+	NewHash string
 }
 ```
 
-Result is what `Check` found out. The zero `Result` is a wrong password. `OK` is true when the password matches. `Rehash` is true only when `OK` is true and the stored hash is weaker than the current parameters: less memory, fewer passes, a shorter salt or a shorter key. Hash the password again and store the new hash. More lanes or more of any parameter is not weaker.
+Result is what `Check` found out. The zero `Result` is a wrong password. `OK` is true when the password matches, and is never true for an empty hash. `NewHash` is not empty only when `OK` is true and the stored hash should be replaced: it is weaker than the current parameters (less memory, fewer passes, a shorter salt or a shorter key; more lanes or more of anything is not weaker) or it came from `Legacy`. It is the argon2id hash of the same password with the current parameters, to store where the old one was. It is empty when `OK` is false, and when the context ended while the new hash waited for a slot: the sign-in succeeded, and the next one tries again.
+
+### `password.Verifier`
+
+```go
+type Verifier func(ctx context.Context, plain, hash string) (bool, error)
+```
+
+Verifier checks a password against a stored hash of an algorithm this module does not hash with (bcrypt, scrypt, argon2i, a salted SHA), for `Hasher.Legacy`. It reports whether plain matches hash, and an error only for a hash it cannot read. It must compare in constant time and must not retain plain.
+
+### `password.Hasher.Legacy`
+
+```go
+Legacy func(hash string) (Verifier, bool)
+```
+
+Legacy, when not nil, is asked about every stored hash that does not begin `$argon2id$`: it returns the `Verifier` for that hash and true, or false for a hash it does not know, which is then `ErrUnsupported` as without it. It is how users imported from another system sign in and are moved to argon2id: a matching legacy hash is `OK` with a `NewHash`, always. The `Verifier` runs inside a hashing slot, so the bound on concurrent hashes holds for it, and its error is returned wrapped. The module ships no bcrypt `Verifier`: it is a few lines over `golang.org/x/crypto/bcrypt` in the application. Set `Legacy` before the first call.
+
+```go
+passwords := password.Hasher{Legacy: func(hash string) (password.Verifier, bool) {
+	if strings.HasPrefix(hash, "$2a$") || strings.HasPrefix(hash, "$2b$") {
+		return bcryptVerify, true
+	}
+	return nil, false
+}}
+```
 
 ### `password.MaxLen`
 

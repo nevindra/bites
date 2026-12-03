@@ -4,9 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"slices"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/nevindra/bites"
@@ -32,8 +29,8 @@ func (Price) Range() (min, max float64) { return 0.01, 100000 }
 
 // Claims are the claims of a token the catalog accepts.
 type Claims struct {
-	Subject string `json:"sub"`
-	Scope   string `json:"scope"`
+	Subject string     `json:"sub"`
+	Scope   jwt.Scopes `json:"scope"`
 }
 
 // Config is what the catalog needs from its environment.
@@ -47,6 +44,7 @@ type Config struct {
 // Products is the service whose methods are the handlers.
 type Products struct {
 	store Store
+	show  bites.Route[GetProduct] // the route of one product, which Create's Location is built from (ADR 0107)
 }
 
 type ListProducts struct {
@@ -97,7 +95,7 @@ func (s *Products) Create(ctx context.Context, in CreateProduct) (bites.Created[
 	if err != nil {
 		return bites.Created[Product]{}, mapErr(err)
 	}
-	return bites.Created[Product]{Body: p, Location: "/products/" + itoa(p.ID)}, nil
+	return bites.CreatedAt(s.show, p, func(in *GetProduct) { in.Path.ID = p.ID }), nil
 }
 
 type UpdateProduct struct {
@@ -133,8 +131,6 @@ func mapErr(err error) error {
 	}
 	return err
 }
-
-func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 
 // newApp registers every route; main and the tests both call it.
 func newApp(cfg Config) *bites.App {
@@ -172,7 +168,7 @@ func newApp(cfg Config) *bites.App {
 	// takes a token with the write scope. The two groups share the prefix and differ in policy.
 	read := app.Group("/products", bites.Public(), bites.Tag("products"))
 	read.Get("", products.List)
-	read.Get("/{id}", products.Get)
+	products.show = read.Get("/{id}", products.Get)
 	write := app.Group("/products", bites.Policy(canWrite), bites.Tag("products"))
 	write.Post("", products.Create)
 	write.Put("/{id}", products.Update)
@@ -184,7 +180,7 @@ func newApp(cfg Config) *bites.App {
 // write scope. A request with no token, or one that does not verify, is the 401 of BearerAuth,
 // which runs first because the policy asks for the Claims.
 func canWrite(_ context.Context, _ bites.Request, d struct{ Caller Claims }) error {
-	if !slices.Contains(strings.Fields(d.Caller.Scope), "write") {
+	if !d.Caller.Scope.Has("write") {
 		return bites.Forbidden("changing the catalog needs a token with the write scope")
 	}
 	return nil

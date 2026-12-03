@@ -10,19 +10,21 @@
 //
 //	hash, err := passwords.Hash(ctx, in.Body.Password) // store hash in the users table
 //
-//	res, err := passwords.Check(ctx, in.Body.Password, user.PasswordHash)
+//	res, err := passwords.Check(ctx, in.Body.Password, user.PasswordHash) // "" when there is no such user
 //	switch {
 //	case err != nil: // the stored hash is malformed or unsupported, or the password is over MaxLen
-//	case !res.OK: // a wrong password is not an error: answer 401
-//	case res.Rehash: // right password, weaker stored parameters: Hash it again and store the new one
+//	case !res.OK: // a wrong password, or no such user: answer 401
+//	case res.NewHash != "": // right password, weaker stored hash: store res.NewHash
 //	}
 //
-//	// no account for that e-mail: take as long as a Check, so the answer does not say so
-//	_, err = passwords.CheckNone(ctx, in.Body.Password)
+// An account that does not exist has no stored hash: pass "" and Check takes as long as for a real
+// one and never reports OK, so the answer does not say which e-mails are registered.
 //
 // The hash is a PHC string, $argon2id$v=19$m=65536,t=3,p=1$salt$key, so the parameters travel with
-// it and a later release can raise them: Check says through Result.Rehash that a stored hash is
-// weaker than the current parameters. The salt is 16 random bytes and the key 32 bytes.
+// it and a later release can raise them: Check says through Result.NewHash that a stored hash is
+// weaker than the current parameters, and hands the replacement. The salt is 16 random bytes and
+// the key 32 bytes. A hash of another algorithm, from the table of an application that moved to
+// bites, is checked and replaced through Hasher.Legacy.
 //
 // Safety is on by default and has no switch. A password is at most MaxLen bytes. A stored hash that
 // asks for more than 128 MiB, 8 passes or 16 lanes is refused, since the hash may come from a table
@@ -85,13 +87,22 @@ var (
 
 // Result is what Check found out. The zero Result is a wrong password.
 type Result struct {
-	// OK is true when the password matches the stored hash.
+	// OK is true when the password matches the stored hash. It is never true for an empty hash.
 	OK bool
-	// Rehash is true when OK is true and the stored hash is weaker than the current parameters (less
-	// memory, fewer passes, a shorter salt or key). Hash the password again and store the new hash.
-	// It is false when OK is false: a wrong password says nothing about the hash.
-	Rehash bool
+	// NewHash is not empty only when OK is true and the stored hash should be replaced: it is
+	// weaker than the current parameters (less memory, fewer passes, a shorter salt or key) or it
+	// came from Hasher.Legacy. It is the argon2id hash of the same password with the current
+	// parameters, to store where the old one was. It is empty when OK is false, since a wrong
+	// password says nothing about the hash, and when the context ended while the new hash waited
+	// for a slot: the sign-in succeeded and the next one tries again.
+	NewHash string
 }
+
+// Verifier checks a password against a stored hash of an algorithm this module does not hash with
+// (bcrypt, scrypt, argon2i, a salted SHA), for Hasher.Legacy. It reports whether plain matches
+// hash and an error only for a hash it cannot read. It must compare in constant time and must not
+// retain plain.
+type Verifier func(ctx context.Context, plain, hash string) (bool, error)
 
 // Hasher hashes and checks passwords, and holds the bound on how many run at once. The zero value
 // is ready to use and has no settings: at most min(4, GOMAXPROCS) hashes run at once, so the peak is
@@ -99,6 +110,22 @@ type Result struct {
 // the bound is the Hasher's: two Hashers each allow their own hashes. A Hasher must not be copied
 // after first use; go vet reports a copy.
 type Hasher struct {
+	// Legacy, when not nil, is asked about every stored hash that does not begin with $argon2id$:
+	// it returns the Verifier for that hash and true, or false for a hash it does not know, which
+	// is then ErrUnsupported as without it. It is how users imported from another system sign in
+	// and are moved to argon2id: a matching legacy hash is OK with NewHash set, always. The
+	// Verifier runs inside a hashing slot, so the bound on concurrent hashes holds for it too.
+	// Nil refuses every hash that is not argon2id. Set it before the first call; it is read without
+	// a lock.
+	//
+	//	passwords := password.Hasher{Legacy: func(hash string) (password.Verifier, bool) {
+	//		if strings.HasPrefix(hash, "$2a$") || strings.HasPrefix(hash, "$2b$") {
+	//			return bcryptVerify, true // the application's, over golang.org/x/crypto/bcrypt
+	//		}
+	//		return nil, false
+	//	}}
+	Legacy func(hash string) (Verifier, bool)
+
 	slotsOnce sync.Once
 	slots     chan struct{}
 
@@ -146,53 +173,98 @@ func (h *Hasher) Hash(ctx context.Context, plain string) (string, error) {
 	return encode(memory, passes, lanes, salt, key), nil
 }
 
-// Check reports whether plain matches encoded, a string Hash returned, and whether encoded should
-// be replaced. A wrong password is Result{} with a nil error; the error is only for a stored hash
-// that cannot be checked (ErrMalformed, ErrUnsupported), a password over MaxLen (ErrTooLong), or
-// ctx done while waiting for a hashing slot (wrapping ctx.Err()). The comparison takes constant
-// time. An account that does not exist has no stored hash: do not skip Check for it, call
-// CheckNone, or the answer is faster for an account that does not exist.
+// Check reports whether plain matches encoded, a string Hash returned (or one Legacy reads), and
+// hands the replacement when encoded should be replaced (Result.NewHash).
+//
+// An empty encoded is an account with no password to check: the password is checked against a
+// hash nobody knows the password of, with the current parameters, so the call takes as long as
+// for a real account and is never OK, and the nil error makes it a wrong password. The first call
+// that needs it also makes that hash, which costs one more hash.
+//
+// A wrong password is Result{} with a nil error; the error is only for a stored hash that cannot
+// be checked (ErrMalformed, ErrUnsupported), a password over MaxLen (ErrTooLong), or ctx done
+// while waiting for a hashing slot (wrapping ctx.Err()). The comparison takes constant time.
 func (h *Hasher) Check(ctx context.Context, plain, encoded string) (Result, error) {
 	if len(plain) > MaxLen {
 		return Result{}, ErrTooLong
 	}
+	if encoded == "" {
+		decoy, err := h.decoyHash()
+		if err != nil {
+			return Result{}, err
+		}
+		if _, _, err := h.checkArgon(ctx, plain, decoy); err != nil {
+			return Result{}, err
+		}
+		return Result{}, nil
+	}
+	if h.Legacy != nil && !strings.HasPrefix(encoded, "$argon2id$") {
+		if verify, ok := h.Legacy(encoded); ok {
+			release, err := h.acquire(ctx)
+			if err != nil {
+				return Result{}, err
+			}
+			match, err := verify(ctx, plain, encoded)
+			release()
+			switch {
+			case err != nil:
+				return Result{}, fmt.Errorf("password: the legacy verifier could not read the stored hash: %w", err)
+			case !match:
+				return Result{}, nil
+			}
+			return h.matched(ctx, plain)
+		}
+	}
+	match, weaker, err := h.checkArgon(ctx, plain, encoded)
+	switch {
+	case err != nil:
+		return Result{}, err
+	case !match:
+		return Result{}, nil
+	case !weaker:
+		return Result{OK: true}, nil
+	}
+	return h.matched(ctx, plain)
+}
+
+// matched is the answer for a password that matched a hash that should be replaced: OK and its
+// new hash. The new hash waiting for a slot past ctx is not a failed sign-in.
+func (h *Hasher) matched(ctx context.Context, plain string) (Result, error) {
+	nh, err := h.Hash(ctx, plain)
+	if err != nil {
+		return Result{OK: true}, nil
+	}
+	return Result{OK: true, NewHash: nh}, nil
+}
+
+// checkArgon compares plain with an argon2id hash and says whether it matched and, if so, whether
+// the hash is weaker than the current parameters.
+func (h *Hasher) checkArgon(ctx context.Context, plain, encoded string) (match, weaker bool, err error) {
 	p, err := decode(encoded)
 	if err != nil {
-		return Result{}, err
+		return false, false, err
 	}
 	release, err := h.acquire(ctx)
 	if err != nil {
-		return Result{}, err
+		return false, false, err
 	}
 	defer release()
 	key := argon2.IDKey([]byte(plain), p.salt, p.t, p.m, p.p, uint32(len(p.key)))
 	if subtle.ConstantTimeCompare(key, p.key) != 1 {
-		return Result{}, nil
+		return false, false, nil
 	}
-	weaker := p.m < memory || p.t < passes || len(p.salt) < saltLen || len(p.key) < keyLen
-	return Result{OK: true, Rehash: weaker}, nil
+	return true, p.m < memory || p.t < passes || len(p.salt) < saltLen || len(p.key) < keyLen, nil
 }
 
-// CheckNone is the Check for a sign-in whose account does not exist: it takes as long as a Check
-// against a hash with the current parameters and never reports OK, so the time of the answer does
-// not tell an attacker which e-mails are registered. Call it with the password that was sent, and
-// answer 401 as for a wrong password. It returns the errors of Check that do not concern a stored
-// hash (ErrTooLong, a done context) and Result{} otherwise. The first call also makes the fixed
-// hash it checks against, which costs one more hash; it is a hash of a random value that nobody
-// knows.
-func (h *Hasher) CheckNone(ctx context.Context, plain string) (Result, error) {
+// decoyHash is the hash an empty stored hash is checked against: the current parameters, a random
+// password nobody knows, made once.
+func (h *Hasher) decoyHash() (string, error) {
 	h.decoyOnce.Do(func() {
 		var secret [32]byte
 		_, _ = rand.Read(secret[:])
 		h.decoy, h.decoyErr = h.Hash(context.Background(), base64.RawStdEncoding.EncodeToString(secret[:]))
 	})
-	if h.decoyErr != nil {
-		return Result{}, h.decoyErr
-	}
-	if _, err := h.Check(ctx, plain, h.decoy); err != nil {
-		return Result{}, err
-	}
-	return Result{}, nil
+	return h.decoy, h.decoyErr
 }
 
 type params struct {
@@ -218,7 +290,7 @@ func decode(s string) (params, error) {
 		return zero, ErrMalformed
 	}
 	if parts[1] != "argon2id" {
-		return zero, fmt.Errorf("%w: its algorithm is %q and only argon2id is checked", ErrUnsupported, trunc(parts[1]))
+		return zero, fmt.Errorf("%w: its algorithm is %q and only argon2id is checked unless Hasher.Legacy reads it", ErrUnsupported, trunc(parts[1]))
 	}
 	if len(parts) != 6 {
 		return zero, ErrMalformed

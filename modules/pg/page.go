@@ -95,8 +95,8 @@ type Offset int
 // Range bounds an offset to 0 to 10000.
 func (Offset) Range() (min, max int64) { return 0, 10000 }
 
-// Items is a page of a Feed: the rows, and the cursor of the next page, absent on the last.
-type Items[T any] struct {
+// FeedPage is a page of a Feed: the rows, and the cursor of the next page, absent on the last.
+type FeedPage[T any] struct {
 	// Items are the rows of the page, in the Feed's order; empty, never nil, when there are none.
 	Items []T
 	// Next is the cursor the next page starts after; absent when this page is the last.
@@ -166,8 +166,8 @@ func (f *Feed[T]) statements() []stmt {
 // Fetch reads the page after after (absent: the first page) of at most limit rows. The arguments
 // fill the declaration's own $1, $2 ... as for Query.All. A cursor that is not one this Feed gave
 // is a 400.
-func (f *Feed[T]) Fetch(ctx context.Context, db DB, after bites.Opt[Cursor], limit Limit, args ...any) (Items[T], error) {
-	var out Items[T]
+func (f *Feed[T]) Fetch(ctx context.Context, db DB, after bites.Opt[Cursor], limit Limit, args ...any) (FeedPage[T], error) {
+	var out FeedPage[T]
 	if err := f.before(db, len(args)); err != nil {
 		return out, err
 	}
@@ -239,9 +239,9 @@ func (f *Feed[T]) decode(c Cursor) ([]any, error) {
 	return vals, nil
 }
 
-// Counted is a page of a Page: the rows, how many rows the query has in all, and where the page
+// OffsetPage is a page of a Page: the rows, how many rows the query has in all, and where the page
 // starts.
-type Counted[T any] struct {
+type OffsetPage[T any] struct {
 	// Items are the rows of the page, in the Page's order; empty, never nil, when there are none.
 	Items []T
 	// Total is how many rows the query answers in all, counted in the same statement as the page.
@@ -296,8 +296,8 @@ func (p *Page[T]) statements() []stmt {
 // Fetch reads the page of at most limit rows after offset rows, and the total. The arguments fill
 // the declaration's own $1, $2 ... as for Query.All. An offset past the last row is an empty page
 // with the total, read by a second statement.
-func (p *Page[T]) Fetch(ctx context.Context, db DB, offset Offset, limit Limit, args ...any) (Counted[T], error) {
-	out := Counted[T]{Offset: offset}
+func (p *Page[T]) Fetch(ctx context.Context, db DB, offset Offset, limit Limit, args ...any) (OffsetPage[T], error) {
+	out := OffsetPage[T]{Offset: offset}
 	if err := p.before(db, len(args)); err != nil {
 		return out, err
 	}

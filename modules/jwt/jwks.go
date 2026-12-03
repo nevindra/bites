@@ -17,10 +17,20 @@ import (
 	"github.com/nevindra/bites"
 )
 
+// Doer is what JWKS fetches the key set with: the one method of *http.Client, which is a fit, and
+// so is the httpclient module's *Client.
+type Doer interface {
+	Do(*http.Request) (*http.Response, error)
+}
+
 // JWKSOptions configures JWKS. The zero value is usable.
 type JWKSOptions struct {
-	// Client fetches the document. A client with a 10 second timeout when nil.
-	Client *http.Client
+	// Client fetches the document: an *http.Client, or the httpclient module's *Client, which adds
+	// retries of what is safe, a response cap and the trace of the request. Nil is an *http.Client
+	// with a 10 second timeout that follows at most 5 redirects and only to https. A client given
+	// has the same responsibility: one that follows a redirect to http would fetch keys in the
+	// clear.
+	Client Doer
 	// MinRefresh is the shortest time between two fetches. 1 minute when zero. A kid the set does
 	// not hold causes a fetch only when the last fetch is older than this.
 	MinRefresh time.Duration
@@ -35,7 +45,7 @@ type JWKSOptions struct {
 
 type jwks struct {
 	url        string
-	client     *http.Client
+	client     Doer
 	minRefresh time.Duration
 	maxAge     time.Duration
 	maxSize    int64

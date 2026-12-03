@@ -125,9 +125,9 @@ func newApp(d Deps) *bites.App {
 	// instead, bites.Policy(fn), with fn the function that decides (bites new -auth writes one).
 	n := app.Group("/notes", bites.Public())
 [[- end]]
-	n.Post("", notes.Create, bites.SetsLocation())
+	n.Post("", notes.Create)
 	n.Get("", notes.List)
-	n.Get("/{id}", notes.Get)
+	notes.show = n.Get("/{id}", notes.Get)
 	n.Put("/{id}", notes.Update)
 	n.Delete("/{id}", notes.Delete)
 	return app

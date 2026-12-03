@@ -5,9 +5,10 @@
 // messages of ADR 0012.
 //
 // Everything here is either run once at Registration (naming, CompileText) or built to cost
-// no allocation per request (Slab, EachQuery, the compiled TextDecoders). The public package
-// re-exports Opt, Null and their constructors through generic type aliases, so the types are
-// designed as the public API.
+// no allocation per request (Slab, EachQuery, the compiled TextDecoders). The root package
+// declares the value types an application holds (Opt, Null, Date, ULID...) as types of its own,
+// so that go doc lists their methods; the decoders know them by package path and name
+// (PublicPath), and the types of the same names here are their twins for this tree's tests.
 //
 // The package imports the standard library only (ADR 0006).
 package wire

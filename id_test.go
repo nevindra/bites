@@ -29,12 +29,13 @@ type idNoteGet struct {
 func idNotesApp(clk *bitetest.Clock, idsMade *[]uuid.UUID) *bites.App {
 	app := bites.New(bites.WithClock(clk))
 	app.Public()
+	var show bites.Route[idNoteGet]
 	app.Post("/notes", func(ctx context.Context, in idNoteIn) (bites.Created[idNote], error) {
 		n := idNote{ID: bites.NewID(ctx), Text: in.Body.Text}
 		*idsMade = append(*idsMade, n.ID)
-		return bites.Created[idNote]{Body: n}, nil
+		return bites.CreatedAt(show, n, func(in *idNoteGet) { in.Path.ID = n.ID }), nil
 	})
-	app.Get("/notes/{id}", func(_ context.Context, in idNoteGet) (idNote, error) {
+	show = app.Get("/notes/{id}", func(_ context.Context, in idNoteGet) (idNote, error) {
 		return idNote{ID: in.Path.ID, Text: "found"}, nil
 	})
 	return app

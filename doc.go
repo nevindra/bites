@@ -27,12 +27,13 @@
 //
 // # What a route can take and return
 //
-// An Input has the Sections Path, Query, Header, Cookie and Body, and fields of any other name
+// An Input has the Sections Path, Query, Header, Cookie, Form and Body, and fields of any other name
 // are filled by a Provider (Provide, Override). Presence is a type (Opt, Null); a few constraint
 // types (NonEmpty, PositiveInt), the Length, Range, Items, Unique, Members, MultipleOf, Values and Check methods of an
-// application's own named types, and a Validate method cover what types cannot, and a Body
-// may be JSON, Raw, bytes, Form or Upload. A handler answers by what it returns: a value, a status
-// wrapper such as Created, Text, Bytes, File, Stream or SSE, or a OneOf2 to OneOf4 of them for a
+// application's own named types, and a Validate method cover what types cannot. A Body may be
+// JSON, Raw, bytes, Upload or BodyReader, and a Form is urlencoded, or multipart when it holds a
+// FormFile, with a MaxBody derived from its files. A handler answers by what it returns: a value, a status
+// wrapper such as Created, Text, Bytes, File, Stream or Events, or a OneOf2 to OneOf4 of them for a
 // handler with more than one answer (Returns declares the types of an interface return, the
 // fallback). Every error answer is application/problem+json.
 //
@@ -40,9 +41,9 @@
 //
 // Middleware, Use and the first-party middleware (CORS, RequestID, Timeout) wrap the chain,
 // Observers (WithObserver: AccessLog, NewMetrics, your own) watch each request from its start to
-// its real end, groups share a prefix and options, and WebSocket registers a route whose Socket,
-// Inbox and Topic carry typed messages. App.OpenAPI serves the API document, WithLimits and the
-// route options bound what a client may send, App.ListenTLS serves TLS, and App.Shutdown drains
+// its real end, groups share a prefix and options, and WebSocket registers a route whose Socket
+// and Inbox carry typed messages, which package realtime fans out. App.OpenAPI serves the API
+// document, WithLimits and the route options bound what a client may send, App.ListenTLS serves TLS, and App.Shutdown drains
 // connections. The engine, the router and the JSON codec are in this repository and the core
 // imports the standard library only. Package bitetest runs an App over in-memory connections and
 // a fake Clock, with no port.

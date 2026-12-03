@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,9 +16,10 @@ import (
 // TestLock holds a cache.Store to the rule of specs/cache-lock (ADR 0105, ADR 0096) through the
 // Lock of a Cache: the runs the model checks, played against the store. Instances are Caches that
 // share the store, as instances of an application share a Postgres or a Redis. One subtest a
-// promise: at most one instance inside its lease, a Release never removes another holder's lock, a
-// lock that was lost is reported as cache.ErrLockLost, and a waiting Lock takes the lock once it is
-// free. newStore is called once for each subtest and must return a store with no state of any
+// promise: at most one instance inside its lease (Extend moving its end), a Release never removes
+// and an Extend never extends another holder's lock, an Extend never brings back a lock that ended, a
+// lock that was lost is reported as cache.ErrLockLost, a waiting Lock takes the lock once it is
+// free, and a Remember with cache.Exclusive runs its function on one instance at a time. newStore is called once for each subtest and must return a store with no state of any
 // earlier one. A nil newStore fails the test.
 func TestLock(t *testing.T, newStore func(t *testing.T) cache.Store) {
 	t.Helper()
@@ -39,12 +41,28 @@ func TestLock(t *testing.T, newStore func(t *testing.T) cache.Store) {
 			cs[i] = instance()
 		}
 		rng := rand.New(rand.NewPCG(1, 2))
-		var heldUntil time.Time // the end of the live lease, zero for none
+		var (
+			heldUntil time.Time   // the end of the live lease, zero for none
+			cur       *cache.Lock // the last holder, until it releases or hears its lock was lost
+		)
 		for r := range rounds {
 			if rng.IntN(2) == 0 {
-				clk.Advance(ttl)
+				clk.Advance(ttl / 2)
 			}
 			now := clk.Now()
+			if cur != nil && rng.IntN(3) == 0 {
+				err := cur.Extend(ctx, ttl)
+				switch live := heldUntil.After(now); {
+				case live && err != nil:
+					t.Fatalf("round %d: Extend of a live lock = %v; want nil", r, err)
+				case live:
+					heldUntil = now.Add(ttl)
+				case !errors.Is(err, cache.ErrLockLost):
+					t.Fatalf("round %d: Extend of a lock whose lease ended = %v; want ErrLockLost", r, err)
+				default:
+					cur = nil
+				}
+			}
 			var (
 				wg      sync.WaitGroup
 				mu      sync.Mutex
@@ -77,12 +95,12 @@ func TestLock(t *testing.T, newStore func(t *testing.T) cache.Store) {
 				t.Fatalf("round %d: %d instances took a free lock; want exactly 1", r, len(winners))
 			}
 			if len(winners) == 1 {
-				heldUntil = now.Add(ttl)
-				if rng.IntN(2) == 0 {
-					if err := winners[0].Release(ctx); err != nil {
+				heldUntil, cur = now.Add(ttl), winners[0]
+				if rng.IntN(3) == 0 {
+					if err := cur.Release(ctx); err != nil {
 						t.Fatalf("round %d: Release of a live lock = %v", r, err)
 					}
-					heldUntil = time.Time{}
+					heldUntil, cur = time.Time{}, nil
 				}
 			}
 		}
@@ -121,6 +139,115 @@ func TestLock(t *testing.T, newStore func(t *testing.T) cache.Store) {
 		l2, _ := a.Lock(ctx, "k", ttl, 0)
 		if err := l2.Release(ctx); err != nil {
 			t.Fatalf("Release of a live lock = %v; want nil", err)
+		}
+	})
+	run("a holder that extends its lock keeps it to the new end and no instance takes it before", func(t *testing.T, ctx context.Context, clk *bitetest.Clock, instance func() *cache.Cache) {
+		a, b := instance(), instance()
+		l, err := a.Lock(ctx, "k", ttl, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clk.Advance(ttl - time.Millisecond)
+		if err := l.Extend(ctx, ttl); err != nil {
+			t.Fatalf("Extend of a live lock = %v; want nil", err)
+		}
+		clk.Advance(ttl - time.Millisecond)
+		if _, err := b.Lock(ctx, "k", ttl, 0); !errors.Is(err, cache.ErrLocked) {
+			t.Fatalf("Lock before the extended end = %v; want ErrLocked: two instances inside their leases", err)
+		}
+		clk.Advance(time.Millisecond)
+		taken, err := b.Lock(ctx, "k", ttl, 0)
+		if err != nil {
+			t.Fatalf("Lock at the extended end = %v; want it taken", err)
+		}
+		if err := l.Release(ctx); !errors.Is(err, cache.ErrLockLost) {
+			t.Fatalf("Release by the holder whose extended ttl ended = %v; want ErrLockLost", err)
+		}
+		taken.Release(ctx)
+	})
+	run("an Extend after the ttl ended is reported as lost and does not bring the lock back", func(t *testing.T, ctx context.Context, clk *bitetest.Clock, instance func() *cache.Cache) {
+		a, b := instance(), instance()
+		l, err := a.Lock(ctx, "k", time.Minute, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clk.Advance(time.Minute)
+		if err := l.Extend(ctx, time.Hour); !errors.Is(err, cache.ErrLockLost) {
+			t.Fatalf("Extend of a lock whose ttl ended on a free key = %v; want ErrLockLost", err)
+		}
+		next, err := b.Lock(ctx, "k", time.Minute, 0)
+		if err != nil {
+			t.Fatalf("Lock after a refused Extend = %v; want it taken: the Extend brought back a lock that ended", err)
+		}
+		next.Release(ctx)
+	})
+	run("a holder whose ttl ended cannot extend the lock of the one that took it after", func(t *testing.T, ctx context.Context, clk *bitetest.Clock, instance func() *cache.Cache) {
+		a, b, c := instance(), instance(), instance()
+		old, err := a.Lock(ctx, "k", ttl, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clk.Advance(ttl)
+		cur, err := b.Lock(ctx, "k", ttl, 0)
+		if err != nil {
+			t.Fatalf("Lock after the ttl = %v; want it taken", err)
+		}
+		if err := old.Extend(ctx, time.Hour); !errors.Is(err, cache.ErrLockLost) {
+			t.Fatalf("Extend by the holder whose ttl ended = %v; want ErrLockLost", err)
+		}
+		clk.Advance(ttl)
+		l, err := c.Lock(ctx, "k", ttl, 0)
+		if err != nil {
+			t.Fatalf("Lock after the new holder's ttl = %v; want it taken: the old holder's Extend extended the new one's lock", err)
+		}
+		if err := cur.Extend(ctx, ttl); !errors.Is(err, cache.ErrLockLost) {
+			t.Fatalf("Extend by the second holder after its ttl = %v; want ErrLockLost", err)
+		}
+		if err := l.Extend(ctx, ttl); err != nil {
+			t.Fatalf("Extend by the current holder = %v; want nil", err)
+		}
+		if err := l.Release(ctx); err != nil {
+			t.Fatalf("Release after Extend = %v; want nil", err)
+		}
+		if err := l.Extend(ctx, ttl); !errors.Is(err, cache.ErrLockLost) {
+			t.Fatalf("Extend after Release = %v; want ErrLockLost", err)
+		}
+		if _, err := a.Lock(ctx, "k", ttl, 0); err != nil {
+			t.Fatalf("Lock after Release and a refused Extend = %v; want it taken", err)
+		}
+	})
+	run("a Remember with Exclusive runs its function on one instance at a time and the others get its value", func(t *testing.T, ctx context.Context, _ *bitetest.Clock, instance func() *cache.Cache) {
+		const instances = 3
+		var (
+			running, most, calls atomic.Int32
+			wg                   sync.WaitGroup
+			start                = make(chan struct{})
+		)
+		fn := func(context.Context) (int, error) {
+			calls.Add(1)
+			n := running.Add(1)
+			defer running.Add(-1)
+			for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
+			}
+			time.Sleep(50 * time.Millisecond)
+			return 42, nil
+		}
+		for range instances {
+			c := instance()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				v, err := c.Remember(ctx, "k", time.Minute, fn, cache.Exclusive(5*time.Second))
+				if err != nil || v != 42 {
+					t.Errorf("Remember with Exclusive = (%d, %v); want (42, nil)", v, err)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		if most.Load() != 1 || calls.Load() != 1 {
+			t.Fatalf("the function ran %d times, at most %d at once, across %d instances; want once: the others wait for the value it stores", calls.Load(), most.Load(), instances)
 		}
 	})
 	run("a Lock that waits takes the lock when its holder releases it and gives up with ErrLocked when it does not", func(t *testing.T, ctx context.Context, _ *bitetest.Clock, instance func() *cache.Cache) {

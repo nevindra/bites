@@ -112,13 +112,13 @@ func clientApp(clk bites.Clock, key byte, store bites.SessionStore) (*bites.App,
 
 	app.Post("/sign-in", func(ctx context.Context, in signIn) (bites.OK[who], error) {
 		c, err := in.Session.Renew(ctx, login{UserID: in.Body.ID})
-		return bites.OK[who]{Body: who{ID: in.Body.ID}, Cookies: []bites.Cookie{c}}, err
+		return bites.OK[who]{Body: who{ID: in.Body.ID}, Cookies: []bites.SetCookie{c}}, err
 	}, pub)
 	app.Get("/me", func(_ context.Context, in struct{ W who }) (who, error) { return in.W, nil }, signedIn)
 	app.Get("/admin", func(_ context.Context, in struct{ W who }) (who, error) { return in.W, nil }, onlyUserOne)
 	app.Post("/sign-out", func(ctx context.Context, in signOut) (bites.NoContent, error) {
 		c, err := in.Session.Clear(ctx)
-		return bites.NoContent{Cookies: []bites.Cookie{c}}, err
+		return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
 	}, signedIn)
 
 	app.Get("/seen", func(_ context.Context, in struct{ S seen }) (bites.Text, error) {
@@ -128,7 +128,7 @@ func clientApp(clk bites.Clock, key byte, store bites.SessionStore) (*bites.App,
 		return bites.Text{Body: in.S.Cookie}, nil
 	}, pub)
 	app.Get("/set", func(context.Context, struct{}) (bites.NoContent, error) {
-		return bites.NoContent{Cookies: []bites.Cookie{
+		return bites.NoContent{Cookies: []bites.SetCookie{
 			{Name: "plain", Value: "1"},
 			{Name: "scoped", Value: "2", Path: "/admin"},
 			{Name: "timed", Value: "3", MaxAge: time.Minute},
@@ -136,15 +136,15 @@ func clientApp(clk bites.Clock, key byte, store bites.SessionStore) (*bites.App,
 		}}, nil
 	}, pub)
 	app.Get("/unset", func(context.Context, struct{}) (bites.NoContent, error) {
-		return bites.NoContent{Cookies: []bites.Cookie{{Name: "plain", Value: "", MaxAge: -1}}}, nil
+		return bites.NoContent{Cookies: []bites.SetCookie{{Name: "plain", Value: "", MaxAge: -1}}}, nil
 	}, pub)
 
 	app.Get("/old", func(context.Context, struct{}) (bites.Redirect, error) {
-		return bites.Redirect{Status: 302, Location: "/new"}, nil
+		return bites.Redirect{Location: "/new"}, nil
 	}, pub)
 	app.Get("/new", func(context.Context, struct{}) (bites.Text, error) { return bites.Text{Body: "new"}, nil }, pub)
 	app.Get("/start", func(context.Context, struct{}) (bites.Redirect, error) {
-		return bites.Redirect{Status: 302, Location: "/seen", Cookies: []bites.Cookie{{Name: "flash", Value: "hi"}}}, nil
+		return bites.Redirect{Location: "/seen", Cookies: []bites.SetCookie{{Name: "flash", Value: "hi"}}}, nil
 	}, pub)
 	app.Post("/form", func(context.Context, echo) (bites.SeeOther, error) {
 		return bites.SeeOther{Location: "/done?ok=1"}, nil
@@ -153,14 +153,14 @@ func clientApp(clk bites.Clock, key byte, store bites.SessionStore) (*bites.App,
 		return bites.Text{Body: "done"}, nil
 	}, pub)
 	app.Post("/keep", func(context.Context, echo) (bites.Redirect, error) {
-		return bites.Redirect{Status: 307, Location: "/echo"}, nil
+		return bites.Redirect{Location: "/echo"}, nil
 	}, pub)
 	app.Post("/echo", func(_ context.Context, in echo) (bites.Text, error) { return bites.Text{Body: string(in.Body)}, nil }, pub)
 	app.Get("/loop", func(context.Context, struct{}) (bites.Redirect, error) {
-		return bites.Redirect{Status: 302, Location: "/loop"}, nil
+		return bites.Redirect{Location: "/loop"}, nil
 	}, pub)
 	app.Get("/away", func(context.Context, struct{}) (bites.Redirect, error) {
-		return bites.Redirect{Status: 302, Location: "https://other.example/x"}, nil
+		return bites.Redirect{Location: "https://other.example/x"}, nil
 	}, pub)
 	app.Get("/hdr", func(_ context.Context, in struct{ Header struct{ XTrace string } }) (bites.Text, error) {
 		return bites.Text{Body: in.Header.XTrace}, nil
@@ -360,11 +360,11 @@ func TestARedirectIsAnsweredAsItIsUnlessFollowIsSet(t *testing.T) {
 	app, _ := clientApp(bitetest.NewClock(), 1, &memStore{})
 	srv := bitetest.Start(t, app)
 	c := srv.Client()
-	if r := get(c, "/old"); r.Status != 302 || r.Get("Location") != "/new" || r.Redirects != nil {
+	if r := get(c, "/old"); r.Status != 307 || r.Get("Location") != "/new" || r.Redirects != nil {
 		t.Fatalf("without Follow: %d %q", r.Status, r.Get("Location"))
 	}
 	r := c.Do(bitetest.Request{Method: "GET", Target: "/old", Follow: true})
-	if r.Status != 200 || r.Text() != "new" || len(r.Redirects) != 1 || r.Redirects[0].Status != 302 || r.Redirects[0].Get("Location") != "/new" {
+	if r.Status != 200 || r.Text() != "new" || len(r.Redirects) != 1 || r.Redirects[0].Status != 307 || r.Redirects[0].Get("Location") != "/new" {
 		t.Fatalf("with Follow: %d %q %+v", r.Status, r.Text(), r.Redirects)
 	}
 }
@@ -380,7 +380,7 @@ func TestAFollowedRedirectCarriesTheCookieTheRedirectSet(t *testing.T) {
 	}
 }
 
-func TestA303AndAPostedA302BecomeAGetWithNoBodyAndA307KeepsTheMethodAndBody(t *testing.T) {
+func TestA303BecomesAGetWithNoBodyAndA307KeepsTheMethodAndBody(t *testing.T) {
 	t.Parallel()
 	app, _ := clientApp(bitetest.NewClock(), 1, &memStore{})
 	srv := bitetest.Start(t, app)
@@ -399,7 +399,7 @@ func TestARedirectLoopFailsTheTestAfterTenNamingTheChain(t *testing.T) {
 	t.Parallel()
 	app, _ := clientApp(bitetest.NewClock(), 1, &memStore{})
 	msg := clientFails(t, app, bitetest.Request{Method: "GET", Target: "/loop", Follow: true})
-	if !strings.HasPrefix(msg, "bitetest: more than 10 redirects: 302 /loop, 302 /loop") || !strings.Contains(msg, "send the Request without Follow to read each Location") {
+	if !strings.HasPrefix(msg, "bitetest: more than 10 redirects: 307 /loop, 307 /loop") || !strings.Contains(msg, "send the Request without Follow to read each Location") {
 		t.Fatalf("the failure was %q", msg)
 	}
 }
@@ -434,10 +434,10 @@ func TestACookieABrowserWouldRefuseFailsTheTestSayingWhy(t *testing.T) {
 	app := bites.New()
 	app.Public()
 	app.Get("/wide", func(context.Context, struct{}) (bites.NoContent, error) {
-		return bites.NoContent{Cookies: []bites.Cookie{{Name: "a", Value: "1", Domain: "other.example"}}}, nil
+		return bites.NoContent{Cookies: []bites.SetCookie{{Name: "a", Value: "1", Domain: "other.example"}}}, nil
 	})
 	app.Get("/host", func(context.Context, struct{}) (bites.NoContent, error) {
-		return bites.NoContent{Cookies: []bites.Cookie{{Name: "__Host-a", Value: "1", Path: "/x"}}}, nil
+		return bites.NoContent{Cookies: []bites.SetCookie{{Name: "__Host-a", Value: "1", Path: "/x"}}}, nil
 	})
 	for target, want := range map[string]string{
 		"/wide": "Domain=other.example does not cover the host test that was asked",

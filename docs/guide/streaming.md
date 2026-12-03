@@ -1,10 +1,10 @@
 # Streaming and SSE
 
-**A handler streams by returning a `Stream`, an `SSE` or an `Events`: the status and headers are fixed in the return value, and a function writes the body while the connection stays open.**
+**A handler streams by returning a `Stream` or an `Events`: the status and headers are fixed in the return value, and a function writes the body while the connection stays open.**
 
-**Reference:** [`Stream`, `SSE`, `Events`](../reference/responses.md) · **Design:** [Responses](../design/responses.md)
+**Reference:** [`Stream`, `Events`](../reference/responses.md) · **Design:** [Responses](../design/responses.md)
 
-Use [`Events[T]`](../reference/responses.md#events) for server-sent events whose data is JSON, which a browser's `EventSource` reads, [`SSE`](../reference/responses.md#sse) for events whose data is text of your own, and [`Stream`](../reference/responses.md#stream) for anything else that is written over time: a large export, NDJSON, a feed. The writer exists only inside the function, so a goroutine that kept it cannot write into a connection that has moved on to another request ([ADR 0030](../adr/0030-streaming-is-a-return-type.md), [ADR 0008](../adr/0008-no-pooled-object-reaches-the-user.md)). For a file whose size is known, use [`File`](./files.md) instead.
+Use [`Events[T]`](../reference/responses.md#events) for server-sent events, which a browser's `EventSource` reads, and [`Stream`](../reference/responses.md#stream) for anything else that is written over time: a large export, NDJSON, a feed. The writer exists only inside the function, so a goroutine that kept it cannot write into a connection that has moved on to another request ([ADR 0030](../adr/0030-streaming-is-a-return-type.md), [ADR 0008](../adr/0008-no-pooled-object-reaches-the-user.md)). For a file whose size is known, use [`File`](./files.md) instead. For events that are the messages of a room or a user, which several clients watch and other instances publish, return [`Topics.Events`](../reference/realtime.md#realtimetopicsevents) instead of writing the loop yourself ([below](#the-events-of-a-topic)).
 
 ## Sending typed events
 
@@ -21,7 +21,7 @@ type Tick struct {
 }
 
 func feed(ctx context.Context, in Feed) (bites.Events[Tick], error) {
-	return bites.Events[Tick]{Func: func(ctx context.Context, e bites.EventSender[Tick]) error {
+	return bites.Events[Tick]{Send: func(ctx context.Context, e bites.EventSender[Tick]) error {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for n := 1; ; n++ {
@@ -65,9 +65,11 @@ event: tick
 data: {"n":2}
 ```
 
-[`EventSender.Send`](../reference/responses.md#eventsendersend)`(name, v)` sends `v` as the data of an event of type `name` (`""` is the browser's `message`), and [`EventSender.SendEvent`](../reference/responses.md#eventsendersendevent)`(ev, v)` takes the `ID`, `Name` and `Retry` of an [`Event`](../reference/responses.md#event) as well: `ID` is the `Last-Event-ID` the browser sends back when it reconnects, and `Retry` is how long it waits before reconnecting, in whole milliseconds. The fields go out in the order `id`, `event`, `retry`, `data`, flushed at once. The value is one line of JSON, so it is one `data:` field, encoded with the field names of [`WithNaming`](../reference/app.md#withnaming) by the encoder compiled for `T` at Registration: a typed event allocates nothing, where a `json.Marshal` and a `string` of its result cost about 4 allocations an event and twice the time ([ADR 0030](../adr/0030-streaming-is-a-return-type.md)). The event's `Data` must be empty, since the data is `v`.
+[`EventSender.Send`](../reference/responses.md#eventsendersend)`(v)` sends `v` as the data of an event of the browser's default type, `message`, and [`EventSender.SendEvent`](../reference/responses.md#eventsendersendevent)`(ev, v)` takes the `ID`, `Name` and `Retry` of an [`Event`](../reference/responses.md#event) as well: `Name` is the event type the browser dispatches, `ID` is the `Last-Event-ID` the browser sends back when it reconnects, and `Retry` is how long it waits before reconnecting, in whole milliseconds. The fields go out in the order `id`, `event`, `retry`, `data`, flushed at once. The value is one line of JSON, so it is one `data:` field, encoded with the field names of [`WithNaming`](../reference/app.md#withnaming) by the encoder compiled for `T` at Registration: an event allocates nothing, where a `json.Marshal` and a `string` of its result cost about 4 allocations an event and twice the time ([ADR 0030](../adr/0030-streaming-is-a-return-type.md)).
 
-**A `T` that cannot be JSON is refused at Registration, and the API document states `T`'s schema for every event.** A channel or a function in `T`, `Events[[]byte]` (bytes would go out as base64; send them as text with an `SSE`), and an `Events` of a response type such as `Events[bites.Text]` panic at the route's line. In the [API document](./openapi.md) the response is `text/event-stream` with an `x-itemSchema` that gives one event, whose `data` is JSON of `T`'s schema.
+**A stream of text is an `Events[string]`.** Each event's data is the string as JSON, quoted, so a line break in it is `\n` inside one `data:` field and the client reads it back with `JSON.parse(e.data)`. There is no second type for text of your own: data that is already JSON is a `T` whose `MarshalJSON` returns it.
+
+**A `T` that cannot be JSON is refused at Registration, and the API document states `T`'s schema for every event.** A channel or a function in `T`, `Events[[]byte]` (bytes would go out as base64; send text as an `Events[string]`), and an `Events` of a response type such as `Events[bites.Text]` panic at the route's line. In the [API document](./openapi.md) the response is `text/event-stream` with an `x-itemSchema` that gives one event, whose `data` is JSON of `T`'s schema.
 
 **An `Events` is a `Stream` that is live, has the content type `text/event-stream` and `Cache-Control: no-cache` unless its `Header` says otherwise, and always answers 200.** Its function returns `nil` to end the response cleanly. Use `Header` and `Cookies` on the `Events` value to add headers and cookies to the head; a status other than 200 needs a `Stream`. A name or an ID with a line break fails with [`ErrBadEvent`](../reference/responses.md#errbadevent) and sends nothing, because it would end the field and let the sender begin another; a value JSON cannot hold, a NaN, fails with the encoder's error and sends nothing. The sender is safe to use from several goroutines, each event written whole.
 
@@ -91,40 +93,20 @@ func pulse(ctx context.Context, e bites.EventSender[Tick], every time.Duration) 
 }
 ```
 
-## Sending events of your own text
+## The events of a topic
 
-**An [`SSE`](../reference/responses.md#sse) handler returns a function that receives an [`EventWriter`](../reference/responses.md#eventwriter) and sends [`Event`](../reference/responses.md#event) values whose `Data` is a string.** Use it when the data is not JSON, or is JSON you already hold as text.
-
-<!-- compiles: decls -->
-```go
-func status(ctx context.Context, in Feed) (bites.SSE, error) {
-	return bites.SSE{Func: func(ctx context.Context, e bites.EventWriter) error {
-		return e.Send(bites.Event{Name: "status", Data: "room " + in.Path.Room + " is open\nwelcome"})
-	}}, nil
-}
-```
-
-[`EventWriter.Send`](../reference/responses.md#eventwritersend) writes the fields in the order `id`, `event`, `retry`, `data` and flushes at once. An `Event` has `ID`, `Name`, `Data` and `Retry`, as above. A `Data` with line breaks becomes one `data:` field a line, which the browser joins again. An `SSE` is live, `text/event-stream` and 200, as an `Events` is.
-
-**Send a comment now and then here too.** [`EventWriter.Comment`](../reference/responses.md#eventwritercomment) writes a line the browser ignores, and flushes.
+**A route that streams the messages of a room, a user or an order returns [`Topics.Events`](../reference/realtime.md#realtimetopicsevents)`(key)`, the same family its WebSockets subscribe to.** The stream gets, as one event of JSON each, every message a Socket of that key gets, on every instance when the family's Broker carries it ([WebSockets](./websockets.md#streaming-a-topic-as-server-sent-events)):
 
 <!-- compiles: decls -->
 ```go
-func heartbeat(ctx context.Context, e bites.EventWriter, every time.Duration) error {
-	t := time.NewTicker(every)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-t.C:
-			if err := e.Comment("keep-alive"); err != nil {
-				return err
-			}
-		}
-	}
+var watchers = realtime.NewTopics("room.", realtime.NewLocalBroker(), realtime.TopicsOptions[Tick]{})
+
+func watch(ctx context.Context, in Feed) (bites.Events[Tick], error) {
+	return watchers.Events(in.Path.Room)
 }
 ```
+
+It is held to what a Socket is held to, so a hand-written loop does not have to remember it: the comment `open` at once, so `EventSource` fires its open event; each message encoded once for every reader of the key on the instance; a queue of at most `Limits.SendQueue` bytes a reader, and a reader that falls behind it is sent the family's `GapNotice`, then a comment that says why, and its stream ends with a Warn in the log, so a client never loses messages in silence; and a keep-alive comment every `Limits.HeartbeatInterval`. An empty key, or one the Broker does not carry, is an error the handler returns as its answer, before the stream opens.
 
 ## Streaming a large export
 
@@ -138,7 +120,7 @@ func export(ctx context.Context, in Export) (bites.Stream, error) {
 	return bites.Stream{
 		Attachment: "rows.csv",
 		Header:     bites.Header{"Content-Type": {"text/csv; charset=utf-8"}},
-		Func: func(ctx context.Context, w *bites.StreamWriter) error {
+		Write: func(ctx context.Context, w *bites.StreamWriter) error {
 			for i := range 100000 {
 				if _, err := fmt.Fprintf(w, "%d,row\n", i); err != nil {
 					return err
@@ -162,7 +144,7 @@ func export(ctx context.Context, in Export) (bites.Stream, error) {
 
 **The function's context is cancelled when the client leaves.** The cancellation is armed when the function first looks at `ctx.Done()` ([ADR 0016](../adr/0016-the-handler-context-is-cancelled-on-disconnect.md)). A function that never looks finds out from its next write failing, so return when a write returns an error.
 
-**[`Shutdown`](../reference/app.md#appshutdown) cancels the context of a live stream with the cause [`ErrServerClosed`](../reference/app.md#errserverclosed), and waits for a plain one.** An SSE never ends by itself, so waiting for it would spend the whole Shutdown deadline on every deploy; a download of 2 GB must not be cut at the first signal ([ADR 0029](../adr/0029-shutdown-drains-and-then-closes.md), [ADR 0030](../adr/0030-streaming-is-a-return-type.md)). `SSE` and `Events` are live by construction. A `Stream` is plain unless it sets `Live: true`, as an NDJSON feed that has no end of its own does:
+**[`Shutdown`](../reference/app.md#appshutdown) cancels the context of a live stream with the cause [`ErrServerClosed`](../reference/app.md#errserverclosed), and waits for a plain one.** An event stream never ends by itself, so waiting for it would spend the whole Shutdown deadline on every deploy; a download of 2 GB must not be cut at the first signal ([ADR 0029](../adr/0029-shutdown-drains-and-then-closes.md), [ADR 0030](../adr/0030-streaming-is-a-return-type.md)). An `Events` is live by construction. A `Stream` is plain unless it sets `Live: true`, as an NDJSON feed that has no end of its own does:
 
 <!-- compiles: decls -->
 ```go
@@ -170,7 +152,7 @@ func follow(ctx context.Context, in Export) (bites.Stream, error) {
 	return bites.Stream{
 		Live:   true,
 		Header: bites.Header{"Content-Type": {"application/x-ndjson"}},
-		Func: func(ctx context.Context, w *bites.StreamWriter) error {
+		Write: func(ctx context.Context, w *bites.StreamWriter) error {
 			enc := json.NewEncoder(w)
 			for n := 1; ; n++ {
 				select {
@@ -193,11 +175,11 @@ func follow(ctx context.Context, in Export) (bites.Stream, error) {
 }
 ```
 
-At Shutdown an `SSE` or `Events` response ends with its terminating chunk (`EventSource` reconnects either way). A live `Stream` ends without its terminating chunk, so a client cannot mistake a cut feed for a complete one, whatever the function returns.
+At Shutdown an `Events` response ends with its terminating chunk (`EventSource` reconnects either way). A live `Stream` ends without its terminating chunk, so a client cannot mistake a cut feed for a complete one, whatever the function returns.
 
 ## Giving back what the handler took
 
-**Take a limit in the handler and give it back in `Done`.** A per-person "one export at a time" turn is best taken in the handler, so a second request is an ordinary 429 before any byte, but the handler cannot tell a GET from a HEAD, and `Func` runs after the handler returns and not at all for a HEAD. `Done` is a field of `Stream`, `SSE` and `Events` that the engine calls exactly once when the response is over, so the release has one place:
+**Take a limit in the handler and give it back in `Done`.** A per-person "one export at a time" turn is best taken in the handler, so a second request is an ordinary 429 before any byte, but the handler cannot tell a GET from a HEAD, and `Write` runs after the handler returns and not at all for a HEAD. `Done` is a field of `Stream` and `Events` that the engine calls exactly once when the response is over, so the release has one place:
 
 <!-- compiles: decls -->
 ```go
@@ -211,7 +193,7 @@ func exportOnce(ctx context.Context, in Export) (bites.Stream, error) {
 	}
 	return bites.Stream{
 		Done: func() { <-exportTurns },
-		Func: func(ctx context.Context, w *bites.StreamWriter) error {
+		Write: func(ctx context.Context, w *bites.StreamWriter) error {
 			_, err := w.WriteString("rows")
 			return err
 		},
@@ -219,7 +201,7 @@ func exportOnce(ctx context.Context, in Export) (bites.Stream, error) {
 }
 ```
 
-`Done` runs once for every way the response can end: the function returned (nil, an error, a panic, a write that failed because the client left, a Shutdown cut), and in place of the function when it never runs (a HEAD, a nil `Func`, a status without a body, a middleware that replaced the answer, returned an error or panicked after the handler). It also runs for a `Stream` the handler returned together with an error. It runs on the connection's goroutine after the last byte, never at the same time as `Func`, and a panic in it is recovered and logged. A handler that takes something and then returns an error alone, without a `Stream`, gives it back itself, since no `Done` was returned. `Done` follows `Func`'s return: a `Func` that never returns holds what the handler took, so end it on its context.
+`Done` runs once for every way the response can end: the function returned (nil, an error, a panic, a write that failed because the client left, a Shutdown cut), and in place of the function when it never runs (a HEAD, a nil `Write` or `Send`, a status without a body, a middleware that replaced the answer, returned an error or panicked after the handler). It also runs for a `Stream` the handler returned together with an error. It runs on the connection's goroutine after the last byte, never at the same time as the function, and a panic in it is recovered and logged. A handler that takes something and then returns an error alone, without a `Stream`, gives it back itself, since no `Done` was returned. `Done` follows the function's return: a function that never returns holds what the handler took, so end it on its context.
 
 ## Slow clients and write deadlines
 
@@ -239,15 +221,15 @@ The deadline alone does not stop a slow reader of small events, because the kern
 - A [`Timeout`](./first-party-middleware.md#cutting-off-a-slow-handler) bounds the time to produce the stream and not its life; end a stream by a time with its own timer.
 - A HEAD request gets the head and no body, and the function does not run; its `Done` does ([below](#giving-back-what-the-handler-took)).
 
-**Three mistakes are refused at Registration for every stream** ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)): a pointer (`*Stream`, `*SSE`, `*Events[T]`), because a stream is returned by value; a stream as the `Body` of a wrapper such as `OK[SSE]`, because its status and headers are its own; and a HEAD route that returns a stream. An `Events` adds the refusals of its `T`, [above](#sending-typed-events).
+**Three mistakes are refused at Registration for every stream** ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)): a pointer (`*Stream`, `*Events[T]`), because a stream is returned by value; a stream as the `Body` of a wrapper such as `OK[Events[T]]`, because its status and headers are its own; and a HEAD route that returns a stream. An `Events` adds the refusals of its `T`, [above](#sending-typed-events).
 
 ```text
 GET /x: the handler returns *Stream; a stream is returned by value, because its function and its writer live for one response
 	registered at main.go:20
 ```
 
-A `Func` that is nil (on a `Stream`, an `SSE` or an `Events`), or a `Status` outside 200 to 599 (or 204 or 304), is a 500, logged, because the value is not known until the request.
+A `Write` that is nil on a `Stream`, or a `Send` that is nil on an `Events`,, or a `Status` outside 200 to 599 (or 204 or 304), is a 500, logged, because the value is not known until the request.
 
 ## Cost
 
-**A stream costs 4 allocations and each write costs none**, a plain request's 2 plus the writer and the runner that carries the function; an `SSE` event of up to 1 KiB and an `Events` event of up to 512 B, its data encoded, allocate nothing; a larger typed event grows the stream's buffer once and keeps it up to 64 KiB. The runner of an `Events` carries that 512-byte buffer, so a live `Events` holds about 600 B more than an `SSE` ([ADR 0003](../adr/0003-the-trade-budget.md), the row for streams).
+**A stream costs 4 allocations and each write costs none**, a plain request's 2 plus the writer and the runner that carries the function; an `Events` event of up to 512 B, its data encoded, allocates nothing; a larger event grows the stream's buffer once and keeps it up to 64 KiB. The runner of an `Events` carries that 512-byte buffer. A publish to the readers of a topic costs 1 allocation, the event, built once and shared, for one reader or ten ([ADR 0003](../adr/0003-the-trade-budget.md), the row for streams).

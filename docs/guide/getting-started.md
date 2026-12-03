@@ -44,9 +44,13 @@ type CreateNote struct {
 	Body struct{ Title bites.NonEmpty }
 }
 
-type Notes struct{}
+// Notes holds what the handlers need: here, the route of one note, which Create builds the
+// Location of a new note from.
+type Notes struct {
+	show bites.Route[GetNote]
+}
 
-func (Notes) Get(ctx context.Context, in GetNote) (Note, error) {
+func (*Notes) Get(ctx context.Context, in GetNote) (Note, error) {
 	title := "a note"
 	if in.Query.Shout.Or(false) {
 		title = "A NOTE"
@@ -54,21 +58,21 @@ func (Notes) Get(ctx context.Context, in GetNote) (Note, error) {
 	return Note{ID: in.Path.ID, Title: title}, nil
 }
 
-func (Notes) Create(ctx context.Context, in CreateNote) (bites.Created[Note], error) {
+func (n *Notes) Create(ctx context.Context, in CreateNote) (bites.Created[Note], error) {
 	note := Note{ID: 1, Title: string(in.Body.Title)}
-	return bites.Created[Note]{Body: note, Location: "/notes/1"}, nil
+	return bites.CreatedAt(n.show, note, func(in *GetNote) { in.Path.ID = note.ID }), nil
 }
 
 func newApp() *bites.App {
 	app := bites.New()
-	notes := Notes{}
-	app.Get("/notes/{id}", notes.Get, bites.Public())
+	notes := &Notes{}
+	notes.show = app.Get("/notes/{id}", notes.Get, bites.Public())
 	app.Post("/notes", notes.Create, bites.Public())
 	return app
 }
 ```
 
-`Get` returns a `Note`, which is answered as a 200 with the value as JSON. `Create` returns [`Created`](../reference/responses.md#created), a wrapper that makes the status 201 and sets the `Location` header ([ADR 0013](../adr/0013-other-statuses-are-wrapper-types.md)). `Opt` says a field may be absent ([`Opt`](../reference/input.md#opt)), and [`NonEmpty`](../reference/input.md#nonempty) says a string must not be empty. A plain field is required ([ADR 0041](../adr/0041-presence-is-a-type.md)).
+`Get` returns a `Note`, which is answered as a 200 with the value as JSON. `Create` returns [`Created`](../reference/responses.md#created), a wrapper that makes the status 201 and sets the `Location` header ([ADR 0013](../adr/0013-other-statuses-are-wrapper-types.md)); [`CreatedAt`](../reference/responses.md#createdat) builds that URL from the `Route` that `app.Get` returned, so it is the route's own ([ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)). `Opt` says a field may be absent ([`Opt`](../reference/input.md#opt)), and [`NonEmpty`](../reference/input.md#nonempty) says a string must not be empty. A plain field is required ([ADR 0041](../adr/0041-presence-is-a-type.md)).
 
 The routes are added with [`App.Get`](../reference/app.md#appget) and [`App.Post`](../reference/app.md#apppost) on an app made by [`New`](../reference/app.md#new). **Every route states who may call it**: [`Public()`](../reference/policies.md#public) says anyone may, and [`Policy(fn)`](../reference/policies.md#policy) gives the function that decides; a route that says neither is refused at start with a message that says which to add ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)). An app whose every route is open writes `app.Public()` once; see [Policies](./policies.md) for signed-in users, admin groups and the rest. The handlers are method values of a struct, which is how a handler reaches a database: see [Handlers](./handlers.md#handlers-that-need-a-service).
 

@@ -1,7 +1,7 @@
 // Command chat is the reference workload of bites (ADR 0002) as a program: a JSON API over
 // Postgres with long-lived WebSockets. A message posted by HTTP or by a socket is inserted and
-// published to the room's Topic, whose Broker (modules/pgnotify, Postgres LISTEN/NOTIFY) carries it
-// to every instance, and each instance sends it to the sockets in the room. See README.md for how to run it.
+// published to the room's topic, whose Broker (modules/pgnotify, Postgres LISTEN/NOTIFY) carries it
+// to every instance, and each instance sends it to the sockets and event streams in the room. See README.md for how to run it.
 package main
 
 import (

@@ -151,8 +151,8 @@ func TestTheAccessLogAddsTheAttributesAMiddlewareOrProviderAddedAfterItsOwn(t *t
 func TestTheAccessLogOfAStreamIsWrittenWhenItEndsWithTheBytesItSent(t *testing.T) {
 	clk := bitetest.NewClock()
 	srv, lb := startJSON(t, clk, func(app *bites.App) {
-		app.Get("/s", func(context.Context, Empty) (bites.SSE, error) {
-			return bites.SSE{Func: func(_ context.Context, e bites.EventWriter) error {
+		app.Get("/s", func(context.Context, Empty) (bites.Events[string], error) {
+			return bites.Events[string]{Send: func(_ context.Context, e bites.EventSender[string]) error {
 				e.Comment("hi")
 				clk.Advance(2 * time.Second) // the stream's life is in the duration, not only the time to produce it
 				e.Comment("bye")
@@ -171,7 +171,7 @@ func TestTheAccessLogOfAStreamIsWrittenWhenItEndsWithTheBytesItSent(t *testing.T
 func TestTheAccessLogOfAStreamThatFailsBeforeItsFirstByteSaysTheStatusSent(t *testing.T) {
 	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
 		app.Get("/s", func(context.Context, Empty) (bites.Stream, error) {
-			return bites.Stream{Func: func(context.Context, *bites.StreamWriter) error {
+			return bites.Stream{Write: func(context.Context, *bites.StreamWriter) error {
 				return &bites.StatusError{Status: 409, Message: "taken"}
 			}}, nil
 		})

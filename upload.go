@@ -211,11 +211,12 @@ type uploadRoute struct {
 	timeout         time.Duration
 	timeoutExplicit bool
 	maxInFlight     int
-	multipart       bool // a Multipart[T] route: its files wait in memory or on disk (ADR 0044)
+	multipart       bool // a route with a multipart Form: its files wait in memory or on disk (ADR 0044)
+	derived         bool // maxBody was derived from the Form's files and fields, not given
 	plain           bool // a route whose body is read whole: only its limits are logged, and only when MaxBody moved the timeout
 }
 
-// multiparts reports whether any route reads a Multipart body.
+// multiparts reports whether any route reads a multipart Form.
 func (a *App) multiparts() bool {
 	for _, u := range a.uploads {
 		if u.multipart {
@@ -243,7 +244,7 @@ func (a *App) planUpload(label string, cfg *routeConfig, multipart bool) {
 	if cfg.maxInFlight > 0 {
 		cfg.inflight = new(atomic.Int64)
 	}
-	a.uploads = append(a.uploads, uploadRoute{label, cfg.maxBody, cfg.bodyTimeout, explicit, cfg.maxInFlight, multipart, false})
+	a.uploads = append(a.uploads, uploadRoute{label, cfg.maxBody, cfg.bodyTimeout, explicit, cfg.maxInFlight, multipart, cfg.maxBodyDerived, false})
 }
 
 // planBody settles the body timeout of a route whose body is read whole (JSON, Raw[T], []byte, a

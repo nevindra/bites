@@ -1,0 +1,344 @@
+package realtime
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"reflect"
+	"sync"
+	"sync/atomic"
+	"unsafe"
+
+	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/internal/realtimehook"
+)
+
+// Topics is a family of topics named by a key (ADR 0084): a room per id, the frames of one User,
+// the activity of one Space, or one topic the code names, whose key is a constant ("lobby"). Each
+// key is a topic of its own: the bites.Sockets that Subscribe added, the event streams that Events
+// answered and the functions that Listen added, which one Publish to the key reaches on every
+// instance. A key is held while it has one of them on this instance and dropped when its last one
+// leaves, so a family of a million keys holds only those in use here, and the application keeps
+// no map of topics. Publish to a key reaches its Sockets on every instance even when this one has
+// none. It is made by NewTopics; the zero value is not usable and its methods return an error that
+// says so. It must not be copied, and it is safe for concurrent use.
+//
+//	rooms := realtime.NewTopics[Frame]("room.", broker, realtime.TopicsOptions[Frame]{})
+//	rooms.Subscribe(strconv.FormatInt(in.Path.Room, 10), s) // in the socket's handler
+//	rooms.Publish("7", frame)                                // anywhere
+//
+// A key is taken from what the handler knows (a path parameter its Input checked, the User a
+// Provider gave), never from a message a client sent.
+type Topics[Out any] struct {
+	mu     sync.Mutex
+	m      map[string]*topicEntry[Out]
+	prefix string
+	broker Broker // nil for the zero value
+	local  bool   // broker is a *LocalBroker: Publish reaches the topic directly, with no encoding
+	o      TopicsOptions[Out]
+	codec  *payloadCodec
+	gapLog atomic.Int64 // when a gap was last logged, in Unix nanoseconds, for a family with no GapNotice
+}
+
+// topicEntry is one key of a Topics. pending counts the calls between taking the entry and adding
+// their Socket, reader or function, so a topic that is empty for that moment is not dropped under
+// them.
+type topicEntry[Out any] struct {
+	t       *topic[Out]
+	pending int
+}
+
+// TopicsOptions are the settings of a Topics, given to NewTopics so that no message is delivered
+// before them. The zero value is valid.
+type TopicsOptions[Out any] struct {
+	// Resolve is the function each instance runs on every message delivered to a key, before its
+	// Sockets, readers and Listen functions get it: they get what it returns, and false drops the
+	// message on this instance. It is given the key the message was published to. It is how a
+	// family carries a reference: a message too large for the broker (Postgres takes under 8000
+	// bytes) is published as its id, and each instance reads the full message from its database
+	// here. It runs on the broker's delivery goroutine, one message after another, so its work must
+	// be bounded (a query with a timeout); a panic in it is recovered, logged at Error with the
+	// topic's name, and drops that message. When Out is a tagged union (ADR 0083), the reference
+	// is best a variant its ServerOnly method names: it crosses the broker, Resolve turns it into a
+	// variant a client is sent, and a message that still holds it after Resolve, or in a family
+	// with no Resolve, is not sent to the Sockets and readers (a Warn names the topic and the
+	// variant) while Listen functions get it. PublishLocal does not run it. Nil means a message is
+	// delivered as it was published.
+	Resolve func(key string, v Out) (Out, bool)
+	// GapNotice is the message this instance sends, to every Socket, reader and Listen function of
+	// a key it holds, when the broker reports that messages may have been lost (for Postgres, the
+	// LISTEN connection dropped and came back), once the family is listening again: usually a
+	// message that tells a client to reload its state, and the cue for a cache that Listens to
+	// clear itself. It is also the last event a reader of Events gets when it fell too far behind
+	// and is closed. It is called with the key, on the broker's goroutine, and must not block; a
+	// panic in it is recovered and logged, and nothing is sent. Nil means a gap is logged at Warn,
+	// one line a second at most whatever the number of keys, and a reader that fell behind gets a
+	// comment only.
+	GapNotice func(key string) Out
+	// MaxPayload is the largest encoded message in bytes, checked on Publish and on what arrives.
+	// Zero means 1 MiB, whatever the Broker accepts: a Broker with a lower limit of its own says so
+	// in the *PayloadError of the Publish that goes over it. A family on a LocalBroker encodes
+	// nothing and checks nothing.
+	MaxPayload int
+	// Log receives what happens to a message in silence otherwise: one that did not decode, one
+	// over MaxPayload, a gap, a reader closed for falling behind. Nil means slog.Default().
+	Log *slog.Logger
+}
+
+// NewTopics returns a Topics whose key k is the broker name prefix+k on every instance, so every
+// instance must use the same prefix and Out type, and the prefix must not begin another name the
+// broker carries. broker is NewLocalBroker() for an application of one process. It panics with a
+// *bites.RegistrationError, naming the line, when prefix is empty, broker is nil, Out cannot be
+// encoded as JSON, or MaxPayload is negative; a key the broker does not accept is the error of the
+// Subscribe, Events, Listen or Publish that names it.
+func NewTopics[Out any](prefix string, broker Broker, o TopicsOptions[Out]) *Topics[Out] {
+	label := "realtime.NewTopics"
+	if prefix != "" {
+		label += fmt.Sprintf(" %q", prefix)
+	}
+	switch {
+	case prefix == "":
+		refuse(label, "the prefix is empty: give the start every instance puts before a key, such as \"room.\", so the names of this family are not those of another")
+	case broker == nil:
+		refuse(label, "the broker is nil: give the Broker this family publishes through, realtime.NewLocalBroker() for an application of one process")
+	case o.MaxPayload < 0:
+		refuse(label, "MaxPayload is %d, which is not a limit: give a positive number of bytes, or zero for 1 MiB", o.MaxPayload)
+	}
+	pc, err := payloadCodecOf(reflect.TypeFor[Out]())
+	if err != nil {
+		refuse(label, "%v", err)
+	}
+	if o.MaxPayload == 0 {
+		o.MaxPayload = defaultMaxPayload
+	}
+	if o.Log == nil {
+		o.Log = slog.Default()
+	}
+	_, local := broker.(*LocalBroker)
+	return &Topics[Out]{prefix: prefix, broker: broker, local: local, o: o, codec: pc}
+}
+
+// errZeroTopics is the error of every method of a Topics that NewTopics did not make.
+var errZeroTopics = errors.New("realtime: this Topics was not made by NewTopics: make it with realtime.NewTopics(prefix, broker, options), with realtime.NewLocalBroker() for an application of one process")
+
+// check returns why key cannot name a topic of the family, or nil.
+func (ts *Topics[Out]) check(key string) error {
+	if ts == nil || ts.broker == nil {
+		return errZeroTopics
+	}
+	if key == "" {
+		return fmt.Errorf("realtime: Topics %q: the key is empty: give the id the topic is for, such as a room's, or a constant such as \"lobby\"", ts.prefix)
+	}
+	if ts.local {
+		return nil // a LocalBroker carries any name that is not empty
+	}
+	if err := ts.broker.Accepts(ts.prefix + key); err != nil {
+		return fmt.Errorf("realtime: Topics %q: the broker does not carry the key %q: %w", ts.prefix, key, err)
+	}
+	return nil
+}
+
+// hold makes the topic of key if it has none and calls add with it, the topic kept from being
+// dropped until add has run.
+func (ts *Topics[Out]) hold(key string, add func(t *topic[Out])) error {
+	if err := ts.check(key); err != nil {
+		return err
+	}
+	ts.mu.Lock()
+	e := ts.m[key]
+	if e == nil {
+		e = ts.entry(key)
+	}
+	e.pending++
+	ts.mu.Unlock()
+	// Outside the family's lock: a Socket that has ended leaves its topic at once, and leaving
+	// takes that lock to drop the topic.
+	add(e.t)
+	ts.mu.Lock()
+	e.pending--
+	ts.dropIfEmpty(key, e)
+	ts.mu.Unlock()
+	return nil
+}
+
+// entry makes the topic of key; the caller holds ts.mu.
+func (ts *Topics[Out]) entry(key string) *topicEntry[Out] {
+	t := &topic[Out]{ts: ts, key: key, name: ts.prefix + key}
+	e := &topicEntry[Out]{t: t}
+	t.onEmpty = func() {
+		ts.mu.Lock()
+		ts.dropIfEmpty(key, e)
+		ts.mu.Unlock()
+	}
+	if ts.m == nil {
+		ts.m = map[string]*topicEntry[Out]{}
+	}
+	ts.m[key] = e
+	return e
+}
+
+// dropIfEmpty forgets the topic of key when nothing is in it or joining it; the caller holds ts.mu.
+func (ts *Topics[Out]) dropIfEmpty(key string, e *topicEntry[Out]) {
+	if ts.m[key] == e && e.pending == 0 && e.t.count() == 0 {
+		delete(ts.m, key)
+		if len(ts.m) == 0 {
+			ts.m = nil // a map does not shrink: an empty family gives back what its busiest moment took
+		}
+	}
+}
+
+// lookup is the topic of key on this instance, or nil.
+func (ts *Topics[Out]) lookup(key string) *topic[Out] {
+	if ts == nil || ts.broker == nil {
+		return nil
+	}
+	ts.mu.Lock()
+	e := ts.m[key]
+	ts.mu.Unlock()
+	if e == nil {
+		return nil
+	}
+	return e.t
+}
+
+// Subscribe adds s to the topic of key, every message of it reaching s; the topic is made if this
+// is its first subscriber. Subscribing twice, or a Socket that never opened or has closed, does
+// nothing, and subscribing a Socket that SubscribeUnless added takes its function away. A Socket
+// leaves every key it is in when it closes. It returns an error, and subscribes nothing, for an
+// empty key, for one the broker does not carry, and on a Topics NewTopics did not make: return it
+// from the handler and the upgrade is refused.
+func (ts *Topics[Out]) Subscribe(key string, s *bites.Socket[Out]) error {
+	return ts.subscribe(key, s, nil)
+}
+
+// SubscribeUnless adds s to the topic of key with a function that decides, for each message,
+// whether s is left out: skip returns true and s does not get that message, which the others still
+// get. It is for what differs from one Socket to the next on a key they share, such as the people
+// a User muted or blocked: skip reads the User's current state, so muting needs no new
+// subscription. The message is still encoded and framed once for every Socket that gets it.
+//
+// skip runs for each message on the goroutine that delivers (the broker's), outside the topic's
+// lock, so it must be quick and must not block; it must not change v. A panic in skip is recovered
+// and logged at Error, and s does not get that message: a filter that fails leaves the Socket out
+// rather than letting through what it was meant to hold back. Calling it again replaces the
+// function, and Subscribe takes it away. It returns Subscribe's errors, and panics when skip is
+// nil: use Subscribe.
+func (ts *Topics[Out]) SubscribeUnless(key string, s *bites.Socket[Out], skip func(v Out) bool) error {
+	if skip == nil {
+		panic("realtime: Topics.SubscribeUnless: skip is nil: give the function that leaves this socket out of a message, or use Subscribe for every message")
+	}
+	return ts.subscribe(key, s, skip)
+}
+
+func (ts *Topics[Out]) subscribe(key string, s *bites.Socket[Out], skip func(Out) bool) error {
+	if err := ts.check(key); err != nil {
+		return err
+	}
+	c := realtimehook.SocketOf(s)
+	if c == nil {
+		return nil // a Socket that never opened has nothing to deliver to
+	}
+	return ts.hold(key, func(t *topic[Out]) { t.subscribe(c, skip) })
+}
+
+// Unsubscribe removes s from the topic of key; the topic is dropped when s was its last subscriber.
+func (ts *Topics[Out]) Unsubscribe(key string, s *bites.Socket[Out]) {
+	c := realtimehook.SocketOf(s)
+	if c == nil {
+		return
+	}
+	if t := ts.lookup(key); t != nil {
+		t.unsubscribe(c) // leaving drops the topic, which takes the family's lock
+	}
+}
+
+// Listen calls fn with every message the topic of key delivers, until the stop it returns is
+// called: every message the broker delivers from any instance, this one's included, after
+// Resolve, and the GapNotice of a gap. It is how the server's own code hears one key without a
+// Socket, as a cache that drops its entry on every instance when one of them publishes its key.
+// The topic of key is held while fn listens, as it is for a Socket.
+//
+// fn runs on the goroutine that delivers and must not block: the broker's, one message after
+// another, so a slow fn holds back every later message of the key on this instance (on a
+// LocalBroker it is the goroutine that called Publish, so two Publish calls at once call fn at
+// once). Every function, Socket and reader gets the same value, so fn must not change what a
+// slice or map in it holds. A panic in fn is recovered and logged at Error with the topic's name,
+// and the next message still reaches it. stop may be called more than once and from any
+// goroutine, fn included; a message being delivered while stop runs may still reach fn, and none
+// that is delivered after it returns does. Listen returns Subscribe's errors, and listens to
+// nothing, and panics when fn is nil.
+func (ts *Topics[Out]) Listen(key string, fn func(Out)) (stop func(), err error) {
+	if fn == nil {
+		panic("realtime: Topics.Listen: fn is nil: give the function that receives each message of the key")
+	}
+	err = ts.hold(key, func(t *topic[Out]) { stop = t.listen(fn) })
+	return stop, err
+}
+
+// Publish sends v to the Sockets, readers and functions of key on every instance, this one's
+// included, whether or not any has one: through the broker, so it returns what the broker says (it
+// may block for the broker's round trip, bounded by the broker's own timeout), and a message
+// published here and by another instance arrives in one order everywhere (ADR 0081). On a
+// LocalBroker it reaches this instance's Sockets of key at once, Resolve run on it, and never
+// blocks: a Socket whose queue is full is closed (ADR 0037) and does not hold the others. A key with
+// none anywhere is no error. It returns an error for an empty key, for one the broker does not
+// carry, on a Topics NewTopics did not make, and the encoding's: a *PayloadError over MaxPayload,
+// and an error wrapping ErrBrokerDown or ErrBrokerClosed that a handler returns as a 503.
+func (ts *Topics[Out]) Publish(key string, v Out) error {
+	// A key held here was checked when it was made, and its topic knows its name: publishing to
+	// it costs no check and no concatenation.
+	t := ts.lookup(key)
+	if t == nil {
+		if err := ts.check(key); err != nil {
+			return err
+		}
+	}
+	if ts.local {
+		if t == nil {
+			return nil
+		}
+		v, ok := t.resolve(v)
+		if !ok {
+			return nil
+		}
+		return t.publishLocal(v)
+	}
+	var name string
+	if t != nil {
+		name = t.name
+	} else {
+		name = ts.prefix + key
+	}
+	return publishThrough(ts.broker, name, ts.o.MaxPayload, ts.codec.enc, noescapeP(unsafe.Pointer(&v)))
+}
+
+// PublishLocal sends v to this instance's Sockets, readers and functions of key only, never
+// through the broker and without Resolve, with Publish's guarantees of one frame and no blocking.
+// It is for a message about this instance. A key with none here is no error.
+func (ts *Topics[Out]) PublishLocal(key string, v Out) error {
+	if ts == nil || ts.broker == nil {
+		return errZeroTopics
+	}
+	if t := ts.lookup(key); t != nil {
+		return t.publishLocal(v)
+	}
+	return nil
+}
+
+// Len is the number of Sockets of key on this instance; readers and functions are not counted.
+func (ts *Topics[Out]) Len(key string) int {
+	if t := ts.lookup(key); t != nil {
+		return t.len()
+	}
+	return 0
+}
+
+// Keys is the number of keys held on this instance, each a topic in memory.
+func (ts *Topics[Out]) Keys() int {
+	if ts == nil {
+		return 0
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return len(ts.m)
+}

@@ -18,6 +18,9 @@
 //   - Every attempt has a timeout, the body of a response is capped, and a redirect is not followed.
 //   - Every retry is a log line, and a request made inside a bites request carries its trace.
 //
+// JSON is the typed call beside Do: it decodes a 2xx into a type and returns a *StatusError, with the
+// problem+json body of a bites service, for any other status. Use Do for what is not a JSON answer.
+//
 // It does not keep a circuit breaker (ADR 0097 says why and when). Its only dependency is the core
 // of bites, for the logger and the trace of a request. Make a Client with New and share it: it is
 // safe for concurrent use and holds the connection pool of its Transport.
@@ -210,6 +213,7 @@ type idemKey struct{}
 // a DELETE (idempotent by RFC 9110, but not every API keeps to it, and a DELETE repeated after it
 // worked answers 404), or a POST that the server deduplicates some other way.
 //
+// It is the one way to declare it, since Do and JSON take a request and nothing beside it (ADR 0097).
 // Idempotent(ctx, false) says the opposite, for a GET that has an effect. A declaration wins over
 // the method and over the Idempotency-Key header. Without one, a request is idempotent when its
 // method is GET, HEAD, OPTIONS or TRACE, or when it has the Idempotency-Key header

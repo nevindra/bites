@@ -13,7 +13,7 @@
 //	obj, err := store.Put(ctx, "avatars/"+id+".png", in.Body, storage.PutOptions{ContentType: "image/png"})
 //
 //	// in a handler that serves it, with ranges and conditional requests answered:
-//	f, err := storage.File(ctx, store, "avatars/"+id+".png")
+//	f, err := storage.Serve(ctx, store, "avatars/"+id+".png")
 //
 // Store is the least a disk must do: Put, Open, Stat, Delete and List. Anything beyond that is an
 // optional interface the application asserts where it needs it, as it does Presigner: Copier (a
@@ -551,7 +551,7 @@ func checkExpires(d time.Duration) (time.Duration, error) {
 	return d, nil
 }
 
-// File returns the answer of a handler that serves the object at key: a bites.File with its size,
+// Serve returns the answer of a handler that serves the object at key: a bites.File with its size,
 // modification time and ETag, so ranges, If-None-Match, If-Modified-Since and HEAD are answered by
 // the core (ADR 0064) and a 304 or a HEAD reads nothing from the store. The body is opened only
 // when one is sent, with the request's context.
@@ -565,26 +565,20 @@ func checkExpires(d time.Duration) (time.Duration, error) {
 //
 // The Store is asked twice, by Stat now and by Open when the body is sent; an object replaced
 // between them fails that one answer with ErrChanged (a 500, logged) and the next answer is right.
-func File(ctx context.Context, s Store, key string) (bites.File, error) {
+func Serve(ctx context.Context, s Store, key string) (bites.File, error) {
 	o, err := s.Stat(ctx, key)
 	if err != nil {
 		return bites.File{}, err
 	}
-	h := bites.Header{}
+	f := bites.FileOpen(key, o.Size, o.ModTime, func(ctx context.Context) (io.ReadSeekCloser, error) { return s.Open(ctx, key) })
+	f.ContentType = o.ContentType
 	if o.ETag != "" {
-		h.Set("ETag", `"`+o.ETag+`"`)
+		f.Header.Set("ETag", `"`+o.ETag+`"`)
 	}
 	if o.CacheControl != "" {
-		h.Set("Cache-Control", o.CacheControl)
+		f.Header.Set("Cache-Control", o.CacheControl)
 	}
-	return bites.File{
-		Name:        key,
-		ContentType: o.ContentType,
-		Size:        o.Size,
-		ModTime:     o.ModTime,
-		Header:      h,
-		Open:        func(ctx context.Context) (io.ReadSeekCloser, error) { return s.Open(ctx, key) },
-	}, nil
+	return f, nil
 }
 
 // ctxReader stops a read when the context is done, so a Put whose caller left stops copying.

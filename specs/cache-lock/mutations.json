@@ -82,5 +82,103 @@
         "replace": "then"
       }
     ]
+  },
+  {
+    "plant": "ExtendChecksOwner",
+    "test": {
+      "dir": "modules/cache",
+      "run": "TestAHolderWhoseTTLEndedCannotExtendTheLockOfTheOneAfterIt"
+    },
+    "edits": [
+      {
+        "file": "modules/cache/lock.go",
+        "find": "\tok, err := l.c.o.Store.ExtendIf(ctx, l.k, l.token, ttl)\n",
+        "replace": "\tok, err := func() (bool, error) {\n\t\te, found, err := l.c.o.Store.Get(ctx, l.k)\n\t\tif err != nil || !found {\n\t\t\treturn false, err\n\t\t}\n\t\treturn true, l.c.o.Store.Set(ctx, l.k, e.Value, ttl)\n\t}()\n"
+      }
+    ]
+  },
+  {
+    "plant": "ExtendChecksOwner",
+    "test": {
+      "dir": "modules/cache",
+      "run": "TestTheMemoryStoreHoldsTheLockSpec"
+    },
+    "edits": [
+      {
+        "file": "modules/cache/memory.go",
+        "find": "\tif !bytes.Equal(e.value, value) {\n\t\treturn false, nil // another holder's token\n\t}\n",
+        "replace": ""
+      }
+    ]
+  },
+  {
+    "plant": "ExtendChecksOwner",
+    "test": {
+      "dir": "modules/pgcache",
+      "run": "TestTheStoreHoldsTheLockSpec"
+    },
+    "edits": [
+      {
+        "file": "modules/pgcache/pgcache.go",
+        "find": "AND expires > $3 AND value = $2`",
+        "replace": "AND expires > $3 AND ($2::bytea IS NOT NULL)`"
+      }
+    ]
+  },
+  {
+    "plant": "ExtendChecksOwner",
+    "test": {
+      "dir": "modules/rediscache",
+      "run": "TestTheStoreHoldsTheLockSpec"
+    },
+    "edits": [
+      {
+        "file": "modules/rediscache/rediscache.go",
+        "find": "and r[2] == ARGV[3] then",
+        "replace": "then"
+      }
+    ]
+  },
+  {
+    "plant": "ExtendChecksLive",
+    "test": {
+      "dir": "modules/cache",
+      "run": "TestTheMemoryStoreHoldsTheLockSpec"
+    },
+    "edits": [
+      {
+        "file": "modules/cache/memory.go",
+        "find": "\tel, e := m.live(key, now) // an entry that ended is never revived\n",
+        "replace": "\tel, _ := m.items[key]\n\tvar e *memEntry\n\tif el != nil {\n\t\te = el.Value.(*memEntry)\n\t}\n"
+      }
+    ]
+  },
+  {
+    "plant": "ExtendChecksLive",
+    "test": {
+      "dir": "modules/pgcache",
+      "run": "TestTheStoreHoldsTheLockSpec"
+    },
+    "edits": [
+      {
+        "file": "modules/pgcache/pgcache.go",
+        "find": "WHERE key = $1 AND expires > $3 AND value = $2`",
+        "replace": "WHERE key = $1 AND ($3::bigint IS NOT NULL) AND value = $2`"
+      }
+    ]
+  },
+  {
+    "plant": "ExtendChecksLive",
+    "test": {
+      "dir": "modules/rediscache",
+      "run": "TestTheStoreHoldsTheLockSpec"
+    },
+    "edits": [
+      {
+        "file": "modules/rediscache/rediscache.go",
+        "find": "if e and e > tonumber(ARGV[1]) and r[2] == ARGV[3] then",
+        "replace": "if e and r[2] == ARGV[3] then"
+      }
+    ]
   }
 ]

@@ -1,12 +1,12 @@
 # Files
 
-**A handler sends a file by returning a `File` that names a root and a path inside it, revalidation and ranges are answered for it, a whole directory is served with `Static`, and every name that is missing or not allowed is the same 404.**
+**A handler sends a file by returning a `File` made by `FileRoot`, `FileFS`, `FileOpen` or `FileBytes`, revalidation and ranges are answered for it, a whole directory is served with `Static`, and every name that is missing or not allowed is the same 404.**
 
 **Reference:** [`File`, `Static`](../reference/responses.md) · **Design:** [Responses](../design/responses.md)
 
 ## Sending a file from a directory
 
-**Open the directory once as an `os.Root` and return a [`File`](../reference/responses.md#file) with the client's path inside it.** An `os.Root` refuses, in the operating system call itself, any name that leaves its directory: a `..`, an absolute name and a symbolic link that points out (Go 1.24). So a name from the client cannot name a file outside the directory, even when the handler passes it straight through ([ADR 0043](../adr/0043-cookies-and-bodies-other-than-json.md)).
+**Open the directory once as an `os.Root` and return [`FileRoot`](../reference/responses.md#fileroot) of it and the client's path inside it.** An `os.Root` refuses, in the operating system call itself, any name that leaves its directory: a `..`, an absolute name and a symbolic link that points out (Go 1.24). So a name from the client cannot name a file outside the directory, even when the handler passes it straight through ([ADR 0043](../adr/0043-cookies-and-bodies-other-than-json.md)).
 
 <!-- compiles: decls -->
 ```go
@@ -27,7 +27,7 @@ func openAssets(dir string) (*Assets, error) {
 }
 
 func (a *Assets) Get(ctx context.Context, in Download) (bites.File, error) {
-	return bites.File{Root: a.root, Name: in.Path.Name}, nil
+	return bites.FileRoot(a.root, in.Path.Name), nil
 }
 ```
 
@@ -55,13 +55,13 @@ Content-Length: 1273
 
 ## Sending a file from an fs.FS
 
-**Give `FS` instead of `Root` for an embedded or in-memory file system.** An `fs.FS` is only ever handed a name that passes `fs.ValidPath` (no `..`, no leading slash, no empty element), so it cannot be asked for anything outside it either.
+**Return [`FileFS`](../reference/responses.md#filefs) for an embedded or in-memory file system.** An `fs.FS` is only ever handed a name that passes `fs.ValidPath` (no `..`, no leading slash, no empty element), so it cannot be asked for anything outside it either.
 
 <!-- compiles: decls -->
 ```go
 func fromFS(fsys fs.FS) func(context.Context, Download) (bites.File, error) {
 	return func(ctx context.Context, in Download) (bites.File, error) {
-		return bites.File{FS: fsys, Name: in.Path.Name}, nil
+		return bites.FileFS(fsys, in.Path.Name), nil
 	}
 }
 ```
@@ -71,11 +71,11 @@ func fromFS(fsys fs.FS) func(context.Context, Download) (bites.File, error) {
 app.Get("/static/{name...}", fromFS(os.DirFS("public")))
 ```
 
-Exactly one of `Root`, `FS`, `Open` and `Content` must be set. None or several is a 500, logged, because it can only be a mistake in the handler.
+A `File` is made by one of the four constructors, each of which says where the file is, so a `File` with no source or two cannot be written. The zero `File{}` has none, and is a 500, logged, naming the constructors.
 
 ## Sending an object from a store, or bytes in memory
 
-**Give `Open` for an object in S3, GCS or a database, and `Content` for bytes you already hold.** Neither is a file system, so neither needs a fake one, and both get the ranges, validators, conditional requests, HEAD and `Attachment` of the other sources ([ADR 0064](../adr/0064-a-file-answers-its-own-conditional-and-range-requests.md)). `Open` is called only when a body is sent, with the request's context, which is cancelled when the client leaves: a viewer who closes a 2 GB video stops the read from the store, and the store call can carry the request's deadline and trace. `Size` and `ModTime` come from the row you already read, so a HEAD, a 304 and a 412 open nothing.
+**Return [`FileOpen`](../reference/responses.md#fileopen) for an object in S3, GCS or a database, and [`FileBytes`](../reference/responses.md#filebytes) for bytes you already hold.** Neither is a file system, so neither needs a fake one, and both get the ranges, validators, conditional requests, HEAD and `Attachment` of the other sources ([ADR 0064](../adr/0064-a-file-answers-its-own-conditional-and-range-requests.md)). The open function is called only when a body is sent, with the request's context, which is cancelled when the client leaves: a viewer who closes a 2 GB video stops the read from the store, and the store call can carry the request's deadline and trace. The size and the modification time come from the row you already read, so a HEAD, a 304 and a 412 open nothing.
 
 <!-- compiles: decls -->
 ```go
@@ -95,16 +95,15 @@ func fromStore(ctx context.Context, store Blobs, id string) (bites.File, error) 
 	if err != nil {
 		return bites.File{}, bites.NotFound("no such upload")
 	}
-	h := bites.Header{}
-	h.Set("ETag", `"`+obj.Version+`"`) // a zero ModTime gives no made ETag
-	return bites.File{
-		Name: obj.Name, Size: obj.Size, ModTime: obj.Modified, Header: h,
-		Open: func(ctx context.Context) (io.ReadSeekCloser, error) { return store.Reader(ctx, id) },
-	}, nil
+	f := bites.FileOpen(obj.Name, obj.Size, obj.Modified, func(ctx context.Context) (io.ReadSeekCloser, error) {
+		return store.Reader(ctx, id)
+	})
+	f.Header.Set("ETag", `"`+obj.Version+`"`) // a zero modification time gives no made ETag
+	return f, nil
 }
 ```
 
-For bytes in memory, `bites.File{Content: snapshot, Name: "snapshot.json", ModTime: built}` is the whole answer. Do not change the slice until the answer is sent, and give `Content: []byte{}` (not nil) for an empty body. `Size` must be the length of what `Open` returns: a reader of another length is a 500 that names both numbers, found when the body is written (a HEAD cannot tell). `Name` is not looked up here; it only gives the content type through its extension and the saved name for `Attachment`.
+For bytes in memory, `bites.FileBytes("snapshot.json", snapshot, built)` is the whole answer. Do not change the slice until the answer is sent; nil is an empty body. The size given to `FileOpen` must be the length of what its function returns: a reader of another length is a 500 that names both numbers, found when the body is written (a HEAD cannot tell). The name is not looked up for either; it only gives the content type through its extension and the saved name for `Attachment`.
 
 ## What a missing or forbidden name answers
 
@@ -128,9 +127,10 @@ Any other failure to read the file is a 500, logged. A file whose size differs w
 <!-- compiles: decls -->
 ```go
 func (a *Assets) Report(ctx context.Context, in struct{}) (bites.File, error) {
-	h := bites.Header{}
-	h.Set("Cache-Control", "private, max-age=300")
-	return bites.File{Root: a.root, Name: "reports/latest.parquet", ContentType: "application/vnd.apache.parquet", Attachment: "report.parquet", Header: h}, nil
+	f := bites.FileRoot(a.root, "reports/latest.parquet")
+	f.ContentType, f.Attachment = "application/vnd.apache.parquet", "report.parquet"
+	f.Header.Set("Cache-Control", "private, max-age=300")
+	return f, nil
 }
 ```
 
@@ -141,7 +141,9 @@ func (a *Assets) Report(ctx context.Context, in struct{}) (bites.File, error) {
 <!-- compiles: decls -->
 ```go
 func (a *Assets) Download(ctx context.Context, in Download) (bites.File, error) {
-	return bites.File{Root: a.root, Name: in.Path.Name, Attachment: in.Path.Name}, nil // reports/q3.pdf is saved as q3.pdf
+	f := bites.FileRoot(a.root, in.Path.Name)
+	f.Attachment = in.Path.Name // reports/q3.pdf is saved as q3.pdf
+	return f, nil
 }
 ```
 
@@ -182,9 +184,9 @@ A file with no modification time, as in an `embed.FS`, gets no validator from `F
 <!-- compiles: decls -->
 ```go
 func (a *Assets) Export(ctx context.Context, in struct{}) (bites.File, error) {
-	h := bites.Header{}
-	h.Set("ETag", `"export-v42"`)
-	return bites.File{Root: a.root, Name: "exports/latest.csv", Header: h}, nil
+	f := bites.FileRoot(a.root, "exports/latest.csv")
+	f.Header.Set("ETag", `"export-v42"`)
+	return f, nil
 }
 ```
 

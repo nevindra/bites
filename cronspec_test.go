@@ -314,3 +314,18 @@ func TestACronSpecThatIsNotASchedulePanicsWithTheFieldAndWhatToWrite(t *testing.
 		}
 	}
 }
+
+func TestACronSpecReadsTheZoneAsCronTZOrTZAndAShortcutFollowsIt(t *testing.T) {
+	for _, spec := range []string{"CRON_TZ=Asia/Jakarta 0 9 * * *", "TZ=Asia/Jakarta 0 9 * * *", "CRON_TZ=Asia/Jakarta @daily"} {
+		s, loc, fields, err := parseCronZone(spec)
+		if err != nil || s == nil || loc.String() != "Asia/Jakarta" || fields == "" {
+			t.Errorf("parseCronZone(%q) = %v, %v, %q, %v", spec, s, loc, fields, err)
+		}
+	}
+	s, loc, _, _ := parseCronZone("CRON_TZ=Asia/Jakarta 0 9 * * *")
+	after := time.Date(2026, 5, 1, 8, 59, 0, 0, loc)
+	next, ok := s.next(after, loc)
+	if want := time.Date(2026, 5, 1, 9, 0, 0, 0, loc); !ok || !next.Equal(want) {
+		t.Errorf("the next time of 0 9 * * * in Jakarta after 08:59 is %v, %v; want %v", next, ok, want)
+	}
+}

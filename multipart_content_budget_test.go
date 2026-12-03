@@ -30,13 +30,13 @@ func (budgetMeasured) Dimensions() Dimensions {
 }
 
 type budgetNoRuleIn struct {
-	Body Multipart[struct{ Pic budgetNoRule }]
+	Form struct{ Pic budgetNoRule }
 }
 type budgetSniffedIn struct {
-	Body Multipart[struct{ Pic budgetSniffed }]
+	Form struct{ Pic budgetSniffed }
 }
 type budgetMeasuredIn struct {
-	Body Multipart[struct{ Pic budgetMeasured }]
+	Form struct{ Pic budgetMeasured }
 }
 
 func budgetPNGForm(path string, w, h int) []byte {

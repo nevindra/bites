@@ -418,7 +418,7 @@ func TestABytesBodyIsTheRequestAsSentWhateverItsContentType(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
 		app.Post("/b", func(_ context.Context, in in) (bites.Created[int], error) {
 			b := append(in.Body, "!!!!!!!!!!"...) // must not write into the text after it
-			return bites.Created[int]{Body: len(b)}, nil
+			return bites.Created[int]{Body: len(b), Location: "/b/1"}, nil
 		})
 	})
 	r := srv.Do(nilNoCT("POST", "/b", "hello"))
@@ -949,9 +949,9 @@ type dfltForm struct {
 func (dfltForm) Defaults() map[string]string { return map[string]string{"Visibility": "private"} }
 
 func TestAFormFieldTakesItsDefaultLikeAQueryField(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/f", echo[struct{ Body bites.Form[dfltForm] }]) })
+	srv := start(t, func(app *bites.App) { app.Post("/f", echo[struct{ Form dfltForm }]) })
 	r := srv.Do(bitetest.Request{Method: "POST", Target: "/f", Body: []byte("name=a"), Header: map[string][]string{"Content-Type": {"application/x-www-form-urlencoded"}}})
-	if r.Status != 200 || r.Text() != `{"body":{"value":{"visibility":"private","name":"a"}}}` {
+	if r.Status != 200 || r.Text() != `{"form":{"visibility":"private","name":"a"}}` {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 }

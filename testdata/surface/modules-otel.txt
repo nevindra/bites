@@ -1,4 +1,5 @@
 const ScopeName
+field Config.Skip func(bites.Request) bool
 field Config.TracerProvider trace.TracerProvider
 func Tracing(cfg Config) bites.Observer
 type Config struct

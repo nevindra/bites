@@ -272,6 +272,14 @@ JSONSchema is the shape [`WithJSONSchema`](#withjsonschema), or a `JSONSchema` m
 
 `Properties` are the named members of an `object`, each a [`JSONProperty`](#jsonproperty) with its own schema, in the order the document lists them; with none, the object is described bare, as before. When `Properties` is set, `Open` says whether members beyond them may appear: true states `additionalProperties: true`, for a type that keeps every member a client sent, and false states `additionalProperties: false`, that the listed members are all there are. `Items` is the schema of the elements of an `array`; nil leaves them unstated. `Check` returns what is wrong with a schema or nil, the same refusals `New` makes: `Properties` or `Open` on a type that is not an object, `Open` with no `Properties`, `Items` on a type that is not an array, a property with no name or a name twice, and, inside a property, any rule above, named by its path (`property "meta.n"`). The schema states and does not enforce: the type's own methods still decide what is valid.
 
+### `JSONSchema.Check`
+
+```go
+func (s JSONSchema) Check() error
+```
+
+Check returns what is wrong with the schema, or nil: the refusals `New` makes for `WithJSONSchema` and a `JSONSchema` method, for a program that builds a schema. A message names a property by its path from the schema, such as properties `"meta.tags"`.
+
 ### `JSONProperty`
 
 ```go
@@ -360,7 +368,7 @@ Get registers a typed handler for GET and, unless a `Head` route says otherwise,
 func (a *App) Head[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
-Head registers a typed handler for HEAD, which then wins over the GET route's implicit HEAD. The body of its answer is not sent. A HEAD route may not have a `Body` section and may not return a `Stream`, `SSE` or `Events`: `HEAD /x: a HEAD route cannot return a stream: its answer has no body to stream`.
+Head registers a typed handler for HEAD, which then wins over the GET route's implicit HEAD. The body of its answer is not sent. A HEAD route may not have a `Body` section and may not return a `Stream` or `Events`: `HEAD /x: a HEAD route cannot return a stream: its answer has no body to stream`.
 
 ### `App.Post`
 
@@ -792,12 +800,12 @@ Guide: [deploying](../guide/deploying.md#periodic-work-and-a-background-worker),
 ### `Cron`
 
 ```go
-func Cron(name, spec string, loc *time.Location, fn func(ctx context.Context) error) Service
+func Cron(name, spec string, fn func(ctx context.Context) error) Service
 ```
 
-Cron returns a [`Service`](#service) that calls `fn` at the times a cron expression names, read in the time zone `loc`, for the life of the app, on the app's clock (`WithClock`, `bitetest.Clock`), so a test moves time instead of waiting. Register the result with [`App.Service`](#appservice).
+Cron returns a [`Service`](#service) that calls `fn` at the times a cron expression names, read in the time zone the spec starts with, for the life of the app, on the app's clock (`WithClock`, `bitetest.Clock`), so a test moves time instead of waiting. Register the result with [`App.Service`](#appservice).
 
-`spec` is the five fields of cron, minute hour day-of-month month day-of-week, or one of the shortcuts `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight` and `@hourly`. A field is `*`, a number, a range `a-b`, a list `a,b,c` of those, or `*` or a range with a step (`*/15`, `10-40/10`); months and days of the week may be three-letter names (`jan`, `mon`) and `0` and `7` are both Sunday. When both the day of month and the day of week name days (neither starts with `*`), a day matches either, as in Vixie cron; when one is `*` the day must match both. There are no seconds and no `?`, `L`, `W` or `#`, and no `@every`: an interval is [`Every`](#every). `loc` is required: give `time.UTC` or the result of `time.LoadLocation`, never `nil` and not `time.Local`, because a schedule read in the machine's zone is a different schedule on another machine.
+`spec` starts with its time zone, `"CRON_TZ=Asia/Jakarta 30 2 * * *"` (`TZ=` is read too): an IANA name or `UTC`, read with `time.LoadLocation`, so a binary on an image with no zoneinfo imports `time/tzdata` (a blank import in the main package) or is built with `-tags timetzdata`. The zone is required, because a schedule read in the machine's zone is a different schedule on another machine: a spec with no zone, an empty one, `CRON_TZ=Local` and a name that does not load are refused, and each message shows the spec to write. After the zone come the five fields of cron, minute hour day-of-month month day-of-week, or one of the shortcuts `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight` and `@hourly`. A field is `*`, a number, a range `a-b`, a list `a,b,c` of those, or `*` or a range with a step (`*/15`, `10-40/10`); months and days of the week may be three-letter names (`jan`, `mon`) and `0` and `7` are both Sunday. When both the day of month and the day of week name days (neither starts with `*`), a day matches either, as in Vixie cron; when one is `*` the day must match both. There are no seconds and no `?`, `L`, `W` or `#`, and no `@every`: an interval is [`Every`](#every).
 
 A spec that names hours is a time of day and runs once on each calendar day, through the nights the zone's offset changes: a time that does not exist when the clocks go forward runs once, at the first instant after the gap (`30 2 * * *` on the day 02:00 becomes 03:00 runs at 03:00), and a time that occurs twice when they go back runs once, at its first occurrence. A spec that has every hour set (`@hourly`, `*/15 * * * *`) follows the clock instead: a time that does not exist is not run, and one that occurs twice runs twice.
 
@@ -807,23 +815,18 @@ The job runs on every instance of the application that registers it: there is no
 
 An error from `fn` is logged at Warn (`bites: job failed, trying again at its next time`, with `job`, `due` and `err`) and a panic is recovered and logged at Error with its stack, and the schedule goes on. `fn`'s `ctx` is the Service's life with [`ScheduledAt`](#scheduledat); `Stop` cancels it and waits for a run in progress, bounded as every Service function is.
 
-It panics at the call, naming the line, for a name that is empty or has a space, a quote or a control character, for a nil `fn`, for a nil `loc` and `time.Local`, for a `spec` that is not a schedule (the message quotes the spec, names the field and says what to write: `bites.Cron("report"): spec "0 25 * * *" is not a schedule: hour "25": 25 is outside 0-23`) or never matches a date (the 31st of February).
+It panics at the call, naming the line, for a name that is empty or has a space, a quote or a control character, for a nil `fn`, for a spec with no time zone, an empty zone, `Local` or a zone that does not load, for a `spec` that is not a schedule (the message quotes the spec, names the field and says what to write: `bites.Cron("report"): spec "CRON_TZ=UTC 0 25 * * *" is not a schedule: hour "25": 25 is outside 0-23`) or never matches a date (the 31st of February).
 
 Allocations: none on the request path ([ADR 0003](../adr/0003-the-trade-budget.md)).
 
 <!-- compiles: decls -->
 
 ```go
-func registerReport(app *bites.App) error {
-	jakarta, err := time.LoadLocation("Asia/Jakarta")
-	if err != nil {
-		return err
-	}
-	app.Service(bites.Cron("daily-report", "30 2 * * *", jakarta, func(ctx context.Context) error {
+func registerReport(app *bites.App) {
+	app.Service(bites.Cron("daily-report", "CRON_TZ=Asia/Jakarta 30 2 * * *", func(ctx context.Context) error {
 		bites.Logger(ctx).Info("building the report", "for", bites.ScheduledAt(ctx))
 		return nil
 	}))
-	return nil
 }
 ```
 
@@ -845,7 +848,7 @@ Guide: [deploying](../guide/deploying.md#a-schedule-at-a-time-of-day). Decision:
 func (a *App) Shutdown(ctx context.Context) error
 ```
 
-Shutdown stops accepting, closes idle connections, cancels the context of every live stream (`SSE`, and a `Stream` with `Live` set) with the cause `ErrServerClosed`, sends every WebSocket a close with status 1001, and waits for requests in flight, which finish with `Connection: close`. When `ctx` ends first the rest are closed and their contexts cancelled, and Shutdown returns `ctx.Err()`; it returns nil when everything drained. Called on an app that never started serving it returns nil. With [Services](#service) it first runs their `BeforeShutdown` functions and after the drain their `Stop` functions, and returns the errors of all of them joined with the drain's (`context.DeadlineExceeded` for a function that was abandoned); a single error is returned as it is. `Listen`, `ListenTLS`, `ListenUnix`, `Serve` and `ServeTLS` return `ErrServerClosed` only once Shutdown has returned, the drain and the `Stop` functions over, so a program that returns when `Listen` does never cuts them. A `main` does not call Shutdown itself: [`App.Run`](#apprun) calls it when its context ends; Shutdown is for a test and for a program whose end is not a context.
+Shutdown stops accepting, closes idle connections, cancels the context of every live stream (`Events`, and a `Stream` with `Live` set) with the cause `ErrServerClosed`, sends every WebSocket a close with [`CloseGoingAway`](./websocket.md#closegoingaway) (1001), and waits for requests in flight, which finish with `Connection: close`. When `ctx` ends first the rest are closed and their contexts cancelled, and Shutdown returns `ctx.Err()`; it returns nil when everything drained. Called on an app that never started serving it returns nil. With [Services](#service) it first runs their `BeforeShutdown` functions and after the drain their `Stop` functions, and returns the errors of all of them joined with the drain's (`context.DeadlineExceeded` for a function that was abandoned); a single error is returned as it is. `Listen`, `ListenTLS`, `ListenUnix`, `Serve` and `ServeTLS` return `ErrServerClosed` only once Shutdown has returned, the drain and the `Stop` functions over, so a program that returns when `Listen` does never cuts them. A `main` does not call Shutdown itself: [`App.Run`](#apprun) calls it when its context ends; Shutdown is for a test and for a program whose end is not a context.
 
 Decision: [ADR 0029](../adr/0029-shutdown-drains-and-then-closes.md).
 
@@ -1105,7 +1108,7 @@ The options by page:
 | `Returns` | the types an interface return may hold | [responses](./responses.md#returns) |
 | `Summary`, `Description`, `Tag` | prose for the API document | [openapi](./openapi.md) |
 | `MaxMessage`, `AllowOrigins`, `AllowAnyOrigin` | WebSocket limits and origins | [websocket](./websocket.md) |
-| `OperationID`, `Undocumented`, `Deprecated`, `SetsLocation` | the operation's id, whether it is documented, whether it is deprecated, and whether its `Created` states a `Location` | [openapi](./openapi.md#describing-an-operation) |
+| `OperationID`, `Undocumented`, `Deprecated` | the operation's id, whether it is documented, and whether it is deprecated | [openapi](./openapi.md#describing-an-operation) |
 
 ### `Options`
 
@@ -1153,7 +1156,7 @@ Limits are the limits of ADR 0024 that the app has. A zero field takes its defau
 | Field | Default | When exceeded |
 |---|---|---|
 | `MaxHead` | 8 KiB | 431 |
-| `MaxFields` | 100 | 431 for header fields, 413 for the fields of a `Form[T]`, 400 for the members of a map in a `Query` with no `Members` method |
+| `MaxFields` | 100 | 431 for header fields, 413 for the fields of a a urlencoded `Form`, 400 for the members of a map in a `Query` with no `Members` method |
 | `MaxBody` | 1 MiB | 413 |
 | `HeadTimeout` | 10 s | connection closed |
 | `BodyTimeout` | 30 s | 408, connection closed |
@@ -1162,19 +1165,19 @@ Limits are the limits of ADR 0024 that the app has. A zero field takes its defau
 | `MaxConns` | 90% of the process's file descriptor limit | not accepted: the engine stops calling accept |
 | `MaxDepth` | 64 levels of JSON nesting | 400 |
 | `HandshakeTimeout` | 10 s, from accept to the end of a TLS handshake | connection closed |
-| `MaxMessage` | 64 KiB, one WebSocket message reassembled | socket closed with 1009 |
-| `MessageTimeout` | 30 s, to finish a message that did not arrive whole | socket closed with 1008 |
-| `ReassemblyBudget` | 64 MiB, all WebSockets together | the socket that would pass it is closed with 1013 |
-| `SendQueue` | 1 MiB queued on one WebSocket | socket closed with 1008 |
-| `SendBudget` | 64 MiB queued on all WebSockets | the socket that would pass it is closed with 1013 |
+| `MaxMessage` | 64 KiB, one WebSocket message reassembled | socket closed with `CloseMessageTooBig` (1009) |
+| `MessageTimeout` | 30 s, to finish a message that did not arrive whole | socket closed with `ClosePolicyViolation` (1008) |
+| `ReassemblyBudget` | 64 MiB, all WebSockets together | the socket that would pass it is closed with `CloseTryAgainLater` (1013) |
+| `SendQueue` | 1 MiB queued on one WebSocket | socket closed with `ClosePolicyViolation` (1008) |
+| `SendBudget` | 64 MiB queued on all WebSockets | the socket that would pass it is closed with `CloseTryAgainLater` (1013) |
 | `HeartbeatInterval` | 30 s between pings | |
-| `MissedPongs` | 2 pings in a row unanswered | socket closed with 1008 |
-| `MaxFieldBytes` | 64 KiB, one text field of a `Multipart[T]` | 413 at the field |
-| `MaxFormBytes` | 1 MiB, all the text of one `Multipart[T]` request | 413 at the field that passed it |
-| `UploadMemory` | 32 MiB of `Multipart[T]` file bytes in memory, all requests together (one request keeps at most 256 KiB, fixed in code) | the file goes to a temporary file, with no answer |
+| `MissedPongs` | 2 pings in a row unanswered | socket closed with `ClosePolicyViolation` (1008) |
+| `MaxFieldBytes` | 64 KiB, one text field of a multipart `Form` | 413 at the field |
+| `MaxFormBytes` | 1 MiB, all the text of one multipart `Form` request | 413 at the field that passed it |
+| `UploadMemory` | 32 MiB of multipart `Form` file bytes in memory, all requests together (one request keeps at most 256 KiB, fixed in code) | the file goes to a temporary file, with no answer |
 | `UploadDir` | `os.TempDir()`, where those files go, unlinked | `New` panics when it does not exist or is not writable |
 
-At most 20 errors are listed in a 400 and a message echoes at most 64 bytes of the client's value; these are fixed ([ADR 0012](../adr/0012-client-errors-are-400-problem-json.md)). An `Upload` or `Multipart[T]` route has no default `MaxBody` ([input](./input.md#upload)); the 256 KiB and 32 MiB of `UploadMemory` are judgements, not measurements of a workload, and a spill directory on tmpfs is memory, which the start-up log warns about. The `MaxMessage` option sets the WebSocket limit for a route or a group, and may not exceed `ReassemblyBudget`.
+At most 20 errors are listed in a 400 and a message echoes at most 64 bytes of the client's value; these are fixed ([ADR 0012](../adr/0012-client-errors-are-400-problem-json.md)). An `Upload` route has no default `MaxBody` ([input](./input.md#upload)), and a multipart `Form` route has one derived from its types ([input](./input.md#a-multipart-form)); the 256 KiB and 32 MiB of `UploadMemory` are judgements, not measurements of a workload, and a spill directory on tmpfs is memory, which the start-up log warns about. The `MaxMessage` option sets the WebSocket limit for a route or a group, and may not exceed `ReassemblyBudget`.
 
 Guide: [limits and timeouts](../guide/limits.md). Decisions: [ADR 0024](../adr/0024-limits-are-on-by-default.md), [ADR 0037](../adr/0037-a-slow-reader-is-closed-not-buffered-forever.md), [ADR 0039](../adr/0039-heartbeats-run-on-one-timer-wheel.md), [ADR 0046](../adr/0046-websocket-origins-and-inbound-limits.md).
 
@@ -1254,7 +1257,7 @@ ErrDecodedTooLarge is what a [`Decoder`](#decoder) returns when the decoded body
 func WithDecompression(decoders ...Decoder) Option
 ```
 
-WithDecompression is [`Decompress`](./input.md#decompress) for every route of the app that reads a JSON, form, `Raw` or `[]byte` Body; a route or a group may give its own `Decompress` to list other codings. With no argument it is gzip alone. It panics at `New`, naming the line, for what `Decompress` refuses and when it is given twice. A route whose Body is a stream (`Multipart`, `Upload`, `BodyReader`) is not decoded and is not refused by this option.
+WithDecompression is [`Decompress`](./input.md#decompress) for every route of the app that reads a JSON, `Raw` or `[]byte` Body or a urlencoded `Form`; a route or a group may give its own `Decompress` to list other codings. With no argument it is gzip alone. It panics at `New`, naming the line, for what `Decompress` refuses and when it is given twice. A route whose body is a stream (a multipart `Form`, `Upload`, `BodyReader`) is not decoded and is not refused by this option.
 
 ### `MinCompressSize`
 
@@ -1269,18 +1272,32 @@ MinCompressSize is the floor of `Compression.MinSize` and `Gzip.MinSize`, and th
 ### `Clock`
 
 ```go
-type Clock = clock.Clock
+type Clock interface {
+	// Now returns the current time.
+	Now() time.Time
+	// AfterFunc runs f once d has passed, on a goroutine of the clock's choosing; Stop on the
+	// Timer it returns cancels a call that has not run.
+	AfterFunc(d time.Duration, f func()) Timer
+}
 ```
 
 Clock reads the time and schedules a function (`Now` and `AfterFunc`); the app takes one with `WithClock` so a timeout is tested by moving time forward instead of waiting for it. The real clock is the default. `bitetest.Clock` is one that moves only when told to ([bitetest](./bitetest.md#bitetestclock)).
 
+### `Timer`
+
+```go
+type Timer = interface{ Stop() bool }
+```
+
+Timer is a pending `Clock.AfterFunc`: `Stop` prevents the function from running and reports whether it stopped a call that had not run. `*time.Timer` is one. It names the interface literal, so a `Clock` an application writes declares `AfterFunc(d time.Duration, f func()) bites.Timer`, and its value is the engine's timer with no adapter.
+
 ### `NamingPolicy`
 
 ```go
-type NamingPolicy = wire.Policy
+type NamingPolicy func(goName string) string
 ```
 
-NamingPolicy turns a Go field name into a wire name: `func(goName string) string`. One is chosen per app with `WithNaming`. A name that no rule produces is given by the optional method `WireNames() map[string]string` on a section's struct, keyed by Go field name and checked at Registration (`GET /x: StaleNamesIn.Query.WireNames names Gone, which is not a field`). Two fields of one struct with the same wire name are refused. A body type that carries `json` tags keeps them, and a tag wins over the policy.
+NamingPolicy turns a Go field name into a wire name. One is chosen per app with `WithNaming`. A name that no rule produces is given by the optional method `WireNames() map[string]string` on a section's struct, keyed by Go field name and checked at Registration (`GET /x: StaleNamesIn.Query.WireNames names Gone, which is not a field`). Two fields of one struct with the same wire name are refused. A body type that carries `json` tags keeps them, and a tag wins over the policy.
 
 ### `CamelCase`
 

@@ -134,7 +134,7 @@ func TestAStreamReturnedBeforeTheDeadlineKeepsRunningAfterIt(t *testing.T) {
 	running, release := make(chan struct{}), make(chan struct{})
 	srv := startWith(t, func(app *bites.App) {
 		app.Get("/s", func(context.Context, Empty) (bites.Stream, error) {
-			return bites.Stream{Func: func(_ context.Context, w *bites.StreamWriter) error {
+			return bites.Stream{Write: func(_ context.Context, w *bites.StreamWriter) error {
 				close(running)
 				<-release
 				w.Write([]byte("late data"))
@@ -160,7 +160,7 @@ func TestAStreamReturnedAfterTheDeadlineIsReplacedBy503AndItsFunctionNeverRuns(t
 		app.Get("/s", func(context.Context, Empty) (bites.Stream, error) {
 			close(entered)
 			<-release
-			return bites.Stream{Func: func(context.Context, *bites.StreamWriter) error { ran.Store(true); return nil }}, nil
+			return bites.Stream{Write: func(context.Context, *bites.StreamWriter) error { ran.Store(true); return nil }}, nil
 		}, bites.Use(bites.Timeout(time.Second)))
 	}, bites.WithClock(clk))
 	ch := doAsync(srv, req("GET", "/s"))

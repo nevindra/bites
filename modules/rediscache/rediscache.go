@@ -5,12 +5,12 @@
 // An entry is a hash of two fields: the end of the entry in microseconds on the app's clock, and its
 // bytes. Every change is one Lua script, so it is one round trip and atomic for the key across every
 // instance that shares the server: two instances adding one key cannot both get it, a counter
-// adds up exactly, and a lock is released only by the token that took it. The end is judged on the
-// app's clock (bites.Now(ctx)), the clock the cache computed it with, and the key's TTL in Redis
-// only frees the space, so a test on a bitetest.Clock moves it and a server whose clock drifts does
-// not disagree with the application. An entry is a key of its own, so a cluster spreads the cache
-// over its shards. The package depends on github.com/redis/go-redis/v9 and works with Valkey as
-// it does with Redis.
+// adds up exactly, and a lock is extended and released only by the token that took it. The end is
+// judged on the app's clock (bites.Now(ctx)), the clock the cache computed it with, and the key's
+// TTL in Redis only frees the space, so a test on a bitetest.Clock moves it and a server whose
+// clock drifts does not disagree with the application. An entry is a key of its own, so a cluster
+// spreads the cache over its shards. The package depends on github.com/redis/go-redis/v9 and works
+// with Valkey as it does with Redis.
 //
 //	client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
 //	c := cache.New(cache.Options{Store: rediscache.New(rediscache.Options{Client: client})})
@@ -89,6 +89,17 @@ local r = redis.call('HMGET', KEYS[1], 'e', 'd')
 local e = tonumber(r[1])
 if e and e > tonumber(ARGV[1]) and r[2] == ARGV[2] then
 	redis.call('DEL', KEYS[1])
+	return 1
+end
+return 0`)
+	// extendif: 2 end, 3 value, 4 ttl in milliseconds; moves the end of a live entry holding
+	// exactly the value, and only that one.
+	extendIfScript = redis.NewScript(`
+local r = redis.call('HMGET', KEYS[1], 'e', 'd')
+local e = tonumber(r[1])
+if e and e > tonumber(ARGV[1]) and r[2] == ARGV[3] then
+	redis.call('HSET', KEYS[1], 'e', ARGV[2])
+	redis.call('PEXPIRE', KEYS[1], ARGV[4])
 	return 1
 end
 return 0`)
@@ -193,6 +204,20 @@ func (s *Store) DeleteIf(ctx context.Context, key string, value []byte) (bool, e
 	n, err := delIfScript.Run(ctx, s.c, []string{key}, micros(bites.Now(ctx)), value).Int()
 	if err != nil {
 		return false, fmt.Errorf("rediscache: delete if: %w", err)
+	}
+	return n == 1, nil
+}
+
+// ExtendIf makes key's live entry end ttl from now only when it holds exactly value, atomically
+// across every instance.
+func (s *Store) ExtendIf(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error) {
+	now, end, ms, err := when(ctx, ttl)
+	if err != nil {
+		return false, err
+	}
+	n, err := extendIfScript.Run(ctx, s.c, []string{key}, now, end, value, ms).Int()
+	if err != nil {
+		return false, fmt.Errorf("rediscache: extend if: %w", err)
 	}
 	return n == 1, nil
 }

@@ -373,6 +373,31 @@ func TestInsertLeavesOutAZeroDefaultFieldAndReturnsTheStoredRow(t *testing.T) {
 	}
 }
 
+func TestDeleteRemovesTheRowOfTheKeyAndAMissingRowIsErrNotFound(t *testing.T) {
+	t.Parallel()
+	db := begin(t)
+	u := mustInsertUser(t, db, "gone@x", "Gone")
+	if err := users.Delete(ctx, db, u.ID); err != nil {
+		t.Fatalf("Delete of a row = %v; want nil", err)
+	}
+	if _, err := findUser.One(ctx, db, u.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("One after Delete = %v; want ErrNotFound", err)
+	}
+	err := users.Delete(ctx, db, u.ID)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("a second Delete = %v; want ErrNotFound", err)
+	}
+	mustContain(t, err, "pg_test.go:", "pg.NewTable[pg.User]", ".Delete")
+}
+
+func TestDeleteWithTheWrongNumberOfKeyValuesOrNoDBSaysWhatToGive(t *testing.T) {
+	t.Parallel()
+	db := begin(t)
+	mustContain(t, users.Delete(ctx, db), "0 key value(s) given", "(id)", "give one value for each")
+	mustContain(t, users.Delete(ctx, db, 1, 2), "2 key value(s) given", "(id)")
+	mustContain(t, users.Delete(ctx, nil, 1), "the DB is nil")
+}
+
 func TestUpdateWritesEveryFieldButTheKeyAndAMissingRowIsErrNotFound(t *testing.T) {
 	t.Parallel()
 	db := begin(t)
@@ -408,7 +433,7 @@ func newWriteApp(db DB) *bites.App {
 			out, err = users.Insert(ctx, tx, in.Body)
 			return err
 		})
-		return bites.Created[User]{Body: out}, err
+		return bites.Created[User]{Body: out, Location: "/users/1"}, err
 	})
 	g.Post("/orders", func(ctx context.Context, in struct{ Body OrderRow }) (bites.Created[OrderRow], error) {
 		var out OrderRow
@@ -417,7 +442,7 @@ func newWriteApp(db DB) *bites.App {
 			out, err = orders.Insert(ctx, tx, in.Body)
 			return err
 		})
-		return bites.Created[OrderRow]{Body: out}, err
+		return bites.Created[OrderRow]{Body: out, Location: "/orders/1"}, err
 	})
 	return app
 }
@@ -677,12 +702,12 @@ func TestATamperedCursorIsA400AndNeverA500(t *testing.T) {
 	app.Get("/users/{id}/orders", func(ctx context.Context, in struct {
 		Path  struct{ ID int64 }
 		Query listQuery
-	}) (Items[OrderRow], error) {
+	}) (FeedPage[OrderRow], error) {
 		return ordersOf.Fetch(ctx, db, in.Query.After, in.Query.Limit, in.Path.ID)
 	})
 	srv := bitetest.Start(t, app)
 	base := "/users/" + strconv.FormatInt(u.ID, 10) + "/orders?limit=1"
-	var first Items[OrderRow]
+	var first FeedPage[OrderRow]
 	r := srv.Do(bitetest.Request{Method: "GET", Target: base})
 	if r.Status != 200 || r.JSON(&first) != nil || !first.Next.IsSet() {
 		t.Fatalf("first page: %d %s", r.Status, r.Text())

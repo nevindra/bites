@@ -64,7 +64,7 @@ type (
 		Cookie struct{ Filter map[string]string }
 	}
 	MapForm struct {
-		Body bites.Form[struct{ Filter map[string]string }]
+		Form struct{ Filter map[string]string }
 	}
 	MapIntKey struct {
 		Query struct{ Filter map[int]string }

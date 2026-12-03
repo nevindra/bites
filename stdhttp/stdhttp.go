@@ -51,9 +51,9 @@ type withBody struct {
 	Body []byte
 }
 
-// Methods is the set Mount registers: the methods whose requests a mounted handler may serve. A
-// HEAD request is served by the GET route.
-var Methods = []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+// Methods returns the set Mount registers, in a slice of the caller's own: the methods whose
+// requests a mounted handler may serve. A HEAD request is served by the GET route.
+func Methods() []string { return []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"} }
 
 // Mount serves h for every method of Methods on pattern, a path with no method and, to cover a
 // subtree, a trailing slash ("/debug/pprof/"). The request the handler sees has the full path;
@@ -65,7 +65,7 @@ var Methods = []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
 // here is refused for that reason. A registration mistake panics at the line that called Mount,
 // like any other (ADR 0007).
 func Mount(app *bites.App, pattern string, h http.Handler, opts ...bites.RouteOption) {
-	MountMethods(app, Methods, pattern, h, opts...)
+	MountMethods(app, Methods(), pattern, h, opts...)
 }
 
 // MountMethods is Mount for the methods given. A method that is not a standard one is allowed,
@@ -90,7 +90,7 @@ func MountGroup(g *bites.Group, pattern string, h http.Handler, opts ...bites.Ro
 		panic("stdhttp: MountGroup was given a nil handler")
 	}
 	opts = withAnswers(append([]bites.RouteOption{bites.Provide(provider)}, opts...))
-	for _, m := range Methods {
+	for _, m := range Methods() {
 		if hasBody(m) {
 			g.Handle(m, pattern, serveBody(h), opts...)
 		} else {
@@ -328,7 +328,7 @@ func run(ctx context.Context, h http.Handler, req *http.Request, body []byte) (a
 		return buffered(status, hdr, prefix), nil
 	}
 	out := bites.Stream{Status: status, Header: convert(hdr, true, prefix)}
-	out.Func = func(ctx context.Context, sw *bites.StreamWriter) error {
+	out.Write = func(ctx context.Context, sw *bites.StreamWriter) error {
 		defer stop()
 		err := pump(ctx, w, sw, prefix)
 		if err != nil {
@@ -391,7 +391,7 @@ func buffered(status int, h http.Header, body []byte) any {
 		return bites.Bytes{ContentType: ct, Body: bytes.Clone(body), Header: convert(h, false, nil)}
 	}
 	data := bytes.Clone(body)
-	return bites.Stream{Status: status, Header: convert(h, true, data), Func: func(_ context.Context, sw *bites.StreamWriter) error {
+	return bites.Stream{Status: status, Header: convert(h, true, data), Write: func(_ context.Context, sw *bites.StreamWriter) error {
 		_, err := sw.Write(data)
 		return err
 	}}

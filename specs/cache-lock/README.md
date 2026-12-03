@@ -1,39 +1,48 @@
 # A lock held by one instance at a time in a shared Store
 
-**CacheLock.tla models the instances of an application that take one `cache.Cache` lock in a Store they share, each with a token and a ttl on the app's clock, a holder that outlives its ttl and a Release by token only ([ADR 0105](../../docs/adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
+**CacheLock.tla models the instances of an application that take one `cache.Cache` lock in a Store they share, each with a token and a ttl on the app's clock, a holder that outlives its ttl, an Extend and a Release by token only ([ADR 0105](../../docs/adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: e0aa12a (2026-12-03)
+Last verified against the code: 2e9ce09 (2026-12-03)
 
-Read again for the redesign that renamed `pgcache.Options.Pool` to `DB` (a local interface of `Exec` and `QueryRow`): `Store.Add` and `Store.DeleteIf` run the same single statements as before, so the steps the spec models are unchanged. A `DB` that is a transaction would make a taken lock visible to other instances only at its commit, which the spec does not model; the `Options.DB` doc says to give a pool or a connection, never a transaction.
+Read again for the redesign that made the lock extendable (I97) and added `cache.Exclusive` (I98): `Store.ExtendIf` is a new single step in each store (a mutex-held check in `Memory`, one `UPDATE` in `pgcache`, one script in `rediscache`), modelled as `Extend` with the plants `ExtendChecksOwner` and `ExtendChecksLive`; `Cache.Lock` now calls an unexported `lock` that a Remember with `Exclusive` calls too, with the same `Add` and `DeleteIf`, so `Exclusive` adds no step to the model. `pgcache.Options.DB` should be a pool or a connection, never a transaction: a lock taken in a transaction is visible to other instances only at its commit, which the spec does not model.
 
-Sources: `modules/cache/lock.go` (Cache.Lock, Lock.Release), `modules/pgcache/pgcache.go` (Store.Add, Store.DeleteIf), `modules/rediscache/rediscache.go` (Store.Add, Store.DeleteIf), `modules/cache/memory.go` (Memory.Add, Memory.DeleteIf)
+Sources: `modules/cache/lock.go` (Cache.Lock, Cache.lock, Lock.Extend, Lock.Release), `modules/cache/cache.go` (Cache.runExclusive, Cache.holding), `modules/pgcache/pgcache.go` (Store.Add, Store.DeleteIf, Store.ExtendIf), `modules/rediscache/rediscache.go` (Store.Add, Store.DeleteIf, Store.ExtendIf), `modules/cache/memory.go` (Memory.Add, Memory.DeleteIf, Memory.ExtendIf)
 
 ## What it models
 
-One key and `Instances` that each take the lock once. `Add` is the Store's step that sets the key only when no live entry holds it, `DeleteIf` the step that removes it only while it holds the caller's token, and a clock that a host moves one unit at a time; an entry is live while its end is after `now`. An instance's lease is the ttl it was given: it ends at its `Release` or when the ttl ends. A `Lock` that waits is the same `Add` tried again, and an attempt that finds the key held changes nothing, so a retry is not a step of the model.
+One key and `Instances` that each take the lock once. `Add` is the Store's step that sets the key only when no live entry holds it, `DeleteIf` the step that removes it only while it holds the caller's token, `ExtendIf` the step that moves its end to ttl from now only while its live entry holds the caller's token, and a clock that a host moves one unit at a time; an entry is live while its end is after `now`. An instance's lease is the ttl it was given, moved by each `Extend` that answers "ok": it ends at its `Release`, at an `Extend` that answers "lost" (the caller is told to stop), or when the ttl ends. A holder may extend any number of times. A `Lock` that waits is the same `Add` tried again, and an attempt that finds the key held changes nothing, so a retry is not a step of the model.
 
-The properties are `Safe` (two instances are never inside their leases at once) and `LostIsReported` (a `Release` that answers "ok" removed the lock its own instance held, so one that lost its lock hears "lost", which the code returns as `ErrLockLost`).
+The properties are `Safe` (two instances are never inside their leases at once), `LostIsReported` (a `Release` that answers "ok" removed the lock its own instance held, so one that lost its lock hears "lost", which the code returns as `ErrLockLost`) and `ExtendIsReported` (an `Extend` that answers "ok" was made while its own instance held the live lock, so a holder whose ttl ran out hears "lost" even when no one took the key in between, and a lapse is never hidden by bringing the entry back).
+
+**`cache.Exclusive` composes this lock and adds no rule of its own.** A `Remember` with `Exclusive` takes the lock (in a namespace apart from `Cache.Lock`'s) with a wait of zero and the ttl `ComputeTimeout`, runs the function only while it holds it, and gives it back with the same `Release`; an instance that finds it held never runs the function, it reads the Store until the value is there or its wait ends (then `ErrLocked`). "The function runs on one instance at a time" is `Safe` with the function as the work, and "while the function returns when its context ends" is the accepted race `OverlapBeyondTtl`, since the function's context ends no later than the lock. The waiting is a read of the Store by one instance, not a rule several keep, so it is held by tests and not modelled: `cachetest.TestLock`'s subtest of three instances racing one `Remember` with `Exclusive`, and the `Exclusive` tests of `modules/cache`.
 
 ## What it leaves out
 
-The random token (a collision of 128 bits), the poll interval of a waiting `Lock`, a `Release` or an `Add` that fails because the Store is down (an error, not a held lock, so no lock is taken or removed: `TestAStoreFailureIsReturnedWrappedAndNeverTakenForAMiss`), a crash of Postgres that empties its UNLOGGED table (ADR 0105 says what it costs), and clocks that differ between instances (a skew moves a lease's end by the skew).
+The random token (a collision of 128 bits), the poll interval of a waiting `Lock`, a ttl given to `Extend` other than the one the lock was taken with (the model extends by `Ttl`; any positive ttl is the same step with another end), a `Release` or an `Add` that fails because the Store is down (an error, not a held lock, so no lock is taken or removed: `TestAStoreFailureIsReturnedWrappedAndNeverTakenForAMiss`), a crash of Postgres that empties its UNLOGGED table (ADR 0105 says what it costs), and clocks that differ between instances (a skew moves a lease's end by the skew).
 
 ## Configurations
 
 | File | Expect | Tier | What it checks |
 |---|---|---|---|
-| `CacheLock.cfg` | ok | quick | three instances, a ttl of one unit, a clock to two; plants `AddIsOneStep`, `ReleaseChecksOwner` |
+| `CacheLock.cfg` | ok | quick | three instances, a ttl of two units, a clock to three, so an `Extend` moves a live end and a holder can outlive its ttl (1,791 distinct states); plants `AddIsOneStep`, `ReleaseChecksOwner`, `ExtendChecksOwner`, `ExtendChecksLive` |
 | `OverlapBeyondTtl.cfg` | violation `NoTwoWorking` | quick | the accepted race: a holder whose work outlasts its ttl overlaps the next one |
 
 ## Calibration
 
-- `AddIsOneStep = FALSE` (a read of the key, then a write that does not look again) fails `Safe`: two instances read a free key, both write it, and both are inside their leases.
-- `ReleaseChecksOwner = FALSE` (`Delete` instead of `DeleteIf`) fails `Safe` and `LostIsReported`: a holder whose ttl ended removes the lock of the instance that took it after, and a third instance takes it while the second still holds its lease.
-- `OverlapBeyondTtl.cfg` is the accepted race: nothing in a Store can stop a holder that keeps working after its ttl, so `Release` reports `ErrLockLost` and the guide says to give a ttl longer than the longest the work can take.
+Each plant set to FALSE in `CacheLock.cfg` breaks a property, with the model's shortest run:
+
+| Plant | The bug it brings back | Breaks | Run |
+|---|---|---|---|
+| `AddIsOneStep` | a read of the key, then a write that does not look again | `Safe` | two instances read a free key, both write it, and both are inside their leases (5 steps) |
+| `ReleaseChecksOwner` | `Delete` instead of `DeleteIf` | `LostIsReported` (and `Safe` a step later) | a holder whose ttl ended removes the lock of the instance that took it after, and hears "ok" (6 steps) |
+| `ExtendChecksOwner` | `ExtendIf` that moves whatever live entry the key holds (the code reads the key and writes it back with a new ttl) | `Safe` | instance 1's ttl ends, instance 2 takes the lock, instance 1's `Extend` answers "ok" and both are inside their leases (6 steps) |
+| `ExtendChecksLive` | `ExtendIf` that moves an entry holding the token after its end | `ExtendIsReported` | instance 1's ttl ends with no one taking the key, and its `Extend` brings the entry back and answers "ok" though its lease had lapsed (5 steps) |
+
+`OverlapBeyondTtl.cfg` is the accepted race: nothing in a Store can stop a holder that keeps working after its ttl, so `Release` and `Extend` report `ErrLockLost` and the guide says to give a ttl longer than the longest the work can take, or to call `Extend` before it ends.
 
 ## Conformance
 
-`cachetest.TestLock` plays the model's runs through `Cache.Lock` and `Lock.Release` against a Store: three instances racing for a lock for 40 rounds on a moving clock with at most one inside its lease, a holder whose ttl ended releasing after another took the lock, `ErrLockLost` for a lock that ended, and a waiting `Lock`. It is run by `TestTheMemoryStoreHoldsTheLockSpec` (`modules/cache`), `TestTheStoreHoldsTheLockSpec` (`modules/pgcache`, needs `BITES_PG_URL`) and `TestTheStoreHoldsTheLockSpec` (`modules/rediscache`, needs `BITES_REDIS_URL`). `mutations.json` has a mutation of the code for each plant, in `lock.go` and in each store: `Add` that does not look at the live entry, and a release that does not compare the token.
+`cachetest.TestLock` plays the model's runs through `Cache.Lock`, `Lock.Extend` and `Lock.Release` against a Store: three instances racing for a lock for 40 rounds on a moving clock, the last holder extending at random, with at most one inside its lease; a holder whose ttl ended releasing and extending after another took the lock; an `Extend` after the ttl that must not bring the lock back; `ErrLockLost` for a lock that ended; a waiting `Lock`; and three instances racing one `Remember` with `Exclusive`. It is run by `TestTheMemoryStoreHoldsTheLockSpec` (`modules/cache`), `TestTheStoreHoldsTheLockSpec` (`modules/pgcache`, needs `BITES_PG_URL`) and `TestTheStoreHoldsTheLockSpec` (`modules/rediscache`, needs `BITES_REDIS_URL`). `mutations.json` has a mutation of the code for each plant, in `lock.go` and in each store (13 in all): `Add` that does not look at the live entry, a release that does not compare the token, an extend that does not compare the token (in `lock.go` a read and a write back, in each store the comparison taken out), and an extend that does not look at the entry's end (in each store; `lock.go` cannot express it through the Store).
 
 ## How to run it
 

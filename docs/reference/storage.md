@@ -10,7 +10,7 @@
 store, err := storage.NewLocal("var/uploads", storage.LocalOptions{})
 
 obj, err := store.Put(ctx, "avatars/42.png", in.Body, storage.PutOptions{ContentType: "image/png"}) // in.Body is a bites.BodyReader
-f, err := storage.File(ctx, store, "avatars/42.png")                   // return f from a handler
+f, err := storage.Serve(ctx, store, "avatars/42.png")                   // return f from a handler
 ```
 
 ### `storage.Store`
@@ -164,10 +164,10 @@ type Page struct {
 
 One page of a listing, in the order of the keys as bytes. Every key in `Objects` is one that `Open` accepts: an entry a disk holds under a name the key rules refuse (a `folder/` marker another tool made on S3, a dotfile on Local) is not listed. `Next` is the `After` of the next page and is empty when this is the last.
 
-### `storage.File`
+### `storage.Serve`
 
 ```go
-func File(ctx context.Context, s Store, key string) (bites.File, error)
+func Serve(ctx context.Context, s Store, key string) (bites.File, error)
 ```
 
 The answer of a handler that serves the object at `key`: a `bites.File` with its size, modification time and ETag, so ranges, `If-None-Match`, `If-Modified-Since` and `HEAD` are answered by the core and a 304 or a HEAD reads nothing from the store. The body is opened only when one is sent, with the request's context. The content type and Cache-Control are the ones stored with the object; an object with no stored type (one put in a Local directory by hand) gets the type of the key's extension, or `application/octet-stream`. Set `ContentType` on the result to say another and `Attachment` to make the browser save the file. A key that holds no object is `ErrNotFound` (404) and a key that breaks the rules is `ErrInvalidKey` (400). The store is asked twice, by `Stat` now and by `Open` when the body is sent; an object replaced between them fails that one answer with `ErrChanged`.
@@ -274,7 +274,7 @@ type LocalOptions struct {
 }
 ```
 
-`MaxSize` is the largest object `Put` accepts: zero is `DefaultMaxSize`. `Signer` and `URL` make Local a Presigner: a temporary URL is a bites signed URL of a route the application registers. `URL` is where that route lives, `/files` or `https://app.example.com/files`: the URL of an object is `URL`, `/`, the key percent-encoded, signed for `GET` or, for an upload, for `PUT` with the query `size`. The route is the application's: `GET /files/{key...}` given `bites.SignedBy(signer)` and `bites.Public()` that returns `storage.File` (and reads `attachment` from the query for `File.Attachment`), and `PUT /files/{key...}` with a `bites.BodyReader` and a `MaxBody` that calls `Put` with the signed `size`. Give both or neither; Local with neither answers `PresignGet` and `PresignPut` with an error that says what to give. `Clock` gives the expiry its starting point: nil is the system clock.
+`MaxSize` is the largest object `Put` accepts: zero is `DefaultMaxSize`. `Signer` and `URL` make Local a Presigner: a temporary URL is a bites signed URL of a route the application registers. `URL` is where that route lives, `/files` or `https://app.example.com/files`: the URL of an object is `URL`, `/`, the key percent-encoded, signed for `GET` or, for an upload, for `PUT` with the query `size`. The route is the application's: `GET /files/{key...}` given `bites.SignedBy(signer)` and `bites.Public()` that returns `storage.Serve` (and reads `attachment` from the query for `File.Attachment`), and `PUT /files/{key...}` with a `bites.BodyReader` and a `MaxBody` that calls `Put` with the signed `size`. Give both or neither; Local with neither answers `PresignGet` and `PresignPut` with an error that says what to give. `Clock` gives the expiry its starting point: nil is the system clock.
 
 ### `storage.Local`
 
@@ -313,7 +313,44 @@ The disk of a test: the one an application's tests give in place of Local or S3.
 func NewS3(o S3Options) *S3
 ```
 
-Returns the S3 disk. It panics, `storage.NewS3: <reason>` and `registered at file.go:N` on the next line, when `Region`, `Bucket`, `AccessKey` or `SecretKey` is empty, `Endpoint` is not an `http` or `https` address without a path, `Bucket` has a character a path-style address cannot carry, or `MaxSize` is negative or over 5 GiB. It calls nothing: call `Check` at start to learn that the credentials and the bucket work.
+Returns the S3 disk. It panics, `storage.NewS3: <reason>` and `registered at file.go:N` on the next line, when `Region` or `Bucket` is empty, `Credentials` is nil, `Endpoint` is not an `http` or `https` address without a path, `Bucket` has a character a path-style address cannot carry, or `MaxSize` is negative or over 5 GiB. It calls nothing: call `Check` at start to learn that the credentials and the bucket work.
+
+### `storage.Credentials`
+
+```go
+type Credentials struct {
+	AccessKey, SecretKey string
+	SessionToken         string
+}
+```
+
+The keys a request to the store is signed with. `AccessKey` and `SecretKey` are the pair and both are required; `SessionToken` is the third part of temporary credentials and is empty for a long-lived key.
+
+### `storage.CredentialsFunc`
+
+```go
+type CredentialsFunc func(ctx context.Context) (Credentials, error)
+```
+
+Returns the credentials to sign one request with. `S3` calls it for every request and every temporary URL and never holds the result, so a function that fetches rotating credentials caches them itself until shortly before they expire. It must be safe for concurrent use and return quickly: it runs on the request's path, with the request's context. An error, or an empty `AccessKey` or `SecretKey`, fails the call before anything is sent, with `Error.Sent` false and a message naming the credentials function. This is the door for an instance role, IRSA or a web identity; the module does not fetch those itself ([ADR 0106](../adr/0106-file-storage-is-a-module-with-one-interface-three-disks-and-keys-that-cannot-leave-it.md)).
+
+### `storage.StaticCredentials`
+
+```go
+func StaticCredentials(accessKey, secretKey, sessionToken string) CredentialsFunc
+```
+
+Returns a `CredentialsFunc` that always answers with these keys, read by the application from its configuration. It panics, `storage.StaticCredentials: <reason>` and `registered at file.go:N` on the next line, when the access key or the secret key is empty.
+
+### `storage.HTTPDoer`
+
+```go
+type HTTPDoer interface {
+	Do(*http.Request) (*http.Response, error)
+}
+```
+
+What `S3` makes its requests with: the one method of `*http.Client`, so that is a fit, and so is the `httpclient` module's `*Client`, which adds timeouts, retries of what is safe and a trace.
 
 ### `storage.S3Options`
 
@@ -322,16 +359,14 @@ type S3Options struct {
 	Endpoint     string
 	Region       string
 	Bucket       string
-	AccessKey    string
-	SecretKey    string
-	SessionToken string
+	Credentials  CredentialsFunc
 	MaxSize      int64
-	HTTPClient   *http.Client
+	HTTPClient   HTTPDoer
 	Clock        bites.Clock
 }
 ```
 
-`Endpoint` is the address of the store with a scheme and a host and no path; empty is AWS in `Region` (`https://s3.<Region>.amazonaws.com`). Cloudflare R2 is `https://<account>.r2.cloudflarestorage.com` with `Region` `auto`; MinIO is its address with any region (`us-east-1`). `Region` is the region the requests are signed for, `Bucket` the bucket, addressed in the path (`<endpoint>/<bucket>/<key>`). `AccessKey` and `SecretKey` are the credentials, read by the application from its configuration; `SessionToken` is the third part of temporary credentials and is empty for a long-lived key. Credentials are never looked up in the environment or from an instance role. `MaxSize` is zero for `DefaultMaxSize`, at most 5 GiB. `HTTPClient` nil is a client that keeps up to 32 idle connections to the store, waits 60 seconds for its answer and has no timeout of its own, since an object is streamed and the context is the bound; a client given has the same responsibility. `Clock` nil is the system clock.
+`Endpoint` is the address of the store with a scheme and a host and no path; empty is AWS in `Region` (`https://s3.<Region>.amazonaws.com`). Cloudflare R2 is `https://<account>.r2.cloudflarestorage.com` with `Region` `auto`; MinIO is its address with any region (`us-east-1`). `Region` is the region the requests are signed for, `Bucket` the bucket, addressed in the path (`<endpoint>/<bucket>/<key>`). `Credentials` gives the keys every request is signed with: `StaticCredentials` for a key read from the application's configuration, or a `CredentialsFunc` of the application's own for temporary ones. Nothing is looked up in the environment or from an instance role by the module. `MaxSize` is zero for `DefaultMaxSize`, at most 5 GiB. `HTTPClient` is an `*http.Client` or any `HTTPDoer`, such as the `httpclient` module's `*Client`; it must not follow redirects, which would send the signature somewhere the store did not name. Nil is a client that keeps up to 32 idle connections to the store, waits 60 seconds for its answer and has no timeout of its own, since an object is streamed and the context is the bound; a client given has the same responsibility. `Clock` nil is the system clock.
 
 ### `storage.S3`
 
@@ -339,7 +374,7 @@ A disk that keeps objects in a bucket of an S3-compatible store (AWS S3, Cloudfl
 
 ### `storage.S3.Check`
 
-`Check(ctx)` makes one request that lists nothing, and returns the error that says why the credentials, the bucket or the endpoint do not work (`check AccessKey, SecretKey and Region of S3Options`, `the bucket does not exist at this Endpoint and Region`). Call it when the application starts.
+`Check(ctx)` makes one request that lists nothing, and returns the error that says why the credentials, the bucket or the endpoint do not work (`check Credentials and Region of S3Options`, `the bucket does not exist at this Endpoint and Region`). Call it when the application starts.
 
 ### `storagetest.TestStore`
 

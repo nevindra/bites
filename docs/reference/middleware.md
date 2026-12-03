@@ -8,7 +8,7 @@ A Middleware wraps the rest of the chain. Its `Serve` sees a read-only view of t
 
 The order a request goes through is fixed ([ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)): app middleware ([`App.Use`](./app.md#appuse)) runs before the route is matched, so it sees every request, a 404, a 405 and a CORS preflight included; the route is matched; group and route middleware run, outermost group first; then the Providers the Input needs ([providers](./providers.md)) and the route's policies, each after the Providers it needs ([policies](./policies.md)); then the Input is decoded and `Validate` runs; then the handler.
 
-An error from a handler, a Provider or an inner middleware is already a problem+json Response at the `Next` boundary, so the middleware outside always sees the final status and can decorate it ([errors](./errors.md)). An error a middleware itself returns is answered the same way and the middleware outside it then sees that answer as a Response. A Stream or SSE is seen as a Response with `Streaming()` true and `Size()` 0.
+An error from a handler, a Provider or an inner middleware is already a problem+json Response at the `Next` boundary, so the middleware outside always sees the final status and can decorate it ([errors](./errors.md)). An error a middleware itself returns is answered the same way and the middleware outside it then sees that answer as a Response. A Stream or Events is seen as a Response with `Streaming()` true and `Size()` 0.
 
 Allocations: a typed POST behind any number of layers of middleware, at app, group or route level, is 2, the same as without. Each of the first-party middleware adds none on its own ([ADR 0003](../adr/0003-the-trade-budget.md), [ADR 0032](../adr/0032-four-first-party-middleware.md)). The fourth, `AccessLog`, is an Observer given with `WithObserver`, not a middleware; it is on the [observability](./observability.md#accesslog) page.
 
@@ -422,7 +422,15 @@ ContentType is the `Content-Type` the answer was given, or the empty string when
 func (r *Response) Header(name string) (string, bool)
 ```
 
-Header returns the first value of a header a middleware set on this Response, matched without regard to case, and whether there is one. It does not see headers the handler set.
+Header returns the first value of a header a middleware set on this Response, matched without regard to case, and whether there is one. It does not see headers the handler set. [`HeaderValues`](#responseheadervalues) returns every value.
+
+### `Response.HeaderValues`
+
+```go
+func (r *Response) HeaderValues(name string) []string
+```
+
+HeaderValues returns every value of a header a middleware set on this Response, matched without regard to case, in the order they were added, or nil when there is none. It is the read for a header sent on several lines, such as `Set-Cookie`, where `Header` gives the first only. The slice is new on each call (one allocation when there is a value), and changing it does not change the Response. Like `Header`, it does not see headers the handler set.
 
 ### `Response.SetHeader`
 
@@ -462,7 +470,7 @@ Size is the number of body bytes the answer has. It is 0 for a stream or a `File
 func (r *Response) Streaming() bool
 ```
 
-Streaming reports whether the answer is a `Stream`, an `SSE` or a `File`. A middleware sees its status, its `Content-Type` and the headers it adds, as for any answer; it can change the status and add headers, which go out with the head, before the first byte. A stream answered by a fresh Response is dropped without its function running.
+Streaming reports whether the answer is a `Stream`, an `Events` or a `File`. A middleware sees its status, its `Content-Type` and the headers it adds, as for any answer; it can change the status and add headers, which go out with the head, before the first byte. A stream answered by a fresh Response is dropped without its function running.
 
 ### `NewResponse`
 
@@ -678,7 +686,7 @@ Timeout is the per-route timeout middleware. It is meant for a route or a group 
 
 When the rest of the chain has not returned after `d`, measured on the app's clock (so a test moves `bitetest.Clock` instead of waiting), the request's context is cancelled with `context.DeadlineExceeded` as its cause, and the middleware keeps waiting. The handler is never abandoned: Go cannot stop a goroutine, and answering while it still runs would put a second goroutine on the request ([ADR 0009](../adr/0009-the-response-comes-only-from-the-return-value.md), [ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)). When the handler returns, the answer is a 503 problem+json whatever it returned (a value, an error or a Stream), and its own answer is dropped; a handler that ignores its context is therefore late, visibly. One that ran more than twice the deadline is logged at Warn with how long it ran. A handler that returns before the deadline is not affected and the timer is stopped.
 
-The context is the request's own, so cancelling it also reaches a Provider's work and any middleware inside this one. An earlier cancellation (the client left) wins and stays the cause; then the 503 is written to nobody. A Stream or SSE is not under the deadline once the handler has returned it: the timeout bounds only the time to produce the stream. If the deadline passes before the handler returns the stream, the 503 replaces it and its function never runs.
+The context is the request's own, so cancelling it also reaches a Provider's work and any middleware inside this one. An earlier cancellation (the client left) wins and stays the cause; then the 503 is written to nobody. A Stream or Events is not under the deadline once the handler has returned it: the timeout bounds only the time to produce the stream. If the deadline passes before the handler returns the stream, the 503 replaces it and its function never runs.
 
 Allocations: none for a request that finishes in time, after the first ([ADR 0003](../adr/0003-the-trade-budget.md)).
 

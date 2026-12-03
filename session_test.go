@@ -38,7 +38,7 @@ func addToCart(ctx context.Context, in CartIn) (bites.OK[CartView], error) {
 	if err != nil {
 		return bites.OK[CartView]{}, err
 	}
-	return bites.OK[CartView]{Body: CartView{New: in.S.IsNew(), Items: cart.Items}, Cookies: []bites.Cookie{c}}, nil
+	return bites.OK[CartView]{Body: CartView{New: in.S.IsNew(), Items: cart.Items}, Cookies: []bites.SetCookie{c}}, nil
 }
 
 func showCart(_ context.Context, in struct{ S bites.Session[Cart] }) (CartView, error) {
@@ -162,7 +162,7 @@ func TestASessionPastItsMaxAgeIsNewEvenIfTheBrowserSendsIt(t *testing.T) {
 func slideRoutes(app *bites.App, _ *bites.Sessions[Cart]) {
 	app.Post("/logout", func(ctx context.Context, in struct{ S bites.Session[Cart] }) (bites.NoContent, error) {
 		c, err := in.S.Clear(ctx)
-		return bites.NoContent{Cookies: []bites.Cookie{c}}, err
+		return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
 	})
 	app.Get("/forbidden", func(_ context.Context, in struct{ S bites.Session[Cart] }) (bites.NoContent, error) {
 		return bites.NoContent{}, bites.Forbidden("no")
@@ -358,11 +358,11 @@ func TestRenewGivesTheSessionANewIdAndDeletesTheOldOne(t *testing.T) {
 	srv, _ := cartApp(t, bites.SessionOptions{Keys: [][]byte{key(1)}, Store: st}, func(app *bites.App, _ *bites.Sessions[Cart]) {
 		app.Post("/login", func(ctx context.Context, in struct{ S bites.Session[Cart] }) (bites.NoContent, error) {
 			c, err := in.S.Renew(ctx, in.S.Value)
-			return bites.NoContent{Cookies: []bites.Cookie{c}}, err
+			return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
 		})
 		app.Post("/logout", func(ctx context.Context, in struct{ S bites.Session[Cart] }) (bites.NoContent, error) {
 			c, err := in.S.Clear(ctx)
-			return bites.NoContent{Cookies: []bites.Cookie{c}}, err
+			return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
 		})
 	})
 	before := sessionCookie(t, srv.Do(add("tea", "")))
@@ -460,11 +460,11 @@ func loginApp(t *testing.T, st bites.SessionStore) (*bitetest.Server, *bites.Ses
 		Path struct{ User string }
 	}) (bites.NoContent, error) {
 		c, err := in.S.Renew(ctx, Login{UserID: in.Path.User})
-		return bites.NoContent{Cookies: []bites.Cookie{c}}, err
+		return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
 	})
 	app.Post("/anon", func(ctx context.Context, in struct{ S bites.Session[Login] }) (bites.NoContent, error) {
 		c, err := in.S.Save(ctx, Login{})
-		return bites.NoContent{Cookies: []bites.Cookie{c}}, err
+		return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
 	})
 	app.Post("/logout-others", func(ctx context.Context, in struct{ S bites.Session[Login] }) (string, error) {
 		n, err := in.S.RevokeOthers(ctx)
@@ -701,7 +701,7 @@ func TestASlideThatRacesARevokeCreatesNothingAndLeavesTheSessionEnded(t *testing
 		Path struct{ User string }
 	}) (bites.NoContent, error) {
 		c, err := in.S.Renew(ctx, Login{UserID: in.Path.User})
-		return bites.NoContent{Cookies: []bites.Cookie{c}}, err
+		return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
 	})
 	app.Get("/me", func(_ context.Context, in struct{ S bites.Session[Login] }) (string, error) {
 		return in.S.Value.UserID, nil

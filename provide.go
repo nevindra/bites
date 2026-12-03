@@ -220,7 +220,7 @@ func readDeps(verb, noun string, dt, self reflect.Type, pathBody string) ([]depF
 			kind := map[string]secKind{"Header": secHeader, "Cookie": secCookie, "Query": secQuery}[f.Name]
 			secs = append(secs, provSecDef{kind: kind, name: f.Name, t: f.Type, off: f.Offset})
 			continue
-		case "Path", "Body":
+		case "Path", "Form", "Body":
 			return nil, nil, refusalf("%s: the dependency %s is a section a %s cannot read; a %s reads a Header, a Cookie or (on a route a browser opens without headers) a Query section, and %s", verb, f.Name, noun, noun, pathBody)
 		}
 		if self != nil && f.Type == self {
@@ -375,7 +375,7 @@ func (c *compiler) planProviders(fields []providedField) ([]provStep, error) {
 		for _, f := range fields {
 			def := c.providerOf(f.t)
 			if def == nil {
-				return c.noProvider(f.goPath+" is not a section (Path, Query, Header, Cookie or Body)", f.t)
+				return c.noProvider(f.goPath+" is not a section (Path, Query, Header, Cookie, Form or Body)", f.t)
 			}
 			if isAuthProvider(def) != authFirst {
 				continue
@@ -470,7 +470,7 @@ func (c *compiler) visitDeps(deps []depField, chain []string, visit func(*provid
 func (c *compiler) depSections(verb, noun string, secs []provSecDef, st *provStep) error {
 	for _, sd := range secs {
 		if sd.kind == secQuery && !c.browserOpened {
-			return refusalf("%s: %s reads a Query section, which a %s may read only on a route a browser opens without headers of its own, a WebSocket route or one that answers SSE or Events: elsewhere send the value in a header, or ask for it in the Input", c.inName, verb, noun)
+			return refusalf("%s: %s reads a Query section, which a %s may read only on a route a browser opens without headers of its own, a WebSocket route or one that answers Events: elsewhere send the value in a header, or ask for it in the Input", c.inName, verb, noun)
 		}
 		sec, err := c.section(sd.kind, verb+" deps."+sd.name, sd.t, sd.off)
 		if err != nil {

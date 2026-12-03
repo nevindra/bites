@@ -6,6 +6,9 @@ const MaxExpires
 const MaxKeyLength
 const MaxListLimit
 const MaxMetadataSize
+field Credentials.AccessKey string
+field Credentials.SecretKey string
+field Credentials.SessionToken string
 field Error.Code string
 field Error.Err error
 field Error.Key string
@@ -39,27 +42,27 @@ field PutOptions.Metadata map[string]string
 field PutOptions.Size int64
 field PutURL.Expires time.Duration
 field PutURL.Size int64
-field S3Options.AccessKey string
 field S3Options.Bucket string
 field S3Options.Clock bites.Clock
+field S3Options.Credentials CredentialsFunc
 field S3Options.Endpoint string
-field S3Options.HTTPClient *http.Client
+field S3Options.HTTPClient HTTPDoer
 field S3Options.MaxSize int64
 field S3Options.Region string
-field S3Options.SecretKey string
-field S3Options.SessionToken string
 field Signed.Expires time.Time
 field Signed.Header map[string]string
 field Signed.Method string
 field Signed.URL string
 func Copy(ctx context.Context, s Store, from, to string) error
-func File(ctx context.Context, s Store, key string) (bites.File, error)
 func NewLocal(dir string, o LocalOptions) (*Local, error)
 func NewMemory(o MemoryOptions) *Memory
 func NewS3(o S3Options) *S3
+func Serve(ctx context.Context, s Store, key string) (bites.File, error)
+func StaticCredentials(accessKey, secretKey, sessionToken string) CredentialsFunc
 method Copier.Copy func(ctx context.Context, from, to string) error
 method Error.Error func() string
 method Error.Unwrap func() error
+method HTTPDoer.Do func(*http.Request) (*http.Response, error)
 method Local.Close func() error
 method Local.Delete func(ctx context.Context, key string) error
 method Local.List func(ctx context.Context, o ListOptions) (Page, error)
@@ -93,8 +96,11 @@ method Store.Open func(ctx context.Context, key string) (io.ReadSeekCloser, erro
 method Store.Put func(ctx context.Context, key string, r io.Reader, o PutOptions) (Object, error)
 method Store.Stat func(ctx context.Context, key string) (Object, error)
 type Copier interface
+type Credentials struct
+type CredentialsFunc func(ctx context.Context) (Credentials, error)
 type Error struct
 type GetURL struct
+type HTTPDoer interface
 type ListOptions struct
 type Local struct
 type LocalOptions struct

@@ -1,13 +1,13 @@
-// Package natsbroker is a bites.Broker over core NATS publish and subscribe: a bites.Topic made
-// with bites.NewTopic and this Broker reaches the WebSockets of every instance of an application
-// that shares a NATS server or cluster (ADR 0094).
+// Package natsbroker is a realtime.Broker over core NATS publish and subscribe: a realtime.Topics
+// made with realtime.NewTopics and this Broker reaches the WebSockets and event streams of every
+// instance of an application that shares a NATS server or cluster (ADR 0094).
 //
 // Delivery is at most once. A message is delivered to each instance that is subscribed and
 // connected when the server routes it, once, and to no one else: core NATS keeps nothing for an
 // instance that is down, and drops what an instance too slow to read it would otherwise have to
 // buffer. The Broker says so when it knows: a connection that dropped and came back, and a
 // subscription NATS dropped messages for, each call the gap of the subscriptions they touch (a
-// Topic's OnGap), so the application tells its clients to read their state again. A Publish made
+// Topics family's GapNotice), so the application tells its clients to read their state again. A Publish made
 // while the connection is down returns ErrNotConnected and sends nothing; it is never queued to
 // be sent later and out of order. JetStream is not used: the Broker contract has no
 // acknowledgement or replay, and durability is what an application's history route is for.
@@ -43,7 +43,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nats-io/nats.go"
-	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/realtime"
 )
 
 // maxName is the longest Topic name carried.
@@ -66,16 +66,16 @@ const (
 
 // ErrClosed is returned by Publish after Close, or after Run ended, and is what the Fail of a
 // subscription receives when the Broker ends under it (wrapped with the last error of the NATS
-// client when the client closed the connection for good). It wraps bites.ErrBrokerClosed, so
+// client when the client closed the connection for good). It wraps realtime.ErrBrokerClosed, so
 // errors.Is finds either.
-var ErrClosed = fmt.Errorf("natsbroker: the Broker is closed: %w", bites.ErrBrokerClosed)
+var ErrClosed = fmt.Errorf("natsbroker: the Broker is closed: %w", realtime.ErrBrokerClosed)
 
 // ErrNotConnected is returned by Publish while there is no live connection to a NATS server:
 // before Run has connected, while it reconnects, or after the library gave up. Nothing is sent
 // and nothing is kept to send later. It is wrapped with the connection's state, so a program
-// finds it with errors.Is. It wraps bites.ErrBrokerDown, so errors.Is finds either, and a handler
+// finds it with errors.Is. It wraps realtime.ErrBrokerDown, so errors.Is finds either, and a handler
 // that returns it answers 503.
-var ErrNotConnected = fmt.Errorf("natsbroker: not connected to a NATS server: %w", bites.ErrBrokerDown)
+var ErrNotConnected = fmt.Errorf("natsbroker: not connected to a NATS server: %w", realtime.ErrBrokerDown)
 
 // Options are the settings of New.
 type Options struct {
@@ -113,7 +113,7 @@ type Options struct {
 	KeepAlive time.Duration
 }
 
-// Broker implements bites.Broker over core NATS.
+// Broker implements realtime.Broker over core NATS.
 type Broker struct {
 	opt    Options
 	prefix string // opt.Prefix and the dot
@@ -238,7 +238,8 @@ func checkSubject(what, s string) error {
 // Accepts reports whether name can be carried: not empty, at most 255 bytes, valid UTF-8, with no
 // space or control character, no "*" or ">" (NATS wildcards) and no empty part between dots. The
 // check is deterministic and the name is never changed, so what Accepts refuses is a Registration
-// panic for a Topic, and an error from the Subscribe and Publish of a Topics family for a key.
+// panic for the name of a realtime.SocketOwners, and an error from the Subscribe, Publish and
+// Events of a Topics family for a key.
 func (b *Broker) Accepts(name string) error {
 	if len(name) > maxName {
 		return fmt.Errorf("the name is %d bytes, over %d: use a shorter name, or a shorter key in the family", len(name), maxName)
@@ -252,7 +253,7 @@ func (b *Broker) subject(name string) string { return b.prefix + name }
 // the NATS server has confirmed it holds the message (a round trip, bounded by PublishTimeout), or
 // the reason it did not. Delivery is at most once: an instance that is not subscribed and connected
 // when the server routes the message never gets it. A payload over the server's max_payload
-// (1 MiB unless the server is set otherwise) is a *bites.PayloadError whose Limit is that number,
+// (1 MiB unless the server is set otherwise) is a *realtime.PayloadError whose Limit is that number,
 // and nothing is sent. With no live connection it returns ErrNotConnected and sends nothing, and
 // after Close, ErrClosed. Messages of one publisher to one name arrive in the order of its
 // Publish calls; on one server every instance hears one order, and in a cluster only a publisher's
@@ -271,7 +272,7 @@ func (b *Broker) Publish(ctx context.Context, name string, payload []byte) error
 		return fmt.Errorf("%w: Run has not connected yet: start it with go broker.Run(ctx) and wait for Listening", ErrNotConnected)
 	}
 	if limit := int(nc.MaxPayload()); limit > 0 && len(payload) > limit {
-		return &bites.PayloadError{Name: name, Size: len(payload), Limit: limit}
+		return &realtime.PayloadError{Name: name, Size: len(payload), Limit: limit}
 	}
 	if st := nc.Status(); st != nats.CONNECTED {
 		return fmt.Errorf("%w (%s): the message for %q was not sent and is not kept; the client is reconnecting by itself, and OnState says when it is live", ErrNotConnected, st, name)
@@ -281,7 +282,7 @@ func (b *Broker) Publish(ctx context.Context, name string, payload []byte) error
 	defer cancel()
 	if err := nc.Publish(b.subject(name), payload); err != nil {
 		if errors.Is(err, nats.ErrMaxPayload) {
-			return &bites.PayloadError{Name: name, Size: len(payload), Limit: int(nc.MaxPayload())}
+			return &realtime.PayloadError{Name: name, Size: len(payload), Limit: int(nc.MaxPayload())}
 		}
 		return fmt.Errorf("natsbroker: publish %q: %w: %w", name, down(parent), err)
 	}
@@ -291,13 +292,13 @@ func (b *Broker) Publish(ctx context.Context, name string, payload []byte) error
 	return nil
 }
 
-// down is the sentinel a failed Publish wraps: bites.ErrBrokerDown, unless the caller's own
+// down is the sentinel a failed Publish wraps: realtime.ErrBrokerDown, unless the caller's own
 // context is done, which is the caller giving up and not the server being unreachable.
 func down(caller context.Context) error {
 	if caller.Err() != nil {
 		return caller.Err()
 	}
-	return bites.ErrBrokerDown
+	return realtime.ErrBrokerDown
 }
 
 // Subscribe registers sub for name. Nothing is sent to NATS: the one subscription to every name
@@ -309,11 +310,11 @@ func down(caller context.Context) error {
 // client, in the order the server sent them. A name Accepts refuses delivers nothing, is logged at
 // Error and ends the subscription with sub.Fail, since a Topic never asks for one. A Broker that
 // is closed, or that ends under a subscription (Close, or the NATS client closing the connection
-// for good), ends it with sub.Fail(ErrClosed), which wraps bites.ErrBrokerClosed; a lost
+// for good), ends it with sub.Fail(ErrClosed), which wraps realtime.ErrBrokerClosed; a lost
 // connection is never a failure, since the client reconnects until Close.
-func (b *Broker) Subscribe(name string, sub bites.Subscriber) func() {
+func (b *Broker) Subscribe(name string, sub realtime.Subscriber) func() {
 	if err := b.Accepts(name); err != nil {
-		b.opt.Log.Error("natsbroker: Subscribe for a name Accepts refuses, which delivers nothing; call Accepts first, as bites.NewTopic does", "name", name, "err", err)
+		b.opt.Log.Error("natsbroker: Subscribe for a name Accepts refuses, which delivers nothing; call Accepts first, as realtime.Topics does", "name", name, "err", err)
 		if sub.Fail != nil {
 			sub.Fail(fmt.Errorf("natsbroker: the name %q is not carried: %w", name, err))
 		}
@@ -639,6 +640,6 @@ func (b *Broker) Close() error {
 }
 
 var (
-	_ bites.Broker          = (*Broker)(nil)
-	_ bites.BrokerReadiness = (*Broker)(nil)
+	_ realtime.Broker          = (*Broker)(nil)
+	_ realtime.BrokerReadiness = (*Broker)(nil)
 )

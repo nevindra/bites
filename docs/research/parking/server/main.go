@@ -124,8 +124,8 @@ func main() {
 	app.Get("/users/{id}", func(_ context.Context, in getIn) (user, error) {
 		return user{ID: in.Path.ID, Name: "ada", Email: "ada@example.dev", Age: 36}, nil
 	})
-	app.WebSocket("/ws/{id}", func(_ context.Context, _ wsIn, s *nilogo.Socket[wsOut]) (nilogo.Inbox[wsMsg], error) {
-		return nilogo.Inbox[wsMsg]{OnMessage: func(_ context.Context, m wsMsg) error { return s.Send(wsOut{Text: m.Text}) }}, nil
+	app.WebSocket("/ws/{id}", func(_ context.Context, _ wsIn, s *nilogo.Socket[wsOut]) (nilogo.Inbox[wsOut, wsMsg], error) {
+		return nilogo.Inbox[wsOut, wsMsg]{OnMessage: func(_ context.Context, s *nilogo.Socket[wsOut], m wsMsg) error { return s.Send(wsOut{Text: m.Text}) }}, nil
 	})
 	var err error
 	if *useTLS {

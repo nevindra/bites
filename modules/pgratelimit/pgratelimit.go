@@ -46,16 +46,16 @@ import (
 	"github.com/nevindra/bites/migrate"
 )
 
-// DefaultTable is the table used when Options.Table is empty.
-const DefaultTable = "bites_ratelimit"
+// defaultTable is the table used when Options.Table is empty: "bites_ratelimit".
+const defaultTable = "bites_ratelimit"
 
-// DefaultSweepEvery is how often idle rows are deleted when Options.SweepEvery is zero.
-const DefaultSweepEvery = 10 * time.Minute
+// defaultSweepEvery is how often idle rows are deleted when Options.SweepEvery is zero: 10 minutes.
+const defaultSweepEvery = 10 * time.Minute
 
-// SweepGrace is how long a bucket must have been full before the sweep deletes its row. A full
+// sweepGrace is how long a bucket must have been full before the sweep deletes its row. A full
 // bucket is what a new key gets, so deleting it loses nothing; the grace keeps that true when the
 // clock of the instance that sweeps is ahead of the clock of the one that wrote the row.
-const SweepGrace = time.Minute
+const sweepGrace = time.Minute
 
 // sweepBatch is how many idle rows one DELETE removes, so a sweep after a long outage holds no
 // lock on the whole table and no long transaction.
@@ -120,16 +120,16 @@ func New(o Options) *Store {
 		fail("DB is nil: give the application's *pgxpool.Pool, such as pgxpool.New(ctx, url), or a pg.DB")
 	}
 	if o.Table == "" {
-		o.Table = DefaultTable
+		o.Table = defaultTable
 	}
 	if len(o.Table) > maxTable || !tableName.MatchString(o.Table) {
-		fail("Table %q is not a plain identifier: give letters, digits and underscores, not starting with a digit, at most %d bytes, or leave it empty for %q", o.Table, maxTable, DefaultTable)
+		fail("Table %q is not a plain identifier: give letters, digits and underscores, not starting with a digit, at most %d bytes, or leave it empty for %q", o.Table, maxTable, defaultTable)
 	}
 	if o.SweepEvery < 0 {
-		fail("SweepEvery is %v, which is not a time: give a positive duration, or zero for %v", o.SweepEvery, DefaultSweepEvery)
+		fail("SweepEvery is %v, which is not a time: give a positive duration, or zero for %v", o.SweepEvery, defaultSweepEvery)
 	}
 	if o.SweepEvery == 0 {
-		o.SweepEvery = DefaultSweepEvery
+		o.SweepEvery = defaultSweepEvery
 	}
 	if o.Log == nil {
 		o.Log = slog.Default()
@@ -265,13 +265,13 @@ func (s *Store) Take(ctx context.Context, tk limit.Take) (limit.Decision, error)
 	}, nil
 }
 
-// Sweep deletes the rows whose bucket has been full for longer than SweepGrace, in batches of
+// Sweep deletes the rows whose bucket has been full for longer than sweepGrace, in batches of
 // 1000, and returns how many. It is what the Service runs every SweepEvery; call it directly to
 // sweep at a moment of the application's choosing. Several instances may sweep at once: a row
 // being deleted by one is skipped by the others. It decides with bites.Now(ctx), the application's
 // clock (the Service's ctx carries it; any other ctx reads time.Now()), the clock Take reads.
 func (s *Store) Sweep(ctx context.Context) (int, error) {
-	cutoff := bites.Now(ctx).Add(-SweepGrace).UnixNano()
+	cutoff := bites.Now(ctx).Add(-sweepGrace).UnixNano()
 	total := 0
 	for {
 		tag, err := s.opt.DB.Exec(ctx, s.q.sweep, cutoff)

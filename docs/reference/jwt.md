@@ -78,16 +78,48 @@ Keys returns a fixed `KeySource`. With one key, a token with no `kid` uses it; w
 
 ```go
 type Config struct {
-	Keys     KeySource
-	Issuer   string
-	Audience string
-	Leeway   time.Duration
-	Clock    bites.Clock
-	MaxSize  int
+	Keys      KeySource
+	Issuers   []string
+	Audiences []string
+	Leeway    time.Duration
+	Clock     bites.Clock
+	MaxSize   int
 }
 ```
 
-Config configures `New`. `Keys` is required. `Issuer`, when set, must equal `iss`. `Audience`, when set, must be `aud` or one of its members. `Leeway` is the clock skew allowed for `exp`, `nbf` and `iat`: 30 seconds when zero, refused when negative or over 5 minutes. `Clock` is the app's clock (`App.Clock`), the real clock when nil. `MaxSize` is the longest token accepted in bytes, 8192 when zero, refused when negative.
+Config configures `New`. `Keys` is required. `Issuers`, when not empty, are the `iss` values accepted: the token's `iss` must equal one of them. `Audiences`, when not empty, are the `aud` values accepted: the token's `aud` (a string or an array) must hold at least one of them. Empty checks nothing and so accepts a token from any issuer the key source has a key for: give both whenever the key source is shared. `Leeway` is the clock skew allowed for `exp`, `nbf` and `iat`: 30 seconds when zero, refused when negative or over 5 minutes. `Clock` is the app's clock (`App.Clock`), the real clock when nil. `MaxSize` is the longest token accepted in bytes, 8192 when zero, refused when negative.
+
+### `jwt.Scopes`
+
+```go
+type Scopes []string
+```
+
+Scopes is the list of scopes a token grants, read from either form identity providers write it in: a space-separated string (`scope` of RFC 8693 and RFC 9068, Azure's `scp`) or an array of strings (Okta's `scp`). Use it as the type of the claim in the claims type given to `New`, and a Policy asks the question in one line: `c.Scope.Has("orders:write")`. An absent or `null` claim is no scopes; a claim that is a number, an object or an array with a non-string makes `Verify` fail with `ErrMalformed`. Roles kept in a nested object are read by a field of the application's own type: `Scopes` does not look inside objects.
+
+### `jwt.Scopes.UnmarshalJSON`
+
+```go
+func (s *Scopes) UnmarshalJSON(b []byte) error
+```
+
+UnmarshalJSON reads a space-separated string or an array of strings. It is what makes `Scopes` accept both forms.
+
+### `jwt.Scopes.Has`
+
+```go
+func (s Scopes) Has(scope string) bool
+```
+
+Has reports whether the token grants `scope`, compared exactly: scopes are case-sensitive.
+
+### `jwt.Scopes.HasAll`
+
+```go
+func (s Scopes) HasAll(scopes ...string) bool
+```
+
+HasAll reports whether the token grants every one of `scopes`. With none it is true.
 
 ### `jwt.Verifier`
 
@@ -121,11 +153,21 @@ func JWKS(url string, o JWKSOptions) KeySource
 
 JWKS returns a `KeySource` that fetches a JSON Web Key Set (RFC 7517) from `url`, on the first lookup and then when `MaxAge` has passed or when a `kid` is not in the set and the last attempt is older than `MinRefresh`. One fetch serves all concurrent lookups, and it does not take the request's cancellation, so a client that leaves does not fail it for the others; the default client gives up after 10 seconds and follows a redirect only to https, at most five. A failed fetch keeps the old set; a lookup whose own fetch failed returns that error, which is not an invalid credential. RSA keys of 2048 bits or more and EC P-256 keys are read; a key whose `use` is not `sig`, whose `alg` does not fit, a symmetric key and any other type are skipped. It panics for a `url` that is not https (http is allowed for `localhost`, `127.0.0.1` and `::1`) and for a negative option.
 
+### `jwt.Doer`
+
+```go
+type Doer interface {
+	Do(*http.Request) (*http.Response, error)
+}
+```
+
+Doer is what `JWKS` fetches the key set with: the one method of `*http.Client`, which is a fit, and so is `*httpclient.Client`.
+
 ### `jwt.JWKSOptions`
 
 ```go
 type JWKSOptions struct {
-	Client     *http.Client
+	Client     Doer
 	MinRefresh time.Duration
 	MaxAge     time.Duration
 	MaxSize    int64
@@ -133,7 +175,7 @@ type JWKSOptions struct {
 }
 ```
 
-JWKSOptions configures `JWKS`. `Client` is a client with a 10 second timeout when nil. `MinRefresh` is the shortest time between two fetches, 1 minute when zero. `MaxAge` is how long a set is used, 1 hour when zero. `MaxSize` is the largest document read, 1 MiB when zero. `Clock` is the real clock when nil.
+JWKSOptions configures `JWKS`. `Client` fetches the document: an `*http.Client` or the `httpclient` module's `*Client`; nil is an `*http.Client` with a 10 second timeout that follows at most 5 redirects, and only to https. A client given has the same responsibility: one that follows a redirect to http would fetch keys in the clear. `MinRefresh` is the shortest time between two fetches, 1 minute when zero. `MaxAge` is how long a set is used, 1 hour when zero. `MaxSize` is the largest document read, 1 MiB when zero. `Clock` is the real clock when nil.
 
 ### `jwt.ErrMalformed`
 

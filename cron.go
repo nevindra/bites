@@ -32,18 +32,24 @@ func ScheduledAt(ctx context.Context) time.Time {
 }
 
 // Cron returns a Service that calls fn at the times a cron expression names, in the time zone
-// loc, for the life of the app, on the app's clock (WithClock, bitetest.Clock), so a test moves
-// time instead of waiting (ADR 0092). Register the result with App.Service.
+// the spec names, for the life of the app, on the app's clock (WithClock, bitetest.Clock), so a
+// test moves time instead of waiting (ADR 0092). Register the result with App.Service.
 //
-// spec is the five fields of cron, minute hour day-of-month month day-of-week, or one of the
+// spec starts with its time zone, as in the cron of Go's robfig library and of Kubernetes:
+// "CRON_TZ=Asia/Jakarta 30 2 * * *" (TZ= is read too), an IANA name or UTC. The zone is required,
+// because a schedule read in the machine's zone is a different schedule on another machine: a spec
+// with no zone, an unknown one and Local are refused, never assumed. The name is read with
+// time.LoadLocation, which needs the machine's zoneinfo: a binary that runs on a slim image
+// imports time/tzdata (blank import in main) or is built with -tags timetzdata, and the refusal for
+// a zone that does not load says so.
+//
+// After the zone come the five fields of cron, minute hour day-of-month month day-of-week, or one of the
 // shortcuts @yearly, @annually, @monthly, @weekly, @daily, @midnight and @hourly. A field is *, a
 // number, a range a-b, a list a,b,c of those, or a range or * with a step, */15 and 10-40/10;
 // months and days of the week may be three-letter names (jan, mon), and 0 and 7 are both Sunday.
 // When both the day of month and the day of week name days (neither is *), a day matches either,
 // as in Vixie cron. There are no seconds, no ?, L, W or #, and no @every (an interval is
-// bites.Every). The time zone is required, because a schedule read in the machine's zone is a
-// different schedule on another machine: give time.UTC or the result of time.LoadLocation, never
-// nil and not time.Local.
+// bites.Every).
 //
 // Daylight saving: a spec that names hours is a time of day, run once. A time skipped when the
 // clocks go forward runs once, at the first instant after the gap (02:30 on the day 02:00 becomes
@@ -66,10 +72,10 @@ func ScheduledAt(ctx context.Context) time.Time {
 // progress, bounded as every Service function is.
 //
 // Cron panics at the call (a RegistrationError naming the line) for a name that is empty or has a
-// space, a quote or a control character, for a nil fn, for a nil loc or time.Local, for a spec
-// that is not a schedule (the message names the field and what to write) or never matches a
-// date.
-func Cron(name, spec string, loc *time.Location, fn func(ctx context.Context) error) Service {
+// space, a quote or a control character, for a nil fn, for a spec with no time zone, a zone that
+// is empty, Local or cannot be loaded, for a spec that is not a schedule (the message names the
+// field and what to write) or never matches a date.
+func Cron(name, spec string, fn func(ctx context.Context) error) Service {
 	where := callerWhere()
 	if badServiceName(name) {
 		refuseService("bites.Cron", "", where, "the name is empty or has a space, a quote or a control character: give the word the log and the errors call this job by, such as \"nightly-report\"")
@@ -77,17 +83,11 @@ func Cron(name, spec string, loc *time.Location, fn func(ctx context.Context) er
 	if fn == nil {
 		refuseService("bites.Cron", name, where, "fn is nil: give the function called at each time of the schedule")
 	}
-	switch loc {
-	case nil:
-		refuseService("bites.Cron", name, where, "the time zone is nil: give the place the times are read in, such as time.UTC or the result of time.LoadLocation(\"Asia/Jakarta\"); a zone is never assumed")
-	case time.Local:
-		refuseService("bites.Cron", name, where, "the time zone is time.Local, the machine's own: two machines of one app would run the job at different times; name the place, such as time.LoadLocation(\"Asia/Jakarta\"), or give time.UTC")
-	}
-	sched, err := parseCron(spec)
+	sched, loc, fields, err := parseCronZone(spec)
 	if err != nil {
 		refuseService("bites.Cron", name, where, "spec %q is not a schedule: %v", spec, err)
 	}
-	c := &cronJob{name: name, spec: spec, sched: sched, loc: loc, fn: fn}
+	c := &cronJob{name: name, spec: fields, sched: sched, loc: loc, fn: fn}
 	return Service{
 		Name: name,
 		Start: func(ctx context.Context) error {

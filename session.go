@@ -129,9 +129,9 @@ type Sessions[T any] struct {
 	aeads  []cipher.AEAD
 	name   string
 	maxAge time.Duration
-	cookie Cookie // the attributes every cookie it sets has
-	aad    []byte // the cookie's name, the additional data of every seal
-	attrs  int    // the length of the Set-Cookie value of an empty session cookie
+	cookie SetCookie // the attributes every cookie it sets has
+	aad    []byte    // the cookie's name, the additional data of every seal
+	attrs  int       // the length of the Set-Cookie value of an empty session cookie
 	store  SessionStore
 	ostore OwnerSessionStore // store, when T states an owner; nil otherwise
 	owner  func(T) string    // T's SessionOwner, nil when T states none
@@ -251,7 +251,7 @@ func NewSessions[T any](o SessionOptions) *Sessions[T] {
 		s.owner, s.ostore = owner, os
 	}
 	s.name = name
-	s.cookie = Cookie{Name: name, Path: path, Domain: o.Domain, SameSite: o.SameSite, NotSecure: o.NotSecure}
+	s.cookie = SetCookie{Name: name, Path: path, Domain: o.Domain, SameSite: o.SameSite, NotSecure: o.NotSecure}
 	s.aad = []byte(name)
 	empty := s.cookie
 	empty.MaxAge = s.maxAge
@@ -359,7 +359,7 @@ func (s *Sessions[T]) refresh(ctx context.Context, req Request, out Session[T]) 
 		return
 	}
 	log := req.run.a.log
-	var c Cookie
+	var c SetCookie
 	var err error
 	if s.store == nil {
 		c, err = out.save(ctx, out.Value, false)
@@ -421,7 +421,7 @@ func (s Session[T]) IsNew() bool { return !s.found }
 // session's id, or a new id for a new session, and the cookie carries the sealed id. It is an
 // error when the cookie would be over 4096 bytes, which a browser drops (keep less in the session,
 // or give a Store), and when the Store fails.
-func (s Session[T]) Save(ctx context.Context, v T) (Cookie, error) {
+func (s Session[T]) Save(ctx context.Context, v T) (SetCookie, error) {
 	return s.save(ctx, v, false)
 }
 
@@ -429,20 +429,20 @@ func (s Session[T]) Save(ctx context.Context, v T) (Cookie, error) {
 // one. Call it when the session's privilege changes, at login above all, so an id that someone
 // planted or saw before cannot follow the session up (session fixation). Without a Store, every
 // Save already seals afresh, and Renew is Save.
-func (s Session[T]) Renew(ctx context.Context, v T) (Cookie, error) {
+func (s Session[T]) Renew(ctx context.Context, v T) (SetCookie, error) {
 	return s.save(ctx, v, true)
 }
 
 // Clear ends the session: it deletes it from the Store, and returns the Cookie that deletes it
 // from the browser. Without a Store a copy of the old cookie taken before Clear still opens until
 // it expires; a session that must be revocable needs a Store.
-func (s Session[T]) Clear(ctx context.Context) (Cookie, error) {
+func (s Session[T]) Clear(ctx context.Context) (SetCookie, error) {
 	if s.s == nil {
-		return Cookie{}, errors.New("bites: Clear on a Session that no Sessions.Load filled")
+		return SetCookie{}, errors.New("bites: Clear on a Session that no Sessions.Load filled")
 	}
 	if s.s.store != nil && s.id != "" {
 		if err := s.s.store.Delete(ctx, s.id); err != nil {
-			return Cookie{}, err
+			return SetCookie{}, err
 		}
 	}
 	c := s.s.cookie
@@ -482,14 +482,14 @@ func (s Session[T]) RevokeOthers(ctx context.Context) (int, error) {
 	return ss.ostore.DeleteOwner(ctx, owner, s.id)
 }
 
-func (s Session[T]) save(ctx context.Context, v T, renew bool) (Cookie, error) {
+func (s Session[T]) save(ctx context.Context, v T, renew bool) (SetCookie, error) {
 	ss := s.s
 	if ss == nil {
-		return Cookie{}, errors.New("bites: Save on a Session that no Sessions.Load filled")
+		return SetCookie{}, errors.New("bites: Save on a Session that no Sessions.Load filled")
 	}
 	data, err := jsonv2.Marshal(v)
 	if err != nil {
-		return Cookie{}, fmt.Errorf("bites: the session value cannot be encoded: %w", err)
+		return SetCookie{}, fmt.Errorf("bites: the session value cannot be encoded: %w", err)
 	}
 	now := s.clk.Now()
 	expires := now.Add(ss.maxAge)
@@ -501,7 +501,7 @@ func (s Session[T]) save(ctx context.Context, v T, renew bool) (Cookie, error) {
 		if id == "" || renew {
 			if renew && id != "" {
 				if err := ss.store.Delete(ctx, id); err != nil {
-					return Cookie{}, err
+					return SetCookie{}, err
 				}
 			}
 			raw := make([]byte, storeIDLen)
@@ -515,7 +515,7 @@ func (s Session[T]) save(ctx context.Context, v T, renew bool) (Cookie, error) {
 			err = ss.store.Save(ctx, id, data, expires)
 		}
 		if err != nil {
-			return Cookie{}, err
+			return SetCookie{}, err
 		}
 		plain = sealPlain(modeStore, now, raw)
 	}
@@ -523,12 +523,12 @@ func (s Session[T]) save(ctx context.Context, v T, renew bool) (Cookie, error) {
 }
 
 // cookieFor seals plain into the session cookie, refusing one over what a browser keeps.
-func (ss *Sessions[T]) cookieFor(plain []byte) (Cookie, error) {
+func (ss *Sessions[T]) cookieFor(plain []byte) (SetCookie, error) {
 	c := ss.cookie
 	c.Value = ss.seal(plain)
 	c.MaxAge = ss.maxAge
 	if n := ss.attrs + len(c.Value); n > maxCookieLen {
-		return Cookie{}, fmt.Errorf("bites: the session cookie %s would be %d bytes, over the %d a browser keeps: keep less in the session, or give SessionOptions a Store", ss.name, n, maxCookieLen)
+		return SetCookie{}, fmt.Errorf("bites: the session cookie %s would be %d bytes, over the %d a browser keeps: keep less in the session, or give SessionOptions a Store", ss.name, n, maxCookieLen)
 	}
 	return c, nil
 }
@@ -611,7 +611,7 @@ func cutLine(b string) (string, string, bool) {
 // the cookie of a session holding v with the Save a handler calls, on a's clock, and is reachable
 // from no package but bitetest.
 type issuer interface {
-	issue(a *App, v any) (Cookie, error)
+	issue(a *App, v any) (SetCookie, error)
 }
 
 func init() {
@@ -626,11 +626,11 @@ func init() {
 
 // issue is Save on a new Session, with a context whose bites.Now is a's clock, so a Store that
 // judges expiry on it agrees with the requests of the app.
-func (s *Sessions[T]) issue(a *App, v any) (Cookie, error) {
+func (s *Sessions[T]) issue(a *App, v any) (SetCookie, error) {
 	t, ok := v.(T)
 	if !ok {
 		var zero T
-		return Cookie{}, fmt.Errorf("bites: the session value is a %T, and these Sessions keep a %T", v, zero)
+		return SetCookie{}, fmt.Errorf("bites: the session value is a %T, and these Sessions keep a %T", v, zero)
 	}
 	ctx := context.WithValue(context.Background(), serviceAppKey{}, &a.info)
 	return Session[T]{s: s, clk: a.clk}.Save(ctx, t)

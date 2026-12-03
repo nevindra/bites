@@ -1,19 +1,20 @@
 // Package cache is an application cache and atomic locks: typed values with a lifetime kept in a
-// Store, a Remember that computes a missing value once per process and serves a stale one while it
-// refreshes, counters, and locks that one holder at a time can hold across instances (ADR 0105).
+// Store, a Remember that computes a missing value once per process (once across instances with
+// Exclusive) and serves a stale one while it refreshes, counters, and locks that one holder at a time
+// can hold across instances and extend while it works (ADR 0105).
 //
 // A Cache is made of a Store (NewMemory in this package, modules/pgcache, modules/rediscache, or
 // one of your own held to cachetest.TestStore) and the limits that keep it bounded. Values are
 // encoded with encoding/json, so what Remember returns on a miss is what it returns on a hit:
 //
 //	c := cache.New(cache.Options{Store: cache.NewMemory(cache.MemoryOptions{})})
-//	user, err := cache.Remember(ctx, c, "user:42", 5*time.Minute, func(ctx context.Context) (User, error) {
+//	user, err := c.Remember(ctx, "user:42", 5*time.Minute, func(ctx context.Context) (User, error) {
 //		return loadUser(ctx, 42)
 //	})
 //
-// Go does not allow a method to have a type parameter of its own, so what is typed is a function
-// (Get, Set, Remember) and what is not is a method (Forget, Increment, Lock). Every entry has a
-// lifetime, and a ttl that is not positive is an error: nothing is cached forever by leaving a
+// Every call is a method of the Cache. The typed ones are generic methods: Remember infers its type
+// from the function, Set from the value, and Get names it (c.Get[User](ctx, "user:42")). Every entry
+// has a lifetime, and a ttl that is not positive is an error: nothing is cached forever by leaving a
 // number out. An error is never cached; a value that means "nothing there" is, as any other.
 package cache
 
@@ -55,8 +56,9 @@ const maxPrefix = 100
 // holder has it and the wait ended.
 var ErrLocked = errors.New("cache: the lock is held by another holder")
 
-// ErrLockLost is the error, found with errors.Is, of a Release that found the lock no longer its
-// own: its ttl ended, and it was free or another holder had taken it.
+// ErrLockLost is the error, found with errors.Is, of an Extend or a Release that found the lock no
+// longer its own: its ttl ended, and it was free or another holder had taken it (or, for Extend, it
+// was released).
 var ErrLockLost = errors.New("cache: the lock was no longer held by this holder")
 
 // Options are the settings of New.
@@ -162,11 +164,12 @@ func (c *Cache) encode(key string, v any) ([]byte, error) {
 }
 
 // Get returns the value cached under key, decoded as T, and whether there was one: a key that is
-// missing or has ended is (zero, false, nil). A stored value that does not decode as T (the type
-// changed since it was written, or the key holds a counter or another type) is an error naming the
-// key and T, and the entry is left as it is; Remember treats the same entry as a miss and
-// overwrites it. A Store failure is an error.
-func Get[T any](ctx context.Context, c *Cache, key string) (T, bool, error) {
+// missing or has ended is (zero, false, nil). T is named at the call, c.Get[User](ctx, "user:42"),
+// since nothing else says it. A stored value that does not decode as T (the type changed since it
+// was written, or the key holds a counter or another type) is an error naming the key and T, and the
+// entry is left as it is; Remember treats the same entry as a miss and overwrites it. A Store failure
+// is an error.
+func (c *Cache) Get[T any](ctx context.Context, key string) (T, bool, error) {
 	var zero T
 	k, err := c.key("v", key)
 	if err != nil {
@@ -186,10 +189,10 @@ func Get[T any](ctx context.Context, c *Cache, key string) (T, bool, error) {
 	return v, true, nil
 }
 
-// Set caches v under key for ttl, replacing what was there. The value is encoded as JSON; one that
-// cannot be, or whose encoding is over MaxValueBytes, is an error and nothing is stored. A ttl that
-// is not positive is an error.
-func Set[T any](ctx context.Context, c *Cache, key string, v T, ttl time.Duration) error {
+// Set caches v under key for ttl, replacing what was there; T is inferred from v. The value is
+// encoded as JSON; one that cannot be, or whose encoding is over MaxValueBytes, is an error and
+// nothing is stored. A ttl that is not positive is an error.
+func (c *Cache) Set[T any](ctx context.Context, key string, v T, ttl time.Duration) error {
 	k, err := c.key("v", key)
 	if err != nil {
 		return err
@@ -241,10 +244,14 @@ func (c *Cache) Increment(ctx context.Context, key string, delta int64, ttl time
 	return n, nil
 }
 
-// RememberOption changes what Remember does.
+// RememberOption changes what Remember does: StaleFor, Exclusive, or both.
 type RememberOption func(*rememberOptions)
 
-type rememberOptions struct{ stale time.Duration }
+type rememberOptions struct {
+	stale     time.Duration
+	exclusive bool
+	wait      time.Duration
+}
 
 // StaleFor lets Remember serve a value that has outlived its ttl for up to d longer while one
 // refresh runs in the background: the caller that finds it gets it at once, and the next ones get the
@@ -252,10 +259,30 @@ type rememberOptions struct{ stale time.Duration }
 // Remember without StaleFor, treats the stale window as live time. A negative d is an error.
 func StaleFor(d time.Duration) RememberOption { return func(o *rememberOptions) { o.stale = d } }
 
+// Exclusive makes a miss run the function on one instance at a time across every instance that
+// shares the Store, not only once per process: the run first takes a lock on the key in the Store
+// (the Cache.Lock of the same key is a different lock), for Options.ComputeTimeout, and gives it back
+// when the value is stored. An instance that finds the lock held does not run the function: it looks
+// for the value in the Store, every 10 ms growing to 250 ms, for up to wait (in real time) and
+// returns it once it is there, or takes the lock itself if the holder gave it back without a value
+// (its function failed). When wait ends with neither, Remember returns an error that satisfies
+// errors.Is(err, ErrLocked) and names the key, and the function has not run there: Exclusive
+// promises that it never runs beside another instance's run, so it is never run without the lock.
+// Give a wait longer than the function usually takes; zero looks once.
+//
+// Use it for a function that must not run twice at once (a costly report, an upstream with a quota);
+// it costs a round trip to the Store for the lock on every miss. The lock lasts ComputeTimeout, which
+// also bounds the function's context, so a function that returns when its context ends never runs
+// past the lock; one that ignores its context may, and the release then logs that the lock was lost.
+// Give every call for one key the same options. A negative wait is an error.
+func Exclusive(wait time.Duration) RememberOption {
+	return func(o *rememberOptions) { o.exclusive, o.wait = true, wait }
+}
+
 // Remember returns the value cached under key, or computes it with fn, caches it for ttl and
-// returns it. fn is run once per key at a time in this process, however many callers miss at once:
-// the others wait for that run and get its value (across instances every one that misses runs it
-// once; use a Lock around Remember when fn must not run on two instances at once).
+// returns it; T is inferred from fn. fn is run once per key at a time in this process, however many
+// callers miss at once: the others wait for that run and get its value. Across instances every one
+// that misses runs it once, unless the call gives Exclusive, which runs it on one instance at a time.
 //
 // fn runs on a context that keeps the values of the caller's (the app's clock, a trace) and that no
 // caller can cancel, bounded by Options.ComputeTimeout, so a client that disconnects does not fail
@@ -270,7 +297,7 @@ func StaleFor(d time.Duration) RememberOption { return func(o *rememberOptions) 
 // since it was written) is logged and replaced. With StaleFor, a value past its ttl and inside the
 // stale window is returned at once and refreshed once in the background; a failed refresh is
 // logged and the stale value is served until its window ends.
-func Remember[T any](ctx context.Context, c *Cache, key string, ttl time.Duration, fn func(ctx context.Context) (T, error), opts ...RememberOption) (T, error) {
+func (c *Cache) Remember[T any](ctx context.Context, key string, ttl time.Duration, fn func(ctx context.Context) (T, error), opts ...RememberOption) (T, error) {
 	var zero T
 	k, err := c.key("v", key)
 	if err != nil {
@@ -286,10 +313,20 @@ func Remember[T any](ctx context.Context, c *Cache, key string, ttl time.Duratio
 	if ro.stale < 0 {
 		return zero, fmt.Errorf("cache: StaleFor is %v: give a positive duration, or leave StaleFor out", ro.stale)
 	}
+	if ro.wait < 0 {
+		return zero, fmt.Errorf("cache: Exclusive's wait is %v: give how long to wait for another instance's value, or zero to look once", ro.wait)
+	}
 	if fn == nil {
 		return zero, errors.New("cache: Remember was given a nil function: give the function that computes the value")
 	}
-	valid := func(b []byte) bool { var v T; return json.Unmarshal(b, &v) == nil }
+	// The job is made only for a run: a fresh hit costs no closure.
+	newJob := func() *job {
+		return &job{
+			k: k, key: key, ttl: ttl, ro: ro,
+			fn:    func(ctx context.Context) ([]byte, error) { return compute(ctx, fn) },
+			valid: func(b []byte) bool { var v T; return json.Unmarshal(b, &v) == nil },
+		}
+	}
 	read, found, fresh, err := c.read(ctx, k, key, ro.stale)
 	if err != nil {
 		return zero, err
@@ -298,7 +335,7 @@ func Remember[T any](ctx context.Context, c *Cache, key string, ttl time.Duratio
 		var v T
 		if err := json.Unmarshal(read, &v); err == nil {
 			if !fresh {
-				c.refresh(ctx, k, key, ttl, ro.stale, func(ctx context.Context) ([]byte, error) { return compute(ctx, fn) }, valid)
+				c.refresh(ctx, newJob())
 			}
 			return v, nil
 		} else {
@@ -306,7 +343,7 @@ func Remember[T any](ctx context.Context, c *Cache, key string, ttl time.Duratio
 				"key", key, "type", fmt.Sprintf("%T", v), "err", err)
 		}
 	}
-	b, err := c.wait(ctx, k, key, ttl, ro.stale, func(ctx context.Context) ([]byte, error) { return compute(ctx, fn) }, valid)
+	b, err := c.wait(ctx, newJob())
 	if err != nil {
 		return zero, err
 	}
@@ -315,6 +352,16 @@ func Remember[T any](ctx context.Context, c *Cache, key string, ttl time.Duratio
 		return zero, fmt.Errorf("cache: the value computed for %q does not decode as %T: %w", key, v, err)
 	}
 	return v, nil
+}
+
+// job is what a run of Remember needs: the store key and the caller's, the ttl and the options, the
+// function (encoding its value) and the check that stored bytes decode as the caller's type.
+type job struct {
+	k, key string
+	ttl    time.Duration
+	ro     rememberOptions
+	fn     func(context.Context) ([]byte, error)
+	valid  func([]byte) bool
 }
 
 // compute runs fn and encodes its value; a panic is its error.
@@ -353,6 +400,15 @@ func (c *Cache) read(ctx context.Context, k, key string, stale time.Duration) (b
 	return e.Value, true, e.Expires.Sub(bites.Now(ctx)) > stale, nil
 }
 
+// stored returns the fresh entry of j that decodes as the caller's type, if the Store has one.
+func (c *Cache) stored(ctx context.Context, j *job) ([]byte, bool, error) {
+	b, found, fresh, err := c.read(ctx, j.k, j.key, j.ro.stale)
+	if err != nil {
+		return nil, false, err
+	}
+	return b, found && fresh && j.valid(b), nil
+}
+
 // flight is one run of a function for a key; callers wait on done.
 type flight struct {
 	done chan struct{}
@@ -360,74 +416,138 @@ type flight struct {
 	err  error
 }
 
-// start returns the run in progress for k (and false), or begins one (and true): a goroutine that, on a context no caller
-// can cancel, looks once more at the store (another caller or instance may have filled it while this
-// one was queued), runs fn, stores what it returned and publishes the result.
-func (c *Cache) start(ctx context.Context, k, key string, ttl, stale time.Duration, fn func(context.Context) ([]byte, error), valid func([]byte) bool) (*flight, bool) {
+// start returns the run in progress for j's key (and false), or begins one (and true): a goroutine
+// that, on a context no caller can cancel, looks once more at the store (another caller or instance
+// may have filled it while this one was queued), runs fn, stores what it returned and publishes the
+// result. The run is bounded by ComputeTimeout, and by Exclusive's wait on top of it.
+func (c *Cache) start(ctx context.Context, j *job) (*flight, bool) {
 	c.mu.Lock()
-	if f, ok := c.in[k]; ok {
+	if f, ok := c.in[j.k]; ok {
 		c.mu.Unlock()
 		return f, false
 	}
 	f := &flight{done: make(chan struct{})}
-	c.in[k] = f
+	c.in[j.k] = f
 	c.mu.Unlock()
 	runCtx := context.WithoutCancel(ctx)
 	go func() {
-		runCtx, cancel := context.WithTimeout(runCtx, c.o.ComputeTimeout)
+		runCtx, cancel := context.WithTimeout(runCtx, c.o.ComputeTimeout+j.ro.wait)
 		defer cancel()
-		f.b, f.err = c.run(runCtx, k, key, ttl, stale, fn, valid)
+		f.b, f.err = c.run(runCtx, j)
 		c.mu.Lock()
-		delete(c.in, k)
+		delete(c.in, j.k)
 		c.mu.Unlock()
 		close(f.done)
 	}()
 	return f, true
 }
 
-func (c *Cache) run(ctx context.Context, k, key string, ttl, stale time.Duration, fn func(context.Context) ([]byte, error), valid func([]byte) bool) ([]byte, error) {
-	if b, found, fresh, err := c.read(ctx, k, key, stale); err == nil && found && fresh && valid(b) {
+func (c *Cache) run(ctx context.Context, j *job) ([]byte, error) {
+	if b, ok, err := c.stored(ctx, j); err == nil && ok {
 		return b, nil
 	}
-	b, err := fn(ctx)
+	if j.ro.exclusive {
+		return c.runExclusive(ctx, j)
+	}
+	return c.fill(ctx, ctx, j)
+}
+
+// fill runs the function on fnCtx and stores its value on ctx.
+func (c *Cache) fill(ctx, fnCtx context.Context, j *job) ([]byte, error) {
+	b, err := j.fn(fnCtx)
 	if err != nil {
 		var p *panicError
 		if errors.As(err, &p) {
-			c.o.Log.Error("cache: the function given to Remember panicked", "key", key, "panic", fmt.Sprint(p.v), "stack", string(p.stack))
+			c.o.Log.Error("cache: the function given to Remember panicked", "key", j.key, "panic", fmt.Sprint(p.v), "stack", string(p.stack))
 		}
 		return nil, err
 	}
 	if len(b) > c.o.MaxValueBytes {
-		return nil, fmt.Errorf("cache: the value computed for %q is %d bytes encoded, over the limit of %d: cache a smaller value, or raise Options.MaxValueBytes", key, len(b), c.o.MaxValueBytes)
+		return nil, fmt.Errorf("cache: the value computed for %q is %d bytes encoded, over the limit of %d: cache a smaller value, or raise Options.MaxValueBytes", j.key, len(b), c.o.MaxValueBytes)
 	}
-	if err := c.o.Store.Set(ctx, k, b, ttl+stale); err != nil {
-		return nil, fmt.Errorf("cache: set %q: %w", key, err)
+	if err := c.o.Store.Set(ctx, j.k, b, j.ttl+j.ro.stale); err != nil {
+		return nil, fmt.Errorf("cache: set %q: %w", j.key, err)
 	}
 	return b, nil
 }
 
-// wait joins the run for k and returns its result, or the ctx's error when ctx ends first (the run
-// goes on and fills the cache).
-func (c *Cache) wait(ctx context.Context, k, key string, ttl, stale time.Duration, fn func(context.Context) ([]byte, error), valid func([]byte) bool) ([]byte, error) {
-	f, _ := c.start(ctx, k, key, ttl, stale, fn, valid)
+// runExclusive is the run of a Remember with Exclusive: it runs the function only while it holds the
+// key's lock in the Store, and otherwise waits for the value the holder stores, up to the wait.
+func (c *Cache) runExclusive(ctx context.Context, j *job) ([]byte, error) {
+	deadline := time.Now().Add(j.ro.wait)
+	delay := pollFirst
+	for {
+		// The function's deadline is set before the lock is taken, so the lock, which ends
+		// ComputeTimeout after the Store's now, never ends before the function's context does.
+		fnCtx, cancel := context.WithTimeout(ctx, c.o.ComputeTimeout)
+		l, err := c.lock(ctx, "r", j.key, c.o.ComputeTimeout, 0)
+		if err == nil {
+			b, err := c.holding(ctx, fnCtx, j, l)
+			cancel()
+			return b, err
+		}
+		cancel()
+		if !errors.Is(err, ErrLocked) {
+			return nil, fmt.Errorf("cache: remember %q with Exclusive: %w", j.key, err)
+		}
+		left := time.Until(deadline)
+		if left <= 0 {
+			return nil, fmt.Errorf("cache: the value of %q is being computed on another instance (Exclusive) and was not stored before the wait of %v ended, so the function was not run here: give Exclusive a longer wait: %w", j.key, j.ro.wait, ErrLocked)
+		}
+		t := time.NewTimer(min(delay, left))
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, fmt.Errorf("cache: waiting for the value of %q from another instance: %w", j.key, ctx.Err())
+		case <-t.C:
+		}
+		delay = min(delay*2, pollMax)
+		if b, ok, err := c.stored(ctx, j); err != nil {
+			return nil, err
+		} else if ok {
+			return b, nil
+		}
+	}
+}
+
+// holding runs the function under the lock l and gives the lock back: it looks at the Store once
+// more first, since the holder before it may have stored the value just before it released.
+func (c *Cache) holding(ctx, fnCtx context.Context, j *job, l *Lock) ([]byte, error) {
+	defer func() {
+		if err := l.Release(context.WithoutCancel(ctx)); err != nil {
+			c.o.Log.Warn("cache: the lock of a Remember with Exclusive was lost before it was released: the function ran past ComputeTimeout, and may have run beside another instance's", "key", j.key, "err", err)
+		}
+	}()
+	if b, ok, err := c.stored(ctx, j); err != nil {
+		return nil, err
+	} else if ok {
+		return b, nil
+	}
+	return c.fill(ctx, fnCtx, j)
+}
+
+// wait joins the run for j's key and returns its result, or the ctx's error when ctx ends first (the
+// run goes on and fills the cache).
+func (c *Cache) wait(ctx context.Context, j *job) ([]byte, error) {
+	f, _ := c.start(ctx, j)
 	select {
 	case <-f.done:
 		return f.b, f.err
 	case <-ctx.Done():
-		return nil, fmt.Errorf("cache: waiting for the value of %q: %w", key, ctx.Err())
+		return nil, fmt.Errorf("cache: waiting for the value of %q: %w", j.key, ctx.Err())
 	}
 }
 
 // refresh starts the background refresh of a stale entry and logs its failure.
-func (c *Cache) refresh(ctx context.Context, k, key string, ttl, stale time.Duration, fn func(context.Context) ([]byte, error), valid func([]byte) bool) {
-	f, started := c.start(ctx, k, key, ttl, stale, fn, valid)
+func (c *Cache) refresh(ctx context.Context, j *job) {
+	f, started := c.start(ctx, j)
 	if !started {
 		return
 	}
 	go func() {
 		<-f.done
 		if f.err != nil {
-			c.o.Log.Warn("cache: refreshing a stale entry failed; the stale value is served until its window ends", "key", key, "err", f.err)
+			c.o.Log.Warn("cache: refreshing a stale entry failed; the stale value is served until its window ends", "key", j.key, "err", f.err)
 		}
 	}()
 }

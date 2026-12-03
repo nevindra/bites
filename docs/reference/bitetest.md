@@ -123,6 +123,8 @@ type Request struct {
 	Header map[string][]string
 	Body   []byte
 	JSON   any
+	Form   any
+	Files  []File
 	// Remote is the client address the server sees; "203.0.113.9:4000" if empty.
 	Remote string
 	// Follow makes Client.Do follow redirects, up to ten.
@@ -135,9 +137,33 @@ Request is one request to send.
 - `Method` and `Target` make the request line (`GET /users/42?expand=true`).
 - `Header` gives the header fields in the shape `Response.Header` has: a name with several values is sent as that many lines (`{"Authorization": {"Bearer " + token}}`). `Host` is `test` unless `Header` gives it.
 - `Body` is the request body as bytes: JSON that is deliberately broken, a literal `null`, a form, anything that is not JSON. `Content-Length` is set from the body unless `Header` gives `Content-Length` or `Transfer-Encoding`.
-- `JSON` is the request body as a Go value, usually the value of the route's Body section, written as a client of the app writes it: with the app's own codec and naming policy, as [`WS.SendJSON`](#bitetestwssendjson) writes a message, so a struct with no `json` tags arrives under the route's wire names, an absent `Opt` is left out and a `Null` is written as the app writes it; a map is written with its keys as they are, and a tagged union by its variant. `Content-Type` is `application/json` unless `Header` gives one. A nil `JSON` sends no body. A Request with both `Body` and `JSON` fails the test (`bitetest: the Request to POST /orders has both Body and JSON: give JSON for a Go value written as the app writes JSON, or Body for the bytes themselves, not both`), and so does a value the app's codec cannot write, a type with a channel or func field, with the reason and `send hand-written JSON in Body instead`, and a Body type of bites that is not a JSON value: a `Raw[T]` (give `in.Body.Value`), a `Form[T]` (send the encoded form in `Body`), a `Multipart[T]`, an `Upload` or a `BodyReader`. `Do` and `OpenEvents` both send it.
+- `JSON` is the request body as a Go value, usually the value of the route's Body section, written as a client of the app writes it: with the app's own codec and naming policy, as [`WS.SendJSON`](#bitetestwssendjson) writes a message, so a struct with no `json` tags arrives under the route's wire names, an absent `Opt` is left out and a `Null` is written as the app writes it; a map is written with its keys as they are, and a tagged union by its variant. `Content-Type` is `application/json` unless `Header` gives one. A nil `JSON` sends no body. A Request with both `Body` and `JSON` fails the test (`bitetest: the Request to POST /orders has both Body and JSON: give JSON for a Go value written as the app writes JSON, or Body for the bytes themselves, not both`), and so does a value the app's codec cannot write, a type with a channel or func field, with the reason and `send hand-written JSON in Body instead`, and a Body type of bites that is not a JSON value: a `Raw[T]` (give `in.Body.Value`), an `Upload` or a `BodyReader`. `Do` and `OpenEvents` both send it.
+- `Form` is the request body as the value of the route's `Form` section, written as a client of the app writes the form: each text field under its wire name (the app's naming policy and `WireNames`), a list as repeated fields, an absent `Opt` left out. It is `application/x-www-form-urlencoded` when the type has no file field and `multipart/form-data` when it has; a file field of the value is never sent, since a `FormFile` holds no content a test can give, so give its content in `Files`. `Content-Type` is set unless `Header` gives one.
+- `Files` are the files of a multipart `Form`, sent after its text fields in the order given, each a [`File`](#bitetestfile); with no `Form` they are the whole body. Files with a `Form` whose type has no file field, or a `File` whose `Field` is not one of its file fields, fails the test naming them.
+- Give one of `Body`, `JSON` and `Form` (with or without `Files`): a Request with two fails the test.
 - `Remote` is the client address the server sees; `203.0.113.9:4000` when empty.
 - `Follow` makes [`Client.Do`](#bitetestclientdo) follow the redirect it is answered with (301, 302, 303, 307, 308) as a browser does, up to ten, and answer the last response with the ones it followed in `Response.Redirects`. A 303, and a 301 or 302 to a POST, become a GET with no body; a 307 and a 308 keep the method and body. False answers the redirect itself. `Follow` on `Server.Do` or `OpenEvents` fails the test, since only a Client carries the cookies each redirect sets.
+
+### `bitetest.File`
+
+```go
+type File struct {
+	Field       string
+	FileName    string
+	ContentType string
+	Content     []byte
+}
+```
+
+File is one file of a multipart form a [`Request`](#bitetestrequest) sends in `Files`. `Field` is the form field the file is sent under as a client names it, its wire name (`"cover"` for a field `Cover` under the default naming policy, as the location of a 400 names it). `FileName` is the file name sent with it, `upload` when empty, since a file part needs one. `ContentType` is the media type declared for the file, `application/octet-stream` when empty; bites checks the content, never this. `Content` is the file's bytes.
+
+```go
+resp := srv.Do(bitetest.Request{
+	Method: "POST", Target: "/listings",
+	Form:  listingForm{Title: "Flat"},
+	Files: []bitetest.File{{Field: "cover", FileName: "c.png", Content: png}},
+})
+```
 
 ### `bitetest.Response`
 
@@ -356,7 +382,7 @@ SendText sends `s` as one text message.
 func (w *WS) SendBinary(p []byte)
 ```
 
-SendBinary sends `p` as one binary message. A route whose message type is a struct closes the socket with 1003.
+SendBinary sends `p` as one binary message. A route whose message type is a struct closes the socket with [`CloseUnsupportedData`](./websocket.md#closeunsupporteddata) (1003).
 
 ### `bitetest.WS.SendJSON`
 
@@ -484,7 +510,7 @@ ExpectEOF requires the connection to end, discarding any messages still in fligh
 func (w *WS) Quiet()
 ```
 
-Quiet fails the test if the server has sent the socket a data message or a Close the test has not read. It is [`Pending`](#bitetestwspending) that fails when the list is not empty, so it waits exactly as Pending does (a ping with a payload of its own, read up to its pong, with no real-time wait) and the failure names the first message that arrived. It is how a test says that something did not arrive, such as a Topic's message for a private room read by the socket of someone outside it: publish, then call `Quiet` on that socket. A message a handler or an application goroutine has not queued yet when the ping is read is not waited for; a message sent only after the clock moves is tested by moving the clock first. The test fails if the connection ended or the pong does not come within the `WSRequest`'s `Timeout`. **Three cases pass too early**, because the frame is queued by a goroutine the ping does not wait for: a frame that another socket's handler publishes (ping that socket first, so its handler has run, then call `Quiet` on this one), a frame a socket's `OnClose` sends after the client closed it (wait for the close to be handled, such as with `waitFor` on the Topic's `Len`), and a frame carried by a broker that delivers on its own goroutine, as `modules/pgnotify` does and `bitetest.Broker` does after [`Async`](#bitetestbrokerasync) (the test of such a path calls [`Broker.Settle`](#bitetestbrokersettle) before `Quiet`, or reads the frame it expects and asserts the absence only once that frame arrived).
+Quiet fails the test if the server has sent the socket a data message or a Close the test has not read. It is [`Pending`](#bitetestwspending) that fails when the list is not empty, so it waits exactly as Pending does (a ping with a payload of its own, read up to its pong, with no real-time wait) and the failure names the first message that arrived. It is how a test says that something did not arrive, such as a message of a Topics for a private room read by the socket of someone outside it: publish, then call `Quiet` on that socket. A message a handler or an application goroutine has not queued yet when the ping is read is not waited for; a message sent only after the clock moves is tested by moving the clock first. The test fails if the connection ended or the pong does not come within the `WSRequest`'s `Timeout`. **Three cases pass too early**, because the frame is queued by a goroutine the ping does not wait for: a frame that another socket's handler publishes (ping that socket first, so its handler has run, then call `Quiet` on this one), a frame a socket's `OnClose` sends after the client closed it (wait for the close to be handled, such as with `waitFor` on the Topics' `Len`), and a frame carried by a broker that delivers on its own goroutine, as `modules/pgnotify` does and `bitetest.Broker` does after [`Async`](#bitetestbrokerasync) (the test of such a path calls [`Broker.Settle`](#bitetestbrokersettle) before `Quiet`, or reads the frame it expects and asserts the absence only once that frame arrived).
 
 ### `bitetest.WS.Pending`
 
@@ -589,7 +615,7 @@ The kind of a Close frame; its `Code` and `Reason` are set.
 func (s *Server) OpenEvents(r Request) *EventStream
 ```
 
-OpenEvents sends `r` (a GET when `Method` is empty) on a new connection and reads the head of the answer, which must be a 200 with the content type `text/event-stream`: the answer of a route that returns `bites.SSE` or `bites.Events[T]`. Any other answer fails the test with its status and body; test such an answer with `Do`. The events are then read with `Next` as the app sends them, and the connection is closed when the test ends, or earlier by `Close`.
+OpenEvents sends `r` (a GET when `Method` is empty) on a new connection and reads the head of the answer, which must be a 200 with the content type `text/event-stream`: the answer of a route that returns `bites.Events[T]`. Any other answer fails the test with its status and body; test such an answer with `Do`. The events are then read with `Next` as the app sends them, and the connection is closed when the test ends, or earlier by `Close`.
 
 ### `bitetest.EventStream`
 
@@ -688,16 +714,12 @@ DiffDocuments compares two JSON documents structurally and returns one line per 
 ### `bitetest.Clock`
 
 ```go
-type Clock struct{ *clock.Fake }
+type Clock struct {
+	// Has unexported fields.
+}
 ```
 
-Clock is a clock that moves only when `Advance` is called. It satisfies `bites.Clock`. Give it to the App with `bites.WithClock` before starting it, so a timeout (`Timeout`, `HeadTimeout`, `BodyTimeout`, `IdleTimeout`, WebSocket heartbeats) is reached by advancing the clock instead of waiting. The methods of the embedded fake clock are:
-
-- `Now() time.Time`: the fake time.
-- `AfterFunc(d time.Duration, fn func())`: schedules `fn` for `d` from the fake now.
-- `Advance(d time.Duration)`: moves the clock forward by `d`, running every timer that falls due, earliest first, each with the clock reading its own time. Timer functions run on the caller's goroutine, and a timer set for zero or less is due at the next `Advance`.
-- `Pending() int`: the number of timers waiting to fire.
-- `Next() (time.Time, bool)`: the time of the earliest pending timer. A test uses it to wait until the code under test has set the deadline it is about to expire, without sleeping.
+Clock is a `bites.Clock` that moves only when [`Advance`](#bitetestclockadvance) is called. Give it to the App with `bites.WithClock` before starting it, so a timeout (`Timeout`, `HeadTimeout`, `BodyTimeout`, `IdleTimeout`, WebSocket heartbeats) is reached by advancing the clock instead of waiting. It is safe for concurrent use. Make one with [`NewClock`](#bitetestnewclock); the zero Clock has no time and panics when used.
 
 <!-- compiles: decls -->
 
@@ -732,6 +754,46 @@ func NewClock() *Clock
 
 NewClock returns a Clock reading 2026-01-01 00:00:00 UTC.
 
+### `bitetest.Clock.Now`
+
+```go
+func (c *Clock) Now() time.Time
+```
+
+Now is the clock's time: where `NewClock` started it, plus every `Advance` since.
+
+### `bitetest.Clock.AfterFunc`
+
+```go
+func (c *Clock) AfterFunc(d time.Duration, f func()) bites.Timer
+```
+
+AfterFunc schedules `f` to run once `d` has passed on this clock, that is during the `Advance` that reaches it, on the goroutine that called `Advance`. A `d` of zero or less is due at the next `Advance`, even `Advance(0)`. `Stop` on the `Timer` it returns cancels a call that has not run.
+
+### `bitetest.Clock.Advance`
+
+```go
+func (c *Clock) Advance(d time.Duration)
+```
+
+Advance moves the clock forward by `d` and runs every function that falls due, earliest first, each with `Now` reading its own time, before it returns. A function may set new timers, which also run if they fall due within `d`.
+
+### `bitetest.Clock.Pending`
+
+```go
+func (c *Clock) Pending() int
+```
+
+Pending is the number of functions waiting to run: a test reads it to know that the code under test has set the timer it is about to expire, without sleeping.
+
+### `bitetest.Clock.Next`
+
+```go
+func (c *Clock) Next() (time.Time, bool)
+```
+
+Next is the time of the earliest pending function, and false when none is pending. A test uses it to wait until the code under test has set the deadline it is about to expire.
+
 ## Testing across instances
 
 ### `bitetest.Broker`
@@ -740,7 +802,7 @@ NewClock returns a Clock reading 2026-01-01 00:00:00 UTC.
 type Broker struct { /* unexported */ }
 ```
 
-Broker is an in-memory [`bites.Broker`](./websocket.md#broker) for tests ([ADR 0081](../adr/0081-a-topic-reaches-other-instances-through-a-broker-and-postgres-is-a-module.md)). One Broker is one instance of the application on a bus; give it to the Topics made with [`bites.NewTopic`](./websocket.md#newtopic) of one app, and give its `Peer()` to those of a second app. A Publish on either reaches the sockets of both, in the order of the calls and on the publisher's goroutine, so a test needs no sleep; after [`Async`](#bitetestbrokerasync) each subscription delivers on a goroutine of its own, as `modules/pgnotify` does. Make one with `NewBroker`; the zero value is not usable.
+Broker is an in-memory [`realtime.Broker`](./realtime.md#realtimebroker) for tests ([ADR 0081](../adr/0081-a-topic-reaches-other-instances-through-a-broker-and-postgres-is-a-module.md)). One Broker is one instance of the application on a bus; give it to the [`realtime.Topics`](./realtime.md#realtimetopics) and [`realtime.SocketOwners`](./realtime.md#realtimesocketowners) made with it for one app, and give its `Peer()` to those of a second app. A Publish on either reaches the sockets of both, in the order of the calls and on the publisher's goroutine, so a test needs no sleep; after [`Async`](#bitetestbrokerasync) each subscription delivers on a goroutine of its own, as `modules/pgnotify` does. Make one with `NewBroker`; the zero value is not usable.
 
 ### `bitetest.NewBroker`
 
@@ -780,7 +842,7 @@ Fail makes every Publish on the bus return `err` and deliver nothing, as a broke
 func (b *Broker) Limit(n int)
 ```
 
-Limit makes every Publish on the bus of a payload over `n` bytes return a [`*bites.PayloadError`](./websocket.md#payloaderror) and deliver nothing, as a broker with a limit of its own does. Zero, the state of a new bus, is no limit; a negative `n` panics.
+Limit makes every Publish on the bus of a payload over `n` bytes return a [`*realtime.PayloadError`](./realtime.md#realtimepayloaderror) and deliver nothing, as a broker with a limit of its own does. Zero, the state of a new bus, is no limit; a negative `n` panics.
 
 ### `bitetest.Broker.Gap`
 
@@ -788,7 +850,7 @@ Limit makes every Publish on the bus of a payload over `n` bytes return a [`*bit
 func (b *Broker) Gap()
 ```
 
-Gap tells every subscription on the bus that messages may have been lost, as a real broker does once its connection is back: each Topic's `OnGap` runs, on the calling goroutine.
+Gap tells every subscription on the bus that messages may have been lost, as a real broker does once its connection is back: each family's `GapNotice` and each SocketOwners' `OnGap` run, on the calling goroutine.
 
 ### `bitetest.Broker.Subscriptions`
 
@@ -796,7 +858,7 @@ Gap tells every subscription on the bus that messages may have been lost, as a r
 func (b *Broker) Subscriptions(name string) int
 ```
 
-Subscriptions is how many Topics named `name` are listening on the bus. A Topic listens while it has a socket, so a test waits on it to know a socket has joined.
+Subscriptions is how many families are listening to `name` on the bus (a key of a Topics is the name `prefix+key`). A key is listened to while it has a Socket, a reader or a function, so a test waits on it to know a socket has joined.
 
 ### `bitetest.Broker.Accepts`
 
@@ -804,7 +866,7 @@ Subscriptions is how many Topics named `name` are listening on the bus. A Topic 
 func (b *Broker) Accepts(name string) error
 ```
 
-Accepts accepts any name; it is part of `bites.Broker`.
+Accepts accepts any name; it is part of `realtime.Broker`.
 
 ### `bitetest.Broker.Publish`
 
@@ -812,7 +874,7 @@ Accepts accepts any name; it is part of `bites.Broker`.
 func (b *Broker) Publish(ctx context.Context, name string, payload []byte) error
 ```
 
-Publish delivers `payload` to every live subscription to `name` on the bus, this Broker's included, on the calling goroutine or, after `Async`, on that of each subscription, or returns the error `Fail` set, or a `*bites.PayloadError` for a payload over `Limit`. A Topic calls it; a test calls `Topic.Publish`.
+Publish delivers `payload` to every live subscription to `name` on the bus, this Broker's included, on the calling goroutine or, after `Async`, on that of each subscription, or returns the error `Fail` set, or a `*realtime.PayloadError` for a payload over `Limit`. A Topics calls it; a test calls `Topics.Publish`.
 
 ### `bitetest.Broker.Settle`
 
@@ -820,7 +882,7 @@ Publish delivers `payload` to every live subscription to `name` on the bus, this
 func (b *Broker) Settle()
 ```
 
-Settle returns once the bus is idle: no payload is queued and none is being delivered, under `Async`. It is how a test asserts that something did not arrive without a real-time wait: publish, `Settle`, then ask the receiving side (`WS.Quiet`, a counter the subscriber would have bumped). It waits for every delivery queued before the call and for the deliveries those publish in turn, since it returns only when nothing is queued or running; a chain that never ends, or a publisher on another goroutine that keeps publishing, keeps it waiting. Without `Async` delivery has finished when Publish returns, so Settle returns at once. It does not wait for what a delivery causes after its callback returned: a frame the Topic wrote to a socket still travels through the in-memory connection, which [`WS.Quiet`](#bitetestwsquiet) and [`WS.Pending`](#bitetestwspending) wait for with a ping, so call `Settle` first and `Quiet` after it. `Gap` callbacks run on the caller of `Gap` and are not deliveries. Called from inside a subscription's callback under `Async` it panics, because it would wait for its own delivery; call it from the test's goroutine, after the Publish that started the chain.
+Settle returns once the bus is idle: no payload is queued and none is being delivered, under `Async`. It is how a test asserts that something did not arrive without a real-time wait: publish, `Settle`, then ask the receiving side (`WS.Quiet`, a counter the subscriber would have bumped). It waits for every delivery queued before the call and for the deliveries those publish in turn, since it returns only when nothing is queued or running; a chain that never ends, or a publisher on another goroutine that keeps publishing, keeps it waiting. Without `Async` delivery has finished when Publish returns, so Settle returns at once. It does not wait for what a delivery causes after its callback returned: a frame a Topics wrote to a socket still travels through the in-memory connection, which [`WS.Quiet`](#bitetestwsquiet) and [`WS.Pending`](#bitetestwspending) wait for with a ping, so call `Settle` first and `Quiet` after it. `Gap` callbacks run on the caller of `Gap` and are not deliveries. Called from inside a subscription's callback under `Async` it panics, because it would wait for its own delivery; call it from the test's goroutine, after the Publish that started the chain.
 
 ### `bitetest.Broker.FailSubscriptions`
 
@@ -828,15 +890,15 @@ Settle returns once the bus is idle: no payload is queued and none is being deli
 func (b *Broker) FailSubscriptions(err error)
 ```
 
-FailSubscriptions tells every live subscription on the bus that the Broker can no longer deliver it, as a real broker does when it is closed or its credential is revoked: each subscription's `Fail` runs once with `err`, on the calling goroutine, and the subscription delivers nothing more (its `stop` stays safe to call). A nil `err` is `bites.ErrBrokerClosed`. A Topic closes its Sockets with 1011 in answer and the next Socket to join subscribes again, which is what a test of that path asserts. Subscriptions made afterwards are live.
+FailSubscriptions tells every live subscription on the bus that the Broker can no longer deliver it, as a real broker does when it is closed or its credential is revoked: each subscription's `Fail` runs once with `err`, on the calling goroutine, and the subscription delivers nothing more (its `stop` stays safe to call). A nil `err` is `realtime.ErrBrokerClosed`. A Topics closes the Sockets of the key with [`CloseInternalError`](./websocket.md#closeinternalerror) (1011) and ends its event readers in answer, and the next Socket to join subscribes again, which is what a test of that path asserts. Subscriptions made afterwards are live.
 
 ### `bitetest.Broker.Subscribe`
 
 ```go
-func (b *Broker) Subscribe(name string, s bites.Subscriber) (stop func())
+func (b *Broker) Subscribe(name string, s realtime.Subscriber) (stop func())
 ```
 
-Subscribe registers the functions of `s` for `name`; `stop` ends the subscription and forgets it, so the Broker holds nothing of a Topic that has stopped, and may be called more than once. A Topic calls it; a test does not. The Broker has no `Listening`: it has no connection to keep, so it does not implement `bites.BrokerReadiness`.
+Subscribe registers the functions of `s` for `name`; `stop` ends the subscription and forgets it, so the Broker holds nothing of a key that has stopped, and may be called more than once. A Topics calls it; a test does not. The Broker has no `Listening`: it has no connection to keep, so it does not implement `realtime.BrokerReadiness`.
 
 ## Conformance suites
 
@@ -902,7 +964,7 @@ bitetest.TestOwnerSessionStore(t, newSessions, bitetest.OwnerSessionSuite{
 
 ```go
 type BrokerSuite struct {
-	New        func(t *testing.T) (a, b bites.Broker)
+	New        func(t *testing.T) (a, b realtime.Broker)
 	Name       string
 	Refused    []string
 	MaxPayload int
@@ -910,7 +972,7 @@ type BrokerSuite struct {
 }
 ```
 
-BrokerSuite is what `TestBroker` needs. `New` is required: it returns two Brokers that reach each other (the instances of one application on one bus, channel or database), started, and ends them with `t.Cleanup`. `Name` is the Topic name every subtest uses, `conformance.topic` when empty, and must be one the Brokers accept. `Refused` lists names whose `Accepts` must be an error, and the subtest is skipped when it is empty. `MaxPayload` is the largest payload in bytes a Publish to `Name` carries; the suite publishes one of that size, which must be delivered whole, and one a byte larger, which must be a [`*bites.PayloadError`](./websocket.md#payloaderror) (found with `errors.As`) whose `Name` is `Name`, `Size` the larger payload and `Limit` exactly `MaxPayload`, and must deliver nothing; zero skips both subtests. `Wait` is how long a delivery is waited for before the test fails, five seconds (or the wait [`WaitEnv`](#bitetestwaitenv) sets) when zero, and a fiftieth of it is how long the suite listens for a delivery that must not come.
+BrokerSuite is what `TestBroker` needs. `New` is required: it returns two Brokers that reach each other (the instances of one application on one bus, channel or database), started, and ends them with `t.Cleanup`. `Name` is the name every subtest uses, `conformance.topic` when empty, and must be one the Brokers accept. `Refused` lists names whose `Accepts` must be an error, and the subtest is skipped when it is empty. `MaxPayload` is the largest payload in bytes a Publish to `Name` carries; the suite publishes one of that size, which must be delivered whole, and one a byte larger, which must be a [`*realtime.PayloadError`](./realtime.md#realtimepayloaderror) (found with `errors.As`) whose `Name` is `Name`, `Size` the larger payload and `Limit` exactly `MaxPayload`, and must deliver nothing; zero skips both subtests. `Wait` is how long a delivery is waited for before the test fails, five seconds (or the wait [`WaitEnv`](#bitetestwaitenv) sets) when zero, and a fiftieth of it is how long the suite listens for a delivery that must not come.
 
 ### `bitetest.TestBroker`
 
@@ -918,5 +980,5 @@ BrokerSuite is what `TestBroker` needs. `New` is required: it returns two Broker
 func TestBroker(t *testing.T, s BrokerSuite)
 ```
 
-TestBroker checks a [`bites.Broker`](./websocket.md#broker): `Accepts` is nil for a name it carries and an error for one it cannot; a Publish reaches a subscription on a peer and on the publishing Broker, every subscription exactly once; one publisher's payloads arrive in the order of its calls, and two publishers at once lose nothing; names are separate streams; each payload given to `deliver` is its own bytes, unchanged when the publisher reuses its slice, when a subscriber writes on its copy and when later payloads arrive; `stop` ends its subscription and no other; and the payload limit is an error that names it and sends nothing. The payloads are JSON, as a Topic's are, so a Broker that carries only text is checked fairly. A `gap` is not tested, since the suite cannot make a Broker lose its connection.
+TestBroker checks a [`realtime.Broker`](./realtime.md#realtimebroker): `Accepts` is nil for a name it carries and an error for one it cannot; a Publish reaches a subscription on a peer and on the publishing Broker, every subscription exactly once; one publisher's payloads arrive in the order of its calls, and two publishers at once lose nothing; names are separate streams; each payload given to `deliver` is its own bytes, unchanged when the publisher reuses its slice, when a subscriber writes on its copy and when later payloads arrive; `stop` ends its subscription and no other; and the payload limit is an error that names it and sends nothing. The payloads are JSON, as a Topics' are, so a Broker that carries only text is checked fairly. A `gap` is not tested, since the suite cannot make a Broker lose its connection.
 

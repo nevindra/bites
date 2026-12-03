@@ -57,7 +57,7 @@ func newS3(max int64) func(t *testing.T) storage.Store {
 		var b [6]byte
 		rand.Read(b[:])
 		s := storage.NewS3(storage.S3Options{Endpoint: endpoint, Region: "us-east-1", Bucket: "t-" + hex.EncodeToString(b[:]),
-			AccessKey: access, SecretKey: secret, MaxSize: max})
+			Credentials: storage.StaticCredentials(access, secret, ""), MaxSize: max})
 		cleanup, err := s.MakeBucket(context.Background())
 		if err != nil {
 			t.Fatalf("making a bucket: %v", err)
@@ -118,15 +118,14 @@ func TestTheSignerGivesTheSignatureAWSDocumentsForItsExample(t *testing.T) {
 }
 
 func TestAnS3DiskRefusesItsOptionsNamingTheLine(t *testing.T) {
-	ok := storage.S3Options{Region: "us-east-1", Bucket: "b", AccessKey: "a", SecretKey: "s"}
+	ok := storage.S3Options{Region: "us-east-1", Bucket: "b", Credentials: storage.StaticCredentials("a", "s", "")}
 	for name, mut := range map[string]func(*storage.S3Options){
-		"Region":    func(o *storage.S3Options) { o.Region = "" },
-		"Bucket":    func(o *storage.S3Options) { o.Bucket = "a/b" },
-		"AccessKey": func(o *storage.S3Options) { o.AccessKey = "" },
-		"SecretKey": func(o *storage.S3Options) { o.SecretKey = "" },
-		"MaxSize":   func(o *storage.S3Options) { o.MaxSize = 6 << 30 },
-		"Endpoint":  func(o *storage.S3Options) { o.Endpoint = "ftp://x/y" },
-		"a path":    func(o *storage.S3Options) { o.Endpoint = "https://x/bucket" },
+		"Region":      func(o *storage.S3Options) { o.Region = "" },
+		"Bucket":      func(o *storage.S3Options) { o.Bucket = "a/b" },
+		"Credentials": func(o *storage.S3Options) { o.Credentials = nil },
+		"MaxSize":     func(o *storage.S3Options) { o.MaxSize = 6 << 30 },
+		"Endpoint":    func(o *storage.S3Options) { o.Endpoint = "ftp://x/y" },
+		"a path":      func(o *storage.S3Options) { o.Endpoint = "https://x/bucket" },
 	} {
 		o := ok
 		mut(&o)
@@ -143,7 +142,7 @@ func TestAnS3DiskRefusesItsOptionsNamingTheLine(t *testing.T) {
 }
 
 func TestAnS3DiskThatCannotReachTheStoreSaysTheRequestWasNotSent(t *testing.T) {
-	s := storage.NewS3(storage.S3Options{Endpoint: "http://127.0.0.1:1", Region: "us-east-1", Bucket: "b", AccessKey: "a", SecretKey: "s"})
+	s := storage.NewS3(storage.S3Options{Endpoint: "http://127.0.0.1:1", Region: "us-east-1", Bucket: "b", Credentials: storage.StaticCredentials("a", "s", "")})
 	_, err := s.Stat(context.Background(), "k")
 	var e *storage.Error
 	if !errorsAs(err, &e) || e.Sent {
@@ -156,9 +155,9 @@ func TestAnS3DiskThatCannotReachTheStoreSaysTheRequestWasNotSent(t *testing.T) {
 
 func TestS3SaysWhatToCheckWhenTheCredentialsDoNotWork(t *testing.T) {
 	endpoint, access, _ := s3URL(t)
-	s := storage.NewS3(storage.S3Options{Endpoint: endpoint, Region: "us-east-1", Bucket: "any-bucket", AccessKey: access, SecretKey: "wrong-secret"})
+	s := storage.NewS3(storage.S3Options{Endpoint: endpoint, Region: "us-east-1", Bucket: "any-bucket", Credentials: storage.StaticCredentials(access, "wrong-secret", "")})
 	err := s.Check(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "check AccessKey, SecretKey and Region") {
+	if err == nil || !strings.Contains(err.Error(), "check Credentials and Region") {
 		t.Fatalf("Check with a wrong secret: %v, want the advice to check them", err)
 	}
 }

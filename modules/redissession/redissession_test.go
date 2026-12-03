@@ -466,7 +466,7 @@ func TestARevokedOwnerIsSignedOutOnTheNextRequestThroughBites(t *testing.T) {
 		Path struct{ User string }
 	}) (bites.NoContent, error) {
 		cookie, err := in.S.Renew(ctx, Login{UserID: in.Path.User})
-		return bites.NoContent{Cookies: []bites.Cookie{cookie}}, err
+		return bites.NoContent{Cookies: []bites.SetCookie{cookie}}, err
 	})
 	app.Get("/me", func(_ context.Context, in struct{ S bites.Session[Login] }) (string, error) {
 		if in.S.IsNew() {

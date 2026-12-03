@@ -302,7 +302,7 @@ func (r *Response) ContentType() string { return r.ctype }
 // after every middleware has returned and whose size nobody knows yet: ask Streaming.
 func (r *Response) Size() int { return int(r.size) }
 
-// Streaming reports whether the answer is a Stream or an SSE (ADR 0030). A middleware sees its
+// Streaming reports whether the answer is a Stream or an Events (ADR 0030). A middleware sees its
 // status, its Content-Type and the headers it adds, as for any answer; it can change the status
 // and add headers, which go out with the head, before the first byte. It cannot see the body, as
 // with any answer, and a stream answered by a fresh Response is dropped without its function
@@ -344,7 +344,7 @@ func (r *Response) SetBody(contentType, body string) {
 }
 
 // Header returns the first value of a header a middleware set on this Response, matched without
-// regard to case, and whether there is one.
+// regard to case, and whether there is one. HeaderValues returns every value.
 func (r *Response) Header(name string) (string, bool) {
 	for _, p := range r.pairs() {
 		if foldEq(p.name, name) {
@@ -352,6 +352,20 @@ func (r *Response) Header(name string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// HeaderValues returns every value of a header a middleware set on this Response, matched
+// without regard to case, in the order they were added, or nil when there is none. It is the read
+// for a header sent on several lines, such as Set-Cookie, where Header gives the first only; the
+// slice is new on each call, and the Response is not changed through it.
+func (r *Response) HeaderValues(name string) []string {
+	var vs []string
+	for _, p := range r.pairs() {
+		if foldEq(p.name, name) {
+			vs = append(vs, p.value)
+		}
+	}
+	return vs
 }
 
 // AddHeader adds a header line, after any with the same name.

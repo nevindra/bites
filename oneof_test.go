@@ -57,7 +57,7 @@ func TestAStreamVariantOfAOneOfIsStreamedAsAStreamReturnedAlone(t *testing.T) {
 			if in.Query.Fresh.Or(false) {
 				return answer{}.A(bites.NotModified{Header: bites.Header{"ETag": {`"v1"`}}}), nil
 			}
-			return answer{}.B(bites.Stream{Header: bites.Header{"Content-Type": {"text/plain"}}, Func: func(_ context.Context, w *bites.StreamWriter) error {
+			return answer{}.B(bites.Stream{Header: bites.Header{"Content-Type": {"text/plain"}}, Write: func(_ context.Context, w *bites.StreamWriter) error {
 				_, err := w.Write([]byte("chunk"))
 				return err
 			}}), nil
@@ -126,7 +126,7 @@ func TestAOneOfIsDescribedInTheDocumentExactlyAsReturnsDescribesTheSameTypes(t *
 	if a == nil || jsonOf(a) != jsonOf(b) {
 		t.Fatalf("OneOf: %s\nReturns: %s", jsonOf(a), jsonOf(b))
 	}
-	if dig(a, "201", "headers") != nil || dig(a, "200", "content", "application/json") == nil {
+	if dig(a, "201", "headers", "Location", "required") != true || dig(a, "200", "content", "application/json") == nil {
 		t.Errorf("%s", jsonOf(a))
 	}
 }

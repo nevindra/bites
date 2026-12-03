@@ -173,8 +173,8 @@ func TestTwoStoresOnOneTableShareTheirEntriesAndNeverBothTakeALock(t *testing.T)
 			lb.Release(c)
 		}
 	}
-	cache.Set(c, ca, "shared", 7, time.Minute)
-	if v, ok, err := cache.Get[int](c, cb, "shared"); err != nil || !ok || v != 7 {
+	ca.Set(c, "shared", 7, time.Minute)
+	if v, ok, err := cb.Get[int](c, "shared"); err != nil || !ok || v != 7 {
 		t.Fatalf("the other instance read (%d, %v, %v)", v, ok, err)
 	}
 }

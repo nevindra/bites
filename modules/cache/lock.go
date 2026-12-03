@@ -14,8 +14,8 @@ const (
 	pollMax   = 250 * time.Millisecond
 )
 
-// Lock is a lock a Cache holds for one caller. Get one with Cache.Lock and give it back with
-// Release. It is safe to call from several goroutines.
+// Lock is a lock a Cache holds for one caller. Get one with Cache.Lock, extend it with Extend while
+// the work goes on, and give it back with Release. It is safe to call from several goroutines.
 type Lock struct {
 	c        *Cache
 	key      string // the caller's
@@ -27,18 +27,25 @@ type Lock struct {
 // Lock acquires the lock named key for ttl and returns it, or an error that satisfies
 // errors.Is(err, ErrLocked) when another holder has it for the whole of wait. One holder at a time
 // has a lock, across every instance that shares the Store: the acquisition is one atomic Add of a
-// random token, and Release removes the lock only while it still holds that token.
+// random token, and Extend and Release change the lock only while it still holds that token.
 //
 // wait is how long to keep trying, in real time, and is required: zero tries once and gives up (a
 // job that should run on one instance only); a positive wait polls, every 10 ms growing to 250 ms,
 // until the lock is free, the wait is over or ctx ends (then the ctx's error). There is no way to
 // wait without a bound. ttl is how long the lock holds if its holder never releases (a crashed
 // process): a lock whose work takes longer than ttl is taken by the next caller while the work
-// still runs, and Release then returns ErrLockLost, so make ttl longer than the longest the work
-// can take. A negative wait and a ttl that is not positive are errors. A lock is a name in the Store,
-// apart from the values: Lock("user:42") never reads as Get of "user:42".
+// still runs, and Extend and Release then return ErrLockLost, so make ttl longer than the longest
+// the work can take, or call Extend before it ends. A negative wait and a ttl that is not positive
+// are errors. A lock is a name in the Store, apart from the values: Lock("user:42") never reads as
+// Get of "user:42".
 func (c *Cache) Lock(ctx context.Context, key string, ttl, wait time.Duration) (*Lock, error) {
-	k, err := c.key("l", key)
+	return c.lock(ctx, "l", key, ttl, wait)
+}
+
+// lock is Lock in the namespace kind: "l" for the caller's locks, "r" for the ones Remember takes
+// with Exclusive, so a caller's Lock("k") and a Remember of "k" never wait on each other.
+func (c *Cache) lock(ctx context.Context, kind, key string, ttl, wait time.Duration) (*Lock, error) {
+	k, err := c.key(kind, key)
 	if err != nil {
 		return nil, err
 	}
@@ -88,6 +95,31 @@ func waited(wait time.Duration) string {
 // Token is the random text this holder's Lock stored, which only it knows: log it to follow one
 // lock in the Store.
 func (l *Lock) Token() string { return string(l.token) }
+
+// Extend makes the lock end ttl from now, for work that turned out longer than the ttl it was taken
+// with: call it before the lock ends, as often as the work needs. It changes the lock only while the
+// Store still holds this holder's token and the lock has not ended, so a holder whose ttl ran out
+// never brings back a lock that ended, nor extends the lock of the one that took it after. When the
+// lock is no longer this holder's (it ended, was released, or another holder has it), nothing changes
+// and the error satisfies errors.Is(err, ErrLockLost): stop the work, since another holder may be
+// doing it now. A ttl that is not positive is an error. The ttl is from now, not added to what was
+// left, so Extend can shorten a lock too.
+func (l *Lock) Extend(ctx context.Context, ttl time.Duration) error {
+	if err := checkTTL("the lock's ttl", ttl); err != nil {
+		return err
+	}
+	if l.released.Load() {
+		return fmt.Errorf("cache: extend lock %q: it was released: %w", l.key, ErrLockLost)
+	}
+	ok, err := l.c.o.Store.ExtendIf(ctx, l.k, l.token, ttl)
+	if err != nil {
+		return fmt.Errorf("cache: extend lock %q: %w", l.key, err)
+	}
+	if !ok {
+		return fmt.Errorf("cache: extend lock %q: it ended before Extend and %s: %w", l.key, "is free or held by another holder", ErrLockLost)
+	}
+	return nil
+}
 
 // Release gives the lock back. It removes the lock only while the Store still holds this holder's
 // token, so a holder whose ttl ended never frees the lock of the one that took it after. When the

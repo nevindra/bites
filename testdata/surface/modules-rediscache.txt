@@ -3,6 +3,7 @@ func New(o Options) *Store
 method Store.Add func(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error)
 method Store.Delete func(ctx context.Context, key string) (bool, error)
 method Store.DeleteIf func(ctx context.Context, key string, value []byte) (bool, error)
+method Store.ExtendIf func(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error)
 method Store.Get func(ctx context.Context, key string) (cache.Entry, bool, error)
 method Store.Increment func(ctx context.Context, key string, delta int64, ttl time.Duration) (int64, error)
 method Store.Set func(ctx context.Context, key string, value []byte, ttl time.Duration) error

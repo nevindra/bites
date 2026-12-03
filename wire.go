@@ -108,7 +108,7 @@ func (r *wireRoute) responses(tw *tabwriter.Writer, opts jsoncodec.Options) erro
 		switch p.wk {
 		case wrapNone:
 			bt = t
-		case wrapOK, wrapCreated, wrapAccepted, wrapTagged:
+		case wrapOK, wrapCreated, wrapAccepted:
 			f, _ := t.FieldByName("Body")
 			bt, status = f.Type, wrapStatus[p.wk]
 		case wrapEvents:
@@ -218,7 +218,5 @@ func descend(tw *tabwriter.Writer, section, goPath, wirePath string, t reflect.T
 	return nil
 }
 
-// typeText is a type as a reader of the table knows it: the public names of Opt and Null.
-func typeText(t reflect.Type) string {
-	return strings.NewReplacer("wire.Opt[", "bites.Opt[", "wire.Null[", "bites.Null[").Replace(t.String())
-}
+// typeText is a type as a reader of the table knows it.
+func typeText(t reflect.Type) string { return t.String() }

@@ -27,7 +27,42 @@ const (
 	s3ErrorBody       = 64 << 10
 )
 
-// S3Options configure the S3 disk. Region, Bucket, AccessKey and SecretKey are required.
+// Credentials are the keys a request to the store is signed with. The zero value has no keys.
+type Credentials struct {
+	// AccessKey and SecretKey are the key pair. Both are required.
+	AccessKey, SecretKey string
+	// SessionToken is the third part of temporary credentials, empty for a long-lived key.
+	SessionToken string
+}
+
+// CredentialsFunc returns the credentials to sign one request with. S3 calls it for every request
+// and every temporary URL, never holding the result, so a function that fetches rotating
+// credentials (an instance role, a web identity, a vault) caches them itself until shortly before
+// they expire. It must be safe for concurrent use and return quickly: it runs on the request's
+// path, with the request's context. An error fails the call before anything is sent, with
+// Error.Sent false. Most applications give StaticCredentials.
+type CredentialsFunc func(ctx context.Context) (Credentials, error)
+
+// StaticCredentials returns a CredentialsFunc that always answers with these keys, read by the
+// application from its configuration ([config] keeps a secret out of a log). sessionToken is empty
+// for a long-lived key. It panics, "storage.StaticCredentials: reason" and "registered at file.go:N" on the
+// next line, when the access key or the secret key is empty.
+func StaticCredentials(accessKey, secretKey, sessionToken string) CredentialsFunc {
+	if accessKey == "" || secretKey == "" {
+		_, file, line, _ := runtime.Caller(1)
+		panic(fmt.Sprintf("storage.StaticCredentials: the access key or the secret key is empty: give the credentials from the application's configuration\n\tregistered at %s:%d", filepath.Base(file), line))
+	}
+	c := Credentials{AccessKey: accessKey, SecretKey: secretKey, SessionToken: sessionToken}
+	return func(context.Context) (Credentials, error) { return c, nil }
+}
+
+// HTTPDoer is what S3 makes its requests with: the one method of *http.Client, so that is a fit,
+// and so is the httpclient module's *Client, which adds timeouts, retries and a trace to the call.
+type HTTPDoer interface {
+	Do(*http.Request) (*http.Response, error)
+}
+
+// S3Options configure the S3 disk. Region, Bucket and Credentials are required.
 type S3Options struct {
 	// Endpoint is the address of the store, "https://s3.eu-west-1.amazonaws.com" or
 	// "http://127.0.0.1:9000", with a scheme and a host and no path. Empty is AWS in Region:
@@ -39,19 +74,23 @@ type S3Options struct {
 	// Bucket is the bucket that holds the objects, addressed in the path ("<endpoint>/<bucket>/<key>"),
 	// which every S3 API accepts. Required.
 	Bucket string
-	// AccessKey and SecretKey are the credentials, read by the application from its configuration
-	// ([config] keeps a secret out of a log). Required. SessionToken is the third part of temporary
-	// credentials and is empty for a long-lived key. Credentials are not looked up in the
-	// environment or from an instance role: the application gives them.
-	AccessKey, SecretKey, SessionToken string
+	// Credentials gives the keys every request is signed with. Required: StaticCredentials for a
+	// key read from the application's configuration, or a CredentialsFunc of the application's for
+	// rotating credentials (an instance role, IRSA or a web identity, which this package does not
+	// fetch itself; ADR 0106 says why and what the door is). Nothing is looked up in the
+	// environment.
+	Credentials CredentialsFunc
 	// MaxSize is the largest object Put accepts, in bytes. Zero is DefaultMaxSize (1 GiB); above
 	// 5 GiB, which S3 takes in one request, or negative is refused.
 	MaxSize int64
-	// HTTPClient makes the requests. Nil is a client with a transport that keeps up to 32 idle
-	// connections to the store and waits 60 seconds for its answer, and no timeout of its own: an
-	// object is streamed, so the request's context is the bound. A client given has the same
-	// responsibility.
-	HTTPClient *http.Client
+	// HTTPClient makes the requests: an *http.Client, or the httpclient module's *Client, whose
+	// failures say whether the request was sent and which retries what is safe. Nil is a
+	// *http.Client with a transport that keeps up to 32 idle connections to the store and waits 60
+	// seconds for its answer, and no timeout of its own: an object is streamed, so the request's
+	// context is the bound. A client given has the same responsibility, and must not follow
+	// redirects, which would send the signature somewhere the store did not name. An Error's Sent is
+	// read from the request's trace, which both clients fire.
+	HTTPClient HTTPDoer
 	// Clock gives the time a request or a temporary URL is signed at. Nil is the system clock.
 	Clock bites.Clock
 }
@@ -67,16 +106,17 @@ type S3Options struct {
 // application, where it knows which calls are safe to repeat; an Error says whether the request
 // was sent.
 type S3 struct {
-	sg     signer
+	creds  CredentialsFunc
+	region string
 	base   *url.URL
 	bucket string
 	max    int64
-	hc     *http.Client
+	hc     HTTPDoer
 	clock  bites.Clock
 }
 
 // NewS3 returns the S3 disk. It panics, "storage.NewS3: reason" and "registered at file.go:N" on
-// the next line, when Region, Bucket, AccessKey or SecretKey is empty, the Endpoint is not an
+// the next line, when Region or Bucket is empty, Credentials is nil, the Endpoint is not an
 // http or https address without a path, the Bucket has a character a path-style address cannot
 // carry, or MaxSize is negative or over 5 GiB. It calls nothing: use Check at start to learn that
 // the credentials and the bucket work.
@@ -90,8 +130,8 @@ func NewS3(o S3Options) *S3 {
 		refuse(`Region is empty: give the region the bucket is in ("eu-west-1"), "auto" for R2, or "us-east-1" for MinIO`)
 	case o.Bucket == "" || strings.ContainsAny(o.Bucket, "/?#% \\"):
 		refuse("Bucket %q is not a bucket name: give the name alone, without a slash", o.Bucket)
-	case o.AccessKey == "" || o.SecretKey == "":
-		refuse("AccessKey or SecretKey is empty: give the credentials from the application's configuration")
+	case o.Credentials == nil:
+		refuse("Credentials is nil: give storage.StaticCredentials(accessKey, secretKey, \"\") with the keys from the application's configuration, or a CredentialsFunc")
 	case o.MaxSize < 0 || o.MaxSize > s3MaxObject:
 		refuse("MaxSize %d is outside 0 to %d: S3 takes an object of at most 5 GiB in one request; give 0 for %d", o.MaxSize, s3MaxObject, DefaultMaxSize)
 	}
@@ -114,13 +154,27 @@ func NewS3(o S3Options) *S3 {
 		hc = &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}
 	return &S3{
-		sg:     signer{access: o.AccessKey, secret: o.SecretKey, token: o.SessionToken, region: o.Region},
+		creds:  o.Credentials,
+		region: o.Region,
 		base:   u,
 		bucket: o.Bucket,
 		max:    o.MaxSize,
 		hc:     hc,
 		clock:  o.Clock,
 	}
+}
+
+// signer returns the signer for one request, with the credentials the application's function gives
+// now. A failure or an empty key is an *Error with Sent false: nothing was sent.
+func (s *S3) signer(ctx context.Context, op, key string) (signer, error) {
+	c, err := s.creds(ctx)
+	if err != nil {
+		return signer{}, &Error{Op: op, Key: key, Err: fmt.Errorf("the credentials could not be fetched: %w", err)}
+	}
+	if c.AccessKey == "" || c.SecretKey == "" {
+		return signer{}, &Error{Op: op, Key: key, Err: errors.New("the credentials function returned an empty AccessKey or SecretKey; it must return both, with SessionToken for temporary credentials")}
+	}
+	return signer{access: c.AccessKey, secret: c.SecretKey, token: c.SessionToken, region: s.region}, nil
 }
 
 func (s *S3) now() time.Time {
@@ -155,6 +209,10 @@ func (s *S3) send(ctx context.Context, c call) (*http.Response, error) {
 	if cq != "" {
 		u += "?" + cq
 	}
+	sg, err := s.signer(ctx, c.op, c.key)
+	if err != nil {
+		return nil, err
+	}
 	var sent atomic.Bool
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteHeaders: func() { sent.Store(true) }})
 	req, err := http.NewRequestWithContext(ctx, c.method, u, nil)
@@ -176,8 +234,8 @@ func (s *S3) send(ctx context.Context, c call) (*http.Response, error) {
 		"x-amz-content-sha256": payload,
 		"x-amz-date":           t.UTC().Format("20060102T150405Z"),
 	}
-	if s.sg.token != "" {
-		signed["x-amz-security-token"] = s.sg.token
+	if sg.token != "" {
+		signed["x-amz-security-token"] = sg.token
 	}
 	for k, v := range c.header {
 		if strings.HasPrefix(k, "x-amz-") {
@@ -190,7 +248,7 @@ func (s *S3) send(ctx context.Context, c call) (*http.Response, error) {
 			req.Header.Set(k, v)
 		}
 	}
-	req.Header.Set("Authorization", s.sg.authorize(c.method, cp, cq, signed, payload, t))
+	req.Header.Set("Authorization", sg.authorize(c.method, cp, cq, signed, payload, t))
 	resp, err := s.hc.Do(req)
 	if err != nil {
 		return nil, &Error{Op: c.op, Key: c.key, Sent: sent.Load(), Err: err}
@@ -238,7 +296,7 @@ func (s *S3) failure(c call, status int, f s3Failure) error {
 		case "AccessDenied":
 			msg += ": check that the credentials may do this on the bucket"
 		case "InvalidAccessKeyId", "SignatureDoesNotMatch":
-			msg += ": check AccessKey, SecretKey and Region of S3Options"
+			msg += ": check Credentials and Region of S3Options"
 		case "NoSuchBucket":
 			msg += ": the bucket does not exist at this Endpoint and Region"
 		}
@@ -657,6 +715,10 @@ func (s *S3) PresignGet(ctx context.Context, key string, o GetURL) (Signed, erro
 	if err != nil {
 		return Signed{}, err
 	}
+	sg, err := s.signer(ctx, "presign", key)
+	if err != nil {
+		return Signed{}, err
+	}
 	now := s.now()
 	var q url.Values
 	if o.Attachment != "" {
@@ -668,7 +730,7 @@ func (s *S3) PresignGet(ctx context.Context, key string, o GetURL) (Signed, erro
 		}
 	}
 	cp := s.path(key)
-	qs := s.sg.presign("GET", cp, q, map[string]string{"host": s.base.Host}, d, now)
+	qs := sg.presign("GET", cp, q, map[string]string{"host": s.base.Host}, d, now)
 	return Signed{Method: "GET", URL: s.base.String() + cp + "?" + qs, Expires: now.Add(d)}, nil
 }
 
@@ -685,10 +747,14 @@ func (s *S3) PresignPut(ctx context.Context, key string, o PutURL) (Signed, erro
 	if o.Size < 0 || o.Size > s.max {
 		return Signed{}, refused("presign", key, fmt.Errorf("%w: Size %d is outside 0 to %d (MaxSize): a direct upload states the exact size", ErrTooLarge, o.Size, s.max))
 	}
+	sg, err := s.signer(ctx, "presign", key)
+	if err != nil {
+		return Signed{}, err
+	}
 	now := s.now()
 	h := map[string]string{"Content-Type": typeOf(key), "Content-Length": strconv.FormatInt(o.Size, 10)}
 	cp := s.path(key)
-	qs := s.sg.presign("PUT", cp, nil, map[string]string{
+	qs := sg.presign("PUT", cp, nil, map[string]string{
 		"host": s.base.Host, "content-type": h["Content-Type"], "content-length": h["Content-Length"],
 	}, d, now)
 	return Signed{Method: "PUT", URL: s.base.String() + cp + "?" + qs, Header: h, Expires: now.Add(d)}, nil

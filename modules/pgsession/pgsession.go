@@ -10,7 +10,7 @@
 //
 // Whether a session has expired is judged on the application's clock, bites.Now(ctx), never on
 // Postgres's. To end sessions in the same transaction as the application's own change, such as a
-// password change, give the calls a ctx made by WithTx.
+// password change, run the calls on Store.On(tx), a store bound to the transaction.
 //
 // Make the table by running Migrations with pgmigrate.Run before the app starts, give the Store to
 // bites.SessionOptions, and register its Service so expired rows are deleted:
@@ -39,11 +39,12 @@ import (
 	"github.com/nevindra/bites/migrate"
 )
 
-// DefaultTable is the table used when Options.Table is empty.
-const DefaultTable = "bites_sessions"
+// defaultTable is the table used when Options.Table is empty: "bites_sessions".
+const defaultTable = "bites_sessions"
 
-// DefaultSweepEvery is how often expired rows are deleted when Options.SweepEvery is zero.
-const DefaultSweepEvery = 10 * time.Minute
+// defaultSweepEvery is how often expired rows are deleted when Options.SweepEvery is zero: 10
+// minutes.
+const defaultSweepEvery = 10 * time.Minute
 
 // sweepBatch is how many expired rows one DELETE removes, so a sweep after a long outage holds
 // no lock on the whole table and no long transaction.
@@ -56,14 +57,15 @@ var tableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 var (
 	_ bites.OwnerSessionStore = (*Store)(nil)
+	_ bites.OwnerSessionStore = (*Bound)(nil)
 )
 
 // Options are the settings of New.
 type Options struct {
 	// DB is where the Store runs its statements: the application's *pgxpool.Pool, or any pg.DB.
 	// Required. The Store never closes it; close the Store's Service (stop the app) before a
-	// pool. Sweep and the schema check always run on it, and every other call too unless its ctx
-	// carries WithTx.
+	// pool. Sweep and the schema check always run on it, and so does every other call of the Store
+	// itself; a call that must run on a transaction is made on Store.On(tx).
 	DB DB
 	// Table is the table the sessions are kept in: a plain identifier of letters, digits and
 	// underscores that does not start with a digit, at most 50 bytes. Empty means
@@ -103,16 +105,16 @@ func New(o Options) *Store {
 		fail("DB is nil: give the application's *pgxpool.Pool, such as pgxpool.New(ctx, url), or any pg.DB")
 	}
 	if o.Table == "" {
-		o.Table = DefaultTable
+		o.Table = defaultTable
 	}
 	if len(o.Table) > maxTable || !tableName.MatchString(o.Table) {
-		fail("Table %q is not a plain identifier: give letters, digits and underscores, not starting with a digit, at most %d bytes, or leave it empty for %q", o.Table, maxTable, DefaultTable)
+		fail("Table %q is not a plain identifier: give letters, digits and underscores, not starting with a digit, at most %d bytes, or leave it empty for %q", o.Table, maxTable, defaultTable)
 	}
 	if o.SweepEvery < 0 {
-		fail("SweepEvery is %v, which is not a time: give a positive duration, or zero for %v", o.SweepEvery, DefaultSweepEvery)
+		fail("SweepEvery is %v, which is not a time: give a positive duration, or zero for %v", o.SweepEvery, defaultSweepEvery)
 	}
 	if o.SweepEvery == 0 {
-		o.SweepEvery = DefaultSweepEvery
+		o.SweepEvery = defaultSweepEvery
 	}
 	if o.Log == nil {
 		o.Log = slog.Default()
@@ -168,7 +170,7 @@ func (s *Store) checkVersion(ctx context.Context) error {
 	return nil
 }
 
-// DB is where the Store runs its statements, and what WithTx accepts: the two methods of pgx it calls, so a *pgxpool.Pool,
+// DB is where the Store runs its statements, and what Store.On accepts: the two methods of pgx it calls, so a *pgxpool.Pool,
 // a pgx.Tx, a *pgx.Conn and a pg.DB (the transaction of pgtest.Begin, a pg.Observe-d pool) all
 // satisfy it, and nothing needs wrapping.
 type DB interface {
@@ -176,37 +178,37 @@ type DB interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-type txKey struct{}
-
-// WithTx returns a ctx that makes every Store call made with it (Load, Save, SaveOwned, Delete and
-// DeleteOwner) run on q, usually the application's pgx.Tx, instead of on the pool, so a session
-// change commits or rolls back with the application's own statements: a password change sets the
-// hash and ends the other sessions in one transaction,
-//
-//	tx, _ := pool.Begin(ctx)
-//	defer tx.Rollback(ctx)
-//	// UPDATE users SET password_hash = ... inside tx
-//	err = sess.RevokeOthers(pgsession.WithTx(ctx, tx))
-//	err = tx.Commit(ctx)
-//
-// Only this Store reads the value: another store, a Service and Sweep ignore it, and Sweep
-// always uses the pool. The Store does not begin, commit or roll back q. A q whose
-// transaction has ended makes each call return the pgx error (pgx.ErrTxClosed), wrapped as
-// "pgsession: <operation>: ...", and does not fall back to the pool. It panics when q is nil, since
-// a nil would fail only at the first call, far from the line that made it.
-func WithTx(ctx context.Context, q DB) context.Context {
-	if q == nil {
-		panic("pgsession.WithTx: q is nil: give the application's pgx.Tx, such as the one pool.Begin(ctx) returned")
-	}
-	return context.WithValue(ctx, txKey{}, q)
+// Bound is a Store bound to one DB, usually the application's transaction: every call of it runs
+// on that DB and nowhere else, so a session change commits or rolls back with the application's
+// own statements. Make one with Store.On; its zero value is not usable. It implements
+// bites.OwnerSessionStore as the Store does, and has no Sweep, Service or Migrations: those are
+// the Store's, which always runs them on the pool.
+type Bound struct {
+	s  *Store
+	db DB
 }
 
-// db is where a statement runs: the DB WithTx put in ctx, else the pool.
-func (s *Store) db(ctx context.Context) DB {
-	if q, ok := ctx.Value(txKey{}).(DB); ok {
-		return q
+// On returns the Store bound to db: Load, Save, SaveOwned, Touch, Delete and DeleteOwner of the
+// result run on db instead of on the pool, so a password change sets the hash and ends the other
+// sessions of the owner in one transaction,
+//
+//	err := pg.Tx(ctx, pool, pg.TxOptions{}, func(tx pg.DB) error {
+//		// UPDATE users SET password_hash = ... run on tx
+//		_, err := store.On(tx).DeleteOwner(ctx, owner, "")
+//		return err
+//	})
+//
+// The binding is a value, not a ctx: a call made on the Store itself runs on the pool, and one
+// made on the Bound runs on db, so nothing runs outside the transaction without the code saying
+// which. The Store does not begin, commit or roll back db. A db whose transaction has ended makes
+// each call return the pgx error (pgx.ErrTxClosed), wrapped as "pgsession: <operation>: ...", and
+// does not fall back to the pool. It panics when db is nil, since a nil would fail only at the
+// first call, far from the line that made it.
+func (s *Store) On(db DB) *Bound {
+	if db == nil {
+		panic("pgsession.Store.On: db is nil: give the application's transaction, such as the tx of pg.Tx or the pgx.Tx that pool.Begin(ctx) returned")
 	}
-	return s.opt.DB
+	return &Bound{s: s, db: db}
 }
 
 // hash is the key a session is stored under: the id is never written to the table.
@@ -217,10 +219,14 @@ func hash(id string) []byte { h := sha256.Sum256([]byte(id)); return h[:] }
 // that computed the expiry and that checks the one sealed in the cookie, and never on Postgres's:
 // a database whose clock drifts from the application's, or an application on a test clock, does
 // not disagree with the cookie. A ctx that carries no app (a test's context.Background) reads
-// time.Now(). It runs in the transaction of WithTx when ctx carries one.
+// time.Now().
 func (s *Store) Load(ctx context.Context, id string) ([]byte, bool, error) {
+	return s.load(ctx, s.opt.DB, id)
+}
+
+func (s *Store) load(ctx context.Context, db DB, id string) ([]byte, bool, error) {
 	var data []byte
-	err := s.db(ctx).QueryRow(ctx, s.q.load, hash(id), bites.Now(ctx)).Scan(&data)
+	err := db.QueryRow(ctx, s.q.load, hash(id), bites.Now(ctx)).Scan(&data)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, false, nil
 	}
@@ -233,7 +239,7 @@ func (s *Store) Load(ctx context.Context, id string) ([]byte, bool, error) {
 // Save keeps data for id until expires with no owner, replacing what id had, owner included. The
 // framework calls SaveOwned, not Save, for a session type that states an owner.
 func (s *Store) Save(ctx context.Context, id string, data []byte, expires time.Time) error {
-	return s.SaveOwned(ctx, id, "", data, expires)
+	return s.saveOwned(ctx, s.opt.DB, id, "", data, expires)
 }
 
 // SaveOwned is Save that also records owner for id, replacing the owner id had. An empty owner
@@ -241,7 +247,11 @@ func (s *Store) Save(ctx context.Context, id string, data []byte, expires time.T
 // Postgres can store: one with a NUL byte or invalid UTF-8 is an error from the database, which
 // the framework answers as a 500; a User's id is neither.
 func (s *Store) SaveOwned(ctx context.Context, id, owner string, data []byte, expires time.Time) error {
-	if _, err := s.db(ctx).Exec(ctx, s.q.save, hash(id), owner, data, expires); err != nil {
+	return s.saveOwned(ctx, s.opt.DB, id, owner, data, expires)
+}
+
+func (s *Store) saveOwned(ctx context.Context, db DB, id, owner string, data []byte, expires time.Time) error {
+	if _, err := db.Exec(ctx, s.q.save, hash(id), owner, data, expires); err != nil {
 		return fmt.Errorf("pgsession: save: %w", err)
 	}
 	return nil
@@ -250,10 +260,13 @@ func (s *Store) SaveOwned(ctx context.Context, id, owner string, data []byte, ex
 // Touch moves the expiry of id to expires and changes nothing else, owner and data included. It is
 // an UPDATE of the live row, never an insert, so a session that was deleted, swept or has expired on
 // the application's clock stays gone and Touch returns false; the framework calls it to slide a
-// session, so a slide that races Sessions.RevokeOwner cannot bring the session back. It runs in the
-// transaction of WithTx when ctx carries one.
+// session, so a slide that races Sessions.RevokeOwner cannot bring the session back.
 func (s *Store) Touch(ctx context.Context, id string, expires time.Time) (bool, error) {
-	tag, err := s.db(ctx).Exec(ctx, s.q.touch, hash(id), bites.Now(ctx), expires)
+	return s.touch(ctx, s.opt.DB, id, expires)
+}
+
+func (s *Store) touch(ctx context.Context, db DB, id string, expires time.Time) (bool, error) {
+	tag, err := db.Exec(ctx, s.q.touch, hash(id), bites.Now(ctx), expires)
 	if err != nil {
 		return false, fmt.Errorf("pgsession: touch: %w", err)
 	}
@@ -262,7 +275,11 @@ func (s *Store) Touch(ctx context.Context, id string, expires time.Time) (bool, 
 
 // Delete forgets id. Deleting an id that has nothing is not an error.
 func (s *Store) Delete(ctx context.Context, id string) error {
-	if _, err := s.db(ctx).Exec(ctx, s.q.del, hash(id)); err != nil {
+	return s.del(ctx, s.opt.DB, id)
+}
+
+func (s *Store) del(ctx context.Context, db DB, id string) error {
+	if _, err := db.Exec(ctx, s.q.del, hash(id)); err != nil {
 		return fmt.Errorf("pgsession: delete: %w", err)
 	}
 	return nil
@@ -273,19 +290,51 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 // the digest of "". An owner with no session, and the empty owner, which names no one, are
 // (0, nil) without a query.
 func (s *Store) DeleteOwner(ctx context.Context, owner, keep string) (int, error) {
+	return s.deleteOwner(ctx, s.opt.DB, owner, keep)
+}
+
+func (s *Store) deleteOwner(ctx context.Context, db DB, owner, keep string) (int, error) {
 	if owner == "" {
 		return 0, nil
 	}
-	tag, err := s.db(ctx).Exec(ctx, s.q.delOwner, owner, hash(keep))
+	tag, err := db.Exec(ctx, s.q.delOwner, owner, hash(keep))
 	if err != nil {
 		return 0, fmt.Errorf("pgsession: delete owner: %w", err)
 	}
 	return int(tag.RowsAffected()), nil
 }
 
+// Load is Store.Load on the bound DB.
+func (b *Bound) Load(ctx context.Context, id string) ([]byte, bool, error) {
+	return b.s.load(ctx, b.db, id)
+}
+
+// Save is Store.Save on the bound DB.
+func (b *Bound) Save(ctx context.Context, id string, data []byte, expires time.Time) error {
+	return b.s.saveOwned(ctx, b.db, id, "", data, expires)
+}
+
+// SaveOwned is Store.SaveOwned on the bound DB.
+func (b *Bound) SaveOwned(ctx context.Context, id, owner string, data []byte, expires time.Time) error {
+	return b.s.saveOwned(ctx, b.db, id, owner, data, expires)
+}
+
+// Touch is Store.Touch on the bound DB.
+func (b *Bound) Touch(ctx context.Context, id string, expires time.Time) (bool, error) {
+	return b.s.touch(ctx, b.db, id, expires)
+}
+
+// Delete is Store.Delete on the bound DB.
+func (b *Bound) Delete(ctx context.Context, id string) error { return b.s.del(ctx, b.db, id) }
+
+// DeleteOwner is Store.DeleteOwner on the bound DB.
+func (b *Bound) DeleteOwner(ctx context.Context, owner, keep string) (int, error) {
+	return b.s.deleteOwner(ctx, b.db, owner, keep)
+}
+
 // Sweep deletes the rows that have expired on the application's clock, bites.Now(ctx) (the
 // Service's ctx carries it; any other ctx reads time.Now()), in batches of 1000, and returns how
-// many. It always runs on the pool, never in the transaction of WithTx. It is what
+// many. It always runs on the pool, never on a Bound. It is what
 // the Service runs every SweepEvery; call it directly to sweep at a moment of the application's
 // choosing. Several instances may sweep at once: a row being deleted by one is skipped by the
 // others.

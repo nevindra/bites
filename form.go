@@ -3,7 +3,12 @@ package bites
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"maps"
+	"math"
+	"net/url"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"unsafe"
@@ -11,16 +16,53 @@ import (
 	"github.com/nevindra/bites/internal/engine"
 	"github.com/nevindra/bites/internal/h1"
 	"github.com/nevindra/bites/internal/jsoncodec"
+	"github.com/nevindra/bites/internal/testcodec"
 	"github.com/nevindra/bites/internal/wire"
 )
 
-// Form is a Body read as application/x-www-form-urlencoded (ADR 0044). T is a struct whose
-// fields are decoded exactly like a Query section (ADR 0042): the same field types, repeated
-// keys for a list, Opt for a field that may be missing, the constraint types, and wire names
-// from the naming policy or WireNames. A mistake is located as body.name.
-type Form[T any] struct {
-	// Value is the form decoded into T, as a Query section is.
-	Value T
+func init() {
+	testcodec.Form = func(app any, v any) ([][2]string, []string, bool, error) { return app.(*App).formPairs(v) }
+}
+
+// formPairs writes v, the value of a Form section, as a client of the app sends it, for bitetest:
+// the section is compiled as a route's is, and each text field written as Route.URL writes a
+// query parameter.
+func (a *App) formPairs(v any) (pairs [][2]string, files []string, multipart bool, err error) {
+	rv := reflect.ValueOf(v)
+	if !rv.IsValid() || rv.Kind() != reflect.Struct {
+		return nil, nil, false, fmt.Errorf("a Form is a struct whose fields are the form fields, not %T", v)
+	}
+	t := rv.Type()
+	c := &compiler{a: a, method: "POST", inName: typeLabel(t), cfg: routeConfig{maxBody: math.MaxInt64, maxBodySet: true}}
+	multipart = formHoldsFile(t)
+	kind := secForm
+	if multipart {
+		kind = secMultipart
+	}
+	s, err := c.section(kind, typeLabel(t), t, 0)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	p := reflect.New(t)
+	p.Elem().Set(rv)
+	types := sectionFieldTypes(t)
+	for i := range s.fields {
+		f := &s.fields[i]
+		if f.file != nil {
+			files = append(files, f.wire)
+			continue
+		}
+		q := url.Values{}
+		if err := appendQuery(q, f, types[i], unsafe.Add(p.UnsafePointer(), f.off)); err != nil {
+			return nil, nil, false, fmt.Errorf("%s %v", f.goPath, err)
+		}
+		for _, k := range slices.Sorted(maps.Keys(q)) {
+			for _, val := range q[k] {
+				pairs = append(pairs, [2]string{k, val})
+			}
+		}
+	}
+	return pairs, files, multipart, nil
 }
 
 // maxEchoedKey bounds a client-supplied field name echoed in a location (ADR 0012).
@@ -30,35 +72,44 @@ const (
 	msgUnknownField = "unknown field"
 	msgUnknownQuery = "unknown query parameter"
 	msgFormType     = "the body must be sent as application/x-www-form-urlencoded"
+	msgFormNotMP    = "the body must be sent as application/x-www-form-urlencoded: this form has no file field, so it is not read as multipart/form-data"
 	msgFormFields   = "request body has too many fields"
 )
 
-// formBody compiles a Form[T] Body: T becomes a text section whose location prefix
-// is body.
-func (c *compiler) formBody(goPath string, t reflect.Type, off uintptr) (*bodyPlan, error) {
-	vt := t.Field(0).Type
-	if vt.Kind() != reflect.Struct {
-		return nil, refusalf("%s is a Form of %s; a Form wraps a struct whose fields are the form fields", goPath, typeLabel(vt))
+// formSection compiles the Form section of an Input (ADR 0044). t is a struct whose fields are
+// the form's fields, decoded exactly like a Query section's (ADR 0042). A Form that holds a file
+// field is read as multipart/form-data (multipart.go); one that holds none is read as
+// application/x-www-form-urlencoded only, so that its body is read whole like a JSON body, with
+// Decompress and Idempotency, and a multipart body sent to it is a 415 that says so.
+func (c *compiler) formSection(goPath string, t reflect.Type, off uintptr) (*bodyPlan, error) {
+	if t.Kind() == reflect.Pointer {
+		return nil, refusalf("%s is a pointer; a section is a struct taken by value, and a pointer cannot say whether nil meant absent or null", goPath)
 	}
-	if k, _, _, _ := wire.PresenceOf(vt); k != wire.None {
-		return nil, refusalf("%s is a Form of %s; a Form wraps a struct whose fields are the form fields", goPath, typeLabel(vt))
+	if k, _, _, _ := wire.PresenceOf(t); k != wire.None || t.Kind() != reflect.Struct {
+		return nil, refusalf("%s is %s; a Form is a struct whose fields are the form fields, and a field that may be missing is an Opt inside it", goPath, typeLabel(t))
 	}
-	s, err := c.section(secForm, goPath, vt, off+t.Field(0).Offset)
+	if formHoldsFile(t) {
+		return c.multipartForm(goPath, t, off)
+	}
+	s, err := c.section(secForm, goPath, t, off)
 	if err != nil {
 		return nil, err
 	}
 	s.unknown = c.cfg.unknown
-	b := &bodyPlan{kind: bodyForm, off: off, form: s}
-	return b, nil
+	return &bodyPlan{kind: bodyForm, off: off, form: s}, nil
 }
 
-// readForm reads and decodes a Form body. It answers 415 for another media type, 413 for a body
+// readForm reads and decodes a urlencoded Form body. It answers 415 for another media type, 413 for a body
 // over the limit or a form with more than maxFields fields, and collects every field error.
 // It reports false when it has already answered.
 func (b *bodyPlan) readForm(ex *engine.Exchange, in unsafe.Pointer, errs *jsoncodec.Errors, cfg *routeConfig, maxFields int) bool {
 	head := ex.Head()
 	if (head.Chunked || head.ContentLength > 0) && !isFormContentType(head) {
-		problem(ex, 415, msgFormType)
+		msg := msgFormType
+		if isMultipartContentType(head) {
+			msg = msgFormNotMP
+		}
+		problem(ex, 415, msg)
 		return false
 	}
 	body, err := ex.ReadBody(cfg.maxBody, cfg.bodyTimeout)
@@ -152,6 +203,19 @@ func isFormContentType(head *h1.Request) bool {
 			v = v[:i]
 		}
 		return equalFold(bytes.TrimSpace(v), "application/x-www-form-urlencoded")
+	}
+	return false
+}
+
+// isMultipartContentType reports whether the body is declared multipart/form-data, for the 415 of
+// a form with no file field. It runs on the error path only.
+func isMultipartContentType(head *h1.Request) bool {
+	for i := range head.Headers {
+		h := &head.Headers[i]
+		if equalFold(h.Name, "content-type") {
+			v, _, _ := bytes.Cut(h.Value, []byte{';'})
+			return equalFold(bytes.TrimSpace(v), "multipart/form-data")
+		}
 	}
 	return false
 }

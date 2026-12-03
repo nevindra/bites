@@ -29,6 +29,10 @@ type Entry struct {
 // call with a done ctx changes nothing and returns the ctx's error. An error from a Store is an
 // infrastructure failure (the server is down), never "not found" or "not acquired", and the Cache
 // returns it, wrapped, to its caller.
+//
+// The seven methods are the whole interface and it does not grow: a capability added after
+// v0.1.0 (a batch read, a touch) is an optional interface of its own that a Store may implement
+// and the Cache looks for, so a Store written today keeps compiling (ADR 0105).
 type Store interface {
 	// Get returns the live entry under key, and false when there is none (never set, deleted or
 	// expired). A miss is (Entry{}, false, nil).
@@ -45,6 +49,11 @@ type Store interface {
 	// a different value, a missing key and an expired entry are (false, nil) and change nothing.
 	// It is how a lock is released by its owner and by no one else.
 	DeleteIf(ctx context.Context, key string, value []byte) (bool, error)
+	// ExtendIf makes the live entry under key end ttl from now, only when it holds exactly value,
+	// and says whether it did; the value is kept. A different value, a missing key and an expired
+	// entry are (false, nil) and change nothing: an entry that ended is never brought back, even
+	// when it still holds value. It is how a lock's holder extends its own lease and no one else's.
+	ExtendIf(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error)
 	// Increment adds delta to the integer under key and returns the new number. A key with no live
 	// entry starts at zero, so the result is delta, and the entry ends ttl from now; an entry that
 	// exists keeps its Expires, so a counter is a window that opens at its first increment. The

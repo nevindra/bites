@@ -156,7 +156,31 @@ Insert writes `v` as a new row, `INSERT INTO "users" ("email", ...) VALUES ($1, 
 func (t *Table[T]) Update(ctx context.Context, db DB, v T) (T, error)
 ```
 
-Update writes every field of `v` but the key to the row `v`'s key finds, `UPDATE "users" SET "email" = $1, ... WHERE "id" = $n RETURNING ...`, and returns the row as stored. A `default` field that is zero is left out, so the stored value stays. No row of that key is an error that `errors.Is(err, pg.ErrNotFound)`. A `T` whose fields are all key, or `default` and zero, has nothing to write and is an error. A partial update (only the fields a request sent) is a declared statement.
+Update writes every field of `v` but the key to the row `v`'s key finds, `UPDATE "users" SET "email" = $1, ... WHERE "id" = $n RETURNING ...`, and returns the row as stored. A `default` field that is zero is left out, so the stored value stays. No row of that key is an error that `errors.Is(err, pg.ErrNotFound)`. A `T` whose fields are all key, or `default` and zero, has nothing to write and is an error. **Update writes every column but the key, the ones the caller did not change included: the last write wins on all of them**, so a `v` read earlier and written now undoes what another request changed in between, with no error. A change that depends on what the row holds reads it with `SELECT ... FOR UPDATE` inside [`pg.Tx`](#pgtx) and updates through that transaction:
+
+```go
+err := pg.Tx(ctx, db, pg.TxOptions{}, func(tx pg.DB) error {
+	acct, err := lockAccount.One(ctx, tx, id) // SELECT ... FOR UPDATE
+	if err != nil {
+		return err
+	}
+	acct.Balance -= amount
+	_, err = accounts.Update(ctx, tx, acct)
+	return err
+})
+```
+
+A partial update (only the fields a request sent) is a declared statement.
+
+### `pg.Table.Delete`
+
+```go
+func (t *Table[T]) Delete(ctx context.Context, db DB, key ...any) error
+```
+
+Delete removes the row whose key is `key`, `DELETE FROM "users" WHERE "id" = $1`. A single key is one value; a key of several fields (each tagged `db:",key"`) is one value for each, in the order the fields are declared, and a wrong number is an error naming the key columns. No row of that key is an error that `errors.Is(err, pg.ErrNotFound)`, so a handler that returns it answers a second `DELETE` of the same row with a 404. A row that other rows still refer to is a `ConstraintError` of `KindForeignKey` (409). A delete by anything but the key is a declared `Statement`.
+
+There is no `Upsert`: whether a conflict does nothing, replaces every column or only some, and on which constraint, is not one shape, so it is a declared `Statement` (`INSERT ... ON CONFLICT (email) DO UPDATE SET ...`) that `Check` prepares, the one way to say it.
 
 ### `pg.Tx`
 
@@ -306,7 +330,7 @@ SchemaCheck is a check constraint: its name and its definition as Postgres print
 var ErrNotFound error
 ```
 
-ErrNotFound is what `One` and `Table.Update` answer when no row was found, wrapped with the declaration: `errors.Is(err, pg.ErrNotFound)`. Returned from a handler it is a 404 problem+json with the detail `not found` (it implements `bites.HasStatus`); the SQL is in the log, never the answer. A handler that wants its own words wraps it in `bites.NotFound("no such user")`, whose status, nearer, wins.
+ErrNotFound is what `One`, `Table.Update` and `Table.Delete` answer when no row was found, wrapped with the declaration: `errors.Is(err, pg.ErrNotFound)`. Returned from a handler it is a 404 problem+json with the detail `not found` (it implements `bites.HasStatus`); the SQL is in the log, never the answer. A handler that wants its own words wraps it in `bites.NotFound("no such user")`, whose status, nearer, wins.
 
 ### `pg.ErrContention`
 
@@ -407,21 +431,21 @@ Feed is a declared query read in keyset pages, made by [`pg.NewFeed`](#pgnewfeed
 ### `pg.Feed.Fetch`
 
 ```go
-func (f *Feed[T]) Fetch(ctx context.Context, db DB, after bites.Opt[Cursor], limit Limit, args ...any) (Items[T], error)
+func (f *Feed[T]) Fetch(ctx context.Context, db DB, after bites.Opt[Cursor], limit Limit, args ...any) (FeedPage[T], error)
 ```
 
 Fetch reads the page after `after` (absent: the first page) of at most `limit` rows; `args` fill the declaration's own placeholders. It reads one row more than the limit to know whether a next page exists. A cursor that is not one this Feed gave (another list's, a wrong number of values, a value not of its field's type) is a 400, `the cursor is not one this list gave`. A limit outside 1 to 200 is an error.
 
-### `pg.Items`
+### `pg.FeedPage`
 
 ```go
-type Items[T any] struct {
+type FeedPage[T any] struct {
 	Items []T
 	Next  bites.Opt[Cursor]
 }
 ```
 
-Items is a page of a Feed, written as `{"items": [...], "next": "..."}`: the rows in the Feed's order (empty, never nil, when none), and the cursor of the next page, absent on the last.
+FeedPage is a page of a Feed, written as `{"items": [...], "next": "..."}`: the rows in the Feed's order (empty, never nil, when none), and the cursor of the next page, absent on the last.
 
 ### `pg.Cursor`
 
@@ -473,41 +497,73 @@ Page is a declared query read in offset pages, made by [`pg.NewPage`](#pgnewpage
 ### `pg.Page.Fetch`
 
 ```go
-func (p *Page[T]) Fetch(ctx context.Context, db DB, offset Offset, limit Limit, args ...any) (Counted[T], error)
+func (p *Page[T]) Fetch(ctx context.Context, db DB, offset Offset, limit Limit, args ...any) (OffsetPage[T], error)
 ```
 
 Fetch reads at most `limit` rows after `offset` rows, and the total; `args` fill the declaration's own placeholders. An offset past the last row is an empty page with the total, read by a second statement. A limit or offset outside its range is an error.
 
-### `pg.Counted`
+### `pg.OffsetPage`
 
 ```go
-type Counted[T any] struct {
+type OffsetPage[T any] struct {
 	Items  []T
 	Total  int64
 	Offset Offset
 }
 ```
 
-Counted is a page of a Page, written as `{"items": [...], "total": 47, "offset": 20}`: the rows (empty, never nil, when none), how many rows the query answers in all, and how many come before the page.
+OffsetPage is a page of a Page, written as `{"items": [...], "total": 47, "offset": 20}`: the rows (empty, never nil, when none), how many rows the query answers in all, and how many come before the page.
+
+### `pg.SortBy`
+
+```go
+type SortBy struct {
+	Unique  string
+	Columns []string
+}
+```
+
+SortBy says what a client may sort a list by. `Unique` is a column unique among the rows (an id): every order ends with it, so rows that tie on the sorted column are neither skipped nor repeated between pages, as for [`Asc`](#pgasc); it is not checked, and it is required. `Columns` are the columns of `T` a client may order by, each as its own name (ascending) and its name with a minus sign (descending), in the order given; the wire name is the column's name. The two are named so that the first string is never mistaken for a sortable column. It is what a [`SortSpec`](#pgsortspec) returns.
+
+### `pg.SortSpec`
+
+```go
+type SortSpec interface {
+	SortBy() SortBy
+}
+```
+
+SortSpec is a type that states what a list may be sorted by: a `struct{}` with the one method `SortBy`, which is called on its zero value and answers the same every time. It is the spec of [`NewSortedFeed`](#pgnewsortedfeed) and [`NewSortedPage`](#pgnewsortedpage), and the one source of the SQL and of the values the document lists.
+
+### `pg.Sort`
+
+```go
+type Sort[P SortSpec] string
+
+func (Sort[P]) Values() []Sort[P]
+```
+
+Sort is the sort a client chose for a list of the spec `P`, `name` for ascending and `-name` for descending: the type of the Query section's `Sort` field. It is an enum whose `Values` (each column ascending and then descending, in the order the columns are listed; a new slice on each call) are the spec's, so a value the spec does not list is a 400 from the core, located at `query.sort` and listing the values (`expected one of: name, -name, created_at, -created_at`), and the API document lists them. Its zero value is the empty sort, which `Fetch` refuses: give the field a default with the section's `Defaults`.
 
 ### `pg.NewSortedFeed`
 
 ```go
-func NewSortedFeed[T any, S ~string](sql string, unique string, columns ...string) *SortedFeed[T, S]
+func NewSortedFeed[T any, P SortSpec](sql string) *SortedFeed[T, P]
 ```
 
-NewSortedFeed declares a [Feed](#pgfeed) whose order the client chooses among the columns the declaration lists, at package level so `Check` prepares every sort before the first request:
+NewSortedFeed declares a [Feed](#pgfeed) whose order the client chooses among the columns the spec `P` lists, at package level so `Check` prepares every sort before the first request:
 
 ```go
-type UserSort string
+type UserSort struct{}
 
-func (UserSort) Values() []UserSort { return usersList.Values() } // the enum the core decodes
+func (UserSort) SortBy() pg.SortBy {
+	return pg.SortBy{Unique: "id", Columns: []string{"name", "created_at"}}
+}
 
-var usersList = pg.NewSortedFeed[User, UserSort](`SELECT id, name, created_at FROM users WHERE org_id = $1`,
-	"id", "name", "created_at")
+var usersList = pg.NewSortedFeed[User, UserSort](`SELECT id, name, created_at FROM users WHERE org_id = $1`)
 
 type ListQuery struct {
-	Sort  UserSort // ?sort=name ascending, ?sort=-created_at descending
+	Sort  pg.Sort[UserSort] // ?sort=name ascending, ?sort=-created_at descending
 	After bites.Opt[pg.Cursor]
 	Limit pg.Limit
 }
@@ -515,62 +571,46 @@ type ListQuery struct {
 func (ListQuery) Defaults() map[string]string { return map[string]string{"Sort": "-created_at", "Limit": "50"} }
 ```
 
-`unique` is a column unique among the rows (an id): every order ends with it, so rows that tie on the sorted column are neither skipped nor repeated between pages, as for [`Asc`](#pgasc); it is not checked. `columns` are the columns of `T` a client may order by, each as its own name (ascending) and its name with a minus sign (descending), in the order given; the wire name is the column's name. A value that is not listed is a 400 from the core, located at `query.sort` and listing the values (`expected one of: name, -name, created_at, -created_at`), because `S` has a `Values` method, and the API document lists them. A cursor belongs to the sort that made it: one sent with another sort is a 400 from `Fetch`. Each sort is a Feed declared with `NewFeed`'s own checks, so give each its index (`(org_id, name, id)`).
+The spec is the one place the allowed sorts are written: there is no `Values` method to write and no package variable to refer back to. A cursor belongs to the sort that made it: one sent with another sort is a 400 from `Fetch`. Each sort is a Feed declared with `NewFeed`'s own checks, so give each its index (`(org_id, name, id)`).
 
-It panics, naming the line, for what `NewFeed` panics for and for no column (`no column may be sorted by`), an empty unique column, a column `T` has no field for, a column listed twice (`the column "name" is listed twice`), a column that begins with a minus sign, a column whose field may be NULL and a scalar `T`.
+It panics, naming the line, for what `NewFeed` panics for and for no column (`no column may be sorted by`), an empty `Unique`, a column `T` has no field for, a column listed twice (`the column "name" is listed twice`), a column that begins with a minus sign, a column whose field may be NULL and a scalar `T`.
 
 ### `pg.SortedFeed`
 
 ```go
-type SortedFeed[T any, S ~string] struct { /* unexported */ }
+type SortedFeed[T any, P SortSpec] struct { /* unexported */ }
 ```
 
 SortedFeed is a Feed with a sort chosen by the client, made by [`pg.NewSortedFeed`](#pgnewsortedfeed). Its zero value is not usable.
 
-### `pg.SortedFeed.Values`
-
-```go
-func (f *SortedFeed[T, S]) Values() []S
-```
-
-Values are the sorts the declaration allows, each column ascending and then descending, in the order the columns were given: what the `Values` method of the `S` returns. The slice is a copy.
-
 ### `pg.SortedFeed.Fetch`
 
 ```go
-func (f *SortedFeed[T, S]) Fetch(ctx context.Context, db DB, sort S, after bites.Opt[Cursor], limit Limit, args ...any) (Items[T], error)
+func (f *SortedFeed[T, P]) Fetch(ctx context.Context, db DB, sort Sort[P], after bites.Opt[Cursor], limit Limit, args ...any) (FeedPage[T], error)
 ```
 
-Fetch is [`Feed.Fetch`](#pgfeedfetch) in the order `sort` names. An empty sort is an error that says to give the section's `Sort` a default with `Defaults`, and a sort the declaration does not allow a 400 whose log line says to make `Values` return the declaration's `Values()`; neither reaches the SQL.
+Fetch is [`Feed.Fetch`](#pgfeedfetch) in the order `sort` names. An empty sort is an error that says to give the section's `Sort` a default with `Defaults`, and a sort the spec does not list (one converted by hand) a 400 whose log line says the field must be a `pg.Sort` of the declaration's spec; neither reaches the SQL.
 
 ### `pg.NewSortedPage`
 
 ```go
-func NewSortedPage[T any, S ~string](sql string, unique string, columns ...string) *SortedPage[T, S]
+func NewSortedPage[T any, P SortSpec](sql string) *SortedPage[T, P]
 ```
 
-NewSortedPage declares a [Page](#pgpage) whose order the client chooses among the columns the declaration lists. `unique`, `columns`, the values (`name`, `-name`), the `Sort` type with its `Values` method and its default in `Defaults`, an index for each sort and the panics are those of [`NewSortedFeed`](#pgnewsortedfeed).
+NewSortedPage declares a [Page](#pgpage) whose order the client chooses among the columns the spec lists. The spec, the values (`name`, `-name`), the `pg.Sort` field with its default in `Defaults`, an index for each sort and the panics are those of [`NewSortedFeed`](#pgnewsortedfeed).
 
 ### `pg.SortedPage`
 
 ```go
-type SortedPage[T any, S ~string] struct { /* unexported */ }
+type SortedPage[T any, P SortSpec] struct { /* unexported */ }
 ```
 
 SortedPage is a Page with a sort chosen by the client, made by [`pg.NewSortedPage`](#pgnewsortedpage). Its zero value is not usable.
 
-### `pg.SortedPage.Values`
-
-```go
-func (p *SortedPage[T, S]) Values() []S
-```
-
-Values are the sorts the declaration allows, as for [`SortedFeed.Values`](#pgsortedfeedvalues).
-
 ### `pg.SortedPage.Fetch`
 
 ```go
-func (p *SortedPage[T, S]) Fetch(ctx context.Context, db DB, sort S, offset Offset, limit Limit, args ...any) (Counted[T], error)
+func (p *SortedPage[T, P]) Fetch(ctx context.Context, db DB, sort Sort[P], offset Offset, limit Limit, args ...any) (OffsetPage[T], error)
 ```
 
 Fetch is [`Page.Fetch`](#pgpagefetch) in the order `sort` names; an empty or unlisted sort is refused as for `SortedFeed.Fetch`.

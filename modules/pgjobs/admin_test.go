@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
@@ -17,7 +18,7 @@ func TestPruneDeletesCompletedAndFailedJobsPastTheirRetentionInBatches(t *testin
 	w := newWorld(t)
 	clk := bitetest.NewClock()
 	c := w.client(pgjobs.Options{Clock: clk, KeepCompleted: time.Hour, KeepFailed: 24 * time.Hour})
-	k := pgjobs.Register(c, "j", func(_ context.Context, job pgjobs.Job[string]) error {
+	k := c.Kind("j", func(_ context.Context, job pgjobs.Job[string]) error {
 		if job.Args == "fail" {
 			return pgjobs.Fail(errors.New("no"))
 		}
@@ -57,7 +58,7 @@ func TestRetryRunsAFailedJobAgainWithFreshAttemptsAndRefusesARunningOne(t *testi
 	fail := true
 	var retryErr error
 	var k *pgjobs.Kind[string]
-	k = pgjobs.Register(c, "j", func(_ context.Context, job pgjobs.Job[string]) error {
+	k = c.Kind("j", func(_ context.Context, job pgjobs.Job[string]) error {
 		if job.Args == "self" {
 			retryErr = c.Retry(ctx, job.ID)
 			return nil
@@ -88,7 +89,7 @@ func TestRetryRunsAFailedJobAgainWithFreshAttemptsAndRefusesARunningOne(t *testi
 	if !errors.Is(retryErr, pgjobs.ErrRunning) {
 		t.Fatalf("Retry of a running job: %v, want ErrRunning", retryErr)
 	}
-	if err := c.Retry(ctx, pgjobs.ID{9}); !errors.Is(err, pgjobs.ErrNotFound) {
+	if err := c.Retry(ctx, uuid.UUID{9}); !errors.Is(err, pgjobs.ErrNotFound) {
 		t.Fatalf("Retry of no job: %v", err)
 	}
 	// A retried job whose key another job now holds is refused, naming why.
@@ -105,12 +106,12 @@ func TestCountsListAndGetDescribeTheJobsOfEachQueueAndState(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{Queues: map[string]int{"mail": 1, "text": 1}})
-	k := pgjobs.Register(c, "send", func(context.Context, pgjobs.Job[mail]) error { return nil }, pgjobs.KindOptions{Queue: "mail"})
-	var ids []pgjobs.ID
+	k := c.Kind("send", func(context.Context, pgjobs.Job[mail]) error { return nil }, pgjobs.KindOptions{Queue: c.Named("mail")})
+	var ids []uuid.UUID
 	for range 3 {
 		ids = append(ids, enqueue(t, k, w.pool, mail{To: "a@b"}).ID)
 	}
-	later := enqueue(t, k, w.pool, mail{}, pgjobs.EnqueueOptions{Queue: "text", Delay: time.Hour, Priority: 7, UniqueKey: "u"})
+	later := enqueue(t, k, w.pool, mail{}, pgjobs.EnqueueOptions{Queue: c.Named("text"), Delay: time.Hour, Priority: 7, UniqueKey: "u"})
 	work(t, c)
 	want := []pgjobs.Count{{Queue: "mail", State: pgjobs.StateCompleted, Jobs: 3}, {Queue: "text", State: pgjobs.StateAvailable, Jobs: 1}}
 	if got := must(c.Counts(ctx)); len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
@@ -132,7 +133,7 @@ func TestCountsListAndGetDescribeTheJobsOfEachQueueAndState(t *testing.T) {
 	if r.Kind != "send" || r.Queue != "text" || r.Priority != 7 || r.UniqueKey != "u" || r.MaxAttempts != pgjobs.DefaultMaxAttempts || !r.ScheduledAt.Equal(r.RunAt) || !r.RunAt.After(r.CreatedAt) || !r.AttemptedAt.IsZero() {
 		t.Fatalf("Get = %+v", r)
 	}
-	if _, err := c.Get(ctx, pgjobs.ID{}); !errors.Is(err, pgjobs.ErrNotFound) {
+	if _, err := c.Get(ctx, uuid.UUID{}); !errors.Is(err, pgjobs.ErrNotFound) {
 		t.Fatalf("Get of no job: %v", err)
 	}
 	if _, err := c.List(ctx, pgjobs.ListOptions{Limit: 1001}); err == nil {

@@ -9,15 +9,20 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"uuid"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/realtime"
 )
 
-// Service returns the bites.Service that runs the jobs on this instance: register it with
-// app.Service after the pool's Service and before what the jobs need to outlive. It is named
-// "pgjobs" ("pgjobs-<table>" for a table other than the default), and the Client serves one at a
+// Worker returns the bites.Service that runs the jobs, and the schedules of the kinds (Kind.Every
+// and Kind.Cron), on this instance: register it with app.Service after the pool's Service and
+// before what the jobs need to outlive. A process that only enqueues (the web role of an
+// application, a migration tool) registers the kinds and does not add the Worker, so it runs no job
+// and no schedule. It is named
+// "pgjobs" ("pgjobs-<table>" for a table other than the default), and the Queue serves one at a
 // time.
 //
 // Start refuses tables whose schema version is behind this pgjobs, naming pgmigrate.Run with
@@ -33,7 +38,7 @@ import (
 // the jobs still running (cause ErrStopping), waits up to one second more, and puts back each job
 // whose handler returned, without counting the attempt, so another instance takes it at once. A
 // handler that ignores its ctx keeps its job until the lease runs out, and Stop logs its id.
-func (c *Client) Service() bites.Service {
+func (c *Queue) Worker() bites.Service {
 	name := "pgjobs"
 	if c.table != DefaultTable {
 		name += "-" + c.table
@@ -68,7 +73,7 @@ func (c *Client) Service() bites.Service {
 
 // runner is a started Service.
 type runner struct {
-	c      *Client
+	c      *Queue
 	life   context.Context         // the Service's life, cancelled by the app just before Stop
 	vals   context.Context         // the life's values (the app's logger and clock), never cancelled
 	base   context.Context         // the jobs' parent: cancelled only when Stop gives up waiting
@@ -86,7 +91,7 @@ type runner struct {
 	unsub     func()
 
 	mu   sync.Mutex
-	held map[ID]*held
+	held map[uuid.UUID]*held
 	free map[string]int  // the workers of each queue not running a job
 	more map[string]bool // the last claim of the queue took all it asked for
 }
@@ -98,7 +103,7 @@ type held struct {
 	cancel context.CancelCauseFunc
 }
 
-func (c *Client) start(life context.Context) error {
+func (c *Queue) start(life context.Context) error {
 	if c.opt.Log == nil {
 		c.appLog.Store(bites.Logger(life))
 	}
@@ -108,7 +113,7 @@ func (c *Client) start(life context.Context) error {
 		var ps []Paused
 		if ps, err = c.Pauses(vctx); err == nil {
 			for _, p := range ps {
-				c.log().Warn("pgjobs: the queue is paused, so its jobs wait; Client.Resume runs them", "table", c.table, "queue", p.Queue, "since", p.Since, "reason", p.Reason)
+				c.log().Warn("pgjobs: the queue is paused, so its jobs wait; Queue.Resume runs them", "table", c.table, "queue", p.Queue, "since", p.Since, "reason", p.Reason)
 			}
 		}
 	}
@@ -119,13 +124,13 @@ func (c *Client) start(life context.Context) error {
 	c.mu.Lock()
 	if c.run != nil {
 		c.mu.Unlock()
-		return errors.New("pgjobs: the Service is already started: register one Service per Client")
+		return errors.New("pgjobs: the Worker is already started: add one Worker per Queue")
 	}
 	c.started = true
 	r := &runner{
 		c: c, life: life, vals: context.WithoutCancel(life), kinds: c.kindNamesLocked(), crons: slices.Clone(c.crons),
 		wake: make(chan struct{}, 1), leaving: make(chan struct{}), hbStop: make(chan struct{}), hbDone: make(chan struct{}),
-		held: map[ID]*held{}, free: map[string]int{}, more: map[string]bool{},
+		held: map[uuid.UUID]*held{}, free: map[string]int{}, more: map[string]bool{},
 	}
 	r.base, r.cancel = context.WithCancelCause(r.vals)
 	for q, n := range c.opt.Queues {
@@ -145,7 +150,7 @@ func (c *Client) start(life context.Context) error {
 		}
 	}
 	if c.opt.Notify != nil {
-		r.unsub = c.opt.Notify.Subscribe(c.topic, bites.Subscriber{
+		r.unsub = c.opt.Notify.Subscribe(c.topic, realtime.Subscriber{
 			Deliver: func([]byte) { r.poke() },
 			Gap:     r.poke,
 			Fail:    r.notifyFailed,
@@ -244,8 +249,8 @@ func (r *runner) stop(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// ticker sends on the returned channel every d on the Client's clock, until stop is called.
-func (c *Client) ticker(d time.Duration) (<-chan struct{}, func()) {
+// ticker sends on the returned channel every d on the Queue's clock, until stop is called.
+func (c *Queue) ticker(d time.Duration) (<-chan struct{}, func()) {
 	ch := make(chan struct{}, 1)
 	var mu sync.Mutex
 	stopped := false
@@ -346,7 +351,7 @@ func (r *runner) begin(rec Record, claim [16]byte) {
 }
 
 // lose cancels the job id names with ErrLost when this instance runs it.
-func (r *runner) lose(id ID) {
+func (r *runner) lose(id uuid.UUID) {
 	r.mu.Lock()
 	h := r.held[id]
 	r.mu.Unlock()
@@ -389,12 +394,12 @@ func (r *runner) beat() {
 	ctx, cancel := context.WithTimeout(r.vals, r.c.opt.Lease/3)
 	defer cancel()
 	rows, err := r.c.opt.DB.Query(ctx, r.c.q.heartbeat, until, ids, claims)
-	var kept []ID
+	var kept []uuid.UUID
 	if err == nil {
-		kept, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (ID, error) {
+		kept, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (uuid.UUID, error) {
 			var id [16]byte
 			err := row.Scan(&id)
-			return ID(id), err
+			return uuid.UUID(id), err
 		})
 	}
 	var lost []*held
@@ -408,11 +413,11 @@ func (r *runner) beat() {
 		}
 	} else {
 		for _, id := range ids {
-			h := r.held[ID(id)]
+			h := r.held[uuid.UUID(id)]
 			if h == nil {
 				continue
 			}
-			if slices.Contains(kept, ID(id)) {
+			if slices.Contains(kept, uuid.UUID(id)) {
 				h.until = until
 			} else {
 				lost = append(lost, h)
@@ -460,7 +465,7 @@ func (r *runner) houseLoop() {
 
 // claim takes up to n due jobs of queue whose kind is one of kinds and none of skip, for a lease,
 // under one claim token.
-func (c *Client) claim(ctx context.Context, queue string, n int, kinds []string, skip [][16]byte) ([]Record, [16]byte, error) {
+func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, skip [][16]byte) ([]Record, [16]byte, error) {
 	now := c.now()
 	token := [16]byte(newID(now))
 	if len(kinds) == 0 {
@@ -514,7 +519,7 @@ func (c *Client) claim(ctx context.Context, queue string, n int, kinds []string,
 // attempt runs one claimed job with the handler of k and records what came of it. ctx is the job's
 // own (Cancel and a lost lease cancel it); stopping is done when the caller stops waiting for it,
 // which makes a failed attempt a release.
-func (c *Client) attempt(ctx, stopping context.Context, k *kind, rec Record, claim [16]byte) Outcome {
+func (c *Queue) attempt(ctx, stopping context.Context, k *kind, rec Record, claim [16]byte) Outcome {
 	jctx, cancel := c.withTimeout(ctx, k.timeout)
 	defer cancel()
 	cur := jctx
@@ -543,9 +548,9 @@ func (c *Client) attempt(ctx, stopping context.Context, k *kind, rec Record, cla
 	return out
 }
 
-// withTimeout is ctx cancelled after d on the Client's clock, with context.DeadlineExceeded as its
+// withTimeout is ctx cancelled after d on the Queue's clock, with context.DeadlineExceeded as its
 // cause.
-func (c *Client) withTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+func (c *Queue) withTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
 	if c.clk == nil {
 		return context.WithTimeout(ctx, d)
 	}
@@ -555,7 +560,7 @@ func (c *Client) withTimeout(ctx context.Context, d time.Duration) (context.Cont
 }
 
 // call runs the handler, a panic recovered into an error and logged with its stack.
-func (c *Client) call(ctx context.Context, k *kind, rec Record, own *owned) (err error, panicked bool) {
+func (c *Queue) call(ctx context.Context, k *kind, rec Record, own *owned) (err error, panicked bool) {
 	defer func() {
 		if v := recover(); v != nil {
 			c.log().Error("pgjobs: panic in a job's handler", "id", rec.ID.String(), "kind", rec.Kind, "attempt", rec.Attempt, "panic", v, "stack", string(debug.Stack()))
@@ -565,7 +570,7 @@ func (c *Client) call(ctx context.Context, k *kind, rec Record, own *owned) (err
 	return k.run(ctx, rec, own), false
 }
 
-func (c *Client) observeStart(ob Observer, ctx context.Context, rec Record) (out context.Context) {
+func (c *Queue) observeStart(ob Observer, ctx context.Context, rec Record) (out context.Context) {
 	defer func() {
 		if v := recover(); v != nil {
 			c.log().Error("pgjobs: panic in an Observer's Start; the job runs without it", "observer", fmt.Sprintf("%T", ob), "panic", v)
@@ -578,7 +583,7 @@ func (c *Client) observeStart(ob Observer, ctx context.Context, rec Record) (out
 	return out
 }
 
-func (c *Client) observeEnd(ob Observer, ctx context.Context, rec Record, o Outcome) {
+func (c *Queue) observeEnd(ob Observer, ctx context.Context, rec Record, o Outcome) {
 	defer func() {
 		if v := recover(); v != nil {
 			c.log().Error("pgjobs: panic in an Observer's End", "observer", fmt.Sprintf("%T", ob), "panic", v)
@@ -589,7 +594,7 @@ func (c *Client) observeEnd(ob Observer, ctx context.Context, rec Record, o Outc
 
 // record writes what an attempt came to, guarded by its claim, so a worker that lost the job
 // writes nothing.
-func (c *Client) record(stopping context.Context, k *kind, rec Record, own *owned, err error) Outcome {
+func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned, err error) Outcome {
 	claim := own.claim
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(stopping), writeWait)
 	defer cancel()
@@ -659,7 +664,7 @@ func (c *Client) record(stopping context.Context, k *kind, rec Record, own *owne
 
 // rescue takes back the jobs whose lease ran out: each is available again, or failed when that was
 // its last attempt, and is logged.
-func (c *Client) rescue(ctx context.Context) (int, error) {
+func (c *Queue) rescue(ctx context.Context) (int, error) {
 	total := 0
 	for {
 		rows, err := c.opt.DB.Query(ctx, c.q.rescue, c.now())
@@ -672,7 +677,7 @@ func (c *Client) rescue(ctx context.Context) (int, error) {
 		n := 0
 		_, err = pgx.ForEachRow(rows, []any{&id, &kind, &queue, &state, &attempt}, func() error {
 			n++
-			c.log().Warn("pgjobs: a job's lease ran out: the instance that ran it stopped without finishing it", "id", ID(id).String(), "kind", kind, "queue", queue, "attempt", attempt, "now", state)
+			c.log().Warn("pgjobs: a job's lease ran out: the instance that ran it stopped without finishing it", "id", uuid.UUID(id).String(), "kind", kind, "queue", queue, "attempt", attempt, "now", state)
 			return nil
 		})
 		if err != nil {
@@ -686,11 +691,11 @@ func (c *Client) rescue(ctx context.Context) (int, error) {
 }
 
 // Prune deletes the completed jobs older than KeepCompleted and the failed and cancelled ones older
-// than KeepFailed (by when they finished, on the Client's clock), in batches of 1000, and returns
+// than KeepFailed (by when they finished, on the Queue's clock), in batches of 1000, and returns
 // how many. The Service runs it once a minute; call it directly to prune at a moment of the
 // application's choosing. Several instances may prune at once: a row being deleted by one is
 // skipped by the others.
-func (c *Client) Prune(ctx context.Context) (int, error) {
+func (c *Queue) Prune(ctx context.Context) (int, error) {
 	now := c.now()
 	total := 0
 	for _, p := range []struct {
@@ -715,7 +720,7 @@ func (c *Client) Prune(ctx context.Context) (int, error) {
 	return total, nil
 }
 
-// Work runs, on the caller's goroutine and one at a time, every job that is due on the Client's
+// Work runs, on the caller's goroutine and one at a time, every job that is due on the Queue's
 // clock in the queues of Options.Queues, until none is due, and returns how many attempts it ran.
 // Before it looks it takes back the jobs whose lease ran out and enqueues the periodic jobs whose
 // period has come, as the Service does. The jobs a run enqueues are run too when they are due; a
@@ -727,7 +732,7 @@ func (c *Client) Prune(ctx context.Context) (int, error) {
 // some of the jobs first. Its attempts have the kind's timeout and no heartbeat. Cancelling ctx
 // cancels the running job, which is put back without counting the attempt, and Work returns the
 // count so far with ctx's error.
-func (c *Client) Work(ctx context.Context) (int, error) {
+func (c *Queue) Work(ctx context.Context) (int, error) {
 	if _, err := c.rescue(ctx); err != nil {
 		return 0, err
 	}
@@ -759,13 +764,13 @@ func (c *Client) Work(ctx context.Context) (int, error) {
 	}
 }
 
-func (c *Client) kindOf(name string) *kind {
+func (c *Queue) kindOf(name string) *kind {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.kinds[name]
 }
 
-func (c *Client) kindNamesLocked() []string {
+func (c *Queue) kindNamesLocked() []string {
 	names := make([]string, 0, len(c.kinds))
 	for n := range c.kinds {
 		names = append(names, n)
@@ -777,10 +782,10 @@ func (c *Client) kindNamesLocked() []string {
 // schemaBehind adds to a Postgres error that names a column or table this pgjobs needs and the
 // database lacks (42703, 42P01) what to do about it: the tables are at an older schema version,
 // since the service's own check runs only when it starts and Enqueue and Work do not check.
-func schemaBehind(c *Client, err error) error {
+func schemaBehind(c *Queue, err error) error {
 	var pe *pgconn.PgError
 	if errors.As(err, &pe) && (pe.Code == "42703" || pe.Code == "42P01") {
-		return fmt.Errorf("%w; the tables of %q may be at an older schema version than this pgjobs needs (%d): run pgmigrate.Run with Client.Migrations() before the app starts", err, c.table, len(c.q.migrations))
+		return fmt.Errorf("%w; the tables of %q may be at an older schema version than this pgjobs needs (%d): run pgmigrate.Run with Queue.Migrations() before the app starts", err, c.table, len(c.q.migrations))
 	}
 	return err
 }

@@ -3,9 +3,9 @@
 // random orders, and checks that what the database went through is a behaviour of the spec.
 //
 // It drives the queue only through what pgjobs exports, the way an application's own conformance
-// test can put pgjobs into its model as an actor: Client.Work on goroutines claims and runs, a
+// test can put pgjobs into its model as an actor: Queue.Work on goroutines claims and runs, a
 // handler held on a channel takes each step when told, Options.Clock makes a lease run out, and a
-// second Client with no kinds is a rescue alone (its Work takes back expired leases and claims
+// second Queue with no kinds is a rescue alone (its Work takes back expired leases and claims
 // nothing).
 package pgjobslease
 
@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -70,9 +71,9 @@ type rig struct {
 	table  string
 	fx     string
 	clk    *bitetest.Clock
-	c      *pgjobs.Client // runs the kind
-	rescue *pgjobs.Client // no kinds: its Work only takes back expired leases
-	id     pgjobs.ID
+	c      *pgjobs.Queue // runs the kind
+	rescue *pgjobs.Queue // no kinds: its Work only takes back expired leases
+	id     uuid.UUID
 	ctx    context.Context
 
 	started chan int
@@ -112,7 +113,7 @@ func newRig(t *testing.T) *rig {
 	if _, err := pool.Exec(ctx, `CREATE TABLE "`+r.fx+`" (job uuid NOT NULL, run int NOT NULL)`); err != nil {
 		t.Fatal(err)
 	}
-	k := pgjobs.Register(r.c, "held", r.handle, pgjobs.KindOptions{MaxAttempts: maxAttempts, Backoff: func(int) time.Duration { return 0 }})
+	k := r.c.Kind("held", r.handle, pgjobs.KindOptions{MaxAttempts: maxAttempts, Backoff: func(int) time.Duration { return 0 }})
 	e, err := k.Enqueue(ctx, pool, struct{}{})
 	if err != nil {
 		t.Fatal(err)
@@ -281,7 +282,7 @@ func (r *rig) step(action string, n int) {
 	case "Cancel":
 		r.cancel()
 	case "Heartbeat":
-		r.t.Skip("the run needs a heartbeat, which Client.Work does not send; it is checked by the model only")
+		r.t.Skip("the run needs a heartbeat, which Queue.Work does not send; it is checked by the model only")
 	case "BeginTx", "Fence", "Complete", "Commit", "RecordDone", "RecordError", "RecordSnooze", "Crash":
 		r.runStep(action, n)
 	default:
@@ -339,7 +340,7 @@ func (r *rig) runStep(action string, n int) {
 	r.observe(action)
 }
 
-// cancel calls Client.Cancel. One that returns at once is the model's Cancel; one that waits for a
+// cancel calls Queue.Cancel. One that returns at once is the model's Cancel; one that waits for a
 // transaction holding the row is left pending and recorded once that transaction ends (settle), as
 // the model, whose Cancel is not enabled while the row is held, takes it after the Commit or Crash.
 func (r *rig) cancel() {

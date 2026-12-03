@@ -225,22 +225,23 @@ The core parses no token. The [`jwt` module](../reference/jwt.md) is a verifier 
 import "github.com/nevindra/bites/modules/jwt"
 
 type Claims struct {
-	Subject string `json:"sub"`
-	Scope   string `json:"scope"`
+	Subject string     `json:"sub"`
+	Scope   jwt.Scopes `json:"scope"` // reads "a b" and ["a","b"]
 }
 
 v := jwt.New[Claims](jwt.Config{
-	Keys:     jwt.JWKS("https://id.example.com/.well-known/jwks.json", jwt.JWKSOptions{}),
-	Issuer:   "https://id.example.com",
-	Audience: "orders-api",
-	Clock:    app.Clock(),
+	Keys:      jwt.JWKS("https://id.example.com/.well-known/jwks.json", jwt.JWKSOptions{}),
+	Issuers:   []string{"https://id.example.com"},
+	Audiences: []string{"orders-api"},
+	Clock:     app.Clock(),
 })
 app.Provide(bites.BearerAuth(v.Verify))
 ```
 
 - **The key decides the algorithm.** A key is made with `jwt.HS256`, `jwt.RS256` or `jwt.ES256`, and a token whose header names another algorithm, `none` included, is refused before its signature is read.
 - **Keys rotate by `kid`.** `jwt.Keys(old, new)` holds a fixed set, and a token must name its key when there are several; `jwt.JWKS` fetches your identity provider's set on the first token, again after an hour, and when a token names a key it lacks, at most once a minute whatever clients send.
-- **The claims.** `exp` is required; `exp`, `nbf` and `iat` are checked on the app's clock with 30 seconds of leeway (`Leeway`), and `iss` and `aud` when `Issuer` and `Audience` are set. The payload is then decoded into your type.
+- **The claims.** `exp` is required; `exp`, `nbf` and `iat` are checked on the app's clock with 30 seconds of leeway (`Leeway`), and `iss` and `aud` when `Issuers` and `Audiences` are not empty: the token's `iss` must be one of the list and its `aud` must hold one of the other. Give both whenever the key set is shared with other services. The payload is then decoded into your type.
+- **Scopes.** Give the claim the type `jwt.Scopes` and a Policy asks `c.Scope.Has("orders:write")`, whether the provider sends `scope` as a string or `scp` as an array. Roles in a nested object (Keycloak's `realm_access.roles`) are a field of your own type. The module verifies tokens and does not issue them; a browser's sign-in is a session.
 - **The answers.** A bad, expired or foreign token is a 401 with `error="invalid_token"`; a key set endpoint that is down is a 500, logged, and clients keep their tokens.
 
 The `jwt` module uses the standard library's crypto and, for `JWKS`, `net/http`. Add it with `go get github.com/nevindra/bites/modules/jwt` (until the first release tags the modules, from inside the repository; see [the API documentation UI](./api-docs-ui.md) for the same caveat).
@@ -279,17 +280,16 @@ res, err := passwords.Check(ctx, string(in.Body.Password), user.PasswordHash)
 switch {
 case err != nil: // the stored value is damaged or not argon2id: log it, answer 500
 case !res.OK: // a wrong password is not an error: answer 401
-case res.Rehash: // right, but stored with weaker parameters: store passwords.Hash again
+case res.NewHash != "": // right, but stored with weaker parameters: store res.NewHash
 }
-
-// sign-in for an e-mail that has no account: take as long as a Check, then answer the same 401
-_, err = passwords.CheckNone(ctx, string(in.Body.Password))
 ```
 
+For an e-mail that has no account, pass `""` as the stored hash (a lookup that finds nothing gives you the zero value): the check takes as long as for a real account, is never OK, and you answer the same 401.
+
 - **A wrong password is `Result{}` and a nil error.** An error is always about the stored hash (`ErrMalformed`, `ErrUnsupported`), the input (`ErrTooLong`, `ErrEmpty`) or the context.
-- **The hash carries its parameters** (`$argon2id$v=19$m=65536,t=3,p=1$salt$key`), so keep it whole in one text column. When a release raises the parameters, `Rehash` is true for the old rows at the user's next sign-in and one `UPDATE` upgrades the row; there is no migration.
+- **The hash carries its parameters** (`$argon2id$v=19$m=65536,t=3,p=1$salt$key`), so keep it whole in one text column. When a release raises the parameters, `Check` hands back a `NewHash` for the old rows at the user's next sign-in and one `UPDATE` stores it; there is no migration. Users imported from another system (bcrypt, say) are read through `Hasher.Legacy`, a function that returns a `password.Verifier` for the hashes it knows, and they get a `NewHash` at their first sign-in too.
 - **Each hash takes about 70 ms and 64 MiB**, and a `Hasher` runs at most 4 at once (or `GOMAXPROCS`, when lower; the bound is fixed), so a flood of sign-ins is a queue and not an out-of-memory. Pass the request's context: a client that leaves stops waiting. Put a [rate limit](#limiting-requests) under the sign-in route, per account as well as per address.
-- **Do not skip the check for an account that does not exist.** An answer that is faster for an unknown e-mail tells an attacker who is registered. When the lookup finds no user, call `passwords.CheckNone(ctx, password)`: it takes as long as a `Check`, never reports OK, and you answer the same 401.
+- **Do not skip the check for an account that does not exist.** An answer that is faster for an unknown e-mail tells an attacker who is registered. When the lookup finds no user, call `passwords.Check(ctx, password, "")`: it takes as long as a `Check` against a real hash, never reports OK, and you answer the same 401.
 - **The password is its bytes.** It is not trimmed or Unicode-normalised, and a stored hash that asks for more than 128 MiB, 8 passes or 16 lanes is refused, since the column may have been written by someone else.
 
 ## Limiting requests
@@ -397,7 +397,7 @@ func addItem(ctx context.Context, in AddItem) (bites.OK[Cart], error) {
 	if err != nil {
 		return bites.OK[Cart]{}, err
 	}
-	return bites.OK[Cart]{Body: cart, Cookies: []bites.Cookie{cookie}}, nil
+	return bites.OK[Cart]{Body: cart, Cookies: []bites.SetCookie{cookie}}, nil
 }
 ```
 
@@ -462,14 +462,19 @@ logins := bites.NewSessions[Login](bites.SessionOptions{Keys: keys, Store: store
 
 Sessions are revoked at once, as with Postgres, so do not read them from replicas, and give the server `maxmemory-policy noeviction` (or room): a Redis that evicts signs users out. The application's own transaction cannot include a Redis write, so the atomic password change below is the Postgres store's.
 
-**A password change that must end the other sessions atomically runs `RevokeOthers` in the application's transaction:** give it a ctx made by `pgsession.WithTx`, and the sessions end when the transaction commits and not before, so a rollback leaves them alive. The session id stays hidden from your code:
+**A password change that must end the sessions atomically runs `DeleteOwner` in the application's transaction:** run it on `store.On(tx)`, a store bound to the transaction as a value, and the sessions end when the transaction commits and not before, so a rollback leaves them alive. A call on `store` itself runs on the pool, so forgetting the binding is a call you can see. The empty `keep` ends every session of the owner, this one too, so the handler signs the user in again with `Renew` once the transaction has committed:
 
 ```go
-tx, _ := pool.Begin(ctx)
-defer tx.Rollback(ctx)
-// UPDATE users SET password_hash = $1 WHERE id = $2, run on tx
-_, err := sess.RevokeOthers(pgsession.WithTx(ctx, tx))
-err = tx.Commit(ctx)
+err := pg.Tx(ctx, pool, pg.TxOptions{}, func(tx pg.DB) error {
+	// UPDATE users SET password_hash = $1 WHERE id = $2, run on tx
+	_, err := store.On(tx).DeleteOwner(ctx, in.S.Value.UserID, "")
+	return err
+})
+if err != nil {
+	return bites.NoContent{}, err
+}
+c, err := in.S.Renew(ctx, in.S.Value) // the caller is signed in again, with a new id
+return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
 ```
 
 ### A sliding session

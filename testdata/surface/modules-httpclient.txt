@@ -19,18 +19,41 @@ field Options.NoTraceparent bool
 field Options.Retry Retry
 field Options.Timeout time.Duration
 field Options.Transport http.RoundTripper
+field Problem.Detail string
+field Problem.Errors []ProblemField
+field Problem.Instance string
+field Problem.Raw json.RawMessage
+field Problem.RequestID string
+field Problem.Status int
+field Problem.Title string
+field Problem.Type string
+field ProblemField.Location string
+field ProblemField.Message string
 field Retry.BaseDelay time.Duration
 field Retry.MaxAttempts int
 field Retry.MaxDelay time.Duration
+field StatusError.Header http.Header
+field StatusError.Method string
+field StatusError.Problem Problem
+field StatusError.Status int
+field StatusError.URL string
 func Idempotent(ctx context.Context, idempotent bool) context.Context
+func JSON[Out any](c Doer, req *http.Request) (Out, error)
 func New(o Options) *Client
+func NewJSONRequest(ctx context.Context, method, url string, v any) (*http.Request, error)
 method Client.CloseIdleConnections func()
 method Client.Do func(req *http.Request) (*http.Response, error)
+method Doer.Do func(*http.Request) (*http.Response, error)
 method Error.Error func() string
 method Error.Unwrap func() error
+method StatusError.Error func() string
 type Client struct
+type Doer interface
 type Error struct
 type Options struct
+type Problem struct
+type ProblemField struct
 type Reason string
 type Retry struct
+type StatusError struct
 var ErrResponseTooLarge

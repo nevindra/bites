@@ -25,7 +25,7 @@ func TestAFailedAttemptIsTriedAgainAfterAnExponentialBackoffWithJitterOnTheTestC
 	clk := bitetest.NewClock()
 	c := w.client(pgjobs.Options{Clock: clk})
 	var attempts []int
-	k := pgjobs.Register(c, "flaky", func(_ context.Context, job pgjobs.Job[mail]) error {
+	k := c.Kind("flaky", func(_ context.Context, job pgjobs.Job[mail]) error {
 		attempts = append(attempts, job.Attempt)
 		return fmt.Errorf("boom %d", job.Attempt)
 	})
@@ -69,7 +69,7 @@ func TestAKindsOwnBackoffReplacesTheDefault(t *testing.T) {
 	w := newWorld(t)
 	clk := bitetest.NewClock()
 	c := w.client(pgjobs.Options{Clock: clk})
-	k := pgjobs.Register(c, "flaky", func(context.Context, pgjobs.Job[mail]) error { return errors.New("no") },
+	k := c.Kind("flaky", func(context.Context, pgjobs.Job[mail]) error { return errors.New("no") },
 		pgjobs.KindOptions{Backoff: func(attempt int) time.Duration { return time.Duration(attempt) * 10 * time.Minute }})
 	e := enqueue(t, k, w.pool, mail{})
 	work(t, c)
@@ -84,7 +84,7 @@ func TestASnoozedJobRunsAgainAfterItsTimeWithoutCountingAnAttempt(t *testing.T) 
 	clk := bitetest.NewClock()
 	c := w.client(pgjobs.Options{Clock: clk})
 	var seen []int
-	k := pgjobs.Register(c, "wait-upload", func(_ context.Context, job pgjobs.Job[mail]) error {
+	k := c.Kind("wait-upload", func(_ context.Context, job pgjobs.Job[mail]) error {
 		seen = append(seen, job.Attempt)
 		if len(seen) < 3 {
 			return pgjobs.Snooze(5 * time.Minute)
@@ -114,7 +114,7 @@ func TestANegativeSnoozeIsAFailedAttemptNamingTheMistake(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{})
-	k := pgjobs.Register(c, "s", func(context.Context, pgjobs.Job[mail]) error { return pgjobs.Snooze(-time.Second) })
+	k := c.Kind("s", func(context.Context, pgjobs.Job[mail]) error { return pgjobs.Snooze(-time.Second) })
 	e := enqueue(t, k, w.pool, mail{})
 	work(t, c)
 	if r := get(t, c, e.ID); r.Attempt != 1 || !strings.Contains(r.LastError, "pgjobs.Snooze(-1s): a snooze is a time to wait") {
@@ -126,7 +126,7 @@ func TestFailFailsTheJobAtOnceWithItsError(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{})
-	k := pgjobs.Register(c, "send", func(context.Context, pgjobs.Job[mail]) error {
+	k := c.Kind("send", func(context.Context, pgjobs.Job[mail]) error {
 		return fmt.Errorf("sending: %w", pgjobs.Fail(errors.New("no such mailbox")))
 	})
 	e := enqueue(t, k, w.pool, mail{})
@@ -144,7 +144,7 @@ func TestAJobIsKeptAsFailedWithItsLastErrorAfterItsLastAttempt(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{})
-	k := pgjobs.Register(c, "send", func(_ context.Context, job pgjobs.Job[mail]) error {
+	k := c.Kind("send", func(_ context.Context, job pgjobs.Job[mail]) error {
 		return fmt.Errorf("try %d of %d failed", job.Attempt, job.MaxAttempts)
 	}, pgjobs.KindOptions{MaxAttempts: 5, Backoff: func(int) time.Duration { return 0 }})
 	e := enqueue(t, k, w.pool, mail{}, pgjobs.EnqueueOptions{MaxAttempts: 3})
@@ -172,7 +172,7 @@ func TestAUniqueKeyMakesASecondEnqueueANoOpOnlyWhileTheJobIsAvailableOrRunning(t
 	key := pgjobs.EnqueueOptions{UniqueKey: "file-42"}
 	var inRun pgjobs.Enqueued
 	var k *pgjobs.Kind[string]
-	k = pgjobs.Register(c, "text", func(ctx context.Context, job pgjobs.Job[string]) error {
+	k = c.Kind("text", func(ctx context.Context, job pgjobs.Job[string]) error {
 		switch job.Args {
 		case "running":
 			inRun = enqueue(t, k, w.pool, "while running", key)
@@ -181,7 +181,7 @@ func TestAUniqueKeyMakesASecondEnqueueANoOpOnlyWhileTheJobIsAvailableOrRunning(t
 		}
 		return nil
 	})
-	other := pgjobs.Register(c, "thumbnail", func(context.Context, pgjobs.Job[string]) error { return nil })
+	other := c.Kind("thumbnail", func(context.Context, pgjobs.Job[string]) error { return nil })
 
 	// Available: a due job, and a job waiting for its time.
 	first := enqueue(t, k, w.pool, "running", key)
@@ -226,7 +226,7 @@ func TestAUniqueKeyHoldsAcrossTransactionsThatEnqueueAtOnce(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{})
-	k := pgjobs.Register(c, "text", func(context.Context, pgjobs.Job[int]) error { return nil })
+	k := c.Kind("text", func(context.Context, pgjobs.Job[int]) error { return nil })
 	const n = 8
 	stored := make(chan bool, n)
 	start := make(chan struct{})
@@ -268,7 +268,7 @@ func TestPriorityAndRunTimeOrderTheJobsOfAQueue(t *testing.T) {
 	clk := bitetest.NewClock()
 	c := w.client(pgjobs.Options{Clock: clk})
 	var order []string
-	k := pgjobs.Register(c, "p", func(_ context.Context, job pgjobs.Job[string]) error { order = append(order, job.Args); return nil })
+	k := c.Kind("p", func(_ context.Context, job pgjobs.Job[string]) error { order = append(order, job.Args); return nil })
 	enqueue(t, k, w.pool, "low", pgjobs.EnqueueOptions{Priority: -5})
 	enqueue(t, k, w.pool, "plain")
 	enqueue(t, k, w.pool, "urgent", pgjobs.EnqueueOptions{Priority: 10})

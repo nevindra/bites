@@ -86,7 +86,70 @@ CloseIdleConnections closes the idle connections of the Transport, when it has t
 func Idempotent(ctx context.Context, idempotent bool) context.Context
 ```
 
-Idempotent declares whether repeating the requests made with the returned context does the work once. A request that was sent is repeated only when it is idempotent. Without a declaration it is when it has the `Idempotency-Key` header (`Options.IdempotencyHeader`), or its method is `GET`, `HEAD`, `OPTIONS` or `TRACE`, which is the set `net/http` repeats itself; `PUT` and `DELETE` are not, though RFC 9110 calls them idempotent: an API whose `PUT` appends is not, and a `DELETE` repeated after it worked answers 404, so the caller who knows its API declares them. `Idempotent(ctx, true)` makes a request repeatable, `Idempotent(ctx, false)` makes a `GET` that has an effect not, and a declaration wins over the method and over the header. It does not matter for a request that was not sent: that is repeated whatever it is. `net/http` also writes some requests again on its own when a reused connection turns out dead (a `GET`, `HEAD`, `OPTIONS` or `TRACE`, or any request with an `Idempotency-Key` or `X-Idempotency-Key` header): for an idempotent request that is let be and logged (`httpclient: the transport sent the request again on a new connection`); for one that is not, the second write is refused before a complete head leaves, and the call fails with `Sent` true and the reason `sent_not_idempotent`.
+Idempotent is the one way to declare it, since `Do` and `JSON` take a request and nothing beside it, so the declaration rides its context. It declares whether repeating the requests made with the returned context does the work once. A request that was sent is repeated only when it is idempotent. Without a declaration it is when it has the `Idempotency-Key` header (`Options.IdempotencyHeader`), or its method is `GET`, `HEAD`, `OPTIONS` or `TRACE`, which is the set `net/http` repeats itself; `PUT` and `DELETE` are not, though RFC 9110 calls them idempotent: an API whose `PUT` appends is not, and a `DELETE` repeated after it worked answers 404, so the caller who knows its API declares them. `Idempotent(ctx, true)` makes a request repeatable, `Idempotent(ctx, false)` makes a `GET` that has an effect not, and a declaration wins over the method and over the header. It does not matter for a request that was not sent: that is repeated whatever it is. `net/http` also writes some requests again on its own when a reused connection turns out dead (a `GET`, `HEAD`, `OPTIONS` or `TRACE`, or any request with an `Idempotency-Key` or `X-Idempotency-Key` header): for an idempotent request that is let be and logged (`httpclient: the transport sent the request again on a new connection`); for one that is not, the second write is refused before a complete head leaves, and the call fails with `Sent` true and the reason `sent_not_idempotent`.
+
+### `httpclient.JSON`
+
+```go
+func JSON[Out any](c Doer, req *http.Request) (Out, error)
+```
+
+JSON makes the call with `c` and decodes the body of a 2xx response into `Out`: the typed call beside `Client.Do` ([ADR 0097](../adr/0097-an-outbound-http-client-is-a-module-whose-every-failure-says-whether-the-request-was-sent.md)). It sets `Accept: application/json` on a copy of the request when it has none, closes the response, and returns the decoded `Out` for a 2xx (a 204, a 205 or an empty body is the zero `Out`, so a call that answers nothing is `JSON[struct{}]`); a `*StatusError` for any other status, a 3xx included; the `*Error` of `Do`, unchanged, when no response came; and an error naming the method, the URL and `Out` when the body is not JSON of `Out`, or an error wrapping `ErrResponseTooLarge` when it is over `Options.MaxResponseBody`. The request's own context bounds the whole call. A nil `Doer` panics, `httpclient.JSON: the Doer is nil`, naming `httpclient.New`.
+
+### `httpclient.NewJSONRequest`
+
+```go
+func NewJSONRequest(ctx context.Context, method, url string, v any) (*http.Request, error)
+```
+
+NewJSONRequest returns a request whose body is `v` as JSON, with `Content-Type: application/json` and a `GetBody`, so the client can send it again after a failure that allows it. A nil `v` is no body. A `v` that cannot be marshalled is an error naming its type.
+
+### `httpclient.Doer`
+
+```go
+type Doer interface {
+	Do(*http.Request) (*http.Response, error)
+}
+```
+
+Doer is what `JSON` calls: the one method of `*Client`, so a `*Client` fits, and so does a fake in a test. Its `Do` has the contract of `Client.Do`.
+
+### `httpclient.StatusError`
+
+```go
+type StatusError struct {
+	Method, URL string
+	Status      int
+	Problem     Problem
+	Header      http.Header
+}
+```
+
+StatusError is what `JSON` returns for a response whose status is not 2xx; find it with `errors.As`. `Method` and `URL` are the request's (the scheme, host and path, with no query or credentials, as in `Error`), `Status` is the response's status, `Header` its header (for `Retry-After`). `Problem` is the problem+json body of the answer, the zero value for a response that is not `application/problem+json`, whose `Raw` is then nil: the status is the answer. Its text is `httpclient: GET https://host/path: 404 Not Found: <detail> (request_id r-9)`.
+
+### `httpclient.Problem`
+
+```go
+type Problem struct {
+	Type, Title string
+	Status      int
+	Detail      string
+	Instance    string
+	RequestID   string
+	Errors      []ProblemField
+	Raw         json.RawMessage
+}
+```
+
+Problem is the problem+json body of an error answer as a bites service writes it ([ADR 0012](../adr/0012-client-errors-are-400-problem-json.md)); a member the answer lacks is the zero value. `Detail` says what went wrong, `RequestID` is the server's `request_id` to quote to whoever runs the service, `Errors` lists the fields of a 400 with their wire-name locations, and `Raw` holds the whole body for the members the type does not name (a code, or the fields of `bites.WithMembers`).
+
+### `httpclient.ProblemField`
+
+```go
+type ProblemField struct{ Location, Message string }
+```
+
+ProblemField is one entry of `Problem.Errors`: `Location` is a wire-name path such as `body.amount` or `query.limit`, `Message` says what was expected there.
 
 ### `httpclient.Error`
 

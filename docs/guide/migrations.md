@@ -4,7 +4,7 @@
 
 **Reference:** [`migrate`](../reference/migrate.md), [`pgmigrate`](../reference/pgmigrate.md) · **Design:** [Migrations](../design/migrations.md)
 
-The core describes a migration ([`migrate`](../reference/migrate.md)) and the module `github.com/nevindra/bites/modules/pgmigrate` applies migrations on Postgres ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)). The modules that keep tables give theirs: `pgjobs.Client.Migrations`, `pgsession.Store.Migrations` and `pgratelimit.Store.Migrations`.
+The core describes a migration ([`migrate`](../reference/migrate.md)) and the module `github.com/nevindra/bites/modules/pgmigrate` applies migrations on Postgres ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)). The modules that keep tables give theirs: `pgjobs.Queue.Migrations`, `pgsession.Store.Migrations` and `pgratelimit.Store.Migrations`.
 
 ## Your own tables
 

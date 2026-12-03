@@ -1,8 +1,8 @@
-// Package otel records a server span of OpenTelemetry for each request of a bites app, as an
+// Package otelbites records a server span of OpenTelemetry for each request of a bites app, as an
 // Observer (ADR 0051) in a module apart from the core (ADR 0063, ADR 0070), which keeps the
 // OpenTelemetry API out of every application that does not import it.
 //
-//	app := bites.New(bites.WithObserver(otel.Tracing(otel.Config{TracerProvider: tp}), bites.AccessLog()))
+//	app := bites.New(bites.WithObserver(otelbites.Tracing(otelbites.Config{TracerProvider: tp}), bites.AccessLog()))
 //
 // Start reads the caller's W3C trace context (ADR 0059): the trace the core read when the app has
 // WithTraceContext, or else the request's traceparent and tracestate headers. It starts a server
@@ -13,9 +13,13 @@
 // HTTP attributes of the OpenTelemetry semantic conventions (method, route, status, sizes),
 // records a 5xx and a panic as an error and an abandoned request as an event, and ends the span.
 //
+// The package is named otelbites and lives in modules/otel, so an application that sets up the SDK
+// imports go.opentelemetry.io/otel under its own name and this one under its own, with no alias
+// (ADR 0063).
+//
 // It depends on go.opentelemetry.io/otel and go.opentelemetry.io/otel/trace, v1.47.0. The SDK
 // that exports spans is the application's choice, given as Config.TracerProvider.
-package otel
+package otelbites
 
 import (
 	"context"
@@ -38,6 +42,17 @@ type Config struct {
 	// the global provider left as OpenTelemetry's no-op, no span is recorded and the request's
 	// trace is left as the core read it.
 	TracerProvider trace.TracerProvider
+	// Skip, when not nil, is asked at the start of every request and a request it returns true
+	// for gets no span: no work is done for it and its trace is left as the core read it. It sees
+	// what is known before the router has run, the method, the path and the headers, not the
+	// route, so match a probe or a metrics scrape by path:
+	//
+	//	Skip: func(r bites.Request) bool { return r.Path() == "/metrics" || r.Path() == "/healthz" }
+	//
+	// Nil records a span for every request the app observes. The health and readiness answers
+	// of WithHealth are never observed, so they need no Skip. It runs on every request: keep it a
+	// comparison, not a lookup.
+	Skip func(bites.Request) bool
 }
 
 // Tracing returns the Observer that records a server span for each request. Give it to
@@ -49,12 +64,17 @@ func Tracing(cfg Config) bites.Observer {
 	if tp == nil {
 		tp = gotel.GetTracerProvider()
 	}
-	return &tracing{tracer: tp.Tracer(ScopeName)}
+	return &tracing{tracer: tp.Tracer(ScopeName), skip: cfg.Skip}
 }
 
 type tracing struct {
 	tracer trace.Tracer
+	skip   func(bites.Request) bool
 }
+
+// skipped marks the context of a request Config.Skip passed over, so End leaves alone any span the
+// context may carry from elsewhere.
+type skipped struct{}
 
 // The attribute keys of the OpenTelemetry semantic conventions for HTTP servers (stable since
 // v1.23.0), written out so the module does not follow the semconv package's renames.
@@ -85,6 +105,9 @@ func knownMethod(m string) bool {
 }
 
 func (o *tracing) Start(ctx context.Context, req bites.Request) context.Context {
+	if o.skip != nil && o.skip(req) {
+		return context.WithValue(ctx, skipped{}, true)
+	}
 	parent, ok := bites.TraceFrom(ctx)
 	if !ok {
 		parent, ok = bites.ParseTraceparent(req.Header("traceparent"))
@@ -142,6 +165,9 @@ func (o *tracing) Start(ctx context.Context, req bites.Request) context.Context 
 }
 
 func (o *tracing) End(ctx context.Context, req bites.Request, out bites.Outcome) {
+	if ctx.Value(skipped{}) != nil {
+		return
+	}
 	span := trace.SpanFromContext(ctx)
 	if !span.IsRecording() {
 		span.End()

@@ -19,12 +19,13 @@ import (
 	"github.com/nevindra/bites/internal/clock"
 	"github.com/nevindra/bites/internal/memconn"
 	"github.com/nevindra/bites/internal/ws"
+	"github.com/nevindra/bites/realtime"
 )
 
 // BenchmarkExploreStreams measures the streaming and body-heavy paths over memory on the real
-// clock, to find where the framework's own CPU goes: WebSocket echo, bites.Topic fan-out, bites.SSE, bites.Upload
-// and bites.Form, and the upgrade itself. There is no Multipart[T] and no Broker in this tree, so the
-// multipart rows use bites.Upload and the fan-out rows use Topic.
+// clock, to find where the framework's own CPU goes: WebSocket echo, realtime.Topics fan-out, bites.Events[string], bites.Upload
+// and a urlencoded Form section, and the upgrade itself. The multipart rows use bites.Upload, as
+// they did when the tree had no multipart Form, and the fan-out rows use Topic.
 
 type (
 	exploreEchoIn  struct{ Text string }
@@ -183,7 +184,7 @@ type exploreForm20 struct {
 	F1, F2                         float64
 }
 
-type exploreFormIn struct{ Body bites.Form[exploreForm20] }
+type exploreFormIn struct{ Form exploreForm20 }
 
 func BenchmarkExploreStreams(b *testing.B) {
 	// 1. WebSocket echo, one Socket.
@@ -192,12 +193,14 @@ func BenchmarkExploreStreams(b *testing.B) {
 			b.Run(fmt.Sprintf("ws_echo_%s/%dB", mode, size), func(b *testing.B) {
 				ln, stop := exploreApp(b, func(a *bites.App) {
 					if mode == "bytes" {
-						a.WebSocket("/ws", func(_ context.Context, _ exploreNoIn, s *bites.Socket[[]byte]) (bites.Inbox[[]byte], error) {
-							return bites.Inbox[[]byte]{OnMessage: func(_ context.Context, m []byte) error { return s.Send(m) }}, nil
+						a.WebSocket("/ws", func(_ context.Context, _ exploreNoIn, s *bites.Socket[[]byte]) (bites.Inbox[[]byte, []byte], error) {
+							return bites.Inbox[[]byte, []byte]{OnMessage: func(_ context.Context, _ *bites.Socket[[]byte], m []byte) error { return s.Send(m) }}, nil
 						}, bites.MaxMessage(1<<20))
 					} else {
-						a.WebSocket("/ws", func(_ context.Context, _ exploreNoIn, s *bites.Socket[exploreEchoOut]) (bites.Inbox[exploreEchoIn], error) {
-							return bites.Inbox[exploreEchoIn]{OnMessage: func(_ context.Context, m exploreEchoIn) error { return s.Send(exploreEchoOut{Text: m.Text}) }}, nil
+						a.WebSocket("/ws", func(_ context.Context, _ exploreNoIn, s *bites.Socket[exploreEchoOut]) (bites.Inbox[exploreEchoOut, exploreEchoIn], error) {
+							return bites.Inbox[exploreEchoOut, exploreEchoIn]{OnMessage: func(_ context.Context, _ *bites.Socket[exploreEchoOut], m exploreEchoIn) error {
+								return s.Send(exploreEchoOut{Text: m.Text})
+							}}, nil
 						}, bites.MaxMessage(1<<20))
 					}
 				})
@@ -234,14 +237,14 @@ func BenchmarkExploreStreams(b *testing.B) {
 		}
 	}
 
-	// 2. bites.Topic fan-out.
+	// 2. realtime.Topics fan-out.
 	for _, subs := range []int{10, 100, 1000} {
 		b.Run(fmt.Sprintf("topic_publish/%dsubs", subs), func(b *testing.B) {
-			var topic bites.Topic[exploreEchoOut]
+			topic := realtime.NewTopics[exploreEchoOut]("t.", realtime.NewLocalBroker(), realtime.TopicsOptions[exploreEchoOut]{})
 			ln, stop := exploreApp(b, func(a *bites.App) {
-				a.WebSocket("/ws", func(_ context.Context, _ exploreNoIn, s *bites.Socket[exploreEchoOut]) (bites.Inbox[exploreEchoIn], error) {
-					topic.Subscribe(s)
-					return bites.Inbox[exploreEchoIn]{}, nil
+				a.WebSocket("/ws", func(_ context.Context, _ exploreNoIn, s *bites.Socket[exploreEchoOut]) (bites.Inbox[exploreEchoOut, exploreEchoIn], error) {
+					topic.Subscribe("k", s)
+					return bites.Inbox[exploreEchoOut, exploreEchoIn]{}, nil
 				})
 			})
 			defer stop()
@@ -261,12 +264,12 @@ func BenchmarkExploreStreams(b *testing.B) {
 				}()
 				defer c.Close()
 			}
-			for topic.Len() < subs {
+			for topic.Len("k") < subs {
 				runtime.Gosched()
 			}
 			msg := exploreEchoOut{Text: "hello"}
 			perMsg := int64(2 + len(`{"text":"hello"}`))
-			if err := topic.Publish(msg); err != nil {
+			if err := topic.Publish("k", msg); err != nil {
 				b.Fatal(err)
 			}
 			for got.Load() < perMsg*int64(subs) {
@@ -277,7 +280,7 @@ func BenchmarkExploreStreams(b *testing.B) {
 			b.ResetTimer()
 			var sent int64
 			for b.Loop() {
-				topic.Publish(msg)
+				topic.Publish("k", msg)
 				sent++
 				for got.Load() < sent*perMsg*int64(subs) {
 					runtime.Gosched()
@@ -288,17 +291,17 @@ func BenchmarkExploreStreams(b *testing.B) {
 		})
 	}
 
-	// 3. bites.SSE and Events.
+	// 3. bites.Events[string] and Events.
 	const evN = 1000
 	for _, tc := range []struct {
 		name string
 		reg  func(a *bites.App)
 	}{
 		{"sse_small", func(a *bites.App) {
-			a.Get("/feed", func(_ context.Context, _ exploreNoIn) (bites.SSE, error) {
-				return bites.SSE{Func: func(_ context.Context, e bites.EventWriter) error {
+			a.Get("/feed", func(_ context.Context, _ exploreNoIn) (bites.Events[string], error) {
+				return bites.Events[string]{Send: func(_ context.Context, e bites.EventSender[string]) error {
 					for range evN {
-						if err := e.Send(bites.Event{ID: "42", Name: "tick", Data: "a line of 30 bytes of event data"}); err != nil {
+						if err := e.SendEvent(bites.Event{ID: "42", Name: "tick"}, "a line of 30 bytes of event data"); err != nil {
 							return err
 						}
 					}
@@ -308,7 +311,7 @@ func BenchmarkExploreStreams(b *testing.B) {
 		}},
 		{"events_small", func(a *bites.App) {
 			a.Get("/feed", func(_ context.Context, _ exploreNoIn) (bites.Events[feedTick], error) {
-				return bites.Events[feedTick]{Func: func(_ context.Context, e bites.EventSender[feedTick]) error {
+				return bites.Events[feedTick]{Send: func(_ context.Context, e bites.EventSender[feedTick]) error {
 					for i := range int64(evN) {
 						if err := e.SendEvent(bites.Event{ID: "42", Name: "tick"}, feedTick{N: i, Room: "lobby", OK: true}); err != nil {
 							return err
@@ -320,7 +323,7 @@ func BenchmarkExploreStreams(b *testing.B) {
 		}},
 		{"events_2KiB", func(a *bites.App) {
 			a.Get("/feed", func(_ context.Context, _ exploreNoIn) (bites.Events[exploreStruct2K], error) {
-				return bites.Events[exploreStruct2K]{Func: func(_ context.Context, e bites.EventSender[exploreStruct2K]) error {
+				return bites.Events[exploreStruct2K]{Send: func(_ context.Context, e bites.EventSender[exploreStruct2K]) error {
 					for i := range int64(evN) {
 						if err := e.SendEvent(bites.Event{ID: "42", Name: "tick"}, exploreBig(i)); err != nil {
 							return err
@@ -423,7 +426,7 @@ func BenchmarkExploreStreams(b *testing.B) {
 		})
 	}
 
-	// 6. bites.Form with 20 fields.
+	// 6. A Form section with 20 fields.
 	b.Run("form_20fields", func(b *testing.B) {
 		ln, stop := exploreApp(b, func(a *bites.App) {
 			a.Post("/form", func(_ context.Context, in exploreFormIn) (bites.Text, error) {
@@ -439,8 +442,8 @@ func BenchmarkExploreStreams(b *testing.B) {
 	// 7. The upgrade itself.
 	b.Run("ws_upgrade_open_close", func(b *testing.B) {
 		ln, stop := exploreApp(b, func(a *bites.App) {
-			a.WebSocket("/ws", func(_ context.Context, _ exploreNoIn, s *bites.Socket[[]byte]) (bites.Inbox[[]byte], error) {
-				return bites.Inbox[[]byte]{}, nil
+			a.WebSocket("/ws", func(_ context.Context, _ exploreNoIn, s *bites.Socket[[]byte]) (bites.Inbox[[]byte, []byte], error) {
+				return bites.Inbox[[]byte, []byte]{}, nil
 			})
 		})
 		defer stop()

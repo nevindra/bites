@@ -155,7 +155,7 @@ func newRig(t *testing.T, cfg spectest.Config) *rig {
 func (r *rig) handle(_ context.Context, in payIn) (bites.Created[payOut], error) {
 	run := in.Header.XRun
 	if run == 0 {
-		return bites.Created[payOut]{Body: payOut{Run: 0}}, nil
+		return bites.Created[payOut]{Body: payOut{Run: 0}, Location: "/pay/0"}, nil
 	}
 	r.entered <- run
 	var o string
@@ -166,9 +166,9 @@ func (r *rig) handle(_ context.Context, in payIn) (bites.Created[payOut], error)
 	}
 	switch o {
 	case "ok":
-		return bites.Created[payOut]{Body: payOut{Run: run}}, nil
+		return bites.Created[payOut]{Body: payOut{Run: run}, Location: "/pay/1"}, nil
 	case "large":
-		return bites.Created[payOut]{Body: payOut{Run: run, Pad: strings.Repeat("x", 3*maxAnswer)}}, nil
+		return bites.Created[payOut]{Body: payOut{Run: run, Pad: strings.Repeat("x", 3*maxAnswer)}, Location: "/pay/1"}, nil
 	case "panic":
 		panic("the handler panics, as the model's fail step says")
 	}

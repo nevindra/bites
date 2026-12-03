@@ -9,6 +9,7 @@ import (
 	_ "image/jpeg" // see above
 	_ "image/png"  // see above
 	"io"
+	"math"
 	"reflect"
 	"strconv"
 	"strings"
@@ -22,34 +23,32 @@ import (
 	"github.com/nevindra/bites/internal/wire"
 )
 
-// Multipart is a Body read as multipart/form-data and decoded into T before the handler runs
-// (ADR 0044). T is a struct whose fields are the form's fields: a text field is decoded exactly
-// like a Form field (ADR 0042), and a file field is a FormFile, an Opt of one, or a slice of one.
+// FormFile is one file received in a multipart form: the type of a file field of an Input's Form
+// section, or the type a named struct embeds when the field must say what it accepts. A Form that
+// holds a file field is read as multipart/form-data, and its text fields are decoded exactly like
+// a urlencoded Form's (ADR 0042, ADR 0044); a file field is a FormFile, an Opt of one, or a slice
+// of one:
 //
 //	type NewListing struct {
-//		Body bites.Multipart[struct {
+//		Form struct {
 //			Title   bites.NonEmpty
 //			Cover   Photo            // exactly one file, required
-//			Gallery []Photo          // zero or more files under one name
+//			Gallery Photos           // zero or more files under one name: []Photo with Items
 //			Floor   bites.Opt[Photo] // at most one file
-//		}]
+//		}
 //	}
 //
-// Choose Upload instead when the handler must see the bytes while they arrive (a file larger than
-// it can keep, a signature checked on the way); choose Multipart when it wants the fields and the
-// files together as values. A Multipart route must be given MaxBody, on the route or on a group
-// above it; the most a route may receive is the application's decision, so there is no default and
-// a route without one is refused at Registration. A mistake is located as body.title, a list
-// element as body.tags[1], a file as body.cover. Every FormFile in Value is valid only while the
-// handler runs.
-type Multipart[T any] struct {
-	// Value is the form decoded into T.
-	Value T
-}
-
-// FormFile is one file received in a Multipart body. It is the type of a file field, or the
-// type a named struct embeds when the field must say what it accepts. Three methods on that type
-// state what a file must be, and each is checked on the file's content, never on the file name or
+// The route's MaxBody is derived at Registration from the form: the MaxSize of every file (times
+// the Items maximum of a list of files), Limits.MaxFormBytes for its text, and 1 KiB of framing
+// for each of its MaxParts parts; the start-up log states the number. A MaxBody given to the route
+// or a group above it that is smaller is refused, naming the derived number. A file type with no
+// MaxSize, or a list of files whose type has no Items, leaves nothing to derive from, so such a
+// route must be given MaxBody. Choose Upload instead when the handler must see the bytes while
+// they arrive (a file larger than it can keep, a signature checked on the way); choose a Form when
+// it wants the fields and the files together as values. A mistake is located as body.title, a list
+// element as body.tags[1], a file as body.cover.
+//
+// Three methods on a file type state what a file must be, and each is checked on the file's content, never on the file name or
 // the media type the client sent, which are data and can lie:
 //
 //   - Accept() []string lists the media types the content may be (image/png, image/*). The first
@@ -71,7 +70,7 @@ type Multipart[T any] struct {
 // A file that breaks a rule is a 400 at its field (body.cover) saying what was found; one over
 // MaxSize is a 413. A file whose content is not allowed stops being read after its first 32 KiB,
 // so a 2 GiB file of the wrong type costs 32 KiB. A bare FormFile accepts any type and is bounded
-// by the route's MaxBody.
+// by the route's MaxBody, which the route must then be given.
 //
 // A FormFile is valid only while the handler runs. Once it has returned, Open and every reader
 // from it fail with ErrUploadClosed, whether the file lives in memory or on disk, so a goroutine
@@ -126,6 +125,7 @@ type fileSpec struct {
 	elem    reflect.Type // F, the field's file type
 	accept  []string     // lower-cased media types the type allows; nil when any
 	maxSize int64        // most bytes; 0 when the type does not say (MaxBody alone)
+	items   *wire.Items  // a list of files: its type's Items bound, nil when it has none
 	dims    *Dimensions  // pixel bounds of an image; nil when the type does not say
 	flagOff uintptr      // Opt: where the presence flag is, relative to the section
 	valOff  uintptr      // Opt: where the file is, relative to the section
@@ -172,6 +172,28 @@ func holdsFile(t reflect.Type, seen map[reflect.Type]bool) bool {
 	return false
 }
 
+// formHoldsFile reports whether the Form section t is read as multipart: a field holds a file type,
+// or is a type another framework uses for a file ([]byte, *multipart.FileHeader, io.Reader), which
+// the multipart compile refuses with the sentence that says what to use instead.
+func formHoldsFile(t reflect.Type) bool {
+	if holdsFile(t, map[reflect.Type]bool{}) {
+		return true
+	}
+	for i := range t.NumField() {
+		ft := t.Field(i).Type
+		if k, elem, _, _ := wire.PresenceOf(ft); k == wire.Optional {
+			ft = elem
+		}
+		if foreignFileType(ft) {
+			return true
+		}
+		if t.Field(i).Anonymous && ft.Kind() == reflect.Struct && formHoldsFile(ft) {
+			return true
+		}
+	}
+	return false
+}
+
 // firstFile returns the Go path of the first file field inside t, or "".
 func firstFile(path string, t reflect.Type, seen map[reflect.Type]bool) string {
 	if isFormFileType(t) {
@@ -197,32 +219,6 @@ func firstFile(path string, t reflect.Type, seen map[reflect.Type]bool) string {
 	return ""
 }
 
-func isMultipart(t reflect.Type) bool { return isOwn(t, "Multipart[") }
-
-// containsMultipart reports whether t is, or holds at any depth, a Multipart.
-func containsMultipart(t reflect.Type, seen map[reflect.Type]bool) bool {
-	if isMultipart(t) {
-		return true
-	}
-	if seen[t] {
-		return false
-	}
-	seen[t] = true
-	switch t.Kind() {
-	case reflect.Pointer, reflect.Slice, reflect.Array:
-		return containsMultipart(t.Elem(), seen)
-	case reflect.Map:
-		return containsMultipart(t.Key(), seen) || containsMultipart(t.Elem(), seen)
-	case reflect.Struct:
-		for i := range t.NumField() {
-			if containsMultipart(t.Field(i).Type, seen) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 const (
 	msgFileNeedsName   = "a file part needs a filename"
 	msgTextSentAsFile  = "a text field was sent as a file"
@@ -231,29 +227,95 @@ const (
 	fileHeaderSentence = "(bites has no multipart.FileHeader; FormFile.Open returns the reader)"
 )
 
-// multipartBody compiles a Multipart[T] Body: T becomes a
-// section whose location prefix is body, with files beside the text.
-func (c *compiler) multipartBody(goPath string, t reflect.Type, off uintptr) (*bodyPlan, error) {
-	vt := t.Field(0).Type
-	if vt.Kind() != reflect.Struct {
-		return nil, refusalf("%s is a Multipart of %s, but a Multipart wraps a struct whose fields are the form fields and files", goPath, typeLabel(vt))
-	}
-	if k, _, _, _ := wire.PresenceOf(vt); k != wire.None {
-		return nil, refusalf("%s is a Multipart of %s, but a Multipart wraps a struct whose fields are the form fields and files", goPath, typeLabel(vt))
-	}
-	if !c.cfg.maxBodySet {
-		return nil, refusalf("%s has no MaxBody: how much a route may receive is the application's decision (an avatar wants 2 MiB, a video 2 GiB), so there is no default; give the route or its group MaxBody", goPath)
-	}
-	s, err := c.section(secMultipart, goPath+".Value", vt, off+t.Field(0).Offset)
+// multipartForm compiles a Form section that holds a file: t becomes a section whose location
+// prefix is body, with files beside the text, read as multipart/form-data. The route's MaxBody is
+// derived from it (formMaxBody).
+func (c *compiler) multipartForm(goPath string, t reflect.Type, off uintptr) (*bodyPlan, error) {
+	s, err := c.section(secMultipart, goPath, t, off)
 	if err != nil {
 		return nil, err
 	}
 	s.unknown = c.cfg.unknown
-	b := &bodyPlan{kind: bodyMultipart, off: off, form: s}
-	return b, nil
+	if err := c.formMaxBody(goPath, s); err != nil {
+		return nil, err
+	}
+	return &bodyPlan{kind: bodyMultipart, off: off, form: s}, nil
 }
 
-// fileField compiles a field of a Multipart section that holds files, or reports ok false for a
+// formPartFraming is the bytes a derived MaxBody allows for each part of a multipart form beside
+// its content: the boundary line (at most 74 bytes, RFC 2046), the Content-Disposition with the
+// field's name and a file name (255 bytes is the longest most file systems keep), a Content-Type,
+// and the blank line and CRLF around the content, which a browser writes in about 200 bytes. 1 KiB
+// leaves a client room for a long file name without making a margin worth attacking: at the 128
+// parts of MaxParts it adds 128 KiB, against the MiB of the files it frames.
+const formPartFraming = 1 << 10
+
+// formMaxBody settles the MaxBody of a route whose Form holds a file (ADR 0044): the most a valid
+// request can be, the MaxSize of each file (times the Items maximum of a list of them),
+// Limits.MaxFormBytes when the form has a text field, and formPartFraming for each part MaxParts
+// allows. A MaxBody given by the route or a group above it may be larger, never smaller. A file
+// type with no MaxSize, or a list of files with no Items, has no bound to add, and the route must
+// then be given MaxBody, as an Upload route must.
+func (c *compiler) formMaxBody(goPath string, s *textSection) error {
+	var total int64
+	add := func(n int64) {
+		if total > math.MaxInt64-n {
+			total = math.MaxInt64
+			return
+		}
+		total += n
+	}
+	hasText := false
+	for i := range s.fields {
+		f := &s.fields[i]
+		spec := f.file
+		if spec == nil {
+			hasText = true
+			continue
+		}
+		switch {
+		case spec.maxSize == 0:
+			if c.cfg.maxBodySet {
+				return nil
+			}
+			if spec.elem == formFileType {
+				return refusalf("%s is a bare FormFile, which has no MaxSize, so the most the route may receive cannot be derived from %s: make it a type that embeds FormFile with a method MaxSize() int64, or give the route or its group MaxBody", f.goPath, goPath)
+			}
+			return refusalf("%s is a %s, which has no MaxSize, so the most the route may receive cannot be derived from %s: give %s a method MaxSize() int64, or give the route or its group MaxBody", f.goPath, typeLabel(spec.elem), goPath, typeLabel(spec.elem))
+		case spec.kind == fileMany && spec.items == nil:
+			if c.cfg.maxBodySet {
+				return nil
+			}
+			return refusalf("%s is a list of files with no Items method, so how many files it holds, and the most the route may receive, cannot be derived from %s: make it a named slice type with a method Items() (min, max int), or give the route or its group MaxBody", f.goPath, goPath)
+		case spec.kind == fileMany:
+			if m := int64(spec.items.Max); spec.maxSize > math.MaxInt64/m {
+				add(math.MaxInt64)
+			} else {
+				add(spec.maxSize * m)
+			}
+		default:
+			add(spec.maxSize)
+		}
+	}
+	if hasText {
+		add(int64(c.a.limits.MaxFormBytes))
+	}
+	parts := c.cfg.maxParts
+	if parts == 0 {
+		parts = engine.DefaultMaxParts
+	}
+	add(int64(parts) * formPartFraming)
+	if !c.cfg.maxBodySet {
+		c.cfg.maxBody, c.cfg.maxBodyDerived = total, true
+		return nil
+	}
+	if c.cfg.maxBody < total {
+		return refusalf("%s: the route is given MaxBody(%d), but a valid request to this form can be %d bytes (the MaxSize of its files, %d bytes of text by Limits.MaxFormBytes when it has a text field, and %d bytes of framing for each of %d parts by MaxParts): leave MaxBody off the route so it is derived, or give at least MaxBody(%d)", goPath, c.cfg.maxBody, total, c.a.limits.MaxFormBytes, formPartFraming, parts, total)
+	}
+	return nil
+}
+
+// fileField compiles a field of a multipart Form section that holds files, or reports ok false for a
 // field that is text. A field of a type that cannot hold a file the framework would receive is
 // refused with the sentence of ADR 0044.
 func (c *compiler) fileField(tf textField, t reflect.Type, off uintptr) (textField, bool, error) {
@@ -281,6 +343,13 @@ func (c *compiler) fileField(tf textField, t reflect.Type, off uintptr) (textFie
 	case t.Kind() == reflect.Slice && isFormFileType(t.Elem()):
 		spec.kind, spec.elem = fileMany, t.Elem()
 		spec.elemSz = t.Elem().Size()
+		it, has, err := wire.ItemsOf(t)
+		if err != nil {
+			return tf, true, refusalf("%s: %v", tf.goPath, err)
+		}
+		if has && it.Bounded {
+			spec.items = &it
+		}
 	case foreignFileType(t) || holdsFile(t, map[reflect.Type]bool{}):
 		return bad()
 	default:
@@ -352,7 +421,7 @@ func (c *compiler) fileRules(goPath string, spec *fileSpec) error {
 			return refusalf("%s: %s.MaxSize is %s; it must be func() int64, the most bytes of the file", goPath, name, m.Type())
 		}
 		n := a.MaxSize()
-		if n < 1 || n > c.cfg.maxBody {
+		if n < 1 || (c.cfg.maxBodySet && n > c.cfg.maxBody) {
 			return refusalf("%s: %s.MaxSize returns %d; it is the most bytes of the file, and at most MaxBody", goPath, name, n)
 		}
 		spec.maxSize = n
@@ -402,9 +471,9 @@ type Dimensions struct {
 	MinHeight int
 }
 
-// SniffedTypes is every media type FormFile.Sniffed and SniffMediaType can name, and so every
-// type an Accept may list (and every major type followed by /*). Do not change the slice.
-var SniffedTypes = sniff.Types
+// SniffedTypes returns every media type FormFile.Sniffed and SniffMediaType can name, and so every
+// type an Accept may list (and every major type followed by /*), in a slice of the caller's own.
+func SniffedTypes() []string { return append([]string(nil), sniff.Types...) }
 
 // SniffMediaType names the media type of the first bytes of r (at most 512 are read) and returns
 // a reader that yields all of r again: the bytes read, then the rest. It is what an Upload handler
@@ -501,8 +570,8 @@ type mpRun struct {
 	m       *engine.Multipart
 	cfg     *routeConfig
 	a       *App
-	text    int // bytes of text so far
-	fileN   [maxSectionFields]uint8
+	text    int                      // bytes of text so far
+	fileN   [maxSectionFields]uint16 // files sent under each field, stopping at 65535
 	fileSeq int
 }
 
@@ -631,10 +700,14 @@ func (r *mpRun) parts() bool {
 			r.seen |= 1 << idx
 			continue
 		}
-		if r.fileN[idx] < 255 {
+		if r.fileN[idx] < math.MaxUint16 {
 			r.fileN[idx]++
 		}
 		if spec.kind != fileMany && r.fileN[idx] > 1 {
+			continue
+		}
+		if spec.items != nil && int(r.fileN[idx]) > spec.items.Max {
+			// Counted for the 400 that finishMP writes, never received.
 			continue
 		}
 		bound := r.cfg.maxBody
@@ -730,6 +803,9 @@ func (r *mpRun) finishMP() {
 			if f.file.kind != fileMany && r.fileN[i] > 1 {
 				addError(r.errs, f.loc, fmt.Sprintf("expected one file, got %d", r.fileN[i]))
 				r.seen |= 1 << i
+			}
+			if it := f.file.items; it != nil && r.fileN[i] > 0 && !it.OK(int(r.fileN[i])) {
+				addRule(r.errs, f.loc, it.Message, wire.RuleItems, int64(it.Min), int64(it.Max))
 			}
 			continue
 		}

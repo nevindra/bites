@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"embed"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -60,16 +59,16 @@ type budgetFormIn struct {
 		Expand Opt[bool]
 		Page   int
 	}
-	Body Form[struct {
+	Form struct {
 		Name  string
 		Email string
 		Age   int
 		Tags  Opt[[]string]
-	}]
+	}
 }
 
 func budgetFormHandler(_ context.Context, in budgetFormIn) (budgetOut, error) {
-	f := in.Body.Value
+	f := in.Form
 	return budgetOut{ID: in.Path.ID, Name: f.Name, Email: f.Email, Age: f.Age + len(f.Tags.Or(nil)), Page: in.Query.Page}, nil
 }
 
@@ -772,16 +771,17 @@ type feedIn struct{}
 var feedEvents atomic.Int64
 
 // feedFunc captures nothing, so the handler's own closure is not counted in the stream's numbers.
-func feedFunc(_ context.Context, e EventWriter) error {
+// Its events are strings, the text events an SSE answer sent before Events[T] took its place.
+func feedFunc(_ context.Context, e EventSender[string]) error {
 	for i := int64(0); i < feedEvents.Load(); i++ {
-		if err := e.Send(Event{ID: "42", Name: "tick", Data: "a line of 30 bytes of event data"}); err != nil {
+		if err := e.SendEvent(Event{ID: "42", Name: "tick"}, "a line of 30 bytes of event data"); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// streamAllocs drives one SSE request over and over on one connection and returns the mallocs
+// streamAllocs drives one event-stream request over and over on one connection and returns the mallocs
 // per request, reading each response up to its terminating chunk.
 func streamAllocs(c net.Conn) float64 {
 	req := []byte("GET /feed HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -809,16 +809,16 @@ func TestAStreamAllocatesTwiceMoreThanARequestAndAnEventAllocatesNothing(t *test
 	}
 	events := &feedEvents
 	c := memRig(t, func(a *App) {
-		a.Get("/feed", func(_ context.Context, _ feedIn) (SSE, error) { return SSE{Func: feedFunc}, nil })
+		a.Get("/feed", func(_ context.Context, _ feedIn) (Events[string], error) { return Events[string]{Send: feedFunc}, nil })
 	})
 	var per [3]float64
 	for i, n := range []int64{0, 1, 100} {
 		events.Store(n)
 		per[i] = streamAllocs(c)
 	}
-	t.Logf("allocations per SSE request with 0, 1 and 100 events: %v, %v, %v", per[0], per[1], per[2])
+	t.Logf("allocations per Events[string] request with 0, 1 and 100 events: %v, %v, %v", per[0], per[1], per[2])
 	if per[0] != 4 {
-		t.Errorf("an SSE stream of no events allocates %v a request, want 4 (the slab, the context, the writer, the runner)", per[0])
+		t.Errorf("an Events[string] stream of no events allocates %v a request, want 4 (the slab, the context, the writer, the runner with its buffer)", per[0])
 	}
 	if per[1] != per[0] || per[2] != per[0] {
 		t.Errorf("an event allocates: %v, %v, %v for 0, 1 and 100 events; want the same", per[0], per[1], per[2])
@@ -842,13 +842,13 @@ func feedTypedFunc(_ context.Context, e EventSender[feedTick]) error {
 	return nil
 }
 
-func TestAnEventsStreamAllocatesWhatAnSSEStreamDoesAndATypedEventAllocatesNothing(t *testing.T) {
+func TestAnEventsStreamOfAStructAllocatesWhatOneOfStringsDoesAndATypedEventAllocatesNothing(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
 	c := memRig(t, func(a *App) {
 		a.Get("/feed", func(_ context.Context, _ feedIn) (Events[feedTick], error) {
-			return Events[feedTick]{Func: feedTypedFunc}, nil
+			return Events[feedTick]{Send: feedTypedFunc}, nil
 		})
 	})
 	var per [3]float64
@@ -865,32 +865,19 @@ func TestAnEventsStreamAllocatesWhatAnSSEStreamDoesAndATypedEventAllocatesNothin
 	}
 }
 
-// BenchmarkAnEvent compares one event sent by an SSE and by an Events, over the whole engine: a
-// stream of 100 events a request, reported per event.
+// BenchmarkAnEvent compares one event of a string and of a struct, over the whole engine: a stream
+// of 100 events a request, reported per event.
 func BenchmarkAnEvent(b *testing.B) {
 	for _, tc := range []struct {
 		name string
 		reg  func(a *App)
 	}{
-		{"SSE", func(a *App) {
-			a.Get("/feed", func(_ context.Context, _ feedIn) (SSE, error) { return SSE{Func: feedFunc}, nil })
-		}},
-		{"SSE+json.Marshal", func(a *App) { // what a handler wrote before Events: its own encoding
-			a.Get("/feed", func(_ context.Context, _ feedIn) (SSE, error) {
-				return SSE{Func: func(_ context.Context, e EventWriter) error {
-					for i := int64(0); i < feedEvents.Load(); i++ {
-						body, _ := json.Marshal(feedTick{N: i, Room: "lobby", OK: true})
-						if err := e.Send(Event{ID: "42", Name: "tick", Data: string(body)}); err != nil {
-							return err
-						}
-					}
-					return nil
-				}}, nil
-			})
+		{"Events[string]", func(a *App) {
+			a.Get("/feed", func(_ context.Context, _ feedIn) (Events[string], error) { return Events[string]{Send: feedFunc}, nil })
 		}},
 		{"Events", func(a *App) {
 			a.Get("/feed", func(_ context.Context, _ feedIn) (Events[feedTick], error) {
-				return Events[feedTick]{Func: feedTypedFunc}, nil
+				return Events[feedTick]{Send: feedTypedFunc}, nil
 			})
 		}},
 	} {
@@ -1293,7 +1280,7 @@ func TestAFileAnswerAllocatesWhatTheStatTheOpenAndTheStreamNeed(t *testing.T) {
 	t.Cleanup(func() { root.Close() })
 	os.WriteFile(filepath.Join(root.Name(), "f.txt"), []byte("0123456789"), 0o644)
 	c := memRig(t, func(a *App) {
-		a.Get("/f", func(context.Context, struct{}) (File, error) { return File{Root: root, Name: "f.txt"}, nil })
+		a.Get("/f", func(context.Context, struct{}) (File, error) { return FileRoot(root, "f.txt"), nil })
 	})
 	got := keepAlive(t, c, []byte("GET /f HTTP/1.1\r\nHost: x\r\n\r\n"), "HTTP/1.1 200 OK")
 	t.Logf("allocations per request, a File of 10 bytes from an os.Root: %v", got)
@@ -1317,7 +1304,7 @@ func TestAConditionalOrRangeFileAnswerCostsNoMoreThanTheWholeFile(t *testing.T) 
 	os.WriteFile(filepath.Join(root.Name(), "f.txt"), []byte("0123456789"), 0o644)
 	fi, _ := root.Stat("f.txt")
 	c := memRig(t, func(a *App) {
-		a.Get("/f", func(context.Context, struct{}) (File, error) { return File{Root: root, Name: "f.txt"}, nil })
+		a.Get("/f", func(context.Context, struct{}) (File, error) { return FileRoot(root, "f.txt"), nil })
 	})
 	tag := fmt.Sprintf(`"%x-%x"`, fi.ModTime().UnixNano(), fi.Size())
 	whole := keepAlive(t, c, []byte("GET /f HTTP/1.1\r\nHost: x\r\n\r\n"), "HTTP/1.1 200 OK")
@@ -1698,8 +1685,13 @@ func TestAFloatRangeAndEveryCheckedFormatCostWhatPlainFieldsCost(t *testing.T) {
 	}
 }
 
+// budgetCSV is a list of ints read as one comma-separated value.
+type budgetCSV []int
+
+func (budgetCSV) CommaSeparated() bool { return true }
+
 type budgetCSVIn struct {
-	Query struct{ Ids CSV[int] }
+	Query struct{ Ids budgetCSV }
 }
 
 type budgetRepeatedIn struct {
@@ -1931,16 +1923,16 @@ func TestARouteBesideAServiceKeepsTheRequestAllocationsAtTwo(t *testing.T) {
 
 type budgetMPIn struct {
 	Path struct{ ID int64 }
-	Body Multipart[struct {
+	Form struct {
 		Title   string
 		Price   int64
 		Cover   Opt[FormFile]
 		Gallery []FormFile
-	}]
+	}
 }
 
 func budgetMPHandler(_ context.Context, in budgetMPIn) (Text, error) {
-	f := in.Body.Value
+	f := in.Form
 	if f.Price < 0 || f.Title == "" {
 		return Text{}, nil
 	}
@@ -2013,7 +2005,7 @@ func TestATypedJSONRequestStillAllocatesTwiceWithTheMultipartPlanCompiledIntoThe
 		a.Post("/listings/{id}", budgetMPHandler, MaxBody(8<<20))
 	})
 	got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
-	t.Logf("allocations per request, typed JSON POST beside a Multipart route: %v", got)
+	t.Logf("allocations per request, typed JSON POST beside a multipart Form route: %v", got)
 	if got != 2 {
 		t.Fatalf("allocs/request = %v, want exactly 2 (ADR 0003: the slab and the context)", got)
 	}

@@ -212,9 +212,6 @@ func registerStatic(a *App, outer, prefix string, s Static, opts []RouteOption, 
 	if cfg.summary != "" || cfg.description != "" || cfg.operationID != "" || len(cfg.returns) > 0 {
 		fail("Summary, Description, OperationID and Returns describe an operation of the API document, which leaves static files out; Tag is accepted and ignored")
 	}
-	if cfg.setsLocation {
-		fail("SetsLocation is given to a static route, which answers files and has no Created to carry a Location")
-	}
 	if name := cfg.answerOption(); name != "" {
 		fail("%s states answers in the API document, which leaves static files out: give it to the typed routes instead", name)
 	}

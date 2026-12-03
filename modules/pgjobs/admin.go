@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"uuid"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -36,7 +37,7 @@ const (
 // Record is a job of any kind as it is stored, its arguments as raw JSON: what List and Get return
 // and what an Observer sees.
 type Record struct {
-	ID          ID
+	ID          uuid.UUID
 	Kind        string
 	Queue       string
 	State       State
@@ -45,16 +46,16 @@ type Record struct {
 	Attempt     int // the attempts made so far, the one running included
 	MaxAttempts int
 	UniqueKey   string // empty when none
-	// ConcurrencyKey is the key the job's running is limited by (EnqueueOptions.ConcurrencyKey);
+	// LimitKey is the key the job's running is limited by (EnqueueOptions.LimitKey);
 	// empty when none.
-	ConcurrencyKey string
-	ScheduledAt    time.Time // when it was first due; a retry or a snooze does not change it
-	RunAt          time.Time // when it is next due, or was last due
-	CreatedAt      time.Time
-	AttemptedAt    time.Time // when the last attempt started; zero before the first
-	FinishedAt     time.Time // when it completed, failed or was cancelled; zero before
-	LeaseUntil     time.Time // while it runs, when its lease ends; zero otherwise
-	LastError      string    // the error of the last failed attempt; empty when none
+	LimitKey    string
+	ScheduledAt time.Time // when it was first due; a retry or a snooze does not change it
+	RunAt       time.Time // when it is next due, or was last due
+	CreatedAt   time.Time
+	AttemptedAt time.Time // when the last attempt started; zero before the first
+	FinishedAt  time.Time // when it completed, failed or was cancelled; zero before
+	LeaseUntil  time.Time // while it runs, when its lease ends; zero otherwise
+	LastError   string    // the error of the last failed attempt; empty when none
 	// Trace is the trace context the job carries from the request that enqueued it (bites.TraceFrom
 	// of Enqueue's ctx), as bites.ParseTraceparent reads it: the trace ID, the enqueuing request's
 	// span as Parent, and the flags; the zero Trace when there was none. The tracestate is not
@@ -111,7 +112,7 @@ type Count struct {
 // Counts returns how many jobs each queue has in each state, the pairs with none left out, sorted
 // by queue and state. It reads the whole table, so on a table of millions of completed jobs it
 // takes as long as a scan of them; KeepCompleted is what keeps it short.
-func (c *Client) Counts(ctx context.Context) ([]Count, error) {
+func (c *Queue) Counts(ctx context.Context) ([]Count, error) {
 	rows, err := c.opt.DB.Query(ctx, c.q.counts)
 	if err != nil {
 		return nil, fmt.Errorf("pgjobs: counts: %w", err)
@@ -137,13 +138,13 @@ type ListOptions struct {
 	Kind  string
 	// Before, when not the zero ID, keeps only the jobs enqueued before the job it names: give the
 	// ID of the last job of a page for the next page.
-	Before ID
+	Before uuid.UUID
 	// Limit is the most jobs returned. Zero means 100; at most 1000.
 	Limit int
 }
 
 // List returns jobs, newest first, as ListOptions selects them.
-func (c *Client) List(ctx context.Context, o ListOptions) ([]Record, error) {
+func (c *Queue) List(ctx context.Context, o ListOptions) ([]Record, error) {
 	if o.Limit < 0 || o.Limit > 1000 {
 		return nil, fmt.Errorf("pgjobs: list: Limit is %d: give 1 to 1000, or zero for 100", o.Limit)
 	}
@@ -165,7 +166,7 @@ func (c *Client) List(ctx context.Context, o ListOptions) ([]Record, error) {
 	if o.Kind != "" {
 		add("kind = $%d", o.Kind)
 	}
-	if o.Before != (ID{}) {
+	if o.Before != (uuid.UUID{}) {
 		add("id < $%d", [16]byte(o.Before))
 	}
 	sql := strings.TrimSuffix(c.q.get, " WHERE id = $1")
@@ -186,7 +187,7 @@ func (c *Client) List(ctx context.Context, o ListOptions) ([]Record, error) {
 }
 
 // Get returns the job id names, or ErrNotFound.
-func (c *Client) Get(ctx context.Context, id ID) (Record, error) {
+func (c *Queue) Get(ctx context.Context, id uuid.UUID) (Record, error) {
 	r, err := scanRecord(c.opt.DB.QueryRow(ctx, c.q.get, [16]byte(id)))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Record{}, ErrNotFound
@@ -202,7 +203,7 @@ func (c *Client) Get(ctx context.Context, id ID) (Record, error) {
 // error is kept until an attempt replaces it. It returns ErrNotFound, ErrRunning for a running job,
 // and an error naming the key when the job has a unique key that another available or running job
 // of its kind now holds.
-func (c *Client) Retry(ctx context.Context, id ID) error {
+func (c *Queue) Retry(ctx context.Context, id uuid.UUID) error {
 	var queue string
 	err := c.opt.DB.QueryRow(ctx, c.q.retryJob, [16]byte(id), c.now()).Scan(&queue)
 	var pe *pgconn.PgError
@@ -231,7 +232,7 @@ func (c *Client) Retry(ctx context.Context, id ID) error {
 // commits after Cancel has returned: Cancel returns once that transaction ends, and ErrFinished if
 // it completed the job. It returns ErrNotFound, and ErrFinished for a job that has already
 // completed, failed or been cancelled.
-func (c *Client) Cancel(ctx context.Context, id ID) error {
+func (c *Queue) Cancel(ctx context.Context, id uuid.UUID) error {
 	var ok bool
 	err := c.opt.DB.QueryRow(ctx, c.q.cancel, [16]byte(id), c.now()).Scan(&ok)
 	if err == nil {
@@ -253,7 +254,7 @@ func (c *Client) Cancel(ctx context.Context, id ID) error {
 }
 
 // stateOf is the state of the job id names, or ErrNotFound.
-func (c *Client) stateOf(ctx context.Context, id ID) (State, error) {
+func (c *Queue) stateOf(ctx context.Context, id uuid.UUID) (State, error) {
 	var st string
 	err := c.opt.DB.QueryRow(ctx, c.q.state, [16]byte(id)).Scan(&st)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -277,12 +278,12 @@ func scanRecord(row pgx.Row) (Record, error) {
 	if err != nil {
 		return Record{}, err
 	}
-	r.ID, r.State = ID(id), State(state)
+	r.ID, r.State = uuid.UUID(id), State(state)
 	if key != nil {
 		r.UniqueKey = *key
 	}
 	if ckey != nil {
-		r.ConcurrencyKey = *ckey
+		r.LimitKey = *ckey
 	}
 	if lastErr != nil {
 		r.LastError = *lastErr
@@ -307,7 +308,7 @@ type Paused struct {
 	Queue string
 	// Reason is what Pause was given: why the queue waits, for whoever reads the operator page.
 	Reason string
-	// Since is when the queue was first paused, on the Client's clock; pausing it again keeps it.
+	// Since is when the queue was first paused, on the Queue's clock; pausing it again keeps it.
 	Since time.Time
 }
 
@@ -319,7 +320,7 @@ type Paused struct {
 //
 // It returns an error for a queue that is not one of Options.Queues, an empty reason, and an error
 // of the database. It is logged at Warn with the reason.
-func (c *Client) Pause(ctx context.Context, queue, reason string) error {
+func (c *Queue) Pause(ctx context.Context, queue, reason string) error {
 	if _, ok := c.opt.Queues[queue]; !ok {
 		return fmt.Errorf("pgjobs: Pause(%q): not one of Options.Queues (%s)", queue, strings.Join(c.queues, ", "))
 	}
@@ -336,7 +337,7 @@ func (c *Client) Pause(ctx context.Context, queue, reason string) error {
 // Resume lets the instances claim the jobs of queue again, at their next poll or wake-up. Resuming a
 // queue that is not paused changes nothing. It returns an error for a queue that is not one of
 // Options.Queues, and an error of the database. It is logged at Info.
-func (c *Client) Resume(ctx context.Context, queue string) error {
+func (c *Queue) Resume(ctx context.Context, queue string) error {
 	if _, ok := c.opt.Queues[queue]; !ok {
 		return fmt.Errorf("pgjobs: Resume(%q): not one of Options.Queues (%s)", queue, strings.Join(c.queues, ", "))
 	}
@@ -356,7 +357,7 @@ func (c *Client) Resume(ctx context.Context, queue string) error {
 }
 
 // Pauses lists the paused queues, by name, for an operator page beside Counts.
-func (c *Client) Pauses(ctx context.Context) ([]Paused, error) {
+func (c *Queue) Pauses(ctx context.Context) ([]Paused, error) {
 	rows, err := c.opt.DB.Query(ctx, c.q.pauses)
 	if err != nil {
 		return nil, fmt.Errorf("pgjobs: pauses: %w", err)

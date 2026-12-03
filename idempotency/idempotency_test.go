@@ -512,7 +512,7 @@ func (h *held) handler(_ context.Context, in struct {
 }) (bites.Created[payOut], error) {
 	h.entered <- in.Header.XRun
 	if <-h.ops[in.Header.XRun] == "ok" {
-		return bites.Created[payOut]{Body: payOut{N: int64(in.Header.XRun)}}, nil
+		return bites.Created[payOut]{Body: payOut{N: int64(in.Header.XRun)}, Location: "/payments/1"}, nil
 	}
 	return bites.Created[payOut]{}, errors.New("the bank is down")
 }

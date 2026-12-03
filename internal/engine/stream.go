@@ -70,7 +70,7 @@ func (r *Response) dropStream() {
 // Stream marks the response begun with Respond as a stream: its body is written by run after
 // Serve returns, with chunked transfer encoding (HTTP/1.1) or until the connection closes
 // (HTTP/1.0). live is the flag of ADR 0030: Shutdown cancels the context of a live stream with
-// ErrServerClosed (ADR 0029). A runner that also has EndsCleanlyAtShutdown() bool, true for an SSE,
+// ErrServerClosed (ADR 0029). A runner that also has EndsCleanlyAtShutdown() bool, true for an Events,
 // gets the terminating chunk when its function returns an error after being cut that way.
 func (ex *Exchange) Stream(live bool, run StreamRunner) {
 	r := &ex.c.sc.resp
@@ -401,7 +401,7 @@ func (c *conn) runStream(f *fault) (outcome int, panicked bool) {
 	if live {
 		c.state.Store(stActive)
 	}
-	// A live SSE stream cut by Shutdown ends cleanly, with its terminating chunk: EventSource
+	// A live event stream cut by Shutdown ends cleanly, with its terminating chunk: EventSource
 	// reconnects either way, and the client is told the server ended it. Any other live stream
 	// that returns an error ends like a cut stream, with no terminating chunk, so a client cannot
 	// take it for a complete body. A panic is still a panic.

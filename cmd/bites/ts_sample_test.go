@@ -37,11 +37,16 @@ type User struct {
 // Pet is the second variant of an answer with two bodies.
 type Pet struct{ Name string }
 
+// sampleStages is a list of stages read as one comma-separated value.
+type sampleStages []string
+
+func (sampleStages) CommaSeparated() bool { return true }
+
 type GetUser struct {
 	Path  struct{ ID int64 }
 	Query struct {
 		Expand bites.Opt[bool]
-		Stage  bites.Opt[bites.CSV[string]]
+		Stage  bites.Opt[sampleStages]
 	}
 	Header struct{ TraceID bites.Opt[string] }
 }
@@ -100,10 +105,10 @@ func sampleApp() *bites.App {
 		return answer{}.B(bites.OK[Pet]{Body: Pet{Name: "Rex"}}), nil
 	})
 	app.Get("/feed/{room}", func(ctx context.Context, in Feed) (bites.Events[Tick], error) {
-		return bites.Events[Tick]{Func: func(ctx context.Context, e bites.EventSender[Tick]) error { return nil }}, nil
+		return bites.Events[Tick]{Send: func(ctx context.Context, e bites.EventSender[Tick]) error { return nil }}, nil
 	})
-	app.WebSocket("/chat/{room}", func(ctx context.Context, in Chat, s *bites.Socket[Line]) (bites.Inbox[Said], error) {
-		return bites.Inbox[Said]{}, nil
+	app.WebSocket("/chat/{room}", func(ctx context.Context, in Chat, s *bites.Socket[Line]) (bites.Inbox[Line, Said], error) {
+		return bites.Inbox[Line, Said]{}, nil
 	})
 	app.OpenAPI("/openapi.json", bites.Info{Title: "Sample", Version: "1.2.3"})
 	return app

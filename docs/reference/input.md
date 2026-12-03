@@ -28,7 +28,7 @@ func listUsers(ctx context.Context, in ListUsers) (UserList, error) {
 
 ## The Sections
 
-The text Sections (`Path`, `Query`, `Header`, `Cookie`) decode each field by its type ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)). A field may be a string, a bool (`true`, `false`, `1`, `0`), a signed or unsigned integer, a float, a `time.Time` (RFC 3339 with an offset, kept as sent), a `uuid.UUID` (the Go 1.27 standard library package `uuid`), a [`Date`](#date), any `encoding.TextUnmarshaler` (a type from another module is registered with [`WithTextFormat`](./app.md#withtextformat)), an enum, or a slice of one of these. A slice is filled from repeated keys (`?tag=a&tag=b`); a comma is not a separator, unless the field is a [`CSV`](#csv). An enum is a named string type with a `Values() []T` method that Registration calls once; decoding refuses a value not listed.
+The text Sections (`Path`, `Query`, `Header`, `Cookie`, and the urlencoded `Form`) decode each field by its type ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)). A field may be a string, a bool (`true`, `false`, `1`, `0`), a signed or unsigned integer, a float, a `time.Time` (RFC 3339 with an offset, kept as sent), a `uuid.UUID` (the Go 1.27 standard library package `uuid`), a [`Date`](#date), any `encoding.TextUnmarshaler` (a type from another module is registered with [`WithTextFormat`](./app.md#withtextformat)), an enum, or a slice of one of these. A slice is filled from repeated keys (`?tag=a&tag=b`); a comma is not a separator, unless the field is a [`CommaSeparated`](#commaseparated-method) method. An enum is a named string type with a `Values() []T` method that Registration calls once; decoding refuses a value not listed.
 
 - A plain field is required: a request without it is a 400 that says `required` at its location, unless its Section's [`Defaults`](#defaults-method) names it.
 - A repeated key for a field that is not a slice is a 400 `sent more than once`; a key the type does not have is ignored in `Query` unless the route asks for it to be refused ([`RejectUnknownQueryKeys`](#rejectunknownquerykeys)).
@@ -50,8 +50,8 @@ What Registration refuses in an Input, each a row of the refusal table with the 
 | a `{id}` and no field for it | `the pattern has {id}, but PathNoField.Path has no field for it` |
 | a `Path` field and no wildcard | `ExtraPath.Path.Org has no {org} in the pattern` |
 | a `Body` on a GET, HEAD or DELETE route | `BodyOnGet.Body is a Body section, but a GET route has no request body` |
-| a field that is not a Section and no Provider covers it | `WithAuth.Auth is not a section (Path, Query, Header, Cookie or Body), and no Provider of string covers this route` |
-| an Input that is not a struct | `the handler's input must be a struct whose fields are the sections Path, Query, Header, Cookie and Body, not int` |
+| a field that is not a Section and no Provider covers it | `WithAuth.Auth is not a section (Path, Query, Header, Cookie, Form or Body), and no Provider of string covers this route` |
+| an Input that is not a struct | `the handler's input must be a struct whose fields are the sections Path, Query, Header, Cookie, Form and Body, not int` |
 | an Input taken by pointer | `the handler takes *bites_test.GetUser, a pointer; an Input is taken by value, because a pointer cannot say whether nil meant absent or null (use Opt[T] or Null[T] for a field)` |
 | a pointer field anywhere | `a pointer cannot say whether nil meant absent or null, use Opt[T] or Null[T]` |
 | a `Null` in a text Section | `is a Null; text has no null, so the type would promise a state no request can produce: use Opt[T] for a value that may be missing` |
@@ -68,7 +68,8 @@ What Registration refuses in an Input, each a row of the refusal table with the 
 | a `Validate` of the wrong type, with a pointer receiver, or on a Section | see [`Invalid`](./errors.md#invalid) |
 | a tag another framework reads for a rule or a place (`validate` and `binding` unless the Input has a `Validate`, `path`, `query`, `header`, `cookie`, `form`, `uri`, `param`, `params`, `reqHeader`, `minLength`, `maxLength`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `minItems`, `maxItems`, `uniqueItems`, `minProperties`, `maxProperties`, `pattern`, `format`, `enum`, `required`, `default`), in a Section or anywhere in a JSON `Body` | `tagMinLength.Query.Q has a minLength tag, which bites does not read, so the bound would never be checked: a length is a Length method on the field's type` |
 | a `json` tag that renames a field of a Path, Query, Header, Cookie or Form section | `tagJSONQuery.Query.PageSize has a json tag naming it "pageSize", but its wire name is "page_size": a json tag is read in a JSON Body only, so name it with a WireNames method` |
-| a `Defaults` entry that names no field, is for a path parameter, an `Opt`, a list or a `CSV`, is a value its type refuses, or sits on a JSON `Body` | see [Defaults method](#defaults-method) |
+| a `Defaults` entry that names no field, is for a path parameter, an `Opt`, a list or a comma-separated list, is a value its type refuses, or sits on a JSON `Body`, and a `Defaults` or `WireNames` method on the Input instead of a section's own type | see [Defaults method](#defaults-method) |
+| a `CommaSeparated` method that is not `func() bool`, returns false, or is on a type that is not a slice; a comma-separated list in `Path`, `Cookie`, a `Form` or a JSON `Body`, or of `Opt` or of a slice | see [CommaSeparated method](#commaseparated-method) |
 | an enum whose `Values` returns nothing | `Values returned nothing, so no request could ever be valid` |
 | a `Length` that is not a length, a `Range` whose max is below its min or on an integer type other than `int` and `int64` | see [Length method](#length-method) and [Range method](#range-method) |
 | a `Range` of the whole of its type, a `Length` of `(0, math.MaxInt)` | `POST /x: WholeRangeBody.Body.N: bites_test.wholeRange.Range returns the whole of int64 and bounds nothing: drop the method`; `POST /x: WholeLengthBody.Body.S: bites_test.wholeLength.Length returns (0, math.MaxInt), which is the whole of a string and bounds nothing: drop the method` |
@@ -83,18 +84,48 @@ What Registration refuses in an Input, each a row of the refusal table with the 
 | a `Members` that is not a count, on a type that is not a map, or with another signature (and an `Items` on a map) | see [Members method](#members-method) |
 | a `multipleOf`, `uniqueItems`, `minProperties` or `maxProperties` tag | `TagMultipleOf.Body.N has a multipleOf tag, which bites does not read, so the step would never be checked: a step is a MultipleOf method on the field's type` |
 | a method named `Length`, `Range`, `Items`, `Pattern`, `Format`, `Check`, `ExclusiveMin`, `ExclusiveMax`, `MultipleOf`, `Unique` or `Members` that is not that rule | see [A method of a rule's name with another meaning](#a-method-of-a-rules-name-with-another-meaning) |
+| a method one edit from a rule's name, with the rule's shape (`Lenght`, `Item`, `Default`) | see [A method one edit from a rule's name](#a-method-one-edit-from-a-rules-name) |
 
 Guide: [requests](../guide/requests.md) and [validation](../guide/validation.md). Decisions: [ADR 0010](../adr/0010-one-input-struct-with-sections-by-field-name.md), [ADR 0011](../adr/0011-one-naming-policy-for-wire-names.md), [ADR 0042](../adr/0042-text-values-are-decoded-by-type.md).
 
-### `CSV`
+### CommaSeparated method
+
+A named slice type with the method `CommaSeparated() bool` that returns `true` is a list a client sends as one comma-separated value, `?stage=won,lost`, in a `Query` or a `Header` ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)). It is a rule method like [`Items`](#items-method) and [`Unique`](#unique-method), read once at Registration, so the application's own type states it and nothing is inherited from a type of bites: `type Stages []Stage` with `func (Stages) CommaSeparated() bool { return true }`. It is a slice to the handler: range, `len`, index, and `[]Stage(in.Query.Stage)` all work. Each element is decoded by its type's own text decoding and rules, and a bad element is located as `query.stage[1]` with that rule. `?stage=` is an empty list; an absent key is a 400 `required` unless the field is an `Opt` of the type; an empty element is decoded as the empty string, not dropped; `?stage=a&stage=b` is a 400 `sent more than once`. A comma cannot be escaped, so an element cannot contain one. In a header the elements are trimmed of spaces around the commas. The API document states `type: array` with the element's schema (a `$ref` for an enum), `minItems` and `maxItems` from an `Items` method on the same type, and, for a query, `style: form`, `explode: false`; for a header, `style: simple`. A slice type without the method is filled from repeated keys. It allocates what the same list of repeated keys allocates: one backing array.
+
+Each mistake is a Registration panic, a row of the refusal table:
+
+| Mistake | Message (after the route label) |
+|---|---|
+| another signature | `CSVSigIn.Query.Ids: bites_test.csvNoResult has a CommaSeparated method, so it says it is read as one comma-separated value, but CommaSeparated must be func() bool: rename the method if it means something else` |
+| it returns false | `CSVFalseIn.Query.Ids: bites_test.csvFalse.CommaSeparated returns false, which states nothing: drop the method, since a list is read from repeated keys unless CommaSeparated returns true` |
+| on a type that is not a slice | `CSVScalar.Query.ID: bites_test.csvScalar has a CommaSeparated method, but CommaSeparated says a list is sent as one value: it is read on a named slice type, and bites_test.csvScalar is a int64` |
+| in `Path`, `Cookie` or a `Form` | `CSVPath.Path.ID is a comma-separated list, which only a Query or a Header section reads; a Path holds one value, and a repeated field is a plain []int64` |
+| in a JSON `Body` | `CSVBody.Body.Ids: bites_test.commaList[int64] is a comma-separated list, which only a Query or a Header section reads; in JSON a list is an array, so use []int64` |
+| of `Opt`, or of a slice | `CSVOfOpt.Query.Ids: a list element cannot be Opt[int64], absence means nothing there` |
+
+<!-- compiles: decls -->
 
 ```go
-type CSV[T any] = wire.CSV[T]
+type Stage string
+
+func (Stage) Values() []Stage { return []Stage{"won", "lost", "open"} }
+
+// Stages is sent as ?stage=won,lost, with one to three stages.
+type Stages []Stage
+
+func (Stages) CommaSeparated() bool  { return true }
+func (Stages) Items() (min, max int) { return 1, 3 }
+
+type ListDeals struct {
+	Query struct {
+		Stage Stages
+	}
+}
 ```
 
-CSV is a list a client sends as one comma-separated value, `?stage=won,lost`, in a `Query` or a `Header` ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)). It is a slice to the handler: range, `len`, index, and `[]T(in.Query.Stage)` all work. Each element is decoded by `T`'s own text decoding and rules, and a bad element is located as `query.stage[1]` with that rule. `?stage=` is an empty list; an absent key is a 400 `required` unless the field is `Opt[CSV[T]]`; an empty element is decoded as the empty string, not dropped; `?stage=a&stage=b` is a 400 `sent more than once`. A comma cannot be escaped, so an element cannot contain one. In a header the elements are trimmed of spaces around the commas. The API document states `type: array` with the element's schema (a `$ref` for an enum), `minItems` and `maxItems` from an `Items` method, and, for a query, `style: form`, `explode: false`; for a header, `style: simple`. A plain `[]T` is still filled from repeated keys.
+## How a value is made
 
-A bound is an `Items` method on a named type that repeats the marker: `type Stages bites.CSV[Stage]` with `func (Stages) CommaSeparated() {}` and `func (Stages) Items() (min, max int)`. It is refused in `Path`, `Cookie`, a `Form` and a JSON `Body` (`in JSON a list is an array, so use []T`), and a `CSV` of `Opt` or of a slice is refused. It allocates what the same list of repeated keys allocates: one backing array.
+The value types are made by one rule of names, so the name says whether a call can fail. `Some` and `NonNull` wrap a value in a presence type and cannot fail. `XOf` converts from another Go value and cannot fail: [`OptOf`](#optof) from a `*T`, [`DateOf`](#dateof) from a `time.Time`, [`ULIDOf`](#ulidof) from a `uuid.UUID`. `ParseX` reads text and returns an error naming what was expected: [`ParseDate`](#parsedate), [`ParseULID`](#parseulid). `NewX` builds from parts and returns an error when they make no value, [`NewDate`](#newdate), or makes a new one on the app's clock, [`NewULID`](./app.md#newulid) and [`NewID`](./app.md#newid). The zero value of each type is its empty state (absent, null, 0001-01-01, the unset ULID), so there is no constructor for it.
 
 ## Presence
 
@@ -103,12 +134,14 @@ Whether a field may be absent or null is said by its type, in every Section ([AD
 ### `Opt`
 
 ```go
-type Opt[T any] = wire.Opt[T]
+type Opt[T any] struct {
+	// Has unexported fields.
+}
 ```
 
 Opt is a value that may be absent. The zero Opt is absent, so a request that leaves a field out needs no work from the decoder. It is a field type only: an `Opt` as a list element or a map value is refused (`a list element cannot be Opt[string], absence means nothing there`). The one place it is not a field is the Body: an `Opt[T]` Body is a JSON body that may be absent (see [Body types](#body-types)). A `json:",omitempty"` tag does not make a field optional in a request; only `Opt` does. It is comparable when `T` is.
 
-Methods: `Get() (T, bool)` returns the value and whether it was sent; `IsSet() bool`; [`Set(v T)`](#optset), for reflection only; `Or(def T) T` returns the value or `def`; `Ptr() *T` returns nil when the value was not sent and a pointer to a copy of it otherwise; `String()` and `GoString()` for printing. In the API document an `Opt` field is not required.
+Its methods are [`Get`](#optget), [`IsSet`](#optisset), [`Or`](#optor), [`Ptr`](#optptr), [`Set`](#optset) (for reflection only), [`String`](#optstring) and [`GoString`](#optgostring). In the API document an `Opt` field is not required.
 
 `Ptr` and `OptOf` exist for the boundary with a service that speaks `*T`. A pointer in an Input is still refused at Registration, because it cannot say whether `nil` meant absent or null; the Input's field stays an `Opt`, and the handler converts when it calls the service. `Ptr` copies, so writing through the pointer changes nothing in the Input.
 
@@ -130,23 +163,105 @@ func OptOf[T any](p *T) Opt[T]
 
 OptOf returns an Opt that is absent when `p` is nil and present, holding a copy of `*p`, otherwise. A pointer to the zero value is present: `OptOf(&"")` was sent, empty. It is the way back from `Opt.Ptr`, for a handler that receives a `*T` from a service and builds an Output or a call with an `Opt`.
 
+### `Opt.Get`
+
+```go
+func (o Opt[T]) Get() (T, bool)
+```
+
+Get returns the value and whether it was sent. When it was not, the value is `T`'s zero.
+
+### `Opt.IsSet`
+
+```go
+func (o Opt[T]) IsSet() bool
+```
+
+IsSet reports whether the value was sent.
+
+### `Opt.Or`
+
+```go
+func (o Opt[T]) Or(def T) T
+```
+
+Or returns the value, or `def` when it was not sent.
+
+### `Opt.Ptr`
+
+```go
+func (o Opt[T]) Ptr() *T
+```
+
+Ptr returns nil when the value was not sent, and a pointer to a copy of it otherwise. The copy is the caller's: writing through it changes nothing in the Opt. `OptOf` is the way back.
+
+### `Opt.String`
+
+```go
+func (o Opt[T]) String() string
+```
+
+String prints the value, or `<absent>`.
+
+### `Opt.GoString`
+
+```go
+func (o Opt[T]) GoString() string
+```
+
+GoString prints a form that reads back as the Go that made it, `bites.Some(3)`, or `bites.Opt[int]{}` for an absent Opt, so `%#v` in a test failure says what the field held.
+
 ### `Opt.Set`
 
 ```go
 func (o *Opt[T]) Set(v T)
 ```
 
-Set makes the Opt present and holding `v`, even when `v` is the zero value. It has a pointer receiver and exists for code that fills an `Opt` through reflection, such as [`modules/config`](./config.md), which cannot call the generic `Some` for a type known only at run time (`reflect.Value.Addr().MethodByName("Set")`). Application code builds an `Opt` with `Some` or `OptOf`; the second spelling is allowed for that one reason ([ADR 0080](../adr/0080-configuration-is-a-module-that-fills-a-typed-struct-from-flags-environment-and-files.md)).
+Set makes the Opt present and holding `v`, even when `v` is the zero value. It has a pointer receiver and exists for code that fills an `Opt` through reflection, such as [`modules/config`](./config.md) and [`modules/pg`](./pg.md), which cannot call the generic `Some` for a type known only at run time (`reflect.Value.Addr().MethodByName("Set")`) and, as modules, use the exported API only ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)). Application code builds an `Opt` with `Some` or `OptOf`; the second spelling is allowed for that one reason ([ADR 0041](../adr/0041-presence-is-a-type.md), [ADR 0080](../adr/0080-configuration-is-a-module-that-fills-a-typed-struct-from-flags-environment-and-files.md)).
 
 ### `Null`
 
 ```go
-type Null[T any] = wire.Null[T]
+type Null[T any] struct {
+	// Has unexported fields.
+}
 ```
 
 Null is a value that may be sent as `null`. The zero Null is null, which is also what the decoder leaves for a JSON `null`. A required field sent as `null` is a 400 unless its type is `Null`. A `Null` in `Path`, `Query`, `Header` or `Cookie` is refused, because text has no null. It is comparable when `T` is.
 
-Methods: `Get() (T, bool)` returns the value and false when null; `IsNull() bool`; `String()` prints the value or `null`; `GoString()`.
+Its methods are [`Get`](#nullget), [`IsNull`](#nullisnull), [`String`](#nullstring) and [`GoString`](#nullgostring).
+
+### `Null.Get`
+
+```go
+func (n Null[T]) Get() (T, bool)
+```
+
+Get returns the value, and false when it is null. When null, the value is `T`'s zero.
+
+### `Null.IsNull`
+
+```go
+func (n Null[T]) IsNull() bool
+```
+
+IsNull reports whether the value is null.
+
+### `Null.String`
+
+```go
+func (n Null[T]) String() string
+```
+
+String prints the value, or `null`.
+
+### `Null.GoString`
+
+```go
+func (n Null[T]) GoString() string
+```
+
+GoString prints a form that reads back as the Go that made it, `bites.NonNull("x")`, or `bites.Null[string]{}` for the null.
 
 ### `NonNull`
 
@@ -186,14 +301,16 @@ A calendar date has no time of day and no zone, so it is not a `time.Time` ([ADR
 ### `Date`
 
 ```go
-type Date = wire.Date
+type Date struct {
+	// Has unexported fields.
+}
 ```
 
 Date is a calendar date, read from `YYYY-MM-DD` in a Path, Query, Header, Cookie, `Form` or JSON body and written the same way. The API document says `type: string, format: date`, in requests and in responses. Anything that is not a calendar day (a timestamp, `2026-02-30`, a year outside 1 to 9999, `2026-1-3`) is a 400 with the sentence `expected a date as YYYY-MM-DD` and the rule `type`, which never contains the client's value. A `Date` is a comparable integer value; the zero `Date` is `0001-01-01`. It is decoded where it lies and costs no allocation. It may sit in an `Opt` or a list.
 
 There is no `Time` method on purpose: a date has no instant, and choosing UTC or local midnight changes the day across zones, so the zone is written at the call with `In`. There is no `AddMonths` either: the 31st of January plus a month has no single answer, so that arithmetic goes through `In` and `time.Time.AddDate`, where the choice is visible.
 
-Methods: `Year() int`, `Month() time.Month`, `Day() int`; `In(loc *time.Location) time.Time` returns midnight at the start of the date in `loc` (nil is UTC); `Before(u Date) bool`, `After(u Date) bool`, `Equal(u Date) bool`, `Compare(u Date) int`; `AddDays(n int) (Date, error)` returns the date `n` days later (earlier when negative), and `ErrInvalidDate` for a result outside 0001-01-01 to 9999-12-31, since `n` may come from a client; `Sub(u Date) int` is the number of days from `u` to the date, positive when the date is later, so lateness is `today.Sub(due)`; `IsZero() bool`; `String() string` returns `YYYY-MM-DD`; `MarshalText` and `UnmarshalText`, the second returning `ErrInvalidDate`.
+Its methods are listed below, from [`Date.Year`](#dateyear) to [`Date.UnmarshalText`](#dateunmarshaltext).
 
 <!-- compiles: decls -->
 
@@ -211,6 +328,126 @@ func listDue(ctx context.Context, in ListDue) (bites.NoContent, error) {
 	return bites.NoContent{}, nil
 }
 ```
+
+### `Date.Year`
+
+```go
+func (d Date) Year() int
+```
+
+Year returns the year, 1 to 9999.
+
+### `Date.Month`
+
+```go
+func (d Date) Month() time.Month
+```
+
+Month returns the month.
+
+### `Date.Day`
+
+```go
+func (d Date) Day() int
+```
+
+Day returns the day of the month, 1 to 31.
+
+### `Date.In`
+
+```go
+func (d Date) In(loc *time.Location) time.Time
+```
+
+In returns midnight at the start of the date in `loc`, or in UTC when `loc` is nil. It is the one way from a `Date` to an instant, so the zone is written at the call.
+
+### `Date.IsZero`
+
+```go
+func (d Date) IsZero() bool
+```
+
+IsZero reports whether the date is the zero `Date`, 0001-01-01.
+
+### `Date.Before`
+
+```go
+func (d Date) Before(u Date) bool
+```
+
+Before reports whether the date is earlier than `u`.
+
+### `Date.After`
+
+```go
+func (d Date) After(u Date) bool
+```
+
+After reports whether the date is later than `u`.
+
+### `Date.Equal`
+
+```go
+func (d Date) Equal(u Date) bool
+```
+
+Equal reports whether the two are the same day, as `==` does.
+
+### `Date.Compare`
+
+```go
+func (d Date) Compare(u Date) int
+```
+
+Compare returns -1, 0 or +1 as the date is before, the same as, or after `u`.
+
+### `Date.AddDays`
+
+```go
+func (d Date) AddDays(n int) (Date, error)
+```
+
+AddDays returns the date `n` days later, earlier when `n` is negative, and `ErrInvalidDate` for a result outside 0001-01-01 to 9999-12-31, not a panic, since `n` may come from a client.
+
+### `Date.Sub`
+
+```go
+func (d Date) Sub(u Date) int
+```
+
+Sub returns the number of days from `u` to the date, positive when the date is later, so lateness is `today.Sub(due)`.
+
+### `Date.String`
+
+```go
+func (d Date) String() string
+```
+
+String returns `YYYY-MM-DD`.
+
+### `Date.AppendText`
+
+```go
+func (d Date) AppendText(b []byte) []byte
+```
+
+AppendText appends `YYYY-MM-DD` to `b`, as `MarshalText` writes it.
+
+### `Date.MarshalText`
+
+```go
+func (d Date) MarshalText() ([]byte, error)
+```
+
+MarshalText returns `YYYY-MM-DD`.
+
+### `Date.UnmarshalText`
+
+```go
+func (d *Date) UnmarshalText(b []byte) error
+```
+
+UnmarshalText reads `YYYY-MM-DD`, or returns `ErrInvalidDate` and leaves the date as it was.
 
 ### `NewDate`
 
@@ -239,10 +476,10 @@ ParseDate reads `YYYY-MM-DD`, or returns `ErrInvalidDate`.
 ### `ErrInvalidDate`
 
 ```go
-var ErrInvalidDate = wire.ErrInvalidDate
+var ErrInvalidDate error
 ```
 
-ErrInvalidDate is the error `NewDate`, `ParseDate` and `Date.UnmarshalText` return. Its text, `expected a date as YYYY-MM-DD`, is fixed, so a [`Check`](#check-method) may return it and it reaches the client without the client's value.
+ErrInvalidDate is the error `NewDate`, `ParseDate`, `Date.AddDays` and `Date.UnmarshalText` return. Its text, `expected a date as YYYY-MM-DD`, is fixed, so a [`Check`](#check-method) may return it and it reaches the client without the client's value.
 
 ## Identifiers
 
@@ -251,14 +488,14 @@ An identifier an application shows to its clients is a UUID version 7 or a ULID,
 ### `ULID`
 
 ```go
-type ULID = wire.ULID
+type ULID [16]byte
 ```
 
 ULID is a 128-bit identifier written as 26 characters of Crockford base32, the first 48 bits of which are the time in milliseconds it was made, so ULIDs made by one app sort in the order they were made as bytes, as text and as a Postgres `uuid`. It is read from a Path, Query, Header, Cookie, `Form` or JSON body in either case and written in upper case. The API document says `type: string, format: ulid` with `pattern: ^[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}$` and `minLength` and `maxLength` of 26, in requests and in responses. A text that is not a ULID (another length, a character outside the alphabet, `I`, `L`, `O` and `U` included, a first character above `7`, or a UUID) is a 400 with the sentence `expected a ULID: 26 characters of Crockford base32` and the rule `type`, which never contains the client's value. A ULID is a `[16]byte`: comparable with `==`, usable as a map key and in a list that states `Unique`; the zero ULID is `00000000000000000000000000`, an unset field, and [`NewULID`](./app.md#newulid) never returns it. It is decoded where it lies and costs no allocation, and it may sit in an `Opt` or a list.
 
 It is stored as a Postgres `uuid` column: `Value` gives the hyphenated uuid text and `Scan` reads 16 bytes, uuid text or ULID text and refuses NULL, with a message saying to read a nullable column into `Opt[ULID]` or `Null[ULID]`. Use a `uuid` column: a `text` column passes `pg.Check` and reads back, but a write stores 36 characters of uuid text.
 
-Methods: `String() string`, `MarshalText` and `AppendText` write the 26 upper case characters; `UnmarshalText` reads them, in either case, or returns `ErrInvalidULID`; `Compare(v ULID) int` is -1, 0 or +1 and is the order they were made in; `IsZero() bool`; `UUID() uuid.UUID` is the same 128 bits as a UUID (not a version 7 one: a ULID has no version bits); `Value() (driver.Value, error)` and `Scan(src any) error` are `database/sql`'s `driver.Valuer` and `sql.Scanner`. `WithTextFormat[ULID]` is refused: the core already reads and describes it. A ULID type of another package, such as `github.com/oklog/ulid`'s, is a registered text type like another uuid package's, and the app names it once at start with `use bites.ULID` as the way out.
+Its methods are listed below, from [`ULID.String`](#ulidstring) to [`ULID.Scan`](#ulidscan). `WithTextFormat[ULID]` is refused: the core already reads and describes it. A ULID type of another package, such as `github.com/oklog/ulid`'s, is a registered text type like another uuid package's, and the app names it once at start with `use bites.ULID` as the way out.
 
 <!-- compiles: decls -->
 
@@ -280,6 +517,78 @@ func listDocs(ctx context.Context, in ListDocs) (bites.NoContent, error) {
 }
 ```
 
+### `ULID.String`
+
+```go
+func (u ULID) String() string
+```
+
+String returns the 26 characters, in upper case.
+
+### `ULID.AppendText`
+
+```go
+func (u ULID) AppendText(b []byte) []byte
+```
+
+AppendText appends the 26 characters, in upper case, to `b`.
+
+### `ULID.MarshalText`
+
+```go
+func (u ULID) MarshalText() ([]byte, error)
+```
+
+MarshalText returns the 26 characters, in upper case.
+
+### `ULID.UnmarshalText`
+
+```go
+func (u *ULID) UnmarshalText(b []byte) error
+```
+
+UnmarshalText reads what `ParseULID` reads, in either case, or returns `ErrInvalidULID` and leaves the ULID as it was.
+
+### `ULID.Compare`
+
+```go
+func (u ULID) Compare(v ULID) int
+```
+
+Compare returns -1, 0 or +1: the order the two were made in.
+
+### `ULID.IsZero`
+
+```go
+func (u ULID) IsZero() bool
+```
+
+IsZero reports whether the ULID is the zero ULID, an unset field.
+
+### `ULID.UUID`
+
+```go
+func (u ULID) UUID() uuid.UUID
+```
+
+UUID returns the same 128 bits as a `uuid.UUID`. It is not a version 7 UUID: a ULID has no version bits.
+
+### `ULID.Value`
+
+```go
+func (u ULID) Value() (driver.Value, error)
+```
+
+Value is `database/sql/driver.Valuer`: the hyphenated uuid text a driver stores, which a Postgres `uuid` column holds as 16 bytes that sort as the ULID does.
+
+### `ULID.Scan`
+
+```go
+func (u *ULID) Scan(src any) error
+```
+
+Scan is `database/sql.Scanner`: it reads 16 bytes, uuid text or ULID text. NULL is an error saying to read a nullable column into `Opt[ULID]` or `Null[ULID]`.
+
 ### `ParseULID`
 
 ```go
@@ -299,21 +608,21 @@ ULIDOf is the ULID of the same 128 bits as a `uuid.UUID`, as `ULID.UUID` is the 
 ### `ErrInvalidULID`
 
 ```go
-var ErrInvalidULID = wire.ErrInvalidULID
+var ErrInvalidULID error
 ```
 
 ErrInvalidULID is the error `ParseULID` and `ULID.UnmarshalText` return. Its text is fixed, so a [`Check`](#check-method) may return it and it reaches the client without the client's value.
 
 ## Constraint types
 
-The constraint types, and the application's own named types that carry a `Length`, `Range`, `Items`, `Pattern` or `Check` method, are ordinary string, integer and slice types that decoding checks in every place their base type decodes (path, query, header, cookie, JSON body, inside `Opt`, `Null` and lists), and that the API document states as `minLength`, `maxLength`, `minimum`, `maximum`, `minItems`, `maxItems` and `pattern` for a request (and `format` for a `Format` method). A handler converts them (`string(in.Body.Name)`) and nothing is allocated for them. A value that fails is a 400 at its wire location with a fixed sentence that never holds the client's value. They are not enforced on output. A constraint type as a JSON map key is refused (`a map key cannot be wire.NonEmpty: a key is not checked against a constraint, so the type would promise what nothing enforces`).
+The constraint types, and the application's own named types that carry a `Length`, `Range`, `Items`, `Pattern` or `Check` method, are ordinary string, integer and slice types that decoding checks in every place their base type decodes (path, query, header, cookie, JSON body, inside `Opt`, `Null` and lists), and that the API document states as `minLength`, `maxLength`, `minimum`, `maximum`, `minItems`, `maxItems` and `pattern` for a request (and `format` for a `Format` method). A handler converts them (`string(in.Body.Name)`) and nothing is allocated for them. A value that fails is a 400 at its wire location with a fixed sentence that never holds the client's value. They are not enforced on output. A constraint type as a JSON map key is refused (`a map key cannot be bites.NonEmpty: a key is not checked against a constraint, so the type would promise what nothing enforces`).
 
 Guide: [validation](../guide/validation.md). Decision: [ADR 0021](../adr/0021-validation-is-a-method-and-a-few-constraint-types.md). A typed JSON request with constraint types, `Length`, `Range` and `Check` types and a passing `Validate` is still 2 allocations, and `Items`, `Pattern`, `Format` and a `uuid.UUID` add none to what a plain list, string and `uuid.UUID` cost ([ADR 0003](../adr/0003-the-trade-budget.md)).
 
 ### `NonEmpty`
 
 ```go
-type NonEmpty = wire.NonEmpty
+type NonEmpty string
 ```
 
 NonEmpty is a string with at least one character. A failure answers `must not be empty`.
@@ -321,7 +630,7 @@ NonEmpty is a string with at least one character. A failure answers `must not be
 ### `PositiveInt`
 
 ```go
-type PositiveInt = wire.PositiveInt
+type PositiveInt int
 ```
 
 PositiveInt is an `int` greater than zero. A failure answers `expected a positive integer`; a non-number keeps the base type's sentence (`expected an integer`).
@@ -329,7 +638,7 @@ PositiveInt is an `int` greater than zero. A failure answers `expected a positiv
 ### `PositiveInt64`
 
 ```go
-type PositiveInt64 = wire.PositiveInt64
+type PositiveInt64 int64
 ```
 
 PositiveInt64 is an `int64` greater than zero, answered like `PositiveInt`.
@@ -538,7 +847,7 @@ type Charge struct {
 
 ### Unique method
 
-A named slice type with `Unique() bool` that returns `true` is a list whose items are all different ([ADR 0021](../adr/0021-validation-is-a-method-and-a-few-constraint-types.md)). It is read once at Registration, and checked after the list is decoded wherever a list is: a JSON array, repeated keys of a `Query`, `Header`, `Cookie` or `Form`, and a [`CSV`](#csv). It composes with [`Items`](#items-method) on the same type. The items must be of a kind whose equality is plain: a string (compared byte for byte, so `a` and `A` differ), an integer, a boolean, a float (compared by value, so `1` and `1.0` are one number) or a `uuid.UUID`. A list of structs, lists, maps or `Opt` is refused, and the rule that two such items are the same is the Input's [`Validate`](./errors.md#invalid).
+A named slice type with `Unique() bool` that returns `true` is a list whose items are all different ([ADR 0021](../adr/0021-validation-is-a-method-and-a-few-constraint-types.md)). It is read once at Registration, and checked after the list is decoded wherever a list is: a JSON array, repeated keys of a `Query`, `Header`, `Cookie` or `Form`, and a [comma-separated list](#commaseparated-method). It composes with [`Items`](#items-method) on the same type. The items must be of a kind whose equality is plain: a string (compared byte for byte, so `a` and `A` differ), an integer, a boolean, a float (compared by value, so `1` and `1.0` are one number) or a `uuid.UUID`. A list of structs, lists, maps or `Opt` is refused, and the rule that two such items are the same is the Input's [`Validate`](./errors.md#invalid).
 
 A failure is one entry at the first item that repeats an earlier one (`body.tags[3]`), with the rule `unique` and the sentence `repeats an earlier item`, which never holds the client's value. The check is made once every item has decoded and the length is within `Items`. A list of up to 16 items is compared pairwise and allocates nothing; a longer one goes through a set sized to it. The document states `uniqueItems: true`. Refused at Registration: a `Unique` that returns `false` (it states nothing), on a type that is not a slice (a map, a string, an integer), on a slice that decodes itself (`[]byte`, a `TextUnmarshaler`), with another signature on a slice, and on a slice whose items are not a kind above:
 
@@ -587,9 +896,17 @@ On a string or integer type, the names `Length` and `Range`, on an integer or fl
 POST /x: CountLengthBody.Body.Name: bites_test.lengthIsACount has a Length method, so it carries a bound, but Length must be func() (min, max int): rename the method if it means something else
 ```
 
+### A method one edit from a rule's name
+
+A rule is read by its name, so a misspelled one would be ignored and the bound, the default or the wire name its author meant would be missing in silence. A method on the Input, or on a type its sections reach (a section's own type, a field's type, a list element, a map key or value, what an `Opt`, a `Null` or a `RawJSON` holds), whose name is one edit from a rule's (a letter added, dropped or changed, or two neighbours swapped: `Lenght`, `Item`, `Default`, `Rnage`) and whose shape is the rule's (no argument, and results of the rule's kinds) is refused at Registration, naming the rule it is near. The rules are `Length`, `Range`, `Items`, `Members`, `MultipleOf`, `ExclusiveMin`, `ExclusiveMax`, `Unique`, `CommaSeparated`, `Pattern`, `Format`, `Values`, `Check`, `Validate`, `WireNames`, `Defaults`, `Descriptions`, `DeprecatedFields`, `Example`, `Discriminator`, `ServerOnly`, `JSONSchema`, `Accept`, `MaxSize` and `Dimensions`. A method of another shape is the domain's own and is left alone: `Item(i int) string` takes an argument, and `Value() (driver.Value, error)` is `database/sql`'s, not `Values`. The types of bites are not read, since their methods are known.
+
+```text
+GET /x: TypoLength.Query.Slug: typoSlug has a method Lenght, one edit from the rule Length, which Registration reads and would not find; did you mean Length? Rename it Length if it states the rule, or give it a name that is not one edit from a rule's if it means something else
+```
+
 ## Body types
 
-The type of the `Body` Section decides how a request body is read ([ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md)):
+The type of the `Body` Section decides how a JSON, raw or streamed request body is read, and a form is its own Section, [`Form`](#form), beside it ([ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md)). An Input with both a `Body` and a `Form` is refused: a request has one body.
 
 | `Body` is | Accepts | Read as |
 |---|---|---|
@@ -597,35 +914,52 @@ The type of the `Body` Section decides how a request body is read ([ADR 0044](..
 | `Opt[T]` of a struct, slice or map | the same | JSON, or nothing: a request with no body leaves the `Opt` unset |
 | `Raw[T]` | the same | JSON, with the exact bytes kept |
 | `[]byte` | any | the bytes as sent |
-| `Form[T]` | `application/x-www-form-urlencoded` | form fields, decoded like a Query section |
-| `Multipart[T]` | `multipart/form-data` | fields and files decoded into `T` before the handler runs |
 | `Upload` | `multipart/form-data` | a stream of parts, read by the handler |
 | `BodyReader` | any | the bytes as sent, as an `io.Reader` the handler reads while it arrives |
 
-A body whose `Content-Type` the route does not accept is a 415, a JSON body sent with none included. An empty `[]byte` body is allowed; an empty JSON or `Raw[T]` body is a 400 `required` at `body`, unless the Body is an `Opt[T]`. A body over `MaxBody` is a 413 and one that arrives too slowly is a 408. A JSON body with a member the type does not have is a 400 naming it (`unknown field`), unless the route has `AcceptUnknownMembers`. The decoder reports every error, not the first, up to 20, and nesting over `Limits.MaxDepth` is a 400 ([ADR 0015](../adr/0015-json-is-our-own-codec-on-jsontext.md)). A body that is a string, a pointer, or holds an interface is refused at Registration (`BodyString.Body is string; a Body is a struct, slice or map (read as JSON), []byte, Raw[T], Form[T], Multipart[T] or Upload`).
+A body whose `Content-Type` the route does not accept is a 415, a JSON body sent with none included. An empty `[]byte` body is allowed; an empty JSON or `Raw[T]` body is a 400 `required` at `body`, unless the Body is an `Opt[T]`. A body over `MaxBody` is a 413 and one that arrives too slowly is a 408. A JSON body with a member the type does not have is a 400 naming it (`unknown field`), unless the route has `AcceptUnknownMembers`. The decoder reports every error, not the first, up to 20, and nesting over `Limits.MaxDepth` is a 400 ([ADR 0015](../adr/0015-json-is-our-own-codec-on-jsontext.md)). A body that is a string, a pointer, or holds an interface is refused at Registration (`BodyString.Body is string; a Body is a struct, slice or map (read as JSON), []byte, Raw[T], Upload or BodyReader, and a form is a Form section beside it`).
 
 **An optional Body.** `Body bites.Opt[T]`, with `T` a struct, slice or map, is a JSON body that may be absent. A request with no body (no `Content-Length` above 0 and not chunked) leaves the `Opt` unset, and the handler reads `b, ok := in.Body.Get()`. A request with a body has it read exactly as a plain JSON body: the same 415 for a type that is not JSON, and a required field inside is still required (`{}` is a 400 naming `body.note` when `Note` is required). A body of `{}` is a sent body, not an absent one. In the API document the route's `requestBody.required` is false; it stays true for every other body. It costs nothing on the guarded axes ([ADR 0003](../adr/0003-the-trade-budget.md)). Refused at Registration:
 
 | Mistake | Reason in the message |
 |---|---|
 | an `Opt` Body of a scalar | `POST /x: BodyOpt.Body is Opt[string]; an Opt Body is a JSON body that may be absent, so it holds a struct, slice or map` |
-| an `Opt` Body of a `Raw`, `Form`, `Multipart`, `Upload`, `BodyReader` or `[]byte` | `POST /x: BodyOptRaw.Body is Opt[Raw[struct { N int }]]; an Opt Body is a JSON body that may be absent, and a Raw[struct { N int }] is a Body of its own: give it without Opt` |
+| an `Opt` Body of a `Raw`, `Upload`, `BodyReader` or `[]byte` | `POST /x: BodyOptRaw.Body is Opt[Raw[struct { N int }]]; an Opt Body is a JSON body that may be absent, and a Raw[struct { N int }] is a Body of its own: give it without Opt` |
 
-Allocations: a typed JSON POST is 2; a body that did not all arrive with its head, or a chunked one, is 3; a `Form[T]` POST is 2; a `Multipart[T]` POST is 3, plus 2 for each file kept in memory ([ADR 0003](../adr/0003-the-trade-budget.md)).
+Allocations: a typed JSON POST is 2; a body that did not all arrive with its head, or a chunked one, is 3; a urlencoded `Form` POST is 2; a multipart `Form` POST is 3, plus 2 for each file kept in memory ([ADR 0003](../adr/0003-the-trade-budget.md)).
 
 Guide: [requests](../guide/requests.md) and [forms and uploads](../guide/forms-and-uploads.md).
 
 ### `Form`
 
+A form is the Input's `Form` section, a struct taken by value beside `Path`, `Query`, `Header`, `Cookie` and `Body`:
+
 ```go
-type Form[T any] struct {
-	Value T
+type CreateNote struct {
+	Form struct {
+		Title string
+		Tags  []string
+	}
 }
 ```
 
-Form is a Body read as `application/x-www-form-urlencoded`. `T` is a struct whose fields are decoded exactly like a Query section: the same field types, repeated keys for a list, `Opt` for a field that may be missing, the constraint types, and wire names from the naming policy or `WireNames`. The handler reads `in.Body.Value.Name`. A mistake is located as `body.name` and a list element as `body.tags[1]`. A field the type does not have is a 400 `unknown field` at `body.<name>` (unlike Query), unless the route has `AcceptUnknownMembers`. A form with more fields than `Limits.MaxFields` is a 413.
+The handler reads `in.Form.Title`. Its fields are decoded exactly like a Query section: the same field types, repeated keys for a list, `Opt` for a field that may be missing, the constraint types, and wire names from the naming policy or `WireNames`. A mistake is located as `body.title` and a list element as `body.tags[1]`. A field the type does not have is a 400 `unknown field` at `body.<name>` (unlike Query), unless the route has `AcceptUnknownMembers`. A form with more fields than `Limits.MaxFields` is a 413.
 
-Refused at Registration: a `Form` of a non-struct (`FormOfInt.Body is a Form of int; a Form wraps a struct whose fields are the form fields`), of an `Opt` or `Null`, a `Null` or nested struct field, a pointer to a `Form`, and a `Form` on a GET, HEAD or DELETE route.
+**A Form with no file field is read as `application/x-www-form-urlencoded` only.** A `multipart/form-data` body sent to it is a 415 with the detail `the body must be sent as application/x-www-form-urlencoded: this form has no file field, so it is not read as multipart/form-data`, and any other media type is a 415 saying `the body must be sent as application/x-www-form-urlencoded`. It is a body read whole, like JSON, so [`Decompress`](#decompress), `Idempotency` and the allocation budget apply to it, and the API document states one media type for it. **A Form that holds a file field is read as `multipart/form-data`**: see [a multipart `Form`](#a-multipart-form).
+
+In the API document a urlencoded Form is `application/x-www-form-urlencoded` and a multipart one `multipart/form-data`; an anonymous `Form` struct becomes a component named after the Input with `Form` appended (`UploadFileForm`), where a JSON body's is `...Body`.
+
+Refused at Registration (each a row of the refusal table, after the route label):
+
+| Mistake | Message |
+|---|---|
+| a `Form` and a `Body` in one Input | `UploadFile has both UploadFile.Body and UploadFile.Form, and a request has one body: keep Form for a form (urlencoded, or multipart when it holds a file), or Body for JSON, Raw[T], []byte, Upload or BodyReader` |
+| a `Form` on a GET, HEAD or DELETE route | `GET /x: X.Form is a Form section, but a GET route has no request body` |
+| a `Form` that is not a struct | `X.Form is int; a Form is a struct whose fields are the form fields, and a field that may be missing is an Opt inside it` |
+| a `Form` that is a pointer | `X.Form is a pointer; a section is a struct taken by value, and a pointer cannot say whether nil meant absent or null` |
+| a `Form` and an `Upload` in one Input | `X holds a Form and an Upload; a request body is read one way` |
+| a `Null` or a nested struct field | the text a Query field gets |
+| a Policy or a Provider that asks for a `Form` section | the text it gets for `Body`, with `the dependency Form` |
 
 ### `Raw`
 
@@ -641,7 +975,11 @@ Raw is a Body that keeps the exact bytes beside the decoded value, for a webhook
 ### `RawJSON`
 
 ```go
-type RawJSON[T any] = wire.RawJSON[T]
+type RawJSON[T any] struct {
+	// JSON is the value exactly as it arrived, or the bytes to write. Nil is null on the wire.
+	JSON json.RawMessage
+	// Has unexported fields.
+}
 ```
 
 RawJSON is a JSON value the application owns and does not decode, read and written as bytes and described in the API document as `T` ([ADR 0087](../adr/0087-a-json-value-the-app-owns-is-raw-json-bytes-documented-as-a-type.md)): a patch of style fields an editor defines, a batch of operations. It is a member of a Body, an Output, a list, a map, an `Opt` or a `Null`, never a whole body (that is [`Raw`](#raw) or `[]byte`).
@@ -666,6 +1004,22 @@ type StylePatch struct {
 	Color string `json:"color"`
 }
 ```
+
+### `RawJSON.MarshalJSON`
+
+```go
+func (r RawJSON[T]) MarshalJSON() ([]byte, error)
+```
+
+MarshalJSON writes `JSON` as it is, or `null` when it is empty.
+
+### `RawJSON.UnmarshalJSON`
+
+```go
+func (r *RawJSON[T]) UnmarshalJSON(b []byte) error
+```
+
+UnmarshalJSON keeps a copy of `b`, `null` included, so nothing pooled reaches the handler.
 
 ### `IfMatch`
 
@@ -692,13 +1046,13 @@ type UpdateRoom struct {
 	Body   struct{ Name string }
 }
 
-func updateRoom(ctx context.Context, in UpdateRoom) (bites.Tagged[Room], error) {
+func updateRoom(ctx context.Context, in UpdateRoom) (bites.OK[Room], error) {
 	cur := Room{ID: in.Path.ID, Name: "lobby", Version: 7} // loaded with the row locked
 	if err := in.Header.IfMatch.Check(strconv.FormatInt(cur.Version, 10)); err != nil {
-		return bites.Tagged[Room]{}, err // a 428 with no If-Match, a 412 with a stale one
+		return bites.OK[Room]{}, err // a 428 with no If-Match, a 412 with a stale one
 	}
 	cur.Name, cur.Version = in.Body.Name, cur.Version+1
-	return bites.Tagged[Room]{Body: cur, ETag: bites.ETag{Version: strconv.FormatInt(cur.Version, 10)}}, nil
+	return bites.OK[Room]{Body: cur, ETag: bites.ETagOf(strconv.FormatInt(cur.Version, 10))}, nil
 }
 ```
 
@@ -917,15 +1271,9 @@ ErrPartClosed is returned by a Part read after `Next` moved the upload on. Test 
 
 ## Multipart forms
 
-### `Multipart`
+### A multipart `Form`
 
-```go
-type Multipart[T any] struct {
-	Value T
-}
-```
-
-Multipart is a Body read as `multipart/form-data` and decoded into `T` before the handler runs. Choose [`Upload`](#upload) when the handler must see the bytes while they arrive (a file larger than it can keep, a signature checked on the way); choose `Multipart` when it wants the fields and the files together as values. `T` is a struct whose fields are the form's fields: a text field is decoded exactly like a [`Form`](#form) field (the same types, `Opt`, repeated names for a list, the constraint types, `WireNames`, `Defaults`, at most 64 fields and 8 lists), and a file field is a [`FormFile`](#formfile), a named struct embedding one, an `Opt` of either for at most one file, or a slice of either for any number under one name. The handler reads `in.Body.Value.Title`. A mistake is located as `body.title`, a list element as `body.tags[1]`, a file as `body.cover`; a field the type does not have is a 400 `unknown field` unless the route has `AcceptUnknownMembers`.
+A [`Form`](#form) section that holds a file field is read as `multipart/form-data` and decoded into the section's struct before the handler runs. Choose [`Upload`](#upload) when the handler must see the bytes while they arrive (a file larger than it can keep, a signature checked on the way); choose a multipart `Form` when it wants the fields and the files together as values. The section's fields are the form's fields: a text field is decoded exactly like a urlencoded [`Form`](#form) field (the same types, `Opt`, repeated names for a list, the constraint types, `WireNames`, `Defaults`, at most 64 fields and 8 lists), and a file field is a [`FormFile`](#formfile), a named struct embedding one, an `Opt` of either for at most one file, or a slice of either for any number under one name. The handler reads `in.Form.Title`. A mistake is located as `body.title`, a list element as `body.tags[1]`, a file as `body.cover`; a field the type does not have is a 400 `unknown field` unless the route has `AcceptUnknownMembers`.
 
 The other Sections are decoded first, and a mistake in one is a 400 answered before a byte of the body is read (so a client that sent `Expect: 100-continue` never sends it). The body is then read whole, before `Validate` and the handler, and every mistake in its fields and files is one 400, up to 20. `Validate` may call `Size` and `ContentType` of a file and not read it.
 
@@ -941,44 +1289,51 @@ func (Photo) Dimensions() bites.Dimensions {
 }
 
 type NewListing struct {
-	Body bites.Multipart[struct {
+	Form struct {
 		Title   bites.NonEmpty
 		Price   int64
 		Cover   Photo            // exactly one file, required
-		Gallery []Photo          // zero or more files under one name
+		Gallery Photos           // zero to 8 files under one name
 		Floor   bites.Opt[Photo] // at most one file
-	}]
+	}
 }
+
+// Photos is a list of files: its Items method says how many.
+type Photos []Photo
+
+func (Photos) Items() (min, max int) { return 0, 8 }
 ```
 
 Where a file lives: in memory while the request's files stay at or under 256 KiB (fixed in code) and the app's share (`Limits.UploadMemory`, 32 MiB) has room, and otherwise in an unlinked temporary file in `Limits.UploadDir` (`os.TempDir()` by default). Both figures are judgements, not measurements of a workload. The file is unlinked the moment it is made and the framework closes it when the request ends, so a handler that panics or a crash leaves nothing in the directory. A file part is read, and a file made, only for a field the type has.
 
-Limits, all on by default and none a way out of `MaxBody`: the body (`MaxBody`, required on the route or a group above it, no default, 413); one file (the `MaxSize()` of its type, else `MaxBody`; 413 at `body.cover`, `the file is over 5242880 bytes`); the parts (`MaxParts`, 128, 413); one text field (`Limits.MaxFieldBytes`, 64 KiB) and all the text of a request (`Limits.MaxFormBytes`, 1 MiB), 413 at the field; the routes in flight (`MaxInFlight`). A file that would pass the memory bounds goes to disk and the client is told nothing. A part with no name, a truncated body and malformed framing are the 400 an `Upload` gives, and close the connection.
+Limits, all on by default and none a way out of `MaxBody`: the body (`MaxBody`, derived at Registration when the route and its groups give none, see below; 413); one file (the `MaxSize()` of its type, else `MaxBody`; 413 at `body.cover`, `the file is over 5242880 bytes`); the parts (`MaxParts`, 128, 413); one text field (`Limits.MaxFieldBytes`, 64 KiB) and all the text of a request (`Limits.MaxFormBytes`, 1 MiB), 413 at the field; the routes in flight (`MaxInFlight`). A file that would pass the memory bounds goes to disk and the client is told nothing. A part with no name, a truncated body and malformed framing are the 400 an `Upload` gives, and close the connection.
 
 The located answers: `required` for a missing field or file; `the file must be image/png or image/jpeg, and its content is application/pdf` (400, from `Accept`, which checks the first bytes of the file and never the name or the type the client declared); `the image is 5000 pixels wide, at most 4096 are allowed` (400, from `Dimensions`); `expected one file, got 2` for a repeated name given to a single file; `a file part needs a filename` for a plain text part sent under a file field's name; `a text field was sent as a file` for the reverse.
 
 
-In the API document the body is `multipart/form-data` with the object schema of `T`: a text field as in a `Form`, a file `{"type": "string", "format": "binary"}`, a list of files an array of those and not required, and an `encoding` entry for each file field whose type has `Accept` (`{"contentType": "image/png, image/jpeg"}`); `MaxSize` is stated in the field's description.
+**The route's `MaxBody` is derived** when the route, or a group above it, gives none: the `MaxSize` of every file field (a list of files is `MaxSize` times the maximum of its `Items` method, so it is a named slice type such as `Photos`), plus `Limits.MaxFormBytes` (1 MiB by default) when the form has any text field, plus 1 KiB of framing for each of the route's `MaxParts` parts (128 by default, so 128 KiB). The 1 KiB bounds a part's boundary line (at most 74 bytes), its `Content-Disposition` with a 255-byte file name, its `Content-Type` and the CRLFs; a browser writes about 200 bytes. A `MaxBody` that is given and at least the derived number is kept; a smaller one is refused naming the number. A file type with no `MaxSize` (or a bare `FormFile`) and a list of files with no `Items` cannot be derived from, so the route must be given `MaxBody`. The start-up log line is `upload POST /x: max body bytes, derived from the Form's MaxSize, MaxFormBytes and MaxParts` with `source=default`, and `upload POST /x: max body bytes` with `source=custom` when given; the body timeout is derived from it as for any upload. A list over the maximum of its `Items` is a 400 at the field, and the files past it are not received. A multipart `Form` is a stream, so `Decompress` on its route is refused.
+
+In the API document the body is `multipart/form-data` with the object schema of the Form: a text field as in a `Form`, a file `{"type": "string", "format": "binary"}`, a list of files an array of those and not required, and an `encoding` entry for each file field whose type has `Accept` (`{"contentType": "image/png, image/jpeg"}`); `MaxSize` is stated in the field's description.
 
 Refused at Registration (each a row of the refusal table, after the route label):
 
 | Mistake | Message |
 |---|---|
-| `T` not a struct, or an `Opt` or `Null` | `NewListing.Body is a Multipart of Listing, but a Multipart wraps a struct whose fields are the form fields and files` |
-| no `MaxBody` on the route or a group above it | `NewListing.Body has no MaxBody: how much a route may receive is the application's decision (an avatar wants 2 MiB, a video 2 GiB), so there is no default; give the route or its group MaxBody` |
-| a `FormFile` in a `Form` | `NewListing.Body.Value.Cover is a FormFile in a Form; a Form is read as application/x-www-form-urlencoded and cannot carry a file, so make the Body a Multipart` |
-| a `FormFile` in a Query, Header, Path or Cookie Section, or in a JSON body | `NewListing.Query.Cover is a FormFile in a Query; a file is a part of a multipart body, so make the Body a Multipart` |
-| a pointer, map, array, `[]Opt[F]`, `Opt[[]F]`, `[]byte`, `*multipart.FileHeader` or `io.Reader` as a file field | `NewListing.Body.Value.Cover is a *bites.FormFile; a file field is a FormFile, an Opt of one, or a slice of one` (with `(bites has no multipart.FileHeader; FormFile.Open returns the reader)` for the last three) |
-| an `Accept` entry that bites cannot tell by content (`text/csv`, `font/*`) | `NewListing.Body.Value.Cover: Photo.Accept returns "text/csv"; the content of a file is checked, and bites can tell only image/png, image/jpeg, image/gif, image/webp, image/bmp, image/x-icon, image/avif, image/heic, application/pdf, application/zip, application/gzip, audio/mpeg, audio/wav, application/ogg, video/mp4, video/webm, text/plain, application/octet-stream: list one of those (text/plain is any text, such as CSV, JSON or HTML, so check the rest in Validate)` |
-| a `Dimensions` with no `MaxWidth` or `MaxHeight`, a minimum over its maximum, another signature, or an `Accept` that is not only `image/png`, `image/jpeg` and `image/gif` | `NewListing.Body.Value.Cover: Photo.Dimensions returns MaxWidth 0 and MaxHeight 0; both are the most pixels an image may have, and both are needed because a small file can declare a huge image (a decompression bomb)` |
-| an `Accept` entry that is not `type/subtype` or `type/*`, an empty list, or `*/*` | `NewListing.Body.Value.Cover: Photo.Accept returns "image"; an entry is a media type such as image/png or image/*` |
-| a `MaxSize` under 1 or over the route's `MaxBody` | `NewListing.Body.Value.Cover: Photo.MaxSize returns 0; it is the most bytes of the file, and at most MaxBody` |
-| `Accept` or `MaxSize` with another signature | `NewListing.Body.Value.Cover: Photo.MaxSize is func() int; it must be func() int64, the most bytes of the file` |
-| a file type with fields besides the embedded `FormFile` | `NewListing.Body.Value.Cover is a Photo with fields besides the embedded FormFile; a file type is a FormFile or a struct whose only field is an embedded FormFile` |
-| more than 8 lists, files included | `NewListing.Body.Value.Gallery has more than 8 lists` |
-| a `Multipart` on a GET, HEAD or DELETE route | `NewListing.Body is a Multipart on a GET route; a body is sent with POST, PUT or PATCH` |
-| a `Multipart` and an `Upload` in one Input | `NewListing holds a Multipart and an Upload; a request body is read one way` |
-| a `Multipart` held by a JSON body or a slice | `NewListing.Body holds a Multipart; a Multipart is the whole Body, read as a form, not a field of a JSON body` |
+| a bare `FormFile` | `X.Form.Cover is a bare FormFile, which has no MaxSize, so the most the route may receive cannot be derived from X.Form: make it a type that embeds FormFile with a method MaxSize() int64, or give the route or its group MaxBody` |
+| a file type with no `MaxSize` | `X.Form.Cover is a Photo, which has no MaxSize, so the most the route may receive cannot be derived from X.Form: give Photo a method MaxSize() int64, or give the route or its group MaxBody` |
+| a list of files with no `Items` | `X.Form.Pics is a list of files with no Items method, so how many files it holds, and the most the route may receive, cannot be derived from X.Form: make it a named slice type with a method Items() (min, max int), or give the route or its group MaxBody` |
+| a `MaxBody` below the derived number | `X.Form: the route is given MaxBody(1048576), but a valid request to this form can be 1703936 bytes (the MaxSize of its files, 1048576 bytes of text by Limits.MaxFormBytes when it has a text field, and 1024 bytes of framing for each of 128 parts by MaxParts): leave MaxBody off the route so it is derived, or give at least MaxBody(1703936)` |
+| a `FormFile` in a Query, Header, Path or Cookie Section | `NewListing.Query.Cover is a FormFile in a Query; a file is a part of a multipart body, so move the field to the Input's Form section` |
+| a `FormFile` in a JSON Body | `X.Body.Cover is a FormFile in a JSON body; a file is a part of a multipart body, so move the fields to a Form section of the Input, which is read as multipart/form-data when it holds a file` |
+| a pointer, map, array, `[]Opt[F]`, `Opt[[]F]`, `[]byte`, `*multipart.FileHeader` or `io.Reader` as a file field | `NewListing.Form.Cover is a *bites.FormFile; a file field is a FormFile, an Opt of one, or a slice of one` (with `(bites has no multipart.FileHeader; FormFile.Open returns the reader)` for the last three) |
+| an `Accept` entry that bites cannot tell by content (`text/csv`, `font/*`) | `NewListing.Form.Cover: Photo.Accept returns "text/csv"; the content of a file is checked, and bites can tell only image/png, image/jpeg, image/gif, image/webp, image/bmp, image/x-icon, image/avif, image/heic, application/pdf, application/zip, application/gzip, audio/mpeg, audio/wav, application/ogg, video/mp4, video/webm, text/plain, application/octet-stream: list one of those (text/plain is any text, such as CSV, JSON or HTML, so check the rest in Validate)` |
+| a `Dimensions` with no `MaxWidth` or `MaxHeight`, a minimum over its maximum, another signature, or an `Accept` that is not only `image/png`, `image/jpeg` and `image/gif` | `NewListing.Form.Cover: Photo.Dimensions returns MaxWidth 0 and MaxHeight 0; both are the most pixels an image may have, and both are needed because a small file can declare a huge image (a decompression bomb)` |
+| an `Accept` entry that is not `type/subtype` or `type/*`, an empty list, or `*/*` | `NewListing.Form.Cover: Photo.Accept returns "image"; an entry is a media type such as image/png or image/*` |
+| a `MaxSize` under 1 or over the route's given `MaxBody` | `NewListing.Form.Cover: Photo.MaxSize returns 0; it is the most bytes of the file, and at most MaxBody` |
+| `Accept` or `MaxSize` with another signature | `NewListing.Form.Cover: Photo.MaxSize is func() int; it must be func() int64, the most bytes of the file` |
+| a file type with fields besides the embedded `FormFile` | `NewListing.Form.Cover is a Photo with fields besides the embedded FormFile; a file type is a FormFile or a struct whose only field is an embedded FormFile` |
+| more than 8 lists, files included | `NewListing.Form.Gallery has more than 8 lists` |
+| a multipart `Form` on a GET, HEAD or DELETE route, beside a `Body`, or beside an `Upload` | the rows of [`Form`](#form) |
 
 `Limits.UploadMemory`, `MaxFieldBytes` and `MaxFormBytes` below zero, and a `Limits.UploadDir` that does not exist or cannot be written, are refused by `New` (see [`Limits`](./app.md#limits)). A spill directory on tmpfs is not refused: the start-up log warns that a file written there is memory.
 
@@ -1000,7 +1355,7 @@ type FormFile struct {
 }
 ```
 
-FormFile is one file received in a [`Multipart`](#multipart) body, and the type a named struct embeds when the field must say what it accepts. Three methods on that type state what a file must be, each checked on the file's content and never on the name or the type the client sent: `Accept() []string` lists the media types the content may be (`image/png`, `image/*`; the first bytes are sniffed, and an entry bites cannot tell apart is refused at Registration, see [`SniffedTypes`](#sniffedtypes)); `MaxSize() int64` is the most bytes of the file; `Dimensions() Dimensions` bounds the pixels of a PNG, JPEG or GIF ([`Dimensions`](#dimensions)). A bare `FormFile` accepts any type and is bounded by the route's `MaxBody`. `Name` is the form field the file was sent under, `FileName` and `ContentType` are what the client sent, as data (`FileName` is never a path, the framework never opens it, and `ContentType` is never checked), `Sniffed` is the media type of the first bytes of the file (one of `SniffedTypes`: `image/png` for a PNG whatever the client declared, `text/plain` for bytes with no binary byte such as a CSV, JSON, HTML or SVG file, `application/octet-stream` for the rest and for an empty file; empty only on the zero `FormFile`), and `Size` is the bytes actually received, not declared.
+FormFile is one file received in a multipart [`Form`](#a-multipart-form), and the type a named struct embeds when the field must say what it accepts. Three methods on that type state what a file must be, each checked on the file's content and never on the name or the type the client sent: `Accept() []string` lists the media types the content may be (`image/png`, `image/*`; the first bytes are sniffed, and an entry bites cannot tell apart is refused at Registration, see [`SniffedTypes`](#sniffedtypes)); `MaxSize() int64` is the most bytes of the file; `Dimensions() Dimensions` bounds the pixels of a PNG, JPEG or GIF ([`Dimensions`](#dimensions)). A bare `FormFile` accepts any type and has no `MaxSize`, so the route must be given `MaxBody`. `Name` is the form field the file was sent under, `FileName` and `ContentType` are what the client sent, as data (`FileName` is never a path, the framework never opens it, and `ContentType` is never checked), `Sniffed` is the media type of the first bytes of the file (one of `SniffedTypes`: `image/png` for a PNG whatever the client declared, `text/plain` for bytes with no binary byte such as a CSV, JSON, HTML or SVG file, `application/octet-stream` for the rest and for an empty file; empty only on the zero `FormFile`), and `Size` is the bytes actually received, not declared.
 
 A file that breaks a rule is a 400 at its field (`body.cover`) saying what was found; one over `MaxSize` is a 413. A file whose content `Accept` does not list is never kept, in memory or on disk: it is refused on its first 32 KiB and the rest is discarded as it arrives. A `Dimensions` is checked once the file is received. [ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md) decides it.
 
@@ -1018,7 +1373,7 @@ Open returns an independent reader over the file each time it is called. Copy th
 
 ```go
 func create(ctx context.Context, in NewListing) (bites.Created[string], error) {
-	r, err := in.Body.Value.Cover.Open()
+	r, err := in.Form.Cover.Open()
 	if err != nil {
 		return bites.Created[string]{}, err
 	}
@@ -1060,10 +1415,10 @@ A mistake is a 400 at the field: `the image is 5000 pixels wide, at most 2048 ar
 ### `SniffedTypes`
 
 ```go
-var SniffedTypes []string
+func SniffedTypes() []string
 ```
 
-SniffedTypes is every media type [`FormFile.Sniffed`](#formfile) and [`SniffMediaType`](#sniffmediatype) can name, and so every type an `Accept` may list (and every major type of one followed by `/*`): image/png, image/jpeg, image/gif, image/webp, image/bmp, image/x-icon, image/avif, image/heic, application/pdf, application/zip, application/gzip, audio/mpeg, audio/wav, application/ogg, video/mp4, video/webm, text/plain, application/octet-stream. It is the list a refusal of an `Accept` prints. SVG, HTML, CSV and JSON are not on it: they are text and sniff as `text/plain`, so a file a browser would run is never taken for an image. Do not change the slice.
+SniffedTypes returns, in a slice of the caller's own, every media type [`FormFile.Sniffed`](#formfile) and [`SniffMediaType`](#sniffmediatype) can name, and so every type an `Accept` may list (and every major type of one followed by `/*`): image/png, image/jpeg, image/gif, image/webp, image/bmp, image/x-icon, image/avif, image/heic, application/pdf, application/zip, application/gzip, audio/mpeg, audio/wav, application/ogg, video/mp4, video/webm, text/plain, application/octet-stream. It is the list a refusal of an `Accept` prints. SVG, HTML, CSV and JSON are not on it: they are text and sniff as `text/plain`, so a file a browser would run is never taken for an image.
 
 ### `SniffMediaType`
 
@@ -1101,7 +1456,7 @@ Two optional methods change how a type is read. Neither is an exported name of t
 
 ### WireNames method
 
-A struct used as a `Path`, `Query`, `Header` or `Cookie` section, or as the `T` of a `Form[T]` body, may have the method `WireNames() map[string]string`, which renames fields on the wire by Go field name, replacing what the naming policy would give them ([ADR 0011](../adr/0011-one-naming-policy-for-wire-names.md)). It is how a query parameter called `p` or `per-page` is read into a field with a Go name. A JSON body does not use it: the codec names JSON members by the naming policy alone. In a section made of embedded structs each struct's `WireNames` names its own fields, the section's own wins for a field both name, and a method only promoted from the one embedded struct that has it is that struct's, not the section's. Each key must name a field of the struct whose method gives it; one that does not is a Registration panic, a row of the refusal table:
+A struct used as a `Path`, `Query`, `Header` or `Cookie` section, or a `Form` section, may have the method `WireNames() map[string]string`, which renames fields on the wire by Go field name, replacing what the naming policy would give them ([ADR 0011](../adr/0011-one-naming-policy-for-wire-names.md)). It is how a query parameter called `p` or `per-page` is read into a field with a Go name. A JSON body does not use it: the codec names JSON members by the naming policy alone. In a section made of embedded structs each struct's `WireNames` names its own fields, the section's own wins for a field both name, and a method only promoted from the one embedded struct that has it is that struct's, not the section's. Each key must name a field of the struct whose method gives it; one that does not is a Registration panic, a row of the refusal table:
 
 ```text
 GET /x: StaleNamesIn.Query.WireNames names Gone, which is not a field
@@ -1126,16 +1481,17 @@ type ListPage struct {
 
 ### Defaults method
 
-A struct used as a `Query`, `Header` or `Cookie` section, or as the `T` of a `Form[T]` body, may have the method `Defaults() map[string]string` (so the section is a named type: an inline `Query struct{...}` has no methods), which says by Go field name what an omitted field means, written as a client would send it ([ADR 0041](../adr/0041-presence-is-a-type.md)). The field stays a plain `T`: the handler reads `in.Query.Limit` and never sees an absence, the field is no longer required, and the API document gives the parameter `required: false` and `default` in its schema, from the same entry. Each entry is decoded at Registration by the field's own text decoder, so a default is held to the field type's `Range`, `Length`, `Values`, `Pattern` and `Check`, and the same decoder fills the field on each request that omits it. A field sent with a bad value (`?limit=x`, `?limit=`) is a 400 and does not fall back to its default, and `Validate` runs after the defaults are in. In a section made of embedded structs each struct's `Defaults` states its own fields' defaults and the section's own wins for a field both name, so two routes may share one `Paging` and differ in `Limit`. A field the method does not name is as required as ever. A default for a path parameter, an `Opt`, a list or a `CSV` is refused, and so is a `Defaults` method on a type read as a JSON `Body`. Each is a Registration panic, a row of the refusal table:
+A struct used as a `Query`, `Header` or `Cookie` section, or as a `Form` section, may have the method `Defaults() map[string]string` (so the section is a named type: an inline `Query struct{...}` has no methods), which says by Go field name what an omitted field means, written as a client would send it ([ADR 0041](../adr/0041-presence-is-a-type.md)). The field stays a plain `T`: the handler reads `in.Query.Limit` and never sees an absence, the field is no longer required, and the API document gives the parameter `required: false` and `default` in its schema, from the same entry. Each entry is decoded at Registration by the field's own text decoder, so a default is held to the field type's `Range`, `Length`, `Values`, `Pattern` and `Check`, and the same decoder fills the field on each request that omits it. A field sent with a bad value (`?limit=x`, `?limit=`) is a 400 and does not fall back to its default, and `Validate` runs after the defaults are in. In a section made of embedded structs each struct's `Defaults` states its own fields' defaults and the section's own wins for a field both name, so two routes may share one `Paging` and differ in `Limit`. A field the method does not name is as required as ever. A default for a path parameter, an `Opt`, a list or a comma-separated list is refused, so is a `Defaults` method on the Input itself (the section's type must be named to carry one), and so is a `Defaults` method on a type read as a JSON `Body`. Each is a Registration panic, a row of the refusal table:
 
 | Mistake | Message (after the route label) |
 |---|---|
 | an entry naming no field | `DefTypoIn.Query.Defaults names Lmit, which is not a field of defTypoQuery (its fields: Limit)` |
 | a path parameter | `DefPathIn.Path.ID has a default, but a path parameter is always present` |
 | an `Opt` | `DefOptIn.Query.Limit is an Opt and has a default: a default removes the absence an Opt exists to report, so make it a plain int` |
-| a list or a `CSV` | `DefListIn.Query.Tags is a list and has a default: a list default would be one slice shared by every request or a copy made for each, so a list has none` |
+| a list or a comma-separated list | `DefListIn.Query.Tags is a list and has a default: a list default would be one slice shared by every request or a copy made for each, so a list has none` |
 | a value its type refuses | `DefRangeIn.Query.Limit has the default "500", which its own type refuses: expected an integer between 1 and 100` |
-| a JSON `Body` | `DefBodyIn.Body: defBodyType has a Defaults method, but a JSON Body does not read it: use Opt[T] and Or in the handler, or a Form[T], whose fields are read like a Query` |
+| on the Input, not a section's type (and `WireNames` likewise) | `InputDefaults has a Defaults method, but Defaults is read on a section's own type, and the Input is not one: declare the section as a named type (type listQuery struct{ ... }, then Query listQuery) and give that type the method, since an inline Query struct{ ... } cannot carry a method` |
+| a JSON `Body` | `DefBodyIn.Body: defBodyType has a Defaults method, but a JSON Body does not read it: use Opt[T] and Or in the handler, or a Form section, whose fields are read like a Query` |
 
 A default costs no allocation for a built-in type and what a sent value costs for a `TextUnmarshaler`. Nothing here is dynamic: a default that depends on the clock or on another field is an `Opt` the handler resolves.
 
@@ -1190,7 +1546,7 @@ These are `RouteOption` values: given to a route they apply to it, given to a `G
 
 ### Discriminator method
 
-A struct with the method `Discriminator() string`, on the value receiver, is a **tagged union**: a JSON value of several kinds, as a WebSocket protocol's frames are ([ADR 0083](../adr/0083-a-json-value-of-several-kinds-is-a-tagged-union-of-opt-variants.md)). Each field is an `Opt` of a struct, one variant, whose tag is the field's wire name, and the method returns the member that carries the tag. A value has exactly one variant set; on the wire it is that variant's object with the tag as a member, `{"type":"join","room":7}`, written first and read wherever it sits. It may be an Inbox's or a Socket's message, a Topic's payload, a JSON `Body`, a response or a field of any of them.
+A struct with the method `Discriminator() string`, on the value receiver, is a **tagged union**: a JSON value of several kinds, as a WebSocket protocol's frames are ([ADR 0083](../adr/0083-a-json-value-of-several-kinds-is-a-tagged-union-of-opt-variants.md)). Each field is an `Opt` of a struct, one variant, whose tag is the field's wire name, and the method returns the member that carries the tag. A value has exactly one variant set; on the wire it is that variant's object with the tag as a member, `{"type":"join","room":7}`, written first and read wherever it sits. It may be an Inbox's or a Socket's message, a Topics' payload, a JSON `Body`, a response or a field of any of them.
 
 <!-- compiles: decls -->
 ```go
@@ -1234,7 +1590,7 @@ A tagged union may have the optional method `ServerOnly() []string`, on the valu
 func (ServerFrame) ServerOnly() []string { return []string{"Ref"} }
 ```
 
-The case is a Topic's reference: a message too large for its broker is published as a variant (`Ref`) that [`Topic.Resolve`](websocket.md#topicresolve) turns back into the message on each instance. A server-only variant is left out of the API document (the `oneOf` of every direction), a client that sends its tag is told `expected one of:` the others, `Socket.Send` of a value that holds it returns an error naming the union, the tag and the field and sends nothing (`the union ServerFrame has its server-only variant ref (field Ref) set, which is never sent to a client`), a Topic does not send it to its Sockets (a brokered Topic logs a Warn naming the Topic and the variant, and its `Listen` functions still get it), and an HTTP answer that holds it is a 500 with the reason logged. A Topic's payload codec writes and reads it as any variant, so it crosses the broker. The zero value is no method: every variant is the clients'. Allocations: none per request, and no step for a type with no union or a union with no method. Refused at Registration, each naming the union:
+The case is a family's reference: a message too large for its broker is published as a variant (`Ref`) that the `Resolve` of [`realtime.TopicsOptions`](./realtime.md#realtimetopicsoptions) turns back into the message on each instance. A server-only variant is left out of the API document (the `oneOf` of every direction), a client that sends its tag is told `expected one of:` the others, `Socket.Send` of a value that holds it returns an error naming the union, the tag and the field and sends nothing (`the union ServerFrame has its server-only variant ref (field Ref) set, which is never sent to a client`), a [`realtime.Topics`](./realtime.md#realtimetopics) does not send it to its Sockets or readers (it logs a Warn naming the topic and the variant, and its `Listen` functions still get it), and an HTTP answer that holds it is a 500 with the reason logged. A Topics' payload codec writes and reads it as any variant, so it crosses the broker. The zero value is no method: every variant is the clients'. Allocations: none per request, and no step for a type with no union or a union with no method. Refused at Registration, each naming the union:
 
 | Mistake | Message |
 |---|---|
@@ -1279,7 +1635,7 @@ AcceptUnknownQueryKeys lets this route ignore query keys its `Query` section doe
 func MaxBody(n int64) RouteOption
 ```
 
-MaxBody sets the most bytes of request body this route (or every route of this group) reads; over it is a 413, before `100 Continue` when the `Content-Length` says so, and when the `n+1`th byte arrives for a chunked body. It must be positive. The default is `Limits.MaxBody`, 1 MiB. It is required for an Upload or a BodyReader route.
+MaxBody sets the most bytes of request body this route (or every route of this group) reads; over it is a 413, before `100 Continue` when the `Content-Length` says so, and when the `n+1`th byte arrives for a chunked body. It must be positive. The default is `Limits.MaxBody`, 1 MiB. It is required for an Upload or a BodyReader route, and for a multipart Form whose most cannot be derived from its types ([`Form`](#a-multipart-form)); a multipart Form that can be derived from is given the sum of its files' `MaxSize`, its text and its parts' framing when no `MaxBody` is given, and a smaller one is refused.
 
 Decision: [ADR 0024](../adr/0024-limits-are-on-by-default.md).
 
@@ -1301,7 +1657,7 @@ Decompress makes this route (or every route of this group) decode a request body
 
 A body sent in a coding the route does not list is a 415 that names the codings it accepts, with them in `Accept-Encoding` (`this route does not decode Content-Encoding: br; it accepts gzip, or an uncompressed body`), and a body that is not valid in its coding is a 400 (`the body is not valid gzip`). Without `Decompress`, [`WithDecompression`](./app.md#withdecompression) or a group's, a request with a `Content-Encoding` other than `identity` is a 415 that says so (`this route does not decode a body sent with Content-Encoding: gzip; send it uncompressed`): compressed bytes are never handed to a JSON decoder. The innermost option wins.
 
-It covers a JSON, form, `Raw` and `[]byte` Body. A `Multipart`, `Upload` or `BodyReader` Body is a stream the framework does not decode, and `Decompress` on its route is a Registration panic (an app-wide `WithDecompression` leaves such a route alone). A nil Decoder, a `Coding` that is not a lowercase token (or is `identity` or `*`) and a coding listed twice are refused naming the option. It costs nothing for a request without `Content-Encoding`: one scan of the head's headers for the name; a compressed request allocates its decoded body, which is the heap's and not pooled.
+It covers a JSON, `Raw` and `[]byte` Body and a urlencoded `Form`. A multipart `Form`, `Upload` or `BodyReader` is a stream the framework does not decode, and `Decompress` on its route is a Registration panic (`a compressed multipart Form, Upload or BodyReader body is not supported`) (an app-wide `WithDecompression` leaves such a route alone). A nil Decoder, a `Coding` that is not a lowercase token (or is `identity` or `*`) and a coding listed twice are refused naming the option. It costs nothing for a request without `Content-Encoding`: one scan of the head's headers for the name; a compressed request allocates its decoded body, which is the heap's and not pooled.
 
 Decision: [ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md).
 

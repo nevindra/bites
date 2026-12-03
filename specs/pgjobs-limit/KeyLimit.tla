@@ -1,5 +1,5 @@
 ---- MODULE KeyLimit ----
-\* The jobs of one concurrency key of a pgjobs kind, claimed by the claim statements of several
+\* The jobs of one limit key of a pgjobs kind, claimed by the claim statements of several
 \* instances under READ COMMITTED (ADR 0095, "Jobs of one key run at most so many at once"). A claim
 \* is a transaction: the lock of the queue, then the claim statement, whose snapshot counts the
 \* key's running jobs; its FOR UPDATE SKIP LOCKED passes over a row another claim has taken and not

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -36,13 +37,13 @@ func TestAPeriodicJobIsEnqueuedOncePerPeriodBetweenTwoInstances(t *testing.T) {
 		return nil
 	}
 	a, b := w.client(pgjobs.Options{Clock: clk}), w.client(pgjobs.Options{Clock: clk})
-	for _, c := range []*pgjobs.Client{a, b} {
-		pgjobs.Register(c, "sweep", h).Every("sweep-each-minute", time.Minute, report{Name: "sessions"})
+	for _, c := range []*pgjobs.Queue{a, b} {
+		c.Kind("sweep", h).Every(time.Minute, report{Name: "sessions"})
 	}
 	start := clk.Now()
 	for round := range 20 {
 		var wg sync.WaitGroup
-		for _, c := range []*pgjobs.Client{a, b} {
+		for _, c := range []*pgjobs.Queue{a, b} {
 			wg.Go(func() { work(t, c) })
 		}
 		wg.Wait()
@@ -53,14 +54,14 @@ func TestAPeriodicJobIsEnqueuedOncePerPeriodBetweenTwoInstances(t *testing.T) {
 		}
 		mu.Unlock()
 		clk.Advance(20 * time.Second) // three looks a period
-		for _, c := range []*pgjobs.Client{a, b} {
+		for _, c := range []*pgjobs.Queue{a, b} {
 			work(t, c)
 		}
 		clk.Advance(40 * time.Second)
 	}
 	for i, p := range periods {
 		want := start.Add(time.Duration(i) * time.Minute)
-		if !p.Equal(want) || keys[i] != "sweep-each-minute@"+strconv.FormatInt(want.Unix(), 10) {
+		if !p.Equal(want) || keys[i] != "sweep@"+strconv.FormatInt(want.Unix(), 10) {
 			t.Fatalf("job %d has period %v and key %q, want %v", i, p, keys[i], want)
 		}
 	}
@@ -72,11 +73,11 @@ func TestAPeriodMissedByEveryInstanceRunsOnceWhenTheFirstComesBackAndTheOnesBefo
 	clk := bitetest.NewClock()
 	var runs atomic.Int32
 	c := w.client(pgjobs.Options{Clock: clk})
-	pgjobs.Register(c, "hourly", func(context.Context, pgjobs.Job[report]) error { runs.Add(1); return nil }).Every("hourly", time.Hour, report{})
+	c.Kind("hourly", func(context.Context, pgjobs.Job[report]) error { runs.Add(1); return nil }).Every(time.Hour, report{})
 	work(t, c)
 	clk.Advance(5 * time.Hour) // every instance was down
 	restarted := w.client(pgjobs.Options{Clock: clk})
-	pgjobs.Register(restarted, "hourly", func(context.Context, pgjobs.Job[report]) error { runs.Add(1); return nil }).Every("hourly", time.Hour, report{})
+	restarted.Kind("hourly", func(context.Context, pgjobs.Job[report]) error { runs.Add(1); return nil }).Every(time.Hour, report{})
 	work(t, restarted)
 	work(t, restarted)
 	if runs.Load() != 2 {
@@ -95,11 +96,11 @@ func TestACronScheduleIsEnqueuedOncePerOccurrenceBetweenTwoInstances(t *testing.
 		// test moves the clock five minutes would see its lease run out at once and run again. A
 		// lease longer than the test keeps this test about the schedule.
 		c := w.client(pgjobs.Options{Clock: clk, PollEvery: time.Second, Lease: time.Hour})
-		pgjobs.Register(c, "digest", func(_ context.Context, job pgjobs.Job[report]) error {
+		c.Kind("digest", func(_ context.Context, job pgjobs.Job[report]) error {
 			runs.Add(1)
 			at.Store(job.ScheduledAt.Unix(), job.UniqueKey)
 			return nil
-		}).Cron("digest", "*/5 * * * *", time.UTC, report{Name: "digest"})
+		}).Cron("CRON_TZ=UTC */5 * * * *", report{Name: "digest"})
 		serve(t, c, bites.WithClock(clk))
 	}
 	count := func() int {
@@ -122,5 +123,29 @@ func TestACronScheduleIsEnqueuedOncePerOccurrenceBetweenTwoInstances(t *testing.
 		if k, ok := at.Load(sec); !ok || k != "digest@"+strconv.FormatInt(sec, 10) {
 			t.Fatalf("no job for the occurrence at %d (%v)", sec, k)
 		}
+	}
+}
+
+func TestASecondScheduleOfAKindNeedsItsOwnNameAndKeysItsJobsOnIt(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	clk := bitetest.NewClock()
+	var mu sync.Mutex
+	keys := map[string]bool{}
+	c := w.client(pgjobs.Options{Clock: clk})
+	k := c.Kind("sweep", func(_ context.Context, job pgjobs.Job[report]) error {
+		mu.Lock()
+		defer mu.Unlock()
+		keys[strings.SplitN(job.UniqueKey, "@", 2)[0]] = true
+		return nil
+	})
+	k.Every(time.Hour, report{Name: "a"})
+	k.Every(time.Hour, report{Name: "b"}, pgjobs.ScheduleOptions{Name: "sweep-b"})
+	work(t, c)
+	work(t, c)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(keys) != 2 || !keys["sweep"] || !keys["sweep-b"] {
+		t.Fatalf("the unique keys of the jobs name the schedules %v, want the kind's name and sweep-b", keys)
 	}
 }

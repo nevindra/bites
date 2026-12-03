@@ -124,7 +124,7 @@ func (c *ecompiler) compile(t reflect.Type, path string, inField bool) (*enode, 
 	if n, ok := c.memo[t]; ok {
 		return n, nil
 	}
-	switch t {
+	switch wire.Canonical(t) {
 	case timeType:
 		return &enode{kind: eTime, typ: t}, nil
 	case uuidType:

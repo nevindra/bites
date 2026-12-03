@@ -12,7 +12,7 @@ Every operation has an `operationId`, made from its method and path (`GET /users
 
 Security ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)): a route that runs a Provider made by [`BearerAuth`, `BasicAuth`, `APIKeyAuth`](./security.md#bearerauth) or [`CustomAuth`](./security.md#customauth) has the scheme under `components.securitySchemes` (`bearerAuth`, `basicAuth`, `apiKeyAuth` for `X-API-Key`, `apiKeyAuth.<header>` for another header, `cookieAuth.<name>` for a cookie, `<scheme>Auth` for another HTTP scheme, `mutualTLS`, `openIdConnect`) and in the operation's `security`, with a 401 that refers to `components.responses.Unauthorized` and a 400 that refers to `Error` when the route has none. The credentials of the Providers a route runs are required together, in one requirement; an [`AnyAuth`](./security.md#anyauth) offers each of its credentials as an alternative requirement, and an `Opt` field of an auth Provider's type offers also the empty requirement `{}`, since the credential may be left out. A route behind a [`limit.Rate`](./limit.md#limitrate), its own, a group's or the app's, gets a 429 that refers to `TooManyRequests` (`Retry-After`, `RateLimit-Policy`, `RateLimit`); a route behind [`CSRF`](./security.md#csrf) gets a 403 that refers to `Error` for every method but GET, HEAD, OPTIONS and TRACE. A Provider or middleware the application wrote is not recognised unless `CustomAuth` gives it its scheme, and is never called at Registration.
 
-A request `Body` that is an anonymous struct (`Body struct{ Name string }`) is a component named after its Input with `Body` appended: `CreateUser` has `CreateUserBody`, and a name given by [`Info.SchemaName`](#info) replaces it as it replaces any other. Two Inputs that write the same anonymous struct hold one Go type, so neither name fits the other's body: that body is written in place in each operation, and a type declared with a name (`type RoomFields struct{...}`) is the way to share one component; an anonymous Input, an anonymous response and an anonymous struct nested in another type stay inline. A `Created` states a `Location` header only on a route registered with [`SetsLocation`](#setslocation), as a required one.
+A request `Body` that is an anonymous struct (`Body struct{ Name string }`) is a component named after its Input with `Body` appended: `CreateUser` has `CreateUserBody`, and a name given by [`Info.SchemaName`](#info) replaces it as it replaces any other. Two Inputs that write the same anonymous struct hold one Go type, so neither name fits the other's body: that body is written in place in each operation, and a type declared with a name (`type RoomFields struct{...}`) is the way to share one component; an anonymous Input, an anonymous response and an anonymous struct nested in another type stay inline. A `Created` states its `Location` header as required on every route that may answer one, since an empty `Location` is a logged 500 ([`Created`](./responses.md#created)); an `Accepted` states it as optional, and an `OK`, a `Created` and an `Accepted` state an optional `ETag`, with a 304 on a GET or HEAD route that may answer an `OK`.
 
 What is left out: a route given [`Undocumented`](#undocumented) and routes on a method OpenAPI 3.1 has no name for. A WebSocket route is the `get` of its handshake: its parameters and `security`, a `101`, the handshake's `400`, `403` and `426`, and its messages under `x-websocket` as `clientMessage` (the Inbox's type) and `serverMessage` (the Socket's), since OpenAPI 3.1 has no keyword for them.
 
@@ -57,9 +57,6 @@ What Registration refuses, as rows of the refusal table (after the route label, 
 | `Summary` or `Description` on a group | `group "/g": Summary is given to a group, but one summary cannot describe every operation in it: give it to each route` |
 | `Tag` with no name or an empty one | `GET /x: Tag is given no name`, `GET /x: Tag is given an empty name` |
 | `Summary`, `Description` or `OperationID` on an `Undocumented` route | `GET /x: Summary, Description and OperationID describe an operation of the API document, which Undocumented leaves this route out of: give one or the other` |
-| `SetsLocation` on a group | `group "/g": SetsLocation is given to a group, but only some of its routes may return a Created: give it to each route that does` |
-| `SetsLocation` on a route that cannot return a `Created` | `GET /x: SetsLocation is given, but the handler returns struct {}, which cannot be a Created: only a Created has a Location the handler may leave empty` |
-| `SetsLocation` on a WebSocket or a static route | `WebSocket /x: SetsLocation is given to a WebSocket route, which answers 101 and has no Created to carry a Location`, `Static /s: SetsLocation is given to a static route, which answers files and has no Created to carry a Location` |
 | `ErrorStatuses` with no status | `GET /x: ErrorStatuses is given no status: name the error statuses the handler returns, as ErrorStatuses(404, 409)` |
 | `ErrorStatuses` given a status outside 400 to 599 | `GET /x: ErrorStatuses is given 302, which is not an error status: give the statuses from 400 to 599 the handler returns` |
 | `ErrorStatuses` given one status twice | `GET /x: ErrorStatuses is given 404 twice` |
@@ -76,7 +73,7 @@ What Registration refuses, as rows of the refusal table (after the route label, 
 | a `MediaType` that is not a media type, or has a wildcard | `GET /x: MediaType "ndjson" is not a media type: give type/subtype, with no wildcard, as "application/x-ndjson" or "text/csv; charset=utf-8"` |
 | `MediaType` on a route with no `Bytes`, `File` or `Stream` answer | `GET /x: MediaType is given, but every answer of the handler has a media type the API document already states (JSON, text or an event stream): MediaType is for a Bytes, File or Stream answer` |
 | `SendsHeader` with a name that is not a header name | `GET /x: SendsHeader is given "E Tag", which is not a header name` |
-| `SendsHeader` with `Content-Type` or `Location` | `GET /x: SendsHeader is given Content-Type, which the media type of the answer states: use MediaType`, `GET /x: SendsHeader is given Location, which SetsLocation states for a Created and a redirect states by itself: use SetsLocation` |
+| `SendsHeader` with `Content-Type` or `Location` | `GET /x: SendsHeader is given Content-Type, which the media type of the answer states: use MediaType`, `GET /x: SendsHeader is given Location, which the answer's type states: return a Created (bites.CreatedAt), an Accepted with its Location, or a redirect` |
 | `SendsHeader` with no description | `GET /x: SendsHeader X-Total-Count has no description: say what the header means to a client, as SendsHeader[int]("X-Total-Count", "...")` |
 | `SendsHeader` given one header twice, also by a group and its route | `GET /x: SendsHeader is given etag twice: state a header once, on the route or on its group` |
 | `SendsHeader` of a type that is not text | `GET /x: SendsHeader[[]string] is given for X-List, but a header value is text and []string cannot be read as text (...): use a string, a number, a bool or a named type of one` |
@@ -149,7 +146,7 @@ Guide: [the OpenAPI document](../guide/openapi.md#serving-the-document). Decisio
 
 ## Describing an operation
 
-These are `RouteOption` values for a route. `Summary`, `Description` and `OperationID` are refused on a group, because one line or one id on every operation of a group would describe none of them, and so are `SetsLocation` and `MediaType`, because the routes of a group differ in what they return; `Tag`, `ErrorStatuses` and `SendsHeader` are accepted on a group. On a WebSocket route `Summary`, `Description`, `OperationID`, `Tag`, `Deprecated`, `ErrorStatuses` and `Undocumented` apply as on any route, and `SetsLocation`, `MediaType`, `SendsHeader` and `Returns` are refused, as the table above says.
+These are `RouteOption` values for a route. `Summary`, `Description` and `OperationID` are refused on a group, because one line or one id on every operation of a group would describe none of them, and so is `MediaType`, because the routes of a group differ in what they return; `Tag`, `ErrorStatuses` and `SendsHeader` are accepted on a group. On a WebSocket route `Summary`, `Description`, `OperationID`, `Tag`, `Deprecated`, `ErrorStatuses` and `Undocumented` apply as on any route, and `MediaType`, `SendsHeader` and `Returns` are refused, as the table above says.
 
 ### `Summary`
 
@@ -198,14 +195,6 @@ app.Get("/users/{id}", func(ctx context.Context, in struct{ Path struct{ ID int6
 	return bites.Text{Body: "ada"}, nil
 }, bites.OperationID("getUser"))
 ```
-
-### `SetsLocation`
-
-```go
-func SetsLocation() RouteOption
-```
-
-SetsLocation says that every [`Created`](./responses.md#created) the route answers carries a `Location`. The document then states the header on the 201 as required; without the option it states none, because a `Created` sends `Location` only when the handler fills the field and most handlers do not. A handler on such a route that returns a `Created` with an empty `Location` gets a logged 500 (`a Created has an empty Location, but its route is registered with SetsLocation and the API document promises the header: set Location, or drop SetsLocation`). A handler that sets `Location` on a route without the option still sends it. It covers a `Created` returned plainly, as a variant of a `OneOf` and as a type given to `Returns`. It is refused on a group and on a route that cannot return a `Created`, as the table above says. Decision: [ADR 0013](../adr/0013-other-statuses-are-wrapper-types.md).
 
 ### `ErrorStatuses`
 
@@ -267,13 +256,13 @@ app.Get("/report.csv", func(ctx context.Context, in struct{}) (bites.Bytes, erro
 func SendsHeader[T any](name, description string) RouteOption
 ```
 
-SendsHeader states one response header the route's handler sets on a success answer, or the handler of every route of a group, so the document lists it on every success status beside the ones the framework states itself (a `Created`'s `Location`, a `File`'s `ETag`). `T` is the Go type of the value and gives the header's schema as it does for a `Query` field (a number is an `integer`, a named type states its `Length`, `Range`, `Pattern`, `Format` and its [`Example`](#example-method)); `description` says what the header means and may not be empty. The header is optional; a handler sends it only through the `Header` of the value it returns. A group's and a route's add up; where the framework already states the header, the route's description replaces it. Refused: a name that is not a header name, an empty description, a name given twice (a group and its route included), `Content-Type` (use `MediaType`) and `Location` (use `SetsLocation`), a `T` that is not text (a struct, a slice, a map), and the option on an `Undocumented`, WebSocket or static route. It states and does not check: a header not named is still sent. Allocations: none per request. Decision: [ADR 0020](../adr/0020-descriptions-come-from-registration-and-later-from-doc-comments.md), [ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md).
+SendsHeader states one response header the route's handler sets on a success answer, or the handler of every route of a group, so the document lists it on every success status beside the ones the framework states itself (a `Created`'s `Location`, a `File`'s `ETag`). `T` is the Go type of the value and gives the header's schema as it does for a `Query` field (a number is an `integer`, a named type states its `Length`, `Range`, `Pattern`, `Format` and its [`Example`](#example-method)); `description` says what the header means and may not be empty. The header is optional; a handler sends it only through the `Header` of the value it returns. A group's and a route's add up; where the framework already states the header, the route's description replaces it. Refused: a name that is not a header name, an empty description, a name given twice (a group and its route included), `Content-Type` (use `MediaType`) and `Location` (the answer's type states it: a `Created`, an `Accepted` or a redirect), a `T` that is not text (a struct, a slice, a map), and the option on an `Undocumented`, WebSocket or static route. It states and does not check: a header not named is still sent. Allocations: none per request. Decision: [ADR 0020](../adr/0020-descriptions-come-from-registration-and-later-from-doc-comments.md), [ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md).
 
 <!-- compiles: body -->
 
 ```go
 app.Get("/notes/{id}", func(ctx context.Context, in struct{ Path struct{ ID int64 } }) (bites.OK[string], error) {
-	return bites.OK[string]{Body: "a note", Header: bites.Header{"ETag": {`"4"`}, "X-Total-Count": {"12"}}}, nil
+	return bites.OK[string]{Body: "a note", ETag: bites.ETagOf("4"), Header: bites.Header{"X-Total-Count": {"12"}}}, nil
 }, bites.SendsHeader[string]("ETag", "The version of the note."), bites.SendsHeader[int]("X-Total-Count", "How many notes match, before paging."))
 ```
 

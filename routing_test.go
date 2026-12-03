@@ -374,7 +374,7 @@ func TestRoutesListsEveryRouteInTheOrderItWasRegisteredAsUseEachSeesIt(t *testin
 		stdhttp.Mount(a, "/debug/", http.NotFoundHandler())
 	})
 	got := app.Routes()
-	if len(got) != 6+len(stdhttp.Methods) || !reflect.DeepEqual(got, seen) {
+	if len(got) != 6+len(stdhttp.Methods()) || !reflect.DeepEqual(got, seen) {
 		t.Fatalf("Routes() = %+v\nUseEach saw %+v", got, seen)
 	}
 	want := []string{"GET /openapi.json", "GET /metrics", "GET /ping", "GET /api/users", "GET /rooms/{id}", "GET /assets/{path...}"}

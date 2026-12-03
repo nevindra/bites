@@ -4,19 +4,19 @@
 
 **Guide:** [responses](../guide/responses.md) · **Design:** [responses](../design/responses.md)
 
-The response comes only from the return value; a handler never holds a writer ([ADR 0009](../adr/0009-the-response-comes-only-from-the-return-value.md)). A handler that returns a plain value `T` answers `200` with it as JSON. Anything else is a type the handler returns: a status wrapper (`OK`, `Created`, `Accepted`, `NoContent`, `NotModified`, `SeeOther`, `Redirect`), a 200 that carries the version of its body (`Tagged`), a body that is not JSON (`Text`, `Bytes`, `File`), or a body written over time (`Stream`, `SSE`, `Events`). Every wrapper has a `Header` and a `Cookies` field. Error statuses never come from the output type; they come from the returned error ([errors](./errors.md)).
+The response comes only from the return value; a handler never holds a writer ([ADR 0009](../adr/0009-the-response-comes-only-from-the-return-value.md)). A handler that returns a plain value `T` answers `200` with it as JSON. Anything else is a type the handler returns: a status wrapper (`OK`, `Created`, `Accepted`, `NoContent`, `NotModified`), a redirect (`Redirect`, `RedirectPermanent`, `SeeOther`), a body that is not JSON (`Text`, `Bytes`, `File`), or a body written over time (`Stream`, `Events`). `OK`, `Created` and `Accepted` carry the version of their body in an `ETag` field, whose zero value sends none. Every wrapper has a `Header` and a `Cookies` field. Error statuses never come from the output type; they come from the returned error ([errors](./errors.md)).
 
-A handler that can answer with more than one of these types returns a [`OneOf2`](#oneof2), [`OneOf3`](#oneof3) or [`OneOf4`](#oneof4) of them, which the compiler checks and which costs what a plain return costs; a handler that needs more than four, or an interface it already has, returns that interface and lists each type in [`Returns`](#returns). A pointer to a wrapper is accepted where the type is the wrapper's; a pointer to a `Stream`, `SSE`, `Events` or `File` is refused, and so is any of these as the Body of a wrapper.
+A handler that can answer with more than one of these types returns a [`OneOf2`](#oneof2), [`OneOf3`](#oneof3) or [`OneOf4`](#oneof4) of them, which the compiler checks and which costs what a plain return costs; a handler that needs more than four, or an interface it already has, returns that interface and lists each type in [`Returns`](#returns). A pointer to a wrapper is accepted where the type is the wrapper's; a pointer to a `Stream`, `Events` or `File` is refused, and so is any of these as the Body of a wrapper.
 
-Allocations: a plain typed JSON request is 2 (3 when the done channel of its context is used); a `OneOf` return is 2; a `Tagged` return, its 304 and a tag made from the body are 2; an interface return with `Returns` is 3; a `Stream`, `SSE` or `Events` is 4 a stream and 0 a write or an event; a `File` answer is 14 to 16 today, a ceiling of 16; a gzip-compressed answer is 2 ([ADR 0003](../adr/0003-the-trade-budget.md)).
+Allocations: a plain typed JSON request is 2 (3 when the done channel of its context is used); a `OneOf` return is 2; an `OK` with an `ETag`, its 304, a tag made from the body and a `Created` with an `ETag` are 2; an interface return with `Returns` is 3; a `Stream` or `Events` is 4 a stream and 0 a write or an event; a `File` answer is 14 to 16 today, a ceiling of 16; a gzip-compressed answer is 2 ([ADR 0003](../adr/0003-the-trade-budget.md)).
 
 What Registration refuses in an Output:
 
 | Mistake | Reason in the message |
 |---|---|
 | an output JSON cannot write | `the output type cannot be written as JSON: chan int: a field of kind chan cannot be encoded` |
-| `*Stream`, `*SSE`, `*Events[T]` | `the handler returns *Stream; a stream is returned by value, because its function and its writer live for one response` |
-| a Stream, SSE or Events as a wrapper's Body | `SSE is the Body of OK; a stream is the whole return type, not the body of a wrapper (its status and headers are its own fields)` |
+| `*Stream`, `*Events[T]` | `the handler returns *Stream; a stream is returned by value, because its function and its writer live for one response` |
+| a Stream or Events as a wrapper's Body | `Events[User] is the Body of OK; a stream is the whole return type, not the body of a wrapper (its status and headers are its own fields)` |
 | a HEAD route that returns a stream | `a HEAD route cannot return a stream: its answer has no body to stream` |
 | `*File`, or a File as a wrapper's Body | `the handler returns *File; a File is returned by value, because the answer is built from its fields once` |
 | an interface output with no `Returns` | see [`Returns`](#returns) |
@@ -38,12 +38,10 @@ type CreateItem struct {
 
 func createItem(ctx context.Context, in CreateItem) (bites.Created[Item], error) {
 	it := Item{ID: 7, Name: in.Body.Name}
-	return bites.Created[Item]{
-		Body:     it,
-		Location: "/items/7",
-		Header:   bites.Header{"Cache-Control": {"no-store"}},
-		Cookies:  []bites.Cookie{{Name: "last", Value: "7"}},
-	}, nil
+	out := bites.Created[Item]{Body: it, Location: "/items/7", ETag: bites.ETagOf("1")}
+	out.Header.Set("Cache-Control", "no-store")
+	out.Cookies = []bites.SetCookie{{Name: "last", Value: "7"}}
+	return out, nil
 }
 ```
 
@@ -54,72 +52,15 @@ func createItem(ctx context.Context, in CreateItem) (bites.Created[Item], error)
 ```go
 type OK[T any] struct {
 	Body    T
-	Header  Header
-	Cookies []Cookie
-}
-```
-
-OK is a 200 with a JSON body and, if given, headers and cookies. A plain `T` is an `OK[T]` with neither.
-
-### `Created`
-
-```go
-type Created[T any] struct {
-	Body     T
-	Location string
-	Header   Header
-	Cookies  []Cookie
-}
-```
-
-Created is a 201 with a JSON body and a `Location` header when `Location` is not empty. The API document states the header only for a route registered with [`SetsLocation`](./openapi.md#setslocation), where it is required and an empty `Location` is a logged 500; on any other route it states none, and a `Location` the handler does set is still sent.
-
-### `Accepted`
-
-```go
-type Accepted[T any] struct {
-	Body    T
-	Header  Header
-	Cookies []Cookie
-}
-```
-
-Accepted is a 202 with a JSON body.
-
-### `NoContent`
-
-```go
-type NoContent struct {
-	Header  Header
-	Cookies []Cookie
-}
-```
-
-NoContent is a 204 with no body.
-
-### `NotModified`
-
-```go
-type NotModified struct {
-	Header  Header
-	Cookies []Cookie
-}
-```
-
-NotModified is a 304 with no body. Put the validators (`ETag`) the client should keep in `Header`.
-
-### `Tagged`
-
-```go
-type Tagged[T any] struct {
-	Body    T
 	ETag    ETag
 	Header  Header
-	Cookies []Cookie
+	Cookies []SetCookie
 }
 ```
 
-Tagged is a 200 with a JSON body and the validator of what the body holds, in the `ETag` header ([ADR 0089](../adr/0089-an-answer-carries-a-validator-and-a-write-checks-the-version-it-read.md)). On a GET or HEAD whose `If-None-Match` names the tag (weak comparison, a list, or `*`), the answer is a 304 with the `ETag`, the `Cache-Control`, `Content-Location`, `Expires` and `Vary` of `Header`, the cookies and no body, and when the handler gave the version the body is not even encoded. On any other method the tag is only sent, so a PUT can answer with the new version of the record it changed. `ETag` is required and has one place: an empty one, a `Version` that cannot be in a tag, and an `ETag` in `Header` as well are each a logged 500 that says what to change. The API document states `ETag` as a required header of the 200, and a 304 on a GET or HEAD route. A `Tagged` is a plain 2-allocation answer, and may be a variant of a `OneOf` or a type given to `Returns`. What Registration refuses is the refusals of a JSON body, and `Tagged` as the Body of another wrapper.
+OK is a 200 with a JSON body and, if given, its `ETag`, headers and cookies. A plain `T` is an `OK[T]` with none of them.
+
+A non-zero `ETag` is sent in the `ETag` header ([ADR 0089](../adr/0089-an-answer-carries-a-validator-and-a-write-checks-the-version-it-read.md)). On a GET or HEAD whose `If-None-Match` names the tag (weak comparison, a list, or `*`), the answer is a 304 with the `ETag`, the `Cache-Control`, `Content-Location`, `Expires` and `Vary` of `Header`, the cookies and no body, and when the tag is a version ([`ETagOf`](#etagof)) the body is not even encoded. On any other method the tag is only sent, so a PUT can answer with the new version of the record it changed. The tag has one place: an `ETag` in `Header` of an `OK`, a `Created` or an `Accepted` is a logged 500 that names the field, and so is a version that cannot be in a tag. The API document states `ETag` as an optional header of the 200, and a 304 on a GET or HEAD route. An `OK` with an `ETag` is a plain 2-allocation answer, and may be a variant of a `OneOf` or a type given to `Returns`.
 
 <!-- compiles: decls -->
 
@@ -130,23 +71,122 @@ type Room struct {
 	Version int64  `json:"version"`
 }
 
-func getRoom(ctx context.Context, in struct{ Path struct{ ID int64 } }) (bites.Tagged[Room], error) {
+func getRoom(ctx context.Context, in struct{ Path struct{ ID int64 } }) (bites.OK[Room], error) {
 	r := Room{ID: in.Path.ID, Name: "lobby", Version: 7}
-	return bites.Tagged[Room]{Body: r, ETag: bites.ETag{Version: strconv.FormatInt(r.Version, 10)}}, nil
+	return bites.OK[Room]{Body: r, ETag: bites.ETagOf(strconv.FormatInt(r.Version, 10))}, nil
 }
 ```
+
+### `Created`
+
+```go
+type Created[T any] struct {
+	Body     T
+	Location string
+	ETag     ETag
+	Header   Header
+	Cookies  []SetCookie
+	// Has unexported fields.
+}
+```
+
+Created is a 201 with a JSON body and the `Location` of what was made, which is required: a `Created` with an empty `Location` is a logged 500 naming the route (`POST /notes: a Created has an empty Location: a 201 names what it made, so build the answer with bites.CreatedAt(route, body, fill), or set Location to the URL of the record`), and the API document states `Location` as a required header of the 201 on every route that may answer a `Created`, plainly, as a `OneOf` variant or through `Returns`, with no option to give ([ADR 0013](../adr/0013-other-statuses-are-wrapper-types.md)). Build it with [`CreatedAt`](#createdat). A PUT that creates the record at its own URL gives that URL. A non-zero `ETag` is sent in the `ETag` header, never with a 304, since a 201 answers a write.
+
+### `CreatedAt`
+
+```go
+func CreatedAt[T, In any](route Route[In], body T, fill func(*In)) Created[T]
+```
+
+CreatedAt is a `Created` whose `Location` is the URL of `route` for the values `fill` sets, as [`Route.URL`](./app.md#routeurl) builds it ([ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)): the URL of the record just made comes from the route that serves it, never from a string written by hand, so it cannot drift from the pattern. A URL that cannot be built (the zero `Route`, a `fill` that leaves a path parameter empty, a route checked by `SignedBy`) is not a panic in the handler: the answer is a logged 500 carrying the `*LinkError`, which names the route and the field (`POST /notes: CreatedAt could not build the Location: bites: URL of GET /notes/{id}: fill is nil, ...`). Set `ETag`, `Header` and `Cookies` on the result. It costs what `Route.URL` costs: the path is built per answer.
+
+<!-- compiles: decls -->
+
+```go
+type Note struct {
+	ID    int64  `json:"id"`
+	Title string `json:"title"`
+}
+
+type GetNote struct {
+	Path struct{ ID int64 }
+}
+
+type CreateNote struct {
+	Body struct{ Title string }
+}
+
+type Notes struct {
+	show bites.Route[GetNote] // assigned from app.Get("/notes/{id}", notes.Get)
+}
+
+func (h *Notes) Create(ctx context.Context, in CreateNote) (bites.Created[Note], error) {
+	n := Note{ID: 7, Title: in.Body.Title}
+	return bites.CreatedAt(h.show, n, func(in *GetNote) { in.Path.ID = n.ID }), nil
+}
+```
+
+### `Accepted`
+
+```go
+type Accepted[T any] struct {
+	Body     T
+	Location string
+	ETag     ETag
+	Header   Header
+	Cookies  []SetCookie
+}
+```
+
+Accepted is a 202 with a JSON body: the work was taken and is not done. `Location`, when not empty, is sent in the `Location` header and says where the client asks how the work is going; the API document states it as an optional header of the 202. A non-zero `ETag` is sent in the `ETag` header.
+
+### `NoContent`
+
+```go
+type NoContent struct {
+	Header  Header
+	Cookies []SetCookie
+}
+```
+
+NoContent is a 204 with no body.
+
+### `NotModified`
+
+```go
+type NotModified struct {
+	Header  Header
+	Cookies []SetCookie
+}
+```
+
+NotModified is a 304 with no body. Put the validators (`ETag`) the client should keep in `Header`.
 
 ### `ETag`
 
 ```go
 type ETag struct {
-	Version string
-	Weak    bool
 	// Has unexported fields.
 }
 ```
 
-ETag is the validator of one version of what an answer holds (RFC 9110 section 8.8.3): the opaque `Version` a client sends back in `If-None-Match` to ask "has it changed?" and in `If-Match` to say "change it only if it is still this". It is the `ETag` of a [`Tagged`](#tagged), and `Version` is the text an [`IfMatch.Check`](input.md#ifmatchcheck) compares. `Version` is a record's version counter, its update time, or a digest of what the answer shows: 1 to 128 visible characters without a double quote; the framework puts the quotes on. An empty or invalid `Version` is a logged 500, unless the tag is [`ETagOfBody`](#etagofbody). `Weak` is `W/"v"`: two answers that mean the same and are not necessarily the same bytes. The zero value is strong, which is the one a write can be made conditional on; the framework's gzip weakens a strong tag it compresses whatever this says ([ADR 0031](../adr/0031-gzip-only-and-off-by-default.md)).
+ETag is the validator of one version of what an answer holds (RFC 9110 section 8.8.3): the opaque version a client sends back in `If-None-Match` to ask "has it changed?" and in `If-Match` to say "change it only if it is still this". It is the `ETag` field of an [`OK`](#ok), a [`Created`](#created) and an [`Accepted`](#accepted), and its version is the text an [`IfMatch.Check`](input.md#ifmatchcheck) compares. It is made by [`ETagOf`](#etagof), [`WeakETagOf`](#weaketagof) or [`ETagOfBody`](#etagofbody), and its fields are not exported, so a tag with no version cannot be written as a literal. The zero `ETag` is no tag: the answer sends none. A version that cannot be in a tag (empty, over 128 bytes, a double quote or a character that is not visible) is a logged 500, because it is a value the handler computes and Registration cannot see it. Two `ETag`s are equal with `==` when they hold the same version the same way.
+
+### `ETagOf`
+
+```go
+func ETagOf(version string) ETag
+```
+
+ETagOf is the strong tag of `version`: a record's version counter, its update time, or a digest of what the answer shows, 1 to 128 visible characters without a double quote, so `"3"`, `"2026-11-17T10:00:00Z"` and `"9f86d0"` are all fine. The framework puts the quotes on. A strong tag is the one a write can be made conditional on with `If-Match`; the framework's gzip weakens a strong tag it compresses ([ADR 0031](../adr/0031-gzip-only-and-off-by-default.md)).
+
+### `WeakETagOf`
+
+```go
+func WeakETagOf(version string) ETag
+```
+
+WeakETagOf is the weak tag of `version` (`W/"3"`): two answers with it mean the same and are not necessarily the same bytes. It is for a cache that revalidates a read, never for a write. The version is checked as `ETagOf`'s is.
 
 ### `ETagOfBody`
 
@@ -154,7 +194,31 @@ ETag is the validator of one version of what an answer holds (RFC 9110 section 8
 func ETagOfBody() ETag
 ```
 
-ETagOfBody asks the framework to make the tag from the JSON it writes: a weak tag of a SHA-256 of the body, cut to 128 bits and written in 22 characters of base64url, the same on every instance and across restarts. It costs one pass over the encoded body (about 0.4 ns a byte) and no allocation, and a 304 saves the write and not the encode. It is for a client that revalidates a read when the handler has no version of its own; it is not the version of a write, because the handler does not know it: give `ETag{Version: v}` when a client will send the tag back in `If-Match`. A body that changes on every encode (a server time, an unordered list) gives a new tag every time.
+ETagOfBody asks the framework to make the tag from the JSON it writes: a weak tag of a SHA-256 of the body, cut to 128 bits and written in 22 characters of base64url, the same on every instance and across restarts. It costs one pass over the encoded body (about 0.4 ns a byte) and no allocation, and a 304 saves the write and not the encode. It is for a client that revalidates a read when the handler has no version of its own; it is not the version of a write, because the handler does not know it: give `ETagOf(version)` when a client will send the tag back in `If-Match`. A body that changes on every encode (a server time, an unordered list) gives a new tag every time.
+
+### `Redirect`
+
+```go
+type Redirect struct {
+	Location string
+	Header   Header
+	Cookies  []SetCookie
+}
+```
+
+Redirect is a 307 Temporary Redirect to `Location`: the client asks there this time, with the same method and body. The redirects are three types, one per status, so the status is the type and the API document states it at Registration ([ADR 0013](../adr/0013-other-statuses-are-wrapper-types.md)); 301 and 302 are not offered, because a client may turn the POST they answer into a GET, which 303, 307 and 308 each say plainly. An empty `Location` is a logged 500 naming the route: `GET /old: a Redirect has an empty Location: a redirect names where to go, so set Location`.
+
+### `RedirectPermanent`
+
+```go
+type RedirectPermanent struct {
+	Location string
+	Header   Header
+	Cookies  []SetCookie
+}
+```
+
+RedirectPermanent is a 308 Permanent Redirect to `Location`: the resource has moved, and the client asks there from now on, with the same method and body. An empty `Location` is a logged 500, as for `Redirect`.
 
 ### `SeeOther`
 
@@ -162,24 +226,11 @@ ETagOfBody asks the framework to make the tag from the JSON it writes: a weak ta
 type SeeOther struct {
 	Location string
 	Header   Header
-	Cookies  []Cookie
+	Cookies  []SetCookie
 }
 ```
 
-SeeOther is a 303 pointing at `Location`.
-
-### `Redirect`
-
-```go
-type Redirect struct {
-	Status   int
-	Location string
-	Header   Header
-	Cookies  []Cookie
-}
-```
-
-Redirect points at `Location` with `Status`, which must be 301, 302, 307 or 308. Any other value is a 500 and logged, because it can only be a mistake.
+SeeOther is a 303 See Other to `Location`: the client fetches it with a GET, the answer to a POST that sends a browser to the page of what it made. An empty `Location` is a logged 500, as for `Redirect`.
 
 ## Other bodies
 
@@ -189,7 +240,7 @@ Redirect points at `Location` with `Status`, which must be 301, 302, 307 or 308.
 type Text struct {
 	Body    string
 	Header  Header
-	Cookies []Cookie
+	Cookies []SetCookie
 }
 ```
 
@@ -203,11 +254,11 @@ type Bytes struct {
 	Body        []byte
 	Attachment  string
 	Header      Header
-	Cookies     []Cookie
+	Cookies     []SetCookie
 }
 ```
 
-Bytes is a 200 with a body of any content type. The content type is a value of the handler's, so it cannot be checked at Registration; it is checked per response, and an empty one, or one that is not `type/subtype` or holds a control character, is a 500 and logged. The bytes are copied into the response before the handler's return value is gone. In the API document its content is `*/*` with no schema.
+Bytes is a 200 with a body of any content type. The content type is a value the handler computes, and Registration sees only the type `Bytes`, never a value, so an empty `ContentType` cannot be refused there; it is checked per response, and an empty one, or one that is not `type/subtype` or holds a control character, is a 500 and logged (`a Bytes has the content type "", which is not type/subtype`). A route whose type is the same on every answer states it with [`MediaType`](./openapi.md#mediatype), which puts it in the API document. The bytes are copied into the response before the handler's return value is gone. In the API document its content is `*/*` with no schema.
 
 `Attachment`, when it is not empty, makes the answer a download saved under that name, as on a [`File`](#file).
 
@@ -215,29 +266,28 @@ Bytes is a 200 with a body of any content type. The content type is a value of t
 
 ```go
 type File struct {
-	Root        *os.Root
-	FS          fs.FS
-	Open        func(ctx context.Context) (io.ReadSeekCloser, error)
-	Size        int64
-	ModTime     time.Time
-	Content     []byte
-	Name        string
 	ContentType string
 	Attachment  string
 	Header      Header
-	Cookies     []Cookie
+	Cookies     []SetCookie
+	// Has unexported fields.
 }
 ```
 
-File is a 200 whose body is a file, sent with its `Content-Length` and `Last-Modified` and read in chunks as it is written: a file is never held whole in memory.
+File is a 200 whose body is a file, sent with its `Content-Length` and `Last-Modified` and read in chunks as it is written: a file is never held whole in memory. A `File` is made by one of four constructors, [`FileRoot`](#fileroot), [`FileFS`](#filefs), [`FileOpen`](#fileopen) and [`FileBytes`](#filebytes), each of which says where the file is, so a `File` with no source or two cannot be written; the result's `ContentType`, `Attachment`, `Header` and `Cookies` are then set as fields. The zero `File` has no source, and is a 500 logged as `a File was not made by a constructor, so it says no file: make it with bites.FileRoot, FileFS, FileOpen or FileBytes, then set its ContentType, Attachment, Header and Cookies` (a `File` is a return value, so it cannot be refused at Registration).
 
-- `Root`, `FS`, `Open` and `Content`: exactly one says where the file is. None, or more than one, is a 500 and logged (a `File` is a return value, so it cannot be refused at Registration), and the message says to give exactly one.
-- `Open` opens a body that is not in a file system (an object in S3, GCS or a database) when a body is to be sent, with the request's context, which is cancelled when the client leaves. It returns a reader at the start that is `Seek`ed for a range and closed by the answer. `Size` is the length of what it returns (0 is an empty body, and a negative one is a 500); a reader whose length differs is a 500 logged with both numbers. An error that `Is(fs.ErrNotExist)` is a 404, any other a 500, logged. A HEAD, 304, 412 and 416 do not call it.
-- `Content` is the whole body in memory, with no opener and no `Size`; it must not be modified until the answer is sent. An empty body is `[]byte{}`, because a nil `Content` is not set.
-- `ModTime` is the time of `Open` or `Content`: it gives `Last-Modified` and the made `ETag`, and zero gives neither (put an `ETag` in `Header`). With `Open` and `Content`, `Name` is not looked up: it only gives the type by its extension and a name for `Attachment`, and may be empty.
-- `Name` is the path inside it, slash separated. A `Root` is an `os.Root`, which cannot leave its directory: a `Name` with `..`, a symbolic link that points out and an absolute `Name` are refused by the operating system call. An `FS` is checked with `fs.ValidPath` first. A `Name` that is not valid, a file that does not exist, or one that is not a regular file is the same 404 problem+json for each, so an answer does not say which files exist.
-- `ContentType` is used when given; otherwise the type of the extension of `Name`, and `application/octet-stream` when that has none. A `Content-Type` in `Header` replaces both.
-- `Attachment`, when it is not empty, makes the answer a download saved under that name: `Content-Disposition: attachment` with the name written by the standard library's `mime.FormatMediaType`, quoted, and as `filename*` (RFC 2231) when it is outside ASCII or holds a line break or invalid UTF-8, so no name can split the response. Only the part after the last `/` or `\` is used, so `Name` itself can be given (`reports/q3.pdf` is saved as `q3.pdf`); a name with nothing left (`dir/`, `.`, `..`) sends `attachment` alone. It is sent on a 200 and a 206, not on a 304. A `Content-Disposition` in `Header` replaces it. Empty sends none, and the browser shows the file when it can.
+<!-- compiles: body -->
+
+```go
+var invoices *os.Root // os.OpenRoot("invoices") when the app starts
+name := "invoice-7.pdf"
+f := bites.FileRoot(invoices, name)
+f.ContentType, f.Attachment = "application/pdf", name
+_ = f
+```
+
+- `ContentType` is used when given; otherwise the type of the extension of the file's name, and `application/octet-stream` when that has none. A `Content-Type` in `Header` replaces both.
+- `Attachment`, when it is not empty, makes the answer a download saved under that name: `Content-Disposition: attachment` with the name written by the standard library's `mime.FormatMediaType`, quoted, and as `filename*` (RFC 2231) when it is outside ASCII or holds a line break or invalid UTF-8, so no name can split the response. Only the part after the last `/` or `\` is used, so the file's name itself can be given (`reports/q3.pdf` is saved as `q3.pdf`); a name with nothing left (`dir/`, `.`, `..`) sends `attachment` alone. It is sent on a 200 and a 206, not on a 304. A `Content-Disposition` in `Header` replaces it. Empty sends none, and the browser shows the file when it can.
 - A HEAD request gets the head with the same `Content-Length` and no body.
 - Validators: a file with a modification time is sent with `Last-Modified` and a strong `ETag` of that time in nanoseconds and the size, both in hex (`"18e3f01f9870d1c7-493e0"`); a file with none (an `embed.FS`) gets neither. An `ETag` or `Last-Modified` in `Header` replaces the made one in the answer and in every comparison; an `ETag` there that is not an entity-tag is a 500, logged.
 - Conditional requests, in RFC 9110's order: a failed `If-Match` or `If-Unmodified-Since` is a 412 problem+json; a matching `If-None-Match`, or an `If-Modified-Since` at or after the file's time, is a 304 with the validators and the cache headers of `Header` and nothing opened (a 412 on a method other than GET and HEAD).
@@ -246,6 +296,38 @@ File is a 200 whose body is a file, sent with its `Content-Length` and `Last-Mod
 - Middleware sees a File as a `Response` with `Streaming()` true and `Size()` 0.
 
 Guide: [files](../guide/files.md).
+
+### `FileRoot`
+
+```go
+func FileRoot(root *os.Root, name string) File
+```
+
+FileRoot is the file `name` inside `root`, slash separated, and may come from the client. An `os.Root` cannot leave its directory: a `name` with `..`, a symbolic link that points out and an absolute `name` are refused by the operating system call. A `name` that is not valid, a file that does not exist, or one that is not a regular file is the same 404 problem+json for each, so an answer does not say which files exist. A nil `root` is a 500 logged as `FileRoot was given a nil *os.Root: open the directory with os.OpenRoot when the app starts`.
+
+### `FileFS`
+
+```go
+func FileFS(fsys fs.FS, name string) File
+```
+
+FileFS is the file `name` inside `fsys`, an `embed.FS` or any `fs.FS`; `name` is checked with `fs.ValidPath` before it reaches `fsys`, and is answered as `FileRoot`'s is. A nil `fsys` is a logged 500.
+
+### `FileOpen`
+
+```go
+func FileOpen(name string, size int64, modTime time.Time, open func(ctx context.Context) (io.ReadSeekCloser, error)) File
+```
+
+FileOpen is a body that is not in a file system (an object in S3, GCS or a database): `size` bytes, last changed at `modTime`, opened by `open` only when a body is to be sent, with the request's context, which is cancelled when the client leaves. A HEAD, 304, 412 and 416 do not call it. `open` returns a reader at the start that is `Seek`ed for a range and closed by the answer; a reader whose length differs from `size` is a 500 logged with both numbers (`a FileOpen's open returned 3 bytes and its size says 0: the size given to FileOpen must be the length of what open returns`), and so is a negative `size` and a nil `open`. An error that `Is(fs.ErrNotExist)` is a 404, any other a 500, logged. `name` is not looked up: it gives the type by its extension and a name for `Attachment`, and may be empty. A zero `modTime` gives no `Last-Modified` and no made `ETag` (put an `ETag` in `Header`).
+
+### `FileBytes`
+
+```go
+func FileBytes(name string, content []byte, modTime time.Time) File
+```
+
+FileBytes is a file already in memory: `content` is the whole body, nil or empty for an empty one, and must not be modified until the answer is sent. `name` and `modTime` are as for `FileOpen`. It is served with ranges and validators as any `File` is, which a [`Bytes`](#bytes) is not.
 
 ## Static files
 
@@ -318,26 +400,39 @@ type Header map[string][]string
 
 Header is the response headers a wrapper carries. The framework adds `Date`, `Content-Length` and `Connection` itself, and ignores those names (and `Transfer-Encoding`) if a handler sets them, because two of them would make the response unparseable. A `Content-Type` set here replaces the JSON one. A header whose name is decided at run time cannot appear in the API document.
 
+The zero `Header` of a wrapper is empty and ready: [`Set`](#headerset) and [`Add`](#headeradd) make the map on first use, so a wrapper that sets no header allocates nothing for it, and none of them panics on a nil map. A map literal is the same value.
+
+The type shares its name with the `Header` section of an Input on purpose, and the name stays: both are the header fields of a message, a name to its values, one read from the request (`in.Header`) and one written in the answer (`out.Header`), and the field of each is named `Header`. A second name would teach two words for one idea. The cookie types differ, which is why the output one is [`SetCookie`](#setcookie).
+
+<!-- compiles: body -->
+
+```go
+out := bites.OK[string]{Body: "hi"}
+out.Header.Set("Cache-Control", "no-store")
+out.Header.Add("Vary", "Accept-Language")
+_ = out
+```
+
 ### `Header.Add`
 
 ```go
-func (h Header) Add(name, value string)
+func (h *Header) Add(name, value string)
 ```
 
-Add appends a value to `name`. The receiver must not be nil.
+Add appends a value to `name`, making the map when `h` is nil.
 
 ### `Header.Set`
 
 ```go
-func (h Header) Set(name, value string)
+func (h *Header) Set(name, value string)
 ```
 
-Set replaces `name`'s values with one. The receiver must not be nil.
+Set replaces `name`'s values with one, making the map when `h` is nil.
 
-### `Cookie`
+### `SetCookie`
 
 ```go
-type Cookie struct {
+type SetCookie struct {
 	Name, Value string
 	// Path defaults to "/".
 	Path   string
@@ -355,7 +450,7 @@ type Cookie struct {
 }
 ```
 
-Cookie is a cookie a response sets, with safe defaults: `HttpOnly`, `Secure`, `SameSite=Lax` and `Path=/`. Loosening any of them is written out (`NotSecure`, `NotHttpOnly`, `SameSite`), so a cookie that browser scripts can read says so in the code that sets it. Browsers treat localhost as a secure context, so `Secure` does not get in the way of development over plain HTTP. A cookie is read back by a field of the `Cookie` Section ([input](./input.md#the-sections)).
+SetCookie is a cookie a response sets, one `Set-Cookie` header, with safe defaults: `HttpOnly`, `Secure`, `SameSite=Lax` and `Path=/`. Loosening any of them is written out (`NotSecure`, `NotHttpOnly`, `SameSite`), so a cookie that browser scripts can read says so in the code that sets it. Browsers treat localhost as a secure context, so `Secure` does not get in the way of development over plain HTTP. It is named for the header it becomes, so it is not taken for the `Cookie` Section of an Input, which reads the `name=value` pairs a request sends back ([input](./input.md#the-sections)).
 
 Decision: [ADR 0043](../adr/0043-cookies-and-bodies-other-than-json.md).
 
@@ -401,7 +496,7 @@ type OneOf2[A, B any] struct {
 }
 ```
 
-OneOf2 is the return type of a handler that answers with `A` or `B`, each one of the types a handler may return alone: a plain value, a status wrapper, `Text`, `Bytes`, `File`, `Stream` or `SSE`. The handler chooses the answer with the method of the variant's letter, on any value of the type, usually the zero one; an alias names the type once. Registration compiles each variant as if the handler returned it alone, and the API document lists each variant's status and schema as [`Returns`](#returns) does (two variants with one status share a response, a `oneOf` when their schemas differ). The compiler refuses a handler that returns anything else, so there is no `Returns` to keep in step with the code.
+OneOf2 is the return type of a handler that answers with `A` or `B`, each one of the types a handler may return alone: a plain value, a status wrapper, `Text`, `Bytes`, `File`, `Stream` or `Events`. The handler chooses the answer with the method of the variant's letter, on any value of the type, usually the zero one; an alias names the type once. Registration compiles each variant as if the handler returned it alone, and the API document lists each variant's status and schema as [`Returns`](#returns) does (two variants with one status share a response, a `oneOf` when their schemas differ). The compiler refuses a handler that returns anything else, so there is no `Returns` to keep in step with the code.
 
 The variant is held in the OneOf, not boxed in an interface: a OneOf return costs 2 allocations, what a plain return costs ([ADR 0003](../adr/0003-the-trade-budget.md)). Its size is the sum of its variants' sizes; it lives on the handler's stack.
 
@@ -416,7 +511,7 @@ Refused at Registration:
 | a OneOf as a variant | `variant B of the OneOf2 is itself a OneOf2: list its types in the outer OneOf, which has room for up to four` |
 | a pointer variant | `variant A of the OneOf2 is *bites_test.User, a pointer: name bites_test.User, which the OneOf holds by value` |
 | an interface variant | `variant B of the OneOf2 is interface {}, an interface: a OneOf names the concrete types the handler returns` |
-| a stream variant on a HEAD route | `variant B of the OneOf2, bites.SSE: a HEAD route cannot return a stream: its answer has no body to stream` |
+| a stream variant on a HEAD route | `variant B of the OneOf2, bites.Events[string]: a HEAD route cannot return a stream: its answer has no body to stream` |
 | `Returns` on a route that returns a OneOf | `Returns[bites_test.User] is given, but the handler returns a OneOf2, whose type arguments already say what it may return: drop the Returns` |
 | a OneOf given to `Returns` | `Returns[bites.OneOf2[...]] names a OneOf; make the OneOf2 the handler's return type, which needs no Returns` |
 | a pointer to a OneOf as the return type | `the handler returns a pointer to a OneOf2; a OneOf is returned by value, its variant chosen with the method of its letter` |
@@ -445,7 +540,7 @@ func getDoc(ctx context.Context, in GetDoc) (DocAnswer, error) {
 	if in.Header.IfNoneMatch.Or("") == etag {
 		return DocAnswer{}.B(bites.NotModified{Header: bites.Header{"ETag": {etag}}}), nil
 	}
-	return DocAnswer{}.A(bites.OK[Doc]{Body: Doc{ID: in.Path.ID}, Header: bites.Header{"ETag": {etag}}}), nil
+	return DocAnswer{}.A(bites.OK[Doc]{Body: Doc{ID: in.Path.ID}, ETag: bites.ETagOf("v1")}), nil
 }
 
 func registerDoc(app *bites.App) {
@@ -629,32 +724,32 @@ type Stream struct {
 	Status     int
 	Attachment string
 	Header     Header
-	Cookies    []Cookie
+	Cookies    []SetCookie
 	// Live declares a stream with no end of its own (an NDJSON feed): Shutdown cancels its context
-	// with ErrServerClosed instead of waiting for it. SSE is live by construction. A stream that is
+	// with ErrServerClosed instead of waiting for it. An Events is live by construction. A stream that is
 	// not Live (a download) is drained.
 	Live bool
-	Func func(ctx context.Context, w *StreamWriter) error
+	Write func(ctx context.Context, w *StreamWriter) error
 	// Done is called exactly once when the response is over, whichever way it ends, and in place of
-	// Func when Func never runs (a HEAD, a replaced answer, a nil Func, an error returned with the
+	// Write when Write never runs (a HEAD, a replaced answer, a nil Write, an error returned with the
 	// Stream). Nil does nothing.
 	Done func()
 }
 ```
 
-Stream is a response whose body is written over time: a large download, NDJSON, a feed. The handler returns it with the status and headers fixed, and `Func` writes the body. The headers are fixed before the first byte, so they cannot be set late.
+Stream is a response whose body is written over time: a large download, NDJSON, a feed. The handler returns it with the status and headers fixed, and `Write` writes the body. The headers are fixed before the first byte, so they cannot be set late.
 
-- `Func` runs after the handler and after every middleware has returned, on the connection's goroutine, with the request's context, which is cancelled if the client leaves ([ADR 0016](../adr/0016-the-handler-context-is-cancelled-on-disconnect.md)).
+- `Write` runs after the handler and after every middleware has returned, on the connection's goroutine, with the request's context, which is cancelled if the client leaves ([ADR 0016](../adr/0016-the-handler-context-is-cancelled-on-disconnect.md)).
 - It ends the response by returning: nil ends it cleanly (the terminating chunk). An error returned after the first byte, or a panic, closes the connection with no terminating chunk, so a client cannot mistake a cut stream for a complete one. An error or a panic before the first byte is the ordinary answer to an error or a panic.
-- The body is chunked on HTTP/1.1; an HTTP/1.0 client gets the body until the connection closes. A HEAD request gets the head and no body, and `Func` does not run.
+- The body is chunked on HTTP/1.1; an HTTP/1.0 client gets the body until the connection closes. A HEAD request gets the head and no body, and `Write` does not run.
 - `Done`, when it is not nil, is called exactly once when the response is over, so a limit the handler took before it returned (a per-user turn, a semaphore slot) is given back whichever way the response ends. See [Giving back what the handler took](../guide/streaming.md#giving-back-what-the-handler-took).
-- `Status` is 200 when zero and must be a status that has a body: 1xx, 204 and 304 are a 500. A nil `Func` is a 500, logged. A `Content-Type` in `Header` is used; without one the stream is `application/octet-stream`.
+- `Status` is 200 when zero and must be a status that has a body: 1xx, 204 and 304 are a 500. A nil `Write` is a 500, logged. A `Content-Type` in `Header` is used; without one the stream is `application/octet-stream`.
 - `Attachment`, when it is not empty, makes the answer a download saved under that name, as on a [`File`](#file).
 - Middleware sees a Stream as a `Response` with `Streaming()` true and `Size()` 0, and a `Timeout` bounds only the time to produce it ([middleware](./middleware.md#timeout)).
 
 Allocations: 4 a stream, 0 a write ([ADR 0003](../adr/0003-the-trade-budget.md)).
 
-Guide: [streaming and SSE](../guide/streaming.md). Decision: [ADR 0030](../adr/0030-streaming-is-a-return-type.md).
+Guide: [streaming and Server-Sent Events](../guide/streaming.md). Decision: [ADR 0030](../adr/0030-streaming-is-a-return-type.md).
 
 <!-- compiles: decls -->
 
@@ -663,7 +758,7 @@ func feed(ctx context.Context, in struct{}) (bites.Stream, error) {
 	return bites.Stream{
 		Header: bites.Header{"Content-Type": {"application/x-ndjson"}},
 		Live:   true,
-		Func: func(ctx context.Context, w *bites.StreamWriter) error {
+		Write: func(ctx context.Context, w *bites.StreamWriter) error {
 			for i := 0; i < 3; i++ {
 				if _, err := fmt.Fprintf(w, "{\"n\":%d}\n", i); err != nil {
 					return err
@@ -698,21 +793,6 @@ ErrStreamClosed is returned by a StreamWriter after its function has returned. T
 
 ## Server-sent events
 
-### `SSE`
-
-```go
-type SSE struct {
-	Header  Header
-	Cookies []Cookie
-	Func    func(ctx context.Context, e EventWriter) error
-	Done    func()
-}
-```
-
-SSE is a Server-Sent Events response (its `Done` is the `Stream`'s): a Stream, live by construction, with the content type `text/event-stream` and `Cache-Control: no-cache` unless `Header` says otherwise, whose function writes events and not bytes. Its status is 200. `Shutdown` cancels its context with `ErrServerClosed`, and the stream then ends cleanly with its terminating chunk. A function that has sent nothing yet still ends as a 200 with an empty event stream. In the API document its content is `text/event-stream`.
-
-Guide: [streaming and SSE](../guide/streaming.md).
-
 ### `Event`
 
 ```go
@@ -721,57 +801,32 @@ type Event struct {
 	ID string
 	// Name is the event type; the browser's default, "message", when empty.
 	Name string
-	Data string
 	// Retry is how long the browser waits before reconnecting, in whole milliseconds; zero sends
 	// nothing.
 	Retry time.Duration
 }
 ```
 
-Event is one Server-Sent Event. `Data` may hold line breaks: each line is sent as its own `data` field and the browser joins them again. An event with an empty `Data` and a `Name` or an `ID` still sends one empty `data` field, which dispatches it; an event with only a `Retry` sends no data and dispatches nothing.
-
-### `EventWriter`
-
-```go
-type EventWriter struct {
-	// Has unexported fields.
-}
-```
-
-EventWriter writes the events of an SSE response. It is valid only while the `SSE` function runs, like the StreamWriter under it. Each `Send` and `Comment` goes out at once.
-
-### `EventWriter.Send`
-
-```go
-func (e EventWriter) Send(ev Event) error
-```
-
-Send writes `ev` and flushes it. It fails with [`ErrBadEvent`](#errbadevent) for an `ID` or `Name` that cannot be one, and with the writer's error once the client is gone or too slow (`ErrStreamClosed` after the function returned).
-
-### `EventWriter.Comment`
-
-```go
-func (e EventWriter) Comment(text string) error
-```
-
-Comment writes a comment line, which the browser ignores: the heartbeat that keeps a proxy from closing an idle stream. Line breaks in `text` start further comment lines.
+Event is the head of one Server-Sent Event that [`EventSender.SendEvent`](#eventsendersendevent) sends: the fields that come before its data, which is the value sent. The zero value is an event of the browser's default type, `message`, with no id. There is no `Data` field: the data of an event is always the value, written as JSON.
 
 ### `Events`
 
 ```go
 type Events[T any] struct {
 	Header  Header
-	Cookies []Cookie
-	Func    func(ctx context.Context, e EventSender[T]) error
+	Cookies []SetCookie
+	Send    func(ctx context.Context, e EventSender[T]) error
 	Done    func()
 }
 ```
 
-Events is a Server-Sent Events response whose events carry a `T`, written as JSON: an `SSE` whose function sends values and not strings. Its `Done` is the `Stream`'s. `T` is known at Registration, so its encoder is compiled there with the framework's codec and the field names of [`WithNaming`](./app.md#withnaming), a `T` that cannot be written as JSON is refused there, and the API document states `T`'s schema as the data of every event. Like an `SSE` it is live, it is `text/event-stream` with `Cache-Control: no-cache` unless `Header` says otherwise, its status is 200, and `Shutdown` ends it cleanly with its terminating chunk. A `Func` that is nil is a 500, logged. It may be one of the types an interface return declares with [`Returns`](#returns).
+Events is a Server-Sent Events response whose events carry a `T`, written as JSON, and the one way to answer with Server-Sent Events. A stream of text is an `Events[string]`, each event's data a JSON string. `Send` is the function that sends the events: it runs after the handler and every middleware have returned, as a [`Stream`](#stream)'s `Write` does, and returning ends the stream. `Done` is the `Stream`'s. `T` is known at Registration, so its encoder is compiled there with the framework's codec and the field names of [`WithNaming`](./app.md#withnaming), a `T` that cannot be written as JSON is refused there, and the API document states `T`'s schema as the data of every event. It is live, it is `text/event-stream` with `Cache-Control: no-cache` unless `Header` says otherwise, its status is 200, and `Shutdown` cancels its context with `ErrServerClosed` and ends it cleanly with its terminating chunk. A `Send` that is nil is a 500, logged. It may be one of the types an interface return declares with [`Returns`](#returns).
 
-In the API document its content is `text/event-stream` with the schema `{"type": "string"}` and, under the extension `x-itemSchema`, one event: an object of `id`, `event`, `retry` and a required `data`, a string whose `contentMediaType` is `application/json` and whose `contentSchema` is `T`. It is the shape OpenAPI 3.2 gives an event under `itemSchema`, which 3.1 has no keyword for. An interface return that holds two `Events` states both under `oneOf`; one that also holds an `SSE` states no item, since an `SSE`'s data is any text.
+[`realtime.Topics.Events`](./realtime.md#realtimetopicsevents) returns an `Events` fed by a topic, with the bounded queue, the slow-reader close, the opening comment and the keep-alive a Socket gets.
 
-Allocations: 4 a stream, as for an `SSE`, and 0 an event; the runner carries a 512-byte buffer the events are built in, so a live `Events` holds about 600 B more than an `SSE` ([ADR 0030](../adr/0030-streaming-is-a-return-type.md)).
+In the API document its content is `text/event-stream` with the schema `{"type": "string"}` and, under the extension `x-itemSchema`, one event: an object of `id`, `event`, `retry` and a required `data`, a string whose `contentMediaType` is `application/json` and whose `contentSchema` is `T`. It is the shape OpenAPI 3.2 gives an event under `itemSchema`, which 3.1 has no keyword for. An interface return that holds two `Events` states both under `oneOf`.
+
+Allocations: 4 a stream, as for a `Stream`, and 0 an event; the runner carries a 512-byte buffer the events are built in ([ADR 0030](../adr/0030-streaming-is-a-return-type.md)).
 
 Refused at Registration:
 
@@ -781,60 +836,20 @@ Refused at Registration:
 | an `Events` as a wrapper's Body | `Events[User] is the Body of OK; a stream is the whole return type, not the body of a wrapper (its status and headers are its own fields)` |
 | a HEAD route that returns an `Events` | `a HEAD route cannot return a stream: its answer has no body to stream` |
 | a `T` JSON cannot write | `the handler returns Events[chan int], whose event type cannot be written as JSON: chan int: a field of kind chan cannot be encoded` |
-| `Events[[]byte]` | `the handler returns Events[[]byte]; an event's data is text, and []byte would be sent as base64 JSON: send bytes as text with an SSE and its EventWriter` |
+| `Events[[]byte]` | `the handler returns Events[[]byte]; an event's data is text, and []byte would be sent as base64 JSON: send text as an Events[string], or a struct that holds it` |
 | a `T` that is one of the framework's response types | `the handler returns Events[Text]; Text is one of the framework's response types, and an event's data is a plain value, written as JSON, with no status or headers` |
 
-Guide: [streaming and SSE](../guide/streaming.md#sending-typed-events).
-
-### `EventSender`
-
-```go
-type EventSender[T any] struct {
-	// Has unexported fields.
-}
-```
-
-EventSender sends the events of an `Events` response. It is valid only while the `Events` function runs, like the StreamWriter under it, and it is safe for concurrent use: each event is built and written whole. Each `Send`, `SendEvent` and `Comment` goes out at once. A sender kept past its function, and the zero `EventSender`, return `ErrStreamClosed`.
-
-### `EventSender.Send`
-
-```go
-func (e EventSender[T]) Send(name string, v T) error
-```
-
-Send writes `v` as the data of one event of type `name` (`""` is the browser's default, `message`) and flushes it. `v` is one line of JSON, so it is one `data` field; a line break a `MarshalJSON` wrote between tokens is sent as a space, which reads back to the same value. It fails with [`ErrBadEvent`](#errbadevent) for a `name` with a line break, with the encoder's error for a value JSON cannot hold (a NaN, a cycle), sending nothing, and with the writer's error once the client is gone or too slow.
-
-### `EventSender.SendEvent`
-
-```go
-func (e EventSender[T]) SendEvent(ev Event, v T) error
-```
-
-SendEvent is `Send` with the `ID`, `Name` and `Retry` of `ev`, written in the order `id`, `event`, `retry`, `data`: the `ID` becomes the `Last-Event-ID` the browser sends when it reconnects. `ev.Data` must be empty, since the data is `v`; an `Event` with `Data` is an [`ErrBadEvent`](#errbadevent) and nothing is sent.
-
-### `EventSender.Comment`
-
-```go
-func (e EventSender[T]) Comment(text string) error
-```
-
-Comment writes a comment line, which the browser ignores, and flushes it: the heartbeat that keeps a proxy from closing an idle stream, as [`EventWriter.Comment`](#eventwritercomment).
-
-### `ErrBadEvent`
-
-```go
-var ErrBadEvent = errors.New("bites: an event id or name contains a line break")
-```
-
-ErrBadEvent is returned by `EventWriter.Send`, and by an `EventSender`, for an `ID` or `Name` with a line break (or a NUL in the `ID`), which would end the field and start another one of the sender's choosing. `EventSender.SendEvent` returns it wrapped for an `Event` that has `Data` of its own, with a message that says so. Test with `errors.Is(err, bites.ErrBadEvent)`.
+Guide: [streaming and Server-Sent Events](../guide/streaming.md#sending-typed-events).
 
 <!-- compiles: decls -->
 
 ```go
-func ticks(ctx context.Context, in struct{}) (bites.SSE, error) {
-	return bites.SSE{Func: func(ctx context.Context, e bites.EventWriter) error {
+type Tick struct{ N int }
+
+func ticks(ctx context.Context, in struct{}) (bites.Events[Tick], error) {
+	return bites.Events[Tick]{Send: func(ctx context.Context, e bites.EventSender[Tick]) error {
 		for i := 0; ; i++ {
-			if err := e.Send(bites.Event{ID: strconv.Itoa(i), Name: "tick", Data: "tock"}); err != nil {
+			if err := e.SendEvent(bites.Event{ID: strconv.Itoa(i), Name: "tick"}, Tick{N: i}); err != nil {
 				return err
 			}
 			select {
@@ -846,3 +861,45 @@ func ticks(ctx context.Context, in struct{}) (bites.SSE, error) {
 	}}, nil
 }
 ```
+
+### `EventSender`
+
+```go
+type EventSender[T any] struct {
+	// Has unexported fields.
+}
+```
+
+EventSender sends the events of an `Events` response. It is valid only while the `Events`' `Send` function runs, like the StreamWriter under it, and it is safe for concurrent use: each event is built and written whole. Each `Send`, `SendEvent` and `Comment` goes out at once. A sender kept past its function, and the zero `EventSender`, send nothing and return `ErrStreamClosed`.
+
+### `EventSender.Send`
+
+```go
+func (e EventSender[T]) Send(v T) error
+```
+
+Send writes `v` as the data of one event of the browser's default type, `message`, and flushes it. `v` is one line of JSON, so it is one `data` field; a line break a `MarshalJSON` wrote between tokens is sent as a space, which reads back to the same value. It fails with the encoder's error for a value JSON cannot hold (a NaN, a cycle), sending nothing, and with the writer's error once the client is gone or too slow.
+
+### `EventSender.SendEvent`
+
+```go
+func (e EventSender[T]) SendEvent(ev Event, v T) error
+```
+
+SendEvent is `Send` with the `ID`, `Name` and `Retry` of `ev`, written in the order `id`, `event`, `retry`, `data`: the `Name` is the event type a browser's `addEventListener` names, and the `ID` becomes the `Last-Event-ID` the browser sends when it reconnects. An `ID` or `Name` with a line break is an [`ErrBadEvent`](#errbadevent) and nothing is sent.
+
+### `EventSender.Comment`
+
+```go
+func (e EventSender[T]) Comment(text string) error
+```
+
+Comment writes a comment line, which the browser ignores, and flushes it: the heartbeat that keeps a proxy from closing an idle stream, and the first write that opens a stream whose first event may be long in coming. Line breaks in `text` start further comment lines.
+
+### `ErrBadEvent`
+
+```go
+var ErrBadEvent = errors.New("bites: an event id or name contains a line break")
+```
+
+ErrBadEvent is returned by `EventSender.SendEvent` for an `ID` or `Name` with a line break (or a NUL in the `ID`), which would end the field and start another one of the sender's choosing. Nothing is sent. Test with `errors.Is(err, bites.ErrBadEvent)`.

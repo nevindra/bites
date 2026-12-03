@@ -112,7 +112,7 @@ func Describe(t reflect.Type, o Options, dir Direction) (Shape, error) {
 	if elem, ok := wire.RawJSONOf(t); ok {
 		return Shape{Kind: KindRaw, Elem: elem}, nil
 	}
-	switch t {
+	switch wire.Canonical(t) {
 	case timeType:
 		return Shape{Kind: KindTime}, nil
 	case uuidType:

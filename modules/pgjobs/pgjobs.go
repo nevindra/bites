@@ -3,10 +3,10 @@
 // the application's own database, in the caller's transaction, and run by a handler of its kind on
 // whichever instance takes it first (ADR 0095).
 //
-// A kind is a Go type for the job's arguments and a handler, registered once with Register; its
+// A kind is a Go type for the job's arguments and a handler, registered once with Queue.Kind; its
 // Kind is the only way to enqueue it, so the arguments are checked by the compiler. Enqueue takes
 // the caller's pgx.Tx, so a job is stored if and only if the caller's change commits, or the pool
-// for a job on its own. The Service claims due jobs with FOR UPDATE SKIP LOCKED under a lease that
+// for a job on its own. The Worker (Queue.Worker, a bites.Service) claims due jobs with FOR UPDATE SKIP LOCKED under a lease that
 // a running job extends by heartbeat: a job whose instance died is taken again once the lease
 // has run out, and a slow job is not run twice. A failed attempt is tried again after an
 // exponential back-off with jitter, and after its last attempt the job is kept as failed with its
@@ -16,10 +16,10 @@
 // is, wakes the workers of every instance as soon as a job is committed; without one they poll.
 //
 //	jobs := pgjobs.New(pgjobs.Options{DB: pool, Notify: broker})
-//	welcome := pgjobs.Register(jobs, "welcome-mail", func(ctx context.Context, job pgjobs.Job[Welcome]) error {
+//	welcome := jobs.Kind("welcome-mail", func(ctx context.Context, job pgjobs.Job[Welcome]) error {
 //		return mailer.Send(ctx, job.Args.Email)
 //	})
-//	app.Service(jobs.Service())
+//	app.Service(jobs.Worker())
 //
 //	// in a handler, in the transaction that creates the user:
 //	_, err = welcome.Enqueue(ctx, tx, Welcome{Email: u.Email})
@@ -29,7 +29,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -42,11 +41,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"uuid"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/migrate"
+	"github.com/nevindra/bites/realtime"
 )
 
 // DefaultTable is the table used when Options.Table is empty. The periodic jobs keep their last
@@ -54,7 +55,7 @@ import (
 const DefaultTable = "bites_jobs"
 
 // DefaultQueue is the queue of a kind whose KindOptions.Queue is empty, and the one queue of a
-// Client whose Options.Queues is empty.
+// Queue whose Options.Queues is empty.
 const DefaultQueue = "default"
 
 // DefaultWorkers is how many jobs of DefaultQueue an instance runs at once when Options.Queues is
@@ -148,9 +149,9 @@ type Querier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// DB is where the Client runs its statements: the four methods of a pgx pool. A *pgxpool.Pool and
+// DB is where the Queue runs its statements: the four methods of a pgx pool. A *pgxpool.Pool and
 // a pg.DB (modules/pg) both satisfy it, and so does anything that wraps one, such as an observed
-// pool; it is declared here so that pgjobs imports neither. The Client claims jobs, records
+// pool; it is declared here so that pgjobs imports neither. The Queue claims jobs, records
 // attempts and runs its housekeeping through it from several goroutines and begins its own
 // transactions, so give a pool and not a single pgx.Tx or *pgx.Conn: one connection cannot run the
 // Service's workers at once.
@@ -165,20 +166,20 @@ type DB interface {
 // transaction, which Postgres delivers when it commits, and hear the notifications of a name. A
 // *pgnotify.Broker satisfies it (modules/pgnotify checks that in its tests), and pgjobs does not
 // import it. Both methods are the ones the Broker documents: PublishTx's checks are Publish's, and
-// Subscribe's Subscriber is bites.Subscriber, whose Gap the Service answers by looking for due
+// Subscribe's Subscriber is realtime.Subscriber, whose Gap the Service answers by looking for due
 // jobs and whose Fail it logs (the Service then polls). The tx parameter is written as the
 // interface it is, with no name, so that a named interface of the broker's own is the same type.
 type Notifier interface {
 	PublishTx(ctx context.Context, tx interface {
 		Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 	}, name string, payload []byte) error
-	Subscribe(name string, s bites.Subscriber) (stop func())
+	Subscribe(name string, s realtime.Subscriber) (stop func())
 }
 
 // Options are the settings of New.
 type Options struct {
 	// DB is the application's pool, or anything with its four methods (see DB). Required. The
-	// Client claims, records attempts and runs its housekeeping on it, and never closes it: stop
+	// Queue claims, records attempts and runs its housekeeping on it, and never closes it: stop
 	// the app, which stops the Service, before closing the pool.
 	DB DB
 	// Table is the table the jobs are kept in: a plain identifier of letters, digits and
@@ -197,7 +198,7 @@ type Options struct {
 	// compiler refuses it, and the workers poll. Nil means the workers find new jobs by polling
 	// only, within PollEvery.
 	Notify Notifier
-	// Clock is the clock every time of the Client is read on and its timers run on: a job's run
+	// Clock is the clock every time of the Queue is read on and its timers run on: a job's run
 	// time, a lease, a back-off, a period, a retention. Give the test's bitetest.Clock (the same one
 	// given to bites.WithClock) to move the queue by advancing it. Nil means the real clock. The
 	// timeout of an attempt and the waits of Stop are in real time when it is nil.
@@ -219,18 +220,18 @@ type Options struct {
 	// Observers see each attempt start and end, in the order given (the first is the outermost):
 	// for logs, metrics and traces.
 	Observers []Observer
-	// Log receives the Client's own lines: a failed attempt (Warn), a job that failed for good, a
+	// Log receives the Queue's own lines: a failed attempt (Warn), a job that failed for good, a
 	// panic (Error), a lease that ran out (Warn), what the housekeeping deleted (Info). Nil means
-	// the app's logger once the Service has started (bites.Logger of its context), and
+	// the app's logger once the Worker has started (bites.Logger of its context), and
 	// slog.Default() before.
 	Log *slog.Logger
 }
 
-// Client is the job queue of one application on one table: the kinds registered on it, Enqueue,
+// Queue is the job queue of one application on one table: the kinds registered on it, Enqueue,
 // the Service that runs the jobs, Work for a test, and what an operator page reads and changes.
 // Make one with New; the zero value is not usable. It is safe for concurrent use, and any number of
 // instances may share a table.
-type Client struct {
+type Queue struct {
 	opt    Options
 	clk    bites.Clock // nil is the machine's clock
 	table  string
@@ -242,7 +243,7 @@ type Client struct {
 	kinds     map[string]*kind
 	schedules map[string]*schedule
 	crons     []bites.Service
-	started   bool    // the Service has started: registration is closed
+	started   bool    // the Worker has started: registration is closed
 	run       *runner // the running Service, or nil
 
 	appLog     atomic.Pointer[slog.Logger]
@@ -257,11 +258,11 @@ type queries struct {
 	migrations                                                                     []string // the SQL of version i+1
 }
 
-// New returns a Client; it connects nothing and creates nothing. It panics, naming the line that
+// New returns a Queue; it connects nothing and creates nothing. It panics, naming the line that
 // called it, when DB is nil, Table is not a plain identifier of at most 40 bytes, a queue name
 // is not a plain name or runs fewer than one job at once, a duration is negative, PollEvery is
 // under 10ms, Lease is under a second, or an Observer is nil.
-func New(o Options) *Client {
+func New(o Options) *Queue {
 	where := callerWhere(2)
 	fail := func(format string, args ...any) {
 		panic(fmt.Sprintf("pgjobs.New: %s\n\tregistered at %s", fmt.Sprintf(format, args...), where))
@@ -321,7 +322,7 @@ func New(o Options) *Client {
 		}
 	}
 	o.Observers = slices.Clone(o.Observers)
-	c := &Client{opt: o, clk: o.Clock, table: o.Table, queues: queues, kinds: map[string]*kind{}, schedules: map[string]*schedule{}}
+	c := &Queue{opt: o, clk: o.Clock, table: o.Table, queues: queues, kinds: map[string]*kind{}, schedules: map[string]*schedule{}}
 	c.topic = "pgjobs:" + o.Table
 	c.q = buildQueries(o.Table)
 	return c
@@ -330,11 +331,11 @@ func New(o Options) *Client {
 func buildQueries(table string) queries {
 	t := `"` + table + `"`
 	p := `"` + table + `_periodic"`
-	const cols = `id, kind, queue, state, args, priority, attempt, max_attempts, unique_key, scheduled_at, run_at, created_at, attempted_at, finished_at, lease_until, last_error, trace, concurrency_key`
+	const cols = `id, kind, queue, state, args, priority, attempt, max_attempts, unique_key, scheduled_at, run_at, created_at, attempted_at, finished_at, lease_until, last_error, trace, limit_key`
 	qs := `"` + table + `_queues"`
 	const unique = `(kind, unique_key) WHERE unique_key IS NOT NULL AND state IN ('available', 'running')`
 	q := queries{
-		insert: `INSERT INTO ` + t + ` (id, kind, queue, state, args, priority, attempt, max_attempts, unique_key, scheduled_at, run_at, created_at, trace, concurrency_key)
+		insert: `INSERT INTO ` + t + ` (id, kind, queue, state, args, priority, attempt, max_attempts, unique_key, scheduled_at, run_at, created_at, trace, limit_key)
 VALUES ($1, $2, $3, 'available', $4, $5, 0, $6, $7, $8, $8, $9, $10, $11)
 ON CONFLICT ` + unique + ` DO NOTHING RETURNING id`,
 		existing: `SELECT id FROM ` + t + ` WHERE kind = $1 AND unique_key = $2 AND state IN ('available', 'running')`,
@@ -359,7 +360,7 @@ RETURNING ` + cols,
 		// heartbeat's UPDATE, which changes no key, does not wait for it.
 		fence:      `SELECT true FROM ` + t + ` WHERE id = $1 AND claim = $2 AND state = 'running' FOR KEY SHARE`,
 		completeIn: `UPDATE ` + t + ` SET state = 'completed', finished_at = $3, lease_until = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`,
-		// The claim of a queue with a kind whose jobs are limited per concurrency key. claimLock, in a
+		// The claim of a queue with a kind whose jobs are limited per limit key. claimLock, in a
 		// statement of its own, serialises these claims of the queue across instances; the claim
 		// that follows in the same transaction takes its snapshot after the lock, so it counts the
 		// jobs the claim before it took. The running jobs of each limited key are counted once
@@ -372,14 +373,14 @@ RETURNING ` + cols,
 		// a select of their own.
 		claimLock: `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
 		claimLimited: `WITH running AS (
-	SELECT kind, concurrency_key, count(*) AS n FROM ` + t + `
-	WHERE state = 'running' AND concurrency_key IS NOT NULL AND kind = ANY($8)
-	GROUP BY kind, concurrency_key
+	SELECT kind, limit_key, count(*) AS n FROM ` + t + `
+	WHERE state = 'running' AND limit_key IS NOT NULL AND kind = ANY($8)
+	GROUP BY kind, limit_key
 ), due AS (
-	SELECT j.id, j.kind, j.concurrency_key, j.priority, j.run_at, l.most, coalesce(r.n, 0) AS n
+	SELECT j.id, j.kind, j.limit_key, j.priority, j.run_at, l.most, coalesce(r.n, 0) AS n
 	FROM ` + t + ` j
-	LEFT JOIN unnest($8::text[], $9::int[]) AS l(kind, most) ON l.kind = j.kind AND j.concurrency_key IS NOT NULL
-	LEFT JOIN running r ON r.kind = j.kind AND r.concurrency_key = j.concurrency_key
+	LEFT JOIN unnest($8::text[], $9::int[]) AS l(kind, most) ON l.kind = j.kind AND j.limit_key IS NOT NULL
+	LEFT JOIN running r ON r.kind = j.kind AND r.limit_key = j.limit_key
 	WHERE j.state = 'available' AND j.queue = $4 AND j.run_at <= $1 AND j.kind = ANY($5) AND NOT (j.id = ANY($7))
 	AND (SELECT paused_at FROM ` + qs + ` WHERE queue = $4 FOR SHARE) IS NULL
 	AND (l.most IS NULL OR coalesce(r.n, 0) < l.most)
@@ -387,7 +388,7 @@ RETURNING ` + cols,
 	LIMIT $6 * ` + fmt.Sprint(limitedPrefix) + `
 ), ranked AS (
 	SELECT id, priority, run_at, most, n,
-		row_number() OVER (PARTITION BY kind, concurrency_key ORDER BY priority DESC, run_at, id) AS rank
+		row_number() OVER (PARTITION BY kind, limit_key ORDER BY priority DESC, run_at, id) AS rank
 	FROM due
 )
 UPDATE ` + t + ` SET state = 'running', attempt = attempt + 1, attempted_at = $1, lease_until = $2, claim = $3
@@ -462,7 +463,7 @@ CREATE TABLE IF NOT EXISTS %[3]s (
 	period timestamptz NOT NULL
 );
 `, t, table, p, unique),
-		// Version 2: the queues, and whether each is paused (Client.Pause).
+		// Version 2: the queues, and whether each is paused (Queue.Pause).
 		`CREATE TABLE IF NOT EXISTS ` + qs + ` (
 	queue     text PRIMARY KEY,
 	paused_at timestamptz,
@@ -470,22 +471,22 @@ CREATE TABLE IF NOT EXISTS %[3]s (
 	CHECK ((paused_at IS NULL) = (reason IS NULL))
 );
 `,
-		// Version 3: the concurrency key of a job (EnqueueOptions.ConcurrencyKey), and the running
+		// Version 3: the limit key of a job (EnqueueOptions.LimitKey), and the running
 		// jobs of each key, which the claim counts.
-		`ALTER TABLE ` + t + ` ADD COLUMN IF NOT EXISTS concurrency_key text;
-CREATE INDEX IF NOT EXISTS "` + table + `_concurrency_idx" ON ` + t + ` (kind, concurrency_key) WHERE state = 'running' AND concurrency_key IS NOT NULL;
+		`ALTER TABLE ` + t + ` ADD COLUMN IF NOT EXISTS limit_key text;
+CREATE INDEX IF NOT EXISTS "` + table + `_limit_idx" ON ` + t + ` (kind, limit_key) WHERE state = 'running' AND limit_key IS NOT NULL;
 `,
 	}
 	return q
 }
 
-// Migrations is the schema of the Client's tables as a migrate.Set named "pgjobs/<table>": the
+// Migrations is the schema of the Queue's tables as a migrate.Set named "pgjobs/<table>": the
 // first version creates the jobs table, its indexes and the table of the periodic jobs, the
-// second the table of queues (Pause), the third the concurrency key. Run it with pgmigrate.Run
+// second the table of queues (Pause), the third the limit key. Run it with pgmigrate.Run
 // before the app starts, beside the application's own Set; the Service refuses to start on tables
 // behind it. A release of pgjobs that needs a new column adds a version and never changes one that
 // was released.
-func (c *Client) Migrations() migrate.Set {
+func (c *Queue) Migrations() migrate.Set {
 	s := migrate.Set{Name: "pgjobs/" + c.table}
 	for i, sql := range c.q.migrations {
 		s.Migrations = append(s.Migrations, migrate.Migration{Version: i + 1, SQL: sql})
@@ -494,7 +495,7 @@ func (c *Client) Migrations() migrate.Set {
 }
 
 // checkVersion refuses tables behind the code, naming what to run, and logs tables ahead of it.
-func (c *Client) checkVersion(ctx context.Context) error {
+func (c *Queue) checkVersion(ctx context.Context) error {
 	set := c.Migrations()
 	var exists bool
 	if err := c.opt.DB.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, migrate.Table).Scan(&exists); err != nil {
@@ -515,8 +516,8 @@ func (c *Client) checkVersion(ctx context.Context) error {
 	return nil
 }
 
-// now is the time on the Client's clock.
-func (c *Client) now() time.Time {
+// now is the time on the Queue's clock.
+func (c *Queue) now() time.Time {
 	if c.clk == nil {
 		return time.Now()
 	}
@@ -526,8 +527,8 @@ func (c *Client) now() time.Time {
 // timer is what afterFunc returns: a pending call that Stop cancels.
 type timer interface{ Stop() bool }
 
-// afterFunc runs f once d has passed on the Client's clock.
-func (c *Client) afterFunc(d time.Duration, f func()) timer {
+// afterFunc runs f once d has passed on the Queue's clock.
+func (c *Queue) afterFunc(d time.Duration, f func()) timer {
 	if c.clk == nil {
 		return time.AfterFunc(d, f)
 	}
@@ -535,7 +536,7 @@ func (c *Client) afterFunc(d time.Duration, f func()) timer {
 }
 
 // log is Options.Log, else the app's logger once the Service started, else slog.Default().
-func (c *Client) log() *slog.Logger {
+func (c *Queue) log() *slog.Logger {
 	if c.opt.Log != nil {
 		return c.opt.Log
 	}
@@ -563,22 +564,18 @@ func clean(s string) string {
 	return s
 }
 
-// ID is a job's id: a UUIDv7 (RFC 9562) made by the Client from its clock, to a 244ns fraction of
-// a millisecond, and 62 random bits, so ids sort by the time their jobs were enqueued, and those
-// made by one process sort in the order it made them. It is a uuid column in Postgres and the
-// canonical text form (8-4-4-4-12 hex digits) in JSON and in a path.
-type ID [16]byte
-
 var (
 	idMu   sync.Mutex
-	lastID ID
+	lastID uuid.UUID
 )
 
-// newID is a UUIDv7 of t: 48 bits of Unix milliseconds, the version, 12 bits of the fraction of the
-// millisecond, the variant and 62 random bits; one that would not sort after the last made by this
-// process is the last plus one.
-func newID(t time.Time) ID {
-	var id ID
+// newID is a UUIDv7 of t (a job's id, a uuid.UUID like every identifier the core hands out, ADR
+// 0109): 48 bits of Unix milliseconds, the version, 12 bits of the fraction of the millisecond,
+// the variant and 62 random bits, so ids sort by the time their jobs were enqueued on the
+// Queue's clock, and those made by one process sort in the order it made them; one that would
+// not sort after the last made by this process is the last plus one.
+func newID(t time.Time) uuid.UUID {
+	var id uuid.UUID
 	_, _ = rand.Read(id[8:])
 	ms := uint64(t.UnixMilli())
 	frac := uint64(t.Nanosecond()%1e6) * 4096 / 1e6
@@ -602,48 +599,6 @@ func newID(t time.Time) ID {
 	}
 	lastID = id
 	return id
-}
-
-// String is the canonical text form, such as "019a6c3e-8f00-7c3a-9d2e-0b6f3c1a2b4d".
-func (id ID) String() string {
-	var b [36]byte
-	hex.Encode(b[0:8], id[0:4])
-	b[8] = '-'
-	hex.Encode(b[9:13], id[4:6])
-	b[13] = '-'
-	hex.Encode(b[14:18], id[6:8])
-	b[18] = '-'
-	hex.Encode(b[19:23], id[8:10])
-	b[23] = '-'
-	hex.Encode(b[24:36], id[10:16])
-	return string(b[:])
-}
-
-// MarshalText is String as bytes, so an ID is a JSON string.
-func (id ID) MarshalText() ([]byte, error) { return []byte(id.String()), nil }
-
-// UnmarshalText reads the canonical text form, upper or lower case, as ParseID does.
-func (id *ID) UnmarshalText(b []byte) error {
-	v, err := ParseID(string(b))
-	if err != nil {
-		return err
-	}
-	*id = v
-	return nil
-}
-
-// ParseID reads an ID from its canonical text form (36 characters, hex digits in groups of
-// 8-4-4-4-12), the form String writes. Any other text is an error naming what it got.
-func ParseID(s string) (ID, error) {
-	var id ID
-	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
-		return id, fmt.Errorf("pgjobs: %q is not a job id: give 36 characters, hex digits in groups of 8-4-4-4-12", s)
-	}
-	h := s[0:8] + s[9:13] + s[14:18] + s[19:23] + s[24:36]
-	if _, err := hex.Decode(id[:], []byte(h)); err != nil {
-		return ID{}, fmt.Errorf("pgjobs: %q is not a job id: %v", s, err)
-	}
-	return id, nil
 }
 
 // nilPointer reports whether v is a nil pointer held in an interface, which is not == nil: a

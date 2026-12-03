@@ -3,7 +3,6 @@ package wire
 import (
 	"encoding/json"
 	"reflect"
-	"strings"
 )
 
 // RawJSON is a JSON value the handler reads and writes as bytes, and the API document describes
@@ -34,9 +33,10 @@ func (r *RawJSON[T]) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// RawJSONOf reports whether t is a RawJSON (or the public package's alias of one) and its T.
+// RawJSONOf reports whether t is a RawJSON of the root package (or this package's twin of one,
+// see PublicPath) and its T.
 func RawJSONOf(t reflect.Type) (reflect.Type, bool) {
-	if t == nil || t.Kind() != reflect.Struct || t.PkgPath() != wirePkgPath || t.NumField() != 2 || !strings.HasPrefix(t.Name(), "RawJSON[") {
+	if !isPresenceStruct(t, "RawJSON[") {
 		return nil, false
 	}
 	return t.Field(1).Type.Elem(), true

@@ -165,7 +165,7 @@ func TestAStreamIsObservedWhenItEndsWithTheBytesItSent(t *testing.T) {
 	rec := newRecorder("r", &mu, &log)
 	srv, _, _ := observed(t, rec, func(app *bites.App) {
 		app.Get("/s", func(context.Context, Empty) (bites.Stream, error) {
-			return bites.Stream{Func: func(_ context.Context, w *bites.StreamWriter) error {
+			return bites.Stream{Write: func(_ context.Context, w *bites.StreamWriter) error {
 				w.Write([]byte("hello "))
 				w.Flush()
 				w.Write([]byte("world"))
@@ -511,7 +511,7 @@ func TestAPanicInAStreamFunctionGivesPanicAndAStackNamingTheFunction(t *testing.
 	var log []string
 	rec := newRecorder("r", &mu, &log)
 	srv, _, _ := observed(t, rec, func(app *bites.App) {
-		app.Get("/s", func(context.Context, Empty) (bites.Stream, error) { return bites.Stream{Func: panickingStream}, nil })
+		app.Get("/s", func(context.Context, Empty) (bites.Stream, error) { return bites.Stream{Write: panickingStream}, nil })
 	})
 	cutGet(t, srv, "/s")
 	o := rec.outcome(t)
@@ -540,7 +540,7 @@ func TestAStreamFunctionsErrorAfterTheFirstByteReachesEndAsErr(t *testing.T) {
 	rec := newRecorder("r", &mu, &log)
 	srv, _, _ := observed(t, rec, func(app *bites.App) {
 		app.Get("/s", func(context.Context, Empty) (bites.Stream, error) {
-			return bites.Stream{Func: func(_ context.Context, w *bites.StreamWriter) error {
+			return bites.Stream{Write: func(_ context.Context, w *bites.StreamWriter) error {
 				w.Write([]byte("partial"))
 				w.Flush()
 				return &ledgerError{Account: "cut"}

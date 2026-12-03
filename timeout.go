@@ -30,7 +30,7 @@ import (
 // all of which is the intent of a deadline. An earlier cancellation (the client left) wins and
 // stays the cause; then the 503 is written to nobody.
 //
-// A Stream or SSE (ADR 0030) is not under the deadline once the handler has returned it: its
+// A Stream or Events (ADR 0030) is not under the deadline once the handler has returned it: its
 // function runs after every middleware has returned, so the timeout bounds only the time to
 // produce the stream. A stream that must end by a time ends itself on its context or its own
 // timer. If the deadline passes before the handler returns the stream, the 503 replaces it and

@@ -53,23 +53,7 @@ type Options struct {
 }
 ```
 
-`DB` is where the Store runs its statements: the application's `*pgxpool.Pool`, or any [`pg.DB`](./pg.md#pgdb); required. The Store never closes it. `Sweep` and the schema check always run on it, and every other call too unless its ctx carries `WithTx`. `Table` is the table the sessions are kept in, `bites_sessions` when empty: a plain identifier, at most 50 bytes so the index names fit Postgres's 63; applications that share a database and want separate sessions use different tables. `SweepEvery` is how often the Service deletes expired rows, 10 minutes when zero; an expired row is never loaded whether or not it was swept. `Log` receives each failed sweep (Warn) and each sweep that deleted rows (Info); `slog.Default()` when nil.
-
-### `pgsession.DefaultTable`
-
-```go
-const DefaultTable = "bites_sessions"
-```
-
-DefaultTable is the table used when `Options.Table` is empty.
-
-### `pgsession.DefaultSweepEvery`
-
-```go
-const DefaultSweepEvery = 10 * time.Minute
-```
-
-DefaultSweepEvery is how often expired rows are deleted when `Options.SweepEvery` is zero.
+`DB` is where the Store runs its statements: the application's `*pgxpool.Pool`, or any [`pg.DB`](./pg.md#pgdb); required. The Store never closes it. `Sweep` and the schema check always run on it, and so does every other call of the Store itself; a call that must run on a transaction is made on [`Store.On(tx)`](#pgsessionstoreon). `Table` is the table the sessions are kept in, `bites_sessions` when empty: a plain identifier, at most 50 bytes so the index names fit Postgres's 63; applications that share a database and want separate sessions use different tables. `SweepEvery` is how often the Service deletes expired rows, 10 minutes when zero; an expired row is never loaded whether or not it was swept. `Log` receives each failed sweep (Warn) and each sweep that deleted rows (Info); `slog.Default()` when nil.
 
 ### `pgsession.Store`
 
@@ -93,7 +77,7 @@ Migrations is the schema of this Store's table as the [`migrate.Set`](./migrate.
 func (s *Store) Load(ctx context.Context, id string) ([]byte, bool, error)
 ```
 
-Load returns the data saved for `id`, and false when there is none or it has expired. A row has expired when its `expires` is not after `bites.Now(ctx)`, the application's clock (`WithClock`, `bitetest.Clock`), passed as a parameter: the clock that computed `expires` and that checks the expiry sealed in the cookie ([ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md)) decides, never Postgres's `now()`, so an application on a test clock and a database whose clock drifts do not disagree with the cookie. A ctx that carries no app reads `time.Now()`. It runs in the transaction of [`WithTx`](#pgsessionwithtx) when the ctx carries one.
+Load returns the data saved for `id`, and false when there is none or it has expired. A row has expired when its `expires` is not after `bites.Now(ctx)`, the application's clock (`WithClock`, `bitetest.Clock`), passed as a parameter: the clock that computed `expires` and that checks the expiry sealed in the cookie ([ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md)) decides, never Postgres's `now()`, so an application on a test clock and a database whose clock drifts do not disagree with the cookie. A ctx that carries no app reads `time.Now()`.
 
 ### `pgsession.Store.Save`
 
@@ -117,7 +101,7 @@ SaveOwned is `Save` that also records `owner` for `id`, replacing the owner `id`
 func (s *Store) Touch(ctx context.Context, id string, expires time.Time) (bool, error)
 ```
 
-Touch moves the expiry of `id` to `expires` and changes nothing else, owner and data included. It is an `UPDATE` of the live row and never an insert, so a session that was deleted, swept or has expired on the application's clock stays gone and Touch returns false: the framework calls it to slide a session ([`RefreshAfter`](./security.md#sessionoptions)), so a slide that races `Sessions.RevokeOwner` cannot bring the session back. It runs in the transaction of [`WithTx`](#pgsessionwithtx) when `ctx` carries one.
+Touch moves the expiry of `id` to `expires` and changes nothing else, owner and data included. It is an `UPDATE` of the live row and never an insert, so a session that was deleted, swept or has expired on the application's clock stays gone and Touch returns false: the framework calls it to slide a session ([`RefreshAfter`](./security.md#sessionoptions)), so a slide that races `Sessions.RevokeOwner` cannot bring the session back.
 
 ### `pgsession.Store.Delete`
 
@@ -144,25 +128,33 @@ type DB interface {
 }
 ```
 
-DB is what `Options.DB` and `WithTx` accept: the two methods a Store runs its statements with. A `*pgxpool.Pool`, a `pgx.Tx`, a `*pgxpool.Conn`, a `*pgx.Conn` and a `pg.DB` all satisfy it, so nothing needs wrapping.
+DB is what `Options.DB` and `Store.On` accept: the two methods a Store runs its statements with. A `*pgxpool.Pool`, a `pgx.Tx`, a `*pgxpool.Conn`, a `*pgx.Conn` and a `pg.DB` all satisfy it, so nothing needs wrapping.
 
-### `pgsession.WithTx`
-
-```go
-func WithTx(ctx context.Context, q DB) context.Context
-```
-
-WithTx returns a ctx that makes every call of this Store made with it (`Load`, `Save`, `SaveOwned`, `Delete` and `DeleteOwner`) run on `q`, usually the application's `pgx.Tx`, instead of on the pool, so a session change commits or rolls back with the application's own statements. A password change sets the hash and ends the other sessions in one transaction, with the session id still hidden from the application:
+### `pgsession.Store.On`
 
 ```go
-tx, _ := pool.Begin(ctx)
-defer tx.Rollback(ctx)
-// UPDATE users SET password_hash = ... inside tx
-_, err := sess.RevokeOthers(pgsession.WithTx(ctx, tx))
-err = tx.Commit(ctx)
+func (s *Store) On(db DB) *Bound
 ```
 
-Only this Store reads the value: another `SessionStore`, a Service and `Sweep` ignore it, and `Sweep` always uses the pool. The Store does not begin, commit or roll back `q`. A `q` whose transaction has ended makes each call return the pgx error (`pgx.ErrTxClosed`), wrapped as `pgsession: <operation>: ...`, and does not fall back to the pool. A nil `q` panics at once, `pgsession.WithTx: q is nil: give the application's pgx.Tx, such as the one pool.Begin(ctx) returns`.
+On returns the Store bound to `db`, usually the application's transaction: every call of the result runs on `db` and nowhere else, so a session change commits or rolls back with the application's own statements. A password change sets the hash and ends every session of the owner in one transaction:
+
+```go
+err := pg.Tx(ctx, pool, pg.TxOptions{}, func(tx pg.DB) error {
+	// UPDATE users SET password_hash = ... run on tx
+	_, err := store.On(tx).DeleteOwner(ctx, owner, "")
+	return err
+})
+```
+
+The binding is a value, not a ctx: a call made on the Store itself runs on the pool, one made on the `Bound` runs on `db`, so nothing runs outside the transaction in silence. The Store does not begin, commit or roll back `db`. A `db` whose transaction has ended makes each call return the pgx error (`pgx.ErrTxClosed`), wrapped as `pgsession: <operation>: ...`, and does not fall back to the pool. A nil `db` panics at once, `pgsession.Store.On: db is nil: give the application's transaction, such as the tx of pg.Tx or the pgx.Tx that pool.Begin(ctx) returned`.
+
+### `pgsession.Bound`
+
+```go
+type Bound struct { /* unexported */ }
+```
+
+Bound is a Store bound to one DB, made by [`Store.On`](#pgsessionstoreon). It has `Load`, `Save`, `SaveOwned`, `Touch`, `Delete` and `DeleteOwner` with the signatures and the behaviour of the Store's, on the bound DB, and implements `bites.OwnerSessionStore`; it has no `Sweep`, `Service` or `Migrations`, which are the Store's and always run on the pool. Its zero value is not usable.
 
 ### `pgsession.Store.Sweep`
 
@@ -170,7 +162,7 @@ Only this Store reads the value: another `SessionStore`, a Service and `Sweep` i
 func (s *Store) Sweep(ctx context.Context) (int, error)
 ```
 
-Sweep deletes the rows whose `expires` has passed on `bites.Now(ctx)` (the Service's ctx carries the app's clock; any other ctx reads `time.Now()`), always on the pool and never in a `WithTx` transaction, in batches of 1000 so no sweep holds a long transaction, and returns how many. The Service runs it every `SweepEvery`; call it directly to sweep at another moment. Several instances may sweep at once: each batch takes its rows with `FOR UPDATE SKIP LOCKED`, so a row one is deleting is skipped by the others and none waits.
+Sweep deletes the rows whose `expires` has passed on `bites.Now(ctx)` (the Service's ctx carries the app's clock; any other ctx reads `time.Now()`), always on the pool and never on a `Bound`, in batches of 1000 so no sweep holds a long transaction, and returns how many. The Service runs it every `SweepEvery`; call it directly to sweep at another moment. Several instances may sweep at once: each batch takes its rows with `FOR UPDATE SKIP LOCKED`, so a row one is deleting is skipped by the others and none waits.
 
 ### `pgsession.Store.Service`
 

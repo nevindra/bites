@@ -9,8 +9,8 @@
 // Verify checks, in this order: the size of the token, its three base64url parts and its header,
 // the key the header's kid names, the algorithm, the signature, and only then the claims. A token
 // must carry exp. exp, nbf and iat are compared with the clock given in Config.Clock, widened by
-// Config.Leeway (30 seconds when zero). iss and aud are checked when Config.Issuer and
-// Config.Audience are set. The payload is decoded into the type C only after all of that holds.
+// Config.Leeway (30 seconds when zero). iss and aud are checked when Config.Issuers and
+// Config.Audiences are set. The payload is decoded into the type C only after all of that holds.
 //
 // Every failure wraps bites.ErrInvalidCredentials, so BearerAuth answers 401 with
 // error="invalid_token", except a key source that could not look (a key set endpoint that is
@@ -22,8 +22,8 @@
 //
 //	v := jwt.New[Claims](jwt.Config{
 //		Keys:     jwt.Keys(jwt.HS256("2026-11", secret)),
-//		Issuer:   "https://id.example.com",
-//		Audience: "api",
+//		Issuers:   []string{"https://id.example.com"},
+//		Audiences: []string{"api"},
 //		Clock:    app.Clock(),
 //	})
 //	app.Provide(bites.BearerAuth(v.Verify))
@@ -45,6 +45,7 @@ import (
 	"math"
 	"math/big"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -66,9 +67,9 @@ var (
 	ErrExpired = fmt.Errorf("jwt: the token has expired: %w", bites.ErrInvalidCredentials)
 	// ErrNotYetValid is a token whose nbf, or whose iat beyond the leeway, is in the future.
 	ErrNotYetValid = fmt.Errorf("jwt: the token is not valid yet: %w", bites.ErrInvalidCredentials)
-	// ErrIssuer is an iss that is not Config.Issuer.
+	// ErrIssuer is an iss that is none of Config.Issuers.
 	ErrIssuer = fmt.Errorf("jwt: the issuer is not the expected one: %w", bites.ErrInvalidCredentials)
-	// ErrAudience is an aud that does not hold Config.Audience.
+	// ErrAudience is an aud that holds none of Config.Audiences.
 	ErrAudience = fmt.Errorf("jwt: the audience does not hold the expected one: %w", bites.ErrInvalidCredentials)
 	// ErrNoExpiry is a token without exp, which is refused.
 	ErrNoExpiry = fmt.Errorf("jwt: the token has no exp: %w", bites.ErrInvalidCredentials)
@@ -189,10 +190,14 @@ func (f *fixed) Key(_ context.Context, kid string) (Key, error) {
 type Config struct {
 	// Keys finds the key of a token. Required.
 	Keys KeySource
-	// Issuer, when set, must equal the token's iss.
-	Issuer string
-	// Audience, when set, must be the token's aud or one of its members.
-	Audience string
+	// Issuers, when not empty, are the iss values accepted: the token's iss must equal one of them.
+	// Empty checks nothing, and so accepts a token from any issuer the key source has a key for;
+	// give it whenever the key source is shared. One entry is the usual case, more are for a
+	// service that trusts several identity providers or a provider that renamed itself.
+	Issuers []string
+	// Audiences, when not empty, are the aud values accepted: the token's aud (a string or an
+	// array) must hold at least one of them. Empty checks nothing.
+	Audiences []string
 	// Leeway is the clock skew allowed for exp, nbf and iat. 30 seconds when zero; New refuses a
 	// negative one and one over 5 minutes.
 	Leeway time.Duration
@@ -204,12 +209,12 @@ type Config struct {
 
 // Verifier verifies tokens and decodes their claims into C. It is safe for concurrent use.
 type Verifier[C any] struct {
-	keys     KeySource
-	issuer   string
-	audience string
-	leeway   time.Duration
-	now      func() time.Time
-	maxSize  int
+	keys      KeySource
+	issuers   []string
+	audiences []string
+	leeway    time.Duration
+	now       func() time.Time
+	maxSize   int
 }
 
 // New returns a Verifier of C. It panics, naming the file and line of the call, for a nil Keys, a
@@ -224,7 +229,7 @@ func New[C any](cfg Config) *Verifier[C] {
 	case cfg.MaxSize < 0:
 		fail("New", where, "Config.MaxSize is %d and must not be negative", cfg.MaxSize)
 	}
-	v := &Verifier[C]{keys: cfg.Keys, issuer: cfg.Issuer, audience: cfg.Audience, leeway: cfg.Leeway, now: time.Now, maxSize: cfg.MaxSize}
+	v := &Verifier[C]{keys: cfg.Keys, issuers: slices.Clone(cfg.Issuers), audiences: slices.Clone(cfg.Audiences), leeway: cfg.Leeway, now: time.Now, maxSize: cfg.MaxSize}
 	if v.leeway == 0 {
 		v.leeway = 30 * time.Second
 	}
@@ -411,12 +416,12 @@ func (v *Verifier[C]) checkClaims(payload []byte) error {
 		return ErrNotYetValid
 	case r.Iat != nil && iat.After(now.Add(v.leeway)):
 		return ErrNotYetValid
-	case v.issuer != "" && r.Iss != v.issuer:
+	case len(v.issuers) > 0 && !slices.Contains(v.issuers, r.Iss):
 		return ErrIssuer
 	}
-	if v.audience != "" {
+	if len(v.audiences) > 0 {
 		for _, a := range aud {
-			if a == v.audience {
+			if slices.Contains(v.audiences, a) {
 				return nil
 			}
 		}

@@ -81,8 +81,8 @@ func (gzipDec) Decode(dst, src []byte, max int64) ([]byte, error) {
 // A body sent in a coding the route does not list is a 415 naming the coding it may use, and an
 // invalid one is a 400. Without Decompress, WithDecompression or a group's, a request with a
 // Content-Encoding other than identity is a 415 that says the route does not decode it: the
-// bytes are never handed to a JSON decoder compressed. It covers a JSON, form, Raw and []byte
-// Body; a Multipart, Upload or BodyReader body is a stream the framework does not decode, and
+// bytes are never handed to a JSON decoder compressed. It covers a JSON, Raw and []byte Body
+// and a urlencoded Form; a multipart Form, an Upload or a BodyReader body is a stream the framework does not decode, and
 // Decompress on its route is a Registration panic. The innermost option wins, so a route can
 // list other codings than its group. It makes the route panic at Registration for a nil Decoder,
 // a Coding that is not a lowercase token (or is "identity" or "*") and one listed twice.
@@ -97,10 +97,10 @@ func Decompress(decoders ...Decoder) RouteOption {
 	}
 }
 
-// WithDecompression is Decompress for every route of the app that reads a JSON, form, Raw or
-// []byte Body; a route or a group may give its own Decompress to list other codings. It panics at
-// New for what Decompress refuses, and when given twice. A route with a streamed Body (Multipart,
-// Upload, BodyReader) is not decoded and is not refused.
+// WithDecompression is Decompress for every route of the app that reads a JSON, Raw or []byte
+// Body or a urlencoded Form; a route or a group may give its own Decompress to list other codings.
+// It panics at New for what Decompress refuses, and when given twice. A route with a streamed body
+// (a multipart Form, an Upload, a BodyReader) is not decoded and is not refused.
 func WithDecompression(decoders ...Decoder) Option {
 	where := callerWhere()
 	return func(a *App) {

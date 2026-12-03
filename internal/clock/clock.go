@@ -21,11 +21,10 @@ type Clock interface {
 	AfterFunc(d time.Duration, f func()) Timer
 }
 
-// Timer is a pending AfterFunc.
-type Timer interface {
-	// Stop prevents the function from running. It reports whether it stopped a pending call.
-	Stop() bool
-}
+// Timer is a pending AfterFunc: Stop prevents the function from running and reports whether it
+// stopped a pending call. It is an alias of the interface literal, as the root package's Timer is,
+// so the root's Clock and this Clock have one method set and a value of either is the other.
+type Timer = interface{ Stop() bool }
 
 // Resetter is a Timer that can be re-armed in place.
 type Resetter interface {

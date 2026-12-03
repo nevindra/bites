@@ -20,11 +20,10 @@ local, err := storage.NewLocal("var/uploads", storage.LocalOptions{})
 
 // production: AWS S3, Cloudflare R2 or MinIO
 s3 := storage.NewS3(storage.S3Options{
-	Endpoint:  cfg.S3.Endpoint, // empty is AWS in Region
-	Region:    cfg.S3.Region,   // "auto" for R2
-	Bucket:    cfg.S3.Bucket,
-	AccessKey: cfg.S3.AccessKey,
-	SecretKey: cfg.S3.SecretKey,
+	Endpoint:    cfg.S3.Endpoint, // empty is AWS in Region
+	Region:      cfg.S3.Region,   // "auto" for R2
+	Bucket:      cfg.S3.Bucket,
+	Credentials: storage.StaticCredentials(cfg.S3.AccessKey, cfg.S3.SecretKey, ""),
 })
 if err := s3.Check(ctx); err != nil { // at start: credentials, bucket and endpoint
 	log.Fatal(err)
@@ -34,7 +33,7 @@ if err := s3.Check(ctx); err != nil { // at start: credentials, bucket and endpo
 mem := storage.NewMemory(storage.MemoryOptions{})
 ```
 
-Every disk has a `MaxSize`, 1 GiB unless you give another (64 MiB for memory), and every object is private. `NewS3` panics, naming the line, for an option that cannot work; `Check` is the one call that finds a wrong credential, bucket or endpoint, and its error says which option to look at. The credentials are yours to give: the module does not read the environment or an instance role.
+Every disk has a `MaxSize`, 1 GiB unless you give another (64 MiB for memory), and every object is private. `NewS3` panics, naming the line, for an option that cannot work; `Check` is the one call that finds a wrong credential, bucket or endpoint, and its error says which option to look at. The credentials are yours to give, as a function the disk calls for every request: `storage.StaticCredentials` for a key from your configuration, or a `storage.CredentialsFunc` of your own for temporary ones (an instance role, a web identity), which must cache them until shortly before they expire. The module does not read the environment or an instance role itself. `HTTPClient` takes anything with `Do(*http.Request)`, so the `httpclient` module's client, with its timeouts and retries, fits.
 
 ## Keys
 
@@ -56,7 +55,7 @@ func avatarKey(userID, contentType string) (string, error) {
 
 ## Receiving a file
 
-**Give the Input a `bites.BodyReader` and hand it to `Put`.** The body is not held in memory: `Put` reads it as it arrives and the disk writes it as it reads. The route's `MaxBody` ends a body that is too large with a 413 as it arrives, and the disk's `MaxSize` does the same, so bound the route and set `MaxSize` to what an object may be. Leave `PutOptions.Size` at 0 when the length is not known, or give the `Content-Length` when you have read it and want a body of another length refused (0 means unknown, not empty). Say the type you checked in `PutOptions.ContentType`; it is stored with the object and `storage.File` serves it, so a key without an extension (`avatars/7`) still serves as `image/png`. `CacheControl`, `Metadata` (lowercase keys, printable ASCII) and `IfNoneMatch` (create only: a taken key is `ErrExists`, a 409) are the other fields; a value a disk cannot keep is an error that names it.
+**Give the Input a `bites.BodyReader` and hand it to `Put`.** The body is not held in memory: `Put` reads it as it arrives and the disk writes it as it reads. The route's `MaxBody` ends a body that is too large with a 413 as it arrives, and the disk's `MaxSize` does the same, so bound the route and set `MaxSize` to what an object may be. Leave `PutOptions.Size` at 0 when the length is not known, or give the `Content-Length` when you have read it and want a body of another length refused (0 means unknown, not empty). Say the type you checked in `PutOptions.ContentType`; it is stored with the object and `storage.Serve` serves it, so a key without an extension (`avatars/7`) still serves as `image/png`. `CacheControl`, `Metadata` (lowercase keys, printable ASCII) and `IfNoneMatch` (create only: a taken key is `ErrExists`, a 409) are the other fields; a value a disk cannot keep is an error that names it.
 
 ```go
 type UploadAvatar struct {
@@ -79,21 +78,21 @@ app.Put("/users/{id}/avatar", h.UploadAvatar, bites.Policy(h.isThatUser), bites.
 
 Nothing is visible under the key until the whole body has been stored: a connection that breaks half way leaves the old avatar, or none. A multipart form works the same way with `bites.Upload`, one `Put` for each `Part`.
 
-**Check what the file is before it is stored, by its bytes.** The type the client sends is what an attacker types. With a `bites.Multipart` body, give the file type an `Accept` and read `f.Sniffed` for the extension of the key (a file that is not on the list never reaches your handler); with an `Upload`, `typ, whole, err := bites.SniffMediaType(part)` names the type from the first 512 bytes and returns a reader that yields the whole part, which you pass to `Put`. [Checking what a file is](./forms-and-uploads.md#checking-what-a-file-is) has the rules and the types.
+**Check what the file is before it is stored, by its bytes.** The type the client sends is what an attacker types. With a multipart `Form` section, give the file type an `Accept` and read `f.Sniffed` for the extension of the key (a file that is not on the list never reaches your handler); with an `Upload`, `typ, whole, err := bites.SniffMediaType(part)` names the type from the first 512 bytes and returns a reader that yields the whole part, which you pass to `Put`. [Checking what a file is](./forms-and-uploads.md#checking-what-a-file-is) has the rules and the types.
 
 **Return what `Put` returned.** The errors that mean the client's request was wrong are statuses (`ErrInvalidKey` 400, `ErrTooLarge` 413, `ErrConflict` 409), so `return ..., err` answers correctly; everything else is a 500 whose cause is in the log, with the operation, the key and, for S3, the store's own code.
 
 ## Serving a file
 
-**Return `storage.File` from a handler.** It answers `Range`, `If-None-Match`, `If-Modified-Since` and `HEAD` itself, a 304 or a HEAD reads nothing from the store, and a viewer who closes the page stops the read. The route states who may read it: a `Policy` like any other route.
+**Return `storage.Serve` from a handler.** It answers `Range`, `If-None-Match`, `If-Modified-Since` and `HEAD` itself, a 304 or a HEAD reads nothing from the store, and a viewer who closes the page stops the read. The route states who may read it: a `Policy` like any other route.
 
 ```go
 func (h *Handlers) Avatar(ctx context.Context, in GetAvatar) (bites.File, error) {
-	return storage.File(ctx, h.files, "avatars/"+in.Path.ID+".png")
+	return storage.Serve(ctx, h.files, "avatars/"+in.Path.ID+".png")
 }
 
 func (h *Handlers) Invoice(ctx context.Context, in GetInvoice) (bites.File, error) {
-	f, err := storage.File(ctx, h.files, "invoices/"+in.Path.ID+".pdf")
+	f, err := storage.Serve(ctx, h.files, "invoices/"+in.Path.ID+".pdf")
 	f.Attachment = "invoice-" + in.Path.ID + ".pdf" // the browser saves it under this name
 	return f, err
 }
@@ -141,7 +140,7 @@ type PutFile struct {
 }
 
 app.Get("/files/{key...}", func(ctx context.Context, in GetFile) (bites.File, error) {
-	f, err := storage.File(ctx, files, in.Path.Key)
+	f, err := storage.Serve(ctx, files, in.Path.Key)
 	f.Attachment = in.Query.Attachment
 	return f, err
 }, bites.SignedBy(signer), bites.Public())

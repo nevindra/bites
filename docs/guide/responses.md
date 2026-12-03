@@ -16,23 +16,28 @@ type Doc struct {
 }
 
 type GetDoc struct {
-	Path   struct{ ID int64 }
-	Header struct{ IfNoneMatch bites.Opt[string] }
+	Path struct{ ID int64 }
 }
 
 type CreateDoc struct {
 	Body struct{ Title bites.NonEmpty }
 }
 
-func createDoc(ctx context.Context, in CreateDoc) (bites.Created[Doc], error) {
+// Docs holds what the handlers need; show is the Route of GET /docs/{id}, kept from
+// app.Get("/docs/{id}", docs.Get) where the routes are registered.
+type Docs struct {
+	show bites.Route[GetDoc]
+}
+
+func (d *Docs) Create(ctx context.Context, in CreateDoc) (bites.Created[Doc], error) {
 	doc := Doc{ID: 42, Title: string(in.Body.Title)}
-	return bites.Created[Doc]{Body: doc, Location: "/docs/42"}, nil
+	return bites.CreatedAt(d.show, doc, func(in *GetDoc) { in.Path.ID = doc.ID }), nil
 }
 ```
 
 ## Answering 201 with a Location
 
-**[`Created`](../reference/responses.md#created) is a 201 with a JSON body and a `Location` header when `Location` is not empty.** The API document states the header only for a route that says it always sets one with [`SetsLocation()`](../reference/openapi.md#setslocation), where it is required and an empty `Location` is a logged 500.
+**[`Created`](../reference/responses.md#created) is a 201 with a JSON body and the `Location` of what was made, built by [`CreatedAt`](../reference/responses.md#createdat) from the typed Route of the record.** The URL comes from the route that serves the record, never from a string put together by hand, so it cannot drift from the pattern ([ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)). `Location` is required: the API document states it on every route that may answer a `Created`, with no option to give, and a `Created` with an empty `Location`, or one whose URL `CreatedAt` could not build, is a logged 500 naming the route.
 
 ```http
 POST /docs HTTP/1.1
@@ -53,51 +58,42 @@ Content-Type: application/json
 
 | Wrapper | Status | Fields beyond `Header` and `Cookies` |
 |---|---|---|
-| [`OK[T]`](../reference/responses.md#ok) | 200 | `Body` |
-| [`Created[T]`](../reference/responses.md#created) | 201 | `Body`, `Location` |
-| [`Accepted[T]`](../reference/responses.md#accepted) | 202 | `Body` |
+| [`OK[T]`](../reference/responses.md#ok) | 200, or 304 on a GET whose `If-None-Match` names its `ETag` | `Body`, `ETag` ([conditional requests](./conditional-requests.md)) |
+| [`Created[T]`](../reference/responses.md#created) | 201 | `Body`, `Location` (required), `ETag` |
+| [`Accepted[T]`](../reference/responses.md#accepted) | 202 | `Body`, `Location`, `ETag` |
 | [`NoContent`](../reference/responses.md#nocontent) | 204 | none, no body |
 | [`NotModified`](../reference/responses.md#notmodified) | 304 | none, no body; put the `ETag` in `Header` |
-| [`Tagged[T]`](../reference/responses.md#tagged) | 200, or 304 on a GET that has it | `Body`, `ETag` ([conditional requests](./conditional-requests.md)) |
+| [`Redirect`](../reference/responses.md#redirect) | 307 | `Location` |
+| [`RedirectPermanent`](../reference/responses.md#redirectpermanent) | 308 | `Location` |
 | [`SeeOther`](../reference/responses.md#seeother) | 303 | `Location` |
-| [`Redirect`](../reference/responses.md#redirect) | 301, 302, 307 or 308 | `Status`, `Location` |
 
-A `Redirect` with any other status is a 500, logged, because it can only be a mistake. The framework never answers an error status from a wrapper: error statuses come from the returned error ([Errors](./errors.md)).
+A redirect with an empty `Location` is a 500, logged, because it can only be a mistake; 301 and 302 are not offered, since a client may turn the POST they answer into a GET, which 303, 307 and 308 each say plainly. The zero `ETag` sends no tag. The framework never answers an error status from a wrapper: error statuses come from the returned error ([Errors](./errors.md)).
 
 <!-- compiles: decls -->
 ```go
 func startExport(ctx context.Context, in struct{}) (bites.Accepted[string], error) {
-	h := bites.Header{}
-	h.Set("Location", "/exports/9")
-	return bites.Accepted[string]{Body: "queued", Header: h}, nil
+	return bites.Accepted[string]{Body: "queued", Location: "/exports/9"}, nil
 }
 
 func afterLogin(ctx context.Context, in struct{}) (bites.SeeOther, error) {
 	return bites.SeeOther{Location: "/home"}, nil
 }
 
-func movedPermanently(ctx context.Context, in struct{}) (bites.Redirect, error) {
-	return bites.Redirect{Status: 301, Location: "/docs"}, nil
+func movedPermanently(ctx context.Context, in struct{}) (bites.RedirectPermanent, error) {
+	return bites.RedirectPermanent{Location: "/docs"}, nil
 }
 ```
 
 ## Setting headers
 
-**`Header` on any wrapper is a map of response headers, with [`Header.Set`](../reference/responses.md#headerset) to replace a name and [`Header.Add`](../reference/responses.md#headeradd) to append.** The map must not be nil when you call its methods; a literal works as well. The framework owns `Date`, `Content-Length`, `Connection` and `Transfer-Encoding` and ignores them if you set them, because two of them would make the response unparseable. A `Content-Type` here replaces the default ([`Header`](../reference/responses.md#header)).
+**`Header` on any wrapper is a map of response headers, with [`Header.Set`](../reference/responses.md#headerset) to replace a name and [`Header.Add`](../reference/responses.md#headeradd) to append.** Both make the map on first use, so the zero `Header` of a fresh wrapper takes them and nothing panics; a literal works as well. The framework owns `Date`, `Content-Length`, `Connection` and `Transfer-Encoding` and ignores them if you set them, because two of them would make the response unparseable. A `Content-Type` here replaces the default ([`Header`](../reference/responses.md#header)).
 
 <!-- compiles: decls -->
 ```go
-type DocAnswer = bites.OneOf2[bites.OK[Doc], bites.NotModified]
-
-func getDoc(ctx context.Context, in GetDoc) (DocAnswer, error) {
-	const etag = `"v1"`
-	if in.Header.IfNoneMatch.Or("") == etag {
-		return DocAnswer{}.B(bites.NotModified{Header: bites.Header{"ETag": {etag}}}), nil
-	}
-	h := bites.Header{}
-	h.Set("ETag", etag)
-	h.Set("Cache-Control", "max-age=60")
-	return DocAnswer{}.A(bites.OK[Doc]{Body: Doc{ID: in.Path.ID, Title: "Plan"}, Header: h}), nil
+func getDoc(ctx context.Context, in GetDoc) (bites.OK[Doc], error) {
+	out := bites.OK[Doc]{Body: Doc{ID: in.Path.ID, Title: "Plan"}, ETag: bites.ETagOf("v1")}
+	out.Header.Set("Cache-Control", "max-age=60")
+	return out, nil
 }
 ```
 
@@ -112,20 +108,20 @@ Content-Type: application/json
 {"id":42,"title":"Plan"}
 ```
 
-This compares one string by hand and answers a 304 the handler decides. When the answer is a record with a version, return a [`Tagged`](../reference/responses.md#tagged) instead: the framework compares the whole `If-None-Match` list (weak tags, `*`), answers the 304 before encoding the body, and states the `ETag` and the 304 in the API document ([conditional requests](./conditional-requests.md)).
+The `ETag` has its own field, made by [`ETagOf`](../reference/responses.md#etagof), and not a line of `Header` (an `ETag` there is a logged 500): the framework compares the whole `If-None-Match` list (weak tags, `*`), answers the 304 before encoding the body, and states the `ETag` and the 304 in the API document ([conditional requests](./conditional-requests.md)).
 
 A header whose name is chosen at run time cannot appear in the API description; a route that sends one declares it as a registration option ([ADR 0013](../adr/0013-other-statuses-are-wrapper-types.md)).
 
 ## Setting a cookie
 
-**A [`Cookie`](../reference/responses.md#cookie) defaults to `HttpOnly`, `Secure`, `SameSite=Lax` and `Path=/`, and loosening any of them is written out.** A cookie that scripts in the page can read says so in the code that sets it: `NotHttpOnly`, `NotSecure`, or a different [`SameSite`](../reference/responses.md#samesite) of [`Lax`](../reference/responses.md#lax), [`Strict`](../reference/responses.md#strict) or [`NoSameSite`](../reference/responses.md#nosamesite). Browsers treat `localhost` as a secure context, so `Secure` does not get in the way of development ([ADR 0043](../adr/0043-cookies-and-bodies-other-than-json.md)).
+**A [`SetCookie`](../reference/responses.md#setcookie) defaults to `HttpOnly`, `Secure`, `SameSite=Lax` and `Path=/`, and loosening any of them is written out.** A cookie that scripts in the page can read says so in the code that sets it: `NotHttpOnly`, `NotSecure`, or a different [`SameSite`](../reference/responses.md#samesite) of [`Lax`](../reference/responses.md#lax), [`Strict`](../reference/responses.md#strict) or [`NoSameSite`](../reference/responses.md#nosamesite). Browsers treat `localhost` as a secure context, so `Secure` does not get in the way of development ([ADR 0043](../adr/0043-cookies-and-bodies-other-than-json.md)).
 
 <!-- compiles: decls -->
 ```go
 func login(ctx context.Context, in struct{}) (bites.SeeOther, error) {
 	return bites.SeeOther{
 		Location: "/home",
-		Cookies: []bites.Cookie{
+		Cookies: []bites.SetCookie{
 			{Name: "sid", Value: "abc123", MaxAge: 24 * time.Hour},
 			{Name: "flash", Value: "welcome", MaxAge: 5 * time.Second, NotHttpOnly: true},
 		},
@@ -163,12 +159,33 @@ A body written over time is a [`Stream`](../reference/responses.md#stream) ([Str
 
 ## Answering with one of several types
 
-**A handler that can answer with more than one type returns a [`OneOf2`](../reference/responses.md#oneof2), [`OneOf3`](../reference/responses.md#oneof3) or [`OneOf4`](../reference/responses.md#oneof4) of them, and chooses its answer with the method of the variant's letter.** `getDoc` above returns `DocAnswer`, an alias of `OneOf2[OK[Doc], NotModified]`: `DocAnswer{}.A(...)` answers with the first type and `DocAnswer{}.B(...)` with the second. The compiler refuses a handler that returns anything else, Registration compiles each variant as if the handler returned it alone, and the API description gets each status and schema, with no option to write ([ADR 0013](../adr/0013-other-statuses-are-wrapper-types.md)). The variant is held in the OneOf, not boxed, so it costs what a plain value costs ([ADR 0003](../adr/0003-the-trade-budget.md)).
+**A handler that can answer with more than one type returns a [`OneOf2`](../reference/responses.md#oneof2), [`OneOf3`](../reference/responses.md#oneof3) or [`OneOf4`](../reference/responses.md#oneof4) of them, and chooses its answer with the method of the variant's letter.** `putDoc` below returns `PutAnswer`, an alias of `OneOf2[OK[Doc], Created[Doc]]`: `PutAnswer{}.A(...)` answers with the first type and `PutAnswer{}.B(...)` with the second. The compiler refuses a handler that returns anything else, Registration compiles each variant as if the handler returned it alone, and the API description gets each status and schema, with no option to write ([ADR 0013](../adr/0013-other-statuses-are-wrapper-types.md)). The variant is held in the OneOf, not boxed, so it costs what a plain value costs ([ADR 0003](../adr/0003-the-trade-budget.md)).
+
+<!-- compiles: decls -->
+```go
+type PutDoc struct {
+	Path struct{ ID int64 }
+	Body struct{ Title bites.NonEmpty }
+}
+
+type PutAnswer = bites.OneOf2[bites.OK[Doc], bites.Created[Doc]]
+
+// putDoc replaces a document, or makes it at its own URL when there was none.
+func (d *Docs) putDoc(ctx context.Context, in PutDoc) (PutAnswer, error) {
+	doc := Doc{ID: in.Path.ID, Title: string(in.Body.Title)}
+	if existed := in.Path.ID < 100; existed {
+		return PutAnswer{}.A(bites.OK[Doc]{Body: doc}), nil
+	}
+	return PutAnswer{}.B(bites.CreatedAt(d.show, doc, func(in *GetDoc) { in.Path.ID = doc.ID })), nil
+}
+```
 
 <!-- compiles: body -->
 ```go
-app.Get("/docs/{id}", getDoc)
-app.Post("/docs", createDoc)
+docs := &Docs{}
+docs.show = app.Get("/docs/{id}", getDoc)
+app.Post("/docs", docs.Create)
+app.Put("/docs/{id}", docs.putDoc)
 ```
 
 A variant that could not be returned alone (a type JSON cannot write, a pointer, an interface, a stream on a HEAD route), the same type named twice, a OneOf inside a OneOf, and a OneOf anywhere but as the whole return type are refused at Registration ([`OneOf2`](../reference/responses.md#oneof2) lists the messages). The one mistake the compiler and Registration cannot see is a OneOf returned with no variant chosen, its zero value, with a nil error: that is a logged 500, so a test that runs the handler should catch it ([Testing](./testing.md)). A test that calls the handler directly reads the answer with `Value()`.

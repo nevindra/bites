@@ -64,8 +64,8 @@ In the order the guide teaches them. Each row is one guide page and the referenc
 |---|---|---|
 | [Responses](./guide/responses.md) | [Responses](./reference/responses.md), [`zstd`](./reference/zstd.md), [`brotli`](./reference/brotli.md) | [Responses](./design/responses.md) |
 | [Files](./guide/files.md) | [`File`, `Static`](./reference/responses.md) | [Responses](./design/responses.md) |
-| [Conditional requests](./guide/conditional-requests.md) | [`Tagged`, `ETag`](./reference/responses.md#tagged), [`IfMatch`](./reference/input.md#ifmatch) | [Responses](./design/responses.md) |
-| [Streaming and SSE](./guide/streaming.md) | [`Stream`, `SSE`, `Events`](./reference/responses.md) | [Responses](./design/responses.md) |
+| [Conditional requests](./guide/conditional-requests.md) | [`OK`, `ETagOf`](./reference/responses.md#etagof), [`IfMatch`](./reference/input.md#ifmatch) | [Responses](./design/responses.md) |
+| [Streaming and server-sent events](./guide/streaming.md) | [`Stream`, `Events`](./reference/responses.md) | [Responses](./design/responses.md) |
 
 ### Around the handler
 
@@ -82,7 +82,7 @@ In the order the guide teaches them. Each row is one guide page and the referenc
 
 | Topic | Reference | Design |
 |---|---|---|
-| [WebSockets](./guide/websockets.md) | [WebSockets](./reference/websocket.md), [`pgnotify`](./reference/pgnotify.md), [`natsbroker`](./reference/natsbroker.md) | [WebSockets](./design/websocket.md) |
+| [WebSockets](./guide/websockets.md) | [WebSockets](./reference/websocket.md), [`realtime`](./reference/realtime.md), [`pgnotify`](./reference/pgnotify.md), [`natsbroker`](./reference/natsbroker.md) | [WebSockets](./design/websocket.md) |
 
 ### Describing the API
 

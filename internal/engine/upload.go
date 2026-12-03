@@ -49,7 +49,7 @@ type UploadOptions struct {
 	InFlight *atomic.Int64 // the route's counter; nil when unlimited
 	Limit    int64         // the most uploads in flight, when InFlight is set
 
-	// A Multipart[T] receives its files (ADR 0044): the fields below say where they wait.
+	// A multipart Form receives its files (ADR 0044): the fields below say where they wait.
 	// Share is the file bytes kept in memory by every request of the app and ShareMax its bound;
 	// a file that would pass either that or MemRequest, the bound of one request, goes to a file
 	// in Dir (os.TempDir when empty). All three are unused by an Upload.

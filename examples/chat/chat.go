@@ -32,6 +32,9 @@ type Chat struct {
 	store  Store
 	hub    *Hub
 	prefix string // the path the clients see in front of the app's own, from CHAT_PUBLIC_URL
+	// history is the route of a room's messages, which the Location of a new room and of a new
+	// message is built from (ADR 0107), assigned where the routes are registered.
+	history bites.Route[ReadHistory]
 }
 
 // RoomPage and MessagePage are a page of a list and, when there is more, the cursor of the next.
@@ -62,9 +65,16 @@ func (c *Chat) CreateRoom(ctx context.Context, in CreateRoom) (bites.Created[Roo
 	if err != nil {
 		return bites.Created[Room]{}, err // a 500: the reason is logged and never sent
 	}
-	// The Location is a path the client follows, so it carries the prefix a proxy in front strips
-	// (ADR 0025): the app is told it by CHAT_PUBLIC_URL rather than by a header.
-	return bites.Created[Room]{Body: room, Location: c.prefix + "/rooms/" + itoa(room.ID)}, nil
+	return createdIn(c, room.ID, room), nil
+}
+
+// createdIn is the 201 of something made in a room: its Location is the room's history, built from
+// the route that serves it. The Location is a path the client follows, so it carries the prefix a
+// proxy in front strips (ADR 0025): the app is told it by CHAT_PUBLIC_URL rather than by a header.
+func createdIn[T any](c *Chat, room int64, body T) bites.Created[T] {
+	out := bites.CreatedAt(c.history, body, func(in *ReadHistory) { in.Path.ID = room })
+	out.Location = c.prefix + out.Location
+	return out
 }
 
 type ListRooms struct {
@@ -126,7 +136,7 @@ func (c *Chat) PostMessage(ctx context.Context, in PostMessage) (bites.Created[M
 	}
 	// The sockets get the message through the broker, this instance's too: one path delivers.
 	c.hub.Publish(m)
-	return bites.Created[Message]{Body: m}, nil
+	return createdIn(c, m.RoomID, m), nil
 }
 
 type ReadHistory struct {
@@ -180,22 +190,22 @@ type JoinRoom struct {
 
 // Join runs after the Providers and before the 101: a caller with no token is a 401 and a room
 // that does not exist a 404, both as ordinary problem+json, and neither opens a socket.
-func (c *Chat) Join(ctx context.Context, in JoinRoom, s *bites.Socket[Frame]) (bites.Inbox[Say], error) {
+func (c *Chat) Join(ctx context.Context, in JoinRoom, s *bites.Socket[Frame]) (bites.Inbox[Frame, Say], error) {
 	ok, err := c.store.RoomExists(ctx, in.Path.ID)
 	if err != nil {
-		return bites.Inbox[Say]{}, err
+		return bites.Inbox[Frame, Say]{}, err
 	}
 	if !ok {
-		return bites.Inbox[Say]{}, bites.NotFound("no such room")
+		return bites.Inbox[Frame, Say]{}, bites.NotFound("no such room")
+	}
+	if err := c.hub.Join(in.Path.ID, s); err != nil {
+		return bites.Inbox[Frame, Say]{}, err
 	}
 	room, author := in.Path.ID, in.User.Name
-	if err := c.hub.Join(room, s); err != nil {
-		return bites.Inbox[Say]{}, err
-	}
-	return bites.Inbox[Say]{
+	return bites.Inbox[Frame, Say]{
 		// OnMessage stores the message and announces it. The sender sees it come back through
 		// the broker like every other socket, so there is one path from a message to a socket.
-		OnMessage: func(ctx context.Context, say Say) error {
+		OnMessage: func(ctx context.Context, s *bites.Socket[Frame], say Say) error {
 			if n := utf8.RuneCountInString(say.Text); n < 1 || n > 1000 || strings.TrimSpace(say.Text) == "" {
 				return s.Send(Frame{Kind: "error", Error: "text must be 1 to 1000 characters and not blank"})
 			}
@@ -206,12 +216,28 @@ func (c *Chat) Join(ctx context.Context, in JoinRoom, s *bites.Socket[Frame]) (b
 			if err == nil {
 				c.hub.Publish(m)
 			}
-			return err // closes the socket with 1011; the reason is not sent
+			return err // closes the socket with bites.CloseInternalError; the reason is not sent
 		},
-		OnMalformed: func(ctx context.Context, raw []byte, err error) error {
+		OnMalformed: func(ctx context.Context, s *bites.Socket[Frame], raw []byte, err error) error {
 			return s.Send(Frame{Kind: "error", Error: "send {\"text\": \"...\"}"})
 		},
 	}, nil
+}
+
+type WatchRoom struct {
+	Path struct{ ID int64 }
+}
+
+// Watch is the room as Server-Sent Events, for a client that only reads: each message is one
+// event of JSON, and a resync event says to read the history again. A room that does not exist is
+// a 404 before the stream opens.
+func (c *Chat) Watch(ctx context.Context, in WatchRoom) (bites.Events[Frame], error) {
+	if ok, err := c.store.RoomExists(ctx, in.Path.ID); err != nil {
+		return bites.Events[Frame]{}, err
+	} else if !ok {
+		return bites.Events[Frame]{}, bites.NotFound("no such room")
+	}
+	return c.hub.Watch(in.Path.ID)
 }
 
 func itoa(n int64) string {

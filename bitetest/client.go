@@ -92,7 +92,7 @@ func ActingAs[T any](srv *Server, sessions *bites.Sessions[T], value T) *Client 
 	if err != nil {
 		srv.tb.Fatalf("bitetest.ActingAs: the session cookie was not made: %v", err)
 	}
-	ck := issued.(bites.Cookie)
+	ck := issued.(bites.SetCookie)
 	c := srv.Client()
 	now := srv.app.Clock().Now()
 	e := Cookie{Name: ck.Name, Value: ck.Value, Domain: hostOf(nil), HostOnly: ck.Domain == "", Path: ck.Path, Secure: !ck.NotSecure, HttpOnly: !ck.NotHttpOnly}
@@ -169,7 +169,7 @@ func (c *Client) nextRequest(r Request, resp Response) Request {
 	loc := resp.Get("Location")
 	if loc == "" {
 		tb.Fatalf("bitetest: the %d answer to %s %s has no Location header, so there is nowhere to follow it: "+
-			"a redirect names where to go; a handler returns one with bites.Redirect", resp.Status, r.Method, r.Target)
+			"a redirect names where to go; a handler returns one with bites.Redirect, bites.RedirectPermanent or bites.SeeOther", resp.Status, r.Method, r.Target)
 	}
 	host := hostHeader(r.Header)
 	base, err := url.ParseRequestURI(r.Target)
@@ -191,7 +191,7 @@ func (c *Client) nextRequest(r Request, resp Response) Request {
 	toGet := resp.Status == 303 && r.Method != "HEAD" || (resp.Status == 301 || resp.Status == 302) && r.Method == "POST"
 	if toGet {
 		next.Method = "GET"
-		next.Body, next.JSON = nil, nil
+		next.Body, next.JSON, next.Form, next.Files = nil, nil, nil, nil
 		h := make(map[string][]string, len(r.Header))
 		for k, v := range r.Header {
 			switch strings.ToLower(k) {

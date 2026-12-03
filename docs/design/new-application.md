@@ -17,7 +17,7 @@ the skeleton (one package main)
   main.go   Settings (config), migrations, main -> cli.go
   cli.go    first argument: role (serve | web | work) or command (openapi | schema | check | help | the app's own)
             a role: pg.Open -> pgmigrate.Run -> pg.Check -> newApp -> Services -> app.Run
-  jobs.go   pgjobs Client, registerJobs, backgroundServices      commands.go  the app's own commands
+  jobs.go   pgjobs Queue, registerJobs, backgroundServices      commands.go  the app's own commands
   app.go    Deps, newApp: middleware, every route with its policy
   notes.go  row type, declared statements, Inputs, handlers       (+ auth.go with -auth)
   tests     TestMain: <name>_test made afresh from TEST_DATABASE_URL; pgtest.Begin per test
@@ -34,7 +34,7 @@ held by cmd/bites/main_test.go: both variants -> go mod tidy, gofmt -l, go vet, 
 5. **The skeleton keeps the framework's rules and shows each once**: settings through `config` with secrets, statements declared and checked, migrations numbered, every route stating its policy, tests on their own transaction of a database made afresh. [ADR 0103](../adr/0103-bites-new-writes-an-application-that-builds-tests-and-tells-an-agent-its-rules.md)
 6. **An agent is told the rules and where the documentation of its version is**, in `AGENTS.md` and four skills, never in a copy of the docs that goes stale. [ADR 0103](../adr/0103-bites-new-writes-an-application-that-builds-tests-and-tells-an-agent-its-rules.md)
 7. **The binary's first argument names what it runs, and four built-in commands are what tools read.** `serve`, `web` and `work` are one `app.Run` with different Services; `openapi` needs no settings, `schema` and `check` read the database and change nothing, and an unknown command exits 2. [ADR 0113](../adr/0113-a-generated-application-is-one-binary-whose-first-argument-names-what-it-runs-and-its-built-in-commands-are-what-tools-read.md)
-8. **Sign-in is the application's code.** A session in a cookie kept by `pgsession`, a password checked by the `Hasher` with `CheckNone` for an unknown email, limits per account and per address in `pgratelimit`, a reset link signed with a stamp of the password hash that makes it work once, and an email verification link signed for its own path, delivered by a job like the reset; bites sends no mail. [ADR 0104](../adr/0104-bites-new-auth-writes-sign-in-and-a-password-reset-as-the-applications-own-code.md)
+8. **Sign-in is the application's code.** A session in a cookie kept by `pgsession`, a password checked by the `Hasher` checking an empty hash for an unknown email, limits per account and per address in `pgratelimit`, a reset link signed with a stamp of the password hash that makes it work once, and an email verification link signed for its own path, delivered by a job like the reset; bites sends no mail. [ADR 0104](../adr/0104-bites-new-auth-writes-sign-in-and-a-password-reset-as-the-applications-own-code.md)
 9. **An agent can ask the application, and the docs of its own version, through `bites mcp`.** Routes, schema and readiness come from the application's built-in commands, the documentation from the module the application requires, and nothing is cached between calls. [ADR 0115](../adr/0115-bites-mcp-gives-a-coding-agent-the-routes-the-schema-the-readiness-and-the-docs-of-the-version-an-application-uses.md)
 
 ## Decisions
@@ -42,7 +42,7 @@ held by cmd/bites/main_test.go: both variants -> go mod tidy, gofmt -l, go vet, 
 | ADR | Decides |
 |---|---|
 | [0103](../adr/0103-bites-new-writes-an-application-that-builds-tests-and-tells-an-agent-its-rules.md) | `bites new`: the command, its flags and refusals, the version it requires, the flat skeleton, the test database, `AGENTS.md` and the skills, the deployment files |
-| [0104](../adr/0104-bites-new-auth-writes-sign-in-and-a-password-reset-as-the-applications-own-code.md) | `-auth`: the routes, the session, sign-in with `CheckNone`, the limits, the reset link and its stamp, the email verification, what it cannot hide |
+| [0104](../adr/0104-bites-new-auth-writes-sign-in-and-a-password-reset-as-the-applications-own-code.md) | `-auth`: the routes, the session, sign-in with the empty-hash check, the limits, the reset link and its stamp, the email verification, what it cannot hide |
 | [0113](../adr/0113-a-generated-application-is-one-binary-whose-first-argument-names-what-it-runs-and-its-built-in-commands-are-what-tools-read.md) | the roles, the job queue in the skeleton, `openapi`, `schema` and `check` and their contract, the application's own commands |
 | [0115](../adr/0115-bites-mcp-gives-a-coding-agent-the-routes-the-schema-the-readiness-and-the-docs-of-the-version-an-application-uses.md) | `bites mcp`: the MCP server an agent starts for routes, schema, readiness and the docs of the version the application requires, and why it has no logs tool |
 

@@ -14,7 +14,7 @@ import (
 	"github.com/nevindra/bites/bitetest"
 )
 
-// The validators of ADR 0089: a Tagged answer and an IfMatch write.
+// The validators of ADR 0089: an answer with an ETag and an IfMatch write.
 
 type etagDoc struct {
 	ID      int64  `json:"id"`
@@ -36,24 +36,24 @@ type etagStore struct {
 	doc etagDoc
 }
 
-func (s *etagStore) get(_ context.Context, in etagGet) (bites.Tagged[etagDoc], error) {
+func (s *etagStore) get(_ context.Context, in etagGet) (bites.OK[etagDoc], error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d := s.doc
 	d.ID = in.Path.ID
-	return bites.Tagged[etagDoc]{Body: d, ETag: bites.ETag{Version: strconv.FormatInt(d.Version, 10)}}, nil
+	return bites.OK[etagDoc]{Body: d, ETag: bites.ETagOf(strconv.FormatInt(d.Version, 10))}, nil
 }
 
-func (s *etagStore) put(_ context.Context, in etagPut) (bites.Tagged[etagDoc], error) {
+func (s *etagStore) put(_ context.Context, in etagPut) (bites.OK[etagDoc], error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := in.Header.IfMatch.Check(strconv.FormatInt(s.doc.Version, 10)); err != nil {
-		return bites.Tagged[etagDoc]{}, err
+		return bites.OK[etagDoc]{}, err
 	}
 	s.doc.Title = in.Body.Title
 	s.doc.Version++
 	d := s.doc
-	return bites.Tagged[etagDoc]{Body: d, ETag: bites.ETag{Version: strconv.FormatInt(d.Version, 10)}}, nil
+	return bites.OK[etagDoc]{Body: d, ETag: bites.ETagOf(strconv.FormatInt(d.Version, 10))}, nil
 }
 
 // Inputs the table of refusals in refusal_test.go registers.
@@ -98,7 +98,7 @@ func putReq(id, ifMatch, title string) bitetest.Request {
 	return r
 }
 
-func TestATaggedGetSendsItsETagInQuotesAndItsBodyAsJSON(t *testing.T) {
+func TestAnOKWithAnETagSendsItInQuotesAndItsBodyAsJSON(t *testing.T) {
 	srv, _, _ := startDocs(t)
 	r := srv.Do(req("GET", "/docs/7"))
 	if r.Status != 200 || r.Get("etag") != `"1"` || r.Get("content-type") != "application/json" || r.Text() != `{"id":7,"title":"first","version":1}` {
@@ -137,7 +137,7 @@ func TestAHeadWhoseIfNoneMatchNamesTheTagIsA304AndOtherwiseCarriesTheTagWithNoBo
 	}
 }
 
-func TestATaggedAnswerToAPutSendsTheNewTagAndNeverEvaluatesIfNoneMatch(t *testing.T) {
+func TestAnOKWithAnETagAnsweringAPutSendsTheNewTagAndNeverEvaluatesIfNoneMatch(t *testing.T) {
 	srv, _, _ := startDocs(t)
 	// The tag the answer will carry is "2": a 304 here would drop the change the client just made.
 	r := srv.Do(etagWith(putReq("7", `"1"`, "second"), "If-None-Match", `"2"`))
@@ -146,14 +146,26 @@ func TestATaggedAnswerToAPutSendsTheNewTagAndNeverEvaluatesIfNoneMatch(t *testin
 	}
 }
 
+func TestACreatedWithAnETagIsA201WithTheTagAndLocationEvenWhenIfNoneMatchNamesIt(t *testing.T) {
+	srv := start(t, func(a *bites.App) {
+		a.Post("/d", func(context.Context, Empty) (bites.Created[etagDoc], error) {
+			return bites.Created[etagDoc]{Body: etagDoc{ID: 1}, Location: "/d/1", ETag: bites.ETagOf("v1")}, nil
+		})
+	})
+	r := srv.Do(etagWith(req("POST", "/d"), "If-None-Match", `"v1"`))
+	if r.Status != 201 || r.Get("etag") != `"v1"` || r.Get("location") != "/d/1" || !strings.Contains(r.Text(), `"id":1`) {
+		t.Fatalf("%d %v %s", r.Status, r.Header, r.Text())
+	}
+}
+
 func TestA304KeepsCacheControlVaryExpiresAndCookiesAndDropsTheRestOfHeader(t *testing.T) {
 	srv := start(t, func(a *bites.App) {
-		a.Get("/d", func(context.Context, Empty) (bites.Tagged[etagDoc], error) {
-			return bites.Tagged[etagDoc]{
+		a.Get("/d", func(context.Context, Empty) (bites.OK[etagDoc], error) {
+			return bites.OK[etagDoc]{
 				Body:    etagDoc{ID: 1},
-				ETag:    bites.ETag{Version: "v"},
+				ETag:    bites.ETagOf("v"),
 				Header:  bites.Header{"Cache-Control": {"private, max-age=0"}, "Vary": {"Authorization"}, "X-Other": {"x"}},
-				Cookies: []bites.Cookie{{Name: "seen", Value: "1"}},
+				Cookies: []bites.SetCookie{{Name: "seen", Value: "1"}},
 			}, nil
 		})
 	})
@@ -169,8 +181,8 @@ func TestA304KeepsCacheControlVaryExpiresAndCookiesAndDropsTheRestOfHeader(t *te
 func TestATagMadeFromTheBodyIsWeakStableAndChangesWithTheBody(t *testing.T) {
 	title := "one"
 	srv := start(t, func(a *bites.App) {
-		a.Get("/d", func(context.Context, Empty) (bites.Tagged[etagDoc], error) {
-			return bites.Tagged[etagDoc]{Body: etagDoc{Title: title}, ETag: bites.ETagOfBody()}, nil
+		a.Get("/d", func(context.Context, Empty) (bites.OK[etagDoc], error) {
+			return bites.OK[etagDoc]{Body: etagDoc{Title: title}, ETag: bites.ETagOfBody()}, nil
 		})
 	})
 	a, b := srv.Do(req("GET", "/d")), srv.Do(req("GET", "/d"))
@@ -188,22 +200,33 @@ func TestATagMadeFromTheBodyIsWeakStableAndChangesWithTheBody(t *testing.T) {
 	}
 }
 
-func TestATaggedWithNoETagAnInvalidVersionOrAnETagInHeaderIsALoggedProblem500(t *testing.T) {
+func TestTheZeroETagSendsNoTagAndNo304(t *testing.T) {
+	srv := start(t, func(a *bites.App) {
+		a.Get("/d", func(context.Context, Empty) (bites.OK[etagDoc], error) { return bites.OK[etagDoc]{}, nil })
+	})
+	r := srv.Do(bitetest.Request{Method: "GET", Target: "/d", Header: map[string][]string{"If-None-Match": {"*"}}})
+	if r.Status != 200 || r.Get("etag") != "" {
+		t.Fatalf("%d %v", r.Status, r.Header)
+	}
+}
+
+func TestAnETagWithAnEmptyOrInvalidVersionOrAnETagInHeaderIsALoggedProblem500(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		tag  bites.ETag
 		hdr  bites.Header
 		log  string
 	}{
-		{"none", bites.ETag{}, nil, "a Tagged has an empty ETag"},
-		{"quote", bites.ETag{Version: `a"b`}, nil, "cannot be in an entity-tag"},
-		{"space", bites.ETag{Version: `a b`}, nil, "cannot be in an entity-tag"},
-		{"long", bites.ETag{Version: strings.Repeat("a", 129)}, nil, "cannot be in an entity-tag"},
-		{"twice", bites.ETag{Version: "1"}, bites.Header{"ETag": {`"2"`}}, "give it once, in the ETag field"},
+		{"empty", bites.ETagOf(""), nil, "an OK has the ETag version"},
+		{"weak empty", bites.WeakETagOf(""), nil, "cannot be in an entity-tag"},
+		{"quote", bites.ETagOf(`a"b`), nil, "cannot be in an entity-tag"},
+		{"space", bites.ETagOf(`a b`), nil, "cannot be in an entity-tag"},
+		{"long", bites.ETagOf(strings.Repeat("a", 129)), nil, "cannot be in an entity-tag"},
+		{"twice", bites.ETagOf("1"), bites.Header{"ETag": {`"2"`}}, "an OK has an ETag in its Header: give it in the ETag field"},
 	} {
 		srv, lb := startLogged(t, func(a *bites.App) {
-			a.Get("/d", func(context.Context, Empty) (bites.Tagged[etagDoc], error) {
-				return bites.Tagged[etagDoc]{ETag: c.tag, Header: c.hdr}, nil
+			a.Get("/d", func(context.Context, Empty) (bites.OK[etagDoc], error) {
+				return bites.OK[etagDoc]{ETag: c.tag, Header: c.hdr}, nil
 			})
 		})
 		if r := srv.Do(req("GET", "/d")); r.Status != 500 || r.Get("etag") != "" || !strings.Contains(lb.String(), c.log) {
@@ -379,11 +402,11 @@ func TestAWeakenedTagTheClientGotFromGzipOrAProxyStillNamesTheVersionOnTheNextWr
 	}
 }
 
-func TestATaggedAnswerOfTheBodyIsTheSameWithAndWithoutCompression(t *testing.T) {
+func TestAnETagOfTheBodyIsTheSameWithAndWithoutCompression(t *testing.T) {
 	big := strings.Repeat("y", 3000)
 	app := func(a *bites.App) {
-		a.Get("/d", func(context.Context, Empty) (bites.Tagged[etagDoc], error) {
-			return bites.Tagged[etagDoc]{Body: etagDoc{Title: big}, ETag: bites.ETagOfBody()}, nil
+		a.Get("/d", func(context.Context, Empty) (bites.OK[etagDoc], error) {
+			return bites.OK[etagDoc]{Body: etagDoc{Title: big}, ETag: bites.ETagOfBody()}, nil
 		})
 	}
 	plain := start(t, app)
@@ -423,8 +446,8 @@ func TestTheAPIDocumentStatesTheETagThe304TheIfMatchHeaderAndTheStatusesItAnswer
 	put := doc["paths"].(map[string]any)["/docs/{id}"].(map[string]any)["put"].(map[string]any)
 	gr, pr := get["responses"].(map[string]any), put["responses"].(map[string]any)
 	etag := gr["200"].(map[string]any)["headers"].(map[string]any)["ETag"].(map[string]any)
-	if etag["required"] != true {
-		t.Fatalf("the ETag of a Tagged is always sent: %v", etag)
+	if _, req := etag["required"]; req || etag["schema"] == nil {
+		t.Fatalf("the ETag of an OK is stated and optional, since the zero ETag sends none: %v", etag)
 	}
 	if _, ok := gr["304"].(map[string]any)["headers"].(map[string]any)["ETag"]; !ok {
 		t.Fatalf("GET 304: %v", gr["304"])

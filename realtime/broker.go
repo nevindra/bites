@@ -1,0 +1,230 @@
+// Package realtime fans a message out to the WebSockets and Server-Sent Events readers that want
+// it, on one instance or on every instance of an application (ADR 0047, ADR 0081, ADR 0084).
+//
+// A Topics is a family of topics named by a key (a room's id, a User's id, or a constant such as
+// "lobby" for a topic the code names): Subscribe adds a bites.Socket to a key, Events answers an
+// event stream fed by a key, Listen hears a key in the server's own code, and Publish reaches all
+// of them. A SocketOwners closes every Socket of one owner, as when the User is signed out. Both
+// carry their messages through a Broker: NewLocalBroker for one process, a module
+// (modules/pgnotify, modules/natsbroker) for several instances, bitetest.NewBroker in a test.
+//
+//	rooms := realtime.NewTopics[Line]("room.", broker, realtime.TopicsOptions[Line]{})
+//	rooms.Subscribe(in.Path.Room, s)   // in a WebSocket handler
+//	return rooms.Events(in.Path.Room)  // in an event-stream handler
+//	rooms.Publish(in.Path.Room, line)  // anywhere
+package realtime
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+
+	"github.com/nevindra/bites"
+)
+
+// Broker carries the messages of a Topics or a SocketOwners between the instances of an
+// application (ADR 0081). A Topics publishes through its Broker and delivers to its own Sockets
+// and readers only what the Broker hands back, so a message reaches every instance by one path,
+// the publishing instance's included. NewLocalBroker is the Broker of one process; a module is the
+// Broker of several (modules/pgnotify for Postgres LISTEN/NOTIFY, modules/natsbroker for NATS). A
+// Broker is implemented by modules and by tests, not called by an application: the server's own
+// code hears a key with Topics.Listen, which brings MaxPayload, decoding, the gap notice and the
+// log with it.
+//
+// Every method must be safe for concurrent use. Subscribe and the function it returns must not
+// block on the network, and the delivery functions may be called while the Broker holds no lock of
+// its own that stop needs: a Topics calls stop from the goroutine of a closing Socket, and deliver
+// may do so synchronously when a slow Socket is closed.
+//
+// The interface is the part every Broker has, and it does not grow: a feature only some Brokers
+// have is an optional interface, which a Topics finds with a type assertion on its Broker and which
+// a Broker that lacks it need not mention. The first is BrokerReadiness. Subscribe takes a
+// Subscriber struct, and not function arguments, for the same reason: a new callback is a new
+// field, which a Broker already written ignores. Every capability is stated in this doc and in
+// ADR 0081, and a capability a Topics does not look for is one a Broker cannot rely on.
+type Broker interface {
+	// Accepts reports whether the Broker can carry this name, so a name it cannot carry (too long,
+	// a character it refuses) is refused by NewTopics or NewSocketOwners, or is the error of the
+	// Subscribe or Publish of the key that makes it, and not lost at the first message. A nil
+	// result means any Publish to this name is routed.
+	Accepts(name string) error
+	// Publish sends payload to every instance subscribed to name, this one included, and returns
+	// once the Broker has accepted it, or the reason it did not. It must not truncate: a payload
+	// over the Broker's own limit is a *PayloadError, which a program finds with errors.As to tell
+	// "publish a reference instead" from a Broker that is down. Its Limit is the most bytes the
+	// payload may have for this name, with whatever else the Broker counts (the name, a
+	// separator) already taken off, so a program never computes it. A Publish that fails because
+	// the Broker cannot reach its server wraps ErrBrokerDown, and one made after the Broker was
+	// closed wraps ErrBrokerClosed, so a program finds them with errors.Is and a handler that
+	// returns them answers 503; any other failure is any other error.
+	Publish(ctx context.Context, name string, payload []byte) error
+	// Subscribe starts delivering to s.Deliver every payload published to name, in the order the
+	// Broker received them, and returns stop, which ends it; see Subscriber for the callbacks. A
+	// connection that dropped and came back is not a failure: the Broker delivers again when it
+	// is back and calls s.Gap. A failure that will not mend by itself (the Broker was closed, a
+	// credential was revoked) is reported once by s.Fail. Subscribe itself never returns an
+	// error, and it must not block on the network. stop is safe to call more than once, and after
+	// a Fail.
+	Subscribe(name string, s Subscriber) (stop func())
+}
+
+// Subscriber is what Broker.Subscribe is given: the functions a Broker calls for one subscription.
+// A Topics sets all three. A program that calls Subscribe itself (a Broker's own test, a module)
+// may leave Gap and Fail nil, which means the Broker ignores that event for this subscription (a
+// Broker may still log it). The zero value delivers nothing.
+type Subscriber struct {
+	// Deliver is called with every payload published to the name, one call at a time for one
+	// subscription, in the Broker's order. Each payload is Deliver's to keep: the Broker gives
+	// every call bytes of its own and never changes them afterwards. A nil Deliver is a
+	// subscription that hears nothing.
+	Deliver func(payload []byte)
+	// Gap is called when the Broker may have lost payloads for this subscription (a connection
+	// that dropped and came back), once it is delivering again. It may be called from any
+	// goroutine and must not block. Nil means the event is ignored.
+	Gap func()
+	// Fail is called at most once, from any goroutine (the one of Subscribe included, when the
+	// Broker is already closed), when the Broker can no longer deliver this subscription and will
+	// not by itself: Close was called, the credential was revoked, the server removed the
+	// subscription for good. After it the subscription delivers nothing more, and the Broker
+	// does not resubscribe it. The error says why, and wraps ErrBrokerClosed when the Broker was
+	// closed. It must not block. A Topics answers it by logging the error at Error, closing the
+	// Sockets of the key with bites.CloseInternalError (1011) and ending its event readers; the
+	// next Socket or reader to join subscribes again. Nil means the failure is ignored and the
+	// subscription is simply dead.
+	Fail func(err error)
+}
+
+// BrokerReadiness is the optional capability of a Broker that knows whether it can deliver now,
+// found by a type assertion on the Broker: modules/pgnotify and modules/natsbroker have it, and a
+// Broker that has no connection to keep (LocalBroker, bitetest.Broker) need not. Listening reports
+// whether the connection that carries the subscriptions is live. It is how readiness is wired, and
+// how a Topics tells ErrBrokerDown from another failure when a Publish fails with an error that
+// does not say. It must be safe for concurrent use and must not block.
+type BrokerReadiness interface {
+	Listening() bool
+}
+
+// ErrBrokerDown is what a Publish through a Broker wraps when the Broker cannot reach its server
+// (Postgres is down, the NATS connection is being re-made, Run has not connected yet). Find it
+// with errors.Is to tell "retry later" from a message that does not encode or is too large (a
+// *PayloadError). A handler that returns it answers 503 and the client reads a generic message;
+// the error's own text, which names the module and the cause, goes to the log. Nothing was sent.
+var ErrBrokerDown error = brokerError{msg: "the broker is down"}
+
+// ErrBrokerClosed is what a Publish wraps after Close was called on the Broker, and the error a
+// Subscriber's Fail receives when a Broker is closed under it. It is permanent for that Broker:
+// make another, or stop publishing. A handler that returns it answers 503.
+var ErrBrokerClosed error = brokerError{msg: "the broker is closed"}
+
+// brokerError is the sentinel type of ErrBrokerDown and ErrBrokerClosed: an error that states its
+// HTTP answer (bites.HasStatus), whose message tells a client only that realtime messaging is
+// unavailable.
+type brokerError struct{ msg string }
+
+func (e brokerError) Error() string                 { return "realtime: " + e.msg }
+func (e brokerError) HTTPError() *bites.StatusError { return errBrokerAnswer }
+
+// errBrokerAnswer is the one answer both sentinels give: made once, so stating it allocates nothing.
+var errBrokerAnswer = bites.ServiceUnavailable("realtime messaging is unavailable: try again shortly")
+
+// PayloadError is the error of a Publish whose message is larger than the limit that applies to
+// it: a Topics' MaxPayload, or the limit of the Broker it publishes through (ADR 0081). It is
+// returned as a *PayloadError, found with errors.As, so a program can tell a message that is too
+// large, which it answers by publishing a reference and giving the Topics a Resolve, from a Broker
+// that is down, which it retries or reports. Nothing was sent. The zero value is an error about a
+// payload of 0 bytes, over a limit of 0, for no name; only a Publish makes one.
+type PayloadError struct {
+	// Name is the name the payload was published to: a Topics' prefix and key.
+	Name string
+	// Size is the payload's size in bytes, as encoded.
+	Size int
+	// Limit is the most bytes the payload of this Name may have: the smaller of MaxPayload and,
+	// when the Broker has a limit, what it leaves the payload for this Name (a Broker whose limit
+	// counts the name and a separator has taken them off already). A payload of Limit bytes is
+	// carried; one byte more is this error.
+	Limit int
+}
+
+func (e *PayloadError) Error() string {
+	return fmt.Sprintf("realtime: %q: the encoded message is %d bytes, over the limit of %d for this name: send less, or publish a reference and give the Topics a Resolve that reads the whole message on each instance", e.Name, e.Size, e.Limit)
+}
+
+// LocalBroker is the Broker of one process: what is published is delivered to the subscriptions
+// of this process only, at once, on the publisher's goroutine. It is how a Topics or a
+// SocketOwners of an application that runs as one instance is made, and the Broker of a test that
+// needs no second instance (bitetest.NewBroker is the one that has a peer). A Topics or a
+// SocketOwners given a LocalBroker does not encode its messages at all: Publish hands the value to
+// the Sockets, the readers and the functions of the key as it was published (Resolve still runs on
+// it), so MaxPayload is not checked and a message costs what a frame costs. Its Publish and
+// Subscribe also carry bytes, for a program that calls them itself. The zero value is not usable:
+// make one with NewLocalBroker. It is safe for concurrent use.
+type LocalBroker struct {
+	mu   sync.Mutex
+	subs map[string]map[*localSub]struct{}
+}
+
+type localSub struct{ s Subscriber }
+
+// NewLocalBroker returns a Broker of this process only.
+func NewLocalBroker() *LocalBroker {
+	return &LocalBroker{subs: map[string]map[*localSub]struct{}{}}
+}
+
+// Accepts accepts any name that is not empty.
+func (b *LocalBroker) Accepts(name string) error {
+	if name == "" {
+		return errors.New("realtime: the name is empty")
+	}
+	return nil
+}
+
+// Publish delivers a copy of payload to every subscription of name in this process, one after
+// another, on the calling goroutine, and returns nil.
+func (b *LocalBroker) Publish(_ context.Context, name string, payload []byte) error {
+	b.mu.Lock()
+	subs := make([]*localSub, 0, len(b.subs[name]))
+	for s := range b.subs[name] {
+		subs = append(subs, s)
+	}
+	b.mu.Unlock()
+	for _, s := range subs {
+		b.mu.Lock()
+		_, live := b.subs[name][s]
+		b.mu.Unlock()
+		if live && s.s.Deliver != nil {
+			s.s.Deliver(bytes.Clone(payload))
+		}
+	}
+	return nil
+}
+
+// Subscribe adds s to name until stop is called. A LocalBroker never loses a payload and never
+// fails, so Gap and Fail are never called.
+func (b *LocalBroker) Subscribe(name string, s Subscriber) (stop func()) {
+	ls := &localSub{s: s}
+	b.mu.Lock()
+	if b.subs == nil {
+		b.subs = map[string]map[*localSub]struct{}{}
+	}
+	set := b.subs[name]
+	if set == nil {
+		set = map[*localSub]struct{}{}
+		b.subs[name] = set
+	}
+	set[ls] = struct{}{}
+	b.mu.Unlock()
+	return func() {
+		b.mu.Lock()
+		if set := b.subs[name]; set != nil {
+			delete(set, ls)
+			if len(set) == 0 {
+				delete(b.subs, name)
+			}
+		}
+		b.mu.Unlock()
+	}
+}
+
+var _ Broker = (*LocalBroker)(nil)

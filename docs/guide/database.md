@@ -100,6 +100,18 @@ func (h *Users) Create(ctx context.Context, in struct{ Body NewUser }) (bites.Cr
 
 `Insert` returns the row as stored, with the key and the defaults. A field tagged `` `db:",default"` `` is left out while it is zero, so `ID` comes from the `bigserial` and `CreatedAt` from `DEFAULT now()`; set it and it is written. `Update` writes every field but the key to the row the key finds (the field `ID`, or the fields tagged `` `db:",key"` ``), leaves a zero `default` field as stored, and is `ErrNotFound` when no row has the key. To change only some columns, declare the `UPDATE` with `NewQuery` or `NewStatement`.
 
+**`Update` writes every column but the key, so the last write wins on all of them.** A row read, changed and written back undoes what another request wrote to it in between, and nothing fails. When the new value depends on the old one (a balance, a counter, a status that may only move forward), read the row with `SELECT ... FOR UPDATE` inside `pg.Tx` and update through that transaction, as the example under [Transactions](#transactions) does. A row that only one request writes at a time needs nothing more.
+
+**`Delete` removes the row of a key and is `ErrNotFound` when none was there**, so a handler that returns its error answers a second `DELETE` of the same row with a 404:
+
+```go
+func (h *Users) Remove(ctx context.Context, in struct{ Path struct{ ID int64 } }) (bites.NoContent, error) {
+	return bites.NoContent{}, users.Delete(ctx, h.db, in.Path.ID)
+}
+```
+
+A row that others still refer to is a `ConstraintError` answered 409. A delete by anything but the key is a `NewStatement`. There is no `Upsert`: whether a conflict does nothing, replaces every column or some, and on which constraint, is not one shape, so write the `INSERT ... ON CONFLICT` as a declared statement and `Check` prepares it.
+
 **A duplicate is a 409 and a missing referred row a 422**, each a problem+json naming the constraint and its columns but never the values:
 
 ```json
@@ -164,7 +176,7 @@ func (ListQuery) Defaults() map[string]string { return map[string]string{"Limit"
 func (h *Orders) List(ctx context.Context, in struct {
 	Path  struct{ UserID int64 }
 	Query ListQuery
-}) (pg.Items[Order], error) {
+}) (pg.FeedPage[Order], error) {
 	return ordersOf.Fetch(ctx, h.db, in.Query.After, in.Query.Limit, in.Path.UserID)
 }
 ```
@@ -185,18 +197,20 @@ page, err := usersByName.Fetch(ctx, h.db, in.Query.Offset, in.Query.Limit, in.Pa
 
 ## Sorting and filtering a list
 
-**Let the client choose the order from a list you write**, with `NewSortedFeed` or `NewSortedPage`. The type of the `Sort` field is a named string with the `Values` method of an enum, and its body is the declaration's:
+**Let the client choose the order from a list you write**, with `NewSortedFeed` or `NewSortedPage`. Say what may be sorted by in a type with one method, and make the `Sort` field a `pg.Sort` of it:
 
 ```go
-type UserSort string
+type UserSort struct{}
 
-func (UserSort) Values() []UserSort { return usersList.Values() }
+func (UserSort) SortBy() pg.SortBy {
+	// "id" breaks ties; "name" and "created_at" may be sorted by
+	return pg.SortBy{Unique: "id", Columns: []string{"name", "created_at"}}
+}
 
-var usersList = pg.NewSortedFeed[User, UserSort](`SELECT id, name, created_at FROM users WHERE org_id = $1`,
-	"id", "name", "created_at") // "id" breaks ties; "name" and "created_at" may be sorted by
+var usersList = pg.NewSortedFeed[User, UserSort](`SELECT id, name, created_at FROM users WHERE org_id = $1`)
 
 type ListQuery struct {
-	Sort  UserSort // ?sort=name, ?sort=-created_at
+	Sort  pg.Sort[UserSort] // ?sort=name, ?sort=-created_at
 	After bites.Opt[pg.Cursor]
 	Limit pg.Limit
 }
@@ -208,12 +222,12 @@ func (ListQuery) Defaults() map[string]string {
 func (h *Users) List(ctx context.Context, in struct {
 	Path  struct{ OrgID int64 }
 	Query ListQuery
-}) (pg.Items[User], error) {
+}) (pg.FeedPage[User], error) {
 	return usersList.Fetch(ctx, h.db, in.Query.Sort, in.Query.After, in.Query.Limit, in.Path.OrgID)
 }
 ```
 
-`?sort=name` is ascending and `?sort=-name` descending; anything else (`?sort=password_hash`) is a 400 at `query.sort` that lists the values, and the API document lists them too. The text of the request never reaches the SQL: each allowed sort is a Feed declared at package level, which `pgtest.Check` prepares like any other. The first argument after the SQL is a column unique among the rows (an id), which ends every order so rows that tie are neither skipped nor repeated. Four things to know:
+`?sort=name` is ascending and `?sort=-name` descending; anything else (`?sort=password_hash`) is a 400 at `query.sort` that lists the values, and the API document lists them too. The text of the request never reaches the SQL: each allowed sort is a Feed declared at package level, which `pgtest.Check` prepares like any other. `Unique` is a column unique among the rows (an id), which ends every order so rows that tie are neither skipped nor repeated. Four things to know:
 
 - Give each sort an index that ends in the unique column (`(org_id, name, id)`), or each page of that sort sorts the matches. Nothing checks this.
 - A column that may be NULL cannot be sorted by, as in any Feed: select `coalesce(...)` in the SQL.

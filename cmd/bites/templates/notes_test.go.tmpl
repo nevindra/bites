@@ -66,12 +66,12 @@ func TestNotesArePagedNewestFirstWithTheCursorOfTheNextPage(t *testing.T) {
 		}
 	}
 
-	first := bitetest.JSON[pg.Items[Note]](t, do("GET", "/notes?limit=2", nil))
+	first := bitetest.JSON[pg.FeedPage[Note]](t, do("GET", "/notes?limit=2", nil))
 	next, ok := first.Next.Get()
 	if len(first.Items) != 2 || first.Items[0].Title != "three" || !ok {
 		t.Fatalf("the first page: %+v", first)
 	}
-	second := bitetest.JSON[pg.Items[Note]](t, do("GET", "/notes?limit=2&after="+string(next), nil))
+	second := bitetest.JSON[pg.FeedPage[Note]](t, do("GET", "/notes?limit=2&after="+string(next), nil))
 	if len(second.Items) != 1 || second.Items[0].Title != "one" || second.Next.IsSet() {
 		t.Fatalf("the last page: %+v", second)
 	}
@@ -104,7 +104,7 @@ func TestNotesAreForASignedInUserAndAnotherUsersNoteIsA404(t *testing.T) {
 	if r := bob.do("DELETE", path, nil); r.Status != 404 {
 		t.Errorf("bob deletes ada's note: %d %s", r.Status, r.Text())
 	}
-	if list := bitetest.JSON[pg.Items[Note]](t, bob.do("GET", "/notes", nil)); len(list.Items) != 0 {
+	if list := bitetest.JSON[pg.FeedPage[Note]](t, bob.do("GET", "/notes", nil)); len(list.Items) != 0 {
 		t.Errorf("bob's list holds ada's note: %+v", list)
 	}
 }

@@ -77,18 +77,19 @@ type Limits struct {
 	// MissedPongs is how many pings in a row may go unanswered before the socket is closed, 2.
 	MissedPongs int
 
-	// MaxFieldBytes is the most bytes of one text field of a Multipart form, 64 KiB; over it is a
+	// MaxFieldBytes is the most bytes of one text field of a multipart Form, 64 KiB; over it is a
 	// 413 located at the field (ADR 0044).
 	MaxFieldBytes int
-	// MaxFormBytes is the most bytes of all the text fields of one Multipart form together, 1 MiB;
-	// over it is a 413 located at the field that passed it.
+	// MaxFormBytes is the most bytes of all the text fields of one multipart Form together, 1 MiB;
+	// over it is a 413 located at the field that passed it. A multipart Form route's derived MaxBody
+	// counts it once for the text.
 	MaxFormBytes int
-	// UploadMemory is the bytes of Multipart files all requests of the app keep in memory at once,
+	// UploadMemory is the bytes of multipart Form files all requests of the app keep in memory at once,
 	// 32 MiB; a file that would pass it is written to a temporary file instead, with no answer to
 	// the client. One request keeps at most 256 KiB of files in memory, fixed in code. Both figures
 	// are judgements, not measurements of a workload (ADR 0044).
 	UploadMemory int64
-	// UploadDir is the directory a Multipart file too large to keep in memory is written to, as an
+	// UploadDir is the directory a multipart Form file too large to keep in memory is written to, as an
 	// unlinked temporary file. Empty is os.TempDir(). It must exist and be writable, which New
 	// checks; one on tmpfs holds the file in memory, which the start-up log warns about.
 	UploadDir string
@@ -207,7 +208,7 @@ func WithLogger(l *slog.Logger) Option { return func(a *App) { a.log = l; a.cust
 
 // WithNaming sets the one naming policy of the app (ADR 0011). The default is SnakeCase.
 func WithNaming(p NamingPolicy) Option {
-	return func(a *App) { a.naming = p; a.custom["naming"] = true }
+	return func(a *App) { a.naming = wire.Policy(p); a.custom["naming"] = true }
 }
 
 // WithTextFormat registers a type from outside this module, such as another uuid package's, as
@@ -237,24 +238,6 @@ func WithTextFormat[T any](format string) Option {
 	}
 }
 
-// JSONSchema is the shape of a type that writes or reads its own JSON, declared once with
-// WithJSONSchema or, for a type of the app's own, by a JSONSchema method on the type (ADR 0076).
-// Type is "string", "number", "integer", "boolean", "object" or "array", or "any" for a value that
-// is free-form JSON and described as {}. Format is the OpenAPI format of a string, number or
-// integer. Nullable says the type's own methods can write null, so the document allows it beside
-// Type. Properties are the named members of an object, each a JSONProperty with its own schema, in
-// the order the document lists them; Open says an object with Properties may carry members beyond
-// them, which the document states as additionalProperties: true, and false states that the listed
-// members are all. Items is the schema of the elements of an array. Check returns what is wrong
-// with a schema, or nil: the same refusals New makes, for a program that builds a schema. The
-// type's own methods still decide what is valid: the schema states and does not enforce.
-type JSONSchema = wire.JSONSchema
-
-// JSONProperty is one named member of a JSONSchema of Type "object": Name is its name on the wire,
-// as the type's own methods write it, Schema is the shape of its value, and Required says a value
-// of the type always has it.
-type JSONProperty = wire.JSONProperty
-
 // WithJSONSchema registers the schema of a type that encodes or decodes itself through its own
 // JSON methods, such as pgx's pgtype.Timestamptz, which the codec delegates to and the API
 // document cannot look inside (ADR 0076). T, or *T, must have MarshalJSON, UnmarshalJSON or the
@@ -277,7 +260,7 @@ func WithJSONSchema[T any](s JSONSchema) Option {
 		if a.jsonSchemas == nil {
 			a.jsonSchemas = wire.JSONSchemas{}
 		}
-		a.jsonSchemas[t] = s
+		a.jsonSchemas[t] = s.wire()
 		a.custom["jsonSchema"] = true
 	}
 }
@@ -306,7 +289,7 @@ func checkJSONSchema(t reflect.Type, s JSONSchema, a *App) error {
 	if _, ok := a.formats[t]; ok {
 		return errors.New("it is already registered with WithTextFormat, and a type is described one way")
 	}
-	if prev, ok := a.jsonSchemas[t]; ok && !reflect.DeepEqual(prev, s) {
+	if prev, ok := a.jsonSchemas[t]; ok && !reflect.DeepEqual(prev, s.wire()) {
 		return errors.New("it is already registered with a different schema")
 	}
 	return nil
@@ -397,7 +380,7 @@ func WithoutParking() Option { return func(a *App) { a.noPark = true; a.custom["
 // App is a set of routes and the server that serves them. The zero value is not usable; call New.
 type App struct {
 	log          *slog.Logger
-	naming       NamingPolicy
+	naming       wire.Policy
 	formats      wire.Formats         // WithTextFormat (ADR 0042)
 	jsonSchemas  wire.JSONSchemas     // WithJSONSchema (ADR 0076)
 	decoders     []Decoder            // WithDecompression: the codings a request body may arrive in
@@ -408,8 +391,8 @@ type App struct {
 
 	rejectUnknownQuery bool // WithRejectUnknownQueryKeys
 	limits             Limits
-	uploads            []uploadRoute // the Upload and Multipart routes, for the start-up log
-	uploadMem          atomic.Int64  // file bytes every Multipart request holds in memory now (Limits.UploadMemory)
+	uploads            []uploadRoute // the Upload and multipart Form routes, for the start-up log
+	uploadMem          atomic.Int64  // file bytes every multipart Form request holds in memory now (Limits.UploadMemory)
 	given              Limits        // what the user set, before the defaults, so the log can say which are theirs
 	clk                clock.Clock
 	info               reqctx.App // the logger and the clock, as a request's context holds them
@@ -911,7 +894,11 @@ func (a *App) logSettings() {
 			log("route "+u.label+": body timeout, derived from max body bytes", u.timeout, false)
 			continue
 		}
-		log("upload "+u.label+": max body bytes", u.maxBody, true)
+		if u.derived {
+			log("upload "+u.label+": max body bytes, derived from the Form's MaxSize, MaxFormBytes and MaxParts", u.maxBody, false)
+		} else {
+			log("upload "+u.label+": max body bytes", u.maxBody, true)
+		}
 		log("upload "+u.label+": body timeout", u.timeout, u.timeoutExplicit)
 		if u.maxInFlight > 0 {
 			log("upload "+u.label+": in flight", u.maxInFlight, true)

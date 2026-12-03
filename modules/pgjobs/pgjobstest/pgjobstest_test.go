@@ -22,12 +22,12 @@ import (
 var tableSeq atomic.Int32
 
 type world struct {
-	c     *pgjobs.Client
+	c     *pgjobs.Queue
 	pool  *pgxpool.Pool
 	table string
 }
 
-// newWorld is a Client on a table of this test's own, created from its Migrations and dropped at
+// newWorld is a Queue on a table of this test's own, created from its Migrations and dropped at
 // the test's end. The test is skipped, saying why, without BITES_PG_URL.
 func newWorld(t *testing.T, clk *bitetest.Clock) world {
 	t.Helper()
@@ -101,8 +101,8 @@ func mustContain(t *testing.T, msg string, wants ...string) {
 func TestEnqueuedListsTheJobsOfAKindOldestFirstWithTheirTypedArgsWhateverTheirState(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t, bitetest.NewClock())
-	k := pgjobs.Register(w.c, "welcome-mail", func(context.Context, pgjobs.Job[welcome]) error { return nil })
-	other := pgjobs.Register(w.c, "other", func(context.Context, pgjobs.Job[welcome]) error { return nil })
+	k := w.c.Kind("welcome-mail", func(context.Context, pgjobs.Job[welcome]) error { return nil })
+	other := w.c.Kind("other", func(context.Context, pgjobs.Job[welcome]) error { return nil })
 	if got := pgjobstest.Enqueued(t, w.c, k); len(got) != 0 {
 		t.Fatalf("an empty table listed %d jobs", len(got))
 	}
@@ -129,7 +129,7 @@ func TestRunDueRunsTheDueJobsAndReachesADelayWhenTheClockIsAdvanced(t *testing.T
 	clk := bitetest.NewClock()
 	w := newWorld(t, clk)
 	var sent []string
-	k := pgjobs.Register(w.c, "welcome-mail", func(_ context.Context, job pgjobs.Job[welcome]) error {
+	k := w.c.Kind("welcome-mail", func(_ context.Context, job pgjobs.Job[welcome]) error {
 		sent = append(sent, job.Args.Email)
 		return nil
 	})
@@ -150,9 +150,9 @@ func TestRunDueRunsTheDueJobsAndReachesADelayWhenTheClockIsAdvanced(t *testing.T
 func TestRunDueFailsTheTestNamingAJobWhoseHandlerReturnedAnError(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t, bitetest.NewClock())
-	k := pgjobs.Register(w.c, "welcome-mail", func(context.Context, pgjobs.Job[welcome]) error { return errors.New("smtp refused") })
+	k := w.c.Kind("welcome-mail", func(context.Context, pgjobs.Job[welcome]) error { return errors.New("smtp refused") })
 	k.Enqueue(t.Context(), w.pool, welcome{Email: "a@b"})
-	mustContain(t, failure(t, func(tb testing.TB) { pgjobstest.RunDue(tb, w.c) }), "welcome-mail", "smtp refused", "attempt 1", "Client.Work")
+	mustContain(t, failure(t, func(tb testing.TB) { pgjobstest.RunDue(tb, w.c) }), "welcome-mail", "smtp refused", "attempt 1", "Queue.Work")
 	// The test that expects a failure uses Work, which does not fail it.
 	if n, err := w.c.Work(t.Context()); err != nil || n != 0 {
 		t.Fatalf("Work = %d, %v; the failed job is waiting for its back-off", n, err)
@@ -162,8 +162,8 @@ func TestRunDueFailsTheTestNamingAJobWhoseHandlerReturnedAnError(t *testing.T) {
 func TestRunDueFailsTheTestNamingAJobThatFailedForGoodOrPanicked(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t, bitetest.NewClock())
-	fail := pgjobs.Register(w.c, "fails", func(context.Context, pgjobs.Job[welcome]) error { return pgjobs.Fail(errors.New("no retry")) })
-	boom := pgjobs.Register(w.c, "boom", func(context.Context, pgjobs.Job[welcome]) error { panic("kaput") })
+	fail := w.c.Kind("fails", func(context.Context, pgjobs.Job[welcome]) error { return pgjobs.Fail(errors.New("no retry")) })
+	boom := w.c.Kind("boom", func(context.Context, pgjobs.Job[welcome]) error { panic("kaput") })
 	fail.Enqueue(t.Context(), w.pool, welcome{})
 	boom.Enqueue(t.Context(), w.pool, welcome{})
 	mustContain(t, failure(t, func(tb testing.TB) { pgjobstest.RunDue(tb, w.c) }), "2 job(s)", "no retry", "kaput", "failed")
@@ -174,7 +174,7 @@ func TestRunDueDoesNotFailForAJobThatSucceedsAfterAnEarlierFailedAttempt(t *test
 	clk := bitetest.NewClock()
 	w := newWorld(t, clk)
 	var calls int
-	k := pgjobs.Register(w.c, "flaky", func(context.Context, pgjobs.Job[welcome]) error {
+	k := w.c.Kind("flaky", func(context.Context, pgjobs.Job[welcome]) error {
 		calls++
 		if calls == 1 {
 			return errors.New("first time no")
@@ -192,7 +192,7 @@ func TestRunDueDoesNotFailForAJobThatSucceedsAfterAnEarlierFailedAttempt(t *test
 func TestEnqueuedFailsTheTestSayingWhatIsWrongWhenTheStoredArgsDoNotDecode(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t, bitetest.NewClock())
-	k := pgjobs.Register(w.c, "welcome-mail", func(context.Context, pgjobs.Job[welcome]) error { return nil })
+	k := w.c.Kind("welcome-mail", func(context.Context, pgjobs.Job[welcome]) error { return nil })
 	if _, err := k.Enqueue(t.Context(), w.pool, welcome{Email: "a@b"}); err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +201,7 @@ func TestEnqueuedFailsTheTestSayingWhatIsWrongWhenTheStoredArgsDoNotDecode(t *te
 		Email int `json:"email"`
 	}
 	c2 := pgjobs.New(pgjobs.Options{DB: w.pool, Table: w.table})
-	k2 := pgjobs.Register(c2, "welcome-mail", func(context.Context, pgjobs.Job[changed]) error { return nil })
+	k2 := c2.Kind("welcome-mail", func(context.Context, pgjobs.Job[changed]) error { return nil })
 	mustContain(t, failure(t, func(tb testing.TB) { pgjobstest.Enqueued(tb, c2, k2) }), "welcome-mail", "do not decode", "a@b")
 }
 
@@ -211,7 +211,7 @@ func TestAHandlerTestAssertsWhatARequestEnqueuedThenRunsItAndSeesItsEffect(t *te
 	t.Parallel()
 	w := newWorld(t, bitetest.NewClock())
 	var sent []string
-	k := pgjobs.Register(w.c, "welcome-mail", func(_ context.Context, job pgjobs.Job[welcome]) error {
+	k := w.c.Kind("welcome-mail", func(_ context.Context, job pgjobs.Job[welcome]) error {
 		sent = append(sent, job.Args.Email)
 		return nil
 	})
@@ -220,7 +220,7 @@ func TestAHandlerTestAssertsWhatARequestEnqueuedThenRunsItAndSeesItsEffect(t *te
 	app.Public()
 	app.Post("/signup", func(ctx context.Context, in signup) (bites.Created[welcome], error) {
 		_, err := k.Enqueue(ctx, w.pool, in.Body)
-		return bites.Created[welcome]{Body: in.Body}, err
+		return bites.Created[welcome]{Body: in.Body, Location: "/signup/1"}, err
 	})
 	srv := bitetest.Start(t, app)
 	if resp := srv.Do(bitetest.Request{Method: "POST", Target: "/signup", JSON: welcome{Email: "ada@x"}}); resp.Status != 201 {
@@ -238,7 +238,7 @@ func TestATableThatWasNeverMigratedFailsTheTestSayingToRunTheMigrations(t *testi
 	t.Parallel()
 	w := newWorld(t, bitetest.NewClock())
 	bare := pgjobs.New(pgjobs.Options{DB: w.pool, Table: "t_jobstest_never_migrated"})
-	k := pgjobs.Register(bare, "welcome-mail", func(context.Context, pgjobs.Job[welcome]) error { return nil })
+	k := bare.Kind("welcome-mail", func(context.Context, pgjobs.Job[welcome]) error { return nil })
 	mustContain(t, failure(t, func(tb testing.TB) { pgjobstest.Enqueued(tb, bare, k) }), "Migrations")
 	mustContain(t, failure(t, func(tb testing.TB) { pgjobstest.RunDue(tb, bare) }), "Migrations")
 }

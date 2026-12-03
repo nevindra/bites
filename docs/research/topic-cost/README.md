@@ -32,3 +32,15 @@ The 0 came after two leaks were fixed in the same change, both found by this pro
 Before the plans were cached per `Out` type, each `NewTopic` compiled its own encoder and decoder; the cache makes the idle Topic's bytes its whole cost. The broker's subscription is `bitetest.Broker`'s; `pgnotify`'s is a struct of two functions and a flag in a map, of the same order. A key of a `Topics` is made when its first Socket joins and dropped when the last leaves, so it costs nothing while nobody is in it; a hand-made map of Topics (`examples/chat`) does the same with more code.
 
 Reading it for a design: a socket in a Topic per User, one per Space and three per conversation costs about 5 × 300 B (if it is the first in each) or 5 × 50 B (if not), against the 1695 B an idle socket costs (`docs/research/optimisation-pass/report.md`).
+
+Run again for the move of the fan-out into `bites/realtime` (one `Topics` type, `NewLocalBroker`, a key holding its Sockets, event readers and functions), on an AMD Ryzen 7 9700X, Go 1.27.4, Linux, the working tree of 2026-12-03 on commit 2e9ce09, pinned to cores 2,3,10,11, three runs, rounds 3 and 4 of each, against the probe of commit 2e9ce09 itself (the old API) run the same way in the same session. `cost_test.go` now holds only `TestTopicsKeyCost`, rewritten to the new API, with the key made by `fmt.Sprint` inside the measured loop as the old probe made it:
+
+| What | Bytes at 2e9ce09 (three runs) | Bytes after (three runs) |
+|---|---|---|
+| a key of a brokered `Topics` with its one Socket | 879 | 735 |
+| a key on a `LocalBroker` with its one Socket | (no such broker) | 511 |
+| left once the last Socket of every key has left | 0 | 0 |
+| each further Socket in a key | (not measured) | 37 |
+| a `SubscribeUnless` function on a Socket already in a key | 37 | 37 |
+
+Every run gave the same number to the byte. A key on a `LocalBroker` holds no broker subscription, which is the 224 B between the two. The earlier table's 783 B was measured at f7ac6c3 with Go 1.27.3; the same probe gives 879 B at 2e9ce09 with Go 1.27.4, and which of the core's changes between them or the toolchain moved it was not measured. Before and after here are the same session, machine and toolchain.

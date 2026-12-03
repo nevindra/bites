@@ -12,6 +12,7 @@ import (
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/internal/ws"
+	"github.com/nevindra/bites/realtime"
 )
 
 // permessage-deflate (RFC 7692) in the mode with no context takeover (ADR 0040).
@@ -76,8 +77,8 @@ func (w *wsc) nextRaw() (b0 byte, op ws.Opcode, p []byte) {
 }
 
 // echoRoute echoes each message and keeps no channel a test must drain, so a test may open many.
-func echoRoute(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
-	return bites.Inbox[wsMsg]{OnMessage: func(_ context.Context, m wsMsg) error { return s.Send(wsOut{Text: m.Text}) }}, nil
+func echoRoute(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+	return bites.Inbox[wsOut, wsMsg]{OnMessage: func(_ context.Context, _ *bites.Socket[wsOut], m wsMsg) error { return s.Send(wsOut{Text: m.Text}) }}, nil
 }
 
 func deflateApp(t *testing.T, opts ...bites.Option) *bitetest.Server {
@@ -213,17 +214,17 @@ func TestRSV1IsRefusedWithoutTheExtensionOnAContinuationAndOnAControlFrame(t *te
 }
 
 func TestATopicMessageIsCompressedOnceForTheSocketsThatNegotiatedAndSentPlainToTheOthers(t *testing.T) {
-	var topic bites.Topic[wsOut]
+	topic := realtime.NewTopics[wsOut]("t.", realtime.NewLocalBroker(), realtime.TopicsOptions[wsOut]{})
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		app.WebSocket("/t", func(_ context.Context, _ struct{}, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
-			topic.Subscribe(s)
-			return bites.Inbox[wsMsg]{}, nil
+		app.WebSocket("/t", func(_ context.Context, _ struct{}, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+			topic.Subscribe("1", s)
+			return bites.Inbox[wsOut, wsMsg]{}, nil
 		})
 	}, bites.WithWebSocketCompression(bites.WebSocketCompression{MinSize: 64}))
 	a, b := memWS(t, srv, "/t", offerDeflate), memWS(t, srv, "/t")
-	waitFor(t, "both sockets to subscribe", func() bool { return topic.Len() == 2 })
+	waitFor(t, "both sockets to subscribe", func() bool { return topic.Len("1") == 2 })
 	text := strings.Repeat("broadcast ", 50)
-	topic.Publish(wsOut{Text: text})
+	topic.Publish("1", wsOut{Text: text})
 	b0, _, p := a.nextRaw()
 	if b0&0x40 == 0 || !strings.Contains(inflateMessage(t, p), text) {
 		t.Fatalf("the socket that negotiated got %08b %q", b0, p)

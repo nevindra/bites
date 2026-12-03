@@ -117,16 +117,49 @@ func DeclaredOf(t reflect.Type) (JSONSchema, bool, error) {
 	if !ok {
 		return JSONSchema{}, false, nil
 	}
-	if mt := m.Type; mt.NumIn() != 1 || mt.NumOut() != 1 || mt.Out(0) != reflect.TypeFor[JSONSchema]() {
+	if mt := m.Type; mt.NumIn() != 1 || mt.NumOut() != 1 || !isSchemaType(mt.Out(0)) {
 		return JSONSchema{}, true, fmt.Errorf("%s has a JSONSchema method that is not func() bites.JSONSchema, so it would never be read: change its signature to return the shape its own JSON methods write, or rename it", t)
 	}
 	recv := reflect.New(t)
 	if !recvIsPtr {
 		recv = recv.Elem()
 	}
-	s := m.Func.Call([]reflect.Value{recv})[0].Interface().(JSONSchema)
+	s := SchemaFrom(m.Func.Call([]reflect.Value{recv})[0])
 	if err := s.Check(); err != nil {
 		return JSONSchema{}, true, fmt.Errorf("the JSONSchema method of %s states a schema that is not valid: %w", t, err)
 	}
 	return s, true, nil
+}
+
+// isSchemaType reports whether t is the root package's JSONSchema or this package's twin of it.
+func isSchemaType(t reflect.Type) bool {
+	return t == reflect.TypeFor[JSONSchema]() || (t.PkgPath() == PublicPath && t.Name() == "JSONSchema" && t.Kind() == reflect.Struct)
+}
+
+// SchemaFrom copies a value of the root package's JSONSchema, or of this package's own, into this
+// package's, member by member and by name: the two declare the same exported fields, and the
+// root's Properties and Items hold the root's types, which this package cannot name. It runs at
+// Registration only.
+func SchemaFrom(v reflect.Value) JSONSchema {
+	if s, ok := v.Interface().(JSONSchema); ok {
+		return s
+	}
+	s := JSONSchema{
+		Type:     v.FieldByName("Type").String(),
+		Format:   v.FieldByName("Format").String(),
+		Nullable: v.FieldByName("Nullable").Bool(),
+		Open:     v.FieldByName("Open").Bool(),
+	}
+	if props := v.FieldByName("Properties"); props.Len() > 0 {
+		s.Properties = make([]JSONProperty, props.Len())
+		for i := range props.Len() {
+			p := props.Index(i)
+			s.Properties[i] = JSONProperty{Name: p.FieldByName("Name").String(), Schema: SchemaFrom(p.FieldByName("Schema")), Required: p.FieldByName("Required").Bool()}
+		}
+	}
+	if items := v.FieldByName("Items"); !items.IsNil() {
+		it := SchemaFrom(items.Elem())
+		s.Items = &it
+	}
+	return s
 }

@@ -41,10 +41,10 @@ MountMethods is `Mount` for the methods given. A method that is not a standard o
 ### `stdhttp.Methods`
 
 ```go
-var Methods = []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+func Methods() []string
 ```
 
-Methods is the set `Mount` registers. A HEAD request is served by the GET route, with the handler's body dropped and its `Content-Length` kept.
+Methods returns the set `Mount` registers, GET, POST, PUT, PATCH, DELETE and OPTIONS, in a slice of the caller's own. A HEAD request is served by the GET route, with the handler's body dropped and its `Content-Length` kept.
 
 ### `stdhttp.Handler`
 

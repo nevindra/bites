@@ -16,7 +16,7 @@ method Broker.Listening func() bool
 method Broker.Publish func(ctx context.Context, name string, payload []byte) error
 method Broker.PublishTx func(ctx context.Context, tx Execer, name string, payload []byte) error
 method Broker.Run func(ctx context.Context) error
-method Broker.Subscribe func(name string, sub bites.Subscriber) func()
+method Broker.Subscribe func(name string, sub realtime.Subscriber) func()
 type Broker struct
 type Execer = interface { Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) }
 type Options struct

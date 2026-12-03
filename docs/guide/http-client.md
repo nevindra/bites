@@ -12,37 +12,45 @@ go get github.com/nevindra/bites/modules/httpclient
 
 ## Making a call
 
-**Make one `Client`, share it, and call `Do` with an `*http.Request` made by `http.NewRequestWithContext`.** The signature is the standard library's. A response comes back with a nil error whatever its status, so a 404 or a 503 is read from `resp.StatusCode`; an error means no response came. Each attempt has a 30 second timeout and the body is capped at 10 MiB, both on without being asked, and the request's context bounds the whole call.
+**Make one `Client` at start, keep it in the struct that calls the service, and call `httpclient.JSON` with an `*http.Request` made by `http.NewRequestWithContext`.** There is no package-level client ([ADR 0026](../adr/0026-no-global-state-and-one-behaviour.md)): `New` is called where the application is wired and the `Client` is handed to what uses it, which is also what a test replaces. `JSON` makes the call and reads the answer: a 2xx is decoded into the type you name, and any other status is a `*httpclient.StatusError` that carries the problem+json a bites service sends.
 
 ```go
-var charges = httpclient.New(httpclient.Options{})
+type Charges struct{ client *httpclient.Client }
 
-func lookup(ctx context.Context, id string) (*Charge, error) {
+func NewCharges(c *httpclient.Client) *Charges { return &Charges{client: c} }
+
+func (s *Charges) Lookup(ctx context.Context, id string) (Charge, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.example.com/charges/"+id, nil)
 	if err != nil {
-		return nil, err
+		return Charge{}, err
 	}
-	resp, err := charges.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("charges: %s", resp.Status)
-	}
-	var c Charge
-	return &c, json.NewDecoder(resp.Body).Decode(&c)
+	return httpclient.JSON[Charge](s.client, req)
+}
+
+// in main, once: charges := NewCharges(httpclient.New(httpclient.Options{}))
+```
+
+A call with a body is `httpclient.NewJSONRequest(ctx, http.MethodPost, url, payload)`, which encodes `payload`, sets `Content-Type` and keeps the body replayable so a retry can send it again. A call whose answer is empty (a `204`, or a body of nothing) is `httpclient.JSON[struct{}]`.
+
+**A status that is not 2xx is an error you can read.** `errors.As` finds the `*StatusError`; its `Problem` has the `Detail`, the `Errors` that name the fields of a 400 and the `RequestID` to quote to whoever runs the service, and `Problem.Raw` holds the whole body for the members a service adds. An answer that is not problem+json (a proxy's page) leaves `Problem` zero and the `Status` is the answer.
+
+```go
+var se *httpclient.StatusError
+if errors.As(err, &se) && se.Status == http.StatusConflict {
+	return Charge{}, fmt.Errorf("already charged: %s", se.Problem.Detail)
 }
 ```
 
-A body larger than `MaxResponseBody` is not cut: reading it returns an error for which `errors.Is(err, httpclient.ErrResponseTooLarge)` is true, and its message names the option. A redirect is not followed, so the 3xx is the response; the reasons are in the design page.
+Each attempt has a 30 second timeout and the body is capped at 10 MiB, both on without being asked, and the request's context bounds the whole call; `JSON` has no context of its own, since two could disagree. A body larger than `MaxResponseBody` is not cut: the call returns an error for which `errors.Is(err, httpclient.ErrResponseTooLarge)` is true, and its message names the option. A redirect is not followed, so a 3xx is a `*StatusError`; the reasons are in the design page.
+
+**Use `Client.Do` for what is not a JSON answer**: a download, a stream, a body you read yourself. It returns the `*http.Response` whatever its status, so a 404 or a 503 is read from `resp.StatusCode`, and an error means no response came. The `JSON` call and `Do` fail in the same way when no response comes.
 
 ## Reading a failure
 
-**Every error is an `*httpclient.Error`; read `Sent`.** False means nothing reached the server, so repeating the call is safe. True means the request may have been acted on: ask the server before you repeat anything that is not idempotent.
+**Every error `Do` returns is an `*httpclient.Error`, and so is every `JSON` error that is not a `*StatusError` or a decoding failure; read `Sent`.** False means nothing reached the server, so repeating the call is safe. True means the request may have been acted on: ask the server before you repeat anything that is not idempotent.
 
 ```go
-resp, err := charges.Do(req)
+resp, err := client.Do(req)
 var e *httpclient.Error
 switch {
 case err == nil:
@@ -61,7 +69,7 @@ The text of the error says the same, with what to change: `httpclient: POST http
 **Retries are off until `Retry.MaxAttempts` says how many attempts a call may make, 2 to 10.** The wait before each doubles from 200 ms to 10 s with a random part taken off, so clients that failed together do not come back together, and it never passes the context's deadline.
 
 ```go
-var payments = httpclient.New(httpclient.Options{
+payments := httpclient.New(httpclient.Options{
 	Retry: httpclient.Retry{MaxAttempts: 4},
 })
 ```
@@ -73,7 +81,7 @@ What this repeats:
 - **A 429, 502, 503 or 504**, on the same terms, honouring `Retry-After` up to `Retry.MaxDelay`. A server that asks for more is not waited for: its response is returned. No other status is repeated, a 4xx above all, since repeating a refused request repeats the refusal.
 - **A body only if it can be replayed.** `http.NewRequestWithContext` with a `*bytes.Reader`, `*bytes.Buffer` or `*strings.Reader` sets `GetBody`; a body wrapped in `io.NopCloser` has none, and the call says `body_not_replayable` instead of retrying without it.
 
-`PUT` and `DELETE` are not repeated after they were sent unless you say so: an API's `PUT` may append, and a `DELETE` repeated after it worked answers 404. Declare what you know about the API you call, on the request's context:
+`PUT` and `DELETE` are not repeated after they were sent unless you say so: an API's `PUT` may append, and a `DELETE` repeated after it worked answers 404. Declare what you know about the API you call, on the request's context, which is the one place a declaration can ride since `Do` and `JSON` take the request and nothing beside it:
 
 ```go
 req, _ := http.NewRequestWithContext(httpclient.Idempotent(ctx, true), http.MethodPut, url, body)

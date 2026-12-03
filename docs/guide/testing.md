@@ -95,7 +95,9 @@ func TestCreatingAUserAnswers201WithItsLocation(t *testing.T) {
 }
 ```
 
-A `Content-Type` in `Header` is kept, for a route that reads another JSON type. A map is written with its keys as they are, for a member no Go type of yours has. **`Body` is for the bytes themselves**: JSON that is deliberately broken (`[]byte(`{"name":`)`), a literal `null`, a form or anything that is not JSON, with its `Content-Type` in `Header`. Giving both `Body` and `JSON` fails the test and says to give one, and a value the app's codec cannot write (a type with a channel or a func field) fails it with the reason. A route whose Body is a `Raw[T]` is sent its `in.Body.Value`; a `Raw` itself, a `Form` or an upload given as `JSON` fails the test and says what to send. A nil `JSON` sends no body.
+A `Content-Type` in `Header` is kept, for a route that reads another JSON type. A map is written with its keys as they are, for a member no Go type of yours has. **`Body` is for the bytes themselves**: JSON that is deliberately broken (`[]byte(`{"name":`)`), a literal `null` or anything that is neither JSON nor a form, with its `Content-Type` in `Header`. Giving more than one of `Body`, `JSON` and `Form` fails the test and says to give one, and a value the app's codec cannot write (a type with a channel or a func field) fails it with the reason. A route whose Body is a `Raw[T]` is sent its `in.Body.Value`; a `Raw` itself or an upload given as `JSON` fails the test and says what to send. A nil `JSON` sends no body.
+
+**A form is sent as the value of the route's `Form` section, and its files as `Files`.** `Form` is written as a client writes it, under the wire names, urlencoded when the type has no file field and multipart when it has, so a test never builds a multipart body by hand: `srv.Do(bitetest.Request{Method: "POST", Target: "/listings", Form: listingForm{Title: "Flat"}, Files: []bitetest.File{{Field: "cover", FileName: "c.png", Content: png}}})`. `Field` is the wire name of the file field (`cover`), `FileName` is `upload` and `ContentType` is `application/octet-stream` when left empty. `Files` with a form that has no file field, or a file whose `Field` is none of the form's, fails the test naming them ([`File`](../reference/bitetest.md#bitetestfile)).
 
 ## What the app logs
 
@@ -184,7 +186,7 @@ func newApp() *bites.App {
 	})
 	app.Get("/admin", func(_ context.Context, in struct{ User User }) (User, error) { return in.User, nil }, adminOnly)
 	app.Get("/old", func(context.Context, struct{}) (bites.Redirect, error) {
-		return bites.Redirect{Status: 302, Location: "/admin"}, nil
+		return bites.Redirect{Location: "/admin"}, nil
 	}, bites.Public())
 	return app
 }
@@ -221,7 +223,7 @@ func TestAFollowedRedirectKeepsTheSession(t *testing.T) {
 
 A Client keeps and sends cookies by a browser's rules, judged on the app's `Clock`: advance the `Clock` past a session's `MaxAge` and the next request is signed out. `Client.Cookies()` and `Client.Cookie(name)` read what it holds, for a test that the app set or deleted a cookie. A `Cookie` of a Request's own `Header` is sent as given and the jar adds the other names; `Client.Header` is sent with every request, which is where a test of an app behind [`bites.CSRF`](../reference/security.md#csrf) puts the `Sec-Fetch-Site: same-origin` a page's own fetch sends. A `Set-Cookie` a browser would refuse fails the test with the reason, as in a browser it is dropped without a word.
 
-**A redirect is answered as it is, so a test of the redirect sees its status and `Location`; set `Follow` to get the page behind it.** `Follow` follows 301, 302, 303, 307 and 308 up to ten times, with the cookies each hop set, and `Response.Redirects` holds the hops. A 303, and a 301 or 302 to a POST, become a GET with no body. A loop, a redirect with no `Location` and a redirect to a host the Server does not answer for fail the test, the first with the chain. A route that reads a Bearer token or an API key is acted as by sending a token the app's own code minted in `Header`, since a header is what the Request already sends.
+**A redirect is answered as it is, so a test of the redirect sees its status and `Location`; set `Follow` to get the page behind it.** `Follow` follows 301, 302, 303, 307 and 308 up to ten times, with the cookies each hop set, and `Response.Redirects` holds the hops. A 303, and a 301 or 302 to a POST (from a mounted handler; bites itself answers 303, 307 and 308), become a GET with no body. A loop, a redirect with no `Location` and a redirect to a host the Server does not answer for fail the test, the first with the chain. A route that reads a Bearer token or an API key is acted as by sending a token the app's own code minted in `Header`, since a header is what the Request already sends.
 
 ## Moving time
 
@@ -300,9 +302,9 @@ func TestAWebSocketEchoesAMessageAndAnswersAClose(t *testing.T) {
 	clk := bitetest.NewClock()
 	app := bites.New(bites.WithClock(clk))
 	app.Public()
-	app.WebSocket("/echo", func(ctx context.Context, in struct{}, s *bites.Socket[Echo]) (bites.Inbox[Echo], error) {
-		return bites.Inbox[Echo]{
-			OnMessage: func(ctx context.Context, m Echo) error { return s.Send(m) },
+	app.WebSocket("/echo", func(ctx context.Context, in struct{}, s *bites.Socket[Echo]) (bites.Inbox[Echo, Echo], error) {
+		return bites.Inbox[Echo, Echo]{
+			OnMessage: func(ctx context.Context, s *bites.Socket[Echo], m Echo) error { return s.Send(m) },
 		}, nil
 	})
 	srv := bitetest.Start(t, app)
@@ -354,7 +356,7 @@ The client's methods, each linked to its reference entry:
 
 ## Testing a stream of events
 
-**A route that returns `bites.SSE` or `bites.Events[T]` is read with `OpenEvents`, one event at a time as the app sends it.** `Do` waits for the end of an answer, which a live stream does not have. [`OpenEvents`](../reference/bitetest.md#bitetestserveropenevents) reads the head, fails the test if the answer is not a 200 stream, and returns an [`EventStream`](../reference/bitetest.md#bitetesteventstream) whose `Next` returns each [`Event`](../reference/bitetest.md#bitetestevent) (its id, name, data and retry) or comment, and fails the test after five real seconds of silence. Its three methods are [`Next() Event`](../reference/bitetest.md#bitetesteventstreamnext), [`TryNext(d time.Duration) (Event, error)`](../reference/bitetest.md#bitetesteventstreamtrynext), which returns an error after `d` instead of failing, and [`Close()`](../reference/bitetest.md#bitetesteventstreamclose).
+**A route that returns `bites.Events[T]` is read with `OpenEvents`, one event at a time as the app sends it.** `Do` waits for the end of an answer, which a live stream does not have. [`OpenEvents`](../reference/bitetest.md#bitetestserveropenevents) reads the head, fails the test if the answer is not a 200 stream, and returns an [`EventStream`](../reference/bitetest.md#bitetesteventstream) whose `Next` returns each [`Event`](../reference/bitetest.md#bitetestevent) (its id, name, data and retry) or comment, and fails the test after five real seconds of silence. Its three methods are [`Next() Event`](../reference/bitetest.md#bitetesteventstreamnext), [`TryNext(d time.Duration) (Event, error)`](../reference/bitetest.md#bitetesteventstreamtrynext), which returns an error after `d` instead of failing, and [`Close()`](../reference/bitetest.md#bitetesteventstreamclose).
 
 <!-- compiles -->
 ```go
@@ -372,13 +374,13 @@ func TestOrderEvents(t *testing.T) {
 	updates := make(chan string)
 	app := bites.New()
 	app.Public()
-	app.Get("/orders/{id}/events", func(_ context.Context, in struct{ Path struct{ ID int64 } }) (bites.SSE, error) {
-		return bites.SSE{Func: func(ctx context.Context, e bites.EventWriter) error {
+	app.Get("/orders/{id}/events", func(_ context.Context, in struct{ Path struct{ ID int64 } }) (bites.Events[string], error) {
+		return bites.Events[string]{Send: func(ctx context.Context, e bites.EventSender[string]) error {
 			if err := e.Comment("ready"); err != nil { // the test waits for this before it publishes
 				return err
 			}
 			for state := range updates {
-				if err := e.Send(bites.Event{Name: "status", Data: state}); err != nil {
+				if err := e.SendEvent(bites.Event{Name: "status"}, state); err != nil {
 					return err
 				}
 			}
@@ -390,7 +392,7 @@ func TestOrderEvents(t *testing.T) {
 	events := srv.OpenEvents(bitetest.Request{Target: "/orders/7/events"})
 	events.Next() // the "ready" comment
 	updates <- "paid"
-	if ev := events.Next(); ev.Name != "status" || ev.Data != "paid" {
+	if ev := events.Next(); ev.Name != "status" || ev.Data != `"paid"` { // a string's data is its JSON
 		t.Fatalf("%+v", ev)
 	}
 	close(updates)
@@ -605,12 +607,12 @@ func TestMyStoreKeepsTheContract(t *testing.T) {
 	bitetest.TestSessionStore(t, func(t *testing.T) bites.SessionStore { return newMySessions(t) })
 	bitetest.TestOwnerSessionStore(t, func(t *testing.T) bites.OwnerSessionStore { return newMySessions(t) })
 	bitetest.TestBroker(t, bitetest.BrokerSuite{
-		New: func(t *testing.T) (bites.Broker, bites.Broker) { return newMyBroker(t), newMyBroker(t) }, // two instances that reach each other
+		New: func(t *testing.T) (realtime.Broker, realtime.Broker) { return newMyBroker(t), newMyBroker(t) }, // two instances that reach each other
 	})
 }
 ```
 
-A test of a Topic across instances uses [`bitetest.NewBroker`](../reference/bitetest.md#bitetestnewbroker), which delivers on the publisher's goroutine: a Publish has reached every Socket's queue when it returns, so `Quiet` and a read need no wait. `modules/pgnotify` and `modules/natsbroker` deliver on a goroutine of their own, and the order of events differs there; call [`Async`](../reference/bitetest.md#bitetestbrokerasync) on the Broker for a test of a path that production reaches that way, and call [`Settle`](../reference/bitetest.md#bitetestbrokersettle) on the Broker before asserting that a frame did not arrive, because `Quiet` alone passes before an asynchronous frame is queued: `Settle` returns once every queued delivery has run, and the ping of `Quiet` then waits for the connection side, so `broker.Publish(...)`, `broker.Settle()`, `outsider.Quiet()` needs no sleep. `Settle` also covers deliveries that publish again, and it panics when called from inside a subscription's callback. Reading the frame the test expects first still works. Run `TestBroker` against the Broker in both modes if your own Broker's tests use both.
+A test of a `realtime.Topics` across instances uses [`bitetest.NewBroker`](../reference/bitetest.md#bitetestnewbroker), which delivers on the publisher's goroutine: a Publish has reached every Socket's queue when it returns, so `Quiet` and a read need no wait. `modules/pgnotify` and `modules/natsbroker` deliver on a goroutine of their own, and the order of events differs there; call [`Async`](../reference/bitetest.md#bitetestbrokerasync) on the Broker for a test of a path that production reaches that way, and call [`Settle`](../reference/bitetest.md#bitetestbrokersettle) on the Broker before asserting that a frame did not arrive, because `Quiet` alone passes before an asynchronous frame is queued: `Settle` returns once every queued delivery has run, and the ping of `Quiet` then waits for the connection side, so `broker.Publish(...)`, `broker.Settle()`, `outsider.Quiet()` needs no sleep. `Settle` also covers deliveries that publish again, and it panics when called from inside a subscription's callback. Reading the frame the test expects first still works. Run `TestBroker` against the Broker in both modes if your own Broker's tests use both.
 
 A store whose owner column is a foreign key to a users table cannot be saved under the owners the suite names ("alice", "bob") and refuses an empty owner, so `TestOwnerSessionStore` takes a third argument, a [`bitetest.OwnerSessionSuite`](../reference/bitetest.md#bitetestownersessionsuite): its `Owner` creates the real row for each name the suite asks for (after `newStore`, with that subtest's store) and returns the owner to save under, and `NoEmptyOwner: true` skips the subtest about an empty owner and says so. That switch means the session type's `SessionOwner` must never return "", which `NewSessions` cannot check because the owner is read from each value at run time.
 

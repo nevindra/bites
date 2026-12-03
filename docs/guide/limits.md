@@ -40,9 +40,9 @@ func newApp() *bites.App {
 | `SendBudget` | 64 MiB | the WebSocket that would pass it is closed with 1013 |
 | `HeartbeatInterval` | 30 s | (how often the server pings) |
 | `MissedPongs` | 2 | the WebSocket is closed with 1008 |
-| `MaxFieldBytes` | 64 KiB, one text field of a `Multipart` form | a 413 located at the field |
-| `MaxFormBytes` | 1 MiB, all the text of a `Multipart` form | a 413 located at the field that passed it |
-| `UploadMemory` | 32 MiB of `Multipart` file bytes in memory, all requests together | the file goes to a temporary file, and the client is told nothing |
+| `MaxFieldBytes` | 64 KiB, one text field of a multipart `Form` | a 413 located at the field |
+| `MaxFormBytes` | 1 MiB, all the text of a multipart `Form` | a 413 located at the field that passed it |
+| `UploadMemory` | 32 MiB of multipart `Form` file bytes in memory, all requests together | the file goes to a temporary file, and the client is told nothing |
 | `UploadDir` | `os.TempDir()` | (where those temporary files go; `New` panics when it does not exist or is not writable) |
 
 The values are in `Limits.withDefaults` and in the table of [ADR 0024](../adr/0024-limits-are-on-by-default.md), which also says why each was chosen. The errors listed in one 400 are capped at 20 and not configurable.
@@ -86,7 +86,7 @@ bulk.Post("/small", importUsers, bites.MaxBody(1<<10))
 - [`MaxParts(n)`](../reference/input.md#maxparts) is the most parts of one upload, 128 by default; more is a 413.
 - [`MaxInFlight(n)`](../reference/input.md#maxinflight) bounds the uploads of the route running at once. It has no default, because one would turn away real traffic, and the start-up log says `unlimited` for a route without it.
 
-**A `Multipart` route sets `MaxBody` the same way** and adds bounds of its own: one file is bounded by the `MaxSize` of its type (a 413 at the file's field), a request keeps at most 256 KiB of files in memory (fixed in code), and the app keeps `UploadMemory` in all; past either a file waits on disk, so the disk a route may use is `MaxBody` a request and `MaxInFlight` requests. The 256 KiB and the 32 MiB are judgements, not measurements of a workload. The start-up log states the worst case of each such route and warns when `UploadDir` is on `tmpfs`, where a file written is memory. See [forms and uploads](./forms-and-uploads.md#receiving-a-form-with-its-files).
+**A multipart `Form` route is given `MaxBody` by its types.** When the route and its groups give none, it is the sum of the `MaxSize` of every file field (a list of files counts `MaxSize` times the maximum of its `Items`), `Limits.MaxFormBytes` when the form has a text field, and 1 KiB of framing for each of `MaxParts` parts (128 KiB by default), logged as `upload POST /x: max body bytes, derived from the Form's MaxSize, MaxFormBytes and MaxParts` with `source=default`. A `MaxBody` you give is kept when it is at least that and refused, naming the number, when it is smaller; a file type with no `MaxSize` or a list with no `Items` cannot be summed, so the route is given `MaxBody` as an `Upload` is. It adds bounds of its own: one file is bounded by the `MaxSize` of its type (a 413 at the file's field), a request keeps at most 256 KiB of files in memory (fixed in code), and the app keeps `UploadMemory` in all; past either a file waits on disk, so the disk a route may use is `MaxBody` a request and `MaxInFlight` requests. The 256 KiB and the 32 MiB are judgements, not measurements of a workload. The start-up log states the worst case of each such route and warns when `UploadDir` is on `tmpfs`, where a file written is memory. See [forms and uploads](./forms-and-uploads.md#receiving-a-form-with-its-files).
 
 [`MaxMessage(n)`](../reference/websocket.md#maxmessage) is the same kind of option for a [WebSocket](./websockets.md) route or group.
 
@@ -107,7 +107,7 @@ Connection: close
 {"title":"Content Too Large","status":413,"detail":"request body too large: this route reads at most 1024 bytes"}
 ```
 
-- **413, `request body too large: this route reads at most N bytes`.** The body is over the route's `MaxBody`, which the detail names. A declared `Content-Length` over it is answered before `100 Continue`, so a client that waits for it never sends the body; a chunked body over it is answered as it arrives. The connection closes. A `Form` with more fields than `MaxFields`, or an upload with more parts than `MaxParts`, is also a 413 with its own detail (`request body has too many fields`, `the upload has more parts than this route allows`).
+- **413, `request body too large: this route reads at most N bytes`.** The body is over the route's `MaxBody`, which the detail names. A declared `Content-Length` over it is answered before `100 Continue`, so a client that waits for it never sends the body; a chunked body over it is answered as it arrives. The connection closes. A urlencoded `Form` with more fields than `MaxFields`, or an upload with more parts than `MaxParts`, is also a 413 with its own detail (`request body has too many fields`, `the upload has more parts than this route allows`).
 - **408, `request body too slow`.** The body did not arrive within the route's `BodyTimeout`; a client that sends a byte a second is caught here. The connection closes.
 - **431, `request head too large` or `too many header fields`.** The head is over `MaxHead`, or has more than `MaxFields` fields. The connection closes.
 - **503 with `Retry-After: 5`.** The upload route already has `MaxInFlight` uploads running, answered after the head and before `100 Continue`, so the client never sends the body. The connection closes.
@@ -154,7 +154,7 @@ slog.Info("reports", "running", s.Running, "waiting", s.Waiting, "shed", s.ShedF
 
 **A request that leaves gives its place back.** When the client disconnects while its request waits, or a [`Timeout`](./first-party-middleware.md#cutting-off-a-slow-handler) outside the limiter passes, the request leaves the backlog and takes no slot; it is not counted as shed. A handler that panics or returns an error releases its slot. When [Shutdown](./deploying.md) begins (after `WithShutdownDelay` has served for its length), the requests waiting are refused at once with a 503 and `Retry-After` so their clients retry elsewhere, and the ones running finish.
 
-**What it does not count.** A `Stream` or `SSE` that a handler returns runs after the middleware has returned, so the limit bounds the time to produce it and not its life. The limit is by request, not by cost, and not by client. A limiter belongs to one app. An `Upload` route may carry both this and [`MaxInFlight`](../reference/input.md#maxinflight): `MaxInFlight` refuses at once, before `100 Continue`, so the client never sends the body, and this one bounds the handler's work.
+**What it does not count.** A `Stream` or `Events` that a handler returns runs after the middleware has returned, so the limit bounds the time to produce it and not its life. The limit is by request, not by cost, and not by client. A limiter belongs to one app. An `Upload` route may carry both this and [`MaxInFlight`](../reference/input.md#maxinflight): `MaxInFlight` refuses at once, before `100 Continue`, so the client never sends the body, and this one bounds the handler's work.
 
 ## Timeouts
 

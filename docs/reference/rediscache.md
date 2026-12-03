@@ -18,6 +18,7 @@ What to know before using it:
 - **An entry is a hash of `e`, its end in microseconds on the app's clock, and `d`, its bytes.** The TTL only frees the space: an entry is judged by `e` against `bites.Now(ctx)`, so a test that moves a clock moves it and a Redis whose clock drifts does not disagree with the application.
 - **Keys are written as the `Cache` gives them**, its `Prefix` first, so they can be read and deleted with `redis-cli`. They are not hashed: never put an email or a secret in a key.
 - **One key a script**, so a cluster spreads the cache over its shards.
+- **A lock is one script at each step**: `DeleteIf` deletes and `ExtendIf` moves `e` and the TTL of a hash only when `e` is after now and `d` is the token, so a holder whose ttl ended neither removes nor extends the next holder's lock, nor brings its own back (`specs/cache-lock`).
 - **Redis must not evict** keys that hold locks or counters: a server with `maxmemory-policy allkeys-lru` deletes them early, and a restart without persistence or a failover to a replica that was behind loses them, so a holder keeps working while another takes the lock.
 - Measured against Redis 7 over loopback, a `Get` is about 15 µs and 15 allocations (go-redis); a network adds its round trip.
 

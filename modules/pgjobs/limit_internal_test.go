@@ -17,8 +17,8 @@ import (
 func TestAClaimThatWaitsForAnotherClaimOfTheQueueCountsTheJobsItTook(t *testing.T) {
 	c, pool := pauseWorld(t)
 	ctx := context.Background()
-	k := Register(c, "upload", func(context.Context, Job[struct{}]) error { return nil }, KindOptions{MaxRunningPerKey: 1})
-	if _, err := k.Enqueue(ctx, pool, struct{}{}, EnqueueOptions{ConcurrencyKey: "alice"}); err != nil {
+	k := c.Kind("upload", func(context.Context, Job[struct{}]) error { return nil }, KindOptions{MaxRunningPerKey: 1})
+	if _, err := k.Enqueue(ctx, pool, struct{}{}, EnqueueOptions{LimitKey: "alice"}); err != nil {
 		t.Fatal(err)
 	}
 	tx, err := pool.Begin(ctx)
@@ -41,7 +41,7 @@ func TestAClaimThatWaitsForAnotherClaimOfTheQueueCountsTheJobsItTook(t *testing.
 	if rows.Err() != nil || took != 1 {
 		t.Fatalf("the first claim took %d jobs of alice (%v), want 1", took, rows.Err())
 	}
-	if _, err := k.Enqueue(ctx, pool, struct{}{}, EnqueueOptions{ConcurrencyKey: "alice", Priority: 10}); err != nil {
+	if _, err := k.Enqueue(ctx, pool, struct{}{}, EnqueueOptions{LimitKey: "alice", Priority: 10}); err != nil {
 		t.Fatal(err)
 	}
 	got := make(chan int, 1)

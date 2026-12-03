@@ -226,6 +226,27 @@ func (m *Memory) DeleteIf(ctx context.Context, key string, value []byte) (bool, 
 	return true, nil
 }
 
+// ExtendIf makes key's live entry end ttl from now when it holds exactly value; see
+// Store.ExtendIf.
+func (m *Memory) ExtendIf(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error) {
+	if err := m.check(ctx, key, nil, ttl); err != nil {
+		return false, err
+	}
+	now := bites.Now(ctx)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	el, e := m.live(key, now) // an entry that ended is never revived
+	if e == nil {
+		return false, nil
+	}
+	if !bytes.Equal(e.value, value) {
+		return false, nil // another holder's token
+	}
+	e.expires = now.Add(ttl)
+	m.order.MoveToFront(el)
+	return true, nil
+}
+
 // Increment adds delta to the integer under key; see Store.Increment.
 func (m *Memory) Increment(ctx context.Context, key string, delta int64, ttl time.Duration) (int64, error) {
 	if err := m.check(ctx, key, nil, ttl); err != nil {

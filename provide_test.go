@@ -174,7 +174,7 @@ func TestAProviderOfAGroupCoversItsRoutesAndNotTheRoutesOutsideIt(t *testing.T) 
 		a.Group("/in").Provide(sessionFromHeader(nil))
 		a.Get("/out", echo[struct{ Session Session }])
 	})
-	if !strings.Contains(got, "GET /out: struct { Session bites_test.Session }.Session is not a section (Path, Query, Header, Cookie or Body), and no Provider of Session covers this route") {
+	if !strings.Contains(got, "GET /out: struct { Session bites_test.Session }.Session is not a section (Path, Query, Header, Cookie, Form or Body), and no Provider of Session covers this route") {
 		t.Fatalf("a route outside the group: %q", got)
 	}
 }
@@ -290,15 +290,15 @@ func TestAStreamOfARouteWithProvidersSeesTheProvidedValuesAfterTheProvidersHaveR
 	srv := start(t, func(app *bites.App) {
 		app.Provide(sessionFromHeader(nil))
 		app.Provide(callerFromSession)
-		app.Get("/me", func(_ context.Context, in Me) (bites.SSE, error) {
-			return bites.SSE{Func: func(_ context.Context, e bites.EventWriter) error {
+		app.Get("/me", func(_ context.Context, in Me) (bites.Events[string], error) {
+			return bites.Events[string]{Send: func(_ context.Context, e bites.EventSender[string]) error {
 				deep(500) // the stack of the Providers' steps is gone; grow it over where they were
-				return e.Send(bites.Event{Data: in.Caller.Name})
+				return e.Send(in.Caller.Name)
 			}}, nil
 		})
 	})
 	r := srv.Do(withAuth("ada"))
-	if r.Status != 200 || r.Text() != "data: user-ada\n\n" {
+	if r.Status != 200 || r.Text() != "data: \"user-ada\"\n\n" {
 		t.Fatalf("%d %q", r.Status, r.Text())
 	}
 	wantProblem(t, srv.Do(bitetest.Request{Method: "GET", Target: "/me"}), 401, `{"title":"Unauthorized","status":401,"detail":"no session"}`)
@@ -442,20 +442,20 @@ func TestAProviderReadsATicketFromTheQueryOfAWebSocketAndAnEventStreamRoute(t *t
 		app.Get("/feed", func(_ context.Context, in struct {
 			V     viewer
 			Query struct{ Since bites.Opt[int64] }
-		}) (bites.SSE, error) {
-			return bites.SSE{Func: func(ctx context.Context, e bites.EventWriter) error {
-				return e.Send(bites.Event{Data: in.V.Name})
+		}) (bites.Events[string], error) {
+			return bites.Events[string]{Send: func(ctx context.Context, e bites.EventSender[string]) error {
+				return e.Send(in.V.Name)
 			}}, nil
 		}, bites.RejectUnknownQueryKeys())
-		app.WebSocket("/ws", func(_ context.Context, in struct{ V viewer }, _ *bites.Socket[string]) (bites.Inbox[struct{}], error) {
-			return bites.Inbox[struct{}]{}, nil
+		app.WebSocket("/ws", func(_ context.Context, in struct{ V viewer }, _ *bites.Socket[string]) (bites.Inbox[string, struct{}], error) {
+			return bites.Inbox[string, struct{}]{}, nil
 		})
 	})
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/feed?since=3"}); r.Status != 401 {
 		t.Fatalf("no ticket: %d %s", r.Status, r.Text())
 	}
 	ev := srv.OpenEvents(bitetest.Request{Target: "/feed?ticket=good&since=3"}).Next()
-	if ev.Data != "ada" {
+	if ev.Data != `"ada"` {
 		t.Fatalf("a ticket, and a strict query that lets the Provider's key through: %+v", ev)
 	}
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/feed?ticket=good&other=1"}); r.Status != 400 || !strings.Contains(r.Text(), "query.other") {

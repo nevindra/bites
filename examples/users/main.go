@@ -42,6 +42,7 @@ type User struct {
 type Users struct {
 	mu   sync.Mutex
 	byID map[int64]User
+	show bites.Route[GetUser] // the route of one user, which Create's Location is built from (ADR 0107)
 }
 
 func (u *Users) Get(ctx context.Context, in GetUser) (User, error) {
@@ -61,18 +62,7 @@ func (u *Users) Create(ctx context.Context, in CreateUser) (bites.Created[User],
 	id := int64(len(u.byID) + 1)
 	user := User{ID: id, Name: in.Body.Name, Email: in.Body.Email.Or("")}
 	u.byID[id] = user
-	return bites.Created[User]{Body: user, Location: "/users/" + itoa(id)}, nil
-}
-
-func itoa(n int64) string {
-	if n == 0 {
-		return "0"
-	}
-	var b []byte
-	for ; n > 0; n /= 10 {
-		b = append([]byte{byte('0' + n%10)}, b...)
-	}
-	return string(b)
+	return bites.CreatedAt(u.show, user, func(in *GetUser) { in.Path.ID = id }), nil
 }
 
 // newApp builds the app without serving it, so a test can build the router (ADR 0007).
@@ -83,8 +73,8 @@ func newApp() *bites.App {
 	app.Public()
 	users := &Users{byID: map[int64]User{1: {ID: 1, Name: "Ada"}}}
 
-	app.Get("/users/{id}", users.Get)
-	app.Post("/users", users.Create, bites.SetsLocation())
+	users.show = app.Get("/users/{id}", users.Get)
+	app.Post("/users", users.Create)
 	return app
 }
 

@@ -3,7 +3,6 @@ package wire
 import (
 	"fmt"
 	"reflect"
-	"strings"
 )
 
 // Opt is a value that may be absent (ADR 0041). The zero Opt is absent, so a request that
@@ -151,8 +150,8 @@ var (
 	nullNamePart = "Null["
 )
 
-// PresenceOf reports whether t is an Opt or a Null (or the public package's alias of one, which
-// is the same type), its element type T, and the byte offsets of the value and of the flag
+// PresenceOf reports whether t is an Opt or a Null of the root package (or this package's twin of
+// one, see PublicPath), its element type T, and the byte offsets of the value and of the flag
 // inside the struct. A decoder compiled at Registration uses the offsets with unsafe to fill
 // the value and set the flag without exported fields and without a reflect call per request.
 // For any other type it returns None and zeros.
@@ -160,13 +159,10 @@ var (
 // The type is recognised by package path and instantiated name: a generic type has no
 // reflect-visible origin, and a struct of the same shape in another package must not match.
 func PresenceOf(t reflect.Type) (kind PresenceKind, elem reflect.Type, valueOff, flagOff uintptr) {
-	if t == nil || t.Kind() != reflect.Struct || t.PkgPath() != wirePkgPath || t.NumField() != 2 {
-		return None, nil, 0, 0
-	}
 	switch {
-	case strings.HasPrefix(t.Name(), optNamePart):
+	case isPresenceStruct(t, optNamePart):
 		kind = Optional
-	case strings.HasPrefix(t.Name(), nullNamePart):
+	case isPresenceStruct(t, nullNamePart):
 		kind = Nullable
 	default:
 		return None, nil, 0, 0

@@ -6,8 +6,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/modules/pgjobs"
+	"github.com/nevindra/bites/realtime"
 )
 
 // pgNotifier is a pgjobs.Notifier made of LISTEN and pg_notify, so the tests of this module need no
@@ -31,7 +31,7 @@ func (n *pgNotifier) PublishTx(ctx context.Context, tx interface {
 	return err
 }
 
-func (n *pgNotifier) Subscribe(name string, s bites.Subscriber) func() {
+func (n *pgNotifier) Subscribe(name string, s realtime.Subscriber) func() {
 	ctx, cancel := context.WithCancel(context.Background())
 	conn, err := pgx.ConnectConfig(ctx, n.cfg.Copy())
 	if err == nil {

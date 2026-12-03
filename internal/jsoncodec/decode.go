@@ -152,7 +152,7 @@ func (c *dcompiler) compileValue(t reflect.Type, path string, inField bool) (*dn
 	if c.opt.Binary != nil && c.opt.Binary(t) {
 		return &dnode{kind: dDelegate, typ: t, delMsg: msgValid}, nil
 	}
-	switch t {
+	switch wire.Canonical(t) {
 	case timeType:
 		return &dnode{kind: dTime, typ: t}, nil
 	case uuidType:
@@ -180,7 +180,9 @@ func (c *dcompiler) compileValue(t reflect.Type, path string, inField bool) (*dn
 	if t.Kind() == reflect.Interface {
 		return nil, refusal(path, "a field of interface type cannot be decoded")
 	}
-	if wire.CSVOf(t) {
+	if csv, err := wire.CSVOf(t); err != nil {
+		return nil, refusal(path, "%v", err)
+	} else if csv {
 		return nil, refusal(path, "%s is a comma-separated list, which only a Query or a Header section reads; in JSON a list is an array, so use []%s", wire.PublicName(t), wire.PublicName(t.Elem()))
 	}
 	fr, err := wire.FormatRuleOf(t)
