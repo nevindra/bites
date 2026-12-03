@@ -186,7 +186,7 @@ The moment a route and its typed handler are added to the router, when their typ
 _Avoid_: mounting, binding
 
 **Refusal**:
-A Registration mistake answered by a panic with an exact message naming the route, the field and where it was registered; each has a row in the refusal table (`refusal_test.go`) that holds its message like any other output ([ADR 0007](docs/adr/0007-mistakes-are-refused-at-registration.md)).
+A Registration mistake answered by a panic with an exact message naming the route, the field and where it was registered; each has a row in the refusal table (the `refusal_*_test.go` files, one per area) that holds its message like any other output ([ADR 0007](docs/adr/0007-mistakes-are-refused-at-registration.md)).
 _Avoid_: validation error (that is a client's 400), startup check
 
 **Problem+json**:

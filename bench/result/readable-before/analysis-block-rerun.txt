@@ -1,0 +1,11 @@
+run: {'date': '2026-12-03T22:13:51+07:00', 'nilo_go_commit': '7f6480f', 'nilo_commit': 'v0.8.0-29-gbdb943b', 'go': 'go version go1.27.4 linux/amd64', 'huma': 'v2.40.0', 'fib': 'v1.6.0', 'rounds': 3, 'conns': 256, 'dur': '10s'}
+
+## block: GET /block (10 ms sleep), 1,000 connections
+| server | runs | req/s | p50 us | p99 us | p999 us | errors | peak RSS MB (sampled) | peak RSS MB (VmHWM) |
+|---|---|---|---|---|---|---|---|---|
+| bites | 3 | 88854 [85289-91246] | 10982 [10842-11118] | 15374 [12818-20398] | 19252 [13718-27069] | 0 | 43.6 [43.0-44.2] | 44.1 [42.7-44.9] |
+
+## binary size (stripped; Go: -trimpath -ldflags '-s -w', Zig: ReleaseFast strip)
+| server | bytes | MB |
+|---|---|---|
+| bites | 10293511 | 10.29 |

@@ -226,7 +226,7 @@ Idle memory is heap plus stack per connection. Full runs, spreads and method: [`
 
 ## How it is verified
 
-- **Every refusal has a row.** Each way to misuse a route is a test that checks the exact message an agent or a person will read ([`refusal_test.go`](refusal_test.go), [ADR 0007](docs/adr/0007-mistakes-are-refused-at-registration.md)).
+- **Every refusal has a row.** Each way to misuse a route is a test that checks the exact message an agent or a person will read (the `refusal_*_test.go` files, one per area, [ADR 0007](docs/adr/0007-mistakes-are-refused-at-registration.md)).
 - **The budgets are tests.** Allocations per request and memory per idle connection fail the build when they rise without a stated reason ([ADR 0003](docs/adr/0003-the-trade-budget.md)).
 - **The parsers are fuzzed.** The HTTP/1.1 parser, the JSON codec (against `encoding/json/v2`), WebSocket frames, multipart and the PROXY protocol each have fuzz targets.
 - **The rules several actors keep are model-checked.** The job queue's lease, pause and per-key limit, the migration runner, idempotency keys, the concurrency limiter, cron across instances and the cache lock each have a TLA+ spec. Each spec is calibrated on bugs planted on purpose, and the real code is held to it by conformance tests and by mutations that put each bug back ([`specs/`](specs/README.md), [ADR 0096](docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).

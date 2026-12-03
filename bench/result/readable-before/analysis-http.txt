@@ -1,0 +1,31 @@
+run: {'date': '2026-12-03T22:06:42+07:00', 'nilo_go_commit': '7f6480f', 'nilo_commit': 'v0.8.0-29-gbdb943b', 'go': 'go version go1.27.4 linux/amd64', 'huma': 'v2.40.0', 'fib': 'v1.6.0', 'rounds': 3, 'conns': 256, 'dur': '10s'}
+
+## allocations per request (POST /users/{id}, one connection, server mallocs delta)
+| server | runs | allocs/req | bytes/req |
+|---|---|---|---|
+| bites | 3 | 2.00 [2.00-2.00] | 304 [304-304] |
+
+## load: GET /users/{id}
+| server | runs | req/s | server CPU ns/req | p50 us | p99 us | p999 us | errors | peak RSS MB |
+|---|---|---|---|---|---|---|---|---|
+| bites | 3 | 918486 [914401-921055] | 2884 [2883-2887] | 256 [256-256] | 802 [789-818] | 1635 [1474-1836] | 0 | 27.1 [25.7-27.9] |
+
+## load: POST /users/{id}?page&expand with JSON body
+| server | runs | req/s | server CPU ns/req | p50 us | p99 us | p999 us | errors | peak RSS MB |
+|---|---|---|---|---|---|---|---|---|
+| bites | 3 | 801503 [759367-824280] | 3427 [3398-3473] | 287 [285-290] | 975 [874-1164] | 2700 [1559-4813] | 0 | 26.9 [25.7-27.7] |
+
+## block: GET /block (10 ms sleep), 1,000 connections
+| server | runs | req/s | p50 us | p99 us | p999 us | errors | peak RSS MB (sampled) | peak RSS MB (VmHWM) |
+|---|---|---|---|---|---|---|---|---|
+| bites | 3 | 60122 [0-90649] | 7326 [0-11063] | 8448 [0-12752] | 9263 [0-13973] | 1000 | 45.3 [45.2-45.3] | 29.9 [-0.0-44.9] |
+
+## idle memory per connection, each served one request, bytes (marginal n1 to n2)
+| server | runs | RSS marginal | heap+stack marginal | RSS avg 0 to n1 | goroutines @n2 | failed conns |
+|---|---|---|---|---|---|---|
+| bites | 3 | 276 [25-539] | 931 [927-934] | 15295 [14985-15453] | 4 [4-4] | 0 |
+
+## binary size (stripped; Go: -trimpath -ldflags '-s -w', Zig: ReleaseFast strip)
+| server | bytes | MB |
+|---|---|---|
+| bites | 10293511 | 10.29 |

@@ -1,0 +1,23 @@
+ 22:05:21 up 14:01,  1 user,  load average: 2.05, 1.11, 0.99
+root exit 1
+brotli exit 0
+cache exit 0
+config exit 0
+docsui exit 0
+httpclient exit 0
+jwt exit 0
+natsbroker exit 0
+otel exit 0
+password exit 0
+pg exit 0
+pgcache exit 0
+pgjobs exit 0
+pgmigrate exit 0
+pgnotify exit 0
+pgratelimit exit 0
+pgsession exit 0
+rediscache exit 0
+redisratelimit exit 0
+redissession exit 0
+storage exit 0
+zstd exit 0

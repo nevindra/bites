@@ -1,0 +1,102 @@
+package bites_test
+
+import (
+	"testing"
+	"time"
+
+	"github.com/nevindra/bites"
+)
+
+// The rows of the refusal table of ADR 0007 for Services, Workers, Every and Cron. The harness
+// (here, at, the runner and the shared fixtures) is refusal_test.go.
+
+func TestEveryMistakeInAServiceOrATaskIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testing.T) {
+	runRefusals(t, "refusal_task_test.go", []refusal{
+		{"a Service with no name is refused", func(a *bites.App) { here(); a.Service(bites.Service{Stop: svcNoop}) },
+			"app: Service has no name: set Service.Name, the word the log and the errors call this service by", false},
+		{"a Service whose name has a space is refused", func(a *bites.App) { here(); a.Service(bites.Service{Name: "order db", Stop: svcNoop}) },
+			"app: Service has no name: set Service.Name, the word the log and the errors call this service by", false},
+		{"a Service whose name has a quote is refused", func(a *bites.App) { here(); a.Service(bites.Service{Name: `a"b`, Stop: svcNoop}) },
+			"app: Service has no name: set Service.Name, the word the log and the errors call this service by", false},
+		{"a Service with no function is refused", func(a *bites.App) { here(); a.Service(bites.Service{Name: "queue"}) },
+			`app: Service "queue" has no Start, BeforeShutdown or Stop: a service with nothing to run is a mistake; set at least one of them`, false},
+		{"a Service registered twice is refused naming both places", func(a *bites.App) {
+			a.Service(atFirst(bites.Service{Name: "queue", Stop: svcNoop}))
+			a.Service(at(bites.Service{Name: "queue", Stop: svcNoop}))
+		},
+			`app: Service "queue" is registered twice, first at refusal_task_test.go:%[2]d: a name is one service; give the second its own name` + "\n\tregistered at refusal_task_test.go:%[1]d", true},
+		{"a Service registered after the app started serving is refused", func(a *bites.App) {
+			bites.StartForTest(a)
+			here()
+			a.Service(bites.Service{Name: "queue", Stop: svcNoop})
+		},
+			`app: Service "queue" registered at refusal_task_test.go:%d after the app started serving: services can be added only before it does`, true},
+		{"WithServiceTimeout of zero is refused", func(*bites.App) { here(); bites.New(bites.WithServiceTimeout(0)) },
+			"app: WithServiceTimeout(0) is not a time to wait: give a positive duration, or leave it out for 30s", false},
+		{"a negative WithServiceTimeout is refused", func(*bites.App) { here(); bites.New(bites.WithServiceTimeout(-time.Second)) },
+			"app: WithServiceTimeout(-1s) is not a time to wait: give a positive duration, or leave it out for 30s", false},
+		{"WithServiceTimeout given twice is refused", func(*bites.App) {
+			bites.New(bites.WithServiceTimeout(time.Second), bites.WithServiceTimeout(at(2*time.Second)))
+		},
+			"app: WithServiceTimeout is given twice", false},
+		{"a Worker with no name is refused", func(*bites.App) { here(); bites.Worker("", svcNoop) },
+			`bites.Worker: the name is empty or has a space, a quote or a control character: give the word the log and the errors call this worker by, such as "mail-sender"`, false},
+		{"a Worker whose name has a space is refused", func(*bites.App) { here(); bites.Worker("mail sender", svcNoop) },
+			`bites.Worker: the name is empty or has a space, a quote or a control character: give the word the log and the errors call this worker by, such as "mail-sender"`, false},
+		{"a Worker with a nil run is refused", func(*bites.App) { here(); bites.Worker("mail", nil) },
+			`bites.Worker("mail"): run is nil: give the function the worker runs until its ctx is cancelled`, false},
+		{"an Every with no name is refused", func(*bites.App) { here(); bites.Every("", time.Minute, svcNoop) },
+			`bites.Every: the name is empty or has a space, a quote or a control character: give the word the log and the errors call this job by, such as "purge-deleted"`, false},
+		{"an Every with a nil fn is refused", func(*bites.App) { here(); bites.Every("purge", time.Minute, nil) },
+			`bites.Every("purge"): fn is nil: give the function called once every interval`, false},
+		{"an Every with an interval of zero is refused", func(*bites.App) { here(); bites.Every("purge", 0, svcNoop) },
+			`bites.Every("purge"): the interval 0 is not a time between calls: give a positive duration, such as time.Minute`, false},
+		{"an Every with a negative interval is refused", func(*bites.App) { here(); bites.Every("purge", -time.Second, svcNoop) },
+			`bites.Every("purge"): the interval -1s is not a time between calls: give a positive duration, such as time.Minute`, false},
+		{"an Every given two options values is refused", func(*bites.App) {
+			here()
+			bites.Every("purge", time.Minute, svcNoop, bites.EveryOptions{}, bites.EveryOptions{AtStart: true})
+		},
+			`bites.Every("purge"): 2 options values were given; give one EveryOptions`, false},
+		{"a Cron with no name is refused", func(*bites.App) { here(); bites.Cron("", "CRON_TZ=UTC @daily", svcNoop) },
+			`bites.Cron: the name is empty or has a space, a quote or a control character: give the word the log and the errors call this job by, such as "nightly-report"`, false},
+		{"a Cron with a nil fn is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC @daily", nil) },
+			`bites.Cron("report"): fn is nil: give the function called at each time of the schedule`, false},
+		{"a Cron whose spec names no time zone is refused showing the spec with one", func(*bites.App) { here(); bites.Cron("report", "30 2 * * *", svcNoop) },
+			`bites.Cron("report"): spec "30 2 * * *" is not a schedule: it names no time zone: start it with one, such as "CRON_TZ=Asia/Jakarta 30 2 * * *" or "CRON_TZ=UTC 30 2 * * *"; a zone is never assumed, because the machine's own is a different schedule on another machine`, false},
+		{"a Cron in Local is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=Local @daily", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=Local @daily" is not a schedule: the time zone is Local, the machine's own: two machines of one app would run the job at different times; name the place, such as "CRON_TZ=Asia/Jakarta @daily", or UTC`, false},
+		{"a Cron with an empty time zone is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ= @daily", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ= @daily" is not a schedule: the time zone after CRON_TZ= is empty: name a place, such as "CRON_TZ=Asia/Jakarta @daily", or UTC`, false},
+		{"a Cron with a time zone that does not load is refused naming zoneinfo", func(*bites.App) { here(); bites.Cron("report", "TZ=Mars/Olympus @daily", svcNoop) },
+			`bites.Cron("report"): spec "TZ=Mars/Olympus @daily" is not a schedule: the time zone "Mars/Olympus" cannot be loaded (unknown time zone Mars/Olympus): check its spelling against the IANA names, such as Asia/Jakarta; if it is spelled right the machine has no zoneinfo, so import _ "time/tzdata" in the main package or build with -tags timetzdata`, false},
+		{"a Cron with an empty spec is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC" is not a schedule: the spec is empty: give five fields (minute hour day-of-month month day-of-week) such as "30 2 * * *", or a shortcut such as "@daily"`, false},
+		{"a Cron with four fields is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC 0 9 * *", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC 0 9 * *" is not a schedule: it has 4 fields, want 5 (minute hour day-of-month month day-of-week)`, false},
+		{"a Cron with a seconds field is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC 0 0 9 * * *", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC 0 0 9 * * *" is not a schedule: it has 6 fields, want 5 (minute hour day-of-month month day-of-week): a sixth field for seconds is not supported, the smallest step is a minute; use bites.Every for a shorter interval`, false},
+		{"a Cron with an hour out of range is refused naming the field", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC 0 25 * * *", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC 0 25 * * *" is not a schedule: hour "25": 25 is outside 0-23`, false},
+		{"a Cron with a step of zero is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC */0 * * * *", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC */0 * * * *" is not a schedule: minute "*/0": the step: a step of 0 does nothing: give 1 or more`, false},
+		{"a Cron with a step on a single number is refused with the range to write", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC 5/15 * * * *", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC 5/15 * * * *" is not a schedule: minute "5/15": a step needs a range or *: write 5-59/15`, false},
+		{"a Cron with a range that runs backwards is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC 0 22-2 * * *", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC 0 22-2 * * *" is not a schedule: hour "22-2": the range 22-2 runs backwards: write it as two ranges, such as 22-23,0-2`, false},
+		{"a Cron with a month that is not a name is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC 0 0 1 july *", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC 0 0 1 july *" is not a schedule: month "july": "july" is not a number or a three-letter name such as "feb"`, false},
+		{"a Cron with ? is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC 0 0 ? * *", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC 0 0 ? * *" is not a schedule: day of month "?": ? is not supported: write * for any value`, false},
+		{"a Cron with L is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC 0 0 L * *", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC 0 0 L * *" is not a schedule: day of month "L": "L" is not supported: the last day, the nearest weekday and the nth weekday are not part of the syntax`, false},
+		{"a Cron with @every is refused pointing at Every", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC @every 5m", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC @every 5m" is not a schedule: @every is not a cron spec: an interval is bites.Every(name, interval, fn), which has no clock time to line up and so cannot share one run between instances`, false},
+		{"a Cron with @reboot is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC @reboot", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC @reboot" is not a schedule: @reboot is not supported: a job at start is bites.EveryOptions{AtStart: true} on bites.Every, or a bites.Service Start`, false},
+		{"a Cron with an unknown shortcut is refused listing the shortcuts", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC @fortnightly", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC @fortnightly" is not a schedule: "@fortnightly" is not a shortcut: the shortcuts are @yearly, @annually, @monthly, @weekly, @daily, @midnight and @hourly, each alone`, false},
+		{"a Cron that never matches a date is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC 0 0 31 2 *", svcNoop) },
+			`bites.Cron("report"): spec "CRON_TZ=UTC 0 0 31 2 *" is not a schedule: it never matches a date: day 31 is not in month 2, so no day of any year qualifies; check the day-of-month and month fields`, false},
+	})
+}

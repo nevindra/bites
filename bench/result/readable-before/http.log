@@ -1,0 +1,1016 @@
+round 1: allocs bites
+round 1: get bites
+round 1: post bites
+round 1: block bites
+round 1: idle bites
+round 2: allocs bites
+round 2: get bites
+round 2: post bites
+round 2: block bites
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:40576->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.4:49332->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.2:40588->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.5:44820->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:49356->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:40634->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:40646->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:40650->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:33188->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:44754->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:44762->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.4:49280->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:44778->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.3:33236->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.4:49296->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:33242->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:40452->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:33100->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:33138->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:40496->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:33172->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.4:49232->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:44496->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.2:40318->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.4:49038->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:32836->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.5:44458->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.3:32848->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:60924->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:48838->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:48866->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:48884->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:48886->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.2:40158->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.2:40160->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:40170->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.5:44396->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:48922->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.3:60786->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:44154->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.5:44156->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.5:44158->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:39986->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:40008->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:48700->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:60846->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.5:44196->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.5:44206->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.4:48724->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.4:48738->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:40030->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:60880->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:40068->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:60886->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.3:60894->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.3:60904->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.4:48778->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:60918->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:48792->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:40188->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.3:32988->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:49056->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:32952->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.5:44530->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.5:44536->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:49098->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:44576->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.2:40414->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:44590->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.5:44588->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.4:49142->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:33046->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.5:44620->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.2:40440->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.3:33066->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:39516->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.5:43690->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:39520->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:48198->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.5:43720->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:39554->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:39598->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:43766->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:60466->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.4:48258->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.3:60468->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:39628->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:39656->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:48326->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:39678->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:48356->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.3:60536->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:60514->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:47868->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.2:39238->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.5:43360->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:39250->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.3:60090->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:47878->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:39290->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:43386->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:43414->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.3:60152->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.3:60156->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:60170->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:43450->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:43454->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.3:60204->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.4:47950->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.3:60218->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:43462->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:43476->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.5:43492->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:39368->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.5:43866->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:43884->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:43590->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.2:39418->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:39448->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:60318->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:48078->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:39462->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:43652->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:39478->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:48124->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:39502->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.4:47572->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:47588->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:38924->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:43108->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:59876->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:47678->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:39050->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:47714->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:59924->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:43186->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:47746->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.2:39124->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:59956->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:59968->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:47784->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.5:43244->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:43268->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:39178->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:47834->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.2:39216->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.4:47836->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:60068->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:47278->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.4:47280->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:42804->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:59492->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:59394->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:38584->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:47220->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:42694->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:38612->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.2:38598->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.2:38618->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:47360->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.4:47368->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.3:59564->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.3:59422->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:42876->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.5:42860->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.4:47244->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.4:47382->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:42724->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:42898->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:38800->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.2:38654->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:38816->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.3:59602->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.4:47412->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.3:60250->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.3:60282->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:47422->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:39406->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:43530->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.5:43564->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.4:48028->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:48530->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:60592->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:38854->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.4:48432->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:47484->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:59708->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: read tcp 127.0.0.5:42998->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.4:47512->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:38904->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:43048->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:60712->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:48460->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.5:43944->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:60654->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.4:48616->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:60760->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.2:39948->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: read tcp 127.0.0.3:60660->127.0.0.1:19001: read: connection reset by peer
+read: read tcp 127.0.0.4:48516->127.0.0.1:19001: read: connection reset by peer
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+read: EOF
+round 2: idle bites
+round 3: allocs bites
+round 3: get bites
+round 3: post bites
+round 3: block bites
+round 3: idle bites
+done, raw runs in /tmp/claude-1000/-home-nezhifi-Development-bites/8baff2d9-26d9-4e0f-bac1-8f03c2569125/scratchpad/0b-out/http; python3 /tmp/claude-1000/-home-nezhifi-Development-bites/8baff2d9-26d9-4e0f-bac1-8f03c2569125/scratchpad/wt-0b/bench/analyze.py /tmp/claude-1000/-home-nezhifi-Development-bites/8baff2d9-26d9-4e0f-bac1-8f03c2569125/scratchpad/0b-out/http
