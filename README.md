@@ -141,10 +141,12 @@ bites new -auth example.com/notes
 | [`modules/pgnotify`](modules/pgnotify/), [`modules/natsbroker`](modules/natsbroker/) | a Topic across instances over Postgres `LISTEN`/`NOTIFY` or NATS |
 | [`modules/pgsession`](modules/pgsession/), [`modules/redissession`](modules/redissession/) | sessions in Postgres or Redis, revocable by owner |
 | [`modules/pgratelimit`](modules/pgratelimit/), [`modules/redisratelimit`](modules/redisratelimit/) | rate limits shared by every instance |
+| [`modules/cache`](modules/cache/), [`modules/pgcache`](modules/pgcache/), [`modules/rediscache`](modules/rediscache/) | an application cache and atomic locks: typed values, `Remember` once per key, counters, locks held to a spec, over memory, Postgres or Redis |
 | [`modules/pgjobs`](modules/pgjobs/) | background jobs in Postgres: enqueued in a transaction, retried, periodic |
 | [`modules/pgmigrate`](modules/pgmigrate/) | the migrations of the application and of the modules' tables, applied once for all instances (the types are the core's `migrate`) |
 | [`modules/pg`](modules/pg/) | SQL written by hand, declared once and checked against Postgres before the first request, read into structs by name, with transactions, 404/409/422 answers and pages |
 | [`modules/httpclient`](modules/httpclient/) | an outbound HTTP client whose every failure says whether the request was sent, with opt-in bounded retries |
+| [`modules/storage`](modules/storage/) | files behind one interface: a directory, S3-compatible stores (S3, R2, MinIO) and memory, with temporary URLs for download and direct upload |
 
 Each module has its own `go.mod`, so the core stays dependency-free.
 

@@ -377,7 +377,7 @@ A `JobLock` with one method, `Claim`, that says whether this instance is the one
 _Avoid_: mutex, distributed lock, lease
 
 **Job**:
-One piece of work kept in Postgres by the `pgjobs` module until it has run: a row with its Job kind, its arguments as JSON, its state (available, running, completed, failed, cancelled), its attempts and its last error. It is enqueued in the transaction of the write it belongs to, so it exists exactly when that write does, and it runs at least once ([ADR 0095](docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md)). A Cron job keeps nothing; a Job is kept.
+One piece of work kept in Postgres by the `pgjobs` module until it has run: a row with its Job kind, its arguments as JSON, its state (available, running, completed, failed, cancelled), its attempts and its last error. It is enqueued in the transaction of the write it belongs to, so it exists exactly when that write does, and it runs at least once ([ADR 0095](docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md)). A Cron job keeps nothing; a Job is kept. A test reads the Jobs a handler enqueued and runs them on the real table with `pgjobstest.Enqueued` and `pgjobstest.RunDue`; there is no in-memory queue.
 _Avoid_: task, message, background job (a Worker is not one)
 
 **Job kind**:
@@ -442,6 +442,28 @@ _Avoid_: delivered, reached, written
 An outbound request whose repeat after it was sent does the work once, as `httpclient` reads it: one declared with `httpclient.Idempotent(ctx, true)`, one that carries an Idempotency key header, or a `GET`, `HEAD`, `OPTIONS` or `TRACE`; `PUT` and `DELETE` need the declaration. Only such a request is retried after it was sent.
 _Avoid_: safe request, replayable request (that is a body with `GetBody`), retryable request
 
+**Stray call**:
+A call of the code under test that no route of the `httpclienttest.Fake` it runs against matches, or that comes after the last reply of its route: it fails the test, naming the call and every route declared, and the fake never passes it to the network ([ADR 0097](docs/adr/0097-an-outbound-http-client-is-a-module-whose-every-failure-says-whether-the-request-was-sent.md)).
+_Avoid_: unexpected request, unmatched request, leaked call
+
+## Storing files
+
+**Store**:
+`storage.Store`: where an application keeps files, an interface of `Put`, `Open`, `Stat`, `Delete`, `Copy` and `List` that every disk keeps the same promises of; an object is named by a key and its content type is the type of the key's extension.
+_Avoid_: bucket (that is S3's), filesystem, blob store, Drive
+
+**Disk**:
+One implementation of a `Store`: `Local` (a directory), `S3` (an S3-compatible store: AWS, R2, MinIO) or `Memory` (for tests). A disk is a value the application makes and holds in a field, not a name looked up in a registry.
+_Avoid_: driver, adapter, backend, filesystem (Laravel's word for a disk)
+
+**Key**:
+The name of an object in a `Store`, `avatars/42.png`: 1 to 1024 bytes of UTF-8 whose `/`-separated parts are not empty and do not start with a dot, checked the same way by every disk and never changed. An application makes it from an id and an extension, never from a client's file name.
+_Avoid_: path, file name, object name, filename
+
+**Temporary URL**:
+An address a client uses against the store itself until it expires, from a `storage.Presigner`: `PresignGet` to download, `PresignPut` to upload exactly the size signed. On S3 a signed query string; on Local a bites signed URL of a route the application registers.
+_Avoid_: presigned URL (S3's word, kept for the method names), signed link, share link, upload token
+
 ## Migrations
 
 **Migration**:
@@ -455,7 +477,7 @@ _Avoid_: migration group, schema (for the set), plan
 ## Database
 
 **Declaration**:
-A statement of the `pg` module made once at package level, `pg.NewQuery[T]`, `pg.NewStatement`, `pg.NewTable[T]`, `pg.NewFeed[T]` or `pg.NewPage[T]`, recording the line that made it, which `pg.Check` prepares against the database and every error of the statement names.
+A statement of the `pg` module made once at package level, `pg.NewQuery[T]`, `pg.NewStatement`, `pg.NewTable[T]`, `pg.NewFeed[T]`, `pg.NewPage[T]` or their sorted forms, recording the line that made it, which `pg.Check` prepares against the database and every error of the statement names.
 _Avoid_: raw query, inline SQL, ORM, model, repository (for the declaration), query builder
 
 **Check (of declarations)**:
@@ -486,6 +508,18 @@ _Avoid_: page token, continuation token, bookmark
 A Declaration read by offset with its total counted in the same statement, `pg.NewPage`, answering `pg.Counted`, for a list a person pages through by number; bounded at an offset of 10000.
 _Avoid_: paginator, offset pagination (for the declaration)
 
+**Sort (of a list)**:
+The order a client chooses for a Feed or a Page from the columns its declaration allows, `pg.NewSortedFeed` and `pg.NewSortedPage`: a value of the Query section's own enum type, `name` ascending or `-name` descending, a 400 naming the field for any other, every order ending with a unique column.
+_Avoid_: order by (for what a client sends), sort key, sort parameter
+
+**Seed**:
+A `pg.SeedFunc`: a function that writes the rows a development database or a test starts from through Declarations, run by `pg.Seed` in one transaction and safe to run again, which `pgtest.CheckSeed` holds; the application calls it from a main of its own, since bites has no environment to refuse it in.
+_Avoid_: seeder, fixture (a test's rows are a Factory's), database seed file
+
+**Factory**:
+`pg.NewFactory(table, build)`: a function from a number to a valid row of a table, with overrides, that `Make`s a row or `Insert`s it, for a test or a seed; its values are deterministic, and a row another table must refer to is made first and given by an override.
+_Avoid_: fixture, fake, builder, generator
+
 ## Configuration
 
 **Setting**:
@@ -493,8 +527,12 @@ One value an application reads at start-up from outside its code (a listen addre
 _Avoid_: option (for a setting; an Option is what is given to `Load`), parameter, env var (for the setting itself)
 
 **Origin**:
-Where a setting is read from: a flag, the environment, a file or its default, tried in that order, the first that has it winning. The log and the error name the origin of each value.
+Where a setting is read from: a flag, the environment, a dotenv file, a file or its default, tried in that order, the first that has it winning. The log and the error name the origin of each value.
 _Avoid_: source (a Section is already the word for where a value of a request comes from), provider (a Provider is another thing)
+
+**Dotenv file**:
+A file of `NAME=value` lines read with `config.EnvFile` as an environment of its own: the variables under the prefix of `Env` are settings, named as in the process's environment, which wins over the file for a setting both have. Its syntax is a subset that refuses what it does not read, with the line number, and it expands no variable ([ADR 0080](docs/adr/0080-configuration-is-a-module-that-fills-a-typed-struct-from-flags-environment-and-files.md)).
+_Avoid_: env file (the Go name is `EnvFile`, the thing is a dotenv file), .env (a name, not the concept), environment file
 
 **Secret**:
 A setting of type `config.Secret`, whose text prints as `[redacted]` everywhere and is reached only by `Reveal()`. It has no flag, and may be read from a file named by the variable with the suffix `_FILE`.
@@ -651,3 +689,25 @@ _Avoid_: runner, listener func, server goroutine
 **Reference workload**:
 The application shape every design is judged against first: a JSON API over Postgres, with long-lived WebSockets.
 _Avoid_: benchmark, use case
+
+## Caching
+
+**Cache**:
+`cache.Cache`, typed JSON values with a lifetime, counters and locks over a Store, from the module `modules/cache`; every entry has a positive ttl and every limit is on by default ([ADR 0105](docs/adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md)).
+_Avoid_: cache store (that is the Store), memoizer, KV
+
+**Cache Store**:
+`cache.Store`, the six methods (`Get`, `Set`, `Add`, `Delete`, `DeleteIf`, `Increment`) a Cache keeps its bytes with, implemented by `cache.NewMemory`, `pgcache` and `rediscache` and held to its contract by `cachetest.TestStore`; it knows keys, bytes and time on the app's clock, and no types.
+_Avoid_: cache driver, backend, adapter
+
+**Remember**:
+`cache.Remember`, the one way to read a cached value or compute it on a miss: the function runs once per key at a time in the process, on a context no caller can cancel, and an error is not cached.
+_Avoid_: fetch, get-or-set, memoize, single flight (that is how it is done)
+
+**Stale window**:
+The time `cache.StaleFor` keeps an entry after its ttl: a caller that finds it gets the old value at once and one background refresh runs.
+_Avoid_: grace, soft ttl, stale-while-revalidate (that is the name of the technique)
+
+**Cache lock**:
+`cache.Lock`, a name one holder at a time has across instances, taken with a random token and a ttl and released only by that token; a lock that ended before `Release` is `ErrLockLost`. A lease, not a fence ([ADR 0105](docs/adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md), `specs/cache-lock`).
+_Avoid_: mutex (that is in-process), semaphore, distributed lock, Redlock

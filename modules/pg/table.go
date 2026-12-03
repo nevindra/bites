@@ -114,6 +114,11 @@ func (t *Table[T]) cached(kind byte, m uint64, build func() string) string {
 	}
 	s := build()
 	t.sqls.Store(key, s)
+	verb := ".Insert"
+	if kind == 'u' {
+		verb = ".Update"
+	}
+	noteSite(s, t.where+verb)
 	return s
 }
 

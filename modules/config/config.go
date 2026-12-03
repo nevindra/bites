@@ -6,7 +6,7 @@
 // Load reads no environment variable, no os.Args and no path by itself: the application passes
 // os.Environ(), os.Args[1:] and an fs.FS, so a test passes the values it wants and needs neither
 // t.Setenv nor the disk. A setting is read from the first origin that has it, in a fixed order:
-// flag, then environment, then file, then Defaults.
+// flag, then environment, then dotenv file (EnvFile), then file, then Defaults.
 //
 // A plain field is required, a bites.Opt[T] may be absent, and a struct field nests. The key of a
 // field is its Go name in snake case joined with dots (db.pool_max), its environment variable is
@@ -30,17 +30,18 @@ import (
 )
 
 // Option says one origin, or the logger, to Load. An Option is made by File, OptionalFile, Env,
-// Flags, SecretFiles or Logger. The order of the options does not decide which origin wins.
+// EnvFile, OptionalEnvFile, Flags, SecretFiles or Logger. The order of the options does not decide which origin wins.
 type Option interface{ apply(*loadOptions) }
 
 type originRef struct {
-	kind byte // 'f' file, 'e' env, 'a' flags
+	kind byte // 'f' file, 'e' env, 'd' dotenv file, 'a' flags
 	idx  int
 }
 
 type loadOptions struct {
 	files    []fileOpt
 	env      []envOpt
+	envFiles []envFileOpt
 	flags    []flagsOpt
 	secretFS []secretOpt
 	logger   *slog.Logger
@@ -108,6 +109,54 @@ func Env(prefix string, environ []string, notSettings ...string) Option {
 		panic(fmt.Sprintf("config.Env: the prefix is empty, which would read PATH and HOME; give the application's name, such as \"APP\"\n\tcalled at %s", caller(1)))
 	}
 	return envOpt{prefix, environ, notSettings, caller(1)}
+}
+
+type envFileOpt struct {
+	fsys     fs.FS
+	name     string
+	optional bool
+}
+
+func (o envFileOpt) apply(l *loadOptions) {
+	l.envFiles = append(l.envFiles, o)
+	l.order = append(l.order, originRef{'d', len(l.envFiles) - 1})
+}
+
+// EnvFile reads the settings from a dotenv file, the file name of fsys (".env", ".env.local"), as
+// an environment: the variables that start with the prefix of Env and an underscore are settings,
+// named as there (APP_DB_POOL_MAX), and the others are not read. A setting is read from the real
+// environment first and from this file only when the environment does not have it, so a variable
+// the deployment sets always wins over the developer's file. EnvFile needs Env: its prefix is what
+// says which variables are settings, and Env("APP", nil) is the form for a program that reads only
+// the file. It may be given more than once, and a later file wins over an earlier one
+// (".env", then ".env.local").
+//
+// A file that does not exist or cannot be read is an error that names it (see OptionalEnvFile).
+// The syntax is a subset, and a line outside it is an error that names its line and never holds
+// the value: NAME=value, with an optional export before NAME; blank lines and lines that start
+// with # are skipped; an unquoted value ends at the end of the line or at a # after a space, and
+// is trimmed; a single-quoted value is literal; a double-quoted value takes \n, \r, \t, \" and
+// \\; a value is one line, and there is no expansion, so a $ followed by a name or { in an
+// unquoted or double-quoted value is refused: put the value in single quotes. A name set twice in
+// a file is an error. A file may be at most 1 MiB. It panics for a nil fsys and for a name that is
+// not a valid fs path (no leading slash), naming the line of the call.
+func EnvFile(fsys fs.FS, name string) Option { return newEnvFile(fsys, name, false, "EnvFile") }
+
+// OptionalEnvFile is EnvFile for a file that may not exist, as a developer's .env does not on a
+// server. A file that exists and is wrong is still an error; only a missing file is skipped, and
+// Load logs nothing about it.
+func OptionalEnvFile(fsys fs.FS, name string) Option {
+	return newEnvFile(fsys, name, true, "OptionalEnvFile")
+}
+
+func newEnvFile(fsys fs.FS, name string, optional bool, fn string) Option {
+	if fsys == nil {
+		panic(fmt.Sprintf("config.%s: the fs.FS is nil; pass os.DirFS(dir) or an fstest.MapFS\n\tcalled at %s", fn, caller(2)))
+	}
+	if !fs.ValidPath(name) || name == "." {
+		panic(fmt.Sprintf("config.%s: the name %q is not a path inside the fs.FS (no leading slash, no \"..\"); pass os.DirFS(dir) and \".env\"\n\tcalled at %s", fn, name, caller(2)))
+	}
+	return envFileOpt{fsys, name, optional}
 }
 
 type flagsOpt struct {
@@ -261,6 +310,9 @@ func Load[T any](opts ...Option) (T, error) {
 		if d.n > 1 {
 			c.fail("%s was given twice; give one %s", d.name, d.name)
 		}
+	}
+	if len(lo.envFiles) > 0 && len(lo.env) == 0 {
+		c.fail("EnvFile was given without Env, and the prefix of Env is what says which variables of the file are settings; add config.Env(\"APP\", os.Environ()), or config.Env(\"APP\", nil) to read only the file")
 	}
 	if len(lo.env) == 1 {
 		c.envP = lo.env[0].prefix

@@ -1,0 +1,659 @@
+package storage
+
+import (
+	"bytes"
+	"context"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/http/httptrace"
+	"net/url"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/nevindra/bites"
+)
+
+const (
+	s3MaxObject int64 = 5 << 30 // the most one PUT, and one copy, takes
+	s3PartSize        = 8 << 20 // a part of an upload whose size is not known (the least S3 takes is 5 MiB)
+	s3ErrorBody       = 64 << 10
+)
+
+// S3Options configure the S3 disk. Region, Bucket, AccessKey and SecretKey are required.
+type S3Options struct {
+	// Endpoint is the address of the store, "https://s3.eu-west-1.amazonaws.com" or
+	// "http://127.0.0.1:9000", with a scheme and a host and no path. Empty is AWS in Region:
+	// "https://s3.<Region>.amazonaws.com". Cloudflare R2 is "https://<account>.r2.cloudflarestorage.com"
+	// with Region "auto"; MinIO is its address with any Region ("us-east-1").
+	Endpoint string
+	// Region is the region the requests are signed for. Required.
+	Region string
+	// Bucket is the bucket that holds the objects, addressed in the path ("<endpoint>/<bucket>/<key>"),
+	// which every S3 API accepts. Required.
+	Bucket string
+	// AccessKey and SecretKey are the credentials, read by the application from its configuration
+	// ([config] keeps a secret out of a log). Required. SessionToken is the third part of temporary
+	// credentials and is empty for a long-lived key. Credentials are not looked up in the
+	// environment or from an instance role: the application gives them.
+	AccessKey, SecretKey, SessionToken string
+	// MaxSize is the largest object Put accepts, in bytes. Zero is DefaultMaxSize (1 GiB); above
+	// 5 GiB, which S3 takes in one request, or negative is refused.
+	MaxSize int64
+	// HTTPClient makes the requests. Nil is a client with a transport that keeps up to 32 idle
+	// connections to the store and waits 60 seconds for its answer, and no timeout of its own: an
+	// object is streamed, so the request's context is the bound. A client given has the same
+	// responsibility.
+	HTTPClient *http.Client
+	// Clock gives the time a request or a temporary URL is signed at. Nil is the system clock.
+	Clock bites.Clock
+}
+
+// S3 keeps objects in a bucket of an S3-compatible store, speaking the S3 REST API with its own
+// request signer (ADR 0106). It is private: an object is reached through the application's own
+// handlers or through a temporary URL.
+//
+// Put streams a body of known size in one request without holding it, and a body of unknown size
+// in parts of 8 MiB, aborting the upload when it fails so no part stays billed. A body sent over a
+// URL that is not https is not signed (the payload hash is "UNSIGNED-PAYLOAD"), so use https to a
+// store you do not own. S3 is a Presigner. It does not retry: wrap what needs it in the
+// application, where it knows which calls are safe to repeat; an Error says whether the request
+// was sent.
+type S3 struct {
+	sg     signer
+	base   *url.URL
+	bucket string
+	max    int64
+	hc     *http.Client
+	clock  bites.Clock
+}
+
+// NewS3 returns the S3 disk. It panics, "storage.NewS3: reason" and "registered at file.go:N" on
+// the next line, when Region, Bucket, AccessKey or SecretKey is empty, the Endpoint is not an
+// http or https address without a path, the Bucket has a character a path-style address cannot
+// carry, or MaxSize is negative or over 5 GiB. It calls nothing: use Check at start to learn that
+// the credentials and the bucket work.
+func NewS3(o S3Options) *S3 {
+	refuse := func(format string, args ...any) {
+		_, file, line, _ := runtime.Caller(2)
+		panic(fmt.Sprintf("storage.NewS3: %s\n\tregistered at %s:%d", fmt.Sprintf(format, args...), filepath.Base(file), line))
+	}
+	switch {
+	case o.Region == "":
+		refuse(`Region is empty: give the region the bucket is in ("eu-west-1"), "auto" for R2, or "us-east-1" for MinIO`)
+	case o.Bucket == "" || strings.ContainsAny(o.Bucket, "/?#% \\"):
+		refuse("Bucket %q is not a bucket name: give the name alone, without a slash", o.Bucket)
+	case o.AccessKey == "" || o.SecretKey == "":
+		refuse("AccessKey or SecretKey is empty: give the credentials from the application's configuration")
+	case o.MaxSize < 0 || o.MaxSize > s3MaxObject:
+		refuse("MaxSize %d is outside 0 to %d: S3 takes an object of at most 5 GiB in one request; give 0 for %d", o.MaxSize, s3MaxObject, DefaultMaxSize)
+	}
+	if o.MaxSize == 0 {
+		o.MaxSize = DefaultMaxSize
+	}
+	if o.Endpoint == "" {
+		o.Endpoint = "https://s3." + o.Region + ".amazonaws.com"
+	}
+	u, err := url.Parse(o.Endpoint)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.User != nil {
+		refuse("Endpoint %q is not an address: give it as https://host or http://host:port, with no path", o.Endpoint)
+	}
+	u.Path = ""
+	hc := o.HTTPClient
+	if hc == nil {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.MaxIdleConnsPerHost = 32
+		tr.ResponseHeaderTimeout = 60 * time.Second
+		hc = &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	}
+	return &S3{
+		sg:     signer{access: o.AccessKey, secret: o.SecretKey, token: o.SessionToken, region: o.Region},
+		base:   u,
+		bucket: o.Bucket,
+		max:    o.MaxSize,
+		hc:     hc,
+		clock:  o.Clock,
+	}
+}
+
+func (s *S3) now() time.Time {
+	if s.clock != nil {
+		return s.clock.Now()
+	}
+	return time.Now()
+}
+
+func (s *S3) path(key string) string {
+	if key == "" {
+		return "/" + s.bucket
+	}
+	return "/" + s.bucket + "/" + uriEncode(key, true)
+}
+
+// call is one request to the store.
+type call struct {
+	op, key, method string
+	query           url.Values
+	header          map[string]string
+	body            io.Reader
+	length          int64 // of body; 0 with a nil body
+}
+
+// send signs and makes a request. A response with a status of 300 or more is read into an *Error
+// and closed; the caller gets a response only for a success.
+func (s *S3) send(ctx context.Context, c call) (*http.Response, error) {
+	cp := s.path(c.key)
+	cq := canonicalQuery(c.query)
+	u := s.base.String() + cp
+	if cq != "" {
+		u += "?" + cq
+	}
+	var sent atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteHeaders: func() { sent.Store(true) }})
+	req, err := http.NewRequestWithContext(ctx, c.method, u, nil)
+	if err != nil {
+		return nil, refused(c.op, c.key, err)
+	}
+	t := s.now()
+	payload := emptyPayload
+	if c.body != nil {
+		payload = unsignedPayload
+		req.Body = io.NopCloser(c.body)
+		req.ContentLength = c.length
+		if c.length == 0 {
+			req.Body = http.NoBody
+		}
+	}
+	signed := map[string]string{
+		"host":                 req.URL.Host,
+		"x-amz-content-sha256": payload,
+		"x-amz-date":           t.UTC().Format("20060102T150405Z"),
+	}
+	if s.sg.token != "" {
+		signed["x-amz-security-token"] = s.sg.token
+	}
+	for k, v := range c.header {
+		if strings.HasPrefix(k, "x-amz-") {
+			signed[k] = v
+		}
+		req.Header.Set(k, v)
+	}
+	for k, v := range signed {
+		if k != "host" {
+			req.Header.Set(k, v)
+		}
+	}
+	req.Header.Set("Authorization", s.sg.authorize(c.method, cp, cq, signed, payload, t))
+	resp, err := s.hc.Do(req)
+	if err != nil {
+		return nil, &Error{Op: c.op, Key: c.key, Sent: sent.Load(), Err: err}
+	}
+	if resp.StatusCode >= 300 {
+		return nil, s.fail(c, resp)
+	}
+	return resp, nil
+}
+
+type s3Failure struct {
+	XMLName   xml.Name `xml:"Error"`
+	Code      string   `xml:"Code"`
+	Message   string   `xml:"Message"`
+	RequestID string   `xml:"RequestId"`
+}
+
+// fail reads the store's error answer and closes it.
+func (s *S3) fail(c call, resp *http.Response) error {
+	defer resp.Body.Close()
+	var f s3Failure
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, s3ErrorBody))
+	xml.Unmarshal(b, &f)
+	return s.failure(c, resp.StatusCode, f)
+}
+
+func (s *S3) failure(c call, status int, f s3Failure) error {
+	e := &Error{Op: c.op, Key: c.key, Status: status, Code: f.Code, Sent: true}
+	switch {
+	case status == 404 && (f.Code == "" || f.Code == "NoSuchKey" || f.Code == "NotFound"):
+		e.Err = ErrNotFound
+	case status == 412:
+		e.Err = ErrChanged
+	default:
+		msg := f.Message
+		if msg == "" {
+			msg = http.StatusText(status)
+		}
+		if f.RequestID != "" {
+			msg += " (request id " + f.RequestID + ")"
+		}
+		switch f.Code {
+		case "AccessDenied":
+			msg += ": check that the credentials may do this on the bucket"
+		case "InvalidAccessKeyId", "SignatureDoesNotMatch":
+			msg += ": check AccessKey, SecretKey and Region of S3Options"
+		case "NoSuchBucket":
+			msg += ": the bucket does not exist at this Endpoint and Region"
+		}
+		e.Err = errors.New(msg)
+	}
+	return e
+}
+
+func etagOf(h http.Header) string { return strings.Trim(strings.TrimPrefix(h.Get("Etag"), "W/"), `"`) }
+
+func (s *S3) object(key string, h http.Header, size int64) Object {
+	o := Object{Key: key, Size: size, ETag: etagOf(h)}
+	if t, err := http.ParseTime(h.Get("Last-Modified")); err == nil {
+		o.ModTime = t
+	} else if t, err := http.ParseTime(h.Get("Date")); err == nil {
+		o.ModTime = t
+	}
+	return o
+}
+
+// Check makes one request that lists nothing, and returns the error that says why the credentials,
+// the bucket or the endpoint do not work. Call it when the application starts.
+func (s *S3) Check(ctx context.Context) error {
+	resp, err := s.send(ctx, call{op: "check", method: "GET", query: url.Values{"list-type": {"2"}, "max-keys": {"1"}}})
+	if err != nil {
+		return err
+	}
+	io.Copy(io.Discard, io.LimitReader(resp.Body, s3ErrorBody))
+	return resp.Body.Close()
+}
+
+// Put implements Store.
+func (s *S3) Put(ctx context.Context, key string, r io.Reader, size int64) (Object, error) {
+	if err := checkKey("put", key); err != nil {
+		return Object{}, err
+	}
+	if err := checkSize("put", key, size, s.max); err != nil {
+		return Object{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return Object{}, refused("put", key, err)
+	}
+	b := newBody(ctx, r, size, s.max)
+	if size == Unknown {
+		return s.putUnknown(ctx, key, b)
+	}
+	o, err := s.putOne(ctx, key, b, size)
+	if err != nil {
+		return Object{}, s.putFailure(key, b, err)
+	}
+	if err := b.verify(); err != nil { // cannot be reached with a short body: the request would have failed
+		return Object{}, newErr("put", key, err)
+	}
+	return o, nil
+}
+
+// putFailure prefers the reason the body gave (too long, too short) to the transport's report of it.
+func (s *S3) putFailure(key string, b *body, err error) error {
+	if b.err != nil {
+		return newErr("put", key, b.err)
+	}
+	if b.short {
+		return newErr("put", key, fmt.Errorf("%w: the reader held %d bytes and the size said %d", ErrSizeMismatch, b.n, b.size))
+	}
+	return err
+}
+
+func (s *S3) putOne(ctx context.Context, key string, r io.Reader, n int64) (Object, error) {
+	resp, err := s.send(ctx, call{op: "put", key: key, method: "PUT", body: r, length: n,
+		header: map[string]string{"Content-Type": typeOf(key)}})
+	if err != nil {
+		return Object{}, err
+	}
+	resp.Body.Close()
+	return s.object(key, resp.Header, n), nil
+}
+
+type s3Part struct {
+	N    int    `xml:"PartNumber"`
+	ETag string `xml:"ETag"`
+}
+
+// putUnknown reads the body in parts: a body that ends inside the first part is one request, and
+// a longer one a multipart upload that is aborted when anything fails.
+func (s *S3) putUnknown(ctx context.Context, key string, b *body) (Object, error) {
+	buf := make([]byte, s3PartSize)
+	n, err := io.ReadFull(b, buf)
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		o, err := s.putOne(ctx, key, bytes.NewReader(buf[:n]), int64(n))
+		if err != nil {
+			return Object{}, err
+		}
+		return o, nil
+	}
+	if err != nil {
+		return Object{}, newErr("put", key, err)
+	}
+	resp, err := s.send(ctx, call{op: "put", key: key, method: "POST", query: url.Values{"uploads": {""}},
+		header: map[string]string{"Content-Type": typeOf(key)}})
+	if err != nil {
+		return Object{}, err
+	}
+	var init struct {
+		UploadID string `xml:"UploadId"`
+	}
+	err = xml.NewDecoder(io.LimitReader(resp.Body, s3ErrorBody)).Decode(&init)
+	resp.Body.Close()
+	if err != nil || init.UploadID == "" {
+		return Object{}, newErr("put", key, fmt.Errorf("the store did not answer the start of a multipart upload with an upload id: %v", err))
+	}
+	abort := func() {
+		ac, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		if r, err := s.send(ac, call{op: "put", key: key, method: "DELETE", query: url.Values{"uploadId": {init.UploadID}}}); err == nil {
+			r.Body.Close()
+		}
+	}
+	var parts []s3Part
+	var total int64
+	for num := 1; ; num++ {
+		q := url.Values{"partNumber": {strconv.Itoa(num)}, "uploadId": {init.UploadID}}
+		resp, err := s.send(ctx, call{op: "put", key: key, method: "PUT", query: q, body: bytes.NewReader(buf[:n]), length: int64(n)})
+		if err != nil {
+			abort()
+			return Object{}, err
+		}
+		resp.Body.Close()
+		parts = append(parts, s3Part{N: num, ETag: resp.Header.Get("Etag")})
+		total += int64(n)
+		if n < len(buf) {
+			break
+		}
+		n, err = io.ReadFull(b, buf)
+		if err == io.EOF {
+			break
+		}
+		if err != nil && err != io.ErrUnexpectedEOF {
+			abort()
+			return Object{}, newErr("put", key, err)
+		}
+	}
+	var doc bytes.Buffer
+	doc.WriteString("<CompleteMultipartUpload>")
+	for _, p := range parts {
+		fmt.Fprintf(&doc, "<Part><PartNumber>%d</PartNumber><ETag>%s</ETag></Part>", p.N, xmlEscape(p.ETag))
+	}
+	doc.WriteString("</CompleteMultipartUpload>")
+	resp, err = s.send(ctx, call{op: "put", key: key, method: "POST", query: url.Values{"uploadId": {init.UploadID}},
+		body: bytes.NewReader(doc.Bytes()), length: int64(doc.Len())})
+	if err != nil {
+		abort()
+		return Object{}, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, s3ErrorBody))
+	// A 200 can carry an error: the store answers before it has finished.
+	var f s3Failure
+	if xml.Unmarshal(raw, &f) == nil && f.Code != "" {
+		return Object{}, s.failure(call{op: "put", key: key}, 200, f)
+	}
+	var done struct {
+		ETag string `xml:"ETag"`
+	}
+	xml.Unmarshal(raw, &done)
+	return Object{Key: key, Size: total, ModTime: s.now(), ETag: strings.Trim(done.ETag, `"`)}, nil
+}
+
+func xmlEscape(s string) string {
+	var b bytes.Buffer
+	xml.EscapeText(&b, []byte(s))
+	return b.String()
+}
+
+// Open implements Store.
+func (s *S3) Open(ctx context.Context, key string) (io.ReadSeekCloser, error) {
+	if err := checkKey("open", key); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, refused("open", key, err)
+	}
+	resp, err := s.send(ctx, call{op: "open", key: key, method: "GET"})
+	if err != nil {
+		return nil, err
+	}
+	return &s3Reader{s: s, ctx: ctx, key: key, etag: resp.Header.Get("Etag"), size: resp.ContentLength, body: resp.Body}, nil
+}
+
+// s3Reader is the object as one request read it: a seek to another place ends the response and
+// the next read asks for the range from there, from the same version of the object.
+type s3Reader struct {
+	s    *S3
+	ctx  context.Context
+	key  string
+	etag string // as the store wrote it, quotes included
+	size int64
+	off  int64
+	body io.ReadCloser // positioned at off, or nil
+}
+
+func (r *s3Reader) Read(p []byte) (int, error) {
+	if r.off >= r.size {
+		return 0, io.EOF
+	}
+	if r.body == nil {
+		resp, err := r.s.send(r.ctx, call{op: "open", key: r.key, method: "GET",
+			header: map[string]string{"Range": "bytes=" + strconv.FormatInt(r.off, 10) + "-", "If-Match": r.etag}})
+		if err != nil {
+			return 0, err
+		}
+		if resp.StatusCode != http.StatusPartialContent {
+			resp.Body.Close()
+			return 0, newErr("open", r.key, fmt.Errorf("the store answered %d to a range request, not 206", resp.StatusCode))
+		}
+		r.body = resp.Body
+	}
+	n, err := r.body.Read(p)
+	r.off += int64(n)
+	if err == io.EOF && r.off < r.size {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+func (r *s3Reader) Seek(offset int64, whence int) (int64, error) {
+	var n int64
+	switch whence {
+	case io.SeekStart:
+		n = offset
+	case io.SeekCurrent:
+		n = r.off + offset
+	case io.SeekEnd:
+		n = r.size + offset
+	default:
+		return 0, errors.New("storage: Seek: invalid whence")
+	}
+	if n < 0 {
+		return 0, errors.New("storage: Seek: negative position")
+	}
+	if n != r.off && r.body != nil {
+		r.body.Close()
+		r.body = nil
+	}
+	r.off = n
+	return n, nil
+}
+
+func (r *s3Reader) Close() error {
+	if r.body != nil {
+		err := r.body.Close()
+		r.body = nil
+		return err
+	}
+	return nil
+}
+
+// Stat implements Store.
+func (s *S3) Stat(ctx context.Context, key string) (Object, error) {
+	if err := checkKey("stat", key); err != nil {
+		return Object{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return Object{}, refused("stat", key, err)
+	}
+	resp, err := s.send(ctx, call{op: "stat", key: key, method: "HEAD"})
+	if err != nil {
+		return Object{}, err
+	}
+	resp.Body.Close()
+	return s.object(key, resp.Header, resp.ContentLength), nil
+}
+
+// Delete implements Store.
+func (s *S3) Delete(ctx context.Context, key string) error {
+	if err := checkKey("delete", key); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return refused("delete", key, err)
+	}
+	resp, err := s.send(ctx, call{op: "delete", key: key, method: "DELETE"})
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	return resp.Body.Close()
+}
+
+// Copy implements Store.
+func (s *S3) Copy(ctx context.Context, from, to string) error {
+	if err := checkKey("copy", from); err != nil {
+		return err
+	}
+	if err := checkKey("copy", to); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return refused("copy", from, err)
+	}
+	resp, err := s.send(ctx, call{op: "copy", key: to, method: "PUT",
+		header: map[string]string{"x-amz-copy-source": s.path(from)}})
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return &Error{Op: "copy", Key: from, Status: 404, Code: "NoSuchKey", Sent: true, Err: ErrNotFound}
+		}
+		return err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, s3ErrorBody))
+	var f s3Failure
+	if xml.Unmarshal(raw, &f) == nil && f.Code != "" { // an error inside a 200
+		return s.failure(call{op: "copy", key: from}, 200, f)
+	}
+	return nil
+}
+
+type s3List struct {
+	IsTruncated bool `xml:"IsTruncated"`
+	Contents    []struct {
+		Key          string    `xml:"Key"`
+		Size         int64     `xml:"Size"`
+		LastModified time.Time `xml:"LastModified"`
+		ETag         string    `xml:"ETag"`
+	} `xml:"Contents"`
+}
+
+// List implements Store.
+func (s *S3) List(ctx context.Context, o ListOptions) (Page, error) {
+	if err := checkList(o); err != nil {
+		return Page{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return Page{}, refused("list", "", err)
+	}
+	limit := limitOf(o)
+	q := url.Values{"list-type": {"2"}, "encoding-type": {"url"}, "max-keys": {strconv.Itoa(limit)}}
+	if o.Prefix != "" {
+		q.Set("prefix", o.Prefix)
+	}
+	if o.After != "" {
+		q.Set("start-after", o.After)
+	}
+	resp, err := s.send(ctx, call{op: "list", method: "GET", query: q})
+	if err != nil {
+		return Page{}, err
+	}
+	defer resp.Body.Close()
+	var l s3List
+	if err := xml.NewDecoder(resp.Body).Decode(&l); err != nil {
+		return Page{}, newErr("list", "", fmt.Errorf("the listing is not the XML of a ListObjectsV2 answer: %w", err))
+	}
+	var page Page
+	last := ""
+	for _, c := range l.Contents {
+		k, err := url.QueryUnescape(strings.ReplaceAll(c.Key, "+", "%2B")) // encoding-type=url writes a space as "+"
+		if err != nil {
+			continue
+		}
+		last = k
+		if keyProblem(k, false) != "" {
+			continue
+		}
+		page.Objects = append(page.Objects, Object{Key: k, Size: c.Size, ModTime: c.LastModified, ETag: strings.Trim(c.ETag, `"`)})
+	}
+	if l.IsTruncated && last != "" {
+		page.Next = last
+	}
+	return page, nil
+}
+
+// PresignGet implements Presigner. The URL asks the store to answer with the type of the key's
+// extension, and with Content-Disposition when Attachment is given.
+func (s *S3) PresignGet(ctx context.Context, key string, o GetURL) (Signed, error) {
+	if err := checkKey("presign", key); err != nil {
+		return Signed{}, err
+	}
+	d, err := checkExpires(o.Expires)
+	if err != nil {
+		return Signed{}, err
+	}
+	now := s.now()
+	q := url.Values{"response-content-type": {typeOf(key)}}
+	if o.Attachment != "" {
+		if name := attachmentName(o.Attachment); name != "" {
+			q.Set("response-content-disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
+		} else {
+			q.Set("response-content-disposition", "attachment")
+		}
+	}
+	cp := s.path(key)
+	qs := s.sg.presign("GET", cp, q, map[string]string{"host": s.base.Host}, d, now)
+	return Signed{Method: "GET", URL: s.base.String() + cp + "?" + qs, Expires: now.Add(d)}, nil
+}
+
+// PresignPut implements Presigner. The signature covers Content-Type (the type of the key's
+// extension) and Content-Length, so the client must send both as Signed.Header says.
+func (s *S3) PresignPut(ctx context.Context, key string, o PutURL) (Signed, error) {
+	if err := checkKey("presign", key); err != nil {
+		return Signed{}, err
+	}
+	d, err := checkExpires(o.Expires)
+	if err != nil {
+		return Signed{}, err
+	}
+	if o.Size < 0 || o.Size > s.max {
+		return Signed{}, refused("presign", key, fmt.Errorf("%w: Size %d is outside 0 to %d (MaxSize): a direct upload states the exact size", ErrTooLarge, o.Size, s.max))
+	}
+	now := s.now()
+	h := map[string]string{"Content-Type": typeOf(key), "Content-Length": strconv.FormatInt(o.Size, 10)}
+	cp := s.path(key)
+	qs := s.sg.presign("PUT", cp, nil, map[string]string{
+		"host": s.base.Host, "content-type": h["Content-Type"], "content-length": h["Content-Length"],
+	}, d, now)
+	return Signed{Method: "PUT", URL: s.base.String() + cp + "?" + qs, Header: h, Expires: now.Add(d)}, nil
+}
+
+var _ Store = (*S3)(nil)
+var _ Presigner = (*S3)(nil)

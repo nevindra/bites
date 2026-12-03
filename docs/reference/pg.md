@@ -1,6 +1,6 @@
 # pg
 
-**The module that reads and writes Postgres with SQL written by hand: every statement declared at package level and checked against the database before the first request, rows read into structs by name, transactions, constraint violations answered with their status, keyset and offset pages, and a pool with limits on.**
+**The module that reads and writes Postgres with SQL written by hand: every statement declared at package level and checked against the database before the first request, rows read into structs by name, transactions, constraint violations answered with their status, keyset and offset pages (in an order the client chooses from a list), seeds and factories, a log of slow statements, and a pool with limits on.**
 
 **Guide:** [Using the database](../guide/database.md) · **Design:** [Database](../design/database.md)
 
@@ -399,6 +399,91 @@ type Counted[T any] struct {
 
 Counted is a page of a Page, written as `{"items": [...], "total": 47, "offset": 20}`: the rows (empty, never nil, when none), how many rows the query answers in all, and how many come before the page.
 
+### `pg.NewSortedFeed`
+
+```go
+func NewSortedFeed[T any, S ~string](sql string, unique string, columns ...string) *SortedFeed[T, S]
+```
+
+NewSortedFeed declares a [Feed](#pgfeed) whose order the client chooses among the columns the declaration lists, at package level so `Check` prepares every sort before the first request:
+
+```go
+type UserSort string
+
+func (UserSort) Values() []UserSort { return usersList.Values() } // the enum the core decodes
+
+var usersList = pg.NewSortedFeed[User, UserSort](`SELECT id, name, created_at FROM users WHERE org_id = $1`,
+	"id", "name", "created_at")
+
+type ListQuery struct {
+	Sort  UserSort // ?sort=name ascending, ?sort=-created_at descending
+	After bites.Opt[pg.Cursor]
+	Limit pg.Limit
+}
+
+func (ListQuery) Defaults() map[string]string { return map[string]string{"Sort": "-created_at", "Limit": "50"} }
+```
+
+`unique` is a column unique among the rows (an id): every order ends with it, so rows that tie on the sorted column are neither skipped nor repeated between pages, as for [`Asc`](#pgasc); it is not checked. `columns` are the columns of `T` a client may order by, each as its own name (ascending) and its name with a minus sign (descending), in the order given; the wire name is the column's name. A value that is not listed is a 400 from the core, located at `query.sort` and listing the values (`expected one of: name, -name, created_at, -created_at`), because `S` has a `Values` method, and the API document lists them. A cursor belongs to the sort that made it: one sent with another sort is a 400 from `Fetch`. Each sort is a Feed declared with `NewFeed`'s own checks, so give each its index (`(org_id, name, id)`).
+
+It panics, naming the line, for what `NewFeed` panics for and for no column (`no column may be sorted by`), an empty unique column, a column `T` has no field for, a column listed twice (`the column "name" is listed twice`), a column that begins with a minus sign, a column whose field may be NULL and a scalar `T`.
+
+### `pg.SortedFeed`
+
+```go
+type SortedFeed[T any, S ~string] struct { /* unexported */ }
+```
+
+SortedFeed is a Feed with a sort chosen by the client, made by [`pg.NewSortedFeed`](#pgnewsortedfeed). Its zero value is not usable.
+
+### `pg.SortedFeed.Values`
+
+```go
+func (f *SortedFeed[T, S]) Values() []S
+```
+
+Values are the sorts the declaration allows, each column ascending and then descending, in the order the columns were given: what the `Values` method of the `S` returns. The slice is a copy.
+
+### `pg.SortedFeed.Fetch`
+
+```go
+func (f *SortedFeed[T, S]) Fetch(ctx context.Context, db DB, sort S, after bites.Opt[Cursor], limit Limit, args ...any) (Items[T], error)
+```
+
+Fetch is [`Feed.Fetch`](#pgfeedfetch) in the order `sort` names. An empty sort is an error that says to give the section's `Sort` a default with `Defaults`, and a sort the declaration does not allow a 400 whose log line says to make `Values` return the declaration's `Values()`; neither reaches the SQL.
+
+### `pg.NewSortedPage`
+
+```go
+func NewSortedPage[T any, S ~string](sql string, unique string, columns ...string) *SortedPage[T, S]
+```
+
+NewSortedPage declares a [Page](#pgpage) whose order the client chooses among the columns the declaration lists. `unique`, `columns`, the values (`name`, `-name`), the `Sort` type with its `Values` method and its default in `Defaults`, an index for each sort and the panics are those of [`NewSortedFeed`](#pgnewsortedfeed).
+
+### `pg.SortedPage`
+
+```go
+type SortedPage[T any, S ~string] struct { /* unexported */ }
+```
+
+SortedPage is a Page with a sort chosen by the client, made by [`pg.NewSortedPage`](#pgnewsortedpage). Its zero value is not usable.
+
+### `pg.SortedPage.Values`
+
+```go
+func (p *SortedPage[T, S]) Values() []S
+```
+
+Values are the sorts the declaration allows, as for [`SortedFeed.Values`](#pgsortedfeedvalues).
+
+### `pg.SortedPage.Fetch`
+
+```go
+func (p *SortedPage[T, S]) Fetch(ctx context.Context, db DB, sort S, offset Offset, limit Limit, args ...any) (Counted[T], error)
+```
+
+Fetch is [`Page.Fetch`](#pgpagefetch) in the order `sort` names; an empty or unlisted sort is refused as for `SortedFeed.Fetch`.
+
 ### `pg.Open`
 
 ```go
@@ -415,10 +500,115 @@ type Options struct {
 	ConnectTimeout           time.Duration
 	StatementTimeout         time.Duration
 	IdleInTransactionTimeout time.Duration
+	SlowQuery                time.Duration
+	Log                      *slog.Logger
+	Observer                 Observer
 }
 ```
 
-Options are the limits of the pool. `MaxConns` is the most connections; 0 is pgxpool's default, the larger of 4 and the number of CPUs. `ConnectTimeout` bounds opening one connection; 0 is 5 seconds. `StatementTimeout` is the server's `statement_timeout`; 0 is 30 seconds, negative is none. `IdleInTransactionTimeout` is the server's `idle_in_transaction_session_timeout`; 0 is 60 seconds, negative is none. A setting the URL gives (`?statement_timeout=1000&connect_timeout=2&pool_max_conns=20`) is kept where its Option is zero; an Option that is set wins.
+Options are the limits of the pool and what it reports of its statements. `MaxConns` is the most connections; 0 is pgxpool's default, the larger of 4 and the number of CPUs. `ConnectTimeout` bounds opening one connection; 0 is 5 seconds. `StatementTimeout` is the server's `statement_timeout`; 0 is 30 seconds, negative is none. `IdleInTransactionTimeout` is the server's `idle_in_transaction_session_timeout`; 0 is 60 seconds, negative is none. A setting the URL gives (`?statement_timeout=1000&connect_timeout=2&pool_max_conns=20`) is kept where its Option is zero; an Option that is set wins.
+
+- **`SlowQuery`** is how long a statement may take before the pool logs it at Warn; 0 is 500 milliseconds, negative none. The line is written on the logger of the request (`bites.Logger` of the statement's context, so it carries `request_id` and the route) with `where` (the declaration), `verb`, `duration`, `rows`, `args` (how many), `threshold`, the `sqlstate` of an error and never its text, and never an argument. A statement not declared with `pg` says so in the line.
+- **`Log`** is the logger the lines go to. Nil writes the slow statements on the request's logger and nothing else. A logger given here receives the slow statements and also every statement as a Debug line, which its handler shows or drops; Debug lines are written only to a logger given here, because asking the request's logger whether Debug is on would cost an allocation for each statement.
+- **`Observer`** is told of every statement (see [`pg.Observer`](#pgobserver)) and replaces the logging above, for metrics or a log of the application's own. `Open` refuses it together with `Log` or `SlowQuery` (`Options.Observer replaces the logging, so Options.Log and Options.SlowQuery would be ignored`).
+
+With `SlowQuery` negative and neither `Log` nor `Observer`, no tracer is installed and nothing is paid. Reporting costs one allocation for each statement ([ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md)).
+
+### `pg.Event`
+
+```go
+type Event struct {
+	Where    string
+	Verb     string
+	Duration time.Duration
+	Rows     int64
+	Args     int
+	Err      error
+}
+```
+
+Event is one statement that ran, as an Observer sees it. `Where` is the declaration, as every error of it begins (`users.go:12 pg.NewQuery[app.User]`, `users.go:20 pg.NewTable[app.User]("users").Insert`), and is empty for a statement not declared with this package (a raw `db.Query`). `Verb` is the first word of the SQL in upper case. `Duration` is from sending the statement to its last row read or its answer. `Rows` is the rows read or changed, 0 when it failed. `Args` is how many arguments the call gave: the arguments themselves are never in an Event, since they may be a password or an email. `Err` is the error as the driver gave it, before pg translates it, and can quote a value of the row (Postgres's detail of a unique violation does), so an Observer that writes it to a log writes what it has chosen to.
+
+### `pg.Observer`
+
+```go
+type Observer func(ctx context.Context, e Event)
+```
+
+Observer is told of each statement after it ran, on the goroutine that ran it, with the context the statement was given (so `bites.Logger(ctx)` names the request). It must be quick, safe for concurrent use, and must not run statements through the DB it observes. BEGIN, COMMIT, ROLLBACK and the savepoints of `pg.Tx` are not told of, so the count of statements is the count the code wrote.
+
+### `pg.Observe`
+
+```go
+func Observe(db DB, fn Observer) DB
+```
+
+Observe returns a DB that runs every statement on `db` and tells `fn` of each after it ran, for a test (`pgtest.Statements` is built on it) and for an application that observes one handler's statements:
+
+```go
+db := pg.Observe(pool, func(ctx context.Context, e pg.Event) { metrics.Observe(e.Where, e.Duration) })
+```
+
+A transaction begun on the result, a `pg.Tx` on it and the savepoints in it are observed too, and the result is a `pgx.Tx` exactly when `db` is one, so `pg.Tx` and the refusal of a row lock outside a transaction treat it as `db`. A copy, a batch or a prepared statement made with the `pgx.Tx` it gives is not observed: declare the statement. It costs a call of `fn` and one allocation for a query. The pool `Open` makes already reports to its `Options.Observer` or its log, so wrapping that pool for the same purpose reports each statement twice. It panics, naming the line, for a nil `db` or `fn`.
+
+### `pg.Seed`
+
+```go
+func Seed(ctx context.Context, db DB, seeds ...SeedFunc) error
+```
+
+Seed runs the seeds in the order given, all in one transaction (a savepoint when `db` is one), so a seed that fails leaves none of them applied and the error names the seed by its function: `seed 2 of 2 (main.seedAdmin) failed, and none of them was applied`. It is the one way to load the data a development database or a test starts from, and it is a function the application calls, from a main of its own (`cmd/seed`) that a production image does not build, or behind a flag of its main: bites has no notion of an environment, so nothing here knows it is run against production, and what protects a call by mistake is that a seed is safe to run again, which `pgtest.CheckSeed` holds. Run it after the migrations. It returns an error, without running anything, for a nil `db`, no seed and a nil seed.
+
+### `pg.SeedFunc`
+
+```go
+type SeedFunc func(ctx context.Context, tx DB) error
+```
+
+SeedFunc is one seed: a function that writes rows through declared statements, tables and factories, in the transaction `Seed` gives it. It must be safe to run again, which its statements make so: `INSERT ... ON CONFLICT DO NOTHING`, or a lookup before the insert.
+
+### `pg.NewFactory`
+
+```go
+func NewFactory[T any](table *Table[T], build func(n int) T) *Factory[T]
+```
+
+NewFactory declares the rows of `table` that `build` makes, at package level in the test or seed file that uses it:
+
+```go
+var userFactory = pg.NewFactory(users, func(n int) User {
+	return User{Email: fmt.Sprintf("user%d@example.test", n), Name: "User " + strconv.Itoa(n)}
+})
+
+u, err := userFactory.Insert(ctx, db)                                         // the defaults
+admin, err := userFactory.Insert(ctx, db, func(u *User) { u.Role = "admin" }) // one field changed
+```
+
+`build` is given `n`, which is 1 for the first row the factory makes and one more for each next (an atomic counter, so safe from many goroutines), and writes each unique column from it. It leaves a field tagged `default` at its zero value, so the column's default applies. A row of another table that this row refers to is made first and given by an override (`func(o *Order) { o.UserID = u.ID }`), which keeps each factory about one table and inserts nothing that was not asked for. It panics, naming the line, for a nil table or `build`.
+
+### `pg.Factory`
+
+```go
+type Factory[T any] struct { /* unexported */ }
+```
+
+Factory makes valid rows of `T` for a test or a seed, made by [`pg.NewFactory`](#pgnewfactory). Its zero value is not usable. It is safe for concurrent use.
+
+### `pg.Factory.Make`
+
+```go
+func (f *Factory[T]) Make(overrides ...func(*T)) T
+```
+
+Make returns a new row of the factory's defaults with each override applied in order, without touching the database. It panics, naming the factory and the position, for a nil override.
+
+### `pg.Factory.Insert`
+
+```go
+func (f *Factory[T]) Insert(ctx context.Context, db DB, overrides ...func(*T)) (T, error)
+```
+
+Insert is `Make` followed by the table's [`Insert`](#pgtableinsert), so a field tagged `default` is left to the database, and returns the row as stored. A broken constraint is the table's `*ConstraintError`: a unique column the build wrote the same twice is a `KindUnique`.
 
 ### `pg.Service`
 
@@ -443,3 +633,59 @@ func Check(t testing.TB, db pg.DB)
 ```
 
 Check runs `pg.Check` on db and fails the test with its list. One test per package that declares statements, or one for the app whose test binary imports them all, is enough: it checks every declaration linked into the test binary.
+
+### `pgtest.Exists`
+
+```go
+func Exists[T any](t testing.TB, db pg.DB, q *pg.Query[T], args ...any)
+```
+
+Exists fails the test unless the declared query finds at least one row for `args`. The query is declared in the test file at package level, so `pgtest.Check` holds it to the database like any other: `pgtest.Exists(t, db, userByEmail, "ana@example.test")`. The failure says how many arguments there were and never their values.
+
+### `pgtest.Missing`
+
+```go
+func Missing[T any](t testing.TB, db pg.DB, q *pg.Query[T], args ...any)
+```
+
+Missing fails the test if the declared query finds a row for `args`, saying how many it found.
+
+### `pgtest.Rows`
+
+```go
+func Rows[T any](t testing.TB, db pg.DB, q *pg.Query[T], want int, args ...any)
+```
+
+Rows fails the test unless the declared query finds exactly `want` rows for `args`, saying how many it found. A query of one `count(*)` column is read with `One` as usual; Rows counts the rows a query returns.
+
+### `pgtest.Insert`
+
+```go
+func Insert[T any](t testing.TB, db pg.DB, f *pg.Factory[T], overrides ...func(*T)) T
+```
+
+Insert inserts a row of the factory with the overrides applied and returns it as stored; an error fails the test with it. It is [`Factory.Insert`](#pgfactoryinsert) for a test, which would otherwise write the check of the error each time.
+
+### `pgtest.Statements`
+
+```go
+func Statements(t testing.TB, db pg.DB, want int, fn func(db pg.DB))
+```
+
+Statements runs `fn` with a DB that counts the statements run through it, and fails the test unless they are `want`, listing each declaration that ran, how many times and the time it took:
+
+```text
+pgtest.Statements: 11 statements ran, want 2
+	1 x orders.go:14 pg.NewQuery[app.Order] (1.2ms in all)
+	10 x users.go:12 pg.NewQuery[app.User] (4.8ms in all)
+```
+
+It is the guard against a list that asks the database once for each row it shows. A test gives the DB to the handler it builds, so the count is the request's: `pgtest.Statements(t, db, 2, func(db pg.DB) { srv := bitetest.Start(t, newApp(&Orders{db: db})); srv.Do(...) })`. The count is of statements through the DB `fn` was given, including those of a transaction begun on it; the savepoints `pg.Tx` makes are not counted, and a statement run through another DB is not. `fn` may run requests concurrently.
+
+### `pgtest.CheckSeed`
+
+```go
+func CheckSeed(t testing.TB, db pg.DB, seeds ...pg.SeedFunc)
+```
+
+CheckSeed holds seeds to the rule that makes them safe to run on a database that already has their rows: it runs them twice in a transaction rolled back when the test ends, and fails when the second run fails or any table of the current schema has more rows after it, naming the table and both counts, with the advice to write each insert `ON CONFLICT DO NOTHING` or to look first. It counts the rows of every table of the schema and not their values, so a seed that rewrites a row differently each run is not seen. Run it on a database the migrations made: `func TestTheSeedsAreSafeToRunAgain(t *testing.T) { pgtest.CheckSeed(t, pool, seedPlans, seedAdmin) }`.

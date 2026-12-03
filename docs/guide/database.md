@@ -183,6 +183,132 @@ page, err := usersByName.Fetch(ctx, h.db, in.Query.Offset, in.Query.Limit, in.Pa
 
 `pg.Offset` stops at 10000; a list deeper than that is a Feed.
 
+## Sorting and filtering a list
+
+**Let the client choose the order from a list you write**, with `NewSortedFeed` or `NewSortedPage`. The type of the `Sort` field is a named string with the `Values` method of an enum, and its body is the declaration's:
+
+```go
+type UserSort string
+
+func (UserSort) Values() []UserSort { return usersList.Values() }
+
+var usersList = pg.NewSortedFeed[User, UserSort](`SELECT id, name, created_at FROM users WHERE org_id = $1`,
+	"id", "name", "created_at") // "id" breaks ties; "name" and "created_at" may be sorted by
+
+type ListQuery struct {
+	Sort  UserSort // ?sort=name, ?sort=-created_at
+	After bites.Opt[pg.Cursor]
+	Limit pg.Limit
+}
+
+func (ListQuery) Defaults() map[string]string {
+	return map[string]string{"Sort": "-created_at", "Limit": "50"}
+}
+
+func (h *Users) List(ctx context.Context, in struct {
+	Path  struct{ OrgID int64 }
+	Query ListQuery
+}) (pg.Items[User], error) {
+	return usersList.Fetch(ctx, h.db, in.Query.Sort, in.Query.After, in.Query.Limit, in.Path.OrgID)
+}
+```
+
+`?sort=name` is ascending and `?sort=-name` descending; anything else (`?sort=password_hash`) is a 400 at `query.sort` that lists the values, and the API document lists them too. The text of the request never reaches the SQL: each allowed sort is a Feed declared at package level, which `pgtest.Check` prepares like any other. The first argument after the SQL is a column unique among the rows (an id), which ends every order so rows that tie are neither skipped nor repeated. Four things to know:
+
+- Give each sort an index that ends in the unique column (`(org_id, name, id)`), or each page of that sort sorts the matches. Nothing checks this.
+- A column that may be NULL cannot be sorted by, as in any Feed: select `coalesce(...)` in the SQL.
+- A cursor belongs to the sort that made it: a client that changes `sort` starts again from the first page, and a cursor sent with another sort is a 400.
+- One column and the unique one: `?sort=status,-created_at` is not built. List a computed column in the SQL when you need a combination.
+
+A Page is the same, with `NewSortedPage` and `Fetch(ctx, db, sort, offset, limit, args...)`.
+
+**A filter needs nothing more than the declared SQL.** Write each optional condition so it is true when its argument is NULL, and pass the Query section's `bites.Opt` as it is (an absent `Opt` is NULL):
+
+```go
+var usersFiltered = pg.NewQuery[User](`SELECT id, email, name, age, created_at FROM users
+	WHERE org_id = $1
+	  AND ($2::text IS NULL OR status = $2)          -- equal
+	  AND ($3::int IS NULL OR age >= $3)             -- a bound
+	  AND ($4::text[] IS NULL OR role = ANY($4))     -- one of a list
+	ORDER BY id`)
+
+users, err := usersFiltered.All(ctx, h.db, in.Path.OrgID, in.Query.Status, in.Query.MinAge, in.Query.Roles)
+```
+
+A `?filter[status]=x` map is read by the handler into those arguments, and its allowed keys are the map key type's `Values`. Put the same conditions in a `NewFeed` or `NewPage` and the list pages. There is no filter language.
+
+## Seeding and factories
+
+**Load the data a development database starts from with `pg.Seed`**, from a main of its own, after the migrations:
+
+```go
+// cmd/seed/main.go: the production image builds ./cmd/server and not this
+var insertPlan = pg.NewStatement(`INSERT INTO plans (code, price) VALUES ($1, $2) ON CONFLICT (code) DO NOTHING`)
+
+func seedPlans(ctx context.Context, tx pg.DB) error {
+	for _, p := range []struct {
+		code  string
+		price int64
+	}{{"free", 0}, {"pro", 900}} {
+		if _, err := insertPlan.Exec(ctx, tx, p.code, p.price); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func main() {
+	pool, _ := pg.Open(ctx, os.Getenv("DATABASE_URL"), pg.Options{})
+	if err := pg.Seed(ctx, pool, seedPlans, seedAdmin); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+The seeds run in order in one transaction, so a seed that fails leaves none applied and the error names the function. **Every seed must be safe to run again** (`ON CONFLICT DO NOTHING`, or look first), because it will be: the next developer, the next deploy. bites has no environment, so it cannot refuse a seed in production; keep the call in a main the production image does not build, and let a test hold the seeds to running twice:
+
+```go
+func TestTheSeedsAreSafeToRunAgain(t *testing.T) { pgtest.CheckSeed(t, testPool, seedPlans, seedAdmin) }
+```
+
+Reference data every environment needs (the plans themselves, the roles) belongs in a migration, which runs once. A seed is for the rest, and it is Go so it can hash a password with `password.Hash`.
+
+**Build rows for a test or a seed with a factory**, which is a function from a number to a valid row:
+
+```go
+var userFactory = pg.NewFactory(users, func(n int) User {
+	return User{Email: fmt.Sprintf("user%d@example.test", n), Name: "User " + strconv.Itoa(n)}
+})
+
+u := pgtest.Insert(t, db, userFactory)                                   // a row of defaults, as stored
+admin := pgtest.Insert(t, db, userFactory, func(u *User) { u.Role = "admin" })
+order := pgtest.Insert(t, db, orderFactory, func(o *Order) { o.UserID = u.ID }) // the parent first
+```
+
+`n` is 1 for the first row the factory makes, then 2, so unique columns do not clash, from any goroutine. Leave a field tagged `default` unset and the column's default applies. A factory makes rows of one table: the user an order refers to is inserted on the line before and given by an override. `userFactory.Make(...)` builds the row without the database, and `userFactory.Insert(ctx, db, ...)` returns the error for a seed, where there is no test to fail.
+
+## Seeing the statements
+
+**A statement that takes longer than 500 ms is a Warn line** with no code of yours: `pg.Open` reports it on the request's logger, so it carries the `request_id` and the route:
+
+```text
+level=WARN msg="pg: slow statement" request_id=7f3a route="GET /orders" where="orders.go:41 pg.NewQuery[app.Order]" verb=SELECT duration=3.2s rows=18204 args=2 threshold=500ms
+```
+
+The line has the declaration, never an argument (they may be a password or an email), and for a failure its SQLSTATE and not its text. A statement not declared with `pg` says that `Check` cannot see it. Change the threshold with `Options.SlowQuery` (negative for none). To see every statement while debugging, give `Options.Log` a logger at Debug level: each statement is a line with the same fields. For metrics or a log of your own give `Options.Observer`, which replaces both; `pg.Observe(db, fn)` wraps any `DB` with the same event, and a test counts with it:
+
+```go
+func TestTheOrdersListAsksTheDatabaseTwice(t *testing.T) {
+	db := pgtest.Begin(t, testPool)
+	pgtest.Statements(t, db, 2, func(db pg.DB) {
+		srv := bitetest.Start(t, newApp(&Orders{db: db}))
+		srv.Do(bitetest.Request{Method: "GET", Target: "/orders"})
+	})
+}
+```
+
+A list that asks once for each row fails with `11 statements ran, want 2` and `10 x users.go:12 pg.NewQuery[app.User]`, which is the N+1 and the line to change.
+
 ## Testing
 
 **Give each test a transaction of its own and check every declaration in one test:**
@@ -203,3 +329,15 @@ func TestATakenEmailIsA409(t *testing.T) {
 ```
 
 `pgtest.Check` fails with every declaration that does not fit, each with its line, so a misspelled column fails `go test` before it reaches a deploy. Tests that each `pgtest.Begin` run in parallel on one database and keep nothing; a `pg.Tx` in the code under test is a savepoint. A statement that fails outside a `pg.Tx` aborts the test's transaction, so a test that goes on after an expected failure runs it in `pg.Tx`.
+
+**Assert with the declared statements.** Declare the query the assertion needs in the test file, where `pgtest.Check` holds it to the database like the rest:
+
+```go
+var userByEmail = pg.NewQuery[User](`SELECT id, email, name, age, created_at FROM users WHERE email = $1`)
+
+pgtest.Exists(t, db, userByEmail, "ana@example.test")  // fails unless it finds a row
+pgtest.Missing(t, db, userByEmail, "gone@example.test") // fails if it finds one
+pgtest.Rows(t, db, userByEmail, 3, "team@example.test") // fails unless it finds exactly 3
+```
+
+The failures say how many rows there were and how many arguments, and never the values. A count of a table is a `NewQuery[int64]` read with `One`. Rows for a test come from [a factory](#seeding-and-factories), and the number of statements a request ran from `pgtest.Statements` (see [seeing the statements](#seeing-the-statements)).

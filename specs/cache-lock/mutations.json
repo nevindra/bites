@@ -1,0 +1,86 @@
+[
+  {
+    "plant": "AddIsOneStep",
+    "test": {
+      "dir": "modules/cache",
+      "run": "TestManyCallersNeverHoldOneLockAtOnce"
+    },
+    "edits": [
+      {
+        "file": "modules/cache/lock.go",
+        "find": "\t\tok, err := c.o.Store.Add(ctx, k, token, ttl)\n",
+        "replace": "\t\tok, err := func() (bool, error) {\n\t\t\t_, found, err := c.o.Store.Get(ctx, k)\n\t\t\tif err != nil || found {\n\t\t\t\treturn false, err\n\t\t\t}\n\t\t\ttime.Sleep(100 * time.Microsecond)\n\t\t\treturn true, c.o.Store.Set(ctx, k, token, ttl)\n\t\t}()\n"
+      }
+    ]
+  },
+  {
+    "plant": "AddIsOneStep",
+    "test": {
+      "dir": "modules/pgcache",
+      "run": "TestTheStoreHoldsTheLockSpec"
+    },
+    "edits": [
+      {
+        "file": "modules/pgcache/pgcache.go",
+        "find": "DO UPDATE SET value = excluded.value, expires = excluded.expires WHERE t.expires <= $4`",
+        "replace": "DO UPDATE SET value = excluded.value, expires = excluded.expires`"
+      }
+    ]
+  },
+  {
+    "plant": "AddIsOneStep",
+    "test": {
+      "dir": "modules/rediscache",
+      "run": "TestTheStoreHoldsTheLockSpec"
+    },
+    "edits": [
+      {
+        "file": "modules/rediscache/rediscache.go",
+        "find": "if e and e > tonumber(ARGV[1]) then return 0 end\n",
+        "replace": ""
+      }
+    ]
+  },
+  {
+    "plant": "ReleaseChecksOwner",
+    "test": {
+      "dir": "modules/cache",
+      "run": "TestAHolderWhoseTTLEndedCannotReleaseTheLockOfTheOneAfterIt"
+    },
+    "edits": [
+      {
+        "file": "modules/cache/lock.go",
+        "find": "\tok, err := l.c.o.Store.DeleteIf(ctx, l.k, l.token)\n",
+        "replace": "\tok, err := l.c.o.Store.Delete(ctx, l.k)\n"
+      }
+    ]
+  },
+  {
+    "plant": "ReleaseChecksOwner",
+    "test": {
+      "dir": "modules/pgcache",
+      "run": "TestTheStoreHoldsTheLockSpec"
+    },
+    "edits": [
+      {
+        "file": "modules/pgcache/pgcache.go",
+        "find": "WHERE key = $1 AND value = $2 AND expires > $3`",
+        "replace": "WHERE key = $1 AND ($2::bytea IS NOT NULL) AND expires > $3`"
+      }
+    ]
+  },
+  {
+    "plant": "ReleaseChecksOwner",
+    "test": {
+      "dir": "modules/rediscache",
+      "run": "TestTheStoreHoldsTheLockSpec"
+    },
+    "edits": [
+      {
+        "file": "modules/rediscache/rediscache.go",
+        "find": "and r[2] == ARGV[2] then",
+        "replace": "then"
+      }
+    ]
+  }
+]

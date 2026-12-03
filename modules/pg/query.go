@@ -42,6 +42,9 @@ func register(d declared) {
 	registry.mu.Lock()
 	registry.list = append(registry.list, d)
 	registry.mu.Unlock()
+	for _, s := range d.statements() {
+		noteSite(s.sql, d.declaredAt())
+	}
 }
 
 var pkgDir = func() string {

@@ -129,7 +129,13 @@ type Feed[T any] struct {
 // NewFeed panics, naming the line, for what NewQuery panics for, an order with no column, an
 // order column T has no field for, and one whose field may be NULL.
 func NewFeed[T any](sql string, order Order) *Feed[T] {
-	f := &Feed[T]{decl: newDecl("pg.NewFeed["+typeName[T]()+"]", sql), order: order}
+	return newFeed[T]("pg.NewFeed["+typeName[T]()+"]", sql, order)
+}
+
+// newFeed is NewFeed under the kind a declaration is named by, so the feeds of a SortedFeed say
+// which sort they are.
+func newFeed[T any](kind, sql string, order Order) *Feed[T] {
+	f := &Feed[T]{decl: newDecl(kind, sql), order: order}
 	f.rt = rowTypeFor[T](f.where)
 	f.cols = order.check(f.where, f.rt)
 	inner := "SELECT * FROM (\n" + trimSQL(sql) + "\n) AS q"
@@ -266,7 +272,12 @@ type Page[T any] struct {
 // SELECT q.*, count(*) OVER () FROM (sql) AS q ORDER BY ... LIMIT ... OFFSET .... NewPage panics as
 // NewFeed does.
 func NewPage[T any](sql string, order Order) *Page[T] {
-	p := &Page[T]{decl: newDecl("pg.NewPage["+typeName[T]()+"]", sql)}
+	return newPage[T]("pg.NewPage["+typeName[T]()+"]", sql, order)
+}
+
+// newPage is NewPage under the kind a declaration is named by (see newFeed).
+func newPage[T any](kind, sql string, order Order) *Page[T] {
+	p := &Page[T]{decl: newDecl(kind, sql)}
 	p.rt = rowTypeFor[T](p.where)
 	order.check(p.where, p.rt)
 	n := p.facts.params

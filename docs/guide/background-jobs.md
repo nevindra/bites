@@ -164,26 +164,34 @@ The claims of a queue with such a kind take a lock, one instance at a time, and 
 
 ## Testing
 
-**Give the Client a `bitetest.Clock` and call `Work`: it runs every due job on the test's goroutine and returns how many, so a test sends a request, runs the jobs and looks at the result, with no Service and no sleep.** `Advance` reaches a delay, a back-off and the next period. Build the test's app without `jobs.Service()`, so that only `Work` runs the jobs.
+**Give the Client a `bitetest.Clock` and a table of its own, send the request, read what it enqueued with `pgjobstest.Enqueued`, and run it with `pgjobstest.RunDue`: it runs every due job on the test's goroutine, with no Service and no sleep, and fails the test if a job's attempt ended in an error.** `Advance` reaches a delay, a back-off and the next period. Build the test's app without `jobs.Service()`, so that only the test runs the jobs.
 
 ```go
 func TestSignUpSendsTheWelcomeThenTheReminderADayLater(t *testing.T) {
 	clk := bitetest.NewClock()
-	jobs := pgjobs.New(pgjobs.Options{Pool: testPool(t), Clock: clk})
+	jobs := pgjobs.New(pgjobs.Options{Pool: testPool(t), Table: "t_signup_jobs", Clock: clk})
+	welcome := pgjobs.Register(jobs, "welcome-mail", sendWelcome)
 	mail := &fakeMailer{}
 	app := newAppWith(jobs, mail, bites.WithClock(clk))
 	srv := bitetest.Start(t, app)
 
 	srv.Do(bitetest.Request{Method: "POST", Target: "/signup", Body: []byte(`{"email":"ada@example.com"}`), Header: map[string][]string{"Content-Type": {"application/json"}}})
-	if n, err := jobs.Work(t.Context()); err != nil || n != 1 || len(mail.sent) != 1 {
-		t.Fatalf("Work ran %d (%v); sent %v", n, err, mail.sent)
+	if got := pgjobstest.Enqueued(t, jobs, welcome); len(got) != 1 || got[0].Args.Email != "ada@example.com" {
+		t.Fatalf("enqueued %+v, want the welcome mail for ada", got)
+	}
+	if n := pgjobstest.RunDue(t, jobs); n != 1 || len(mail.sent) != 1 {
+		t.Fatalf("RunDue ran %d; sent %v", n, mail.sent)
 	}
 	clk.Advance(24 * time.Hour)
-	if n, _ := jobs.Work(t.Context()); n != 1 {
-		t.Fatalf("a day later Work ran %d, want the reminder", n)
+	if n := pgjobstest.RunDue(t, jobs); n != 1 {
+		t.Fatalf("a day later RunDue ran %d, want the reminder", n)
 	}
 }
 ```
+
+`Enqueued` returns the jobs of one kind oldest first, whatever their state, each with the arguments decoded to the kind's type, so a test that expects no job asserts an empty slice. `RunDue` is `Work` that fails the test, naming the job and its error, where `Work` alone leaves a failing job to its back-off. **A test that expects a job to fail calls `Client.Work` and reads the job with `Get`.**
+
+There is no in-memory queue for tests or for development, so a test runs the real claim, lease, unique key and limits; run the application's Postgres in development as it does for its own tables. The rows are committed, so the test's table is its own (`Options.Table`), created from `jobs.Migrations()` before the test and dropped after it, and a job enqueued in a transaction the test has not committed is not seen by `Enqueued` or `RunDue`. A handler test that must run with no Postgres keeps the enqueue behind an interface of the application and fakes that.
 
 **To put the queue into your own TLA+ model**, drive it the way `specs/pgjobs-lease` does ([ADR 0096](../adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)): call `Work` on a goroutine for each run you want, hold the handler on a channel so each step happens when the test says, `Advance` the `bitetest.Clock` past `Lease` to make a lease run out, and use a second `Client` on the same table with no kinds registered as the rescue alone, since its `Work` takes back expired leases and claims nothing. After each step read the job's row (`Get`) and record it as the model's state; pgjobs is then an actor of your model, checked, rather than an assumption.
 

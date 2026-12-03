@@ -192,6 +192,167 @@ var ErrResponseTooLarge = errors.New("httpclient: the response body is larger th
 
 Wrapped by the error that reading a response body returns when the body is larger than `Options.MaxResponseBody`. The status and headers of the response are readable; the body is cut at the cap with this error, never silently, and at once when `Content-Length` is over it.
 
+## The test double
+
+`github.com/nevindra/bites/modules/httpclient/httpclienttest` is a package of the same module, so it adds no dependency. It is the one way to test code that calls another service: a `http.RoundTripper` that answers from routes the test declared, so the real `Client` runs over it, with its retries and its `Sent`. It fails the test, with `t.Errorf`, for a call no route matches, for a call after a route's last reply, and, when the test ends, for a reply never used. It never passes a call to the network. The decision is in [ADR 0097](../adr/0097-an-outbound-http-client-is-a-module-whose-every-failure-says-whether-the-request-was-sent.md), and the way to use it in the [guide](../guide/http-client.md#testing-code-that-calls-another-service).
+
+```go
+fake := httpclienttest.New(t)
+fake.Handle("POST api.example.com/charges", httpclienttest.Status(503), httpclienttest.JSON(201, charge))
+client := httpclient.New(httpclient.Options{Transport: fake, Retry: httpclient.Retry{MaxAttempts: 2}})
+```
+
+### `httpclienttest.New`
+
+```go
+func New(t testing.TB) *Fake
+```
+
+New returns a Fake for the test t. When t ends it fails the test for every declared reply that was never used, so a test that declares a call its code did not make is told.
+
+### `httpclienttest.Fake`
+
+```go
+type Fake struct { /* unexported */ }
+```
+
+Fake is a `http.RoundTripper` that answers from declared routes. Make one with `New` and give it to `httpclient.Options.Transport`; the zero value is not usable. It is safe for concurrent use.
+
+### `httpclienttest.Fake.Handle`
+
+```go
+func (f *Fake) Handle(pattern string, replies ...Reply)
+```
+
+Handle declares a route: the calls whose method and URL match pattern, answered by replies in order, each reply once. A call after the last reply fails the test as a stray call, and a reply never used fails it when the test ends, so the replies are exactly the calls the code under test makes; `Reply.Times` says one reply answers more than one. The pattern is a `net/http` `ServeMux` pattern with a method and a host, `POST api.example.com/charges`, and its wildcards work as there (`GET api.example.com/users/{id}`, `{path...}`). The scheme and the query are not matched: `http` and `https` calls are the same route. The method is required; a route with no host answers that path on every host. It panics, `httpclienttest.Handle: <reason>` and `registered at file.go:N` on the next line, for a pattern with a scheme or without a method or a path, a pattern the `ServeMux` refuses or that conflicts with a route declared (the same pattern twice included: one `Handle` holds all the replies of a route), no reply, or the zero `Reply`.
+
+### `httpclienttest.Fake.RoundTrip`
+
+```go
+func (f *Fake) RoundTrip(req *http.Request) (*http.Response, error)
+```
+
+RoundTrip answers req from the routes. It fires the `httptrace` hooks as a transport does, so `httpclient.Error.Sent` is false for `Refused` and for a stray call, which reach no server, and true for every other reply. A stray call fails the test with the method, the URL without its credentials and the values of its query, every declared route with how many of its replies were used, and the `Handle` line that would declare it, and returns a not-sent, permanent error (a host that does not exist), so a client with retries does not repeat it.
+
+### `httpclienttest.Fake.Calls`
+
+```go
+func (f *Fake) Calls() []Call
+```
+
+Calls returns every call made so far, in the order they came, the stray ones included (their `Pattern` is empty). The slice is a copy.
+
+### `httpclienttest.Fake.CallsTo`
+
+```go
+func (f *Fake) CallsTo(pattern string) []Call
+```
+
+CallsTo returns the calls the route declared with pattern got, in order, the pattern as given to `Handle`. It is empty for a pattern never declared.
+
+### `httpclienttest.Call`
+
+```go
+type Call struct {
+	Method        string
+	URL           *url.URL
+	Header        http.Header
+	Body          []byte
+	BodyTruncated bool
+	Pattern       string
+}
+```
+
+Call is one request the fake saw; every field is a copy. `Method` is `GET` when the request had none. `URL` is the whole URL with its query: a test reads its own data there, and the fake's failure messages leave the values and the credentials out. `Header` is as the client sent it, a `traceparent` included. `Body` is the request body read to its end, up to 1 MiB, nil when there was none, and `BodyTruncated` says it was cut. `Pattern` is the route that got the call, empty for a stray one.
+
+### `httpclienttest.Call.PathValue`
+
+```go
+func (c Call) PathValue(name string) string
+```
+
+PathValue returns what the route's wildcard name matched in the path, as `http.Request.PathValue` does, and "" for a stray call or a name the pattern does not have.
+
+### `httpclienttest.Reply`
+
+```go
+type Reply struct { /* unexported */ }
+```
+
+Reply is what a route does with one call, built with `Status`, `Text`, `JSON`, `Refused`, `Lost`, `Hang` or `Func`. The zero Reply is refused by `Handle`. A Reply is a value: `With` and `Times` return a changed copy.
+
+### `httpclienttest.Status`
+
+```go
+func Status(code int) Reply
+```
+
+Status is a response with this status and no body. It panics, naming the line, for a status outside 100 to 599.
+
+### `httpclienttest.Text`
+
+```go
+func Text(code int, body string) Reply
+```
+
+Text is a response with this status and body, as `text/plain`.
+
+### `httpclienttest.JSON`
+
+```go
+func JSON(code int, v any) Reply
+```
+
+JSON is a response with this status and v as its body, as `application/json`. It panics, naming the line, when v cannot be marshalled.
+
+### `httpclienttest.Refused`
+
+```go
+func Refused() Reply
+```
+
+Refused is a call that fails before anything is written, as a connection refused does: the client's `Error` has `Sent` false, and with retries on the call is repeated, for any method.
+
+### `httpclienttest.Lost`
+
+```go
+func Lost() Reply
+```
+
+Lost is a call whose connection is lost after the request was written: the client's `Error` has `Sent` true, and the call is repeated only when the request is idempotent.
+
+### `httpclienttest.Hang`
+
+```go
+func Hang() Reply
+```
+
+Hang is a call the server never answers after the request was written. It returns when the request's context ends, which is the client's `Options.Timeout` (move the `Clock` the client was given to reach it) or the caller's context. The client's `Error` has `Sent` true.
+
+### `httpclienttest.Func`
+
+```go
+func Func(f func(Call) Reply) Reply
+```
+
+Func is a reply the test works out from the call, for an answer that depends on its body, its headers or its path values. f returns the reply to use, built with the other constructors or another `Func`; it runs without the fake's lock held, so it may call `Calls` and `CallsTo`. It panics, naming the line, for a nil f, and a `Func` that returns the zero Reply fails the test.
+
+### `httpclienttest.Reply.With`
+
+```go
+func (r Reply) With(key, value string) Reply
+```
+
+With returns the reply with the response header key set to value, as `http.Header.Set` does, for a `Retry-After` or a `Location`. It panics, naming the line, for a reply that is not a response (`Status`, `Text`, `JSON`).
+
+### `httpclienttest.Reply.Times`
+
+```go
+func (r Reply) Times(n int) Reply
+```
+
+Times returns the reply made to answer n calls in a row: `Status(503).Times(2)` is two replies. It panics, naming the line, for n below 1.
+
 ## The log
 
 A retry is a Warn line, `httpclient: retrying`, with `method`, `url` (scheme, host and path), `attempt` (the one that failed), `max_attempts`, `sent`, `idempotent`, `wait` and `status` or `err`. A retryable response that was not retried, when `MaxAttempts` is above 1, is an Info line, `httpclient: not retried`, with the same attributes and the `reason`. A request that `net/http` wrote again on a new connection, when it is idempotent, is an Info line, `httpclient: the transport sent the request again on a new connection`. Nothing is logged for a call that succeeds on its first attempt or for a status that is never retried.

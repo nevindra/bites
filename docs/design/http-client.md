@@ -34,12 +34,13 @@ It is a module because it needs `net/http` and the core never imports it, and it
 5. **Limits are on by default**: 30 seconds for an attempt, 10 MiB for a response body, no redirect followed. [ADR 0097](../adr/0097-an-outbound-http-client-is-a-module-whose-every-failure-says-whether-the-request-was-sent.md), [ADR 0077](../adr/0077-four-principles-in-the-order-they-win.md)
 6. **Nothing is skipped in silence.** Every retry is a log line, a decision not to retry a response is a log line, the error says why there was no other attempt, and a trace is sent and an option turns it off. [ADR 0097](../adr/0097-an-outbound-http-client-is-a-module-whose-every-failure-says-whether-the-request-was-sent.md), [ADR 0059](../adr/0059-the-core-carries-w3c-trace-context-and-records-no-span.md)
 7. **A mistake in the options is a panic naming the line**, and a setting that would be ignored is refused. [ADR 0097](../adr/0097-an-outbound-http-client-is-a-module-whose-every-failure-says-whether-the-request-was-sent.md), [ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)
+8. **A test of code that calls another service puts `httpclienttest.Fake` where the network is, and the real `Client` runs over it.** It fails the test for a call no route matches, for a call past a route's last reply and, at the end, for a reply never used; it never passes a call through and has no switch to. [ADR 0097](../adr/0097-an-outbound-http-client-is-a-module-whose-every-failure-says-whether-the-request-was-sent.md)
 
 ## Decisions
 
 | ADR | What it decides |
 |---|---|
-| [0097](../adr/0097-an-outbound-http-client-is-a-module-whose-every-failure-says-whether-the-request-was-sent.md) | `modules/httpclient`: `Sent` on every error, opt-in bounded retries, the idempotent set, the statuses, the limits, the log, the trace, and what was left out |
+| [0097](../adr/0097-an-outbound-http-client-is-a-module-whose-every-failure-says-whether-the-request-was-sent.md) | `modules/httpclient`: `Sent` on every error, opt-in bounded retries, the idempotent set, the statuses, the limits, the log, the trace, the `httpclienttest` double, and what was left out |
 | [0090](../adr/0090-a-write-sent-again-with-the-same-idempotency-key-is-answered-with-the-first-answer.md) | the `Idempotency-Key` header the client treats as making a write repeatable, as the server side answers a repeat with the first answer |
 | [0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md) | why it is a module with its own `go.mod` |
 

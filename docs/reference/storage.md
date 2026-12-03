@@ -1,0 +1,330 @@
+# storage
+
+**The module that keeps files behind one interface with three disks (a directory, an S3-compatible store, memory), keys that cannot leave the store, a size limit on by default, an answer for a handler that serves an object, and temporary URLs for download and direct upload.**
+
+**Guide:** [Storing files](../guide/storage.md) · **Design:** [File storage](../design/storage.md)
+
+`github.com/nevindra/bites/modules/storage` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on the core of bites and on nothing else; the S3 disk signs its own requests. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/storage && go test ./...`, and the S3 ones read `BITES_S3_URL` (`http://access:secret@host:port`) and are skipped, saying so, without it. The decision is [ADR 0106](../adr/0106-file-storage-is-a-module-with-one-interface-three-disks-and-keys-that-cannot-leave-it.md).
+
+```go
+store, err := storage.NewLocal("var/uploads", storage.LocalOptions{})
+
+obj, err := store.Put(ctx, "avatars/42.png", in.Body, storage.Unknown) // in.Body is a bites.BodyReader
+f, err := storage.File(ctx, store, "avatars/42.png")                   // return f from a handler
+```
+
+### `storage.Store`
+
+```go
+type Store interface {
+	Put(ctx context.Context, key string, r io.Reader, size int64) (Object, error)
+	Open(ctx context.Context, key string) (io.ReadSeekCloser, error)
+	Stat(ctx context.Context, key string) (Object, error)
+	Delete(ctx context.Context, key string) error
+	Copy(ctx context.Context, from, to string) error
+	List(ctx context.Context, o ListOptions) (Page, error)
+}
+```
+
+Where an application keeps files. Every disk implements it with the same promises, held by `storagetest.TestStore`. A key that breaks the rules is `ErrInvalidKey` before the disk is touched; a call stops when its context is done; a Store is safe for concurrent use.
+
+### `storage.Store.Put`
+
+`Put(ctx, key, r, size)` writes the bytes of `r` under `key`, replacing what the key held, and returns the Object as stored. Nothing is visible under the key until the whole body has been written: a failed Put leaves the old object, or none. `size` is the exact number of bytes `r` holds, or `storage.Unknown`. A known size over the disk's `MaxSize` is `ErrTooLarge` before a byte is read; a reader that holds more or fewer bytes than `size` is `ErrSizeMismatch` and nothing is stored; with `Unknown` the disk reads up to `MaxSize` and a longer body is `ErrTooLarge`; any other negative size is an error that says to give the byte count. The body is streamed: Local, and S3 with a known size, hold a buffer of 32 KiB, S3 with `Unknown` 8 MiB, Memory the object. A content type is not stored; it is the type of the key's extension.
+
+### `storage.Store.Open`
+
+`Open(ctx, key)` returns the object's bytes as a reader that seeks (a ranged request seeks) and must be closed. A key that holds no object is `ErrNotFound` at `Open`, not at the first `Read`. The reader reads the object as `Open` found it: an object replaced while it is read fails the read with `ErrChanged`, and the bytes are never a mix of two.
+
+### `storage.Store.Stat`
+
+`Stat(ctx, key)` returns the object's size, modification time and ETag without reading its bytes, or `ErrNotFound`.
+
+### `storage.Store.Delete`
+
+`Delete(ctx, key)` removes the object. A key that holds none is not an error: it says "make it not exist", and it does not.
+
+### `storage.Store.Copy`
+
+`Copy(ctx, from, to)` writes the object at `from` under `to`, replacing what `to` held; `from` must exist (`ErrNotFound` otherwise). S3 copies inside the store without moving the bytes, up to 5 GiB.
+
+### `storage.Store.List`
+
+`List(ctx, ListOptions)` returns one page of the objects whose key starts with the prefix, in the order of their keys as bytes. See `ListOptions` and `Page`. It refuses a `Limit` outside 0 to 1000 and a prefix or `After` that is not a key.
+
+### `storage.Presigner`
+
+```go
+type Presigner interface {
+	PresignGet(ctx context.Context, key string, o GetURL) (Signed, error)
+	PresignPut(ctx context.Context, key string, o PutURL) (Signed, error)
+}
+```
+
+Implemented by S3, Memory and Local (Local only when it has a Signer). Assert it where it is needed: `p, ok := store.(storage.Presigner)`. A URL is built from the key and a signature with no call to the store, so it is also given for a key that holds no object, and the client that uses it learns that from the store. `PresignGet` returns a URL that reads the object until `Expires`; `PresignPut` returns a URL that writes exactly `Size` bytes under the key, replacing what it held.
+
+### `storage.GetURL`
+
+```go
+type GetURL struct {
+	Expires    time.Duration
+	Attachment string
+}
+```
+
+`Expires` is how long the URL works, from now: zero is `DefaultExpires` (15 minutes), a negative value or one over `MaxExpires` (7 days) is refused. `Attachment`, when not empty, makes the browser save the file under that name (only the part after the last `/` or `\` is used); empty sends no `Content-Disposition` and the browser shows the file when it can.
+
+### `storage.PutURL`
+
+```go
+type PutURL struct {
+	Expires time.Duration
+	Size    int64
+}
+```
+
+`Expires` is as for `GetURL`. `Size` is the exact number of bytes the client will send, from 0 to the disk's `MaxSize`; it is part of the signature, so a client that sends another length is refused by the store. There is no "unknown": an upload whose size the application cannot state goes through a `Put` in a handler.
+
+### `storage.Signed`
+
+```go
+type Signed struct {
+	Method  string
+	URL     string
+	Header  map[string]string
+	Expires time.Time
+}
+```
+
+A request the client makes against the store itself. `Method` is `GET` or `PUT`. `URL` is the whole address with its query string and works only with `Method` and `Header`; treat it as a secret until `Expires`. `Header` holds the headers the client must send exactly as given (an upload's `Content-Type` and `Content-Length`), and is empty for a download. S3's `PUT` URL signs both headers; Local's signs the `size` in its query.
+
+### `storage.Object`
+
+```go
+type Object struct {
+	Key     string
+	Size    int64
+	ModTime time.Time
+	ETag    string
+}
+```
+
+What a disk knows of a stored object. `ETag` identifies this content of the key: it changes when the object is replaced and is the same on every read of it. It is opaque and has no quotes; its form depends on the disk, so compare two ETags of one disk and do not read one. On S3 the `ModTime` of the Object that `Put` returns is the time of the store's answer; `Stat` has the store's own.
+
+### `storage.ListOptions`
+
+```go
+type ListOptions struct {
+	Prefix string
+	After  string
+	Limit  int
+}
+```
+
+`Prefix` limits the listing to the keys that start with it, as bytes and not as folders: `a/b` lists `a/b` and `a/bc`. It follows the key rules except that it may be empty, may end in `/` and may end in a part of a segment. `After` starts the listing after that key: the `Next` of the previous page, empty for the first. `Limit` is the most objects returned: zero is 1000, a negative value or one over it is refused.
+
+### `storage.Page`
+
+```go
+type Page struct {
+	Objects []Object
+	Next    string
+}
+```
+
+One page of a listing, in the order of the keys as bytes. Every key in `Objects` is one that `Open` accepts: an entry a disk holds under a name the key rules refuse (a `folder/` marker another tool made on S3, a dotfile on Local) is not listed. `Next` is the `After` of the next page and is empty when this is the last.
+
+### `storage.File`
+
+```go
+func File(ctx context.Context, s Store, key string) (bites.File, error)
+```
+
+The answer of a handler that serves the object at `key`: a `bites.File` with its size, modification time and ETag, so ranges, `If-None-Match`, `If-Modified-Since` and `HEAD` are answered by the core and a 304 or a HEAD reads nothing from the store. The body is opened only when one is sent, with the request's context. The content type is the type of the key's extension, or `application/octet-stream`; set `ContentType` on the result to say another and `Attachment` to make the browser save the file. A key that holds no object is `ErrNotFound` (404) and a key that breaks the rules is `ErrInvalidKey` (400). The store is asked twice, by `Stat` now and by `Open` when the body is sent; an object replaced between them fails that one answer with `ErrChanged`.
+
+### `storage.Unknown`
+
+`const Unknown int64 = -1`: the size to give `Put` when the reader's length is not known (a chunked upload). The disk then reads up to its `MaxSize` and fails with `ErrTooLarge` past it.
+
+### `storage.MaxKeyLength`
+
+`const MaxKeyLength = 1024`: the most bytes a key has, the limit of S3.
+
+### `storage.DefaultMaxSize`
+
+`const DefaultMaxSize int64 = 1 << 30`: the largest object a Local or S3 disk accepts when its options give no `MaxSize`, 1 GiB.
+
+### `storage.DefaultMemoryMaxSize`
+
+`const DefaultMemoryMaxSize int64 = 64 << 20`: the largest object a Memory disk accepts when its options give no `MaxSize`, 64 MiB, since it holds the object.
+
+### `storage.MaxListLimit`
+
+`const MaxListLimit = 1000`: the most objects a page of `List` holds, and what `Limit` 0 asks for.
+
+### `storage.DefaultExpires`
+
+`const DefaultExpires = 15 * time.Minute`: how long a temporary URL lasts when its options give no `Expires`.
+
+### `storage.MaxExpires`
+
+`const MaxExpires = 7 * 24 * time.Hour`: the longest a temporary URL may last, the limit of S3.
+
+### `storage.ErrNotFound`
+
+The key holds no object. It is a 404 whose message is `no such file` (never the key), and it is `fs.ErrNotExist`, so a `bites.File` whose `Open` returns it is a 404 too. Found with `errors.Is`; every disk's error wraps it in an `*Error`.
+
+### `storage.ErrInvalidKey`
+
+A key the rules refuse, a 400 whose message is `invalid file name`. A key is valid when it is 1 to 1024 bytes of UTF-8 with no control character and no backslash, and none of its `/`-separated segments is empty or starts with a dot: so no leading, trailing or doubled `/`, no `.` or `..` and no hidden file. The text of the error names the rule that failed. A key is never changed to make it valid. Build a key from an id and an extension you chose, not from a client's file name.
+
+### `storage.ErrTooLarge`
+
+An object over the disk's `MaxSize`, a 413 whose message is `file too large`. It is also what a direct upload's `Size` over `MaxSize` is refused with.
+
+### `storage.ErrConflict`
+
+A key on Local or Memory that is also the folder of another (`a` and `a/b`), which a file system cannot hold and S3 can: a 409. Keep keys portable by never using one as the folder of another.
+
+### `storage.ErrSizeMismatch`
+
+The reader of a `Put` held another number of bytes than the size given. It carries no status: the size came from the application, so it is a 500 and a log line.
+
+### `storage.ErrChanged`
+
+The object was replaced between `Stat` or `Open` and a later read of it. It carries no status: the answer being sent cannot be finished, and the next one is right.
+
+### `storage.Error`
+
+```go
+type Error struct {
+	Op     string
+	Key    string
+	Status int
+	Code   string
+	Sent   bool
+	Err    error
+}
+```
+
+The error of a call to a disk. `Op` is `put`, `open`, `stat`, `delete`, `copy`, `list`, `presign` or `check`; `Key` the key (empty for a list); `Status` and `Code` the store's HTTP status and its name for the failure (`AccessDenied`, `NoSuchBucket`), zero and empty when there was none. `Sent` is whether the request may have reached the store: false means nothing was written and repeating the call is safe, true includes "do not know" ([ADR 0097](../adr/0097-an-outbound-http-client-is-a-module-whose-every-failure-says-whether-the-request-was-sent.md) reads it the same way). `Err` is the cause: a sentinel above, the context's error, or the store's message with the option to check. Find it with `errors.As`.
+
+### `storage.Error.Error`
+
+The text names the operation, the key, the status and code, the cause, and, for a request that was not sent, that repeating it is safe: `storage: put "a b": 403 AccessDenied: Access Denied (request id ...): check that the credentials may do this on the bucket`.
+
+### `storage.Error.Unwrap`
+
+Returns `Err`, so `errors.Is(err, storage.ErrNotFound)` and `errors.Is(err, context.Canceled)` work.
+
+### `storage.NewLocal`
+
+```go
+func NewLocal(dir string, o LocalOptions) (*Local, error)
+```
+
+Returns the disk that keeps its objects in `dir`, creating `dir` (`0750`) when it does not exist. It returns an error, `storage.NewLocal: <reason>`, when `dir` is empty or cannot be created or opened, `MaxSize` is negative, `Signer` and `URL` are not both given or both empty, or `URL` is not an address or ends in `/`. Close the disk at shutdown.
+
+### `storage.LocalOptions`
+
+```go
+type LocalOptions struct {
+	MaxSize int64
+	Signer  *bites.Signer
+	URL     string
+	Clock   bites.Clock
+}
+```
+
+`MaxSize` is the largest object `Put` accepts: zero is `DefaultMaxSize`. `Signer` and `URL` make Local a Presigner: a temporary URL is a bites signed URL of a route the application registers. `URL` is where that route lives, `/files` or `https://app.example.com/files`: the URL of an object is `URL`, `/`, the key percent-encoded, signed for `GET` or, for an upload, for `PUT` with the query `size`. The route is the application's: `GET /files/{key...}` given `bites.SignedBy(signer)` and `bites.Public()` that returns `storage.File` (and reads `attachment` from the query for `File.Attachment`), and `PUT /files/{key...}` with a `bites.BodyReader` and a `MaxBody` that calls `Put` with the signed `size`. Give both or neither; Local with neither answers `PresignGet` and `PresignPut` with an error that says what to give. `Clock` gives the expiry its starting point: nil is the system clock.
+
+### `storage.Local`
+
+A disk that keeps objects as files in one directory: the key `a/b.png` is the file `b.png` in the folder `a`. It opens the directory as an `os.Root`, so a name that leaves it, a symbolic link that points out included, is refused by the operating system. `Put` writes a temporary file in the target's folder (named `.put-...`), writes it to disk and renames it over the key; a crash leaves a `.put-` file that no listing shows. Files are created `0640`, folders `0750`. A key that is also a folder is `ErrConflict`. `Delete` leaves an emptied folder. `List` is in the order of the keys as bytes whatever the file system's order is, and holds one folder's listing for each level of depth. It implements `Store` and `Presigner`.
+
+### `storage.Local.Close`
+
+Releases the directory. Calls after it fail.
+
+### `storage.NewMemory`
+
+```go
+func NewMemory(o MemoryOptions) *Memory
+```
+
+Returns an empty Memory disk. It panics, `storage.NewMemory: <reason>`, when `MaxSize` is negative.
+
+### `storage.MemoryOptions`
+
+```go
+type MemoryOptions struct {
+	MaxSize int64
+	Clock   bites.Clock
+}
+```
+
+`MaxSize` is the largest object `Put` accepts: zero is `DefaultMemoryMaxSize` (64 MiB). `Clock` gives an object's `ModTime` and a temporary URL's expiry: nil is the system clock, and a test gives the `bitetest.Clock` it moves.
+
+### `storage.Memory`
+
+The disk of a test: the one an application's tests give in place of Local or S3. It keeps the promises of `Store`, the key rules and the limits of the real disks, and it is as strict as the strictest of them: a key that is also the folder of another is `ErrConflict`. It is a Presigner whose URLs have the scheme `memory:` and name the key, the method, the expiry and the size (`memory://a/b.png?expires=...&method=GET`), so a test reads what a handler gave out; nothing serves them. It holds every object whole in memory: use it for tests, not for data.
+
+### `storage.NewS3`
+
+```go
+func NewS3(o S3Options) *S3
+```
+
+Returns the S3 disk. It panics, `storage.NewS3: <reason>` and `registered at file.go:N` on the next line, when `Region`, `Bucket`, `AccessKey` or `SecretKey` is empty, `Endpoint` is not an `http` or `https` address without a path, `Bucket` has a character a path-style address cannot carry, or `MaxSize` is negative or over 5 GiB. It calls nothing: call `Check` at start to learn that the credentials and the bucket work.
+
+### `storage.S3Options`
+
+```go
+type S3Options struct {
+	Endpoint     string
+	Region       string
+	Bucket       string
+	AccessKey    string
+	SecretKey    string
+	SessionToken string
+	MaxSize      int64
+	HTTPClient   *http.Client
+	Clock        bites.Clock
+}
+```
+
+`Endpoint` is the address of the store with a scheme and a host and no path; empty is AWS in `Region` (`https://s3.<Region>.amazonaws.com`). Cloudflare R2 is `https://<account>.r2.cloudflarestorage.com` with `Region` `auto`; MinIO is its address with any region (`us-east-1`). `Region` is the region the requests are signed for, `Bucket` the bucket, addressed in the path (`<endpoint>/<bucket>/<key>`). `AccessKey` and `SecretKey` are the credentials, read by the application from its configuration; `SessionToken` is the third part of temporary credentials and is empty for a long-lived key. Credentials are never looked up in the environment or from an instance role. `MaxSize` is zero for `DefaultMaxSize`, at most 5 GiB. `HTTPClient` nil is a client that keeps up to 32 idle connections to the store, waits 60 seconds for its answer and has no timeout of its own, since an object is streamed and the context is the bound; a client given has the same responsibility. `Clock` nil is the system clock.
+
+### `storage.S3`
+
+A disk that keeps objects in a bucket of an S3-compatible store (AWS S3, Cloudflare R2, MinIO), speaking the S3 REST API with its own request signer. A body of known size is one request and is streamed; a body of unknown size is a multipart upload in parts of 8 MiB that is aborted when it fails. The payload is sent as `UNSIGNED-PAYLOAD`: use `https` to a store you do not own. It does not retry: an `*Error` says whether the request was sent. It implements `Store` and `Presigner`.
+
+### `storage.S3.Check`
+
+`Check(ctx)` makes one request that lists nothing, and returns the error that says why the credentials, the bucket or the endpoint do not work (`check AccessKey, SecretKey and Region of S3Options`, `the bucket does not exist at this Endpoint and Region`). Call it when the application starts.
+
+### `storagetest.TestStore`
+
+```go
+func TestStore(t *testing.T, newStore func(t *testing.T) storage.Store, opts ...Options)
+```
+
+Runs one subtest for each promise of `storage.Store`, named as a sentence about behaviour, from the package `modules/storage/storagetest`. `newStore` is called once for each subtest and must return a disk with no object in it (a new directory, a new bucket), built with the `MaxSize` given in `Options`. Give at most one `Options`; a nil factory fails the test with what to give.
+
+### `storagetest.Options`
+
+```go
+type Options struct {
+	MaxSize int64
+}
+```
+
+`MaxSize` is the disk's `MaxSize` when the factory set a small one, so the suite can test the limit without writing a gigabyte. Zero skips the subtests about the limit, saying so; and a body of two parts of a multipart upload is tested only when the `MaxSize` is zero or at least 20 MiB.
+
+### `storagetest.TestPresigner`
+
+```go
+func TestPresigner(t *testing.T, newStore func(t *testing.T) storage.Store)
+```
+
+Runs the promises of a `storage.Presigner` that do not depend on the disk: the method and expiry of each URL, the default and the bounds of `Expires`, the size of an upload, a key the rules refuse. The store `newStore` returns must implement `storage.Presigner`.

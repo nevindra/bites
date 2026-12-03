@@ -91,15 +91,50 @@ req.Header.Set("Idempotency-Key", id) // made once for the operation, and kept f
 
 A call made inside a handler also sends the request's trace, a `traceparent` with a span of its own for each attempt, so the service called appears in the same trace. `NoTraceparent` turns that off for an API that should not see your trace id.
 
-## Testing
+## Testing code that calls another service
 
-**Give the client the clock your test moves, and a retry waits no time.** `Options.Clock` takes the `bitetest.Clock` the app uses, and the attempt timeout and the waits run on it. To make a call fail, point it at a closed port, or give `Options.Transport` one whose `DialContext` returns an error; the tests of the module do both.
+**Give the client a `httpclienttest.Fake` as its transport, and a test never reaches the network by accident.** The fake is a `http.RoundTripper`, so the real `Client` runs over it with its retries, its `Sent` and its limits; the test declares the calls it expects, and the fake fails the test for a call it did not declare and for a declared call the code did not make. The code under test takes the `*httpclient.Client`, as in production: there is no interface to write.
+
+```go
+func TestAChargeIsRetriedOnceAndSentWithItsKey(t *testing.T) {
+	fake := httpclienttest.New(t)
+	fake.Handle("POST api.example.com/charges",
+		httpclienttest.Status(503),
+		httpclienttest.JSON(201, map[string]string{"id": "ch_1"}))
+	client := httpclient.New(httpclient.Options{
+		Transport: fake,
+		Retry:     httpclient.Retry{MaxAttempts: 2, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond},
+	})
+
+	id, err := charge(ctx, client, 500, "key-1") // the function under test
+
+	if err != nil || id != "ch_1" {
+		t.Fatalf("id=%q err=%v", id, err)
+	}
+	calls := fake.CallsTo("POST api.example.com/charges")
+	if len(calls) != 2 || calls[1].Header.Get("Idempotency-Key") != "key-1" {
+		t.Fatalf("calls = %+v", calls)
+	}
+}
+```
+
+**A route is a method, a host and a path**, a `ServeMux` pattern such as `GET api.example.com/users/{id}`, with the wildcards of `net/http`; the method is required, and the scheme and the query are not part of it. **Its replies are used in order, each once**: two replies are two calls. `Times(n)` makes one answer n (`Status(503).Times(2)`), and `With` sets a header (`Status(429).With("Retry-After", "3")`). `Func` works the answer out from the call, for a reply that depends on its body or its `PathValue`. Declare each route once, with all its replies.
+
+**Make a call fail the way production does.** `Refused()` is a connection refused: `Sent` is false and the client repeats it whatever the method. `Lost()` is a connection lost after the request was written: `Sent` is true and the client repeats it only when the request is idempotent. `Hang()` is a server that never answers: give the client a short `Timeout`, or the `bitetest.Clock` it runs on and move it, and the call fails with `Sent` true.
+
+**Read what was called from `fake.Calls()` or `fake.CallsTo(pattern)`**, in order, with the method, the URL, the headers (the `traceparent` too), the body and the path values. There is no `AssertSent`: compare them with the test's own checks.
+
+**Three things fail the test, each saying what to change.** A call no route matches names the method, the URL without the values of its query, every route declared with how many of its replies were used, and the `Handle` line that would declare it; the call returns a not-sent, permanent error, so a client with retries does not repeat it. A call after a route's last reply says to add a reply or use `Times`. A reply never used fails the test when it ends, naming the route and the line that declared it: a handler that stopped calling its dependency is found by the test that declared the call. Nothing is passed to the network and there is no switch to let a call through.
+
+**Give the client the clock your test moves, and a retry waits no time.** `Options.Clock` takes the `bitetest.Clock` the app uses, and the attempt timeout and the waits run on it; the fake answers at once.
 
 ```go
 clk := bitetest.NewClock()
-client := httpclient.New(httpclient.Options{Clock: clk, Retry: httpclient.Retry{MaxAttempts: 3}})
+client := httpclient.New(httpclient.Options{Transport: fake, Clock: clk, Retry: httpclient.Retry{MaxAttempts: 3}})
 // start the call on a goroutine, then clk.Advance(d) for each wait it makes
 ```
+
+**Use a real server when a real connection is the point**: a TLS handshake that fails, a connection that a server closes while the client reuses it. Start an `httptest` server, or point the client at a closed port, or give `Options.Transport` an `*http.Transport` whose `DialContext` returns an error; the tests of the module do all three.
 
 ## A different policy
 

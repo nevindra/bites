@@ -9,7 +9,11 @@ import (
 // whether it is required and its description.
 func (l *loader) usage() string {
 	var b strings.Builder
-	b.WriteString("config: the settings (a flag beats the environment, which beats a file, which beats the default)")
+	if len(l.lo.envFiles) > 0 {
+		b.WriteString("config: the settings (a flag beats the environment, which beats a dotenv file, which beats a file, which beats the default)")
+	} else {
+		b.WriteString("config: the settings (a flag beats the environment, which beats a file, which beats the default)")
+	}
 	for _, f := range l.leaves {
 		var ways []string
 		if len(l.lo.flags) == 1 && !f.secret && !f.cplx {

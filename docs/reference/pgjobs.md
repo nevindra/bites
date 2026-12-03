@@ -137,7 +137,7 @@ Service returns the `bites.Service` that runs the jobs on this instance: registe
 func (c *Client) Work(ctx context.Context) (int, error)
 ```
 
-Work runs every due job on the caller's goroutine, one at a time, until none is due, and returns how many attempts it ran. It first takes back expired leases and enqueues due periods. The jobs a run enqueues run too when due, and a job is attempted at most once by one call. It is for a test (enqueue, `Work`, look at the result; with `bitetest.Clock`, `Advance` reaches a delay or a back-off) and for a tool that drains a queue; its attempts have their timeout and no heartbeat. Cancelling `ctx` puts the running job back without counting the attempt.
+Work runs every due job on the caller's goroutine, one at a time, until none is due, and returns how many attempts it ran. It first takes back expired leases and enqueues due periods. The jobs a run enqueues run too when due, and a job is attempted at most once by one call. It is for a test that expects a job to fail, for a tool that drains a queue, and under [`pgjobstest.RunDue`](#pgjobstestrundue), which a test that expects success calls instead (with `bitetest.Clock`, `Advance` reaches a delay or a back-off); its attempts have their timeout and no heartbeat. Cancelling `ctx` puts the running job back without counting the attempt.
 
 ### `pgjobs.Client.Prune`
 
@@ -685,3 +685,30 @@ const MaxUniqueKey = 512
 ```
 
 The longest a unique key may be, in bytes.
+
+### `pgjobstest.Entry`
+
+```go
+type Entry[A any] struct {
+	Record pgjobs.Record
+	Args   A
+}
+```
+
+Entry is one job of a kind as the table holds it: `Record` is the job as `List` returns it (state, attempt, run time, last error, the arguments as the stored JSON) and `Args` is those arguments decoded to the kind's argument type. It is in the package `github.com/nevindra/bites/modules/pgjobs/pgjobstest`, which is part of the module `pgjobs` and imports `testing`, so an application imports it from its test files only.
+
+### `pgjobstest.Enqueued`
+
+```go
+func Enqueued[A any](t testing.TB, c *pgjobs.Client, k *pgjobs.Kind[A]) []Entry[A]
+```
+
+Enqueued returns every job of kind `k` that `c`'s table holds, oldest first, whatever its state, so a job that has already run is still one the handler enqueued. Nothing enqueued is an empty slice: a test that expects no job asserts `len(...) == 0`. It reads committed rows through `Client.List`, so a job enqueued in a transaction that has not committed is not seen, and it lists the whole table's jobs of the kind, so the Client needs a table of the test's own (`Options.Table`). It fails the test, saying what to change, when the table cannot be read (the usual cause is that `Client.Migrations` was not run) or a stored argument does not decode to `A` (the kind's arguments changed since the job was stored).
+
+### `pgjobstest.RunDue`
+
+```go
+func RunDue(t testing.TB, c *pgjobs.Client) int
+```
+
+RunDue runs every job of `c` that is due on its clock, on the test's goroutine, as [`Client.Work`](#pgjobsclientwork) does, and returns how many attempts ran. Unlike `Work` it fails the test when an attempt it ran ended in an error (a handler's error, a panic, a timeout), naming the kind, the job id, the attempt and the error, since `Work` leaves the job to its back-off and the test would otherwise pass with the job's work undone. A job that failed in an earlier call and succeeds in this one does not fail it. A test that expects a failure calls `Work` and reads the job with [`Client.Get`](#pgjobsclientget). Give the Client a `bitetest.Clock` and `Advance` it to reach a delay or a back-off.

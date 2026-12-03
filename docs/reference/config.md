@@ -37,6 +37,8 @@ These are panics when `Load` is called, before any origin is read, and each ends
 | two `Env`, two `Flags`, two `SecretFiles` | `config.Load[Config]: Env was given twice; give one Env` |
 | a `Validate` on a nested struct | `config.Load[Config]: field DB has a Validate method, which is never called; declare it on Config` |
 | a key that is the flag set's own `h` or `help` | `config.Load[Config]: key help collides with the flag -help; rename the field with WireNames` |
+| `EnvFile` or `OptionalEnvFile` with a nil `fs.FS` or a name that is not a path inside it | `config.EnvFile: the name "/etc/app/.env" is not a path inside the fs.FS (no leading slash, no ".."); pass os.DirFS(dir) and ".env"` |
+| `EnvFile` without `Env` | `config.Load[Config]: EnvFile was given without Env, and the prefix of Env is what says which variables of the file are settings; add config.Env("APP", os.Environ()), or config.Env("APP", nil) to read only the file` |
 | a file with another extension | `config.File: the file "app.toml" does not end in .json, .yaml or .yml, the two formats read` |
 
 ### `config.Load`
@@ -55,7 +57,7 @@ Load returns a `T` filled from the origins it is given, or an error: a `*Error` 
 type Option interface{ /* unexported */ }
 ```
 
-Option says one origin, or the logger, to `Load`. It is made by `File`, `OptionalFile`, `Env`, `Flags`, `SecretFiles` and `Logger`. The order of the options does not decide which origin wins; it decides the order in which the unknown settings of each origin are listed.
+Option says one origin, or the logger, to `Load`. It is made by `File`, `OptionalFile`, `Env`, `EnvFile`, `OptionalEnvFile`, `Flags`, `SecretFiles` and `Logger`. The order of the options does not decide which origin wins; it decides the order in which the unknown settings of each origin are listed.
 
 ### `config.File`
 
@@ -88,6 +90,26 @@ APP_PORT: unknown setting (env); Kubernetes injects APP_SERVICE_HOST, APP_PORT a
 ```
 
 A `Secret` may also be set by its variable with the suffix `_FILE`. The same key in a map or a list of structs is an unknown setting whose message says to use the file. It panics for an empty prefix.
+
+### `config.EnvFile`
+
+```go
+func EnvFile(fsys fs.FS, name string) Option
+```
+
+EnvFile reads the settings from a dotenv file, the file `name` of `fsys` (`.env`, `.env.local`), as an environment of its own: the variables that start with the prefix of `Env` and an underscore are settings, named as there (`APP_DB_POOL_MAX`), and the others are not read (a `Logger` records their names, never their values). A setting is read from the real environment first and from this file only when the environment does not have it, and the file beats a configuration file: **flag, then environment, then dotenv file, then file, then default.** It needs `Env`, whose prefix says which variables are settings; `Env("APP", nil)` is the form for a program that reads only the file. It may be given more than once, and a later file wins over an earlier one. A file that does not exist or cannot be read is an error naming it. A variable under the prefix that no setting maps to is an error with its line (`APP_LISTN: unknown setting (env file .env, line 5); did you mean APP_LISTEN?`), the names `Env` was told are not settings are skipped, and a `_FILE` variable works for a `Secret` as in the environment. The origin in the log and in the errors is `env file .env, line 5`.
+
+The syntax is this subset, and nothing else is read. A line is `NAME=value`, with an optional `export ` before `NAME`; `NAME` is letters, digits and `_`, does not start with a digit, and has nothing between it and the `=`. A blank line, and a line whose first character after space or tab is `#`, is skipped. An unquoted value runs to the end of the line, is trimmed, and ends at a `#` that follows a space or a tab; a quote inside it is literal. A single-quoted value is literal. A double-quoted value takes `\n`, `\r`, `\t`, `\"` and `\\`, and no other backslash. After a closing quote only a `#` comment after a space may follow. A value is one line, and a control character other than a tab is refused. There is no expansion: a `$` followed by a letter, `_` or `{` in an unquoted or double-quoted value is refused, and the way out is single quotes. A name set twice is refused naming both lines. A byte-order mark and `\r\n` line ends are accepted. The file is at most 1 MiB.
+
+Every line the subset refuses is listed with the other wrong settings, as `.env: <rule> (env file .env, line 5)`, naming its line and never holding any of its text, since the text is a value; a name that was read is named, and a name that did not parse is not. It panics for a nil `fsys`, for a name that is not a path inside it, and for a `Load` with an `EnvFile` and no `Env`, naming the line of the call.
+
+### `config.OptionalEnvFile`
+
+```go
+func OptionalEnvFile(fsys fs.FS, name string) Option
+```
+
+OptionalEnvFile is `EnvFile` for a file that may not exist, as a developer's `.env` does not on a server. A file that exists and is wrong is still an error; only a missing file is skipped, and `Load` logs nothing about it.
 
 ### `config.Flags`
 

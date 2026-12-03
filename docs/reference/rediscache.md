@@ -1,0 +1,48 @@
+# rediscache
+
+**The module that keeps a Cache in Redis or Valkey as a `cache.Store`: one hash a key, every change one Lua script and one round trip, atomic across every instance, with the end of each entry on the app's clock.**
+
+**Guide:** [Caching and locks](../guide/caching.md) · **Design:** [Caching](../design/caching.md)
+
+`github.com/nevindra/bites/modules/rediscache` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)) that depends on `github.com/redis/go-redis/v9` and on [`cache`](./cache.md), and works with Redis 4.0 or later and with Valkey. Its tests run when `BITES_REDIS_URL` names a server (`redis://127.0.0.1:56379/0`) and are skipped, with a message naming it, otherwise; `BITES_REDIS_CLUSTER_ADDR` names a Redis Cluster node for the test that runs the suite on a cluster. The decision is [ADR 0105](../adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md) and [ADR 0093](../adr/0093-redis-and-valkey-stores-are-two-modules-and-every-change-is-one-lua-script.md). It passes [`cachetest.TestStore`](./cache.md#cachetestteststore) and [`cachetest.TestLock`](./cache.md#cachetesttestlock).
+
+```go
+client := redis.NewClient(&redis.Options{Addr: "localhost:6379"}) // Valkey too
+c := cache.New(cache.Options{Store: rediscache.New(rediscache.Options{Client: client})})
+```
+
+There is no table to create and no Service to register: Redis deletes a key when its TTL ends.
+
+What to know before using it:
+
+- **An entry is a hash of `e`, its end in microseconds on the app's clock, and `d`, its bytes.** The TTL only frees the space: an entry is judged by `e` against `bites.Now(ctx)`, so a test that moves a clock moves it and a Redis whose clock drifts does not disagree with the application.
+- **Keys are written as the `Cache` gives them**, its `Prefix` first, so they can be read and deleted with `redis-cli`. They are not hashed: never put an email or a secret in a key.
+- **One key a script**, so a cluster spreads the cache over its shards.
+- **Redis must not evict** keys that hold locks or counters: a server with `maxmemory-policy allkeys-lru` deletes them early, and a restart without persistence or a failover to a replica that was behind loses them, so a holder keeps working while another takes the lock.
+- Measured against Redis 7 over loopback, a `Get` is about 15 µs and 15 allocations (go-redis); a network adds its round trip.
+
+### `rediscache.New`
+
+```go
+func New(o Options) *Store
+```
+
+New returns a Store and connects nothing. It panics, `rediscache.New: <reason>` and `registered at file.go:N` on the next line, when `Client` is nil: `Client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: "localhost:6379"})`.
+
+### `rediscache.Options`
+
+```go
+type Options struct {
+	Client redis.UniversalClient
+}
+```
+
+`Client` is the application's client; required. It is any `redis.UniversalClient`: a `*redis.Client` for one server (Redis or Valkey), a Sentinel client from `redis.NewFailoverClient`, a `*redis.ClusterClient` or a `*redis.Ring`. The Store never closes it.
+
+### `rediscache.Store`
+
+```go
+type Store struct { /* unexported */ }
+```
+
+Store implements `cache.Store` over Redis or Valkey. Make one with `New`; the zero value is not usable. It is safe for concurrent use, and any number of instances may share a Redis. A Redis error is returned wrapped, `rediscache: <operation>: <error>`, with `errors.Is` and `errors.As` working through it. An `Increment` of an entry that is not an integer, or that would overflow, says so and changes nothing. The methods are those of [`cache.Store`](./cache.md#cachestore); times are kept in whole microseconds, so a time after the year 2255 is an error.

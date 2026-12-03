@@ -34,12 +34,15 @@ a request
 4. **A row lock outside a transaction is refused at the call**, and `pg.Tx` rolls back with a context that is not cancelled, makes a savepoint inside a transaction, and never runs fn again. [ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md)
 5. **A page's size and depth are bounded by types the client sends** (`pg.Limit` 1 to 200, `pg.Offset` 0 to 10000), and a cursor a client changed is at worst a 400. [ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md), [ADR 0024](../adr/0024-limits-are-on-by-default.md)
 6. **The pool has its limits on by default**: a connect timeout, a statement timeout and an idle-in-transaction timeout. [ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md), [ADR 0024](../adr/0024-limits-are-on-by-default.md)
+7. **A sort the client chooses is a list the declaration holds, and each allowed sort is a Feed or a Page of its own**: the type of the `Sort` field is the enum of the list, so the core answers 400 `query.sort` for any other value, the text of a request never becomes SQL, and `Check` prepares every sort. A filter is the declared SQL's own optional condition. [ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md), [ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)
+8. **A seed is a Go function over declarations, run in one transaction by `pg.Seed`, and safe to run again**: bites has no environment to refuse it in, so the application calls it from a main of its own and `pgtest.CheckSeed` holds the seeds to running twice. A factory is a function from a number to a valid row, with overrides, and no random value. [ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md)
+9. **A statement is reported, never its arguments**: `pg.Open` writes a Warn line for a statement slower than 500 ms on the request's logger, with its declaration and no value, at the cost of one allocation a statement; `pg.Observe` and `pgtest.Statements` give a test the count and the list of what ran. [ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md)
 
 ## Decisions
 
 | ADR | What it decides |
 |---|---|
-| [0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md) | `modules/pg`: declared statements, `pg.Check`, rows by name, `Insert` and `Update` from the struct, `pg.Tx`, constraint and contention errors, Feed and Page, `Open`, `pgtest` |
+| [0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md) | `modules/pg`: declared statements, `pg.Check`, rows by name, `Insert` and `Update` from the struct, `pg.Tx`, constraint and contention errors, Feed and Page, sorted lists, seeds and factories, observing statements, `Open`, `pgtest` |
 | [0014](../adr/0014-services-are-plain-go-values.md) | a handler reaches the database through the struct it is a method of, with no container |
 | [0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md) | how the tables the statements read are made and changed |
 | [0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md), [0088](../adr/0088-an-error-that-carries-data-states-its-type-with-error-status-and-sends-it-with-members.md) | how an error states its status and its members, which `pg`'s errors use |
@@ -47,7 +50,7 @@ a request
 
 ## Open questions
 
-- **A statement built at run time** (a sort the client picks among several columns, a search over many optional columns) cannot be declared and so cannot be checked; the declared SQL covers optional filters, and a design for the rest waits for an application that needs it.
+- **A statement built at run time** (a search over many optional columns that is not one `LIKE`) cannot be declared and so cannot be checked; the declared SQL covers optional filters (equal, a bound, one of a list), and a sort the client chooses is a declared list of sorts. A sort by two columns the client chooses, `?sort=status,-created_at`, is not built: each combination would be another declaration.
 - **A Feed ordered in two directions** (newest first, then a name ascending) is not built: the row comparison needs one direction.
 - **A partial update** (only the fields a PATCH sent) is a declared statement today; an `Update` of the fields an `Opt[Null[T]]` body holds waits for an application with many of them.
 - **A database other than Postgres** is a module of its own, when an application needs one.

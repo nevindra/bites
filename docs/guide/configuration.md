@@ -40,6 +40,7 @@ The key of `DB.PoolMax` is `db.pool_max`. In a file it is `{"db": {"pool_max": 2
 cfg, err := config.Load[Config](
 	config.File(os.DirFS("/etc/app"), "app.yaml"),
 	config.Env("APP", os.Environ(), "APP_CONFIG"),
+	config.OptionalEnvFile(os.DirFS("."), ".env"),
 	config.Flags(os.Args[1:]),
 	config.SecretFiles(os.DirFS("/")),
 	config.Logger(logger),
@@ -50,7 +51,7 @@ if err != nil {
 }
 ```
 
-A setting comes from the first origin that has it: **flag, then environment, then file, then default.** The order is fixed, it does not depend on the order of the options, and a setting present in several origins is not an error: that is how a deployment overrides a file. A later `File` wins over an earlier one, so a base file comes first and a local one after it. A file that does not exist is an error naming it, unless it is given with `OptionalFile`. `-h` and `-help` do not exit: `Load` returns an error for which `errors.Is(err, flag.ErrHelp)` holds and whose text is the usage, and `main` decides what to do with it.
+A setting comes from the first origin that has it: **flag, then environment, then dotenv file, then file, then default.** The order is fixed, it does not depend on the order of the options, and a setting present in several origins is not an error: that is how a deployment overrides a file. A later `File` wins over an earlier one, so a base file comes first and a local one after it. A file that does not exist is an error naming it, unless it is given with `OptionalFile`. `-h` and `-help` do not exit: `Load` returns an error for which `errors.Is(err, flag.ErrHelp)` holds and whose text is the usage, and `main` decides what to do with it.
 
 There is no `MustLoad`, because a library that exits takes the exit code, the stream and the format from `main`. The value is returned and nothing is registered anywhere: `main` builds the pool, the key and the clients from it and gives them to the handlers' struct and the [Providers](./providers.md) by closure.
 
@@ -78,6 +79,22 @@ No message contains a setting's value, because a password pasted into the wrong 
 ## Lists, maps and files
 
 **A list is an array in a file and one comma-separated value in the environment and in a flag** (`APP_PEERS=a:1,b:2`, `-peers a:1,b:2`), trimmed around the commas, so an element cannot contain a comma there. Its default is written the same way, `"Peers": "a:1,b:2"` in `Defaults`, and an origin that sets the list replaces the whole default. **A map and a list of structs are read from a file only**, and so is their default. The file is JSON or YAML by its extension; a scalar is the text written, so `no` is the string `no` and never the false of YAML 1.1, a duplicate key and a `null` are errors, and a YAML tag, anchor or merge key is refused because it is a second way to write a value.
+
+## A `.env` file for development
+
+**`OptionalEnvFile(os.DirFS("."), ".env")` reads the settings a developer keeps next to the code, and a real environment variable always beats it.** The file is `NAME=value` lines named as the environment names a setting (`APP_DB_URL=postgres://localhost/dev`), so it needs `Env`; give `Env("APP", nil)` to read nothing else. On a server there is no `.env`, `OptionalEnvFile` says nothing, and the environment of the process is the whole of it; `EnvFile` is the same for a file that must be there.
+
+```
+# .env, kept out of version control
+export APP_DB_URL=postgres://u:p@localhost/dev   # a comment after a space
+APP_LISTEN=:9000
+APP_GREETING="two\nlines"
+APP_TOKEN='pa$word'
+```
+
+A value is one line. A `#` starts a comment only after a space, so a password that has one keeps it; a double-quoted value takes `\n`, `\r`, `\t`, `\"` and `\\`; a single-quoted value is literal, which is the way to write a `$`. **Nothing is expanded.** `APP_DATA=${HOME}/data` is a refused line, not a literal and not a substitution, because a tool that expands and one that does not read the same file two ways. Every line the file gets wrong is listed with its number and never with its text: `.env: the value has a $ followed by a name or {, which this file does not expand ... (env file .env, line 5)`.
+
+A variable in the file that does not start with the prefix is not read and not an error, since the file may hold what other tools read; with a `Logger`, one record names those variables. A variable under the prefix that no setting has is an error with its line. A second file, `.env.local`, may follow the first and wins over it. The file is not private: a `Secret` that is in it is on the disk of everyone who has the checkout, so in production a secret is a `_FILE`.
 
 ## Testing
 

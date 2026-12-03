@@ -97,9 +97,11 @@ In the order the guide teaches them. Each row is one guide page and the referenc
 | [Limits and timeouts](./guide/limits.md) | [`Limits`, route options](./reference/app.md) | [Limits](./design/limits.md) |
 | [Deploying](./guide/deploying.md) | [`App.Listen`, `App.Shutdown`, options](./reference/app.md) | [The engine](./design/engine.md) |
 | [Background jobs](./guide/background-jobs.md) | [`pgjobs`](./reference/pgjobs.md) | [The engine](./design/engine.md) |
+| [Caching and locks](./guide/caching.md) | [`cache`](./reference/cache.md), [`pgcache`](./reference/pgcache.md), [`rediscache`](./reference/rediscache.md) | [Caching](./design/caching.md) |
 | [Calling other services](./guide/http-client.md) | [`httpclient`](./reference/httpclient.md) | [HTTP client](./design/http-client.md) |
 | [Migrating the database](./guide/migrations.md) | [`migrate`](./reference/migrate.md), [`pgmigrate`](./reference/pgmigrate.md) | [Migrations](./design/migrations.md) |
 | [Using the database](./guide/database.md) | [`pg`](./reference/pg.md) | [Database](./design/database.md) |
+| [Storing files](./guide/storage.md) | [`storage`](./reference/storage.md) | [File storage](./design/storage.md) |
 | [Configuration](./guide/configuration.md) | [`config`](./reference/config.md) | [Principles](./design/principles.md) |
 | [Observability](./guide/observability.md) | [Observers, metrics, traces, health](./reference/observability.md), [`otel`](./reference/otel.md) | [Observability](./design/observability.md) |
 | [Testing](./guide/testing.md) | [`bitetest`](./reference/bitetest.md) | [Testing](./design/testing.md) |

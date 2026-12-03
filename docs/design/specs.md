@@ -38,6 +38,7 @@ go run ./cmd/mutate <rule>      each planted bug brought back into the code: its
 | [0096](../adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md) | a rule kept by several actors has a TLA+ spec, calibrated, checked by conformance and mutation, and kept with its code |
 | [0090](../adr/0090-a-write-sent-again-with-the-same-idempotency-key-is-answered-with-the-first-answer.md) | the `Idempotency` key's claim, answer and replay, held by `specs/idempotency` |
 | [0091](../adr/0091-a-concurrency-limiter-bounds-the-requests-running-queues-a-few-and-answers-the-rest-503.md) | the `ConcurrencyLimiter`'s slots, backlog, timers and drain, held by `specs/concurrency-limiter` |
+| [0105](../adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md) | one holder inside its lease on a cache lock and a release by token only, held by `specs/cache-lock` |
 | [0092](../adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-a-job-lock-lets-one-instance-run-each-occurrence.md) | one instance per occurrence of a `Cron` job through a `JobLock`, held by `specs/cron-joblock` |
 | [0095](../adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md) | the job queue whose lease, fence, pause and per-key limit are the first three specs |
 

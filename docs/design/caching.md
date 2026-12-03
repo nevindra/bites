@@ -1,0 +1,47 @@
+# Caching
+
+**How an application keeps computed values, counters and locks: a module over a Store that is memory, Postgres or Redis, with typed JSON values, a Remember that runs its function once, bounded by default, and a lock held to a TLA+ spec.**
+
+**Guide:** [Caching and locks](../guide/caching.md) · **Reference:** [`cache`](../reference/cache.md), [`pgcache`](../reference/pgcache.md), [`rediscache`](../reference/rediscache.md)
+
+## Overview
+
+An application caches what is expensive to compute and shared between requests, counts in a window, and sometimes needs one instance at a time to do a thing. The module `cache` gives those over a `Store` of six methods that knows keys, bytes and time; a `Cache` above it adds types, limits, single flight and locks. The core knows nothing of it.
+
+```text
+cache.Remember[T](ctx, c, key, ttl, fn)
+  Get                                        hit, fresh: decode and return
+                                             hit, stale (StaleFor): return, refresh once in the background
+  miss: one run per key in this process      the others wait, each decodes its own copy
+    run on WithoutCancel(ctx), ComputeTimeout
+    Store.Get again, then fn, then Store.Set
+  Store: Memory | pgcache (a row a key) | rediscache (a hash a key, one script a change)
+
+c.Lock(ctx, key, ttl, wait)   Store.Add of a random token; polls until wait
+l.Release(ctx)                Store.DeleteIf of the token; ErrLockLost when it was no longer ours
+```
+
+## Rules
+
+1. **The interface and its modules are outside the core.** `modules/cache` imports the core only; each backend is a module with its own `go.mod`; its suite `cachetest` sits beside the interface. [ADR 0105](../adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md), [ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md), [ADR 0086](../adr/0086-a-store-is-held-to-its-interface-by-a-conformance-suite-in-bitetest.md)
+2. **Every entry has a lifetime and every limit is on.** A ttl that is not positive, a key over 250 bytes, a value over 1 MiB, a function over 30 seconds and a memory store over 10,000 entries or 64 MiB are errors or evictions that say so. [ADR 0105](../adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md), [ADR 0024](../adr/0024-limits-are-on-by-default.md)
+3. **Time is the app's clock in every store.** An entry ends at `bites.Now(ctx)` plus its ttl; the TTL of Redis and the sweep of Postgres only free space. [ADR 0105](../adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md), [ADR 0086](../adr/0086-a-store-is-held-to-its-interface-by-a-conformance-suite-in-bitetest.md)
+4. **A miss is computed once per key in a process, on a context no caller can cancel, and an error is not cached.** A caller waits for its own context only. [ADR 0105](../adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md)
+5. **A lock is taken in one atomic step and released by its token only**, across every instance; a lock that was lost is reported as `ErrLockLost`. Held by `specs/cache-lock`, the suite `cachetest.TestLock` and six mutations. [ADR 0105](../adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md), [ADR 0096](../adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)
+6. **Every change in Redis is one Lua script and in Postgres one statement**, so it is one round trip and atomic for the key. [ADR 0105](../adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md), [ADR 0093](../adr/0093-redis-and-valkey-stores-are-two-modules-and-every-change-is-one-lua-script.md)
+
+## Decisions
+
+| ADR | What it decides |
+|---|---|
+| [0105](../adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md) | the three modules, the Store, JSON values, `Remember` and `StaleFor`, counters, locks and their spec, the limits |
+| [0093](../adr/0093-redis-and-valkey-stores-are-two-modules-and-every-change-is-one-lua-script.md) | the pattern `rediscache` follows: a script a change, time in microseconds |
+| [0086](../adr/0086-a-store-is-held-to-its-interface-by-a-conformance-suite-in-bitetest.md) | a store held to its interface by a suite, on the app's clock |
+| [0096](../adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md) | the spec the lock is held to |
+
+## Open questions
+
+- **A fencing token for a lock** a database checks on every write, for work that must not overlap even when a holder outlives its ttl, is not built; it waits for an application whose work cannot be made safe by a longer ttl.
+- **`Extend` of a lock** and a **cross-instance single flight in `Remember`** wait for an application that asks; a `Lock` around `Remember` is the way today.
+- **A tagged `Forget`** (drop every key of a tag) and a **multi-level cache** (memory in front of Redis) are not built.
+- **A codec of our own** to cut the allocations of `encoding/json` waits for a load that shows them.

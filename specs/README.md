@@ -11,6 +11,7 @@ The TLA+ specs of bites and the tooling that holds them to the code ([ADR 0096](
 | [`idempotency`](idempotency/README.md) | a write sent again with the same key is answered with the first answer and the handler's work is done once | the requests that carry one key, the store's entry, time and eviction |
 | [`concurrency-limiter`](concurrency-limiter/README.md) | at most Limit requests run behind a `ConcurrencyLimiter`, no slot is lost to a hand-off, a timer or a context that ends, and every request that arrived runs or ends | requests, the waiters' timers, a context that ends, a release, Shutdown |
 | [`cron-joblock`](cron-joblock/README.md) | one instance runs each occurrence of a Cron job, never twice, never overlapped, never late or early, never after Stop | the instances sharing a `JobLock`, their clocks, the timers, Stop |
+| [`cache-lock`](cache-lock/README.md) | one instance is inside its lease on a cache lock, a Release never removes another holder's lock, a lost lock is reported as `ErrLockLost` | the instances sharing a Store, the ttl, the clock |
 
 ## Running them
 

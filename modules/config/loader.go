@@ -25,7 +25,9 @@ type loader struct {
 	files   []*loadedFile
 	flagSet map[string]string // flag name -> text
 	flagBad map[string]bool   // flags already reported
-	envSet  map[string]string
+	procEnv *envLayer         // the real environment, nil without Env
+	dotEnv  []*envLayer       // one per EnvFile, nil for a file that is missing or wrong
+	dotSkip map[int][]string  // per EnvFile, the names outside the prefix that were not read
 	origins map[string]string // key -> origin, for the log
 	texts   map[string]string // key -> text written, for the log
 }
@@ -87,6 +89,11 @@ func (l *loader) run() error {
 		}
 		l.files[i] = &loadedFile{f.name, root}
 	}
+	dotProbs := map[int][]Problem{}
+	l.dotEnv = make([]*envLayer, len(l.lo.envFiles))
+	for i, d := range l.lo.envFiles {
+		l.readEnvFile(i, d, dotProbs)
+	}
 	if len(l.lo.flags) == 1 {
 		if help := l.readFlags(l.lo.flags[0].args); help {
 			return &helpError{l.usage()}
@@ -107,7 +114,12 @@ func (l *loader) run() error {
 				l.walkUnknown(l.sc, lf.root, "", lf.name, ref)
 			}
 		case 'e':
-			l.unknownEnv(l.lo.env[ref.idx], ref)
+			l.unknownEnv(l.lo.env[ref.idx], ref, nil)
+		case 'd':
+			l.probs = append(l.probs, dotProbs[ref.idx]...)
+			if ly := l.dotEnv[ref.idx]; ly != nil {
+				l.unknownEnv(l.lo.env[0], ref, ly)
+			}
 		}
 		l.probs = append(l.probs, l.unknown[ref]...)
 	}
@@ -146,7 +158,12 @@ func (l *loader) resolve(f *field) {
 		}
 	}
 	if src == nil && !bad && len(l.lo.env) == 1 && !f.cplx {
-		src, bad = l.envSource(f)
+		src, bad = l.envSource(f, l.procEnv)
+	}
+	for i := len(l.dotEnv) - 1; i >= 0 && src == nil && !bad && !f.cplx; i-- {
+		if l.dotEnv[i] != nil {
+			src, bad = l.envSource(f, l.dotEnv[i])
+		}
 	}
 	if src == nil && !bad {
 		for i := len(l.files) - 1; i >= 0; i-- {
@@ -194,6 +211,11 @@ func (l *loader) ways(f *field) string {
 			parts = append(parts, v+"_FILE")
 		}
 	}
+	if len(l.lo.env) == 1 && !f.cplx {
+		for _, d := range l.lo.envFiles {
+			parts = append(parts, envName(l.lo.env[0].prefix, f.key)+" in "+d.name)
+		}
+	}
 	for _, fo := range l.lo.files {
 		parts = append(parts, fmt.Sprintf("%q in %s", f.key, fo.name))
 	}
@@ -220,26 +242,26 @@ func lookup(root *node, key string) (*node, int) {
 	return n, line
 }
 
-func (l *loader) envSource(f *field) (src *source, bad bool) {
+func (l *loader) envSource(f *field, ly *envLayer) (src *source, bad bool) {
 	name := envName(l.lo.env[0].prefix, f.key)
-	v, has := l.envSet[name]
-	fv, hasFile := l.envSet[name+"_FILE"]
+	v, has := ly.set[name]
+	fv, hasFile := ly.set[name+"_FILE"]
 	if !f.secret {
 		hasFile = false
 	}
 	switch {
 	case has && hasFile:
-		l.add(f.key, "env "+name+"_FILE", fmt.Sprintf("%s and %s_FILE are both set; set one", name, name))
+		l.add(f.key, ly.origin(name+"_FILE"), fmt.Sprintf("%s and %s_FILE are both set; set one", name, name))
 		return nil, true
 	case has:
-		return &source{origin: "env " + name, text: v}, false
+		return &source{origin: ly.origin(name), text: v}, false
 	case hasFile:
 		text, err := l.readSecretFile(fv)
 		if err != "" {
-			l.add(f.key, "env "+name+"_FILE", err)
+			l.add(f.key, ly.origin(name+"_FILE"), err)
 			return nil, true
 		}
-		return &source{origin: "env " + name + "_FILE", text: text}, false
+		return &source{origin: ly.origin(name + "_FILE"), text: text}, false
 	}
 	return nil, false
 }
@@ -591,15 +613,74 @@ func (l *loader) secretWays(f *field) string {
 }
 
 func (l *loader) readEnv(e envOpt) {
-	l.envSet = map[string]string{}
+	l.procEnv = &envLayer{set: map[string]string{}}
 	for _, kv := range e.environ {
 		if k, v, ok := strings.Cut(kv, "="); ok {
-			l.envSet[k] = v
+			l.procEnv.set[k] = v
 		}
 	}
 }
 
-func (l *loader) unknownEnv(e envOpt, ref originRef) {
+// envLayer is one environment: the process's, or the variables of a dotenv file.
+type envLayer struct {
+	set   map[string]string
+	order []string       // names in file order, for the unknown ones
+	lines map[string]int // line of each name; nil for the process's environment
+	file  string
+}
+
+// origin says where the variable name was read from.
+func (ly *envLayer) origin(name string) string {
+	if ly.lines == nil {
+		return "env " + name
+	}
+	return "env file " + ly.file + ", line " + strconv.Itoa(ly.lines[name])
+}
+
+// readEnvFile reads the i-th EnvFile into a layer, keeping the variables under the prefix. The
+// names outside it are not settings, as PATH is not, and are counted for the log.
+func (l *loader) readEnvFile(i int, d envFileOpt, probs map[int][]Problem) {
+	origin := "env file " + d.name
+	data, err := fs.ReadFile(d.fsys, d.name)
+	if err != nil {
+		if d.optional && errors.Is(err, fs.ErrNotExist) {
+			return
+		}
+		msg := "the file cannot be read: " + trimPath(err, d.name)
+		if errors.Is(err, fs.ErrNotExist) {
+			msg = "the file does not exist"
+		}
+		probs[i] = append(probs[i], Problem{Key: d.name, Origin: origin, Message: msg})
+		return
+	}
+	if len(data) > maxDotenv {
+		probs[i] = append(probs[i], Problem{Key: d.name, Origin: origin, Message: fmt.Sprintf("the file is over %d bytes, which a file of settings is not", maxDotenv)})
+		return
+	}
+	entries, bad := parseDotenv(data)
+	for _, p := range bad {
+		probs[i] = append(probs[i], Problem{Key: d.name, Origin: origin + ", line " + strconv.Itoa(p.line), Message: p.msg})
+	}
+	prefix := l.lo.env[0].prefix + "_"
+	ly := &envLayer{set: map[string]string{}, lines: map[string]int{}, file: d.name}
+	for _, e := range entries {
+		if !strings.HasPrefix(e.name, prefix) {
+			if l.dotSkip == nil {
+				l.dotSkip = map[int][]string{}
+			}
+			l.dotSkip[i] = append(l.dotSkip[i], e.name)
+			continue
+		}
+		ly.set[e.name] = e.value
+		ly.lines[e.name] = e.line
+		ly.order = append(ly.order, e.name)
+	}
+	if len(bad) == 0 {
+		l.dotEnv[i] = ly
+	}
+}
+
+func (l *loader) unknownEnv(e envOpt, ref originRef, ly *envLayer) {
 	valid := map[string]*field{}
 	var names []string
 	for _, f := range l.leaves {
@@ -615,16 +696,29 @@ func (l *loader) unknownEnv(e envOpt, ref originRef) {
 	for _, s := range e.skip {
 		skip[s] = true
 	}
-	for _, kv := range e.environ {
-		name, _, ok := strings.Cut(kv, "=")
-		if !ok || !strings.HasPrefix(name, e.prefix+"_") || skip[name] {
+	var vars []string
+	if ly != nil {
+		vars = ly.order
+	} else {
+		for _, kv := range e.environ {
+			if name, _, ok := strings.Cut(kv, "="); ok {
+				vars = append(vars, name)
+			}
+		}
+	}
+	for _, name := range vars {
+		if !strings.HasPrefix(name, e.prefix+"_") || skip[name] {
 			continue
+		}
+		where := "env"
+		if ly != nil {
+			where = ly.origin(name)
 		}
 		if f, ok := valid[name]; ok {
 			if !f.cplx {
 				continue
 			}
-			l.addUnknown(ref, name, "env", "unknown setting; a map or a list of structs is read from a file only, set "+f.key+" in the file")
+			l.addUnknown(ref, name, where, "unknown setting; a map or a list of structs is read from a file only, set "+f.key+" in the file")
 			continue
 		}
 		msg := "unknown setting"
@@ -632,11 +726,11 @@ func (l *loader) unknownEnv(e envOpt, ref originRef) {
 			msg += "; only a Secret is read from a file named by a _FILE variable, and " + valid[base].key + " is not one"
 		} else if near, ok := nearest(name, names); ok {
 			msg += "; did you mean " + near + "?"
-		} else if k8sLink(strings.TrimPrefix(name, e.prefix+"_")) {
+		} else if ly == nil && k8sLink(strings.TrimPrefix(name, e.prefix+"_")) {
 			svc := strings.ToLower(strings.ReplaceAll(e.prefix, "_", "-"))
 			msg += fmt.Sprintf("; Kubernetes injects %s_SERVICE_HOST, %s_PORT and %s_PORT_<n>_TCP... for a Service named %s: set enableServiceLinks: false on the pod, or list %s among the non-settings of Env", e.prefix, e.prefix, e.prefix, svc, name)
 		}
-		l.addUnknown(ref, name, "env", msg)
+		l.addUnknown(ref, name, where, msg)
 	}
 }
 
@@ -686,6 +780,12 @@ func (l *loader) collect(err error) {
 func (l *loader) log() {
 	if l.lo.logger == nil {
 		return
+	}
+	for i, d := range l.lo.envFiles {
+		if names := l.dotSkip[i]; len(names) > 0 {
+			l.lo.logger.LogAttrs(context.Background(), slog.LevelInfo, "config: env file variables outside the prefix were not read",
+				slog.String("file", d.name), slog.String("prefix", l.lo.env[0].prefix+"_"), slog.Int("count", len(names)), slog.String("names", strings.Join(names, ",")))
+		}
 	}
 	for _, f := range l.leaves {
 		origin := l.origins[f.key]

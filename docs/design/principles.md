@@ -49,7 +49,7 @@ bites is a framework offered to the public: a JSON API over Postgres with long-l
 | [0004](../adr/0004-go-1-27-minimum.md) | Go 1.27 is the minimum, for generic methods and `encoding/json/v2` |
 | [0006](../adr/0006-no-third-party-dependency-in-the-core.md) | the core imports the standard library only |
 | [0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md) | optional features are modules under `modules/`, each with its own `go.mod` |
-| [0080](../adr/0080-configuration-is-a-module-that-fills-a-typed-struct-from-flags-environment-and-files.md) | configuration is the module `modules/config`, which fills a typed struct from flags, the environment and files, reads nothing by itself, and refuses every wrong setting at start-up |
+| [0080](../adr/0080-configuration-is-a-module-that-fills-a-typed-struct-from-flags-environment-and-files.md) | configuration is the module `modules/config`, which fills a typed struct from flags, the environment, a dotenv file and files, reads nothing by itself, and refuses every wrong setting at start-up |
 | [0026](../adr/0026-no-global-state-and-one-behaviour.md) | no package-level state, no environment variables, one behaviour in every build |
 | [0034](../adr/0034-versioning-before-1-0.md) | breaking changes are allowed before 1.0; no changelog before the first tag, and a release page says what to change |
 
