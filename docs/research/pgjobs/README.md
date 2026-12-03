@@ -79,3 +79,38 @@ The claim index is partial on `state = 'available'`, so the million completed ro
 - A durable server (`fsync=on`, `synchronous_commit=on`) pays a WAL flush per commit, which on this kind of disk is the larger part of a round trip; the figures here are an upper bound for one instance.
 - Several instances share the claim index and contend on the same rows only as `SKIP LOCKED` lets them; the throughput of several instances was not measured.
 - A prune on a table where few rows match uses the finished index; only the case above was run.
+
+## The pause, the fence and the versions (2026-12-03)
+
+Run again after `Job.Fence`, `Job.Complete`, `Client.Pause` and the schema's versions were added ([ADR 0095](../../adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), revised in place), to see what the claim's new sub-select costs: every claim now reads the queue's row `FOR SHARE`, and the writes that end an attempt check `state = 'running'`. Machine: AMD Ryzen 7 9700X, Linux, Go 1.27.4. Postgres 18.7 in Docker (`postgres:18`) with `fsync=off` and `synchronous_commit=off`, its container pinned to cores 2,3,10,11 and the benchmark to 4-7,12-15. Before is commit c3bdda1 built in a worktree of its own, after is the working tree on top of it, both built in the same session; three rounds, before and after interleaved, `-test.benchtime 3000x`.
+
+```sh
+BITES_PG_URL=postgres://... go test -c -o after.test .      # and before.test from c3bdda1
+taskset -c 4-7,12-15 ./after.test -test.run '^$' -test.bench 'Enqueue|Complete' -test.benchtime 3000x
+```
+
+| Benchmark | Before (3 rounds) | After (3 rounds) | Change |
+|---|---|---|---|
+| Enqueue, no notify | 39,298 to 39,676 jobs/s | 38,211 to 38,634 jobs/s | -2% to -4%, about the spread |
+| Enqueue, with notify | 22,672 to 23,789 jobs/s | 22,805 to 23,471 jobs/s | inside the spread |
+| Complete, 1 worker | 13,419 to 14,008 jobs/s | 12,902 to 12,966 jobs/s | -4% to -8% |
+| Complete, 8 workers | 35,649 to 37,482 jobs/s | 33,742 to 34,592 jobs/s | -5% to -10% |
+
+The enqueue writes one more column (`concurrency_key`, NULL) and is otherwise the same statement. The completion's loss is the claim's: the sub-select on `<table>_queues` is one more index lookup and row lock per claim statement, which a claim of one job (one worker) pays per job and a claim of eight shares. Not measured here: the claim of a queue with a kind limited per key, measured in the next section; and the plan of the claim on a million completed jobs, which `TestTheClaimQueryIsAnIndexScanOnATableOfAMillionCompletedJobs` checks and was not rerun.
+
+## The claim of a kind limited per key, on a deep backlog (2026-12-03)
+
+A risk review of the per-key limit found its claim slow on a deep backlog: it ranked every due job of the queue with a window function and counted the running jobs of each one's key with a sub-select per row. `limitclaim/` times it. It makes a table with one kind (`MaxRunningPerKey: 1`), puts each of 10 keys at its limit with one running job, enqueues 200,000 due jobs over those keys, and times `Client.Work` (its rescue, then one claim of one job): first with every key at its limit (the claim takes nothing), then with one job of a free key behind the whole backlog (the claim takes it and `Work` claims once more, finding nothing, so two claims). Same machine, Postgres and pinning as the section above; before is the claim of the section above, after is the claim that counts the running jobs once with a `GROUP BY`, leaves a key at its limit out before anything is sorted, and ranks only the first `4 × batch` due jobs of the other keys. Fifteen runs a scenario, three rounds, before and after interleaved, at c3bdda1 plus the working tree.
+
+```sh
+cd docs/research/pgjobs/limitclaim
+BITES_PG_URL=postgres://... go build -o after .     # before: the same, with pgjobs replaced by a copy of the code before
+taskset -c 4-7,12-15 ./after -reps 15
+```
+
+| Scenario (median of 15) | Before (3 rounds) | After (3 rounds) |
+|---|---|---|
+| every key at its limit, 200,000 due | 479 to 547 ms | 75.5 to 76.4 ms |
+| one free key behind them (two claims) | 978 to 1,110 ms | 151 to 154 ms |
+
+The worst run of a round was 652 to 801 ms before and 79 to 81 ms after for the first scenario. What is left after is a read of every due job of the queue, filtered against the few running keys: a claim of a queue whose every due job belongs to a full key still reads them all, in about 0.4 µs a job here. A prefix of the claim's order holds each job's rank among all due jobs of its key, since the rank follows the same order, so the limit holds; a prefix filled by one key's jobs gives a batch smaller than the free workers (that key's free places), never an empty one, and the key is left out of the next claim once it is full.

@@ -57,7 +57,7 @@ func newWorld(t testing.TB) *world {
 	}
 	w := &world{t: t, pool: pool, table: fmt.Sprintf("t_jobs_%d_%d", os.Getpid(), tableSeq.Add(1)), logs: &logBuf{}}
 	t.Cleanup(func() {
-		pool.Exec(context.Background(), `DROP TABLE IF EXISTS "`+w.table+`", "`+w.table+`_periodic"`)
+		pool.Exec(context.Background(), `DROP TABLE IF EXISTS "`+w.table+`", "`+w.table+`_periodic", "`+w.table+`_migrations", "`+w.table+`_queues"`)
 		pool.Close()
 	})
 	return w
@@ -71,7 +71,7 @@ func (w *world) client(o pgjobs.Options) *pgjobs.Client {
 		o.Log = slog.New(slog.NewTextHandler(w.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
 	c := pgjobs.New(o)
-	if err := c.CreateTable(context.Background()); err != nil {
+	if err := c.Migrate(context.Background()); err != nil {
 		w.t.Fatal(err)
 	}
 	return c
@@ -269,21 +269,118 @@ func must[T any](v T, err error) T {
 	return v
 }
 
-func TestCreateTableRunsTheSchemaAndCanRunAgain(t *testing.T) {
+// ADR 0095, "The schema has versions": Migrate runs every version once, records it, and changes
+// nothing when run again.
+func TestMigrateRunsEveryVersionRecordsItAndCanRunAgain(t *testing.T) {
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{})
-	if err := c.CreateTable(ctx); err != nil {
-		t.Fatalf("a second CreateTable: %v", err)
+	if err := c.Migrate(ctx); err != nil {
+		t.Fatalf("a second Migrate: %v", err)
+	}
+	ms := c.Migrations()
+	for i, m := range ms {
+		if m.Version != i+1 {
+			t.Fatalf("Migrations()[%d].Version = %d, want %d", i, m.Version, i+1)
+		}
+		if want := fmt.Sprintf(`INSERT INTO "%s_migrations" (version) VALUES (%d)`, w.table, m.Version); !strings.Contains(m.SQL, want) {
+			t.Errorf("migration %d does not record its own version (%q)", m.Version, want)
+		}
+	}
+	var got []int
+	rows, _ := w.pool.Query(ctx, `SELECT version FROM "`+w.table+`_migrations" ORDER BY version`)
+	for rows.Next() {
+		var v int
+		rows.Scan(&v)
+		got = append(got, v)
+	}
+	if len(got) != len(ms) || got[len(got)-1] != len(ms) {
+		t.Fatalf("recorded versions %v, want 1 to %d", got, len(ms))
 	}
 	for _, want := range []string{`CREATE TABLE IF NOT EXISTS "` + w.table + `"`, `"` + w.table + `_claim_idx"`, `WHERE state = 'available'`, `CREATE UNIQUE INDEX IF NOT EXISTS "` + w.table + `_unique_idx"`, `"` + w.table + `_periodic"`} {
-		if !strings.Contains(c.Schema(), want) {
-			t.Errorf("Schema lacks %q", want)
+		if !strings.Contains(ms[0].SQL, want) {
+			t.Errorf("version 1 lacks %q", want)
 		}
 	}
 	var n int
 	w.pool.QueryRow(ctx, `SELECT count(*) FROM pg_indexes WHERE tablename = $1`, w.table).Scan(&n)
-	if n != 5 {
-		t.Fatalf("the table has %d indexes, want the key and four", n)
+	if n != 6 {
+		t.Fatalf("the table has %d indexes, want the key and five (claim, running, unique, finished, concurrency)", n)
+	}
+}
+
+// ADR 0095, "The schema has versions": a table made by the CREATE TABLE IF NOT EXISTS of before
+// versions existed is taken up as version 1, its jobs kept.
+func TestATableMadeBeforeVersionsExistedIsTakenUpAsVersionOne(t *testing.T) {
+	w := newWorld(t)
+	c := pgjobs.New(pgjobs.Options{Pool: w.pool, Table: w.table})
+	v1 := c.Migrations()[0].SQL
+	old := v1[:strings.Index(v1, `CREATE TABLE IF NOT EXISTS "`+w.table+`_migrations"`)]
+	if _, err := w.pool.Exec(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.pool.Exec(ctx, `INSERT INTO "`+w.table+`" (id, kind, queue, state, args, priority, attempt, max_attempts, scheduled_at, run_at, created_at) VALUES (gen_random_uuid(), 'k', 'default', 'available', '{}', 0, 0, 1, now(), now(), now())`); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var jobs int
+	w.pool.QueryRow(ctx, `SELECT count(*) FROM "`+w.table+`"`).Scan(&jobs)
+	if jobs != 1 {
+		t.Fatalf("%d jobs after Migrate, want the one stored before", jobs)
+	}
+}
+
+// ADR 0095, "The schema has versions": instances that start together migrate once, under the lock.
+func TestInstancesMigratingAtOnceMigrateOnce(t *testing.T) {
+	w := newWorld(t)
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for range 4 {
+		wg.Go(func() {
+			errs <- pgjobs.New(pgjobs.Options{Pool: w.pool, Table: w.table}).Migrate(ctx)
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("a Migrate beside three others: %v", err)
+		}
+	}
+}
+
+// ADR 0095, "The schema has versions": the Service refuses to start on tables behind the code, and
+// the error names what to run.
+// ADR 0095, schema versions: Enqueue and Work do not check the version, so an error of Postgres
+// that names a column or table the tables lack says to call Client.Migrate.
+func TestEnqueueAndWorkOnTablesBehindTheCodeSayToCallMigrate(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(pgjobs.Options{})
+	k := pgjobs.Register(c, "old", func(context.Context, pgjobs.Job[mail]) error { return nil })
+	if _, err := w.pool.Exec(ctx, `ALTER TABLE "`+w.table+`" DROP COLUMN concurrency_key`); err != nil {
+		t.Fatal(err)
+	}
+	_, err := k.Enqueue(ctx, w.pool, mail{})
+	if err == nil || !strings.Contains(err.Error(), "call Client.Migrate") {
+		t.Errorf("Enqueue on a table without concurrency_key returned %v; want it to say to call Client.Migrate", err)
+	}
+	if _, err := c.Work(ctx); err == nil || !strings.Contains(err.Error(), "call Client.Migrate") {
+		t.Errorf("Work on a table without concurrency_key returned %v; want it to say to call Client.Migrate", err)
+	}
+}
+
+func TestTheServiceRefusesToStartOnTablesBehindTheCodeNamingMigrate(t *testing.T) {
+	w := newWorld(t)
+	c := pgjobs.New(pgjobs.Options{Pool: w.pool, Table: w.table})
+	err := c.Service().Start(ctx)
+	if err == nil {
+		t.Fatal("the Service started on a database with no jobs table")
+	}
+	for _, want := range []string{"schema version 0", fmt.Sprintf("needs version %d", len(c.Migrations())), "call Client.Migrate", "Migrations() 1 to"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal %q does not say %q", err, want)
+		}
 	}
 }
 

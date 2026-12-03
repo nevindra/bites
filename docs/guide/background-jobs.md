@@ -25,7 +25,7 @@ type SignUp struct {
 
 func newApp(ctx context.Context, pool *pgxpool.Pool, broker *pgnotify.Broker, mail Mailer) (*bites.App, error) {
 	jobs := pgjobs.New(pgjobs.Options{Pool: pool, Notify: broker})
-	if err := jobs.CreateTable(ctx); err != nil { // or paste jobs.Schema() into a migration
+	if err := jobs.Migrate(ctx); err != nil { // or give jobs.Migrations() to your migration tool
 		return nil, err
 	}
 	welcome := pgjobs.Register(jobs, "welcome-mail", func(ctx context.Context, job pgjobs.Job[Welcome]) error {
@@ -116,6 +116,44 @@ jobs := pgjobs.New(pgjobs.Options{Pool: pool, Notify: broker, Queues: map[string
 extract := pgjobs.Register(jobs, "extract-text", extractText, pgjobs.KindOptions{Queue: "extract", Timeout: 5 * time.Minute})
 ```
 
+## Writes that must not land twice
+
+**A handler that writes to the jobs' database completes its job in the same transaction with `Job.Complete`, so the write and the completion commit together.** A crash after the commit does not run the job again, which makes its effect exactly once; `Complete` returns an error wrapping `ErrLost` when the job is no longer this run's (its lease ran out and another run took it), and the handler rolls back:
+
+```go
+enroll := pgjobs.Register(jobs, "enroll", func(ctx context.Context, job pgjobs.Job[Enroll]) error {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `UPDATE enrollments SET state = 'enrolled' WHERE id = $1`, job.Args.ID); err != nil {
+		return err
+	}
+	if err := job.Complete(ctx, tx); err != nil { // last, just before the commit
+		return err
+	}
+	return tx.Commit(ctx)
+})
+```
+
+**A handler whose job must go on after its write (a snooze, a call made after) fences the write with `Job.Fence` instead:** the transaction's writes commit only while this run holds the job, because the fence keeps the job from being taken back until the transaction ends. Without one, a run whose lease ran out while it was slow can write after the run that replaced it.
+
+## Jobs of one key, one at a time
+
+**`KindOptions.MaxRunningPerKey` and `EnqueueOptions.ConcurrencyKey` keep jobs of one key from running side by side, across every instance**: one upload per user, one call per device. A job whose key has no free place waits, available, and is claimed when one ends; it is not snoozed and spends no attempt.
+
+```go
+enrollPhoto := pgjobs.Register(jobs, "enroll-photo", sendPhoto, pgjobs.KindOptions{Queue: "enroll", MaxRunningPerKey: 1})
+_, err = enrollPhoto.Enqueue(ctx, tx, Photo{ID: id}, pgjobs.EnqueueOptions{ConcurrencyKey: identity})
+```
+
+The claims of a queue with such a kind take a lock, one instance at a time, and each reads past the due jobs of keys at their limit (about 76 ms on 200,000 of them), so give the kind a queue of its own when other work is busy. The limit counts running rows, not handlers: a handler that goes on after its job was cancelled, completed with `Job.Complete`, or taken back after its lease ran out frees its place early. A handler that must never overlap another of its key keeps its own lock (an advisory lock on the key, in its transaction) beside the limit.
+
+## Pausing a queue
+
+**`Pause(ctx, queue, reason)` stops every instance from claiming the queue's jobs until `Resume(ctx, queue)`:** a licence that ran out, a quota spent, a service that is down. When `Pause` returns, no claim of the queue takes a job; jobs already running go on, and new jobs are stored and wait. `Pauses` lists the paused queues with their reasons for an operator page, and an instance that starts while a queue is paused logs it.
+
 ## Shutting down
 
 **`Shutdown` stops the claiming while the app still serves, waits for the running jobs until two seconds before its deadline, then cancels the rest and puts them back**, with their attempt given back, so another instance takes them at once. A handler that ignores its `ctx` keeps its job until the lease runs out (30 seconds by default) and is logged by id. Register the Service after the pool's, so the pool is still open when the jobs end.
@@ -146,5 +184,7 @@ func TestSignUpSendsTheWelcomeThenTheReminderADayLater(t *testing.T) {
 	}
 }
 ```
+
+**To put the queue into your own TLA+ model**, drive it the way `specs/pgjobs-lease` does ([ADR 0096](../adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)): call `Work` on a goroutine for each run you want, hold the handler on a channel so each step happens when the test says, `Advance` the `bitetest.Clock` past `Lease` to make a lease run out, and use a second `Client` on the same table with no kinds registered as the rescue alone, since its `Work` takes back expired leases and claims nothing. After each step read the job's row (`Get`) and record it as the model's state; pgjobs is then an actor of your model, checked, rather than an assumption.
 
 The module's own tests need a database and read it from `BITES_PG_URL`; a test of the application does the same with its own variable, and gives each test its own table (`Options.Table`) to run in parallel.

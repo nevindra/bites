@@ -1,0 +1,35 @@
+[
+  {
+    "plant": "ClaimLocksQueue",
+    "test": {
+      "dir": "modules/pgjobs",
+      "run": "TestAClaimThatMeetsAPauseInFlightWaitsForItAndClaimsNothing"
+    },
+    "edits": [
+      {
+        "file": "modules/pgjobs/pgjobs.go",
+        "find": "AND NOT (id = ANY($7))\n\tAND (SELECT paused_at FROM ` + qs + ` WHERE queue = $4 FOR SHARE) IS NULL",
+        "replace": "AND NOT (id = ANY($7))\n\tAND (SELECT paused_at FROM ` + qs + ` WHERE queue = $4) IS NULL"
+      },
+      {
+        "file": "modules/pgjobs/pgjobs.go",
+        "find": "AND NOT (j.id = ANY($7))\n\tAND (SELECT paused_at FROM ` + qs + ` WHERE queue = $4 FOR SHARE) IS NULL",
+        "replace": "AND NOT (j.id = ANY($7))\n\tAND (SELECT paused_at FROM ` + qs + ` WHERE queue = $4) IS NULL"
+      }
+    ]
+  },
+  {
+    "plant": "EnsureRows",
+    "test": {
+      "dir": "modules/pgjobs",
+      "run": "TestAClaimOfAQueueWhoseRowAPauseIsMakingWaitsForThePause"
+    },
+    "edits": [
+      {
+        "file": "modules/pgjobs/service.go",
+        "find": "\tif !c.queuesMade.Load() {",
+        "replace": "\tif false && !c.queuesMade.Load() {"
+      }
+    ]
+  }
+]

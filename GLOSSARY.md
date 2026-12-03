@@ -392,6 +392,18 @@ _Avoid_: channel, topic, pool
 The time a worker holds a running Job before another may take it: set when the Job is claimed and extended by the worker's heartbeat every third of it. A lease that runs out because its instance died gives the Job back to the queue, which is why a Job runs at least once. A Job lock is not a lease.
 _Avoid_: lock, visibility timeout, reservation
 
+**Fence**:
+`Job.Fence(ctx, tx)`: a check, in the handler's own transaction, that the Job still runs under this attempt's claim, with a row lock held until the transaction ends that keeps the Job from being taken back meanwhile; the transaction's writes then commit only while this run holds the Job. `Job.Complete` is a fence that also completes the Job in that transaction ([ADR 0095](docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md)).
+_Avoid_: token check, guard (for the method), fencing token (there is no token to pass)
+
+**Pause**:
+`Client.Pause(ctx, queue, reason)`: an operator's stop of a Job queue, recorded with its reason, after which no instance claims the queue's Jobs until `Resume`; Jobs already running go on and new ones wait.
+_Avoid_: suspend, disable, freeze
+
+**Concurrency key**:
+`EnqueueOptions.ConcurrencyKey`: the key of a Job whose kind limits how many of its Jobs with one key run at once across every instance (`KindOptions.MaxRunningPerKey`). Unlike a unique key it stores every Job and keeps them from running together.
+_Avoid_: group, partition, mutex key, unique key (that is the other one)
+
 **Snooze**:
 What a Job's function returns with `pgjobs.Snooze(d)` to run the Job again after `d` without counting the attempt: a wait for something outside, not a failure.
 _Avoid_: defer, postpone, retry (a retry counts the attempt)
@@ -420,6 +432,16 @@ _Avoid_: contract test, compliance test, TCK
 The signal that a Broker may have lost messages (a `LISTEN` connection that dropped and came back); a Topic's `OnGap` receives it and the application tells its Sockets to read their state again.
 _Avoid_: missed event, resync (that is what the application sends in answer)
 
+## Calling other services
+
+**Sent**:
+`httpclient.Error.Sent`: whether the request of a failed outbound call may have reached the server, false only when no attempt got as far as handing the request's head to the connection (refused connection, name not resolved, TLS handshake failed), and true when in doubt; a call that was not sent is safe to repeat for any method, one that was sent has an unknown outcome ([ADR 0097](docs/adr/0097-an-outbound-http-client-is-a-module-whose-every-failure-says-whether-the-request-was-sent.md)).
+_Avoid_: delivered, reached, written
+
+**Idempotent request**:
+An outbound request whose repeat after it was sent does the work once, as `httpclient` reads it: one declared with `httpclient.Idempotent(ctx, true)`, one that carries an Idempotency key header, or a `GET`, `HEAD`, `OPTIONS` or `TRACE`; `PUT` and `DELETE` need the declaration. Only such a request is retried after it was sent.
+_Avoid_: safe request, replayable request (that is a body with `GetBody`), retryable request
+
 ## Configuration
 
 **Setting**:
@@ -433,6 +455,24 @@ _Avoid_: source (a Section is already the word for where a value of a request co
 **Secret**:
 A setting of type `config.Secret`, whose text prints as `[redacted]` everywhere and is reached only by `Reveal()`. It has no flag, and may be read from a file named by the variable with the suffix `_FILE`.
 _Avoid_: credential (for the type), sensitive string, password
+
+## Specs
+
+**Spec**:
+A TLA+ model of a rule that several actors keep together, in a folder of `specs/` with its configurations, README and mutations, checked by everystate in every order at small bounds and held to the code by conformance and mutation ([ADR 0096](docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).
+_Avoid_: formal proof (a spec is checked at bounds, not proved), model test, design doc
+
+**Plant**:
+A constant of a Spec that is TRUE in the code and whose FALSE takes one guard out, so the Spec shows the bug the guard prevents; each has a mutation of the code whose test must fail. Listed on a configuration's `\* plant:` line.
+_Avoid_: flag, switch, fault injection
+
+**Conformance**:
+The check that the real code behaves as its Spec allows: a test drives the code through the Spec's run for each Plant and through seeded orders, records the Spec's variables from the code's own state, and `everystate conform` checks the recording. Not the conformance suite of a store in `bitetest`, which holds an implementation to an interface.
+_Avoid_: trace test, replay
+
+**Mutation**:
+An edit in `mutations.json` that brings a Plant's bug back into the code, applied by `go run ./cmd/mutate` with the test that must then fail; a mutation the test survives means the test guards nothing.
+_Avoid_: mutant (for the edit as a file), sabotage
 
 ## Documentation
 

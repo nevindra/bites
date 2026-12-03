@@ -44,14 +44,17 @@ type Record struct {
 	Priority    int
 	Attempt     int // the attempts made so far, the one running included
 	MaxAttempts int
-	UniqueKey   string    // empty when none
-	ScheduledAt time.Time // when it was first due; a retry or a snooze does not change it
-	RunAt       time.Time // when it is next due, or was last due
-	CreatedAt   time.Time
-	AttemptedAt time.Time // when the last attempt started; zero before the first
-	FinishedAt  time.Time // when it completed, failed or was cancelled; zero before
-	LeaseUntil  time.Time // while it runs, when its lease ends; zero otherwise
-	LastError   string    // the error of the last failed attempt; empty when none
+	UniqueKey   string // empty when none
+	// ConcurrencyKey is the key the job's running is limited by (EnqueueOptions.ConcurrencyKey);
+	// empty when none.
+	ConcurrencyKey string
+	ScheduledAt    time.Time // when it was first due; a retry or a snooze does not change it
+	RunAt          time.Time // when it is next due, or was last due
+	CreatedAt      time.Time
+	AttemptedAt    time.Time // when the last attempt started; zero before the first
+	FinishedAt     time.Time // when it completed, failed or was cancelled; zero before
+	LeaseUntil     time.Time // while it runs, when its lease ends; zero otherwise
+	LastError      string    // the error of the last failed attempt; empty when none
 	// Trace is the trace context the job carries from the request that enqueued it (bites.TraceFrom
 	// of Enqueue's ctx), as bites.ParseTraceparent reads it: the trace ID, the enqueuing request's
 	// span as Parent, and the flags; the zero Trace when there was none. The tracestate is not
@@ -223,9 +226,11 @@ func (c *Client) Retry(ctx context.Context, id ID) error {
 
 // Cancel makes the job id names cancelled, so it never runs again: an available job at once; a
 // running one is told through its ctx (cause ErrLost) at once when it runs on this instance and at
-// its next heartbeat on another, and what its handler returns afterwards is not recorded. It
-// returns ErrNotFound, and ErrFinished for a job that has already completed, failed or been
-// cancelled.
+// its next heartbeat on another, and what its handler returns afterwards is not recorded. A
+// handler's transaction that holds Job.Fence or Job.Complete is waited for, so a fenced write never
+// commits after Cancel has returned: Cancel returns once that transaction ends, and ErrFinished if
+// it completed the job. It returns ErrNotFound, and ErrFinished for a job that has already
+// completed, failed or been cancelled.
 func (c *Client) Cancel(ctx context.Context, id ID) error {
 	var ok bool
 	err := c.opt.Pool.QueryRow(ctx, c.q.cancel, [16]byte(id), c.now()).Scan(&ok)
@@ -265,16 +270,19 @@ func scanRecord(row pgx.Row) (Record, error) {
 	var r Record
 	var id [16]byte
 	var state string
-	var key, lastErr, trace *string
+	var key, lastErr, trace, ckey *string
 	var attempted, finished, lease *time.Time
 	err := row.Scan(&id, &r.Kind, &r.Queue, &state, &r.Args, &r.Priority, &r.Attempt, &r.MaxAttempts, &key,
-		&r.ScheduledAt, &r.RunAt, &r.CreatedAt, &attempted, &finished, &lease, &lastErr, &trace)
+		&r.ScheduledAt, &r.RunAt, &r.CreatedAt, &attempted, &finished, &lease, &lastErr, &trace, &ckey)
 	if err != nil {
 		return Record{}, err
 	}
 	r.ID, r.State = ID(id), State(state)
 	if key != nil {
 		r.UniqueKey = *key
+	}
+	if ckey != nil {
+		r.ConcurrencyKey = *ckey
 	}
 	if lastErr != nil {
 		r.LastError = *lastErr
@@ -291,4 +299,71 @@ func scanRecord(row pgx.Row) (Record, error) {
 		}
 	}
 	return r, nil
+}
+
+// Paused is a queue an operator paused, from Pauses.
+type Paused struct {
+	// Queue is the queue's name.
+	Queue string
+	// Reason is what Pause was given: why the queue waits, for whoever reads the operator page.
+	Reason string
+	// Since is when the queue was first paused, on the Client's clock; pausing it again keeps it.
+	Since time.Time
+}
+
+// Pause stops every instance from claiming jobs of queue until Resume, and records why. When it
+// returns, the claims already under way have committed and no instance claims a job of the queue
+// again: a claim that began before it waits for it and then claims nothing. Jobs already running
+// go on to their end, Enqueue still stores jobs on the queue, and they wait. Pausing a paused
+// queue changes only its reason.
+//
+// It returns an error for a queue that is not one of Options.Queues, an empty reason, and an error
+// of the database. It is logged at Warn with the reason.
+func (c *Client) Pause(ctx context.Context, queue, reason string) error {
+	if _, ok := c.opt.Queues[queue]; !ok {
+		return fmt.Errorf("pgjobs: Pause(%q): not one of Options.Queues (%s)", queue, strings.Join(c.queues, ", "))
+	}
+	if strings.TrimSpace(reason) == "" {
+		return fmt.Errorf("pgjobs: Pause(%q): the reason is empty: say why the queue waits (\"the mail provider's quota is spent\"), for whoever reads the operator page", queue)
+	}
+	if _, err := c.opt.Pool.Exec(ctx, c.q.pause, queue, c.now(), clean(reason)); err != nil {
+		return fmt.Errorf("pgjobs: Pause(%q): %w", queue, err)
+	}
+	c.log().Warn("pgjobs: the queue is paused; no instance claims its jobs until Resume", "table", c.table, "queue", queue, "reason", reason)
+	return nil
+}
+
+// Resume lets the instances claim the jobs of queue again, at their next poll or wake-up. Resuming a
+// queue that is not paused changes nothing. It returns an error for a queue that is not one of
+// Options.Queues, and an error of the database. It is logged at Info.
+func (c *Client) Resume(ctx context.Context, queue string) error {
+	if _, ok := c.opt.Queues[queue]; !ok {
+		return fmt.Errorf("pgjobs: Resume(%q): not one of Options.Queues (%s)", queue, strings.Join(c.queues, ", "))
+	}
+	var resumed bool
+	err := c.opt.Pool.QueryRow(ctx, c.q.resume, queue).Scan(&resumed)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("pgjobs: Resume(%q): %w", queue, err)
+	}
+	c.log().Info("pgjobs: the queue is resumed", "table", c.table, "queue", queue)
+	if c.opt.Notify != nil {
+		_ = c.wake(ctx, c.opt.Pool, queue)
+	}
+	return nil
+}
+
+// Pauses lists the paused queues, by name, for an operator page beside Counts.
+func (c *Client) Pauses(ctx context.Context) ([]Paused, error) {
+	rows, err := c.opt.Pool.Query(ctx, c.q.pauses)
+	if err != nil {
+		return nil, fmt.Errorf("pgjobs: pauses: %w", err)
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Paused, error) {
+		var p Paused
+		err := row.Scan(&p.Queue, &p.Since, &p.Reason)
+		return p, err
+	})
 }

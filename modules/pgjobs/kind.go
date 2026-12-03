@@ -36,12 +36,83 @@ type Job[T any] struct {
 	// UniqueKey is the unique key it was enqueued with, empty when none. A periodic job's is its
 	// schedule's name, "@" and the Unix seconds of its period.
 	UniqueKey string
+	// ConcurrencyKey is the key it was enqueued with, empty when none.
+	ConcurrencyKey string
 	// ScheduledAt is when the job was first due: the time it was enqueued, its RunAt or its Delay,
 	// or the start of its period for a periodic job. A retry or a snooze does not change it, so it
 	// is the value to key an idempotent write on ("the report of this period").
 	ScheduledAt time.Time
 	// CreatedAt is when it was enqueued.
 	CreatedAt time.Time
+
+	own *owned // the attempt this Job was given to; nil for a Job a test made
+}
+
+// owned is what a Job knows of the attempt it was given to: the Client and the claim token.
+type owned struct {
+	c     *Client
+	claim [16]byte
+}
+
+// Fence makes tx's writes count only while this attempt still holds the job: it checks, in tx, that
+// the job is running under this attempt's claim, and keeps a lock on the job's row until tx ends, so
+// no other worker can take the job back (its lease ran out) before tx commits or rolls back. It
+// returns an error wrapping ErrLost when the job is no longer this attempt's (its lease ran out and
+// it was taken back, or it was cancelled): roll tx back then, and return.
+//
+// Use it in a handler whose writes must never land from a run that lost its job, since a lease
+// that runs out while a slow handler still works lets a second run start beside it: begin tx, call
+// Fence, write, commit. The lock is light: the heartbeat goes on beside it and only the taking back
+// waits, so a lease that runs out while tx is open takes the job back once tx has ended. Fence
+// does not complete the job; Complete does both.
+func (j Job[T]) Fence(ctx context.Context, tx pgx.Tx) error {
+	if err := j.own.check("Fence", tx); err != nil {
+		return err
+	}
+	var got bool
+	err := tx.QueryRow(ctx, j.own.c.q.fence, [16]byte(j.ID), j.own.claim).Scan(&got)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("pgjobs: Job.Fence: job %s: %w", j.ID, ErrLost)
+	}
+	if err != nil {
+		return fmt.Errorf("pgjobs: Job.Fence: job %s: %w", j.ID, err)
+	}
+	return nil
+}
+
+// Complete marks the job completed in tx, the handler's own transaction, so the job's effect and
+// its completion commit together or not at all: a crash after the commit does not run the job
+// again, and a rollback leaves it running as if Complete had not been called. It is a Fence too:
+// an error wrapping ErrLost means the job is no longer this attempt's, and tx must be rolled back.
+//
+// Call it last, just before tx.Commit: it holds the job's row until tx ends, and the heartbeat,
+// one statement for every job the instance runs, waits for that row, so while tx stays open after
+// Complete no job of the instance has its lease extended. After a commit the handler returns nil;
+// an error it returns then is logged and not recorded, since the job has completed. A job
+// completed this way is counted, observed and pruned as any completed job.
+func (j Job[T]) Complete(ctx context.Context, tx pgx.Tx) error {
+	if err := j.own.check("Complete", tx); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, j.own.c.q.completeIn, [16]byte(j.ID), j.own.claim, j.own.c.now())
+	if err != nil {
+		return fmt.Errorf("pgjobs: Job.Complete: job %s: %w", j.ID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("pgjobs: Job.Complete: job %s: %w", j.ID, ErrLost)
+	}
+	return nil
+}
+
+// check refuses a Job that was not given to a handler by pgjobs, and a nil tx.
+func (o *owned) check(method string, tx pgx.Tx) error {
+	if o == nil {
+		return fmt.Errorf("pgjobs: Job.%s: this Job was not given to a handler by pgjobs, so it holds no claim to check; call it on the Job the handler received", method)
+	}
+	if tx == nil {
+		return fmt.Errorf("pgjobs: Job.%s: tx is nil: give the transaction of the handler's writes, begun on the same database as the jobs table", method)
+	}
+	return nil
 }
 
 // KindOptions are the settings of one kind, given to Register. The zero value is valid.
@@ -60,6 +131,16 @@ type KindOptions struct {
 	// Backoff is how long to wait before the next attempt after attempt n failed (n is 1 after the
 	// first). Nil means DefaultBackoff. A function that returns a negative time is read as zero.
 	Backoff func(attempt int) time.Duration
+	// MaxRunningPerKey is how many jobs of the kind with one EnqueueOptions.ConcurrencyKey run at
+	// once, across every instance: "one upload per user at a time" is 1. A job whose key has no
+	// free place waits, available, and is claimed when one ends; it is not snoozed or counted.
+	// Zero means no limit, and an Enqueue with a ConcurrencyKey is then refused. Every instance
+	// that registers the kind must give the same number. The claims of a queue that has such a
+	// kind take a lock on the queue, one instance at a time: give limited kinds a queue of their
+	// own when their queue is busy. The limit counts running rows, not handlers: a handler still at
+	// work after its job was cancelled, completed with Job.Complete or taken back after its lease
+	// frees its place early, so one more than the limit may run for that while.
+	MaxRunningPerKey int
 }
 
 // EnqueueOptions are the settings of one Enqueue. The zero value is valid: due now, on the kind's
@@ -77,6 +158,12 @@ type EnqueueOptions struct {
 	Priority int
 	// MaxAttempts is how many attempts this job has in all. Zero means the kind's.
 	MaxAttempts int
+	// ConcurrencyKey, when not empty, limits how many jobs of the kind with this key run at once,
+	// to the kind's MaxRunningPerKey, across every instance: the id of the user, the device, the
+	// account whose work must not run side by side. Unlike UniqueKey it stores every job; it keeps
+	// them from running together. At most 512 bytes of UTF-8 with no NUL; refused for a kind with
+	// no MaxRunningPerKey, and with a Queue other than the kind's.
+	ConcurrencyKey string
 	// UniqueKey, when not empty, makes this Enqueue store nothing while a job of the same kind
 	// with the same key is available (due or waiting for its time, a retry included) or running:
 	// Enqueue then returns that job's id with Duplicate set. Once the job has completed, failed or
@@ -108,7 +195,8 @@ type kind struct {
 	maxAttempts int
 	timeout     time.Duration
 	backoff     func(int) time.Duration
-	run         func(ctx context.Context, r Record) error // decodes the arguments and calls the handler
+	maxPerKey   int                                                   // 0: no limit
+	run         func(ctx context.Context, r Record, own *owned) error // decodes the arguments and calls the handler
 }
 
 // Register adds a kind named name to c, whose jobs carry arguments of type T and are run by handle,
@@ -160,6 +248,9 @@ func Register[T any](c *Client, name string, handle func(ctx context.Context, jo
 	if o.MaxAttempts < 0 || o.Timeout < 0 {
 		fail("MaxAttempts %d or Timeout %v is negative: give a positive value, or zero for the default", o.MaxAttempts, o.Timeout)
 	}
+	if o.MaxRunningPerKey < 0 {
+		fail("MaxRunningPerKey is %d: give how many jobs of one key run at once (at least 1), or zero for no limit", o.MaxRunningPerKey)
+	}
 	if o.MaxAttempts == 0 {
 		o.MaxAttempts = DefaultMaxAttempts
 	}
@@ -169,15 +260,15 @@ func Register[T any](c *Client, name string, handle func(ctx context.Context, jo
 	if o.Backoff == nil {
 		o.Backoff = DefaultBackoff
 	}
-	k := &kind{name: name, queue: o.Queue, maxAttempts: o.MaxAttempts, timeout: o.Timeout, backoff: o.Backoff}
-	k.run = func(ctx context.Context, r Record) error {
+	k := &kind{name: name, queue: o.Queue, maxAttempts: o.MaxAttempts, timeout: o.Timeout, backoff: o.Backoff, maxPerKey: o.MaxRunningPerKey}
+	k.run = func(ctx context.Context, r Record, own *owned) error {
 		var args T
 		if err := json.Unmarshal(r.Args, &args); err != nil {
 			return Fail(fmt.Errorf("the arguments do not decode into %T: %w", args, err))
 		}
 		return handle(ctx, Job[T]{
 			ID: r.ID, Kind: r.Kind, Queue: r.Queue, Args: args, Attempt: r.Attempt, MaxAttempts: r.MaxAttempts,
-			Priority: r.Priority, UniqueKey: r.UniqueKey, ScheduledAt: r.ScheduledAt, CreatedAt: r.CreatedAt,
+			Priority: r.Priority, UniqueKey: r.UniqueKey, ConcurrencyKey: r.ConcurrencyKey, ScheduledAt: r.ScheduledAt, CreatedAt: r.CreatedAt, own: own,
 		})
 	}
 	c.mu.Lock()
@@ -205,7 +296,8 @@ func (k *Kind[T]) Name() string { return k.k.name }
 // nil q, args that do not encode as JSON or are over MaxArgs, both RunAt and Delay, a negative
 // Delay or MaxAttempts, a priority outside -100 to 100, a queue that is not one of Options.Queues,
 // a unique key over MaxUniqueKey or not UTF-8, more than one EnqueueOptions, and an error of the
-// database (which, in a transaction, has aborted it).
+// database (which, in a transaction, has aborted it); one naming a column or table the tables
+// lack says to call Client.Migrate.
 func (k *Kind[T]) Enqueue(ctx context.Context, q Querier, args T, opts ...EnqueueOptions) (Enqueued, error) {
 	b, err := json.Marshal(args)
 	if err != nil {
@@ -244,6 +336,12 @@ func (c *Client) enqueue(ctx context.Context, q Querier, k *kind, args []byte, o
 		return bad("the unique key is %d bytes, over MaxUniqueKey (%d)", len(o.UniqueKey), MaxUniqueKey)
 	case !utf8.ValidString(o.UniqueKey) || strings.IndexByte(o.UniqueKey, 0) >= 0:
 		return bad("the unique key is not UTF-8 text with no NUL")
+	case o.ConcurrencyKey != "" && k.maxPerKey == 0:
+		return bad("a ConcurrencyKey is given and the kind has no MaxRunningPerKey: set KindOptions.MaxRunningPerKey at Register to how many of one key may run at once")
+	case len(o.ConcurrencyKey) > MaxUniqueKey:
+		return bad("the concurrency key is %d bytes, over %d", len(o.ConcurrencyKey), MaxUniqueKey)
+	case !utf8.ValidString(o.ConcurrencyKey) || strings.IndexByte(o.ConcurrencyKey, 0) >= 0:
+		return bad("the concurrency key is not UTF-8 text with no NUL")
 	}
 	queue := o.Queue
 	if queue == "" {
@@ -251,6 +349,9 @@ func (c *Client) enqueue(ctx context.Context, q Querier, k *kind, args []byte, o
 	}
 	if _, ok := c.opt.Queues[queue]; !ok {
 		return bad("queue %q is not one of Options.Queues (%s)", queue, strings.Join(c.queues, ", "))
+	}
+	if o.ConcurrencyKey != "" && queue != k.queue {
+		return bad("a job with a ConcurrencyKey goes on its kind's queue %q, where the claims count its key; leave Queue empty or give %q", k.queue, k.queue)
 	}
 	maxAttempts := o.MaxAttempts
 	if maxAttempts == 0 {
@@ -264,9 +365,12 @@ func (c *Client) enqueue(ctx context.Context, q Querier, k *kind, args []byte, o
 	case o.Delay > 0:
 		runAt = now.Add(o.Delay)
 	}
-	var key, trace *string
+	var key, trace, ckey *string
 	if o.UniqueKey != "" {
 		key = &o.UniqueKey
+	}
+	if o.ConcurrencyKey != "" {
+		ckey = &o.ConcurrencyKey
 	}
 	if t, ok := bites.TraceFrom(ctx); ok {
 		s := t.Traceparent()
@@ -275,7 +379,7 @@ func (c *Client) enqueue(ctx context.Context, q Querier, k *kind, args []byte, o
 	id := newID(now)
 	for range 3 {
 		var got [16]byte
-		err := q.QueryRow(ctx, c.q.insert, [16]byte(id), k.name, queue, args, o.Priority, maxAttempts, key, runAt, now, trace).Scan(&got)
+		err := q.QueryRow(ctx, c.q.insert, [16]byte(id), k.name, queue, args, o.Priority, maxAttempts, key, runAt, now, trace, ckey).Scan(&got)
 		if err == nil {
 			if !runAt.After(now) {
 				if err := c.wake(ctx, q, queue); err != nil {
@@ -285,7 +389,7 @@ func (c *Client) enqueue(ctx context.Context, q Querier, k *kind, args []byte, o
 			return Enqueued{ID: id}, nil
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
-			return Enqueued{}, fmt.Errorf("pgjobs: enqueue %s: %w", k.name, err)
+			return Enqueued{}, fmt.Errorf("pgjobs: enqueue %s: %w", k.name, schemaBehind(c, err))
 		}
 		// The key is held. Find the job that holds it; one that finished in between frees the key,
 		// and the insert is tried again.

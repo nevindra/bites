@@ -95,6 +95,7 @@ In the order the guide teaches them. Each row is one guide page and the referenc
 | [Limits and timeouts](./guide/limits.md) | [`Limits`, route options](./reference/app.md) | [Limits](./design/limits.md) |
 | [Deploying](./guide/deploying.md) | [`App.Listen`, `App.Shutdown`, options](./reference/app.md) | [The engine](./design/engine.md) |
 | [Background jobs](./guide/background-jobs.md) | [`pgjobs`](./reference/pgjobs.md) | [The engine](./design/engine.md) |
+| [Calling other services](./guide/http-client.md) | [`httpclient`](./reference/httpclient.md) | [HTTP client](./design/http-client.md) |
 | [Configuration](./guide/configuration.md) | [`config`](./reference/config.md) | [Principles](./design/principles.md) |
 | [Observability](./guide/observability.md) | [Observers, metrics, traces, health](./reference/observability.md), [`otel`](./reference/otel.md) | [Observability](./design/observability.md) |
 | [Testing](./guide/testing.md) | [`bitetest`](./reference/bitetest.md) | [Testing](./design/testing.md) |
@@ -111,3 +112,4 @@ In the order the guide teaches them. Each row is one guide page and the referenc
 | [The trade budget](./design/trade-budget.md) | the four axes, allocations per request and memory per idle connection, nothing pooled reaching the user, rules as tests |
 | [The engine](./design/engine.md) | the HTTP/1.1 engine, a goroutine per connection, parking, cancellation, TLS, mTLS and certificate reload, several listeners and Unix sockets, panics, shutdown, HTTP/1 strictness, proxies |
 | [Documentation tooling](./design/docs-tooling.md) | the three layers and the tests that hold them |
+| [Specs](./design/specs.md) | TLA+ models of the rules several actors keep, calibrated by planted bugs, held to the code by conformance and mutation |

@@ -1,0 +1,39 @@
+# A pause of a pgjobs queue
+
+**QueuePause.tla models a `Client.Pause` of a queue racing the claim statements of every instance, under READ COMMITTED, so that once Pause has returned no claim of the queue commits a job ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
+
+Last verified against the code: c3bdda1 (2026-12-03)
+
+Sources: `modules/pgjobs/pgjobs.go` (buildQueries), `modules/pgjobs/service.go` (Client.claim), `modules/pgjobs/admin.go` (Client.Pause)
+
+## What it models
+
+The queue's row in `<table>_queues` (whether it exists, whether `paused_at` is set) and two claim statements against one Pause. A claim statement is three steps, since Postgres runs it so: it takes its snapshot when it starts (`Start`), its sub-select reads the queue's row (`Decide`: `FOR SHARE` waits for a transaction that holds the row and then reads the row's newest committed version; a plain read sees the snapshot; no row reads as NULL, not paused), and it commits (`Finish`). Before its first claim a claimer makes the rows of its queues (`Ensure`: `INSERT ... ON CONFLICT DO NOTHING`, which waits for an uncommitted insert of the same row). `Client.Pause` is `PauseBegin` (its upsert takes the row's lock, after every `FOR SHARE` held, or inserts the row) and `PauseCommit`.
+
+The property is `NoClaimAfterPause`: a claim that commits a job after Pause has returned breaks it.
+
+## What it leaves out
+
+The jobs themselves (a claim that may take a job is the worst case), `Resume`, several Pauses at once, and the claims of other queues. The claim's own snapshot rules are the ones Postgres documents for a locking clause under READ COMMITTED (the newest version of a row it waited for is re-read, "EvalPlanQual"); they are taken from Postgres, not modelled.
+
+## Configurations
+
+| File | Expect | Tier | What it checks |
+|---|---|---|---|
+| `QueuePause.cfg` | ok | quick | two claimers and one Pause; plants `ClaimLocksQueue` and `EnsureRows`; 122 distinct states |
+
+## Calibration
+
+- `ClaimLocksQueue = FALSE` (the claim reads the row without `FOR SHARE`) fails: a claimer takes its snapshot while the Pause holds the row, the Pause commits and returns, and the claim, which read the row as not paused, commits a job.
+- `EnsureRows = FALSE` (no row is made before a claim) fails: the Pause inserts the queue's row while a claim's snapshot has none, and the claim reads NULL, not paused, after Pause has returned.
+
+## Conformance
+
+The steps happen inside SQL statements, where a test cannot stop the code, so each planted run is played with a transaction the test holds open: the Pause's own statement (`queries.pause`) uncommitted while `Client.Work` claims beside it. `TestAClaimThatMeetsAPauseInFlightWaitsForItAndClaimsNothing` plays the run of `ClaimLocksQueue` and `TestAClaimOfAQueueWhoseRowAPauseIsMakingWaitsForThePause` that of `EnsureRows`, in `modules/pgjobs/pause_internal_test.go`; each asserts that the claim waits for the Pause and claims nothing once it commits. Each plant's mutation in `mutations.json` makes its test fail.
+
+## How to run it
+
+```sh
+cd specs && go test -run Configuration .                         # the model and its plants
+cd specs && BITES_PG_URL=postgres://... go run ./cmd/mutate pgjobs-pause
+```

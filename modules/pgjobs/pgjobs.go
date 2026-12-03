@@ -95,6 +95,9 @@ const (
 	stopReserve = 2 * time.Second
 	cancelWait  = time.Second
 	writeWait   = 30 * time.Second // the most a statement that records an attempt waits
+	// limitedPrefix times a claim's batch is how many due jobs of keys with free places a limited
+	// claim ranks (queries.claimLimited).
+	limitedPrefix = 4
 )
 
 var (
@@ -200,12 +203,16 @@ type Client struct {
 	started   bool    // the Service has started: registration is closed
 	run       *runner // the running Service, or nil
 
-	appLog atomic.Pointer[slog.Logger]
+	appLog     atomic.Pointer[slog.Logger]
+	queuesMade atomic.Bool // the rows of Options.Queues exist in the table of queues
 }
 
 type queries struct {
-	insert, existing, claim, complete, retry, fail, snooze, release, heartbeat string
-	rescue, prune, period, get, state, counts, retryJob, cancel, schema        string
+	insert, existing, claim, complete, retry, fail, snooze, release, heartbeat     string
+	fence, completeIn, ensureQueues, pause, resume, pauses                         string
+	claimLock, claimLimited                                                        string
+	rescue, prune, period, get, state, stateOwn, counts, retryJob, cancel, version string
+	migrations                                                                     []string // the SQL of version i+1
 }
 
 // New returns a Client; it connects nothing and creates nothing. It panics, naming the line that
@@ -281,27 +288,87 @@ func New(o Options) *Client {
 func buildQueries(table string) queries {
 	t := `"` + table + `"`
 	p := `"` + table + `_periodic"`
-	const cols = `id, kind, queue, state, args, priority, attempt, max_attempts, unique_key, scheduled_at, run_at, created_at, attempted_at, finished_at, lease_until, last_error, trace`
+	const cols = `id, kind, queue, state, args, priority, attempt, max_attempts, unique_key, scheduled_at, run_at, created_at, attempted_at, finished_at, lease_until, last_error, trace, concurrency_key`
+	m := `"` + table + `_migrations"`
+	qs := `"` + table + `_queues"`
+	record := func(v int) string {
+		return fmt.Sprintf("INSERT INTO %s (version) VALUES (%d) ON CONFLICT (version) DO NOTHING;\n", m, v)
+	}
 	const unique = `(kind, unique_key) WHERE unique_key IS NOT NULL AND state IN ('available', 'running')`
-	return queries{
-		insert: `INSERT INTO ` + t + ` (id, kind, queue, state, args, priority, attempt, max_attempts, unique_key, scheduled_at, run_at, created_at, trace)
-VALUES ($1, $2, $3, 'available', $4, $5, 0, $6, $7, $8, $8, $9, $10)
+	q := queries{
+		insert: `INSERT INTO ` + t + ` (id, kind, queue, state, args, priority, attempt, max_attempts, unique_key, scheduled_at, run_at, created_at, trace, concurrency_key)
+VALUES ($1, $2, $3, 'available', $4, $5, 0, $6, $7, $8, $8, $9, $10, $11)
 ON CONFLICT ` + unique + ` DO NOTHING RETURNING id`,
 		existing: `SELECT id FROM ` + t + ` WHERE kind = $1 AND unique_key = $2 AND state IN ('available', 'running')`,
 		claim: `UPDATE ` + t + ` SET state = 'running', attempt = attempt + 1, attempted_at = $1, lease_until = $2, claim = $3
-WHERE id IN (
+WHERE state = 'available' AND id IN (
 	SELECT id FROM ` + t + `
 	WHERE state = 'available' AND queue = $4 AND run_at <= $1 AND kind = ANY($5) AND NOT (id = ANY($7))
+	AND (SELECT paused_at FROM ` + qs + ` WHERE queue = $4 FOR SHARE) IS NULL
 	ORDER BY priority DESC, run_at, id
 	LIMIT $6
 	FOR UPDATE SKIP LOCKED)
 RETURNING ` + cols,
-		complete:  `UPDATE ` + t + ` SET state = 'completed', finished_at = $3, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2`,
-		retry:     `UPDATE ` + t + ` SET state = 'available', run_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2`,
-		fail:      `UPDATE ` + t + ` SET state = 'failed', finished_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2`,
-		snooze:    `UPDATE ` + t + ` SET state = 'available', run_at = $3, attempt = attempt - 1, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2`,
-		release:   `UPDATE ` + t + ` SET state = 'available', run_at = $3, attempt = attempt - 1, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2`,
-		heartbeat: `UPDATE ` + t + ` AS t SET lease_until = $1 FROM unnest($2::uuid[], $3::uuid[]) AS h(id, claim) WHERE t.id = h.id AND t.claim = h.claim RETURNING t.id`,
+		// The writes that end an attempt are guarded by its claim. complete also ends an attempt whose
+		// handler completed it in its own transaction (completeIn), which keeps the claim for this.
+		complete: `UPDATE ` + t + ` SET state = 'completed', finished_at = coalesce(finished_at, $3), lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2`,
+		retry:    `UPDATE ` + t + ` SET state = 'available', run_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`,
+		fail:     `UPDATE ` + t + ` SET state = 'failed', finished_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`,
+		snooze:   `UPDATE ` + t + ` SET state = 'available', run_at = $3, attempt = attempt - 1, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`,
+		release:  `UPDATE ` + t + ` SET state = 'available', run_at = $3, attempt = attempt - 1, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`,
+		// FOR KEY SHARE is the weakest row lock, and the one the rescue's FOR UPDATE SKIP LOCKED
+		// passes over: the job cannot be taken back while the handler's transaction is open, and the
+		// heartbeat's UPDATE, which changes no key, does not wait for it.
+		fence:      `SELECT true FROM ` + t + ` WHERE id = $1 AND claim = $2 AND state = 'running' FOR KEY SHARE`,
+		completeIn: `UPDATE ` + t + ` SET state = 'completed', finished_at = $3, lease_until = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`,
+		// The claim of a queue with a kind whose jobs are limited per concurrency key. claimLock, in a
+		// statement of its own, serialises these claims of the queue across instances; the claim
+		// that follows in the same transaction takes its snapshot after the lock, so it counts the
+		// jobs the claim before it took. The running jobs of each limited key are counted once
+		// (running), a key at its limit is left out before anything is sorted, and the due jobs of
+		// the other keys are ranked within the first limitedPrefix times the batch of them (due):
+		// a job's rank in that prefix is its rank among all due jobs of its key, since both follow
+		// the claim's order, so a batch takes no more of a key than its free places. A prefix full
+		// of one key gives a smaller batch, never none, and that key is left out of the next claim
+		// once it is full. FOR UPDATE cannot sit beside a window function, so the rows are locked by
+		// a select of their own.
+		claimLock: `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
+		claimLimited: `WITH running AS (
+	SELECT kind, concurrency_key, count(*) AS n FROM ` + t + `
+	WHERE state = 'running' AND concurrency_key IS NOT NULL AND kind = ANY($8)
+	GROUP BY kind, concurrency_key
+), due AS (
+	SELECT j.id, j.kind, j.concurrency_key, j.priority, j.run_at, l.most, coalesce(r.n, 0) AS n
+	FROM ` + t + ` j
+	LEFT JOIN unnest($8::text[], $9::int[]) AS l(kind, most) ON l.kind = j.kind AND j.concurrency_key IS NOT NULL
+	LEFT JOIN running r ON r.kind = j.kind AND r.concurrency_key = j.concurrency_key
+	WHERE j.state = 'available' AND j.queue = $4 AND j.run_at <= $1 AND j.kind = ANY($5) AND NOT (j.id = ANY($7))
+	AND (SELECT paused_at FROM ` + qs + ` WHERE queue = $4 FOR SHARE) IS NULL
+	AND (l.most IS NULL OR coalesce(r.n, 0) < l.most)
+	ORDER BY j.priority DESC, j.run_at, j.id
+	LIMIT $6 * ` + fmt.Sprint(limitedPrefix) + `
+), ranked AS (
+	SELECT id, priority, run_at, most, n,
+		row_number() OVER (PARTITION BY kind, concurrency_key ORDER BY priority DESC, run_at, id) AS rank
+	FROM due
+)
+UPDATE ` + t + ` SET state = 'running', attempt = attempt + 1, attempted_at = $1, lease_until = $2, claim = $3
+WHERE state = 'available' AND id IN (
+	SELECT id FROM ` + t + ` WHERE state = 'available' AND id IN (
+		SELECT id FROM ranked WHERE most IS NULL OR n + rank <= most
+		ORDER BY priority DESC, run_at, id
+		LIMIT $6)
+	FOR UPDATE SKIP LOCKED)
+RETURNING ` + cols,
+		// A queue's row is made by every claimer before it claims, so a Pause finds it and takes its
+		// lock, which the claim's FOR SHARE waits for: a claim that began before a Pause committed
+		// claims nothing once it has, and the Pause returns after the claims already under way.
+		ensureQueues: `INSERT INTO ` + qs + ` (queue) SELECT unnest($1::text[]) ON CONFLICT (queue) DO NOTHING`,
+		pause: `INSERT INTO ` + qs + ` AS q (queue, paused_at, reason) VALUES ($1, $2, $3)
+ON CONFLICT (queue) DO UPDATE SET paused_at = coalesce(q.paused_at, EXCLUDED.paused_at), reason = EXCLUDED.reason`,
+		resume:    `UPDATE ` + qs + ` SET paused_at = NULL, reason = NULL WHERE queue = $1 AND paused_at IS NOT NULL RETURNING true`,
+		pauses:    `SELECT queue, paused_at, reason FROM ` + qs + ` WHERE paused_at IS NOT NULL ORDER BY queue`,
+		heartbeat: `UPDATE ` + t + ` AS t SET lease_until = CASE WHEN t.state = 'running' THEN $1 ELSE t.lease_until END FROM unnest($2::uuid[], $3::uuid[]) AS h(id, claim) WHERE t.id = h.id AND t.claim = h.claim RETURNING t.id`,
 		rescue: `UPDATE ` + t + ` SET
 	state = CASE WHEN attempt >= max_attempts THEN 'failed' ELSE 'available' END,
 	finished_at = CASE WHEN attempt >= max_attempts THEN $1::timestamptz END,
@@ -317,10 +384,17 @@ RETURNING id, kind, queue, state, attempt`,
 		period:   `INSERT INTO ` + p + ` (name, period) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET period = EXCLUDED.period WHERE ` + p + `.period < EXCLUDED.period RETURNING true`,
 		get:      `SELECT ` + cols + ` FROM ` + t + ` WHERE id = $1`,
 		state:    `SELECT state FROM ` + t + ` WHERE id = $1`,
+		stateOwn: `SELECT state, claim IS NOT DISTINCT FROM $2 FROM ` + t + ` WHERE id = $1`,
 		counts:   `SELECT queue, state, count(*) FROM ` + t + ` GROUP BY queue, state ORDER BY queue, state`,
 		retryJob: `UPDATE ` + t + ` SET state = 'available', attempt = 0, run_at = $2, finished_at = NULL, lease_until = NULL, claim = NULL WHERE id = $1 AND state <> 'running' RETURNING queue`,
-		cancel:   `UPDATE ` + t + ` SET state = 'cancelled', finished_at = $2, lease_until = NULL, claim = NULL WHERE id = $1 AND state IN ('available', 'running') RETURNING true`,
-		schema: fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %[1]s (
+		cancel:   `UPDATE ` + t + ` SET state = 'cancelled', finished_at = $2, lease_until = NULL, claim = NULL WHERE id IN (SELECT id FROM ` + t + ` WHERE id = $1 AND state IN ('available', 'running') FOR UPDATE) AND state IN ('available', 'running') RETURNING true`,
+		version:  `SELECT coalesce(max(version), 0) FROM ` + m,
+	}
+	// Each migration records its own version, so one applied by an application's migration tool counts
+	// as one applied by Migrate. Version 1 is the schema of before versions existed, with IF NOT EXISTS,
+	// so a table made by it is taken up as version 1.
+	q.migrations = []string{
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %[1]s (
 	id           uuid PRIMARY KEY,
 	kind         text NOT NULL,
 	queue        text NOT NULL,
@@ -348,20 +422,121 @@ CREATE TABLE IF NOT EXISTS %[3]s (
 	name   text PRIMARY KEY,
 	period timestamptz NOT NULL
 );
-`, t, table, p, unique),
+`, t, table, p, unique) + `CREATE TABLE IF NOT EXISTS ` + m + ` (
+	version    integer PRIMARY KEY,
+	applied_at timestamptz NOT NULL DEFAULT now()
+);
+` + record(1),
+		// Version 2: the queues, and whether each is paused (Client.Pause).
+		`CREATE TABLE ` + qs + ` (
+	queue     text PRIMARY KEY,
+	paused_at timestamptz,
+	reason    text,
+	CHECK ((paused_at IS NULL) = (reason IS NULL))
+);
+` + record(2),
+		// Version 3: the concurrency key of a job (EnqueueOptions.ConcurrencyKey), and the running
+		// jobs of each key, which the claim counts.
+		`ALTER TABLE ` + t + ` ADD COLUMN concurrency_key text;
+CREATE INDEX "` + table + `_concurrency_idx" ON ` + t + ` (kind, concurrency_key) WHERE state = 'running' AND concurrency_key IS NOT NULL;
+` + record(3),
+	}
+	return q
+}
+
+// Migration is one version of the schema of the jobs table: the SQL that moves the tables from the
+// version before it to this one, in statements an application's migration tool can run as one file.
+// The SQL ends by recording Version in the table of versions ("<table>_migrations"), so a migration
+// applied by the tool counts as one applied by Migrate.
+type Migration struct {
+	// Version is the schema's version once the SQL has run: 1 for the first, one more for each next.
+	Version int
+	// SQL is the statements, for the Client's Table, to be run in one transaction.
+	SQL string
+}
+
+// Migrations returns every version of the schema in order, the first creating the jobs table, its
+// indexes, the table of the periodic jobs and the table of versions. Give them to a migration tool
+// (goose, Atlas, one file per Migration, in order) when the application applies its own schema;
+// otherwise call Migrate. A release of pgjobs that needs a new column adds a Migration and never
+// changes one that was released, and the Service refuses to start on tables behind the code.
+func (c *Client) Migrations() []Migration {
+	out := make([]Migration, len(c.q.migrations))
+	for i, sql := range c.q.migrations {
+		out[i] = Migration{Version: i + 1, SQL: sql}
+	}
+	return out
+}
+
+// Migrate brings the Client's tables to the newest version of Migrations: each version not yet
+// recorded is run in a transaction of its own, under a lock on the table's name, so instances that
+// start together migrate once. Running it again, or on tables already at the newest version,
+// changes nothing. Tables made by CREATE TABLE IF NOT EXISTS of before versions existed are taken
+// up as version 1.
+func (c *Client) Migrate(ctx context.Context) error {
+	for {
+		done, err := c.migrateOne(ctx)
+		if err != nil || done {
+			return err
+		}
 	}
 }
 
-// Schema returns the SQL that creates the jobs table, its four indexes and the table of the
-// periodic jobs, each statement with IF NOT EXISTS, for an application that applies its schema
-// with a migration tool: paste it into a migration. CreateTable runs the same text.
-func (c *Client) Schema() string { return c.q.schema }
+// migrateOne runs the first version not yet recorded, and says whether none was left.
+func (c *Client) migrateOne(ctx context.Context) (bool, error) {
+	tx, err := c.opt.Pool.Begin(ctx)
+	if err != nil {
+		return false, fmt.Errorf("pgjobs: migrate %s: %w", c.table, err)
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	// One lock per table name, in the key space of hashtextextended, so two instances never run one
+	// migration at once and the second sees the version the first recorded.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "bites/pgjobs/migrate/"+c.table); err != nil {
+		return false, fmt.Errorf("pgjobs: migrate %s: take the lock: %w", c.table, err)
+	}
+	v, err := c.versionIn(ctx, tx)
+	if err != nil {
+		return false, fmt.Errorf("pgjobs: migrate %s: %w", c.table, err)
+	}
+	if v >= len(c.q.migrations) {
+		return true, nil
+	}
+	if _, err := tx.Exec(ctx, c.q.migrations[v]); err != nil {
+		return false, fmt.Errorf("pgjobs: migrate %s to version %d: %w", c.table, v+1, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("pgjobs: migrate %s to version %d: %w", c.table, v+1, err)
+	}
+	c.log().Info("pgjobs: migrated the jobs table", "table", c.table, "version", v+1)
+	return false, nil
+}
 
-// CreateTable runs Schema, for an application that has no migration tool. Running it again, or
-// against tables that exist, changes nothing.
-func (c *Client) CreateTable(ctx context.Context) error {
-	if _, err := c.opt.Pool.Exec(ctx, c.q.schema); err != nil {
-		return fmt.Errorf("pgjobs: create table %s: %w", c.table, err)
+// versionIn is the newest version recorded through q, 0 when the table of versions does not exist.
+func (c *Client) versionIn(ctx context.Context, q Querier) (int, error) {
+	var exists bool
+	if err := q.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, `"`+c.table+`_migrations"`).Scan(&exists); err != nil {
+		return 0, err
+	}
+	if !exists {
+		return 0, nil
+	}
+	var v int
+	err := q.QueryRow(ctx, c.q.version).Scan(&v)
+	return v, err
+}
+
+// checkVersion refuses tables behind the code, naming what to run, and logs tables ahead of it.
+func (c *Client) checkVersion(ctx context.Context) error {
+	v, err := c.versionIn(ctx, c.opt.Pool)
+	if err != nil {
+		return fmt.Errorf("pgjobs: read the schema version of %s: %w", c.table, err)
+	}
+	want := len(c.q.migrations)
+	switch {
+	case v < want:
+		return fmt.Errorf("pgjobs: the tables of %q are at schema version %d and this pgjobs needs version %d: call Client.Migrate before the app starts, or apply Migrations() %d to %d with the application's migration tool", c.table, v, want, v+1, want)
+	case v > want:
+		c.log().Info("pgjobs: the tables are at a newer schema version than this pgjobs knows, as during a rolling deploy; the columns it does not know are left alone", "table", c.table, "version", v, "known", want)
 	}
 	return nil
 }

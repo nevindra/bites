@@ -27,6 +27,14 @@ go get github.com/nevindra/bites
 
 Requires Go 1.27 or later.
 
+A module under `modules/` (Postgres stores, the job queue, JWT, OpenTelemetry, ...) is fetched by the commit it is wanted at until the first tag ([ADR 0070](docs/adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)). Import it in the code first, then fetch it: `go mod tidy` removes a requirement no package imports, so a pin written before the import is gone at the next tidy.
+
+```sh
+go get github.com/nevindra/bites/modules/pgjobs@<commit>   # a commit of master, such as c3bdda1
+```
+
+Each module requires the core, and a module beside it, at the commit it was last built against, written as a pseudo-version in its `go.mod`, so `go get` resolves them with no `replace` in the application. Ask for the core at the same commit when the application uses both, so the two agree: `go get github.com/nevindra/bites@<commit>`.
+
 ## Quick start
 
 <!-- compiles -->
@@ -118,6 +126,7 @@ Idle memory is heap plus stack per connection. Full runs, spreads and method: [`
 | [`modules/pgsession`](modules/pgsession/), [`modules/redissession`](modules/redissession/) | sessions in Postgres or Redis, revocable by owner |
 | [`modules/pgratelimit`](modules/pgratelimit/), [`modules/redisratelimit`](modules/redisratelimit/) | rate limits shared by every instance |
 | [`modules/pgjobs`](modules/pgjobs/) | background jobs in Postgres: enqueued in a transaction, retried, periodic |
+| [`modules/httpclient`](modules/httpclient/) | an outbound HTTP client whose every failure says whether the request was sent, with opt-in bounded retries |
 
 Each module has its own `go.mod`, so the core stays dependency-free.
 

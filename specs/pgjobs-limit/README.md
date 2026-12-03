@@ -1,0 +1,41 @@
+# The jobs of one concurrency key of pgjobs
+
+**KeyLimit.tla models the claims of several instances taking the jobs of one concurrency key, under READ COMMITTED, so that no more of them run at once than the kind's `MaxRunningPerKey` ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
+
+Last verified against the code: c3bdda1 (2026-12-03)
+
+Sources: `modules/pgjobs/pgjobs.go` (buildQueries), `modules/pgjobs/service.go` (Client.claim)
+
+## What it models
+
+The key's jobs (`available`, `running`, `done`, as committed, and which uncommitted claim has taken one) and two claiming transactions. A claim of a queue with a limited kind is a transaction of two statements (`Client.claim`): `queries.claimLock` (`pg_advisory_xact_lock` on the table and queue), then `queries.claimLimited`, whose snapshot counts the key's running jobs (once, by a `GROUP BY`), leaves the key out when it is full, ranks its due jobs in a prefix of the claim's order, and whose `FOR UPDATE SKIP LOCKED` and outer `state = 'available'` pass over a job another claim has taken, committed or not. `First` and `Second` are the lock and the snapshot, in the order `SnapshotAfterLock` gives; `Take` takes up to the free places the snapshot counts; `Commit` makes them run and releases the lock; `End` ends a running job. The property is `AtMostLimitRunning`.
+
+## What it leaves out
+
+Other keys and kinds (their jobs pass through the same claims and do not count against this key), priorities and the order of a batch, the lease and the rescue (a rescued job is available again, as at the start), and the queue's pause. `Take` takes any free place's worth of jobs; which ones the code takes is the ranking's, argued rather than modelled: a job's rank in a prefix of the claim's order is its rank among all the key's due jobs, since the rank follows the same order. In the code the ranking alone keeps two claims of the same rows apart (each ranks the job the other took, uncommitted, first, and `SKIP LOCKED` passes over it); the model's run without the lock happens in the code when a job of the key that ranks higher arrives, or a job is reordered, between the two snapshots, which is the run the conformance test plays.
+
+The model counts rows, as the code does, and not handlers: a handler that goes on after its row stopped running (cancelled from another instance, completed with `Job.Complete`, taken back after its lease) frees its place early, a race ADR 0095 accepts under "The limit counts rows, not handlers".
+
+## Configurations
+
+| File | Expect | Tier | What it checks |
+|---|---|---|---|
+| `KeyLimit.cfg` | ok | quick | three jobs, two claimers, a limit of one; plants `SerializeClaims`; 1,829 distinct states |
+| `LimitTwo.cfg` | ok | quick | a limit of two, so a batch takes two of the key at once; 2,059 distinct states |
+| `LockInStatement.cfg` | violation `AtMostLimitRunning` | quick | the lock taken inside the claim statement, after its snapshot |
+
+## Calibration
+
+- `SerializeClaims = FALSE` (no lock) fails: two claims take their snapshots while neither has committed, each counts no running job of the key, and each takes one.
+- `LockInStatement.cfg` fails with the lock in place: a claim that took its snapshot, then waited for the lock while another claim committed, still counts the key as free. This is why the lock is a statement of its own before the claim.
+
+## Conformance
+
+The steps are inside SQL statements, so the planted run is played with a transaction the test holds open: `TestAClaimThatWaitsForAnotherClaimOfTheQueueCountsTheJobsItTook` (`modules/pgjobs/limit_internal_test.go`) takes the lock and claims alice's first job uncommitted, enqueues a second job of alice at a higher priority, then runs `Client.claim`, and asserts that it waits and, once the first claim commits, takes no job of alice. Without the lock the second claim's snapshot sees no job of alice running and the new one ranked first, and it takes it: the count alone fails, without relying on how long the claim waited. `TestJobsOfOneKeyRunAtMostTheKindsLimitAtOnceAcrossInstances` runs two Services and records the most jobs of a key that ran at once. The mutation in `mutations.json` takes the lock out and makes the first test fail.
+
+## How to run it
+
+```sh
+cd specs && go test -run Configuration .
+cd specs && BITES_PG_URL=postgres://... go run ./cmd/mutate pgjobs-limit
+```

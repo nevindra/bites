@@ -1,0 +1,16 @@
+[
+  {
+    "plant": "SerializeClaims",
+    "test": {
+      "dir": "modules/pgjobs",
+      "run": "TestAClaimThatWaitsForAnotherClaimOfTheQueueCountsTheJobsItTook"
+    },
+    "edits": [
+      {
+        "file": "modules/pgjobs/service.go",
+        "find": "\t\tif _, err := tx.Exec(ctx, c.q.claimLock, \"bites/pgjobs/claim/\"+c.table+\"/\"+queue); err != nil {\n\t\t\treturn err\n\t\t}\n",
+        "replace": ""
+      }
+    ]
+  }
+]

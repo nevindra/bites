@@ -1,0 +1,59 @@
+[
+  {
+    "plant": "GuardClaim",
+    "test": {
+      "dir": "specs/pgjobs-lease",
+      "run": "TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug"
+    },
+    "edits": [
+      {
+        "file": "modules/pgjobs/pgjobs.go",
+        "find": "complete: `UPDATE ` + t + ` SET state = 'completed', finished_at = coalesce(finished_at, $3), lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2`,",
+        "replace": "complete: `UPDATE ` + t + ` SET state = 'completed', finished_at = coalesce(finished_at, $3), lease_until = NULL, claim = NULL WHERE id = $1 AND $2::uuid IS NOT NULL`,"
+      },
+      {
+        "file": "modules/pgjobs/pgjobs.go",
+        "find": "retry:    `UPDATE ` + t + ` SET state = 'available', run_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`,",
+        "replace": "retry:    `UPDATE ` + t + ` SET state = 'available', run_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND $2::uuid IS NOT NULL AND state = 'running'`,"
+      },
+      {
+        "file": "modules/pgjobs/pgjobs.go",
+        "find": "fail:     `UPDATE ` + t + ` SET state = 'failed', finished_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`,",
+        "replace": "fail:     `UPDATE ` + t + ` SET state = 'failed', finished_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND $2::uuid IS NOT NULL AND state = 'running'`,"
+      },
+      {
+        "file": "modules/pgjobs/pgjobs.go",
+        "find": "snooze:   `UPDATE ` + t + ` SET state = 'available', run_at = $3, attempt = attempt - 1, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`,",
+        "replace": "snooze:   `UPDATE ` + t + ` SET state = 'available', run_at = $3, attempt = attempt - 1, lease_until = NULL, claim = NULL WHERE id = $1 AND $2::uuid IS NOT NULL AND state = 'running'`,"
+      }
+    ]
+  },
+  {
+    "plant": "FenceLocks",
+    "test": {
+      "dir": "specs/pgjobs-lease",
+      "run": "TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug"
+    },
+    "edits": [
+      {
+        "file": "modules/pgjobs/pgjobs.go",
+        "find": "fence:      `SELECT true FROM ` + t + ` WHERE id = $1 AND claim = $2 AND state = 'running' FOR KEY SHARE`,",
+        "replace": "fence:      `SELECT true FROM ` + t + ` WHERE id = $1 AND claim = $2 AND state = 'running'`,"
+      }
+    ]
+  },
+  {
+    "plant": "CancelWaits",
+    "test": {
+      "dir": "specs/pgjobs-lease",
+      "run": "TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug"
+    },
+    "edits": [
+      {
+        "file": "modules/pgjobs/pgjobs.go",
+        "find": "cancel:   `UPDATE ` + t + ` SET state = 'cancelled', finished_at = $2, lease_until = NULL, claim = NULL WHERE id IN (SELECT id FROM ` + t + ` WHERE id = $1 AND state IN ('available', 'running') FOR UPDATE) AND state IN ('available', 'running') RETURNING true`,",
+        "replace": "cancel:   `UPDATE ` + t + ` SET state = 'cancelled', finished_at = $2, lease_until = NULL, claim = NULL WHERE id = $1 AND state IN ('available', 'running') RETURNING true`,"
+      }
+    ]
+  }
+]

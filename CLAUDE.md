@@ -17,6 +17,7 @@ bites is a Go 1.27 HTTP framework in which a handler's types are the contract: o
 - **`docs/adr/`**: every decision, and the rule in force. Read the ADRs a change touches before proposing it; "why not X?" usually has its answer under "Considered" or "What was rejected".
 - **`GLOSSARY.md`**: the words this project uses, and under _Avoid_ the ones it refuses. Use its words in code, comments, docs and commit messages (Input, Section, Provider, Registration, Socket, Topic).
 - **`docs/research/`**: the evidence behind the ADRs: probes, measurements and the programs that took them. Cite it; rerun a probe rather than recall a fact about Go or another framework.
+- **`specs/`**: the TLA+ specs of the rules several actors keep (a lease, a claim, a pause, a limit across instances), each with its calibration, conformance test and mutations ([ADR 0096](docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md), [design](docs/design/specs.md)). A Go module of its own; `specs/README.md` says how to run it.
 - **`docs/roadmap.md`**: what is not built yet, in three tiers by importance, what the first tag waits for, the definition of finished (what must ship before bites is called finished, and the few optimisations that wait for a trigger), the not-goals (only those a principle still refuses), what was reopened and left unplaced, and the questions still open.
 
 ## The rules a change is held to
@@ -32,12 +33,13 @@ These are the ADRs most changes run into; each is enforced by a test or a refusa
 
 ## How a change is shaped
 
-A change is done when it carries all four:
+A change is done when it carries all five:
 
 1. **The axis it spends, and the number**: which of the four axes of ADR 0003 it moves, measured, or "none" with the reason.
 2. **Its refusals**: every new way to misuse it is a Registration panic with a table row, or a stated reason it cannot be caught before the first request.
 3. **Its tests**, in the file they test, named as sentences about behaviour (`"a path param that is not a number is a 400 naming path.id"`), run with and without `-race`, through the in-memory connections where possible ([ADR 0027](docs/adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)).
-4. **Its documentation**: the ADR it changes, edited in place; the glossary, for any new word; the guide and reference pages the change touches (a new exported name fails `go test` until it has its reference heading), and the design page of its topic when an ADR is added or its rule changes.
+4. **Its spec, when it touches a rule kept by more than one actor** (instances, workers, transactions, a socket and its frames, a lock, a lease, a retry): the spec written or kept true, calibrated (a planted bug fails it), the code held to it by a conformance test and a mutation per plant, and the output of `go test ./...` and `go run ./cmd/mutate <folder>` in `specs/` quoted in the change ([ADR 0096](docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)). A violation is classified (real, a mistake of the model, an accepted race) before anything changes, and a property is never weakened to get a pass. "None" with the reason when no such rule is touched.
+5. **Its documentation**: the ADR it changes, edited in place; the glossary, for any new word; the guide and reference pages the change touches (a new exported name fails `go test` until it has its reference heading), and the design page of its topic when an ADR is added or its rule changes.
 
 ## Decisions are recorded as they are made
 
@@ -60,4 +62,5 @@ A number in a document has a run behind it, written under `docs/research/` or `b
 
 - **`/tmp` is a tmpfs emptied on reboot.** A measurement or probe that should survive is written under `docs/research/`, with binaries and build caches kept outside the repository.
 - **Every folder under `docs/research/` with Go code is its own module**, so `go test ./...` at the root never builds a probe. Keep it that way: a new probe gets its own `go.mod`.
+- **The specs need Node.js and a Postgres.** `npm ci` in `specs/` installs the pinned checker; the conformance tests and the pgjobs tests read `BITES_PG_URL` (a container: `docker run -d --name bites-pg -e POSTGRES_PASSWORD=pg -p 127.0.0.1:55433:5432 postgres:18`) and are skipped, saying so, without it.
 - **The Go toolchain auto-switches** (`GOTOOLCHAIN=auto`): a dependency asking for a newer Go than the installed one downloads it, which is how a research run ended up on 1.27.3.

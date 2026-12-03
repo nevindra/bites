@@ -20,7 +20,8 @@ import (
 // "pgjobs" ("pgjobs-<table>" for a table other than the default), and the Client serves one at a
 // time.
 //
-// Start returns at once. From then on the Service claims the due jobs of each queue up to its
+// Start refuses tables whose schema version is behind this pgjobs, naming Migrate (Migrations); it
+// reads the version once, and otherwise returns at once. From then on the Service claims the due jobs of each queue up to its
 // number of workers, as soon as a notification says one was committed and at least every
 // PollEvery; extends the lease of each running job every third of Lease; and every PollEvery takes
 // back the jobs whose lease ran out, enqueues the periodic jobs whose period has come, and once a
@@ -98,6 +99,23 @@ type held struct {
 }
 
 func (c *Client) start(life context.Context) error {
+	if c.opt.Log == nil {
+		c.appLog.Store(bites.Logger(life))
+	}
+	vctx, vcancel := context.WithTimeout(life, writeWait)
+	err := c.checkVersion(vctx)
+	if err == nil {
+		var ps []Paused
+		if ps, err = c.Pauses(vctx); err == nil {
+			for _, p := range ps {
+				c.log().Warn("pgjobs: the queue is paused, so its jobs wait; Client.Resume runs them", "table", c.table, "queue", p.Queue, "since", p.Since, "reason", p.Reason)
+			}
+		}
+	}
+	vcancel()
+	if err != nil {
+		return err
+	}
 	c.mu.Lock()
 	if c.run != nil {
 		c.mu.Unlock()
@@ -115,9 +133,6 @@ func (c *Client) start(life context.Context) error {
 	}
 	c.run = r
 	c.mu.Unlock()
-	if c.opt.Log == nil {
-		c.appLog.Store(bites.Logger(life))
-	}
 	for i, svc := range r.crons {
 		if err := svc.Start(life); err != nil {
 			for _, started := range r.crons[:i] {
@@ -443,11 +458,45 @@ func (c *Client) claim(ctx context.Context, queue string, n int, kinds []string,
 	if skip == nil {
 		skip = [][16]byte{}
 	}
-	rows, err := c.opt.Pool.Query(ctx, c.q.claim, now, now.Add(c.opt.Lease), token, queue, kinds, n, skip)
-	if err != nil {
-		return nil, token, err
+	if !c.queuesMade.Load() {
+		if _, err := c.opt.Pool.Exec(ctx, c.q.ensureQueues, c.queues); err != nil {
+			return nil, token, fmt.Errorf("make the rows of the queues: %w", err)
+		}
+		c.queuesMade.Store(true)
 	}
-	recs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Record, error) { return scanRecord(row) })
+	var limited []string
+	var most []int32
+	c.mu.Lock()
+	for _, name := range kinds {
+		if k := c.kinds[name]; k != nil && k.maxPerKey > 0 && k.queue == queue {
+			limited = append(limited, name)
+			most = append(most, int32(k.maxPerKey))
+		}
+	}
+	c.mu.Unlock()
+	scan := func(row pgx.CollectableRow) (Record, error) { return scanRecord(row) }
+	if len(limited) == 0 {
+		rows, err := c.opt.Pool.Query(ctx, c.q.claim, now, now.Add(c.opt.Lease), token, queue, kinds, n, skip)
+		if err != nil {
+			return nil, token, err
+		}
+		recs, err := pgx.CollectRows(rows, scan)
+		return recs, token, err
+	}
+	// A kind of this queue is limited per key: the lock first, in its own statement, so the claim's
+	// snapshot is taken after the claim before it has committed (specs/pgjobs-limit).
+	var recs []Record
+	err := pgx.BeginFunc(ctx, c.opt.Pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, c.q.claimLock, "bites/pgjobs/claim/"+c.table+"/"+queue); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, c.q.claimLimited, now, now.Add(c.opt.Lease), token, queue, kinds, n, skip, limited, most)
+		if err != nil {
+			return err
+		}
+		recs, err = pgx.CollectRows(rows, scan)
+		return err
+	})
 	return recs, token, err
 }
 
@@ -469,12 +518,13 @@ func (c *Client) attempt(ctx, stopping context.Context, k *kind, rec Record, cla
 		ends[i] = cur
 	}
 	began := time.Now()
-	err, panicked := c.call(cur, k, rec)
+	own := &owned{c: c, claim: claim}
+	err, panicked := c.call(cur, k, rec, own)
 	took := time.Since(began)
 	if err != nil && errors.Is(context.Cause(jctx), context.DeadlineExceeded) && ctx.Err() == nil {
 		err = fmt.Errorf("the attempt ran past its timeout of %v: %w", k.timeout, err)
 	}
-	out := c.record(stopping, k, rec, claim, err)
+	out := c.record(stopping, k, rec, own, err)
 	out.Panicked, out.Took = panicked, took
 	for i := len(c.opt.Observers) - 1; i >= 0; i-- {
 		c.observeEnd(c.opt.Observers[i], ends[i], rec, out)
@@ -494,14 +544,14 @@ func (c *Client) withTimeout(ctx context.Context, d time.Duration) (context.Cont
 }
 
 // call runs the handler, a panic recovered into an error and logged with its stack.
-func (c *Client) call(ctx context.Context, k *kind, rec Record) (err error, panicked bool) {
+func (c *Client) call(ctx context.Context, k *kind, rec Record, own *owned) (err error, panicked bool) {
 	defer func() {
 		if v := recover(); v != nil {
 			c.log().Error("pgjobs: panic in a job's handler", "id", rec.ID.String(), "kind", rec.Kind, "attempt", rec.Attempt, "panic", v, "stack", string(debug.Stack()))
 			err, panicked = fmt.Errorf("panic: %v", v), true
 		}
 	}()
-	return k.run(ctx, rec), false
+	return k.run(ctx, rec, own), false
 }
 
 func (c *Client) observeStart(ob Observer, ctx context.Context, rec Record) (out context.Context) {
@@ -528,7 +578,8 @@ func (c *Client) observeEnd(ob Observer, ctx context.Context, rec Record, o Outc
 
 // record writes what an attempt came to, guarded by its claim, so a worker that lost the job
 // writes nothing.
-func (c *Client) record(stopping context.Context, k *kind, rec Record, claim [16]byte, err error) Outcome {
+func (c *Client) record(stopping context.Context, k *kind, rec Record, own *owned, err error) Outcome {
+	claim := own.claim
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(stopping), writeWait)
 	defer cancel()
 	now := c.now()
@@ -566,8 +617,20 @@ func (c *Client) record(stopping context.Context, k *kind, rec Record, claim [16
 		log.Error("pgjobs: what the attempt came to could not be recorded; the job runs again once its lease has run out", "outcome", out.State, "err", werr)
 		out.State = StateRunning
 	case tag.RowsAffected() == 0:
+		var st string
+		var ours bool
+		if c.opt.Pool.QueryRow(ctx, c.q.stateOwn, id, claim).Scan(&st, &ours) == nil {
+			out.State = State(st)
+		}
+		// Job.Complete keeps the claim on the row it completes, so a completed row that still
+		// carries this attempt's claim was completed by this handler's transaction, committed.
+		if ours && out.State == StateCompleted {
+			// The handler completed the job in its own transaction, which committed, and then
+			// returned an error: the job is done, and the error is said here rather than lost.
+			log.Warn("pgjobs: the handler completed the job in its transaction and then returned an error, which is not recorded", "handler_err", err)
+			break
+		}
 		out.Lost = true
-		out.State, _ = c.stateOf(ctx, rec.ID)
 		log.Warn("pgjobs: the job was no longer this worker's when its attempt ended, so nothing was recorded", "state", out.State, "handler_err", err)
 	case out.Released:
 		log.Info("pgjobs: the job was put back at shutdown; the attempt is not counted")
@@ -670,7 +733,7 @@ func (c *Client) Work(ctx context.Context) (int, error) {
 		for _, q := range c.queues {
 			recs, claim, err := c.claim(ctx, q, 1, kinds, seen)
 			if err != nil {
-				return n, fmt.Errorf("pgjobs: work: %w", err)
+				return n, fmt.Errorf("pgjobs: work: %w", schemaBehind(c, err))
 			}
 			for _, rec := range recs {
 				c.attempt(ctx, ctx, c.kindOf(rec.Kind), rec, claim)
@@ -698,4 +761,15 @@ func (c *Client) kindNamesLocked() []string {
 	}
 	slices.Sort(names)
 	return names
+}
+
+// schemaBehind adds to a Postgres error that names a column or table this pgjobs needs and the
+// database lacks (42703, 42P01) what to do about it: the tables are at an older schema version,
+// since the service's own check runs only when it starts and Enqueue and Work do not check.
+func schemaBehind(c *Client, err error) error {
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) && (pe.Code == "42703" || pe.Code == "42P01") {
+		return fmt.Errorf("%w; the tables of %q may be at an older schema version than this pgjobs needs (%d): call Client.Migrate before the app starts, or apply Migrations() with the application's migration tool", err, c.table, len(c.q.migrations))
+	}
+	return err
 }

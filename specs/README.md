@@ -1,0 +1,29 @@
+# Specs
+
+The TLA+ specs of bites and the tooling that holds them to the code ([ADR 0096](../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md), design page [Specs](../docs/design/specs.md)). This folder is a Go module of its own, so the core's `go test ./...` never builds it.
+
+| Folder | Rule | Kept by |
+|---|---|---|
+| [`pgjobs-lease`](pgjobs-lease/README.md) | a job claimed under a lease, a handler's writes fenced or completed in its transaction, the end of an attempt guarded by its claim | runs of one job, the rescue, the heartbeat |
+| [`pgjobs-pause`](pgjobs-pause/README.md) | once `Pause` returns no claim of the queue commits a job | claim statements of every instance, a Pause |
+| [`pgjobs-limit`](pgjobs-limit/README.md) | no more jobs of one concurrency key run than the kind's limit | claim transactions of every instance |
+
+## Running them
+
+```sh
+npm ci                                                   # once: everystate, pinned in package.json
+go test ./...                                            # folders, configurations, plants, drift
+BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres go test ./...   # and the conformance against Postgres
+BITES_PG_URL=... go run ./cmd/mutate pgjobs-lease pgjobs-pause pgjobs-limit   # every planted bug fails its test
+go test -run Configuration . -specs.all                  # the configurations of tier full too
+```
+
+A Postgres for the conformance: `docker run -d --name bites-pg -e POSTGRES_PASSWORD=pg -p 127.0.0.1:55433:5432 postgres:18`. Results that matched their header are kept in the user cache (`bites-specs`) under the hash of the spec, the configuration and the checker; `BITES_SPECS_NO_CACHE=1` runs everything. The drift check compares with the merge base of `origin/master`, or `BITES_SPECS_BASE`.
+
+## Writing one
+
+1. **The protocol first**: the actors and what each holds, every step and what it writes, the orders that are guaranteed and those that are not, each fact with the function it was read at.
+2. **The model, small**: bounds start at two of each; a run past about two minutes gets smaller bounds or `-simulate`. A property is named in the words a person would say (`NoClaimAfterPause`).
+3. **Calibration**: a plant for each guard (a constant TRUE in the code), a configuration for each accepted race, and a mutation of the code for each plant in `mutations.json`.
+4. **Conformance**: a test that drives the real code through `spectest.PlantedRun` for each plant, records with `spectest.Recorder` what the code's own state says after each step, and checks it with `spectest.Conform`.
+5. **The README** with `Last verified against the code: <commit> (<date>)` and ``Sources: `path` (Func, Type.Method)``.

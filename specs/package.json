@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "The model checker the specs of bites are checked with (ADR 0096). Install with npm ci in this folder.",
+  "devDependencies": {
+    "everystate": "0.4.6"
+  }
+}

@@ -37,3 +37,4 @@ For the pieces together in one program, [`examples/chat`](../../examples/chat/RE
 25. [Writing descriptions as doc comments](./doc-comments.md): generating the `Descriptions` methods from the comments of your fields.
 26. [Building the documentation site](./documentation-site.md): rendering these pages to static HTML.
 27. [Background jobs](./background-jobs.md): work a request starts but does not wait for, kept in Postgres with the `pgjobs` module: enqueued in the request's transaction, retried, periodic, and run in a test with `Work`.
+28. [Calling other services](./http-client.md): outbound calls with the `httpclient` module, which says on every failure whether the request was sent, retries only what is safe to repeat and logs each retry.
