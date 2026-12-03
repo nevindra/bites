@@ -2,7 +2,7 @@ module github.com/nevindra/bites/modules/storage
 
 go 1.27
 
-require github.com/nevindra/bites v0.0.0-20261203034617-9074bcddeec2
+require github.com/nevindra/bites v0.0.0-20261203113421-b7f574aaf6e6
 
 // While the modules live beside the core, they build against the core beside them. A release tags
 // the core first and replaces this line with its version (ADR 0070).

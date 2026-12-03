@@ -4,8 +4,8 @@ go 1.27
 
 require (
 	github.com/jackc/pgx/v5 v5.10.0
-	github.com/nevindra/bites v0.0.0-20261203034617-9074bcddeec2
-	github.com/nevindra/bites/modules/cache v0.0.0-00010101000000-000000000000
+	github.com/nevindra/bites v0.0.0-20261203113421-b7f574aaf6e6
+	github.com/nevindra/bites/modules/cache v0.0.0-20261203113421-b7f574aaf6e6
 )
 
 require (
