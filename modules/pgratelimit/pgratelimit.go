@@ -1,26 +1,28 @@
-// Package pgratelimit is a bites.RateLimitStore over Postgres: an application that runs several
-// instances behind one balancer keeps the buckets of its RateLimiters in the Postgres it already
-// has, so a limit holds for the application and not for each instance (ADR 0085, ADR 0055).
+// Package pgratelimit is a limit.Store over Postgres: an application that runs several instances
+// behind one balancer keeps the buckets of its limit.Rate limiters in the Postgres it already has,
+// so a limit holds for the application and not for each instance (ADR 0085, ADR 0055).
 //
-// A bucket is one row: the SHA-256 of the key (keys hold emails and IP addresses, which a dump of
-// the table then does not hand out) and one number, the time the bucket is next full (GCRA, the
+// A bucket is one row: the SHA-256 of the limiter's Name and the key (keys hold emails and IP
+// addresses, which a dump of the table then does not hand out) and one number, the time the bucket is next full (GCRA, the
 // algorithm of the in-memory store). Take is one statement, and so one round trip, that spends a
 // request atomically with INSERT ... ON CONFLICT DO UPDATE: two instances taking at once cannot
-// both get the last request, with no lock held beyond the statement. The time is the one Take is
-// given, the application's clock, not Postgres's, so instances whose clocks differ by a skew
-// differ in their limit by at most that skew. The package depends on github.com/jackc/pgx/v5.
+// both get the last request, with no lock held beyond the statement. The time is bites.Now(ctx),
+// the application's clock, not Postgres's, so instances whose clocks differ by a skew differ in
+// their limit by at most that skew. The package depends on github.com/jackc/pgx/v5.
 //
 // The table is UNLOGGED: a bucket is state that costs nothing to lose (an empty table is every
 // bucket full), and skipping the write-ahead log makes a Take about forty times cheaper. A crash of
 // Postgres, or a failover to a replica, empties it.
 //
-// Make the table by running Migrations with pgmigrate.Run before the app starts, give the Store to
-// bites.RateLimitOptions, and register its Service so idle rows are deleted:
+// One Store serves every limiter of the application: each limit.Rate's Name reaches Take in
+// Take.Limiter and is hashed in front of the key, so two limiters never share a bucket. Make the
+// table by running Migrations with pgmigrate.Run before the app starts, give the Store to
+// limit.RateOptions, and register its Service so idle rows are deleted:
 //
-//	store := pgratelimit.New(pgratelimit.Options{Pool: pool, Name: "login"})
+//	store := pgratelimit.New(pgratelimit.Options{DB: pool})
 //	err := pgmigrate.Run(ctx, pool, store.Migrations())
 //	app.Service(store.Service())
-//	perEmail := bites.NewRateLimiter(bites.RateLimitOptions{Limit: 5, Period: time.Minute, Store: store, Name: "login"})
+//	perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store})
 package pgratelimit
 
 import (
@@ -37,8 +39,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/limit"
 	"github.com/nevindra/bites/migrate"
 )
 
@@ -62,25 +66,26 @@ const maxTable = 50
 
 var tableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-var (
-	_ bites.RateLimitStore = (*Store)(nil)
-)
+var _ limit.Store = (*Store)(nil)
+
+// DB is where the Store runs its statements: the two methods of pgx it calls, so a *pgxpool.Pool,
+// a *pgx.Conn and a pg.DB (a pg.Observe-d pool) all satisfy it, and nothing needs wrapping.
+type DB interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
 
 // Options are the settings of New.
 type Options struct {
-	// Pool is the application's pool. Required. The Store never closes it; stop the app (which
-	// stops the Service) before closing the pool.
-	Pool *pgxpool.Pool
+	// DB is where the Store runs its statements: the application's *pgxpool.Pool, or any pg.DB.
+	// Required. The Store never closes it; stop the app (which stops the Service) before closing a
+	// pool. The Service's sweep and the schema check run on it too, so give a pool or a
+	// connection, not a transaction that ends before the app does.
+	DB DB
 	// Table is the table the buckets are kept in: a plain identifier of letters, digits and
 	// underscores that does not start with a digit, at most 50 bytes. Empty means
 	// "bites_ratelimit".
 	Table string
-	// Name names the limiter this Store serves. It is mixed into the hash of every key, so two
-	// limiters that share a table (and a key, such as one email limited for sign-in and for
-	// invitations) do not share a bucket: give each RateLimiter its own Store with its own Name,
-	// as its Name. Empty is a name like any other, so at most one limiter per table may leave it
-	// empty. Instances of one limiter must give the same Name, or they do not share its buckets.
-	Name string
 	// SweepEvery is how often the Service deletes idle rows. Zero means 10 minutes. A row that is
 	// idle is the same as no row, so the sweep only frees space.
 	SweepEvery time.Duration
@@ -88,8 +93,9 @@ type Options struct {
 	Log *slog.Logger
 }
 
-// Store implements bites.RateLimitStore over Postgres. Make one with New; the zero value is not
-// usable. It is safe for concurrent use, and any number of instances may share a table.
+// Store implements limit.Store over Postgres. Make one with New; the zero value is not usable. It
+// is safe for concurrent use, any number of limiters may share it, and any number of instances
+// may share a table.
 type Store struct {
 	opt   Options
 	table string // quoted
@@ -102,7 +108,7 @@ type Store struct {
 type queries struct{ take, read, sweep, schema string }
 
 // New returns a Store; it connects nothing and creates nothing. It panics, naming the line that
-// called it, when Pool is nil, Table is not a plain identifier of at most 50 bytes, or SweepEvery
+// called it, when DB is nil, Table is not a plain identifier of at most 50 bytes, or SweepEvery
 // is negative.
 func New(o Options) *Store {
 	_, file, line, _ := runtime.Caller(1)
@@ -110,8 +116,8 @@ func New(o Options) *Store {
 	fail := func(format string, args ...any) {
 		panic(fmt.Sprintf("pgratelimit.New: %s\n\tregistered at %s", fmt.Sprintf(format, args...), where))
 	}
-	if o.Pool == nil {
-		fail("Pool is nil: give the application's *pgxpool.Pool, such as pgxpool.New(ctx, url)")
+	if o.DB == nil {
+		fail("DB is nil: give the application's *pgxpool.Pool, such as pgxpool.New(ctx, url), or a pg.DB")
 	}
 	if o.Table == "" {
 		o.Table = DefaultTable
@@ -131,10 +137,10 @@ func New(o Options) *Store {
 	t := `"` + o.Table + `"`
 	s := &Store{opt: o, table: t}
 	s.q = queries{
-		// $1 key hash, $2 now, $3 interval, $4 the bucket's length (burst intervals), all in
-		// nanoseconds. up is the spend: the insert of a new key (always allowed, since a burst
-		// of at least one interval is checked before the call) or the update of a key whose
-		// bucket, after one more request, is at most the bucket's length ahead of now. When
+		// $1 key hash, $2 now, $3 the spend (cost intervals), $4 the bucket's length (burst
+		// intervals), all in nanoseconds. up is the spend: the insert of a new key (always
+		// allowed, since a cost of at most the burst is checked before the call) or the update of
+		// a key whose bucket, after this spend, is at most the bucket's length ahead of now. When
 		// the WHERE is false the row is locked and left as it is (no new version is written),
 		// and up is empty; cur is the row as the statement began, which is what a refused
 		// request reports. cur is empty only when the key was created by another statement
@@ -173,12 +179,12 @@ func (s *Store) Migrations() migrate.Set {
 func (s *Store) checkVersion(ctx context.Context) error {
 	set := s.Migrations()
 	var exists bool
-	if err := s.opt.Pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, migrate.Table).Scan(&exists); err != nil {
+	if err := s.opt.DB.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, migrate.Table).Scan(&exists); err != nil {
 		return fmt.Errorf("pgratelimit: read the schema version of %s: %w", s.opt.Table, err)
 	}
 	v := 0
 	if exists {
-		if err := s.opt.Pool.QueryRow(ctx, `SELECT coalesce(max(version), 0) FROM `+migrate.Table+` WHERE set_name = $1`, set.Name).Scan(&v); err != nil {
+		if err := s.opt.DB.QueryRow(ctx, `SELECT coalesce(max(version), 0) FROM `+migrate.Table+` WHERE set_name = $1`, set.Name).Scan(&v); err != nil {
 			return fmt.Errorf("pgratelimit: read the schema version of %s: %w", s.opt.Table, err)
 		}
 	}
@@ -188,58 +194,73 @@ func (s *Store) checkVersion(ctx context.Context) error {
 	return nil
 }
 
-// hash is the key a bucket is stored under: the key is never written to the table. The Name is
-// hashed in front of it with its length, so a Name and a key cannot be shifted into one another.
-func (s *Store) hash(key string) []byte {
+// hash is the key a bucket is stored under: the key is never written to the table. The limiter's
+// Name is hashed in front of it with its length, so a Name and a key cannot be shifted into one
+// another. It is the hash the Store wrote when the Name was an option of the Store, so a table
+// made then keeps its buckets.
+func hash(limiter, key string) []byte {
 	h := sha256.New()
-	h.Write(binary.BigEndian.AppendUint64(nil, uint64(len(s.opt.Name))))
-	h.Write([]byte(s.opt.Name))
+	h.Write(binary.BigEndian.AppendUint64(nil, uint64(len(limiter))))
+	h.Write([]byte(limiter))
 	h.Write([]byte(key))
 	return h.Sum(nil)
 }
 
-// Take spends one request of key's bucket at now, for a bucket of burst requests that earns one
-// back every interval, with one statement and so one round trip (two in the instant two
-// instances create the same key), and says what is left (see
-// bites.RateLimitStore). It is atomic for a key across every instance that shares the table. A
-// request that is refused changes nothing, so a client that keeps trying does not push its own
-// retry time away. now is the time Take decides with (the application's clock), never Postgres's:
-// see ADR 0085 for what a skew between instances does. A burst under one, an interval that is not
-// positive, or a bucket whose length does not fit in nanoseconds in an int64 is an error that says
-// so, as is any failure of the database, which a RateLimiter answers as a 500.
-func (s *Store) Take(ctx context.Context, key string, now time.Time, burst int, interval time.Duration) (bites.RateLimitDecision, error) {
+// Take spends t.Cost requests (one when 0) of the bucket of t.Key for the limiter t.Limiter at
+// bites.Now(ctx), for a bucket of t.Burst requests that earns one back every t.Interval, with one
+// statement and so one round trip (two in the instant two instances create the same key), and says
+// what is left (see limit.Store). It is atomic for a limiter and a key across every instance that
+// shares the table. A request that is refused changes nothing, so a client that keeps trying does
+// not push its own retry time away. The time is the application's clock, never Postgres's: see
+// ADR 0085 for what a skew between instances does. A burst under one, an interval that is not
+// positive, a cost that is negative or above the burst, or a bucket whose length does not fit in
+// nanoseconds in an int64 is an error that says so, as is any failure of the database, which a
+// limit.Rate answers as a 500.
+func (s *Store) Take(ctx context.Context, tk limit.Take) (limit.Decision, error) {
+	burst, interval, cost := tk.Burst, tk.Interval, max(tk.Cost, 1)
 	switch {
 	case burst < 1:
-		return bites.RateLimitDecision{}, fmt.Errorf("pgratelimit: burst is %d: a bucket holds at least one request", burst)
+		return limit.Decision{}, fmt.Errorf("pgratelimit: burst is %d: a bucket holds at least one request", burst)
 	case interval <= 0:
-		return bites.RateLimitDecision{}, fmt.Errorf("pgratelimit: interval is %v: a request must take a positive time to earn back", interval)
+		return limit.Decision{}, fmt.Errorf("pgratelimit: interval is %v: a request must take a positive time to earn back", interval)
+	case tk.Cost < 0 || cost > burst:
+		return limit.Decision{}, fmt.Errorf("pgratelimit: a cost of %d from a bucket of %d can never be allowed: give a cost from 1 to the burst", tk.Cost, burst)
 	case int64(burst) > math.MaxInt64/4/int64(interval):
-		return bites.RateLimitDecision{}, fmt.Errorf("pgratelimit: a burst of %d at one request every %v does not fit in an int64 of nanoseconds: give a shorter interval or a smaller burst", burst, interval)
+		return limit.Decision{}, fmt.Errorf("pgratelimit: a burst of %d at one request every %v does not fit in an int64 of nanoseconds: give a shorter interval or a smaller burst", burst, interval)
 	}
-	t, iv, limit := now.UnixNano(), int64(interval), int64(burst)*int64(interval)
+	t, iv, length := bites.Now(ctx).UnixNano(), int64(interval), int64(burst)*int64(interval)
+	spend := int64(cost) * iv
+	key := hash(tk.Limiter, tk.Key)
 	var up, cur *int64
-	if err := s.opt.Pool.QueryRow(ctx, s.q.take, s.hash(key), t, iv, limit).Scan(&up, &cur); err != nil {
-		return bites.RateLimitDecision{}, fmt.Errorf("pgratelimit: take: %w", err)
+	if err := s.opt.DB.QueryRow(ctx, s.q.take, key, t, spend, length).Scan(&up, &cur); err != nil {
+		return limit.Decision{}, fmt.Errorf("pgratelimit: take: %w", err)
 	}
 	if up != nil {
-		return bites.RateLimitDecision{
+		return limit.Decision{
 			Allowed:   true,
-			Remaining: int((limit - (*up - t)) / iv),
+			Remaining: int((length - (*up - t)) / iv),
 			Reset:     time.Duration(*up - t),
 		}, nil
 	}
 	if cur == nil {
 		// Two instances created the key in the same instant: this statement lost the insert,
 		// so its snapshot has no row yet and the row it was refused by does. Read it once.
-		if err := s.opt.Pool.QueryRow(ctx, s.q.read, s.hash(key)).Scan(&cur); err != nil {
-			return bites.RateLimitDecision{}, fmt.Errorf("pgratelimit: take: %w", err)
+		if err := s.opt.DB.QueryRow(ctx, s.q.read, key).Scan(&cur); err != nil {
+			return limit.Decision{}, fmt.Errorf("pgratelimit: take: %w", err)
 		}
 	}
-	tat := max(*cur, t)
+	tat := *cur
+	if t > tat {
+		tat = t
+	}
 	// The row was read as the statement began; a request that changed it since can leave this
 	// a little early, never negative.
-	return bites.RateLimitDecision{
-		RetryAfter: time.Duration(max(tat+iv-t-limit, 1)),
+	retry := tat + spend - t - length
+	if retry < 1 {
+		retry = 1
+	}
+	return limit.Decision{
+		RetryAfter: time.Duration(retry),
 		Reset:      time.Duration(tat - t),
 	}, nil
 }
@@ -248,13 +269,12 @@ func (s *Store) Take(ctx context.Context, key string, now time.Time, burst int, 
 // 1000, and returns how many. It is what the Service runs every SweepEvery; call it directly to
 // sweep at a moment of the application's choosing. Several instances may sweep at once: a row
 // being deleted by one is skipped by the others. It decides with bites.Now(ctx), the application's
-// clock (the Service's ctx carries it; any other ctx reads time.Now()), the clock Take is given
-// its now from.
+// clock (the Service's ctx carries it; any other ctx reads time.Now()), the clock Take reads.
 func (s *Store) Sweep(ctx context.Context) (int, error) {
 	cutoff := bites.Now(ctx).Add(-SweepGrace).UnixNano()
 	total := 0
 	for {
-		tag, err := s.opt.Pool.Exec(ctx, s.q.sweep, cutoff)
+		tag, err := s.opt.DB.Exec(ctx, s.q.sweep, cutoff)
 		if err != nil {
 			return total, fmt.Errorf("pgratelimit: sweep: %w", err)
 		}
@@ -267,25 +287,23 @@ func (s *Store) Sweep(ctx context.Context) (int, error) {
 }
 
 // Service returns the bites.Service that sweeps idle rows every SweepEvery: register it with
-// app.Service. It is a bites.Every named "pgratelimit": Start reads the table's schema version once,
-// refusing a table behind Migrations, and the sweeping goes on until Stop, which waits for a sweep in progress. It sweeps first after one SweepEvery,
-// not at start, and on the app's clock. A failed sweep is
-// logged at Warn by Every, with the app's logger, and tried again at the next tick. The Store
-// serves one Service at a time.
+// app.Service. It is a bites.Every named "pgratelimit/<table>": Start reads the table's schema
+// version once, refusing a table behind Migrations, and the sweeping goes on until Stop, which
+// waits for a sweep in progress. It sweeps first after one SweepEvery, not at start, and on the
+// app's clock. A failed sweep is logged at Warn by Every, with the app's logger, and tried again at
+// the next tick. The Store serves one Service at a time.
 //
-// A sweep deletes the idle rows of every limiter in the table, whatever its Name, so an
-// application with several Stores on one table registers the Service of one of them only: every
-// Service is named "pgratelimit", and the app refuses a second Service of that name. Stores on
-// different tables each register their own, wrapped in a bites.Every of another name that calls
-// Sweep.
+// A sweep deletes the idle rows of every limiter in the table, so one Store on a table, serving
+// every limiter, registers one Service. Two Stores on two tables have Services of two names; two
+// Stores on one table would register two Services of one name, which the app refuses.
 func (s *Store) Service() bites.Service {
-	svc := bites.Every("pgratelimit", s.opt.SweepEvery, func(ctx context.Context) error {
+	svc := bites.Every("pgratelimit/"+s.opt.Table, s.opt.SweepEvery, func(ctx context.Context) error {
 		n, err := s.Sweep(ctx)
 		if err != nil {
-			return fmt.Errorf("%w (table %s, name %q, %d rows deleted before it failed)", err, s.opt.Table, s.opt.Name, n)
+			return fmt.Errorf("%w (table %s, %d rows deleted before it failed)", err, s.opt.Table, n)
 		}
 		if n > 0 {
-			s.opt.Log.Info("pgratelimit: swept idle rate limit buckets", "table", s.opt.Table, "name", s.opt.Name, "deleted", n)
+			s.opt.Log.Info("pgratelimit: swept idle rate limit buckets", "table", s.opt.Table, "deleted", n)
 		}
 		return nil
 	})

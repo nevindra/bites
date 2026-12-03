@@ -464,8 +464,9 @@ type App struct {
 	obs      []Observer // WithObserver, in order (ADR 0051)
 	obsWhere string     // where it was given, for the refusal of a second one
 
-	health   health     // WithHealth, WithShutdownDelay and SetReady (ADR 0052)
-	limiters limiterSet // the ConcurrencyLimiters this app has served a request through, told of Shutdown (ADR 0091)
+	health     health               // WithHealth, WithShutdownDelay and SetReady (ADR 0052)
+	drains     drainSet             // the concurrency limiters this app has served a request through, told of Shutdown (ADR 0091)
+	limitNames map[string]limitSeen // the limiters given to the app, a group or a route, by kind and name (ADR 0055)
 
 	life lifecycle // App.Service and WithServiceTimeout (ADR 0079)
 
@@ -602,7 +603,7 @@ type route struct {
 	pattern string                          // the path pattern with its group's prefix, for Outcome.Route (ADR 0051)
 	origins *[len(stdMethods)]reqctx.Origin // the pattern with each standard method, what a request's Ctx points at (newRoute)
 
-	maxBody     int64         // the body limit and the time to read it, which Idempotency reads the body with (ADR 0090)
+	maxBody     int64         // the body limit and the time to read it, which bites/idempotency reads the body with (ADR 0090)
 	bodyTimeout time.Duration //
 }
 
@@ -722,7 +723,7 @@ func (a *App) unmatched(ex *engine.Exchange, res router.Result, allow string) {
 // request including a 404, a 405 and a CORS preflight. Calls add to the end of the chain, so the
 // first one given is outermost. Unlike a group's Use it may come after routes, because it is
 // read when a request arrives and a late call cannot skip a route. A nil middleware panics, and
-// so do one whose MiddlewareInfo says NotOnApp (Idempotency), one whose MiddlewareInfo cannot be kept,
+// so do one whose MiddlewareInfo says NotOnApp (bites/idempotency), one whose MiddlewareInfo cannot be kept,
 // and a call after the app started serving.
 func (a *App) Use(mw ...Middleware) {
 	where := callerWhere()
@@ -740,7 +741,7 @@ func (a *App) Use(mw ...Middleware) {
 	if a.serving {
 		panic(&RegistrationError{msg: "app: Use registered at " + where + " after the app started serving: middleware can be added only before it does"})
 	}
-	if err := a.bindMiddleware(mw); err != nil {
+	if err := a.bindMiddleware(mw, where); err != nil {
 		panic(&RegistrationError{msg: "app: Use: " + err.Error() + "\n\tregistered at " + where})
 	}
 	a.mw = append(a.mw, mw...)
@@ -1147,7 +1148,7 @@ func (a *App) Shutdown(ctx context.Context) error {
 	if a.health.delay > 0 {
 		a.waitDelay(ctx)
 	}
-	a.limiters.drain() // the requests still waiting for a slot are sent away to retry elsewhere, after the delay that serves them
+	a.drains.drain() // the requests still waiting for a slot are sent away to retry elsewhere, after the delay that serves them
 	errs = append(errs, srv.Shutdown(ctx))
 	errs = append(errs, a.stopServices(ctx))
 	a.markStopped()

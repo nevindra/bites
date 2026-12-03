@@ -247,7 +247,7 @@ The `jwt` module uses the standard library's crypto and, for `JWKS`, `net/http`.
 
 ### What the API document says about it
 
-The [OpenAPI document](./openapi.md) reads the security of each route from what the route runs ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)): a route whose Input asks for the `User` that `BearerAuth` provides has `security: [{"bearerAuth": []}]` and a 401, `APIKeyAuth` is an `apiKeyAuth` scheme naming its header, `BasicAuth` is `basicAuth`; an `AnyAuth` lists each of its credentials as an alternative (`[{"bearerAuth": []}, {"apiKeyAuth": []}]`), an `Opt` field adds the empty one (`[{"bearerAuth": []}, {}]`), and a `CustomAuth` states its scheme; a route behind a `RateLimiter`'s middleware has a 429 and one behind `CSRF` a 403 on its POST, PUT, PATCH and DELETE. A Provider you write yourself and do not give to `CustomAuth` is not recognised, so its routes have no `security` in the document.
+The [OpenAPI document](./openapi.md) reads the security of each route from what the route runs ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)): a route whose Input asks for the `User` that `BearerAuth` provides has `security: [{"bearerAuth": []}]` and a 401, `APIKeyAuth` is an `apiKeyAuth` scheme naming its header, `BasicAuth` is `basicAuth`; an `AnyAuth` lists each of its credentials as an alternative (`[{"bearerAuth": []}, {"apiKeyAuth": []}]`), an `Opt` field adds the empty one (`[{"bearerAuth": []}, {}]`), and a `CustomAuth` states its scheme; a route behind a `limit.Rate` has a 429 and one behind `CSRF` a 403 on its POST, PUT, PATCH and DELETE. A Provider you write yourself and do not give to `CustomAuth` is not recognised, so its routes have no `security` in the document.
 
 **A permission for every route, refused at start when one is missing, is [`UseEach`](../reference/middleware.md#useeach).** An authorization check keyed on the operation ID, with an exempt list and an audit row of the final status, is written once and built for each route; a route without an entry stops the program instead of being served open, and that includes the API document and the metrics page, which the function sees marked `Builtin`. See [Default-deny: a middleware built for each route](./middleware.md#default-deny-a-middleware-built-for-each-route).
 
@@ -294,35 +294,35 @@ _, err = passwords.CheckNone(ctx, string(in.Body.Password))
 
 ## Limiting requests
 
-**A [`RateLimiter`](../reference/security.md#ratelimiter) gives each client a bucket**: `Limit` requests a `Period` on average, `Burst` at once. Its middleware keys by the client's address, an IPv6 client by its /64, and on the app it also counts 404s, so a client scanning paths is limited too.
+**A [`limit.Rate`](../reference/limit.md#limitrate) gives each client a bucket**: `Limit` requests a `Period` on average, `Burst` at once. It is a middleware itself, and it keys by the client's address, an IPv6 client by its /64, and on the app it also counts 404s, so a client scanning paths is limited too.
 
 <!-- compiles: body -->
 ```go
-perIP := bites.NewRateLimiter(bites.RateLimitOptions{Limit: 600, Period: time.Minute, Burst: 100})
-app.Use(perIP.Middleware())
+perIP := limit.NewRate(limit.RateOptions{Name: "api", Limit: 600, Period: time.Minute, Burst: 100})
+app.Use(perIP)
 ```
 
 Every allowed answer says what is left, and the request over the limit is a 429 that goes no further:
 
 ```http
 HTTP/1.1 200 OK
-RateLimit-Policy: "default";q=600;w=60
-RateLimit: "default";r=99;t=1
+RateLimit-Policy: "api";q=600;w=60
+RateLimit: "api";r=99;t=1
 
 HTTP/1.1 429 Too Many Requests
 Retry-After: 1
-RateLimit-Policy: "default";q=600;w=60
-RateLimit: "default";r=0;t=1
+RateLimit-Policy: "api";q=600;w=60
+RateLimit: "api";r=0;t=1
 Content-Type: application/problem+json
 
 {"title":"Too Many Requests","status":429,"detail":"the rate limit is reached; retry after 1 s"}
 ```
 
-**A limit per user goes in the Provider that knows the user**, because middleware runs before any Provider. Authenticate, then call [`Allow`](../reference/security.md#ratelimiterallow) and return its error; every route that asks for the user is then limited per user:
+**A limit per user goes in the Provider that knows the user**, because middleware runs before any Provider. Authenticate, then call [`Allow`](../reference/limit.md#limitrateallow) and return its error; every route that asks for the user is then limited per user:
 
 <!-- compiles: decls -->
 ```go
-func limitedUsers(auth *Auth, perUser *bites.RateLimiter) bites.AuthProvider[User, struct{}] {
+func limitedUsers(auth *Auth, perUser *limit.Rate) bites.AuthProvider[User, struct{}] {
 	bearer := bites.BearerAuth(auth.VerifyToken)
 	return bites.CustomAuth(bites.SecurityScheme{Type: "http", Scheme: "bearer"}, func(ctx context.Context, req bites.Request, deps struct{}) (User, error) {
 		u, err := bearer.Call(ctx, req, deps)
@@ -342,7 +342,7 @@ func limitedUsers(auth *Auth, perUser *bites.RateLimiter) bites.AuthProvider[Use
 ```go
 type SignIn struct{ Email, Password string }
 
-func signIn(perEmail *bites.RateLimiter) func(context.Context, struct{ Body SignIn }) (bites.NoContent, error) {
+func signIn(perEmail *limit.Rate) func(context.Context, struct{ Body SignIn }) (bites.NoContent, error) {
 	return func(ctx context.Context, in struct{ Body SignIn }) (bites.NoContent, error) {
 		if err := perEmail.Allow(ctx, strings.ToLower(in.Body.Email)); err != nil {
 			return bites.NoContent{}, err
@@ -352,24 +352,25 @@ func signIn(perEmail *bites.RateLimiter) func(context.Context, struct{ Body Sign
 }
 ```
 
-The API document lists the 429 of a middleware limiter by itself, but it cannot see a call inside a Provider or a handler: give the routes that ask for the user [`ErrorStatuses(429)`](../reference/openapi.md#errorstatuses), and their 429 is documented as the rate limit's answer, with `Retry-After` and `RateLimit` (the group in the example below does).
+The API document lists the 429 of a limiter given with `Use` by itself, but it cannot see a call inside a Provider or a handler: give the routes that ask for the user [`ErrorStatuses(429)`](../reference/openapi.md#errorstatuses), and their 429 is documented as the rate limit's answer, with `Retry-After` and `RateLimit` (the group in the example below does).
 
-The in-memory store holds at most `MaxKeys` keys (100,000 by default, about 5 MB), so a client that rotates keys cannot grow it. **Several instances of the app each count on their own**: with the in-memory store, N instances allow N times the limit, and a sign-in, an emailed code or an invitation limit is a security control that should hold for the application. Give the limiter a shared [`RateLimitStore`](../reference/security.md#ratelimitstore) to share its buckets. With Postgres it is the module [`pgratelimit`](../reference/pgratelimit.md): one table, one statement and one round trip for each limited request, the key kept only as a hash. Give each limiter its own `Name` (its `Name` is the obvious value), because the store is not told which limiter calls it and one email limited for sign-in and for invitations would otherwise be one bucket:
+The in-memory store holds at most `MaxKeys` keys (100,000 by default, about 5 MB), so a client that rotates keys cannot grow it. **Several instances of the app each count on their own**: with the in-memory store, N instances allow N times the limit, and a sign-in, an emailed code or an invitation limit is a security control that should hold for the application. Give the limiter a shared [`limit.Store`](../reference/limit.md#limitstore) to share its buckets. With Postgres it is the module [`pgratelimit`](../reference/pgratelimit.md): one table, one statement and one round trip for each limited request, the key kept only as a hash. One store serves every limiter: each `limit.Rate` gives the store its `Name` with every take, so one email limited for sign-in and for invitations is two buckets. Two limiters of one `Name` that the app is given are refused at Registration, naming both places; a limiter used only through `Allow` runs inside a handler, which Registration cannot see, so give it a `Name` no other limiter has:
 
 ```go
-store := pgratelimit.New(pgratelimit.Options{Pool: pool, Name: "login"})
+store := pgratelimit.New(pgratelimit.Options{DB: pool})
 app.Service(store.Service()) // deletes the rows of buckets that have been full for a while
-perEmail := bites.NewRateLimiter(bites.RateLimitOptions{Limit: 5, Period: time.Minute, Store: store, Name: "login"})
+perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store})
+invites := limit.NewRate(limit.RateOptions{Name: "invite", Limit: 20, Period: time.Hour, Store: store})
 ```
 
 Make its table with `pgmigrate.Run(ctx, pool, store.Migrations())` before the app starts ([Migrating the database](./migrations.md)). Keep the cheap in-memory limit by address first (`app.Use` with a limiter that has no `Store`) so a flood is stopped before it reaches the database, and use the shared store for the limits that must hold across instances. The time a bucket is measured on is the app's clock, so keep the instances' clocks within a second of each other (NTP): a skew of `s` moves a limit by `s` of bucket. The table is `UNLOGGED`, so a crash or failover of Postgres resets every limit once. A store's error is a 500: if you would rather let requests through while the database is down, make your store say so.
 
-**With Redis or Valkey, it is the module [`redisratelimit`](../reference/redisratelimit.md)**, which takes the application's `redis.UniversalClient` and needs no table and no Service, because Redis deletes a bucket when its TTL ends. A limit is one Lua script and one round trip, the key kept only as a hash, and the `Name` is given for the same reason as above:
+**With Redis or Valkey, it is the module [`redisratelimit`](../reference/redisratelimit.md)**, which takes the application's `redis.UniversalClient` and needs no table and no Service, because Redis deletes a bucket when its TTL ends. A limit is one Lua script and one round trip, the key kept only as a hash, and one store serves every limiter as above:
 
 ```go
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
-store := redisratelimit.New(redisratelimit.Options{Client: client, Name: "login"})
-perEmail := bites.NewRateLimiter(bites.RateLimitOptions{Limit: 5, Period: time.Minute, Store: store, Name: "login"})
+store := redisratelimit.New(redisratelimit.Options{Client: client})
+perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store})
 ```
 
 Give the server `maxmemory-policy noeviction` (or room): a Redis that evicts buckets resets limits, and one that restarts without persistence resets them once.
@@ -689,9 +690,9 @@ The order, outermost first: the request id, CORS, the security headers, the limi
 ```go
 var accounts Accounts
 auth := &Auth{accounts: accounts}
-perIP := bites.NewRateLimiter(bites.RateLimitOptions{Limit: 600, Period: time.Minute})
-perUser := bites.NewRateLimiter(bites.RateLimitOptions{Limit: 60, Period: time.Minute, Name: "user"})
-app.Use(bites.RequestID(), bites.SecurityHeaders(), perIP.Middleware())
+perIP := limit.NewRate(limit.RateOptions{Name: "api", Limit: 600, Period: time.Minute})
+perUser := limit.NewRate(limit.RateOptions{Name: "user", Limit: 60, Period: time.Minute})
+app.Use(bites.RequestID(), bites.SecurityHeaders(), perIP)
 api := app.Group("/api", bites.ErrorStatuses(429))
 api.Provide(limitedUsers(auth, perUser))
 api.Policy(func(context.Context, bites.Request, struct{ User User }) error { return nil }) // signed in

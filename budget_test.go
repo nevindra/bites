@@ -529,52 +529,41 @@ func TestAMiddlewareThatWritesNothingInTheSlabAddsNoByteToARequest(t *testing.T)
 	}
 }
 
-func TestRequestIDAndARateLimiterKeepTheirRoomOnEveryPathThroughTheChain(t *testing.T) {
+func TestRequestIDKeepsItsRoomOnEveryPathThroughTheChain(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
+	// The cases with a limit.Rate beside RequestID are in limit/budget_test.go, since package
+	// limit imports this one and a test of this package cannot import it.
 	for _, tc := range []struct {
 		name string
-		reg  func(a *App, l *RateLimiter)
+		reg  func(a *App)
 	}{
-		{"RequestID on the route", func(a *App, _ *RateLimiter) { a.Post("/users/{id}", budgetHandler, Use(RequestID())) }},
-		{"RequestID on a group", func(a *App, _ *RateLimiter) {
+		{"RequestID on the route", func(a *App) { a.Post("/users/{id}", budgetHandler, Use(RequestID())) }},
+		{"RequestID on a group", func(a *App) {
 			g := a.Group("/users")
 			g.Use(RequestID())
 			g.Post("/{id}", budgetHandler)
 		}},
-		{"RequestID on the route of an app with an Observer", func(a *App, _ *RateLimiter) {
+		{"RequestID on the route of an app with an Observer", func(a *App) {
 			WithObserver(&noopObserver{})(a)
 			a.Post("/users/{id}", budgetHandler, Use(RequestID()))
 		}},
-		{"RequestID on the route behind a pass-through app middleware", func(a *App, _ *RateLimiter) {
+		{"RequestID on the route behind a pass-through app middleware", func(a *App) {
 			a.Use(passThrough)
 			a.Post("/users/{id}", budgetHandler, Use(RequestID()))
 		}},
-		{"a RateLimiter on the route", func(a *App, l *RateLimiter) { a.Post("/users/{id}", budgetHandler, Use(l.Middleware())) }},
-		{"RequestID on the app and a RateLimiter on the route", func(a *App, l *RateLimiter) {
-			a.Use(RequestID())
-			a.Post("/users/{id}", budgetHandler, Use(l.Middleware()))
-		}},
-		{"two RateLimiters and RequestID on the route", func(a *App, l *RateLimiter) {
-			l2 := NewRateLimiter(RateLimitOptions{Limit: 1_000_000_000, Period: time.Second, Name: "second"})
-			a.Post("/users/{id}", budgetHandler, Use(RequestID(), l.Middleware(), l2.Middleware()))
-		}},
-		{"RequestID and a RateLimiter on the app, each wrapped in a function with Wrap", func(a *App, l *RateLimiter) {
-			id, limit := RequestID(), l.Middleware()
-			a.Use(Wrap(id, func(ctx context.Context, req Request, next Next) (Response, error) { return id.Serve(ctx, req, next) }),
-				Wrap(limit, func(ctx context.Context, req Request, next Next) (Response, error) {
-					return limit.Serve(ctx, req, next)
-				}))
+		{"RequestID on the app, wrapped in a function with Wrap", func(a *App) {
+			id := RequestID()
+			a.Use(Wrap(id, func(ctx context.Context, req Request, next Next) (Response, error) { return id.Serve(ctx, req, next) }))
 			a.Post("/users/{id}", budgetHandler)
 		}},
 	} {
-		l := NewRateLimiter(RateLimitOptions{Limit: 1_000_000_000, Period: time.Second})
-		c := memRig(t, func(a *App) { tc.reg(a, l) })
+		c := memRig(t, tc.reg)
 		got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
 		t.Logf("%s: %v allocations per request", tc.name, got)
 		if got != 2 {
-			t.Errorf("%s: allocs/request = %v, want exactly 2: the generated id and each RateLimit header are written in room the slab was sized with (slabRoom)", tc.name, got)
+			t.Errorf("%s: allocs/request = %v, want exactly 2: the generated id is written in room the slab was sized with (slabRoom)", tc.name, got)
 		}
 	}
 }

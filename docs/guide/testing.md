@@ -601,7 +601,7 @@ Pin the start of the message and the presence of `registered at`, not the line n
 
 ```go
 func TestMyStoreKeepsTheContract(t *testing.T) {
-	bitetest.TestRateLimitStore(t, func(t *testing.T) bites.RateLimitStore { return newMyStore(t) })
+	bitetest.TestRateLimitStore(t, func(t *testing.T) limit.Store { return newMyStore(t) })
 	bitetest.TestSessionStore(t, func(t *testing.T) bites.SessionStore { return newMySessions(t) })
 	bitetest.TestOwnerSessionStore(t, func(t *testing.T) bites.OwnerSessionStore { return newMySessions(t) })
 	bitetest.TestBroker(t, bitetest.BrokerSuite{

@@ -1,4 +1,4 @@
-package bites_test
+package limit_test
 
 import (
 	"context"
@@ -14,6 +14,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/limit"
 )
 
 // limiterRig is a route whose handler holds each request until the test lets it go, counting how
@@ -76,7 +77,7 @@ func (r *shedRecorder) withStatus(s int) (n int, shed int) {
 	for _, o := range r.outs {
 		if o.Status == s {
 			n++
-			if errors.Is(o.Err, bites.ErrShed) {
+			if errors.Is(o.Err, limit.ErrShed) {
 				shed++
 			}
 		}
@@ -87,8 +88,8 @@ func (r *shedRecorder) withStatus(s int) (n int, shed int) {
 func TestARequestUnderTheLimitRunsAtOnceAndNeverWaits(t *testing.T) {
 	rig := newLimiterRig()
 	close(rig.release)
-	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "reports", Limit: 2})
-	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim.Middleware())) })
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 2})
+	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim)) })
 	for range 5 {
 		if r := srv.Do(req("GET", "/r")); r.Status != 200 {
 			t.Fatalf("%d %s", r.Status, r.Text())
@@ -102,8 +103,8 @@ func TestARequestUnderTheLimitRunsAtOnceAndNeverWaits(t *testing.T) {
 
 func TestRequestsOverTheLimitWaitAndRunInTheOrderTheyArrived(t *testing.T) {
 	rig := newLimiterRig()
-	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 4})
-	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim.Middleware())) })
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 4})
+	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim)) })
 	chs := make([]<-chan bitetest.Response, 5)
 	for i := range chs {
 		chs[i] = doAsync(srv, req("GET", "/r?id="+strconv.Itoa(i)))
@@ -136,11 +137,11 @@ func TestRequestsOverTheLimitWaitAndRunInTheOrderTheyArrived(t *testing.T) {
 
 func TestARequestPastTheBacklogIsA503ProblemNamingTheLimiterWithRetryAfter(t *testing.T) {
 	rig := newLimiterRig()
-	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 1, MaxWait: 3 * time.Second})
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 1, MaxWait: 3 * time.Second})
 	rec := &shedRecorder{}
 	srv := startWith(t, func(app *bites.App) {
 		app.Use(bites.RequestID())
-		app.Get("/r", rig.handler, bites.Use(lim.Middleware()))
+		app.Get("/r", rig.handler, bites.Use(lim))
 	}, bites.WithObserver(rec))
 	running := doAsync(srv, req("GET", "/r"))
 	<-rig.entered
@@ -170,8 +171,8 @@ func TestARequestPastTheBacklogIsA503ProblemNamingTheLimiterWithRetryAfter(t *te
 func TestARequestThatWaitsMaxWaitIsA503AndLeavesTheBacklog(t *testing.T) {
 	clk := bitetest.NewClock()
 	rig := newLimiterRig()
-	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 2, MaxWait: 2 * time.Second})
-	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim.Middleware())) }, bites.WithClock(clk))
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 2, MaxWait: 2 * time.Second})
+	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim)) }, bites.WithClock(clk))
 	running := doAsync(srv, req("GET", "/r"))
 	<-rig.entered
 	waiting := doAsync(srv, req("GET", "/r"))
@@ -203,9 +204,9 @@ func TestARequestThatWaitsMaxWaitIsA503AndLeavesTheBacklog(t *testing.T) {
 
 func TestAClientThatDisconnectsWhileQueuedLeavesTheBacklogAndFreesItsPlace(t *testing.T) {
 	rig := newLimiterRig()
-	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 1})
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 1})
 	rec := &shedRecorder{}
-	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim.Middleware())) }, bites.WithObserver(rec))
+	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim)) }, bites.WithObserver(rec))
 	running := doAsync(srv, req("GET", "/r"))
 	<-rig.entered
 	c := srv.Dial("203.0.113.9:1")
@@ -230,9 +231,9 @@ func TestAClientThatDisconnectsWhileQueuedLeavesTheBacklogAndFreesItsPlace(t *te
 func TestATimeoutOutsideTheLimiterTakesAWaitingRequestOutOfTheBacklog(t *testing.T) {
 	clk := bitetest.NewClock()
 	rig := newLimiterRig()
-	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 1, MaxWait: 30 * time.Second})
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 1, MaxWait: 30 * time.Second})
 	srv := startWith(t, func(app *bites.App) {
-		app.Get("/r", rig.handler, bites.Use(bites.Timeout(time.Second), lim.Middleware()))
+		app.Get("/r", rig.handler, bites.Use(bites.Timeout(time.Second), lim))
 	}, bites.WithClock(clk))
 	running := doAsync(srv, req("GET", "/r"))
 	<-rig.entered
@@ -250,10 +251,10 @@ func TestATimeoutOutsideTheLimiterTakesAWaitingRequestOutOfTheBacklog(t *testing
 }
 
 func TestAPanicInAHandlerReleasesItsSlot(t *testing.T) {
-	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "reports", Limit: 1, NoBacklog: true})
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1, NoBacklog: true})
 	srv := startWith(t, func(app *bites.App) {
-		app.Get("/boom", func(context.Context, Empty) (Empty, error) { panic("boom") }, bites.Use(lim.Middleware()))
-		app.Get("/ok", func(context.Context, Empty) (Empty, error) { return Empty{}, nil }, bites.Use(lim.Middleware()))
+		app.Get("/boom", func(context.Context, Empty) (Empty, error) { panic("boom") }, bites.Use(lim))
+		app.Get("/ok", func(context.Context, Empty) (Empty, error) { return Empty{}, nil }, bites.Use(lim))
 	})
 	for range 3 {
 		if r := srv.Do(req("GET", "/boom")); r.Status != 500 {
@@ -269,9 +270,9 @@ func TestAPanicInAHandlerReleasesItsSlot(t *testing.T) {
 }
 
 func TestAHandlerThatReturnsAnErrorReleasesItsSlot(t *testing.T) {
-	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "reports", Limit: 1, NoBacklog: true})
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1, NoBacklog: true})
 	srv := startWith(t, func(app *bites.App) {
-		app.Get("/e", func(context.Context, Empty) (Empty, error) { return Empty{}, bites.NewError(409, "no") }, bites.Use(lim.Middleware()))
+		app.Get("/e", func(context.Context, Empty) (Empty, error) { return Empty{}, bites.NewError(409, "no") }, bites.Use(lim))
 	})
 	for range 3 {
 		if r := srv.Do(req("GET", "/e")); r.Status != 409 {
@@ -281,19 +282,19 @@ func TestAHandlerThatReturnsAnErrorReleasesItsSlot(t *testing.T) {
 }
 
 func TestABurstOfTenTimesTheLimitRunsLimitAtOnceQueuesBacklogAndRefusesTheRest(t *testing.T) {
-	const limit = 4
+	const running = 4
 	rig := newLimiterRig()
-	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "reports", Limit: limit})
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: running})
 	rec := &shedRecorder{}
-	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim.Middleware())) }, bites.WithObserver(rec))
-	const burst = 10 * limit
+	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim)) }, bites.WithObserver(rec))
+	const burst = 10 * running
 	chs := make([]<-chan bitetest.Response, burst)
 	for i := range chs {
 		chs[i] = doAsync(srv, req("GET", "/r"))
 	}
 	limiterUntil(t, "the burst to be sorted", func() bool {
 		s := lim.Stats()
-		return s.Running == limit && s.Waiting == limit && s.ShedFull == burst-2*limit
+		return s.Running == running && s.Waiting == running && s.ShedFull == burst-2*running
 	})
 	close(rig.release)
 	ok, shed := 0, 0
@@ -310,13 +311,13 @@ func TestABurstOfTenTimesTheLimitRunsLimitAtOnceQueuesBacklogAndRefusesTheRest(t
 			t.Fatalf("%d %s", r.Status, r.Text())
 		}
 	}
-	if ok != 2*limit || shed != burst-2*limit {
+	if ok != 2*running || shed != burst-2*running {
 		t.Fatalf("%d answered, %d refused", ok, shed)
 	}
-	if p := rig.peak.Load(); p > limit {
-		t.Fatalf("%d handlers ran at once, over the limit %d", p, limit)
+	if p := rig.peak.Load(); p > running {
+		t.Fatalf("%d handlers ran at once, over the running %d", p, running)
 	}
-	limiterUntil(t, "every request observed", func() bool { n, shed := rec.withStatus(503); return n == burst-2*limit && shed == n })
+	limiterUntil(t, "every request observed", func() bool { n, shed := rec.withStatus(503); return n == burst-2*running && shed == n })
 	if s := lim.Stats(); s.Running != 0 || s.Waiting != 0 {
 		t.Fatalf("%+v", s)
 	}
@@ -324,8 +325,8 @@ func TestABurstOfTenTimesTheLimitRunsLimitAtOnceQueuesBacklogAndRefusesTheRest(t
 
 func TestNoBacklogRefusesAtOnceWhenLimitAreRunning(t *testing.T) {
 	rig := newLimiterRig()
-	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "reports", Limit: 1, NoBacklog: true})
-	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim.Middleware())) })
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1, NoBacklog: true})
+	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim)) })
 	running := doAsync(srv, req("GET", "/r"))
 	<-rig.entered
 	r := srv.Do(req("GET", "/r"))
@@ -338,11 +339,11 @@ func TestNoBacklogRefusesAtOnceWhenLimitAreRunning(t *testing.T) {
 
 func TestShutdownSendsTheWaitingRequestsAwayAndLetsTheRunningOnesFinish(t *testing.T) {
 	rig := newLimiterRig()
-	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 3, MaxWait: time.Minute})
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 3, MaxWait: time.Minute})
 	var app *bites.App
 	srv := startWith(t, func(a *bites.App) {
 		app = a
-		a.Get("/r", rig.handler, bites.Use(lim.Middleware()))
+		a.Get("/r", rig.handler, bites.Use(lim))
 	})
 	running := doAsync(srv, req("GET", "/r"))
 	<-rig.entered
@@ -382,13 +383,13 @@ func TestShutdownSendsTheWaitingRequestsAwayAndLetsTheRunningOnesFinish(t *testi
 
 func TestOneLimiterOnAGroupIsOneLimitForItsRoutesAndOneForEachRouteIsALimitEach(t *testing.T) {
 	rig := newLimiterRig()
-	shared := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "admin", Limit: 1, NoBacklog: true})
+	shared := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "admin", Limit: 1, NoBacklog: true})
 	srv := startWith(t, func(app *bites.App) {
-		g := app.Group("/admin", bites.Use(shared.Middleware()))
+		g := app.Group("/admin", bites.Use(shared))
 		g.Get("/a", rig.handler)
 		g.Get("/b", rig.handler)
-		app.Get("/own1", rig.handler, bites.Use(bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "own1", Limit: 1, NoBacklog: true}).Middleware()))
-		app.Get("/own2", rig.handler, bites.Use(bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "own2", Limit: 1, NoBacklog: true}).Middleware()))
+		app.Get("/own1", rig.handler, bites.Use(limit.NewConcurrency(limit.ConcurrencyOptions{Name: "own1", Limit: 1, NoBacklog: true})))
+		app.Get("/own2", rig.handler, bites.Use(limit.NewConcurrency(limit.ConcurrencyOptions{Name: "own2", Limit: 1, NoBacklog: true})))
 	})
 	a := doAsync(srv, req("GET", "/admin/a"))
 	<-rig.entered
@@ -410,8 +411,8 @@ func TestOneLimiterOnAGroupIsOneLimitForItsRoutesAndOneForEachRouteIsALimitEach(
 func TestTheLogSaysOnceASecondThatARouteIsShedding(t *testing.T) {
 	clk := bitetest.NewClock()
 	rig := newLimiterRig()
-	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "reports", Limit: 1, NoBacklog: true})
-	srv, logs := startLogged(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim.Middleware())) }, bites.WithClock(clk))
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1, NoBacklog: true})
+	srv, logs := startLogged(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim)) }, bites.WithClock(clk))
 	running := doAsync(srv, req("GET", "/r"))
 	<-rig.entered
 	for range 20 {
@@ -437,11 +438,11 @@ func TestTheLogSaysOnceASecondThatARouteIsShedding(t *testing.T) {
 
 func TestARequestThatWaitedSaysSoInTheAccessLog(t *testing.T) {
 	rig := newLimiterRig()
-	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "reports", Limit: 1})
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1})
 	lb := &logBuf{}
 	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithObserver(bites.AccessLog(bites.AccessLogOptions{Logger: slog.New(slog.NewTextHandler(lb, nil))})))
 	app.Public()
-	app.Get("/r", rig.handler, bites.Use(lim.Middleware()))
+	app.Get("/r", rig.handler, bites.Use(lim))
 	srv := bitetest.Start(t, app)
 	running := doAsync(srv, req("GET", "/r"))
 	<-rig.entered
@@ -458,8 +459,8 @@ func TestARequestThatWaitedSaysSoInTheAccessLog(t *testing.T) {
 
 func TestAManyClientsThatLeaveWhileQueuedNeverLeakASlotOrAPlace(t *testing.T) {
 	rig := newLimiterRig()
-	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "reports", Limit: 2, Backlog: 8, MaxWait: 50 * time.Millisecond})
-	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim.Middleware())) })
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 2, Backlog: 8, MaxWait: 50 * time.Millisecond})
+	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim)) })
 	var wg sync.WaitGroup
 	for i := range 200 {
 		wg.Add(1)
@@ -491,9 +492,9 @@ func TestAManyClientsThatLeaveWhileQueuedNeverLeakASlotOrAPlace(t *testing.T) {
 
 func TestAConcurrencyLimiterGivenToTheAppBoundsEveryRequestIncluding404(t *testing.T) {
 	rig := newLimiterRig()
-	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "app", Limit: 1, NoBacklog: true})
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "app", Limit: 1, NoBacklog: true})
 	srv := startWith(t, func(app *bites.App) {
-		app.Use(lim.Middleware())
+		app.Use(lim)
 		app.Get("/r", rig.handler)
 	})
 	running := doAsync(srv, req("GET", "/r"))
@@ -510,10 +511,10 @@ func TestAConcurrencyLimiterGivenToTheAppBoundsEveryRequestIncluding404(t *testi
 
 func TestAnErrorFromTheLimiterIsFoundAsErrShedInTheOutcomeAndMetricsCountsIt(t *testing.T) {
 	rig := newLimiterRig()
-	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "reports", Limit: 1, NoBacklog: true})
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1, NoBacklog: true})
 	m := bites.NewMetrics()
 	srv := startWith(t, func(app *bites.App) {
-		app.Get("/r", rig.handler, bites.Use(lim.Middleware()))
+		app.Get("/r", rig.handler, bites.Use(lim))
 		app.ServeMetrics("/metrics", m)
 	}, bites.WithObserver(m))
 	running := doAsync(srv, req("GET", "/r"))
@@ -530,7 +531,7 @@ func TestAnErrorFromTheLimiterIsFoundAsErrShedInTheOutcomeAndMetricsCountsIt(t *
 
 func TestSustainedParallelTrafficNeverRunsMoreThanLimitAndEndsWithNothingHeld(t *testing.T) {
 	var running, peak atomic.Int64
-	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "reports", Limit: 3, Backlog: 3, MaxWait: 5 * time.Millisecond})
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 3, Backlog: 3, MaxWait: 5 * time.Millisecond})
 	srv := startWith(t, func(app *bites.App) {
 		app.Get("/r", func(context.Context, Empty) (Empty, error) {
 			n := running.Add(1)
@@ -539,7 +540,7 @@ func TestSustainedParallelTrafficNeverRunsMoreThanLimitAndEndsWithNothingHeld(t 
 			time.Sleep(time.Millisecond)
 			running.Add(-1)
 			return Empty{}, nil
-		}, bites.Use(lim.Middleware()))
+		}, bites.Use(lim))
 	})
 	var wg sync.WaitGroup
 	var ok, refused atomic.Int64
@@ -577,11 +578,11 @@ func TestSustainedParallelTrafficNeverRunsMoreThanLimitAndEndsWithNothingHeld(t 
 }
 
 func TestTheAPIDocumentStatesTheA503WithRetryAfterOnARouteBehindAConcurrencyLimiterAndOnNoOther(t *testing.T) {
-	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "reports", Limit: 2})
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 2})
 	doc := docOf(t, func(app *bites.App) {
 		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 		app.Get("/plain", func(context.Context, Empty) (bites.OK[docUser], error) { return bites.OK[docUser]{}, nil })
-		g := app.Group("/reports", bites.Use(lim.Middleware()))
+		g := app.Group("/reports", bites.Use(lim))
 		g.Get("/year", func(context.Context, Empty) (bites.OK[docUser], error) { return bites.OK[docUser]{}, nil })
 	})
 	if got := dig(doc, "paths", "/reports/year", "get", "responses", "503", "$ref"); got != "#/components/responses/ServiceUnavailable" {
@@ -596,11 +597,11 @@ func TestTheAPIDocumentStatesTheA503WithRetryAfterOnARouteBehindAConcurrencyLimi
 }
 
 func TestAConcurrencyLimiterOnTheAppGivesEveryOperationTheA503(t *testing.T) {
-	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "app", Limit: 2})
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "app", Limit: 2})
 	doc := docOf(t, func(app *bites.App) {
 		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 		app.Get("/a", func(context.Context, Empty) (bites.OK[docUser], error) { return bites.OK[docUser]{}, nil })
-		app.Use(lim.Middleware()) // after the routes, which app middleware may
+		app.Use(lim) // after the routes, which app middleware may
 	})
 	if got := dig(doc, "paths", "/a", "get", "responses", "503", "$ref"); got != "#/components/responses/ServiceUnavailable" {
 		t.Errorf("503: %v", got)

@@ -178,7 +178,7 @@ func SetsLocation() RouteOption {
 // answers (400 for the Input, 401 for a credential, 413 and 415 for a body, 429 and 403 for the
 // first-party middleware), and its default answer covers any other error, so the option is for
 // what the handler and its Providers decide; a 429 is documented as the rate limit's answer, with
-// Retry-After and RateLimit, which is how a Provider that calls RateLimiter.Allow states its
+// Retry-After and RateLimit, which is how a Provider that calls limit.Rate.Allow states its
 // limit: ErrorStatuses(429) on the group it is given to. A status outside 400 to 599, or named twice in one
 // call, is refused; a group's and a route's statuses add up. It does not limit what the handler
 // may return: an error status not named is still sent, and documented only by the default.
@@ -611,12 +611,13 @@ func (a *App) security(provs []*providerDef) []any {
 
 // addAnswers puts what middleware declared they may answer into the responses of an operation
 // of method (ADR 0069): a 429 is the rate limit's answer with its headers, and a 503 a
-// ConcurrencyLimiter declared is the ServiceUnavailable answer with Retry-After, each replacing
+// limit.Concurrency declared is the ServiceUnavailable answer with Retry-After, each replacing
 // what the route said for that status; any other status is the plain problem+json answer, added
-// when the route does not state that status already.
+// when the route does not state that status already. An answer declared for some methods only
+// (CSRF's, idempotency's) is added only to an operation of one of them.
 func addAnswers(rs map[string]any, method string, answers []docAnswer) {
 	for _, an := range answers {
-		if an.writesOnly && safeMethod(method) {
+		if an.writesOnly && safeMethod(method) || an.methods != nil && !slices.Contains(an.methods, method) {
 			continue
 		}
 		key := strconv.Itoa(an.status)
@@ -1101,7 +1102,7 @@ func (a *App) describeRoute(method, full, where string, inT reflect.Type, in *in
 		}
 	}
 	// The error statuses the route says its handler returns (ErrorStatuses). A 429 is the
-	// rate limit's answer, with its headers, since RateLimiter.Allow in a Provider sends it.
+	// rate limit's answer, with its headers, since limit.Rate.Allow in a Provider sends it.
 	for _, st := range cfg.errorStatuses {
 		if _, ok := responses[strconv.Itoa(st)]; !ok {
 			ref := "#/components/responses/Error"

@@ -58,9 +58,9 @@ func NewBroker() *Broker
 func NewClock() *Clock
 func Start(tb testing.TB, app *bites.App) *Server
 func TestBroker(t *testing.T, s BrokerSuite)
-func TestIdempotencyStore(t *testing.T, newStore func(t *testing.T) bites.IdempotencyStore)
+func TestIdempotencyStore(t *testing.T, newStore func(t *testing.T) idempotency.Store)
 func TestOwnerSessionStore(t *testing.T, newStore func(t *testing.T) bites.OwnerSessionStore, suite ...OwnerSessionSuite)
-func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) bites.RateLimitStore)
+func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) limit.Store)
 func TestSessionStore(t *testing.T, newStore func(t *testing.T) bites.SessionStore)
 method Broker.Accepts func(string) error
 method Broker.Async func()

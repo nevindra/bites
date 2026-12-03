@@ -1,4 +1,4 @@
-package bites
+package limit
 
 import (
 	"hash/maphash"
@@ -15,7 +15,7 @@ func TestAClientRotatingKeysNeverGrowsTheMemoryStorePastMaxKeys(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	allowed := 0
 	for i := range 100_000 {
-		if b.take([]byte("k"+strconv.Itoa(i)), now, 5, time.Second).Allowed {
+		if b.take([]byte("k"+strconv.Itoa(i)), now, 5, time.Second, 1).Allowed {
 			allowed++
 		}
 	}
@@ -45,20 +45,20 @@ func TestEvictionDropsTheKeysWhoseBucketIsFullBeforeAKeyThatIsStillLimited(t *te
 	}
 	t0 := time.Unix(1_700_000_000, 0)
 	for range 10 {
-		b.take([]byte(hot), t0, 10, time.Second)
+		b.take([]byte(hot), t0, 10, time.Second, 1)
 	}
 	for _, k := range same[:7] {
-		b.take([]byte(k), t0, 10, time.Second)
+		b.take([]byte(k), t0, 10, time.Second, 1)
 	}
-	if d := b.take([]byte(hot), t0, 10, time.Second); d.Allowed {
+	if d := b.take([]byte(hot), t0, 10, time.Second, 1); d.Allowed {
 		t.Fatal("the hot key was not limited")
 	}
 	now := t0.Add(2 * time.Second) // the seven have refilled; the hot key has not
-	if !b.take([]byte(same[7]), now, 10, time.Second).Allowed {
+	if !b.take([]byte(same[7]), now, 10, time.Second, 1).Allowed {
 		t.Fatal("a new key was refused")
 	}
 	// Two seconds earned the hot key two requests back; a key evicted and made afresh would have nine left.
-	if d := b.take([]byte(hot), now, 10, time.Second); !d.Allowed || d.Remaining != 1 {
+	if d := b.take([]byte(hot), now, 10, time.Second, 1); !d.Allowed || d.Remaining != 1 {
 		t.Fatalf("the hot key lost its state to eviction: %+v", d)
 	}
 	if n := len(b.shards[shardOf(hot)].m); n != 2 {
@@ -79,7 +79,7 @@ func TestTheMemoryStoreHoldsAKeyInAboutFiftyBytes(t *testing.T) {
 	b := newMemoryBuckets(100_000)
 	now := time.Unix(1_700_000_000, 0)
 	for i := range 100_000 {
-		b.take([]byte{0x20, 1, 0xd, 0xb8, 0, byte(i >> 16), byte(i >> 8), byte(i)}, now, 5, time.Second)
+		b.take([]byte{0x20, 1, 0xd, 0xb8, 0, byte(i >> 16), byte(i >> 8), byte(i)}, now, 5, time.Second, 1)
 	}
 	runtime.GC()
 	runtime.ReadMemStats(&m1)

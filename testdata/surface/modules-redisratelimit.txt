@@ -1,8 +1,7 @@
 const DefaultPrefix
 field Options.Client redis.UniversalClient
-field Options.Name string
 field Options.Prefix string
 func New(o Options) *Store
-method Store.Take func(ctx context.Context, key string, now time.Time, burst int, interval time.Duration) (bites.RateLimitDecision, error)
+method Store.Take func(ctx context.Context, tk limit.Take) (limit.Decision, error)
 type Options struct
 type Store struct

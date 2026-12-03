@@ -206,7 +206,7 @@ var tenantAttr = bites.MiddlewareFunc(func(ctx context.Context, req bites.Reques
 
 ## Saying what a middleware answers and where it belongs
 
-**A middleware that may answer a status of its own, or that only makes sense on the app or only on a group or a route, says so with a [`MiddlewareInfo`](../reference/middleware.md#middlewareinfo).** Give the type a `Describe` method (the [`Describer`](../reference/middleware.md#describer) interface): the API document lists each of `Answers` on every route the middleware is on, and a `Place` of `AppOnly` or `NotOnApp` is refused anywhere else, naming the middleware by its `Name` ([ADR 0022](../adr/0022-middleware-sees-a-request-view-and-returns-a-response-value.md)). The first-party middleware state theirs the same way: a RateLimiter answers 429, CORS is `AppOnly`, Idempotency `NotOnApp`.
+**A middleware that may answer a status of its own, or that only makes sense on the app or only on a group or a route, says so with a [`MiddlewareInfo`](../reference/middleware.md#middlewareinfo).** Give the type a `Describe` method (the [`Describer`](../reference/middleware.md#describer) interface): the API document lists each of `Answers` on every route the middleware is on, and a `Place` of `AppOnly` or `NotOnApp` is refused anywhere else, naming the middleware by its `Name` ([ADR 0022](../adr/0022-middleware-sees-a-request-view-and-returns-a-response-value.md)). The first-party middleware state theirs the same way: a `limit.Rate` answers 429, CORS is `AppOnly`, Idempotency `NotOnApp`.
 
 <!-- compiles: decls -->
 ```go
@@ -225,14 +225,13 @@ func (maintenanceWindow) Describe() bites.MiddlewareInfo {
 }
 ```
 
-**A first-party middleware wrapped in your own function keeps what it states when you wrap it with [`bites.Wrap`](../reference/middleware.md#wrap).** A `MiddlewareFunc` around `limiter.Middleware()` states nothing, so its 429 would leave the document; `Wrap(limit, fn)` keeps the 429, the placement check and, for `RequestID` and a RateLimiter, the room they write in the request's slab, so the wrapped one still costs no allocation:
+**A first-party middleware wrapped in your own function keeps what it states when you wrap it with [`bites.Wrap`](../reference/middleware.md#wrap).** A `MiddlewareFunc` around a [`limit.Rate`](../reference/limit.md#limitrate) states nothing, so its 429 would leave the document; `Wrap(rate, fn)` keeps the 429, the placement check and, for `RequestID` and a `limit.Rate`, the room they write in the request's slab, so the wrapped one still costs no allocation:
 
 <!-- compiles: decls -->
 ```go
-func countLimited(limiter *bites.RateLimiter, limited *atomic.Int64) bites.Middleware {
-	limit := limiter.Middleware()
-	return bites.Wrap(limit, func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
-		res, err := limit.Serve(ctx, req, next)
+func countLimited(rate *limit.Rate, limited *atomic.Int64) bites.Middleware {
+	return bites.Wrap(rate, func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		res, err := rate.Serve(ctx, req, next)
 		if res.Status() == 429 {
 			limited.Add(1)
 		}

@@ -4,7 +4,7 @@
 
 **Reference:** [Idempotency](../reference/idempotency.md) · **Design:** [Middleware and Providers](../design/middleware-and-providers.md)
 
-A client that times out on a `POST` does not know whether the server did the work. It sends the request again with the same `Idempotency-Key`, a value it made up (a UUID) and keeps for every attempt at that one request. The middleware claims the key before the handler runs, keeps the answer of a request that did its work, and answers the retry with it ([ADR 0090](../adr/0090-a-write-sent-again-with-the-same-idempotency-key-is-answered-with-the-first-answer.md)).
+A client that times out on a `POST` does not know whether the server did the work. It sends the request again with the same `Idempotency-Key`, a value it made up (a UUID) and keeps for every attempt at that one request. The middleware of the package `bites/idempotency` claims the key before the handler runs, keeps the answer of a request that did its work, and answers the retry with it ([ADR 0090](../adr/0090-a-write-sent-again-with-the-same-idempotency-key-is-answered-with-the-first-answer.md)).
 
 The examples use one handler.
 
@@ -28,16 +28,18 @@ func charge(ctx context.Context, in Charge) (bites.Created[Receipt], error) {
 
 ## Protecting a route
 
-**Make one `Idempotency` and give its `Middleware()` to the routes that take payments with `Use`.** A route that must never run without a key sets `Required`, which answers a request with no key 400 problem+json located `header.Idempotency-Key`. Without it, a request with no key runs unprotected, which is what an optional key means.
+**Make the middleware with `idempotency.New` and give it to the routes that take payments with `Use`.** A route that must never run without a key sets `Required`, which answers a request with no key 400 problem+json located `header.Idempotency-Key`. Without it, a request with no key runs unprotected, which is what an optional key means.
 
 <!-- compiles: body -->
 ```go
-idem := bites.NewIdempotency(bites.IdempotencyOptions{Required: true})
+pay := idempotency.New(idempotency.Options{Required: true})
 app.Use(bites.RequestID())
-app.Post("/accounts/{account}/charges", charge, bites.Use(idem.Middleware()))
+app.Post("/accounts/{account}/charges", charge, bites.Use(pay))
 ```
 
-Give it to the route or its group, never `app.Use`: Registration refuses that, and refuses it on a route that returns a `File` or a stream or reads an `Upload`, a multipart form or a `BodyReader`, whose answer or body cannot be kept or compared whole. Only `POST` and `PATCH` are claimed; a `PUT` or a `DELETE` is idempotent by definition and passes through. Put it inside `RequestID`, `CORS` and the rate limiter, so a replay still carries the request's id and counts against the limit.
+Give it to the route or its group, never `app.Use`: Registration refuses that, and refuses it on a route that returns a `File` or a stream or reads an `Upload`, a multipart form or a `BodyReader`, whose answer or body cannot be kept or compared whole. Only `POST` and `PATCH` are claimed; a `PUT` or a `DELETE` is idempotent by definition and passes through. Put it inside `RequestID`, `CORS` and the rate limiter, so a replay still carries the request's id and counts against the limit. One middleware value is one store: give the same value to every route that should share it.
+
+The API document lists the 400, 409, 422 and 503 the middleware may answer on every `POST` and `PATCH` route it is on, so a generated client knows them without the route saying so.
 
 ## What the client sees
 
@@ -60,23 +62,23 @@ A kept 4xx would turn away the corrected request that has the same key, so only 
 
 <!-- compiles: body -->
 ```go
-idem := bites.NewIdempotency(bites.IdempotencyOptions{
+pay := idempotency.New(idempotency.Options{
 	Scope: func(req bites.Request) string { return req.Header("X-Tenant") },
 })
-app.Post("/accounts/{account}/charges", charge, bites.Use(idem.Middleware()))
+app.Post("/accounts/{account}/charges", charge, bites.Use(pay))
 ```
 
 A webhook has no credentials of its own, signed or not. Give its route `Scope` returning `""`, `Required`, and the provider's event id as the key, and a second delivery gets the first answer. Such a key must be unguessable, since it is all a client needs to read the answer.
 
 ## How long, and how much
 
-`TTL` is how long an answer is kept (24 hours), `InFlight` how long a claim holds while the handler runs (a minute), and `MaxAnswer` the largest body kept (64 KiB). Set `InFlight` above the longest the route can take, and put a `Timeout` on the route: a handler that runs past it loses its claim and a duplicate may run it again.
+`TTL` is how long an answer is kept (24 hours), `InFlight` how long a claim holds while the handler runs (a minute), and `MaxAnswer` the largest body kept (64 KiB). Set `InFlight` above the longest the route can take, and put a `Timeout` on the route: a handler that runs past it loses its claim and a duplicate may run it again while the first still runs. The first one's failure never frees the duplicate's claim (each claim is released by its own token), so a third request is a 409 while the duplicate runs.
 
-The in-memory store holds `MaxKeys` keys (10,000) and `MaxBytes` bytes (16 MiB) and never more, at about 560 B for a 200 B answer. When it is full it drops the oldest answers, never a request that is running, and says so in the log at Warn; a retry of a dropped key runs again. A client that sends a new key on every request is also a handler that runs on every request, so put a [rate limiter](./security.md#limiting-requests) in front. A store that holds only running requests answers a new key 503 with `Retry-After`.
+The in-memory store holds `MaxKeys` keys (10,000) and `MaxBytes` bytes (16 MiB) and never more, at about 575 B for a 200 B answer. When it is full it drops the oldest answers, never a request that is running, and says so in the log at Warn; a retry of a dropped key runs again. A client that sends a new key on every request is also a handler that runs on every request, so put a [rate limiter](./security.md#limiting-requests) in front. A store that holds only running requests answers a new key 503 with `Retry-After`.
 
 ## Two instances
 
-**The in-memory store is per instance.** Behind a balancer, a retry that lands on another instance runs the handler again. Give `Store` an `IdempotencyStore` that all instances share: a few methods that `Claim` a key atomically, `Complete` it with the answer and `Release` it, held to its promises by [`bitetest.TestIdempotencyStore`](../reference/bitetest.md#bitetesttestidempotencystore) ([testing a store you wrote](./testing.md#testing-a-store-you-wrote)). A Redis or Postgres store is a module when an application asks.
+**The in-memory store is per instance.** Behind a balancer, a retry that lands on another instance runs the handler again. Give `Store` an `idempotency.Store` that all instances share: three methods that `Claim` a key atomically with a token, `Complete` it with the answer and `Release` the claim that holds the token, each reading the time from `bites.Now(ctx)`, held to its promises by [`bitetest.TestIdempotencyStore`](../reference/bitetest.md#bitetesttestidempotencystore) ([testing a store you wrote](./testing.md#testing-a-store-you-wrote)). A Redis or Postgres store is a module when an application asks.
 
 ## Testing a handler behind it
 
@@ -88,7 +90,7 @@ func TestAChargeSentAgainIsAnsweredOnce(t *testing.T) {
 	clk := bitetest.NewClock()
 	app := bites.New(bites.WithClock(clk))
 	app.Public() // a test of the key, not of who may call
-	app.Post("/accounts/{account}/charges", charge, bites.Use(bites.NewIdempotency(bites.IdempotencyOptions{}).Middleware()))
+	app.Post("/accounts/{account}/charges", charge, bites.Use(idempotency.New(idempotency.Options{})))
 	srv := bitetest.Start(t, app)
 	send := func() bitetest.Response {
 		return srv.Do(bitetest.Request{

@@ -845,18 +845,18 @@ Each suite runs one subtest for each promise of an interface's doc comment, so a
 ### `bitetest.TestRateLimitStore`
 
 ```go
-func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) bites.RateLimitStore)
+func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) limit.Store)
 ```
 
-TestRateLimitStore checks a [`bites.RateLimitStore`](./security.md#ratelimitstore): a bucket of `burst` requests that earns one back every `interval`, `Remaining`, `RetryAfter` and `Reset` as the interface defines them, a refused request that spends nothing, a `now` earlier than one already seen that gives nothing back, keys that never share a bucket (the empty key, emails, invalid UTF-8 and a NUL byte included), and `Take` atomic for a key under concurrent callers (60 rounds of 8 callers on a burst of 1, 40 callers on a burst of 5, and 12 keys at once). The suite gives `Take` its own times and moves them, never sleeping, so a store must decide with the `now` it is given. Durations are compared to within a millisecond.
+TestRateLimitStore checks a [`limit.Store`](./limit.md#limitstore): a bucket of `Burst` requests that earns one back every `Interval`, `Remaining`, `RetryAfter` and `Reset` as the interface defines them, a refused request that spends nothing, a time earlier than one already seen that gives nothing back, keys that never share a bucket (the empty key, emails, invalid UTF-8 and a NUL byte included), limiters (`Take.Limiter`) that never share the bucket of one key (a limiter and a key shifted into one another included), a `Cost` that spends that many requests with 0 spending one, a negative `Cost` or one above `Burst` answered with an error, and `Take` atomic for a key under concurrent callers (60 rounds of 8 callers on a burst of 1, 40 callers on a burst of 5, and 12 keys at once). The time is `bites.Now(ctx)`: the suite gives every `Take` the context of an app on a clock it sets and moves, never sleeping, so a store that reads `time.Now()` or its server's clock fails. Durations are compared to within a millisecond.
 
 ### `bitetest.TestIdempotencyStore`
 
 ```go
-func TestIdempotencyStore(t *testing.T, newStore func(t *testing.T) bites.IdempotencyStore)
+func TestIdempotencyStore(t *testing.T, newStore func(t *testing.T) idempotency.Store)
 ```
 
-TestIdempotencyStore checks a [`bites.IdempotencyStore`](./idempotency.md#idempotencystore): `Claim` of a free key is claimed, of a key another request holds is running with that request's fingerprint and takes nothing, and of a key whose claim lapsed after `inFlight` is claimed again; a kept answer comes back as done with the first request's fingerprint, equal field for field and with its headers in order, until its `ttl` passes; an answer that was too large is kept as that fact; `Complete` keeps the answer of a request whose claim lapsed or was never made; `Release` frees a claim and leaves an answer alone, and of an unknown key is not an error; keys never share an entry; and of eight callers of one key at once exactly one is claimed, in each of 60 rounds. The suite gives every call its own times and moves them, never sleeping, so a store must decide with the `now` it is given.
+TestIdempotencyStore checks an [`idempotency.Store`](./idempotency.md#idempotencystore): `Claim` of a free key is claimed, of a key another request holds is running with that request's fingerprint and takes nothing, and of a key whose claim lapsed after `InFlight` is claimed again; a kept answer comes back as done with the first request's fingerprint, equal field for field and with its headers in order, until its `TTL` passes; an answer that was too large is kept as that fact; `Complete` keeps the answer of a request whose claim lapsed or was never made, and replaces the claim another request holds; `Release` with the claim's token frees it, with the token of a claim that lapsed (or any other token) leaves the claim a later request took, leaves an answer alone, and of an unknown key is not an error; keys never share an entry; and of eight callers of one key at once exactly one is claimed, in each of 60 rounds. Eighteen subtests. Every call gets a context whose `bites.Now` is a `bitetest.Clock` the suite moves, never sleeping, so a store must read the time from `bites.Now(ctx)`.
 
 ### `bitetest.TestSessionStore`
 

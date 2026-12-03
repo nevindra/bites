@@ -1,7 +1,8 @@
-package bites
+package limit
 
 import (
 	"context"
+	"github.com/nevindra/bites"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -25,7 +26,7 @@ func (s stubTimer) Stop() bool { return s.stopped }
 
 type raceRig struct {
 	fake    *clock.Fake
-	lim     *ConcurrencyLimiter
+	lim     *Concurrency
 	ln      *memconn.Listener
 	entered atomic.Int32
 }
@@ -34,17 +35,17 @@ type raceRig struct {
 // that moves only when told to.
 func newRaceRig(t *testing.T, o ConcurrencyOptions, timeout time.Duration) *raceRig {
 	t.Helper()
-	r := &raceRig{fake: clock.NewFake(time.Now()), lim: NewConcurrencyLimiter(o)}
-	app := New(WithClock(r.fake), WithLogger(quiet()))
+	r := &raceRig{fake: clock.NewFake(time.Now()), lim: NewConcurrency(o)}
+	app := bites.New(bites.WithClock(r.fake), bites.WithLogger(quiet()))
 	app.Public()
-	mw := []Middleware{r.lim.Middleware()}
+	mw := []bites.Middleware{r.lim}
 	if timeout > 0 {
-		mw = []Middleware{Timeout(timeout), r.lim.Middleware()}
+		mw = []bites.Middleware{bites.Timeout(timeout), r.lim}
 	}
 	app.Get("/r", func(context.Context, GetPlainNoPath) (budgetOut, error) {
 		r.entered.Add(1)
 		return budgetOut{}, nil
-	}, Use(mw...))
+	}, bites.Use(mw...))
 	r.ln = memconn.Listen(app.Clock())
 	go app.Serve(r.ln)
 	t.Cleanup(func() { app.Close() })
@@ -141,7 +142,7 @@ func TestARequestThatWouldHaveToWaitAfterDrainIsRefusedAtOnce(t *testing.T) {
 }
 
 func TestAWaiterWhoseTimerMayStillFireIsNotGivenBackToThePool(t *testing.T) {
-	lim := NewConcurrencyLimiter(ConcurrencyOptions{Name: "t", Limit: 1})
+	lim := NewConcurrency(ConcurrencyOptions{Name: "t", Limit: 1})
 	for range 64 { // the race detector makes a pool drop some of what it is given
 		w := &waiter{l: lim, ch: make(chan struct{}, 1)}
 		w.timer = stubTimer{stopped: false} // fired, and its callback may not have run
@@ -154,7 +155,7 @@ func TestAWaiterWhoseTimerMayStillFireIsNotGivenBackToThePool(t *testing.T) {
 }
 
 func TestAWaiterGivenBackToThePoolHoldsNoTokenInItsChannel(t *testing.T) {
-	lim := NewConcurrencyLimiter(ConcurrencyOptions{Name: "t", Limit: 1})
+	lim := NewConcurrency(ConcurrencyOptions{Name: "t", Limit: 1})
 	w := &waiter{l: lim, ch: make(chan struct{}, 1)}
 	w.timer = stubTimer{stopped: true}
 	w.state = wGranted

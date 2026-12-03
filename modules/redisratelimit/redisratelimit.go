@@ -1,5 +1,5 @@
-// Package redisratelimit is a bites.RateLimitStore over Redis or Valkey: an application that runs
-// several instances behind one balancer keeps the buckets of its RateLimiters in the Redis it
+// Package redisratelimit is a limit.Store over Redis or Valkey: an application that runs several
+// instances behind one balancer keeps the buckets of its limit.Rate limiters in the Redis it
 // already has, so a limit holds for the application and not for each instance (ADR 0093, ADR 0055).
 //
 // A bucket is one key: the SHA-256 of the limiter's name and the limit's key (keys hold emails and
@@ -8,13 +8,15 @@
 // so one round trip: Redis runs a script without running anything else, so two instances taking at
 // once cannot both get the last request, with no lock and no retry. The key carries a TTL that Redis
 // enforces, so a bucket that has been full for a while is deleted by Redis and nothing sweeps: there
-// is no Service to register. The time is the one Take is given, the application's clock, never
-// Redis's, so instances whose clocks differ by a skew differ in their limit by at most that skew.
+// is no Service to register. The time is bites.Now(ctx), the application's clock, never Redis's, so instances whose clocks differ by a skew differ in their limit by at most that skew.
 // The package depends on github.com/redis/go-redis/v9 and works with Valkey as it does with Redis.
 //
 //	client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
-//	store := redisratelimit.New(redisratelimit.Options{Client: client, Name: "login"})
-//	perEmail := bites.NewRateLimiter(bites.RateLimitOptions{Limit: 5, Period: time.Minute, Store: store, Name: "login"})
+//	store := redisratelimit.New(redisratelimit.Options{Client: client})
+//	perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store})
+//
+// One Store serves every limiter of the application: each limit.Rate's Name reaches Take in
+// Take.Limiter and is hashed in front of the key, so two limiters never share a bucket.
 package redisratelimit
 
 import (
@@ -29,6 +31,7 @@ import (
 	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/limit"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -46,9 +49,7 @@ const grace = time.Minute
 // not.
 const maxExact = 1 << 53
 
-var (
-	_ bites.RateLimitStore = (*Store)(nil)
-)
+var _ limit.Store = (*Store)(nil)
 
 // Options are the settings of New.
 type Options struct {
@@ -61,31 +62,26 @@ type Options struct {
 	// "bites:ratelimit". Applications that share a Redis and want separate buckets use different
 	// prefixes.
 	Prefix string
-	// Name names the limiter this Store serves. It is mixed into the hash of every key, so two
-	// limiters that share a Redis and a prefix (and a key, such as one email limited for sign-in and
-	// for invitations) do not share a bucket: give each RateLimiter its own Store with its own Name,
-	// as its Name. Empty is a name like any other, so at most one limiter per prefix may leave it
-	// empty. Instances of one limiter must give the same Name, or they do not share its buckets.
-	Name string
 }
 
-// Store implements bites.RateLimitStore over Redis or Valkey. Make one with New; the zero value is
-// not usable. It is safe for concurrent use, and any number of instances may share a Redis.
+// Store implements limit.Store over Redis or Valkey. Make one with New; the zero value is not
+// usable. It is safe for concurrent use, any number of limiters may share it, and any number of
+// instances may share a Redis.
 type Store struct {
 	opt Options
 }
 
-// take spends one request. KEYS[1] is the bucket; ARGV is now, the interval and the bucket's length
-// in microseconds, and the grace in microseconds. It returns {1, tat} when the request was spent and
+// take spends a cost of requests. KEYS[1] is the bucket; ARGV is now, the spend (the cost times the
+// interval) and the bucket's length in microseconds, and the grace in microseconds. It returns {1, tat} when the request was spent and
 // {0, tat} when it was refused, tat being the bucket's new (or, refused, unchanged) full time. A
 // refused request writes nothing, so a client that keeps trying does not push its own retry time
 // away. The numbers are written with %.0f because Lua prints a double with 14 digits otherwise, and
 // a Unix time in microseconds has 16.
 var take = redis.NewScript(`
-local now, iv, limit, grace = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4])
+local now, spend, limit, grace = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4])
 local tat = tonumber(redis.call('GET', KEYS[1])) or 0
 local base = math.max(tat, now)
-local new = base + iv
+local new = base + spend
 if new - now <= limit then
 	redis.call('SET', KEYS[1], string.format('%.0f', new), 'PX', math.ceil((new - now + grace) / 1000))
 	return {1, string.format('%.0f', new)}
@@ -110,64 +106,71 @@ func New(o Options) *Store {
 	return &Store{opt: o}
 }
 
-// key is the Redis key a bucket is stored under: the limit's key is never written to Redis. The Name
-// is hashed in front of it with its length, so a Name and a key cannot be shifted into one another.
-func (s *Store) key(key string) string {
+// key is the Redis key a bucket is stored under: the limit's key is never written to Redis. The
+// limiter's Name is hashed in front of it with its length, so a Name and a key cannot be shifted
+// into one another. It is the key the Store wrote when the Name was an option of the Store, so the
+// buckets written then are kept.
+func (s *Store) key(limiter, key string) string {
 	h := sha256.New()
-	h.Write(binary.BigEndian.AppendUint64(nil, uint64(len(s.opt.Name))))
-	h.Write([]byte(s.opt.Name))
+	h.Write(binary.BigEndian.AppendUint64(nil, uint64(len(limiter))))
+	h.Write([]byte(limiter))
 	h.Write([]byte(key))
 	return s.opt.Prefix + ":" + base64.RawURLEncoding.EncodeToString(h.Sum(nil))
 }
 
-// Take spends one request of key's bucket at now, for a bucket of burst requests that earns one
-// back every interval, with one script and so one round trip (two the first time after Redis
-// started or flushed its scripts, when the script is sent whole), and says what is left (see
-// bites.RateLimitStore). It is atomic for a key across every instance that shares the Redis. A
-// request that is refused changes nothing. now is the time Take decides with (the application's
-// clock), never Redis's: see ADR 0093 for what a skew between instances does. Time is kept in whole
-// microseconds, so an interval under one microsecond is an error, as are a burst under one, an
-// interval that is not positive and a bucket whose length does not fit (about 71 years of
-// microseconds); so is any failure of Redis, which a RateLimiter answers as a 500.
-func (s *Store) Take(ctx context.Context, key string, now time.Time, burst int, interval time.Duration) (bites.RateLimitDecision, error) {
+// Take spends t.Cost requests (one when 0) of the bucket of t.Key for the limiter t.Limiter at
+// bites.Now(ctx), for a bucket of t.Burst requests that earns one back every t.Interval, with one
+// script and so one round trip (two the first time after Redis started or flushed its scripts,
+// when the script is sent whole), and says what is left (see limit.Store). It is atomic for a
+// limiter and a key across every instance that shares the Redis. A request that is refused changes
+// nothing. The time is the application's clock, never Redis's: see ADR 0093 for what a skew between
+// instances does. Time is kept in whole microseconds, so an interval under one microsecond is an
+// error, as are a burst under one, an interval that is not positive, a cost that is negative or
+// above the burst and a bucket whose length does not fit (about 71 years of microseconds); so is
+// any failure of Redis, which a limit.Rate answers as a 500.
+func (s *Store) Take(ctx context.Context, tk limit.Take) (limit.Decision, error) {
+	burst, interval, cost := tk.Burst, tk.Interval, max(tk.Cost, 1)
 	iv := interval.Microseconds()
 	switch {
 	case burst < 1:
-		return bites.RateLimitDecision{}, fmt.Errorf("redisratelimit: burst is %d: a bucket holds at least one request", burst)
+		return limit.Decision{}, fmt.Errorf("redisratelimit: burst is %d: a bucket holds at least one request", burst)
 	case interval <= 0:
-		return bites.RateLimitDecision{}, fmt.Errorf("redisratelimit: interval is %v: a request must take a positive time to earn back", interval)
+		return limit.Decision{}, fmt.Errorf("redisratelimit: interval is %v: a request must take a positive time to earn back", interval)
 	case iv < 1:
-		return bites.RateLimitDecision{}, fmt.Errorf("redisratelimit: interval is %v: time is kept in microseconds, so give an interval of at least 1µs", interval)
+		return limit.Decision{}, fmt.Errorf("redisratelimit: interval is %v: time is kept in microseconds, so give an interval of at least 1µs", interval)
+	case tk.Cost < 0 || cost > burst:
+		return limit.Decision{}, fmt.Errorf("redisratelimit: a cost of %d from a bucket of %d can never be allowed: give a cost from 1 to the burst", tk.Cost, burst)
 	case int64(burst) > maxExact/4/iv:
-		return bites.RateLimitDecision{}, fmt.Errorf("redisratelimit: a burst of %d at one request every %v does not fit in the 2^53 microseconds a Lua number holds exactly: give a shorter interval or a smaller burst", burst, interval)
+		return limit.Decision{}, fmt.Errorf("redisratelimit: a burst of %d at one request every %v does not fit in the 2^53 microseconds a Lua number holds exactly: give a shorter interval or a smaller burst", burst, interval)
 	}
-	t, limit := now.UnixMicro(), int64(burst)*iv
+	now := bites.Now(ctx)
+	t, length, spend := now.UnixMicro(), int64(burst)*iv, int64(cost)*iv
 	if t < 0 || t > maxExact/2 {
-		return bites.RateLimitDecision{}, fmt.Errorf("redisratelimit: now is %v, which is outside the years 1970 to 2112 that a Lua number holds exactly in microseconds", now)
+		return limit.Decision{}, fmt.Errorf("redisratelimit: now is %v, which is outside the years 1970 to 2112 that a Lua number holds exactly in microseconds", now)
 	}
-	res, err := take.Run(ctx, s.opt.Client, []string{s.key(key)}, t, iv, limit, grace.Microseconds()).Slice()
+	res, err := take.Run(ctx, s.opt.Client, []string{s.key(tk.Limiter, tk.Key)}, t, spend, length, grace.Microseconds()).Slice()
 	if err != nil {
-		return bites.RateLimitDecision{}, fmt.Errorf("redisratelimit: take: %w", err)
+		return limit.Decision{}, fmt.Errorf("redisratelimit: take: %w", err)
 	}
 	if len(res) != 2 {
-		return bites.RateLimitDecision{}, fmt.Errorf("redisratelimit: take: the script answered %d values, want 2: is this Redis or Valkey running the script?", len(res))
+		return limit.Decision{}, fmt.Errorf("redisratelimit: take: the script answered %d values, want 2: is this Redis or Valkey running the script?", len(res))
 	}
 	allowed, _ := res[0].(int64)
 	text, _ := res[1].(string)
 	tat, err := strconv.ParseInt(text, 10, 64)
 	if err != nil {
-		return bites.RateLimitDecision{}, fmt.Errorf("redisratelimit: take: the script answered %v for the bucket's time, want a number", res[1])
+		return limit.Decision{}, fmt.Errorf("redisratelimit: take: the script answered %v for the bucket's time, want a number", res[1])
 	}
 	us := time.Microsecond
 	if allowed == 1 {
-		return bites.RateLimitDecision{
+		return limit.Decision{
 			Allowed:   true,
-			Remaining: int((limit - (tat - t)) / iv),
+			Remaining: int((length - (tat - t)) / iv),
 			Reset:     time.Duration(tat-t) * us,
 		}, nil
 	}
-	return bites.RateLimitDecision{
-		RetryAfter: time.Duration(max(tat+iv-t-limit, 1)) * us,
+	return limit.Decision{
+		RetryAfter: time.Duration(max(tat+spend-t-length, 1)) * us,
 		Reset:      time.Duration(tat-t) * us,
 	}, nil
 }

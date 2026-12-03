@@ -15,6 +15,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/limit"
 )
 
 var update = flag.Bool("update", false, "rewrite the golden API documents in testdata/openapi")
@@ -504,7 +505,7 @@ func TestTheComponentsAreTheSameWhateverOrderTheRoutesWereRegisteredIn(t *testin
 }
 
 // The security of the document (ADR 0069): the schemes come from the Providers a route runs, and
-// the 401, 403 and 429 answers from the auth Providers, CSRF and a RateLimiter on the route.
+// the 401, 403 and 429 answers from the auth Providers, CSRF and a limit.Rate on the route.
 type (
 	docCaller  struct{ ID string }
 	docService struct{ Name string }
@@ -520,17 +521,17 @@ func docTenantKey(context.Context, string) (docTenant, error) { return docTenant
 
 func docBasic(context.Context, string, string) (docStaff, error) { return docStaff{Name: "ada"}, nil }
 
-// securedApp is a representative app with every scheme, a RateLimiter, CSRF and routes left out
+// securedApp is a representative app with every scheme, a limit.Rate, CSRF and routes left out
 // of the document, served behind a proxy that strips /shop (its servers, ADR 0025).
 func securedApp(app *bites.App) {
 	app.OpenAPI("/openapi.json", bites.Info{Title: "Shop", Version: "2.0.0", Servers: []bites.Server{
 		{URL: "https://shop.example.com/shop", Description: "production"}, {URL: "/shop"},
 	}})
 	app.Provide(bites.BearerAuth(docBearer))
-	limit := bites.NewRateLimiter(bites.RateLimitOptions{Limit: 100, Period: time.Minute})
+	rate := limit.NewRate(limit.RateOptions{Name: "api", Limit: 100, Period: time.Minute})
 	app.Get("/health/deep", docEcho[struct{}, bites.NoContent], bites.Undocumented())
 	app.Get("/me", docEcho[struct{ Caller docCaller }, docCaller], bites.Summary("The signed-in caller"))
-	app.Get("/products", docEcho[struct{}, []docEvent], bites.Use(limit.Middleware()))
+	app.Get("/products", docEcho[struct{}, []docEvent], bites.Use(rate))
 	machines := app.Group("/v1", bites.Provide(bites.APIKeyAuth(docAPIKey)), bites.Tag("machines"))
 	machines.Post("/orders", docEcho[struct {
 		Service docService
@@ -665,7 +666,7 @@ func TestAProviderOfTheSameShapeAsBearerAuthIsNeverCalledAtRegistrationAndAddsNo
 	}
 }
 
-func TestARateLimiterGivesEveryOperationA429AndCSRFGivesStateChangingOnesA403(t *testing.T) {
+func TestALimitRateGivesEveryOperationA429AndCSRFGivesStateChangingOnesA403(t *testing.T) {
 	doc := docOf(t, securedApp)
 	status := func(path, method, code string) string {
 		return jsonOf(dig(doc, "paths", path, method, "responses", code))
@@ -686,7 +687,7 @@ func TestAppMiddlewareGivenAfterTheRoutesStillAddsItsAnswersToEveryOperation(t *
 		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 		app.Get("/a", docEcho[struct{}, bites.NoContent])
 		app.Post("/b", docEcho[struct{}, bites.NoContent])
-		app.Use(bites.NewRateLimiter(bites.RateLimitOptions{Limit: 1, Period: time.Second}).Middleware(), bites.CSRF(bites.CSRFOptions{Origins: []string{"https://a.example"}}))
+		app.Use(limit.NewRate(limit.RateOptions{Name: "api", Limit: 1, Period: time.Second}), bites.CSRF(bites.CSRFOptions{Origins: []string{"https://a.example"}}))
 	})
 	for _, c := range []struct{ path, method, code, want string }{
 		{"/a", "get", "429", "TooManyRequests"}, {"/b", "post", "429", "TooManyRequests"}, {"/b", "post", "403", "Error"},
@@ -739,14 +740,14 @@ func TestARouteBehindTimeoutStatesThe503ItAnswersWhenTheDeadlinePasses(t *testin
 	}
 }
 
-func TestARateLimiterWrappedInAFunctionWithWrapKeepsIts429AndAMiddlewareFuncOfItDoesNot(t *testing.T) {
-	limit := bites.NewRateLimiter(bites.RateLimitOptions{Limit: 1, Period: time.Second}).Middleware()
+func TestALimitRateWrappedInAFunctionWithWrapKeepsIts429AndAMiddlewareFuncOfItDoesNot(t *testing.T) {
+	rate := limit.NewRate(limit.RateOptions{Name: "api", Limit: 1, Period: time.Second})
 	logged := func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
-		return limit.Serve(ctx, req, next)
+		return rate.Serve(ctx, req, next)
 	}
 	doc := docOf(t, func(app *bites.App) {
 		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Get("/wrapped", docEcho[struct{}, bites.NoContent], bites.Use(bites.Wrap(limit, logged)))
+		app.Get("/wrapped", docEcho[struct{}, bites.NoContent], bites.Use(bites.Wrap(rate, logged)))
 		app.Get("/plain", docEcho[struct{}, bites.NoContent], bites.Use(bites.MiddlewareFunc(logged)))
 	})
 	if got := jsonOf(dig(doc, "paths", "/wrapped", "get", "responses", "429")); got != `{"$ref":"#/components/responses/TooManyRequests"}` {
@@ -757,10 +758,10 @@ func TestARateLimiterWrappedInAFunctionWithWrapKeepsIts429AndAMiddlewareFuncOfIt
 	}
 }
 
-func TestAConcurrencyLimitersDeclared503IsTheServiceUnavailableAnswer(t *testing.T) {
+func TestALimitConcurrencysDeclared503IsTheServiceUnavailableAnswer(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
 		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Get("/r", docEcho[struct{}, bites.NoContent], bites.Use(bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "r", Limit: 1}).Middleware()))
+		app.Get("/r", docEcho[struct{}, bites.NoContent], bites.Use(limit.NewConcurrency(limit.ConcurrencyOptions{Name: "r", Limit: 1})))
 	})
 	if got := jsonOf(dig(doc, "paths", "/r", "get", "responses", "503")); got != `{"$ref":"#/components/responses/ServiceUnavailable"}` {
 		t.Errorf("503: %s", got)

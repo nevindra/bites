@@ -11,7 +11,6 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/binary"
-	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -202,10 +201,6 @@ func BenchmarkExploreSecurity(b *testing.B) {
 			}))
 			a.Post("/users/{id}", budgetAuthedHandler)
 		}, postWith(target, "X-API-Key: k_live_0123456789abcdef\r\n", typedBody)},
-		{"RateLimiter_1key", nil, func(a *App) {
-			a.Use(NewRateLimiter(RateLimitOptions{Limit: 1_000_000_000, Period: time.Second}).Middleware())
-			a.Post("/users/{id}", budgetHandler)
-		}, post(target, typedBody)},
 		{"SecurityHeaders", nil, func(a *App) { a.Use(SecurityHeaders()); a.Post("/users/{id}", budgetHandler) }, post(target, typedBody)},
 		{"CORS_preflight", nil, func(a *App) {
 			a.Use(CORS(CORSOptions{Origins: []string{"https://app.example.com"}, Credentials: true}))
@@ -223,40 +218,7 @@ func BenchmarkExploreSecurity(b *testing.B) {
 		b.Run(v.name, func(b *testing.B) { exploreMem(b, v.opts, v.reg, v.request, code) })
 	}
 
-	b.Run("RateLimiter_10000addrs", func(b *testing.B) {
-		const n = 10000
-		app := New(WithClock(clock.Real()), WithLogger(quiet()))
-		app.Public()
-		app.Use(NewRateLimiter(RateLimitOptions{Limit: 1_000_000_000, Period: time.Second}).Middleware())
-		app.Post("/users/{id}", budgetHandler)
-		ln := memconn.Listen(app.Clock())
-		go app.Serve(ln)
-		defer app.Close()
-		req := post(target, typedBody)
-		conns := make([]net.Conn, n)
-		brs := make([]*bufio.Reader, n)
-		for i := range conns {
-			c, err := ln.Dial(memconn.Addr{Name: fmt.Sprintf("10.%d.%d.%d:4000", i>>16&255, i>>8&255, i&255)})
-			if err != nil {
-				b.Fatal(err)
-			}
-			conns[i], brs[i] = c, bufio.NewReaderSize(c, 512)
-			defer c.Close()
-		}
-		conns[0].Write(req)
-		if code, err := exploreRead(brs[0]); err != nil || code != 200 {
-			b.Fatalf("%d %v", code, err)
-		}
-		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			j := i % n
-			conns[j].Write(req)
-			if _, err := exploreRead(brs[j]); err != nil {
-				b.Fatal(err)
-			}
-		}
-	})
+	// The limit.Rate cases are BenchmarkRate in limit/bench_test.go.
 
 	b.Run("Metrics_scrape_50routes", func(b *testing.B) {
 		mm := NewMetrics()

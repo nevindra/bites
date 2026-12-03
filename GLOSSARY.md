@@ -679,27 +679,35 @@ The PHC string `Hasher.Hash` of `modules/password` returns, `$argon2id$v=19$m=65
 _Avoid_: password digest, encrypted password, bcrypt hash
 
 **Rate limiter**:
-`RateLimiter`: a token bucket per key (the client address by default, or a user's id through `Allow` in a Provider), held in a bounded in-memory store or a shared one, which for Postgres is the module `pgratelimit` and for Redis or Valkey the module `redisratelimit` ([ADR 0055](docs/adr/0055-rate-limiting-is-a-token-bucket-per-key-with-a-bounded-store.md), [ADR 0085](docs/adr/0085-a-postgres-rate-limit-store-is-a-module.md), [ADR 0093](docs/adr/0093-redis-and-valkey-stores-are-two-modules-and-every-change-is-one-lua-script.md)).
+`limit.Rate`: a token bucket per key (the client address by default, or a user's id through `Allow` in a Provider), held in a bounded in-memory store or a shared `limit.Store`, which for Postgres is the module `pgratelimit` and for Redis or Valkey the module `redisratelimit`. Each has a `Name`, which its `RateLimit` headers carry and a shared store keeps its buckets under; two different ones of one Name given to the app are refused at Registration ([ADR 0055](docs/adr/0055-rate-limiting-is-a-token-bucket-per-key-with-a-bounded-store.md), [ADR 0085](docs/adr/0085-a-postgres-rate-limit-store-is-a-module.md), [ADR 0093](docs/adr/0093-redis-and-valkey-stores-are-two-modules-and-every-change-is-one-lua-script.md)).
 _Avoid_: throttle, quota manager
 
+**Take**:
+`limit.Take`: what a `limit.Rate` asks of a shared `limit.Store` for one request: the limiter's Name, the key, the bucket (`Burst`, `Interval`) and the `Cost` to spend. The store reads the time from `bites.Now(ctx)`, so a test clock reaches it ([ADR 0055](docs/adr/0055-rate-limiting-is-a-token-bucket-per-key-with-a-bounded-store.md)).
+_Avoid_: hit, increment, consume
+
 **Idempotency key**:
-The value of the `Idempotency-Key` header with which a client marks a write it may send again (a retry after a timeout, a redelivered webhook); an `Idempotency` claims it in an `IdempotencyStore` before the handler runs, keeps the answer of a request that did its work, and answers the same request sent again with that answer and `Idempotent-Replayed: true`. A key belongs to the credentials that sent it, or to what `IdempotencyOptions.Scope` returns, and to one route ([ADR 0090](docs/adr/0090-a-write-sent-again-with-the-same-idempotency-key-is-answered-with-the-first-answer.md)).
+The value of the `Idempotency-Key` header with which a client marks a write it may send again (a retry after a timeout, a redelivered webhook); the middleware of `bites/idempotency` claims it in an `idempotency.Store` before the handler runs, keeps the answer of a request that did its work, and answers the same request sent again with that answer and `Idempotent-Replayed: true`. A key belongs to the credentials that sent it, or to what `idempotency.Options.Scope` returns, and to one route ([ADR 0090](docs/adr/0090-a-write-sent-again-with-the-same-idempotency-key-is-answered-with-the-first-answer.md)).
 _Avoid_: request id, dedupe key, replay token, nonce
 
 **Claim**:
-What an `IdempotencyStore` records for a key while a request runs: the key is held until `InFlight` passes, a duplicate that arrives meanwhile is answered 409, and the claim is completed with the answer or released when the request did not do its work. Not a lock the handler holds ([ADR 0090](docs/adr/0090-a-write-sent-again-with-the-same-idempotency-key-is-answered-with-the-first-answer.md)).
+What an `idempotency.Store` records for a key while a request runs: the key is held until `InFlight` passes, a duplicate that arrives meanwhile is answered 409, and the claim is completed with the answer or released, by its claim token, when the request did not do its work. Not a lock the handler holds ([ADR 0090](docs/adr/0090-a-write-sent-again-with-the-same-idempotency-key-is-answered-with-the-first-answer.md)).
 _Avoid_: lock, lease, reservation
 
+**Claim token**:
+The `idempotency.Token`, 16 random bytes the middleware makes for each claim and the store keeps beside it, so `Release` removes only the claim it names: a request whose claim passed its `InFlight` never frees the claim of the request that took the key after it. Never a secret and never sent to a client ([ADR 0090](docs/adr/0090-a-write-sent-again-with-the-same-idempotency-key-is-answered-with-the-first-answer.md)).
+_Avoid_: lock token, fencing token, nonce
+
 **Concurrency limiter**:
-`ConcurrencyLimiter`: a middleware made by `NewConcurrencyLimiter`, given with `Use` to the app, a group or a route, that lets at most `Limit` requests run behind it, holds `Backlog` more for at most `MaxWait` in arrival order, and answers the rest 503 with `Retry-After`. One limiter given to several scopes is one limit shared by them ([ADR 0091](docs/adr/0091-a-concurrency-limiter-bounds-the-requests-running-queues-a-few-and-answers-the-rest-503.md)).
+`limit.Concurrency`: a middleware made by `limit.NewConcurrency`, given with `Use` to the app, a group or a route, that lets at most `Limit` requests run behind it, holds `Backlog` more for at most `MaxWait` in arrival order, and answers the rest 503 with `Retry-After`. One limiter given to several scopes is one limit shared by them, and two different ones of one Name are refused at Registration ([ADR 0091](docs/adr/0091-a-concurrency-limiter-bounds-the-requests-running-queues-a-few-and-answers-the-rest-503.md)).
 _Avoid_: throttle, bulkhead, semaphore, max connections
 
 **Backlog**:
-The requests of a `ConcurrencyLimiter` that wait for a slot when `Limit` are running, bounded in number by `Backlog` and in time by `MaxWait`, served in the order they arrived. A request that finds it full is shed at once ([ADR 0091](docs/adr/0091-a-concurrency-limiter-bounds-the-requests-running-queues-a-few-and-answers-the-rest-503.md)).
+The requests of a `limit.Concurrency` that wait for a slot when `Limit` are running, bounded in number by `Backlog` and in time by `MaxWait`, served in the order they arrived. A request that finds it full is shed at once ([ADR 0091](docs/adr/0091-a-concurrency-limiter-bounds-the-requests-running-queues-a-few-and-answers-the-rest-503.md)).
 _Avoid_: queue, buffer, pool
 
 **Shed**:
-To refuse a request with a 503 and `Retry-After` because a `ConcurrencyLimiter` cannot take it now: its backlog is full, it waited `MaxWait`, or the server is shutting down. A shed request has `errors.Is(out.Err, ErrShed)` in its `Outcome` and is counted by `Metrics` as `bites_requests_shed_total`; a request whose client left while it waited is not shed, it leaves the backlog and gives its place back ([ADR 0091](docs/adr/0091-a-concurrency-limiter-bounds-the-requests-running-queues-a-few-and-answers-the-rest-503.md)).
+To refuse a request with a 503 and `Retry-After` because a `limit.Concurrency` cannot take it now: its backlog is full, it waited `MaxWait`, or the server is shutting down. A shed request has `errors.Is(out.Err, limit.ErrShed)` in its `Outcome` and is counted by `Metrics` as `bites_requests_shed_total`; a request whose client left while it waited is not shed, it leaves the backlog and gives its place back ([ADR 0091](docs/adr/0091-a-concurrency-limiter-bounds-the-requests-running-queues-a-few-and-answers-the-rest-503.md)).
 _Avoid_: drop, reject, throttle
 
 **Trusted proxy**:

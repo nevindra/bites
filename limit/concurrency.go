@@ -1,31 +1,33 @@
-package bites
+package limit
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/internal/clock"
+	"github.com/nevindra/bites/internal/limithook"
 )
 
 // A concurrency limit with a backlog, and load shedding (ADR 0091): at most Limit requests run
 // at once behind the limiter, the next Backlog wait their turn in arrival order for at most
 // MaxWait, and every other request is refused at once with a 503 and Retry-After.
 
-// ErrShed is what errors.Is finds in the error of a request a ConcurrencyLimiter refused, in the
-// Err of its Outcome (ADR 0051), so an Observer can tell a request the framework shed from a 503
-// the handler chose. The answer itself is a 503 problem+json with Retry-After.
-var ErrShed = errors.New("bites: the request was shed by a concurrency limit")
+// ErrShed is what errors.Is finds in the error of a request a Concurrency refused, in the Err of
+// its bites.Outcome (ADR 0051), so an Observer can tell a request the framework shed from a 503
+// the handler chose; bites.Metrics counts it. The answer itself is a 503 problem+json with
+// Retry-After.
+var ErrShed = limithook.ErrShed
 
 const (
-	defaultMaxWait  = time.Second
-	maxLimiterName  = 32
-	shedLogInterval = time.Second
-	maxLimit        = 1 << 30 // the running and the waiting counts share one 64-bit word, 32 bits each
+	defaultMaxWait     = time.Second
+	maxConcurrencyName = 32
+	shedLogInterval    = time.Second
+	maxLimit           = 1 << 30 // the running and the waiting counts share one 64-bit word, 32 bits each
 )
 
 // The reasons a request is refused, in the order shedReasons and shedErrs name them.
@@ -37,7 +39,7 @@ const (
 	shedReasonsCount
 )
 
-// ConcurrencyOptions configures a ConcurrencyLimiter.
+// ConcurrencyOptions configures a Concurrency.
 type ConcurrencyOptions struct {
 	// Name is what the limiter is called in the 503 it answers, in the log line that says it is
 	// shedding and in Stats. Required: at most 32 letters, digits, '-' or '_', such as "reports".
@@ -63,7 +65,7 @@ type ConcurrencyOptions struct {
 	NoBacklog bool
 }
 
-// ConcurrencyStats is a ConcurrencyLimiter's counts at one moment, from Stats.
+// ConcurrencyStats is a Concurrency's counts at one moment, from Stats.
 type ConcurrencyStats struct {
 	// Running is the number of requests holding a slot now; Waiting, the number in the backlog.
 	Running, Waiting int
@@ -85,9 +87,9 @@ type ConcurrencyStats struct {
 	Left uint64
 }
 
-// ConcurrencyLimiter bounds how many requests run at once behind its Middleware, queues a bounded
+// Concurrency bounds how many requests run at once behind its Middleware, queues a bounded
 // number for a bounded time and answers the rest 503 (ADR 0091). Make one with
-// NewConcurrencyLimiter and give its Middleware to the app, a group or a route with Use: one
+// NewConcurrency and give its Middleware to the app, a group or a route with Use: one
 // limiter given to several scopes is one limit shared by all of them, and one limiter for each
 // route is a limit for each.
 //
@@ -104,7 +106,7 @@ type ConcurrencyStats struct {
 //
 // Give a limiter to one app: its waiting requests are told of Shutdown through the app they were
 // first seen by.
-type ConcurrencyLimiter struct {
+type Concurrency struct {
 	name     string
 	limit    int
 	backlog  int
@@ -112,7 +114,7 @@ type ConcurrencyLimiter struct {
 	retry    string // Retry-After, in seconds
 	shedErrs [shedReasonsCount]error
 
-	bound atomic.Pointer[App]
+	bound atomic.Pointer[bites.App]
 	pool  sync.Pool // *waiter
 
 	// state packs the two counts the fast path reads: the requests holding a slot in the low 32
@@ -125,40 +127,40 @@ type ConcurrencyLimiter struct {
 	waiting    int // the length of the list, equal to the high half of state while mu is held
 	head, tail *waiter
 	draining   bool
-	others     []*App // apps beyond the first that gave it a request; guarded by mu
+	others     []*bites.App // apps beyond the first that gave it a request; guarded by mu
 	st         ConcurrencyStats
 	lastShed   int64  // the app's clock in nanoseconds when a refusal was last logged; 0 for never
 	shedSince  uint64 // refusals counted since the last log line
 }
 
-// NewConcurrencyLimiter returns a ConcurrencyLimiter. It panics, naming the field and the line it
+// NewConcurrency returns a Concurrency. It panics, naming the field and the line it
 // was called from, when Name is empty or not a short token, Limit is below 1, Backlog is negative
 // or is given without a Limit, MaxWait is negative or is given without a Limit, or NoBacklog is
 // given with a Backlog or a MaxWait.
-func NewConcurrencyLimiter(o ConcurrencyOptions) *ConcurrencyLimiter {
-	const fn = "NewConcurrencyLimiter"
+func NewConcurrency(o ConcurrencyOptions) *Concurrency {
+	const fn = "limit.NewConcurrency"
 	if o.Limit < 1 && (o.Backlog != 0 || o.MaxWait != 0) {
-		refuseMiddleware(fn, "Backlog or MaxWait is given with no Limit: they only bound the requests waiting for a slot, so give Limit, the most requests that run at once, at least 1")
+		refuse(fn, "Backlog or MaxWait is given with no Limit: they only bound the requests waiting for a slot, so give Limit, the most requests that run at once, at least 1")
 	}
 	if o.Limit < 1 {
-		refuseMiddleware(fn, "Limit is %d: give the most requests that may run at once, at least 1", o.Limit)
+		refuse(fn, "Limit is %d: give the most requests that may run at once, at least 1", o.Limit)
 	}
 	if o.Limit > maxLimit || o.Backlog > maxLimit {
-		refuseMiddleware(fn, "Limit is %d and Backlog is %d: the limiter counts requests in 32 bits, so give each at most %d", o.Limit, o.Backlog, maxLimit)
+		refuse(fn, "Limit is %d and Backlog is %d: the limiter counts requests in 32 bits, so give each at most %d", o.Limit, o.Backlog, maxLimit)
 	}
 	if o.Backlog < 0 {
-		refuseMiddleware(fn, "Backlog is %d, which is not a bound: give zero for Limit, or the most requests that may wait, or NoBacklog to refuse at once", o.Backlog)
+		refuse(fn, "Backlog is %d, which is not a bound: give zero for Limit, or the most requests that may wait, or NoBacklog to refuse at once", o.Backlog)
 	}
 	if o.MaxWait < 0 {
-		refuseMiddleware(fn, "MaxWait is %v, which is not a wait: give zero for one second, or how long a request may wait for a slot", o.MaxWait)
+		refuse(fn, "MaxWait is %v, which is not a wait: give zero for one second, or how long a request may wait for a slot", o.MaxWait)
 	}
 	if o.NoBacklog && (o.Backlog != 0 || o.MaxWait != 0) {
-		refuseMiddleware(fn, "NoBacklog is given with Backlog or MaxWait: NoBacklog refuses a request at once when Limit are running, so nothing waits, and drop one of the two")
+		refuse(fn, "NoBacklog is given with Backlog or MaxWait: NoBacklog refuses a request at once when Limit are running, so nothing waits, and drop one of the two")
 	}
-	if o.Name == "" || len(o.Name) > maxLimiterName || !isPolicyName(o.Name) {
-		refuseMiddleware(fn, "Name %q is not a name: give the limiter a short name such as \"reports\", at most %d letters, digits, '-' or '_', for the 503, the log and Stats to name it by", o.Name, maxLimiterName)
+	if o.Name == "" || len(o.Name) > maxConcurrencyName || !isName(o.Name) {
+		refuse(fn, "Name %q is not a name: give the limiter a short name such as \"reports\", at most %d letters, digits, '-' or '_', for the 503, the log and Stats to name it by", o.Name, maxConcurrencyName)
 	}
-	l := &ConcurrencyLimiter{name: o.Name, limit: o.Limit, backlog: o.Backlog, maxWait: o.MaxWait}
+	l := &Concurrency{name: o.Name, limit: o.Limit, backlog: o.Backlog, maxWait: o.MaxWait}
 	switch {
 	case o.NoBacklog:
 		l.backlog = 0
@@ -188,39 +190,41 @@ func NewConcurrencyLimiter(o ConcurrencyOptions) *ConcurrencyLimiter {
 // shedError is the error of a shed request: a 503 with Retry-After that errors.Is finds ErrShed
 // in. It is made once for each reason, so shedding allocates nothing.
 type shedError struct {
-	se   *StatusError
+	se   *bites.StatusError
 	errs []error // se and ErrShed, kept so that Unwrap allocates nothing
 }
 
 func (e *shedError) Error() string   { return e.se.Error() }
 func (e *shedError) Unwrap() []error { return e.errs }
 
-func (l *ConcurrencyLimiter) shedError(detail string) error {
-	se := ServiceUnavailable(detail).WithHeader("Retry-After", l.retry)
+func (l *Concurrency) shedError(detail string) error {
+	se := bites.ServiceUnavailable(detail).WithHeader("Retry-After", l.retry)
 	return &shedError{se, []error{se, ErrShed}}
 }
 
-// Middleware limits the requests that reach it. Give it to app.Use to bound every request the app
-// serves, 404s included, or with Use to a group or a route to bound those. Put a RateLimiter
-// outside it: the limit protects the handler's capacity and shares it first come first served, so
-// one client's burst fills the backlog unless something per client is outside it.
-func (l *ConcurrencyLimiter) Middleware() Middleware { return concurrencyMiddleware{l} }
-
-// concurrencyMiddleware is the ConcurrencyLimiter's Middleware. It declares the 503 with
-// Retry-After for the API document (ADR 0069, ADR 0091).
-type concurrencyMiddleware struct{ l *ConcurrencyLimiter }
-
-func (m concurrencyMiddleware) Serve(ctx context.Context, req Request, next Next) (Response, error) {
-	return m.l.serve(ctx, req, next)
+// Serve runs the request when a slot is free, waits for one in the backlog when it has room, and
+// answers 503 otherwise. Give the Concurrency to app.Use to bound every request the app serves,
+// 404s included, or with Use to a group or a route to bound those. Put a Rate outside it: the
+// limit protects the handler's capacity and shares it first come first served, so one client's
+// burst fills the backlog unless something per client is outside it.
+func (l *Concurrency) Serve(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+	return l.serve(ctx, req, next)
 }
 
-func (m concurrencyMiddleware) Describe() MiddlewareInfo {
-	return MiddlewareInfo{Name: "ConcurrencyLimiter", Answers: []int{503}, shed: true}
+// Describe declares the 503 with Retry-After for the API document (ADR 0069, ADR 0091) and the
+// Name no other Concurrency the app is given may have. It is read at Registration, through
+// bites.Describer.
+func (l *Concurrency) Describe() bites.MiddlewareInfo {
+	return describe(limithook.Decl{
+		Name: "limit.Concurrency", Answers: []int{503}, Shed: true,
+		Kind: "limit.Concurrency", Limiter: l.name, Same: l,
+		Why: "the 503, the log and Stats name a limit by its Name, so the two could not be told apart",
+	})
 }
 
 // Stats returns the limiter's counts now. It takes the limiter's lock briefly and is for a gauge
 // scraped every few seconds, not for every request.
-func (l *ConcurrencyLimiter) Stats() ConcurrencyStats {
+func (l *Concurrency) Stats() ConcurrencyStats {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	s := l.st
@@ -241,7 +245,7 @@ const (
 // is woken by a token on ch after its state was set under the limiter's lock. It is pooled with
 // its channel and its timer, so a request that waits allocates nothing once the pool is warm.
 type waiter struct {
-	l          *ConcurrencyLimiter
+	l          *Concurrency
 	prev, next *waiter
 	ch         chan struct{} // capacity 1: at most one token, sent while the lock is held
 	state      uint8
@@ -252,7 +256,7 @@ type waiter struct {
 	expireFn   func()
 }
 
-func (l *ConcurrencyLimiter) getWaiter() *waiter {
+func (l *Concurrency) getWaiter() *waiter {
 	if w, _ := l.pool.Get().(*waiter); w != nil {
 		return w
 	}
@@ -287,7 +291,7 @@ func (w *waiter) expire() {
 }
 
 // push adds w at the tail of the list. l.mu is held.
-func (l *ConcurrencyLimiter) push(w *waiter) {
+func (l *Concurrency) push(w *waiter) {
 	w.prev, w.next = l.tail, nil
 	if l.tail != nil {
 		l.tail.next = w
@@ -300,7 +304,7 @@ func (l *ConcurrencyLimiter) push(w *waiter) {
 }
 
 // unlink removes w from the list. l.mu is held and w is in it.
-func (l *ConcurrencyLimiter) unlink(w *waiter) {
+func (l *Concurrency) unlink(w *waiter) {
 	if w.prev != nil {
 		w.prev.next = w.next
 	} else {
@@ -317,7 +321,7 @@ func (l *ConcurrencyLimiter) unlink(w *waiter) {
 }
 
 // bind remembers the app a request came from, so Shutdown can tell its waiting requests to go.
-func (l *ConcurrencyLimiter) bind(a *App) {
+func (l *Concurrency) bind(a *bites.App) {
 	l.mu.Lock()
 	known := l.bound.Load() == a
 	for _, o := range l.others {
@@ -334,21 +338,21 @@ func (l *ConcurrencyLimiter) bind(a *App) {
 	if known {
 		return
 	}
-	if a.limiters.add(l) {
+	if onShutdown(a, l.drain) {
 		l.drain() // the app was already sending its waiting requests away
 	}
-	a.log.Info("bites: concurrency limiter in use", "limiter", l.name, "limit", l.limit, "backlog", l.backlog, "max_wait", l.maxWait)
+	loggerOf(a).Info("bites: concurrency limiter in use", "limiter", l.name, "limit", l.limit, "backlog", l.backlog, "max_wait", l.maxWait)
 }
 
-func (l *ConcurrencyLimiter) serve(ctx context.Context, req Request, next Next) (Response, error) {
-	a := req.run.a
+func (l *Concurrency) serve(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+	a := appOf(req)
 	if l.bound.Load() != a {
 		l.bind(a)
 	}
 	if !l.tryAcquire() {
 		l.mu.Lock()
 		if err := l.wait(ctx, req, a); err != nil {
-			return Response{}, err
+			return bites.Response{}, err
 		}
 	}
 	defer l.release()
@@ -357,7 +361,7 @@ func (l *ConcurrencyLimiter) serve(ctx context.Context, req Request, next Next) 
 
 // tryAcquire takes a slot if one is free and nobody is waiting for it, which is what keeps a
 // request that arrives late from passing those that arrived first.
-func (l *ConcurrencyLimiter) tryAcquire() bool {
+func (l *Concurrency) tryAcquire() bool {
 	for {
 		s := l.state.Load()
 		if s>>32 != 0 || int(uint32(s)) >= l.limit {
@@ -371,7 +375,8 @@ func (l *ConcurrencyLimiter) tryAcquire() bool {
 
 // wait is the slow path: no slot is free. It is called with l.mu held and returns without it. It
 // returns nil when the caller holds a slot, and the error to answer with when it does not.
-func (l *ConcurrencyLimiter) wait(ctx context.Context, req Request, a *App) error {
+func (l *Concurrency) wait(ctx context.Context, req bites.Request, a *bites.App) error {
+	clk := a.Clock()
 	var w *waiter
 	for {
 		st := l.state.Load()
@@ -400,7 +405,7 @@ func (l *ConcurrencyLimiter) wait(ctx context.Context, req Request, a *App) erro
 		// waiter nobody hands a slot to.
 		w = l.getWaiter()
 		w.state = wWaiting
-		w.at = a.clk.Now().UnixNano()
+		w.at = clk.Now().UnixNano()
 		l.push(w) // adds one to the waiting half
 		if st2 := l.state.Load(); uint32(st2) < uint32(l.limit) {
 			// A slot was released between the read and the push: it has not been handed to the
@@ -414,7 +419,7 @@ func (l *ConcurrencyLimiter) wait(ctx context.Context, req Request, a *App) erro
 	l.st.Queued++
 	l.mu.Unlock()
 
-	w.arm(a.clk, l.maxWait)
+	w.arm(clk, l.maxWait)
 	select {
 	case <-w.ch:
 	case <-ctx.Done():
@@ -440,7 +445,7 @@ func (l *ConcurrencyLimiter) wait(ctx context.Context, req Request, a *App) erro
 		l.st.Left++
 		err = l.shedErrs[shedReasonLeft]
 	case wGranted:
-		lag = time.Duration(a.clk.Now().UnixNano() - w.at)
+		lag = time.Duration(clk.Now().UnixNano() - w.at)
 		l.st.Waited++
 		l.st.WaitTotal += lag
 	case wTimedOut:
@@ -465,7 +470,7 @@ func (l *ConcurrencyLimiter) wait(ctx context.Context, req Request, a *App) erro
 // since the state it set is the one that was read. A timer that fired just as a slot was granted
 // may still be about to run, and would act on whatever request the waiter served next, so that
 // waiter is left to the garbage collector.
-func (l *ConcurrencyLimiter) finish(w *waiter) {
+func (l *Concurrency) finish(w *waiter) {
 	if w.timer.Stop() || w.state == wTimedOut {
 		select {
 		case <-w.ch:
@@ -477,7 +482,7 @@ func (l *ConcurrencyLimiter) finish(w *waiter) {
 
 // release gives the request's slot back: to the head of the backlog if there is one, as it frees,
 // or to nobody. With an empty backlog it is one compare-and-swap.
-func (l *ConcurrencyLimiter) release() {
+func (l *Concurrency) release() {
 	for {
 		s := l.state.Load()
 		if s>>32 != 0 {
@@ -494,7 +499,7 @@ func (l *ConcurrencyLimiter) release() {
 
 // handOnLocked passes one slot, which the caller holds, to the first waiter, or frees it. The
 // list and the waiting half of state only change under mu, so a waiter seen there stays.
-func (l *ConcurrencyLimiter) handOnLocked() {
+func (l *Concurrency) handOnLocked() {
 	if w := l.head; w != nil {
 		l.unlink(w) // the running half stays: the slot is the waiter's now
 		w.state = wGranted
@@ -506,7 +511,7 @@ func (l *ConcurrencyLimiter) handOnLocked() {
 
 // drain tells every waiting request to go, as Shutdown starts, and refuses a request that would
 // have to wait from now on: the instance is leaving and a client may retry on another.
-func (l *ConcurrencyLimiter) drain() {
+func (l *Concurrency) drain() {
 	l.mu.Lock()
 	l.draining = true
 	for w := l.head; w != nil; w = l.head {
@@ -531,9 +536,9 @@ type shedLine struct {
 // first refusal says so, and after it at most one line a second says how many there were since,
 // so an overload is told once a second and not once a request. l.mu is held; the caller writes
 // the line after releasing it.
-func (l *ConcurrencyLimiter) shedLocked(a *App, reason int) (shedLine, error) {
+func (l *Concurrency) shedLocked(a *bites.App, reason int) (shedLine, error) {
 	l.shedSince++
-	now := a.clk.Now().UnixNano()
+	now := a.Clock().Now().UnixNano()
 	if l.lastShed != 0 && now-l.lastShed < int64(shedLogInterval) {
 		return shedLine{}, l.shedErrs[reason]
 	}
@@ -548,38 +553,12 @@ func (l *ConcurrencyLimiter) shedLocked(a *App, reason int) (shedLine, error) {
 var shedReasons = [shedReasonsCount]string{"backlog full", "waited the whole MaxWait", "shutting down", "context ended"}
 
 // logShed writes the line that says the limiter is refusing requests.
-func (l *ConcurrencyLimiter) logShed(a *App, req Request, line shedLine) {
+func (l *Concurrency) logShed(a *bites.App, req bites.Request, line shedLine) {
 	if !line.due {
 		return
 	}
-	a.log.Warn("bites: load shed: a concurrency limit is refusing requests with 503",
+	loggerOf(a).Warn("bites: load shed: a concurrency limit is refusing requests with 503",
 		"limiter", l.name, "reason", shedReasons[line.reason], "shed", line.n, "since_last_line", line.since,
 		"running", line.running, "waiting", line.waiting, "limit", l.limit, "backlog", l.backlog, "max_wait", l.maxWait,
 		"method", req.Method(), "path", req.Path(), "request_id", req.RequestID())
-}
-
-// limiterSet is the limiters an app has seen, so Shutdown can tell their waiting requests to go.
-type limiterSet struct {
-	mu      sync.Mutex
-	list    []*ConcurrencyLimiter
-	drained bool
-}
-
-// add records l and reports whether the app has already drained its limiters.
-func (s *limiterSet) add(l *ConcurrencyLimiter) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.list = append(s.list, l)
-	return s.drained
-}
-
-// drain refuses the requests waiting behind every limiter the app has seen.
-func (s *limiterSet) drain() {
-	s.mu.Lock()
-	s.drained = true
-	list := append([]*ConcurrencyLimiter(nil), s.list...)
-	s.mu.Unlock()
-	for _, l := range list {
-		l.drain()
-	}
 }

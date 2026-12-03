@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 )
 
@@ -41,15 +42,29 @@ var pkgDir = func() string {
 	return filepath.Dir(file)
 }()
 
-// callerWhere is "file.go:line" of the first frame outside this package's own non-test files:
-// the application's call to Get or Group, however many generic wrappers sit between.
+// firstPartyDirs are the directories of the first-party middleware packages that refuse through
+// internal/mwhook, whose frames are the framework's too.
+var firstPartyDirs = []string{filepath.Join(pkgDir, "idempotency")}
+
+// frameworkFile reports whether file is one of the framework's own non-test files.
+func frameworkFile(file string) bool {
+	if strings.HasSuffix(file, "_test.go") {
+		return false
+	}
+	dir := filepath.Dir(file)
+	return dir == pkgDir || slices.Contains(firstPartyDirs, dir)
+}
+
+// callerWhere is "file.go:line" of the first frame outside this package's own non-test files
+// and those of the first-party middleware packages: the application's call to Get, Group or
+// idempotency.New, however many generic wrappers sit between.
 func callerWhere() string {
 	var pcs [16]uintptr
 	n := runtime.Callers(2, pcs[:])
 	frames := runtime.CallersFrames(pcs[:n])
 	for {
 		f, more := frames.Next()
-		if f.File != "" && !(filepath.Dir(f.File) == pkgDir && !strings.HasSuffix(f.File, "_test.go")) {
+		if f.File != "" && !frameworkFile(f.File) {
 			return fmt.Sprintf("%s:%d", filepath.Base(f.File), f.Line)
 		}
 		if !more {

@@ -1,10 +1,12 @@
-# The slots and the backlog of a ConcurrencyLimiter
+# The slots and the backlog of a concurrency limiter
 
-**ConcurrencyLimiter.tla models the requests of one `ConcurrencyLimiter` taking a slot, waiting in its backlog, timing out, leaving, being handed a slot and being sent away by Shutdown, so that no more than `Limit` run, no slot is lost, no waiter is woken for what it did not wait for, and every request that arrived runs or ends ([ADR 0091](../../docs/adr/0091-a-concurrency-limiter-bounds-the-requests-running-queues-a-few-and-answers-the-rest-503.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
+**ConcurrencyLimiter.tla models the requests of one `limit.Concurrency` taking a slot, waiting in its backlog, timing out, leaving, being handed a slot and being sent away by Shutdown, so that no more than `Limit` run, no slot is lost, no waiter is woken for what it did not wait for, and every request that arrived runs or ends ([ADR 0091](../../docs/adr/0091-a-concurrency-limiter-bounds-the-requests-running-queues-a-few-and-answers-the-rest-503.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 2154dd8 (2026-12-03)
+Last verified against the code: e0aa12a (2026-12-03)
 
-Sources: `concurrency.go` (ConcurrencyLimiter.serve, ConcurrencyLimiter.tryAcquire, ConcurrencyLimiter.wait, ConcurrencyLimiter.finish, ConcurrencyLimiter.release, ConcurrencyLimiter.handOnLocked, ConcurrencyLimiter.drain, ConcurrencyLimiter.push, ConcurrencyLimiter.unlink, ConcurrencyLimiter.getWaiter, waiter.arm, waiter.expire)
+The limiter moved from the root package to `bites/limit` with the API redesign (ADR 0091), renamed from `ConcurrencyLimiter` to `limit.Concurrency`, and the code was read again for that change against every step of the model: what moved is its reach to the app (the app of a request, its clock, its logger and Shutdown's drain, now through `internal/limithook`), not the slots, the backlog or their guards.
+
+Sources: `limit/concurrency.go` (Concurrency.serve, Concurrency.tryAcquire, Concurrency.wait, Concurrency.finish, Concurrency.release, Concurrency.handOnLocked, Concurrency.drain, Concurrency.push, Concurrency.unlink, Concurrency.getWaiter, waiter.arm, waiter.expire)
 
 ## What it models
 
@@ -92,24 +94,24 @@ Two are races:
 
 ## Conformance
 
-`conform_test.go` drives the real limiter behind a real app on `bitetest` connections, records after each step the fields of `ConcurrencyLimiter.Stats` as the model's variables (`Running`, `Waiting`, `Queued`, `Waited`, `ShedFull`, `ShedWait`, `ShedShutdown` as `shedDrain`, `Left`), and checks the recording with `everystate conform` against the configuration with its plants TRUE. A step no count shows (a request's lock, join or wake) is hidden; up to eight may happen before each observation. It uses only what the core exports: a handler held on a channel per request, `bitetest.Clock` moved by `WithClock`, a client that closes its connection to end a context, `App.Shutdown` for the drain, and `Stats`.
+`conform_test.go` drives the real limiter behind a real app on `bitetest` connections, records after each step the fields of `Concurrency.Stats` as the model's variables (`Running`, `Waiting`, `Queued`, `Waited`, `ShedFull`, `ShedWait`, `ShedShutdown` as `shedDrain`, `Left`), and checks the recording with `everystate conform` against the configuration with its plants TRUE. A step no count shows (a request's lock, join or wake) is hidden; up to eight may happen before each observation. It uses only what the core exports: a handler held on a channel per request, `bitetest.Clock` moved by `WithClock`, a client that closes its connection to end a context, `App.Shutdown` for the drain, and `Stats`.
 
 - `TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug` plays the model's shortest run for each plant it can (arrivals, releases, cancel, expiry of the head, drain). Where the code refuses a step the planted model takes (the model's second request runs beside the first, the code queues it), it records what the code did. `RecheckAfterPush` needs a step inside one locked section: the app's clock calls a function the first time `wait` reads the time (after the look at the running count, before the join, lock held), and it finishes the running request there.
 - `TestTheCodeFollowsTheModelInSeededRandomOrders` takes up to 14 random steps (arrive, arrive racing a release, release, cancel, expire, drain) from 12 seeds for each of the four configurations.
 - The recording holds counts, not which request is which, so it cannot show the backlog's order: `TestRequestsOverTheLimitWaitAndRunInTheOrderTheyArrived` does.
 
-Five plants have a step no outside order reaches, so a test of the core (`concurrency_race_internal_test.go`) plays it: it takes the limiter's lock itself (`HandOnWhenCancelled`, `ExpireChecksState`) or calls `drain` or `finish` on a hand-built state (`DrainRefuses`, `PoolGuard`, `DrainToken`), as `pgmigrate-run` does with a transaction it holds open:
+Five plants have a step no outside order reaches, so a test of package limit (`limit/concurrency_race_internal_test.go`) plays it: it takes the limiter's lock itself (`HandOnWhenCancelled`, `ExpireChecksState`) or calls `drain` or `finish` on a hand-built state (`DrainRefuses`, `PoolGuard`, `DrainToken`), as `pgmigrate-run` does with a transaction it holds open:
 
 - `HandOnWhenCancelled`: the grant and the end of the context happen before the request takes the lock. The test plays the slot holder, takes `mu`, hands the slot to the waiter, moves the clock past a `Timeout` outside the limiter, and unlocks.
 - `ExpireChecksState`: the test calls `waiter.expire` after the hand-over, with the request's wake waiting for the lock beside it.
 - `PoolGuard`, `DrainToken`: the test calls `finish`, with no lock held, on a waiter whose stub timer reports that it fired, and on one that holds a token.
 - `DrainRefuses`: a request after Shutdown cannot reach an app that stopped accepting, so the test calls `drain` (which locks inside) and then sends the request.
 
-The other seven plants are held by the conformance run and by a bounded test of the core each (`concurrency_guards_test.go`, `concurrency_test.go`).
+The other seven plants are held by the conformance run and by a bounded test of package limit each (`limit/concurrency_guards_test.go`, `limit/concurrency_test.go`).
 
 ## Mutations
 
-`mutations.json` takes each guard out of `concurrency.go`, and the test it names must then fail. Each test is bounded in real time, so a limiter without its guard fails instead of waiting on a clock nobody moves. `BacklogGuard` and `DrainRefuses` each remove one half of the same condition in `wait`, `if l.draining || l.waiting >= l.backlog {`: the first the backlog test, the second `l.draining`.
+`mutations.json` takes each guard out of `limit/concurrency.go`, and the test it names must then fail. Each test is bounded in real time, so a limiter without its guard fails instead of waiting on a clock nobody moves. `BacklogGuard` and `DrainRefuses` each remove one half of the same condition in `wait`, `if l.draining || l.waiting >= l.backlog {`: the first the backlog test, the second `l.draining`.
 
 | Plant | Test that fails |
 |---|---|

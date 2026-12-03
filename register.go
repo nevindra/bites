@@ -326,7 +326,7 @@ func (a *App) eachBuiltin(rt *route, builtin, path, label, where string, opts []
 	if len(cfg.each) > 0 {
 		cfg.addEach(info, label, where)
 	}
-	if err := a.bindMiddleware(cfg.mw); err != nil {
+	if err := a.bindMiddleware(cfg.mw, where); err != nil {
 		panic(registrationFailure(label, err, where))
 	}
 	if err := cfg.statesPolicy(howBuiltin); err != nil {
@@ -760,7 +760,7 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 	if err := checkOnRoute(cfg.mw, in, out); err != nil {
 		fail(err)
 	}
-	if err := a.bindMiddleware(cfg.mw); err != nil {
+	if err := a.bindMiddleware(cfg.mw, where); err != nil {
 		fail(err)
 	}
 	// Checked last, so a route with another mistake is refused for that one first (ADR 0102).

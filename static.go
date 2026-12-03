@@ -230,7 +230,7 @@ func registerStatic(a *App, outer, prefix string, s Static, opts []RouteOption, 
 	a.methods["GET"] = true
 	st.rt = rt
 	rt.serve = st.serve
-	if err := a.bindMiddleware(cfg.mw); err != nil {
+	if err := a.bindMiddleware(cfg.mw, where); err != nil {
 		panic(registrationFailure(label, err, where))
 	}
 	if err := cfg.statesPolicy(howRoute); err != nil {

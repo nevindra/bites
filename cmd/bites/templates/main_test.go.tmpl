@@ -59,7 +59,7 @@ func runTests(m *testing.M) int {
 		return 1
 	}
 	defer pool.Close()
-	if err := pgmigrate.Run(ctx, pool, migrations(), pgjobs.New(pgjobs.Options{DB: pool}).Migrations()[[if .Auth]], pgsession.New(pgsession.Options{DB: pool}).Migrations(), pgratelimit.New(pgratelimit.Options{Pool: pool}).Migrations()[[end]]); err != nil {
+	if err := pgmigrate.Run(ctx, pool, migrations(), pgjobs.New(pgjobs.Options{DB: pool}).Migrations()[[if .Auth]], pgsession.New(pgsession.Options{DB: pool}).Migrations(), pgratelimit.New(pgratelimit.Options{DB: pool}).Migrations()[[end]]); err != nil {
 		fmt.Fprintln(os.Stderr, "the migrations:", err)
 		return 1
 	}

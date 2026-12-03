@@ -66,7 +66,7 @@ n, err := c.Increment(ctx, "api:"+userID, 1, time.Minute)
 if n > 100 { /* over the limit */ }
 ```
 
-The window opens at the first increment and the next ones do not move its end. Read the number with `cache.Get[int64]`. For limiting requests, a [`RateLimiter`](./security.md) is the tool; a counter is for what it does not cover.
+The window opens at the first increment and the next ones do not move its end. Read the number with `cache.Get[int64]`. For limiting requests, a [`limit.Rate`](./security.md#limiting-requests) is the tool; a counter is for what it does not cover.
 
 ## Hold a lock
 

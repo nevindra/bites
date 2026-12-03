@@ -11,6 +11,8 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/idempotency"
+	"github.com/nevindra/bites/limit"
 )
 
 func corsApp(o bites.CORSOptions) func(*bites.App) {
@@ -452,8 +454,8 @@ func TestAPanicInAMiddlewareOutsideCORSIsA500WithNoCORSHeadersBecauseNothingWasD
 }
 
 func TestAPanicOnARouteBehindALimiterAndIdempotencyCarriesTheCORSHeadersAndGivesBackTheSlotAndTheKey(t *testing.T) {
-	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "writes", Limit: 1, NoBacklog: true})
-	idem := bites.NewIdempotency(bites.IdempotencyOptions{})
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "writes", Limit: 1, NoBacklog: true})
+	idem := idempotency.New(idempotency.Options{})
 	var calls atomic.Int64
 	srv := start(t, func(app *bites.App) {
 		app.Use(bites.CORS(appOrigin))
@@ -462,7 +464,7 @@ func TestAPanicOnARouteBehindALimiterAndIdempotencyCarriesTheCORSHeadersAndGives
 				panic("boom")
 			}
 			return "ok", nil
-		}, bites.Use(lim.Middleware(), idem.Middleware()))
+		}, bites.Use(lim, idem))
 	})
 	r := from("http://localhost:5173", "POST", "/p", "Idempotency-Key", "k")
 	got := srv.Do(r)

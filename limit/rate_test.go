@@ -1,4 +1,4 @@
-package bites_test
+package limit_test
 
 import (
 	"context"
@@ -12,6 +12,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/limit"
 )
 
 // limited serves GET /users/{id} behind register's limiter, on a clock the test moves.
@@ -25,12 +26,12 @@ func limited(t *testing.T, register func(app *bites.App), opts ...bites.Option) 
 	return bitetest.Start(t, app), clk
 }
 
-func perMinute(n int) bites.RateLimitOptions {
-	return bites.RateLimitOptions{Limit: n, Period: time.Minute}
+func perMinute(n int) limit.RateOptions {
+	return limit.RateOptions{Name: "default", Limit: n, Period: time.Minute}
 }
 
 func TestAKeyMayMakeItsBurstAndTheNextRequestIsA429WithRetryAfter(t *testing.T) {
-	srv, _ := limited(t, func(app *bites.App) { app.Use(bites.NewRateLimiter(perMinute(3)).Middleware()) })
+	srv, _ := limited(t, func(app *bites.App) { app.Use(limit.NewRate(perMinute(3))) })
 	for i, want := range []string{`"default";r=2;t=20`, `"default";r=1;t=40`, `"default";r=0;t=60`} {
 		r := srv.Do(req("GET", "/users/7"))
 		if r.Status != 200 || r.Get("ratelimit") != want || r.Get("ratelimit-policy") != `"default";q=3;w=60` {
@@ -45,7 +46,7 @@ func TestAKeyMayMakeItsBurstAndTheNextRequestIsA429WithRetryAfter(t *testing.T) 
 }
 
 func TestABucketEarnsARequestBackEveryPeriodOverLimit(t *testing.T) {
-	srv, clk := limited(t, func(app *bites.App) { app.Use(bites.NewRateLimiter(perMinute(2)).Middleware()) })
+	srv, clk := limited(t, func(app *bites.App) { app.Use(limit.NewRate(perMinute(2))) })
 	srv.Do(req("GET", "/users/7"))
 	srv.Do(req("GET", "/users/7"))
 	if r := srv.Do(req("GET", "/users/7")); r.Status != 429 {
@@ -62,7 +63,7 @@ func TestABucketEarnsARequestBackEveryPeriodOverLimit(t *testing.T) {
 }
 
 func TestEachClientAddressHasItsOwnBucketAndAnIPv6ClientIsKeyedByItsSlash64(t *testing.T) {
-	srv, _ := limited(t, func(app *bites.App) { app.Use(bites.NewRateLimiter(perMinute(1)).Middleware()) })
+	srv, _ := limited(t, func(app *bites.App) { app.Use(limit.NewRate(perMinute(1))) })
 	at := func(remote string) int {
 		return srv.Do(bitetest.Request{Method: "GET", Target: "/users/7", Remote: remote}).Status
 	}
@@ -75,7 +76,7 @@ func TestEachClientAddressHasItsOwnBucketAndAnIPv6ClientIsKeyedByItsSlash64(t *t
 }
 
 func TestAClientCannotRotateItsBucketWithAForwardedForHeader(t *testing.T) {
-	srv, _ := limited(t, func(app *bites.App) { app.Use(bites.NewRateLimiter(perMinute(1)).Middleware()) },
+	srv, _ := limited(t, func(app *bites.App) { app.Use(limit.NewRate(perMinute(1))) },
 		bites.WithTrustedProxies(bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}))
 	direct := func(xff string) int {
 		return srv.Do(bitetest.Request{Method: "GET", Target: "/users/7", Header: map[string][]string{"X-Forwarded-For": {xff}}}).Status
@@ -95,7 +96,7 @@ func TestAKeyFunctionChoosesTheBucket(t *testing.T) {
 	srv, _ := limited(t, func(app *bites.App) {
 		o := perMinute(1)
 		o.Key = func(req bites.Request) string { return req.Header("X-Tenant") }
-		app.Use(bites.NewRateLimiter(o).Middleware())
+		app.Use(limit.NewRate(o))
 	})
 	tenant := func(name string) int {
 		return srv.Do(bitetest.Request{Method: "GET", Target: "/users/7", Header: map[string][]string{"X-Tenant": {name}}}).Status
@@ -111,7 +112,7 @@ func TestAKeyFunctionChoosesTheBucket(t *testing.T) {
 type Account struct{ ID string }
 
 func TestALimitPerUserIsAllowCalledByTheProviderThatKnowsTheUser(t *testing.T) {
-	perUser := bites.NewRateLimiter(perMinute(1))
+	perUser := limit.NewRate(perMinute(1))
 	srv, _ := limited(t, func(app *bites.App) {
 		app.Provide(func(ctx context.Context, req bites.Request, _ struct{}) (Account, error) {
 			id := req.Header("X-User")
@@ -140,7 +141,7 @@ func TestALimitPerUserIsAllowCalledByTheProviderThatKnowsTheUser(t *testing.T) {
 type signIn struct{ Email string }
 
 func TestAHandlerLimitsByAKeyFromTheBodyWithAllowOnTheAppsClock(t *testing.T) {
-	perEmail := bites.NewRateLimiter(perMinute(1))
+	perEmail := limit.NewRate(perMinute(1))
 	srv, clk := limited(t, func(app *bites.App) {
 		app.Post("/sign-in", func(ctx context.Context, in struct{ Body signIn }) (bites.NoContent, error) {
 			return bites.NoContent{}, perEmail.Allow(ctx, in.Body.Email)
@@ -170,32 +171,62 @@ type fakeStore struct {
 	err  error
 }
 
-func (f *fakeStore) Take(_ context.Context, key string, _ time.Time, burst int, interval time.Duration) (bites.RateLimitDecision, error) {
+func (f *fakeStore) Take(_ context.Context, t limit.Take) (limit.Decision, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.keys = append(f.keys, key)
+	f.keys = append(f.keys, t.Limiter+"|"+t.Key)
 	if f.err != nil {
-		return bites.RateLimitDecision{}, f.err
+		return limit.Decision{}, f.err
 	}
-	return bites.RateLimitDecision{Allowed: true, Remaining: burst - 1, Reset: interval}, nil
+	return limit.Decision{Allowed: true, Remaining: t.Burst - 1, Reset: t.Interval}, nil
 }
 
-func TestASharedStoreIsGivenTheKeyAndItsErrorIsA500(t *testing.T) {
+func TestASharedStoreIsGivenTheLimitersNameAndTheKeyAndItsErrorIsA500(t *testing.T) {
 	st := &fakeStore{}
 	srv, _ := limited(t, func(app *bites.App) {
 		o := perMinute(10)
 		o.Store = st
-		app.Use(bites.NewRateLimiter(o).Middleware())
+		app.Use(limit.NewRate(o))
 	})
 	srv.Do(req("GET", "/users/7"))
 	srv.Do(bitetest.Request{Method: "GET", Target: "/users/7", Remote: "[2001:db8:1:2::5]:1"})
-	if len(st.keys) != 2 || st.keys[0] != "203.0.113.9" || st.keys[1] != "2001:db8:1:2::/64" {
+	if len(st.keys) != 2 || st.keys[0] != "default|203.0.113.9" || st.keys[1] != "default|2001:db8:1:2::/64" {
 		t.Fatalf("keys %q", st.keys)
 	}
 	st.err = errors.New("redis: connection refused")
 	wantProblem(t, srv.Do(req("GET", "/users/7")), 500, `{"title":"Internal Server Error","status":500}`)
 }
 
-func TestTheMemoryRateLimitStoreKeepsTheContractOfEveryRateLimitStore(t *testing.T) {
-	bitetest.TestRateLimitStore(t, func(*testing.T) bites.RateLimitStore { return bites.MemoryRateLimitStore() })
+func TestTheMemoryStoreKeepsTheContractOfEveryStore(t *testing.T) {
+	bitetest.TestRateLimitStore(t, func(*testing.T) limit.Store { return limit.MemoryStore() })
+}
+
+func TestOneRateGivenToTheAppAGroupAndARouteIsOneSharedLimitAndNotTwoOfOneName(t *testing.T) {
+	shared := limit.NewRate(perMinute(2))
+	wrapped := bites.Wrap(shared, func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		return shared.Serve(ctx, req, next)
+	})
+	srv, _ := limited(t, func(app *bites.App) {
+		g := app.Group("/g", bites.Use(shared))
+		g.Get("/a/{id}", getUser)
+		app.Get("/b/{id}", getUser, bites.Use(wrapped))
+	})
+	if a, b := srv.Do(req("GET", "/g/a/1")).Status, srv.Do(req("GET", "/b/1")).Status; a != 200 || b != 200 {
+		t.Fatalf("%d %d", a, b)
+	}
+	if r := srv.Do(req("GET", "/g/a/1")); r.Status != 429 {
+		t.Fatalf("the third request across the two scopes of one limit was %d, want 429", r.Status)
+	}
+}
+
+func TestARateUsedOnlyThroughAllowIsNotSeenByRegistrationSoItsNameIsNotChecked(t *testing.T) {
+	// Allow runs inside a Provider or a handler, which Registration does not run: a Rate that is
+	// never given with Use cannot be compared with the ones that are (ADR 0055).
+	quiet := limit.NewRate(perMinute(1))
+	limited(t, func(app *bites.App) {
+		app.Use(limit.NewRate(perMinute(5)))
+		app.Post("/sign-in", func(ctx context.Context, in struct{ Body signIn }) (bites.NoContent, error) {
+			return bites.NoContent{}, quiet.Allow(ctx, in.Body.Email)
+		})
+	})
 }

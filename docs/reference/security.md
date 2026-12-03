@@ -1,17 +1,17 @@
 # Security
 
-**The security middleware and Providers: `SecurityHeaders`, the auth Providers `BearerAuth`, `BasicAuth`, `APIKeyAuth`, `CustomAuth` and `AnyAuth`, the `RateLimiter`, `Session` and its `Sessions`, `CSRF`, signed URLs with `Signer` and `SignedBy`, and sealed values with `Sealer`.**
+**The security middleware and Providers: `SecurityHeaders`, the auth Providers `BearerAuth`, `BasicAuth`, `APIKeyAuth`, `CustomAuth` and `AnyAuth`, `Session` and its `Sessions`, `CSRF`, signed URLs with `Signer` and `SignedBy`, and sealed values with `Sealer`.**
 
 **Guide:** [security](../guide/security.md) · **Design:** [security](../design/security.md)
 
 Each is a constructor in the root package that refuses a configuration that cannot work with a `RegistrationError` naming the constructor, the field and the line it was called from ([ADR 0032](../adr/0032-four-first-party-middleware.md)). The client's address and scheme they rely on are [`Request.ClientAddr`](./middleware.md#requestclientaddr) and [`Request.Scheme`](./middleware.md#requestscheme), behind the proxies of [`WithTrustedProxies`](./app.md#withtrustedproxies). A refused request is a problem+json answer like any other, carrying the request id ([errors](./errors.md)).
 
-The order, outermost first: `RequestID`, `CORS`, `SecurityHeaders`, the `RateLimiter` by address, `CSRF`; then the auth Providers, which run after every middleware, and where a limit per user is called.
+The order, outermost first: `RequestID`, `CORS`, `SecurityHeaders`, a [`limit.Rate`](./limit.md#limitrate) by address, `CSRF`; then the auth Providers, which run after every middleware, and where a limit per user is called.
 
 <!-- compiles: body -->
 ```go
-limiter := bites.NewRateLimiter(bites.RateLimitOptions{Limit: 600, Period: time.Minute})
-app.Use(bites.RequestID(), bites.SecurityHeaders(), limiter.Middleware(),
+perIP := limit.NewRate(limit.RateOptions{Name: "api", Limit: 600, Period: time.Minute})
+app.Use(bites.RequestID(), bites.SecurityHeaders(), perIP,
 	bites.CSRF(bites.CSRFOptions{Origins: []string{"https://app.example.com"}}))
 ```
 
@@ -236,91 +236,7 @@ ErrInvalidCredentials is what a verification function returns, wrapped or not, f
 
 ## Rate limiting
 
-### `NewRateLimiter`
-
-```go
-func NewRateLimiter(o RateLimitOptions) *RateLimiter
-```
-
-NewRateLimiter returns a token-bucket limiter. It panics when `Limit` or `Period` is not positive, `Period` is not whole seconds, the limit is more than one request a nanosecond, `Burst` or `MaxKeys` is negative, the bucket takes more than ten years to refill, `MaxKeys` is given with a `Store`, or `Name` is not up to 16 letters, digits, `-` or `_`.
-
-Decision: [ADR 0055](../adr/0055-rate-limiting-is-a-token-bucket-per-key-with-a-bounded-store.md).
-
-### `RateLimiter`
-
-```go
-type RateLimiter struct {
-	// unexported fields
-}
-```
-
-RateLimiter limits requests by key: a key may make `Burst` requests at once and earns one back every `Period/Limit`. One `RateLimiter` is one set of buckets, shared by every place it is used.
-
-### `RateLimiter.Middleware`
-
-```go
-func (l *RateLimiter) Middleware() Middleware
-```
-
-Middleware limits every request it sees by `RateLimitOptions.Key`, or by `Request.ClientAddr` when that is nil, an IPv6 client keyed by its /64. An allowed answer carries `RateLimit-Policy: "default";q=100;w=60` and `RateLimit: "default";r=57;t=3`; a request over the limit is a 429 problem+json with `Retry-After` and the same two headers, and goes no further. On the app it also counts 404s. With the in-memory store and the default key it allocates nothing for a key it holds. Every operation behind it, on the route, a group or the app, has a 429 in the API document ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)).
-
-### `RateLimiter.Allow`
-
-```go
-func (l *RateLimiter) Allow(ctx context.Context, key string) error
-```
-
-Allow spends one request of `key`'s bucket: nil when the request may go on, a 429 `*StatusError` with `Retry-After`, `RateLimit-Policy` and `RateLimit` when it may not, and the store's error when the store failed. `ctx` is the request's, or one derived from it, and the bucket is measured on the app's clock ([`Now`](./app.md#now)); on another context it is the real clock. A limit per user is the user's Provider calling it, since middleware runs before any Provider, and a limit by a key in the body (the email of a sign-in) is the handler calling it with `in.Body.Email` and returning its error:
-
-<!-- compiles: body -->
-```go
-perUser := bites.NewRateLimiter(bites.RateLimitOptions{Limit: 60, Period: time.Minute})
-app.Provide(func(ctx context.Context, req bites.Request, _ struct{}) (User, error) {
-	u := User{ID: 1} // authenticate first
-	return u, perUser.Allow(ctx, strconv.FormatInt(u.ID, 10))
-})
-```
-
-The API document cannot see a call inside a Provider or a handler, so give the routes [`ErrorStatuses(429)`](./openapi.md#errorstatuses): their 429 is then documented as the rate limit's answer, with its headers.
-
-### `RateLimitOptions`
-
-```go
-type RateLimitOptions struct {
-	Limit   int
-	Period  time.Duration
-	Burst   int
-	Key     func(Request) string
-	Store   RateLimitStore
-	MaxKeys int
-	Name    string
-}
-```
-
-RateLimitOptions configures `NewRateLimiter`. `Limit` requests a `Period` (whole seconds) are required. `Burst` is `Limit` when zero. `Key` replaces the client address for `Middleware`; a key of `""` is one bucket shared by every request that has it. `Store` is a shared store; without it the in-memory store holds at most `MaxKeys` keys (100,000 when zero, about 50 B each), dropping first the keys whose bucket is full again. `Name` is the policy's name in the headers, `default` when empty.
-
-### `RateLimitStore`
-
-```go
-type RateLimitStore interface {
-	Take(ctx context.Context, key string, now time.Time, burst int, interval time.Duration) (RateLimitDecision, error)
-}
-```
-
-RateLimitStore keeps buckets outside the process, so several instances share them. `Take` spends one request of `key`'s bucket of `burst` requests that earns one back every `interval`, atomically for a key. Its error is the answer (a 500): the limiter fails closed, and a store that should fail open returns `Allowed` and swallows its error. The key is the address as text, or its `/64` prefix for IPv6.
-
-### `RateLimitDecision`
-
-```go
-type RateLimitDecision struct {
-	Allowed    bool
-	Remaining  int
-	RetryAfter time.Duration
-	Reset      time.Duration
-}
-```
-
-RateLimitDecision is what a store answers: whether the request may go on, how many more the key may make now, how long until one is allowed when it is not, and how long until the bucket is full.
+The rate limiter is [`limit.Rate`](./limit.md#limitrate), in the core's package [`limit`](./limit.md), with its [`limit.Store`](./limit.md#limitstore) for a limit shared by several instances.
 
 ## Sessions
 

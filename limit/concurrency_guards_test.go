@@ -1,4 +1,4 @@
-package bites_test
+package limit_test
 
 import (
 	"runtime"
@@ -9,9 +9,10 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/limit"
 )
 
-// The guards of a ConcurrencyLimiter that specs/concurrency-limiter holds to its model (ADR 0096):
+// The guards of a Concurrency that specs/concurrency-limiter holds to its model (ADR 0096):
 // each test is bounded in real time, so a limiter with its guard taken out fails the test instead
 // of leaving a request waiting on a clock that never moves.
 
@@ -36,7 +37,7 @@ func inLimiterWait() bool {
 	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs)])
 	for {
 		f, more := frames.Next()
-		if strings.HasSuffix(f.Function, "(*ConcurrencyLimiter).wait") {
+		if strings.HasSuffix(f.Function, "(*Concurrency).wait") {
 			return true
 		}
 		if !more {
@@ -47,8 +48,8 @@ func inLimiterWait() bool {
 
 func TestARequestThatFindsLimitRunningWaitsInsteadOfRunningBesideThem(t *testing.T) {
 	rig := newLimiterRig()
-	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "reports", Limit: 2, Backlog: 2, MaxWait: time.Minute})
-	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim.Middleware())) })
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 2, Backlog: 2, MaxWait: time.Minute})
+	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim)) })
 	var chs []<-chan bitetest.Response
 	for range 3 {
 		chs = append(chs, doAsync(srv, req("GET", "/r")))
@@ -70,8 +71,8 @@ func TestARequestThatFindsLimitRunningWaitsInsteadOfRunningBesideThem(t *testing
 
 func TestARequestThatFindsTheBacklogFullIsRefusedAtOnceAndNeverJoinsIt(t *testing.T) {
 	rig := newLimiterRig()
-	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 1, MaxWait: time.Minute})
-	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim.Middleware())) })
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 1, MaxWait: time.Minute})
+	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim)) })
 	running := doAsync(srv, req("GET", "/r"))
 	<-rig.entered
 	waiting := doAsync(srv, req("GET", "/r"))
@@ -92,8 +93,8 @@ func TestARequestThatFindsTheBacklogFullIsRefusedAtOnceAndNeverJoinsIt(t *testin
 
 func TestARunningRequestThatEndsWithAWaiterHandsItsSlotToTheWaiterAtOnce(t *testing.T) {
 	rig := newLimiterRig()
-	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 2, MaxWait: time.Minute})
-	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim.Middleware())) })
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 2, MaxWait: time.Minute})
+	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim)) })
 	first := doAsync(srv, req("GET", "/r?id=a"))
 	<-rig.entered
 	second := doAsync(srv, req("GET", "/r?id=b"))
@@ -121,8 +122,8 @@ func TestARunningRequestThatEndsWithAWaiterHandsItsSlotToTheWaiterAtOnce(t *test
 func TestARequestThatFindsItsSlotFreedBetweenItsLookAndItsJoinTakesTheSlotInsteadOfWaitingForOne(t *testing.T) {
 	rig := newLimiterRig()
 	clk := &hookClock{Clock: bitetest.NewClock()}
-	lim := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 1, MaxWait: time.Minute})
-	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim.Middleware())) }, bites.WithClock(clk))
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 1, MaxWait: time.Minute})
+	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim)) }, bites.WithClock(clk))
 	first := doAsync(srv, req("GET", "/r?id=a"))
 	<-rig.entered
 	firstDone := make(chan bitetest.Response, 1)

@@ -94,7 +94,7 @@ In the order the guide teaches them. Each row is one guide page and the referenc
 
 | Topic | Reference | Design |
 |---|---|---|
-| [Limits and timeouts](./guide/limits.md) | [`Limits`, route options](./reference/app.md) | [Limits](./design/limits.md) |
+| [Limits and timeouts](./guide/limits.md) | [`Limits`, route options](./reference/app.md), [`limit`](./reference/limit.md) | [Limits](./design/limits.md) |
 | [Deploying](./guide/deploying.md) | [`App.Listen`, `App.Shutdown`, options](./reference/app.md) | [The engine](./design/engine.md) |
 | [Background jobs](./guide/background-jobs.md) | [`pgjobs`](./reference/pgjobs.md) | [The engine](./design/engine.md) |
 | [Caching and locks](./guide/caching.md) | [`cache`](./reference/cache.md), [`pgcache`](./reference/pgcache.md), [`rediscache`](./reference/rediscache.md) | [Caching](./design/caching.md) |

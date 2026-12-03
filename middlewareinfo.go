@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+
+	"github.com/nevindra/bites/internal/mwhook"
 )
 
 // How a Middleware states what Registration must know about it (ADR 0022): a MiddlewareInfo, read
@@ -41,7 +43,7 @@ type Describer interface {
 // nothing, as a Middleware that is not a Describer does; any other needs a Name, or the middleware
 // is refused where it is given.
 type MiddlewareInfo struct {
-	// Name names the middleware in a refusal ("RateLimiter", "audit"). It is required as soon as
+	// Name names the middleware in a refusal ("limit.Rate", "audit"). It is required as soon as
 	// anything else is declared.
 	Name string
 
@@ -57,14 +59,19 @@ type MiddlewareInfo struct {
 	Place Placement
 
 	// What only a first-party middleware declares: each reaches the chain's state or the route's
-	// plan, which a middleware outside this package cannot (ADR 0022, ADR 0032).
-	room       int                                     // bytes it writes in the request's slab, reserved at Registration so they cost no allocation
-	writesOnly bool                                    // Answers are only for methods other than GET, HEAD, OPTIONS and TRACE (CSRF)
-	shed       bool                                    // its 503 is the ServiceUnavailable answer, with Retry-After (ConcurrencyLimiter)
-	why        string                                  // why Place, said in the refusal
-	fix        string                                  // what to do instead, said in the refusal in place of the plain one
-	bind       func(a *App) error                      // a check against the app's own settings (CSRF reading the app's origins)
-	onRoute    func(in *inputPlan, out *outPlan) error // a check against each typed route it is on (Idempotency)
+	// plan, which a middleware outside this module cannot (ADR 0022, ADR 0032). The ones in a
+	// package of their own reach these fields through an internal package: idempotency declares
+	// why, methods and onRoute through internal/mwhook.Declarer, which infoOf reads, and the
+	// limiters of package limit set theirs through internal/limithook (limitdoor.go).
+	room       int                        // bytes it writes in the request's slab, reserved at Registration so they cost no allocation
+	writesOnly bool                       // Answers are only for methods other than GET, HEAD, OPTIONS and TRACE (CSRF)
+	methods    []string                   // Answers are only for these methods; nil is every method (idempotency: POST and PATCH)
+	shed       bool                       // its 503 is the ServiceUnavailable answer, with Retry-After (limit.Concurrency)
+	why        string                     // why Place, said in the refusal
+	fix        string                     // what to do instead, said in the refusal in place of the plain one
+	bind       func(a *App) error         // a check against the app's own settings (CSRF reading the app's origins)
+	onRoute    func(r mwhook.Route) error // a check against each typed route it is on (idempotency)
+	limit      *limitDecl                 // a limiter of package limit, whose name no other limiter the app can see may have
 }
 
 // Placement is where a Middleware may be given (MiddlewareInfo.Place).
@@ -77,7 +84,7 @@ const (
 	// answers a preflight, an OPTIONS request no route has).
 	AppOnly
 	// NotOnApp is a group or a route only (Use, Group.Use, UseEach), for a middleware that needs
-	// the route it runs for (Idempotency keeps an answer for each route).
+	// the route it runs for (bites/idempotency keeps an answer for each route).
 	NotOnApp
 )
 
@@ -145,12 +152,19 @@ func isNilMiddleware(m Middleware) bool {
 	return false
 }
 
-// infoOf is m's MiddlewareInfo, the zero one when m is not a Describer. Registration only.
+// infoOf is m's MiddlewareInfo, the zero one when m is not a Describer, with what a first-party
+// middleware of another package of this module declared through internal/mwhook. Registration
+// only.
 func infoOf(m Middleware) MiddlewareInfo {
-	if d, ok := m.(Describer); ok {
-		return d.Describe()
+	var d MiddlewareInfo
+	if x, ok := m.(Describer); ok {
+		d = x.Describe()
 	}
-	return MiddlewareInfo{}
+	if x, ok := m.(mwhook.Declarer); ok {
+		fp := x.FirstParty()
+		d.why, d.methods, d.onRoute = fp.Why, fp.Methods, fp.OnRoute
+	}
+	return d
 }
 
 // checkMiddleware is Registration's look at middleware number n given to a scope: it is not
@@ -202,8 +216,9 @@ func (d *MiddlewareInfo) misplaced(onApp bool) string {
 // docAnswer is a status a middleware on a route declared, as the API document states it.
 type docAnswer struct {
 	status     int
-	writesOnly bool // only on a method other than GET, HEAD, OPTIONS and TRACE
-	shed       bool // the ServiceUnavailable answer, with Retry-After
+	writesOnly bool     // only on a method other than GET, HEAD, OPTIONS and TRACE
+	methods    []string // only on these methods; nil is every method
+	shed       bool     // the ServiceUnavailable answer, with Retry-After
 }
 
 // declaredAnswers is what the middleware among mw declared they may answer (ADR 0069).
@@ -212,7 +227,7 @@ func declaredAnswers(mw []Middleware) []docAnswer {
 	for _, m := range mw {
 		d := infoOf(m)
 		for _, st := range d.Answers {
-			out = append(out, docAnswer{status: st, writesOnly: d.writesOnly, shed: d.shed && st == 503})
+			out = append(out, docAnswer{status: st, writesOnly: d.writesOnly, methods: d.methods, shed: d.shed && st == 503})
 		}
 	}
 	return out
@@ -220,9 +235,16 @@ func declaredAnswers(mw []Middleware) []docAnswer {
 
 // checkOnRoute runs the checks the middleware among mw declared against a typed route's plans.
 func checkOnRoute(mw []Middleware, in *inputPlan, out *outPlan) error {
+	r := mwhook.Route{WritesLater: out.wk >= wrapFile}
+	if in.body != nil {
+		switch in.body.kind {
+		case bodyUpload, bodyMultipart, bodyReader:
+			r.BodyInParts = true
+		}
+	}
 	for _, m := range mw {
 		if d := infoOf(m); d.onRoute != nil {
-			if err := d.onRoute(in, out); err != nil {
+			if err := d.onRoute(r); err != nil {
 				return err
 			}
 		}
@@ -231,9 +253,13 @@ func checkOnRoute(mw []Middleware, in *inputPlan, out *outPlan) error {
 }
 
 // bindMiddleware is Registration's look at the middleware a scope is given against the app's own
-// settings: a CSRF with no origins of its own reads the app's list (ADR 0057). It returns the
-// refusal, or nil.
-func (a *App) bindMiddleware(mw []Middleware) error {
+// settings: a CSRF with no origins of its own reads the app's list (ADR 0057), and a limiter's
+// name is one no other limiter the app was given has (ADR 0055). where is the line of the
+// registration that gives mw. It returns the refusal, or nil.
+func (a *App) bindMiddleware(mw []Middleware, where string) error {
+	if err := a.checkLimitNames(mw, where); err != nil {
+		return err
+	}
 	for _, m := range mw {
 		if d := infoOf(m); d.bind != nil {
 			if err := d.bind(a); err != nil {

@@ -163,8 +163,6 @@ func TestTheSecurityMiddlewareAndProvidersCostWhatTheirADRsSay(t *testing.T) {
 	})
 	csrfMW := CSRF(CSRFOptions{Origins: []string{"https://app.example.com"}})
 	const csrfTok = "q1w2e3r4t5y6u7i8o9p0a1s2d3f4g5h6j7k8l9z0x1c"
-	// A limit no request of the loop reaches, so every answer has the same length.
-	limiter := NewRateLimiter(RateLimitOptions{Limit: 1_000_000_000, Period: time.Second})
 	for _, tc := range []struct {
 		name, extra string
 		reg         func(a *App)
@@ -175,7 +173,6 @@ func TestTheSecurityMiddlewareAndProvidersCostWhatTheirADRsSay(t *testing.T) {
 			a.Use(SecurityHeaders(SecurityHeadersOptions{CrossOriginOpenerPolicy: "same-origin-allow-popups", CrossOriginEmbedderPolicy: "credentialless", CrossOriginResourcePolicy: "cross-origin"}))
 			a.Post("/users/{id}", budgetHandler)
 		}, 2},
-		{"RateLimiter, in memory, keyed by the client address", "", func(a *App) { a.Use(limiter.Middleware()); a.Post("/users/{id}", budgetHandler) }, 2},
 		{"BearerAuth, a token that verifies", "Authorization: Bearer " + token + "\r\n", func(a *App) { a.Provide(bearer); a.Post("/users/{id}", budgetAuthedHandler) }, 2},
 		{"CSRF, a POST from the same origin", "Cookie: s=1\r\nSec-Fetch-Site: same-origin\r\n", func(a *App) { a.Use(csrfMW); a.Post("/users/{id}", budgetHandler) }, 2},
 		{"CSRF, a POST with the token and no Origin", "Cookie: s=1; __Host-csrf=" + csrfTok + "\r\nX-CSRF-Token: " + csrfTok + "\r\n", func(a *App) { a.Use(csrfMW); a.Post("/users/{id}", budgetHandler) }, 2},
@@ -253,25 +250,8 @@ func TestASessionCostsTheAllocationsADR0056Names(t *testing.T) {
 	}
 }
 
-func TestTheWholeSecurityStackOnATypedPOSTStillAllocatesTwice(t *testing.T) {
-	if raceEnabled {
-		t.Skip("the race detector changes allocation counts")
-	}
-	const token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZGEifQ.c2lnbmF0dXJlLXNpZ25hdHVyZQ"
-	limiter := NewRateLimiter(RateLimitOptions{Limit: 1_000_000_000, Period: time.Second})
-	opts := []Option{WithTrustedProxies(TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}})}
-	c := memRigWith(t, opts, func(a *App) {
-		a.Use(RequestID(), SecurityHeaders(), limiter.Middleware(), CSRF(CSRFOptions{Origins: []string{"https://app.example.com"}}))
-		a.Provide(BearerAuth(func(_ context.Context, tok string) (budgetUser, error) { return budgetUser{ID: "ada"}, nil }))
-		a.Post("/users/{id}", budgetAuthedHandler)
-	})
-	extra := "X-Forwarded-For: 198.51.100.9\r\nX-Forwarded-Proto: https\r\nOrigin: https://app.example.com\r\nCookie: s=1\r\nAuthorization: Bearer " + token + "\r\n"
-	got := keepAlive(t, c, postWith("/users/42?expand=true&page=3", extra, typedBody), "HTTP/1.1 200 OK")
-	t.Logf("RequestID, SecurityHeaders with HSTS, RateLimiter, CSRF and BearerAuth behind a trusted proxy: %v allocations per request", got)
-	if got != 2 {
-		t.Fatalf("allocs/request = %v, want exactly 2", got)
-	}
-}
+// TestTheWholeSecurityStackOnATypedPOSTStillAllocatesTwice, with a limit.Rate in the stack, is in
+// limit/budget_test.go: package limit imports this one, so a test of this package cannot use it.
 
 func TestATypedRequestOverAPROXYProtocolConnectionStillAllocatesTwice(t *testing.T) {
 	if raceEnabled {

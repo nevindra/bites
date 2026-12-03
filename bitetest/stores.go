@@ -8,53 +8,64 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/internal/clock"
+	"github.com/nevindra/bites/limit"
 )
 
 // This file holds the conformance suites of the interfaces a module or an application implements:
-// bites.RateLimitStore, bites.SessionStore, bites.OwnerSessionStore and bites.Broker. Each suite
+// limit.Store, bites.SessionStore, bites.OwnerSessionStore and bites.Broker. Each suite
 // is a function that takes a *testing.T and a factory, and runs one subtest for each promise the
 // doc comment of its interface makes. A store written outside the core calls the suite from its own
 // test, so a promise it breaks fails with the sentence of the promise:
 //
 //	func TestMyStoreKeepsTheContract(t *testing.T) {
-//		bitetest.TestRateLimitStore(t, func(t *testing.T) bites.RateLimitStore { return newStore(t) })
+//		bitetest.TestRateLimitStore(t, func(t *testing.T) limit.Store { return newStore(t) })
 //	}
 
-// TestRateLimitStore checks a bites.RateLimitStore against the contract of its doc comment, one
-// subtest a promise: a bucket of burst requests that earns one back every interval, a refused
-// request that spends nothing, Remaining, RetryAfter and Reset as the interface defines them, keys
-// that never share a bucket, and Take atomic for a key under concurrent callers. newStore is
-// called once for each subtest and must return a store with no state of any earlier one (a new
-// table, a new key prefix), so the subtests cannot hear each other; it may call t.Cleanup. The
-// suite gives Take its own times, a fixed base moved forward by the test, and never sleeps, so a
-// store must decide with the now it is given and not with a clock of its own. A duration is
-// compared to within a millisecond, which a store that keeps milliseconds meets. A nil newStore
-// fails the test.
-func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) bites.RateLimitStore) {
+// TestRateLimitStore checks a limit.Store against the contract of its doc comment, one subtest a
+// promise: a bucket of Burst requests that earns one back every Interval, a refused request that
+// spends nothing, Remaining, RetryAfter and Reset as the interface defines them, keys that never
+// share a bucket, limiters (Take.Limiter) that never share a bucket for one key, a Cost that
+// spends that many requests (0 being 1) and one that is negative or above Burst refused with an
+// error, and Take atomic for a key under concurrent callers. newStore is called once for each
+// subtest and must return a store with no state of any earlier one (a new table, a new key
+// prefix), so the subtests cannot hear each other; it may call t.Cleanup. Time is bites.Now(ctx):
+// the suite gives every Take the context of an app on a clock it sets, a fixed base moved by the
+// test, and never sleeps, so a store that reads time.Now() or the database's clock fails. A
+// duration is compared to within a millisecond, which a store that keeps milliseconds meets. A nil
+// newStore fails the test.
+func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) limit.Store) {
 	t.Helper()
 	if newStore == nil {
-		t.Fatal("bitetest.TestRateLimitStore: newStore is nil: give a function that returns a new bites.RateLimitStore for each subtest")
+		t.Fatal("bitetest.TestRateLimitStore: newStore is nil: give a function that returns a new limit.Store for each subtest")
 	}
 	const sec = time.Second
 	base := time.Unix(1_700_000_000, 0)
-	ctx := context.Background()
-	take := func(t *testing.T, s bites.RateLimitStore, key string, now time.Time, burst int, interval time.Duration) bites.RateLimitDecision {
+	clk := &setClock{}
+	ctx := clockContextOn(t, clk)
+	takeAs := func(t *testing.T, s limit.Store, limiter, key string, now time.Time, burst int, interval time.Duration, cost int) limit.Decision {
 		t.Helper()
-		d, err := s.Take(ctx, key, now, burst, interval)
+		clk.set(now)
+		d, err := s.Take(ctx, limit.Take{Limiter: limiter, Key: key, Burst: burst, Interval: interval, Cost: cost})
 		if err != nil {
-			t.Fatalf("Take(%q) returned the error %v", key, err)
+			t.Fatalf("Take(%q, %q) returned the error %v", limiter, key, err)
 		}
 		return d
 	}
+	take := func(t *testing.T, s limit.Store, key string, now time.Time, burst int, interval time.Duration) limit.Decision {
+		t.Helper()
+		return takeAs(t, s, "suite", key, now, burst, interval, 1)
+	}
 	near := func(a, b time.Duration) bool { d := a - b; return d > -time.Millisecond && d < time.Millisecond }
-	run := func(name string, f func(t *testing.T, s bites.RateLimitStore)) {
+	run := func(name string, f func(t *testing.T, s limit.Store)) {
 		t.Run(name, func(t *testing.T) { f(t, newStore(t)) })
 	}
-	exhaust := func(t *testing.T, s bites.RateLimitStore, key string, now time.Time, burst int, interval time.Duration) {
+	exhaust := func(t *testing.T, s limit.Store, key string, now time.Time, burst int, interval time.Duration) {
 		t.Helper()
 		for i := range burst {
 			if d := take(t, s, key, now, burst, interval); !d.Allowed {
@@ -63,7 +74,7 @@ func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) bites.RateLimi
 		}
 	}
 
-	run("a new key may make burst requests at once and Remaining counts down to zero", func(t *testing.T, s bites.RateLimitStore) {
+	run("a new key may make burst requests at once and Remaining counts down to zero", func(t *testing.T, s limit.Store) {
 		for i := range 3 {
 			d := take(t, s, "k", base, 3, sec)
 			if !d.Allowed || d.Remaining != 2-i || d.RetryAfter != 0 || !near(d.Reset, time.Duration(i+1)*sec) {
@@ -71,14 +82,14 @@ func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) bites.RateLimi
 			}
 		}
 	})
-	run("a request over the burst is refused with Remaining 0, RetryAfter of one interval and Reset of the whole bucket", func(t *testing.T, s bites.RateLimitStore) {
+	run("a request over the burst is refused with Remaining 0, RetryAfter of one interval and Reset of the whole bucket", func(t *testing.T, s limit.Store) {
 		exhaust(t, s, "k", base, 3, sec)
 		d := take(t, s, "k", base, 3, sec)
 		if d.Allowed || d.Remaining != 0 || !near(d.RetryAfter, sec) || !near(d.Reset, 3*sec) {
 			t.Fatalf("the fourth request: %+v, want refused, Remaining 0, RetryAfter 1s, Reset 3s", d)
 		}
 	})
-	run("a burst of one allows one request and refuses the next for a whole interval", func(t *testing.T, s bites.RateLimitStore) {
+	run("a burst of one allows one request and refuses the next for a whole interval", func(t *testing.T, s limit.Store) {
 		d := take(t, s, "k", base, 1, 10*sec)
 		if !d.Allowed || d.Remaining != 0 || !near(d.Reset, 10*sec) {
 			t.Fatalf("the first request: %+v", d)
@@ -88,7 +99,7 @@ func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) bites.RateLimi
 			t.Fatalf("the second request: %+v, want refused with RetryAfter 10s", d)
 		}
 	})
-	run("RetryAfter is when the next request is allowed, not before", func(t *testing.T, s bites.RateLimitStore) {
+	run("RetryAfter is when the next request is allowed, not before", func(t *testing.T, s limit.Store) {
 		exhaust(t, s, "k", base, 2, 4*sec)
 		d := take(t, s, "k", base, 2, 4*sec)
 		if d.Allowed || d.RetryAfter <= 0 {
@@ -106,7 +117,7 @@ func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) bites.RateLimi
 			t.Fatalf("a second request at the same time was allowed: %+v", d)
 		}
 	})
-	run("a refused request spends nothing", func(t *testing.T, s bites.RateLimitStore) {
+	run("a refused request spends nothing", func(t *testing.T, s limit.Store) {
 		exhaust(t, s, "k", base, 2, sec)
 		for range 20 {
 			if d := take(t, s, "k", base, 2, sec); d.Allowed {
@@ -121,7 +132,7 @@ func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) bites.RateLimi
 			t.Fatalf("two requests were allowed after one interval: %+v", d)
 		}
 	})
-	run("a key earns one request back every interval", func(t *testing.T, s bites.RateLimitStore) {
+	run("a key earns one request back every interval", func(t *testing.T, s limit.Store) {
 		exhaust(t, s, "k", base, 4, sec)
 		d := take(t, s, "k", base.Add(2*sec), 4, sec)
 		if !d.Allowed || d.Remaining != 1 {
@@ -134,7 +145,7 @@ func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) bites.RateLimi
 			t.Fatalf("a third request after two intervals was allowed: %+v", d)
 		}
 	})
-	run("a bucket idle for longer than it takes to fill is full again and never holds more than the burst", func(t *testing.T, s bites.RateLimitStore) {
+	run("a bucket idle for longer than it takes to fill is full again and never holds more than the burst", func(t *testing.T, s limit.Store) {
 		exhaust(t, s, "k", base, 3, sec)
 		later := base.Add(1000 * sec)
 		for i := range 3 {
@@ -147,7 +158,7 @@ func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) bites.RateLimi
 			t.Fatalf("a fourth request after a long idle was allowed: %+v", d)
 		}
 	})
-	run("Reset is how long until the bucket is full again", func(t *testing.T, s bites.RateLimitStore) {
+	run("Reset is how long until the bucket is full again", func(t *testing.T, s limit.Store) {
 		d := take(t, s, "k", base, 5, 2*sec)
 		if !near(d.Reset, 2*sec) {
 			t.Fatalf("after one request, Reset %v, want 2s", d.Reset)
@@ -161,7 +172,7 @@ func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) bites.RateLimi
 			t.Fatalf("a request an hour later, Reset %v, want 2s", d.Reset)
 		}
 	})
-	run("a now earlier than one already seen gives nothing back", func(t *testing.T, s bites.RateLimitStore) {
+	run("a now earlier than one already seen gives nothing back", func(t *testing.T, s limit.Store) {
 		if d := take(t, s, "k", base.Add(100*sec), 1, sec); !d.Allowed {
 			t.Fatalf("the first request: %+v", d)
 		}
@@ -169,7 +180,7 @@ func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) bites.RateLimi
 			t.Fatalf("a request at an earlier now was allowed: %+v", d)
 		}
 	})
-	run("keys do not share a bucket", func(t *testing.T, s bites.RateLimitStore) {
+	run("keys do not share a bucket", func(t *testing.T, s limit.Store) {
 		exhaust(t, s, "alice@example.com", base, 2, sec)
 		if d := take(t, s, "alice@example.com", base, 2, sec); d.Allowed {
 			t.Fatalf("the exhausted key allowed a request: %+v", d)
@@ -181,21 +192,62 @@ func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) bites.RateLimi
 			}
 		}
 	})
-	run("the empty key is a bucket like any other", func(t *testing.T, s bites.RateLimitStore) {
+	run("the empty key is a bucket like any other", func(t *testing.T, s limit.Store) {
 		exhaust(t, s, "", base, 2, sec)
 		if d := take(t, s, "", base, 2, sec); d.Allowed {
 			t.Fatalf("the empty key allowed a request over its burst: %+v", d)
 		}
 	})
-	run("a bucket of a thousand requests an hour is carried with its long durations", func(t *testing.T, s bites.RateLimitStore) {
+	run("a bucket of a thousand requests an hour is carried with its long durations", func(t *testing.T, s limit.Store) {
 		exhaust(t, s, "k", base, 1000, time.Hour)
 		d := take(t, s, "k", base, 1000, time.Hour)
 		if d.Allowed || !near(d.RetryAfter, time.Hour) || !near(d.Reset, 1000*time.Hour) {
 			t.Fatalf("a bucket of 1000 an hour: %+v, want refused, RetryAfter 1h, Reset 1000h", d)
 		}
 	})
-	run("two callers never both get the last request of a key", func(t *testing.T, s bites.RateLimitStore) {
+	run("two limiters never share the bucket of one key", func(t *testing.T, s limit.Store) {
+		for range 2 {
+			if d := takeAs(t, s, "sign-in", "ada@example.com", base, 2, sec, 1); !d.Allowed {
+				t.Fatalf("a request of the first limiter was refused: %+v", d)
+			}
+		}
+		for _, l := range []string{"invite", "sign-i", "sign-in ", "", "Sign-in"} {
+			if d := takeAs(t, s, l, "ada@example.com", base, 2, sec, 1); !d.Allowed || d.Remaining != 1 {
+				t.Fatalf("limiter %q found the bucket limiter \"sign-in\" spent for the same key: %+v, want a full bucket", l, d)
+			}
+		}
+		if d := takeAs(t, s, "sign", "in\x00ada@example.com", base, 2, sec, 1); !d.Allowed || d.Remaining != 1 {
+			t.Fatalf("a limiter and a key shifted into one another share a bucket: %+v", d)
+		}
+	})
+	run("a Cost spends that many requests and a Cost of 0 spends one", func(t *testing.T, s limit.Store) {
+		if d := takeAs(t, s, "suite", "k", base, 5, sec, 3); !d.Allowed || d.Remaining != 2 || !near(d.Reset, 3*sec) {
+			t.Fatalf("a Cost of 3 from a bucket of 5: %+v, want Allowed, Remaining 2, Reset 3s", d)
+		}
+		if d := takeAs(t, s, "suite", "k", base, 5, sec, 0); !d.Allowed || d.Remaining != 1 {
+			t.Fatalf("a Cost of 0 after 3 of 5: %+v, want Allowed with Remaining 1 (0 is 1)", d)
+		}
+		if d := takeAs(t, s, "suite", "k", base, 5, sec, 2); d.Allowed || !near(d.RetryAfter, sec) {
+			t.Fatalf("a Cost of 2 with 1 left: %+v, want refused with RetryAfter 1s", d)
+		}
+		if d := takeAs(t, s, "suite", "k", base, 5, sec, 1); !d.Allowed || d.Remaining != 0 {
+			t.Fatalf("a Cost of 1 after the refused Cost of 2: %+v, want Allowed with Remaining 0 (the refusal spent nothing)", d)
+		}
+	})
+	run("a Cost that is negative or above Burst is an error", func(t *testing.T, s limit.Store) {
+		clk.set(base)
+		for _, cost := range []int{-1, 4} {
+			if d, err := s.Take(ctx, limit.Take{Limiter: "suite", Key: "k", Burst: 3, Interval: sec, Cost: cost}); err == nil {
+				t.Fatalf("a Cost of %d from a bucket of 3 returned %+v and no error", cost, d)
+			}
+		}
+		if d := take(t, s, "k", base, 3, sec); !d.Allowed || d.Remaining != 2 {
+			t.Fatalf("after the refused Costs, the bucket is not full: %+v", d)
+		}
+	})
+	run("two callers never both get the last request of a key", func(t *testing.T, s limit.Store) {
 		const rounds, callers = 60, 8
+		clk.set(base)
 		for r := range rounds {
 			key := fmt.Sprintf("last-%d", r)
 			var allowed int
@@ -207,7 +259,7 @@ func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) bites.RateLimi
 				go func() {
 					defer wg.Done()
 					<-start
-					d, err := s.Take(ctx, key, base, 1, time.Hour)
+					d, err := s.Take(ctx, limit.Take{Limiter: "suite", Key: key, Burst: 1, Interval: time.Hour})
 					if err != nil {
 						t.Errorf("Take returned the error %v", err)
 						return
@@ -226,8 +278,9 @@ func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) bites.RateLimi
 			}
 		}
 	})
-	run("concurrent callers of one key are allowed exactly burst requests in all", func(t *testing.T, s bites.RateLimitStore) {
+	run("concurrent callers of one key are allowed exactly burst requests in all", func(t *testing.T, s limit.Store) {
 		const burst, callers = 5, 40
+		clk.set(base)
 		var mu sync.Mutex
 		allowed, maxRemaining := 0, -1
 		start := make(chan struct{})
@@ -237,7 +290,7 @@ func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) bites.RateLimi
 			go func() {
 				defer wg.Done()
 				<-start
-				d, err := s.Take(ctx, "k", base, burst, time.Hour)
+				d, err := s.Take(ctx, limit.Take{Limiter: "suite", Key: "k", Burst: burst, Interval: time.Hour})
 				if err != nil {
 					t.Errorf("Take returned the error %v", err)
 					return
@@ -256,8 +309,9 @@ func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) bites.RateLimi
 			t.Fatalf("%d of %d concurrent callers were allowed (the highest Remaining was %d), want exactly %d (and %d)", allowed, callers, maxRemaining, burst, burst-1)
 		}
 	})
-	run("concurrent callers of different keys do not disturb each other", func(t *testing.T, s bites.RateLimitStore) {
+	run("concurrent callers of different keys do not disturb each other", func(t *testing.T, s limit.Store) {
 		const keys, callers, burst = 12, 4, 2
+		clk.set(base)
 		var mu sync.Mutex
 		allowed := map[string]int{}
 		start := make(chan struct{})
@@ -269,7 +323,7 @@ func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) bites.RateLimi
 					defer wg.Done()
 					<-start
 					key := "key-" + strconv.Itoa(k)
-					d, err := s.Take(ctx, key, base, burst, time.Hour)
+					d, err := s.Take(ctx, limit.Take{Limiter: "suite", Key: key, Burst: burst, Interval: time.Hour})
 					if err != nil {
 						t.Errorf("Take returned the error %v", err)
 						return
@@ -290,6 +344,35 @@ func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) bites.RateLimi
 			}
 		}
 	})
+}
+
+// setClock is a bites.Clock whose time the rate limit suite sets before each Take. It has no
+// timers to fire: the stores under test read only Now.
+type setClock struct{ now atomic.Int64 }
+
+func (c *setClock) set(t time.Time)                                 { c.now.Store(t.UnixNano()) }
+func (c *setClock) Now() time.Time                                  { return time.Unix(0, c.now.Load()) }
+func (c *setClock) AfterFunc(d time.Duration, f func()) clock.Timer { return time.AfterFunc(d, f) }
+
+// clockContextOn returns a context that bites.Now reads as clk: the context of the Start of a
+// Service of an App on clk, which the test's cleanup stops.
+func clockContextOn(t *testing.T, clk bites.Clock) context.Context {
+	t.Helper()
+	got := make(chan context.Context, 1)
+	app := bites.New(bites.WithClock(clk))
+	app.Public()
+	app.Service(bites.Service{Name: "bitetest-clock", Start: func(ctx context.Context) error {
+		got <- ctx
+		return nil
+	}})
+	Start(t, app)
+	select {
+	case ctx := <-got:
+		return ctx
+	case <-time.After(wait(t)):
+		t.Fatal("bitetest: the app that carries the suite's clock did not start in " + waitText(wait(t)))
+		return nil
+	}
 }
 
 // TestSessionStore checks a bites.SessionStore against the contract of its doc comment, one

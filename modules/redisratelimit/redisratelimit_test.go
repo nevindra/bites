@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net"
 	"os"
 	"strconv"
@@ -15,11 +17,48 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/limit"
 	"github.com/nevindra/bites/modules/redisratelimit"
 	"github.com/redis/go-redis/v9"
 )
 
 var ctx = context.Background()
+
+// fixedClock is a bites.Clock that reads one time; its timers are a bitetest.Clock's, which never fire.
+type fixedClock struct {
+	bites.Clock
+	now time.Time
+}
+
+func (c fixedClock) Now() time.Time { return c.now }
+
+// clockAt holds, for each time a test takes at, a context bites.Now reads as that time: the
+// context of the Start of a Service of an App on a fixedClock, kept for the life of the test binary.
+var clockAt sync.Map // time.Time (UTC) -> context.Context
+
+// at returns a context that bites.Now reads as now, which is how a Store learns the time (I12).
+func at(now time.Time) context.Context {
+	now = now.UTC()
+	if c, ok := clockAt.Load(now); ok {
+		return c.(context.Context)
+	}
+	got := make(chan context.Context, 1)
+	app := bites.New(bites.WithClock(fixedClock{bitetest.NewClock(), now}), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	app.Public()
+	app.Service(bites.Service{Name: "clock", Start: func(ctx context.Context) error { got <- ctx; return nil }})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	go app.Serve(ln)
+	c, _ := clockAt.LoadOrStore(now, <-got)
+	return c.(context.Context)
+}
+
+// take is st.Take at now on the app's clock.
+func take(st *redisratelimit.Store, now time.Time, tk limit.Take) (limit.Decision, error) {
+	return st.Take(at(now), tk)
+}
 
 // redisURL is the Redis or Valkey the integration tests use. They are skipped without it, with a
 // message naming the variable, so a run with no server says what it left out.
@@ -65,7 +104,7 @@ func deleteAll(c redis.UniversalClient, prefix string) {
 }
 
 func TestTheStoreKeepsTheContractOfEveryRateLimitStore(t *testing.T) {
-	bitetest.TestRateLimitStore(t, func(t *testing.T) bites.RateLimitStore {
+	bitetest.TestRateLimitStore(t, func(t *testing.T) limit.Store {
 		st, _, _ := newStore(t, redisratelimit.Options{})
 		return st
 	})
@@ -80,7 +119,7 @@ func TestTheStoreKeepsTheContractOnACluster(t *testing.T) {
 	}
 	c := redis.NewClusterClient(&redis.ClusterOptions{Addrs: []string{addr}})
 	t.Cleanup(func() { c.Close() })
-	bitetest.TestRateLimitStore(t, func(t *testing.T) bites.RateLimitStore {
+	bitetest.TestRateLimitStore(t, func(t *testing.T) limit.Store {
 		return redisratelimit.New(redisratelimit.Options{Client: c, Prefix: fmt.Sprintf("t_rl_c_%d_%d", os.Getpid(), seq.Add(1))})
 	})
 }
@@ -102,10 +141,10 @@ func TestATakeIsOneRoundTripWhetherItIsAllowedOrRefused(t *testing.T) {
 	cmds := &commands{}
 	c.AddHook(cmds)
 	now := time.Unix(1_700_000_000, 0)
-	st.Take(ctx, "warm", now, 1, time.Hour) // the first use may send the script whole
+	take(st, now, limit.Take{Limiter: "login", Key: "warm", Burst: 1, Interval: time.Hour}) // the first use may send the script whole
 	for i, want := range []bool{true, true, false, false} {
 		before := cmds.n.Load()
-		d, err := st.Take(ctx, "k", now, 2, time.Hour)
+		d, err := take(st, now, limit.Take{Limiter: "login", Key: "k", Burst: 2, Interval: time.Hour})
 		if err != nil || d.Allowed != want {
 			t.Fatalf("take %d: %+v, %v", i, d, err)
 		}
@@ -119,21 +158,21 @@ func TestATakeIsOneRoundTripWhetherItIsAllowedOrRefused(t *testing.T) {
 func TestTheScriptIsSentAgainWhenRedisForgotIt(t *testing.T) {
 	st, c, _ := newStore(t, redisratelimit.Options{})
 	now := time.Unix(1_700_000_000, 0)
-	if _, err := st.Take(ctx, "k", now, 5, time.Hour); err != nil {
+	if _, err := take(st, now, limit.Take{Limiter: "login", Key: "k", Burst: 5, Interval: time.Hour}); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.ScriptFlush(ctx).Err(); err != nil {
 		t.Fatal(err)
 	}
-	if d, err := st.Take(ctx, "k", now, 5, time.Hour); err != nil || !d.Allowed || d.Remaining != 3 {
+	if d, err := take(st, now, limit.Take{Limiter: "login", Key: "k", Burst: 5, Interval: time.Hour}); err != nil || !d.Allowed || d.Remaining != 3 {
 		t.Fatalf("a Take after SCRIPT FLUSH = %+v, %v, want Allowed with Remaining 3", d, err)
 	}
 }
 
 func TestTwoStoresOnOneRedisShareTheirBucketsAndNeverBothGetTheLastRequest(t *testing.T) {
 	t.Parallel()
-	a, _, prefix := newStore(t, redisratelimit.Options{Name: "login"})
-	b := redisratelimit.New(redisratelimit.Options{Client: newClient(t), Prefix: prefix, Name: "login"}) // an instance has a client of its own
+	a, _, prefix := newStore(t, redisratelimit.Options{})
+	b := redisratelimit.New(redisratelimit.Options{Client: newClient(t), Prefix: prefix}) // an instance has a client of its own
 	now := time.Unix(1_700_000_000, 0)
 	for round := range 40 {
 		key := fmt.Sprint("shared-", round)
@@ -146,7 +185,7 @@ func TestTwoStoresOnOneRedisShareTheirBucketsAndNeverBothGetTheLastRequest(t *te
 			go func() {
 				defer wg.Done()
 				<-start
-				if d, err := st.Take(ctx, key, now, 3, time.Hour); err != nil {
+				if d, err := take(st, now, limit.Take{Limiter: "login", Key: key, Burst: 3, Interval: time.Hour}); err != nil {
 					t.Error(err)
 				} else if d.Allowed {
 					allowed.Add(1)
@@ -161,22 +200,22 @@ func TestTwoStoresOnOneRedisShareTheirBucketsAndNeverBothGetTheLastRequest(t *te
 	}
 }
 
-func TestARateLimiterOnTwoInstancesLimitsOnceNotTwice(t *testing.T) {
+func TestARateOnTwoInstancesLimitsOnceNotTwice(t *testing.T) {
 	t.Parallel()
-	a, _, prefix := newStore(t, redisratelimit.Options{Name: "login"})
-	b := redisratelimit.New(redisratelimit.Options{Client: newClient(t), Prefix: prefix, Name: "login"})
-	opts := func(s bites.RateLimitStore) bites.RateLimitOptions {
-		return bites.RateLimitOptions{Limit: 3, Period: time.Minute, Store: s, Name: "login"}
+	a, _, prefix := newStore(t, redisratelimit.Options{})
+	b := redisratelimit.New(redisratelimit.Options{Client: newClient(t), Prefix: prefix})
+	opts := func(s limit.Store) limit.RateOptions {
+		return limit.RateOptions{Name: "login", Limit: 3, Period: time.Minute, Store: s}
 	}
-	one, two := bites.NewRateLimiter(opts(a)), bites.NewRateLimiter(opts(b))
+	one, two := limit.NewRate(opts(a)), limit.NewRate(opts(b))
 	for i := range 3 {
-		l := []*bites.RateLimiter{one, two}[i%2]
+		l := []*limit.Rate{one, two}[i%2]
 		if err := l.Allow(ctx, "ana@example.com"); err != nil {
 			t.Fatalf("request %d: %v", i+1, err)
 		}
 	}
 	var se *bites.StatusError
-	for _, l := range []*bites.RateLimiter{one, two} {
+	for _, l := range []*limit.Rate{one, two} {
 		if err := l.Allow(ctx, "ana@example.com"); !errors.As(err, &se) || se.Status != 429 {
 			t.Fatalf("the fourth request, on either instance, was %v, want a 429", err)
 		}
@@ -186,26 +225,38 @@ func TestARateLimiterOnTwoInstancesLimitsOnceNotTwice(t *testing.T) {
 	}
 }
 
-func TestLimitersWithDifferentNamesOnOnePrefixDoNotShareABucket(t *testing.T) {
+func TestLimitersWithDifferentNamesOnOneStoreDoNotShareABucket(t *testing.T) {
 	t.Parallel()
-	login, c, prefix := newStore(t, redisratelimit.Options{Name: "login"})
-	invite := redisratelimit.New(redisratelimit.Options{Client: c, Prefix: prefix, Name: "invite"})
+	st, _, _ := newStore(t, redisratelimit.Options{})
 	now := time.Unix(1_700_000_000, 0)
-	if d, _ := login.Take(ctx, "ana@example.com", now, 1, time.Hour); !d.Allowed {
+	as := func(limiter, key string) limit.Take {
+		return limit.Take{Limiter: limiter, Key: key, Burst: 1, Interval: time.Hour}
+	}
+	if d, _ := take(st, now, as("login", "ana@example.com")); !d.Allowed {
 		t.Fatal("the first request was refused")
 	}
-	if d, _ := login.Take(ctx, "ana@example.com", now, 1, time.Hour); d.Allowed {
+	if d, _ := take(st, now, as("login", "ana@example.com")); d.Allowed {
 		t.Fatal("the second request of one name was allowed")
 	}
-	if d, err := invite.Take(ctx, "ana@example.com", now, 1, time.Hour); err != nil || !d.Allowed {
-		t.Fatalf("the same key under another Name shared the bucket: %+v, %v", d, err)
+	if d, err := take(st, now, as("invite", "ana@example.com")); err != nil || !d.Allowed {
+		t.Fatalf("the same key under another Limiter shared the bucket: %+v, %v", d, err)
 	}
-	// A Name that ends where a key begins is not the same bucket as the Name and key joined.
-	ab := redisratelimit.New(redisratelimit.Options{Client: c, Prefix: prefix, Name: "a"})
-	ab2 := redisratelimit.New(redisratelimit.Options{Client: c, Prefix: prefix, Name: "a\x00b"})
-	ab.Take(ctx, "b\x00c", now, 1, time.Hour)
-	if d, _ := ab2.Take(ctx, "c", now, 1, time.Hour); !d.Allowed {
-		t.Fatal("a Name and a key were shifted into one another")
+	// A Limiter that ends where a key begins is not the same bucket as the two joined.
+	take(st, now, as("a", "b\x00c"))
+	if d, _ := take(st, now, as("a\x00b", "c")); !d.Allowed {
+		t.Fatal("a Limiter and a key were shifted into one another")
+	}
+}
+
+func TestACostSpendsThatManyRequestsInOneScript(t *testing.T) {
+	t.Parallel()
+	st, _, _ := newStore(t, redisratelimit.Options{})
+	now := time.Unix(1_700_000_000, 0)
+	if d, err := take(st, now, limit.Take{Limiter: "export", Key: "k", Burst: 10, Interval: time.Second, Cost: 7}); err != nil || !d.Allowed || d.Remaining != 3 {
+		t.Fatalf("a Cost of 7 from 10: %+v, %v", d, err)
+	}
+	if d, err := take(st, now, limit.Take{Limiter: "export", Key: "k", Burst: 10, Interval: time.Second, Cost: 4}); err != nil || d.Allowed {
+		t.Fatalf("a Cost of 4 with 3 left: %+v, %v", d, err)
 	}
 }
 
@@ -215,16 +266,16 @@ func TestStoresWithDifferentPrefixesDoNotShareABucket(t *testing.T) {
 	b := redisratelimit.New(redisratelimit.Options{Client: c, Prefix: prefix + "_other"})
 	t.Cleanup(func() { deleteAll(c, prefix+"_other") })
 	now := time.Unix(1_700_000_000, 0)
-	a.Take(ctx, "k", now, 1, time.Hour)
-	if d, err := b.Take(ctx, "k", now, 1, time.Hour); err != nil || !d.Allowed {
+	take(a, now, limit.Take{Limiter: "login", Key: "k", Burst: 1, Interval: time.Hour})
+	if d, err := take(b, now, limit.Take{Limiter: "login", Key: "k", Burst: 1, Interval: time.Hour}); err != nil || !d.Allowed {
 		t.Fatalf("a Store on another prefix shared the bucket: %+v, %v", d, err)
 	}
 }
 
 func TestTheKeyIsNotStoredInTheClear(t *testing.T) {
 	t.Parallel()
-	st, c, prefix := newStore(t, redisratelimit.Options{Name: "login"})
-	st.Take(ctx, "ana@example.com", time.Now(), 3, time.Minute)
+	st, c, prefix := newStore(t, redisratelimit.Options{})
+	take(st, time.Now(), limit.Take{Limiter: "login", Key: "ana@example.com", Burst: 3, Interval: time.Minute})
 	keys, err := c.Keys(ctx, prefix+":*").Result()
 	if err != nil || len(keys) != 1 {
 		t.Fatalf("keys = %v, %v, want one", keys, err)
@@ -241,12 +292,12 @@ func TestARefusedTakeWritesNothing(t *testing.T) {
 	t.Parallel()
 	st, c, prefix := newStore(t, redisratelimit.Options{})
 	now := time.Unix(1_700_000_000, 0)
-	st.Take(ctx, "k", now, 1, time.Hour)
+	take(st, now, limit.Take{Limiter: "login", Key: "k", Burst: 1, Interval: time.Hour})
 	keys, _ := c.Keys(ctx, prefix+":*").Result()
 	before, _ := c.Get(ctx, keys[0]).Result()
 	ttl, _ := c.PTTL(ctx, keys[0]).Result()
 	for range 20 {
-		if d, _ := st.Take(ctx, "k", now, 1, time.Hour); d.Allowed {
+		if d, _ := take(st, now, limit.Take{Limiter: "login", Key: "k", Burst: 1, Interval: time.Hour}); d.Allowed {
 			t.Fatal("a request over the burst was allowed")
 		}
 	}
@@ -261,7 +312,7 @@ func TestABucketKeyExpiresOneGraceAfterTheBucketIsFull(t *testing.T) {
 	t.Parallel()
 	st, c, prefix := newStore(t, redisratelimit.Options{})
 	// A bucket of 3 at one every 10 s, one request spent: full again in 10 s; the key stays 60 s more.
-	if _, err := st.Take(ctx, "k", time.Now(), 3, 10*time.Second); err != nil {
+	if _, err := take(st, time.Now(), limit.Take{Limiter: "login", Key: "k", Burst: 3, Interval: 10 * time.Second}); err != nil {
 		t.Fatal(err)
 	}
 	keys, _ := c.Keys(ctx, prefix+":*").Result()
@@ -270,7 +321,7 @@ func TestABucketKeyExpiresOneGraceAfterTheBucketIsFull(t *testing.T) {
 		t.Fatalf("TTL = %v, %v, want about 70s (10s of bucket and a minute of grace)", ttl, err)
 	}
 	// An hour's bucket is kept an hour and a minute, so a bucket is never deleted while it is not full.
-	if _, err := st.Take(ctx, "h", time.Now(), 1, time.Hour); err != nil {
+	if _, err := take(st, time.Now(), limit.Take{Limiter: "login", Key: "h", Burst: 1, Interval: time.Hour}); err != nil {
 		t.Fatal(err)
 	}
 	all, _ := c.Keys(ctx, prefix+":*").Result()
@@ -298,7 +349,7 @@ func TestATakeThatCannotWorkIsAnErrorSayingWhatToChange(t *testing.T) {
 		"a time too far on":   {1, time.Second, time.Unix(1<<40, 0), "outside the years 1970 to 2112"},
 		"a time before 1970":  {1, time.Second, time.Unix(-1, 0), "outside the years 1970 to 2112"},
 	} {
-		if _, err := st.Take(ctx, "k", c.now, c.burst, c.interval); err == nil || !strings.Contains(err.Error(), c.want) {
+		if _, err := take(st, c.now, limit.Take{Limiter: "login", Key: "k", Burst: c.burst, Interval: c.interval}); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: Take = %v, want it to say %q", name, err, c.want)
 		}
 	}
@@ -311,7 +362,7 @@ func TestAnIntervalThatIsNotWholeMicrosecondsStillLimitsToTheBurst(t *testing.T)
 	// 7 requests a minute: an interval of 8571428571 ns, which is kept as 8571428 µs.
 	allowed := 0
 	for range 20 {
-		if d, err := st.Take(ctx, "k", now, 7, time.Minute/7); err != nil {
+		if d, err := take(st, now, limit.Take{Limiter: "login", Key: "k", Burst: 7, Interval: time.Minute / 7}); err != nil {
 			t.Fatal(err)
 		} else if d.Allowed {
 			allowed++
@@ -333,7 +384,7 @@ func TestAStoreErrorIsWrappedWithTheOperation(t *testing.T) {
 	c := redis.NewClient(&redis.Options{Addr: addr, MaxRetries: -1, DialTimeout: time.Second})
 	defer c.Close()
 	st := redisratelimit.New(redisratelimit.Options{Client: c})
-	_, err = st.Take(ctx, "x", time.Now(), 1, time.Second)
+	_, err = take(st, time.Now(), limit.Take{Limiter: "login", Key: "x", Burst: 1, Interval: time.Second})
 	var op *net.OpError
 	if err == nil || !strings.HasPrefix(err.Error(), "redisratelimit: take: ") || !errors.As(err, &op) {
 		t.Fatalf("Take with no Redis = %v, want redisratelimit: take: wrapping the net error", err)
@@ -377,15 +428,15 @@ func BenchmarkTake(b *testing.B) {
 	now := time.Now()
 	b.Run("a new key each time", func(b *testing.B) {
 		for i := 0; b.Loop(); i++ {
-			if _, err := st.Take(ctx, "k"+strconv.Itoa(i), now, 5, time.Minute); err != nil {
+			if _, err := take(st, now, limit.Take{Limiter: "login", Key: "k" + strconv.Itoa(i), Burst: 5, Interval: time.Minute}); err != nil {
 				b.Fatal(err)
 			}
 		}
 	})
 	b.Run("a refused request", func(b *testing.B) {
-		st.Take(ctx, "refused", now, 1, time.Hour)
+		take(st, now, limit.Take{Limiter: "login", Key: "refused", Burst: 1, Interval: time.Hour})
 		for b.Loop() {
-			if _, err := st.Take(ctx, "refused", now, 1, time.Hour); err != nil {
+			if _, err := take(st, now, limit.Take{Limiter: "login", Key: "refused", Burst: 1, Interval: time.Hour}); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -394,7 +445,7 @@ func BenchmarkTake(b *testing.B) {
 		b.SetParallelism(16)
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
-				if _, err := st.Take(ctx, "hot", now, 5, time.Minute); err != nil {
+				if _, err := take(st, now, limit.Take{Limiter: "login", Key: "hot", Burst: 5, Interval: time.Minute}); err != nil {
 					b.Error(err)
 					return
 				}

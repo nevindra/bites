@@ -13,9 +13,6 @@ const CauseShutdown
 const DefaultCSP
 const DefaultPermissionsPolicy
 const DefaultWebSocketCompressionMinSize
-const IdempotencyClaimed IdempotencyState
-const IdempotencyDone
-const IdempotencyRunning
 const Lax SameSite
 const MetricsContentType
 const MinCompressSize
@@ -58,20 +55,6 @@ field CloseError.Reason string
 field CloseError.Status uint16
 field Compression.Encoders []Encoder
 field Compression.MinSize int
-field ConcurrencyOptions.Backlog int
-field ConcurrencyOptions.Limit int
-field ConcurrencyOptions.MaxWait time.Duration
-field ConcurrencyOptions.Name string
-field ConcurrencyOptions.NoBacklog bool
-field ConcurrencyStats.Left uint64
-field ConcurrencyStats.Queued uint64
-field ConcurrencyStats.Running int
-field ConcurrencyStats.ShedFull uint64
-field ConcurrencyStats.ShedShutdown uint64
-field ConcurrencyStats.ShedWait uint64
-field ConcurrencyStats.WaitTotal time.Duration
-field ConcurrencyStats.Waited uint64
-field ConcurrencyStats.Waiting int
 field Cookie.Domain string
 field Cookie.Expires time.Time
 field Cookie.MaxAge time.Duration
@@ -122,26 +105,6 @@ field FormFile.Sniffed string
 field Gzip.MinSize int
 field Health.Live string
 field Health.Ready string
-field IdempotencyAnswer.Body []byte
-field IdempotencyAnswer.ContentType string
-field IdempotencyAnswer.Headers []IdempotencyHeader
-field IdempotencyAnswer.Status int
-field IdempotencyAnswer.TooLarge bool
-field IdempotencyEntry.Answer IdempotencyAnswer
-field IdempotencyEntry.Fingerprint string
-field IdempotencyEntry.State IdempotencyState
-field IdempotencyHeader.Name string
-field IdempotencyHeader.Value string
-field IdempotencyOptions.Header string
-field IdempotencyOptions.InFlight time.Duration
-field IdempotencyOptions.MaxAnswer int
-field IdempotencyOptions.MaxBytes int
-field IdempotencyOptions.MaxKeyLength int
-field IdempotencyOptions.MaxKeys int
-field IdempotencyOptions.Required bool
-field IdempotencyOptions.Scope func(Request) string
-field IdempotencyOptions.Store IdempotencyStore
-field IdempotencyOptions.TTL time.Duration
 field Inbox.OnClose func(info CloseInfo)
 field Inbox.OnMalformed func(ctx context.Context, raw []byte, err error) error
 field Inbox.OnMessage func(ctx context.Context, msg Msg) error
@@ -206,17 +169,6 @@ field Part.Name string
 field PayloadError.Limit int
 field PayloadError.Name string
 field PayloadError.Size int
-field RateLimitDecision.Allowed bool
-field RateLimitDecision.Remaining int
-field RateLimitDecision.Reset time.Duration
-field RateLimitDecision.RetryAfter time.Duration
-field RateLimitOptions.Burst int
-field RateLimitOptions.Key func(Request) string
-field RateLimitOptions.Limit int
-field RateLimitOptions.MaxKeys int
-field RateLimitOptions.Name string
-field RateLimitOptions.Period time.Duration
-field RateLimitOptions.Store RateLimitStore
 field Raw.Value T
 field Redirect.Cookies []Cookie
 field Redirect.Header Header
@@ -361,13 +313,10 @@ func MaxParts(n int) RouteOption
 func MediaType(media string) RouteOption
 func MethodNotAllowed(message string) *StatusError
 func New(opts ...Option) *App
-func NewConcurrencyLimiter(o ConcurrencyOptions) *ConcurrencyLimiter
 func NewDate(year int, month time.Month, day int) (Date, error)
 func NewError(status int, message string) *StatusError
 func NewID(ctx context.Context) uuid.UUID
-func NewIdempotency(o IdempotencyOptions) *Idempotency
 func NewMetrics(opts ...MetricsOptions) *Metrics
-func NewRateLimiter(o RateLimitOptions) *RateLimiter
 func NewResponse(status int) Response
 func NewSealer[T any](purpose string, keys ...[]byte) *Sealer[T]
 func NewSessions[T any](o SessionOptions) *Sessions[T]
@@ -488,8 +437,6 @@ method Certs.GetCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 method Certs.Reload func() error
 method Certs.Set func(cert tls.Certificate) error
 method CloseError.Error func() string
-method ConcurrencyLimiter.Middleware func() Middleware
-method ConcurrencyLimiter.Stats func() ConcurrencyStats
 method Decoder.Coding func() string
 method Decoder.Decode func(dst, src []byte, max int64) ([]byte, error)
 method Describer.Describe func() MiddlewareInfo
@@ -522,10 +469,6 @@ method Group.WebSocket func[In, Out, Msg any](pattern string, h func(context.Con
 method HasStatus.HTTPError func() *StatusError
 method Header.Add func(name, value string)
 method Header.Set func(name, value string)
-method Idempotency.Middleware func() Middleware
-method IdempotencyStore.Claim func(ctx context.Context, key, fingerprint string, now time.Time, inFlight time.Duration) (IdempotencyEntry, error)
-method IdempotencyStore.Complete func(ctx context.Context, key, fingerprint string, answer IdempotencyAnswer, now time.Time, ttl time.Duration) error
-method IdempotencyStore.Release func(ctx context.Context, key string) error
 method IfMatch.Check func(version string) error
 method IfMatch.Present func() bool
 method IfMatch.UnmarshalText func(b []byte) error
@@ -560,9 +503,6 @@ method OwnerSessionStore.SaveOwned func(ctx context.Context, id, owner string, d
 method Part.Read func(b []byte) (int, error)
 method PayloadError.Error func() string
 method Placement.String func() string
-method RateLimitStore.Take func(ctx context.Context, key string, now time.Time, burst int, interval time.Duration) (RateLimitDecision, error)
-method RateLimiter.Allow func(ctx context.Context, key string) error
-method RateLimiter.Middleware func() Middleware
 method Raw.Bytes func() []byte
 method RegistrationError.Error func() string
 method Request.AddLogAttrs func(attrs ...slog.Attr)
@@ -665,9 +605,6 @@ type CloseCause = engine.WSCause
 type CloseError struct
 type CloseInfo = engine.WSCloseInfo
 type Compression struct
-type ConcurrencyLimiter struct
-type ConcurrencyOptions struct
-type ConcurrencyStats struct
 type Cookie struct
 type Created[T any] struct
 type Date = wire.Date
@@ -690,13 +627,6 @@ type Gzip struct
 type HasStatus interface
 type Header map[string][]string
 type Health struct
-type Idempotency struct
-type IdempotencyAnswer struct
-type IdempotencyEntry struct
-type IdempotencyHeader struct
-type IdempotencyOptions struct
-type IdempotencyState uint8
-type IdempotencyStore interface
 type IfMatch struct
 type Inbox[Msg any] struct
 type Info struct
@@ -732,10 +662,6 @@ type PayloadError struct
 type Placement uint8
 type PositiveInt = wire.PositiveInt
 type PositiveInt64 = wire.PositiveInt64
-type RateLimitDecision struct
-type RateLimitOptions struct
-type RateLimitStore interface
-type RateLimiter struct
 type RawJSON[T any] = wire.RawJSON[T]
 type Raw[T any] struct
 type Redirect struct
@@ -788,7 +714,6 @@ var ErrBrokerClosed error
 var ErrBrokerDown error
 var ErrClientGone
 var ErrDecodedTooLarge
-var ErrIdempotencyStoreFull
 var ErrInvalidCredentials
 var ErrInvalidDate
 var ErrInvalidULID
@@ -799,7 +724,6 @@ var ErrSealExpired error
 var ErrSealInvalid error
 var ErrSendQueueFull
 var ErrServerClosed
-var ErrShed
 var ErrSocketClosed
 var ErrStreamClosed
 var ErrUploadClosed

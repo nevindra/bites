@@ -1,6 +1,6 @@
 # Middleware
 
-**The Middleware interface, the MiddlewareFunc adapter, the MiddlewareInfo a middleware states about itself and Wrap that keeps it, the read-only Request view and the Response value it works with, the Use option, and the first-party middleware CORS, RequestID, Timeout and ConcurrencyLimiter.**
+**The Middleware interface, the MiddlewareFunc adapter, the MiddlewareInfo a middleware states about itself and Wrap that keeps it, the read-only Request view and the Response value it works with, the Use option, and the first-party middleware CORS, RequestID and Timeout.**
 
 **Guide:** [middleware](../guide/middleware.md) · **Design:** [middleware and Providers](../design/middleware-and-providers.md)
 
@@ -12,7 +12,7 @@ An error from a handler, a Provider or an inner middleware is already a problem+
 
 Allocations: a typed POST behind any number of layers of middleware, at app, group or route level, is 2, the same as without. Each of the first-party middleware adds none on its own ([ADR 0003](../adr/0003-the-trade-budget.md), [ADR 0032](../adr/0032-four-first-party-middleware.md)). The fourth, `AccessLog`, is an Observer given with `WithObserver`, not a middleware; it is on the [observability](./observability.md#accesslog) page.
 
-What a middleware states about itself is its [`MiddlewareInfo`](#middlewareinfo), read through the optional [`Describer`](#describer) interface and nothing else: the statuses it may answer, which the API document lists on every route it is on, and where it may be given. The first-party middleware declare theirs the same way (CORS is `AppOnly`, Idempotency `NotOnApp`, a RateLimiter answers 429, a ConcurrencyLimiter 503, CSRF 403), so a middleware is never recognised by its code, and one wrapped with [`Wrap`](#wrap) keeps what it declared.
+What a middleware states about itself is its [`MiddlewareInfo`](#middlewareinfo), read through the optional [`Describer`](#describer) interface and nothing else: the statuses it may answer, which the API document lists on every route it is on, and where it may be given. The first-party middleware declare theirs the same way (CORS is `AppOnly`, Idempotency `NotOnApp`, a `limit.Rate` answers 429, a `limit.Concurrency` 503, CSRF 403), so a middleware is never recognised by its code, and one wrapped with [`Wrap`](#wrap) keeps what it declared.
 
 What Registration refuses: a nil middleware or a nil `MiddlewareFunc`, wherever it is given (`app: Use: middleware 2 is nil`, `group "/g": Use: middleware 1 is nil`, `GET /x: Use: middleware 1 is nil`), a middleware given where its MiddlewareInfo's `Place` says it does not belong, a MiddlewareInfo it cannot keep, a group `Use` after the group has a route or a child group, and `App.Use` after the app started serving (the table under [`MiddlewareInfo`](#middlewareinfo)). The constructors of the first-party middleware refuse a configuration that cannot work with a `RegistrationError` naming the constructor, the field and the line it was called from (below).
 
@@ -109,7 +109,7 @@ Every route under `/reports` lists a 402 in the API document, and `app.Use(paywa
 
 ```go
 type MiddlewareInfo struct {
-	// Name names the middleware in a refusal ("RateLimiter", "audit"). It is required as soon as
+	// Name names the middleware in a refusal ("limit.Rate", "audit"). It is required as soon as
 	// anything else is declared.
 	Name string
 
@@ -128,7 +128,7 @@ type MiddlewareInfo struct {
 }
 ```
 
-MiddlewareInfo is what a Middleware states about itself. The zero MiddlewareInfo states nothing, as a Middleware that is not a Describer does; any other needs a `Name`, or the middleware is refused where it is given. A middleware given to `App.Use` has its answers on every route of the app, read when the document is built, so a `Use` after the routes still counts. The unexported fields are what only a first-party middleware declares, because each reaches the chain's state or the route's plan: the room `RequestID` and a RateLimiter write in the request's slab, CSRF's 403 being only for a state-changing method and its check of the app's origins, the ConcurrencyLimiter's 503 being the one with `Retry-After`, and Idempotency's check of each route it is on.
+MiddlewareInfo is what a Middleware states about itself. The zero MiddlewareInfo states nothing, as a Middleware that is not a Describer does; any other needs a `Name`, or the middleware is refused where it is given. A middleware given to `App.Use` has its answers on every route of the app, read when the document is built, so a `Use` after the routes still counts. The unexported fields are what only a first-party middleware declares, because each reaches the chain's state or the route's plan: the room `RequestID` and a `limit.Rate` write in the request's slab, CSRF's 403 being only for a state-changing method and its check of the app's origins, the ConcurrencyLimiter's 503 being the one with `Retry-After`, and Idempotency's check of each route it is on.
 
 What Registration refuses, after the route or scope label (`app`, `group "/g"`, `GET /x`):
 
@@ -172,7 +172,7 @@ AppOnly is `App.Use` only, for a middleware that must see requests no route matc
 const NotOnApp Placement = 2
 ```
 
-NotOnApp is a group or a route only (`Use`, `Group.Use`, `UseEach`), for a middleware that needs the route it runs for. Idempotency declares it: it keeps an answer for each route. Given to `App.Use`, it is refused.
+NotOnApp is a group or a route only (`Use`, `Group.Use`, `UseEach`), for a middleware that needs the route it runs for. The middleware of `bites/idempotency` declares it: it keeps an answer for each route. Given to `App.Use`, it is refused.
 
 ### `Placement.String`
 
@@ -193,10 +193,9 @@ Wrap returns a Middleware that runs `fn` in place of `inner` and keeps `inner`'s
 <!-- compiles: decls -->
 
 ```go
-func wireLogged(app *bites.App, limiter *bites.RateLimiter) {
-	limit := limiter.Middleware()
-	app.Use(bites.Wrap(limit, func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
-		res, err := limit.Serve(ctx, req, next)
+func wireLogged(app *bites.App, perIP *limit.Rate) {
+	app.Use(bites.Wrap(perIP, func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		res, err := perIP.Serve(ctx, req, next)
 		if res.Status() == 429 {
 			slog.InfoContext(ctx, "rate limited", "path", req.Path())
 		}
@@ -295,7 +294,7 @@ VerifiedChains is the client certificate of an mTLS connection as `crypto/tls` v
 func (r Request) ClientAddr() netip.Addr
 ```
 
-ClientAddr is the client's address as far as the app can trust it: the peer of the connection, unless the peer is one of the trusted proxies of [`WithTrustedProxies`](./app.md#withtrustedproxies), in which case it is read from their header. From `X-Forwarded-For` it is the rightmost address that is not a trusted proxy: each line of a repeated header is read in turn, the last line rightmost; a port written after an address is dropped; an element that does not parse, or is `unknown`, stops the walk and answers the nearest trusted address to its right; when every element is trusted it is the leftmost one. From another header it is the one address of its last line, or the peer when that does not parse. An IPv4 address mapped into IPv6 is answered as IPv4. It allocates nothing, and answers the zero `Addr` after the request was answered. It is the default key of a [`RateLimiter`](./security.md#ratelimiter).
+ClientAddr is the client's address as far as the app can trust it: the peer of the connection, unless the peer is one of the trusted proxies of [`WithTrustedProxies`](./app.md#withtrustedproxies), in which case it is read from their header. From `X-Forwarded-For` it is the rightmost address that is not a trusted proxy: each line of a repeated header is read in turn, the last line rightmost; a port written after an address is dropped; an element that does not parse, or is `unknown`, stops the walk and answers the nearest trusted address to its right; when every element is trusted it is the leftmost one. From another header it is the one address of its last line, or the peer when that does not parse. An IPv4 address mapped into IPv6 is answered as IPv4. It allocates nothing, and answers the zero `Addr` after the request was answered. It is the default key of a [`limit.Rate`](./limit.md#limitrate).
 
 Guide: [deploying](../guide/deploying.md#behind-a-load-balancer). Decision: [ADR 0025](../adr/0025-no-proxy-is-trusted-by-default.md).
 
@@ -700,82 +699,4 @@ app.Get("/report", func(ctx context.Context, in struct{}) (bites.Text, error) {
 
 ## Concurrency limit
 
-### `NewConcurrencyLimiter`
-
-```go
-func NewConcurrencyLimiter(o ConcurrencyOptions) *ConcurrencyLimiter
-```
-
-NewConcurrencyLimiter returns a limiter that lets at most `Limit` requests run at once behind its `Middleware`, queues up to `Backlog` more for at most `MaxWait`, and answers the rest 503 with `Retry-After` ([ADR 0091](../adr/0091-a-concurrency-limiter-bounds-the-requests-running-queues-a-few-and-answers-the-rest-503.md)). It panics, naming the constructor, the field and the line it was called from, when `Name` is empty, longer than 32 or not letters, digits, `-` and `_`; when `Limit` is below 1; when `Backlog` or `MaxWait` is given with no `Limit`; when `Limit` or `Backlog` is above 1,073,741,824; when `Backlog` or `MaxWait` is negative; and when `NoBacklog` is given with a `Backlog` or a `MaxWait`. Allocations: none for a request that finds a free slot, so a typed POST stays at 2 ([ADR 0003](../adr/0003-the-trade-budget.md)).
-
-<!-- compiles: body -->
-
-```go
-reports := bites.NewConcurrencyLimiter(bites.ConcurrencyOptions{Name: "reports", Limit: 4})
-app.Get("/reports/year", func(ctx context.Context, in struct{}) (bites.Text, error) {
-	return bites.Text{}, nil
-}, bites.Use(reports.Middleware()))
-```
-
-### `ConcurrencyLimiter`
-
-```go
-type ConcurrencyLimiter struct {
-	// unexported fields
-}
-```
-
-ConcurrencyLimiter bounds how many requests run at once behind its `Middleware`. One limiter given to several scopes is one limit shared by all of them; one limiter made for each route is a limit for each. A request that finds a free slot takes it and runs. When `Limit` are running a request joins the backlog if it has room, behind those already there, and is handed the next slot that frees, in arrival order. A request leaves the backlog with a 503 when it has waited `MaxWait` or when Shutdown starts, and silently, giving its place back, when its context is done (the client disconnected, or a `Timeout` outside the limiter passed). The slot is released when the chain inside the limiter returns, a panic included. A `Stream` or `SSE` that a handler returns runs after the chain has returned, so it is not counted. Give a limiter to one app.
-
-The 503 is problem+json whose detail names the limiter and the reason, with `Retry-After`; `errors.Is(err, ErrShed)` finds it in an `Outcome`, and `Metrics` counts it as `bites_requests_shed_total`. The first refusal is logged at Warn, and then at most one line a second with the number refused since the last. A request that waited and ran adds `limiter` and `limiter_wait` to its access record. The API document gives the route a `503` that refers to `ServiceUnavailable`.
-
-### `ConcurrencyLimiter.Middleware`
-
-```go
-func (l *ConcurrencyLimiter) Middleware() Middleware
-```
-
-Middleware limits the requests that reach it. Give it to `app.Use` to bound every request, a 404 included, or with `Use` to a group or a route. Put a `RateLimiter` outside it, since the limit shares capacity first come first served and so one client's burst fills the backlog unless something per client is outside.
-
-### `ConcurrencyLimiter.Stats`
-
-```go
-func (l *ConcurrencyLimiter) Stats() ConcurrencyStats
-```
-
-Stats returns the limiter's counts now. It takes the limiter's lock briefly and is for a gauge scraped every few seconds, not for every request.
-
-### `ConcurrencyOptions`
-
-```go
-type ConcurrencyOptions struct {
-	Name      string
-	Limit     int
-	Backlog   int
-	MaxWait   time.Duration
-	NoBacklog bool
-}
-```
-
-ConcurrencyOptions configures `NewConcurrencyLimiter`. `Name` is required: it names the limiter in the 503, the log line and `Stats`. `Limit`, required and at least 1, is the most requests that run at once. `Backlog` is how many may wait in arrival order when `Limit` are running, `Limit` when zero; a request that finds it full is refused at once. `MaxWait` is how long a request may wait for a slot, one second when zero, and it is what `Retry-After` says rounded up to whole seconds, at least 1. `NoBacklog` refuses at once when `Limit` are running, with no waiting: it is a field of its own because a zero `Backlog` is the default; it is refused with a `Backlog` or a `MaxWait`.
-
-### `ConcurrencyStats`
-
-```go
-type ConcurrencyStats struct {
-	Running, Waiting                      int
-	Queued, Waited                        uint64
-	WaitTotal                             time.Duration
-	ShedFull, ShedWait, ShedShutdown, Left uint64
-}
-```
-
-ConcurrencyStats is a limiter's counts at one moment. `Running` and `Waiting` are gauges; the rest only rise. `Queued` counts the requests that entered the backlog, whatever came of them; `Waited` those that ran after waiting, with `WaitTotal` the time they spent there; `ShedFull` the requests refused because `Limit` were running and `Backlog` waiting; `ShedWait` those that waited `MaxWait` without a slot; `ShedShutdown` those refused because Shutdown had started; `Left` those that left the backlog because their context was done, which are not shed.
-
-### `ErrShed`
-
-```go
-var ErrShed = errors.New("bites: the request was shed by a concurrency limit")
-```
-
-ErrShed is what `errors.Is` finds in the `Err` of an `Outcome` for a request a `ConcurrencyLimiter` refused, so an Observer can tell a shed 503 from a 503 the handler chose.
+The concurrency limiter is [`limit.Concurrency`](./limit.md#limitconcurrency), in the core's package [`limit`](./limit.md). It is a `Middleware` itself, given to `Use` as it is.

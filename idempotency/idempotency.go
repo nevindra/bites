@@ -1,0 +1,661 @@
+// Package idempotency answers a write sent again with the same Idempotency-Key with the answer of
+// the first (ADR 0090), so a client that timed out and retries does not charge a card twice. New
+// returns the middleware; give it to the routes that take such writes with bites.Use:
+//
+//	pay := idempotency.New(idempotency.Options{Required: true})
+//	app.Post("/payments", createPayment, bites.Use(pay))
+//
+// The middleware claims the key in a Store before the handler runs, keeps the answer when the
+// handler succeeded, and replays it for the same request sent again. The default Store is in the
+// memory of the process; a Store shared by instances behind one balancer is held to the contract
+// of Store by bitetest.TestIdempotencyStore (ADR 0086).
+package idempotency
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"hash"
+	"log/slog"
+	"math/rand/v2"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/internal/mwhook"
+)
+
+// Options configures the middleware New returns. The zero value is a usable configuration: the
+// header Idempotency-Key, optional, answers kept for 24 hours in a bounded in-memory store.
+type Options struct {
+	// Header is the name of the request header that carries the key; "Idempotency-Key" when empty.
+	// It must be an HTTP token.
+	Header string
+
+	// Required refuses a POST or PATCH that has no key with a 400 problem+json naming the header.
+	// When false (the zero value) such a request goes on with no protection, which is what an
+	// optional key means; a route that takes payments sets it. Requests of any other method never
+	// need a key.
+	Required bool
+
+	// MaxKeyLength is the longest key accepted, in bytes; 255 when zero, at most 1024. A key is
+	// printable ASCII with no space, quote or comma, one pair of double quotes around it (the
+	// structured-field form of the IETF draft) being removed first; anything else is a 400
+	// problem+json naming the header.
+	MaxKeyLength int
+
+	// Scope names who a key belongs to, so one client cannot replay another's key. It is called for
+	// each request that has a key; two requests with the same key and different scopes are two
+	// different keys. When nil the scope is what the request presents as credentials: its
+	// Authorization header and its Cookie header, so two clients with different tokens or sessions
+	// never share a key and the key is never visible to a client that does not hold the same
+	// credentials. A middleware runs before the Providers of ADR 0048, so it cannot know the user's
+	// id; a Scope that returns the id of a tenant header or the prefix of an API key replaces the
+	// default, and a Scope that returns "" gives every request the same scope, which is for a route
+	// whose callers are not authenticated (a webhook) and whose keys are unguessable.
+	Scope func(bites.Request) string
+
+	// TTL is how long an answer is kept after it was produced; 24 hours when zero, at least a
+	// second. A key sent again after that is a new request.
+	TTL time.Duration
+
+	// InFlight is how long a claim holds while the handler runs; one minute when zero, at least a
+	// second and at most TTL. A request with the same key that arrives meanwhile is answered 409.
+	// A handler that runs longer than InFlight loses its claim, and a duplicate may then run it
+	// again beside it: set it above the longest the route can take (a Timeout belongs on the
+	// route).
+	InFlight time.Duration
+
+	// MaxAnswer is the largest answer body kept, in bytes; 64 KiB when zero. The answer of a
+	// request that did its work and is larger is not kept: the first request gets its answer, a
+	// duplicate gets a 409 that says the request was handled and its answer was too large to keep,
+	// and a line at Warn names the route and the size. The work is never run twice for it.
+	MaxAnswer int
+
+	// Store keeps the claims and the answers, so instances behind one balancer share them; the
+	// in-memory store of this process when nil, which is per instance (two instances behind a
+	// balancer each remember only what they served).
+	Store Store
+
+	// MaxKeys bounds the in-memory store: 10,000 keys when zero. It is refused together with Store.
+	MaxKeys int
+
+	// MaxBytes bounds the answers the in-memory store holds, headers and bodies counted: 16 MiB
+	// when zero, at least twice MaxAnswer. It is refused together with Store.
+	MaxBytes int
+}
+
+// Store keeps what the middleware remembers: for each key, a claim while a request runs, and the
+// answer once it has finished. An implementation outside this package (Redis, Postgres) is held to
+// this comment by bitetest.TestIdempotencyStore (ADR 0086). Every method must be safe to call from
+// many goroutines, and read the time from bites.Now(ctx), not from a clock of its own, so a test
+// that moves the app's clock moves the store's. A store error is the answer to the request (a
+// 500): the middleware fails closed, because running the handler without the claim is the double
+// charge it exists to prevent.
+type Store interface {
+	// Claim records that a request is about to run for c.Key, if no request has. It returns State
+	// Claimed when the key had no live entry, and then holds the claim, with c.Fingerprint and
+	// c.Token, until bites.Now(ctx)+c.InFlight; State Running with the claim's own Fingerprint
+	// (not the caller's) while another claim is live; and State Done with the first request's
+	// Fingerprint and Answer once Complete has stored one and until its TTL passes. A claim past
+	// its InFlight, and an answer past its TTL, no longer exist. It must be atomic for a key: of
+	// several callers at once, exactly one gets Claimed. A store that cannot take a new key
+	// returns an error that matches ErrStoreFull.
+	Claim(ctx context.Context, c Claim) (Entry, error)
+
+	// Complete keeps c.Answer for c.Key, replacing a claim (whoever holds it) or an older answer,
+	// until bites.Now(ctx)+c.TTL. It does so whether or not the caller still holds the claim (it
+	// may have passed its InFlight, or been dropped to make room), because the work was done and
+	// its answer must not be lost. The Answer a later Claim returns is equal to the one stored,
+	// field for field, headers in their order.
+	Complete(ctx context.Context, c Completion) error
+
+	// Release removes the claim of key when it holds token, the Token of the Claim that took it,
+	// so the next Claim gets Claimed; it does nothing else. A key held by another claim (the
+	// caller's passed its InFlight and another request took the key), a key that holds an answer,
+	// and a key that holds nothing are left as they are, and none is an error.
+	Release(ctx context.Context, key string, token Token) error
+}
+
+// Claim is what Store.Claim is asked to record.
+type Claim struct {
+	// Key is the key in the store: a hash of the route, the scope and the client's key, 32
+	// hexadecimal characters, never the key or a credential itself.
+	Key string
+	// Fingerprint is a hash of the request (method, path, query and body), 64 hexadecimal
+	// characters: the same for a request sent again, different for another one.
+	Fingerprint string
+	// Token is what this claim is told apart by, from the claim of another request with the same
+	// key and fingerprint: Release removes the claim only when it holds the same Token.
+	Token Token
+	// InFlight is how long the claim holds: Options.InFlight.
+	InFlight time.Duration
+}
+
+// Completion is what Store.Complete is asked to keep.
+type Completion struct {
+	// Key is the key, as Claim.Key.
+	Key string
+	// Fingerprint is the fingerprint of the request that produced Answer, as Claim.Fingerprint.
+	Fingerprint string
+	// Answer is the answer to keep.
+	Answer Answer
+	// TTL is how long it is kept: Options.TTL.
+	TTL time.Duration
+}
+
+// Token is 16 random bytes the middleware makes for each claim, so a request releases only the
+// claim it took and never the one a later request took after its own passed its InFlight (ADR
+// 0090). The zero Token is never made.
+type Token [16]byte
+
+// String is the Token in hexadecimal, 32 characters, for a store that keeps it as text.
+func (t Token) String() string { return hex.EncodeToString(t[:]) }
+
+// State is what a store found for a key.
+type State uint8
+
+const (
+	// Claimed means the key was free and now belongs to the caller, who runs the request.
+	Claimed State = iota + 1
+	// Running means another request holds the key and has not finished.
+	Running
+	// Done means a request finished and its answer is kept.
+	Done
+)
+
+// String is the State's Go name: "Claimed", "Running" or "Done".
+func (s State) String() string {
+	switch s {
+	case Claimed:
+		return "Claimed"
+	case Running:
+		return "Running"
+	case Done:
+		return "Done"
+	}
+	return "State(" + strconv.Itoa(int(s)) + ")"
+}
+
+// Entry is what Store.Claim found for a key. The zero value is not a result: a store always sets
+// State.
+type Entry struct {
+	// State says whether the caller owns the key, another request is running, or one has finished.
+	State State
+	// Fingerprint is that of the request that holds or held the key; empty when State is Claimed.
+	Fingerprint string
+	// Answer is the kept answer when State is Done. The middleware never changes it; a store that
+	// returns the slices it holds must not change them afterwards either.
+	Answer Answer
+}
+
+// Answer is an answer kept to be sent again: what a request that did its work produced.
+type Answer struct {
+	// Status is the status code, 200 to 399.
+	Status int
+	// ContentType is the Content-Type of the answer; empty when it had none.
+	ContentType string
+	// Headers are the answer's other headers in the order they were written (Location, Set-Cookie,
+	// those of the handler and of the middleware inside this one). The ones the engine adds when
+	// it writes (Date, Content-Length, Connection) are not kept.
+	Headers []Header
+	// Body is the answer body as the handler produced it, before any compression.
+	Body []byte
+	// TooLarge is true when the request did its work but its answer was over MaxAnswer and was not
+	// kept: Status, ContentType, Headers and Body are then empty.
+	TooLarge bool
+}
+
+// Header is one header line of a kept answer.
+type Header struct{ Name, Value string }
+
+// ErrStoreFull is what a store's Claim returns, wrapped or not, when it cannot take a new key
+// because every key it holds belongs to a request still running. The middleware answers 503 with
+// Retry-After and never runs the handler.
+var ErrStoreFull = errors.New("idempotency: the store holds only requests still running and has no room for another key")
+
+const (
+	defaultHeader   = "Idempotency-Key"
+	defaultTTL      = 24 * time.Hour
+	defaultInFlight = time.Minute
+	defaultAnswer   = 64 << 10
+	defaultKeys     = 10_000
+	defaultBytes    = 16 << 20
+	maxKeyLength    = 1024
+	replayedHeader  = "Idempotent-Replayed"
+)
+
+// hooks are what the core gives this package of a request and its answer (internal/mwhook).
+var hooks = mwhook.Get[bites.Request, bites.Response]()
+
+// middleware is the Middleware New returns.
+type middleware struct {
+	header    string
+	required  bool
+	maxKey    int
+	scope     func(bites.Request) string
+	ttl       time.Duration
+	inFlight  time.Duration
+	maxAnswer int
+	store     Store
+	mem       *memory
+	lastWarn  atomic.Int64 // unix nanoseconds of the last eviction warning
+}
+
+// New returns the middleware that answers a write sent again with the same key with the answer of
+// the first (ADR 0090). Give it to a route, a group or UseEach with bites.Use; the app's own Use
+// is refused at Registration, because the answer is kept by route and the body is read with the
+// route's limits, and so is a route that returns a File or a stream or reads its body part by
+// part. A POST or PATCH with the key header is claimed in the store, run, and its answer kept
+// when it is a 2xx or 3xx; every other request passes through untouched. Put it inside RequestID,
+// CORS and the rate limiter, so a replay still carries the request's id and counts against the
+// limit. It states in the API document of every POST and PATCH route it is on the statuses it may
+// answer instead of the route: 400 (a missing or malformed key), 409 (a request with the key still
+// running, or an answer too large to keep), 422 (the key sent with another request) and 503 (the
+// store is full).
+//
+// It panics when Header is not an HTTP token, MaxKeyLength is negative or over 1024, TTL or
+// InFlight is under a second, InFlight is over TTL, MaxAnswer, MaxKeys or MaxBytes is negative,
+// MaxBytes is under twice MaxAnswer, or MaxKeys or MaxBytes is given with a Store.
+func New(o Options) bites.Middleware {
+	const fn = "idempotency.New"
+	refuse := func(format string, args ...any) { hooks.Refuse(fn, fmt.Sprintf(format, args...)) }
+	if o.Header == "" {
+		o.Header = defaultHeader
+	}
+	if !isToken(o.Header) {
+		refuse("Header %q is not an HTTP header name: give a token such as %q", o.Header, defaultHeader)
+	}
+	if o.MaxKeyLength < 0 || o.MaxKeyLength > maxKeyLength {
+		refuse("MaxKeyLength is %d: give zero for 255, or a length from 1 to %d", o.MaxKeyLength, maxKeyLength)
+	}
+	if o.MaxKeyLength == 0 {
+		o.MaxKeyLength = 255
+	}
+	if o.TTL == 0 {
+		o.TTL = defaultTTL
+	}
+	if o.TTL < time.Second {
+		refuse("TTL is %v: give zero for 24 hours, or how long an answer is kept, at least a second", o.TTL)
+	}
+	if o.InFlight == 0 {
+		o.InFlight = min(defaultInFlight, o.TTL)
+	}
+	if o.InFlight < time.Second || o.InFlight > o.TTL {
+		refuse("InFlight is %v: give zero for a minute, or how long a claim holds while the handler runs, from a second to the TTL of %v", o.InFlight, o.TTL)
+	}
+	if o.MaxAnswer < 0 {
+		refuse("MaxAnswer is %d, which is not a size: give zero for 64 KiB, or the largest answer body kept in bytes", o.MaxAnswer)
+	}
+	if o.MaxAnswer == 0 {
+		o.MaxAnswer = defaultAnswer
+	}
+	if o.MaxKeys < 0 {
+		refuse("MaxKeys is %d, which is not a bound: give zero for 10,000, or a positive number", o.MaxKeys)
+	}
+	if o.MaxBytes < 0 {
+		refuse("MaxBytes is %d, which is not a bound: give zero for 16 MiB, or a positive number of bytes", o.MaxBytes)
+	}
+	if (o.MaxKeys > 0 || o.MaxBytes > 0) && o.Store != nil {
+		refuse("MaxKeys or MaxBytes is given with a Store: they bound the in-memory store, which a Store replaces, so bound the Store's own memory instead")
+	}
+	m := &middleware{
+		header: o.Header, required: o.Required, maxKey: o.MaxKeyLength, scope: o.Scope,
+		ttl: o.TTL, inFlight: o.InFlight, maxAnswer: o.MaxAnswer, store: o.Store,
+	}
+	if m.store == nil {
+		keys, size := o.MaxKeys, o.MaxBytes
+		if keys == 0 {
+			keys = defaultKeys
+		}
+		if size == 0 {
+			size = max(defaultBytes, 2*o.MaxAnswer)
+		}
+		if size < 2*o.MaxAnswer {
+			refuse("MaxBytes is %d, under twice MaxAnswer of %d: the store must hold at least two of the largest answers, so give a larger MaxBytes or a smaller MaxAnswer", size, o.MaxAnswer)
+		}
+		m.mem = newMemory(keys, size)
+		m.store = m.mem
+	}
+	return m
+}
+
+// Describe declares the statuses the middleware may answer instead of the route, and that it is
+// for a group or a route only (ADR 0022, ADR 0069).
+func (m *middleware) Describe() bites.MiddlewareInfo {
+	return bites.MiddlewareInfo{Name: "idempotency", Answers: []int{400, 409, 422, 503}, Place: bites.NotOnApp}
+}
+
+// FirstParty declares, through internal/mwhook, what MiddlewareInfo has no exported field for: why
+// it is not for the app, that its answers are for POST and PATCH only, and the check of each typed
+// route it is on.
+func (m *middleware) FirstParty() mwhook.Declaration {
+	return mwhook.Declaration{
+		Why:     "it keeps an answer for each route and reads the body with the route's limits, so on the app it has no route to do either",
+		Methods: []string{"POST", "PATCH"},
+		OnRoute: checkRoute,
+	}
+}
+
+// Serve is the middleware.
+func (m *middleware) Serve(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+	if method := req.Method(); method != "POST" && method != "PATCH" {
+		return next.Call(ctx), nil
+	}
+	n := countHeader(req, m.header)
+	if n == 0 {
+		if m.required {
+			return bites.Response{}, m.badKey("the " + m.header + " header is required: send a key that is the same for every retry of this request and new for a different one")
+		}
+		return next.Call(ctx), nil
+	}
+	key, why := m.readKey(req, n)
+	if why != "" {
+		return bites.Response{}, m.badKey(why)
+	}
+	route, live := hooks.Route(req)
+	if !live {
+		return next.Call(ctx), nil // a Request kept past its request: nothing to claim
+	}
+	log := hooks.Logger(req)
+	if route == "" {
+		log.Error("bites: idempotency ran outside a route; give it to a route or a group with Use")
+		return bites.Response{}, errors.New("idempotency: no route")
+	}
+	body, status, reason := hooks.ReadBody(req)
+	if status != 0 {
+		return bites.Problem(status, reason), nil
+	}
+	fp := fingerprint(req, body)
+	sk := m.storeKey(req, route, key)
+	token := newToken()
+	e, err := m.store.Claim(ctx, Claim{Key: sk, Fingerprint: fp, Token: token, InFlight: m.inFlight})
+	if err != nil {
+		if errors.Is(err, ErrStoreFull) {
+			log.Error("bites: the idempotency store is full of requests still running", "route", route, "error", err)
+			return bites.Response{}, bites.ServiceUnavailable("too many requests with an "+m.header+" are running; retry shortly").WithHeader("Retry-After", "1")
+		}
+		return bites.Response{}, err
+	}
+	switch e.State {
+	case Claimed:
+	case Running, Done:
+		return m.duplicate(req, e, fp)
+	default:
+		log.Error("bites: an idempotency.Store returned no State from Claim; it must return Claimed, Running or Done", "store", fmt.Sprintf("%T", m.store))
+		return bites.Response{}, errors.New("idempotency: the store returned no state")
+	}
+
+	// The claim is ours. Whatever happens next, including a panic that unwinds through here, the
+	// claim is either completed or released, so a retry never waits for InFlight to pass. Release
+	// names the claim by its token, so a claim another request took after ours lapsed is kept.
+	settled := false
+	store := context.WithoutCancel(ctx) // the client may be gone; the work is done and its answer is kept all the same
+	defer func() {
+		if !settled {
+			if err := m.store.Release(store, sk, token); err != nil {
+				log.Error("bites: idempotency could not release a claim; a retry gets 409 until InFlight passes", "route", route, "error", err)
+			}
+		}
+	}()
+	res := next.Call(ctx)
+	ans, keep, why := m.answerOf(res)
+	switch {
+	case !keep:
+		log.Debug("bites: idempotency did not keep an answer", "route", route, "status", res.Status(), "reason", why)
+		return res, nil
+	case why != "":
+		log.Warn("bites: idempotency did not keep an answer: "+why+"; a request sent again with this key is answered 409, and the work is not run twice", "route", route, "status", res.Status(), "limit", m.maxAnswer)
+	}
+	if err := m.store.Complete(store, Completion{Key: sk, Fingerprint: fp, Answer: ans, TTL: m.ttl}); err != nil {
+		log.Error("bites: idempotency could not keep an answer; a retry may run the request again", "route", route, "error", err)
+		return res, nil
+	}
+	settled = true
+	m.noteEvictions(ctx, log)
+	return res, nil
+}
+
+// newToken is 16 random bytes from the runtime's per-goroutine ChaCha8 generator, which is seeded
+// from the system's and allocates nothing. A token is never a secret (no client sees it): it only
+// tells one claim from another, so two of the same are a 2^-128 chance. The zero Token is skipped.
+func newToken() Token {
+	var t Token
+	for t == (Token{}) {
+		binary.LittleEndian.PutUint64(t[:8], rand.Uint64())
+		binary.LittleEndian.PutUint64(t[8:], rand.Uint64())
+	}
+	return t
+}
+
+// badKey is the 400 of a missing, repeated or malformed key, naming the header in the location of
+// its error as every client error does (ADR 0012).
+func (m *middleware) badKey(message string) error {
+	type fault struct{ Location, Message string }
+	return bites.BadRequest(message).With("errors", []fault{{Location: "header." + m.header, Message: message}})
+}
+
+// readKey reads the key from the header, which n lines carry.
+func (m *middleware) readKey(req bites.Request, n int) (key, why string) {
+	if n > 1 {
+		return "", "the " + m.header + " header is sent " + strconv.Itoa(n) + " times: send it once"
+	}
+	v := req.Header(m.header)
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		v = v[1 : len(v)-1]
+	}
+	if v == "" || len(v) > m.maxKey {
+		return "", "the " + m.header + " header must be 1 to " + strconv.Itoa(m.maxKey) + " characters, printable ASCII with no space, quote or comma"
+	}
+	for i := 0; i < len(v); i++ {
+		if c := v[i]; c <= ' ' || c > '~' || c == '"' || c == ',' {
+			return "", "the " + m.header + " header must be 1 to " + strconv.Itoa(m.maxKey) + " characters, printable ASCII with no space, quote or comma"
+		}
+	}
+	return v, ""
+}
+
+// duplicate answers a request whose key is held or was answered already: 422 when it is not the
+// same request, 409 while the first still runs, and the first answer when it has finished.
+func (m *middleware) duplicate(req bites.Request, e Entry, fp string) (bites.Response, error) {
+	if e.Fingerprint != fp {
+		req.AddLogAttrs(slog.String("idempotency", "mismatch"))
+		return bites.Response{}, bites.UnprocessableEntity("this " + m.header + " was already used with a different request (another method, path, query or body): send a new key for a different request, and the same key only to repeat this one")
+	}
+	if e.State == Running {
+		req.AddLogAttrs(slog.String("idempotency", "in_flight"))
+		return bites.Response{}, bites.Conflict("a request with this "+m.header+" is still running: retry after it has finished").WithHeader("Retry-After", "1")
+	}
+	a := e.Answer
+	if a.TooLarge {
+		req.AddLogAttrs(slog.String("idempotency", "too_large"))
+		return bites.Response{}, bites.Conflict("a request with this " + m.header + " was handled, but its answer was too large to keep and cannot be sent again: read the resource it changed instead of repeating the request")
+	}
+	req.AddLogAttrs(slog.String("idempotency", "replayed"))
+	res := bites.NewResponse(a.Status)
+	if a.ContentType != "" || len(a.Body) > 0 {
+		res.SetBody(a.ContentType, string(a.Body))
+	}
+	for _, h := range a.Headers {
+		res.AddHeader(h.Name, h.Value)
+	}
+	res.AddHeader(replayedHeader, "true")
+	return res, nil
+}
+
+// fingerprint is a hash of what makes two requests the same one: the method, the path and the
+// query as sent, and the body as received. Each part is length-prefixed so that a boundary cannot
+// be moved between them.
+func fingerprint(req bites.Request, body []byte) string {
+	h := sha256.New()
+	field(h, req.Method())
+	field(h, req.Path())
+	field(h, req.RawQuery())
+	var n [binary.MaxVarintLen64]byte
+	h.Write(n[:binary.PutUvarint(n[:], uint64(len(body)))])
+	h.Write(body)
+	var sum [sha256.Size]byte
+	return hex.EncodeToString(h.Sum(sum[:0]))
+}
+
+// storeKey is the key the store sees: a hash of the route, the scope and the client's key, so a key
+// is never shared by two routes or two clients, the store never holds a credential or the key
+// itself, and a key has a fixed length whatever the client sent.
+func (m *middleware) storeKey(req bites.Request, route, key string) string {
+	h := sha256.New()
+	field(h, route)
+	if m.scope != nil {
+		field(h, m.scope(req))
+	} else {
+		field(h, req.Header("authorization"))
+		field(h, joinedHeader(req, "cookie"))
+	}
+	field(h, key)
+	var sum [sha256.Size]byte
+	return hex.EncodeToString(h.Sum(sum[:0])[:16])
+}
+
+func field(h hash.Hash, s string) {
+	var n [binary.MaxVarintLen64]byte
+	h.Write(n[:binary.PutUvarint(n[:], uint64(len(s)))])
+	h.Write([]byte(s))
+}
+
+// joinedHeader is every line of a header, joined with a newline, since a Cookie header may be
+// sent as several lines and Request.Header returns the first.
+func joinedHeader(req bites.Request, name string) string {
+	var out string
+	for k, v := range req.Headers() {
+		if strings.EqualFold(k, name) {
+			out += v + "\n"
+		}
+	}
+	return out
+}
+
+// countHeader is how many lines of the head carry the header called name.
+func countHeader(req bites.Request, name string) int {
+	n := 0
+	for k := range req.Headers() {
+		if strings.EqualFold(k, name) {
+			n++
+		}
+	}
+	return n
+}
+
+// answerOf turns what the chain produced into an answer to keep. keep is false when the request
+// did not do its work (an error, a refusal, a stream) and the claim is released; keep with a
+// non-empty why is an answer too large, kept as the marker.
+func (m *middleware) answerOf(res bites.Response) (ans Answer, keep bool, why string) {
+	st := res.Status()
+	if st < 200 || st >= 400 {
+		return ans, false, "the status " + strconv.Itoa(st) + " is not a 2xx or a 3xx, so the request did not do its work"
+	}
+	if res.Streaming() {
+		return ans, false, "the answer is a stream"
+	}
+	var body []byte
+	switch kind, pending, lines, text := hooks.Answer(res); kind {
+	case mwhook.Pending:
+		if len(pending) > m.maxAnswer {
+			return Answer{TooLarge: true}, true, "the answer body is " + strconv.Itoa(len(pending)) + " bytes, over MaxAnswer"
+		}
+		body = bytes.Clone(pending)
+		ans.Headers = appendLines(ans.Headers, lines)
+	case mwhook.Fresh:
+		if len(text) > m.maxAnswer {
+			return Answer{TooLarge: true}, true, "the answer body is " + strconv.Itoa(len(text)) + " bytes, over MaxAnswer"
+		}
+		body = []byte(text)
+	default:
+		return ans, false, "the answer is not one the chain produced"
+	}
+	ans.Status, ans.ContentType, ans.Body = st, res.ContentType(), body
+	for i := 0; ; i++ {
+		name, value, ok := hooks.Pair(res, i)
+		if !ok {
+			break
+		}
+		ans.Headers = append(ans.Headers, Header{name, value})
+	}
+	return ans, true, ""
+}
+
+// appendLines parses the header lines the engine holds ("Name: value\r\n") into pairs, leaving
+// out Content-Type, which the answer keeps beside them.
+func appendLines(dst []Header, block []byte) []Header {
+	for len(block) > 0 {
+		i := bytes.Index(block, []byte("\r\n"))
+		if i < 0 {
+			i = len(block)
+		}
+		line := block[:i]
+		block = block[min(len(block), i+2):]
+		c := bytes.IndexByte(line, ':')
+		if c <= 0 {
+			continue
+		}
+		name := string(line[:c])
+		if strings.EqualFold(name, "content-type") {
+			continue
+		}
+		dst = append(dst, Header{name, strings.TrimLeft(string(line[c+1:]), " ")})
+	}
+	return dst
+}
+
+// noteEvictions says, at most every ten seconds, that the in-memory store dropped answers before
+// their time to live to make room, since a retry of one of them runs again.
+func (m *middleware) noteEvictions(ctx context.Context, log *slog.Logger) {
+	if m.mem == nil {
+		return
+	}
+	n := m.mem.takeEvicted()
+	if n == 0 {
+		return
+	}
+	now := bites.Now(ctx).UnixNano()
+	last := m.lastWarn.Load()
+	if now-last < int64(10*time.Second) || !m.lastWarn.CompareAndSwap(last, now) {
+		return
+	}
+	log.Warn("bites: the in-memory idempotency store dropped answers before their TTL to stay within MaxKeys and MaxBytes; a request sent again with one of those keys runs again: raise the bounds, put a rate limit in front, or use a shared Store",
+		slog.Int64("dropped", n))
+}
+
+// checkRoute refuses a route that cannot keep an answer or compare a body: one that returns a
+// File or a stream, whose answer is written after the chain has returned, and one whose body is an
+// Upload, a multipart form or a BodyReader, which is read part by part and never whole (ADR 0090).
+func checkRoute(r mwhook.Route) error {
+	if r.WritesLater {
+		return errors.New("idempotency is on a route that returns a File or a stream, whose body is written after the middleware has returned, so there is no answer to keep: take idempotency off this route, or return the answer whole")
+	}
+	if r.BodyInParts {
+		return errors.New("idempotency is on a route whose body is an Upload, a multipart form or a BodyReader, which is read part by part and cannot be compared whole: take idempotency off this route, or have the client create the resource with a JSON request and send the file to it")
+	}
+	return nil
+}
+
+// isToken reports whether s is an HTTP token (RFC 9110 5.6.2): a header name.
+func isToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
+		default:
+			return false
+		}
+	}
+	return true
+}

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/limit"
 )
 
 // newApp builds the app without serving it, so a test builds the router (ADR 0007) and drives it
@@ -33,10 +34,11 @@ func newApp(cfg Config, store Store, hub *Hub, log *slog.Logger) *bites.App {
 	}
 	app := bites.New(opts...)
 
-	limiter := bites.NewRateLimiter(bites.RateLimitOptions{
+	limiter := limit.NewRate(limit.RateOptions{
+		Name:  "chat",
 		Limit: cfg.RateLimitPerMinute, Period: time.Minute, Burst: max(cfg.RateLimitPerMinute/6, 1),
 	})
-	app.Use(bites.RequestID(), bites.SecurityHeaders(), limiter.Middleware())
+	app.Use(bites.RequestID(), bites.SecurityHeaders(), limiter)
 
 	// The auth Provider: an Input with a User field is refused with a 401 before its handler runs.
 	app.Provide(toyTokens())

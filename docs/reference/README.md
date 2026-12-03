@@ -10,12 +10,13 @@ Every exported name of `bites`, `bitetest` and `stdhttp`, one heading each, with
 | [Input types](./input.md) | the Sections, `Opt`, `Null`, the constraint types, `Form`, `Raw`, `Upload` and `Part`, and the options that bound a body |
 | [Responses](./responses.md) | the status wrappers, `Text`, `Bytes`, `File`, `Static`, `Header`, `Cookie`, `OneOf2` to `OneOf4`, `Returns`, `Stream`, `SSE`, `Events` and their errors |
 | [Errors](./errors.md) | `StatusError` and its constructors, `Invalid` and `FieldError`, `ErrClientGone` and `Cause`, and the problem+json shape |
-| [Middleware](./middleware.md) | `Middleware`, `Request`, `Response`, `Next`, `Use`, `CORS`, `RequestID`, `Timeout` and `ConcurrencyLimiter` |
+| [Middleware](./middleware.md) | `Middleware`, `Request`, `Response`, `Next`, `Use`, `CORS`, `RequestID` and `Timeout` |
 | [Observability](./observability.md) | `Observer`, `Outcome`, `WithObserver`, `AccessLog`, `Metrics` and `ServeMetrics`, `Trace` and `WithTraceContext`, `WithHealth`, `WithShutdownDelay` and `SetReady` |
-| [Idempotency](./idempotency.md) | `Idempotency` and `NewIdempotency`, `IdempotencyOptions`, the `IdempotencyStore` interface and the types it passes |
+| [Idempotency](./idempotency.md) | the package `bites/idempotency`: `idempotency.New`, `idempotency.Options`, the `idempotency.Store` interface, the claim `Token` and the types the store passes |
 | [Providers](./providers.md) | `Provide` and `Override` on the app, a group and a route |
 | [Policies](./policies.md) | `Policy` and `Public` on the app, a group and a route: who may call each route |
-| [Security](./security.md) | `SecurityHeaders`, `BearerAuth`, `BasicAuth`, `APIKeyAuth`, `RateLimiter`, `Session` and `Sessions`, `CSRF` |
+| [Security](./security.md) | `SecurityHeaders`, `BearerAuth`, `BasicAuth`, `APIKeyAuth`, `Session` and `Sessions`, `CSRF` |
+| [limit](./limit.md) | the core's package of request limits: `limit.Rate`, a token bucket per key with its `limit.Store`, and `limit.Concurrency`, a bound on the requests running with a bounded backlog |
 | [WebSockets](./websocket.md) | `WebSocket` routes, `Socket`, `Inbox`, `Topic`, `NewTopic`, `Broker`, close information, and the origin and message limits |
 | [OpenAPI](./openapi.md) | `App.OpenAPI`, `Info`, `Summary`, `Description`, `Tag`, `Undocumented` and the `Descriptions` method |
 | [bitetest](./bitetest.md) | `Start`, `Server`, `Request`, `Response`, the WebSocket client `WS`, the fake `Clock`, the in-memory `Broker` and the conformance suites of the store interfaces |
@@ -26,9 +27,9 @@ Every exported name of `bites`, `bitetest` and `stdhttp`, one heading each, with
 | [pg](./pg.md) | the module that runs SQL written by hand: statements declared at package level and checked against the database by `Check`, rows read into structs by name, `Insert` and `Update` from the struct, `Tx`, constraint errors answered 409 or 422, keyset and offset pages (with a sort the client chooses from a list), seeds and factories, the statements observed and the slow ones logged, a pool with limits on, and `pgtest` |
 | [httpclient](./httpclient.md) | the module that makes outbound HTTP calls whose every failure says whether the request was sent, with opt-in bounded retries, a timeout and a body cap on by default |
 | [storage](./storage.md) | the module that keeps files behind one interface with a directory, an S3-compatible store and a memory disk, keys that cannot leave the store, a size limit on by default, and temporary URLs for download and direct upload |
-| [pgratelimit](./pgratelimit.md) | the module that keeps the buckets of a `RateLimiter` in Postgres as a `RateLimitStore`, so a limit holds across instances |
+| [pgratelimit](./pgratelimit.md) | the module that keeps the buckets of every `limit.Rate` in Postgres as a `limit.Store`, so a limit holds across instances |
 | [redissession](./redissession.md) | the module that keeps sessions in Redis or Valkey as an `OwnerSessionStore`, revocable by owner |
-| [redisratelimit](./redisratelimit.md) | the module that keeps the buckets of a `RateLimiter` in Redis or Valkey as a `RateLimitStore`, so a limit holds across instances |
+| [redisratelimit](./redisratelimit.md) | the module that keeps the buckets of every `limit.Rate` in Redis or Valkey as a `limit.Store`, so a limit holds across instances |
 | [cache](./cache.md) | the module that keeps typed values with a lifetime, counters and atomic locks in a Store, with `Remember`, `StaleFor`, the memory store and the suite a Store is tested with |
 | [pgcache](./pgcache.md) | the module that keeps a Cache in Postgres as a `cache.Store`, with its table from `Migrations()` and a Service that deletes expired rows |
 | [rediscache](./rediscache.md) | the module that keeps a Cache in Redis or Valkey as a `cache.Store`, every change one Lua script |
@@ -377,19 +378,22 @@ A heading is the exported name itself, so the anchor of `App.Get` is `app.md#app
 - [`httpclienttest.Reply.With`](./httpclient.md#httpclienttestreplywith)
 - [`httpclienttest.Reply.Times`](./httpclient.md#httpclienttestreplytimes)
 - [The log](./httpclient.md#the-log)
-- [`NewIdempotency`](./idempotency.md#newidempotency)
-- [`Idempotency`](./idempotency.md#idempotency)
-- [`Idempotency.Middleware`](./idempotency.md#idempotencymiddleware)
-- [`IdempotencyOptions`](./idempotency.md#idempotencyoptions)
-- [`IdempotencyStore`](./idempotency.md#idempotencystore)
-- [`IdempotencyState`](./idempotency.md#idempotencystate)
-- [`IdempotencyClaimed`](./idempotency.md#idempotencyclaimed)
-- [`IdempotencyRunning`](./idempotency.md#idempotencyrunning)
-- [`IdempotencyDone`](./idempotency.md#idempotencydone)
-- [`IdempotencyEntry`](./idempotency.md#idempotencyentry)
-- [`IdempotencyAnswer`](./idempotency.md#idempotencyanswer)
-- [`IdempotencyHeader`](./idempotency.md#idempotencyheader)
-- [`ErrIdempotencyStoreFull`](./idempotency.md#erridempotencystorefull)
+- [`idempotency.New`](./idempotency.md#idempotencynew)
+- [`idempotency.Options`](./idempotency.md#idempotencyoptions)
+- [`idempotency.Store`](./idempotency.md#idempotencystore)
+- [`idempotency.Claim`](./idempotency.md#idempotencyclaim)
+- [`idempotency.Completion`](./idempotency.md#idempotencycompletion)
+- [`idempotency.Token`](./idempotency.md#idempotencytoken)
+- [`idempotency.Token.String`](./idempotency.md#idempotencytokenstring)
+- [`idempotency.State`](./idempotency.md#idempotencystate)
+- [`idempotency.State.String`](./idempotency.md#idempotencystatestring)
+- [`idempotency.Claimed`](./idempotency.md#idempotencyclaimed)
+- [`idempotency.Running`](./idempotency.md#idempotencyrunning)
+- [`idempotency.Done`](./idempotency.md#idempotencydone)
+- [`idempotency.Entry`](./idempotency.md#idempotencyentry)
+- [`idempotency.Answer`](./idempotency.md#idempotencyanswer)
+- [`idempotency.Header`](./idempotency.md#idempotencyheader)
+- [`idempotency.ErrStoreFull`](./idempotency.md#idempotencyerrstorefull)
 - [The Sections](./input.md#the-sections)
 - [`CSV`](./input.md#csv)
 - [Presence](./input.md#presence)
@@ -491,6 +495,25 @@ A heading is the exported name itself, so the anchor of `App.Get` is `app.md#app
 - [`jwt.ErrNoExpiry`](./jwt.md#jwterrnoexpiry)
 - [Tokens for tests](./jwt.md#tokens-for-tests)
 - [`jwttest.Token`](./jwt.md#jwttesttoken)
+- [Rate limiting](./limit.md#rate-limiting)
+- [`limit.NewRate`](./limit.md#limitnewrate)
+- [`limit.Rate`](./limit.md#limitrate)
+- [`limit.Rate.Serve`](./limit.md#limitrateserve)
+- [`limit.Rate.Describe`](./limit.md#limitratedescribe)
+- [`limit.Rate.Allow`](./limit.md#limitrateallow)
+- [`limit.RateOptions`](./limit.md#limitrateoptions)
+- [`limit.Store`](./limit.md#limitstore)
+- [`limit.Take`](./limit.md#limittake)
+- [`limit.Decision`](./limit.md#limitdecision)
+- [Concurrency limit](./limit.md#concurrency-limit)
+- [`limit.NewConcurrency`](./limit.md#limitnewconcurrency)
+- [`limit.Concurrency`](./limit.md#limitconcurrency)
+- [`limit.Concurrency.Serve`](./limit.md#limitconcurrencyserve)
+- [`limit.Concurrency.Describe`](./limit.md#limitconcurrencydescribe)
+- [`limit.Concurrency.Stats`](./limit.md#limitconcurrencystats)
+- [`limit.ConcurrencyOptions`](./limit.md#limitconcurrencyoptions)
+- [`limit.ConcurrencyStats`](./limit.md#limitconcurrencystats-1)
+- [`limit.ErrShed`](./limit.md#limiterrshed)
 - [The Middleware type](./middleware.md#the-middleware-type)
 - [`Middleware`](./middleware.md#middleware)
 - [`MiddlewareFunc`](./middleware.md#middlewarefunc)
@@ -552,13 +575,6 @@ A heading is the exported name itself, so the anchor of `App.Get` is `app.md#app
 - [`RequestIDOptions`](./middleware.md#requestidoptions)
 - [`Timeout`](./middleware.md#timeout)
 - [Concurrency limit](./middleware.md#concurrency-limit)
-- [`NewConcurrencyLimiter`](./middleware.md#newconcurrencylimiter)
-- [`ConcurrencyLimiter`](./middleware.md#concurrencylimiter)
-- [`ConcurrencyLimiter.Middleware`](./middleware.md#concurrencylimitermiddleware)
-- [`ConcurrencyLimiter.Stats`](./middleware.md#concurrencylimiterstats)
-- [`ConcurrencyOptions`](./middleware.md#concurrencyoptions)
-- [`ConcurrencyStats`](./middleware.md#concurrencystats)
-- [`ErrShed`](./middleware.md#errshed)
 - [`migrate.Table`](./migrate.md#migratetable)
 - [`migrate.Migration`](./migrate.md#migratemigration)
 - [`migrate.Migration.Checksum`](./migrate.md#migratemigrationchecksum)
@@ -819,6 +835,7 @@ A heading is the exported name itself, so the anchor of `App.Get` is `app.md#app
 - [`pgnotify.ErrClosed`](./pgnotify.md#pgnotifyerrclosed)
 - [`pgratelimit.New`](./pgratelimit.md#pgratelimitnew)
 - [`pgratelimit.Options`](./pgratelimit.md#pgratelimitoptions)
+- [`pgratelimit.DB`](./pgratelimit.md#pgratelimitdb)
 - [`pgratelimit.DefaultTable`](./pgratelimit.md#pgratelimitdefaulttable)
 - [`pgratelimit.DefaultSweepEvery`](./pgratelimit.md#pgratelimitdefaultsweepevery)
 - [`pgratelimit.SweepGrace`](./pgratelimit.md#pgratelimitsweepgrace)
@@ -955,13 +972,6 @@ A heading is the exported name itself, so the anchor of `App.Get` is `app.md#app
 - [`AuthOptions`](./security.md#authoptions)
 - [`ErrInvalidCredentials`](./security.md#errinvalidcredentials)
 - [Rate limiting](./security.md#rate-limiting)
-- [`NewRateLimiter`](./security.md#newratelimiter)
-- [`RateLimiter`](./security.md#ratelimiter)
-- [`RateLimiter.Middleware`](./security.md#ratelimitermiddleware)
-- [`RateLimiter.Allow`](./security.md#ratelimiterallow)
-- [`RateLimitOptions`](./security.md#ratelimitoptions)
-- [`RateLimitStore`](./security.md#ratelimitstore)
-- [`RateLimitDecision`](./security.md#ratelimitdecision)
 - [Sessions](./security.md#sessions)
 - [`NewSessions`](./security.md#newsessions)
 - [`Sessions`](./security.md#sessions-1)

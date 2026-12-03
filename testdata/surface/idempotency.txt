@@ -1,0 +1,47 @@
+const Claimed State
+const Done
+const Running
+field Answer.Body []byte
+field Answer.ContentType string
+field Answer.Headers []Header
+field Answer.Status int
+field Answer.TooLarge bool
+field Claim.Fingerprint string
+field Claim.InFlight time.Duration
+field Claim.Key string
+field Claim.Token Token
+field Completion.Answer Answer
+field Completion.Fingerprint string
+field Completion.Key string
+field Completion.TTL time.Duration
+field Entry.Answer Answer
+field Entry.Fingerprint string
+field Entry.State State
+field Header.Name string
+field Header.Value string
+field Options.Header string
+field Options.InFlight time.Duration
+field Options.MaxAnswer int
+field Options.MaxBytes int
+field Options.MaxKeyLength int
+field Options.MaxKeys int
+field Options.Required bool
+field Options.Scope func(bites.Request) string
+field Options.Store Store
+field Options.TTL time.Duration
+func New(o Options) bites.Middleware
+method State.String func() string
+method Store.Claim func(ctx context.Context, c Claim) (Entry, error)
+method Store.Complete func(ctx context.Context, c Completion) error
+method Store.Release func(ctx context.Context, key string, token Token) error
+method Token.String func() string
+type Answer struct
+type Claim struct
+type Completion struct
+type Entry struct
+type Header struct
+type Options struct
+type State uint8
+type Store interface
+type Token [16]byte
+var ErrStoreFull

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"[[.Core]]"
+	"[[.Core]]/limit"
 	"[[.Core]]/modules/pg"
 )
 
@@ -33,9 +34,9 @@ type Deps struct {
 	// Sessions keeps the sessions on the server, so a sign-out ends one at once and a password
 	// change ends them all. Required.
 	Sessions bites.OwnerSessionStore
-	// AccountLimits and AddressLimits keep the sign-in limits, per account and per client address,
-	// for every instance together; in this process's memory when nil, as in a test.
-	AccountLimits, AddressLimits bites.RateLimitStore
+	// Limits keeps the sign-in limits, per account and per client address, for every instance
+	// together, each under its Name; in this process's memory when nil, as in a test.
+	Limits limit.Store
 	// Origins are the origins of the pages that call the API with the session cookie.
 	Origins []string
 	// ResetPage is the page a reset link opens, in your front end.
@@ -79,8 +80,8 @@ func newApp(d Deps) *bites.App {
 	app := bites.New(appOptions(d)...)
 
 	// The cheap limit by client address comes first, so a flood stops before any work.
-	perAddress := bites.NewRateLimiter(bites.RateLimitOptions{Limit: 600, Period: time.Minute, Burst: 100})
-	app.Use(bites.RequestID(), bites.SecurityHeaders(), perAddress.Middleware())
+	perAddress := limit.NewRate(limit.RateOptions{Name: "address", Limit: 600, Period: time.Minute, Burst: 100})
+	app.Use(bites.RequestID(), bites.SecurityHeaders(), perAddress)
 [[- if .Auth]]
 	// The session is a cookie, so another site's page must not be able to send it: CSRF lets
 	// through the app's own origins and refuses the rest.
@@ -97,8 +98,8 @@ func newApp(d Deps) *bites.App {
 
 	// Signing up, in and the password reset are for callers with no session: each is limited per
 	// client address, and sign-in and the reset per account too, in the handler.
-	authLimit := bites.NewRateLimiter(bites.RateLimitOptions{Limit: 20, Period: time.Minute, Burst: 10, Store: d.AddressLimits, Name: "auth-address"})
-	open := app.Group("/auth", bites.Public(), bites.Use(authLimit.Middleware()), bites.ErrorStatuses(429))
+	authLimit := limit.NewRate(limit.RateOptions{Name: "auth-address", Limit: 20, Period: time.Minute, Burst: 10, Store: d.Limits})
+	open := app.Group("/auth", bites.Public(), bites.Use(authLimit), bites.ErrorStatuses(429))
 	open.Post("/sign-up", auth.SignUp, bites.ErrorStatus[pg.Violation](409))
 	open.Post("/sign-in", auth.SignIn)
 	open.Post("/password-reset", auth.RequestReset)

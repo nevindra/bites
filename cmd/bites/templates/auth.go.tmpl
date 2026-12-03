@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"[[.Core]]"
+	"[[.Core]]/limit"
 	"[[.Core]]/modules/password"
 	"[[.Core]]/modules/pg"
 )
@@ -92,7 +93,7 @@ type Auth struct {
 	passwords  *password.Hasher
 	sessions   *bites.Sessions[Login]
 	signer     *bites.Signer
-	perAccount *bites.RateLimiter
+	perAccount *limit.Rate
 	now        func() time.Time
 	resetPage  string
 	verifyPage string
@@ -110,7 +111,7 @@ func newAuth(app *bites.App, d Deps) *Auth {
 		passwords: &password.Hasher{},
 		sessions:  newSessions(d),
 		signer:     bites.NewSigner(d.SignKey),
-		perAccount: bites.NewRateLimiter(bites.RateLimitOptions{Limit: 5, Period: time.Minute, Store: d.AccountLimits, Name: "auth-account"}),
+		perAccount: limit.NewRate(limit.RateOptions{Name: "auth-account", Limit: 5, Period: time.Minute, Store: d.Limits}),
 		now:        app.Clock().Now,
 		resetPage:  d.ResetPage,
 		verifyPage: d.VerifyPage,

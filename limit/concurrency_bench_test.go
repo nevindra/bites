@@ -1,7 +1,8 @@
-package bites
+package limit
 
 import (
 	"context"
+	"github.com/nevindra/bites"
 	"io"
 	"testing"
 	"time"
@@ -10,21 +11,23 @@ import (
 	"github.com/nevindra/bites/internal/memconn"
 )
 
-// BenchmarkAConcurrencyLimiterWithAFreeSlot is the cost of the limiter's fast path under
+// BenchmarkAConcurrencyWithAFreeSlot is the cost of the limiter's fast path under
 // parallel load, against a middleware that does nothing, on in-memory connections (ADR 0091).
-func BenchmarkAConcurrencyLimiterWithAFreeSlot(b *testing.B) {
-	pass := MiddlewareFunc(func(ctx context.Context, _ Request, next Next) (Response, error) { return next.Call(ctx), nil })
+func BenchmarkAConcurrencyWithAFreeSlot(b *testing.B) {
+	pass := bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+		return next.Call(ctx), nil
+	})
 	for _, tc := range []struct {
 		name string
-		mw   Middleware
+		mw   bites.Middleware
 	}{
 		{"empty middleware", pass},
-		{"limiter", NewConcurrencyLimiter(ConcurrencyOptions{Name: "bench", Limit: 1 << 20}).Middleware()},
+		{"limiter", NewConcurrency(ConcurrencyOptions{Name: "bench", Limit: 1 << 20})},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			app := New(WithClock(clock.NewFake(time.Now())), WithLogger(quiet()))
+			app := bites.New(bites.WithClock(clock.NewFake(time.Now())), bites.WithLogger(quiet()))
 			app.Public()
-			app.Get("/users/{id}", func(_ context.Context, in GetPlain) (budgetOut, error) { return budgetOut{ID: in.Path.ID}, nil }, Use(tc.mw))
+			app.Get("/users/{id}", func(_ context.Context, in GetPlain) (budgetOut, error) { return budgetOut{ID: in.Path.ID}, nil }, bites.Use(tc.mw))
 			ln := memconn.Listen(app.Clock())
 			go app.Serve(ln)
 			defer app.Close()

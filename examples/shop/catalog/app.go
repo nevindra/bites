@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/limit"
 	"github.com/nevindra/bites/modules/docsui"
 	"github.com/nevindra/bites/modules/jwt"
 )
@@ -146,7 +147,7 @@ func newApp(cfg Config) *bites.App {
 	}
 	app := bites.New(opts...)
 
-	limiter := bites.NewRateLimiter(bites.RateLimitOptions{Limit: 600, Period: time.Minute, Burst: 100})
+	limiter := limit.NewRate(limit.RateOptions{Name: "catalog", Limit: 600, Period: time.Minute, Burst: 100})
 	app.Use(
 		bites.RequestID(),
 		bites.CORS(bites.CORSOptions{
@@ -154,7 +155,7 @@ func newApp(cfg Config) *bites.App {
 			Methods: []string{"GET", "POST", "PUT", "DELETE"},
 			Headers: []string{"Content-Type", "Authorization"},
 		}),
-		limiter.Middleware(),
+		limiter,
 	)
 
 	verifier := jwt.New[Claims](jwt.Config{

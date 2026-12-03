@@ -483,7 +483,7 @@ func (a *App) serveChain(ex *engine.Exchange, rt *route, ps *router.Params) {
 		ex.AddSlab(len(t))
 	}
 	// Room for what the first-party middleware of this chain write into the slab, counted at
-	// Registration (slabRoom): nothing for a chain without RequestID or a RateLimiter, since every
+	// Registration (slabRoom): nothing for a chain without RequestID or a limit.Rate, since every
 	// byte a request allocates brings the next collection nearer (ADR 0003).
 	room := a.room
 	if rt != nil {
@@ -504,7 +504,7 @@ func (a *App) serveChain(ex *engine.Exchange, rt *route, ps *router.Params) {
 }
 
 // slabRoom is the room in a request's slab that the middleware among mw declared they write
-// into: the id RequestID generates (ADR 0032) and the RateLimit header of each RateLimiter
+// into: the id RequestID generates (ADR 0032) and the RateLimit header of each limit.Rate
 // (ADR 0055), so that neither costs an allocation, kept through Wrap. A MiddlewareInfo made outside
 // this package cannot reserve room, so other middleware reserve nothing.
 func slabRoom(mw []Middleware) int {

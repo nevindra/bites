@@ -1,17 +1,22 @@
 ---- MODULE Idempotency ----
 \* One Idempotency-Key, in one scope on one route, met by concurrent requests (ADR 0090). The key
 \* maps to an entry of the in-memory store: a claim while a request runs, an answer once one has
-\* finished, nothing otherwise. Idempotency.serve claims the key before the handler, runs the
-\* handler, then keeps the answer (Complete) when the request did its work or releases the claim
-\* (Release, in a deferred call that a panic goes through) when it did not. A request that finds
-\* the key held is a duplicate and gets the answer Idempotency.duplicate gives. Time is abstract:
-\* an entry's expiry has either not passed or passed. Two keys, two routes or two scopes are two
-\* entries that never meet, so one key is the whole rule.
+\* finished, nothing otherwise. middleware.Serve claims the key before the handler with a token of
+\* its own, runs the handler, then keeps the answer (Complete) when the request did its work or
+\* releases its claim by that token (Release, in a deferred call that a panic goes through) when it
+\* did not. A request that finds the key held is a duplicate and gets the answer
+\* middleware.duplicate gives. Time is abstract: an entry's expiry has either not passed or
+\* passed. Two keys, two routes or two scopes are two entries that never meet, so one key is the
+\* whole rule.
 \*
 \* The promises, in the words of ADR 0090:
 \*   HandlerRunsOnce      while an answer lives the handler's work is done once: no second run
 \*                        starts beside a run or after one that did its work
-\*   NoRunBesideARun      while a claim lives no second request runs the handler
+\*   NoRunBesideARun      no two requests run the handler at once
+\*   NoRunBesideALiveClaim while a claim lives no other request runs the handler, except one
+\*                        whose own claim passed its InFlight (a handler longer than InFlight)
+\*   NoRunAfterKeptWork   no request runs the handler after one did its work, in one life of
+\*                        the key, unless the store dropped the answer to make room
 \*   NoForeignAnswer      a duplicate never gets another request's answer: the key sent with
 \*                        another fingerprint is refused, not answered
 \*   ReplayIsKeptWork     a replay is the answer of a request that did its work
@@ -27,9 +32,10 @@ CONSTANTS
   Evicts,       \* the store may drop the key's answer to make room for another key
   \* Plants: each is TRUE in the code; FALSE brings back the bug it guards.
   CompareFingerprint,   \* duplicate answers 422 when the fingerprint is not the entry's
-  ClaimAtomic,          \* Claim reads and writes the key under one lock (memoryIdempotency.Claim)
+  ClaimAtomic,          \* Claim reads and writes the key under one lock (memory.Claim)
   ReleaseOnEnd,         \* a request that did not do its work releases its claim, a panic too
-  ReleaseKeepsAnswers,  \* Release removes a claim and nothing else (memoryIdempotency.Release)
+  ReleaseKeepsAnswers,  \* Release removes a claim and nothing else (memory.Release)
+  ReleaseChecksToken,   \* Release removes the claim only when it holds the caller's token (memory.Release)
   CompleteKeeps,        \* a request that did its work keeps its answer with Complete
   CompleteAlways,       \* Complete keeps the answer whether or not the key still holds a claim
   EvictSparesClaims     \* making room drops answers, never a claim that has not passed its time
@@ -48,26 +54,30 @@ VARIABLES
   res,      \* res[r]: what request r was answered: "none", "ran", "replay", "running", "large", "mismatch"
   out,      \* out[r]: how the handler of r ended: "none", "ok", "large", "fail"
   from,     \* from[r]: the request whose entry the duplicate r met, or None
-  gen       \* gen[r]: the life of the key when r claimed it (a history variable)
+  gen,      \* gen[r]: the life of the key when r claimed it (a history variable)
+  lapsed,   \* the requests whose claim passed its time while they ran (a history variable)
+  rerun     \* a request claimed the key after one of the same life did its work (a history variable)
 
-vars == <<entry, owner, big, expired, life, pc, res, out, from, gen>>
+vars == <<entry, owner, big, expired, life, pc, res, out, from, gen, lapsed, rerun>>
 
 Init ==
   /\ entry = "none" /\ owner = None /\ big = FALSE /\ expired = FALSE /\ life = 1
   /\ pc = [r \in Requests |-> "new"] /\ res = [r \in Requests |-> "none"]
   /\ out = [r \in Requests |-> "none"] /\ from = [r \in Requests |-> None]
   /\ gen = [r \in Requests |-> 0]
+  /\ lapsed = {} /\ rerun = FALSE
 
 \* A key with no entry, or whose entry has passed its time, is free: Claim forgets the old entry.
 Free == entry = "none" \/ expired
 
-\* memoryIdempotency.Claim on a free key: the claim is recorded, held until now+inFlight.
+\* memory.Claim on a free key: the claim is recorded with r's token, held until now+InFlight.
 Take(r) ==
   /\ entry' = "claim" /\ owner' = r /\ big' = FALSE /\ expired' = FALSE
   /\ pc' = [pc EXCEPT ![r] = "running"] /\ gen' = [gen EXCEPT ![r] = life]
-  /\ UNCHANGED <<life, res, out, from>>
+  /\ rerun' = (rerun \/ \E w \in Requests : gen[w] = life /\ out[w] \in {"ok", "large"})
+  /\ UNCHANGED <<life, res, out, from, lapsed>>
 
-\* Idempotency.duplicate: the key is held. A fingerprint that is not the entry's is a 422, then a
+\* middleware.duplicate: the key is held. A fingerprint that is not the entry's is a 422, then a
 \* claim still running is a 409, then an answer too large to keep is a 409, then the replay.
 Duplicate(r) ==
   /\ res' = [res EXCEPT ![r] =
@@ -77,9 +87,9 @@ Duplicate(r) ==
        ELSE "replay"]
   /\ from' = [from EXCEPT ![r] = owner]
   /\ pc' = [pc EXCEPT ![r] = "ended"]
-  /\ UNCHANGED <<entry, owner, big, expired, life, out, gen>>
+  /\ UNCHANGED <<entry, owner, big, expired, life, out, gen, lapsed, rerun>>
 
-\* Idempotency.serve up to the store's Claim, which is one step: the lookup and the write are
+\* middleware.Serve up to the store's Claim, which is one step: the lookup and the write are
 \* under one lock.
 Claim(r) ==
   /\ ClaimAtomic /\ pc[r] = "new"
@@ -91,16 +101,19 @@ Look(r) ==
   /\ ~ClaimAtomic /\ pc[r] = "new"
   /\ IF Free
        THEN /\ pc' = [pc EXCEPT ![r] = "looked"]
-            /\ UNCHANGED <<entry, owner, big, expired, life, res, out, from, gen>>
+            /\ UNCHANGED <<entry, owner, big, expired, life, res, out, from, gen, lapsed, rerun>>
        ELSE Duplicate(r)
 
 Write(r) ==
   /\ pc[r] = "looked"
   /\ Take(r)
 
-\* The Release of memoryIdempotency: it removes a claim, whoever's and past its time or not, and
-\* with ReleaseKeepsAnswers FALSE an answer too.
-Released == entry = "claim" \/ (entry = "done" /\ ~ReleaseKeepsAnswers)
+\* memory.Release by r: it removes the claim that holds r's token, past its time or not, and
+\* nothing else. With ReleaseChecksToken FALSE it removes a claim whoever's (the Release(key) of
+\* before the token), and with ReleaseKeepsAnswers FALSE an answer too.
+Released(r) ==
+  \/ entry = "claim" /\ (owner = r \/ ~ReleaseChecksToken)
+  \/ entry = "done" /\ ~ReleaseKeepsAnswers
 
 Forget ==
   /\ entry' = "none" /\ owner' = None /\ big' = FALSE /\ expired' = FALSE
@@ -114,22 +127,27 @@ Finish(r, o) ==
   /\ pc' = [pc EXCEPT ![r] = "ended"] /\ res' = [res EXCEPT ![r] = "ran"]
   /\ out' = [out EXCEPT ![r] = o]
   /\ IF o = "fail" \/ ~CompleteKeeps
-       THEN IF ReleaseOnEnd /\ Released THEN Forget ELSE UNCHANGED <<entry, owner, big, expired>>
+       THEN IF ReleaseOnEnd /\ Released(r) THEN Forget ELSE UNCHANGED <<entry, owner, big, expired>>
        ELSE IF CompleteAlways \/ entry = "claim"
               THEN /\ entry' = "done" /\ owner' = r /\ big' = (o = "large") /\ expired' = FALSE
               ELSE UNCHANGED <<entry, owner, big, expired>>
-  /\ UNCHANGED <<life, from, gen>>
+  /\ UNCHANGED <<life, from, gen, lapsed, rerun>>
 
-\* Time passes: an answer outlives its ttl, and with ClaimsLapse a claim its inFlight, whether or
-\* not the request that holds it is still running.
+\* Time passes: an answer outlives its TTL, and with ClaimsLapse a claim its InFlight, whether or
+\* not the request that holds it is still running. A claim that passes its time while its request
+\* runs makes that request lapsed. An answer that passes its time makes every request still running
+\* lapsed too: each claimed the key before that answer was kept (the key was not free since), and
+\* the answer's TTL is at least InFlight (New refuses an InFlight over the TTL), so each one's
+\* claim had passed its time already.
 Expire ==
   /\ entry # "none" /\ ~expired
   /\ entry = "done" \/ ClaimsLapse
   /\ expired' = TRUE
   /\ life' = IF entry = "done" THEN life + 1 ELSE life
-  /\ UNCHANGED <<entry, owner, big, pc, res, out, from, gen>>
+  /\ lapsed' = lapsed \cup ({r \in Requests : pc[r] = "running"} \cap (IF entry = "done" THEN Requests ELSE {owner}))
+  /\ UNCHANGED <<entry, owner, big, pc, res, out, from, gen, rerun>>
 
-\* memoryIdempotency.makeRoom: another key needs room, so the oldest answer is dropped before its
+\* memory.makeRoom: another key needs room, so the oldest answer is dropped before its
 \* time. A claim is not dropped, unless it has passed its time, which no request holds any more
 \* (and which Claim treats as free already); with EvictSparesClaims FALSE a live claim is dropped
 \* too, as an LRU would.
@@ -137,7 +155,7 @@ Evict ==
   /\ Evicts
   /\ entry = "done" \/ (~EvictSparesClaims /\ entry = "claim" /\ ~expired)
   /\ Forget
-  /\ UNCHANGED <<life, pc, res, out, from, gen>>
+  /\ UNCHANGED <<life, pc, res, out, from, gen, lapsed, rerun>>
 
 Next ==
   \/ \E r \in Requests : Claim(r) \/ Look(r) \/ Write(r) \/ \E o \in Outcomes : Finish(r, o)
@@ -155,6 +173,7 @@ TypeOK ==
   /\ out \in [Requests -> {"none", "ok", "large", "fail"}]
   /\ from \in [Requests -> {None} \cup Requests]
   /\ gen \in [Requests -> Nat]
+  /\ lapsed \subseteq Requests /\ rerun \in BOOLEAN
 
 \* The requests whose handler work counts in the current life of the key: running, or done and
 \* not a failure. A failure did nothing, so its claim is released and a retry may run.
@@ -164,6 +183,10 @@ Runners == {r \in Requests : pc[r] = "running"}
 HandlerRunsOnce == Cardinality(Works) <= 1
 
 NoRunBesideARun == Cardinality(Runners) <= 1
+
+NoRunBesideALiveClaim == (entry = "claim" /\ ~expired) => Runners \ {owner} \subseteq lapsed
+
+NoRunAfterKeptWork == ~rerun
 
 NoForeignAnswer ==
   \A r \in Requests : res[r] \in {"replay", "running", "large"} => Fp(from[r]) = Fp(r)

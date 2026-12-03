@@ -11,7 +11,7 @@ A server that waits for a client on a goroutine per connection needs a bound on 
 ```text
 size     head, header fields, form fields, body (per route), JSON nesting, errors listed
 time     head, body (per route), TLS handshake, idle keep-alive, write (per chunk of a stream)
-count    connections (a share of the file descriptor limit), upload parts, uploads in flight (per route), requests running behind a ConcurrencyLimiter
+count    connections (a share of the file descriptor limit), upload parts, uploads in flight (per route), requests running behind a limit.Concurrency
 WebSocket  message, message timeout, reassembly budget, send queue, send budget, heartbeat
 
 set by:  WithLimits(Limits{...})  on the app      zero field = default, negative field = panic in New
@@ -38,11 +38,11 @@ The start-up log prints every limit, each marked `default` or `custom` on its ow
 | ADR | What it decides |
 |---|---|
 | [0024](../adr/0024-limits-are-on-by-default.md) | the table of limits and their defaults, the status each limit is answered with, negative values refused, `MaxInFlight` for uploads |
-| [0091](../adr/0091-a-concurrency-limiter-bounds-the-requests-running-queues-a-few-and-answers-the-rest-503.md) | `ConcurrencyLimiter`: at most `Limit` requests running, a bounded backlog in arrival order, the rest 503 with `Retry-After`, said in the log, `Outcome.Err` and `Metrics` |
+| [0091](../adr/0091-a-concurrency-limiter-bounds-the-requests-running-queues-a-few-and-answers-the-rest-503.md) | `limit.Concurrency`: at most `Limit` requests running, a bounded backlog in arrival order, the rest 503 with `Retry-After`, said in the log, `Outcome.Err` and `Metrics` |
 
 ## Open questions
 
-- **What a `ConcurrencyLimiter` fails at:** it counts requests, not their cost, and not per client; a `Stream`'s life is not counted; the default backlog (`Limit`) and wait (1 s) are judgements, unmeasured against a workload ([ADR 0091](../adr/0091-a-concurrency-limiter-bounds-the-requests-running-queues-a-few-and-answers-the-rest-503.md)).
+- **What a `limit.Concurrency` fails at:** it counts requests, not their cost, and not per client; a `Stream`'s life is not counted; the default backlog (`Limit`) and wait (1 s) are judgements, unmeasured against a workload ([ADR 0091](../adr/0091-a-concurrency-limiter-bounds-the-requests-running-queues-a-few-and-answers-the-rest-503.md)).
 - **The rate floor of an upload's derived timeout is a judgement, unmeasured**, and one deadline covers the whole body ([ADR 0024](../adr/0024-limits-are-on-by-default.md), [ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md)).
 - **`MaxFields` is app-wide**, so a form with a long list raises it for every route ([ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md)).
 - **The cost of the `MaxInFlight` counter** is a claim, not benchmarked ([ADR 0024](../adr/0024-limits-are-on-by-default.md)).

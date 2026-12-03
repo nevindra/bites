@@ -1,7 +1,8 @@
-package bites
+package limit
 
 import (
 	"context"
+	"github.com/nevindra/bites"
 	"io"
 	"net"
 	"runtime"
@@ -12,23 +13,25 @@ import (
 	"github.com/nevindra/bites/internal/memconn"
 )
 
-// The axes a ConcurrencyLimiter spends (ADR 0091, ADR 0003): none for a request that finds a free
+// The axes a Concurrency spends (ADR 0091, ADR 0003): none for a request that finds a free
 // slot, and a counted number for one that waits and for one that is refused.
 
-func TestATypedJSONPOSTBehindAConcurrencyLimiterWithAFreeSlotStillAllocatesTwice(t *testing.T) {
+func TestATypedJSONPOSTBehindAConcurrencyWithAFreeSlotStillAllocatesTwice(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
-	lim := NewConcurrencyLimiter(ConcurrencyOptions{Name: "users", Limit: 8})
-	c := memRig(t, func(a *App) { a.Post("/users/{id}", budgetHandler, Use(lim.Middleware())) })
+	lim := NewConcurrency(ConcurrencyOptions{Name: "users", Limit: 8})
+	c := memRig(t, func(a *bites.App) { a.Post("/users/{id}", budgetHandler, bites.Use(lim)) })
 	got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
-	t.Logf("a typed JSON POST behind a ConcurrencyLimiter, a slot free: %v allocations per request", got)
+	t.Logf("a typed JSON POST behind a Concurrency, a slot free: %v allocations per request", got)
 	if got != 2 {
 		t.Fatalf("allocs/request = %v, want exactly 2: the limiter takes a free slot with no allocation", got)
 	}
 	// The route with a middleware that does nothing costs the same, so the limiter adds nothing.
-	pass := MiddlewareFunc(func(ctx context.Context, _ Request, next Next) (Response, error) { return next.Call(ctx), nil })
-	c2 := memRig(t, func(a *App) { a.Post("/users/{id}", budgetHandler, Use(pass)) })
+	pass := bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+		return next.Call(ctx), nil
+	})
+	c2 := memRig(t, func(a *bites.App) { a.Post("/users/{id}", budgetHandler, bites.Use(pass)) })
 	if base := keepAlive(t, c2, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK"); base != got {
 		t.Fatalf("the limiter costs %v allocations and an empty middleware %v", got, base)
 	}
@@ -36,13 +39,13 @@ func TestATypedJSONPOSTBehindAConcurrencyLimiterWithAFreeSlotStillAllocatesTwice
 
 // limiterRigPair serves /hold, which blocks until gate has a token, and /users, both behind lim,
 // and returns two connections.
-func limiterRigPair(t *testing.T, lim *ConcurrencyLimiter) (hold, other net.Conn, gate chan struct{}) {
+func limiterRigPair(t *testing.T, lim *Concurrency) (hold, other net.Conn, gate chan struct{}) {
 	t.Helper()
 	gate = make(chan struct{})
-	app := New(WithClock(clock.NewFake(time.Now())), WithLogger(quiet()))
+	app := bites.New(bites.WithClock(clock.NewFake(time.Now())), bites.WithLogger(quiet()))
 	app.Public()
-	app.Get("/hold", func(context.Context, GetPlainNoPath) (budgetOut, error) { <-gate; return budgetOut{}, nil }, Use(lim.Middleware()))
-	app.Post("/users/{id}", budgetHandler, Use(lim.Middleware()))
+	app.Get("/hold", func(context.Context, GetPlainNoPath) (budgetOut, error) { <-gate; return budgetOut{}, nil }, bites.Use(lim))
+	app.Post("/users/{id}", budgetHandler, bites.Use(lim))
 	ln := memconn.Listen(app.Clock())
 	go app.Serve(ln)
 	t.Cleanup(func() { app.Close() })
@@ -56,21 +59,9 @@ func limiterRigPair(t *testing.T, lim *ConcurrencyLimiter) (hold, other net.Conn
 	return dial(), dial(), gate
 }
 
-type GetPlainNoPath struct{}
-
-func spin(t *testing.T, cond func() bool) {
-	t.Helper()
-	for i := 0; !cond(); i++ {
-		if i > 5_000_000 {
-			t.Fatal("not reached")
-		}
-		runtime.Gosched()
-	}
-}
-
 // cycle holds one slot with a request on hold, sends a typed POST on other and lets both finish,
 // and returns the process's mallocs it took.
-func limiterCycle(t *testing.T, lim *ConcurrencyLimiter, hold, other net.Conn, gate chan struct{}, wantOther int, buf []byte) uint64 {
+func limiterCycle(t *testing.T, lim *Concurrency, hold, other net.Conn, gate chan struct{}, wantOther int, buf []byte) uint64 {
 	var m0, m1 runtime.MemStats
 	runtime.ReadMemStats(&m0)
 	hold.Write([]byte("GET /hold HTTP/1.1\r\nHost: x\r\n\r\n"))
@@ -124,13 +115,13 @@ func indexOf(s, sub string) int {
 	return -1
 }
 
-func TestARequestThatWaitsInAConcurrencyLimitersBacklogCostsALogAttributeAndAChannelMore(t *testing.T) {
+func TestARequestThatWaitsInAConcurrencysBacklogCostsALogAttributeAndAChannelMore(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
 	const rounds = 300
 	run := func(limit int) float64 {
-		lim := NewConcurrencyLimiter(ConcurrencyOptions{Name: "users", Limit: limit, Backlog: 2, MaxWait: time.Minute})
+		lim := NewConcurrency(ConcurrencyOptions{Name: "users", Limit: limit, Backlog: 2, MaxWait: time.Minute})
 		hold, other, gate := limiterRigPair(t, lim)
 		buf := make([]byte, 16<<10)
 		want := 1
@@ -153,23 +144,25 @@ func TestARequestThatWaitsInAConcurrencyLimitersBacklogCostsALogAttributeAndACha
 	}
 }
 
-func TestARequestRefusedByAConcurrencyLimiterCostsWhatAnErrorAnswerCosts(t *testing.T) {
+func TestARequestRefusedByAConcurrencyCostsWhatAnErrorAnswerCosts(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
-	lim := NewConcurrencyLimiter(ConcurrencyOptions{Name: "users", Limit: 1, NoBacklog: true})
+	lim := NewConcurrency(ConcurrencyOptions{Name: "users", Limit: 1, NoBacklog: true})
 	hold, other, gate := limiterRigPair(t, lim)
 	hold.Write([]byte("GET /hold HTTP/1.1\r\nHost: x\r\n\r\n"))
 	spin(t, func() bool { return lim.Stats().Running == 1 })
 	got := keepAlive(t, other, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 503 Service Unavailable")
 	// The same answer from a middleware that returns a 503 error it made beforehand: what any
 	// refusal from a middleware costs, which the limiter must not exceed.
-	refusal := ServiceUnavailable("busy").WithHeader("Retry-After", "1")
-	c2 := memRig(t, func(a *App) {
-		a.Post("/users/{id}", budgetHandler, Use(MiddlewareFunc(func(context.Context, Request, Next) (Response, error) { return Response{}, refusal })))
+	refusal := bites.ServiceUnavailable("busy").WithHeader("Retry-After", "1")
+	c2 := memRig(t, func(a *bites.App) {
+		a.Post("/users/{id}", budgetHandler, bites.Use(bites.MiddlewareFunc(func(context.Context, bites.Request, bites.Next) (bites.Response, error) {
+			return bites.Response{}, refusal
+		})))
 	})
 	base := keepAlive(t, c2, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 503 Service Unavailable")
-	t.Logf("a typed JSON POST refused by a ConcurrencyLimiter: %v allocations per request; refused by a middleware returning a ready 503: %v", got, base)
+	t.Logf("a typed JSON POST refused by a Concurrency: %v allocations per request; refused by a middleware returning a ready 503: %v", got, base)
 	if got != base {
 		t.Fatalf("allocs/request = %v, but a middleware that returns a ready 503 costs %v: a refusal must allocate nothing of its own", got, base)
 	}

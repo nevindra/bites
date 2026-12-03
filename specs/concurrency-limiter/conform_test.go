@@ -1,11 +1,11 @@
-// Package concurrencylimiter checks the ConcurrencyLimiter of the core against
+// Package concurrencylimiter checks limit.Concurrency, the concurrency limiter of the core, against
 // ConcurrencyLimiter.tla (ADR 0096): it drives the real limiter, behind a real app, through every
 // run the model gives for a planted bug that can be played from outside, and through seeded random
 // orders, and checks that what the limiter's own counts went through is a behaviour of the spec.
 //
 // It uses only what bites exports: requests on bitetest connections whose handlers are held on
 // channels, bitetest.Clock moved by WithClock, App.Shutdown, a client that closes its connection,
-// and ConcurrencyLimiter.Stats, which is where every recorded value is read. One order needs a
+// and Concurrency.Stats, which is where every recorded value is read. One order needs a
 // request to finish between a waiting request's look at the running count and its join of the
 // backlog; the clock the app is given calls a function there (wait reads the time at that point).
 package concurrencylimiter
@@ -29,6 +29,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/limit"
 	"github.com/nevindra/bites/specs/spectest"
 )
 
@@ -70,7 +71,7 @@ func inLimiterWait() bool {
 	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs)])
 	for {
 		f, more := frames.Next()
-		if strings.HasSuffix(f.Function, "(*ConcurrencyLimiter).wait") {
+		if strings.HasSuffix(f.Function, "(*Concurrency).wait") {
 			return true
 		}
 		if !more {
@@ -94,7 +95,7 @@ type rig struct {
 	srv   *bitetest.Server
 	fake  *bitetest.Clock
 	clk   *hookClock
-	lim   *bites.ConcurrencyLimiter
+	lim   *limit.Concurrency
 	limit int
 
 	gates [maxRequests + 1]chan struct{}
@@ -110,21 +111,21 @@ type rig struct {
 	ops    []string // the steps taken, for the log
 }
 
-func newRig(t *testing.T, limit, backlog int) *rig {
-	r := &rig{t: t, limit: limit, stop: make(chan struct{}), next: 1}
+func newRig(t *testing.T, slots, backlog int) *rig {
+	r := &rig{t: t, limit: slots, stop: make(chan struct{}), next: 1}
 	r.fake = bitetest.NewClock()
 	r.clk = &hookClock{Clock: r.fake}
-	o := bites.ConcurrencyOptions{Name: "spec", Limit: limit, Backlog: backlog, MaxWait: maxWait}
+	o := limit.ConcurrencyOptions{Name: "spec", Limit: slots, Backlog: backlog, MaxWait: maxWait}
 	if backlog == 0 {
-		o = bites.ConcurrencyOptions{Name: "spec", Limit: limit, NoBacklog: true}
+		o = limit.ConcurrencyOptions{Name: "spec", Limit: slots, NoBacklog: true}
 	}
-	r.lim = bites.NewConcurrencyLimiter(o)
+	r.lim = limit.NewConcurrency(o)
 	for i := range r.gates {
 		r.gates[i] = make(chan struct{})
 	}
 	r.app = bites.New(bites.WithClock(r.clk), bites.WithLogger(discard()))
 	r.app.Public()
-	r.app.Get("/r", r.handle, bites.Use(r.lim.Middleware()))
+	r.app.Get("/r", r.handle, bites.Use(r.lim))
 	r.srv = bitetest.Start(t, r.app)
 	t.Cleanup(func() {
 		close(r.stop)
@@ -163,7 +164,7 @@ func (r *rig) observe() {
 
 // until polls the counts, in real time, until cond holds, and fails the test if it does not in
 // settleLimit.
-func (r *rig) until(what string, cond func(bites.ConcurrencyStats) bool) bites.ConcurrencyStats {
+func (r *rig) until(what string, cond func(limit.ConcurrencyStats) bool) limit.ConcurrencyStats {
 	r.t.Helper()
 	deadline := time.Now().Add(settleLimit)
 	for {
@@ -211,9 +212,9 @@ func (r *rig) answer(id int) bitetest.Response {
 
 // settleArrival says what became of request id from what the counts did: it ran, it waits, or it
 // was refused.
-func (r *rig) settleArrival(id int, before bites.ConcurrencyStats) {
+func (r *rig) settleArrival(id int, before limit.ConcurrencyStats) {
 	r.t.Helper()
-	s := r.until(fmt.Sprintf("request %d to run, wait or be refused", id), func(s bites.ConcurrencyStats) bool {
+	s := r.until(fmt.Sprintf("request %d to run, wait or be refused", id), func(s limit.ConcurrencyStats) bool {
 		return r.ran[id].Load() || s.Running != before.Running || s.Waiting != before.Waiting ||
 			s.ShedFull != before.ShedFull || s.ShedShutdown != before.ShedShutdown
 	})
@@ -266,11 +267,11 @@ func (r *rig) arriveRacing(done int) {
 	}
 	r.clk.hook.Store(&hook)
 	r.send(id)
-	r.until(fmt.Sprintf("request %d to run, wait or be refused after request %d freed its slot", id, done), func(s bites.ConcurrencyStats) bool {
+	r.until(fmt.Sprintf("request %d to run, wait or be refused after request %d freed its slot", id, done), func(s limit.ConcurrencyStats) bool {
 		return r.ran[id].Load() || s.Waiting != before.Waiting || s.ShedFull != before.ShedFull || s.ShedShutdown != before.ShedShutdown
 	})
 	if !finished.Load() {
-		r.until("the hook to finish", func(bites.ConcurrencyStats) bool { return finished.Load() })
+		r.until("the hook to finish", func(limit.ConcurrencyStats) bool { return finished.Load() })
 	}
 	r.status[done] = "ended"
 	switch s := r.lim.Stats(); {
@@ -300,7 +301,7 @@ func (r *rig) release(id int) {
 	r.status[id] = "ended"
 	if len(r.queue) > 0 {
 		head := r.queue[0]
-		r.until(fmt.Sprintf("request %d, at the head of the backlog, to be given the slot request %d freed", head, id), func(bites.ConcurrencyStats) bool { return r.ran[head].Load() })
+		r.until(fmt.Sprintf("request %d, at the head of the backlog, to be given the slot request %d freed", head, id), func(limit.ConcurrencyStats) bool { return r.ran[head].Load() })
 		r.queue = r.queue[1:]
 		r.status[head] = "running"
 	}
@@ -313,7 +314,7 @@ func (r *rig) cancel(id int) {
 	r.ops = append(r.ops, "cancel")
 	before := r.lim.Stats()
 	r.conns[id].Close()
-	r.until(fmt.Sprintf("request %d to leave the backlog", id), func(s bites.ConcurrencyStats) bool {
+	r.until(fmt.Sprintf("request %d to leave the backlog", id), func(s limit.ConcurrencyStats) bool {
 		return s.Left == before.Left+1 && s.Waiting == before.Waiting-1
 	})
 	r.status[id] = "ended"
@@ -357,7 +358,7 @@ func (r *rig) shutdown() {
 		defer cancel()
 		r.drain <- r.app.Shutdown(ctx)
 	}()
-	r.until("the waiting requests to be refused", func(s bites.ConcurrencyStats) bool {
+	r.until("the waiting requests to be refused", func(s limit.ConcurrencyStats) bool {
 		return int(s.ShedShutdown-before.ShedShutdown) == len(r.queue) && s.Waiting == 0
 	})
 	for _, id := range r.queue {

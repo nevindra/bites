@@ -1,7 +1,8 @@
-package bites_test
+package idempotency_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/idempotency"
 )
 
 type payIn struct {
@@ -51,11 +53,11 @@ func (p *payments) handler(_ context.Context, in payIn) (bites.Created[payOut], 
 	}, nil
 }
 
-func startPayments(t *testing.T, o bites.IdempotencyOptions, p *payments, opts ...bites.Option) (*bitetest.Server, *bitetest.Clock, *logBuf) {
+func startPayments(t *testing.T, o idempotency.Options, p *payments, opts ...bites.Option) (*bitetest.Server, *bitetest.Clock, *logBuf) {
 	t.Helper()
 	clk := bitetest.NewClock()
 	srv, logs := startLogged(t, func(app *bites.App) {
-		app.Post("/accounts/{id}/payments", p.handler, bites.Use(bites.NewIdempotency(o).Middleware()))
+		app.Post("/accounts/{id}/payments", p.handler, bites.Use(idempotency.New(o)))
 	}, append([]bites.Option{bites.WithClock(clk)}, opts...)...)
 	return srv, clk, logs
 }
@@ -73,7 +75,7 @@ func pay(key, body string, header ...string) bitetest.Request {
 
 func TestAWriteSentAgainWithTheSameKeyIsAnsweredWithTheFirstAnswerAndTheHandlerRunsOnce(t *testing.T) {
 	p := &payments{}
-	srv, _, _ := startPayments(t, bites.IdempotencyOptions{}, p)
+	srv, _, _ := startPayments(t, idempotency.Options{}, p)
 	first := srv.Do(pay("order-1", `{"amount":50}`))
 	again := srv.Do(pay("order-1", `{"amount":50}`))
 	if first.Status != 201 || first.Text() != `{"n":1,"amount":50}` || first.Get("location") != "/payments/1" || first.Get("x-receipt") != "r1" {
@@ -92,7 +94,7 @@ func TestAWriteSentAgainWithTheSameKeyIsAnsweredWithTheFirstAnswerAndTheHandlerR
 
 func TestAKeySentInQuotesIsTheSameKeyAsOneSentBare(t *testing.T) {
 	p := &payments{}
-	srv, _, _ := startPayments(t, bites.IdempotencyOptions{}, p)
+	srv, _, _ := startPayments(t, idempotency.Options{}, p)
 	srv.Do(pay(`"k-1"`, `{"amount":1}`))
 	if r := srv.Do(pay("k-1", `{"amount":1}`)); r.Get("idempotent-replayed") != "true" || p.calls.Load() != 1 {
 		t.Fatalf("%v, ran %d times", r.Header, p.calls.Load())
@@ -101,7 +103,7 @@ func TestAKeySentInQuotesIsTheSameKeyAsOneSentBare(t *testing.T) {
 
 func TestARequestWithoutAKeyIsNotProtectedUnlessTheKeyIsRequired(t *testing.T) {
 	p := &payments{}
-	srv, _, _ := startPayments(t, bites.IdempotencyOptions{}, p)
+	srv, _, _ := startPayments(t, idempotency.Options{}, p)
 	srv.Do(pay("", `{"amount":1}`))
 	srv.Do(pay("", `{"amount":1}`))
 	if n := p.calls.Load(); n != 2 {
@@ -111,7 +113,7 @@ func TestARequestWithoutAKeyIsNotProtectedUnlessTheKeyIsRequired(t *testing.T) {
 
 func TestARequiredKeyThatIsMissingIsA400NamingTheHeader(t *testing.T) {
 	p := &payments{}
-	srv, _, _ := startPayments(t, bites.IdempotencyOptions{Required: true}, p)
+	srv, _, _ := startPayments(t, idempotency.Options{Required: true}, p)
 	r := srv.Do(pay("", `{"amount":1}`))
 	want := `{"title":"Bad Request","status":400,"detail":"the Idempotency-Key header is required: send a key that is the same for every retry of this request and new for a different one","errors":[{"location":"header.Idempotency-Key","message":"the Idempotency-Key header is required: send a key that is the same for every retry of this request and new for a different one"}]}`
 	wantProblem(t, r, 400, want)
@@ -122,7 +124,7 @@ func TestARequiredKeyThatIsMissingIsA400NamingTheHeader(t *testing.T) {
 
 func TestAKeyThatIsEmptyTooLongOrMadeOfForbiddenCharactersIsA400NamingTheHeader(t *testing.T) {
 	p := &payments{}
-	srv, _, _ := startPayments(t, bites.IdempotencyOptions{MaxKeyLength: 16}, p)
+	srv, _, _ := startPayments(t, idempotency.Options{MaxKeyLength: 16}, p)
 	for name, key := range map[string]string{
 		"empty": " ", "too long": strings.Repeat("k", 17), "a space": "a b", "a comma": "a,b", "a quote": `a"b`, "a non-ASCII character": "café",
 	} {
@@ -137,7 +139,7 @@ func TestAKeyThatIsEmptyTooLongOrMadeOfForbiddenCharactersIsA400NamingTheHeader(
 }
 
 func TestAKeySentTwiceIsA400BecauseNoOneCanSayWhichIsMeant(t *testing.T) {
-	srv, _, _ := startPayments(t, bites.IdempotencyOptions{}, &payments{})
+	srv, _, _ := startPayments(t, idempotency.Options{}, &payments{})
 	r := srv.Do(pay("a", `{"amount":1}`, "Idempotency-Key", "b"))
 	if r.Status != 400 || !strings.Contains(r.Text(), "is sent 2 times: send it once") {
 		t.Fatalf("%d %s", r.Status, r.Text())
@@ -146,7 +148,7 @@ func TestAKeySentTwiceIsA400BecauseNoOneCanSayWhichIsMeant(t *testing.T) {
 
 func TestTheSameKeyWithAnotherBodyPathOrMethodIsA422AndTheHandlerDoesNotRun(t *testing.T) {
 	p := &payments{}
-	srv, _, _ := startPayments(t, bites.IdempotencyOptions{}, p)
+	srv, _, _ := startPayments(t, idempotency.Options{}, p)
 	srv.Do(pay("k", `{"amount":50}`))
 	for name, r := range map[string]bitetest.Request{
 		"another body": pay("k", `{"amount":51}`),
@@ -169,7 +171,7 @@ func TestTheSameKeyWithAnotherBodyPathOrMethodIsA422AndTheHandlerDoesNotRun(t *t
 
 func TestADuplicateWhileTheFirstRunsIsA409WithRetryAfterAndOnceItFinishedItIsReplayed(t *testing.T) {
 	p := &payments{hold: make(chan struct{}), enter: make(chan struct{}, 4)}
-	srv, _, _ := startPayments(t, bites.IdempotencyOptions{}, p)
+	srv, _, _ := startPayments(t, idempotency.Options{}, p)
 	first := doAsync(srv, pay("k", `{"amount":50}`))
 	<-p.enter
 	r := srv.Do(pay("k", `{"amount":50}`))
@@ -190,7 +192,7 @@ func TestADuplicateWhileTheFirstRunsIsA409WithRetryAfterAndOnceItFinishedItIsRep
 
 func TestAnotherCredentialCannotReplayAKeyAndTheSameOneCan(t *testing.T) {
 	p := &payments{}
-	srv, _, _ := startPayments(t, bites.IdempotencyOptions{}, p)
+	srv, _, _ := startPayments(t, idempotency.Options{}, p)
 	a := srv.Do(pay("k", `{"amount":50}`, "Authorization", "Bearer alice"))
 	b := srv.Do(pay("k", `{"amount":50}`, "Authorization", "Bearer bob"))
 	a2 := srv.Do(pay("k", `{"amount":50}`, "Authorization", "Bearer alice"))
@@ -208,7 +210,7 @@ func TestAnotherCredentialCannotReplayAKeyAndTheSameOneCan(t *testing.T) {
 func TestAScopeFunctionDecidesWhoOwnsAKey(t *testing.T) {
 	p := &payments{}
 	scope := func(r bites.Request) string { return r.Header("X-Tenant") }
-	srv, _, _ := startPayments(t, bites.IdempotencyOptions{Scope: scope}, p)
+	srv, _, _ := startPayments(t, idempotency.Options{Scope: scope}, p)
 	srv.Do(pay("k", `{"amount":1}`, "X-Tenant", "t1", "Authorization", "Bearer one"))
 	same := srv.Do(pay("k", `{"amount":1}`, "X-Tenant", "t1", "Authorization", "Bearer two"))
 	other := srv.Do(pay("k", `{"amount":1}`, "X-Tenant", "t2"))
@@ -219,9 +221,9 @@ func TestAScopeFunctionDecidesWhoOwnsAKey(t *testing.T) {
 
 func TestTheSameKeyOnTwoRoutesIsTwoKeys(t *testing.T) {
 	var a, b atomic.Int64
-	idem := bites.NewIdempotency(bites.IdempotencyOptions{})
+	idem := idempotency.New(idempotency.Options{})
 	srv := start(t, func(app *bites.App) {
-		g := app.Group("/v", bites.Use(idem.Middleware()))
+		g := app.Group("/v", bites.Use(idem))
 		g.Post("/a", func(context.Context, struct{}) (string, error) { return fmt.Sprint("a", a.Add(1)), nil })
 		g.Post("/b", func(context.Context, struct{}) (string, error) { return fmt.Sprint("b", b.Add(1)), nil })
 	})
@@ -240,7 +242,7 @@ func TestTheSameKeyOnTwoRoutesIsTwoKeys(t *testing.T) {
 func TestAnAnswerThatIsNot2xxOr3xxIsNotKeptSoTheRetryRunsAgain(t *testing.T) {
 	p := &payments{}
 	p.fail.Store(1)
-	srv, _, _ := startPayments(t, bites.IdempotencyOptions{}, p)
+	srv, _, _ := startPayments(t, idempotency.Options{}, p)
 	if r := srv.Do(pay("k", `{"amount":1}`)); r.Status != 500 {
 		t.Fatalf("first: %d", r.Status)
 	}
@@ -259,14 +261,14 @@ func TestAnAnswerThatIsNot2xxOr3xxIsNotKeptSoTheRetryRunsAgain(t *testing.T) {
 
 func TestAPanickingHandlerReleasesTheClaimSoTheRetryIsNotAConflict(t *testing.T) {
 	var calls atomic.Int64
-	idem := bites.NewIdempotency(bites.IdempotencyOptions{})
+	idem := idempotency.New(idempotency.Options{})
 	srv := start(t, func(app *bites.App) {
 		app.Post("/p", func(context.Context, struct{}) (string, error) {
 			if calls.Add(1) == 1 {
 				panic("boom")
 			}
 			return "ok", nil
-		}, bites.Use(idem.Middleware()))
+		}, bites.Use(idem))
 	})
 	r := req("POST", "/p")
 	r.Header = map[string][]string{"Idempotency-Key": {"k"}}
@@ -280,7 +282,7 @@ func TestAPanickingHandlerReleasesTheClaimSoTheRetryIsNotAConflict(t *testing.T)
 
 func TestAnAnswerIsKeptForTheTTLAndThenTheKeyIsNew(t *testing.T) {
 	p := &payments{}
-	srv, clk, _ := startPayments(t, bites.IdempotencyOptions{TTL: time.Hour}, p)
+	srv, clk, _ := startPayments(t, idempotency.Options{TTL: time.Hour}, p)
 	srv.Do(pay("k", `{"amount":1}`))
 	clk.Advance(59 * time.Minute)
 	if r := srv.Do(pay("k", `{"amount":1}`)); r.Get("idempotent-replayed") != "true" {
@@ -294,12 +296,12 @@ func TestAnAnswerIsKeptForTheTTLAndThenTheKeyIsNew(t *testing.T) {
 
 func TestAnAnswerOverMaxAnswerIsNotKeptAndADuplicateIsAConflictNotASecondRun(t *testing.T) {
 	var calls atomic.Int64
-	idem := bites.NewIdempotency(bites.IdempotencyOptions{MaxAnswer: 100})
+	idem := idempotency.New(idempotency.Options{MaxAnswer: 100})
 	srv, logs := startLogged(t, func(app *bites.App) {
 		app.Post("/big", func(context.Context, struct{}) (string, error) {
 			calls.Add(1)
 			return strings.Repeat("x", 500), nil
-		}, bites.Use(idem.Middleware()))
+		}, bites.Use(idem))
 	})
 	r := req("POST", "/big")
 	r.Header = map[string][]string{"Idempotency-Key": {"k"}}
@@ -317,10 +319,10 @@ func TestAnAnswerOverMaxAnswerIsNotKeptAndADuplicateIsAConflictNotASecondRun(t *
 
 func TestOnlyPostAndPatchAreClaimed(t *testing.T) {
 	var puts atomic.Int64
-	idem := bites.NewIdempotency(bites.IdempotencyOptions{Required: true})
+	idem := idempotency.New(idempotency.Options{Required: true})
 	srv := start(t, func(app *bites.App) {
-		app.Put("/x", func(context.Context, struct{}) (string, error) { return fmt.Sprint(puts.Add(1)), nil }, bites.Use(idem.Middleware()))
-		app.Patch("/x", func(context.Context, struct{}) (string, error) { return "patched", nil }, bites.Use(idem.Middleware()))
+		app.Put("/x", func(context.Context, struct{}) (string, error) { return fmt.Sprint(puts.Add(1)), nil }, bites.Use(idem))
+		app.Patch("/x", func(context.Context, struct{}) (string, error) { return "patched", nil }, bites.Use(idem))
 	})
 	put := req("PUT", "/x")
 	put.Header = map[string][]string{"Idempotency-Key": {"k"}}
@@ -339,7 +341,7 @@ func TestOnlyPostAndPatchAreClaimed(t *testing.T) {
 
 func TestAnAnswerIsKeptWhenTheClientHasGoneAwayBeforeItWasReady(t *testing.T) {
 	p := &payments{hold: make(chan struct{}), enter: make(chan struct{}, 4)}
-	srv, _, _ := startPayments(t, bites.IdempotencyOptions{}, p)
+	srv, _, _ := startPayments(t, idempotency.Options{}, p)
 	c := srv.Dial("")
 	r := pay("k", `{"amount":50}`)
 	fmt.Fprintf(c, "POST %s HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nIdempotency-Key: k\r\nContent-Length: %d\r\n\r\n%s", r.Target, len(r.Body), r.Body)
@@ -365,7 +367,7 @@ func TestAnAnswerIsKeptWhenTheClientHasGoneAwayBeforeItWasReady(t *testing.T) {
 
 func TestAFloodOfUniqueKeysNeverHoldsMoreThanMaxKeysAndSaysItDroppedAnswers(t *testing.T) {
 	p := &payments{}
-	srv, _, logs := startPayments(t, bites.IdempotencyOptions{MaxKeys: 20}, p)
+	srv, _, logs := startPayments(t, idempotency.Options{MaxKeys: 20}, p)
 	for i := range 200 {
 		if r := srv.Do(pay(fmt.Sprintf("flood-%d", i), `{"amount":1}`)); r.Status != 201 {
 			t.Fatalf("%d: %d", i, r.Status)
@@ -384,7 +386,7 @@ func TestAFloodOfUniqueKeysNeverHoldsMoreThanMaxKeysAndSaysItDroppedAnswers(t *t
 
 func TestAStoreHoldingOnlyRunningRequestsAnswers503WithRetryAfterAndRunsNothing(t *testing.T) {
 	p := &payments{hold: make(chan struct{}), enter: make(chan struct{}, 4)}
-	srv, _, _ := startPayments(t, bites.IdempotencyOptions{MaxKeys: 2}, p)
+	srv, _, _ := startPayments(t, idempotency.Options{MaxKeys: 2}, p)
 	a := doAsync(srv, pay("a", `{"amount":1}`))
 	b := doAsync(srv, pay("b", `{"amount":1}`))
 	<-p.enter
@@ -401,15 +403,15 @@ func TestAStoreHoldingOnlyRunningRequestsAnswers503WithRetryAfterAndRunsNothing(
 	}
 }
 
-type failingIdempotencyStore struct{ bites.IdempotencyStore }
+type failingIdempotencyStore struct{ idempotency.Store }
 
-func (failingIdempotencyStore) Claim(context.Context, string, string, time.Time, time.Duration) (bites.IdempotencyEntry, error) {
-	return bites.IdempotencyEntry{}, errors.New("redis is down")
+func (failingIdempotencyStore) Claim(context.Context, idempotency.Claim) (idempotency.Entry, error) {
+	return idempotency.Entry{}, errors.New("redis is down")
 }
 
 func TestAStoreThatFailsIsA500AndTheHandlerDoesNotRun(t *testing.T) {
 	p := &payments{}
-	srv, _, _ := startPayments(t, bites.IdempotencyOptions{Store: failingIdempotencyStore{}}, p)
+	srv, _, _ := startPayments(t, idempotency.Options{Store: failingIdempotencyStore{}}, p)
 	if r := srv.Do(pay("k", `{"amount":1}`)); r.Status != 500 || p.calls.Load() != 0 {
 		t.Fatalf("%d, ran %d times", r.Status, p.calls.Load())
 	}
@@ -418,7 +420,7 @@ func TestAStoreThatFailsIsA500AndTheHandlerDoesNotRun(t *testing.T) {
 func TestARetryIsLoggedAsReplayedInTheAccessLog(t *testing.T) {
 	p := &payments{}
 	srv, logs := startLogged(t, func(app *bites.App) {
-		app.Post("/accounts/{id}/payments", p.handler, bites.Use(bites.NewIdempotency(bites.IdempotencyOptions{}).Middleware()))
+		app.Post("/accounts/{id}/payments", p.handler, bites.Use(idempotency.New(idempotency.Options{})))
 	}, bites.WithObserver(bites.AccessLog()))
 	srv.Do(pay("k", `{"amount":1}`))
 	srv.Do(pay("k", `{"amount":1}`))
@@ -429,7 +431,7 @@ func TestARetryIsLoggedAsReplayedInTheAccessLog(t *testing.T) {
 }
 
 func TestIdempotencyOnARouteThatReturnsAStreamOrReadsAnUploadIsRefusedAtRegistration(t *testing.T) {
-	idem := bites.NewIdempotency(bites.IdempotencyOptions{}).Middleware()
+	idem := idempotency.New(idempotency.Options{})
 	for name, f := range map[string]func(app *bites.App){
 		"a stream": func(app *bites.App) {
 			app.Post("/s", func(context.Context, struct{}) (bites.Stream, error) { return bites.Stream{}, nil }, bites.Use(idem))
@@ -442,7 +444,7 @@ func TestIdempotencyOnARouteThatReturnsAStreamOrReadsAnUploadIsRefusedAtRegistra
 		func() {
 			defer func() {
 				e, _ := recover().(*bites.RegistrationError)
-				if e == nil || !strings.Contains(e.Error(), "Idempotency") {
+				if e == nil || !strings.Contains(e.Error(), "idempotency") {
 					t.Errorf("%s: %v", name, e)
 				}
 			}()
@@ -451,8 +453,8 @@ func TestIdempotencyOnARouteThatReturnsAStreamOrReadsAnUploadIsRefusedAtRegistra
 	}
 }
 
-func TestTheMemoryIdempotencyStoreKeepsTheContractOfEveryIdempotencyStore(t *testing.T) {
-	bitetest.TestIdempotencyStore(t, func(*testing.T) bites.IdempotencyStore { return bites.MemoryIdempotencyStore() })
+func TestTheMemoryStoreKeepsTheContractOfEveryStore(t *testing.T) {
+	bitetest.TestIdempotencyStore(t, func(*testing.T) idempotency.Store { return idempotency.NewMemoryForTest() })
 }
 
 func TestRequestsSentTogetherWithTheSameKeyRunTheHandlerOnce(t *testing.T) {
@@ -462,7 +464,7 @@ func TestRequestsSentTogetherWithTheSameKeyRunTheHandlerOnce(t *testing.T) {
 			p := &payments{hold: make(chan struct{}), enter: make(chan struct{}, callers)}
 			release := sync.OnceFunc(func() { close(p.hold) })
 			defer release() // a handler the test failed on does not stay held
-			srv, _, _ := startPayments(t, bites.IdempotencyOptions{}, p)
+			srv, _, _ := startPayments(t, idempotency.Options{}, p)
 			answers := make(chan bitetest.Response, callers)
 			for range callers {
 				go func() { answers <- srv.Do(pay("together", `{"amount":50}`)) }()
@@ -486,5 +488,123 @@ func TestRequestsSentTogetherWithTheSameKeyRunTheHandlerOnce(t *testing.T) {
 				t.Fatalf("round %d: the request that ran was answered %d %s", round, r.Status, r.Text())
 			}
 		}()
+	}
+}
+
+// held is a route whose handler, for the request whose X-Run is n, says it has entered on
+// entered and then ends as told on ops[n]: "ok" is a 201 naming n, anything else an error.
+type held struct {
+	entered chan int
+	ops     [4]chan string
+}
+
+func newHeld() *held {
+	h := &held{entered: make(chan int, 8)}
+	for i := range h.ops {
+		h.ops[i] = make(chan string, 1)
+	}
+	return h
+}
+
+func (h *held) handler(_ context.Context, in struct {
+	Header struct{ XRun int }
+	Body   struct{ Amount int }
+}) (bites.Created[payOut], error) {
+	h.entered <- in.Header.XRun
+	if <-h.ops[in.Header.XRun] == "ok" {
+		return bites.Created[payOut]{Body: payOut{N: int64(in.Header.XRun)}}, nil
+	}
+	return bites.Created[payOut]{}, errors.New("the bank is down")
+}
+
+func TestARequestThatLostItsClaimAndFailsDoesNotReleaseTheClaimOfTheRequestAfterIt(t *testing.T) {
+	h := newHeld()
+	srv, clk, _ := func() (*bitetest.Server, *bitetest.Clock, *logBuf) {
+		clk := bitetest.NewClock()
+		srv, logs := startLogged(t, func(app *bites.App) {
+			app.Post("/pay", h.handler, bites.Use(idempotency.New(idempotency.Options{InFlight: time.Minute})))
+		}, bites.WithClock(clk))
+		return srv, clk, logs
+	}()
+	send := func(n int) <-chan bitetest.Response {
+		r := pay("k", `{"amount":1}`, "X-Run", fmt.Sprint(n))
+		r.Target = "/pay"
+		return doAsync(srv, r)
+	}
+	first := send(1)
+	if n := <-h.entered; n != 1 {
+		t.Fatalf("request %d entered first", n)
+	}
+	clk.Advance(time.Minute + time.Second) // request 1 outlives InFlight and loses its claim
+	second := send(2)
+	if n := <-h.entered; n != 2 {
+		t.Fatalf("request %d entered second", n)
+	}
+	h.ops[1] <- "fail" // request 1 fails: its Release names its own token, not request 2's
+	if r := wait(t, first); r.Status != 500 {
+		t.Fatalf("request 1: %d %s", r.Status, r.Text())
+	}
+	h.ops[3] <- "ok" // were request 3 to run, it answers at once and the test says so
+	third := wait(t, send(3))
+	if third.Status != 409 || !strings.Contains(third.Text(), "is still running") {
+		t.Fatalf("request 3, sent while request 2 holds the key, was answered %d %s: the failed request 1 released request 2's claim", third.Status, third.Text())
+	}
+	h.ops[2] <- "ok"
+	if r := wait(t, second); r.Status != 201 {
+		t.Fatalf("request 2: %d %s", r.Status, r.Text())
+	}
+	if r := wait(t, send(3)); r.Status != 201 || r.Get("idempotent-replayed") != "true" || r.Text() != `{"n":2,"amount":0}` {
+		t.Fatalf("request 3 after request 2 finished: %d %v %s", r.Status, r.Header, r.Text())
+	}
+}
+
+func TestTheAPIDocumentListsWhatIdempotencyMayAnswerOnEveryPostAndPatchRouteItIsOn(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		app.OpenAPI("/openapi.json", bites.Info{Title: "pay", Version: "1"})
+		g := app.Group("/v", bites.Use(idempotency.New(idempotency.Options{})))
+		g.Post("/pay", func(context.Context, struct{ Body struct{ Amount int } }) (string, error) { return "", nil })
+		g.Patch("/pay/{id}", func(context.Context, struct{ Path struct{ ID int } }) (string, error) { return "", nil })
+		g.Put("/pay/{id}", func(context.Context, struct{ Path struct{ ID int } }) (string, error) { return "", nil })
+		g.Get("/pay/{id}", func(context.Context, struct{ Path struct{ ID int } }) (string, error) { return "", nil })
+		app.Post("/plain", func(context.Context, struct{ Body struct{ Amount int } }) (string, error) { return "", nil })
+	})
+	r := srv.Do(req("GET", "/openapi.json"))
+	if r.Status != 200 {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+	var doc struct {
+		Paths map[string]map[string]struct {
+			Responses map[string]json.RawMessage `json:"responses"`
+		} `json:"paths"`
+	}
+	if err := json.Unmarshal(r.Body, &doc); err != nil {
+		t.Fatal(err)
+	}
+	statuses := func(path, method string) map[string]bool {
+		op, ok := doc.Paths[path][method]
+		if !ok {
+			t.Fatalf("the document has no %s %s: %s", method, path, r.Text())
+		}
+		out := map[string]bool{}
+		for s := range op.Responses {
+			out[s] = true
+		}
+		return out
+	}
+	for _, op := range [][2]string{{"/v/pay", "post"}, {"/v/pay/{id}", "patch"}} {
+		got := statuses(op[0], op[1])
+		for _, s := range []string{"400", "409", "422", "503"} {
+			if !got[s] {
+				t.Errorf("%s %s does not list %s, which idempotency may answer: %v", op[1], op[0], s, got)
+			}
+		}
+	}
+	for _, op := range [][2]string{{"/v/pay/{id}", "put"}, {"/v/pay/{id}", "get"}, {"/plain", "post"}} {
+		got := statuses(op[0], op[1])
+		for _, s := range []string{"409", "422", "503"} {
+			if got[s] {
+				t.Errorf("%s %s lists %s, which idempotency never answers there: %v", op[1], op[0], s, got)
+			}
+		}
 	}
 }

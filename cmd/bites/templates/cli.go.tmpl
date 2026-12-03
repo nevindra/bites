@@ -209,8 +209,7 @@ func build(ctx context.Context, c *cli, s Settings) (*stack, error) {
 	jobs := registerJobs(queue[[if .Auth]], deliverReset(c.logger), deliverVerification(c.logger)[[end]])
 [[- if .Auth]]
 	sessions := pgsession.New(pgsession.Options{DB: pool, Log: c.logger})
-	accountLimits := pgratelimit.New(pgratelimit.Options{Pool: pool, Name: "auth-account", Log: c.logger})
-	addressLimits := pgratelimit.New(pgratelimit.Options{Pool: pool, Name: "auth-address", Log: c.logger})
+	limits := pgratelimit.New(pgratelimit.Options{DB: pool, Log: c.logger})
 [[- end]]
 	return &stack{
 		Settings: s,
@@ -225,18 +224,17 @@ func build(ctx context.Context, c *cli, s Settings) (*stack, error) {
 			SessionKey:     sessionKey,
 			SignKey:        signKey,
 			Sessions:       sessions,
-			AccountLimits:  accountLimits,
-			AddressLimits:  addressLimits,
+			Limits:         limits,
 			Origins:        s.Origins,
 			ResetPage:      s.ResetPage,
 			VerifyPage:     s.VerifyPage,
 [[- end]]
 		},
-		sets: []migrate.Set{migrations(), queue.Migrations()[[if .Auth]], sessions.Migrations(), accountLimits.Migrations()[[end]]},
+		sets: []migrate.Set{migrations(), queue.Migrations()[[if .Auth]], sessions.Migrations(), limits.Migrations()[[end]]},
 		http: []bites.Service{
 [[- if .Auth]]
 			sessions.Service(),
-			accountLimits.Service(), // one sweep covers the table both limits share
+			limits.Service(), // one store and one sweep for every limit, each kept under its Name
 [[- end]]
 		},
 	}, nil

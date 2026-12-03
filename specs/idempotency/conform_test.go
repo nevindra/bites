@@ -1,4 +1,4 @@
-// Package idempotency checks the Idempotency middleware and its in-memory store against
+// Package idempotency checks the bites/idempotency middleware and its in-memory store against
 // Idempotency.tla (ADR 0096): it drives the real app through every run the model gives for a
 // planted bug, through the runs of the two races the design accepts, and through seeded random
 // orders, and checks that what the requests were answered is a behaviour of the spec.
@@ -9,8 +9,8 @@
 // recorded after each step is what the code did to the requests: the answer each got (its status,
 // Idempotent-Replayed and the body, which names the request whose handler made it) and whether its
 // handler has been entered and has returned. The store's own state is not exported (the in-memory
-// store is made inside NewIdempotency), so the entry of the key is left to the checker to infer:
-// the recording leaves out entry, owner, big, expired, life and gen, and a run in which the code
+// store is made inside idempotency.New), so the entry of the key is left to the checker to infer:
+// the recording leaves out entry, owner, big, expired, life, gen, lapsed and rerun, and a run in which the code
 // answers a request the model could not answer from any entry fails to match.
 package idempotency
 
@@ -33,6 +33,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	idem "github.com/nevindra/bites/idempotency"
 	"github.com/nevindra/bites/specs/spectest"
 )
 
@@ -67,21 +68,22 @@ type payOut struct {
 // is recorded: the recording is what the responses show.
 type shadow struct {
 	entry   string // none, claim, done
+	owner   int    // the request whose claim it is
 	expired bool
 }
 
-func (s *shadow) claimed()  { *s = shadow{entry: "claim"} }
-func (s *shadow) expire()   { s.expired = true }
-func (s *shadow) evicted()  { *s = shadow{entry: "none"} }
-func (s shadow) done() bool { return s.entry == "done" }
+func (s *shadow) claimed(n int) { *s = shadow{entry: "claim", owner: n} }
+func (s *shadow) expire()       { s.expired = true }
+func (s *shadow) evicted()      { *s = shadow{entry: "none"} }
+func (s shadow) done() bool     { return s.entry == "done" }
 
 // finished is Complete (an answer that did its work replaces whatever the key holds) or the
-// deferred Release (which removes a claim, whoever's, and nothing else).
-func (s *shadow) finished(out string) {
+// deferred Release of request n (which removes the claim that holds n's token, and nothing else).
+func (s *shadow) finished(n int, out string) {
 	switch {
 	case out == "ok" || out == "large":
 		*s = shadow{entry: "done"}
-	case s.entry == "claim":
+	case s.entry == "claim" && s.owner == n:
 		*s = shadow{entry: "none"}
 	}
 }
@@ -128,13 +130,13 @@ func newRig(t *testing.T, cfg spectest.Config) *rig {
 			}
 		}
 	}
-	opts := bites.IdempotencyOptions{TTL: ttl, InFlight: inFlight, MaxAnswer: maxAnswer}
+	opts := idem.Options{TTL: ttl, InFlight: inFlight, MaxAnswer: maxAnswer}
 	if r.evicts {
 		opts.MaxKeys = 1 // a second key makes room by dropping the first one's answer
 	}
 	app := bites.New(bites.WithClock(r.clk), bites.WithLogger(slog.New(slog.DiscardHandler)))
 	app.Public()
-	app.Post("/pay", r.handle, bites.Use(bites.NewIdempotency(opts).Middleware()))
+	app.Post("/pay", r.handle, bites.Use(idem.New(opts)))
 	r.srv = bitetest.Start(t, app)
 	t.Cleanup(func() { // runs before the server is closed: the held handlers return, and their requests end
 		close(r.stop)
@@ -246,7 +248,7 @@ func (r *rig) claim(n int) {
 			r.t.Fatalf("the handler of request %d was entered for request %d", got, n)
 		}
 		r.phase[n] = "running"
-		r.sh.claimed()
+		r.sh.claimed(n)
 	case resp := <-ch:
 		r.classify(n, resp)
 	case <-time.After(10 * time.Second):
@@ -270,7 +272,7 @@ func (r *rig) finish(n int, o string) {
 	case <-time.After(10 * time.Second):
 		r.t.Fatalf("request %d did not end; the run so far:\n%s", n, r.rec.String())
 	}
-	r.sh.finished(r.out[n])
+	r.sh.finished(n, r.out[n])
 	r.observe("Finish")
 }
 

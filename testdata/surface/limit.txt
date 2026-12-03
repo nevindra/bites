@@ -1,0 +1,48 @@
+field ConcurrencyOptions.Backlog int
+field ConcurrencyOptions.Limit int
+field ConcurrencyOptions.MaxWait time.Duration
+field ConcurrencyOptions.Name string
+field ConcurrencyOptions.NoBacklog bool
+field ConcurrencyStats.Left uint64
+field ConcurrencyStats.Queued uint64
+field ConcurrencyStats.Running int
+field ConcurrencyStats.ShedFull uint64
+field ConcurrencyStats.ShedShutdown uint64
+field ConcurrencyStats.ShedWait uint64
+field ConcurrencyStats.WaitTotal time.Duration
+field ConcurrencyStats.Waited uint64
+field ConcurrencyStats.Waiting int
+field Decision.Allowed bool
+field Decision.Remaining int
+field Decision.Reset time.Duration
+field Decision.RetryAfter time.Duration
+field RateOptions.Burst int
+field RateOptions.Key func(bites.Request) string
+field RateOptions.Limit int
+field RateOptions.MaxKeys int
+field RateOptions.Name string
+field RateOptions.Period time.Duration
+field RateOptions.Store Store
+field Take.Burst int
+field Take.Cost int
+field Take.Interval time.Duration
+field Take.Key string
+field Take.Limiter string
+func NewConcurrency(o ConcurrencyOptions) *Concurrency
+func NewRate(o RateOptions) *Rate
+method Concurrency.Describe func() bites.MiddlewareInfo
+method Concurrency.Serve func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error)
+method Concurrency.Stats func() ConcurrencyStats
+method Rate.Allow func(ctx context.Context, key string) error
+method Rate.Describe func() bites.MiddlewareInfo
+method Rate.Serve func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error)
+method Store.Take func(ctx context.Context, t Take) (Decision, error)
+type Concurrency struct
+type ConcurrencyOptions struct
+type ConcurrencyStats struct
+type Decision struct
+type Rate struct
+type RateOptions struct
+type Store interface
+type Take struct
+var ErrShed

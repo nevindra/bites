@@ -1418,7 +1418,7 @@ func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context
 		wr.validate = m.Func.Interface().(func(In) error)
 	}
 	rt.serve = wr.serve
-	if err := a.bindMiddleware(cfg.mw); err != nil {
+	if err := a.bindMiddleware(cfg.mw, where); err != nil {
 		fail(err)
 	}
 	if err := cfg.statesPolicy(howRoute); err != nil {
