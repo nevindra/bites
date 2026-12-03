@@ -2,7 +2,7 @@
 
 **JobLease.tla models one job of `modules/pgjobs` taken by successive runs under a lease, the handler's own transaction fenced with `Job.Fence` or completed with `Job.Complete`, and the writes that end an attempt guarded by the claim ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: c3bdda1 (2026-12-03)
+Last verified against the code: 96fcb38 (2026-12-03)
 
 Sources: `modules/pgjobs/pgjobs.go` (buildQueries), `modules/pgjobs/service.go` (Client.claim, Client.record, Client.rescue, runner.beat), `modules/pgjobs/kind.go` (Job.Fence, Job.Complete), `modules/pgjobs/admin.go` (Client.Cancel)
 

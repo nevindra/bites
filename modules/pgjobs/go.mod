@@ -5,7 +5,7 @@ go 1.27
 require (
 	github.com/jackc/pgx/v5 v5.10.0
 	github.com/nevindra/bites v0.0.0-20261125073123-c3bdda106442
-	github.com/nevindra/bites/modules/pgnotify v0.0.0-20261124162723-0fae1ed82051
+	github.com/nevindra/bites/modules/pgnotify v0.0.0-20261203031531-96fcb3859c44
 )
 
 require (
@@ -18,8 +18,9 @@ require (
 
 // While the modules live beside the core, they build against the core beside them, and pgjobs
 // against the pgnotify beside it. A release tags the core first, then pgnotify, and replaces these
-// lines with their versions (ADR 0070). pgnotify is required at the commit that gave it PublishTx, so
-// an application outside this repository resolves it without a replace of its own.
+// lines with their versions (ADR 0070). pgnotify is required at a commit whose own go.mod requires
+// the core by its pseudo-version, so an application outside this repository resolves it without a
+// replace of its own.
 replace github.com/nevindra/bites => ../..
 
 replace github.com/nevindra/bites/modules/pgnotify => ../pgnotify

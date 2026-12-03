@@ -20,7 +20,7 @@ require (
 	github.com/jackc/pgpassfile v1.0.0 // indirect
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
 	github.com/jackc/puddle/v2 v2.2.3 // indirect
-	github.com/nevindra/bites/modules/pgnotify v0.0.0-20261124162723-0fae1ed82051 // indirect
+	github.com/nevindra/bites/modules/pgnotify v0.0.0-20261203031531-96fcb3859c44 // indirect
 	golang.org/x/sync v0.22.0 // indirect
 	golang.org/x/text v0.41.0 // indirect
 )
