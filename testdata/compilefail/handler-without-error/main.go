@@ -14,6 +14,5 @@ func hello(ctx context.Context, in struct{}) Hello { return Hello{Message: "hi"}
 
 func main() {
 	app := bites.New()
-	app.Public()
-	app.Get("/", hello) // ERROR "hello does not match inferred type .* for func\\(context.Context, In\\) \\(Out, error\\)"
+	app.Public().Get("/", hello) // ERROR "hello does not match inferred type .* for func\\(context.Context, In\\) \\(Out, error\\)"
 }

@@ -21,22 +21,22 @@ type idNoteIn struct {
 }
 
 type idNoteGet struct {
-	Path struct{ ID uuid.UUID }
+	ID uuid.UUID `path:"id"`
 }
 
 // idNotesApp is the shape an application has: a create that gives the row its identifier and a get
 // that reads it back from the path.
 func idNotesApp(clk *bitetest.Clock, idsMade *[]uuid.UUID) *bites.App {
-	app := bites.New(bites.WithClock(clk))
-	app.Public()
+	app := bites.New(bites.Options{Clock: clk})
+
 	var show bites.Route[idNoteGet]
-	app.Post("/notes", func(ctx context.Context, in idNoteIn) (bites.Created[idNote], error) {
+	app.Public().Post("/notes", func(ctx context.Context, in idNoteIn) (bites.Created[idNote], error) {
 		n := idNote{ID: bites.NewID(ctx), Text: in.Body.Text}
 		*idsMade = append(*idsMade, n.ID)
-		return bites.CreatedAt(show, n, func(in *idNoteGet) { in.Path.ID = n.ID }), nil
+		return bites.CreatedAt(show, n, func(in *idNoteGet) { in.ID = n.ID }), nil
 	})
-	show = app.Get("/notes/{id}", func(_ context.Context, in idNoteGet) (idNote, error) {
-		return idNote{ID: in.Path.ID, Text: "found"}, nil
+	show = app.Public().Get("/notes/{id}", func(_ context.Context, in idNoteGet) (idNote, error) {
+		return idNote{ID: in.ID, Text: "found"}, nil
 	})
 	return app
 }
@@ -108,10 +108,10 @@ func TestAnIDOnAContextOfNoAppIsAVersion7OnTheMachinesClockAndStillSorts(t *test
 
 func TestAnIDMadeInAServiceMovesWithTheAppsClockToo(t *testing.T) {
 	clk := bitetest.NewClock()
-	app := bites.New(bites.WithClock(clk))
-	app.Public()
+	app := bites.New(bites.Options{Clock: clk})
+
 	got := make(chan uuid.UUID, 1)
-	app.Service(bites.Worker("ids", func(ctx context.Context) error {
+	app.Manage(bites.Worker("ids", func(ctx context.Context) error {
 		got <- bites.NewID(ctx)
 		<-ctx.Done()
 		return ctx.Err()
@@ -129,14 +129,14 @@ func TestAnIDMadeInAServiceMovesWithTheAppsClockToo(t *testing.T) {
 type userID struct{ uuid.UUID }
 
 type userIDIn struct {
-	Path struct{ ID userID }
+	ID userID `path:"id"`
 }
 
 func TestAnApplicationsOwnTypePerResourceEmbeddingAUUIDIsReadAsAUUIDOnceRegistered(t *testing.T) {
-	app := bites.New(bites.WithTextFormat[userID]("uuid"))
-	app.Public()
-	app.Get("/users/{id}", func(_ context.Context, in userIDIn) (struct{ ID userID }, error) {
-		return struct{ ID userID }{in.Path.ID}, nil
+	app := bites.New(bites.Options{Types: []bites.TypeInfo{bites.TextFormat[userID]("uuid")}})
+
+	app.Public().Get("/users/{id}", func(_ context.Context, in userIDIn) (struct{ ID userID }, error) {
+		return struct{ ID userID }{in.ID}, nil
 	})
 	srv := bitetest.Start(t, app)
 	id := bites.NewID(context.Background()).String()

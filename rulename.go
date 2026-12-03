@@ -1,6 +1,7 @@
 package bites
 
 import (
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -19,12 +20,12 @@ type ruleShape uint8
 const (
 	shapePair   ruleShape = iota // two numbers: Length, Range, Items, Members
 	shapeNumber                  // one number: MultipleOf, ExclusiveMin, ExclusiveMax, MaxSize
-	shapeBool                    // Unique, CommaSeparated
+	shapeBool                    // Unique
 	shapeString                  // Pattern, Format, Discriminator
 	shapeError                   // Check, Validate
 	shapeList                    // Values, ServerOnly, DeprecatedFields, Accept
-	shapeMap                     // WireNames, Defaults, Descriptions
-	shapeStruct                  // JSONSchema, Dimensions
+	shapeMap                     // Descriptions (and the retired WireNames and Defaults)
+	shapeStruct                  // JSONSchema
 	shapeAny                     // Example
 )
 
@@ -32,13 +33,13 @@ const (
 var ruleMethods = map[string]ruleShape{
 	"Length": shapePair, "Range": shapePair, "Items": shapePair, "Members": shapePair,
 	"MultipleOf": shapeNumber, "ExclusiveMin": shapeNumber, "ExclusiveMax": shapeNumber, "MaxSize": shapeNumber,
-	"Unique": shapeBool, "CommaSeparated": shapeBool,
+	"Unique":  shapeBool,
 	"Pattern": shapeString, "Format": shapeString, "Discriminator": shapeString,
 	"Check": shapeError, "Validate": shapeError,
 	"Values": shapeList, "ServerOnly": shapeList, "DeprecatedFields": shapeList, "Accept": shapeList,
-	"WireNames": shapeMap, "Defaults": shapeMap, "Descriptions": shapeMap,
-	"JSONSchema": shapeStruct, "Dimensions": shapeStruct,
-	"Example": shapeAny,
+	"Descriptions": shapeMap,
+	"JSONSchema":   shapeStruct,
+	"Example":      shapeAny,
 }
 
 // ruleNames is ruleMethods' names in order, so a method near two rules is told the first.
@@ -118,6 +119,9 @@ func refuseNearRuleNames(t reflect.Type, label string) error {
 			if err := nearRuleOf(t, goPath); err != nil {
 				return err
 			}
+			if err := retiredRuleOf(t, goPath); err != nil {
+				return err
+			}
 		}
 		if k, elem, _, _ := wire.PresenceOf(t); k != wire.None {
 			return walk(elem, goPath)
@@ -157,18 +161,40 @@ func refuseNearRuleNames(t reflect.Type, label string) error {
 		return err
 	}
 	seen[t] = true
-	for i := range t.NumField() {
-		f := t.Field(i)
-		if !f.IsExported() {
-			continue
-		}
-		if isSectionName(f.Name) || (f.Anonymous && f.Type.Kind() == reflect.Struct && sectionsHeld(f.Type)) {
-			if err := walk(f.Type, label+"."+f.Name); err != nil {
+	var fields func(t reflect.Type, goPath string) error
+	fields = func(t reflect.Type, goPath string) error {
+		for i := range t.NumField() {
+			f := t.Field(i)
+			path := goPath + "." + f.Name
+			if f.Anonymous && f.Type.Kind() == reflect.Struct && holdsSources(f.Type) {
+				if err := nearRuleOf(f.Type, path); err != nil {
+					return err
+				}
+				seen[f.Type] = true
+				if err := fields(f.Type, path); err != nil {
+					return err
+				}
+				continue
+			}
+			if !f.IsExported() {
+				continue
+			}
+			read := f.Name == "Body" || f.Name == "Form"
+			for _, k := range sourceKeys {
+				if _, ok := f.Tag.Lookup(k); ok {
+					read = true
+				}
+			}
+			if !read {
+				continue
+			}
+			if err := walk(f.Type, path); err != nil {
 				return err
 			}
 		}
+		return nil
 	}
-	return nil
+	return fields(t, label)
 }
 
 // nearRuleOf refuses the first method of t, in name order, that nearRule finds.
@@ -183,21 +209,54 @@ func nearRuleOf(t reflect.Type, goPath string) error {
 	return nil
 }
 
-// refuseMisplacedSectionRules refuses a WireNames or Defaults method on the Input t itself: both
-// are read on a section's own type, and a method on the Input would be ignored. An inline section,
-// Query struct{ ... }, cannot carry a method, so the refusal says to name the section's type.
-func refuseMisplacedSectionRules(t reflect.Type, label string) error {
+// retiredRules are the rule methods an earlier version read and this one does not, each with what
+// says it now (decisions D1, D2): a type that still declares one would lose its rule in silence.
+var retiredRules = map[string]string{
+	"CommaSeparated": `a list sent as one comma-separated value is a field tagged query:"tags,comma" (or header:"X-Tags,comma")`,
+	"Dimensions":     `an image's pixel bounds are the FormFile field's validate:"width=64-4096,height=64-4096"`,
+}
+
+// retiredRuleOf refuses a method of t named in retiredRules.
+func retiredRuleOf(t reflect.Type, goPath string) error {
 	pt := reflect.PointerTo(t)
-	for _, name := range []string{"Defaults", "WireNames"} {
-		if m, ok := pt.MethodByName(name); ok && shapeMap.fits(m.Type) {
-			return refusalf("%s has a %s method, but %s is read on a section's own type, and the Input is not one: declare the section as a named type (type listQuery struct{ ... }, then Query listQuery) and give that type the method, since an inline Query struct{ ... } cannot carry a method", label, name, name)
+	for _, name := range slices.Sorted(maps.Keys(retiredRules)) {
+		if _, ok := pt.MethodByName(name); ok {
+			return refusalf("%s: %s has a method %s, which bites no longer reads: %s", goPath, typeLabel(t), name, retiredRules[name])
 		}
 	}
 	return nil
 }
 
-// sectionsHeld reports whether the struct t holds a section, through its own embedded structs too.
-func sectionsHeld(t reflect.Type) bool {
-	has, _ := sectionsOf(t)
-	return has
+// refuseRetiredInputMethods refuses a WireNames or Defaults method on the Input t, on a struct it
+// embeds whose fields join it, or on its Form: a field names itself with its source or form tag
+// and states its default with a default tag, so either method would be read by nothing.
+func refuseRetiredInputMethods(t reflect.Type, label string) error {
+	check := func(t reflect.Type, goPath string) error {
+		pt := reflect.PointerTo(t)
+		if m, ok := pt.MethodByName("WireNames"); ok && shapeMap.fits(m.Type) {
+			return refusalf("%s has a WireNames method, which bites no longer reads: the name a client sends is written on the field, as `query:\"page_size\"`, `header:\"X-Token\"` or, in a Form, `form:\"page_size\"`", goPath)
+		}
+		if m, ok := pt.MethodByName("Defaults"); ok && shapeMap.fits(m.Type) {
+			return refusalf("%s has a Defaults method, which bites no longer reads: a default is a tag on the field, as `query:\"limit\" default:\"50\"`", goPath)
+		}
+		return nil
+	}
+	if err := check(t, label); err != nil {
+		return err
+	}
+	for i := range t.NumField() {
+		f := t.Field(i)
+		path := label + "." + f.Name
+		switch {
+		case f.Anonymous && f.Type.Kind() == reflect.Struct && holdsSources(f.Type):
+			if err := refuseRetiredInputMethods(f.Type, path); err != nil {
+				return err
+			}
+		case f.Name == "Form" && f.Type.Kind() == reflect.Struct:
+			if err := check(f.Type, path); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

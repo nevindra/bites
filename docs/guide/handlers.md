@@ -6,7 +6,7 @@
 
 ## The shape of a handler
 
-**Every typed handler has the signature `func(ctx context.Context, in In) (Out, error)`.** `In` is a struct you declare, the Input. `Out` is what the client receives. The framework reads both types once, when the route is registered, so a type that cannot work is refused then and not at the first request ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)). The route methods are [`App.Get`](../reference/app.md#appget), [`App.Post`](../reference/app.md#apppost), [`App.Put`](../reference/app.md#appput), [`App.Patch`](../reference/app.md#apppatch), [`App.Delete`](../reference/app.md#appdelete), [`App.Head`](../reference/app.md#apphead), [`App.Options`](../reference/app.md#appoptions) and [`App.Handle`](../reference/app.md#apphandle) for any other method, and a [`Group`](../reference/app.md#group) has the same ones.
+**Every typed handler has the signature `func(ctx context.Context, in In) (Out, error)`.** `In` is a struct you declare, the Input. `Out` is what the client receives. The framework reads both types once, when the route is registered, so a type that cannot work is refused then and not at the first request ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)). The route methods are [`Router.Get`](../reference/app.md#routerget), [`Router.Post`](../reference/app.md#routerpost), [`Router.Put`](../reference/app.md#routerput), [`Router.Patch`](../reference/app.md#routerpatch), [`Router.Delete`](../reference/app.md#routerdelete), [`Router.Head`](../reference/app.md#routerhead), [`Router.Options`](../reference/app.md#routeroptions) and [`Router.Handle`](../reference/app.md#routerhandle) for any other method, on the [`Router`](../reference/app.md#router) an app gives with `Public` or `Require`, and a Group of it has the same ones.
 
 A handler with nothing to read takes `struct{}`, and one with nothing to say returns [`NoContent`](../reference/responses.md#nocontent):
 
@@ -18,13 +18,11 @@ type Item struct {
 }
 
 type ListItems struct {
-	Query struct {
-		Limit bites.Opt[bites.PositiveInt]
-	}
+	Limit bites.Opt[int] `query:"limit" validate:"min=1"`
 }
 
 func listItems(ctx context.Context, in ListItems) ([]Item, error) {
-	limit := int(in.Query.Limit.Or(20))
+	limit := in.Limit.Or(20)
 	return []Item{{ID: 1, Name: "first"}}[:min(limit, 1)], nil
 }
 
@@ -35,17 +33,17 @@ func ping(ctx context.Context, in struct{}) (bites.NoContent, error) {
 
 <!-- compiles: body -->
 ```go
-app.Get("/items", listItems)
-app.Get("/ping", ping)
+app.Public().Get("/items", listItems)
+app.Public().Get("/ping", ping)
 ```
 
 Both are registered as plain functions. A function literal and a method value are registered the same way.
 
-## The Input and its sections
+## The Input and its fields
 
-**An Input is a struct whose fields are named after the part of the request they read.** A field named `Path`, `Query`, `Header`, `Cookie`, `Form` or `Body` is a [Section](../../GLOSSARY.md); each Section is a struct (or, for `Body`, a struct, list, map, `[]byte`, `Raw[T]`, `Upload` or `BodyReader`), and each of its fields is one value of the request. The name of the Section says where the value comes from, so there are no tags to forget ([ADR 0010](../adr/0010-one-input-struct-with-sections-by-field-name.md)). A field that is not a Section is a value a Provider fills ([Providers](./providers.md)).
+**An Input is a flat struct whose fields each say where they come from.** A field tagged `path:"id"`, `query:"page"`, `header:"X-Token"` or `cookie:"session"` is one value of the request, and the tag is its exact wire name ([Source tags](../reference/input.md#source-tags)). A field named `Body` (a struct, list, map, `[]byte`, `Raw[T]`, `Upload` or `BodyReader`) or `Form` is read from the body. Any other untagged field is a provided type, which a Provider fills ([Providers](./providers.md)). A struct of tagged fields may be embedded in an Input to share them between routes ([ADR 0010](../adr/0010-one-input-struct-with-sections-by-field-name.md)).
 
-A plain field is required, `Opt[T]` may be absent, and a decoding mistake is a 400 that names the field. [Requests](./requests.md) has each Section in turn, and [Validation](./validation.md) has the rules a type cannot say.
+A plain field is required, `Opt[T]` may be absent, and a decoding mistake is a 400 that names the field. [Requests](./requests.md) has each source in turn, and [Validation](./validation.md) has the [rule tags](../reference/input.md#rule-tags) and the rules a type cannot say.
 
 ## The output
 
@@ -60,7 +58,7 @@ To answer another status, return a wrapper such as [`Created`](../reference/resp
 <!-- compiles: decls -->
 ```go
 type GetItem struct {
-	Path struct{ ID int64 }
+	ID int64 `path:"id"`
 }
 
 var errNoRow = errors.New("no rows")
@@ -73,7 +71,7 @@ func findItem(ctx context.Context, id int64) (Item, error) {
 }
 
 func getItem(ctx context.Context, in GetItem) (Item, error) {
-	item, err := findItem(ctx, in.Path.ID)
+	item, err := findItem(ctx, in.ID)
 	if errors.Is(err, errNoRow) {
 		return Item{}, bites.NotFound("no such item")
 	}
@@ -107,7 +105,7 @@ type Items struct {
 }
 
 func (s *Items) Get(ctx context.Context, in GetItem) (Item, error) {
-	item, err := s.store.Find(ctx, in.Path.ID)
+	item, err := s.store.Find(ctx, in.ID)
 	if errors.Is(err, errNoRow) {
 		return Item{}, bites.NotFound("no such item")
 	}
@@ -122,7 +120,7 @@ func (memStore) Find(ctx context.Context, id int64) (Item, error) {
 
 func register(app *bites.App, store ItemStore) {
 	items := &Items{store: store}
-	app.Get("/items/{id}", items.Get)
+	app.Public().Get("/items/{id}", items.Get)
 }
 ```
 
@@ -158,5 +156,5 @@ Two smaller rules follow from the same design:
 ## Where to go next
 
 - [Routing](./routing.md): patterns, groups and the order a request goes through.
-- [Requests](./requests.md): reading the five sections.
+- [Requests](./requests.md): reading a path, a query, a header, a cookie and a body.
 - [Responses](./responses.md): statuses, headers and cookies.

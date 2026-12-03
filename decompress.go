@@ -17,7 +17,7 @@ import (
 // Encoder: gzip from the core (GzipDecoder), zstd and brotli from the modules
 // github.com/nevindra/bites/modules/zstd and github.com/nevindra/bites/modules/brotli. A route
 // reads it from its Content-Encoding header when the route, a group or the app opts in with
-// Decompress or WithDecompression (ADR 0044). An application rarely writes one.
+// Decompress or Options.Decompression (ADR 0044). An application rarely writes one.
 //
 // Coding is the token Content-Encoding names it by ("gzip", "zstd", "br"), a lowercase token read
 // once at Registration. Decode appends the decoded form of src to dst and returns it, and must
@@ -79,7 +79,7 @@ func (gzipDec) Decode(dst, src []byte, max int64) ([]byte, error) {
 // The decoded body is what the handler's Body section reads, and its size is counted against
 // MaxBody, never the compressed size, so a body that expands past the limit is a 413 at the limit.
 // A body sent in a coding the route does not list is a 415 naming the coding it may use, and an
-// invalid one is a 400. Without Decompress, WithDecompression or a group's, a request with a
+// invalid one is a 400. Without Decompress, Options.Decompression or a group's, a request with a
 // Content-Encoding other than identity is a 415 that says the route does not decode it: the
 // bytes are never handed to a JSON decoder compressed. It covers a JSON, Raw and []byte Body
 // and a urlencoded Form; a multipart Form, an Upload or a BodyReader body is a stream the framework does not decode, and
@@ -97,19 +97,15 @@ func Decompress(decoders ...Decoder) RouteOption {
 	}
 }
 
-// WithDecompression is Decompress for every route of the app that reads a JSON, Raw or []byte
-// Body or a urlencoded Form; a route or a group may give its own Decompress to list other codings.
-// It panics at New for what Decompress refuses, and when given twice. A route with a streamed body
+// withDecompression is the option of Options.Decompression: Decompress for every route of the app
+// that reads a JSON, Raw or []byte Body or a urlencoded Form; a route may give its own Decompress
+// to list other codings. It panics at New for what Decompress refuses. A route with a streamed body
 // (a multipart Form, an Upload, a BodyReader) is not decoded and is not refused.
-func WithDecompression(decoders ...Decoder) Option {
-	where := callerWhere()
+func withDecompression(decoders []Decoder, where string) option {
 	return func(a *App) {
 		list, err := checkDecoders(decoders)
-		if err == nil && a.decoders != nil {
-			err = errors.New("it is given twice: give one WithDecompression that lists every Decoder")
-		}
 		if err != nil {
-			panic(&RegistrationError{msg: "WithDecompression: " + err.Error() + "\n\tregistered at " + where})
+			panic(&RegistrationError{msg: "Options.Decompression: " + err.Error() + "\n\tregistered at " + where})
 		}
 		a.decoders = list
 		a.custom["decompression"] = true
@@ -221,7 +217,7 @@ type WebSocketCompression struct {
 // DefaultWebSocketCompressionMinSize is the MinSize of a WebSocketCompression that leaves it zero.
 const DefaultWebSocketCompressionMinSize = 256
 
-// WithWebSocketCompression offers permessage-deflate to every client that asks for it (browsers
+// withWebSocketCompression, the option of Options.WebSocketCompression, offers permessage-deflate to every client that asks for it (browsers
 // do), so that the JSON frames of a chatty protocol (presence, collaborative operations, streamed
 // text) go compressed (ADR 0040). It is off without this option. It negotiates the one mode that
 // keeps no memory for a socket: server_no_context_takeover and client_no_context_takeover, so
@@ -235,16 +231,13 @@ const DefaultWebSocketCompressionMinSize = 256
 // data that is not valid deflate and a text message that is not valid UTF-8 close it with 1007.
 // A client that does not offer the extension, or offers it with a window it cannot meet
 // (server_max_window_bits other than 15), gets plain frames. It panics at New for a negative
-// MinSize and when given twice.
-func WithWebSocketCompression(c WebSocketCompression) Option {
-	where := callerWhere()
+// MinSize.
+func withWebSocketCompression(c WebSocketCompression, where string) option {
 	return func(a *App) {
 		fail := func(format string, args ...any) {
-			panic(&RegistrationError{msg: "WithWebSocketCompression: " + fmt.Sprintf(format, args...) + "\n\tregistered at " + where})
+			panic(&RegistrationError{msg: "Options.WebSocketCompression: " + fmt.Sprintf(format, args...) + "\n\tregistered at " + where})
 		}
 		switch {
-		case a.wsDeflate.On:
-			fail("it is given twice: give one WebSocketCompression")
 		case c.MinSize < 0:
 			fail("MinSize is %d, which is not a size: give a number of bytes, or zero for the default of %d", c.MinSize, DefaultWebSocketCompressionMinSize)
 		}

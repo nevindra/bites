@@ -71,10 +71,6 @@ field Created.Cookies []SetCookie
 field Created.ETag ETag
 field Created.Header Header
 field Created.Location string
-field Dimensions.MaxHeight int
-field Dimensions.MaxWidth int
-field Dimensions.MinHeight int
-field Dimensions.MinWidth int
 field Event.ID string
 field Event.Name string
 field Event.Retry time.Duration
@@ -90,12 +86,11 @@ field File.ContentType string
 field File.Cookies []SetCookie
 field File.Header Header
 field FormFile.ContentType string
+field FormFile.DeclaredType string
 field FormFile.FileName string
-field FormFile.Name string
 field FormFile.Size int64
-field FormFile.Sniffed string
-field Gzip.MinSize int
 field Health.Live string
+field Health.Off bool
 field Health.Ready string
 field Inbox.OnClose func(s *Socket[Out], info CloseInfo)
 field Inbox.OnMalformed func(ctx context.Context, s *Socket[Out], raw []byte, err error) error
@@ -152,6 +147,27 @@ field OK.Body T
 field OK.Cookies []SetCookie
 field OK.ETag ETag
 field OK.Header Header
+field Options.AnyWebSocketOrigin bool
+field Options.Clock Clock
+field Options.ComponentTimeout time.Duration
+field Options.Compression *Compression
+field Options.Decompression []Decoder
+field Options.ErrorMapper func(error) *StatusError
+field Options.GoAwaySpread time.Duration
+field Options.Health Health
+field Options.Limits Limits
+field Options.Logger *slog.Logger
+field Options.Naming NamingPolicy
+field Options.NoParking bool
+field Options.Observers []Observer
+field Options.RejectUnknownQueryKeys bool
+field Options.ShutdownDelay time.Duration
+field Options.ShutdownGrace time.Duration
+field Options.TraceContext TraceContext
+field Options.TrustedProxies TrustedProxies
+field Options.Types []TypeInfo
+field Options.WebSocketCompression *WebSocketCompression
+field Options.WebSocketOrigins []string
 field Outcome.Abandoned bool
 field Outcome.Duration time.Duration
 field Outcome.Err error
@@ -254,6 +270,7 @@ field Trace.Parent SpanID
 field Trace.Span SpanID
 field Trace.State string
 field TraceContext.Begin bool
+field TraceContext.On bool
 field TrustedProxies.ForwardedHost bool
 field TrustedProxies.ForwardedPrefix bool
 field TrustedProxies.Header string
@@ -266,6 +283,7 @@ func AcceptUnknownQueryKeys() RouteOption
 func AccessLog(opts ...AccessLogOptions) Observer
 func AllowAnyOrigin() RouteOption
 func AllowOrigins(origins ...string) RouteOption
+func Allow[D any](fn func(ctx context.Context, req Request, deps D) error) Policy
 func AnyAuth[T any](providers ...AuthProvider[T, struct{}]) AuthProvider[T, struct{}]
 func BadGateway(message string) *StatusError
 func BadRequest(message string) *StatusError
@@ -279,7 +297,7 @@ func Cause(ctx context.Context) error
 func Conflict(message string) *StatusError
 func ContextWithTrace(ctx context.Context, t Trace) context.Context
 func CreatedAt[T, In any](route Route[In], body T, fill func(*In)) Created[T]
-func Cron(name, spec string, fn func(ctx context.Context) error) Service
+func Cron(name, spec string, fn func(ctx context.Context) error) Task
 func CustomAuth[T, D any](scheme SecurityScheme, provider func(ctx context.Context, req Request, deps D) (T, error)) AuthProvider[T, D]
 func DateOf(t time.Time) Date
 func Decompress(decoders ...Decoder) RouteOption
@@ -289,7 +307,7 @@ func ETagOf(version string) ETag
 func ETagOfBody() ETag
 func ErrorStatus[T any](status int) RouteOption
 func ErrorStatuses(statuses ...int) RouteOption
-func Every(name string, interval time.Duration, fn func(ctx context.Context) error, opts ...EveryOptions) Service
+func Every(name string, interval time.Duration, fn func(ctx context.Context) error, opts ...EveryOptions) Task
 func FileBytes(name string, content []byte, modTime time.Time) File
 func FileFS(fsys fs.FS, name string) File
 func FileOpen(name string, size int64, modTime time.Time, open func(ctx context.Context) (io.ReadSeekCloser, error)) File
@@ -300,7 +318,10 @@ func Gone(message string) *StatusError
 func GzipDecoder() Decoder
 func GzipEncoder() Encoder
 func InternalServerError(message string) *StatusError
-func Invalid(location, message string) error
+func InvalidAt(location, format string, args ...any) error
+func Invalid[F any](field *F, format string, args ...any) error
+func JSONSchemaOf[T any](s JSONSchema) TypeInfo
+func ListenUnix(path string, perm fs.FileMode) (net.Listener, error)
 func LoadCerts(certFile, keyFile string) (*Certs, error)
 func Logger(ctx context.Context) *slog.Logger
 func MaxBody(n int64) RouteOption
@@ -309,7 +330,7 @@ func MaxMessage(n int) RouteOption
 func MaxParts(n int) RouteOption
 func MediaType(media string) RouteOption
 func MethodNotAllowed(message string) *StatusError
-func New(opts ...Option) *App
+func New(opts ...Options) *App
 func NewDate(year int, month time.Month, day int) (Date, error)
 func NewError(status int, message string) *StatusError
 func NewID(ctx context.Context) uuid.UUID
@@ -325,19 +346,16 @@ func NotImplemented(message string) *StatusError
 func Now(ctx context.Context) time.Time
 func OperationID(id string) RouteOption
 func OptOf[T any](p *T) Opt[T]
-func Options(opts ...RouteOption) RouteOption
 func Override[T, D any](fn func(context.Context, Request, D) (T, error)) RouteOption
 func ParseDate(s string) (Date, error)
 func ParseTraceparent(value string) (Trace, bool)
 func ParseULID(s string) (ULID, error)
 func PayloadTooLarge(message string) *StatusError
-func Policy[D any](fn func(ctx context.Context, req Request, deps D) error) RouteOption
 func PreconditionFailed(message string) *StatusError
 func PreconditionRequired(message string) *StatusError
 func Problem(status int, detail string) Response
 func Provide[T, D any](fn func(context.Context, Request, D) (T, error)) RouteOption
 func ProxyProtocol() ListenOption
-func Public() RouteOption
 func RejectUnknownQueryKeys() RouteOption
 func RequestID(opts ...RequestIDOptions) Middleware
 func RequestIDFrom(ctx context.Context) string
@@ -353,7 +371,9 @@ func SniffMediaType(r io.Reader) (string, io.Reader, error)
 func SniffedTypes() []string
 func Some[T any](v T) Opt[T]
 func Summary(s string) RouteOption
+func TLS(cfg *tls.Config) ListenOption
 func Tag(names ...string) RouteOption
+func TextFormat[T any](format string) TypeInfo
 func Timeout(d time.Duration) Middleware
 func TooManyRequests(message string) *StatusError
 func TraceFrom(ctx context.Context) (Trace, bool)
@@ -365,68 +385,27 @@ func UnsupportedMediaType(message string) *StatusError
 func Use(mw ...Middleware) RouteOption
 func UseEach(build func(r RouteInfo) (Middleware, error)) RouteOption
 func WeakETagOf(version string) ETag
-func WithAllowAnyOrigin() Option
-func WithAllowOrigins(origins ...string) Option
-func WithClock(c Clock) Option
-func WithCompression(c Compression) Option
-func WithDecompression(decoders ...Decoder) Option
-func WithErrorMapper(fn func(error) *StatusError) Option
-func WithGoAwaySpread(d time.Duration) Option
-func WithGzip(g Gzip) Option
-func WithHealth(h Health) Option
-func WithJSONSchema[T any](s JSONSchema) Option
-func WithLimits(l Limits) Option
-func WithLogger(l *slog.Logger) Option
 func WithMembers[T any](e *StatusError, members T) *StatusError
-func WithNaming(p NamingPolicy) Option
-func WithObserver(obs ...Observer) Option
-func WithRejectUnknownQueryKeys() Option
-func WithServiceTimeout(d time.Duration) Option
-func WithShutdownDelay(d time.Duration) Option
-func WithTextFormat[T any](format string) Option
-func WithTraceContext(tc TraceContext) Option
-func WithTrustedProxies(p TrustedProxies) Option
-func WithWebSocketCompression(c WebSocketCompression) Option
-func WithoutParking() Option
-func Worker(name string, run func(ctx context.Context) error) Service
+func Worker(name string, run func(ctx context.Context) error) Task
 func Wrap(inner Middleware, fn func(ctx context.Context, req Request, next Next) (Response, error)) Middleware
-method App.Clock func() Clock
-method App.Close func() error
-method App.Delete func[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
-method App.Get func[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
-method App.Group func(prefix string, opts ...RouteOption) *Group
-method App.Handle func[In, Out any](method, pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
-method App.Head func[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
-method App.Listen func(addr string, opts ...ListenOption) error
-method App.ListenTLS func(addr string, cfg *tls.Config, opts ...ListenOption) error
-method App.ListenUnix func(path string, perm fs.FileMode, opts ...ListenOption) error
-method App.OpenAPI func(path string, info Info, opts ...RouteOption)
+method App.Check func() error
+method App.ListenAndServe func(ctx context.Context, addr string, opts ...ListenOption) error
+method App.Manage func(components ...any)
 method App.OpenAPIDocument func() ([]byte, error)
-method App.Options func[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
-method App.Patch func[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
-method App.Policy func[D any](fn func(ctx context.Context, req Request, deps D) error)
-method App.Post func[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 method App.Provide func[T, D any](fn func(context.Context, Request, D) (T, error))
-method App.Public func()
-method App.Put func[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
+method App.Public func() *Router
+method App.Require func(p Policy, more ...Policy) *Router
 method App.Routes func() []RouteInfo
-method App.Run func(ctx context.Context, grace time.Duration, serve ...func() error) error
-method App.Serve func(ln net.Listener, opts ...ListenOption) error
-method App.ServeMetrics func(path string, m *Metrics, opts ...RouteOption)
-method App.ServeTLS func(ln net.Listener, cfg *tls.Config, opts ...ListenOption) error
-method App.Service func(s Service)
-method App.SetReady func(ready bool)
-method App.Shutdown func(ctx context.Context) error
-method App.Static func(prefix string, s Static, opts ...RouteOption)
+method App.Serve func(ctx context.Context, ln net.Listener, opts ...ListenOption) error
 method App.Use func(mw ...Middleware)
 method App.UseEach func(build func(r RouteInfo) (Middleware, error))
-method App.WebSocket func[In, Out, Msg any](pattern string, h func(context.Context, In, *Socket[Out]) (Inbox[Out, Msg], error), opts ...RouteOption) Route[In]
 method App.WriteWireTable func(w io.Writer) error
 method AuthProvider.Call func(ctx context.Context, req Request, deps D) (T, error)
 method BodyReader.Read func(b []byte) (int, error)
 method Certs.GetCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 method Certs.Reload func() error
 method Certs.Set func(cert tls.Certificate) error
+method Checker.Check func(ctx context.Context) error
 method Clock.AfterFunc func(d time.Duration, f func()) Timer
 method Clock.Now func() time.Time
 method CloseError.Error func() string
@@ -454,24 +433,8 @@ method EventSender.Comment func(text string) error
 method EventSender.Send func(v T) error
 method EventSender.SendEvent func(ev Event, v T) error
 method FieldError.Error func() string
+method FormFile.Ext func() string
 method FormFile.Open func() (io.ReadSeekCloser, error)
-method Group.Delete func[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
-method Group.Get func[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
-method Group.Group func(prefix string, opts ...RouteOption) *Group
-method Group.Handle func[In, Out any](method, pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
-method Group.Head func[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
-method Group.Options func[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
-method Group.Override func[T, D any](fn func(context.Context, Request, D) (T, error))
-method Group.Patch func[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
-method Group.Policy func[D any](fn func(ctx context.Context, req Request, deps D) error)
-method Group.Post func[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
-method Group.Provide func[T, D any](fn func(context.Context, Request, D) (T, error))
-method Group.Public func()
-method Group.Put func[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
-method Group.Static func(prefix string, s Static, opts ...RouteOption)
-method Group.Use func(mw ...Middleware)
-method Group.UseEach func(build func(r RouteInfo) (Middleware, error))
-method Group.WebSocket func[In, Out, Msg any](pattern string, h func(context.Context, In, *Socket[Out]) (Inbox[Out, Msg], error), opts ...RouteOption) Route[In]
 method HasStatus.HTTPError func() *StatusError
 method Header.Add func(name, value string)
 method Header.Set func(name, value string)
@@ -490,6 +453,8 @@ method Metrics.Start func(ctx context.Context, _ Request) context.Context
 method Metrics.WriteTo func(w io.Writer) (int64, error)
 method Middleware.Serve func(ctx context.Context, req Request, next Next) (Response, error)
 method MiddlewareFunc.Serve func(ctx context.Context, req Request, next Next) (Response, error)
+method MigrationSource.Migrations func() migrate.Set
+method Migrator.Migrate func(ctx context.Context, sets ...migrate.Set) error
 method Next.Call func(ctx context.Context) Response
 method Null.Get func() (T, bool)
 method Null.GoString func() string
@@ -523,7 +488,9 @@ method Placement.String func() string
 method Raw.Bytes func() []byte
 method RawJSON.MarshalJSON func() ([]byte, error)
 method RawJSON.UnmarshalJSON func(b []byte) error
+method Readier.Ready func() bool
 method RegistrationError.Error func() string
+method RegistrationErrors.Error func() string
 method Request.AddLogAttrs func(attrs ...slog.Attr)
 method Request.AppendLogAttrs func(dst []slog.Attr) []slog.Attr
 method Request.ClientAddr func() netip.Addr
@@ -553,7 +520,26 @@ method Response.SetStatus func(status int)
 method Response.Size func() int
 method Response.Status func() int
 method Response.Streaming func() bool
-method Route.URL func(fill func(*In)) (string, error)
+method Route.Info func() RouteInfo
+method Route.URL func(in In) string
+method Router.Delete func[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
+method Router.Get func[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
+method Router.Group func(prefix string) *Router
+method Router.Handle func[In, Out any](method, pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
+method Router.Head func[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
+method Router.OpenAPI func(path string, info Info, opts ...RouteOption)
+method Router.Options func[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
+method Router.Patch func[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
+method Router.Post func[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
+method Router.Provide func[T, D any](fn func(context.Context, Request, D) (T, error))
+method Router.Put func[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
+method Router.Require func(p Policy, more ...Policy) *Router
+method Router.ServeMetrics func(path string, m *Metrics, opts ...RouteOption)
+method Router.Static func(prefix string, s Static, opts ...RouteOption)
+method Router.Use func(mw ...Middleware)
+method Router.UseEach func(build func(r RouteInfo) (Middleware, error))
+method Router.WebSocket func[In, Out, Msg any](pattern string, h func(context.Context, In, *Socket[Out]) (Inbox[Out, Msg], error), opts ...RouteOption) Route[In]
+method Runner.Run func(ctx context.Context) error
 method Sealer.Open func(ctx context.Context, text string) (T, error)
 method Sealer.Seal func(v T, expires time.Time) (string, error)
 method Session.Clear func(ctx context.Context) (SetCookie, error)
@@ -569,7 +555,7 @@ method SessionStore.Touch func(ctx context.Context, id string, expires time.Time
 method Sessions.Load func(ctx context.Context, req Request, _ struct{}) (Session[T], error)
 method Sessions.RevokeOwner func(ctx context.Context, owner string) (int, error)
 method Signer.Sign func(method, path string, query url.Values, expires time.Time) (string, error)
-method Signer.SignURL func[In any](route Route[In], fill func(*In), expires time.Time) (string, error)
+method Signer.SignURL func[In any](route Route[In], in In, expires time.Time) (string, error)
 method Socket.Close func(status uint16, reason string) error
 method Socket.Context func() context.Context
 method Socket.Send func(v Out) error
@@ -580,6 +566,7 @@ method SpanID.String func() string
 method StatusError.Error func() string
 method StatusError.With func(name string, value any) *StatusError
 method StatusError.WithHeader func(name, value string) *StatusError
+method Task.Run func(ctx context.Context) error
 method Trace.AppendTraceparent func(dst []byte) []byte
 method Trace.Child func() Trace
 method Trace.Sampled func() bool
@@ -594,8 +581,7 @@ method ULID.String func() string
 method ULID.UUID func() uuid.UUID
 method ULID.UnmarshalText func(b []byte) error
 method ULID.Value func() (driver.Value, error)
-method Upload.Each func(fn func(Part) error) error
-method Upload.Next func() (Part, error)
+method Upload.NextPart func() (Part, error)
 type Accepted[T any] struct
 type AccessLogOptions struct
 type App struct
@@ -606,6 +592,7 @@ type Bytes struct
 type CORSOptions struct
 type CSRFOptions struct
 type Certs struct
+type Checker interface
 type Clock interface
 type CloseCause = engine.WSCause
 type CloseError struct
@@ -615,7 +602,6 @@ type Created[T any] struct
 type Date struct
 type Decoder interface
 type Describer interface
-type Dimensions struct
 type ETag struct
 type Encoder interface
 type Event struct
@@ -625,8 +611,6 @@ type EveryOptions struct
 type FieldError struct
 type File struct
 type FormFile struct
-type Group struct
-type Gzip struct
 type HasStatus interface
 type Header map[string][]string
 type Health struct
@@ -644,10 +628,11 @@ type MetricsOptions struct
 type Middleware interface
 type MiddlewareFunc func(ctx context.Context, req Request, next Next) (Response, error)
 type MiddlewareInfo struct
+type MigrationSource interface
+type Migrator interface
 type NamingPolicy func(goName string) string
 type Next struct
 type NoContent struct
-type NonEmpty string
 type NotModified struct
 type Null[T any] struct
 type OK[T any] struct
@@ -656,24 +641,27 @@ type OneOf2[A, B any] struct
 type OneOf3[A, B, C any] struct
 type OneOf4[A, B, C, D any] struct
 type Opt[T any] struct
-type Option func(*App)
+type Options struct
 type Outcome struct
 type OwnerSessionStore interface
 type Part struct
 type Placement uint8
-type PositiveInt int
-type PositiveInt64 int64
+type Policy struct
 type RawJSON[T any] struct
 type Raw[T any] struct
+type Readier interface
 type Redirect struct
 type RedirectPermanent struct
 type RegistrationError struct
+type RegistrationErrors []*RegistrationError
 type Request struct
 type RequestIDOptions struct
 type Response struct
 type RouteInfo struct
 type RouteOption func(*routeConfig)
 type Route[In any] struct
+type Router struct
+type Runner interface
 type SameSite uint8
 type Sealer[T any] struct
 type SecurityHeadersOptions struct
@@ -695,12 +683,14 @@ type Static struct
 type StatusError struct
 type Stream struct
 type StreamWriter = engine.StreamWriter
+type Task struct
 type Text struct
 type Timer = interface{ Stop() bool }
 type Trace struct
 type TraceContext struct
 type TraceID [16]byte
 type TrustedProxies struct
+type TypeInfo struct
 type ULID [16]byte
 type Upload struct
 type WebSocketCompression struct

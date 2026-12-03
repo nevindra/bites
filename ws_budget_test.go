@@ -47,7 +47,7 @@ func budgetWS(t *testing.T, rig func(*testing.T, func(*bites.App)) net.Conn) *bu
 	r := &budgetWSRig{closeCh: make(chan bites.CloseInfo, 1)}
 	ready := make(chan struct{})
 	c := rig(t, func(a *bites.App) {
-		a.WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[budgetWSOut]) (bites.Inbox[budgetWSOut, budgetWSMsg], error) {
+		a.Public().WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[budgetWSOut]) (bites.Inbox[budgetWSOut, budgetWSMsg], error) {
 			r.sock = s
 			close(ready)
 			return bites.Inbox[budgetWSOut, budgetWSMsg]{
@@ -190,12 +190,12 @@ func wsQuiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, ni
 
 func wsMem(t *testing.T, register func(*bites.App)) net.Conn {
 	t.Helper()
-	app := bites.New(bites.WithClock(clock.NewFake(time.Now())), bites.WithLogger(wsQuiet()))
-	app.Public()
+	app := bites.New(bites.Options{Clock: clock.NewFake(time.Now()), Logger: wsQuiet()})
+
 	register(app)
-	ln := memconn.Listen(app.Clock())
-	go app.Serve(ln)
-	t.Cleanup(func() { app.Close() })
+	ln := memconn.Listen(bites.ClockForTest(app))
+	go app.Serve(context.Background(), ln)
+	t.Cleanup(func() { bites.CloseForTest(app) })
 	c, err := ln.Dial(memconn.Addr{Name: "203.0.113.9:4000"})
 	if err != nil {
 		t.Fatal(err)
@@ -209,11 +209,11 @@ func wsTCP(t *testing.T, register func(*bites.App)) net.Conn {
 	if err != nil {
 		t.Skip(err)
 	}
-	app := bites.New(bites.WithLogger(wsQuiet()))
-	app.Public()
+	app := bites.New(bites.Options{Logger: wsQuiet()})
+
 	register(app)
-	go app.Serve(ln)
-	t.Cleanup(func() { app.Close() })
+	go app.Serve(context.Background(), ln)
+	t.Cleanup(func() { bites.CloseForTest(app) })
 	c, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)

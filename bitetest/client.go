@@ -94,7 +94,7 @@ func ActingAs[T any](srv *Server, sessions *bites.Sessions[T], value T) *Client 
 	}
 	ck := issued.(bites.SetCookie)
 	c := srv.Client()
-	now := srv.app.Clock().Now()
+	now := clockOf(srv.app).Now()
 	e := Cookie{Name: ck.Name, Value: ck.Value, Domain: hostOf(nil), HostOnly: ck.Domain == "", Path: ck.Path, Secure: !ck.NotSecure, HttpOnly: !ck.NotHttpOnly}
 	if ck.Domain != "" {
 		e.Domain = ck.Domain
@@ -233,7 +233,7 @@ func (c *Client) headers(r Request) map[string][]string {
 		}
 		delete(h, k)
 	}
-	now := c.srv.app.Clock().Now()
+	now := clockOf(c.srv.app).Now()
 	path, _, _ := strings.Cut(r.Target, "?")
 	for _, e := range c.matching(hostHeader(r.Header), path, now) {
 		if !given[e.Name] {
@@ -324,7 +324,7 @@ func (c *Client) keep(r Request, resp Response) {
 	tb.Helper()
 	host := hostOf(r.Header)
 	reqPath, _, _ := strings.Cut(r.Target, "?")
-	now := c.srv.app.Clock().Now()
+	now := clockOf(c.srv.app).Now()
 	for _, line := range resp.Header["set-cookie"] {
 		e, drop, err := parseSetCookie(line, host, reqPath, now)
 		if err != nil {
@@ -342,7 +342,7 @@ func (c *Client) keep(r Request, resp Response) {
 // clock, in the order they were first set. It is how a test asserts on what the app set (a
 // cookie that should be gone after a sign-out, a Secure or HttpOnly attribute).
 func (c *Client) Cookies() []Cookie {
-	now := c.srv.app.Clock().Now()
+	now := clockOf(c.srv.app).Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var out []Cookie

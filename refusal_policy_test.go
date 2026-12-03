@@ -16,7 +16,7 @@ import (
 func formPolicy(context.Context, bites.Request, struct{ Form struct{ A int } }) error { return nil }
 
 type signedClash struct {
-	Query struct{ Signature string }
+	Signature string `query:"signature"`
 }
 
 func customWho(context.Context, bites.Request, struct{}) (Principal, error) {
@@ -105,9 +105,9 @@ func provideMany(a *bites.App) {
 
 func TestEveryMistakeInAPolicyOrAProviderIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testing.T) {
 	runRefusals(t, "refusal_policy_test.go", []refusal{
-		{"a provided type whose Provider needs a type no Provider covers", func(a *bites.App) { here(); a.Provide(needsB); a.Get("/x", ok[WithA]) },
+		{"a provided type whose Provider needs a type no Provider covers", func(a *bites.App) { here(); a.Provide(needsB); a.Public().Get("/x", ok[WithA]) },
 			"GET /x: WithA.A needs PA (at refusal_policy_test.go:%[1]d) needs PB, and no Provider of PB covers this route\n\tregistered at refusal_policy_test.go:%[1]d", true},
-		{"Providers that need each other", func(a *bites.App) { here(); a.Provide(needsB); a.Provide(needsA); a.Get("/x", ok[WithA]) },
+		{"Providers that need each other", func(a *bites.App) { here(); a.Provide(needsB); a.Provide(needsA); a.Public().Get("/x", ok[WithA]) },
 			"GET /x: the Providers form a cycle: WithA.A needs PA (at refusal_policy_test.go:%[1]d) needs PB (at refusal_policy_test.go:%[1]d) needs PA\n\tregistered at refusal_policy_test.go:%[1]d", true},
 		{"a Provider that needs its own type", func(a *bites.App) { here(); a.Provide(selfA) },
 			"app: Provide[PA]: the Provider of PA needs PA, which is a cycle; a Provider that refines a value provides a distinct type, such as Admin from User", false},
@@ -120,32 +120,26 @@ func TestEveryMistakeInAPolicyOrAProviderIsRefusedAtRegistrationWithTheMessageWr
 		{"a Provider's Query section on a route that is not a WebSocket or an event stream", func(a *bites.App) {
 			a.Provide(queryDep)
 			here()
-			a.Get("/x", ok[WithA])
+			a.Public().Get("/x", ok[WithA])
 		}, "GET /x: WithA: Provide[PA] reads a Query section, which a Provider may read only on a route a browser opens without headers of its own, a WebSocket route or one that answers Events: elsewhere send the value in a header, or ask for it in the Input", false},
 		{"a Provider whose Header section is not a struct", func(a *bites.App) { here(); a.Provide(stringHeaderDep) },
 			"app: Provide[PA]: the dependency Header is a section and must be a struct, not string", false},
 		{"a nil Provider", func(a *bites.App) { here(); a.Provide[PA, struct{}](nil) },
 			"app: Provide[PA]: the Provider is nil", false},
-		{"a nil Provider as an option", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.Provide[PA, struct{}](nil)) },
+		{"a nil Provider as an option", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.Provide[PA, struct{}](nil)) },
 			"GET /x: Provide[PA]: the Provider is nil", false},
 		{"a second Provider of a type in the app", func(a *bites.App) { here(); a.Provide(provA); a.Provide(provA) },
 			"app: Provide[PA]: this scope already has a Provider of PA (at refusal_policy_test.go:%[1]d); a scope has one Provider for a type\n\tregistered at refusal_policy_test.go:%[1]d", true},
-		{"a second Provider of a type in a group's options", func(a *bites.App) { here(); a.Group("/g", bites.Provide(provA), bites.Provide(provA)) },
+		{"a second Provider of a type on one Router", func(a *bites.App) { here(); g := a.Public().Group("/g"); here(); g.Provide(provA); g.Provide(provA) },
 			`group "/g": Provide[PA]: this scope already has a Provider of PA (at refusal_policy_test.go:%[1]d); a scope has one Provider for a type` + "\n\tregistered at refusal_policy_test.go:%[1]d", true},
-		{"a group Provider of a type the app provides", func(a *bites.App) { here(); a.Provide(provA); a.Group("/g").Provide(provA) },
-			`group "/g": Provide[PA]: an enclosing scope already has a Provider of PA (at refusal_policy_test.go:%[1]d); use Override[PA] to replace it for this scope and those inside it` + "\n\tregistered at refusal_policy_test.go:%[1]d", true},
 		{"a route Provider of a type a group provides", func(a *bites.App) {
-			var g *bites.Group
-			func() { here(); g = a.Group("/g", bites.Provide(provA)) }()
+			var g *bites.Router
+			func() { here(); g = a.Public().Group("/g"); g.Provide(provA) }()
 			func() { hereFirst(); g.Get("/x", ok[Empty], bites.Provide(provA)) }()
 		}, "GET /g/x: Provide[PA]: an enclosing scope already has a Provider of PA (at refusal_policy_test.go:%d); use Override[PA] to replace it for this scope and those inside it\n\tregistered at refusal_policy_test.go:%d", true},
-		{"an Override with nothing to replace", func(a *bites.App) { here(); a.Group("/g").Override(provA) },
-			`group "/g": Override[PA]: no enclosing scope has a Provider of PA to replace; use Provide[PA]`, false},
-		{"an Override of the same scope's own Provider", func(a *bites.App) { here(); a.Group("/g", bites.Provide(provA), bites.Override(provA)) },
-			`group "/g": Override[PA]: the Provider of PA it would replace is this scope's own (at refusal_policy_test.go:%[1]d); an Override replaces one from an enclosing scope, so keep one of the two` + "\n\tregistered at refusal_policy_test.go:%[1]d", true},
-		{"an Override option with nothing to replace", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.Override(provA)) },
+		{"an Override option with nothing to replace", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.Override(provA)) },
 			"GET /x: Override[PA]: no enclosing scope has a Provider of PA to replace; use Provide[PA]", false},
-		{"a route that needs more Providers than a route runs", func(a *bites.App) { provideMany(a); here(); a.Get("/x", ok[Many]) },
+		{"a route that needs more Providers than a route runs", func(a *bites.App) { provideMany(a); here(); a.Public().Get("/x", ok[Many]) },
 			"GET /x: Many needs 17 Providers; a route runs at most 16", false},
 		{"BearerAuth with a nil verification function is refused at construction", func(*bites.App) {
 			bites.BearerAuth[Principal](at[func(context.Context, string) (Principal, error)](nil))
@@ -251,52 +245,49 @@ func TestEveryMistakeInAPolicyOrAProviderIsRefusedAtRegistrationWithTheMessageWr
 			"NewSealer: key 2 is the same key as key 1", false},
 		{"NewSealer of a type that cannot be encoded as JSON is refused at construction", func(*bites.App) { here(); bites.NewSealer[chan int]("token", key(1)) },
 			"NewSealer: chan int cannot be encoded as JSON: a sealed value is the JSON of its type, so give a type of exported fields, as a Session's", false},
-		{"SignedBy with a nil Signer is refused", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.SignedBy(nil)) },
+		{"SignedBy with a nil Signer is refused", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.SignedBy(nil)) },
 			"GET /x: SignedBy is given no Signer: make one with NewSigner(key) and give it here", false},
-		{"SignedBy with a Signer that has no key is refused", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.SignedBy(&bites.Signer{})) },
+		{"SignedBy with a Signer that has no key is refused", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.SignedBy(&bites.Signer{})) },
 			"GET /x: SignedBy is given no Signer: make one with NewSigner(key) and give it here", false},
 		{"SignedBy twice on a route is refused", func(a *bites.App) {
 			s := bites.NewSigner(key(1))
 			here()
-			a.Get("/x", ok[Empty], bites.SignedBy(s), bites.SignedBy(s))
+			a.Public().Get("/x", ok[Empty], bites.SignedBy(s), bites.SignedBy(s))
 		},
 			"GET /x: SignedBy is given twice (a group may have given one): a route is checked by one Signer, so keep one SignedBy, and give its Signer the old key as a second key to rotate", false},
-		{"SignedBy on a route of a group that has it is refused", func(a *bites.App) {
-			s := bites.NewSigner(key(1))
-			g := a.Group("/g", bites.SignedBy(s))
-			here()
-			g.Get("/x", ok[Empty], bites.SignedBy(s))
-		},
-			"GET /g/x: SignedBy is given twice (a group may have given one): a route is checked by one Signer, so keep one SignedBy, and give its Signer the old key as a second key to rotate", false},
 		{"a Query section that reads the signature parameter of a signed route is refused", func(a *bites.App) {
 			here()
-			a.Get("/x", ok[signedClash], bites.SignedBy(bites.NewSigner(key(1))))
+			a.Public().Get("/x", ok[signedClash], bites.SignedBy(bites.NewSigner(key(1))))
 		},
-			`GET /x: signedClash: the route is given SignedBy, whose URL carries a query parameter "signature" of its own, and the Query section or a Provider also reads "signature": rename that parameter, since the two would be one`, false},
-		{"a policy's dependency that no Provider covers is refused, naming the policy", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.Policy(needsUser)) },
+			`GET /x: signedClash: the route is given SignedBy, whose URL carries a query parameter "signature" of its own, and a query field or a Provider also reads "signature": rename that parameter, since the two would be one`, false},
+		{"a policy's dependency that no Provider covers is refused, naming the policy", func(a *bites.App) { here(); a.Require(bites.Allow(needsUser)).Get("/x", ok[Empty]) },
 			"GET /x: Policy (at refusal_policy_test.go:%[1]d) needs User, and no Provider of User covers this route\n\tregistered at refusal_policy_test.go:%[1]d", true},
-		{"a Path section in a policy's dependencies is refused", func(a *bites.App) { here(); a.Get("/x/{id}", ok[Empty], bites.Policy(pathPolicy)) },
-			"GET /x/{id}: Policy: the dependency Path is a section a policy cannot read; a policy reads a Header, a Cookie or (on a route a browser opens without headers) a Query section, and the path and the body are the Input's, decoded after the policy has allowed the request: a check that needs the resource the route loads (its owner) belongs in the handler, which returns Forbidden", false},
-		{"a Body section in a policy's dependencies is refused", func(a *bites.App) { here(); a.Post("/x", ok[Empty], bites.Policy(bodyPolicy)) },
-			"POST /x: Policy: the dependency Body is a section a policy cannot read; a policy reads a Header, a Cookie or (on a route a browser opens without headers) a Query section, and the path and the body are the Input's, decoded after the policy has allowed the request: a check that needs the resource the route loads (its owner) belongs in the handler, which returns Forbidden", false},
-		{"a Form section in a policy's dependencies is refused", func(a *bites.App) { here(); a.Post("/x", ok[Empty], bites.Policy(formPolicy)) },
-			"POST /x: Policy: the dependency Form is a section a policy cannot read; a policy reads a Header, a Cookie or (on a route a browser opens without headers) a Query section, and the path and the body are the Input's, decoded after the policy has allowed the request: a check that needs the resource the route loads (its owner) belongs in the handler, which returns Forbidden", false},
-		{"a Query section in a policy's dependencies on a route a browser sends headers to is refused", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.Policy(queryPolicy)) },
+		{"a Path section in a policy's dependencies is refused", func(a *bites.App) { here(); a.Require(bites.Allow(pathPolicy)).Get("/x/{id}", ok[Empty]) },
+			"Allow: Policy: the dependency Path is a section a policy cannot read; a policy reads a Header, a Cookie or (on a route a browser opens without headers) a Query section, and the path and the body are the Input's, decoded after the policy has allowed the request: a check that needs the resource the route loads (its owner) belongs in the handler, which returns Forbidden", false},
+		{"a Body section in a policy's dependencies is refused", func(a *bites.App) { here(); a.Require(bites.Allow(bodyPolicy)).Post("/x", ok[Empty]) },
+			"Allow: Policy: the dependency Body is a section a policy cannot read; a policy reads a Header, a Cookie or (on a route a browser opens without headers) a Query section, and the path and the body are the Input's, decoded after the policy has allowed the request: a check that needs the resource the route loads (its owner) belongs in the handler, which returns Forbidden", false},
+		{"a Form section in a policy's dependencies is refused", func(a *bites.App) { here(); a.Require(bites.Allow(formPolicy)).Post("/x", ok[Empty]) },
+			"Allow: Policy: the dependency Form is a section a policy cannot read; a policy reads a Header, a Cookie or (on a route a browser opens without headers) a Query section, and the path and the body are the Input's, decoded after the policy has allowed the request: a check that needs the resource the route loads (its owner) belongs in the handler, which returns Forbidden", false},
+		{"a Query section in a policy's dependencies on a route a browser sends headers to is refused", func(a *bites.App) { here(); a.Require(bites.Allow(queryPolicy)).Get("/x", ok[Empty]) },
 			"GET /x: Empty: Policy (at refusal_policy_test.go:%[1]d) reads a Query section, which a policy may read only on a route a browser opens without headers of its own, a WebSocket route or one that answers Events: elsewhere send the value in a header, or ask for it in the Input\n\tregistered at refusal_policy_test.go:%[1]d", true},
-		{"a policy whose dependencies are not a struct is refused", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.Policy(intPolicy)) },
-			"GET /x: Policy: the policy's dependencies are int; they must be a struct whose fields are the provided types it needs, or struct{} when it needs none", false},
-		{"an unexported dependency of a policy is refused", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.Policy(hiddenPolicy)) },
-			"GET /x: Policy: the dependency user is unexported, so nothing can fill it", false},
-		{"a route with more than 16 Providers and policies together is refused", func(a *bites.App) { here(); a.Get("/x", ok[Empty], seventeen()...) },
+		{"a policy whose dependencies are not a struct is refused", func(a *bites.App) { here(); a.Require(bites.Allow(intPolicy)).Get("/x", ok[Empty]) },
+			"Allow: Policy: the policy's dependencies are int; they must be a struct whose fields are the provided types it needs, or struct{} when it needs none", false},
+		{"an unexported dependency of a policy is refused", func(a *bites.App) { here(); a.Require(bites.Allow(hiddenPolicy)).Get("/x", ok[Empty]) },
+			"Allow: Policy: the dependency user is unexported, so nothing can fill it", false},
+		{"a route with more than 16 Providers and policies together is refused", func(a *bites.App) {
+			ps := seventeen()
+			here()
+			a.Require(ps[0], ps[1:]...).Get("/x", ok[Empty])
+		},
 			"GET /x: Empty needs 0 Providers and has 17 policies, 17 steps in all; a route runs at most 16 Providers and policies together: join policies that always go together into one function", false},
 		{"an Opt field whose type's Provider reads no credential", func(a *bites.App) {
 			a.Provide(atFirst(customWho))
-			a.Get(at("/x"), maybeWho)
+			a.Public().Get(at("/x"), maybeWho)
 		},
 			"GET /x: MaybeWho.P is not a section (Path, Query, Header, Cookie, Form or Body), and no Provider of Opt[Principal] covers this route; the Provider of Principal (at refusal_policy_test.go:%[2]d) does not read a credential the framework knows, so it has no optional form: make it with BearerAuth, BasicAuth, APIKeyAuth, CustomAuth or AnyAuth, or provide Opt[Principal] itself\n\tregistered at refusal_policy_test.go:%[1]d", true},
 		{"a route that needs a credential and the same one as optional", func(a *bites.App) {
 			a.Provide(bites.BearerAuth(verifyToken))
-			a.Get(at("/x"), ok[BothWho])
+			a.Public().Get(at("/x"), ok[BothWho])
 		},
 			"GET /x: BothWho needs both Principal and Opt[Principal], so the credential is required on this route: ask for Principal", false},
 	})

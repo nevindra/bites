@@ -115,14 +115,14 @@ func at(now time.Time) context.Context {
 		return c.(context.Context)
 	}
 	got := make(chan context.Context, 1)
-	app := bites.New(bites.WithClock(fixedClock{bitetest.NewClock(), now}), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	app.Service(bites.Service{Name: "clock", Start: func(ctx context.Context) error { got <- ctx; return nil }})
+	app := bites.New(bites.Options{Clock: fixedClock{bitetest.NewClock(), now}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	app.Manage(bites.Service{Name: "clock", Start: func(ctx context.Context) error { got <- ctx; return nil }})
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		panic(err)
 	}
-	go app.Serve(ln)
+	go app.Serve(context.Background(), ln)
 	c, _ := clockAt.LoadOrStore(now, <-got)
 	return c.(context.Context)
 }
@@ -567,9 +567,9 @@ func TestTheSweepAndTheServiceJudgeIdleOnTheAppClock(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, pgratelimit.Options{SweepEvery: time.Minute})
 	clk := bitetest.NewClock() // 2026-01-01: far from the real now
-	app := bites.New(bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	app.Service(st.Service())
+	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	app.Manage(st.Service())
 	bitetest.Start(t, app)
 	// A bucket that is full from 2026-01-01 00:00:10 on the app's clock.
 	take(st, clk.Now().Add(-time.Hour+10*time.Second), limit.Take{Limiter: "login", Key: "k", Burst: 1, Interval: time.Second})

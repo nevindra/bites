@@ -178,7 +178,7 @@ func NewSealer[T any](purpose string, keys ...[]byte) *Sealer[T] {
 // never expires, which is right for a value kept in a column until the application replaces it
 // and wrong for a value in a link or a cookie: give those a time, as time.Now().Add(time.Hour). A
 // nonzero time before 1970 is refused. A time already past is not refused, because Seal does not
-// know the app's clock (WithClock); the value is ErrSealExpired when it is opened.
+// know the app's clock (Options.Clock); the value is ErrSealExpired when it is opened.
 //
 // Each call makes a different string for the same v, because each uses a random nonce, so two
 // seals of one value cannot be compared to find that they are equal. Compare the opened values.
@@ -223,7 +223,7 @@ func (s *Sealer[T]) aad(head []byte) []byte {
 }
 
 // Open returns the value sealed in text, if a key of the Sealer made it for this purpose and it
-// has not expired. The expiry is read on the app's clock (WithClock) through Now(ctx), so a test
+// has not expired. The expiry is read on the app's clock (Options.Clock) through Now(ctx), so a test
 // moves it with bitetest.Clock; a value is expired from the second in its expiry on.
 //
 // The error says which of two things happened, found with errors.Is. ErrSealInvalid is a value

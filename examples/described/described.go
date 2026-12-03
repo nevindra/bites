@@ -35,21 +35,21 @@ type User struct {
 // ListPath is the path of the list of a user's posts.
 type ListPath struct {
 	// UserID is the id of the account whose posts are listed.
-	UserID int64
+	UserID int64 `path:"user_id"`
 }
 
 // ListQuery filters and pages a list of posts.
 type ListQuery struct {
 	// Page counts from 1.
-	Page int
+	Page int `query:"page"`
 	// Tag keeps the posts that have it.
-	Tag bites.Opt[string]
+	Tag bites.Opt[string] `query:"tag"`
 }
 
 // ListIn is the Input of ListPosts.
 type ListIn struct {
-	Path  ListPath
-	Query ListQuery
+	ListPath
+	ListQuery
 }
 
 // Post is one entry of a user's blog.
@@ -62,6 +62,8 @@ type Post struct {
 func ListPosts(_ context.Context, in ListIn) ([]Post, error) { return []Post{{Title: "hello"}}, nil }
 
 // GetUser returns an account.
-func GetUser(_ context.Context, _ struct{ Path struct{ ID int64 } }) (User, error) {
+func GetUser(_ context.Context, _ struct {
+	ID int64 `path:"id"`
+}) (User, error) {
 	return User{ID: 1, Name: "Ada"}, nil
 }

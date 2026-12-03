@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,7 +22,9 @@ import (
 )
 
 type (
-	wsIn  struct{ Path struct{ ID int64 } }
+	wsIn struct {
+		ID int64 `path:"id"`
+	}
 	wsMsg struct{ Text string }
 	wsOut struct {
 		Text string `json:"text"`
@@ -70,7 +73,7 @@ func (e *room) sock(t *testing.T) *bites.Socket[wsOut] {
 
 func TestAMessageSentToAWebSocketRouteIsDecodedAndTheReplyIsAJSONTextFrame(t *testing.T) {
 	e := newRoom()
-	srv, _, _ := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) })
+	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
 	w := memWS(t, srv, "/rooms/7")
 	if got, want := w.hdr["sec-websocket-accept"], "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="; got != want {
 		t.Fatalf("Sec-WebSocket-Accept %q, want %q", got, want)
@@ -88,7 +91,7 @@ func TestEachInboxFunctionIsGivenTheSocketTheHandlerWasGiven(t *testing.T) {
 	given := make(chan *bites.Socket[wsOut], 1)
 	got := make(chan *bites.Socket[wsOut], 3)
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		app.WebSocket("/rooms/{id}", func(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/rooms/{id}", func(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			given <- s
 			return bites.Inbox[wsOut, wsMsg]{
 				OnMessage: func(_ context.Context, s *bites.Socket[wsOut], _ wsMsg) error {
@@ -122,17 +125,21 @@ func TestEachInboxFunctionIsGivenTheSocketTheHandlerWasGiven(t *testing.T) {
 
 func TestAWebSocketRouteReturnsARouteThatBuildsItsURL(t *testing.T) {
 	app := bites.New()
-	app.Public()
-	r := app.WebSocket("/rooms/{id}", newRoom().join)
-	u, err := r.URL(func(in *wsIn) { in.Path.ID = 7 })
-	if err != nil || u != "/rooms/7" {
-		t.Fatalf("URL = %q, %v; want /rooms/7", u, err)
+
+	r := app.Public().WebSocket("/rooms/{id}", newRoom().join)
+	if err := app.Check(); err != nil {
+		t.Fatal(err)
+	}
+	var in wsIn
+	in.ID = 7
+	if u := r.URL(in); u != "/rooms/7" {
+		t.Fatalf("URL = %q; want /rooms/7", u)
 	}
 }
 
 func TestAPathParamThatIsNotANumberRefusesTheHandshakeWithA400NamingPathIDAndNoUpgrade(t *testing.T) {
 	e := newRoom()
-	srv, _, _ := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) })
+	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
 	w := handshake(t, srv.Dial("203.0.113.9:4000"), "/rooms/abc")
 	want := `{"title":"Bad Request","status":400,"errors":[{"location":"path.id","message":"expected an integer","rule":"type"}]}`
 	if w.status != 400 || w.body != want {
@@ -149,7 +156,7 @@ func TestAPathParamThatIsNotANumberRefusesTheHandshakeWithA400NamingPathIDAndNoU
 
 func TestAHandshakeThatIsNotAValidWebSocketOpeningIsRefusedWithTheStatusADR0046Gives(t *testing.T) {
 	e := newRoom()
-	srv, _, _ := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) })
+	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
 	base := "Host: test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + wsKey + "\r\nSec-WebSocket-Version: 13\r\n"
 	for _, tc := range []struct {
 		name, req string
@@ -190,13 +197,13 @@ func TestAnOriginOfAnotherSiteIsRefusedWith403BeforeAnyProviderRunsAndTheRulesOf
 			providers.Add(1)
 			return wsUser{Name: "ada"}, nil
 		})
-		app.WebSocket("/open", func(context.Context, origin, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/open", func(context.Context, origin, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			return bites.Inbox[wsOut, wsMsg]{}, nil
 		})
-		app.WebSocket("/listed", func(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/listed", func(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			return bites.Inbox[wsOut, wsMsg]{}, nil
 		}, bites.AllowOrigins("https://App.Example.com"))
-		app.WebSocket("/any", func(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/any", func(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			return bites.Inbox[wsOut, wsMsg]{}, nil
 		}, bites.AllowAnyOrigin())
 	})
@@ -242,43 +249,54 @@ func TestBehindAProxyThatRewritesHostTheOriginIsComparedWithTheForwardedHostItWr
 	h := func(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 		return bites.Inbox[wsOut, wsMsg]{}, nil
 	}
+	// The proxies of proxies_test.go: balancers are trusted for X-Forwarded-For only, rewriters also
+	// for X-Forwarded-Host and X-Forwarded-Prefix.
+	trust := func(host bool) func(*bites.Options) {
+		return func(o *bites.Options) {
+			o.TrustedProxies = bites.TrustedProxies{
+				Prefixes:      []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
+				ForwardedHost: host, ForwardedPrefix: host,
+			}
+		}
+	}
+	rewriters, balancers := trust(true), trust(false)
 	for _, tc := range []struct {
 		name   string
-		opts   []bites.Option
+		opts   []func(*bites.Options)
 		peer   string
 		extra  []string
 		status int
 	}{
-		{"the forwarded host of a trusted proxy", []bites.Option{rewriters}, "10.0.0.5:4000",
+		{"the forwarded host of a trusted proxy", []func(*bites.Options){rewriters}, "10.0.0.5:4000",
 			[]string{"X-Forwarded-Host: chat.example.com", "Origin: https://chat.example.com"}, 101},
-		{"the rightmost element, the one the nearest proxy wrote", []bites.Option{rewriters}, "10.0.0.5:4000",
+		{"the rightmost element, the one the nearest proxy wrote", []func(*bites.Options){rewriters}, "10.0.0.5:4000",
 			[]string{"X-Forwarded-Host: evil.example, chat.example.com", "Origin: https://chat.example.com"}, 101},
-		{"the Host is still the request's own authority", []bites.Option{rewriters}, "10.0.0.5:4000",
+		{"the Host is still the request's own authority", []func(*bites.Options){rewriters}, "10.0.0.5:4000",
 			[]string{"X-Forwarded-Host: chat.example.com", "Origin: http://test"}, 101},
-		{"another site behind the same proxy", []bites.Option{rewriters}, "10.0.0.5:4000",
+		{"another site behind the same proxy", []func(*bites.Options){rewriters}, "10.0.0.5:4000",
 			[]string{"X-Forwarded-Host: chat.example.com", "Origin: https://evil.example"}, 403},
-		{"a client that reached the port directly names its own", []bites.Option{rewriters}, "203.0.113.9:4000",
+		{"a client that reached the port directly names its own", []func(*bites.Options){rewriters}, "203.0.113.9:4000",
 			[]string{"X-Forwarded-Host: evil.example", "Origin: https://evil.example"}, 403},
-		{"a proxy trusted for X-Forwarded-For only", []bites.Option{balancers}, "10.0.0.5:4000",
+		{"a proxy trusted for X-Forwarded-For only", []func(*bites.Options){balancers}, "10.0.0.5:4000",
 			[]string{"X-Forwarded-Host: evil.example", "Origin: https://evil.example"}, 403},
-		{"a forwarded host that is not a host", []bites.Option{rewriters}, "10.0.0.5:4000",
+		{"a forwarded host that is not a host", []func(*bites.Options){rewriters}, "10.0.0.5:4000",
 			[]string{"X-Forwarded-Host: evil.example/x", "Origin: https://evil.example"}, 403},
 	} {
-		srv, _, _ := startWS(t, func(app *bites.App) { app.WebSocket("/open", h) }, tc.opts...)
+		srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/open", h) }, tc.opts...)
 		if w := handshake(t, srv.Dial(tc.peer), "/open", tc.extra...); w.status != tc.status {
 			t.Errorf("%s: %d %s", tc.name, w.status, w.body)
 		}
 	}
 }
 
-func TestTheAppsOwnAllowedOriginsApplyToEveryWebSocketRouteAndAGroupsReplaceThem(t *testing.T) {
+func TestTheAppsOwnAllowedOriginsApplyToEveryWebSocketRouteAndARoutesOwnReplaceThem(t *testing.T) {
 	h := func(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 		return bites.Inbox[wsOut, wsMsg]{}, nil
 	}
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		app.WebSocket("/a", h)
-		app.Group("/g", bites.AllowOrigins("https://other.example")).WebSocket("/b", h)
-	}, bites.WithAllowOrigins("https://app.example", "https://other.example"))
+		app.Public().WebSocket("/a", h)
+		app.Public().Group("/g").WebSocket("/b", h, bites.AllowOrigins("https://other.example"))
+	}, func(o *bites.Options) { o.WebSocketOrigins = []string{"https://app.example", "https://other.example"} })
 	for target, tc := range map[string]struct {
 		origin string
 		status int
@@ -301,12 +319,12 @@ type wsUser struct{ Name string }
 
 type wsAuthIn struct {
 	User wsUser
-	Path struct{ ID int64 }
+	ID   int64 `path:"id"`
 }
 
-func (in wsAuthIn) Validate() error {
-	if in.Path.ID == 13 {
-		return bites.Invalid("path.id", "unlucky")
+func (in *wsAuthIn) Validate() error {
+	if in.ID == 13 {
+		return bites.InvalidAt("path.id", "unlucky")
 	}
 	return nil
 }
@@ -320,7 +338,7 @@ func TestAProviderAnswersAnUnauthenticatedHandshakeWith401AndFillsTheInputOfAnAu
 			}
 			return wsUser{Name: "ada"}, nil
 		})
-		app.WebSocket("/rooms/{id}", func(_ context.Context, in wsAuthIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/rooms/{id}", func(_ context.Context, in wsAuthIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			seen.Store(in.User.Name)
 			return bites.Inbox[wsOut, wsMsg]{OnMessage: func(_ context.Context, _ *bites.Socket[wsOut], m wsMsg) error {
 				return s.Send(wsOut{Text: in.User.Name + ": " + m.Text})
@@ -342,7 +360,7 @@ func TestAProviderAnswersAnUnauthenticatedHandshakeWith401AndFillsTheInputOfAnAu
 func TestAnInputsValidateRunsBeforeTheUpgradeAndItsErrorIsTheAnswer(t *testing.T) {
 	srv, _, _ := startWS(t, func(app *bites.App) {
 		app.Provide(func(context.Context, bites.Request, struct{}) (wsUser, error) { return wsUser{}, nil })
-		app.WebSocket("/rooms/{id}", func(context.Context, wsAuthIn, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/rooms/{id}", func(context.Context, wsAuthIn, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			t.Error("the handler ran")
 			return bites.Inbox[wsOut, wsMsg]{}, nil
 		})
@@ -356,7 +374,7 @@ func TestAnInputsValidateRunsBeforeTheUpgradeAndItsErrorIsTheAnswer(t *testing.T
 func TestMiddlewareRunsBeforeTheUpgradeCanAddAHeaderToThe101AndCanRefuseIt(t *testing.T) {
 	e := newRoom()
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		g := app.Group("/api")
+		g := app.Public().Group("/api")
 		g.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			if req.Header("X-Deny") != "" {
 				return bites.Problem(403, "denied by middleware"), nil
@@ -381,7 +399,7 @@ func TestMiddlewareRunsBeforeTheUpgradeCanAddAHeaderToThe101AndCanRefuseIt(t *te
 func TestAHandlerErrorBeforeTheInboxIsTheAnswerAndTheSocketItWasGivenIsDead(t *testing.T) {
 	got := make(chan *bites.Socket[wsOut], 1)
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		app.WebSocket("/rooms/{id}", func(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/rooms/{id}", func(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			got <- s
 			return bites.Inbox[wsOut, wsMsg]{}, bites.Forbidden("room is full")
 		})
@@ -401,7 +419,7 @@ func TestAHandlerErrorBeforeTheInboxIsTheAnswerAndTheSocketItWasGivenIsDead(t *t
 
 func TestAMessageSentBeforeTheHandlerReturnsGoesOutAfterThe101(t *testing.T) {
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		app.WebSocket("/hello", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/hello", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			if err := s.Send(wsOut{Text: "welcome"}); err != nil {
 				return bites.Inbox[wsOut, wsMsg]{}, err
 			}
@@ -418,7 +436,7 @@ func TestAMessageSentBeforeTheHandlerReturnsGoesOutAfterThe101(t *testing.T) {
 
 func TestAClientCloseIsAnsweredWithTheSameStatusAndOnCloseSeesItAsTheClients(t *testing.T) {
 	e := newRoom()
-	srv, _, _ := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) })
+	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
 	w := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1"})
 	w.Close(3001, "bye")
 	w.ExpectClose(3001)
@@ -434,7 +452,7 @@ func TestAClientCloseIsAnsweredWithTheSameStatusAndOnCloseSeesItAsTheClients(t *
 
 func TestAServerCloseSendsTheStatusWaitsForTheClientsAnswerAndOnCloseSeesItAsTheServers(t *testing.T) {
 	e := newRoom()
-	srv, _, _ := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) })
+	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
 	w := memWS(t, srv, "/rooms/1")
 	s := e.sock(t)
 	if err := s.Close(1000, "done"); err != nil {
@@ -461,7 +479,7 @@ func TestAServerCloseSendsTheStatusWaitsForTheClientsAnswerAndOnCloseSeesItAsThe
 
 func TestACloseWithAStatusAServerMayNotSendOrALongReasonIsRefusedAndClosesNothing(t *testing.T) {
 	e := newRoom()
-	srv, _, _ := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) })
+	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
 	w := memWS(t, srv, "/rooms/1")
 	s := e.sock(t)
 	for _, code := range []uint16{1005, 1006, 1015, 999, 2000, 5000} {
@@ -478,7 +496,7 @@ func TestACloseWithAStatusAServerMayNotSendOrALongReasonIsRefusedAndClosesNothin
 
 func TestAClientThatNeverAnswersAServerCloseIsDroppedAfterFiveSeconds(t *testing.T) {
 	e := newRoom()
-	srv, clk, _ := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) })
+	srv, clk, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
 	w := memWS(t, srv, "/rooms/1")
 	s := e.sock(t)
 	s.Close(1001, "")
@@ -494,7 +512,7 @@ func TestAClientThatNeverAnswersAServerCloseIsDroppedAfterFiveSeconds(t *testing
 
 func TestAClientThatLeavesWithoutAClosePutsOnCloseAt1006WithTheError(t *testing.T) {
 	e := newRoom()
-	srv, _, _ := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) })
+	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
 	w := memWS(t, srv, "/rooms/1")
 	w.c.Close()
 	info := e.waitClosed(t)
@@ -505,7 +523,7 @@ func TestAClientThatLeavesWithoutAClosePutsOnCloseAt1006WithTheError(t *testing.
 
 func TestAPingTheClientNeverAnswersClosesTheSocketAtTheSecondMissedPongWith1008(t *testing.T) {
 	e := newRoom()
-	srv, clk, _ := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) })
+	srv, clk, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
 	w := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1", NoAutoPong: true})
 	for range 2 {
 		clk.Advance(30 * time.Second)
@@ -522,7 +540,7 @@ func TestAPingTheClientNeverAnswersClosesTheSocketAtTheSecondMissedPongWith1008(
 
 func TestAClientThatAnswersEveryPingKeepsTheSocketOpenAndAnUnsolicitedPongCountsToo(t *testing.T) {
 	e := newRoom()
-	srv, clk, _ := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) })
+	srv, clk, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
 	w := memWS(t, srv, "/rooms/1")
 	for i := range 6 {
 		clk.Advance(30 * time.Second)
@@ -543,7 +561,7 @@ func TestAClientThatAnswersEveryPingKeepsTheSocketOpenAndAnUnsolicitedPongCounts
 
 func TestAPingFromTheClientIsAnsweredWithAPongOfTheSamePayload(t *testing.T) {
 	e := newRoom()
-	srv, _, _ := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) })
+	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
 	w := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1"})
 	w.Ping("hello")
 	if m := w.Read(); m.Kind != bitetest.Pong || m.Text() != "hello" {
@@ -553,7 +571,7 @@ func TestAPingFromTheClientIsAnsweredWithAPongOfTheSamePayload(t *testing.T) {
 
 func TestMoreThan32PingsAtOnceCloseTheSocketWith1008(t *testing.T) {
 	e := newRoom()
-	srv, _, _ := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) })
+	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
 	w := memWS(t, srv, "/rooms/1")
 	var b []byte
 	for range 40 {
@@ -574,10 +592,10 @@ func TestMoreThan32PingsAtOnceCloseTheSocketWith1008(t *testing.T) {
 func TestAMessageThatDoesNotDecodeClosesTheSocketWith1007NamingTheFieldUnlessOnMalformedKeepsIt(t *testing.T) {
 	kept := make(chan error, 2)
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		app.WebSocket("/strict", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/strict", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			return bites.Inbox[wsOut, wsMsg]{OnMessage: func(_ context.Context, _ *bites.Socket[wsOut], m wsMsg) error { return s.Send(wsOut{Text: m.Text}) }}, nil
 		})
-		app.WebSocket("/lenient", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/lenient", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			return bites.Inbox[wsOut, wsMsg]{
 				OnMessage: func(_ context.Context, _ *bites.Socket[wsOut], m wsMsg) error { return s.Send(wsOut{Text: m.Text}) },
 				OnMalformed: func(_ context.Context, _ *bites.Socket[wsOut], raw []byte, err error) error {
@@ -608,7 +626,7 @@ func TestAMessageThatDoesNotDecodeClosesTheSocketWith1007NamingTheFieldUnlessOnM
 
 func TestASocketThatOnlySendsClosesWith1003WhenTheClientSendsAnyMessage(t *testing.T) {
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		app.WebSocket("/feed", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, struct{}], error) {
+		app.Public().WebSocket("/feed", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, struct{}], error) {
 			if err := s.Send(wsOut{Text: "hello"}); err != nil {
 				return bites.Inbox[wsOut, struct{}]{}, err
 			}
@@ -628,7 +646,7 @@ func TestASocketThatOnlySendsClosesWith1003WhenTheClientSendsAnyMessage(t *testi
 func TestAPanicInOnMessageIsRecoveredLoggedAndClosesTheSocketWith1011(t *testing.T) {
 	closed := make(chan bites.CloseInfo, 1)
 	srv, _, logs := startWS(t, func(app *bites.App) {
-		app.WebSocket("/boom", func(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/boom", func(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			return bites.Inbox[wsOut, wsMsg]{
 				OnMessage: func(context.Context, *bites.Socket[wsOut], wsMsg) error { panic("kaput") },
 				OnClose:   func(_ *bites.Socket[wsOut], i bites.CloseInfo) { closed <- i },
@@ -650,7 +668,7 @@ func TestAPanicInOnMessageIsRecoveredLoggedAndClosesTheSocketWith1011(t *testing
 
 func TestAnErrorFromOnMessageClosesTheSocketWith1011AndAWSErrorChoosesTheStatus(t *testing.T) {
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		app.WebSocket("/err", func(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/err", func(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			return bites.Inbox[wsOut, wsMsg]{OnMessage: func(context.Context, *bites.Socket[wsOut], wsMsg) error { return errors.New("db down") }}, nil
 		})
 	})
@@ -664,7 +682,7 @@ func TestAnErrorFromOnMessageClosesTheSocketWith1011AndAWSErrorChoosesTheStatus(
 func TestACloseErrorFromOnMessageClosesTheSocketWithItsStatusAndReasonEvenWrapped(t *testing.T) {
 	closed := make(chan bites.CloseInfo, 1)
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		app.WebSocket("/c", func(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/c", func(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			return bites.Inbox[wsOut, wsMsg]{
 				OnMessage: func(context.Context, *bites.Socket[wsOut], wsMsg) error {
 					return fmt.Errorf("check token: %w", &bites.CloseError{Status: 4001, Reason: "token expired"})
@@ -687,7 +705,7 @@ func TestACloseErrorFromOnMessageClosesTheSocketWithItsStatusAndReasonEvenWrappe
 
 func TestACloseErrorFromOnMalformedChoosesTheStatusToo(t *testing.T) {
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		app.WebSocket("/m", func(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/m", func(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			return bites.Inbox[wsOut, wsMsg]{
 				OnMessage: func(context.Context, *bites.Socket[wsOut], wsMsg) error { return nil },
 				OnMalformed: func(context.Context, *bites.Socket[wsOut], []byte, error) error {
@@ -706,7 +724,7 @@ func TestACloseErrorFromOnMalformedChoosesTheStatusToo(t *testing.T) {
 func TestACloseErrorWithAStatusAServerMayNotSendClosesWith1011AndIsLogged(t *testing.T) {
 	for _, ce := range []bites.CloseError{{Status: 1006}, {Status: 1005}, {Status: 5000}, {Status: 4000, Reason: strings.Repeat("x", 124)}, {Status: 4000, Reason: "\xff"}} {
 		srv, _, logs := startWS(t, func(app *bites.App) {
-			app.WebSocket("/bad", func(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+			app.Public().WebSocket("/bad", func(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 				return bites.Inbox[wsOut, wsMsg]{OnMessage: func(context.Context, *bites.Socket[wsOut], wsMsg) error { return &ce }}, nil
 			})
 		})
@@ -722,7 +740,7 @@ func TestACloseErrorWithAStatusAServerMayNotSendClosesWith1011AndIsLogged(t *tes
 func TestAContextHandedToOnMessageIsCancelledWhenTheSocketStartsToClose(t *testing.T) {
 	ctxs := make(chan context.Context, 1)
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		app.WebSocket("/ctx", func(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/ctx", func(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			return bites.Inbox[wsOut, wsMsg]{OnMessage: func(ctx context.Context, _ *bites.Socket[wsOut], _ wsMsg) error { ctxs <- ctx; return nil }}, nil
 		})
 	})
@@ -742,7 +760,7 @@ func TestAContextHandedToOnMessageIsCancelledWhenTheSocketStartsToClose(t *testi
 
 func TestAReaderThatFallsMegabyteBehindIsClosedWith1008AndItsQueueIsDropped(t *testing.T) {
 	e := newRoom()
-	srv, _, _ := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) })
+	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
 	w := memWS(t, srv, "/rooms/1")
 	s := e.sock(t)
 	big := wsOut{Text: strings.Repeat("x", 100<<10)}
@@ -772,7 +790,7 @@ func TestAReaderThatFallsMegabyteBehindIsClosedWith1008AndItsQueueIsDropped(t *t
 
 func TestAMessageOverMaxMessageClosesTheSocketWith1009BeforeItIsRead(t *testing.T) {
 	e := newRoom()
-	srv, _, _ := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join, bites.MaxMessage(1000)) })
+	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join, bites.MaxMessage(1000)) })
 	w := memWS(t, srv, "/rooms/1")
 	w.text(`{"text":"` + strings.Repeat("x", 980) + `"}`)
 	w.expectText(`{"text":"` + strings.Repeat("x", 980) + `"}`)
@@ -782,7 +800,7 @@ func TestAMessageOverMaxMessageClosesTheSocketWith1009BeforeItIsRead(t *testing.
 
 func TestABinaryFrameToARouteWhoseMessageIsNotBytesClosesTheSocketWith1003(t *testing.T) {
 	e := newRoom()
-	srv, _, _ := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) })
+	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
 	w := memWS(t, srv, "/rooms/1")
 	w.write(true, ws.OpBinary, []byte(`{"text":"x"}`))
 	w.expectClose(1003)
@@ -790,7 +808,7 @@ func TestABinaryFrameToARouteWhoseMessageIsNotBytesClosesTheSocketWith1003(t *te
 
 func TestARouteWhoseMessageAndSocketAreBytesTakesTextAndBinaryFramesAndSendsBinary(t *testing.T) {
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		app.WebSocket("/raw", func(_ context.Context, _ Empty, s *bites.Socket[[]byte]) (bites.Inbox[[]byte, []byte], error) {
+		app.Public().WebSocket("/raw", func(_ context.Context, _ Empty, s *bites.Socket[[]byte]) (bites.Inbox[[]byte, []byte], error) {
 			return bites.Inbox[[]byte, []byte]{OnMessage: func(_ context.Context, _ *bites.Socket[[]byte], m []byte) error {
 				return s.Send(append([]byte("echo:"), m...))
 			}}, nil
@@ -810,7 +828,7 @@ func TestARouteWhoseMessageAndSocketAreBytesTakesTextAndBinaryFramesAndSendsBina
 func TestARawMessageKeepsTheExactBytesBesideTheDecodedValue(t *testing.T) {
 	got := make(chan bites.Raw[wsMsg], 1)
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		app.WebSocket("/signed", func(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsOut, bites.Raw[wsMsg]], error) {
+		app.Public().WebSocket("/signed", func(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsOut, bites.Raw[wsMsg]], error) {
 			return bites.Inbox[wsOut, bites.Raw[wsMsg]]{OnMessage: func(_ context.Context, _ *bites.Socket[wsOut], m bites.Raw[wsMsg]) error { got <- m; return nil }}, nil
 		})
 	})
@@ -829,7 +847,7 @@ func TestARawMessageKeepsTheExactBytesBesideTheDecodedValue(t *testing.T) {
 
 func TestAMessageSplitIntoFragmentsAndALargeOneArePutTogetherBeforeTheHandlerSeesThem(t *testing.T) {
 	e := newRoom()
-	srv, _, _ := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) })
+	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
 	w := memWS(t, srv, "/rooms/1")
 	w.write(false, ws.OpText, []byte(`{"te`))
 	w.write(false, ws.OpContinuation, []byte(`xt":"fra`))
@@ -842,7 +860,7 @@ func TestAMessageSplitIntoFragmentsAndALargeOneArePutTogetherBeforeTheHandlerSee
 
 func TestAMessageNotFinishedInMessageTimeoutClosesTheSocketWith1008AndGivesItsMemoryBack(t *testing.T) {
 	e := newRoom()
-	srv, clk, _ := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) })
+	srv, clk, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
 	w := memWS(t, srv, "/rooms/1")
 	w.write(false, ws.OpText, []byte(`{"text":"unfinished`))
 	w.write(true, ws.OpPing, []byte("sync")) // the pong shows the server has read the fragment
@@ -862,8 +880,8 @@ func TestAMessageNotFinishedInMessageTimeoutClosesTheSocketWith1008AndGivesItsMe
 func TestAReassemblyBudgetThatIsSpentClosesTheNextSocketThatSpillsWith1013AndItsEchoIsAccepted(t *testing.T) {
 	e := newRoom()
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		app.WebSocket("/rooms/{id}", e.join, bites.MaxMessage(16<<10))
-	}, bites.WithLimits(bites.Limits{ReassemblyBudget: 20 << 10}))
+		app.Public().WebSocket("/rooms/{id}", e.join, bites.MaxMessage(16<<10))
+	}, func(o *bites.Options) { o.Limits = bites.Limits{ReassemblyBudget: 20 << 10} })
 	chunk := []byte(strings.Repeat("a", 8000))
 	first := memWS(t, srv, "/rooms/1")
 	first.write(false, ws.OpText, chunk) // 8,000 bytes: past the free 4 KiB, 16 KiB charged
@@ -884,32 +902,32 @@ func TestAReassemblyBudgetThatIsSpentClosesTheNextSocketThatSpillsWith1013AndIts
 }
 
 func TestARouteWhoseMaxMessageIsAboveTheReassemblyBudgetIsRefusedAtRegistration(t *testing.T) {
-	defer func() {
-		r := recover()
-		var re *bites.RegistrationError
-		if err, _ := r.(error); !errors.As(err, &re) || !strings.Contains(re.Error(), "MaxMessage is 32768 bytes, above the app's reassembly budget of 16384") {
-			t.Fatalf("recovered %v", r)
-		}
-	}()
-	app := bites.New(bites.WithLimits(bites.Limits{ReassemblyBudget: 16 << 10}))
-	app.Public()
-	app.WebSocket("/x", newRoom().join, bites.MaxMessage(32<<10))
+	app := bites.New(bites.Options{Limits: bites.Limits{ReassemblyBudget: 16 << 10}})
+	app.Public().WebSocket("/x", newRoom().join, bites.MaxMessage(32<<10))
+	err := app.Check()
+	if err == nil || !strings.Contains(err.Error(), "MaxMessage is 32768 bytes, above the app's reassembly budget of 16384") {
+		t.Fatalf("Check returned %v", err)
+	}
 }
 
 // ---- real connections ----
 
-func serveTCP(t *testing.T, register func(app *bites.App), opts ...bites.Option) (addr string, app *bites.App) {
+func serveTCP(t *testing.T, register func(app *bites.App), opts ...func(*bites.Options)) (addr string, app *bites.App) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Skip(err)
 	}
 	lb := &logBuf{}
-	app = bites.New(append([]bites.Option{bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil)))}, opts...)...)
-	app.Public()
+	o := bites.Options{Logger: slog.New(slog.NewTextHandler(lb, nil))}
+	for _, f := range opts {
+		f(&o)
+	}
+	app = bites.New(o)
+
 	register(app)
-	go app.Serve(ln)
-	t.Cleanup(func() { app.Close() })
+	go app.Serve(context.Background(), ln)
+	t.Cleanup(func() { bites.CloseForTest(app) })
 	return ln.Addr().String(), app
 }
 
@@ -917,7 +935,7 @@ func TestAWebSocketOverLoopbackTCPEchoesFragmentsBroadcastsAndClosesCleanly(t *t
 	e := newRoom()
 	topic := realtime.NewTopics[wsOut]("room.", realtime.NewLocalBroker(), realtime.TopicsOptions[wsOut]{})
 	addr, _ := serveTCP(t, func(app *bites.App) {
-		app.WebSocket("/rooms/{id}", func(ctx context.Context, in wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/rooms/{id}", func(ctx context.Context, in wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			topic.Subscribe("1", s)
 			return e.join(ctx, in, s)
 		})
@@ -963,14 +981,14 @@ func TestAWebSocketOverTLSEchoesAndBroadcastsThroughTheFlusherAlone(t *testing.T
 	if err != nil {
 		t.Skip(err)
 	}
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	app.WebSocket("/rooms/{id}", func(ctx context.Context, in wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	app.Public().WebSocket("/rooms/{id}", func(ctx context.Context, in wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 		topic.Subscribe("1", s)
 		return e.join(ctx, in, s)
 	})
-	go app.ServeTLS(ln, scfg)
-	defer app.Close()
+	go app.Serve(context.Background(), ln, bites.TLS(scfg))
+	defer bites.CloseForTest(app)
 	c, err := tls.Dial("tcp", ln.Addr().String(), ccfg)
 	if err != nil {
 		t.Fatal(err)
@@ -1001,7 +1019,7 @@ func TestAWebSocketOverTLSEchoesAndBroadcastsThroughTheFlusherAlone(t *testing.T
 
 func TestShutdownSendsAnOpenWebSocketCloseWith1001AndOnCloseSeesIt(t *testing.T) {
 	e := newRoom()
-	addr, app := serveTCP(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) })
+	addr, app := serveTCP(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
 	c, err := net.Dial("tcp", addr)
 	if err != nil {
 		t.Fatal(err)
@@ -1015,7 +1033,7 @@ func TestShutdownSendsAnOpenWebSocketCloseWith1001AndOnCloseSeesIt(t *testing.T)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- app.Shutdown(ctx) }()
+	go func() { done <- bites.ShutdownForTest(app, ctx) }()
 	w.expectClose(1001)
 	w.closeWith(1001, "")
 	w.expectEOF()
@@ -1030,14 +1048,14 @@ func TestShutdownSendsAnOpenWebSocketCloseWith1001AndOnCloseSeesIt(t *testing.T)
 func TestShutdownDropsAWebSocketThatDoesNotAnswerItsCloseAfterTheCloseTimeoutAndOnCloseStillSees1001(t *testing.T) {
 	e := newRoom()
 	clk := bitetest.NewClock()
-	app := bites.New(bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewTextHandler(&logBuf{}, nil))))
-	app.Public()
-	app.WebSocket("/rooms/{id}", e.join)
+	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(&logBuf{}, nil))})
+
+	app.Public().WebSocket("/rooms/{id}", e.join)
 	srv := bitetest.Start(t, app)
 	w := memWS(t, srv, "/rooms/1")
 	e.sock(t)
 	done := make(chan error, 1)
-	go func() { done <- app.Shutdown(context.Background()) }()
+	go func() { done <- bites.ShutdownForTest(app, context.Background()) }()
 	w.expectClose(1001)
 	waitFor(t, "the close deadline to be armed", func() bool { return clk.Pending() > 0 })
 	clk.Advance(6 * time.Second)
@@ -1054,7 +1072,7 @@ func TestAMessageSentToAWebSocketAfterShutdownBeganIsNotDelivered(t *testing.T) 
 	e := newRoom()
 	var got atomic.Int32
 	addr, app := serveTCP(t, func(app *bites.App) {
-		app.WebSocket("/rooms/{id}", func(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/rooms/{id}", func(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			return bites.Inbox[wsOut, wsMsg]{
 				OnMessage: func(context.Context, *bites.Socket[wsOut], wsMsg) error { got.Add(1); return nil },
 				OnClose:   func(_ *bites.Socket[wsOut], info bites.CloseInfo) { e.closed <- info },
@@ -1070,7 +1088,7 @@ func TestAMessageSentToAWebSocketAfterShutdownBeganIsNotDelivered(t *testing.T) 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- app.Shutdown(ctx) }()
+	go func() { done <- bites.ShutdownForTest(app, ctx) }()
 	w.expectClose(1001)
 	w.text(`{"text":"late"}`)
 	w.closeWith(1001, "")
@@ -1086,7 +1104,7 @@ func TestAWebSocketHandshakeInFlightWhenShutdownStartsOpensAndThenGets1001(t *te
 	e := newRoom()
 	entered, release := make(chan struct{}, 1), make(chan struct{})
 	addr, app := serveTCP(t, func(app *bites.App) {
-		app.WebSocket("/rooms/{id}", func(ctx context.Context, in wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/rooms/{id}", func(ctx context.Context, in wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			entered <- struct{}{}
 			<-release
 			return e.join(ctx, in, s)
@@ -1104,7 +1122,7 @@ func TestAWebSocketHandshakeInFlightWhenShutdownStartsOpensAndThenGets1001(t *te
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- app.Shutdown(ctx) }()
+	go func() { done <- bites.ShutdownForTest(app, ctx) }()
 	time.Sleep(50 * time.Millisecond)
 	close(release)
 	w := <-res
@@ -1131,16 +1149,16 @@ func TestARefusedHandshakeLeavesItsTopicsAndGivesBackTheSendBudgetItsEarlySendsT
 	big := strings.Repeat("x", 400)
 	okSock := make(chan *bites.Socket[wsOut], 1)
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		app.WebSocket("/refused", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/refused", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			s.Send(wsOut{Text: big})
 			topic.Subscribe("1", s)
 			return bites.Inbox[wsOut, wsMsg]{}, bites.Forbidden("no")
 		})
-		app.WebSocket("/ok", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/ok", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			okSock <- s
 			return bites.Inbox[wsOut, wsMsg]{}, nil
 		})
-	}, bites.WithLimits(bites.Limits{SendBudget: 1000}))
+	}, func(o *bites.Options) { o.Limits = bites.Limits{SendBudget: 1000} })
 	for range 3 {
 		if w := handshake(t, srv.Dial("203.0.113.9:4000"), "/refused"); w.status != 403 {
 			t.Fatalf("status %d, want 403", w.status)
@@ -1164,7 +1182,7 @@ func TestASlowReaderClosedForItsQueueReceivesEveryFrameWholeAndThenTheClose(t *t
 	big := strings.Repeat("x", 64<<10)
 	done := make(chan error, 1)
 	addr, _ := serveTCP(t, func(app *bites.App) {
-		app.WebSocket("/flood", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/flood", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			go func() {
 				for {
 					if err := s.Send(wsOut{Text: big}); err != nil {
@@ -1213,37 +1231,37 @@ func TestASlowReaderClosedForItsQueueReceivesEveryFrameWholeAndThenTheClose(t *t
 
 // shutdownSpreadLog opens three sockets on an in-memory app, shuts it down with ctx and returns
 // the app's log once Shutdown has said how it spread the Close 1001.
-func shutdownSpreadLog(t *testing.T, ctx context.Context, opts ...bites.Option) string {
+func shutdownSpreadLog(t *testing.T, ctx context.Context, spread time.Duration) string {
 	t.Helper()
 	e := newRoom()
 	lb := &logBuf{}
-	app := bites.New(append([]bites.Option{bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil)))}, opts...)...)
-	app.Public()
-	app.WebSocket("/rooms/{id}", e.join)
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(lb, nil)), GoAwaySpread: spread})
+
+	app.Public().WebSocket("/rooms/{id}", e.join)
 	srv := bitetest.Start(t, app)
 	for range 3 {
 		memWS(t, srv, "/rooms/1")
 	}
-	go app.Shutdown(ctx)
+	go bites.ShutdownForTest(app, ctx)
 	waitFor(t, "Shutdown to log its spread", func() bool { return strings.Contains(lb.String(), "Close 1001 spread") })
 	return lb.String()
 }
 
-func TestWithGoAwaySpreadSetsTheCeilingOfTheWindowShutdownLogs(t *testing.T) {
-	out := shutdownSpreadLog(t, context.Background(), bites.WithGoAwaySpread(time.Millisecond))
+func TestGoAwaySpreadSetsTheCeilingOfTheWindowShutdownLogs(t *testing.T) {
+	out := shutdownSpreadLog(t, context.Background(), time.Millisecond)
 	for _, want := range []string{"sockets=3", "window=1ms", "asked=1ms"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("the log lacks %q:\n%s", want, out)
 		}
 	}
-	out = shutdownSpreadLog(t, context.Background(), bites.WithGoAwaySpread(time.Hour))
+	out = shutdownSpreadLog(t, context.Background(), time.Hour)
 	if !strings.Contains(out, "window=3ms") {
 		t.Fatalf("a wider ceiling must not widen a window of 1 ms a socket:\n%s", out)
 	}
 }
 
-func TestWithoutGoAwaySpreadTheWindowIsOneMillisecondASocketAsBefore(t *testing.T) {
-	out := shutdownSpreadLog(t, context.Background())
+func TestWithNoGoAwaySpreadTheWindowIsOneMillisecondASocketAsBefore(t *testing.T) {
+	out := shutdownSpreadLog(t, context.Background(), 0)
 	if !strings.Contains(out, "window=3ms") || !strings.Contains(out, "asked=3ms") || strings.Contains(out, "cut short") {
 		t.Fatalf("the default window changed:\n%s", out)
 	}
@@ -1252,7 +1270,7 @@ func TestWithoutGoAwaySpreadTheWindowIsOneMillisecondASocketAsBefore(t *testing.
 func TestShutdownSaysWhenHalfOfItsContextCutTheGoAwayWindowShorterThanAskedFor(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Millisecond)
 	defer cancel()
-	out := shutdownSpreadLog(t, ctx)
+	out := shutdownSpreadLog(t, ctx, 0)
 	for _, want := range []string{"level=WARN", "cut short by half of what is left of Shutdown's context", "asked=3ms"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("the log lacks %q:\n%s", want, out)
@@ -1262,16 +1280,16 @@ func TestShutdownSaysWhenHalfOfItsContextCutTheGoAwayWindowShorterThanAskedFor(t
 
 func TestTheStartUpSettingsMarkTheGoAwaySpreadDefaultOrCustom(t *testing.T) {
 	for _, tc := range []struct {
-		opts          []bites.Option
+		spread        time.Duration
 		value, source string
 	}{
-		{nil, "3s", "default"},
-		{[]bites.Option{bites.WithGoAwaySpread(10 * time.Second)}, "10s", "custom"},
+		{0, "3s", "default"},
+		{10 * time.Second, "10s", "custom"},
 	} {
 		lb := &logBuf{}
-		app := bites.New(append(tc.opts, bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil))))...)
-		app.Public()
-		app.WebSocket("/rooms/{id}", newRoom().join)
+		app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(lb, nil)), GoAwaySpread: tc.spread})
+
+		app.Public().WebSocket("/rooms/{id}", newRoom().join)
 		bites.StartForTest(app)
 		want := `setting="websocket shutdown close spread, at most" value=` + tc.value + " source=" + tc.source
 		if !strings.Contains(lb.String(), want) {

@@ -303,7 +303,7 @@ func TestWrongKindsNameWhatWasExpected(t *testing.T) {
 		A []int
 		T time.Time
 		U uuid.UUID
-		L Level
+		L Level `validate:"oneof=low high"`
 	}
 	_, errs, _ := decodeInto[in](t, Options{}, `{"b":"yes","s":true,"o":[],"a":{},"t":5,"u":5,"l":5}`)
 	wantErrors(t, errs,
@@ -318,7 +318,7 @@ func TestWrongKindsNameWhatWasExpected(t *testing.T) {
 
 func TestEnumsUuidsAndTimesAreCheckedAndParsed(t *testing.T) {
 	type in struct {
-		L Level
+		L Level `validate:"oneof=low high"`
 		U uuid.UUID
 		T time.Time
 	}
@@ -350,7 +350,6 @@ func TestScalarSentencesAreTheOnesWireUses(t *testing.T) {
 		{"float", reflect.TypeFor[float64](), `1e999`, "1e999"},
 		{"time", reflect.TypeFor[time.Time](), `"2026-10-31"`, "2026-10-31"},
 		{"uuid", reflect.TypeFor[uuid.UUID](), `"x"`, "x"},
-		{"enum", reflect.TypeFor[Level](), `"x"`, "x"},
 	} {
 		td, err := wire.CompileText(p.typ)
 		if err != nil {
@@ -370,6 +369,27 @@ func TestScalarSentencesAreTheOnesWireUses(t *testing.T) {
 		if len(errs.List) != 1 || errs.List[0].Message != terr.Error() {
 			t.Errorf("%s: body says %+v, text says %+v", p.name, errs.List, terr)
 		}
+	}
+}
+
+func TestAnEnumFieldFailsInTheSameWordsInAQueryAndABody(t *testing.T) {
+	type in struct {
+		L Level `validate:"oneof=low high"`
+	}
+	f, _ := reflect.TypeFor[in]().FieldByName("L")
+	r, err := wire.ParseFieldRules(f, wire.PlaceQuery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	td, err := wire.CompileTextRules(f.Type, nil, &r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var l Level
+	terr := td(unsafe.Pointer(&l), "x")
+	_, errs, _ := decodeInto[in](t, Options{}, `{"l":"x"}`)
+	if terr == nil || len(errs.List) != 1 || errs.List[0].Message != terr.Error() {
+		t.Fatalf("query %v, body %+v", terr, errs.List)
 	}
 }
 
@@ -493,7 +513,7 @@ func (d decimal) MarshalJSON() ([]byte, error) {
 	return []byte(`"` + string(rune('0'+d.cents%10)) + `"`), nil
 }
 
-// declaresDecimal is what an app says with WithJSONSchema so that decimal is not refused (ADR 0076).
+// declaresDecimal is what an app says with JSONSchemaOf so that decimal is not refused (ADR 0076).
 var declaresDecimal = Options{JSONSchemas: wire.JSONSchemas{reflect.TypeFor[decimal](): {Type: "string"}}}
 
 type tag struct{ s string }
@@ -579,7 +599,7 @@ func TestEveryKindOfBodyErrorCarriesItsRuleCode(t *testing.T) {
 	type rules struct {
 		Name  string
 		Age   int
-		Level Level
+		Level Level `validate:"oneof=low high"`
 		Req   string
 		Tags  []int
 	}

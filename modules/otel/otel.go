@@ -2,10 +2,10 @@
 // Observer (ADR 0051) in a module apart from the core (ADR 0063, ADR 0070), which keeps the
 // OpenTelemetry API out of every application that does not import it.
 //
-//	app := bites.New(bites.WithObserver(otelbites.Tracing(otelbites.Config{TracerProvider: tp}), bites.AccessLog()))
+//	app := bites.New(bites.Options{Observers: []bites.Observer{otelbites.Tracing(otelbites.Config{TracerProvider: tp}), bites.AccessLog()}})
 //
 // Start reads the caller's W3C trace context (ADR 0059): the trace the core read when the app has
-// WithTraceContext, or else the request's traceparent and tracestate headers. It starts a server
+// Options.TraceContext, or else the request's traceparent and tracestate headers. It starts a server
 // span whose remote parent is the caller's span, or a new trace, and returns a context holding
 // it, so a span the handler starts (a database query's) is its child. It then gives the request
 // the span's ids with Request.SetTrace, so bites.TraceFrom, an outgoing call's traceparent and
@@ -50,13 +50,13 @@ type Config struct {
 	//	Skip: func(r bites.Request) bool { return r.Path() == "/metrics" || r.Path() == "/healthz" }
 	//
 	// Nil records a span for every request the app observes. The health and readiness answers
-	// of WithHealth are never observed, so they need no Skip. It runs on every request: keep it a
+	// of Options.Health are never observed, so they need no Skip. It runs on every request: keep it a
 	// comparison, not a lookup.
 	Skip func(bites.Request) bool
 }
 
 // Tracing returns the Observer that records a server span for each request. Give it to
-// bites.WithObserver before AccessLog, so it wraps the access log: the record AccessLog writes
+// bites.Options.Observers before AccessLog, so it wraps the access log: the record AccessLog writes
 // at End then names the span this Observer recorded (it does in either order, since the span is
 // set at Start, but the first Observer given is the outermost).
 func Tracing(cfg Config) bites.Observer {

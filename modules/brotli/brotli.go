@@ -2,9 +2,9 @@
 // of its own so that the core takes no third-party dependency (ADR 0006, ADR 0070). It compresses
 // with github.com/andybalholm/brotli's matchfinder writer at level 1:
 //
-//	app := bites.New(bites.WithCompression(bites.Compression{
+//	app := bites.New(bites.Options{Compression: &bites.Compression{
 //		Encoders: []bites.Encoder{brotli.Encoder(), zstd.Encoder(), bites.GzipEncoder()},
-//	}))
+//	}})
 package brotli
 
 import (
@@ -68,7 +68,7 @@ func (e *encoder) Encode(dst, src []byte) []byte {
 // decoder is the module's Decoder.
 type decoder struct{}
 
-// Decoder is the brotli Decoder for bites.Decompress and bites.WithDecompression: it decodes a
+// Decoder is the brotli Decoder for bites.Decompress and bites.Options.Decompression: it decodes a
 // request body sent with Content-Encoding: br, stopping at the route's MaxBody of decoded bytes.
 func Decoder() bites.Decoder { return decoder{} }
 

@@ -20,7 +20,7 @@ import (
 // BodyReader (ADR 0044): the raw counterpart of Upload, through the in-memory connections.
 
 type putIn struct {
-	Path struct{ Name string }
+	Name string `path:"name"`
 	Body bites.BodyReader
 }
 
@@ -66,7 +66,7 @@ func waitForTimer(t *testing.T, clk *bitetest.Clock, at time.Time) {
 }
 
 func TestABodyReaderStreamsABodyLargerThanTheReadWindowWhateverItsMediaType(t *testing.T) {
-	srv := start(t, func(a *bites.App) { a.Put("/files/{name}", sumBody, bites.MaxBody(4<<20)) })
+	srv := start(t, func(a *bites.App) { a.Public().Put("/files/{name}", sumBody, bites.MaxBody(4<<20)) })
 	body := strings.Repeat("0123456789abcdef", 40000) // 640 000 bytes, 20 windows
 	r := doRaw(t, srv, putHead("/files/a.pdf", "Content-Length: "+strconv.Itoa(len(body))+"\r\n\r\n")+body)
 	if r.Status != 200 || r.Text() != bodySum(body) {
@@ -75,7 +75,7 @@ func TestABodyReaderStreamsABodyLargerThanTheReadWindowWhateverItsMediaType(t *t
 }
 
 func TestAChunkedBodyReaderBodyIsReadTheSameAndTheConnectionServesTheNextRequest(t *testing.T) {
-	srv := start(t, func(a *bites.App) { a.Put("/files/{name}", sumBody, bites.MaxBody(4<<20)) })
+	srv := start(t, func(a *bites.App) { a.Public().Put("/files/{name}", sumBody, bites.MaxBody(4<<20)) })
 	body := strings.Repeat("xyz", 30000)
 	c := srv.Dial("203.0.113.9:4000")
 	defer c.Close()
@@ -88,7 +88,7 @@ func TestAChunkedBodyReaderBodyIsReadTheSameAndTheConnectionServesTheNextRequest
 }
 
 func TestABodyReaderRequestWithNoBodyReadsAsEmpty(t *testing.T) {
-	srv := start(t, func(a *bites.App) { a.Put("/files/{name}", sumBody, bites.MaxBody(1<<20)) })
+	srv := start(t, func(a *bites.App) { a.Public().Put("/files/{name}", sumBody, bites.MaxBody(1<<20)) })
 	r := doRaw(t, srv, putHead("/files/a", "Content-Length: 0\r\n\r\n"))
 	if r.Status != 200 || r.Text() != bodySum("") {
 		t.Fatalf("%d %q", r.Status, r.Text())
@@ -96,7 +96,7 @@ func TestABodyReaderRequestWithNoBodyReadsAsEmpty(t *testing.T) {
 }
 
 func TestABodyReaderBodyOverMaxBodyIsA413ProblemJSONAsItArrivesAndBeforeContinueWhenDeclared(t *testing.T) {
-	srv := start(t, func(a *bites.App) { a.Put("/files/{name}", sumBody, bites.MaxBody(2000)) })
+	srv := start(t, func(a *bites.App) { a.Public().Put("/files/{name}", sumBody, bites.MaxBody(2000)) })
 	// Declared: refused from the head, before the handler runs and before 100 Continue.
 	r := doRaw(t, srv, putHead("/files/a", "Expect: 100-continue\r\nContent-Length: 5000\r\n\r\n"))
 	if r.Status != 413 || r.Get("content-type") != "application/problem+json" {
@@ -111,9 +111,9 @@ func TestABodyReaderBodyOverMaxBodyIsA413ProblemJSONAsItArrivesAndBeforeContinue
 
 func TestABodyReaderClientThatTricklesIsA408WhenTheBodyTimeoutPasses(t *testing.T) {
 	clk := bitetest.NewClock()
-	app := bites.New(bites.WithClock(clk), bites.WithLogger(quietLog()))
-	app.Public()
-	app.Put("/files/{name}", sumBody, bites.MaxBody(1<<20), bites.BodyTimeout(10*time.Second))
+	app := bites.New(bites.Options{Clock: clk, Logger: quietLog()})
+
+	app.Public().Put("/files/{name}", sumBody, bites.MaxBody(1<<20), bites.BodyTimeout(10*time.Second))
 	srv := bitetest.Start(t, app)
 	c := srv.Dial("203.0.113.9:1")
 	defer c.Close()
@@ -127,7 +127,7 @@ func TestABodyReaderClientThatTricklesIsA408WhenTheBodyTimeoutPasses(t *testing.
 }
 
 func TestABodyReaderBodyCutShortIsA400AndTheConnectionCloses(t *testing.T) {
-	srv := start(t, func(a *bites.App) { a.Put("/files/{name}", sumBody, bites.MaxBody(1<<20)) })
+	srv := start(t, func(a *bites.App) { a.Public().Put("/files/{name}", sumBody, bites.MaxBody(1<<20)) })
 	c := srv.Dial("203.0.113.9:4000")
 	defer c.Close()
 	fmt.Fprint(c, putHead("/files/a", "Content-Length: 5000\r\n\r\n")+"half")
@@ -141,7 +141,7 @@ func TestABodyReaderBodyCutShortIsA400AndTheConnectionCloses(t *testing.T) {
 func TestABodyReaderKeptPastTheHandlerFailsWithErrUploadClosedAndTheZeroValueToo(t *testing.T) {
 	var kept bites.BodyReader
 	srv := start(t, func(a *bites.App) {
-		a.Put("/files/{name}", func(_ context.Context, in putIn) (bites.Text, error) {
+		a.Public().Put("/files/{name}", func(_ context.Context, in putIn) (bites.Text, error) {
 			kept = in.Body
 			_, _ = io.Copy(io.Discard, in.Body)
 			return bites.Text{Body: "ok"}, nil
@@ -164,7 +164,7 @@ func TestAKeptBodyReaderCannotReadTheNextRequestsBytes(t *testing.T) {
 	var leaked string
 	n := 0
 	srv := start(t, func(a *bites.App) {
-		a.Put("/files/{name}", func(_ context.Context, in putIn) (bites.Text, error) {
+		a.Public().Put("/files/{name}", func(_ context.Context, in putIn) (bites.Text, error) {
 			n++
 			if n == 1 {
 				kept = in.Body
@@ -192,7 +192,7 @@ func TestAKeptBodyReaderCannotReadTheNextRequestsBytes(t *testing.T) {
 
 func TestAHandlerThatStopsReadingABodyReaderAnswersAndTheConnectionCloses(t *testing.T) {
 	srv := start(t, func(a *bites.App) {
-		a.Put("/files/{name}", func(_ context.Context, in putIn) (bites.Text, error) {
+		a.Public().Put("/files/{name}", func(_ context.Context, in putIn) (bites.Text, error) {
 			_, _ = in.Body.Read(make([]byte, 4))
 			return bites.Text{Body: "partial"}, nil
 		}, bites.MaxBody(1<<20))
@@ -207,7 +207,7 @@ func TestABodyReaderRouteBoundedByMaxInFlightAnswers503WithRetryAfterBeforeTheBo
 	release := make(chan struct{})
 	entered := make(chan struct{}, 4)
 	srv := start(t, func(a *bites.App) {
-		a.Put("/files/{name}", func(_ context.Context, in putIn) (bites.Text, error) {
+		a.Public().Put("/files/{name}", func(_ context.Context, in putIn) (bites.Text, error) {
 			entered <- struct{}{}
 			<-release
 			return bites.Text{Body: "done"}, nil
@@ -238,7 +238,7 @@ func TestABodyReaderRouteBoundedByMaxInFlightAnswers503WithRetryAfterBeforeTheBo
 
 func TestABodyReaderRouteGetsTheSameDerivedBodyTimeoutAsAnUpload(t *testing.T) {
 	srv, lb := startLogged(t, func(a *bites.App) {
-		a.Put("/big/{name}", sumBody, bites.MaxBody(32<<20), bites.MaxInFlight(2))
+		a.Public().Put("/big/{name}", sumBody, bites.MaxBody(32<<20), bites.MaxInFlight(2))
 	})
 	srv.Do(bitetest.Request{Method: "GET", Target: "/nothing"})
 	for _, want := range []string{
@@ -256,14 +256,14 @@ func TestABodyReaderRouteGetsTheSameDerivedBodyTimeoutAsAnUpload(t *testing.T) {
 func TestAByteSliceRouteWithAnEightMiBMaxBodyGetsADerivedBodyTimeoutThatIsLoggedAndEnforced(t *testing.T) {
 	clk := bitetest.NewClock()
 	lb := &logBuf{}
-	app := bites.New(bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil))))
-	app.Public()
+	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(lb, nil))})
+
 	echo := func(_ context.Context, in struct{ Body []byte }) (bites.Text, error) {
 		return bites.Text{Body: strconv.Itoa(len(in.Body))}, nil
 	}
-	app.Put("/parts", echo, bites.MaxBody(8<<20))
-	app.Put("/small", echo, bites.MaxBody(1<<20))
-	app.Put("/set", echo, bites.MaxBody(8<<20), bites.BodyTimeout(45*time.Second))
+	app.Public().Put("/parts", echo, bites.MaxBody(8<<20))
+	app.Public().Put("/small", echo, bites.MaxBody(1<<20))
+	app.Public().Put("/set", echo, bites.MaxBody(8<<20), bites.BodyTimeout(45*time.Second))
 	srv := bitetest.Start(t, app)
 	c := srv.Dial("203.0.113.9:1")
 	defer c.Close()

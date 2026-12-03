@@ -4,24 +4,19 @@
 
 **Guide:** [observability](../guide/observability.md) · **Design:** [observability](../design/observability.md)
 
-An Observer is told when a request starts, before app middleware, and when it has really ended, after the last byte was written or the connection was given up ([ADR 0051](../adr/0051-a-request-is-observed-when-it-starts-and-when-it-has-really-ended.md)). It watches and never answers. `AccessLog` and `Metrics` are Observers; `WithTraceContext` reads the trace before any Observer runs; `WithHealth` answers its probes before all of it, and they are not observed.
+An Observer is told when a request starts, before app middleware, and when it has really ended, after the last byte was written or the connection was given up ([ADR 0051](../adr/0051-a-request-is-observed-when-it-starts-and-when-it-has-really-ended.md)). It watches and never answers. `AccessLog` and `Metrics` are Observers; `Options.TraceContext` reads the trace before any Observer runs; `Options.Health` answers its probes before all of it, and they are not observed.
 
-Allocations: an Observer that allocates nothing costs none, so the typed JSON POST stays at 2 with any number of them; `Metrics` costs none once a label set has its series; `WithTraceContext` costs none; `AccessLog` costs what its slog record costs (2 up to five attributes, 3 beyond); a health probe is 1, the request's context ([ADR 0003](../adr/0003-the-trade-budget.md)).
+Allocations: an Observer that allocates nothing costs none, so the typed JSON POST stays at 2 with any number of them; `Metrics` costs none once a label set has its series; `Options.TraceContext` costs none; `AccessLog` costs what its slog record costs (2 up to five attributes, 3 beyond); a health probe is 1, the request's context ([ADR 0003](../adr/0003-the-trade-budget.md)).
 
-What Registration refuses: `WithObserver`, `WithHealth`, `WithShutdownDelay` or `WithTraceContext` given twice; a nil Observer; a health path that does not start with a slash or has a wildcard, query or fragment, the same path twice, or neither; a route at a health path; a negative delay; `NewMetrics` with two options values, empty or unordered or non-positive buckets, or a negative `MaxSeries`; `ServeMetrics` with a nil `Metrics` or a bad path. Each panics with a `RegistrationError` naming where it was given.
+What Registration refuses: `Options.Observers`, `Options.Health`, `Options.ShutdownDelay` or `Options.TraceContext` given twice; a nil Observer; a health path that does not start with a slash or has a wildcard, query or fragment, the same path twice, or neither; a route at a health path; a negative delay; `NewMetrics` with two options values, empty or unordered or non-positive buckets, or a negative `MaxSeries`; `ServeMetrics` with a nil `Metrics` or a bad path. Each panics with a `RegistrationError` naming where it was given.
 
 <!-- compiles: decls -->
 
 ```go
 func observedApp() *bites.App {
 	m := bites.NewMetrics()
-	app := bites.New(
-		bites.WithObserver(bites.AccessLog(), m),
-		bites.WithTraceContext(bites.TraceContext{}),
-		bites.WithHealth(bites.Health{Live: "/livez", Ready: "/readyz"}),
-		bites.WithShutdownDelay(5*time.Second),
-	)
-	app.ServeMetrics("/metrics", m, bites.Public())
+	app := bites.New(bites.Options{TraceContext: bites.TraceContext{On: true}, Health: bites.Health{Live: "/livez", Ready: "/readyz"}, ShutdownDelay: 5*time.Second, Observers: []bites.Observer{bites.AccessLog(), m}})
+	app.Public().ServeMetrics("/metrics", m)
 	return app
 }
 ```
@@ -42,7 +37,7 @@ Observer is told when a request starts and when it has really ended. Start runs 
 - Observers run in the order given for Start and in reverse for End.
 - A panic in Start is the request's panic: answered 500 and logged, and End still runs for every Observer whose Start had returned. A panic in End is logged, the other Observers' End still run, and the connection is closed.
 - End runs on the connection's goroutine after the client has its answer: an End that blocks holds the connection, and a test that reads what an Observer recorded calls [`bitetest.Server.WaitEnded`](./bitetest.md#bitetestserverwaitended) first.
-- Not observed: a head the engine refuses before parsing it, an `OPTIONS *`, and the probes of `WithHealth`.
+- Not observed: a head the engine refuses before parsing it, an `OPTIONS *`, and the probes of `Options.Health`.
 
 ### `SocketObserver`
 
@@ -54,7 +49,7 @@ type SocketObserver interface {
 }
 ```
 
-SocketObserver is implemented, besides `Observer`, by an Observer that wants to know of the app's WebSockets; `WithObserver` finds it, so there is nothing more to register ([ADR 0063](../adr/0063-opentelemetry-is-a-module-whose-observer-records-the-server-span-and-names-it-to-the-core.md)). `route` is the pattern of the WebSocket route with its group's prefix, bounded by the app, safe as a metric label.
+SocketObserver is implemented, besides `Observer`, by an Observer that wants to know of the app's WebSockets; `Options.Observers` finds it, so there is nothing more to register ([ADR 0063](../adr/0063-opentelemetry-is-a-module-whose-observer-records-the-server-span-and-names-it-to-the-core.md)). `route` is the pattern of the WebSocket route with its group's prefix, bounded by the app, safe as a metric label.
 
 - `SocketOpened` is called once the 101 is written. A refused handshake never opens a socket and is seen only by `End`.
 - `SocketClosed` is called once for every socket `SocketOpened` was called for, after `OnClose` has returned; `info.Cause` says why ([`CloseCause`](./websocket.md#closecause)).
@@ -86,13 +81,13 @@ Outcome is what End is told. It is a value and holds no pointer to pooled memory
 
 `Panic` is the value `recover` returned, with a `panic(nil)` arriving as a `*runtime.PanicNilError`; `Stack` is `runtime/debug.Stack()` taken in the recovery. Both are nil when `Panicked` is false. `Stack` is a fresh slice shared by the Observers of the request: copy it before changing it. All three are the application's own values and not pooled ([ADR 0008](../adr/0008-no-pooled-object-reaches-the-user.md)).
 
-### `WithObserver`
+### `Options.Observers`
 
 ```go
-func WithObserver(obs ...Observer) Option
+Observers []Observer
 ```
 
-WithObserver gives the app its Observers, in order. With Observers every request takes the chain's path, as a route with middleware does, which copies the head into the request's slab without an allocation. Giving it twice (`WithObserver: given twice (first at main.go:12, again at main.go:14): give every Observer in one WithObserver, in the order they should run`) or a nil Observer (`WithObserver: Observer 2 is nil`) makes `New` panic.
+Observers is the field of [`Options`](./app.md#options) that gives the app its Observers, in order. With Observers every request takes the chain's path, as a route with middleware does, which copies the head into the request's slab without an allocation. A nil Observer makes `New` panic (`Options.Observers: Observer 2 is nil`).
 
 ### `AccessLog`
 
@@ -106,7 +101,7 @@ AccessLog is the access log, an Observer: one `slog` record, `request`, for each
 - A panic leaves a record with the 500 and `panicked=true`.
 - A `Problem` a middleware returned (a 401, the 503 of `Timeout`) has the size of the body sent.
 - When the client left, `size` is 0, `status` is what the chain left, and the record has `abandoned=true`.
-- The record's time is End on the app's clock (`WithClock`), and it has no source even when the handler has `AddSource`, since the source would be the same line of bites for every request.
+- The record's time is End on the app's clock (`Options.Clock`), and it has no source even when the handler has `AddSource`, since the source would be the same line of bites for every request.
 
 Allocations: 2 with up to five attributes, 3 with a request id, a trace or any attribute beyond five, because a `slog.Record` holds five inline ([ADR 0032](../adr/0032-four-first-party-middleware.md)). It panics when more than one options value is given (`AccessLog: 2 options values were given; give one AccessLogOptions`).
 
@@ -114,7 +109,7 @@ Allocations: 2 with up to five attributes, 3 with a request id, a trace or any a
 
 ```go
 type AccessLogOptions struct {
-	// Logger receives the records; the app's own logger (WithLogger) when nil.
+	// Logger receives the records; the app's own logger (`Options.Logger`) when nil.
 	Logger *slog.Logger
 
 	// Level is the level of every record; slog.LevelInfo, the zero value, by default. When the
@@ -229,35 +224,36 @@ func (m *Metrics) WriteTo(w io.Writer) (int64, error)
 
 WriteTo writes the text format to `w`, the series sorted by method, route and code.
 
-### `App.ServeMetrics`
+### `Router.ServeMetrics`
 
 ```go
-func (a *App) ServeMetrics(path string, m *Metrics, opts ...RouteOption)
+func (r *Router) ServeMetrics(path string, m *Metrics, opts ...RouteOption)
 ```
 
-ServeMetrics answers `GET path` with what `m` counted. Like the API document of `OpenAPI` it is a route: app middleware runs before it, it is observed, and it is not in the API document. Like every route it states who may read it, with [`Policy(fn)`](./policies.md#policy) or [`Public()`](./policies.md#public) in `opts` or on the app, or it panics; `opts` takes the options `OpenAPI` takes ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)). To serve it on an internal listener, give `m` to the public app with `WithObserver` and call `ServeMetrics` on a second `App`. It panics when `m` is nil (`ServeMetrics /metrics: the Metrics is nil: make one with NewMetrics and give the same one to WithObserver`), the path does not start with a slash or has a wildcard, query or fragment, a route is already at the path, or `WithHealth` answers it.
+ServeMetrics answers `GET path`, below the Router's prefix, with what `m` counted. Like the API document of `OpenAPI` it is a route: app middleware runs before it, it is observed, it is not in the API document, and it runs the policies of its Router, so it is on `app.Public()` or on a Router from `app.Require(...)` ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)); `opts` takes `Use` and `UseEach`. To serve it on an internal listener, give `m` to the public app in `Options.Observers` and call `ServeMetrics` on a second `App`. It is refused when `m` is nil (`ServeMetrics /metrics: the Metrics is nil: make one with NewMetrics and give the same one to Options.Observers`), the path does not start with a slash or has a wildcard, query or fragment, a route is already at the path, or `Options.Health` answers it.
 
-The route is passed to the function of an app-level [`UseEach`](./middleware.md#useeach) with `RouteInfo.Builtin` set to `"metrics"`, so a default-deny guard sees it and must exempt it by that name or guard it; `UseEach` after `ServeMetrics` panics, as after a route. The paths of `WithHealth` are not passed, because they are answered before routing.
+The route is passed to the function of an app-level [`UseEach`](./middleware.md#useeach) with `RouteInfo.Builtin` set to `"metrics"`, so a default-deny guard sees it and must exempt it by that name or guard it. The paths of `Options.Health` are not passed, because they are answered before routing.
 
 ## Trace context
 
-### `WithTraceContext`
+### `Options.TraceContext`
 
 ```go
-func WithTraceContext(tc TraceContext) Option
+TraceContext TraceContext
 ```
 
-WithTraceContext makes the app take part in W3C Trace Context ([ADR 0059](../adr/0059-the-core-carries-w3c-trace-context-and-records-no-span.md)). Each request's `traceparent` and `tracestate` are read before any Observer's Start and any middleware; a request with one valid `traceparent` gets a `Trace` with the caller's trace and a span id of its own. Nothing is added to the answer. It costs no allocation. Giving it twice makes `New` panic.
+TraceContext is the field of [`Options`](./app.md#options) that makes the app take part in W3C Trace Context ([ADR 0059](../adr/0059-the-core-carries-w3c-trace-context-and-records-no-span.md)). With `On`, each request's `traceparent` and `tracestate` are read before any Observer's Start and any middleware; a request with one valid `traceparent` gets a `Trace` with the caller's trace and a span id of its own. Nothing is added to the answer. It costs no allocation. The zero value reads none.
 
 ### `TraceContext`
 
 ```go
 type TraceContext struct {
+	On    bool
 	Begin bool
 }
 ```
 
-TraceContext configures `WithTraceContext`. With `Begin`, a request with no valid `traceparent` begins a trace here: a new trace id, a span id, no parent and the flags 0 (not sampled). Without it such a request has no `Trace`.
+TraceContext is what `Options.TraceContext` takes. `On` reads the headers as above. With `Begin`, a request with no valid `traceparent` begins a trace here: a new trace id, a span id, no parent and the flags 0 (not sampled); `Begin` implies `On`. Without `Begin` such a request has no `Trace`.
 
 ### `Trace`
 
@@ -359,7 +355,7 @@ TraceFrom returns the trace of `ctx`: the one `ContextWithTrace` put there, or t
 func Logger(ctx context.Context) *slog.Logger
 ```
 
-Logger returns the app's logger (the one `WithLogger` gave, else `slog.Default()` as it was when the app was made) with the attributes of the request `ctx` belongs to: `request_id` when a middleware gave the request an id, `method`, and `route`, the pattern that matched, when one did. `request_id` and `method` are the names of the access log, so a line a handler writes and the access line of the same request are joined on `request_id`. On a Service's life (the `ctx` its `Start` receives, and what derives from it) it returns the app's logger without request attributes. On any other context that is not a request's it returns `slog.Default()`. It works on a context the handler derived and on one kept after the request ended, which still names its own request.
+Logger returns the app's logger (the one `Options.Logger` gave, else `slog.Default()` as it was when the app was made) with the attributes of the request `ctx` belongs to: `request_id` when a middleware gave the request an id, `method`, and `route`, the pattern that matched, when one did. `request_id` and `method` are the names of the access log, so a line a handler writes and the access line of the same request are joined on `request_id`. On a Service's life (the `ctx` its `Start` receives, and what derives from it) it returns the app's logger without request attributes. On any other context that is not a request's it returns `slog.Default()`. It works on a context the handler derived and on one kept after the request ended, which still names its own request.
 
 Allocations: it allocates when it is called, the `With` of the attributes (12 on a text handler, measured with a request id, a method and a route), and a request that does not call it pays nothing. Call it once in the handler and keep the logger for its lines.
 
@@ -385,33 +381,26 @@ SetTrace replaces the request's trace, from an Observer's Start or a middleware 
 
 ```go
 type Health struct {
-	Live  string // 200 for as long as the app serves, Shutdown included
-	Ready string // 200 while the app wants traffic; 503 from Shutdown's start or while SetReady(false) holds
+	Live  string
+	Ready string
+	Off   bool
 }
 ```
 
-Health names the paths `WithHealth` answers; `/livez` and `/readyz` are the documented choice, and a field left empty is not answered ([ADR 0052](../adr/0052-health-and-readiness-follow-shutdown.md)).
+Health is the liveness and readiness paths of `Options.Health`, answered with no setting: the zero `Health` serves `/livez` and `/readyz`, and `Health{Off: true}` serves neither, for an app whose orchestrator probes something else ([ADR 0052](../adr/0052-health-and-readiness-follow-shutdown.md)). Both are answered before app middleware, so an auth middleware does not refuse a probe and a rate limiter does not count one; they are public, listed in the start-up log, left out of the API document, not observed and not logged. GET and HEAD are answered and another method is a 405.
 
-### `WithHealth`
+- `Live` is the liveness path, `/livez` when empty: 200 `ok` as text/plain for as long as the app serves, the drain included.
+- `Ready` is the readiness path, `/readyz` when empty: the same 200 while the app wants traffic, and a 503 problem+json (`the app is shutting down`, `the app is not ready`) from the moment the drain starts or while a Component's `Ready` returns false ([`Readier`](./app.md#readier)). Readiness checks no dependency by itself: a readiness that pings the database takes every replica out of the balancer at once when the database blips. A Component that wants that anyway has a `Ready` method.
+- `Off` serves neither path. It is refused beside a path (`Options.Health: Off is true and a path is given: ...`).
 
-```go
-func WithHealth(h Health) Option
-```
+`New` panics for a path that does not start with a slash or has a wildcard, query or fragment, and for the same path for both; a route registered at either path is refused by `Check`, naming both (`GET /livez: /livez is the Live path of Options.Health (given at main.go:12), which is answered before any route, so this route would never run: give the route or Health.Live another path`). Guide: [deploying](../guide/deploying.md#health-readiness-and-the-shutdown-delay).
 
-WithHealth answers the two paths before app middleware, with `ok` as text/plain, or with a 503 problem+json (`the app is shutting down`, `the app is not ready`) on the Ready path. GET and HEAD are answered and another method is a 405. The probes are not in the API document, not observed and not logged, and readiness checks no dependency. It panics for a path that does not start with a slash or has a wildcard, query or fragment, the same path for both, neither path, and when given twice; a route registered at either path panics naming both (`GET /livez: /livez is the Live path of WithHealth (given at main.go:12), which is answered before any route, so this route would never run: give the route or Health.Live another path`).
-
-### `WithShutdownDelay`
+### `Options.ShutdownDelay`
 
 ```go
-func WithShutdownDelay(d time.Duration) Option
+ShutdownDelay time.Duration
 ```
 
-WithShutdownDelay makes `Shutdown` fail readiness and keep serving, with the listener open, for `d` before it stops accepting, so a balancer that learns of a deploy late stops sending first. The delay is bounded by half of what is left of Shutdown's context, runs on the app's clock, is not restarted by a second Shutdown, and ends at `Close`. [`App.Run`](./app.md#apprun) panics at start-up for a grace period under twice the delay, which would cut it short. The default is 0. It panics for a negative delay (`WithShutdownDelay: the delay is -1s, which is not a delay: give zero for none, or a positive duration such as 5*time.Second`) and when given twice.
+ShutdownDelay is the field of [`Options`](./app.md#options) that makes the drain fail readiness and keep serving, with the listener open, for the delay before it stops accepting, so a balancer that learns of a deploy late stops sending first. The delay is bounded by half of what is left of `Options.ShutdownGrace`, runs on the app's clock, and is not restarted by a second drain. `New` panics for a grace under twice the delay, which would cut it short (`Options.ShutdownGrace: ... is less than twice ShutdownDelay ...`), and for a negative delay (`Options.ShutdownDelay: the delay is -1s, which is not a delay: give zero for none, or a positive duration such as 5*time.Second`). The default is 0.
 
-### `App.SetReady`
-
-```go
-func (a *App) SetReady(ready bool)
-```
-
-SetReady says whether the app wants traffic: `SetReady(false)` makes the Ready path answer 503 until `SetReady(true)`. The app starts ready, and once Shutdown has started readiness fails whatever SetReady says.
+There is no `SetReady`: readiness that follows something else (a broker that cannot be heard, a cache that is warming) is a Component's `Ready` method, and the app's readiness is the AND of them all.

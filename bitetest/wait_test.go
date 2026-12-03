@@ -37,14 +37,14 @@ type none struct{}
 
 func startCounting(t *testing.T, e *endCounter, register func(*bites.App)) *bitetest.Server {
 	t.Helper()
-	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithObserver(e))
-	app.Public()
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Observers: []bites.Observer{e}})
+
 	register(app)
 	return bitetest.Start(t, app)
 }
 
 func getX(app *bites.App) {
-	app.Get("/x", func(context.Context, none) (none, error) { return none{}, nil })
+	app.Public().Get("/x", func(context.Context, none) (none, error) { return none{}, nil })
 }
 
 func TestWaitEndedReturnsOnlyAfterTheEndOfEveryRequestAnswered(t *testing.T) {
@@ -99,7 +99,7 @@ func TestWaitEndedDoesNotReturnWhileAnObserversEndIsStillRunning(t *testing.T) {
 func TestWaitEndedWaitsForAStreamsLastByteAndSeesItsSize(t *testing.T) {
 	e := &endCounter{}
 	srv := startCounting(t, e, func(app *bites.App) {
-		app.Get("/s", func(context.Context, none) (bites.Stream, error) {
+		app.Public().Get("/s", func(context.Context, none) (bites.Stream, error) {
 			return bites.Stream{Write: func(_ context.Context, w *bites.StreamWriter) error {
 				w.Write([]byte("hello"))
 				return nil
@@ -118,7 +118,7 @@ func TestWaitEndedWaitsForAStreamsLastByteAndSeesItsSize(t *testing.T) {
 func TestWaitEndedSeesTheEndOfAWebSocketUpgradeWithoutClosingTheSocket(t *testing.T) {
 	e := &endCounter{}
 	srv := startCounting(t, e, func(app *bites.App) {
-		app.WebSocket("/ws", func(_ context.Context, _ none, s *bites.Socket[out]) (bites.Inbox[out, msg], error) {
+		app.Public().WebSocket("/ws", func(_ context.Context, _ none, s *bites.Socket[out]) (bites.Inbox[out, msg], error) {
 			return bites.Inbox[out, msg]{OnMessage: func(_ context.Context, _ *bites.Socket[out], m msg) error { return s.Send(out{Text: m.Text}) }}, nil
 		})
 	})
@@ -137,7 +137,7 @@ func TestWaitEndedSeesTheEndOfARequestWhoseClientLeftMidHandler(t *testing.T) {
 	e := &endCounter{}
 	entered := make(chan struct{})
 	srv := startCounting(t, e, func(app *bites.App) {
-		app.Get("/slow", func(ctx context.Context, _ none) (none, error) {
+		app.Public().Get("/slow", func(ctx context.Context, _ none) (none, error) {
 			close(entered)
 			<-ctx.Done()
 			return none{}, nil

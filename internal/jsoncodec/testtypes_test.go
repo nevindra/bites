@@ -7,10 +7,8 @@ import (
 	"github.com/nevindra/bites/internal/wire"
 )
 
-// Level is an enum, listed by Values the way wire reads it.
+// Level is an enum: a field of it carries validate:"oneof=low high".
 type Level string
-
-func (Level) Values() []string { return []string{"low", "high"} }
 
 type Audit struct {
 	CreatedBy string
@@ -37,7 +35,7 @@ type Order struct {
 	Count    uint16
 	Ratio    float32
 	Active   bool
-	Level    Level
+	Level    Level `validate:"oneof=low high"`
 	Created  time.Time
 	Addr     Address
 	Lines    []Line

@@ -7,9 +7,9 @@
 `github.com/nevindra/bites/modules/zstd` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core takes none of its dependency, `github.com/klauspost/compress/zstd`. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/zstd && go test ./...`. The decision is [ADR 0061](../adr/0061-compression-chooses-among-the-apps-encoders-by-the-clients-weights-then-the-apps-order.md), its measurements in [`docs/research/encoders/`](../research/encoders/).
 
 ```go
-app := bites.New(bites.WithCompression(bites.Compression{
+app := bites.New(bites.Options{Compression: &bites.Compression{
 	Encoders: []bites.Encoder{brotli.Encoder(), zstd.Encoder(), bites.GzipEncoder()},
-}))
+}})
 ```
 
 ### `zstd.Encoder`
@@ -26,7 +26,7 @@ Encoder is the zstd [`Encoder`](./app.md#encoder) for [`Compression`](./app.md#c
 func Decoder() bites.Decoder
 ```
 
-Decoder is the zstd [`Decoder`](./app.md#decoder) for [`Decompress`](./input.md#decompress) and [`WithDecompression`](./app.md#withdecompression): it decodes a request body sent with `Content-Encoding: zstd`, stopping at the route's `MaxBody` of decoded bytes (a body that would be more is a 413). Its readers are pooled and never reach user code, and a frame that names a window over 8 MiB, which RFC 9659 forbids for a content coding, is refused with a 400. Every call returns the same Decoder.
+Decoder is the zstd [`Decoder`](./app.md#decoder) for [`Decompress`](./input.md#decompress) and [`Options.Decompression`](./app.md#options): it decodes a request body sent with `Content-Encoding: zstd`, stopping at the route's `MaxBody` of decoded bytes (a body that would be more is a 413). Its readers are pooled and never reach user code, and a frame that names a window over 8 MiB, which RFC 9659 forbids for a content coding, is refused with a 400. Every call returns the same Decoder.
 
 ### `zstd.Window`
 

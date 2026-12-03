@@ -80,7 +80,7 @@ export type Address = {
 
 export type CreateUserBody = {
   name: string;
-  role: Role;
+  role: "admin" | "member";
   tags: string[];
 };
 
@@ -91,8 +91,6 @@ export type Line = {
 export type Pet = {
   name: string;
 };
-
-export type Role = "admin" | "member";
 
 export type Said = {
   text: string;
@@ -111,7 +109,7 @@ export type User = {
   meta: Record<string, number /* int64 */>;
   name: string;
   nickname: string | null;
-  role: Role;
+  role: "admin" | "member";
   tags: string[];
 };
 

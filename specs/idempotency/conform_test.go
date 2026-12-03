@@ -54,8 +54,8 @@ func folder(t *testing.T) spectest.Folder {
 }
 
 type payIn struct {
-	Header struct{ XRun int }
-	Body   struct{ Amount int }
+	XRun int `header:"X-Run"`
+	Body struct{ Amount int }
 }
 
 type payOut struct {
@@ -134,9 +134,9 @@ func newRig(t *testing.T, cfg spectest.Config) *rig {
 	if r.evicts {
 		opts.MaxKeys = 1 // a second key makes room by dropping the first one's answer
 	}
-	app := bites.New(bites.WithClock(r.clk), bites.WithLogger(slog.New(slog.DiscardHandler)))
-	app.Public()
-	app.Post("/pay", r.handle, bites.Use(idem.New(opts)))
+	app := bites.New(bites.Options{Clock: r.clk, Logger: slog.New(slog.DiscardHandler)})
+
+	app.Public().Post("/pay", r.handle, bites.Use(idem.New(opts)))
 	r.srv = bitetest.Start(t, app)
 	t.Cleanup(func() { // runs before the server is closed: the held handlers return, and their requests end
 		close(r.stop)
@@ -153,7 +153,7 @@ func newRig(t *testing.T, cfg spectest.Config) *rig {
 // handle is the route's handler: run 0 is the request of another key (the Evict step), which
 // answers at once; any other run says it has entered and does what it is told.
 func (r *rig) handle(_ context.Context, in payIn) (bites.Created[payOut], error) {
-	run := in.Header.XRun
+	run := in.XRun
 	if run == 0 {
 		return bites.Created[payOut]{Body: payOut{Run: 0}, Location: "/pay/0"}, nil
 	}

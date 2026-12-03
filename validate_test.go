@@ -26,19 +26,19 @@ type Booking struct {
 	}
 }
 
-func (in Booking) Validate() error {
+func (in *Booking) Validate() error {
 	var errs []error
 	if !in.Body.End.After(in.Body.Start) {
-		errs = append(errs, bites.Invalid("body.end", "must be after body.start"))
+		errs = append(errs, bites.InvalidAt("body.end", "must be after body.start"))
 	}
 	if in.Body.Name == "root" {
-		errs = append(errs, bites.Invalid("body.name", "is reserved"))
+		errs = append(errs, bites.InvalidAt("body.name", "is reserved"))
 	}
 	return errors.Join(errs...)
 }
 
 func TestValidateRunsAfterDecodingAndItsErrorsAreTheSame400WithWireNames(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/b", echo[Booking]) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[Booking]) })
 	r := srv.Do(jsonReq("POST", "/b", `{"start":"2026-01-02T00:00:00Z","end":"2026-01-01T00:00:00Z","name":"root"}`))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
 		`{"location":"body.end","message":"must be after body.start"},`+
@@ -52,7 +52,7 @@ func TestValidateRunsAfterDecodingAndItsErrorsAreTheSame400WithWireNames(t *test
 func TestValidateDoesNotRunWhenDecodingFailedSoItNeverSeesAHalfFilledInput(t *testing.T) {
 	ran := false
 	srv := start(t, func(app *bites.App) {
-		app.Post("/b", func(_ context.Context, in spyValidated) (struct{}, error) { return struct{}{}, nil })
+		app.Public().Post("/b", func(_ context.Context, in spyValidated) (struct{}, error) { return struct{}{}, nil })
 	})
 	spyRan = &ran
 	r := srv.Do(jsonReq("POST", "/b", `{"n":"x"}`))
@@ -69,49 +69,52 @@ var spyRan *bool
 
 type spyValidated struct{ Body struct{ N int } }
 
-func (spyValidated) Validate() error { *spyRan = true; return nil }
+func (*spyValidated) Validate() error { *spyRan = true; return nil }
 
 type CheckQuery struct {
-	Query struct{ From, To int }
+	From int `query:"from"`
+	To   int `query:"to"`
 }
 
-func (in CheckQuery) Validate() error {
-	if in.Query.To < in.Query.From {
-		return bites.Invalid("query.to", "must not be before query.from")
+func (in *CheckQuery) Validate() error {
+	if in.To < in.From {
+		return bites.InvalidAt("query.to", "must not be before query.from")
 	}
 	return nil
 }
 
 func TestValidateReportsALocationInAnySectionAndAWrappedFieldErrorIsFoundToo(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Get("/q", echo[CheckQuery]) })
+	srv := start(t, func(app *bites.App) { app.Public().Get("/q", echo[CheckQuery]) })
 	wantProblem(t, srv.Do(req("GET", "/q?from=5&to=1")), 400,
 		`{"title":"Bad Request","status":400,"errors":[{"location":"query.to","message":"must not be before query.from"}]}`)
 	srv = start(t, func(app *bites.App) {
-		app.Get("/w", func(_ context.Context, in wrapsInvalid) (struct{}, error) { return struct{}{}, nil })
+		app.Public().Get("/w", func(_ context.Context, in wrapsInvalid) (struct{}, error) { return struct{}{}, nil })
 	})
 	wantProblem(t, srv.Do(req("GET", "/w")), 400,
 		`{"title":"Bad Request","status":400,"errors":[{"location":"query.x","message":"bad"}]}`)
 }
 
-type wrapsInvalid struct{ Query struct{ X bites.Opt[int] } }
+type wrapsInvalid struct {
+	X bites.Opt[int] `query:"x"`
+}
 
-func (wrapsInvalid) Validate() error {
-	return fmt.Errorf("checking: %w", bites.Invalid("query.x", "bad"))
+func (*wrapsInvalid) Validate() error {
+	return fmt.Errorf("checking: %w", bites.InvalidAt("query.x", "bad"))
 }
 
 type manyErrors struct{}
 
-func (manyErrors) Validate() error {
+func (*manyErrors) Validate() error {
 	var errs []error
 	for i := range 30 {
-		errs = append(errs, bites.Invalid(fmt.Sprintf("body.items[%d]", i), "no"))
+		errs = append(errs, bites.InvalidAt(fmt.Sprintf("body.items[%d]", i), "no"))
 	}
 	return errors.Join(errs...)
 }
 
 func TestValidateErrorsStopAtTwentyLikeDecodingErrorsDo(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Get("/m", func(_ context.Context, in manyErrors) (struct{}, error) { return struct{}{}, nil })
+		app.Public().Get("/m", func(_ context.Context, in manyErrors) (struct{}, error) { return struct{}{}, nil })
 	})
 	r := srv.Do(req("GET", "/m"))
 	if r.Status != 400 || strings.Count(r.Text(), `"location"`) != 20 || !strings.Contains(r.Text(), `"truncated":true`) {
@@ -121,16 +124,16 @@ func TestValidateErrorsStopAtTwentyLikeDecodingErrorsDo(t *testing.T) {
 
 type validateStatus struct{}
 
-func (validateStatus) Validate() error { return bites.Conflict("the slot is taken") }
+func (*validateStatus) Validate() error { return bites.Conflict("the slot is taken") }
 
 type validatePlain struct{}
 
-func (validatePlain) Validate() error { return errors.New("db is down") }
+func (*validatePlain) Validate() error { return errors.New("db is down") }
 
 func TestAValidateErrorWithNoLocationIsAnsweredLikeAHandlerErrorWouldBe(t *testing.T) {
 	srv, logs := startLogged(t, func(app *bites.App) {
-		app.Get("/s", func(_ context.Context, in validateStatus) (struct{}, error) { return struct{}{}, nil })
-		app.Get("/p", func(_ context.Context, in validatePlain) (struct{}, error) { return struct{}{}, nil })
+		app.Public().Get("/s", func(_ context.Context, in validateStatus) (struct{}, error) { return struct{}{}, nil })
+		app.Public().Get("/p", func(_ context.Context, in validatePlain) (struct{}, error) { return struct{}{}, nil })
 	})
 	wantProblem(t, srv.Do(req("GET", "/s")), 409, `{"title":"Conflict","status":409,"detail":"the slot is taken"}`)
 	wantProblem(t, srv.Do(req("GET", "/p")), 500, `{"title":"Internal Server Error","status":500}`)
@@ -147,11 +150,11 @@ type orderItems struct {
 
 func TestAHandlerThatReturnsInvalidAnswersThe400ThatNamesTheFieldNotA500(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Post("/orders", func(_ context.Context, in orderItems) (struct{}, error) {
+		app.Public().Post("/orders", func(_ context.Context, in orderItems) (struct{}, error) {
 			var errs []error
 			for i, it := range in.Body.Items {
 				if it.ProductID == 42 {
-					errs = append(errs, bites.Invalid(fmt.Sprintf("body.items[%d].product_id", i), "names no product"))
+					errs = append(errs, bites.InvalidAt(fmt.Sprintf("body.items[%d].product_id", i), "names no product"))
 				}
 			}
 			return struct{}{}, fmt.Errorf("checking the items: %w", errors.Join(errs...))
@@ -163,8 +166,8 @@ func TestAHandlerThatReturnsInvalidAnswersThe400ThatNamesTheFieldNotA500(t *test
 
 func TestALocatedErrorJoinedToAStatusErrorIsStillThe400(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Get("/j", func(context.Context, struct{}) (struct{}, error) {
-			return struct{}{}, errors.Join(bites.Conflict("taken"), bites.Invalid("query.slot", "is taken"))
+		app.Public().Get("/j", func(context.Context, struct{}) (struct{}, error) {
+			return struct{}{}, errors.Join(bites.Conflict("taken"), bites.InvalidAt("query.slot", "is taken"))
 		})
 	})
 	wantProblem(t, srv.Do(req("GET", "/j")), 400,
@@ -177,9 +180,9 @@ func TestAProviderThatReturnsInvalidAnswersThe400BeforeTheHandlerRuns(t *testing
 	ran := false
 	srv := start(t, func(app *bites.App) {
 		app.Provide(func(context.Context, bites.Request, struct{}) (tenant, error) {
-			return tenant{}, bites.Invalid("header.X-Tenant", "names no tenant")
+			return tenant{}, bites.InvalidAt("header.X-Tenant", "names no tenant")
 		})
-		app.Get("/t", func(_ context.Context, in struct{ T tenant }) (struct{}, error) {
+		app.Public().Get("/t", func(_ context.Context, in struct{ T tenant }) (struct{}, error) {
 			ran = true
 			return struct{}{}, nil
 		})
@@ -191,45 +194,38 @@ func TestAProviderThatReturnsInvalidAnswersThe400BeforeTheHandlerRuns(t *testing
 	}
 }
 
-// ---- constraint types and Length (ADR 0021) ----
+// ---- validate tags and Length (ADR 0021) ----
 
 type nameRange string
 
-func (nameRange) Length() (int, int) { return 2, 5 }
-
 type atMost3 string
-
-func (atMost3) Length() (int, int) { return 0, 3 }
 
 type exactly4 string
 
-func (exactly4) Length() (int, int) { return 4, 4 }
-
 type Constrained struct {
-	Path  struct{ ID bites.PositiveInt64 }
-	Query struct {
-		Q     bites.NonEmpty
-		Limit bites.Opt[bites.PositiveInt]
-		Tags  []bites.NonEmpty
-	}
-	Header struct{ Token nameRange }
-	Cookie struct{ Session bites.NonEmpty }
+	ID      int64          `path:"id" validate:"min=1"`
+	Q       string         `query:"q" validate:"min=1"`
+	Limit   bites.Opt[int] `query:"limit" validate:"min=1"`
+	Tags    []string       `query:"tags" validate:"dive,min=1"`
+	Token   nameRange      `header:"Token" validate:"min=2,max=5"`
+	Session string         `cookie:"session" validate:"min=1"`
 }
 
-func TestConstraintTypesAreCheckedInPathQueryHeaderAndCookieWithWireNames(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Get("/c/{id}", echo[Constrained]) })
+func TestValidateTagsAreCheckedInPathQueryHeaderAndCookieWithWireNames(t *testing.T) {
+	bites.NeedsRuleTags(t)
+	srv := start(t, func(app *bites.App) { app.Public().Get("/c/{id}", echo[Constrained]) })
 	ok := bitesReq("/c/7?q=a&limit=3&tags=x&tags=y", "abc", "s")
 	if r := srv.Do(ok); r.Status != 200 || !strings.Contains(r.Text(), `"id":7`) || !strings.Contains(r.Text(), `"token":"abc"`) {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 	r := srv.Do(bitesReq("/c/0?q=&limit=0&tags=x&tags=&tags=z", "a", ""))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
-		`{"location":"path.id","message":"expected a positive integer","rule":"positive"},`+
-		`{"location":"query.q","message":"must not be empty","rule":"nonempty"},`+
-		`{"location":"query.limit","message":"expected a positive integer","rule":"positive"},`+
-		`{"location":"query.tags[1]","message":"must not be empty","rule":"nonempty"},`+
+		`{"location":"path.id","message":"expected an integer of at least 1","rule":"range","min":1},`+
+		`{"location":"query.q","message":"must be at least 1 characters","rule":"length","min":1},`+
+		`{"location":"query.limit","message":"expected an integer of at least 1","rule":"range","min":1},`+
+		`{"location":"query.tags[1]","message":"must be at least 1 characters","rule":"length","min":1},`+
 		`{"location":"header.Token","message":"must be between 2 and 5 characters","rule":"length","min":2,"max":5},`+
-		`{"location":"cookie.session","message":"must not be empty","rule":"nonempty"}]}`)
+		`{"location":"cookie.session","message":"must be at least 1 characters","rule":"length","min":1}]}`)
 	// A value that is not a number keeps the message of the base type.
 	r = srv.Do(bitesReq("/c/x?q=a", "abc", "s"))
 	if !strings.Contains(r.Text(), `{"location":"path.id","message":"expected an integer","rule":"type"}`) {
@@ -245,32 +241,34 @@ func bitesReq(target, token, session string) (r bitetest.Request) {
 
 type Signup struct {
 	Body struct {
-		Name  bites.NonEmpty
-		Nick  atMost3
-		Code  exactly4
-		Seats bites.Opt[bites.PositiveInt]
-		Opt   bites.Opt[nameRange]
+		Name  string               `validate:"min=1"`
+		Nick  atMost3              `validate:"max=3"`
+		Code  exactly4             `validate:"len=4"`
+		Seats bites.Opt[int]       `validate:"min=1"`
+		Opt   bites.Opt[nameRange] `validate:"min=2,max=5"`
 	}
 }
 
-func TestConstraintTypesAreCheckedInAJSONBodyAndReportedWithTheOtherErrors(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/s", echo[Signup]) })
+func TestValidateTagsAreCheckedInAJSONBodyAndReportedWithTheOtherErrors(t *testing.T) {
+	bites.NeedsRuleTags(t)
+	srv := start(t, func(app *bites.App) { app.Public().Post("/s", echo[Signup]) })
 	r := srv.Do(jsonReq("POST", "/s", `{"name":"Ada","nick":"abc","code":"1234","seats":2,"opt":"ab"}`))
 	if r.Status != 200 {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 	r = srv.Do(jsonReq("POST", "/s", `{"name":"","nick":"abcd","code":"123","seats":-1,"opt":"a"}`))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
-		`{"location":"body.name","message":"must not be empty","rule":"nonempty"},`+
+		`{"location":"body.name","message":"must be at least 1 characters","rule":"length","min":1},`+
 		`{"location":"body.nick","message":"must be at most 3 characters","rule":"length","min":0,"max":3},`+
 		`{"location":"body.code","message":"must be exactly 4 characters","rule":"length","min":4,"max":4},`+
-		`{"location":"body.seats","message":"expected a positive integer","rule":"positive"},`+
+		`{"location":"body.seats","message":"expected an integer of at least 1","rule":"range","min":1},`+
 
 		`{"location":"body.opt","message":"must be between 2 and 5 characters","rule":"length","min":2,"max":5}]}`)
 }
 
 func TestALengthIsCountedInCharactersNotBytes(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/s", echo[Signup]) })
+	bites.NeedsRuleTags(t)
+	srv := start(t, func(app *bites.App) { app.Public().Post("/s", echo[Signup]) })
 	// "日本語" is 3 characters and 9 bytes; Nick allows 3.
 	r := srv.Do(jsonReq("POST", "/s", `{"name":"x","nick":"日本語","code":"日本語字"}`))
 	if r.Status != 200 {
@@ -280,8 +278,9 @@ func TestALengthIsCountedInCharactersNotBytes(t *testing.T) {
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"body.nick","message":"must be at most 3 characters","rule":"length","min":0,"max":3}]}`)
 }
 
-func TestAConstraintFailureNeverEchoesTheClientsValue(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/s", echo[Signup]) })
+func TestARuleFailureNeverEchoesTheClientsValue(t *testing.T) {
+	bites.NeedsRuleTags(t)
+	srv := start(t, func(app *bites.App) { app.Public().Post("/s", echo[Signup]) })
 	long := strings.Repeat("secret", 10000)
 	r := srv.Do(jsonReq("POST", "/s", `{"name":"x","nick":"`+long+`","code":"1234"}`))
 	if r.Status != 400 || strings.Contains(r.Text(), "secret") || len(r.Text()) > 300 {
@@ -290,30 +289,36 @@ func TestAConstraintFailureNeverEchoesTheClientsValue(t *testing.T) {
 }
 
 type PalList struct {
-	Body struct{ Pals []bites.NonEmpty }
+	Body struct {
+		Pals []string `validate:"dive,min=1"`
+	}
 }
 
-func TestAListOfAConstraintTypeNamesTheElementThatFails(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/p", echo[PalList]) })
+func TestADiveRuleOnAListNamesTheElementThatFails(t *testing.T) {
+	bites.NeedsRuleTags(t)
+	srv := start(t, func(app *bites.App) { app.Public().Post("/p", echo[PalList]) })
 	if r := srv.Do(jsonReq("POST", "/p", `{"pals":["x","y"]}`)); r.Status != 200 {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 	wantProblem(t, srv.Do(jsonReq("POST", "/p", `{"pals":["x",""]}`)), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"body.pals[1]","message":"must not be empty","rule":"nonempty"}]}`)
+		`{"title":"Bad Request","status":400,"errors":[{"location":"body.pals[1]","message":"must be at least 1 characters","rule":"length","min":1}]}`)
 }
 
 type mixedValidated struct {
-	Body struct{ Name bites.NonEmpty }
+	Body struct {
+		Name string `validate:"min=1"`
+	}
 }
 
-func (in mixedValidated) Validate() error { return bites.Invalid("body.name", "taken") }
+func (in *mixedValidated) Validate() error { return bites.InvalidAt("body.name", "taken") }
 
-func TestAConstraintFailureStopsTheRequestBeforeValidateRuns(t *testing.T) {
+func TestARuleFailureStopsTheRequestBeforeValidateRuns(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	srv := start(t, func(app *bites.App) {
-		app.Post("/m", func(_ context.Context, in mixedValidated) (struct{}, error) { return struct{}{}, nil })
+		app.Public().Post("/m", func(_ context.Context, in mixedValidated) (struct{}, error) { return struct{}{}, nil })
 	})
 	wantProblem(t, srv.Do(jsonReq("POST", "/m", `{"name":""}`)), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"body.name","message":"must not be empty","rule":"nonempty"}]}`)
+		`{"title":"Bad Request","status":400,"errors":[{"location":"body.name","message":"must be at least 1 characters","rule":"length","min":1}]}`)
 	wantProblem(t, srv.Do(jsonReq("POST", "/m", `{"name":"x"}`)), 400,
 		`{"title":"Bad Request","status":400,"errors":[{"location":"body.name","message":"taken"}]}`)
 }
@@ -322,68 +327,55 @@ func TestAConstraintFailureStopsTheRequestBeforeValidateRuns(t *testing.T) {
 
 type RoomName string
 
-func (RoomName) Length() (min, max int) { return 3, 8 }
-
 type Guests int
-
-func (Guests) Range() (min, max int64) { return 1, 6 }
 
 type Contact string
 
-var errNotEmail = errors.New("must be an email address")
-
-func (c Contact) Check() error {
-	if i := strings.IndexByte(string(c), '@'); i < 1 || i == len(c)-1 {
-		return errNotEmail
-	}
-	return nil
-}
-
 type OwnRules struct {
-	Query struct {
-		Guests Guests
-		Cc     bites.Opt[Contact]
-	}
-	Body struct {
-		Room    RoomName
-		Contact Contact
-		Others  []Contact
+	Guests Guests             `query:"guests" validate:"min=1,max=6"`
+	Cc     bites.Opt[Contact] `query:"cc" validate:"email"`
+	Body   struct {
+		Room    RoomName  `validate:"min=3,max=8"`
+		Contact Contact   `validate:"email"`
+		Others  []Contact `validate:"dive,email"`
 	}
 }
 
-func TestANamedTypesLengthRangeAndCheckAreDecodingRulesAt400WithTheirLocations(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/b", echo[OwnRules]) })
-	r := srv.Do(jsonReq("POST", "/b?guests=9&cc=nobody", `{"room":"ab","contact":"x","others":["a@b","c"]}`))
+func TestAFieldsLengthRangeAndFormatTagsAreDecodingRulesAt400WithTheirLocations(t *testing.T) {
+	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[OwnRules]) })
+	r := srv.Do(jsonReq("POST", "/b?guests=9&cc=nobody", `{"room":"ab","contact":"x","others":["a@b.co","c"]}`))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
 		`{"location":"query.guests","message":"expected an integer between 1 and 6","rule":"range","min":1,"max":6},`+
-		`{"location":"query.cc","message":"must be an email address","rule":"check"},`+
+		`{"location":"query.cc","message":"must be an email address","rule":"format","format":"email"},`+
 		`{"location":"body.room","message":"must be between 3 and 8 characters","rule":"length","min":3,"max":8},`+
-		`{"location":"body.contact","message":"must be an email address","rule":"check"},`+
-		`{"location":"body.others[1]","message":"must be an email address","rule":"check"}]}`)
-	r = srv.Do(jsonReq("POST", "/b?guests=2", `{"room":"blue","contact":"a@b","others":[]}`))
+		`{"location":"body.contact","message":"must be an email address","rule":"format","format":"email"},`+
+		`{"location":"body.others[1]","message":"must be an email address","rule":"format","format":"email"}]}`)
+	r = srv.Do(jsonReq("POST", "/b?guests=2", `{"room":"blue","contact":"a@b.co","others":[]}`))
 	if r.Status != 200 {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 }
 
-func TestACheckThatFailsInABodyTheFastPathWouldTakeIsStillA400(t *testing.T) {
-	// A flat body of plain strings is decoded without the tokenizer; a failed Check there hands
+func TestAFormatThatFailsInABodyTheFastPathWouldTakeIsStillA400(t *testing.T) {
+	// A flat body of plain strings is decoded without the tokenizer; a failed format there hands
 	// it back, so the answer is the same as for any other body.
 	type flat struct {
-		Body struct{ Contact Contact }
+		Body struct {
+			Contact Contact `validate:"email"`
+		}
 	}
-	srv := start(t, func(app *bites.App) { app.Post("/b", echo[flat]) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[flat]) })
 	wantProblem(t, srv.Do(jsonReq("POST", "/b", `{"contact":"x"}`)), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"body.contact","message":"must be an email address","rule":"check"}]}`)
-	if r := srv.Do(jsonReq("POST", "/b", `{"contact":"a@b"}`)); r.Status != 200 || r.Text() != `{"body":{"contact":"a@b"}}` {
+		`{"title":"Bad Request","status":400,"errors":[{"location":"body.contact","message":"must be an email address","rule":"format","format":"email"}]}`)
+	if r := srv.Do(jsonReq("POST", "/b", `{"contact":"a@b.co"}`)); r.Status != 200 || r.Text() != `{"body":{"contact":"a@b.co"}}` {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 }
 
 func TestTheAPIDocumentStatesALengthAndARangeAsTheirBounds(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Post("/b", echo[OwnRules])
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Post("/b", echo[OwnRules])
 	})
 	doc := srv.Do(bitetest.Request{Method: "GET", Target: "/openapi.json"}).Text()
 	for _, want := range []string{`"maximum":6`, `"minimum":1`, `"maxLength":8`, `"minLength":3`} {
@@ -397,43 +389,26 @@ func TestTheAPIDocumentStatesALengthAndARangeAsTheirBounds(t *testing.T) {
 
 type Labels []string
 
-func (Labels) Items() (min, max int) { return 1, 3 }
-
 type Cap2 []int
-
-func (Cap2) Items() (min, max int) { return 0, 2 }
 
 type Pair []int
 
-func (Pair) Items() (min, max int) { return 2, 2 }
-
 type Mail string
 
-func (Mail) Format() string { return "email" }
-
-func (m Mail) Check() error {
-	if strings.IndexByte(string(m), '@') < 1 {
-		return errNotEmail
-	}
-	return nil
-}
-
 type ListRules struct {
-	Query struct {
-		Tags Labels
-		Ids  bites.Opt[Pair]
-	}
+	Tags Labels          `query:"tags" validate:"min=1,max=3"`
+	Ids  bites.Opt[Pair] `query:"ids" validate:"len=2"`
 	Body struct {
-		Labels Labels
-		Cap    Cap2
-		Pair   Pair
-		Mail   Mail
+		Labels Labels `validate:"min=1,max=3"`
+		Cap    Cap2   `validate:"max=2"`
+		Pair   Pair   `validate:"len=2"`
+		Mail   Mail   `validate:"email"`
 		Ref    uuid.UUID
 	}
 }
 
 func TestAListWhoseItemsBoundFailsIsA400AtTheListWithTheItemsRuleAndBounds(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/b", echo[ListRules]) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[ListRules]) })
 	r := srv.Do(jsonReq("POST", "/b?tags=a&tags=b&tags=c&tags=d&ids=1", `{"labels":[],"cap":[1,2,3,4,5],"pair":[1,2],"mail":"a@b.co","ref":"x"}`))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
 		`{"location":"query.tags","message":"must have between 1 and 3 items","rule":"items","min":1,"max":3},`+
@@ -448,9 +423,11 @@ func TestAListWhoseItemsBoundFailsIsA400AtTheListWithTheItemsRuleAndBounds(t *te
 }
 
 func TestAListLongerThanItsItemsBoundIsStoppedWithoutStoringTheRest(t *testing.T) {
-	type in struct{ Body Cap2 }
+	type in struct {
+		Body Cap2 `validate:"max=2"`
+	}
 	srv := start(t, func(app *bites.App) {
-		app.Post("/b", func(_ context.Context, in in) (struct{ N int }, error) { return struct{ N int }{len(in.Body)}, nil })
+		app.Public().Post("/b", func(_ context.Context, in in) (struct{ N int }, error) { return struct{ N int }{len(in.Body)}, nil })
 	})
 	wantProblem(t, srv.Do(jsonReq("POST", "/b", `[1,2,3,`+strings.Repeat("4,", 1000)+`5]`)), 400,
 		`{"title":"Bad Request","status":400,"errors":[{"location":"body","message":"must have at most 2 items","rule":"items","min":0,"max":2}]}`)
@@ -458,8 +435,8 @@ func TestAListLongerThanItsItemsBoundIsStoppedWithoutStoringTheRest(t *testing.T
 
 func TestTheAPIDocumentStatesItemsFormatAndAUUIDAsMinItemsMaxItemsAndFormat(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Post("/b", echo[ListRules])
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Post("/b", echo[ListRules])
 	})
 	doc := srv.Do(bitetest.Request{Method: "GET", Target: "/openapi.json"}).Text()
 	for _, want := range []string{`"minItems":1`, `"maxItems":3`, `"maxItems":2`, `"format":"email"`, `"format":"uuid"`} {
@@ -473,32 +450,23 @@ func TestTheAPIDocumentStatesItemsFormatAndAUUIDAsMinItemsMaxItemsAndFormat(t *t
 
 type Slug string
 
-func (Slug) Pattern() string { return `^[a-z0-9-]+$` }
-
 type Sku string
-
-func (Sku) Length() (min, max int) { return 4, 6 }
-func (Sku) Pattern() string        { return `^[A-Z]+\d+$` }
 
 type HasDigit string
 
-func (HasDigit) Pattern() string { return `\d` }
-
 type PatternRules struct {
-	Query struct {
-		Slug Slug
-		Tags []Slug
-	}
+	Slug Slug   `query:"slug" pattern:"^[a-z0-9-]+$"`
+	Tags []Slug `query:"tags" pattern:"^[a-z0-9-]+$"`
 	Body struct {
-		Slug  Slug
-		Sku   Sku
-		Digit HasDigit
-		Maybe bites.Opt[Slug]
+		Slug  Slug            `pattern:"^[a-z0-9-]+$"`
+		Sku   Sku             `validate:"min=4,max=6" pattern:"^[A-Z]+\\d+$"`
+		Digit HasDigit        `pattern:"\\d"`
+		Maybe bites.Opt[Slug] `pattern:"^[a-z0-9-]+$"`
 	}
 }
 
 func TestAValueThatDoesNotMatchItsPatternIsA400AtItsLocationWithTheRulePatternAndNoBounds(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/b", echo[PatternRules]) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[PatternRules]) })
 	r := srv.Do(jsonReq("POST", "/b?slug=Bad%20Slug&tags=ok&tags=NOT", `{"slug":"No Way","sku":"AB1","digit":"x","maybe":"UP"}`))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
 		`{"location":"query.slug","message":"must match the pattern","rule":"pattern"},`+
@@ -510,7 +478,7 @@ func TestAValueThatDoesNotMatchItsPatternIsA400AtItsLocationWithTheRulePatternAn
 }
 
 func TestAValueThatMatchesItsPatternAndLengthPassesAndAPatternWithoutAnchorsMatchesAnywhere(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/b", echo[PatternRules]) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[PatternRules]) })
 	r := srv.Do(jsonReq("POST", "/b?slug=a-b&tags=x&tags=y", `{"slug":"ok-1","sku":"AB12","digit":"abc1def"}`))
 	if r.Status != 200 {
 		t.Fatalf("%d %s", r.Status, r.Text())
@@ -522,7 +490,7 @@ func TestAValueThatMatchesItsPatternAndLengthPassesAndAPatternWithoutAnchorsMatc
 }
 
 func TestAPatternMessageNeverHoldsTheClientsValueOrThePattern(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/b", echo[PatternRules]) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[PatternRules]) })
 	r := srv.Do(jsonReq("POST", "/b?slug=a&tags=a", `{"slug":"SECRET-VALUE","sku":"ABCD1","digit":"1"}`))
 	if s := r.Text(); strings.Contains(s, "SECRET") || strings.Contains(s, "a-z0-9") {
 		t.Fatalf("the answer holds the value or the pattern: %s", s)
@@ -531,8 +499,8 @@ func TestAPatternMessageNeverHoldsTheClientsValueOrThePattern(t *testing.T) {
 
 func TestTheAPIDocumentStatesAPatternAsPatternBesideItsLength(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Post("/b", echo[PatternRules])
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Post("/b", echo[PatternRules])
 	})
 	doc := srv.Do(bitetest.Request{Method: "GET", Target: "/openapi.json"}).Text()
 	for _, want := range []string{`"pattern":"^[a-z0-9-]+$"`, `"pattern":"^[A-Z]+\\d+$"`, `"minLength":4`, `"maxLength":6`, `"pattern":"\\d"`} {
@@ -546,30 +514,18 @@ func TestTheAPIDocumentStatesAPatternAsPatternBesideItsLength(t *testing.T) {
 
 type Stage string
 
-func (Stage) Values() []Stage { return []Stage{"won", "lost", "open"} }
-
 type Stages []Stage
 
-func (Stages) CommaSeparated() bool  { return true }
-func (Stages) Items() (min, max int) { return 1, 2 }
-
-// commaList is a list read as one comma-separated value, of any element: the tests' own named
-// type that states the rule, as an application's does.
-type commaList[T any] []T
-
-func (commaList[T]) CommaSeparated() bool { return true }
-
 type CSVIn struct {
-	Query struct {
-		Stage commaList[Stage]
-		IDs   bites.Opt[commaList[int]]
-		Name  commaList[bites.NonEmpty]
-	}
+	Stage []Stage          `query:"stage,comma" validate:"dive,oneof=won lost open"`
+	IDs   bites.Opt[[]int] `query:"ids,comma"`
+	Name  []string         `query:"name,comma" validate:"dive,min=1"`
 }
 
 func csvSrv(t *testing.T) *bitetest.Server {
+	bites.NeedsRuleTags(t)
 	return start(t, func(app *bites.App) {
-		app.Get("/c", func(_ context.Context, in CSVIn) (struct {
+		app.Public().Get("/c", func(_ context.Context, in CSVIn) (struct {
 			Stage, Name []string
 			N           int
 			Set         bool
@@ -579,13 +535,13 @@ func csvSrv(t *testing.T) *bitetest.Server {
 				N           int
 				Set         bool
 			}
-			for _, s := range in.Query.Stage {
+			for _, s := range in.Stage {
 				out.Stage = append(out.Stage, string(s))
 			}
-			for _, s := range in.Query.Name {
+			for _, s := range in.Name {
 				out.Name = append(out.Name, string(s))
 			}
-			ids, ok := in.Query.IDs.Get()
+			ids, ok := in.IDs.Get()
 			out.N, out.Set = len(ids), ok
 			return out, nil
 		})
@@ -619,7 +575,7 @@ func TestACSVElementThatIsWrongNamesItsIndexAndAnEmptyElementIsDecodedNotDropped
 	wantProblem(t, srv.Do(bitetest.Request{Method: "GET", Target: "/c?stage=won,bogus&name=a,,b&ids=1,x"}), 400,
 		`{"title":"Bad Request","status":400,"errors":[`+
 			`{"location":"query.stage[1]","message":"expected one of: won, lost, open","rule":"values"},`+
-			`{"location":"query.name[1]","message":"must not be empty","rule":"nonempty"},`+
+			`{"location":"query.name[1]","message":"must be at least 1 characters","rule":"length","min":1},`+
 			`{"location":"query.ids[1]","message":"expected an integer","rule":"type"}]}`)
 	wantProblem(t, srv.Do(bitetest.Request{Method: "GET", Target: "/c?stage=won,&name=a"}), 400,
 		`{"title":"Bad Request","status":400,"errors":[{"location":"query.stage[1]","message":"expected one of: won, lost, open","rule":"values"}]}`)
@@ -632,14 +588,14 @@ func TestACSVKeySentTwiceIsA400SentMoreThanOnce(t *testing.T) {
 }
 
 type CSVHeaderIn struct {
-	Header struct{ XIDs commaList[int] }
-	Query  struct{ Stage Stages }
+	XIDs  []int  `header:"X-Ids,comma"`
+	Stage Stages `query:"stage,comma" validate:"min=1,max=2,dive,oneof=won lost open"`
 }
 
 func TestACSVHeaderTrimsSpacesAroundCommasAndAnItemsBoundOnANamedCSVIsA400(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Get("/h", func(_ context.Context, in CSVHeaderIn) (struct{ N, M int }, error) {
-			return struct{ N, M int }{len(in.Header.XIDs), len(in.Query.Stage)}, nil
+		app.Public().Get("/h", func(_ context.Context, in CSVHeaderIn) (struct{ N, M int }, error) {
+			return struct{ N, M int }{len(in.XIDs), len(in.Stage)}, nil
 		})
 	})
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/h?stage=won", Header: map[string][]string{"X-Ids": {"1, 2 ,3"}}})
@@ -651,10 +607,11 @@ func TestACSVHeaderTrimsSpacesAroundCommasAndAnItemsBoundOnANamedCSVIsA400(t *te
 }
 
 func TestTheAPIDocumentDescribesACSVQueryAsAnArrayInFormStyleWithoutExplode(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	srv := start(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Get("/c", func(context.Context, CSVIn) (struct{}, error) { return struct{}{}, nil })
-		app.Get("/h", func(context.Context, CSVHeaderIn) (struct{}, error) { return struct{}{}, nil })
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Get("/c", func(context.Context, CSVIn) (struct{}, error) { return struct{}{}, nil })
+		app.Public().Get("/h", func(context.Context, CSVHeaderIn) (struct{}, error) { return struct{}{}, nil })
 	})
 	doc := srv.Do(bitetest.Request{Method: "GET", Target: "/openapi.json"}).Text()
 	for _, want := range []string{`"explode":false`, `"style":"form"`, `"style":"simple"`, `"type":"array"`} {
@@ -674,26 +631,18 @@ type (
 	atLeast12    string
 )
 
-func (atLeastZero) Range() (int64, int64)  { return 0, math.MaxInt64 }
-func (atLeastZeroI) Range() (int64, int64) { return 0, math.MaxInt }
-func (upTo32) Range() (int64, int64)       { return 0, math.MaxInt32 }
-func (atMostTen) Range() (int64, int64)    { return math.MinInt64, 10 }
-func (atLeast12) Length() (int, int)       { return 12, math.MaxInt }
-
 type OneSidedIn struct {
-	Query struct {
-		A atLeastZero
-		B atLeastZeroI
-		C upTo32
-		D atMostTen
-		E atLeast12
-	}
+	A atLeastZero  `query:"a" validate:"min=0"`
+	B atLeastZeroI `query:"b" validate:"min=0"`
+	C upTo32       `query:"c" validate:"min=0,max=2147483647"`
+	D atMostTen    `query:"d" validate:"max=10"`
+	E atLeast12    `query:"e" validate:"min=12"`
 }
 
 func TestABoundEqualToTheBaseTypesLimitIsLeftOutOfTheDocument(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Get("/o", echo[OneSidedIn])
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Get("/o", echo[OneSidedIn])
 	})
 	var doc struct {
 		Paths map[string]map[string]struct {
@@ -726,7 +675,7 @@ func TestABoundEqualToTheBaseTypesLimitIsLeftOutOfTheDocument(t *testing.T) {
 }
 
 func TestAOneSidedBoundIsAOneSidedSentenceAndAOneSidedMinMax(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Get("/o", echo[OneSidedIn]) })
+	srv := start(t, func(app *bites.App) { app.Public().Get("/o", echo[OneSidedIn]) })
 	wantProblem(t, srv.Do(bitetest.Request{Method: "GET", Target: "/o?a=-1&b=-1&c=-1&d=11&e=short"}), 400,
 		`{"title":"Bad Request","status":400,"errors":[`+
 			`{"location":"query.a","message":"expected an integer of at least 0","rule":"range","min":0},`+
@@ -740,10 +689,11 @@ func TestAOneSidedBoundIsAOneSidedSentenceAndAOneSidedMinMax(t *testing.T) {
 }
 
 func TestACSVParameterIsDocumentedAsAnArrayOfItsElementsWithTheItemsBound(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	srv := start(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Get("/c", func(context.Context, CSVIn) (struct{}, error) { return struct{}{}, nil })
-		app.Get("/h", func(context.Context, CSVHeaderIn) (struct{}, error) { return struct{}{}, nil })
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Get("/c", func(context.Context, CSVIn) (struct{}, error) { return struct{}{}, nil })
+		app.Public().Get("/h", func(context.Context, CSVHeaderIn) (struct{}, error) { return struct{}{}, nil })
 	})
 	var doc struct {
 		Paths map[string]map[string]struct {
@@ -766,11 +716,11 @@ func TestACSVParameterIsDocumentedAsAnArrayOfItsElementsWithTheItemsBound(t *tes
 	schema := func(p map[string]any) map[string]any { return p["schema"].(map[string]any) }
 	stage := param("/c", "stage")
 	items := schema(stage)["items"].(map[string]any)
-	if schema(stage)["type"] != "array" || items["$ref"] != "#/components/schemas/Stage" || stage["style"] != "form" || stage["explode"] != false {
-		t.Errorf("a plain CSV of an enum is an array of its $ref, form style, no explode: %v", stage)
+	if schema(stage)["type"] != "array" || stage["style"] != "form" || stage["explode"] != false {
+		t.Errorf("a plain CSV is an array, form style, no explode: %v", stage)
 	}
-	if _, ok := doc.Components.Schemas["Stage"]["enum"]; !ok {
-		t.Errorf("the enum the items refer to is a component: %v", doc.Components.Schemas["Stage"])
+	if jsonOf(items["enum"]) != `["won","lost","open"]` {
+		t.Errorf("the oneof after dive is the enum of the items: %v", items)
 	}
 	ids := param("/c", "ids")
 	if schema(ids)["type"] != "array" || ids["required"] != false || schema(ids)["items"].(map[string]any)["type"] != "integer" {
@@ -789,75 +739,49 @@ func TestACSVParameterIsDocumentedAsAnArrayOfItsElementsWithTheItemsBound(t *tes
 
 type Money float64
 
-func (Money) Range() (min, max float64) { return 0.01, 1000000 }
-
 type Discount float64
-
-func (Discount) Range() (min, max float64) { return 0, 0.5 }
 
 type NotNegative float64
 
-func (NotNegative) Range() (min, max float64) { return 0, math.MaxFloat64 }
-
 type Address string
-
-func (Address) Format() string { return "email" }
 
 type Link string
 
-func (Link) Format() string { return "uri" }
-
 type Host string
-
-func (Host) Format() string { return "hostname" }
 
 type V4 string
 
-func (V4) Format() string { return "ipv4" }
-
 type V6 string
-
-func (V6) Format() string { return "ipv6" }
 
 type Day string
 
-func (Day) Format() string { return "date" }
-
 type Moment string
-
-func (Moment) Format() string { return "date-time" }
 
 type Ident string
 
-func (Ident) Format() string { return "uuid" }
-
 type Quote string
 
-func (Quote) Format() string { return "money" }
-
 type BoundsIn struct {
-	Query struct {
-		Price Money
-		Floor NotNegative
-	}
-	Body struct {
-		Amount Money
-		Lines  []Money
-		Extra  bites.Opt[Discount]
-		Mail   Address
-		Site   Link
-		Host   Host
-		V4     V4
-		V6     V6
-		Day    Day
-		At     Moment
-		ID     Ident
+	Price Money       `query:"price" validate:"min=0.01,max=1000000"`
+	Floor NotNegative `query:"floor" validate:"min=0"`
+	Body  struct {
+		Amount Money               `validate:"min=0.01,max=1000000"`
+		Lines  []Money             `validate:"dive,min=0.01,max=1000000"`
+		Extra  bites.Opt[Discount] `validate:"min=0,max=0.5"`
+		Mail   Address             `validate:"email"`
+		Site   Link                `validate:"uri"`
+		Host   Host                `validate:"hostname"`
+		V4     V4                  `validate:"ipv4"`
+		V6     V6                  `validate:"ipv6"`
+		Day    Day                 `validate:"date"`
+		At     Moment              `validate:"datetime"`
+		ID     Ident               `validate:"uuid"`
 		Memo   Quote
 	}
 }
 
 func TestAFloatRangeIsA400WithTheRangeRuleAndNumericBoundsInEverySection(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/b", echo[BoundsIn]) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[BoundsIn]) })
 	r := srv.Do(jsonReq("POST", "/b?price=0&floor=-1", `{"amount":2000000,"lines":[1,0],"extra":0.75,"mail":"a@b.co","site":"a:b","host":"h","v4":"1.2.3.4","v6":"::1","day":"2026-01-01","at":"2026-01-01T00:00:00Z","id":"123e4567-e89b-12d3-a456-426614174000","memo":"m"}`))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
 		`{"location":"query.price","message":"expected a number between 0.01 and 1000000","rule":"range","min":0.01,"max":1000000},`+
@@ -871,7 +795,7 @@ func TestAFloatRangeIsA400WithTheRangeRuleAndNumericBoundsInEverySection(t *test
 }
 
 func TestAValueOfACheckedFormatThatIsNotOfIt400sWithTheFormatRuleAndNeverEchoesTheValue(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/b", echo[BoundsIn]) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[BoundsIn]) })
 	r := srv.Do(jsonReq("POST", "/b?price=1&floor=0", `{"amount":1,"lines":[],"mail":"SECRET","site":"/relative","host":"a_b","v4":"::1","v6":"1.2.3.4","day":"2026-02-30","at":"yesterday","id":"123","memo":"anything"}`))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
 		`{"location":"body.mail","message":"must be an email address","rule":"format","format":"email"},`+
@@ -893,20 +817,20 @@ func TestAValueOfACheckedFormatThatIsNotOfIt400sWithTheFormatRuleAndNeverEchoesT
 
 func TestACheckedFormatInTheQueryIsA400AtTheQueryLocation(t *testing.T) {
 	type in struct {
-		Query struct{ Email Address }
+		Email Address `query:"email" validate:"email"`
 	}
-	srv := start(t, func(app *bites.App) { app.Get("/q", echo[in]) })
+	srv := start(t, func(app *bites.App) { app.Public().Get("/q", echo[in]) })
 	wantProblem(t, srv.Do(bitetest.Request{Method: "GET", Target: "/q?email=nope"}), 400,
 		`{"title":"Bad Request","status":400,"errors":[{"location":"query.email","message":"must be an email address","rule":"format","format":"email"}]}`)
 }
 
 func TestTheAPIDocumentStatesAFloatRangeAsMinimumAndMaximumAndTheFormatsAsTheyWere(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Post("/b", echo[BoundsIn])
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Post("/b", echo[BoundsIn])
 	})
 	doc := srv.Do(bitetest.Request{Method: "GET", Target: "/openapi.json"}).Text()
-	for _, want := range []string{`"maximum":1000000`, `"minimum":0.01`, `"format":"double"`, `"format":"email"`, `"format":"hostname"`, `"format":"money"`} {
+	for _, want := range []string{`"maximum":1000000`, `"minimum":0.01`, `"format":"double"`, `"format":"email"`, `"format":"hostname"`} {
 		if !strings.Contains(doc, want) {
 			t.Errorf("the document lacks %s", want)
 		}
@@ -920,74 +844,46 @@ func TestTheAPIDocumentStatesAFloatRangeAsMinimumAndMaximumAndTheFormatsAsTheyWe
 
 type Price float64
 
-func (Price) ExclusiveMin() float64 { return 0 }
-
 type Fraction float64
-
-func (Fraction) ExclusiveMin() float64 { return 0 }
-func (Fraction) ExclusiveMax() float64 { return 1 }
 
 type Capped float64
 
-func (Capped) Range() (min, max float64) { return -math.MaxFloat64, 1000 }
-func (Capped) ExclusiveMin() float64     { return 0 }
-
 type Cents float64
-
-func (Cents) MultipleOf() float64 { return 0.01 }
 
 type Step int
 
-func (Step) Range() (min, max int64) { return 10, 100 }
-func (Step) MultipleOf() int64       { return 5 }
-
 type EvenWide int64
-
-func (EvenWide) MultipleOf() int64 { return 2 }
 
 type Handles []string
 
-func (Handles) Unique() bool { return true }
-
 type Picks []int
-
-func (Picks) Items() (min, max int) { return 1, 40 }
-func (Picks) Unique() bool          { return true }
 
 type Scores []float64
 
-func (Scores) Unique() bool { return true }
-
 type Refs []uuid.UUID
-
-func (Refs) Unique() bool { return true }
 
 type Settings map[string]string
 
-func (Settings) Members() (min, max int) { return 1, 2 }
-
 type StrictIn struct {
-	Query struct {
-		Price Price
-		Tags  bites.Opt[Handles]
-	}
-	Body struct {
-		Ratio  Fraction
-		Capped Capped
-		Cents  Cents
-		Step   Step
-		Wide   EvenWide
-		Opts   Settings
-		Picks  Picks
-		Scores Scores
-		Refs   Refs
+	Price Price              `query:"price" validate:"gt=0"`
+	Tags  bites.Opt[Handles] `query:"tags" validate:"unique"`
+	Body  struct {
+		Ratio  Fraction `validate:"gt=0,lt=1"`
+		Capped Capped   `validate:"max=1000,gt=0"`
+		Cents  Cents    `validate:"multipleof=0.01"`
+		Step   Step     `validate:"min=10,max=100,multipleof=5"`
+		Wide   EvenWide `validate:"multipleof=2"`
+		Opts   Settings `validate:"min=1,max=2"`
+		Picks  Picks    `validate:"min=1,max=40,unique"`
+		Scores Scores   `validate:"unique"`
+		Refs   Refs     `validate:"unique"`
 	}
 }
 
 const strictOK = `{"ratio":0.5,"capped":1000,"cents":19.99,"step":15,"wide":8,"opts":{"a":"1"},"picks":[3,1,2],"scores":[1,2.5],"refs":["123e4567-e89b-12d3-a456-426614174000"]}`
 
 func TestAFloatEqualToAnExclusiveBoundIs400NamingTheBoundAsExclusive(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/b", echo[StrictIn]) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[StrictIn]) })
 	r := srv.Do(jsonReq("POST", "/b?price=0", `{"ratio":1,"capped":0,"cents":1,"step":10,"wide":2,"opts":{"a":"1"},"picks":[1],"scores":[],"refs":[]}`))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
 		`{"location":"query.price","message":"expected a number greater than 0","rule":"range","exclusive_min":0},`+
@@ -1002,7 +898,7 @@ func TestAFloatEqualToAnExclusiveBoundIs400NamingTheBoundAsExclusive(t *testing.
 }
 
 func TestAValueThatIsNotAMultipleIs400WithTheMultipleRuleAndTheStepAfterItsRangeIsChecked(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/b", echo[StrictIn]) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[StrictIn]) })
 	r := srv.Do(jsonReq("POST", "/b?price=1", `{"ratio":0.5,"capped":1,"cents":19.995,"step":17,"wide":7,"opts":{"a":"1"},"picks":[1],"scores":[],"refs":[]}`))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
 		`{"location":"body.cents","message":"expected a multiple of 0.01","rule":"multiple","multiple":0.01},`+
@@ -1016,7 +912,7 @@ func TestAValueThatIsNotAMultipleIs400WithTheMultipleRuleAndTheStepAfterItsRange
 }
 
 func TestAMultipleOfAFloatToleratesTheErrorOfDecimalDigitsAndNothingBigger(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/b", echo[StrictIn]) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[StrictIn]) })
 	body := func(cents string) *bitetest.Request {
 		r := jsonReq("POST", "/b?price=1", strings.Replace(strictOK, `"cents":19.99`, `"cents":`+cents, 1))
 		return &r
@@ -1034,7 +930,7 @@ func TestAMultipleOfAFloatToleratesTheErrorOfDecimalDigitsAndNothingBigger(t *te
 }
 
 func TestAListThatRepeatsAnItemIs400AtTheFirstRepeatWithTheUniqueRuleAndNoEcho(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/b", echo[StrictIn]) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[StrictIn]) })
 	r := srv.Do(jsonReq("POST", "/b?price=1&tags=a&tags=SECRET&tags=b&tags=SECRET", strings.Replace(strictOK, `"picks":[3,1,2]`, `"picks":[3,1,3,3]`, 1)))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
 		`{"location":"query.tags[3]","message":"repeats an earlier item","rule":"unique"},`+
@@ -1053,7 +949,7 @@ func TestAListThatRepeatsAnItemIs400AtTheFirstRepeatWithTheUniqueRuleAndNoEcho(t
 }
 
 func TestAUniqueListLongerThanSixteenItemsIsComparedThroughASetAndFindsTheSameRepeat(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/b", echo[StrictIn]) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[StrictIn]) })
 	long := make([]string, 0, 40)
 	for i := 0; i < 39; i++ {
 		long = append(long, strconv.Itoa(i))
@@ -1070,7 +966,7 @@ func TestAUniqueListLongerThanSixteenItemsIsComparedThroughASetAndFindsTheSameRe
 }
 
 func TestAnItemThatDidNotDecodeIsNotComparedSoAZeroIsNotAFalseRepeat(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/b", echo[StrictIn]) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[StrictIn]) })
 	r := srv.Do(jsonReq("POST", "/b?price=1", strings.Replace(strictOK, `"picks":[3,1,2]`, `"picks":["x","y"]`, 1)))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
 		`{"location":"body.picks[0]","message":"expected an integer","rule":"type"},`+
@@ -1078,9 +974,11 @@ func TestAnItemThatDidNotDecodeIsNotComparedSoAZeroIsNotAFalseRepeat(t *testing.
 }
 
 func TestAMapOutsideItsMembersBoundIs400AndTheMembersPastTheMaxAreNotStored(t *testing.T) {
-	type in struct{ Body Settings }
+	type in struct {
+		Body Settings `validate:"min=1,max=2"`
+	}
 	srv := start(t, func(app *bites.App) {
-		app.Post("/b", func(_ context.Context, in in) (struct{ N int }, error) { return struct{ N int }{len(in.Body)}, nil })
+		app.Public().Post("/b", func(_ context.Context, in in) (struct{ N int }, error) { return struct{ N int }{len(in.Body)}, nil })
 	})
 	wantProblem(t, srv.Do(jsonReq("POST", "/b", `{}`)), 400,
 		`{"title":"Bad Request","status":400,"errors":[{"location":"body","message":"must have between 1 and 2 members","rule":"members","min":1,"max":2}]}`)
@@ -1099,8 +997,8 @@ func TestAMapOutsideItsMembersBoundIs400AndTheMembersPastTheMaxAreNotStored(t *t
 
 func TestTheAPIDocumentStatesExclusiveBoundsMultipleOfUniqueItemsAndMemberCounts(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Post("/b", echo[StrictIn])
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Post("/b", echo[StrictIn])
 	})
 	doc := srv.Do(bitetest.Request{Method: "GET", Target: "/openapi.json"}).Text()
 	for _, want := range []string{
@@ -1133,5 +1031,95 @@ func TestTheAPIDocumentStatesExclusiveBoundsMultipleOfUniqueItemsAndMemberCounts
 				t.Errorf("a Handles parameter states uniqueItems and no item bound: %v", p.Schema)
 			}
 		}
+	}
+}
+
+// ---- Invalid by the field's address (decision D3 of the readable API) ----
+
+type invPaging struct {
+	Limit int `query:"limit"`
+}
+
+type invIn struct {
+	invPaging
+	ID    int64  `path:"id"`
+	Token string `header:"X-Token"`
+	Body  struct {
+		Start, End int
+		Ship       struct{ City string }
+		Lines      []struct{ Qty int }
+	}
+}
+
+// invWhich names the field each request asks Validate to find wrong.
+var invWhich = map[string]func(in *invIn) error{
+	"id":    func(in *invIn) error { return bites.Invalid(&in.ID, "is %s", "taken") },
+	"limit": func(in *invIn) error { return bites.Invalid(&in.Limit, "too many") },
+	"token": func(in *invIn) error { return bites.Invalid(&in.Token, "expired") },
+	"end":   func(in *invIn) error { return bites.Invalid(&in.Body.End, "must be after body.start") },
+	"city":  func(in *invIn) error { return bites.Invalid(&in.Body.Ship.City, "unserved") },
+	"body":  func(in *invIn) error { return bites.Invalid(&in.Body, "is incoherent") },
+	"qty":   func(in *invIn) error { return bites.Invalid(&in.Body.Lines[1].Qty, "is %d", in.Body.Lines[1].Qty) },
+	"two": func(in *invIn) error {
+		return errors.Join(bites.Invalid(&in.Body.Start, "a"), bites.Invalid(&in.Body.End, "b"))
+	},
+	"copy": func(in *invIn) error { c := *in; return bites.Invalid(&c.Body.End, "lost") },
+}
+
+func (in *invIn) Validate() error { return invWhich[in.Token](in) }
+
+func invServer(t *testing.T) (*bitetest.Server, *logBuf) {
+	return startLogged(t, func(app *bites.App) {
+		app.Public().Post("/o/{id}", func(context.Context, invIn) (bites.NoContent, error) { return bites.NoContent{}, nil })
+	})
+}
+
+func invReq(which string) bitetest.Request {
+	r := jsonReq("POST", "/o/1?limit=5", `{"start":1,"end":2,"ship":{"city":"x"},"lines":[{"qty":1},{"qty":7}]}`)
+	r.Header["X-Token"] = []string{which}
+	return r
+}
+
+func TestInvalidGivenAFieldsAddressIsA400AtThatFieldsWireLocation(t *testing.T) {
+	srv, _ := invServer(t)
+	for which, loc := range map[string]string{
+		"id":    `{"location":"path.id","message":"is taken"}`,
+		"limit": `{"location":"query.limit","message":"too many"}`,
+		"token": `{"location":"header.X-Token","message":"expired"}`,
+		"end":   `{"location":"body.end","message":"must be after body.start"}`,
+		"city":  `{"location":"body.ship.city","message":"unserved"}`,
+		"body":  `{"location":"body","message":"is incoherent"}`,
+		"qty":   `{"location":"body.lines[1].qty","message":"is 7"}`,
+		"two":   `{"location":"body.start","message":"a"},{"location":"body.end","message":"b"}`,
+	} {
+		wantProblem(t, srv.Do(invReq(which)), 400, `{"title":"Bad Request","status":400,"errors":[`+loc+`]}`)
+	}
+}
+
+func TestInvalidGivenAnAddressOutsideTheInputIsA500ThatLogsToUseInvalidAt(t *testing.T) {
+	srv, lb := invServer(t)
+	r := srv.Do(invReq("copy"))
+	if r.Status != 500 || strings.Contains(r.Text(), "lost") {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+	if log := lb.String(); !strings.Contains(log, "is not a field of the route's Input (lost)") || !strings.Contains(log, "InvalidAt") {
+		t.Fatalf("the log does not say to use InvalidAt:\n%s", log)
+	}
+}
+
+func TestInvalidFromAHandlerHoldingACopyIsA500AndInvalidAtFromItIsA400(t *testing.T) {
+	srv, _ := startLogged(t, func(app *bites.App) {
+		app.Public().Get("/h", func(_ context.Context, in struct {
+			Q string `query:"q"`
+		}) (bites.NoContent, error) {
+			if in.Q == "at" {
+				return bites.NoContent{}, bites.InvalidAt("query.q", "names no %s", "thing")
+			}
+			return bites.NoContent{}, bites.Invalid(&in.Q, "names nothing")
+		})
+	})
+	wantProblem(t, srv.Do(req("GET", "/h?q=at")), 400, `{"title":"Bad Request","status":400,"errors":[{"location":"query.q","message":"names no thing"}]}`)
+	if r := srv.Do(req("GET", "/h?q=x")); r.Status != 500 {
+		t.Fatalf("an Invalid a handler gives is not located: %d %s", r.Status, r.Text())
 	}
 }

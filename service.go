@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"runtime/debug"
 	"strings"
@@ -13,103 +14,285 @@ import (
 
 	"github.com/nevindra/bites/internal/clock"
 	"github.com/nevindra/bites/internal/reqctx"
+	"github.com/nevindra/bites/migrate"
 )
 
-// Service is something that lives exactly as long as the app does: a database pool, a queue
-// consumer, a scheduler, a registration in a service registry (ADR 0079). It is a value with a
-// name and up to three functions, given to App.Service; a module returns one for the application
-// to register. Every function is optional but at least one must be set.
+// Components (ADR 0079, decisions D9). A Component is any value given to App.Manage with one or
+// more of the methods below, found by assertion as io.WriterTo is. At start the app runs, in Manage
+// order: the Migrator's Migrate with every set of every MigrationSource, every Check, then every
+// Run in its own goroutine; then it accepts connections. /readyz is the AND of every Ready. At
+// stop it drains, cancels the Run contexts in reverse, waits for them, then calls every Close in
+// reverse.
+
+// Runner is a Component that runs until its ctx ends: a queue consumer, a broker's receive loop.
+// An error, or a nil, before ctx ends stops the app, and ListenAndServe returns it with the
+// Component's name.
+type Runner interface {
+	Run(ctx context.Context) error
+}
+
+// Checker is a Component with a start-up check: a database reachable, every declared statement
+// fits the schema, a storage directory writable. An error stops the start, naming the Component.
+type Checker interface {
+	Check(ctx context.Context) error
+}
+
+// Readier is a Component that says whether the app wants traffic: /readyz answers 503 while one
+// returns false (a cache warming, a broker disconnected). It is called on every probe, so it reads
+// a flag and does no I/O.
+type Readier interface{ Ready() bool }
+
+// Migrator is the Component that runs the migration sets of the app (a database pool). An app has
+// one; Check refuses a second, and a MigrationSource without one.
+type Migrator interface {
+	Migrate(ctx context.Context, sets ...migrate.Set) error
+}
+
+// MigrationSource is a Component that brings a set of migrations: a store's tables, the app's own
+// set. A migrate.Set given to Manage is one itself.
+type MigrationSource interface{ Migrations() migrate.Set }
+
+// Service is the Component shape of the modules that still return one in this release (a pool's
+// Stop, a store's sweep, a pgjobs Worker): a name and up to three functions, given to Manage. Every
+// function is optional but at least one must be set.
 //
-// Start runs after the app has bound its listener and before it accepts the first connection,
-// one service at a time in registration order. It returns when the service is running and does
-// not block: a worker starts its goroutine and returns. Its ctx is the service's life, not the
-// start's: it is cancelled just before Stop is called (or when the app closes), with the cause
-// ErrServerClosed, and it carries no deadline, so "go run(ctx)" is the correct body of a worker.
-// An error from Start (or a panic in it) refuses the start: the services already started are
-// stopped in reverse and Listen returns the error.
+// Start runs before the app accepts its first connection, one Component at a time in Manage order.
+// It returns when the service is running and does not block: a worker starts its goroutine and
+// returns. Its ctx is the service's life, not the start's: it is cancelled just before Stop is
+// called (or when the app closes), with the cause ErrServerClosed, and it carries no deadline. An
+// error from Start (or a panic in it) refuses the start: the Components already started are
+// stopped in reverse and ListenAndServe returns the error.
 //
-// BeforeShutdown runs when Shutdown starts, in reverse registration order, after readiness has
-// failed and before the shutdown delay and before the listener closes, while the app still
-// serves. It is where a service leaves a registry or stops taking work. Close does not run it.
+// BeforeShutdown runs when the drain starts, in reverse order, after readiness has failed and
+// before the shutdown delay and before the listener closes, while the app still serves.
 //
-// Stop runs once the drain is over, in reverse registration order, with Shutdown's context. It
-// is called for a service whose Start returned nil (or that has none), never for one whose Start
-// failed, and it must work when BeforeShutdown never ran. Every Stop runs even when an earlier one
-// failed.
+// Stop runs once the drain is over, in reverse order, with the drain's context. It is called for a
+// service whose Start returned nil (or that has none), never for one whose Start failed, and it
+// must work when BeforeShutdown never ran. Every Stop runs even when an earlier one failed.
 //
 // A function that does not return before its context ends is abandoned and logged, and the rest
-// go on (see WithServiceTimeout). A panic in a function is recovered, logged and treated as an
-// error.
+// go on (see Options.ComponentTimeout). A panic in a function is recovered, logged and treated as
+// an error.
 type Service struct {
 	// Name is the word the log and the errors call this service by. It is required, must be
 	// unique in the app, and must have no space, quote or control character.
 	Name string
 	// Start brings the service up; nil means there is nothing to start.
 	Start func(ctx context.Context) error
-	// BeforeShutdown runs first when Shutdown starts; nil means nothing to do then.
+	// BeforeShutdown runs first when the drain starts; nil means nothing to do then.
 	BeforeShutdown func(ctx context.Context) error
 	// Stop releases the service once the drain is over; nil means nothing to release.
 	Stop func(ctx context.Context) error
 }
 
-// defaultServiceTimeout is how long the app waits for one Start, and for a function called with
-// a context that is already done, when WithServiceTimeout was not given.
+// Task is a Component made by Every, Cron and Worker: in-process work that lives as long as the
+// app, run by Manage. The zero Task is refused by Manage.
+type Task struct {
+	svc Service
+}
+
+// Run runs the task until ctx ends and returns once its work in progress has returned: a module
+// that runs a Task inside its own Component calls it. A Task given to Manage is run by the app.
+func (t Task) Run(ctx context.Context) error {
+	if t.svc.Start == nil {
+		return errors.New("bites: Run on the zero Task: make one with bites.Every, bites.Cron or bites.Worker")
+	}
+	if err := t.svc.Start(ctx); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	return t.svc.Stop(context.WithoutCancel(ctx))
+}
+
+// defaultServiceTimeout is how long the app waits for one Start, Check or Migrate, and for a
+// function called with a context that is already done, when Options.ComponentTimeout is zero.
 const defaultServiceTimeout = 30 * time.Second
 
-// WithServiceTimeout sets how long the app waits for one Service's Start to return, and for one
-// BeforeShutdown or Stop that is called with a context already done (every one under Close, the
-// rest after Shutdown's deadline has passed). The default is 30 seconds. A function that has not
-// returned by then is abandoned: logged, its context cancelled, and the next one goes on. d must
-// be positive; New panics for zero or a negative d and for the option given twice (ADR 0079).
-func WithServiceTimeout(d time.Duration) Option {
+// withComponentTimeout is the option of Options.ComponentTimeout: how long the app waits for one
+// Component's Migrate, Check or start to return, and for one stop that is called with a context
+// already done. A function that has not returned by then is abandoned: logged, its context
+// cancelled, and the next one goes on. New panics for a negative d (ADR 0079).
+func withComponentTimeout(d time.Duration, where string) option {
 	return func(a *App) {
-		where := callerWhere()
-		if a.custom["service timeout"] {
-			panic(&RegistrationError{msg: "app: WithServiceTimeout is given twice\n\tregistered at " + where})
-		}
-		if d <= 0 {
-			shown := "0"
-			if d != 0 {
-				shown = d.String()
-			}
-			panic(&RegistrationError{msg: "app: WithServiceTimeout(" + shown + ") is not a time to wait: give a positive duration, or leave it out for 30s\n\tregistered at " + where})
+		if d < 0 {
+			panic(&RegistrationError{msg: "Options.ComponentTimeout: " + d.String() + " is not a time to wait: give a positive duration, or zero for 30s\n\tregistered at " + where})
 		}
 		a.life.timeout = d
-		a.custom["service timeout"] = true
+		a.custom["component timeout"] = true
 	}
 }
 
-// Service registers s to start with the app and stop with it (ADR 0079). Services start in the
-// order they are registered, after the listener is bound and before the first connection is
-// accepted, and stop in the reverse order once the drain is over, so a service registered after
-// another stops before it. It panics for a Service with no usable Name or with no function, for
-// a Name used twice, and for a call after the app started serving.
-func (a *App) Service(s Service) {
+// Manage gives the app what has a lifetime (decisions D9): each component is migrated, checked and
+// run before the app accepts connections, in the order given across every call, and stopped after
+// the drain in the reverse order. A component is any value with one or more of Run, Check, Ready,
+// Migrate, Migrations and Close (see Runner, Checker, Readier, Migrator, MigrationSource and
+// io.Closer), a Task, a Service or a migrate.Set. A nil value, a value with none of them, a zero
+// Task, a Service with no name or no function, two Services or Tasks with one name, and a call
+// after Check panic, naming the argument.
+func (a *App) Manage(components ...any) {
 	where := callerWhere()
-	fail := func(format string, args ...any) {
-		panic(&RegistrationError{msg: fmt.Sprintf(format, args...) + "\n\tregistered at " + where})
-	}
-	if badServiceName(s.Name) {
-		fail("app: Service has no name: set Service.Name, the word the log and the errors call this service by")
-	}
-	if s.Start == nil && s.BeforeShutdown == nil && s.Stop == nil {
-		fail("app: Service %q has no Start, BeforeShutdown or Stop: a service with nothing to run is a mistake; set at least one of them", s.Name)
+	a.refuseLate("Manage", where)
+	entries := make([]serviceEntry, 0, len(components))
+	for i, c := range components {
+		e, err := componentEntry(c)
+		if err != nil {
+			panic(&RegistrationError{msg: fmt.Sprintf("app: Manage: argument %d %s\n\tregistered at %s", i+1, err, where)})
+		}
+		e.where = where
+		entries = append(entries, e)
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.serving {
-		panic(&RegistrationError{msg: fmt.Sprintf("app: Service %q registered at %s after the app started serving: services can be added only before it does", s.Name, where)})
-	}
-	for _, e := range a.life.services {
-		if e.Name == s.Name {
-			fail("app: Service %q is registered twice, first at %s: a name is one service; give the second its own name", s.Name, e.where)
+	for _, e := range entries {
+		if e.named {
+			for _, o := range a.life.services {
+				if o.named && o.Name == e.Name {
+					panic(&RegistrationError{msg: fmt.Sprintf("app: Manage: %q is given twice, first at %s: a name is one Component; give the second its own name\n\tregistered at %s", e.Name, o.where, where)})
+				}
+			}
 		}
+		if e.runner != nil {
+			e.Service = a.runnerService(e)
+		}
+		a.life.services = append(a.life.services, e)
 	}
 	if a.life.stopDone == nil {
 		a.life.stopDone = make(chan struct{})
 		a.life.startDone = make(chan struct{})
 	}
-	a.life.services = append(a.life.services, serviceEntry{Service: s, where: where})
+}
+
+// componentEntry finds the facets of c.
+func componentEntry(c any) (serviceEntry, error) {
+	switch v := c.(type) {
+	case nil:
+		return serviceEntry{}, errors.New("is nil: give the value whose life the app manages")
+	case Service:
+		return serviceOf(v, "a Service")
+	case *Service:
+		if v == nil {
+			return serviceEntry{}, errors.New("is a nil *Service")
+		}
+		return serviceOf(*v, "a Service")
+	case Task:
+		if v.svc.Start == nil {
+			return serviceEntry{}, errors.New("is the zero Task: make one with bites.Every, bites.Cron or bites.Worker")
+		}
+		return serviceOf(v.svc, "a Task")
+	case migrate.Set:
+		return serviceEntry{Service: Service{Name: "migrations " + v.Name}, sets: []migrate.Set{v}}, nil
+	}
+	e := serviceEntry{Service: Service{Name: componentName(c)}}
+	found := false
+	if r, ok := c.(Runner); ok {
+		e.runner, found = r, true
+	}
+	if ch, ok := c.(Checker); ok {
+		e.checker, found = ch, true
+	}
+	if r, ok := c.(Readier); ok {
+		e.readier, found = r, true
+	}
+	if m, ok := c.(Migrator); ok {
+		e.migrator, found = m, true
+	}
+	if s, ok := c.(MigrationSource); ok {
+		e.source, found = s, true
+	}
+	if cl, ok := c.(io.Closer); ok {
+		e.closer, found = cl, true
+		if e.runner == nil {
+			e.Stop = func(context.Context) error { return cl.Close() }
+		}
+	}
+	if !found {
+		return serviceEntry{}, fmt.Errorf("is a %T, which has none of the methods a Component has: Run(ctx) error, Check(ctx) error, Ready() bool, Migrate(ctx, ...migrate.Set) error, Migrations() migrate.Set, Close() error", c)
+	}
+	return e, nil
+}
+
+// componentName is the name a Component is logged by: its Name() when it has one, else its type.
+func componentName(c any) string {
+	if n, ok := c.(interface{ Name() string }); ok && n.Name() != "" {
+		return n.Name()
+	}
+	return fmt.Sprintf("%T", c)
+}
+
+// serviceOf checks a Service given to Manage.
+func serviceOf(s Service, what string) (serviceEntry, error) {
+	if badServiceName(s.Name) {
+		return serviceEntry{}, errors.New("is " + what + " with no usable name: set Name, the word the log and the errors call it by, with no space, quote or control character")
+	}
+	if s.Start == nil && s.BeforeShutdown == nil && s.Stop == nil {
+		return serviceEntry{}, fmt.Errorf("is %s %q with no Start, BeforeShutdown or Stop: a service with nothing to run is a mistake; set at least one of them", what, s.Name)
+	}
+	return serviceEntry{Service: s, named: true}, nil
+}
+
+// runnerService runs a Runner as a Service: Start starts Run on its own goroutine, Stop waits for
+// it to return, then closes the Component when it is an io.Closer. A Run that returns before the
+// app stops stops the app.
+func (a *App) runnerService(e serviceEntry) Service {
+	done := make(chan struct{})
+	name, r, cl := e.Name, e.runner, e.closer
+	return Service{
+		Name: name,
+		Start: func(life context.Context) error {
+			go func() {
+				defer close(done)
+				err := guard(life, name, "component", r.Run)
+				switch {
+				case life.Err() == nil:
+					if err == nil {
+						err = errors.New("Run returned nil before the app stopped")
+					}
+					a.log.Error("bites: a Component's Run returned before the app stopped: stopping the app", "component", name, "err", err)
+					a.stopNow(fmt.Errorf("bites: component %q: Run: %w", name, err))
+				case err != nil && !errors.Is(err, context.Canceled):
+					a.log.Warn("bites: a Component's Run returned an error while stopping", "component", name, "err", err)
+				}
+			}()
+			return nil
+		},
+		Stop: func(context.Context) error {
+			<-done
+			if cl != nil {
+				return cl.Close()
+			}
+			return nil
+		},
+	}
+}
+
+// checkComponents is Check's part for the Components: one Migrator, and one at all when a set is
+// given. It fixes the Readiers of /readyz.
+func (a *App) checkComponents() []*RegistrationError {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var errs []*RegistrationError
+	var migrator *serviceEntry
+	var source *serviceEntry
+	for i := range a.life.services {
+		e := &a.life.services[i]
+		if e.readier != nil {
+			a.health.readiers = append(a.health.readiers, e.readier)
+		}
+		if e.migrator != nil {
+			if migrator != nil {
+				errs = append(errs, &RegistrationError{msg: fmt.Sprintf("app: Manage: %s is a second Migrator (the first is %s, given at %s): an app runs its migrations through one; give one\n\tregistered at %s", e.Name, migrator.Name, migrator.where, e.where)})
+				continue
+			}
+			migrator = e
+		}
+		if (e.source != nil || len(e.sets) > 0) && source == nil {
+			source = e
+		}
+	}
+	if source != nil && migrator == nil {
+		errs = append(errs, &RegistrationError{msg: fmt.Sprintf("app: Manage: %s brings migrations, but no Component is a Migrator to run them: give Manage the database pool that runs them\n\tregistered at %s", source.Name, source.where)})
+	}
+	return errs
 }
 
 // badServiceName is true for a name the log could not show whole: empty, or with a space, a
@@ -121,6 +304,15 @@ func badServiceName(name string) bool {
 type serviceEntry struct {
 	Service
 	where string
+	named bool // a Service or a Task: its name is unique in the app
+
+	runner   Runner
+	checker  Checker
+	readier  Readier
+	migrator Migrator
+	source   MigrationSource
+	sets     []migrate.Set
+	closer   io.Closer
 }
 
 // liveService is a service the start phase has begun: its life context, and whether Start returned
@@ -133,8 +325,8 @@ type liveService struct {
 
 // lifecycle is the app's services and the one start and one stop they go through (ADR 0079).
 type lifecycle struct {
-	services []serviceEntry // App.Service, in order; guarded by App.mu, frozen once serving
-	timeout  time.Duration  // WithServiceTimeout; 0 is the default
+	services []serviceEntry // App.Manage, in order; guarded by App.mu, frozen by Check
+	timeout  time.Duration  // Options.ComponentTimeout; 0 is the default
 
 	mu        sync.Mutex
 	begun     bool
@@ -157,10 +349,10 @@ func (lc *lifecycle) wait() time.Duration {
 	return defaultServiceTimeout
 }
 
-// begin runs the start phase once, for the first Serve that has bound its listener; any other
+// beginComponents runs the start phase once, for the first Serve; any other
 // waits for it. A nil error means every Start returned nil. ErrServerClosed itself is returned
 // when Shutdown or Close came first.
-func (a *App) beginServices() error {
+func (a *App) beginComponents() error {
 	lc := &a.life
 	if len(lc.services) == 0 {
 		return nil
@@ -196,6 +388,9 @@ func (a *App) beginServices() error {
 // wrapped error; an abort by Shutdown or Close is ErrServerClosed with failed false.
 func (a *App) runStarts() (err error, failed bool) {
 	lc := &a.life
+	if err := a.migrateAndCheck(); err != nil {
+		return err, true
+	}
 	for _, e := range lc.services {
 		lc.mu.Lock()
 		if lc.closed {
@@ -227,6 +422,39 @@ func (a *App) runStarts() (err error, failed bool) {
 		}
 	}
 	return nil, false
+}
+
+// migrateAndCheck runs the migrations through the Migrator, then every Component's Check, in
+// order, each within the component timeout.
+func (a *App) migrateAndCheck() error {
+	lc := &a.life
+	ctx := context.WithValue(context.Background(), serviceAppKey{}, &a.info)
+	var migrator *serviceEntry
+	var sets []migrate.Set
+	for i := range lc.services {
+		e := &lc.services[i]
+		if e.migrator != nil && migrator == nil {
+			migrator = e
+		}
+		sets = append(sets, e.sets...)
+		if e.source != nil {
+			sets = append(sets, e.source.Migrations())
+		}
+	}
+	if migrator != nil && len(sets) > 0 {
+		m := migrator.migrator
+		if err := a.invoke(migrator.Name, "Migrate", func(ctx context.Context) error { return m.Migrate(ctx, sets...) }, ctx, true); err != nil {
+			return err
+		}
+	}
+	for _, e := range lc.services {
+		if e.checker != nil {
+			if err := a.invoke(e.Name, "Check", e.checker.Check, ctx, true); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // markClosed records that Shutdown or Close was called. A start phase that is running is told to
@@ -339,7 +567,7 @@ func (a *App) waitStopped() {
 }
 
 // invoke calls one service function, recovering a panic, and waits for it. With timed (Start, or a
-// context already done) it waits at most WithServiceTimeout; otherwise until ctx ends. A function
+// context already done) it waits at most Options.ComponentTimeout; otherwise until ctx ends. A function
 // that has not returned by then is abandoned. Every outcome is logged on one line.
 func (a *App) invoke(name, phase string, fn func(context.Context) error, ctx context.Context, timed bool) error {
 	res := make(chan error, 1)
@@ -385,6 +613,10 @@ func (a *App) invoke(name, phase string, fn func(context.Context) error, ctx con
 		msg = "bites: service started"
 	case "BeforeShutdown":
 		msg = "bites: service left"
+	case "Migrate":
+		msg = "bites: migrations ran"
+	case "Check":
+		msg = "bites: component checked"
 	}
 	if err != nil {
 		a.log.Error(msg, "service", name, "took", time.Since(began), "err", err)
@@ -413,20 +645,19 @@ func refuseService(ctor, name, where, format string, args ...any) {
 	panic(&RegistrationError{msg: label + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + where})
 }
 
-// Worker returns a Service that runs run on its own goroutine for the life of the app (ADR 0079).
-// Its Start calls "go run(ctx)" with the Service's life as ctx and returns at once, so a slow
-// run never delays the app's start. Its Stop waits for run to return: the app cancels ctx (cause
-// ErrServerClosed) just before calling Stop, so run must watch ctx.Done and return, and one that
-// does not within Shutdown's context (or WithServiceTimeout under Close) is abandoned and logged,
-// as every Service function is. Logger(ctx) is the app's logger and Now(ctx) its clock.
+// Worker returns a Task that runs run on its own goroutine for the life of the app (ADR 0079),
+// for Manage. run starts with the app and does not delay its start. The app cancels ctx (cause
+// ErrServerClosed) once the drain is over, so run must watch ctx.Done and return; one that does
+// not within the grace (or Options.ComponentTimeout under a close) is abandoned and logged.
+// Logger(ctx) is the app's logger and Now(ctx) its clock.
 //
 // A run that returns before Stop, with an error or nil, or that panics, is logged at Error with
 // the name of the worker and the error, and is not restarted: a worker that must survive its own
 // failure loops inside run. An error from run after ctx was cancelled is logged at Warn, except
 // context.Canceled, which is the expected way to stop. Worker panics at the call (a
 // RegistrationError naming the line) for a name that is empty or has a space, a quote or a control
-// character, and for a nil run. Register the result with App.Service.
-func Worker(name string, run func(ctx context.Context) error) Service {
+// character, and for a nil run.
+func Worker(name string, run func(ctx context.Context) error) Task {
 	where := callerWhere()
 	if badServiceName(name) {
 		refuseService("bites.Worker", "", where, "the name is empty or has a space, a quote or a control character: give the word the log and the errors call this worker by, such as \"mail-sender\"")
@@ -435,7 +666,7 @@ func Worker(name string, run func(ctx context.Context) error) Service {
 		refuseService("bites.Worker", name, where, "run is nil: give the function the worker runs until its ctx is cancelled")
 	}
 	done := make(chan struct{})
-	return Service{
+	return Task{Service{
 		Name: name,
 		Start: func(ctx context.Context) error {
 			go func() {
@@ -456,7 +687,7 @@ func Worker(name string, run func(ctx context.Context) error) Service {
 			<-done
 			return nil
 		},
-	}
+	}}
 }
 
 // guard calls fn(ctx), recovering a panic into an error and logging it at Error with its stack.
@@ -471,7 +702,7 @@ func guard(ctx context.Context, name, kind string, fn func(context.Context) erro
 }
 
 // EveryOptions are the settings of an Every. The zero value is valid: the first call is one
-// interval after the app started serving.
+// interval after the app started.
 type EveryOptions struct {
 	// AtStart, when true, makes the first call of fn right after the Service started, on the
 	// Service's own goroutine, before the first interval has passed: warm a cache, or reconcile
@@ -484,8 +715,8 @@ type EveryOptions struct {
 	AtStart bool
 }
 
-// Every returns a Service that calls fn once every interval for the life of the app, on the app's
-// clock (WithClock, bitetest.Clock), so a test moves time instead of waiting (ADR 0079). By
+// Every returns a Task that calls fn once every interval for the life of the app, on the app's
+// clock (Options.Clock, bitetest.Clock), so a test moves time instead of waiting (ADR 0079). By
 // default the first call is one interval after the app started serving, not at start: a start
 // never waits for the work, and a deploy does not run every sweep at once. For a first call right
 // after the start, give EveryOptions{AtStart: true}.
@@ -501,9 +732,8 @@ type EveryOptions struct {
 // RegistrationError naming the line) for a name that is empty or has a space, a quote or a
 // control character, for a nil fn, for an interval that is zero or negative, and when more than
 // one EveryOptions is given. A schedule at a clock time is Cron (ADR 0092), not an option
-// of Every; jitter is not offered. Register the result
-// with App.Service.
-func Every(name string, interval time.Duration, fn func(ctx context.Context) error, opts ...EveryOptions) Service {
+// of Every; jitter is not offered. Give the result to App.Manage.
+func Every(name string, interval time.Duration, fn func(ctx context.Context) error, opts ...EveryOptions) Task {
 	where := callerWhere()
 	if badServiceName(name) {
 		refuseService("bites.Every", "", where, "the name is empty or has a space, a quote or a control character: give the word the log and the errors call this job by, such as \"purge-deleted\"")
@@ -527,7 +757,7 @@ func Every(name string, interval time.Duration, fn func(ctx context.Context) err
 		refuseService("bites.Every", name, where, "%d options values were given; give one EveryOptions", len(opts))
 	}
 	done := make(chan struct{})
-	return Service{
+	return Task{Service{
 		Name: name,
 		Start: func(ctx context.Context) error {
 			var clk clock.Clock = clock.Real()
@@ -560,7 +790,7 @@ func Every(name string, interval time.Duration, fn func(ctx context.Context) err
 			<-done
 			return nil
 		},
-	}
+	}}
 }
 
 func runEvery(ctx context.Context, clk clock.Clock, name string, interval time.Duration, fn func(context.Context) error, atStart bool, tick <-chan int64, gen *atomic.Int64, arm func(time.Duration) clock.Timer, due time.Time, t clock.Timer) {

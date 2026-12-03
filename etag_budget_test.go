@@ -22,9 +22,9 @@ type etagBudgetDoc struct {
 }
 
 type etagBudgetPut struct {
-	Path   struct{ ID int64 }
-	Header struct{ IfMatch IfMatch }
-	Body   struct{ Title string }
+	ID      int64   `path:"id"`
+	IfMatch IfMatch `header:"If-Match"`
+	Body    struct{ Title string }
 }
 
 func TestAnOKWithAnETagItsMatching304ATagMadeFromTheBodyAndACreatedWithAnETagAllocateTwice(t *testing.T) {
@@ -32,14 +32,14 @@ func TestAnOKWithAnETagItsMatching304ATagMadeFromTheBodyAndACreatedWithAnETagAll
 		t.Skip("the race detector changes allocation counts")
 	}
 	c := memRig(t, func(a *App) {
-		a.Get("/docs/{id}", func(_ context.Context, in GetPlain) (OK[etagBudgetDoc], error) {
-			return OK[etagBudgetDoc]{Body: etagBudgetDoc{ID: in.Path.ID, Title: "Ada"}, ETag: ETagOf("v1")}, nil
+		a.Public().Get("/docs/{id}", func(_ context.Context, in GetPlain) (OK[etagBudgetDoc], error) {
+			return OK[etagBudgetDoc]{Body: etagBudgetDoc{ID: in.ID, Title: "Ada"}, ETag: ETagOf("v1")}, nil
 		})
-		a.Get("/hashed/{id}", func(_ context.Context, in GetPlain) (OK[etagBudgetDoc], error) {
-			return OK[etagBudgetDoc]{Body: etagBudgetDoc{ID: in.Path.ID, Title: "Ada"}, ETag: ETagOfBody()}, nil
+		a.Public().Get("/hashed/{id}", func(_ context.Context, in GetPlain) (OK[etagBudgetDoc], error) {
+			return OK[etagBudgetDoc]{Body: etagBudgetDoc{ID: in.ID, Title: "Ada"}, ETag: ETagOfBody()}, nil
 		})
-		a.Post("/docs/{id}", func(_ context.Context, in GetPlain) (Created[etagBudgetDoc], error) {
-			return Created[etagBudgetDoc]{Body: etagBudgetDoc{ID: in.Path.ID, Title: "Ada"}, Location: "/docs/42", ETag: ETagOf("v1")}, nil
+		a.Public().Post("/docs/{id}", func(_ context.Context, in GetPlain) (Created[etagBudgetDoc], error) {
+			return Created[etagBudgetDoc]{Body: etagBudgetDoc{ID: in.ID, Title: "Ada"}, Location: "/docs/42", ETag: ETagOf("v1")}, nil
 		})
 	})
 	for _, row := range []struct{ name, req, status string }{
@@ -61,11 +61,11 @@ func TestAPutThatChecksIfMatchAndAnswersAnOKWithAnETagAllocatesTwice(t *testing.
 		t.Skip("the race detector changes allocation counts")
 	}
 	c := memRig(t, func(a *App) {
-		a.Put("/docs/{id}", func(_ context.Context, in etagBudgetPut) (OK[etagBudgetDoc], error) {
-			if err := in.Header.IfMatch.Check("v1"); err != nil {
+		a.Public().Put("/docs/{id}", func(_ context.Context, in etagBudgetPut) (OK[etagBudgetDoc], error) {
+			if err := in.IfMatch.Check("v1"); err != nil {
 				return OK[etagBudgetDoc]{}, err
 			}
-			return OK[etagBudgetDoc]{Body: etagBudgetDoc{ID: in.Path.ID, Title: in.Body.Title}, ETag: ETagOf("v2")}, nil
+			return OK[etagBudgetDoc]{Body: etagBudgetDoc{ID: in.ID, Title: in.Body.Title}, ETag: ETagOf("v2")}, nil
 		})
 	})
 	body := `{"title":"Ada"}`
@@ -91,17 +91,17 @@ func BenchmarkETagAnswers(b *testing.B) {
 		for i := range items {
 			items[i] = etagBudgetDoc{ID: int64(i), Title: "title number " + strconv.Itoa(i*7919)}
 		}
-		app := New(WithClock(clock.NewFake(time.Now())), WithLogger(quiet()))
-		app.Public()
-		app.Get("/plain", func(context.Context, struct{}) (etagBenchList, error) { return etagBenchList{items}, nil })
-		app.Get("/version", func(context.Context, struct{}) (OK[etagBenchList], error) {
+		app := New(Options{Clock: clock.NewFake(time.Now()), Logger: quiet()})
+
+		app.Public().Get("/plain", func(context.Context, struct{}) (etagBenchList, error) { return etagBenchList{items}, nil })
+		app.Public().Get("/version", func(context.Context, struct{}) (OK[etagBenchList], error) {
 			return OK[etagBenchList]{Body: etagBenchList{items}, ETag: ETagOf("v1")}, nil
 		})
-		app.Get("/body", func(context.Context, struct{}) (OK[etagBenchList], error) {
+		app.Public().Get("/body", func(context.Context, struct{}) (OK[etagBenchList], error) {
 			return OK[etagBenchList]{Body: etagBenchList{items}, ETag: ETagOfBody()}, nil
 		})
-		ln := memconn.Listen(app.Clock())
-		go app.Serve(ln)
+		ln := memconn.Listen(app.clk)
+		go app.Serve(context.Background(), ln)
 		c, err := ln.Dial(memconn.Addr{Name: "203.0.113.9:4000"})
 		if err != nil {
 			b.Fatal(err)
@@ -132,6 +132,6 @@ func BenchmarkETagAnswers(b *testing.B) {
 			})
 		}
 		c.Close()
-		app.Close()
+		app.close()
 	}
 }

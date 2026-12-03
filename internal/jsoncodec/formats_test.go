@@ -115,7 +115,7 @@ func TestTheDecoderRefusesAnUnexportedFieldInABodyAtAnyDepthButNotOneTaggedOutAn
 func TestATypeThatDecodesItselfIsRefusedUntilItsSchemaIsDeclared(t *testing.T) {
 	type in struct{ Price decimal }
 	_, err := CompileDecoder(reflect.TypeFor[in](), Options{})
-	if err == nil || !strings.Contains(err.Error(), "in.Price: jsoncodec.decimal decodes itself through its own UnmarshalJSON") || !strings.Contains(err.Error(), "WithJSONSchema[jsoncodec.decimal]") {
+	if err == nil || !strings.Contains(err.Error(), "in.Price: jsoncodec.decimal decodes itself through its own UnmarshalJSON") || !strings.Contains(err.Error(), "JSONSchemaOf[jsoncodec.decimal]") {
 		t.Fatalf("got %v", err)
 	}
 	if _, err := CompileDecoder(reflect.TypeFor[in](), declaresDecimal); err != nil {

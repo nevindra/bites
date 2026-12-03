@@ -16,22 +16,22 @@ type Doc struct {
 }
 
 type GetDoc struct {
-	Path struct{ ID int64 }
+	ID int64 `path:"id"`
 }
 
 type CreateDoc struct {
-	Body struct{ Title bites.NonEmpty }
+	Body struct{ Title string `validate:"min=1"` }
 }
 
 // Docs holds what the handlers need; show is the Route of GET /docs/{id}, kept from
-// app.Get("/docs/{id}", docs.Get) where the routes are registered.
+// app.Public().Get("/docs/{id}", docs.Get) where the routes are registered.
 type Docs struct {
 	show bites.Route[GetDoc]
 }
 
 func (d *Docs) Create(ctx context.Context, in CreateDoc) (bites.Created[Doc], error) {
-	doc := Doc{ID: 42, Title: string(in.Body.Title)}
-	return bites.CreatedAt(d.show, doc, func(in *GetDoc) { in.Path.ID = doc.ID }), nil
+	doc := Doc{ID: 42, Title: in.Body.Title}
+	return bites.CreatedAt(d.show, doc, func(in *GetDoc) { in.ID = doc.ID }), nil
 }
 ```
 
@@ -91,7 +91,7 @@ func movedPermanently(ctx context.Context, in struct{}) (bites.RedirectPermanent
 <!-- compiles: decls -->
 ```go
 func getDoc(ctx context.Context, in GetDoc) (bites.OK[Doc], error) {
-	out := bites.OK[Doc]{Body: Doc{ID: in.Path.ID, Title: "Plan"}, ETag: bites.ETagOf("v1")}
+	out := bites.OK[Doc]{Body: Doc{ID: in.ID, Title: "Plan"}, ETag: bites.ETagOf("v1")}
 	out.Header.Set("Cache-Control", "max-age=60")
 	return out, nil
 }
@@ -136,7 +136,7 @@ Set-Cookie: sid=abc123; Path=/; Max-Age=86400; HttpOnly; Secure; SameSite=Lax
 Set-Cookie: flash=welcome; Path=/; Max-Age=5; Secure; SameSite=Lax
 ```
 
-`MaxAge` zero makes a session cookie, and a negative value deletes the cookie now. Reading a cookie is a section of the Input ([Requests](./requests.md#reading-a-header-or-a-cookie)).
+`MaxAge` zero makes a session cookie, and a negative value deletes the cookie now. Reading a cookie is a `cookie:"name"` field of the Input ([Requests](./requests.md#reading-a-header-or-a-cookie)).
 
 ## Answering with text or bytes
 
@@ -164,28 +164,28 @@ A body written over time is a [`Stream`](../reference/responses.md#stream) ([Str
 <!-- compiles: decls -->
 ```go
 type PutDoc struct {
-	Path struct{ ID int64 }
-	Body struct{ Title bites.NonEmpty }
+	ID int64 `path:"id"`
+	Body struct{ Title string `validate:"min=1"` }
 }
 
 type PutAnswer = bites.OneOf2[bites.OK[Doc], bites.Created[Doc]]
 
 // putDoc replaces a document, or makes it at its own URL when there was none.
 func (d *Docs) putDoc(ctx context.Context, in PutDoc) (PutAnswer, error) {
-	doc := Doc{ID: in.Path.ID, Title: string(in.Body.Title)}
-	if existed := in.Path.ID < 100; existed {
+	doc := Doc{ID: in.ID, Title: in.Body.Title}
+	if existed := in.ID < 100; existed {
 		return PutAnswer{}.A(bites.OK[Doc]{Body: doc}), nil
 	}
-	return PutAnswer{}.B(bites.CreatedAt(d.show, doc, func(in *GetDoc) { in.Path.ID = doc.ID })), nil
+	return PutAnswer{}.B(bites.CreatedAt(d.show, doc, func(in *GetDoc) { in.ID = doc.ID })), nil
 }
 ```
 
 <!-- compiles: body -->
 ```go
 docs := &Docs{}
-docs.show = app.Get("/docs/{id}", getDoc)
-app.Post("/docs", docs.Create)
-app.Put("/docs/{id}", docs.putDoc)
+docs.show = app.Public().Get("/docs/{id}", getDoc)
+app.Public().Post("/docs", docs.Create)
+app.Public().Put("/docs/{id}", docs.putDoc)
 ```
 
 A variant that could not be returned alone (a type JSON cannot write, a pointer, an interface, a stream on a HEAD route), the same type named twice, a OneOf inside a OneOf, and a OneOf anywhere but as the whole return type are refused at Registration ([`OneOf2`](../reference/responses.md#oneof2) lists the messages). The one mistake the compiler and Registration cannot see is a OneOf returned with no variant chosen, its zero value, with a nil error: that is a logged 500, so a test that runs the handler should catch it ([Testing](./testing.md)). A test that calls the handler directly reads the answer with `Value()`.
@@ -197,16 +197,16 @@ A variant that could not be returned alone (a type JSON cannot write, a pointer,
 type DocResult interface{}
 
 func findDoc(ctx context.Context, in GetDoc) (DocResult, error) {
-	if in.Path.ID == 0 {
+	if in.ID == 0 {
 		return bites.NoContent{}, nil
 	}
-	return bites.OK[Doc]{Body: Doc{ID: in.Path.ID, Title: "Plan"}}, nil
+	return bites.OK[Doc]{Body: Doc{ID: in.ID, Title: "Plan"}}, nil
 }
 ```
 
 <!-- compiles: body -->
 ```go
-app.Get("/find/{id}", findDoc,
+app.Public().Get("/find/{id}", findDoc,
 	bites.Returns[bites.OK[Doc]](),
 	bites.Returns[bites.NoContent](),
 )
@@ -216,7 +216,7 @@ A route whose output is an interface with no `Returns`, a `Returns[T]` whose `T`
 
 ## Compressing responses
 
-**Compression is off by default; [`WithCompression`](../reference/app.md#withcompression) turns it on for finished bodies of at least `MinSize` bytes, with the encoders you list, and [`WithGzip`](../reference/app.md#withgzip) with gzip alone.** `New(WithGzip(Gzip{}))` uses the 1 KiB default, which is also the floor ([`MinCompressSize`](../reference/app.md#mincompresssize)). gzip is in the core; brotli and zstd are the modules [`modules/brotli`](../reference/brotli.md) and [`modules/zstd`](../reference/zstd.md), and the client's `Accept-Encoding` weights choose among what you list, your order breaking a tie ([ADR 0031](../adr/0031-gzip-only-and-off-by-default.md), [ADR 0061](../adr/0061-compression-chooses-among-the-apps-encoders-by-the-clients-weights-then-the-apps-order.md)). Your handler returns the plain value either way. The details, the order to list them in, and when to compress at the proxy instead, are in [Deploying](./deploying.md#compressing-responses).
+**Compression is off by default; [`Options.Compression`](../reference/app.md#options) turns it on for finished bodies of at least `MinSize` bytes, with the encoders you list, and `&bites.Compression{}` with gzip alone.** `bites.New(bites.Options{Compression: &bites.Compression{}})` uses the 1 KiB default, which is also the floor ([`MinCompressSize`](../reference/app.md#mincompresssize)). gzip is in the core; brotli and zstd are the modules [`modules/brotli`](../reference/brotli.md) and [`modules/zstd`](../reference/zstd.md), and the client's `Accept-Encoding` weights choose among what you list, your order breaking a tie ([ADR 0031](../adr/0031-gzip-only-and-off-by-default.md), [ADR 0061](../adr/0061-compression-chooses-among-the-apps-encoders-by-the-clients-weights-then-the-apps-order.md)). Your handler returns the plain value either way. The details, the order to list them in, and when to compress at the proxy instead, are in [Deploying](./deploying.md#compressing-responses).
 
 ## Where to go next
 

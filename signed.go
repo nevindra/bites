@@ -124,7 +124,7 @@ func NewSigner(keys ...[]byte) *Signer {
 //     dropped). It is required: the zero Time, and a time before 1970, are refused, so no link is
 //     signed to last for ever. There is no longest lifetime; a short one is what makes a link safe
 //     to mail. A time already past is not refused, because Sign does not know the app's clock
-//     (WithClock); the URL is answered 410 when it is followed.
+//     (Options.Clock); the URL is answered 410 when it is followed.
 //
 // It returns an error, naming what to change, for any of those, and for a Signer with no key.
 func (s *Signer) Sign(method, path string, query url.Values, expires time.Time) (string, error) {
@@ -246,7 +246,7 @@ func signablePath(p string) bool {
 // its method, path and query is answered 403 problem+json, and one whose signature is good but
 // whose expiry has passed is answered 410, both before the Input is decoded and before any
 // middleware or Provider given after this option runs. The expiry is read on the app's clock
-// (WithClock), so a test moves it with bitetest.Clock.
+// (Options.Clock), so a test moves it with bitetest.Clock.
 //
 // The two parameters are the framework's: a route's Query section, or a Provider's, that names
 // "expires" or "signature" is refused, and RejectUnknownQueryKeys lets them through. The API

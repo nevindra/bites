@@ -21,8 +21,10 @@ var (
 
 type Users struct{ db pg.DB }
 
-func (h *Users) Get(ctx context.Context, in struct{ Path struct{ ID int64 } }) (User, error) {
-	return findUser.One(ctx, h.db, in.Path.ID) // no row: a 404
+func (h *Users) Get(ctx context.Context, in struct {
+	ID int64 `path:"id"`
+}) (User, error) {
+	return findUser.One(ctx, h.db, in.ID) // no row: a 404
 }
 ```
 
@@ -356,7 +358,7 @@ ConstraintError is a statement that broke a constraint, found with `errors.As`. 
 ```go
 var ce *pg.ConstraintError
 if errors.As(err, &ce) && ce.Constraint == "users_email_key" {
-	return User{}, bites.Invalid("body.email", "is already registered")
+	return User{}, bites.InvalidAt("body.email", "is already registered")
 }
 ```
 
@@ -451,32 +453,25 @@ FeedPage is a page of a Feed, written as `{"items": [...], "next": "..."}`: the 
 
 ```go
 type Cursor string
-
-func (Cursor) Length() (min, max int) // 1, 1024
-func (Cursor) Pattern() string        // ^[A-Za-z0-9_-]+$
 ```
 
-Cursor is where the next page of a Feed starts, opaque text a client sends back in a query parameter (`After bites.Opt[pg.Cursor]`). It holds the last row's order values as base64url of JSON, readable by anyone who decodes it and not signed: a changed cursor can only start the list somewhere else the declared query allows. Text outside its length or alphabet is a 400 naming the parameter, by the core's rules ([ADR 0021](../adr/0021-validation-is-a-method-and-a-few-constraint-types.md)).
+Cursor is where the next page of a Feed starts, opaque text a client sends back in a query parameter (`After bites.Opt[pg.Cursor]`). It holds the last row's order values as base64url of JSON, readable by anyone who decodes it and not signed: a changed cursor can only start the list somewhere else the declared query allows. A cursor is 1 to 1024 characters of the base64url alphabet, which the field states (``After bites.Opt[pg.Cursor] `validate:"min=1,max=1024" pattern:"^[A-Za-z0-9_-]+$"` ``), so other text is a 400 naming the parameter ([ADR 0021](../adr/0021-validation-is-a-method-and-a-few-constraint-types.md)).
 
 ### `pg.Limit`
 
 ```go
 type Limit int
-
-func (Limit) Range() (min, max int64) // 1, 200
 ```
 
-Limit is how many rows a page holds, 1 to 200. Its default is the Query section's, so the API document states it: `func (ListQuery) Defaults() map[string]string { return map[string]string{"Limit": "50"} }` ([ADR 0041](../adr/0041-presence-is-a-type.md)); without one the parameter is required.
+Limit is how many rows a page holds, 1 to 200; the field states the bound (``Limit pg.Limit `query:"limit" validate:"min=1,max=200" default:"50"` ``), so a value outside it is a 400 naming the parameter, and `Fetch` refuses one with an error. Its default is the `default` tag of the field, so the API document states it ([ADR 0041](../adr/0041-presence-is-a-type.md)); without one the parameter is required.
 
 ### `pg.Offset`
 
 ```go
 type Offset int
-
-func (Offset) Range() (min, max int64) // 0, 10000
 ```
 
-Offset is how many rows a Page skips, 0 to 10000: a deeper offset makes Postgres read and drop every row before it, a cost the client would choose. A list read to its end is a Feed.
+Offset is how many rows a Page skips, 0 to 10000, which the field states (``Offset pg.Offset `validate:"min=0,max=10000"` ``): a deeper offset makes Postgres read and drop every row before it, a cost the client would choose. A list read to its end is a Feed.
 
 ### `pg.NewPage`
 
@@ -543,7 +538,7 @@ type Sort[P SortSpec] string
 func (Sort[P]) Values() []Sort[P]
 ```
 
-Sort is the sort a client chose for a list of the spec `P`, `name` for ascending and `-name` for descending: the type of the Query section's `Sort` field. It is an enum whose `Values` (each column ascending and then descending, in the order the columns are listed; a new slice on each call) are the spec's, so a value the spec does not list is a 400 from the core, located at `query.sort` and listing the values (`expected one of: name, -name, created_at, -created_at`), and the API document lists them. Its zero value is the empty sort, which `Fetch` refuses: give the field a default with the section's `Defaults`.
+Sort is the sort a client chose for a list of the spec `P`, `name` for ascending and `-name` for descending: the type of a `query:"sort"` field. It is an enum whose `Values` (each column ascending and then descending, in the order the columns are listed; a new slice on each call) are the spec's, so a value the spec does not list is a 400 from the core, located at `query.sort` and listing the values (`expected one of: name, -name, created_at, -created_at`), and the API document lists them. Its zero value is the empty sort, which `Fetch` refuses: give the field a `default` tag.
 
 ### `pg.NewSortedFeed`
 
@@ -563,12 +558,10 @@ func (UserSort) SortBy() pg.SortBy {
 var usersList = pg.NewSortedFeed[User, UserSort](`SELECT id, name, created_at FROM users WHERE org_id = $1`)
 
 type ListQuery struct {
-	Sort  pg.Sort[UserSort] // ?sort=name ascending, ?sort=-created_at descending
-	After bites.Opt[pg.Cursor]
-	Limit pg.Limit
+	Sort  pg.Sort[UserSort]    `query:"sort" default:"-created_at"` // ?sort=name ascending, ?sort=-created_at descending
+	After bites.Opt[pg.Cursor] `query:"after" validate:"min=1,max=1024" pattern:"^[A-Za-z0-9_-]+$"`
+	Limit pg.Limit             `query:"limit" validate:"min=1,max=200" default:"50"`
 }
-
-func (ListQuery) Defaults() map[string]string { return map[string]string{"Sort": "-created_at", "Limit": "50"} }
 ```
 
 The spec is the one place the allowed sorts are written: there is no `Values` method to write and no package variable to refer back to. A cursor belongs to the sort that made it: one sent with another sort is a 400 from `Fetch`. Each sort is a Feed declared with `NewFeed`'s own checks, so give each its index (`(org_id, name, id)`).
@@ -589,7 +582,7 @@ SortedFeed is a Feed with a sort chosen by the client, made by [`pg.NewSortedFee
 func (f *SortedFeed[T, P]) Fetch(ctx context.Context, db DB, sort Sort[P], after bites.Opt[Cursor], limit Limit, args ...any) (FeedPage[T], error)
 ```
 
-Fetch is [`Feed.Fetch`](#pgfeedfetch) in the order `sort` names. An empty sort is an error that says to give the section's `Sort` a default with `Defaults`, and a sort the spec does not list (one converted by hand) a 400 whose log line says the field must be a `pg.Sort` of the declaration's spec; neither reaches the SQL.
+Fetch is [`Feed.Fetch`](#pgfeedfetch) in the order `sort` names. An empty sort is an error that says to give the `Sort` field a `default` tag, and a sort the spec does not list (one converted by hand) a 400 whose log line says the field must be a `pg.Sort` of the declaration's spec; neither reaches the SQL.
 
 ### `pg.NewSortedPage`
 
@@ -597,7 +590,7 @@ Fetch is [`Feed.Fetch`](#pgfeedfetch) in the order `sort` names. An empty sort i
 func NewSortedPage[T any, P SortSpec](sql string) *SortedPage[T, P]
 ```
 
-NewSortedPage declares a [Page](#pgpage) whose order the client chooses among the columns the spec lists. The spec, the values (`name`, `-name`), the `pg.Sort` field with its default in `Defaults`, an index for each sort and the panics are those of [`NewSortedFeed`](#pgnewsortedfeed).
+NewSortedPage declares a [Page](#pgpage) whose order the client chooses among the columns the spec lists. The spec, the values (`name`, `-name`), the `pg.Sort` field with its `default` tag, an index for each sort and the panics are those of [`NewSortedFeed`](#pgnewsortedfeed).
 
 ### `pg.SortedPage`
 
@@ -747,7 +740,7 @@ Insert is `Make` followed by the table's [`Insert`](#pgtableinsert), so a field 
 func Service(pool *pgxpool.Pool) bites.Service
 ```
 
-Service is the pool as a `bites.Service` named `pg/<database>`, with nothing to start and a `Stop` that closes the pool once the app has drained: `app.Service(pg.Service(pool))`. It checks nothing at start, and readiness does not ping the database ([ADR 0052](../adr/0052-health-and-readiness-follow-shutdown.md)).
+Service is the pool as a `bites.Service` named `pg/<database>`, with nothing to start and a `Stop` that closes the pool once the app has drained: `app.Manage(pg.Service(pool))`. It checks nothing at start, and readiness does not ping the database ([ADR 0052](../adr/0052-health-and-readiness-follow-shutdown.md)).
 
 ### `pgtest.Begin`
 

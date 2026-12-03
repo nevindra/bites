@@ -468,8 +468,8 @@ func Context(t *testing.T) (context.Context, *bitetest.Clock) {
 	t.Helper()
 	clk := bitetest.NewClock()
 	got := make(chan context.Context, 1)
-	app := bites.New(bites.WithClock(clk))
-	app.Service(bites.Service{Name: "cachetest-clock", Start: func(ctx context.Context) error {
+	app := bites.New(bites.Options{Clock: clk})
+	app.Manage(bites.Service{Name: "cachetest-clock", Start: func(ctx context.Context) error {
 		got <- ctx
 		return nil
 	}})

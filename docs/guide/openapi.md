@@ -9,8 +9,8 @@ The document is described at Registration, from the Input and output types, and 
 <!-- compiles: decls -->
 ```go
 type GetUser struct {
-	Path  struct{ ID int64 }
-	Query struct{ Expand bites.Opt[bool] }
+	ID int64 `path:"id"`
+	Expand bites.Opt[bool] `query:"expand"`
 }
 
 type User struct {
@@ -23,7 +23,7 @@ type CreateUser struct {
 }
 
 func getUser(ctx context.Context, in GetUser) (User, error) {
-	return User{ID: in.Path.ID, Name: "Ada"}, nil
+	return User{ID: in.ID, Name: "Ada"}, nil
 }
 
 func createUser(ctx context.Context, in CreateUser) (bites.Created[User], error) {
@@ -33,17 +33,17 @@ func createUser(ctx context.Context, in CreateUser) (bites.Created[User], error)
 
 ## Serving the document
 
-**[`app.OpenAPI(path, Info)`](../reference/openapi.md#appopenapi) registers `GET path` (and so HEAD) and serves the document as `application/json`.** It is opt-in, because describing an API is a decision about what to publish: nothing is served at a default path.
+**[`Router.OpenAPI(path, Info)`](../reference/openapi.md#routeropenapi) registers `GET path` (and so HEAD) and serves the document as `application/json`.** It is opt-in, because describing an API is a decision about what to publish: nothing is served at a default path.
 
 <!-- compiles: body -->
 ```go
-app.OpenAPI("/openapi.json", bites.Info{
+app.Public().OpenAPI("/openapi.json", bites.Info{
 	Title:       "Users",
 	Version:     "1.0.0",
 	Description: "Who is who.",
 })
-app.Get("/users/{id}", getUser, bites.Summary("Get a user"), bites.Tag("users"))
-app.Post("/users", createUser, bites.Summary("Create a user"), bites.Tag("users"))
+app.Public().Get("/users/{id}", getUser, bites.Summary("Get a user"), bites.Tag("users"))
+app.Public().Post("/users", createUser, bites.Summary("Create a user"), bites.Tag("users"))
 ```
 
 [`Info`](../reference/openapi.md#info) needs a `Title` and a `Version`, which is the version of your API and not of OpenAPI. It is a method that registers a route, and not an option of `New`, so a conflict with one of your routes is raised in order, at the line that registered the second ([ADR 0020](../adr/0020-descriptions-come-from-registration-and-later-from-doc-comments.md)). The call may come before or after the routes it describes; the document is built when the app starts serving.
@@ -52,7 +52,7 @@ app.Post("/users", createUser, bites.Summary("Create a user"), bites.Tag("users"
 
 <!-- compiles: body -->
 ```go
-app.OpenAPI("/openapi.json", bites.Info{Title: "Shop", Version: "1.0.0", SchemaName: func(pkgPath, name string) string {
+app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Shop", Version: "1.0.0", SchemaName: func(pkgPath, name string) string {
 	switch pkgPath {
 	case "example.com/shop/order":
 		return "Order" + name
@@ -69,7 +69,7 @@ What it returns is the name whether or not the default would collide; `.Request`
 
 <!-- compiles: body -->
 ```go
-app.OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1.0.0", Servers: []bites.Server{
+app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1.0.0", Servers: []bites.Server{
 	{URL: "https://api.example.com/api", Description: "production"},
 	{URL: "/api"},
 }})
@@ -106,33 +106,35 @@ It is JSON: the core has no YAML encoder, so a project that keeps `openapi.yaml`
 
 **Every typed route becomes an operation that lists its parameters, its request body and every status it can answer.**
 
-- **Parameters.** The fields of `Path`, `Query`, `Header` and `Cookie` are parameters, with their wire names. A list is an array (a [comma-separated list](../reference/input.md#commaseparated-method) in a query is an array with `style: form` and `explode: false`, in a header `style: simple`; a map in a query is an object with `style: deepObject`, `explode: true`, `additionalProperties` the value's schema, `maxProperties` from its bound and `propertyNames` when its key type lists the keys allowed), an `Opt` is not required, a path parameter always is, and a [constraint type or a type's `Length`, `Range`, `Items`, `Pattern` or `Format`](./validation.md) states its bounds (`PositiveInt` has `minimum: 1`, a `Range` of 1 to 6 has `minimum: 1` and `maximum: 6` (a float `Range` too), an `Items` of 1 to 8 has `minItems: 1` and `maxItems: 8`, a `Pattern` has `pattern`, a `Format` of `email` has `format: email`, in a response schema too, where the other rules are not stated because a response does not check them). A field a [Provider](./providers.md) fills is not a parameter and not a body.
+- **Parameters.** The fields tagged `path`, `query`, `header` and `cookie` are parameters, named by their tags. A list is an array (a `query:"tags,comma"` list in a query is an array with `style: form` and `explode: false`, in a header `style: simple`; a map in a query is an object with `style: deepObject`, `explode: true`, `additionalProperties` the value's schema, `maxProperties` from its bound and `propertyNames` when its key type lists the keys allowed), an `Opt` is not required, a path parameter always is, and a field's [`validate` and `pattern` tags](./validation.md) state its bounds (`validate:"min=1,max=6"` on a number has `minimum: 1` and `maximum: 6` (a float too), on a list `minItems: 1` and `maxItems: 6`, a `pattern` tag has `pattern`, `validate:"email"` has `format: email`, in a response schema too, where the other rules are not stated because a response does not check them). A field a [Provider](./providers.md) fills is not a parameter and not a body.
 - **The request body**, by the way its type is read ([ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md)): a struct, slice or map is `application/json` (an anonymous `Body struct{...}` is a component named after its Input, `CreateUser` has `CreateUserBody`, so a client has a type to import; two Inputs that write the same anonymous struct share one Go type, so it is written in place in each operation instead, and a named type is the way to share a component); a `Form` section is `application/x-www-form-urlencoded`, or `multipart/form-data` when it holds a file; an `Upload` is `multipart/form-data`; `[]byte` is `*/*`.
 - **Success statuses**, by the output type ([ADR 0013](../adr/0013-other-statuses-are-wrapper-types.md)): a plain value is a 200 with its JSON schema; `Created[T]` is a 201 with a required `Location` header, since a `Created` with an empty one is a logged 500; `OK`, `Created` and `Accepted` state an optional `ETag`, a GET that may answer an `OK` a 304, and `Accepted` an optional `Location`; `NoContent`, `NotModified`, `Redirect` (307), `RedirectPermanent` (308), `SeeOther` (303) and the rest each carry their own status and media type. A `File` is a 200 and a 206 with the headers `File` sends (`ETag`, `Last-Modified`, `Accept-Ranges`, `Content-Disposition`, and `Content-Range` on the 206), a 304, and the 412 and 416 it refuses with. `Bytes`, `File` and `Stream` set their content type at run time, so they are `*/*` unless the route states it with `MediaType` (below).
 - **Error statuses.** Every operation names the problem+json answers it can give: a 400 that lists every error found with its location when the route has an Input, a 413 and a 415 for a route with a body, and a `default` for any other error. They are shared components, so the page that reads the document sees one `Error` and one `InvalidInput` ([errors](./errors.md)).
-- **Schemas**, in `components`, named once however many routes use a type, and the same whatever order the routes were registered in. A type that writes its own JSON (a database timestamp) is described by the schema the app gave it with [`WithJSONSchema`](../reference/app.md#withjsonschema), and a field of one with no schema is refused at Registration, so the document never says `{}` by accident ([ADR 0076](../adr/0076-a-type-that-writes-its-own-json-is-described-by-a-registration-or-refused.md)). `json.RawMessage` is `{}` on purpose, and a member whose shape is known but whose JSON the app does not decode is a [`RawJSON[T]`](../reference/input.md#rawjson), described as `T` and allowing `null` ([ADR 0087](../adr/0087-a-json-value-the-app-owns-is-raw-json-bytes-documented-as-a-type.md)).
+- **Schemas**, in `components`, named once however many routes use a type, and the same whatever order the routes were registered in. A type that writes its own JSON (a database timestamp) is described by the schema the app gave it with [`JSONSchemaOf`](../reference/app.md#jsonschemaof), and a field of one with no schema is refused at Registration, so the document never says `{}` by accident ([ADR 0076](../adr/0076-a-type-that-writes-its-own-json-is-described-by-a-registration-or-refused.md)). `json.RawMessage` is `{}` on purpose, and a member whose shape is known but whose JSON the app does not decode is a [`RawJSON[T]`](../reference/input.md#rawjson), described as `T` and allowing `null` ([ADR 0087](../adr/0087-a-json-value-the-app-owns-is-raw-json-bytes-documented-as-a-type.md)).
 
 ## Describing operations and fields
 
-**Three route options add prose to an operation.** [`Summary`](../reference/openapi.md#summary) is a line, [`Description`](../reference/openapi.md#description) is longer and may use CommonMark, and [`Tag`](../reference/openapi.md#tag) groups operations. `Summary` and `Description` are for a route and not a group, because the same line on every operation of a group would describe none of them. `Tag` may also be given to a group, and a tag a group and its route both give is listed once, the group's first.
+**Three route options add prose to an operation.** [`Summary`](../reference/openapi.md#summary) is a line, [`Description`](../reference/openapi.md#description) is longer and may use CommonMark, and [`Tag`](../reference/openapi.md#tag) groups operations. A tag given twice to a route is listed once.
 
 <!-- compiles: body -->
 ```go
-admin := app.Group("/admin", bites.Tag("admin"))
+admin := app.Public().Group("/admin")
 admin.Get("/users/{id}", getUser,
+	bites.Tag("admin"),
 	bites.Summary("Get a user as an administrator"),
 	bites.Description("Finds a user by id.\n\nA missing user is a 404."),
 	bites.Tag("users"))
 ```
 
-**Mark a route, or a whole group, deprecated with `Deprecated()`.** The operation gets `"deprecated": true` in the document, and a generated client warns its callers. Given to a group it reaches every route in it and in the groups nested in it, like `Tag`; given to a route and its group as well it is the same. A route the document leaves out (WebSocket, Static, `Undocumented`) accepts it too and is still told by `RouteInfo.Deprecated`.
+**Mark a route deprecated with `Deprecated()`, and a whole area by keeping the option in a variable.** The operation gets `"deprecated": true` in the document, and a generated client warns its callers. A route the document leaves out (WebSocket, Static, `Undocumented`) accepts it too and is still told by `RouteInfo.Deprecated`.
 
 <!-- compiles: body -->
 ```go
-v1 := app.Group("/v1", bites.Deprecated())
-v1.Get("/users/{id}", getUser) // deprecated
-v1.Group("/admin").Get("/stats", getUser) // deprecated, through the nested group
-app.Get("/users/{id}", getUser, bites.Tag("users"))
+v1 := app.Public().Group("/v1")
+old := []bites.RouteOption{bites.Deprecated()}
+v1.Get("/users/{id}", getUser, old...) // deprecated
+v1.Group("/admin").Get("/stats", getUser, old...) // deprecated, in the nested group too
+app.Public().Get("/users/{id}", getUser, bites.Tag("users"))
 ```
 
 **The framework sends no `Deprecation` or `Sunset` header; one `UseEach` function adds them to every deprecated route.** `RouteInfo.Deprecated` is true for exactly the routes marked in the document, so the headers cannot disagree with it. The function returns nil for a route that is not deprecated, which costs that route nothing. The dates below are examples: `Deprecation` is a structured date ([RFC 9745](https://www.rfc-editor.org/rfc/rfc9745)) and `Sunset` an HTTP date ([RFC 8594](https://www.rfc-editor.org/rfc/rfc8594)).
@@ -157,34 +159,35 @@ func deprecationHeaders(r bites.RouteInfo) (bites.Middleware, error) {
 app.UseEach(deprecationHeaders) // before the first route
 ```
 
-**Tag a group once instead of every route.** An API usually has one tag per area of the product, and the area is a group already: `app.Group("/api/commitments", bites.Tag("commitments"))` tags every operation in it, and in the groups nested in it, with `commitments`. A route that belongs to a second area adds its own `Tag`, listed after the group's. A guard or a Provider given to the same group (`UseEach`, `Provide`) is inherited just as the tag is, so the group is the one place that says what an area is.
+**Tag an area once instead of every route.** An API usually has one tag per area of the product: keep `bites.Tag("commitments")` in a `[]bites.RouteOption` and give it to each route of the area with `opts...`. A route that belongs to a second area adds its own `Tag`, listed after the first.
 
 <!-- compiles: body -->
 ```go
-commitments := app.Group("/api/commitments", bites.Tag("commitments"))
-commitments.Get("/overdue", getUser)                       // tags: ["commitments"]
-commitments.Get("/{id}", getUser)                         // tags: ["commitments"]
-commitments.Post("/{id}/link", getUser, bites.Tag("work")) // tags: ["commitments", "work"]
+commitments := app.Public().Group("/api/commitments")
+area := []bites.RouteOption{bites.Tag("commitments")}
+commitments.Get("/overdue", getUser, area...)                              // tags: ["commitments"]
+commitments.Get("/{id}", getUser, area...)                                // tags: ["commitments"]
+commitments.Post("/{id}/link", getUser, append(area, bites.Tag("work"))...) // tags: ["commitments", "work"]
 ```
 
-Many client generators make one class or module per tag, so the tag is the name of the client's section; rename a group's tag and the generated section is renamed with it.
+Many client generators make one class or module per tag, so the tag is the name of the client's section; rename an area's tag and the generated section is renamed with it.
 
 **Every operation has an `operationId`, which a client generator names its method by.** It is made from the method and the path, `GET /users/{id}` is `getUsersById`, so renaming a handler never renames a client's method. Give a shorter one with [`OperationID`](../reference/openapi.md#operationid):
 
 <!-- compiles: body -->
 ```go
-app.Get("/users/{id}/avatar", getUser, bites.OperationID("getAvatar"))
+app.Public().Get("/users/{id}/avatar", getUser, bites.OperationID("getAvatar"))
 ```
 
 Two operations whose ids a generator would make one method of (`listUsers` and `list_users`, or `GET /x` and `GET /x/`, which both make `getX`) are refused at the second route's line, naming the first; give one of them an `OperationID`.
 
-**A type describes its own fields with a `Descriptions() map[string]string` method.** The keys are Go field names. It may be defined on a section's struct, on a body type or on an output type ([`Descriptions`](../reference/openapi.md#descriptions-method)).
+**A type describes its own fields with a `Descriptions() map[string]string` method.** The keys are Go field names. It may be defined on a struct of tagged fields embedded in an Input, on a body type or on an output type ([`Descriptions`](../reference/openapi.md#descriptions-method)).
 
 <!-- compiles: decls -->
 ```go
 type ListQuery struct {
-	Page bites.PositiveInt
-	Tags []string
+	Page int      `query:"page" validate:"min=1"`
+	Tags []string `query:"tags"`
 }
 
 func (ListQuery) Descriptions() map[string]string {
@@ -195,7 +198,7 @@ func (ListQuery) Descriptions() map[string]string {
 }
 
 type ListUsers struct {
-	Query ListQuery
+	ListQuery
 }
 
 func (User) Descriptions() map[string]string {
@@ -206,34 +209,34 @@ func (User) Descriptions() map[string]string {
 The description lands on the parameter or on the property of the schema. **A description cannot outlive its field**: a key that is not a field of the type is a panic at Registration, naming the type, the key and the fields it has.
 
 ```text
-GET /x: TypoQueryIn.Query.Descriptions names Pag, which is not a field of typoQuery (its fields: Page)
+GET /x: TypoQueryIn.Descriptions names Pag, which is not a field of typoQuery (its fields: Page)
 	registered at main.go:30
 ```
 
-**A section built from embedded structs is described by each embedded struct's own method.** The usual way to share a filter and a page between routes is `Query struct{ Filter; Paging }`; each embedded struct's `Descriptions` describes its own fields, and the section's own `Descriptions`, if it has one, is the route's view: it can describe any field of the section and wins over the embedded entry for the same field.
+**An Input built from embedded structs is described by each embedded struct's own method.** The usual way to share a filter and a page between routes is to embed `Filter` and `Paging` in each Input; each embedded struct's `Descriptions` describes its own fields, and the Input's own `Descriptions`, if it has one, is the route's view: it can describe any tagged field of the Input and wins over the embedded entry for the same field.
 
 <!-- compiles: decls -->
 ```go
 type Paging struct {
-	Limit  bites.PositiveInt
-	Offset int
+	Limit  int `query:"limit" validate:"min=1"`
+	Offset int `query:"offset"`
 }
 
 func (Paging) Descriptions() map[string]string {
 	return map[string]string{"Limit": "How many rows.", "Offset": "How many rows to skip."}
 }
 
-type Filter struct{ Status string }
+type Filter struct {
+	Status string `query:"status"`
+}
 
 func (Filter) Descriptions() map[string]string {
 	return map[string]string{"Status": "Only rows in this status."}
 }
 
 type ListOrders struct {
-	Query struct {
-		Filter
-		Paging
-	}
+	Filter
+	Paging
 }
 ```
 
@@ -248,16 +251,16 @@ The prose can live in the doc comment of the field instead: `bites-doc` writes t
 type UserAnswer = bites.OneOf2[bites.OK[User], bites.NoContent]
 
 func lookUpUser(ctx context.Context, in GetUser) (UserAnswer, error) {
-	if in.Path.ID == 0 {
+	if in.ID == 0 {
 		return UserAnswer{}.B(bites.NoContent{}), nil
 	}
-	return UserAnswer{}.A(bites.OK[User]{Body: User{ID: in.Path.ID, Name: "Ada"}}), nil
+	return UserAnswer{}.A(bites.OK[User]{Body: User{ID: in.ID, Name: "Ada"}}), nil
 }
 ```
 
 <!-- compiles: body -->
 ```go
-app.Get("/look-up/{id}", lookUpUser) // 200 with a User, and 204
+app.Public().Get("/look-up/{id}", lookUpUser) // 200 with a User, and 204
 ```
 
 **A handler that returns an interface needs one [`Returns[T]`](../reference/responses.md#returns) for each type it may hold.** It is the fallback for more than four answers, or for an interface the handler already has. The framework cannot see the types behind an interface, so without `Returns` there would be no statuses to describe and a wrong type would be a 500 at run time instead of a refusal now.
@@ -265,22 +268,22 @@ app.Get("/look-up/{id}", lookUpUser) // 200 with a User, and 204
 <!-- compiles: decls -->
 ```go
 func findUser(ctx context.Context, in GetUser) (any, error) {
-	if in.Path.ID == 0 {
+	if in.ID == 0 {
 		return bites.NoContent{}, nil
 	}
-	return bites.OK[User]{Body: User{ID: in.Path.ID, Name: "Ada"}}, nil
+	return bites.OK[User]{Body: User{ID: in.ID, Name: "Ada"}}, nil
 }
 ```
 
 <!-- compiles: body -->
 ```go
-app.Get("/find/{id}", findUser,
+app.Public().Get("/find/{id}", findUser,
 	bites.Returns[bites.OK[User]](),
 	bites.Returns[bites.NoContent](),
 )
 ```
 
-The answer of each type is compiled at Registration, and the document gets its status and schema. `T` is the type itself, and the handler may return it by value or by pointer. These are refused, each naming the route: an interface return with no `Returns`, a `T` that does not implement the interface, the same `T` twice, a pointer or an interface as `T`, `Returns` on a route whose output is not an interface, and `Returns` on a group. `Returns` on a route that returns a OneOf is refused too: its type arguments already say what it returns.
+The answer of each type is compiled at Registration, and the document gets its status and schema. `T` is the type itself, and the handler may return it by value or by pointer. These are refused, each naming the route: an interface return with no `Returns`, a `T` that does not implement the interface, the same `T` twice, a pointer or an interface as `T`, `Returns` on a route whose output is not an interface. `Returns` on a route that returns a OneOf is refused too: its type arguments already say what it returns.
 
 ## Error answers a handler returns
 
@@ -288,46 +291,38 @@ The answer of each type is compiled at Registration, and the document gets its s
 
 <!-- compiles: body -->
 ```go
-rooms := app.Group("/rooms", bites.ErrorStatuses(404)) // every route of the group may answer 404
+rooms := app.Public().Group("/rooms")
 rooms.Put("/{id}", func(ctx context.Context, in struct {
-	Path struct{ ID int64 }
+	ID int64 `path:"id"`
 	Body struct{ Name string }
 }) (bites.NoContent, error) {
 	return bites.NoContent{}, nil
-}, bites.ErrorStatuses(409, 412)) // and this one 409 and 412 too
+}, bites.ErrorStatuses(404, 409, 412)) // this route may answer 404, 409 and 412
 ```
 
 It states what the handler may return and does not check it: a status it returns and the option does not name is still sent, and still covered by `default`. A status whose answer carries data is stated with [`ErrorStatus[T]`](../reference/openapi.md#errorstatus) instead, and the document then lists the fields of `T` beside the problem's own members ([errors](./errors.md#data-the-client-reads)).
 
 ## Examples and deprecated fields
 
-**A type gives its own example with an `Example() T` method.** A named type (a body, a field's type, a parameter's type) may declare `func (T) Example() T`; the document states its value, as the wire writes it, in the `examples` of the type's schema, once for a component and again nowhere (every use refers to it). The value is checked when the route is registered: written and read back through the same codec a request is, so an example that `Length`, `Range`, `Pattern`, `Format`, `Check` or a missing required member would refuse is a panic naming the rule, and not a document that shows a client a value the API answers 400 for ([`Example` method](../reference/openapi.md#example-method)).
+**A field gives its own example with an `example` tag.** The document states it in the `examples` of the field's schema, beside its rules. The value is checked when the route is registered, as a request's value is, so an example the field's own rules refuse is a panic naming the rule, and not a document that shows a client a value the API answers 400 for. A text field's example is written as a client sends it; a `Body` member's is JSON, or the text itself for a string ([`example` tag](../reference/openapi.md#example-tag)).
 
 <!-- compiles: decls -->
 ```go
-type Handle string
-
-func (Handle) Length() (min, max int) { return 3, 12 }
-func (Handle) Example() Handle        { return "ayu_k" }
-
 type Profile struct {
-	Handle Handle
-	City   string
+	Handle string `validate:"min=3,max=12" example:"ayu_k"`
+	City   string `example:"Bandung"`
+	Age    int    `example:"36"`
 }
-
-func (Profile) Example() Profile { return Profile{Handle: "ayu_k", City: "Bandung"} }
 ```
 
-A field of a plain `string` has no type of its own to carry an example: the example of the struct that holds it states every field.
-
-**A struct names its deprecated fields with `DeprecatedFields() []string`.** The strings are Go field names, as the keys of `Descriptions` are, and it works on the struct of a `Query`, `Path`, `Header` or `Cookie` section (the parameters get `deprecated: true`), on a body and on a response; a name that is not a field is a panic at Registration, listing the fields there are ([`DeprecatedFields` method](../reference/openapi.md#deprecatedfields-method)). A deprecated field is still accepted and still sent: the document states it, and nothing is refused. `Deprecated()` on a route or a group deprecates the whole operation.
+**A struct names its deprecated fields with `DeprecatedFields() []string`.** The strings are Go field names, as the keys of `Descriptions` are, and it works on an Input or an embedded struct of `path`, `query`, `header` or `cookie` fields (the parameters get `deprecated: true`), on a body and on a response; a name that is not a field is a panic at Registration, listing the fields there are ([`DeprecatedFields` method](../reference/openapi.md#deprecatedfields-method)). A deprecated field is still accepted and still sent: the document states it, and nothing is refused. `Deprecated()` on a route or a group deprecates the whole operation.
 
 <!-- compiles: decls -->
 ```go
 type SearchQuery struct {
-	Term   string
-	Sort   string
-	Offset int
+	Term   string `query:"term"`
+	Sort   string `query:"sort"`
+	Offset int    `query:"offset"`
 }
 
 func (SearchQuery) DeprecatedFields() []string { return []string{"Offset"} }
@@ -339,14 +334,14 @@ func (SearchQuery) DeprecatedFields() []string { return []string{"Offset"} }
 
 <!-- compiles: body -->
 ```go
-app.Get("/export", func(ctx context.Context, in struct{}) (bites.Stream, error) {
+app.Public().Get("/export", func(ctx context.Context, in struct{}) (bites.Stream, error) {
 	return bites.Stream{Header: bites.Header{"Content-Type": {"application/x-ndjson"}}, Write: func(ctx context.Context, w *bites.StreamWriter) error {
 		_, err := w.WriteString("{}\n")
 		return err
 	}}, nil
 }, bites.MediaType("application/x-ndjson"))
 
-app.Put("/notes/{id}", func(ctx context.Context, in struct{ Path struct{ ID int64 } }) (bites.OK[string], error) {
+app.Public().Put("/notes/{id}", func(ctx context.Context, in struct{ ID int64 `path:"id"` }) (bites.OK[string], error) {
 	return bites.OK[string]{Body: "saved", ETag: bites.ETagOf("4")}, nil
 }, bites.SendsHeader[string]("ETag", "The version of the note, for If-Match on the next write."))
 ```
@@ -386,7 +381,7 @@ try {
 }
 ```
 
-- **The call is the route's Input.** `path`, `query`, `header`, `cookie` and `body` are the sections of the Input, and the keys are wire names. A method is named by the operationId in camelCase, so [`OperationID`](../reference/openapi.md#operationid) is how a method is named.
+- **The call is the route's Input.** `path`, `query`, `header`, `cookie` and `body` are the source tags and the body of the Input, and the keys are wire names. A method is named by the operationId in camelCase, so [`OperationID`](../reference/openapi.md#operationid) is how a method is named.
 - **The result is the body, or a union by status when the document states several 2xx answers**, so a `switch` on `status` narrows `body`. A 204 is `undefined`.
 - **Every non-2xx answer throws a `ProblemError`**, with the problem+json as `problem` and `status`, `type`, `title`, `detail` and `errors` (the 400's list, located in wire names) as getters. An answer that is not problem+json is one too, with the status and the text.
 - **The options of `createClient`**: `baseUrl`; `fetch`, to use another; `headers`, an object or a function called before each request, where a credential goes (the schemes the document states are listed in the file's header); `credentials`, passed to `fetch`; and `query`, for an API key carried in the query.
@@ -398,14 +393,14 @@ try {
 
 ## What is left out
 
-**A route you leave out.** Give it [`Undocumented()`](../reference/openapi.md#undocumented), or give it to a group for all its routes: the route is served as any other and is not in the document, nor are its types. Mounted `http.Handler`s ([mounting](./mounting-net-http.md)) and the documentation page ([docsui](./api-docs-ui.md)) are left out this way already. A `Summary`, `Description` or `OperationID` on an undocumented route is refused, since the document would drop it. It hides the route from the document, not from a client: protect an internal route with middleware.
+**A route you leave out.** Give it [`Undocumented()`](../reference/openapi.md#undocumented) (keep it in a `[]bites.RouteOption` for several routes): the route is served as any other and is not in the document, nor are its types. Mounted `http.Handler`s ([mounting](./mounting-net-http.md)) and the documentation page ([docsui](./api-docs-ui.md)) are left out this way already. A `Summary`, `Description` or `OperationID` on an undocumented route is refused, since the document would drop it. It hides the route from the document, not from a client: protect an internal route with middleware.
 
 <!-- compiles: body -->
 ```go
-internal := app.Group("/internal", bites.Undocumented())
+internal := app.Public().Group("/internal")
 internal.Get("/state", func(ctx context.Context, in struct{}) (bites.Text, error) {
 	return bites.Text{Body: "ok"}, nil
-})
+}, bites.Undocumented())
 ```
 
 **A [WebSocket route](./websockets.md) is the `get` of its handshake.** Its parameters, its `security` and the refusals of a handshake (`400`, `403` for an Origin it does not allow, `426`) are stated as for any route, with `101` as its answer, and its messages under the extension `x-websocket`: `clientMessage` is the schema of what a client sends (the Inbox's type) and `serverMessage` of what the server sends (the Socket's), since OpenAPI 3.1 has no keyword for them. `Summary`, `Description`, `OperationID`, `Tag` and `ErrorStatuses` apply to it; `Returns`, `MediaType` and `SendsHeader` are refused, since it answers 101 with no body.

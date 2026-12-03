@@ -16,13 +16,13 @@ import (
 )
 
 // limited serves GET /users/{id} behind register's limiter, on a clock the test moves.
-func limited(t *testing.T, register func(app *bites.App), opts ...bites.Option) (*bitetest.Server, *bitetest.Clock) {
+func limited(t *testing.T, register func(app *bites.App), opts ...func(*bites.Options)) (*bitetest.Server, *bitetest.Clock) {
 	t.Helper()
 	clk := bitetest.NewClock()
-	app := bites.New(append([]bites.Option{bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))}, opts...)...)
-	app.Public()
+	app := bites.New(optionsOf(append([]func(*bites.Options){func(o *bites.Options) { o.Clock = clk }, func(o *bites.Options) { o.Logger = slog.New(slog.NewTextHandler(io.Discard, nil)) }}, opts...)...))
+
 	register(app)
-	app.Get("/users/{id}", getUser)
+	app.Public().Get("/users/{id}", getUser)
 	return bitetest.Start(t, app), clk
 }
 
@@ -77,7 +77,9 @@ func TestEachClientAddressHasItsOwnBucketAndAnIPv6ClientIsKeyedByItsSlash64(t *t
 
 func TestAClientCannotRotateItsBucketWithAForwardedForHeader(t *testing.T) {
 	srv, _ := limited(t, func(app *bites.App) { app.Use(limit.NewRate(perMinute(1))) },
-		bites.WithTrustedProxies(bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}))
+		func(o *bites.Options) {
+			o.TrustedProxies = bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}
+		})
 	direct := func(xff string) int {
 		return srv.Do(bitetest.Request{Method: "GET", Target: "/users/7", Header: map[string][]string{"X-Forwarded-For": {xff}}}).Status
 	}
@@ -121,7 +123,7 @@ func TestALimitPerUserIsAllowCalledByTheProviderThatKnowsTheUser(t *testing.T) {
 			}
 			return Account{ID: id}, perUser.Allow(ctx, id)
 		})
-		app.Get("/account", func(_ context.Context, in struct{ A Account }) (Account, error) { return in.A, nil })
+		app.Public().Get("/account", func(_ context.Context, in struct{ A Account }) (Account, error) { return in.A, nil })
 	})
 	as := func(user string) bitetest.Response {
 		return srv.Do(bitetest.Request{Method: "GET", Target: "/account", Header: map[string][]string{"X-User": {user}}})
@@ -143,7 +145,7 @@ type signIn struct{ Email string }
 func TestAHandlerLimitsByAKeyFromTheBodyWithAllowOnTheAppsClock(t *testing.T) {
 	perEmail := limit.NewRate(perMinute(1))
 	srv, clk := limited(t, func(app *bites.App) {
-		app.Post("/sign-in", func(ctx context.Context, in struct{ Body signIn }) (bites.NoContent, error) {
+		app.Public().Post("/sign-in", func(ctx context.Context, in struct{ Body signIn }) (bites.NoContent, error) {
 			return bites.NoContent{}, perEmail.Allow(ctx, in.Body.Email)
 		})
 	})
@@ -207,9 +209,10 @@ func TestOneRateGivenToTheAppAGroupAndARouteIsOneSharedLimitAndNotTwoOfOneName(t
 		return shared.Serve(ctx, req, next)
 	})
 	srv, _ := limited(t, func(app *bites.App) {
-		g := app.Group("/g", bites.Use(shared))
+		g := app.Public().Group("/g")
+		g.Use(shared)
 		g.Get("/a/{id}", getUser)
-		app.Get("/b/{id}", getUser, bites.Use(wrapped))
+		app.Public().Get("/b/{id}", getUser, bites.Use(wrapped))
 	})
 	if a, b := srv.Do(req("GET", "/g/a/1")).Status, srv.Do(req("GET", "/b/1")).Status; a != 200 || b != 200 {
 		t.Fatalf("%d %d", a, b)
@@ -225,7 +228,7 @@ func TestARateUsedOnlyThroughAllowIsNotSeenByRegistrationSoItsNameIsNotChecked(t
 	quiet := limit.NewRate(perMinute(1))
 	limited(t, func(app *bites.App) {
 		app.Use(limit.NewRate(perMinute(5)))
-		app.Post("/sign-in", func(ctx context.Context, in struct{ Body signIn }) (bites.NoContent, error) {
+		app.Public().Post("/sign-in", func(ctx context.Context, in struct{ Body signIn }) (bites.NoContent, error) {
 			return bites.NoContent{}, quiet.Allow(ctx, in.Body.Email)
 		})
 	})

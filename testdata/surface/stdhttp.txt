@@ -1,5 +1,5 @@
 func Handler(app *bites.App) http.Handler
 func Methods() []string
-func Mount(app *bites.App, pattern string, h http.Handler, opts ...bites.RouteOption)
-func MountGroup(g *bites.Group, pattern string, h http.Handler, opts ...bites.RouteOption)
-func MountMethods(app *bites.App, methods []string, pattern string, h http.Handler, opts ...bites.RouteOption)
+func Mount(r *bites.Router, pattern string, h http.Handler, opts ...bites.RouteOption)
+func MountGroup(g *bites.Router, pattern string, h http.Handler, opts ...bites.RouteOption)
+func MountMethods(r *bites.Router, methods []string, pattern string, h http.Handler, opts ...bites.RouteOption)

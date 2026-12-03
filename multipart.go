@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	_ "image/gif"  // image.DecodeConfig reads the size of a GIF, a JPEG and a PNG (Dimensions)
+	_ "image/gif"  // image.DecodeConfig reads the size of a GIF, a JPEG and a PNG (the width and height rules)
 	_ "image/jpeg" // see above
 	_ "image/png"  // see above
 	"io"
@@ -23,54 +23,39 @@ import (
 	"github.com/nevindra/bites/internal/wire"
 )
 
-// FormFile is one file received in a multipart form: the type of a file field of an Input's Form
-// section, or the type a named struct embeds when the field must say what it accepts. A Form that
-// holds a file field is read as multipart/form-data, and its text fields are decoded exactly like
-// a urlencoded Form's (ADR 0042, ADR 0044); a file field is a FormFile, an Opt of one, or a slice
-// of one:
+// FormFile is one file received in a multipart form: the type of a file member of an Input's Form
+// field. A Form that holds a file member is read as multipart/form-data, and its text members are
+// decoded exactly like a urlencoded Form's (ADR 0042, ADR 0044); a file member is a FormFile, an
+// Opt of one, or a slice of one, and its rules are its validate tag:
 //
 //	type NewListing struct {
 //		Form struct {
-//			Title   bites.NonEmpty
-//			Cover   Photo            // exactly one file, required
-//			Gallery Photos           // zero or more files under one name: []Photo with Items
-//			Floor   bites.Opt[Photo] // at most one file
+//			Title   string                    `form:"title" validate:"min=1"`
+//			Cover   bites.FormFile            `form:"cover" validate:"accept=image/png image/jpeg,maxsize=5MiB,width=64-4096,height=64-4096"`
+//			Gallery []bites.FormFile          `form:"gallery" validate:"max=10,accept=image/png,maxsize=5MiB"`
+//			Floor   bites.Opt[bites.FormFile] `form:"floor" validate:"accept=application/pdf,maxsize=20MiB"`
 //		}
 //	}
 //
-// The route's MaxBody is derived at Registration from the form: the MaxSize of every file (times
-// the Items maximum of a list of files), Limits.MaxFormBytes for its text, and 1 KiB of framing
-// for each of its MaxParts parts; the start-up log states the number. A MaxBody given to the route
-// or a group above it that is smaller is refused, naming the derived number. A file type with no
-// MaxSize, or a list of files whose type has no Items, leaves nothing to derive from, so such a
-// route must be given MaxBody. Choose Upload instead when the handler must see the bytes while
-// they arrive (a file larger than it can keep, a signature checked on the way); choose a Form when
-// it wants the fields and the files together as values. A mistake is located as body.title, a list
-// element as body.tags[1], a file as body.cover.
+// accept lists the media types the content may be (image/png, image/*): the first bytes are
+// sniffed, never the file name or the type the client sent, which are data and can lie, and an
+// entry bites cannot tell apart is refused at Registration (SniffedTypes lists the ones it can).
+// maxsize is the most bytes of one file, and is required. width and height bound an image's
+// pixels (PNG, JPEG or GIF); only its header is read, so a small file that declares a huge image
+// is refused before anything is allocated for it. On a list, min and max count the files.
 //
-// Three methods on a file type state what a file must be, and each is checked on the file's content, never on the file name or
-// the media type the client sent, which are data and can lie:
-//
-//   - Accept() []string lists the media types the content may be (image/png, image/*). The first
-//     bytes are sniffed; an entry bites cannot tell apart is refused at Registration
-//     (SniffedTypes lists the ones it can).
-//
-//   - MaxSize() int64 is the most bytes of the file.
-//
-//   - Dimensions() Dimensions bounds the pixels of an image (PNG, JPEG or GIF).
-//
-//     type Photo struct{ bites.FormFile }
-//
-//     func (Photo) Accept() []string { return []string{"image/png", "image/jpeg"} }
-//     func (Photo) MaxSize() int64   { return 5 << 20 }
-//     func (Photo) Dimensions() bites.Dimensions {
-//     return bites.Dimensions{MaxWidth: 4096, MaxHeight: 4096, MinWidth: 64, MinHeight: 64}
-//     }
+// The route's MaxBody is derived at Registration from the form: the maxsize of every file (times
+// the max of a list of files), Limits.MaxFormBytes for its text, and 1 KiB of framing for each of
+// its MaxParts parts; the start-up log states the number. A MaxBody given to the route or a group
+// above it that is smaller is refused, naming the derived number. A list of files with no max
+// leaves nothing to derive from, so such a route must be given MaxBody. Choose Upload instead when
+// the handler must see the bytes while they arrive (a file larger than it can keep, a signature
+// checked on the way); choose a Form when it wants the fields and the files together as values. A
+// mistake is located as body.title, a list element as body.tags[1], a file as body.cover.
 //
 // A file that breaks a rule is a 400 at its field (body.cover) saying what was found; one over
-// MaxSize is a 413. A file whose content is not allowed stops being read after its first 32 KiB,
-// so a 2 GiB file of the wrong type costs 32 KiB. A bare FormFile accepts any type and is bounded
-// by the route's MaxBody, which the route must then be given.
+// maxsize is a 413. A file whose content is not allowed stops being read after its first 32 KiB,
+// so a 2 GiB file of the wrong type costs 32 KiB.
 //
 // A FormFile is valid only while the handler runs. Once it has returned, Open and every reader
 // from it fail with ErrUploadClosed, whether the file lives in memory or on disk, so a goroutine
@@ -78,22 +63,35 @@ import (
 // file after it returns copies it first. The zero FormFile (an Opt that was not sent) has no
 // file: its Open fails.
 type FormFile struct {
-	// Name is the form field the file was sent under, as the Input names it.
-	Name string
 	// FileName is the file name the client sent, as data: never a path, and never opened by the
 	// framework (see Part).
 	FileName string
-	// ContentType is the media type the client declared for the part, as data. It is never
-	// checked: use Sniffed for what the file is.
+	// ContentType is the media type of the file's first bytes, one of SniffedTypes: image/png for
+	// a PNG whatever the client declared, and the one to trust. It is application/octet-stream for
+	// bytes no signature matches and for an empty file, and text/plain for bytes with no binary
+	// byte (a CSV, JSON, HTML or SVG file). It is empty only on the zero FormFile.
 	ContentType string
-	// Sniffed is the media type of the file's first bytes, one of SniffedTypes: image/png for a
-	// PNG whatever the client declared. It is application/octet-stream for bytes no signature
-	// matches and for an empty file, and text/plain for bytes with no binary byte (a CSV, JSON,
-	// HTML or SVG file). It is empty only on the zero FormFile.
-	Sniffed string
+	// DeclaredType is the media type the client declared for the part, as data. It is never
+	// checked: use ContentType for what the file is.
+	DeclaredType string
 	// Size is the bytes actually received, not the bytes declared.
 	Size int64
 	f    *engine.UploadFile
+}
+
+// Ext is the file name extension of the sniffed ContentType, with its dot: ".png" for image/png,
+// ".txt" for text/plain, ".bin" for application/octet-stream, and "" on the zero FormFile. It is
+// the extension to give a file stored under a name of the application's choosing, never one taken
+// from FileName.
+func (f FormFile) Ext() string { return sniffedExt[f.ContentType] }
+
+// sniffedExt is the extension of each type of sniff.Types; a test holds the two lists together.
+var sniffedExt = map[string]string{
+	"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp", "image/bmp": ".bmp",
+	"image/x-icon": ".ico", "image/avif": ".avif", "image/heic": ".heic",
+	"application/pdf": ".pdf", "application/zip": ".zip", "application/gzip": ".gz",
+	"audio/mpeg": ".mp3", "audio/wav": ".wav", "application/ogg": ".ogg", "video/mp4": ".mp4", "video/webm": ".webm",
+	"text/plain": ".txt", sniff.Binary: ".bin",
 }
 
 var errNoFile = errors.New("bites: FormFile.Open on a FormFile that holds no file; an Opt[FormFile] that was not sent is the zero value")
@@ -125,14 +123,15 @@ type fileSpec struct {
 	elem    reflect.Type // F, the field's file type
 	accept  []string     // lower-cased media types the type allows; nil when any
 	maxSize int64        // most bytes; 0 when the type does not say (MaxBody alone)
-	items   *wire.Items  // a list of files: its type's Items bound, nil when it has none
-	dims    *Dimensions  // pixel bounds of an image; nil when the type does not say
+	items   *wire.Items  // a list of files: its count rule (validate:"max=10"), nil when it has none
+	dims    *pixelBounds // pixel bounds of an image (validate:"width=...,height=..."); nil when none
 	flagOff uintptr      // Opt: where the presence flag is, relative to the section
 	valOff  uintptr      // Opt: where the file is, relative to the section
 	elemSz  uintptr
 }
 
-// isFormFileType reports whether t is FormFile or a struct that embeds one.
+// isFormFileType reports whether t is FormFile or a struct that embeds one, the file types of
+// earlier versions, which a file member now refuses with the tags to write.
 func isFormFileType(t reflect.Type) bool {
 	if t == formFileType {
 		return true
@@ -278,15 +277,12 @@ func (c *compiler) formMaxBody(goPath string, s *textSection) error {
 			if c.cfg.maxBodySet {
 				return nil
 			}
-			if spec.elem == formFileType {
-				return refusalf("%s is a bare FormFile, which has no MaxSize, so the most the route may receive cannot be derived from %s: make it a type that embeds FormFile with a method MaxSize() int64, or give the route or its group MaxBody", f.goPath, goPath)
-			}
-			return refusalf("%s is a %s, which has no MaxSize, so the most the route may receive cannot be derived from %s: give %s a method MaxSize() int64, or give the route or its group MaxBody", f.goPath, typeLabel(spec.elem), goPath, typeLabel(spec.elem))
+			return refusalf("%s is a FormFile with no maxsize, so the most the route may receive cannot be derived from %s: give it validate:\"maxsize=5MiB\" (with accept for the types it takes), or give the route or its group MaxBody", f.goPath, goPath)
 		case spec.kind == fileMany && spec.items == nil:
 			if c.cfg.maxBodySet {
 				return nil
 			}
-			return refusalf("%s is a list of files with no Items method, so how many files it holds, and the most the route may receive, cannot be derived from %s: make it a named slice type with a method Items() (min, max int), or give the route or its group MaxBody", f.goPath, goPath)
+			return refusalf("%s is a list of files with no count, so how many files it holds, and the most the route may receive, cannot be derived from %s: state the most it holds with validate:\"max=4\" on the field, or give the route or its group MaxBody", f.goPath, goPath)
 		case spec.kind == fileMany:
 			if m := int64(spec.items.Max); spec.maxSize > math.MaxInt64/m {
 				add(math.MaxInt64)
@@ -310,22 +306,36 @@ func (c *compiler) formMaxBody(goPath string, s *textSection) error {
 		return nil
 	}
 	if c.cfg.maxBody < total {
-		return refusalf("%s: the route is given MaxBody(%d), but a valid request to this form can be %d bytes (the MaxSize of its files, %d bytes of text by Limits.MaxFormBytes when it has a text field, and %d bytes of framing for each of %d parts by MaxParts): leave MaxBody off the route so it is derived, or give at least MaxBody(%d)", goPath, c.cfg.maxBody, total, c.a.limits.MaxFormBytes, formPartFraming, parts, total)
+		return refusalf("%s: the route is given MaxBody(%d), but a valid request to this form can be %d bytes (the maxsize of its files, %d bytes of text by Limits.MaxFormBytes when it has a text field, and %d bytes of framing for each of %d parts by MaxParts): leave MaxBody off the route so it is derived, or give at least MaxBody(%d)", goPath, c.cfg.maxBody, total, c.a.limits.MaxFormBytes, formPartFraming, parts, total)
 	}
 	return nil
 }
 
-// fileField compiles a field of a multipart Form section that holds files, or reports ok false for a
-// field that is text. A field of a type that cannot hold a file the framework would receive is
-// refused with the sentence of ADR 0044.
-func (c *compiler) fileField(tf textField, t reflect.Type, off uintptr) (textField, bool, error) {
-	bad := func() (textField, bool, error) {
-		msg := tf.goPath + " is a " + strings.ReplaceAll(wire.PublicName(t), "github.com/nevindra/bites.", "bites.") + "; " + fileRefusalTail
-		if foreignFileType(t) {
-			msg += " " + fileHeaderSentence
-		}
-		return tf, true, refusalf("%s", msg)
+// badFileShape is the refusal of ADR 0044 for a Form member at goPath whose type t holds a file
+// in a shape the framework does not receive: a pointer, a map, an array, an Opt of a list.
+func badFileShape(goPath string, t reflect.Type) error {
+	msg := goPath + " is a " + strings.ReplaceAll(wire.PublicName(t), "github.com/nevindra/bites.", "bites.") + "; " + fileRefusalTail
+	if foreignFileType(t) {
+		msg += " " + fileHeaderSentence
 	}
+	return refusalf("%s", msg)
+}
+
+// fileShapeOK reports whether t is a shape a file member may have: a FormFile, an Opt of one or
+// a slice of one.
+func fileShapeOK(t reflect.Type) bool {
+	if pk, elem, _, _ := wire.PresenceOf(t); pk == wire.Optional {
+		return isFormFileType(elem)
+	}
+	return isFormFileType(t) || t.Kind() == reflect.Slice && isFormFileType(t.Elem())
+}
+
+// fileField compiles a member of a multipart Form that holds files, or reports ok false for a
+// member that is text. A member of a type that cannot hold a file the framework would receive is
+// refused with the sentence of ADR 0044, and a struct embedding FormFile with the sentence that
+// gives the tags to write.
+func (c *compiler) fileField(tf textField, t reflect.Type, off uintptr) (textField, bool, error) {
+	bad := func() (textField, bool, error) { return tf, true, badFileShape(tf.goPath, t) }
 	pk, elem, vOff, fOff := wire.PresenceOf(t)
 	spec := &fileSpec{}
 	switch {
@@ -343,24 +353,21 @@ func (c *compiler) fileField(tf textField, t reflect.Type, off uintptr) (textFie
 	case t.Kind() == reflect.Slice && isFormFileType(t.Elem()):
 		spec.kind, spec.elem = fileMany, t.Elem()
 		spec.elemSz = t.Elem().Size()
-		it, has, err := wire.ItemsOf(t)
-		if err != nil {
+		if err := wire.RuleMethodRefusal(t); err != nil {
 			return tf, true, refusalf("%s: %v", tf.goPath, err)
 		}
-		if has && it.Bounded {
-			spec.items = &it
+		if it := tf.rules.Items; it != nil && it.Bounded {
+			spec.items = it
 		}
 	case foreignFileType(t) || holdsFile(t, map[reflect.Type]bool{}):
 		return bad()
 	default:
 		return tf, false, nil
 	}
-	if spec.elem != formFileType {
-		if spec.elem.NumField() != 1 {
-			return tf, true, refusalf("%s is a %s with fields besides the embedded FormFile; a file type is a FormFile or a struct whose only field is an embedded FormFile", tf.goPath, typeLabel(spec.elem))
-		}
+	if err := refuseWrappedFile(tf.goPath, t); err != nil {
+		return tf, true, err
 	}
-	if err := c.fileRules(tf.goPath, spec); err != nil {
+	if err := c.fileRules(tf.goPath, spec, tf.rules.File); err != nil {
 		return tf, true, err
 	}
 	tf.file = spec
@@ -371,6 +378,20 @@ func (c *compiler) fileField(tf textField, t reflect.Type, off uintptr) (textFie
 		tf.listOff, tf.sliceT, tf.elemSize = off, t, spec.elemSz
 	}
 	return tf, true, nil
+}
+
+// refuseWrappedFile refuses a member whose file type is a struct that embeds FormFile (or an Opt or
+// a slice of one), the file types of earlier versions whose rules were methods.
+func refuseWrappedFile(goPath string, t reflect.Type) error {
+	if k, elem, _, _ := wire.PresenceOf(t); k == wire.Optional {
+		t = elem
+	} else if t.Kind() == reflect.Slice {
+		t = t.Elem()
+	}
+	if t == formFileType || !isFormFileType(t) {
+		return nil
+	}
+	return refusalf("%s is a %s, a struct that embeds FormFile, which bites no longer reads: a file member is a bites.FormFile (or an Opt or a slice of one) whose rules are its validate tag, as validate:\"accept=image/png image/jpeg,maxsize=5MiB\", in place of the Accept, MaxSize and Dimensions methods", goPath, typeLabel(t))
 }
 
 // foreignFileType reports a type another framework uses for a file: a []byte, a
@@ -391,53 +412,23 @@ func foreignFileType(t reflect.Type) bool {
 	return false
 }
 
-// fileRules reads Accept and MaxSize of a file type, once, at Registration.
-func (c *compiler) fileRules(goPath string, spec *fileSpec) error {
-	z := reflect.New(spec.elem)
-	name := typeLabel(spec.elem)
-	if m := z.MethodByName("Accept"); m.IsValid() {
-		a, ok := z.Interface().(interface{ Accept() []string })
-		if !ok {
-			return refusalf("%s: %s.Accept is %s; it must be func() []string, the media types the file may have", goPath, name, m.Type())
-		}
-		list := a.Accept()
-		if len(list) == 0 {
-			return refusalf("%s: %s.Accept returns an empty list; an entry is a media type such as image/png or image/*", goPath, name)
-		}
-		for _, e := range list {
-			typ, sub, ok := strings.Cut(strings.ToLower(strings.TrimSpace(e)), "/")
-			if !ok || typ == "" || sub == "" || strings.ContainsAny(typ+sub, " ;,") || typ == "*" || strings.Contains(typ, "*") || (strings.Contains(sub, "*") && sub != "*") {
-				return refusalf("%s: %s.Accept returns %q; an entry is a media type such as image/png or image/*", goPath, name, e)
-			}
-			if (sub == "*" && !sniff.KnownMajor(typ)) || (sub != "*" && !sniff.Known(typ+"/"+sub)) {
-				return refusalf("%s: %s.Accept returns %q; the content of a file is checked, and bites can tell only %s: list one of those (text/plain is any text, such as CSV, JSON or HTML, so check the rest in Validate)", goPath, name, e, strings.Join(sniff.Types, ", "))
-			}
-			spec.accept = append(spec.accept, typ+"/"+sub)
-		}
+// fileRules takes the file rules of a member's validate tag (accept, maxsize, width, height), parsed
+// by wire.ParseFieldRules, once, at Registration. r is nil for a member with no rule tag, which is
+// bounded by the route's MaxBody alone.
+func (c *compiler) fileRules(goPath string, spec *fileSpec, r *wire.FileRules) error {
+	if r == nil {
+		return nil
 	}
-	if m := z.MethodByName("MaxSize"); m.IsValid() {
-		a, ok := z.Interface().(interface{ MaxSize() int64 })
-		if !ok {
-			return refusalf("%s: %s.MaxSize is %s; it must be func() int64, the most bytes of the file", goPath, name, m.Type())
-		}
-		n := a.MaxSize()
-		if n < 1 || (c.cfg.maxBodySet && n > c.cfg.maxBody) {
-			return refusalf("%s: %s.MaxSize returns %d; it is the most bytes of the file, and at most MaxBody", goPath, name, n)
-		}
-		spec.maxSize = n
+	for _, e := range r.Accept {
+		spec.accept = append(spec.accept, strings.ToLower(strings.TrimSpace(e)))
 	}
-	if m := z.MethodByName("Dimensions"); m.IsValid() {
-		a, ok := z.Interface().(interface{ Dimensions() Dimensions })
-		if !ok {
-			return refusalf("%s: %s.Dimensions is %s; it must be func() bites.Dimensions, the pixels an image may have", goPath, name, m.Type())
+	if r.MaxSize > 0 {
+		if c.cfg.maxBodySet && r.MaxSize > c.cfg.maxBody {
+			return refusalf("%s: maxsize is %d bytes, above the route's MaxBody(%d), so a file of that size could never arrive: lower maxsize, or leave MaxBody off the route so it is derived", goPath, r.MaxSize, c.cfg.maxBody)
 		}
-		d := a.Dimensions()
-		if d.MaxWidth < 1 || d.MaxHeight < 1 {
-			return refusalf("%s: %s.Dimensions returns MaxWidth %d and MaxHeight %d; both are the most pixels an image may have, and both are needed because a small file can declare a huge image (a decompression bomb)", goPath, name, d.MaxWidth, d.MaxHeight)
-		}
-		if d.MinWidth < 0 || d.MinHeight < 0 || d.MinWidth > d.MaxWidth || d.MinHeight > d.MaxHeight {
-			return refusalf("%s: %s.Dimensions returns MinWidth %d, MinHeight %d, MaxWidth %d and MaxHeight %d; a minimum is zero or more and at most its maximum", goPath, name, d.MinWidth, d.MinHeight, d.MaxWidth, d.MaxHeight)
-		}
+		spec.maxSize = r.MaxSize
+	}
+	if r.Width != (wire.PixelRange{}) || r.Height != (wire.PixelRange{}) {
 		readable := len(spec.accept) > 0
 		for _, e := range spec.accept {
 			if e != "image/png" && e != "image/jpeg" && e != "image/gif" {
@@ -445,39 +436,28 @@ func (c *compiler) fileRules(goPath string, spec *fileSpec) error {
 			}
 		}
 		if !readable {
-			return refusalf("%s: %s.Dimensions needs %s.Accept to list only image/png, image/jpeg and image/gif, the formats whose size the standard library reads (image/webp is not among them)", goPath, name, name)
+			return refusalf("%s: width and height need accept to list only image/png, image/jpeg and image/gif, the formats whose size the standard library reads (image/webp is not among them)", goPath)
 		}
-		spec.dims = &d
+		b := pixelBounds{minW: r.Width.Min, maxW: r.Width.Max, minH: r.Height.Min, maxH: r.Height.Max}
+		if b.maxW == 0 || b.maxH == 0 {
+			return refusalf("%s: an image's width and height are bounded together, as validate:\"width=64-4096,height=64-4096\": a bound left out is a decompression bomb let in", goPath)
+		}
+		spec.dims = &b
 	}
 	return nil
 }
 
-// Dimensions bounds the pixels of an image in a file field: it is what the method
-// Dimensions() Dimensions of a file type returns (see FormFile). Only the image's header is read
-// for its size, never a pixel, so a small file that declares a huge image (a decompression bomb)
-// is refused before anything is allocated for it.
-//
-// MaxWidth and MaxHeight are required and at least 1: a bound left out is a bomb let in.
-// MinWidth and MinHeight are zero or more, zero being no minimum, and at most their maximum.
-// Dimensions needs Accept to list only image/png, image/jpeg and image/gif.
-type Dimensions struct {
-	// MaxWidth is the most pixels across. Required, at least 1.
-	MaxWidth int
-	// MaxHeight is the most pixels down. Required, at least 1.
-	MaxHeight int
-	// MinWidth is the fewest pixels across; zero is no minimum.
-	MinWidth int
-	// MinHeight is the fewest pixels down; zero is no minimum.
-	MinHeight int
-}
+// pixelBounds is the pixels an image member may have, from its width and height rules.
+type pixelBounds struct{ minW, maxW, minH, maxH int }
 
-// SniffedTypes returns every media type FormFile.Sniffed and SniffMediaType can name, and so every
-// type an Accept may list (and every major type followed by /*), in a slice of the caller's own.
+// SniffedTypes returns every media type FormFile.ContentType and SniffMediaType can name, and so
+// every type an accept rule may list (and every major type followed by /*), in a slice of the
+// caller's own.
 func SniffedTypes() []string { return append([]string(nil), sniff.Types...) }
 
 // SniffMediaType names the media type of the first bytes of r (at most 512 are read) and returns
 // a reader that yields all of r again: the bytes read, then the rest. It is what an Upload handler
-// uses to check a part before it stores it, with the sniffer a FormFile's Accept uses; the type is
+// uses to check a part before it stores it, with the sniffer a FormFile's accept rule uses; the type is
 // one of SniffedTypes.
 //
 //	typ, whole, err := bites.SniffMediaType(part)
@@ -512,7 +492,7 @@ type fileReject struct{ msg string }
 func (e *fileReject) Error() string { return e.msg }
 
 // CheckHead is asked about the first bytes of a file as they arrive (engine.FileChecker): it names
-// the type and refuses one Accept does not list.
+// the type and refuses one the accept rule does not list.
 func (f *fileSpec) CheckHead(head []byte) (string, error) {
 	t := sniff.Detect(head)
 	if f.accept == nil {
@@ -540,14 +520,14 @@ func (f *fileSpec) checkDimensions(u *engine.UploadFile) string {
 	}
 	d := f.dims
 	switch {
-	case cfg.Width > d.MaxWidth:
-		return fmt.Sprintf("the image is %d pixels wide, at most %d are allowed", cfg.Width, d.MaxWidth)
-	case cfg.Height > d.MaxHeight:
-		return fmt.Sprintf("the image is %d pixels high, at most %d are allowed", cfg.Height, d.MaxHeight)
-	case cfg.Width < d.MinWidth:
-		return fmt.Sprintf("the image is %d pixels wide, at least %d are required", cfg.Width, d.MinWidth)
-	case cfg.Height < d.MinHeight:
-		return fmt.Sprintf("the image is %d pixels high, at least %d are required", cfg.Height, d.MinHeight)
+	case cfg.Width > d.maxW:
+		return fmt.Sprintf("the image is %d pixels wide, at most %d are allowed", cfg.Width, d.maxW)
+	case cfg.Height > d.maxH:
+		return fmt.Sprintf("the image is %d pixels high, at most %d are allowed", cfg.Height, d.maxH)
+	case cfg.Width < d.minW:
+		return fmt.Sprintf("the image is %d pixels wide, at least %d are required", cfg.Width, d.minW)
+	case cfg.Height < d.minH:
+		return fmt.Sprintf("the image is %d pixels high, at least %d are required", cfg.Height, d.minH)
 	}
 	return ""
 }
@@ -739,7 +719,7 @@ func (r *mpRun) parts() bool {
 				continue
 			}
 		}
-		r.storeFile(idx, FormFile{Name: f.wire, FileName: str[:len(h.FileName)], ContentType: str[len(h.FileName):], Sniffed: u.Sniffed(), Size: u.Size(), f: u})
+		r.storeFile(idx, FormFile{FileName: str[:len(h.FileName)], DeclaredType: str[len(h.FileName):], ContentType: u.Sniffed(), Size: u.Size(), f: u})
 	}
 }
 

@@ -18,24 +18,20 @@ import (
 // Status is where an order is in its life.
 type Status string
 
-func (Status) Values() []Status { return []Status{"pending", "paid", "shipped", "cancelled"} }
-
 // Item is one line of an order.
 type Item struct {
-	ProductID bites.PositiveInt64
-	Qty       bites.PositiveInt
+	ProductID int64 `validate:"min=1"`
+	Qty       int   `validate:"min=1"`
 }
 
 // Items is 1 to 50 lines.
 type Items []Item
 
-func (Items) Items() (min, max int) { return 1, 50 }
-
 // Order is an order as the wire shows it.
 type Order struct {
 	ID       int64
 	Customer string
-	Status   Status
+	Status   Status `validate:"oneof=pending paid shipped cancelled"`
 	Lines    []OrderLine
 	Invoice  string
 }
@@ -50,7 +46,7 @@ type OrderLine struct {
 // StatusChange is what a subscriber receives.
 type StatusChange struct {
 	OrderID int64
-	Status  Status
+	Status  Status `validate:"oneof=pending paid shipped cancelled"`
 }
 
 // Config is what the orders service needs.
@@ -112,8 +108,8 @@ func (s *Orders) lookup(ctx context.Context, id int64) (float64, bool, error) {
 
 type CreateOrder struct {
 	Body struct {
-		Customer bites.NonEmpty
-		Items    Items
+		Customer string `validate:"min=1"`
+		Items    Items  `validate:"min=1,max=50"`
 	}
 }
 
@@ -125,7 +121,7 @@ func (s *Orders) Create(ctx context.Context, in CreateOrder) (bites.Created[Orde
 		case err != nil:
 			return bites.Created[Order]{}, bites.NewError(http.StatusBadGateway, "catalog is not answering")
 		case !ok:
-			return bites.Created[Order]{}, bites.Invalid(fmt.Sprintf("body.items[%d].product_id", i), "names no product in the catalog")
+			return bites.Created[Order]{}, bites.InvalidAt(fmt.Sprintf("body.items[%d].product_id", i), "names no product in the catalog")
 		}
 		lines = append(lines, OrderLine{ProductID: int64(it.ProductID), Qty: int(it.Qty), Price: price})
 	}
@@ -134,11 +130,11 @@ func (s *Orders) Create(ctx context.Context, in CreateOrder) (bites.Created[Orde
 	s.next++
 	s.orders[o.ID] = o
 	s.mu.Unlock()
-	return bites.CreatedAt(s.show, *o, func(in *GetOrder) { in.Path.ID = o.ID }), nil
+	return bites.CreatedAt(s.show, *o, func(in *GetOrder) { in.ID = o.ID }), nil
 }
 
 type GetOrder struct {
-	Path struct{ ID int64 }
+	ID int64 `path:"id"`
 }
 
 func (s *Orders) get(id int64) (*Order, error) {
@@ -152,7 +148,7 @@ func (s *Orders) get(id int64) (*Order, error) {
 }
 
 func (s *Orders) Get(ctx context.Context, in GetOrder) (Order, error) {
-	o, err := s.get(in.Path.ID)
+	o, err := s.get(in.ID)
 	if err != nil {
 		return Order{}, err
 	}
@@ -162,12 +158,14 @@ func (s *Orders) Get(ctx context.Context, in GetOrder) (Order, error) {
 }
 
 type SetStatus struct {
-	Path struct{ ID int64 }
-	Body struct{ Status Status }
+	ID   int64 `path:"id"`
+	Body struct {
+		Status Status `validate:"oneof=pending paid shipped cancelled"`
+	}
 }
 
 func (s *Orders) SetStatus(ctx context.Context, in SetStatus) (Order, error) {
-	o, err := s.get(in.Path.ID)
+	o, err := s.get(in.ID)
 	if err != nil {
 		return Order{}, err
 	}
@@ -192,14 +190,14 @@ func (s *Orders) SetStatus(ctx context.Context, in SetStatus) (Order, error) {
 // Inbox has no OnMessage: a client that sends anything is closed with
 // bites.CloseUnsupportedData.
 type Watch struct {
-	Path struct{ ID int64 }
+	ID int64 `path:"id"`
 }
 
 func (s *Orders) Watch(ctx context.Context, in Watch, sock *bites.Socket[StatusChange]) (bites.Inbox[StatusChange, struct{}], error) {
-	if _, err := s.get(in.Path.ID); err != nil {
+	if _, err := s.get(in.ID); err != nil {
 		return bites.Inbox[StatusChange, struct{}]{}, err
 	}
-	return bites.Inbox[StatusChange, struct{}]{}, s.watch.Subscribe(strconv.FormatInt(in.Path.ID, 10), sock)
+	return bites.Inbox[StatusChange, struct{}]{}, s.watch.Subscribe(strconv.FormatInt(in.ID, 10), sock)
 }
 
 func (s *Orders) Events(ctx context.Context, in struct{}) (bites.Events[StatusChange], error) {
@@ -230,32 +228,32 @@ func (s *Orders) Events(ctx context.Context, in struct{}) (bites.Events[StatusCh
 }
 
 type UploadInvoice struct {
-	Path struct{ ID int64 }
+	ID   int64 `path:"id"`
 	Body bites.Upload
 }
 
 func (s *Orders) UploadInvoice(ctx context.Context, in UploadInvoice) (bites.NoContent, error) {
-	o, err := s.get(in.Path.ID)
+	o, err := s.get(in.ID)
 	if err != nil {
 		return bites.NoContent{}, err
 	}
 	name := "invoice-" + strconv.FormatInt(o.ID, 10) + ".pdf"
 	found := false
-	err = in.Body.Each(func(part bites.Part) error {
-		if part.Name != "invoice" {
-			return nil
+	for {
+		part, err := in.Body.NextPart()
+		if err == io.EOF {
+			break
 		}
-		f, err := s.cfg.Invoices.Create(name)
 		if err != nil {
-			return err
+			return bites.NoContent{}, err
 		}
-		defer f.Close()
+		if part.Name != "invoice" {
+			continue
+		}
+		if err := s.saveInvoice(name, part); err != nil {
+			return bites.NoContent{}, err
+		}
 		found = true
-		_, err = io.Copy(f, part)
-		return err
-	})
-	if err != nil {
-		return bites.NoContent{}, err
 	}
 	if !found {
 		return bites.NoContent{}, bites.BadRequest("the upload has no part named invoice")
@@ -266,8 +264,19 @@ func (s *Orders) UploadInvoice(ctx context.Context, in UploadInvoice) (bites.NoC
 	return bites.NoContent{}, nil
 }
 
+// saveInvoice writes the part to the invoice store under name.
+func (s *Orders) saveInvoice(name string, part bites.Part) error {
+	f, err := s.cfg.Invoices.Create(name)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = io.Copy(f, part)
+	return err
+}
+
 func (s *Orders) DownloadInvoice(ctx context.Context, in GetOrder) (bites.File, error) {
-	o, err := s.get(in.Path.ID)
+	o, err := s.get(in.ID)
 	if err != nil {
 		return bites.File{}, err
 	}
@@ -284,25 +293,19 @@ func (s *Orders) DownloadInvoice(ctx context.Context, in GetOrder) (bites.File, 
 
 // newApp registers every route; main and the tests both call it.
 func newApp(cfg Config) *bites.App {
-	opts := []bites.Option{
-		bites.WithObserver(bites.AccessLog()),
-		bites.WithHealth(bites.Health{Live: "/livez", Ready: "/readyz"}),
-	}
-	if cfg.Logger != nil {
-		opts = append(opts, bites.WithLogger(cfg.Logger))
-	}
-	app := bites.New(opts...)
+	app := bites.New(bites.Options{Logger: cfg.Logger, Observers: []bites.Observer{bites.AccessLog()}})
 	// Every route states who may call it (ADR 0102). The orders service of this example has no
-	// sign-in, so all of its routes are open, said once; the catalog shows a Policy.
-	app.Public()
+	// sign-in, so all of its routes are on the public Router; the catalog shows a policy.
+	public := app.Public()
+
 	app.Use(bites.RequestID())
 	orders := newOrders(cfg)
-	app.Post("/orders", orders.Create)
-	orders.show = app.Get("/orders/{id}", orders.Get)
-	app.Put("/orders/{id}/status", orders.SetStatus)
-	app.WebSocket("/orders/{id}/ws", orders.Watch)
-	app.Get("/events", orders.Events)
-	app.Post("/orders/{id}/invoice", orders.UploadInvoice, bites.MaxBody(5<<20))
-	app.Get("/orders/{id}/invoice", orders.DownloadInvoice)
+	public.Post("/orders", orders.Create)
+	orders.show = public.Get("/orders/{id}", orders.Get)
+	public.Put("/orders/{id}/status", orders.SetStatus)
+	public.WebSocket("/orders/{id}/ws", orders.Watch)
+	public.Get("/events", orders.Events)
+	public.Post("/orders/{id}/invoice", orders.UploadInvoice, bites.MaxBody(5<<20))
+	public.Get("/orders/{id}/invoice", orders.DownloadInvoice)
 	return app
 }

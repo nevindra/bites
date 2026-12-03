@@ -45,6 +45,7 @@ func product(name, sku string, price float64) any {
 }
 
 func TestTheAppRegisters(t *testing.T) {
+	needsRuleTags(t)
 	start(t)
 }
 
@@ -54,6 +55,7 @@ func create(t *testing.T, srv *bitetest.Server, body any) bitetest.Response {
 }
 
 func TestCreatingAProductAnswers201WithALocation(t *testing.T) {
+	needsRuleTags(t)
 	srv, _ := start(t)
 	resp := create(t, srv, product("Lamp", "LMP-0001", 19.5))
 	if resp.Status != 201 || resp.Get("Location") != "/products/1" {
@@ -66,6 +68,7 @@ func TestCreatingAProductAnswers201WithALocation(t *testing.T) {
 }
 
 func TestABadSkuNameAndPriceAreAll400sNamingTheirFields(t *testing.T) {
+	needsRuleTags(t)
 	srv, _ := start(t)
 	resp := create(t, srv, product("L", "lmp1", 0))
 	if resp.Status != 400 {
@@ -82,6 +85,7 @@ func TestABadSkuNameAndPriceAreAll400sNamingTheirFields(t *testing.T) {
 }
 
 func TestAWriteWithoutATokenIs401(t *testing.T) {
+	needsRuleTags(t)
 	srv, _ := start(t)
 	resp := srv.Do(bitetest.Request{Method: "POST", Target: "/products",
 		JSON: product("Lamp", "LMP-0001", 19.5)})
@@ -91,6 +95,7 @@ func TestAWriteWithoutATokenIs401(t *testing.T) {
 }
 
 func TestAnExpiredTokenIs401InvalidToken(t *testing.T) {
+	needsRuleTags(t)
 	srv, _ := start(t)
 	r := authed(t, "DELETE", "/products/1", nil)
 	r.Header["Authorization"] = []string{"Bearer " + mint(t, time.Now().Add(-time.Hour))}
@@ -101,6 +106,7 @@ func TestAnExpiredTokenIs401InvalidToken(t *testing.T) {
 }
 
 func TestAMissingProductIs404(t *testing.T) {
+	needsRuleTags(t)
 	srv, _ := start(t)
 	resp := srv.Do(bitetest.Request{Method: "GET", Target: "/products/99"})
 	if resp.Status != 404 {
@@ -109,6 +115,7 @@ func TestAMissingProductIs404(t *testing.T) {
 }
 
 func TestAProductIdThatIsNotANumberIsA400NamingPathId(t *testing.T) {
+	needsRuleTags(t)
 	srv, _ := start(t)
 	resp := srv.Do(bitetest.Request{Method: "GET", Target: "/products/abc"})
 	p := bitetest.JSON[problem](t, resp)
@@ -118,6 +125,7 @@ func TestAProductIdThatIsNotANumberIsA400NamingPathId(t *testing.T) {
 }
 
 func TestADuplicateSkuIs409(t *testing.T) {
+	needsRuleTags(t)
 	srv, _ := start(t)
 	body := product("Lamp", "LMP-0001", 19.5)
 	if r := create(t, srv, body); r.Status != 201 {
@@ -129,6 +137,7 @@ func TestADuplicateSkuIs409(t *testing.T) {
 }
 
 func TestListingPagesAndFiltersByName(t *testing.T) {
+	needsRuleTags(t)
 	srv, _ := start(t)
 	for _, b := range []any{
 		product("Desk lamp", "LMP-0001", 10),
@@ -153,6 +162,7 @@ func TestListingPagesAndFiltersByName(t *testing.T) {
 }
 
 func TestUpdatingAndDeletingAProduct(t *testing.T) {
+	needsRuleTags(t)
 	srv, _ := start(t)
 	create(t, srv, product("Lamp", "LMP-0001", 19.5))
 	create(t, srv, product("Chair", "CHR-0001", 30))
@@ -176,6 +186,7 @@ func TestUpdatingAndDeletingAProduct(t *testing.T) {
 }
 
 func TestEveryAnswerCarriesARequestIDAndCORSForAListedOrigin(t *testing.T) {
+	needsRuleTags(t)
 	srv, _ := start(t)
 	resp := srv.Do(bitetest.Request{Method: "GET", Target: "/products", Header: map[string][]string{"Origin": {"http://localhost:5173"}}})
 	if resp.Get("X-Request-ID") == "" || resp.Get("Access-Control-Allow-Origin") != "http://localhost:5173" {
@@ -189,6 +200,7 @@ func TestEveryAnswerCarriesARequestIDAndCORSForAListedOrigin(t *testing.T) {
 }
 
 func TestTheRateLimiterAnswers429WhenTheBurstIsSpent(t *testing.T) {
+	needsRuleTags(t)
 	srv, _ := start(t)
 	var last bitetest.Response
 	for range 150 {
@@ -200,6 +212,7 @@ func TestTheRateLimiterAnswers429WhenTheBurstIsSpent(t *testing.T) {
 }
 
 func TestHealthReadinessTheDocumentAndTheDocsPage(t *testing.T) {
+	needsRuleTags(t)
 	srv, _ := start(t)
 	for _, path := range []string{"/livez", "/readyz", "/openapi.json", "/docs"} {
 		if r := srv.Do(bitetest.Request{Method: "GET", Target: path}); r.Status != 200 {
@@ -215,6 +228,7 @@ func TestHealthReadinessTheDocumentAndTheDocsPage(t *testing.T) {
 var _ = bites.New
 
 func TestATokenWithoutTheWriteScopeReadsTheCatalogAndCannotChangeIt(t *testing.T) {
+	needsRuleTags(t)
 	srv, _ := start(t)
 	tok := jwttest.Token(t, secret, "k1", map[string]any{"sub": "bob", "scope": "read", "exp": time.Now().Add(time.Hour).Unix()})
 	r := srv.Do(bitetest.Request{Method: "POST", Target: "/products", JSON: product("Lamp", "LMP-0001", 19.5),

@@ -47,9 +47,9 @@ func startCron(t *testing.T, start time.Time, spec string, loc *time.Location, f
 	t.Helper()
 	clk := &cronClock{Fake: clock.NewFake(start)}
 	lb, log := cronDebugLog()
-	app := bites.New(bites.WithClock(clk), bites.WithLogger(log))
-	app.Public()
-	app.Service(bites.Cron("job", "CRON_TZ="+loc.String()+" "+spec, fn))
+	app := bites.New(bites.Options{Clock: clk, Logger: log})
+
+	app.Manage(bites.Cron("job", "CRON_TZ="+loc.String()+" "+spec, fn))
 	bitetest.Start(t, app)
 	return clk, lb, app
 }
@@ -154,10 +154,10 @@ func TestACronJobAtARepeatedTimeRunsOnceAndAnHourlyOneRunsTwice(t *testing.T) {
 	var daily, hourly atomic.Int32
 	start := time.Date(2026, 11, 1, 4, 0, 0, 0, time.UTC) // 00:00 EDT
 	clk := &cronClock{Fake: clock.NewFake(start)}
-	app := bites.New(bites.WithClock(clk))
-	app.Public()
-	app.Service(bites.Cron("daily", "CRON_TZ=America/New_York 30 1 * * *", func(context.Context) error { daily.Add(1); return nil }))
-	app.Service(bites.Cron("hourly", "CRON_TZ=America/New_York 30 * * * *", func(context.Context) error { hourly.Add(1); return nil }))
+	app := bites.New(bites.Options{Clock: clk})
+
+	app.Manage(bites.Cron("daily", "CRON_TZ=America/New_York 30 1 * * *", func(context.Context) error { daily.Add(1); return nil }))
+	app.Manage(bites.Cron("hourly", "CRON_TZ=America/New_York 30 * * * *", func(context.Context) error { hourly.Add(1); return nil }))
 	bitetest.Start(t, app)
 	for u := start.Add(30 * time.Minute); !u.After(time.Date(2026, 11, 1, 8, 30, 0, 0, time.UTC)); u = u.Add(time.Hour) {
 		cronAdvanceTo(t, clk, u)
@@ -302,9 +302,9 @@ func TestAShutdownWhileACronRunIsGoingCancelsItsContextAndWaitsForItToReturn(t *
 	var cause atomic.Value
 	start := cronAt("2026-01-01 00:00", time.UTC)
 	clk := &cronClock{Fake: clock.NewFake(start)}
-	app := bites.New(bites.WithClock(clk))
-	app.Public()
-	app.Service(bites.Cron("job", "CRON_TZ=UTC "+"* * * * *", func(ctx context.Context) error {
+	app := bites.New(bites.Options{Clock: clk})
+
+	app.Manage(bites.Cron("job", "CRON_TZ=UTC "+"* * * * *", func(ctx context.Context) error {
 		close(entered)
 		<-ctx.Done()
 		cause.Store(context.Cause(ctx))
@@ -316,7 +316,7 @@ func TestAShutdownWhileACronRunIsGoingCancelsItsContextAndWaitsForItToReturn(t *
 	_ = srv
 	cronAdvanceTo(t, clk, start.Add(time.Minute))
 	svcWithin(t, "the run to start", func() { <-entered })
-	if err := app.Shutdown(shutdownCtx(t)); err != nil {
+	if err := bites.ShutdownForTest(app, shutdownCtx(t)); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
 	select {
@@ -359,9 +359,9 @@ func TestACronTimerOfAnEarlierArmingThatArrivesLateIsIgnoredAndArmsAndLogsNothin
 	start := cronAt("2026-01-01 00:00", time.UTC)
 	clk := &cronCaptureClock{Fake: clock.NewFake(start)}
 	lb, log := cronDebugLog()
-	app := bites.New(bites.WithClock(clk), bites.WithLogger(log))
-	app.Public()
-	app.Service(bites.Cron("job", "CRON_TZ=UTC "+"* * * * *", func(context.Context) error { runs.Add(1); return nil }))
+	app := bites.New(bites.Options{Clock: clk, Logger: log})
+
+	app.Manage(bites.Cron("job", "CRON_TZ=UTC "+"* * * * *", func(context.Context) error { runs.Add(1); return nil }))
 	bitetest.Start(t, app)
 	svcEventually(t, "the timer", func() bool { return len(clk.timers()) == 1 })
 	clk.Advance(time.Minute) // 00:01 runs, and the job arms the timer for 00:02
@@ -387,12 +387,12 @@ func TestACronTimerCallbackThatWasAlreadyStartedWhenTheServiceStoppedStartsNoRun
 	var runs atomic.Int32
 	start := cronAt("2026-01-01 00:00", time.UTC)
 	clk := &cronCaptureClock{Fake: clock.NewFake(start)}
-	app := bites.New(bites.WithClock(clk))
-	app.Public()
-	app.Service(bites.Cron("job", "CRON_TZ=UTC "+"* * * * *", func(context.Context) error { runs.Add(1); return nil }))
+	app := bites.New(bites.Options{Clock: clk})
+
+	app.Manage(bites.Cron("job", "CRON_TZ=UTC "+"* * * * *", func(context.Context) error { runs.Add(1); return nil }))
 	bitetest.Start(t, app)
 	svcEventually(t, "the timer", func() bool { return len(clk.timers()) == 1 })
-	if err := app.Shutdown(shutdownCtx(t)); err != nil {
+	if err := bites.ShutdownForTest(app, shutdownCtx(t)); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
 	clk.Advance(time.Minute) // 00:01: the stopped timer does not fire, the clock is where the callback was due

@@ -96,11 +96,11 @@ func TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageW
 			`limit.NewRate: Name "" is not a name: give the limit a short name such as "login", at most 16 letters, digits, '-' or '_', for its RateLimit headers and the Store to name it by`, false},
 		{"two limit.Rates of one Name, one on the app and one on a route, are refused naming both places", func(a *bites.App) {
 			a.Use(atFirst(limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute})))
-			a.Post("/sign-in", ok[Empty], bites.Use(at(limit.NewRate(limit.RateOptions{Name: "login", Limit: 1, Period: time.Minute}))))
+			a.Public().Post("/sign-in", ok[Empty], bites.Use(at(limit.NewRate(limit.RateOptions{Name: "login", Limit: 1, Period: time.Minute}))))
 		}, `POST /sign-in: limit.Rate "login" is given here and another limit.Rate named "login" at refusal_limit_test.go:%[2]d: a Store keeps a limit's buckets under its Name and the RateLimit headers name it, so the two would share buckets and headers; give each its own Name, or give the one limiter to both scopes to share one limit` + "\n\tregistered at refusal_limit_test.go:%[1]d", true},
 		{"two limit.Concurrency of one Name on two routes are refused naming both places", func(a *bites.App) {
-			a.Get("/a", ok[Empty], bites.Use(atFirst(limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1}))))
-			a.Get("/b", ok[Empty], bites.Use(at(limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1}))))
+			a.Public().Get("/a", ok[Empty], bites.Use(atFirst(limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1}))))
+			a.Public().Get("/b", ok[Empty], bites.Use(at(limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1}))))
 		}, `GET /b: limit.Concurrency "reports" is given here and another limit.Concurrency named "reports" at refusal_limit_test.go:%[2]d: the 503, the log and Stats name a limit by its Name, so the two could not be told apart; give each its own Name, or give the one limiter to both scopes to share one limit` + "\n\tregistered at refusal_limit_test.go:%[1]d", true},
 		{"limit.NewRate with more than a request a nanosecond is refused at construction", func(*bites.App) {
 			limit.NewRate(at(limit.RateOptions{Name: "api", Limit: 2_000_000_000, Period: time.Second}))
@@ -150,12 +150,12 @@ func TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageW
 			"app: Use: middleware 1 is idempotency, declared NotOnApp (it keeps an answer for each route and reads the body with the route's limits, so on the app it has no route to do either): give it to a group or a route with Use", false},
 		{"idempotency on a route that returns a stream is refused", func(a *bites.App) {
 			here()
-			a.Post("/x", streamOut, bites.Use(idempotency.New(idempotency.Options{})))
+			a.Public().Post("/x", streamOut, bites.Use(idempotency.New(idempotency.Options{})))
 		},
 			"POST /x: idempotency is on a route that returns a File or a stream, whose body is written after the middleware has returned, so there is no answer to keep: take idempotency off this route, or return the answer whole", false},
 		{"idempotency on a route that reads an Upload is refused", func(a *bites.App) {
 			here()
-			a.Post("/x", ok[struct{ Body bites.Upload }], bites.MaxBody(1<<20), bites.Use(idempotency.New(idempotency.Options{})))
+			a.Public().Post("/x", ok[struct{ Body bites.Upload }], bites.MaxBody(1<<20), bites.Use(idempotency.New(idempotency.Options{})))
 		},
 			"POST /x: idempotency is on a route whose body is an Upload, a multipart form or a BodyReader, which is read part by part and cannot be compared whole: take idempotency off this route, or have the client create the resource with a JSON request and send the file to it", false},
 		{"limit.NewRate with a bucket that takes more than ten years to refill is refused at construction", func(*bites.App) {

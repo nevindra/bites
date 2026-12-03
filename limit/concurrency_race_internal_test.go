@@ -3,6 +3,7 @@ package limit
 import (
 	"context"
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/internal/servehook"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -36,19 +37,19 @@ type raceRig struct {
 func newRaceRig(t *testing.T, o ConcurrencyOptions, timeout time.Duration) *raceRig {
 	t.Helper()
 	r := &raceRig{fake: clock.NewFake(time.Now()), lim: NewConcurrency(o)}
-	app := bites.New(bites.WithClock(r.fake), bites.WithLogger(quiet()))
-	app.Public()
+	app := bites.New(bites.Options{Clock: r.fake, Logger: quiet()})
+
 	mw := []bites.Middleware{r.lim}
 	if timeout > 0 {
 		mw = []bites.Middleware{bites.Timeout(timeout), r.lim}
 	}
-	app.Get("/r", func(context.Context, GetPlainNoPath) (budgetOut, error) {
+	app.Public().Get("/r", func(context.Context, GetPlainNoPath) (budgetOut, error) {
 		r.entered.Add(1)
 		return budgetOut{}, nil
 	}, bites.Use(mw...))
-	r.ln = memconn.Listen(app.Clock())
-	go app.Serve(r.ln)
-	t.Cleanup(func() { app.Close() })
+	r.ln = memconn.Listen(servehook.Clock(app).(bites.Clock))
+	go app.Serve(context.Background(), r.ln)
+	t.Cleanup(func() { servehook.Close(app) })
 	return r
 }
 

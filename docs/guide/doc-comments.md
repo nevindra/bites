@@ -16,9 +16,9 @@ Comment the fields, and put a `go:generate` line in the package:
 // ListQuery filters and pages a list of posts.
 type ListQuery struct {
 	// Page counts from 1.
-	Page int
+	Page int `query:"page"`
 	// Tag keeps the posts that have it.
-	Tag bites.Opt[string]
+	Tag bites.Opt[string] `query:"tag"`
 }
 ```
 
@@ -37,7 +37,7 @@ The document then has those sentences on the `page` and `tag` parameters. A comm
 
 ## What it describes, and what it tells you
 
-Every named struct type in the package with a documented, exported field gets a method, unexported types included (a Path or Query section is often a type nothing outside the package names), and so do the fields of a same-package struct it embeds. Section types must be named for their fields to be described: `Path struct{ ID int64 }` has no type to hang a method on, so write `Path UserPath` and the generator says so when it meets the anonymous one. A field with `json:"-"` is not on the wire, so a comment on it is reported and left out, because Registration would refuse its description. A type that already has a `Descriptions` method written by hand is left as it is.
+Every named struct type in the package with a documented, exported field gets a method, unexported types included (a struct of query fields embedded in an Input is often a type nothing outside the package names), and so do the fields of a same-package struct it embeds. A struct must be named for its fields to be described: the fields of an anonymous struct have no type to hang a method on, so name it and embed it in the Input, and the generator says so when it meets the anonymous one. A field with `json:"-"` is not on the wire, so a comment on it is reported and left out, because Registration would refuse its description. A type that already has a `Descriptions` method written by hand is left as it is.
 
 Registration still checks the result against the wire. If you rename a field and forget to regenerate, the stale key names a field that no longer exists and the app refuses to start, naming the route and the line. Run `bites-doc -check` in CI to fail the build when the generated file is out of date. [`examples/described`](../../examples/described/described.go) is a package that does all of this, and a test builds its document.
 

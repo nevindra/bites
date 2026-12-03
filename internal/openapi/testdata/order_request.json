@@ -1,12 +1,5 @@
 {
   "components": {
-    "Level": {
-      "enum": [
-        "low",
-        "high"
-      ],
-      "type": "string"
-    },
     "order": {
       "additionalProperties": false,
       "properties": {
@@ -41,7 +34,11 @@
           "type": "array"
         },
         "status": {
-          "$ref": "#/components/schemas/Level"
+          "enum": [
+            "low",
+            "high"
+          ],
+          "type": "string"
         },
         "tags": {
           "additionalProperties": {

@@ -200,7 +200,7 @@ type Options struct {
 	Notify Notifier
 	// Clock is the clock every time of the Queue is read on and its timers run on: a job's run
 	// time, a lease, a back-off, a period, a retention. Give the test's bitetest.Clock (the same one
-	// given to bites.WithClock) to move the queue by advancing it. Nil means the real clock. The
+	// given to bites.Options.Clock) to move the queue by advancing it. Nil means the real clock. The
 	// timeout of an attempt and the waits of Stop are in real time when it is nil.
 	Clock bites.Clock
 	// PollEvery is how often the Service looks for due jobs without a notification, and how often

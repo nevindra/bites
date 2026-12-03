@@ -15,8 +15,8 @@ func csrfApp(t *testing.T, o bites.CSRFOptions) *bitetest.Server {
 	t.Helper()
 	return start(t, func(app *bites.App) {
 		app.Use(bites.CSRF(o))
-		app.Get("/users/{id}", getUser)
-		app.Post("/transfer", func(context.Context, Empty) (struct{}, error) { return struct{}{}, nil })
+		app.Public().Get("/users/{id}", getUser)
+		app.Public().Post("/transfer", func(context.Context, Empty) (struct{}, error) { return struct{}{}, nil })
 	})
 }
 
@@ -145,10 +145,13 @@ func TestACrossSiteFormWithNoCookieIsRefusedAsLoginCSRFAndAJSONOrSameSiteOneIsNo
 
 // ---- one list of origins for CSRF and WebSockets (ADR 0057, ADR 0046) ----
 
-func originsApp(t *testing.T, opts []bites.Option, register func(*bites.App)) *bitetest.Server {
+func originsApp(t *testing.T, o bites.Options, register func(*bites.App)) *bitetest.Server {
 	t.Helper()
-	srv, _, _ := startWS(t, register, opts...)
-	return srv
+	o.Clock, o.Logger = bitetest.NewClock(), quietLog()
+	app := bites.New(o)
+
+	register(app)
+	return bitetest.Start(t, app)
 }
 
 func wsAny(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
@@ -156,10 +159,10 @@ func wsAny(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsM
 }
 
 func TestACSRFWithNoOriginsTakesTheAppsListAndTheAppsWebSocketsUseTheSameOne(t *testing.T) {
-	srv := originsApp(t, []bites.Option{bites.WithAllowOrigins("https://app.example.com", "https://admin.example.com")}, func(app *bites.App) {
+	srv := originsApp(t, bites.Options{WebSocketOrigins: []string{"https://app.example.com", "https://admin.example.com"}}, func(app *bites.App) {
 		app.Use(bites.CSRF(bites.CSRFOptions{}))
-		app.Post("/transfer", func(context.Context, Empty) (struct{}, error) { return struct{}{}, nil })
-		app.WebSocket("/live", wsAny)
+		app.Public().Post("/transfer", func(context.Context, Empty) (struct{}, error) { return struct{}{}, nil })
+		app.Public().WebSocket("/live", wsAny)
 	})
 	for _, org := range []string{"https://app.example.com", "https://admin.example.com"} {
 		if got := srv.Do(transfer("Origin", org)); got.Status != 200 {
@@ -178,10 +181,12 @@ func TestACSRFWithNoOriginsTakesTheAppsListAndTheAppsWebSocketsUseTheSameOne(t *
 }
 
 func TestACSRFWithNoOriginsOnAGroupOrARouteTakesTheAppsListToo(t *testing.T) {
-	srv := originsApp(t, []bites.Option{bites.WithAllowOrigins("https://app.example.com")}, func(app *bites.App) {
+	srv := originsApp(t, bites.Options{WebSocketOrigins: []string{"https://app.example.com"}}, func(app *bites.App) {
 		noop := func(context.Context, Empty) (struct{}, error) { return struct{}{}, nil }
-		app.Group("/g", bites.Use(bites.CSRF(bites.CSRFOptions{}))).Post("/t", noop)
-		app.Post("/r", noop, bites.Use(bites.CSRF(bites.CSRFOptions{})))
+		g := app.Public().Group("/g")
+		g.Use(bites.CSRF(bites.CSRFOptions{}))
+		g.Post("/t", noop)
+		app.Public().Post("/r", noop, bites.Use(bites.CSRF(bites.CSRFOptions{})))
 	})
 	for _, target := range []string{"/g/t", "/r"} {
 		r := transfer("Origin", "https://app.example.com")
@@ -198,11 +203,11 @@ func TestACSRFWithNoOriginsOnAGroupOrARouteTakesTheAppsListToo(t *testing.T) {
 }
 
 func TestACSRFThatListsOriginsOfItsOwnKeepsThemAndTheSocketsKeepTheAppsList(t *testing.T) {
-	srv := originsApp(t, []bites.Option{bites.WithAllowOrigins("https://app.example.com", "https://chat.example.com")}, func(app *bites.App) {
+	srv := originsApp(t, bites.Options{WebSocketOrigins: []string{"https://app.example.com", "https://chat.example.com"}}, func(app *bites.App) {
 		app.Use(bites.CSRF(bites.CSRFOptions{Origins: []string{"https://app.example.com"}}))
-		app.Post("/transfer", func(context.Context, Empty) (struct{}, error) { return struct{}{}, nil })
-		app.WebSocket("/live", wsAny)
-		app.Group("/c", bites.AllowOrigins("https://chat.example.com")).WebSocket("/live", wsAny)
+		app.Public().Post("/transfer", func(context.Context, Empty) (struct{}, error) { return struct{}{}, nil })
+		app.Public().WebSocket("/live", wsAny)
+		app.Public().Group("/c").WebSocket("/live", wsAny, bites.AllowOrigins("https://chat.example.com"))
 	})
 	if got := srv.Do(transfer("Origin", "https://chat.example.com")); got.Status != 403 {
 		t.Errorf("CSRF with its own list: %d", got.Status)
@@ -217,10 +222,10 @@ func TestACSRFThatListsOriginsOfItsOwnKeepsThemAndTheSocketsKeepTheAppsList(t *t
 
 func TestAnAppThatListsOriginsForCSRFAndForSocketsApartKeepsBothAsLongAsTheCSRFListIsWithinTheSocketOne(t *testing.T) {
 	// What an app written before the app's list was shared does: the same two calls, the same answers.
-	srv := originsApp(t, []bites.Option{bites.WithAllowOrigins("https://app.example.com", "https://chat.example.com")}, func(app *bites.App) {
+	srv := originsApp(t, bites.Options{WebSocketOrigins: []string{"https://app.example.com", "https://chat.example.com"}}, func(app *bites.App) {
 		app.Use(bites.CSRF(appOnly))
-		app.Post("/transfer", func(context.Context, Empty) (struct{}, error) { return struct{}{}, nil })
-		app.WebSocket("/live", wsAny)
+		app.Public().Post("/transfer", func(context.Context, Empty) (struct{}, error) { return struct{}{}, nil })
+		app.Public().WebSocket("/live", wsAny)
 	})
 	if got := srv.Do(transfer("Origin", "https://app.example.com")); got.Status != 200 {
 		t.Errorf("CSRF: %d", got.Status)
@@ -232,7 +237,7 @@ func TestAnAppThatListsOriginsForCSRFAndForSocketsApartKeepsBothAsLongAsTheCSRFL
 
 func TestCORSOriginsAreNeverTakenFromTheAppsListAndCORSWithNoneIsStillRefused(t *testing.T) {
 	got := recoverMessage(func() {
-		bites.New(bites.WithAllowOrigins("https://app.example.com")).Use(bites.CORS(bites.CORSOptions{}))
+		bites.New(bites.Options{WebSocketOrigins: []string{"https://app.example.com"}}).Use(bites.CORS(bites.CORSOptions{}))
 	})
 	if !strings.Contains(got, "CORS:") || !strings.Contains(got, "Origins") {
 		t.Errorf("CORS with no origins on an app with a list: %q", got)

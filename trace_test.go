@@ -70,13 +70,17 @@ func TestAChildKeepsTheTraceAndNamesThisSpanAsItsParent(t *testing.T) {
 	}
 }
 
-// traced serves an app with WithTraceContext whose handler reports the trace it sees.
-func traced(t *testing.T, tc bites.TraceContext, opts ...bites.Option) (*bitetest.Server, chan bites.Trace) {
+// traced serves an app with Options.TraceContext whose handler reports the trace it sees.
+func traced(t *testing.T, tc bites.TraceContext, mods ...func(*bites.Options)) (*bitetest.Server, chan bites.Trace) {
 	t.Helper()
 	seen := make(chan bites.Trace, 4)
-	app := bites.New(append([]bites.Option{bites.WithClock(bitetest.NewClock()), bites.WithTraceContext(tc)}, opts...)...)
-	app.Public()
-	app.Get("/t", func(ctx context.Context, _ Empty) (Empty, error) {
+	o := bites.Options{Clock: bitetest.NewClock(), TraceContext: tc}
+	for _, m := range mods {
+		m(&o)
+	}
+	app := bites.New(o)
+
+	app.Public().Get("/t", func(ctx context.Context, _ Empty) (Empty, error) {
 		tr, ok := bites.TraceFrom(ctx)
 		if !ok {
 			tr = bites.Trace{State: "none"}
@@ -88,7 +92,7 @@ func traced(t *testing.T, tc bites.TraceContext, opts ...bites.Option) (*bitetes
 }
 
 func TestARequestWithAValidTraceparentGetsTheCallersTraceAndASpanOfItsOwn(t *testing.T) {
-	srv, seen := traced(t, bites.TraceContext{})
+	srv, seen := traced(t, bites.TraceContext{On: true})
 	c := srv.Dial("203.0.113.9:1")
 	defer c.Close()
 	fmt.Fprint(c, "GET /t HTTP/1.1\r\nHost: x\r\nTraceparent: "+tpValid+"\r\ntracestate: congo=t61rcWkgMzE\r\ntracestate: rojo=00f067aa0ba902b7\r\n\r\n")
@@ -106,7 +110,7 @@ func TestARequestWithAValidTraceparentGetsTheCallersTraceAndASpanOfItsOwn(t *tes
 }
 
 func TestEachRequestOfATraceGetsADifferentSpan(t *testing.T) {
-	srv, seen := traced(t, bites.TraceContext{})
+	srv, seen := traced(t, bites.TraceContext{On: true})
 	srv.Do(bitetestWith("/t", "traceparent", tpValid))
 	srv.Do(bitetestWith("/t", "traceparent", tpValid))
 	a, b := <-seen, <-seen
@@ -116,7 +120,7 @@ func TestEachRequestOfATraceGetsADifferentSpan(t *testing.T) {
 }
 
 func TestAnInvalidOrMissingTraceparentGivesNoTraceUnlessBeginIsSet(t *testing.T) {
-	srv, seen := traced(t, bites.TraceContext{})
+	srv, seen := traced(t, bites.TraceContext{On: true})
 	srv.Do(bitetestWith("/t", "traceparent", "00-bad", "tracestate", "congo=1"))
 	srv.Do(req("GET", "/t"))
 	for range 2 {
@@ -133,7 +137,7 @@ func TestAnInvalidOrMissingTraceparentGivesNoTraceUnlessBeginIsSet(t *testing.T)
 }
 
 func TestTwoTraceparentHeadersAreNotATrace(t *testing.T) {
-	srv, seen := traced(t, bites.TraceContext{})
+	srv, seen := traced(t, bites.TraceContext{On: true})
 	c := srv.Dial("203.0.113.9:1")
 	defer c.Close()
 	fmt.Fprint(c, "GET /t HTTP/1.1\r\nHost: x\r\ntraceparent: "+tpValid+"\r\ntraceparent: "+tpValid+"\r\n\r\n")
@@ -146,7 +150,7 @@ func TestTwoTraceparentHeadersAreNotATrace(t *testing.T) {
 func TestWithoutWithTraceContextARequestHasNoTrace(t *testing.T) {
 	seen := make(chan bool, 1)
 	srv := start(t, func(app *bites.App) {
-		app.Get("/t", func(ctx context.Context, _ Empty) (Empty, error) {
+		app.Public().Get("/t", func(ctx context.Context, _ Empty) (Empty, error) {
 			_, ok := bites.TraceFrom(ctx)
 			seen <- ok
 			return Empty{}, nil
@@ -166,8 +170,8 @@ func TestTheTraceIsSeenByObserversMiddlewareProvidersAndAContextKeptAfterTheRequ
 		tr, _ := bites.TraceFrom(ctx)
 		got <- "end " + tr.ID.String()
 	})
-	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithTraceContext(bites.TraceContext{}), bites.WithObserver(obs))
-	app.Public()
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), TraceContext: bites.TraceContext{On: true}, Observers: []bites.Observer{obs}})
+
 	app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 		tr, _ := bites.TraceFrom(ctx)
 		got <- "middleware " + tr.ID.String()
@@ -178,7 +182,7 @@ func TestTheTraceIsSeenByObserversMiddlewareProvidersAndAContextKeptAfterTheRequ
 		got <- "provider " + tr.ID.String()
 		return spanCtx{tr.Span}, nil
 	})
-	app.Get("/t", func(ctx context.Context, in struct{ S spanCtx }) (Empty, error) {
+	app.Public().Get("/t", func(ctx context.Context, in struct{ S spanCtx }) (Empty, error) {
 		kept <- ctx
 		return Empty{}, nil
 	})
@@ -216,12 +220,15 @@ func TestAnObserverThatSetsTheTraceIsWhatTheHandlerAndTheAccessLogSee(t *testing
 	want := bites.SpanID{9, 9, 9, 9, 9, 9, 9, 9}
 	lbSeen := make(chan bites.Trace, 1)
 	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
-		app.Get("/t", func(ctx context.Context, _ Empty) (Empty, error) {
+		app.Public().Get("/t", func(ctx context.Context, _ Empty) (Empty, error) {
 			tr, _ := bites.TraceFrom(ctx)
 			lbSeen <- tr
 			return Empty{}, nil
 		})
-	}, bites.WithTraceContext(bites.TraceContext{}), bites.WithObserver(bites.AccessLog(), spanSetter{want}))
+	}, func(o *bites.Options) {
+		o.TraceContext = bites.TraceContext{On: true}
+		o.Observers = []bites.Observer{bites.AccessLog(), spanSetter{want}}
+	})
 	srv.Do(bitetestWith("/t", "traceparent", tpValid, "tracestate", "congo=1"))
 	tr := <-lbSeen
 	if tr.Span != want || tr.ID.String() != tpTrace || tr.State != "congo=1" {
@@ -233,7 +240,7 @@ func TestAnObserverThatSetsTheTraceIsWhatTheHandlerAndTheAccessLogSee(t *testing
 }
 
 func TestSetTraceWithAZeroIDRemovesTheTrace(t *testing.T) {
-	srv, seen := traced(t, bites.TraceContext{}, bites.WithObserver(endFuncStart(func(_ context.Context, req bites.Request) {
+	srv, seen := traced(t, bites.TraceContext{On: true}, withObservers(endFuncStart(func(_ context.Context, req bites.Request) {
 		req.SetTrace(bites.Trace{})
 	})))
 	srv.Do(bitetestWith("/t", "traceparent", tpValid))

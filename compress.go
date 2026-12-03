@@ -39,21 +39,16 @@ type Compression struct {
 	Encoders []Encoder
 }
 
-// MinCompressSize is the floor of Compression.MinSize and Gzip.MinSize, and their default.
+// MinCompressSize is the floor of Compression.MinSize, and its default.
 const MinCompressSize = engine.CompressFloor
 
-// WithCompression turns response compression on with the encoders c lists (ADR 0061). It is off
-// without this option or WithGzip, which is this option with gzip alone. New panics when it is
-// given twice or beside WithGzip, for a MinSize below 1 KiB, a nil Encoder, a Coding that is not
-// a lowercase token (or is "identity" or "*"), and a coding listed twice.
-func WithCompression(c Compression) Option {
+// withCompression is the option of Options.Compression: response compression with the encoders c
+// lists (ADR 0061). New panics for a MinSize below 1 KiB, a nil Encoder, a Coding that is not a
+// lowercase token (or is "identity" or "*"), and a coding listed twice.
+func withCompression(c Compression, where string) option {
 	return func(a *App) {
-		where := callerWhere()
-		if a.compressBy != "" {
-			a.refuseCompressTwice("WithCompression", where, "give one Compression that lists every Encoder, in the order the server prefers")
-		}
 		fail := func(format string, args ...any) {
-			panic(&RegistrationError{msg: "WithCompression: " + fmt.Sprintf(format, args...) + "\n\tregistered at " + where})
+			panic(&RegistrationError{msg: "Options.Compression: " + fmt.Sprintf(format, args...) + "\n\tregistered at " + where})
 		}
 		if c.MinSize != 0 && c.MinSize < engine.CompressFloor {
 			fail("Compression.MinSize is %d, which is below the floor of %d bytes: under about 1.2 KiB an answer fits one TCP segment, so compressing it saves bytes and no packets; give %d or more, or zero for the default of 1 KiB", c.MinSize, engine.CompressFloor, engine.CompressFloor)
@@ -76,19 +71,10 @@ func WithCompression(c Compression) Option {
 			}
 			seen[cd] = i
 		}
-		a.compressBy, a.compressWhere = "WithCompression", where
+		a.compressBy, a.compressWhere = "Options.Compression", where
 		a.compress = Compression{MinSize: c.MinSize, Encoders: encs}
 		a.custom["compression"] = true
 	}
-}
-
-// refuseCompressTwice is the refusal of a second compression option, naming both places.
-func (a *App) refuseCompressTwice(fn, where, advice string) {
-	what := "given twice"
-	if a.compressBy != fn {
-		what = "given after " + a.compressBy
-	}
-	panic(&RegistrationError{msg: fn + ": " + what + " (first at " + a.compressWhere + ", again at " + where + "): " + advice})
 }
 
 // compressConfig is what the engine is given: no encoder when compression is off.

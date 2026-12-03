@@ -217,8 +217,8 @@ func TestAHandlerTestAssertsWhatARequestEnqueuedThenRunsItAndSeesItsEffect(t *te
 	})
 	type signup struct{ Body welcome }
 	app := bites.New()
-	app.Public()
-	app.Post("/signup", func(ctx context.Context, in signup) (bites.Created[welcome], error) {
+
+	app.Public().Post("/signup", func(ctx context.Context, in signup) (bites.Created[welcome], error) {
 		_, err := k.Enqueue(ctx, w.pool, in.Body)
 		return bites.Created[welcome]{Body: in.Body, Location: "/signup/1"}, err
 	})

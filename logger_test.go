@@ -15,7 +15,7 @@ import (
 func TestLoggerLinesCarryTheRequestIDAndMethodOfTheAccessRecordAndTheRoute(t *testing.T) {
 	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
 		app.Use(bites.RequestID())
-		app.Get("/users/{id}", func(ctx context.Context, in GetUser) (User, error) {
+		app.Public().Get("/users/{id}", func(ctx context.Context, in GetUser) (User, error) {
 			bites.Logger(ctx).Info("looked up")
 			return User{}, nil
 		})
@@ -43,7 +43,7 @@ func TestLoggerLinesCarryTheRequestIDAndMethodOfTheAccessRecordAndTheRoute(t *te
 
 func TestLoggerLeavesOutTheRequestIDWhenThereIsNone(t *testing.T) {
 	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
-		app.Get("/users/{id}", func(ctx context.Context, in GetUser) (User, error) {
+		app.Public().Get("/users/{id}", func(ctx context.Context, in GetUser) (User, error) {
 			bites.Logger(ctx).Info("looked up")
 			return User{}, nil
 		})
@@ -68,7 +68,7 @@ func TestLoggerOfAContextKeptPastTheRequestStillNamesItsOwnRequest(t *testing.T)
 	kept := map[string]context.Context{}
 	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
 		app.Use(bites.RequestID())
-		app.Get("/users/{id}", func(ctx context.Context, in GetUser) (User, error) {
+		app.Public().Get("/users/{id}", func(ctx context.Context, in GetUser) (User, error) {
 			mu.Lock()
 			kept[bites.RequestIDFrom(ctx)] = ctx
 			mu.Unlock()
@@ -108,11 +108,11 @@ func jsonLines(t *testing.T, lb *logBuf) []map[string]any {
 
 func TestLoggerNamesANonStandardMethodOnARouteWithNoMiddleware(t *testing.T) {
 	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
-		app.Handle("PROPFIND", "/dav/{id}", func(ctx context.Context, in GetUser) (User, error) {
+		app.Public().Handle("PROPFIND", "/dav/{id}", func(ctx context.Context, in GetUser) (User, error) {
 			bites.Logger(ctx).Info("looked up")
 			return User{}, nil
 		})
-	}, bites.WithObserver())
+	}, func(o *bites.Options) { o.Observers = nil })
 	r := srv.Do(bitetest.Request{Method: "PROPFIND", Target: "/dav/1"})
 	if r.Status != 200 {
 		t.Fatalf("%d %s", r.Status, r.Text())

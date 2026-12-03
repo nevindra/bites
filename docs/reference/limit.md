@@ -11,12 +11,12 @@
 perIP := limit.NewRate(limit.RateOptions{Name: "api", Limit: 600, Period: time.Minute, Burst: 100})
 reports := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 4})
 app.Use(perIP)
-app.Get("/reports/year", func(ctx context.Context, in struct{}) (bites.Text, error) {
+app.Public().Get("/reports/year", func(ctx context.Context, in struct{}) (bites.Text, error) {
 	return bites.Text{}, nil
 }, bites.Use(reports))
 ```
 
-**Two limiters of one kind with one `Name` are refused at Registration** when the app is given both (with `App.Use`, `Group.Use`, `Use` on a route, or a `UseEach` function), naming where each was given: a shared `Store` keeps a `Rate`'s buckets under its `Name`, and the 503, the log and `Stats` name a `Concurrency` by its own. The same limiter given twice is one limit, not a clash, and so is one wrapped with `bites.Wrap`. A `Rate` used only through `Allow` is called inside a Provider or a handler, which Registration does not run, so its `Name` cannot be compared: give it a `Name` no other limiter has.
+**Two limiters of one kind with one `Name` are refused at Registration** when the app is given both (with `App.Use`, `Router.Use`, `Use` on a route, or a `UseEach` function), naming where each was given: a shared `Store` keeps a `Rate`'s buckets under its `Name`, and the 503, the log and `Stats` name a `Concurrency` by its own. The same limiter given twice is one limit, not a clash, and so is one wrapped with `bites.Wrap`. A `Rate` used only through `Allow` is called inside a Provider or a handler, which Registration does not run, so its `Name` cannot be compared: give it a `Name` no other limiter has.
 
 Each constructor refuses a configuration that cannot work with a `*bites.RegistrationError` naming the constructor (`limit.NewRate`, `limit.NewConcurrency`), the field and the line it was called from.
 

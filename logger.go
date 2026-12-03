@@ -7,7 +7,7 @@ import (
 	"github.com/nevindra/bites/internal/reqctx"
 )
 
-// Logger returns the app's logger (the one WithLogger gave, else slog.Default() as it was when
+// Logger returns the app's logger (the one Options.Logger gave, else slog.Default() as it was when
 // the app was made) with the attributes of the request ctx belongs to: request_id when a
 // middleware gave the request an id, method, and route, the pattern that matched, when one did.
 // request_id and method are the names of the access log (AccessLog), so a line a handler writes

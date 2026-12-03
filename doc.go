@@ -40,10 +40,10 @@
 // # Around the handler
 //
 // Middleware, Use and the first-party middleware (CORS, RequestID, Timeout) wrap the chain,
-// Observers (WithObserver: AccessLog, NewMetrics, your own) watch each request from its start to
+// Observers (Options.Observers: AccessLog, NewMetrics, your own) watch each request from its start to
 // its real end, groups share a prefix and options, and WebSocket registers a route whose Socket
 // and Inbox carry typed messages, which package realtime fans out. App.OpenAPI serves the API
-// document, WithLimits and the route options bound what a client may send, App.ListenTLS serves TLS, and App.Shutdown drains
+// document, Options.Limits and the route options bound what a client may send, App.ListenTLS serves TLS, and App.Shutdown drains
 // connections. The engine, the router and the JSON codec are in this repository and the core
 // imports the standard library only. Package bitetest runs an App over in-memory connections and
 // a fake Clock, with no port.

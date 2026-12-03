@@ -40,20 +40,20 @@ func TestATypedJSONPOSTBehindPoliciesStillAllocatesTwice(t *testing.T) {
 		name, extra string
 		reg         func(a *App)
 	}{
-		{"a Public route", "", func(a *App) { a.Post("/users/{id}", budgetHandler) }},
-		{"a policy with no dependency", "", func(a *App) { a.Post("/users/{id}", budgetHandler, Policy(anyone)) }},
+		{"a Public route", "", func(a *App) { a.Public().Post("/users/{id}", budgetHandler) }},
+		{"a policy with no dependency", "", func(a *App) { a.Require(Allow(anyone)).Post("/users/{id}", budgetHandler) }},
 		{"a policy that reads the User of BearerAuth, which the Input reads too", "Authorization: Bearer " + token + "\r\n", func(a *App) {
 			a.Provide(bearer)
-			a.Post("/users/{id}", budgetAuthedHandler, Policy(isAda))
+			a.Require(Allow(isAda)).Post("/users/{id}", budgetAuthedHandler)
 		}},
 		{"a policy that reads the User the Input does not read", "Authorization: Bearer " + token + "\r\n", func(a *App) {
 			a.Provide(bearer)
-			a.Post("/users/{id}", budgetHandler, Policy(isAda))
+			a.Require(Allow(isAda)).Post("/users/{id}", budgetHandler)
 		}},
 		{"three policies, a group's and the route's, one reading a Header section", "Authorization: Bearer " + token + "\r\nX-Role: admin\r\n", func(a *App) {
 			a.Provide(bearer)
-			g := a.Group("/users", Policy(anyone), Policy(admin))
-			g.Post("/{id}", budgetAuthedHandler, Policy(isAda))
+			g := a.Require(Allow(anyone), Allow(admin)).Group("/users")
+			g.Require(Allow(isAda)).Post("/{id}", budgetAuthedHandler)
 		}},
 	} {
 		c := memRigWith(t, nil, tc.reg)
@@ -78,8 +78,8 @@ func TestADenialByAPolicyCostsNoMoreThanAForbiddenFromTheHandler(t *testing.T) {
 		c := memRigWith(t, nil, reg)
 		return keepAlive(t, c, postWith("/x", "", "{}"), "HTTP/1.1 403 Forbidden")
 	}
-	byHandler := measure(func(a *App) { a.Post("/x", handlerDenies) })
-	byPolicy := measure(func(a *App) { a.Post("/x", handlerDenies, Policy(deny)) })
+	byHandler := measure(func(a *App) { a.Public().Post("/x", handlerDenies) })
+	byPolicy := measure(func(a *App) { a.Require(Allow(deny)).Post("/x", handlerDenies) })
 	t.Logf("a 403 from the handler: %v allocations; from a policy: %v", byHandler, byPolicy)
 	if byPolicy > byHandler {
 		t.Errorf("a denial by a policy allocates %v, more than the handler's %v", byPolicy, byHandler)

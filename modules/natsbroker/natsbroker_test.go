@@ -703,8 +703,8 @@ func TestAFamilyKeyReachesTheInstanceThatHoldsTheSocketFromAnInstanceThatHoldsNo
 	fa := realtime.NewTopics[frame]("user.", a, realtime.TopicsOptions[frame]{})
 	fb := realtime.NewTopics[frame]("user.", b, realtime.TopicsOptions[frame]{})
 	app := bites.New()
-	app.Public()
-	app.WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[frame]) (bites.Inbox[frame, struct{}], error) {
+
+	app.Public().WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[frame]) (bites.Inbox[frame, struct{}], error) {
 		return bites.Inbox[frame, struct{}]{}, fb.Subscribe("42", s)
 	})
 	c := bitetest.Start(t, app).DialWS(bitetest.WSRequest{Target: "/ws"})

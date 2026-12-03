@@ -55,8 +55,8 @@ func TestAStaticEmbedFSIsServedWithAContentHashETagAndItsIndexForTheBarePrefix(t
 	// fs.Sub of an embed.FS is not an embed.FS, but its files have no times, so both are indexed at
 	// Registration.
 	srv := start(t, func(a *bites.App) {
-		a.Static("/assets", bites.Static{FS: staticEmbed})
-		a.Static("/sub", bites.Static{FS: staticFS(t)})
+		a.Public().Static("/assets", bites.Static{FS: staticEmbed})
+		a.Public().Static("/sub", bites.Static{FS: staticFS(t)})
 	})
 	r := doStatic(t, srv, "/assets/testdata/static/style.css", nil)
 	if r.Status != 200 || r.Text() != "body{}" || r.Get("etag") != embedTag(t, "style.css") || r.Get("last-modified") != "" ||
@@ -90,7 +90,7 @@ func TestATwinIsChosenByTheWeightsOfAcceptEncodingAndCarriesTheOriginalsType(t *
 		if tc.name == "embed" {
 			prefix = "/s/testdata/static/"
 		}
-		srv := start(t, func(a *bites.App) { a.Static("/s", bites.Static{FS: tc.fsys}) })
+		srv := start(t, func(a *bites.App) { a.Public().Static("/s", bites.Static{FS: tc.fsys}) })
 		for _, c := range []struct{ ae, enc, body string }{
 			{"", "", `console.log("hashed")`},
 			{"br, gzip", "br", "BROTLI-BYTES"},
@@ -116,7 +116,7 @@ func TestATwinIsChosenByTheWeightsOfAcceptEncodingAndCarriesTheOriginalsType(t *
 }
 
 func TestATwinIsRangedAndValidatedAsItsOwnRepresentation(t *testing.T) {
-	srv := start(t, func(a *bites.App) { a.Static("/s", bites.Static{FS: staticEmbed}) })
+	srv := start(t, func(a *bites.App) { a.Public().Static("/s", bites.Static{FS: staticEmbed}) })
 	br := map[string]string{"Accept-Encoding": "br", "Range": "bytes=0-5"}
 	r := doStatic(t, srv, "/s/testdata/static/app-3f2a1b9c.js", br)
 	if r.Status != 206 || r.Text() != "BROTLI" || r.Get("content-encoding") != "br" || r.Get("etag") != embedTag(t, "app-3f2a1b9c.js.br") {
@@ -130,7 +130,7 @@ func TestATwinIsRangedAndValidatedAsItsOwnRepresentation(t *testing.T) {
 }
 
 func TestAnImageHasNoVaryAndNoTwinIsLookedFor(t *testing.T) {
-	srv := start(t, func(a *bites.App) { a.Static("/s", bites.Static{FS: staticFS(t)}) })
+	srv := start(t, func(a *bites.App) { a.Public().Static("/s", bites.Static{FS: staticFS(t)}) })
 	r := doStatic(t, srv, "/s/logo.png", map[string]string{"Accept-Encoding": "br"})
 	if r.Status != 200 || r.Get("vary") != "" || r.Get("content-encoding") != "" {
 		t.Fatalf("%d %v", r.Status, r.Header)
@@ -158,7 +158,7 @@ func staticRootDir(t *testing.T) (*os.Root, string) {
 
 func TestAStaticOsRootServesFilesAsTheyAreNowAndEveryForbiddenNameIsTheSame404(t *testing.T) {
 	root, dir := staticRootDir(t)
-	srv := start(t, func(a *bites.App) { a.Static("/static", bites.Static{Root: root, MaxAge: time.Minute}) })
+	srv := start(t, func(a *bites.App) { a.Public().Static("/static", bites.Static{Root: root, MaxAge: time.Minute}) })
 	r := doStatic(t, srv, "/static/plain.txt", nil)
 	if r.Status != 200 || r.Text() != "plain" || r.Get("cache-control") != "max-age=60" || r.Get("etag") == "" || r.Get("last-modified") != "Sun, 01 Mar 2026 00:00:00 GMT" {
 		t.Fatalf("%d %v", r.Status, r.Header)
@@ -191,9 +191,9 @@ func spaApp(t *testing.T) *bitetest.Server {
 		"assets/app-3f2a1b9c.js": {Data: []byte("app()"), ModTime: time.Unix(1700000000, 0)},
 	}
 	return start(t, func(a *bites.App) {
-		a.Get("/api/users/{id}", getUser)
-		a.Get("/healthz", func(context.Context, Empty) (bites.Text, error) { return bites.Text{Body: "ok"}, nil })
-		a.Static("/", bites.Static{FS: mem, Fallback: "index.html"})
+		a.Public().Get("/api/users/{id}", getUser)
+		a.Public().Get("/healthz", func(context.Context, Empty) (bites.Text, error) { return bites.Text{Body: "ok"}, nil })
+		a.Public().Static("/", bites.Static{FS: mem, Fallback: "index.html"})
 	})
 }
 
@@ -235,10 +235,11 @@ func TestTheFallbackAnswersANavigationWithTheIndexAndNeverHidesAnAPI404(t *testi
 func TestAStaticRouteOfAGroupRunsTheGroupsMiddleware(t *testing.T) {
 	var seen string
 	srv := start(t, func(a *bites.App) {
-		g := a.Group("/app", bites.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		g := a.Public().Group("/app")
+		g.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			seen = req.Path()
 			return next.Call(ctx), nil
-		})))
+		}))
 		g.Static("/files", bites.Static{FS: staticFS(t)})
 	})
 	if r := doStatic(t, srv, "/app/files/style.css", nil); r.Status != 200 || r.Text() != "body{}" || seen != "/app/files/style.css" {
@@ -254,7 +255,7 @@ func TestTheDefaultImmutableRuleFindsContentHashesAndNotOrdinaryNames(t *testing
 		for _, n := range append(append([]string{}, yes...), no...) {
 			mem[n] = &fstest.MapFile{Data: []byte("x")}
 		}
-		a.Static("/", bites.Static{FS: mem})
+		a.Public().Static("/", bites.Static{FS: mem})
 	})
 	for _, n := range yes {
 		if r := doStatic(t, srv, "/"+n, nil); r.Get("cache-control") != "max-age=31536000, immutable" {
@@ -270,7 +271,7 @@ func TestTheDefaultImmutableRuleFindsContentHashesAndNotOrdinaryNames(t *testing
 
 func TestAnImmutableRuleOfTheApplicationReplacesTheDefault(t *testing.T) {
 	srv := start(t, func(a *bites.App) {
-		a.Static("/", bites.Static{FS: staticFS(t), Immutable: func(name string) bool { return strings.HasSuffix(name, ".css") }})
+		a.Public().Static("/", bites.Static{FS: staticFS(t), Immutable: func(name string) bool { return strings.HasSuffix(name, ".css") }})
 	})
 	if r := doStatic(t, srv, "/style.css", nil); r.Get("cache-control") != "max-age=31536000, immutable" {
 		t.Fatalf("%v", r.Header)
@@ -282,7 +283,7 @@ func TestAnImmutableRuleOfTheApplicationReplacesTheDefault(t *testing.T) {
 
 func TestATwinThatGoesAwayIsNotServedAndATwinAddedIsFoundWhenItsFileChanges(t *testing.T) {
 	root, dir := staticRootDir(t)
-	srv := start(t, func(a *bites.App) { a.Static("/s", bites.Static{Root: root}) })
+	srv := start(t, func(a *bites.App) { a.Public().Static("/s", bites.Static{Root: root}) })
 	gz := map[string]string{"Accept-Encoding": "gzip"}
 	if r := doStatic(t, srv, "/s/a.css", gz); r.Text() != "GZ" {
 		t.Fatalf("%q", r.Text())

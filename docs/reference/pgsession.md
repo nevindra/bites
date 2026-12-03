@@ -9,7 +9,7 @@
 ```go
 store := pgsession.New(pgsession.Options{DB: pool})
 if err := pgmigrate.Run(ctx, pool, store.Migrations()); err != nil { /* before the app starts */ }
-app.Service(store.Service())
+app.Manage(store.Service())
 logins := bites.NewSessions[Login](bites.SessionOptions{Keys: keys, Store: store})
 ```
 
@@ -77,7 +77,7 @@ Migrations is the schema of this Store's table as the [`migrate.Set`](./migrate.
 func (s *Store) Load(ctx context.Context, id string) ([]byte, bool, error)
 ```
 
-Load returns the data saved for `id`, and false when there is none or it has expired. A row has expired when its `expires` is not after `bites.Now(ctx)`, the application's clock (`WithClock`, `bitetest.Clock`), passed as a parameter: the clock that computed `expires` and that checks the expiry sealed in the cookie ([ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md)) decides, never Postgres's `now()`, so an application on a test clock and a database whose clock drifts do not disagree with the cookie. A ctx that carries no app reads `time.Now()`.
+Load returns the data saved for `id`, and false when there is none or it has expired. A row has expired when its `expires` is not after `bites.Now(ctx)`, the application's clock (`Options.Clock`, `bitetest.Clock`), passed as a parameter: the clock that computed `expires` and that checks the expiry sealed in the cookie ([ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md)) decides, never Postgres's `now()`, so an application on a test clock and a database whose clock drifts do not disagree with the cookie. A ctx that carries no app reads `time.Now()`.
 
 ### `pgsession.Store.Save`
 
@@ -170,4 +170,4 @@ Sweep deletes the rows whose `expires` has passed on `bites.Now(ctx)` (the Servi
 func (s *Store) Service() bites.Service
 ```
 
-Service returns the [`bites.Service`](./app.md) named `pgsession/<table>` (`pgsession/bites_sessions` by default) that sweeps every `SweepEvery`, built on [`bites.Every`](./app.md#every): `app.Service(store.Service())`. `Start` reads the table's version in `bites_migrations` once and returns an error naming `pgmigrate.Run` for a table behind `Migrations`; then the sweeping goes on until `Stop`, which waits for a sweep in progress, and the first sweep is after one `SweepEvery`. A failed sweep is logged at Warn by `Every`, with the app's logger, and tried again at the next tick. `Start` called a second time on a Store that is running returns an error: register one Service per Store. Stores on one table share a name and a sweep, so register the Service of one only (a second is refused at Registration as a name registered twice); Stores on different tables each register their own. Register it after the pool's own Service, if the application has one, so it stops first.
+Service returns the [`bites.Service`](./app.md) named `pgsession/<table>` (`pgsession/bites_sessions` by default) that sweeps every `SweepEvery`, built on [`bites.Every`](./app.md#every): `app.Manage(store.Service())`. `Start` reads the table's version in `bites_migrations` once and returns an error naming `pgmigrate.Run` for a table behind `Migrations`; then the sweeping goes on until `Stop`, which waits for a sweep in progress, and the first sweep is after one `SweepEvery`. A failed sweep is logged at Warn by `Every`, with the app's logger, and tried again at the next tick. `Start` called a second time on a Store that is running returns an error: register one Service per Store. Stores on one table share a name and a sweep, so register the Service of one only (a second is refused at Registration as a name registered twice); Stores on different tables each register their own. Register it after the pool's own Service, if the application has one, so it stops first.

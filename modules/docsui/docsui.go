@@ -66,9 +66,9 @@ type Config struct {
 // panics at the line that called it for a path that is not a plain absolute path, a missing or
 // invalid SpecURL, a version or CDN that could break out of the page, and, like any route, for a
 // path another route already has. Options are the route options of the typed routes, and like
-// every route the page states who may read it (ADR 0102): bites.Public(), or bites.Policy(fn) to
-// keep it private; given here, or on the app.
-func Mount(app *bites.App, path string, cfg Config, opts ...bites.RouteOption) {
+// every route the page states who may read it by the Router it is given (ADR 0102): app.Public(),
+// or app.Require(policy) to keep it private.
+func Mount(r *bites.Router, path string, cfg Config, opts ...bites.RouteOption) {
 	page, script := build(path, cfg, caller())
 	headers := bites.Header{
 		"Content-Security-Policy": {csp(cfg)},
@@ -78,11 +78,11 @@ func Mount(app *bites.App, path string, cfg Config, opts ...bites.RouteOption) {
 	}
 	// The page and its script are not operations of the API they document (ADR 0069).
 	opts = append(opts[:len(opts):len(opts)], bites.Undocumented())
-	app.Get(path, func(context.Context, struct{}) (bites.Bytes, error) {
+	r.Get(path, func(context.Context, struct{}) (bites.Bytes, error) {
 		return bites.Bytes{ContentType: "text/html; charset=utf-8", Body: page, Header: headers}, nil
 	}, opts...)
 	if script != nil {
-		app.Get(strings.TrimSuffix(path, "/")+"/init.js", func(context.Context, struct{}) (bites.Bytes, error) {
+		r.Get(strings.TrimSuffix(path, "/")+"/init.js", func(context.Context, struct{}) (bites.Bytes, error) {
 			return bites.Bytes{ContentType: "text/javascript; charset=utf-8", Body: script, Header: headers}, nil
 		}, opts...)
 	}

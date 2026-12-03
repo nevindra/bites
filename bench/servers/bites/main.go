@@ -25,12 +25,10 @@ import (
 )
 
 type postIn struct {
-	Path  struct{ ID int64 }
-	Query struct {
-		Expand bites.Opt[bool]
-		Page   int
-	}
-	Body struct {
+	ID     int64           `path:"id"`
+	Expand bites.Opt[bool] `query:"expand"`
+	Page   int             `query:"page"`
+	Body   struct {
 		Name  string
 		Email string
 		Age   int
@@ -38,7 +36,7 @@ type postIn struct {
 }
 
 type getIn struct {
-	Path struct{ ID int64 }
+	ID int64 `path:"id"`
 }
 
 var useTLS = flag.Bool("tls", false, "serve TLS with a self-signed ecdsa P-256 certificate made at start-up; default off")
@@ -109,12 +107,10 @@ func callerOf(_ context.Context, _ bites.Request, d struct{ S session }) (caller
 
 type provPostIn struct {
 	Caller caller
-	Path   struct{ ID int64 }
-	Query  struct {
-		Expand bites.Opt[bool]
-		Page   int
-	}
-	Body struct {
+	ID     int64           `path:"id"`
+	Expand bites.Opt[bool] `query:"expand"`
+	Page   int             `query:"page"`
+	Body   struct {
 		Name  string
 		Email string
 		Age   int
@@ -123,30 +119,26 @@ type provPostIn struct {
 
 type provGetIn struct {
 	Caller caller
-	Path   struct{ ID int64 }
+	ID     int64 `path:"id"`
 }
 
 type email string
 
-func (email) Length() (int, int) { return 3, 254 }
-
 type validPostIn struct {
-	Path  struct{ ID bites.PositiveInt64 }
-	Query struct {
-		Expand bites.Opt[bool]
-		Page   bites.PositiveInt
-	}
-	Body struct {
-		Name  bites.NonEmpty
-		Email email
-		Age   bites.PositiveInt
+	ID     int64           `path:"id" validate:"min=1"`
+	Expand bites.Opt[bool] `query:"expand"`
+	Page   int             `query:"page" validate:"min=1"`
+	Body   struct {
+		Name  string `validate:"min=1"`
+		Email email  `validate:"min=3,max=254"`
+		Age   int    `validate:"min=1"`
 	}
 }
 
 func (validPostIn) Validate() error { return nil }
 
 type validGetIn struct {
-	Path struct{ ID bites.PositiveInt64 }
+	ID int64 `path:"id" validate:"min=1"`
 }
 
 func (validGetIn) Validate() error { return nil }
@@ -155,30 +147,31 @@ func main() {
 	flag.Parse()
 	common.StartStats()
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
-	opts := []bites.Option{bites.WithLogger(quiet)}
+	o := bites.Options{Logger: quiet}
 	if v := os.Getenv("BITES_VARIANT"); v == "mw4" || v == "log" {
 		// AccessLog is an Observer (ADR 0051), given at New rather than with Use.
-		opts = append(opts, bites.WithObserver(bites.AccessLog(bites.AccessLogOptions{Logger: quiet})))
+		o.Observers = []bites.Observer{bites.AccessLog(bites.AccessLogOptions{Logger: quiet})}
 	}
-	app := bites.New(opts...)
-	app.Public()
+	app := bites.New(o)
+	public := app.Public()
+
 	mw := routeMiddleware()
 	switch os.Getenv("BITES_VARIANT") {
 	case "prov":
 		app.Provide(sessionOf)
 		app.Provide(callerOf)
-		app.Post("/users/{id}", func(_ context.Context, in provPostIn) (common.Created, error) {
-			return common.Created{ID: in.Path.ID, Name: in.Body.Name, Email: in.Body.Email, Age: in.Body.Age, Page: in.Query.Page}, nil
+		public.Post("/users/{id}", func(_ context.Context, in provPostIn) (common.Created, error) {
+			return common.Created{ID: in.ID, Name: in.Body.Name, Email: in.Body.Email, Age: in.Body.Age, Page: in.Page}, nil
 		}, mw...)
-		app.Get("/users/{id}", func(_ context.Context, in provGetIn) (common.User, error) {
-			return common.User{ID: in.Path.ID, Name: "ada", Email: "ada@example.dev", Age: 36}, nil
+		public.Get("/users/{id}", func(_ context.Context, in provGetIn) (common.User, error) {
+			return common.User{ID: in.ID, Name: "ada", Email: "ada@example.dev", Age: 36}, nil
 		}, mw...)
 	case "valid":
-		app.Post("/users/{id}", func(_ context.Context, in validPostIn) (common.Created, error) {
-			return common.Created{ID: int64(in.Path.ID), Name: string(in.Body.Name), Email: string(in.Body.Email), Age: int(in.Body.Age), Page: int(in.Query.Page)}, nil
+		public.Post("/users/{id}", func(_ context.Context, in validPostIn) (common.Created, error) {
+			return common.Created{ID: int64(in.ID), Name: string(in.Body.Name), Email: string(in.Body.Email), Age: int(in.Body.Age), Page: int(in.Page)}, nil
 		}, mw...)
-		app.Get("/users/{id}", func(_ context.Context, in validGetIn) (common.User, error) {
-			return common.User{ID: int64(in.Path.ID), Name: "ada", Email: "ada@example.dev", Age: 36}, nil
+		public.Get("/users/{id}", func(_ context.Context, in validGetIn) (common.User, error) {
+			return common.User{ID: int64(in.ID), Name: "ada", Email: "ada@example.dev", Age: 36}, nil
 		}, mw...)
 	case "mw4", "cors", "rid", "log", "timeout":
 		v := os.Getenv("BITES_VARIANT")
@@ -193,25 +186,23 @@ func main() {
 		}
 		fallthrough
 	default:
-		app.Post("/users/{id}", func(_ context.Context, in postIn) (common.Created, error) {
-			return common.Created{ID: in.Path.ID, Name: in.Body.Name, Email: in.Body.Email, Age: in.Body.Age, Page: in.Query.Page}, nil
+		public.Post("/users/{id}", func(_ context.Context, in postIn) (common.Created, error) {
+			return common.Created{ID: in.ID, Name: in.Body.Name, Email: in.Body.Email, Age: in.Body.Age, Page: in.Page}, nil
 		}, mw...)
-		app.Get("/users/{id}", func(_ context.Context, in getIn) (common.User, error) {
-			return common.User{ID: in.Path.ID, Name: "ada", Email: "ada@example.dev", Age: 36}, nil
+		public.Get("/users/{id}", func(_ context.Context, in getIn) (common.User, error) {
+			return common.User{ID: in.ID, Name: "ada", Email: "ada@example.dev", Age: 36}, nil
 		}, mw...)
 	}
 	// GET /block: a handler that waits 10 ms (the block experiment).
-	app.Get("/block", func(_ context.Context, _ struct{}) (common.Blocked, error) {
+	public.Get("/block", func(_ context.Context, _ struct{}) (common.Blocked, error) {
 		time.Sleep(common.BlockDelay)
 		return common.Blocked{OK: true}, nil
 	})
+	var opts []bites.ListenOption
 	if *useTLS {
-		if err := app.ListenTLS(*common.Addr, selfSigned()); err != nil {
-			panic(err)
-		}
-		return
+		opts = append(opts, bites.TLS(selfSigned()))
 	}
-	if err := app.Listen(*common.Addr); err != nil {
+	if err := app.ListenAndServe(context.Background(), *common.Addr, opts...); err != nil {
 		panic(err)
 	}
 }

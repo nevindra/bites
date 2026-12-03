@@ -13,7 +13,7 @@ import (
 
 func TestAStatusErrorWithAHeaderCarriesItOnItsProblemAnswer(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Get("/slow", func(context.Context, Empty) (struct{}, error) {
+		app.Public().Get("/slow", func(context.Context, Empty) (struct{}, error) {
 			return struct{}{}, bites.TooManyRequests("slow down").WithHeader("Retry-After", "7").WithHeader("RateLimit", `"default";r=0;t=7`)
 		})
 	})
@@ -29,9 +29,9 @@ func TestWithHeaderLeavesTheOriginalErrorUnchanged(t *testing.T) {
 	a := base.WithHeader("WWW-Authenticate", "Bearer")
 	b := base.WithHeader("X-Other", "1")
 	srv := start(t, func(app *bites.App) {
-		app.Get("/base", func(context.Context, Empty) (struct{}, error) { return struct{}{}, base })
-		app.Get("/a", func(context.Context, Empty) (struct{}, error) { return struct{}{}, a })
-		app.Get("/b", func(context.Context, Empty) (struct{}, error) { return struct{}{}, b })
+		app.Public().Get("/base", func(context.Context, Empty) (struct{}, error) { return struct{}{}, base })
+		app.Public().Get("/a", func(context.Context, Empty) (struct{}, error) { return struct{}{}, a })
+		app.Public().Get("/b", func(context.Context, Empty) (struct{}, error) { return struct{}{}, b })
 	})
 	if r := srv.Do(req("GET", "/base")); r.Get("www-authenticate") != "" || r.Get("x-other") != "" {
 		t.Fatalf("base: %v", r.Header)
@@ -46,7 +46,7 @@ func TestWithHeaderLeavesTheOriginalErrorUnchanged(t *testing.T) {
 
 func TestAStatusErrorHeaderTheEngineOwnsOrThatIsNotATokenIsLeftOutAndLogged(t *testing.T) {
 	srv, lb := startLogged(t, func(app *bites.App) {
-		app.Get("/x", func(context.Context, Empty) (struct{}, error) {
+		app.Public().Get("/x", func(context.Context, Empty) (struct{}, error) {
 			return struct{}{}, bites.Conflict("taken").WithHeader("Content-Type", "text/html").WithHeader("Bad Name", "v").WithHeader("X-Split", "a\r\nSet-Cookie: x=1")
 		})
 	})
@@ -69,11 +69,11 @@ func (e *missingError) HTTPError() *bites.StatusError {
 
 func TestAnErrorTypeThatSaysItsStatusIsAnsweredWithItAndNotWithItsOwnText(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Get("/a", func(context.Context, Empty) (struct{}, error) { return struct{}{}, &missingError{"deal"} })
-		app.Get("/b", func(context.Context, Empty) (struct{}, error) {
+		app.Public().Get("/a", func(context.Context, Empty) (struct{}, error) { return struct{}{}, &missingError{"deal"} })
+		app.Public().Get("/b", func(context.Context, Empty) (struct{}, error) {
 			return struct{}{}, fmt.Errorf("load deal: %w", fmt.Errorf("again: %w", &missingError{"deal"}))
 		})
-		app.Get("/c", func(context.Context, Empty) (struct{}, error) {
+		app.Public().Get("/c", func(context.Context, Empty) (struct{}, error) {
 			return struct{}{}, errors.Join(errors.New("first"), fmt.Errorf("wrapped: %w", &missingError{"deal"}))
 		})
 	})
@@ -84,7 +84,7 @@ func TestAnErrorTypeThatSaysItsStatusIsAnsweredWithItAndNotWithItsOwnText(t *tes
 
 func TestAnErrorChainWithNoStatusAtAllIsStillA500WithNoMessage(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Get("/x", func(context.Context, Empty) (struct{}, error) {
+		app.Public().Get("/x", func(context.Context, Empty) (struct{}, error) {
 			return struct{}{}, fmt.Errorf("load: %w", errors.New("connection refused"))
 		})
 	})
@@ -94,11 +94,11 @@ func TestAnErrorChainWithNoStatusAtAllIsStillA500WithNoMessage(t *testing.T) {
 func TestTheNearerOfAStatusErrorAndAnErrorTypeThatSaysItsStatusDecides(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
 		// The status error is outside the application's error: it was made on purpose, last.
-		app.Get("/outer", func(context.Context, Empty) (struct{}, error) {
+		app.Public().Get("/outer", func(context.Context, Empty) (struct{}, error) {
 			return struct{}{}, fmt.Errorf("%w (cause: %w)", bites.Conflict("someone else did"), &missingError{"deal"})
 		})
 		// The application's error wraps a status error: the outer error is nearer.
-		app.Get("/inner", func(context.Context, Empty) (struct{}, error) {
+		app.Public().Get("/inner", func(context.Context, Empty) (struct{}, error) {
 			return struct{}{}, &wrapsStatus{bites.Conflict("someone else did")}
 		})
 	})
@@ -121,7 +121,7 @@ func (badStatus) HTTPError() *bites.StatusError { return bites.NewError(200, "fi
 
 func TestAnErrorTypeWhoseStatusIsNotAnErrorStatusIsA500AndLogged(t *testing.T) {
 	srv, lb := startLogged(t, func(app *bites.App) {
-		app.Get("/x", func(context.Context, Empty) (struct{}, error) { return struct{}{}, badStatus{} })
+		app.Public().Get("/x", func(context.Context, Empty) (struct{}, error) { return struct{}{}, badStatus{} })
 	})
 	wantProblem(t, srv.Do(req("GET", "/x")), 500, `{"title":"Internal Server Error","status":500}`)
 	if !strings.Contains(lb.String(), "not an error status") {
@@ -152,7 +152,7 @@ func dbMapper(err error) *bites.StatusError {
 }
 
 // startMapped is start with options.
-func startMapped(t *testing.T, register func(app *bites.App), opts ...bites.Option) *bitetest.Server {
+func startMapped(t *testing.T, register func(app *bites.App), opts ...func(*bites.Options)) *bitetest.Server {
 	t.Helper()
 	srv, _ := startLogged(t, register, opts...)
 	return srv
@@ -164,12 +164,12 @@ func failWith(err error) func(context.Context, Empty) (struct{}, error) {
 
 func TestAForeignErrorWrappedWithPercentWIsAnsweredByTheErrorMapper(t *testing.T) {
 	srv, lb := startLogged(t, func(app *bites.App) {
-		app.Get("/dup", failWith(fmt.Errorf("insert order: %w", &dbError{Code: "23505"})))
-		app.Get("/fk", failWith(fmt.Errorf("insert line: %w", fmt.Errorf("tx: %w", &dbError{Code: "23503"}))))
-		app.Get("/none", failWith(fmt.Errorf("load order: %w", errNoRows)))
-		app.Get("/joined", failWith(errors.Join(errors.New("closing rows"), fmt.Errorf("load: %w", errNoRows))))
-		app.Get("/other", failWith(fmt.Errorf("insert: %w", &dbError{Code: "XX000"})))
-	}, bites.WithErrorMapper(dbMapper))
+		app.Public().Get("/dup", failWith(fmt.Errorf("insert order: %w", &dbError{Code: "23505"})))
+		app.Public().Get("/fk", failWith(fmt.Errorf("insert line: %w", fmt.Errorf("tx: %w", &dbError{Code: "23503"}))))
+		app.Public().Get("/none", failWith(fmt.Errorf("load order: %w", errNoRows)))
+		app.Public().Get("/joined", failWith(errors.Join(errors.New("closing rows"), fmt.Errorf("load: %w", errNoRows))))
+		app.Public().Get("/other", failWith(fmt.Errorf("insert: %w", &dbError{Code: "XX000"})))
+	}, func(o *bites.Options) { o.ErrorMapper = dbMapper })
 	wantProblem(t, srv.Do(req("GET", "/dup")), 409, `{"title":"Conflict","status":409,"detail":"already exists","code":"duplicate"}`)
 	wantProblem(t, srv.Do(req("GET", "/fk")), 422, `{"title":"Unprocessable Content","status":422,"detail":"refers to a record that does not exist"}`)
 	wantProblem(t, srv.Do(req("GET", "/none")), 404, `{"title":"Not Found","status":404,"detail":"no such record"}`)
@@ -188,14 +188,16 @@ func TestAnErrorWithAStatusInItsChainIsNeverAskedOfTheErrorMapper(t *testing.T) 
 	asked := 0
 	srv := startMapped(t, func(app *bites.App) {
 		// The application's own answer wraps the foreign error, and the other way round.
-		app.Get("/a", failWith(bites.Forbidden("not yours").With("code", "own")))
-		app.Get("/b", failWith(fmt.Errorf("x: %w", bites.NotFound("no such order"))))
-		app.Get("/c", failWith(fmt.Errorf("x: %w", &missingError{"deal"})))
-		app.Get("/d", failWith(fmt.Errorf("%w: %w", &dbError{Code: "23505"}, bites.BadRequest("bad"))))
-	}, bites.WithErrorMapper(func(err error) *bites.StatusError {
-		asked++
-		return bites.Conflict("mapped")
-	}))
+		app.Public().Get("/a", failWith(bites.Forbidden("not yours").With("code", "own")))
+		app.Public().Get("/b", failWith(fmt.Errorf("x: %w", bites.NotFound("no such order"))))
+		app.Public().Get("/c", failWith(fmt.Errorf("x: %w", &missingError{"deal"})))
+		app.Public().Get("/d", failWith(fmt.Errorf("%w: %w", &dbError{Code: "23505"}, bites.BadRequest("bad"))))
+	}, func(o *bites.Options) {
+		o.ErrorMapper = func(err error) *bites.StatusError {
+			asked++
+			return bites.Conflict("mapped")
+		}
+	})
 	wantProblem(t, srv.Do(req("GET", "/a")), 403, `{"title":"Forbidden","status":403,"detail":"not yours","code":"own"}`)
 	wantProblem(t, srv.Do(req("GET", "/b")), 404, `{"title":"Not Found","status":404,"detail":"no such order"}`)
 	wantProblem(t, srv.Do(req("GET", "/c")), 404, `{"title":"Not Found","status":404,"detail":"deal does not exist"}`)
@@ -207,8 +209,8 @@ func TestAnErrorWithAStatusInItsChainIsNeverAskedOfTheErrorMapper(t *testing.T) 
 
 func TestGoneAnswers410WithTheMessageAsDetail(t *testing.T) {
 	srv := startMapped(t, func(app *bites.App) {
-		app.Get("/invite", failWith(bites.Gone("this invitation was already used")))
-		app.Get("/wrapped", failWith(fmt.Errorf("load invite: %w", bites.Gone("this link expired"))))
+		app.Public().Get("/invite", failWith(bites.Gone("this invitation was already used")))
+		app.Public().Get("/wrapped", failWith(fmt.Errorf("load invite: %w", bites.Gone("this link expired"))))
 	})
 	wantProblem(t, srv.Do(req("GET", "/invite")), 410, `{"title":"Gone","status":410,"detail":"this invitation was already used"}`)
 	wantProblem(t, srv.Do(req("GET", "/wrapped")), 410, `{"title":"Gone","status":410,"detail":"this link expired"}`)
@@ -216,57 +218,35 @@ func TestGoneAnswers410WithTheMessageAsDetail(t *testing.T) {
 
 func TestAProviderAndAMiddlewareErrorAreAnsweredByTheErrorMapper(t *testing.T) {
 	srv := startMapped(t, func(app *bites.App) {
-		app.Get("/mw", func(context.Context, Empty) (struct{}, error) { return struct{}{}, nil },
+		app.Public().Get("/mw", func(context.Context, Empty) (struct{}, error) { return struct{}{}, nil },
 			bites.Use(bites.MiddlewareFunc(func(context.Context, bites.Request, bites.Next) (bites.Response, error) {
 				return bites.Response{}, fmt.Errorf("lookup: %w", errNoRows)
 			})))
-		app.Get("/prov", func(context.Context, struct{ Who Session }) (struct{}, error) { return struct{}{}, nil },
+		app.Public().Get("/prov", func(context.Context, struct{ Who Session }) (struct{}, error) { return struct{}{}, nil },
 			bites.Provide(func(context.Context, bites.Request, struct{}) (Session, error) {
 				return Session{}, fmt.Errorf("session: %w", &dbError{Code: "23505"})
 			}))
-	}, bites.WithErrorMapper(dbMapper))
+	}, func(o *bites.Options) { o.ErrorMapper = dbMapper })
 	wantProblem(t, srv.Do(req("GET", "/mw")), 404, `{"title":"Not Found","status":404,"detail":"no such record"}`)
 	wantProblem(t, srv.Do(req("GET", "/prov")), 409, `{"title":"Conflict","status":409,"detail":"already exists","code":"duplicate"}`)
 }
 
-func TestErrorMappersGivenMoreThanOnceAreAskedInOrderAndTheFirstAnswerWins(t *testing.T) {
-	var order []string
-	first := func(err error) *bites.StatusError {
-		order = append(order, "first")
-		if errors.Is(err, errNoRows) {
-			return bites.NotFound("from the first")
-		}
-		return nil
-	}
-	second := func(err error) *bites.StatusError {
-		order = append(order, "second")
-		return bites.Conflict("from the second")
-	}
-	srv := startMapped(t, func(app *bites.App) {
-		app.Get("/a", failWith(errNoRows))
-		app.Get("/b", failWith(errors.New("anything")))
-	}, bites.WithErrorMapper(first), bites.WithErrorMapper(second))
-	wantProblem(t, srv.Do(req("GET", "/a")), 404, `{"title":"Not Found","status":404,"detail":"from the first"}`)
-	wantProblem(t, srv.Do(req("GET", "/b")), 409, `{"title":"Conflict","status":409,"detail":"from the second"}`)
-	if got := strings.Join(order, ","); got != "first,first,second" {
-		t.Fatalf("asked %s, want first,first,second", got)
-	}
-}
-
 func TestAMappedFiveHundredSendsTheMappersMessageAndIsLoggedWithTheRealError(t *testing.T) {
 	srv, lb := startLogged(t, func(app *bites.App) {
-		app.Get("/x", failWith(fmt.Errorf("pool: %w", &dbError{Code: "57P03"})))
-		app.Get("/bare", failWith(&dbError{Code: "57P03"}))
-	}, bites.WithErrorMapper(func(err error) *bites.StatusError {
-		var db *dbError
-		if errors.As(err, &db) && db.Code == "57P03" {
-			if strings.Contains(err.Error(), "pool") {
-				return bites.ServiceUnavailable("the database is starting, try again").WithHeader("Retry-After", "5")
+		app.Public().Get("/x", failWith(fmt.Errorf("pool: %w", &dbError{Code: "57P03"})))
+		app.Public().Get("/bare", failWith(&dbError{Code: "57P03"}))
+	}, func(o *bites.Options) {
+		o.ErrorMapper = func(err error) *bites.StatusError {
+			var db *dbError
+			if errors.As(err, &db) && db.Code == "57P03" {
+				if strings.Contains(err.Error(), "pool") {
+					return bites.ServiceUnavailable("the database is starting, try again").WithHeader("Retry-After", "5")
+				}
+				return bites.NewError(503, "")
 			}
-			return bites.NewError(503, "")
+			return nil
 		}
-		return nil
-	}))
+	})
 	r := srv.Do(req("GET", "/x"))
 	wantProblem(t, r, 503, `{"title":"Service Unavailable","status":503,"detail":"the database is starting, try again"}`)
 	if r.Get("retry-after") != "5" {
@@ -281,8 +261,10 @@ func TestAMappedFiveHundredSendsTheMappersMessageAndIsLoggedWithTheRealError(t *
 
 func TestAnErrorMapperThatAnswersWithANonErrorStatusIsALoggedFiveHundred(t *testing.T) {
 	for _, status := range []int{0, 200, 302, 399, 600} {
-		srv, lb := startLogged(t, func(app *bites.App) { app.Get("/x", failWith(errNoRows)) },
-			bites.WithErrorMapper(func(error) *bites.StatusError { return bites.NewError(status, "no") }))
+		srv, lb := startLogged(t, func(app *bites.App) { app.Public().Get("/x", failWith(errNoRows)) },
+			func(o *bites.Options) {
+				o.ErrorMapper = func(error) *bites.StatusError { return bites.NewError(status, "no") }
+			})
 		wantProblem(t, srv.Do(req("GET", "/x")), 500, `{"title":"Internal Server Error","status":500}`)
 		if !strings.Contains(lb.String(), "not an error status") || !strings.Contains(lb.String(), "no rows") {
 			t.Fatalf("status %d: not logged with the error:\n%s", status, lb.String())
@@ -292,16 +274,18 @@ func TestAnErrorMapperThatAnswersWithANonErrorStatusIsALoggedFiveHundred(t *test
 
 func TestAnErrorMapperThatPanicsIsRecoveredAndTheErrorIsAnsweredAsUnmapped(t *testing.T) {
 	calls := 0
-	srv, lb := startLogged(t, func(app *bites.App) { app.Get("/x", failWith(errNoRows)) },
-		bites.WithErrorMapper(func(error) *bites.StatusError {
-			calls++
-			panic("mapper bug")
-		}), bites.WithErrorMapper(func(error) *bites.StatusError { calls += 100; return bites.Conflict("never") }))
+	srv, lb := startLogged(t, func(app *bites.App) { app.Public().Get("/x", failWith(errNoRows)) },
+		func(o *bites.Options) {
+			o.ErrorMapper = func(error) *bites.StatusError {
+				calls++
+				panic("mapper bug")
+			}
+		})
 	for range 2 {
 		wantProblem(t, srv.Do(req("GET", "/x")), 500, `{"title":"Internal Server Error","status":500}`)
 	}
 	if calls != 2 {
-		t.Fatalf("calls = %d, want 2: a mapper after the one that panicked must not be asked", calls)
+		t.Fatalf("calls = %d, want 2: the mapper is asked once a request", calls)
 	}
 	if log := lb.String(); !strings.Contains(log, "mapper bug") || !strings.Contains(log, "no rows") {
 		t.Fatalf("the panic and the original error were not both logged:\n%s", log)
@@ -314,9 +298,9 @@ func TestAnErrorMapperIsNeverAskedOnASuccess(t *testing.T) {
 	// (ADR 0049: nobody is waiting, so nothing is answered, mapped or not); no test reaches it.
 	asked := 0
 	srv := startMapped(t, func(app *bites.App) {
-		app.Get("/ok", func(context.Context, Empty) (struct{}, error) { return struct{}{}, nil })
+		app.Public().Get("/ok", func(context.Context, Empty) (struct{}, error) { return struct{}{}, nil })
 	},
-		bites.WithErrorMapper(func(error) *bites.StatusError { asked++; return nil }))
+		func(o *bites.Options) { o.ErrorMapper = func(error) *bites.StatusError { asked++; return nil } })
 	if r := srv.Do(req("GET", "/ok")); r.Status != 200 || asked != 0 {
 		t.Fatalf("%d, asked %d times on a success", r.Status, asked)
 	}
@@ -324,7 +308,9 @@ func TestAnErrorMapperIsNeverAskedOnASuccess(t *testing.T) {
 
 func TestPreconditionFailedIsA412ProblemWithItsMessageAsDetail(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Put("/rooms/{id}", func(context.Context, struct{ Path struct{ ID int64 } }) (bites.NoContent, error) {
+		app.Public().Put("/rooms/{id}", func(context.Context, struct {
+			ID int64 `path:"id"`
+		}) (bites.NoContent, error) {
 			return bites.NoContent{}, bites.PreconditionFailed("the room changed: read it again")
 		})
 	})
@@ -334,13 +320,13 @@ func TestPreconditionFailedIsA412ProblemWithItsMessageAsDetail(t *testing.T) {
 
 func TestPreconditionRequiredIsA428AndAnyRegisteredStatusIsTitledByItsReasonPhrase(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Put("/a", func(context.Context, struct{}) (bites.NoContent, error) {
+		app.Public().Put("/a", func(context.Context, struct{}) (bites.NoContent, error) {
 			return bites.NoContent{}, bites.PreconditionRequired("send If-Match")
 		})
-		app.Put("/b", func(context.Context, struct{}) (bites.NoContent, error) {
+		app.Public().Put("/b", func(context.Context, struct{}) (bites.NoContent, error) {
 			return bites.NoContent{}, bites.NewError(423, "locked by ada")
 		})
-		app.Put("/c", func(context.Context, struct{}) (bites.NoContent, error) {
+		app.Public().Put("/c", func(context.Context, struct{}) (bites.NoContent, error) {
 			return bites.NoContent{}, bites.NewError(499, "odd")
 		})
 	})
@@ -361,7 +347,7 @@ type staleBlocks struct {
 
 func TestAnErrorWithMembersWritesThemWithTheResponseCodecAtTheProblemsTopLevel(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Post("/ops", failWith(bites.WithMembers(bites.Conflict("stale batch"), staleBlocks{
+		app.Public().Post("/ops", failWith(bites.WithMembers(bites.Conflict("stale batch"), staleBlocks{
 			Conflicts: []staleConflict{{ID: "b1", BlockVersion: 3}},
 		})), bites.ErrorStatus[staleBlocks](409))
 	})
@@ -370,21 +356,21 @@ func TestAnErrorWithMembersWritesThemWithTheResponseCodecAtTheProblemsTopLevel(t
 
 func TestAnErrorWithMembersWritesAnOptThatIsSetAsItIsWrittenElsewhere(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Post("/ops", failWith(bites.WithMembers(bites.Conflict("stale"), staleBlocks{Hint: bites.Some("reload")})), bites.ErrorStatus[staleBlocks](409))
+		app.Public().Post("/ops", failWith(bites.WithMembers(bites.Conflict("stale"), staleBlocks{Hint: bites.Some("reload")})), bites.ErrorStatus[staleBlocks](409))
 	})
 	wantProblem(t, srv.Do(req("POST", "/ops")), 409, `{"title":"Conflict","status":409,"detail":"stale","conflicts":[],"hint":"reload"}`)
 }
 
 func TestAMemberGivenWithWithIsWrittenByTheResponseCodecSoAStructHasWireNamesAndAnEmptyOptIsLeftOut(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Get("/x", failWith(bites.Conflict("c").With("first", staleConflict{ID: "a", BlockVersion: 2}).With("note", staleBlocks{})))
+		app.Public().Get("/x", failWith(bites.Conflict("c").With("first", staleConflict{ID: "a", BlockVersion: 2}).With("note", staleBlocks{})))
 	})
 	wantProblem(t, srv.Do(req("GET", "/x")), 409, `{"title":"Conflict","status":409,"detail":"c","first":{"id":"a","block_version":2},"note":{"conflicts":[]}}`)
 }
 
 func TestAMemberGivenWithWithThatNamesAProblemMemberIsLeftOutAndLogged(t *testing.T) {
 	srv, lb := startLogged(t, func(app *bites.App) {
-		app.Get("/x", failWith(bites.Conflict("c").With("request_id", "mine").With("code", "k")))
+		app.Public().Get("/x", failWith(bites.Conflict("c").With("request_id", "mine").With("code", "k")))
 	})
 	wantProblem(t, srv.Do(req("GET", "/x")), 409, `{"title":"Conflict","status":409,"detail":"c","code":"k"}`)
 	if !strings.Contains(lb.String(), "belongs to the problem body") || !strings.Contains(lb.String(), "request_id") {
@@ -394,7 +380,7 @@ func TestAMemberGivenWithWithThatNamesAProblemMemberIsLeftOutAndLogged(t *testin
 
 func TestMembersOfATypeNoRouteStatesAreSentAndLoggedAsOnesTheDocumentLacks(t *testing.T) {
 	srv, lb := startLogged(t, func(app *bites.App) {
-		app.Post("/ops", failWith(bites.WithMembers(bites.Conflict("stale"), staleBlocks{})), bites.ErrorStatuses(409))
+		app.Public().Post("/ops", failWith(bites.WithMembers(bites.Conflict("stale"), staleBlocks{})), bites.ErrorStatuses(409))
 	})
 	wantProblem(t, srv.Do(req("POST", "/ops")), 409, `{"title":"Conflict","status":409,"detail":"stale","conflicts":[]}`)
 	if log := lb.String(); !strings.Contains(log, "ErrorStatus[bites_test.staleBlocks](409)") || !strings.Contains(log, "level=WARN") {
@@ -404,7 +390,7 @@ func TestMembersOfATypeNoRouteStatesAreSentAndLoggedAsOnesTheDocumentLacks(t *te
 
 func TestMembersThatAreNotAStructAreLeftOutAndLoggedAsAnError(t *testing.T) {
 	srv, lb := startLogged(t, func(app *bites.App) {
-		app.Get("/x", failWith(bites.WithMembers(bites.Conflict("c"), 7)))
+		app.Public().Get("/x", failWith(bites.WithMembers(bites.Conflict("c"), 7)))
 	})
 	wantProblem(t, srv.Do(req("GET", "/x")), 409, `{"title":"Conflict","status":409,"detail":"c"}`)
 	if !strings.Contains(lb.String(), "not a struct") {
@@ -414,7 +400,7 @@ func TestMembersThatAreNotAStructAreLeftOutAndLoggedAsAnError(t *testing.T) {
 
 func TestAMemberGivenWithWithUnderANameOfTheMembersTypeIsLeftOutAndLogged(t *testing.T) {
 	srv, lb := startLogged(t, func(app *bites.App) {
-		app.Get("/x", failWith(bites.WithMembers(bites.Conflict("c"), staleBlocks{}).With("conflicts", 1)), bites.ErrorStatus[staleBlocks](409))
+		app.Public().Get("/x", failWith(bites.WithMembers(bites.Conflict("c"), staleBlocks{}).With("conflicts", 1)), bites.ErrorStatus[staleBlocks](409))
 	})
 	wantProblem(t, srv.Do(req("GET", "/x")), 409, `{"title":"Conflict","status":409,"detail":"c","conflicts":[]}`)
 	if !strings.Contains(lb.String(), "has a field of this name") {
@@ -440,7 +426,7 @@ func (maybeError) HTTPError() *bites.StatusError { return nil }
 
 func TestAnErrorTypeThatSaysItsStatusCanSendAHeaderAndAMemberWithIt(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Get("/x", func(context.Context, Empty) (struct{}, error) {
+		app.Public().Get("/x", func(context.Context, Empty) (struct{}, error) {
 			return struct{}{}, fmt.Errorf("work: %w", busyError{"9"})
 		})
 	})
@@ -453,10 +439,10 @@ func TestAnErrorTypeThatSaysItsStatusCanSendAHeaderAndAMemberWithIt(t *testing.T
 
 func TestAnErrorTypeThatReturnsNilFromHTTPErrorLeavesTheWalkToTheErrorItWraps(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Get("/x", func(context.Context, Empty) (struct{}, error) {
+		app.Public().Get("/x", func(context.Context, Empty) (struct{}, error) {
 			return struct{}{}, maybeError{bites.NotFound("no such deal")}
 		})
-		app.Get("/y", func(context.Context, Empty) (struct{}, error) {
+		app.Public().Get("/y", func(context.Context, Empty) (struct{}, error) {
 			return struct{}{}, maybeError{errors.New("boom")}
 		})
 	})

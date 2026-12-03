@@ -18,8 +18,8 @@ import (
 type Empty struct{}
 
 type GetUser struct {
-	Path  struct{ ID int64 }
-	Query struct{ Expand bites.Opt[bool] }
+	ID     int64           `path:"id"`
+	Expand bites.Opt[bool] `query:"expand"`
 }
 
 type User struct {
@@ -29,7 +29,7 @@ type User struct {
 }
 
 func getUser(_ context.Context, in GetUser) (User, error) {
-	return User{ID: in.Path.ID, Name: "Ada", Expand: in.Query.Expand.Or(false)}, nil
+	return User{ID: in.ID, Name: "Ada", Expand: in.Expand.Or(false)}, nil
 }
 
 func req(method, target string) bitetest.Request {
@@ -61,18 +61,18 @@ func (l *logBuf) String() string {
 }
 
 // startWith serves an app whose log lines go to a buffer the test can read, with extra options.
-func startWith(t *testing.T, register func(app *bites.App), opts ...bites.Option) *bitetest.Server {
+func startWith(t *testing.T, register func(app *bites.App), opts ...func(*bites.Options)) *bitetest.Server {
 	t.Helper()
 	srv, _ := startLogged(t, register, opts...)
 	return srv
 }
 
-func startLogged(t *testing.T, register func(app *bites.App), opts ...bites.Option) (*bitetest.Server, *logBuf) {
+func startLogged(t *testing.T, register func(app *bites.App), opts ...func(*bites.Options)) (*bitetest.Server, *logBuf) {
 	t.Helper()
 	lb := &logBuf{}
-	all := append([]bites.Option{bites.WithClock(bitetest.NewClock()), bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil)))}, opts...)
-	app := bites.New(all...)
-	app.Public()
+	all := append([]func(*bites.Options){func(o *bites.Options) { o.Clock = bitetest.NewClock() }, func(o *bites.Options) { o.Logger = slog.New(slog.NewTextHandler(lb, nil)) }}, opts...)
+	app := bites.New(optionsOf(all...))
+
 	register(app)
 	return bitetest.Start(t, app), lb
 }
@@ -123,4 +123,13 @@ func dig(v any, keys ...string) any {
 		v = m[k]
 	}
 	return v
+}
+
+// optionsOf is the Options the functions fs set, in order.
+func optionsOf(fs ...func(*bites.Options)) bites.Options {
+	var o bites.Options
+	for _, f := range fs {
+		f(&o)
+	}
+	return o
 }

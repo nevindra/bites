@@ -18,7 +18,7 @@ import (
 func corsApp(o bites.CORSOptions) func(*bites.App) {
 	return func(app *bites.App) {
 		app.Use(bites.CORS(o))
-		app.Get("/users/{id}", getUser)
+		app.Public().Get("/users/{id}", getUser)
 	}
 }
 
@@ -329,10 +329,10 @@ func TestAWildcardOriginWithCredentialsEchoesTheExactOriginNeverAStar(t *testing
 func TestCORSWithPathsCoversOnlyThoseAndTheRestOfTheAppIsUntouched(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
 		app.Use(bites.CORS(bites.CORSOptions{Origins: []string{"https://app.example.com"}, Methods: []string{"GET", "PUT"}, Paths: []string{"/api"}}))
-		app.Get("/api/users/{id}", getUser)
-		app.Get("/api", getUserRoot)
-		app.Get("/apis", getUserRoot)
-		app.Get("/page", getUserRoot)
+		app.Public().Get("/api/users/{id}", getUser)
+		app.Public().Get("/api", getUserRoot)
+		app.Public().Get("/apis", getUserRoot)
+		app.Public().Get("/page", getUserRoot)
 	})
 	pre := func(target string) bitetest.Response {
 		return srv.Do(from("https://app.example.com", "OPTIONS", target, "Access-Control-Request-Method", "PUT"))
@@ -374,7 +374,7 @@ func TestThe500AfterAPanicCarriesTheCORSHeadersSoABrowserShowsThe500AndTheObserv
 	rec := newRecorder("r", &mu, &log)
 	srv, _, _ := observed(t, rec, func(app *bites.App) {
 		app.Use(bites.CORS(appOrigin))
-		app.Get("/boom", boom)
+		app.Public().Get("/boom", boom)
 	})
 	r := srv.Do(from("http://localhost:5173", "GET", "/boom"))
 	wantProblem(t, r, 500, `{"title":"Internal Server Error","status":500}`)
@@ -396,8 +396,8 @@ func TestThe500AfterAPanicCarriesTheSameCORSHeadersAsAnAnswerWithCredentialsAndE
 	} {
 		srv := start(t, func(app *bites.App) {
 			app.Use(bites.CORS(o))
-			app.Get("/users/{id}", getUser)
-			app.Get("/boom", boom)
+			app.Public().Get("/users/{id}", getUser)
+			app.Public().Get("/boom", boom)
 		})
 		ok := srv.Do(from("https://app.example.com", "GET", "/users/7"))
 		failed := srv.Do(from("https://app.example.com", "GET", "/boom"))
@@ -410,7 +410,7 @@ func TestThe500AfterAPanicCarriesTheSameCORSHeadersAsAnAnswerWithCredentialsAndE
 func TestThe500AfterAPanicGivesADisallowedOriginNoCORSHeadersOnlyVaryOrigin(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
 		app.Use(bites.CORS(appOrigin))
-		app.Get("/boom", boom)
+		app.Public().Get("/boom", boom)
 	})
 	r := srv.Do(from("https://evil.example", "GET", "/boom"))
 	if r.Status != 500 || r.Get("access-control-allow-origin") != "" || r.Get("access-control-allow-credentials") != "" || !hasVary(r, "Origin") {
@@ -421,8 +421,8 @@ func TestThe500AfterAPanicGivesADisallowedOriginNoCORSHeadersOnlyVaryOrigin(t *t
 func TestThe500AfterAPanicOnAKeptConnectionCarriesNoCORSHeaderOfTheRequestBefore(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
 		app.Use(bites.CORS(bites.CORSOptions{Origins: []string{"https://app.example.com"}, Credentials: true, Paths: []string{"/api"}}))
-		app.Get("/api/users/{id}", getUser)
-		app.Get("/page", boom)
+		app.Public().Get("/api/users/{id}", getUser)
+		app.Public().Get("/page", boom)
 	})
 	c := srv.Dial("203.0.113.9:4000")
 	defer c.Close()
@@ -445,7 +445,7 @@ func TestAPanicInAMiddlewareOutsideCORSIsA500WithNoCORSHeadersBecauseNothingWasD
 		app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			panic("outer")
 		}), bites.CORS(appOrigin))
-		app.Get("/users/{id}", getUser)
+		app.Public().Get("/users/{id}", getUser)
 	})
 	r := srv.Do(from("http://localhost:5173", "GET", "/users/7"))
 	if r.Status != 500 || len(corsHeaders(r)) != 0 {
@@ -459,7 +459,7 @@ func TestAPanicOnARouteBehindALimiterAndIdempotencyCarriesTheCORSHeadersAndGives
 	var calls atomic.Int64
 	srv := start(t, func(app *bites.App) {
 		app.Use(bites.CORS(appOrigin))
-		app.Post("/p", func(context.Context, struct{}) (string, error) {
+		app.Public().Post("/p", func(context.Context, struct{}) (string, error) {
 			if calls.Add(1) == 1 {
 				panic("boom")
 			}

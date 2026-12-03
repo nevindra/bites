@@ -4,7 +4,7 @@
 
 **Guide:** [security](../guide/security.md) · **Design:** [security](../design/security.md)
 
-Each is a constructor in the root package that refuses a configuration that cannot work with a `RegistrationError` naming the constructor, the field and the line it was called from ([ADR 0032](../adr/0032-four-first-party-middleware.md)). The client's address and scheme they rely on are [`Request.ClientAddr`](./middleware.md#requestclientaddr) and [`Request.Scheme`](./middleware.md#requestscheme), behind the proxies of [`WithTrustedProxies`](./app.md#withtrustedproxies). A refused request is a problem+json answer like any other, carrying the request id ([errors](./errors.md)).
+Each is a constructor in the root package that refuses a configuration that cannot work with a `RegistrationError` naming the constructor, the field and the line it was called from ([ADR 0032](../adr/0032-four-first-party-middleware.md)). The client's address and scheme they rely on are [`Request.ClientAddr`](./middleware.md#requestclientaddr) and [`Request.Scheme`](./middleware.md#requestscheme), behind the proxies of [`Options.TrustedProxies`](./app.md#trustedproxies). A refused request is a problem+json answer like any other, carrying the request id ([errors](./errors.md)).
 
 The order, outermost first: `RequestID`, `CORS`, `SecurityHeaders`, a [`limit.Rate`](./limit.md#limitrate) by address, `CSRF`; then the auth Providers, which run after every middleware, and where a limit per user is called.
 
@@ -76,7 +76,7 @@ DefaultPermissionsPolicy is the `Permissions-Policy` `SecurityHeaders` sends whe
 type AuthProvider[T, D any] func(ctx context.Context, req Request, deps authDeps[D]) (T, error)
 ```
 
-AuthProvider is a Provider of `T` that reads a credential whose place in the request the framework knows ([ADR 0054](../adr/0054-auth-providers-parse-the-credential-and-the-application-verifies-it.md), [ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)). `BearerAuth`, `BasicAuth`, `APIKeyAuth`, `CustomAuth` and `AnyAuth` return one, and nothing else can, because the type of its `deps` parameter is unexported. Give it to `Provide`, `App.Provide` or `Group.Provide` as any Provider: the API document then states its security scheme and its 401 on every route that runs it, an `Opt[T]` field gets its optional form, and `AnyAuth` takes it as an alternative. `D` is the Provider's own dependencies, `struct{}` for all but a `CustomAuth` Provider that needs other provided types; `AnyAuth` takes only those with `struct{}`, since it calls them with nothing filled. A plain function given to `AnyAuth` is a compile error, not a refusal: give it to `CustomAuth` with the `SecurityScheme` it reads. Name the type when a function returns one: `func tokens() bites.AuthProvider[User, struct{}] { return bites.BearerAuth(verify) }`.
+AuthProvider is a Provider of `T` that reads a credential whose place in the request the framework knows ([ADR 0054](../adr/0054-auth-providers-parse-the-credential-and-the-application-verifies-it.md), [ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)). `BearerAuth`, `BasicAuth`, `APIKeyAuth`, `CustomAuth` and `AnyAuth` return one, and nothing else can, because the type of its `deps` parameter is unexported. Give it to `Provide`, `App.Provide` or `Router.Provide` as any Provider: the API document then states its security scheme and its 401 on every route that runs it, an `Opt[T]` field gets its optional form, and `AnyAuth` takes it as an alternative. `D` is the Provider's own dependencies, `struct{}` for all but a `CustomAuth` Provider that needs other provided types; `AnyAuth` takes only those with `struct{}`, since it calls them with nothing filled. A plain function given to `AnyAuth` is a compile error, not a refusal: give it to `CustomAuth` with the `SecurityScheme` it reads. Name the type when a function returns one: `func tokens() bites.AuthProvider[User, struct{}] { return bites.BearerAuth(verify) }`.
 
 ### `AuthProvider.Call`
 
@@ -154,8 +154,8 @@ It panics when fewer than two Providers are given, one is nil, or two read the s
 ```go
 type Reader struct{ ID string }
 app.Provide(bites.BearerAuth(func(ctx context.Context, token string) (Reader, error) { return Reader{ID: "ada"}, nil }))
-app.Get("/articles/{id}", func(ctx context.Context, in struct {
-	Path   struct{ ID int64 }
+app.Public().Get("/articles/{id}", func(ctx context.Context, in struct {
+	ID     int64 `path:"id"`
 	Reader bites.Opt[Reader]
 }) (bites.Text, error) {
 	if r, ok := in.Reader.Get(); ok {
@@ -206,7 +206,7 @@ SecurityScheme is how a request sends the credential a [`CustomAuth`](#customaut
 | a `Type` it cannot state | `CustomAuth: Type "oauth2" is not a scheme CustomAuth states: give "http", "apiKey", "mutualTLS" or "openIdConnect" (an OAuth 2 access token is Type "http" with Scheme "bearer")` |
 | `"http"` with no `Scheme` | `CustomAuth: Scheme "" is not an HTTP auth scheme: give a token, such as "bearer" or "digest"` |
 | `BearerFormat` for another scheme | `CustomAuth: BearerFormat is given, but Scheme is "basic": a bearer format describes a Bearer token` |
-| a key anywhere but a header, a cookie or the query | `CustomAuth: In "body" is not where an API key is described: give "header", "cookie" or, for a Provider that reads a Query section on a WebSocket or event stream route, "query"` |
+| a key anywhere but a header, a cookie or the query | `CustomAuth: In "body" is not where an API key is described: give "header", "cookie" or, for a Provider that reads a `Query` dependency on a WebSocket or event stream route, "query"` |
 | a key in `Authorization` or `Cookie` | `CustomAuth: Name "Authorization" is not the header of a key: give a header name of its own, such as X-API-Key (Authorization is Type "http", a cookie is In "cookie")` |
 | a cookie name that is not a token | `CustomAuth: Name "my sid" is not a cookie name: use an HTTP token` |
 | a discovery URL that is not absolute | `CustomAuth: OpenIDConnectURL "/.well-known/openid-configuration" is not an absolute URL: give the provider's discovery document, such as https://id.example.com/.well-known/openid-configuration` |
@@ -422,7 +422,7 @@ func CSRF(o CSRFOptions) Middleware
 
 CSRF lets a state-changing request through only when the browser says it came from a listed origin, or, from a client that says nothing, when it carries the token. `GET`, `HEAD`, `OPTIONS` and `TRACE` pass, and one without the token cookie gets it. A request with no `Cookie` header and no Basic credentials passes, except a form's body (`application/x-www-form-urlencoded`, `multipart/form-data` or `text/plain`) with no `Authorization` header, which the browser says came from an origin not listed, is refused even with no cookie, because a page elsewhere could post the attacker's own credentials to a sign-in form and leave the browser signed in to the attacker's account (login CSRF). `Sec-Fetch-Site: same-origin` or `none` passes; `same-site` or `cross-site` passes only with a listed `Origin`. Without `Sec-Fetch-Site`, a listed `Origin` passes and any other (`null` included) is refused. With neither, the `X-CSRF-Token` header must equal the token cookie, compared in constant time. A refused request is a 403 problem+json. A request that passes allocates nothing.
 
-It panics when an origin is `"*"` or not a full origin, the cookie or header name is not a token, or a `__Host-` or `__Secure-` cookie is asked for with `NotSecure`. With no origin of its own it reads the app's list, and is refused when it is given to an app with none, or to one with `WithAllowAnyOrigin()` (below, and [ADR 0057](../adr/0057-csrf-trusts-the-browsers-origin-and-falls-back-to-a-double-submit-token.md)).
+It panics when an origin is `"*"` or not a full origin, the cookie or header name is not a token, or a `__Host-` or `__Secure-` cookie is asked for with `NotSecure`. With no origin of its own it reads the app's list, and is refused when it is given to an app with none, or to one with `Options.AnyWebSocketOrigin` (below, and [ADR 0057](../adr/0057-csrf-trusts-the-browsers-origin-and-falls-back-to-a-double-submit-token.md)).
 
 An operation behind it whose method is not `GET`, `HEAD`, `OPTIONS` or `TRACE` has a 403 in the API document ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)).
 
@@ -439,7 +439,7 @@ type CSRFOptions struct {
 }
 ```
 
-CSRFOptions configures `CSRF`. `Origins` are full origins, the app's own included, matched exactly as CORS matches them and compared with `Origin`, never with `Host`. Empty means the app's list, the origins given to [`WithAllowOrigins`](./websocket.md#withalloworigins), so an app with forms and sockets names its pages once; the middleware reads them when a request arrives, and is refused when it is given to the app (`App.Use`, or a group's or a route's `Use`), not in `CSRF`,  when the app has no list (`CSRF: Origins is empty and the app has no list to take them from: ...`) or its list is `WithAllowAnyOrigin()`. A list given here is the middleware's own and is not compared with the app's. CORS's `Origins` do not default to the app's list, because they name a different trust. `Cookie` is `__Host-csrf` when empty (`csrf` with `NotSecure`); the cookie is not `HttpOnly`, because the page's script reads it and sends it back in `Header`, `X-CSRF-Token` when empty.
+CSRFOptions configures `CSRF`. `Origins` are full origins, the app's own included, matched exactly as CORS matches them and compared with `Origin`, never with `Host`. Empty means the app's list, the origins given to [`Options.WebSocketOrigins`](./websocket.md#optionswebsocketorigins), so an app with forms and sockets names its pages once; the middleware reads them when a request arrives, and is refused when it is given to the app (`App.Use`, or a group's or a route's `Use`), not in `CSRF`,  when the app has no list (`CSRF: Origins is empty and the app has no list to take them from: ...`) or its list is `Options.AnyWebSocketOrigin`. A list given here is the middleware's own and is not compared with the app's. CORS's `Origins` do not default to the app's list, because they name a different trust. `Cookie` is `__Host-csrf` when empty (`csrf` with `NotSecure`); the cookie is not `HttpOnly`, because the page's script reads it and sends it back in `Header`, `X-CSRF-Token` when empty.
 
 ## Signed URLs
 
@@ -496,20 +496,22 @@ Guide: [signed links](../guide/security.md#signed-links). Decision: [ADR 0107](.
 func SignedBy(s *Signer) RouteOption
 ```
 
-SignedBy checks the signature of every request to this route, or to every route of this group, before the Input is decoded and before any middleware or Provider given after it. A request with no `expires` or no `signature`, a repeated one, a malformed one, or a signature no key of `s` made for its method, path and query is a **403** problem+json; one whose signature is good and whose expiry has passed is a **410** that says when it expired. The expiry is read on the app's clock ([`WithClock`](./app.md#withclock)), so a test moves it with `bitetest.Clock`. The 403 does not say which part was wrong, and a forged signature is never answered 410.
+SignedBy checks the signature of every request to this route, or to every route of this group, before the Input is decoded and before any middleware or Provider given after it. A request with no `expires` or no `signature`, a repeated one, a malformed one, or a signature no key of `s` made for its method, path and query is a **403** problem+json; one whose signature is good and whose expiry has passed is a **410** that says when it expired. The expiry is read on the app's clock ([`Options.Clock`](./app.md#options)), so a test moves it with `bitetest.Clock`. The 403 does not say which part was wrong, and a forged signature is never answered 410.
 
-The two parameters are the framework's: a Query section or a Provider that reads `expires` or `signature` on the route is refused, and [`RejectUnknownQueryKeys`](./input.md#rejectunknownquerykeys) lets them through. The API document lists them as required query parameters and states 403 and 410; an `ErrorStatus` for either is refused. It works on a WebSocket handshake and on a `Static` route. A request that passes allocates nothing.
+The two parameters are the framework's: a `query` field or a Provider that reads `expires` or `signature` on the route is refused, and [`RejectUnknownQueryKeys`](./input.md#rejectunknownquerykeys) lets them through. The API document lists them as required query parameters and states 403 and 410; an `ErrorStatus` for either is refused. It works on a WebSocket handshake and on a `Static` route. A request that passes allocates nothing.
 
 It is refused when `s` is nil or has no key, and when the route is given it twice, directly or through a group: a route has one `Signer`, and a route whose links come from two keys gives that `Signer` both.
 
 <!-- compiles: decls -->
 ```go
-type downloadIn struct{ Path struct{ ID int64 } }
+type downloadIn struct {
+	ID int64 `path:"id"`
+}
 
 func download(ctx context.Context, in downloadIn) (string, error) { return "the file", nil }
 
 func downloads(app *bites.App, signer *bites.Signer) {
-	app.Get("/files/{id}", download, bites.SignedBy(signer))
+	app.Public().Get("/files/{id}", download, bites.SignedBy(signer))
 }
 
 func link(signer *bites.Signer, id int64) (string, error) {

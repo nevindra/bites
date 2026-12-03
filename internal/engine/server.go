@@ -442,7 +442,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		// context's half cut says so and what to change.
 		if win < asked {
 			s.o.Logger.Warn("bites: shutdown: WebSocket Close 1001 spread cut short by half of what is left of Shutdown's context",
-				"sockets", len(sockets), "window", win, "asked", asked, "fix", "give Shutdown a longer context, or WithGoAwaySpread a shorter window")
+				"sockets", len(sockets), "window", win, "asked", asked, "fix", "give Shutdown a longer context, or Options.GoAwaySpread a shorter window")
 		} else {
 			s.o.Logger.Info("bites: shutdown: WebSocket Close 1001 spread", "sockets", len(sockets), "window", win, "asked", asked)
 		}

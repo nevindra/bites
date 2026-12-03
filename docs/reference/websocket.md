@@ -6,7 +6,7 @@
 
 Broadcasting to many sockets and event readers, and closing the sockets of one User, are in [realtime](./realtime.md).
 
-A WebSocket route is typed like an HTTP route, and so are its messages ([ADR 0036](../adr/0036-websocket-routes-are-typed-like-http-routes.md)). Its handler is `func(ctx context.Context, in In, s *Socket[Out]) (Inbox[Out, Msg], error)`. The upgrade request is an HTTP request: the Input is decoded and checked exactly as an HTTP route's is (its Sections, its Providers, `Validate`, the refusals at Registration and the 400 policy), and the middleware around the route runs, all before the 101 and after the Origin check, so a request that would be refused is never upgraded. An error the handler returns before the Inbox is the answer in place of the upgrade, and the Socket it was given is dead. The returned Inbox carries the functions the engine calls with the socket's messages and its close; there is no `Read` for user code, because the engine owns the read loop and an idle socket holds no goroutine ([ADR 0035](../adr/0035-websockets-are-message-handlers-with-no-user-read-loop.md)).
+A WebSocket route is typed like an HTTP route, and so are its messages ([ADR 0036](../adr/0036-websocket-routes-are-typed-like-http-routes.md)). Its handler is `func(ctx context.Context, in In, s *Socket[Out]) (Inbox[Out, Msg], error)`. The upgrade request is an HTTP request: the Input is decoded and checked exactly as an HTTP route's is (its tagged fields, its Providers, `Validate`, the refusals at Registration and the 400 policy), and the middleware around the route runs, all before the 101 and after the Origin check, so a request that would be refused is never upgraded. An error the handler returns before the Inbox is the answer in place of the upgrade, and the Socket it was given is dead. The returned Inbox carries the functions the engine calls with the socket's messages and its close; there is no `Read` for user code, because the engine owns the read loop and an idle socket holds no goroutine ([ADR 0035](../adr/0035-websockets-are-message-handlers-with-no-user-read-loop.md)).
 
 Messages: `Msg` is a struct, slice or map (decoded from the JSON of each text message), `[]byte` (the bytes of a text or binary frame, copied), or `Raw[T]` (decoded, with the exact bytes kept). `Out` is any type JSON can write, sent as a text frame, or `[]byte`, sent as a binary frame. Any `Msg` other than `[]byte` answers a binary frame with a close of [`CloseUnsupportedData`](#closeunsupporteddata) (1003).
 
@@ -19,9 +19,9 @@ What Registration refuses (rows of the refusal table, after the label `WebSocket
 | Mistake | Reason in the message |
 |---|---|
 | a nil handler | `the handler is nil` |
-| a wildcard and no `Path` section | `the pattern has {id}, but Empty has no Path section` |
+| a wildcard and no `path` field | `the pattern has {id}, but Empty has no path field` |
 | an Input with a `Body` | `BodyOnGet.Body is a Body section, but a GET route has no request body` |
-| an Input field no Provider covers | `WithAuth.Auth is not a section (Path, Query, Header, Cookie, Form or Body), and no Provider of string covers this route` |
+| an untagged Input field no Provider covers | `WithAuth.Auth is not a section (Path, Query, Header, Cookie, Form or Body), and no Provider of string covers this route` |
 | a Socket that sends a status wrapper | `the handler's Socket sends OK[...], one of the framework's response types; a WebSocket message is a plain value, written as JSON (or []byte, written as a binary frame), and has no status or headers` |
 | an `Out` that cannot be written as JSON | `the Socket's message type cannot be written as JSON: chan int: a field of kind chan cannot be encoded` |
 | a `Msg` that is a number or other scalar | `the Inbox's message type is int; a message is a struct, slice or map (read as JSON), []byte or Raw[T]` |
@@ -29,7 +29,7 @@ What Registration refuses (rows of the refusal table, after the label `WebSocket
 | a `Msg` JSON cannot decode into | `the Inbox's message type cannot be read from JSON: struct { C chan int }.C: a field of kind chan cannot be decoded` |
 | `Returns` | `Returns lists the answers of a handler that returns an interface, but a WebSocket handler returns an Inbox and answers 101: its messages are the Socket's and the Inbox's types` |
 | `MediaType` or `SendsHeader` | `SendsHeader states what a handler's answer sends, but a WebSocket route answers 101 with no body, and its messages are the Socket's type` |
-| `WithGoAwaySpread` of zero or below, or given twice | `WithGoAwaySpread: the window is 0s, which is not a window: give a positive duration such as 10*time.Second, or leave the option out for the default of 3s` |
+| `Options.GoAwaySpread` below zero | `Options.GoAwaySpread: the window is -1s, which is not a window: give a positive duration such as 10*time.Second, or zero for the default of 3s` |
 | `MaxMessage` of zero or below | `MaxMessage(0) is not a limit: it must be a positive number of bytes` |
 | `MaxMessage` above the reassembly budget | `MaxMessage is 134217728 bytes, above the app's reassembly budget of 67108864 bytes (Limits.ReassemblyBudget), so a message of that size could never be assembled: lower MaxMessage or raise the budget` |
 
@@ -39,7 +39,7 @@ The origin refusals are under [`AllowOrigins`](#alloworigins).
 
 ```go
 type JoinRoom struct {
-	Path struct{ ID int64 }
+	ID int64 `path:"id"`
 }
 
 type ChatIn struct{ Text string }
@@ -54,7 +54,7 @@ type Rooms struct {
 }
 
 func (r *Rooms) Join(ctx context.Context, in JoinRoom, s *bites.Socket[ChatOut]) (bites.Inbox[ChatOut, ChatIn], error) {
-	key := strconv.FormatInt(in.Path.ID, 10)
+	key := strconv.FormatInt(in.ID, 10)
 	if err := r.rooms.Subscribe(key, s); err != nil {
 		return bites.Inbox[ChatOut, ChatIn]{}, err
 	}
@@ -74,7 +74,7 @@ func (r *Rooms) Join(ctx context.Context, in JoinRoom, s *bites.Socket[ChatOut])
 
 ```go
 rooms := &Rooms{rooms: realtime.NewTopics[ChatOut]("room.", realtime.NewLocalBroker(), realtime.TopicsOptions[ChatOut]{})}
-route := app.WebSocket("/rooms/{id}", rooms.Join, bites.MaxMessage(8<<10), bites.AllowOrigins("https://app.example.com"))
+route := app.Public().WebSocket("/rooms/{id}", rooms.Join, bites.MaxMessage(8<<10), bites.AllowOrigins("https://app.example.com"))
 _ = route
 ```
 
@@ -82,21 +82,13 @@ Guide: [WebSockets](../guide/websockets.md). Decisions: [ADR 0035](../adr/0035-w
 
 ## Registering
 
-### `App.WebSocket`
+### `Router.WebSocket`
 
 ```go
-func (a *App) WebSocket[In, Out, Msg any](pattern string, h func(context.Context, In, *Socket[Out]) (Inbox[Out, Msg], error), opts ...RouteOption) Route[In]
+func (r *Router) WebSocket[In, Out, Msg any](pattern string, h func(context.Context, In, *Socket[Out]) (Inbox[Out, Msg], error), opts ...RouteOption) Route[In]
 ```
 
-WebSocket registers a WebSocket route: a GET whose handshake runs the pipeline of a typed route. The `Origin` is checked first, before the Providers and the Input run ([`AllowOrigins`](#alloworigins)). The route options it takes are `MaxMessage`, `AllowOrigins`, `AllowAnyOrigin`, `Use`, `Provide`, `Override` and `Tag`. A message sent from the handler before it returns goes out after the 101. A mistake in the types panics now. It returns the route's [`Route`](./app.md#route), the one way to write its URL ([`Route.URL`](./app.md#routeurl)), as `Get` does: a page that opens the socket is given `join.URL(fill)`, with the `ws:` or `wss:` scheme in front.
-
-### `Group.WebSocket`
-
-```go
-func (g *Group) WebSocket[In, Out, Msg any](pattern string, h func(context.Context, In, *Socket[Out]) (Inbox[Out, Msg], error), opts ...RouteOption) Route[In]
-```
-
-WebSocket registers a WebSocket route under the group's prefix and returns its [`Route`](./app.md#route). See [`App.WebSocket`](#appwebsocket).
+WebSocket adds a WebSocket route at GET `pattern`, below the Router's prefix and under its policies: the handshake runs the pipeline of a typed route. The `Origin` is checked first, before the Providers and the Input run ([`AllowOrigins`](#alloworigins)). The route options it takes are `MaxMessage`, `AllowOrigins`, `AllowAnyOrigin`, `Use`, `Provide`, `Override` and `Tag`. A message sent from the handler before it returns goes out after the 101. A mistake in the types is returned by `Check`. It returns the route's [`Route`](./app.md#route), the one way to write its URL ([`Route.URL`](./app.md#routeurl)), as `Get` does: a page that opens the socket is given `join.URL(in)`, with the `ws:` or `wss:` scheme in front.
 
 A protocol of several kinds of frame is a tagged union in each direction, a struct of `Opt` variants with a [`Discriminator`](./input.md#discriminator-method) method: `Inbox[ClientFrame]` reads `{"type":"join","room":7}` into `ClientFrame.Join`, and `Socket[ServerFrame]` writes the one variant set ([ADR 0083](../adr/0083-a-json-value-of-several-kinds-is-a-tagged-union-of-opt-variants.md)).
 
@@ -118,7 +110,7 @@ Socket is the handle a WebSocket route's handler is given for sending to one cli
 func (s *Socket[Out]) Send(v Out) error
 ```
 
-Send encodes `v` on the calling goroutine and queues the frame; it never blocks. An `Out` of `[]byte` is sent as a binary frame and every other `Out` as a text frame holding its JSON. It fails with `ErrSocketClosed` once the socket is closing or closed, and with [`ErrSendQueueFull`](#errsendqueuefull), closing the socket with [`ClosePolicyViolation`](#closepolicyviolation) (1008), when its queue would pass `Limits.SendQueue`. It returns an encoding error for a value JSON cannot write, and for a value of a [tagged union](input.md#discriminator-method) whose present variant its [`ServerOnly`](input.md#serveronly-method) method names: the error is a [`*ServerOnlyError`](#serveronlyerror), found with `errors.As`, which names the union, the variant's tag and its field; nothing is sent and the socket stays open.
+Send encodes `v` on the calling goroutine and queues the frame; it never blocks. An `Out` of `[]byte` is sent as a binary frame and every other `Out` as a text frame holding its JSON. It fails with `ErrSocketClosed` once the socket is closing or closed, and with [`ErrSendQueueFull`](#errsendqueuefull), closing the socket with [`ClosePolicyViolation`](#closepolicyviolation) (1008), when its queue would pass `Limits.SendQueue`. It returns an encoding error for a value JSON cannot write, and for a value of a [tagged union](input.md#discriminator-method) whose present variant is marked [`readonly`](input.md#a-variant-only-the-server-sends): the error is a [`*ServerOnlyError`](#serveronlyerror), found with `errors.As`, which names the union, the variant's tag and its field; nothing is sent and the socket stays open.
 
 
 ### `ServerOnlyError`
@@ -127,7 +119,7 @@ Send encodes `v` on the calling goroutine and queues the frame; it never blocks.
 type ServerOnlyError = jsoncodec.ServerOnlyError // fields: Union reflect.Type; Variant, Field string
 ```
 
-ServerOnlyError is what `Socket.Send`, a [`realtime.Topics`](./realtime.md#realtimetopics) publish to its sockets and an answer's encoding return when a [tagged union](input.md#discriminator-method) holds a variant its [`ServerOnly`](input.md#serveronly-method) method names: such a variant is never sent to a client. `Union` is the union's type, `Variant` the tag of the variant that was set and `Field` its Go field. Find it with `errors.As`; turn the value into a variant a client may receive first, which the `Resolve` of its [`TopicsOptions`](./realtime.md#realtimetopicsoptions) does ([ADR 0083](../adr/0083-a-json-value-of-several-kinds-is-a-tagged-union-of-opt-variants.md)).
+ServerOnlyError is what `Socket.Send`, a [`realtime.Topics`](./realtime.md#realtimetopics) publish to its sockets and an answer's encoding return when a [tagged union](input.md#discriminator-method) holds a variant marked [`readonly`](input.md#a-variant-only-the-server-sends): such a variant is never sent to a client. `Union` is the union's type, `Variant` the tag of the variant that was set and `Field` its Go field. Find it with `errors.As`; turn the value into a variant a client may receive first, which the `Resolve` of its [`TopicsOptions`](./realtime.md#realtimetopicsoptions) does ([ADR 0083](../adr/0083-a-json-value-of-several-kinds-is-a-tagged-union-of-opt-variants.md)).
 ### `Socket.Close`
 
 ```go
@@ -333,15 +325,15 @@ ErrMalformedMessage is matched by `errors.Is` on the error an Inbox's `OnMalform
 
 ## Compression
 
-### `WithWebSocketCompression`
+### `Options.WebSocketCompression`
 
 ```go
-func WithWebSocketCompression(c WebSocketCompression) Option
+WebSocketCompression *WebSocketCompression
 ```
 
-WithWebSocketCompression offers permessage-deflate (RFC 7692) to every client that asks for it, which browsers do, so that the JSON frames of a chatty protocol (presence, collaborative operations, streamed text) go compressed. It is off without this option. It negotiates the one mode that keeps no memory for a socket, `server_no_context_takeover` and `client_no_context_takeover`: every message is compressed and inflated on its own, with a pooled state held only while it runs, so an idle socket costs what it cost before. A message published to a key is compressed once for all its sockets. A message under `MinSize`, one that compressing does not make smaller, and every control frame are sent as they are, which the RFC allows. A client that does not offer the extension, or offers it only with a `server_max_window_bits` other than 15, gets plain frames.
+WebSocketCompression is the field of [`Options`](./app.md#options) that offers permessage-deflate (RFC 7692) to every client that asks for it, which browsers do, so that the JSON frames of a chatty protocol (presence, collaborative operations, streamed text) go compressed. Nil is off. It negotiates the one mode that keeps no memory for a socket, `server_no_context_takeover` and `client_no_context_takeover`: every message is compressed and inflated on its own, with a pooled state held only while it runs, so an idle socket costs what it cost before. A message published to a key is compressed once for all its sockets. A message under `MinSize`, one that compressing does not make smaller, and every control frame are sent as they are, which the RFC allows. A client that does not offer the extension, or offers it only with a `server_max_window_bits` other than 15, gets plain frames.
 
-What a client sends is held to the same limits as a plain message: the route's [`MaxMessage`](#maxmessage) is counted on the inflated message, so one that inflates past it closes the socket with `CloseMessageTooBig`; data that is not valid deflate and a text message that is not valid UTF-8 close it with `CloseInvalidData`; RSV1 on a continuation or a control frame, and RSV2 or RSV3, close it with 1002. It panics at `New`, naming the line, for a negative `MinSize` and when given twice. Measured cost and what it does not cover: [ADR 0040](../adr/0040-no-permessage-deflate-for-now.md).
+What a client sends is held to the same limits as a plain message: the route's [`MaxMessage`](#maxmessage) is counted on the inflated message, so one that inflates past it closes the socket with `CloseMessageTooBig`; data that is not valid deflate and a text message that is not valid UTF-8 close it with `CloseInvalidData`; RSV1 on a continuation or a control frame, and RSV2 or RSV3, close it with 1002. It panics at `New`, naming the line, for a negative `MinSize`. Measured cost and what it does not cover: [ADR 0040](../adr/0040-no-permessage-deflate-for-now.md).
 
 ### `WebSocketCompression`
 
@@ -351,7 +343,7 @@ type WebSocketCompression struct {
 }
 ```
 
-WebSocketCompression is what `WithWebSocketCompression` takes. `MinSize` is the smallest message payload, in bytes, that is compressed: a smaller message is sent as it is, because compressing a few dozen bytes costs more CPU than it saves. Zero is [`DefaultWebSocketCompressionMinSize`](#defaultwebsocketcompressionminsize); a negative value is refused.
+WebSocketCompression is what `Options.WebSocketCompression` points to. `MinSize` is the smallest message payload, in bytes, that is compressed: a smaller message is sent as it is, because compressing a few dozen bytes costs more CPU than it saves. Zero is [`DefaultWebSocketCompressionMinSize`](#defaultwebsocketcompressionminsize); a negative value is refused.
 
 ### `DefaultWebSocketCompressionMinSize`
 
@@ -401,28 +393,23 @@ func AllowAnyOrigin() RouteOption
 
 AllowAnyOrigin lets a page on any site open a WebSocket on this route, or on every WebSocket route of this group. It is its own name, not `AllowOrigins("*")`, so the choice shows in review and in a search: a browser attaches cookies to a WebSocket handshake from any site, so a route that authenticates by cookie is then open to cross-site hijacking. Given with `AllowOrigins` in one scope it is refused (above).
 
-### `WithAllowOrigins`
+### `Options.WebSocketOrigins`
 
 ```go
-func WithAllowOrigins(origins ...string) Option
+WebSocketOrigins   []string
+AnyWebSocketOrigin bool
 ```
 
-WithAllowOrigins is the app's list of the origins of its own pages: `AllowOrigins` for every WebSocket route of the app, and the origins of a `CSRF` given none ([security](./security.md#csrfoptions)), so a page that holds forms and sockets is named once. A group's or a route's own `AllowOrigins` replaces it for that scope and must be within it: a list outside the app's panics at Registration (`WebSocket /x: AllowOrigins("https://other.example") is not in the app's list (WithAllowOrigins at app.go:12): add it there, or give the app no list and list origins per route`). A bad entry panics in the call, naming `WithAllowOrigins` (`WithAllowOrigins("b.example") has no scheme: ...`, `WithAllowOrigins("ftp://files.example") is not a full origin: it must start with http:// or https://`), and so does no origin (`WithAllowOrigins is given no origin: list the sites that may connect, or use WithAllowAnyOrigin() to say any may`). It does not set CORS's origins, which name a different trust.
+WebSocketOrigins is the field of [`Options`](./app.md#options) that lists the origins of the app's own pages: `AllowOrigins` for every WebSocket route of the app, and the origins of a `CSRF` given none ([security](./security.md#csrfoptions)), so a page that holds forms and sockets is named once. A route's own `AllowOrigins` replaces it for that route and must be within it: a list outside the app's panics at Registration (`WebSocket /x: AllowOrigins("https://other.example") is not in the app's list (Options.WebSocketOrigins at app.go:12): add it there, or give the app no list and list origins per route`). A bad entry panics in `New`, naming the field (`Options.WebSocketOrigins: "b.example" has no scheme: ...`, `Options.WebSocketOrigins: "ftp://files.example" is not a full origin: it must start with http:// or https://`), and so does an empty non-nil list (`Options.WebSocketOrigins is empty: list the sites that may connect, set AnyWebSocketOrigin to say any may, or leave it nil for the route's own host only`). It does not set CORS's origins, which name a different trust. Both fields zero accept the route's own host only.
 
-### `WithGoAwaySpread`
+`AnyWebSocketOrigin` is `AllowAnyOrigin` for every WebSocket route of the app. Beside a `WebSocketOrigins` list it panics in `New`: the list would mean nothing, because every site is let in; keep one.
+
+### `Options.GoAwaySpread`
 
 ```go
-func WithGoAwaySpread(d time.Duration) Option
+GoAwaySpread time.Duration
 ```
 
-WithGoAwaySpread sets the longest window over which `Shutdown` spreads the Close [`CloseGoingAway`](#closegoingaway) (1001) it sends every open WebSocket, so the clients do not all reconnect to the next instance in the same moment. The window is 1 ms for each open socket, at most `d`, and at most half of what is left of Shutdown's context, whichever is shortest; each socket is told after a random share of it. The default is 3 seconds, which is what an app that does not give the option gets. `d` is a ceiling and not a delay: fewer sockets still get 1 ms each. Because the context is known only at `Shutdown`, a `d` that half of it cannot honour is not refused; `Shutdown` logs `bites: shutdown: WebSocket Close 1001 spread` with `sockets`, `window` and `asked`, as a warning that says `cut short by half of what is left of Shutdown's context` when it was shortened. It has no effect on an app with no WebSocket route, and is not `WithShutdownDelay`. The start-up log lists `websocket shutdown close spread, at most` as `default` or `custom`. It panics in `New` for a zero or negative `d` (`WithGoAwaySpread: the window is -1s, which is not a window: give a positive duration such as 10*time.Second, or leave the option out for the default of 3s`) and when given twice (`WithGoAwaySpread: given twice (first at ..., again at ...): give one window`).
+GoAwaySpread is the field of [`Options`](./app.md#options) that sets the longest window over which the drain spreads the Close [`CloseGoingAway`](#closegoingaway) (1001) it sends every open WebSocket, so the clients do not all reconnect to the next instance in the same moment. The window is 1 ms for each open socket, at most `GoAwaySpread`, and at most half of what is left of `Options.ShutdownGrace`, whichever is shortest; each socket is told after a random share of it. Zero is 3 seconds. It is a ceiling and not a delay: fewer sockets still get 1 ms each. The drain logs `bites: shutdown: WebSocket Close 1001 spread` with `sockets`, `window` and `asked`, as a warning that says `cut short by half of what is left of the grace` when it was shortened. It has no effect on an app with no WebSocket route, and is not `ShutdownDelay`. The start-up log lists `websocket shutdown close spread, at most` as `default` or `custom`. It panics in `New` for a negative value (`Options.GoAwaySpread: the window is -1s, which is not a window: give a positive duration such as 10*time.Second, or zero for the default of 3s`).
 
 Guide: [deploying](../guide/deploying.md#spreading-the-websocket-closes-of-a-rolling-deploy). Decision: [ADR 0029](../adr/0029-shutdown-drains-and-then-closes.md).
-
-### `WithAllowAnyOrigin`
-
-```go
-func WithAllowAnyOrigin() Option
-```
-
-WithAllowAnyOrigin is `AllowAnyOrigin` for every WebSocket route of the app. Given together with `WithAllowOrigins` it panics in `New`: `WithAllowAnyOrigin() and WithAllowOrigins are both given: AllowAnyOrigin lets every site in, so the list would mean nothing; keep one`.

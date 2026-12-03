@@ -82,24 +82,26 @@ var maintenance = bites.MiddlewareFunc(func(ctx context.Context, req bites.Reque
 })
 ```
 
-## Registering middleware on the app, a group or a route
+## Registering middleware on the app, a Router or a route
 
 **Where a middleware is registered decides which requests it sees.** There are three places, and a request meets them in a fixed order ([ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)).
 
-[`app.Use`](../reference/app.md#appuse) adds app middleware, which runs before the route is matched. It therefore sees every request, including those that will be a 404 or a 405 and a CORS preflight, which no route has. The first one given is outermost, and `app.Use` may be called after routes are registered, because it is read when a request arrives.
+[`app.Use`](../reference/app.md#appuse) adds app middleware, which runs before the route is matched. It therefore sees every request, including those that will be a 404 or a 405 and a CORS preflight, which no route has. The first one given is outermost, and `app.Use` may be called before or after the routes, because the routes are compiled by `App.Check`.
 
-[`Group.Use`](../reference/app.md#groupuse) adds middleware to every route of a group and of the groups made in it afterwards. The option [`bites.Use`](../reference/middleware.md#use) does the same on a route, and on a group when it is given to `Group`.
+[`Router.Use`](../reference/app.md#routeruse) adds middleware to every route of a Router and of the groups made from it, in any order relative to the routes. The option [`bites.Use`](../reference/middleware.md#use) does the same on one route.
 
 <!-- compiles: body -->
 ```go
 app.Use(servedBy("a"))
 
-admin := app.Group("/admin")
+admin := app.Public().Group("/admin")
 admin.Use(requireToken("s3cret"))
 admin.Get("/ping", ping)
 
-app.Get("/ping", ping, bites.Use(servedBy("route")))
-app.Group("/orders", bites.Use(requireToken("orders"))).Get("/ping", ping)
+app.Public().Get("/ping", ping, bites.Use(servedBy("route")))
+orders := app.Public().Group("/orders")
+orders.Use(requireToken("orders"))
+orders.Get("/ping", ping)
 ```
 
 Group and route middleware run after the match, so a request for `/admin/nothing` never reaches `requireToken`: the 404 is answered inside `servedBy("a")` and nowhere else. Use the app level for what every answer needs (an ID, a log line, CORS), and a group or a route for what only some routes need (authentication, a timeout).
@@ -164,9 +166,9 @@ app.UseEach(permissionFor(func(op string, status int) {
 	slog.Info("audit", "operation", op, "status", status)
 }))
 
-app.Get("/deals", ping, bites.OperationID("deals.list"))
-app.Post("/deals", ping, bites.OperationID("deals.create"))
-app.Get("/healthz", ping, bites.OperationID("health.check"))
+app.Public().Get("/deals", ping, bites.OperationID("deals.list"))
+app.Public().Post("/deals", ping, bites.OperationID("deals.create"))
+app.Public().Get("/healthz", ping, bites.OperationID("health.check"))
 ```
 
 A route registered with an operation ID that is not in the table, or with none (the generated `getDealsById` is looked up like any other), stops the program at start:
@@ -178,7 +180,7 @@ GET /deals/{id}: the function given to UseEach (at main.go:21) refused the route
 
 **The built middleware runs inside every `Use` middleware of the route, next to the handler.** A sign-in middleware on the app, a group or the route has run first, so the permission check can read the user it established; it does not see what that sign-in refused, so an audit of every 401 belongs to an [Observer](./observability.md). Several `UseEach` calls apply outermost scope first, the app's, a group's, then the route's own.
 
-**`UseEach` must come before the first route of its scope**, like a group's `Use`: after one (or after `OpenAPI` or `ServeMetrics`), the call panics naming the line that registered the route, because it would silently skip it, which is what default-deny must not do. `g.UseEach(...)` and the option `bites.UseEach(...)` exist for a group and a route. Every route is passed to the function: a typed route (a [mounted `net/http` handler](./mounting-net-http.md) is one, with an empty operation ID because it is not documented, so key those on `Method` and `Pattern`), a WebSocket route and a Static route, and the two the app registers for itself, the API document from `OpenAPI` and the page from `ServeMetrics`, with `Builtin` set to `"openapi"` or `"metrics"`. **A built-in route is guarded like any other**, so a guard that checks a session answers 401 for `/openapi.json` unless it returns nil for `r.Builtin == "openapi"`, and a function that refuses what it does not know stops the program at start with `OpenAPI /openapi.json: the function given to UseEach ... refused the route`, which is the loud answer you want. `UseEach` must therefore come before `OpenAPI` and `ServeMetrics` too. The docs UI of the `docsui` module is an ordinary typed route. Not passed: the paths of `WithHealth`, which are answered before routing so that a load balancer's probe needs no credential, and a 404 or a preflight, which have no route; protect those with app middleware. The function runs at Registration and must not register routes. For a guard that authenticates every route and hands the user to the handlers that ask, see [Providers](./providers.md#a-session-on-every-route-and-the-user-in-the-handlers-that-ask).
+**`UseEach` must come before the first route of its scope**, like a group's `Use`: after one (or after `OpenAPI` or `ServeMetrics`), the call panics naming the line that registered the route, because it would silently skip it, which is what default-deny must not do. `g.UseEach(...)` and the option `bites.UseEach(...)` exist for a group and a route. Every route is passed to the function: a typed route (a [mounted `net/http` handler](./mounting-net-http.md) is one, with an empty operation ID because it is not documented, so key those on `Method` and `Pattern`), a WebSocket route and a Static route, and the two the app registers for itself, the API document from `OpenAPI` and the page from `ServeMetrics`, with `Builtin` set to `"openapi"` or `"metrics"`. **A built-in route is guarded like any other**, so a guard that checks a session answers 401 for `/openapi.json` unless it returns nil for `r.Builtin == "openapi"`, and a function that refuses what it does not know stops the program at start with `OpenAPI /openapi.json: the function given to UseEach ... refused the route`, which is the loud answer you want. `UseEach` must therefore come before `OpenAPI` and `ServeMetrics` too. The docs UI of the `docsui` module is an ordinary typed route. Not passed: the paths of `Options.Health`, which are answered before routing so that a load balancer's probe needs no credential, and a 404 or a preflight, which have no route; protect those with app middleware. The function runs at Registration and must not register routes. For a guard that authenticates every route and hands the user to the handlers that ask, see [Providers](./providers.md#a-session-on-every-route-and-the-user-in-the-handlers-that-ask).
 
 ## What a middleware cannot see
 
@@ -244,17 +246,16 @@ func countLimited(rate *limit.Rate, limited *atomic.Int64) bites.Middleware {
 
 **A middleware that could not work is refused before the first request, naming where it was registered** ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)). These mistakes are caught:
 
-- A `nil` middleware or a nil `MiddlewareFunc`, in `app.Use`, `Group.Use` or the `Use` option, panics naming the position of the nil in the call.
+- A `nil` middleware or a nil `MiddlewareFunc`, in `app.Use`, `Router.Use` or the `Use` option, panics naming the position of the nil in the call.
 - A middleware given where its `MiddlewareInfo` says it does not belong panics naming it and where it belongs (`GET /x: Use: middleware 1 is CORS, declared AppOnly (...): give it to App.Use, ...`), and so does a `MiddlewareInfo` it cannot keep: one that states something with no `Name`, a status outside 100 to 599, a `Place` that is not one of the three.
-- A `UseEach` function that is `nil`, or an error returned by one, panics naming the route (above); `app.UseEach` after the app's first route or group, and `Group.UseEach` after the group's, panic like a late `Use`.
-- A `Group.Use` after the group's first route or first child group panics, because the middleware would silently skip what is already registered.
+- A `UseEach` function that is `nil` panics at the call, and an error returned by one is returned by `App.Check` naming the route (above). A `Use`, `UseEach` or `Provide` after `Check` panics, since the routes are already compiled; before it, the order of these calls and of the routes never matters.
 
 ```text
 group "/g": Use is called after GET /g/x (at main.go:12) was registered in this group, so it would not reach it: move Use above it
 	registered at main.go:15
 ```
 
-The option spelling cannot be late, which is why a module that receives a group already holding routes can still write `g.Group("/orders", bites.Use(audit))`. `app.Use` after the app has started serving also panics, as adding a route does. What cannot be caught is what a middleware does at run time, such as a [`Timeout`](./first-party-middleware.md#cutting-off-a-slow-handler) on a route that returns a stream, because a middleware is opaque beyond what its `MiddlewareInfo` states.
+`app.Use` after `App.Check` panics, as adding a route does. What cannot be caught is what a middleware does at run time, such as a [`Timeout`](./first-party-middleware.md#cutting-off-a-slow-handler) on a route that returns a stream, because a middleware is opaque beyond what its `MiddlewareInfo` states.
 
 ## Cost
 

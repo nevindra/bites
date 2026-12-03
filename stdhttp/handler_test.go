@@ -16,11 +16,12 @@ import (
 	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/internal/servehook"
 	"github.com/nevindra/bites/stdhttp"
 )
 
 type userIn struct {
-	Path struct{ ID int64 }
+	ID int64 `path:"id"`
 }
 
 type user struct {
@@ -29,20 +30,20 @@ type user struct {
 }
 
 func quietApp() *bites.App {
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
 	return app
 }
 
 func getUser(_ context.Context, in userIn) (user, error) {
-	return user{ID: in.Path.ID, Name: "Ada"}, nil
+	return user{ID: in.ID, Name: "Ada"}, nil
 }
 
 func TestAnAppAsAHandlerAnswersATypedRouteThroughAResponseRecorder(t *testing.T) {
 	app := quietApp()
-	app.Get("/users/{id}", getUser)
+	app.Public().Get("/users/{id}", getUser)
 	h := stdhttp.Handler(app)
-	t.Cleanup(func() { app.Close() })
+	t.Cleanup(func() { servehook.Close(app) })
 
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("GET", "/users/7", nil))
@@ -62,9 +63,9 @@ func TestAnAppAsAHandlerAnswersATypedRouteThroughAResponseRecorder(t *testing.T)
 
 func TestAnAppAsAHandlerSeesTheBodyQueryHeadersHostAndTheClientAddressOverARealServer(t *testing.T) {
 	type echoIn struct {
-		Query  struct{ Q string }
-		Header struct{ XTag string }
-		Body   struct{ Text string }
+		Q    string `query:"q"`
+		XTag string `header:"X-Tag"`
+		Body struct{ Text string }
 	}
 	var remote, host string
 	app := quietApp()
@@ -72,11 +73,11 @@ func TestAnAppAsAHandlerSeesTheBodyQueryHeadersHostAndTheClientAddressOverARealS
 		remote, host = req.RemoteAddr().Addr().String(), req.Host()
 		return next.Call(ctx), nil
 	}))
-	app.Post("/echo", func(_ context.Context, in echoIn) (map[string]string, error) {
-		return map[string]string{"q": in.Query.Q, "tag": in.Header.XTag, "text": in.Body.Text}, nil
+	app.Public().Post("/echo", func(_ context.Context, in echoIn) (map[string]string, error) {
+		return map[string]string{"q": in.Q, "tag": in.XTag, "text": in.Body.Text}, nil
 	})
 	srv := httptest.NewServer(stdhttp.Handler(app))
-	t.Cleanup(func() { srv.Close(); app.Close() })
+	t.Cleanup(func() { srv.Close(); servehook.Close(app) })
 
 	req, _ := http.NewRequest("POST", srv.URL+"/echo?q=one", strings.NewReader(`{"text":"hello"}`))
 	req.Header.Set("Content-Type", "application/json")
@@ -97,9 +98,9 @@ func TestAnAppAsAHandlerSeesTheBodyQueryHeadersHostAndTheClientAddressOverARealS
 
 func TestABodyOfUnknownLengthIsSentToTheAppChunkedAndArrivesWhole(t *testing.T) {
 	app := quietApp()
-	app.Post("/len", func(_ context.Context, in struct{ Body []byte }) (int, error) { return len(in.Body), nil })
+	app.Public().Post("/len", func(_ context.Context, in struct{ Body []byte }) (int, error) { return len(in.Body), nil })
 	srv := httptest.NewServer(stdhttp.Handler(app))
-	t.Cleanup(func() { srv.Close(); app.Close() })
+	t.Cleanup(func() { srv.Close(); servehook.Close(app) })
 
 	pr, pw := io.Pipe()
 	go func() {
@@ -123,11 +124,11 @@ func TestABodyOfUnknownLengthIsSentToTheAppChunkedAndArrivesWhole(t *testing.T) 
 
 func TestAnAppBehindStripPrefixInAServeMuxServesItsRoutesBesideTheMuxsOwnHandlers(t *testing.T) {
 	app := quietApp()
-	app.Get("/users/{id}", getUser)
+	app.Public().Get("/users/{id}", getUser)
 	mux := http.NewServeMux()
 	mux.Handle("/v2/", http.StripPrefix("/v2", stdhttp.Handler(app)))
 	mux.HandleFunc("/v1/users/{id}", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "old "+r.PathValue("id")) })
-	t.Cleanup(func() { app.Close() })
+	t.Cleanup(func() { servehook.Close(app) })
 
 	for target, want := range map[string]string{"/v2/users/7": `{"id":7,"name":"Ada"}`, "/v1/users/7": "old 7"} {
 		rec := httptest.NewRecorder()
@@ -146,7 +147,7 @@ func TestAnAppBehindStripPrefixInAServeMuxServesItsRoutesBesideTheMuxsOwnHandler
 func TestAnSSEReachesTheClientEventByEventThroughTheHandler(t *testing.T) {
 	release := make(chan struct{})
 	app := quietApp()
-	app.Get("/events", func(context.Context, struct{}) (bites.Events[string], error) {
+	app.Public().Get("/events", func(context.Context, struct{}) (bites.Events[string], error) {
 		return bites.Events[string]{Send: func(ctx context.Context, e bites.EventSender[string]) error {
 			if err := e.Send("first"); err != nil {
 				return err
@@ -160,7 +161,7 @@ func TestAnSSEReachesTheClientEventByEventThroughTheHandler(t *testing.T) {
 		}}, nil
 	})
 	srv := httptest.NewServer(stdhttp.Handler(app))
-	t.Cleanup(func() { srv.Close(); app.Close() })
+	t.Cleanup(func() { srv.Close(); servehook.Close(app) })
 
 	res, err := srv.Client().Get(srv.URL + "/events")
 	if err != nil {
@@ -185,14 +186,14 @@ func TestAnSSEReachesTheClientEventByEventThroughTheHandler(t *testing.T) {
 func TestTheAppsContextIsCancelledWhenTheNetHTTPClientLeaves(t *testing.T) {
 	entered, cancelled := make(chan struct{}), make(chan error, 1)
 	app := quietApp()
-	app.Get("/slow", func(ctx context.Context, _ struct{}) (string, error) {
+	app.Public().Get("/slow", func(ctx context.Context, _ struct{}) (string, error) {
 		close(entered)
 		<-ctx.Done()
 		cancelled <- bites.Cause(ctx)
 		return "", ctx.Err()
 	})
 	srv := httptest.NewServer(stdhttp.Handler(app))
-	t.Cleanup(func() { srv.Close(); app.Close() })
+	t.Cleanup(func() { srv.Close(); servehook.Close(app) })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	req, _ := http.NewRequestWithContext(ctx, "GET", srv.URL+"/slow", nil)
@@ -213,12 +214,12 @@ func TestTheAppsContextIsCancelledWhenTheNetHTTPClientLeaves(t *testing.T) {
 func TestAWebSocketRouteWorksUnderAnHTTP1ServerAndA501UnderARecorder(t *testing.T) {
 	app := quietApp()
 	type msg struct{ Text string }
-	app.WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[msg]) (bites.Inbox[msg, msg], error) {
+	app.Public().WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[msg]) (bites.Inbox[msg, msg], error) {
 		return bites.Inbox[msg, msg]{OnMessage: func(_ context.Context, _ *bites.Socket[msg], m msg) error { return s.Send(msg{"echo " + m.Text}) }}, nil
 	})
 	h := stdhttp.Handler(app)
 	srv := httptest.NewServer(h)
-	t.Cleanup(func() { srv.Close(); app.Close() })
+	t.Cleanup(func() { srv.Close(); servehook.Close(app) })
 
 	c, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
 	if err != nil {
@@ -280,11 +281,11 @@ func readFrame(t *testing.T, br *bufio.Reader) (byte, []byte) {
 
 func TestAfterShutdownTheHandlerAnswers503ProblemJSON(t *testing.T) {
 	app := quietApp()
-	app.Get("/users/{id}", getUser)
+	app.Public().Get("/users/{id}", getUser)
 	h := stdhttp.Handler(app)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := app.Shutdown(ctx); err != nil {
+	if err := servehook.Shutdown(app, ctx); err != nil {
 		t.Fatal(err)
 	}
 	rec := httptest.NewRecorder()
@@ -297,9 +298,9 @@ func TestAfterShutdownTheHandlerAnswers503ProblemJSON(t *testing.T) {
 func TestAHeaderThatWouldSplitTheHeadIsA400AndNeverReachesTheApp(t *testing.T) {
 	reached := false
 	app := quietApp()
-	app.Get("/x", func(context.Context, struct{}) (string, error) { reached = true; return "", nil })
+	app.Public().Get("/x", func(context.Context, struct{}) (string, error) { reached = true; return "", nil })
 	h := stdhttp.Handler(app)
-	t.Cleanup(func() { app.Close() })
+	t.Cleanup(func() { servehook.Close(app) })
 	req := httptest.NewRequest("GET", "/x", nil)
 	req.Header["X-Bad"] = []string{"a\r\nX-Injected: 1"}
 	rec := httptest.NewRecorder()
@@ -311,9 +312,9 @@ func TestAHeaderThatWouldSplitTheHeadIsA400AndNeverReachesTheApp(t *testing.T) {
 
 func TestAnAnswerBeforeTheBodyIsReadDoesNotWaitForASlowClient(t *testing.T) {
 	app := quietApp()
-	app.Post("/small", func(_ context.Context, in struct{ Body []byte }) (int, error) { return len(in.Body), nil }, bites.MaxBody(1024))
+	app.Public().Post("/small", func(_ context.Context, in struct{ Body []byte }) (int, error) { return len(in.Body), nil }, bites.MaxBody(1024))
 	srv := httptest.NewServer(stdhttp.Handler(app))
-	t.Cleanup(func() { srv.Close(); app.Close() })
+	t.Cleanup(func() { srv.Close(); servehook.Close(app) })
 
 	pr, pw := io.Pipe()
 	defer pw.Close()
@@ -343,9 +344,9 @@ func TestAnAnswerBeforeTheBodyIsReadDoesNotWaitForASlowClient(t *testing.T) {
 
 func TestARouteRegisteredAfterHandlerPanicsBecauseTheAppIsServing(t *testing.T) {
 	app := quietApp()
-	app.Get("/a/{id}", getUser)
+	app.Public().Get("/a/{id}", getUser)
 	stdhttp.Handler(app)
-	t.Cleanup(func() { app.Close() })
+	t.Cleanup(func() { servehook.Close(app) })
 	defer func() {
 		var re *bites.RegistrationError
 		if r := recover(); r == nil {
@@ -354,7 +355,7 @@ func TestARouteRegisteredAfterHandlerPanicsBecauseTheAppIsServing(t *testing.T) 
 			t.Fatalf("panic %v", r)
 		}
 	}()
-	app.Get("/b/{id}", getUser)
+	app.Public().Get("/b/{id}", getUser)
 }
 
 func TestHandlerOfANilAppPanics(t *testing.T) {
@@ -371,9 +372,9 @@ func TestARequestThroughHandlerAllocationsAreMeasuredAndStated(t *testing.T) {
 		t.Skip("the race detector changes allocation counts")
 	}
 	app := quietApp()
-	app.Get("/users/{id}", getUser)
+	app.Public().Get("/users/{id}", getUser)
 	h := stdhttp.Handler(app)
-	t.Cleanup(func() { app.Close() })
+	t.Cleanup(func() { servehook.Close(app) })
 	req := httptest.NewRequest("GET", "/users/7", nil)
 	h.ServeHTTP(httptest.NewRecorder(), req)
 	n := testing.AllocsPerRun(500, func() { h.ServeHTTP(httptest.NewRecorder(), req) })

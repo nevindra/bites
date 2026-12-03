@@ -9,7 +9,7 @@
 ```go
 store := pgratelimit.New(pgratelimit.Options{DB: pool})
 if err := pgmigrate.Run(ctx, pool, store.Migrations()); err != nil { /* before the app starts */ }
-app.Service(store.Service())
+app.Manage(store.Service())
 perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store})
 invites := limit.NewRate(limit.RateOptions{Name: "invite", Limit: 20, Period: time.Hour, Store: store})
 ```
@@ -111,4 +111,4 @@ Sweep deletes the rows whose bucket has been full for longer than its grace of o
 func (s *Store) Service() bites.Service
 ```
 
-Service returns the [`bites.Service`](./app.md) named `pgratelimit/<table>` that sweeps every `SweepEvery`: `app.Service(store.Service())`. `Start` reads the table's version in `bites_migrations` once and returns an error naming `pgmigrate.Run` for a table behind `Migrations`; then the sweeping goes on until `Stop`, which waits for a sweep in progress, and the first sweep is after one `SweepEvery`. The Service is a [`bites.Every`](./app.md#every) and sweeps on the app's clock. A failed sweep is logged at Warn by `Every`, with the app's logger, and tried again at the next tick. `Start` called a second time without a `Stop` is an error saying to register one Service per Store. The sweep is of the whole table, every limiter in it, so one Store on a table, serving every limiter, has one Service; a Store on another table has a Service of another name.
+Service returns the [`bites.Service`](./app.md) named `pgratelimit/<table>` that sweeps every `SweepEvery`: `app.Manage(store.Service())`. `Start` reads the table's version in `bites_migrations` once and returns an error naming `pgmigrate.Run` for a table behind `Migrations`; then the sweeping goes on until `Stop`, which waits for a sweep in progress, and the first sweep is after one `SweepEvery`. The Service is a [`bites.Every`](./app.md#every) and sweeps on the app's clock. A failed sweep is logged at Warn by `Every`, with the app's logger, and tried again at the next tick. `Start` called a second time without a `Stop` is an error saying to register one Service per Store. The sweep is of the whole table, every limiter in it, so one Store on a table, serving every limiter, has one Service; a Store on another table has a Service of another name.

@@ -10,7 +10,7 @@
 jobs := pgjobs.New(pgjobs.Options{DB: pool, Notify: broker})
 if err := pgmigrate.Run(ctx, pool, jobs.Migrations()); err != nil { /* before the app starts */ }
 welcome := jobs.Kind("welcome-mail", sendWelcome)
-app.Service(jobs.Worker())
+app.Manage(jobs.Worker())
 
 // in a handler, in the transaction that creates the user:
 _, err = welcome.Enqueue(ctx, tx, Welcome{UserID: id})

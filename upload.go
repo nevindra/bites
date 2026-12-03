@@ -19,21 +19,29 @@ import (
 // wants, and asks again, so a 2 GiB upload costs the handler's own choices and a 32 KiB window.
 //
 //	type Avatar struct {
-//		Path struct{ ID int64 }
+//		ID   int64 `path:"id"`
 //		Body bites.Upload
 //	}
 //
 //	func setAvatar(ctx context.Context, in Avatar) (bites.NoContent, error) {
-//		return bites.NoContent{}, in.Body.Each(func(part bites.Part) error {
-//			if part.Name != "avatar" {
-//				return nil
+//		for {
+//			part, err := in.Body.NextPart()
+//			if err == io.EOF {
+//				return bites.NoContent{}, nil
 //			}
-//			_, err := io.Copy(store, part)
-//			return err
-//		})
+//			if err != nil {
+//				return bites.NoContent{}, err
+//			}
+//			if part.Name != "avatar" {
+//				continue // what is left of a part is skipped
+//			}
+//			if _, err := io.Copy(store, part); err != nil {
+//				return bites.NoContent{}, err
+//			}
+//		}
 //	}
 //
-// Each is the loop over Next; a handler that wants the parts one call at a time uses Next.
+// NextPart is multipart.Reader.NextPart's shape: it returns io.EOF after the last part.
 //
 // An Upload route must be given MaxBody, on the route or on a group above it: the most a route may
 // receive is a decision of the application, so there is no default and a route without one is
@@ -41,19 +49,19 @@ import (
 // bounds the uploads in flight and MaxParts(n) the parts of one (128 by default). A part header
 // over 8 KiB or with more than 16 fields, and a boundary over 70 bytes, are refused.
 //
-// The error Next and Part.Read return when the body is refused (too large, too slow, cut short,
+// The error NextPart and Part.Read return when the body is refused (too large, too slow, cut short,
 // malformed) is a *StatusError with the status the client should see, so returning it answers
-// correctly; the connection is closed after the answer. The Section values of the Input are
-// decoded, and Validate has run, before the handler is called; the body has not been read.
+// correctly; the connection is closed after the answer. The Input's other fields are decoded, and
+// Validate has run, before the handler is called; the body has not been read.
 //
 // An Upload, and every Part from it, is valid only while the handler runs. Once the handler has
-// returned, Next and Read fail with ErrUploadClosed and touch nothing, so a goroutine that kept
+// returned, NextPart and Read fail with ErrUploadClosed and touch nothing, so a goroutine that kept
 // one cannot read another request's bytes (ADR 0008). A handler that returns before the last part
 // leaves a body unread, and the connection is closed after the answer.
 type Upload struct{ m *engine.Multipart }
 
 // Part is one part of an Upload. Read reads its body and returns io.EOF at its end. It is valid
-// until Next is called again: a Read after that fails with ErrPartClosed.
+// until NextPart is called again: a Read after that fails with ErrPartClosed.
 //
 // Name, FileName and ContentType are what the client sent, as data. FileName in particular is
 // never a path: it may be "../../etc/passwd" or a Windows path, and the framework never opens
@@ -74,12 +82,12 @@ type Part struct {
 // ErrUploadClosed is returned by an Upload or a Part used after its handler returned.
 var ErrUploadClosed = engine.ErrUploadClosed
 
-// ErrPartClosed is returned by a Part read after Next moved the upload on.
+// ErrPartClosed is returned by a Part read after NextPart moved the upload on.
 var ErrPartClosed = engine.ErrPartGone
 
-// Next moves to the next part, skipping what is left of the current one, and returns it. It
-// returns io.EOF after the last part.
-func (u Upload) Next() (Part, error) {
+// NextPart moves to the next part, skipping what is left of the current one, and returns it. It
+// returns io.EOF after the last part. Shape: multipart.Reader.NextPart.
+func (u Upload) NextPart() (Part, error) {
 	if u.m == nil {
 		return Part{}, ErrUploadClosed
 	}
@@ -98,35 +106,6 @@ func (u Upload) Next() (Part, error) {
 		m:           u.m,
 		gen:         h.Gen,
 	}, nil
-}
-
-// Each calls fn with each part in turn and returns nil after the last. It is the loop over Next
-// written once: what fn leaves unread of a part is skipped, so fn returns nil to pass a part by.
-// The first error stops it and is returned as it is, whether fn returned it or reading the upload
-// did (a *StatusError, so returning it answers with the right status); the parts after it are not
-// read, and the connection is closed after the answer. The Part fn is given is valid until fn
-// returns. Each adds no allocation to the loop it replaces (ADR 0003).
-//
-//	err := in.Body.Each(func(part bites.Part) error {
-//		if part.Name != "avatar" {
-//			return nil
-//		}
-//		_, err := io.Copy(store, part)
-//		return err
-//	})
-func (u Upload) Each(fn func(Part) error) error {
-	for {
-		p, err := u.Next()
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if err := fn(p); err != nil {
-			return err
-		}
-	}
 }
 
 // Read reads the part's body.

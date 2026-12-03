@@ -27,7 +27,7 @@ const maxErrors = 20
 //
 // The outer text ("load user") never reaches the client; only Message does. Any other error is a
 // 500 with no message. The framework maps no driver's errors: turning pgx.ErrNoRows into a 404
-// is a line of the application's, in a handler or in WithErrorMapper.
+// is a line of the application's, in a handler or in Options.ErrorMapper.
 type StatusError struct {
 	// Status is the HTTP status of the answer, from 400 to 599; any other is a 500, logged.
 	Status int
@@ -143,44 +143,6 @@ func findStatus(err error) *StatusError {
 		}
 	}
 	return nil
-}
-
-// WithErrorMapper gives the app a function that turns an error of a type the application does not
-// own, and so cannot give an HTTPError method, into the answer it stands for (ADR 0049):
-//
-//	bites.WithErrorMapper(func(err error) *bites.StatusError {
-//		var pg *pgconn.PgError
-//		switch {
-//		case errors.Is(err, pgx.ErrNoRows):
-//			return bites.NotFound("no such record")
-//		case errors.As(err, &pg) && pg.Code == "23505":
-//			return bites.Conflict("already exists").With("code", "duplicate")
-//		}
-//		return nil
-//	})
-//
-// The function is given the error as it was returned, wrapped and joined as it came, and returns
-// the answer, or nil for an error it does not know. It is asked only for an error whose chain has
-// no *StatusError and no HasStatus, so the application's own typed answer always wins, and it is
-// asked for every error that is answered: a handler's, a Provider's, a middleware's, a stream's
-// and a WebSocket upgrade's. An answer is exactly a StatusError's: its message is the detail, an
-// empty one leaves it out, and what With and WithHeader added is sent. The message of a 5xx is
-// sent as written, so write one the client may read. A mapped 4xx is not logged; a mapped 5xx is,
-// at Error with the original error. A status below 400 or above 599 is a logged 500. A function
-// that panics is recovered: the panic is logged and the answer is the 500 of an unmapped error.
-//
-// It may be given more than once, and the functions are asked in the order given, the first
-// answer winning. A nil function makes New panic. It is the app's, not a Group's: a driver's error
-// means the same on every route.
-func WithErrorMapper(fn func(error) *StatusError) Option {
-	where := callerWhere()
-	return func(a *App) {
-		if fn == nil {
-			panic(&RegistrationError{msg: "WithErrorMapper: the function is nil: give the function that turns an error into a *StatusError, or leave the option out\n\tregistered at " + where})
-		}
-		a.errMappers = append(a.errMappers, fn)
-		a.custom["errorMapper"] = true
-	}
 }
 
 // mapError asks the app's mappers, in order, for the answer an error stands for. A mapper that

@@ -59,12 +59,12 @@ func avatarKey(userID, contentType string) (string, error) {
 
 ```go
 type UploadAvatar struct {
-	Path struct{ ID string }
+	ID string `path:"id"`
 	Body bites.BodyReader
 }
 
 func (h *Handlers) UploadAvatar(ctx context.Context, in UploadAvatar) (bites.NoContent, error) {
-	key := "avatars/" + in.Path.ID + ".png"
+	key := "avatars/" + in.ID + ".png"
 	if _, err := h.files.Put(ctx, key, in.Body, storage.PutOptions{ContentType: "image/png", CacheControl: "private, max-age=3600"}); err != nil {
 		return bites.NoContent{}, err // a 413 for too large, a 400 for a key, a 500 and a log line otherwise
 	}
@@ -73,12 +73,12 @@ func (h *Handlers) UploadAvatar(ctx context.Context, in UploadAvatar) (bites.NoC
 ```
 
 ```go
-app.Put("/users/{id}/avatar", h.UploadAvatar, bites.Policy(h.isThatUser), bites.MaxBody(5<<20))
+app.Require(bites.Allow(h.isThatUser)).Put("/users/{id}/avatar", h.UploadAvatar, bites.MaxBody(5<<20))
 ```
 
 Nothing is visible under the key until the whole body has been stored: a connection that breaks half way leaves the old avatar, or none. A multipart form works the same way with `bites.Upload`, one `Put` for each `Part`.
 
-**Check what the file is before it is stored, by its bytes.** The type the client sends is what an attacker types. With a multipart `Form` section, give the file type an `Accept` and read `f.Sniffed` for the extension of the key (a file that is not on the list never reaches your handler); with an `Upload`, `typ, whole, err := bites.SniffMediaType(part)` names the type from the first 512 bytes and returns a reader that yields the whole part, which you pass to `Put`. [Checking what a file is](./forms-and-uploads.md#checking-what-a-file-is) has the rules and the types.
+**Check what the file is before it is stored, by its bytes.** The type the client sends is what an attacker types. With a multipart `Form`, give the file field a `validate:"accept=image/png image/jpeg"` rule and use `f.Ext()` for the extension of the key, which comes from the sniffed `f.ContentType` (a file that is not on the list never reaches your handler); with an `Upload`, `typ, whole, err := bites.SniffMediaType(part)` names the type from the first 512 bytes and returns a reader that yields the whole part, which you pass to `Put`. [Checking what a file is](./forms-and-uploads.md#checking-what-a-file-is) has the rules and the types.
 
 **Return what `Put` returned.** The errors that mean the client's request was wrong are statuses (`ErrInvalidKey` 400, `ErrTooLarge` 413, `ErrConflict` 409), so `return ..., err` answers correctly; everything else is a 500 whose cause is in the log, with the operation, the key and, for S3, the store's own code.
 
@@ -88,12 +88,12 @@ Nothing is visible under the key until the whole body has been stored: a connect
 
 ```go
 func (h *Handlers) Avatar(ctx context.Context, in GetAvatar) (bites.File, error) {
-	return storage.Serve(ctx, h.files, "avatars/"+in.Path.ID+".png")
+	return storage.Serve(ctx, h.files, "avatars/"+in.ID+".png")
 }
 
 func (h *Handlers) Invoice(ctx context.Context, in GetInvoice) (bites.File, error) {
-	f, err := storage.Serve(ctx, h.files, "invoices/"+in.Path.ID+".pdf")
-	f.Attachment = "invoice-" + in.Path.ID + ".pdf" // the browser saves it under this name
+	f, err := storage.Serve(ctx, h.files, "invoices/"+in.ID+".pdf")
+	f.Attachment = "invoice-" + in.ID + ".pdf" // the browser saves it under this name
 	return f, err
 }
 ```
@@ -107,7 +107,7 @@ A key that holds nothing is a 404 with the message `no such file`, never the key
 ```go
 func (h *Handlers) AvatarLink(ctx context.Context, in GetAvatar) (Link, error) {
 	p := h.files.(storage.Presigner)
-	s, err := p.PresignGet(ctx, "avatars/"+in.Path.ID+".png", storage.GetURL{Expires: time.Hour})
+	s, err := p.PresignGet(ctx, "avatars/"+in.ID+".png", storage.GetURL{Expires: time.Hour})
 	return Link{URL: s.URL, Expires: s.Expires}, err
 }
 ```
@@ -129,26 +129,26 @@ A URL is built with no call to the store, so it is also given for a key that hol
 files, err := storage.NewLocal("var/uploads", storage.LocalOptions{Signer: signer, URL: "https://app.example.com/files"})
 
 type GetFile struct {
-	Path  struct{ Key string } // {key...}
-	Query struct{ Attachment string }
+	Key string `path:"key"` // {key...}
+	Attachment string `query:"attachment"`
 }
 
 type PutFile struct {
-	Path  struct{ Key string }
-	Query struct{ Size int64 } // signed with the URL
+	Key string `path:"key"`
+	Size int64 `query:"size"` // signed with the URL
 	Body  bites.BodyReader
 }
 
-app.Get("/files/{key...}", func(ctx context.Context, in GetFile) (bites.File, error) {
-	f, err := storage.Serve(ctx, files, in.Path.Key)
-	f.Attachment = in.Query.Attachment
+app.Public().Get("/files/{key...}", func(ctx context.Context, in GetFile) (bites.File, error) {
+	f, err := storage.Serve(ctx, files, in.Key)
+	f.Attachment = in.Attachment
 	return f, err
-}, bites.SignedBy(signer), bites.Public())
+}, bites.SignedBy(signer))
 
-app.Put("/files/{key...}", func(ctx context.Context, in PutFile) (bites.NoContent, error) {
-	_, err := files.Put(ctx, in.Path.Key, in.Body, storage.PutOptions{Size: in.Query.Size})
+app.Public().Put("/files/{key...}", func(ctx context.Context, in PutFile) (bites.NoContent, error) {
+	_, err := files.Put(ctx, in.Key, in.Body, storage.PutOptions{Size: in.Size})
 	return bites.NoContent{}, err
-}, bites.SignedBy(signer), bites.Public(), bites.MaxBody(100<<20))
+}, bites.SignedBy(signer), bites.MaxBody(100<<20))
 ```
 
 The signature covers the path and the query, so another key or another size is a 403 and an expired link a 410; a body that is not the signed size is refused by `Put`. The code that makes the URLs is the same as for S3.

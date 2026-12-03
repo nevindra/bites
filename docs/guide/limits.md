@@ -9,22 +9,22 @@ A server that has no limit has one anyway: its memory. bites chooses the limits 
 <!-- compiles: decls -->
 ```go
 func newApp() *bites.App {
-	return bites.New(bites.WithLimits(bites.Limits{
+	return bites.New(bites.Options{Limits: bites.Limits{
 		MaxBody:      4 << 20,
 		IdleTimeout:  2 * time.Minute,
 		WriteTimeout: 10 * time.Second,
-	}))
+	}})
 }
 ```
 
 ## The limits and their defaults
 
-**Each field of [`Limits`](../reference/app.md#limits) is given to [`WithLimits`](../reference/app.md#withlimits); the fields you leave at zero keep these defaults.**
+**Each field of [`Limits`](../reference/app.md#limits) is given to [`Options.Limits`](../reference/app.md#options); the fields you leave at zero keep these defaults.**
 
 | Field | Default | When it is passed |
 |---|---|---|
 | `MaxHead` | 8 KiB | the request head is answered 431 |
-| `MaxFields` | 100 | more header fields are a 431; more fields of a `Form` body are a 413; more members of a map in a `Query` (without a `Members` method) are a 400 |
+| `MaxFields` | 100 | more header fields are a 431; more fields of a `Form` body are a 413; more members of a map in a `Query` (without a `validate:"max=N"` tag) are a 400 |
 | `MaxBody` | 1 MiB, per route | a 413 |
 | `HeadTimeout` | 10 s | the connection is closed |
 | `BodyTimeout` | 30 s, per route (longer for a `MaxBody` over 3.75 MiB) | a 408 |
@@ -72,21 +72,22 @@ func importUsers(ctx context.Context, in Import) (bites.NoContent, error) {
 
 <!-- compiles: body -->
 ```go
-bulk := app.Group("/bulk", bites.MaxBody(16<<20), bites.BodyTimeout(time.Minute))
-bulk.Post("/users", importUsers)
-bulk.Post("/small", importUsers, bites.MaxBody(1<<10))
+bulk := app.Public().Group("/bulk")
+big := []bites.RouteOption{bites.MaxBody(16 << 20), bites.BodyTimeout(time.Minute)}
+bulk.Post("/users", importUsers, big...)
+bulk.Post("/small", importUsers, bites.MaxBody(1<<10), bites.BodyTimeout(time.Minute))
 ```
 
-[`MaxBody(n)`](../reference/input.md#maxbody) is the most bytes of request body the route reads, and [`BodyTimeout(d)`](../reference/input.md#bodytimeout) is how long it waits for the body. Both must be positive; `MaxBody(0)` or a nil option is refused when the group or route is made, naming where, even if the group has no route yet ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)).
+[`MaxBody(n)`](../reference/input.md#maxbody) is the most bytes of request body the route reads, and [`BodyTimeout(d)`](../reference/input.md#bodytimeout) is how long it waits for the body. Both must be positive; `MaxBody(0)` or a nil option is refused naming where it was given, at the call for a `nil` option and from `App.Check` for the others ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)).
 
-**A route with a large `MaxBody` gets a longer body timeout.** When neither the route, a group nor `WithLimits` gave a `BodyTimeout`, the route's is `max(30 s, MaxBody / 128 KiB/s)`: a route with `MaxBody(8<<20)` waits 64 s, because 30 s would need 2.2 Mbit/s and a slower link would get a 408 on every request. At or below 3.75 MiB it stays 30 s. The start-up log lists each route it moved (`route PUT /parts: body timeout, derived from max body bytes`); a `BodyTimeout` you give is used as it is ([ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md)).
+**A route with a large `MaxBody` gets a longer body timeout.** When neither the route nor `Options.Limits` gave a `BodyTimeout`, the route's is `max(30 s, MaxBody / 128 KiB/s)`: a route with `MaxBody(8<<20)` waits 64 s, because 30 s would need 2.2 Mbit/s and a slower link would get a 408 on every request. At or below 3.75 MiB it stays 30 s. The start-up log lists each route it moved (`route PUT /parts: body timeout, derived from max body bytes`); a `BodyTimeout` you give is used as it is ([ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md)).
 
 **An upload route sets its own limits.** A route whose Body is an `Upload` or a `BodyReader` has no default `MaxBody`: how much it may receive is the application's decision, so a route without one is refused at Registration. Its body timeout is derived from the size, `max(30 s, MaxBody / 128 KiB/s)`, and logged as `default`. Two more options bound it, and both are explained in [forms and uploads](./forms-and-uploads.md):
 
 - [`MaxParts(n)`](../reference/input.md#maxparts) is the most parts of one upload, 128 by default; more is a 413.
 - [`MaxInFlight(n)`](../reference/input.md#maxinflight) bounds the uploads of the route running at once. It has no default, because one would turn away real traffic, and the start-up log says `unlimited` for a route without it.
 
-**A multipart `Form` route is given `MaxBody` by its types.** When the route and its groups give none, it is the sum of the `MaxSize` of every file field (a list of files counts `MaxSize` times the maximum of its `Items`), `Limits.MaxFormBytes` when the form has a text field, and 1 KiB of framing for each of `MaxParts` parts (128 KiB by default), logged as `upload POST /x: max body bytes, derived from the Form's MaxSize, MaxFormBytes and MaxParts` with `source=default`. A `MaxBody` you give is kept when it is at least that and refused, naming the number, when it is smaller; a file type with no `MaxSize` or a list with no `Items` cannot be summed, so the route is given `MaxBody` as an `Upload` is. It adds bounds of its own: one file is bounded by the `MaxSize` of its type (a 413 at the file's field), a request keeps at most 256 KiB of files in memory (fixed in code), and the app keeps `UploadMemory` in all; past either a file waits on disk, so the disk a route may use is `MaxBody` a request and `MaxInFlight` requests. The 256 KiB and the 32 MiB are judgements, not measurements of a workload. The start-up log states the worst case of each such route and warns when `UploadDir` is on `tmpfs`, where a file written is memory. See [forms and uploads](./forms-and-uploads.md#receiving-a-form-with-its-files).
+**A multipart `Form` route is given `MaxBody` by its types.** When the route and its groups give none, it is the sum of the `MaxSize` of every file field (a list of files counts `MaxSize` times the `max` of its `validate` tag), `Limits.MaxFormBytes` when the form has a text field, and 1 KiB of framing for each of `MaxParts` parts (128 KiB by default), logged as `upload POST /x: max body bytes, derived from the Form's MaxSize, MaxFormBytes and MaxParts` with `source=default`. A `MaxBody` you give is kept when it is at least that and refused, naming the number, when it is smaller; a file type with no `MaxSize` or a list with no `max` cannot be summed, so the route is given `MaxBody` as an `Upload` is. It adds bounds of its own: one file is bounded by the `MaxSize` of its type (a 413 at the file's field), a request keeps at most 256 KiB of files in memory (fixed in code), and the app keeps `UploadMemory` in all; past either a file waits on disk, so the disk a route may use is `MaxBody` a request and `MaxInFlight` requests. The 256 KiB and the 32 MiB are judgements, not measurements of a workload. The start-up log states the worst case of each such route and warns when `UploadDir` is on `tmpfs`, where a file written is memory. See [forms and uploads](./forms-and-uploads.md#receiving-a-form-with-its-files).
 
 [`MaxMessage(n)`](../reference/websocket.md#maxmessage) is the same kind of option for a [WebSocket](./websockets.md) route or group.
 
@@ -122,7 +123,7 @@ Connection: close
 <!-- compiles: body -->
 ```go
 reports := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 4})
-app.Get("/reports/year", func(ctx context.Context, in struct{}) (bites.Text, error) {
+app.Public().Get("/reports/year", func(ctx context.Context, in struct{}) (bites.Text, error) {
 	return bites.Text{}, nil
 }, bites.Use(reports))
 ```
@@ -152,7 +153,7 @@ s := reports.Stats()
 slog.Info("reports", "running", s.Running, "waiting", s.Waiting, "shed", s.ShedFull+s.ShedWait)
 ```
 
-**A request that leaves gives its place back.** When the client disconnects while its request waits, or a [`Timeout`](./first-party-middleware.md#cutting-off-a-slow-handler) outside the limiter passes, the request leaves the backlog and takes no slot; it is not counted as shed. A handler that panics or returns an error releases its slot. When [Shutdown](./deploying.md) begins (after `WithShutdownDelay` has served for its length), the requests waiting are refused at once with a 503 and `Retry-After` so their clients retry elsewhere, and the ones running finish.
+**A request that leaves gives its place back.** When the client disconnects while its request waits, or a [`Timeout`](./first-party-middleware.md#cutting-off-a-slow-handler) outside the limiter passes, the request leaves the backlog and takes no slot; it is not counted as shed. A handler that panics or returns an error releases its slot. When [Shutdown](./deploying.md) begins (after `Options.ShutdownDelay` has served for its length), the requests waiting are refused at once with a 503 and `Retry-After` so their clients retry elsewhere, and the ones running finish.
 
 **What it does not count.** A `Stream` or `Events` that a handler returns runs after the middleware has returned, so the limit bounds the time to produce it and not its life. The limit is by request, not by cost, and not by client. A limiter belongs to one app. An `Upload` route may carry both this and [`MaxInFlight`](../reference/input.md#maxinflight): `MaxInFlight` refuses at once, before `100 Continue`, so the client never sends the body, and this one bounds the handler's work.
 

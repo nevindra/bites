@@ -11,7 +11,7 @@ The examples test this small app. Putting registration in a function that both `
 <!-- compiles: decls -->
 ```go
 type GetUser struct {
-	Path struct{ ID int64 }
+	ID int64 `path:"id"`
 }
 
 type User struct {
@@ -20,7 +20,7 @@ type User struct {
 }
 
 func getUser(ctx context.Context, in GetUser) (User, error) {
-	return User{ID: in.Path.ID, Name: "Ada"}, nil
+	return User{ID: in.ID, Name: "Ada"}, nil
 }
 
 func slow(ctx context.Context, in struct{}) (User, error) {
@@ -29,10 +29,10 @@ func slow(ctx context.Context, in struct{}) (User, error) {
 }
 
 // newApp registers every route; main calls it too.
-func newApp(opts ...bites.Option) *bites.App {
+func newApp(opts ...bites.Options) *bites.App {
 	app := bites.New(opts...)
-	app.Get("/users/{id}", getUser, bites.Public())
-	app.Get("/slow", slow, bites.Public(), bites.Use(bites.Timeout(2*time.Second)))
+	app.Public().Get("/users/{id}", getUser)
+	app.Public().Get("/slow", slow, bites.Use(bites.Timeout(2*time.Second)))
 	return app
 }
 ```
@@ -65,13 +65,13 @@ A [`bitetest.Request`](../reference/bitetest.md#bitetestrequest) has `Method`, `
 
 ## Sending a JSON body
 
-**Give the body as a Go value in `JSON`, usually the value of the route's own Body section, and `Do` writes it as a client of the app writes it: with the app's codec and [naming policy](./requests.md#wire-names), and `Content-Type: application/json`.** So the test needs no hand-written JSON string and no header, and a struct with no `json` tags arrives under the names the route reads (`customer_name` under `SnakeCase`); an `Opt` left absent is left out, a `Null` is written as the app writes it ([ADR 0027](../adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)).
+**Give the body as a Go value in `JSON`, usually the value of the route's own Body field, and `Do` writes it as a client of the app writes it: with the app's codec and [naming policy](./requests.md#wire-names), and `Content-Type: application/json`.** So the test needs no hand-written JSON string and no header, and a struct with no `json` tags arrives under the names the route reads (`customer_name` under `SnakeCase`); an `Opt` left absent is left out, a `Null` is written as the app writes it ([ADR 0027](../adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)).
 
 <!-- compiles: decls -->
 ```go
 type CreateUser struct {
 	Body struct {
-		Name  bites.NonEmpty
+		Name  string `validate:"min=1"`
 		Email bites.Opt[string]
 	}
 }
@@ -82,7 +82,7 @@ func createUser(ctx context.Context, in CreateUser) (bites.Created[User], error)
 
 func TestCreatingAUserAnswers201WithItsLocation(t *testing.T) {
 	app := newApp()
-	app.Post("/users", createUser)
+	app.Public().Post("/users", createUser)
 	srv := bitetest.Start(t, app)
 
 	var create CreateUser
@@ -97,16 +97,16 @@ func TestCreatingAUserAnswers201WithItsLocation(t *testing.T) {
 
 A `Content-Type` in `Header` is kept, for a route that reads another JSON type. A map is written with its keys as they are, for a member no Go type of yours has. **`Body` is for the bytes themselves**: JSON that is deliberately broken (`[]byte(`{"name":`)`), a literal `null` or anything that is neither JSON nor a form, with its `Content-Type` in `Header`. Giving more than one of `Body`, `JSON` and `Form` fails the test and says to give one, and a value the app's codec cannot write (a type with a channel or a func field) fails it with the reason. A route whose Body is a `Raw[T]` is sent its `in.Body.Value`; a `Raw` itself or an upload given as `JSON` fails the test and says what to send. A nil `JSON` sends no body.
 
-**A form is sent as the value of the route's `Form` section, and its files as `Files`.** `Form` is written as a client writes it, under the wire names, urlencoded when the type has no file field and multipart when it has, so a test never builds a multipart body by hand: `srv.Do(bitetest.Request{Method: "POST", Target: "/listings", Form: listingForm{Title: "Flat"}, Files: []bitetest.File{{Field: "cover", FileName: "c.png", Content: png}}})`. `Field` is the wire name of the file field (`cover`), `FileName` is `upload` and `ContentType` is `application/octet-stream` when left empty. `Files` with a form that has no file field, or a file whose `Field` is none of the form's, fails the test naming them ([`File`](../reference/bitetest.md#bitetestfile)).
+**A form is sent as the value of the route's `Form` field, and its files as `Files`.** `Form` is written as a client writes it, under the form names, urlencoded when the type has no file field and multipart when it has, so a test never builds a multipart body by hand: `srv.Do(bitetest.Request{Method: "POST", Target: "/listings", Form: listingForm{Title: "Flat"}, Files: []bitetest.File{{Field: "cover", FileName: "c.png", Content: png}}})`. `Field` is the wire name of the file field (`cover`), `FileName` is `upload` and `ContentType` is `application/octet-stream` when left empty. `Files` with a form that has no file field, or a file whose `Field` is none of the form's, fails the test naming them ([`File`](../reference/bitetest.md#bitetestfile)).
 
 ## What the app logs
 
-**`bitetest.Start` gives an app that has no logger of its own the test's log, so a passing test prints nothing and a failing one shows what the app said.** An App logs a dozen start-up lines about its settings, and every handler error and recovered panic with its cause; to the default logger that was fourteen lines per app, every test, whether it failed or not. Through `tb.Log` they appear with `go test -v` and under a failing test, in order, where the failure is. To assert on the log, or to see it always, give the app a logger of your own with `bites.WithLogger`: `Start` leaves it alone.
+**`bitetest.Start` gives an app that has no logger of its own the test's log, so a passing test prints nothing and a failing one shows what the app said.** An App logs a dozen start-up lines about its settings, and every handler error and recovered panic with its cause; to the default logger that was fourteen lines per app, every test, whether it failed or not. Through `tb.Log` they appear with `go test -v` and under a failing test, in order, where the failure is. To assert on the log, or to see it always, give the app a logger of your own with `bites.Options.Logger`: `Start` leaves it alone.
 
 <!-- compiles: body -->
 ```go
 var buf bytes.Buffer
-app = bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(&buf, nil))))
+app = bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(&buf, nil))})
 ```
 
 ## Testing what a client gets when it is wrong
@@ -178,16 +178,16 @@ func newApp() *bites.App {
 		}
 		return User{ID: d.Session.Value.UserID}, nil
 	})
-	adminOnly := bites.Policy(func(_ context.Context, _ bites.Request, d struct{ User User }) error {
+	adminOnly := bites.Allow(func(_ context.Context, _ bites.Request, d struct{ User User }) error {
 		if d.User.ID != 1 {
 			return bites.Forbidden("admins only")
 		}
 		return nil
 	})
-	app.Get("/admin", func(_ context.Context, in struct{ User User }) (User, error) { return in.User, nil }, adminOnly)
-	app.Get("/old", func(context.Context, struct{}) (bites.Redirect, error) {
+	app.Require(adminOnly).Get("/admin", func(_ context.Context, in struct{ User User }) (User, error) { return in.User, nil })
+	app.Public().Get("/old", func(context.Context, struct{}) (bites.Redirect, error) {
 		return bites.Redirect{Location: "/admin"}, nil
-	}, bites.Public())
+	})
 	return app
 }
 
@@ -227,13 +227,13 @@ A Client keeps and sends cookies by a browser's rules, judged on the app's `Cloc
 
 ## Moving time
 
-**Give the app a [`bitetest.Clock`](../reference/bitetest.md#bitetestclock) and a timeout is reached by advancing it, with nothing to sleep for.** [`bitetest.NewClock()`](../reference/bitetest.md#bitetestnewclock) reads 2026-01-01 00:00:00 UTC and moves only when `Advance` is called. Pass it with [`WithClock`](../reference/app.md#withclock) before the app starts.
+**Give the app a [`bitetest.Clock`](../reference/bitetest.md#bitetestclock) and a timeout is reached by advancing it, with nothing to sleep for.** [`bitetest.NewClock()`](../reference/bitetest.md#bitetestnewclock) reads 2026-01-01 00:00:00 UTC and moves only when `Advance` is called. Pass it with [`Options.Clock`](../reference/app.md#options) before the app starts.
 
 <!-- compiles: decls -->
 ```go
 func TestASlowHandlerIsAnswered503WhenTheTimeoutPasses(t *testing.T) {
 	clk := bitetest.NewClock()
-	srv := bitetest.Start(t, newApp(bites.WithClock(clk)))
+	srv := bitetest.Start(t, newApp(bites.Options{Clock: clk}))
 
 	done := make(chan bitetest.Response, 1)
 	go func() { done <- srv.Do(bitetest.Request{Method: "GET", Target: "/slow"}) }()
@@ -300,9 +300,9 @@ type Echo struct {
 
 func TestAWebSocketEchoesAMessageAndAnswersAClose(t *testing.T) {
 	clk := bitetest.NewClock()
-	app := bites.New(bites.WithClock(clk))
+	app := bites.New(bites.Options{Clock: clk})
 	app.Public()
-	app.WebSocket("/echo", func(ctx context.Context, in struct{}, s *bites.Socket[Echo]) (bites.Inbox[Echo, Echo], error) {
+	app.Public().WebSocket("/echo", func(ctx context.Context, in struct{}, s *bites.Socket[Echo]) (bites.Inbox[Echo, Echo], error) {
 		return bites.Inbox[Echo, Echo]{
 			OnMessage: func(ctx context.Context, s *bites.Socket[Echo], m Echo) error { return s.Send(m) },
 		}, nil
@@ -374,7 +374,7 @@ func TestOrderEvents(t *testing.T) {
 	updates := make(chan string)
 	app := bites.New()
 	app.Public()
-	app.Get("/orders/{id}/events", func(_ context.Context, in struct{ Path struct{ ID int64 } }) (bites.Events[string], error) {
+	app.Public().Get("/orders/{id}/events", func(_ context.Context, in struct{ ID int64 `path:"id"` }) (bites.Events[string], error) {
 		return bites.Events[string]{Send: func(ctx context.Context, e bites.EventSender[string]) error {
 			if err := e.Comment("ready"); err != nil { // the test waits for this before it publishes
 				return err
@@ -403,7 +403,7 @@ A stream that was refused (a 401, a 404 for an unknown order) is tested with `Do
 
 ## Testing shutdown
 
-**Shutdown with no [`WithShutdownDelay`](../reference/observability.md#withshutdowndelay) closes the listener at once, so a request a test sends after it fails, and the failure says so.** To test what a client sees while the app drains (readiness turning 503, requests still served), give the App a delay and a [`bitetest.Clock`](../reference/bitetest.md#bitetestclock): the delay is measured on the app's clock, so `Shutdown` waits on its own goroutine until the test advances the clock past it ([ADR 0052](../adr/0052-health-and-readiness-follow-shutdown.md)).
+**Shutdown with no [`Options.ShutdownDelay`](../reference/observability.md#optionsshutdowndelay) closes the listener at once, so a request a test sends after it fails, and the failure says so.** To test what a client sees while the app drains (readiness turning 503, requests still served), give the App a delay and a [`bitetest.Clock`](../reference/bitetest.md#bitetestclock): the delay is measured on the app's clock, so [`Server.Shutdown`](../reference/bitetest.md#bitetestservershutdown) waits on its own goroutine until the test advances the clock past it ([ADR 0052](../adr/0052-health-and-readiness-follow-shutdown.md)).
 
 <!-- compiles -->
 ```go
@@ -420,17 +420,12 @@ import (
 
 func TestReadinessFailsAndRequestsAreServedDuringTheShutdownDelay(t *testing.T) {
 	clk := bitetest.NewClock()
-	app := bites.New(
-		bites.WithClock(clk),
-		bites.WithHealth(bites.Health{Live: "/livez", Ready: "/readyz"}),
-		bites.WithShutdownDelay(5*time.Second),
-	)
-	app.Public()
-	app.Get("/orders", func(context.Context, struct{}) (bites.NoContent, error) { return bites.NoContent{}, nil })
+	app := bites.New(bites.Options{Clock: clk, ShutdownDelay: 5 * time.Second})
+	app.Public().Get("/orders", func(context.Context, struct{}) (bites.NoContent, error) { return bites.NoContent{}, nil })
 	srv := bitetest.Start(t, app)
 
 	stopped := make(chan error, 1)
-	go func() { stopped <- app.Shutdown(context.Background()) }()
+	go func() { stopped <- srv.Shutdown(context.Background()) }()
 	for clk.Pending() == 0 { // wait for Shutdown to start the delay's timer
 		time.Sleep(time.Millisecond)
 	}
@@ -449,9 +444,9 @@ func TestReadinessFailsAndRequestsAreServedDuringTheShutdownDelay(t *testing.T) 
 }
 ```
 
-## Testing a service
+## Testing a Component
 
-**`bitetest.Start` runs the `Start` function of every [`Service`](../reference/app.md#service) before it returns, so the first request of a test sees a started service, and a `Start` that fails fails the test with its error.** The end-of-test cleanup (`Close`) runs each `Stop` with a context that is already done and waits for it, so a test leaks no worker. To see `BeforeShutdown` and a graceful `Stop`, call `app.Shutdown` yourself ([ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)). Their deadlines are real time, never the app's clock.
+**`bitetest.Start` migrates, checks and starts every [Component](../reference/app.md#appmanage) given to `Manage` before it returns, so the first request of a test sees a started Component, and a `Check` or `Run` that fails fails the test with its error.** The end-of-test cleanup (`Close`) cancels each `Run` and calls each `Close`, so a test leaks no worker. To see a graceful stop, call `srv.Shutdown` yourself ([ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)). Their deadlines are real time, never the app's clock.
 
 <!-- compiles -->
 ```go
@@ -466,25 +461,29 @@ import (
 	"github.com/nevindra/bites/bitetest"
 )
 
+// worker is a Component with a Run: it runs while the app serves and ends with it.
+type worker struct{ running, ended chan struct{} }
+
+func (w *worker) Run(ctx context.Context) error {
+	close(w.running)
+	<-ctx.Done()
+	close(w.ended)
+	return nil
+}
+
 func TestAWorkerRunsWhileTheAppServesAndStopsAtShutdown(t *testing.T) {
-	running, ended := make(chan struct{}), make(chan struct{})
+	w := &worker{running: make(chan struct{}), ended: make(chan struct{})}
 	app := bites.New()
-	app.Service(bites.Service{
-		Name: "worker",
-		Start: func(ctx context.Context) error {
-			go func() { close(running); <-ctx.Done(); close(ended) }()
-			return nil
-		},
-		Stop: func(context.Context) error { <-ended; return nil },
-	})
-	bitetest.Start(t, app)
-	<-running
+	app.Manage(w)
+	srv := bitetest.Start(t, app)
+	<-w.running
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := app.Shutdown(ctx); err != nil {
+	if err := srv.Shutdown(ctx); err != nil {
 		t.Fatal(err)
 	}
+	<-w.ended
 }
 ```
 
@@ -495,8 +494,8 @@ func TestAWorkerRunsWhileTheAppServesAndStopsAtShutdown(t *testing.T) {
 func TestThePurgeRunsAfterOneInterval(t *testing.T) {
 	clk := bitetest.NewClock()
 	ran := make(chan struct{}, 1)
-	app := bites.New(bites.WithClock(clk))
-	app.Service(bites.Every("purge", time.Hour, func(context.Context) error { ran <- struct{}{}; return nil }))
+	app := bites.New(bites.Options{Clock: clk})
+	app.Manage(bites.Every("purge", time.Hour, func(context.Context) error { ran <- struct{}{}; return nil }))
 	bitetest.Start(t, app)
 
 	clk.Advance(time.Hour)
@@ -516,7 +515,7 @@ func TestThePurgeRunsAfterOneInterval(t *testing.T) {
 ```go
 func TestTheAPIDocumentIsTheOneInTestdata(t *testing.T) {
 	app := newApp()
-	app.OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1"})
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1"})
 	bitetest.Document(t, app, "testdata/openapi.json")
 }
 ```
@@ -539,51 +538,39 @@ The document comes from [`App.OpenAPIDocument`](../reference/openapi.md#appopena
 
 ## Catching every refusal in a test
 
-**A route that cannot work panics when it is registered, so a test that builds the app fails with the message; it does not wait for the deploy.** This is why `newApp` exists: `main` and the test call the same function.
+**A route that cannot work is refused by [`App.Check`](../reference/app.md#appcheck), which returns every mistake of the app at once, so a test that checks the app fails with the messages; it does not wait for the deploy.** This is why `newApp` exists: `main` and the test call the same function.
 
 <!-- compiles: decls -->
 ```go
 func TestTheAppRegisters(t *testing.T) {
-	_ = newApp() // a RegistrationError fails the test with its message
+	if err := newApp().Check(); err != nil { // every mistake of the app, each with its line
+		t.Fatal(err)
+	}
 }
 ```
 
-A Provider whose dependency nothing provides, an Input whose path wildcard has no field and a middleware given a bad option are all refused here ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)). A test that starts the whole app with `bitetest.Start` also covers the middleware chain and the OpenAPI document, which is built when the app starts serving.
+A Provider whose dependency nothing provides, an Input whose path wildcard has no field and a middleware given a bad option are all refused here ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)). `bitetest.Start` runs `Check` too, and also covers the middleware chain and the OpenAPI document, which is built when the app starts serving.
 
 ## Testing the text of a refusal
 
-**A refusal is a [`*RegistrationError`](../reference/app.md#registrationerror), and a test recovers it and reads its text.** It is an error, so `errors.As` finds it ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)).
+**A refusal is a [`*RegistrationError`](../reference/app.md#registrationerror), and `Check` returns every one of an app as [`RegistrationErrors`](../reference/app.md#registrationerrors), so a test reads the text of the error.** A mistake that depends only on the call (a nil handler, a zero Policy) panics at the call with the same error, which a test recovers. It is an error, so `errors.As` finds it ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)).
 
 <!-- compiles: decls -->
 ```go
 type NoPath struct{}
 
-// refusal returns the RegistrationError that register panics with, or nil.
-func refusal(register func()) (re *bites.RegistrationError) {
-	defer func() {
-		if r := recover(); r != nil {
-			err, _ := r.(error)
-			if !errors.As(err, &re) {
-				panic(r)
-			}
-		}
-	}()
-	register()
-	return nil
-}
-
 func TestAPatternWithAWildcardNeedsAPathField(t *testing.T) {
-	re := refusal(func() {
-		bites.New().Get("/users/{id}", func(ctx context.Context, in NoPath) (User, error) {
-			return User{}, nil
-		})
+	app := bites.New()
+	app.Public().Get("/users/{id}", func(ctx context.Context, in NoPath) (User, error) {
+		return User{}, nil
 	})
-	if re == nil {
+	err := app.Check()
+	if err == nil {
 		t.Fatal("the route was accepted")
 	}
-	want := "GET /users/{id}: the pattern has {id}, but NoPath has no Path section"
-	if !strings.HasPrefix(re.Error(), want) || !strings.Contains(re.Error(), "registered at ") {
-		t.Fatalf("got %q", re.Error())
+	want := "GET /users/{id}: the pattern has {id}, but NoPath has no field tagged path:\"id\""
+	if !strings.HasPrefix(err.Error(), want) || !strings.Contains(err.Error(), "registered at ") {
+		t.Fatalf("got %q", err.Error())
 	}
 }
 ```
@@ -591,11 +578,11 @@ func TestAPatternWithAWildcardNeedsAPathField(t *testing.T) {
 The message is the route, the reason and where the route was registered, so a test can pin all three:
 
 ```text
-GET /users/{id}: the pattern has {id}, but NoPath has no Path section
+GET /users/{id}: the pattern has {id}, but NoPath has no field tagged path:"id"
 	registered at users_test.go:59
 ```
 
-Pin the start of the message and the presence of `registered at`, not the line number, which moves when the file does. The same function checks the constructors of the [first-party middleware](./first-party-middleware.md) (a `CORS` with no origin), `WithLimits` with a negative field, and a group's late `Use`.
+Pin the start of the message and the presence of `registered at`, not the line number, which moves when the file does. The same function checks the constructors of the [first-party middleware](./first-party-middleware.md) (a `CORS` with no origin), `Options.Limits` with a negative field, and a `Use` after `Check`.
 
 ## Testing a store you wrote
 

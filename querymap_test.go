@@ -3,6 +3,7 @@ package bites_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,40 +15,40 @@ import (
 
 // ---- A map in the query: filter[name]=x, the deepObject style (ADR 0042) ----
 
+// filterKey checks the keys of a map itself: a map's keys have no rule tag, so a key type that
+// allows only some keys decodes itself (ADR 0021).
 type filterKey string
 
-func (filterKey) Values() []filterKey { return []filterKey{"name", "age"} }
+func (k *filterKey) UnmarshalText(b []byte) error {
+	if s := string(b); s == "name" || s == "age" {
+		*k = filterKey(s)
+		return nil
+	}
+	return errors.New("not a filter")
+}
 
 type shortFilter map[string]string
 
-func (shortFilter) Members() (int, int) { return 1, 2 }
-
 type (
 	MapIn struct {
-		Query struct {
-			Filter map[string]string
-			Page   int
-		}
+		Filter map[string]string `query:"filter"`
+		Page   int               `query:"page"`
 	}
 	MapOptIn struct {
-		Query struct{ Filter bites.Opt[map[string]int] }
+		Filter bites.Opt[map[string]int] `query:"filter"`
 	}
 	MapKeysIn struct {
-		Query struct{ Filter map[filterKey]string }
+		Filter map[filterKey]string `query:"filter"`
 	}
 	MapBoundIn struct {
-		Query struct{ Filter shortFilter }
+		Filter shortFilter `query:"filter" validate:"min=1,max=2"`
 	}
 	MapTypedIn struct {
-		Query struct {
-			Range bites.Opt[map[string]bites.Date]
-		}
+		Range bites.Opt[map[string]bites.Date] `query:"range"`
 	}
 	MapTwoIn struct {
-		Query struct {
-			Filter map[string]string
-			Sort   map[string]string
-		}
+		Filter map[string]string `query:"filter"`
+		Sort   map[string]string `query:"sort"`
 	}
 )
 
@@ -55,50 +56,57 @@ type (
 type (
 	mapItems map[string]string
 	MapPath  struct {
-		Path struct{ ID map[string]string }
+		ID map[string]string `path:"id"`
 	}
 	MapHeader struct {
-		Header struct{ XFilter map[string]string }
+		XFilter map[string]string `header:"X-Filter"`
 	}
 	MapCookie struct {
-		Cookie struct{ Filter map[string]string }
+		Filter map[string]string `cookie:"filter"`
 	}
 	MapForm struct {
 		Form struct{ Filter map[string]string }
 	}
 	MapIntKey struct {
-		Query struct{ Filter map[int]string }
+		Filter map[int]string `query:"filter"`
 	}
 	MapOfOpt struct {
-		Query struct{ Filter map[string]bites.Opt[int] }
+		Filter map[string]bites.Opt[int] `query:"filter"`
 	}
 	MapOfList struct {
-		Query struct{ Filter map[string][]string }
+		Filter map[string][]string `query:"filter"`
 	}
 	MapOfStruct struct {
-		Query struct{ Filter map[string]struct{ A int } }
+		Filter map[string]struct{ A int } `query:"filter"`
 	}
-	MapDefault struct{ Query mapDefaultQuery }
-	MapItems   struct{ Query struct{ Filter mapItems } }
+	MapDefault struct{ mapDefaultQuery }
+	MapItems   struct {
+		Filter mapItems `query:"filter" validate:"unique"`
+	}
 	MapTooMany struct {
-		Query struct{ A, B, C, D, E map[string]string }
+		A map[string]string `query:"a"`
+		B map[string]string `query:"b"`
+		C map[string]string `query:"c"`
+		D map[string]string `query:"d"`
+		E map[string]string `query:"e"`
 	}
 )
 
-type mapDefaultQuery struct{ Filter map[string]string }
+type mapDefaultQuery struct {
+	Filter map[string]string `query:"filter" default:"a"`
+}
 
-func (mapDefaultQuery) Defaults() map[string]string { return map[string]string{"Filter": "a"} }
-func (mapItems) Items() (int, int)                  { return 1, 2 }
+func (mapItems) Items() (int, int) { return 1, 2 }
 
-func mapSrv(t *testing.T, opts ...bites.Option) *bitetest.Server {
+func mapSrv(t *testing.T, opts ...func(*bites.Options)) *bitetest.Server {
 	return startWith(t, func(app *bites.App) {
-		app.Get("/m", func(_ context.Context, in MapIn) (map[string]string, error) { return in.Query.Filter, nil })
-		app.Get("/o", func(_ context.Context, in MapOptIn) (struct {
+		app.Public().Get("/m", func(_ context.Context, in MapIn) (map[string]string, error) { return in.Filter, nil })
+		app.Public().Get("/o", func(_ context.Context, in MapOptIn) (struct {
 			N   int
 			Set bool
 			Sum int
 		}, error) {
-			m, ok := in.Query.Filter.Get()
+			m, ok := in.Filter.Get()
 			sum := 0
 			for _, v := range m {
 				sum += v
@@ -109,15 +117,21 @@ func mapSrv(t *testing.T, opts ...bites.Option) *bitetest.Server {
 				Sum int
 			}{len(m), ok, sum}, nil
 		})
-		app.Get("/k", func(_ context.Context, in MapKeysIn) (map[filterKey]string, error) { return in.Query.Filter, nil })
-		app.Get("/b", func(_ context.Context, in MapBoundIn) (shortFilter, error) { return in.Query.Filter, nil })
-		app.Get("/t", func(_ context.Context, in MapTypedIn) (int, error) { m, _ := in.Query.Range.Get(); return len(m), nil })
-		app.Get("/2", func(_ context.Context, in MapTwoIn) (map[string]string, error) {
+		app.Public().Get("/k", func(_ context.Context, in MapKeysIn) (map[string]string, error) {
 			out := map[string]string{}
-			for k, v := range in.Query.Filter {
+			for k, v := range in.Filter {
+				out[string(k)] = v
+			}
+			return out, nil
+		})
+		app.Public().Get("/b", func(_ context.Context, in MapBoundIn) (shortFilter, error) { return in.Filter, nil })
+		app.Public().Get("/t", func(_ context.Context, in MapTypedIn) (int, error) { m, _ := in.Range.Get(); return len(m), nil })
+		app.Public().Get("/2", func(_ context.Context, in MapTwoIn) (map[string]string, error) {
+			out := map[string]string{}
+			for k, v := range in.Filter {
 				out["f."+k] = v
 			}
-			for k, v := range in.Query.Sort {
+			for k, v := range in.Sort {
 				out["s."+k] = v
 			}
 			return out, nil
@@ -186,13 +200,13 @@ func TestAMemberSentTwiceIsA400SentMoreThanOnceNamedOnce(t *testing.T) {
 		`{"title":"Bad Request","status":400,"errors":[{"location":"query.filter[a]","message":"sent more than once"}]}`)
 }
 
-func TestAKeyTypeWithValuesListsTheKeysThatAreAllowed(t *testing.T) {
+func TestAKeyTypeThatDecodesItselfListsTheKeysThatAreAllowed(t *testing.T) {
 	srv := mapSrv(t)
 	if r := getMap(srv, "/k?filter[name]=x&filter[age]=3"); r.Status != 200 || r.Text() != `{"age":"3","name":"x"}` {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 	wantProblem(t, getMap(srv, "/k?filter[name]=x&filter[nmae]=y"), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"query.filter[nmae]","message":"expected one of: name, age","rule":"values"}]}`)
+		`{"title":"Bad Request","status":400,"errors":[{"location":"query.filter[nmae]","message":"expected a valid value of type bites_test.filterKey","rule":"type"}]}`)
 }
 
 func TestABoundOnTheMembersOfANamedMapIsA400BeforeAnythingIsStored(t *testing.T) {
@@ -219,7 +233,7 @@ func TestAMapWithMoreMembersThanTheLimitIsA400WithNoMapBuiltAndThePairsOverTheHe
 	if r := getMap(srv, "/m?page=1"+q.String()); r.Status != 431 {
 		t.Fatalf("10,000 members are %d, want the 431 of the head limit: %s", r.Status, r.Text())
 	}
-	big := mapSrv(t, bites.WithLimits(bites.Limits{MaxHead: 1 << 20}))
+	big := mapSrv(t, func(o *bites.Options) { o.Limits = bites.Limits{MaxHead: 1 << 20} })
 	r := getMap(big, "/m?page=1"+q.String())
 	if r.Status != 400 || strings.Count(r.Text(), `"location"`) != 1 || !strings.Contains(r.Text(), "must have at most 100 members") {
 		t.Fatalf("10,000 members in a big head are one error, got %d %s", r.Status, r.Text())
@@ -252,7 +266,7 @@ func TestAKeyThatIsNotTheMapsNameIsAnUnknownKeyAsBefore(t *testing.T) {
 	if r := getMap(srv, "/m?page=1&filters[a]=x&[a]=y&other[b]=z&filter[a]=1"); r.Status != 200 || r.Text() != `{"a":"1"}` {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
-	strict := mapSrv(t, bites.WithRejectUnknownQueryKeys())
+	strict := mapSrv(t, func(o *bites.Options) { o.RejectUnknownQueryKeys = true })
 	wantProblem(t, getMap(strict, "/m?page=1&filter[a]=1&filters[a]=x"), 400,
 		`{"title":"Bad Request","status":400,"errors":[{"location":"query.filters[a]","message":"unknown query parameter; this route takes filter[key], page"}]}`)
 }
@@ -290,11 +304,11 @@ func TestTwoMapsInOneQueryAreFilledApart(t *testing.T) {
 
 func TestAMapIsDocumentedAsADeepObjectWithTheValuesSchemaTheKeysAndTheBound(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Get("/m", func(context.Context, MapIn) (struct{}, error) { return struct{}{}, nil })
-		app.Get("/k", func(context.Context, MapKeysIn) (struct{}, error) { return struct{}{}, nil })
-		app.Get("/b", func(context.Context, MapBoundIn) (struct{}, error) { return struct{}{}, nil })
-		app.Get("/o", func(context.Context, MapOptIn) (struct{}, error) { return struct{}{}, nil })
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Get("/m", func(context.Context, MapIn) (struct{}, error) { return struct{}{}, nil })
+		app.Public().Get("/k", func(context.Context, MapKeysIn) (struct{}, error) { return struct{}{}, nil })
+		app.Public().Get("/b", func(context.Context, MapBoundIn) (struct{}, error) { return struct{}{}, nil })
+		app.Public().Get("/o", func(context.Context, MapOptIn) (struct{}, error) { return struct{}{}, nil })
 	})
 	var doc struct {
 		Paths map[string]map[string]struct{ Parameters []map[string]any }
@@ -320,8 +334,8 @@ func TestAMapIsDocumentedAsADeepObjectWithTheValuesSchemaTheKeysAndTheBound(t *t
 		t.Errorf("an object of strings, at most 100 members, any key: %v", s)
 	}
 	k := schema(param("/k"))
-	if pn, _ := k["propertyNames"].(map[string]any); pn == nil || (pn["$ref"] == nil && pn["enum"] == nil) {
-		t.Errorf("a key type with Values lists the keys: %v", k)
+	if pn, _ := k["propertyNames"].(map[string]any); pn == nil {
+		t.Errorf("a key type of its own states the keys' schema: %v", k)
 	}
 	b := schema(param("/b"))
 	if b["minProperties"] != float64(1) || b["maxProperties"] != float64(2) {
@@ -336,7 +350,7 @@ func TestAMapIsDocumentedAsADeepObjectWithTheValuesSchemaTheKeysAndTheBound(t *t
 func TestEveryMemberOfAMapSeenByTheHandlerLivesPastTheRequest(t *testing.T) {
 	var kept map[string]string
 	srv := startWith(t, func(app *bites.App) {
-		app.Get("/m", func(_ context.Context, in MapIn) (int, error) { kept = in.Query.Filter; return len(kept), nil })
+		app.Public().Get("/m", func(_ context.Context, in MapIn) (int, error) { kept = in.Filter; return len(kept), nil })
 	})
 	getMap(srv, "/m?page=1&filter[alpha]=one&filter[beta]=two")
 	getMap(srv, "/m?page=1&filter[alpha]=XXX&filter[beta]=YYY")
@@ -353,18 +367,14 @@ func TestEveryMemberOfAMapSeenByTheHandlerLivesPastTheRequest(t *testing.T) {
 var _ = bites.Opt[int]{}
 
 type fixedFilterQuery struct {
-	Name string
-	Age  int
-}
-
-func (fixedFilterQuery) WireNames() map[string]string {
-	return map[string]string{"Name": "filter[name]", "Age": "filter[age]"}
+	Name string `query:"filter[name]"`
+	Age  int    `query:"filter[age]"`
 }
 
 func TestKeysKnownInAdvanceWithTheirOwnTypesAreFieldsNamedWithTheBrackets(t *testing.T) {
 	srv := startWith(t, func(app *bites.App) {
-		app.Get("/f", func(_ context.Context, in struct{ Query fixedFilterQuery }) (fixedFilterQuery, error) {
-			return in.Query, nil
+		app.Public().Get("/f", func(_ context.Context, in struct{ fixedFilterQuery }) (fixedFilterQuery, error) {
+			return in.fixedFilterQuery, nil
 		})
 	})
 	if r := getMap(srv, "/f?filter[name]=x&filter%5Bage%5D=3"); r.Status != 200 || r.Text() != `{"name":"x","age":3}` {

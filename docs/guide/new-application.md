@@ -81,7 +81,7 @@ go run . check                  # is this configuration ready to deploy?
 
 **`newApp(Deps)` builds the app; `main` and the tests both call it.** `Deps` is what the app is built from: the `pg.DB` (the pool in `main`, a transaction in a test), the logger, the clock, and with `-auth` the keys, the stores and the function that delivers a reset link. The middleware are `RequestID`, `SecurityHeaders` and a limit of 600 requests a minute per client address; the access log, `/livez` and `/readyz` are options of the app, and the body limit is 64 KiB. `/openapi.json` serves the API document and states `Public()`.
 
-Every route states who may call it ([Policies](./policies.md)). Without `-auth` there is no user, so the notes group states `bites.Public()`, with a comment where a policy would go; with it, the group states `bites.Policy(signedIn)`.
+Every route states who may call it ([Policies](./policies.md)). Without `-auth` there is no user, so the notes routes are added to `app.Public()`, with a comment where a policy would go; with it, they are added to `app.Require(bites.Allow(signedIn))`.
 
 ## The database and the tests
 

@@ -12,10 +12,10 @@ import (
 func BudgetRoute(t *testing.T, mw Middleware) net.Conn {
 	return memRigWith(t, nil, func(a *App) {
 		if mw == nil {
-			a.Post("/users/{id}", budgetHandler)
+			a.Public().Post("/users/{id}", budgetHandler)
 			return
 		}
-		a.Post("/users/{id}", budgetHandler, Use(mw))
+		a.Public().Post("/users/{id}", budgetHandler, Use(mw))
 	})
 }
 

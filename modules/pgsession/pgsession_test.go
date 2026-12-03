@@ -409,18 +409,18 @@ func (l Login) SessionOwner() string { return l.UserID }
 func TestARevokedOwnerIsSignedOutOnTheNextRequestThroughBites(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, pgsession.Options{})
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
 	logins := bites.NewSessions[Login](bites.SessionOptions{Keys: [][]byte{bytes.Repeat([]byte{7}, bites.SessionKeyLen)}, Store: st})
 	app.Provide(logins.Load)
-	app.Post("/login/{user}", func(ctx context.Context, in struct {
+	app.Public().Post("/login/{user}", func(ctx context.Context, in struct {
 		S    bites.Session[Login]
-		Path struct{ User string }
+		User string `path:"user"`
 	}) (bites.NoContent, error) {
-		c, err := in.S.Renew(ctx, Login{UserID: in.Path.User})
+		c, err := in.S.Renew(ctx, Login{UserID: in.User})
 		return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
 	})
-	app.Get("/me", func(_ context.Context, in struct{ S bites.Session[Login] }) (string, error) {
+	app.Public().Get("/me", func(_ context.Context, in struct{ S bites.Session[Login] }) (string, error) {
 		if in.S.IsNew() {
 			return "anonymous", nil
 		}
@@ -469,9 +469,9 @@ func appCtx(t *testing.T) (context.Context, *bitetest.Clock) {
 	t.Helper()
 	clk := bitetest.NewClock()
 	got := make(chan context.Context, 1)
-	app := bites.New(bites.WithClock(clk))
-	app.Public()
-	app.Service(bites.Service{Name: "clock", Start: func(c context.Context) error { got <- c; return nil }})
+	app := bites.New(bites.Options{Clock: clk})
+
+	app.Manage(bites.Service{Name: "clock", Start: func(c context.Context) error { got <- c; return nil }})
 	bitetest.Start(t, app)
 	select {
 	case c := <-got:
@@ -511,9 +511,9 @@ func TestTheServiceSweepsOnTheAppClock(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, pgsession.Options{SweepEvery: time.Minute})
 	clk := bitetest.NewClock()
-	app := bites.New(bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	app.Service(st.Service())
+	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	app.Manage(st.Service())
 	bitetest.Start(t, app)
 	// Expired for the app's clock after two minutes, live for the database's for years.
 	if err := st.Save(ctx, "a", []byte("x"), clk.Now().Add(90*time.Second)); err != nil {
@@ -647,20 +647,20 @@ func TestOnRefusesANilDBAndSaysWhatToGive(t *testing.T) {
 func TestAPasswordChangeEndsTheSessionsOnlyWhenItsTransactionCommitsAndTheCallerStaysSignedIn(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, pgsession.Options{})
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
 	logins := bites.NewSessions[Login](bites.SessionOptions{Keys: [][]byte{bytes.Repeat([]byte{7}, bites.SessionKeyLen)}, Store: st})
 	app.Provide(logins.Load)
-	app.Post("/login/{user}", func(ctx context.Context, in struct {
+	app.Public().Post("/login/{user}", func(ctx context.Context, in struct {
 		S    bites.Session[Login]
-		Path struct{ User string }
+		User string `path:"user"`
 	}) (bites.NoContent, error) {
-		c, err := in.S.Renew(ctx, Login{UserID: in.Path.User})
+		c, err := in.S.Renew(ctx, Login{UserID: in.User})
 		return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
 	})
-	app.Post("/password/{outcome}", func(ctx context.Context, in struct {
-		S    bites.Session[Login]
-		Path struct{ Outcome string }
+	app.Public().Post("/password/{outcome}", func(ctx context.Context, in struct {
+		S       bites.Session[Login]
+		Outcome string `path:"outcome"`
 	}) (bites.NoContent, error) {
 		tx, err := pool.Begin(ctx)
 		if err != nil {
@@ -672,7 +672,7 @@ func TestAPasswordChangeEndsTheSessionsOnlyWhenItsTransactionCommitsAndTheCaller
 		if _, err := st.On(tx).DeleteOwner(ctx, in.S.Value.UserID, ""); err != nil {
 			return bites.NoContent{}, err
 		}
-		if in.Path.Outcome != "commit" {
+		if in.Outcome != "commit" {
 			return bites.NoContent{}, nil
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -681,7 +681,7 @@ func TestAPasswordChangeEndsTheSessionsOnlyWhenItsTransactionCommitsAndTheCaller
 		c, err := in.S.Renew(ctx, in.S.Value)
 		return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
 	})
-	app.Get("/me", func(_ context.Context, in struct{ S bites.Session[Login] }) (string, error) {
+	app.Public().Get("/me", func(_ context.Context, in struct{ S bites.Session[Login] }) (string, error) {
 		if in.S.IsNew() {
 			return "anonymous", nil
 		}

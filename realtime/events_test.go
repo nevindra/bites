@@ -14,19 +14,19 @@ import (
 )
 
 type watchIn struct {
-	Path struct{ Room string }
+	Room string `path:"room"`
 }
 
 // eventsApp serves GET /rooms/{room}/events, the event stream of the room's key in rooms, and
 // /rooms/{room}/ws, a socket of it, with a fake clock and a log the test reads.
-func eventsApp(t *testing.T, rooms *realtime.Topics[wsOut], opts ...bites.Option) (*bitetest.Server, *bitetest.Clock, *logBuf) {
+func eventsApp(t *testing.T, rooms *realtime.Topics[wsOut], opts ...func(*bites.Options)) (*bitetest.Server, *bitetest.Clock, *logBuf) {
 	t.Helper()
 	return startWS(t, func(app *bites.App) {
-		app.Get("/rooms/{room}/events", func(_ context.Context, in watchIn) (bites.Events[wsOut], error) {
-			return rooms.Events(in.Path.Room)
+		app.Public().Get("/rooms/{room}/events", func(_ context.Context, in watchIn) (bites.Events[wsOut], error) {
+			return rooms.Events(in.Room)
 		})
-		app.WebSocket("/rooms/{room}/ws", func(_ context.Context, in watchIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
-			return bites.Inbox[wsOut, wsMsg]{}, rooms.Subscribe(in.Path.Room, s)
+		app.Public().WebSocket("/rooms/{room}/ws", func(_ context.Context, in watchIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+			return bites.Inbox[wsOut, wsMsg]{}, rooms.Subscribe(in.Room, s)
 		})
 	}, opts...)
 }
@@ -94,7 +94,7 @@ func TestAReaderThatFallsMoreThanSendQueueBehindGetsTheGapNoticeACommentAndItsSt
 		GapNotice: func(string) wsOut { return wsOut{Text: "missed"} },
 		Log:       logTo(&logs),
 	})
-	srv, _, _ := eventsApp(t, rooms, bites.WithLimits(bites.Limits{SendQueue: 1024}))
+	srv, _, _ := eventsApp(t, rooms, func(o *bites.Options) { o.Limits = bites.Limits{SendQueue: 1024} })
 	ev := open(t, srv, "1")
 	line := wsOut{Text: strings.Repeat("x", 200)}
 	for range 3000 { // 600 KB that the client does not read: the connection fills and the queue overflows
@@ -128,7 +128,7 @@ func TestAReaderThatFallsMoreThanSendQueueBehindGetsTheGapNoticeACommentAndItsSt
 
 func TestAnIdleEventStreamIsSentAKeepAliveCommentEachHeartbeatIntervalOnTheAppsClock(t *testing.T) {
 	rooms := local[wsOut]()
-	srv, clk, _ := eventsApp(t, rooms, bites.WithLimits(bites.Limits{HeartbeatInterval: 10 * time.Second}))
+	srv, clk, _ := eventsApp(t, rooms, func(o *bites.Options) { o.Limits = bites.Limits{HeartbeatInterval: 10 * time.Second} })
 	ev := open(t, srv, "1")
 	if _, err := ev.TryNext(50 * time.Millisecond); err == nil {
 		t.Fatal("something was sent before the interval passed")

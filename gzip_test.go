@@ -18,7 +18,9 @@ import (
 // Response compression (ADR 0031): gzip, off by default, decided by the engine from the finished
 // response and the request's Accept-Encoding.
 
-type SizeIn struct{ Path struct{ N int } }
+type SizeIn struct {
+	N int `path:"n"`
+}
 
 type Row struct {
 	ID    int    `json:"id"`
@@ -35,20 +37,17 @@ func rows(n int) []Row {
 	return out
 }
 
-func startGzip(t *testing.T, g *bites.Gzip, register func(a *bites.App)) *bitetest.Server {
+func startGzip(t *testing.T, g *bites.Compression, register func(a *bites.App)) *bitetest.Server {
 	t.Helper()
-	var opts []bites.Option
-	if g != nil {
-		opts = append(opts, bites.WithGzip(*g))
-	}
-	app := bites.New(append(opts, bites.WithLogger(quietLog()))...)
-	app.Public()
+	opts := bites.Options{Logger: quietLog(), Compression: g}
+	app := bites.New(opts)
+
 	register(app)
 	return bitetest.Start(t, app)
 }
 
 func sized(a *bites.App) {
-	a.Get("/rows/{n}", func(_ context.Context, in SizeIn) ([]Row, error) { return rows(in.Path.N), nil })
+	a.Public().Get("/rows/{n}", func(_ context.Context, in SizeIn) ([]Row, error) { return rows(in.N), nil })
 }
 
 func ae(v string) bitetest.Request {
@@ -80,7 +79,7 @@ func varyHas(r bitetest.Response, want string) bool {
 }
 
 func TestAJSONAnswerOf2KiBToAClientThatAcceptsGzipIsCompressedAndCarriesVary(t *testing.T) {
-	srv := startGzip(t, &bites.Gzip{}, sized)
+	srv := startGzip(t, &bites.Compression{}, sized)
 	plain := srv.Do(bitetest.Request{Method: "GET", Target: "/rows/2048"})
 	if plain.Get("content-encoding") != "" || len(plain.Body) < 2048 {
 		t.Fatalf("without Accept-Encoding: %v, %d bytes", plain.Header, len(plain.Body))
@@ -101,7 +100,7 @@ func TestAJSONAnswerOf2KiBToAClientThatAcceptsGzipIsCompressedAndCarriesVary(t *
 }
 
 func TestAClientThatDoesNotAskForGzipGetsThePlainBodyAndStillVary(t *testing.T) {
-	srv := startGzip(t, &bites.Gzip{}, sized)
+	srv := startGzip(t, &bites.Compression{}, sized)
 	for _, v := range []string{"", "deflate, br", "identity", "gzip;q=0", "gzip; q=0.0", "gzip;q=0.000", "*;q=0", "*, gzip;q=0", "gzipx", "gzip;q=abc"} {
 		h := map[string][]string{}
 		if v != "" {
@@ -115,7 +114,7 @@ func TestAClientThatDoesNotAskForGzipGetsThePlainBodyAndStillVary(t *testing.T) 
 }
 
 func TestAcceptEncodingIsReadWithItsWeightsAndWildcard(t *testing.T) {
-	srv := startGzip(t, &bites.Gzip{}, sized)
+	srv := startGzip(t, &bites.Compression{}, sized)
 	for _, v := range []string{"gzip", "GZIP", "x-gzip", "gzip, deflate, br", "br;q=1.0, gzip;q=0.5", "deflate, gzip ; q=0.001", "*", "*;q=0.5", "br, *", "identity;q=0, *"} {
 		r := srv.Do(ae(v))
 		if r.Get("content-encoding") != "gzip" {
@@ -125,7 +124,7 @@ func TestAcceptEncodingIsReadWithItsWeightsAndWildcard(t *testing.T) {
 }
 
 func TestSeveralAcceptEncodingLinesAreReadAsOneList(t *testing.T) {
-	srv := startGzip(t, &bites.Gzip{}, sized)
+	srv := startGzip(t, &bites.Compression{}, sized)
 	c := srv.Dial("203.0.113.9:4000")
 	defer c.Close()
 	c.Write([]byte("GET /rows/2048 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: br\r\nAccept-Encoding: gzip\r\n\r\n"))
@@ -135,7 +134,7 @@ func TestSeveralAcceptEncodingLinesAreReadAsOneList(t *testing.T) {
 }
 
 func TestAnAnswerBelowMinSizeIsNotCompressedButCarriesVary(t *testing.T) {
-	srv := startGzip(t, &bites.Gzip{}, sized)
+	srv := startGzip(t, &bites.Compression{}, sized)
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/rows/300", Header: map[string][]string{"Accept-Encoding": {"gzip"}}})
 	if r.Get("content-encoding") != "" || !varyHas(r, "Accept-Encoding") || len(r.Body) >= 1024 {
 		t.Fatalf("%v, %d bytes", r.Header, len(r.Body))
@@ -143,7 +142,7 @@ func TestAnAnswerBelowMinSizeIsNotCompressedButCarriesVary(t *testing.T) {
 }
 
 func TestAMinSizeAboveTheDefaultMovesTheThreshold(t *testing.T) {
-	srv := startGzip(t, &bites.Gzip{MinSize: 8192}, sized)
+	srv := startGzip(t, &bites.Compression{MinSize: 8192}, sized)
 	small := srv.Do(bitetest.Request{Method: "GET", Target: "/rows/4096", Header: map[string][]string{"Accept-Encoding": {"gzip"}}})
 	big := srv.Do(bitetest.Request{Method: "GET", Target: "/rows/12000", Header: map[string][]string{"Accept-Encoding": {"gzip"}}})
 	if small.Get("content-encoding") != "" || big.Get("content-encoding") != "gzip" {
@@ -160,7 +159,7 @@ func TestAnAppWithoutWithGzipNeverCompressesAndAddsNoVary(t *testing.T) {
 }
 
 func TestAnAnswerOf300KBRoundTripsThroughGzip(t *testing.T) {
-	srv := startGzip(t, &bites.Gzip{}, sized)
+	srv := startGzip(t, &bites.Compression{}, sized)
 	plain := srv.Do(bitetest.Request{Method: "GET", Target: "/rows/300000"})
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/rows/300000", Header: map[string][]string{"Accept-Encoding": {"gzip"}}})
 	if r.Get("content-encoding") != "gzip" || !bytes.Equal(ungzip(t, r.Body), plain.Body) {
@@ -169,7 +168,7 @@ func TestAnAnswerOf300KBRoundTripsThroughGzip(t *testing.T) {
 }
 
 func TestTheSameConnectionServesACompressedAndAPlainAnswerInTurn(t *testing.T) {
-	srv := startGzip(t, &bites.Gzip{}, sized)
+	srv := startGzip(t, &bites.Compression{}, sized)
 	c := srv.Dial("203.0.113.9:4000")
 	defer c.Close()
 	for i, ae := range []string{"gzip", "", "gzip", ""} {
@@ -190,8 +189,8 @@ func TestTheSameConnectionServesACompressedAndAPlainAnswerInTurn(t *testing.T) {
 
 func TestAnAnswerThatAlreadyHasContentEncodingIsLeftAlone(t *testing.T) {
 	pre := bytes.Repeat([]byte("abc"), 2000)
-	srv := startGzip(t, &bites.Gzip{}, func(a *bites.App) {
-		a.Get("/pre", func(context.Context, Empty) (bites.Bytes, error) {
+	srv := startGzip(t, &bites.Compression{}, func(a *bites.App) {
+		a.Public().Get("/pre", func(context.Context, Empty) (bites.Bytes, error) {
 			return bites.Bytes{ContentType: "text/plain", Body: pre, Header: bites.Header{"Content-Encoding": {"br"}}}, nil
 		})
 	})
@@ -202,8 +201,8 @@ func TestAnAnswerThatAlreadyHasContentEncodingIsLeftAlone(t *testing.T) {
 }
 
 func TestAnAnswerWithCacheControlNoTransformIsLeftAlone(t *testing.T) {
-	srv := startGzip(t, &bites.Gzip{}, func(a *bites.App) {
-		a.Get("/nt", func(context.Context, Empty) (bites.Text, error) {
+	srv := startGzip(t, &bites.Compression{}, func(a *bites.App) {
+		a.Public().Get("/nt", func(context.Context, Empty) (bites.Text, error) {
 			return bites.Text{Body: strings.Repeat("abc", 2000), Header: bites.Header{"Cache-Control": {"public, No-Transform"}}}, nil
 		})
 	})
@@ -215,9 +214,9 @@ func TestAnAnswerWithCacheControlNoTransformIsLeftAlone(t *testing.T) {
 
 func TestAnAlreadyCompressedContentTypeIsNotCompressedAndSVGIs(t *testing.T) {
 	body := bytes.Repeat([]byte{0}, 4096)
-	srv := startGzip(t, &bites.Gzip{}, func(a *bites.App) {
+	srv := startGzip(t, &bites.Compression{}, func(a *bites.App) {
 		for path, ct := range map[string]string{"/png": "image/png", "/mp4": "video/mp4", "/zip": "application/zip", "/gz": "application/gzip", "/pdf": "application/pdf", "/woff": "font/woff2", "/svg": "image/svg+xml", "/txt": "text/plain; charset=utf-8", "/csv": "Text/CSV"} {
-			a.Get(path, func(context.Context, Empty) (bites.Bytes, error) {
+			a.Public().Get(path, func(context.Context, Empty) (bites.Bytes, error) {
 				return bites.Bytes{ContentType: ct, Body: body}, nil
 			})
 		}
@@ -231,9 +230,9 @@ func TestAnAlreadyCompressedContentTypeIsNotCompressedAndSVGIs(t *testing.T) {
 }
 
 func TestAStrongETagIsWeakenedWhenTheBodyIsCompressedAndAWeakOneIsKept(t *testing.T) {
-	srv := startGzip(t, &bites.Gzip{}, func(a *bites.App) {
+	srv := startGzip(t, &bites.Compression{}, func(a *bites.App) {
 		for path, tag := range map[string]string{"/strong": `"abc"`, "/weak": `W/"abc"`} {
-			a.Get(path, func(context.Context, Empty) (bites.Text, error) {
+			a.Public().Get(path, func(context.Context, Empty) (bites.Text, error) {
 				return bites.Text{Body: strings.Repeat("abc", 2000), Header: bites.Header{"ETag": {tag}, "X-After": {"1"}}}, nil
 			})
 		}
@@ -252,12 +251,12 @@ func TestAStrongETagIsWeakenedWhenTheBodyIsCompressedAndAWeakOneIsKept(t *testin
 }
 
 func TestA304A204AndAHEADAreNotCompressedButCarryVary(t *testing.T) {
-	srv := startGzip(t, &bites.Gzip{}, func(a *bites.App) {
+	srv := startGzip(t, &bites.Compression{}, func(a *bites.App) {
 		sized(a)
-		a.Get("/nm", func(context.Context, Empty) (bites.NotModified, error) {
+		a.Public().Get("/nm", func(context.Context, Empty) (bites.NotModified, error) {
 			return bites.NotModified{Header: bites.Header{"ETag": {`"x"`}}}, nil
 		})
-		a.Get("/nc", func(context.Context, Empty) (bites.NoContent, error) { return bites.NoContent{}, nil })
+		a.Public().Get("/nc", func(context.Context, Empty) (bites.NoContent, error) { return bites.NoContent{}, nil })
 	})
 	for _, tc := range []struct{ method, path string }{{"GET", "/nm"}, {"GET", "/nc"}, {"HEAD", "/rows/2048"}} {
 		r := srv.Do(bitetest.Request{Method: tc.method, Target: tc.path, Header: map[string][]string{"Accept-Encoding": {"gzip"}}})
@@ -271,20 +270,20 @@ func TestA304A204AndAHEADAreNotCompressedButCarryVary(t *testing.T) {
 }
 
 func TestAStreamAnEventsAndAFileAreNeverCompressedAndCarryVary(t *testing.T) {
-	srv := startGzip(t, &bites.Gzip{}, func(a *bites.App) {
-		a.Get("/stream", func(context.Context, Empty) (bites.Stream, error) {
+	srv := startGzip(t, &bites.Compression{}, func(a *bites.App) {
+		a.Public().Get("/stream", func(context.Context, Empty) (bites.Stream, error) {
 			return bites.Stream{Header: bites.Header{"Content-Type": {"text/plain"}}, Write: func(_ context.Context, w *bites.StreamWriter) error {
 				_, err := w.Write(bytes.Repeat([]byte("abc"), 3000))
 				return err
 			}}, nil
 		})
-		a.Get("/sse", func(context.Context, Empty) (bites.Events[string], error) {
+		a.Public().Get("/sse", func(context.Context, Empty) (bites.Events[string], error) {
 			return bites.Events[string]{Send: func(_ context.Context, e bites.EventSender[string]) error {
 				return e.Send(strings.Repeat("abc", 1000))
 			}}, nil
 		})
 		fsys := fstest.MapFS{"f.txt": {Data: []byte(strings.Repeat("abc", 3000))}}
-		a.Get("/file", func(context.Context, Empty) (bites.File, error) { return bites.FileFS(fsys, "f.txt"), nil })
+		a.Public().Get("/file", func(context.Context, Empty) (bites.File, error) { return bites.FileFS(fsys, "f.txt"), nil })
 	})
 	for _, p := range []string{"/stream", "/sse", "/file"} {
 		r := srv.Do(bitetest.Request{Method: "GET", Target: p, Header: map[string][]string{"Accept-Encoding": {"gzip"}}})
@@ -300,8 +299,8 @@ func TestBodyThatDoesNotShrinkIsSentPlain(t *testing.T) {
 	for i := range noise {
 		noise[i] = byte(rnd.Uint32())
 	}
-	srv := startGzip(t, &bites.Gzip{}, func(a *bites.App) {
-		a.Get("/noise", func(context.Context, Empty) (bites.Bytes, error) {
+	srv := startGzip(t, &bites.Compression{}, func(a *bites.App) {
+		a.Public().Get("/noise", func(context.Context, Empty) (bites.Bytes, error) {
 			return bites.Bytes{ContentType: "application/x-noise", Body: noise}, nil
 		})
 	})
@@ -312,11 +311,11 @@ func TestBodyThatDoesNotShrinkIsSentPlain(t *testing.T) {
 }
 
 func TestAVaryTheHandlerSetIsKeptAndAcceptEncodingIsNotAddedTwice(t *testing.T) {
-	srv := startGzip(t, &bites.Gzip{}, func(a *bites.App) {
-		a.Get("/v", func(context.Context, Empty) (bites.Text, error) {
+	srv := startGzip(t, &bites.Compression{}, func(a *bites.App) {
+		a.Public().Get("/v", func(context.Context, Empty) (bites.Text, error) {
 			return bites.Text{Body: strings.Repeat("abc", 2000), Header: bites.Header{"Vary": {"Origin"}}}, nil
 		})
-		a.Get("/v2", func(context.Context, Empty) (bites.Text, error) {
+		a.Public().Get("/v2", func(context.Context, Empty) (bites.Text, error) {
 			return bites.Text{Body: strings.Repeat("abc", 2000), Header: bites.Header{"Vary": {"accept-encoding, Origin"}}}, nil
 		})
 	})
@@ -332,7 +331,7 @@ func TestAVaryTheHandlerSetIsKeptAndAcceptEncodingIsNotAddedTwice(t *testing.T) 
 
 func TestMiddlewareSeesTheUncompressedSizeAndCannotSeeTheCompressedBytes(t *testing.T) {
 	var size int
-	srv := startGzip(t, &bites.Gzip{}, func(a *bites.App) {
+	srv := startGzip(t, &bites.Compression{}, func(a *bites.App) {
 		a.Use(bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
 			res := next.Call(ctx)
 			size = res.Size()
@@ -348,8 +347,8 @@ func TestMiddlewareSeesTheUncompressedSizeAndCannotSeeTheCompressedBytes(t *test
 }
 
 func TestAShort400AnswerIsPlainWithVaryWhateverTheClientAccepts(t *testing.T) {
-	srv := startGzip(t, &bites.Gzip{}, func(a *bites.App) {
-		a.Post("/p", func(_ context.Context, in struct{ Body struct{ Name string } }) (Row, error) { return Row{}, nil })
+	srv := startGzip(t, &bites.Compression{}, func(a *bites.App) {
+		a.Public().Post("/p", func(_ context.Context, in struct{ Body struct{ Name string } }) (Row, error) { return Row{}, nil })
 	})
 	// A 400 for malformed JSON is short: below MinSize, plain, with Vary.
 	r := srv.Do(bitetest.Request{Method: "POST", Target: "/p", Body: []byte("{"), Header: map[string][]string{"Accept-Encoding": {"gzip"}, "Content-Type": {"application/json"}}})
@@ -373,8 +372,8 @@ func (reverse) Encode(dst, src []byte) []byte {
 
 func startCompression(t *testing.T, c bites.Compression) *bitetest.Server {
 	t.Helper()
-	app := bites.New(bites.WithLogger(quietLog()), bites.WithCompression(c))
-	app.Public()
+	app := bites.New(bites.Options{Logger: quietLog(), Compression: &[]bites.Compression{c}[0]})
+
 	sized(app)
 	return bitetest.Start(t, app)
 }
@@ -408,7 +407,9 @@ func TestWithCompressionWithNoEncoderListedIsGzipAlone(t *testing.T) {
 }
 
 func TestTheStartUpLogNamesTheCodingsInTheAppsOrder(t *testing.T) {
-	srv, lb := startLogged(t, sized, bites.WithCompression(bites.Compression{MinSize: 2048, Encoders: []bites.Encoder{reverse{}, bites.GzipEncoder()}}))
+	srv, lb := startLogged(t, sized, func(o *bites.Options) {
+		o.Compression = &bites.Compression{MinSize: 2048, Encoders: []bites.Encoder{reverse{}, bites.GzipEncoder()}}
+	})
 	srv.Do(ae("rev")) // the settings are logged before the first connection is accepted
 	for _, want := range []string{`setting=compression value="rev, gzip" source=custom`, `setting="compression min size bytes" value=2048 source=custom`} {
 		if !strings.Contains(lb.String(), want) {

@@ -23,16 +23,10 @@ type (
 		Children []wireNode
 	}
 	wireOrder struct {
-		Path struct {
-			OrgUnitID string
-		}
-		Query struct {
-			PageSize bites.Opt[int]
-		}
-		Header struct {
-			RequestID bites.Opt[string]
-		}
-		Body struct {
+		OrgUnitID string            `path:"orgUnitId"`
+		PageSize  bites.Opt[int]    `query:"pageSize"`
+		RequestID bites.Opt[string] `header:"Request-Id"`
+		Body      struct {
 			ShipTo wireAddress
 			Lines  []wireLine
 			Tree   wireNode
@@ -41,11 +35,15 @@ type (
 	wireOrderOut struct{ OrderID string }
 )
 
-func wireApp(t *testing.T, pattern string, opts ...bites.Option) *bites.App {
+func wireApp(t *testing.T, pattern string, opts ...func(*bites.Options)) *bites.App {
 	t.Helper()
-	app := bites.New(opts...)
-	app.Public()
-	app.Post(pattern, func(context.Context, wireOrder) (bites.Created[wireOrderOut], error) {
+	var o bites.Options
+	for _, f := range opts {
+		f(&o)
+	}
+	app := bites.New(o)
+
+	app.Public().Post(pattern, func(context.Context, wireOrder) (bites.Created[wireOrderOut], error) {
 		return bites.Created[wireOrderOut]{}, nil
 	})
 	return app
@@ -60,11 +58,11 @@ func wireTable(t *testing.T, app *bites.App) string {
 	return b.String()
 }
 
-func TestTheWireTableShowsTheNamesACustomPolicyProducedForEverySection(t *testing.T) {
-	got := wireTable(t, wireApp(t, "/units/{orgUnitId}/orders", bites.WithNaming(bites.CamelCase)))
+func TestTheWireTableShowsTheNamesTheTagsGiveAndTheNamesACustomPolicyProducedForTheBody(t *testing.T) {
+	got := wireTable(t, wireApp(t, "/units/{orgUnitId}/orders", func(o *bites.Options) { o.Naming = bites.CamelCase }))
 	for _, want := range []string{
 		"POST /units/{orgUnitId}/orders",
-		"path          wireOrder.Path.OrgUnitID",
+		"path          wireOrder.OrgUnitID",
 		"orgUnitId",
 		"pageSize",
 		"Request-Id",
@@ -85,14 +83,14 @@ func TestTheWireTableShowsTheNamesACustomPolicyProducedForEverySection(t *testin
 }
 
 func TestTheWireTableFollowsThePolicyTheAppWasBuiltWith(t *testing.T) {
-	got := wireTable(t, wireApp(t, "/units/{org_unit_id}/orders"))
-	if !strings.Contains(got, "org_unit_id") || !strings.Contains(got, "ship_to.zip_code") || strings.Contains(got, "shipTo") {
+	got := wireTable(t, wireApp(t, "/units/{orgUnitId}/orders"))
+	if !strings.Contains(got, "ship_to.zip_code") || strings.Contains(got, "shipTo") {
 		t.Errorf("the default policy is not snake_case in\n%s", got)
 	}
 }
 
 func TestARecursiveTypeIsListedOnceInTheWireTableAndThenNamed(t *testing.T) {
-	got := wireTable(t, wireApp(t, "/units/{org_unit_id}/orders"))
+	got := wireTable(t, wireApp(t, "/units/{orgUnitId}/orders"))
 	if !strings.Contains(got, "(recursive: wireNode)") {
 		t.Errorf("a recursive type is not named in\n%s", got)
 	}
@@ -100,8 +98,10 @@ func TestARecursiveTypeIsListedOnceInTheWireTableAndThenNamed(t *testing.T) {
 
 func TestTheWireTableListsARouteTheDocumentLeavesOut(t *testing.T) {
 	app := bites.New()
-	app.Public()
-	app.Get("/hidden/{id}", func(context.Context, struct{ Path struct{ ID string } }) (wireOrderOut, error) {
+
+	app.Public().Get("/hidden/{id}", func(context.Context, struct {
+		ID string `path:"id"`
+	}) (wireOrderOut, error) {
 		return wireOrderOut{}, nil
 	}, bites.Undocumented())
 	if got := wireTable(t, app); !strings.Contains(got, "GET /hidden/{id}") || !strings.Contains(got, "order_id") {
@@ -111,9 +111,9 @@ func TestTheWireTableListsARouteTheDocumentLeavesOut(t *testing.T) {
 
 func TestTheWireTableSaysAnOptBodyMayBeAbsentAndListsItsFields(t *testing.T) {
 	app := bites.New()
-	app.Public()
-	app.Post("/r/{id}", func(context.Context, struct {
-		Path struct{ ID int64 }
+
+	app.Public().Post("/r/{id}", func(context.Context, struct {
+		ID   int64 `path:"id"`
 		Body bites.Opt[struct{ Name string }]
 	}) (bites.NoContent, error) {
 		return bites.NoContent{}, nil

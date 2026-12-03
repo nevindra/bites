@@ -11,7 +11,7 @@ import (
 )
 
 // TrustedProxies names the proxies in front of the app whose forwarding headers are believed
-// (ADR 0025). Without WithTrustedProxies no proxy is trusted: Request.ClientAddr is the peer of
+// (ADR 0025). With the zero TrustedProxies no proxy is trusted: Request.ClientAddr is the peer of
 // the connection and no forwarding header is read.
 type TrustedProxies struct {
 	// Prefixes are the networks the app's load balancers and proxies connect from
@@ -60,26 +60,27 @@ type proxyPolicy struct {
 	where    string
 }
 
-// WithTrustedProxies names the proxies in front of the app (ADR 0025). Request.ClientAddr then
+// given reports whether p says anything: the zero TrustedProxies trusts no proxy.
+func (p TrustedProxies) given() bool {
+	return len(p.Prefixes) > 0 || p.UnixSockets || p.Header != "" || p.ForwardedHost || p.ForwardedPrefix
+}
+
+// withTrustedProxies names the proxies in front of the app (ADR 0025). Request.ClientAddr then
 // reads the client's address from p.Header when, and only when, the connection comes from one
 // of p.Prefixes, and Request.Scheme reads X-Forwarded-Proto on the same condition; with
 // p.ForwardedHost and p.ForwardedPrefix, Request.PublicHost and Request.PublicPrefix read
 // X-Forwarded-Host and X-Forwarded-Prefix on it too.
 //
-// New panics when it is given twice, with no prefix, with a zero or a length-0 prefix
-// (0.0.0.0/0, ::/0), with a Header that is not a token, or with a Header that does not carry
-// one address (Forwarded, X-Forwarded-Host, X-Forwarded-Proto, X-Forwarded-Prefix).
-func WithTrustedProxies(p TrustedProxies) Option {
+// New panics for a TrustedProxies with no prefix, with a zero or a length-0 prefix (0.0.0.0/0,
+// ::/0), with a Header that is not a token, or with a Header that does not carry one address
+// (Forwarded, X-Forwarded-Host, X-Forwarded-Proto, X-Forwarded-Prefix).
+func withTrustedProxies(p TrustedProxies, where string) option {
 	return func(a *App) {
-		where := callerWhere()
-		if a.proxies != nil {
-			panic(&RegistrationError{msg: "WithTrustedProxies: given twice (first at " + a.proxies.where + ", again at " + where + "): give one TrustedProxies, because two could say different things"})
-		}
 		refuse := func(format string, args ...any) {
-			panic(&RegistrationError{msg: "WithTrustedProxies: " + fmt.Sprintf(format, args...) + "\n\tregistered at " + where})
+			panic(&RegistrationError{msg: "Options.TrustedProxies: " + fmt.Sprintf(format, args...) + "\n\tregistered at " + where})
 		}
 		if len(p.Prefixes) == 0 && !p.UnixSockets {
-			refuse(`Prefixes is empty and UnixSockets is false: list the networks your load balancers connect from (netip.MustParsePrefix("10.0.0.0/8")), set UnixSockets for a proxy on the app's Unix socket, or leave the option out when no proxy is in front`)
+			refuse(`Prefixes is empty and UnixSockets is false: list the networks your load balancers connect from (netip.MustParsePrefix("10.0.0.0/8")), set UnixSockets for a proxy on the app's Unix socket, or leave TrustedProxies zero when no proxy is in front`)
 		}
 		pol := &proxyPolicy{header: p.Header, unix: p.UnixSockets, host: p.ForwardedHost, prefix: p.ForwardedPrefix, where: where}
 		if pol.header == "" {
@@ -138,7 +139,7 @@ func (p *proxyPolicy) trusts(addr netip.Addr) bool {
 }
 
 // ClientAddr is the client's address as far as the app can trust it (ADR 0025): the peer of the
-// connection, unless the peer is one of the trusted proxies of WithTrustedProxies, in which case
+// connection, unless the peer is one of the trusted proxies of Options.TrustedProxies, in which case
 // it is read from their header.
 //
 // From X-Forwarded-For, the default header, it is the rightmost address that is not a trusted
@@ -546,12 +547,6 @@ func isPort(s string) bool {
 	return true
 }
 
-// ListenOption is a setting of one listener, given to Listen, ListenTLS, ListenUnix, Serve or
-// ServeTLS after their other arguments. ProxyProtocol is the one there is.
-type ListenOption func(*listenConfig)
-
-type listenConfig struct{ proxy bool }
-
 // ProxyProtocol makes a listener expect the PROXY protocol, version 1 or 2, at the start of every
 // connection (ADR 0058): the header a TCP balancer (AWS NLB, HAProxy, a Kubernetes ingress in TCP
 // mode) sends to say who its client is. The client it names becomes the connection's peer, so
@@ -565,31 +560,24 @@ type listenConfig struct{ proxy bool }
 // Limits.HeadTimeout, or, on a TLS listener, where it comes before the handshake, within
 // Limits.HandshakeTimeout from accept.
 //
-// The serving call panics when the app has no WithTrustedProxies, when the listener is a Unix
+// The serving call panics when the app has no Options.TrustedProxies, when the listener is a Unix
 // socket and UnixSockets is false, and when it is a TCP listener and Prefixes is empty: in each
 // case no peer could ever send the header.
 func ProxyProtocol() ListenOption { return func(lc *listenConfig) { lc.proxy = true } }
 
-// proxyFor checks the ListenOptions of a serving call fn and returns the engine's PROXY protocol
-// settings for its listener, nil when it is off.
-func (a *App) proxyFor(fn string, unix bool, opts []ListenOption) *engine.ProxyProtocol {
-	var lc listenConfig
-	for i, o := range opts {
-		if o == nil {
-			panic(&RegistrationError{msg: fmt.Sprintf("%s: ListenOption %d is nil\n\tregistered at %s", fn, i+1, callerWhere())})
-		}
-		o(&lc)
-	}
-	if !lc.proxy {
+// proxyFor checks the PROXY protocol of a serving call fn against the app's trusted proxies and
+// returns the engine's settings for its listener, nil when it is off.
+func (a *App) proxyFor(fn string, unix, proxy bool, where string) *engine.ProxyProtocol {
+	if !proxy {
 		return nil
 	}
 	fail := func(msg string) {
-		panic(&RegistrationError{msg: fn + ": " + msg + "\n\tregistered at " + callerWhere()})
+		panic(&RegistrationError{msg: fn + ": " + msg + "\n\tregistered at " + where})
 	}
 	p := a.proxies
 	switch {
 	case p == nil:
-		fail("ProxyProtocol is given but the app trusts no proxy, so no peer could send the header: name the balancers with WithTrustedProxies (ADR 0058)")
+		fail("ProxyProtocol is given but the app trusts no proxy, so no peer could send the header: name the balancers in Options.TrustedProxies (ADR 0058)")
 	case unix && !p.unix:
 		fail("ProxyProtocol on a Unix socket, but TrustedProxies.UnixSockets is false, so no peer on it could send the header: set UnixSockets, which trusts whoever the socket's permission bits let connect (ADR 0058)")
 	case !unix && len(p.prefixes) == 0:

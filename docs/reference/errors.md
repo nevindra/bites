@@ -20,11 +20,11 @@ Every error answer the framework writes is `application/problem+json` with wire 
 }
 ```
 
-An entry has `location` and `message`, and may have `rule`, a machine-readable code, with `min` and `max` for the three rules that have bounds (a side the type does not bound, such as the top of `Range() (0, math.MaxInt64)`, is left out; a `range` on a float type carries them as JSON numbers, `"min":0.01`), and a `format` member naming the format for the rule `format`. `type` is a value of the wrong type, `required` a missing member, `length` a string outside a `Length` method's bounds, `range` an integer or a float outside a `Range` method's, `items` a list outside an `Items` method's, `members` a map outside a `Members` method's (with `min` and `max`), `unique` an item that repeats an earlier one of a `Unique` list (located at that item, no members), `multiple` a number that is not a multiple of a `MultipleOf` method's step (the step is the member `multiple`; a float `range` with an `ExclusiveMin` or `ExclusiveMax` names that side `exclusive_min` or `exclusive_max` instead of `min` or `max`), `format` a string that is not of its type's checked `Format` (`email`, `uri`, `hostname`, `ipv4`, `ipv6`, `date`, `date-time` or `uuid`; the entry names it in `format`), `pattern` a string that does not match a `Pattern` method's expression (no bounds), `nonempty` a `NonEmpty` that is empty, `positive` a `PositiveInt` or `PositiveInt64` that is not, `values` a string outside an enum's `Values`, and `check` a `Check` method's error (the message is its text). A mistake with no code has no `rule` member, and an `Invalid` from `Validate` has none. A rule and its bounds never contain the client's value. Decision: [ADR 0012](../adr/0012-client-errors-are-400-problem-json.md).
+An entry has `location` and `message`, and may have `rule`, a machine-readable code, with `min` and `max` for the three rules that have bounds (a side the field does not bound, such as the top of `validate:"min=0"`, is left out; a `range` on a float type carries them as JSON numbers, `"min":0.01`), and a `format` member naming the format for the rule `format`. `type` is a value of the wrong type, `required` a missing member, `length` a string outside its `min`, `max` or `len`, `range` an integer or a float outside its bounds, `items` a list outside its count, `members` a map outside its count (with `min` and `max`), `unique` an item that repeats an earlier one of a `unique` list (located at that item, no members), `multiple` a number that is not a multiple of its `multipleof` step (the step is the member `multiple`; a float `range` with `gt` or `lt` names that side `exclusive_min` or `exclusive_max` instead of `min` or `max`), `format` a string that is not of its checked format (`email`, `uri`, `hostname`, `ipv4`, `ipv6`, `ip`, `date`, `date-time` or `uuid`, `url` named `uri`; the entry names it in `format`), `pattern` a string that does not match its `pattern` tag (no bounds), `nonempty` a `NonEmpty` that is empty, `positive` a `PositiveInt` or `PositiveInt64` that is not, `values` a value outside its `oneof`, and `readonly` a `Body` member only the server sends ([rule tags](./input.md#rule-tags)). A mistake with no code has no `rule` member, and an `Invalid` from `Validate` has none. A rule and its bounds never contain the client's value. Decision: [ADR 0012](../adr/0012-client-errors-are-400-problem-json.md).
 
 Every other error answer (404, 405 with `Allow`, 413, 415, 431, 500, 503 and the status of a `StatusError`) has `title`, `status`, and `detail` when there is a message, and `request_id` as the last member when a middleware set one ([`RequestID`](./middleware.md#requestid)). At most 20 errors are listed, with `"truncated": true` when there were more, and a message never echoes more than 64 bytes of the client's value. Decoding does not stop at the first error; a syntax error in a JSON body is the one that ends it. The two exceptions to 400 are about the request's form: a body the route does not accept is a 415 and a request over a limit is a 413 or a 431.
 
-A handler's error is found through the whole chain (a `*StatusError`, or an error type with an `HTTPError` method, [`HasStatus`](#hasstatus)), so `fmt.Errorf("load user: %w", bites.NotFound("no such user"))` is a 404 and the outer text never reaches the client ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)). Then the functions given to [`WithErrorMapper`](#witherrormapper) are asked, for an error of a type the application does not own. Any error still without a status is a 500 with no message in the body, logged with the request. When the client disconnected, nothing is written and nothing is logged as an error. A `Timeout` answers 503 whatever the handler returned ([middleware](./middleware.md#timeout)). The framework maps no driver's errors: turning `sql.ErrNoRows` into a 404 is a line of the application's.
+A handler's error is found through the whole chain (a `*StatusError`, or an error type with an `HTTPError` method, [`HasStatus`](#hasstatus)), so `fmt.Errorf("load user: %w", bites.NotFound("no such user"))` is a 404 and the outer text never reaches the client ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)). Then the functions given to [`Options.ErrorMapper`](#optionserrormapper) are asked, for an error of a type the application does not own. Any error still without a status is a 500 with no message in the body, logged with the request. When the client disconnected, nothing is written and nothing is logged as an error. A `Timeout` answers 503 whatever the handler returned ([middleware](./middleware.md#timeout)). The framework maps no driver's errors: turning `sql.ErrNoRows` into a 404 is a line of the application's.
 
 <!-- compiles: decls -->
 
@@ -38,12 +38,14 @@ func findUser(id int64) (string, error) {
 	return "ada", nil
 }
 
-type GetUser struct{ Path struct{ ID int64 } }
+type GetUser struct {
+	ID int64 `path:"id"`
+}
 
 func getUserName(ctx context.Context, in GetUser) (bites.Text, error) {
-	name, err := findUser(in.Path.ID)
+	name, err := findUser(in.ID)
 	if errors.Is(err, errNoRows) {
-		return bites.Text{}, fmt.Errorf("find user %d: %w", in.Path.ID, bites.NotFound("no such user").With("code", "user_not_found"))
+		return bites.Text{}, fmt.Errorf("find user %d: %w", in.ID, bites.NotFound("no such user").With("code", "user_not_found"))
 	}
 	if err != nil {
 		return bites.Text{}, err
@@ -129,18 +131,18 @@ type HasStatus interface {
 }
 ```
 
-HasStatus is implemented by an application's own error type to say which HTTP answer it is, so a handler returns it, wrapped or not, without converting it at each return: `func (e *NotFoundError) HTTPError() *bites.StatusError { return bites.NotFound(e.What + " does not exist") }`. It is found by the same walk of the error chain as a [`StatusError`](#statuserror) (through `Unwrap` and through the branches of an `errors.Join`), and the nearer of the two wins: an application error wrapping a `StatusError` answers as itself, and a `StatusError` wrapping the application's error answers as the status error. The method returns the whole answer, so it may carry members ([`With`](#statuserrorwith), [`WithMembers`](#withmembers)) and headers ([`WithHeader`](#statuserrorwithheader)) as a `StatusError` returned by a handler does. Build the value with [`NewError`](#newerror) or a named constructor. A nil return means the error has no answer of its own, and the walk goes on to the error it wraps. The answer's `detail` is the message of the returned value; the text of the errors that wrap it, and the error's own `Error()`, never reach the client. A status below 400 or above 599 is answered as a 500 and logged, as for `NewError`. A `Verify` function given to the auth Providers may return one, and a 401 gets its `WWW-Authenticate` challenge like a `StatusError`'s. The framework still maps no driver's errors: the application implements the method on its own type, or maps a type it does not own with [`WithErrorMapper`](#witherrormapper).
+HasStatus is implemented by an application's own error type to say which HTTP answer it is, so a handler returns it, wrapped or not, without converting it at each return: `func (e *NotFoundError) HTTPError() *bites.StatusError { return bites.NotFound(e.What + " does not exist") }`. It is found by the same walk of the error chain as a [`StatusError`](#statuserror) (through `Unwrap` and through the branches of an `errors.Join`), and the nearer of the two wins: an application error wrapping a `StatusError` answers as itself, and a `StatusError` wrapping the application's error answers as the status error. The method returns the whole answer, so it may carry members ([`With`](#statuserrorwith), [`WithMembers`](#withmembers)) and headers ([`WithHeader`](#statuserrorwithheader)) as a `StatusError` returned by a handler does. Build the value with [`NewError`](#newerror) or a named constructor. A nil return means the error has no answer of its own, and the walk goes on to the error it wraps. The answer's `detail` is the message of the returned value; the text of the errors that wrap it, and the error's own `Error()`, never reach the client. A status below 400 or above 599 is answered as a 500 and logged, as for `NewError`. A `Verify` function given to the auth Providers may return one, and a 401 gets its `WWW-Authenticate` challenge like a `StatusError`'s. The framework still maps no driver's errors: the application implements the method on its own type, or maps a type it does not own with [`Options.ErrorMapper`](#optionserrormapper).
 
-### `WithErrorMapper`
+### `Options.ErrorMapper`
 
 ```go
-func WithErrorMapper(fn func(error) *StatusError) Option
+ErrorMapper func(error) *StatusError
 ```
 
-WithErrorMapper gives the app a function that turns an error of a type the application does not own, and so cannot give an `HTTPStatus` method (a database driver's, say), into the answer it stands for. The function is given the error as it was returned, wrapped and joined as it came, so it uses `errors.Is` and `errors.As`, and returns a [`StatusError`](#statuserror), or nil for an error it does not know. The core knows no driver; the application writes the mapping:
+ErrorMapper is the field of [`Options`](./app.md#options) that gives the app a function that turns an error of a type the application does not own, and so cannot give an `HTTPStatus` method (a database driver's, say), into the answer it stands for. The function is given the error as it was returned, wrapped and joined as it came, so it uses `errors.Is` and `errors.As`, and returns a [`StatusError`](#statuserror), or nil for an error it does not know. The core knows no driver; the application writes the mapping:
 
 ```go
-bites.WithErrorMapper(func(err error) *bites.StatusError {
+bites.Options{ErrorMapper: func(err error) *bites.StatusError {
 	var pg *pgconn.PgError
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -151,14 +153,14 @@ bites.WithErrorMapper(func(err error) *bites.StatusError {
 		return bites.UnprocessableEntity("the record breaks a rule")
 	}
 	return nil
-})
+}}
 ```
 
 It is asked only when the error's chain has no `*StatusError` and no [`HasStatus`](#hasstatus), so an answer the application's own types give always wins, and it is asked for every error that is answered: a handler's, a Provider's (a `Verify` function's included), a middleware's, a stream's and a WebSocket upgrade's. It is not asked when the client has left. The answer is exactly a `StatusError`'s: the message is the `detail` and an empty one leaves it out, `With` members and `WithHeader` headers are sent, and the message of a 5xx is sent as written, so write one the client may read. A mapped 401 gets no `WWW-Authenticate` unless the mapper adds it with `WithHeader`.
 
-Logging: a mapped 4xx is not logged, as a `StatusError` returned by a handler is not. A mapped 5xx is logged at Error with the original error, the status, the method and the path, because the mapper's message hides the reason. A status below 400 or above 599 is a 500 and is logged with the error, as for `NewError`. A function that panics is recovered: the panic and the original error are logged, the error is answered as unmapped (a 500 with no message), and the functions after it are not asked.
+Logging: a mapped 4xx is not logged, as a `StatusError` returned by a handler is not. A mapped 5xx is logged at Error with the original error, the status, the method and the path, because the mapper's message hides the reason. A status below 400 or above 599 is a 500 and is logged with the error, as for `NewError`. A function that panics is recovered: the panic and the original error are logged, the error is answered as unmapped (a 500 with no message).
 
-It may be given more than once: the functions are asked in the order given and the first answer wins, so a module can add its own. A nil function makes `New` panic: ``WithErrorMapper: the function is nil: give the function that turns an error into a *StatusError, or leave the option out``, with the line that gave it. It is the app's and not a Group's, because a driver's error means the same on every route.
+It is one function: a module that maps errors of its own exports a function the application calls from its own. Nil maps nothing. It is the app's and not a Router's, because a driver's error means the same on every route.
 
 Cost: none on a success, which stays at 2 allocations for a typed JSON request. On the error path a mapped error costs what the same `StatusError` returned by the handler costs; an unmapped error pays one call per function and, only if one panics, a deferred recover. Decision: [ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md).
 
@@ -229,12 +231,12 @@ PreconditionFailed is a 412: a condition the request sent, such as `If-Match` wi
 <!-- compiles: body -->
 
 ```go
-app.Put("/rooms/{id}", func(ctx context.Context, in struct {
-	Path   struct{ ID int64 }
-	Header struct{ IfMatch string }
-	Body   struct{ Name string }
+app.Public().Put("/rooms/{id}", func(ctx context.Context, in struct {
+	ID      int64  `path:"id"`
+	IfMatch string `header:"If-Match"`
+	Body    struct{ Name string }
 }) (bites.NoContent, error) {
-	if in.Header.IfMatch != `"7"` {
+	if in.IfMatch != `"7"` {
 		return bites.NoContent{}, bites.PreconditionFailed("the room changed since version 7 was read: read it again")
 	}
 	return bites.NoContent{}, nil
@@ -252,12 +254,12 @@ PreconditionRequired is a 428: the route changes a resource only when the reques
 <!-- compiles: body -->
 
 ```go
-app.Put("/notes/{id}", func(ctx context.Context, in struct {
-	Path   struct{ ID int64 }
-	Header struct{ IfMatch bites.Opt[string] }
-	Body   struct{ Text string }
+app.Public().Put("/notes/{id}", func(ctx context.Context, in struct {
+	ID      int64             `path:"id"`
+	IfMatch bites.Opt[string] `header:"If-Match"`
+	Body    struct{ Text string }
 }) (bites.NoContent, error) {
-	tag, ok := in.Header.IfMatch.Get()
+	tag, ok := in.IfMatch.Get()
 	if !ok {
 		return bites.NoContent{}, bites.PreconditionRequired(`send If-Match with the ETag you read, "3"`)
 	}
@@ -361,12 +363,14 @@ GatewayTimeout is a 504: a service this one called did not answer in time.
 ### `Invalid`
 
 ```go
-func Invalid(location, message string) error
+func Invalid[F any](field *F, format string, args ...any) error
 ```
 
-Invalid is a located input error for one field. A `Validate` method returns it, and so may a handler, a Provider or a middleware that finds a field wrong only after a lookup (an order that names a product that does not exist): found anywhere in the returned error's tree, it makes the answer the 400 that lists it, and a status elsewhere in the tree does not change that. Several are returned together with `errors.Join`, and a located error wrapped with `%w` is found too. The 400 lists them in the order returned, within the same cap of 20 and the same `truncated`. `location` is written by hand in wire names (`body.end`, `query.limit`, `body.items[2].qty`); the framework cannot check it, so a wire name changed by the naming policy leaves a stale string behind. The message is a short sentence about the field, without the client's value.
+Invalid is a located input error for the field `field` points to, from an Input's `Validate` method: the 400 lists it at the field's wire location (`path.id`, `query.limit`, `header.X-Token`, a `Form` member, `body.end`, `body.items[2].qty`), found from the field's address in the Input, so the location is the one the decoder itself gives and cannot drift from the field's name or tag. `field` must point into the Input that `Validate`'s pointer receiver points to: `&in.ID`, `&in.Body.End`, `&in.Body.Lines[2].Qty`, a member of a nested struct, an element of a slice. The message is `format` formatted with `args` as `fmt.Sprintf` does, a short sentence about the field without the client's value. Several are returned together with `errors.Join`, and a located error wrapped with `%w` is found too. The 400 lists them in the order returned, within the same cap of 20 and the same `truncated`.
 
-`Validate` is a method of the Input, declared by value with the type `func() error`. It runs once, after every Section has decoded without an error and before the handler, so it never sees a half-filled Input. It has no context and must not block; a check that needs a database is the handler's job. An error from `Validate` with no located error in it is answered as a handler's error would be: its status if it carries one (`Conflict(...)`), else a 500 with no message, logged.
+A pointer that is not into the Input (`Invalid(&local, ...)`, or a pointer into a copy, which is all a handler, a Provider or a middleware holds) cannot be located. It is a mistake of the code, answered 500 with the reason logged, never a 400 that points nowhere. Those use [`InvalidAt`](#invalidat).
+
+`Validate` is a method of the Input, declared on the pointer receiver with the type `func() error`. It runs once, after every field has decoded without an error and before the handler, so it never sees a half-filled Input, and the pointer receiver is what lets `Invalid` find the field. It has no context and must not block; a check that needs a database is the handler's job. An error from `Validate` with no located error in it is answered as a handler's error would be: its status if it carries one (`Conflict(...)`), else a 500 with no message, logged.
 
 <!-- compiles: decls -->
 
@@ -378,13 +382,13 @@ type Booking struct {
 	}
 }
 
-func (b Booking) Validate() error {
+func (in *Booking) Validate() error {
 	var errs []error
-	if !b.Body.Start.After(time.Now()) {
-		errs = append(errs, bites.Invalid("body.start", "must be in the future"))
+	if !in.Body.Start.After(time.Now()) {
+		errs = append(errs, bites.Invalid(&in.Body.Start, "must be in the future"))
 	}
-	if !b.Body.End.After(b.Body.Start) {
-		errs = append(errs, bites.Invalid("body.end", "must be after body.start"))
+	if !in.Body.End.After(in.Body.Start) {
+		errs = append(errs, bites.Invalid(&in.Body.End, "must be after body.start"))
 	}
 	return errors.Join(errs...)
 }
@@ -394,13 +398,21 @@ Refused at Registration:
 
 | Mistake | Message (after the route label) |
 |---|---|
-| a `Validate` of another type | `WrongValidate has a Validate method of type func() string; it must be func() error, so that it runs after decoding and reports its errors with Invalid` |
-| a pointer receiver | `PtrValidate.Validate has a pointer receiver, but an Input is taken by value, so the method would never be found: declare it on PtrValidate` |
-| a `Validate` on a Section | `BodyValidate.Body has a Validate method, but only the Input's Validate runs: move the checks to BodyValidate.Validate` |
+| a `Validate` of another type | `WrongValidate has a Validate method of type func() string; it must be func() error on the pointer receiver, func (in *WrongValidate) Validate() error` |
+| a value receiver | `ValueValidate.Validate has a value receiver, so it would run on a copy, and bites.Invalid(&in.Field, ...) would point into the copy: declare it func (in *ValueValidate) Validate() error` |
+| a `Validate` on a `Body` or `Form` type | `BodyValidate.Body has a Validate method, but only the Input's Validate runs: move the checks to (*BodyValidate).Validate` |
 
 Allocations: a `Validate` that returns nil adds none (2 for a typed JSON request); one that fails with one `Invalid` allocates 3 ([ADR 0003](../adr/0003-the-trade-budget.md), [ADR 0021](../adr/0021-validation-is-a-method-and-a-few-constraint-types.md)).
 
 Guide: [validation](../guide/validation.md).
+
+### `InvalidAt`
+
+```go
+func InvalidAt(location, format string, args ...any) error
+```
+
+InvalidAt is a located input error by its wire location, for a handler, a Provider or a middleware that finds a field wrong only after a lookup (an order that names a product that does not exist): `bites.InvalidAt("body.sku", "names no product")`. They hold a copy of the Input, so a pointer into it, which `Invalid` needs, is not available. Found anywhere in the returned error's tree, it makes the answer the 400 that lists it, and a status elsewhere in the tree does not change that. `location` is written by hand in wire names (`path.id`, `query.limit`, `header.X-Token`, `body.items[2].qty`); the framework cannot check it, so write it as the problem+json prints it. The message is `format` formatted with `args` as `fmt.Sprintf` does, a short sentence about the field without the client's value. It returns a `*FieldError`.
 
 ### `FieldError`
 
@@ -408,7 +420,7 @@ Guide: [validation](../guide/validation.md).
 type FieldError struct {
 	// Location is in wire names, never Go field names: body.name, query.limit, header.X-Token
 	// (a header by its canonical name, which the naming policy does not touch, ADR 0011),
-	// body.items[2].qty. The framework cannot check it, because it is written by hand.
+	// body.items[2].qty. Invalid finds it from the field's address; InvalidAt takes it as written.
 	Location string
 	// Message says what was expected. Write it as the framework's own are written: a short
 	// sentence about the field, without the client's value in it.
@@ -416,7 +428,7 @@ type FieldError struct {
 }
 ```
 
-FieldError is one located input error: where in the request, and what is wrong with it. It is what `Invalid` returns (as a `*FieldError`) and what the 400 lists. To read the located errors out of a returned error, use `errors.As(err, &fe)` with `var fe *bites.FieldError`. On a WebSocket route, a message that did not decode is a `*MalformedError` whose `Errors` are `[]FieldError` located as `message.<field>` ([websocket](./websocket.md#malformederror)).
+FieldError is one located input error: where in the request, and what is wrong with it. It is what `Invalid` and `InvalidAt` return (as a `*FieldError`) and what the 400 lists. To read the located errors out of a returned error, use `errors.As(err, &fe)` with `var fe *bites.FieldError`. On a WebSocket route, a message that did not decode is a `*MalformedError` whose `Errors` are `[]FieldError` located as `message.<field>` ([websocket](./websocket.md#malformederror)).
 
 ### `FieldError.Error`
 

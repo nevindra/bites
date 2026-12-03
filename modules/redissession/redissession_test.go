@@ -103,9 +103,9 @@ func appCtx(t *testing.T) (context.Context, *bitetest.Clock) {
 	t.Helper()
 	clk := bitetest.NewClock()
 	got := make(chan context.Context, 1)
-	app := bites.New(bites.WithClock(clk))
-	app.Public()
-	app.Service(bites.Service{Name: "clock", Start: func(c context.Context) error { got <- c; return nil }})
+	app := bites.New(bites.Options{Clock: clk})
+
+	app.Manage(bites.Service{Name: "clock", Start: func(c context.Context) error { got <- c; return nil }})
 	bitetest.Start(t, app)
 	select {
 	case c := <-got:
@@ -457,18 +457,18 @@ func (l Login) SessionOwner() string { return l.UserID }
 func TestARevokedOwnerIsSignedOutOnTheNextRequestThroughBites(t *testing.T) {
 	t.Parallel()
 	st, c, prefix := newStore(t)
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
 	logins := bites.NewSessions[Login](bites.SessionOptions{Keys: [][]byte{bytes.Repeat([]byte{7}, bites.SessionKeyLen)}, Store: st})
 	app.Provide(logins.Load)
-	app.Post("/login/{user}", func(ctx context.Context, in struct {
+	app.Public().Post("/login/{user}", func(ctx context.Context, in struct {
 		S    bites.Session[Login]
-		Path struct{ User string }
+		User string `path:"user"`
 	}) (bites.NoContent, error) {
-		cookie, err := in.S.Renew(ctx, Login{UserID: in.Path.User})
+		cookie, err := in.S.Renew(ctx, Login{UserID: in.User})
 		return bites.NoContent{Cookies: []bites.SetCookie{cookie}}, err
 	})
-	app.Get("/me", func(_ context.Context, in struct{ S bites.Session[Login] }) (string, error) {
+	app.Public().Get("/me", func(_ context.Context, in struct{ S bites.Session[Login] }) (string, error) {
 		if in.S.IsNew() {
 			return "anonymous", nil
 		}

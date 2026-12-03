@@ -34,9 +34,9 @@ func sealCtx(t *testing.T) (context.Context, *bitetest.Clock) {
 	t.Helper()
 	clk := bitetest.NewClock()
 	got := make(chan context.Context, 1)
-	app := bites.New(bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	app.Service(bites.Service{Name: "seal-clock", Start: func(ctx context.Context) error { got <- ctx; return nil }})
+	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	app.Manage(bites.Service{Name: "seal-clock", Start: func(ctx context.Context) error { got <- ctx; return nil }})
 	bitetest.Start(t, app)
 	select {
 	case ctx := <-got:
@@ -266,16 +266,16 @@ func TestASealerIsSafeForManyGoroutines(t *testing.T) {
 }
 
 type sealIn struct {
-	Query struct{ Token string }
+	Token string `query:"token"`
 }
 
 func TestAHandlerThatReturnsTheOpenErrorAnswers403ForABadValueAnd410ForAnExpiredOneNamingNothingSecret(t *testing.T) {
 	clk := bitetest.NewClock()
 	s := bites.NewSealer[sealedToken]("invite", sealKey(1))
-	app := bites.New(bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	app.Get("/invite", func(ctx context.Context, in sealIn) (string, error) {
-		v, err := s.Open(ctx, in.Query.Token)
+	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	app.Public().Get("/invite", func(ctx context.Context, in sealIn) (string, error) {
+		v, err := s.Open(ctx, in.Token)
 		if err != nil {
 			return "", err
 		}

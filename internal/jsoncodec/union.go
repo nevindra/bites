@@ -3,7 +3,6 @@ package jsoncodec
 import (
 	"fmt"
 	"reflect"
-	"slices"
 	"strings"
 
 	"github.com/nevindra/bites/internal/wire"
@@ -26,14 +25,16 @@ type discriminator interface{ Discriminator() string }
 
 var discriminatorType = reflect.TypeFor[discriminator]()
 
-// A union may name variants only the server carries with a ServerOnly method (ADR 0083): the
-// broker carries them as any variant, and no client is described, sent or read one.
-type serverOnlyer interface{ ServerOnly() []string }
+// A union marks a variant only the server carries with validate:"readonly" on its field (ADR
+// 0083): the broker carries it as any variant, and no client is described, sent or read one.
+//
+//	type ServerFrame struct {
+//		Said  bites.Opt[Said]
+//		Ready bites.Opt[Ready] `validate:"readonly"`
+//	}
 
-var serverOnlyType = reflect.TypeFor[serverOnlyer]()
-
-// ServerOnlyError is the error of encoding a value whose union holds a variant that its
-// ServerOnly method names, by a plan that is not for the server's own bytes (Options.ServerVariants):
+// ServerOnlyError is the error of encoding a value whose union holds a variant marked readonly,
+// by a plan that is not for the server's own bytes (Options.ServerVariants):
 // a Socket's Send, a response. Nothing was written. Union is the union's type, Variant the
 // variant's tag and Field its Go field name. The zero value is an error about no union.
 type ServerOnlyError struct {
@@ -56,7 +57,7 @@ type unionVariant struct {
 	valOff  uintptr      // S in the Opt
 	flagOff uintptr      // the Opt's presence flag
 
-	serverOnly bool // named by the union's ServerOnly method
+	serverOnly bool // its field is marked validate:"readonly"
 }
 
 // isUnion reports whether t declares itself a union, on either receiver, so a method on the
@@ -97,6 +98,9 @@ func unionOf(t reflect.Type, o Options, path string) (string, []unionVariant, er
 		if sp.omitEmpty || sp.omitZero {
 			return "", nil, refusal(sp.goPath, "a variant of a union takes no omitempty or omitzero: the one that is set is written, and the others never are")
 		}
+		if r := sp.rules; !r.IsZero() && !(r.ReadOnly && r.Con.Kind == wire.ConNone && r.Items == nil && r.Members == nil && r.Enum == nil && r.Elem == nil && !r.HasDefault && !r.HasExample) {
+			return "", nil, refusal(sp.goPath, "a variant of a union takes only validate:\"readonly\": the rules and examples of its values are tags of the variant struct's own fields")
+		}
 		inner, err := collectFields(elem, o, typeName(elem), false)
 		if err != nil {
 			return "", nil, err
@@ -106,44 +110,22 @@ func unionOf(t reflect.Type, o Options, path string) (string, []unionVariant, er
 				return "", nil, refusal(f.goPath, "the variant %s has a member %q, which is the discriminator of %s: rename the member, or return another name from Discriminator", typeName(elem), tag, typeName(t))
 			}
 		}
-		vs = append(vs, unionVariant{tag: sp.name, goPath: sp.goPath, opt: sp.typ, typ: elem, off: sp.offset, valOff: sp.offset + vOff, flagOff: sp.offset + fOff})
-	}
-	if err := markServerOnly(t, vs, path); err != nil {
-		return "", nil, err
-	}
-	return tag, vs, nil
-}
-
-// markServerOnly sets serverOnly on the variants the ServerOnly method of t names, or refuses
-// the method.
-func markServerOnly(t reflect.Type, vs []unionVariant, path string) error {
-	if !t.Implements(serverOnlyType) {
-		if reflect.PointerTo(t).Implements(serverOnlyType) {
-			return refusal(path, "%s declares ServerOnly on *%s, but the codec holds a %s: declare it on the value receiver, func (%s) ServerOnly() []string", typeName(t), t.Name(), t.Name(), t.Name())
-		}
-		return nil
-	}
-	names := reflect.New(t).Elem().Interface().(serverOnlyer).ServerOnly()
-	fields := make([]string, len(vs))
-	for i, v := range vs {
-		fields[i] = goFieldName(v.goPath)
+		vs = append(vs, unionVariant{tag: sp.name, goPath: sp.goPath, opt: sp.typ, typ: elem, off: sp.offset, valOff: sp.offset + vOff, flagOff: sp.offset + fOff, serverOnly: sp.rules.ReadOnly})
 	}
 	n := 0
-	for _, name := range names {
-		i := slices.Index(fields, name)
-		switch {
-		case i < 0:
-			return refusal(path, "%s.ServerOnly names %s, which is not a variant of %s (its variants: %s): name a field that is an Opt of a variant", typeName(t), name, typeName(t), strings.Join(fields, ", "))
-		case vs[i].serverOnly:
-			return refusal(path, "%s.ServerOnly names %s twice: name each variant once", typeName(t), name)
+	for _, v := range vs {
+		if v.serverOnly {
+			n++
 		}
-		vs[i].serverOnly = true
-		n++
 	}
 	if n == len(vs) {
-		return refusal(path, "%s.ServerOnly names every variant (%s), so no client could be sent or send any: leave at least one out", typeName(t), strings.Join(fields, ", "))
+		fields := make([]string, len(vs))
+		for i, v := range vs {
+			fields[i] = goFieldName(v.goPath)
+		}
+		return "", nil, refusal(path, "%s marks every variant readonly (%s), so no client could be sent or send any: leave at least one without it", typeName(t), strings.Join(fields, ", "))
 	}
-	return nil
+	return tag, vs, nil
 }
 
 // unionTags is the tags of vs, for the sentence of an unknown one.

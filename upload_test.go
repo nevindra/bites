@@ -35,8 +35,8 @@ type partSum struct {
 }
 
 type UpIn struct {
-	Query struct{ Tag bites.Opt[string] }
-	Body  bites.Upload
+	Tag  bites.Opt[string] `query:"tag"`
+	Body bites.Upload
 }
 
 type UpOut struct {
@@ -46,9 +46,9 @@ type UpOut struct {
 
 // collect reads every part whole and answers with what it saw.
 func collect(_ context.Context, in UpIn) (UpOut, error) {
-	out := UpOut{Tag: in.Query.Tag.Or("")}
+	out := UpOut{Tag: in.Tag.Or("")}
 	for {
-		p, err := in.Body.Next()
+		p, err := in.Body.NextPart()
 		if err == io.EOF {
 			return out, nil
 		}
@@ -94,7 +94,7 @@ func chunked(body string, size int) string {
 
 func registerUpload(opts ...bites.RouteOption) func(*bites.App) {
 	return func(a *bites.App) {
-		a.Post("/up", collect, append([]bites.RouteOption{bites.MaxBody(1 << 20)}, opts...)...)
+		a.Public().Post("/up", collect, append([]bites.RouteOption{bites.MaxBody(1 << 20)}, opts...)...)
 	}
 }
 
@@ -157,11 +157,11 @@ func TestTwoUploadsPipelinedOnOneConnectionBothAnswerAfterTheEpilogueIsSkipped(t
 func TestTheOtherSectionsAndValidateRunBeforeTheHandlerAndTheBodyIsNotReadWhenTheyFail(t *testing.T) {
 	var ran int
 	type in struct {
-		Query struct{ Page int }
-		Body  bites.Upload
+		Page int `query:"page"`
+		Body bites.Upload
 	}
 	srv := start(t, func(a *bites.App) {
-		a.Post("/up", func(context.Context, in) (struct{}, error) { ran++; return struct{}{}, nil }, bites.MaxBody(1<<20))
+		a.Public().Post("/up", func(context.Context, in) (struct{}, error) { ran++; return struct{}{}, nil }, bites.MaxBody(1<<20))
 	})
 	r := doRaw(t, srv, upRequest("/up?page=x", field("a", "1")+closing()))
 	if r.Status != 400 || !strings.Contains(r.Text(), `"location":"query.page"`) || ran != 0 {
@@ -178,12 +178,12 @@ type validatedUp struct {
 	Body bites.Upload
 }
 
-func (validatedUp) Validate() error { return bites.Invalid("body", "refused by Validate") }
+func (*validatedUp) Validate() error { return bites.InvalidAt("body", "refused by Validate") }
 
 func TestValidateOnAnUploadInputRunsBeforeTheHandler(t *testing.T) {
 	called := false
 	srv := start(t, func(a *bites.App) {
-		a.Post("/up", func(context.Context, validatedUp) (struct{}, error) { called = true; return struct{}{}, nil }, bites.MaxBody(1<<10))
+		a.Public().Post("/up", func(context.Context, validatedUp) (struct{}, error) { called = true; return struct{}{}, nil }, bites.MaxBody(1<<10))
 	})
 	r := doRaw(t, srv, upRequest("/up", field("a", "1")+closing()))
 	if r.Status != 400 || !strings.Contains(r.Text(), "refused by Validate") || called {
@@ -199,7 +199,7 @@ func TestAProviderStillFillsItsFieldOnAnUploadRoute(t *testing.T) {
 	}
 	srv := start(t, func(a *bites.App) {
 		a.Provide(func(context.Context, bites.Request, struct{}) (who, error) { return who{"ada"}, nil })
-		a.Post("/up", func(_ context.Context, i in) (bites.Text, error) { return bites.Text{Body: i.Who.Name}, nil }, bites.MaxBody(1<<10))
+		a.Public().Post("/up", func(_ context.Context, i in) (bites.Text, error) { return bites.Text{Body: i.Who.Name}, nil }, bites.MaxBody(1<<10))
 	})
 	if r := doRaw(t, srv, upRequest("/up", field("a", "1")+closing())); r.Text() != "ada" {
 		t.Fatalf("%d %s", r.Status, r.Text())
@@ -211,10 +211,10 @@ func TestAPartOrUploadKeptPastTheHandlerFailsAndAPartKeptPastNextFails(t *testin
 	var first, second bites.Part
 	var stale, afterNext error
 	srv := start(t, func(a *bites.App) {
-		a.Post("/up", func(_ context.Context, in UpIn) (struct{}, error) {
+		a.Public().Post("/up", func(_ context.Context, in UpIn) (struct{}, error) {
 			up = in.Body
-			first, _ = in.Body.Next()
-			second, _ = in.Body.Next()
+			first, _ = in.Body.NextPart()
+			second, _ = in.Body.NextPart()
 			_, afterNext = first.Read(make([]byte, 4))
 			_, _ = io.Copy(io.Discard, second)
 			return struct{}{}, nil
@@ -230,12 +230,12 @@ func TestAPartOrUploadKeptPastTheHandlerFailsAndAPartKeptPastNextFails(t *testin
 	if !errors.Is(stale, bites.ErrUploadClosed) {
 		t.Fatalf("a read of a part after the handler returned = %v, want ErrUploadClosed", stale)
 	}
-	if _, err := up.Next(); !errors.Is(err, bites.ErrUploadClosed) {
-		t.Fatalf("Next after the handler returned = %v, want ErrUploadClosed", err)
+	if _, err := up.NextPart(); !errors.Is(err, bites.ErrUploadClosed) {
+		t.Fatalf("NextPart after the handler returned = %v, want ErrUploadClosed", err)
 	}
 	var zero bites.Upload
-	if _, err := zero.Next(); !errors.Is(err, bites.ErrUploadClosed) {
-		t.Fatalf("Next on a zero Upload = %v", err)
+	if _, err := zero.NextPart(); !errors.Is(err, bites.ErrUploadClosed) {
+		t.Fatalf("NextPart on a zero Upload = %v", err)
 	}
 }
 
@@ -244,12 +244,12 @@ func TestAKeptPartCannotReadTheNextRequestsBytes(t *testing.T) {
 	var leaked string
 	n := 0
 	srv := start(t, func(a *bites.App) {
-		a.Post("/up", func(_ context.Context, in UpIn) (struct{}, error) {
+		a.Public().Post("/up", func(_ context.Context, in UpIn) (struct{}, error) {
 			n++
 			if n == 1 {
-				kept, _ = in.Body.Next()
+				kept, _ = in.Body.NextPart()
 				for {
-					if _, err := in.Body.Next(); err != nil {
+					if _, err := in.Body.NextPart(); err != nil {
 						return struct{}{}, nil
 					}
 				}
@@ -258,7 +258,7 @@ func TestAKeptPartCannotReadTheNextRequestsBytes(t *testing.T) {
 			k, _ := kept.Read(b)
 			leaked = string(b[:k])
 			for {
-				if _, err := in.Body.Next(); err != nil {
+				if _, err := in.Body.NextPart(); err != nil {
 					return struct{}{}, nil
 				}
 			}
@@ -278,7 +278,7 @@ func TestAKeptPartCannotReadTheNextRequestsBytes(t *testing.T) {
 func TestARequestThatIsNotMultipartOrHasNoUsableBoundaryOrNoBodyIsRefusedBeforeTheHandler(t *testing.T) {
 	called := false
 	srv := start(t, func(a *bites.App) {
-		a.Post("/up", func(context.Context, UpIn) (UpOut, error) { called = true; return UpOut{}, nil }, bites.MaxBody(1<<20))
+		a.Public().Post("/up", func(context.Context, UpIn) (UpOut, error) { called = true; return UpOut{}, nil }, bites.MaxBody(1<<20))
 	})
 	body := field("a", "1") + closing()
 	for _, tc := range []struct {
@@ -322,8 +322,8 @@ func TestMorePartsThanTheLimitIsA413AndTheLimitCanBeChanged(t *testing.T) {
 	}
 	b.WriteString(closing())
 	srv := start(t, func(a *bites.App) {
-		a.Post("/few", collect, bites.MaxBody(1<<20), bites.MaxParts(5))
-		a.Post("/many", collect, bites.MaxBody(1<<20), bites.MaxParts(6))
+		a.Public().Post("/few", collect, bites.MaxBody(1<<20), bites.MaxParts(5))
+		a.Public().Post("/many", collect, bites.MaxBody(1<<20), bites.MaxParts(6))
 	})
 	r := doRaw(t, srv, upRequest("/few", b.String()))
 	if r.Status != 413 || !strings.Contains(r.Text(), "more parts than this route allows") {
@@ -384,9 +384,9 @@ func TestABodyThatStopsInTheMiddleOfAPartIsA400AndTheConnectionCloses(t *testing
 
 func TestAClientThatTricklesItsUploadIsA408WhenTheBodyTimeoutPasses(t *testing.T) {
 	clk := bitetest.NewClock()
-	app := bites.New(bites.WithClock(clk), bites.WithLogger(quietLog()))
-	app.Public()
-	app.Post("/up", collect, bites.MaxBody(1<<20), bites.BodyTimeout(10*time.Second))
+	app := bites.New(bites.Options{Clock: clk, Logger: quietLog()})
+
+	app.Public().Post("/up", collect, bites.MaxBody(1<<20), bites.BodyTimeout(10*time.Second))
 	srv := bitetest.Start(t, app)
 	c := srv.Dial("203.0.113.9:1")
 	defer c.Close()
@@ -409,9 +409,9 @@ func TestAClientThatTricklesItsUploadIsA408WhenTheBodyTimeoutPasses(t *testing.T
 
 func TestTheDefaultBodyTimeoutOfAnUploadRouteIsDerivedFromMaxBodyAndLogged(t *testing.T) {
 	srv, lb := startLogged(t, func(a *bites.App) {
-		a.Post("/big", collect, bites.MaxBody(32<<20))
-		a.Post("/small", collect, bites.MaxBody(1<<20))
-		a.Post("/set", collect, bites.MaxBody(32<<20), bites.BodyTimeout(90*time.Second), bites.MaxInFlight(3))
+		a.Public().Post("/big", collect, bites.MaxBody(32<<20))
+		a.Public().Post("/small", collect, bites.MaxBody(1<<20))
+		a.Public().Post("/set", collect, bites.MaxBody(32<<20), bites.BodyTimeout(90*time.Second), bites.MaxInFlight(3))
 	})
 	srv.Do(bitetest.Request{Method: "GET", Target: "/nothing"}) // the settings are logged when serving starts
 	log := lb.String()
@@ -430,7 +430,7 @@ func TestTheDefaultBodyTimeoutOfAnUploadRouteIsDerivedFromMaxBodyAndLogged(t *te
 }
 
 func TestADeclaredLengthOverMaxBodyIsA413BeforeContinueAndAChunkedBodyOverItIsA413AsItArrives(t *testing.T) {
-	srv := start(t, func(a *bites.App) { a.Post("/up", collect, bites.MaxBody(2000)) })
+	srv := start(t, func(a *bites.App) { a.Public().Post("/up", collect, bites.MaxBody(2000)) })
 	c := srv.Dial("203.0.113.9:4000")
 	defer c.Close()
 	fmt.Fprint(c, upHead("POST", "/up", "Expect: 100-continue\r\nContent-Length: 3000\r\n\r\n"))
@@ -460,11 +460,11 @@ func TestContinueIsSentOnlyWhenTheHandlerFirstAsksForAPart(t *testing.T) {
 	}
 	// A request the Input refuses never invites the body.
 	type in struct {
-		Query struct{ N int }
-		Body  bites.Upload
+		N    int `query:"n"`
+		Body bites.Upload
 	}
 	srv = start(t, func(a *bites.App) {
-		a.Post("/up", func(context.Context, in) (struct{}, error) { return struct{}{}, nil }, bites.MaxBody(1<<20))
+		a.Public().Post("/up", func(context.Context, in) (struct{}, error) { return struct{}{}, nil }, bites.MaxBody(1<<20))
 	})
 	c2 := srv.Dial("203.0.113.9:4001")
 	defer c2.Close()
@@ -490,8 +490,8 @@ func TestAFileNameWithDotDotIsDataTheFrameworkNeverOpens(t *testing.T) {
 	var seen string
 	var createErr error
 	srv := start(t, func(a *bites.App) {
-		a.Post("/up", func(_ context.Context, in UpIn) (struct{}, error) {
-			p, err := in.Body.Next()
+		a.Public().Post("/up", func(_ context.Context, in UpIn) (struct{}, error) {
+			p, err := in.Body.NextPart()
 			if err != nil {
 				return struct{}{}, err
 			}
@@ -528,8 +528,8 @@ func TestAFileNameWithDotDotIsDataTheFrameworkNeverOpens(t *testing.T) {
 
 func TestAHandlerThatReturnsBeforeTheLastPartAnswersAndTheConnectionCloses(t *testing.T) {
 	srv := start(t, func(a *bites.App) {
-		a.Post("/up", func(_ context.Context, in UpIn) (bites.Text, error) {
-			p, _ := in.Body.Next()
+		a.Public().Post("/up", func(_ context.Context, in UpIn) (bites.Text, error) {
+			p, _ := in.Body.NextPart()
 			return bites.Text{Body: "first=" + p.Name}, nil
 		}, bites.MaxBody(1<<20))
 	})
@@ -546,7 +546,7 @@ func TestAnUploadRouteBoundedByMaxInFlightAnswers503WithRetryAfterBeforeTheBody(
 	release := make(chan struct{})
 	entered := make(chan struct{}, 4)
 	srv := start(t, func(a *bites.App) {
-		a.Post("/up", func(_ context.Context, in UpIn) (bites.Text, error) {
+		a.Public().Post("/up", func(_ context.Context, in UpIn) (bites.Text, error) {
 			entered <- struct{}{}
 			<-release
 			return bites.Text{Body: "done"}, nil
@@ -585,12 +585,12 @@ func TestAnUploadRouteBoundedByMaxInFlightAnswers503WithRetryAfterBeforeTheBody(
 
 func TestTheInFlightSlotIsFreedWhenTheHandlerPanicsOrTheInputIsRefused(t *testing.T) {
 	type in struct {
-		Query struct{ N int }
-		Body  bites.Upload
+		N    int `query:"n"`
+		Body bites.Upload
 	}
 	srv := start(t, func(a *bites.App) {
-		a.Post("/up", func(_ context.Context, i in) (struct{}, error) {
-			if i.Query.N == 2 {
+		a.Public().Post("/up", func(_ context.Context, i in) (struct{}, error) {
+			if i.N == 2 {
 				panic("boom")
 			}
 			return struct{}{}, nil
@@ -615,8 +615,8 @@ func TestTheInFlightSlotIsFreedWhenTheHandlerPanicsOrTheInputIsRefused(t *testin
 func TestAnUploadReadFromAnotherGoroutineWhileTheHandlerReturnsDoesNotRaceOrHang(t *testing.T) {
 	var wg sync.WaitGroup
 	srv := start(t, func(a *bites.App) {
-		a.Post("/up", func(_ context.Context, in UpIn) (struct{}, error) {
-			p, err := in.Body.Next()
+		a.Public().Post("/up", func(_ context.Context, in UpIn) (struct{}, error) {
+			p, err := in.Body.NextPart()
 			if err != nil {
 				return struct{}{}, err
 			}
@@ -636,10 +636,10 @@ func TestAnUploadReadFromAnotherGoroutineWhileTheHandlerReturnsDoesNotRaceOrHang
 
 func quietLog() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
-func TestAGroupsMaxBodySatisfiesAnUploadRouteInIt(t *testing.T) {
+func TestMaxBodyOnAnUploadRouteInAGroupSatisfiesIt(t *testing.T) {
 	srv := start(t, func(a *bites.App) {
-		g := a.Group("/g", bites.MaxBody(1<<20))
-		g.Post("/up", collect)
+		g := a.Public().Group("/g")
+		g.Post("/up", collect, bites.MaxBody(1<<20))
 	})
 	if r := doRaw(t, srv, upRequest("/g/up", field("a", "1")+closing())); r.Status != 200 {
 		t.Fatalf("%d %s", r.Status, r.Text())
@@ -652,7 +652,7 @@ type sumIn struct{ Body bites.Upload }
 func sums(_ context.Context, in sumIn) (bites.Text, error) {
 	var b strings.Builder
 	for {
-		p, err := in.Body.Next()
+		p, err := in.Body.NextPart()
 		if err == io.EOF {
 			return bites.Text{Body: b.String()}, nil
 		}
@@ -710,15 +710,15 @@ func dribble(t *testing.T, c net.Conn, s string) {
 }
 
 func TestAnUploadOfMegabytesOverLoopbackTCPIsReadWholeWithContinueLengthAndChunked(t *testing.T) {
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	app.Post("/sum", sums, bites.MaxBody(8<<20))
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	app.Public().Post("/sum", sums, bites.MaxBody(8<<20))
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Skip(err)
 	}
-	go app.Serve(ln)
-	t.Cleanup(func() { app.Close() })
+	go app.Serve(context.Background(), ln)
+	t.Cleanup(func() { bites.CloseForTest(app) })
 	c, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
@@ -754,29 +754,37 @@ func TestAnUploadOfMegabytesOverLoopbackTCPIsReadWholeWithContinueLengthAndChunk
 	}
 }
 
-// eachIn and collectEach read the parts through Each, keeping the data of those not named skip,
+// eachIn and collectEach read the parts with NextPart, keeping the data of those not named skip,
 // so a part passed by unread is seen to be skipped.
 type eachIn struct {
-	Query struct{ Skip bites.Opt[string] }
-	Body  bites.Upload
+	Skip bites.Opt[string] `query:"skip"`
+	Body bites.Upload
 }
 
 func collectEach(_ context.Context, in eachIn) (UpOut, error) {
 	var out UpOut
-	err := in.Body.Each(func(p bites.Part) error {
-		if p.Name == in.Query.Skip.Or("") {
+	for {
+		p, err := in.Body.NextPart()
+		if err == io.EOF {
+			return out, nil
+		}
+		if err != nil {
+			return out, err
+		}
+		if p.Name == in.Skip.Or("") {
 			out.Parts = append(out.Parts, partSum{Name: p.Name})
-			return nil
+			continue
 		}
 		b, err := io.ReadAll(p)
 		out.Parts = append(out.Parts, partSum{p.Name, p.FileName, p.ContentType, string(b)})
-		return err
-	})
-	return out, err
+		if err != nil {
+			return out, err
+		}
+	}
 }
 
-func TestEachGivesEveryPartInOrderAndAPartItsFunctionLeavesUnreadIsSkipped(t *testing.T) {
-	srv := start(t, func(a *bites.App) { a.Post("/up", collectEach, bites.MaxBody(1<<20)) })
+func TestNextPartGivesEveryPartInOrderAndAPartLeftUnreadIsSkipped(t *testing.T) {
+	srv := start(t, func(a *bites.App) { a.Public().Post("/up", collectEach, bites.MaxBody(1<<20)) })
 	body := field("title", "hello") + fileField("doc", "a.txt", "text/plain", strings.Repeat("d", 40000)) + field("tail", "end") + closing()
 	c := srv.Dial("203.0.113.9:4000")
 	defer c.Close()
@@ -794,61 +802,18 @@ func TestEachGivesEveryPartInOrderAndAPartItsFunctionLeavesUnreadIsSkipped(t *te
 	}
 }
 
-func TestAnErrorFromEachsFunctionStopsItIsReturnedAsItIsAndTheConnectionCloses(t *testing.T) {
-	var seen []string
-	srv := start(t, func(a *bites.App) {
-		a.Post("/up", func(_ context.Context, in UpIn) (bites.NoContent, error) {
-			return bites.NoContent{}, in.Body.Each(func(p bites.Part) error {
-				seen = append(seen, p.Name)
-				if p.Name == "b" {
-					return bites.Forbidden("no b")
-				}
-				return nil
-			})
-		}, bites.MaxBody(1<<20))
-	})
-	r := doRaw(t, srv, upRequest("/up", field("a", "1")+field("b", "2")+field("c", "3")+closing()))
-	if r.Status != 403 || !strings.Contains(r.Text(), "no b") || r.Get("connection") != "close" {
-		t.Fatalf("%d %v %s", r.Status, r.Header, r.Text())
-	}
-	if strings.Join(seen, ",") != "a,b" {
-		t.Fatalf("Each visited %v after its function's error, want a,b", seen)
-	}
-}
-
-func TestARefusalWhileEachReadsIsReturnedAsItsStatusError(t *testing.T) {
+func TestARefusalWhileNextPartReadsIsReturnedAsItsStatusError(t *testing.T) {
 	var b strings.Builder
 	for i := range 3 {
 		b.WriteString(field("f"+strconv.Itoa(i), "v"))
 	}
 	b.WriteString(closing())
-	srv := start(t, func(a *bites.App) { a.Post("/up", collectEach, bites.MaxBody(1<<20), bites.MaxParts(2)) })
+	srv := start(t, func(a *bites.App) { a.Public().Post("/up", collectEach, bites.MaxBody(1<<20), bites.MaxParts(2)) })
 	if r := doRaw(t, srv, upRequest("/up", b.String())); r.Status != 413 || !strings.Contains(r.Text(), "more parts than this route allows") {
 		t.Fatalf("too many parts: %d %s", r.Status, r.Text())
 	}
 	cut := field("a", "1") + "--" + bnd + "\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\nno end"
 	if r := doRaw(t, srv, upRequest("/up", cut)); r.Status != 400 {
 		t.Fatalf("a body cut inside a part: %d %s", r.Status, r.Text())
-	}
-}
-
-func TestEachAfterTheHandlerReturnedAndAPartKeptFromItFailWithoutReading(t *testing.T) {
-	var up bites.Upload
-	var kept bites.Part
-	srv := start(t, func(a *bites.App) {
-		a.Post("/up", func(_ context.Context, in UpIn) (struct{}, error) {
-			up = in.Body
-			return struct{}{}, in.Body.Each(func(p bites.Part) error { kept = p; return nil })
-		}, bites.MaxBody(1<<20))
-	})
-	if r := doRaw(t, srv, upRequest("/up", field("a", "secret")+closing())); r.Status != 200 {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
-	if _, err := kept.Read(make([]byte, 8)); !errors.Is(err, bites.ErrUploadClosed) {
-		t.Fatalf("a part kept from Each read after the handler = %v, want ErrUploadClosed", err)
-	}
-	called := false
-	if err := up.Each(func(bites.Part) error { called = true; return nil }); !errors.Is(err, bites.ErrUploadClosed) || called {
-		t.Fatalf("Each after the handler returned = %v, called %v; want ErrUploadClosed and no call", err, called)
 	}
 }

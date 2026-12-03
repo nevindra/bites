@@ -611,7 +611,7 @@ func isJSONContentType(head *h1.Request) bool {
 // error (Invalid) anywhere in the chain makes it the 400 that lists them, as from Validate, because
 // a handler that finds a field wrong only after a lookup must answer as the decoder would. Otherwise
 // the status is looked for through the whole chain (findStatus: a *StatusError or a HasStatus); when
-// the chain has none, the app's error mappers are asked (WithErrorMapper); anything still without
+// the chain has none, the app's error mappers are asked (Options.ErrorMapper); anything still without
 // one is a 500 with no message, logged with the request.
 func (a *App) answerError(ex *engine.Exchange, err error) {
 	if ex.Context().Cause() == reqctx.ErrClientGone {

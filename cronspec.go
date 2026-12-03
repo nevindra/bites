@@ -93,7 +93,7 @@ func parseCron(spec string) (*cronSpec, error) {
 		case word == "@every":
 			return nil, fmt.Errorf("@every is not a cron spec: an interval is bites.Every(name, interval, fn), which has no clock time to line up and so cannot share one run between instances")
 		case word == "@reboot":
-			return nil, fmt.Errorf("@reboot is not supported: a job at start is bites.EveryOptions{AtStart: true} on bites.Every, or a bites.Service Start")
+			return nil, fmt.Errorf("@reboot is not supported: a job at start is bites.EveryOptions{AtStart: true} on bites.Every, or a bites.Worker")
 		}
 		expanded, ok := cronShortcuts[strings.ToLower(word)]
 		if !ok || strings.TrimSpace(rest) != "" {

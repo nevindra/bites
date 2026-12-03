@@ -34,10 +34,10 @@ type SortSpec interface {
 
 // Sort is the sort a client chose for a list declared with NewSortedFeed or NewSortedPage of the
 // spec P: one of the spec's columns, "name" for ascending or "-name" for descending. Make it the
-// type of the Query section's Sort field; it is an enum whose Values are the spec's, so the core
+// type of an Input's Sort query field; it is an enum whose Values are the spec's, so the core
 // answers a value the spec does not list as a 400 naming query.sort with the values allowed, and
 // the API document lists them. Its zero value is the empty sort, which Fetch refuses: give the
-// field a default with the Query section's Defaults method.
+// field a default tag, as `query:"sort" default:"-created_at"`.
 type Sort[P SortSpec] string
 
 // Values are the sorts P allows, each column ascending then descending, in the order the columns
@@ -103,11 +103,11 @@ func newSorts[S ~string, T any](where string, by SortBy) *sorts[S] {
 // order is the Order of a value, or the 400 that a Fetch answers for one the allow-list lacks.
 func (s *sorts[S]) order(v S, named string) (Order, error) {
 	if v == "" {
-		return Order{}, fmt.Errorf("pg: %s: the sort is empty: give the Query section's Sort a default with Defaults (map[string]string{\"Sort\": %q}), so a request that sends none is sorted by a value the list allows", named, string(s.values[0]))
+		return Order{}, fmt.Errorf("pg: %s: the sort is empty: give the Sort field a default tag (`query:\"sort\" default:\"%s\"`), so a request that sends none is sorted by a value the list allows", named, string(s.values[0]))
 	}
 	o, ok := s.orders[v]
 	if !ok {
-		return Order{}, fmt.Errorf("pg: %s: the sort %q is not in the allow-list (%s): the Query section's Sort field must be a pg.Sort of the declaration's spec, so the request is refused as query.sort before it gets here, and a string converted by hand must be one of them: %w", named, string(v), joinValues(s.values), bites.BadRequest("the sort is not one this list allows"))
+		return Order{}, fmt.Errorf("pg: %s: the sort %q is not in the allow-list (%s): the Sort field must be a pg.Sort of the declaration's spec, so the request is refused as query.sort before it gets here, and a string converted by hand must be one of them: %w", named, string(v), joinValues(s.values), bites.BadRequest("the sort is not one this list allows"))
 	}
 	return o, nil
 }
@@ -139,19 +139,17 @@ type SortedFeed[T any, P SortSpec] struct {
 //
 //	var usersList = pg.NewSortedFeed[User, UserSort](`SELECT id, name, created_at FROM users WHERE org_id = $1`)
 //
-//	type ListQuery struct {
-//		Sort  pg.Sort[UserSort]  // ?sort=name ascending, ?sort=-created_at descending
-//		After bites.Opt[pg.Cursor]
-//		Limit pg.Limit
+//	type ListUsers struct {
+//		Sort  pg.Sort[UserSort]    `query:"sort" default:"-created_at"` // ?sort=name ascending, ?sort=-created_at descending
+//		After bites.Opt[pg.Cursor] `query:"after" validate:"min=1,max=1024" pattern:"^[A-Za-z0-9_-]+$"`
+//		Limit pg.Limit             `query:"limit" validate:"min=1,max=200" default:"50"`
 //	}
-//
-//	func (ListQuery) Defaults() map[string]string { return map[string]string{"Sort": "-created_at", "Limit": "50"} }
 //
 // P.SortBy().Unique is a column that is unique among the rows (an id): every order ends with it,
 // so rows that tie on the sorted column are neither skipped nor repeated between pages, and the
 // last column of a Feed's order must be so. P.SortBy().Columns are the columns of T a client may
 // order by, each as its own name (ascending) and its name with a minus sign (descending); a
-// client's value is one of them or a 400 naming the Query section's field with the values
+// client's value is one of them or a 400 naming the query field with the values
 // allowed, because pg.Sort[P] is an enum whose values are the spec's, the one source of the
 // document and the SQL. Each value is a Feed of its own, declared and checked as NewFeed's, so an
 // index per sort serves it. A cursor belongs to the sort that made it: one sent with another sort
@@ -188,7 +186,7 @@ type SortedPage[T any, P SortSpec] struct {
 // NewSortedPage declares a query read in pages by offset with its total, ordered by a column a
 // client names from the list the spec P holds, at package level so pg.Check prepares it before
 // the first request. Everything is as NewSortedFeed's: the spec, its Unique and Columns, the
-// values (name and -name), the pg.Sort field with its default in Defaults, a Page of its own for
+// values (name and -name), the pg.Sort field with its default tag, a Page of its own for
 // each value, and the panics.
 func NewSortedPage[T any, P SortSpec](sql string) *SortedPage[T, P] {
 	where := callerWhere() + " pg.NewSortedPage[" + typeName[T]() + ", " + typeName[P]() + "]"

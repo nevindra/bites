@@ -482,24 +482,24 @@ func TestLengthRangeValuesAndCheckOfANamedTypeAreCheckedWithTheSentencesOfAnInpu
 	}
 }
 
+// queryRules states in tags the rules config's types carry in their methods (config reads its own
+// rule methods until it reads tags; the core reads only tags), so the two sentences can be compared.
 type queryRules struct {
-	Query struct {
-		Name  Name3
-		Mode  Mode
-		R     Ratio
-		Pool  PoolSize
-		Floor PoolFloor
-		N     int
-		D     bool
-		Count uint8
-		F     float64
-	}
+	Name  string  `query:"name" validate:"min=3,max=8"`
+	Mode  string  `query:"mode" validate:"oneof=fast slow"`
+	R     float64 `query:"r" validate:"min=0.5,max=2"`
+	Pool  int64   `query:"pool" validate:"min=1,max=100"`
+	Floor int64   `query:"floor" validate:"min=10"`
+	N     int     `query:"n"`
+	D     bool    `query:"d"`
+	Count uint8   `query:"count"`
+	F     float64 `query:"f"`
 }
 
 func TestTheSentencesOfLengthAndRangeEqualTheOnesTheCoreAnswersInAQuery(t *testing.T) {
 	app := bites.New()
-	app.Public()
-	app.Get("/q", func(_ context.Context, in queryRules) (struct{}, error) { return struct{}{}, nil })
+
+	app.Public().Get("/q", func(_ context.Context, in queryRules) (struct{}, error) { return struct{}{}, nil })
 	srv := bitetest.Start(t, app)
 	cases := []struct {
 		param, value, env string
@@ -609,7 +609,7 @@ type validated struct {
 
 func (v validated) Validate() error {
 	if v.Pool > v.Max {
-		return errors.Join(bites.Invalid("pool", "must not exceed max"), bites.Invalid("max", "is below pool"))
+		return errors.Join(bites.InvalidAt("pool", "must not exceed max"), bites.InvalidAt("max", "is below pool"))
 	}
 	return nil
 }

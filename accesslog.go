@@ -7,7 +7,7 @@ import (
 
 // AccessLogOptions configures AccessLog.
 type AccessLogOptions struct {
-	// Logger receives the records; the app's own logger (WithLogger) when nil.
+	// Logger receives the records; the app's own logger (Options.Logger) when nil.
 	Logger *slog.Logger
 
 	// Level is the level of every record; slog.LevelInfo, the zero value, by default. When the
@@ -27,7 +27,7 @@ type AccessLogOptions struct {
 }
 
 // AccessLog is the access log of ADR 0032, an Observer (ADR 0051) given with
-// WithObserver(AccessLog()): one slog record, "request", for each observed request, written when
+// Options.Observers: one slog record, "request", for each observed request, written when
 // the request has really ended, with the attributes
 //
 //	method, path, status, size, duration, request_id (when a middleware set one),
@@ -48,7 +48,7 @@ type AccessLogOptions struct {
 // nothing) and size is 0, and the record has abandoned=true, which is how a vanished client
 // differs from a failure of the server (ADR 0049). Every request that reaches the app is logged,
 // 404, 405, a CORS preflight and a refusal by a middleware included; the health and readiness
-// probes of WithHealth are not observed and not logged.
+// probes of Options.Health are not observed and not logged.
 //
 // It panics when more than one options value is given.
 func AccessLog(opts ...AccessLogOptions) Observer {

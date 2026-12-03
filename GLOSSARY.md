@@ -9,19 +9,19 @@ A function that takes a context and one Input and returns an output value and an
 _Avoid_: controller, endpoint function
 
 **Input**:
-The one struct a typed handler takes, made of Sections.
+The one flat struct a typed handler takes: each field says where its value comes from with a source tag, is the `Body` or the `Form`, or is a value a Provider gives.
 _Avoid_: request struct, params, DTO
 
-**Section**:
-A field of an Input named `Path`, `Query`, `Header`, `Cookie`, `Form` or `Body`, whose name says which part of the request fills it.
-_Avoid_: binding, source, tag
+**Source tag**:
+The tag of a field of an Input that says where its value comes from: `path:"id"`, `query:"page"`, `header:"X-Token"` or `cookie:"session"`, whose value is the exact name a client sends, no naming policy applied. A field named `Body` or `Form` is the body by its name and takes no source tag, and an untagged field of another name is a provided type. The `Path`, `Query`, `Header` and `Cookie` sections of earlier versions are retired and refused ([ADR 0010](docs/adr/0010-one-input-struct-with-sections-by-field-name.md)).
+_Avoid_: section, binding, bind tag, `uri` or `param` tag
 
 **Comma-separated list**:
-A named slice type whose `CommaSeparated() bool` rule method returns true, which a client sends as one value (`?stage=won,lost`), read in a Query or a Header; a slice type without it is filled from repeated keys, and an element cannot contain a comma.
-_Avoid_: CSV (the type of that name is gone; the rule is a method), delimited list, split list
+A slice field whose `query` or `header` tag ends in `,comma` (`query:"stage,comma"`), which a client sends as one value (`?stage=won,lost`); a slice field without it is filled from repeated keys, and an element cannot contain a comma.
+_Avoid_: CSV (the type of that name is gone), a `CommaSeparated` method (retired), delimited list, split list
 
 **Query map**:
-A `map[K]V` field of a Query, read as `?filter[name]=x&filter[age]=3` (the OpenAPI `deepObject` style); a key type with `Values` lists the keys allowed, a member sent twice is a 400, and the number of members is bounded by `Members` or `MaxFields`.
+A `map[K]V` field with a `query` tag, read as `?filter[name]=x&filter[age]=3` (the OpenAPI `deepObject` style); a key type that decodes itself decides the keys allowed, a member sent twice is a 400, and the number of members is bounded by `validate:"max=n"` or `MaxFields`.
 _Avoid_: deep object, bracket syntax, nested query
 
 **Date**:
@@ -29,8 +29,12 @@ _Avoid_: deep object, bracket syntax, nested query
 _Avoid_: civil date type, date-only time
 
 **Route**:
-The `Route[In]` a route method returns, the one way to write the URL of that route (`route.URL(func(in *In) {...})`, or `Signer.SignURL` for a signed one) from the types of its own Input, so a `Location`, a link in a body or the path of a signed URL cannot drift from the route; it has no string name, the value is the name, and a mistake that depends on a value is a `*LinkError` ([ADR 0107](docs/adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)).
+The `Route[In]` a route method returns, the one way to write the URL of that route (`route.URL(in)` from an Input value, or `Signer.SignURL` for a signed one) from the types of its own Input, so a `Location`, a link in a body or the path of a signed URL cannot drift from the route; it has no string name, the value is the name, and a mistake that depends on a value panics with a `*LinkError` ([ADR 0107](docs/adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)).
 _Avoid_: named route, route name, URL helper, path helper, reverse routing, URL generator
+
+**Router**:
+The value routes are added to, `*bites.Router`: it comes only from `app.Public()` (anyone may call its routes) or `app.Require(policy, more...)` (its routes run those policies), so a route with no decision about who may call it does not compile; the App has no route method. `r.Group(prefix)` and `r.Require(p, more...)` make a Router from it that keeps its prefix, policies, middleware and Providers and adds its own, and `r.Use`, `r.UseEach` and `r.Provide` give it more, whatever the order of the calls ([ADR 0102](docs/adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md), [ADR 0048](docs/adr/0048-groups-and-the-order-things-run-in.md)).
+_Avoid_: group (the type of that name is gone), sub-router, mux, route group, scope object
 
 **Identifier**:
 The key an application shows its clients, made by `bites.NewID(ctx)` (a version 7 `uuid.UUID`) or `bites.NewULID(ctx)` (a `ULID`) from the time on the app's clock and a counter, so it cannot be guessed and sorts in the order it was made; the UUID is for Postgres and other systems' vocabulary, the ULID for one a person or a URL carries, and both are kept in a `uuid` column ([ADR 0109](docs/adr/0109-a-public-id-is-a-uuid-version-7-or-a-ulid-made-on-the-apps-clock-and-ordered-by-when-it-was-made.md)).
@@ -41,15 +45,15 @@ _Avoid_: public id, sequence number in a URL, random id, `uuid.New()` for a key,
 _Avoid_: ulid string, short id
 
 **Registered text type**:
-A type from another module that the app told the framework has a text form and an OpenAPI format, with `WithTextFormat[T](format)`; it decodes with its own `UnmarshalText` and says the format's sentence when a value does not.
+A type from another module that the app told the framework has a text form and an OpenAPI format, with `TextFormat[T](format)` in `Options.Types`; it decodes with its own `UnmarshalText` and says the format's sentence when a value does not.
 _Avoid_: custom scalar, type adapter
 
 **Registered JSON type**:
-A type that writes or reads its own JSON, such as a database timestamp, whose shape the app declared with `WithJSONSchema[T](JSONSchema{...})` because the API document cannot read a method; without that, or `JSONSchema{Type: "any"}` for free-form JSON, a field of it is refused at Registration. `json.RawMessage` is free-form by name.
+A type that writes or reads its own JSON, such as a database timestamp, whose shape the app declared with `JSONSchemaOf[T](JSONSchema{...})` in `Options.Types` because the API document cannot read a method; without that, or `JSONSchema{Type: "any"}` for free-form JSON, a field of it is refused at Registration. `json.RawMessage` is free-form by name.
 _Avoid_: custom JSON scalar, schema override
 
 **Form**:
-The Input section named `Form`, beside Path, Query, Header, Cookie and Body: a struct whose fields are the form's fields, read as `application/x-www-form-urlencoded` with the text decoding of the Query section when it has no file field (a list is a repeated key, a mistake is located as `body.name`), and as a multipart Form when it holds a file field. A Form and a Body in one Input are refused.
+The Input field named `Form`, in place of `Body`: a struct whose members are the form's fields, named by a `form:"name"` tag or the naming policy, read as `application/x-www-form-urlencoded` with the text decoding of a query field when it has no file member (a list is a repeated key, a mistake is located as `body.name`), and as a multipart Form when it holds a file member. A Form and a Body in one Input are refused.
 _Avoid_: `Form[T]`, `Multipart[T]`, `.Value` (they were removed)
 _Avoid_: form binding, form params
 
@@ -58,19 +62,19 @@ A function registered for a type that fills Input fields of that type from the r
 _Avoid_: extractor, injector, resolver
 
 **Scope**:
-Where `Use`, `Provide`, `Override`, `Policy` and `Public` apply: the app, a group, a group nested in it, or one route, each enclosing the next. A scope has one Provider for a type; an Override replaces one from an enclosing scope. A scope states a Policy or Public, not both.
+Where `Use`, `UseEach`, `Provide` and `Require` apply: the app, a Router, a Router made from it, or one route, each enclosing the next. A scope has one Provider for a type; a Router's Provider replaces the app's or an enclosing Router's for its routes. Policies are a Router's: a Router from `app.Public()` has none, and one made by `Require` adds to those around it.
 _Avoid_: level, layer, container
 
 **Override**:
-A Provider registered with `Override` to replace, for its scope and those inside it, the Provider of the same type from an enclosing scope; a fake user in a test is the usual case.
+A Provider that replaces, for a Router's routes, the Provider of the same type the app or an enclosing Router has, given with `r.Provide` and logged by `Check` with both lines; a fake user in a test is the usual case. Until 2026-12-04 it was a call of its own, `Override`, which is gone ([ADR 0048](docs/adr/0048-groups-and-the-order-things-run-in.md)).
 _Avoid_: shadowing, rebinding
 
 **Policy**:
-The function that decides who may call a route, `func(ctx, req, deps D) error`: a Provider that returns no value, whose dependencies come from the route's Providers and whose error is the answer. Every route states one, or Public; the policies of every scope around a route all run, outermost first, and each must allow ([ADR 0102](docs/adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)).
+The function that decides who may call a route, `func(ctx, req, deps D) error`: a Provider that returns no value, whose dependencies come from the route's Providers and whose error is the answer. Made with `bites.Allow(fn)` and given to `Require`; every route is on a Router that states one, or is Public, and the policies of every Router around a route all run, outermost first, and each must allow ([ADR 0102](docs/adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)).
 _Avoid_: guard, authorizer, permission middleware, access rule
 
 **Public**:
-The statement, `bites.Public()`, that anyone may call a route or every route of a scope: the route runs no Policy. Refused inside a scope that states a Policy, so a route can be closed further inside a scope and never opened ([ADR 0102](docs/adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)).
+The statement that anyone may call a route: `app.Public()` is the Router whose routes run no Policy. Nothing opens a Router that has a policy, so a route can be closed further inside a scope and never opened ([ADR 0102](docs/adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)).
 _Avoid_: anonymous, unauthenticated, allow-all, open route
 
 **Wire name**:
@@ -82,19 +86,19 @@ The one application-wide rule that turns Go field names into Wire names.
 _Avoid_: case style, field mapping
 
 **Validate**:
-The `Validate() error` method an Input may have, run once after every Section has decoded without an error; its located errors (`Invalid`) are answered in the same 400 as decoding errors.
-_Avoid_: validator, validation tag, `validate:"..."`
+The `Validate() error` method an Input may have, on the Input's pointer receiver, run once after every field has decoded without an error; its located errors (`Invalid(&in.Field, ...)`, found from the field's address, or `InvalidAt("body.sku", ...)` by location from a handler) are answered in the same 400 as decoding errors. The rules of one field are its Rule tags.
+_Avoid_: validator, validation method on a copy (a value receiver is refused)
 
-**Constraint type**:
-A string or integer type (`NonEmpty`, `PositiveInt`, `PositiveInt64`) that decoding checks wherever its base type decodes and the API description states. An application's own named type becomes one by carrying a `Length`, `Range`, `ExclusiveMin`, `ExclusiveMax`, `MultipleOf`, `Items`, `Unique`, `Members` or `Pattern` method, checks itself with a `Check` method, and names its `format` in the API description with a `Format` method (ADR 0021).
-_Avoid_: validation tag, refined type, newtype
+**Rule tag**:
+A tag of a field that states its rules, parsed once at Registration: `validate` in go-playground/validator's words (`min`, `max`, `len`, `gt`, `lt`, `multipleof`, `oneof`, `unique`, `dive`, `readonly`, the format words, and a FormFile's `accept`, `maxsize`, `width`, `height`), `pattern`, `default` and `example`. A rule is checked wherever the field decodes and stated in the API description beside it; an unknown word, a rule unfit for the type and a word bites leaves out (`gte`, `required`) are refused naming what to write ([ADR 0021](docs/adr/0021-validation-is-a-method-and-a-few-constraint-types.md)).
+_Avoid_: validation tag, constraint method, binding
 
 **Member**:
 One name and value of a JSON object, and what a `Members` method counts on a named map type (ADR 0021). A list has items and an object has members, as RFC 8259 says.
 _Avoid_: property, entry, field (for a map's), key (for the whole pair)
 
 **Error mapper**:
-A function given to `WithErrorMapper` that turns an error of a type the application does not own (a driver's) into the `StatusError` it stands for. It is asked only when the error's chain has no status of its own (ADR 0049).
+A function given in `Options.ErrorMapper` that turns an error of a type the application does not own (a driver's) into the `StatusError` it stands for. It is asked only when the error's chain has no status of its own (ADR 0049).
 _Avoid_: error handler, error middleware, recoverer
 
 **Status wrapper**:
@@ -106,11 +110,11 @@ The version of what an answer holds, sent as an `ETag` so a client can ask wheth
 _Avoid_: etag middleware, cache key, checksum
 
 **SetCookie**:
-The output type of one cookie an answer sets, a `Set-Cookie` header with safe defaults, in the `Cookies` field of a wrapper. Named for the header it becomes, so it is not taken for the Cookie Section, which reads what a request sends back.
-_Avoid_: Cookie (the Section), response cookie
+The output type of one cookie an answer sets, a `Set-Cookie` header with safe defaults, in the `Cookies` field of a wrapper. Named for the header it becomes, so it is not taken for a `cookie` field, which reads what a request sends back.
+_Avoid_: Cookie (the field), response cookie
 
 **IfMatch**:
-An Input field, `IfMatch`, in a write's Header section that carries the version the client read; the handler checks it against the current version with `Check`, a 412 when it is stale and a 428 when the request sent none.
+An Input field, `IfMatch`, tagged `header:"If-Match"`, that carries the version the client read; the handler checks it against the current version with `Check`, a 412 when it is stale and a 428 when the request sent none.
 _Avoid_: precondition field, optimistic lock, version header
 
 **Stream**:
@@ -150,20 +154,20 @@ One part of an Upload: a name, a file name and a content type, all data the clie
 _Avoid_: file header
 
 **Multipart Form**:
-A Form section that holds a file field, read as multipart/form-data and decoded into its struct before the handler runs: text fields as a urlencoded Form decodes them, and file fields as FormFiles. The route's MaxBody is derived at Registration when none is given: the MaxSize of every file field (times the Items maximum for a list), plus MaxFormBytes for the text, plus 1 KiB of framing for each of MaxParts parts; a given MaxBody smaller than that is refused, and a file type with no MaxSize cannot be derived from. Choose it when the handler wants the fields and files together as values, and an Upload when it needs the bytes while they arrive.
+A Form that holds a file member, read as multipart/form-data and decoded into its struct before the handler runs: text members as a urlencoded Form decodes them, and file members as FormFiles. The route's MaxBody is derived at Registration when none is given: the maxsize of every file member (times the max of a list), plus MaxFormBytes for the text, plus 1 KiB of framing for each of MaxParts parts; a given MaxBody smaller than that is refused, and a list of files with no max cannot be derived from. Choose it when the handler wants the fields and files together as values, and an Upload when it needs the bytes while they arrive.
 _Avoid_: form upload, MultipartFormFiles, Multipart
 
 **FormFile**:
-One file received by a multipart Form: its field name, the file name and content type the client sent (data, never a path, never checked), the media type of its first bytes (Sniffed), the bytes actually received, and an `Open` that returns a reader over this request's copy, in memory or in an unlinked temporary file. A FormFile works only while the handler runs; afterwards `Open` returns `ErrUploadClosed`.
+One file received by a multipart Form: the file name and the declared type the client sent (`FileName` and `DeclaredType`: data, never a path, never checked), the media type of its first bytes (`ContentType`), the bytes actually received, an `Ext` that gives the extension of the sniffed type, and an `Open` that returns a reader over this request's copy, in memory or in an unlinked temporary file. A FormFile works only while the handler runs; afterwards `Open` returns `ErrUploadClosed`.
 _Avoid_: file header, multipart.FileHeader, upload file
 
 **Sniffed type**:
-The media type bites names from the first 512 bytes of a file by its signature (`image/png`, `application/pdf`, `text/plain` for bytes with no binary byte, `application/octet-stream` for the rest), kept as `FormFile.Sniffed`. It is what a file is, where `ContentType` is what the client claimed. `Accept` on a file type checks it, and `SniffMediaType` gives it for an Upload part ([ADR 0044](docs/adr/0044-the-body-type-decides-how-a-body-is-read.md)).
+The media type bites names from the first 512 bytes of a file by its signature (`image/png`, `application/pdf`, `text/plain` for bytes with no binary byte, `application/octet-stream` for the rest), kept as `FormFile.ContentType`. It is what a file is, where `DeclaredType` is what the client claimed. The `accept` rule of a file's `validate` tag checks it, and `SniffMediaType` gives it for an Upload part ([ADR 0044](docs/adr/0044-the-body-type-decides-how-a-body-is-read.md)).
 _Avoid_: detected type, real type, MIME check, magic bytes
 
-**Dimensions**:
-The pixels an image in a file field may have: the method `Dimensions() Dimensions` of a file type, with a required maximum width and height and optional minimums, read from the image's header and never by decoding it, so a decompression bomb is refused before it allocates. PNG, JPEG and GIF only.
-_Avoid_: image rules, size rules, ImageSize
+**Pixel bounds**:
+The pixels an image in a file member may have: the `width` and `height` rules of the file's `validate` tag (`width=64-4096`), read from the image's header and never by decoding it, so a decompression bomb is refused before it allocates. PNG, JPEG and GIF only.
+_Avoid_: image rules, size rules, ImageSize, Dimensions (the type is gone)
 
 **File**:
 An output type: a file sent with its length, its validators (ETag, Last-Modified) and one Range from an `os.Root` or an `fs.FS` (so its name cannot name anything outside the directory), from an `Open` function that receives the request's context (a blob store), or from `Content` bytes in memory; it answers its own conditional requests.
@@ -182,11 +186,15 @@ The file Static answers for a browser navigation that names no file, so a single
 _Avoid_: catch-all, SPA mode, history fallback
 
 **Registration**:
-The moment a route and its typed handler are added to the router, when their types are checked against the route pattern.
+The moment the routes and their typed handlers are compiled and their types checked against their patterns: `App.Check`, which `ListenAndServe`, `Serve` and `bitetest.Start` call. A route method only records the route and its line ([ADR 0007](docs/adr/0007-mistakes-are-refused-at-registration.md)).
 _Avoid_: mounting, binding
 
+**Check**:
+`App.Check() error`: Registration, run once for the whole app. It compiles every route with every option of its scopes, judges the Components against each other (one Migrator), and returns `RegistrationErrors`, every mistake at once, each with its line; nil when there is none. Anything added after it panics. Not `pg.Check` (Check of declarations), and not a Component's `Check` method, which runs at start against the world ([ADR 0007](docs/adr/0007-mistakes-are-refused-at-registration.md)).
+_Avoid_: build, compile (for the call), validate, freeze
+
 **Refusal**:
-A Registration mistake answered by a panic with an exact message naming the route, the field and where it was registered; each has a row in the refusal table (the `refusal_*_test.go` files, one per area) that holds its message like any other output ([ADR 0007](docs/adr/0007-mistakes-are-refused-at-registration.md)).
+A Registration mistake answered with an exact message naming the route, the field and the line of the call that made it: a `RegistrationError` among those `Check` returns, or a panic at the call for a mistake that depends only on the call; each has a row in the refusal table (the `refusal_*_test.go` files, one per area) that holds its message like any other output ([ADR 0007](docs/adr/0007-mistakes-are-refused-at-registration.md)).
 _Avoid_: validation error (that is a client's 400), startup check
 
 **Problem+json**:
@@ -194,7 +202,7 @@ The shape of every error answer, `application/problem+json` with `title`, `statu
 _Avoid_: error envelope, error JSON
 
 **Rule method**:
-A method of a fixed name and shape that Registration reads once, on a zero value, on a type an Input reaches: `Length`, `Range`, `Items`, `Unique`, `CommaSeparated`, `Values`, `Pattern`, `Format`, `Check` on a field's type, `WireNames`, `Defaults`, `Descriptions` on a section's type, `Validate` on the Input. A method one edit from a rule's name with the rule's shape is refused as a misspelling ([ADR 0021](docs/adr/0021-validation-is-a-method-and-a-few-constraint-types.md)).
+A method of a fixed name and shape that Registration reads once, on a zero value, on a type an Input reaches: `Descriptions` on a struct's type, `Validate` on the Input. The rules of a field's value are Rule tags; a type that still declares one of the rule methods they replaced (`Length`, `Range`, `Items`, `Members`, `MultipleOf`, `ExclusiveMin`, `ExclusiveMax`, `Unique`, `Pattern`, `Format`, `Values`, `Check`, `Example`, `ServerOnly`) is refused naming the tag ([ADR 0021](docs/adr/0021-validation-is-a-method-and-a-few-constraint-types.md)).
 _Avoid_: marker, marker type, validation tag
 
 **Rule code**:
@@ -202,7 +210,7 @@ The optional `rule` member of an entry in a 400's `errors` (`type`, `required`, 
 _Avoid_: error code, error key, validation tag
 
 **Wire location**:
-Where a client's mistake is, as the `location` of an entry in a 400's `errors`: the section and the wire names on the way to the value, such as `path.id`, `query.page` or `body.items[2].qty`.
+Where a client's mistake is, as the `location` of an entry in a 400's `errors`: the source and the wire names on the way to the value, such as `path.id`, `query.page` or `body.items[2].qty`.
 _Avoid_: field path, JSON pointer
 
 **Middleware**:
@@ -242,7 +250,7 @@ The one slog record, `request`, that the `AccessLog` Observer writes for each re
 _Avoid_: request log, audit log
 
 **Observer**:
-What `WithObserver` takes ([ADR 0051](docs/adr/0051-a-request-is-observed-when-it-starts-and-when-it-has-really-ended.md)): told when a request starts, before app middleware, and when it has really ended, after the last byte or after the connection was given up, with an `Outcome`. It watches and never answers; metrics, tracing and the access log are built on it.
+What `Options.Observers` holds ([ADR 0051](docs/adr/0051-a-request-is-observed-when-it-starts-and-when-it-has-really-ended.md)): told when a request starts, before app middleware, and when it has really ended, after the last byte or after the connection was given up, with an `Outcome`. It watches and never answers; metrics, tracing and the access log are built on it.
 _Avoid_: hook, interceptor, listener, middleware (for this)
 
 **Outcome**:
@@ -250,7 +258,7 @@ What an Observer's End is told: the route pattern, the status sent, the body byt
 _Avoid_: result, response info, stats
 
 **Trace context**:
-The W3C `traceparent` and `tracestate` a request carries; with `WithTraceContext` the app reads them, gives the request a span id of its own, and `TraceFrom(ctx)` returns the `Trace`. The core records no span ([ADR 0059](docs/adr/0059-the-core-carries-w3c-trace-context-and-records-no-span.md)).
+The W3C `traceparent` and `tracestate` a request carries; with `Options.TraceContext` on the app reads them, gives the request a span id of its own, and `TraceFrom(ctx)` returns the `Trace`. The core records no span ([ADR 0059](docs/adr/0059-the-core-carries-w3c-trace-context-and-records-no-span.md)).
 _Avoid_: correlation id (for this), span context, trace header
 
 **Server span**:
@@ -266,11 +274,11 @@ Why a WebSocket ended, one of eight fixed values (`CloseCause`: client, server, 
 _Avoid_: close reason (that is the text sent with the status), close code
 
 **App origins**:
-The list `WithAllowOrigins` gives, the origins of the app's own pages: the default of its WebSocket routes and of a `CSRF` with no `Origins`, which a route's or a group's own socket list may only narrow ([ADR 0057](docs/adr/0057-csrf-trusts-the-browsers-origin-and-falls-back-to-a-double-submit-token.md)). CORS's origins are not taken from it.
+The list `Options.WebSocketOrigins` gives, the origins of the app's own pages: the default of its WebSocket routes and of a `CSRF` with no `Origins`, which a route's own socket list (`AllowOrigins`) may only narrow ([ADR 0057](docs/adr/0057-csrf-trusts-the-browsers-origin-and-falls-back-to-a-double-submit-token.md)). CORS's origins are not taken from it.
 _Avoid_: allow list, whitelist, trusted origins
 
 **Decoder**:
-One content coding the framework can decode a request body from, the counterpart of an Encoder: `GzipDecoder` from the core, `zstd.Decoder` and `brotli.Decoder` from the modules. A route opts in with `Decompress` and the app with `WithDecompression`; the decoded size, never the compressed one, is counted against `MaxBody` ([ADR 0044](docs/adr/0044-the-body-type-decides-how-a-body-is-read.md)).
+One content coding the framework can decode a request body from, the counterpart of an Encoder: `GzipDecoder` from the core, `zstd.Decoder` and `brotli.Decoder` from the modules. A route opts in with `Decompress` and the app with `Options.Decompression`; the decoded size, never the compressed one, is counted against `MaxBody` ([ADR 0044](docs/adr/0044-the-body-type-decides-how-a-body-is-read.md)).
 _Avoid_: request decompression middleware, inflater
 
 **Metrics**:
@@ -282,7 +290,7 @@ One label set (method, route, code) of `Metrics`, with its histogram and counter
 _Avoid_: metric (for one label set), time series key
 
 **Gzip**:
-The response compression of [ADR 0031](docs/adr/0031-gzip-only-and-off-by-default.md): `WithGzip(Gzip{MinSize})` turns it on, and the engine compresses a finished body of at least `MinSize` bytes (1 KiB at least) for a client whose `Accept-Encoding` accepts gzip, with a pooled writer and a pooled scratch buffer. A middleware sees the uncompressed Response value.
+The response compression of [ADR 0031](docs/adr/0031-gzip-only-and-off-by-default.md): `Options.Compression` set to `&Compression{MinSize}` turns it on (a `Compression` with no `Encoders` is gzip alone), and the engine compresses a finished body of at least `MinSize` bytes (1 KiB at least) for a client whose `Accept-Encoding` accepts gzip, with a pooled writer and a pooled scratch buffer. A middleware sees the uncompressed Response value.
 _Avoid_: compression middleware, deflate, encoder
 
 **Vary: Accept-Encoding**:
@@ -318,12 +326,12 @@ The optional `Example() T` method of a named type, giving a value of the type fo
 _Avoid_: sample, example tag, example JSON
 
 **DeprecatedFields**:
-The optional `DeprecatedFields() []string` method of a struct type, naming its deprecated fields by Go field name; a field of a section is a deprecated parameter, and Registration checks each name against the type's fields as it does for Descriptions.
+The optional `DeprecatedFields() []string` method of a struct type, naming its deprecated fields by Go field name; a tagged field of an Input is a deprecated parameter, and Registration checks each name against the type's fields as it does for Descriptions.
 _Avoid_: deprecated tag, deprecated marker
 
-**Defaults**:
-The optional `Defaults() map[string]string` method of a text Section's struct, saying by Go field name what an omitted field means, as text a client would send; the field stays a plain type, is no longer required, and the API document states `default` ([ADR 0041](docs/adr/0041-presence-is-a-type.md)).
-_Avoid_: default tag, `Default()` on a type, `Or(50)` in the handler for a documented default
+**Default tag**:
+The `default:"50"` tag of a query, header, cookie or Form field, saying what an omitted field means, as text a client would send; the field stays a plain type, is no longer required, and the API document states `default` ([ADR 0041](docs/adr/0041-presence-is-a-type.md)). The `Defaults` method of earlier versions is retired.
+_Avoid_: `Default()` on a type, a `Defaults` method, `Or(50)` in the handler for a documented default
 
 **OneOf**:
 The return type of a handler with more than one answer, `OneOf2[A, B]` to `OneOf4[A, B, C, D]`: it holds one of its type arguments, chosen with the method of that variant's letter (`Answer{}.B(v)`), each compiled at Registration as if the handler returned it alone ([ADR 0013](docs/adr/0013-other-statuses-are-wrapper-types.md)).
@@ -338,7 +346,7 @@ A struct whose `Discriminator() string` method names the member that carries its
 _Avoid_: OneOf (a handler's answers), polymorphic body, a struct of a `type` enum and optional fields
 
 **Server-only variant**:
-A variant of a Tagged union that its `ServerOnly() []string` method names by Go field name: carried between servers (a Topic's reference crosses its broker as one) and never described to, sent to or read from a client, so the API document leaves it out and `Socket.Send` refuses it ([ADR 0083](docs/adr/0083-a-json-value-of-several-kinds-is-a-tagged-union-of-opt-variants.md)).
+A variant of a Tagged union whose field is marked `validate:"readonly"`: carried between servers (a Topic's reference crosses its broker as one) and never described to, sent to or read from a client, so the API document leaves it out and `Socket.Send` refuses it ([ADR 0083](docs/adr/0083-a-json-value-of-several-kinds-is-a-tagged-union-of-opt-variants.md)).
 _Avoid_: internal variant, hidden variant, reference variant (it is what a Topic's reference is, not what the variant is)
 
 **Returns**:
@@ -397,16 +405,20 @@ _Avoid_: conn, peer, client
 The string that names whose a Session or a Socket is, usually the User's id: a session type states it with a `SessionOwner` method and a store that implements `OwnerSessionStore` finds every session of one, and a `realtime.SocketOwners` closes every Socket of one, on every instance its Broker reaches ([ADR 0056](docs/adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md), [ADR 0047](docs/adr/0047-a-socket-is-a-handle-and-a-topic-is-a-broadcast.md)).
 _Avoid_: principal, subject, user key
 
+**Component**:
+A value given to `app.Manage` that lives as long as the app, recognised by its methods: `Run(ctx) error` (run on its own goroutine; one that returns before the app stops stops it), `Check(ctx) error` (a start-up check), `Ready() bool` (`/readyz` is the AND of them), `Migrate(ctx, ...migrate.Set) error` (the one Migrator), `Migrations() migrate.Set` and `Close() error`. Migrated, checked and started in `Manage` order after the listener is bound and before the first connection is accepted, and stopped in reverse after the drain; a `Task` from `Every`, `Cron` or `Worker` is one ([ADR 0079](docs/adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)).
+_Avoid_: service (for this; a `Service` is one transitional shape of it), lifecycle hook, plugin, dependency, bean
+
 **Service**:
-Something that lives as long as the app: a value with a name and up to three functions (`Start`, `BeforeShutdown`, `Stop`), registered with `app.Service`, started in registration order after the listener is bound and stopped in reverse after the drain.
-_Avoid_: component, lifecycle hook, plugin, daemon
+The struct shape of a Component that the first version had and that `app.Manage` still accepts: a name and up to three functions (`Start`, `BeforeShutdown`, `Stop`), started in `Manage` order after the listener is bound and stopped in reverse after the drain. Until 2026-12-04 it was the only shape, given to `app.Service`, which is gone ([ADR 0079](docs/adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)).
+_Avoid_: lifecycle hook, plugin, daemon
 
 **Worker**:
-A Service that runs one function on its own goroutine for the life of the app, made with `bites.Worker`; `bites.Every` makes the one that calls a function once per interval on the app's clock. Neither is restarted when it fails.
+A Task that runs one function on its own goroutine for the life of the app, made with `bites.Worker`; `bites.Every` makes the one that calls a function once per interval on the app's clock. Neither is restarted when it fails.
 _Avoid_: daemon, background job
 
 **Cron job**:
-A Service made with `bites.Cron` that calls a function at the times of a cron spec read in the time zone the spec starts with (`"CRON_TZ=Asia/Jakarta 0 2 * * *"`, required, never the machine's), on the app's clock; `bites.Every` is the one for an interval. A time of day is run once through the nights the zone's offset changes, and a run that is still going or a time that passed in a pause is skipped and logged; it runs on every instance that registers it, and a schedule that must run once across instances is a `pgjobs` Kind.Cron ([ADR 0092](docs/adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-one-that-must-run-once-across-instances-is-a-pgjobs-kind-cron.md)).
+A Task made with `bites.Cron` that calls a function at the times of a cron spec read in the time zone the spec starts with (`"CRON_TZ=Asia/Jakarta 0 2 * * *"`, required, never the machine's), on the app's clock; `bites.Every` is the one for an interval. A time of day is run once through the nights the zone's offset changes, and a run that is still going or a time that passed in a pause is skipped and logged; it runs on every instance that registers it, and a schedule that must run once across instances is a `pgjobs` Kind.Cron ([ADR 0092](docs/adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-one-that-must-run-once-across-instances-is-a-pgjobs-kind-cron.md)).
 _Avoid_: scheduler, timer, task
 
 **Occurrence**:
@@ -585,7 +597,7 @@ _Avoid_: option (for a setting; an Option is what is given to `Load`), parameter
 
 **Origin**:
 Where a setting is read from: a flag, the environment, a dotenv file, a file or its default, tried in that order, the first that has it winning. The log and the error name the origin of each value.
-_Avoid_: source (a Section is already the word for where a value of a request comes from), provider (a Provider is another thing)
+_Avoid_: source (a source tag is already the word for where a value of a request comes from), provider (a Provider is another thing)
 
 **Dotenv file**:
 A file of `NAME=value` lines read with `config.EnvFile` as an environment of its own: the variables under the prefix of `Env` are settings, named as in the process's environment, which wins over the file for a setting both have. Its syntax is a subset that refuses what it does not read, with the line number, and it expands no variable ([ADR 0080](docs/adr/0080-configuration-is-a-module-that-fills-a-typed-struct-from-flags-environment-and-files.md)).
@@ -752,7 +764,7 @@ To refuse a request with a 503 and `Retry-After` because a `limit.Concurrency` c
 _Avoid_: drop, reject, throttle
 
 **Trusted proxy**:
-A load balancer or proxy whose network the app lists with `WithTrustedProxies`, by CIDR; only a connection from one may name the client's address or scheme in a forwarding header, and the public host and prefix when the app says its proxies write them ([ADR 0025](docs/adr/0025-no-proxy-is-trusted-by-default.md)). No proxy is trusted by default.
+A load balancer or proxy whose network the app lists in `Options.TrustedProxies`, by CIDR; only a connection from one may name the client's address or scheme in a forwarding header, and the public host and prefix when the app says its proxies write them ([ADR 0025](docs/adr/0025-no-proxy-is-trusted-by-default.md)). No proxy is trusted by default.
 _Avoid_: real IP middleware, proxy headers, proxy depth, trusted hops
 
 **Public host**:
@@ -772,7 +784,7 @@ _Avoid_: login helper, force login, impersonate, test user, auth bypass
 _Avoid_: real IP, remote IP, client IP (in prose)
 
 **Readiness**:
-Whether the app wants traffic: 200 on the Ready path while it serves, 503 from the moment Shutdown starts or while `SetReady(false)` holds ([ADR 0052](docs/adr/0052-health-and-readiness-follow-shutdown.md)). It checks no dependency. Liveness is the other path, 200 for as long as the app serves.
+Whether the app wants traffic: 200 on the Ready path while it serves, 503 from the moment the drain starts or while a Component's `Ready` returns false ([ADR 0052](docs/adr/0052-health-and-readiness-follow-shutdown.md)). It checks no dependency. Liveness is the other path, 200 for as long as the app serves.
 _Avoid_: health check (for readiness alone), up, status endpoint
 
 **Certs**:
@@ -780,15 +792,15 @@ The server certificate in force behind a `tls.Config`'s GetCertificate, replaced
 _Avoid_: cert store, keypair reloader, hot reload
 
 **Shutdown delay**:
-What `WithShutdownDelay(d)` adds before `Shutdown` stops accepting: readiness fails and the app keeps serving for `d`, bounded by half of what is left of Shutdown's context, so a balancer stops sending first ([ADR 0052](docs/adr/0052-health-and-readiness-follow-shutdown.md)).
-_Avoid_: grace period (that is Shutdown's context), pre-stop sleep, drain delay
+What `Options.ShutdownDelay` adds before the drain stops accepting: readiness fails and the app keeps serving for its length, bounded by half of what is left of the grace period, so a balancer stops sending first ([ADR 0052](docs/adr/0052-health-and-readiness-follow-shutdown.md)).
+_Avoid_: grace period (that is the drain's whole bound), pre-stop sleep, drain delay
 
 **Grace period**:
-How long `Shutdown` may take once the context of `app.Run` has ended: the timeout of Shutdown's context, which the shutdown delay, the drain and the Services' `BeforeShutdown` and `Stop` all spend; shorter than the orchestrator's kill timeout ([ADR 0029](docs/adr/0029-shutdown-drains-and-then-closes.md)).
+`Options.ShutdownGrace`, 25 s when zero: how long the drain may take once the context given to `ListenAndServe` or `Serve` has ended, which the shutdown delay, the drain and the Components' stops all spend; shorter than the orchestrator's kill timeout ([ADR 0029](docs/adr/0029-shutdown-drains-and-then-closes.md)).
 _Avoid_: shutdown timeout (for this one number), drain timeout, kill timeout (that is the orchestrator's)
 
 **Serve function**:
-A `func() error` given to `app.Run` that serves one listener of the app and returns what it returns: a call of `Listen`, `ListenTLS`, `ListenUnix`, `Serve` or `ServeTLS` ([ADR 0029](docs/adr/0029-shutdown-drains-and-then-closes.md)).
+Until 2026-12-04, a `func() error` given to `app.Run` that served one listener of the app: a call of `Listen`, `ListenTLS`, `ListenUnix`, `Serve` or `ServeTLS`. Gone with `Run`: several listeners are several `Serve` calls with one context ([ADR 0029](docs/adr/0029-shutdown-drains-and-then-closes.md)).
 _Avoid_: runner, listener func, server goroutine
 
 **Reference workload**:

@@ -64,10 +64,12 @@ func get(srv *bitetest.Server, target string) bitetest.Response {
 }
 
 func TestTheAppRegisters(t *testing.T) {
+	needsRuleTags(t)
 	_ = newApp(testConfig(), &fakeStore{}, NewHub(quiet, bitetest.NewBroker()), quiet) // a Registration mistake fails here
 }
 
 func TestACreatedRoomAnswers201WithItsLocation(t *testing.T) {
+	needsRuleTags(t)
 	srv, _, _ := start(t)
 	r := post(srv, "/rooms", "ada", room("general"))
 	if r.Status != 201 || r.Get("location") != "/rooms/1/messages" {
@@ -80,6 +82,7 @@ func TestACreatedRoomAnswers201WithItsLocation(t *testing.T) {
 }
 
 func TestARoomNameThatIsTakenIs409(t *testing.T) {
+	needsRuleTags(t)
 	srv, _, _ := start(t)
 	post(srv, "/rooms", "ada", room("general"))
 	r := post(srv, "/rooms", "ada", room("general"))
@@ -90,6 +93,7 @@ func TestARoomNameThatIsTakenIs409(t *testing.T) {
 }
 
 func TestARoomNameThatIsTooShortIsA400NamingBodyName(t *testing.T) {
+	needsRuleTags(t)
 	srv, _, _ := start(t)
 	r := post(srv, "/rooms", "ada", room("x"))
 	if r.Status != 400 || r.Get("content-type") != "application/problem+json" || !strings.Contains(r.Text(), `"location":"body.name"`) {
@@ -98,6 +102,7 @@ func TestARoomNameThatIsTooShortIsA400NamingBodyName(t *testing.T) {
 }
 
 func TestACallerWithoutATokenIs401AndATokenThatIsNotToyIs401(t *testing.T) {
+	needsRuleTags(t)
 	srv, _, _ := start(t)
 	r := srv.Do(bitetest.Request{Method: "POST", Target: "/rooms", JSON: room("general")})
 	if r.Status != 401 || r.Get("www-authenticate") == "" {
@@ -111,6 +116,7 @@ func TestACallerWithoutATokenIs401AndATokenThatIsNotToyIs401(t *testing.T) {
 }
 
 func TestAStoreThatFailsIsA500ThatDoesNotLeakTheReason(t *testing.T) {
+	needsRuleTags(t)
 	srv, store, _ := start(t)
 	store.fail = errors.New("connection refused by 10.1.2.3")
 	r := post(srv, "/rooms", "ada", room("general"))
@@ -120,6 +126,7 @@ func TestAStoreThatFailsIsA500ThatDoesNotLeakTheReason(t *testing.T) {
 }
 
 func TestRoomsArePagedWithACursor(t *testing.T) {
+	needsRuleTags(t)
 	srv, _, _ := start(t)
 	for _, n := range []string{"alpha", "bravo", "charlie"} {
 		post(srv, "/rooms", "ada", room(n))
@@ -138,6 +145,7 @@ func TestRoomsArePagedWithACursor(t *testing.T) {
 }
 
 func TestAPageLimitOverTheMaximumIsA400NamingQueryLimit(t *testing.T) {
+	needsRuleTags(t)
 	srv, _, _ := start(t)
 	r := get(srv, "/rooms?limit=101")
 	want := `{"title":"Bad Request","status":400,"errors":[{"location":"query.limit","message":"at most 100"}]}`
@@ -150,6 +158,7 @@ func TestAPageLimitOverTheMaximumIsA400NamingQueryLimit(t *testing.T) {
 }
 
 func TestAMessageIsStoredWithItsAuthorFromTheToken(t *testing.T) {
+	needsRuleTags(t)
 	srv, _, _ := start(t)
 	post(srv, "/rooms", "ada", room("general"))
 	r := post(srv, "/rooms/1/messages", "grace", message("hello"))
@@ -160,6 +169,7 @@ func TestAMessageIsStoredWithItsAuthorFromTheToken(t *testing.T) {
 }
 
 func TestABlankMessageIsA400NamingBodyText(t *testing.T) {
+	needsRuleTags(t)
 	srv, _, _ := start(t)
 	post(srv, "/rooms", "ada", room("general"))
 	r := post(srv, "/rooms/1/messages", "ada", message("   "))
@@ -174,6 +184,7 @@ func TestABlankMessageIsA400NamingBodyText(t *testing.T) {
 }
 
 func TestAMessageInARoomThatDoesNotExistIs404(t *testing.T) {
+	needsRuleTags(t)
 	srv, _, _ := start(t)
 	r := post(srv, "/rooms/7/messages", "ada", message("hello"))
 	if r.Status != 404 {
@@ -185,6 +196,7 @@ func TestAMessageInARoomThatDoesNotExistIs404(t *testing.T) {
 }
 
 func TestHistoryIsNewestFirstAndPaged(t *testing.T) {
+	needsRuleTags(t)
 	srv, _, _ := start(t)
 	post(srv, "/rooms", "ada", room("general"))
 	for _, text := range []string{"one", "two", "three"} {
@@ -203,6 +215,7 @@ func TestHistoryIsNewestFirstAndPaged(t *testing.T) {
 }
 
 func TestEverySocketInTheRoomHearsAMessageAndTheSenderToo(t *testing.T) {
+	needsRuleTags(t)
 	srv, _, hub := start(t)
 	post(srv, "/rooms", "ada", room("general"))
 	post(srv, "/rooms", "ada", room("random"))
@@ -233,6 +246,7 @@ func TestEverySocketInTheRoomHearsAMessageAndTheSenderToo(t *testing.T) {
 }
 
 func TestAnInvalidSocketMessageIsAnErrorFrameAndTheSocketStaysOpen(t *testing.T) {
+	needsRuleTags(t)
 	srv, store, _ := start(t)
 	post(srv, "/rooms", "ada", room("general"))
 	ws := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1/ws", Header: auth("ada")})
@@ -256,6 +270,7 @@ func TestAnInvalidSocketMessageIsAnErrorFrameAndTheSocketStaysOpen(t *testing.T)
 }
 
 func TestASocketForARoomThatDoesNotExistOrWithoutATokenIsRefusedBeforeTheUpgrade(t *testing.T) {
+	needsRuleTags(t)
 	srv, _, _ := start(t)
 	post(srv, "/rooms", "ada", room("general"))
 	if _, r := srv.TryDialWS(bitetest.WSRequest{Target: "/rooms/9/ws", Header: auth("ada")}); r.Status != 404 {
@@ -270,6 +285,7 @@ func TestASocketForARoomThatDoesNotExistOrWithoutATokenIsRefusedBeforeTheUpgrade
 }
 
 func TestADroppedSocketLeavesNoTopicBehindOnTheNextDelivery(t *testing.T) {
+	needsRuleTags(t)
 	srv, _, hub := start(t)
 	post(srv, "/rooms", "ada", room("general"))
 	ws := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1/ws", Header: auth("ada")})
@@ -283,6 +299,7 @@ func TestADroppedSocketLeavesNoTopicBehindOnTheNextDelivery(t *testing.T) {
 }
 
 func TestTheOperationalRoutesAnswer(t *testing.T) {
+	needsRuleTags(t)
 	srv, _, _ := start(t)
 	if r := get(srv, "/livez"); r.Status != 200 {
 		t.Fatalf("livez %d", r.Status)
@@ -301,6 +318,7 @@ func TestTheOperationalRoutesAnswer(t *testing.T) {
 }
 
 func TestTheOpenAPIDocumentDescribesTheRoutesAndTheSocketsHandshake(t *testing.T) {
+	needsRuleTags(t)
 	srv, _, _ := start(t)
 	r := get(srv, "/openapi.json")
 	var doc struct {
@@ -325,6 +343,7 @@ func TestTheOpenAPIDocumentDescribesTheRoutesAndTheSocketsHandshake(t *testing.T
 }
 
 func TestBehindAProxyThatStripsAPrefixTheLocationAndTheDocumentsServersCarryThePublicURL(t *testing.T) {
+	needsRuleTags(t)
 	env := map[string]string{"CHAT_PUBLIC_URL": "https://example.com/chat"}
 	cfg, err := LoadConfig(func(k string) string { return env[k] })
 	if err != nil {
@@ -343,6 +362,7 @@ func TestBehindAProxyThatStripsAPrefixTheLocationAndTheDocumentsServersCarryTheP
 }
 
 func TestTheRateLimitAnswers429WhenTheBucketIsEmpty(t *testing.T) {
+	needsRuleTags(t)
 	hub := NewHub(quiet, bitetest.NewBroker())
 	cfg := testConfig()
 	cfg.RateLimitPerMinute = 6 // a bucket of 1
@@ -375,6 +395,7 @@ func TestTheConfigHasDefaultsAndNamesEveryBadVariable(t *testing.T) {
 }
 
 func TestTrustedProxiesFromTheEnvironmentRegister(t *testing.T) {
+	needsRuleTags(t)
 	cfg := testConfig()
 	cfg.TrustedProxies = nil
 	env := map[string]string{"CHAT_TRUSTED_PROXIES": "10.0.0.0/8"}
@@ -383,6 +404,7 @@ func TestTrustedProxiesFromTheEnvironmentRegister(t *testing.T) {
 }
 
 func TestAGapInTheBrokerTellsTheSocketsOfThatInstanceToReadTheHistoryAgain(t *testing.T) {
+	needsRuleTags(t)
 	broker := bitetest.NewBroker()
 	hub := NewHub(quiet, broker)
 	srv := bitetest.Start(t, newApp(testConfig(), &fakeStore{}, hub, quiet))
@@ -400,6 +422,7 @@ func TestAGapInTheBrokerTellsTheSocketsOfThatInstanceToReadTheHistoryAgain(t *te
 }
 
 func TestAMessagePostedOnAnotherInstanceReachesThisInstancesSocketsOnce(t *testing.T) {
+	needsRuleTags(t)
 	broker := bitetest.NewBroker()
 	store := &fakeStore{}
 	here := bitetest.Start(t, newApp(testConfig(), store, NewHub(quiet, broker), quiet))
@@ -423,6 +446,7 @@ func TestAMessagePostedOnAnotherInstanceReachesThisInstancesSocketsOnce(t *testi
 }
 
 func TestAWatcherOfARoomGetsEachMessagePostedOnAnyInstanceAsAnEventAndAResyncAfterAGap(t *testing.T) {
+	needsRuleTags(t)
 	broker := bitetest.NewBroker()
 	store := &fakeStore{}
 	here := bitetest.Start(t, newApp(testConfig(), store, NewHub(quiet, broker), quiet))
@@ -444,6 +468,7 @@ func TestAWatcherOfARoomGetsEachMessagePostedOnAnyInstanceAsAnEventAndAResyncAft
 }
 
 func TestWatchingARoomThatDoesNotExistIsA404AndOpensNoStream(t *testing.T) {
+	needsRuleTags(t)
 	srv, _, hub := start(t)
 	if r := get(srv, "/rooms/9/events"); r.Status != 404 {
 		t.Fatalf("%d %s", r.Status, r.Text())

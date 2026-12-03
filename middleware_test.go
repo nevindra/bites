@@ -60,7 +60,7 @@ func TestAppMiddlewareSees404And405AndAPreflightBeforeRouting(t *testing.T) {
 		return next.Call(ctx), nil
 	})
 	srv := start(t, func(app *bites.App) {
-		app.Get("/users/{id}", getUser)
+		app.Public().Get("/users/{id}", getUser)
 		app.Use(seen, preflight) // after the route on purpose: app-level Use is exempt (ADR 0048)
 	})
 	wantProblem(t, srv.Do(req("GET", "/nope")), 404, `{"title":"Not Found","status":404}`)
@@ -82,9 +82,10 @@ func TestMiddlewareRunsAppThenOuterGroupThenInnerGroupThenRouteAndBackOut(t *tes
 	var tr trail
 	srv := start(t, func(app *bites.App) {
 		app.Use(tr.tag("app1"), tr.tag("app2"))
-		outer := app.Group("/api")
+		outer := app.Public().Group("/api")
 		outer.Use(tr.tag("outer1"), tr.tag("outer2"))
-		inner := outer.Group("/v1", bites.Use(tr.tag("inner")))
+		inner := outer.Group("/v1")
+		inner.Use(tr.tag("inner"))
 		inner.Get("/users/{id}", getUser, bites.Use(tr.tag("route")))
 		inner.Get("/plain/{id}", getUser)
 	})
@@ -117,7 +118,7 @@ func TestAMiddlewareThatDoesNotCallNextAnswersAndTheHandlerNeverRuns(t *testing.
 		return res, nil
 	})
 	srv := start(t, func(app *bites.App) {
-		app.Get("/x/{id}", func(ctx context.Context, in GetUser) (User, error) { ran = true; return getUser(ctx, in) }, bites.Use(deny))
+		app.Public().Get("/x/{id}", func(ctx context.Context, in GetUser) (User, error) { ran = true; return getUser(ctx, in) }, bites.Use(deny))
 	})
 	r := srv.Do(req("GET", "/x/1"))
 	if r.Status != 401 || r.Text() != "no" || r.Get("content-type") != "text/plain" || r.Get("www-authenticate") != "Bearer" {
@@ -148,7 +149,7 @@ func TestAMiddlewareCanChangeTheStatusAndAddHeadersToTheInnerAnswer(t *testing.T
 		}
 		return res, nil
 	})
-	srv := start(t, func(app *bites.App) { app.Use(decorate); app.Get("/users/{id}", getUser) })
+	srv := start(t, func(app *bites.App) { app.Use(decorate); app.Public().Get("/users/{id}", getUser) })
 	r := srv.Do(req("GET", "/users/9"))
 	if r.Status != 203 || r.Get("x-one") != "1" || r.Get("x-two") != "b" || len(r.Header["x-two"]) != 1 || r.Get("x-extra-7") != "e" || r.Get("content-type") != "application/json" {
 		t.Fatalf("%d %v %s", r.Status, r.Header, r.Text())
@@ -168,7 +169,7 @@ func TestHeaderValuesReadsEveryValueOfAHeaderAMiddlewareAddedInOrder(t *testing.
 		got, none = res.HeaderValues("SET-COOKIE"), res.HeaderValues("X-Absent")
 		return res, nil
 	})
-	srv := start(t, func(app *bites.App) { app.Use(read); app.Get("/users/{id}", getUser) })
+	srv := start(t, func(app *bites.App) { app.Use(read); app.Public().Get("/users/{id}", getUser) })
 	if r := srv.Do(req("GET", "/users/9")); r.Status != 200 {
 		t.Fatalf("%d", r.Status)
 	}
@@ -191,14 +192,14 @@ func TestTheRequestIDIsInEveryProblemJSONAnswer(t *testing.T) {
 	}
 	srv := start(t, func(app *bites.App) {
 		app.Use(setID)
-		app.Get("/users/{id}", getUser)
-		app.Get("/boom/{id}", boom)
-		app.Get("/gone/{id}", gone)
-		app.Post("/body", func(context.Context, Body) (User, error) { return User{}, nil })
-		app.Get("/mw", getUserMw(), bites.Use(bites.MiddlewareFunc(func(context.Context, bites.Request, bites.Next) (bites.Response, error) {
+		app.Public().Get("/users/{id}", getUser)
+		app.Public().Get("/boom/{id}", boom)
+		app.Public().Get("/gone/{id}", gone)
+		app.Public().Post("/body", func(context.Context, Body) (User, error) { return User{}, nil })
+		app.Public().Get("/mw", getUserMw(), bites.Use(bites.MiddlewareFunc(func(context.Context, bites.Request, bites.Next) (bites.Response, error) {
 			return bites.Problem(403, "not you"), nil
 		})))
-		app.Get("/mwerr/{id}", getUser, bites.Use(bites.MiddlewareFunc(func(context.Context, bites.Request, bites.Next) (bites.Response, error) {
+		app.Public().Get("/mwerr/{id}", getUser, bites.Use(bites.MiddlewareFunc(func(context.Context, bites.Request, bites.Next) (bites.Response, error) {
 			return bites.Response{}, bites.Unauthorized("sign in")
 		})))
 	})
@@ -243,8 +244,8 @@ func TestAnAnswerWithoutARequestIDHasNoRequestIDMember(t *testing.T) {
 
 func TestAMiddlewarePanicIsA500ProblemJSONWithTheRequestIDAndTheServerKeepsServing(t *testing.T) {
 	srv, logs := startLogged(t, func(app *bites.App) {
-		app.Get("/ok/{id}", getUser)
-		app.Get("/panic/{id}", getUser, bites.Use(bites.MiddlewareFunc(func(_ context.Context, req bites.Request, _ bites.Next) (bites.Response, error) {
+		app.Public().Get("/ok/{id}", getUser)
+		app.Public().Get("/panic/{id}", getUser, bites.Use(bites.MiddlewareFunc(func(_ context.Context, req bites.Request, _ bites.Next) (bites.Response, error) {
 			req.SetRequestID("abc")
 			panic("middleware broke")
 		})))
@@ -273,7 +274,7 @@ func TestAnErrorFromAnInnerMiddlewareReachesTheOuterOneAsAResponse(t *testing.T)
 	inner := bites.MiddlewareFunc(func(context.Context, bites.Request, bites.Next) (bites.Response, error) {
 		return bites.Response{}, bites.Forbidden("closed")
 	})
-	srv := start(t, func(app *bites.App) { app.Get("/x/{id}", getUser, bites.Use(outer, inner)) })
+	srv := start(t, func(app *bites.App) { app.Public().Get("/x/{id}", getUser, bites.Use(outer, inner)) })
 	r := srv.Do(req("GET", "/x/1"))
 	wantProblem(t, r, 403, `{"title":"Forbidden","status":403,"detail":"closed"}`)
 	if got != 403 || r.Get("x-seen") != "yes" {
@@ -287,7 +288,7 @@ func TestAMiddlewarePassesAValueInwardByWrappingTheContext(t *testing.T) {
 		app.Use(bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
 			return next.Call(context.WithValue(ctx, key{}, "tenant-7")), nil
 		}))
-		app.Get("/t/{id}", func(ctx context.Context, in GetUser) (User, error) {
+		app.Public().Get("/t/{id}", func(ctx context.Context, in GetUser) (User, error) {
 			return User{Name: ctx.Value(key{}).(string)}, nil
 		})
 	})
@@ -303,7 +304,7 @@ func TestTheRequestViewHasTheMethodPathQueryHostHeadersAndRemoteAddress(t *testi
 			got = fmt.Sprintf("%s|%s|%s|%s|%s|%q|%v", r.Method(), r.Path(), r.RawQuery(), r.Host(), r.Header("X-Tok"), r.Header("absent"), r.RemoteAddr())
 			return next.Call(ctx), nil
 		}))
-		app.Post("/a%20b/{id}", ok[GetUser])
+		app.Public().Post("/a%20b/{id}", ok[GetUser])
 	})
 	srv.Do(bitetest.Request{Method: "POST", Target: "/a%20b/5?x=%41&y", Header: map[string][]string{"x-tok": {"  tok en  "}}, Remote: "198.51.100.4:5555"})
 	want := `POST|/a%20b/5|x=%41&y|test|tok en|""|198.51.100.4:5555`
@@ -314,7 +315,7 @@ func TestTheRequestViewHasTheMethodPathQueryHostHeadersAndRemoteAddress(t *testi
 
 func TestAMiddlewareThatReturnsTheZeroResponseAndNoErrorIsA500(t *testing.T) {
 	srv, logs := startLogged(t, func(app *bites.App) {
-		app.Get("/x/{id}", getUser, bites.Use(bites.MiddlewareFunc(func(context.Context, bites.Request, bites.Next) (bites.Response, error) {
+		app.Public().Get("/x/{id}", getUser, bites.Use(bites.MiddlewareFunc(func(context.Context, bites.Request, bites.Next) (bites.Response, error) {
 			return bites.Response{}, nil
 		})))
 	})
@@ -337,7 +338,7 @@ func TestARequestAMiddlewareKeptCannotSeeAnotherRequestsBytes(t *testing.T) {
 		mu.Unlock()
 		return next.Call(ctx), nil
 	})
-	srv := start(t, func(app *bites.App) { app.Use(keep); app.Get("/users/{id}", getUser) })
+	srv := start(t, func(app *bites.App) { app.Use(keep); app.Public().Get("/users/{id}", getUser) })
 	c := srv.Dial("203.0.113.9:4000")
 	defer c.Close()
 	for i := range 300 {
@@ -394,7 +395,7 @@ func TestAMiddlewareThatReturnsAResponseKeptFromAnotherRequestGetsA500(t *testin
 			}
 			return first, nil
 		}))
-		app.Get("/users/{id}", getUser)
+		app.Public().Get("/users/{id}", getUser)
 	})
 	if r := srv.Do(req("GET", "/users/1")); r.Status != 200 {
 		t.Fatal(r.Status)
@@ -408,8 +409,8 @@ func TestAMiddlewareThatReturnsAResponseKeptFromAnotherRequestGetsA500(t *testin
 func TestAMiddlewareOnOneRouteDoesNotTouchTheOthers(t *testing.T) {
 	var tr trail
 	srv := start(t, func(app *bites.App) {
-		app.Get("/a/{id}", getUser, bites.Use(tr.tag("a")))
-		app.Get("/b/{id}", getUser)
+		app.Public().Get("/a/{id}", getUser, bites.Use(tr.tag("a")))
+		app.Public().Get("/b/{id}", getUser)
 	})
 	srv.Do(req("GET", "/b/1"))
 	if tr.String() != "" {
@@ -425,7 +426,7 @@ func TestMiddlewareSeesABodyRouteAndTheHandlerStillReadsItsBody(t *testing.T) {
 	var tr trail
 	srv := start(t, func(app *bites.App) {
 		app.Use(tr.tag("m"))
-		app.Post("/echo", echo[struct{ Body struct{ Name string } }])
+		app.Public().Post("/echo", echo[struct{ Body struct{ Name string } }])
 	})
 	r := srv.Do(jsonReq("POST", "/echo", `{"name":"Ada"}`))
 	if r.Status != 200 || !strings.Contains(r.Text(), `"Ada"`) || tr.String() != "m> <m" {
@@ -433,14 +434,14 @@ func TestMiddlewareSeesABodyRouteAndTheHandlerStillReadsItsBody(t *testing.T) {
 	}
 }
 
-func TestAppUseAfterTheAppStartedServingPanicsNamingWhereItWasCalled(t *testing.T) {
-	app := bites.New(bites.WithClock(bitetest.NewClock()))
-	app.Public()
-	app.Get("/a/{id}", getUser)
+func TestAppUseAfterCheckPanicsNamingWhereItWasCalled(t *testing.T) {
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+
+	app.Public().Get("/a/{id}", getUser)
 	srv := bitetest.Start(t, app)
 	srv.Do(req("GET", "/a/1"))
 	msg := recoverMessage(func() { app.Use(passthru) })
-	if !strings.HasPrefix(msg, "app: Use registered at middleware_test.go:") || !strings.HasSuffix(msg, "after the app started serving: middleware can be added only before it does") {
+	if !strings.HasPrefix(msg, "app: Use is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.Start\n\tregistered at middleware_test.go:") {
 		t.Fatalf("%q", msg)
 	}
 }
@@ -448,14 +449,14 @@ func TestAppUseAfterTheAppStartedServingPanicsNamingWhereItWasCalled(t *testing.
 func TestHeadersYieldsEveryFieldAsReceivedAndAFieldSentTwiceTwice(t *testing.T) {
 	var got []string
 	app := bites.New()
-	app.Public()
+
 	app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 		for k, v := range req.Headers() {
 			got = append(got, k+"="+v)
 		}
 		return next.Call(ctx), nil
 	}))
-	app.Get("/x", func(context.Context, Empty) (bites.NoContent, error) { return bites.NoContent{}, nil })
+	app.Public().Get("/x", func(context.Context, Empty) (bites.NoContent, error) { return bites.NoContent{}, nil })
 	srv := bitetest.Start(t, app)
 	c := srv.Dial("203.0.113.9:4000")
 	defer c.Close()
@@ -496,9 +497,9 @@ func TestUseEachBuildsADefaultDenyMiddlewareFromTheOperationIDAndAuditsTheStatus
 		app.UseEach(permissions(
 			map[string]string{"deals.list": "deals:read", "getUsersById": "users:read"},
 			map[string]bool{"health.check": true}, &audit))
-		app.Get("/deals", getUserMw(), bites.OperationID("deals.list"))
-		app.Get("/users/{id}", getUser)
-		app.Get("/healthz", getUserMw(), bites.OperationID("health.check"))
+		app.Public().Get("/deals", getUserMw(), bites.OperationID("deals.list"))
+		app.Public().Get("/users/{id}", getUser)
+		app.Public().Get("/healthz", getUserMw(), bites.OperationID("health.check"))
 	})
 	if r := srv.Do(req("GET", "/deals")); r.Status != 403 {
 		t.Fatalf("no permission header: %d %s", r.Status, r.Text())
@@ -519,10 +520,11 @@ func TestUseEachBuildsADefaultDenyMiddlewareFromTheOperationIDAndAuditsTheStatus
 func TestUseEachRefusesARouteTheFunctionRefusesAndNamesTheRouteAndBothLines(t *testing.T) {
 	var audit trail
 	got := recoverMessage(func() {
-		app := bites.New(bites.WithClock(bitetest.NewClock()))
-		app.Public()
+		app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+
 		app.UseEach(permissions(map[string]string{}, nil, &audit))
-		app.Get("/orphan", getUserMw())
+		app.Public().Get("/orphan", getUserMw())
+		checked(app)
 	})
 	for _, w := range []string{`GET /orphan: the function given to UseEach (at middleware_test.go:`, `refused the route: operation "getOrphan" has no permission in the table`, "registered at middleware_test.go:"} {
 		if !strings.Contains(got, w) {
@@ -533,15 +535,17 @@ func TestUseEachRefusesARouteTheFunctionRefusesAndNamesTheRouteAndBothLines(t *t
 
 func TestUseEachIsToldTheEffectiveIdentityOfEveryKindOfRoute(t *testing.T) {
 	var seen []bites.RouteInfo
-	app := bites.New(bites.WithClock(bitetest.NewClock()))
-	app.Public()
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+
 	app.UseEach(func(r bites.RouteInfo) (bites.Middleware, error) { seen = append(seen, r); return nil, nil })
-	g := app.Group("/api", bites.Tag("shop"))
-	g.Get("/users/{id}", getUser, bites.Tag("people"))
-	g.Post("/orders", getUserMw(), bites.OperationID("orders.create"))
-	g.Get("/hidden", getUserMw(), bites.Undocumented())
-	g.Static("/assets", bites.Static{FS: staticEmbed})
-	g.WebSocket("/rooms", wsHandler[Empty, wsOut, wsMsg])
+	g := app.Public().Group("/api")
+	shop := []bites.RouteOption{bites.Tag("shop")}
+	g.Get("/users/{id}", getUser, append(shop, bites.Tag("people"))...)
+	g.Post("/orders", getUserMw(), append(shop, bites.OperationID("orders.create"))...)
+	g.Get("/hidden", getUserMw(), append(shop, bites.Undocumented())...)
+	g.Static("/assets", bites.Static{FS: staticEmbed}, shop...)
+	g.WebSocket("/rooms", wsHandler[Empty, wsOut, wsMsg], shop...)
+	checked(app)
 	want := []bites.RouteInfo{
 		{Method: "GET", Pattern: "/api/users/{id}", OperationID: "getApiUsersById", Tags: []string{"shop", "people"}},
 		{Method: "POST", Pattern: "/api/orders", OperationID: "orders.create", Tags: []string{"shop"}},
@@ -562,7 +566,7 @@ func TestUseEachMiddlewareRunsInsideEveryUseAndAppThenGroupThenRouteInOrder(t *t
 	srv := start(t, func(app *bites.App) {
 		app.Use(tr.tag("app"))
 		app.UseEach(each("eachApp"))
-		g := app.Group("/g")
+		g := app.Public().Group("/g")
 		g.Use(tr.tag("use"))
 		g.UseEach(each("eachGroup"))
 		g.Get("/x", getUserMw(), bites.Use(tr.tag("route")), bites.UseEach(each("eachRoute")))
@@ -585,8 +589,8 @@ func TestUseEachReturningNilLeavesARouteWithNoMiddlewareAndServedDirectly(t *tes
 			}
 			return tr.tag(r.Pattern), nil
 		})
-		app.Get("/open", getUserMw())
-		app.Get("/closed", getUserMw())
+		app.Public().Get("/open", getUserMw())
+		app.Public().Get("/closed", getUserMw())
 	})
 	srv.Do(req("GET", "/open"))
 	if tr.String() != "" {
@@ -619,12 +623,13 @@ func guardBuiltins(exempt ...string) func(bites.RouteInfo) (bites.Middleware, er
 
 func TestUseEachIsToldAboutTheDocumentAndTheMetricsPageWithTheirBuiltinName(t *testing.T) {
 	var seen []bites.RouteInfo
-	app := bites.New(bites.WithClock(bitetest.NewClock()))
-	app.Public()
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+
 	app.UseEach(func(r bites.RouteInfo) (bites.Middleware, error) { seen = append(seen, r); return nil, nil })
-	app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-	app.ServeMetrics("/metrics", bites.NewMetrics())
-	app.Get("/users/{id}", getUser)
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+	app.Public().ServeMetrics("/metrics", bites.NewMetrics())
+	app.Public().Get("/users/{id}", getUser)
+	checked(app)
 	want := []bites.RouteInfo{
 		{Method: "GET", Pattern: "/openapi.json", Builtin: "openapi"},
 		{Method: "GET", Pattern: "/metrics", Builtin: "metrics"},
@@ -638,8 +643,8 @@ func TestUseEachIsToldAboutTheDocumentAndTheMetricsPageWithTheirBuiltinName(t *t
 func TestADefaultDenyUseEachGuardsTheDocumentUntilTheGuardExemptsItByName(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
 		app.UseEach(guardBuiltins("metrics"))
-		app.Get("/users/{id}", getUser)
-		app.ServeMetrics("/metrics", bites.NewMetrics())
+		app.Public().Get("/users/{id}", getUser)
+		app.Public().ServeMetrics("/metrics", bites.NewMetrics())
 	})
 	if r := srv.Do(req("GET", "/metrics")); r.Status != 200 {
 		t.Fatalf("an exempted built-in route: %d", r.Status)
@@ -650,8 +655,8 @@ func TestADefaultDenyUseEachGuardsTheDocumentUntilTheGuardExemptsItByName(t *tes
 
 	srv = start(t, func(app *bites.App) {
 		app.UseEach(guardBuiltins("openapi"))
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Get("/users/{id}", getUser)
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Get("/users/{id}", getUser)
 	})
 	if r := srv.Do(req("GET", "/openapi.json")); r.Status != 200 {
 		t.Fatalf("the document, exempted by name: %d", r.Status)
@@ -668,7 +673,7 @@ func TestAGuardThatDoesNotExemptTheDocumentIsAnsweredWith401BeforeTheDocumentIsS
 				return next.Call(ctx), nil
 			}), nil
 		})
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 	})
 	if r := srv.Do(req("GET", "/openapi.json")); r.Status != 401 {
 		t.Fatalf("no credential: %d %s", r.Status, r.Text())
@@ -681,8 +686,8 @@ func TestAGuardThatDoesNotExemptTheDocumentIsAnsweredWith401BeforeTheDocumentIsS
 
 func TestAnAppWithNoUseEachServesTheDocumentAndTheMetricsPageAsBefore(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.ServeMetrics("/metrics", bites.NewMetrics())
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().ServeMetrics("/metrics", bites.NewMetrics())
 	})
 	for _, p := range []string{"/openapi.json", "/metrics"} {
 		if r := srv.Do(req("GET", p)); r.Status != 200 {
@@ -700,8 +705,8 @@ func TestTheHealthPathsAreNotGuardedByUseEachSoALoadBalancerNeedsNoCredentials(t
 				return bites.Response{}, bites.Unauthorized("sign in")
 			}), nil
 		})
-		app.Get("/users/{id}", getUser)
-	}, bites.WithHealth(bites.Health{Live: "/livez", Ready: "/readyz"}))
+		app.Public().Get("/users/{id}", getUser)
+	}, func(o *bites.Options) { o.Health = bites.Health{Live: "/livez", Ready: "/readyz"} })
 	for _, p := range []string{"/livez", "/readyz"} {
 		if r := srv.Do(req("GET", p)); r.Status != 200 {
 			t.Fatalf("%s: %d", p, r.Status)
@@ -738,10 +743,10 @@ func TestAGuardOnEveryRouteHandsTheUserItProvedToAProviderThroughTheContextItPas
 			}
 			return a, nil
 		})
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Post("/login", func(context.Context, Empty) (bites.NoContent, error) { return bites.NoContent{}, nil }, bites.OperationID("login"))
-		app.Get("/me", func(_ context.Context, in MeInput) (ctxAccount, error) { return in.Account, nil })
-		app.Get("/ping", func(context.Context, Empty) (bites.NoContent, error) { return bites.NoContent{}, nil })
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Post("/login", func(context.Context, Empty) (bites.NoContent, error) { return bites.NoContent{}, nil }, bites.OperationID("login"))
+		app.Public().Get("/me", func(_ context.Context, in MeInput) (ctxAccount, error) { return in.Account, nil })
+		app.Public().Get("/ping", func(context.Context, Empty) (bites.NoContent, error) { return bites.NoContent{}, nil })
 	})
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/me", Header: map[string][]string{"X-User": {"ada"}}}); r.Status != 200 || r.Text() != `{"name":"ada"}` {
 		t.Fatalf("the Provider did not see the user the guard proved: %d %s", r.Status, r.Text())
@@ -771,7 +776,7 @@ func cookieProbe(t *testing.T, lines ...string) bites.Request {
 			kept = r
 			return next.Call(ctx), nil
 		}))
-		app.Get("/c", ok[Empty])
+		app.Public().Get("/c", ok[Empty])
 	})
 	head := "GET /c HTTP/1.1\r\nHost: test\r\n"
 	for _, l := range lines {
@@ -847,14 +852,12 @@ func TestRequestCookieAllocatesNothingAndWorksOnAKeptRequest(t *testing.T) {
 	}
 }
 
-func TestRequestCookieAgreesWithTheCookieSectionOnTheSameHeader(t *testing.T) {
+func TestRequestCookieAgreesWithTheCookieFieldsOnTheSameHeader(t *testing.T) {
 	type in struct {
-		Cookie struct {
-			Id    bites.Opt[string]
-			Theme bites.Opt[string]
-			Q     bites.Opt[string]
-			Empty bites.Opt[string]
-		}
+		Id    bites.Opt[string] `cookie:"id"`
+		Theme bites.Opt[string] `cookie:"theme"`
+		Q     bites.Opt[string] `cookie:"q"`
+		Empty bites.Opt[string] `cookie:"empty"`
 	}
 	headers := []string{
 		`theme="dark"; id=s1; other=1`,
@@ -873,17 +876,15 @@ func TestRequestCookieAgreesWithTheCookieSectionOnTheSameHeader(t *testing.T) {
 				}
 				return next.Call(ctx), nil
 			}))
-			app.Get("/c", echo[in])
+			app.Public().Get("/c", echo[in])
 		})
 		resp := srv.Do(bitetest.Request{Method: "GET", Target: "/c", Header: map[string][]string{"Cookie": {h}}})
-		var got struct {
-			Cookie map[string]string `json:"cookie"`
-		}
+		var got map[string]string
 		if err := resp.JSON(&got); err != nil {
 			t.Fatalf("%q: %v: %s", h, err, resp.Text())
 		}
-		if !maps.Equal(got.Cookie, viaView) {
-			t.Errorf("%q: section %v, view %v", h, got.Cookie, viaView)
+		if !maps.Equal(got, viaView) {
+			t.Errorf("%q: cookie fields %v, view %v", h, got, viaView)
 		}
 	}
 }

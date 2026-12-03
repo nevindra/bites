@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/internal/servehook"
 	"github.com/nevindra/bites/modules/pgjobs"
 	"github.com/nevindra/bites/realtime"
 )
@@ -156,7 +157,7 @@ func TestStopWaitsForARunningJobToFinish(t *testing.T) {
 	<-started
 	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if err := app.Shutdown(sctx); err != nil {
+	if err := servehook.Shutdown(app, sctx); err != nil {
 		t.Fatal(err)
 	}
 	if r := get(t, c, e.ID); r.State != pgjobs.StateCompleted {
@@ -182,7 +183,7 @@ func TestStopPutsBackAJobThatDidNotFinishSoAnotherInstanceTakesItAtOnce(t *testi
 	sctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond) // Stop keeps the last two seconds
 	defer cancel()
 	began := time.Now()
-	app.Shutdown(sctx)
+	servehook.Shutdown(app, sctx)
 	if took := time.Since(began); took > 2500*time.Millisecond {
 		t.Fatalf("Shutdown took %v, past its context", took)
 	}
@@ -354,10 +355,10 @@ func TestObserversSeeEachAttemptOutermostFirstWithTheTraceOfTheRequestThatEnqueu
 	}, pgjobs.KindOptions{Backoff: func(int) time.Duration { return 0 }})
 
 	type signup struct{ Body mail }
-	app := bites.New(bites.WithTraceContext(bites.TraceContext{}))
-	app.Public()
+	app := bites.New(bites.Options{TraceContext: bites.TraceContext{On: true}})
+
 	var reqTrace bites.Trace
-	app.Post("/signup", func(ctx context.Context, in signup) (bites.Created[mail], error) {
+	app.Public().Post("/signup", func(ctx context.Context, in signup) (bites.Created[mail], error) {
 		reqTrace, _ = bites.TraceFrom(ctx)
 		_, err := k.Enqueue(ctx, w.pool, in.Body)
 		return bites.Created[mail]{Body: in.Body, Location: "/signup/1"}, err
@@ -406,9 +407,9 @@ func TestAnApplicationTestRunsTheJobsARequestEnqueuedWithWorkAndNoSleep(t *testi
 		return nil
 	})
 	type signup struct{ Body mail }
-	app := bites.New(bites.WithClock(clk))
-	app.Public()
-	app.Post("/signup", func(ctx context.Context, in signup) (bites.Created[mail], error) {
+	app := bites.New(bites.Options{Clock: clk})
+
+	app.Public().Post("/signup", func(ctx context.Context, in signup) (bites.Created[mail], error) {
 		tx, err := w.pool.Begin(ctx)
 		if err != nil {
 			return bites.Created[mail]{}, err

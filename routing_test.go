@@ -2,7 +2,6 @@ package bites_test
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -12,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,14 +21,14 @@ import (
 )
 
 func TestAnUnknownPathIsA404AsProblemJSON(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Get("/users/{id}", getUser) })
+	srv := start(t, func(app *bites.App) { app.Public().Get("/users/{id}", getUser) })
 	wantProblem(t, srv.Do(req("GET", "/nope")), 404, `{"title":"Not Found","status":404}`)
 }
 
 func TestAPathThatExistsForOtherMethodsIsA405WithAllow(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Get("/users/{id}", getUser)
-		app.Delete("/users/{id}", func(context.Context, GetUser) (bites.NoContent, error) { return bites.NoContent{}, nil })
+		app.Public().Get("/users/{id}", getUser)
+		app.Public().Delete("/users/{id}", func(context.Context, GetUser) (bites.NoContent, error) { return bites.NoContent{}, nil })
 	})
 	r := srv.Do(req("POST", "/users/1"))
 	wantProblem(t, r, 405, `{"title":"Method Not Allowed","status":405}`)
@@ -38,13 +38,13 @@ func TestAPathThatExistsForOtherMethodsIsA405WithAllow(t *testing.T) {
 }
 
 func TestAPathThatIsNotNormalisedIsA400AndIsNeverRedirected(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Get("/users/{id}", getUser) })
+	srv := start(t, func(app *bites.App) { app.Public().Get("/users/{id}", getUser) })
 	wantProblem(t, srv.Do(req("GET", "/users//1")), 400, `{"title":"Bad Request","status":400,"detail":"the path is not normalised"}`)
 	wantProblem(t, srv.Do(req("GET", "/users/1/")), 404, `{"title":"Not Found","status":404}`)
 }
 
 func TestAGETRouteAnswersHEADWithTheHeadersAndNoBody(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Get("/users/{id}", getUser) })
+	srv := start(t, func(app *bites.App) { app.Public().Get("/users/{id}", getUser) })
 	r := srv.Do(req("HEAD", "/users/1"))
 	if r.Status != 200 || len(r.Body) != 0 || r.Get("content-length") == "" || r.Get("content-length") == "0" {
 		t.Fatalf("%d %v %q", r.Status, r.Header, r.Body)
@@ -53,8 +53,8 @@ func TestAGETRouteAnswersHEADWithTheHeadersAndNoBody(t *testing.T) {
 
 func TestOPTIONSStarListsTheMethodsTheAppServes(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Get("/a/{id}", getUser)
-		app.Post("/b", ok[none])
+		app.Public().Get("/a/{id}", getUser)
+		app.Public().Post("/b", ok[none])
 	})
 	c := srv.Dial("203.0.113.9:1")
 	c.Write([]byte("OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n"))
@@ -66,7 +66,7 @@ func TestOPTIONSStarListsTheMethodsTheAppServes(t *testing.T) {
 
 func TestAGroupPrefixesItsRoutesAndNests(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		admin := app.Group("/admin")
+		admin := app.Public().Group("/admin")
 		admin.Get("/users/{id}", getUser)
 		admin.Group("/v2").Get("/users/{id}", getUser)
 	})
@@ -81,7 +81,7 @@ func TestAGroupPrefixesItsRoutesAndNests(t *testing.T) {
 }
 
 func TestAMethodValueIsARoute(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Get("/users/{id}", (&usersService{prefix: "svc-"}).Get) })
+	srv := start(t, func(app *bites.App) { app.Public().Get("/users/{id}", (&usersService{prefix: "svc-"}).Get) })
 	if r := srv.Do(req("GET", "/users/9")); r.Text() != `"svc-9"` {
 		t.Fatalf("%s", r.Text())
 	}
@@ -90,7 +90,7 @@ func TestAMethodValueIsARoute(t *testing.T) {
 type usersService struct{ prefix string }
 
 func (u *usersService) Get(_ context.Context, in GetUser) (string, error) {
-	return u.prefix + strings.TrimSpace(itoa(in.Path.ID)), nil
+	return u.prefix + strings.TrimSpace(itoa(in.ID)), nil
 }
 
 func itoa(n int64) string {
@@ -104,21 +104,26 @@ func itoa(n int64) string {
 	return string(b)
 }
 
-func TestRegisteringARouteAfterTheAppStartedServingPanics(t *testing.T) {
-	app := bites.New(bites.WithClock(bitetest.NewClock()))
-	app.Public()
-	app.Get("/a/{id}", getUser)
+func TestAddingARouteAfterCheckPanicsNamingWhereItWasCalled(t *testing.T) {
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+
+	pub := app.Public()
+	pub.Get("/a/{id}", getUser)
 	srv := bitetest.Start(t, app)
 	srv.Do(req("GET", "/a/1"))
-	msg := recoverMessage(func() { app.Get("/b", ok[none]) })
-	if !strings.HasPrefix(msg, "route GET /b registered at routing_test.go:") || !strings.HasSuffix(msg, "after the app started serving: routes can be added only before it does") {
+	msg := recoverMessage(func() { pub.Get("/b", ok[none]) })
+	if !strings.HasPrefix(msg, "route GET /b registered at routing_test.go:") || !strings.HasSuffix(msg, "after Check, which has compiled every route already: add every route before Check, ListenAndServe, Serve or bitetest.Start") {
+		t.Fatalf("%q", msg)
+	}
+	msg = recoverMessage(func() { app.Public() })
+	if !strings.HasPrefix(msg, "app: Public is called after Check, which has compiled every route already") {
 		t.Fatalf("%q", msg)
 	}
 }
 
 func TestNewReadsNoGlobalStateTwoAppsAreIndependent(t *testing.T) {
-	a := start(t, func(app *bites.App) { app.Get("/only-a", ok[none]) })
-	b := start(t, func(app *bites.App) { app.Get("/only-b", ok[none]) })
+	a := start(t, func(app *bites.App) { app.Public().Get("/only-a", ok[none]) })
+	b := start(t, func(app *bites.App) { app.Public().Get("/only-b", ok[none]) })
 	if a.Do(req("GET", "/only-b")).Status != 404 || b.Do(req("GET", "/only-a")).Status != 404 {
 		t.Fatal("routes leaked between apps")
 	}
@@ -126,9 +131,9 @@ func TestNewReadsNoGlobalStateTwoAppsAreIndependent(t *testing.T) {
 
 func TestABodyThatIsSentTooSlowlyIsA408WhenTheFakeClockPassesTheRoutesDeadline(t *testing.T) {
 	clk := bitetest.NewClock()
-	app := bites.New(bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	app.Post("/c", echo[Create], bites.BodyTimeout(2*time.Second))
+	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	app.Public().Post("/c", echo[Create], bites.BodyTimeout(2*time.Second))
 	srv := bitetest.Start(t, app)
 	c := srv.Dial("203.0.113.9:1")
 	fmt.Fprint(c, "POST /c HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 40\r\n\r\n{")
@@ -146,16 +151,16 @@ func TestABodyThatIsSentTooSlowlyIsA408WhenTheFakeClockPassesTheRoutesDeadline(t
 	wantProblem(t, r, 408, `{"title":"Request Timeout","status":408,"detail":"request body too slow"}`)
 }
 
-func TestShutdownStopsServeWithErrServerClosed(t *testing.T) {
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	app.Get("/a/{id}", getUser)
+func TestAShutdownEndsServeWhichReturnsNilAfterACleanDrain(t *testing.T) {
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	app.Public().Get("/a/{id}", getUser)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Skip(err)
 	}
 	done := make(chan error, 1)
-	go func() { done <- app.Serve(ln) }()
+	go func() { done <- app.Serve(context.Background(), ln) }()
 	var conn net.Conn
 	for range 100 {
 		if conn, err = net.Dial("tcp", ln.Addr().String()); err == nil {
@@ -171,11 +176,11 @@ func TestShutdownStopsServeWithErrServerClosed(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := app.Shutdown(ctx); err != nil {
+	if err := bites.ShutdownForTest(app, ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-done; !errors.Is(err, bites.ErrServerClosed) {
-		t.Fatalf("Serve returned %v", err)
+	if err := <-done; err != nil {
+		t.Fatalf("Serve returned %v, want nil after a clean drain", err)
 	}
 }
 
@@ -185,69 +190,59 @@ func postStatus(srv *bitetest.Server, path, body string) int {
 	return srv.Do(jsonReq("POST", path, body)).Status
 }
 
-func TestAGroupOptionAppliesToEveryRouteInTheGroupAndItsNestedGroups(t *testing.T) {
+func TestARouteOptionAppliesToTheRoutesItIsGivenToAndNotToTheOthers(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		g := app.Group("/g", bites.MaxBody(10), bites.AcceptUnknownMembers())
-		g.Post("/a", echo[Create])
-		g.Group("/n").Post("/b", echo[Create])
-		app.Post("/outside", echo[Create])
+		opts := []bites.RouteOption{bites.MaxBody(10), bites.AcceptUnknownMembers()}
+		g := app.Public().Group("/g")
+		g.Post("/a", echo[Create], opts...)
+		g.Group("/n").Post("/b", echo[Create], opts...)
+		app.Public().Post("/outside", echo[Create])
 	})
 	for _, p := range []string{"/g/a", "/g/n/b"} {
 		wantProblem(t, srv.Do(jsonReq("POST", p, smallBody)), 413, `{"title":"Content Too Large","status":413,"detail":"request body too large: this route reads at most 10 bytes"}`)
 	}
 	if got := postStatus(srv, "/outside", smallBody); got != 200 {
-		t.Errorf("a route outside the group: %d", got)
+		t.Errorf("a route without the option: %d", got)
 	}
 }
 
-func TestABodyOverAGroupsMaxBodyIsA413AndAnAcceptUnknownMembersOptionReachesItsRoutes(t *testing.T) {
+func TestABodyOverARoutesMaxBodyIsA413AndAnAcceptUnknownMembersOptionReachesIt(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Group("/g", bites.MaxBody(100), bites.AcceptUnknownMembers()).Post("/a", echo[Create])
-		app.Post("/strict", echo[Create])
+		app.Public().Group("/g").Post("/a", echo[Create], bites.MaxBody(100), bites.AcceptUnknownMembers())
+		app.Public().Post("/strict", echo[Create])
 	})
 	extra := `{"name":"Ada","bio":null,"items":[],"zzz":1}`
 	if got := postStatus(srv, "/g/a", extra); got != 200 {
-		t.Errorf("an unknown member in the group: %d", got)
+		t.Errorf("an unknown member on the route that accepts them: %d", got)
 	}
 	if got := postStatus(srv, "/strict", extra); got != 400 {
-		t.Errorf("an unknown member outside the group: %d", got)
+		t.Errorf("an unknown member on a route that does not: %d", got)
 	}
 	if got := postStatus(srv, "/g/a", strings.Repeat(" ", 200)+smallBody); got != 413 {
-		t.Errorf("a body over the group's MaxBody: %d", got)
+		t.Errorf("a body over the route's MaxBody: %d", got)
 	}
 }
 
-func TestARoutesOwnOptionBeatsItsGroups(t *testing.T) {
+func TestALaterOptionOfARouteBeatsAnEarlierOneOfTheSameKind(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		g := app.Group("/g", bites.MaxBody(10))
-		g.Post("/tight", echo[Create])
-		g.Post("/wide", echo[Create], bites.MaxBody(1000))
+		tight := []bites.RouteOption{bites.MaxBody(10)}
+		g := app.Public().Group("/g")
+		g.Post("/tight", echo[Create], tight...)
+		g.Post("/wide", echo[Create], append(tight, bites.MaxBody(1000))...)
 	})
 	if got := postStatus(srv, "/g/tight", smallBody); got != 413 {
-		t.Errorf("the group's limit: %d", got)
+		t.Errorf("the first limit: %d", got)
 	}
 	if got := postStatus(srv, "/g/wide", smallBody); got != 200 {
-		t.Errorf("the route's own limit: %d", got)
-	}
-}
-
-func TestANestedGroupsOptionBeatsItsParents(t *testing.T) {
-	srv := start(t, func(app *bites.App) {
-		g := app.Group("/g", bites.MaxBody(10))
-		g.Post("/a", echo[Create])
-		g.Group("/wide", bites.MaxBody(1000)).Post("/b", echo[Create])
-		g.Group("/inherit").Post("/c", echo[Create])
-	})
-	for path, want := range map[string]int{"/g/a": 413, "/g/wide/b": 200, "/g/inherit/c": 413} {
-		if got := postStatus(srv, path, smallBody); got != want {
-			t.Errorf("%s: %d, want %d", path, got, want)
-		}
+		t.Errorf("the later limit: %d", got)
 	}
 }
 
 func TestTheStartUpLogNamesEveryLimitAndMarksTheOnesTheUserSet(t *testing.T) {
-	srv, lb := startLogged(t, func(app *bites.App) { app.Get("/a/{id}", getUser) },
-		bites.WithLimits(bites.Limits{MaxBody: 2048, IdleTimeout: 5 * time.Second, MaxConns: 77, HandshakeTimeout: 3 * time.Second}))
+	srv, lb := startLogged(t, func(app *bites.App) { app.Public().Get("/a/{id}", getUser) },
+		func(o *bites.Options) {
+			o.Limits = bites.Limits{MaxBody: 2048, IdleTimeout: 5 * time.Second, MaxConns: 77, HandshakeTimeout: 3 * time.Second}
+		})
 	srv.Do(req("GET", "/a/1")) // Serve runs in a goroutine; an answered request means it has started
 	log := lb.String()
 	for _, want := range []string{
@@ -270,7 +265,7 @@ func TestTheStartUpLogNamesEveryLimitAndMarksTheOnesTheUserSet(t *testing.T) {
 }
 
 func TestTheStartUpLogShowsTheConnectionLimitComputedFromTheFileDescriptorLimit(t *testing.T) {
-	srv, lb := startLogged(t, func(app *bites.App) { app.Get("/a/{id}", getUser) })
+	srv, lb := startLogged(t, func(app *bites.App) { app.Public().Get("/a/{id}", getUser) })
 	srv.Do(req("GET", "/a/1"))
 	if log := lb.String(); !strings.Contains(log, `setting="max connections" value=`) || !strings.Contains(log, "source=default") ||
 		strings.Contains(log, `setting="max connections" value=0 `) {
@@ -279,7 +274,7 @@ func TestTheStartUpLogShowsTheConnectionLimitComputedFromTheFileDescriptorLimit(
 }
 
 func TestTheStartUpLogShowsTheTLSHandshakeTimeoutAsADefaultOf10s(t *testing.T) {
-	srv, lb := startLogged(t, func(app *bites.App) { app.Get("/a/{id}", getUser) })
+	srv, lb := startLogged(t, func(app *bites.App) { app.Public().Get("/a/{id}", getUser) })
 	srv.Do(req("GET", "/a/1"))
 	if log := lb.String(); !strings.Contains(log, `setting="tls handshake timeout" value=10s source=default`) {
 		t.Errorf("no handshake timeout in the log:\n%s", log)
@@ -287,8 +282,10 @@ func TestTheStartUpLogShowsTheTLSHandshakeTimeoutAsADefaultOf10s(t *testing.T) {
 }
 
 func TestAZeroLimitTakesItsDefault(t *testing.T) {
-	srv, lb := startLogged(t, func(app *bites.App) { app.Get("/a/{id}", getUser) },
-		bites.WithLimits(bites.Limits{MaxBody: 0, IdleTimeout: 0, MaxConns: 0, HandshakeTimeout: 0}))
+	srv, lb := startLogged(t, func(app *bites.App) { app.Public().Get("/a/{id}", getUser) },
+		func(o *bites.Options) {
+			o.Limits = bites.Limits{MaxBody: 0, IdleTimeout: 0, MaxConns: 0, HandshakeTimeout: 0}
+		})
 	srv.Do(req("GET", "/a/1"))
 	log := lb.String()
 	for _, want := range []string{
@@ -305,24 +302,7 @@ func TestAZeroLimitTakesItsDefault(t *testing.T) {
 	}
 }
 
-// ---- Options bundles route options (ADR 0024) ----
-
-func op(id, summary string) bites.RouteOption {
-	return bites.Options(bites.OperationID(id), bites.Summary(summary))
-}
-
-func TestAnApplicationCanBundleRouteOptionsAndKeepGivingOthersAfterThem(t *testing.T) {
-	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Get("/a", ok[Empty], op("listA", "List the As"), bites.Tag("as"), bites.Description("d"))
-	})
-	got := dig(doc, "paths", "/a", "get")
-	if dig(got, "operationId") != "listA" || dig(got, "summary") != "List the As" || dig(got, "description") != "d" || jsonOf(dig(got, "tags")) != `["as"]` {
-		t.Fatalf("%s", jsonOf(got))
-	}
-}
-
-func TestOptionsGivenToAGroupApplyToEveryRouteInTheOrderTheyAreListed(t *testing.T) {
+func TestMiddlewareOfARouterRunsBeforeTheRoutesOwnInTheOrderItWasListed(t *testing.T) {
 	seen := ""
 	mark := func(s string) bites.Middleware {
 		return bites.MiddlewareFunc(func(ctx context.Context, r bites.Request, next bites.Next) (bites.Response, error) {
@@ -331,7 +311,8 @@ func TestOptionsGivenToAGroupApplyToEveryRouteInTheOrderTheyAreListed(t *testing
 		})
 	}
 	srv := start(t, func(app *bites.App) {
-		g := app.Group("/g", bites.Options(bites.Use(mark("1")), bites.Options(bites.Use(mark("2")), bites.Use(mark("3")))))
+		g := app.Public().Group("/g")
+		g.Use(mark("1"), mark("2"), mark("3"))
 		g.Get("/x", ok[Empty], bites.Use(mark("4")))
 		g.Get("/y", ok[Empty])
 	})
@@ -346,17 +327,6 @@ func TestOptionsGivenToAGroupApplyToEveryRouteInTheOrderTheyAreListed(t *testing
 	}
 }
 
-func TestALaterOptionBeatsTheOneBundledBeforeIt(t *testing.T) {
-	srv := start(t, func(app *bites.App) {
-		app.Post("/x", func(context.Context, struct{ Body struct{ N string } }) (struct{}, error) { return struct{}{}, nil },
-			bites.Options(bites.MaxBody(8)), bites.MaxBody(1<<20))
-	})
-	r := srv.Do(bitetest.Request{Method: "POST", Target: "/x", Header: map[string][]string{"Content-Type": {"application/json"}}, Body: []byte(`{"n":"0123456789"}`)})
-	if r.Status != 200 {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
-}
-
 func TestRoutesListsEveryRouteInTheOrderItWasRegisteredAsUseEachSeesIt(t *testing.T) {
 	var seen []bites.RouteInfo
 	var app *bites.App
@@ -364,14 +334,14 @@ func TestRoutesListsEveryRouteInTheOrderItWasRegisteredAsUseEachSeesIt(t *testin
 	start(t, func(a *bites.App) {
 		app = a
 		a.UseEach(func(r bites.RouteInfo) (bites.Middleware, error) { seen = append(seen, r); return nil, nil })
-		a.OpenAPI("/openapi.json", bites.Info{Title: "T", Version: "1"})
-		a.ServeMetrics("/metrics", bites.NewMetrics())
-		a.Get("/ping", ok[Empty], bites.OperationID("ping"))
-		api := a.Group("/api", bites.Tag("api"))
-		api.Get("/users", ok[Empty], bites.Tag("users"))
-		a.WebSocket("/rooms/{id}", room.join)
-		a.Static("/assets", bites.Static{FS: staticFS(t)})
-		stdhttp.Mount(a, "/debug/", http.NotFoundHandler())
+		a.Public().OpenAPI("/openapi.json", bites.Info{Title: "T", Version: "1"})
+		a.Public().ServeMetrics("/metrics", bites.NewMetrics())
+		a.Public().Get("/ping", ok[Empty], bites.OperationID("ping"))
+		api := a.Public().Group("/api")
+		api.Get("/users", ok[Empty], bites.Tag("api"), bites.Tag("users"))
+		a.Public().WebSocket("/rooms/{id}", room.join)
+		a.Public().Static("/assets", bites.Static{FS: staticFS(t)})
+		stdhttp.Mount(a.Public(), "/debug/", http.NotFoundHandler())
 	})
 	got := app.Routes()
 	if len(got) != 6+len(stdhttp.Methods()) || !reflect.DeepEqual(got, seen) {
@@ -400,9 +370,9 @@ func TestRoutesDoesNotListTheHealthPathsAndIsEmptyForAnAppWithNoRoute(t *testing
 	if got := bites.New().Routes(); got == nil || len(got) != 0 {
 		t.Errorf("an app with no route: %#v, want an empty slice", got)
 	}
-	app := bites.New(bites.WithHealth(bites.Health{Live: "/livez", Ready: "/readyz"}))
-	app.Public()
-	app.Get("/x", ok[Empty])
+	app := bites.New(bites.Options{Health: bites.Health{Live: "/livez", Ready: "/readyz"}})
+
+	app.Public().Get("/x", ok[Empty])
 	if got := app.Routes(); len(got) != 1 || got[0].Pattern != "/x" {
 		t.Errorf("Routes() = %+v, want only /x", got)
 	}
@@ -410,8 +380,8 @@ func TestRoutesDoesNotListTheHealthPathsAndIsEmptyForAnAppWithNoRoute(t *testing
 
 func TestChangingWhatRoutesReturnsChangesNothingInTheAppOrASecondCall(t *testing.T) {
 	app := bites.New()
-	app.Public()
-	app.Get("/x", ok[Empty], bites.Tag("a", "b"))
+
+	app.Public().Get("/x", ok[Empty], bites.Tag("a", "b"))
 	first := app.Routes()
 	first[0].Tags[0] = "changed"
 	first[0].Pattern = "/changed"
@@ -428,7 +398,7 @@ func TestRoutesIsTheSameBeforeAndWhileServing(t *testing.T) {
 	var before []bites.RouteInfo
 	start(t, func(a *bites.App) {
 		app = a
-		a.Get("/x", ok[Empty])
+		a.Public().Get("/x", ok[Empty])
 		before = a.Routes()
 	})
 	if after := app.Routes(); !reflect.DeepEqual(before, after) || len(after) != 1 {
@@ -438,7 +408,7 @@ func TestRoutesIsTheSameBeforeAndWhileServing(t *testing.T) {
 
 func TestRoutesCalledFromAUseEachFunctionListsTheRoutesSoFarInsteadOfDeadlocking(t *testing.T) {
 	app := bites.New()
-	app.Public()
+
 	var seen [][]string
 	app.UseEach(func(r bites.RouteInfo) (bites.Middleware, error) {
 		var patterns []string
@@ -448,34 +418,31 @@ func TestRoutesCalledFromAUseEachFunctionListsTheRoutesSoFarInsteadOfDeadlocking
 		seen = append(seen, patterns)
 		return nil, nil
 	})
-	app.Get("/a", ok[Empty])
-	app.Get("/b", ok[Empty])
+	app.Public().Get("/a", ok[Empty])
+	app.Public().Get("/b", ok[Empty])
+	if err := app.Check(); err != nil {
+		t.Fatal(err)
+	}
 	want := [][]string{{"/a"}, {"/a", "/b"}}
 	if !reflect.DeepEqual(seen, want) {
 		t.Errorf("UseEach saw %q, want %q", seen, want)
 	}
 }
 
-func TestRoutesMayBeCalledFromAnotherGoroutineWhileRoutesAreRegistered(t *testing.T) {
+func TestRoutesMayBeCalledFromManyGoroutinesAtOnceAndTheFirstCallChecksTheAppOnce(t *testing.T) {
 	app := bites.New()
-	app.Public()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for range 200 {
-			for _, r := range app.Routes() {
-				if r.Pattern == "" {
-					t.Error("a route with no pattern")
-					return
-				}
-			}
-		}
-	}()
+
+	pub := app.Public()
 	for i := range 200 {
-		app.Get("/r"+strconv.Itoa(i), ok[Empty])
+		pub.Get("/r"+strconv.Itoa(i), ok[Empty])
 	}
-	<-done
-	if n := len(app.Routes()); n != 200 {
-		t.Errorf("%d routes, want 200", n)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if n := len(app.Routes()); n != 200 {
+				t.Errorf("%d routes, want 200", n)
+			}
+		})
 	}
+	wg.Wait()
 }

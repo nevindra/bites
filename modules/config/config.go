@@ -287,7 +287,7 @@ func (e *helpError) Is(target error) bool { return target == flag.ErrHelp }
 // rules of naming, types, presence and Defaults. A struct may declare Defaults() map[string]string
 // by Go field name, WireNames() map[string]string and Descriptions() map[string]string; the root
 // may declare Validate() error, which runs once when every setting decoded, and may return
-// bites.Invalid("db.pool_max", "must not exceed db.max_conns"), listed with the others.
+// bites.InvalidAt("db.pool_max", "must not exceed db.max_conns"), listed with the others.
 func Load[T any](opts ...Option) (T, error) {
 	var out T
 	t := reflect.TypeFor[T]()

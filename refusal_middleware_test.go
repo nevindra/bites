@@ -28,98 +28,76 @@ func TestEveryMistakeInMiddlewareIsRefusedAtRegistrationWithTheMessageWrittenFor
 	runRefusals(t, "refusal_middleware_test.go", []refusal{
 		{"a nil app middleware", func(a *bites.App) { here(); a.Use(passthru, nil) },
 			"app: Use: middleware 2 is nil", false},
-		{"a nil group middleware", func(a *bites.App) { here(); a.Group("/g").Use(nil) },
+		{"a nil group middleware", func(a *bites.App) { here(); a.Public().Group("/g").Use(nil) },
 			`group "/g": Use: middleware 1 is nil`, false},
-		{"a nil middleware in a group's Use option", func(a *bites.App) { here(); a.Group("/g", bites.Use(passthru, nil)) },
+		{"a nil middleware among several given to a group's Use", func(a *bites.App) { here(); a.Public().Group("/g").Use(passthru, nil) },
 			`group "/g": Use: middleware 2 is nil`, false},
-		{"a nil middleware in a route's Use option", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.Use(nil)) },
+		{"a nil middleware in a route's Use option", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.Use(nil)) },
 			"GET /x: Use: middleware 1 is nil", false},
-		{"a nil middleware in a nested group's Use option", func(a *bites.App) { here(); a.Group("/g").Group("/n", bites.Use(nil)) },
+		{"a nil middleware given to the Use of a nested group", func(a *bites.App) { here(); a.Public().Group("/g").Group("/n").Use(nil) },
 			`group "/g/n": Use: middleware 1 is nil`, false},
 		{"a UseEach function that refuses an app route", func(a *bites.App) {
 			a.UseEach(at(refuseAll))
-			a.Get("/x", atFirst(ok[Empty]))
+			a.Public().Get("/x", atFirst(ok[Empty]))
 		}, "GET /x: the function given to UseEach (at refusal_middleware_test.go:%d) refused the route: no permission for getX\n\tregistered at refusal_middleware_test.go:%d", true},
 		{"a UseEach function that refuses a route of a group", func(a *bites.App) {
-			g := a.Group("/g")
+			g := a.Public().Group("/g")
 			g.UseEach(at(refuseAll))
 			g.Post("/y", atFirst(ok[Empty]))
 		}, "POST /g/y: the function given to UseEach (at refusal_middleware_test.go:%d) refused the route: no permission for postGY\n\tregistered at refusal_middleware_test.go:%d", true},
 		{"a UseEach function given as an option that refuses a route", func(a *bites.App) {
-			a.Get("/z", ok[Empty], bites.OperationID("z.get"), bites.UseEach(at(refuseAll)))
+			a.Public().Get("/z", ok[Empty], bites.OperationID("z.get"), bites.UseEach(at(refuseAll)))
 		}, "GET /z: the function given to UseEach (at refusal_middleware_test.go:%[1]d) refused the route: no permission for z.get\n\tregistered at refusal_middleware_test.go:%[1]d", true},
 		{"a UseEach function that refuses a WebSocket route", func(a *bites.App) {
 			a.UseEach(at(refuseAll))
-			a.WebSocket("/ws", atFirst(wsOK))
+			a.Public().WebSocket("/ws", atFirst(wsOK))
 		}, "WebSocket /ws: the function given to UseEach (at refusal_middleware_test.go:%d) refused the route: no permission for getWs\n\tregistered at refusal_middleware_test.go:%d", true},
 		{"a nil UseEach function on the app", func(a *bites.App) { here(); a.UseEach(nil) },
 			"app: UseEach: the function is nil", false},
-		{"a nil UseEach function on a group", func(a *bites.App) { here(); a.Group("/g").UseEach(nil) },
+		{"a nil UseEach function on a group", func(a *bites.App) { here(); a.Public().Group("/g").UseEach(nil) },
 			`group "/g": UseEach: the function is nil`, false},
-		{"a nil UseEach function as a route option", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.UseEach(nil)) },
+		{"a nil UseEach function as a route option", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.UseEach(nil)) },
 			"GET /x: UseEach: the function is nil", false},
 		{"a UseEach function that refuses the API document", func(a *bites.App) {
 			here()
 			a.UseEach(refuseAll)
 			hereFirst()
-			a.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+			a.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 		}, "OpenAPI /openapi.json: the function given to UseEach (at refusal_middleware_test.go:%d) refused the route: no permission for \n\tregistered at refusal_middleware_test.go:%d", true},
 		{"a UseEach function that refuses the metrics page", func(a *bites.App) {
 			here()
 			a.UseEach(refuseAll)
 			hereFirst()
-			a.ServeMetrics("/metrics", bites.NewMetrics())
+			a.Public().ServeMetrics("/metrics", bites.NewMetrics())
 		}, "ServeMetrics /metrics: the function given to UseEach (at refusal_middleware_test.go:%d) refused the route: no permission for \n\tregistered at refusal_middleware_test.go:%d", true},
-		{"a MinSize below 1 KiB in WithGzip is refused naming the floor", func(*bites.App) { here(); bites.New(bites.WithGzip(bites.Gzip{MinSize: 512})) },
-			"WithGzip: Gzip.MinSize is 512, which is below the floor of 1024 bytes: under about 1.2 KiB an answer fits one TCP segment, so compressing it saves bytes and no packets; give 1024 or more, or zero for the default of 1 KiB", false},
-		{"a negative MinSize in WithGzip is refused naming the floor", func(*bites.App) { here(); bites.New(bites.WithGzip(bites.Gzip{MinSize: -1})) },
-			"WithGzip: Gzip.MinSize is -1, which is below the floor of 1024 bytes: under about 1.2 KiB an answer fits one TCP segment, so compressing it saves bytes and no packets; give 1024 or more, or zero for the default of 1 KiB", false},
-		{"WithGzip given twice is refused naming both places", func(*bites.App) {
-			bites.New(bites.WithGzip(atBoth(bites.Gzip{})), bites.WithGzip(bites.Gzip{MinSize: 2048}))
-		},
-			"WithGzip: given twice (first at refusal_middleware_test.go:%d, again at refusal_middleware_test.go:%d): give one Gzip, because two could say different things", true},
-		{"WithCompression after WithGzip is refused naming both places", func(*bites.App) {
-			bites.New(bites.WithGzip(atBoth(bites.Gzip{})), bites.WithCompression(bites.Compression{}))
-		},
-			"WithCompression: given after WithGzip (first at refusal_middleware_test.go:%d, again at refusal_middleware_test.go:%d): give one Compression that lists every Encoder, in the order the server prefers", true},
-		{"WithCompression given twice is refused naming both places", func(*bites.App) {
-			bites.New(bites.WithCompression(atBoth(bites.Compression{})), bites.WithCompression(bites.Compression{}))
-		},
-			"WithCompression: given twice (first at refusal_middleware_test.go:%d, again at refusal_middleware_test.go:%d): give one Compression that lists every Encoder, in the order the server prefers", true},
-		{"a MinSize below 1 KiB in WithCompression is refused naming the floor", func(*bites.App) { here(); bites.New(bites.WithCompression(bites.Compression{MinSize: 100})) },
-			"WithCompression: Compression.MinSize is 100, which is below the floor of 1024 bytes: under about 1.2 KiB an answer fits one TCP segment, so compressing it saves bytes and no packets; give 1024 or more, or zero for the default of 1 KiB", false},
+		{"a negative MinSize in Options.Compression is refused naming the floor", func(*bites.App) { here(); bites.New(bites.Options{Compression: &bites.Compression{MinSize: -1}}) },
+			"Options.Compression: Compression.MinSize is -1, which is below the floor of 1024 bytes: under about 1.2 KiB an answer fits one TCP segment, so compressing it saves bytes and no packets; give 1024 or more, or zero for the default of 1 KiB", false},
+		{"a MinSize below 1 KiB in Options.Compression is refused naming the floor", func(*bites.App) { here(); bites.New(bites.Options{Compression: &bites.Compression{MinSize: 100}}) },
+			"Options.Compression: Compression.MinSize is 100, which is below the floor of 1024 bytes: under about 1.2 KiB an answer fits one TCP segment, so compressing it saves bytes and no packets; give 1024 or more, or zero for the default of 1 KiB", false},
 		{"a nil Encoder is refused naming its place", func(*bites.App) {
-			bites.New(bites.WithCompression(at(bites.Compression{Encoders: []bites.Encoder{bites.GzipEncoder(), nil}})))
+			bites.New(bites.Options{Compression: &[]bites.Compression{at(bites.Compression{Encoders: []bites.Encoder{bites.GzipEncoder(), nil}})}[0]})
 		},
-			"WithCompression: Encoders[1] is nil", false},
+			"Options.Compression: Encoders[1] is nil", false},
 		{"an Encoder whose coding is not a lowercase token is refused", func(*bites.App) {
-			bites.New(bites.WithCompression(at(bites.Compression{Encoders: []bites.Encoder{coding("Br")}})))
+			bites.New(bites.Options{Compression: &[]bites.Compression{at(bites.Compression{Encoders: []bites.Encoder{coding("Br")}})}[0]})
 		},
-			`WithCompression: Encoders[0] has the coding "Br", which is not a lowercase content coding token such as "br", "zstd" or "gzip"`, false},
+			`Options.Compression: Encoders[0] has the coding "Br", which is not a lowercase content coding token such as "br", "zstd" or "gzip"`, false},
 		{"an Encoder that calls itself identity is refused", func(*bites.App) {
-			bites.New(bites.WithCompression(at(bites.Compression{Encoders: []bites.Encoder{coding("identity")}})))
+			bites.New(bites.Options{Compression: &[]bites.Compression{at(bites.Compression{Encoders: []bites.Encoder{coding("identity")}})}[0]})
 		},
-			`WithCompression: Encoders[0] has the coding "identity", which is not a lowercase content coding token such as "br", "zstd" or "gzip"`, false},
+			`Options.Compression: Encoders[0] has the coding "identity", which is not a lowercase content coding token such as "br", "zstd" or "gzip"`, false},
 		{"an Encoder that calls itself * is refused", func(*bites.App) {
-			bites.New(bites.WithCompression(at(bites.Compression{Encoders: []bites.Encoder{coding("*")}})))
+			bites.New(bites.Options{Compression: &[]bites.Compression{at(bites.Compression{Encoders: []bites.Encoder{coding("*")}})}[0]})
 		},
-			`WithCompression: Encoders[0] has the coding "*", which is not a lowercase content coding token such as "br", "zstd" or "gzip"`, false},
+			`Options.Compression: Encoders[0] has the coding "*", which is not a lowercase content coding token such as "br", "zstd" or "gzip"`, false},
 		{"a coding listed twice is refused naming both places in the list", func(*bites.App) {
-			bites.New(bites.WithCompression(at(bites.Compression{Encoders: []bites.Encoder{coding("br"), bites.GzipEncoder(), coding("gzip")}})))
+			bites.New(bites.Options{Compression: &[]bites.Compression{at(bites.Compression{Encoders: []bites.Encoder{coding("br"), bites.GzipEncoder(), coding("gzip")}})}[0]})
 		},
-			`WithCompression: Encoders[2] has the coding "gzip", as Encoders[1] has: list each coding once, in the order the server prefers`, false},
-		{"WithObserver given twice is refused naming both places", func(*bites.App) {
-			bites.New(bites.WithObserver(atBoth(bites.AccessLog())), bites.WithObserver(bites.AccessLog()))
-		},
-			"WithObserver: given twice (first at refusal_middleware_test.go:%d, again at refusal_middleware_test.go:%d): give every Observer in one WithObserver, in the order they should run", true},
+			`Options.Compression: Encoders[2] has the coding "gzip", as Encoders[1] has: list each coding once, in the order the server prefers`, false},
 		{"a nil Observer is refused naming its place in the list", func(*bites.App) {
-			bites.New(bites.WithObserver(at(bites.AccessLog()), nil))
+			bites.New(bites.Options{Observers: []bites.Observer{at(bites.AccessLog()), nil}})
 		},
-			"WithObserver: Observer 2 is nil", false},
-		{"WithTraceContext given twice is refused naming both places", func(*bites.App) {
-			bites.New(bites.WithTraceContext(atBoth(bites.TraceContext{})), bites.WithTraceContext(bites.TraceContext{Begin: true}))
-		},
-			"WithTraceContext: given twice (first at refusal_middleware_test.go:%d, again at refusal_middleware_test.go:%d): give one TraceContext", true},
+			"Options.Observers: Observers[1] is nil", false},
 		{"NewMetrics with two options values is refused at construction", func(*bites.App) {
 			bites.NewMetrics(at(bites.MetricsOptions{}), bites.MetricsOptions{})
 		},
@@ -140,12 +118,10 @@ func TestEveryMistakeInMiddlewareIsRefusedAtRegistrationWithTheMessageWrittenFor
 			bites.NewMetrics(at(bites.MetricsOptions{MaxSeries: -1}))
 		},
 			"NewMetrics: MaxSeries is -1, which is not a limit: give a positive number of series, or zero for the default of 10,000", false},
-		{"CORS given to a group", func(a *bites.App) { here(); a.Group("/api", bites.Use(corsMW)) },
-			`group "/api": Use: middleware 1 is CORS, declared AppOnly (it answers a preflight, an OPTIONS request no route has, so on a group or a route it is never reached and every preflight is a 405): give it to App.Use, with CORSOptions.Paths to limit it to a path such as /api`, false},
-		{"CORS given to a route", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.Use(passthru, corsMW)) },
+		{"CORS given to a route", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.Use(passthru, corsMW)) },
 			`GET /x: Use: middleware 2 is CORS, declared AppOnly (it answers a preflight, an OPTIONS request no route has, so on a group or a route it is never reached and every preflight is a 405): give it to App.Use, with CORSOptions.Paths to limit it to a path such as /api`, false},
-		{"CORS given to Group.Use", func(a *bites.App) {
-			g := a.Group("/api")
+		{"CORS given to a group's Use", func(a *bites.App) {
+			g := a.Public().Group("/api")
 			here()
 			g.Use(corsMW)
 		}, `group "/api": Use: middleware 1 is CORS, declared AppOnly (it answers a preflight, an OPTIONS request no route has, so on a group or a route it is never reached and every preflight is a 405): give it to App.Use, with CORSOptions.Paths to limit it to a path such as /api`, false},
@@ -153,13 +129,13 @@ func TestEveryMistakeInMiddlewareIsRefusedAtRegistrationWithTheMessageWrittenFor
 			here()
 			a.UseEach(func(bites.RouteInfo) (bites.Middleware, error) { return corsMW, nil })
 			hereFirst()
-			a.Get("/x", ok[Empty])
+			a.Public().Get("/x", ok[Empty])
 		}, "GET /x: the function given to UseEach (at refusal_middleware_test.go:%d) returned CORS, declared AppOnly (it answers a preflight, an OPTIONS request no route has, so on a group or a route it is never reached and every preflight is a 405): give it to App.Use, with CORSOptions.Paths to limit it to a path such as /api\n\tregistered at refusal_middleware_test.go:%d", true},
-		{"CORS wrapped by Wrap and given to a group", func(a *bites.App) { here(); a.Group("/api", bites.Use(bites.Wrap(corsMW, passthru))) },
+		{"CORS wrapped by Wrap and given to a group", func(a *bites.App) { here(); a.Public().Group("/api").Use(bites.Wrap(corsMW, passthru)) },
 			`group "/api": Use: middleware 1 is CORS, declared AppOnly (it answers a preflight, an OPTIONS request no route has, so on a group or a route it is never reached and every preflight is a 405): give it to App.Use, with CORSOptions.Paths to limit it to a path such as /api`, false},
 		{"a middleware declared AppOnly given to a route", func(a *bites.App) {
 			here()
-			a.Get("/x", ok[Empty], bites.Use(declared{bites.MiddlewareInfo{Name: "edge", Place: bites.AppOnly}}))
+			a.Public().Get("/x", ok[Empty], bites.Use(declared{bites.MiddlewareInfo{Name: "edge", Place: bites.AppOnly}}))
 		}, "GET /x: Use: middleware 1 is edge, declared AppOnly: give it to App.Use", false},
 		{"a middleware declared NotOnApp given to the app", func(a *bites.App) {
 			here()
@@ -167,17 +143,17 @@ func TestEveryMistakeInMiddlewareIsRefusedAtRegistrationWithTheMessageWrittenFor
 		}, "app: Use: middleware 2 is audit, declared NotOnApp: give it to a group or a route with Use", false},
 		{"a MiddlewareInfo with answers and no Name", func(a *bites.App) {
 			here()
-			a.Get("/x", ok[Empty], bites.Use(declared{bites.MiddlewareInfo{Answers: []int{402}}}))
+			a.Public().Get("/x", ok[Empty], bites.Use(declared{bites.MiddlewareInfo{Answers: []int{402}}}))
 		}, `GET /x: Use: middleware 1 (bites_test.declared) declares something but has no MiddlewareInfo.Name: give the name a refusal calls it by, such as "audit"`, false},
 		{"a MiddlewareInfo that answers a status that is not one", func(a *bites.App) {
 			here()
-			a.Group("/x", bites.Use(declared{bites.MiddlewareInfo{Name: "pay", Answers: []int{402, 42}}}))
+			a.Public().Group("/x").Use(declared{bites.MiddlewareInfo{Name: "pay", Answers: []int{402, 42}}})
 		}, `group "/x": Use: middleware 1 is pay, whose MiddlewareInfo.Answers[1] is 42, which is not a status: give statuses from 100 to 599`, false},
 		{"a MiddlewareInfo with a Place that is not one", func(a *bites.App) {
 			here()
 			a.Use(declared{bites.MiddlewareInfo{Name: "edge", Place: bites.Placement(9)}})
 		}, "app: Use: middleware 1 is edge, whose MiddlewareInfo.Place is Placement(9): give AnyScope, AppOnly or NotOnApp", false},
-		{"a nil MiddlewareFunc given to a route", func(a *bites.App) { here(); a.Get("/x", ok[Empty], bites.Use(bites.MiddlewareFunc(nil))) },
+		{"a nil MiddlewareFunc given to a route", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.Use(bites.MiddlewareFunc(nil))) },
 			"GET /x: Use: middleware 1 is nil", false},
 		{"a middleware declared NotOnApp returned by a UseEach function is accepted, and one with no Name is refused", func(a *bites.App) {
 			a.UseEach(func(bites.RouteInfo) (bites.Middleware, error) {
@@ -188,7 +164,7 @@ func TestEveryMistakeInMiddlewareIsRefusedAtRegistrationWithTheMessageWrittenFor
 				return declared{bites.MiddlewareInfo{Place: bites.AppOnly}}, nil
 			})
 			hereFirst()
-			a.Get("/x", ok[Empty])
+			a.Public().Get("/x", ok[Empty])
 		}, "GET /x: the function given to UseEach (at refusal_middleware_test.go:%d) returned a middleware that is refused: middleware 1 (bites_test.declared) declares something but has no MiddlewareInfo.Name: give the name a refusal calls it by, such as \"audit\"\n\tregistered at refusal_middleware_test.go:%d", true},
 		{"Wrap of a nil middleware is refused at construction", func(*bites.App) { bites.Wrap(at[bites.Middleware](nil), passthru) },
 			"Wrap: the inner middleware is nil: give the Middleware whose MiddlewareInfo the wrapper keeps", false},
@@ -378,26 +354,33 @@ func TestEveryMistakeInMiddlewareIsRefusedAtRegistrationWithTheMessageWrittenFor
 			bites.SecurityHeaders(at(bites.SecurityHeadersOptions{CrossOriginResourcePolicy: "none"}))
 		},
 			`SecurityHeaders: CrossOriginResourcePolicy "none" is not one of same-site, same-origin, cross-origin`, false},
-		{"WithDecompression with a nil Decoder", func(*bites.App) { here(); bites.New(bites.WithDecompression(nil)) },
-			"WithDecompression: Decoders[0] is nil", false},
-		{"WithDecompression with a coding twice", func(*bites.App) { here(); bites.New(bites.WithDecompression(bites.GzipDecoder(), bites.GzipDecoder())) },
-			`WithDecompression: Decoders[1] has the coding "gzip", as Decoders[0] has: list each coding once`, false},
-		{"WithDecompression given twice", func(*bites.App) { here(); bites.New(bites.WithDecompression(), bites.WithDecompression()) },
-			"WithDecompression: it is given twice: give one WithDecompression that lists every Decoder", false},
-		{"Decompress with a nil Decoder", func(a *bites.App) { here(); a.Post("/x", ok[BodyPtrFree], bites.Decompress(nil)) },
+		{"Options.Decompression with a nil Decoder", func(*bites.App) { here(); bites.New(bites.Options{Decompression: []bites.Decoder{nil}}) },
+			"Options.Decompression: Decoders[0] is nil", false},
+		{"Options.Decompression with a coding twice", func(*bites.App) {
+			here()
+			bites.New(bites.Options{Decompression: []bites.Decoder{bites.GzipDecoder(), bites.GzipDecoder()}})
+		},
+			`Options.Decompression: Decoders[1] has the coding "gzip", as Decoders[0] has: list each coding once`, false},
+		{"Decompress with a nil Decoder", func(a *bites.App) { here(); a.Public().Post("/x", ok[BodyPtrFree], bites.Decompress(nil)) },
 			"POST /x: Decompress: Decoders[0] is nil", false},
-		{"Decompress on an Upload route", func(a *bites.App) { here(); a.Post("/x", ok[UploadBody], bites.Decompress(), bites.MaxBody(1<<20)) },
-			"POST /x: UploadBody.Body is read as a stream, which the framework does not decode, but the route is given Decompress: a compressed multipart Form, Upload or BodyReader body is not supported, so drop Decompress from this route (an app-wide WithDecompression leaves such a route alone)", false},
+		{"Decompress on an Upload route", func(a *bites.App) {
+			here()
+			a.Public().Post("/x", ok[UploadBody], bites.Decompress(), bites.MaxBody(1<<20))
+		},
+			"POST /x: UploadBody.Body is read as a stream, which the framework does not decode, but the route is given Decompress: a compressed multipart Form, Upload or BodyReader body is not supported, so drop Decompress from this route (an app-wide Options.Decompression leaves such a route alone)", false},
 		{"CSRF with no origin on an app with no list is refused when the app gets it", func(a *bites.App) { here(); a.Use(bites.CSRF(bites.CSRFOptions{})) },
-			`app: Use: CSRF: Origins is empty and the app has no list to take them from: list the full origins of the pages that send forms and scripts to this app ("https://app.example.com"), its own included, in CSRFOptions.Origins, or once for the app, WebSocket routes too, with WithAllowOrigins`, false},
-		{"CSRF with no origin on a route of an app with no list is refused at the route", func(a *bites.App) { here(); a.Post("/x", ok[Empty], bites.Use(bites.CSRF(bites.CSRFOptions{}))) },
-			`POST /x: CSRF: Origins is empty and the app has no list to take them from: list the full origins of the pages that send forms and scripts to this app ("https://app.example.com"), its own included, in CSRFOptions.Origins, or once for the app, WebSocket routes too, with WithAllowOrigins`, false},
+			`app: Use: CSRF: Origins is empty and the app has no list to take them from: list the full origins of the pages that send forms and scripts to this app ("https://app.example.com"), its own included, in CSRFOptions.Origins, or once for the app, WebSocket routes too, with Options.WebSocketOrigins`, false},
+		{"CSRF with no origin on a route of an app with no list is refused at the route", func(a *bites.App) {
+			here()
+			a.Public().Post("/x", ok[Empty], bites.Use(bites.CSRF(bites.CSRFOptions{})))
+		},
+			`POST /x: CSRF: Origins is empty and the app has no list to take them from: list the full origins of the pages that send forms and scripts to this app ("https://app.example.com"), its own included, in CSRFOptions.Origins, or once for the app, WebSocket routes too, with Options.WebSocketOrigins`, false},
 		{"CSRF with no origin on an app that allows any origin is refused when the app gets it", func(*bites.App) {
-			a := bites.New(bites.WithAllowAnyOrigin())
-			a.Public()
+			a := bites.New(bites.Options{AnyWebSocketOrigin: true})
+
 			a.Use(at(bites.CSRF(bites.CSRFOptions{})))
 		},
-			"app: Use: CSRF: Origins is empty and the app's list is WithAllowAnyOrigin(), which would let every site send requests with the user's cookies: list the origins in CSRFOptions.Origins, or give the app WithAllowOrigins instead", false},
+			"app: Use: CSRF: Origins is empty and the app's list is Options.AnyWebSocketOrigin, which would let every site send requests with the user's cookies: list the origins in CSRFOptions.Origins, or give the app Options.WebSocketOrigins instead", false},
 		{"CSRF with the origin * is refused at construction", func(*bites.App) {
 			bites.CSRF(at(bites.CSRFOptions{Origins: []string{"*"}}))
 		},

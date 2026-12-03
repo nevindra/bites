@@ -10,6 +10,7 @@ import (
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/internal/clock"
 	"github.com/nevindra/bites/internal/memconn"
+	"github.com/nevindra/bites/internal/servehook"
 	"github.com/nevindra/bites/realtime"
 )
 
@@ -17,12 +18,12 @@ import (
 // each drained by a goroutine into a buffer of its own, so reading them allocates nothing.
 func openReaders(t *testing.T, rooms *realtime.Topics[wsOut], n int) {
 	t.Helper()
-	app := bites.New(bites.WithClock(clock.NewFake(time.Now())), bites.WithLogger(quiet()))
-	app.Public()
-	app.Get("/events", func(context.Context, Empty) (bites.Events[wsOut], error) { return rooms.Events("1") })
-	ln := memconn.Listen(app.Clock())
-	go app.Serve(ln)
-	t.Cleanup(func() { app.Close() })
+	app := bites.New(bites.Options{Clock: clock.NewFake(time.Now()), Logger: quiet()})
+
+	app.Public().Get("/events", func(context.Context, Empty) (bites.Events[wsOut], error) { return rooms.Events("1") })
+	ln := memconn.Listen(servehook.Clock(app).(bites.Clock))
+	go app.Serve(context.Background(), ln)
+	t.Cleanup(func() { servehook.Close(app) })
 	for range n {
 		c, err := ln.Dial(memconn.Addr{Name: "203.0.113.9:4000"})
 		if err != nil {

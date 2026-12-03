@@ -3,6 +3,7 @@ package bites
 import (
 	"bytes"
 	"context"
+	"github.com/nevindra/bites/internal/sniff"
 	"image"
 	"image/png"
 	"net"
@@ -16,27 +17,20 @@ import (
 
 // The cost of checking a file by its content (ADR 0044, ADR 0003).
 
-type budgetNoRule struct{ FormFile }
-
-type budgetSniffed struct{ FormFile }
-
-func (budgetSniffed) Accept() []string { return []string{"image/png", "image/jpeg"} }
-
-type budgetMeasured struct{ FormFile }
-
-func (budgetMeasured) Accept() []string { return []string{"image/png"} }
-func (budgetMeasured) Dimensions() Dimensions {
-	return Dimensions{MaxWidth: 4096, MaxHeight: 4096, MinWidth: 8, MinHeight: 8}
-}
-
 type budgetNoRuleIn struct {
-	Form struct{ Pic budgetNoRule }
+	Form struct {
+		Pic FormFile `validate:"maxsize=512KiB"`
+	}
 }
 type budgetSniffedIn struct {
-	Form struct{ Pic budgetSniffed }
+	Form struct {
+		Pic FormFile `validate:"accept=image/png image/jpeg,maxsize=512KiB"`
+	}
 }
 type budgetMeasuredIn struct {
-	Form struct{ Pic budgetMeasured }
+	Form struct {
+		Pic FormFile `validate:"accept=image/png,maxsize=512KiB,width=8-4096,height=8-4096"`
+	}
 }
 
 func budgetPNGForm(path string, w, h int) []byte {
@@ -52,14 +46,15 @@ func TestACheckOfAFilesContentCostsNoAllocationAndItsPixelBoundsCostTheHeaderRea
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
-	a := New(WithClock(clock.NewFake(time.Now())), WithLogger(quiet()), WithLimits(Limits{UploadDir: t.TempDir()}))
-	a.Public()
-	a.Post("/plain", func(context.Context, budgetNoRuleIn) (Text, error) { return Text{Body: "ok"}, nil }, MaxBody(1<<20))
-	a.Post("/sniffed", func(context.Context, budgetSniffedIn) (Text, error) { return Text{Body: "ok"}, nil }, MaxBody(1<<20))
-	a.Post("/measured", func(context.Context, budgetMeasuredIn) (Text, error) { return Text{Body: "ok"}, nil }, MaxBody(1<<20))
-	ln := memconn.Listen(a.Clock())
-	go a.Serve(ln)
-	t.Cleanup(func() { a.Close() })
+	NeedsRuleTags(t)
+	a := New(Options{Clock: clock.NewFake(time.Now()), Logger: quiet(), Limits: Limits{UploadDir: t.TempDir()}})
+
+	a.Public().Post("/plain", func(context.Context, budgetNoRuleIn) (Text, error) { return Text{Body: "ok"}, nil }, MaxBody(1<<20))
+	a.Public().Post("/sniffed", func(context.Context, budgetSniffedIn) (Text, error) { return Text{Body: "ok"}, nil }, MaxBody(1<<20))
+	a.Public().Post("/measured", func(context.Context, budgetMeasuredIn) (Text, error) { return Text{Body: "ok"}, nil }, MaxBody(1<<20))
+	ln := memconn.Listen(a.clk)
+	go a.Serve(context.Background(), ln)
+	t.Cleanup(func() { a.close() })
 	c, err := ln.Dial(memconn.Addr{Name: "203.0.113.9:4000"})
 	if err != nil {
 		t.Fatal(err)
@@ -75,5 +70,22 @@ func TestACheckOfAFilesContentCostsNoAllocationAndItsPixelBoundsCostTheHeaderRea
 	}
 	if want := plain + 5; measured != want {
 		t.Errorf("Dimensions costs %v allocations more, want 5 (the reader, the image package's buffered reader and its 4 KiB buffer, and its decoder)", measured-plain)
+	}
+}
+
+func TestEveryTypeTheSnifferReturnsHasAnExtAndNoOtherTypeHasOne(t *testing.T) {
+	for _, ty := range sniff.Types {
+		if ext := (FormFile{ContentType: ty}).Ext(); len(ext) < 2 || ext[0] != '.' {
+			t.Errorf("Ext of %s = %q, want a dot and a name", ty, ext)
+		}
+	}
+	if len(sniffedExt) != len(sniff.Types) {
+		t.Errorf("sniffedExt has %d types, the sniffer %d", len(sniffedExt), len(sniff.Types))
+	}
+	if got := (FormFile{ContentType: "image/png", DeclaredType: "image/gif", FileName: "a.gif"}).Ext(); got != ".png" {
+		t.Errorf("Ext follows what the client declared: %q", got)
+	}
+	if got := (FormFile{}).Ext(); got != "" {
+		t.Errorf("Ext of a FormFile that holds no file = %q", got)
 	}
 }

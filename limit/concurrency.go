@@ -11,6 +11,7 @@ import (
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/internal/clock"
 	"github.com/nevindra/bites/internal/limithook"
+	"github.com/nevindra/bites/internal/servehook"
 )
 
 // A concurrency limit with a backlog, and load shedding (ADR 0091): at most Limit requests run
@@ -376,7 +377,7 @@ func (l *Concurrency) tryAcquire() bool {
 // wait is the slow path: no slot is free. It is called with l.mu held and returns without it. It
 // returns nil when the caller holds a slot, and the error to answer with when it does not.
 func (l *Concurrency) wait(ctx context.Context, req bites.Request, a *bites.App) error {
-	clk := a.Clock()
+	clk := servehook.Clock(a).(bites.Clock)
 	var w *waiter
 	for {
 		st := l.state.Load()
@@ -538,7 +539,7 @@ type shedLine struct {
 // the line after releasing it.
 func (l *Concurrency) shedLocked(a *bites.App, reason int) (shedLine, error) {
 	l.shedSince++
-	now := a.Clock().Now().UnixNano()
+	now := servehook.Clock(a).(bites.Clock).Now().UnixNano()
 	if l.lastShed != 0 && now-l.lastShed < int64(shedLogInterval) {
 		return shedLine{}, l.shedErrs[reason]
 	}

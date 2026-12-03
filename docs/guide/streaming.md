@@ -13,7 +13,7 @@ Use [`Events[T]`](../reference/responses.md#events) for server-sent events, whic
 <!-- compiles: decls -->
 ```go
 type Feed struct {
-	Path struct{ Room string }
+	Room string `path:"room"`
 }
 
 type Tick struct {
@@ -41,7 +41,7 @@ func feed(ctx context.Context, in Feed) (bites.Events[Tick], error) {
 
 <!-- compiles: body -->
 ```go
-app.Get("/rooms/{room}/events", feed)
+app.Public().Get("/rooms/{room}/events", feed)
 ```
 
 The browser sees an ordinary response whose body is the events:
@@ -65,7 +65,7 @@ event: tick
 data: {"n":2}
 ```
 
-[`EventSender.Send`](../reference/responses.md#eventsendersend)`(v)` sends `v` as the data of an event of the browser's default type, `message`, and [`EventSender.SendEvent`](../reference/responses.md#eventsendersendevent)`(ev, v)` takes the `ID`, `Name` and `Retry` of an [`Event`](../reference/responses.md#event) as well: `Name` is the event type the browser dispatches, `ID` is the `Last-Event-ID` the browser sends back when it reconnects, and `Retry` is how long it waits before reconnecting, in whole milliseconds. The fields go out in the order `id`, `event`, `retry`, `data`, flushed at once. The value is one line of JSON, so it is one `data:` field, encoded with the field names of [`WithNaming`](../reference/app.md#withnaming) by the encoder compiled for `T` at Registration: an event allocates nothing, where a `json.Marshal` and a `string` of its result cost about 4 allocations an event and twice the time ([ADR 0030](../adr/0030-streaming-is-a-return-type.md)).
+[`EventSender.Send`](../reference/responses.md#eventsendersend)`(v)` sends `v` as the data of an event of the browser's default type, `message`, and [`EventSender.SendEvent`](../reference/responses.md#eventsendersendevent)`(ev, v)` takes the `ID`, `Name` and `Retry` of an [`Event`](../reference/responses.md#event) as well: `Name` is the event type the browser dispatches, `ID` is the `Last-Event-ID` the browser sends back when it reconnects, and `Retry` is how long it waits before reconnecting, in whole milliseconds. The fields go out in the order `id`, `event`, `retry`, `data`, flushed at once. The value is one line of JSON, so it is one `data:` field, encoded with the field names of [`Options.Naming`](../reference/app.md#options) by the encoder compiled for `T` at Registration: an event allocates nothing, where a `json.Marshal` and a `string` of its result cost about 4 allocations an event and twice the time ([ADR 0030](../adr/0030-streaming-is-a-return-type.md)).
 
 **A stream of text is an `Events[string]`.** Each event's data is the string as JSON, quoted, so a line break in it is `\n` inside one `data:` field and the client reads it back with `JSON.parse(e.data)`. There is no second type for text of your own: data that is already JSON is a `T` whose `MarshalJSON` returns it.
 
@@ -102,7 +102,7 @@ func pulse(ctx context.Context, e bites.EventSender[Tick], every time.Duration) 
 var watchers = realtime.NewTopics("room.", realtime.NewLocalBroker(), realtime.TopicsOptions[Tick]{})
 
 func watch(ctx context.Context, in Feed) (bites.Events[Tick], error) {
-	return watchers.Events(in.Path.Room)
+	return watchers.Events(in.Room)
 }
 ```
 
@@ -144,7 +144,7 @@ func export(ctx context.Context, in Export) (bites.Stream, error) {
 
 **The function's context is cancelled when the client leaves.** The cancellation is armed when the function first looks at `ctx.Done()` ([ADR 0016](../adr/0016-the-handler-context-is-cancelled-on-disconnect.md)). A function that never looks finds out from its next write failing, so return when a write returns an error.
 
-**[`Shutdown`](../reference/app.md#appshutdown) cancels the context of a live stream with the cause [`ErrServerClosed`](../reference/app.md#errserverclosed), and waits for a plain one.** An event stream never ends by itself, so waiting for it would spend the whole Shutdown deadline on every deploy; a download of 2 GB must not be cut at the first signal ([ADR 0029](../adr/0029-shutdown-drains-and-then-closes.md), [ADR 0030](../adr/0030-streaming-is-a-return-type.md)). An `Events` is live by construction. A `Stream` is plain unless it sets `Live: true`, as an NDJSON feed that has no end of its own does:
+**[`Shutdown`](../reference/app.md#applistenandserve) cancels the context of a live stream with the cause [`ErrServerClosed`](../reference/app.md#errserverclosed), and waits for a plain one.** An event stream never ends by itself, so waiting for it would spend the whole Shutdown deadline on every deploy; a download of 2 GB must not be cut at the first signal ([ADR 0029](../adr/0029-shutdown-drains-and-then-closes.md), [ADR 0030](../adr/0030-streaming-is-a-return-type.md)). An `Events` is live by construction. A `Stream` is plain unless it sets `Live: true`, as an NDJSON feed that has no end of its own does:
 
 <!-- compiles: decls -->
 ```go
@@ -216,7 +216,7 @@ The deadline alone does not stop a slow reader of small events, because the kern
 **A stream is the whole return type, and some things that work for a value do not work for it.**
 
 - The status and headers are fixed before the first byte. They cannot be set late ([ADR 0009](../adr/0009-the-response-comes-only-from-the-return-value.md)).
-- It is not compressed. [`WithGzip`](./deploying.md#compressing-responses) compresses a finished body and applies to values only ([ADR 0031](../adr/0031-gzip-only-and-off-by-default.md)).
+- It is not compressed. [`Options.Compression`](./deploying.md#compressing-responses) compresses a finished body and applies to values only ([ADR 0031](../adr/0031-gzip-only-and-off-by-default.md)).
 - A middleware sees it as `Streaming()` true with `Size()` 0: it can add headers and change the status before the head goes out, and cannot see or wrap the body ([middleware](./middleware.md#what-a-middleware-cannot-see)). A middleware that replaces it with a fresh `Response` means the function never runs. The [access log](./first-party-middleware.md#logging-each-request) records the head when the stream starts, not its end.
 - A [`Timeout`](./first-party-middleware.md#cutting-off-a-slow-handler) bounds the time to produce the stream and not its life; end a stream by a time with its own timer.
 - A HEAD request gets the head and no body, and the function does not run; its `Done` does ([below](#giving-back-what-the-handler-took)).

@@ -181,7 +181,11 @@
             "type": "string"
           },
           "role": {
-            "$ref": "#/components/schemas/docRole"
+            "enum": [
+              "admin",
+              "member"
+            ],
+            "type": "string"
           }
         },
         "required": [
@@ -209,13 +213,6 @@
         ],
         "type": "object"
       },
-      "docRole": {
-        "enum": [
-          "admin",
-          "member"
-        ],
-        "type": "string"
-      },
       "docUser": {
         "properties": {
           "created": {
@@ -235,7 +232,11 @@
             "type": "string"
           },
           "role": {
-            "$ref": "#/components/schemas/docRole"
+            "enum": [
+              "admin",
+              "member"
+            ],
+            "type": "string"
           }
         },
         "required": [

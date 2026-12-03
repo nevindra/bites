@@ -112,10 +112,10 @@ func (k *Kind[T]) Cron(spec string, args T, opts ...ScheduleOptions) {
 					panic(fmt.Sprintf("pgjobs: Kind(%q).Cron(%q): %s\n\tregistered at %s", k.k.name, name, msg, where))
 				}
 			}()
-			svc = bites.Cron("pgjobs-"+name, spec, func(ctx context.Context) error {
+			svc = taskService("pgjobs-"+name, bites.Cron("pgjobs-"+name, spec, func(ctx context.Context) error {
 				_, err := k.c.claimPeriod(ctx, s, bites.ScheduledAt(ctx))
 				return err
-			})
+			}))
 		}()
 		return svc
 	})
@@ -210,4 +210,33 @@ func (c *Queue) claimPeriod(ctx context.Context, s *schedule, period time.Time) 
 	}
 	c.log().Debug("pgjobs: periodic job enqueued", "schedule", s.name, "kind", s.k.name, "period", period)
 	return true, nil
+}
+
+// taskService runs t as the bites.Service named name: Start runs it on its own goroutine with
+// the app's life context, Stop cancels it and waits for its work in progress. It is how this
+// module's Service is built from a bites.Task while modules still return a Service.
+func taskService(name string, t bites.Task) bites.Service {
+	var cancel context.CancelFunc
+	var done chan error
+	return bites.Service{
+		Name: name,
+		Start: func(life context.Context) error {
+			ctx, c := context.WithCancel(life)
+			cancel, done = c, make(chan error, 1)
+			go func() { done <- t.Run(ctx) }()
+			return nil
+		},
+		Stop: func(ctx context.Context) error {
+			if cancel == nil {
+				return nil
+			}
+			cancel()
+			select {
+			case err := <-done:
+				return err
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	}
 }

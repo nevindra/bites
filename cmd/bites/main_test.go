@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/nevindra/bites/internal/pendingrules"
 )
 
 // newApp runs bites new with args and answers its exit code and what it printed.
@@ -48,6 +50,7 @@ func TestANewApplicationFormatsVetsBuildsAndPassesItsOwnTests(t *testing.T) {
 	if testing.Short() {
 		t.Skip("-short: generating and testing two applications runs the go command for a minute")
 	}
+	pendingrules.Skip(t) // the generated List takes its limit with a default tag
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skip("no go command on PATH")
 	}

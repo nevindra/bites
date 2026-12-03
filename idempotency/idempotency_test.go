@@ -17,7 +17,7 @@ import (
 )
 
 type payIn struct {
-	Path struct{ ID int }
+	ID   int `path:"id"`
 	Body struct{ Amount int }
 }
 
@@ -53,12 +53,12 @@ func (p *payments) handler(_ context.Context, in payIn) (bites.Created[payOut], 
 	}, nil
 }
 
-func startPayments(t *testing.T, o idempotency.Options, p *payments, opts ...bites.Option) (*bitetest.Server, *bitetest.Clock, *logBuf) {
+func startPayments(t *testing.T, o idempotency.Options, p *payments, opts ...func(*bites.Options)) (*bitetest.Server, *bitetest.Clock, *logBuf) {
 	t.Helper()
 	clk := bitetest.NewClock()
 	srv, logs := startLogged(t, func(app *bites.App) {
-		app.Post("/accounts/{id}/payments", p.handler, bites.Use(idempotency.New(o)))
-	}, append([]bites.Option{bites.WithClock(clk)}, opts...)...)
+		app.Public().Post("/accounts/{id}/payments", p.handler, bites.Use(idempotency.New(o)))
+	}, append([]func(*bites.Options){func(o *bites.Options) { o.Clock = clk }}, opts...)...)
 	return srv, clk, logs
 }
 
@@ -223,7 +223,8 @@ func TestTheSameKeyOnTwoRoutesIsTwoKeys(t *testing.T) {
 	var a, b atomic.Int64
 	idem := idempotency.New(idempotency.Options{})
 	srv := start(t, func(app *bites.App) {
-		g := app.Group("/v", bites.Use(idem))
+		g := app.Public().Group("/v")
+		g.Use(idem)
 		g.Post("/a", func(context.Context, struct{}) (string, error) { return fmt.Sprint("a", a.Add(1)), nil })
 		g.Post("/b", func(context.Context, struct{}) (string, error) { return fmt.Sprint("b", b.Add(1)), nil })
 	})
@@ -263,7 +264,7 @@ func TestAPanickingHandlerReleasesTheClaimSoTheRetryIsNotAConflict(t *testing.T)
 	var calls atomic.Int64
 	idem := idempotency.New(idempotency.Options{})
 	srv := start(t, func(app *bites.App) {
-		app.Post("/p", func(context.Context, struct{}) (string, error) {
+		app.Public().Post("/p", func(context.Context, struct{}) (string, error) {
 			if calls.Add(1) == 1 {
 				panic("boom")
 			}
@@ -298,7 +299,7 @@ func TestAnAnswerOverMaxAnswerIsNotKeptAndADuplicateIsAConflictNotASecondRun(t *
 	var calls atomic.Int64
 	idem := idempotency.New(idempotency.Options{MaxAnswer: 100})
 	srv, logs := startLogged(t, func(app *bites.App) {
-		app.Post("/big", func(context.Context, struct{}) (string, error) {
+		app.Public().Post("/big", func(context.Context, struct{}) (string, error) {
 			calls.Add(1)
 			return strings.Repeat("x", 500), nil
 		}, bites.Use(idem))
@@ -321,8 +322,8 @@ func TestOnlyPostAndPatchAreClaimed(t *testing.T) {
 	var puts atomic.Int64
 	idem := idempotency.New(idempotency.Options{Required: true})
 	srv := start(t, func(app *bites.App) {
-		app.Put("/x", func(context.Context, struct{}) (string, error) { return fmt.Sprint(puts.Add(1)), nil }, bites.Use(idem))
-		app.Patch("/x", func(context.Context, struct{}) (string, error) { return "patched", nil }, bites.Use(idem))
+		app.Public().Put("/x", func(context.Context, struct{}) (string, error) { return fmt.Sprint(puts.Add(1)), nil }, bites.Use(idem))
+		app.Public().Patch("/x", func(context.Context, struct{}) (string, error) { return "patched", nil }, bites.Use(idem))
 	})
 	put := req("PUT", "/x")
 	put.Header = map[string][]string{"Idempotency-Key": {"k"}}
@@ -420,8 +421,8 @@ func TestAStoreThatFailsIsA500AndTheHandlerDoesNotRun(t *testing.T) {
 func TestARetryIsLoggedAsReplayedInTheAccessLog(t *testing.T) {
 	p := &payments{}
 	srv, logs := startLogged(t, func(app *bites.App) {
-		app.Post("/accounts/{id}/payments", p.handler, bites.Use(idempotency.New(idempotency.Options{})))
-	}, bites.WithObserver(bites.AccessLog()))
+		app.Public().Post("/accounts/{id}/payments", p.handler, bites.Use(idempotency.New(idempotency.Options{})))
+	}, func(o *bites.Options) { o.Observers = append(o.Observers, bites.AccessLog()) })
 	srv.Do(pay("k", `{"amount":1}`))
 	srv.Do(pay("k", `{"amount":1}`))
 	srv.WaitEnded()
@@ -434,21 +435,25 @@ func TestIdempotencyOnARouteThatReturnsAStreamOrReadsAnUploadIsRefusedAtRegistra
 	idem := idempotency.New(idempotency.Options{})
 	for name, f := range map[string]func(app *bites.App){
 		"a stream": func(app *bites.App) {
-			app.Post("/s", func(context.Context, struct{}) (bites.Stream, error) { return bites.Stream{}, nil }, bites.Use(idem))
+			app.Public().Post("/s", func(context.Context, struct{}) (bites.Stream, error) { return bites.Stream{}, nil }, bites.Use(idem))
 		},
 		"an upload": func(app *bites.App) {
-			app.Post("/u", func(context.Context, struct{ Body bites.Upload }) (string, error) { return "", nil }, bites.MaxBody(1<<20), bites.Use(idem))
+			app.Public().Post("/u", func(context.Context, struct{ Body bites.Upload }) (string, error) { return "", nil }, bites.MaxBody(1<<20), bites.Use(idem))
 		},
 		"the app": func(app *bites.App) { app.Use(idem) },
 	} {
 		func() {
 			defer func() {
-				e, _ := recover().(*bites.RegistrationError)
+				e, _ := recover().(error) // a RegistrationError at the call, or the RegistrationErrors of Check
 				if e == nil || !strings.Contains(e.Error(), "idempotency") {
 					t.Errorf("%s: %v", name, e)
 				}
 			}()
-			f(bites.New())
+			app := bites.New()
+			f(app)
+			if err := app.Check(); err != nil {
+				panic(err)
+			}
 		}()
 	}
 }
@@ -507,12 +512,12 @@ func newHeld() *held {
 }
 
 func (h *held) handler(_ context.Context, in struct {
-	Header struct{ XRun int }
-	Body   struct{ Amount int }
+	XRun int `header:"X-Run"`
+	Body struct{ Amount int }
 }) (bites.Created[payOut], error) {
-	h.entered <- in.Header.XRun
-	if <-h.ops[in.Header.XRun] == "ok" {
-		return bites.Created[payOut]{Body: payOut{N: int64(in.Header.XRun)}, Location: "/payments/1"}, nil
+	h.entered <- in.XRun
+	if <-h.ops[in.XRun] == "ok" {
+		return bites.Created[payOut]{Body: payOut{N: int64(in.XRun)}, Location: "/payments/1"}, nil
 	}
 	return bites.Created[payOut]{}, errors.New("the bank is down")
 }
@@ -522,8 +527,8 @@ func TestARequestThatLostItsClaimAndFailsDoesNotReleaseTheClaimOfTheRequestAfter
 	srv, clk, _ := func() (*bitetest.Server, *bitetest.Clock, *logBuf) {
 		clk := bitetest.NewClock()
 		srv, logs := startLogged(t, func(app *bites.App) {
-			app.Post("/pay", h.handler, bites.Use(idempotency.New(idempotency.Options{InFlight: time.Minute})))
-		}, bites.WithClock(clk))
+			app.Public().Post("/pay", h.handler, bites.Use(idempotency.New(idempotency.Options{InFlight: time.Minute})))
+		}, func(o *bites.Options) { o.Clock = clk })
 		return srv, clk, logs
 	}()
 	send := func(n int) <-chan bitetest.Response {
@@ -560,13 +565,26 @@ func TestARequestThatLostItsClaimAndFailsDoesNotReleaseTheClaimOfTheRequestAfter
 
 func TestTheAPIDocumentListsWhatIdempotencyMayAnswerOnEveryPostAndPatchRouteItIsOn(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "pay", Version: "1"})
-		g := app.Group("/v", bites.Use(idempotency.New(idempotency.Options{})))
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "pay", Version: "1"})
+		g := app.Public().Group("/v")
+		g.Use(idempotency.New(idempotency.Options{}))
 		g.Post("/pay", func(context.Context, struct{ Body struct{ Amount int } }) (string, error) { return "", nil })
-		g.Patch("/pay/{id}", func(context.Context, struct{ Path struct{ ID int } }) (string, error) { return "", nil })
-		g.Put("/pay/{id}", func(context.Context, struct{ Path struct{ ID int } }) (string, error) { return "", nil })
-		g.Get("/pay/{id}", func(context.Context, struct{ Path struct{ ID int } }) (string, error) { return "", nil })
-		app.Post("/plain", func(context.Context, struct{ Body struct{ Amount int } }) (string, error) { return "", nil })
+		g.Patch("/pay/{id}", func(context.Context, struct {
+			ID int `path:"id"`
+		}) (string, error) {
+			return "", nil
+		})
+		g.Put("/pay/{id}", func(context.Context, struct {
+			ID int `path:"id"`
+		}) (string, error) {
+			return "", nil
+		})
+		g.Get("/pay/{id}", func(context.Context, struct {
+			ID int `path:"id"`
+		}) (string, error) {
+			return "", nil
+		})
+		app.Public().Post("/plain", func(context.Context, struct{ Body struct{ Amount int } }) (string, error) { return "", nil })
 	})
 	r := srv.Do(req("GET", "/openapi.json"))
 	if r.Status != 200 {

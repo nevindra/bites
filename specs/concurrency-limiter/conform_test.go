@@ -29,6 +29,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/internal/servehook"
 	"github.com/nevindra/bites/limit"
 	"github.com/nevindra/bites/specs/spectest"
 )
@@ -81,7 +82,7 @@ func inLimiterWait() bool {
 }
 
 type in struct {
-	Query struct{ ID bites.Opt[string] }
+	ID bites.Opt[string] `query:"id"`
 }
 
 type out struct{}
@@ -123,9 +124,9 @@ func newRig(t *testing.T, slots, backlog int) *rig {
 	for i := range r.gates {
 		r.gates[i] = make(chan struct{})
 	}
-	r.app = bites.New(bites.WithClock(r.clk), bites.WithLogger(discard()))
-	r.app.Public()
-	r.app.Get("/r", r.handle, bites.Use(r.lim))
+	r.app = bites.New(bites.Options{Clock: r.clk, Logger: discard()})
+
+	r.app.Public().Get("/r", r.handle, bites.Use(r.lim))
 	r.srv = bitetest.Start(t, r.app)
 	t.Cleanup(func() {
 		close(r.stop)
@@ -142,7 +143,7 @@ func newRig(t *testing.T, slots, backlog int) *rig {
 }
 
 func (r *rig) handle(ctx context.Context, i in) (out, error) {
-	n, _ := strconv.Atoi(i.Query.ID.Or("0"))
+	n, _ := strconv.Atoi(i.ID.Or("0"))
 	r.ran[n].Store(true)
 	select {
 	case <-r.gates[n]:
@@ -356,7 +357,7 @@ func (r *rig) shutdown() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		r.drain <- r.app.Shutdown(ctx)
+		r.drain <- servehook.Shutdown(r.app, ctx)
 	}()
 	r.until("the waiting requests to be refused", func(s limit.ConcurrencyStats) bool {
 		return int(s.ShedShutdown-before.ShedShutdown) == len(r.queue) && s.Waiting == 0

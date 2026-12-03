@@ -10,7 +10,7 @@ import (
 )
 
 // JSONSchema is the shape an app declares for a type that writes or reads its own JSON, with
-// WithJSONSchema or a JSONSchema method on the type (ADR 0076). The codec cannot see inside such a
+// JSONSchemaOf or a JSONSchema method on the type (ADR 0076). The codec cannot see inside such a
 // type, so the app says what it is once, and the API document states it wherever the type appears.
 type JSONSchema struct {
 	// Type is the JSON type: "string", "number", "integer", "boolean", "object" or "array", or
@@ -44,7 +44,7 @@ type JSONProperty struct {
 	Required bool
 }
 
-// JSONSchemas maps a type to the schema its author gave it with WithJSONSchema.
+// JSONSchemas maps a type to the schema its author gave it with JSONSchemaOf.
 type JSONSchemas map[reflect.Type]JSONSchema
 
 // JSONTypes lists the Type values a JSONSchema may have.

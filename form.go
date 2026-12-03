@@ -45,7 +45,6 @@ func (a *App) formPairs(v any) (pairs [][2]string, files []string, multipart boo
 	}
 	p := reflect.New(t)
 	p.Elem().Set(rv)
-	types := sectionFieldTypes(t)
 	for i := range s.fields {
 		f := &s.fields[i]
 		if f.file != nil {
@@ -53,7 +52,7 @@ func (a *App) formPairs(v any) (pairs [][2]string, files []string, multipart boo
 			continue
 		}
 		q := url.Values{}
-		if err := appendQuery(q, f, types[i], unsafe.Add(p.UnsafePointer(), f.off)); err != nil {
+		if err := appendQuery(q, f, f.ft, unsafe.Add(p.UnsafePointer(), f.off)); err != nil {
 			return nil, nil, false, fmt.Errorf("%s %v", f.goPath, err)
 		}
 		for _, k := range slices.Sorted(maps.Keys(q)) {

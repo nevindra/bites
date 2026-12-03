@@ -620,16 +620,9 @@ func addAnswers(rs map[string]any, method string, answers []docAnswer) {
 // safeMethod is a method CSRF lets through.
 func safeMethod(m string) bool { return m == "GET" || m == "HEAD" || m == "OPTIONS" || m == "TRACE" }
 
-// OpenAPI serves the API document of the app's typed routes as application/json at path, for GET
-// and HEAD. The document is built once, when the app starts serving, and served as the same
-// bytes every time; a route added after that is refused, as always. A route given Undocumented and
-// routes on a method OpenAPI 3.1 has no name for are left out of it; a WebSocket route is the get of
-// its handshake, with its messages under x-websocket. Like every route it states who may read it
-// (ADR 0102): bites.Public() or bites.Policy(fn) in opts, or one on the app above it, or it
-// panics; opts takes Policy, Public, Provide, Override, Use and UseEach. Calling OpenAPI twice,
-// with a path that is not a plain absolute path, or with no Title or Version panics.
-func (a *App) OpenAPI(path string, info Info, opts ...RouteOption) {
-	where := callerWhere()
+// registerOpenAPI is the Registration of Router.OpenAPI, run by Check after every other route: the
+// API document at path, for GET and HEAD, with the scoped options opts (ADR 0020, ADR 0102).
+func registerOpenAPI(a *App, path string, info Info, opts []RouteOption, where string) {
 	label := "OpenAPI " + path
 	fail := func(format string, args ...any) {
 		panic(&RegistrationError{msg: label + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + where})
@@ -655,9 +648,6 @@ func (a *App) OpenAPI(path string, info Info, opts ...RouteOption) {
 	info.Servers = slices.Clone(info.Servers)
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.serving {
-		panic(&RegistrationError{msg: label + " registered at " + where + " after the app started serving: routes can be added only before it does"})
-	}
 	if a.docInfo != nil {
 		fail("the document is already served at %s (registered at %s)", a.docPath, a.docWhere)
 	}
@@ -675,13 +665,15 @@ func (a *App) OpenAPI(path string, info Info, opts ...RouteOption) {
 
 // OpenAPIDocument returns the bytes of the API document, the JSON that OpenAPI serves, without
 // serving it: a test that compares the document with a file checked into the repository, or a
-// program that writes it, calls this once the routes are registered. It is the document of the
-// routes registered so far, so call it after the last one; a route registered afterwards is not
-// in the bytes already returned. The returned slice is the caller's. It is an error when OpenAPI
-// was never called, and a mistake that only the whole set of types shows (two types given one
-// component name) is returned as an error here, where serving panics. It allocates, and is for a
-// build step and a test, never a request.
+// program that writes it, calls this once the routes are added. It runs Check first and returns
+// its RegistrationErrors, so no route is added after it. The returned slice is the caller's. It
+// is an error when OpenAPI was never called, and a mistake that only the whole set of types shows
+// (two types given one component name) is returned as an error here, where serving panics. It
+// allocates, and is for a build step and a test, never a request.
 func (a *App) OpenAPIDocument() ([]byte, error) {
+	if err := a.Check(); err != nil {
+		return nil, err
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.docInfo == nil {
@@ -856,6 +848,9 @@ func sectionFieldMap(s *textSection, get func(reflect.Type) map[string]string, m
 			if k, _, _, _ := wire.PresenceOf(f.Type); k != wire.None {
 				continue
 			}
+			if s.goPath == typeLabel(s.typ) && !holdsSources(f.Type) {
+				continue // an Input's embedded provided type: its fields are not parameters
+			}
 			sub, err := collect(f.Type, prefix+"."+f.Name, typeLabel(f.Type))
 			if err != nil {
 				return nil, err
@@ -870,6 +865,9 @@ func sectionFieldMap(s *textSection, get func(reflect.Type) map[string]string, m
 		}
 		for _, k := range sortedKeys(own) {
 			if !fields[k] {
+				if _, other := t.FieldByName(k); other {
+					continue // a field of the Input read from another source, or its Body
+				}
 				return nil, refusalf("%s.%s names %s, which is not a field of %s (its fields: %s)", label, method, k, typeLabel(t), strings.Join(names, ", "))
 			}
 			merged[k] = own[k]
@@ -1150,17 +1148,17 @@ func (a *App) parameters(reg *openapi.Registry, s *textSection, in string) ([]an
 			if err != nil {
 				return nil, err
 			}
-			ls := map[string]any{"type": "array", "items": items}
-			if f.items != nil && f.items.Bounded {
-				ls["minItems"], ls["maxItems"] = f.items.Min, f.items.Max
-			}
-			if f.items != nil && f.items.Dup != nil {
-				ls["uniqueItems"] = true
+			ls, err := a.withRules(reg, map[string]any{"type": "array", "items": items}, &f, f.typ)
+			if err != nil {
+				return nil, err
 			}
 			schema = ls
 		} else {
 			ts, err := a.textSchema(reg, f.typ)
 			if err != nil {
+				return nil, err
+			}
+			if ts, err = a.withRules(reg, ts, &f, f.typ); err != nil {
 				return nil, err
 			}
 			schema = ts
@@ -1195,13 +1193,28 @@ func (a *App) parameters(reg *openapi.Registry, s *textSection, in string) ([]an
 	return out, nil
 }
 
+// withRules states a text field's rule tags beside its schema (ADR 0021); an example its own
+// rules refuse is a refusal naming the field.
+func (a *App) withRules(reg *openapi.Registry, s map[string]any, f *textField, t reflect.Type) (map[string]any, error) {
+	out, err := reg.WithRules(s, f.goPath, t, &f.rules, openapi.Request, true)
+	if err != nil {
+		return nil, refusalf("the API description cannot describe %v", err)
+	}
+	return out, nil
+}
+
 // mapSchema is the schema of a map in a Query: an object whose members are V, with the key's own
-// schema as propertyNames when the key type says more than "a string" (a Values method lists the
-// keys that are allowed), and the bound on the number of members (ADR 0042).
+// schema as propertyNames when the key type says more than "a string", and the bound on the
+// number of members (ADR 0042).
 func (a *App) mapSchema(reg *openapi.Registry, f *textField) (map[string]any, error) {
 	vs, err := a.textSchema(reg, f.valT)
 	if err != nil {
 		return nil, err
+	}
+	if f.rules.Elem != nil {
+		if vs, err = reg.WithRules(vs, f.goPath, f.valT, f.rules.Elem, openapi.Request, true); err != nil {
+			return nil, refusalf("the API description cannot describe %v", err)
+		}
 	}
 	s := map[string]any{"type": "object", "additionalProperties": vs}
 	if f.keyT != reflect.TypeFor[string]() {
@@ -1325,7 +1338,8 @@ func (a *App) requestBody(reg *openapi.Registry, b *bodyPlan, t, input reflect.T
 		s, err := reg.FormSchema(t, mode, input)
 		if err != nil {
 			var de *openapi.DescriptionError
-			if asDescription(err, &de) {
+			var ee *openapi.ExampleError
+			if asDescription(err, &de) || errors.As(err, &ee) {
 				return nil, refusalf("the API description cannot describe the Form: %v", err)
 			}
 			s = map[string]any{"type": "object"}
@@ -1335,6 +1349,12 @@ func (a *App) requestBody(reg *openapi.Registry, b *bodyPlan, t, input reflect.T
 		s, err := reg.BodySchema(t, mode, input)
 		if err != nil {
 			return nil, refusalf("the API description cannot describe the Body: %v", err)
+		}
+		if b.rules.Checks() {
+			// The Body field's own rules (a count of a list Body) are stated beside its schema.
+			if s, err = reg.WithRules(s, "Body", t, &b.rules, mode, false); err != nil {
+				return nil, refusalf("the API description cannot describe the Body: %v", err)
+			}
 		}
 		content = map[string]any{openapi.MediaJSON: map[string]any{"schema": s}}
 	}
@@ -1752,8 +1772,8 @@ func errorResponses() map[string]any {
 	}
 }
 
-// fileDescriptions is structDescriptions with one more sentence for a file field whose type
-// states MaxSize: OpenAPI 3.1 has no keyword for the bytes of a binary string, so the field's
+// fileDescriptions is structDescriptions with one more sentence for a file field whose validate
+// tag states maxsize: OpenAPI 3.1 has no keyword for the bytes of a binary string, so the field's
 // description says it (ADR 0044).
 func fileDescriptions(t reflect.Type) map[string]string {
 	d := structDescriptions(t)
@@ -1771,11 +1791,11 @@ func fileDescriptions(t reflect.Type) map[string]string {
 		if !isFormFileType(ft) || !f.IsExported() {
 			continue
 		}
-		ms, ok := reflect.New(ft).Interface().(interface{ MaxSize() int64 })
-		if !ok {
+		r, err := wire.ParseFieldRules(f, wire.PlaceFile)
+		if err != nil || r.File == nil || r.File.MaxSize <= 0 {
 			continue
 		}
-		note := "At most " + strconv.FormatInt(ms.MaxSize(), 10) + " bytes."
+		note := "At most " + strconv.FormatInt(r.File.MaxSize, 10) + " bytes."
 		if d == nil {
 			d = map[string]string{}
 		} else {

@@ -353,14 +353,14 @@ func TestTheVerifiedPolicyRefusesAnUnverifiedUserWithA403SayingWhatToDoAndLetsAV
 	t.Parallel()
 	clock := bitetest.NewClock()
 	deps, _ := testDeps(t, testDB(t), clock)
-	app := bites.New(appOptions(deps)...)
+	app := bites.New(appOptions(deps))
 	app.Use(bites.CSRF(bites.CSRFOptions{Origins: deps.Origins}))
 	auth := newAuth(app, deps)
 	app.Provide(auth.sessions.Load)
 	app.Provide(bites.CustomAuth(bites.SecurityScheme{Type: "apiKey", In: "cookie", Name: "__Host-session"}, auth.User))
-	app.Get("/needs-verified", func(context.Context, struct{ User User }) (bites.NoContent, error) {
+	app.Require(bites.Allow(verified)).Get("/needs-verified", func(context.Context, struct{ User User }) (bites.NoContent, error) {
 		return bites.NoContent{}, nil
-	}, bites.Policy(verified))
+	})
 	srv := bitetest.Start(t, app)
 
 	if r := newBrowser(srv).do("GET", "/needs-verified", nil); r.Status != 401 {

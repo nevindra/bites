@@ -17,7 +17,7 @@ func TestCauseIsErrClientGoneForAHandlerWhoseClientLeftAlsoThroughDerivedContext
 	started := make(chan struct{})
 	got := make(chan [3]error, 1)
 	srv := start(t, func(app *bites.App) {
-		app.Get("/slow", func(ctx context.Context, _ Empty) (Empty, error) {
+		app.Public().Get("/slow", func(ctx context.Context, _ Empty) (Empty, error) {
 			v := context.WithValue(ctx, ctxKey{}, 1)
 			c, cancel := context.WithCancel(v)
 			defer cancel()
@@ -63,7 +63,7 @@ func TestCauseReportsADerivedContextsOwnCauseAndIsContextCauseElsewhere(t *testi
 func TestAHandlerThatTimesOutUnderADerivedDeadlineSeesDeadlineExceeded(t *testing.T) {
 	got := make(chan error, 1)
 	srv := start(t, func(app *bites.App) {
-		app.Get("/d", func(ctx context.Context, _ Empty) (Empty, error) {
+		app.Public().Get("/d", func(ctx context.Context, _ Empty) (Empty, error) {
 			c, cancel := context.WithTimeout(ctx, time.Millisecond)
 			defer cancel()
 			<-c.Done()

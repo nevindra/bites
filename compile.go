@@ -1,11 +1,14 @@
 package bites
 
 import (
+	"fmt"
 	"maps"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"github.com/nevindra/bites/internal/jsoncodec"
 	"github.com/nevindra/bites/internal/wire"
@@ -31,13 +34,16 @@ const (
 	secCookie
 	secForm      // the fields of a Form section with no file, read as a urlencoded body (ADR 0044)
 	secMultipart // the fields and files of a Form section that holds a file, read as multipart (ADR 0044)
+
+	secNone secKind = 255 // a field with no source tag
 )
 
 var secNames = [...]string{"path", "query", "header", "cookie", "body", "body"}
 
-// textField is one field of a Path, Query, Header or Cookie section.
+// textField is one text value of an Input (a field tagged path, query, header or cookie) or one
+// member of a Form.
 type textField struct {
-	goPath   string // GetUser.Query.Page, for messages
+	goPath   string // ListNotes.Limit, for messages
 	wire     string // the name a client uses
 	loc      string // query.page, the location in a 400
 	off      uintptr
@@ -49,12 +55,16 @@ type textField struct {
 	listOff  uintptr // where the slice header is, relative to the section
 	flagOff  uintptr // Opt[[]T]: the presence flag; valid when hasFlag
 	hasFlag  bool
-	csv      bool          // a CSV: one value split at commas, not repeated keys
-	items    *wire.Items   // a list: its type's Items bound (ADR 0021), nil when it has none
-	typ      reflect.Type  // the type the text holds, for the API description: the element's for an Opt, the slice for a list
-	file     *fileSpec     // a multipart Form: the field holds files, not text; dec is nil
-	ifMatch  bool          // an IfMatch: the If-Match header, which may be absent (ADR 0089)
-	hasDef   bool          // the section's Defaults names this field (ADR 0041)
+	csv      bool         // a CSV: one value split at commas, not repeated keys
+	items    *wire.Items  // a list: its type's Items bound (ADR 0021), nil when it has none
+	typ      reflect.Type // the type the text holds, for the API description: the element's for an Opt, the slice for a list
+	file     *fileSpec    // a multipart Form: the field holds files, not text; dec is nil
+	ifMatch  bool         // an IfMatch: the If-Match header, which may be absent (ADR 0089)
+	ft       reflect.Type // the field's Go type as declared: Opt[int], []string, a FormFile
+	rules    wire.FieldRules
+	hasEx    bool          // the field has an example tag, decoded into exVal at Registration
+	exVal    reflect.Value // the example decoded once at Registration, for the API description only
+	hasDef   bool          // the field has a default tag (ADR 0041)
 	def      string        // the default as a client would send it, decoded again on each request that omits the field
 	defVal   reflect.Value // the default decoded once at Registration, for the API description only
 	mapField               // a map in a Query: the members of a deepObject (ADR 0042); zero for any other field
@@ -63,13 +73,13 @@ type textField struct {
 type textSection struct {
 	maps    int // the Query's map fields (deepObject), counted and filled in two passes
 	kind    secKind
-	off     uintptr // of the section inside the Input
+	off     uintptr // of the section inside the Input: 0 for the text values of an Input, whose fields count from it; the Form field's for a Form
 	fields  []textField
 	byName  map[string]int // lower-cased for a header, as written otherwise
 	keys    []string       // byName's keys in field order, scanned instead of the map when few
 	lists   int
-	typ     reflect.Type // the section's struct, for the API description
-	goPath  string       // GetUser.Query, for messages
+	typ     reflect.Type // the struct the fields are read from: the Input, a Form's struct, a Provider's section
+	goPath  string       // GetUser, or GetUser.Form, for messages
 	pathMap []int        // Path: the field for each wildcard of the pattern, in pattern order
 	unknown bool         // Form: a field the type does not have is accepted (AcceptUnknownMembers)
 	strict  bool         // Query: a key the type does not have is a 400 (RejectUnknownQueryKeys)
@@ -108,11 +118,12 @@ type bodyPlan struct {
 	kind   bodyKind
 	off    uintptr
 	dec    *jsoncodec.Decoder
-	rawOff uintptr      // Raw[T]: where the exact bytes are kept
-	valOff uintptr      // Raw[T]: where the decoded value is
-	form   *textSection // a Form section: the fields, compiled like a query section
-	opt    bool         // Opt[T]: a request with no body leaves it unset (ADR 0044)
-	optOff uintptr      // Opt[T]: where its presence flag is
+	rawOff uintptr         // Raw[T]: where the exact bytes are kept
+	valOff uintptr         // Raw[T]: where the decoded value is
+	form   *textSection    // a Form section: the fields, compiled like a query section
+	opt    bool            // Opt[T]: a request with no body leaves it unset (ADR 0044)
+	optOff uintptr         // Opt[T]: where its presence flag is
+	rules  wire.FieldRules // the Body field's own rule tags, checked on the whole body and stated in the API document
 }
 
 // inputPlan is everything known about an Input at Registration.
@@ -121,7 +132,9 @@ type inputPlan struct {
 	body                        *bodyPlan
 	provs                       []provStep     // the Providers the route runs, in order; nil when none
 	validates                   bool           // the Input has a Validate() error (ADR 0021)
-	ifMatch                     []ifMatchField // the IfMatch fields of the Header section (ADR 0089); nil when none
+	ifMatch                     []ifMatchField // the IfMatch header fields (ADR 0089); nil when none
+	inT                         reflect.Type   // the Input type
+	spots                       []fieldSpot    // the fields Invalid may point to, when the Input has a Validate
 }
 
 // ifMatchField is where an IfMatch sits in the Input, and its name for a message.
@@ -134,11 +147,8 @@ type compiler struct {
 	a      *App
 	method string
 	inName string // GetUser
-	// inValidates is whether the Input has a Validate method, where a validator library may read
-	// the validate tags that are otherwise refused (refuseForeignTag).
-	inValidates bool
-	params      []string
-	cfg         routeConfig
+	params []string
+	cfg    routeConfig
 
 	provDefs []*providerDef // the Providers the route runs, in order, for the API document (ADR 0069)
 	provSecs []*textSection // the Header and Cookie sections the route's Providers read, for the API document (ADR 0023)
@@ -186,95 +196,137 @@ func patternParams(p string) []string {
 
 var bodyless = map[string]bool{"GET": true, "HEAD": true, "DELETE": true}
 
-// compileInput builds the plan for the Input type t of a route (ADR 0010).
+// compileInput builds the plan for the Input type t of a route (ADR 0010). An Input is a flat
+// struct: a field tagged path, query, header or cookie is a text value of that source, a field
+// named Body or Form is the request body, an embedded struct's fields join the Input with their
+// own tags, and any other field is filled by the Provider of its type. The text fields of one
+// source are gathered into one textSection whose offsets count from the Input, so the plan the
+// decoder reads has the shape the sections of earlier versions gave it, and nothing is read by
+// reflection per request (decisions D2).
 func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 	if t.Kind() == reflect.Pointer {
 		return nil, refusalf("the handler takes %s, a pointer; an Input is taken by value, because a pointer cannot say whether nil meant absent or null (use Opt[T] or Null[T] for a field)", t)
 	}
 	if t.Kind() != reflect.Struct {
-		return nil, refusalf("the handler's input must be a struct whose fields are the sections Path, Query, Header, Cookie, Form and Body, not %s", t)
+		return nil, refusalf("the handler's input must be a struct whose fields say where each value comes from (a path, query, header or cookie tag, a field named Body or Form, or a provided type), not %s", t)
 	}
 	c.inName = typeLabel(t)
-	c.inValidates = hasValidate(t)
-	if err := refuseMisplacedSectionRules(t, c.inName); err != nil {
-		return nil, err
-	}
-	fields, err := c.inputFields(t)
-	if err != nil {
+	if err := refuseRetiredInputMethods(t, c.inName); err != nil {
 		return nil, err
 	}
 	p := &inputPlan{}
 	var provided []providedField
 	var bodyAt string // the Body or Form field that read the body, for the refusal of a second one
-	for _, f := range fields {
-		where := c.inName + "." + f.Name
-		if !f.IsExported() {
-			return nil, refusalf("%s is unexported, so nothing can fill it", where)
+	sec := func(kind secKind) *textSection {
+		at := map[secKind]**textSection{secPath: &p.path, secQuery: &p.query, secHeader: &p.header, secCookie: &p.cookie}[kind]
+		if *at == nil {
+			*at = &textSection{kind: kind, byName: map[string]int{}, typ: t, goPath: c.inName}
 		}
-		switch f.Name {
-		case "Path", "Query", "Header", "Cookie", "Form", "Body":
-			if hasValidate(f.Type) {
-				return nil, refusalf("%s has a Validate method, but only the Input's Validate runs: move the checks to %s.Validate", where, c.inName)
+		return *at
+	}
+	var walk func(st reflect.Type, base uintptr, goPath string) error
+	walk = func(st reflect.Type, base uintptr, goPath string) error {
+		for i := range st.NumField() {
+			f := st.Field(i)
+			where := goPath + "." + f.Name
+			off := base + f.Offset
+			if f.Anonymous && f.Type.Kind() == reflect.Pointer && f.Type.Elem().Kind() == reflect.Struct && holdsSources(f.Type.Elem()) {
+				return refusalf("%s is an embedded pointer, which cannot be inlined; embed the struct by value", where)
 			}
-		}
-		switch f.Name {
-		case "Path", "Query", "Header", "Cookie":
-			kind := map[string]secKind{"Path": secPath, "Query": secQuery, "Header": secHeader, "Cookie": secCookie}[f.Name]
-			if f.Type.Kind() == reflect.Pointer {
-				return nil, refusalf("%s is a pointer; a section is a struct taken by value, and a pointer cannot say whether nil meant absent or null", where)
-			}
-			if f.Type.Kind() != reflect.Struct {
-				return nil, refusalf("%s must be a struct, not %s", where, f.Type)
-			}
-			s, err := c.section(kind, where, f.Type, f.Offset)
-			if err != nil {
-				return nil, err
-			}
-			switch kind {
-			case secPath:
-				p.path = s
-			case secQuery:
-				p.query = s
-			case secHeader:
-				p.header = s
-				for _, tf := range s.fields {
-					if tf.ifMatch {
-						p.ifMatch = append(p.ifMatch, ifMatchField{off: s.off + tf.off, goPath: tf.goPath})
-					}
+			if f.Anonymous && f.Type.Kind() == reflect.Struct && holdsSources(f.Type) {
+				if f.Tag != "" {
+					return refusalf("%s is an embedded struct whose fields join the Input, so its own tag %s is read by nothing: drop it, and tag the fields inside", where, "`"+string(f.Tag)+"`")
 				}
-			default:
-				p.cookie = s
+				if err := walk(f.Type, off, where); err != nil {
+					return err
+				}
+				continue
 			}
-		case "Body", "Form":
-			if bodyAt != "" {
-				return nil, refusalf("%s has both %s and %s, and a request has one body: keep Form for a form (urlencoded, or multipart when it holds a file), or Body for JSON, Raw[T], []byte, Upload or BodyReader", c.inName, bodyAt, where)
+			if !f.IsExported() {
+				return refusalf("%s is unexported, so nothing can fill it", where)
 			}
-			bodyAt = where
-			if bodyless[c.method] {
-				return nil, refusalf("%s is a %s section, but a %s route has no request body", where, f.Name, c.method)
-			}
-			var b *bodyPlan
-			var err error
-			if f.Name == "Form" {
-				b, err = c.formSection(where, f.Type, f.Offset)
-			} else {
-				b, err = c.body(where, f.Type, f.Offset)
-			}
+			src, err := inputTag(where, f)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			if b.kind == bodyReader && !c.cfg.maxBodySet {
-				return nil, refusalf("%s is a BodyReader, but the route has no MaxBody: how much a route may receive is the application's decision (a part wants 8 MiB, a video 2 GiB), so there is no default; give MaxBody(n) to the route or to a group above it", where)
+			switch {
+			case src.kind != secNone:
+				s := sec(src.kind)
+				tf, err := c.taggedField(src, where, f, off)
+				if err != nil {
+					return err
+				}
+				if err := s.add(tf, where); err != nil {
+					return err
+				}
+				if src.kind == secHeader && tf.ifMatch {
+					p.ifMatch = append(p.ifMatch, ifMatchField{off: tf.off, goPath: tf.goPath})
+				}
+			case f.Name == "Body" || f.Name == "Form":
+				if hasValidate(f.Type) {
+					return refusalf("%s has a Validate method, but only the Input's Validate runs: move the checks to (*%s).Validate", where, c.inName)
+				}
+				if bodyAt != "" {
+					return refusalf("%s has both %s and %s, and a request has one body: keep Form for a form (urlencoded, or multipart when it holds a file), or Body for JSON, Raw[T], []byte, Upload or BodyReader", c.inName, bodyAt, where)
+				}
+				bodyAt = where
+				if bodyless[c.method] {
+					return refusalf("%s is the request body, but a %s route has no request body", where, c.method)
+				}
+				var bodyRules wire.FieldRules
+				if f.Name != "Form" {
+					// The Body field's own tags are the rules of the whole body (Body []Item `validate:"max=100"`).
+					r, err := wire.ParseFieldRules(f, wire.PlaceBody)
+					if err != nil {
+						return refusalf("%s: %v", where, err)
+					}
+					switch {
+					case r.ReadOnly:
+						return refusalf("%s: readonly marks a member only the server sends, and the Body is what the client sends: drop readonly", where)
+					case r.HasExample:
+						return refusalf("%s: the whole Body has no example tag: give its members example tags, which the API document states beside each", where)
+					}
+					bodyRules = r
+				}
+				var b *bodyPlan
+				if f.Name == "Form" {
+					b, err = c.formSection(where, f.Type, off)
+				} else {
+					b, err = c.body(where, f.Type, off, &bodyRules)
+				}
+				if err != nil {
+					return err
+				}
+				b.rules = bodyRules
+				if b.kind == bodyReader && !c.cfg.maxBodySet {
+					return refusalf("%s is a BodyReader, but the route has no MaxBody: how much a route may receive is the application's decision (a part wants 8 MiB, a video 2 GiB), so there is no default; give MaxBody(n) to the route or to a group above it", where)
+				}
+				if b.kind == bodyUpload && !c.cfg.maxBodySet {
+					return refusalf("%s is an Upload, but the route has no MaxBody: how much a route may receive is the application's decision (an avatar wants 2 MiB, a video 2 GiB), so there is no default; give MaxBody(n) to the route or to a group above it", where)
+				}
+				if c.cfg.decodersSet && (b.kind == bodyReader || b.kind == bodyUpload || b.kind == bodyMultipart) {
+					return refusalf("%s is read as a stream, which the framework does not decode, but the route is given Decompress: a compressed multipart Form, Upload or BodyReader body is not supported, so drop Decompress from this route (an app-wide Options.Decompression leaves such a route alone)", where)
+				}
+				p.body = b
+			case isRetiredSection(f):
+				return refusalf("%s", c.retiredSection(where, f))
+			case (f.Type == uploadType || f.Type == bodyReaderType) && c.providerOf(f.Type) == nil:
+				return refusalf("%s has type %s, which reads the request body, but only the field named Body is the body: rename it Body", where, typeLabel(f.Type))
+			default:
+				if c.providerOf(f.Type) == nil && !c.optOfProvided(f.Type) {
+					return refusalf("%s has no source: give it a path, query, header or cookie tag, name it Body or Form, or provide its type %s with app.Provide", where, typeLabel(f.Type))
+				}
+				provided = append(provided, providedField{goPath: where, t: f.Type, off: off})
 			}
-			if b.kind == bodyUpload && !c.cfg.maxBodySet {
-				return nil, refusalf("%s is an Upload, but the route has no MaxBody: how much a route may receive is the application's decision (an avatar wants 2 MiB, a video 2 GiB), so there is no default; give MaxBody(n) to the route or to a group above it", where)
-			}
-			if c.cfg.decodersSet && (b.kind == bodyReader || b.kind == bodyUpload || b.kind == bodyMultipart) {
-				return nil, refusalf("%s is read as a stream, which the framework does not decode, but the route is given Decompress: a compressed multipart Form, Upload or BodyReader body is not supported, so drop Decompress from this route (an app-wide WithDecompression leaves such a route alone)", where)
-			}
-			p.body = b
-		default:
-			provided = append(provided, providedField{goPath: where, t: f.Type, off: f.Offset})
+		}
+		return nil
+	}
+	if err := walk(t, 0, c.inName); err != nil {
+		return nil, err
+	}
+	for _, s := range []*textSection{p.path, p.query, p.header, p.cookie} {
+		if s != nil && len(s.fields) > maxSectionFields {
+			return nil, refusalf("%s has more than %d %s fields", c.inName, maxSectionFields, secNames[s.kind])
 		}
 	}
 	if c.cfg.signer != nil {
@@ -284,15 +336,15 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 				_, inQuery = p.query.byName[name]
 			}
 			if inQuery || slices.Contains(c.provQueryKeys, name) {
-				return nil, refusalf("%s: the route is given SignedBy, whose URL carries a query parameter %q of its own, and the Query section or a Provider also reads %q: rename that parameter, since the two would be one", c.inName, name, name)
+				return nil, refusalf("%s: the route is given SignedBy, whose URL carries a query parameter %q of its own, and a query field or a Provider also reads %q: rename that parameter, since the two would be one", c.inName, name, name)
 			}
 		}
 	}
 	if c.cfg.unknownQuery == queryReject || (c.cfg.unknownQuery == queryInherit && c.a.rejectUnknownQuery) {
 		if p.query == nil {
-			// A route without a Query section takes no query: an empty section makes the same
-			// check, so a misspelled key is no more welcome here than where it has neighbours.
-			p.query = &textSection{kind: secQuery, byName: map[string]int{}, typ: reflect.TypeFor[struct{}]()}
+			// A route without a query field takes no query: an empty section makes the same check,
+			// so a misspelled key is no more welcome here than where it has neighbours.
+			p.query = &textSection{kind: secQuery, byName: map[string]int{}, typ: t, goPath: c.inName}
 		}
 		p.query.strict = true
 	}
@@ -325,85 +377,172 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 		return nil, err
 	}
 	p.validates = v
+	p.inT = t
+	if v {
+		p.spots = c.spotsOf(p)
+	}
 	return p, nil
 }
 
-// inputFields is the fields of the Input t, with each embedded struct of sections replaced by its
-// sections, their offsets counted from the Input, so twenty routes can share one Path section by
-// embedding it. An embedded struct that holds no section is a field like any other (a type a
-// Provider gives); one that holds sections and other fields is refused, as is a section that two
-// embedded structs, or one and the Input, both give.
-func (c *compiler) inputFields(t reflect.Type) ([]reflect.StructField, error) {
-	var out []reflect.StructField
-	from := map[string]string{} // section name -> the struct that gave it
-	var walk func(t reflect.Type, off uintptr, label string) error
-	walk = func(t reflect.Type, off uintptr, label string) error {
+// optOfProvided reports whether t is an Opt of a type a Provider covers, which planProviders
+// answers with its own sentence.
+func (c *compiler) optOfProvided(t reflect.Type) bool {
+	k, elem, _, _ := wire.PresenceOf(t)
+	return k == wire.Optional && c.cfg.provIndex(elem) >= 0
+}
+
+// add appends tf to the section, refusing a second field with its wire name and keeping the
+// counts of lists and maps the decoder sizes its run by.
+func (s *textSection) add(tf textField, where string) error {
+	key := tf.wire
+	if s.kind == secHeader {
+		key = strings.ToLower(key)
+	}
+	if prev, dup := s.byName[key]; dup {
+		return refusalf("%s and %s both have the wire name %q", s.fields[prev].goPath, where, tf.wire)
+	}
+	holder := "an Input can hold at most %d " + secNames[s.kind]
+	if s.kind == secForm || s.kind == secMultipart {
+		holder = "a Form can hold at most %d"
+	}
+	if tf.list >= 0 {
+		if s.lists == maxLists {
+			return refusalf("%s: "+holder+" lists", where, maxLists)
+		}
+		tf.list = s.lists
+		s.lists++
+	}
+	if tf.mapT != nil {
+		if s.maps == maxMaps {
+			return refusalf("%s: an Input can hold at most %d query maps", where, maxMaps)
+		}
+		tf.mapIdx = s.maps
+		s.maps++
+	}
+	if len(s.fields) == maxSectionFields {
+		return refusalf("%s: "+holder+" fields", where, maxSectionFields)
+	}
+	s.byName[key] = len(s.fields)
+	s.keys = append(s.keys, key)
+	s.fields = append(s.fields, tf)
+	return nil
+}
+
+// taggedField compiles one field with a source tag: its rule tags are parsed by
+// wire.ParseFieldRules for the field's place, and its decoder checks them.
+func (c *compiler) taggedField(src sourceTag, where string, f reflect.StructField, off uintptr) (textField, error) {
+	place := map[secKind]wire.FieldPlace{secPath: wire.PlacePath, secQuery: wire.PlaceQuery, secHeader: wire.PlaceHeader, secCookie: wire.PlaceCookie}[src.kind]
+	if _, ok := f.Tag.Lookup(wire.TagDefault); ok && src.kind == secPath {
+		return textField{}, refusalf("%s has a default, but a path parameter is always present", where)
+	}
+	rules, err := wire.ParseFieldRules(f, place)
+	if err != nil {
+		return textField{}, refusalf("%s: %v", where, err)
+	}
+	return c.textField(src.kind, where, f.Type, off, src.name, &rules, src.comma)
+}
+
+// holdsSources reports whether the struct t, embedded in an Input, holds what an Input reads: a
+// field with a source tag, a field named Body or Form, or a section of an earlier version (which
+// compileInput then refuses with the tags to write), directly or through its own embedded structs.
+// An embedded struct that holds none of these is a provided type like any other field.
+func holdsSources(t reflect.Type) bool {
+	if k, _, _, _ := wire.PresenceOf(t); k != wire.None {
+		return false
+	}
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if f.Name == "Body" || f.Name == "Form" || isRetiredSection(f) {
+			return true
+		}
+		for _, k := range sourceKeys {
+			if _, ok := f.Tag.Lookup(k); ok {
+				return true
+			}
+		}
+		if f.Anonymous && f.Type.Kind() == reflect.Struct && holdsSources(f.Type) {
+			return true
+		}
+	}
+	return false
+}
+
+// isRetiredSection reports whether f is a section of an earlier version: an untagged struct field
+// named Path, Query, Header or Cookie.
+func isRetiredSection(f reflect.StructField) bool {
+	switch f.Name {
+	case "Path", "Query", "Header", "Cookie":
+	default:
+		return false
+	}
+	if f.Tag != "" {
+		return false
+	}
+	t := f.Type
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t.Kind() == reflect.Struct
+}
+
+// retiredSection is the refusal of a Path, Query, Header or Cookie section, which earlier versions
+// read: it lists the fields to write in its place, each with the tag that gives the name a client
+// sent before.
+func (c *compiler) retiredSection(where string, f reflect.StructField) string {
+	key := strings.ToLower(f.Name)
+	t := f.Type
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	names := declaredMap(t, wireNamesOf)
+	var lines []string
+	var each func(t reflect.Type)
+	each = func(t reflect.Type) {
 		for i := range t.NumField() {
-			f := t.Field(i)
-			if f.Anonymous && f.Type.Kind() == reflect.Struct {
-				if has, other := sectionsOf(f.Type); has {
-					inner := typeLabel(f.Type)
-					if other != "" {
-						return refusalf("%s embeds %s, which holds sections and also %s, which is not one: an embedded struct of an Input holds only sections (Path, Query, Header, Cookie, Form, Body); give %s to %s itself", c.inName, inner, other, other, c.inName)
-					}
-					if err := walk(f.Type, off+f.Offset, inner); err != nil {
-						return err
-					}
+			sf := t.Field(i)
+			if sf.Anonymous && sf.Type.Kind() == reflect.Struct {
+				if k, _, _, _ := wire.PresenceOf(sf.Type); k == wire.None {
+					each(sf.Type)
 					continue
 				}
 			}
-			if isSectionName(f.Name) {
-				if prev, ok := from[f.Name]; ok {
-					return refusalf("%s gets a %s section from both %s and %s, and Go would read one and hide the other: keep one", c.inName, f.Name, prev, label)
-				}
-				from[f.Name] = label
+			name, ok := names[sf.Name]
+			switch {
+			case ok:
+			case key == "header":
+				name = wire.HeaderName(sf.Name)
+			default:
+				name = c.a.naming(sf.Name)
 			}
-			f.Offset += off
-			out = append(out, f)
-		}
-		return nil
-	}
-	if err := walk(t, 0, c.inName); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func isSectionName(n string) bool {
-	return n == "Path" || n == "Query" || n == "Header" || n == "Cookie" || n == "Form" || n == "Body"
-}
-
-// sectionsOf reports whether the struct t holds a section, through its own embedded structs too,
-// and the name of a field it holds that is not one.
-func sectionsOf(t reflect.Type) (has bool, other string) {
-	for i := range t.NumField() {
-		f := t.Field(i)
-		switch {
-		case isSectionName(f.Name):
-			has = true
-		case f.Anonymous && f.Type.Kind() == reflect.Struct:
-			h, o := sectionsOf(f.Type)
-			has = has || h
-			if o != "" && other == "" {
-				other = o
-			}
-			if !h && other == "" {
-				other = f.Name
-			}
-		case other == "":
-			other = f.Name
+			lines = append(lines, fmt.Sprintf("%s %s `%s:%q`", sf.Name, sourceType(sf.Type), key, name))
 		}
 	}
-	return has, other
+	each(t)
+	return fmt.Sprintf("%s is a %s section, which bites no longer reads: a field says where it comes from with its own tag, so write the fields on %s itself (or on a struct it embeds, to share them): %s; and read them as in.%s, not in.%s.%s", where, f.Name, c.inName, strings.Join(lines, "; "), firstField(t), f.Name, firstField(t))
 }
 
-// matchPattern checks the Path section against the pattern's wildcards, both ways (ADR 0007):
-// a {name} with no field would run the handler with a zero, and a field with no {name} would
-// never be filled.
+// importPath matches the import path before a package name in a type's string, which Go source
+// never writes: "bites.Opt[github.com/nevindra/bites/modules/pg.Cursor]" holds one.
+var importPath = regexp.MustCompile(`[\w.\-]+(?:/[\w.\-]+)*/`)
+
+// sourceType is t as it is written in Go source, each type named by its package name alone.
+func sourceType(t reflect.Type) string { return importPath.ReplaceAllString(t.String(), "") }
+
+// firstField is the name of the first field of t, for an example in a refusal.
+func firstField(t reflect.Type) string {
+	if t.NumField() == 0 {
+		return "X"
+	}
+	return t.Field(0).Name
+}
+
+// matchPattern checks the path fields against the pattern's wildcards, both ways (ADR 0007): a
+// {name} with no field would run the handler with a zero, and a field with no {name} would never
+// be filled.
 func (c *compiler) matchPattern(p *inputPlan) error {
 	if p.path == nil {
 		if len(c.params) > 0 {
-			return refusalf("the pattern has {%s}, but %s has no Path section", c.params[0], c.inName)
+			return refusalf("the pattern has {%s}, but %s has no field tagged path:%q: add one, as %s string `path:%q`", c.params[0], c.inName, c.params[0], exportedName(c.params[0]), c.params[0])
 		}
 		return nil
 	}
@@ -412,22 +551,42 @@ func (c *compiler) matchPattern(p *inputPlan) error {
 	for pi, name := range c.params {
 		idx, ok := s.byName[name]
 		if !ok {
-			return refusalf("the pattern has {%s}, but %s.Path has no field for it", name, c.inName)
+			return refusalf("the pattern has {%s}, but %s has no field tagged path:%q: add one, as %s string `path:%q`", name, c.inName, name, exportedName(name), name)
 		}
 		s.pathMap[pi] = idx
 	}
 	for _, f := range s.fields {
-		found := false
-		for _, name := range c.params {
-			if name == f.wire {
-				found = true
-			}
-		}
-		if !found {
-			return refusalf("%s has no {%s} in the pattern", f.goPath, f.wire)
+		if !slices.Contains(c.params, f.wire) {
+			return refusalf("%s is tagged path:%q, but the pattern has no {%s}: add the wildcard to the pattern, or read the value from the query", f.goPath, f.wire, f.wire)
 		}
 	}
 	return nil
+}
+
+// exportedName is a Go field name for a wire name, for an example in a refusal: room_id is RoomID.
+func exportedName(wireName string) string {
+	var b strings.Builder
+	up := true
+	for _, r := range wireName {
+		if r == '_' || r == '-' || r == '.' {
+			up = true
+			continue
+		}
+		if up {
+			b.WriteString(strings.ToUpper(string(r)))
+			up = false
+			continue
+		}
+		b.WriteRune(r)
+	}
+	s := b.String()
+	if strings.HasSuffix(s, "Id") {
+		s = strings.TrimSuffix(s, "Id") + "ID"
+	}
+	if s == "" {
+		return "Value"
+	}
+	return s
 }
 
 type wireNamer interface{ WireNames() map[string]string }
@@ -478,14 +637,35 @@ func checkWireNames(t reflect.Type, names map[string]string, goPath string) erro
 	return nil
 }
 
-// section compiles one text section: Path, Query, Header or Cookie (ADR 0042). Each struct in it,
-// the section's own and every embedded one, may rename its own fields with WireNames, and a
-// struct's names win over those of the structs it embeds: the outer struct is the route's view.
+// fieldPlace is where a field of a section of kind sits, for its rule tags.
+func fieldPlace(kind secKind) wire.FieldPlace {
+	switch kind {
+	case secPath:
+		return wire.PlacePath
+	case secQuery:
+		return wire.PlaceQuery
+	case secHeader:
+		return wire.PlaceHeader
+	case secCookie:
+		return wire.PlaceCookie
+	}
+	return wire.PlaceForm
+}
+
+// section compiles a struct whose fields are text values of one kind: the members of a Form
+// (ADR 0044), named by a form tag or the naming policy, with their rule tags; or a Provider's
+// Header, Query or Cookie section (ADR 0023), whose fields are named by the naming policy or a
+// WireNames method and may have a Defaults method. Embedded structs are inlined. Offsets count
+// from t, and the section's off is where t sits in the Input.
 func (c *compiler) section(kind secKind, goPath string, t reflect.Type, off uintptr) (*textSection, error) {
+	form := kind == secForm || kind == secMultipart
 	s := &textSection{kind: kind, off: off, byName: map[string]int{}, typ: t, goPath: goPath}
-	override := declaredMap(t, wireNamesOf)
-	if err := checkWireNames(t, override, goPath); err != nil {
-		return nil, err
+	var override map[string]string
+	if !form {
+		override = declaredMap(t, wireNamesOf)
+		if err := checkWireNames(t, override, goPath); err != nil {
+			return nil, err
+		}
 	}
 	var walk func(t reflect.Type, base uintptr, goPath string, override map[string]string) error
 	walk = func(t reflect.Type, base uintptr, goPath string, override map[string]string) error {
@@ -495,17 +675,20 @@ func (c *compiler) section(kind secKind, goPath string, t reflect.Type, off uint
 			if f.Anonymous && f.Type.Kind() == reflect.Pointer {
 				return refusalf("%s is an embedded pointer, which cannot be inlined; embed the struct by value", fpath)
 			}
-			if f.Anonymous && f.Type.Kind() == reflect.Struct {
+			if f.Anonymous && f.Type.Kind() == reflect.Struct && !isFormFileType(f.Type) {
 				if k, _, _, _ := wire.PresenceOf(f.Type); k == wire.None {
-					inner := declaredMap(f.Type, wireNamesOf)
-					if err := checkWireNames(f.Type, inner, fpath); err != nil {
-						return err
+					var merged map[string]string
+					if !form {
+						inner := declaredMap(f.Type, wireNamesOf)
+						if err := checkWireNames(f.Type, inner, fpath); err != nil {
+							return err
+						}
+						merged = maps.Clone(inner)
+						if merged == nil {
+							merged = map[string]string{}
+						}
+						maps.Copy(merged, override)
 					}
-					merged := maps.Clone(inner)
-					if merged == nil {
-						merged = map[string]string{}
-					}
-					maps.Copy(merged, override)
 					if err := walk(f.Type, base+f.Offset, fpath, merged); err != nil {
 						return err
 					}
@@ -515,62 +698,65 @@ func (c *compiler) section(kind secKind, goPath string, t reflect.Type, off uint
 			if !f.IsExported() {
 				return refusalf("%s is unexported, so nothing can fill it", fpath)
 			}
-			if err := c.refuseForeignTag(fpath, f.Tag); err != nil {
-				return err
-			}
-			name, ok := override[f.Name]
-			switch {
-			case ok:
-			case kind == secHeader:
-				name = wire.HeaderName(f.Name)
-			default:
-				name = c.a.naming(f.Name)
+			var name string
+			var rules wire.FieldRules
+			if form {
+				n, err := c.formMemberName(fpath, f)
+				if err != nil {
+					return err
+				}
+				name = n
+				place := wire.PlaceForm
+				if kind == secMultipart && holdsFile(f.Type, map[reflect.Type]bool{}) {
+					place = wire.PlaceFile
+					if err := refuseWrappedFile(fpath, f.Type); err != nil {
+						return err
+					}
+					if !fileShapeOK(f.Type) {
+						return badFileShape(fpath, f.Type)
+					}
+				}
+				if rules, err = wire.ParseFieldRules(f, place); err != nil {
+					return refusalf("%s: %v", fpath, err)
+				}
+			} else {
+				if err := refuseProviderTag(fpath, kind, f.Tag); err != nil {
+					return err
+				}
+				var err error
+				if rules, err = wire.ParseFieldRules(f, fieldPlace(kind)); err != nil {
+					return refusalf("%s: %v", fpath, err)
+				}
+				n, ok := override[f.Name]
+				switch {
+				case ok:
+				case kind == secHeader:
+					n = wire.HeaderName(f.Name)
+				default:
+					n = c.a.naming(f.Name)
+				}
+				name = n
 			}
 			if err := refuseJSONRename(fpath, kind, f.Tag, name); err != nil {
 				return err
 			}
-			tf, err := c.textField(kind, fpath, f.Type, base+f.Offset, name)
+			tf, err := c.textField(kind, fpath, f.Type, base+f.Offset, name, &rules, false)
 			if err != nil {
 				return err
 			}
-			key := name
-			if kind == secHeader {
-				key = strings.ToLower(name)
+			if err := s.add(tf, fpath); err != nil {
+				return err
 			}
-			if prev, dup := s.byName[key]; dup {
-				return refusalf("%s and %s both have the wire name %q", s.fields[prev].goPath, fpath, name)
-			}
-			if tf.list >= 0 {
-				if s.lists == maxLists && kind == secMultipart {
-					return refusalf("%s has more than %d lists", fpath, maxLists)
-				}
-				if s.lists == maxLists {
-					return refusalf("%s: a section can hold at most %d lists", goPath, maxLists)
-				}
-				tf.list = s.lists
-				s.lists++
-			}
-			if tf.mapT != nil {
-				if s.maps == maxMaps {
-					return refusalf("%s: a Query can hold at most %d maps", goPath, maxMaps)
-				}
-				tf.mapIdx = s.maps
-				s.maps++
-			}
-			if len(s.fields) == maxSectionFields {
-				return refusalf("%s has more than %d fields", goPath, maxSectionFields)
-			}
-			s.byName[key] = len(s.fields)
-			s.keys = append(s.keys, key)
-			s.fields = append(s.fields, tf)
 		}
 		return nil
 	}
 	if err := walk(t, 0, goPath, override); err != nil {
 		return nil, err
 	}
-	if err := sectionDefaults(s); err != nil {
-		return nil, err
+	if !form {
+		if err := sectionDefaults(s); err != nil {
+			return nil, err
+		}
 	}
 	return s, nil
 }
@@ -699,20 +885,35 @@ func refuseBodyDefaults(goPath string, t reflect.Type, seen map[reflect.Type]boo
 	return nil
 }
 
-// textField reads one field's type. A scalar is decoded by wire.CompileText; a slice is filled
-// from repeated keys, with its element compiled the same way (ADR 0042).
-func (c *compiler) textField(kind secKind, fpath string, t reflect.Type, off uintptr, name string) (textField, error) {
-	tf := textField{goPath: fpath, wire: name, off: off, list: -1, required: true}
+// textField reads one field's type and its rules. A scalar is decoded by wire.CompileTextRules,
+// which also checks the field's rules; a slice is filled from repeated keys, or from one
+// comma-separated value when comma is set (a query tag's ",comma"), with its element compiled the
+// same way (ADR 0042). rules is the field's parsed rule tags, never nil.
+func (c *compiler) textField(kind secKind, fpath string, t reflect.Type, off uintptr, name string, rules *wire.FieldRules, comma bool) (textField, error) {
+	tf, err := c.textValue(kind, fpath, t, off, name, rules, comma)
+	if err != nil {
+		return tf, err
+	}
+	if err := c.fieldTexts(kind, &tf); err != nil {
+		return tf, err
+	}
+	return tf, nil
+}
+
+func (c *compiler) textValue(kind secKind, fpath string, t reflect.Type, off uintptr, name string, rules *wire.FieldRules, comma bool) (textField, error) {
+	tf := textField{goPath: fpath, wire: name, off: off, list: -1, required: true, ft: t, rules: *rules}
 	tf.loc = secNames[kind] + "." + name
 	if kind == secMultipart {
 		if ft, ok, err := c.fileField(tf, t, off); ok {
 			return ft, err
 		}
 	} else if holdsFile(t, map[reflect.Type]bool{}) {
-		where := map[secKind]string{secPath: "Path", secQuery: "Query", secHeader: "Header", secCookie: "Cookie", secForm: "Form"}[kind]
-		return tf, refusalf("%s is a FormFile in a %s; a file is a part of a multipart body, so move the field to the Input's Form section", fpath, where)
+		return tf, refusalf("%s is a FormFile outside a Form; a file is a part of a multipart body, so make it a member of the Input's Form field", fpath)
 	}
 	if t == ifMatchType {
+		if !rules.IsZero() {
+			return tf, refusalf("%s is an IfMatch, which the framework parses and the handler checks with Check; it takes no rule tag", fpath)
+		}
 		return c.ifMatchField(kind, tf, name)
 	}
 	pk, elem, vOff, fOff := wire.PresenceOf(t)
@@ -725,7 +926,7 @@ func (c *compiler) textField(kind secKind, fpath string, t reflect.Type, off uin
 			return tf, refusalf("%s is an Opt of IfMatch, but an IfMatch is already absent when the request sent no If-Match: make the field an IfMatch and ask Present() in the handler", fpath)
 		}
 		if k, _, _, _ := wire.PresenceOf(elem); k != wire.None {
-			return tf, refusalf("%s: an Opt of %s is not allowed in a text section; text has no null", fpath, typeLabel(elem))
+			return tf, refusalf("%s: an Opt of %s is not allowed in a text value; text has no null", fpath, typeLabel(elem))
 		}
 		tf.required = false
 		inner = elem
@@ -733,12 +934,16 @@ func (c *compiler) textField(kind secKind, fpath string, t reflect.Type, off uin
 	if kind == secPath && pk == wire.Optional {
 		return tf, refusalf("%s is an Opt, but a path parameter is always present", fpath)
 	}
+	if err := wire.RuleMethodRefusal(inner); err != nil {
+		return tf, refusalf("%s: %v", fpath, err)
+	}
 	if inner.Kind() == reflect.Map && !implementsText(inner) {
 		return c.mapFieldOf(kind, tf, inner, pk, off, vOff, fOff)
 	}
-	if csv, err := wire.CSVOf(inner); err != nil {
-		return tf, refusalf("%s: %v", fpath, err)
-	} else if csv && !implementsText(inner) {
+	if comma {
+		if inner.Kind() != reflect.Slice || implementsText(inner) {
+			return tf, refusalf("%s is tagged ,comma, which reads one comma-separated value into a slice, but it is a %s: make it a slice, or drop ,comma", fpath, typeLabel(inner))
+		}
 		return c.csvField(kind, tf, inner, pk, off, vOff, fOff)
 	}
 	if inner.Kind() == reflect.Slice && !implementsText(inner) {
@@ -752,21 +957,12 @@ func (c *compiler) textField(kind secKind, fpath string, t reflect.Type, off uin
 		if k, _, _, _ := wire.PresenceOf(et); k != wire.None {
 			return tf, refusalf("%s: a list element cannot be %s, absence means nothing there", fpath, typeLabel(et))
 		}
-		dec, err := wire.CompileTextWith(et, c.a.formats)
+		dec, err := wire.CompileTextRules(et, c.a.formats, rules.Elem)
 		if err != nil {
 			return tf, refusalf("%s: %v", fpath, err)
 		}
 		c.noteFormatless(et, fpath)
-		it, hasItems, err := wire.ItemsOf(inner)
-		if err != nil {
-			return tf, refusalf("%s: %v", fpath, err)
-		}
-		if hasItems {
-			tf.items = &it
-		}
-		if _, _, err := wire.MembersOf(inner); err != nil {
-			return tf, refusalf("%s: %v", fpath, err)
-		}
+		tf.items = rules.Items
 		tf.dec, tf.sliceT, tf.elemSize, tf.typ = dec, inner, et.Size(), inner
 		tf.list = 0 // assigned by the section
 		tf.listOff = off
@@ -775,7 +971,7 @@ func (c *compiler) textField(kind secKind, fpath string, t reflect.Type, off uin
 		}
 		return tf, nil
 	}
-	dec, err := wire.CompileTextWith(t, c.a.formats)
+	dec, err := wire.CompileTextRules(t, c.a.formats, rules)
 	if err != nil {
 		return tf, refusalf("%s: %v", fpath, err)
 	}
@@ -784,10 +980,65 @@ func (c *compiler) textField(kind secKind, fpath string, t reflect.Type, off uin
 	return tf, nil
 }
 
+// fieldTexts decodes a field's default and example tags with the field's own decoder, once, at
+// Registration (ADR 0041): a default its own type or rules refuse is refused here, and the same
+// decoder fills the field on every request that omits it.
+func (c *compiler) fieldTexts(kind secKind, f *textField) error {
+	r := &f.rules
+	if r.HasDefault {
+		switch {
+		case kind == secPath:
+			return refusalf("%s has a default, but a path parameter is always present", f.goPath)
+		case f.file != nil:
+			return refusalf("%s is a file and has a default: a file is sent or it is not, so make it an Opt[FormFile] when it may be missing", f.goPath)
+		case f.ifMatch:
+			return refusalf("%s is an IfMatch and has a default: an absent If-Match is what Present reports", f.goPath)
+		case f.mapT != nil:
+			return refusalf("%s is a map and has a default: a default would be one map shared by every request or a copy made for each, so a map has none", f.goPath)
+		case f.list >= 0 || f.csv:
+			return refusalf("%s is a list and has a default: a list default would be one slice shared by every request or a copy made for each, so a list has none", f.goPath)
+		case !f.required:
+			return refusalf("%s is an Opt and has a default: a default removes the absence an Opt exists to report, so make it a plain %s", f.goPath, typeLabel(f.typ))
+		}
+		v := reflect.New(f.typ)
+		if err := f.dec(v.UnsafePointer(), r.Default); err != nil {
+			return refusalf("%s has default:%q, which its own type or rules refuse: %v", f.goPath, r.Default, err)
+		}
+		f.hasDef, f.def, f.defVal, f.required = true, r.Default, v.Elem(), false
+	}
+	if r.HasExample {
+		switch {
+		case f.file != nil || f.ifMatch || f.mapT != nil:
+			return refusalf("%s has an example tag, but an example is written for a scalar or a list value only", f.goPath)
+		case f.list >= 0 || f.csv:
+			v := reflect.MakeSlice(f.sliceT, 0, 0)
+			for part := range strings.SplitSeq(r.Example, ",") {
+				e := reflect.New(f.sliceT.Elem())
+				if err := f.dec(e.UnsafePointer(), strings.TrimSpace(part)); err != nil {
+					return refusalf("%s has example:%q, which its own type or rules refuse: %v", f.goPath, r.Example, err)
+				}
+				v = reflect.Append(v, e.Elem())
+			}
+			f.hasEx, f.exVal = true, v
+		default:
+			v := reflect.New(f.ft)
+			if err := f.dec(v.UnsafePointer(), r.Example); err != nil {
+				return refusalf("%s has example:%q, which its own type or rules refuse: %v", f.goPath, r.Example, err)
+			}
+			ev := v.Elem()
+			if k, elem, vOff, _ := wire.PresenceOf(f.ft); k == wire.Optional {
+				ev = reflect.NewAt(elem, unsafe.Add(v.UnsafePointer(), vOff)).Elem()
+			}
+			f.hasEx, f.exVal = true, ev
+		}
+	}
+	return nil
+}
+
 // noteFormatless records a text field whose type is a uuid, or a ULID, of a package other than the standard
 // library's, which the core reads as a plain TextUnmarshaler: a value that does not decode is told
 // "expected a valid value" and the document says string with no format. The app says so once per
-// type when it starts, with the option that fixes it (WithTextFormat), since nothing else would.
+// type when it starts, with the option that fixes it (TextFormat), since nothing else would.
 func (c *compiler) noteFormatless(t reflect.Type, fpath string) {
 	uuidLike := t.Name() == "UUID" && t.PkgPath() != "uuid" && strings.Contains(t.PkgPath(), "uuid")
 	ulidLike := t.Name() == "ULID" && strings.Contains(t.PkgPath(), "ulid")
@@ -800,33 +1051,23 @@ func (c *compiler) noteFormatless(t reflect.Type, fpath string) {
 	c.a.formatless.LoadOrStore(t, c.method+" "+fpath)
 }
 
-// csvField compiles a comma-separated list (ADR 0042). It is decoded as one value, so it takes
-// the scalar path for presence and repeats (a second key is "sent more than once"); only its
-// storage is a list.
+// csvField compiles a comma-separated list, a field tagged query:"tags,comma" (ADR 0042). It is
+// decoded as one value, so it takes the scalar path for presence and repeats (a second key is
+// "sent more than once"); only its storage is a list.
 func (c *compiler) csvField(kind secKind, tf textField, t reflect.Type, pk wire.PresenceKind, off, vOff, fOff uintptr) (textField, error) {
 	if kind != secQuery && kind != secHeader {
-		where := map[secKind]string{secPath: "Path", secCookie: "Cookie", secForm: "Form", secMultipart: "Form"}[kind]
-		return tf, refusalf("%s is a comma-separated list, which only a Query or a Header section reads; a %s holds one value, and a repeated field is a plain []%s", tf.goPath, where, typeLabel(t.Elem()))
+		return tf, refusalf("%s is tagged ,comma, which only a query or a header value reads; a %s holds one value, and a repeated field is a plain []%s", tf.goPath, secNames[kind], typeLabel(t.Elem()))
 	}
 	et := t.Elem()
 	if k, _, _, _ := wire.PresenceOf(et); k != wire.None {
 		return tf, refusalf("%s: a list element cannot be %s, absence means nothing there", tf.goPath, typeLabel(et))
 	}
-	dec, err := wire.CompileTextWith(et, c.a.formats)
+	dec, err := wire.CompileTextRules(et, c.a.formats, tf.rules.Elem)
 	if err != nil {
 		return tf, refusalf("%s: %v", tf.goPath, err)
 	}
 	c.noteFormatless(et, tf.goPath)
-	it, hasItems, err := wire.ItemsOf(t)
-	if err != nil {
-		return tf, refusalf("%s: %v", tf.goPath, err)
-	}
-	if hasItems {
-		tf.items = &it
-	}
-	if _, _, err := wire.MembersOf(t); err != nil {
-		return tf, refusalf("%s: %v", tf.goPath, err)
-	}
+	tf.items = tf.rules.Items
 	tf.dec, tf.sliceT, tf.elemSize, tf.typ, tf.csv = dec, t, et.Size(), t, true
 	tf.listOff = off
 	if pk == wire.Optional {
@@ -835,41 +1076,36 @@ func (c *compiler) csvField(kind secKind, tf textField, t reflect.Type, pk wire.
 	return tf, nil
 }
 
-// mapFieldOf compiles a map in a Query, the members of a deepObject: `filter[name]=x&filter[age]=3`
+// mapFieldOf compiles a map in the query, the members of a deepObject: `filter[name]=x&filter[age]=3`
 // fills map[string]V (ADR 0042). The key is decoded by the key type's own text decoding, so a key type
 // with Values lists the keys that are allowed, and the value by V's, as any text value is.
 func (c *compiler) mapFieldOf(kind secKind, tf textField, t reflect.Type, pk wire.PresenceKind, off, vOff, fOff uintptr) (textField, error) {
 	if kind != secQuery {
-		where := map[secKind]string{secPath: "Path", secHeader: "Header", secCookie: "Cookie", secForm: "Form", secMultipart: "Form"}[kind]
-		return tf, refusalf("%s is a map, which only a Query section reads, as ?%s[key]=value; a %s holds one value for each name, so give each key its own field", tf.goPath, c.a.naming(lastName(tf.goPath)), where)
+		return tf, refusalf("%s is a map, which only a query value reads, as ?%s[key]=value; a %s holds one value for each name, so give each key its own field", tf.goPath, tf.wire, secNames[kind])
 	}
 	kt, vt := t.Key(), t.Elem()
 	if kt.Kind() != reflect.String {
-		return tf, refusalf("%s: the key of a map in a Query is a string, because it is the text a client writes in the brackets, and %s is not: use map[string]%s", tf.goPath, typeLabel(kt), typeLabel(vt))
+		return tf, refusalf("%s: the key of a query map is a string, because it is the text a client writes in the brackets, and %s is not: use map[string]%s", tf.goPath, typeLabel(kt), typeLabel(vt))
 	}
 	if k, _, _, _ := wire.PresenceOf(vt); k != wire.None {
 		return tf, refusalf("%s: a map value cannot be %s, absence means nothing there", tf.goPath, typeLabel(vt))
 	}
 	if k := vt.Kind(); (k == reflect.Slice || k == reflect.Array) && !implementsText(vt) {
-		return tf, refusalf("%s: a map in a Query holds one value for each key, and %s is a %s; a key sent twice is a 400, so there is no list under a key", tf.goPath, typeLabel(vt), k)
+		return tf, refusalf("%s: a query map holds one value for each key, and %s is a %s; a key sent twice is a 400, so there is no list under a key", tf.goPath, typeLabel(vt), k)
 	}
 	keyDec, err := wire.CompileTextWith(kt, c.a.formats)
 	if err != nil {
 		return tf, refusalf("%s: the key: %v", tf.goPath, err)
 	}
-	dec, err := wire.CompileTextWith(vt, c.a.formats)
+	dec, err := wire.CompileTextRules(vt, c.a.formats, tf.rules.Elem)
 	if err != nil {
 		return tf, refusalf("%s: %v", tf.goPath, err)
 	}
 	c.noteFormatless(vt, tf.goPath)
-	if _, _, err := wire.ItemsOf(t); err != nil {
-		return tf, refusalf("%s: %v", tf.goPath, err)
-	}
-	mem, has, err := wire.MembersOf(t)
-	if err != nil {
-		return tf, refusalf("%s: %v", tf.goPath, err)
-	}
-	if !has {
+	var mem wire.Members
+	if tf.rules.Members != nil {
+		mem = *tf.rules.Members
+	} else {
 		// The head is bounded already, but a client may fit a thousand short members in 8 KiB: the
 		// count is bounded by default, as every limit is (ADR 0024).
 		mem = wire.Members{Max: c.a.limits.MaxFields, Message: "must have at most " + strconv.Itoa(c.a.limits.MaxFields) + " members"}
@@ -914,11 +1150,14 @@ func isOwn(t reflect.Type, prefix string) bool {
 }
 
 // body compiles the Body section; its type decides how the request body is read (ADR 0044).
-func (c *compiler) body(goPath string, t reflect.Type, off uintptr) (*bodyPlan, error) {
+func (c *compiler) body(goPath string, t reflect.Type, off uintptr, rules *wire.FieldRules) (*bodyPlan, error) {
 	if o := findOneOf(t, map[reflect.Type]bool{}); o != nil {
 		return nil, refusalf("%s holds a %s; a OneOf is a handler's return type, not a request body", goPath, oneOfName(o))
 	}
 	opts := jsoncodec.Options{Formats: c.a.formats, JSONSchemas: c.a.jsonSchemas, Names: c.a.naming, AllowUnknown: c.cfg.unknown, MaxDepth: c.a.limits.MaxDepth}
+	if rules.Checks() {
+		opts.Rules = rules
+	}
 	compile := func(dt reflect.Type) (*jsoncodec.Decoder, error) {
 		if err := refuseBodyDefaults(goPath, dt, map[reflect.Type]bool{}); err != nil {
 			return nil, err
@@ -942,7 +1181,7 @@ func (c *compiler) body(goPath string, t reflect.Type, off uintptr) (*bodyPlan, 
 		default:
 			return nil, refusalf("%s is Opt[%s]; an Opt Body is a JSON body that may be absent, so it holds a struct, slice or map", goPath, typeLabel(elem))
 		}
-		b, err := c.body(goPath, elem, off+vOff)
+		b, err := c.body(goPath, elem, off+vOff, rules)
 		if err != nil {
 			return nil, err
 		}
@@ -971,7 +1210,7 @@ func (c *compiler) body(goPath string, t reflect.Type, off uintptr) (*bodyPlan, 
 		return &bodyPlan{kind: bodyRaw, off: off, dec: d, valOff: t.Field(0).Offset, rawOff: t.Field(1).Offset}, nil
 	}
 	if p := firstFile(goPath, t, map[reflect.Type]bool{}); p != "" {
-		return nil, refusalf("%s is a FormFile in a JSON body; a file is a part of a multipart body, so move the fields to a Form section of the Input, which is read as multipart/form-data when it holds a file", p)
+		return nil, refusalf("%s is a FormFile in a JSON body; a file is a part of a multipart body, so move the fields to the Input's Form field, which is read as multipart/form-data when it holds a file", p)
 	}
 	switch t.Kind() {
 	case reflect.Struct, reflect.Slice, reflect.Map, reflect.Array:

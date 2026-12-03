@@ -1,53 +1,54 @@
 # Routing
 
-**A route is a method and a pattern in the syntax of `http.ServeMux`, and the pattern's wildcards must match fields of the handler's Path section.**
+**A route is a method and a pattern in the syntax of `http.ServeMux`, and the pattern's wildcards must match `path` tagged fields of the handler's Input.**
 
-**Reference:** [`App`, `Group`](../reference/app.md) · **Design:** [Routing](../design/routing.md)
+**Reference:** [`App`, `Router`](../reference/app.md) · **Design:** [Routing](../design/routing.md)
 
 ## Writing a pattern
 
-**Patterns are written as `http.ServeMux` writes them, with the method given by the route method you call.** `app.Get("/users/{id}", h)` registers `GET /users/{id}`. A segment `{name}` matches one non-empty segment, `{name...}` matches the rest of the path (and may match nothing), and `{$}` anchors the end so that `/{$}` is the root alone ([ADR 0018](../adr/0018-the-router-follows-servemux-rules.md)).
+**Patterns are written as `http.ServeMux` writes them, with the method given by the route method you call.** `r.Get("/users/{id}", h)` on a [`Router`](../reference/app.md#router) registers `GET /users/{id}`. A Router comes from `app.Public()` (anyone may call) or `app.Require(policy)` (the [policy](./policies.md) runs first), so a route that states neither does not compile. A segment `{name}` matches one non-empty segment, `{name...}` matches the rest of the path (and may match nothing), and `{$}` anchors the end so that `/{$}` is the root alone ([ADR 0018](../adr/0018-the-router-follows-servemux-rules.md)).
 
 <!-- compiles: decls -->
 ```go
 type UserPath struct {
-	Path struct{ ID int64 }
+	ID int64 `path:"id"`
 }
 
 type FilePath struct {
-	Path struct{ Rest string } // {rest...}: everything after /files/
+	Rest string `path:"rest"` // {rest...}: everything after /files/
 }
 
 type Page struct{}
 
 func user(ctx context.Context, in UserPath) (string, error)   { return "user", nil }
 func me(ctx context.Context, in struct{}) (string, error)     { return "me", nil }
-func file(ctx context.Context, in FilePath) (string, error)   { return in.Path.Rest, nil }
+func file(ctx context.Context, in FilePath) (string, error)   { return in.Rest, nil }
 func root(ctx context.Context, in struct{}) (string, error)   { return "root", nil }
 func purge(ctx context.Context, in struct{}) (bites.NoContent, error) { return bites.NoContent{}, nil }
 ```
 
 <!-- compiles: body -->
 ```go
-app.Get("/{$}", root)            // the root only
-app.Get("/users/{id}", user)     // one segment
-app.Get("/users/me", me)         // more specific: wins over {id} for /users/me
-app.Get("/files/{rest...}", file) // the rest of the path, possibly empty
-app.Handle("PURGE", "/cache", purge) // any other method token
+r := app.Public()
+r.Get("/{$}", root)            // the root only
+r.Get("/users/{id}", user)     // one segment
+r.Get("/users/me", me)         // more specific: wins over {id} for /users/me
+r.Get("/files/{rest...}", file) // the rest of the path, possibly empty
+r.Handle("PURGE", "/cache", purge) // any other method token
 ```
 
-The methods are [`App.Get`](../reference/app.md#appget), [`App.Post`](../reference/app.md#apppost), [`App.Put`](../reference/app.md#appput), [`App.Patch`](../reference/app.md#apppatch), [`App.Delete`](../reference/app.md#appdelete), [`App.Head`](../reference/app.md#apphead) and [`App.Options`](../reference/app.md#appoptions). [`App.Handle`](../reference/app.md#apphandle) takes any method token as its first argument, for `PURGE`, `PROPFIND` and the like, and it registers a typed handler like the others. A typed route always has a method, so an empty one panics. A plain `http.Handler` is mounted with [`stdhttp.Mount`](./mounting-net-http.md), a [slow path](../adr/0019-plain-http-handlers-are-a-slow-path.md) that registers it once for each method it serves.
+The methods are [`Router.Get`](../reference/app.md#routerget), [`Router.Post`](../reference/app.md#routerpost), [`Router.Put`](../reference/app.md#routerput), [`Router.Patch`](../reference/app.md#routerpatch), [`Router.Delete`](../reference/app.md#routerdelete), [`Router.Head`](../reference/app.md#routerhead) and [`Router.Options`](../reference/app.md#routeroptions). [`Router.Handle`](../reference/app.md#routerhandle) takes any method token as its first argument, for `PURGE`, `PROPFIND` and the like, and it registers a typed handler like the others. A typed route always has a method, so an empty one panics. A plain `http.Handler` is mounted with [`stdhttp.Mount`](./mounting-net-http.md), a [slow path](../adr/0019-plain-http-handlers-are-a-slow-path.md) that registers it once for each method it serves.
 
 ## Matching a wildcard to a field
 
-**Each `{name}` in a pattern needs a Path field of the same wire name, and each Path field needs a wildcard.** The field `ID` has the wire name `id` and `ItemID` has `item_id`, so `/items/{item_id}` fits a field named `ItemID` ([ADR 0011](../adr/0011-one-naming-policy-for-wire-names.md), [Requests](./requests.md#wire-names)). A mismatch in either direction is refused at Registration, naming both:
+**Each `{name}` in a pattern needs a field tagged `path:"name"`, and each `path` field needs a wildcard.** The tag is the exact wire name, so `/items/{item_id}` fits ``ItemID int64 `path:"item_id"` `` ([ADR 0011](../adr/0011-one-naming-policy-for-wire-names.md), [Source tags](../reference/input.md#source-tags)). A mismatch in either direction is refused at Registration, naming both:
 
 ```text
-GET /users/{id}: the pattern has {id}, but UserPath.Path has no field for it
+GET /users/{id}: the pattern has {id}, but UserPath has no field tagged path:"id"
 	registered at main.go:21
 ```
 
-A path value is decoded by its type, so a Path field that is an `int64` answers a 400 naming `path.id` when the segment is not a number. Matching is on raw segments and decoding comes after, so `/files/a%2Fb` matches `/files/{name}` with `name` equal to `a/b`, and an encoded slash never splits a segment. A decoded `..` is only text: code that turns a parameter into a file path should go through an `os.Root` ([Files](./files.md)).
+A path value is decoded by its type, so a `path` field that is an `int64` answers a 400 naming `path.id` when the segment is not a number. Matching is on raw segments and decoding comes after, so `/files/a%2Fb` matches `/files/{name}` with `name` equal to `a/b`, and an encoded slash never splits a segment. A decoded `..` is only text: code that turns a parameter into a file path should go through an `os.Root` ([Files](./files.md)).
 
 ## What wins when two patterns match
 
@@ -86,45 +87,43 @@ Content-Type: application/problem+json
 {"title":"Method Not Allowed","status":405}
 ```
 
-A HEAD request to a GET route gets the same status and headers, including `Content-Length`, and no body. Register [`App.Head`](../reference/app.md#apphead) for the same path to answer HEAD yourself; it wins over the implicit one. `OPTIONS *` lists the methods the app serves.
+A HEAD request to a GET route gets the same status and headers, including `Content-Length`, and no body. Register [`Router.Head`](../reference/app.md#routerhead) for the same path to answer HEAD yourself; it wins over the implicit one. `OPTIONS *` lists the methods the app serves.
 
 ## Grouping routes
 
-**A group is a path prefix whose routes share options.** [`App.Group`](../reference/app.md#appgroup) takes a prefix that starts with a slash and does not end with one, and returns a [`Group`](../reference/app.md#group) with the same route methods. Groups nest, and their prefixes add up ([ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)). A group also takes a [`Tag`](../reference/openapi.md#tag), so the API document tags every operation of an area once ([the OpenAPI document](./openapi.md#describing-operations-and-fields)).
+**A group is a path prefix, and a Router made from another keeps everything the other has.** [`Router.Group`](../reference/policies.md#routergroup) takes a prefix that starts with a slash and does not end with one, and returns a [`Router`](../reference/app.md#router) with the same route methods. Groups nest, and their prefixes add up ([ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)). A Router is only closed further: a group keeps the policies of the Router it came from and adds its own with [`Require`](../reference/policies.md#routerrequire), and its middleware and Providers are added with `Use` and `Provide` ([Middleware](./middleware.md), [Providers](./providers.md)).
 
 <!-- compiles: decls -->
 ```go
 func listUsers(ctx context.Context, in struct{}) ([]string, error) { return nil, nil }
 
 func routes(app *bites.App, audit bites.Middleware) {
-	api := app.Group("/api", bites.MaxBody(64<<10))
+	api := app.Public().Group("/api")
 	api.Get("/ping", root) // GET /api/ping
 
-	admin := api.Group("/admin", bites.Use(audit), bites.MaxBody(1<<20))
-	admin.Get("/users", listUsers) // GET /api/admin/users, with audit and a 1 MiB limit
+	admin := api.Group("/admin")
+	admin.Use(audit)
+	admin.Get("/users", listUsers) // GET /api/admin/users, with audit
 }
 ```
 
-A group takes the same [`RouteOption`](../reference/app.md#routeoption) values as a route: [`MaxBody`](../reference/input.md#maxbody), [`BodyTimeout`](../reference/input.md#bodytimeout), [`AcceptUnknownMembers`](../reference/input.md#acceptunknownmembers), `Use` and `Provide`. A group's options apply to every route in it and in the groups nested in it, from the outermost group inward and then the route's own, so the innermost wins: a route's `MaxBody` beats its group's, and a nested group's beats its parent's. An option that cannot work, such as `MaxBody(0)`, panics when the group is made, even if the group has no route yet. Versioned APIs with different naming are separate apps; a `/v1` and `/v2` with one convention are two groups ([ADR 0011](../adr/0011-one-naming-policy-for-wire-names.md)).
-
-**Routes that share options but no prefix share an option made with [`Options`](../reference/app.md#options).** A group needs a prefix (`Group("")` and `Group("/")` are refused, since a group without one would be a second spelling of a bundle), so the pages of a site at `/`, `/login` and `/files` take one bundle instead, passed to each. The same holds for some routes of a group: the sign-in routes of `/api/v1` that alone need CSRF and a limiter are registered on the `/api/v1` group with one bundle passed to each:
+A group has no route options. What one route needs ([`MaxBody`](../reference/input.md#maxbody), [`BodyTimeout`](../reference/input.md#bodytimeout), [`AcceptUnknownMembers`](../reference/input.md#acceptunknownmembers), [`Tag`](../reference/openapi.md#tag)) is a [`RouteOption`](../reference/app.md#routeoption) given to the route, and routes that share some keep them in a variable and pass it to each. `Group("")` and `Group("/")` are refused, since a group without a prefix is only a second spelling of the Router it came from. Versioned APIs with different naming are separate apps; a `/v1` and `/v2` with one convention are two groups ([ADR 0011](../adr/0011-one-naming-policy-for-wire-names.md)).
 
 <!-- compiles: decls -->
 ```go
-func pages(app *bites.App, csrf, headers bites.Middleware) {
-	page := bites.Options(bites.Use(headers, csrf), bites.Tag("pages"))
-	app.Get("/", root, page)
-	app.Post("/login", root, page)
+func pages(app *bites.App) {
+	page := []bites.RouteOption{bites.Tag("pages")}
+	r := app.Public()
+	r.Get("/", root, page...)
+	r.Post("/login", root, page...)
 }
 ```
 
-A bundle is an option like any other: each member is applied in order, and a member's refusal names the route it was given to. `bites.Options` is this function, not [`App.Options`](../reference/app.md#appoptions), which registers a route for the `OPTIONS` method.
-
-Middleware and Providers can also be added with [`Group.Use`](../reference/app.md#groupuse), which must come before the group's first route or child group; a late call panics, naming the line that sealed the group. Using the option spelling (`bites.Use(audit)` above) cannot be late ([Middleware](./middleware.md), [Providers](./providers.md)).
+`Use` and `Provide` on a Router apply to its routes and to its groups', in any order relative to the routes: Registration is deferred, so a `Use` called after a route still wraps it. A route, a group, `Use` or `Provide` added after [`App.Check`](../reference/app.md#appcheck) panics.
 
 ## Listing the routes
 
-**`app.Routes()` returns every route registered so far, in the order it was registered**, as a `[]RouteInfo`: the same value [`UseEach`](./middleware.md#default-deny-a-middleware-built-for-each-route) is given for each route, so a startup check, a route table for the logs or a test that every route has a permission reads what the guard read. It includes routes mounted with `stdhttp.Mount`, WebSocket and Static routes, and the API document and the metrics page (marked `Builtin`); the paths of `WithHealth` are answered before routing and are not listed. The slice and each `Tags` are copies, so changing them changes nothing in the app. Call it after the last route is registered: called earlier, or from a `UseEach` function, it lists only the routes so far.
+**`app.Routes()` returns every route registered so far, in the order it was registered**, as a `[]RouteInfo`: the same value [`UseEach`](./middleware.md#default-deny-a-middleware-built-for-each-route) is given for each route, so a startup check, a route table for the logs or a test that every route has a permission reads what the guard read. It includes routes mounted with `stdhttp.Mount`, WebSocket and Static routes, and the API document and the metrics page (marked `Builtin`); the paths of `Options.Health` are answered before routing and are not listed. The slice and each `Tags` are copies, so changing them changes nothing in the app. Call it after the last route is registered: called earlier, or from a `UseEach` function, it lists only the routes so far.
 
 <!-- compiles: decls -->
 ```go
@@ -142,8 +141,8 @@ func printRoutes(app *bites.App) {
 <!-- compiles: decls -->
 ```go
 type GetNote struct {
-	Path  struct{ ID int64 }
-	Query struct{ Expand bites.Opt[bool] }
+	ID int64 `path:"id"`
+	Expand bites.Opt[bool] `query:"expand"`
 }
 
 type NewNote struct {
@@ -158,29 +157,25 @@ func (n *Notes) Get(ctx context.Context, in GetNote) (string, error) { return "a
 
 func (n *Notes) Create(ctx context.Context, in NewNote) (bites.Created[string], error) {
 	id := int64(42) // the id the store gave the note
-	loc, err := n.show.URL(func(in *GetNote) { in.Path.ID = id })
-	if err != nil {
-		return bites.Created[string]{}, err
-	}
+	loc := n.show.URL(GetNote{ID: id})
 	return bites.Created[string]{Body: in.Body.Title, Location: loc}, nil
 }
 
 func routeNotes(app *bites.App) {
 	n := &Notes{}
-	api := app.Group("/api/v1")
-	api.Public()
+	api := app.Public().Group("/api/v1")
 	n.show = api.Get("/notes/{id}", n.Get)
 	api.Post("/notes", n.Create)
 }
 ```
 
-`URL` takes a function that receives an empty Input and sets the fields of its `Path` and `Query` sections. The result is the route's whole pattern, the prefixes of its groups included (`/api/v1/notes/42` above), then the `Query` as the route reads it: an unset `Opt` is left out, a list is repeated keys, a comma-separated list is one value, a map is `filter[key]=value`. Each path value is escaped as one segment, so a slash, a `?` or a `..` in it reaches the handler as it was written, and a `{path...}` value keeps its slashes. It works as soon as the route is registered, before the app serves, so a test or a seed can use it.
+`URL` takes an Input value and reads its fields tagged `path` and `query`. The result is the route's whole pattern, the prefixes of its groups included (`/api/v1/notes/42` above), then the query as the route reads it: an unset `Opt` is left out, a list is repeated keys, a `comma` list is one value, a map is `filter[key]=value`. Each path value is escaped as one segment, so a slash, a `?` or a `..` in it reaches the handler as it was written, and a `{path...}` value keeps its slashes. It works once [`App.Check`](../reference/app.md#appcheck) has run (`ListenAndServe`, `Serve` and `bitetest.Start` run it), and before the app serves, so a test or a seed can use it.
 
 **The result is a path, not an absolute URL.** bites does not know the public address of the application, which behind a proxy is a per-request fact. In a handler, `req.PublicURL(path)` ([reference](../reference/middleware.md#requestpublicurl)) puts the scheme, the host and the proxy's prefix in front of it; where there is no request, a mail sent by a worker for instance, write the address of your site in front.
 
-**What it tells you instead of a 404 later.** `URL` returns a `*bites.LinkError` that names the route and the field when a path value is empty or has an empty segment in a `{rest...}`, when `fill` is nil for a route that has a path parameter, when `fill` sets a `Header`, a `Cookie`, a `Body` or a Provider's field (no URL carries one), when an element of a comma-separated list holds a comma, and for a type that is read with `UnmarshalText` and has no `MarshalText`. A `Route` nothing assigned is the zero value and says so at the first call. It cannot tell that a field you left unset, an `int64` id for instance, should not be 0.
+**What it tells you instead of a 404 later.** `URL` panics with a `*bites.LinkError` that names the route and the field when a path value is empty or has an empty segment in a `{rest...}`, when an element of a comma-separated list holds a comma, and for a type that is read with `UnmarshalText` and has no `MarshalText`. A `Route` nothing assigned is the zero value, and a route whose app was not checked yet is the same: both say so at the first call. The other sections of the value (a `Header`, a `Cookie`, a `Body`, a Provider's field) carry no URL and are not read. It cannot tell that a field you left unset, an `int64` id for instance, should not be 0.
 
-**A route that checks a signature has no plain URL.** A route given [`SignedBy`](../reference/security.md#signedby) answers 403 to a URL without one, so `URL` refuses it and `Signer.SignURL(route, fill, expires)` writes the URL the route checks, for the route's own method, path and query; it is refused when the route is not `SignedBy`, or is `SignedBy` another Signer. `Sign` stays for a path no `Route` names: a mounted handler or a `Static` prefix. See [signed links](./security.md#signed-links).
+**A route that checks a signature has no plain URL.** A route given [`SignedBy`](../reference/security.md#signedby) answers 403 to a URL without one, so `URL` refuses it and `Signer.SignURL(route, in, expires)` writes the URL the route checks, for the route's own method, path and query; it is refused when the route is not `SignedBy`, or is `SignedBy` another Signer. `Sign` stays for a path no `Route` names: a mounted handler or a `Static` prefix. See [signed links](./security.md#signed-links).
 
 ## The order a request goes through
 
@@ -190,13 +185,13 @@ func routeNotes(app *bites.App) {
 2. The route is matched; 404 and 405 are produced here.
 3. Group and route middleware run, outermost group first.
 4. The authentication Providers the Input needs run ([ADR 0023](../adr/0023-provided-sections-are-checked-at-registration.md)), then the Providers the route's [policies](./policies.md) need, then the policies, outermost scope first, then the Input's other Providers ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)).
-5. The sections are decoded, then `Validate` runs ([ADR 0021](../adr/0021-validation-is-a-method-and-a-few-constraint-types.md)).
+5. The Input's fields are decoded, then `Validate` runs ([ADR 0021](../adr/0021-validation-is-a-method-and-a-few-constraint-types.md)).
 6. The handler runs.
 
-So a request that fails decoding never reaches `Validate` or the handler, a middleware that refuses a request never costs a decode, and a request a policy denies is answered before its Input is read. Routes, groups, middleware and Providers can be added only before the app starts serving; adding one afterwards panics.
+So a request that fails decoding never reaches `Validate` or the handler, a middleware that refuses a request never costs a decode, and a request a policy denies is answered before its Input is read. Routes, groups, middleware and Providers can be added only before [`App.Check`](../reference/app.md#appcheck), which every way of serving runs first; adding one afterwards panics.
 
 ## Where to go next
 
-- [Requests](./requests.md): what a Path field can be.
+- [Requests](./requests.md): what a path field can be.
 - [Middleware](./middleware.md): what runs at steps 1 and 3.
-- [Limits and timeouts](./limits.md): the options a group can set.
+- [Limits and timeouts](./limits.md): the options a route can set.

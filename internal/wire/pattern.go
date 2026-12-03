@@ -2,7 +2,6 @@ package wire
 
 import (
 	"fmt"
-	"reflect"
 	"regexp"
 	"strings"
 )
@@ -13,51 +12,28 @@ import (
 // it would be as long as the author's regular expression and break the short-message bound.
 const PatternMessage = "must match the pattern"
 
-// Pattern is what a string type demands of its text: its Pattern method, read once at
-// Registration, checked to be in the subset Go's regexp (RE2) and ECMA-262 (the dialect of JSON
-// Schema "pattern") read alike, and compiled once. Matching is unanchored in both, so an author
-// who wants the whole value writes ^ and $.
+// Pattern is what a field's pattern tag demands of its text, read once at Registration, checked
+// to be in the subset Go's regexp (RE2) and ECMA-262 (the dialect of JSON Schema "pattern") read
+// alike, and compiled once. Matching is unanchored in both, so an author who wants the whole
+// value writes ^ and $.
 type Pattern struct {
 	Src string
 	Re  *regexp.Regexp
 }
 
-// PatternOf reports the Pattern of t, and whether t has one. The method is read on a named
-// string type with the signature func() string, on a zero receiver. A method of that exact
-// signature on a type that is not a string is an error (it promises a check nothing would
-// make); a method of that name with another signature on a string type is an error too, and on
-// any other type it is the domain's own method and is left alone. An empty pattern, one that
-// does not compile, and one that uses a construct outside the common subset are errors that
-// name the construct (docs/research/pattern-dialect).
-func PatternOf(t reflect.Type) (*Pattern, error) {
-	if t.Name() == "" {
-		return nil, nil
-	}
-	m, ok := methodOf(t, "Pattern")
-	if !ok {
-		return nil, nil
-	}
-	mt := m.Type
-	exact := mt.NumIn() == 1 && mt.NumOut() == 1 && mt.Out(0) == reflect.TypeFor[string]()
-	if t.Kind() != reflect.String {
-		if exact {
-			return nil, fmt.Errorf("%s has a Pattern method, but Pattern is read on a string type, and %s is a %s", t, t, t.Kind())
-		}
-		return nil, nil
-	}
-	if !exact {
-		return nil, fmt.Errorf("%s has a Pattern method, so it carries a pattern, but Pattern must be func() string: rename the method if it means something else", t)
-	}
-	src := m.Func.Call([]reflect.Value{reflect.New(t)})[0].String()
+// CompilePattern compiles src, the text of a pattern tag. An empty pattern, one that does not
+// compile, and one that uses a construct outside the common subset are errors that name the
+// construct (docs/research/pattern-dialect); the caller prefixes the tag.
+func CompilePattern(src string) (*Pattern, error) {
 	if src == "" {
-		return nil, fmt.Errorf("%s.Pattern returns an empty string, which every value matches: remove the method or write a pattern", t)
+		return nil, fmt.Errorf("an empty pattern matches every value: remove the tag or write a pattern")
 	}
 	if why := dialectRefusal(src); why != "" {
-		return nil, fmt.Errorf("%s.Pattern %q %s", t, src, why)
+		return nil, fmt.Errorf("%s", why)
 	}
 	re, err := regexp.Compile(src)
 	if err != nil {
-		return nil, fmt.Errorf("%s.Pattern %q does not compile: %v", t, src, err)
+		return nil, fmt.Errorf("does not compile: %v", err)
 	}
 	return &Pattern{Src: src, Re: re}, nil
 }

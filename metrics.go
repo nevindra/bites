@@ -41,12 +41,12 @@ const defaultMaxSeries = 10000
 
 // Metrics is an Observer (ADR 0051) that counts requests by method, route pattern and status
 // code and measures their duration, and writes what it counted in the Prometheus text exposition
-// format, version 0.0.4, with no dependency (ADR 0060). Give it to the app with WithObserver and
-// serve it with App.ServeMetrics:
+// format, version 0.0.4, with no dependency (ADR 0060). Give it to the app with Options.Observers and
+// serve it with Router.ServeMetrics:
 //
 //	m := bites.NewMetrics()
-//	app := bites.New(bites.WithObserver(bites.AccessLog(), m))
-//	app.ServeMetrics("/metrics", m)
+//	app := bites.New(bites.Options{Observers: []bites.Observer{bites.AccessLog(), m}})
+//	app.Require(isOperator).ServeMetrics("/metrics", m)
 //
 // The families are http_server_request_duration_seconds (a histogram, from the parsed head to
 // the last byte), http_server_request_body_bytes_total and http_server_response_body_bytes_total
@@ -417,31 +417,20 @@ func appendLabelValue(b []byte, v string) []byte {
 	return b
 }
 
-// ServeMetrics answers GET path with what m counted, in the Prometheus text exposition format
-// (ADR 0060). Like the API document of OpenAPI it is a route of the app: it states who may read
-// it like any route (ADR 0102), with Policy or Public in opts or on the app, and is refused with
-// neither; app middleware runs before it; it is observed like any route, and it is not in the
-// API document. To keep it off the public listener, serve it from a second App on an internal
-// one, since one Metrics can be given to one app and served by another. opts takes Policy,
-// Public, Provide, Override, Use and UseEach. It panics when m is nil, the path does not start
-// with a slash or has a wildcard, query or fragment, or a route is already at the path.
-func (a *App) ServeMetrics(path string, m *Metrics, opts ...RouteOption) {
-	where := callerWhere()
+// registerMetrics is the Registration of Router.ServeMetrics, run by Check (ADR 0060).
+func registerMetrics(a *App, path string, m *Metrics, opts []RouteOption, where string) {
 	label := "ServeMetrics " + path
 	fail := func(format string, args ...any) {
 		panic(&RegistrationError{msg: label + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + where})
 	}
 	switch {
 	case m == nil:
-		fail("the Metrics is nil: make one with NewMetrics and give the same one to WithObserver")
+		fail("the Metrics is nil: make one with NewMetrics and give the same one to Options.Observers")
 	case !strings.HasPrefix(path, "/") || strings.ContainsAny(path, "{}?#"):
 		fail("the path must start with a slash and have no wildcard, query or fragment")
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.serving {
-		panic(&RegistrationError{msg: label + " registered at " + where + " after the app started serving: routes can be added only before it does"})
-	}
 	rt := a.addRoute("GET", path, label, where)
 	a.methods["GET"] = true
 	rt.serve = func(_ *App, ex *engine.Exchange, _ *router.Params, _ context.Context, _ *Request) {

@@ -4,7 +4,7 @@
 
 **Reference:** [Providers](../reference/providers.md) · **Design:** [Middleware and Providers](../design/middleware-and-providers.md)
 
-A Provider is a function registered for a type. An Input field of that type, which is not one of the sections (`Path`, `Query`, `Header`, `Cookie`, `Body`), is filled by it. The whole graph of Providers is checked at Registration, so a missing one or a cycle is a panic at start-up and never a nil user in production ([ADR 0023](../adr/0023-provided-sections-are-checked-at-registration.md)). The examples build the typical case: a credential from a header, and the user behind it. For sessions kept in a cookie, see [Session](./security.md#keeping-a-session).
+A Provider is a function registered for a type. An Input field of that type, which has no source tag (`path`, `query`, `header`, `cookie`) and is not `Body` or `Form`, is filled by it. The whole graph of Providers is checked at Registration, so a missing one or a cycle is a panic at start-up and never a nil user in production ([ADR 0023](../adr/0023-provided-sections-are-checked-at-registration.md)). The examples build the typical case: a credential from a header, and the user behind it. For sessions kept in a cookie, see [Session](./security.md#keeping-a-session).
 
 <!-- compiles: decls -->
 ```go
@@ -54,11 +54,11 @@ func (u *Users) FromCredential(ctx context.Context, req bites.Request, deps stru
 
 type WhoAmI struct {
 	User  User
-	Query struct{ Shout bites.Opt[bool] }
+	Shout bites.Opt[bool] `query:"shout"`
 }
 
 func whoAmI(ctx context.Context, in WhoAmI) (Greeting, error) {
-	if in.Query.Shout.Or(false) {
+	if in.Shout.Or(false) {
 		return Greeting{Name: strings.ToUpper(in.User.Name)}, nil
 	}
 	return Greeting{Name: in.User.Name}, nil
@@ -71,10 +71,10 @@ var dir Directory // the application's own lookup
 users := &Users{dir: dir}
 app.Provide(credentialFromHeader)
 app.Provide(users.FromCredential)
-app.Get("/me", whoAmI)
+app.Public().Get("/me", whoAmI)
 ```
 
-The `User` field is not read from the request: the framework runs the Provider and stores the value in it, beside the sections the Input also has. A caller with a credential gets its answer, and one without is refused before the handler:
+The `User` field is not read from the request: the framework runs the Provider and stores the value in it, beside the tagged fields the Input also has. A caller with a credential gets its answer, and one without is refused before the handler:
 
 ```http
 GET /me HTTP/1.1
@@ -150,10 +150,10 @@ type Tenant struct{ Slug string }
 
 type TenantSlug string
 
-func (TenantSlug) Length() (int, int) { return 2, 20 }
-
 func tenantFromHeader(ctx context.Context, req bites.Request, deps struct {
-	Header struct{ XTenant TenantSlug }
+	Header struct {
+		XTenant TenantSlug `validate:"min=2,max=20"`
+	}
 }) (Tenant, error) {
 	return Tenant{Slug: string(deps.Header.XTenant)}, nil
 }
@@ -170,9 +170,9 @@ Content-Type: application/problem+json
 
 The path and the body are the Input's: a `Path` or `Body` field in a Provider's dependencies is refused, since a Provider runs on routes whose paths and bodies differ. Ask for the value in the Input, or send it in a header. A `Query` section is the one exception, on the routes a browser opens without a header of its own (a WebSocket route, and a route that answers `Events`, which `EventSource` opens): there a Provider may read a ticket from the query, as [WebSockets](./websockets.md#a-browser-and-its-credential) shows; on any other route a Provider's `Query` is refused, naming the route. A `Header` the Input also has is decoded twice, once for each; the document lists the parameter once.
 
-## Providing for a group or a single route
+## Providing for a Router or a single route
 
-**A Provider covers the scope it is registered in: the whole app, a group and the groups in it, or one route.** [`Group.Provide`](../reference/providers.md#groupprovide) registers for a group, and the option [`bites.Provide`](../reference/providers.md#provide) for a route or, given to `Group`, a group.
+**A Provider covers the scope it is registered in: the whole app, a Router and the groups made from it, or one route.** [`Router.Provide`](../reference/providers.md#routerprovide) registers for a Router, and the option [`bites.Provide`](../reference/providers.md#provide) for one route.
 
 <!-- compiles: body -->
 ```go
@@ -180,17 +180,17 @@ users := &Users{}
 app.Provide(credentialFromHeader)
 app.Provide(users.FromCredential)
 
-admin := app.Group("/admin")
+admin := app.Public().Group("/admin")
 admin.Provide(users.Admin)
 admin.Post("/purge", purge)
 
-app.Get("/me", whoAmI)
-app.Get("/hello", greet, bites.Provide(localeFromHeader))
+app.Public().Get("/me", whoAmI)
+app.Public().Get("/hello", greet, bites.Provide(localeFromHeader))
 ```
 
-`/admin/purge` is covered by `users.Admin`, `/hello` has a Provider of its own that no other route sees, and `/me` has neither: a route whose Input asks for `Admin` outside the group is refused. Providers of an outer scope are visible inside it, so the admin routes read the app's `User` Provider without registering it again.
+`/admin/purge` is covered by `users.Admin`, `/hello` has a Provider of its own that no other route sees, and `/me` has neither: a route whose Input asks for `Admin` outside that Router is refused by `App.Check`. Providers of an outer scope are visible inside it, so the admin routes read the app's `User` Provider without registering it again.
 
-**A type has one Provider in a scope, and an inner scope replaces an outer one only by saying so.** A second `Provide` of a type that the same scope or an enclosing one already provides is refused. [`Override`](../reference/providers.md#override) is the explicit replacement, for this scope and everything inside it. The Providers that need the type, wherever they were registered, receive the replacement on the routes it covers.
+**A type has one Provider in a scope, and a Router's replaces the app's for its routes.** A second `Provide` of a type on the same Router is refused. `Router.Provide` of a type the app or an enclosing Router provides replaces it for the Router's routes and the groups made from it, and `Check` logs the replacement at Info with both lines; the option [`Override`](../reference/providers.md#override) does the same for one route. The Providers that need the type, wherever they were registered, receive the replacement on the routes it covers.
 
 <!-- compiles: body -->
 ```go
@@ -198,14 +198,14 @@ users := &Users{}
 app.Provide(credentialFromHeader)
 app.Provide(users.FromCredential)
 
-internal := app.Group("/internal")
-internal.Override(func(ctx context.Context, req bites.Request, _ struct{}) (User, error) {
+internal := app.Public().Group("/internal")
+internal.Provide(func(ctx context.Context, req bites.Request, _ struct{}) (User, error) {
 	return User{Name: "service:" + req.Header("X-Service")}, nil
 })
 internal.Get("/me", whoAmI)
 ```
 
-Under `/internal`, `User` no longer comes from a credential, and the `Credential` Provider does not run there at all. [`Group.Override`](../reference/providers.md#groupoverride) is the method; the function `Override` is the option for a route or `Group(prefix, ...)`. An `Override` with nothing to replace is refused, and a test uses it to put a fake user in place of the real one.
+Under `/internal`, `User` no longer comes from a credential, and the `Credential` Provider does not run there at all. [`Router.Provide`](../reference/providers.md#routerprovide) is the method; the function `Override` is the option for one route, refused when it has nothing to replace. A test uses either to put a fake user in place of the real one.
 
 ## A session on every route, and the user in the handlers that ask
 
@@ -262,12 +262,12 @@ func login(ctx context.Context, in struct{}) (bites.NoContent, error) { return b
 ```go
 app.UseEach(requireSession) // before the first route, and before OpenAPI
 app.Provide(accountFromContext)
-app.OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1"})
-app.Post("/login", login, bites.OperationID("login"))
-app.Get("/me", me)
+app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1"})
+app.Public().Post("/login", login, bites.OperationID("login"))
+app.Public().Get("/me", me)
 ```
 
-Three things make this the whole answer. **A route nobody remembered is guarded**: `requireSession` returns a middleware for everything but the names it exempts, so a route added next year is behind the session without anyone editing the guard, and one that should be public is a line in the exempt test that a reviewer reads. **The routes the app registers for itself are in the list**: `OpenAPI` and `ServeMetrics` are passed to the function with `Builtin` set to `"openapi"` or `"metrics"`, so the example above serves the document openly on purpose, and a guard that did not mention it would answer 401 for it (and a function that refuses what it does not know would stop the program at start, naming it). The health paths of `WithHealth` are not passed: they are answered before routing and need no credential, which is what a load balancer's probe has. **The user reaches only the handlers that ask**: `/ping`, with no `Account` in its Input, never runs the Provider, and costs what a route with the guard costs. A Provider that finds no user in the context answers 401, which only an exempt route that asks for one can reach.
+Three things make this the whole answer. **A route nobody remembered is guarded**: `requireSession` returns a middleware for everything but the names it exempts, so a route added next year is behind the session without anyone editing the guard, and one that should be public is a line in the exempt test that a reviewer reads. **The routes the app registers for itself are in the list**: `OpenAPI` and `ServeMetrics` are passed to the function with `Builtin` set to `"openapi"` or `"metrics"`, so the example above serves the document openly on purpose, and a guard that did not mention it would answer 401 for it (and a function that refuses what it does not know would stop the program at start, naming it). The health paths of `Options.Health` are not passed: they are answered before routing and need no credential, which is what a load balancer's probe has. **The user reaches only the handlers that ask**: `/ping`, with no `Account` in its Input, never runs the Provider, and costs what a route with the guard costs. A Provider that finds no user in the context answers 401, which only an exempt route that asks for one can reach.
 
 The guard sees a request before the Input is decoded, so it can read headers and cookies and not a path parameter or a body; a rule that depends on them (the owner of the order in the path) is checked in the Provider or the handler, with the proof already on the context. A guard's refusal (the 401 above) is a returned error, answered as problem+json like any other ([errors](./errors.md)).
 

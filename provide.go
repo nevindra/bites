@@ -38,7 +38,7 @@ const maxProviders = 16
 //	func(ctx context.Context, req bites.Request, deps struct{ Session Session }) (User, error)
 //
 // An error from fn is the answer (a 401 or a 403, ADR 0049), and the handler does not run. A
-// second Provider of T where one already covers the scope is refused; Override replaces one.
+// second Provider of T where one already covers the scope is refused; Router.Provide replaces one for a Router's routes.
 func Provide[T, D any](fn func(context.Context, Request, D) (T, error)) RouteOption {
 	def, err := newProvider(fn, false, callerWhere())
 	return provideOption(def, err)
@@ -54,64 +54,24 @@ func Override[T, D any](fn func(context.Context, Request, D) (T, error)) RouteOp
 }
 
 // Provide registers fn as the Provider of T for every route of the app (see the function Provide).
-// It must come before the app's first route and first group: a route's Providers are checked at
-// its own line, so a later Provide would be missing there.
+// It reaches every route, whether added before or after the call; a Router's Provide of the same
+// type replaces it for that Router's routes.
 func (a *App) Provide[T, D any](fn func(context.Context, Request, D) (T, error)) {
 	where := callerWhere()
 	def, err := newProvider(fn, false, where)
 	if err != nil {
 		panic(registrationFailure("app", err, where))
 	}
+	a.refuseLate("Provide", where)
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.serving {
-		panic(&RegistrationError{msg: "app: Provide registered at " + where + " after the app started serving: Providers can be added only before it does"})
-	}
-	if a.sealed != "" {
-		panic(&RegistrationError{msg: "app: Provide is called after " + a.sealed + " was registered, which was checked without it: move Provide above it\n\tregistered at " + where})
-	}
 	opt := provideOption(def, nil)
 	var scratch routeConfig
 	if err := applyOptions(&scratch, append(a.provOpts[:len(a.provOpts):len(a.provOpts)], opt)); err != nil {
 		panic(registrationFailure("app", err, where))
 	}
 	a.provOpts = append(a.provOpts, opt)
-}
-
-// Provide registers fn as the Provider of T for every route of this group and of the groups made
-// in it (see the function Provide). Like Use it must come before the group's first route and
-// first child group.
-func (g *Group) Provide[T, D any](fn func(context.Context, Request, D) (T, error)) {
-	where := callerWhere()
-	def, err := newProvider(fn, false, where)
-	g.addProvider("Provide", def, err, where)
-}
-
-// Override replaces, for this group and the groups made in it, the Provider of T that an enclosing
-// scope registered (see the function Override).
-func (g *Group) Override[T, D any](fn func(context.Context, Request, D) (T, error)) {
-	where := callerWhere()
-	def, err := newProvider(fn, true, where)
-	g.addProvider("Override", def, err, where)
-}
-
-func (g *Group) addProvider(verb string, def *providerDef, err error, where string) {
-	label := `group "` + g.prefix + `"`
-	if err != nil {
-		panic(registrationFailure(label, err, where))
-	}
-	g.app.mu.Lock()
-	sealed := g.sealed
-	g.app.mu.Unlock()
-	if sealed != "" {
-		panic(&RegistrationError{msg: label + ": " + verb + " is called after " + sealed + " was registered in this group, so it would not reach it: move " + verb + " above it\n\tregistered at " + where})
-	}
-	opt := provideOption(def, nil)
-	var scratch routeConfig
-	if err := applyOptions(&scratch, append(g.opts[:len(g.opts):len(g.opts)], opt)); err != nil {
-		panic(registrationFailure(label, err, where))
-	}
-	g.opts = append(g.opts[:len(g.opts):len(g.opts)], opt)
+	a.provDefs = append(a.provDefs, def)
 }
 
 // providerDef is one Provide or Override call: the type it provides, the fields of its
@@ -123,6 +83,7 @@ type providerDef struct {
 	copyT    func(dst, src unsafe.Pointer) // *(*T)(dst) = *(*T)(src)
 	where    string
 	override bool
+	replace  bool         // Router.Provide: replaces the Provider of an enclosing scope for its routes, or adds one
 	auth     *authDoc     // the credentials of an auth Provider the framework made, for the API document (ADR 0069)
 	opt      *providerDef // for an auth Provider of T, the optional form an Opt[T] field asks for (ADR 0069)
 	base     *providerDef // for that optional form, the Provider it is made from
@@ -275,6 +236,10 @@ func provideOption(def *providerDef, err error) RouteOption {
 		}
 		i := c.provIndex(def.t)
 		switch {
+		case def.replace && i >= 0 && c.provs[i].depth != c.depth:
+			ps := append([]provEntry(nil), c.provs...)
+			ps[i] = provEntry{def: def, depth: c.depth}
+			c.provs = ps
 		case def.override && i < 0:
 			c.refuse("%s: no enclosing scope has a Provider of %s to replace; use Provide[%s]", def.verb(), typeLabel(def.t), typeLabel(def.t))
 		case def.override && c.provs[i].depth == c.depth:

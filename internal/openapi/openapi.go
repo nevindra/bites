@@ -15,6 +15,7 @@ package openapi
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -86,10 +87,10 @@ type Options struct {
 	// path and its default short name, and returns the component name or "" to keep the
 	// default rules (names.go). The per-mode suffixes are added after it.
 	Namer func(pkgPath, name string) string
-	// Formats is the app's WithTextFormat registrations: a type listed here is described as a
+	// Formats is the app's TextFormat registrations: a type listed here is described as a
 	// string with the format given.
 	Formats wire.Formats
-	// JSONSchemas is the app's WithJSONSchema registrations: a type listed here is described
+	// JSONSchemas is the app's JSONSchemaOf registrations: a type listed here is described
 	// as the schema given.
 	JSONSchemas wire.JSONSchemas
 	// Files, when set, reports the types that are a file of a multipart form (ADR 0044): each is
@@ -165,7 +166,13 @@ func (r *Registry) sectionSchema(t reflect.Type, m Mode, input reflect.Type, suf
 			r.final = nil
 		}
 	}
-	return r.Schema(t, m)
+	s, err := r.schema(t, m, suffix == "Form")
+	var ee *ExampleError
+	if err != nil && t.Name() == "" && input != nil && input.Name() != "" && errors.As(err, &ee) && strings.HasPrefix(ee.Field, t.String()+".") {
+		// An anonymous section's member is named from the Input, as every other refusal names it.
+		ee.Field = shortName(input) + "." + suffix + ee.Field[len(t.String()):]
+	}
+	return s, err
 }
 
 // key is one component: a type in a mode, or, with v set, the variant of the tagged union t whose
@@ -192,8 +199,6 @@ type Registry struct {
 	final   *finalized
 	anon    map[reflect.Type]ident // anonymous structs given a component name
 	shared  map[reflect.Type]bool  // anonymous Bodies of several Inputs, written in place
-
-	examples map[exampleKey]exampleResult // the Example methods read so far, by type
 }
 
 // New returns an empty Registry.
@@ -210,13 +215,18 @@ func (r *Registry) codecOptions(m Mode) jsoncodec.Options {
 
 // Schema returns the schema of t for mode m. The codec compiles t first: whatever it refuses
 // is returned as its error, unchanged. Components the schema needs are added to the Registry.
-func (r *Registry) Schema(t reflect.Type, m Mode) (Schema, error) {
+func (r *Registry) Schema(t reflect.Type, m Mode) (Schema, error) { return r.schema(t, m, false) }
+
+// schema is Schema for a Body (form false) or a Form (form true), whose members' rule tags are
+// read as a Form member's.
+func (r *Registry) schema(t reflect.Type, m Mode, form bool) (Schema, error) {
 	if r.opt.Body != nil {
 		if bt, ok := r.opt.Body(t); ok {
 			t = bt
 		}
 	}
 	o := r.codecOptions(m)
+	o.Form = form
 	var err error
 	if m == Response {
 		_, err = jsoncodec.CompileEncoder(t, o)
@@ -316,21 +326,10 @@ func (g *gen) component(k key, t reflect.Type, sh jsoncodec.Shape) (Schema, erro
 	return g.ref(k), nil
 }
 
-// build describes t by its kind and adds what the type states about itself: an example from its
-// Example method (example.go).
+// build describes t by its kind. What a field states about its value (its rules and its
+// example) is added where the field is described, by WithRules.
 func (g *gen) build(t reflect.Type, sh jsoncodec.Shape) (Schema, error) {
-	s, err := g.buildKind(t, sh)
-	if err != nil {
-		return nil, err
-	}
-	raw, err := g.r.example(t, g.m == Response)
-	if err != nil {
-		return nil, err
-	}
-	if raw != nil {
-		s["examples"] = []any{raw}
-	}
-	return s, nil
+	return g.buildKind(t, sh)
 }
 
 func (g *gen) buildKind(t reflect.Type, sh jsoncodec.Shape) (Schema, error) {
@@ -339,19 +338,7 @@ func (g *gen) buildKind(t reflect.Type, sh jsoncodec.Shape) (Schema, error) {
 		return Schema{"type": "boolean"}, nil
 	case jsoncodec.KindInt:
 		s := intSchema(sh.Bits)
-		if c := sh.Constraint; c.Kind == wire.ConMin {
-			if c.NoMin {
-				delete(s, "minimum")
-			} else {
-				s["minimum"] = c.MinInt
-			}
-			if c.HasMax {
-				s["maximum"] = c.MaxInt
-			}
-			if c.MulInt != 0 {
-				s["multipleOf"] = c.MulInt
-			}
-		}
+		addConstraint(s, sh.Constraint)
 		return s, nil
 	case jsoncodec.KindUint:
 		return uintSchema(sh.Bits), nil
@@ -360,39 +347,11 @@ func (g *gen) buildKind(t reflect.Type, sh jsoncodec.Shape) (Schema, error) {
 		if sh.Bits == 32 {
 			s["format"] = "float"
 		}
-		if c := sh.Constraint; c.Kind == wire.ConFloat {
-			lo, hi := c.FloatBounds()
-			// An exclusive bound is exclusiveMinimum or exclusiveMaximum, a number, as OpenAPI 3.1
-			// (JSON Schema 2020-12) states it.
-			minKey, maxKey := "minimum", "maximum"
-			if c.ExMin {
-				minKey = "exclusiveMinimum"
-			}
-			if c.ExMax {
-				maxKey = "exclusiveMaximum"
-			}
-			if !math.IsInf(lo, 0) {
-				s[minKey] = lo
-			}
-			if !math.IsInf(hi, 0) {
-				s[maxKey] = hi
-			}
-			if c.MulF != 0 {
-				s["multipleOf"] = c.MulF
-			}
-		}
+		addConstraint(s, sh.Constraint)
 		return s, nil
 	case jsoncodec.KindString, jsoncodec.KindText:
 		s := Schema{"type": "string"}
-		if c := sh.Constraint; c.Kind == wire.ConLength {
-			s["minLength"] = c.MinLen
-			if c.MaxLen >= 0 {
-				s["maxLength"] = c.MaxLen
-			}
-		}
-		if c := sh.Constraint; c.Pat != nil {
-			s["pattern"] = c.Pat.Src
-		}
+		addConstraint(s, sh.Constraint)
 		if sh.Format != "" {
 			s["format"] = sh.Format
 		}
@@ -430,23 +389,13 @@ func (g *gen) buildKind(t reflect.Type, sh jsoncodec.Shape) (Schema, error) {
 		if sh.Kind == jsoncodec.KindArray {
 			s["minItems"], s["maxItems"] = sh.Len, sh.Len
 		}
-		if sh.Items != nil && sh.Items.Bounded {
-			s["minItems"], s["maxItems"] = sh.Items.Min, sh.Items.Max
-		}
-		if sh.Items != nil && sh.Items.Dup != nil {
-			s["uniqueItems"] = true
-		}
 		return s, nil
 	case jsoncodec.KindMap:
 		v, err := g.schema(sh.Elem)
 		if err != nil {
 			return nil, err
 		}
-		s := Schema{"type": "object", "additionalProperties": v}
-		if sh.Members != nil {
-			s["minProperties"], s["maxProperties"] = sh.Members.Min, sh.Members.Max
-		}
-		return s, nil
+		return Schema{"type": "object", "additionalProperties": v}, nil
 	case jsoncodec.KindStruct:
 		return g.object(t, sh)
 	case jsoncodec.KindUnion:
@@ -514,6 +463,9 @@ func (g *gen) object(t reflect.Type, sh jsoncodec.Shape) (Schema, error) {
 		if err != nil {
 			return nil, err
 		}
+		if fs, err = g.r.WithRules(fs, f.GoPath, f.Type, &f.Rules, g.m, g.o.Form); err != nil {
+			return nil, err
+		}
 		if d, ok := descs[goName(f.GoPath)]; ok {
 			fs["description"] = d
 		}
@@ -528,6 +480,10 @@ func (g *gen) object(t reflect.Type, sh jsoncodec.Shape) (Schema, error) {
 		// The decoder demands every field that is not an Opt. The encoder writes every field
 		// that is not an empty Opt and not left out by omitempty or omitzero.
 		if fsh.Kind == jsoncodec.KindOpt {
+			continue
+		}
+		// A readonly member is the server's: a request leaves it out (ADR 0083).
+		if f.Rules.ReadOnly && g.m != Response {
 			continue
 		}
 		// A list of files may be empty (ADR 0044), unlike a list of text, which a form requires.

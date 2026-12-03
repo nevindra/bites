@@ -13,14 +13,13 @@ import (
 	"os/signal"
 	"sync"
 	"syscall"
-	"time"
 
 	"github.com/nevindra/bites"
 )
 
 type GetUser struct {
-	Path  struct{ ID int64 }
-	Query struct{ Expand bites.Opt[bool] }
+	ID     int64           `path:"id"`
+	Expand bites.Opt[bool] `query:"expand"`
 }
 
 type CreateUser struct {
@@ -48,11 +47,11 @@ type Users struct {
 func (u *Users) Get(ctx context.Context, in GetUser) (User, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	user, ok := u.byID[in.Path.ID]
+	user, ok := u.byID[in.ID]
 	if !ok {
 		return User{}, bites.NotFound("no such user")
 	}
-	user.Admin = in.Query.Expand.Or(false) && user.ID == 1
+	user.Admin = in.Expand.Or(false) && user.ID == 1
 	return user, nil
 }
 
@@ -62,19 +61,20 @@ func (u *Users) Create(ctx context.Context, in CreateUser) (bites.Created[User],
 	id := int64(len(u.byID) + 1)
 	user := User{ID: id, Name: in.Body.Name, Email: in.Body.Email.Or("")}
 	u.byID[id] = user
-	return bites.CreatedAt(u.show, user, func(in *GetUser) { in.Path.ID = id }), nil
+	return bites.CreatedAt(u.show, user, func(in *GetUser) { in.ID = id }), nil
 }
 
 // newApp builds the app without serving it, so a test can build the router (ADR 0007).
 func newApp() *bites.App {
 	app := bites.New()
 	// Every route states who may call it (ADR 0102). This demo has no sign-in, so all of them are
-	// open, said once for the app; an app with accounts gives a route or a group bites.Policy(fn).
-	app.Public()
+	// on the Router anyone may call; an app with accounts adds routes to app.Require(policy).
+	public := app.Public()
+
 	users := &Users{byID: map[int64]User{1: {ID: 1, Name: "Ada"}}}
 
-	users.show = app.Get("/users/{id}", users.Get)
-	app.Post("/users", users.Create)
+	users.show = public.Get("/users/{id}", users.Get)
+	public.Post("/users", users.Create)
 	return app
 }
 
@@ -82,7 +82,7 @@ func main() {
 	app := newApp()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := app.Run(ctx, 20*time.Second, func() error { return app.Listen(":8080") }); err != nil {
+	if err := app.ListenAndServe(ctx, ":8080"); err != nil {
 		log.Fatal(err)
 	}
 }

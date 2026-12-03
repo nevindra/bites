@@ -12,27 +12,28 @@ import (
 // over memory (ADR 0027). The Store and the Hub are given, so a test passes a fake.
 func newApp(cfg Config, store Store, hub *Hub, log *slog.Logger) *bites.App {
 	metrics := bites.NewMetrics()
-	opts := []bites.Option{
-		bites.WithLogger(log),
+	o := bites.Options{
+		Logger: log,
 		// The access log and the metrics are Observers: they see the real status of every request,
 		// a stream or a panic included, after the last byte (ADR 0051).
-		bites.WithObserver(bites.AccessLog(), metrics),
+		Observers: []bites.Observer{bites.AccessLog(), metrics},
 		// A request with a traceparent joins its trace; one without begins one, so each log line
 		// has a trace id.
-		bites.WithTraceContext(bites.TraceContext{Begin: true}),
-		// /livez says the process is not wedged, /readyz says it wants traffic. Readiness here
-		// follows the LISTEN connection (see main.go), and goes 503 as Shutdown starts.
-		bites.WithHealth(bites.Health{Live: "/livez", Ready: "/readyz"}),
-		// After Shutdown the app keeps serving for this long with /readyz failing, so a balancer
-		// stops sending traffic before the listeners close.
-		bites.WithShutdownDelay(cfg.ShutdownDelay),
+		TraceContext: bites.TraceContext{Begin: true},
+		// /livez says the process is not wedged, /readyz says it wants traffic (the default
+		// paths). Readiness here follows the LISTEN connection (see main.go), and goes 503 as the
+		// drain starts.
+		// After the drain starts the app keeps serving for this long with /readyz failing, so a
+		// balancer stops sending traffic before the listeners close.
+		ShutdownDelay: cfg.ShutdownDelay,
+		ShutdownGrace: cfg.ShutdownTimeout + cfg.ShutdownDelay,
 	}
 	if len(cfg.TrustedProxies) > 0 {
 		// Without this, every client's address is the balancer's, and the rate limit below would
 		// count all clients as one.
-		opts = append(opts, bites.WithTrustedProxies(bites.TrustedProxies{Prefixes: cfg.TrustedProxies}))
+		o.TrustedProxies = bites.TrustedProxies{Prefixes: cfg.TrustedProxies}
 	}
-	app := bites.New(opts...)
+	app := bites.New(o)
 
 	limiter := limit.NewRate(limit.RateOptions{
 		Name:  "chat",
@@ -46,16 +47,18 @@ func newApp(cfg Config, store Store, hub *Hub, log *slog.Logger) *bites.App {
 	// Every route states who may call it (ADR 0102): reading is open to anyone, and writing or
 	// joining a room needs a signed-in caller.
 	chat := &Chat{store: store, hub: hub, prefix: cfg.Prefix()}
-	app.Post("/rooms", chat.CreateRoom, bites.Policy(signedIn), bites.Summary("Create a room"), bites.Tag("rooms"))
-	app.Get("/rooms", chat.ListRooms, bites.Public(), bites.Summary("List rooms, a page at a time"), bites.Tag("rooms"))
-	app.Post("/rooms/{id}/messages", chat.PostMessage, bites.Policy(signedIn), bites.Summary("Post a message"), bites.Tag("messages"))
-	chat.history = app.Get("/rooms/{id}/messages", chat.History, bites.Public(), bites.Summary("Read a room's history, newest first"), bites.Tag("messages"))
-	app.WebSocket("/rooms/{id}/ws", chat.Join, bites.Policy(signedIn))
-	app.Get("/rooms/{id}/events", chat.Watch, bites.Public(), bites.Summary("Watch a room's messages as Server-Sent Events"), bites.Tag("messages"))
+	public := app.Public()
+	members := app.Require(bites.Allow(signedIn))
+	members.Post("/rooms", chat.CreateRoom, bites.Summary("Create a room"), bites.Tag("rooms"))
+	public.Get("/rooms", chat.ListRooms, bites.Summary("List rooms, a page at a time"), bites.Tag("rooms"))
+	members.Post("/rooms/{id}/messages", chat.PostMessage, bites.Summary("Post a message"), bites.Tag("messages"))
+	chat.history = public.Get("/rooms/{id}/messages", chat.History, bites.Summary("Read a room's history, newest first"), bites.Tag("messages"))
+	members.WebSocket("/rooms/{id}/ws", chat.Join)
+	public.Get("/rooms/{id}/events", chat.Watch, bites.Summary("Watch a room's messages as Server-Sent Events"), bites.Tag("messages"))
 
 	// The metrics and the API document are open here; a deployment that must hide its metrics
-	// gives this route a Policy, or serves it from a second app on an internal listener.
-	app.ServeMetrics("/metrics", metrics, bites.Public())
+	// serves them on a Router from app.Require, or from a second app on an internal listener.
+	public.ServeMetrics("/metrics", metrics)
 	info := bites.Info{
 		Title:       "Chat",
 		Version:     "1.0.0",
@@ -66,6 +69,6 @@ func newApp(cfg Config, store Store, hub *Hub, log *slog.Logger) *bites.App {
 		// configuration, not something read from a request (ADR 0025).
 		info.Servers = []bites.Server{{URL: cfg.PublicURL}}
 	}
-	app.OpenAPI("/openapi.json", info, bites.Public())
+	public.OpenAPI("/openapi.json", info)
 	return app
 }

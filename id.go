@@ -12,7 +12,7 @@ import (
 // version 7 UUID (RFC 9562), a standard library uuid.UUID that every Section decodes, every JSON
 // body writes as its hyphenated lowercase text, the API document describes as format uuid and a
 // Postgres uuid column stores. Its first 48 bits are the time in milliseconds on the clock of
-// the app that ctx belongs to ([Now]: the one WithClock gave, so a test moves it), so identifiers
+// the app that ctx belongs to ([Now]: the one Options.Clock gave, so a test moves it), so identifiers
 // made later sort after identifiers made earlier, in a b-tree index and in a list ordered by id,
 // and its other bits are random, so one cannot be guessed from another.
 //

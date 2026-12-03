@@ -28,7 +28,7 @@ What the constructors refuse, as a `*bites.RegistrationError` ending `registered
 type Line struct{ Text string }
 
 type Room struct {
-	Path struct{ ID int64 }
+	ID int64 `path:"id"`
 }
 
 type Chat struct {
@@ -42,7 +42,7 @@ func NewChat() *Chat {
 }
 
 func (c *Chat) Join(ctx context.Context, in Room, s *bites.Socket[Line]) (bites.Inbox[Line, Line], error) {
-	key := strconv.FormatInt(in.Path.ID, 10)
+	key := strconv.FormatInt(in.ID, 10)
 	if err := c.rooms.Subscribe(key, s); err != nil {
 		return bites.Inbox[Line, Line]{}, err
 	}
@@ -54,7 +54,7 @@ func (c *Chat) Join(ctx context.Context, in Room, s *bites.Socket[Line]) (bites.
 }
 
 func (c *Chat) Watch(ctx context.Context, in Room) (bites.Events[Line], error) {
-	return c.rooms.Events(strconv.FormatInt(in.Path.ID, 10))
+	return c.rooms.Events(strconv.FormatInt(in.ID, 10))
 }
 ```
 
@@ -93,7 +93,7 @@ type TopicsOptions[Out any] struct {
 
 TopicsOptions are the settings of a Topics, given to `NewTopics` so that no message is delivered before them. The zero value is valid.
 
-- `Resolve` is the function each instance runs on every message delivered to a key, before its Sockets, readers and `Listen` functions get it: they get what it returns, and `false` drops the message on this instance. It is given the key the message was published to. It is how a family carries a reference: a message too large for the broker (Postgres takes under 8000 bytes) is published as its id, and each instance reads the full message from its database in `Resolve`. It runs on the broker's delivery goroutine, one message after another, so bound its work (a query with a timeout); a panic in it is recovered, logged at Error with the topic's name, and drops that message. When `Out` is a tagged union, make the reference a variant its [`ServerOnly`](input.md#serveronly-method) method names: it crosses the broker, the API document and the clients never see it, and a message that still holds it after `Resolve`, or in a family with no `Resolve`, is not sent to the Sockets and readers (a Warn names the topic and the variant) while `Listen` functions get it. [`PublishLocal`](#realtimetopicspublishlocal) does not run it. Nil means a message is delivered as it was published.
+- `Resolve` is the function each instance runs on every message delivered to a key, before its Sockets, readers and `Listen` functions get it: they get what it returns, and `false` drops the message on this instance. It is given the key the message was published to. It is how a family carries a reference: a message too large for the broker (Postgres takes under 8000 bytes) is published as its id, and each instance reads the full message from its database in `Resolve`. It runs on the broker's delivery goroutine, one message after another, so bound its work (a query with a timeout); a panic in it is recovered, logged at Error with the topic's name, and drops that message. When `Out` is a tagged union, make the reference a variant marked [`readonly`](input.md#a-variant-only-the-server-sends): it crosses the broker, the API document and the clients never see it, and a message that still holds it after `Resolve`, or in a family with no `Resolve`, is not sent to the Sockets and readers (a Warn names the topic and the variant) while `Listen` functions get it. [`PublishLocal`](#realtimetopicspublishlocal) does not run it. Nil means a message is delivered as it was published.
 - `GapNotice` is the message this instance sends to every Socket, reader and `Listen` function of a key it holds when the broker reports that messages may have been lost (for Postgres, the `LISTEN` connection dropped and came back), once the family is listening again: usually a message that tells a client to reload its state, and the cue for a cache that listens to clear itself. It is also the last event a reader of [`Events`](#realtimetopicsevents) gets when it fell too far behind and was closed. It is called with the key, on the broker's goroutine, and must not block; a panic in it is recovered and logged, and nothing is sent. Nil means a gap is logged at Warn, one line a second at most whatever the number of keys, and a reader that fell behind gets a comment only.
 - `MaxPayload` is the largest encoded message in bytes, checked on Publish (a [`*PayloadError`](#realtimepayloaderror), nothing sent) and on what arrives (dropped and logged). Zero means 1 MiB, whatever the broker accepts: a broker with a lower limit says so in the `*PayloadError` of the Publish that goes over it. A family on a `LocalBroker` encodes nothing and checks nothing. A payload that does not decode as `Out` is dropped and logged at Warn with the topic and the size.
 - `Log` receives what happens to a message in silence otherwise: one that did not decode, one over `MaxPayload`, a gap, a reader closed for falling behind. Nil means `slog.Default()`.
@@ -131,7 +131,7 @@ func (ts *Topics[Out]) Events(key string) (bites.Events[Out], error)
 Events returns the Server-Sent Events answer of `key`: a [`bites.Events[Out]`](./responses.md#events) whose stream gets, as one event each, the messages of `key` a Socket of it would get, until the client leaves or `Shutdown` ends it ([ADR 0030](../adr/0030-streaming-is-a-return-type.md)). A handler returns it as it is:
 
 ```go
-return c.rooms.Events(in.Path.Room)
+return c.rooms.Events(in.Room)
 ```
 
 The stream is held to what a Socket is held to ([ADR 0037](../adr/0037-a-slow-reader-is-closed-not-buffered-forever.md), [ADR 0038](../adr/0038-a-broadcast-is-framed-once-and-shared.md)). It joins the key when it opens and sends the comment `open` at once, so the client's `EventSource` fires its `open` event and every message published after that reaches it; a message published before the stream opened is not sent. Each message is encoded once for every reader of the key on this instance, with the app's naming, and queued. A reader whose queue would pass the app's `Limits.SendQueue` (the bound of a Socket's queue) has fallen behind: it is sent the `GapNotice` of the key when the family has one, then a comment that says why, its stream ends, and a Warn is logged, so a client never loses messages in silence and its `EventSource` reconnects. A comment goes out every `Limits.HeartbeatInterval` (the interval a Socket is pinged at), so a proxy does not close an idle stream. A broker that ends the key's subscription for good ends the stream too, with a comment. It returns an error, and no stream, for an empty key, for one the broker does not carry, and on a Topics `NewTopics` did not make: the handler returns it as its answer. Allocations: 1 for a `Publish` to 1 reader or to 10 (the event, built once and shared).
@@ -209,7 +209,7 @@ type SocketOwnersOptions struct {
 
 SocketOwnersOptions are the settings of a SocketOwners. The zero value is valid.
 
-`OnGap` replaces what happens when the broker reports that orders may have been lost (for Postgres, the `LISTEN` connection dropped and came back). A missed sign-out cannot be told from none, so the default fails closed: every Socket this SocketOwners holds on this instance is closed with [`CloseServiceRestart`](./websocket.md#closeservicerestart) (1012), each after a random share of a window of 1 ms a socket, at most the app's [`WithGoAwaySpread`](./websocket.md#withgoawayspread), so the clients reconnect, are authenticated again by the Provider and are added again, and do not all arrive at once. The default costs a reconnect of every Socket of the family on every gap, and a gap is every reconnect of the broker's connection. Give `OnGap` to log instead, or to check each User in your own database and call `Close` for those signed out; it replaces the default entirely, so a missed sign-out is then yours to catch. It runs on the broker's goroutine, must not block, and a panic in it is recovered and logged at Error. Nil means the default. `Log` receives what happens to an order in silence otherwise (one that did not decode or named a status a server may not send, a gap); nil means `slog.Default()`.
+`OnGap` replaces what happens when the broker reports that orders may have been lost (for Postgres, the `LISTEN` connection dropped and came back). A missed sign-out cannot be told from none, so the default fails closed: every Socket this SocketOwners holds on this instance is closed with [`CloseServiceRestart`](./websocket.md#closeservicerestart) (1012), each after a random share of a window of 1 ms a socket, at most the app's [`Options.GoAwaySpread`](./websocket.md#optionsgoawayspread), so the clients reconnect, are authenticated again by the Provider and are added again, and do not all arrive at once. The default costs a reconnect of every Socket of the family on every gap, and a gap is every reconnect of the broker's connection. Give `OnGap` to log instead, or to check each User in your own database and call `Close` for those signed out; it replaces the default entirely, so a missed sign-out is then yours to catch. It runs on the broker's goroutine, must not block, and a panic in it is recovered and logged at Error. Nil means the default. `Log` receives what happens to an order in silence otherwise (one that did not decode or named a status a server may not send, a gap); nil means `slog.Default()`.
 
 ### `realtime.SocketOwners.Add`
 
@@ -283,7 +283,7 @@ type BrokerReadiness interface {
 }
 ```
 
-BrokerReadiness is the optional capability of a broker that knows whether it can deliver now, found by a type assertion on the `Broker`: `modules/pgnotify` and `modules/natsbroker` have it, and a broker with no connection to keep (`LocalBroker`, `bitetest.Broker`) need not. `Listening` reports whether the connection that carries the subscriptions is live, and must be safe for concurrent use and not block. It is how readiness is wired (`app.SetReady(broker.Listening())`), and when a `Publish` through a broker that implements it fails with an error that does not wrap `ErrBrokerDown` or `ErrBrokerClosed` while `Listening` is false, the Topics wraps the error with `ErrBrokerDown`, so a third-party broker is told apart from an encoding failure without writing the sentinel.
+BrokerReadiness is the optional capability of a broker that knows whether it can deliver now, found by a type assertion on the `Broker`: `modules/pgnotify` and `modules/natsbroker` have it, and a broker with no connection to keep (`LocalBroker`, `bitetest.Broker`) need not. `Listening` reports whether the connection that carries the subscriptions is live, and must be safe for concurrent use and not block. It is how readiness is wired (a Component whose `Ready` returns `broker.Listening()`, given to `app.Manage`), and when a `Publish` through a broker that implements it fails with an error that does not wrap `ErrBrokerDown` or `ErrBrokerClosed` while `Listening` is false, the Topics wraps the error with `ErrBrokerDown`, so a third-party broker is told apart from an encoding failure without writing the sentinel.
 
 ### `realtime.LocalBroker`
 

@@ -227,16 +227,18 @@ func emailOf(t *testing.T) string {
 }
 [[- end]]
 
-// TestTheAppRegisters builds the app, so a Registration mistake (a route with no policy, an Input
-// that does not fit its pattern) fails here, naming the route and the line, with no database. It
-// builds it as the openapi command does.
+// TestTheAppRegisters builds the app and runs Check, so every Registration mistake (an Input that
+// does not fit its pattern, an option a route cannot take) fails here, each naming the route and
+// the line, with no database. It builds it as the openapi command does.
 func TestTheAppRegisters(t *testing.T) {
 	d, release, err := registrationDeps(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer release()
-	newApp(d)
+	if err := newApp(d).Check(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // TestEveryStatementFitsTheDatabase prepares every declared statement against the migrated

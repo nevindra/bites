@@ -18,15 +18,17 @@ type docUser struct {
 }
 
 func docApp(extra func(*bites.App)) *bites.App {
-	app := bites.New(bites.WithClock(bitetest.NewClock()))
-	app.Public()
-	app.Get("/users/{id}", func(_ context.Context, in struct{ Path struct{ ID int64 } }) (docUser, error) {
-		return docUser{ID: in.Path.ID, Name: "ada"}, nil
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+
+	app.Public().Get("/users/{id}", func(_ context.Context, in struct {
+		ID int64 `path:"id"`
+	}) (docUser, error) {
+		return docUser{ID: in.ID, Name: "ada"}, nil
 	})
 	if extra != nil {
 		extra(app)
 	}
-	app.OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1"})
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1"})
 	return app
 }
 
@@ -96,7 +98,7 @@ func TestDocumentNamesEachStructuralChangeAndTheWayToAcceptThem(t *testing.T) {
 	bitetest.Document(t, docApp(nil), path)
 	t.Setenv(bitetest.UpdateEnv, "")
 	changed := docApp(func(app *bites.App) {
-		app.Get("/teams", func(context.Context, struct{}) (docUser, error) { return docUser{}, nil })
+		app.Public().Get("/teams", func(context.Context, struct{}) (docUser, error) { return docUser{}, nil })
 	})
 	f := &fakeTB{}
 	f.run(func(tb testing.TB) { bitetest.Document(tb, changed, path) })
@@ -142,7 +144,7 @@ func TestDocumentCapsTheLinesAndCountsTheRest(t *testing.T) {
 	}
 	app := docApp(func(app *bites.App) {
 		for _, p := range []string{"/a", "/b", "/c", "/d", "/e", "/f", "/g", "/h", "/i", "/j", "/k", "/l", "/m", "/n", "/o", "/p", "/q", "/r", "/s", "/t", "/u", "/v", "/w", "/x", "/y", "/z", "/aa", "/bb", "/cc", "/dd", "/ee", "/ff", "/gg", "/hh", "/ii", "/jj", "/kk", "/ll", "/mm", "/nn", "/oo", "/pp"} {
-			app.Get(p, func(context.Context, struct{}) (docUser, error) { return docUser{}, nil })
+			app.Public().Get(p, func(context.Context, struct{}) (docUser, error) { return docUser{}, nil })
 		}
 	})
 	f := &fakeTB{}

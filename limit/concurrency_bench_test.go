@@ -3,6 +3,7 @@ package limit
 import (
 	"context"
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/internal/servehook"
 	"io"
 	"testing"
 	"time"
@@ -25,12 +26,12 @@ func BenchmarkAConcurrencyWithAFreeSlot(b *testing.B) {
 		{"limiter", NewConcurrency(ConcurrencyOptions{Name: "bench", Limit: 1 << 20})},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			app := bites.New(bites.WithClock(clock.NewFake(time.Now())), bites.WithLogger(quiet()))
-			app.Public()
-			app.Get("/users/{id}", func(_ context.Context, in GetPlain) (budgetOut, error) { return budgetOut{ID: in.Path.ID}, nil }, bites.Use(tc.mw))
-			ln := memconn.Listen(app.Clock())
-			go app.Serve(ln)
-			defer app.Close()
+			app := bites.New(bites.Options{Clock: clock.NewFake(time.Now()), Logger: quiet()})
+
+			app.Public().Get("/users/{id}", func(_ context.Context, in GetPlain) (budgetOut, error) { return budgetOut{ID: in.ID}, nil }, bites.Use(tc.mw))
+			ln := memconn.Listen(servehook.Clock(app).(bites.Clock))
+			go app.Serve(context.Background(), ln)
+			defer servehook.Close(app)
 			request := []byte("GET /users/42 HTTP/1.1\r\nHost: x\r\n\r\n")
 			b.ReportAllocs()
 			b.RunParallel(func(pb *testing.PB) {

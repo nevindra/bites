@@ -9,6 +9,15 @@ func (Audit) Descriptions() map[string]string {
 	}
 }
 
+// Descriptions returns the field descriptions of ListIn, taken from its doc comments (ADR 0020).
+func (ListIn) Descriptions() map[string]string {
+	return map[string]string{
+		"Page":   "Page counts from 1.",
+		"Tag":    "Tag keeps the posts that have it.",
+		"UserID": "UserID is the id of the account whose posts are listed.",
+	}
+}
+
 // Descriptions returns the field descriptions of ListPath, taken from its doc comments (ADR 0020).
 func (ListPath) Descriptions() map[string]string {
 	return map[string]string{

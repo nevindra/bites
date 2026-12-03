@@ -10,7 +10,7 @@ The order a request goes through is fixed ([ADR 0048](../adr/0048-groups-and-the
 
 An error from a handler, a Provider or an inner middleware is already a problem+json Response at the `Next` boundary, so the middleware outside always sees the final status and can decorate it ([errors](./errors.md)). An error a middleware itself returns is answered the same way and the middleware outside it then sees that answer as a Response. A Stream or Events is seen as a Response with `Streaming()` true and `Size()` 0.
 
-Allocations: a typed POST behind any number of layers of middleware, at app, group or route level, is 2, the same as without. Each of the first-party middleware adds none on its own ([ADR 0003](../adr/0003-the-trade-budget.md), [ADR 0032](../adr/0032-four-first-party-middleware.md)). The fourth, `AccessLog`, is an Observer given with `WithObserver`, not a middleware; it is on the [observability](./observability.md#accesslog) page.
+Allocations: a typed POST behind any number of layers of middleware, at app, group or route level, is 2, the same as without. Each of the first-party middleware adds none on its own ([ADR 0003](../adr/0003-the-trade-budget.md), [ADR 0032](../adr/0032-four-first-party-middleware.md)). The fourth, `AccessLog`, is an Observer given with `Options.Observers`, not a middleware; it is on the [observability](./observability.md#accesslog) page.
 
 What a middleware states about itself is its [`MiddlewareInfo`](#middlewareinfo), read through the optional [`Describer`](#describer) interface and nothing else: the statuses it may answer, which the API document lists on every route it is on, and where it may be given. The first-party middleware declare theirs the same way (CORS is `AppOnly`, Idempotency `NotOnApp`, a `limit.Rate` answers 429, a `limit.Concurrency` 503, CSRF 403), so a middleware is never recognised by its code, and one wrapped with [`Wrap`](#wrap) keeps what it declared.
 
@@ -30,7 +30,7 @@ var serverHeader = bites.MiddlewareFunc(func(ctx context.Context, req bites.Requ
 
 func wire(app *bites.App) {
 	app.Use(bites.RequestID(), serverHeader)
-	app.Get("/slow", func(ctx context.Context, in struct{}) (bites.Text, error) {
+	app.Public().Get("/slow", func(ctx context.Context, in struct{}) (bites.Text, error) {
 		return bites.Text{Body: "ok"}, nil
 	}, bites.Use(bites.Timeout(2*time.Second)))
 }
@@ -96,7 +96,8 @@ func (paywall) Describe() bites.MiddlewareInfo {
 }
 
 func wirePaid(app *bites.App) {
-	paid := app.Group("/reports", bites.Use(paywall{}))
+	paid := app.Public().Group("/reports")
+	paid.Use(paywall{})
 	paid.Get("/", func(ctx context.Context, in struct{}) (bites.Text, error) {
 		return bites.Text{Body: "ok"}, nil
 	})
@@ -164,7 +165,7 @@ AnyScope is the zero Placement: the app, a group or a route.
 const AppOnly Placement = 1
 ```
 
-AppOnly is `App.Use` only, for a middleware that must see requests no route matches. CORS declares it: it answers a preflight, an OPTIONS request no route has. Given with `Use` or `Group.Use`, or returned by a `UseEach` function, it is refused.
+AppOnly is `App.Use` only, for a middleware that must see requests no route matches. CORS declares it: it answers a preflight, an OPTIONS request no route has. Given with `Router.Use` or `Use`, or returned by a `UseEach` function, it is refused.
 
 ### `NotOnApp`
 
@@ -172,7 +173,7 @@ AppOnly is `App.Use` only, for a middleware that must see requests no route matc
 const NotOnApp Placement = 2
 ```
 
-NotOnApp is a group or a route only (`Use`, `Group.Use`, `UseEach`), for a middleware that needs the route it runs for. The middleware of `bites/idempotency` declares it: it keeps an answer for each route. Given to `App.Use`, it is refused.
+NotOnApp is a group or a route only (`Use`, `Router.Use`, `UseEach`), for a middleware that needs the route it runs for. The middleware of `bites/idempotency` declares it: it keeps an answer for each route. Given to `App.Use`, it is refused.
 
 ### `Placement.String`
 
@@ -294,7 +295,7 @@ VerifiedChains is the client certificate of an mTLS connection as `crypto/tls` v
 func (r Request) ClientAddr() netip.Addr
 ```
 
-ClientAddr is the client's address as far as the app can trust it: the peer of the connection, unless the peer is one of the trusted proxies of [`WithTrustedProxies`](./app.md#withtrustedproxies), in which case it is read from their header. From `X-Forwarded-For` it is the rightmost address that is not a trusted proxy: each line of a repeated header is read in turn, the last line rightmost; a port written after an address is dropped; an element that does not parse, or is `unknown`, stops the walk and answers the nearest trusted address to its right; when every element is trusted it is the leftmost one. From another header it is the one address of its last line, or the peer when that does not parse. An IPv4 address mapped into IPv6 is answered as IPv4. It allocates nothing, and answers the zero `Addr` after the request was answered. It is the default key of a [`limit.Rate`](./limit.md#limitrate).
+ClientAddr is the client's address as far as the app can trust it: the peer of the connection, unless the peer is one of the trusted proxies of [`Options.TrustedProxies`](./app.md#trustedproxies), in which case it is read from their header. From `X-Forwarded-For` it is the rightmost address that is not a trusted proxy: each line of a repeated header is read in turn, the last line rightmost; a port written after an address is dropped; an element that does not parse, or is `unknown`, stops the walk and answers the nearest trusted address to its right; when every element is trusted it is the leftmost one. From another header it is the one address of its last line, or the peer when that does not parse. An IPv4 address mapped into IPv6 is answered as IPv4. It allocates nothing, and answers the zero `Addr` after the request was answered. It is the default key of a [`limit.Rate`](./limit.md#limitrate).
 
 Guide: [deploying](../guide/deploying.md#behind-a-load-balancer). Decision: [ADR 0025](../adr/0025-no-proxy-is-trusted-by-default.md).
 
@@ -514,7 +515,7 @@ Call runs the rest of the chain with `ctx` and returns what it produced. It neve
 func Use(mw ...Middleware) RouteOption
 ```
 
-Use adds middleware to a route, or to every route of a group when it is given to `Group`. It is the second spelling of [`Group.Use`](./app.md#groupuse), for a module that receives a group already holding routes: `g.Group("/orders", bites.Use(audit))`. Options apply from the outermost group inward, so the group's middleware wraps the route's. A nil middleware is refused, naming the route or group and its position in the call, and so is one whose [`MiddlewareInfo`](#middlewareinfo) says `AppOnly` (CORS) or cannot be kept. The option cannot be late, unlike the method.
+Use adds middleware to one route. It is the option spelling of [`Router.Use`](./app.md#routeruse), for a route that needs a middleware its Router does not have: `r.Get("/orders", list, bites.Use(audit))`. The Router's middleware wraps the route's. A nil middleware is refused, naming the route and its position in the call, and so is one whose [`MiddlewareInfo`](#middlewareinfo) says `AppOnly` (CORS) or cannot be kept. The option is part of the route, so it is never late.
 
 ### `RouteInfo`
 
@@ -531,7 +532,7 @@ type RouteInfo struct {
 }
 ```
 
-RouteInfo is what the function given to [`UseEach`](#useeach) is told about one route at Registration: a value of copies, with nothing of the framework's inside it. `Method` is the route's method (`GET` for a WebSocket and a Static route). `Pattern` is the pattern with its groups' prefixes as it was registered (`/orders/{id}`); a Static route's ends in `/{path...}`. `OperationID` is the operationId the API document gives the route, given with `OperationID` or made from the method and path; it is empty for a route the document leaves out (Static, `Undocumented`, so every `stdhttp.Mount` route) and for a method the document has no name for; a WebSocket route has the id of its handshake's `get`. `Tags` are the route's tags, the outermost group's first. `Deprecated` is true for a route given [`Deprecated`](./openapi.md#deprecated), itself or through a group, including a route the document leaves out; it is the zero value, false, otherwise. `WebSocket` and `Static` say which kind of route it is. `Builtin` is [`BuiltinOpenAPI`](#builtinopenapi) for the document [`OpenAPI`](./openapi.md) serves and [`BuiltinMetrics`](#builtinmetrics) for the page [`ServeMetrics`](./observability.md) serves, and empty for every route the application wrote; for these two `Method` is `GET`, `Pattern` is the path given and `OperationID` is empty. A function that refuses what it does not know refuses them too, so a guard that serves them openly returns nil for their `Builtin`. Only the app-level `UseEach` reaches them. The paths of `WithHealth` are not passed.
+RouteInfo is what the function given to [`UseEach`](#useeach) is told about one route at Registration: a value of copies, with nothing of the framework's inside it. `Method` is the route's method (`GET` for a WebSocket and a Static route). `Pattern` is the pattern with its groups' prefixes as it was registered (`/orders/{id}`); a Static route's ends in `/{path...}`. `OperationID` is the operationId the API document gives the route, given with `OperationID` or made from the method and path; it is empty for a route the document leaves out (Static, `Undocumented`, so every `stdhttp.Mount` route) and for a method the document has no name for; a WebSocket route has the id of its handshake's `get`. `Tags` are the route's tags, the outermost group's first. `Deprecated` is true for a route given [`Deprecated`](./openapi.md#deprecated), itself or through a group, including a route the document leaves out; it is the zero value, false, otherwise. `WebSocket` and `Static` say which kind of route it is. `Builtin` is [`BuiltinOpenAPI`](#builtinopenapi) for the document [`OpenAPI`](./openapi.md) serves and [`BuiltinMetrics`](#builtinmetrics) for the page [`ServeMetrics`](./observability.md) serves, and empty for every route the application wrote; for these two `Method` is `GET`, `Pattern` is the path given and `OperationID` is empty. A function that refuses what it does not know refuses them too, so a guard that serves them openly returns nil for their `Builtin`. Only the app-level `UseEach` reaches them. The paths of `Options.Health` are not passed.
 
 Guide: [middleware](../guide/middleware.md#default-deny-a-middleware-built-for-each-route). Decision: [ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md).
 
@@ -557,7 +558,7 @@ BuiltinMetrics is the [`RouteInfo`](#routeinfo) `Builtin` of the route [`ServeMe
 func UseEach(build func(r RouteInfo) (Middleware, error)) RouteOption
 ```
 
-UseEach is the option spelling of [`App.UseEach`](./app.md#appuseeach) and [`Group.UseEach`](./app.md#groupuseeach): given to a route it builds that route's middleware, given to `Group` it builds one for every route of the group. `build` is called once for each route it reaches, at Registration, with the route's [`RouteInfo`](#routeinfo), with the Registration lock held (it must not register anything). A `Middleware` it returns runs inside every `Use` middleware of the route, next to the handler; several apply outermost scope first. A nil `Middleware`, or a nil `MiddlewareFunc`, means none for this route; one whose [`MiddlewareInfo`](#middlewareinfo) says `AppOnly` or cannot be kept is refused. An error refuses the route: the program panics naming the route, the line of the `UseEach` and the line of the route, with the error's text (``GET /x: the function given to UseEach (at main.go:9) refused the route: no permission for getX``, then `registered at main.go:12`). A nil function is refused (`GET /x: UseEach: the function is nil`). The option cannot be late, unlike the methods.
+UseEach is the option spelling of [`App.UseEach`](./app.md#appuseeach) and [`Router.UseEach`](./app.md#routeruseeach): given to a route it builds that route's middleware. `build` is called once for each route it reaches, by `App.Check`, with the route's [`RouteInfo`](#routeinfo) (it must not register anything). A `Middleware` it returns runs inside every `Use` middleware of the route, next to the handler; several apply outermost scope first. A nil `Middleware`, or a nil `MiddlewareFunc`, means none for this route; one whose [`MiddlewareInfo`](#middlewareinfo) says `AppOnly` or cannot be kept is refused. An error refuses the route: `Check` returns it naming the route, the line of the `UseEach` and the line of the route, with the error's text (``GET /x: the function given to UseEach (at main.go:9) refused the route: no permission for getX``, then `registered at main.go:12`). A nil function is refused (`GET /x: UseEach: the function is nil`). The option is part of the route, so it is never late.
 
 Allocations: a route with a built middleware costs what the same route with `Use` costs, 2 for a typed JSON request; a route whose `build` returned nil costs what a route with no middleware costs ([ADR 0003](../adr/0003-the-trade-budget.md)); `build` runs at Registration only.
 
@@ -569,7 +570,7 @@ Allocations: a route with a built middleware costs what the same route with `Use
 func CORS(o CORSOptions) Middleware
 ```
 
-CORS is the cross-origin middleware. It is app middleware (`app.Use`), because a preflight is an OPTIONS request that no route has and app middleware runs before routing. Given to a group or a route (`bites.Use`, `Group.Use`, or returned by a `UseEach` function) it would never see a preflight, which would be a 405, so that is refused at Registration; `CORSOptions.Paths` limits it to part of the app.
+CORS is the cross-origin middleware. It is app middleware (`app.Use`), because a preflight is an OPTIONS request that no route has and app middleware runs before routing. Given to a group or a route (`bites.Use`, `Router.Use`, or returned by a `UseEach` function) it would never see a preflight, which would be a 405, so that is refused at Registration; `CORSOptions.Paths` limits it to part of the app.
 
 - A preflight (OPTIONS with `Origin` and `Access-Control-Request-Method`) is answered here with a 204 and never reaches the router. It is allowed when the origin is listed, the requested method is in `Methods` and every requested header is in `Headers`; then the answer carries the `Access-Control-Allow-*` headers. A preflight that is not allowed gets the same 204 with none of them, which is what makes the browser refuse the real request.
 - Every other request is passed on, and the headers of an allowed origin are added to the answer whatever it is: a 200, a 404, a 405, a 400 or any other problem+json, so the browser lets the page read the error. That includes the 500 the engine writes after a panic in the route, a Provider or a middleware inside CORS: the origin is decided before the next layer runs and its headers are recorded for that 500, though the chain never returns ([ADR 0032](../adr/0032-four-first-party-middleware.md)). A panic in a middleware outside CORS, or in `AllowOrigin`, comes before the decision and gets none. A request from an origin that is not listed is served normally, without the headers.
@@ -695,7 +696,7 @@ It panics when `d` is zero or negative: `Timeout: the duration is 0s, which is n
 <!-- compiles: body -->
 
 ```go
-app.Get("/report", func(ctx context.Context, in struct{}) (bites.Text, error) {
+app.Public().Get("/report", func(ctx context.Context, in struct{}) (bites.Text, error) {
 	select {
 	case <-ctx.Done():
 		return bites.Text{}, context.Cause(ctx)

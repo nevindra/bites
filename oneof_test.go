@@ -15,8 +15,10 @@ type itemAnswer = bites.OneOf4[bites.Created[Item], bites.NoContent, Item, bites
 
 func TestAOneOfAnswersWithTheVariantTheHandlerChoseAsIfItWereReturnedAlone(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Post("/v", func(_ context.Context, in struct{ Query struct{ Kind string } }) (itemAnswer, error) {
-			switch in.Query.Kind {
+		app.Public().Post("/v", func(_ context.Context, in struct {
+			Kind string `query:"kind"`
+		}) (itemAnswer, error) {
+			switch in.Kind {
 			case "created":
 				return itemAnswer{}.A(bites.Created[Item]{Body: Item{ID: 1}, Location: "/v/1", Header: bites.Header{"X-A": {"1"}}}), nil
 			case "none":
@@ -50,11 +52,11 @@ func TestAOneOfAnswersWithTheVariantTheHandlerChoseAsIfItWereReturnedAlone(t *te
 func TestAStreamVariantOfAOneOfIsStreamedAsAStreamReturnedAlone(t *testing.T) {
 	type answer = bites.OneOf2[bites.NotModified, bites.Stream]
 	type fresh struct {
-		Query struct{ Fresh bites.Opt[bool] }
+		Fresh bites.Opt[bool] `query:"fresh"`
 	}
 	srv := start(t, func(app *bites.App) {
-		app.Get("/s", func(_ context.Context, in fresh) (answer, error) {
-			if in.Query.Fresh.Or(false) {
+		app.Public().Get("/s", func(_ context.Context, in fresh) (answer, error) {
+			if in.Fresh.Or(false) {
 				return answer{}.A(bites.NotModified{Header: bites.Header{"ETag": {`"v1"`}}}), nil
 			}
 			return answer{}.B(bites.Stream{Header: bites.Header{"Content-Type": {"text/plain"}}, Write: func(_ context.Context, w *bites.StreamWriter) error {
@@ -73,7 +75,7 @@ func TestAStreamVariantOfAOneOfIsStreamedAsAStreamReturnedAlone(t *testing.T) {
 
 func TestAOneOfWithNoVariantChosenAndNoErrorIsALogged500NamingTheOneOf(t *testing.T) {
 	srv, logs := startLogged(t, func(app *bites.App) {
-		app.Get("/v", func(context.Context, none) (bites.OneOf2[Item, bites.NoContent], error) {
+		app.Public().Get("/v", func(context.Context, none) (bites.OneOf2[Item, bites.NoContent], error) {
 			return bites.OneOf2[Item, bites.NoContent]{}, nil
 		})
 	})
@@ -86,7 +88,7 @@ func TestAOneOfWithNoVariantChosenAndNoErrorIsALogged500NamingTheOneOf(t *testin
 
 func TestAZeroOneOfReturnedWithAnErrorIsAnsweredByTheError(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Get("/v", func(context.Context, none) (bites.OneOf2[Item, bites.NoContent], error) {
+		app.Public().Get("/v", func(context.Context, none) (bites.OneOf2[Item, bites.NoContent], error) {
 			return bites.OneOf2[Item, bites.NoContent]{}, bites.NewError(404, "no such item")
 		})
 	})
@@ -117,9 +119,9 @@ type docAnswer = bites.OneOf3[bites.OK[docUser], bites.Created[docUser], docUser
 
 func TestAOneOfIsDescribedInTheDocumentExactlyAsReturnsDescribesTheSameTypes(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Put("/a/{id}", func(context.Context, GetUser) (docAnswer, error) { return docAnswer{}, nil })
-		app.Put("/b/{id}", func(context.Context, GetUser) (any, error) { return nil, nil },
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Put("/a/{id}", func(context.Context, GetUser) (docAnswer, error) { return docAnswer{}, nil })
+		app.Public().Put("/b/{id}", func(context.Context, GetUser) (any, error) { return nil, nil },
 			bites.Returns[bites.OK[docUser]](), bites.Returns[bites.Created[docUser]](), bites.Returns[docUser]())
 	})
 	a, b := dig(doc, "paths", "/a/{id}", "put", "responses"), dig(doc, "paths", "/b/{id}", "put", "responses")
@@ -133,11 +135,11 @@ func TestAOneOfIsDescribedInTheDocumentExactlyAsReturnsDescribesTheSameTypes(t *
 
 func TestTwoVariantsOfOneStatusWithDifferentSchemasAreAOneOfInTheDocument(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Get("/v", func(context.Context, none) (bites.OneOf2[docUser, bites.Text], error) {
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Get("/v", func(context.Context, none) (bites.OneOf2[docUser, bites.Text], error) {
 			return bites.OneOf2[docUser, bites.Text]{}, errors.New("unused")
 		})
-		app.Get("/w", func(context.Context, none) (bites.OneOf2[docUser, bites.OK[Item]], error) {
+		app.Public().Get("/w", func(context.Context, none) (bites.OneOf2[docUser, bites.OK[Item]], error) {
 			return bites.OneOf2[docUser, bites.OK[Item]]{}, errors.New("unused")
 		})
 	})

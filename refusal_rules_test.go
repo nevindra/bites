@@ -3,651 +3,780 @@ package bites_test
 import (
 	"context"
 	"fmt"
-	"math"
 	"strings"
 	"testing"
 
 	"github.com/nevindra/bites"
 )
 
-// The rows of the refusal table of ADR 0007 for the rules a type carries in its methods (Length,
-// Range, Items, Members, Unique, MultipleOf, the exclusive bounds, Pattern, Format, Check, Values),
-// its Example, its Descriptions and DeprecatedFields, and a JSONSchema method. The harness (here,
-// at, the runner and the shared fixtures) is refusal_test.go.
+// The rows of the refusal table of ADR 0007 for the rule tags of a field (validate, pattern and
+// example, ADR 0021 and ADR 0020), for a type that still declares one of the rule methods that are
+// no longer read, and for a type's Descriptions, DeprecatedFields and JSONSchema. The harness
+// (here, at, the runner and the shared fixtures) is refusal_test.go.
 
-// The types of the CSV and near-name rows (ADR 0042, ADR 0021): a CommaSeparated that is not the
-// rule, and a method one edit from a rule's name with the rule's shape.
+// The Inputs of the tag rows: one field each, whose tag is the mistake its row names.
 type (
-	typoSlug string
-	typoTags []string
-	typoQty  int
+	TagTypo struct {
+		Slug string `query:"slug" validate:"mx=40"`
+	}
+	TagSlugish struct {
+		Body struct {
+			Name string `validate:"slugish"`
+		}
+	}
+	TagGte struct {
+		Page int `query:"page" validate:"gte=1"`
+	}
+	TagLte struct {
+		Body struct {
+			Qty int `validate:"lte=99"`
+		}
+	}
+	TagRequired struct {
+		Body struct {
+			Name string `validate:"required,max=40"`
+		}
+	}
+	TagOmitempty struct {
+		Sort string `query:"sort" validate:"omitempty,oneof=asc desc"`
+	}
+	TagCrossField struct {
+		Body struct {
+			Password string `validate:"eqfield=Confirm"`
+		}
+	}
+	TagKeys struct {
+		Filter map[string]string `query:"filter" validate:"dive,keys,oneof=a b,endkeys"`
+	}
+	TagTwice struct {
+		Body struct {
+			Name string `validate:"max=4,max=5"`
+		}
+	}
+	TagNoArg struct {
+		Body struct {
+			Name string `validate:"max"`
+		}
+	}
+	TagArg struct {
+		Body struct {
+			Tags []string `validate:"unique=true"`
+		}
+	}
+	TagEmpty struct {
+		Body struct {
+			Name string `validate:""`
+		}
+	}
+	TagComma struct {
+		Body struct {
+			Name string `validate:"min=1,,max=4"`
+		}
+	}
+	TagMinAboveMax struct {
+		Body struct {
+			Name string `validate:"min=5,max=2"`
+		}
+	}
+	TagMinAboveMaxQuery struct {
+		Name string `query:"name" validate:"min=5,max=2"`
+	}
+	TagMaxZero struct {
+		Body struct {
+			Name string `validate:"max=0"`
+		}
+	}
+	TagLenAndMin struct {
+		Body struct {
+			Code string `validate:"len=4,min=1"`
+		}
+	}
+	TagLengthText struct {
+		Body struct {
+			Name string `validate:"max=ten"`
+		}
+	}
+	TagLengthNeg struct {
+		Body struct {
+			Name string `validate:"min=-1"`
+		}
+	}
+	TagMinOnBool struct {
+		Body struct {
+			On bool `validate:"min=1"`
+		}
+	}
+	TagItemsBackwards struct {
+		Body struct {
+			Tags []string `validate:"min=4,max=2"`
+		}
+	}
+	TagItemsZero struct {
+		Body struct {
+			Tags []string `validate:"max=0"`
+		}
+	}
+	TagItemsBackwardsQuery struct {
+		Tags []string `query:"tags" validate:"min=4,max=2"`
+	}
+	TagMembersBackwards struct {
+		Body struct {
+			Meta map[string]string `validate:"min=3,max=1"`
+		}
+	}
+	TagMinOnBytes struct {
+		Body struct {
+			Blob []byte `validate:"min=1"`
+		}
+	}
+	TagMinOnStruct struct {
+		Body struct {
+			Addr struct{ City string } `validate:"min=1"`
+		}
+	}
+	TagOnText struct {
+		Body struct {
+			At bites.Date `validate:"min=1"`
+		}
+	}
+	TagNarrowInt struct {
+		Body struct {
+			N int8 `validate:"max=300"`
+		}
+	}
+	TagIntBackwards struct {
+		Body struct {
+			N int `validate:"min=9,max=1"`
+		}
+	}
+	TagIntFraction struct {
+		Body struct {
+			N int `validate:"min=0.5"`
+		}
+	}
+	TagGtOnInt struct {
+		Body struct {
+			N int `validate:"gt=0"`
+		}
+	}
+	TagGtAndMin struct {
+		Body struct {
+			F float64 `validate:"gt=0,min=1"`
+		}
+	}
+	TagLtAndMax struct {
+		Body struct {
+			F float64 `validate:"lt=1,max=1"`
+		}
+	}
+	TagGtLtEmpty struct {
+		Body struct {
+			F float64 `validate:"gt=1,lt=1"`
+		}
+	}
+	TagGtOnString struct {
+		Body struct {
+			S string `validate:"gt=1"`
+		}
+	}
+	TagNaN struct {
+		Body struct {
+			F float64 `validate:"lt=NaN"`
+		}
+	}
+	TagInf struct {
+		Body struct {
+			F float64 `validate:"max=+Inf"`
+		}
+	}
+	TagFloatBackwards struct {
+		Body struct {
+			F float64 `validate:"min=5,max=1.5"`
+		}
+	}
+	TagWideFloat32 struct {
+		Body struct {
+			F float32 `validate:"max=1e39"`
+		}
+	}
+	TagMulZero struct {
+		Body struct {
+			N int `validate:"multipleof=0"`
+		}
+	}
+	TagMulOne struct {
+		Body struct {
+			N int `validate:"multipleof=1"`
+		}
+	}
+	TagMulNeg struct {
+		Body struct {
+			F float64 `validate:"multipleof=-0.5"`
+		}
+	}
+	TagMulOnString struct {
+		Body struct {
+			S string `validate:"multipleof=2"`
+		}
+	}
+	TagMulOnBool struct {
+		Body struct {
+			B bool `validate:"multipleof=2"`
+		}
+	}
+	TagMulNoneIn struct {
+		Body struct {
+			N int `validate:"min=1,max=4,multipleof=5"`
+		}
+	}
+	TagMulFloatNoneIn struct {
+		Body struct {
+			F float64 `validate:"min=0.1,max=0.4,multipleof=0.5"`
+		}
+	}
+	TagMulOnList struct {
+		Body struct {
+			L []int `validate:"multipleof=2"`
+		}
+	}
+	TagUniqueOnMap struct {
+		Body struct {
+			M map[string]string `validate:"unique"`
+		}
+	}
+	TagUniqueOnString struct {
+		Body struct {
+			S string `validate:"unique"`
+		}
+	}
+	TagUniqueOfStructs struct {
+		Body struct {
+			L []struct{ A string } `validate:"unique"`
+		}
+	}
+	TagUniqueOnBytes struct {
+		Body struct {
+			B []byte `validate:"unique"`
+		}
+	}
+	TagUniqueOnInt struct {
+		Body struct {
+			N int `validate:"unique"`
+		}
+	}
+	TagOneofEmpty struct {
+		Kind string `query:"kind" validate:"oneof="`
+	}
+	TagOneofTwice struct {
+		Kind string `query:"kind" validate:"oneof=a b a"`
+	}
+	TagOneofIntWord struct {
+		Body struct {
+			N int `validate:"oneof=1 two"`
+		}
+	}
+	TagOneofAndMax struct {
+		Body struct {
+			S string `validate:"oneof=a b,max=3"`
+		}
+	}
+	TagOneofFloat struct {
+		Body struct {
+			F float64 `validate:"oneof=1 2"`
+		}
+	}
+	TagFormatOnInt struct {
+		Body struct {
+			N int `validate:"email"`
+		}
+	}
+	TagFormatOnList struct {
+		Body struct {
+			L []string `validate:"email"`
+		}
+	}
+	TagFormatAndOneof struct {
+		Body struct {
+			S string `validate:"uuid,oneof=a"`
+		}
+	}
+	TagFormatOnText struct {
+		Body struct {
+			At bites.Date `validate:"hostname"`
+		}
+	}
+	TagTwoFormats struct {
+		Body struct {
+			S string `validate:"email,url"`
+		}
+	}
+	TagFormatOut struct {
+		L []string `validate:"email"`
+	}
+	TagDiveOnString struct {
+		Body struct {
+			S string `validate:"dive,max=3"`
+		}
+	}
+	TagDiveEmpty struct {
+		Body struct {
+			L []string `validate:"max=3,dive"`
+		}
+	}
+	TagReadOnlyQuery struct {
+		ID string `query:"id" validate:"readonly"`
+	}
+	TagReadOnlyDive struct {
+		Body struct {
+			L []string `validate:"dive,readonly"`
+		}
+	}
+	TagPatternEmpty struct {
+		Body struct {
+			S string `pattern:""`
+		}
+	}
+	TagPatternBroken struct {
+		Body struct {
+			S string `pattern:"(ab"`
+		}
+	}
+	TagPatternDot struct {
+		Body struct {
+			S string `pattern:"^.+$"`
+		}
+	}
+	TagPatternSpace struct {
+		Body struct {
+			S string `pattern:"^\\s*$"`
+		}
+	}
+	TagPatternNamed struct {
+		Body struct {
+			S string `pattern:"(?P<year>\\d{4})"`
+		}
+	}
+	TagPatternFlag struct {
+		Body struct {
+			S string `pattern:"(?i)abc"`
+		}
+	}
+	TagPatternTextAnchor struct {
+		Body struct {
+			S string `pattern:"\\Aabc\\z"`
+		}
+	}
+	TagPatternPosix struct {
+		Body struct {
+			S string `pattern:"^[[:alpha:]]+$"`
+		}
+	}
+	TagPatternScript struct {
+		Body struct {
+			S string `pattern:"^\\pL+$"`
+		}
+	}
+	TagPatternBrace struct {
+		Body struct {
+			S string `pattern:"a{"`
+		}
+	}
+	TagPatternClassRange struct {
+		Body struct {
+			S string `pattern:"[\\d-x]"`
+		}
+	}
+	TagPatternAnchorRepeat struct {
+		Body struct {
+			S string `pattern:"^*a"`
+		}
+	}
+	TagPatternOnInt struct {
+		Body struct {
+			N int32 `pattern:"^a$"`
+		}
+	}
+	TagPatternAndOneof struct {
+		Body struct {
+			S string `validate:"oneof=a" pattern:"^a$"`
+		}
+	}
+	TagPatternOnText struct {
+		Body struct {
+			At bites.Date `pattern:"^a$"`
+		}
+	}
+	TagExampleBody struct {
+		Body struct {
+			H string `validate:"min=3,max=12" example:"ab"`
+		}
+	}
+	TagExampleQuery struct {
+		H string `query:"h" validate:"min=3,max=12" example:"ab"`
+	}
+	TagExampleNotJSON struct {
+		Body struct {
+			N int `example:"seven"`
+		}
+	}
+	TagExampleQueryInt struct {
+		N int `query:"n" example:"seven"`
+	}
 )
 
-func (typoSlug) Lenght() (min, max int) { return 3, 40 }
-func (typoTags) Item() (min, max int)   { return 1, 5 }
-func (typoQty) Rnage() (min, max int64) { return 1, 99 }
-
+// Types that still declare a rule method that is no longer read: each is refused, naming the tag
+// that states the same rule.
 type (
-	TypoLength struct{ Query struct{ Slug typoSlug } }
-	TypoItems  struct{ Body struct{ Tags typoTags } }
-	TypoInBody struct {
-		Body struct{ Lines []struct{ Qty typoQty } }
-	}
-	BadEnum struct{ Query struct{ Kind emptyKind } }
-)
-
-type (
-	BadLengthBody struct {
-		Body struct{ Name badLength }
-	}
-	CountLengthBody struct {
-		Body struct{ Name lengthIsACount }
-	}
-	RangeOnStringQuery struct {
-		Query struct{ Name rangeOnString }
-	}
-	LengthOnIntBody struct {
-		Body struct{ N lengthOnInt }
-	}
-	CheckBoolBody struct {
-		Body struct{ Mail checkReturnsBool }
-	}
-	KeyedBody struct {
-		Body struct{ ByName map[bites.NonEmpty]int }
-	}
-	BadLengthQuery struct {
-		Query struct{ Name badLength }
-	}
-	BadOwnRangeBody struct {
-		Body struct{ N badOwnRange }
-	}
-	NarrowRangeBody struct {
-		Body struct{ N narrowRange }
-	}
-	WholeRangeBody struct {
-		Body struct{ N wholeRange }
-	}
-	WholeLengthBody struct {
-		Body struct{ S wholeLength }
-	}
-	PtrCheckBody struct {
-		Body struct{ Mail ptrCheck }
-	}
-	BadItemsBody struct {
-		Body struct{ L badItems }
-	}
-	ZeroMaxItemsBody struct {
-		Body struct{ L zeroMaxItems }
-	}
-	CountItemsBody struct {
-		Body struct{ L itemsIsACount }
-	}
-	ItemsOnStringQuery struct {
-		Query struct{ S itemsOnString }
-	}
-	ItemsOnBytesBody struct {
-		Body struct{ B itemsOnBytes }
-	}
-	BadItemsQuery struct {
-		Query struct{ L badItems }
-	}
-	EmptyFormatBody struct {
-		Body struct{ S emptyFormat }
-	}
-	FormatLayoutBody struct {
-		Body struct{ S formatLayout }
-	}
-	FormatOnIntBody struct {
-		Body struct{ N formatOnInt }
-	}
-	EmptyFormatOut   struct{ S emptyFormat }
-	EmptyPatternBody struct {
-		Body struct{ S emptyPattern }
-	}
-	BrokenPatternBody struct {
-		Body struct{ S brokenPattern }
-	}
-	DotPatternBody struct {
-		Body struct{ S dotPattern }
-	}
-	SpacePatternBody struct {
-		Body struct{ S spacePattern }
-	}
-	NamedPatternBody struct {
-		Body struct{ S namedPattern }
-	}
-	FlagPatternBody struct {
-		Body struct{ S flagPattern }
-	}
-	TextAnchorPatternBody struct {
-		Body struct{ S textAnchorPattern }
-	}
-	PosixPatternBody struct {
-		Body struct{ S posixPattern }
-	}
-	ScriptPatternBody struct {
-		Body struct{ S scriptPattern }
-	}
-	BracePatternBody struct {
-		Body struct{ S bracePattern }
-	}
-	ClassEscapeRangePatternBody struct {
-		Body struct{ S classEscapeRangePattern }
-	}
-	AnchorRepeatPatternBody struct {
-		Body struct{ S anchorRepeatPattern }
-	}
-	IntPatternBody struct {
-		Body struct{ S intPattern }
-	}
-	PatternIsALayoutBody struct {
-		Body struct{ S patternIsALayout }
-	}
-	EnumPatternBody struct {
-		Body struct{ S enumPattern }
-	}
-	TextPatternBody struct {
-		Body struct{ S textPattern }
-	}
-	NaNRangeBody struct {
-		Body struct{ F nanRange }
-	}
-	InfRangeBody struct {
-		Body struct{ F infRange }
-	}
-	BackwardsFloatRangeBody struct {
-		Body struct{ F backwardsFloatRange }
-	}
-	WholeFloatRangeBody struct {
-		Body struct{ F wholeFloatRange }
-	}
-	WholeFloat32RangeBody struct {
-		Body struct{ F wholeFloat32Range }
-	}
-	WideFloat32RangeBody struct {
-		Body struct{ F wideFloat32Range }
-	}
-	IntRangeOnFloatBody struct {
-		Body struct{ F intRangeOnFloat }
-	}
-	FloatRangeOnIntBody struct {
-		Body struct{ N floatRangeOnInt }
-	}
-	FloatRangeIsACountBody struct {
-		Body struct{ F floatRangeIsACount }
-	}
-	CheckedFormatOnListBody struct {
-		Body struct{ L checkedFormatOnList }
-	}
-	CheckedFormatOnEnumBody struct {
-		Body struct{ S checkedFormatOnEnum }
-	}
-	CheckedFormatOnTextBody struct {
-		Body struct{ S checkedFormatOnText }
-	}
-	CheckedFormatOnListOut struct{ L checkedFormatOnList }
-)
-
-type (
-	badItems                []string
-	zeroMaxItems            []string
-	itemsIsACount           []string
-	itemsOnString           string
-	itemsOnBytes            []byte
-	emptyFormat             string
-	formatLayout            string
-	formatOnInt             int32
-	emptyPattern            string
-	brokenPattern           string
-	dotPattern              string
-	spacePattern            string
-	namedPattern            string
-	flagPattern             string
-	textAnchorPattern       string
-	posixPattern            string
-	scriptPattern           string
-	bracePattern            string
-	classEscapeRangePattern string
-	anchorRepeatPattern     string
-	intPattern              int32
-	patternIsALayout        string
-	enumPattern             string
-	textPattern             string
-)
-
-func (badItems) Items() (int, int)        { return 4, 2 }
-func (zeroMaxItems) Items() (int, int)    { return 0, 0 }
-func (itemsIsACount) Items() int          { return 0 }
-func (itemsOnString) Items() (int, int)   { return 1, 2 }
-func (itemsOnBytes) Items() (int, int)    { return 1, 2 }
-func (emptyFormat) Format() string        { return "" }
-func (formatLayout) Format(string) string { return "x" }
-func (formatOnInt) Format() string        { return "port" }
-
-func (emptyPattern) Pattern() string            { return "" }
-func (brokenPattern) Pattern() string           { return `^[a-$` }
-func (dotPattern) Pattern() string              { return `^.+$` }
-func (spacePattern) Pattern() string            { return `^\s*$` }
-func (namedPattern) Pattern() string            { return `(?P<year>\d{4})` }
-func (flagPattern) Pattern() string             { return `(?i)abc` }
-func (textAnchorPattern) Pattern() string       { return `\Aabc\z` }
-func (posixPattern) Pattern() string            { return `^[[:alpha:]]+$` }
-func (scriptPattern) Pattern() string           { return `^\pL+$` }
-func (bracePattern) Pattern() string            { return `a{` }
-func (classEscapeRangePattern) Pattern() string { return `[\d-x]` }
-func (anchorRepeatPattern) Pattern() string     { return `^*a` }
-func (intPattern) Pattern() string              { return `^a$` }
-func (patternIsALayout) Pattern(string) string  { return `^a$` }
-func (enumPattern) Pattern() string             { return `^a$` }
-func (enumPattern) Values() []enumPattern       { return []enumPattern{"a"} }
-func (*textPattern) Pattern() string            { return `^a$` }
-func (*textPattern) UnmarshalText([]byte) error { return nil }
-
-type (
-	nanRange            float64
-	infRange            float64
-	backwardsFloatRange float64
-	wholeFloatRange     float64
-	wholeFloat32Range   float32
-	wideFloat32Range    float32
-	intRangeOnFloat     float64
-	floatRangeOnInt     int64
-	floatRangeIsACount  float64
-	checkedFormatOnList []string
-	checkedFormatOnEnum string
-	checkedFormatOnText string
-)
-
-func (nanRange) Range() (float64, float64)                { return math.NaN(), 1 }
-func (infRange) Range() (float64, float64)                { return 0, math.Inf(1) }
-func (backwardsFloatRange) Range() (float64, float64)     { return 5, 1.5 }
-func (wholeFloatRange) Range() (float64, float64)         { return -math.MaxFloat64, math.MaxFloat64 }
-func (wholeFloat32Range) Range() (float64, float64)       { return -math.MaxFloat32, math.MaxFloat32 }
-func (wideFloat32Range) Range() (float64, float64)        { return 0, 1e39 }
-func (intRangeOnFloat) Range() (int64, int64)             { return 1, 9 }
-func (floatRangeOnInt) Range() (float64, float64)         { return 0.5, 9 }
-func (floatRangeIsACount) Range() float64                 { return 1 }
-func (checkedFormatOnList) Format() string                { return "email" }
-func (checkedFormatOnEnum) Format() string                { return "uuid" }
-func (checkedFormatOnEnum) Values() []checkedFormatOnEnum { return []checkedFormatOnEnum{"a"} }
-func (*checkedFormatOnText) Format() string               { return "hostname" }
-func (*checkedFormatOnText) UnmarshalText([]byte) error   { return nil }
-
-type ptrCheck string
-
-func (*ptrCheck) Check() error { return nil }
-
-type badLength string
-
-func (badLength) Length() (int, int) { return 5, 2 }
-
-type badOwnRange int
-
-func (badOwnRange) Range() (int64, int64) { return 9, 1 }
-
-type wholeRange int64
-
-func (wholeRange) Range() (int64, int64) { return math.MinInt64, math.MaxInt64 }
-
-type wholeLength string
-
-func (wholeLength) Length() (int, int) { return 0, math.MaxInt }
-
-type narrowRange int32
-
-func (narrowRange) Range() (int64, int64) { return 1, 9 }
-
-type (
-	lengthIsACount   string
-	rangeOnString    string
-	lengthOnInt      int
+	oldLength        string
+	oldRange         int
+	oldFloatRange    float64
+	oldItems         []string
+	oldMembers       map[string]string
+	oldMultipleOf    int
+	oldExclusive     float64
+	oldUnique        []string
+	oldPattern       string
+	oldFormat        string
+	oldOwnFormat     string
+	oldValues        string
+	oldEmptyValues   string
+	oldCheck         string
+	oldPtrCheck      string
+	oldExample       string
+	oldPanicky       string
+	oldStruct        struct{ City string }
 	checkReturnsBool string
+	exampleOfString  string
 )
 
-func (lengthIsACount) Length() int      { return 0 }
-func (rangeOnString) Range() (int, int) { return 1, 64 }
-func (lengthOnInt) Length() (int, int)  { return 1, 9 }
-func (checkReturnsBool) Check() bool    { return true }
+func (oldLength) Length() (int, int)            { return 3, 40 }
+func (oldRange) Range() (int64, int64)          { return 1, 99 }
+func (oldFloatRange) Range() (float64, float64) { return 0, 1.5 }
+func (oldItems) Items() (int, int)              { return 1, 5 }
+func (oldMembers) Members() (int, int)          { return 1, 2 }
+func (oldMultipleOf) MultipleOf() int64         { return 5 }
+func (oldExclusive) ExclusiveMin() float64      { return 0 }
+func (oldUnique) Unique() bool                  { return true }
+func (oldPattern) Pattern() string              { return `^[a-z]+\d$` }
+func (oldFormat) Format() string                { return "email" }
+func (oldOwnFormat) Format() string             { return "port" }
+func (oldValues) Values() []oldValues           { return []oldValues{"asc", "desc"} }
+func (oldEmptyValues) Values() []oldEmptyValues { return nil }
+func (oldCheck) Check() error                   { return nil }
+func (*oldPtrCheck) Check() error               { return nil }
+func (oldExample) Example() oldExample          { return "ayu_k" }
+func (oldPanicky) Example() oldPanicky          { panic("no example today") }
+func (oldStruct) Example() oldStruct            { return oldStruct{City: "Bandung"} }
+func (checkReturnsBool) Check() bool            { return true }
+func (exampleOfString) Example() string         { return "x" }
 
-type emptyKind string
-
-func (emptyKind) Values() []emptyKind { return nil }
+type (
+	OldLengthIn struct {
+		Slug oldLength `query:"slug"`
+	}
+	OldRangeIn      struct{ Body struct{ N oldRange } }
+	OldFloatRangeIn struct{ Body struct{ F oldFloatRange } }
+	OldItemsIn      struct{ Body struct{ L oldItems } }
+	OldItemsQueryIn struct {
+		L oldItems `query:"l"`
+	}
+	OldMembersIn    struct{ Body struct{ M oldMembers } }
+	OldMultipleOfIn struct{ Body struct{ N oldMultipleOf } }
+	OldExclusiveIn  struct{ Body struct{ F oldExclusive } }
+	OldUniqueIn     struct{ Body struct{ L oldUnique } }
+	OldPatternIn    struct{ Body struct{ S oldPattern } }
+	OldFormatIn     struct{ Body struct{ S oldFormat } }
+	OldOwnFormatIn  struct{ Body struct{ S oldOwnFormat } }
+	OldValuesIn     struct {
+		Sort oldValues `query:"sort"`
+	}
+	OldEmptyValuesIn struct {
+		Kind oldEmptyValues `query:"kind"`
+	}
+	OldCheckIn    struct{ Body struct{ S oldCheck } }
+	OldPtrCheckIn struct{ Body struct{ S oldPtrCheck } }
+	OldExampleIn  struct {
+		H oldExample `query:"h"`
+	}
+	OldPanickyIn    struct{ Body struct{ H oldPanicky } }
+	OldStructIn     struct{ Body struct{ A oldStruct } }
+	OldListElemIn   struct{ Body struct{ L []oldLength } }
+	OldResponse     struct{ S oldFormat }
+	DomainMethodsIn struct {
+		Body struct {
+			S checkReturnsBool
+			E exampleOfString
+		}
+	}
+)
 
 type (
 	typoBody    struct{ Name string }
 	typoOut     struct{ Total int }
-	typoPath    struct{ ID int64 }
 	TypoBodyIn  struct{ Body typoBody }
-	TypoOutIn   struct{}
-	TypoQueryIn struct{ Query typoQuery }
-	typoQuery   struct{ Page int }
+	TypoQueryIn struct{ typoQuery }
+	typoQuery   struct {
+		Page int `query:"page"`
+	}
 )
 
 func (typoBody) Descriptions() map[string]string  { return map[string]string{"Nmae": "x", "Name": "ok"} }
 func (typoOut) Descriptions() map[string]string   { return map[string]string{"Totl": "x"} }
 func (typoQuery) Descriptions() map[string]string { return map[string]string{"Pag": "x"} }
 
-type EmbeddedTypoIn struct{ Query struct{ typoQuery } }
+type EmbeddedTypoIn struct{ typoQuery }
 
 func typoOutOut(context.Context, Empty) (typoOut, error) { return typoOut{}, nil }
 
-func TestEveryMistakeInARuleOfATypeIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testing.T) {
+func TestEveryMistakeInARuleTagIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testing.T) {
 	runRefusals(t, "refusal_rules_test.go", []refusal{
-		{"a method one edit from Length", func(a *bites.App) { here(); a.Get("/x", ok[TypoLength]) },
-			"GET /x: TypoLength.Query.Slug: typoSlug has a method Lenght, one edit from the rule Length, which Registration reads and would not find; did you mean Length? Rename it Length if it states the rule, or give it a name that is not one edit from a rule's if it means something else", false},
-		{"a method one edit from Items in a JSON Body", func(a *bites.App) { here(); a.Post("/x", ok[TypoItems]) },
-			"POST /x: TypoItems.Body.Tags: typoTags has a method Item, one edit from the rule Items, which Registration reads and would not find; did you mean Items? Rename it Items if it states the rule, or give it a name that is not one edit from a rule's if it means something else", false},
-		{"a method one edit from Range on a list element", func(a *bites.App) { here(); a.Post("/x", ok[TypoInBody]) },
-			"POST /x: TypoInBody.Body.Lines.Qty: typoQty has a method Rnage, one edit from the rule Range, which Registration reads and would not find; did you mean Range? Rename it Range if it states the rule, or give it a name that is not one edit from a rule's if it means something else", false},
-		{"an enum that lists nothing", func(a *bites.App) { here(); a.Get("/x", ok[BadEnum]) },
-			"GET /x: BadEnum.Query.Kind: bites_test.emptyKind: Values returned nothing, so no request could ever be valid", false},
-		{"a named string type whose Length is not a length, in Body", func(a *bites.App) { here(); a.Post("/x", ok[BadLengthBody]) },
-			"POST /x: BadLengthBody.Body.Name: bites_test.badLength.Length returns (5, 2), which is not a length: it must be 0 <= min <= max with max at least 1", false},
-		{"a Length method that means something else", func(a *bites.App) { here(); a.Post("/x", ok[CountLengthBody]) },
-			"POST /x: CountLengthBody.Body.Name: bites_test.lengthIsACount has a Length method, so it carries a bound, but Length must be func() (min, max int): rename the method if it means something else", false},
-		{"a Range on a string type", func(a *bites.App) { here(); a.Get("/x", ok[RangeOnStringQuery]) },
-			"GET /x: RangeOnStringQuery.Query.Name: bites_test.rangeOnString has a Range method, but a string type's bound is its length: name it Length, func() (min, max int), in characters", false},
-		{"a Length on an integer type", func(a *bites.App) { here(); a.Post("/x", ok[LengthOnIntBody]) },
-			"POST /x: LengthOnIntBody.Body.N: bites_test.lengthOnInt has a Length method, but an integer type's bound is its value: name it Range, func() (min, max int64)", false},
-		{"a Check method that is not func() error", func(a *bites.App) { here(); a.Post("/x", ok[CheckBoolBody]) },
-			"POST /x: CheckBoolBody.Body.Mail: bites_test.checkReturnsBool has a Check method, so it checks its value, but Check must be func() error: rename the method if it means something else", false},
-		{"a named string type whose Length is not a length", func(a *bites.App) { here(); a.Get("/x", ok[BadLengthQuery]) },
-			"GET /x: BadLengthQuery.Query.Name: bites_test.badLength.Length returns (5, 2), which is not a length: it must be 0 <= min <= max with max at least 1", false},
-		{"a named integer type whose Range has max below min", func(a *bites.App) { here(); a.Post("/x", ok[BadOwnRangeBody]) },
-			"POST /x: BadOwnRangeBody.Body.N: bites_test.badOwnRange.Range returns (9, 1), and max is below min, so no value could be valid", false},
-		{"a Range on an integer type other than int and int64", func(a *bites.App) { here(); a.Post("/x", ok[NarrowRangeBody]) },
-			"POST /x: NarrowRangeBody.Body.N: bites_test.narrowRange has a Range, which is read on an int or int64 type, and bites_test.narrowRange is a int32", false},
-		{"a Check with a pointer receiver", func(a *bites.App) { here(); a.Post("/x", ok[PtrCheckBody]) },
-			"POST /x: PtrCheckBody.Body.Mail: bites_test.ptrCheck.Check has a pointer receiver, but a value is checked as it was decoded and must not be kept: declare it on ptrCheck", false},
-		{"an Items whose max is below its min", func(a *bites.App) { here(); a.Post("/x", ok[BadItemsBody]) },
-			"POST /x: BadItemsBody.Body.L: bites_test.badItems.Items returns (4, 2), which is not a count of items: it must be 0 <= min <= max with max at least 1", false},
-		{"an Items whose max is below one", func(a *bites.App) { here(); a.Post("/x", ok[ZeroMaxItemsBody]) },
-			"POST /x: ZeroMaxItemsBody.Body.L: bites_test.zeroMaxItems.Items returns (0, 0), which is not a count of items: it must be 0 <= min <= max with max at least 1", false},
-		{"an Items method that means something else", func(a *bites.App) { here(); a.Post("/x", ok[CountItemsBody]) },
-			"POST /x: CountItemsBody.Body.L: bites_test.itemsIsACount has a Items method, so it carries a bound, but Items must be func() (min, max int): rename the method if it means something else", false},
-		{"an Items on a string type", func(a *bites.App) { here(); a.Get("/x", ok[ItemsOnStringQuery]) },
-			"GET /x: ItemsOnStringQuery.Query.S: bites_test.itemsOnString has an Items method, but Items bounds a list: it is read on a named slice type, and bites_test.itemsOnString is a string", false},
-		{"an Items on a byte slice type", func(a *bites.App) { here(); a.Post("/x", ok[ItemsOnBytesBody]) },
-			"POST /x: ItemsOnBytesBody.Body.B: bites_test.itemsOnBytes has an Items method, but it decodes itself, so its items are not counted", false},
-		{"a list type whose Items is not a count, in Query", func(a *bites.App) { here(); a.Get("/x", ok[BadItemsQuery]) },
-			"GET /x: BadItemsQuery.Query.L: bites_test.badItems.Items returns (4, 2), which is not a count of items: it must be 0 <= min <= max with max at least 1", false},
-		{"a Format that returns an empty string", func(a *bites.App) { here(); a.Post("/x", ok[EmptyFormatBody]) },
-			"POST /x: EmptyFormatBody.Body.S: bites_test.emptyFormat.Format returns an empty string, which names no format: remove the method or name one", false},
-		{"a Format that returns an empty string, in a response", func(a *bites.App) { here(); a.Get("/x", outOf[EmptyFormatOut]) },
-			"GET /x: the output type cannot be written as JSON: EmptyFormatOut.S: bites_test.emptyFormat.Format returns an empty string, which names no format: remove the method or name one", false},
-		{"a Format method that means something else", func(a *bites.App) { here(); a.Post("/x", ok[FormatLayoutBody]) },
-			"POST /x: FormatLayoutBody.Body.S: bites_test.formatLayout has a Format method, so it names its format in the API document, but Format must be func() string: rename the method if it means something else", false},
-		{"a Format on an integer type, which has a format of its own", func(a *bites.App) { here(); a.Post("/x", ok[FormatOnIntBody]) },
-			"POST /x: FormatOnIntBody.Body.N: bites_test.formatOnInt has a Format method, but Format is read on a string type: the API document already gives a int32 its own format", false},
-		{"an ExclusiveMin on an integer type", func(a *bites.App) { here(); a.Post("/x", ok[ExMinOnIntBody]) },
-			"POST /x: ExMinOnIntBody.Body.N: bites_test.exMinOnInt has an ExclusiveMin method, but an integer's bound is stated once, as Range, func() (min, max int64), both included: for a value above n write Range(n+1, ...) and for a value below n write Range(..., n-1)", false},
-		{"an ExclusiveMin beside a Range that bounds the minimum", func(a *bites.App) { here(); a.Post("/x", ok[ExBothMinBody]) },
-			"POST /x: ExBothMinBody.Body.N: bites_test.exBothMin has ExclusiveMin and a Range that already bounds the minimum (1): a side is stated once, so leave Range's min at -math.MaxFloat64 and keep the exclusive bound, or drop ExclusiveMin", false},
-		{"an ExclusiveMax beside a Range that bounds the maximum", func(a *bites.App) { here(); a.Post("/x", ok[ExBothMaxBody]) },
-			"POST /x: ExBothMaxBody.Body.N: bites_test.exBothMax has ExclusiveMax and a Range that already bounds the maximum (10): a side is stated once, so leave Range's max at math.MaxFloat64 and keep the exclusive bound, or drop ExclusiveMax", false},
-		{"exclusive bounds that leave no value", func(a *bites.App) { here(); a.Post("/x", ok[ExEmptyBody]) },
-			"POST /x: ExEmptyBody.Body.N: bites_test.exEmpty states a minimum of 5 and a maximum of 5, and an exclusive bound leaves no value between them", false},
-		{"an ExclusiveMin with another signature", func(a *bites.App) { here(); a.Post("/x", ok[ExWrongSigBody]) },
-			"POST /x: ExWrongSigBody.Body.N: bites_test.exclWrongSig has a ExclusiveMin method, so it carries a rule, but ExclusiveMin must be func() float64: rename the method if it means something else", false},
-		{"an ExclusiveMax on a string type", func(a *bites.App) { here(); a.Post("/x", ok[ExOnStringBody]) },
-			"POST /x: ExOnStringBody.Body.N: bites_test.exOnString has a ExclusiveMax method, but ExclusiveMax is read on a number type and bites_test.exOnString is a string: a string's bound is its length, a Length method, func() (min, max int), in characters", false},
-		{"an ExclusiveMin at the limit of its type", func(a *bites.App) { here(); a.Post("/x", ok[ExAtLimitBody]) },
-			"POST /x: ExAtLimitBody.Body.N: bites_test.exAtLimit.ExclusiveMin returns -1.7976931348623157e+308, which is the limit of float64 and not a bound: drop the method, or give a number inside the type's range", false},
-		{"an ExclusiveMax that is NaN", func(a *bites.App) { here(); a.Post("/x", ok[ExNaNBody]) },
-			"POST /x: ExNaNBody.Body.N: bites_test.exNaN.ExclusiveMax returns NaN, and a bound must be a finite number", false},
-		{"a MultipleOf of zero on an integer type", func(a *bites.App) { here(); a.Post("/x", ok[MulZeroIntBody]) },
-			"POST /x: MulZeroIntBody.Body.N: bites_test.mulZeroInt.MultipleOf returns 0, and a step must be at least 1", false},
-		{"a MultipleOf of one on an integer type", func(a *bites.App) { here(); a.Post("/x", ok[MulOneIntBody]) },
-			"POST /x: MulOneIntBody.Body.N: bites_test.mulOneInt.MultipleOf returns 1, and every integer is a multiple of 1, so it bounds nothing: drop the method", false},
-		{"a MultipleOf below zero on a float type", func(a *bites.App) { here(); a.Post("/x", ok[MulNegFloatBody]) },
-			"POST /x: MulNegFloatBody.Body.N: bites_test.mulNegFloat.MultipleOf returns -0.5, and a step must be greater than 0", false},
-		{"a MultipleOf on a string type", func(a *bites.App) { here(); a.Post("/x", ok[MulOnStringBody]) },
-			"POST /x: MulOnStringBody.Body.N: bites_test.mulOnString has a MultipleOf method, but MultipleOf is read on a number type and bites_test.mulOnString is a string: a string's bound is its length, a Length method, func() (min, max int), in characters", false},
-		{"a MultipleOf on an integer type other than int and int64", func(a *bites.App) { here(); a.Post("/x", ok[MulOnInt32Body]) },
-			"POST /x: MulOnInt32Body.Body.N: bites_test.mulOnInt32 has a MultipleOf, which is read on an int or int64 type, and bites_test.mulOnInt32 is a int32", false},
-		{"a MultipleOf on a bool type", func(a *bites.App) { here(); a.Post("/x", ok[MulOnBoolBody]) },
-			"POST /x: MulOnBoolBody.Body.N: bites_test.mulOnBool has a MultipleOf method, but MultipleOf is read on an int, int64, float32 or float64 type, and bites_test.mulOnBool is a bool", false},
-		{"an integer MultipleOf with a Range that holds no multiple", func(a *bites.App) { here(); a.Post("/x", ok[MulNoneInRangeBody]) },
-			"POST /x: MulNoneInRangeBody.Body.N: bites_test.mulNoneInRange.Range returns (6, 9) and MultipleOf returns 5, and no integer between the two is a multiple of 5, so no value could be valid", false},
-		{"a MultipleOf with another signature", func(a *bites.App) { here(); a.Post("/x", ok[MulWrongSigBody]) },
-			"POST /x: MulWrongSigBody.Body.N: bites_test.mulWrongSig has a MultipleOf method, so it carries a rule, but MultipleOf must be func() int64: rename the method if it means something else", false},
-		{"a float MultipleOf with a range that holds no multiple", func(a *bites.App) { here(); a.Post("/x", ok[MulFloatNoneInBody]) },
-			"POST /x: MulFloatNoneInBody.Body.N: bites_test.mulFloatNoneIn states a minimum of 0.011, a maximum of 0.019 and MultipleOf 0.01, and no number between the two is a multiple of it, so no value could be valid", false},
-		{"a MultipleOf on a slice type", func(a *bites.App) { here(); a.Post("/x", ok[MulOnSliceBody]) },
-			"POST /x: MulOnSliceBody.Body.N: bites_test.mulOnSlice has a MultipleOf method, but MultipleOf is read on an int, int64, float32 or float64 type, and bites_test.mulOnSlice is a slice", false},
-		{"a Unique that returns false", func(a *bites.App) { here(); a.Post("/x", ok[UniqueFalseBody]) },
-			"POST /x: UniqueFalseBody.Body.L: bites_test.uniqueFalse.Unique returns false, which states nothing: drop the method, since a list may repeat an item unless Unique returns true", false},
-		{"a Unique on a map type", func(a *bites.App) { here(); a.Post("/x", ok[UniqueOnMapBody]) },
-			"POST /x: UniqueOnMapBody.Body.M: bites_test.uniqueOnMap has a Unique method, but Unique says a list holds no item twice: it is read on a named slice type, and bites_test.uniqueOnMap is a map", false},
-		{"a Unique on a string type", func(a *bites.App) { here(); a.Post("/x", ok[UniqueOnStringBody]) },
-			"POST /x: UniqueOnStringBody.Body.S: bites_test.uniqueOnString has a Unique method, but Unique says a list holds no item twice: it is read on a named slice type, and bites_test.uniqueOnString is a string", false},
-		{"a Unique on a list of structs", func(a *bites.App) { here(); a.Post("/x", ok[UniqueOfStructsBody]) },
-			"POST /x: UniqueOfStructsBody.Body.L: bites_test.uniqueOfStructs.Unique cannot be checked: its item type struct { A string } is a struct, and only a string, boolean, number, UUID or ULID has an equality a client can be told: state which part of the item must not repeat in the Input's Validate", false},
-		{"a Unique with another signature", func(a *bites.App) { here(); a.Post("/x", ok[UniqueWrongSigBody]) },
-			"POST /x: UniqueWrongSigBody.Body.L: bites_test.uniqueWrongSig has a Unique method, so it says its items are distinct, but Unique must be func() bool: rename the method if it means something else", false},
-		{"a Unique on a byte slice type", func(a *bites.App) { here(); a.Post("/x", ok[UniqueOnBytesBody]) },
-			"POST /x: UniqueOnBytesBody.Body.B: bites_test.uniqueOnBytes has a Unique method, but it decodes itself, so its items are not counted", false},
-		{"a Unique on an integer type", func(a *bites.App) { here(); a.Post("/x", ok[UniqueOnIntBody]) },
-			"POST /x: UniqueOnIntBody.Body.N: bites_test.uniqueOnInt has a Unique method, but Unique says a list holds no item twice: it is read on a named slice type, and bites_test.uniqueOnInt is a int", false},
-		{"a Unique that returns false, in Query", func(a *bites.App) { here(); a.Get("/x", ok[UniqueFalseQuery]) },
-			"GET /x: UniqueFalseQuery.Query.L: bites_test.uniqueFalse.Unique returns false, which states nothing: drop the method, since a list may repeat an item unless Unique returns true", false},
-		{"a Members on a list type", func(a *bites.App) { here(); a.Post("/x", ok[MembersOnListBody]) },
-			"POST /x: MembersOnListBody.Body.L: bites_test.membersOnList has a Members method, but Members bounds a map and bites_test.membersOnList is a list: a list's length is its Items method, func() (min, max int)", false},
-		{"a Members on a string type", func(a *bites.App) { here(); a.Post("/x", ok[MembersOnStringBody]) },
-			"POST /x: MembersOnStringBody.Body.S: bites_test.membersOnString has a Members method, but Members bounds a map: it is read on a named map type, and bites_test.membersOnString is a string", false},
-		{"a Members that is not a count", func(a *bites.App) { here(); a.Post("/x", ok[MembersBadBody]) },
-			"POST /x: MembersBadBody.Body.M: bites_test.membersBad.Members returns (3, 1), which is not a count of members: it must be 0 <= min <= max with max at least 1", false},
-		{"an Items on a map type", func(a *bites.App) { here(); a.Post("/x", ok[ItemsOnMapBody]) },
-			"POST /x: ItemsOnMapBody.Body.M: bites_test.itemsOnMap has an Items method, but Items bounds a list and bites_test.itemsOnMap is a map: a map's size is its Members method, func() (min, max int)", false},
-		{"a Members with another signature", func(a *bites.App) { here(); a.Post("/x", ok[MembersWrongSigBody]) },
-			"POST /x: MembersWrongSigBody.Body.M: bites_test.membersWrongSig has a Members method, so it carries a bound, but Members must be func() (min, max int): rename the method if it means something else", false},
-		{"a Members on an integer type", func(a *bites.App) { here(); a.Post("/x", ok[MembersOnIntBody]) },
-			"POST /x: MembersOnIntBody.Body.N: bites_test.membersOnInt has a Members method, but Members bounds a map: it is read on a named map type, and bites_test.membersOnInt is a int", false},
-		{"a Pattern that returns an empty string", func(a *bites.App) { here(); a.Post("/x", ok[EmptyPatternBody]) },
-			"POST /x: EmptyPatternBody.Body.S: bites_test.emptyPattern.Pattern returns an empty string, which every value matches: remove the method or write a pattern", false},
-		{"a Pattern that does not compile", func(a *bites.App) { here(); a.Post("/x", ok[BrokenPatternBody]) },
-			"POST /x: BrokenPatternBody.Body.S: bites_test.brokenPattern.Pattern \"^[a-$\" does not compile: error parsing regexp: invalid character class range: `a-$`", false},
-		{"a Pattern that uses the dot", func(a *bites.App) { here(); a.Post("/x", ok[DotPatternBody]) },
-			"POST /x: DotPatternBody.Body.S: bites_test.dotPattern.Pattern \"^.+$\" uses ., which RE2 reads as any character but \\n and ECMA-262 as any but \\n, \\r, U+2028 and U+2029: write the class, as [^\\n\\r]", false},
-		{"a Pattern that uses \\s", func(a *bites.App) { here(); a.Post("/x", ok[SpacePatternBody]) },
-			"POST /x: SpacePatternBody.Body.S: bites_test.spacePattern.Pattern \"^\\\\s*$\" uses \\s, which RE2 reads as [\\t\\n\\f\\r ] and ECMA-262 as that and \\v, U+00A0, U+FEFF and the Unicode spaces: write the class, as [ \\t\\n\\r\\f]", false},
-		{"a Pattern with a (?P<name>) group", func(a *bites.App) { here(); a.Post("/x", ok[NamedPatternBody]) },
-			"POST /x: NamedPatternBody.Body.S: bites_test.namedPattern.Pattern \"(?P<year>\\\\d{4})\" uses a (?P<name>...) group, which ECMA-262 does not have: write (?<name>...) or (...)", false},
-		{"a Pattern with an inline flag", func(a *bites.App) { here(); a.Post("/x", ok[FlagPatternBody]) },
-			"POST /x: FlagPatternBody.Body.S: bites_test.flagPattern.Pattern \"(?i)abc\" uses a flag or lookaround group (?i, which ECMA-262 does not read as RE2 does: only (?:...) and (?<name>...) are allowed", false},
-		{"a Pattern with \\A and \\z", func(a *bites.App) { here(); a.Post("/x", ok[TextAnchorPatternBody]) },
-			"POST /x: TextAnchorPatternBody.Body.S: bites_test.textAnchorPattern.Pattern \"\\\\Aabc\\\\z\" uses the escape \\A, which RE2 and ECMA-262 (with the u flag) do not read alike: only \\d \\D \\w \\W \\b \\B \\t \\n \\r \\f \\v \\xHH, \\p{X} and a backslash before ^$\\.*+?()[]{}|/ are allowed", false},
-		{"a Pattern with a POSIX class", func(a *bites.App) { here(); a.Post("/x", ok[PosixPatternBody]) },
-			"POST /x: PosixPatternBody.Body.S: bites_test.posixPattern.Pattern \"^[[:alpha:]]+$\" uses a POSIX class like [[:alpha:]], which ECMA-262 does not have: write the range, as a-zA-Z", false},
-		{"a Pattern with \\p without braces", func(a *bites.App) { here(); a.Post("/x", ok[ScriptPatternBody]) },
-			"POST /x: ScriptPatternBody.Body.S: bites_test.scriptPattern.Pattern \"^\\\\pL+$\" uses \\p other than \\p{L} with a general category name: ECMA-262 has no one-letter \\pL and reads scripts as \\p{Script=Greek}", false},
-		{"a Pattern with a { that is not a repeat count", func(a *bites.App) { here(); a.Post("/x", ok[BracePatternBody]) },
-			"POST /x: BracePatternBody.Body.S: bites_test.bracePattern.Pattern \"a{\" has a { that does not begin a repeat count, which ECMA-262 refuses: write \\{", false},
-		{"a Pattern with a class escape as a range start", func(a *bites.App) { here(); a.Post("/x", ok[ClassEscapeRangePatternBody]) },
-			"POST /x: ClassEscapeRangePatternBody.Body.S: bites_test.classEscapeRangePattern.Pattern \"[\\\\d-x]\" uses a range with \\d, \\D, \\w or \\W as its start, which ECMA-262 refuses", false},
-		{"a Pattern that repeats an anchor", func(a *bites.App) { here(); a.Post("/x", ok[AnchorRepeatPatternBody]) },
-			"POST /x: AnchorRepeatPatternBody.Body.S: bites_test.anchorRepeatPattern.Pattern \"^*a\" repeats an anchor, which ECMA-262 refuses", false},
-		{"a Pattern on an integer type", func(a *bites.App) { here(); a.Post("/x", ok[IntPatternBody]) },
-			"POST /x: IntPatternBody.Body.S: bites_test.intPattern has a Pattern method, but Pattern is read on a string type, and bites_test.intPattern is a int32", false},
-		{"a Pattern method that means something else", func(a *bites.App) { here(); a.Post("/x", ok[PatternIsALayoutBody]) },
-			"POST /x: PatternIsALayoutBody.Body.S: bites_test.patternIsALayout has a Pattern method, so it carries a pattern, but Pattern must be func() string: rename the method if it means something else", false},
-		{"a Pattern on an enum", func(a *bites.App) { here(); a.Post("/x", ok[EnumPatternBody]) },
-			"POST /x: EnumPatternBody.Body.S: bites_test.enumPattern has a Pattern method and a Values method, but an enum lists every value it accepts: drop the Pattern", false},
-		{"a Pattern on a type that decodes itself", func(a *bites.App) { here(); a.Post("/x", ok[TextPatternBody]) },
-			"POST /x: TextPatternBody.Body.S: bites_test.textPattern has a Pattern method, but it decodes itself, so its pattern would not be checked", false},
-		{"a Range on a float type with a NaN bound", func(a *bites.App) { here(); a.Post("/x", ok[NaNRangeBody]) }, `POST /x: NaNRangeBody.Body.F: bites_test.nanRange.Range returns (NaN, 1), and a bound must be a finite number: use -math.MaxFloat64 or math.MaxFloat64 for no bound on a side`, false},
-		{"a Range on a float type with an infinite bound", func(a *bites.App) { here(); a.Post("/x", ok[InfRangeBody]) }, `POST /x: InfRangeBody.Body.F: bites_test.infRange.Range returns (0, +Inf), and a bound must be a finite number: use -math.MaxFloat64 or math.MaxFloat64 for no bound on a side`, false},
-		{"a Range on a float type whose max is below its min", func(a *bites.App) { here(); a.Post("/x", ok[BackwardsFloatRangeBody]) }, `POST /x: BackwardsFloatRangeBody.Body.F: bites_test.backwardsFloatRange.Range returns (5, 1.5), and max is below min, so no value could be valid`, false},
-		{"a Range on a float64 type that is the whole of it", func(a *bites.App) { here(); a.Post("/x", ok[WholeFloatRangeBody]) }, `POST /x: WholeFloatRangeBody.Body.F: bites_test.wholeFloatRange.Range returns the whole of float64 and bounds nothing: drop the method`, false},
-		{"a Range on a float32 type that is the whole of it", func(a *bites.App) { here(); a.Post("/x", ok[WholeFloat32RangeBody]) }, `POST /x: WholeFloat32RangeBody.Body.F: bites_test.wholeFloat32Range.Range returns the whole of float32 and bounds nothing: drop the method`, false},
-		{"a Range on a float32 type with a bound outside float32", func(a *bites.App) { here(); a.Post("/x", ok[WideFloat32RangeBody]) }, `POST /x: WideFloat32RangeBody.Body.F: bites_test.wideFloat32Range.Range returns (0, 1e+39), which is outside the range of a float32 (-3.4028234663852886e+38 to 3.4028234663852886e+38): use -math.MaxFloat32 or math.MaxFloat32 for no bound on a side, or make bites_test.wideFloat32Range a float64 type`, false},
-		{"a Range with integer bounds on a float type", func(a *bites.App) { here(); a.Post("/x", ok[IntRangeOnFloatBody]) }, `POST /x: IntRangeOnFloatBody.Body.F: bites_test.intRangeOnFloat has a Range method that returns int64 bounds, but a float type's bound is float64: name it Range, func() (min, max float64), or make bites_test.intRangeOnFloat an int64 type`, false},
-		{"a Range with float bounds on an integer type", func(a *bites.App) { here(); a.Post("/x", ok[FloatRangeOnIntBody]) }, `POST /x: FloatRangeOnIntBody.Body.N: bites_test.floatRangeOnInt has a Range method that returns float64 bounds, but an integer type's bound is int64: name it Range, func() (min, max int64), or make bites_test.floatRangeOnInt a float64 type`, false},
-		{"a Range on a float type with another signature", func(a *bites.App) { here(); a.Post("/x", ok[FloatRangeIsACountBody]) }, `POST /x: FloatRangeIsACountBody.Body.F: bites_test.floatRangeIsACount has a Range method, so it carries a bound, but Range must be func() (min, max float64): rename the method if it means something else`, false},
-		{"a checked Format on a type that is not a string", func(a *bites.App) { here(); a.Post("/x", ok[CheckedFormatOnListBody]) }, `POST /x: CheckedFormatOnListBody.Body.L: bites_test.checkedFormatOnList.Format returns "email", a format the framework checks, but bites_test.checkedFormatOnList is a slice and only a string can be checked: make it a string type, or name another format`, false},
-		{"a checked Format on a type that is not a string, in a response", func(a *bites.App) { here(); a.Get("/x", outOf[CheckedFormatOnListOut]) }, `GET /x: the output type cannot be written as JSON: CheckedFormatOnListOut.L: bites_test.checkedFormatOnList.Format returns "email", a format the framework checks, but bites_test.checkedFormatOnList is a slice and only a string can be checked: make it a string type, or name another format`, false},
-		{"a checked Format on an enum", func(a *bites.App) { here(); a.Post("/x", ok[CheckedFormatOnEnumBody]) }, `POST /x: CheckedFormatOnEnumBody.Body.S: bites_test.checkedFormatOnEnum has a Format method naming "uuid", which the framework checks, and a Values method, but an enum lists every value it accepts: drop the Format or the Values`, false},
-		{"a checked Format on a type that decodes itself", func(a *bites.App) { here(); a.Post("/x", ok[CheckedFormatOnTextBody]) }, `POST /x: CheckedFormatOnTextBody.Body.S: bites_test.checkedFormatOnText has a Format method naming "hostname", which the framework checks, but it decodes itself, so its format would not be checked: drop the Format or check in its UnmarshalText`, false},
-		{"a constraint type as a map key", func(a *bites.App) { here(); a.Post("/x", ok[KeyedBody]) },
-			"POST /x: KeyedBody.Body.ByName: a map key cannot be bites.NonEmpty: a key is not checked against a constraint, so the type would promise what nothing enforces", false},
-		{"Example that its own type refuses in a Body", func(a *bites.App) {
-			here()
-			a.Post("/x", docEcho[struct{ Body struct{ H exBadHandle } }, bites.NoContent])
-		},
-			"POST /x: the API description cannot describe the Body: exBadHandle.Example returns \"ab\", which its own type refuses: must be between 3 and 12 characters: change the value so the type accepts it", false},
-		{"Example that its own type refuses in a Query", func(a *bites.App) {
-			here()
-			a.Get("/x", docEcho[struct{ Query struct{ H exBadHandle } }, bites.NoContent])
-		},
-			"GET /x: the API description cannot describe exBadHandle: exBadHandle.Example returns \"ab\", which its own type refuses: must be between 3 and 12 characters: change the value so the type accepts it", false},
-		{"Example that panics", func(a *bites.App) {
-			here()
-			a.Get("/x", docEcho[struct{ Query struct{ P exPanicky } }, bites.NoContent])
-		},
-			"GET /x: the API description cannot describe exPanicky: exPanicky.Example panicked: no example today", false},
-		{"Example that returns another type", func(a *bites.App) {
-			here()
-			a.Get("/x", docEcho[struct{ Query struct{ W exWrongSig } }, bites.NoContent])
-		},
-			"GET /x: the API description cannot describe exWrongSig: exWrongSig.Example has the signature func() string, but an example is a method that returns the type's own value: write func (exWrongSig) Example() exWrongSig, or rename the method", false},
-		{"DeprecatedFields naming a field a Body does not have", func(a *bites.App) { here(); a.Post("/x", docEcho[struct{ Body exStaleDeprecation }, bites.NoContent]) },
-			"POST /x: the API description cannot describe the Body: exStaleDeprecation.DeprecatedFields names Nmae, which is not a field of exStaleDeprecation on the wire (its fields: Name)", false},
-		{"DeprecatedFields naming a field a Query does not have", func(a *bites.App) { here(); a.Get("/x", docEcho[struct{ Query exStaleSection }, bites.NoContent]) },
-			"GET /x: struct { Query bites_test.exStaleSection }.Query.DeprecatedFields names Nmae, which is not a field of exStaleSection (its fields: Name)", false},
-		{"a body field description that names no field", func(a *bites.App) { here(); a.Post("/x", ok[TypoBodyIn]) },
-			"POST /x: the API description cannot describe the Body: typoBody.Descriptions names Nmae, which is not a field of typoBody on the wire (its fields: Name)", false},
-		{"a response field description that names no field", func(a *bites.App) { here(); a.Get("/x", typoOutOut) },
-			"GET /x: the API description cannot describe the response typoOut: typoOut.Descriptions names Totl, which is not a field of typoOut on the wire (its fields: Total)", false},
-		{"a Range that is the whole of its type", func(a *bites.App) { here(); a.Post("/x", ok[WholeRangeBody]) },
-			"POST /x: WholeRangeBody.Body.N: bites_test.wholeRange.Range returns the whole of int64 and bounds nothing: drop the method", false},
-		{"a Length that is the whole of a string", func(a *bites.App) { here(); a.Post("/x", ok[WholeLengthBody]) },
-			"POST /x: WholeLengthBody.Body.S: bites_test.wholeLength.Length returns (0, math.MaxInt), which is the whole of a string and bounds nothing: drop the method", false},
-		{"an embedded section whose Descriptions names a field it lacks", func(a *bites.App) { here(); a.Get("/x", ok[EmbeddedTypoIn]) },
-			"GET /x: typoQuery.Descriptions names Pag, which is not a field of typoQuery (its fields: Page)", false},
-		{"a section field description that names no field", func(a *bites.App) { here(); a.Get("/x", ok[TypoQueryIn]) },
-			"GET /x: TypoQueryIn.Query.Descriptions names Pag, which is not a field of typoQuery (its fields: Page)", false},
+		{"a word that is not a rule, one edit from one", func(a *bites.App) { here(); a.Public().Get("/x", ok[TagTypo]) },
+			"GET /x: TagTypo.Slug: validate:\"mx=40\": mx is not a rule: did you mean max? (the rules: min, max, len, gt, lt, multipleof, oneof, unique, dive, readonly, email, url, uri, uuid, hostname, ipv4, ipv6, ip, date, datetime, accept, maxsize, width, height)", false},
+		{"a word that is not a rule and near none", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagSlugish]) },
+			"POST /x: TagSlugish.Body.Name: validate:\"slugish\": slugish is not a rule (the rules: min, max, len, gt, lt, multipleof, oneof, unique, dive, readonly, email, url, uri, uuid, hostname, ipv4, ipv6, ip, date, datetime, accept, maxsize, width, height)", false},
+		{"gte, which bites writes min", func(a *bites.App) { here(); a.Public().Get("/x", ok[TagGte]) },
+			"GET /x: TagGte.Page: validate:\"gte=1\": gte is not a rule bites reads: bites bounds are inclusive and have one word each: write min=1", false},
+		{"lte, which bites writes max", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagLte]) },
+			"POST /x: TagLte.Body.Qty: validate:\"lte=99\": lte is not a rule bites reads: bites bounds are inclusive and have one word each: write max=99", false},
+		{"required, which a plain field already is", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagRequired]) },
+			"POST /x: TagRequired.Body.Name: validate:\"required,max=40\": required is not a rule bites reads: a plain field is required, an Opt[T] may be absent: drop required", false},
+		{"omitempty, which an Opt states", func(a *bites.App) { here(); a.Public().Get("/x", ok[TagOmitempty]) },
+			"GET /x: TagOmitempty.Sort: validate:\"omitempty,oneof=asc desc\": omitempty is not a rule bites reads: a plain field is required, an Opt[T] may be absent: drop omitempty and make the field an Opt[T] if it may be left out", false},
+		{"a rule across fields", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagCrossField]) },
+			"POST /x: TagCrossField.Body.Password: validate:\"eqfield=Confirm\": eqfield is a rule across fields, which a tag does not state: check it in the Input's Validate", false},
+		{"keys, which a map's key type states", func(a *bites.App) { here(); a.Public().Get("/x", ok[TagKeys]) },
+			"GET /x: TagKeys.Filter: validate:\"dive,keys,oneof=a b,endkeys\": keys is not a rule bites reads: the keys of a map are its key type's to check: give the map a key type that decodes itself, or check the keys in the Input's Validate", false},
+		{"a rule written twice", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagTwice]) },
+			"POST /x: TagTwice.Body.Name: validate:\"max=4,max=5\": max is written twice: state each rule once", false},
+		{"a rule that takes an argument written without one", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagNoArg]) },
+			"POST /x: TagNoArg.Body.Name: validate:\"max\": max takes an argument: write max=10", false},
+		{"a rule that takes no argument written with one", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagArg]) },
+			"POST /x: TagArg.Body.Tags: validate:\"unique=true\": unique takes no argument: write unique alone", false},
+		{"an empty validate tag", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagEmpty]) },
+			"POST /x: TagEmpty.Body.Name: validate:\"\": an empty tag states no rule: remove it", false},
+		{"two commas with no rule between", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagComma]) },
+			"POST /x: TagComma.Body.Name: validate:\"min=1,,max=4\": an empty rule between two commas: remove the extra comma", false},
+		{"a min above the max", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagMinAboveMax]) },
+			"POST /x: TagMinAboveMax.Body.Name: validate:\"min=5,max=2\": min=5 is above max=2, so no value could be valid", false},
+		{"a min above the max, in Query", func(a *bites.App) { here(); a.Public().Get("/x", ok[TagMinAboveMaxQuery]) },
+			"GET /x: TagMinAboveMaxQuery.Name: validate:\"min=5,max=2\": min=5 is above max=2, so no value could be valid", false},
+		{"a max of zero", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagMaxZero]) },
+			"POST /x: TagMaxZero.Body.Name: validate:\"max=0\": max=0 allows only an empty value: the most must be at least 1", false},
+		{"len beside min", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagLenAndMin]) },
+			"POST /x: TagLenAndMin.Body.Code: validate:\"len=4,min=1\": len states the exact count of characters, so min and max beside it say nothing more: drop them", false},
+		{"a length that is not a number", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagLengthText]) },
+			"POST /x: TagLengthText.Body.Name: validate:\"max=ten\": max=ten is not a count of characters: write a whole number of 0 or more, as max=10", false},
+		{"a negative length", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagLengthNeg]) },
+			"POST /x: TagLengthNeg.Body.Name: validate:\"min=-1\": min=-1 is not a count of characters: write a whole number of 0 or more, as min=10", false},
+		{"min on a bool", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagMinOnBool]) },
+			"POST /x: TagMinOnBool.Body.On: validate:\"min=1\": min does not fit bool, a bool: min bounds a string's length, a number, or a list's or a map's count: drop it", false},
+		{"a count on a list whose min is above its max", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagItemsBackwards]) },
+			"POST /x: TagItemsBackwards.Body.Tags: validate:\"min=4,max=2\": min=4 is above max=2, so no value could be valid", false},
+		{"a count on a list whose max is zero", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagItemsZero]) },
+			"POST /x: TagItemsZero.Body.Tags: validate:\"max=0\": max=0 allows only an empty value: the most must be at least 1", false},
+		{"a count on a list, in Query, whose min is above its max", func(a *bites.App) { here(); a.Public().Get("/x", ok[TagItemsBackwardsQuery]) },
+			"GET /x: TagItemsBackwardsQuery.Tags: validate:\"min=4,max=2\": min=4 is above max=2, so no value could be valid", false},
+		{"a count on a map whose min is above its max", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagMembersBackwards]) },
+			"POST /x: TagMembersBackwards.Body.Meta: validate:\"min=3,max=1\": min=3 is above max=1, so no value could be valid", false},
+		{"a min on a byte slice", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagMinOnBytes]) },
+			"POST /x: TagMinOnBytes.Body.Blob: validate:\"min=1\": min does not fit []uint8, bytes: its text is its own to check, in its UnmarshalText or UnmarshalJSON", false},
+		{"a min on a struct", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagMinOnStruct]) },
+			"POST /x: TagMinOnStruct.Body.Addr: validate:\"min=1\": min does not fit struct { City string }, a struct: min bounds a string's length, a number, or a list's or a map's count: drop it", false},
+		{"a rule on a type that decodes itself", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagOnText]) },
+			"POST /x: TagOnText.Body.At: validate:\"min=1\": min does not fit bites.Date, a date: its text is its own to check, in its UnmarshalText or UnmarshalJSON", false},
+		{"an integer bound outside the field's type", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagNarrowInt]) },
+			"POST /x: TagNarrowInt.Body.N: validate:\"max=300\": max=300 is beyond what int8 can hold (-128 to 127)", false},
+		{"an integer min above its max", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagIntBackwards]) },
+			"POST /x: TagIntBackwards.Body.N: validate:\"min=9,max=1\": min=9 is above max=1, so no value could be valid", false},
+		{"a fractional bound on an integer", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagIntFraction]) },
+			"POST /x: TagIntFraction.Body.N: validate:\"min=0.5\": min=0.5 is not an integer: write a whole number, as min=10", false},
+		{"gt on an integer", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagGtOnInt]) },
+			"POST /x: TagGtOnInt.Body.N: validate:\"gt=0\": gt is an exclusive bound, and an integer's bound is stated once, both included: write min=1", false},
+		{"gt beside min", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagGtAndMin]) },
+			"POST /x: TagGtAndMin.Body.F: validate:\"gt=0,min=1\": min and gt both bound the least value, and a side is stated once: keep min for an inclusive bound or gt for an exclusive one", false},
+		{"lt beside max", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagLtAndMax]) },
+			"POST /x: TagLtAndMax.Body.F: validate:\"lt=1,max=1\": max and lt both bound the greatest value, and a side is stated once: keep max for an inclusive bound or lt for an exclusive one", false},
+		{"gt and lt that leave no value", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagGtLtEmpty]) },
+			"POST /x: TagGtLtEmpty.Body.F: validate:\"gt=1,lt=1\": the least value 1 is not below the greatest 1, so no value could be valid", false},
+		{"gt on a string", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagGtOnString]) },
+			"POST /x: TagGtOnString.Body.S: validate:\"gt=1\": gt is an exclusive bound of a float, and string, a string: its length is min, max or len, in characters", false},
+		{"a NaN bound", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagNaN]) },
+			"POST /x: TagNaN.Body.F: validate:\"lt=NaN\": lt=NaN is not a finite number: write it in decimal, as lt=0.5", false},
+		{"an infinite bound", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagInf]) },
+			"POST /x: TagInf.Body.F: validate:\"max=+Inf\": max=+Inf is not a finite number: write it in decimal, as max=0.5", false},
+		{"a float min above its max", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagFloatBackwards]) },
+			"POST /x: TagFloatBackwards.Body.F: validate:\"min=5,max=1.5\": the least value 5 is not below the greatest 1.5, so no value could be valid", false},
+		{"a float32 bound outside float32", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagWideFloat32]) },
+			"POST /x: TagWideFloat32.Body.F: validate:\"max=1e39\": max=1e39 is beyond what float32 can hold: give a number inside the type's range, or drop it", false},
+		{"multipleof=0 on an integer", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagMulZero]) },
+			"POST /x: TagMulZero.Body.N: validate:\"multipleof=0\": multipleof=0 is not a step: a step is at least 2", false},
+		{"multipleof=1 on an integer", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagMulOne]) },
+			"POST /x: TagMulOne.Body.N: validate:\"multipleof=1\": multipleof=1 bounds nothing, since every integer is a multiple of 1: drop it", false},
+		{"a negative multipleof on a float", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagMulNeg]) },
+			"POST /x: TagMulNeg.Body.F: validate:\"multipleof=-0.5\": multipleof=-0.5 is not a step: a step is greater than 0", false},
+		{"multipleof on a string", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagMulOnString]) },
+			"POST /x: TagMulOnString.Body.S: validate:\"multipleof=2\": multipleof does not fit string, a string: multipleof is the step of a number: drop it", false},
+		{"multipleof on a bool", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagMulOnBool]) },
+			"POST /x: TagMulOnBool.Body.B: validate:\"multipleof=2\": multipleof does not fit bool, a bool: multipleof is the step of a number: drop it", false},
+		{"an integer multipleof with bounds that hold no multiple", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagMulNoneIn]) },
+			"POST /x: TagMulNoneIn.Body.N: validate:\"min=1,max=4,multipleof=5\": no integer between 1 and 4 is a multiple of 5, so no value could be valid", false},
+		{"a float multipleof with bounds that hold no multiple", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagMulFloatNoneIn]) },
+			"POST /x: TagMulFloatNoneIn.Body.F: validate:\"min=0.1,max=0.4,multipleof=0.5\": no number between 0.1 and 0.4 is a multiple of 0.5, so no value could be valid", false},
+		{"multipleof on a list", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagMulOnList]) },
+			"POST /x: TagMulOnList.Body.L: validate:\"multipleof=2\": multipleof is about one value, and []int, a list: write it after dive to apply it to each element (validate:\"dive,multipleof=2\")", false},
+		{"unique on a map", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagUniqueOnMap]) },
+			"POST /x: TagUniqueOnMap.Body.M: validate:\"unique\": unique says a list holds no item twice, and map[string]string, a map, whose keys are distinct already", false},
+		{"unique on a string", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagUniqueOnString]) },
+			"POST /x: TagUniqueOnString.Body.S: validate:\"unique\": unique does not fit string, a string: unique says a list holds no item twice: drop it", false},
+		{"unique on a list of structs", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagUniqueOfStructs]) },
+			"POST /x: TagUniqueOfStructs.Body.L: validate:\"unique\": unique cannot be checked on []struct { A string }, a list: its item type struct { A string } is a struct, and only a string, boolean, number, UUID or ULID has an equality a client can be told: state which part of the item must not repeat in the Input's Validate", false},
+		{"unique on a byte slice", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagUniqueOnBytes]) },
+			"POST /x: TagUniqueOnBytes.Body.B: validate:\"unique\": unique does not fit []uint8, bytes: its text is its own to check, in its UnmarshalText or UnmarshalJSON", false},
+		{"unique on an integer", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagUniqueOnInt]) },
+			"POST /x: TagUniqueOnInt.Body.N: validate:\"unique\": unique does not fit int, an integer: unique says a list holds no item twice: drop it", false},
+		{"a oneof that lists nothing", func(a *bites.App) { here(); a.Public().Get("/x", ok[TagOneofEmpty]) },
+			"GET /x: TagOneofEmpty.Kind: validate:\"oneof=\": oneof takes an argument: write oneof=a b c", false},
+		{"a oneof that lists a value twice", func(a *bites.App) { here(); a.Public().Get("/x", ok[TagOneofTwice]) },
+			"GET /x: TagOneofTwice.Kind: validate:\"oneof=a b a\": oneof lists a twice: list each value once", false},
+		{"a oneof on an integer that lists a word", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagOneofIntWord]) },
+			"POST /x: TagOneofIntWord.Body.N: validate:\"oneof=1 two\": oneof lists two, which is not an integer int can hold", false},
+		{"a oneof beside a length", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagOneofAndMax]) },
+			"POST /x: TagOneofAndMax.Body.S: validate:\"oneof=a b,max=3\": oneof lists every value a Body member accepts, so a length or a format beside it says nothing more: drop them", false},
+		{"a oneof on a float", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagOneofFloat]) },
+			"POST /x: TagOneofFloat.Body.F: validate:\"oneof=1 2\": oneof lists the values of a string or an integer, and float64, a float: bound it with min and max", false},
+		{"a format on an integer", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagFormatOnInt]) },
+			"POST /x: TagFormatOnInt.Body.N: validate:\"email\": email does not fit int, an integer: email is the format of a string: drop it, or make the field a string", false},
+		{"a format on a list, without dive", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagFormatOnList]) },
+			"POST /x: TagFormatOnList.Body.L: validate:\"email\": email is about one value, and []string, a list: write it after dive to apply it to each element (validate:\"dive,email\")", false},
+		{"a format beside oneof", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagFormatAndOneof]) },
+			"POST /x: TagFormatAndOneof.Body.S: validate:\"uuid,oneof=a\": oneof lists every value a Body member accepts, so a length or a format beside it says nothing more: drop them", false},
+		{"a format on a type that decodes itself", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagFormatOnText]) },
+			"POST /x: TagFormatOnText.Body.At: validate:\"hostname\": hostname does not fit bites.Date, a date: its text is its own to check, in its UnmarshalText or UnmarshalJSON", false},
+		{"two formats", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagTwoFormats]) },
+			"POST /x: TagTwoFormats.Body.S: validate:\"email,url\": email and url are two formats, and a value has one: keep one", false},
+		{"a format in a response", func(a *bites.App) { here(); a.Public().Get("/x", outOf[TagFormatOut]) },
+			"GET /x: the output type cannot be written as JSON: TagFormatOut.L: validate:\"email\": email is about one value, and []string, a list: write it after dive to apply it to each element (validate:\"dive,email\")", false},
+		{"dive on a string", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagDiveOnString]) },
+			"POST /x: TagDiveOnString.Body.S: validate:\"dive,max=3\": dive applies the rules after it to each element of a list or each value of a map, and string, a string is neither", false},
+		{"dive followed by no rule", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagDiveEmpty]) },
+			"POST /x: TagDiveEmpty.Body.L: validate:\"max=3,dive\": dive is followed by no rule: write the rules of each element after it, or drop dive", false},
+		{"readonly in Query", func(a *bites.App) { here(); a.Public().Get("/x", ok[TagReadOnlyQuery]) },
+			"GET /x: TagReadOnlyQuery.ID: validate:\"readonly\": readonly marks a Body member only the server sends, and a query field is always read from the request: drop readonly", false},
+		{"readonly after dive", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagReadOnlyDive]) },
+			"POST /x: TagReadOnlyDive.Body.L: validate:\"dive,readonly\": readonly is about the member, not each of its elements: write it before dive", false},
+		{"an empty pattern", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagPatternEmpty]) },
+			"POST /x: TagPatternEmpty.Body.S: pattern:\"\": an empty pattern matches every value: remove the tag or write a pattern", false},
+		{"a pattern that does not compile", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagPatternBroken]) },
+			"POST /x: TagPatternBroken.Body.S: pattern:\"(ab\": does not compile: error parsing regexp: missing closing ): `(ab`", false},
+		{"a pattern that uses the dot", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagPatternDot]) },
+			"POST /x: TagPatternDot.Body.S: pattern:\"^.+$\": uses ., which RE2 reads as any character but \\n and ECMA-262 as any but \\n, \\r, U+2028 and U+2029: write the class, as [^\\n\\r]", false},
+		{"a pattern that uses \\\\s", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagPatternSpace]) },
+			"POST /x: TagPatternSpace.Body.S: pattern:\"^\\\\s*$\": uses \\s, which RE2 reads as [\\t\\n\\f\\r ] and ECMA-262 as that and \\v, U+00A0, U+FEFF and the Unicode spaces: write the class, as [ \\t\\n\\r\\f]", false},
+		{"a pattern with a (?P<name>) group", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagPatternNamed]) },
+			"POST /x: TagPatternNamed.Body.S: pattern:\"(?P<year>\\\\d{4})\": uses a (?P<name>...) group, which ECMA-262 does not have: write (?<name>...) or (...)", false},
+		{"a pattern with an inline flag", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagPatternFlag]) },
+			"POST /x: TagPatternFlag.Body.S: pattern:\"(?i)abc\": uses a flag or lookaround group (?i, which ECMA-262 does not read as RE2 does: only (?:...) and (?<name>...) are allowed", false},
+		{"a pattern with \\\\A and \\\\z", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagPatternTextAnchor]) },
+			"POST /x: TagPatternTextAnchor.Body.S: pattern:\"\\\\Aabc\\\\z\": uses the escape \\A, which RE2 and ECMA-262 (with the u flag) do not read alike: only \\d \\D \\w \\W \\b \\B \\t \\n \\r \\f \\v \\xHH, \\p{X} and a backslash before ^$\\.*+?()[]{}|/ are allowed", false},
+		{"a pattern with a POSIX class", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagPatternPosix]) },
+			"POST /x: TagPatternPosix.Body.S: pattern:\"^[[:alpha:]]+$\": uses a POSIX class like [[:alpha:]], which ECMA-262 does not have: write the range, as a-zA-Z", false},
+		{"a pattern with \\\\p without braces", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagPatternScript]) },
+			"POST /x: TagPatternScript.Body.S: pattern:\"^\\\\pL+$\": uses \\p other than \\p{L} with a general category name: ECMA-262 has no one-letter \\pL and reads scripts as \\p{Script=Greek}", false},
+		{"a pattern with a { that is not a repeat count", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagPatternBrace]) },
+			"POST /x: TagPatternBrace.Body.S: pattern:\"a{\": has a { that does not begin a repeat count, which ECMA-262 refuses: write \\{", false},
+		{"a pattern with a class escape as a range start", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagPatternClassRange]) },
+			"POST /x: TagPatternClassRange.Body.S: pattern:\"[\\\\d-x]\": uses a range with \\d, \\D, \\w or \\W as its start, which ECMA-262 refuses", false},
+		{"a pattern that repeats an anchor", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagPatternAnchorRepeat]) },
+			"POST /x: TagPatternAnchorRepeat.Body.S: pattern:\"^*a\": repeats an anchor, which ECMA-262 refuses", false},
+		{"a pattern on an integer", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagPatternOnInt]) },
+			"POST /x: TagPatternOnInt.Body.N: pattern:\"^a$\": a pattern is checked on a string, and the field is int32, an integer", false},
+		{"a pattern beside oneof", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagPatternAndOneof]) },
+			"POST /x: TagPatternAndOneof.Body.S: pattern:\"^a$\": the field is a oneof, which lists every value it accepts: drop the pattern", false},
+		{"a pattern on a type that decodes itself", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagPatternOnText]) },
+			"POST /x: TagPatternOnText.Body.At: pattern:\"^a$\": a pattern is checked on a string, and the field is bites.Date, a date", false},
+		{"an example its own rules refuse, in a Body", func(a *bites.App) { here(); a.Public().Post("/x", docEcho[TagExampleBody, bites.NoContent]) },
+			"POST /x: the API description cannot describe the Body: TagExampleBody.Body.H: example:\"ab\" is refused by the field's own type or rules: must be between 3 and 12 characters: change the example so the field accepts it", false},
+		{"an example its own rules refuse, in a Query", func(a *bites.App) { here(); a.Public().Get("/x", docEcho[TagExampleQuery, bites.NoContent]) },
+			"GET /x: TagExampleQuery.H has example:\"ab\", which its own type or rules refuse: must be between 3 and 12 characters", false},
+		{"an example of a number that is not JSON", func(a *bites.App) { here(); a.Public().Post("/x", docEcho[TagExampleNotJSON, bites.NoContent]) },
+			"POST /x: the API description cannot describe the Body: TagExampleNotJSON.Body.N: example:\"seven\" is not JSON, and a Body member that is not a string has its example written as JSON (a number, true, an object or a list)", false},
+		{"an example of an integer in a Query that is not one", func(a *bites.App) { here(); a.Public().Get("/x", docEcho[TagExampleQueryInt, bites.NoContent]) },
+			"GET /x: TagExampleQueryInt.N has example:\"seven\", which its own type or rules refuse: expected an integer", false},
 	})
 }
 
-// The types and Inputs of the refusals of ADR 0021's exclusive bounds, MultipleOf, Unique and Members.
-type (
-	exMinOnInt      int
-	exBothMin       float64
-	exBothMax       float64
-	exEmpty         float64
-	exclWrongSig    float64
-	exOnString      string
-	exAtLimit       float64
-	exNaN           float64
-	mulZeroInt      int
-	mulOneInt       int
-	mulNegFloat     float64
-	mulOnString     string
-	mulOnInt32      int32
-	mulOnBool       bool
-	mulNoneInRange  int
-	mulWrongSig     int
-	mulFloatNoneIn  float64
-	mulOnSlice      []string
-	uniqueFalse     []string
-	uniqueOnMap     map[string]string
-	uniqueOnString  string
-	uniqueOfStructs []struct{ A string }
-	uniqueWrongSig  []string
-	uniqueOnBytes   []byte
-	uniqueOnInt     int
-	membersOnList   []string
-	membersOnString string
-	membersBad      map[string]string
-	itemsOnMap      map[string]string
-	membersWrongSig map[string]string
-	membersOnInt    int
-)
-
-func (exMinOnInt) ExclusiveMin() float64 { return 0 }
-func (exBothMin) Range() (min, max float64) {
-	return 1, 10
+func TestATypeThatStillDeclaresARuleMethodIsRefusedNamingTheTagToWrite(t *testing.T) {
+	runRefusals(t, "refusal_rules_test.go", []refusal{
+		{"a Length method", func(a *bites.App) { here(); a.Public().Get("/x", ok[OldLengthIn]) },
+			"GET /x: OldLengthIn.Slug: bites_test.oldLength has a Length method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"min=3,max=40\" on each field of type bites_test.oldLength", false},
+		{"a Length method on the element of a list", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldListElemIn]) },
+			"POST /x: OldListElemIn.Body.L[]: bites_test.oldLength has a Length method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"min=3,max=40\" on each field of type bites_test.oldLength", false},
+		{"a Range method on an integer", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldRangeIn]) },
+			"POST /x: OldRangeIn.Body.N: bites_test.oldRange has a Range method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"min=1,max=99\" on each field of type bites_test.oldRange", false},
+		{"a Range method on a float", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldFloatRangeIn]) },
+			"POST /x: OldFloatRangeIn.Body.F: bites_test.oldFloatRange has a Range method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"min=0,max=1.5\" on each field of type bites_test.oldFloatRange", false},
+		{"an Items method", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldItemsIn]) },
+			"POST /x: OldItemsIn.Body.L: bites_test.oldItems has an Items method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"min=1,max=5\" on each field of type bites_test.oldItems", false},
+		{"an Items method, in Query", func(a *bites.App) { here(); a.Public().Get("/x", ok[OldItemsQueryIn]) },
+			"GET /x: OldItemsQueryIn.L: bites_test.oldItems has an Items method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"min=1,max=5\" on each field of type bites_test.oldItems", false},
+		{"a Members method", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldMembersIn]) },
+			"POST /x: OldMembersIn.Body.M: bites_test.oldMembers has a Members method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"min=1,max=2\" on each field of type bites_test.oldMembers", false},
+		{"a MultipleOf method", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldMultipleOfIn]) },
+			"POST /x: OldMultipleOfIn.Body.N: bites_test.oldMultipleOf has a MultipleOf method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"multipleof=5\" on each field of type bites_test.oldMultipleOf", false},
+		{"an ExclusiveMin method", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldExclusiveIn]) },
+			"POST /x: OldExclusiveIn.Body.F: bites_test.oldExclusive has an ExclusiveMin method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"gt=0\" on each field of type bites_test.oldExclusive", false},
+		{"a Unique method", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldUniqueIn]) },
+			"POST /x: OldUniqueIn.Body.L: bites_test.oldUnique has a Unique method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"unique\" on each field of type bites_test.oldUnique", false},
+		{"a Pattern method", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldPatternIn]) },
+			"POST /x: OldPatternIn.Body.S: bites_test.oldPattern has a Pattern method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write pattern:\"^[a-z]+\\\\d$\" on each field of type bites_test.oldPattern (the tag is a quoted Go string, so a backslash is written twice)", false},
+		{"a Format method naming a checked format", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldFormatIn]) },
+			"POST /x: OldFormatIn.Body.S: bites_test.oldFormat has a Format method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"email\" on each field of type bites_test.oldFormat", false},
+		{"a Format method naming a format the framework does not check", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldOwnFormatIn]) },
+			"POST /x: OldOwnFormatIn.Body.S: bites_test.oldOwnFormat has a Format method, which is no longer read: a format the framework checks is a validate word (email, url, uri, uuid, hostname, ipv4, ipv6, ip, date, datetime), and \"port\" is not one, so remove the method", false},
+		{"a Values method", func(a *bites.App) { here(); a.Public().Get("/x", ok[OldValuesIn]) },
+			"GET /x: OldValuesIn.Sort: bites_test.oldValues has a Values method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"oneof=asc desc\" on each field of type bites_test.oldValues", false},
+		{"a Values method that lists nothing", func(a *bites.App) { here(); a.Public().Get("/x", ok[OldEmptyValuesIn]) },
+			"GET /x: OldEmptyValuesIn.Kind: bites_test.oldEmptyValues has a Values method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"oneof=a b c\" on each field of type bites_test.oldEmptyValues", false},
+		{"a Check method", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldCheckIn]) },
+			"POST /x: OldCheckIn.Body.S: bites_test.oldCheck has a Check method, which is no longer read: state the rule as a tag of the field (validate:\"email\", pattern:\"...\"), parse and check the value in the type's UnmarshalText, or check it in the Input's Validate", false},
+		{"a Check method on the pointer receiver", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldPtrCheckIn]) },
+			"POST /x: OldPtrCheckIn.Body.S: bites_test.oldPtrCheck has a Check method, which is no longer read: state the rule as a tag of the field (validate:\"email\", pattern:\"...\"), parse and check the value in the type's UnmarshalText, or check it in the Input's Validate", false},
+		{"an Example method", func(a *bites.App) { here(); a.Public().Get("/x", ok[OldExampleIn]) },
+			"GET /x: OldExampleIn.H: bites_test.oldExample has an Example method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write example:\"ayu_k\" on each field of type bites_test.oldExample", false},
+		{"an Example method that panics", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldPanickyIn]) },
+			"POST /x: OldPanickyIn.Body.H: bites_test.oldPanicky has an Example method, which is no longer read: give each field an example tag (example:\"ada@example.com\"), which the API document states beside the field", false},
+		{"an Example method on a struct", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldStructIn]) },
+			"POST /x: OldStructIn.Body.A: bites_test.oldStruct has an Example method, which is no longer read: give each field an example tag (example:\"ada@example.com\"), which the API document states beside the field", false},
+		{"a rule method on a type in a response", func(a *bites.App) { here(); a.Public().Get("/x", outOf[OldResponse]) },
+			"GET /x: the output type cannot be written as JSON: OldResponse.S: bites_test.oldFormat has a Format method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"email\" on each field of type bites_test.oldFormat", false},
+	})
 }
-func (exBothMin) ExclusiveMin() float64 { return 0 }
-func (exBothMax) Range() (min, max float64) {
-	return -math.MaxFloat64, 10
-}
-func (exBothMax) ExclusiveMax() float64 { return 5 }
-func (exEmpty) ExclusiveMin() float64   { return 5 }
-func (exEmpty) ExclusiveMax() float64   { return 5 }
-func (exclWrongSig) ExclusiveMin() int  { return 0 }
-func (exOnString) ExclusiveMax() float64 {
-	return 5
-}
-func (exAtLimit) ExclusiveMin() float64 { return -math.MaxFloat64 }
-func (exNaN) ExclusiveMax() float64     { return math.NaN() }
 
-func (mulZeroInt) MultipleOf() int64    { return 0 }
-func (mulOneInt) MultipleOf() int64     { return 1 }
-func (mulNegFloat) MultipleOf() float64 { return -0.5 }
-func (mulOnString) MultipleOf() int64   { return 3 }
-func (mulOnInt32) MultipleOf() int64    { return 3 }
-func (mulOnBool) MultipleOf() int64     { return 3 }
-func (mulNoneInRange) Range() (min, max int64) {
-	return 6, 9
+func TestAMethodNamedLikeARuleWithAnotherSignatureIsTheDomainsOwnAndIsAccepted(t *testing.T) {
+	a := bites.New()
+
+	a.Public().Post("/x", ok[DomainMethodsIn])
 }
-func (mulNoneInRange) MultipleOf() int64 { return 5 }
-func (mulWrongSig) MultipleOf() int      { return 5 }
-func (mulFloatNoneIn) Range() (min, max float64) {
-	return 0.011, 0.019
+
+func TestEveryMistakeInADescriptionOrADeprecationIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testing.T) {
+	runRefusals(t, "refusal_rules_test.go", []refusal{
+		{"DeprecatedFields naming a field a Body does not have", func(a *bites.App) {
+			here()
+			a.Public().Post("/x", docEcho[struct{ Body exStaleDeprecation }, bites.NoContent])
+		},
+			"POST /x: the API description cannot describe the Body: exStaleDeprecation.DeprecatedFields names Nmae, which is not a field of exStaleDeprecation on the wire (its fields: Name)", false},
+		{"DeprecatedFields naming a field a Query does not have", func(a *bites.App) { here(); a.Public().Get("/x", docEcho[struct{ exStaleSection }, bites.NoContent]) },
+			"GET /x: exStaleSection.DeprecatedFields names Nmae, which is not a field of exStaleSection (its fields: Name)", false},
+		{"a body field description that names no field", func(a *bites.App) { here(); a.Public().Post("/x", ok[TypoBodyIn]) },
+			"POST /x: the API description cannot describe the Body: typoBody.Descriptions names Nmae, which is not a field of typoBody on the wire (its fields: Name)", false},
+		{"a response field description that names no field", func(a *bites.App) { here(); a.Public().Get("/x", typoOutOut) },
+			"GET /x: the API description cannot describe the response typoOut: typoOut.Descriptions names Totl, which is not a field of typoOut on the wire (its fields: Total)", false},
+		{"an embedded section whose Descriptions names a field it lacks", func(a *bites.App) { here(); a.Public().Get("/x", ok[EmbeddedTypoIn]) },
+			"GET /x: typoQuery.Descriptions names Pag, which is not a field of typoQuery (its fields: Page)", false},
+		{"a section field description that names no field", func(a *bites.App) { here(); a.Public().Get("/x", ok[TypoQueryIn]) },
+			"GET /x: typoQuery.Descriptions names Pag, which is not a field of typoQuery (its fields: Page)", false},
+	})
 }
-func (mulFloatNoneIn) MultipleOf() float64 { return 0.01 }
-func (mulOnSlice) MultipleOf() float64     { return 0.5 }
-
-func (uniqueFalse) Unique() bool      { return false }
-func (uniqueOnMap) Unique() bool      { return true }
-func (uniqueOnString) Unique() bool   { return true }
-func (uniqueOfStructs) Unique() bool  { return true }
-func (uniqueWrongSig) Unique() string { return "yes" }
-func (uniqueOnBytes) Unique() bool    { return true }
-func (uniqueOnInt) Unique() bool      { return true }
-
-func (membersOnList) Members() (int, int)   { return 1, 2 }
-func (membersOnString) Members() (int, int) { return 1, 2 }
-func (membersBad) Members() (int, int)      { return 3, 1 }
-func (itemsOnMap) Items() (int, int)        { return 1, 2 }
-func (membersWrongSig) Members() int        { return 2 }
-func (membersOnInt) Members() (int, int)    { return 1, 2 }
-
-type (
-	ExMinOnIntBody      struct{ Body struct{ N exMinOnInt } }
-	ExBothMinBody       struct{ Body struct{ N exBothMin } }
-	ExBothMaxBody       struct{ Body struct{ N exBothMax } }
-	ExEmptyBody         struct{ Body struct{ N exEmpty } }
-	ExWrongSigBody      struct{ Body struct{ N exclWrongSig } }
-	ExOnStringBody      struct{ Body struct{ N exOnString } }
-	ExAtLimitBody       struct{ Body struct{ N exAtLimit } }
-	ExNaNBody           struct{ Body struct{ N exNaN } }
-	MulZeroIntBody      struct{ Body struct{ N mulZeroInt } }
-	MulOneIntBody       struct{ Body struct{ N mulOneInt } }
-	MulNegFloatBody     struct{ Body struct{ N mulNegFloat } }
-	MulOnStringBody     struct{ Body struct{ N mulOnString } }
-	MulOnInt32Body      struct{ Body struct{ N mulOnInt32 } }
-	MulOnBoolBody       struct{ Body struct{ N mulOnBool } }
-	MulNoneInRangeBody  struct{ Body struct{ N mulNoneInRange } }
-	MulWrongSigBody     struct{ Body struct{ N mulWrongSig } }
-	MulFloatNoneInBody  struct{ Body struct{ N mulFloatNoneIn } }
-	MulOnSliceBody      struct{ Body struct{ N mulOnSlice } }
-	UniqueFalseBody     struct{ Body struct{ L uniqueFalse } }
-	UniqueOnMapBody     struct{ Body struct{ M uniqueOnMap } }
-	UniqueOnStringBody  struct{ Body struct{ S uniqueOnString } }
-	UniqueOfStructsBody struct{ Body struct{ L uniqueOfStructs } }
-	UniqueWrongSigBody  struct{ Body struct{ L uniqueWrongSig } }
-	UniqueOnBytesBody   struct{ Body struct{ B uniqueOnBytes } }
-	UniqueOnIntBody     struct{ Body struct{ N uniqueOnInt } }
-	UniqueFalseQuery    struct{ Query struct{ L uniqueFalse } }
-	MembersOnListBody   struct{ Body struct{ L membersOnList } }
-	MembersOnStringBody struct{ Body struct{ S membersOnString } }
-	MembersBadBody      struct{ Body struct{ M membersBad } }
-	ItemsOnMapBody      struct{ Body struct{ M itemsOnMap } }
-	MembersWrongSigBody struct{ Body struct{ M membersWrongSig } }
-	MembersOnIntBody    struct{ Body struct{ N membersOnInt } }
-)
 
 // Types whose JSONSchema method is wrong in each way a refusal names (ADR 0076).
 type (
@@ -679,32 +808,34 @@ func TestAJSONSchemaMethodThatCannotBeReadIsRefusedNamingWhatToChange(t *testing
 	for _, c := range []struct {
 		name string
 		reg  func(*bites.App)
-		opts []bites.Option
+		opts bites.Options
 		want string
 	}{
-		{"a method with another signature", func(a *bites.App) { a.Get("/x", out[OutWrongSig]) }, nil,
+		{"a method with another signature", func(a *bites.App) { a.Public().Get("/x", out[OutWrongSig]) }, bites.Options{},
 			"GET /x: the API description cannot describe the response OutWrongSig: schemaWrongSig: bites_test.schemaWrongSig has a JSONSchema method that is not func() bites.JSONSchema, so it would never be read: change its signature to return the shape its own JSON methods write, or rename it"},
-		{"a method on a type with no JSON method", func(a *bites.App) { a.Get("/x", out[OutNoJSON]) }, nil,
+		{"a method on a type with no JSON method", func(a *bites.App) { a.Public().Get("/x", out[OutNoJSON]) }, bites.Options{},
 			"GET /x: the API description cannot describe the response OutNoJSON: schemaNoJSON: bites_test.schemaNoJSON has a JSONSchema method but no JSON method of its own, so its JSON is written from its fields and the method would hide them: drop the method, or give the type MarshalJSON"},
-		{"a method that states a schema that is not valid", func(a *bites.App) { a.Get("/x", out[OutInvalid]) }, nil,
+		{"a method that states a schema that is not valid", func(a *bites.App) { a.Public().Get("/x", out[OutInvalid]) }, bites.Options{},
 			`GET /x: the API description cannot describe the response OutInvalid: schemaInvalid: the JSONSchema method of bites_test.schemaInvalid states a schema that is not valid: Open is set but there are no Properties: Open says an object with Properties has members beyond them; for an object whose members are not stated, give Type "object" alone`},
-		{"a method and a WithJSONSchema for the same type", func(a *bites.App) { a.Get("/x", out[OutTwice]) },
-			[]bites.Option{bites.WithJSONSchema[schemaTwice](bites.JSONSchema{Type: "object"})}, ""},
+		{"a method and a JSONSchemaOf for the same type", func(a *bites.App) { a.Public().Get("/x", out[OutTwice]) },
+			bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[schemaTwice](bites.JSONSchema{Type: "object"})}}, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			defer func() {
 				r := recover()
 				got := fmt.Sprint(r)
 				if c.want == "" {
-					c.want = "WithJSONSchema[schemaTwice]: it states its schema through a JSONSchema method, and a type is described one way: drop the method, or this registration"
+					c.want = "JSONSchemaOf[schemaTwice]: it states its schema through a JSONSchema method, and a type is described one way: drop the method, or this registration"
 				}
 				if r == nil || !strings.HasPrefix(got, c.want) {
 					t.Fatalf("recovered %q\nwant      %q", got, c.want)
 				}
 			}()
-			app := bites.New(c.opts...)
-			app.Public()
+			app := bites.New(c.opts)
 			c.reg(app)
+			if err := app.Check(); err != nil {
+				panic(err)
+			}
 		})
 	}
 }
@@ -729,11 +860,11 @@ func TestAPropertyOfAJSONSchemaIsRefusedWhenItHasNoNameTwiceTheNameOrOpenWithNoP
 		t.Run(c.name, func(t *testing.T) {
 			defer func() {
 				got := fmt.Sprint(recover())
-				if want := "WithJSONSchema[stamp]: " + c.want; !strings.HasPrefix(got, want) {
+				if want := "JSONSchemaOf[stamp]: " + c.want; !strings.HasPrefix(got, want) {
 					t.Fatalf("recovered %q\nwant      %q", got, want)
 				}
 			}()
-			bites.New(bites.WithJSONSchema[stamp](c.s))
+			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[stamp](c.s)}})
 		})
 	}
 }

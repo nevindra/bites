@@ -28,7 +28,7 @@ func profile(ctx context.Context, in Profile) (User, error) { return in.User, ni
 
 ## Behind a load balancer first
 
-Rate limiting by address, HSTS and the access log all need the client's real address and scheme. Behind a balancer, name it with [`WithTrustedProxies`](../reference/app.md#withtrustedproxies), or every client has the balancer's address ([deploying](./deploying.md#behind-a-load-balancer)). With no proxy named, nothing a client sends can change its address.
+Rate limiting by address, HSTS and the access log all need the client's real address and scheme. Behind a balancer, name it with [`Options.TrustedProxies`](../reference/app.md#trustedproxies), or every client has the balancer's address ([deploying](./deploying.md#behind-a-load-balancer)). With no proxy named, nothing a client sends can change its address.
 
 ## Security headers on every answer
 
@@ -52,28 +52,28 @@ Cross-Origin-Resource-Policy: same-site
 Strict-Transport-Security: max-age=31536000
 ```
 
-**Pages that serve HTML get their own policy on their own group**, because a header your handler sets is invisible to middleware, and a browser that receives two policies enforces both. The frame policy is the CSP's `frame-ancestors`, and `X-Frame-Options` follows it; a policy without `frame-ancestors` is refused, since it would leave the pages frameable.
+**Pages that serve HTML get their own policy on their own Router**, because a header your handler sets is invisible to middleware, and a browser that receives two policies enforces both. The frame policy is the CSP's `frame-ancestors`, and `X-Frame-Options` follows it; a policy without `frame-ancestors` is refused, since it would leave the pages frameable.
 
 <!-- compiles: body -->
 ```go
-pages := app.Group("/app", bites.Use(bites.SecurityHeaders(bites.SecurityHeadersOptions{
+pages := app.Public().Group("/app")
+pages.Use(bites.SecurityHeaders(bites.SecurityHeadersOptions{
 	CSP:            "default-src 'self'; frame-ancestors 'self'",
 	ReferrerPolicy: "strict-origin-when-cross-origin",
-})))
-_ = pages
+}))
 ```
 
-**The cross-origin headers that change what a page may open or load are off until you ask.** `Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy` are not sent by default, because `same-origin` cuts the reference to an OAuth or payment popup and `require-corp` blocks every cross-origin image or script that does not send `Cross-Origin-Resource-Policy: cross-origin`. A page group that needs cross-origin isolation (`SharedArrayBuffer`) asks for `same-origin` with `credentialless` or `require-corp`; `same-origin-allow-popups` keeps the popups and does not isolate; a page group that is a video call or a map turns the `Permissions-Policy` it needs on, or `NoPermissionsPolicy` off. The default `Cross-Origin-Resource-Policy: same-site` stops another site from loading your answers as an image or script, and does not touch a `fetch` under CORS; give `cross-origin` for an avatar or widget script other sites embed.
+**The cross-origin headers that change what a page may open or load are off until you ask.** `Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy` are not sent by default, because `same-origin` cuts the reference to an OAuth or payment popup and `require-corp` blocks every cross-origin image or script that does not send `Cross-Origin-Resource-Policy: cross-origin`. A page Router that needs cross-origin isolation (`SharedArrayBuffer`) asks for `same-origin` with `credentialless` or `require-corp`; `same-origin-allow-popups` keeps the popups and does not isolate; a page Router that is a video call or a map turns the `Permissions-Policy` it needs on, or `NoPermissionsPolicy` off. The default `Cross-Origin-Resource-Policy: same-site` stops another site from loading your answers as an image or script, and does not touch a `fetch` under CORS; give `cross-origin` for an avatar or widget script other sites embed.
 
 <!-- compiles: body -->
 ```go
-isolated := app.Group("/studio", bites.Use(bites.SecurityHeaders(bites.SecurityHeadersOptions{
+isolated := app.Public().Group("/studio")
+isolated.Use(bites.SecurityHeaders(bites.SecurityHeadersOptions{
 	CSP:                       "default-src 'self'; frame-ancestors 'self'",
 	CrossOriginOpenerPolicy:   "same-origin",
 	CrossOriginEmbedderPolicy: "credentialless",
 	PermissionsPolicy:         "camera=(self), microphone=(self), geolocation=()",
-})))
-_ = isolated
+}))
 ```
 
 ## Authenticating a caller
@@ -107,7 +107,7 @@ func (a *Auth) VerifyToken(ctx context.Context, token string) (User, error) {
 var accounts Accounts // your database
 auth := &Auth{accounts: accounts}
 app.Provide(bites.BearerAuth(auth.VerifyToken))
-app.Get("/me", profile)
+app.Public().Get("/me", profile)
 ```
 
 What a client gets:
@@ -184,7 +184,7 @@ app.Provide(bites.AnyAuth(bites.BearerAuth(auth.VerifyToken), bites.APIKeyAuth(a
 <!-- compiles: decls -->
 ```go
 type Article struct {
-	Path   struct{ ID int64 }
+	ID int64 `path:"id"`
 	Reader bites.Opt[User]
 }
 
@@ -263,12 +263,10 @@ var passwords password.Hasher // one for the program: it holds the bound on memo
 
 type Secret string
 
-func (Secret) Length() (min, max int) { return 8, password.MaxLen }
-
 type SignUp struct {
 	Body struct {
 		Email    string `json:"email"`
-		Password Secret `json:"password"`
+		Password Secret `json:"password" validate:"min=8,max=1024"` // 1024 is password.MaxLen
 	}
 }
 
@@ -358,7 +356,7 @@ The in-memory store holds at most `MaxKeys` keys (100,000 by default, about 5 MB
 
 ```go
 store := pgratelimit.New(pgratelimit.Options{DB: pool})
-app.Service(store.Service()) // deletes the rows of buckets that have been full for a while
+app.Manage(store.Service()) // deletes the rows of buckets that have been full for a while
 perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store})
 invites := limit.NewRate(limit.RateOptions{Name: "invite", Limit: 20, Period: time.Hour, Store: store})
 ```
@@ -406,7 +404,7 @@ func addItem(ctx context.Context, in AddItem) (bites.OK[Cart], error) {
 var keys [][]byte // 32 random bytes each, from your secret store
 carts := bites.NewSessions[Cart](bites.SessionOptions{Keys: keys})
 app.Provide(carts.Load)
-app.Post("/cart", addItem)
+app.Public().Post("/cart", addItem)
 ```
 
 **Changing the session is returning the cookie [`Save`](../reference/security.md#sessionsave) gives you**, in the answer's `Cookies`, as with any cookie. Nothing is written behind your handler: the answer is your return value, and a handler that returns an error sets no cookie. A request with no cookie, a forged one or an expired one is a new session (`IsNew()` true, `Value` zero), never an error.
@@ -448,7 +446,7 @@ func signOutElsewhere(ctx context.Context, login bites.Session[Login]) (int, err
 
 ```go
 store := pgsession.New(pgsession.Options{DB: pool})
-app.Service(store.Service())
+app.Manage(store.Service())
 logins := bites.NewSessions[Login](bites.SessionOptions{Keys: keys, Store: store})
 ```
 
@@ -523,18 +521,18 @@ app.Provide(bites.CustomAuth(bites.SecurityScheme{Type: "apiKey", In: "cookie", 
 app.Use(bites.CSRF(bites.CSRFOptions{Origins: []string{"https://app.example.com"}}))
 ```
 
-**An app with forms and WebSockets lists its pages once.** `CSRFOptions.Origins` left empty reads the origins of [`WithAllowOrigins`](../reference/websocket.md#withalloworigins), the same list the app's WebSocket routes use, so adding a page's origin admits its forms and its sockets together and the two cannot drift apart:
+**An app with forms and WebSockets lists its pages once.** `CSRFOptions.Origins` left empty reads the origins of [`Options.WebSocketOrigins`](../reference/websocket.md#optionswebsocketorigins), the same list the app's WebSocket routes use, so adding a page's origin admits its forms and its sockets together and the two cannot drift apart:
 
 <!-- compiles: decls -->
 ```go
 func oneList() *bites.App {
-	app := bites.New(bites.WithAllowOrigins("https://app.example.com", "https://admin.example.com"))
+	app := bites.New(bites.Options{WebSocketOrigins: []string{"https://app.example.com", "https://admin.example.com"}})
 	app.Use(bites.CSRF(bites.CSRFOptions{})) // reads the app's list
 	return app
 }
 ```
 
-`CSRF` with no origins on an app with no list, or with `WithAllowAnyOrigin()`, panics where it is given to the app. A list given to `CSRF` is its own and is not compared with the app's; `AllowOrigins` on a socket route or group narrows the app's list and must be within it. [`CORS`](./first-party-middleware.md) never takes the app's list: it lets another origin read answers, which is a different trust, so its `Origins` stay explicit.
+`CSRF` with no origins on an app with no list, or with `Options.AnyWebSocketOrigin`, panics where it is given to the app. A list given to `CSRF` is its own and is not compared with the app's; `AllowOrigins` on a socket route or group narrows the app's list and must be within it. [`CORS`](./first-party-middleware.md) never takes the app's list: it lets another origin read answers, which is a different trust, so its `Origins` stay explicit.
 
 - `GET`, `HEAD`, `OPTIONS` and `TRACE` pass. Keep them free of state changes.
 - A request with no cookie and no Basic credentials passes: a Bearer-token client behind the same app is untouched. The exception is a sign-in form posted from another site: a form's body (urlencoded, multipart or `text/plain`) with no `Authorization`, from an origin the browser says is not listed, is a 403 even with no cookie, since a page elsewhere could sign the browser in to the attacker's account (login CSRF). So put `CSRF` on the sign-in route too; nothing more is needed.
@@ -571,25 +569,25 @@ Put `CORS` before `CSRF`, so that a refused request still carries the CORS heade
 <!-- compiles: decls -->
 ```go
 type fileIn struct {
-	Path  struct{ ID int64 }
-	Query struct{ Name string }
+	ID int64 `path:"id"`
+	Name string `query:"name"`
 }
 
-func serveFile(ctx context.Context, in fileIn) (string, error) { return in.Query.Name, nil }
+func serveFile(ctx context.Context, in fileIn) (string, error) { return in.Name, nil }
 
 func fileApp(key []byte) (*bites.App, *bites.Signer, bites.Route[fileIn]) {
 	signer := bites.NewSigner(key)
 	app := bites.New()
 	// The signature is the check: whoever holds a link signer made may follow it, so the route
 	// runs no policy of its own.
-	file := app.Get("/files/{id}", serveFile, bites.SignedBy(signer), bites.Public())
+	file := app.Public().Get("/files/{id}", serveFile, bites.SignedBy(signer))
 	return app, signer, file
 }
 
 // fileLink is the link to put in a mail: good for 15 minutes. The Route the route method returned
 // says the method, the path and the query that are signed.
 func fileLink(signer *bites.Signer, file bites.Route[fileIn], id int64, name string) (string, error) {
-	return signer.SignURL(file, func(in *fileIn) { in.Path.ID = id; in.Query.Name = name }, time.Now().Add(15*time.Minute))
+	return signer.SignURL(file, fileIn{ID: id, Name: name}, time.Now().Add(15*time.Minute))
 }
 ```
 
@@ -602,8 +600,8 @@ func fileLink(signer *bites.Signer, file bites.Route[fileIn], id int64, name str
 func linkExpires(t *testing.T) {
 	clk := bitetest.NewClock()
 	signer := bites.NewSigner(bytes.Repeat([]byte{7}, bites.SignKeyLen))
-	app := bites.New(bites.WithClock(clk))
-	app.Get("/files/{id}", serveFile, bites.SignedBy(signer), bites.Public())
+	app := bites.New(bites.Options{Clock: clk})
+	app.Public().Get("/files/{id}", serveFile, bites.SignedBy(signer))
 	srv := bitetest.Start(t, app)
 
 	u, _ := signer.Sign("GET", "/files/7", url.Values{"name": {"a.pdf"}}, clk.Now().Add(time.Hour))
@@ -619,7 +617,7 @@ func linkExpires(t *testing.T) {
 
 - **The method, the path and the query are signed.** A link signed for `"GET"` also opens a HEAD request and no other method; a one-click unsubscribe (a POST) is signed for `"POST"`. The path is the one your app routes, percent-encoded as the client will send it, and the query is as `url.Values.Encode` writes it. A mail client or proxy that re-encodes the URL breaks the signature, so test the link through the path it will take.
 - **The host is not signed.** Behind a proxy, sign the path the app routes and give the result to [`Request.PublicURL`](../reference/middleware.md#requestpublicurl), which adds the scheme, the host and the proxy's prefix. In a mail sent by a worker with no request, write the public address of the site yourself in front of the signed path.
-- **`expires` and `signature` are the framework's query parameters.** A Query section or a Provider that reads either is refused when the route is registered, `Sign` refuses a query that holds them, and `RejectUnknownQueryKeys` lets them through. The API document lists them as required and states the 403 and the 410.
+- **`expires` and `signature` are the framework's query parameters.** A `query` field or a Provider that reads either is refused when the route is registered, `Sign` refuses a query that holds them, and `RejectUnknownQueryKeys` lets them through. The API document lists them as required and states the 403 and the 410.
 - **Rotate keys as you do for sessions.** `bites.NewSigner(newKey, oldKey)` signs with `newKey` and still accepts links made with `oldKey`; drop `oldKey` once the last link it signed has expired. Dropping a key voids every link it signed, which is how you revoke all of them. Use a key of its own for links, not the one for `NewSessions`.
 - **Keep the lifetime short.** There is no longest lifetime, and nothing makes a long one safe: a link is a bearer token, used by whoever holds it, a mail scanner and a proxy's log included. Minutes for a reset or a confirmation, hours for a download. The link opens a page that should send `Referrer-Policy: no-referrer`, which `SecurityHeaders` does by default, so it is not passed on to another site.
 
@@ -662,14 +660,14 @@ func inviteLink(invites *bites.Sealer[Invite], teamID int64, email string) (stri
 }
 
 type acceptIn struct {
-	Query struct{ Token string }
+	Token string `query:"token"`
 }
 
 // accept returns the error as it is: a value that does not open is a 403 and an expired one a 410,
 // both problem+json that name nothing secret.
 func accept(invites *bites.Sealer[Invite]) func(context.Context, acceptIn) (string, error) {
 	return func(ctx context.Context, in acceptIn) (string, error) {
-		invite, err := invites.Open(ctx, in.Query.Token)
+		invite, err := invites.Open(ctx, in.Token)
 		if err != nil {
 			return "", err
 		}
@@ -698,10 +696,9 @@ auth := &Auth{accounts: accounts}
 perIP := limit.NewRate(limit.RateOptions{Name: "api", Limit: 600, Period: time.Minute})
 perUser := limit.NewRate(limit.RateOptions{Name: "user", Limit: 60, Period: time.Minute})
 app.Use(bites.RequestID(), bites.SecurityHeaders(), perIP)
-api := app.Group("/api", bites.ErrorStatuses(429))
+api := app.Require(bites.Allow(func(context.Context, bites.Request, struct{ User User }) error { return nil })).Group("/api") // signed in
 api.Provide(limitedUsers(auth, perUser))
-api.Policy(func(context.Context, bites.Request, struct{ User User }) error { return nil }) // signed in
-api.Get("/me", profile)
+api.Get("/me", profile, bites.ErrorStatuses(429))
 ```
 
 ## Testing them

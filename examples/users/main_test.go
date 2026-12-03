@@ -42,6 +42,6 @@ func TestTheREADMEsRoutesRegisterAndAnswer(t *testing.T) {
 // file with BITETEST_UPDATE=1 go test ./examples/users.
 func TestTheAPIDocumentIsTheOneInTestdata(t *testing.T) {
 	app := newApp()
-	app.OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1"})
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1"})
 	bitetest.Document(t, app, "testdata/openapi.json")
 }

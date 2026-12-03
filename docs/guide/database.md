@@ -27,9 +27,9 @@ if err := pg.Check(ctx, pool); err != nil {
 }
 app := bites.New()
 app.Public() // every route here is public; see the policies guide for routes that are not
-app.Service(pg.Service(pool))
+app.Manage(pg.Service(pool))
 users := &Users{db: pool}
-app.Get("/users/{id}", users.Get)
+app.Public().Get("/users/{id}", users.Get)
 ```
 
 The zero `pg.Options` has a connect timeout of 5 s, a statement timeout of 30 s and an idle-in-transaction timeout of 60 s; a setting in the URL is kept. `pg.Open` does not connect, so a database that is down when an instance starts fails its requests, not its start: `pg.Check` is where `main` waits for the database, by your choice.
@@ -64,8 +64,8 @@ A column fills the field whose name in snake_case it is (`CreatedAt` is `created
 ```go
 type Users struct{ db pg.DB }
 
-func (h *Users) Get(ctx context.Context, in struct{ Path struct{ ID int64 } }) (User, error) {
-	return findUser.One(ctx, h.db, in.Path.ID)
+func (h *Users) Get(ctx context.Context, in struct{ ID int64 `path:"id"` }) (User, error) {
+	return findUser.One(ctx, h.db, in.ID)
 }
 ```
 
@@ -78,10 +78,10 @@ var ordersByStatus = pg.NewQuery[Order](`SELECT id, status, total FROM orders
 	WHERE user_id = $1 AND ($2::text IS NULL OR status = $2) ORDER BY id`)
 
 func (h *Orders) List(ctx context.Context, in struct {
-	Path  struct{ UserID int64 }
-	Query struct{ Status bites.Opt[string] }
+	UserID int64 `path:"user_id"`
+	Status bites.Opt[string] `query:"status"`
 }) ([]Order, error) {
-	return ordersByStatus.All(ctx, h.db, in.Path.UserID, in.Query.Status)
+	return ordersByStatus.All(ctx, h.db, in.UserID, in.Status)
 }
 ```
 
@@ -105,8 +105,8 @@ func (h *Users) Create(ctx context.Context, in struct{ Body NewUser }) (bites.Cr
 **`Delete` removes the row of a key and is `ErrNotFound` when none was there**, so a handler that returns its error answers a second `DELETE` of the same row with a 404:
 
 ```go
-func (h *Users) Remove(ctx context.Context, in struct{ Path struct{ ID int64 } }) (bites.NoContent, error) {
-	return bites.NoContent{}, users.Delete(ctx, h.db, in.Path.ID)
+func (h *Users) Remove(ctx context.Context, in struct{ ID int64 `path:"id"` }) (bites.NoContent, error) {
+	return bites.NoContent{}, users.Delete(ctx, h.db, in.ID)
 }
 ```
 
@@ -118,10 +118,11 @@ A row that others still refer to is a `ConstraintError` answered 409. A delete b
 {"title":"Conflict","status":409,"detail":"a record with these values already exists","constraint":"users_email_key","columns":["email"]}
 ```
 
-State the members on the routes that write, once on their group, so the API document describes them:
+State the members on the routes that write, so the API document describes them; keep the options in a variable for a group of routes:
 
 ```go
-api := app.Group("/api", bites.ErrorStatus[pg.Violation](409), bites.ErrorStatus[pg.Violation](422))
+writes := []bites.RouteOption{bites.ErrorStatus[pg.Violation](409), bites.ErrorStatus[pg.Violation](422)}
+app.Public().Post("/api/users", createUser, writes...)
 ```
 
 **To answer a field's location instead**, find the constraint you know:
@@ -130,7 +131,7 @@ api := app.Group("/api", bites.ErrorStatus[pg.Violation](409), bites.ErrorStatus
 u, err := users.Insert(ctx, h.db, user)
 var ce *pg.ConstraintError
 if errors.As(err, &ce) && ce.Constraint == "users_email_key" {
-	return bites.Created[User]{}, bites.Invalid("body.email", "is already registered")
+	return bites.Created[User]{}, bites.InvalidAt("body.email", "is already registered")
 }
 ```
 
@@ -144,7 +145,7 @@ A NOT NULL or CHECK violation is a 500 logged with the constraint: the code sent
 var lockAccount = pg.NewQuery[Account](`SELECT id, balance FROM accounts WHERE id = $1 FOR UPDATE`)
 
 err := pg.Tx(ctx, h.db, pg.TxOptions{}, func(tx pg.DB) error {
-	acct, err := lockAccount.One(ctx, tx, in.Path.ID)
+	acct, err := lockAccount.One(ctx, tx, in.ID)
 	if err != nil {
 		return err
 	}
@@ -166,22 +167,16 @@ It commits when the function returns nil and rolls back when it returns an error
 var ordersOf = pg.NewFeed[Order](`SELECT id, total, created_at FROM orders WHERE user_id = $1`,
 	pg.Desc("created_at", "id"))
 
-type ListQuery struct {
-	After bites.Opt[pg.Cursor]
-	Limit pg.Limit
-}
-
-func (ListQuery) Defaults() map[string]string { return map[string]string{"Limit": "50"} }
-
 func (h *Orders) List(ctx context.Context, in struct {
-	Path  struct{ UserID int64 }
-	Query ListQuery
+	UserID int64              `path:"user_id"`
+	After  bites.Opt[pg.Cursor] `query:"after" validate:"min=1,max=1024" pattern:"^[A-Za-z0-9_-]+$"`
+	Limit  pg.Limit            `query:"limit" validate:"min=1,max=200" default:"50"`
 }) (pg.FeedPage[Order], error) {
-	return ordersOf.Fetch(ctx, h.db, in.Query.After, in.Query.Limit, in.Path.UserID)
+	return ordersOf.Fetch(ctx, h.db, in.After, in.Limit, in.UserID)
 }
 ```
 
-The answer is `{"items": [...], "next": "..."}`, and the client sends `next` back as `?after=`; the last page has no `next`. Write the SQL without `ORDER BY` or `LIMIT`; give it an index that ends with the order's columns (`(user_id, created_at, id)`) and every page costs what the first does. `pg.Limit` is 1 to 200, its default the section's `Defaults`. A cursor a client changed is a 400.
+The answer is `{"items": [...], "next": "..."}`, and the client sends `next` back as `?after=`; the last page has no `next`. Write the SQL without `ORDER BY` or `LIMIT`; give it an index that ends with the order's columns (`(user_id, created_at, id)`) and every page costs what the first does. `pg.Limit` is 1 to 200, as its field's tag says, its default the field's `default` tag. A cursor a client changed is a 400.
 
 **A table a person pages through by number is a Page**, with the total from the same statement:
 
@@ -189,11 +184,11 @@ The answer is `{"items": [...], "next": "..."}`, and the client sends `next` bac
 var usersByName = pg.NewPage[User](`SELECT id, email, name, age, created_at FROM users WHERE org_id = $1`,
 	pg.Asc("name", "id"))
 
-page, err := usersByName.Fetch(ctx, h.db, in.Query.Offset, in.Query.Limit, in.Path.OrgID)
+page, err := usersByName.Fetch(ctx, h.db, in.Offset, in.Limit, in.OrgID)
 // {"items": [...], "total": 47, "offset": 20}
 ```
 
-`pg.Offset` stops at 10000; a list deeper than that is a Feed.
+`pg.Offset` stops at 10000 (`validate:"min=0,max=10000"` on its field); a list deeper than that is a Feed.
 
 ## Sorting and filtering a list
 
@@ -209,21 +204,13 @@ func (UserSort) SortBy() pg.SortBy {
 
 var usersList = pg.NewSortedFeed[User, UserSort](`SELECT id, name, created_at FROM users WHERE org_id = $1`)
 
-type ListQuery struct {
-	Sort  pg.Sort[UserSort] // ?sort=name, ?sort=-created_at
-	After bites.Opt[pg.Cursor]
-	Limit pg.Limit
-}
-
-func (ListQuery) Defaults() map[string]string {
-	return map[string]string{"Sort": "-created_at", "Limit": "50"}
-}
-
 func (h *Users) List(ctx context.Context, in struct {
-	Path  struct{ OrgID int64 }
-	Query ListQuery
+	OrgID int64                `path:"org_id"`
+	Sort  pg.Sort[UserSort]    `query:"sort" default:"-created_at"` // ?sort=name, ?sort=-created_at
+	After bites.Opt[pg.Cursor] `query:"after" validate:"min=1,max=1024" pattern:"^[A-Za-z0-9_-]+$"`
+	Limit pg.Limit             `query:"limit" validate:"min=1,max=200" default:"50"`
 }) (pg.FeedPage[User], error) {
-	return usersList.Fetch(ctx, h.db, in.Query.Sort, in.Query.After, in.Query.Limit, in.Path.OrgID)
+	return usersList.Fetch(ctx, h.db, in.Sort, in.After, in.Limit, in.OrgID)
 }
 ```
 
@@ -236,7 +223,7 @@ func (h *Users) List(ctx context.Context, in struct {
 
 A Page is the same, with `NewSortedPage` and `Fetch(ctx, db, sort, offset, limit, args...)`.
 
-**A filter needs nothing more than the declared SQL.** Write each optional condition so it is true when its argument is NULL, and pass the Query section's `bites.Opt` as it is (an absent `Opt` is NULL):
+**A filter needs nothing more than the declared SQL.** Write each optional condition so it is true when its argument is NULL, and pass the query field's `bites.Opt` as it is (an absent `Opt` is NULL):
 
 ```go
 var usersFiltered = pg.NewQuery[User](`SELECT id, email, name, age, created_at FROM users
@@ -246,10 +233,10 @@ var usersFiltered = pg.NewQuery[User](`SELECT id, email, name, age, created_at F
 	  AND ($4::text[] IS NULL OR role = ANY($4))     -- one of a list
 	ORDER BY id`)
 
-users, err := usersFiltered.All(ctx, h.db, in.Path.OrgID, in.Query.Status, in.Query.MinAge, in.Query.Roles)
+users, err := usersFiltered.All(ctx, h.db, in.OrgID, in.Status, in.MinAge, in.Roles)
 ```
 
-A `?filter[status]=x` map is read by the handler into those arguments, and its allowed keys are the map key type's `Values`. Put the same conditions in a `NewFeed` or `NewPage` and the list pages. There is no filter language.
+A `?filter[status]=x` map is read by the handler into those arguments, and its allowed keys are decided by the map key type's `UnmarshalText`. Put the same conditions in a `NewFeed` or `NewPage` and the list pages. There is no filter language.
 
 ## Identifiers that are not a sequence
 
@@ -297,7 +284,7 @@ func (h *Notes) Create(ctx context.Context, in struct{ Body struct{ Body string 
 - **Do not mix the app's identifiers and `uuidv7()` of the database in a list that must be ordered within one millisecond.** Each orders its own; across them the order inside a millisecond is not creation order.
 - **Order across instances is by time only.** Two instances in one millisecond interleave by the random bits. A total order across instances is a sequence the database owns.
 - **A zero identifier is an unset field.** `uuid.UUID{}` and `bites.ULID{}` are never made by the generators; a client that sends one gets a 404, as for any identifier no row has.
-- **One identifier per resource is a type of your own.** `bites` makes no `ID[User]`; `type UserID struct{ uuid.UUID }` registered with `bites.WithTextFormat[UserID]("uuid")` is read with `expected a UUID` and keeps a note's identifier out of a user's place.
+- **One identifier per resource is a type of your own.** `bites` makes no `ID[User]`; `type UserID struct{ uuid.UUID }` registered with `bites.TextFormat[UserID]("uuid")` is read with `expected a UUID` and keeps a note's identifier out of a user's place.
 
 ## Seeding and factories
 

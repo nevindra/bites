@@ -2,12 +2,12 @@ package wire
 
 import "net/netip"
 
-// FormatRule is a JSON Schema format that the framework also checks (ADR 0021): a string type
-// whose Format method names one of these has every value decoded into it checked. A format
-// outside this table stays an annotation of the API document. Every check allocates nothing
+// FormatRule is a format that the framework checks (ADR 0021): a string field whose validate tag
+// names one of these (validate:"email") has every value decoded into it checked, and the API
+// document states it as the field's JSON Schema format. Every check allocates nothing
 // when the value passes, and none of them reflects the client's value in its sentence.
 type FormatRule struct {
-	// Name is the format as the Format method and the API document spell it.
+	// Name is the format as the API document and the 400's "format" member spell it.
 	Name string
 	// Message is the sentence of the 400 entry for a value that is not of the format.
 	Message string
@@ -15,7 +15,7 @@ type FormatRule struct {
 	OK func(s string) bool
 }
 
-// RuleFormat is the rule code of a value that is not of its type's Format. The entry also
+// RuleFormat is the rule code of a value that is not of its field's checked format. The entry also
 // carries a "format" member naming the format.
 const RuleFormat = "format"
 
@@ -28,13 +28,33 @@ var formatRules = map[string]*FormatRule{
 	"date":      {"date", "must be a date (YYYY-MM-DD)", isDate},
 	"date-time": {"date-time", "must be a date and time (RFC 3339)", isDateTime},
 	"uuid":      {"uuid", "must be a UUID", isUUID},
+	"url":       {"uri", "must be an absolute URL", isURL},
+	"ip":        {"ip", "must be an IP address", isIP},
 }
 
-// FormatRuleNamed returns the rule of a format the framework checks, nil for any other name.
+// FormatRuleNamed returns the rule of a format the framework checks, by its JSON Schema name or
+// its rule word (url, ip), nil for any other name.
 func FormatRuleNamed(name string) *FormatRule { return formatRules[name] }
 
 // CheckedFormats lists the format names the framework checks, in the order the documents state them.
 var CheckedFormats = []string{"email", "uri", "hostname", "ipv4", "ipv6", "date", "date-time", "uuid"}
+
+// isURL: an absolute URI whose scheme is followed by "//" and a host, as a link a person follows
+// is written (https://example.com/a); "mailto:x" is a URI and not a URL.
+func isURL(s string) bool {
+	if !isURI(s) {
+		return false
+	}
+	i := 0
+	for i < len(s) && s[i] != ':' {
+		i++
+	}
+	rest := s[i+1:]
+	return len(rest) > 2 && rest[0] == '/' && rest[1] == '/' && rest[2] != '/'
+}
+
+// isIP: an IPv4 or an IPv6 address, as isIPv4 and isIPv6 read them.
+func isIP(s string) bool { return isIPv4(s) || isIPv6(s) }
 
 func isAlnum(c byte) bool {
 	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'

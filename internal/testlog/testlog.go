@@ -5,6 +5,6 @@ package testlog
 
 import "log/slog"
 
-// Set gives app the logger l unless app was given one with WithLogger. It reports whether it
+// Set gives app the logger l unless app was given one with Options.Logger. It reports whether it
 // did. app is a *bites.App; the type is hidden here because this package cannot import it.
 var Set func(app any, l *slog.Logger) bool

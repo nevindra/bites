@@ -11,7 +11,7 @@
 <!-- compiles: decls -->
 ```go
 type Download struct {
-	Path struct{ Name string } // {name...}: the rest of the path
+	Name string `path:"name"` // {name...}: the rest of the path
 }
 
 type Assets struct {
@@ -27,7 +27,7 @@ func openAssets(dir string) (*Assets, error) {
 }
 
 func (a *Assets) Get(ctx context.Context, in Download) (bites.File, error) {
-	return bites.FileRoot(a.root, in.Path.Name), nil
+	return bites.FileRoot(a.root, in.Name), nil
 }
 ```
 
@@ -37,7 +37,7 @@ assets, err := openAssets("public")
 if err != nil {
 	log.Fatal(err)
 }
-app.Get("/assets/{name...}", assets.Get)
+app.Public().Get("/assets/{name...}", assets.Get)
 ```
 
 The answer carries `Content-Length`, `Last-Modified`, an `ETag` and `Accept-Ranges`, and the body is read in 64 KiB chunks as it is written, so a file is never held whole in memory, however large:
@@ -61,14 +61,14 @@ Content-Length: 1273
 ```go
 func fromFS(fsys fs.FS) func(context.Context, Download) (bites.File, error) {
 	return func(ctx context.Context, in Download) (bites.File, error) {
-		return bites.FileFS(fsys, in.Path.Name), nil
+		return bites.FileFS(fsys, in.Name), nil
 	}
 }
 ```
 
 <!-- compiles: body -->
 ```go
-app.Get("/static/{name...}", fromFS(os.DirFS("public")))
+app.Public().Get("/static/{name...}", fromFS(os.DirFS("public")))
 ```
 
 A `File` is made by one of the four constructors, each of which says where the file is, so a `File` with no source or two cannot be written. The zero `File{}` has none, and is a 500, logged, naming the constructors.
@@ -136,13 +136,13 @@ func (a *Assets) Report(ctx context.Context, in struct{}) (bites.File, error) {
 
 ## Sending a file as a download
 
-**Set `Attachment` to the name the browser saves the file under.** The answer then carries `Content-Disposition: attachment` with the name written by the standard library's `mime.FormatMediaType`: quoted when it needs it, and as `filename*=utf-8''...` (RFC 2231) when it is outside ASCII, which every browser reads. The same field is on [`Bytes`](./responses.md#answering-with-text-or-bytes) and [`Stream`](./streaming.md#streaming-a-large-export), and the header is sent on GET, HEAD, a 206 and with [`WithGzip`](../reference/app.md#withgzip) on, but not on a 304 ([ADR 0043](../adr/0043-cookies-and-bodies-other-than-json.md)).
+**Set `Attachment` to the name the browser saves the file under.** The answer then carries `Content-Disposition: attachment` with the name written by the standard library's `mime.FormatMediaType`: quoted when it needs it, and as `filename*=utf-8''...` (RFC 2231) when it is outside ASCII, which every browser reads. The same field is on [`Bytes`](./responses.md#answering-with-text-or-bytes) and [`Stream`](./streaming.md#streaming-a-large-export), and the header is sent on GET, HEAD, a 206 and with [`Options.Compression`](../reference/app.md#options) on, but not on a 304 ([ADR 0043](../adr/0043-cookies-and-bodies-other-than-json.md)).
 
 <!-- compiles: decls -->
 ```go
 func (a *Assets) Download(ctx context.Context, in Download) (bites.File, error) {
-	f := bites.FileRoot(a.root, in.Path.Name)
-	f.Attachment = in.Path.Name // reports/q3.pdf is saved as q3.pdf
+	f := bites.FileRoot(a.root, in.Name)
+	f.Attachment = in.Name // reports/q3.pdf is saved as q3.pdf
 	return f, nil
 }
 ```
@@ -203,11 +203,11 @@ Content-Range: bytes 1048576-7340031/7340032
 Content-Length: 6291456
 ```
 
-`Accept-Ranges: none` in `Header` turns ranges off for that answer. A 206 and a 416 are never compressed by [`WithGzip`](../reference/app.md#withgzip).
+`Accept-Ranges: none` in `Header` turns ranges off for that answer. A 206 and a 416 are never compressed by [`Options.Compression`](../reference/app.md#options).
 
 ## Serving a directory
 
-**[`app.Static(prefix, bites.Static{...})`](../reference/responses.md#appstatic) serves every file under a prefix, from an `os.Root`, an `fs.FS` or an `embed.FS`, as a `File` is served.** It is one route, `GET prefix/{path...}`, so a more specific route wins over it, it runs your middleware, and it is left out of the API document ([ADR 0065](../adr/0065-static-files-are-a-route-with-twins-cache-rules-and-a-fallback-that-never-hides-a-404.md)).
+**[`Router.Static(prefix, bites.Static{...})`](../reference/responses.md#routerstatic) serves every file under a prefix, from an `os.Root`, an `fs.FS` or an `embed.FS`, as a `File` is served.** It is one route, `GET prefix/{path...}`, so a more specific route wins over it, it runs your middleware, and it is left out of the API document ([ADR 0065](../adr/0065-static-files-are-a-route-with-twins-cache-rules-and-a-fallback-that-never-hides-a-404.md)).
 
 ```go
 //go:embed dist
@@ -218,7 +218,7 @@ func serveFrontEnd(app *bites.App) error {
 	if err != nil {
 		return err
 	}
-	app.Static("/", bites.Static{FS: site, Fallback: "index.html"})
+	app.Public().Static("/", bites.Static{FS: site, Fallback: "index.html"})
 	return nil
 }
 ```
@@ -239,7 +239,7 @@ HTTP/1.1 404 Not Found
 Content-Type: application/problem+json
 ```
 
-Middleware sees a `File` as a response with `Streaming()` true and a `Size()` of 0, because it is written by the same path as a [`Stream`](../reference/responses.md#stream) with a declared length ([Middleware](./middleware.md), [ADR 0030](../adr/0030-streaming-is-a-return-type.md)). A body written this way is not compressed by [`WithGzip`](../reference/app.md#withgzip).
+Middleware sees a `File` as a response with `Streaming()` true and a `Size()` of 0, because it is written by the same path as a [`Stream`](../reference/responses.md#stream) with a declared length ([Middleware](./middleware.md), [ADR 0030](../adr/0030-streaming-is-a-return-type.md)). A body written this way is not compressed by [`Options.Compression`](../reference/app.md#options).
 
 ## Where to go next
 

@@ -1,70 +1,80 @@
 # Deploying
 
-**To run an app you give [`app.Run`](../reference/app.md#apprun) the context your signal ends and one function per listener, serve TLS with certificates you can reload, read the client's address from your balancer's headers or PROXY protocol, and decide whether a load balancer or the app compresses.**
+**To run an app you give [`app.ListenAndServe`](../reference/app.md#applistenandserve) the context your signal ends, serve TLS with certificates you can reload, read the client's address from your balancer's headers or PROXY protocol, and decide whether a load balancer or the app compresses.**
 
-**Reference:** [`App.Run`, `App.Listen`, `App.Shutdown`, options](../reference/app.md), [health and readiness](../reference/observability.md#health-readiness-and-the-shutdown-delay) · **Design:** [The engine](../design/engine.md), [observability](../design/observability.md)
+**Reference:** [`App.Check`, `App.ListenAndServe`, `App.Serve`, `Options`](../reference/app.md), [health and readiness](../reference/observability.md#health-readiness-and-the-shutdown-delay) · **Design:** [The engine](../design/engine.md), [observability](../design/observability.md)
 
 bites has its own HTTP/1.1 engine and one app holds no global state ([ADR 0005](../adr/0005-our-own-http1-engine-with-a-goroutine-per-connection.md), [ADR 0026](../adr/0026-no-global-state-and-one-behaviour.md)), so deploying is a few lines of your own `main`. This page writes them. Settings that differ between environments (an address, a pool size, a key) are read by the [configuration module](./configuration.md).
 
 ## Listening on a port
 
-**A `main` serves with [`app.Run(ctx, grace, serve...)`](../reference/app.md#apprun): it serves until `ctx` ends, shuts the app down within `grace`, and returns once everything has stopped.** Each serve function serves one listener: here [`app.Listen(addr)`](../reference/app.md#applisten), which serves on a TCP address. `Run` returns nil after a clean stop, and the error of a listener that never started (an address already in use) at once.
+**A `main` builds the app, checks it, and serves with [`app.ListenAndServe(ctx, addr)`](../reference/app.md#applistenandserve): it serves until `ctx` ends, drains the app within `Options.ShutdownGrace` (25 seconds), and returns once everything has stopped.** `ListenAndServe` runs [`app.Check`](../reference/app.md#appcheck) first, so a mistake in any route is returned, every one at once with its line, before a port is bound; it returns nil after a clean stop, and the error of an address already in use at once. A `main` that wants to print the mistakes itself, or to check in CI without serving, calls `app.Check()` and reads the [`RegistrationErrors`](../reference/app.md#registrationerrors).
 
 <!-- compiles: decls -->
 ```go
 func main() {
-	app := bites.New()
+	app := bites.New(bites.Options{ShutdownGrace: 25 * time.Second})
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := app.Run(ctx, 25*time.Second, func() error { return app.Listen(":8080") }); err != nil {
+	if err := app.ListenAndServe(ctx, ":8080"); err != nil {
 		log.Fatal(err)
 	}
 }
 ```
 
-What `Run` does when the context ends, and why `grace` is 25 seconds, is [below](#shutting-down-without-dropping-requests).
+What happens when the context ends, and why the grace is 25 seconds, is [below](#shutting-down-without-dropping-requests). Everything an app is built with is one [`Options`](../reference/app.md#options) struct given to `bites.New`: a field left zero keeps its default, and the sections below name the fields they use.
 
-[`app.Serve(ln)`](../reference/app.md#appserve) does the same on any `net.Listener`, which is how you serve on a listener you made yourself (a systemd socket, say) and how [a test serves over memory](./testing.md). More than one `Serve` may run on one app. The first call of any of them freezes the routes: adding a route, middleware or Provider afterwards panics ([ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)).
+[`app.Serve(ctx, ln)`](../reference/app.md#appserve) does the same on any `net.Listener`, which is how you serve on a listener you made yourself (a systemd socket, say) and how [a test serves over memory](./testing.md). The first `Check` freezes the routes: adding a route, middleware or Provider afterwards panics ([ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)).
 
 ## Several listeners and a Unix socket
 
-**One app serves on as many listeners as you give `Run`, one serve function each, and the shutdown reaches every one of them.** Plain and TLS, TCP and Unix may be mixed: they share the routes and `MaxConns`, and each logs one line as it starts, `bites: listening network=unix addr=/run/app/app.sock tls=false proxy_protocol=false` ([ADR 0068](../adr/0068-one-app-serves-several-listeners-and-a-unix-socket-is-a-socket-like-tcp.md)).
+**One app serves on as many listeners as you start with one context, and the end of that context drains every one of them.** Call `ListenAndServe` or `Serve` once per listener, each on its goroutine. Plain and TLS, TCP and Unix may be mixed: they share the routes and `MaxConns`, the Components start before the first listener serves and stop after the last has drained, and each logs one line as it starts, `bites: listening network=unix addr=/run/app/app.sock tls=false proxy_protocol=false` ([ADR 0068](../adr/0068-one-app-serves-several-listeners-and-a-unix-socket-is-a-socket-like-tcp.md)).
 
 <!-- compiles: decls -->
 ```go
 func serveAll(ctx context.Context, app *bites.App, cfg *tls.Config) error {
-	return app.Run(ctx, 25*time.Second,
-		func() error { return app.Listen(":8080") },                        // the orchestrator's probes
-		func() error { return app.ListenTLS(":8443", cfg) },               // clients
-		func() error { return app.ListenUnix("/run/app/app.sock", 0o660) }, // nginx on the same host
-	)
+	sock, err := bites.ListenUnix("/run/app/app.sock", 0o660)
+	if err != nil {
+		return err
+	}
+	errs := make(chan error, 3)
+	go func() { errs <- app.ListenAndServe(ctx, ":8080") }()                // the orchestrator's probes
+	go func() { errs <- app.ListenAndServe(ctx, ":8443", bites.TLS(cfg)) }() // clients
+	go func() { errs <- app.Serve(ctx, sock) }()                             // nginx on the same host
+	var first error
+	for range 3 {
+		if err := <-errs; err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
 }
 ```
 
-When one listener fails to start, `Run` shuts the others down and returns its error.
+When one listener fails while the app serves, the app stops: its error is returned and the others drain within `ShutdownGrace`.
 
-**[`app.ListenUnix(path, perm)`](../reference/app.md#applistenunix) makes the socket file with the permission bits you give, and removes it when it closes.** Connecting needs write permission, so `0o660` lets the process's group connect: put the proxy's user in that group. A socket left behind by a process that crashed is removed first; a socket another process answers on, or a file that is not a socket, is an error and is left alone. A Unix connection parks when idle and is watched for a client that leaves exactly as a TCP one is, and it has no peer address: `Request.RemoteAddr()` is the zero `netip.AddrPort`, so a log of client addresses behind a Unix socket needs the proxy's headers, believed when `TrustedProxies.UnixSockets` is set, or [the PROXY protocol](#the-proxy-protocol).
+**[`bites.ListenUnix(path, perm)`](../reference/app.md#listenunix) makes the socket file with the permission bits you give, and removes it when it closes.** Connecting needs write permission, so `0o660` lets the process's group connect: put the proxy's user in that group. A socket left behind by a process that crashed is removed first; a socket another process answers on, or a file that is not a socket, is an error and is left alone. A Unix connection parks when idle and is watched for a client that leaves exactly as a TCP one is, and it has no peer address: `Request.RemoteAddr()` is the zero `netip.AddrPort`, so a log of client addresses behind a Unix socket needs the proxy's headers, believed when `TrustedProxies.UnixSockets` is set, or [the PROXY protocol](#the-proxy-protocol).
 
 ## Serving HTTPS
 
-**[`app.ListenTLS(addr, cfg)`](../reference/app.md#applistentls) and [`app.ServeTLS(ln, cfg)`](../reference/app.md#appservetls) take a `*tls.Config`, and loading the certificate is your job.** The engine wraps each accepted connection with `crypto/tls` and runs the handshake on the connection's own goroutine, within `Limits.HandshakeTimeout` (10 seconds) before the first request ([ADR 0017](../adr/0017-tls-now-http2-later.md)).
+**The listen option [`bites.TLS(cfg)`](../reference/app.md#tls) serves a listener over a `*tls.Config`, and loading the certificate is your job.** The engine wraps each accepted connection with `crypto/tls` and runs the handshake on the connection's own goroutine, within `Limits.HandshakeTimeout` (10 seconds) before the first request ([ADR 0017](../adr/0017-tls-now-http2-later.md)).
 
 <!-- compiles: decls -->
 ```go
-func serveTLS(app *bites.App) error {
+func serveTLS(ctx context.Context, app *bites.App) error {
 	cert, err := tls.LoadX509KeyPair("cert.pem", "key.pem")
 	if err != nil {
 		return err
 	}
 	cfg := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
-	return app.ListenTLS(":8443", cfg)
+	return app.ListenAndServe(ctx, ":8443", bites.TLS(cfg))
 }
 ```
 
 Only HTTP/1.1 is negotiated until the HTTP/2 engine exists. A config is refused with a panic, before anything is served, when it is nil, has no certificate source (`Certificates`, `GetCertificate` or `GetConfigForClient`), or offers an application protocol other than `http/1.1` (and `acme-tls/1`, below) in `NextProtos`. `h2` above all: a client that agreed to it would be sent HTTP/1.1 it cannot read. Leave `NextProtos` empty unless you use an ACME client.
 
 ```text
-ListenTLS: the TLS config has no certificate: set Certificates, GetCertificate or GetConfigForClient
+TLS: the TLS config has no certificate: set Certificates, GetCertificate or GetConfigForClient
 	registered at main.go:30
 ```
 
@@ -74,7 +84,7 @@ ListenTLS: the TLS config has no certificate: set Certificates, GetCertificate o
 
 <!-- compiles: decls -->
 ```go
-func serveReloadable(app *bites.App) error {
+func serveReloadable(ctx context.Context, app *bites.App) error {
 	certs, err := bites.LoadCerts("/etc/tls/tls.crt", "/etc/tls/tls.key")
 	if err != nil {
 		return err
@@ -88,7 +98,7 @@ func serveReloadable(app *bites.App) error {
 			}
 		}
 	}()
-	return app.ListenTLS(":8443", &tls.Config{GetCertificate: certs.GetCertificate})
+	return app.ListenAndServe(ctx, ":8443", bites.TLS(&tls.Config{GetCertificate: certs.GetCertificate}))
 }
 ```
 
@@ -100,7 +110,7 @@ Nothing watches the files for you: SIGHUP, a ticker, or the hook of the tool tha
 
 ```go
 m := &autocert.Manager{Prompt: autocert.AcceptTOS, HostPolicy: autocert.HostWhitelist("api.example.com"), Cache: autocert.DirCache("certs")}
-app.ListenTLS(":443", &tls.Config{GetCertificate: m.GetCertificate, NextProtos: []string{"http/1.1", acme.ALPNProto}})
+app.ListenAndServe(ctx, ":443", bites.TLS(&tls.Config{GetCertificate: m.GetCertificate, NextProtos: []string{"http/1.1", acme.ALPNProto}}))
 ```
 
 ## Client certificates (mTLS)
@@ -119,13 +129,13 @@ func caller(_ context.Context, req bites.Request, _ struct{}) (Caller, error) {
 	return Caller{Name: chains[0][0].Subject.CommonName}, nil
 }
 
-func serveMTLS(app *bites.App, server tls.Certificate, clientCAs *x509.CertPool) error {
+func serveMTLS(ctx context.Context, app *bites.App, server tls.Certificate, clientCAs *x509.CertPool) error {
 	app.Provide(caller)
-	return app.ListenTLS(":8443", &tls.Config{
+	return app.ListenAndServe(ctx, ":8443", bites.TLS(&tls.Config{
 		Certificates: []tls.Certificate{server},
 		ClientCAs:    clientCAs,
 		ClientAuth:   tls.VerifyClientCertIfGiven, // or RequireAndVerifyClientCert for every route
-	})
+	}))
 }
 ```
 
@@ -133,99 +143,99 @@ A config that verifies client certificates with no `ClientCAs` panics: `crypto/t
 
 ## Shutting down without dropping requests
 
-**`app.Run` serves until the context you give it ends, then calls [`Shutdown`](../reference/app.md#appshutdown) with a context of `grace`, and returns only once the drain, the [services](#services-that-live-as-long-as-the-app)' `Stop` and every serve function are over.** The framework installs no signal handler: the context comes from `signal.NotifyContext`, in your `main`, because a library that takes over signals surprises the program that embeds it ([ADR 0029](../adr/0029-shutdown-drains-and-then-closes.md)).
+**`app.ListenAndServe` serves until the context you give it ends, then drains, and returns only once the drain and the [Components](#services-that-live-as-long-as-the-app)' stops are over.** The framework installs no signal handler: the context comes from `signal.NotifyContext`, in your `main`, because a library that takes over signals surprises the program that embeds it ([ADR 0029](../adr/0029-shutdown-drains-and-then-closes.md)). The drain takes at most [`Options.ShutdownGrace`](../reference/app.md#options), 25 seconds when zero.
 
 <!-- compiles: decls -->
 ```go
-// serve is what main calls; its error is a listener that never started, or a grace that ran out.
+// serve is what main calls; its error is a mistake in a route, an address in use, or a grace that ran out.
 func serve(app *bites.App) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return app.Run(ctx, 25*time.Second, func() error { return app.Listen(":8080") })
+	return app.ListenAndServe(ctx, ":8080")
 }
 ```
 
-`Shutdown` stops accepting, closes idle connections at once, and lets requests in flight finish, marking their connections `Connection: close`. Then:
+When the context ends the app fails readiness, waits `Options.ShutdownDelay`, stops accepting, closes idle connections at once and lets requests in flight finish, marking their connections `Connection: close`. Then:
 
 - A [live stream](./streaming.md#ending-streams-when-the-client-leaves-or-the-server-stops) (an `Events`, or a `Stream` with `Live` set) has its context cancelled with the cause `ErrServerClosed`, so a deploy does not wait the full grace for it. A plain `Stream`, a large download, drains.
 - Every [WebSocket](./websockets.md#closing-and-the-1001-at-shutdown) is sent a close with status 1001, each after a short random delay so clients do not reconnect in the same millisecond. [How wide that delay is](#spreading-the-websocket-closes-of-a-rolling-deploy) is yours to set.
-- When the grace runs out first, whatever is still open is closed, its context cancelled, and `Run` returns an error that says so and wraps `context.DeadlineExceeded`.
+- When the grace runs out first, whatever is still open is closed, its context cancelled, and `ListenAndServe` returns an error that says so and wraps `context.DeadlineExceeded` (found with `errors.Is`).
 
-**Pick a grace shorter than your orchestrator's kill timeout** (Kubernetes' default is 30 seconds). The grace is all of Shutdown's time: the [shutdown delay](#health-readiness-and-the-shutdown-delay), the drain and the services' `BeforeShutdown` and `Stop` spend it, and `Run` panics at start-up for a grace under twice `WithShutdownDelay`, because the delay is bounded by half of it. `Run` also panics for a nil context, a grace that is not positive, no serve function or a nil one, and an app something else already serves: give every listener to the one `Run`.
+**Pick a grace shorter than your orchestrator's kill timeout** (Kubernetes' default is 30 seconds, and the default grace is 25). The grace is all of the drain's time: the [shutdown delay](#health-readiness-and-the-shutdown-delay), the drain and the Components' stops spend it, and `bites.New` panics for a grace under twice `Options.ShutdownDelay`, because the delay is bounded by half of it. `ListenAndServe` also panics for a nil context.
 
-`Run` returns nil when something else stopped the app, `Shutdown` or `Close` called elsewhere, once that call has returned. A serve function must return what the app's `Listen`, `ListenTLS`, `ListenUnix`, `Serve` or `ServeTLS` returns: one that returns nil, or has not returned 5 seconds after the app stopped, is an error that names it.
-
-**Without `Run`, `Listen` returns [`ErrServerClosed`](../reference/app.md#errserverclosed) only once `Shutdown` or `Close` has returned**, so a program that calls `Shutdown` itself, a test above all, never sees `Listen` return in the middle of the drain. **[`app.Close()`](../reference/app.md#appclose) stops accepting and closes every connection at once**, for a test or a second signal. Both are safe before the app started serving.
+**A context that is already done stops the app at once**, and a test drains with [`bitetest.Server.Shutdown`](../reference/bitetest.md#bitetestservershutdown). A `ListenAndServe` after the app has stopped returns [`ErrServerClosed`](../reference/app.md#errserverclosed).
 
 ## Spreading the WebSocket closes of a rolling deploy
 
-**During a rolling deploy every WebSocket of the old instance reconnects to the instances that remain; [`WithGoAwaySpread`](../reference/websocket.md#withgoawayspread) sets the longest window over which `Shutdown` spreads those closes.** The window is 1 ms a socket, at most the spread (3 seconds when you give nothing), and at most half of what is left of `Shutdown`'s context. With 20,000 sockets the default tells about 6,700 clients a second to leave; if the instances that stay cannot take that, give a wider window:
+**During a rolling deploy every WebSocket of the old instance reconnects to the instances that remain; [`Options.GoAwaySpread`](../reference/websocket.md#optionsgoawayspread) sets the longest window over which the drain spreads those closes.** The window is 1 ms a socket, at most the spread (3 seconds when you give nothing), and at most half of what is left of the grace. With 20,000 sockets the default tells about 6,700 clients a second to leave; if the instances that stay cannot take that, give a wider window:
 
 <!-- compiles: decls -->
 ```go
 func newChatApp() *bites.App {
-	return bites.New(bites.WithGoAwaySpread(10 * time.Second))
+	return bites.New(bites.Options{GoAwaySpread: 10 * time.Second})
 }
 ```
 
 - **It is a ceiling, not a delay.** 2,000 sockets under 10 seconds are still spread over 2 seconds, so a small deploy is not slowed.
-- **Give `Shutdown` a context longer than twice the spread**, counted from when the drain starts: the `BeforeShutdown` of your services and [`WithShutdownDelay`](../reference/observability.md#withshutdowndelay) spend the context first. Set the orchestrator's grace period to match (`terminationGracePeriodSeconds` in Kubernetes).
-- **Read the log.** `Shutdown` logs `bites: shutdown: WebSocket Close 1001 spread` with the `sockets`, the `window` it used and the `asked` window. When half of the context cut the window it is a warning that says so; the cure is a longer grace period, not a larger spread.
+- **Give `ShutdownGrace` more than twice the spread**, counted from when the drain starts: [`Options.ShutdownDelay`](../reference/observability.md#optionsshutdowndelay) and the Components' stops spend the grace too. Set the orchestrator's grace period to match (`terminationGracePeriodSeconds` in Kubernetes).
+- **Read the log.** The drain logs `bites: shutdown: WebSocket Close 1001 spread` with the `sockets`, the `window` it used and the `asked` window. When half of the grace cut the window it is a warning that says so; the cure is a longer grace period, not a larger spread.
 - **Clients still decide when they arrive.** Write them to reconnect with a back-off and jitter of their own; a client that retries at once undoes the spread.
-- `WithGoAwaySpread` is not `WithShutdownDelay`: the delay keeps the listener open for a balancer that learns late, the spread paces the clients leaving. `New` panics for a zero or negative window and for the option given twice.
+- `GoAwaySpread` is not `Options.ShutdownDelay`: the delay keeps the listener open for a balancer that learns late, the spread paces the clients leaving. `New` panics for a negative window.
 
 ## Services that live as long as the app
 
-**A database pool, a queue consumer, a scheduler or a registry entry lives exactly as long as the app does: give it to [`app.Service`](../reference/app.md#appservice) as a [`Service`](../reference/app.md#service), and the app starts it before the first accept and stops it after the drain.** You write no ordering around `Listen` ([ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)).
+**A database pool, a queue consumer, a scheduler or a registry entry lives exactly as long as the app does: give it to [`app.Manage`](../reference/app.md#appmanage), and the app migrates, checks and runs it before the first accept and stops it after the drain.** A Component is any value with one or more of the methods `Run(ctx) error`, `Check(ctx) error`, `Ready() bool`, `Migrate`, `Migrations` and `Close() error`: it is found by assertion, so there is nothing to wrap and nothing to name. You write no ordering around `ListenAndServe` ([ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)).
 
 <!-- compiles: decls -->
 ```go
-func newOrdersApp(pool *sql.DB, queue *Consumer) *bites.App {
-	app := bites.New()
-	app.Service(bites.Service{
-		Name:  "orders-db",
-		Start: func(ctx context.Context) error { return pool.PingContext(ctx) },
-		Stop:  func(context.Context) error { return pool.Close() },
-	})
-	app.Service(bites.Service{
-		Name:           "orders-queue",
-		Start:          func(ctx context.Context) error { go queue.Run(ctx); return nil }, // ctx lasts until Stop
-		BeforeShutdown: func(ctx context.Context) error { return queue.StopTaking(ctx) },
-		Stop:           func(ctx context.Context) error { return queue.Wait(ctx) },
-	})
-	return app
+// Pool is a Component: it checks its database at start and closes it at stop.
+type Pool struct{ db *sql.DB }
+
+func (p *Pool) Check(ctx context.Context) error { return p.db.PingContext(ctx) }
+func (p *Pool) Close() error                    { return p.db.Close() }
+
+// Consumer runs until the app stops, and says when it is not ready to take traffic.
+type Consumer struct{ connected atomic.Bool }
+
+func (c *Consumer) Run(ctx context.Context) error {
+	c.connected.Store(true)
+	<-ctx.Done() // the app is stopping: finish what is in hand and return
+	c.connected.Store(false)
+	return nil
 }
 
-type Consumer struct{}
+func (c *Consumer) Ready() bool { return c.connected.Load() }
 
-func (*Consumer) Run(context.Context)                 {}
-func (*Consumer) StopTaking(context.Context) error { return nil }
-func (*Consumer) Wait(context.Context) error       { return nil }
+func newOrdersApp(pool *Pool, queue *Consumer) *bites.App {
+	app := bites.New()
+	app.Manage(pool, queue) // the pool first: it stops last
+	return app
+}
 ```
 
-- **`Start` runs once the address is bound and before the first connection is accepted, in the order you registered the services.** An address in use is returned before any service starts. A connection that arrives meanwhile waits in the kernel's backlog and is answered after the last `Start`, so give a slow starter a start-up probe in your platform.
-- **`Start` returns when the service is running; it does not block.** Its `ctx` is the service's life, cancelled just before its `Stop`, so `go run(ctx)` is the right body for a worker.
-- **A `Start` that fails stops what started, in reverse, and `Run` (and `Listen`) returns `bites: service "orders-queue": Start: <cause>`.** `errors.Is` and `errors.As` see the cause. The app never serves without a service it was written to have.
-- **`BeforeShutdown` runs when `Shutdown` starts, after readiness fails and before the shutdown delay**, while the app still serves: leave a registry, stop taking work. `Close` skips it.
-- **`Stop` runs after the drain, in the reverse of the order you registered**, so register the pool before the worker that uses it. Requests in flight can still use every service.
-- **`Run` returns only after the `Stop` functions have returned**, and so does `Listen`, so `main` returning does not cut them. A function that ignores its context is abandoned and logged when `Shutdown`'s context ends; [`WithServiceTimeout`](../reference/app.md#withservicetimeout) (30 seconds by default) bounds `Start` and any function called with a context already done. `Run` gives `Shutdown` the grace as its deadline; a `Shutdown` you call yourself with no deadline waits for a hung `BeforeShutdown`.
+- **`Migrate`, then `Check`, then `Run` happen once the address is bound and before the first connection is accepted, in the order you gave the Components to `Manage`.** An address in use is returned before any Component starts. A connection that arrives meanwhile waits in the kernel's backlog and is answered after the last `Run` has started, so give a slow starter a start-up probe in your platform.
+- **`Run` blocks until its `ctx` ends**; it is called on a goroutine of its own. The `ctx` is the Component's life, cancelled when the drain is over. A `Run` that returns before that, with an error or nil, stops the app, and `ListenAndServe` returns the error naming the Component.
+- **A `Check` that fails stops what started, in reverse, and `ListenAndServe` returns the error naming the Component.** `errors.Is` and `errors.As` see the cause. The app never serves without a Component it was written to have.
+- **`Ready` is the AND of the Components'**: `/readyz` is 503 while one returns false, and from the moment the drain starts. It is called on every probe, so it reads a flag and does no I/O.
+- **`Close` runs after the drain, in the reverse of the order you gave the Components**, so give the pool before the worker that uses it. Requests in flight can still use every Component. The `Run`s are cancelled and waited for first.
+- **`ListenAndServe` returns only after the stops have finished**, so `main` returning does not cut them. A function that ignores its context is abandoned and logged when the grace ends; [`Options.ComponentTimeout`](../reference/app.md#options) (30 seconds by default) bounds `Migrate`, `Check` and a start, and a stop called with a context already done.
 
-A `Start` or `BeforeShutdown` must not call `Shutdown` or `Close` on its own app and wait for it; call it from its own goroutine.
+A Component's `Run` or `Close` must not wait for the drain it is part of. A `bites.Service` struct (`Start`, `Stop`, `BeforeShutdown`) is still accepted by `Manage` while code moves to Components; new code has no use for it.
 
 ### Periodic work and a background worker
 
-**[`bites.Every`](../reference/app.md#every) calls a function once per interval for the life of the app, and [`bites.Worker`](../reference/app.md#worker) runs a function on its own goroutine until `Stop`; both return a `Service` for `app.Service`** ([ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)). Use `Every` for a sweep of expired rows, a purge of rows deleted more than 30 days ago, or a check each minute for meetings that start. Use `Worker` for a loop of your own, such as a consumer of a channel. The first call of `Every` is one interval after the start; a job that must also run right after the start (warm a cache, reconcile what a crash left behind) gives `bites.EveryOptions{AtStart: true}` as its last argument, and that call runs on the Service's goroutine, so the start does not wait for it and `Stop` cancels it like any other call.
+**[`bites.Every`](../reference/app.md#every) calls a function once per interval for the life of the app, and [`bites.Worker`](../reference/app.md#worker) runs a function on its own goroutine until the app stops; both return a [`Task`](../reference/app.md#task) for `app.Manage`** ([ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)). Use `Every` for a sweep of expired rows, a purge of rows deleted more than 30 days ago, or a check each minute for meetings that start. Use `Worker` for a loop of your own, such as a consumer of a channel. The first call of `Every` is one interval after the start; a job that must also run right after the start (warm a cache, reconcile what a crash left behind) gives `bites.EveryOptions{AtStart: true}` as its last argument, and that call runs on the Task's goroutine, so the start does not wait for it and the stop cancels it like any other call.
 
 <!-- compiles: decls -->
 ```go
 func registerBackground(app *bites.App, db *Rows, outbox chan string) {
-	app.Service(bites.Every("purge-deleted", time.Hour, func(ctx context.Context) error {
+	app.Manage(bites.Every("purge-deleted", time.Hour, func(ctx context.Context) error {
 		return db.PurgeDeletedBefore(ctx, bites.Now(ctx).AddDate(0, 0, -30))
 	}))
-	app.Service(bites.Every("meeting-check", time.Minute, func(ctx context.Context) error {
+	app.Manage(bites.Every("meeting-check", time.Minute, func(ctx context.Context) error {
 		return db.NotifyStarting(ctx, bites.Now(ctx))
 	}))
-	app.Service(bites.Worker("mailer", func(ctx context.Context) error {
+	app.Manage(bites.Worker("mailer", func(ctx context.Context) error {
 		for {
 			select {
 			case <-ctx.Done():
@@ -245,8 +255,8 @@ func (*Rows) NotifyStarting(context.Context, time.Time) error     { return nil }
 
 - **The first call of `Every` is one interval after the app started serving, not at start**, so a start never waits for the work and a deploy of many instances does not run every sweep at once. Give `bites.EveryOptions{AtStart: true}` when you want a run right after the start.
 - **Calls are serial.** A run longer than the interval delays the next and never overlaps it; the ticks it missed are dropped, not run in a burst, and the log says at Warn how many (`bites: job took longer than its interval`). With several instances each runs the job: make it safe to run twice (a `DELETE` of old rows is; a mail is not, so guard it with a row lock or a claim in the database).
-- **An error from the function is logged at Warn and the loop goes on; a panic is recovered, logged at Error and the loop goes on.** A `Worker` that returns before `Stop`, with an error or nil, or panics, is logged at Error with its name and is not restarted: loop inside it when it must survive.
-- **`ctx` is the service's life, and `bites.Now(ctx)` and `bites.Logger(ctx)` read the app's clock and logger.** `Stop` cancels it and waits for a call in progress, so pass `ctx` to the database call; one that ignores it is abandoned and logged when `Shutdown`'s context ends.
+- **An error from the function is logged at Warn and the loop goes on; a panic is recovered, logged at Error and the loop goes on.** A `Worker` that returns before the app stops, with an error or nil, or panics, is logged at Error with its name and is not restarted: loop inside it when it must survive.
+- **`ctx` is the Task's life, and `bites.Now(ctx)` and `bites.Logger(ctx)` read the app's clock and logger.** The stop cancels it and waits for a call in progress, so pass `ctx` to the database call; one that ignores it is abandoned and logged when the grace ends.
 - **There is no jitter option.** For a schedule at a time of day, use [`bites.Cron`](#a-schedule-at-a-time-of-day).
 
 ### Roles of a generated application
@@ -260,10 +270,10 @@ func (*Rows) NotifyStarting(context.Context, time.Time) error     { return nil }
 <!-- compiles: decls -->
 ```go
 func registerSchedules(app *bites.App) {
-	app.Service(bites.Cron("daily-report", "CRON_TZ=Asia/Jakarta 30 2 * * *", func(ctx context.Context) error {
+	app.Manage(bites.Cron("daily-report", "CRON_TZ=Asia/Jakarta 30 2 * * *", func(ctx context.Context) error {
 		return buildReport(ctx, bites.ScheduledAt(ctx))
 	}))
-	app.Service(bites.Cron("digest", "CRON_TZ=Asia/Jakarta 0 9 * * mon-fri", func(ctx context.Context) error {
+	app.Manage(bites.Cron("digest", "CRON_TZ=Asia/Jakarta 0 9 * * mon-fri", func(ctx context.Context) error {
 		return sendDigest(ctx)
 	}))
 }
@@ -283,22 +293,22 @@ func sendDigest(context.Context) error             { return nil }
 
 ## Health, readiness and the shutdown delay
 
-**[`WithHealth`](../reference/observability.md#withhealth) answers a liveness and a readiness path for your orchestrator, and [`WithShutdownDelay`](../reference/observability.md#withshutdowndelay) keeps serving for a moment after `Shutdown` starts, so a balancer stops sending before the listener closes** ([ADR 0052](../adr/0052-health-and-readiness-follow-shutdown.md)).
+**Health is on by default: the app answers `/livez` and `/readyz` with no setting, [`Options.Health`](../reference/observability.md#health) renames the paths or turns them off, and [`Options.ShutdownDelay`](../reference/observability.md#optionsshutdowndelay) keeps serving for a moment after the drain starts, so a balancer stops sending before the listener closes** ([ADR 0052](../adr/0052-health-and-readiness-follow-shutdown.md)).
 
 <!-- compiles: decls -->
 ```go
 func newProbed() *bites.App {
-	return bites.New(
-		bites.WithHealth(bites.Health{Live: "/livez", Ready: "/readyz"}),
-		bites.WithShutdownDelay(5*time.Second),
-	)
+	return bites.New(bites.Options{
+		Health:        bites.Health{Live: "/healthz", Ready: "/ready"}, // optional: /livez and /readyz when zero
+		ShutdownDelay: 5 * time.Second,
+	})
 }
 ```
 
-- `/livez` is 200 `ok` for as long as the app serves, Shutdown included, so the orchestrator does not kill a process that is draining.
-- `/readyz` is 200 `ok` while the app wants traffic, and a 503 problem+json from the moment `Shutdown` is called, or while [`app.SetReady(false)`](../reference/observability.md#appsetready) holds (a cache still warming, a maintenance window).
+- `/livez` is 200 `ok` for as long as the app serves, the drain included, so the orchestrator does not kill a process that is draining.
+- `/readyz` is 200 `ok` while the app wants traffic, and a 503 problem+json from the moment the drain starts, or while a Component's [`Ready`](../reference/app.md#readier) returns false (a cache still warming, a broker disconnected).
 - Both are answered before app middleware, so an auth middleware does not refuse a probe and a rate limiter does not count one; they are not in the API document, not in the access log and not in the metrics.
-- Readiness checks no dependency. A readiness that pinged Postgres would take every replica out of the balancer at once when Postgres blips, turning a database outage into an outage of the whole API. Call `SetReady` from your own check if you want that anyway.
+- Readiness checks no dependency. A readiness that pinged Postgres would take every replica out of the balancer at once when Postgres blips, turning a database outage into an outage of the whole API. A Component whose `Ready` pings the database does that if you want it anyway.
 
 ```http
 GET /readyz HTTP/1.1
@@ -310,11 +320,11 @@ Content-Type: application/problem+json
 {"title":"Service Unavailable","status":503,"detail":"the app is shutting down"}
 ```
 
-**Set the delay behind any balancer.** Kubernetes removes a terminating pod's endpoint, and kube-proxy and the ingress apply that some seconds later; an AWS target group notices a failed readiness only after its interval times its threshold. During the delay the listener is open and requests are served as usual, with readiness failing; then `Shutdown` drains as above. The delay is bounded by half of what is left of `Shutdown`'s context, so with a 25-second grace and a 5-second delay the drain still has 20 seconds; a second `Shutdown` waits for the same delay, and `Close` ends it. It runs on the app's clock, so a test moves a `bitetest.Clock` instead of waiting. A registered route at a health path is refused at Registration, naming both.
+**Set the delay behind any balancer.** Kubernetes removes a terminating pod's endpoint, and kube-proxy and the ingress apply that some seconds later; an AWS target group notices a failed readiness only after its interval times its threshold. During the delay the listener is open and requests are served as usual, with readiness failing; then the app drains as above. The delay is bounded by half of `ShutdownGrace`, so with a 25-second grace and a 5-second delay the drain still has 20 seconds. It runs on the app's clock, so a test moves a `bitetest.Clock` instead of waiting. A route registered at a health path is refused by `Check`, naming both.
 
 ## Compressing responses
 
-**Compression is off by default; leave it off when a load balancer or CDN in front of the app compresses.** [`WithCompression`](../reference/app.md#withcompression) turns it on with the encoders you list, in your order of preference, and the engine compresses a body of at least `MinSize` bytes with the one the request's `Accept-Encoding` weighs highest ([ADR 0031](../adr/0031-gzip-only-and-off-by-default.md), [ADR 0061](../adr/0061-compression-chooses-among-the-apps-encoders-by-the-clients-weights-then-the-apps-order.md)). gzip is in the core; zstd and brotli are modules, so the core keeps no dependency and you add only what you use:
+**Compression is off by default; leave it off when a load balancer or CDN in front of the app compresses.** [`Options.Compression`](../reference/app.md#options) turns it on with the encoders you list, in your order of preference, and the engine compresses a body of at least `MinSize` bytes with the one the request's `Accept-Encoding` weighs highest ([ADR 0031](../adr/0031-gzip-only-and-off-by-default.md), [ADR 0061](../adr/0061-compression-chooses-among-the-apps-encoders-by-the-clients-weights-then-the-apps-order.md)). gzip is in the core; zstd and brotli are modules, so the core keeps no dependency and you add only what you use:
 
 ```sh
 go get github.com/nevindra/bites/modules/brotli github.com/nevindra/bites/modules/zstd
@@ -328,24 +338,24 @@ import (
 )
 
 func newCompressed() *bites.App {
-	return bites.New(bites.WithCompression(bites.Compression{
+	return bites.New(bites.Options{Compression: &bites.Compression{
 		Encoders: []bites.Encoder{brotli.Encoder(), zstd.Encoder(), bites.GzipEncoder()},
-	}))
+	}})
 }
 ```
 
 **The order matters for every browser.** A browser sends `Accept-Encoding: gzip, deflate, br, zstd`, every coding with the same weight, so the first of your list it accepts wins; a client that weighs them (`gzip;q=1, br;q=0.5`) gets its heaviest. Brotli first, then zstd, then gzip is the order the measurements give: on JSON, brotli at the module's level made answers 14 to 42% smaller than gzip and zstd 8 to 29% smaller, each at about gzip's CPU. curl and most client libraries ask for gzip only, or nothing, and get that.
 
-**With gzip alone**, [`WithGzip(Gzip{MinSize})`](../reference/app.md#withgzip) is the short form:
+**With gzip alone**, `&bites.Compression{}` with no `Encoders` is the short form:
 
 <!-- compiles: decls -->
 ```go
 func newGzipped() *bites.App {
-	return bites.New(bites.WithGzip(bites.Gzip{MinSize: 2 * bites.MinCompressSize}))
+	return bites.New(bites.Options{Compression: &bites.Compression{MinSize: 2 * bites.MinCompressSize}})
 }
 ```
 
-`MinSize` is 1 KiB when zero ([`MinCompressSize`](../reference/app.md#mincompresssize)) and cannot be lower: under about 1.2 KiB an answer fits one TCP segment, so compressing saves bytes and no packets. A lower value, either option given twice, or both given, panics, and so does an encoder listed twice. The levels are fixed: gzip at `BestSpeed`, zstd at its fastest with a 1 MiB window, brotli at level 1. It is done by the engine on the finished body, so a middleware sees the uncompressed answer, a [stream](./streaming.md#what-a-stream-cannot-do) and a file are never compressed, every answer carries `Vary: Accept-Encoding`, and a strong `ETag` is weakened on a compressed one.
+`MinSize` is 1 KiB when zero ([`MinCompressSize`](../reference/app.md#mincompresssize)) and cannot be lower: under about 1.2 KiB an answer fits one TCP segment, so compressing saves bytes and no packets. A lower value panics, and so does an encoder listed twice. The levels are fixed: gzip at `BestSpeed`, zstd at its fastest with a 1 MiB window, brotli at level 1. It is done by the engine on the finished body, so a middleware sees the uncompressed answer, a [stream](./streaming.md#what-a-stream-cannot-do) and a file are never compressed, every answer carries `Vary: Accept-Encoding`, and a strong `ETag` is weakened on a compressed one.
 
 Turn it on when the app answers browsers directly with JSON lists above a kilobyte or two. Leave it off behind a compressing balancer, where it would compress twice, and when the CPU is the scarce resource: it costs about 3 to 45 microseconds on every answer of 1 to 64 KiB (measured in [ADR 0061](../adr/0061-compression-chooses-among-the-apps-encoders-by-the-clients-weights-then-the-apps-order.md)), paid per compressed response, not hidden in the budget of [ADR 0003](../adr/0003-the-trade-budget.md). An answer that reflects a secret (a CSRF token, a session id) next to text an attacker chose can leak the secret through the compressed length (BREACH), whatever the coding: do not compress such pages, or set `Cache-Control: no-transform` on them, which the engine respects.
 
@@ -353,17 +363,17 @@ Turn it on when the app answers browsers directly with JSON lists above a kiloby
 
 **A connection idle for 100 ms is parked on the engine's epoll and its goroutine ends, which takes about 2 KB off every idle connection.** Bytes arriving give it a goroutine again. Parking is used only where it can be (Linux, TCP and Unix sockets), and the cost is a goroutine start and an epoll registration when a parked connection is woken ([ADR 0005](../adr/0005-our-own-http1-engine-with-a-goroutine-per-connection.md), which has the measurements).
 
-[`WithoutParking()`](../reference/app.md#withoutparking) keeps every idle connection on a goroutine of its own, as before parking. Use it to compare against parking, or to go back should it misbehave; the start-up log says `idle connections park` is `off` then.
+[`Options.NoParking`](../reference/app.md#options) keeps every idle connection on a goroutine of its own, as before parking. Use it to compare against parking, or to go back should it misbehave; the start-up log says `idle connections park` is `off` then.
 
 ## Logging
 
-**[`WithLogger(l)`](../reference/app.md#withlogger) sets the `slog.Logger` for the start-up settings, handler errors and recovered panics; the default is `slog.Default()`.**
+**[`Options.Logger`](../reference/app.md#options) sets the `slog.Logger` for the start-up settings, handler errors and recovered panics; the default is `slog.Default()`.**
 
 <!-- compiles: decls -->
 ```go
 func newLogged() *bites.App {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	return bites.New(bites.WithLogger(logger))
+	return bites.New(bites.Options{Logger: logger})
 }
 ```
 
@@ -373,14 +383,14 @@ An error that a handler returns without a status is a 500 with no detail to the 
 
 **No proxy is trusted by default: the client address is the socket's, and `X-Forwarded-For` is just a header.** A default that trusts nothing cannot need the security fix other frameworks shipped after release, when a client could forge its address or scheme ([ADR 0025](../adr/0025-no-proxy-is-trusted-by-default.md)). Behind a balancer, [`Request.RemoteAddr`](../reference/middleware.md#requestremoteaddr) is the balancer's address.
 
-Name your balancers with [`WithTrustedProxies`](../reference/app.md#withtrustedproxies). From then on [`Request.ClientAddr`](../reference/middleware.md#requestclientaddr) is the client's address read from `X-Forwarded-For`, but only for a connection that comes from one of those networks, and [`Request.Scheme`](../reference/middleware.md#requestscheme) believes their `X-Forwarded-Proto`:
+Name your balancers with [`Options.TrustedProxies`](../reference/app.md#trustedproxies). From then on [`Request.ClientAddr`](../reference/middleware.md#requestclientaddr) is the client's address read from `X-Forwarded-For`, but only for a connection that comes from one of those networks, and [`Request.Scheme`](../reference/middleware.md#requestscheme) believes their `X-Forwarded-Proto`:
 
 <!-- compiles: decls -->
 ```go
 func newApp() *bites.App {
-	return bites.New(bites.WithTrustedProxies(bites.TrustedProxies{
+	return bites.New(bites.Options{TrustedProxies: bites.TrustedProxies{
 		Prefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}, // the balancers' subnet
-	}))
+	}})
 }
 
 // clientIP logs the client's address on every request, as the app can trust it.
@@ -407,11 +417,11 @@ Rate limiting by address keys on `ClientAddr`, and HSTS is sent only when `Schem
 type Links struct{ Base string }
 
 func newProxiedApp() *bites.App {
-	app := bites.New(bites.WithTrustedProxies(bites.TrustedProxies{
+	app := bites.New(bites.Options{TrustedProxies: bites.TrustedProxies{
 		Prefixes:        []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
 		ForwardedHost:   true, // the ingress replaces X-Forwarded-Host with the host the client asked for
 		ForwardedPrefix: true, // and writes X-Forwarded-Prefix: /api
-	}))
+	}})
 	// Links{Base: "https://api.example.com/api"}; a handler returns Location: links.Base + "/rooms/7".
 	app.Provide(func(ctx context.Context, req bites.Request, _ struct{}) (Links, error) {
 		return Links{Base: req.PublicURL("")}, nil
@@ -430,15 +440,15 @@ Two more things follow from this. A [WebSocket](./websockets.md#choosing-which-s
 
 ## The PROXY protocol
 
-**A TCP balancer (an AWS NLB, HAProxy, nginx's `proxy_protocol`, an ingress in TCP mode) cannot add `X-Forwarded-For`, because it never reads HTTP; it says who the client is with a PROXY protocol header at the start of the connection instead.** Give the listener it connects to [`ProxyProtocol()`](../reference/app.md#proxyprotocol), and name the balancer's networks with `WithTrustedProxies` as above ([ADR 0058](../adr/0058-the-proxy-protocol-is-turned-on-per-listener-and-accepted-only-from-a-trusted-proxy.md)):
+**A TCP balancer (an AWS NLB, HAProxy, nginx's `proxy_protocol`, an ingress in TCP mode) cannot add `X-Forwarded-For`, because it never reads HTTP; it says who the client is with a PROXY protocol header at the start of the connection instead.** Give the listener it connects to [`ProxyProtocol()`](../reference/app.md#proxyprotocol), and name the balancer's networks with `Options.TrustedProxies` as above ([ADR 0058](../adr/0058-the-proxy-protocol-is-turned-on-per-listener-and-accepted-only-from-a-trusted-proxy.md)):
 
 <!-- compiles: decls -->
 ```go
 func serveBehindNLB(ctx context.Context, app *bites.App) error {
-	return app.Run(ctx, 25*time.Second,
-		func() error { return app.Listen(":8443", bites.ProxyProtocol()) }, // the NLB's target port
-		func() error { return app.Listen(":8080") },                         // the kubelet's probes, no header
-	)
+	errs := make(chan error, 2)
+	go func() { errs <- app.ListenAndServe(ctx, ":8443", bites.ProxyProtocol()) }() // the NLB's target port
+	go func() { errs <- app.ListenAndServe(ctx, ":8080") }()                        // the kubelet's probes, no header
+	return errors.Join(<-errs, <-errs)
 }
 ```
 
@@ -447,14 +457,14 @@ The client the header names becomes the connection's peer: `Request.RemoteAddr` 
 - **It is per listener.** A balancer speaks it on the port it is configured for, and your orchestrator's probes reach another port without it: give that one its own listener, as above. One port cannot serve both.
 - **Only a trusted peer may send it.** A connection from outside `Prefixes` is closed as soon as it is accepted, before anything it sent is read, so a client that reaches the port directly cannot name an address. A trusted peer that sends no header, or a broken one, is closed with nothing written; if every connection is closed, look for the Warn line `a trusted peer did not start its connection with a PROXY header` (the balancer is not set to send one) or `came from a peer that is not a trusted proxy` (your `Prefixes` is stale).
 - **Timeouts.** The wait for the header is the connection's idle wait, so a balancer that sends it with the client's first request is fine; once begun, the header must arrive within `HeadTimeout`, or before the TLS handshake within `HandshakeTimeout`.
-- **With TLS** the header comes first and the app terminates TLS after it: `app.ListenTLS(":8443", cfg, bites.ProxyProtocol())`.
-- **On a Unix socket**, nginx with `proxy_protocol on` toward `ListenUnix(path, 0o660, bites.ProxyProtocol())` works when you set `UnixSockets: true` in `TrustedProxies`: a Unix peer has no address to list, so the socket's permission bits are the list. The same field makes `X-Forwarded-For` from a proxy on the Unix socket believed, without the PROXY protocol.
+- **With TLS** the header comes first and the app terminates TLS after it: `app.ListenAndServe(ctx, ":8443", bites.TLS(cfg), bites.ProxyProtocol())`.
+- **On a Unix socket**, nginx with `proxy_protocol on` toward `app.Serve(ctx, sock, bites.ProxyProtocol())` (`sock` from `bites.ListenUnix(path, 0o660)`) works when you set `UnixSockets: true` in `TrustedProxies`: a Unix peer has no address to list, so the socket's permission bits are the list. The same field makes `X-Forwarded-For` from a proxy on the Unix socket believed, without the PROXY protocol.
 
-Without `WithTrustedProxies`, with only Unix peers trusted on a TCP listener, or on a Unix socket without `UnixSockets`, the serving call panics: no peer could send the header.
+Without `Options.TrustedProxies`, with only Unix peers trusted on a TCP listener, or on a Unix socket without `UnixSockets`, the serving call panics: no peer could send the header.
 
 ## Reading the clock
 
-**[`WithClock(c)`](../reference/app.md#withclock) gives the app the clock its timeouts, access-log durations and [`Timeout`](./first-party-middleware.md#cutting-off-a-slow-handler) middleware measure on; it is for tests.** The default is real time, and [`bitetest.NewClock`](../reference/bitetest.md#bitetestnewclock) is a clock that moves only when told to ([ADR 0027](../adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)).
+**[`Options.Clock`](../reference/app.md#clock) gives the app the clock its timeouts, access-log durations and [`Timeout`](./first-party-middleware.md#cutting-off-a-slow-handler) middleware measure on; it is for tests.** The default is real time, and [`bitetest.NewClock`](../reference/bitetest.md#bitetestnewclock) is a clock that moves only when told to ([ADR 0027](../adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)).
 
 ## The start-up log
 

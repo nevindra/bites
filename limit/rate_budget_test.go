@@ -36,20 +36,20 @@ func TestRequestIDAndARateKeepTheirRoomOnEveryPathThroughTheChain(t *testing.T) 
 	for _, tc := range []struct {
 		name string
 		reg  func(a *bites.App, l *Rate)
+		opts []func(*bites.Options)
 	}{
-		{"a Rate on the route", func(a *bites.App, l *Rate) { a.Post("/users/{id}", budgetHandler, bites.Use(l)) }},
+		{"a Rate on the route", func(a *bites.App, l *Rate) { a.Public().Post("/users/{id}", budgetHandler, bites.Use(l)) }, nil},
 		{"RequestID on the app and a Rate on the route", func(a *bites.App, l *Rate) {
 			a.Use(bites.RequestID())
-			a.Post("/users/{id}", budgetHandler, bites.Use(l))
-		}},
+			a.Public().Post("/users/{id}", budgetHandler, bites.Use(l))
+		}, nil},
 		{"two Rates and RequestID on the route", func(a *bites.App, l *Rate) {
-			a.Post("/users/{id}", budgetHandler, bites.Use(bites.RequestID(), l, unreached("second")))
-		}},
+			a.Public().Post("/users/{id}", budgetHandler, bites.Use(bites.RequestID(), l, unreached("second")))
+		}, nil},
 		{"a Rate on the route of an app with an Observer, behind a pass-through app middleware", func(a *bites.App, l *Rate) {
-			bites.WithObserver(&noopObserver{})(a)
 			a.Use(passThrough)
-			a.Post("/users/{id}", budgetHandler, bites.Use(l))
-		}},
+			a.Public().Post("/users/{id}", budgetHandler, bites.Use(l))
+		}, []func(*bites.Options){func(o *bites.Options) { o.Observers = []bites.Observer{&noopObserver{}} }}},
 		{"RequestID and a Rate on the app, each wrapped in a function with Wrap", func(a *bites.App, l *Rate) {
 			id := bites.RequestID()
 			a.Use(bites.Wrap(id, func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
@@ -58,14 +58,14 @@ func TestRequestIDAndARateKeepTheirRoomOnEveryPathThroughTheChain(t *testing.T) 
 				bites.Wrap(l, func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 					return l.Serve(ctx, req, next)
 				}))
-			a.Post("/users/{id}", budgetHandler)
-		}},
+			a.Public().Post("/users/{id}", budgetHandler)
+		}, nil},
 		{"a Rate, in memory, keyed by the client address, on the app", func(a *bites.App, l *Rate) {
 			a.Use(l)
-			a.Post("/users/{id}", budgetHandler)
-		}},
+			a.Public().Post("/users/{id}", budgetHandler)
+		}, nil},
 	} {
-		c := memRig(t, func(a *bites.App) { tc.reg(a, unreached("default")) })
+		c := memRigWith(t, tc.opts, func(a *bites.App) { tc.reg(a, unreached("default")) })
 		got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
 		t.Logf("%s: %v allocations per request", tc.name, got)
 		if got != 2 {
@@ -94,7 +94,7 @@ func TestTheRatesNameReachesAStoreInTheTakeWithNoAllocation(t *testing.T) {
 	st := &freeStore{}
 	key := func(bites.Request) string { return "tenant-7" }
 	rate := NewRate(RateOptions{Name: "login", Limit: 1_000_000_000, Period: time.Second, Key: key, Store: st})
-	c := memRig(t, func(a *bites.App) { a.Post("/users/{id}", budgetHandler, bites.Use(rate)) })
+	c := memRig(t, func(a *bites.App) { a.Public().Post("/users/{id}", budgetHandler, bites.Use(rate)) })
 	got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
 	t.Logf("a typed JSON POST behind a Rate with a Store: %v allocations per request", got)
 	if st.limiter != "login" {
@@ -110,11 +110,13 @@ func TestTheWholeSecurityStackOnATypedPOSTStillAllocatesTwice(t *testing.T) {
 		t.Skip("the race detector changes allocation counts")
 	}
 	const token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZGEifQ.c2lnbmF0dXJlLXNpZ25hdHVyZQ"
-	opts := []bites.Option{bites.WithTrustedProxies(bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}})}
+	opts := []func(*bites.Options){func(o *bites.Options) {
+		o.TrustedProxies = bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}}
+	}}
 	c := memRigWith(t, opts, func(a *bites.App) {
 		a.Use(bites.RequestID(), bites.SecurityHeaders(), unreached("default"), bites.CSRF(bites.CSRFOptions{Origins: []string{"https://app.example.com"}}))
 		a.Provide(bites.BearerAuth(func(_ context.Context, tok string) (budgetUser, error) { return budgetUser{ID: "ada"}, nil }))
-		a.Post("/users/{id}", budgetAuthedHandler)
+		a.Public().Post("/users/{id}", budgetAuthedHandler)
 	})
 	extra := "X-Forwarded-For: 198.51.100.9\r\nX-Forwarded-Proto: https\r\nOrigin: https://app.example.com\r\nCookie: s=1\r\nAuthorization: Bearer " + token + "\r\n"
 	got := keepAlive(t, c, postWith("/users/42?expand=true&page=3", extra, typedBody), "HTTP/1.1 200 OK")

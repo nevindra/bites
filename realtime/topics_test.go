@@ -76,9 +76,9 @@ func TestSubscribeUnlessAndResolveWorkOnEveryKeyOfAFamily(t *testing.T) {
 	})
 	joined := make(chan struct{}, 2)
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		app.WebSocket("/room/{id}", func(_ context.Context, in wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/room/{id}", func(_ context.Context, in wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			var err error
-			if in.Path.ID == 2 {
+			if in.ID == 2 {
 				err = rooms.SubscribeUnless("9", s, func(v wsOut) bool { return v.Text == "MUTED" })
 			} else {
 				err = rooms.Subscribe("9", s)
@@ -273,7 +273,7 @@ func TestAPublishReachesEverySubscriberWithOneFrameAndAClosedSocketLeavesTheTopi
 	topic := realtime.NewTopics[wsOut]("t.", realtime.NewLocalBroker(), realtime.TopicsOptions[wsOut]{})
 	socks := make(chan *bites.Socket[wsOut], 3)
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		app.WebSocket("/feed", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/feed", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			topic.Subscribe("1", s)
 			socks <- s
 			return bites.Inbox[wsOut, wsMsg]{}, nil
@@ -310,7 +310,7 @@ func TestAPublishReachesEverySubscriberWithOneFrameAndAClosedSocketLeavesTheTopi
 func TestUnsubscribingStopsMessagesAndSubscribingASocketThatClosedDoesNothing(t *testing.T) {
 	topic := realtime.NewTopics[wsOut]("t.", realtime.NewLocalBroker(), realtime.TopicsOptions[wsOut]{})
 	e := newRoom()
-	srv, _, _ := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) })
+	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
 	w := memWS(t, srv, "/rooms/1")
 	s := e.sock(t)
 	topic.Subscribe("1", s)
@@ -334,8 +334,8 @@ func TestSubscribeUnlessLeavesOneSocketOutOfTheMessagesItsFunctionSkipsAndAPanic
 	var muted atomic.Bool
 	joined := make(chan struct{}, 3)
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		app.WebSocket("/feed/{id}", func(_ context.Context, in wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
-			switch in.Path.ID {
+		app.Public().WebSocket("/feed/{id}", func(_ context.Context, in wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+			switch in.ID {
 			case 1:
 				topic.Subscribe("1", s)
 			case 2:
@@ -380,7 +380,7 @@ func TestAMessageEverySocketSkipsIsNotEncodedAndSubscribeUnlessWithNilPanics(t *
 	topic := realtime.NewTopics[wsOut]("t.", realtime.NewLocalBroker(), realtime.TopicsOptions[wsOut]{})
 	joined := make(chan struct{}, 1)
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		app.WebSocket("/feed", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/feed", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			topic.SubscribeUnless("1", s, func(v wsOut) bool { return v.Text == "skip" })
 			joined <- struct{}{}
 			return bites.Inbox[wsOut, wsMsg]{}, nil

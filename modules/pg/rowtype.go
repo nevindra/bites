@@ -215,7 +215,7 @@ func optArg(v reflect.Value) any {
 var optTypes sync.Map // reflect.Type -> bool
 
 // args turns the arguments of a call into what pgx encodes: a bites.Opt is NULL when absent and its
-// value when present, so an optional filter of a Query section is passed as it is.
+// value when present, so an optional query field is passed as it is.
 func args(in []any) []any {
 	var out []any
 	for i, a := range in {

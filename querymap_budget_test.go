@@ -8,11 +8,11 @@ import (
 )
 
 type budgetMapIn struct {
-	Query struct{ Filter map[string]string }
+	Filter map[string]string `query:"filter"`
 }
 
 type budgetMapIntIn struct {
-	Query struct{ Filter map[string]int }
+	Filter map[string]int `query:"filter"`
 }
 
 func TestAMapInTheQueryCostsAFixedNumberOfAllocationsWhateverItsSize(t *testing.T) {
@@ -29,15 +29,15 @@ func TestAMapInTheQueryCostsAFixedNumberOfAllocationsWhateverItsSize(t *testing.
 			q.WriteString("filter[k" + strconv.Itoa(i) + "]=v" + strconv.Itoa(i))
 		}
 		return keepAlive(t, memRig(t, func(a *App) {
-			a.Get("/x", func(_ context.Context, in budgetMapIn) (budgetOut, error) {
-				return budgetOut{Age: len(in.Query.Filter)}, nil
+			a.Public().Get("/x", func(_ context.Context, in budgetMapIn) (budgetOut, error) {
+				return budgetOut{Age: len(in.Filter)}, nil
 			})
 		}), get("/x?"+q.String()), "HTTP/1.1 200 OK")
 	}
 	small, eight, nine, hundred := run(1), run(8), run(9), run(100)
 	ints := keepAlive(t, memRig(t, func(a *App) {
-		a.Get("/x", func(_ context.Context, in budgetMapIntIn) (budgetOut, error) {
-			return budgetOut{Age: len(in.Query.Filter)}, nil
+		a.Public().Get("/x", func(_ context.Context, in budgetMapIntIn) (budgetOut, error) {
+			return budgetOut{Age: len(in.Filter)}, nil
 		})
 	}), get("/x?filter[a]=1&filter[b]=2&filter[c]=3"), "HTTP/1.1 200 OK")
 	t.Logf("allocations per request: map[string]string of 1 member %v, 8 members %v, 9 members %v, 100 members %v; map[string]int of 3 %v", small, eight, nine, hundred, ints)

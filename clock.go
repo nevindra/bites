@@ -2,7 +2,7 @@ package bites
 
 import "time"
 
-// Clock reads the time and schedules a function; the app takes one with WithClock so a timeout, a
+// Clock reads the time and schedules a function; the app takes one with Options.Clock so a timeout, a
 // heartbeat or an idle limit is tested by moving time forward instead of waiting for it
 // (ADR 0027). The machine's clock is the default, and bitetest.NewClock is the one a test moves.
 type Clock interface {

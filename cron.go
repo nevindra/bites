@@ -31,9 +31,9 @@ func ScheduledAt(ctx context.Context) time.Time {
 	return t
 }
 
-// Cron returns a Service that calls fn at the times a cron expression names, in the time zone
-// the spec names, for the life of the app, on the app's clock (WithClock, bitetest.Clock), so a
-// test moves time instead of waiting (ADR 0092). Register the result with App.Service.
+// Cron returns a Task that calls fn at the times a cron expression names, in the time zone
+// the spec names, for the life of the app, on the app's clock (Options.Clock, bitetest.Clock), so a
+// test moves time instead of waiting (ADR 0092). Give the result to App.Manage.
 //
 // spec starts with its time zone, as in the cron of Go's robfig library and of Kubernetes:
 // "CRON_TZ=Asia/Jakarta 30 2 * * *" (TZ= is read too), an IANA name or UTC. The zone is required,
@@ -68,14 +68,14 @@ func ScheduledAt(ctx context.Context) time.Time {
 // The job runs on every instance of the application that registers it: a schedule that must run
 // once across instances is a pgjobs Kind.Cron, which enqueues one job for each time (ADR 0092).
 // An error from fn is logged at Warn, a panic is recovered and logged at Error with its stack, and the schedule goes on.
-// fn's ctx is the Service's life, with ScheduledAt; Stop cancels it and waits for a run in
-// progress, bounded as every Service function is.
+// fn's ctx is the Task's life, with ScheduledAt; the app's stop cancels it and waits for a run in
+// progress, bounded by the grace.
 //
 // Cron panics at the call (a RegistrationError naming the line) for a name that is empty or has a
 // space, a quote or a control character, for a nil fn, for a spec with no time zone, a zone that
 // is empty, Local or cannot be loaded, for a spec that is not a schedule (the message names the
 // field and what to write) or never matches a date.
-func Cron(name, spec string, fn func(ctx context.Context) error) Service {
+func Cron(name, spec string, fn func(ctx context.Context) error) Task {
 	where := callerWhere()
 	if badServiceName(name) {
 		refuseService("bites.Cron", "", where, "the name is empty or has a space, a quote or a control character: give the word the log and the errors call this job by, such as \"nightly-report\"")
@@ -88,7 +88,7 @@ func Cron(name, spec string, fn func(ctx context.Context) error) Service {
 		refuseService("bites.Cron", name, where, "spec %q is not a schedule: %v", spec, err)
 	}
 	c := &cronJob{name: name, spec: fields, sched: sched, loc: loc, fn: fn}
-	return Service{
+	return Task{Service{
 		Name: name,
 		Start: func(ctx context.Context) error {
 			c.begin(ctx)
@@ -98,7 +98,7 @@ func Cron(name, spec string, fn func(ctx context.Context) error) Service {
 			c.end()
 			return nil
 		},
-	}
+	}}
 }
 
 // cronJob is the state of one Cron: when it is next due, the timer for it, and whether a run is

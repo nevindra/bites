@@ -3,6 +3,7 @@ package limit
 import (
 	"context"
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/internal/servehook"
 	"io"
 	"net"
 	"runtime"
@@ -21,7 +22,7 @@ func TestATypedJSONPOSTBehindAConcurrencyWithAFreeSlotStillAllocatesTwice(t *tes
 		t.Skip("the race detector changes allocation counts")
 	}
 	lim := NewConcurrency(ConcurrencyOptions{Name: "users", Limit: 8})
-	c := memRig(t, func(a *bites.App) { a.Post("/users/{id}", budgetHandler, bites.Use(lim)) })
+	c := memRig(t, func(a *bites.App) { a.Public().Post("/users/{id}", budgetHandler, bites.Use(lim)) })
 	got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
 	t.Logf("a typed JSON POST behind a Concurrency, a slot free: %v allocations per request", got)
 	if got != 2 {
@@ -31,7 +32,7 @@ func TestATypedJSONPOSTBehindAConcurrencyWithAFreeSlotStillAllocatesTwice(t *tes
 	pass := bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
 		return next.Call(ctx), nil
 	})
-	c2 := memRig(t, func(a *bites.App) { a.Post("/users/{id}", budgetHandler, bites.Use(pass)) })
+	c2 := memRig(t, func(a *bites.App) { a.Public().Post("/users/{id}", budgetHandler, bites.Use(pass)) })
 	if base := keepAlive(t, c2, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK"); base != got {
 		t.Fatalf("the limiter costs %v allocations and an empty middleware %v", got, base)
 	}
@@ -42,13 +43,13 @@ func TestATypedJSONPOSTBehindAConcurrencyWithAFreeSlotStillAllocatesTwice(t *tes
 func limiterRigPair(t *testing.T, lim *Concurrency) (hold, other net.Conn, gate chan struct{}) {
 	t.Helper()
 	gate = make(chan struct{})
-	app := bites.New(bites.WithClock(clock.NewFake(time.Now())), bites.WithLogger(quiet()))
-	app.Public()
-	app.Get("/hold", func(context.Context, GetPlainNoPath) (budgetOut, error) { <-gate; return budgetOut{}, nil }, bites.Use(lim))
-	app.Post("/users/{id}", budgetHandler, bites.Use(lim))
-	ln := memconn.Listen(app.Clock())
-	go app.Serve(ln)
-	t.Cleanup(func() { app.Close() })
+	app := bites.New(bites.Options{Clock: clock.NewFake(time.Now()), Logger: quiet()})
+
+	app.Public().Get("/hold", func(context.Context, GetPlainNoPath) (budgetOut, error) { <-gate; return budgetOut{}, nil }, bites.Use(lim))
+	app.Public().Post("/users/{id}", budgetHandler, bites.Use(lim))
+	ln := memconn.Listen(servehook.Clock(app).(bites.Clock))
+	go app.Serve(context.Background(), ln)
+	t.Cleanup(func() { servehook.Close(app) })
 	dial := func() net.Conn {
 		c, err := ln.Dial(memconn.Addr{Name: "203.0.113.9:4000"})
 		if err != nil {
@@ -157,7 +158,7 @@ func TestARequestRefusedByAConcurrencyCostsWhatAnErrorAnswerCosts(t *testing.T) 
 	// refusal from a middleware costs, which the limiter must not exceed.
 	refusal := bites.ServiceUnavailable("busy").WithHeader("Retry-After", "1")
 	c2 := memRig(t, func(a *bites.App) {
-		a.Post("/users/{id}", budgetHandler, bites.Use(bites.MiddlewareFunc(func(context.Context, bites.Request, bites.Next) (bites.Response, error) {
+		a.Public().Post("/users/{id}", budgetHandler, bites.Use(bites.MiddlewareFunc(func(context.Context, bites.Request, bites.Next) (bites.Response, error) {
 			return bites.Response{}, refusal
 		})))
 	})

@@ -125,28 +125,11 @@ const (
 	cacheNone      = "no-cache"
 )
 
-// Static serves the files of s under prefix (ADR 0065): "/" for the root of the app, or a path
-// such as "/assets" (a slash first, none last, no wildcard). The route is GET (and HEAD) of
-// prefix + "/{path...}", so a more specific route of the app wins over it, and it runs the app's
-// middleware and any given with Use. Like every route it states who may read it, with Policy or
-// Public here, on its group or on the app (ADR 0102); a policy runs before the file is looked
-// for. It is left out of the API document. A mistake panics.
-func (a *App) Static(prefix string, s Static, opts ...RouteOption) {
-	where := callerWhere()
-	a.seal("Static "+prefix, where)
-	a.mu.Lock()
-	enclosing := a.provOpts
-	a.mu.Unlock()
-	registerStatic(a, "", prefix, s, scoped(enclosing, opts), where)
-}
-
-// Static is App.Static under the group's prefix, with the group's options.
-func (g *Group) Static(prefix string, s Static, opts ...RouteOption) {
-	where := callerWhere()
-	g.seal("Static "+g.prefix+prefix, where)
-	registerStatic(g.app, g.prefix, prefix, s, scoped(g.opts, opts), where)
-}
-
+// registerStatic is the Registration of Router.Static, run by Check: the files of s under prefix
+// (ADR 0065), "/" for the root of the Router, or a path such as "/assets" (a slash first, none
+// last, no wildcard). The route is GET (and HEAD) of prefix + "/{path...}", so a more specific
+// route of the app wins over it, and it runs the app's middleware and any given with Use. It runs
+// the policies of its Router before the file is looked for. It is left out of the API document.
 func registerStatic(a *App, outer, prefix string, s Static, opts []RouteOption, where string) {
 	label := "Static " + outer + prefix
 	fail := func(format string, args ...any) {
@@ -202,9 +185,6 @@ func registerStatic(a *App, outer, prefix string, s Static, opts []RouteOption, 
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.serving {
-		panic(&RegistrationError{msg: label + " registered at " + where + " after the app started serving: routes can be added only before it does"})
-	}
 	cfg := routeConfig{maxBody: a.limits.MaxBody, bodyTimeout: a.limits.BodyTimeout}
 	if err := applyOptions(&cfg, opts); err != nil {
 		panic(registrationFailure(label, err, where))

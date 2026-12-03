@@ -66,8 +66,8 @@ func atFirst[T any](v T) T {
 	return v
 }
 
-// refusal is one row of a refusal table: a registration that must panic, and the message it must
-// panic with.
+// refusal is one row of a refusal table: a registration that must panic or be refused by Check,
+// and the message it must be refused with.
 type refusal struct {
 	name string
 	reg  func(a *bites.App)
@@ -82,11 +82,19 @@ func runRefusals(t *testing.T, file string, rows []refusal) {
 	t.Helper()
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
-			a := bites.New(bites.WithClock(bitetest.NewClock()))
-			a.Public()
+			a := bites.New(bites.Options{Clock: bitetest.NewClock()})
+			// A mistake that depends on nothing else panics at its call; every other is returned
+			// by Check (ADR 0007).
 			got := recoverMessage(func() { row.reg(a) })
 			if got == "" {
-				t.Fatal("registered without a panic")
+				got = recoverMessage(func() {
+					if err := a.Check(); err != nil {
+						panic(err)
+					}
+				})
+			}
+			if got == "" {
+				t.Fatal("registered and checked without a refusal")
 			}
 			want := row.want
 			switch {
@@ -101,6 +109,13 @@ func runRefusals(t *testing.T, file string, rows []refusal) {
 				t.Errorf("\n got  %q\n want %q", got, want)
 			}
 		})
+	}
+}
+
+// checked runs Check on an app a row made itself, panicking with its error as the harness does.
+func checked(a *bites.App) {
+	if err := a.Check(); err != nil {
+		panic(err)
 	}
 }
 
@@ -196,4 +211,6 @@ func (s *stamp) UnmarshalJSON(b []byte) error {
 
 func out[Out any](context.Context, Empty) (Out, error) { var o Out; return o, nil }
 
-type idPathSection struct{ Path struct{ ID int } }
+type idPathSection struct {
+	ID int `path:"id"`
+}

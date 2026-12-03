@@ -25,7 +25,7 @@ func get(t *testing.T, s *bitetest.Server, target string) bitetest.Response {
 
 func TestAnEventsOfStringsSendsEachStringAsOneDataFieldOfJSONAndAMultiLineCommentAsOneLineEach(t *testing.T) {
 	s := start(t, func(a *bites.App) {
-		a.Get("/feed", func(context.Context, Empty) (bites.Events[string], error) {
+		a.Public().Get("/feed", func(context.Context, Empty) (bites.Events[string], error) {
 			return bites.Events[string]{Send: func(_ context.Context, e bites.EventSender[string]) error {
 				e.Comment("hello")
 				e.Send("one")
@@ -56,7 +56,7 @@ func TestAnEventsOfStringsSendsEachStringAsOneDataFieldOfJSONAndAMultiLineCommen
 
 func TestAStreamReturnsItsStatusHeadersAndCookiesAndItsFunctionWritesTheBody(t *testing.T) {
 	s := start(t, func(a *bites.App) {
-		a.Get("/dl", func(context.Context, Empty) (bites.Stream, error) {
+		a.Public().Get("/dl", func(context.Context, Empty) (bites.Stream, error) {
 			return bites.Stream{Status: 206, Header: bites.Header{"Content-Type": {"text/csv"}, "X-A": {"b"}, "Content-Length": {"5"}},
 				Cookies: []bites.SetCookie{{Name: "s", Value: "1"}},
 				Write: func(_ context.Context, w *bites.StreamWriter) error {
@@ -64,7 +64,7 @@ func TestAStreamReturnsItsStatusHeadersAndCookiesAndItsFunctionWritesTheBody(t *
 					return nil
 				}}, nil
 		})
-		a.Get("/plain", func(context.Context, Empty) (bites.Stream, error) {
+		a.Public().Get("/plain", func(context.Context, Empty) (bites.Stream, error) {
 			return bites.Stream{Write: func(_ context.Context, w *bites.StreamWriter) error { w.Write([]byte{1, 2}); return nil }}, nil
 		})
 	})
@@ -82,10 +82,10 @@ func TestAStreamWriterKeptPastTheFunctionFailsWithErrStreamClosed(t *testing.T) 
 	var kept *bites.StreamWriter
 	var keptEvents bites.EventSender[string]
 	s := start(t, func(a *bites.App) {
-		a.Get("/s", func(context.Context, Empty) (bites.Stream, error) {
+		a.Public().Get("/s", func(context.Context, Empty) (bites.Stream, error) {
 			return bites.Stream{Write: func(_ context.Context, w *bites.StreamWriter) error { kept = w; return nil }}, nil
 		})
-		a.Get("/e", func(context.Context, Empty) (bites.Events[string], error) {
+		a.Public().Get("/e", func(context.Context, Empty) (bites.Events[string], error) {
 			return bites.Events[string]{Send: func(_ context.Context, e bites.EventSender[string]) error { keptEvents = e; return nil }}, nil
 		})
 	})
@@ -104,20 +104,20 @@ func TestAStreamWriterKeptPastTheFunctionFailsWithErrStreamClosed(t *testing.T) 
 
 func TestAnErrorOrAPanicBeforeTheFirstByteIsTheOrdinaryAnswer(t *testing.T) {
 	s := start(t, func(a *bites.App) {
-		a.Get("/status", func(context.Context, Empty) (bites.Stream, error) {
+		a.Public().Get("/status", func(context.Context, Empty) (bites.Stream, error) {
 			return bites.Stream{Write: func(_ context.Context, w *bites.StreamWriter) error {
 				w.WriteString("never sent")
 				return bites.NewError(404, "no such feed")
 			}}, nil
 		})
-		a.Get("/boom", func(context.Context, Empty) (bites.Stream, error) {
+		a.Public().Get("/boom", func(context.Context, Empty) (bites.Stream, error) {
 			return bites.Stream{Write: func(_ context.Context, w *bites.StreamWriter) error { panic("boom") }}, nil
 		})
-		a.Get("/nofunc", func(context.Context, Empty) (bites.Stream, error) { return bites.Stream{}, nil })
-		a.Get("/nobody", func(context.Context, Empty) (bites.Stream, error) {
+		a.Public().Get("/nofunc", func(context.Context, Empty) (bites.Stream, error) { return bites.Stream{}, nil })
+		a.Public().Get("/nobody", func(context.Context, Empty) (bites.Stream, error) {
 			return bites.Stream{Status: 204, Write: func(context.Context, *bites.StreamWriter) error { return nil }}, nil
 		})
-		a.Get("/nosse", func(context.Context, Empty) (bites.Events[string], error) { return bites.Events[string]{}, nil })
+		a.Public().Get("/nosse", func(context.Context, Empty) (bites.Events[string], error) { return bites.Events[string]{}, nil })
 	})
 	for _, tc := range []struct {
 		target string
@@ -132,7 +132,7 @@ func TestAnErrorOrAPanicBeforeTheFirstByteIsTheOrdinaryAnswer(t *testing.T) {
 
 func TestAPanicAfterTheFirstByteClosesTheConnectionWithNoTerminatingChunk(t *testing.T) {
 	s := start(t, func(a *bites.App) {
-		a.Get("/s", func(context.Context, Empty) (bites.Events[string], error) {
+		a.Public().Get("/s", func(context.Context, Empty) (bites.Events[string], error) {
 			return bites.Events[string]{Send: func(_ context.Context, e bites.EventSender[string]) error {
 				e.Send("first")
 				panic("boom")
@@ -150,7 +150,7 @@ func TestAPanicAfterTheFirstByteClosesTheConnectionWithNoTerminatingChunk(t *tes
 
 func TestAnHTTP10ClientGetsNoChunkingAndTheBodyEndsWithTheConnection(t *testing.T) {
 	s := start(t, func(a *bites.App) {
-		a.Get("/s", func(context.Context, Empty) (bites.Events[string], error) {
+		a.Public().Get("/s", func(context.Context, Empty) (bites.Events[string], error) {
 			return bites.Events[string]{Send: func(_ context.Context, e bites.EventSender[string]) error { return e.Send("x") }}, nil
 		})
 	})
@@ -167,7 +167,7 @@ func TestTheClientLeavingCancelsTheStreamFunctionsContext(t *testing.T) {
 	started := make(chan struct{})
 	done := make(chan error, 1)
 	s := start(t, func(a *bites.App) {
-		a.Get("/s", func(context.Context, Empty) (bites.Events[string], error) {
+		a.Public().Get("/s", func(context.Context, Empty) (bites.Events[string], error) {
 			return bites.Events[string]{Send: func(ctx context.Context, e bites.EventSender[string]) error {
 				e.Comment("open")
 				close(started)
@@ -207,7 +207,7 @@ func TestMiddlewareSeesAStreamAsAStatusAndAContentTypeWithSizeZeroAndMayDecorate
 			res.AddHeader("X-Served-By", "mw")
 			return res, nil
 		}))
-		a.Get("/s", func(context.Context, Empty) (bites.Events[string], error) {
+		a.Public().Get("/s", func(context.Context, Empty) (bites.Events[string], error) {
 			return bites.Events[string]{Send: func(ctx context.Context, e bites.EventSender[string]) error {
 				ctxVal.Store(ctx.Value(key{}))
 				return e.Send("x")
@@ -239,7 +239,7 @@ func TestMiddlewareThatReplacesAStreamWithAFreshResponseOrChangesItsStatusIsObey
 			}
 			return res, nil
 		}))
-		a.Get("/s", func(context.Context, Empty) (bites.Events[string], error) {
+		a.Public().Get("/s", func(context.Context, Empty) (bites.Events[string], error) {
 			return bites.Events[string]{Send: func(_ context.Context, e bites.EventSender[string]) error {
 				ran.Add(1)
 				return e.Send("x")
@@ -257,7 +257,7 @@ func TestMiddlewareThatReplacesAStreamWithAFreshResponseOrChangesItsStatusIsObey
 func TestAWriterUsedFromOtherGoroutinesWhileTheFunctionReturnsDoesNotRace(t *testing.T) {
 	var wg sync.WaitGroup
 	s := start(t, func(a *bites.App) {
-		a.Get("/s", func(context.Context, Empty) (bites.Stream, error) {
+		a.Public().Get("/s", func(context.Context, Empty) (bites.Stream, error) {
 			return bites.Stream{Write: func(_ context.Context, w *bites.StreamWriter) error {
 				for range 4 {
 					wg.Add(1)
@@ -281,7 +281,7 @@ func TestAWriterUsedFromOtherGoroutinesWhileTheFunctionReturnsDoesNotRace(t *tes
 func startApp(t *testing.T, register func(a *bites.App)) (*bitetest.Server, *bites.App) {
 	t.Helper()
 	app := bites.New()
-	app.Public()
+
 	register(app)
 	return bitetest.Start(t, app), app
 }
@@ -289,7 +289,7 @@ func startApp(t *testing.T, register func(a *bites.App)) (*bitetest.Server, *bit
 func TestALiveEventStreamIsEndedWithErrServerClosedWhenShutdownStarts(t *testing.T) {
 	started, cause := make(chan struct{}), make(chan error, 1)
 	s, app := startApp(t, func(a *bites.App) {
-		a.Get("/feed", func(context.Context, Empty) (bites.Events[string], error) {
+		a.Public().Get("/feed", func(context.Context, Empty) (bites.Events[string], error) {
 			return bites.Events[string]{Send: func(ctx context.Context, e bites.EventSender[string]) error {
 				e.Send("first")
 				close(started)
@@ -303,7 +303,7 @@ func TestALiveEventStreamIsEndedWithErrServerClosedWhenShutdownStarts(t *testing
 	c.Write([]byte("GET /feed HTTP/1.1\r\nHost: t\r\n\r\n"))
 	<-started
 	done := make(chan error, 1)
-	go func() { done <- app.Shutdown(context.Background()) }()
+	go func() { done <- bites.ShutdownForTest(app, context.Background()) }()
 	if got := <-cause; !errors.Is(got, bites.ErrServerClosed) {
 		t.Fatalf("cause = %v, want ErrServerClosed", got)
 	}
@@ -319,7 +319,7 @@ func TestALiveEventStreamIsEndedWithErrServerClosedWhenShutdownStarts(t *testing
 func TestALiveStreamThatIsNotAnEventsIsCutWithNoTerminatingChunkWhenShutdownStarts(t *testing.T) {
 	started := make(chan struct{})
 	s, app := startApp(t, func(a *bites.App) {
-		a.Get("/nd", func(context.Context, Empty) (bites.Stream, error) {
+		a.Public().Get("/nd", func(context.Context, Empty) (bites.Stream, error) {
 			return bites.Stream{Live: true, Write: func(ctx context.Context, w *bites.StreamWriter) error {
 				w.WriteString("{}\n")
 				w.Flush()
@@ -332,7 +332,7 @@ func TestALiveStreamThatIsNotAnEventsIsCutWithNoTerminatingChunkWhenShutdownStar
 	c := s.Dial("203.0.113.9:4000")
 	c.Write([]byte("GET /nd HTTP/1.1\r\nHost: t\r\n\r\n"))
 	<-started
-	if err := app.Shutdown(context.Background()); err != nil {
+	if err := bites.ShutdownForTest(app, context.Background()); err != nil {
 		t.Fatalf("Shutdown returned %v", err)
 	}
 	br := bufio.NewReader(c)
@@ -346,7 +346,7 @@ func TestALiveStreamThatIsNotAnEventsIsCutWithNoTerminatingChunkWhenShutdownStar
 func TestAPlainStreamDrainsWhenShutdownStartsAndShutdownWaitsForIt(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
 	s, app := startApp(t, func(a *bites.App) {
-		a.Get("/dl", func(context.Context, Empty) (bites.Stream, error) {
+		a.Public().Get("/dl", func(context.Context, Empty) (bites.Stream, error) {
 			return bites.Stream{Write: func(ctx context.Context, w *bites.StreamWriter) error {
 				w.WriteString("part one,")
 				w.Flush()
@@ -364,7 +364,7 @@ func TestAPlainStreamDrainsWhenShutdownStartsAndShutdownWaitsForIt(t *testing.T)
 	c.Write([]byte("GET /dl HTTP/1.1\r\nHost: t\r\n\r\n"))
 	<-started
 	done := make(chan error, 1)
-	go func() { done <- app.Shutdown(context.Background()) }()
+	go func() { done <- bites.ShutdownForTest(app, context.Background()) }()
 	select {
 	case err := <-done:
 		t.Fatalf("Shutdown returned %v with a plain stream running", err)
@@ -395,7 +395,7 @@ func (v indented) MarshalJSON() ([]byte, error) {
 
 func TestAnEventsHandlerSendsEachValueAsOneDataFieldOfJSONWithItsIDNameAndRetry(t *testing.T) {
 	s := start(t, func(a *bites.App) {
-		a.Get("/ticks", func(context.Context, Empty) (bites.Events[Tick], error) {
+		a.Public().Get("/ticks", func(context.Context, Empty) (bites.Events[Tick], error) {
 			return bites.Events[Tick]{Header: bites.Header{"X-Feed": {"ticks"}}, Cookies: []bites.SetCookie{{Name: "s", Value: "1"}},
 				Send: func(_ context.Context, e bites.EventSender[Tick]) error {
 					e.Comment("hello")
@@ -423,12 +423,14 @@ func TestAnEventsHandlerSendsEachValueAsOneDataFieldOfJSONWithItsIDNameAndRetry(
 
 func TestAnEventsValueWhoseMarshalJSONSpansLinesIsSentAsOneDataField(t *testing.T) {
 	s := startWith(t, func(a *bites.App) {
-		a.Get("/x", func(context.Context, Empty) (bites.Events[indented], error) {
+		a.Public().Get("/x", func(context.Context, Empty) (bites.Events[indented], error) {
 			return bites.Events[indented]{Send: func(_ context.Context, e bites.EventSender[indented]) error {
 				return e.Send(indented{A: 1, B: 2})
 			}}, nil
 		})
-	}, bites.WithJSONSchema[indented](bites.JSONSchema{Type: "object"}))
+	}, func(o *bites.Options) {
+		o.Types = []bites.TypeInfo{bites.JSONSchemaOf[indented](bites.JSONSchema{Type: "object"})}
+	})
 	got := get(t, s, "/x").Text()
 	if !strings.HasPrefix(got, "data: {") || strings.Count(got, "\n") != 2 || !strings.Contains(got, `"a":`) {
 		t.Fatalf("body %q, want one data field", got)
@@ -442,7 +444,7 @@ func TestAnEventsValueWhoseMarshalJSONSpansLinesIsSentAsOneDataField(t *testing.
 func TestAnEventLargerThanTheSendersBufferIsSentWhole(t *testing.T) {
 	big, huge := strings.Repeat("x", 2000), strings.Repeat("y", 100<<10)
 	s := start(t, func(a *bites.App) {
-		a.Get("/x", func(context.Context, Empty) (bites.Events[Tick], error) {
+		a.Public().Get("/x", func(context.Context, Empty) (bites.Events[Tick], error) {
 			return bites.Events[Tick]{Send: func(_ context.Context, e bites.EventSender[Tick]) error {
 				for _, note := range []string{big, huge, "small"} {
 					if err := e.Send(Tick{Note: note}); err != nil {
@@ -463,7 +465,7 @@ func TestAnEventWithALineBreakInItsIDOrNameIsRefusedAndNothingIsSent(t *testing.
 	var errs [3]error
 	var nan error
 	s := start(t, func(a *bites.App) {
-		a.Get("/x", func(context.Context, Empty) (bites.Events[Tick], error) {
+		a.Public().Get("/x", func(context.Context, Empty) (bites.Events[Tick], error) {
 			return bites.Events[Tick]{Send: func(_ context.Context, e bites.EventSender[Tick]) error {
 				errs[0] = e.SendEvent(bites.Event{Name: "x\ny"}, Tick{})
 				errs[1] = e.SendEvent(bites.Event{ID: "1\rid: 2"}, Tick{})
@@ -471,7 +473,7 @@ func TestAnEventWithALineBreakInItsIDOrNameIsRefusedAndNothingIsSent(t *testing.
 				return nil
 			}}, nil
 		})
-		a.Get("/nan", func(context.Context, Empty) (bites.Events[float64], error) {
+		a.Public().Get("/nan", func(context.Context, Empty) (bites.Events[float64], error) {
 			return bites.Events[float64]{Send: func(_ context.Context, e bites.EventSender[float64]) error {
 				nan = e.Send(math.NaN())
 				return nil
@@ -494,7 +496,7 @@ func TestAnEventWithALineBreakInItsIDOrNameIsRefusedAndNothingIsSent(t *testing.
 func TestAnEventSenderKeptPastTheFunctionFailsWithErrStreamClosed(t *testing.T) {
 	var kept bites.EventSender[Tick]
 	s := start(t, func(a *bites.App) {
-		a.Get("/x", func(context.Context, Empty) (bites.Events[Tick], error) {
+		a.Public().Get("/x", func(context.Context, Empty) (bites.Events[Tick], error) {
 			return bites.Events[Tick]{Send: func(_ context.Context, e bites.EventSender[Tick]) error { kept = e; return nil }}, nil
 		})
 	})
@@ -509,7 +511,7 @@ func TestAnEventSenderKeptPastTheFunctionFailsWithErrStreamClosed(t *testing.T) 
 
 func TestAnEventsWithNoSendIsA500(t *testing.T) {
 	s := start(t, func(a *bites.App) {
-		a.Get("/x", func(context.Context, Empty) (bites.Events[Tick], error) { return bites.Events[Tick]{}, nil })
+		a.Public().Get("/x", func(context.Context, Empty) (bites.Events[Tick], error) { return bites.Events[Tick]{}, nil })
 	})
 	if rp := get(t, s, "/x"); rp.Status != 500 || !strings.Contains(rp.Get("Content-Type"), "problem+json") {
 		t.Fatalf("%d %v %q, want a problem+json 500", rp.Status, rp.Header, rp.Text())
@@ -519,7 +521,7 @@ func TestAnEventsWithNoSendIsA500(t *testing.T) {
 func TestAnEventSenderUsedFromManyGoroutinesSendsEveryEventWhole(t *testing.T) {
 	const senders, each = 8, 50
 	s := start(t, func(a *bites.App) {
-		a.Get("/x", func(context.Context, Empty) (bites.Events[Tick], error) {
+		a.Public().Get("/x", func(context.Context, Empty) (bites.Events[Tick], error) {
 			return bites.Events[Tick]{Send: func(_ context.Context, e bites.EventSender[Tick]) error {
 				var wg sync.WaitGroup
 				for g := range senders {
@@ -559,7 +561,7 @@ func TestMiddlewareSeesAnEventsAsAStreamOfServerSentEventsAndMayDecorateItsHead(
 			res.AddHeader("X-Served-By", "mw")
 			return res, nil
 		}))
-		a.Get("/x", func(context.Context, Empty) (bites.Events[Tick], error) {
+		a.Public().Get("/x", func(context.Context, Empty) (bites.Events[Tick], error) {
 			return bites.Events[Tick]{Send: func(_ context.Context, e bites.EventSender[Tick]) error { return e.Send(Tick{N: 1}) }}, nil
 		})
 	})
@@ -571,8 +573,10 @@ func TestMiddlewareSeesAnEventsAsAStreamOfServerSentEventsAndMayDecorateItsHead(
 
 func TestAnInterfaceReturnMayHoldAnEventsItsRouteDeclared(t *testing.T) {
 	s := start(t, func(a *bites.App) {
-		a.Get("/x", func(_ context.Context, in struct{ Query struct{ Live bool } }) (any, error) {
-			if !in.Query.Live {
+		a.Public().Get("/x", func(_ context.Context, in struct {
+			Live bool `query:"live"`
+		}) (any, error) {
+			if !in.Live {
 				return Tick{N: 0}, nil
 			}
 			return bites.Events[Tick]{Send: func(_ context.Context, e bites.EventSender[Tick]) error { return e.Send(Tick{N: 1}) }}, nil
@@ -589,7 +593,7 @@ func TestAnInterfaceReturnMayHoldAnEventsItsRouteDeclared(t *testing.T) {
 func TestALiveEventsStreamIsEndedCleanlyWithErrServerClosedWhenShutdownStarts(t *testing.T) {
 	started, cause := make(chan struct{}), make(chan error, 1)
 	s, app := startApp(t, func(a *bites.App) {
-		a.Get("/feed", func(context.Context, Empty) (bites.Events[Tick], error) {
+		a.Public().Get("/feed", func(context.Context, Empty) (bites.Events[Tick], error) {
 			return bites.Events[Tick]{Send: func(ctx context.Context, e bites.EventSender[Tick]) error {
 				e.Send(Tick{N: 1})
 				close(started)
@@ -603,7 +607,7 @@ func TestALiveEventsStreamIsEndedCleanlyWithErrServerClosedWhenShutdownStarts(t 
 	c.Write([]byte("GET /feed HTTP/1.1\r\nHost: t\r\n\r\n"))
 	<-started
 	done := make(chan error, 1)
-	go func() { done <- app.Shutdown(context.Background()) }()
+	go func() { done <- bites.ShutdownForTest(app, context.Background()) }()
 	if got := <-cause; !errors.Is(got, bites.ErrServerClosed) {
 		t.Fatalf("cause = %v, want ErrServerClosed", got)
 	}
@@ -618,7 +622,7 @@ func TestALiveEventsStreamIsEndedCleanlyWithErrServerClosedWhenShutdownStarts(t 
 func TestAStreamWithAnAttachmentNameIsADownloadOnGetHeadAndGzip(t *testing.T) {
 	s := startWith(t, func(a *bites.App) {
 		for i, c := range downloadCases {
-			a.Get("/s/"+strconv.Itoa(i), func(context.Context, Empty) (bites.Stream, error) {
+			a.Public().Get("/s/"+strconv.Itoa(i), func(context.Context, Empty) (bites.Stream, error) {
 				return bites.Stream{
 					Attachment: c.name,
 					Header:     bites.Header{"Content-Type": {"text/csv; charset=utf-8"}},
@@ -629,7 +633,7 @@ func TestAStreamWithAnAttachmentNameIsADownloadOnGetHeadAndGzip(t *testing.T) {
 				}, nil
 			})
 		}
-	}, bites.WithGzip(bites.Gzip{}))
+	}, func(o *bites.Options) { o.Compression = &bites.Compression{} })
 	for i, c := range downloadCases {
 		target := "/s/" + strconv.Itoa(i)
 		oneDisposition(t, get(t, s, target), c.want)
@@ -644,11 +648,11 @@ func TestAStreamWithAnAttachmentNameIsADownloadOnGetHeadAndGzip(t *testing.T) {
 // (done++), with fn as its Func; /e does the same and returns the Stream together with an error.
 func doneRoute(taken, done *atomic.Int64, fn func(context.Context, *bites.StreamWriter) error) func(*bites.App) {
 	return func(a *bites.App) {
-		a.Get("/s", func(context.Context, Empty) (bites.Stream, error) {
+		a.Public().Get("/s", func(context.Context, Empty) (bites.Stream, error) {
 			taken.Add(1)
 			return bites.Stream{Write: fn, Done: func() { done.Add(1) }}, nil
 		})
-		a.Get("/e", func(context.Context, Empty) (bites.Stream, error) {
+		a.Public().Get("/e", func(context.Context, Empty) (bites.Stream, error) {
 			taken.Add(1)
 			return bites.Stream{Write: fn, Done: func() { done.Add(1) }}, errors.New("refused after taking the turn")
 		})
@@ -829,12 +833,12 @@ func TestADoneOfAStreamRunsOnceWhenItsFuncIsNilAndTheAnswerIsALogged500(t *testi
 func TestADoneOfAnEventsOfStringsAndOfOneOfIntsRunsOnceForAGETAndForAHEAD(t *testing.T) {
 	var sse, ev atomic.Int64
 	s := start(t, func(a *bites.App) {
-		a.Get("/sse", func(context.Context, Empty) (bites.Events[string], error) {
+		a.Public().Get("/sse", func(context.Context, Empty) (bites.Events[string], error) {
 			return bites.Events[string]{Done: func() { sse.Add(1) }, Send: func(_ context.Context, e bites.EventSender[string]) error {
 				return e.Send("x")
 			}}, nil
 		})
-		a.Get("/ev", func(context.Context, Empty) (bites.Events[int], error) {
+		a.Public().Get("/ev", func(context.Context, Empty) (bites.Events[int], error) {
 			return bites.Events[int]{Done: func() { ev.Add(1) }, Send: func(_ context.Context, e bites.EventSender[int]) error {
 				return e.Send(1)
 			}}, nil
@@ -852,7 +856,7 @@ func TestADoneOfAnEventsOfStringsAndOfOneOfIntsRunsOnceForAGETAndForAHEAD(t *tes
 
 func TestAPanicInADoneIsRecoveredAndLoggedAndTheConnectionServesTheNextRequest(t *testing.T) {
 	s, lb := startLogged(t, func(a *bites.App) {
-		a.Get("/s", func(context.Context, Empty) (bites.Stream, error) {
+		a.Public().Get("/s", func(context.Context, Empty) (bites.Stream, error) {
 			return bites.Stream{Done: func() { panic("done boom") }, Write: func(_ context.Context, w *bites.StreamWriter) error {
 				_, err := w.WriteString("x")
 				return err
@@ -876,7 +880,7 @@ func TestADoneOfALiveStreamRunsOnceWhenShutdownCutsIt(t *testing.T) {
 	var taken, done atomic.Int64
 	started := make(chan struct{})
 	s, app := startApp(t, func(a *bites.App) {
-		a.Get("/s", func(context.Context, Empty) (bites.Stream, error) {
+		a.Public().Get("/s", func(context.Context, Empty) (bites.Stream, error) {
 			taken.Add(1)
 			return bites.Stream{Live: true, Done: func() { done.Add(1) }, Write: func(ctx context.Context, w *bites.StreamWriter) error {
 				w.WriteString("x")
@@ -890,7 +894,7 @@ func TestADoneOfALiveStreamRunsOnceWhenShutdownCutsIt(t *testing.T) {
 	c := s.Dial("203.0.113.9:4000")
 	c.Write([]byte("GET /s HTTP/1.1\r\nHost: x\r\n\r\n"))
 	<-started
-	if err := app.Shutdown(context.Background()); err != nil {
+	if err := bites.ShutdownForTest(app, context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	settled(t, s, &taken, &done)
@@ -900,7 +904,7 @@ func TestADoneOfAPlainStreamRunsOnceWhenShutdownDrainsIt(t *testing.T) {
 	var taken, done atomic.Int64
 	started, release := make(chan struct{}), make(chan struct{})
 	s, app := startApp(t, func(a *bites.App) {
-		a.Get("/s", func(context.Context, Empty) (bites.Stream, error) {
+		a.Public().Get("/s", func(context.Context, Empty) (bites.Stream, error) {
 			taken.Add(1)
 			return bites.Stream{Done: func() { done.Add(1) }, Write: func(_ context.Context, w *bites.StreamWriter) error {
 				w.WriteString("x")
@@ -916,7 +920,7 @@ func TestADoneOfAPlainStreamRunsOnceWhenShutdownDrainsIt(t *testing.T) {
 	c.Write([]byte("GET /s HTTP/1.1\r\nHost: x\r\n\r\n"))
 	<-started
 	shut := make(chan error, 1)
-	go func() { shut <- app.Shutdown(context.Background()) }()
+	go func() { shut <- bites.ShutdownForTest(app, context.Background()) }()
 	if done.Load() != 0 {
 		t.Fatal("Done ran while the stream was still being drained")
 	}
@@ -930,7 +934,7 @@ func TestADoneOfAPlainStreamRunsOnceWhenShutdownDrainsIt(t *testing.T) {
 func TestADoneOfAStreamReturnedAsAnInterfaceRunsOnceWhenTheHandlerReturnsItWithAnError(t *testing.T) {
 	var done atomic.Int64
 	s := start(t, func(a *bites.App) {
-		a.Get("/s", func(context.Context, Empty) (any, error) {
+		a.Public().Get("/s", func(context.Context, Empty) (any, error) {
 			return bites.Stream{Done: func() { done.Add(1) }}, errors.New("no")
 		}, bites.Returns[bites.Stream]())
 	})

@@ -186,10 +186,12 @@ func TestOneWithNoRowIsErrNotFoundAndAnswers404WithoutTheSQL(t *testing.T) {
 		t.Fatalf("err = %v; want ErrNotFound", err)
 	}
 	mustContain(t, err, "pg_test.go:", "pg.NewQuery[pg.User]", "SELECT id, email")
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	app.Get("/users/{id}", func(ctx context.Context, in struct{ Path struct{ ID int64 } }) (User, error) {
-		return findUser.One(ctx, db, in.Path.ID)
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	app.Public().Get("/users/{id}", func(ctx context.Context, in struct {
+		ID int64 `path:"id"`
+	}) (User, error) {
+		return findUser.One(ctx, db, in.ID)
 	})
 	r := bitetest.Start(t, app).Do(bitetest.Request{Method: "GET", Target: "/users/12345"})
 	if r.Status != 404 || !strings.Contains(r.Text(), `"detail":"not found"`) || strings.Contains(r.Text(), "SELECT") {
@@ -423,9 +425,10 @@ func TestUpdateWritesEveryFieldButTheKeyAndAMissingRowIsErrNotFound(t *testing.T
 
 // newWriteApp is an app whose routes write through db, as an application's would.
 func newWriteApp(db DB) *bites.App {
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	g := app.Group("/api", bites.ErrorStatus[Violation](409), bites.ErrorStatus[Violation](422))
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	g := app.Public().Group("/api")
+	conflicts := []bites.RouteOption{bites.ErrorStatus[Violation](409), bites.ErrorStatus[Violation](422)}
 	g.Post("/users", func(ctx context.Context, in struct{ Body User }) (bites.Created[User], error) {
 		var out User
 		err := Tx(ctx, db, TxOptions{}, func(tx DB) error {
@@ -434,7 +437,7 @@ func newWriteApp(db DB) *bites.App {
 			return err
 		})
 		return bites.Created[User]{Body: out, Location: "/users/1"}, err
-	})
+	}, conflicts...)
 	g.Post("/orders", func(ctx context.Context, in struct{ Body OrderRow }) (bites.Created[OrderRow], error) {
 		var out OrderRow
 		err := Tx(ctx, db, TxOptions{}, func(tx DB) error {
@@ -443,7 +446,7 @@ func newWriteApp(db DB) *bites.App {
 			return err
 		})
 		return bites.Created[OrderRow]{Body: out, Location: "/orders/1"}, err
-	})
+	}, conflicts...)
 	return app
 }
 
@@ -622,9 +625,9 @@ func TestASerializationFailureAndALockNotAvailableAreErrContentionAnswering503Wi
 	if se := statusOf(err); se == nil || se.Status != 503 {
 		t.Fatalf("status %v; want 503", se)
 	}
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	app.Post("/busy", func(ctx context.Context, in struct{}) (bites.NoContent, error) {
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	app.Public().Post("/busy", func(ctx context.Context, in struct{}) (bites.NoContent, error) {
 		_, err := serializeErr.Exec(ctx, pool)
 		return bites.NoContent{}, err
 	})
@@ -693,17 +696,14 @@ func TestATamperedCursorIsA400AndNeverA500(t *testing.T) {
 	for range 3 {
 		orders.Insert(ctx, db, OrderRow{UserID: u.ID, Total: 1})
 	}
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	type listQuery struct {
-		After bites.Opt[Cursor]
-		Limit Limit
-	}
-	app.Get("/users/{id}/orders", func(ctx context.Context, in struct {
-		Path  struct{ ID int64 }
-		Query listQuery
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	app.Public().Get("/users/{id}/orders", func(ctx context.Context, in struct {
+		ID    int64             `path:"id"`
+		After bites.Opt[Cursor] `query:"after" validate:"min=1,max=1024" pattern:"^[A-Za-z0-9_-]+$"`
+		Limit Limit             `query:"limit" validate:"min=1,max=200"`
 	}) (FeedPage[OrderRow], error) {
-		return ordersOf.Fetch(ctx, db, in.Query.After, in.Query.Limit, in.Path.ID)
+		return ordersOf.Fetch(ctx, db, in.After, in.Limit, in.ID)
 	})
 	srv := bitetest.Start(t, app)
 	base := "/users/" + strconv.FormatInt(u.ID, 10) + "/orders?limit=1"

@@ -4,17 +4,14 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nevindra/bites/internal/wire"
 )
 
-type badEnum string
+type oldEnum string
 
-func (badEnum) Values() int { return 1 }
-
-type emptyEnum string
-
-func (emptyEnum) Values() []string { return nil }
+func (oldEnum) Values() []string { return []string{"a", "b"} }
 
 type embedPtr struct {
 	*Audit
@@ -68,8 +65,16 @@ var decoderRefusals = []struct {
 	{"a channel", reflect.TypeFor[struct{ C chan int }](), "a field of kind chan cannot be decoded"},
 	{"a func", reflect.TypeFor[struct{ F func() }](), "a field of kind func cannot be decoded"},
 	{"a complex number", reflect.TypeFor[struct{ C complex128 }](), "a field of kind complex128 cannot be decoded"},
-	{"a Values method of the wrong shape", reflect.TypeFor[struct{ E badEnum }](), "Values must be func() []badEnum or func() []string"},
-	{"an enum that lists nothing", reflect.TypeFor[struct{ E emptyEnum }](), "Values returned nothing"},
+	{"a Values method, no longer read", reflect.TypeFor[struct{ E oldEnum }](), `E: jsoncodec.oldEnum has a Values method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:"oneof=a b" on each field of type jsoncodec.oldEnum`},
+	{"an enum that lists nothing", reflect.TypeFor[struct {
+		E string `validate:"oneof= "`
+	}](), `E: validate:"oneof= ": oneof takes an argument: write oneof=a b c`},
+	{"a rule on a type that decodes itself", reflect.TypeFor[struct {
+		T time.Time `validate:"max=3"`
+	}](), "max does not fit time.Time, a time: its text is its own to check"},
+	{"a default in a Body", reflect.TypeFor[struct {
+		N int `default:"3"`
+	}](), `N: default:"3": a JSON Body member has no default: make it an Opt[T] and use Or in the handler`},
 	{"a root that is a pointer", reflect.TypeFor[*Address](), "a pointer cannot say"},
 }
 

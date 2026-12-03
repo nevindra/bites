@@ -19,9 +19,11 @@ import (
 // on Linux instead (docs/research/profile-fib). The routes and requests are those of bench/ and
 // of the allocation rows in budget_test.go.
 func BenchmarkHotPaths(b *testing.B) {
-	type getIn struct{ Path struct{ ID int64 } }
+	type getIn struct {
+		ID int64 `path:"id"`
+	}
 	getHandler := func(_ context.Context, in getIn) (budgetOut, error) {
-		return budgetOut{ID: in.Path.ID, Name: "Ada Lovelace", Email: "ada@example.com", Age: 36}, nil
+		return budgetOut{ID: in.ID, Name: "Ada Lovelace", Email: "ada@example.com", Age: 36}, nil
 	}
 	callerHandler := func(ctx context.Context, in budgetProvidedIn) (budgetOut, error) {
 		out, err := budgetHandler(ctx, in.plain())
@@ -38,41 +40,43 @@ func BenchmarkHotPaths(b *testing.B) {
 		request []byte
 		reg     func(a *App)
 	}{
-		{"GET", []byte("GET /users/42 HTTP/1.1\r\nHost: x\r\n\r\n"), func(a *App) { a.Get("/users/{id}", getHandler) }},
-		{"POST", post(target, typedBody), func(a *App) { a.Post("/users/{id}", budgetHandler) }},
-		{"POST_validate", post(target, typedBody), func(a *App) { a.Post("/users/{id}", budgetValidHandler) }},
-		{"POST_form", formPost(target, "name=Ada+Lovelace&email=ada%40example.com&age=36"), func(a *App) { a.Post("/users/{id}", budgetFormHandler) }},
-		{"POST_mw1", post(target, typedBody), func(a *App) { a.Post("/users/{id}", budgetHandler, Use(readsHeader)) }},
-		{"POST_mw3", post(target, typedBody), func(a *App) { a.Post("/users/{id}", budgetHandler, Use(readsHeader, readsHeader, readsHeader)) }},
+		{"GET", []byte("GET /users/42 HTTP/1.1\r\nHost: x\r\n\r\n"), func(a *App) { a.Public().Get("/users/{id}", getHandler) }},
+		{"POST", post(target, typedBody), func(a *App) { a.Public().Post("/users/{id}", budgetHandler) }},
+		{"POST_validate", post(target, typedBody), func(a *App) { a.Public().Post("/users/{id}", budgetValidHandler) }},
+		{"POST_form", formPost(target, "name=Ada+Lovelace&email=ada%40example.com&age=36"), func(a *App) { a.Public().Post("/users/{id}", budgetFormHandler) }},
+		{"POST_mw1", post(target, typedBody), func(a *App) { a.Public().Post("/users/{id}", budgetHandler, Use(readsHeader)) }},
+		{"POST_mw3", post(target, typedBody), func(a *App) {
+			a.Public().Post("/users/{id}", budgetHandler, Use(readsHeader, readsHeader, readsHeader))
+		}},
 		{"POST_providers", postAuth(target, typedBody), func(a *App) {
 			a.Provide(budgetSessionOf)
 			a.Provide(budgetCallerOf)
-			a.Post("/users/{id}", callerHandler)
+			a.Public().Post("/users/{id}", callerHandler)
 		}},
-		{"POST_requestid", post(target, typedBody), func(a *App) { a.Use(RequestID()); a.Post("/users/{id}", budgetHandler) }},
-		{"POST_cors", postWith(target, origin, typedBody), func(a *App) { a.Use(cors); a.Post("/users/{id}", budgetHandler) }},
-		{"POST_timeout", post(target, typedBody), func(a *App) { a.Use(Timeout(time.Second)); a.Post("/users/{id}", budgetHandler) }},
+		{"POST_requestid", post(target, typedBody), func(a *App) { a.Use(RequestID()); a.Public().Post("/users/{id}", budgetHandler) }},
+		{"POST_cors", postWith(target, origin, typedBody), func(a *App) { a.Use(cors); a.Public().Post("/users/{id}", budgetHandler) }},
+		{"POST_timeout", post(target, typedBody), func(a *App) { a.Use(Timeout(time.Second)); a.Public().Post("/users/{id}", budgetHandler) }},
 		{"POST_accesslog_text", post(target, typedBody), func(a *App) {
 			WithObserver(AccessLog(AccessLogOptions{Logger: text}))(a)
-			a.Post("/users/{id}", budgetHandler)
+			a.Public().Post("/users/{id}", budgetHandler)
 		}},
 		{"POST_accesslog_json", post(target, typedBody), func(a *App) {
 			WithObserver(AccessLog(AccessLogOptions{Logger: jsonLog}))(a)
-			a.Post("/users/{id}", budgetHandler)
+			a.Public().Post("/users/{id}", budgetHandler)
 		}},
 		{"POST_all_four", postWith(target, origin+"X-Request-ID: abc\r\n", typedBody), func(a *App) {
 			WithObserver(AccessLog(AccessLogOptions{Logger: jsonLog}))(a)
 			a.Use(RequestID(), cors, Timeout(time.Second))
-			a.Post("/users/{id}", budgetHandler)
+			a.Public().Post("/users/{id}", budgetHandler)
 		}},
 	} {
 		b.Run(v.name, func(b *testing.B) {
-			app := New(WithClock(clock.Real()), WithLogger(quiet()))
-			app.Public()
+			app := New(Options{Clock: clock.Real(), Logger: quiet()})
+
 			v.reg(app)
-			ln := memconn.Listen(app.Clock())
-			go app.Serve(ln)
-			defer app.Close()
+			ln := memconn.Listen(app.clk)
+			go app.Serve(context.Background(), ln)
+			defer app.close()
 			// The answer's length, taken once, so each goroutine reads exactly one answer a request.
 			c, err := ln.Dial(memconn.Addr{Name: "203.0.113.9:4000"})
 			if err != nil {

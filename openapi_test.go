@@ -29,13 +29,13 @@ type (
 		ID      int64
 		Name    string
 		Email   bites.Opt[string]
-		Role    docRole
+		Role    docRole `validate:"oneof=admin member"`
 		Created time.Time
 	}
 	docNewUser struct {
-		Name  docName
+		Name  docName `validate:"min=1,max=64"`
 		Email string
-		Role  bites.Opt[docRole]
+		Role  bites.Opt[docRole] `validate:"oneof=admin member"`
 	}
 	docPage struct {
 		Items []docUser
@@ -52,16 +52,13 @@ type (
 	docResult interface{}
 )
 
-func (docRole) Values() []string   { return []string{"admin", "member"} }
-func (docName) Length() (int, int) { return 1, 64 }
-
 func (docUser) Descriptions() map[string]string {
 	return map[string]string{"ID": "The user's id.", "Email": "Where mail goes; absent for a user without one."}
 }
 
 type docListQuery struct {
-	Page bites.PositiveInt
-	Tags []string
+	Page int      `query:"page" validate:"min=1"`
+	Tags []string `query:"tags"`
 }
 
 func (docListQuery) Descriptions() map[string]string {
@@ -69,12 +66,14 @@ func (docListQuery) Descriptions() map[string]string {
 }
 
 type docListIn2 struct {
-	Query  docListQuery
-	Header struct{ RequestToken string }
-	Cookie struct{ Session bites.Opt[string] }
+	docListQuery
+	RequestToken string            `header:"Request-Token"`
+	Session      bites.Opt[string] `cookie:"session"`
 }
 
-type docGetIn struct{ Path struct{ ID int64 } }
+type docGetIn struct {
+	ID int64 `path:"id"`
+}
 
 func docEcho[In, Out any](_ context.Context, _ In) (Out, error) {
 	var o Out
@@ -83,34 +82,35 @@ func docEcho[In, Out any](_ context.Context, _ In) (Out, error) {
 
 // docApp registers one route of every kind the document describes.
 func docApp(app *bites.App) {
-	app.OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1.4.0", Description: "The users API."})
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1.4.0", Description: "The users API."})
 	app.Provide(func(context.Context, bites.Request, struct{}) (docAdmin, error) { return docAdmin{}, nil })
-	app.Get("/users", docEcho[docListIn2, docPage], bites.Summary("List users"), bites.Tag("users"))
-	app.Get("/users/{id}", docEcho[docGetIn, docUser], bites.Summary("Get a user"), bites.Description("Finds a user by id.\n\nA missing user is a 404."), bites.Tag("users"))
-	app.Post("/users", docEcho[struct{ Body docNewUser }, bites.Created[docUser]], bites.Tag("users"))
-	app.Put("/users/{id}", docEcho[struct {
-		Path struct{ ID int64 }
+	app.Public().Get("/users", docEcho[docListIn2, docPage], bites.Summary("List users"), bites.Tag("users"))
+	app.Public().Get("/users/{id}", docEcho[docGetIn, docUser], bites.Summary("Get a user"), bites.Description("Finds a user by id.\n\nA missing user is a 404."), bites.Tag("users"))
+	app.Public().Post("/users", docEcho[struct{ Body docNewUser }, bites.Created[docUser]], bites.Tag("users"))
+	app.Public().Put("/users/{id}", docEcho[struct {
+		ID   int64 `path:"id"`
 		Body docNewUser
 	}, docResult], bites.Returns[bites.OK[docUser]](), bites.Returns[bites.Created[docUser]](), bites.Returns[docUser](), bites.Tag("users"))
-	app.Delete("/users/{id}", docEcho[docGetIn, bites.NoContent], bites.Tag("users"))
-	app.Post("/webhooks", docEcho[struct{ Body bites.Raw[docEvent] }, bites.Accepted[docEvent]])
-	app.Post("/blobs", docEcho[struct{ Body []byte }, bites.Bytes])
-	app.Post("/login", docEcho[struct{ Form docLogin }, bites.SeeOther])
-	app.Post("/avatars", docEcho[struct{ Body bites.Upload }, bites.Text], bites.MaxBody(1<<20))
-	app.Put("/chunks", docEcho[struct{ Body bites.BodyReader }, bites.Text], bites.MaxBody(8<<20))
-	app.Get("/export", docEcho[struct{}, bites.File])
-	app.Get("/events", docEcho[struct{}, bites.Events[string]])
-	app.Get("/feed", docEcho[struct{}, bites.Stream])
-	app.Get("/old", docEcho[struct{}, bites.Redirect])
-	app.Get("/moved", docEcho[struct{}, bites.RedirectPermanent])
-	app.Get("/me", docEcho[struct{ Admin docAdmin }, docAdmin])
-	app.WebSocket("/chat", docEcho3)
-	app.Handle("PURGE", "/cache", docEcho[struct{}, bites.NoContent])
-	admin := app.Group("/admin", bites.Tag("admin"))
-	admin.Get("/stats", docEcho[struct{}, map[string]int], bites.Tag("stats"))
-	legacy := app.Group("/legacy", bites.Deprecated())
-	legacy.Get("/users/{id}", docEcho[docGetIn, docUser])
-	legacy.Group("/admin").Get("/stats", docEcho[struct{}, map[string]int])
+	app.Public().Delete("/users/{id}", docEcho[docGetIn, bites.NoContent], bites.Tag("users"))
+	app.Public().Post("/webhooks", docEcho[struct{ Body bites.Raw[docEvent] }, bites.Accepted[docEvent]])
+	app.Public().Post("/blobs", docEcho[struct{ Body []byte }, bites.Bytes])
+	app.Public().Post("/login", docEcho[struct{ Form docLogin }, bites.SeeOther])
+	app.Public().Post("/avatars", docEcho[struct{ Body bites.Upload }, bites.Text], bites.MaxBody(1<<20))
+	app.Public().Put("/chunks", docEcho[struct{ Body bites.BodyReader }, bites.Text], bites.MaxBody(8<<20))
+	app.Public().Get("/export", docEcho[struct{}, bites.File])
+	app.Public().Get("/events", docEcho[struct{}, bites.Events[string]])
+	app.Public().Get("/feed", docEcho[struct{}, bites.Stream])
+	app.Public().Get("/old", docEcho[struct{}, bites.Redirect])
+	app.Public().Get("/moved", docEcho[struct{}, bites.RedirectPermanent])
+	app.Public().Get("/me", docEcho[struct{ Admin docAdmin }, docAdmin])
+	app.Public().WebSocket("/chat", docEcho3)
+	app.Public().Handle("PURGE", "/cache", docEcho[struct{}, bites.NoContent])
+	admin := app.Public().Group("/admin")
+	admin.Get("/stats", docEcho[struct{}, map[string]int], bites.Tag("admin"), bites.Tag("stats"))
+	legacy := app.Public().Group("/legacy")
+	deprecated := []bites.RouteOption{bites.Deprecated()}
+	legacy.Get("/users/{id}", docEcho[docGetIn, docUser], deprecated...)
+	legacy.Group("/admin").Get("/stats", docEcho[struct{}, map[string]int], deprecated...)
 }
 
 func docEcho3(context.Context, struct{}, *bites.Socket[docMsg]) (bites.Inbox[docMsg, docMsg], error) {
@@ -158,6 +158,7 @@ func jsonOf(v any) string {
 }
 
 func TestTheDocumentOfARepresentativeAppMatchesItsGolden(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	_, b := docBytes(t, docApp)
 	var pretty bytes.Buffer
 	if err := json.Indent(&pretty, b, "", "  "); err != nil {
@@ -181,6 +182,7 @@ func TestTheDocumentOfARepresentativeAppMatchesItsGolden(t *testing.T) {
 }
 
 func TestTheDocumentIsBuiltOnceAndServedAsTheSameBytesForGETAndHEAD(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	srv, first := docBytes(t, docApp)
 	second := srv.Do(req("GET", "/openapi.json")).Body
 	if !bytes.Equal(first, second) {
@@ -193,6 +195,7 @@ func TestTheDocumentIsBuiltOnceAndServedAsTheSameBytesForGETAndHEAD(t *testing.T
 }
 
 func TestTheDocumentNamesTheAPIAndItsTagsAndLeavesOutWhatOpenAPICannotDescribe(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	doc := docOf(t, docApp)
 	if doc["openapi"] != "3.1.0" || jsonOf(doc["info"]) != `{"description":"The users API.","title":"Users","version":"1.4.0"}` {
 		t.Fatalf("%v %v", doc["openapi"], doc["info"])
@@ -218,6 +221,7 @@ func TestTheDocumentNamesTheAPIAndItsTagsAndLeavesOutWhatOpenAPICannotDescribe(t
 }
 
 func TestSummaryDescriptionAndTagLandOnTheOperation(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	doc := docOf(t, docApp)
 	op := dig(doc, "paths", "/users/{id}", "get")
 	if dig(op, "summary") != "Get a user" || dig(op, "description") != "Finds a user by id.\n\nA missing user is a 404." || jsonOf(dig(op, "tags")) != `["users"]` {
@@ -229,18 +233,19 @@ func TestADeprecatedRouteIsDeprecatedInTheDocumentAndToldToUseEach(t *testing.T)
 	var seen []bites.RouteInfo
 	doc := docOf(t, func(app *bites.App) {
 		app.UseEach(func(r bites.RouteInfo) (bites.Middleware, error) { seen = append(seen, r); return nil, nil })
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Get("/a", docEcho[struct{}, docMsg], bites.Deprecated())
-		app.Get("/b", docEcho[struct{}, docMsg])
-		app.Get("/c", docEcho[struct{}, docMsg], bites.Options(bites.Summary("c"), bites.Deprecated()))
-		g := app.Group("/g", bites.Deprecated())
-		g.Get("/d", docEcho[struct{}, docMsg])
-		g.Group("/n").Get("/e", docEcho[struct{}, docMsg])
-		g.Get("/f", docEcho[struct{}, docMsg], bites.Deprecated()) // both: harmless
-		app.Group("/h", bites.Options(bites.Deprecated())).Get("/i", docEcho[struct{}, docMsg])
-		g.WebSocket("/ws", docEcho3)
-		g.Static("/files", bites.Static{FS: staticEmbed})
-		g.Get("/hidden", docEcho[struct{}, docMsg], bites.Undocumented())
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Get("/a", docEcho[struct{}, docMsg], bites.Deprecated())
+		app.Public().Get("/b", docEcho[struct{}, docMsg])
+		app.Public().Get("/c", docEcho[struct{}, docMsg], bites.Summary("c"), bites.Deprecated())
+		g := app.Public().Group("/g")
+		dep := []bites.RouteOption{bites.Deprecated()}
+		g.Get("/d", docEcho[struct{}, docMsg], dep...)
+		g.Group("/n").Get("/e", docEcho[struct{}, docMsg], dep...)
+		g.Get("/f", docEcho[struct{}, docMsg], bites.Deprecated(), bites.Deprecated()) // both: harmless
+		app.Public().Group("/h").Get("/i", docEcho[struct{}, docMsg], dep...)
+		g.WebSocket("/ws", docEcho3, dep...)
+		g.Static("/files", bites.Static{FS: staticEmbed}, dep...)
+		g.Get("/hidden", docEcho[struct{}, docMsg], bites.Deprecated(), bites.Undocumented())
 	})
 	for path, want := range map[string]bool{"/a": true, "/b": false, "/c": true, "/g/d": true, "/g/n/e": true, "/g/f": true, "/h/i": true} {
 		op := dig(doc, "paths", path, "get").(map[string]any)
@@ -266,7 +271,8 @@ func TestADeprecatedRouteIsDeprecatedInTheDocumentAndToldToUseEach(t *testing.T)
 	}
 }
 
-func TestEverySectionIsDescribedAsParametersWithTheirDescriptionsAndRequiredness(t *testing.T) {
+func TestEveryTaggedFieldIsDescribedAsAParameterWithItsDescriptionAndRequiredness(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	doc := docOf(t, docApp)
 	got := jsonOf(dig(doc, "paths", "/users", "get", "parameters"))
 	want := `[{"description":"The page, from 1.","in":"query","name":"page","required":true,"schema":{"format":"int64","minimum":1,"type":"integer"}},` +
@@ -282,6 +288,7 @@ func TestEverySectionIsDescribedAsParametersWithTheirDescriptionsAndRequiredness
 }
 
 func TestAProvidedFieldIsNotAParameterOrABody(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	doc := docOf(t, docApp)
 	op := dig(doc, "paths", "/me", "get").(map[string]any)
 	if _, ok := op["parameters"]; ok {
@@ -296,6 +303,7 @@ func TestAProvidedFieldIsNotAParameterOrABody(t *testing.T) {
 }
 
 func TestEachBodyTypeIsDescribedByTheWayItIsRead(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	doc := docOf(t, docApp)
 	media := func(path string) string {
 		c := dig(doc, "paths", path, "post", "requestBody", "content").(map[string]any)
@@ -327,22 +335,19 @@ type docNote struct {
 	Form struct{ Title string }
 }
 
-type docPic struct{ bites.FormFile }
-
-func (docPic) MaxSize() int64 { return 1 << 20 }
-
 type docPhotoUp struct {
 	Form struct {
 		Title string
-		Pic   docPic
+		Pic   bites.FormFile `validate:"maxsize=1MiB"`
 	}
 }
 
 func TestAFormIsURLEncodedOrMultipartByWhetherItHoldsAFileAndItsStructIsNamedAfterTheInput(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Post("/notes", docEcho[docNote, bites.NoContent])
-		app.Post("/photos", docEcho[docPhotoUp, bites.NoContent])
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Post("/notes", docEcho[docNote, bites.NoContent])
+		app.Public().Post("/photos", docEcho[docPhotoUp, bites.NoContent])
 	})
 	for path, want := range map[string]string{
 		"/notes":  `{"application/x-www-form-urlencoded":{"schema":{"$ref":"#/components/schemas/docNoteForm"}}}`,
@@ -358,6 +363,7 @@ func TestAFormIsURLEncodedOrMultipartByWhetherItHoldsAFileAndItsStructIsNamedAft
 }
 
 func TestEachWrapperIsDescribedByItsStatusAndMediaType(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	doc := docOf(t, docApp)
 	status := func(path, method string) map[string]any {
 		return dig(doc, "paths", path, method, "responses").(map[string]any)
@@ -399,11 +405,11 @@ type (
 // eventsApp registers the ways an Events reaches the document: alone, beside a JSON value in an
 // interface return, two of them in one, and one beside an Events of strings.
 func eventsApp(app *bites.App) {
-	app.OpenAPI("/openapi.json", bites.Info{Title: "Feeds", Version: "1"})
-	app.Get("/ticks", docEcho[struct{}, bites.Events[docTick]])
-	app.Get("/either", docEcho[struct{}, docResult], bites.Returns[docTick](), bites.Returns[bites.Events[docTick]]())
-	app.Get("/two", docEcho[struct{}, docResult], bites.Returns[bites.Events[docTick]](), bites.Returns[bites.Events[docNotice]]())
-	app.Get("/mixed", docEcho[struct{}, docResult], bites.Returns[bites.Events[docTick]](), bites.Returns[bites.Events[string]]())
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Feeds", Version: "1"})
+	app.Public().Get("/ticks", docEcho[struct{}, bites.Events[docTick]])
+	app.Public().Get("/either", docEcho[struct{}, docResult], bites.Returns[docTick](), bites.Returns[bites.Events[docTick]]())
+	app.Public().Get("/two", docEcho[struct{}, docResult], bites.Returns[bites.Events[docTick]](), bites.Returns[bites.Events[docNotice]]())
+	app.Public().Get("/mixed", docEcho[struct{}, docResult], bites.Returns[bites.Events[docTick]](), bites.Returns[bites.Events[string]]())
 }
 
 func TestAnEventsStatesItsEventsAndTheSchemaOfTheirDataUnderTextEventStream(t *testing.T) {
@@ -456,6 +462,7 @@ func TestTheDocumentOfAnAppWithEventsMatchesItsGolden(t *testing.T) {
 }
 
 func TestAnInterfaceReturnIsDescribedByTheStatusOfEveryTypeItDeclared(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	doc := docOf(t, docApp)
 	r := dig(doc, "paths", "/users/{id}", "put", "responses").(map[string]any)
 	if dig(r, "201", "headers", "Location", "required") != true {
@@ -468,6 +475,7 @@ func TestAnInterfaceReturnIsDescribedByTheStatusOfEveryTypeItDeclared(t *testing
 }
 
 func TestEveryOperationNamesTheProblemAnswersItCanGive(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	doc := docOf(t, docApp)
 	r := dig(doc, "paths", "/users", "post", "responses").(map[string]any)
 	for status, ref := range map[string]string{"400": "InvalidInput", "413": "Error", "415": "Error", "default": "Error"} {
@@ -485,6 +493,7 @@ func TestEveryOperationNamesTheProblemAnswersItCanGive(t *testing.T) {
 }
 
 func TestAFieldDescriptionIsOnItsPropertyOfTheSchema(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	doc := docOf(t, docApp)
 	props := dig(doc, "components", "schemas", "docUser", "properties")
 	if dig(props, "id", "description") != "The user's id." || dig(props, "email", "description") != "Where mail goes; absent for a user without one." || dig(props, "name", "description") != nil {
@@ -494,10 +503,10 @@ func TestAFieldDescriptionIsOnItsPropertyOfTheSchema(t *testing.T) {
 
 func TestAWebSocketRouteIsAGETThatAnswers101AndStatesItsMessagesItsTagAndItsSummary(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		g := app.Group("/g", bites.Tag("g"))
-		g.WebSocket("/chat", docEcho3, bites.Summary("Chat"), bites.ErrorStatuses(404))
-		app.WebSocket("/hidden", docEcho3, bites.Undocumented())
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		g := app.Public().Group("/g")
+		g.WebSocket("/chat", docEcho3, bites.Tag("g"), bites.Summary("Chat"), bites.ErrorStatuses(404))
+		app.Public().WebSocket("/hidden", docEcho3, bites.Undocumented())
 	})
 	op := dig(doc, "paths", "/g/chat", "get")
 	if op == nil {
@@ -521,7 +530,7 @@ func TestAWebSocketRouteIsAGETThatAnswers101AndStatesItsMessagesItsTagAndItsSumm
 }
 
 func TestADocumentOfAnAppWithNoOpenAPICallIsNeverBuiltAndHasNoRoute(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Get("/users/{id}", getUser) })
+	srv := start(t, func(app *bites.App) { app.Public().Get("/users/{id}", getUser) })
 	if r := srv.Do(req("GET", "/openapi.json")); r.Status != 404 {
 		t.Fatalf("%d", r.Status)
 	}
@@ -529,14 +538,14 @@ func TestADocumentOfAnAppWithNoOpenAPICallIsNeverBuiltAndHasNoRoute(t *testing.T
 
 func TestTheComponentsAreTheSameWhateverOrderTheRoutesWereRegisteredIn(t *testing.T) {
 	a := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Get("/a", docEcho[struct{}, docUser])
-		app.Get("/b", docEcho[struct{}, docPage])
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Get("/a", docEcho[struct{}, docUser])
+		app.Public().Get("/b", docEcho[struct{}, docPage])
 	})
 	b := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Get("/b", docEcho[struct{}, docPage])
-		app.Get("/a", docEcho[struct{}, docUser])
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Get("/b", docEcho[struct{}, docPage])
+		app.Public().Get("/a", docEcho[struct{}, docUser])
 	})
 	if !reflect.DeepEqual(a["components"], b["components"]) {
 		t.Errorf("components differ with the order routes were registered in")
@@ -563,39 +572,43 @@ func docBasic(context.Context, string, string) (docStaff, error) { return docSta
 // securedApp is a representative app with every scheme, a limit.Rate, CSRF and routes left out
 // of the document, served behind a proxy that strips /shop (its servers, ADR 0025).
 func securedApp(app *bites.App) {
-	app.OpenAPI("/openapi.json", bites.Info{Title: "Shop", Version: "2.0.0", Servers: []bites.Server{
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Shop", Version: "2.0.0", Servers: []bites.Server{
 		{URL: "https://shop.example.com/shop", Description: "production"}, {URL: "/shop"},
 	}})
 	app.Provide(bites.BearerAuth(docBearer))
 	rate := limit.NewRate(limit.RateOptions{Name: "api", Limit: 100, Period: time.Minute})
-	app.Get("/health/deep", docEcho[struct{}, bites.NoContent], bites.Undocumented())
-	app.Get("/me", docEcho[struct{ Caller docCaller }, docCaller], bites.Summary("The signed-in caller"))
-	app.Get("/products", docEcho[struct{}, []docEvent], bites.Use(rate))
-	machines := app.Group("/v1", bites.Provide(bites.APIKeyAuth(docAPIKey)), bites.Tag("machines"))
+	app.Public().Get("/health/deep", docEcho[struct{}, bites.NoContent], bites.Undocumented())
+	app.Public().Get("/me", docEcho[struct{ Caller docCaller }, docCaller], bites.Summary("The signed-in caller"))
+	app.Public().Get("/products", docEcho[struct{}, []docEvent], bites.Use(rate))
+	machines := app.Public().Group("/v1")
+	machines.Provide(bites.APIKeyAuth(docAPIKey))
 	machines.Post("/orders", docEcho[struct {
 		Service docService
 		Body    docEvent
-	}, bites.Created[docEvent]])
+	}, bites.Created[docEvent]], bites.Tag("machines"))
 	machines.Post("/tenants/orders", docEcho[struct {
 		Service docService
 		Tenant  docTenant
-	}, bites.NoContent], bites.Provide(bites.APIKeyAuth(docTenantKey, bites.AuthOptions{Header: "X-Tenant-Key"})))
-	pages := app.Group("/admin", bites.Provide(bites.BasicAuth(docBasic)), bites.Use(bites.CSRF(bites.CSRFOptions{Origins: []string{"https://shop.example.com"}})))
+	}, bites.NoContent], bites.Tag("machines"), bites.Provide(bites.APIKeyAuth(docTenantKey, bites.AuthOptions{Header: "X-Tenant-Key"})))
+	pages := app.Public().Group("/admin")
+	pages.Provide(bites.BasicAuth(docBasic))
+	pages.Use(bites.CSRF(bites.CSRFOptions{Origins: []string{"https://shop.example.com"}}))
 	pages.Get("/stats", docEcho[struct{ Staff docStaff }, map[string]int])
 	pages.Post("/reindex", docEcho[struct{ Staff docStaff }, bites.Accepted[docEvent]])
-	internal := app.Group("/internal", bites.Undocumented(), bites.Tag("internal"))
-	internal.Get("/debug", docEcho[struct{}, any], bites.Returns[docEvent]())
+	internal := app.Public().Group("/internal")
+	internal.Get("/debug", docEcho[struct{}, any], bites.Undocumented(), bites.Tag("internal"), bites.Returns[docEvent]())
 	// A product page for the signed-in caller and the anonymous one alike, named by hand.
-	app.Get("/products/{id}", docEcho[struct {
-		Path   struct{ ID int64 }
+	app.Public().Get("/products/{id}", docEcho[struct {
+		ID     int64 `path:"id"`
 		Caller bites.Opt[docCaller]
 	}, docEvent], bites.OperationID("getProduct"))
 	// Partners reach /v2 with a token, a session cookie or a client certificate.
-	partners := app.Group("/v2", bites.Provide(bites.AnyAuth(
+	partners := app.Public().Group("/v2")
+	partners.Provide(bites.AnyAuth(
 		bites.BearerAuth(docPartnerToken),
 		bites.CustomAuth(bites.SecurityScheme{Type: "apiKey", In: "cookie", Name: "sid"}, docPartnerSession),
 		bites.CustomAuth(bites.SecurityScheme{Type: "mutualTLS", Description: "A client certificate our CA issued."}, docPartnerSession),
-	)))
+	))
 	partners.Get("/orders", docEcho[struct{ Partner docPartner }, []docEvent])
 	partners.Get("/reports", docEcho[struct{ Auditor docAuditor }, []docEvent], bites.Provide(bites.CustomAuth(bites.SecurityScheme{
 		Type: "openIdConnect", OpenIDConnectURL: "https://id.example.com/.well-known/openid-configuration",
@@ -678,12 +691,12 @@ func TestARouteThatRunsTwoCredentialProvidersRequiresBothTogether(t *testing.T) 
 func TestAProviderThatNeedsTheCallerMakesItsRouteRequireTheCallersScheme(t *testing.T) {
 	type admin struct{ Name string }
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 		app.Provide(bites.BearerAuth(docBearer))
 		app.Provide(func(_ context.Context, _ bites.Request, d struct{ Caller docCaller }) (admin, error) {
 			return admin{d.Caller.ID}, nil
 		})
-		app.Get("/admin", docEcho[struct{ Admin admin }, bites.NoContent])
+		app.Public().Get("/admin", docEcho[struct{ Admin admin }, bites.NoContent])
 	})
 	if got := jsonOf(dig(doc, "paths", "/admin", "get", "security")); got != `[{"bearerAuth":[]}]` {
 		t.Errorf("security: %s", got)
@@ -693,9 +706,9 @@ func TestAProviderThatNeedsTheCallerMakesItsRouteRequireTheCallersScheme(t *test
 func TestAProviderOfTheSameShapeAsBearerAuthIsNeverCalledAtRegistrationAndAddsNoSecurity(t *testing.T) {
 	calls := 0
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 		app.Provide(func(context.Context, bites.Request, struct{}) (docCaller, error) { calls++; return docCaller{}, nil })
-		app.Get("/me", docEcho[struct{ Caller docCaller }, bites.NoContent])
+		app.Public().Get("/me", docEcho[struct{ Caller docCaller }, bites.NoContent])
 	})
 	if calls != 0 {
 		t.Errorf("the application's Provider was called %d times at Registration", calls)
@@ -723,9 +736,9 @@ func TestALimitRateGivesEveryOperationA429AndCSRFGivesStateChangingOnesA403(t *t
 
 func TestAppMiddlewareGivenAfterTheRoutesStillAddsItsAnswersToEveryOperation(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Get("/a", docEcho[struct{}, bites.NoContent])
-		app.Post("/b", docEcho[struct{}, bites.NoContent])
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Get("/a", docEcho[struct{}, bites.NoContent])
+		app.Public().Post("/b", docEcho[struct{}, bites.NoContent])
 		app.Use(limit.NewRate(limit.RateOptions{Name: "api", Limit: 1, Period: time.Second}), bites.CSRF(bites.CSRFOptions{Origins: []string{"https://a.example"}}))
 	})
 	for _, c := range []struct{ path, method, code, want string }{
@@ -753,9 +766,9 @@ func (paywallMW) Describe() bites.MiddlewareInfo {
 
 func TestAMiddlewareOfTheApplicationsPutsTheStatusesItDeclaresInTheDocumentOfItsRoutesOnly(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Get("/paid", docEcho[struct{}, bites.NoContent], bites.Use(paywallMW{}))
-		app.Get("/free", docEcho[struct{}, bites.NoContent])
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Get("/paid", docEcho[struct{}, bites.NoContent], bites.Use(paywallMW{}))
+		app.Public().Get("/free", docEcho[struct{}, bites.NoContent])
 	})
 	if got := jsonOf(dig(doc, "paths", "/paid", "get", "responses", "402")); got != `{"$ref":"#/components/responses/Error"}` {
 		t.Errorf("402 on /paid: %s", got)
@@ -767,9 +780,9 @@ func TestAMiddlewareOfTheApplicationsPutsTheStatusesItDeclaresInTheDocumentOfIts
 
 func TestARouteBehindTimeoutStatesThe503ItAnswersWhenTheDeadlinePasses(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Get("/slow", docEcho[struct{}, bites.NoContent], bites.Use(bites.Timeout(time.Second)))
-		app.Get("/fast", docEcho[struct{}, bites.NoContent])
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Get("/slow", docEcho[struct{}, bites.NoContent], bites.Use(bites.Timeout(time.Second)))
+		app.Public().Get("/fast", docEcho[struct{}, bites.NoContent])
 	})
 	if dig(doc, "paths", "/slow", "get", "responses", "503") == nil {
 		t.Error("/slow is behind Timeout and states no 503")
@@ -785,9 +798,9 @@ func TestALimitRateWrappedInAFunctionWithWrapKeepsIts429AndAMiddlewareFuncOfItDo
 		return rate.Serve(ctx, req, next)
 	}
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Get("/wrapped", docEcho[struct{}, bites.NoContent], bites.Use(bites.Wrap(rate, logged)))
-		app.Get("/plain", docEcho[struct{}, bites.NoContent], bites.Use(bites.MiddlewareFunc(logged)))
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Get("/wrapped", docEcho[struct{}, bites.NoContent], bites.Use(bites.Wrap(rate, logged)))
+		app.Public().Get("/plain", docEcho[struct{}, bites.NoContent], bites.Use(bites.MiddlewareFunc(logged)))
 	})
 	if got := jsonOf(dig(doc, "paths", "/wrapped", "get", "responses", "429")); got != `{"$ref":"#/components/responses/TooManyRequests"}` {
 		t.Errorf("429 on /wrapped: %s", got)
@@ -799,8 +812,8 @@ func TestALimitRateWrappedInAFunctionWithWrapKeepsIts429AndAMiddlewareFuncOfItDo
 
 func TestALimitConcurrencysDeclared503IsTheServiceUnavailableAnswer(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Get("/r", docEcho[struct{}, bites.NoContent], bites.Use(limit.NewConcurrency(limit.ConcurrencyOptions{Name: "r", Limit: 1})))
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Get("/r", docEcho[struct{}, bites.NoContent], bites.Use(limit.NewConcurrency(limit.ConcurrencyOptions{Name: "r", Limit: 1})))
 	})
 	if got := jsonOf(dig(doc, "paths", "/r", "get", "responses", "503")); got != `{"$ref":"#/components/responses/ServiceUnavailable"}` {
 		t.Errorf("503: %s", got)
@@ -828,9 +841,11 @@ func TestAnUndocumentedRouteIsServedButLeftOutOfTheDocumentWithItsTypes(t *testi
 
 func TestAnUndocumentedRouteMayShareAShapeTheDocumentCouldNotHold(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Get("/u/{id}", docEcho[docGetIn, bites.NoContent])
-		app.Post("/u/{uid}", docEcho[struct{ Path struct{ UID int64 } }, bites.NoContent], bites.Undocumented())
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Get("/u/{id}", docEcho[docGetIn, bites.NoContent])
+		app.Public().Post("/u/{uid}", docEcho[struct {
+			UID int64 `path:"uid"`
+		}, bites.NoContent], bites.Undocumented())
 	})
 	if got := jsonOf(dig(doc, "paths", "/u/{id}")); !strings.Contains(got, `"get"`) || strings.Contains(got, `"post"`) {
 		t.Errorf("%s", got)
@@ -838,6 +853,7 @@ func TestAnUndocumentedRouteMayShareAShapeTheDocumentCouldNotHold(t *testing.T) 
 }
 
 func TestEveryOperationHasAnOperationIdMadeFromItsMethodAndPath(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	doc := docOf(t, docApp)
 	for _, c := range []struct{ path, method, want string }{
 		{"/users", "get", "getUsers"}, {"/users", "post", "postUsers"}, {"/users/{id}", "get", "getUsersById"},
@@ -848,10 +864,14 @@ func TestEveryOperationHasAnOperationIdMadeFromItsMethodAndPath(t *testing.T) {
 		}
 	}
 	doc = docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Get("/{$}", docEcho[struct{}, bites.NoContent])
-		app.Get("/files/{path...}", docEcho[struct{ Path struct{ Path string } }, bites.NoContent])
-		app.Get("/api.v1/user-groups/{group}", docEcho[struct{ Path struct{ Group string } }, bites.NoContent])
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Get("/{$}", docEcho[struct{}, bites.NoContent])
+		app.Public().Get("/files/{path...}", docEcho[struct {
+			Path string `path:"path"`
+		}, bites.NoContent])
+		app.Public().Get("/api.v1/user-groups/{group}", docEcho[struct {
+			Group string `path:"group"`
+		}, bites.NoContent])
 	})
 	for path, want := range map[string]string{"/": "getRoot", "/files/{path}": "getFilesByPath", "/api.v1/user-groups/{group}": "getApiV1UserGroupsByGroup"} {
 		if got := dig(doc, "paths", path, "get", "operationId"); got != want {
@@ -887,10 +907,10 @@ func TestAnAnyAuthRouteListsEachCredentialAsAnAlternative(t *testing.T) {
 func TestACustomAuthProviderStatesItsSchemeAndIsNeverCalledAtRegistration(t *testing.T) {
 	calls := 0
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 		app.Provide(bites.CustomAuth(bites.SecurityScheme{Type: "http", Scheme: "Bearer", BearerFormat: "JWT", Description: "A token from our identity provider."},
 			func(context.Context, bites.Request, struct{}) (docCaller, error) { calls++; return docCaller{}, nil }))
-		app.Get("/me", docEcho[struct{ Caller docCaller }, bites.NoContent])
+		app.Public().Get("/me", docEcho[struct{ Caller docCaller }, bites.NoContent])
 	})
 	if calls != 0 {
 		t.Errorf("the application's Provider was called %d times at Registration", calls)
@@ -906,10 +926,10 @@ func TestACustomAuthProviderStatesItsSchemeAndIsNeverCalledAtRegistration(t *tes
 func TestEveryAlternativeIsRequiredTogetherWithACredentialTheRouteAlsoNeeds(t *testing.T) {
 	type tenant struct{ ID string }
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 		app.Provide(bites.AnyAuth(bites.BearerAuth(docBearer), bites.APIKeyAuth(func(context.Context, string) (docCaller, error) { return docCaller{}, nil })))
 		app.Provide(bites.APIKeyAuth(func(context.Context, string) (tenant, error) { return tenant{}, nil }, bites.AuthOptions{Header: "X-Tenant-Key"}))
-		app.Get("/orders", docEcho[struct {
+		app.Public().Get("/orders", docEcho[struct {
 			Caller docCaller
 			Tenant bites.Opt[tenant]
 		}, bites.NoContent])
@@ -922,15 +942,15 @@ func TestEveryAlternativeIsRequiredTogetherWithACredentialTheRouteAlsoNeeds(t *t
 
 type docEmailAddr string
 
-func (docEmailAddr) Format() string { return "email" }
-
-type docContact struct{ Email docEmailAddr }
+type docContact struct {
+	Email docEmailAddr `validate:"email"`
+}
 
 func TestAFormatMethodIsStatedInAResponseSchemaAsInARequestSchema(t *testing.T) {
 	doc := docOf(t, func(a *bites.App) {
-		a.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		a.Get("/c", docEcho[Empty, docContact])
-		a.Post("/c", docEcho[struct{ Body docContact }, Empty])
+		a.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		a.Public().Get("/c", docEcho[Empty, docContact])
+		a.Public().Post("/c", docEcho[struct{ Body docContact }, Empty])
 	})
 	for _, name := range []string{"docContact.Request", "docContact.Response"} {
 		if got := jsonOf(dig(doc, "components", "schemas", name, "properties", "email")); got != `{"format":"email","type":"string"}` {
@@ -942,15 +962,15 @@ func TestAFormatMethodIsStatedInAResponseSchemaAsInARequestSchema(t *testing.T) 
 func TestInfoSchemaNameChoosesTheComponentNames(t *testing.T) {
 	var asked []string
 	doc := docOf(t, func(a *bites.App) {
-		a.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1", SchemaName: func(pkg, name string) string {
+		a.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1", SchemaName: func(pkg, name string) string {
 			asked = append(asked, pkg+"."+name)
 			if name == "docUser" {
 				return "AccountListItem"
 			}
 			return ""
 		}})
-		a.Get("/u", docEcho[Empty, docUser])
-		a.Get("/a", docEcho[Empty, docAdmin])
+		a.Public().Get("/u", docEcho[Empty, docUser])
+		a.Public().Get("/a", docEcho[Empty, docAdmin])
 	})
 	schemas := dig(doc, "components", "schemas").(map[string]any)
 	if schemas["AccountListItem"] == nil || schemas["docAdmin"] == nil || schemas["docUser"] != nil {
@@ -967,26 +987,25 @@ func TestInfoSchemaNameChoosesTheComponentNames(t *testing.T) {
 // ---- Descriptions on embedded sections (ADR 0020) ----
 
 type (
-	embFilter struct{ Status string }
-	embPaging struct{ Limit, Offset int }
-	embBoth   struct {
-		Query struct {
-			embFilter
-			embPaging
-		}
+	embFilter struct {
+		Status string `query:"status"`
+	}
+	embPaging struct {
+		Limit  int `query:"limit"`
+		Offset int `query:"offset"`
+	}
+	embBoth struct {
+		embFilter
+		embPaging
 	}
 	embOuter struct {
-		Query struct {
-			embFilter
-			embPaging
-			Sort string
-		}
+		embFilter
+		embPaging
+		Sort string `query:"sort"`
 	}
 	embPromoted struct {
-		Query struct {
-			embFilter
-			Sort string
-		}
+		embFilter
+		Sort string `query:"sort"`
 	}
 )
 
@@ -1002,13 +1021,13 @@ type (
 	embNamed struct {
 		embFilter
 		embPaging
-		Sort string
+		Sort string `query:"sort"`
 	}
-	embNamedIn   struct{ Query embNamed }
-	embOnlyOne   struct{ Query embPromotedQ }
+	embNamedIn   struct{ embNamed }
+	embOnlyOne   struct{ embPromotedQ }
 	embPromotedQ struct {
 		embFilter
-		Sort string
+		Sort string `query:"sort"`
 	}
 )
 
@@ -1019,7 +1038,7 @@ func (embNamed) Descriptions() map[string]string {
 func parameterDescriptions(t *testing.T, register func(*bites.App)) map[string]string {
 	t.Helper()
 	srv := start(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 		register(app)
 	})
 	var doc struct {
@@ -1038,7 +1057,7 @@ func parameterDescriptions(t *testing.T, register func(*bites.App)) map[string]s
 }
 
 func TestEachEmbeddedSectionDescribesItsOwnFieldsWhenBothHaveTheMethod(t *testing.T) {
-	got := parameterDescriptions(t, func(a *bites.App) { a.Get("/x", ok[embBoth]) })
+	got := parameterDescriptions(t, func(a *bites.App) { a.Public().Get("/x", ok[embBoth]) })
 	want := map[string]string{"status": "Filter by status.", "limit": "How many rows.", "offset": "How many to skip."}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
@@ -1046,7 +1065,7 @@ func TestEachEmbeddedSectionDescribesItsOwnFieldsWhenBothHaveTheMethod(t *testin
 }
 
 func TestTheSectionsOwnDescriptionsWinOverAnEmbeddedOnesAndAddItsOwnFields(t *testing.T) {
-	got := parameterDescriptions(t, func(a *bites.App) { a.Get("/x", ok[embNamedIn]) })
+	got := parameterDescriptions(t, func(a *bites.App) { a.Public().Get("/x", ok[embNamedIn]) })
 	want := map[string]string{"status": "Filter by status.", "limit": "Rows per page, at most 50.", "offset": "How many to skip.", "sort": "Column to order by."}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
@@ -1057,7 +1076,7 @@ func TestADescriptionsMethodPromotedFromTheOnlyEmbeddedSectionIsNotTakenForTheSe
 	// embPromotedQ has no Descriptions of its own: the method is embFilter's, promoted. Taken as
 	// the section's own it would name Status (a field it has) and leave Sort undescribed either
 	// way, so the check is that the same answer arrives with no refusal for the embedded name.
-	got := parameterDescriptions(t, func(a *bites.App) { a.Get("/x", ok[embOnlyOne]) })
+	got := parameterDescriptions(t, func(a *bites.App) { a.Public().Get("/x", ok[embOnlyOne]) })
 	want := map[string]string{"status": "Filter by status.", "sort": ""}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
@@ -1066,19 +1085,28 @@ func TestADescriptionsMethodPromotedFromTheOnlyEmbeddedSectionIsNotTakenForTheSe
 
 // A JSON body is described the same way: each struct the codec inlines describes its own fields.
 type (
-	embBody struct {
-		embFilter
-		embPaging
+	embFilterJSON struct{ Status string }
+	embPagingJSON struct{ Limit, Offset int }
+	embBody       struct {
+		embFilterJSON
+		embPagingJSON
 		Sort string
 	}
 	embBodyOwn struct {
-		embFilter
-		embPaging
+		embFilterJSON
+		embPagingJSON
 		Sort string
 	}
 	embBodyIn    struct{ Body embBody }
 	embBodyOwnIn struct{ Body embBodyOwn }
 )
+
+func (embFilterJSON) Descriptions() map[string]string {
+	return map[string]string{"Status": "Filter by status."}
+}
+func (embPagingJSON) Descriptions() map[string]string {
+	return map[string]string{"Limit": "How many rows.", "Offset": "How many to skip."}
+}
 
 func (embBodyOwn) Descriptions() map[string]string {
 	return map[string]string{"Limit": "Rows per page, at most 50.", "Sort": "Column to order by."}
@@ -1088,7 +1116,7 @@ func (embBodyOwn) Descriptions() map[string]string {
 func bodyDescriptions(t *testing.T, register func(*bites.App)) map[string]string {
 	t.Helper()
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 		register(app)
 	})
 	ref, _ := dig(doc, "paths", "/x", "post", "requestBody", "content", "application/json", "schema", "$ref").(string)
@@ -1106,7 +1134,7 @@ func bodyDescriptions(t *testing.T, register func(*bites.App)) map[string]string
 }
 
 func TestEachStructInlinedIntoAJSONBodyDescribesItsOwnFieldsWhenBothHaveTheMethod(t *testing.T) {
-	got := bodyDescriptions(t, func(a *bites.App) { a.Post("/x", ok[embBodyIn]) })
+	got := bodyDescriptions(t, func(a *bites.App) { a.Public().Post("/x", ok[embBodyIn]) })
 	want := map[string]string{"status": "Filter by status.", "limit": "How many rows.", "offset": "How many to skip.", "sort": ""}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
@@ -1114,7 +1142,7 @@ func TestEachStructInlinedIntoAJSONBodyDescribesItsOwnFieldsWhenBothHaveTheMetho
 }
 
 func TestABodyStructsOwnDescriptionsWinOverThoseOfTheStructsItInlines(t *testing.T) {
-	got := bodyDescriptions(t, func(a *bites.App) { a.Post("/x", ok[embBodyOwnIn]) })
+	got := bodyDescriptions(t, func(a *bites.App) { a.Public().Post("/x", ok[embBodyOwnIn]) })
 	want := map[string]string{"status": "Filter by status.", "limit": "Rows per page, at most 50.", "offset": "How many to skip.", "sort": "Column to order by."}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
@@ -1140,13 +1168,13 @@ type (
 
 func TestAnAnonymousBodyStructIsAComponentNamedAfterItsInput(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1", SchemaName: func(_, name string) string {
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1", SchemaName: func(_, name string) string {
 			if name == "CreateThingBody" {
 				return "NewThing"
 			}
 			return ""
 		}})
-		app.Post("/things", ok[CreateThing])
+		app.Public().Post("/things", ok[CreateThing])
 	})
 	var doc struct {
 		Paths struct {
@@ -1176,12 +1204,12 @@ func TestTwoInputsWithTheSameAnonymousBodyHaveItWrittenInPlaceInEachOperation(t 
 	var docs []string
 	for _, order := range [][2]string{{"c", "u"}, {"u", "c"}} {
 		srv := start(t, func(app *bites.App) {
-			app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+			app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 			for _, o := range order {
 				if o == "c" {
-					app.Post("/c", ok[CreateThing])
+					app.Public().Post("/c", ok[CreateThing])
 				} else {
-					app.Post("/u", ok[UpdateThing])
+					app.Public().Post("/u", ok[UpdateThing])
 				}
 			}
 		})
@@ -1210,9 +1238,9 @@ func TestTwoInputsWithTheSameAnonymousBodyHaveItWrittenInPlaceInEachOperation(t 
 
 func TestOpenAPIDocumentReturnsTheBytesTheAppServes(t *testing.T) {
 	app := bites.New()
-	app.Public()
-	app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-	app.Post("/things", ok[CreateThing])
+
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+	app.Public().Post("/things", ok[CreateThing])
 	before, err := app.OpenAPIDocument()
 	if err != nil {
 		t.Fatal(err)
@@ -1246,8 +1274,8 @@ func TestOpenAPIDocumentWithoutOpenAPIIsAnError(t *testing.T) {
 func locationDocOf(t *testing.T, opts ...bites.RouteOption) map[string]any {
 	t.Helper()
 	srv := start(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Post("/things", func(context.Context, Empty) (bites.Created[User], error) {
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Post("/things", func(context.Context, Empty) (bites.Created[User], error) {
 			return bites.Created[User]{Location: "/things/1"}, nil
 		}, opts...)
 	})
@@ -1267,9 +1295,9 @@ func TestACreatedRouteStatesLocationAsARequiredHeaderWithNoOption(t *testing.T) 
 
 func TestACreatedInsideAOneOfAndAReturnsStatesItsLocationAsRequired(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Post("/a", func(context.Context, Empty) (docAnswer, error) { return docAnswer{}, nil })
-		app.Post("/b", func(context.Context, Empty) (docResult, error) { return nil, nil }, bites.Returns[bites.Created[docUser]](), bites.Returns[docUser]())
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Post("/a", func(context.Context, Empty) (docAnswer, error) { return docAnswer{}, nil })
+		app.Public().Post("/b", func(context.Context, Empty) (docResult, error) { return nil, nil }, bites.Returns[bites.Created[docUser]](), bites.Returns[docUser]())
 	})
 	for _, p := range []string{"/a", "/b"} {
 		if dig(doc, "paths", p, "post", "responses", "201", "headers", "Location", "required") != true {
@@ -1280,10 +1308,10 @@ func TestACreatedInsideAOneOfAndAReturnsStatesItsLocationAsRequired(t *testing.T
 
 func TestAnAcceptedStatesItsLocationAndEveryBodyWrapperItsETagAsOptionalAndAGetOfAnOKA304(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Post("/jobs", func(context.Context, Empty) (bites.Accepted[docUser], error) { return bites.Accepted[docUser]{}, nil })
-		app.Get("/users", func(context.Context, Empty) (bites.OK[docUser], error) { return bites.OK[docUser]{}, nil })
-		app.Post("/users", func(context.Context, Empty) (bites.OK[docUser], error) { return bites.OK[docUser]{}, nil })
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Post("/jobs", func(context.Context, Empty) (bites.Accepted[docUser], error) { return bites.Accepted[docUser]{}, nil })
+		app.Public().Get("/users", func(context.Context, Empty) (bites.OK[docUser], error) { return bites.OK[docUser]{}, nil })
+		app.Public().Post("/users", func(context.Context, Empty) (bites.OK[docUser], error) { return bites.OK[docUser]{}, nil })
 	})
 	acc := dig(doc, "paths", "/jobs", "post", "responses", "202", "headers")
 	if dig(acc, "Location", "required") != nil || dig(acc, "Location", "schema", "type") != "string" || dig(acc, "ETag", "required") != nil || dig(acc, "ETag") == nil {
@@ -1301,7 +1329,7 @@ func TestAnAcceptedStatesItsLocationAndEveryBodyWrapperItsETagAsOptionalAndAGetO
 func parameterSchemas(t *testing.T, register func(*bites.App)) map[string]any {
 	t.Helper()
 	doc := docOf(t, func(a *bites.App) {
-		a.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		a.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 		register(a)
 	})
 	out := map[string]any{}
@@ -1312,10 +1340,11 @@ func parameterSchemas(t *testing.T, register func(*bites.App)) map[string]any {
 }
 
 func TestTheDocumentStatesADefaultInTheParametersSchemaAndMarksTheParameterOptional(t *testing.T) {
-	ps := parameterSchemas(t, func(a *bites.App) { a.Get("/x", ok[dfltIn]) })
+	bites.NeedsRuleTags(t)
+	ps := parameterSchemas(t, func(a *bites.App) { a.Public().Get("/x", ok[dfltIn]) })
 	for name, want := range map[string]string{
 		"limit":    `{"default":50,"format":"int64","maximum":100,"minimum":1,"type":"integer"}`,
-		"sort":     `{"$ref":"#/components/schemas/dfltOrder","default":"risk"}`,
+		"sort":     `{"default":"risk","enum":["risk","due","name"],"type":"string"}`,
 		"archived": `{"default":false,"type":"boolean"}`,
 	} {
 		if got := jsonOf(dig(ps[name], "schema")); got != want {
@@ -1331,7 +1360,8 @@ func TestTheDocumentStatesADefaultInTheParametersSchemaAndMarksTheParameterOptio
 }
 
 func TestADefaultIsStatedInTheDocumentAsTheTypeOfItsSchema(t *testing.T) {
-	ps := parameterSchemas(t, func(a *bites.App) { a.Get("/x", ok[dfltKindsIn]) })
+	bites.NeedsRuleTags(t)
+	ps := parameterSchemas(t, func(a *bites.App) { a.Public().Get("/x", ok[dfltKindsIn]) })
 	for name, want := range map[string]string{"since": `"2026-01-01"`, "ratio": `0.5`, "id": `"6ba7b810-9dad-11d1-80b4-00c04fd430c8"`} {
 		if got := jsonOf(dig(ps[name], "schema", "default")); got != want {
 			t.Errorf("%s: default %s, want %s", name, got, want)
@@ -1340,16 +1370,12 @@ func TestADefaultIsStatedInTheDocumentAsTheTypeOfItsSchema(t *testing.T) {
 }
 
 type dfltKinds struct {
-	Since bites.Date
-	Ratio float64
-	ID    uuid.UUID
+	Since bites.Date `query:"since" default:"2026-01-01"`
+	Ratio float64    `query:"ratio" default:"0.5"`
+	ID    uuid.UUID  `query:"id" default:"6ba7b810-9dad-11d1-80b4-00c04fd430c8"`
 }
 
-func (dfltKinds) Defaults() map[string]string {
-	return map[string]string{"Since": "2026-01-01", "Ratio": "0.5", "ID": "6ba7b810-9dad-11d1-80b4-00c04fd430c8"}
-}
-
-type dfltKindsIn struct{ Query dfltKinds }
+type dfltKindsIn struct{ dfltKinds }
 
 // A type that writes its own JSON is described by what its app declared for it (ADR 0076).
 type (
@@ -1372,9 +1398,11 @@ func (s *stampFree) UnmarshalJSON(b []byte) error { s.raw = append(s.raw[:0], b.
 func stampDoc(t *testing.T, s bites.JSONSchema, free bites.JSONSchema) map[string]any {
 	t.Helper()
 	srv := startWith(t, func(app *bites.App) {
-		app.Post("/stamps", func(context.Context, struct{ Body stampBody }) (stampBody, error) { return stampBody{}, nil })
-		app.OpenAPI("/openapi.json", bites.Info{Title: "T", Version: "1"})
-	}, bites.WithJSONSchema[stamp](s), bites.WithJSONSchema[stampFree](free))
+		app.Public().Post("/stamps", func(context.Context, struct{ Body stampBody }) (stampBody, error) { return stampBody{}, nil })
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "T", Version: "1"})
+	}, func(o *bites.Options) {
+		o.Types = []bites.TypeInfo{bites.JSONSchemaOf[stamp](s), bites.JSONSchemaOf[stampFree](free)}
+	})
 	var doc map[string]any
 	if err := json.Unmarshal(srv.Do(req("GET", "/openapi.json")).Body, &doc); err != nil {
 		t.Fatal(err)
@@ -1424,8 +1452,8 @@ type rawBody struct{ Payload json.RawMessage }
 
 func TestAJSONRawMessageIsFreeFormByNameAndNeedsNoRegistration(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
-		app.Post("/raw", func(context.Context, struct{ Body rawBody }) (rawBody, error) { return rawBody{}, nil })
-		app.OpenAPI("/openapi.json", bites.Info{Title: "T", Version: "1"})
+		app.Public().Post("/raw", func(context.Context, struct{ Body rawBody }) (rawBody, error) { return rawBody{}, nil })
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "T", Version: "1"})
 	})
 	if s := jsonOf(dig(doc, "components", "schemas")); !strings.Contains(s, `"payload":{}`) {
 		t.Errorf("components: %s", s)
@@ -1444,8 +1472,8 @@ type rawJSONBody struct {
 
 func TestARawJSONIsDocumentedAsItsTypeAllowingNullInARequestAndAResponse(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
-		app.Post("/raw", func(context.Context, struct{ Body rawJSONBody }) (rawJSONBody, error) { return rawJSONBody{}, nil })
-		app.OpenAPI("/openapi.json", bites.Info{Title: "T", Version: "1"})
+		app.Public().Post("/raw", func(context.Context, struct{ Body rawJSONBody }) (rawJSONBody, error) { return rawJSONBody{}, nil })
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "T", Version: "1"})
 	})
 	s := jsonOf(dig(doc, "components", "schemas"))
 	if !strings.Contains(s, `"style":{"anyOf":[{"$ref":"#/components/schemas/styleBits.Request"},{"type":"null"}]}`) {
@@ -1461,11 +1489,13 @@ func TestARawJSONIsDocumentedAsItsTypeAllowingNullInARequestAndAResponse(t *test
 
 func TestARegisteredJSONTypeIsStillReadAndWrittenByItsOwnMethods(t *testing.T) {
 	srv := startWith(t, func(app *bites.App) {
-		app.Post("/stamps", func(_ context.Context, in struct{ Body struct{ At stamp } }) (struct{ At stamp }, error) {
+		app.Public().Post("/stamps", func(_ context.Context, in struct{ Body struct{ At stamp } }) (struct{ At stamp }, error) {
 			return struct{ At stamp }(in.Body), nil
 		})
-		app.Get("/none", func(context.Context, Empty) (struct{ At stamp }, error) { return struct{ At stamp }{}, nil })
-	}, bites.WithJSONSchema[stamp](bites.JSONSchema{Type: "string", Format: "date-time", Nullable: true}))
+		app.Public().Get("/none", func(context.Context, Empty) (struct{ At stamp }, error) { return struct{ At stamp }{}, nil })
+	}, func(o *bites.Options) {
+		o.Types = []bites.TypeInfo{bites.JSONSchemaOf[stamp](bites.JSONSchema{Type: "string", Format: "date-time", Nullable: true})}
+	})
 	if r := srv.Do(jsonReq("POST", "/stamps", `{"at":"2026-11-03T10:00:00Z"}`)); r.Status != 200 || r.Text() != `{"at":"2026-11-03T10:00:00Z"}` {
 		t.Errorf("%d %s", r.Status, r.Text())
 	}
@@ -1476,13 +1506,13 @@ func TestARegisteredJSONTypeIsStillReadAndWrittenByItsOwnMethods(t *testing.T) {
 
 func TestTheErrorStatusesARouteNamesAreProblemAnswersAddedToAGroupsAndTheFrameworksOwn(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		g := app.Group("/rooms", bites.ErrorStatuses(404))
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		g := app.Public().Group("/rooms")
 		g.Put("/{id}", func(context.Context, struct {
-			Path struct{ ID int64 }
+			ID int64 `path:"id"`
 		}) (bites.NoContent, error) {
 			return bites.NoContent{}, nil
-		}, bites.ErrorStatuses(409, 412, 400))
+		}, bites.ErrorStatuses(404), bites.ErrorStatuses(409, 412, 400))
 	})
 	rs := dig(doc, "paths", "/rooms/{id}", "put", "responses").(map[string]any)
 	for _, st := range []string{"404", "409", "412"} {
@@ -1497,9 +1527,9 @@ func TestTheErrorStatusesARouteNamesAreProblemAnswersAddedToAGroupsAndTheFramewo
 
 func TestErrorStatuses429IsTheRateLimitsAnswerWithItsHeaders(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		g := app.Group("/api", bites.ErrorStatuses(429))
-		g.Get("/me", func(context.Context, struct{}) (bites.OK[docUser], error) { return bites.OK[docUser]{}, nil })
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		g := app.Public().Group("/api")
+		g.Get("/me", func(context.Context, struct{}) (bites.OK[docUser], error) { return bites.OK[docUser]{}, nil }, bites.ErrorStatuses(429))
 	})
 	if got := dig(doc, "paths", "/api/me", "get", "responses", "429", "$ref"); got != "#/components/responses/TooManyRequests" {
 		t.Errorf("a 429 a Provider sends through Allow is the rate limit's answer: %v", got)
@@ -1511,13 +1541,17 @@ func TestErrorStatuses429IsTheRateLimitsAnswerWithItsHeaders(t *testing.T) {
 
 func TestAFileAnswerStatesItsHeadersRangesAndRefusalsAndMediaTypeAndSendsHeaderStateWhatTheHandlerSets(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Get("/files/{id}", func(context.Context, struct{ Path struct{ ID int64 } }) (bites.File, error) {
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Get("/files/{id}", func(context.Context, struct {
+			ID int64 `path:"id"`
+		}) (bites.File, error) {
 			return bites.File{}, nil
 		}, bites.MediaType("application/pdf"))
-		app.Get("/export", func(context.Context, struct{}) (bites.Stream, error) { return bites.Stream{}, nil },
+		app.Public().Get("/export", func(context.Context, struct{}) (bites.Stream, error) { return bites.Stream{}, nil },
 			bites.MediaType("application/x-ndjson"))
-		app.Put("/notes/{id}", func(context.Context, struct{ Path struct{ ID int64 } }) (bites.OK[docUser], error) {
+		app.Public().Put("/notes/{id}", func(context.Context, struct {
+			ID int64 `path:"id"`
+		}) (bites.OK[docUser], error) {
 			return bites.OK[docUser]{}, nil
 		}, bites.SendsHeader[string]("ETag", "The version of the note."))
 	})
@@ -1542,9 +1576,10 @@ func TestAFileAnswerStatesItsHeadersRangesAndRefusalsAndMediaTypeAndSendsHeaderS
 }
 
 func TestAMultipartBodyIsMultipartFormDataWithFormatBinaryForAFileAnArrayForAListOfFilesAndAnEncodingContentTypeFromAccept(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "Listings", Version: "1"})
-		app.Post("/listings", mpHandler(nil), bites.MaxBody(8<<20))
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Listings", Version: "1"})
+		app.Public().Post("/listings", mpHandler(nil), bites.MaxBody(8<<20))
 	})
 	content := dig(doc, "paths", "/listings", "post", "requestBody", "content").(map[string]any)
 	if len(content) != 1 {
@@ -1583,105 +1618,101 @@ func TestAMultipartBodyIsMultipartFormDataWithFormatBinaryForAFileAnArrayForALis
 
 // The types of the example, header and deprecated tests (ADR 0020).
 type (
-	exHandle       string
-	exBadHandle    string
-	exCheckedPlate string
-	exPanicky      string
-	exWrongSig     string
-	exHeaderSeq    int
-	exAddress      struct {
-		City string
-		Zip  exZip
+	exHandle    string
+	exHeaderSeq int
+	exAddress   struct {
+		City string `example:"Bandung"`
+		Zip  exZip  `pattern:"^[0-9]{5}$" example:"40115"`
 	}
 	exZip     string
 	exAccount struct {
-		Handle  exHandle
+		Handle  exHandle `validate:"min=3,max=12" example:"ayu_k"`
 		Address exAddress
-		Legacy  string
-		Nick    bites.Opt[string]
+		Legacy  string            `example:"old"`
+		Nick    bites.Opt[string] `example:"ayu"`
 	}
 	exAccountOut struct {
-		Handle exHandle
+		Handle exHandle `validate:"min=3,max=12"`
 		Fax    string
 		Notes  string `json:"notes,omitempty"`
 	}
 	exFilter struct {
-		Handle exHandle
-		Sort   string
-		Order  string
+		Handle exHandle `query:"handle" validate:"min=3,max=12" example:"ayu_k"`
+		Sort   string   `query:"sort"`
+		Order  string   `query:"order"`
 	}
 	exFilterQuery struct {
 		exFilter
-		Dir string
+		Dir string `query:"dir"`
 	}
 	exFilterIn struct {
-		Query  exFilterQuery
-		Header exOldHeader
+		exFilterQuery
+		exOldHeader
 	}
-	exOldHeader struct{ XOld string }
+	exOldHeader struct {
+		XOld string `header:"X-Old"`
+	}
 )
 
-func (exHandle) Length() (int, int)      { return 3, 12 }
-func (exHandle) Example() exHandle       { return "ayu_k" }
-func (exBadHandle) Length() (int, int)   { return 3, 12 }
-func (exBadHandle) Example() exBadHandle { return "ab" }
-func (exCheckedPlate) Check() error {
-	return nil
-}
-func (exZip) Pattern() string             { return `^[0-9]{5}$` }
-func (exZip) Example() exZip              { return "40115" }
-func (exPanicky) Example() exPanicky      { panic("no example today") }
-func (exWrongSig) Example() string        { return "x" }
-func (exHeaderSeq) Range() (int64, int64) { return 1, 99 }
-func (exHeaderSeq) Example() exHeaderSeq  { return 7 }
-
-func (exAddress) Example() exAddress { return exAddress{City: "Bandung", Zip: "40115"} }
-func (exAccount) Example() exAccount {
-	return exAccount{Handle: "ayu_k", Address: exAddress{City: "Bandung", Zip: "40115"}, Legacy: "old", Nick: bites.Some("ayu")}
-}
 func (exAccount) DeprecatedFields() []string     { return []string{"Legacy"} }
 func (exAccountOut) DeprecatedFields() []string  { return []string{"Fax"} }
 func (exFilter) DeprecatedFields() []string      { return []string{"Sort"} }
 func (exFilterQuery) DeprecatedFields() []string { return []string{"Dir"} }
 func (exOldHeader) DeprecatedFields() []string   { return []string{"XOld"} }
 
-func TestATypesExampleMethodIsWrittenInItsSchemaAsAnExamplesArrayInTheCodecsForm(t *testing.T) {
+func TestAFieldsExampleTagIsWrittenInItsSchemaAsAnExamplesArrayInTheCodecsForm(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Post("/accounts", docEcho[struct{ Body exAccount }, bites.Created[exAccount]])
-		app.Get("/accounts", docEcho[struct{ Query struct{ Handle exHandle } }, exAccountOut])
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Post("/accounts", docEcho[struct{ Body exAccount }, bites.Created[exAccount]])
+		app.Public().Get("/accounts", docEcho[struct {
+			Handle exHandle `query:"handle" validate:"min=3,max=12" example:"ayu_k"`
+		}, exAccountOut])
 	})
 	acc := dig(doc, "components", "schemas", "exAccount.Request")
 	if acc == nil {
 		acc = dig(doc, "components", "schemas", "exAccount")
 	}
-	ex, _ := dig(acc, "examples").([]any)
-	if len(ex) != 1 || jsonOf(ex[0]) != `{"address":{"city":"Bandung","zip":"40115"},"handle":"ayu_k","legacy":"old","nick":"ayu"}` {
-		t.Errorf("the body type's example is its value as the wire writes it: %v", dig(acc, "examples"))
+	for name, want := range map[string]string{"handle": `["ayu_k"]`, "legacy": `["old"]`, "nick": `["ayu"]`} {
+		if got := jsonOf(dig(acc, "properties", name, "examples")); got != want {
+			t.Errorf("the body member %s states its example as the wire writes it: %s", name, got)
+		}
 	}
 	addr := dig(doc, "components", "schemas", "exAddress.Request")
 	if addr == nil {
 		addr = dig(doc, "components", "schemas", "exAddress")
 	}
 	if got := jsonOf(dig(addr, "properties", "zip", "examples")); got != `["40115"]` {
-		t.Errorf("a field's named type states its own example: %s", got)
+		t.Errorf("a nested struct's field states its own example: %s", got)
 	}
 	if got := jsonOf(dig(doc, "paths", "/accounts", "get", "parameters")); !strings.Contains(got, `"examples":["ayu_k"]`) {
-		t.Errorf("a parameter's named type states its example in the parameter's schema: %s", got)
+		t.Errorf("a parameter states its example in the parameter's schema: %s", got)
 	}
 }
 
-func TestAnExampleThatItsOwnTypeRefusesIsAPanicAtRegistrationNamingTheRule(t *testing.T) {
-	for name, reg := range map[string]func(*bites.App){
-		"a body field": func(app *bites.App) {
-			app.Post("/x", docEcho[struct{ Body struct{ H exBadHandle } }, bites.NoContent])
-		},
-		"a query parameter": func(app *bites.App) {
-			app.Get("/x", docEcho[struct{ Query struct{ H exBadHandle } }, bites.NoContent])
-		},
+func TestAnExampleThatItsOwnRulesRefuseIsAPanicAtRegistrationNamingTheRule(t *testing.T) {
+	for name, c := range map[string]struct {
+		reg  func(*bites.App)
+		want string
+	}{
+		"a body field": {func(app *bites.App) {
+			app.Public().Post("/x", docEcho[struct {
+				Body struct {
+					H exHandle `validate:"min=3,max=12" example:"ab"`
+				}
+			}, bites.NoContent])
+		}, `example:"ab" is refused by the field's own type or rules: must be between 3 and 12 characters`},
+		"a query parameter": {func(app *bites.App) {
+			app.Public().Get("/x", docEcho[struct {
+				H exHandle `query:"h" validate:"min=3,max=12" example:"ab"`
+			}, bites.NoContent])
+		}, `has example:"ab", which its own type or rules refuse: must be between 3 and 12 characters`},
 	} {
-		msg := recoverMessage(func() { reg(bites.New(bites.WithClock(bitetest.NewClock()))) })
-		if !strings.Contains(msg, `exBadHandle.Example returns "ab", which its own type refuses: must be between 3 and 12 characters`) {
+		msg := recoverMessage(func() {
+			app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+			c.reg(app)
+			checked(app)
+		})
+		if !strings.Contains(msg, c.want) {
 			t.Errorf("%s: %q", name, msg)
 		}
 	}
@@ -1689,9 +1720,10 @@ func TestAnExampleThatItsOwnTypeRefusesIsAPanicAtRegistrationNamingTheRule(t *te
 
 func TestAResponseHeaderStatesItsDescriptionAndTheSchemaOfItsType(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		g := app.Group("/v1", bites.SendsHeader[string]("X-Request-Cost", "Units of quota the call used."))
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		g := app.Public().Group("/v1")
 		g.Get("/accounts", docEcho[struct{}, bites.OK[exAccountOut]],
+			bites.SendsHeader[string]("X-Request-Cost", "Units of quota the call used."),
 			bites.SendsHeader[int]("X-Total-Count", "How many accounts match, before paging."),
 			bites.SendsHeader[exHeaderSeq]("X-Seq", "The sequence of the answer."))
 	})
@@ -1699,8 +1731,8 @@ func TestAResponseHeaderStatesItsDescriptionAndTheSchemaOfItsType(t *testing.T) 
 	if got := jsonOf(dig(h, "X-Total-Count")); got != `{"description":"How many accounts match, before paging.","schema":{"format":"int64","type":"integer"}}` {
 		t.Errorf("a header of an int: %s", got)
 	}
-	if got := jsonOf(dig(h, "X-Seq")); !strings.Contains(got, `"minimum":1`) || !strings.Contains(got, `"maximum":99`) || !strings.Contains(got, `"examples":[7]`) {
-		t.Errorf("a header of a named type states its rules and its example: %s", got)
+	if got := jsonOf(dig(h, "X-Seq")); got != `{"description":"The sequence of the answer.","schema":{"format":"int64","type":"integer"}}` {
+		t.Errorf("a header of a named type states its type's schema (a response header has no field, so no rule tag): %s", got)
 	}
 	if got := jsonOf(dig(h, "X-Request-Cost", "description")); got != `"Units of quota the call used."` {
 		t.Errorf("a group's header reaches its routes: %s", got)
@@ -1709,8 +1741,8 @@ func TestAResponseHeaderStatesItsDescriptionAndTheSchemaOfItsType(t *testing.T) 
 
 func TestASendsHeaderReplacesTheHeaderTheFrameworkStatesOnAFile(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Get("/f", docEcho[struct{}, bites.File], bites.SendsHeader[string]("ETag", "The hash of the file."))
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Get("/f", docEcho[struct{}, bites.File], bites.SendsHeader[string]("ETag", "The hash of the file."))
 	})
 	if got := dig(doc, "paths", "/f", "get", "responses", "200", "headers", "ETag", "description"); got != "The hash of the file." {
 		t.Errorf("the route's description wins: %v", got)
@@ -1719,9 +1751,9 @@ func TestASendsHeaderReplacesTheHeaderTheFrameworkStatesOnAFile(t *testing.T) {
 
 func TestDeprecatedFieldsMarksAParameterAndABodyFieldAndAResponseFieldDeprecated(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Post("/accounts", docEcho[struct{ Body exAccount }, bites.OK[exAccountOut]])
-		app.Get("/search", docEcho[exFilterIn, bites.NoContent])
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Post("/accounts", docEcho[struct{ Body exAccount }, bites.OK[exAccountOut]])
+		app.Public().Get("/search", docEcho[exFilterIn, bites.NoContent])
 	})
 	props := func(name string) any {
 		for _, k := range []string{name + ".Request", name} {
@@ -1748,7 +1780,9 @@ func TestDeprecatedFieldsMarksAParameterAndABodyFieldAndAResponseFieldDeprecated
 
 type (
 	exStaleDeprecation struct{ Name string }
-	exStaleSection     struct{ Name string }
+	exStaleSection     struct {
+		Name string `query:"name"`
+	}
 )
 
 func (exStaleDeprecation) DeprecatedFields() []string { return []string{"Nmae"} }
@@ -1756,11 +1790,13 @@ func (exStaleSection) DeprecatedFields() []string     { return []string{"Nmae"} 
 
 func TestAnErrorStatusWithMembersIsAProblemAnswerWithTheFieldsOfItsTypeAddedInTheDocument(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		g := app.Group("/docs", bites.ErrorStatuses(404))
-		g.Post("/{id}/ops", func(context.Context, struct{ Path struct{ ID int64 } }) (bites.NoContent, error) {
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		g := app.Public().Group("/docs")
+		g.Post("/{id}/ops", func(context.Context, struct {
+			ID int64 `path:"id"`
+		}) (bites.NoContent, error) {
 			return bites.NoContent{}, nil
-		}, bites.ErrorStatus[staleBlocks](409), bites.ErrorStatuses(412))
+		}, bites.ErrorStatuses(404), bites.ErrorStatus[staleBlocks](409), bites.ErrorStatuses(412))
 	})
 	rs := dig(doc, "paths", "/docs/{id}/ops", "post", "responses").(map[string]any)
 	if dig(rs, "409", "$ref") != nil || dig(rs, "409", "content", "application/problem+json", "schema", "allOf") == nil {
@@ -1823,8 +1859,8 @@ func (*nodeNullable) JSONSchema() bites.JSONSchema {
 
 func TestATypeThatStatesItsSchemaWithAMethodIsDescribedByItsNamedMembersAndLeftOpen(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
-		app.Post("/nodes", func(context.Context, struct{ Body nodeBody }) (nodeBody, error) { return nodeBody{}, nil })
-		app.OpenAPI("/openapi.json", bites.Info{Title: "T", Version: "1"})
+		app.Public().Post("/nodes", func(context.Context, struct{ Body nodeBody }) (nodeBody, error) { return nodeBody{}, nil })
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "T", Version: "1"})
 	})
 	want := `{"additionalProperties":true,"properties":{"id":{"type":"string"},"tags":{"items":{"type":"string"},"type":"array"},"x":{"type":"number"}},"required":["id"],"type":"object"}`
 	for _, comp := range []string{"nodeBody.Request", "nodeBody.Response"} {
@@ -1843,8 +1879,8 @@ func TestATypeThatStatesItsSchemaWithAMethodIsDescribedByItsNamedMembersAndLeftO
 
 func TestAMethodSchemaThatIsNullableAddsNullToAResponseOnlyAndAMemberOfItIsStatedClosed(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
-		app.Post("/n", func(context.Context, struct{ Body nodeNullBody }) (nodeNullBody, error) { return nodeNullBody{}, nil })
-		app.OpenAPI("/openapi.json", bites.Info{Title: "T", Version: "1"})
+		app.Public().Post("/n", func(context.Context, struct{ Body nodeNullBody }) (nodeNullBody, error) { return nodeNullBody{}, nil })
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "T", Version: "1"})
 	})
 	if got := jsonOf(dig(doc, "components", "schemas", "nodeNullBody.Request", "properties", "n")); got != `{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"}` {
 		t.Errorf("request: %s", got)

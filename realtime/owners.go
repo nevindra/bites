@@ -50,7 +50,7 @@ type SocketOwnersOptions struct {
 	// Postgres, the LISTEN connection dropped and came back). A missed sign-out cannot be told from
 	// none, so the default fails closed: every Socket this SocketOwners holds on this instance is
 	// closed with bites.CloseServiceRestart (1012), each after a random share of a window of 1 ms a
-	// socket, at most the app's WithGoAwaySpread (3 s by default), so that the clients reconnect,
+	// socket, at most the app's Options.GoAwaySpread (3 s by default), so that the clients reconnect,
 	// are authenticated again by the Provider and are Added again, and do not all arrive at once.
 	// The default costs a reconnect of every Socket of the family for every gap, and a gap is every
 	// reconnect of the broker's connection. Give OnGap to log instead, or to check each User in

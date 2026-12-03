@@ -16,7 +16,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"time"
 
 [[- if .Auth]]
 	"encoding/hex"
@@ -180,7 +179,7 @@ func (c *cli) settings(args []string) (Settings, error) {
 
 // stack is what a command that uses the database is built from: the pool, the stores, the job
 // queue and the Deps of newApp. Nothing here has connected yet: pg.Open does not, and migrate and
-// the Services do.
+// the Components do once the app manages them.
 type stack struct {
 	Settings Settings
 	Deps     Deps
@@ -277,7 +276,7 @@ func (st *stack) services(r role) []bites.Service {
 }
 
 // roleCommand is the command of a role: it reads the settings from args, migrates, and serves
-// until SIGTERM, then drains for up to 25 seconds.
+// until SIGTERM ends ctx, then drains for up to 25 seconds.
 func (c *cli) roleCommand(r role) func(ctx context.Context, args []string) error {
 	return func(ctx context.Context, args []string) error {
 		s, err := c.settings(args)
@@ -296,9 +295,9 @@ func (c *cli) roleCommand(r role) func(ctx context.Context, args []string) error
 			app = newWorkerApp(st.Deps)
 		}
 		for _, svc := range st.services(r) {
-			app.Service(svc)
+			app.Manage(svc)
 		}
-		return app.Run(ctx, 25*time.Second, func() error { return app.Listen(s.Listen) })
+		return app.ListenAndServe(ctx, s.Listen) // drains within Options.ShutdownGrace, 25s by default
 	}
 }
 

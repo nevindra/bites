@@ -18,9 +18,9 @@ type CSRFOptions struct {
 	// "*". They are compared with Origin, never with Host, which a proxy may have rewritten
 	// (ADR 0025).
 	//
-	// Empty means the app's list: the origins given to WithAllowOrigins, the same list its
+	// Empty means the app's list: the origins given to Options.WebSocketOrigins, the same list its
 	// WebSocket routes take, so a page that holds forms and sockets is named once (ADR 0057).
-	// Empty with no such list on the app, or with WithAllowAnyOrigin, is refused when the
+	// Empty with no such list on the app, or with Options.AnyWebSocketOrigin, is refused when the
 	// middleware is given to the app. The list is read when a request arrives, so it is the
 	// app's whole list; a list given here is the middleware's own and is not compared with the
 	// app's.
@@ -120,9 +120,9 @@ func (c *csrf) Describe() MiddlewareInfo {
 func bindCSRF(a *App) error {
 	switch list := a.origin; {
 	case list == nil || (!list.any && len(list.list) == 0):
-		return refusalf(`CSRF: Origins is empty and the app has no list to take them from: list the full origins of the pages that send forms and scripts to this app ("https://app.example.com"), its own included, in CSRFOptions.Origins, or once for the app, WebSocket routes too, with WithAllowOrigins`)
+		return refusalf(`CSRF: Origins is empty and the app has no list to take them from: list the full origins of the pages that send forms and scripts to this app ("https://app.example.com"), its own included, in CSRFOptions.Origins, or once for the app, WebSocket routes too, with Options.WebSocketOrigins`)
 	case list.any:
-		return refusalf("CSRF: Origins is empty and the app's list is WithAllowAnyOrigin(), which would let every site send requests with the user's cookies: list the origins in CSRFOptions.Origins, or give the app WithAllowOrigins instead")
+		return refusalf("CSRF: Origins is empty and the app's list is Options.AnyWebSocketOrigin, which would let every site send requests with the user's cookies: list the origins in CSRFOptions.Origins, or give the app Options.WebSocketOrigins instead")
 	}
 	return nil
 }
@@ -136,7 +136,7 @@ func (a *App) checkNarrowed(cfg *routeConfig) error {
 	}
 	for _, org := range cfg.origin.list {
 		if !slices.Contains(a.origin.list, org) {
-			return refusalf("AllowOrigins(%q) is not in the app's list (WithAllowOrigins at %s): add it there, or give the app no list and list origins per route", org, a.originWhere)
+			return refusalf("AllowOrigins(%q) is not in the app's list (Options.WebSocketOrigins at %s): add it there, or give the app no list and list origins per route", org, a.originWhere)
 		}
 	}
 	return nil
@@ -153,7 +153,7 @@ type csrf struct {
 const csrfTokenLen = 43 // base64url of 32 bytes, unpadded
 
 // Serve is the CSRF middleware. A CSRF with no origins of its own reads the app's
-// WithAllowOrigins through the request (ADR 0057).
+// Options.WebSocketOrigins through the request (ADR 0057).
 func (c *csrf) Serve(ctx context.Context, req Request, next Next) (Response, error) {
 	token, hasCookies := c.token(req)
 	switch req.Method() {

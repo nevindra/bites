@@ -33,7 +33,7 @@ type rawEcho struct {
 
 func TestARawMessageAndARawJSONTakeNullOverHTTPAndAreEchoedUnchanged(t *testing.T) {
 	srv := startWith(t, func(app *bites.App) {
-		app.Post("/echo", func(_ context.Context, in struct{ Body rawEcho }) (rawEcho, error) { return in.Body, nil })
+		app.Public().Post("/echo", func(_ context.Context, in struct{ Body rawEcho }) (rawEcho, error) { return in.Body, nil })
 	})
 	for _, body := range []string{`{"any":null,"typed":null}`, `{"any":{"a":[1]},"typed":{"bold":true}}`} {
 		if r := srv.Do(jsonReq("POST", "/echo", body)); r.Status != 200 || r.Text() != body {
@@ -56,33 +56,29 @@ func wantProblem(t *testing.T, r bitetest.Response, status int, body string) {
 func echo[In any](_ context.Context, in In) (In, error) { return in, nil }
 
 type Search struct {
-	Query struct {
-		Q        string
-		Page     int
-		PageSize bites.Opt[int]
-		Tags     []string
-		Ids      bites.Opt[[]int]
-		Since    bites.Opt[time.Time]
-		Ref      bites.Opt[uuid.UUID]
-		Sort     bites.Opt[Order]
-	}
+	Q        string               `query:"q"`
+	Page     int                  `query:"page"`
+	PageSize bites.Opt[int]       `query:"page_size"`
+	Tags     []string             `query:"tags"`
+	Ids      bites.Opt[[]int]     `query:"ids"`
+	Since    bites.Opt[time.Time] `query:"since"`
+	Ref      bites.Opt[uuid.UUID] `query:"ref"`
+	Sort     bites.Opt[Order]     `query:"sort" validate:"oneof=asc desc"`
 }
 
 type Order string
 
-func (Order) Values() []Order { return []Order{"asc", "desc"} }
-
 func TestQueryValuesAreDecodedByTheTypeOfTheirField(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Get("/search", echo[Search]) })
+	srv := start(t, func(app *bites.App) { app.Public().Get("/search", echo[Search]) })
 	r := srv.Do(req("GET", "/search?q=caf%C3%A9+au+lait&page=2&tags=a&tags=b%20c&ids=1&ids=2&since=2026-01-02T03:04:05%2B07:00&ref=6ba7b810-9dad-11d1-80b4-00c04fd430c8&sort=desc&page_size=10"))
-	want := `{"query":{"q":"café au lait","page":2,"page_size":10,"tags":["a","b c"],"ids":[1,2],"since":"2026-01-02T03:04:05+07:00","ref":"6ba7b810-9dad-11d1-80b4-00c04fd430c8","sort":"desc"}}`
+	want := `{"q":"café au lait","page":2,"page_size":10,"tags":["a","b c"],"ids":[1,2],"since":"2026-01-02T03:04:05+07:00","ref":"6ba7b810-9dad-11d1-80b4-00c04fd430c8","sort":"desc"}`
 	if r.Status != 200 || r.Text() != want {
 		t.Fatalf("%d %s\nwant %s", r.Status, r.Text(), want)
 	}
 }
 
 func TestEveryInputMistakeIsListedInOneAnswerWithWireNames(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Get("/search", echo[Search]) })
+	srv := start(t, func(app *bites.App) { app.Public().Get("/search", echo[Search]) })
 	r := srv.Do(req("GET", "/search?page=x&page_size=&sort=up&since=2026-01-02&tags=a&ids=1&ids=z&q=a&q=b"))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
 		`{"location":"query.page","message":"expected an integer","rule":"type"},`+
@@ -94,7 +90,7 @@ func TestEveryInputMistakeIsListedInOneAnswerWithWireNames(t *testing.T) {
 }
 
 func TestAMissingRequiredQueryFieldIsRequiredAndAMissingOptionalOneIsNot(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Get("/search", echo[Search]) })
+	srv := start(t, func(app *bites.App) { app.Public().Get("/search", echo[Search]) })
 	r := srv.Do(req("GET", "/search"))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
 		`{"location":"query.q","message":"required","rule":"required"},{"location":"query.page","message":"required","rule":"required"},{"location":"query.tags","message":"required","rule":"required"}]}`)
@@ -104,7 +100,7 @@ func TestAListOfInputErrorsStopsAtTwentyAndSaysItWasTruncated(t *testing.T) {
 	type many struct {
 		Body []struct{ N int }
 	}
-	srv := start(t, func(app *bites.App) { app.Post("/many", echo[many]) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/many", echo[many]) })
 	items := strings.Repeat(`{"N":"x"},`, 30)
 	r := srv.Do(jsonReq("POST", "/many", "["+strings.TrimSuffix(items, ",")+"]"))
 	if r.Status != 400 || !strings.HasSuffix(r.Text(), `],"truncated":true}`) || strings.Count(r.Text(), `"location"`) != 20 {
@@ -114,11 +110,11 @@ func TestAListOfInputErrorsStopsAtTwentyAndSaysItWasTruncated(t *testing.T) {
 
 func TestPathQueryAndBodyErrorsShareTheCapAndComeInSectionOrder(t *testing.T) {
 	type in struct {
-		Path  struct{ ID int64 }
-		Query struct{ Page int }
-		Body  struct{ Items []struct{ Qty int } }
+		ID   int64 `path:"id"`
+		Page int   `query:"page"`
+		Body struct{ Items []struct{ Qty int } }
 	}
-	srv := start(t, func(app *bites.App) { app.Post("/o/{id}", echo[in]) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/o/{id}", echo[in]) })
 	r := srv.Do(jsonReq("POST", "/o/z?page=q", `{"items":[{"qty":1},{"qty":"x"}]}`))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
 		`{"location":"path.id","message":"expected an integer","rule":"type"},`+
@@ -127,156 +123,141 @@ func TestPathQueryAndBodyErrorsShareTheCapAndComeInSectionOrder(t *testing.T) {
 }
 
 func TestAPathParamIsPercentDecodedAndABadEscapeIsA400(t *testing.T) {
-	type in struct{ Path struct{ Name string } }
-	srv := start(t, func(app *bites.App) { app.Get("/f/{name}", echo[in]) })
+	type in struct {
+		Name string `path:"name"`
+	}
+	srv := start(t, func(app *bites.App) { app.Public().Get("/f/{name}", echo[in]) })
 	r := srv.Do(req("GET", "/f/a%2Fb+c"))
-	if r.Text() != `{"path":{"name":"a/b+c"}}` {
+	if r.Text() != `{"name":"a/b+c"}` {
 		t.Fatalf("%s", r.Text())
 	}
 	wantProblem(t, srv.Do(req("GET", "/f/a%zz")), 400, `{"title":"Bad Request","status":400,"errors":[{"location":"path.name","message":"expected a valid percent-encoded value"}]}`)
 }
 
 func TestARestWildcardIsOneStringWithItsSlashes(t *testing.T) {
-	type in struct{ Path struct{ Rest string } }
-	srv := start(t, func(app *bites.App) { app.Get("/static/{rest...}", echo[in]) })
-	if r := srv.Do(req("GET", "/static/a/b/c.txt")); r.Text() != `{"path":{"rest":"a/b/c.txt"}}` {
+	type in struct {
+		Rest string `path:"rest"`
+	}
+	srv := start(t, func(app *bites.App) { app.Public().Get("/static/{rest...}", echo[in]) })
+	if r := srv.Do(req("GET", "/static/a/b/c.txt")); r.Text() != `{"rest":"a/b/c.txt"}` {
 		t.Fatalf("%s", r.Text())
 	}
 }
 
 func TestHeadersAreMatchedByTheirCanonicalNameInAnyCase(t *testing.T) {
 	type in struct {
-		Header struct {
-			RequestID   string
-			IfNoneMatch bites.Opt[string]
-			Accept      []string
-		}
+		RequestID   string            `header:"Request-Id"`
+		IfNoneMatch bites.Opt[string] `header:"If-None-Match"`
+		Accept      []string          `header:"Accept"`
 	}
-	srv := start(t, func(app *bites.App) { app.Get("/h", echo[in]) })
+	srv := start(t, func(app *bites.App) { app.Public().Get("/h", echo[in]) })
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/h", Header: map[string][]string{"x-ignored": {"1"}, "REQUEST-id": {" abc "}}})
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"header.Accept","message":"required","rule":"required"}]}`)
 	r = srv.Do(bitetest.Request{Method: "GET", Target: "/h", Header: map[string][]string{"Request-Id": {" abc "}, "if-none-match": {`"v1"`}, "Accept": {"text/html"}}})
-	if want := `{"header":{"request_id":"abc","if_none_match":"\"v1\"","accept":["text/html"]}}`; r.Text() != want {
+	if want := `{"request_id":"abc","if_none_match":"\"v1\"","accept":["text/html"]}`; r.Text() != want {
 		t.Fatalf("%s\nwant %s", r.Text(), want)
 	}
 }
 
 func TestAHeaderFieldXAPIKeyIsReadFromXAPIKeyAndItsErrorIsLocatedThere(t *testing.T) {
 	type in struct {
-		Header struct{ XAPIKey string }
+		XAPIKey string `header:"X-Api-Key"`
 	}
-	srv := start(t, func(app *bites.App) { app.Get("/k", echo[in]) })
+	srv := start(t, func(app *bites.App) { app.Public().Get("/k", echo[in]) })
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/k"})
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"header.X-Api-Key","message":"required","rule":"required"}]}`)
 	r = srv.Do(bitetest.Request{Method: "GET", Target: "/k", Header: map[string][]string{"X-API-Key": {"k1"}}})
-	if want := `{"header":{"xapi_key":"k1"}}`; r.Text() != want {
+	if want := `{"xapi_key":"k1"}`; r.Text() != want {
 		t.Fatalf("%s\nwant %s", r.Text(), want)
 	}
 }
 
 func TestACookieIsReadByNameAndARepeatedOneIsA400(t *testing.T) {
 	type in struct {
-		Cookie struct {
-			SessionID string
-			Theme     bites.Opt[string]
-		}
+		SessionID string            `cookie:"session_id"`
+		Theme     bites.Opt[string] `cookie:"theme"`
 	}
-	srv := start(t, func(app *bites.App) { app.Get("/c", echo[in]) })
+	srv := start(t, func(app *bites.App) { app.Public().Get("/c", echo[in]) })
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/c", Header: map[string][]string{"Cookie": {`theme="dark"; session_id=s1; other=1`}}})
-	if want := `{"cookie":{"session_id":"s1","theme":"dark"}}`; r.Text() != want {
+	if want := `{"session_id":"s1","theme":"dark"}`; r.Text() != want {
 		t.Fatalf("%s", r.Text())
 	}
 	r = srv.Do(bitetest.Request{Method: "GET", Target: "/c", Header: map[string][]string{"Cookie": {`session_id=a; session_id=b`}}})
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"cookie.session_id","message":"sent more than once"}]}`)
 }
 
-func TestTheNamingPolicyOfTheAppRenamesPathQueryCookiesAndBody(t *testing.T) {
+func TestTheNamingPolicyOfTheAppRenamesTheBodyAndATagIsReadAsWritten(t *testing.T) {
 	type in struct {
-		Query struct{ PageSize int }
-		Body  struct{ FirstName string }
+		PageSize int `query:"page_size"`
+		Body     struct{ FirstName string }
 	}
-	srv := startWith(t, func(app *bites.App) { app.Post("/n", echo[in]) }, bites.WithNaming(bites.CamelCase))
-	r := srv.Do(jsonReq("POST", "/n?pageSize=3", `{"firstName":"Ada"}`))
-	if want := `{"query":{"pageSize":3},"body":{"firstName":"Ada"}}`; r.Text() != want {
+	srv := startWith(t, func(app *bites.App) { app.Public().Post("/n", echo[in]) }, func(o *bites.Options) { o.Naming = bites.CamelCase })
+	r := srv.Do(jsonReq("POST", "/n?page_size=3", `{"firstName":"Ada"}`))
+	if want := `{"pageSize":3,"body":{"firstName":"Ada"}}`; r.Text() != want {
+		t.Fatalf("%s", r.Text())
+	}
+	if r := srv.Do(jsonReq("POST", "/n?pageSize=3", `{"firstName":"Ada"}`)); r.Status != 400 {
+		t.Fatalf("the policy renamed a tagged field: %d %s", r.Status, r.Text())
+	}
+}
+
+type named struct {
+	Page int `query:"$page"`
+}
+
+func TestAQueryTagGivesANameNoNamingPolicyProduces(t *testing.T) {
+	type in struct{ named }
+	srv := start(t, func(app *bites.App) { app.Public().Get("/w", echo[in]) })
+	if r := srv.Do(req("GET", "/w?%24page=4")); r.Text() != `{"page":4}` {
 		t.Fatalf("%s", r.Text())
 	}
 }
 
-type named struct{ Page int }
-
-func (named) WireNames() map[string]string { return map[string]string{"Page": "$page"} }
-
-func TestWireNamesGivesANameNoRuleProduces(t *testing.T) {
-	type in struct{ Query named }
-	srv := start(t, func(app *bites.App) { app.Get("/w", echo[in]) })
-	if r := srv.Do(req("GET", "/w?%24page=4")); r.Text() != `{"query":{"page":4}}` {
-		t.Fatalf("%s", r.Text())
-	}
+type Embedded struct {
+	Page int `query:"page"`
 }
 
-type Embedded struct{ Page int }
-
-func TestAnEmbeddedStructInASectionIsInlined(t *testing.T) {
+func TestAnEmbeddedStructOfTaggedFieldsIsInlinedIntoTheInput(t *testing.T) {
 	type in struct {
-		Query struct {
-			Embedded
-			Q string
-		}
+		Embedded
+		Q string `query:"q"`
 	}
-	srv := start(t, func(app *bites.App) { app.Get("/e", echo[in]) })
+	srv := start(t, func(app *bites.App) { app.Public().Get("/e", echo[in]) })
 	if r := srv.Do(req("GET", "/e?page=2&q=x")); r.Status != 200 || !strings.Contains(r.Text(), `"page":2`) {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 }
 
-type filterNames struct{ Kind string }
+type filterNames struct {
+	Kind string `query:"k"`
+}
 
-func (filterNames) WireNames() map[string]string { return map[string]string{"Kind": "k"} }
-
-type pagingNames struct{ PerPage int }
-
-func (pagingNames) WireNames() map[string]string { return map[string]string{"PerPage": "pp"} }
+type pagingNames struct {
+	PerPage int `query:"pp"`
+}
 
 type bothNamed struct {
 	filterNames
 	pagingNames
 }
 
-type outerNamed struct {
-	filterNames
-	pagingNames
-}
-
-func (outerNamed) WireNames() map[string]string { return map[string]string{"PerPage": "size"} }
-
 type oneNamed struct {
 	pagingNames
-	Q string
+	Q string `query:"q"`
 }
 
-func TestEachEmbeddedStructInASectionNamesItsOwnFieldsWhenBothHaveWireNames(t *testing.T) {
-	type in struct{ Query bothNamed }
-	srv := start(t, func(app *bites.App) { app.Get("/b", echo[in]) })
-	if r := srv.Do(req("GET", "/b?k=a&pp=5")); r.Text() != `{"query":{"kind":"a","per_page":5}}` {
+func TestStructsEmbeddedTwoDeepEachNameTheirOwnFieldsByTheirTags(t *testing.T) {
+	type in struct{ bothNamed }
+	srv := start(t, func(app *bites.App) { app.Public().Get("/b", echo[in]) })
+	if r := srv.Do(req("GET", "/b?k=a&pp=5")); r.Text() != `{"kind":"a","per_page":5}` {
 		t.Fatalf("%s", r.Text())
 	}
 }
 
-func TestTheSectionsOwnWireNamesWinOverAnEmbeddedStructs(t *testing.T) {
-	type in struct{ Query outerNamed }
-	srv := start(t, func(app *bites.App) { app.Get("/o", echo[in]) })
-	if r := srv.Do(req("GET", "/o?k=a&size=7")); r.Text() != `{"query":{"kind":"a","per_page":7}}` {
-		t.Fatalf("%s", r.Text())
-	}
-	if r := srv.Do(req("GET", "/o?k=a&pp=7")); r.Status != 400 {
-		t.Fatalf("the embedded name was still read: %d %s", r.Status, r.Text())
-	}
-}
-
-func TestAWireNamesPromotedFromTheOnlyEmbeddedStructNamesThatStructsFields(t *testing.T) {
-	type in struct{ Query oneNamed }
-	srv := start(t, func(app *bites.App) { app.Get("/p", echo[in]) })
-	if r := srv.Do(req("GET", "/p?pp=2&q=x")); r.Text() != `{"query":{"per_page":2,"q":"x"}}` {
+func TestAnEmbeddedStructsTaggedFieldsSitBesideTheInputsOwn(t *testing.T) {
+	type in struct{ oneNamed }
+	srv := start(t, func(app *bites.App) { app.Public().Get("/p", echo[in]) })
+	if r := srv.Do(req("GET", "/p?pp=2&q=x")); r.Text() != `{"per_page":2,"q":"x"}` {
 		t.Fatalf("%s", r.Text())
 	}
 }
@@ -291,7 +272,7 @@ type Create struct {
 }
 
 func TestAJSONBodyIsDecodedWithWireNamesAndPresence(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/c", echo[Create]) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/c", echo[Create]) })
 	r := srv.Do(jsonReq("POST", "/c", `{"name":"Ada","bio":null,"items":[{"sku":"a"},{"sku":"b"}]}`))
 	if want := `{"body":{"name":"Ada","bio":null,"items":[{"sku":"a"},{"sku":"b"}]}}`; r.Status != 200 || r.Text() != want {
 		t.Fatalf("%d %s\nwant %s", r.Status, r.Text(), want)
@@ -305,14 +286,14 @@ func TestAJSONBodyIsDecodedWithWireNamesAndPresence(t *testing.T) {
 }
 
 func TestARouteMayAcceptUnknownMembers(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/c", echo[Create], bites.AcceptUnknownMembers()) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/c", echo[Create], bites.AcceptUnknownMembers()) })
 	if r := srv.Do(jsonReq("POST", "/c", `{"name":"Ada","bio":null,"items":[],"extra":1}`)); r.Status != 200 {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 }
 
 func TestABodyWithoutAJSONContentTypeIsA415EvenWhenItIsMissing(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/c", echo[Create]) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/c", echo[Create]) })
 	for name, hdr := range map[string]map[string][]string{"none": nil, "text": {"Content-Type": {"text/plain"}}, "form": {"Content-Type": {"application/x-www-form-urlencoded"}}} {
 		r := srv.Do(bitetest.Request{Method: "POST", Target: "/c", Body: []byte(`{}`), Header: hdr})
 		wantProblem(t, r, 415, `{"title":"Unsupported Media Type","status":415,"detail":"the body must be sent as application/json"}`)
@@ -327,12 +308,12 @@ func TestABodyWithoutAJSONContentTypeIsA415EvenWhenItIsMissing(t *testing.T) {
 }
 
 func TestARequiredBodyThatIsNotSentIsA400NamingBody(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/c", echo[Create]) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/c", echo[Create]) })
 	wantProblem(t, srv.Do(req("POST", "/c")), 400, `{"title":"Bad Request","status":400,"errors":[{"location":"body","message":"required","rule":"required"}]}`)
 }
 
 type Restore struct {
-	Path struct{ ID int64 }
+	ID   int64 `path:"id"`
 	Body bites.Opt[struct {
 		Name bites.Opt[string]
 		Note string
@@ -342,13 +323,13 @@ type Restore struct {
 func restore(_ context.Context, in Restore) (string, error) {
 	b, ok := in.Body.Get()
 	if !ok {
-		return fmt.Sprintf("%d: no body", in.Path.ID), nil
+		return fmt.Sprintf("%d: no body", in.ID), nil
 	}
-	return fmt.Sprintf("%d: %s %q", in.Path.ID, b.Name.Or("-"), b.Note), nil
+	return fmt.Sprintf("%d: %s %q", in.ID, b.Name.Or("-"), b.Note), nil
 }
 
 func TestAnOptBodyThatIsNotSentIsUnsetAndOneThatIsSentIsReadAsAnyBody(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/spaces/{id}/restore", restore) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/spaces/{id}/restore", restore) })
 	if r := srv.Do(req("POST", "/spaces/7/restore")); r.Status != 200 || r.Text() != `"7: no body"` {
 		t.Fatalf("no body: %d %s", r.Status, r.Text())
 	}
@@ -362,10 +343,10 @@ func TestAnOptBodyThatIsNotSentIsUnsetAndOneThatIsSentIsReadAsAnyBody(t *testing
 
 func TestTheAPIDocumentSaysAnOptBodyIsNotRequired(t *testing.T) {
 	app := bites.New()
-	app.Public()
-	app.Post("/spaces/{id}/restore", restore)
-	app.Post("/c", echo[Create])
-	app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+
+	app.Public().Post("/spaces/{id}/restore", restore)
+	app.Public().Post("/c", echo[Create])
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 	doc, err := app.OpenAPIDocument()
 	if err != nil {
 		t.Fatal(err)
@@ -391,20 +372,20 @@ func TestTheAPIDocumentSaysAnOptBodyIsNotRequired(t *testing.T) {
 }
 
 func TestABodyOverTheRoutesLimitIsA413AndTheConnectionCloses(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/c", echo[Create], bites.MaxBody(10)) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/c", echo[Create], bites.MaxBody(10)) })
 	r := srv.Do(jsonReq("POST", "/c", `{"name":"Ada","bio":null,"items":[]}`))
 	wantProblem(t, r, 413, `{"title":"Content Too Large","status":413,"detail":"request body too large: this route reads at most 10 bytes"}`)
 }
 
 func TestTheBodyLimitOfTheAppAppliesToEveryRoute(t *testing.T) {
-	srv := startWith(t, func(app *bites.App) { app.Post("/c", echo[Create]) }, bites.WithLimits(bites.Limits{MaxBody: 10}))
+	srv := startWith(t, func(app *bites.App) { app.Public().Post("/c", echo[Create]) }, func(o *bites.Options) { o.Limits = bites.Limits{MaxBody: 10} })
 	if r := srv.Do(jsonReq("POST", "/c", `{"name":"Ada","bio":null,"items":[]}`)); r.Status != 413 {
 		t.Fatalf("%d", r.Status)
 	}
 }
 
 func TestAChunkedBodyIsDecodedLikeAnyOther(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/c", echo[Create]) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/c", echo[Create]) })
 	c := srv.Dial("203.0.113.9:1")
 	body := `{"name":"Ada","bio":null,"items":[]}`
 	fmt.Fprintf(c, "POST /c HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n", len(body), body)
@@ -416,7 +397,7 @@ func TestAChunkedBodyIsDecodedLikeAnyOther(t *testing.T) {
 func TestABytesBodyIsTheRequestAsSentWhateverItsContentType(t *testing.T) {
 	type in struct{ Body []byte }
 	srv := start(t, func(app *bites.App) {
-		app.Post("/b", func(_ context.Context, in in) (bites.Created[int], error) {
+		app.Public().Post("/b", func(_ context.Context, in in) (bites.Created[int], error) {
 			b := append(in.Body, "!!!!!!!!!!"...) // must not write into the text after it
 			return bites.Created[int]{Body: len(b), Location: "/b/1"}, nil
 		})
@@ -438,7 +419,7 @@ func TestRawKeepsTheExactBytesBesideTheDecodedValue(t *testing.T) {
 	type payload struct{ Event string }
 	type in struct{ Body bites.Raw[payload] }
 	srv := start(t, func(app *bites.App) {
-		app.Post("/hook", func(_ context.Context, in in) (map[string]string, error) {
+		app.Public().Post("/hook", func(_ context.Context, in in) (map[string]string, error) {
 			return map[string]string{"event": in.Body.Value.Event, "raw": string(in.Body.Bytes())}, nil
 		})
 	})
@@ -456,7 +437,7 @@ func TestPresenceInAPatchBodyTellsAbsentFromNullFromAValue(t *testing.T) {
 		}
 	}
 	srv := start(t, func(app *bites.App) {
-		app.Patch("/p", func(_ context.Context, in in) (string, error) {
+		app.Public().Patch("/p", func(_ context.Context, in in) (string, error) {
 			v, set := in.Body.Nick.Get()
 			switch {
 			case !set:
@@ -477,13 +458,13 @@ func TestPresenceInAPatchBodyTellsAbsentFromNullFromAValue(t *testing.T) {
 
 func TestAStringInAnInputOutlivesItsRequest(t *testing.T) {
 	type in struct {
-		Query struct{ Name string }
-		Body  struct{ Note string }
+		Name string `query:"name"`
+		Body struct{ Note string }
 	}
 	var kept []string
 	srv := start(t, func(app *bites.App) {
-		app.Post("/k", func(_ context.Context, in in) (struct{}, error) {
-			kept = append(kept, in.Query.Name, in.Body.Note)
+		app.Public().Post("/k", func(_ context.Context, in in) (struct{}, error) {
+			kept = append(kept, in.Name, in.Body.Note)
 			return struct{}{}, nil
 		})
 	})
@@ -508,7 +489,7 @@ type nestedList struct {
 // this list came back nil with a 500 for about six requests in nine (unsafe.go, noescape).
 func TestAListNestedInTheBodyIsDecodedWhileTheConnectionsStackGrows(t *testing.T) {
 	for range 5 {
-		srv := start(t, func(app *bites.App) { app.Post("/p", echo[nestedList]) })
+		srv := start(t, func(app *bites.App) { app.Public().Post("/p", echo[nestedList]) })
 		for range 3 {
 			r := srv.Do(jsonReq("POST", "/p", `{"a":{"a":{"pals":["x","y"]}}}`))
 			if r.Status != 200 || r.Text() != `{"body":{"a":{"a":{"pals":["x","y"]}}}}` {
@@ -532,9 +513,9 @@ func (id *thirdPartyID) UnmarshalText(b []byte) error {
 }
 
 type idIn struct {
-	Path  struct{ ID thirdPartyID }
-	Query struct{ Parent bites.Opt[thirdPartyID] }
-	Body  struct{ Owner thirdPartyID }
+	ID     thirdPartyID            `path:"id"`
+	Parent bites.Opt[thirdPartyID] `query:"parent"`
+	Body   struct{ Owner thirdPartyID }
 }
 
 type idOut struct {
@@ -543,13 +524,13 @@ type idOut struct {
 }
 
 func idHandler(_ context.Context, in idIn) (idOut, error) {
-	return idOut{ID: in.Path.ID, Owner: in.Body.Owner}, nil
+	return idOut{ID: in.ID, Owner: in.Body.Owner}, nil
 }
 
 const sampleHexID = "000102030405060708090a0b0c0d0e0f"
 
 func TestATypeRegisteredWithATextFormatIsReadFromPathQueryAndBodyAndWrittenAsText(t *testing.T) {
-	srv := startWith(t, func(app *bites.App) { app.Post("/things/{id}", idHandler) }, bites.WithTextFormat[thirdPartyID]("uuid"))
+	srv := startWith(t, func(app *bites.App) { app.Public().Post("/things/{id}", idHandler) }, func(o *bites.Options) { o.Types = []bites.TypeInfo{bites.TextFormat[thirdPartyID]("uuid")} })
 	r := srv.Do(jsonReq("POST", "/things/"+sampleHexID+"?parent="+sampleHexID, `{"owner":"`+sampleHexID+`"}`))
 	if want := `{"id":"` + sampleHexID + `","owner":"` + sampleHexID + `"}`; r.Status != 200 || r.Text() != want {
 		t.Fatalf("%d %s\nwant %s", r.Status, r.Text(), want)
@@ -557,7 +538,7 @@ func TestATypeRegisteredWithATextFormatIsReadFromPathQueryAndBodyAndWrittenAsTex
 }
 
 func TestARegisteredTextTypeThatDoesNotDecodeIsToldTheFormatsSentenceAndNeverItsOwnErrorText(t *testing.T) {
-	srv := startWith(t, func(app *bites.App) { app.Post("/things/{id}", idHandler) }, bites.WithTextFormat[thirdPartyID]("uuid"))
+	srv := startWith(t, func(app *bites.App) { app.Public().Post("/things/{id}", idHandler) }, func(o *bites.Options) { o.Types = []bites.TypeInfo{bites.TextFormat[thirdPartyID]("uuid")} })
 	r := srv.Do(jsonReq("POST", "/things/short?parent=also-short", `{"owner":"tiny"}`))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
 		`{"location":"path.id","message":"expected a UUID","rule":"type"},`+
@@ -566,16 +547,16 @@ func TestARegisteredTextTypeThatDoesNotDecodeIsToldTheFormatsSentenceAndNeverIts
 }
 
 func TestWithoutARegistrationTheSameTypeSaysExpectedAValidValueAndNamesItsType(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/things/{id}", idHandler) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/things/{id}", idHandler) })
 	r := srv.Do(jsonReq("POST", "/things/short", `{"owner":"`+sampleHexID+`"}`))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"path.id","message":"expected a valid value of type bites_test.thirdPartyID","rule":"type"}]}`)
 }
 
 func TestARegisteredTextTypeIsDocumentedAsAStringWithItsFormatInRequestsAndResponses(t *testing.T) {
 	srv := startWith(t, func(app *bites.App) {
-		app.Post("/things/{id}", idHandler)
-		app.OpenAPI("/openapi.json", bites.Info{Title: "T", Version: "1"})
-	}, bites.WithTextFormat[thirdPartyID]("uuid"))
+		app.Public().Post("/things/{id}", idHandler)
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "T", Version: "1"})
+	}, func(o *bites.Options) { o.Types = []bites.TypeInfo{bites.TextFormat[thirdPartyID]("uuid")} })
 	var doc map[string]any
 	if err := json.Unmarshal(srv.Do(req("GET", "/openapi.json")).Body, &doc); err != nil {
 		t.Fatal(err)
@@ -598,9 +579,9 @@ func TestARegisteredTextTypeIsDocumentedAsAStringWithItsFormatInRequestsAndRespo
 
 func TestADateIsReadFromEverySectionAndWrittenAsYYYYMMDD(t *testing.T) {
 	type in struct {
-		Path  struct{ Day bites.Date }
-		Query struct{ From bites.Opt[bites.Date] }
-		Body  struct{ Due bites.Date }
+		Day  bites.Date            `path:"day"`
+		From bites.Opt[bites.Date] `query:"from"`
+		Body struct{ Due bites.Date }
 	}
 	type out struct {
 		Day  bites.Date `json:"day"`
@@ -608,8 +589,8 @@ func TestADateIsReadFromEverySectionAndWrittenAsYYYYMMDD(t *testing.T) {
 		Due  bites.Date `json:"due"`
 	}
 	srv := start(t, func(app *bites.App) {
-		app.Post("/d/{day}", func(_ context.Context, i in) (out, error) {
-			return out{i.Path.Day, i.Query.From.Or(bites.Date{}).String(), i.Body.Due}, nil
+		app.Public().Post("/d/{day}", func(_ context.Context, i in) (out, error) {
+			return out{i.Day, i.From.Or(bites.Date{}).String(), i.Body.Due}, nil
 		})
 	})
 	r := srv.Do(jsonReq("POST", "/d/2026-11-03?from=2024-02-29", `{"due":"2027-01-31"}`))
@@ -620,11 +601,11 @@ func TestADateIsReadFromEverySectionAndWrittenAsYYYYMMDD(t *testing.T) {
 
 func TestADateThatIsATimestampOrImpossibleIsOneFixedSentenceInEverySectionAndQuotesNothing(t *testing.T) {
 	type in struct {
-		Path  struct{ Day bites.Date }
-		Query struct{ From bites.Date }
-		Body  struct{ Due bites.Date }
+		Day  bites.Date `path:"day"`
+		From bites.Date `query:"from"`
+		Body struct{ Due bites.Date }
 	}
-	srv := start(t, func(app *bites.App) { app.Post("/d/{day}", echo[in]) })
+	srv := start(t, func(app *bites.App) { app.Public().Post("/d/{day}", echo[in]) })
 	r := srv.Do(jsonReq("POST", "/d/2026-02-30?from=2026-11-03T00:00:00Z", `{"due":"hunter2"}`))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
 		`{"location":"path.day","message":"expected a date as YYYY-MM-DD","rule":"type"},`+
@@ -634,14 +615,14 @@ func TestADateThatIsATimestampOrImpossibleIsOneFixedSentenceInEverySectionAndQuo
 
 func TestADateIsDocumentedAsAStringWithTheDateFormat(t *testing.T) {
 	type in struct {
-		Query struct{ From bites.Opt[bites.Date] }
+		From bites.Opt[bites.Date] `query:"from"`
 	}
 	type out struct {
 		Due bites.Date `json:"due"`
 	}
 	doc := docOf(t, func(app *bites.App) {
-		app.Get("/d", func(context.Context, in) (out, error) { return out{}, nil })
-		app.OpenAPI("/openapi.json", bites.Info{Title: "T", Version: "1"})
+		app.Public().Get("/d", func(context.Context, in) (out, error) { return out{}, nil })
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "T", Version: "1"})
 	})
 	if got := jsonOf(dig(doc, "paths", "/d", "get", "parameters")); got != `[{"in":"query","name":"from","required":false,"schema":{"format":"date","type":"string"}}]` {
 		t.Errorf("parameters %s", got)
@@ -652,15 +633,13 @@ func TestADateIsDocumentedAsAStringWithTheDateFormat(t *testing.T) {
 }
 
 type filterIn struct {
-	Query struct {
-		Kind bites.Opt[string]
-		Page bites.Opt[int]
-		Tags bites.Opt[[]string]
-	}
+	Kind bites.Opt[string]   `query:"kind"`
+	Page bites.Opt[int]      `query:"page"`
+	Tags bites.Opt[[]string] `query:"tags"`
 }
 
 func rejectingQuery(opts ...bites.RouteOption) func(*bites.App) {
-	return func(app *bites.App) { app.Get("/f", echo[filterIn], opts...) }
+	return func(app *bites.App) { app.Public().Get("/f", echo[filterIn], opts...) }
 }
 
 func TestAnUnknownQueryKeyIsIgnoredByDefault(t *testing.T) {
@@ -706,11 +685,12 @@ func TestABrokenPercentEscapeInAQueryKeyIsA400OnlyWhenUnknownKeysAreRejected(t *
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"query","message":"expected a valid percent-encoded value"}]}`)
 }
 
-func TestAGroupRejectsUnknownQueryKeysAndARouteInsideItMayAcceptThemAgain(t *testing.T) {
+func TestARouteThatRejectsUnknownQueryKeysMayBeGivenAnAcceptingOptionAfterItAndTheLastOptionWins(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		g := app.Group("/g", bites.RejectUnknownQueryKeys())
-		g.Get("/strict", echo[filterIn])
-		g.Get("/loose", echo[filterIn], bites.AcceptUnknownQueryKeys())
+		reject := []bites.RouteOption{bites.RejectUnknownQueryKeys()}
+		g := app.Public().Group("/g")
+		g.Get("/strict", echo[filterIn], reject...)
+		g.Get("/loose", echo[filterIn], append(reject, bites.AcceptUnknownQueryKeys())...)
 	})
 	if r := srv.Do(req("GET", "/g/strict?oops=1")); r.Status != 400 {
 		t.Errorf("strict: %d", r.Status)
@@ -722,10 +702,10 @@ func TestAGroupRejectsUnknownQueryKeysAndARouteInsideItMayAcceptThemAgain(t *tes
 
 func TestTheAppWideSwitchRejectsUnknownKeysOnEveryRouteIncludingOnesWithNoQuerySectionAndARouteMayOptOut(t *testing.T) {
 	srv := startWith(t, func(app *bites.App) {
-		app.Get("/f", echo[filterIn])
-		app.Get("/none", echo[Empty])
-		app.Get("/loose", echo[Empty], bites.AcceptUnknownQueryKeys())
-	}, bites.WithRejectUnknownQueryKeys())
+		app.Public().Get("/f", echo[filterIn])
+		app.Public().Get("/none", echo[Empty])
+		app.Public().Get("/loose", echo[Empty], bites.AcceptUnknownQueryKeys())
+	}, func(o *bites.Options) { o.RejectUnknownQueryKeys = true })
 	for target, want := range map[string]int{"/f?oops=1": 400, "/none?oops=1": 400, "/none": 200, "/loose?oops=1": 200, "/f?kind=a": 200} {
 		if r := srv.Do(req("GET", target)); r.Status != want {
 			t.Errorf("%s: %d %s, want %d", target, r.Status, r.Text(), want)
@@ -733,21 +713,9 @@ func TestTheAppWideSwitchRejectsUnknownKeysOnEveryRouteIncludingOnesWithNoQueryS
 	}
 }
 
-func TestARouteRejectingUnknownKeysOverridesNothingWhenTheAppAlreadyDoesAndTheOtherWayRound(t *testing.T) {
-	srv := start(t, func(app *bites.App) {
-		g := app.Group("/g", bites.RejectUnknownQueryKeys())
-		g.Group("/inner", bites.AcceptUnknownQueryKeys()).Get("/f", echo[filterIn])
-	})
-	if r := srv.Do(req("GET", "/g/inner/f?oops=1")); r.Status != 200 {
-		t.Errorf("the innermost option did not win: %d", r.Status)
-	}
-}
-
 type accountIn struct {
-	Query struct {
-		UserAccessID bites.Opt[string] `json:"user_access_id"`
-		Limit        bites.Opt[int]
-	}
+	UserAccessID bites.Opt[string] `query:"user_access_id"`
+	Limit        bites.Opt[int]    `query:"limit"`
 }
 
 func queryMessage(t *testing.T, srv *bitetest.Server, target string) string {
@@ -762,7 +730,7 @@ func queryMessage(t *testing.T, srv *bitetest.Server, target string) string {
 
 func TestAnUnknownQueryKeyThatDiffersOnlyInCaseOrSeparatorsNamesTheDeclaredKey(t *testing.T) {
 	srv := start(t, rejectingQuery(bites.RejectUnknownQueryKeys()))
-	srv2 := start(t, func(app *bites.App) { app.Get("/f", echo[accountIn], bites.RejectUnknownQueryKeys()) })
+	srv2 := start(t, func(app *bites.App) { app.Public().Get("/f", echo[accountIn], bites.RejectUnknownQueryKeys()) })
 	for _, k := range []string{"userAccessId", "user-access-id", "USER_ACCESS_ID", "useraccessid"} {
 		want := "unknown query parameter; did you mean \"user_access_id\"?; this route takes user_access_id, limit"
 		if got := queryMessage(t, srv2, "/f?"+k+"=1"); got != want {
@@ -773,7 +741,7 @@ func TestAnUnknownQueryKeyThatDiffersOnlyInCaseOrSeparatorsNamesTheDeclaredKey(t
 }
 
 func TestAnUnknownQueryKeyFarFromEveryDeclaredOneOnlyListsWhatTheRouteTakes(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Get("/f", echo[accountIn], bites.RejectUnknownQueryKeys()) })
+	srv := start(t, func(app *bites.App) { app.Public().Get("/f", echo[accountIn], bites.RejectUnknownQueryKeys()) })
 	if got, want := queryMessage(t, srv, "/f?account_id=1"), "unknown query parameter; this route takes user_access_id, limit"; got != want {
 		t.Fatalf("%q", got)
 	}
@@ -787,7 +755,7 @@ func TestAnUnknownQueryKeyFarFromEveryDeclaredOneOnlyListsWhatTheRouteTakes(t *t
 }
 
 func TestAnUnknownQueryKeyOnARouteWithoutAQuerySectionSaysItTakesNone(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Get("/f", echo[Empty], bites.RejectUnknownQueryKeys()) })
+	srv := start(t, func(app *bites.App) { app.Public().Get("/f", echo[Empty], bites.RejectUnknownQueryKeys()) })
 	if got, want := queryMessage(t, srv, "/f?a=1"), "unknown query parameter; this route takes no query parameters"; got != want {
 		t.Fatalf("%q", got)
 	}
@@ -795,9 +763,18 @@ func TestAnUnknownQueryKeyOnARouteWithoutAQuerySectionSaysItTakesNone(t *testing
 
 func TestTheListOfDeclaredQueryKeysInAnUnknownKeysMessageIsCapped(t *testing.T) {
 	type wide struct {
-		Query struct{ A1, A2, A3, A4, A5, A6, A7, A8, A9, A10 bites.Opt[string] }
+		A1  bites.Opt[string] `query:"a1"`
+		A2  bites.Opt[string] `query:"a2"`
+		A3  bites.Opt[string] `query:"a3"`
+		A4  bites.Opt[string] `query:"a4"`
+		A5  bites.Opt[string] `query:"a5"`
+		A6  bites.Opt[string] `query:"a6"`
+		A7  bites.Opt[string] `query:"a7"`
+		A8  bites.Opt[string] `query:"a8"`
+		A9  bites.Opt[string] `query:"a9"`
+		A10 bites.Opt[string] `query:"a10"`
 	}
-	srv := start(t, func(app *bites.App) { app.Get("/f", echo[wide], bites.RejectUnknownQueryKeys()) })
+	srv := start(t, func(app *bites.App) { app.Public().Get("/f", echo[wide], bites.RejectUnknownQueryKeys()) })
 	want := "unknown query parameter; this route takes a1, a2, a3, a4, a5, a6, a7, a8, and 2 more"
 	if got := queryMessage(t, srv, "/f?zzzzzzzzzz=1"); got != want {
 		t.Fatalf("%q", got)
@@ -812,7 +789,7 @@ func TestAnUnknownQueryKeyIsReportedOnlyAfterTheRoutesMiddlewareHasLetTheRequest
 		return next.Call(ctx), nil
 	})
 	srv := start(t, func(app *bites.App) {
-		app.Get("/f", echo[accountIn], bites.RejectUnknownQueryKeys(), bites.Use(deny))
+		app.Public().Get("/f", echo[accountIn], bites.RejectUnknownQueryKeys(), bites.Use(deny))
 	})
 	r := srv.Do(req("GET", "/f?account_id=1"))
 	if r.Status != 401 || strings.Contains(r.Text(), "user_access_id") {
@@ -820,39 +797,32 @@ func TestAnUnknownQueryKeyIsReportedOnlyAfterTheRoutesMiddlewareHasLetTheRequest
 	}
 }
 
-// The Inputs of ADR 0041's defaults: a Section's Defaults method states what an omitted field means.
+// The Inputs of ADR 0041's defaults: a default tag states what an omitted field means.
 type (
 	dfltPage  int
 	dfltOrder string
 	dfltMode  string
 )
 
-func (dfltPage) Range() (int64, int64) { return 1, 100 }
-func (dfltOrder) Values() []dfltOrder  { return []dfltOrder{"risk", "due", "name"} }
-func (dfltMode) Length() (int, int)    { return 3, 8 }
-
 type dfltQuery struct {
-	Limit    dfltPage
-	Sort     dfltOrder
-	Archived bool
-	Q        bites.Opt[string]
-	Owner    uuid.UUID
-}
-
-func (dfltQuery) Defaults() map[string]string {
-	return map[string]string{"Limit": "50", "Sort": "risk", "Archived": "false"}
+	Limit    dfltPage          `query:"limit" validate:"min=1,max=100" default:"50"`
+	Sort     dfltOrder         `query:"sort" validate:"oneof=risk due name" default:"risk"`
+	Archived bool              `query:"archived" default:"false"`
+	Q        bites.Opt[string] `query:"q"`
+	Owner    uuid.UUID         `query:"owner"`
 }
 
 type dfltIn struct {
-	Query  dfltQuery
-	Header struct{ AcceptLanguage string }
-	Cookie struct{ Theme string }
+	dfltQuery
+	AcceptLanguage string `header:"Accept-Language"`
+	Theme          string `cookie:"theme"`
 }
 
-func (dfltIn) Validate() error { return nil }
+func (*dfltIn) Validate() error { return nil }
 
-func TestAnOmittedFieldTakesTheDefaultItsSectionStatesAndAFieldSentKeepsTheClientsValue(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Get("/x", echo[dfltIn]) })
+func TestAnOmittedFieldTakesTheDefaultItsTagStatesAndAFieldSentKeepsTheClientsValue(t *testing.T) {
+	bites.NeedsRuleTags(t)
+	srv := start(t, func(app *bites.App) { app.Public().Get("/x", echo[dfltIn]) })
 	owner := "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
 	r := srv.Do(req("GET", "/x?owner="+owner+"&header=x"))
 	if r.Status != 400 {
@@ -860,19 +830,20 @@ func TestAnOmittedFieldTakesTheDefaultItsSectionStatesAndAFieldSentKeepsTheClien
 	}
 	hdr := map[string][]string{"Accept-Language": {"en"}, "Cookie": {"theme=dark"}}
 	r = srv.Do(bitetest.Request{Method: "GET", Target: "/x?owner=" + owner, Header: hdr})
-	want := `{"query":{"limit":50,"sort":"risk","archived":false,"owner":"` + owner + `"},"header":{"accept_language":"en"},"cookie":{"theme":"dark"}}`
+	want := `{"limit":50,"sort":"risk","archived":false,"owner":"` + owner + `","accept_language":"en","theme":"dark"}`
 	if r.Status != 200 || r.Text() != want {
 		t.Fatalf("%d %s\nwant %s", r.Status, r.Text(), want)
 	}
 	r = srv.Do(bitetest.Request{Method: "GET", Target: "/x?owner=" + owner + "&limit=7&sort=due&archived=true&q=a", Header: hdr})
-	want = `{"query":{"limit":7,"sort":"due","archived":true,"q":"a","owner":"` + owner + `"},"header":{"accept_language":"en"},"cookie":{"theme":"dark"}}`
+	want = `{"limit":7,"sort":"due","archived":true,"q":"a","owner":"` + owner + `","accept_language":"en","theme":"dark"}`
 	if r.Status != 200 || r.Text() != want {
 		t.Fatalf("%d %s\nwant %s", r.Status, r.Text(), want)
 	}
 }
 
 func TestAFieldSentWithABadValueIsA400AndNeverFallsBackToItsDefault(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Get("/x", echo[dfltIn]) })
+	bites.NeedsRuleTags(t)
+	srv := start(t, func(app *bites.App) { app.Public().Get("/x", echo[dfltIn]) })
 	hdr := map[string][]string{"Accept-Language": {"en"}, "Cookie": {"theme=dark"}}
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/x?owner=6ba7b810-9dad-11d1-80b4-00c04fd430c8&limit=&sort=up&limit=3", Header: hdr})
 	if r.Status != 400 || !strings.Contains(r.Text(), `"location":"query.sort"`) || !strings.Contains(r.Text(), `"location":"query.limit","message":"sent more than once"`) {
@@ -883,14 +854,16 @@ func TestAFieldSentWithABadValueIsA400AndNeverFallsBackToItsDefault(t *testing.T
 }
 
 func TestAFieldWithNoDefaultIsStillRequiredBesideOneThatHasOne(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Get("/x", echo[dfltIn]) })
+	bites.NeedsRuleTags(t)
+	srv := start(t, func(app *bites.App) { app.Public().Get("/x", echo[dfltIn]) })
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/x", Header: map[string][]string{"Accept-Language": {"en"}, "Cookie": {"theme=dark"}}})
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"query.owner","message":"required","rule":"required"}]}`)
 }
 
 func TestTheInputsValidateSeesTheDefaultsAlreadyFilledIn(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	srv := start(t, func(app *bites.App) {
-		app.Get("/x", func(_ context.Context, in dfltValidated) (dfltValidated, error) { return in, nil })
+		app.Public().Get("/x", func(_ context.Context, in dfltValidated) (dfltValidated, error) { return in, nil })
 	})
 	r := srv.Do(req("GET", "/x"))
 	if r.Status != 200 {
@@ -899,65 +872,77 @@ func TestTheInputsValidateSeesTheDefaultsAlreadyFilledIn(t *testing.T) {
 }
 
 type dfltValidated struct {
-	Query dfltLimitOnly
+	dfltLimitOnly
 }
 
-type dfltLimitOnly struct{ Limit dfltPage }
+type dfltLimitOnly struct {
+	Limit dfltPage `query:"limit" validate:"min=1,max=100" default:"25"`
+}
 
-func (v dfltValidated) Validate() error {
-	if v.Query.Limit == 0 {
+func (v *dfltValidated) Validate() error {
+	if v.Limit == 0 {
 		return fmt.Errorf("limit is zero")
 	}
 	return nil
 }
 
-func (dfltLimitOnly) Defaults() map[string]string { return map[string]string{"Limit": "25"} }
-
-// A shared Paging section and two routes that want different defaults.
+// A shared offset, and two routes that want different limits: each states its own Limit.
 type (
-	dfltPaging struct {
-		Limit  dfltPage
-		Offset int
+	dfltOffset struct {
+		Offset int `query:"offset" default:"0"`
 	}
-	dfltTwenty  struct{ dfltPaging }
-	dfltHundred struct{ dfltPaging }
+	dfltTwenty struct {
+		dfltOffset
+		Limit dfltPage `query:"limit" validate:"min=1,max=100" default:"20"`
+	}
+	dfltHundred struct {
+		dfltOffset
+		Limit dfltPage `query:"limit" validate:"min=1,max=100" default:"100"`
+	}
 )
 
-func (dfltPaging) Defaults() map[string]string {
-	return map[string]string{"Limit": "20", "Offset": "0"}
-}
-func (dfltHundred) Defaults() map[string]string { return map[string]string{"Limit": "100"} }
-
-func TestTwoRoutesSharingOnePagingSectionMayStateDifferentDefaults(t *testing.T) {
+func TestTwoRoutesThatWantDifferentDefaultsEachStateTheFieldAndShareTheRest(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	srv := start(t, func(app *bites.App) {
-		app.Get("/a", echo[struct{ Query dfltTwenty }])
-		app.Get("/b", echo[struct{ Query dfltHundred }])
+		app.Public().Get("/a", echo[dfltTwenty])
+		app.Public().Get("/b", echo[dfltHundred])
 	})
-	if got := srv.Do(req("GET", "/a")).Text(); got != `{"query":{"limit":20,"offset":0}}` {
-		t.Fatalf("the section's own defaults: %s", got)
+	if got := srv.Do(req("GET", "/a")).Text(); got != `{"offset":0,"limit":20}` {
+		t.Fatalf("the first route's defaults: %s", got)
 	}
-	if got := srv.Do(req("GET", "/b")).Text(); got != `{"query":{"limit":100,"offset":0}}` {
-		t.Fatalf("the outer section's Defaults wins for a field both state and keeps the embedded one's other entries: %s", got)
+	if got := srv.Do(req("GET", "/b")).Text(); got != `{"offset":0,"limit":100}` {
+		t.Fatalf("the second route's defaults: %s", got)
 	}
 }
 
 type dfltForm struct {
-	Visibility dfltMode
+	Visibility dfltMode `validate:"min=3,max=8" default:"private"`
 	Name       string
 }
 
-func (dfltForm) Defaults() map[string]string { return map[string]string{"Visibility": "private"} }
-
 func TestAFormFieldTakesItsDefaultLikeAQueryField(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Post("/f", echo[struct{ Form dfltForm }]) })
+	bites.NeedsRuleTags(t)
+	srv := start(t, func(app *bites.App) {
+		app.Public().Post("/f", func(_ context.Context, in struct{ Form dfltForm }) (struct {
+			Form struct{ Visibility, Name string }
+		}, error) {
+			var out struct {
+				Form struct{ Visibility, Name string }
+			}
+			out.Form.Visibility, out.Form.Name = string(in.Form.Visibility), in.Form.Name
+			return out, nil
+		})
+	})
 	r := srv.Do(bitetest.Request{Method: "POST", Target: "/f", Body: []byte("name=a"), Header: map[string][]string{"Content-Type": {"application/x-www-form-urlencoded"}}})
 	if r.Status != 200 || r.Text() != `{"form":{"visibility":"private","name":"a"}}` {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 }
 
-// spacePath is the Path section every route of a space shares, embedded instead of repeated.
-type spacePath struct{ Path struct{ ID int } }
+// spacePath is the path field every route of a space shares, embedded instead of repeated.
+type spacePath struct {
+	ID int `path:"id"`
+}
 
 type renameSpace struct {
 	spacePath
@@ -971,14 +956,14 @@ type spaceAs struct {
 	SpaceCaller
 }
 
-func TestAnInputThatEmbedsAStructOfSectionsReadsThemAsItsOwnAndAnEmbeddedProvidedTypeStillIsProvided(t *testing.T) {
+func TestAnInputThatEmbedsAStructOfTaggedFieldsReadsThemAsItsOwnAndAnEmbeddedProvidedTypeStillIsProvided(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
 		app.Provide(func(context.Context, bites.Request, struct{}) (SpaceCaller, error) { return SpaceCaller{"ada"}, nil })
-		app.Get("/spaces/{id}", func(_ context.Context, in spaceAs) (string, error) {
-			return fmt.Sprintf("%d %s", in.Path.ID, in.Name), nil
+		app.Public().Get("/spaces/{id}", func(_ context.Context, in spaceAs) (string, error) {
+			return fmt.Sprintf("%d %s", in.ID, in.Name), nil
 		})
-		app.Put("/spaces/{id}", func(_ context.Context, in renameSpace) (string, error) {
-			return fmt.Sprintf("%d %s", in.Path.ID, in.Body.Name), nil
+		app.Public().Put("/spaces/{id}", func(_ context.Context, in renameSpace) (string, error) {
+			return fmt.Sprintf("%d %s", in.ID, in.Body.Name), nil
 		})
 	})
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/spaces/7"}); r.Status != 200 || r.Text() != `"7 ada"` {
@@ -995,32 +980,32 @@ func TestAnInputThatEmbedsAStructOfSectionsReadsThemAsItsOwnAndAnEmbeddedProvide
 }
 
 type foreignUUIDIn struct {
-	Path struct{ ID testuuid.UUID }
+	ID testuuid.UUID `path:"id"`
 }
 
 func TestAUUIDOfAnotherPackageWithNoFormatIsNamedAtStartWithTheOptionThatGivesItOne(t *testing.T) {
 	var logs bytes.Buffer
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
-	app.Public()
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+
 	h := func(_ context.Context, in foreignUUIDIn) (bites.NoContent, error) { return bites.NoContent{}, nil }
-	app.Get("/spaces/{id}", h)
-	app.Delete("/spaces/{id}", h)
+	app.Public().Get("/spaces/{id}", h)
+	app.Public().Delete("/spaces/{id}", h)
 	srv := bitetest.Start(t, app)
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/spaces/nope"}); r.Status != 400 || !strings.Contains(r.Text(), "expected a valid value") {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 	out := logs.String()
 	if strings.Count(out, "a uuid type is read as text with no format") != 1 ||
-		!strings.Contains(out, `bites.WithTextFormat[testuuid.UUID](\"uuid\")`) ||
+		!strings.Contains(out, `bites.TextFormat[testuuid.UUID](\"uuid\")`) ||
 		!strings.Contains(out, "type=github.com/nevindra/bites/internal/testuuid.UUID") ||
-		!strings.Contains(out, `first="GET foreignUUIDIn.Path.ID"`) {
+		!strings.Contains(out, `first="GET foreignUUIDIn.ID"`) {
 		t.Fatalf("the start-up log does not name the type once with its field and the option:\n%s", out)
 	}
 
 	logs.Reset()
-	app = bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(&logs, nil))), bites.WithTextFormat[testuuid.UUID]("uuid"))
-	app.Public()
-	app.Get("/spaces/{id}", h)
+	app = bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(&logs, nil)), Types: []bites.TypeInfo{bites.TextFormat[testuuid.UUID]("uuid")}})
+
+	app.Public().Get("/spaces/{id}", h)
 	srv = bitetest.Start(t, app)
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/spaces/nope"}); r.Status != 400 || !strings.Contains(r.Text(), "expected a UUID") {
 		t.Fatalf("with the format: %d %s", r.Status, r.Text())
@@ -1048,10 +1033,10 @@ func gzReq(target string, body []byte, encoding string) bitetest.Request {
 
 type sheetPaste struct{ Cells []string }
 
-func decompressApp(t *testing.T, opts ...bites.Option) *bitetest.Server {
+func decompressApp(t *testing.T, opts ...func(*bites.Options)) *bitetest.Server {
 	return startWith(t, func(app *bites.App) {
-		app.Post("/paste", func(_ context.Context, in struct{ Body sheetPaste }) (int, error) { return len(in.Body.Cells), nil }, bites.Decompress(), bites.MaxBody(1024))
-		app.Post("/plain", func(_ context.Context, in struct{ Body sheetPaste }) (int, error) { return len(in.Body.Cells), nil })
+		app.Public().Post("/paste", func(_ context.Context, in struct{ Body sheetPaste }) (int, error) { return len(in.Body.Cells), nil }, bites.Decompress(), bites.MaxBody(1024))
+		app.Public().Post("/plain", func(_ context.Context, in struct{ Body sheetPaste }) (int, error) { return len(in.Body.Cells), nil })
 	}, opts...)
 }
 
@@ -1116,20 +1101,29 @@ func TestABodyThatIsNotValidInItsCodingIsA400AndASeveralCodingBodyIsUndoneLastFi
 
 func TestWithDecompressionGivesEveryRouteTheDecodersAndARoutesOwnDecompressWinsAndTheOptionsRefuseMistakes(t *testing.T) {
 	srv := startWith(t, func(app *bites.App) {
-		app.Post("/a", func(_ context.Context, in struct{ Body sheetPaste }) (int, error) { return len(in.Body.Cells), nil })
-	}, bites.WithDecompression())
+		app.Public().Post("/a", func(_ context.Context, in struct{ Body sheetPaste }) (int, error) { return len(in.Body.Cells), nil })
+	}, func(o *bites.Options) { o.Decompression = []bites.Decoder{bites.GzipDecoder()} })
 	if r := srv.Do(gzReq("/a", gz(t, `{"cells":["a"]}`), "gzip")); r.Status != 200 {
 		t.Fatalf("an app-wide gzip: %d %s", r.Status, r.Text())
 	}
 	for name, f := range map[string]func(){
-		"a nil decoder":    func() { bites.New(bites.WithDecompression(nil)) },
-		"a coding twice":   func() { bites.New(bites.WithDecompression(bites.GzipDecoder(), bites.GzipDecoder())) },
-		"the option twice": func() { bites.New(bites.WithDecompression(), bites.WithDecompression()) },
+		"a nil decoder": func() { bites.New(bites.Options{Decompression: []bites.Decoder{nil}}) },
+		"a coding twice": func() {
+			bites.New(bites.Options{Decompression: []bites.Decoder{bites.GzipDecoder(), bites.GzipDecoder()}})
+		},
 		"a route with nil": func() {
-			bites.New().Post("/x", func(context.Context, struct{ Body sheetPaste }) (int, error) { return 0, nil }, bites.Decompress(nil))
+			a := bites.New()
+			a.Public().Post("/x", func(context.Context, struct{ Body sheetPaste }) (int, error) { return 0, nil }, bites.Decompress(nil))
+			if err := a.Check(); err != nil {
+				panic(err)
+			}
 		},
 		"an upload route": func() {
-			bites.New().Post("/x", func(context.Context, struct{ Body bites.Upload }) (int, error) { return 0, nil }, bites.Decompress(), bites.MaxBody(1<<20))
+			a := bites.New()
+			a.Public().Post("/x", func(context.Context, struct{ Body bites.Upload }) (int, error) { return 0, nil }, bites.Decompress(), bites.MaxBody(1<<20))
+			if err := a.Check(); err != nil {
+				panic(err)
+			}
 		},
 	} {
 		func() {

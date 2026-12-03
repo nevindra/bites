@@ -23,11 +23,11 @@ type Rooms struct {
 	byID map[int64]Room
 }
 
-type GetRoom struct{ Path struct{ ID int64 } }
+type GetRoom struct{ ID int64 `path:"id"` }
 
 func (s *Rooms) Get(ctx context.Context, in GetRoom) (bites.OK[Room], error) {
 	s.mu.Lock()
-	r, ok := s.byID[in.Path.ID]
+	r, ok := s.byID[in.ID]
 	s.mu.Unlock()
 	if !ok {
 		return bites.OK[Room]{}, bites.NotFound("no such room")
@@ -86,24 +86,24 @@ A body that changes on every encode, such as one with a server time in it, gets 
 
 ## Refusing a write to a version the client has not seen
 
-**Put an [`IfMatch`](../reference/input.md#ifmatch) in the write's Header section, and call `Check` with the record's current version before the write.** A client that GETs a record, and PUTs it back with the `ETag` it received as `If-Match`, can change only what it read: if someone else changed the record in between, the client gets a 412 and nothing is written.
+**Put an [`IfMatch`](../reference/input.md#ifmatch) in the write's Input as a `header:"If-Match"` field, and call `Check` with the record's current version before the write.** A client that GETs a record, and PUTs it back with the `ETag` it received as `If-Match`, can change only what it read: if someone else changed the record in between, the client gets a 412 and nothing is written.
 
 <!-- compiles: decls -->
 ```go
 type UpdateRoom struct {
-	Path   struct{ ID int64 }
-	Header struct{ IfMatch bites.IfMatch }
-	Body   struct{ Name bites.NonEmpty }
+	ID int64 `path:"id"`
+	IfMatch bites.IfMatch `header:"If-Match"`
+	Body   struct{ Name string `validate:"min=1"` }
 }
 
 func (s *Rooms) Update(ctx context.Context, in UpdateRoom) (bites.OK[Room], error) {
 	s.mu.Lock() // the check and the write are one step under the lock
 	defer s.mu.Unlock()
-	cur, ok := s.byID[in.Path.ID]
+	cur, ok := s.byID[in.ID]
 	if !ok {
 		return bites.OK[Room]{}, bites.NotFound("no such room") // before the check
 	}
-	if err := in.Header.IfMatch.Check(strconv.FormatInt(cur.Version, 10)); err != nil {
+	if err := in.IfMatch.Check(strconv.FormatInt(cur.Version, 10)); err != nil {
 		return bites.OK[Room]{}, err // a 428 with no If-Match, a 412 with a stale one
 	}
 	cur.Name, cur.Version = string(in.Body.Name), cur.Version+1
@@ -153,12 +153,12 @@ if err == nil && n == 0 {
 func (s *Rooms) Touch(ctx context.Context, in UpdateRoom) (bites.NoContent, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cur, ok := s.byID[in.Path.ID]
+	cur, ok := s.byID[in.ID]
 	if !ok {
 		return bites.NoContent{}, bites.NotFound("no such room")
 	}
-	if in.Header.IfMatch.Present() {
-		if err := in.Header.IfMatch.Check(strconv.FormatInt(cur.Version, 10)); err != nil {
+	if in.IfMatch.Present() {
+		if err := in.IfMatch.Check(strconv.FormatInt(cur.Version, 10)); err != nil {
 			return bites.NoContent{}, err
 		}
 	}
@@ -172,13 +172,13 @@ func (s *Rooms) Touch(ctx context.Context, in UpdateRoom) (bites.NoContent, erro
 
 ## Behind gzip and a proxy
 
-**Compression and proxies weaken a strong tag, and `Check` accepts it.** With `WithGzip` the answer carries `W/"3"` for the strong tag `"3"`, and the client sends back `W/"3"`; `Check` ignores `W/`, so the write is accepted, and a proxy that strips the `W/` is accepted too. That departs from RFC 9110's strong comparison for `If-Match` on purpose, because the tag here names a version of a record and not its bytes ([ADR 0089](../adr/0089-an-answer-carries-a-validator-and-a-write-checks-the-version-it-read.md)). A file is different: a [`File`](./files.md#revalidation-etag-304-and-412) keeps the strong comparison.
+**Compression and proxies weaken a strong tag, and `Check` accepts it.** With `Options.Compression` the answer carries `W/"3"` for the strong tag `"3"`, and the client sends back `W/"3"`; `Check` ignores `W/`, so the write is accepted, and a proxy that strips the `W/` is accepted too. That departs from RFC 9110's strong comparison for `If-Match` on purpose, because the tag here names a version of a record and not its bytes ([ADR 0089](../adr/0089-an-answer-carries-a-validator-and-a-write-checks-the-version-it-read.md)). A file is different: a [`File`](./files.md#revalidation-etag-304-and-412) keeps the strong comparison.
 
 ## What the document says and what Registration refuses
 
 **The API document states what the types say.** An `OK`, a `Created` and an `Accepted` state an optional `ETag` header on their success status (the zero `ETag` sends none), and a GET or HEAD route that may answer an `OK` a 304 that carries it. A `Created` with an `ETag` is a 201 with the tag and never a 304, since it answers a write. An `IfMatch` field is an optional `If-Match` header parameter, and the route has the 412 and 428 that `Check` answers.
 
-Registration refuses an `IfMatch` outside a Header section, one that is not named `IfMatch`, an `Opt[IfMatch]` (a zero `IfMatch` is already absent) and a list of `IfMatch`. The fields of an `ETag` are not exported, so a tag is made only by `ETagOf`, `WeakETagOf` or `ETagOfBody`. A version that cannot be in a tag (empty, over 128 bytes, a quote, a space) and an `ETag` in the `Header` of an `OK`, a `Created` or an `Accepted` are each a logged 500 that names what to change.
+Registration refuses an `IfMatch` outside a `header` field, one that is not tagged `header:"If-Match"`, an `Opt[IfMatch]` (a zero `IfMatch` is already absent) and a list of `IfMatch`. The fields of an `ETag` are not exported, so a tag is made only by `ETagOf`, `WeakETagOf` or `ETagOfBody`. A version that cannot be in a tag (empty, over 128 bytes, a quote, a space) and an `ETag` in the `Header` of an `OK`, a `Created` or an `Accepted` are each a logged 500 that names what to change.
 
 ## Testing a write
 
@@ -190,8 +190,8 @@ func TestTheSecondEditorIsRefused(t *testing.T) {
 	rooms := &Rooms{byID: map[int64]Room{7: {ID: 7, Name: "lobby", Version: 1}}}
 	app := bites.New()
 	app.Public() // a test of the answers, not of who may call
-	app.Get("/rooms/{id}", rooms.Get)
-	app.Put("/rooms/{id}", rooms.Update)
+	app.Public().Get("/rooms/{id}", rooms.Get)
+	app.Public().Put("/rooms/{id}", rooms.Update)
 	srv := bitetest.Start(t, app)
 	a := srv.Do(bitetest.Request{Method: "GET", Target: "/rooms/7"})
 	b := srv.Do(bitetest.Request{Method: "GET", Target: "/rooms/7"})

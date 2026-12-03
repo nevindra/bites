@@ -22,6 +22,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/internal/servehook"
 	"github.com/nevindra/bites/modules/jwt"
 )
 
@@ -456,11 +457,11 @@ type meInput struct {
 
 func meApp(t *testing.T, ks jwt.KeySource, c *clk) *bitetest.Server {
 	t.Helper()
-	app := bites.New(bites.WithClock(c), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	v := jwt.New[claims](jwt.Config{Keys: ks, Clock: app.Clock()})
+	app := bites.New(bites.Options{Clock: c, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	v := jwt.New[claims](jwt.Config{Keys: ks, Clock: servehook.Clock(app).(bites.Clock)})
 	app.Provide(bites.BearerAuth(v.Verify))
-	app.Get("/me", func(_ context.Context, in meInput) (claims, error) { return in.Claims, nil })
+	app.Public().Get("/me", func(_ context.Context, in meInput) (claims, error) { return in.Claims, nil })
 	return bitetest.Start(t, app)
 }
 

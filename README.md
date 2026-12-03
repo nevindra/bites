@@ -71,7 +71,7 @@ bites is also a library you use without the generator. `go get github.com/nevind
 package main
 
 type GetUser struct {
-	Path struct{ ID int64 }
+	ID int64 `path:"id"`
 }
 
 type User struct {
@@ -80,7 +80,7 @@ type User struct {
 }
 
 func getUser(ctx context.Context, in GetUser) (User, error) {
-	if in.Path.ID != 1 {
+	if in.ID != 1 {
 		return User{}, bites.NotFound("no such user")
 	}
 	return User{ID: 1, Name: "Ada"}, nil
@@ -88,11 +88,11 @@ func getUser(ctx context.Context, in GetUser) (User, error) {
 
 func main() {
 	app := bites.New()
-	app.Get("/users/{id}", getUser, bites.Public())
+	app.Public().Get("/users/{id}", getUser)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := app.Run(ctx, 20*time.Second, func() error { return app.Listen(":8080") }); err != nil {
+	if err := app.ListenAndServe(ctx, ":8080"); err != nil {
 		log.Fatal(err)
 	}
 }
@@ -109,7 +109,7 @@ Content-Type: application/problem+json
 {"title":"Bad Request","status":400,"errors":[{"location":"path.id","message":"expected an integer"}]}
 ```
 
-`bites.Public()` says anyone may call the route; a route that says neither `Public()` nor who may call it (`bites.Policy(fn)`) is refused, like any other mistake. A route that cannot work never starts:
+`app.Public()` says anyone may call the routes added to it, and `app.Require(bites.Allow(fn))` says who may; the App has no route methods, so a route that says neither does not compile. A route that cannot work never starts, and `ListenAndServe` returns every such mistake at once:
 
 ```text
 panic: GET /users/{id}: the pattern has {id}, but GetUser.Path has no field for it
@@ -122,7 +122,7 @@ More in [Getting started](docs/guide/getting-started.md), which also says how to
 
 - **One source of truth.** The handler's types are the route, the decoder, the validation, the API document and the TypeScript client. No struct tag to keep in step, no spec file beside the code.
 - **Mistakes never reach production.** A route whose types cannot work panics at start-up with the route, the field and the line, and a message that says what to change. A misspelled SQL column stops the start too, since every statement is checked against Postgres first.
-- **Denied by default.** Every route states the policy that decides who may call it, or that it is `Public()`; a route that states neither does not start.
+- **Denied by default.** Every route is added to a Router from `app.Require(policy)` or `app.Public()`, so a route that states neither does not compile.
 - **Errors a client can act on.** Every error answer is `application/problem+json` listing each field the client got wrong by its wire name (`path.id`, `body.items[2].qty`).
 - **Fast without tricks.** Its own HTTP/1.1 engine, 2 allocations for a typed JSON request and under 1 KB per idle connection, each held by a test.
 - **No dependencies in the core.** The core imports the standard library only; anything that needs a driver or an SDK is a module with its own `go.mod`.
@@ -138,7 +138,7 @@ bites is designed so an agent that sees only the signatures, the doc comments an
 ## Features
 
 **HTTP**
-- **Typed handlers**: `func(ctx, Input) (Output, error)`, with `Path`, `Query`, `Header`, `Cookie` and `Body` sections and no struct tags
+- **Typed handlers**: `func(ctx, Input) (Output, error)`, whose fields say where each value comes from (`path:"id"`, `query:"page"`, `header:"X-Token"`, `cookie:"session"`, a field named `Body` or `Form`) and what it must hold (`validate:"min=1"`)
 - **Validation** as a method on the type and a few constraint types; uploads checked by their content, not the client's word
 - **OpenAPI 3.1** from the same types, with descriptions from doc comments, and a typed TypeScript client from `bites ts`
 - **Typed links**: a route method returns a `Route` whose URL is built from its own Input, signed with an expiry when it must not be forged
@@ -169,7 +169,7 @@ bites is designed so an agent that sees only the signatures, the doc comments an
 | | Gin, Echo, Fiber | Huma, Fuego | bites |
 |---|---|---|---|
 | Handler | `func(c Context)` reading the request | typed function | typed function |
-| Input | bound with struct tags inside the handler | struct tags | sections of the Input type, no tags |
+| Input | bound with struct tags inside the handler | struct tags | a flat Input type, one source tag and rule tags a field |
 | API document | a separate tool (comments or a spec) | generated | generated, plus a TypeScript client |
 | A mistake in the types | found by a request | some caught at start-up | refused at start-up, each with a test of its message |
 | A route nobody guarded | open | open | does not start |

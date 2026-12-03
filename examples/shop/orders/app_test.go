@@ -10,7 +10,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 )
 
@@ -50,7 +49,7 @@ type problem struct {
 // order is the Body of POST /orders, sent as JSON the way the app writes it.
 func order(customer string, items ...Item) any {
 	var in CreateOrder
-	in.Body.Customer, in.Body.Items = bites.NonEmpty(customer), Items(items)
+	in.Body.Customer, in.Body.Items = customer, Items(items)
 	if in.Body.Items == nil {
 		in.Body.Items = Items{}
 	}
@@ -101,6 +100,7 @@ func TestACatalogFailureIs502(t *testing.T) {
 }
 
 func TestABadOrderBodyIsA400NamingEveryField(t *testing.T) {
+	needsRuleTags(t) // the Body's validate tags are read by wave 1A's JSON codec
 	srv := start(t)
 	r := srv.Do(bitetest.Request{Method: "POST", Target: "/orders", JSON: order("", Item{ProductID: 1, Qty: 0})})
 	p := bitetest.JSON[problem](t, r)

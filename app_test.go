@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"math/big"
 	"net"
@@ -28,8 +29,8 @@ import (
 )
 
 type GetUser struct {
-	Path  struct{ ID int64 }
-	Query struct{ Expand bites.Opt[bool] }
+	ID     int64           `path:"id"`
+	Expand bites.Opt[bool] `query:"expand"`
 }
 
 type User struct {
@@ -39,7 +40,7 @@ type User struct {
 }
 
 func getUser(_ context.Context, in GetUser) (User, error) {
-	return User{ID: in.Path.ID, Name: "Ada", Expand: in.Query.Expand.Or(false)}, nil
+	return User{ID: in.ID, Name: "Ada", Expand: in.Expand.Or(false)}, nil
 }
 
 func start(t *testing.T, register func(app *bites.App)) *bitetest.Server {
@@ -65,24 +66,36 @@ func (l *logBuf) String() string {
 }
 
 // startWith serves an app whose log lines go to a buffer the test can read, with extra options.
-func startWith(t *testing.T, register func(app *bites.App), opts ...bites.Option) *bitetest.Server {
+// serveUnix serves app on a Unix socket at path made with perm, until the app stops.
+func serveUnix(app *bites.App, path string, perm fs.FileMode, opts ...bites.ListenOption) error {
+	ln, err := bites.ListenUnix(path, perm)
+	if err != nil {
+		return err
+	}
+	return app.Serve(context.Background(), ln, opts...)
+}
+
+func startWith(t *testing.T, register func(app *bites.App), opts ...func(*bites.Options)) *bitetest.Server {
 	t.Helper()
 	srv, _ := startLogged(t, register, opts...)
 	return srv
 }
 
-func startLogged(t *testing.T, register func(app *bites.App), opts ...bites.Option) (*bitetest.Server, *logBuf) {
+func startLogged(t *testing.T, register func(app *bites.App), opts ...func(*bites.Options)) (*bitetest.Server, *logBuf) {
 	t.Helper()
 	lb := &logBuf{}
-	all := append([]bites.Option{bites.WithClock(bitetest.NewClock()), bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil)))}, opts...)
-	app := bites.New(all...)
-	app.Public()
+	o := bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(lb, nil))}
+	for _, f := range opts {
+		f(&o)
+	}
+	app := bites.New(o)
+
 	register(app)
 	return bitetest.Start(t, app), lb
 }
 
 func TestAPlainValueIsA200WithItsJSON(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Get("/users/{id}", getUser) })
+	srv := start(t, func(app *bites.App) { app.Public().Get("/users/{id}", getUser) })
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/users/42?expand=true"})
 	if r.Status != 200 || r.Get("content-type") != "application/json" {
 		t.Fatalf("%d %v", r.Status, r.Header)
@@ -93,7 +106,7 @@ func TestAPlainValueIsA200WithItsJSON(t *testing.T) {
 }
 
 func TestAPathParamThatIsNotANumberIsA400NamingPathID(t *testing.T) {
-	srv := start(t, func(app *bites.App) { app.Get("/users/{id}", getUser) })
+	srv := start(t, func(app *bites.App) { app.Public().Get("/users/{id}", getUser) })
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/users/abc"})
 	want := `{"title":"Bad Request","status":400,"errors":[{"location":"path.id","message":"expected an integer","rule":"type"}]}`
 	if r.Status != 400 || r.Get("content-type") != "application/problem+json" || r.Text() != want {
@@ -128,15 +141,15 @@ func tlsConfigs(t *testing.T) (server, client *tls.Config) {
 
 func TestAnAppServesTypedRoutesOverTLSOnALoopbackListenerAndShutsDown(t *testing.T) {
 	scfg, ccfg := tlsConfigs(t)
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	app.Get("/users/{id}", getUser)
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	app.Public().Get("/users/{id}", getUser)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Skip(err)
 	}
 	done := make(chan error, 1)
-	go func() { done <- app.ServeTLS(ln, scfg) }()
+	go func() { done <- app.Serve(context.Background(), ln, bites.TLS(scfg)) }()
 
 	ccfg.NextProtos = []string{"h2", "http/1.1"}
 	c, err := tls.Dial("tcp", ln.Addr().String(), ccfg)
@@ -170,11 +183,11 @@ func TestAnAppServesTypedRoutesOverTLSOnALoopbackListenerAndShutsDown(t *testing
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := app.Shutdown(ctx); err != nil {
+	if err := bites.ShutdownForTest(app, ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-done; err != bites.ErrServerClosed {
-		t.Fatalf("ServeTLS returned %v", err)
+	if err := <-done; err != nil {
+		t.Fatalf("Serve with TLS returned %v, want nil after a clean drain", err)
 	}
 }
 
@@ -222,9 +235,9 @@ func shortTempDir(t *testing.T) string {
 func TestOneAppServesTCPTLSAndAUnixSocketAtOnceAndShutdownEndsThemAll(t *testing.T) {
 	scfg, ccfg := tlsConfigs(t)
 	lb := &logBuf{}
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil))))
-	app.Public()
-	app.Get("/addr", func(context.Context, Empty) (bites.Text, error) { return bites.Text{Body: "ok"}, nil })
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(lb, nil))})
+
+	app.Public().Get("/addr", func(context.Context, Empty) (bites.Text, error) { return bites.Text{Body: "ok"}, nil })
 	app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 		resp := next.Call(ctx)
 		resp.AddHeader("X-Remote", req.RemoteAddr().String())
@@ -237,9 +250,9 @@ func TestOneAppServesTCPTLSAndAUnixSocketAtOnceAndShutdownEndsThemAll(t *testing
 	secure, _ := net.Listen("tcp", "127.0.0.1:0")
 	sock := filepath.Join(shortTempDir(t), "app.sock")
 	done := make(chan error, 3)
-	go func() { done <- app.Serve(plain) }()
-	go func() { done <- app.ServeTLS(secure, scfg) }()
-	go func() { done <- app.ListenUnix(sock, 0o660) }()
+	go func() { done <- app.Serve(context.Background(), plain) }()
+	go func() { done <- app.Serve(context.Background(), secure, bites.TLS(scfg)) }()
+	go func() { done <- serveUnix(app, sock, 0o660) }()
 	waitForSocket(t, sock)
 
 	if st, body := unixGet(t, sock, "/addr"); !strings.Contains(st, " 200 ") || body != "ok" {
@@ -271,12 +284,12 @@ func TestOneAppServesTCPTLSAndAUnixSocketAtOnceAndShutdownEndsThemAll(t *testing
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := app.Shutdown(ctx); err != nil {
+	if err := bites.ShutdownForTest(app, ctx); err != nil {
 		t.Fatal(err)
 	}
 	for range 3 {
-		if err := <-done; err != bites.ErrServerClosed {
-			t.Fatalf("a listener returned %v", err)
+		if err := <-done; err != nil {
+			t.Fatalf("a listener returned %v, want nil after a clean drain", err)
 		}
 	}
 	if _, err := os.Stat(sock); !os.IsNotExist(err) {
@@ -285,17 +298,17 @@ func TestOneAppServesTCPTLSAndAUnixSocketAtOnceAndShutdownEndsThemAll(t *testing
 }
 
 func TestAUnixConnectionHasNoPeerAddress(t *testing.T) {
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
 	var got atomic.Value
 	app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 		got.Store(req.RemoteAddr())
 		return next.Call(ctx), nil
 	}))
-	app.Get("/x", ok[Empty])
+	app.Public().Get("/x", ok[Empty])
 	sock := filepath.Join(shortTempDir(t), "a.sock")
-	go app.ListenUnix(sock, 0o600)
-	t.Cleanup(func() { app.Close() })
+	go serveUnix(app, sock, 0o600)
+	t.Cleanup(func() { bites.CloseForTest(app) })
 	waitForSocket(t, sock)
 	unixGet(t, sock, "/x")
 	if ap := got.Load().(netip.AddrPort); ap.IsValid() {
@@ -312,22 +325,22 @@ func TestListenUnixRemovesASocketNobodyAnswersOnAndNothingElse(t *testing.T) {
 	}
 	ln.(*net.UnixListener).SetUnlinkOnClose(false)
 	ln.Close() // a server killed without removing its socket
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	app.Get("/x", ok[Empty])
-	t.Cleanup(func() { app.Close() })
-	go app.ListenUnix(stale, 0o600)
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	app.Public().Get("/x", ok[Empty])
+	t.Cleanup(func() { bites.CloseForTest(app) })
+	go serveUnix(app, stale, 0o600)
 	waitForSocket(t, stale)
 	if st, _ := unixGet(t, stale, "/x"); !strings.Contains(st, " 200 ") {
 		t.Fatalf("%q", st)
 	}
 	// The socket now in use belongs to the app: a second ListenUnix on it is an error.
-	if err := app.ListenUnix(stale, 0o600); err == nil || !strings.Contains(err.Error(), "another process is listening") {
+	if _, err := bites.ListenUnix(stale, 0o600); err == nil || !strings.Contains(err.Error(), "another process is listening") {
 		t.Fatalf("%v", err)
 	}
 	regular := filepath.Join(dir, "regular")
 	os.WriteFile(regular, []byte("keep me"), 0o600)
-	if err := app.ListenUnix(regular, 0o600); err == nil {
+	if _, err := bites.ListenUnix(regular, 0o600); err == nil {
 		t.Fatal("listened over a regular file")
 	}
 	if b, _ := os.ReadFile(regular); string(b) != "keep me" {
@@ -337,12 +350,12 @@ func TestListenUnixRemovesASocketNobodyAnswersOnAndNothingElse(t *testing.T) {
 
 func TestNowIsTheAppsClockInAProviderAHandlerAndAContextKeptAfterTheRequest(t *testing.T) {
 	clk := bitetest.NewClock()
-	app := bites.New(bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
+	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
 	type seen struct{ At time.Time }
 	var kept context.Context
 	app.Provide(func(ctx context.Context, _ bites.Request, _ struct{}) (seen, error) { return seen{bites.Now(ctx)}, nil })
-	app.Get("/now", func(ctx context.Context, in struct{ S seen }) (bites.NoContent, error) {
+	app.Public().Get("/now", func(ctx context.Context, in struct{ S seen }) (bites.NoContent, error) {
 		kept = context.WithValue(ctx, struct{}{}, 1)
 		if got := bites.Now(kept); !got.Equal(in.S.At) {
 			return bites.NoContent{}, fmt.Errorf("the handler's derived context says %v and the Provider %v", got, in.S.At)

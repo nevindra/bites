@@ -12,15 +12,14 @@ import (
 	"github.com/nevindra/bites/internal/router"
 )
 
-// Policies (ADR 0102). Every route states the policy that decides who may call it, or states with
-// Public that anyone may; a route that states neither is refused at Registration, and nothing
-// turns the check off. A policy is a function like a Provider that returns no value: its
-// dependencies are resolved from the route's Providers, so the User a policy reads is the one the
-// handler gets, and the policies run after the Providers they need and before the Input is
-// decoded. A scope (the app, a group, a route) states Policy or Public, never both; the policies of
-// every scope around a route and its own all run, outermost first, and each must allow; Public
-// below a scope with a policy is refused, so a route can be closed further inside a scope and
-// never opened.
+// Policies (ADR 0102). Every route states the policies that decide who may call it, or that
+// anyone may: a route is added to a Router, and a Router comes only from App.Public or
+// App.Require, so a route that states neither does not compile. A policy is a function like a
+// Provider that returns no value: its dependencies are resolved from the route's Providers, so the
+// User a policy reads is the one the handler gets, and the policies run after the Providers they
+// need and before the Input is decoded. The policies of every Router a route's Router was made
+// from and its own all run, outermost first, and each must allow; a Router can be closed further
+// with Require, never opened.
 
 // policyDef is one Policy call: the function, its dependencies, and where it was given.
 type policyDef struct {
@@ -38,8 +37,7 @@ type policyEntry struct {
 	depth int
 }
 
-// Policy gives a route, or every route of a group when it is given to Group, the function that
-// decides who may call it (ADR 0102). It is the option spelling of App.Policy and Group.Policy.
+// Allow makes the Policy of fn, given to App.Require or Router.Require (ADR 0102).
 //
 // fn receives the request view and its dependencies, exactly as a Provider does: D is a struct
 // whose fields are provided types, filled by the route's Providers before fn runs, and Header,
@@ -50,104 +48,23 @@ type policyEntry struct {
 // A nil error allows the request; an error is the answer, and nothing after it runs (the Input is
 // not decoded, the handler is not called). Return bites.Forbidden for a caller who is known and
 // not allowed; a caller who is not signed in is answered 401 by the Provider the policy depends
-// on. Policies compose: the policies of the app, of each group around the route and of the route
-// itself all run, outermost first, and every one must allow. A check that needs the resource the
-// route loads (the owner of a post) is not a policy: the route states a policy such as "signed
-// in", and the handler returns Forbidden once it has loaded the post.
-func Policy[D any](fn func(ctx context.Context, req Request, deps D) error) RouteOption {
-	def, err := newPolicy(fn, callerWhere())
-	return policyOption(def, err)
-}
-
-// Public states that anyone may call a route, or every route of a group when it is given to Group
-// (ADR 0102): the route runs no policy. It is the option spelling of App.Public and Group.Public.
-// It is refused inside a scope that states a Policy, since a route there cannot be opened:
-// register such a route outside that scope, on a group made with Public. A Policy given inside a
-// Public scope closes the routes it covers.
-func Public() RouteOption { return publicOption(callerWhere()) }
-
-// Policy gives every route of the app the function that decides who may call it (see the function
-// Policy). Like Provide it must come before the app's first route, group, OpenAPI and ServeMetrics.
-func (a *App) Policy[D any](fn func(ctx context.Context, req Request, deps D) error) {
+// on. A check that needs the resource the route loads (the owner of a post) is not a policy: the
+// route's Router requires "signed in", and the handler returns Forbidden once it has loaded the
+// post. A nil fn, and a D that is not a struct of provided types and sections, panic here.
+func Allow[D any](fn func(ctx context.Context, req Request, deps D) error) Policy {
 	where := callerWhere()
 	def, err := newPolicy(fn, where)
 	if err != nil {
-		panic(registrationFailure("app", err, where))
+		panic(registrationFailure("Allow", err, where))
 	}
-	a.addAppScope("Policy", policyOption(def, nil), where)
-}
-
-// Public states that anyone may call the routes of the app (see the function Public): an app
-// whose every route is open, such as a public API or a test, writes it once. A group or a route
-// inside it can still be closed with Policy. It must come before the app's first route, group,
-// OpenAPI and ServeMetrics.
-func (a *App) Public() {
-	where := callerWhere()
-	a.addAppScope("Public", publicOption(where), where)
-}
-
-// Policy gives every route of this group and of the groups made in it the function that decides
-// who may call it (see the function Policy). Like Use it must come before the group's first route
-// and first child group.
-func (g *Group) Policy[D any](fn func(ctx context.Context, req Request, deps D) error) {
-	where := callerWhere()
-	def, err := newPolicy(fn, where)
-	if err != nil {
-		panic(registrationFailure(`group "`+g.prefix+`"`, err, where))
-	}
-	g.addInScope("Policy", policyOption(def, nil), where)
-}
-
-// Public states that anyone may call the routes of this group and of the groups made in it (see
-// the function Public). It is refused when the app or an enclosing group states a Policy. Like
-// Use it must come before the group's first route and first child group.
-func (g *Group) Public() {
-	where := callerWhere()
-	g.addInScope("Public", publicOption(where), where)
-}
-
-// addAppScope adds an app-level Policy or Public, refusing it once a route, a group or a route the
-// app registers for itself exists: each was checked without it.
-func (a *App) addAppScope(verb string, opt RouteOption, where string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.serving {
-		panic(&RegistrationError{msg: "app: " + verb + " registered at " + where + " after the app started serving: it can be added only before it does"})
-	}
-	if a.sealed != "" {
-		panic(&RegistrationError{msg: "app: " + verb + " is called after " + a.sealed + " was registered, which was checked without it: move " + verb + " above it\n\tregistered at " + where})
-	}
-	if a.builtin != "" {
-		panic(&RegistrationError{msg: "app: " + verb + " is called after " + a.builtin + " was registered, which was checked without it: move " + verb + " above it\n\tregistered at " + where})
-	}
-	var scratch routeConfig
-	if err := applyOptions(&scratch, append(a.provOpts[:len(a.provOpts):len(a.provOpts)], opt)); err != nil {
-		panic(registrationFailure("app", err, where))
-	}
-	a.provOpts = append(a.provOpts, opt)
-}
-
-// addInScope adds a group-level Policy or Public, checked against the scopes around the group.
-func (g *Group) addInScope(verb string, opt RouteOption, where string) {
-	label := `group "` + g.prefix + `"`
-	g.app.mu.Lock()
-	sealed := g.sealed
-	g.app.mu.Unlock()
-	if sealed != "" {
-		panic(&RegistrationError{msg: label + ": " + verb + " is called after " + sealed + " was registered in this group, so it would not reach it: move " + verb + " above it\n\tregistered at " + where})
-	}
-	scratch := routeConfig{inGroup: true}
-	if err := applyOptions(&scratch, append(g.opts[:len(g.opts):len(g.opts)], opt)); err != nil {
-		panic(registrationFailure(label, err, where))
-	}
-	g.opts = append(g.opts[:len(g.opts):len(g.opts)], opt)
+	return Policy{opt: policyOption(def, nil), where: where}
 }
 
 // newPolicy checks what can be checked about fn without a route: that it exists and that its
 // dependencies are a struct of exported fields and Header, Cookie or Query sections.
 func newPolicy[D any](fn func(context.Context, Request, D) error, where string) (*policyDef, error) {
 	if fn == nil {
-		return nil, refusalf("Policy: the policy is nil: give the function that decides who may call the route, or Public() if anyone may")
+		return nil, refusalf("the policy is nil: give the function that decides who may call the route, or use app.Public() if anyone may")
 	}
 	def := &policyDef{where: where}
 	deps, secs, err := readDeps("Policy", "policy", reflect.TypeFor[D](), nil,
@@ -187,19 +104,10 @@ func policyOption(def *policyDef, err error) RouteOption {
 	}
 }
 
-// publicOption is the RouteOption of a Public, refusing it in or under a scope that states a
-// policy.
+// publicOption is the RouteOption of App.Public. Nothing can put a policy around it, since only
+// App.Public makes one and a Router has no Public, so it cannot be refused.
 func publicOption(where string) RouteOption {
 	return func(c *routeConfig) {
-		if len(c.policies) > 0 {
-			p := c.policies[len(c.policies)-1]
-			if p.depth == c.depth {
-				c.refuse("Public: this scope also states Policy (at %s); a scope states who may call its routes (Policy) or that anyone may (Public), not both: keep the one you mean", p.def.where)
-				return
-			}
-			c.refuse("Public: an enclosing scope states Policy (at %s), and a route inside it cannot be opened: register this route outside that scope, on the app or on a group made with Public() (a group may have the same prefix: app.Group(prefix, bites.Public()))", p.def.where)
-			return
-		}
 		c.public, c.publicDepth = where, c.depth
 	}
 }
@@ -215,8 +123,8 @@ func (c *routeConfig) statesPolicy(how string) error {
 
 // The text of the refusal for each kind of route.
 const (
-	howRoute   = "add bites.Policy(fn) to say who may call it, or bites.Public() if anyone may; a group or the app can state it for all its routes (g.Policy(fn), app.Public())"
-	howBuiltin = "give it bites.Policy(fn) to say who may read it, or bites.Public() if anyone may, after its other arguments, or state one for the whole app with app.Policy(fn) or app.Public() above it"
+	howRoute   = "add it to a Router from app.Require(policy) to say who may call it, or from app.Public() if anyone may"
+	howBuiltin = howRoute
 )
 
 // policyNode runs one policy as a step of the route's Providers (provide.go): its dependencies

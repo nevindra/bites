@@ -4,6 +4,34 @@ What is built next, in order of importance. Decisions live in [`adr/`](adr/); th
 
 **There are no milestones** (decided 2026-11-04): what is left is in three tiers by how many applications need it ([ADR 0002](adr/0002-the-reference-workload.md)), [Important](#important-what-most-applications-need), [Fairly important](#fairly-important-what-many-applications-need) and [Nice to have](#nice-to-have-what-few-applications-need), each built in order once the tier before it is done. Breadth is a goal ([ADR 0077](adr/0077-four-principles-in-the-order-they-win.md)), so an item waits for its turn, not to be asked for: each keeps a trigger, which moves it up when it appears. Every item names the frameworks that have it, read from their documentation on 2026-11-03, and on 2026-11-04 for the microservice frameworks ([`docs/research/framework-gap/`](research/framework-gap/report.md)), and the ADR it touches; an item that changes an ADR's rule edits that ADR first, with its evidence, and its design is stress-tested before it is built.
 
+## The readable API, before the first tag
+
+The overhaul decided 2026-12-03 ([`readable/API.md`](research/api-redesign/readable/API.md), [`decisions.md`](research/api-redesign/readable/decisions.md)) is built in the waves of [`readable/waves.md`](research/api-redesign/readable/waves.md), each landed and committed on its own once its gates pass. Waves 0 and 1 are built: rules as tags (`validate`, `pattern`, `default`, `example`), flat Inputs with source tags, routes on a `Router` from `app.Public()` or `app.Require(...)`, deferred Registration with `app.Check()`, one `bites.Options` struct, `ListenAndServe`, `Manage`. What is left, in order:
+
+1. **Wave 2, the rest of the core**: 2A policies, Providers, credentials and secrets (`Allow` and `Router.Provide` take `(ctx, D)`, `AuthRealm` in `Options`, `bites.Provide` and `bites.Override` gone as route options, `CreatedAt` without its fill closure); 2B sessions (`Get`, `Set`, `Clear`, with its budget case); 2C answers and errors; 2D WebSockets and realtime (`Inbox[Msg]`, its idle-memory gate); 2E middleware and observing.
+2. **Wave 3, `bitetest` and the modules**: 3A the fluent `bitetest.New` client; 3B pg and migrations; 3C jobs and cache; 3D storage, password, httpclient, jwt; 3E the session, limit and broker stores; 3F config read with `wire.FieldRules`; 3G stdhttp and the small modules.
+3. **Wave 4**: `modules/auth` with `Attempt` (ADR 0104), and descriptions from doc comments.
+4. **Wave 5, what a model reads**: `bites new` on the new API, the examples, the guides, the design pages and glossary, the agent files.
+5. **Wave 6, the proof**: the axes measured against `readable-before`, then the six-program blind study again.
+
+Found while building and not yet fixed, each owned by the wave in brackets:
+
+- **Provider sections still use sections** (Header, Query, Cookie structs on a Provider) while Inputs are flat [2A].
+- **Type-level rule methods are still described as valid** on some guide and reference pages written before 1A refused them, and `providers.md` and `websocket.md` quote the old "is not a section" refusal [5D].
+- **`docs/design/openapi.md` and ADR 0020 are stale** on the `Example` method and `SendsHeader` [5E].
+- **`cache.Lock` waits on `time.Now`**, not the app's clock [3C]; **`readable/realtime`'s GapNotice uses `time.Now()`**, not `bites.Now(ctx)` [2D].
+- **`routeConfig.inGroup` is never set since Routers**, so its branches in `openapi.go` are dead [2E].
+- **ADRs 0081, 0082 and 0098 still describe `bites.Service`**, and the `Service` struct is accepted only until the modules return Components [3E, 3B].
+- **`Events[string]` sends a JSON string** rather than the text [2C].
+- **Three identical `Doer` interfaces** across the modules [3D].
+
+Decisions waiting for the maintainer:
+
+- **A 304 stated on every `GET`** in the API document, or only on a route that answers conditional requests.
+- **Health on by default**: a route at `/livez` or `/readyz` is refused unless `Health.Off` is set.
+- **`RevokeOthers` inside a transaction** for the session stores.
+- **`Serve` after a shutdown** returns `ErrServerClosed`, while one that was serving returns nil.
+
 ## The first tag
 
 No tag exists yet, here or on the remote, and none is made until the maintainer asks, with the exact version stated first ([ADR 0034](adr/0034-versioning-before-1-0.md)). When it is asked for, in this order:

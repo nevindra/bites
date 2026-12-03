@@ -336,7 +336,7 @@ func (s *Store) Sweep(ctx context.Context) (int, error) {
 // (they share a name, so registering two is refused); Stores on different tables each register
 // their own, and their names differ. The Store serves one Service at a time.
 func (s *Store) Service() bites.Service {
-	svc := bites.Every("pgcache/"+s.opt.Table, s.opt.SweepEvery, func(ctx context.Context) error {
+	svc := taskService("pgcache/"+s.opt.Table, bites.Every("pgcache/"+s.opt.Table, s.opt.SweepEvery, func(ctx context.Context) error {
 		n, err := s.Sweep(ctx)
 		if err != nil {
 			return fmt.Errorf("%w (table %s, %d rows deleted before it failed)", err, s.opt.Table, n)
@@ -345,7 +345,7 @@ func (s *Store) Service() bites.Service {
 			s.opt.Log.Info("pgcache: swept expired cache rows", "table", s.opt.Table, "deleted", n)
 		}
 		return nil
-	})
+	}))
 	start, stop := svc.Start, svc.Stop
 	svc.Start = func(ctx context.Context) error {
 		s.mu.Lock()
@@ -376,4 +376,33 @@ func (s *Store) Service() bites.Service {
 		return stop(ctx)
 	}
 	return svc
+}
+
+// taskService runs t as the bites.Service named name: Start runs it on its own goroutine with
+// the app's life context, Stop cancels it and waits for its work in progress. It is how this
+// module's Service is built from a bites.Task while modules still return a Service.
+func taskService(name string, t bites.Task) bites.Service {
+	var cancel context.CancelFunc
+	var done chan error
+	return bites.Service{
+		Name: name,
+		Start: func(life context.Context) error {
+			ctx, c := context.WithCancel(life)
+			cancel, done = c, make(chan error, 1)
+			go func() { done <- t.Run(ctx) }()
+			return nil
+		},
+		Stop: func(ctx context.Context) error {
+			if cancel == nil {
+				return nil
+			}
+			cancel()
+			select {
+			case err := <-done:
+				return err
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	}
 }

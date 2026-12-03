@@ -1,9 +1,9 @@
 package jsoncodec
 
 import (
-	"errors"
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -12,11 +12,9 @@ import (
 
 type jCode string
 
-func (jCode) Length() (int, int) { return 1, 3 }
-
 type constrained struct {
 	Name  wire.NonEmpty
-	Code  jCode
+	Code  jCode `validate:"min=1,max=3"`
 	N     wire.PositiveInt
 	Big   wire.PositiveInt64
 	Maybe wire.Opt[wire.NonEmpty]
@@ -56,9 +54,9 @@ func TestConstraintTypesInABodyAreCheckedAndNamedByWireLocation(t *testing.T) {
 	}
 }
 
-func TestDescribeCarriesAConstraintForTheSchemaWhenDecodingOnly(t *testing.T) {
-	sh, err := Describe(reflect.TypeFor[jCode](), Options{}, Decoding)
-	if err != nil || sh.Kind != KindString || sh.Constraint.MinLen != 1 || sh.Constraint.MaxLen != 3 {
+func TestDescribeCarriesAFieldsRulesAndAConstraintTypesCheckWhenDecodingOnly(t *testing.T) {
+	sh, err := Describe(reflect.TypeFor[constrained](), Options{}, Decoding)
+	if err != nil || sh.Kind != KindStruct || sh.Fields[1].Rules.Con.MinLen != 1 || sh.Fields[1].Rules.Con.MaxLen != 3 {
 		t.Fatalf("%+v %v", sh, err)
 	}
 	sh, err = Describe(reflect.TypeFor[wire.PositiveInt64](), Options{}, Decoding)
@@ -82,16 +80,10 @@ func TestAConstraintTypeAsAMapKeyIsRefusedByTheDecoderAndTheDescription(t *testi
 
 type jPage int
 
-func (jPage) Range() (int64, int64) { return 1, 50 }
-
-type jEven int
-
-func (jEven) Check() error { return errors.New("must be even") }
-
-func TestARangeAndACheckInABodyCarryTheirRuleAndBounds(t *testing.T) {
+func TestARangeAndAnIntegerEnumInABodyCarryTheirRuleAndBounds(t *testing.T) {
 	type in struct {
-		Page jPage
-		Even jEven
+		Page jPage `validate:"min=1,max=50"`
+		Even int   `validate:"oneof=2 4 6"`
 	}
 	d, err := CompileDecoder(reflect.TypeFor[in](), Options{})
 	if err != nil {
@@ -104,7 +96,7 @@ func TestARangeAndACheckInABodyCarryTheirRuleAndBounds(t *testing.T) {
 	}
 	want := []FieldError{
 		{Location: "page", Message: "expected an integer between 1 and 50", Rule: "range", Min: 1, Max: 50},
-		{Location: "even", Message: "must be even", Rule: "check"},
+		{Location: "even", Message: "expected one of: 2, 4, 6", Rule: "values"},
 	}
 	if !reflect.DeepEqual(errs.List, want) {
 		t.Fatalf("got %+v\nwant %+v", errs.List, want)
@@ -113,33 +105,29 @@ func TestARangeAndACheckInABodyCarryTheirRuleAndBounds(t *testing.T) {
 
 type jTags []string
 
-func (jTags) Items() (int, int) { return 1, 2 }
-
 type jMail string
 
-func (jMail) Format() string { return "email" }
-
-func TestDescribeCarriesItemsWhenDecodingOnlyAndFormatInBothDirections(t *testing.T) {
+func TestDescribeCarriesAFieldsCountAndFormatInItsRules(t *testing.T) {
+	type in struct {
+		Tags jTags `validate:"min=1,max=2"`
+		Mail jMail `validate:"email"`
+	}
+	for _, dir := range []Direction{Decoding, Encoding} {
+		sh, err := Describe(reflect.TypeFor[in](), Options{}, dir)
+		if err != nil || sh.Fields[0].Rules.Items == nil || sh.Fields[0].Rules.Items.Max != 2 || sh.Fields[1].Rules.Con.Fmt == nil {
+			t.Fatalf("%v: %+v %v", dir, sh, err)
+		}
+	}
 	sh, err := Describe(reflect.TypeFor[jTags](), Options{}, Decoding)
-	if err != nil || sh.Kind != KindSlice || sh.Items == nil || sh.Items.Min != 1 || sh.Items.Max != 2 {
+	if err != nil || sh.Kind != KindSlice {
 		t.Fatalf("%+v %v", sh, err)
-	}
-	sh, err = Describe(reflect.TypeFor[jMail](), Options{}, Decoding)
-	if err != nil || sh.Kind != KindString || sh.Format != "email" {
-		t.Fatalf("%+v %v", sh, err)
-	}
-	sh, _ = Describe(reflect.TypeFor[jTags](), Options{}, Encoding)
-	if sh.Items != nil {
-		t.Errorf("an encoded list is not counted, so it carries no bound: %+v", sh)
-	}
-	sh, err = Describe(reflect.TypeFor[jMail](), Options{}, Encoding)
-	if err != nil || sh.Kind != KindString || sh.Format != "email" {
-		t.Errorf("an encoded string states its format, which is an annotation: %+v %v", sh, err)
 	}
 }
 
 func TestAListPastItsMaxIsSkippedAndAnErrorNamesTheListOnce(t *testing.T) {
-	type in struct{ Tags jTags }
+	type in struct {
+		Tags jTags `validate:"min=1,max=2"`
+	}
 	d, err := CompileDecoder(reflect.TypeFor[in](), Options{})
 	if err != nil {
 		t.Fatal(err)
@@ -157,23 +145,17 @@ func TestAListPastItsMaxIsSkippedAndAnErrorNamesTheListOnce(t *testing.T) {
 
 type jAmount float64
 
-func (jAmount) Range() (float64, float64) { return 0.01, 1000000 }
-
 type jRate float32
-
-func (jRate) Range() (float64, float64) { return -math.MaxFloat32, 0.5 }
 
 type jEmail2 string
 
-func (jEmail2) Format() string { return "email" }
-
 type jBounds struct {
-	Amount jAmount
-	Rate   jRate
-	Maybe  wire.Opt[jAmount]
-	List   []jAmount
-	Mail   jEmail2
-	Mails  []jEmail2
+	Amount jAmount           `validate:"min=0.01,max=1000000"`
+	Rate   jRate             `validate:"max=0.5"`
+	Maybe  wire.Opt[jAmount] `validate:"min=0.01,max=1000000"`
+	List   []jAmount         `validate:"dive,min=0.01,max=1000000"`
+	Mail   jEmail2           `validate:"email"`
+	Mails  []jEmail2         `validate:"dive,email"`
 }
 
 func decodeBounds(t *testing.T, body string) (jBounds, []FieldError) {
@@ -214,9 +196,9 @@ func TestAPassingFloatRangeAndFormatAllocateNothingOnTheFastPathAndThroughTheTok
 		t.Skip("allocation counts are not meaningful under the race detector")
 	}
 	type in struct {
-		Amount jAmount
-		Rate   jRate
-		Mail   jEmail2
+		Amount jAmount `validate:"min=0.01,max=1000000"`
+		Rate   jRate   `validate:"max=0.5"`
+		Mail   jEmail2 `validate:"email"`
 	}
 	d, err := CompileDecoder(reflect.TypeFor[in](), Options{})
 	if err != nil {
@@ -246,15 +228,88 @@ func TestAPassingFloatRangeAndFormatAllocateNothingOnTheFastPathAndThroughTheTok
 	}
 }
 
-func TestDescribeCarriesAFloatRangeForTheSchemaWhenDecodingOnly(t *testing.T) {
-	sh, err := Describe(reflect.TypeFor[jAmount](), Options{}, Decoding)
-	if err != nil || sh.Kind != KindFloat || sh.Constraint.Kind != wire.ConFloat {
-		t.Fatalf("%+v %v", sh, err)
+func TestAConstrainedFieldHasItsOwnNodeAndTheTypesNodeStaysUnchecked(t *testing.T) {
+	type in struct {
+		Bounded jAmount `validate:"max=1"`
+		Free    jAmount
+		Tags    []string `validate:"max=1,dive,max=2"`
+		More    []string
 	}
-	if lo, hi := sh.Constraint.FloatBounds(); lo != 0.01 || hi != 1000000 {
-		t.Errorf("bounds %v %v", lo, hi)
+	d, err := CompileDecoder(reflect.TypeFor[in](), Options{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if sh, _ = Describe(reflect.TypeFor[jAmount](), Options{}, Encoding); sh.Constraint.Kind != wire.ConNone {
-		t.Errorf("an encoded float is not checked: %+v", sh)
+	var v in
+	var errs Errors
+	if err := d.Decode([]byte(`{"bounded":2,"free":2,"tags":["abc"],"more":["abc","def"]}`), unsafe.Pointer(&v), wire.NewSlab(1024), &errs); err != nil {
+		t.Fatal(err)
+	}
+	want := []FieldError{
+		{Location: "bounded", Message: "expected a number of at most 1", Rule: "range", Float: true, MinF: math.Inf(-1), MaxF: 1},
+		{Location: "tags[0]", Message: "must be at most 2 characters", Rule: "length", Max: 2},
+	}
+	if !reflect.DeepEqual(errs.List, want) || v.Free != 2 || len(v.More) != 2 {
+		t.Fatalf("got %+v %+v\nwant %+v", errs.List, v, want)
+	}
+}
+
+func TestAReadonlyMemberSentByAClientIsA400NamingItAndIsNotRequired(t *testing.T) {
+	type in struct {
+		ID   int64 `validate:"readonly"`
+		Name string
+	}
+	d, err := CompileDecoder(reflect.TypeFor[in](), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for body, want := range map[string][]FieldError{
+		`{"name":"a"}`:          nil,
+		`{"id":7,"name":"a"}`:   {{Location: "id", Message: "is set by the server: leave it out", Rule: "readonly"}},
+		`{"name":"a","id":"x"}`: {{Location: "id", Message: "is set by the server: leave it out", Rule: "readonly"}},
+	} {
+		var v in
+		var errs Errors
+		if err := d.Decode([]byte(body), unsafe.Pointer(&v), wire.NewSlab(1024), &errs); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(errs.List, want) || v.ID != 0 {
+			t.Errorf("%s: got %+v %+v, want %+v", body, errs.List, v, want)
+		}
+	}
+	server, err := CompileDecoder(reflect.TypeFor[in](), Options{ServerVariants: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v in
+	var errs Errors
+	if err := server.Decode([]byte(`{"id":7,"name":"a"}`), unsafe.Pointer(&v), wire.NewSlab(1024), &errs); err != nil || len(errs.List) != 0 || v.ID != 7 {
+		t.Fatalf("a plan for the server's own bytes reads it: %v %+v %+v", err, errs.List, v)
+	}
+}
+
+func TestARuleTagThatCannotWorkIsRefusedNamingTheMember(t *testing.T) {
+	type in struct {
+		Body struct {
+			Name string `validate:"mx=3"`
+		}
+	}
+	_, err := CompileDecoder(reflect.TypeFor[in](), Options{})
+	if err == nil || !strings.HasSuffix(err.Error(), `.Name: validate:"mx=3": mx is not a rule: did you mean max? (the rules: min, max, len, gt, lt, multipleof, oneof, unique, dive, readonly, email, url, uri, uuid, hostname, ipv4, ipv6, ip, date, datetime, accept, maxsize, width, height)`) {
+		t.Fatalf("%v", err)
+	}
+}
+
+type jOldLength string
+
+func (jOldLength) Length() (int, int) { return 1, 3 }
+
+func TestATypeThatStillDeclaresARuleMethodIsRefusedInBothDirections(t *testing.T) {
+	type in struct{ Code jOldLength }
+	_, derr := CompileDecoder(reflect.TypeFor[in](), Options{})
+	_, eerr := CompileEncoder(reflect.TypeFor[in](), Options{})
+	for _, err := range []error{derr, eerr} {
+		if err == nil || !strings.Contains(err.Error(), `in.Code: jsoncodec.jOldLength has a Length method, which is no longer read`) || !strings.Contains(err.Error(), `validate:"min=1,max=3"`) {
+			t.Errorf("%v", err)
+		}
 	}
 }

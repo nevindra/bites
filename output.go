@@ -224,7 +224,11 @@ type Created[T any] struct {
 // checked by SignedBy) is not a panic in the handler: the answer is a logged 500 carrying the
 // *LinkError, which names the route and the field. Set ETag, Header and Cookies on the result.
 func CreatedAt[T, In any](route Route[In], body T, fill func(*In)) Created[T] {
-	loc, err := route.URL(fill)
+	var in In
+	if fill != nil {
+		fill(&in)
+	}
+	loc, err := route.tryURL(in)
 	return Created[T]{Body: body, Location: loc, link: err}
 }
 

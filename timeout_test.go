@@ -33,8 +33,8 @@ func wait(t *testing.T, ch <-chan bitetest.Response) bitetest.Response {
 func TestAHandlerThatReturnsBeforeTheDeadlineIsUntouchedEvenWhenTheClockMovesLater(t *testing.T) {
 	clk := bitetest.NewClock()
 	srv := startWith(t, func(app *bites.App) {
-		app.Get("/users/{id}", getUser, bites.Use(bites.Timeout(time.Second)))
-	}, bites.WithClock(clk))
+		app.Public().Get("/users/{id}", getUser, bites.Use(bites.Timeout(time.Second)))
+	}, func(o *bites.Options) { o.Clock = clk })
 	for range 3 {
 		if r := srv.Do(req("GET", "/users/7")); r.Status != 200 {
 			t.Fatalf("%d %s", r.Status, r.Text())
@@ -52,13 +52,13 @@ func TestAHandlerThatIgnoresItsContextIsWaitedForAndThenAnsweredWithA503NamingTh
 	var cause atomic.Value
 	srv, logs := startLogged(t, func(app *bites.App) {
 		app.Use(bites.RequestID())
-		app.Get("/slow", func(ctx context.Context, _ Empty) (User, error) {
+		app.Public().Get("/slow", func(ctx context.Context, _ Empty) (User, error) {
 			close(entered)
 			<-release
 			cause.Store(context.Cause(ctx))
 			return User{ID: 1, Name: "a handler that finished too late"}, nil
 		}, bites.Use(bites.Timeout(time.Second)))
-	}, bites.WithClock(clk))
+	}, func(o *bites.Options) { o.Clock = clk })
 	ch := doAsync(srv, bitetestWith("/slow", "X-Request-ID", "slow-1"))
 	<-entered
 	clk.Advance(2500 * time.Millisecond) // 2.5 times the deadline
@@ -85,12 +85,12 @@ func TestAHandlerThatHonoursItsContextReturnsAtOnceAndWhateverItReturnsIsA503(t 
 	clk := bitetest.NewClock()
 	entered := make(chan struct{})
 	srv, logs := startLogged(t, func(app *bites.App) {
-		app.Get("/slow", func(ctx context.Context, _ Empty) (Empty, error) {
+		app.Public().Get("/slow", func(ctx context.Context, _ Empty) (Empty, error) {
 			close(entered)
 			<-ctx.Done()
 			return Empty{}, ctx.Err() // a plain error, which would be a 500
 		}, bites.Use(bites.Timeout(time.Second)))
-	}, bites.WithClock(clk))
+	}, func(o *bites.Options) { o.Clock = clk })
 	ch := doAsync(srv, req("GET", "/slow"))
 	<-entered
 	clk.Advance(time.Second)
@@ -109,13 +109,15 @@ func TestATimeoutOnAGroupCoversItsRoutesAndNotTheOnesOutsideIt(t *testing.T) {
 		return Empty{}, nil
 	}
 	srv := startWith(t, func(app *bites.App) {
-		app.Group("/g", bites.Use(bites.Timeout(time.Second))).Get("/slow", slow)
-		app.Get("/free", func(context.Context, Empty) (Empty, error) {
+		g := app.Public().Group("/g")
+		g.Use(bites.Timeout(time.Second))
+		g.Get("/slow", slow)
+		app.Public().Get("/free", func(context.Context, Empty) (Empty, error) {
 			entered <- struct{}{}
 			time.Sleep(10 * time.Millisecond)
 			return Empty{}, nil
 		})
-	}, bites.WithClock(clk))
+	}, func(o *bites.Options) { o.Clock = clk })
 	chG := doAsync(srv, req("GET", "/g/slow"))
 	chF := doAsync(srv, req("GET", "/free"))
 	<-entered
@@ -133,7 +135,7 @@ func TestAStreamReturnedBeforeTheDeadlineKeepsRunningAfterIt(t *testing.T) {
 	clk := bitetest.NewClock()
 	running, release := make(chan struct{}), make(chan struct{})
 	srv := startWith(t, func(app *bites.App) {
-		app.Get("/s", func(context.Context, Empty) (bites.Stream, error) {
+		app.Public().Get("/s", func(context.Context, Empty) (bites.Stream, error) {
 			return bites.Stream{Write: func(_ context.Context, w *bites.StreamWriter) error {
 				close(running)
 				<-release
@@ -141,7 +143,7 @@ func TestAStreamReturnedBeforeTheDeadlineKeepsRunningAfterIt(t *testing.T) {
 				return nil
 			}}, nil
 		}, bites.Use(bites.Timeout(time.Second)))
-	}, bites.WithClock(clk))
+	}, func(o *bites.Options) { o.Clock = clk })
 	ch := doAsync(srv, req("GET", "/s"))
 	<-running
 	clk.Advance(time.Hour) // far past the deadline: the chain has returned and the timer is gone
@@ -157,12 +159,12 @@ func TestAStreamReturnedAfterTheDeadlineIsReplacedBy503AndItsFunctionNeverRuns(t
 	entered, release := make(chan struct{}), make(chan struct{})
 	var ran atomic.Bool
 	srv := startWith(t, func(app *bites.App) {
-		app.Get("/s", func(context.Context, Empty) (bites.Stream, error) {
+		app.Public().Get("/s", func(context.Context, Empty) (bites.Stream, error) {
 			close(entered)
 			<-release
 			return bites.Stream{Write: func(context.Context, *bites.StreamWriter) error { ran.Store(true); return nil }}, nil
 		}, bites.Use(bites.Timeout(time.Second)))
-	}, bites.WithClock(clk))
+	}, func(o *bites.Options) { o.Clock = clk })
 	ch := doAsync(srv, req("GET", "/s"))
 	<-entered
 	clk.Advance(time.Second)
@@ -176,12 +178,12 @@ func TestATimeoutRunsOnTheAppsClockSoTheRealOneNeverMatters(t *testing.T) {
 	clk := bitetest.NewClock()
 	entered := make(chan struct{})
 	srv := startWith(t, func(app *bites.App) {
-		app.Get("/slow", func(ctx context.Context, _ Empty) (Empty, error) {
+		app.Public().Get("/slow", func(ctx context.Context, _ Empty) (Empty, error) {
 			close(entered)
 			<-ctx.Done()
 			return Empty{}, nil
 		}, bites.Use(bites.Timeout(time.Hour)))
-	}, bites.WithClock(clk))
+	}, func(o *bites.Options) { o.Clock = clk })
 	ch := doAsync(srv, req("GET", "/slow"))
 	<-entered
 	select {

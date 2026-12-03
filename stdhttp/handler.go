@@ -49,7 +49,7 @@ func Handler(app *bites.App) http.Handler {
 	if app == nil {
 		panic("stdhttp.Handler: the app is nil")
 	}
-	ln := memconn.Listen(app.Clock())
+	ln := memconn.Listen(servehook.Clock(app).(bites.Clock))
 	serve, err := servehook.Start(app, ln)
 	if err != nil {
 		panic(err)

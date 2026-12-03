@@ -9,11 +9,11 @@ import (
 	"github.com/nevindra/bites/bitetest"
 )
 
-func headersApp(o bites.SecurityHeadersOptions, opts ...bites.Option) func(*testing.T) *bitetest.Server {
+func headersApp(o bites.SecurityHeadersOptions, opts ...func(*bites.Options)) func(*testing.T) *bitetest.Server {
 	return func(t *testing.T) *bitetest.Server {
 		return startWith(t, func(app *bites.App) {
 			app.Use(bites.SecurityHeaders(o))
-			app.Get("/users/{id}", getUser)
+			app.Public().Get("/users/{id}", getUser)
 		}, opts...)
 	}
 }
@@ -21,7 +21,7 @@ func headersApp(o bites.SecurityHeadersOptions, opts ...bites.Option) func(*test
 func TestSecurityHeadersWithNoOptionsAreTheSafeDefaultsOfAJSONAPI(t *testing.T) {
 	srv := startWith(t, func(app *bites.App) {
 		app.Use(bites.SecurityHeaders())
-		app.Get("/users/{id}", getUser)
+		app.Public().Get("/users/{id}", getUser)
 	})
 	r := srv.Do(req("GET", "/users/7"))
 	for k, v := range map[string]string{
@@ -86,7 +86,7 @@ func TestACORSFetchFromAnotherOriginIsNotTheBusinessOfTheResourcePolicy(t *testi
 	// so a SPA on another origin that reads this API under CORS is not stopped by it.
 	srv := startWith(t, func(app *bites.App) {
 		app.Use(bites.CORS(bites.CORSOptions{Origins: []string{"https://spa.example"}}), bites.SecurityHeaders())
-		app.Get("/users/{id}", getUser)
+		app.Public().Get("/users/{id}", getUser)
 	})
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/users/7", Header: map[string][]string{"Origin": {"https://spa.example"}}})
 	if r.Get("access-control-allow-origin") != "https://spa.example" || r.Get("cross-origin-resource-policy") != "same-site" {
@@ -105,7 +105,9 @@ func TestSecurityHeadersAreOnErrorAnswersToo(t *testing.T) {
 
 func TestHSTSIsSentOnlyWhenTheSchemeIsHttpsFromATrustedProxy(t *testing.T) {
 	srv := headersApp(bites.SecurityHeadersOptions{HSTSIncludeSubdomains: true},
-		bites.WithTrustedProxies(bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}))(t)
+		func(o *bites.Options) {
+			o.TrustedProxies = bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}
+		})(t)
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/users/7", Remote: "10.0.0.5:4000", Header: map[string][]string{"X-Forwarded-Proto": {"https"}}})
 	if got := r.Get("strict-transport-security"); got != "max-age=31536000; includeSubDomains" {
 		t.Fatalf("HSTS = %q", got)
@@ -131,7 +133,9 @@ func TestTheFrameOptionsFollowTheCSPsFrameAncestors(t *testing.T) {
 }
 
 func TestNoHSTSLeavesItOutAndPreloadIsWrittenWhenAsked(t *testing.T) {
-	trusted := bites.WithTrustedProxies(bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}})
+	trusted := func(o *bites.Options) {
+		o.TrustedProxies = bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}
+	}
 	https := bitetest.Request{Method: "GET", Target: "/users/7", Remote: "10.0.0.5:4000", Header: map[string][]string{"X-Forwarded-Proto": {"https"}}}
 	if r := headersApp(bites.SecurityHeadersOptions{NoHSTS: true}, trusted)(t).Do(https); r.Get("strict-transport-security") != "" {
 		t.Fatalf("%v", r.Header)

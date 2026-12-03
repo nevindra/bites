@@ -58,34 +58,35 @@ func Methods() []string { return []string{"GET", "POST", "PUT", "PATCH", "DELETE
 // Mount serves h for every method of Methods on pattern, a path with no method and, to cover a
 // subtree, a trailing slash ("/debug/pprof/"). The request the handler sees has the full path;
 // wrap h in http.StripPrefix to hand it the rest. Options are the route options of the typed
-// routes (MaxBody, Use, Provide, Policy, Public), and like every route a mount states who may
-// call it, with Policy or Public given here, on the group or on the app, or it is refused
-// (ADR 0102): pprof behind a Policy is the usual case. The mounted routes are left out of the app's API document
+// routes (MaxBody, Use, Provide), and like every route a mount states who may call it by the
+// Router it is given: app.Public() or app.Require(policy) (ADR 0102); pprof behind a policy is the
+// usual case. The mounted routes are left out of the app's API document
 // (ADR 0069), since a handler's types do not say what it serves; a Summary or Description given
 // here is refused for that reason. A registration mistake panics at the line that called Mount,
 // like any other (ADR 0007).
-func Mount(app *bites.App, pattern string, h http.Handler, opts ...bites.RouteOption) {
-	MountMethods(app, Methods(), pattern, h, opts...)
+func Mount(r *bites.Router, pattern string, h http.Handler, opts ...bites.RouteOption) {
+	MountMethods(r, Methods(), pattern, h, opts...)
 }
 
 // MountMethods is Mount for the methods given. A method that is not a standard one is allowed,
 // and so is a subset: "GET" alone makes a read-only mount whose other methods are a 405.
-func MountMethods(app *bites.App, methods []string, pattern string, h http.Handler, opts ...bites.RouteOption) {
+func MountMethods(r *bites.Router, methods []string, pattern string, h http.Handler, opts ...bites.RouteOption) {
 	if h == nil {
 		panic("stdhttp: Mount was given a nil handler")
 	}
 	opts = withAnswers(append([]bites.RouteOption{bites.Provide(provider)}, opts...))
 	for _, m := range methods {
 		if hasBody(m) {
-			app.Handle(m, pattern, serveBody(h), opts...)
+			r.Handle(m, pattern, serveBody(h), opts...)
 		} else {
-			app.Handle(m, pattern, serveHead(h), opts...)
+			r.Handle(m, pattern, serveHead(h), opts...)
 		}
 	}
 }
 
-// MountGroup is Mount on a group; the pattern is relative to the group's prefix.
-func MountGroup(g *bites.Group, pattern string, h http.Handler, opts ...bites.RouteOption) {
+// MountGroup is Mount on a Router made by Group; the pattern is relative to its prefix. It is Mount
+// itself now that a group is a Router, kept until stdhttp.Handle replaces both.
+func MountGroup(g *bites.Router, pattern string, h http.Handler, opts ...bites.RouteOption) {
 	if h == nil {
 		panic("stdhttp: MountGroup was given a nil handler")
 	}

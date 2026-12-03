@@ -78,38 +78,6 @@ func isByteSeq(t reflect.Type) bool {
 		!hasOwnJSON(t.Elem())
 }
 
-// valuesOf returns the strings of t's Values method (the enum list, as wire reads it), and
-// whether t has one. Called once at Registration.
-func valuesOf(t reflect.Type) (vals []string, has bool, err error) {
-	m, ok := t.MethodByName("Values")
-	recvIsPtr := false
-	if !ok {
-		m, ok = reflect.PointerTo(t).MethodByName("Values")
-		recvIsPtr = true
-	}
-	if !ok {
-		return nil, false, nil
-	}
-	mt := m.Type
-	if mt.NumIn() != 1 || mt.NumOut() != 1 || mt.Out(0).Kind() != reflect.Slice ||
-		(mt.Out(0).Elem() != t && mt.Out(0).Elem().Kind() != reflect.String) {
-		return nil, true, refusalf("%s has a Values method, so it is an enum, but Values must be func() []%s or func() []string", t, t.Name())
-	}
-	recv := reflect.New(t)
-	if !recvIsPtr {
-		recv = recv.Elem()
-	}
-	out := m.Func.Call([]reflect.Value{recv})[0]
-	vals = make([]string, out.Len())
-	for i := range vals {
-		vals[i] = out.Index(i).String()
-	}
-	if len(vals) == 0 {
-		return nil, true, refusalf("%s: Values returned nothing, so no request could ever be valid", t)
-	}
-	return vals, true, nil
-}
-
 // opaque reports whether t writes (Encoding) or reads (Decoding) its own JSON in a way the API
 // document cannot see, and the app has not said what it is: it has a JSON method, or a text one
 // beside a JSON one, and is neither registered nor one of the two types that mean free-form
@@ -132,11 +100,11 @@ func (o Options) opaqueRefusal(path string, t reflect.Type, dir Direction) error
 	if dir == Decoding {
 		verb, methods = "decodes", "UnmarshalJSON"
 	}
-	return refusal(path, "%s %s itself through its own %s, so the API document cannot see its shape and would describe it as {}: register it with WithJSONSchema[%[4]s](JSONSchema{Type: ..., Format: ...}), or, for a type of your own, give it a method func (%[4]s) JSONSchema() JSONSchema, or state JSONSchema{Type: \"any\"} if it really is free-form JSON", t, verb, methods, t)
+	return refusal(path, "%s %s itself through its own %s, so the API document cannot see its shape and would describe it as {}: register it with JSONSchemaOf[%[4]s](JSONSchema{Type: ..., Format: ...}), or, for a type of your own, give it a method func (%[4]s) JSONSchema() JSONSchema, or state JSONSchema{Type: \"any\"} if it really is free-form JSON", t, verb, methods, t)
 }
 
 // OwnJSON reports whether t, or *t, has a json or json/v2 method in either direction, which is
-// what WithJSONSchema registers. A type with text methods alone is WithTextFormat's.
+// what JSONSchemaOf registers. A type with text methods alone is TextFormat's.
 func OwnJSON(t reflect.Type) bool {
 	p := reflect.PointerTo(t)
 	return p.Implements(jsonUnmarshalerType) || p.Implements(fromUnmarshalerType) ||
@@ -167,7 +135,7 @@ func checkRawJSON(t reflect.Type, path string) error {
 	return nil
 }
 
-// declared is the schema the app gave t: the one it registered with WithJSONSchema, or the one t
+// declared is the schema the app gave t: the one it registered with JSONSchemaOf, or the one t
 // states through its own JSONSchema method. A type with the method that no JSON method of its own
 // writes or reads is an error, as is a type with both the method and a registration, since the
 // codec reads and writes its fields and a schema for something else would hide them (ADR 0076).
@@ -178,7 +146,7 @@ func (o Options) declared(t reflect.Type) (wire.JSONSchema, bool, error) {
 	case err != nil:
 		return wire.JSONSchema{}, true, err
 	case has && registered:
-		return wire.JSONSchema{}, true, fmt.Errorf("%s states its schema through a JSONSchema method and is also registered with WithJSONSchema, and a type is described one way: drop one", t)
+		return wire.JSONSchema{}, true, fmt.Errorf("%s states its schema through a JSONSchema method and is also registered with JSONSchemaOf, and a type is described one way: drop one", t)
 	case has && !hasOwnJSON(t):
 		return wire.JSONSchema{}, true, fmt.Errorf("%s has a JSONSchema method but no JSON method of its own, so its JSON is written from its fields and the method would hide them: drop the method, or give the type MarshalJSON", t)
 	case has:

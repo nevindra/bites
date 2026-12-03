@@ -13,6 +13,7 @@ import (
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/internal/clock"
 	"github.com/nevindra/bites/internal/memconn"
+	"github.com/nevindra/bites/internal/servehook"
 )
 
 // The rig of the allocation budget of ADR 0003, as the core's budget_test.go has it, for the
@@ -20,12 +21,10 @@ import (
 // through the engine path of ADR 0027.
 
 type budgetIn struct {
-	Path  struct{ ID int64 }
-	Query struct {
-		Expand bites.Opt[bool]
-		Page   int
-	}
-	Body struct {
+	ID     int64           `path:"id"`
+	Expand bites.Opt[bool] `query:"expand"`
+	Page   int             `query:"page"`
+	Body   struct {
 		Name  string
 		Email string
 		Age   int
@@ -41,19 +40,17 @@ type budgetOut struct {
 }
 
 func budgetHandler(_ context.Context, in budgetIn) (budgetOut, error) {
-	return budgetOut{ID: in.Path.ID, Name: in.Body.Name, Email: in.Body.Email, Age: in.Body.Age, Page: in.Query.Page}, nil
+	return budgetOut{ID: in.ID, Name: in.Body.Name, Email: in.Body.Email, Age: in.Body.Age, Page: in.Page}, nil
 }
 
 type budgetUser struct{ ID string }
 
 type budgetAuthedIn struct {
-	User  budgetUser
-	Path  struct{ ID int64 }
-	Query struct {
-		Expand bites.Opt[bool]
-		Page   int
-	}
-	Body struct {
+	User   budgetUser
+	ID     int64           `path:"id"`
+	Expand bites.Opt[bool] `query:"expand"`
+	Page   int             `query:"page"`
+	Body   struct {
 		Name  string
 		Email string
 		Age   int
@@ -61,11 +58,13 @@ type budgetAuthedIn struct {
 }
 
 func budgetAuthedHandler(_ context.Context, in budgetAuthedIn) (budgetOut, error) {
-	return budgetOut{ID: in.Path.ID, Name: in.Body.Name, Email: in.Body.Email, Age: in.Body.Age, Page: in.Query.Page}, nil
+	return budgetOut{ID: in.ID, Name: in.Body.Name, Email: in.Body.Email, Age: in.Body.Age, Page: in.Page}, nil
 }
 
 // GetPlain is a GET with one path parameter; GetPlainNoPath, one with none.
-type GetPlain struct{ Path struct{ ID int64 } }
+type GetPlain struct {
+	ID int64 `path:"id"`
+}
 
 type GetPlainNoPath struct{}
 
@@ -110,14 +109,14 @@ func memRig(t *testing.T, register func(*bites.App)) net.Conn {
 	return memRigWith(t, nil, register)
 }
 
-func memRigWith(t *testing.T, opts []bites.Option, register func(*bites.App)) net.Conn {
+func memRigWith(t *testing.T, opts []func(*bites.Options), register func(*bites.App)) net.Conn {
 	t.Helper()
-	app := bites.New(append([]bites.Option{bites.WithClock(clock.NewFake(time.Now())), bites.WithLogger(quiet())}, opts...)...)
-	app.Public()
+	app := bites.New(optionsOf(append([]func(*bites.Options){func(o *bites.Options) { o.Clock = clock.NewFake(time.Now()) }, func(o *bites.Options) { o.Logger = quiet() }}, opts...)...))
+
 	register(app)
-	ln := memconn.Listen(app.Clock())
-	go app.Serve(ln)
-	t.Cleanup(func() { app.Close() })
+	ln := memconn.Listen(servehook.Clock(app).(bites.Clock))
+	go app.Serve(context.Background(), ln)
+	t.Cleanup(func() { servehook.Close(app) })
 	c, err := ln.Dial(memconn.Addr{Name: "203.0.113.9:4000"})
 	if err != nil {
 		t.Fatal(err)
@@ -133,4 +132,13 @@ func spin(t *testing.T, cond func() bool) {
 		}
 		runtime.Gosched()
 	}
+}
+
+// optionsOf is the Options the functions fs set, in order.
+func optionsOf(fs ...func(*bites.Options)) bites.Options {
+	var o bites.Options
+	for _, f := range fs {
+		f(&o)
+	}
+	return o
 }

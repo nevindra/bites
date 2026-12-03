@@ -6,7 +6,7 @@
 
 ## Requirements
 
-**bites needs Go 1.27 or later.** Its route methods (`app.Get`, `app.Post`) are generic methods, which Go gained in 1.27, so that the compiler knows a handler's Input and output types at the call ([ADR 0004](../adr/0004-go-1-27-minimum.md)). The core imports the standard library only ([ADR 0006](../adr/0006-no-third-party-dependency-in-the-core.md)), so adding it adds no other module to yours.
+**bites needs Go 1.27 or later.** Its route methods (`Get`, `Post` and the rest of a [`Router`](../reference/app.md#router)) are generic methods, which Go gained in 1.27, so that the compiler knows a handler's Input and output types at the call ([ADR 0004](../adr/0004-go-1-27-minimum.md)). The core imports the standard library only ([ADR 0006](../adr/0006-no-third-party-dependency-in-the-core.md)), so adding it adds no other module to yours.
 
 ## Installing the module
 
@@ -24,7 +24,7 @@ Before 1.0 a release may change an API when that makes the design cleaner, and s
 
 ## Writing a first app
 
-**A route is a plain function that takes a context and one Input struct and returns a value and an error.** The Input names where each field comes from by the name of its section: `Path`, `Query`, `Header`, `Cookie` or `Body` ([ADR 0010](../adr/0010-one-input-struct-with-sections-by-field-name.md)). Nothing else is declared: no tags, no binding calls, no schema.
+**A route is a plain function that takes a context and one Input struct and returns a value and an error.** The Input names where each field comes from with its own tag: `path:"id"`, `query:"page"`, `header:"X-Token"` or `cookie:"session"`, and a field named `Body` is the body ([ADR 0010](../adr/0010-one-input-struct-with-sections-by-field-name.md)). Nothing else is declared: no binding calls, no schema.
 
 <!-- compiles: decls -->
 ```go
@@ -35,13 +35,13 @@ type Note struct {
 
 // GetNote reads {id} from the path and an optional ?shout=true from the query.
 type GetNote struct {
-	Path  struct{ ID int64 }
-	Query struct{ Shout bites.Opt[bool] }
+	ID int64 `path:"id"`
+	Shout bites.Opt[bool] `query:"shout"`
 }
 
 // CreateNote reads a JSON body with a required, non-empty title.
 type CreateNote struct {
-	Body struct{ Title bites.NonEmpty }
+	Body struct{ Title string `validate:"min=1"` }
 }
 
 // Notes holds what the handlers need: here, the route of one note, which Create builds the
@@ -52,33 +52,34 @@ type Notes struct {
 
 func (*Notes) Get(ctx context.Context, in GetNote) (Note, error) {
 	title := "a note"
-	if in.Query.Shout.Or(false) {
+	if in.Shout.Or(false) {
 		title = "A NOTE"
 	}
-	return Note{ID: in.Path.ID, Title: title}, nil
+	return Note{ID: in.ID, Title: title}, nil
 }
 
 func (n *Notes) Create(ctx context.Context, in CreateNote) (bites.Created[Note], error) {
-	note := Note{ID: 1, Title: string(in.Body.Title)}
-	return bites.CreatedAt(n.show, note, func(in *GetNote) { in.Path.ID = note.ID }), nil
+	note := Note{ID: 1, Title: in.Body.Title}
+	return bites.CreatedAt(n.show, note, func(in *GetNote) { in.ID = note.ID }), nil
 }
 
 func newApp() *bites.App {
 	app := bites.New()
 	notes := &Notes{}
-	notes.show = app.Get("/notes/{id}", notes.Get, bites.Public())
-	app.Post("/notes", notes.Create, bites.Public())
+	api := app.Public()
+	notes.show = api.Get("/notes/{id}", notes.Get)
+	api.Post("/notes", notes.Create)
 	return app
 }
 ```
 
-`Get` returns a `Note`, which is answered as a 200 with the value as JSON. `Create` returns [`Created`](../reference/responses.md#created), a wrapper that makes the status 201 and sets the `Location` header ([ADR 0013](../adr/0013-other-statuses-are-wrapper-types.md)); [`CreatedAt`](../reference/responses.md#createdat) builds that URL from the `Route` that `app.Get` returned, so it is the route's own ([ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)). `Opt` says a field may be absent ([`Opt`](../reference/input.md#opt)), and [`NonEmpty`](../reference/input.md#nonempty) says a string must not be empty. A plain field is required ([ADR 0041](../adr/0041-presence-is-a-type.md)).
+`Get` returns a `Note`, which is answered as a 200 with the value as JSON. `Create` returns [`Created`](../reference/responses.md#created), a wrapper that makes the status 201 and sets the `Location` header ([ADR 0013](../adr/0013-other-statuses-are-wrapper-types.md)); [`CreatedAt`](../reference/responses.md#createdat) builds that URL from the `Route` that `Get` returned, so it is the route's own ([ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)). `Opt` says a field may be absent ([`Opt`](../reference/input.md#opt)), and a `validate:"min=1"` tag says a string must not be empty ([rule tags](../reference/input.md#rule-tags)). A plain field is required ([ADR 0041](../adr/0041-presence-is-a-type.md)).
 
-The routes are added with [`App.Get`](../reference/app.md#appget) and [`App.Post`](../reference/app.md#apppost) on an app made by [`New`](../reference/app.md#new). **Every route states who may call it**: [`Public()`](../reference/policies.md#public) says anyone may, and [`Policy(fn)`](../reference/policies.md#policy) gives the function that decides; a route that says neither is refused at start with a message that says which to add ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)). An app whose every route is open writes `app.Public()` once; see [Policies](./policies.md) for signed-in users, admin groups and the rest. The handlers are method values of a struct, which is how a handler reaches a database: see [Handlers](./handlers.md#handlers-that-need-a-service).
+The routes are added to a [`Router`](../reference/app.md#router), which comes only from [`App.Public`](../reference/policies.md#apppublic) or [`App.Require`](../reference/policies.md#apprequire), on an app made by [`New`](../reference/app.md#new). **Every route states who may call it by the Router it is on**: `app.Public()` says anyone may, and `app.Require(bites.Allow(fn))` gives the function that decides ([`Allow`](../reference/policies.md#allow)). The app has no `Get` of its own, so a route that states neither does not compile ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)). Keep the Router in a variable to add several routes to it; see [Policies](./policies.md) for signed-in users, admin groups and the rest, and [Routing](./routing.md) for patterns and groups. The handlers are method values of a struct, which is how a handler reaches a database: see [Handlers](./handlers.md#handlers-that-need-a-service).
 
 ## Running it
 
-**[`App.Run`](../reference/app.md#apprun) serves until the context you give it ends, then shuts the app down and returns once the requests in flight have finished.** Its last argument says where to listen: a function that calls [`App.Listen`](../reference/app.md#applisten) with the address.
+**[`App.ListenAndServe`](../reference/app.md#applistenandserve) listens on an address and serves until the context you give it ends, then drains the app and returns once the requests in flight have finished.** Settings go to `New` in one [`Options`](../reference/app.md#options) struct, and a zero field is its safe default.
 
 <!-- compiles: decls -->
 ```go
@@ -87,13 +88,13 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := app.Run(ctx, 20*time.Second, func() error { return app.Listen(":8080") }); err != nil {
+	if err := app.ListenAndServe(ctx, ":8080"); err != nil {
 		log.Fatal(err)
 	}
 }
 ```
 
-The context ends on Ctrl-C or SIGTERM, and `Run` then gives the requests in flight up to 20 seconds to finish. The framework installs no signal handler of its own ([ADR 0029](../adr/0029-shutdown-drains-and-then-closes.md)); `signal.NotifyContext` is the application's. [Deploying](./deploying.md) covers TLS, several listeners, proxies and what shutdown does with requests in flight.
+The context ends on Ctrl-C or SIGTERM, and `ListenAndServe` then gives the requests in flight up to `Options.ShutdownGrace` (25 seconds when zero) to finish, and returns nil. The framework installs no signal handler of its own ([ADR 0029](../adr/0029-shutdown-drains-and-then-closes.md)); `signal.NotifyContext` is the application's. The app also answers `/livez` and `/readyz` with no setting, for an orchestrator's probes. [Deploying](./deploying.md) covers TLS, several listeners, proxies and what shutdown does with requests in flight.
 
 ## What a client sees for a good request
 
@@ -144,31 +145,33 @@ Your handler did not run, and you wrote no code for this answer. The same holds 
 
 ## What a Registration refusal looks like
 
-**A mistake in the types is refused when the route is registered, before the first request, and the program stops.** The panic is a [`RegistrationError`](../reference/app.md#registrationerror) whose text names the route, the field and the file and line of the call ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)). Suppose the pattern names `{id}` and the Input forgot to declare it:
+**A mistake in the types is refused before the first request, and the program does not start.** The routes are recorded as they are added and compiled by [`App.Check`](../reference/app.md#appcheck), which `ListenAndServe`, `Serve` and `bitetest.Start` call first. It returns every mistake at once, as [`RegistrationErrors`](../reference/app.md#registrationerrors), each a [`RegistrationError`](../reference/app.md#registrationerror) whose text names the route, the field and the file and line of the call ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)). Suppose the pattern names `{id}` and the Input forgot to declare it:
 
 ```go
 type GetNote struct {
-	Path struct{ Name string } // the pattern says {id}
+	Name string `path:"name"` // the pattern says {id}
 }
 
-app.Get("/notes/{id}", notes.Get)
+app.Public().Get("/notes/{id}", notes.Get)
 ```
 
 ```text
-panic: GET /notes/{id}: the pattern has {id}, but GetNote.Path has no field for it
+GET /notes/{id}: the pattern has {id}, but GetNote has no field tagged path:"id"
 	registered at main.go:14
 ```
 
-The same happens for a pointer field (use `Opt[T]` or `Null[T]`), a `Body` on a `GET`, two patterns that match the same requests, an `Upload` route with no `MaxBody`, and every other way a route cannot work. A refusal is output: each one has a row in the refusal table of the tests, so the message is something to read, not something to guess.
+The same happens for a pointer field (use `Opt[T]` or `Null[T]`), a `Body` on a `GET`, two patterns that match the same requests, an `Upload` route with no `MaxBody`, and every other way a route cannot work. A refusal is output: each one has a row in the refusal table of the tests, so the message is something to read, not something to guess. A mistake that needs no other route to see (a nil handler, a pattern that is not a pattern) panics at the call instead.
 
 ## Catching every refusal with one test
 
-**Build the app in a test, and every refusal in the program fails that test.** Registration happens when the routes are added, not when a request arrives, so building the app is all it takes. Keep the routes in one function that returns the app, as `newApp` above does, and call it:
+**Build the app in a test and call `Check`, and every refusal in the program fails that test.** Keep the routes in one function that returns the app, as `newApp` above does, and check it:
 
 <!-- compiles: decls -->
 ```go
 func TestTheAppRegisters(t *testing.T) {
-	newApp() // a Registration mistake panics here, naming the route and the line
+	if err := newApp().Check(); err != nil {
+		t.Fatal(err) // every mistake, each naming the route and the line
+	}
 }
 
 func TestGettingANote(t *testing.T) {
@@ -186,7 +189,7 @@ func TestGettingANote(t *testing.T) {
 
 - [A new application](./new-application.md): `bites new`, the layout of an application, and sign-in with `-auth`.
 - [Handlers](./handlers.md): the handler's shape, services, the context, and what a handler must not do.
-- [Requests](./requests.md): everything the five sections can read.
+- [Requests](./requests.md): everything a request can carry into an Input.
 - [Responses](./responses.md): statuses, headers and cookies.
 - [Errors](./errors.md): the answers you return on purpose.
 - [Deploying](./deploying.md): TLS, shutdown and proxies.

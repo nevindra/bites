@@ -9,7 +9,7 @@ field Config.StyleIntegrity string
 field Config.Title string
 field Config.UI UI
 field Config.Version string
-func Mount(app *bites.App, path string, cfg Config, opts ...bites.RouteOption)
+func Mount(r *bites.Router, path string, cfg Config, opts ...bites.RouteOption)
 func Page(path string, cfg Config) (page, script []byte)
 type Config struct
 type UI uint8

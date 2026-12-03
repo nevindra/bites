@@ -11,7 +11,7 @@ Each topic is written up to three times for three questions: how do I do this (t
 ```text
 docs/README.md          the map: one row per guide page, with its reference and design pages
 docs/guide/*.md         how                       worked examples, in reading order
-docs/reference/*.md     what                      a heading is the exported name: ### `App.Get` -> #appget
+docs/reference/*.md     what                      a heading is the exported name: ### `Router.Get` -> #routerget
 docs/design/*.md        why                       Overview, Rules, Decisions, Open questions; links every ADR of the topic
 docs/adr/*.md           the evidence              edited in place by the change that alters the rule
 

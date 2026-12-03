@@ -565,65 +565,46 @@ func AllowAnyOrigin() RouteOption {
 	}
 }
 
-// WithAllowOrigins is AllowOrigins for every WebSocket route of the app. A group's or a route's
-// own AllowOrigins replaces it for that scope. A bad entry panics here, naming this call.
-func WithAllowOrigins(origins ...string) Option {
-	where := callerWhere()
+// withAllowOrigins is the option of Options.WebSocketOrigins: AllowOrigins for every WebSocket
+// route of the app. A route's own AllowOrigins replaces it for that route. A bad entry panics in
+// New, naming its call.
+func withAllowOrigins(origins []string, where string) option {
 	for _, o := range origins {
-		if msg := checkOriginEntry("WithAllowOrigins", o); msg != "" {
+		if msg := checkOriginEntry("Options.WebSocketOrigins", o); msg != "" {
 			panic(&RegistrationError{msg: msg + "\n\tregistered at " + where})
 		}
 	}
 	if len(origins) == 0 {
-		panic(&RegistrationError{msg: "WithAllowOrigins is given no origin: list the sites that may connect, or use WithAllowAnyOrigin() to say any may\n\tregistered at " + where})
+		panic(&RegistrationError{msg: "Options.WebSocketOrigins is empty: list the sites that may connect, set AnyWebSocketOrigin to say any may, or leave it nil for the route's own host only\n\tregistered at " + where})
 	}
 	return func(a *App) {
-		if a.origin != nil && a.origin.any {
-			panic(&RegistrationError{msg: "WithAllowOrigins and WithAllowAnyOrigin() are both given: AllowAnyOrigin lets every site in, so the list would mean nothing; keep one\n\tregistered at " + where})
-		}
-		if a.origin == nil {
-			a.origin = &originPolicy{}
-		}
-		if a.originWhere == "" {
-			a.originWhere = where
-		}
-		a.origin.list = append(a.origin.list, lowerAll(origins)...)
+		a.origin = &originPolicy{list: lowerAll(origins)}
+		a.originWhere = where
 	}
 }
 
-// WithAllowAnyOrigin is AllowAnyOrigin for every WebSocket route of the app.
-func WithAllowAnyOrigin() Option {
-	where := callerWhere()
+// withAllowAnyOrigin is the option of Options.AnyWebSocketOrigin: AllowAnyOrigin for every
+// WebSocket route of the app.
+func withAllowAnyOrigin(where string) option {
 	return func(a *App) {
-		if a.origin != nil && len(a.origin.list) > 0 {
-			panic(&RegistrationError{msg: "WithAllowAnyOrigin() and WithAllowOrigins are both given: AllowAnyOrigin lets every site in, so the list would mean nothing; keep one\n\tregistered at " + where})
-		}
 		a.origin = &originPolicy{any: true}
+		a.originWhere = where
 	}
 }
 
-// WithGoAwaySpread sets the longest window over which Shutdown spreads the Close 1001 it sends
-// every open WebSocket, so that the clients do not all reconnect to the next instance in the same
-// moment (ADR 0029). The window is 1 ms for each open socket, at most d, and at most half of what
-// is left of Shutdown's context, whichever is shortest; each socket is told after a random share
-// of it. The default is 3 s, which spreads 3,000 sockets and more over 3 s: give a larger d when
-// the instances that take the reconnects cannot take as many as that a second (20,000 sockets
-// over d of 10 s are told to go at about 2,000 a second). d is a ceiling, not a delay: fewer
-// sockets still get 1 ms each, and a Shutdown context with less than 2*d left shortens the window
-// to half of it. Shutdown logs the window it used, with a warning that says so when the context
-// cut it. Read the arithmetic as a plan, not a measurement. The option has no effect on an app
-// with no WebSocket route. It is not WithShutdownDelay, which is how long the listener stays
-// open before any of this.
-//
-// New panics for a d that is zero or negative, and for the option given twice.
-func WithGoAwaySpread(d time.Duration) Option {
+// withGoAwaySpread is the option of Options.GoAwaySpread: the longest window over which the drain
+// spreads the Close 1001 it sends every open WebSocket, so that the clients do not all reconnect
+// to the next instance in the same moment (ADR 0029). The window is 1 ms for each open socket, at
+// most d, and at most half of what is left of the grace, whichever is shortest; each socket is
+// told after a random share of it. The default is 3 s, which spreads 3,000 sockets and more over
+// 3 s: give a larger d when the instances that take the reconnects cannot take as many as that a
+// second. d is a ceiling, not a delay. The drain logs the window it used, with a warning that says
+// so when the grace cut it. It has no effect on an app with no WebSocket route. New panics for a
+// negative d.
+func withGoAwaySpread(d time.Duration, where string) option {
 	return func(a *App) {
-		where := callerWhere()
-		if a.goAwayWhere != "" {
-			panic(&RegistrationError{msg: "WithGoAwaySpread: given twice (first at " + a.goAwayWhere + ", again at " + where + "): give one window"})
-		}
 		if d <= 0 {
-			panic(&RegistrationError{msg: fmt.Sprintf("WithGoAwaySpread: the window is %v, which is not a window: give a positive duration such as 10*time.Second, or leave the option out for the default of 3s\n\tregistered at %s", d, where)})
+			panic(&RegistrationError{msg: fmt.Sprintf("Options.GoAwaySpread: the window is %v, which is not a window: give a positive duration such as 10*time.Second, or zero for the default of 3s\n\tregistered at %s", d, where)})
 		}
 		a.goAwaySpread, a.goAwayWhere = d, where
 		a.custom["go-away spread"] = true
@@ -660,45 +641,12 @@ func originOf(ex *engine.Exchange) (origin string, bad bool) {
 
 // ---- Registration ----
 
-// WebSocket registers a WebSocket route (ADR 0036): a GET whose handshake runs the pipeline of a
-// typed route and whose handler receives the typed Input and a Socket to send on, and returns the
-// Inbox that receives the socket's messages:
-//
-//	join := app.WebSocket("/rooms/{id}", rooms.Join)
-//
-//	func (r *Rooms) Join(ctx context.Context, in JoinRoom, s *bites.Socket[Out]) (bites.Inbox[Out, Msg], error)
-//
-// The Input, its Providers, Validate and the middleware around the route are run before the 101,
-// after the Origin check, and an error returned before the Inbox is the answer in place of the
-// upgrade. Msg is decoded from the JSON of each text message (or []byte, or Raw[T]); Out is
-// encoded as JSON for each Send, or sent as a binary frame when it is []byte. A mistake in those
-// types panics now (ADR 0007).
-//
-// It returns the route's Route, the one way to write its URL (ADR 0107), as Get does: a page that
-// opens the socket is given join.URL(fill), with the ws: or wss: scheme in front.
-func (a *App) WebSocket[In, Out, Msg any](pattern string, h func(context.Context, In, *Socket[Out]) (Inbox[Out, Msg], error), opts ...RouteOption) Route[In] {
-	where := callerWhere()
-	a.seal("WebSocket "+pattern, where)
-	a.mu.Lock()
-	enclosing := a.provOpts
-	a.mu.Unlock()
-	return registerWS(a, "", pattern, h, scoped(enclosing, opts), where)
-}
-
-// WebSocket registers a WebSocket route under the group's prefix and returns its Route (see
-// App.WebSocket).
-func (g *Group) WebSocket[In, Out, Msg any](pattern string, h func(context.Context, In, *Socket[Out]) (Inbox[Out, Msg], error), opts ...RouteOption) Route[In] {
-	where := callerWhere()
-	g.seal("WebSocket "+g.prefix+pattern, where)
-	return registerWS(g.app, g.prefix, pattern, h, scoped(g.opts, opts), where)
-}
-
 type wsRoute[In, Out, Msg any] struct {
 	h        func(context.Context, In, *Socket[Out]) (Inbox[Out, Msg], error)
 	in       *inputPlan
 	cfg      routeConfig
 	plan     *wsPlan
-	validate func(In) error
+	validate func(*In) error
 }
 
 func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context.Context, In, *Socket[Out]) (Inbox[Out, Msg], error), opts []RouteOption, where string) Route[In] {
@@ -710,9 +658,6 @@ func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.serving {
-		panic(&RegistrationError{msg: "route " + label + " registered at " + where + " after the app started serving: routes can be added only before it does"})
-	}
 	rt := a.addRoute("GET", full, label, where)
 	cfg := routeConfig{maxBody: a.limits.MaxBody, bodyTimeout: a.limits.BodyTimeout, maxMessage: a.limits.MaxMessage, origin: a.origin, originDepth: -1}
 	if a.origin != nil {
@@ -773,10 +718,7 @@ func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context
 	}
 	a.methods["GET"] = true
 	wr := &wsRoute[In, Out, Msg]{h: h, in: in, cfg: cfg, plan: plan}
-	if in.validates {
-		m, _ := reflect.TypeFor[In]().MethodByName("Validate")
-		wr.validate = m.Func.Interface().(func(In) error)
-	}
+	wr.validate = validatorOf[In](in)
 	rt.serve = wr.serve
 	if err := a.bindMiddleware(cfg.mw, where); err != nil {
 		fail(err)
@@ -942,7 +884,7 @@ func (rt *wsRoute[In, Out, Msg]) afterProviders(f *provFrame) {
 // call runs Validate and the handler, and upgrades when the handler returns an Inbox.
 func (rt *wsRoute[In, Out, Msg]) call(a *App, ex *engine.Exchange, ctx context.Context, in In, key []byte) {
 	if rt.validate != nil {
-		if err := rt.validate(in); err != nil {
+		if err := rt.validate((*In)(noescapeP(unsafe.Pointer(&in)))); err != nil {
 			a.answerInvalid(ex, err)
 			return
 		}

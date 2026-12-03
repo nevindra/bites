@@ -90,7 +90,7 @@ type echo struct{ Body []byte }
 // routes that set cookies and redirect.
 func clientApp(clk bites.Clock, key byte, store bites.SessionStore) (*bites.App, *bites.Sessions[login]) {
 	sessions := bites.NewSessions[login](bites.SessionOptions{Keys: [][]byte{bytes.Repeat([]byte{key}, 32)}, Store: store, MaxAge: time.Hour})
-	app := bites.New(bites.WithClock(clk))
+	app := bites.New(bites.Options{Clock: clk})
 	app.Provide(sessions.Load)
 	app.Provide(func(_ context.Context, _ bites.Request, d struct{ Session bites.Session[login] }) (who, error) {
 		if d.Session.IsNew() {
@@ -101,70 +101,73 @@ func clientApp(clk bites.Clock, key byte, store bites.SessionStore) (*bites.App,
 	app.Provide(func(_ context.Context, req bites.Request, _ struct{}) (seen, error) {
 		return seen{Cookie: req.Header("Cookie")}, nil
 	})
-	signedIn := bites.Policy(func(context.Context, bites.Request, struct{ W who }) error { return nil })
-	onlyUserOne := bites.Policy(func(_ context.Context, _ bites.Request, d struct{ W who }) error {
+	signedIn := bites.Allow(func(context.Context, bites.Request, struct{ W who }) error { return nil })
+	onlyUserOne := bites.Allow(func(_ context.Context, _ bites.Request, d struct{ W who }) error {
 		if d.W.ID != 1 {
 			return bites.Forbidden("only user 1")
 		}
 		return nil
 	})
-	pub := bites.Public()
 
-	app.Post("/sign-in", func(ctx context.Context, in signIn) (bites.OK[who], error) {
+	app.Public().Post("/sign-in", func(ctx context.Context, in signIn) (bites.OK[who], error) {
 		c, err := in.Session.Renew(ctx, login{UserID: in.Body.ID})
 		return bites.OK[who]{Body: who{ID: in.Body.ID}, Cookies: []bites.SetCookie{c}}, err
-	}, pub)
-	app.Get("/me", func(_ context.Context, in struct{ W who }) (who, error) { return in.W, nil }, signedIn)
-	app.Get("/admin", func(_ context.Context, in struct{ W who }) (who, error) { return in.W, nil }, onlyUserOne)
-	app.Post("/sign-out", func(ctx context.Context, in signOut) (bites.NoContent, error) {
+	})
+	app.Require(signedIn).Get("/me", func(_ context.Context, in struct{ W who }) (who, error) { return in.W, nil })
+	app.Require(signedIn, onlyUserOne).Get("/admin", func(_ context.Context, in struct{ W who }) (who, error) { return in.W, nil })
+	app.Require(signedIn).Post("/sign-out", func(ctx context.Context, in signOut) (bites.NoContent, error) {
 		c, err := in.Session.Clear(ctx)
 		return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
-	}, signedIn)
+	})
 
-	app.Get("/seen", func(_ context.Context, in struct{ S seen }) (bites.Text, error) {
+	app.Public().Get("/seen", func(_ context.Context, in struct{ S seen }) (bites.Text, error) {
 		return bites.Text{Body: in.S.Cookie}, nil
-	}, pub)
-	app.Get("/admin/seen", func(_ context.Context, in struct{ S seen }) (bites.Text, error) {
+	})
+	app.Public().Get("/admin/seen", func(_ context.Context, in struct{ S seen }) (bites.Text, error) {
 		return bites.Text{Body: in.S.Cookie}, nil
-	}, pub)
-	app.Get("/set", func(context.Context, struct{}) (bites.NoContent, error) {
+	})
+	app.Public().Get("/set", func(context.Context, struct{}) (bites.NoContent, error) {
 		return bites.NoContent{Cookies: []bites.SetCookie{
 			{Name: "plain", Value: "1"},
 			{Name: "scoped", Value: "2", Path: "/admin"},
 			{Name: "timed", Value: "3", MaxAge: time.Minute},
 			{Name: "dated", Value: "4", Expires: time.Date(2026, 1, 1, 0, 30, 0, 0, time.UTC)},
 		}}, nil
-	}, pub)
-	app.Get("/unset", func(context.Context, struct{}) (bites.NoContent, error) {
+	})
+	app.Public().Get("/unset", func(context.Context, struct{}) (bites.NoContent, error) {
 		return bites.NoContent{Cookies: []bites.SetCookie{{Name: "plain", Value: "", MaxAge: -1}}}, nil
-	}, pub)
+	})
 
-	app.Get("/old", func(context.Context, struct{}) (bites.Redirect, error) {
+	app.Public().Get("/old", func(context.Context, struct{}) (bites.Redirect, error) {
 		return bites.Redirect{Location: "/new"}, nil
-	}, pub)
-	app.Get("/new", func(context.Context, struct{}) (bites.Text, error) { return bites.Text{Body: "new"}, nil }, pub)
-	app.Get("/start", func(context.Context, struct{}) (bites.Redirect, error) {
+	})
+	app.Public().Get("/new", func(context.Context, struct{}) (bites.Text, error) { return bites.Text{Body: "new"}, nil })
+	app.Public().Get("/start", func(context.Context, struct{}) (bites.Redirect, error) {
 		return bites.Redirect{Location: "/seen", Cookies: []bites.SetCookie{{Name: "flash", Value: "hi"}}}, nil
-	}, pub)
-	app.Post("/form", func(context.Context, echo) (bites.SeeOther, error) {
+	})
+	app.Public().Post("/form", func(context.Context, echo) (bites.SeeOther, error) {
 		return bites.SeeOther{Location: "/done?ok=1"}, nil
-	}, pub)
-	app.Get("/done", func(context.Context, struct{ Query struct{ OK int } }) (bites.Text, error) {
+	})
+	app.Public().Get("/done", func(context.Context, struct {
+		OK int `query:"ok"`
+	}) (bites.Text, error) {
 		return bites.Text{Body: "done"}, nil
-	}, pub)
-	app.Post("/keep", func(context.Context, echo) (bites.Redirect, error) {
+	})
+	app.Public().Post("/keep", func(context.Context, echo) (bites.Redirect, error) {
 		return bites.Redirect{Location: "/echo"}, nil
-	}, pub)
-	app.Post("/echo", func(_ context.Context, in echo) (bites.Text, error) { return bites.Text{Body: string(in.Body)}, nil }, pub)
-	app.Get("/loop", func(context.Context, struct{}) (bites.Redirect, error) {
+	})
+	app.Public().Post("/echo", func(_ context.Context, in echo) (bites.Text, error) { return bites.Text{Body: string(in.Body)}, nil })
+	app.Public().Get("/loop", func(context.Context, struct{}) (bites.Redirect, error) {
 		return bites.Redirect{Location: "/loop"}, nil
-	}, pub)
-	app.Get("/away", func(context.Context, struct{}) (bites.Redirect, error) {
+	})
+	app.Public().Get("/away", func(context.Context, struct{}) (bites.Redirect, error) {
 		return bites.Redirect{Location: "https://other.example/x"}, nil
-	}, pub)
-	app.Get("/hdr", func(_ context.Context, in struct{ Header struct{ XTrace string } }) (bites.Text, error) {
-		return bites.Text{Body: in.Header.XTrace}, nil
-	}, pub)
+	})
+	app.Public().Get("/hdr", func(_ context.Context, in struct {
+		XTrace string `header:"X-Trace"`
+	}) (bites.Text, error) {
+		return bites.Text{Body: in.XTrace}, nil
+	})
 	return app, sessions
 }
 
@@ -432,11 +435,11 @@ func TestFollowOnServerDoFailsTheTestNamingTheClient(t *testing.T) {
 func TestACookieABrowserWouldRefuseFailsTheTestSayingWhy(t *testing.T) {
 	t.Parallel()
 	app := bites.New()
-	app.Public()
-	app.Get("/wide", func(context.Context, struct{}) (bites.NoContent, error) {
+
+	app.Public().Get("/wide", func(context.Context, struct{}) (bites.NoContent, error) {
 		return bites.NoContent{Cookies: []bites.SetCookie{{Name: "a", Value: "1", Domain: "other.example"}}}, nil
 	})
-	app.Get("/host", func(context.Context, struct{}) (bites.NoContent, error) {
+	app.Public().Get("/host", func(context.Context, struct{}) (bites.NoContent, error) {
 		return bites.NoContent{Cookies: []bites.SetCookie{{Name: "__Host-a", Value: "1", Path: "/x"}}}, nil
 	})
 	for target, want := range map[string]string{

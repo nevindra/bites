@@ -213,13 +213,13 @@ func (w *wsc) expectEOF() {
 }
 
 // startWS serves an app over memory with a fake clock and a log the test can read.
-func startWS(t *testing.T, register func(app *bites.App), opts ...bites.Option) (*bitetest.Server, *bitetest.Clock, *logBuf) {
+func startWS(t *testing.T, register func(app *bites.App), opts ...func(*bites.Options)) (*bitetest.Server, *bitetest.Clock, *logBuf) {
 	t.Helper()
 	lb := &logBuf{}
 	clk := bitetest.NewClock()
-	all := append([]bites.Option{bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil)))}, opts...)
-	app := bites.New(all...)
-	app.Public()
+	all := append([]func(*bites.Options){func(o *bites.Options) { o.Clock = clk }, func(o *bites.Options) { o.Logger = slog.New(slog.NewTextHandler(lb, nil)) }}, opts...)
+	app := bites.New(optionsOf(all...))
+
 	register(app)
 	return bitetest.Start(t, app), clk, lb
 }
@@ -260,7 +260,9 @@ func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)
 
 type (
 	Empty struct{}
-	wsIn  struct{ Path struct{ ID int64 } }
+	wsIn  struct {
+		ID int64 `path:"id"`
+	}
 	wsMsg struct{ Text string }
 	wsOut struct {
 		Text string `json:"text"`
@@ -276,7 +278,7 @@ func local[Out any]() *realtime.Topics[Out] {
 func feedApp(t *testing.T, rooms *realtime.Topics[wsOut], key string) *wsc {
 	t.Helper()
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		app.WebSocket("/feed", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/feed", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			return bites.Inbox[wsOut, wsMsg]{}, rooms.Subscribe(key, s)
 		})
 	})
@@ -290,8 +292,10 @@ func feedApp(t *testing.T, rooms *realtime.Topics[wsOut], key string) *wsc {
 func roomsApp(t *testing.T, rooms *realtime.Topics[wsOut]) *bitetest.Server {
 	t.Helper()
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		app.WebSocket("/room/{id}", func(_ context.Context, in struct{ Path struct{ ID string } }, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
-			return bites.Inbox[wsOut, wsMsg]{}, rooms.Subscribe(in.Path.ID, s)
+		app.Public().WebSocket("/room/{id}", func(_ context.Context, in struct {
+			ID string `path:"id"`
+		}, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+			return bites.Inbox[wsOut, wsMsg]{}, rooms.Subscribe(in.ID, s)
 		})
 	})
 	return srv
@@ -347,4 +351,13 @@ func (e *room) sock(t *testing.T) *bites.Socket[wsOut] {
 		t.Fatal("the handler was not called in 5 s")
 		return nil
 	}
+}
+
+// optionsOf is the Options the functions fs set, in order.
+func optionsOf(fs ...func(*bites.Options)) bites.Options {
+	var o bites.Options
+	for _, f := range fs {
+		f(&o)
+	}
+	return o
 }

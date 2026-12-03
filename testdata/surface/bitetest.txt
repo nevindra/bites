@@ -102,6 +102,7 @@ method Server.DialWS func(r WSRequest) *WS
 method Server.Do func(r Request) Response
 method Server.OpenEvents func(r Request) *EventStream
 method Server.Read func(c net.Conn, head bool) Response
+method Server.Shutdown func(ctx context.Context) error
 method Server.TryDialWS func(r WSRequest) (*WS, Response)
 method Server.WaitEnded func()
 method WS.Close func(code uint16, reason string)

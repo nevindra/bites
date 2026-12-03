@@ -24,7 +24,7 @@ type SpanID [8]byte
 func (id SpanID) String() string { return hex.EncodeToString(id[:]) }
 
 // Trace is a request's W3C trace context (ADR 0059): the trace it belongs to, the span this
-// request is, the caller's span, the flags and the vendors' tracestate. With WithTraceContext the
+// request is, the caller's span, the flags and the vendors' tracestate. With Options.TraceContext the
 // app reads it from the request's traceparent and tracestate headers, and gives the request a
 // span id of its own; TraceFrom returns it to Providers, middleware, handlers and Observers.
 type Trace struct {
@@ -153,31 +153,28 @@ func newTraceID() TraceID {
 	return id
 }
 
-// TraceContext configures WithTraceContext.
+// TraceContext is Options.TraceContext: how the app takes part in W3C Trace Context (ADR 0059).
+// The zero value reads none.
 type TraceContext struct {
+	// On reads every request's traceparent and tracestate headers before any Observer's Start and
+	// any middleware: a request with a valid traceparent gets a Trace with a new span id of its
+	// own, which TraceFrom returns. Nothing is added to the answer. AccessLog writes trace_id and
+	// span_id when the request has a Trace. It costs a scan of the header lines for the two names
+	// and, when a trace is found or begun, its encoding in the request's slab (66 bytes and the
+	// tracestate), which allocates nothing. False, the zero value, reads none.
+	On bool
+
 	// Begin makes a request that arrives with no valid traceparent begin a trace here: a new trace
 	// id, a span id, no parent, and the flags 0 (not sampled), so every request has a trace id for
 	// its log lines and its outgoing calls. Without it such a request has no Trace and an
-	// outgoing call carries none, which leaves beginning a trace to the next service, as it was
-	// without the option.
+	// outgoing call carries none, which leaves beginning a trace to the next service. Begin
+	// implies On.
 	Begin bool
 }
 
-// WithTraceContext makes the app take part in W3C Trace Context (ADR 0059). Every request's
-// traceparent and tracestate headers are read before any Observer's Start and any middleware,
-// and a request with a valid traceparent gets a Trace with a new span id of its own, which
-// TraceFrom returns; with TraceContext.Begin a request without one begins a trace. Nothing is
-// added to the answer. AccessLog writes trace_id and span_id when the request has a Trace.
-//
-// It costs a scan of the header lines for the two names and, when a trace is found or begun,
-// its encoding in the request's slab (66 bytes and the tracestate), which allocates nothing.
-// Giving it twice makes New panic.
-func WithTraceContext(tc TraceContext) Option {
+// withTraceContext is the option of Options.TraceContext.
+func withTraceContext(tc TraceContext, where string) option {
 	return func(a *App) {
-		where := callerWhere()
-		if a.traceOn {
-			panic(&RegistrationError{msg: "WithTraceContext: given twice (first at " + a.traceWhere + ", again at " + where + "): give one TraceContext"})
-		}
 		a.traceOn, a.traceBegin, a.traceWhere = true, tc.Begin, where
 		a.custom["trace context"] = true
 	}
@@ -278,7 +275,7 @@ func decodeTrace(s string) Trace {
 type traceKey struct{}
 
 // TraceFrom returns the trace context of ctx (ADR 0059): the one ContextWithTrace put in ctx or a
-// context it derives from, or else that of the request ctx belongs to, which WithTraceContext or
+// context it derives from, or else that of the request ctx belongs to, which Options.TraceContext or
 // an Observer's Request.SetTrace gave it. It reports false when there is none. It works on a
 // request's context after the request has ended too, since the trace is the request's own memory.
 func TraceFrom(ctx context.Context) (Trace, bool) {

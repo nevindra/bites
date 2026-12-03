@@ -45,7 +45,7 @@ func productExists(ctx context.Context, id int64) bool { return id != 42 }
 
 func order(ctx context.Context, in NewOrder) (bites.NoContent, error) {
 	if !productExists(ctx, in.Body.ProductID) {
-		return bites.NoContent{}, bites.Invalid("body.product_id", "names no product")
+		return bites.NoContent{}, bites.InvalidAt("body.product_id", "names no product")
 	}
 	return bites.NoContent{}, nil
 }
@@ -62,7 +62,7 @@ Two answers are not 400, because the request's form is wrong rather than its con
 <!-- compiles: decls -->
 ```go
 type Pay struct {
-	Path struct{ OrderID int64 }
+	OrderID int64 `path:"order_id"`
 }
 
 var errPaid = errors.New("already paid")
@@ -75,7 +75,7 @@ func charge(ctx context.Context, id int64) error {
 }
 
 func pay(ctx context.Context, in Pay) (bites.NoContent, error) {
-	switch err := charge(ctx, in.Path.OrderID); {
+	switch err := charge(ctx, in.OrderID); {
 	case errors.Is(err, errPaid):
 		return bites.NoContent{}, bites.Conflict("this order is already paid")
 	case err != nil:
@@ -103,7 +103,7 @@ The framework answers input mistakes with 400, never 422; [`UnprocessableEntity`
 <!-- compiles: decls -->
 ```go
 func payWithCode(ctx context.Context, in Pay) (bites.NoContent, error) {
-	if err := charge(ctx, in.Path.OrderID); err != nil {
+	if err := charge(ctx, in.OrderID); err != nil {
 		return bites.NoContent{}, bites.Conflict("this order is already paid").
 			With("code", "order_paid").
 			With("retryable", false)
@@ -135,7 +135,7 @@ type StaleBatch struct {
 }
 
 func registerOps(app *bites.App) {
-	app.Post("/docs/{id}/ops", func(ctx context.Context, in struct{ Path struct{ ID int64 } }) (bites.NoContent, error) {
+	app.Public().Post("/docs/{id}/ops", func(ctx context.Context, in struct{ ID int64 `path:"id"` }) (bites.NoContent, error) {
 		return bites.NoContent{}, bites.WithMembers(bites.Conflict("the batch is stale"), StaleBatch{
 			Conflicts: []Conflict{{ID: "b1", Reason: "version"}},
 		})
@@ -159,10 +159,10 @@ A field of the struct that is written as `type`, `title`, `status`, `detail`, `i
 <!-- compiles: decls -->
 ```go
 func loadOrder(ctx context.Context, in Pay) (bites.NoContent, error) {
-	err := charge(ctx, in.Path.OrderID)
+	err := charge(ctx, in.OrderID)
 	if err != nil {
 		// "load order 7" never reaches the client; "no such order" does, as a 404.
-		return bites.NoContent{}, fmt.Errorf("load order %d: %w", in.Path.OrderID, bites.NotFound("no such order"))
+		return bites.NoContent{}, fmt.Errorf("load order %d: %w", in.OrderID, bites.NotFound("no such order"))
 	}
 	return bites.NoContent{}, nil
 }
@@ -196,14 +196,14 @@ If a chain holds both a `StatusError` and such a type, the nearer one decides. T
 
 A module's error that blames the client states its status the same way, so you return it as it is (`pg.ErrNotFound` is a 404, `storage.ErrTooLarge` a 413, `pgjobs.ErrNotFound` a 404); an error that means your own code was wrong, such as `password.ErrTooLong` reaching `Hash`, is a 500 and a log line, because the Input should have bounded the field and named it in a 400.
 
-The framework maps no driver's errors, because that would mean importing the driver ([ADR 0006](../adr/0006-no-third-party-dependency-in-the-core.md)). Turning `pgx.ErrNoRows` or `sql.ErrNoRows` into a 404 is yours: one line in the handler, as `pay` does above, or once for the whole app in [`WithErrorMapper`](#mapping-errors-you-do-not-own). A `StatusError` is an error whose `Error()` is the message, or `404 Not Found` when the message is empty.
+The framework maps no driver's errors, because that would mean importing the driver ([ADR 0006](../adr/0006-no-third-party-dependency-in-the-core.md)). Turning `pgx.ErrNoRows` or `sql.ErrNoRows` into a 404 is yours: one line in the handler, as `pay` does above, or once for the whole app in [`Options.ErrorMapper`](#mapping-errors-you-do-not-own). A `StatusError` is an error whose `Error()` is the message, or `404 Not Found` when the message is empty.
 
 ## Mapping errors you do not own
 
-**A driver's error cannot have an `HTTPError` method, so the app says once what each one means with [`WithErrorMapper`](../reference/errors.md#witherrormapper).** The function gets the error as it was returned, wrapped or not, and returns the `StatusError` it stands for, or nil. Without it every handler converts, or every unconverted `pgx.ErrNoRows` is a 500 ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)):
+**A driver's error cannot have an `HTTPError` method, so the app says once what each one means with [`Options.ErrorMapper`](../reference/errors.md#optionserrormapper).** The function gets the error as it was returned, wrapped or not, and returns the `StatusError` it stands for, or nil. Without it every handler converts, or every unconverted `pgx.ErrNoRows` is a 500 ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)):
 
 ```go
-app := bites.New(bites.WithErrorMapper(func(err error) *bites.StatusError {
+app := bites.New(bites.Options{ErrorMapper: func(err error) *bites.StatusError {
 	var pg *pgconn.PgError
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -214,7 +214,7 @@ app := bites.New(bites.WithErrorMapper(func(err error) *bites.StatusError {
 		return bites.UnprocessableEntity("the record breaks a rule")
 	}
 	return nil
-}))
+}})
 ```
 
 A handler then returns `fmt.Errorf("insert order: %w", err)` and the client gets the 409. The rules:

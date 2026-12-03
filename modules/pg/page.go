@@ -67,33 +67,30 @@ func (o Order) check(where string, rt *rowType) []int {
 // Cursor is where the next page of a Feed starts, as opaque text a client sends back in a query
 // parameter: Items.Next of one answer is the After of the next request. It holds the values of
 // the order's columns in the last row, readable by anyone who decodes it, and is not signed: a
-// changed cursor can only start the list somewhere else the query already allows. Text that is not
-// a cursor is a 400 naming the parameter (Pattern and Length); a cursor of another list or with
-// values of the wrong type is a 400 from Fetch. The zero Cursor is not a cursor.
+// changed cursor can only start the list somewhere else the query already allows. A cursor is 1 to
+// 1024 characters of the base64url alphabet; the field that holds one states it, so text that is
+// not a cursor is a 400 naming the parameter:
+//
+//	After bites.Opt[pg.Cursor] `query:"after" validate:"min=1,max=1024" pattern:"^[A-Za-z0-9_-]+$"`
+//
+// A cursor of another list or with values of the wrong type is a 400 from Fetch. The zero Cursor
+// is not a cursor.
 type Cursor string
 
-// Length bounds a cursor to 1 to 1024 characters.
-func (Cursor) Length() (min, max int) { return 1, 1024 }
-
-// Pattern is the base64url alphabet a cursor is written in.
-func (Cursor) Pattern() string { return `^[A-Za-z0-9_-]+$` }
-
-// Limit is how many rows a page holds, from 1 to 200, the bound a client cannot raise. A Query
-// section gives the default it wants with Defaults (ADR 0041), so the API document states it:
+// Limit is how many rows a page holds, from 1 to 200, the bound a client cannot raise. The field
+// that holds one states the bound, so a value outside it is a 400 naming the parameter, and the
+// default it wants with a default tag (ADR 0041), so the API document states both:
 //
-//	func (ListQuery) Defaults() map[string]string { return map[string]string{"Limit": "50"} }
+//	Limit pg.Limit `query:"limit" validate:"min=1,max=200" default:"50"`
+//
+// Fetch refuses a limit outside 1 to 200 with an error.
 type Limit int
-
-// Range bounds a limit to 1 to 200.
-func (Limit) Range() (min, max int64) { return 1, 200 }
 
 // Offset is how many rows a Page skips, from 0 to 10000: a deeper offset makes Postgres read and
 // throw away every row before it, a cost a client would control. A list deeper than that is a
-// Feed.
+// Feed. The field that holds one states the bound (Offset pg.Offset `query:"offset" validate:"min=0,max=10000"`);
+// Fetch refuses an offset outside it with an error.
 type Offset int
-
-// Range bounds an offset to 0 to 10000.
-func (Offset) Range() (min, max int64) { return 0, 10000 }
 
 // FeedPage is a page of a Feed: the rows, and the cursor of the next page, absent on the last.
 type FeedPage[T any] struct {
@@ -172,7 +169,7 @@ func (f *Feed[T]) Fetch(ctx context.Context, db DB, after bites.Opt[Cursor], lim
 		return out, err
 	}
 	if limit < 1 || limit > 200 {
-		return out, fmt.Errorf("pg: %s: the limit %d is outside 1 to 200: pass the pg.Limit the Query section decoded", f.named(), limit)
+		return out, fmt.Errorf("pg: %s: the limit %d is outside 1 to 200: pass the pg.Limit the query field decoded", f.named(), limit)
 	}
 	send := pgArgs(args)
 	sql := f.first
@@ -302,7 +299,7 @@ func (p *Page[T]) Fetch(ctx context.Context, db DB, offset Offset, limit Limit, 
 		return out, err
 	}
 	if limit < 1 || limit > 200 || offset < 0 || offset > 10000 {
-		return out, fmt.Errorf("pg: %s: the limit %d or the offset %d is outside its range (1 to 200, 0 to 10000): pass the pg.Limit and pg.Offset the Query section decoded", p.named(), limit, offset)
+		return out, fmt.Errorf("pg: %s: the limit %d or the offset %d is outside its range (1 to 200, 0 to 10000): pass the pg.Limit and pg.Offset the query fields decoded", p.named(), limit, offset)
 	}
 	send := append(pgArgs(args)[:len(args):len(args)], int64(limit), int64(offset))
 	items, err := readAll[T](ctx, db, &p.decl, p.rt, &p.plans, p.paged, send, 1, &out.Total)

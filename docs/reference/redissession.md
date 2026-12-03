@@ -75,7 +75,7 @@ Store implements `bites.OwnerSessionStore` over Redis or Valkey. Make one with `
 func (s *Store) Load(ctx context.Context, id string) ([]byte, bool, error)
 ```
 
-Load returns the data saved for `id`, and false when there is none or it has expired. A session has expired when its expiry is not after `bites.Now(ctx)`, the application's clock (`WithClock`, `bitetest.Clock`): the clock that computed the expiry and that checks the one sealed in the cookie ([ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md)) decides, never Redis's. A ctx that carries no app reads `time.Now()`.
+Load returns the data saved for `id`, and false when there is none or it has expired. A session has expired when its expiry is not after `bites.Now(ctx)`, the application's clock (`Options.Clock`, `bitetest.Clock`): the clock that computed the expiry and that checks the one sealed in the cookie ([ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md)) decides, never Redis's. A ctx that carries no app reads `time.Now()`.
 
 ### `redissession.Store.Save`
 

@@ -46,38 +46,30 @@ type Deps struct {
 [[- end]]
 }
 
-// appOptions are the options of every app the binary serves, the one with the routes and the one
-// of the work role.
-func appOptions(d Deps) []bites.Option {
-	opts := []bites.Option{
-		bites.WithObserver(bites.AccessLog()),
-		bites.WithHealth(bites.Health{Live: "/livez", Ready: "/readyz"}),
+// appOptions are the Options of every app the binary serves, the one with the routes and the one
+// of the work role. Health is on by default, at /livez and /readyz.
+func appOptions(d Deps) bites.Options {
+	return bites.Options{
+		Observers: []bites.Observer{bites.AccessLog()},
 		// Every limit is on by default; this lowers the body limit to what a JSON API of small
 		// records needs. A route that takes more states its own: bites.MaxBody(n).
-		bites.WithLimits(bites.Limits{MaxBody: 64 << 10}),
+		Limits:         bites.Limits{MaxBody: 64 << 10},
+		Logger:         d.Logger, // nil is slog.Default()
+		Clock:          d.Clock,  // nil is the real clock
+		TrustedProxies: bites.TrustedProxies{Prefixes: d.TrustedProxies},
 	}
-	if d.Logger != nil {
-		opts = append(opts, bites.WithLogger(d.Logger))
-	}
-	if d.Clock != nil {
-		opts = append(opts, bites.WithClock(d.Clock))
-	}
-	if len(d.TrustedProxies) > 0 {
-		opts = append(opts, bites.WithTrustedProxies(bites.TrustedProxies{Prefixes: d.TrustedProxies}))
-	}
-	return opts
 }
 
 // newWorkerApp is the app of the work role: none of the application's routes, only /livez and
-// /readyz for the orchestrator, and the Services main adds.
-func newWorkerApp(d Deps) *bites.App { return bites.New(appOptions(d)...) }
+// /readyz for the orchestrator, and the Components main gives Manage.
+func newWorkerApp(d Deps) *bites.App { return bites.New(appOptions(d)) }
 
-// newApp registers every route of the app. main serves what it returns and the tests build it
-// too, so a Registration mistake (a route with no policy, an Input that does not fit its pattern)
-// fails go test with the route and the line, before a deploy. The openapi command builds it as
+// newApp adds every route of the app. main serves what it returns and the tests build and Check
+// it too, so a Registration mistake (an Input that does not fit its pattern) fails go test with
+// the route and the line, before a deploy; a route with no policy does not compile. The openapi command builds it as
 // well, with Deps that connect to nothing, so Registration never touches the pool.
 func newApp(d Deps) *bites.App {
-	app := bites.New(appOptions(d)...)
+	app := bites.New(appOptions(d))
 
 	// The cheap limit by client address comes first, so a flood stops before any work.
 	perAddress := limit.NewRate(limit.RateOptions{Name: "address", Limit: 600, Period: time.Minute, Burst: 100})
@@ -92,23 +84,27 @@ func newApp(d Deps) *bites.App {
 	app.Provide(bites.CustomAuth(bites.SecurityScheme{Type: "apiKey", In: "cookie", Name: "__Host-session"}, auth.User))
 [[- end]]
 
-	// Every route states who may call it, a policy or Public(), or the app does not start.
-	app.OpenAPI("/openapi.json", bites.Info{Title: "[[.Name]]", Version: "0.1.0"}, bites.Public())
+	// Every route is added to a Router that says who may call it: app.Public() or
+	// app.Require(policy). The App has no route methods, so a route that says neither does not compile.
+	public := app.Public()
+	public.OpenAPI("/openapi.json", bites.Info{Title: "[[.Name]]", Version: "0.1.0"})
 [[- if .Auth]]
 
 	// Signing up, in and the password reset are for callers with no session: each is limited per
 	// client address, and sign-in and the reset per account too, in the handler.
 	authLimit := limit.NewRate(limit.RateOptions{Name: "auth-address", Limit: 20, Period: time.Minute, Burst: 10, Store: d.Limits})
-	open := app.Group("/auth", bites.Public(), bites.Use(authLimit), bites.ErrorStatuses(429))
-	open.Post("/sign-up", auth.SignUp, bites.ErrorStatus[pg.Violation](409))
-	open.Post("/sign-in", auth.SignIn)
-	open.Post("/password-reset", auth.RequestReset)
+	open := public.Group("/auth")
+	open.Use(authLimit)
+	limited := bites.ErrorStatuses(429)
+	open.Post("/sign-up", auth.SignUp, limited, bites.ErrorStatus[pg.Violation](409))
+	open.Post("/sign-in", auth.SignIn, limited)
+	open.Post("/password-reset", auth.RequestReset, limited)
 	// The signature is the check of this route: whoever holds a link the app signed may use it.
-	open.Post("/password-reset/confirm", auth.ConfirmReset, bites.SignedBy(auth.signer))
+	open.Post("/password-reset/confirm", auth.ConfirmReset, limited, bites.SignedBy(auth.signer))
 	// The verification link is signed for this path alone, so a reset link does not open it.
-	open.Post("/verify-email/confirm", auth.ConfirmVerification, bites.SignedBy(auth.signer))
+	open.Post("/verify-email/confirm", auth.ConfirmVerification, limited, bites.SignedBy(auth.signer))
 
-	account := app.Group("/auth", bites.Policy(signedIn))
+	account := app.Require(bites.Allow(signedIn)).Group("/auth")
 	account.Get("/me", auth.Me)
 	account.Post("/verify-email", auth.ResendVerification)
 	account.Post("/sign-out", auth.SignOut)
@@ -119,11 +115,11 @@ func newApp(d Deps) *bites.App {
 	notes := &Notes{db: d.DB}
 [[- if .Auth]]
 	// Every route is for a signed-in user, and a note is its author's: another user's is a 404.
-	n := app.Group("/notes", bites.Policy(signedIn))
+	n := app.Require(bites.Allow(signedIn)).Group("/notes")
 [[- else]]
-	// There is no sign-in, so anyone may call these. A route for some callers states its policy
-	// instead, bites.Policy(fn), with fn the function that decides (bites new -auth writes one).
-	n := app.Group("/notes", bites.Public())
+	// There is no sign-in, so anyone may call these. Routes for some callers go on
+	// app.Require(bites.Allow(fn)) instead, with fn the function that decides (bites new -auth writes one).
+	n := public.Group("/notes")
 [[- end]]
 	n.Post("", notes.Create)
 	n.Get("", notes.List)

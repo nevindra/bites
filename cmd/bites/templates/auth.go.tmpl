@@ -59,17 +59,14 @@ func (l Login) SessionOwner() string { return owner(l.UserID) }
 func owner(id int64) string { return strconv.FormatInt(id, 10) }
 
 // Email is an email address, up to 254 characters; the framework checks its form.
+// Each field that holds one states the rule: validate:"email,min=3,max=254".
 type Email string
 
-func (Email) Format() string           { return "email" }
-func (Email) Length() (min, max int)   { return 3, 254 }
-func (e Email) normal() string         { return strings.ToLower(string(e)) }
+func (e Email) normal() string { return strings.ToLower(string(e)) }
 
 // Password is a password of 8 to 256 characters, so a long one is a 400 naming the field and
-// never reaches the hasher.
+// never reaches the hasher. Each field that holds one states the rule: validate:"min=8,max=256".
 type Password string
-
-func (Password) Length() (min, max int) { return 8, 256 }
 
 var (
 	accounts       = pg.NewTable[Account]("users")
@@ -106,13 +103,17 @@ func newAuth(app *bites.App, d Deps) *Auth {
 	if log == nil {
 		log = slog.Default()
 	}
+	now := time.Now // the app's clock: the real one, or the test's
+	if d.Clock != nil {
+		now = d.Clock.Now
+	}
 	return &Auth{
 		db:        d.DB,
 		passwords: &password.Hasher{},
 		sessions:  newSessions(d),
 		signer:     bites.NewSigner(d.SignKey),
 		perAccount: limit.NewRate(limit.RateOptions{Name: "auth-account", Limit: 5, Period: time.Minute, Store: d.Limits}),
-		now:        app.Clock().Now,
+		now:        now,
 		resetPage:  d.ResetPage,
 		verifyPage: d.VerifyPage,
 		jobs:       d.Jobs,
@@ -151,8 +152,8 @@ func signedIn(context.Context, bites.Request, struct{ User User }) error { retur
 
 // verified is the policy of the routes for a user whose email address is verified: any other
 // signed-in user is a 403 that says what to do, and a request with no session is the 401 of the
-// User Provider. State it beside the group's signedIn, bites.Policy(verified), on a route or a
-// group that needs a reachable owner (one that sends mail to the address, or shares something).
+// User Provider. Require it after signedIn, app.Require(bites.Allow(signedIn), bites.Allow(verified)),
+// on the routes that need a reachable owner (one that sends mail to the address, or shares something).
 func verified(_ context.Context, _ bites.Request, in struct{ User User }) error {
 	if !in.User.EmailVerified {
 		return bites.Forbidden("verify your email first: open the link sent to " + in.User.Email + ", or ask for a new one with POST /auth/verify-email")
@@ -162,8 +163,8 @@ func verified(_ context.Context, _ bites.Request, in struct{ User User }) error 
 
 // Credentials are what a client sends to sign up and to sign in.
 type Credentials struct {
-	Email    Email
-	Password Password
+	Email    Email    `validate:"email,min=3,max=254"`
+	Password Password `validate:"min=8,max=256"`
 }
 
 type SignUp struct {
@@ -287,7 +288,9 @@ func (a *Auth) SignOutEverywhere(ctx context.Context, in SignOutEverywhere) (bit
 }
 
 type RequestReset struct {
-	Body struct{ Email Email }
+	Body struct {
+		Email Email `validate:"email,min=3,max=254"`
+	}
 }
 
 // ResetRequested is the answer to every reset request, whatever the email.
@@ -335,12 +338,12 @@ func stamp(hash string) string {
 }
 
 type ConfirmReset struct {
-	// Query is what the link carries besides its signature, which bites.SignedBy checked.
-	Query struct {
-		User  int64
-		Stamp string
+	// User and Stamp are what the link carries besides its signature, which bites.SignedBy checked.
+	User  int64  `query:"user"`
+	Stamp string `query:"stamp"`
+	Body  struct {
+		Password Password `validate:"min=8,max=256"`
 	}
-	Body struct{ Password Password }
 }
 
 // ConfirmReset sets the new password of a reset link and ends every session of the user. A link
@@ -353,8 +356,8 @@ func (a *Auth) ConfirmReset(ctx context.Context, in ConfirmReset) (bites.NoConte
 	// The row is locked while the stamp is compared and the hash replaced, so two uses of one link
 	// at once change the password once and the other gets the 410.
 	err = pg.Tx(ctx, a.db, pg.TxOptions{}, func(tx pg.DB) error {
-		acct, err := lockAccount.One(ctx, tx, in.Query.User)
-		if errors.Is(err, pg.ErrNotFound) || (err == nil && stamp(acct.PasswordHash) != in.Query.Stamp) {
+		acct, err := lockAccount.One(ctx, tx, in.User)
+		if errors.Is(err, pg.ErrNotFound) || (err == nil && stamp(acct.PasswordHash) != in.Stamp) {
 			return bites.Gone("this link was used, or the password changed after it was sent: ask for a new one")
 		}
 		if err != nil {
@@ -369,7 +372,7 @@ func (a *Auth) ConfirmReset(ctx context.Context, in ConfirmReset) (bites.NoConte
 	// Every session ends, one opened by whoever knew the old password included. This runs after the
 	// commit: if it fails the answer is a 500 and the password is changed, so the user signs in
 	// with the new one and signs out everywhere.
-	if _, err := a.sessions.RevokeOwner(ctx, owner(in.Query.User)); err != nil {
+	if _, err := a.sessions.RevokeOwner(ctx, owner(in.User)); err != nil {
 		return bites.NoContent{}, err
 	}
 	return bites.NoContent{}, nil
@@ -410,19 +413,17 @@ func (a *Auth) ResendVerification(ctx context.Context, in struct{ User User }) (
 }
 
 type ConfirmVerification struct {
-	// Query is what the link carries besides its signature, which bites.SignedBy checked.
-	Query struct {
-		User  int64
-		Stamp string
-	}
+	// User and Stamp are what the link carries besides its signature, which bites.SignedBy checked.
+	User  int64  `query:"user"`
+	Stamp string `query:"stamp"`
 }
 
 // ConfirmVerification marks the email of a verification link as verified. It is idempotent: the
 // link used again, or after the email was verified some other way, is the same 204. A link whose
 // account is gone, or whose address changed since it was sent, is a 410.
 func (a *Auth) ConfirmVerification(ctx context.Context, in ConfirmVerification) (bites.NoContent, error) {
-	u, err := userByID.One(ctx, a.db, in.Query.User)
-	if errors.Is(err, pg.ErrNotFound) || (err == nil && stamp(u.Email) != in.Query.Stamp) {
+	u, err := userByID.One(ctx, a.db, in.User)
+	if errors.Is(err, pg.ErrNotFound) || (err == nil && stamp(u.Email) != in.Stamp) {
 		return bites.NoContent{}, bites.Gone("this link is for an address that is no longer the account's: ask for a new one")
 	}
 	if err != nil {

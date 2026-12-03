@@ -2,9 +2,9 @@
 // module of its own so that the core takes no third-party dependency (ADR 0006, ADR 0070). It
 // compresses with github.com/klauspost/compress/zstd at its fastest level:
 //
-//	app := bites.New(bites.WithCompression(bites.Compression{
+//	app := bites.New(bites.Options{Compression: &bites.Compression{
 //		Encoders: []bites.Encoder{brotli.Encoder(), zstd.Encoder(), bites.GzipEncoder()},
-//	}))
+//	}})
 package zstd
 
 import (
@@ -58,7 +58,7 @@ type decoder struct{ pool sync.Pool }
 
 var sharedDecoder = &decoder{}
 
-// Decoder is the zstd Decoder for bites.Decompress and bites.WithDecompression: it decodes a
+// Decoder is the zstd Decoder for bites.Decompress and bites.Options.Decompression: it decodes a
 // request body sent with Content-Encoding: zstd, stopping at the route's MaxBody of decoded
 // bytes. Its readers are pooled and never reach user code (ADR 0008). The decoder's memory is
 // held under the window the frame names, and a frame that names a window over 8 MiB, which RFC

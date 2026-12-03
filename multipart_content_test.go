@@ -22,15 +22,6 @@ import (
 // The content of a file, not its name or the type the client declared, decides what it is (ADR 0044),
 // through the in-memory connections.
 
-// dimPhoto is a profile picture: a PNG, a JPEG or a GIF between 20 and 200 pixels each way.
-type dimPhoto struct{ bites.FormFile }
-
-func (dimPhoto) Accept() []string { return []string{"image/png", "image/jpeg", "image/gif"} }
-func (dimPhoto) MaxSize() int64   { return 1 << 20 }
-func (dimPhoto) Dimensions() bites.Dimensions {
-	return bites.Dimensions{MaxWidth: 200, MaxHeight: 200, MinWidth: 20, MinHeight: 20}
-}
-
 type picOut struct {
 	Sniffed string `json:"sniffed"`
 	Type    string `json:"type"`
@@ -40,17 +31,22 @@ type picOut struct {
 func startPic(t *testing.T, l bites.Limits) func(string) string {
 	t.Helper()
 	srv := startMP(t, func(a *bites.App) {
-		a.Post("/pic", func(_ context.Context, in struct {
-			Form struct{ Pic dimPhoto }
+		a.Public().Post("/pic", func(_ context.Context, in struct {
+			Form struct {
+				// a profile picture: a PNG, a JPEG or a GIF between 20 and 200 pixels each way
+				Pic bites.FormFile `validate:"accept=image/png image/jpeg image/gif,maxsize=1MiB,width=20-200,height=20-200"`
+			}
 		}) (picOut, error) {
 			f := in.Form.Pic
-			return picOut{f.Sniffed, f.ContentType, f.Size}, nil
+			return picOut{f.ContentType, f.DeclaredType, f.Size}, nil
 		}, bites.MaxBody(8<<20))
-		a.Post("/any", func(_ context.Context, in struct {
-			Form struct{ File bites.FormFile }
+		a.Public().Post("/any", func(_ context.Context, in struct {
+			Form struct {
+				File bites.FormFile `validate:"maxsize=4MiB"`
+			}
 		}) (picOut, error) {
 			f := in.Form.File
-			return picOut{f.Sniffed, f.ContentType, f.Size}, nil
+			return picOut{f.ContentType, f.DeclaredType, f.Size}, nil
 		}, bites.MaxBody(8<<20))
 	}, l)
 	return func(raw string) string {
@@ -101,6 +97,7 @@ func picRequest(declared, data string) string {
 }
 
 func TestAFileWhoseContentIsNotInAcceptIsA400NamingBodyCoverAndSayingWhatItIs(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	srv := startMP(t, mpApp(nil), bites.Limits{})
 	// Declared as a PNG, a PDF by its bytes.
 	r := doRaw(t, srv, mpRequest("/mp", field("title", "x")+field("price", "1")+fileField("cover", "c.png", "image/png", "%PDF-1.7 hello")+closing()))
@@ -122,6 +119,7 @@ func TestAFileWhoseContentIsNotInAcceptIsA400NamingBodyCoverAndSayingWhatItIs(t 
 }
 
 func TestAFilesDeclaredTypeAndNameAreNeverChecked(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	srv := startMP(t, mpApp(nil), bites.Limits{})
 	// A PNG by its bytes passes however the client names it.
 	for _, declared := range []string{"text/plain", "application/octet-stream", "", "image/gif"} {
@@ -133,11 +131,14 @@ func TestAFilesDeclaredTypeAndNameAreNeverChecked(t *testing.T) {
 }
 
 func TestAnImageWildcardAcceptsEveryImageTypeTheSnifferKnowsAndNeitherSvgNorHtml(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	srv := startMP(t, func(a *bites.App) {
-		a.Post("/img", func(_ context.Context, in struct {
-			Form struct{ F wildImage }
+		a.Public().Post("/img", func(_ context.Context, in struct {
+			Form struct {
+				F bites.FormFile `validate:"accept=image/*,maxsize=512KiB"`
+			}
 		}) (picOut, error) {
-			return picOut{Sniffed: in.Form.F.Sniffed}, nil
+			return picOut{Sniffed: in.Form.F.ContentType}, nil
 		}, bites.MaxBody(1<<20))
 	}, bites.Limits{})
 	for data, want := range map[string]string{
@@ -154,11 +155,8 @@ func TestAnImageWildcardAcceptsEveryImageTypeTheSnifferKnowsAndNeitherSvgNorHtml
 	}
 }
 
-type wildImage struct{ bites.FormFile }
-
-func (wildImage) Accept() []string { return []string{"image/*"} }
-
 func TestAFilesSniffedTypeIsKeptOnTheFormFileWhetherOrNotTheTypeHasAccept(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	post := startPic(t, bites.Limits{})
 	r := post(mpRequest("/any", fileField("file", "a.dat", "application/x-whatever", "%PDF-1.4")+closing()))
 	if r != `200 {"sniffed":"application/pdf","type":"application/x-whatever","size":8}` {
@@ -171,6 +169,7 @@ func TestAFilesSniffedTypeIsKeptOnTheFormFileWhetherOrNotTheTypeHasAccept(t *tes
 }
 
 func TestAnImageOutsideDimensionsIsA400NamingBodyPicAndSayingTheSizeItHas(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	post := startPic(t, bites.Limits{})
 	for _, kind := range []string{"png", "jpeg", "gif"} {
 		if r := post(picRequest("image/"+kind, encoded(t, kind, 100, 50))); !strings.HasPrefix(r, `200 {"sniffed":"image/`+kind+`"`) {
@@ -200,6 +199,7 @@ func TestAnImageOutsideDimensionsIsA400NamingBodyPicAndSayingTheSizeItHas(t *tes
 }
 
 func TestAnImageThatCannotBeReadIsA400AndNeverDecodedTheHeaderOfAHugeOneIsRefusedBeforeAnyPixelIsAllocated(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	post := startPic(t, bites.Limits{})
 	// The signature of a PNG and nothing after it.
 	r := post(picRequest("image/png", pngMagic+"not a png"))
@@ -225,6 +225,7 @@ func TestAnImageThatCannotBeReadIsA400AndNeverDecodedTheHeaderOfAHugeOneIsRefuse
 }
 
 func TestAFileOfTheWrongTypeIsNeverKeptNotInMemoryAndNotOnDisk(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	dir := t.TempDir()
 	srv := startMP(t, mpApp(nil), bites.Limits{UploadDir: dir})
 	pdf := func(p string) string {
@@ -272,18 +273,26 @@ func TestSniffMediaTypeNamesTheFirstBytesAndYieldsTheWholeFileAgain(t *testing.T
 	}
 	// An Upload part is sniffed and stored whole.
 	srv := startWith(t, func(a *bites.App) {
-		a.Post("/up", func(_ context.Context, in struct{ Body bites.Upload }) (picOut, error) {
+		a.Public().Post("/up", func(_ context.Context, in struct{ Body bites.Upload }) (picOut, error) {
 			var out picOut
-			err := in.Body.Each(func(p bites.Part) error {
+			for {
+				p, err := in.Body.NextPart()
+				if err == io.EOF {
+					return out, nil
+				}
+				if err != nil {
+					return out, err
+				}
 				typ, whole, err := bites.SniffMediaType(p)
 				if err != nil {
-					return err
+					return out, err
 				}
 				n, err := io.Copy(io.Discard, whole)
 				out = picOut{Sniffed: typ, Size: n}
-				return err
-			})
-			return out, err
+				if err != nil {
+					return out, err
+				}
+			}
 		}, bites.MaxBody(1<<20))
 	})
 	data := pngMagic + filler(70<<10)

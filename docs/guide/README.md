@@ -15,7 +15,7 @@ For the pieces together in one program, [`examples/chat`](../../examples/chat/RE
 3. [Handlers](./handlers.md): the shape of a handler, its Input and output, errors, services as plain Go values, and the context.
 4. [Routing](./routing.md): patterns, methods, 404 and 405, groups, and the order a request goes through.
 5. [Requests](./requests.md): the Path, Query, Header, Cookie and Body sections, optional and nullable fields, wire names and JSON bodies.
-6. [Validation](./validation.md): the rules a type carries (`Length`, `Range`, `Format`, `Check`), the constraint types, the `Validate` method and how the 400 lists every mistake.
+6. [Validation](./validation.md): the rules a field carries in its `validate`, `pattern` and `example` tags, the constraint types, the `Validate` method and how the 400 lists every mistake.
 7. [Forms and uploads](./forms-and-uploads.md): the `Form` section and the `Upload` read part by part, with the limits an upload requires.
 8. [Errors](./errors.md): problem+json for every error, status errors, unknown errors, panics and the request ID.
 9. [Responses](./responses.md): status wrappers, headers, cookies, text and bytes, and handlers that return an interface.

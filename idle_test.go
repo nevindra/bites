@@ -28,8 +28,8 @@ import (
 // connection (a field, a pool, a goroutine) shows here.
 
 type Ping struct {
-	Path  struct{ ID int64 }
-	Query struct{ Q Opt[string] }
+	ID int64       `path:"id"`
+	Q  Opt[string] `query:"q"`
 }
 
 type Pong struct {
@@ -143,16 +143,16 @@ func idleMarginal(t *testing.T, useTLS, noPark, proxy bool, ceiling uint64) {
 		opts = append(opts, WithTrustedProxies(TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}}))
 		lopts = append(lopts, ProxyProtocol())
 	}
-	app := New(opts...)
-	app.Public()
-	app.Get("/ping/{id}", func(_ context.Context, in Ping) (Pong, error) { return Pong{ID: in.Path.ID}, nil })
+	app := newWith(opts...)
+
+	app.Public().Get("/ping/{id}", func(_ context.Context, in Ping) (Pong, error) { return Pong{ID: in.ID}, nil })
 	if useTLS {
 		cfg := serverTLSConfig(t)
-		go app.ServeTLS(ln, cfg, lopts...)
+		go app.Serve(context.Background(), ln, append([]ListenOption{TLS(cfg)}, lopts...)...)
 	} else {
-		go app.Serve(ln, lopts...)
+		go app.Serve(context.Background(), ln, lopts...)
 	}
-	defer app.Close()
+	defer app.close()
 
 	cmd := exec.Command(os.Args[0], "-test.run=^TestIdleClientHelper$")
 	cmd.Env = append(os.Environ(), "BITES_IDLE_ADDR="+ln.Addr().String())

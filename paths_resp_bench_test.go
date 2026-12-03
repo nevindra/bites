@@ -46,7 +46,9 @@ func xrItems(n int) []xrItem {
 
 type xrNoIn struct{}
 
-type xrIDIn struct{ Path struct{ ID int64 } }
+type xrIDIn struct {
+	ID int64 `path:"id"`
+}
 
 type xrBodyIn struct {
 	Body struct {
@@ -61,7 +63,7 @@ type xrBodyIn struct {
 }
 
 type xrBodyPathIn struct {
-	Path struct{ ID int64 }
+	ID   int64 `path:"id"`
 	Body struct {
 		Title string
 		Items []xrItem
@@ -69,24 +71,26 @@ type xrBodyPathIn struct {
 }
 
 type xrValidPathIn struct {
-	Path struct{ ID int64 }
+	ID   int64 `path:"id"`
 	Body struct{ Age int }
 }
 
-func (in xrValidPathIn) Validate() error { return nil }
+func (in *xrValidPathIn) Validate() error { return nil }
 
 type xrValidIn struct {
 	Body struct{ Age int }
 }
 
-func (in xrValidIn) Validate() error {
+func (in *xrValidIn) Validate() error {
 	if in.Body.Age < 0 {
-		return bites.Invalid("body.age", "must not be negative")
+		return bites.InvalidAt("body.age", "must not be negative")
 	}
 	return nil
 }
 
-type xrFileIn struct{ Path struct{ Name string } }
+type xrFileIn struct {
+	Name string `path:"name"`
+}
 
 var xrMu sync.Mutex
 
@@ -148,13 +152,17 @@ func xrRead(br *bufio.Reader, keep *strings.Builder) (int, error) {
 
 // xrRun runs one sub-benchmark: the request bytes are written in one Write and `answers`
 // answers read, one connection a RunParallel goroutine. The status is checked once before timing.
-func xrRun(b *testing.B, request []byte, answers, wantStatus int, register func(a *bites.App), opts ...bites.Option) {
-	app := bites.New(append([]bites.Option{bites.WithClock(clock.Real()), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))}, opts...)...)
-	app.Public()
+func xrRun(b *testing.B, request []byte, answers, wantStatus int, register func(a *bites.App), opts ...func(*bites.Options)) {
+	o := bites.Options{Clock: clock.Real(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	for _, f := range opts {
+		f(&o)
+	}
+	app := bites.New(o)
+
 	register(app)
-	ln := memconn.Listen(app.Clock())
-	go app.Serve(ln)
-	defer app.Close()
+	ln := memconn.Listen(bites.ClockForTest(app))
+	go app.Serve(context.Background(), ln)
+	defer bites.CloseForTest(app)
 	c, err := ln.Dial(memconn.Addr{Name: "203.0.113.9:4000"})
 	if err != nil {
 		b.Fatal(err)
@@ -221,7 +229,7 @@ func BenchmarkExploreResponses(b *testing.B) {
 	}
 	list := func(n int) func(a *bites.App) {
 		return func(a *bites.App) {
-			a.Get("/l", func(context.Context, xrNoIn) ([]xrItem, error) { return items[n], nil })
+			a.Public().Get("/l", func(context.Context, xrNoIn) ([]xrItem, error) { return items[n], nil })
 		}
 	}
 	dir := b.TempDir()
@@ -240,18 +248,18 @@ func BenchmarkExploreResponses(b *testing.B) {
 	}
 	defer root.Close()
 	fileRoute := func(a *bites.App) {
-		a.Get("/files/{name}", func(_ context.Context, in xrFileIn) (bites.File, error) {
-			return bites.FileRoot(root, in.Path.Name), nil
+		a.Public().Get("/files/{name}", func(_ context.Context, in xrFileIn) (bites.File, error) {
+			return bites.FileRoot(root, in.Name), nil
 		})
 	}
 	// The ETag of small.txt, asked once from a throwaway app.
 	etag := func() string {
-		app := bites.New(bites.WithClock(clock.Real()), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-		app.Public()
+		app := bites.New(bites.Options{Clock: clock.Real(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
 		fileRoute(app)
-		ln := memconn.Listen(app.Clock())
-		go app.Serve(ln)
-		defer app.Close()
+		ln := memconn.Listen(bites.ClockForTest(app))
+		go app.Serve(context.Background(), ln)
+		defer bites.CloseForTest(app)
 		c, _ := ln.Dial(memconn.Addr{Name: "203.0.113.9:4000"})
 		defer c.Close()
 		c.Write(xrGet("/files/small.txt", ""))
@@ -265,12 +273,12 @@ func BenchmarkExploreResponses(b *testing.B) {
 		b.Fatalf("no etag:\n%s", h.String())
 		return ""
 	}()
-	gz := bites.WithGzip(bites.Gzip{})
+	gz := func(o *bites.Options) { o.Compression = &bites.Compression{} }
 
 	hello := func(a *bites.App) {
-		a.Get("/users/{id}", func(_ context.Context, in xrIDIn) (xrItem, error) { return items[45][0], nil })
-		a.Post("/users", func(_ context.Context, in xrBodyIn) (xrItem, error) { return items[45][0], nil })
-		a.Post("/valid", func(_ context.Context, in xrValidIn) (xrItem, error) { return items[45][0], nil })
+		a.Public().Get("/users/{id}", func(_ context.Context, in xrIDIn) (xrItem, error) { return items[45][0], nil })
+		a.Public().Post("/users", func(_ context.Context, in xrBodyIn) (xrItem, error) { return items[45][0], nil })
+		a.Public().Post("/valid", func(_ context.Context, in xrValidIn) (xrItem, error) { return items[45][0], nil })
 	}
 	pipe := bytes.Repeat(xrGet("/users/42", ""), 16)
 	openapiApp := func(a *bites.App) {
@@ -278,14 +286,14 @@ func BenchmarkExploreResponses(b *testing.B) {
 			p := fmt.Sprintf("/r%d/{id}", i)
 			switch i % 3 {
 			case 0:
-				a.Get(p, func(_ context.Context, in xrIDIn) (xrItem, error) { return xrItem{}, nil })
+				a.Public().Get(p, func(_ context.Context, in xrIDIn) (xrItem, error) { return xrItem{}, nil })
 			case 1:
-				a.Post(p, func(_ context.Context, in xrBodyPathIn) (xrItem, error) { return xrItem{}, nil })
+				a.Public().Post(p, func(_ context.Context, in xrBodyPathIn) (xrItem, error) { return xrItem{}, nil })
 			default:
-				a.Put(p, func(_ context.Context, in xrValidPathIn) ([]xrItem, error) { return nil, nil })
+				a.Public().Put(p, func(_ context.Context, in xrValidPathIn) ([]xrItem, error) { return nil, nil })
 			}
 		}
-		a.OpenAPI("/openapi.json", bites.Info{Title: "T", Version: "1"})
+		a.Public().OpenAPI("/openapi.json", bites.Info{Title: "T", Version: "1"})
 	}
 	type v struct {
 		name    string
@@ -293,7 +301,7 @@ func BenchmarkExploreResponses(b *testing.B) {
 		answers int
 		status  int
 		reg     func(a *bites.App)
-		opts    []bites.Option
+		opts    []func(*bites.Options)
 	}
 	for _, c := range []v{
 		{"err_404", xrGet("/nope", ""), 1, 404, hello, nil},
@@ -304,23 +312,23 @@ func BenchmarkExploreResponses(b *testing.B) {
 		{"list_100", xrGet("/l", ""), 1, 200, list(100), nil},
 		{"list_1000", xrGet("/l", ""), 1, 200, list(1000), nil},
 		{"body_16KiB_in", xrPost("/users", xrJSONBody(100)), 1, 200, hello, nil},
-		{"gzip_4KiB", xrGet("/l", "Accept-Encoding: gzip\r\n"), 1, 200, list(45), []bites.Option{gz}},
-		{"gzip_64KiB", xrGet("/l", "Accept-Encoding: gzip\r\n"), 1, 200, list(700), []bites.Option{gz}},
+		{"gzip_4KiB", xrGet("/l", "Accept-Encoding: gzip\r\n"), 1, 200, list(45), []func(*bites.Options){gz}},
+		{"gzip_64KiB", xrGet("/l", "Accept-Encoding: gzip\r\n"), 1, 200, list(700), []func(*bites.Options){gz}},
 		{"nogzip_4KiB_ref", xrGet("/l", ""), 1, 200, list(45), nil},
 		{"nogzip_64KiB_ref", xrGet("/l", ""), 1, 200, list(700), nil},
 		{"file_4KiB", xrGet("/files/small.txt", ""), 1, 200, fileRoute, nil},
 		{"file_1MiB", xrGet("/files/big.txt", ""), 1, 200, fileRoute, nil},
 		{"file_304", xrGet("/files/small.txt", "If-None-Match: "+etag+"\r\n"), 1, 304, fileRoute, nil},
 		{"file_range", xrGet("/files/big.txt", "Range: bytes=1000-5095\r\n"), 1, 206, fileRoute, nil},
-		{"static_4KiB", xrGet("/s/small.txt", ""), 1, 200, func(a *bites.App) { a.Static("/s", bites.Static{Root: root}) }, nil},
+		{"static_4KiB", xrGet("/s/small.txt", ""), 1, 200, func(a *bites.App) { a.Public().Static("/s", bites.Static{Root: root}) }, nil},
 		{"html_bytes", xrGet("/h", ""), 1, 200, func(a *bites.App) {
 			page := bytes.Repeat([]byte("<p>hello</p>"), 300)
-			a.Get("/h", func(context.Context, xrNoIn) (bites.Bytes, error) {
+			a.Public().Get("/h", func(context.Context, xrNoIn) (bites.Bytes, error) {
 				return bites.Bytes{ContentType: "text/html; charset=utf-8", Body: page}, nil
 			})
 		}, nil},
 		{"stdhttp_mount", xrGet("/plain", ""), 1, 200, func(a *bites.App) {
-			stdhttp.Mount(a, "/plain", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			stdhttp.Mount(a.Public(), "/plain", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				w.Write([]byte(`{"id":42,"name":"Ada Lovelace","email":"ada@example.com","age":36}`))
 			}))
@@ -338,22 +346,22 @@ func BenchmarkExploreRegistration(b *testing.B) {
 		b.Run(fmt.Sprintf("routes_%d", n), func(b *testing.B) {
 			b.ReportAllocs()
 			for range b.N {
-				app := bites.New(bites.WithClock(clock.Real()), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-				app.Public()
+				app := bites.New(bites.Options{Clock: clock.Real(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
 				for i := range n {
 					p := fmt.Sprintf("/r%d/{id}", i)
 					switch i % 4 {
 					case 0:
-						app.Get(p, func(_ context.Context, in xrIDIn) (xrItem, error) { return xrItem{}, nil })
+						app.Public().Get(p, func(_ context.Context, in xrIDIn) (xrItem, error) { return xrItem{}, nil })
 					case 1:
-						app.Post(p, func(_ context.Context, in xrBodyPathIn) (xrItem, error) { return xrItem{}, nil })
+						app.Public().Post(p, func(_ context.Context, in xrBodyPathIn) (xrItem, error) { return xrItem{}, nil })
 					case 2:
-						app.Put(p, func(_ context.Context, in xrValidPathIn) ([]xrItem, error) { return nil, nil })
+						app.Public().Put(p, func(_ context.Context, in xrValidPathIn) ([]xrItem, error) { return nil, nil })
 					default:
-						app.Delete(p, func(_ context.Context, in xrIDIn) (bites.NoContent, error) { return bites.NoContent{}, nil })
+						app.Public().Delete(p, func(_ context.Context, in xrIDIn) (bites.NoContent, error) { return bites.NoContent{}, nil })
 					}
 				}
-				app.OpenAPI("/openapi.json", bites.Info{Title: "T", Version: "1"})
+				app.Public().OpenAPI("/openapi.json", bites.Info{Title: "T", Version: "1"})
 				bites.StartForTest(app)
 			}
 			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(n), "ns/route")

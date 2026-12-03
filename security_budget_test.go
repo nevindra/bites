@@ -38,7 +38,7 @@ func TestClientAddrAndSchemeAllocateNothingBehindTrustedProxies(t *testing.T) {
 		{"a trusted peer, a single-address header", "CF-Connecting-IP: 198.51.100.9\r\n",
 			[]Option{WithTrustedProxies(TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}, Header: "CF-Connecting-IP"})}},
 	} {
-		c := memRigWith(t, tc.opts, func(a *App) { a.Use(readsClient); a.Post("/users/{id}", budgetHandler) })
+		c := memRigWith(t, tc.opts, func(a *App) { a.Use(readsClient); a.Public().Post("/users/{id}", budgetHandler) })
 		got := keepAlive(t, c, postWith("/users/42?expand=true&page=3", tc.extra, typedBody), "HTTP/1.1 200 OK")
 		t.Logf("%s: %v allocations per request", tc.name, got)
 		if got != 2 {
@@ -77,7 +77,7 @@ func TestPublicHostAndPrefixAllocateNothingAndPublicURLAllocatesItsString(t *tes
 		{"PublicHost and PublicPrefix from a trusted peer", forwarded, readsPublicHostAndPrefix, 2},
 		{"PublicURL from a trusted peer", forwarded, readsPublicURL, 3},
 	} {
-		c := memRigWith(t, rewriters, func(a *App) { a.Use(tc.mw); a.Post("/users/{id}", budgetHandler) })
+		c := memRigWith(t, rewriters, func(a *App) { a.Use(tc.mw); a.Public().Post("/users/{id}", budgetHandler) })
 		got := keepAlive(t, c, postWith("/users/42?expand=true&page=3", tc.extra, typedBody), "HTTP/1.1 200 OK")
 		t.Logf("%s: %v allocations per request", tc.name, got)
 		if got != tc.want {
@@ -92,12 +92,12 @@ func TestPublicHostAndPrefixAllocateNothingAndPublicURLAllocatesItsString(t *tes
 // memRigWith is memRig with extra options for New. The client is 203.0.113.9:4000.
 func memRigWith(t *testing.T, opts []Option, register func(*App)) net.Conn {
 	t.Helper()
-	app := New(append([]Option{WithClock(clock.NewFake(time.Now())), WithLogger(quiet())}, opts...)...)
-	app.Public()
+	app := newWith(append([]Option{WithClock(clock.NewFake(time.Now())), WithLogger(quiet())}, opts...)...)
+
 	register(app)
-	ln := memconn.Listen(app.Clock())
-	go app.Serve(ln)
-	t.Cleanup(func() { app.Close() })
+	ln := memconn.Listen(app.clk)
+	go app.Serve(context.Background(), ln)
+	t.Cleanup(func() { app.close() })
 	c, err := ln.Dial(memconn.Addr{Name: "203.0.113.9:4000"})
 	if err != nil {
 		t.Fatal(err)
@@ -108,13 +108,11 @@ func memRigWith(t *testing.T, opts []Option, register func(*App)) net.Conn {
 type budgetUser struct{ ID string }
 
 type budgetAuthedIn struct {
-	User  budgetUser
-	Path  struct{ ID int64 }
-	Query struct {
-		Expand Opt[bool]
-		Page   int
-	}
-	Body struct {
+	User   budgetUser
+	ID     int64     `path:"id"`
+	Expand Opt[bool] `query:"expand"`
+	Page   int       `query:"page"`
+	Body   struct {
 		Name  string
 		Email string
 		Age   int
@@ -122,18 +120,16 @@ type budgetAuthedIn struct {
 }
 
 func budgetAuthedHandler(_ context.Context, in budgetAuthedIn) (budgetOut, error) {
-	return budgetOut{ID: in.Path.ID, Name: in.Body.Name, Email: in.Body.Email, Age: in.Body.Age, Page: in.Query.Page}, nil
+	return budgetOut{ID: in.ID, Name: in.Body.Name, Email: in.Body.Email, Age: in.Body.Age, Page: in.Page}, nil
 }
 
 // budgetOptIn is budgetAuthedIn with the user optional (ADR 0069).
 type budgetOptIn struct {
-	User  Opt[budgetUser]
-	Path  struct{ ID int64 }
-	Query struct {
-		Expand Opt[bool]
-		Page   int
-	}
-	Body struct {
+	User   Opt[budgetUser]
+	ID     int64     `path:"id"`
+	Expand Opt[bool] `query:"expand"`
+	Page   int       `query:"page"`
+	Body   struct {
 		Name  string
 		Email string
 		Age   int
@@ -141,7 +137,7 @@ type budgetOptIn struct {
 }
 
 func budgetOptHandler(_ context.Context, in budgetOptIn) (budgetOut, error) {
-	return budgetOut{ID: in.Path.ID, Name: in.Body.Name, Email: in.Body.Email, Age: in.Body.Age, Page: in.Query.Page}, nil
+	return budgetOut{ID: in.ID, Name: in.Body.Name, Email: in.Body.Email, Age: in.Body.Age, Page: in.Page}, nil
 }
 
 func TestTheSecurityMiddlewareAndProvidersCostWhatTheirADRsSay(t *testing.T) {
@@ -168,22 +164,22 @@ func TestTheSecurityMiddlewareAndProvidersCostWhatTheirADRsSay(t *testing.T) {
 		reg         func(a *App)
 		want        float64
 	}{
-		{"SecurityHeaders, plain HTTP", "", func(a *App) { a.Use(SecurityHeaders()); a.Post("/users/{id}", budgetHandler) }, 2},
+		{"SecurityHeaders, plain HTTP", "", func(a *App) { a.Use(SecurityHeaders()); a.Public().Post("/users/{id}", budgetHandler) }, 2},
 		{"SecurityHeaders, every option set (Permissions-Policy, opener, embedder and resource policies)", "", func(a *App) {
 			a.Use(SecurityHeaders(SecurityHeadersOptions{CrossOriginOpenerPolicy: "same-origin-allow-popups", CrossOriginEmbedderPolicy: "credentialless", CrossOriginResourcePolicy: "cross-origin"}))
-			a.Post("/users/{id}", budgetHandler)
+			a.Public().Post("/users/{id}", budgetHandler)
 		}, 2},
-		{"BearerAuth, a token that verifies", "Authorization: Bearer " + token + "\r\n", func(a *App) { a.Provide(bearer); a.Post("/users/{id}", budgetAuthedHandler) }, 2},
-		{"CSRF, a POST from the same origin", "Cookie: s=1\r\nSec-Fetch-Site: same-origin\r\n", func(a *App) { a.Use(csrfMW); a.Post("/users/{id}", budgetHandler) }, 2},
-		{"CSRF, a POST with the token and no Origin", "Cookie: s=1; __Host-csrf=" + csrfTok + "\r\nX-CSRF-Token: " + csrfTok + "\r\n", func(a *App) { a.Use(csrfMW); a.Post("/users/{id}", budgetHandler) }, 2},
-		{"APIKeyAuth, a key that verifies", "X-API-Key: k_live_0123456789abcdef\r\n", func(a *App) { a.Provide(apiKey); a.Post("/users/{id}", budgetAuthedHandler) }, 2},
-		{"AnyAuth of Bearer and an API key, the key, its second", "X-API-Key: k_live_0123456789abcdef\r\n", func(a *App) { a.Provide(AnyAuth(bearer, apiKey)); a.Post("/users/{id}", budgetAuthedHandler) }, 2},
+		{"BearerAuth, a token that verifies", "Authorization: Bearer " + token + "\r\n", func(a *App) { a.Provide(bearer); a.Public().Post("/users/{id}", budgetAuthedHandler) }, 2},
+		{"CSRF, a POST from the same origin", "Cookie: s=1\r\nSec-Fetch-Site: same-origin\r\n", func(a *App) { a.Use(csrfMW); a.Public().Post("/users/{id}", budgetHandler) }, 2},
+		{"CSRF, a POST with the token and no Origin", "Cookie: s=1; __Host-csrf=" + csrfTok + "\r\nX-CSRF-Token: " + csrfTok + "\r\n", func(a *App) { a.Use(csrfMW); a.Public().Post("/users/{id}", budgetHandler) }, 2},
+		{"APIKeyAuth, a key that verifies", "X-API-Key: k_live_0123456789abcdef\r\n", func(a *App) { a.Provide(apiKey); a.Public().Post("/users/{id}", budgetAuthedHandler) }, 2},
+		{"AnyAuth of Bearer and an API key, the key, its second", "X-API-Key: k_live_0123456789abcdef\r\n", func(a *App) { a.Provide(AnyAuth(bearer, apiKey)); a.Public().Post("/users/{id}", budgetAuthedHandler) }, 2},
 		{"CustomAuth around the Bearer Provider", "Authorization: Bearer " + token + "\r\n", func(a *App) {
 			a.Provide(CustomAuth(SecurityScheme{Type: "http", Scheme: "bearer", BearerFormat: "JWT"}, bearer))
-			a.Post("/users/{id}", budgetAuthedHandler)
+			a.Public().Post("/users/{id}", budgetAuthedHandler)
 		}, 2},
-		{"an Opt field of BearerAuth, a token that verifies", "Authorization: Bearer " + token + "\r\n", func(a *App) { a.Provide(bearer); a.Post("/users/{id}", budgetOptHandler) }, 2},
-		{"an Opt field of BearerAuth, no credential", "", func(a *App) { a.Provide(bearer); a.Post("/users/{id}", budgetOptHandler) }, 2},
+		{"an Opt field of BearerAuth, a token that verifies", "Authorization: Bearer " + token + "\r\n", func(a *App) { a.Provide(bearer); a.Public().Post("/users/{id}", budgetOptHandler) }, 2},
+		{"an Opt field of BearerAuth, no credential", "", func(a *App) { a.Provide(bearer); a.Public().Post("/users/{id}", budgetOptHandler) }, 2},
 	} {
 		c := memRigWith(t, nil, tc.reg)
 		got := keepAlive(t, c, postWith("/users/42?expand=true&page=3", tc.extra, typedBody), "HTTP/1.1 200 OK")
@@ -199,8 +195,8 @@ type budgetCart struct {
 }
 
 type budgetCartIn struct {
-	S    Session[budgetCart]
-	Path struct{ ID int64 }
+	S  Session[budgetCart]
+	ID int64 `path:"id"`
 }
 
 // TestASessionCostsTheAllocationsADR0056Names measures a route that reads a session from its
@@ -226,12 +222,12 @@ func TestASessionCostsTheAllocationsADR0056Names(t *testing.T) {
 	}
 	read := memRigWith(t, nil, func(a *App) {
 		a.Provide(carts.Load)
-		a.Get("/c/{id}", func(_ context.Context, in budgetCartIn) (budgetCart, error) { return in.S.Value, nil })
+		a.Public().Get("/c/{id}", func(_ context.Context, in budgetCartIn) (budgetCart, error) { return in.S.Value, nil })
 	})
 	gotRead := keepAlive(t, read, get("/c/1"), "HTTP/1.1 200 OK")
 	saved := memRigWith(t, nil, func(a *App) {
 		a.Provide(carts.Load)
-		a.Get("/c/{id}", func(ctx context.Context, in budgetCartIn) (OK[budgetCart], error) {
+		a.Public().Get("/c/{id}", func(ctx context.Context, in budgetCartIn) (OK[budgetCart], error) {
 			c, err := in.S.Save(ctx, in.S.Value)
 			return OK[budgetCart]{Body: in.S.Value, Cookies: []SetCookie{c}}, err
 		})
@@ -257,14 +253,13 @@ func TestATypedRequestOverAPROXYProtocolConnectionStillAllocatesTwice(t *testing
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
-	app := New(WithClock(clock.NewFake(time.Now())), WithLogger(quiet()),
-		WithTrustedProxies(TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}}))
-	app.Public()
+	app := New(Options{Clock: clock.NewFake(time.Now()), Logger: quiet(), TrustedProxies: TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}}})
+
 	app.Use(readsClient)
-	app.Post("/users/{id}", budgetHandler)
-	ln := memconn.Listen(app.Clock())
-	go app.Serve(ln, ProxyProtocol())
-	t.Cleanup(func() { app.Close() })
+	app.Public().Post("/users/{id}", budgetHandler)
+	ln := memconn.Listen(app.clk)
+	go app.Serve(context.Background(), ln, ProxyProtocol())
+	t.Cleanup(func() { app.close() })
 	c, err := ln.Dial(memconn.Addr{Name: "203.0.113.9:4000"})
 	if err != nil {
 		t.Fatal(err)

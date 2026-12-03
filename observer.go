@@ -11,7 +11,7 @@ import (
 
 // Observer is told when a request starts and when it has really ended (ADR 0051). It is what the
 // access log, the metrics and tracing are built on, in the core or in a module, and it is given to
-// the app with WithObserver. An Observer watches; it never answers.
+// the app with Options.Observers. An Observer watches; it never answers.
 //
 // Start runs once the head is parsed, before app middleware. The context it returns is the one
 // the middleware, the Providers and the handler get, so a tracer puts its span there; an
@@ -29,7 +29,7 @@ import (
 // recovered and logged, the other Observers' End still run, and the connection is closed.
 //
 // A request the engine refuses before its head is parsed (a request line that is not HTTP, a
-// head over its limit), an OPTIONS * and the health and readiness answers of WithHealth are not
+// head over its limit), an OPTIONS * and the health and readiness answers of Options.Health are not
 // observed.
 type Observer interface {
 	Start(ctx context.Context, req Request) context.Context
@@ -37,7 +37,7 @@ type Observer interface {
 }
 
 // SocketObserver is implemented, besides Observer, by an Observer that wants to know of the
-// WebSockets of the app (ADR 0063); WithObserver finds it, so there is nothing more to register.
+// WebSockets of the app (ADR 0063); Options.Observers finds it, so there is nothing more to register.
 // It is told what a chat watches first: sockets open, why each closed, and pongs missed. The
 // callbacks run once the facts are known, on the connection's goroutine (SocketOpened and
 // SocketClosed) or the heartbeat's (SocketPongMissed), so they must not block; a panic in one is
@@ -122,22 +122,18 @@ type Outcome struct {
 	Abandoned bool
 }
 
-// WithObserver gives the app its Observers (ADR 0051), in order: Start runs in the order given and
-// End in reverse. Giving it twice, or a nil Observer, makes New panic.
+// withObserver is the option of Options.Observers (ADR 0051), in order: Start runs in the order
+// given and End in reverse. A nil Observer makes New panic.
 //
 // With no Observer a request pays one length check. With Observers it takes the chain's path, as
 // a route with middleware does (the head is copied once into the request's slab, which costs no
 // allocation), and pays two calls per Observer and two reads of the app's clock; an Observer that
 // allocates nothing itself costs no allocation (ADR 0003).
-func WithObserver(obs ...Observer) Option {
+func withObserver(obs []Observer, where string) option {
 	return func(a *App) {
-		where := callerWhere()
-		if a.obsWhere != "" {
-			panic(&RegistrationError{msg: "WithObserver: given twice (first at " + a.obsWhere + ", again at " + where + "): give every Observer in one WithObserver, in the order they should run"})
-		}
 		for i, o := range obs {
 			if o == nil {
-				panic(&RegistrationError{msg: fmt.Sprintf("WithObserver: Observer %d is nil\n\tregistered at %s", i+1, where)})
+				panic(&RegistrationError{msg: fmt.Sprintf("Options.Observers: Observers[%d] is nil\n\tregistered at %s", i, where)})
 			}
 		}
 		a.obs, a.obsWhere = append([]Observer(nil), obs...), where

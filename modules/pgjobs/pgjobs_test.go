@@ -83,11 +83,11 @@ func (w *world) client(o pgjobs.Options) *pgjobs.Queue {
 }
 
 // serve starts an app whose only Service is c's, and returns it; the test's end stops it.
-func serve(t testing.TB, c *pgjobs.Queue, opts ...bites.Option) *bites.App {
+func serve(t testing.TB, c *pgjobs.Queue, opts ...func(*bites.Options)) *bites.App {
 	t.Helper()
-	app := bites.New(opts...)
-	app.Public()
-	app.Service(c.Worker())
+	app := bites.New(optionsOf(opts...))
+
+	app.Manage(c.Worker())
 	bitetest.Start(t, app)
 	return app
 }
@@ -539,4 +539,13 @@ func TestTwoInstancesRunningManyJobsRunEachOnce(t *testing.T) {
 			t.Fatalf("job %s ran %d times", id, k)
 		}
 	}
+}
+
+// optionsOf is the Options the functions fs set, in order.
+func optionsOf(fs ...func(*bites.Options)) bites.Options {
+	var o bites.Options
+	for _, f := range fs {
+		f(&o)
+	}
+	return o
 }

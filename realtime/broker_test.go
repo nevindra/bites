@@ -377,9 +377,9 @@ func TestALocalBrokerDeliversAPublishedCopyToEachSubscriptionOfTheNameAndStopEnd
 // relayWS serves a route whose Sockets subscribe to key of rooms, and returns a client of it.
 func relayWS(t *testing.T, rooms *realtime.Topics[RelayFrame], key string) *bitetest.WS {
 	t.Helper()
-	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithLogger(quiet()))
-	app.Public()
-	app.WebSocket("/feed", func(_ context.Context, _ struct{}, s *bites.Socket[RelayFrame]) (bites.Inbox[RelayFrame, RelayFrame], error) {
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: quiet()})
+
+	app.Public().WebSocket("/feed", func(_ context.Context, _ struct{}, s *bites.Socket[RelayFrame]) (bites.Inbox[RelayFrame, RelayFrame], error) {
 		return bites.Inbox[RelayFrame, RelayFrame]{}, rooms.Subscribe(key, s)
 	})
 	w := bitetest.Start(t, app).DialWS(bitetest.WSRequest{Target: "/feed"})
@@ -395,11 +395,10 @@ type Said struct{ Text, By string }
 
 type RelayFrame struct {
 	Said bites.Opt[Said]
-	Ref  bites.Opt[RefOnly]
+	Ref  bites.Opt[RefOnly] `validate:"readonly"`
 }
 
 func (RelayFrame) Discriminator() string { return "type" }
-func (RelayFrame) ServerOnly() []string  { return []string{"Ref"} }
 
 func TestAFamilyWithAResolveDeliversTheResolvedValueWhenAServerOnlyReferenceWasPublished(t *testing.T) {
 	bus := bitetest.NewBroker()

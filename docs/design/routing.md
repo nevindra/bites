@@ -1,23 +1,27 @@
 # Routing
 
-**How a route is matched, grouped and ordered: ServeMux's pattern syntax with stricter matching, groups with options, one fixed order of steps and a slow path for plain handlers.**
+**How a route is matched, grouped and ordered: ServeMux's pattern syntax with stricter matching, routes on Routers that carry their policies, one fixed order of steps and a slow path for plain handlers.**
 
 **Guide:** [routing](../guide/routing.md) · **Reference:** [app](../reference/app.md)
 
 ## Overview
 
-Route patterns are written as `http.ServeMux` writes them (`/users/{id}`, `/files/{path...}`, `/{$}`), but matching is the framework's own, on method and path together, because the engine does not build an `*http.Request`. Routes are grouped by prefix, and a request goes through a fixed order of steps.
+Route patterns are written as `http.ServeMux` writes them (`/users/{id}`, `/files/{path...}`, `/{$}`), but matching is the framework's own, on method and path together, because the engine does not build an `*http.Request`. Routes are added to a Router, which comes only from `app.Public()` or `app.Require(policy)`, and grouped by prefix with `r.Group`; a request goes through a fixed order of steps.
 
 ```text
 request
   1. app middleware            sees every request: 404, 405, a CORS preflight
   2. route matching            404, 405 + Allow   (problem+json)
-  3. group and route middleware, outermost group first
+  3. Router and route middleware, outermost Router first
   4. Providers the Input needs, and the policies after the Providers they need (ADR 0102)
   5. Input decoding, then Validate
   6. the handler
 
-app.Group("/admin", opts...)   prefix, middleware, Providers, limits, tag; nests; innermost option wins
+app.Public()                     a Router whose routes anyone may call
+app.Require(p, more...)          a Router whose routes run the policies; there is no app.Get
+r.Group("/admin")                a prefix; keeps r's policies, middleware and Providers
+r.Use, r.Provide, r.Require      added to the Router's own; a Provider replaces the app's there
+app.Check()                      compiles every route; the order of the calls never matters
 ```
 
 A typed route always has a method. A plain `http.Handler` is mounted by `stdhttp.Mount` as one typed route a method, as a slow path outside the allocation budget.
@@ -29,13 +33,13 @@ A typed route always has a method. A plain `http.Handler` is mounted by `stdhttp
 2. **Matching is on raw segments, there are no automatic redirects and no host patterns.** `/files/a%2Fb` matches `/files/{name}` with `a/b`; `/users` and `/users/` are two paths; a path containing `//`, `/./` or `/../` is a 400, so a load balancer that normalises differently cannot bypass routing. Code that turns a parameter into a file path goes through `os.Root`. [ADR 0018](../adr/0018-the-router-follows-servemux-rules.md)
 3. **A pattern ending in `/` is a rest wildcard and the root alone is `/{$}`.** `{name...}` matches an empty remainder, `{name}` never matches an empty segment, one app uses at most 12 distinct methods, and the router also has method-less patterns, which a more specific method pattern beats; `stdhttp` mounts register one route a method instead, so the root of an app that mounts something needs no special spelling. [ADR 0018](../adr/0018-the-router-follows-servemux-rules.md)
 
-4. **Routes are grouped by prefix, and a group's options apply to every route in it, innermost winning.** `Group(prefix, opts...)` takes the options a route takes, groups nest, an option that cannot work is refused when the group is made, and versioned APIs that differ in naming are separate apps. [ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)
-5. **The order a request goes through is fixed:** app middleware, route matching, group and route middleware, Providers and policies (a policy after the Providers it needs, before the Input's other Providers, [ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)), decoding and `Validate`, the handler. This is why CORS is app middleware, and why a Provider's value reaches the access log through log attributes rather than middleware. [ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)
+4. **Routes are added to a Router, and a Router is grouped by prefix.** The App has no route method; a Router comes from `app.Public()` or `app.Require(p, more...)`, so a route without a decision about who may call it does not compile ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)). `r.Group(prefix)` takes no option: a Router is given middleware, Providers and policies by its methods, and the options that describe a route (`MaxBody`, `Tag` and the rest) are given to each route, shared through a `[]RouteOption`. Routers nest, and versioned APIs that differ in naming are separate apps. [ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)
+5. **The order a request goes through is fixed:** app middleware, route matching, Router and route middleware, Providers and policies (a policy after the Providers it needs, before the Input's other Providers, [ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)), decoding and `Validate`, the handler. This is why CORS is app middleware, and why a Provider's value reaches the access log through log attributes rather than middleware. [ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)
 
-6. **A `Use` or `Provide` that would not reach an existing route or child group is refused at Registration.** A group is sealed by its first route or child group, and a late call panics naming its own line, the line that sealed the scope and "move it above"; app-level `Use` is exempt because it is read at request time, app-level `Provide` is not. The options spelling cannot be late. Routes, groups and middleware cannot be added once the app serves. [ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)
+6. **The order of the calls never matters, because Registration is `App.Check`.** A route method, `Use`, `UseEach` and `Provide` only record the call and its line; `Check`, which `ListenAndServe`, `Serve` and `bitetest.Start` call, compiles every route with every option of its scopes as they stand, so a `Use` reaches the routes added before it as well as after, and every mistake of the app is returned at once as `RegistrationErrors`, each with its line. Within a scope, middleware runs in the order of its `Use` calls. A mistake that depends only on the call itself (a nil handler, a pattern that is not one) still panics at the call, and anything added after `Check` panics. [ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md), [ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)
 7. **A plain `http.Handler` is served by `stdhttp.Mount` as a slow path outside the allocation budget, from a package of its own.** Each such request builds an `*http.Request` and a `ResponseWriter` and runs the handler on a goroutine, so it can stream and flush; a mounted GET allocates 32 times against the typed request's 2. The other way, `stdhttp.Handler(app)` serves the whole app as an `http.Handler` by writing each request to it over a connection in memory (64 allocations a typed GET), for a `net/http` service moving route by route and for tests written with `httptest`. The core never imports `net/http` (a test checks it), and `stdhttp` is the only package that does. [ADR 0019](../adr/0019-plain-http-handlers-are-a-slow-path.md)
 
-8. **A route method returns a typed `Route`, and its URL is built from the route's own Input type.** `route.URL(func(in *In) {...})` sets the fields of the `Path` and `Query` sections and returns the pattern with the group prefixes, each wildcard escaped as one segment, and the query as the route reads it; a route that does not exist, a field that is not there or a value of the wrong type does not compile, and a route has no string name. The URL is a path, because the public origin is per request (`Request.PublicURL` adds it); a mistake that depends on a value (an empty segment, a `fill` that sets a Header or a Body, a `SignedBy` route's plain URL) is a `*LinkError` naming the field; `Signer.SignURL` signs a route's URL for the route's own method. [ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)
+8. **A route method returns a typed `Route`, and its URL is built from the route's own Input type.** `route.URL(in)` takes an Input value, reads its fields tagged `path` and `query` and returns the pattern with the Routers' prefixes, each wildcard escaped as one segment, and the query as the route reads it; a route that does not exist, a field that is not there or a value of the wrong type does not compile, and a route has no string name. The URL is a path, because the public origin is per request (`Request.PublicURL` adds it); a mistake that depends on a value (an empty segment, a `SignedBy` route's plain URL, a route of an app not yet checked) panics with a `*LinkError` naming the field; `Signer.SignURL` signs a route's URL for the route's own method. [ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)
 
 ## Decisions
 
@@ -43,13 +47,15 @@ A typed route always has a method. A plain `http.Handler` is mounted by `stdhttp
 |---|---|
 | [0018](../adr/0018-the-router-follows-servemux-rules.md) | ServeMux's pattern syntax, matched by our own stricter router |
 | [0019](../adr/0019-plain-http-handlers-are-a-slow-path.md) | a plain `http.Handler` is a slow path in its own package, and so is the app served as one |
-| [0048](../adr/0048-groups-and-the-order-things-run-in.md) | groups with options, the fixed order of steps and sealed scopes |
+| [0007](../adr/0007-mistakes-are-refused-at-registration.md) | Registration is `App.Check`, which returns every mistake of the app at once |
+| [0048](../adr/0048-groups-and-the-order-things-run-in.md) | Routers grouped by prefix, the fixed order of steps, and an order of calls that never matters |
+| [0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md) | a route is added to a Router from `app.Public()` or `app.Require(policy)`, so a route with no policy does not compile |
 | [0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md) | a route method returns a `Route[In]`; `Route.URL` writes its URL from the Input type, `Signer.SignURL` signs it, `*LinkError` says what is wrong |
 
 ## Open questions
 
 - **A mounted route appears in the API document and cannot be left out**, because no route option does that; and `Hijack`, trailers, 1xx responses and per-request deadlines are not supported over the engine ([ADR 0019](../adr/0019-plain-http-handlers-are-a-slow-path.md), [reference](../reference/stdhttp.md)).
-- **The rule refuses harmless code**, such as a late `Provide` of a type no earlier route asks for, and app-level `Provide` still depends on call order ([ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)).
-- **A zero value that is valid is not caught.** `Route.URL` with an `int64` `Path` field left unset builds `/users/0`, and a URL is not checked against `Validate`; `WebSocket` and `Static` return no Route ([ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)).
+- **A mistake that depends on another call is found at `Check`, not at the line under the cursor.** A program that never calls `Check` (no test, no serve) never learns it; the skeleton's test calls it ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)).
+- **A zero value that is valid is not caught.** `Route.URL` with an `int64` `path` field left unset builds `/users/0`, and a URL is not checked against `Validate`; `WebSocket` and `Static` return no Route ([ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)).
 - **Host patterns** are absent from the first versions ([ADR 0018](../adr/0018-the-router-follows-servemux-rules.md)).
 - **Net/http's size.** Importing it adds a few megabytes to a stripped binary, which only an app that makes no HTTP calls saves ([ADR 0019](../adr/0019-plain-http-handlers-are-a-slow-path.md)).

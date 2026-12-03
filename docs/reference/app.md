@@ -1,18 +1,18 @@
-# App, groups, options and limits
+# App, routes, options and serving
 
-**The App that holds the routes and serves them, the Group that shares a prefix and options, the options of New, and the Limits every app has.**
+**The App that holds the routes and serves them, the Router every route is added to, the Options of New, the Components that live as long as the app, and the Limits every app has.**
 
-**Guide:** [routing](../guide/routing.md) · **Design:** [routing](../design/routing.md)
+**Guide:** [routing](../guide/routing.md), [deploying](../guide/deploying.md) · **Design:** [routing](../design/routing.md)
 
-An `App` is a route table and the engine that serves it. Routes are registered with the generic methods `Get`, `Post` and the others, which read the handler's Input and Output types once and refuse any mistake in them with a panic before the first request ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)). A `Group` is a path prefix and the options its routes share. Everything is set on the instance and nothing is global ([ADR 0026](../adr/0026-no-global-state-and-one-behaviour.md)).
+An `App` is a set of routes and the engine that serves them. Routes are added to a `Router`, which comes only from `app.Public()` or `app.Require(policy)`, so a route that states no policy does not compile ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)). The route methods `Get`, `Post` and the others read the handler's Input and Output types and record the route; [`App.Check`](#appcheck) compiles them all and returns every mistake before the first request, and `ListenAndServe`, `Serve` and `bitetest.Start` call it first ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)). Everything is set on the instance, in one [`Options`](#options) given to [`New`](#new), and nothing is global ([ADR 0026](../adr/0026-no-global-state-and-one-behaviour.md)).
 
-The generic methods are Go 1.27 syntax: the type arguments `In` and `Out` are inferred from the handler, so a call reads `app.Get("/users/{id}", users.Get)`. A handler is a plain function or a method value of the shape `func(context.Context, In) (Out, error)`. What `In` may be is in [input](./input.md), what `Out` may be is in [responses](./responses.md), and how an error becomes an answer is in [errors](./errors.md).
+The generic methods are Go 1.27 syntax: the type arguments `In` and `Out` are inferred from the handler, so a call reads `api.Get("/users/{id}", users.Get)`. A handler is a plain function or a method value of the shape `func(context.Context, In) (Out, error)`. What `In` may be is in [input](./input.md), what `Out` may be is in [responses](./responses.md), and how an error becomes an answer is in [errors](./errors.md).
 
 <!-- compiles: decls -->
 
 ```go
 type GetUser struct {
-	Path struct{ ID int64 }
+	ID int64 `path:"id"`
 }
 
 type User struct {
@@ -21,10 +21,10 @@ type User struct {
 }
 
 func getUser(ctx context.Context, in GetUser) (User, error) {
-	if in.Path.ID == 0 {
+	if in.ID == 0 {
 		return User{}, bites.NotFound("no such user")
 	}
-	return User{ID: in.Path.ID, Name: "Ada"}, nil
+	return User{ID: in.ID, Name: "Ada"}, nil
 }
 
 // isAdmin is the policy of the admin routes (ADR 0102); a real one asks for the signed-in user.
@@ -41,15 +41,18 @@ func isAdmin(_ context.Context, _ bites.Request, d struct {
 <!-- compiles: body -->
 
 ```go
-app = bites.New(bites.WithLimits(bites.Limits{MaxBody: 64 << 10}))
-admin := app.Group("/admin", bites.MaxBody(1<<20), bites.Policy(isAdmin))
-admin.Get("/users/{id}", getUser)
-app.Get("/users/{id}", getUser, bites.Summary("One user"), bites.Public())
+app = bites.New(bites.Options{Limits: bites.Limits{MaxBody: 64 << 10}})
+admin := app.Require(bites.Allow(isAdmin)).Group("/admin")
+admin.Get("/users/{id}", getUser, bites.MaxBody(1<<20))
+app.Public().Get("/users/{id}", getUser, bites.Summary("One user"))
+if err := app.Check(); err != nil {
+	log.Fatal(err) // every mistake of the registration, each with its line
+}
 ```
 
 ## What Registration refuses
 
-A route that cannot work panics with a `*RegistrationError` whose text is the route, the reason and where it was registered ([`RegistrationError`](#registrationerror)). Every row is asserted whole in the refusal table, `refusal_test.go`, named `TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt`. The rows that concern the route methods and groups are:
+A mistake that depends on nothing but its own call (a nil handler, a pattern that is not a pattern, a zero `Policy`) panics at the call with a `*RegistrationError` whose text is the route, the reason and where it was registered ([`RegistrationError`](#registrationerror)). Every other mistake is returned by [`App.Check`](#appcheck), all of them together, as [`RegistrationErrors`](#registrationerrors). Every row is asserted whole in the refusal table of the tests, one file for each area, named `TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt`. The rows that concern the route methods and Routers are:
 
 | Mistake | Message (after the route label, then the line `registered at file.go:N`) |
 |---|---|
@@ -58,12 +61,15 @@ A route that cannot work panics with a `*RegistrationError` whose text is the ro
 | a method that is not a token | `invalid method "GE T" registered at file.go:N: a method is a token` |
 | a pattern without a leading slash | `invalid pattern "x" registered at file.go:N: must start with '/'` |
 | two patterns that match the same requests | `pattern "GET /dup" (registered at file.go:N) conflicts with pattern "GET /dup" (registered at file.go:M): they match the same requests` |
-| a group prefix without a slash, or with a trailing one or a wildcard | `group "admin": a group prefix starts with a slash, does not end with one, and has no wildcard; to give options to routes that share no prefix, bundle them once with bites.Options(...) and pass that to each route` |
+| a Router prefix without a slash, or with a trailing one or a wildcard | `group "admin": a group prefix starts with a slash, does not end with one, and has no wildcard; to give options to routes that share no prefix, keep them in a []bites.RouteOption and pass it to each route with opts...` |
 | a limit option that cannot work | `MaxBody(0) is not a limit: it must be a positive number of bytes` (and the same for `BodyTimeout`, `MaxInFlight`, `MaxParts`, `MaxMessage`) |
 | a nil option | `an option is nil` |
-| a `Service` with no name, with no function, registered twice, or added after the app started serving; `WithServiceTimeout` that is not positive or given twice | see [`Service`](#service) and [`WithServiceTimeout`](#withservicetimeout) |
-| `Run` with a nil context, a grace that is not positive or under twice `WithShutdownDelay`, no serve function or a nil one, or on an app already serving | see [`App.Run`](#apprun); each message starts with `Run:` and says what to give instead |
-| a route or group added after the app started serving | `GET /x registered at file.go:N after the app started serving: routes can be added only before it does` |
+| a setting of `Options` that cannot work | the message starts with `Options.<Field>:` and says what to give instead; see [`Options`](#options) |
+| a Component with no method, a nil one, a zero `Task`, a name given twice, or `Manage` after `Check` | see [`App.Manage`](#appmanage) |
+| a route added after `Check` | `route GET /late registered at file.go:N after Check, which has compiled every route already: add every route before Check, ListenAndServe, Serve or bitetest.Start` |
+| `Use`, `UseEach`, `Provide` or `Manage` after `Check` | `app: Use is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.Start` (`group "/g": Use ...` on a Router) |
+| a zero `Policy`, a nil `Allow` function, a route on a nil `*Router` | see [`Allow`](./policies.md#allow), [`App.Require`](./policies.md#apprequire) and [`Router`](#router) |
+| `ListenAndServe` or `Serve` with a nil context, `TLS` given twice | see [`App.ListenAndServe`](#applistenandserve); each message starts with the call and says what to give instead |
 
 The mistakes in the Input and Output types are in [input](./input.md) and [responses](./responses.md), those of Providers in [providers](./providers.md), those of middleware in [middleware](./middleware.md), those of WebSocket routes in [websocket](./websocket.md) and those of the API document in [openapi](./openapi.md).
 
@@ -72,20 +78,12 @@ The mistakes in the Input and Output types are in [input](./input.md) and [respo
 ### `New`
 
 ```go
-func New(opts ...Option) *App
+func New(opts ...Options) *App
 ```
 
-New returns an App with no routes. The options are applied in order. A negative field in `WithLimits`, a `MinSize` below 1 KiB in `WithGzip`, `WithGzip` given twice, and a bad `WithAllowOrigins` entry panic here, naming the option. The defaults are the logger `slog.Default()`, the real clock, the naming policy `SnakeCase`, no compression, parking on, and the limits of [`Limits`](#limits).
+New returns an App with no routes. It takes at most one `Options`, and a second panics: everything an app is set to is in one struct, so there is one place to read it. A setting that cannot work (a negative field of `Limits`, a `MinSize` below 1 KiB in `Compression`, a bad `WebSocketOrigins` entry) panics here, naming the field as `Options.<Field>:` and the line of the call. The defaults are the logger `slog.Default()`, the real clock, the naming policy `SnakeCase`, no compression, health at `/livez` and `/readyz`, parking on, and the limits of [`Limits`](#limits).
 
 Guide: [getting started](../guide/getting-started.md). Decision: [ADR 0026](../adr/0026-no-global-state-and-one-behaviour.md).
-
-### `Option`
-
-```go
-type Option func(*App)
-```
-
-An Option configures an App: everything is set on the instance. The options are `WithClock`, `WithErrorMapper` ([errors](./errors.md#witherrormapper)), `WithGzip`, `WithLimits`, `WithLogger`, `WithNaming`, `WithoutParking`, `WithRejectUnknownQueryKeys`, `WithTextFormat`, `WithJSONSchema`, and for WebSockets and `CSRF` `WithAllowOrigins` (the app's list of origins) and `WithAllowAnyOrigin`, and for WebSockets alone `WithGoAwaySpread` ([websocket](./websocket.md)).
 
 ### `App`
 
@@ -95,114 +93,130 @@ type App struct {
 }
 ```
 
-An App is a set of routes and the server that serves them. The zero value is not usable; call `New`. Routes, groups, middleware and Providers can be added only before the app starts serving (the first `Serve`, `Listen`, `ServeTLS` or `ListenTLS`, or `bitetest.Start`); adding one afterwards panics ([ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)). An App is safe to serve from more than one listener at once.
+An App is a set of routes and the server that serves them. The zero value is not usable; call `New`. Routes, Router methods, middleware, Providers and Components can be added only before [`Check`](#appcheck) runs (it runs at the first `ListenAndServe`, `Serve` or `bitetest.Start`); adding one afterwards panics, so the order of the calls before it never matters ([ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)). An App is safe to serve from more than one listener at once. Its methods are `Public`, `Require`, `Use`, `UseEach`, `Provide`, `Manage`, `Check`, `Routes`, `OpenAPIDocument`, `WriteWireTable`, `ListenAndServe` and `Serve`; it has no route methods of its own.
+
+### `App.Check`
+
+```go
+func (a *App) Check() error
+```
+
+Check runs Registration for the whole app: it compiles every route the Routers recorded, in the order they were added, with every option of their scopes, and returns every mistake at once as [`RegistrationErrors`](#registrationerrors), each with the file and line of the call that made it. It returns nil when there is none. Nothing is started and no port is bound. `ListenAndServe`, `Serve`, `bitetest.Start`, [`Routes`](#approutes) and [`OpenAPIDocument`](./openapi.md#appopenapidocument) call it, so a mistake stops the start before a connection is accepted; a test calls it to see every mistake at once. A later call returns the first result, and a route, a Router method, `Use`, `Provide` or `Manage` called after it panics.
+
+<!-- compiles: decls -->
+
+```go
+func TestTheAppRegisters(t *testing.T) {
+	app := bites.New()
+	app.Public().Get("/users/{id}", getUser)
+	if err := app.Check(); err != nil {
+		t.Fatal(err)
+	}
+}
+```
+
+Guide: [getting started](../guide/getting-started.md#what-a-registration-refusal-looks-like). Decision: [ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md).
+
+### `RegistrationErrors`
+
+```go
+type RegistrationErrors []*RegistrationError
+```
+
+RegistrationErrors is every mistake `Check` found, in the order of the calls that made them, each a [`*RegistrationError`](#registrationerror) naming the route and the file and line of the call. `Check` returns it as an `error`, so `errors.As(err, &errs)` reaches the list.
+
+### `RegistrationErrors.Error`
+
+```go
+func (e RegistrationErrors) Error() string
+```
+
+Error lists the mistakes one after another, each with its line. One mistake is its own message; several are `bites: N mistakes in the registration:` and a line each.
 
 ## Options
 
-### `WithClock`
+### `Options`
 
 ```go
-func WithClock(c Clock) Option
+type Options struct {
+	Logger                 *slog.Logger
+	Clock                  Clock
+	Limits                 Limits
+	TrustedProxies         TrustedProxies
+	Health                 Health
+	Naming                 NamingPolicy
+	Compression            *Compression
+	Decompression          []Decoder
+	Observers              []Observer
+	ErrorMapper            func(error) *StatusError
+	TraceContext           TraceContext
+	WebSocketOrigins       []string
+	AnyWebSocketOrigin     bool
+	WebSocketCompression   *WebSocketCompression
+	RejectUnknownQueryKeys bool
+	Types                  []TypeInfo
+	ShutdownGrace          time.Duration
+	ShutdownDelay          time.Duration
+	ComponentTimeout       time.Duration
+	GoAwaySpread           time.Duration
+	NoParking              bool
+}
 ```
 
-WithClock sets the clock the app measures its timeouts on, so a test moves time instead of waiting for it. The default is the real clock. `bitetest.NewClock` returns one that moves only when told to ([bitetest](./bitetest.md#bitetestnewclock)).
+Options are the settings of an App, given to [`New`](#new). A zero field is the safe default its entry below names, and the start-up log says, line by line, which settings are the defaults and which were given. A value that cannot work panics in `New` with a message that starts `Options.<Field>:` and the line of the call, so an Options value is written once and read in one place. Decision: [ADR 0026](../adr/0026-no-global-state-and-one-behaviour.md).
 
-Guide: [testing](../guide/testing.md). Decision: [ADR 0027](../adr/0027-an-in-memory-entry-point-runs-the-engine-path.md).
-
-### `WithCompression`
-
-```go
-func WithCompression(c Compression) Option
-```
-
-WithCompression turns response compression on with the encoders `c.Encoders` lists, in the server's order of preference: a body of at least `c.MinSize` is compressed with the registered coding the request's `Accept-Encoding` weighs highest, and on a tie with the one listed first. An empty list is gzip alone. It is off without this option or `WithGzip`. The engine compresses the finished body, so a middleware sees the uncompressed answer, and adds `Vary: Accept-Encoding` to every answer. A compressed typed answer is 2 allocations with gzip, zstd or brotli ([ADR 0003](../adr/0003-the-trade-budget.md)). The start-up log has a `compression` line listing the codings in order.
-
-It panics in `New` when given twice or beside `WithGzip` (`WithCompression: given after WithGzip (first at file.go:N, again at file.go:M): give one Compression that lists every Encoder, in the order the server prefers`), when `MinSize` is from 1 to 1,023 or negative, for a nil `Encoder` (`WithCompression: Encoders[1] is nil`), for a `Coding` that is not a lowercase token or is `identity` or `*` (`WithCompression: Encoders[0] has the coding "Br", which is not a lowercase content coding token such as "br", "zstd" or "gzip"`), and for a coding listed twice (`WithCompression: Encoders[2] has the coding "gzip", as Encoders[1] has: list each coding once, in the order the server prefers`).
+- **`Logger`** is where the start-up settings (each limit, marked `default` or `custom`), handler errors that are logged and recovered panics go. Nil is `slog.Default()`. `AccessLog` uses it when its own `Logger` is nil.
+- **`Clock`** is what the app measures its timeouts and its [`Task`](#task)s on, and what [`Now`](#now) reads, so a test moves time instead of waiting for it. Nil is the real clock. `bitetest.NewClock` returns one that moves only when told to ([bitetest](./bitetest.md#bitetestnewclock)). Guide: [testing](../guide/testing.md). Decision: [ADR 0027](../adr/0027-an-in-memory-entry-point-runs-the-engine-path.md).
+- **`Limits`** are the limits of [`Limits`](#limits). A zero field keeps its default. A negative field panics, because no limit can be switched off: `Options.Limits: Limits.MaxHead is -1, which is not a limit: a limit cannot be switched off, so give a positive number of bytes, or zero for the default of 8 KiB`. Every field has such a row in the refusal table. Guide: [limits and timeouts](../guide/limits.md). Decision: [ADR 0024](../adr/0024-limits-are-on-by-default.md).
+- **`TrustedProxies`** names the proxies in front of the app: see [`TrustedProxies`](#trustedproxies). The zero value trusts none.
+- **`Health`** is the liveness and readiness paths: the zero value serves `/livez` and `/readyz`, and `Health{Off: true}` serves neither ([observability](./observability.md#health-readiness-and-the-shutdown-delay)).
+- **`Naming`** is the one naming policy of the app: the function that turns a Go field name into the name a client sends, in paths, queries, cookies, bodies, error locations and the API document. Nil is `SnakeCase`. Headers are not under the policy: a header field's name becomes its canonical kebab form (`RequestID` is `Request-Id`). Decision: [ADR 0011](../adr/0011-one-naming-policy-for-wire-names.md).
+- **`Compression`** turns response compression on with the encoders `Compression.Encoders` lists, in the server's order of preference: a body of at least `MinSize` is compressed with the registered coding the request's `Accept-Encoding` weighs highest, and on a tie with the one listed first. `&Compression{}` is gzip alone for a body of 1 KiB or more. Nil is off, because the reference workload usually sits behind a load balancer that compresses. The engine compresses the finished body, so a middleware sees the uncompressed answer, and adds `Vary: Accept-Encoding` to every answer. A compressed typed answer is 2 allocations with gzip, zstd or brotli ([ADR 0003](../adr/0003-the-trade-budget.md)). The start-up log has a `compression` line listing the codings in order. It panics when `MinSize` is from 1 to 1,023 or negative (`Options.Compression: Compression.MinSize is 512, which is below the floor of 1024 bytes: ...`), for a nil `Encoder` (`Options.Compression: Encoders[1] is nil`), for a `Coding` that is not a lowercase token or is `identity` or `*` (`Options.Compression: Encoders[0] has the coding "Br", which is not a lowercase content coding token such as "br", "zstd" or "gzip"`), and for a coding listed twice (`Options.Compression: Encoders[2] has the coding "gzip", as Encoders[1] has: list each coding once, in the order the server prefers`). Guide: [deploying](../guide/deploying.md#compressing-responses). Decisions: [ADR 0031](../adr/0031-gzip-only-and-off-by-default.md), [ADR 0061](../adr/0061-compression-chooses-among-the-apps-encoders-by-the-clients-weights-then-the-apps-order.md).
+- **`Decompression`** is the codings every route that reads a JSON, raw or `[]byte` body or a urlencoded `Form` decodes a request body from; a route's own `Decompress` replaces it. Nil decodes none: a coded body is a 415 ([`Decoder`](#decoder)).
+- **`Observers`** are called at the start and the end of every request, `Start` in the order given and `End` in reverse ([observability](./observability.md#observer)). A nil one panics.
+- **`ErrorMapper`** turns an error of a type the application does not own into the answer it stands for ([errors](./errors.md#optionserrormapper)). Nil maps nothing.
+- **`TraceContext`** is how W3C trace context is read ([`TraceContext`](./observability.md#tracecontext)). The zero value reads none.
+- **`WebSocketOrigins`** are the origins every WebSocket route accepts besides its own host, and `AnyWebSocketOrigin` accepts every origin and is refused beside a list; a route's `AllowOrigins` replaces them for it. Both zero accept the route's own host only. The same list is the origins `CSRF` accepts ([websocket](./websocket.md#alloworigins)).
+- **`WebSocketCompression`** offers permessage-deflate to every client that asks for it. Nil is off. **`GoAwaySpread`** is the longest window over which the drain spreads the Close 1001 it sends every open WebSocket; zero is 3 seconds ([websocket](./websocket.md)).
+- **`RejectUnknownQueryKeys`** makes every route answer a 400 for a query key its `Query` section does not name, located `query.<key>`. A route without a `Query` section is held to it too. [`RejectUnknownQueryKeys`](./input.md#rejectunknownquerykeys) does the same for one route, and [`AcceptUnknownQueryKeys`](./input.md#acceptunknownquerykeys) undoes it for one. The start-up log says `unknown query keys` is `rejected` and marks it `custom`. Decision: [ADR 0042](../adr/0042-text-values-are-decoded-by-type.md).
+- **`Types`** say how a type of another package is read and described: [`TextFormat`](#textformat) and [`JSONSchemaOf`](#jsonschemaof).
+- **`ShutdownGrace`** is how long the drain may take once the context given to `ListenAndServe` or `Serve` is done, the delay and the Components' stops included. Zero is 25 seconds, under the 30 Kubernetes waits before it kills; it must be at least twice `ShutdownDelay`. **`ShutdownDelay`** is how long readiness fails and serving goes on, the listener open, before it closes: a balancer learns of a deploy late. Zero is no delay ([observability](./observability.md#health-readiness-and-the-shutdown-delay)). Decision: [ADR 0029](../adr/0029-shutdown-drains-and-then-closes.md).
+- **`ComponentTimeout`** is how long the app waits for one [Component](#appmanage)'s `Migrate`, `Check` or start to return, and for one stop called with a context already done (every one when the drain ran out of grace). Zero is 30 seconds. A function that has not returned by then is abandoned: logged, and the next one goes on. The start-up log says `component timeout` is `default` or `custom` when the app has Components. It panics for a negative value (`Options.ComponentTimeout: -1s is not a time to wait: give a positive duration, or zero for 30s`). Guide: [deploying](../guide/deploying.md#services-that-live-as-long-as-the-app). Decision: [ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md).
+- **`NoParking`** keeps every idle connection on a goroutine of its own. By default a connection idle for 100 ms is parked on the engine's epoll and its goroutine ends, which takes about 2 KB off every idle connection ([ADR 0005](../adr/0005-our-own-http1-engine-with-a-goroutine-per-connection.md)); one that is woken pays a goroutine start and an epoll registration. Parking is used only where it can be (Linux, TCP). This setting is the way to compare against it, or to go back should it misbehave.
 
 <!-- compiles: body -->
 
 ```go
-app = bites.New(bites.WithCompression(bites.Compression{
-	Encoders: []bites.Encoder{bites.GzipEncoder()}, // brotli.Encoder(), zstd.Encoder() first, from the modules
-}))
+app = bites.New(bites.Options{
+	Logger:         slog.Default(),
+	Limits:         bites.Limits{MaxBody: 64 << 10},
+	Compression:    &bites.Compression{},
+	TrustedProxies: bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/16")}},
+	ShutdownDelay:  5 * time.Second,
+})
 ```
 
-Guide: [deploying](../guide/deploying.md#compressing-responses). Decisions: [ADR 0031](../adr/0031-gzip-only-and-off-by-default.md), [ADR 0061](../adr/0061-compression-chooses-among-the-apps-encoders-by-the-clients-weights-then-the-apps-order.md).
-
-### `WithGzip`
+### `TypeInfo`
 
 ```go
-func WithGzip(g Gzip) Option
+type TypeInfo struct {
+	// Has unexported fields.
+}
 ```
 
-WithGzip turns response compression on with gzip alone: it is `WithCompression(Compression{MinSize: g.MinSize})`. A body of at least `Gzip.MinSize` is compressed with gzip when the request's `Accept-Encoding` accepts it. It is off without this option, because the reference workload usually sits behind a load balancer that compresses. It costs no allocation of its own (pooled in the engine, [ADR 0003](../adr/0003-the-trade-budget.md): 2 allocations, the same as plain).
+TypeInfo is one entry of `Options.Types`: how a type of another package is read, written and described. Make one with [`TextFormat`](#textformat) or [`JSONSchemaOf`](#jsonschemaof). The zero `TypeInfo` panics in `New`.
 
-It panics in `New` when given twice (`WithGzip: given twice (first at file.go:N, again at file.go:M): give one Gzip, because two could say different things`) or after `WithCompression`, and when `MinSize` is from 1 to 1,023 or negative (`WithGzip: Gzip.MinSize is 512, which is below the floor of 1024 bytes: ...`).
-
-Decision: [ADR 0031](../adr/0031-gzip-only-and-off-by-default.md).
-
-### `WithLimits`
+### `TextFormat`
 
 ```go
-func WithLimits(l Limits) Option
+func TextFormat[T any](format string) TypeInfo
 ```
 
-WithLimits sets the limits of [`Limits`](#limits). A zero field keeps its default. A negative field makes `New` panic, because no limit can be switched off: `WithLimits: Limits.MaxHead is -1, which is not a limit: a limit cannot be switched off, so give a positive number of bytes, or zero for the default of 8 KiB`. Every field has such a row in the refusal table.
+TextFormat registers a type from another module as text with an OpenAPI format, for the type the core cannot import, such as `github.com/google/uuid`'s `UUID`; it is given in `Options.Types`. `*T` must implement `encoding.TextUnmarshaler` and `T` or `*T` must implement `encoding.TextMarshaler`. The type is then read from a Path, Query, Header or Cookie, from a `Form` and from a JSON body with its own `UnmarshalText`, written with its own `MarshalText`, and described as `type: string` with the format given, as a parameter, a request field and a response field. A value that does not decode is a 400 with the sentence of the format and the rule `type`: `expected a UUID` for `"uuid"`, `expected a date as YYYY-MM-DD` for `"date"`, `expected a valid <format>` for any other. The type's own error text never reaches the client. Without the registration the same type decodes but says `expected a valid value of type uuid.UUID` (its Go type) and is described without a format.
 
-Guide: [limits and timeouts](../guide/limits.md). Decision: [ADR 0024](../adr/0024-limits-are-on-by-default.md).
+A type registered here costs what a `TextUnmarshaler` costs: two allocations per value in a path, query, header or cookie field. A type named `UUID` in a package whose path holds `uuid` (other than the standard library's), read by a text field with no registration, is named once in the start-up log at Info, with its first field and this registration written out, since it would otherwise answer `expected a valid value of type <package>.UUID` with nothing saying why.
 
-### `WithLogger`
-
-```go
-func WithLogger(l *slog.Logger) Option
-```
-
-WithLogger sets the logger for the start-up settings (each limit, marked `default` or `custom`), handler errors that are logged, and recovered panics. The default is `slog.Default()`. `AccessLog` uses it when its own `Logger` is nil.
-
-### `WithNaming`
-
-```go
-func WithNaming(p NamingPolicy) Option
-```
-
-WithNaming sets the one naming policy of the app: the function that turns a Go field name into the name a client sends, in paths, queries, cookies, bodies, error locations and the API document. The default is `SnakeCase`. Headers are not under the policy: a header field's name becomes its canonical kebab form (`RequestID` is `Request-Id`).
-
-Decision: [ADR 0011](../adr/0011-one-naming-policy-for-wire-names.md).
-
-### `App.WriteWireTable`
-
-```go
-func (a *App) WriteWireTable(w io.Writer) error
-```
-
-WriteWireTable writes, route by route in registration order, every name a client sees. Each row is the section (`path`, `query`, `header`, `cookie`, `body`, or `response 201` for a success answer), the Go field path, the wire name and the Go type. A body or response is walked through nested structs, lists and maps, so a row reads `lines[].skuCode` for `Body.Lines[].SKUCode`, and a type that contains itself is listed once and then named `(recursive: T)`. An `Opt` in a text section is marked `(optional)`. Undocumented routes are included, since they are decoded the same way.
-
-The names are read from the plans Registration compiled, with the app's own naming policy, `WireNames` methods, `json` tags and text formats, so the table cannot disagree with the decoder, the encoder or the API document, and it works for a policy that only the application knows. The error is the writer's. It allocates freely and is for a test, a small `main` or a review, never a request. It lists typed routes only; a WebSocket route's sections and a response wrapper's headers are not in it.
-
-```text
-POST /units/{orgUnitId}/orders  (registered at orders.go:31)
-  SECTION       GO FIELD                       WIRE NAME        TYPE
-  path          PlaceOrder.Path.OrgUnitID      orgUnitId        string
-  query         PlaceOrder.Query.PageSize      pageSize         int (optional)
-  header        PlaceOrder.Header.RequestID    Request-Id       string (optional)
-  body          PlaceOrder.Body.ShipTo.City    shipTo.city      string
-  body          PlaceOrder.Body.Lines[].SKU    lines[].sku      string
-  response 201  Created.Body.OrderID           orderId          string
-```
-
-Guide: [seeing the names a client sends](../guide/requests.md#seeing-the-names-a-client-sends). Decision: [ADR 0011](../adr/0011-one-naming-policy-for-wire-names.md).
-
-### `WithTextFormat`
-
-```go
-func WithTextFormat[T any](format string) Option
-```
-
-WithTextFormat registers a type from another module as text with an OpenAPI format, for the type the core cannot import, such as `github.com/google/uuid`'s `UUID`. `*T` must implement `encoding.TextUnmarshaler` and `T` or `*T` must implement `encoding.TextMarshaler`. The type is then read from a Path, Query, Header or Cookie, from a `Form` and from a JSON body with its own `UnmarshalText`, written with its own `MarshalText`, and described as `type: string` with the format given, as a parameter, a request field and a response field. A value that does not decode is a 400 with the sentence of the format and the rule `type`: `expected a UUID` for `"uuid"`, `expected a date as YYYY-MM-DD` for `"date"`, `expected a valid <format>` for any other. The type's own error text never reaches the client. Without the registration the same type decodes but says `expected a valid value of type uuid.UUID` (its Go type) and is described without a format.
-
-A type registered here costs what a `TextUnmarshaler` costs: two allocations per value in a text section. A type named `UUID` in a package whose path holds `uuid` (other than the standard library's), read by a text field with no registration, is named once in the start-up log at Info, with its first field and this option written out, since it would otherwise answer `expected a valid value of type <package>.UUID` with nothing saying why.
-
-It is refused when `New` runs, naming the line that wrote the option, for an empty format, an interface or pointer type, a type the core already knows (`time.Time`, the standard library's `uuid.UUID`, `Date`), a type whose pointer has no `UnmarshalText`, a type with no `MarshalText`, and a type registered twice with two formats.
+It is refused when `New` runs, naming the line of the `TextFormat` call, for an empty format, an interface or pointer type, a type the core already knows (`time.Time`, the standard library's `uuid.UUID`, `Date`, `ULID`), a type whose pointer has no `UnmarshalText`, a type with no `MarshalText`, a type registered twice with two formats, and a type also registered with `JSONSchemaOf`.
 
 <!-- compiles: decls -->
 
@@ -217,23 +231,23 @@ func (id *exampleID) UnmarshalText(b []byte) error {
 }
 
 func newApp() *bites.App {
-	return bites.New(bites.WithTextFormat[exampleID]("uuid"))
+	return bites.New(bites.Options{Types: []bites.TypeInfo{bites.TextFormat[exampleID]("uuid")}})
 }
 ```
 
 Decision: [ADR 0042](../adr/0042-text-values-are-decoded-by-type.md).
 
-### `WithJSONSchema`
+### `JSONSchemaOf`
 
 ```go
-func WithJSONSchema[T any](s JSONSchema) Option
+func JSONSchemaOf[T any](s JSONSchema) TypeInfo
 ```
 
-WithJSONSchema registers the schema of a type that encodes or decodes itself through its own JSON methods, such as pgx's `pgtype.Timestamptz`, which the codec delegates to and the API document cannot look inside. `T` or `*T` must have `MarshalJSON`, `UnmarshalJSON` or the `encoding/json/v2` equivalents; a type with text methods alone is [`WithTextFormat`](#withtextformat)'s. The schema is then stated wherever `T` appears: a `Body` field, an Output field, a slice or array element, a map value, inside `Opt` and `Null`, and in an `Events` or `Socket` message. The type's own methods still read and write the value; the registration only states it.
+JSONSchemaOf registers the schema of a type that encodes or decodes itself through its own JSON methods, such as pgx's `pgtype.Timestamptz`, which the codec delegates to and the API document cannot look inside; it is given in `Options.Types`. `T` or `*T` must have `MarshalJSON`, `UnmarshalJSON` or the `encoding/json/v2` equivalents; a type with text methods alone is [`TextFormat`](#textformat)'s. The schema is then stated wherever `T` appears: a `Body` field, an Output field, a slice or array element, a map value, inside `Opt` and `Null`, and in an `Events` or `Socket` message. The type's own methods still read and write the value; the registration only states it.
 
-Without a registration such a field is refused when the route is registered, because the document would describe it as `{}` and a client generated from it would say `unknown`. The refusal names the route, the field, the type, the direction and this option: `POST /x: Body.At: pgtype.Timestamptz decodes itself through its own UnmarshalJSON, so the API document cannot see its shape and would describe it as {}: register it with WithJSONSchema[pgtype.Timestamptz](JSONSchema{Type: ..., Format: ...}), or with JSONSchema{Type: "any"} if it really is free-form JSON`. In an Output the words are `encodes itself through its own MarshalJSON`. `json.RawMessage` and `jsontext.Value` are free-form by name and need no registration; an `any` field is explicit and unchanged.
+Without a registration such a field is refused at Check, because the document would describe it as `{}` and a client generated from it would say `unknown`. The refusal names the route, the field, the type, the direction and this registration: `POST /x: Body.At: pgtype.Timestamptz decodes itself through its own UnmarshalJSON, so the API document cannot see its shape and would describe it as {}: register it with JSONSchemaOf[pgtype.Timestamptz](JSONSchema{Type: ..., Format: ...}), or with JSONSchema{Type: "any"} if it really is free-form JSON`. In an Output the words are `encodes itself through its own MarshalJSON`. `json.RawMessage` and `jsontext.Value` are free-form by name and need no registration; an `any` field is explicit and unchanged.
 
-It is refused when `New` runs, naming the line that wrote the option, for an interface or pointer type, a type the core already knows (`time.Time`, the standard library's `uuid.UUID`, `Date`, `json.RawMessage`, `jsontext.Value`), a type with no JSON method, a `Type` that is not a JSON type (including an empty one), a `Format` on an object, array, boolean or free-form type, `Nullable` on a free-form type, a type registered twice with two schemas, and a type also registered with `WithTextFormat`.
+It is refused when `New` runs, naming the line of the call, for an interface or pointer type, a type the core already knows (`time.Time`, the standard library's `uuid.UUID`, `Date`, `json.RawMessage`, `jsontext.Value`), a type with no JSON method, a `Type` that is not a JSON type (including an empty one), a `Format` on an object, array, boolean or free-form type, `Nullable` on a free-form type, a type registered twice with two schemas, and a type also registered with `TextFormat`.
 
 A type of the app's own states its schema where it is declared instead, with a method `func (T) JSONSchema() JSONSchema`, read once at Registration on a zero value (so it must not depend on the value), on the value or the pointer receiver. It is for what a registration could not say before and still says only awkwardly from far away: a type that keeps every member a client sent, with a few it names. A type is described one way: the method on a type that is also registered is refused, as is a method of another signature (`bites_test.stamp has a JSONSchema method that is not func() bites.JSONSchema, so it would never be read`), a method on a type with no JSON method of its own (the codec writes its fields, which the method would hide), and a schema the method states that is not valid (the refusals of [`JSONSchema`](#jsonschema)). A registration remains for a type the app does not own, such as pgx's.
 
@@ -249,11 +263,34 @@ func (s stamp) MarshalJSON() ([]byte, error) { return s.at.MarshalJSON() }
 func (s *stamp) UnmarshalJSON(b []byte) error { return s.at.UnmarshalJSON(b) }
 
 func newJSONApp() *bites.App {
-	return bites.New(bites.WithJSONSchema[stamp](bites.JSONSchema{Type: "string", Format: "date-time", Nullable: true}))
+	return bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[stamp](bites.JSONSchema{Type: "string", Format: "date-time", Nullable: true})}})
 }
 ```
 
 Decision: [ADR 0076](../adr/0076-a-type-that-writes-its-own-json-is-described-by-a-registration-or-refused.md).
+
+### `App.WriteWireTable`
+
+```go
+func (a *App) WriteWireTable(w io.Writer) error
+```
+
+WriteWireTable writes, route by route in registration order, every name a client sees. Each row is the source (`path`, `query`, `header`, `cookie`, `body`, or `response 201` for a success answer), the Go field path, the wire name and the Go type. A body or response is walked through nested structs, lists and maps, so a row reads `lines[].skuCode` for `Body.Lines[].SKUCode`, and a type that contains itself is listed once and then named `(recursive: T)`. An `Opt` in a path, query, header or cookie field is marked `(optional)`. Undocumented routes are included, since they are decoded the same way.
+
+The names are read from the plans Registration compiled, with the app's own naming policy, source tags, `json` tags and text formats, so the table cannot disagree with the decoder, the encoder or the API document, and it works for a policy that only the application knows. The error is the writer's. It allocates freely and is for a test, a small `main` or a review, never a request. It lists typed routes only; a WebSocket route's fields and a response wrapper's headers are not in it.
+
+```text
+POST /units/{orgUnitId}/orders  (registered at orders.go:31)
+  SOURCE        GO FIELD                       WIRE NAME        TYPE
+  path          PlaceOrder.OrgUnitID           orgUnitId        string
+  query         PlaceOrder.PageSize            pageSize         int (optional)
+  header        PlaceOrder.RequestID           Request-Id       string (optional)
+  body          PlaceOrder.Body.ShipTo.City    shipTo.city      string
+  body          PlaceOrder.Body.Lines[].SKU    lines[].sku      string
+  response 201  Created.Body.OrderID           orderId          string
+```
+
+Guide: [seeing the names a client sends](../guide/requests.md#seeing-the-names-a-client-sends). Decision: [ADR 0011](../adr/0011-one-naming-policy-for-wire-names.md).
 
 ### `JSONSchema`
 
@@ -268,7 +305,7 @@ type JSONSchema struct {
 }
 ```
 
-JSONSchema is the shape [`WithJSONSchema`](#withjsonschema), or a `JSONSchema` method on the type, declares for a type that writes its own JSON. `Type` is `string`, `number`, `integer`, `boolean`, `object` or `array`, or `any` for a value that is free-form JSON, described as `{}`; leaving it empty is refused rather than read as free-form. `Format` is the OpenAPI format of a string, number or integer. `Nullable` says the type's own method can write `null`, so a response is described as `type: [<Type>, "null"]`; a request is not, because the decoder refuses `null` for a field that is not a [`Null`](./input.md#null) before the type is asked.
+JSONSchema is the shape [`JSONSchemaOf`](#jsonschemaof), or a `JSONSchema` method on the type, declares for a type that writes its own JSON. `Type` is `string`, `number`, `integer`, `boolean`, `object` or `array`, or `any` for a value that is free-form JSON, described as `{}`; leaving it empty is refused rather than read as free-form. `Format` is the OpenAPI format of a string, number or integer. `Nullable` says the type's own method can write `null`, so a response is described as `type: [<Type>, "null"]`; a request is not, because the decoder refuses `null` for a field that is not a [`Null`](./input.md#null) before the type is asked.
 
 `Properties` are the named members of an `object`, each a [`JSONProperty`](#jsonproperty) with its own schema, in the order the document lists them; with none, the object is described bare, as before. When `Properties` is set, `Open` says whether members beyond them may appear: true states `additionalProperties: true`, for a type that keeps every member a client sent, and false states `additionalProperties: false`, that the listed members are all there are. `Items` is the schema of the elements of an `array`; nil leaves them unstated. `Check` returns what is wrong with a schema or nil, the same refusals `New` makes: `Properties` or `Open` on a type that is not an object, `Open` with no `Properties`, `Items` on a type that is not an array, a property with no name or a name twice, and, inside a property, any rule above, named by its path (`property "meta.n"`). The schema states and does not enforce: the type's own methods still decide what is valid.
 
@@ -278,7 +315,7 @@ JSONSchema is the shape [`WithJSONSchema`](#withjsonschema), or a `JSONSchema` m
 func (s JSONSchema) Check() error
 ```
 
-Check returns what is wrong with the schema, or nil: the refusals `New` makes for `WithJSONSchema` and a `JSONSchema` method, for a program that builds a schema. A message names a property by its path from the schema, such as properties `"meta.tags"`.
+Check returns what is wrong with the schema, or nil: the refusals `New` makes for `JSONSchemaOf` and a `JSONSchema` method, for a program that builds a schema. A message names a property by its path from the schema, such as properties `"meta.tags"`.
 
 ### `JSONProperty`
 
@@ -292,44 +329,6 @@ type JSONProperty struct {
 
 JSONProperty is one named member of a [`JSONSchema`](#jsonschema) of `Type` `object`. `Name` is its name on the wire, as the type's own methods write it, `Schema` is the shape of its value, and `Required` says a value of the type always has it, which the document lists under `required`.
 
-### `WithRejectUnknownQueryKeys`
-
-```go
-func WithRejectUnknownQueryKeys() Option
-```
-
-WithRejectUnknownQueryKeys makes every route answer a 400 for a query key its `Query` section does not name, located `query.<key>`. A route without a `Query` section is held to it too. [`RejectUnknownQueryKeys`](./input.md#rejectunknownquerykeys) does the same for one route or group, and [`AcceptUnknownQueryKeys`](./input.md#acceptunknownquerykeys) undoes it for one. The start-up log says `unknown query keys` is `rejected` and marks it `custom`. Decision: [ADR 0042](../adr/0042-text-values-are-decoded-by-type.md).
-
-### `WithServiceTimeout`
-
-```go
-func WithServiceTimeout(d time.Duration) Option
-```
-
-WithServiceTimeout sets how long the app waits for one [`Service`](#service)'s `Start` to return, and for one `BeforeShutdown` or `Stop` that is called with a context already done (every one under `Close`, the rest after Shutdown's deadline has passed). The default is 30 seconds. A function that has not returned by then is abandoned: logged, and the next one goes on. The start-up log says `service timeout` is `default` or `custom` when the app has services. It panics in `New` for zero or a negative `d` (`app: WithServiceTimeout(0) is not a time to wait: give a positive duration, or leave it out for 30s`) and when given twice (`app: WithServiceTimeout is given twice`).
-
-Guide: [deploying](../guide/deploying.md#services-that-live-as-long-as-the-app). Decision: [ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md).
-
-### `WithoutParking`
-
-```go
-func WithoutParking() Option
-```
-
-WithoutParking keeps every idle connection on a goroutine of its own. By default a connection idle for 100 ms is parked on the engine's epoll and its goroutine ends, which takes about 2 KB off every idle connection ([ADR 0005](../adr/0005-our-own-http1-engine-with-a-goroutine-per-connection.md)); one that is woken pays a goroutine start and an epoll registration. Parking is used only where it can be (Linux, TCP). This option is the way to compare against it, or to go back should it misbehave.
-
-### `WithTrustedProxies`
-
-```go
-func WithTrustedProxies(p TrustedProxies) Option
-```
-
-WithTrustedProxies names the proxies in front of the app. [`Request.ClientAddr`](./middleware.md#requestclientaddr) then reads the client's address from `p.Header` when, and only when, the connection comes from one of `p.Prefixes` (or from a Unix socket's peer, with `p.UnixSockets`), and [`Request.Scheme`](./middleware.md#requestscheme) reads `X-Forwarded-Proto` on the same condition; with `p.ForwardedHost` and `p.ForwardedPrefix`, [`Request.PublicHost`](./middleware.md#requestpublichost) and [`Request.PublicPrefix`](./middleware.md#requestpublicprefix) read `X-Forwarded-Host` and `X-Forwarded-Prefix` on it too. The same peers may send a PROXY protocol header to a listener given [`ProxyProtocol`](#proxyprotocol). Without it no proxy is trusted: the client address is the peer's and no forwarding header is read. The start-up log has a `trusted proxies` line.
-
-It panics in `New` when given twice (`WithTrustedProxies: given twice (first at file.go:N, again at file.go:M): ...`), with an empty `Prefixes` and `UnixSockets` false, with a zero `netip.Prefix`, with a prefix of length 0 (`0.0.0.0/0`, `::/0`: `... trusts every peer, so any client could name any address in X-Forwarded-For: ...`), with a `Header` that is not a token, and with a `Header` that does not carry one address: `Forwarded` (`WithTrustedProxies: Header "Forwarded" is not read: its elements are "for=...;proto=...;host=..." pairs, not one address, ...`), `X-Forwarded-Host`, `X-Forwarded-Proto` or `X-Forwarded-Prefix` (`... does not carry the client's address: ...`).
-
-Guide: [deploying](../guide/deploying.md#behind-a-load-balancer). Decisions: [ADR 0025](../adr/0025-no-proxy-is-trusted-by-default.md), [ADR 0058](../adr/0058-the-proxy-protocol-is-turned-on-per-listener-and-accepted-only-from-a-trusted-proxy.md).
-
 ### `TrustedProxies`
 
 ```go
@@ -342,11 +341,40 @@ type TrustedProxies struct {
 }
 ```
 
-TrustedProxies is what `WithTrustedProxies` takes. `Prefixes` are the networks the load balancers and proxies connect from; a prefix with host bits set is masked, and one in the IPv4-mapped form (`::ffff:10.0.0.0/104`) is turned into its IPv4 one. `UnixSockets` trusts the peer of every Unix socket the app listens on: a Unix peer has no address to list, so the socket file's permission bits are the list; it is false by default, and with it `Prefixes` may be empty. `Header` is the header they write the client's address in: `X-Forwarded-For` when empty, a list each proxy appends to and that is read from the right; any other name (`CF-Connecting-IP`, `X-Real-IP`, `Fly-Client-IP`) is read as one address, from its last line. `ForwardedHost` says the proxies write `X-Forwarded-Host`, replacing any the client sent, so [`Request.PublicHost`](./middleware.md#requestpublichost) reads it from a trusted peer and a WebSocket's Origin check accepts it as the request's own host ([`AllowOrigins`](./websocket.md#alloworigins)); `ForwardedPrefix` says the same of `X-Forwarded-Prefix`, the path prefix they strip, for [`Request.PublicPrefix`](./middleware.md#requestpublicprefix). Both are false by default, because a balancer trusted for `X-Forwarded-For` may pass a client's `X-Forwarded-Host` through untouched.
+TrustedProxies is what `Options.TrustedProxies` takes: the proxies in front of the app. [`Request.ClientAddr`](./middleware.md#requestclientaddr) then reads the client's address from `Header` when, and only when, the connection comes from one of `Prefixes` (or from a Unix socket's peer, with `UnixSockets`), and [`Request.Scheme`](./middleware.md#requestscheme) reads `X-Forwarded-Proto` on the same condition; with `ForwardedHost` and `ForwardedPrefix`, [`Request.PublicHost`](./middleware.md#requestpublichost) and [`Request.PublicPrefix`](./middleware.md#requestpublicprefix) read `X-Forwarded-Host` and `X-Forwarded-Prefix` on it too. The same peers may send a PROXY protocol header to a listener given [`ProxyProtocol`](#proxyprotocol). Without it no proxy is trusted: the client address is the peer's and no forwarding header is read. The start-up log has a `trusted proxies` line.
+
+`Prefixes` are the networks the load balancers and proxies connect from; a prefix with host bits set is masked, and one in the IPv4-mapped form (`::ffff:10.0.0.0/104`) is turned into its IPv4 one. `UnixSockets` trusts the peer of every Unix socket the app listens on: a Unix peer has no address to list, so the socket file's permission bits are the list; it is false by default, and with it `Prefixes` may be empty. `Header` is the header they write the client's address in: `X-Forwarded-For` when empty, a list each proxy appends to and that is read from the right; any other name (`CF-Connecting-IP`, `X-Real-IP`, `Fly-Client-IP`) is read as one address, from its last line. `ForwardedHost` says the proxies write `X-Forwarded-Host`, replacing any the client sent, so [`Request.PublicHost`](./middleware.md#requestpublichost) reads it from a trusted peer and a WebSocket's Origin check accepts it as the request's own host ([`AllowOrigins`](./websocket.md#alloworigins)); `ForwardedPrefix` says the same of `X-Forwarded-Prefix`, the path prefix they strip, for [`Request.PublicPrefix`](./middleware.md#requestpublicprefix). Both are false by default, because a balancer trusted for `X-Forwarded-For` may pass a client's `X-Forwarded-Host` through untouched.
+
+It panics in `New` with an empty `Prefixes` and `UnixSockets` false, with a zero `netip.Prefix`, with a prefix of length 0 (`0.0.0.0/0`, `::/0`: `... trusts every peer, so any client could name any address in X-Forwarded-For: ...`), with a `Header` that is not a token, and with a `Header` that does not carry one address: `Forwarded` (`Options.TrustedProxies: Header "Forwarded" is not read: its elements are "for=...;proto=...;host=..." pairs, not one address, ...`), `X-Forwarded-Host`, `X-Forwarded-Proto` or `X-Forwarded-Prefix` (`... does not carry the client's address: ...`).
+
+Guide: [deploying](../guide/deploying.md#behind-a-load-balancer). Decisions: [ADR 0025](../adr/0025-no-proxy-is-trusted-by-default.md), [ADR 0058](../adr/0058-the-proxy-protocol-is-turned-on-per-listener-and-accepted-only-from-a-trusted-proxy.md).
 
 ## Registering routes
 
-All the route methods of `App` take the same arguments: the pattern, the handler and the route options (`opts ...RouteOption`). A pattern follows `net/http.ServeMux` rules ([ADR 0018](../adr/0018-the-router-follows-servemux-rules.md)): `{name}` is a wildcard, `{name...}` matches the rest, `{$}` anchors the end of a subtree. Every wildcard must have a field of that name in the Input's `Path` section and every `Path` field a wildcard. A route registered at a line that conflicts with an earlier one is refused naming both lines.
+### `Router`
+
+```go
+type Router struct {
+	// Has unexported fields.
+}
+```
+
+A Router is where routes are added. The only way to get one is [`App.Public`](./policies.md#apppublic) or [`App.Require`](./policies.md#apprequire), so a route that states no policy does not compile: there is no route method on `App` ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)). A Router made by `Require` runs every policy it was given, in order, before the Input is decoded; one made by `Public` runs none. A Router made from another by [`Group`](./policies.md#routergroup) or [`Router.Require`](./policies.md#routerrequire) keeps its policies, its middleware and its Providers and adds its own after them: a Router can be closed further, never opened. Keep a Router in a variable to add several routes to it.
+
+A route method records the route and returns at once; the app compiles every route when [`Check`](#appcheck) runs, so the order of `Use`, `UseEach`, `Provide` and the routes never matters, and a route method called after `Check` panics. A mistake that depends on nothing else (a nil handler, a pattern that is not a pattern) panics at the call with its line; every other one is returned by `Check`, all together. A nil `*Router` panics at the call, naming it. A Router is not safe to share between goroutines that add routes at once; register from one.
+
+<!-- compiles: body -->
+
+```go
+api := app.Public()
+api.Get("/users/{id}", getUser)
+admin := app.Require(bites.Allow(isAdmin)).Group("/admin")
+admin.Get("/users/{id}", getUser)
+```
+
+Guide: [routing](../guide/routing.md). Decision: [ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md).
+
+All the route methods of `Router` take the same arguments: the pattern, the handler and the route options (`opts ...RouteOption`). A pattern follows `net/http.ServeMux` rules ([ADR 0018](../adr/0018-the-router-follows-servemux-rules.md)): `{name}` is a wildcard, `{name...}` matches the rest, `{$}` anchors the end of a subtree, and the Router's prefix is put in front. Every wildcard must have a field tagged `path:"name"` in the Input and every `path` field a wildcard. A route registered at a line that conflicts with an earlier one is refused naming both lines.
 
 Every one returns the route's [`Route`](#route), the one way to write its URL; a caller with no use for it ignores the value.
 
@@ -354,66 +382,66 @@ Allocations: a typed JSON request through any of these routes is 2 allocations, 
 
 Guide: [routing](../guide/routing.md) and [handlers](../guide/handlers.md). Decision: [ADR 0010](../adr/0010-one-input-struct-with-sections-by-field-name.md).
 
-### `App.Get`
+### `Router.Get`
 
 ```go
-func (a *App) Get[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
+func (r *Router) Get[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
 Get registers a typed handler for GET and, unless a `Head` route says otherwise, for HEAD ([ADR 0018](../adr/0018-the-router-follows-servemux-rules.md)). A HEAD request to a GET route gets the head of the answer, with the same `Content-Length`, and no body. The Input of a GET route may not have a `Body` section: `GET /x: BodyOnGet.Body is a Body section, but a GET route has no request body`.
 
-### `App.Head`
+### `Router.Head`
 
 ```go
-func (a *App) Head[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
+func (r *Router) Head[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
 Head registers a typed handler for HEAD, which then wins over the GET route's implicit HEAD. The body of its answer is not sent. A HEAD route may not have a `Body` section and may not return a `Stream` or `Events`: `HEAD /x: a HEAD route cannot return a stream: its answer has no body to stream`.
 
-### `App.Post`
+### `Router.Post`
 
 ```go
-func (a *App) Post[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
+func (r *Router) Post[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
 Post registers a typed handler for POST. A POST route may have a `Body` section, read as the type decides ([input](./input.md#body-types)).
 
-### `App.Put`
+### `Router.Put`
 
 ```go
-func (a *App) Put[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
+func (r *Router) Put[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
 Put registers a typed handler for PUT.
 
-### `App.Patch`
+### `Router.Patch`
 
 ```go
-func (a *App) Patch[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
+func (r *Router) Patch[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
 Patch registers a typed handler for PATCH. The field that a PATCH body may leave alone, set or clear is an `Opt[Null[T]]` ([`Null`](./input.md#null)).
 
-### `App.Delete`
+### `Router.Delete`
 
 ```go
-func (a *App) Delete[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
+func (r *Router) Delete[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
 Delete registers a typed handler for DELETE. Like GET and HEAD, a DELETE route may not have a `Body` section.
 
-### `App.Options`
+### `Router.Options`
 
 ```go
-func (a *App) Options[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
+func (r *Router) Options[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
 Options registers a typed handler for OPTIONS. A CORS preflight is answered by the `CORS` middleware before routing and never reaches a route ([middleware](./middleware.md#cors)); an OPTIONS request to a path with no OPTIONS route is answered by the engine with the `Allow` header.
 
-### `App.Handle`
+### `Router.Handle`
 
 ```go
-func (a *App) Handle[In, Out any](method, pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
+func (r *Router) Handle[In, Out any](method, pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
 Handle registers a typed handler for any method token. A typed route always has a method, so an empty method panics, and so does one that is not an HTTP token (`invalid method "GE T" registered at file.go:N: a method is a token`). A method OpenAPI 3.1 has no name for (`PURGE`) is served but left out of the API document.
@@ -424,41 +452,47 @@ Handle registers a typed handler for any method token. A typed route always has 
 type Route[In any] struct{ /* unexported */ }
 ```
 
-Route is the handle a route method returns: the one way to write the URL of a route the application registered, in a `Location` header, a link in a body or the path of a signed URL. `In` is the route's Input type, so the compiler checks that a parameter named in a fill function is a field of `In` with the type the field has. A route has no string name: the Route the registration returned is its name, so a route that does not exist cannot be linked to.
+Route is the handle a route method returns: the one way to write the URL of a route the application registered, in a `Location` header, a link in a body or the path of a signed URL. `In` is the route's Input type, so the compiler checks that the value given to `URL` is an Input of that route. A route has no string name: the Route the registration returned is its name, so a route that does not exist cannot be linked to.
 
-Keep the Route in a variable or in a field of the type that serves the route, and assign it where the route is registered; a handler reads the field when it runs, so it may link to a route registered after it. The zero Route is no route: `URL` on it returns a `*LinkError` saying so. A Route is a small value, safe to copy and to use from many goroutines, and it works as soon as the route method returns, before the app serves. A request does not touch it, so allocations per request and memory per idle connection are unchanged.
+Keep the Route in a variable or in a field of the type that serves the route, and assign it where the route is registered; a handler reads the field when it runs, so it may link to a route registered after it. A Route is filled when [`App.Check`](#appcheck) compiles the route, so it works from a handler, a worker or a test once `Check` has run (`ListenAndServe` and `bitetest.Start` run it first), and `URL` panics before. The zero Route is no route: `URL` on it panics with a `*LinkError` saying so. A Route is a small value, safe to copy and to use from many goroutines. A request does not touch it, so allocations per request and memory per idle connection are unchanged.
 
 Guide: [linking to a route](../guide/routing.md#linking-to-a-route). Decision: [ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md).
 
 ### `Route.URL`
 
 ```go
-func (r Route[In]) URL(fill func(*In)) (string, error)
+func (r Route[In]) URL(in In) string
 ```
 
-URL returns the path of the route with its query, for the values `fill` sets in a new Input:
+URL returns the path of the route with its query, for the values of `in`:
 
 ```go
-href, err := show.URL(func(in *ShowUser) { in.Path.ID = u.ID; in.Query.Expand = bites.Some(true) })
+href := show.URL(ShowUser{ID: u.ID, Expand: bites.Some(true)})
 ```
 
-`fill` receives a zero Input and sets fields of its `Path` and `Query` sections. The result is the route's full pattern, the prefixes of its groups included, with each wildcard replaced by the escaped value of its `Path` field, then `?` and the `Query` as the route reads it ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)): a scalar as `name=value`, an unset `Opt` left out, a list as repeated keys, a `CSV` as one comma-separated value, a map as `name[key]=value`; a field that is not an `Opt` is written even when it is zero, because the route requires it. The keys are sorted, so the same values give the same URL.
+The result is the route's full pattern, the prefixes of its Routers included, with each wildcard replaced by the escaped value of its `path` field, then `?` and the `query` fields as the route reads them ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)): a scalar as `name=value`, an unset `Opt` left out, a list as repeated keys, a `query:"name,comma"` list as one comma-separated value, a map as `name[key]=value`; a field that is not an `Opt` is written even when it is zero, because the route requires it. The keys are sorted, so the same values give the same URL. The other fields of `in` (a `header`, a `cookie`, a `Body`, a Provider's field) carry no URL and are not read, so a handler may pass its own Input.
 
 A path value is escaped as one segment, so `/`, `?`, `#`, a space and a non-ASCII byte reach the handler as written; a segment of only dots is written `%2E` and `%2E%2E`. A `{name...}` value is escaped by segment with its slashes kept; an empty one gives `/files/` and a trailing slash is kept.
 
-The URL is a path, not an absolute URL: bites does not know the public address of the application. In a handler give it to [`Request.PublicURL`](./middleware.md#requestpublicurl); where there is no request, write the origin in front. `fill` may be nil only for a route with no `Path` field.
+The URL is a path, not an absolute URL: bites does not know the public address of the application. In a handler give it to [`Request.PublicURL`](./middleware.md#requestpublicurl); where there is no request, write the origin in front.
 
-It returns an empty string and a `*LinkError` naming the route and the field when:
+It panics with a `*LinkError` naming the route and the field, because a link that cannot be built is a mistake in the program, which a handler answers as a logged 500, when:
 
-- the Route is the zero value;
-- `fill` is nil and the route has a path parameter (a path parameter is not zero by default);
-- `fill` sets a field outside `Path` and `Query` (a `Header`, a `Cookie`, a `Body` or a Provider's field), which no URL carries;
+- the Route is the zero value, or its app's `Check` has not run;
 - a path value is empty, or a `{name...}` value has an empty segment (a leading slash or `//`), which the router would not match;
-- a `CSV` element holds a comma, a map key holds `[` or `]`, a required map has no member, or a float is NaN or infinite;
+- a `comma` list element holds a comma, a map key holds `[` or `]`, a required map has no member, or a float is NaN or infinite;
 - a field is of a type read with `UnmarshalText` that has no `MarshalText` to write it with;
 - the route is checked by [`SignedBy`](./security.md#signedby), whose URL needs a signature: use [`Signer.SignURL`](./security.md#signersignurl).
 
-It does not run `Validate` or any constraint on the values, so a value the route would answer 400 is written as given. A URL for a route with one path parameter and no query is 3 allocations (`TestBuildingTheURLOfARouteWithOnePathParameterAndNoQueryCostsThreeAllocations`). The route methods that return a Route are those of `App` and `Group` for a typed route; `WebSocket` and `Static` return none.
+It does not run `Validate` or any constraint on the values, so a value the route would answer 400 is written as given. A URL for a route with one path parameter and no query is 3 allocations (`TestBuildingTheURLOfARouteWithOnePathParameterAndNoQueryCostsThreeAllocations`). The route methods that return a Route are those of `Router` for a typed route and `WebSocket`; `Static`, `OpenAPI` and `ServeMetrics` return none.
+
+### `Route.Info`
+
+```go
+func (r Route[In]) Info() RouteInfo
+```
+
+Info is the route's method, its full pattern and, once `Check` has run, its operation id: what [`UseEach`](./middleware.md#useeach) is told about it, without its tags. It is for code that holds a Route and needs its identity (a log line, a test that names the route it calls); a [`RouteInfo`](./middleware.md#routeinfo) of every route is [`App.Routes`](#approutes).
 
 ### `LinkError`
 
@@ -470,7 +504,7 @@ type LinkError struct {
 }
 ```
 
-LinkError is why a URL could not be built from a Route; find it with `errors.As`. `Route` is the label of the route, `GET /users/{id}`, and is empty for the zero Route. `Field` is the Go path of the field to blame, `ShowUser.Path.ID`, or empty when no one field is. `Reason` says what is wrong and what to change. `Error` is `bites: URL of GET /users/{id}: ShowUser.Path.ID: reason`.
+LinkError is why a URL could not be built from a Route; it is the value `URL` panics with, so a test or a handler's recover reads it with `errors.As`. `Route` is the label of the route, `GET /users/{id}`, and is empty for the zero Route. `Field` is the Go path of the field to blame, `ShowUser.ID`, or empty when no one field is. `Reason` says what is wrong and what to change. `Error` is `bites: URL of GET /users/{id}: ShowUser.Path.ID: reason`.
 
 ### `LinkError.Error`
 
@@ -478,19 +512,23 @@ LinkError is why a URL could not be built from a Route; find it with `errors.As`
 func (e *LinkError) Error() string
 ```
 
-Error is `bites: URL of GET /users/{id}: ShowUser.Path.ID: reason`, without the route when `Route` is empty and without the field when `Field` is.
+Error is `bites: URL of GET /users/{id}: ShowUser.ID: reason`, without the route when `Route` is empty and without the field when `Field` is.
 
-### `App.Group`
+### `Router.Use`
 
 ```go
-func (a *App) Group(prefix string, opts ...RouteOption) *Group
+func (r *Router) Use(mw ...Middleware)
 ```
 
-Group returns a Group whose routes all start with prefix. The prefix starts with a slash and does not end with one, and has no wildcard; anything else panics. Its options apply to every route in it and in the groups nested in it. A nested group's options beat this group's, and a route's own beat both. An option with a value that cannot work, such as `MaxBody(0)`, panics here, even when the group has no route yet.
+Use adds middleware to every route of this Router and of the Routers made from it, inside the app's middleware and those of the Routers it was made from, in the order given. It reaches every route of the Router, whether added before or after the call. A nil middleware panics, and so does one whose `MiddlewareInfo` says it is for the app alone (`CORS`) and one whose `MiddlewareInfo` cannot be kept. See [`Use`](./middleware.md#use).
 
-The options a group takes are `MaxBody`, `BodyTimeout`, `AcceptUnknownMembers`, `RejectUnknownQueryKeys`, `AcceptUnknownQueryKeys`, `MaxInFlight`, `MaxParts`, `MaxMessage` ([input](./input.md#body-and-upload-options)), `Use` and `UseEach` ([middleware](./middleware.md#use)), `Provide` and `Override` ([providers](./providers.md)), `AllowOrigins` and `AllowAnyOrigin` ([websocket](./websocket.md)), `Tag` and `Deprecated` ([openapi](./openapi.md#tag)), and `Options` of any of these. `Summary`, `Description` and `Returns` are refused on a group, because one line on every operation of a group would describe none of them.
+### `Router.UseEach`
 
-Decision: [ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md).
+```go
+func (r *Router) UseEach(build func(r RouteInfo) (Middleware, error))
+```
+
+UseEach builds a middleware from the identity of each route of this Router and of the Routers made from it (see [`UseEach`](./middleware.md#useeach)). `build` is called once for each route, when `Check` compiles it; an error refuses the route. A nil function panics.
 
 ### `App.UseEach`
 
@@ -498,7 +536,7 @@ Decision: [ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md).
 func (a *App) UseEach(build func(r RouteInfo) (Middleware, error))
 ```
 
-UseEach gives every route the app registers after it (the API document and the metrics page included, marked `RouteInfo.Builtin`) a middleware built from the route's identity, so an app can refuse a route that has no permission, or audit by operation ID (see [`UseEach`](./middleware.md#useeach) for what `build` returns and the order it runs in). It must come before the app's first route and first group, because it cannot reach a route that exists already: after one it panics, ``app: UseEach is called after GET /x (at file.go:12) was registered, so it would not reach it: move UseEach above it``, with the line of the `UseEach` after it. A nil function panics (`app: UseEach: the function is nil`), and so does a call after the app started serving. The same holds after `OpenAPI` or `ServeMetrics`, which it also reaches (``app: UseEach is called after OpenAPI /openapi.json (at file.go:12) was registered, ...``). Unlike `Use` it is not read at request time, so it cannot come late.
+UseEach gives every route of the app (the API document and the metrics page included, marked `RouteInfo.Builtin`) a middleware built from the route's identity, so an app can refuse a route that has no permission, or audit by operation ID (see [`UseEach`](./middleware.md#useeach) for what `build` returns and the order it runs in). It reaches every route, whether added before or after the call, because routes are compiled by `Check`. A nil function panics (`app: UseEach: the function is nil`), and so does a call after `Check`.
 
 Guide: [middleware](../guide/middleware.md#default-deny-a-middleware-built-for-each-route). Decision: [ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md).
 
@@ -508,7 +546,7 @@ Guide: [middleware](../guide/middleware.md#default-deny-a-middleware-built-for-e
 func (a *App) Routes() []RouteInfo
 ```
 
-Routes returns every route registered so far, in the order it was registered, each as the function given to [`UseEach`](./app.md#appuseeach) is told about it: one [`RouteInfo`](./middleware.md#routeinfo) per typed route (a [`stdhttp.Mount`](./stdhttp.md) route among them, one per method), WebSocket route and Static route, and one for the API document and the metrics page when [`OpenAPI`](./openapi.md) and [`ServeMetrics`](./observability.md) registered them, with `Builtin` set. The paths of `WithHealth` are answered before routing and are not routes, so they are not listed. An app with no route returns an empty slice. The slice is new on every call and each `Tags` is a copy, so a caller that changes what it got changes nothing in the app. It may be called at any time and from any goroutine, before or while serving, and takes no lock. Called from the function given to `UseEach`, it returns the routes registered so far with the one being registered last, so a check of every route belongs after the last route, not in `UseEach`. It costs nothing a request pays: the list is made at Registration, one `RouteInfo` per route, and the request path is unchanged. Nothing can be misused, so it has no refusal.
+Routes returns every route of the app, in the order it was registered, each as the function given to [`UseEach`](#appuseeach) is told about it: one [`RouteInfo`](./middleware.md#routeinfo) per typed route (a [`stdhttp.Mount`](./stdhttp.md) route among them, one per method), WebSocket route and Static route, and one for the API document and the metrics page when [`OpenAPI`](./openapi.md) and [`ServeMetrics`](./observability.md) registered them, with `Builtin` set. It runs `Check` first when nothing has, and panics with its `RegistrationErrors` when the routes have mistakes. The health paths are answered before routing and are not routes, so they are not listed. An app with no route returns an empty slice. The slice is new on every call and each `Tags` is a copy, so a caller that changes what it got changes nothing in the app. It may be called from any goroutine and costs nothing a request pays. Nothing can be misused, so it has no refusal.
 
 Guide: [routing](../guide/routing.md#listing-the-routes). Decision: [ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md).
 
@@ -518,7 +556,7 @@ Guide: [routing](../guide/routing.md#listing-the-routes). Decision: [ADR 0048](.
 func (a *App) Use(mw ...Middleware)
 ```
 
-Use adds app middleware: it runs before the route is matched, so it sees every request including a 404, a 405 and a CORS preflight. Calls add to the end of the chain, so the first one given is outermost. Unlike a group's `Use` it may come after routes, because it is read when a request arrives. A nil middleware panics (`app: Use: middleware 2 is nil`), and so does a call after the app started serving.
+Use adds app middleware: it runs before the route is matched, so it sees every request including a 404, a 405 and a CORS preflight. Calls add to the end of the chain, so the first one given is outermost. A nil middleware panics (`app: Use: middleware 2 is nil`), and so does a call after `Check`.
 
 Allocations: a typed POST behind any number of middleware layers is still 2 ([ADR 0003](../adr/0003-the-trade-budget.md)). See also [`Middleware`](./middleware.md#middleware).
 
@@ -526,94 +564,54 @@ Guide: [middleware](../guide/middleware.md). Decision: [ADR 0022](../adr/0022-mi
 
 ## Serving
 
-The engine speaks HTTP/1.1 only; TLS is served with `ServeTLS` and `ListenTLS` and negotiates only `http/1.1` ([ADR 0017](../adr/0017-tls-now-http2-later.md)). A `main` serves with [`App.Run`](#apprun), which serves until a context the application gives it ends and then shuts the app down; the framework installs no signal handler, so that context comes from `signal.NotifyContext` ([ADR 0029](../adr/0029-shutdown-drains-and-then-closes.md)). A handler that panics is recovered by the engine, logged with its stack, and answered with a 500 ([ADR 0028](../adr/0028-panics-are-recovered-by-the-engine.md)).
+The engine speaks HTTP/1.1 only; TLS is served with the [`TLS`](#tls) listen option and negotiates only `http/1.1` ([ADR 0017](../adr/0017-tls-now-http2-later.md)). A `main` serves with [`App.ListenAndServe`](#applistenandserve), which serves until a context the application gives it ends and then drains the app; the framework installs no signal handler, so that context comes from `signal.NotifyContext` ([ADR 0029](../adr/0029-shutdown-drains-and-then-closes.md)). A handler that panics is recovered by the engine, logged with its stack, and answered with a 500 ([ADR 0028](../adr/0028-panics-are-recovered-by-the-engine.md)).
 
 Guide: [deploying](../guide/deploying.md).
 
-### `App.Run`
+### `App.ListenAndServe`
 
 ```go
-func (a *App) Run(ctx context.Context, grace time.Duration, serve ...func() error) error
+func (a *App) ListenAndServe(ctx context.Context, addr string, opts ...ListenOption) error
 ```
 
-Run serves the app until `ctx` is done, then calls [`Shutdown`](#appshutdown) with a context of `grace`, and returns once everything has stopped: the requests in flight have finished or been closed, the [Services](#service) have stopped, and every serve function has returned. Each serve function serves one listener and returns what it returns, a call of `Listen`, `ListenTLS`, `ListenUnix`, `Serve` or `ServeTLS`; each runs on its own goroutine. `grace` is all of Shutdown's time, the shutdown delay, the drain and the Services' `BeforeShutdown` and `Stop` included: give one shorter than the orchestrator's kill timeout.
+ListenAndServe runs the app on the TCP address `addr` until `ctx` is done. It runs [`Check`](#appcheck), binds `addr`, migrates, checks and runs the [Components](#appmanage) given to `Manage` in the order given, and only then accepts a connection. Once `ctx` is done it fails readiness, waits `Options.ShutdownDelay`, stops accepting, drains the requests in flight within `Options.ShutdownGrace` and stops the Components in reverse. Draining cancels the context of every live stream (`Events`, and a `Stream` with `Live` set) with the cause [`ErrServerClosed`](#errserverclosed), sends every WebSocket a close with [`CloseGoingAway`](./websocket.md#closegoingaway) (1001), and lets the requests in flight finish with `Connection: close`; when the grace runs out the rest are closed and their contexts cancelled. It installs no signal handler: `main` passes the context of `signal.NotifyContext`.
 
-It returns nil when `ctx` ended and everything stopped within `grace`, and when `Shutdown` or `Close` called elsewhere stopped the app (once that call has returned). It returns the error of a serve function that failed (an address in use, a Service's failed `Start`) after shutting the other listeners down within `grace`, and Shutdown's error, wrapped as `bites: Run: shutting down within the grace period of 25s: ...`, when the grace ran out (`errors.Is(err, context.DeadlineExceeded)`) or a Service failed to stop. A serve function that returns nil, or has not returned 5 seconds after the app stopped, is an error that names it. The server is built before any serve function runs, so a context that is already done stops the app at once.
-
-It panics with a [`RegistrationError`](#registrationerror) for a nil `ctx`, a `grace` that is not positive or is less than twice `WithShutdownDelay` (the delay is bounded by half of Shutdown's context), no serve function or a nil one, and an app that is already serving (a `Listen`, `Serve`, `bitetest.Start` or another `Run` came first). Decision: [ADR 0029](../adr/0029-shutdown-drains-and-then-closes.md).
+It returns nil after a clean drain. It returns the [`RegistrationErrors`](#registrationerrors) of `Check` before anything is started; the error of listening (an address in use) before any Component starts; the error of a Component that failed to start or whose `Run` failed, naming it; and an error wrapping `context.DeadlineExceeded` (`bites: shutting down within the grace period of 25s: ...`, found with `errors.Is`) when the drain ran out of grace or a Component failed to stop. `opts` are the settings of this listener: [`TLS`](#tls) and [`ProxyProtocol`](#proxyprotocol). A nil `ctx` panics with a [`RegistrationError`](#registrationerror) (`ListenAndServe: the context is nil: give the context whose end stops the app, the one signal.NotifyContext returns for os.Interrupt and syscall.SIGTERM`), and so does a nil option or `TLS` given twice. A context that is already done stops the app at once.
 
 <!-- compiles: body -->
 
 ```go
 stop, cancel := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 defer cancel()
-if err := app.Run(stop, 25*time.Second, func() error { return app.Listen(":8080") }); err != nil {
+if err := app.ListenAndServe(stop, ":8080"); err != nil {
 	log.Fatal(err)
 }
 ```
 
-### `App.Listen`
-
-```go
-func (a *App) Listen(addr string, opts ...ListenOption) error
-```
-
-Listen serves on a TCP address until `Shutdown` or `Close`, and returns [`ErrServerClosed`](#errserverclosed) once that call has returned, the drain and the Services' stops over. An error from listening is returned as it is. A `main` calls it from a serve function given to [`App.Run`](#apprun). The first call starts serving: the route table is frozen and the API document, if asked for, is built. `opts` are the settings of this listener, [`ProxyProtocol`](#proxyprotocol) the one there is.
-
-### `App.ListenTLS`
-
-```go
-func (a *App) ListenTLS(addr string, cfg *tls.Config, opts ...ListenOption) error
-```
-
-ListenTLS is `Listen` for TLS: it serves HTTPS on a TCP address until `Shutdown` or `Close`, and returns `ErrServerClosed` then. `cfg` is checked first and a mistake in it panics (see [`App.ServeTLS`](#appservetls)); an error from listening is returned.
+Guide: [deploying](../guide/deploying.md). Decisions: [ADR 0029](../adr/0029-shutdown-drains-and-then-closes.md), [ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md).
 
 ### `App.Serve`
 
 ```go
-func (a *App) Serve(ln net.Listener, opts ...ListenOption) error
+func (a *App) Serve(ctx context.Context, ln net.Listener, opts ...ListenOption) error
 ```
 
-Serve serves on `ln` until `Shutdown` or `Close`, and returns `ErrServerClosed` once that call has returned. The listener may be any `net.Listener`, which is how a test serves the app over memory. More than one Serve may run on one App. Any other error from the listener is returned. `opts` are the settings of this listener.
-
-### `App.ServeTLS`
-
-```go
-func (a *App) ServeTLS(ln net.Listener, cfg *tls.Config, opts ...ListenOption) error
-```
-
-ServeTLS is `Serve` for TLS: each connection handshakes on its own goroutine within `Limits.HandshakeTimeout` before its first request, and only HTTP/1.1 is negotiated. Loading certificate files is the caller's: `tls.LoadX509KeyPair` returns its error there.
-
-The config is refused with a panic, before anything is served, when:
-
-- it is nil: `ServeTLS: the TLS config is nil; give a *tls.Config with a certificate`;
-- it has no certificate source: `ServeTLS: the TLS config has no certificate: set Certificates, GetCertificate or GetConfigForClient`;
-- `NextProtos` offers `h2` (the engine would speak HTTP/1 to a client that agreed to h2) or any protocol other than `http/1.1` and `acme-tls/1`: ``ServeTLS: the TLS config offers "h2" in NextProtos, but bites speaks HTTP/1.1 only until its HTTP/2 engine exists (ADR 0017); ...``;
-- `NextProtos` offers `acme-tls/1` and the config has only static `Certificates`, which cannot answer a tls-alpn-01 challenge: ``ServeTLS: the TLS config offers "acme-tls/1" in NextProtos but has only static Certificates, ...``;
-- `ClientAuth` verifies client certificates and there are no `ClientCAs` (nor a `GetConfigForClient`), so any public CA's certificate would pass: `ServeTLS: the TLS config verifies client certificates (ClientAuth RequireAndVerifyClientCert) but has no ClientCAs, ...`.
-
-`ListenTLS` panics with the same texts under its own name. A config that lists `acme-tls/1` is served with it: a CA's tls-alpn-01 validation is answered by the certificate `GetCertificate` returns and its connection closed after the handshake, and every other client gets HTTP/1.1 ([ADR 0017](../adr/0017-tls-now-http2-later.md)). Client certificates are verified by `ClientAuth` and `ClientCAs` and read with [`Request.VerifiedChains`](./middleware.md#requestverifiedchains) ([ADR 0066](../adr/0066-client-certificates-are-verified-by-the-tls-config-and-read-as-verified-chains.md)); a certificate reloaded without a restart is a [`Certs`](#certs).
-
-### `App.ListenUnix`
-
-```go
-func (a *App) ListenUnix(path string, perm fs.FileMode, opts ...ListenOption) error
-```
-
-ListenUnix serves on a Unix socket at `path` until `Shutdown` or `Close`, and returns `ErrServerClosed` then. The socket file is made with the permission bits `perm` (`0o660` lets the process's group connect, since connecting needs write permission) and removed when the listener closes. A socket left at `path` by a process that is gone (nothing answers on it) is removed first; a socket another process listens on is an error (`bites: ListenUnix: another process is listening on ...`), and a file that is not a socket is left alone and is an error from `net.Listen`. A Unix connection is parked when idle and watched for a hangup like a TCP one, and has no peer address: [`Request.RemoteAddr`](./middleware.md#requestremoteaddr) is the zero `netip.AddrPort`, and its peer is a trusted proxy only with `TrustedProxies.UnixSockets`. For TLS on a Unix socket, give `ServeTLS` a `net.Listen("unix", path)` listener.
-
-It panics, before anything is made, for a `perm` of zero or with bits beyond `0o777`: `ListenUnix: the permission Srw-rw---- is not a set of permission bits: give the bits of the socket file, such as 0o660 for the owner and its group, which is who may connect`.
-
-Several listeners: give [`App.Run`](#apprun) one serve function for each, a call of `Listen`, `ListenTLS`, `ListenUnix`, `Serve` or `ServeTLS`; each runs on its own goroutine. They share the route table and `MaxConns`, each logs `bites: listening` with its network, address, whether it is TLS and whether it reads the PROXY protocol, and `Shutdown` and `Close` reach all of them. Decision: [ADR 0068](../adr/0068-one-app-serves-several-listeners-and-a-unix-socket-is-a-socket-like-tcp.md).
+Serve is `ListenAndServe` on a listener the caller made: a Unix socket from [`ListenUnix`](#listenunix), a socket systemd passed, an in-memory listener a test serves over ([ADR 0027](../adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)). `ln` is closed when it returns. It may be called for several listeners with one `ctx`, each on its own goroutine, TCP and Unix and plain and TLS together: the Components start before the first serves, the end of `ctx` drains them all, and the Components stop after the last has drained. The listeners share the route table and `MaxConns`, and each logs `bites: listening` with its network, address, whether it is TLS and whether it reads the PROXY protocol. It returns what `ListenAndServe` returns, and `ErrServerClosed` for an app that has already stopped. A listener that fails while the app serves stops the app: its error is returned and the other listeners drain within `ShutdownGrace`. Decision: [ADR 0068](../adr/0068-one-app-serves-several-listeners-and-a-unix-socket-is-a-socket-like-tcp.md).
 
 <!-- compiles: body -->
 
 ```go
-if err := app.Run(ctx, 25*time.Second,
-	func() error { return app.Listen(":8080") },
-	func() error { return app.ListenUnix("/run/app/app.sock", 0o660) },
-); err != nil {
+sock, err := bites.ListenUnix("/run/app/app.sock", 0o660)
+if err != nil {
 	log.Fatal(err)
+}
+errs := make(chan error, 2)
+go func() { errs <- app.ListenAndServe(ctx, ":8080") }() // the orchestrator's probes
+go func() { errs <- app.Serve(ctx, sock) }()             // nginx on the same host
+for range 2 {
+	if err := <-errs; err != nil {
+		log.Fatal(err)
+	}
 }
 ```
 
@@ -623,7 +621,50 @@ if err := app.Run(ctx, 25*time.Second,
 type ListenOption func(*listenConfig)
 ```
 
-A ListenOption is a setting of one listener, given to `Listen`, `ListenTLS`, `ListenUnix`, `Serve` or `ServeTLS` after their other arguments. A nil one panics at the serving call (`Listen: ListenOption 2 is nil`).
+A ListenOption is a setting of one listener, given to `ListenAndServe` or `Serve` after their other arguments: [`TLS`](#tls) and [`ProxyProtocol`](#proxyprotocol). A nil one panics at the serving call (`ListenAndServe: ListenOption 2 is nil`).
+
+### `TLS`
+
+```go
+func TLS(cfg *tls.Config) ListenOption
+```
+
+TLS serves the listener over TLS with `cfg`: each connection handshakes on its own goroutine within `Limits.HandshakeTimeout` before its first request, and only HTTP/1.1 is negotiated. Loading certificate files is the caller's: `tls.LoadX509KeyPair` returns its error there, and a certificate reloaded without a restart is a [`Certs`](#certs). For TLS on a Unix socket, give `Serve` a `ListenUnix` listener and `TLS(cfg)`.
+
+The config is refused with a panic, before anything is served, when:
+
+- it is nil: `TLS: the TLS config is nil; give a *tls.Config with a certificate`;
+- it has no certificate source: `TLS: the TLS config has no certificate: set Certificates, GetCertificate or GetConfigForClient`;
+- `NextProtos` offers `h2` (the engine would speak HTTP/1 to a client that agreed to h2) or any protocol other than `http/1.1` and `acme-tls/1`: ``TLS: the TLS config offers "h2" in NextProtos, but bites speaks HTTP/1.1 only until its HTTP/2 engine exists (ADR 0017); ...``;
+- `NextProtos` offers `acme-tls/1` and the config has only static `Certificates`, which cannot answer a tls-alpn-01 challenge: ``TLS: the TLS config offers "acme-tls/1" in NextProtos but has only static Certificates, ...``;
+- `ClientAuth` verifies client certificates and there are no `ClientCAs` (nor a `GetConfigForClient`), so any public CA's certificate would pass: `TLS: the TLS config verifies client certificates (ClientAuth RequireAndVerifyClientCert) but has no ClientCAs, ...`.
+
+A config that lists `acme-tls/1` is served with it: a CA's tls-alpn-01 validation is answered by the certificate `GetCertificate` returns and its connection closed after the handshake, and every other client gets HTTP/1.1 ([ADR 0017](../adr/0017-tls-now-http2-later.md)). Client certificates are verified by `ClientAuth` and `ClientCAs` and read with [`Request.VerifiedChains`](./middleware.md#requestverifiedchains) ([ADR 0066](../adr/0066-client-certificates-are-verified-by-the-tls-config-and-read-as-verified-chains.md)).
+
+<!-- compiles: body -->
+
+```go
+cert, err := tls.LoadX509KeyPair("tls.crt", "tls.key")
+if err != nil {
+	log.Fatal(err)
+}
+cfg := &tls.Config{Certificates: []tls.Certificate{cert}}
+if err := app.ListenAndServe(ctx, ":8443", bites.TLS(cfg)); err != nil {
+	log.Fatal(err)
+}
+```
+
+### `ListenUnix`
+
+```go
+func ListenUnix(path string, perm fs.FileMode) (net.Listener, error)
+```
+
+ListenUnix returns a Unix socket listening at `path`, for [`Serve`](#appserve): a proxy on the same machine (nginx, a sidecar) reaches the app without a TCP port. The socket file is made with the permission bits `perm` (`0o660` lets the process's group connect, since connecting needs write permission) and removed when the listener closes. A socket left at `path` by a process that is gone (nothing answers on it) is removed first; a socket another process listens on is an error (`bites: ListenUnix: another process is listening on ...`), and a file that is not a socket is left alone and is an error from `net.Listen`. A Unix connection is parked when idle and watched for a hangup like a TCP one, and has no peer address: [`Request.RemoteAddr`](./middleware.md#requestremoteaddr) is the zero `netip.AddrPort`, and its peer is a trusted proxy only with `TrustedProxies.UnixSockets`.
+
+It panics, before anything is made, for a `perm` of zero or with bits beyond `0o777`: `ListenUnix: the permission Srw-rw---- is not a set of permission bits: give the bits of the socket file, such as 0o660 for the owner and its group, which is who may connect`.
+
+Guide: [deploying](../guide/deploying.md#several-listeners-and-a-unix-socket). Decision: [ADR 0068](../adr/0068-one-app-serves-several-listeners-and-a-unix-socket-is-a-socket-like-tcp.md).
 
 ### `ProxyProtocol`
 
@@ -635,23 +676,101 @@ ProxyProtocol makes a listener read the PROXY protocol, version 1 or 2, at the s
 
 Only a trusted proxy may send it: a connection from a peer outside `TrustedProxies.Prefixes` (on a Unix socket, any peer when `UnixSockets` is false) is closed as it is accepted, before a byte is read. A trusted peer must send it: a connection that starts with anything else, or with a header that does not parse, is closed with nothing written, and a peer with no header at all is logged at Warn once a minute. The wait for the header's first byte is the connection's idle wait, parked like any other; once begun, the whole header must arrive within `Limits.HeadTimeout`, or on a TLS listener, where it comes before the handshake, within `Limits.HandshakeTimeout` from accept. It costs no allocation a request, and a connection of such a listener 80 bytes more while idle.
 
-The serving call panics when the app has no `WithTrustedProxies` (`Listen: ProxyProtocol is given but the app trusts no proxy, so no peer could send the header: name the balancers with WithTrustedProxies (ADR 0058)`), when the listener is a Unix socket and `UnixSockets` is false, and when it is a TCP listener and `Prefixes` is empty.
+The serving call panics when the app has no `Options.TrustedProxies` (`ListenAndServe: ProxyProtocol is given but the app trusts no proxy, so no peer could send the header: name the balancers in Options.TrustedProxies (ADR 0058)`), when the listener is a Unix socket and `UnixSockets` is false, and when it is a TCP listener and `Prefixes` is empty.
 
 <!-- compiles: body -->
 
 ```go
-app = bites.New(bites.WithTrustedProxies(bites.TrustedProxies{
+app = bites.New(bites.Options{TrustedProxies: bites.TrustedProxies{
 	Prefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/16")},
-}))
-if err := app.Run(ctx, 25*time.Second,
-	func() error { return app.Listen(":8443", bites.ProxyProtocol()) }, // the balancer's port
-	func() error { return app.Listen(":8080") },                         // probes, no header
-); err != nil {
-	log.Fatal(err)
-}
+}})
+errs := make(chan error, 2)
+go func() { errs <- app.ListenAndServe(ctx, ":8443", bites.ProxyProtocol()) }() // the balancer's port
+go func() { errs <- app.ListenAndServe(ctx, ":8080") }()                        // probes, no header
 ```
 
 Guide: [deploying](../guide/deploying.md#the-proxy-protocol). Decision: [ADR 0058](../adr/0058-the-proxy-protocol-is-turned-on-per-listener-and-accepted-only-from-a-trusted-proxy.md).
+
+## Components
+
+A Component is anything with a life of the app's: a database pool, a queue consumer, a scheduler, a registration in a service registry. It is any value given to [`App.Manage`](#appmanage) that has one or more of the methods of [`Runner`](#runner), [`Checker`](#checker), [`Readier`](#readier), [`Migrator`](#migrator), [`MigrationSource`](#migrationsource) and `io.Closer`, found by assertion as `io.WriterTo` is. Nothing is registered by name and nothing is wrapped. At start the app runs, in `Manage` order, the `Migrate` of the Migrator with every set of every MigrationSource, then every `Check`, then every `Run` in a goroutine of its own, and only then accepts a connection. `/readyz` is the AND of every `Ready`. At stop the app drains, cancels the contexts of the `Run`s in reverse, waits for them, then calls every `Close` in reverse ([ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)).
+
+Guide: [deploying](../guide/deploying.md#services-that-live-as-long-as-the-app), [testing](../guide/testing.md#testing-a-component).
+
+### `App.Manage`
+
+```go
+func (a *App) Manage(components ...any)
+```
+
+Manage gives the app what has a lifetime: each component is migrated, checked and run before the app accepts connections, in the order given across every call, and stopped after the drain in the reverse order, so register the pool before the worker that uses it. A component is any value with one or more of `Run`, `Check`, `Ready`, `Migrate`, `Migrations` and `Close`, a [`Task`](#task) made by `Every`, `Cron` or `Worker`, a [`migrate.Set`](./migrate.md), or a [`Service`](#service). It panics, naming the argument and the line, for a nil value, a value with none of the methods, a zero `Task`, a `Service` with no name or no function, two Services or Tasks with one name (`app: Manage: "queue" is given twice, first at file.go:N: a name is one Component; give the second its own name`), and a call after `Check`. A second [`Migrator`](#migrator), and a [`MigrationSource`](#migrationsource) with no Migrator, are refused by `Check`.
+
+A `Run` that returns before its context ends, with an error or nil, stops the app, and `ListenAndServe` returns the error naming the Component. A function that has not returned within `Options.ComponentTimeout` (or when its context is already done) is abandoned, logged by name, and the next one goes on; Go cannot kill its goroutine, so it leaks until the process ends. A panic in one is recovered, logged with its stack and treated as an error. `bites.Now(ctx)` and `bites.Logger(ctx)` work on the `ctx` of `Run`: the app's clock and logger.
+
+Allocations: none on the request path; a typed POST beside a Component is still 2 ([ADR 0003](../adr/0003-the-trade-budget.md)).
+
+<!-- compiles: decls -->
+
+```go
+// Pool is a Component: it checks its database at start and closes at stop.
+type Pool struct{ db *sql.DB }
+
+func (p *Pool) Check(ctx context.Context) error { return p.db.PingContext(ctx) }
+
+func (p *Pool) Close() error { return p.db.Close() }
+
+func register(app *bites.App, pool *Pool) {
+	app.Manage(pool)
+}
+```
+
+Guide: [deploying](../guide/deploying.md#services-that-live-as-long-as-the-app). Decision: [ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md).
+
+### `Runner`
+
+```go
+type Runner interface {
+	Run(ctx context.Context) error
+}
+```
+
+A Runner is a Component that runs until its `ctx` ends: a queue consumer, a broker's receive loop. The app calls `Run` in a goroutine of its own after every `Migrate` and `Check` has succeeded and before the first connection is accepted; `ctx` is cancelled, with the cause `ErrServerClosed`, when the drain is over. `Run` returns nil or `context.Canceled` once `ctx` ends. An error, or a return of any kind before `ctx` ends, stops the app, and `ListenAndServe` returns it with the Component's name.
+
+### `Checker`
+
+```go
+type Checker interface {
+	Check(ctx context.Context) error
+}
+```
+
+A Checker is a Component with a start-up check: a database reachable, every declared statement fits the schema, a storage directory writable. The app calls `Check` after the migrations, before any `Run`; an error stops the start, naming the Component, and the Components already started are stopped in reverse.
+
+### `Readier`
+
+```go
+type Readier interface{ Ready() bool }
+```
+
+A Readier is a Component that says whether the app wants traffic: `/readyz` answers 503 while one returns false (a cache warming, a broker disconnected). It is called on every probe, so it reads a flag and does no I/O. Readiness is the AND of every Readier and fails from the moment the drain starts.
+
+### `Migrator`
+
+```go
+type Migrator interface {
+	Migrate(ctx context.Context, sets ...migrate.Set) error
+}
+```
+
+A Migrator is the Component that runs the migration sets of the app, a database pool. An app has one: `Check` refuses a second. The app calls `Migrate` once at start with every [`migrate.Set`](./migrate.md) the [MigrationSources](#migrationsource) and the sets given to `Manage` brought, in order, before any `Check`.
+
+### `MigrationSource`
+
+```go
+type MigrationSource interface{ Migrations() migrate.Set }
+```
+
+A MigrationSource is a Component that brings a set of migrations: a store's tables, the app's own set. A `migrate.Set` given to `Manage` is one itself. An app with a MigrationSource and no Migrator is refused by `Check`, naming the source.
 
 ### `Service`
 
@@ -664,49 +783,39 @@ type Service struct {
 }
 ```
 
-Service is something that lives exactly as long as the app: a database pool, a queue consumer, a scheduler, a registration in a service registry. A nil function means there is nothing to do at that moment, and at least one must be set. `Name` is required, unique in the app, and has no space, quote or control character.
+Service is the Component shape of the modules that still return one in this release (a pool's `Stop`, a store's sweep, a pgjobs `Worker`): a name and up to three functions, given to `Manage`. A nil function means there is nothing to do at that moment, and at least one must be set. `Name` is required, unique in the app, and has no space, quote or control character. A new Component is a type with the methods above, not a `Service`.
 
-- `Start` runs after the listener is bound and before the first connection is accepted, one service at a time in registration order. It returns when the service is running and does not block. Its `ctx` is the service's life, not the start's: it has no deadline and is cancelled just before `Stop` is called (or when the app closes) with the cause `ErrServerClosed`, so `go run(ctx)` is the correct body of a worker. An error or panic refuses the start: the services already started are stopped in reverse, the listener is closed, and `Listen`, `Serve`, `ListenTLS` and `ListenUnix` return `bites: service "queue": Start: <error>`, which wraps the cause for `errors.Is` and `errors.As`.
-- `BeforeShutdown` runs when `Shutdown` starts, in reverse order, after readiness has failed and before the shutdown delay and the listener closing, within the first half of what is left of Shutdown's context. `Close` does not run it.
-- `Stop` runs once the drain is over, in reverse order, with Shutdown's context. It is called for a service whose `Start` returned nil or that has none, never for one whose `Start` failed, and every `Stop` runs even when an earlier one failed. It must work when `BeforeShutdown` never ran.
+- `Start` runs before the app accepts its first connection, one at a time in `Manage` order. It returns when the service is running and does not block. Its `ctx` is the service's life, not the start's: it has no deadline and is cancelled just before `Stop` is called with the cause `ErrServerClosed`, so `go run(ctx)` is the correct body of a worker. An error or panic refuses the start: the Components already started are stopped in reverse and `ListenAndServe` returns `bites: service "queue": Start: <error>`, which wraps the cause for `errors.Is` and `errors.As`.
+- `BeforeShutdown` runs when the drain starts, in reverse order, after readiness has failed and before the shutdown delay and the listener closing, while the app still serves.
+- `Stop` runs once the drain is over, in reverse order, with the drain's context. It is called for a service whose `Start` returned nil or that has none, never for one whose `Start` failed, and every `Stop` runs even when an earlier one failed. It must work when `BeforeShutdown` never ran.
 
-A function that has not returned when its context ends is abandoned, logged by name, and the next goes on; Go cannot kill its goroutine, so it leaks until the process ends. A panic in a function is recovered, logged with its stack and treated as an error. Each function logs one line when it ends: `bites: service started`, `bites: service left` or `bites: service stopped`, with `service` and `took`, at Error with `err` when it failed.
+Each function logs one line when it ends: `bites: service started`, `bites: service left` or `bites: service stopped`, with `service` and `took`, at Error with `err` when it failed.
 
-A module returns a `Service` for the application, and [`Worker`](#worker) and [`Every`](#every) build one for a background goroutine and for periodic work. `bites.Now(ctx)` and `bites.Logger(ctx)` work on the `ctx` of `Start`: the app's clock and logger to pass to [`App.Service`](#appservice). A service started with `Start` must not call `Shutdown` or `Close` on its app and wait for it; call it from its own goroutine.
-
-Guide: [deploying](../guide/deploying.md#services-that-live-as-long-as-the-app), [testing](../guide/testing.md#testing-a-service). Decision: [ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md).
-
-### `App.Service`
+### `Task`
 
 ```go
-func (a *App) Service(s Service)
-```
-
-Service registers `s` to start with the app and stop with it. Services start in the order they are registered and stop in the reverse order, so a service registered after another stops before it: register the pool before the worker that uses it. It panics for a `Service` with no usable name (`app: Service has no name: set Service.Name, the word the log and the errors call this service by`), with no function (`app: Service "queue" has no Start, BeforeShutdown or Stop: a service with nothing to run is a mistake; set at least one of them`), for a name used twice (`app: Service "queue" is registered twice, first at file.go:N: a name is one service; give the second its own name`), and for a call after the app started serving (`app: Service "queue" registered at file.go:N after the app started serving: services can be added only before it does`). Each message that is not the last ends with the line `registered at file.go:N`.
-
-Allocations: none on the request path; a typed POST beside a Service is still 2 ([ADR 0003](../adr/0003-the-trade-budget.md)).
-
-<!-- compiles: decls -->
-
-```go
-func register(app *bites.App, pool *sql.DB) {
-	app.Service(bites.Service{
-		Name:  "orders-db",
-		Start: func(ctx context.Context) error { return pool.PingContext(ctx) },
-		Stop:  func(context.Context) error { return pool.Close() },
-	})
+type Task struct {
+	// Has unexported fields.
 }
 ```
 
-Guide: [deploying](../guide/deploying.md#services-that-live-as-long-as-the-app). Decision: [ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md).
+A Task is a Component made by [`Every`](#every), [`Cron`](#cron) and [`Worker`](#worker): in-process work that lives as long as the app, run by `Manage`. The zero Task is refused by `Manage`.
+
+### `Task.Run`
+
+```go
+func (t Task) Run(ctx context.Context) error
+```
+
+Run runs the task until `ctx` ends and returns once its work in progress has returned. A module that runs a Task inside its own Component calls it from that Component's `Run`; a Task given to `Manage` directly is run by the app, so an application does not call it. On the zero Task it returns an error saying to make one with `Every`, `Cron` or `Worker`.
 
 ### `Worker`
 
 ```go
-func Worker(name string, run func(ctx context.Context) error) Service
+func Worker(name string, run func(ctx context.Context) error) Task
 ```
 
-Worker returns a [`Service`](#service) that runs `run` on its own goroutine for the life of the app. Its `Start` calls `go run(ctx)` with the Service's life as `ctx` and returns at once, so a slow `run` never delays the app's start. Its `Stop` waits for `run` to return: the app cancels `ctx` (cause `ErrServerClosed`) just before `Stop`, so `run` must watch `ctx.Done()` and return, and one that does not within Shutdown's context (or `WithServiceTimeout` under `Close`) is abandoned and logged. [`Logger(ctx)`](observability.md#logger) is the app's logger and [`Now(ctx)`](#now) its clock.
+Worker returns a [`Task`](#task) that runs `run` on its own goroutine for the life of the app. It runs `run` on its own goroutine with the Task's life as `ctx` and starts at once, so a slow `run` never delays the app's start. At stop it waits for `run` to return: the app cancels `ctx` (cause `ErrServerClosed`) first, so `run` must watch `ctx.Done()` and return, and one that does not within the drain's grace is abandoned and logged. [`Logger(ctx)`](observability.md#logger) is the app's logger and [`Now(ctx)`](#now) its clock.
 
 A `run` that returns before `Stop`, with an error or nil, or that panics, is logged at Error as `bites: worker returned before Stop and is not restarted` with `worker` and `err`, and is not restarted: a worker that must survive its own failure loops inside `run`. An error returned after `ctx` was cancelled is logged at Warn, except `context.Canceled`, which is the expected way to stop.
 
@@ -718,7 +827,7 @@ Allocations: none on the request path ([ADR 0003](../adr/0003-the-trade-budget.m
 
 ```go
 func registerMailer(app *bites.App, outbox *Outbox) {
-	app.Service(bites.Worker("mailer", func(ctx context.Context) error {
+	app.Manage(bites.Worker("mailer", func(ctx context.Context) error {
 		for {
 			select {
 			case <-ctx.Done():
@@ -744,12 +853,12 @@ Guide: [deploying](../guide/deploying.md#periodic-work-and-a-background-worker).
 ### `Every`
 
 ```go
-func Every(name string, interval time.Duration, fn func(ctx context.Context) error, opts ...EveryOptions) Service
+func Every(name string, interval time.Duration, fn func(ctx context.Context) error, opts ...EveryOptions) Task
 ```
 
-Every returns a [`Service`](#service) that calls `fn` once every `interval` for the life of the app, on the app's clock (`WithClock`, `bitetest.Clock`), so a test moves time instead of waiting. By default the first call is one interval after the app started serving, not at start: a start never waits for the work. For a first call right after the start, give [`EveryOptions{AtStart: true}`](#everyoptions).
+Every returns a [`Task`](#task) that calls `fn` once every `interval` for the life of the app, on the app's clock (`Options.Clock`, `bitetest.NewClock`), so a test moves time instead of waiting. By default the first call is one interval after the app started serving, not at start: a start never waits for the work. For a first call right after the start, give [`EveryOptions{AtStart: true}`](#everyoptions).
 
-Calls are serial: `fn` never runs twice at once. A call that takes longer than `interval` delays the next until it returns, and the ticks it missed are dropped, not run in a burst: the next call is at the next multiple of `interval` after the first due time that is still ahead, and the log says at Warn (`bites: job took longer than its interval, the missed ticks are dropped`, with `job`, `interval` and `skipped`) how many were skipped. `fn`'s `ctx` is the Service's life, cancelled before `Stop`, which waits for a call in progress to return.
+Calls are serial: `fn` never runs twice at once. A call that takes longer than `interval` delays the next until it returns, and the ticks it missed are dropped, not run in a burst: the next call is at the next multiple of `interval` after the first due time that is still ahead, and the log says at Warn (`bites: job took longer than its interval, the missed ticks are dropped`, with `job`, `interval` and `skipped`) how many were skipped. `fn`'s `ctx` is the Task's life, cancelled at stop, which waits for a call in progress to return.
 
 An error from `fn` is logged at Warn (`bites: job failed, trying again at the next tick`, with `job` and `err`) and the loop goes on. A panic in `fn` is recovered, logged at Error with its stack, and the loop goes on. There is no jitter option; a schedule at a clock time is [`Cron`](#cron).
 
@@ -761,7 +870,7 @@ Allocations: none on the request path ([ADR 0003](../adr/0003-the-trade-budget.m
 
 ```go
 func registerSweeps(app *bites.App, db *Store) {
-	app.Service(bites.Every("purge-deleted", time.Hour, func(ctx context.Context) error {
+	app.Manage(bites.Every("purge-deleted", time.Hour, func(ctx context.Context) error {
 		return db.PurgeDeletedBefore(ctx, bites.Now(ctx).AddDate(0, 0, -30))
 	}))
 }
@@ -781,13 +890,13 @@ type EveryOptions struct {
 
 EveryOptions configures [`Every`](#every). The zero value is valid: the first call is one interval after the app started serving.
 
-`AtStart`, when true, makes the first call of `fn` right after the Service started, on the Service's own goroutine and before the first interval has passed: warm a cache, or reconcile what a crash left behind. The call does not delay the start, because `Start` returns first and the app accepts connections while `fn` runs. It is the same call as every other one: the app's clock, logger and `ctx`, serial with the interval calls, an error logged at Warn and a panic recovered, and `Stop` cancels its `ctx` and waits for it. The intervals count from the start, so when the call at start takes longer than `interval` the ticks it missed are dropped and logged as for any call. False is no call at start.
+`AtStart`, when true, makes the first call of `fn` right after the Task started, on the Task's own goroutine and before the first interval has passed: warm a cache, or reconcile what a crash left behind. The call does not delay the start, because the Task starts first and the app accepts connections while `fn` runs. It is the same call as every other one: the app's clock, logger and `ctx`, serial with the interval calls, an error logged at Warn and a panic recovered, and stopping cancels its `ctx` and waits for it. The intervals count from the start, so when the call at start takes longer than `interval` the ticks it missed are dropped and logged as for any call. False is no call at start.
 
 <!-- compiles: decls -->
 
 ```go
 func registerWarmup(app *bites.App, cache *Cache) {
-	app.Service(bites.Every("warm-cache", 10*time.Minute, cache.Refresh, bites.EveryOptions{AtStart: true}))
+	app.Manage(bites.Every("warm-cache", 10*time.Minute, cache.Refresh, bites.EveryOptions{AtStart: true}))
 }
 
 type Cache struct{}
@@ -795,15 +904,15 @@ type Cache struct{}
 func (*Cache) Refresh(context.Context) error { return nil }
 ```
 
-Guide: [deploying](../guide/deploying.md#periodic-work-and-a-background-worker), [testing](../guide/testing.md#testing-a-service). Decision: [ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md).
+Guide: [deploying](../guide/deploying.md#periodic-work-and-a-background-worker), [testing](../guide/testing.md#testing-a-component). Decision: [ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md).
 
 ### `Cron`
 
 ```go
-func Cron(name, spec string, fn func(ctx context.Context) error) Service
+func Cron(name, spec string, fn func(ctx context.Context) error) Task
 ```
 
-Cron returns a [`Service`](#service) that calls `fn` at the times a cron expression names, read in the time zone the spec starts with, for the life of the app, on the app's clock (`WithClock`, `bitetest.Clock`), so a test moves time instead of waiting. Register the result with [`App.Service`](#appservice).
+Cron returns a [`Task`](#task) that calls `fn` at the times a cron expression names, read in the time zone the spec starts with, for the life of the app, on the app's clock (`Options.Clock`, `bitetest.NewClock`), so a test moves time instead of waiting. Give the result to [`App.Manage`](#appmanage).
 
 `spec` starts with its time zone, `"CRON_TZ=Asia/Jakarta 30 2 * * *"` (`TZ=` is read too): an IANA name or `UTC`, read with `time.LoadLocation`, so a binary on an image with no zoneinfo imports `time/tzdata` (a blank import in the main package) or is built with `-tags timetzdata`. The zone is required, because a schedule read in the machine's zone is a different schedule on another machine: a spec with no zone, an empty one, `CRON_TZ=Local` and a name that does not load are refused, and each message shows the spec to write. After the zone come the five fields of cron, minute hour day-of-month month day-of-week, or one of the shortcuts `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight` and `@hourly`. A field is `*`, a number, a range `a-b`, a list `a,b,c` of those, or `*` or a range with a step (`*/15`, `10-40/10`); months and days of the week may be three-letter names (`jan`, `mon`) and `0` and `7` are both Sunday. When both the day of month and the day of week name days (neither starts with `*`), a day matches either, as in Vixie cron; when one is `*` the day must match both. There are no seconds and no `?`, `L`, `W` or `#`, and no `@every`: an interval is [`Every`](#every).
 
@@ -813,7 +922,7 @@ There is no run at start: the first occurrence is the first time after the app s
 
 The job runs on every instance of the application that registers it: there is no lock. A schedule that must run once across instances is a [`pgjobs.Kind.Cron`](./pgjobs.md#pgjobskindcron), and any other job is made safe to run twice, keyed on [`ScheduledAt`](#scheduledat).
 
-An error from `fn` is logged at Warn (`bites: job failed, trying again at its next time`, with `job`, `due` and `err`) and a panic is recovered and logged at Error with its stack, and the schedule goes on. `fn`'s `ctx` is the Service's life with [`ScheduledAt`](#scheduledat); `Stop` cancels it and waits for a run in progress, bounded as every Service function is.
+An error from `fn` is logged at Warn (`bites: job failed, trying again at its next time`, with `job`, `due` and `err`) and a panic is recovered and logged at Error with its stack, and the schedule goes on. `fn`'s `ctx` is the Task's life with [`ScheduledAt`](#scheduledat); stopping cancels it and waits for a run in progress, bounded as every Component function is.
 
 It panics at the call, naming the line, for a name that is empty or has a space, a quote or a control character, for a nil `fn`, for a spec with no time zone, an empty zone, `Local` or a zone that does not load, for a `spec` that is not a schedule (the message quotes the spec, names the field and says what to write: `bites.Cron("report"): spec "CRON_TZ=UTC 0 25 * * *" is not a schedule: hour "25": 25 is outside 0-23`) or never matches a date (the 31st of February).
 
@@ -823,7 +932,7 @@ Allocations: none on the request path ([ADR 0003](../adr/0003-the-trade-budget.m
 
 ```go
 func registerReport(app *bites.App) {
-	app.Service(bites.Cron("daily-report", "CRON_TZ=Asia/Jakarta 30 2 * * *", func(ctx context.Context) error {
+	app.Manage(bites.Cron("daily-report", "CRON_TZ=Asia/Jakarta 30 2 * * *", func(ctx context.Context) error {
 		bites.Logger(ctx).Info("building the report", "for", bites.ScheduledAt(ctx))
 		return nil
 	}))
@@ -842,39 +951,13 @@ ScheduledAt is the time a [`Cron`](#cron) run was due, the occurrence the run be
 
 Guide: [deploying](../guide/deploying.md#a-schedule-at-a-time-of-day). Decision: [ADR 0092](../adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-one-that-must-run-once-across-instances-is-a-pgjobs-kind-cron.md).
 
-### `App.Shutdown`
-
-```go
-func (a *App) Shutdown(ctx context.Context) error
-```
-
-Shutdown stops accepting, closes idle connections, cancels the context of every live stream (`Events`, and a `Stream` with `Live` set) with the cause `ErrServerClosed`, sends every WebSocket a close with [`CloseGoingAway`](./websocket.md#closegoingaway) (1001), and waits for requests in flight, which finish with `Connection: close`. When `ctx` ends first the rest are closed and their contexts cancelled, and Shutdown returns `ctx.Err()`; it returns nil when everything drained. Called on an app that never started serving it returns nil. With [Services](#service) it first runs their `BeforeShutdown` functions and after the drain their `Stop` functions, and returns the errors of all of them joined with the drain's (`context.DeadlineExceeded` for a function that was abandoned); a single error is returned as it is. `Listen`, `ListenTLS`, `ListenUnix`, `Serve` and `ServeTLS` return `ErrServerClosed` only once Shutdown has returned, the drain and the `Stop` functions over, so a program that returns when `Listen` does never cuts them. A `main` does not call Shutdown itself: [`App.Run`](#apprun) calls it when its context ends; Shutdown is for a test and for a program whose end is not a context.
-
-Decision: [ADR 0029](../adr/0029-shutdown-drains-and-then-closes.md).
-
-### `App.Close`
-
-```go
-func (a *App) Close() error
-```
-
-Close stops accepting and closes every connection at once, cancelling the context of each request in flight with `ErrServerClosed`. It returns nil when the app has no [Services](#service); with services it runs their `Stop` functions with a context that is already done (no `BeforeShutdown`), each waited for at most `WithServiceTimeout`, and returns their errors joined. Serve and Listen then return `ErrServerClosed`, once Close has returned.
-
-### `App.Clock`
-
-```go
-func (a *App) Clock() Clock
-```
-
-Clock is the clock the app was given with `WithClock`, or the real one. A test reads the time through it; code that runs for a request reads it with [`Now`](#now).
-
 ### `Now`
 
 ```go
 func Now(ctx context.Context) time.Time
 ```
 
-Now is the time on the clock of the app that `ctx`'s request belongs to, so a Provider, a middleware or a handler that checks a time against the request (a session's absolute lifetime, a token's expiry) moves with the clock a test moves with `WithClock`. It works on a context derived from the request's and on one kept after the request ended; on a Service's life (the `ctx` its `Start` receives) it is the app's clock too; on any other context, or a nil one, it is `time.Now()`. It costs no allocation.
+Now is the time on the clock of the app that `ctx`'s request belongs to, so a Provider, a middleware or a handler that checks a time against the request (a session's absolute lifetime, a token's expiry) moves with the clock a test moves with `Options.Clock`. It works on a context derived from the request's and on one kept after the request ended; on a Component's life (the `ctx` its `Run` receives) it is the app's clock too; on any other context, or a nil one, it is `time.Now()`. It costs no allocation.
 
 ### `NewID`
 
@@ -882,7 +965,7 @@ Now is the time on the clock of the app that `ctx`'s request belongs to, so a Pr
 func NewID(ctx context.Context) uuid.UUID
 ```
 
-NewID returns a new identifier for a row or a resource an application shows to its clients: a version 7 UUID (RFC 9562), a standard library `uuid.UUID` that every Section reads, a JSON body writes as lower case hyphenated text, the API document describes as `format: uuid` and a Postgres `uuid` column stores. Its first 48 bits are the time in milliseconds on the clock of the app `ctx` belongs to ([`Now`](#now): the one `WithClock` gave, so a test moves it), so an identifier made later sorts after one made earlier, in a b-tree index and in a list ordered by id; its other bits are a 12-bit counter and 62 random bits from `crypto/rand`, so one cannot be guessed from another.
+NewID returns a new identifier for a row or a resource an application shows to its clients: a version 7 UUID (RFC 9562), a standard library `uuid.UUID` that every path, query, header, cookie and form field reads, a JSON body writes as lower case hyphenated text, the API document describes as `format: uuid` and a Postgres `uuid` column stores. Its first 48 bits are the time in milliseconds on the clock of the app `ctx` belongs to ([`Now`](#now): the one `Options.Clock` gave, so a test moves it), so an identifier made later sorts after one made earlier, in a b-tree index and in a list ordered by id; its other bits are a 12-bit counter and 62 random bits from `crypto/rand`, so one cannot be guessed from another.
 
 Identifiers made by one app, of this type and of [`NewULID`](#newulid), are strictly increasing, also inside one millisecond and on a clock a test never advances, and an app never makes the same one twice. A clock that reads up to a second before the last identifier keeps the order; one set back further is trusted, and what it makes sorts before. On a `ctx` that belongs to no app (`context.Background`, a nil one) it is `uuid.NewV7()` on the machine's clock. It is never the zero UUID, and it costs no allocation, about 50 ns. It states when the row was made to the millisecond: an application that must not show that uses `uuid.NewV4` and gives up the order. Do not use `uuid.New()` for a key: it is version 4, random, and scatters an index. Choose between this and a ULID by how the identifier is shown, by [ADR 0109](../adr/0109-a-public-id-is-a-uuid-version-7-or-a-ulid-made-on-the-apps-clock-and-ordered-by-when-it-was-made.md).
 
@@ -908,11 +991,11 @@ NewULID returns a new [`ULID`](./input.md#ulid): 48 bits of the time in millisec
 var ErrServerClosed = engine.ErrServerClosed
 ```
 
-ErrServerClosed is what `Serve`, `ServeTLS`, `Listen`, `ListenTLS` and `ListenUnix` return once `Shutdown` or `Close` has returned (`Run` returns nil then), and the cancel cause of the context of a live stream or a request cut by them. Test for it with `errors.Is(err, bites.ErrServerClosed)`; a handler reads the cause with [`Cause`](./errors.md#cause), not `context.Cause` ([ADR 0016](../adr/0016-the-handler-context-is-cancelled-on-disconnect.md)). Its text is `bites: server closed`.
+ErrServerClosed is what `Serve` and `ListenAndServe` return for an app that has already stopped (one clean drain returns nil), and the cancel cause of the context of a live stream or a request cut by the drain, and of the `ctx` of a Component's `Run`. Test for it with `errors.Is(err, bites.ErrServerClosed)`; a handler reads the cause with [`Cause`](./errors.md#cause), not `context.Cause` ([ADR 0016](../adr/0016-the-handler-context-is-cancelled-on-disconnect.md)). Its text is `bites: server closed`.
 
 ## TLS certificates
 
-A certificate that is renewed while the app runs (cert-manager, certbot) is put in force without a restart through a `Certs`, whose `GetCertificate` the `*tls.Config` is given ([ADR 0067](../adr/0067-a-certificate-is-reloaded-through-get-certificate-and-a-failed-reload-changes-nothing.md)). bites installs no signal handler and watches no file: the application calls `Reload`.
+A certificate that is renewed while the app runs (cert-manager, certbot) is put in force without a restart through a `Certs`, whose `GetCertificate` the `*tls.Config` given to [`TLS`](#tls) is given ([ADR 0067](../adr/0067-a-certificate-is-reloaded-through-get-certificate-and-a-failed-reload-changes-nothing.md)). bites installs no signal handler and watches no file: the application calls `Reload`.
 
 <!-- compiles: body -->
 
@@ -921,7 +1004,7 @@ certs, err := bites.LoadCerts("tls.crt", "tls.key")
 if err != nil {
 	log.Fatal(err)
 }
-go app.ListenTLS(":8443", &tls.Config{GetCertificate: certs.GetCertificate})
+go app.ListenAndServe(ctx, ":8443", bites.TLS(&tls.Config{GetCertificate: certs.GetCertificate}))
 hup := make(chan os.Signal, 1)
 signal.Notify(hup, syscall.SIGHUP)
 go func() {
@@ -983,110 +1066,6 @@ var ErrNoCertFiles = errors.New("bites: Certs has no files to reload; it was not
 
 ErrNoCertFiles is what `Reload` returns on a `Certs` that was not made by `LoadCerts`.
 
-## Groups
-
-A Group is a path prefix on an App and the options its routes share. It carries the prefix, and nests. A group is sealed by the first route or child group registered through it: after that `Use`, `Provide` and `Override` on the group panic, naming the line that sealed it, because the call would not reach what exists already ([ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)). The option spellings (`Use`, `Provide`, `Override` given to `Group`) cannot be late.
-
-The route methods of a group are those of `App` with the group's prefix put in front of the pattern; their panics name the full route (`GET /g/x`).
-
-### `Group`
-
-```go
-type Group struct {
-	// Has unexported fields.
-}
-```
-
-A Group is made with `App.Group` or `Group.Group`. Do not copy it.
-
-### `Group.Get`
-
-```go
-func (g *Group) Get[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
-```
-
-Get registers a typed handler for GET (and HEAD) `prefix+pattern`. See [`App.Get`](#appget).
-
-### `Group.Head`
-
-```go
-func (g *Group) Head[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
-```
-
-Head registers a typed handler for HEAD `prefix+pattern`. See [`App.Head`](#apphead).
-
-### `Group.Post`
-
-```go
-func (g *Group) Post[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
-```
-
-Post registers a typed handler for POST `prefix+pattern`. See [`App.Post`](#apppost).
-
-### `Group.Put`
-
-```go
-func (g *Group) Put[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
-```
-
-Put registers a typed handler for PUT `prefix+pattern`. See [`App.Put`](#appput).
-
-### `Group.Patch`
-
-```go
-func (g *Group) Patch[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
-```
-
-Patch registers a typed handler for PATCH `prefix+pattern`. See [`App.Patch`](#apppatch).
-
-### `Group.Delete`
-
-```go
-func (g *Group) Delete[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
-```
-
-Delete registers a typed handler for DELETE `prefix+pattern`. See [`App.Delete`](#appdelete).
-
-### `Group.Options`
-
-```go
-func (g *Group) Options[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
-```
-
-Options registers a typed handler for OPTIONS `prefix+pattern`. See [`App.Options`](#appoptions).
-
-### `Group.Handle`
-
-```go
-func (g *Group) Handle[In, Out any](method, pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
-```
-
-Handle registers a typed handler for `method` and `prefix+pattern`. See [`App.Handle`](#apphandle).
-
-### `Group.Group`
-
-```go
-func (g *Group) Group(prefix string, opts ...RouteOption) *Group
-```
-
-Group returns a Group nested in `g`, which inherits `g`'s options and may override them. Its prefix is appended to `g`'s and follows the same rules as [`App.Group`](#appgroup).
-
-### `Group.Use`
-
-```go
-func (g *Group) Use(mw ...Middleware)
-```
-
-Use adds middleware to every route of this group and of the groups made in it afterwards, inside the middleware of the groups around it. It must come before the group's first route and first child group: after one it panics, ``group "/g": Use is called after GET /g/x (at file.go:12) was registered in this group, so it would not reach it: move Use above it``, with the line of the `Use` after it. A nil middleware panics (`group "/g": Use: middleware 1 is nil`). The same thing as an option is [`Use`](./middleware.md#use).
-
-### `Group.UseEach`
-
-```go
-func (g *Group) UseEach(build func(r RouteInfo) (Middleware, error))
-```
-
-UseEach builds a middleware from the identity of each route of this group and of the groups made in it afterwards (see [`UseEach`](./middleware.md#useeach)). Like `Use` it must come before the group's first route and first child group: after one it panics, ``group "/g": UseEach is called after GET /g/x (at file.go:12) was registered in this group, so it would not reach it: move UseEach above it``. A nil function panics (`group "/g": UseEach: the function is nil`).
-
 ## Route options
 
 ### `RouteOption`
@@ -1095,13 +1074,12 @@ UseEach builds a middleware from the identity of each route of this group and of
 type RouteOption func(*routeConfig)
 ```
 
-A RouteOption changes one route, or every route of a group when it is given to `Group`. So are middleware (`Use`) and Providers (`Provide`, `Override`). Options apply in order from the app's limits inward: the group's, a nested group's, then the route's own, so the innermost one wins. A nil option panics (`an option is nil`). An application bundles several into one with [`Options`](#options-1).
+A RouteOption changes one route: it is given after the handler in a route method. So are middleware (`Use`) and Providers (`Provide`, `Override`). A setting several routes share is one of the Router they are on ([`Router.Use`](#routeruse), [`Router.Provide`](./providers.md#routerprovide), [`Router.Require`](./policies.md#routerrequire)), or a `[]RouteOption` kept in a variable and given to each route with `opts...`; the limits of the app are [`Options.Limits`](#options). Options apply in order, the route's own last, so the last one wins. A nil option panics (`an option is nil`).
 
 The options by page:
 
 | Option | What it does | Page |
 |---|---|---|
-| `Options` | several options as one, applied in order | [below](#options-1) |
 | `MaxBody`, `BodyTimeout`, `MaxInFlight`, `MaxParts`, `AcceptUnknownMembers`, `RejectUnknownQueryKeys`, `AcceptUnknownQueryKeys` | the limits and mode of the body, and whether an unknown query key is refused | [input](./input.md#body-and-upload-options) |
 | `Use`, `UseEach` | middleware, and middleware built from the route's identity | [middleware](./middleware.md#use) |
 | `Provide`, `Override` | Providers | [providers](./providers.md) |
@@ -1110,13 +1088,6 @@ The options by page:
 | `MaxMessage`, `AllowOrigins`, `AllowAnyOrigin` | WebSocket limits and origins | [websocket](./websocket.md) |
 | `OperationID`, `Undocumented`, `Deprecated` | the operation's id, whether it is documented, and whether it is deprecated | [openapi](./openapi.md#describing-an-operation) |
 
-### `Options`
-
-```go
-func Options(opts ...RouteOption) RouteOption
-```
-
-Options bundles several options into one, applied in the order given, so an application can name a combination it repeats: `func Op(id, summary string) bites.RouteOption { return bites.Options(bites.OperationID(id), bites.Summary(summary)) }` is an option like `Summary` and may be followed by others in the same call. The bundle works on a route, on a `Group` and inside another `Options`, and it adds no rule of its own: a member that cannot work is refused as it would be alone (`Summary` in a bundle given to a group is `group "/g": Summary is given to a group, but one summary cannot describe every operation in it: give it to each route`), and a nil member panics, naming its position (`GET /x: Options: option 2 is nil`). `Options()` with no member changes nothing. Decision: [ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md).
 
 ## Limits and compression
 
@@ -1151,12 +1122,12 @@ type Limits struct {
 }
 ```
 
-Limits are the limits of ADR 0024 that the app has. A zero field takes its default, a negative field makes `New` panic, and no limit can be switched off. The start-up log lists every limit, marked `default` or `custom`. The per-route ones (`MaxBody`, `BodyTimeout`) are also options of a route or a group.
+Limits are the limits of ADR 0024 that the app has. A zero field takes its default, a negative field makes `New` panic, and no limit can be switched off. The start-up log lists every limit, marked `default` or `custom`. The per-route ones (`MaxBody`, `BodyTimeout`) are also options of a route.
 
 | Field | Default | When exceeded |
 |---|---|---|
 | `MaxHead` | 8 KiB | 431 |
-| `MaxFields` | 100 | 431 for header fields, 413 for the fields of a a urlencoded `Form`, 400 for the members of a map in a `Query` with no `Members` method |
+| `MaxFields` | 100 | 431 for header fields, 413 for the fields of a a urlencoded `Form`, 400 for the members of a map in a `Query` with no `validate:"max=N"` tag |
 | `MaxBody` | 1 MiB | 413 |
 | `HeadTimeout` | 10 s | connection closed |
 | `BodyTimeout` | 30 s | 408, connection closed |
@@ -1181,19 +1152,6 @@ At most 20 errors are listed in a 400 and a message echoes at most 64 bytes of t
 
 Guide: [limits and timeouts](../guide/limits.md). Decisions: [ADR 0024](../adr/0024-limits-are-on-by-default.md), [ADR 0037](../adr/0037-a-slow-reader-is-closed-not-buffered-forever.md), [ADR 0039](../adr/0039-heartbeats-run-on-one-timer-wheel.md), [ADR 0046](../adr/0046-websocket-origins-and-inbound-limits.md).
 
-### `Gzip`
-
-```go
-type Gzip struct {
-	// MinSize is the smallest body that is compressed, in bytes. Zero is the default of 1 KiB;
-	// a value below 1 KiB makes New panic, because under about 1.2 KiB an answer fits one TCP
-	// segment and compressing it saves bytes and no packets.
-	MinSize int
-}
-```
-
-Gzip configures response compression for `WithGzip`, gzip alone. Compression is gzip at `BestSpeed` with no level to choose. `MinSize` is the only field.
-
 ### `Compression`
 
 ```go
@@ -1203,7 +1161,7 @@ type Compression struct {
 }
 ```
 
-Compression is what `WithCompression` takes. `MinSize` is the smallest body that is compressed, in bytes, 1 KiB when zero and never less. `Encoders` are the codings offered, in the server's order of preference, which decides between codings a client weighs alike (a browser sends `gzip, deflate, br, zstd`, all of weight 1): list the one that makes the smallest answer first, `brotli.Encoder(), zstd.Encoder(), bites.GzipEncoder()`. Empty is gzip alone.
+Compression is what `Options.Compression` points to: nil is off, and `&Compression{}` is gzip alone. `MinSize` is the smallest body that is compressed, in bytes, 1 KiB when zero and never less. `Encoders` are the codings offered, in the server's order of preference, which decides between codings a client weighs alike (a browser sends `gzip, deflate, br, zstd`, all of weight 1): list the one that makes the smallest answer first, `brotli.Encoder(), zstd.Encoder(), bites.GzipEncoder()`. Empty is gzip alone.
 
 ### `Encoder`
 
@@ -1233,7 +1191,7 @@ type Decoder interface {
 }
 ```
 
-A Decoder is one content coding the framework can decode a request body from, the counterpart of [`Encoder`](#encoder): [`GzipDecoder`](#gzipdecoder) from the core, `zstd.Decoder` and `brotli.Decoder` from the modules ([zstd](./zstd.md), [brotli](./brotli.md)). A route opts in with [`Decompress`](./input.md#decompress) and the app with [`WithDecompression`](#withdecompression). `Coding` is the token `Content-Encoding` names it by, a lowercase token read once at Registration. `Decode` appends the decoded form of `src` to `dst` and returns it, and must stop as soon as the decoded body would be over `max` bytes, returning [`ErrDecodedTooLarge`](#errdecodedtoolarge): the framework counts the decoded size against `MaxBody`, never the compressed one, so a small body that expands a thousandfold is a 413 at the limit and not an allocation of its own size. Any other error means `src` is not valid in the coding, and is a 400. It is called from many connections at once and must keep neither slice past its return, because `src` is the request's own buffer. A panic in `Decode` is recovered and answered as a 400. Decision: [ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md).
+A Decoder is one content coding the framework can decode a request body from, the counterpart of [`Encoder`](#encoder): [`GzipDecoder`](#gzipdecoder) from the core, `zstd.Decoder` and `brotli.Decoder` from the modules ([zstd](./zstd.md), [brotli](./brotli.md)). A route opts in with [`Decompress`](./input.md#decompress) and the app with `Options.Decompression`. `Coding` is the token `Content-Encoding` names it by, a lowercase token read once at Registration. `Decode` appends the decoded form of `src` to `dst` and returns it, and must stop as soon as the decoded body would be over `max` bytes, returning [`ErrDecodedTooLarge`](#errdecodedtoolarge): the framework counts the decoded size against `MaxBody`, never the compressed one, so a small body that expands a thousandfold is a 413 at the limit and not an allocation of its own size. Any other error means `src` is not valid in the coding, and is a 400. It is called from many connections at once and must keep neither slice past its return, because `src` is the request's own buffer. A panic in `Decode` is recovered and answered as a 400. Decision: [ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md).
 
 ### `GzipDecoder`
 
@@ -1251,21 +1209,13 @@ var ErrDecodedTooLarge error
 
 ErrDecodedTooLarge is what a [`Decoder`](#decoder) returns when the decoded body would be over the `max` it was given. The framework answers it with a 413 naming the route's `MaxBody`.
 
-### `WithDecompression`
-
-```go
-func WithDecompression(decoders ...Decoder) Option
-```
-
-WithDecompression is [`Decompress`](./input.md#decompress) for every route of the app that reads a JSON, `Raw` or `[]byte` Body or a urlencoded `Form`; a route or a group may give its own `Decompress` to list other codings. With no argument it is gzip alone. It panics at `New`, naming the line, for what `Decompress` refuses and when it is given twice. A route whose body is a stream (a multipart `Form`, `Upload`, `BodyReader`) is not decoded and is not refused by this option.
-
 ### `MinCompressSize`
 
 ```go
 const MinCompressSize = engine.CompressFloor
 ```
 
-MinCompressSize is the floor of `Compression.MinSize` and `Gzip.MinSize`, and their default: 1024 bytes. It was `MinGzipSize` before the encoders of ADR 0061.
+MinCompressSize is the floor of `Compression.MinSize` and its default: 1024 bytes.
 
 ## Clocks and naming
 
@@ -1281,7 +1231,7 @@ type Clock interface {
 }
 ```
 
-Clock reads the time and schedules a function (`Now` and `AfterFunc`); the app takes one with `WithClock` so a timeout is tested by moving time forward instead of waiting for it. The real clock is the default. `bitetest.Clock` is one that moves only when told to ([bitetest](./bitetest.md#bitetestclock)).
+Clock reads the time and schedules a function (`Now` and `AfterFunc`); the app takes one in `Options.Clock` so a timeout is tested by moving time forward instead of waiting for it. The real clock is the default. `bitetest.Clock` is one that moves only when told to ([bitetest](./bitetest.md#bitetestclock)).
 
 ### `Timer`
 
@@ -1297,7 +1247,7 @@ Timer is a pending `Clock.AfterFunc`: `Stop` prevents the function from running 
 type NamingPolicy func(goName string) string
 ```
 
-NamingPolicy turns a Go field name into a wire name. One is chosen per app with `WithNaming`. A name that no rule produces is given by the optional method `WireNames() map[string]string` on a section's struct, keyed by Go field name and checked at Registration (`GET /x: StaleNamesIn.Query.WireNames names Gone, which is not a field`). Two fields of one struct with the same wire name are refused. A body type that carries `json` tags keeps them, and a tag wins over the policy.
+NamingPolicy turns a Go field name into a wire name. One is chosen per app with `Options.Naming`. A name that no rule produces is the tag of its field: `query:"X-Total"`, `path:"id"`, `header:"X-Token"`, `cookie:"session"`, the tag being the exact wire name ([source tags](./input.md#source-tags)). Two fields of one struct with the same wire name are refused. A body type that carries `json` tags keeps them, and a tag wins over the policy.
 
 ### `CamelCase`
 
@@ -1325,7 +1275,7 @@ type RegistrationError struct {
 }
 ```
 
-RegistrationError is the panic value of a route (or group, option or middleware) that cannot work. Its text is the label, the reason, and where it was registered:
+RegistrationError is one mistake of the registration: the panic value of a call that cannot work, and an element of [`RegistrationErrors`](#registrationerrors), which `Check` returns. Its text is the label, the reason, and where it was registered:
 
 ```text
 GET /users/{id}: the pattern has {id}, but GetUser.Path has no field for it

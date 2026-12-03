@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 )
 
 func main() {
@@ -26,7 +25,7 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	if err := app.Run(ctx, 25*time.Second, func() error { return app.Listen(addr) }); err != nil {
+	if err := app.ListenAndServe(ctx, addr); err != nil {
 		log.Fatal(err)
 	}
 }

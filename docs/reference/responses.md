@@ -71,8 +71,10 @@ type Room struct {
 	Version int64  `json:"version"`
 }
 
-func getRoom(ctx context.Context, in struct{ Path struct{ ID int64 } }) (bites.OK[Room], error) {
-	r := Room{ID: in.Path.ID, Name: "lobby", Version: 7}
+func getRoom(ctx context.Context, in struct {
+	ID int64 `path:"id"`
+}) (bites.OK[Room], error) {
+	r := Room{ID: in.ID, Name: "lobby", Version: 7}
 	return bites.OK[Room]{Body: r, ETag: bites.ETagOf(strconv.FormatInt(r.Version, 10))}, nil
 }
 ```
@@ -109,7 +111,7 @@ type Note struct {
 }
 
 type GetNote struct {
-	Path struct{ ID int64 }
+	ID int64 `path:"id"`
 }
 
 type CreateNote struct {
@@ -117,12 +119,12 @@ type CreateNote struct {
 }
 
 type Notes struct {
-	show bites.Route[GetNote] // assigned from app.Get("/notes/{id}", notes.Get)
+	show bites.Route[GetNote] // assigned from app.Public().Get("/notes/{id}", notes.Get)
 }
 
 func (h *Notes) Create(ctx context.Context, in CreateNote) (bites.Created[Note], error) {
 	n := Note{ID: 7, Title: in.Body.Title}
-	return bites.CreatedAt(h.show, n, func(in *GetNote) { in.Path.ID = n.ID }), nil
+	return bites.CreatedAt(h.show, n, func(in *GetNote) { in.ID = n.ID }), nil
 }
 ```
 
@@ -356,13 +358,13 @@ Static is the directory and its rules.
 
 Precompressed twins: `app.js.br`, `app.js.zst` and `app.js.gz` beside `app.js` are answered by the weights of `Accept-Encoding` (br, then zstd, then gzip on a tie), with `Content-Encoding` and the type of `app.js`; every answer of a type that may have one (not an image, a video, a font or an archive) says `Vary: Accept-Encoding`. Which twins a file of a changing source has is remembered per version of the file (its size and time). Every missing, invalid or forbidden name is the same 404 problem+json as `File`'s.
 
-### `App.Static`
+### `Router.Static`
 
 ```go
-func (a *App) Static(prefix string, s Static, opts ...RouteOption)
+func (r *Router) Static(prefix string, s Static, opts ...RouteOption)
 ```
 
-Static registers `GET prefix/{path...}` (and HEAD) serving `s`: `prefix` is `/` for the root of the app, or a path that starts with a slash, does not end with one and has no wildcard. A more specific route wins over it, it runs the app's middleware and those given with `Use`, and it is left out of the API document. Refused at Registration, each a row of the refusal table:
+Static adds `GET prefix/{path...}` (and HEAD) serving `s`, below the Router's own prefix: `prefix` is `/` for the root of the Router, or a path that starts with a slash, does not end with one and has no wildcard. A more specific route wins over it, it runs the Router's policies before a file is looked for, the app's middleware and those given with `Use`, and it is left out of the API document. Refused at Registration, each a row of the refusal table:
 
 | Mistake | Message (after `Static <prefix>: `) |
 |---|---|
@@ -379,16 +381,8 @@ A static route that conflicts with another route is refused by the router, as an
 <!-- compiles: body -->
 
 ```go
-app.Static("/", bites.Static{FS: os.DirFS("dist"), Fallback: "index.html"})
+app.Public().Static("/", bites.Static{FS: os.DirFS("dist"), Fallback: "index.html"})
 ```
-
-### `Group.Static`
-
-```go
-func (g *Group) Static(prefix string, s Static, opts ...RouteOption)
-```
-
-Static is `App.Static` under the group's prefix, with the group's options and middleware.
 
 ## Headers and cookies
 
@@ -402,7 +396,7 @@ Header is the response headers a wrapper carries. The framework adds `Date`, `Co
 
 The zero `Header` of a wrapper is empty and ready: [`Set`](#headerset) and [`Add`](#headeradd) make the map on first use, so a wrapper that sets no header allocates nothing for it, and none of them panics on a nil map. A map literal is the same value.
 
-The type shares its name with the `Header` section of an Input on purpose, and the name stays: both are the header fields of a message, a name to its values, one read from the request (`in.Header`) and one written in the answer (`out.Header`), and the field of each is named `Header`. A second name would teach two words for one idea. The cookie types differ, which is why the output one is [`SetCookie`](#setcookie).
+The type is named for the header fields of a message, a name to its values, written in the answer (`out.Header`); the request's header fields are the `header:"Name"` fields of an Input. A second name would teach two words for one idea. The cookie types differ, which is why the output one is [`SetCookie`](#setcookie).
 
 <!-- compiles: body -->
 
@@ -450,7 +444,7 @@ type SetCookie struct {
 }
 ```
 
-SetCookie is a cookie a response sets, one `Set-Cookie` header, with safe defaults: `HttpOnly`, `Secure`, `SameSite=Lax` and `Path=/`. Loosening any of them is written out (`NotSecure`, `NotHttpOnly`, `SameSite`), so a cookie that browser scripts can read says so in the code that sets it. Browsers treat localhost as a secure context, so `Secure` does not get in the way of development over plain HTTP. It is named for the header it becomes, so it is not taken for the `Cookie` Section of an Input, which reads the `name=value` pairs a request sends back ([input](./input.md#the-sections)).
+SetCookie is a cookie a response sets, one `Set-Cookie` header, with safe defaults: `HttpOnly`, `Secure`, `SameSite=Lax` and `Path=/`. Loosening any of them is written out (`NotSecure`, `NotHttpOnly`, `SameSite`), so a cookie that browser scripts can read says so in the code that sets it. Browsers treat localhost as a secure context, so `Secure` does not get in the way of development over plain HTTP. It is named for the header it becomes, so it is not taken for a `cookie:"name"` field of an Input, which reads the `name=value` pairs a request sends back ([input](./input.md#source-tags)).
 
 Decision: [ADR 0043](../adr/0043-cookies-and-bodies-other-than-json.md).
 
@@ -529,22 +523,22 @@ type Doc struct {
 }
 
 type GetDoc struct {
-	Path   struct{ ID string }
-	Header struct{ IfNoneMatch bites.Opt[string] }
+	ID          string            `path:"id"`
+	IfNoneMatch bites.Opt[string] `header:"If-None-Match"`
 }
 
 type DocAnswer = bites.OneOf2[bites.OK[Doc], bites.NotModified]
 
 func getDoc(ctx context.Context, in GetDoc) (DocAnswer, error) {
 	etag := `"v1"`
-	if in.Header.IfNoneMatch.Or("") == etag {
+	if in.IfNoneMatch.Or("") == etag {
 		return DocAnswer{}.B(bites.NotModified{Header: bites.Header{"ETag": {etag}}}), nil
 	}
-	return DocAnswer{}.A(bites.OK[Doc]{Body: Doc{ID: in.Path.ID}, ETag: bites.ETagOf("v1")}), nil
+	return DocAnswer{}.A(bites.OK[Doc]{Body: Doc{ID: in.ID}, ETag: bites.ETagOf("v1")}), nil
 }
 
 func registerDoc(app *bites.App) {
-	app.Get("/docs/{id}", getDoc)
+	app.Public().Get("/docs/{id}", getDoc)
 }
 ```
 
@@ -709,7 +703,7 @@ func lookup(ctx context.Context, in struct{}) (Maybe, error) {
 }
 
 func registerLookup(app *bites.App) {
-	app.Get("/lookup", lookup, bites.Returns[Found](), bites.Returns[Gone]())
+	app.Public().Get("/lookup", lookup, bites.Returns[Found](), bites.Returns[Gone]())
 }
 ```
 
@@ -820,7 +814,7 @@ type Events[T any] struct {
 }
 ```
 
-Events is a Server-Sent Events response whose events carry a `T`, written as JSON, and the one way to answer with Server-Sent Events. A stream of text is an `Events[string]`, each event's data a JSON string. `Send` is the function that sends the events: it runs after the handler and every middleware have returned, as a [`Stream`](#stream)'s `Write` does, and returning ends the stream. `Done` is the `Stream`'s. `T` is known at Registration, so its encoder is compiled there with the framework's codec and the field names of [`WithNaming`](./app.md#withnaming), a `T` that cannot be written as JSON is refused there, and the API document states `T`'s schema as the data of every event. It is live, it is `text/event-stream` with `Cache-Control: no-cache` unless `Header` says otherwise, its status is 200, and `Shutdown` cancels its context with `ErrServerClosed` and ends it cleanly with its terminating chunk. A `Send` that is nil is a 500, logged. It may be one of the types an interface return declares with [`Returns`](#returns).
+Events is a Server-Sent Events response whose events carry a `T`, written as JSON, and the one way to answer with Server-Sent Events. A stream of text is an `Events[string]`, each event's data a JSON string. `Send` is the function that sends the events: it runs after the handler and every middleware have returned, as a [`Stream`](#stream)'s `Write` does, and returning ends the stream. `Done` is the `Stream`'s. `T` is known at Registration, so its encoder is compiled there with the framework's codec and the field names of [`Options.Naming`](./app.md#options), a `T` that cannot be written as JSON is refused there, and the API document states `T`'s schema as the data of every event. It is live, it is `text/event-stream` with `Cache-Control: no-cache` unless `Header` says otherwise, its status is 200, and `Shutdown` cancels its context with `ErrServerClosed` and ends it cleanly with its terminating chunk. A `Send` that is nil is a 500, logged. It may be one of the types an interface return declares with [`Returns`](#returns).
 
 [`realtime.Topics.Events`](./realtime.md#realtimetopicsevents) returns an `Events` fed by a topic, with the bounded queue, the slow-reader close, the opening comment and the keep-alive a Socket gets.
 

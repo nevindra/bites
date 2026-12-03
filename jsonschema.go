@@ -7,7 +7,7 @@ import (
 )
 
 // JSONSchema is the shape of a type that writes or reads its own JSON, declared once with
-// WithJSONSchema or, for a type of the app's own, by a method func() JSONSchema named JSONSchema
+// JSONSchemaOf or, for a type of the app's own, by a method func() JSONSchema named JSONSchema
 // on the type (ADR 0076). The codec cannot see inside such a type, so the app says what it is once
 // and the API document states it wherever the type appears. The type's own methods still decide
 // what is valid: the schema states and does not enforce. The zero JSONSchema has no Type and is
@@ -44,7 +44,7 @@ type JSONProperty struct {
 	Required bool
 }
 
-// Check returns what is wrong with s, or nil: the refusals New makes for WithJSONSchema and a
+// Check returns what is wrong with s, or nil: the refusals New makes for JSONSchemaOf and a
 // JSONSchema method, for a program that builds a schema. A message names a property by its path
 // from s, such as properties "meta.tags".
 func (s JSONSchema) Check() error { return s.wire().Check() }

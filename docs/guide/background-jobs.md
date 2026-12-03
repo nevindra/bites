@@ -33,8 +33,8 @@ func newApp(ctx context.Context, pool *pgxpool.Pool, broker *pgnotify.Broker, ma
 	}, pgjobs.KindOptions{MaxAttempts: 10, Timeout: 30 * time.Second})
 
 	app := bites.New()
-	app.Service(jobs.Worker())
-	app.Post("/signup", func(ctx context.Context, in SignUp) (bites.Created[User], error) {
+	app.Manage(jobs.Worker())
+	app.Public().Post("/signup", func(ctx context.Context, in SignUp) (bites.Created[User], error) {
 		tx, err := pool.Begin(ctx)
 		if err != nil {
 			return bites.Created[User]{}, err
@@ -48,7 +48,7 @@ func newApp(ctx context.Context, pool *pgxpool.Pool, broker *pgnotify.Broker, ma
 			return bites.Created[User]{}, err
 		}
 		return bites.Created[User]{Body: user}, tx.Commit(ctx)
-	}, bites.Public()) // anyone may sign up
+	}) // anyone may sign up: the route is on app.Public()
 	return app, nil
 }
 ```
@@ -243,7 +243,7 @@ func TestSignUpSendsTheWelcomeThenTheReminderADayLater(t *testing.T) {
 	jobs := pgjobs.New(pgjobs.Options{DB: testPool(t), Table: "t_signup_jobs", Clock: clk})
 	welcome := jobs.Kind("welcome-mail", sendWelcome)
 	mail := &fakeMailer{}
-	app := newAppWith(jobs, mail, bites.WithClock(clk))
+	app := newAppWith(jobs, mail, bites.Options{Clock: clk})
 	srv := bitetest.Start(t, app)
 
 	srv.Do(bitetest.Request{Method: "POST", Target: "/signup", Body: []byte(`{"email":"ada@example.com"}`), Header: map[string][]string{"Content-Type": {"application/json"}}})

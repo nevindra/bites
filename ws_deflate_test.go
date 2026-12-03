@@ -81,9 +81,9 @@ func echoRoute(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[w
 	return bites.Inbox[wsOut, wsMsg]{OnMessage: func(_ context.Context, _ *bites.Socket[wsOut], m wsMsg) error { return s.Send(wsOut{Text: m.Text}) }}, nil
 }
 
-func deflateApp(t *testing.T, opts ...bites.Option) *bitetest.Server {
-	srv, _, _ := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", echoRoute) },
-		append([]bites.Option{bites.WithWebSocketCompression(bites.WebSocketCompression{MinSize: 64})}, opts...)...)
+func deflateApp(t *testing.T, opts ...func(*bites.Options)) *bitetest.Server {
+	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", echoRoute) },
+		append([]func(*bites.Options){func(o *bites.Options) { o.WebSocketCompression = &bites.WebSocketCompression{MinSize: 64} }}, opts...)...)
 	return srv
 }
 
@@ -111,7 +111,7 @@ func TestTheHandshakeAcceptsAnOfferOfPermessageDeflateWithNoContextTakeoverAndOn
 	if w.hdr["sec-websocket-extensions"] == "" {
 		t.Error("the second offer was not taken")
 	}
-	off, _, _ := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", echoRoute) })
+	off, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", echoRoute) })
 	if w = memWS(t, off, "/rooms/1", offerDeflate); w.hdr["sec-websocket-extensions"] != "" {
 		t.Fatalf("an app that did not opt in answered %q", w.hdr["sec-websocket-extensions"])
 	}
@@ -168,7 +168,7 @@ func TestACompressedMessageFromTheClientIsInflatedBeforeTheHandlerReadsIt(t *tes
 }
 
 func TestAMessageThatInflatesPastMaxMessageIsClosedWith1009AndInvalidDataWith1007(t *testing.T) {
-	srv := deflateApp(t, bites.WithLimits(bites.Limits{MaxMessage: 4096}))
+	srv := deflateApp(t, func(o *bites.Options) { o.Limits = bites.Limits{MaxMessage: 4096} })
 	w := memWS(t, srv, "/rooms/1", offerDeflate)
 	bomb := compressMessage(t, `{"text":"`+strings.Repeat("a", 200000)+`"}`)
 	if len(bomb) >= 4096 {
@@ -216,11 +216,11 @@ func TestRSV1IsRefusedWithoutTheExtensionOnAContinuationAndOnAControlFrame(t *te
 func TestATopicMessageIsCompressedOnceForTheSocketsThatNegotiatedAndSentPlainToTheOthers(t *testing.T) {
 	topic := realtime.NewTopics[wsOut]("t.", realtime.NewLocalBroker(), realtime.TopicsOptions[wsOut]{})
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		app.WebSocket("/t", func(_ context.Context, _ struct{}, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/t", func(_ context.Context, _ struct{}, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 			topic.Subscribe("1", s)
 			return bites.Inbox[wsOut, wsMsg]{}, nil
 		})
-	}, bites.WithWebSocketCompression(bites.WebSocketCompression{MinSize: 64}))
+	}, func(o *bites.Options) { o.WebSocketCompression = &bites.WebSocketCompression{MinSize: 64} })
 	a, b := memWS(t, srv, "/t", offerDeflate), memWS(t, srv, "/t")
 	waitFor(t, "both sockets to subscribe", func() bool { return topic.Len("1") == 2 })
 	text := strings.Repeat("broadcast ", 50)
@@ -234,12 +234,9 @@ func TestATopicMessageIsCompressedOnceForTheSocketsThatNegotiatedAndSentPlainToT
 	}
 }
 
-func TestWithWebSocketCompressionRefusesANegativeMinSizeAndBeingGivenTwice(t *testing.T) {
+func TestOptionsWebSocketCompressionRefusesANegativeMinSize(t *testing.T) {
 	for name, f := range map[string]func(){
-		"a negative MinSize": func() { bites.New(bites.WithWebSocketCompression(bites.WebSocketCompression{MinSize: -1})) },
-		"twice": func() {
-			bites.New(bites.WithWebSocketCompression(bites.WebSocketCompression{}), bites.WithWebSocketCompression(bites.WebSocketCompression{}))
-		},
+		"a negative MinSize": func() { bites.New(bites.Options{WebSocketCompression: &bites.WebSocketCompression{MinSize: -1}}) },
 	} {
 		func() {
 			defer func() {

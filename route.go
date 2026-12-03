@@ -15,51 +15,51 @@ import (
 
 // Route is the handle a route method returns (ADR 0107): the one way to write the URL of a route
 // the application registered, in a Location header, a link in a body or the path of a signed URL,
-// so that the URL is the route's own and cannot drift from it. In is the route's Input type; the
-// compiler checks that a parameter named in a fill function is a field of In and has the type the
-// field has.
+// so that the URL is the route's own and cannot drift from it. In is the route's Input type.
 //
 // Keep the Route the route method returned, in a variable or a field of the type that serves it.
-// The zero Route is no route: URL on it returns a *LinkError saying so, so a handler that reads a
-// field nothing assigned is told at its first call and not by a client. A Route is a small value,
-// safe to copy and to use from many goroutines, and it is usable as soon as the route method
-// returns, before the app serves.
+// It is filled when the app's Check compiles the route, so URL works from a handler, a worker or a
+// test once Check has run, and panics before. The zero Route is no route: URL on it panics saying
+// so. A Route is a small value, safe to copy and to use from many goroutines.
 type Route[In any] struct {
 	p *routePlan
 }
 
-// URL returns the path of the route, with its query, for the values fill sets in a new Input:
+// URL returns the path of the route, with its query, for the values of in:
 //
-//	href, err := show.URL(func(in *ShowUser) { in.Path.ID = u.ID; in.Query.Expand = true })
+//	return bites.Created[Note]{Body: n, Location: notes.show.URL(NoteID{ID: n.ID})}, nil
 //
-// fill gets a zero Input and sets the fields of its Path and Query sections; the result is the
-// route's full pattern (the prefixes of its groups included) with each wildcard replaced by the
-// escaped value of its Path field, then "?" and the Query fields as the route reads them. It is a
-// path and not an absolute URL: bites does not know the public address of the application, so
-// pass the result to Request.PublicURL in a handler, or write the origin in front of it where
-// there is no request (a mail sent by a worker).
+// The result is the route's full pattern (the prefixes of its Routers included) with each
+// wildcard replaced by the escaped value of in's path field, then "?" and in's query fields as the
+// route reads them. Fields of in that no URL carries (a header, a cookie, the body, a provided
+// value) are not read, so a handler may pass its own Input. An unset Opt query field is left out;
+// a query field of any other type is written as its value, zero included, because a route that
+// requires it needs it sent. A list is written as repeated keys, a comma-separated field as one
+// value and a map as filter[key]=value, the forms the route reads (ADR 0042). It is a path and not
+// an absolute URL: pass it to Request.PublicURL for the public address.
 //
-// fill is nil for a route with no Path field and is required for one with a Path field: a path
-// parameter is not zero by default, and URL does not build /users/0 for a caller that forgot to
-// say which user. An unset Opt in Query is left out; an unset field of any other type is written
-// as the zero value, because a route that requires it needs it sent. The Query's lists are written
-// as repeated keys, a CSV as one comma-separated value and a map as filter[key]=value, the forms
-// the route reads (ADR 0042).
-//
-// It returns a *LinkError, naming the route and the field, and an empty string, when the Route is
-// the zero value, when fill sets a field outside Path and Query (a Header, a Cookie, a Body or a
-// Provider field, which no URL carries), when the route is checked by SignedBy (its URL needs a
-// signature: use Signer.SignURL), when a path value is empty, or holds an empty segment where
-// it is a {name...} rest, when a field's type has no MarshalText to write it with, when a CSV
-// element holds a comma, when a map key holds "[" or "]", or when a required map is empty. A
-// value that holds "..", a slash, a "?" or any byte is escaped and reaches the handler as it was.
-func (r Route[In]) URL(fill func(*In)) (string, error) {
-	path, q, err := r.parts(fill)
+// It panics with a *LinkError, naming the route and the field, for a mistake in the program, which
+// a handler answers as a logged 500: the zero Route, a Route of an app whose Check has not run, a
+// route checked by SignedBy (its URL needs a signature: use Signer.SignURL), an empty path value
+// or an empty segment in a {name...} rest, a field's type with no MarshalText, a comma-separated
+// element that holds a comma, a map key that holds "[" or "]", and an empty required map. A value
+// that holds "..", a slash, a "?" or any byte is escaped and reaches the handler as it was.
+func (r Route[In]) URL(in In) string {
+	u, err := r.tryURL(in)
+	if err != nil {
+		panic(err)
+	}
+	return u
+}
+
+// tryURL is URL returning its *LinkError.
+func (r Route[In]) tryURL(in In) (string, error) {
+	path, q, err := r.parts(&in)
+	if err == nil && r.p.signer != nil {
+		err = r.p.fail("", "the route is checked by SignedBy, so a URL without a signature is a 403: make its URL with Signer.SignURL")
+	}
 	if err != nil {
 		return "", err
-	}
-	if r.p.signer != nil {
-		return "", r.p.fail("", "the route is checked by SignedBy, so a URL without a signature is a 403: make its URL with Signer.SignURL")
 	}
 	if len(q) == 0 {
 		return path, nil
@@ -67,35 +67,39 @@ func (r Route[In]) URL(fill func(*In)) (string, error) {
 	return path + "?" + q.Encode(), nil
 }
 
-// parts is the path and the query of the URL fill describes.
-func (r Route[In]) parts(fill func(*In)) (string, url.Values, error) {
+// Info is the route's method, its full pattern and, once Check has run, its operation id: what
+// UseEach is told about it, without its tags.
+func (r Route[In]) Info() RouteInfo {
 	if r.p == nil {
-		return "", nil, &LinkError{Reason: "the Route is the zero value: use the Route a route method returned (app.Get and the others), and assign it before a handler runs"}
+		return RouteInfo{}
 	}
-	var in In
-	if fill == nil {
-		if r.p.path != nil && len(r.p.path.fields) > 0 {
-			return "", nil, r.p.fail("", "fill is nil, but the pattern has "+r.p.params()+": give a function that sets in.Path")
-		}
-	} else {
-		fill(&in)
-	}
-	return r.p.build(unsafe.Pointer(&in))
+	return RouteInfo{Method: r.p.method, Pattern: r.p.pattern, OperationID: r.p.opID}
 }
 
-// SignURL returns the signed URL of route for the values fill sets, valid until expires: the
-// path and query Route.URL builds, signed by s for the route's method, then "expires" and
-// "signature" added (ADR 0101, ADR 0107). It is the way to sign a URL of a typed route, because
-// the route, and not a string written by hand, says the method, the path and the query that are
-// signed, so the signature is for the route the app serves. Sign is for a path no Route names: a
-// mounted handler, a Static prefix.
+// parts is the path and the query of the URL of in.
+func (r Route[In]) parts(in *In) (string, url.Values, error) {
+	if r.p == nil {
+		return "", nil, &LinkError{Reason: "the Route is the zero value: use the Route a route method returned (router.Get and the others), and assign it before a handler runs"}
+	}
+	if r.p.in == nil {
+		return "", nil, r.p.fail("", "the route is not compiled yet: the app's Check compiles every route (ListenAndServe, Serve and bitetest.Start call it), so build a URL from a handler, or after app.Check()")
+	}
+	return r.p.build(unsafe.Pointer(in))
+}
+
+// SignURL returns the signed URL of route for the values of in, valid until expires: the path and
+// query Route.URL builds, signed by s for the route's method, then "expires" and "signature" added
+// (ADR 0101, ADR 0107). It is the way to sign a URL of a typed route, because the route, and not a
+// string written by hand, says the method, the path and the query that are signed, so the
+// signature is for the route the app serves. Sign is for a path no Route names: a mounted
+// handler, a Static prefix.
 //
-// It returns an error, as URL does, for the same mistakes in fill, and one naming the fix when the
-// route is not checked by SignedBy at all (a signature nothing checks protects nothing), or is
-// checked by another Signer than s (its links would be a 403). Sign's own errors are returned for
-// expires and for a Signer with no key; a route registered for HEAD is refused as Sign refuses it.
-func (s *Signer) SignURL[In any](route Route[In], fill func(*In), expires time.Time) (string, error) {
-	path, q, err := route.parts(fill)
+// It returns the *LinkError URL panics with, and one naming the fix when the route is not checked
+// by SignedBy at all (a signature nothing checks protects nothing), or is checked by another
+// Signer than s (its links would be a 403). Sign's own errors are returned for expires and for a
+// Signer with no key; a route registered for HEAD is refused as Sign refuses it.
+func (s *Signer) SignURL[In any](route Route[In], in In, expires time.Time) (string, error) {
+	path, q, err := route.parts(&in)
 	if err != nil {
 		return "", err
 	}
@@ -152,6 +156,7 @@ type routePlan struct {
 	parts           []patternPart
 	inT             reflect.Type
 	signer          *Signer
+	opID            string // the operation id, for Route.Info
 }
 
 // patternPart is a literal stretch of a pattern, or the wildcard that follows it.
@@ -164,10 +169,10 @@ type patternPart struct {
 func newRoutePlan(method, pattern, where string, in *inputPlan, inT reflect.Type, signer *Signer) *routePlan {
 	p := &routePlan{method: method, pattern: pattern, where: where, in: in, path: in.path, query: in.query, inT: inT, signer: signer}
 	if in.path != nil {
-		p.pathTypes = sectionFieldTypes(in.path.typ)
+		p.pathTypes = sectionFieldTypes(in.path)
 	}
 	if in.query != nil {
-		p.queryTypes = sectionFieldTypes(in.query.typ)
+		p.queryTypes = sectionFieldTypes(in.query)
 	}
 	rest, n := pattern, 0
 	for {
@@ -189,24 +194,12 @@ func newRoutePlan(method, pattern, where string, in *inputPlan, inT reflect.Type
 	return p
 }
 
-// sectionFieldTypes lists the types of a section's fields in the order the section's plan lists
-// them: the walk of compile.go's section, embedded structs inlined.
-func sectionFieldTypes(t reflect.Type) []reflect.Type {
-	var out []reflect.Type
-	var walk func(t reflect.Type)
-	walk = func(t reflect.Type) {
-		for i := range t.NumField() {
-			f := t.Field(i)
-			if f.Anonymous && f.Type.Kind() == reflect.Struct {
-				if k, _, _, _ := wire.PresenceOf(f.Type); k == wire.None {
-					walk(f.Type)
-					continue
-				}
-			}
-			out = append(out, f.Type)
-		}
+// sectionFieldTypes lists the Go types of a section's fields, in the order of its plan.
+func sectionFieldTypes(s *textSection) []reflect.Type {
+	out := make([]reflect.Type, len(s.fields))
+	for i := range s.fields {
+		out[i] = s.fields[i].ft
 	}
-	walk(t)
 	return out
 }
 
@@ -216,20 +209,8 @@ func (p *routePlan) fail(field, format string) *LinkError {
 	return &LinkError{Route: p.label(), Field: field, Reason: format}
 }
 
-// params names the wildcards of the pattern, for a message.
-func (p *routePlan) params() string {
-	var names []string
-	for _, f := range p.path.fields {
-		names = append(names, "{"+f.wire+"}")
-	}
-	return strings.Join(names, ", ")
-}
-
 // build writes the path and the query of the Input at in.
 func (p *routePlan) build(in unsafe.Pointer) (string, url.Values, error) {
-	if err := p.checkOutside(in); err != nil {
-		return "", nil, err
-	}
 	var b strings.Builder
 	for _, part := range p.parts {
 		b.WriteString(part.lit)
@@ -259,40 +240,6 @@ func (p *routePlan) build(in unsafe.Pointer) (string, url.Values, error) {
 		}
 	}
 	return b.String(), q, nil
-}
-
-// checkOutside refuses an Input whose bytes outside the Path and Query sections are not zero: a
-// field a URL does not carry was set, which would be dropped in silence.
-func (p *routePlan) checkOutside(in unsafe.Pointer) error {
-	size := p.inT.Size()
-	type span struct{ lo, hi uintptr }
-	var keep []span
-	for _, s := range []*textSection{p.path, p.query} {
-		if s != nil {
-			keep = append(keep, span{s.off, s.off + s.typ.Size()})
-		}
-	}
-	raw := unsafe.Slice((*byte)(in), size)
-next:
-	for i := range raw {
-		if raw[i] == 0 {
-			continue
-		}
-		for _, k := range keep {
-			if uintptr(i) >= k.lo && uintptr(i) < k.hi {
-				continue next
-			}
-		}
-		name := ""
-		for j := range p.inT.NumField() {
-			f := p.inT.Field(j)
-			if uintptr(i) >= f.Offset && uintptr(i) < f.Offset+f.Type.Size() {
-				name = typeLabel(p.inT) + "." + f.Name
-			}
-		}
-		return p.fail(name, "fill sets a field outside Path and Query, which no URL carries and which would be dropped: set only in.Path and in.Query fields")
-	}
-	return nil
 }
 
 // writeSegments writes text as the segment of a path, or as the segments of a rest wildcard.

@@ -177,43 +177,32 @@ type refFrame struct{ ID string }
 type relayFrame struct {
 	Said wire.Opt[sayFrame]
 	Ping wire.Opt[pingFrame]
-	Ref  wire.Opt[refFrame]
+	Ref  wire.Opt[refFrame] `validate:"readonly"`
 }
 
 func (relayFrame) Discriminator() string { return "type" }
-func (relayFrame) ServerOnly() []string  { return []string{"Ref"} }
 
-type ptrServerOnly struct {
+type oldServerOnly struct {
 	A wire.Opt[joinFrame]
 	B wire.Opt[sayFrame]
 }
 
-func (ptrServerOnly) Discriminator() string { return "type" }
-func (*ptrServerOnly) ServerOnly() []string { return []string{"B"} }
-
-type strayServerOnly struct {
-	A wire.Opt[joinFrame]
-	B wire.Opt[sayFrame]
-}
-
-func (strayServerOnly) Discriminator() string { return "type" }
-func (strayServerOnly) ServerOnly() []string  { return []string{"Rfe"} }
+func (oldServerOnly) Discriminator() string { return "type" }
+func (oldServerOnly) ServerOnly() []string  { return []string{"B"} }
 
 type allServerOnly struct {
-	A wire.Opt[joinFrame]
-	B wire.Opt[sayFrame]
+	A wire.Opt[joinFrame] `validate:"readonly"`
+	B wire.Opt[sayFrame]  `validate:"readonly"`
 }
 
 func (allServerOnly) Discriminator() string { return "type" }
-func (allServerOnly) ServerOnly() []string  { return []string{"A", "B"} }
 
-type twiceServerOnly struct {
-	A wire.Opt[joinFrame]
+type ruledVariant struct {
+	A wire.Opt[joinFrame] `validate:"min=1"`
 	B wire.Opt[sayFrame]
 }
 
-func (twiceServerOnly) Discriminator() string { return "type" }
-func (twiceServerOnly) ServerOnly() []string  { return []string{"B", "B"} }
+func (ruledVariant) Discriminator() string { return "type" }
 
 func TestAServerOnlyVariantIsLeftOutOfWhatDescribesAUnionToClients(t *testing.T) {
 	sh, err := Describe(reflect.TypeFor[relayFrame](), Options{}, Encoding)
@@ -258,15 +247,14 @@ func TestADecoderForClientsReadsAServerOnlyTagAsOneTheUnionDoesNotHave(t *testin
 	}
 }
 
-func TestAServerOnlyMethodThatCannotWorkIsRefusedSayingWhatToChange(t *testing.T) {
+func TestAReadonlyVariantThatCannotWorkIsRefusedSayingWhatToChange(t *testing.T) {
 	for _, tc := range []struct {
 		t    reflect.Type
 		want string
 	}{
-		{reflect.TypeFor[ptrServerOnly](), "declares ServerOnly on *ptrServerOnly, but the codec holds a ptrServerOnly: declare it on the value receiver"},
-		{reflect.TypeFor[strayServerOnly](), "ServerOnly names Rfe, which is not a variant of strayServerOnly (its variants: A, B)"},
-		{reflect.TypeFor[allServerOnly](), "ServerOnly names every variant (A, B), so no client could be sent or send any: leave at least one out"},
-		{reflect.TypeFor[twiceServerOnly](), "ServerOnly names B twice: name each variant once"},
+		{reflect.TypeFor[oldServerOnly](), `jsoncodec.oldServerOnly has a ServerOnly method, which is no longer read: remove it and write validate:"readonly" on the variant fields B`},
+		{reflect.TypeFor[allServerOnly](), "allServerOnly marks every variant readonly (A, B), so no client could be sent or send any: leave at least one without it"},
+		{reflect.TypeFor[ruledVariant](), "ruledVariant.A: "},
 	} {
 		for _, compile := range []func() error{
 			func() error { _, err := CompileDecoder(tc.t, Options{}); return err },
@@ -280,7 +268,7 @@ func TestAServerOnlyMethodThatCannotWorkIsRefusedSayingWhatToChange(t *testing.T
 	}
 }
 
-func TestEncodingAUnionWithAServerOnlyMethodAllocatesNothingMoreThanOneWithout(t *testing.T) {
+func TestEncodingAUnionWithAReadonlyVariantAllocatesNothingMoreThanOneWithout(t *testing.T) {
 	if raceEnabled {
 		t.Skip("allocation counts mean nothing under the race detector")
 	}
@@ -300,6 +288,6 @@ func TestEncodingAUnionWithAServerOnlyMethodAllocatesNothingMoreThanOneWithout(t
 	a := testing.AllocsPerRun(200, func() { pe.Append(buf[:0], unsafe.Pointer(&plain)) })
 	b := testing.AllocsPerRun(200, func() { re.Append(buf[:0], unsafe.Pointer(&relay)) })
 	if a != 0 || b != 0 {
-		t.Fatalf("encoding allocates %v times without the method and %v with it", a, b)
+		t.Fatalf("encoding allocates %v times without a readonly variant and %v with one", a, b)
 	}
 }

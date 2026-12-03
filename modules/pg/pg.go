@@ -119,7 +119,7 @@ type Violation struct {
 //
 //	var ce *pg.ConstraintError
 //	if errors.As(err, &ce) && ce.Constraint == "users_email_key" {
-//		return bites.Invalid("body.email", "is already registered")
+//		return bites.InvalidAt("body.email", "is already registered")
 //	}
 //
 // Returned as it is from a handler, a KindUnique, KindExclusion or KindReferenced is a 409, a KindForeignKey a

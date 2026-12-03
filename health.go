@@ -11,65 +11,78 @@ import (
 	"github.com/nevindra/bites/internal/engine"
 )
 
-// Health names the two paths WithHealth answers (ADR 0052). "/livez" and "/readyz" are the
-// documented choice; a field left empty is not answered.
+// Health is the liveness and readiness paths of Options.Health (ADR 0052). Both are answered
+// before app middleware, so an auth middleware does not refuse a probe and a rate limiter does
+// not count one; they are public, listed in the start-up log, left out of the API document and not
+// observed (ADR 0051). GET and HEAD are answered; another method is a 405. The zero Health serves
+// "/livez" and "/readyz".
+//
+//   - Live: 200 text/plain "ok" for as long as the app serves, the drain included.
+//   - Ready: the same 200 while the app wants traffic; 503 problem+json from the moment the drain
+//     starts ("the app is shutting down") or while a Component's Ready returns false ("the app is
+//     not ready").
+//
+// Readiness checks no dependency by itself: a readiness that pings the database takes every
+// replica out of the balancer at once when the database blips. A Component that wants that anyway
+// has a Ready method.
+//
+// New panics for a path that does not begin with a slash or has a wildcard, query or fragment, the
+// same path for both, and Off with a path; a route at either path is refused by Check, naming
+// both.
 type Health struct {
-	// Live is answered 200 for as long as the app serves, Shutdown included: it says the process
-	// is not wedged.
+	// Live is the liveness path: answered 200 for as long as the app serves, the drain included,
+	// to say the process is not wedged. Empty is "/livez".
 	Live string
-	// Ready is answered 200 while the app serves and wants traffic, and 503 problem+json from the
-	// moment Shutdown starts, or while the application has said it is not ready with SetReady.
+	// Ready is the readiness path: answered 200 while the app serves and wants traffic. Empty is
+	// "/readyz".
 	Ready string
+	// Off serves neither path, for an app whose orchestrator probes something else. False, the
+	// zero value, serves both.
+	Off bool
 }
 
-// health is the app's state for WithHealth, WithShutdownDelay and SetReady.
+// health is the app's state for Options.Health and ShutdownDelay, and the Components' readiness.
 type health struct {
 	on          bool
 	live, ready string
-	where       string // where WithHealth was given
+	where       string // where New was called
 
 	delay      time.Duration
-	delayWhere string // where WithShutdownDelay was given; "" when it was not
+	delayWhere string // where ShutdownDelay was given; "" when it was not
 
-	notReady atomic.Bool // SetReady(false)
-	draining atomic.Bool // Shutdown has started
+	readiers []Readier   // the Components that say whether the app wants traffic, fixed by Check
+	draining atomic.Bool // the drain has started
 
 	mu        sync.Mutex
-	delayDone chan struct{} // closed when the delay is over, made by the first Shutdown (mu)
+	delayDone chan struct{} // closed when the delay is over, made by the first shutdown (mu)
 	delayOver bool          // delayDone is closed (mu)
-	closed    bool          // Close was called (mu)
+	closed    bool          // close was called (mu)
 }
 
-// WithHealth answers a liveness and a readiness path (ADR 0052). Both are answered before app
-// middleware, so an auth middleware does not refuse a probe and a rate limiter does not count
-// one; they are left out of the API document and are not observed (ADR 0051). GET and HEAD are
-// answered; another method is a 405.
-//
-//   - Live: 200 text/plain "ok" for as long as the app serves, Shutdown included.
-//   - Ready: the same 200 while the app wants traffic; 503 problem+json from the moment Shutdown
-//     starts ("the app is shutting down") or while SetReady(false) holds ("the app is not ready").
-//
-// Readiness checks no dependency: a readiness that pings the database takes every replica out of
-// the balancer at once when the database blips. An application that wants that anyway calls
-// SetReady from its own check.
-//
-// New panics for a path that does not begin with a slash or has a wildcard, query or fragment,
-// the same path for both, neither path, and WithHealth given twice; registering a route at
-// either path panics at that route, naming both.
-func WithHealth(h Health) Option {
+// withHealth is the option of Options.Health.
+func withHealth(h Health, where string) option {
 	return func(a *App) {
-		where := callerWhere()
 		fail := func(format string, args ...any) {
-			panic(&RegistrationError{msg: "WithHealth: " + fmt.Sprintf(format, args...) + "\n\tregistered at " + where})
+			panic(&RegistrationError{msg: "Options.Health: " + fmt.Sprintf(format, args...) + "\n\tregistered at " + where})
 		}
-		if a.health.on {
-			panic(&RegistrationError{msg: "WithHealth: given twice (first at " + a.health.where + ", again at " + where + "): give one Health"})
+		if h.Off {
+			if h.Live != "" || h.Ready != "" {
+				fail("Off is true and a path is given: Off serves neither path, so a path would mean nothing; give one or the other")
+			}
+			a.custom["health"] = true
+			return
 		}
-		if h.Live == "" && h.Ready == "" {
-			fail(`Health has neither a Live nor a Ready path: give at least one, such as Health{Live: "/livez", Ready: "/readyz"}`)
+		if h.Live != "" || h.Ready != "" {
+			a.custom["health"] = true
+		}
+		if h.Live == "" {
+			h.Live = "/livez"
+		}
+		if h.Ready == "" {
+			h.Ready = "/readyz"
 		}
 		for _, f := range []struct{ name, path string }{{"Live", h.Live}, {"Ready", h.Ready}} {
-			if f.path != "" && (!strings.HasPrefix(f.path, "/") || strings.ContainsAny(f.path, "{}?#")) {
+			if !strings.HasPrefix(f.path, "/") || strings.ContainsAny(f.path, "{}?#") {
 				fail("Health.%s is %q, which is not a path: it must start with a slash and have no wildcard, query or fragment", f.name, f.path)
 			}
 		}
@@ -77,41 +90,37 @@ func WithHealth(h Health) Option {
 			fail("Health.Live and Health.Ready are both %q: a probe could not tell liveness from readiness; give each its own path", h.Live)
 		}
 		a.health.on, a.health.live, a.health.ready, a.health.where = true, h.Live, h.Ready, where
-		a.custom["health"] = true
 	}
 }
 
-// WithShutdownDelay makes Shutdown fail readiness and keep serving, with the listener open, for d
-// before it stops accepting (ADR 0052, ADR 0029). A balancer learns of a deploy late (kube-proxy
-// and an ingress apply an endpoint's removal some seconds after it happens, an AWS target group
-// after its interval times its threshold); a listener closed at once refuses the connections it
-// still sends. Set it behind any balancer, to about the balancer's lag. The delay is bounded by
-// half of what is left of Shutdown's context, so the drain still has time; a second Shutdown
-// during it waits for the same delay and does not restart it. It is measured on the app's clock.
-//
-// The default is 0: no delay. New panics for a negative delay and for the option given twice.
-func WithShutdownDelay(d time.Duration) Option {
+// withShutdownDelay is the option of Options.ShutdownDelay: the drain fails readiness and keeps
+// serving, with the listener open, for d before it stops accepting (ADR 0052, ADR 0029). A
+// balancer learns of a deploy late (kube-proxy and an ingress apply an endpoint's removal some
+// seconds after it happens, an AWS target group after its interval times its threshold); a
+// listener closed at once refuses the connections it still sends. The delay is bounded by half of
+// what is left of the grace, so the drain still has time. It is measured on the app's clock. New
+// panics for a negative delay.
+func withShutdownDelay(d time.Duration, where string) option {
 	return func(a *App) {
-		where := callerWhere()
-		if a.health.delayWhere != "" {
-			panic(&RegistrationError{msg: "WithShutdownDelay: given twice (first at " + a.health.delayWhere + ", again at " + where + "): give one delay"})
-		}
 		if d < 0 {
-			panic(&RegistrationError{msg: fmt.Sprintf("WithShutdownDelay: the delay is %v, which is not a delay: give zero for none, or a positive duration such as 5*time.Second\n\tregistered at %s", d, where)})
+			panic(&RegistrationError{msg: fmt.Sprintf("Options.ShutdownDelay: the delay is %v, which is not a delay: give zero for none, or a positive duration such as 5*time.Second\n\tregistered at %s", d, where)})
 		}
 		a.health.delay, a.health.delayWhere = d, where
 		a.custom["shutdown delay"] = true
 	}
 }
 
-// SetReady says whether the app wants traffic: SetReady(false) makes the Ready path of WithHealth
-// answer 503 until SetReady(true) (ADR 0052), for a cache still warming or a maintenance window.
-// The app starts ready. It is one flag for the whole app: two parts of an application that each
-// want it unready must agree between themselves. Once Shutdown has started, readiness fails
-// whatever SetReady says. Without WithHealth it has no effect.
-func (a *App) SetReady(ready bool) { a.health.notReady.Store(!ready) }
+// wantsTraffic is whether every Component that says so wants traffic.
+func (h *health) wantsTraffic() bool {
+	for _, r := range h.readiers {
+		if !r.Ready() {
+			return false
+		}
+	}
+	return true
+}
 
-// answerHealth answers a request for one of the paths of WithHealth, and reports whether it did.
+// answerHealth answers a request for one of the paths of Options.Health, and reports whether it did.
 // It runs before app middleware, and writes fixed bytes into the engine's buffer.
 func (a *App) answerHealth(ex *engine.Exchange, method, path []byte) bool {
 	h := &a.health
@@ -132,7 +141,7 @@ func (a *App) answerHealth(ex *engine.Exchange, method, path []byte) bool {
 		case h.draining.Load():
 			problem(ex, 503, "the app is shutting down")
 			return true
-		case h.notReady.Load():
+		case !h.wantsTraffic():
 			problem(ex, 503, "the app is not ready")
 			return true
 		}
@@ -144,7 +153,7 @@ func (a *App) answerHealth(ex *engine.Exchange, method, path []byte) bool {
 	return true
 }
 
-// healthConflict panics when a route is registered at a path WithHealth answers: the probe is
+// healthConflict panics when a route is registered at a path Options.Health answers: the probe is
 // answered before routing, so the route would never run (ADR 0052). Only the exact path is
 // refused; a wildcard route that would also match it simply never sees it.
 func (a *App) healthConflict(label, path, where string) {
@@ -154,7 +163,7 @@ func (a *App) healthConflict(label, path, where string) {
 	}
 	for _, f := range []struct{ name, path string }{{"Live", h.live}, {"Ready", h.ready}} {
 		if f.path != "" && f.path == path {
-			panic(&RegistrationError{msg: fmt.Sprintf("%s: %s is the %s path of WithHealth (given at %s), which is answered before any route, so this route would never run: give the route or Health.%s another path\n\tregistered at %s", label, path, f.name, h.where, f.name, where)})
+			panic(&RegistrationError{msg: fmt.Sprintf("%s: %s is the %s path of Options.Health (given at %s), which is answered before any route, so this route would never run: give the route or Health.%s another path, or set Health.Off\n\tregistered at %s", label, path, f.name, h.where, f.name, where)})
 		}
 	}
 }

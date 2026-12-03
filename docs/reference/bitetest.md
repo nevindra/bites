@@ -12,18 +12,18 @@ Registration mistakes are not a matter for this package: they panic when the rou
 
 ```go
 type EchoIn struct {
-	Query struct{ Name string }
+	Name string `query:"name"`
 }
 
 func echo(ctx context.Context, in EchoIn) (bites.Text, error) {
-	return bites.Text{Body: "hello " + in.Query.Name}, nil
+	return bites.Text{Body: "hello " + in.Name}, nil
 }
 
 func TestEcho(t *testing.T) {
 	clk := bitetest.NewClock()
-	app := bites.New(bites.WithClock(clk))
+	app := bites.New(bites.Options{Clock: clk})
 	app.Public()
-	app.Get("/echo", echo)
+	app.Public().Get("/echo", echo)
 	srv := bitetest.Start(t, app)
 
 	ok := srv.Do(bitetest.Request{Method: "GET", Target: "/echo?name=ada"})
@@ -54,7 +54,7 @@ Guide: [testing](../guide/testing.md). Decision: [ADR 0027](../adr/0027-an-in-me
 func Start(tb testing.TB, app *bites.App) *Server
 ```
 
-Start serves `app` on an in-memory listener and stops it when the test ends (it registers with `tb.Cleanup` a function that does what `Close` does and then lets go of the App, since `testing` keeps a finished parallel test's cleanups until its parent test ends). The app's clock is the one its connections measure their deadlines on, so give the App a Clock with `bites.WithClock` to control them. Starting freezes the route table like `Serve`: a route registered afterwards panics. The app's server is built before `Start` returns, so a Registration mistake panics in the test, and a `Shutdown` called right after `Start` stops a server that is serving rather than finding none. An App that was not given a logger with `bites.WithLogger` logs into `tb.Log`, as text with no time stamp, instead of to the process's default logger: the start-up settings, a handler's error and a recovered panic then show only when the test fails or runs with `-v`. An App given a logger keeps it, and a line logged after `Close` is dropped, so nothing reaches `tb` once the test is over. The `Start` function of every `bites.Service` runs before `Start` returns, and one that fails fails the test with `tb.Fatalf` and its error; the cleanup runs the services' `Stop` functions with a context already done and waits for them ([ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)). A failure to dial fails the test with `tb.Fatalf`, and once the app was shut down the message says so and names `WithShutdownDelay`.
+Start serves `app` on an in-memory listener and stops it when the test ends (it registers with `tb.Cleanup` a function that does what `Close` does and then lets go of the App, since `testing` keeps a finished parallel test's cleanups until its parent test ends). The app's clock is the one its connections measure their deadlines on, so give the App a Clock with `bites.Options.Clock` to control them. Starting freezes the route table like `Serve`: a route registered afterwards panics. The app's server is built before `Start` returns, so a Registration mistake panics in the test, and a `Shutdown` called right after `Start` stops a server that is serving rather than finding none. An App that was not given a logger with `bites.Options.Logger` logs into `tb.Log`, as text with no time stamp, instead of to the process's default logger: the start-up settings, a handler's error and a recovered panic then show only when the test fails or runs with `-v`. An App given a logger keeps it, and a line logged after `Close` is dropped, so nothing reaches `tb` once the test is over. The `Start` function of every `bites.Service` runs before `Start` returns, and one that fails fails the test with `tb.Fatalf` and its error; the cleanup runs the services' `Stop` functions with a context already done and waits for them ([ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)). A failure to dial fails the test with `tb.Fatalf`, and once the app was shut down the message says so and names `Options.ShutdownDelay`.
 
 ### `bitetest.Server`
 
@@ -72,7 +72,7 @@ Server is an App being served over memory. It is made by `Start`; the methods be
 func (s *Server) Do(r Request) Response
 ```
 
-Do sends `r` on a new connection, reads one response and closes the connection. It is `Dial`, a request written as HTTP/1.1, and `Read`. A response that does not arrive in five real seconds (or the wait [`WaitEnv`](#bitetestwaitenv) sets) fails the test. The response is read while the request is written, so an answer the app gives before it has read the whole body (a 413 for a body over `MaxBody`, a 401 from a middleware) is returned as any other. A request whose `Method` is `HEAD` is read as a head with no body. A request after the app was shut down (`Shutdown` with no `WithShutdownDelay`, or `Close`) fails the test with a message that says the app stopped accepting and names `WithShutdownDelay`, as do `Dial`, `Read`, `OpenEvents` and `DialWS`. Use `Dial` and `Read` for a pipelined request, a request that is not valid HTTP, or a client that keeps the connection open.
+Do sends `r` on a new connection, reads one response and closes the connection. It is `Dial`, a request written as HTTP/1.1, and `Read`. A response that does not arrive in five real seconds (or the wait [`WaitEnv`](#bitetestwaitenv) sets) fails the test. The response is read while the request is written, so an answer the app gives before it has read the whole body (a 413 for a body over `MaxBody`, a 401 from a middleware) is returned as any other. A request whose `Method` is `HEAD` is read as a head with no body. A request after the app was shut down (`Shutdown` with no `Options.ShutdownDelay`, or `Close`) fails the test with a message that says the app stopped accepting and names `Options.ShutdownDelay`, as do `Dial`, `Read`, `OpenEvents` and `DialWS`. Use `Dial` and `Read` for a pipelined request, a request that is not valid HTTP, or a client that keeps the connection open.
 
 ### `bitetest.Server.Dial`
 
@@ -96,7 +96,15 @@ Read reads one response from `c`. `head` says the request was HEAD, so the body 
 func (s *Server) Close()
 ```
 
-Close stops the server and closes every connection, as `App.Close` does. `Start` calls it when the test ends, so a test calls it only to stop early; a second call, such as the cleanup's after the test called it, does nothing.
+Close stops the server and closes every connection at once, without a drain. `Start` calls it when the test ends, so a test calls it only to stop early; a second call, such as the cleanup's after the test called it, does nothing.
+
+### `bitetest.Server.Shutdown`
+
+```go
+func (s *Server) Shutdown(ctx context.Context) error
+```
+
+Shutdown drains the app as the end of the context given to [`ListenAndServe`](./app.md#applistenandserve) does: readiness fails, the requests in flight finish, the open WebSockets get a close 1001 and the Components stop in reverse. It returns nil after a clean drain, and an error when `ctx` ended first. A test uses it to see what a client gets while the app drains ([testing](../guide/testing.md#testing-shutdown)).
 
 ### `bitetest.Server.WaitEnded`
 
@@ -137,8 +145,8 @@ Request is one request to send.
 - `Method` and `Target` make the request line (`GET /users/42?expand=true`).
 - `Header` gives the header fields in the shape `Response.Header` has: a name with several values is sent as that many lines (`{"Authorization": {"Bearer " + token}}`). `Host` is `test` unless `Header` gives it.
 - `Body` is the request body as bytes: JSON that is deliberately broken, a literal `null`, a form, anything that is not JSON. `Content-Length` is set from the body unless `Header` gives `Content-Length` or `Transfer-Encoding`.
-- `JSON` is the request body as a Go value, usually the value of the route's Body section, written as a client of the app writes it: with the app's own codec and naming policy, as [`WS.SendJSON`](#bitetestwssendjson) writes a message, so a struct with no `json` tags arrives under the route's wire names, an absent `Opt` is left out and a `Null` is written as the app writes it; a map is written with its keys as they are, and a tagged union by its variant. `Content-Type` is `application/json` unless `Header` gives one. A nil `JSON` sends no body. A Request with both `Body` and `JSON` fails the test (`bitetest: the Request to POST /orders has both Body and JSON: give JSON for a Go value written as the app writes JSON, or Body for the bytes themselves, not both`), and so does a value the app's codec cannot write, a type with a channel or func field, with the reason and `send hand-written JSON in Body instead`, and a Body type of bites that is not a JSON value: a `Raw[T]` (give `in.Body.Value`), an `Upload` or a `BodyReader`. `Do` and `OpenEvents` both send it.
-- `Form` is the request body as the value of the route's `Form` section, written as a client of the app writes the form: each text field under its wire name (the app's naming policy and `WireNames`), a list as repeated fields, an absent `Opt` left out. It is `application/x-www-form-urlencoded` when the type has no file field and `multipart/form-data` when it has; a file field of the value is never sent, since a `FormFile` holds no content a test can give, so give its content in `Files`. `Content-Type` is set unless `Header` gives one.
+- `JSON` is the request body as a Go value, usually the value of the route's `Body` field, written as a client of the app writes it: with the app's own codec and naming policy, as [`WS.SendJSON`](#bitetestwssendjson) writes a message, so a struct with no `json` tags arrives under the route's wire names, an absent `Opt` is left out and a `Null` is written as the app writes it; a map is written with its keys as they are, and a tagged union by its variant. `Content-Type` is `application/json` unless `Header` gives one. A nil `JSON` sends no body. A Request with both `Body` and `JSON` fails the test (`bitetest: the Request to POST /orders has both Body and JSON: give JSON for a Go value written as the app writes JSON, or Body for the bytes themselves, not both`), and so does a value the app's codec cannot write, a type with a channel or func field, with the reason and `send hand-written JSON in Body instead`, and a Body type of bites that is not a JSON value: a `Raw[T]` (give `in.Body.Value`), an `Upload` or a `BodyReader`. `Do` and `OpenEvents` both send it.
+- `Form` is the request body as the value of the route's `Form` field, written as a client of the app writes the form: each member under its form name (its `form:"name"` tag, or the app's naming policy), a list as repeated fields, an absent `Opt` left out. It is `application/x-www-form-urlencoded` when the type has no file field and `multipart/form-data` when it has; a file field of the value is never sent, since a `FormFile` holds no content a test can give, so give its content in `Files`. `Content-Type` is set unless `Header` gives one.
 - `Files` are the files of a multipart `Form`, sent after its text fields in the order given, each a [`File`](#bitetestfile); with no `Form` they are the whole body. Files with a `Form` whose type has no file field, or a `File` whose `Field` is not one of its file fields, fails the test naming them.
 - Give one of `Body`, `JSON` and `Form` (with or without `Files`): a Request with two fails the test.
 - `Remote` is the client address the server sees; `203.0.113.9:4000` when empty.
@@ -719,17 +727,17 @@ type Clock struct {
 }
 ```
 
-Clock is a `bites.Clock` that moves only when [`Advance`](#bitetestclockadvance) is called. Give it to the App with `bites.WithClock` before starting it, so a timeout (`Timeout`, `HeadTimeout`, `BodyTimeout`, `IdleTimeout`, WebSocket heartbeats) is reached by advancing the clock instead of waiting. It is safe for concurrent use. Make one with [`NewClock`](#bitetestnewclock); the zero Clock has no time and panics when used.
+Clock is a `bites.Clock` that moves only when [`Advance`](#bitetestclockadvance) is called. Give it to the App with `bites.Options.Clock` before starting it, so a timeout (`Timeout`, `HeadTimeout`, `BodyTimeout`, `IdleTimeout`, WebSocket heartbeats) is reached by advancing the clock instead of waiting. It is safe for concurrent use. Make one with [`NewClock`](#bitetestnewclock); the zero Clock has no time and panics when used.
 
 <!-- compiles: decls -->
 
 ```go
 func TestTimeout(t *testing.T) {
 	clk := bitetest.NewClock()
-	app := bites.New(bites.WithClock(clk))
+	app := bites.New(bites.Options{Clock: clk})
 	app.Public()
 	started := make(chan struct{})
-	app.Get("/slow", func(ctx context.Context, in struct{}) (bites.Text, error) {
+	app.Public().Get("/slow", func(ctx context.Context, in struct{}) (bites.Text, error) {
 		close(started)
 		<-ctx.Done()
 		return bites.Text{}, ctx.Err()

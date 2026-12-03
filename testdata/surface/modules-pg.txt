@@ -83,8 +83,6 @@ func Service(pool *pgxpool.Pool) bites.Service
 func Tx(ctx context.Context, db DB, opts TxOptions, fn func(tx DB) error) (err error)
 method ConstraintError.Error func() string
 method ConstraintError.Unwrap func() []error
-method Cursor.Length func() (min, max int)
-method Cursor.Pattern func() string
 method DB.Begin func(ctx context.Context) (pgx.Tx, error)
 method DB.Exec func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 method DB.Query func(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
@@ -92,8 +90,6 @@ method DB.QueryRow func(ctx context.Context, sql string, args ...any) pgx.Row
 method Factory.Insert func(ctx context.Context, db DB, overrides ...func(*T)) (T, error)
 method Factory.Make func(overrides ...func(*T)) T
 method Feed.Fetch func(ctx context.Context, db DB, after bites.Opt[Cursor], limit Limit, args ...any) (FeedPage[T], error)
-method Limit.Range func() (min, max int64)
-method Offset.Range func() (min, max int64)
 method Page.Fetch func(ctx context.Context, db DB, offset Offset, limit Limit, args ...any) (OffsetPage[T], error)
 method Query.All func(ctx context.Context, db DB, args ...any) ([]T, error)
 method Query.One func(ctx context.Context, db DB, args ...any) (T, error)

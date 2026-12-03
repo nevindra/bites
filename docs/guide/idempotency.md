@@ -11,7 +11,7 @@ The examples use one handler.
 <!-- compiles: decls -->
 ```go
 type Charge struct {
-	Path struct{ Account int }
+	Account int `path:"account"`
 	Body struct{ Cents int }
 }
 
@@ -21,7 +21,7 @@ type Receipt struct {
 }
 
 func charge(ctx context.Context, in Charge) (bites.Created[Receipt], error) {
-	id := "ch_" + strconv.Itoa(in.Path.Account)
+	id := "ch_" + strconv.Itoa(in.Account)
 	return bites.Created[Receipt]{Body: Receipt{ID: id, Cents: in.Body.Cents}, Location: "/charges/" + id}, nil
 }
 ```
@@ -34,7 +34,7 @@ func charge(ctx context.Context, in Charge) (bites.Created[Receipt], error) {
 ```go
 pay := idempotency.New(idempotency.Options{Required: true})
 app.Use(bites.RequestID())
-app.Post("/accounts/{account}/charges", charge, bites.Use(pay))
+app.Public().Post("/accounts/{account}/charges", charge, bites.Use(pay))
 ```
 
 Give it to the route or its group, never `app.Use`: Registration refuses that, and refuses it on a route that returns a `File` or a stream or reads an `Upload`, a multipart form or a `BodyReader`, whose answer or body cannot be kept or compared whole. Only `POST` and `PATCH` are claimed; a `PUT` or a `DELETE` is idempotent by definition and passes through. Put it inside `RequestID`, `CORS` and the rate limiter, so a replay still carries the request's id and counts against the limit. One middleware value is one store: give the same value to every route that should share it.
@@ -65,7 +65,7 @@ A kept 4xx would turn away the corrected request that has the same key, so only 
 pay := idempotency.New(idempotency.Options{
 	Scope: func(req bites.Request) string { return req.Header("X-Tenant") },
 })
-app.Post("/accounts/{account}/charges", charge, bites.Use(pay))
+app.Public().Post("/accounts/{account}/charges", charge, bites.Use(pay))
 ```
 
 A webhook has no credentials of its own, signed or not. Give its route `Scope` returning `""`, `Required`, and the provider's event id as the key, and a second delivery gets the first answer. Such a key must be unguessable, since it is all a client needs to read the answer.
@@ -88,9 +88,9 @@ Send the same request twice with the same key and read `Idempotent-Replayed` on 
 ```go
 func TestAChargeSentAgainIsAnsweredOnce(t *testing.T) {
 	clk := bitetest.NewClock()
-	app := bites.New(bites.WithClock(clk))
+	app := bites.New(bites.Options{Clock: clk})
 	app.Public() // a test of the key, not of who may call
-	app.Post("/accounts/{account}/charges", charge, bites.Use(idempotency.New(idempotency.Options{})))
+	app.Public().Post("/accounts/{account}/charges", charge, bites.Use(idempotency.New(idempotency.Options{})))
 	srv := bitetest.Start(t, app)
 	send := func() bitetest.Response {
 		return srv.Do(bitetest.Request{

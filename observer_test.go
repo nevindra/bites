@@ -78,13 +78,16 @@ func (r *recorder) none(t *testing.T) {
 }
 
 // observed starts an app with the recorder as its only Observer and a log the test can read.
-func observed(t *testing.T, rec bites.Observer, register func(*bites.App), opts ...bites.Option) (*bitetest.Server, *bitetest.Clock, *logBuf) {
+func observed(t *testing.T, rec bites.Observer, register func(*bites.App), opts ...func(*bites.Options)) (*bitetest.Server, *bitetest.Clock, *logBuf) {
 	t.Helper()
 	lb := &logBuf{}
 	clk := bitetest.NewClock()
-	all := append([]bites.Option{bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil))), bites.WithObserver(rec)}, opts...)
-	app := bites.New(all...)
-	app.Public()
+	o := bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(lb, nil)), Observers: []bites.Observer{rec}}
+	for _, f := range opts {
+		f(&o)
+	}
+	app := bites.New(o)
+
 	register(app)
 	return bitetest.Start(t, app), clk, lb
 }
@@ -93,15 +96,15 @@ func TestObserversStartInTheOrderGivenAndEndInReverseEachWithTheContextItsStartR
 	var mu sync.Mutex
 	var log []string
 	a, b := newRecorder("a", &mu, &log), newRecorder("b", &mu, &log)
-	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithObserver(a, b))
-	app.Public()
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Observers: []bites.Observer{a, b}})
+
 	app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 		mu.Lock()
 		log = append(log, fmt.Sprintf("middleware sees a=%v b=%v", ctx.Value(obsKey("a")), ctx.Value(obsKey("b"))))
 		mu.Unlock()
 		return next.Call(ctx), nil
 	}))
-	app.Get("/users/{id}", func(ctx context.Context, in GetUser) (User, error) {
+	app.Public().Get("/users/{id}", func(ctx context.Context, in GetUser) (User, error) {
 		mu.Lock()
 		log = append(log, fmt.Sprintf("handler sees b=%v", ctx.Value(obsKey("b"))))
 		mu.Unlock()
@@ -126,13 +129,13 @@ func TestTheOutcomeHasTheRoutePatternTheStatusTheBytesAndTheDurationOnTheAppsClo
 	rec := newRecorder("r", &mu, &log)
 	var clk *bitetest.Clock
 	srv, clk, _ := observed(t, rec, func(app *bites.App) {
-		g := app.Group("/v1")
+		g := app.Public().Group("/v1")
 		g.Post("/users/{id}", func(ctx context.Context, in struct {
-			Path struct{ ID int64 }
+			ID   int64 `path:"id"`
 			Body struct{ Name string }
 		}) (User, error) {
 			clk.Advance(250 * time.Millisecond)
-			return User{ID: in.Path.ID, Name: in.Body.Name}, nil
+			return User{ID: in.ID, Name: in.Body.Name}, nil
 		})
 	})
 	body := `{"name":"ada"}`
@@ -148,7 +151,7 @@ func TestA404AndA405AreObservedWithAnEmptyRoute(t *testing.T) {
 	var mu sync.Mutex
 	var log []string
 	rec := newRecorder("r", &mu, &log)
-	srv, _, _ := observed(t, rec, func(app *bites.App) { app.Get("/users/{id}", getUser) })
+	srv, _, _ := observed(t, rec, func(app *bites.App) { app.Public().Get("/users/{id}", getUser) })
 	srv.Do(req("GET", "/nope"))
 	if o := rec.outcome(t); o.Route != "" || o.Status != 404 {
 		t.Fatalf("%+v", o)
@@ -164,7 +167,7 @@ func TestAStreamIsObservedWhenItEndsWithTheBytesItSent(t *testing.T) {
 	var log []string
 	rec := newRecorder("r", &mu, &log)
 	srv, _, _ := observed(t, rec, func(app *bites.App) {
-		app.Get("/s", func(context.Context, Empty) (bites.Stream, error) {
+		app.Public().Get("/s", func(context.Context, Empty) (bites.Stream, error) {
 			return bites.Stream{Write: func(_ context.Context, w *bites.StreamWriter) error {
 				w.Write([]byte("hello "))
 				w.Flush()
@@ -185,7 +188,7 @@ func TestAPanicInTheHandlerIsObservedAsPanickedWithThe500(t *testing.T) {
 	var log []string
 	rec := newRecorder("r", &mu, &log)
 	srv, _, _ := observed(t, rec, func(app *bites.App) {
-		app.Get("/boom", func(context.Context, Empty) (Empty, error) { panic("boom") })
+		app.Public().Get("/boom", func(context.Context, Empty) (Empty, error) { panic("boom") })
 	})
 	r := srv.Do(req("GET", "/boom"))
 	o := rec.outcome(t)
@@ -200,9 +203,9 @@ func TestAPanicInAnObserversStartIsTheRequestsPanicAndTheObserversBeforeItStillE
 	a, b, c := newRecorder("a", &mu, &log), newRecorder("b", &mu, &log), newRecorder("c", &mu, &log)
 	b.panicStart = true
 	lb := &logBuf{}
-	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil))), bites.WithObserver(a, b, c))
-	app.Public()
-	app.Get("/users/{id}", getUser)
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(lb, nil)), Observers: []bites.Observer{a, b, c}})
+
+	app.Public().Get("/users/{id}", getUser)
 	srv := bitetest.Start(t, app)
 	if r := srv.Do(req("GET", "/users/1")); r.Status != 500 {
 		t.Fatalf("status %d", r.Status)
@@ -223,9 +226,9 @@ func TestAPanicInAnObserversEndIsLoggedTheOthersStillEndAndTheConnectionCloses(t
 	a, b := newRecorder("a", &mu, &log), newRecorder("b", &mu, &log)
 	b.panicEnd = true
 	lb := &logBuf{}
-	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil))), bites.WithObserver(a, b))
-	app.Public()
-	app.Get("/users/{id}", getUser)
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(lb, nil)), Observers: []bites.Observer{a, b}})
+
+	app.Public().Get("/users/{id}", getUser)
 	srv := bitetest.Start(t, app)
 	c := srv.Dial("203.0.113.9:1")
 	defer c.Close()
@@ -252,7 +255,7 @@ func TestAClientThatLeavesMidHandlerIsObservedAsAbandonedWithNothingWritten(t *t
 	rec := newRecorder("r", &mu, &log)
 	started := make(chan struct{})
 	srv, _, _ := observed(t, rec, func(app *bites.App) {
-		app.Get("/slow", func(ctx context.Context, _ Empty) (Empty, error) {
+		app.Public().Get("/slow", func(ctx context.Context, _ Empty) (Empty, error) {
 			close(started)
 			<-ctx.Done()
 			return Empty{}, ctx.Err()
@@ -273,7 +276,7 @@ func TestTimeoutIsObservedWithThe503ItAnswered(t *testing.T) {
 	rec := newRecorder("r", &mu, &log)
 	var clk *bitetest.Clock
 	srv, clk, _ := observed(t, rec, func(app *bites.App) {
-		app.Get("/slow", func(ctx context.Context, _ Empty) (Empty, error) {
+		app.Public().Get("/slow", func(ctx context.Context, _ Empty) (Empty, error) {
 			clk.Advance(2 * time.Second)
 			<-ctx.Done()
 			return Empty{}, nil
@@ -290,7 +293,7 @@ func TestAWebSocketUpgradeIsObservedAtThe101(t *testing.T) {
 	var log []string
 	rec := newRecorder("r", &mu, &log)
 	e := newRoom()
-	srv, _, _ := observed(t, rec, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) })
+	srv, _, _ := observed(t, rec, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
 	w := memWS(t, srv, "/rooms/1")
 	o := rec.outcome(t)
 	if o.Status != 101 || !o.Upgraded || o.Route != "/rooms/{id}" {
@@ -305,7 +308,7 @@ func TestAHeadTheEngineRefusesBeforeParsingIsNotObserved(t *testing.T) {
 	var mu sync.Mutex
 	var log []string
 	rec := newRecorder("r", &mu, &log)
-	srv, _, _ := observed(t, rec, func(app *bites.App) { app.Get("/users/{id}", getUser) })
+	srv, _, _ := observed(t, rec, func(app *bites.App) { app.Public().Get("/users/{id}", getUser) })
 	c := srv.Dial("203.0.113.9:1")
 	defer c.Close()
 	fmt.Fprint(c, "NOT HTTP AT ALL\r\n\r\n")
@@ -321,7 +324,7 @@ func TestTheRequestAnObserverKeptAnswersZeroValuesOnceEndHasReturned(t *testing.
 	rec := newRecorder("r", &mu, &log)
 	srv, _, _ := observed(t, rec, func(app *bites.App) {
 		app.Use(bites.RequestID())
-		app.Get("/users/{id}", getUser)
+		app.Public().Get("/users/{id}", getUser)
 	})
 	srv.Do(bitetestWith("/users/1", "X-Request-ID", "req-1"))
 	rec.outcome(t)
@@ -337,7 +340,7 @@ func TestAnObserverReadsTheRequestIDAMiddlewareSetAtEnd(t *testing.T) {
 	obs := endFunc(func(_ context.Context, req bites.Request, _ bites.Outcome) { got <- req.RequestID() })
 	srv, _, _ := observed(t, obs, func(app *bites.App) {
 		app.Use(bites.RequestID())
-		app.Get("/users/{id}", getUser)
+		app.Public().Get("/users/{id}", getUser)
 	})
 	srv.Do(bitetestWith("/users/1", "X-Request-ID", "req-7"))
 	select {
@@ -374,7 +377,7 @@ func TestAReturnedErrorReachesEndAsErrWithErrorsAsIntact(t *testing.T) {
 	var log []string
 	rec := newRecorder("r", &mu, &log)
 	srv, _, _ := observed(t, rec, func(app *bites.App) {
-		app.Get("/x", func(context.Context, Empty) (Empty, error) {
+		app.Public().Get("/x", func(context.Context, Empty) (Empty, error) {
 			return Empty{}, fmt.Errorf("closing: %w", &ledgerError{Account: "42"})
 		})
 	})
@@ -391,7 +394,7 @@ func TestAHasStatus4xxErrorReachesEndAsErr(t *testing.T) {
 	var log []string
 	rec := newRecorder("r", &mu, &log)
 	srv, _, _ := observed(t, rec, func(app *bites.App) {
-		app.Get("/x", func(context.Context, Empty) (Empty, error) { return Empty{}, notFoundError{} })
+		app.Public().Get("/x", func(context.Context, Empty) (Empty, error) { return Empty{}, notFoundError{} })
 	})
 	r := srv.Do(req("GET", "/x"))
 	o := rec.outcome(t)
@@ -408,7 +411,7 @@ func TestAMiddlewaresErrorReachesEndAsErr(t *testing.T) {
 		app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			return bites.Response{}, &ledgerError{Account: "m"}
 		}))
-		app.Get("/x", func(context.Context, Empty) (Empty, error) { return Empty{}, nil })
+		app.Public().Get("/x", func(context.Context, Empty) (Empty, error) { return Empty{}, nil })
 	})
 	srv.Do(req("GET", "/x"))
 	o := rec.outcome(t)
@@ -422,7 +425,11 @@ func TestADecodingErrorThe400IsNotAnErr(t *testing.T) {
 	var log []string
 	rec := newRecorder("r", &mu, &log)
 	srv, _, _ := observed(t, rec, func(app *bites.App) {
-		app.Get("/n/{id}", func(context.Context, struct{ Path struct{ ID int64 } }) (Empty, error) { return Empty{}, nil })
+		app.Public().Get("/n/{id}", func(context.Context, struct {
+			ID int64 `path:"id"`
+		}) (Empty, error) {
+			return Empty{}, nil
+		})
 	})
 	r := srv.Do(req("GET", "/n/abc"))
 	o := rec.outcome(t)
@@ -444,7 +451,7 @@ func TestAMiddlewareThatReplacesAnErrorsAnswerWithASuccessLeavesErrNil(t *testin
 			}
 			return res, nil
 		}))
-		app.Get("/x", func(context.Context, Empty) (Empty, error) { return Empty{}, &ledgerError{Account: "s"} })
+		app.Public().Get("/x", func(context.Context, Empty) (Empty, error) { return Empty{}, &ledgerError{Account: "s"} })
 	})
 	r := srv.Do(req("GET", "/x"))
 	o := rec.outcome(t)
@@ -458,7 +465,7 @@ func TestASuccessfulRequestLeavesErrPanicAndStackZero(t *testing.T) {
 	var log []string
 	rec := newRecorder("r", &mu, &log)
 	srv, _, _ := observed(t, rec, func(app *bites.App) {
-		app.Get("/ok", func(context.Context, Empty) (Empty, error) { return Empty{}, nil })
+		app.Public().Get("/ok", func(context.Context, Empty) (Empty, error) { return Empty{}, nil })
 	})
 	srv.Do(req("GET", "/ok"))
 	o := rec.outcome(t)
@@ -473,7 +480,7 @@ func TestAPanicInAHandlerGivesPanicAndAStackNamingTheFunction(t *testing.T) {
 	var mu sync.Mutex
 	var log []string
 	rec := newRecorder("r", &mu, &log)
-	srv, _, _ := observed(t, rec, func(app *bites.App) { app.Get("/boom", panickingHandler) })
+	srv, _, _ := observed(t, rec, func(app *bites.App) { app.Public().Get("/boom", panickingHandler) })
 	srv.Do(req("GET", "/boom"))
 	o := rec.outcome(t)
 	if !o.Panicked || o.Panic != "boom" || o.Err != nil || !strings.Contains(string(o.Stack), "panickingHandler") {
@@ -491,7 +498,7 @@ func TestAPanicInAMiddlewareGivesPanicAndAStackNamingTheFunction(t *testing.T) {
 	rec := newRecorder("r", &mu, &log)
 	srv, _, _ := observed(t, rec, func(app *bites.App) {
 		app.Use(bites.MiddlewareFunc(panickingMiddleware))
-		app.Get("/x", func(context.Context, Empty) (Empty, error) { return Empty{}, nil })
+		app.Public().Get("/x", func(context.Context, Empty) (Empty, error) { return Empty{}, nil })
 	})
 	srv.Do(req("GET", "/x"))
 	o := rec.outcome(t)
@@ -511,7 +518,7 @@ func TestAPanicInAStreamFunctionGivesPanicAndAStackNamingTheFunction(t *testing.
 	var log []string
 	rec := newRecorder("r", &mu, &log)
 	srv, _, _ := observed(t, rec, func(app *bites.App) {
-		app.Get("/s", func(context.Context, Empty) (bites.Stream, error) { return bites.Stream{Write: panickingStream}, nil })
+		app.Public().Get("/s", func(context.Context, Empty) (bites.Stream, error) { return bites.Stream{Write: panickingStream}, nil })
 	})
 	cutGet(t, srv, "/s")
 	o := rec.outcome(t)
@@ -525,7 +532,7 @@ func TestAPanicNilArrivesAsARuntimePanicNilError(t *testing.T) {
 	var log []string
 	rec := newRecorder("r", &mu, &log)
 	srv, _, _ := observed(t, rec, func(app *bites.App) {
-		app.Get("/x", func(context.Context, Empty) (Empty, error) { panic(nil) })
+		app.Public().Get("/x", func(context.Context, Empty) (Empty, error) { panic(nil) })
 	})
 	srv.Do(req("GET", "/x"))
 	o := rec.outcome(t)
@@ -539,7 +546,7 @@ func TestAStreamFunctionsErrorAfterTheFirstByteReachesEndAsErr(t *testing.T) {
 	var log []string
 	rec := newRecorder("r", &mu, &log)
 	srv, _, _ := observed(t, rec, func(app *bites.App) {
-		app.Get("/s", func(context.Context, Empty) (bites.Stream, error) {
+		app.Public().Get("/s", func(context.Context, Empty) (bites.Stream, error) {
 			return bites.Stream{Write: func(_ context.Context, w *bites.StreamWriter) error {
 				w.Write([]byte("partial"))
 				w.Flush()

@@ -36,9 +36,6 @@ import (
 	"github.com/nevindra/bites/internal/wire"
 )
 
-// ErrServerClosed is what Serve and Listen return after Shutdown or Close.
-var ErrServerClosed = engine.ErrServerClosed
-
 // Limits are the limits of ADR 0024 that the app has so far. A zero field takes the default in
 // its comment. The per-route ones (MaxBody, BodyTimeout) are also options of a route or a group.
 // The WebSocket limits are the last group (ADR 0037, ADR 0039, ADR 0046).
@@ -98,10 +95,10 @@ type Limits struct {
 // check panics with a RegistrationError for a negative field (ADR 0024, ADR 0007): zero takes
 // the default, and no value switches a limit off, so a -1 read from a config as "unlimited" is
 // a mistake to stop at boot, not to replace silently.
-func (l Limits) check() {
+func (l Limits) check(where string) {
 	neg := func(name string, bad bool, value any, unit, def string) {
 		if bad {
-			panic(&RegistrationError{msg: fmt.Sprintf("WithLimits: Limits.%s is %v, which is not a limit: a limit cannot be switched off, so give a positive %s, or zero for the default of %s\n\tregistered at %s", name, value, unit, def, callerWhere())})
+			panic(&RegistrationError{msg: fmt.Sprintf("Options.Limits: Limits.%s is %v, which is not a limit: a limit cannot be switched off, so give a positive %s, or zero for the default of %s\n\tregistered at %s", name, value, unit, def, where)})
 		}
 	}
 	neg("MaxHead", l.MaxHead < 0, l.MaxHead, "number of bytes", "8 KiB")
@@ -126,7 +123,7 @@ func (l Limits) check() {
 	neg("UploadMemory", l.UploadMemory < 0, l.UploadMemory, "number of bytes", "32 MiB")
 	if l.UploadDir != "" {
 		if err := checkUploadDir(l.UploadDir); err != nil {
-			panic(&RegistrationError{msg: fmt.Sprintf("WithLimits: Limits.UploadDir is %q, which cannot hold an upload: %v; it is where a file too large for memory waits while a handler runs, so give a directory that exists and the process can write, or leave it empty for os.TempDir()\n\tregistered at %s", l.UploadDir, err, callerWhere())})
+			panic(&RegistrationError{msg: fmt.Sprintf("Options.Limits: Limits.UploadDir is %q, which cannot hold an upload: %v; it is where a file too large for memory waits while a handler runs, so give a directory that exists and the process can write, or leave it empty for os.TempDir()\n\tregistered at %s", l.UploadDir, err, where)})
 		}
 	}
 }
@@ -199,71 +196,164 @@ func (l Limits) withDefaults() Limits {
 	return l
 }
 
-// Option configures an App (ADR 0026): everything is set on the instance, nothing is global.
-type Option func(*App)
+// Options are the settings of an App (ADR 0026), given to New: everything is set on the
+// instance, nothing is global. A zero field is the safe default its comment names, and the
+// start-up log says, line by line, which settings are the defaults and which were given. A value
+// that cannot work panics in New with the line of the call.
+type Options struct {
+	// Logger is where the start-up settings, handler errors and recovered panics go. Nil is
+	// slog.Default().
+	Logger *slog.Logger
 
-// WithLogger sets the logger for the start-up settings, handler errors and recovered panics.
-// The default is slog.Default().
-func WithLogger(l *slog.Logger) Option { return func(a *App) { a.log = l; a.custom["logger"] = true } }
+	// Clock is what the app measures its timeouts, its Tasks and bites.Now(ctx) on, so a test
+	// moves time instead of waiting for it (ADR 0027). Nil is the real clock.
+	Clock Clock
 
-// WithNaming sets the one naming policy of the app (ADR 0011). The default is SnakeCase.
-func WithNaming(p NamingPolicy) Option {
-	return func(a *App) { a.naming = wire.Policy(p); a.custom["naming"] = true }
+	// Limits are the limits of ADR 0024; a zero field is its default, and a negative one panics,
+	// because no limit can be switched off.
+	Limits Limits
+
+	// TrustedProxies names the proxies in front of the app (ADR 0025). The zero value trusts no
+	// proxy: Request.ClientAddr is the peer's address.
+	TrustedProxies TrustedProxies
+
+	// Health is the liveness and readiness paths (ADR 0052). The zero value serves "/livez" and
+	// "/readyz"; Health{Off: true} serves neither.
+	Health Health
+
+	// Naming is the one naming policy of the app: the wire names of untagged Body and Form
+	// members (ADR 0011). Nil is SnakeCase.
+	Naming NamingPolicy
+
+	// Compression turns response compression on with the encoders it lists (ADR 0031, ADR 0061).
+	// Nil is off, because the reference workload usually sits behind a balancer that compresses;
+	// &Compression{} is gzip for a body of 1 KiB or more.
+	Compression *Compression
+
+	// Decompression is the codings every route that reads a JSON, Raw or []byte Body or a
+	// urlencoded Form decodes a request body from (Decompress for every route); a route's own
+	// Decompress replaces it. Nil, or empty, decodes none: a coded body is a 415.
+	Decompression []Decoder
+
+	// Observers are called at the start and the end of every request, Start in the order given
+	// and End in reverse (ADR 0051). A nil Observer panics.
+	Observers []Observer
+
+	// ErrorMapper turns an error of a type the application does not own, and so cannot give an
+	// HTTPError method (pgx.ErrNoRows), into the answer it stands for (ADR 0049); it returns nil
+	// for an error it does not know. It is asked only for an error whose chain has no *StatusError
+	// and no HasStatus, for every error that is answered: a handler's, a Provider's, a
+	// middleware's, a stream's and a WebSocket upgrade's. A mapped 4xx is not logged; a mapped 5xx
+	// is, at Error with the original error. A status below 400 or above 599 is a logged 500, and a
+	// panic in it is logged and answered as an unmapped error. Nil maps nothing.
+	ErrorMapper func(error) *StatusError
+
+	// TraceContext is how W3C trace context is read (ADR 0059). The zero value reads none.
+	TraceContext TraceContext
+
+	// WebSocketOrigins are the origins every WebSocket route accepts besides its own host
+	// (ADR 0046); a route's AllowOrigins replaces them for it. AnyWebSocketOrigin accepts every
+	// origin, and is refused beside a list. Both zero accept the route's own host only.
+	WebSocketOrigins   []string
+	AnyWebSocketOrigin bool
+
+	// WebSocketCompression offers permessage-deflate to every client that asks for it (ADR 0040).
+	// Nil is off.
+	WebSocketCompression *WebSocketCompression
+
+	// RejectUnknownQueryKeys makes every route answer a 400 for a query key its Input does not
+	// name, located query.<key> (ADR 0015). False ignores such a key, so a misspelled filter
+	// (?knid=government) returns every row and looks exactly like one that worked; a route's
+	// RejectUnknownQueryKeys and AcceptUnknownQueryKeys decide for it.
+	RejectUnknownQueryKeys bool
+
+	// Types says how a type of another package is read and described: TextFormat for a type with
+	// a text form (another package's uuid), JSONSchemaOf for one that writes its own JSON (pgx's
+	// pgtype.Timestamptz). A type given twice, or one the core already knows, panics.
+	Types []TypeInfo
+
+	// ShutdownGrace is how long the drain may take once the context given to ListenAndServe or
+	// Serve is done, the ShutdownDelay and the Components' stops included (ADR 0029). Zero is 25
+	// s, under the 30 s Kubernetes waits before it kills; it must be at least twice ShutdownDelay.
+	ShutdownGrace time.Duration
+
+	// ShutdownDelay is how long readiness fails and serving goes on, the listener open, before it
+	// closes (ADR 0052): a balancer learns of a deploy late. Zero is no delay; set it to about the
+	// balancer's lag behind one.
+	ShutdownDelay time.Duration
+
+	// ComponentTimeout is the longest a Component's Migrate, Check or start may take, and a stop
+	// called with a context already done (ADR 0079). Zero is 30 s.
+	ComponentTimeout time.Duration
+
+	// GoAwaySpread is the longest window over which the drain spreads the Close 1001 it sends
+	// every open WebSocket, so the clients do not all reconnect in the same moment (ADR 0029). Zero
+	// is 3 s.
+	GoAwaySpread time.Duration
+
+	// NoParking keeps every idle connection on a goroutine of its own (ADR 0005). False, the
+	// default, parks a connection idle for 100 ms on the engine's epoll, which takes about 2 KB
+	// off every idle connection.
+	NoParking bool
 }
 
-// WithTextFormat registers a type from outside this module, such as another uuid package's, as
-// text with an OpenAPI format (ADR 0042). T must be a type whose pointer has UnmarshalText and
-// whose value or pointer has MarshalText. The type is then read from a Path, Query, Header or
-// Cookie, and from a JSON body, with its own UnmarshalText; it is written with its own MarshalText;
-// the API document says `type: string` with the format given; and a value that does not decode is
-// told the format's sentence ("expected a UUID" for "uuid") instead of "expected a valid value".
-// A type the core already knows (time.Time, the standard library's uuid.UUID, Date, ULID) cannot be
-// registered, and neither can a type twice with two formats. Anything wrong is a panic from New
-// naming the line that registered the type.
-func WithTextFormat[T any](format string) Option {
+// TypeInfo is one entry of Options.Types: how a type of another package is read, written and
+// described. Make one with TextFormat or JSONSchemaOf; the zero TypeInfo panics in New.
+type TypeInfo struct {
+	apply func(a *App)
+}
+
+// TextFormat registers T, a type from outside this module such as another uuid package's, as
+// text with an OpenAPI format (ADR 0042). *T must have UnmarshalText and T or *T MarshalText. The
+// type is then read from a path, query, header or cookie field and from a JSON body with its own
+// UnmarshalText, written with its own MarshalText, described as `type: string` with the format,
+// and a value that does not decode is told the format's sentence ("expected a UUID" for "uuid").
+// A type the core already knows (time.Time, the standard library's uuid.UUID, Date, ULID) cannot
+// be registered, and neither can a type twice with two formats; New panics, naming this call.
+func TextFormat[T any](format string) TypeInfo {
 	where := callerWhere()
 	t := reflect.TypeFor[T]()
-	return func(a *App) {
+	return TypeInfo{apply: func(a *App) {
 		if _, ok := a.jsonSchemas[t]; ok {
-			panic(&RegistrationError{msg: "WithTextFormat[" + typeLabel(t) + "]: it is already registered with WithJSONSchema, and a type is described one way\n\tregistered at " + where})
+			panic(&RegistrationError{msg: "TextFormat[" + typeLabel(t) + "]: it is already registered with JSONSchemaOf, and a type is described one way\n\tregistered at " + where})
 		}
 		if err := checkTextFormat(t, format, a.formats); err != nil {
-			panic(&RegistrationError{msg: "WithTextFormat[" + typeLabel(t) + "]: " + err.Error() + "\n\tregistered at " + where})
+			panic(&RegistrationError{msg: "TextFormat[" + typeLabel(t) + "]: " + err.Error() + "\n\tregistered at " + where})
 		}
 		if a.formats == nil {
 			a.formats = wire.Formats{}
 		}
 		a.formats[t] = format
 		a.custom["textFormat"] = true
-	}
+	}}
 }
 
-// WithJSONSchema registers the schema of a type that encodes or decodes itself through its own
+// JSONSchemaOf registers the schema of T, a type that encodes or decodes itself through its own
 // JSON methods, such as pgx's pgtype.Timestamptz, which the codec delegates to and the API
 // document cannot look inside (ADR 0076). T, or *T, must have MarshalJSON, UnmarshalJSON or the
-// json/v2 equivalents; a type with text methods alone is WithTextFormat's. The schema is then
-// stated wherever T appears: an Input Body, an Output, a list, a map, an Opt or a Null. Without
-// a registration such a field is refused when the route is registered, because the document
-// would say {} and a generated client would say unknown. json.RawMessage and jsontext.Value
-// are free-form by name and need none; any other type that is free-form says so with
-// JSONSchema{Type: "any"}. Anything wrong is a panic from New naming the line that registered
-// the type. A type of the app's own states its schema by a method instead, func() JSONSchema named
-// JSONSchema, which is read once at Registration on a zero value; a type is described one way, so
-// a type with the method that is also registered here is refused.
-func WithJSONSchema[T any](s JSONSchema) Option {
+// json/v2 equivalents; a type with text methods alone is TextFormat's. The schema is then stated
+// wherever T appears. Without a registration such a field is refused at Check, because the
+// document would say {}. json.RawMessage and jsontext.Value are free-form by name and need none.
+// A type of the app's own states its schema by a method instead, func() JSONSchema named
+// JSONSchema; a type with the method that is also registered here is refused. Anything wrong
+// panics in New, naming this call.
+func JSONSchemaOf[T any](s JSONSchema) TypeInfo {
 	where := callerWhere()
 	t := reflect.TypeFor[T]()
-	return func(a *App) {
+	return TypeInfo{apply: func(a *App) {
 		if err := checkJSONSchema(t, s, a); err != nil {
-			panic(&RegistrationError{msg: "WithJSONSchema[" + typeLabel(t) + "]: " + err.Error() + "\n\tregistered at " + where})
+			panic(&RegistrationError{msg: "JSONSchemaOf[" + typeLabel(t) + "]: " + err.Error() + "\n\tregistered at " + where})
 		}
 		if a.jsonSchemas == nil {
 			a.jsonSchemas = wire.JSONSchemas{}
 		}
 		a.jsonSchemas[t] = s.wire()
 		a.custom["jsonSchema"] = true
-	}
+	}}
 }
+
+// option is one setting of Options applied to the app in New, with the checks it panics for.
+type option func(*App)
 
 var builtinJSON = []reflect.Type{reflect.TypeFor[json.RawMessage](), reflect.TypeFor[jsontext.Value]()}
 
@@ -276,7 +366,7 @@ func checkJSONSchema(t reflect.Type, s JSONSchema, a *App) error {
 	case slices.Contains(builtinJSON, t):
 		return errors.New("the core already describes it as free-form JSON, which needs no registration")
 	case !jsoncodec.OwnJSON(t):
-		return errors.New(typeLabel(t) + " has no JSON method, so it is described by its fields and a registration would hide them: if it has a text form, use WithTextFormat")
+		return errors.New(typeLabel(t) + " has no JSON method, so it is described by its fields and a registration would hide them: if it has a text form, use TextFormat")
 	}
 	if err := s.Check(); err != nil {
 		return err
@@ -287,7 +377,7 @@ func checkJSONSchema(t reflect.Type, s JSONSchema, a *App) error {
 		return errors.New("it states its schema through a JSONSchema method, and a type is described one way: drop the method, or this registration")
 	}
 	if _, ok := a.formats[t]; ok {
-		return errors.New("it is already registered with WithTextFormat, and a type is described one way")
+		return errors.New("it is already registered with TextFormat, and a type is described one way")
 	}
 	if prev, ok := a.jsonSchemas[t]; ok && !reflect.DeepEqual(prev, s.wire()) {
 		return errors.New("it is already registered with a different schema")
@@ -322,74 +412,22 @@ func checkTextFormat(t reflect.Type, format string, have wire.Formats) error {
 	return nil
 }
 
-// WithRejectUnknownQueryKeys makes every route answer a 400 for a query key its Query section
-// does not name, located query.<key> (ADR 0015). Without it an unknown key is ignored, so a
-// misspelled filter (?knid=government) returns every row and looks exactly like one that worked.
-// A route without a Query section is held to it too: it takes no query at all. RejectUnknownQueryKeys
-// and AcceptUnknownQueryKeys set it for a group or a route.
-func WithRejectUnknownQueryKeys() Option {
-	return func(a *App) { a.rejectUnknownQuery = true; a.custom["rejectUnknownQuery"] = true }
-}
-
-// WithLimits sets the limits of ADR 0024; a zero field keeps its default, and a negative one
-// makes New panic, because no limit can be switched off.
-func WithLimits(l Limits) Option { return func(a *App) { a.limits = l; a.custom["limits"] = true } }
-
-// WithClock sets the clock the app measures its timeouts on, so a test moves time instead of
-// waiting for it (ADR 0027).
-func WithClock(c Clock) Option { return func(a *App) { a.clk = c; a.custom["clock"] = true } }
-
-// Gzip configures response compression with gzip alone (ADR 0031): WithGzip(Gzip{MinSize}) is
-// WithCompression(Compression{MinSize}). Compression is gzip at BestSpeed, with no level to
-// choose, and it is done by the engine on the finished body; a middleware sees the uncompressed
-// answer.
-type Gzip struct {
-	// MinSize is the smallest body that is compressed, in bytes. Zero is the default of 1 KiB;
-	// a value below 1 KiB makes New panic, because under about 1.2 KiB an answer fits one TCP
-	// segment and compressing it saves bytes and no packets.
-	MinSize int
-}
-
-// WithGzip turns response compression on with gzip alone (ADR 0031): a body of at least MinSize
-// is compressed when the request's Accept-Encoding accepts gzip. It is off without this option or
-// WithCompression, because the reference workload usually sits behind a load balancer that
-// compresses. Giving it twice, giving it with WithCompression, or a MinSize below 1 KiB makes
-// New panic.
-func WithGzip(g Gzip) Option {
-	return func(a *App) {
-		where := callerWhere()
-		if a.compressBy != "" {
-			a.refuseCompressTwice("WithGzip", where, "give one Gzip, because two could say different things")
-		}
-		if g.MinSize != 0 && g.MinSize < engine.CompressFloor {
-			panic(&RegistrationError{msg: fmt.Sprintf("WithGzip: Gzip.MinSize is %d, which is below the floor of %d bytes: under about 1.2 KiB an answer fits one TCP segment, so compressing it saves bytes and no packets; give %d or more, or zero for the default of 1 KiB\n\tregistered at %s", g.MinSize, engine.CompressFloor, engine.CompressFloor, where)})
-		}
-		a.compressBy, a.compressWhere = "WithGzip", where
-		a.compress = Compression{MinSize: g.MinSize, Encoders: []Encoder{GzipEncoder()}}
-		a.custom["compression"] = true
-	}
-}
-
-// WithoutParking keeps every idle connection on a goroutine of its own, as before parking
-// (ADR 0005). By default a connection idle for 100 ms is parked on the engine's epoll and its
-// goroutine ends, which takes about 2 KB off every idle connection; one that is woken pays a
-// goroutine start and an epoll registration. Parking is used only where it can be (Linux, TCP),
-// and this option is the way to compare against it, or to go back should it misbehave.
-func WithoutParking() Option { return func(a *App) { a.noPark = true; a.custom["parking"] = true } }
-
-// App is a set of routes and the server that serves them. The zero value is not usable; call New.
+// App is a set of routes and the server that serves them. Routes are added to a Router from
+// app.Public() or app.Require(policy), so a route that states no policy does not compile
+// (ADR 0102). Check compiles them all and returns every mistake; ListenAndServe and Serve call it
+// and serve until their context is done. The zero value is not usable; call New.
 type App struct {
 	log          *slog.Logger
 	naming       wire.Policy
-	formats      wire.Formats         // WithTextFormat (ADR 0042)
-	jsonSchemas  wire.JSONSchemas     // WithJSONSchema (ADR 0076)
-	decoders     []Decoder            // WithDecompression: the codings a request body may arrive in
-	wsDeflate    engine.WSDeflate     // WithWebSocketCompression: permessage-deflate, off when zero
+	formats      wire.Formats         // Options.Types, TextFormat (ADR 0042)
+	jsonSchemas  wire.JSONSchemas     // Options.Types, JSONSchemaOf (ADR 0076)
+	decoders     []Decoder            // Options.Decompression: the codings a request body may arrive in
+	wsDeflate    engine.WSDeflate     // Options.WebSocketCompression: permessage-deflate, off when zero
 	memberPlans  sync.Map             // reflect.Type -> *memberPlan: how the members of a status error are written (ADR 0088)
 	statedErrors map[statedError]bool // the (status, type) pairs a route states with ErrorStatus[T]
 	testPlans    sync.Map             // reflect.Type -> *jsoncodec.Decoder: the plans bitetest reads answers with, nil for a type with none
 
-	rejectUnknownQuery bool // WithRejectUnknownQueryKeys
+	rejectUnknownQuery bool // Options.RejectUnknownQueryKeys
 	limits             Limits
 	uploads            []uploadRoute // the Upload and multipart Form routes, for the start-up log
 	uploadMem          atomic.Int64  // file bytes every multipart Form request holds in memory now (Limits.UploadMemory)
@@ -428,43 +466,63 @@ type App struct {
 	routeRoom, room int
 	runs            sync.Pool // *chainRun, for the requests that have middleware or Providers
 
-	provOpts []RouteOption // App.Provide, in order: the enclosing scope of every route (ADR 0023)
-	sealed   string        // the app's first route or group, and where; "" until then
-	builtin  string        // the first OpenAPI or ServeMetrics route, and where; UseEach must come before it (ADR 0048)
+	provOpts  []RouteOption  // App.Provide and App.UseEach, in order: the enclosing scope of every route (ADR 0023)
+	provDefs  []*providerDef // the Providers of App.Provide, for Check's log of a Router's replacement
+	pending   []pendingRoute // the routes the Routers recorded, compiled by Check (guarded by mu)
+	checked   atomic.Bool    // Check has begun: a route or a scope added now is refused
+	inEach    atomic.Int32   // a UseEach function is running, inside Check: Routes lists what is compiled
+	checkMu   sync.Mutex     // one Check at a time
+	checkDone bool           // Check has returned (checkMu)
+	checkErr  error          // what it returned (checkMu)
 
-	compressBy    string      // "WithGzip" or "WithCompression", whichever was given; "" for none
+	compressBy    string      // "Options.Compression" when it was given; "" for none
 	compress      Compression // what it was given, its Encoders filled in (ADR 0031, ADR 0061)
 	compressWhere string      // where, for the refusal of a second one
-	noPark        bool        // WithoutParking was given
+	noPark        bool        // Options.NoParking
 
 	statics []*staticRoute // App.Static and Group.Static, prepared when serving starts (ADR 0065)
-	proxies *proxyPolicy   // WithTrustedProxies (ADR 0025); nil when no proxy is trusted
+	proxies *proxyPolicy   // Options.TrustedProxies (ADR 0025); nil when no proxy is trusted
 
-	origin      *originPolicy // WithAllowOrigins and WithAllowAnyOrigin: the Origins every WebSocket route allows besides its own host (ADR 0046)
-	originWhere string        // where WithAllowOrigins was first given, for the refusals that name the app's list (ADR 0057)
+	origin      *originPolicy // Options.WebSocketOrigins and AnyWebSocketOrigin: the Origins every WebSocket route allows besides its own host (ADR 0046)
+	originWhere string        // where they were given, for the refusals that name the app's list (ADR 0057)
 	wsRoutes    int           // the WebSocket routes, for the start-up log
 
-	obs      []Observer // WithObserver, in order (ADR 0051)
+	obs      []Observer // Options.Observers, in order (ADR 0051)
 	obsWhere string     // where it was given, for the refusal of a second one
 
-	health     health               // WithHealth, WithShutdownDelay and SetReady (ADR 0052)
+	health     health               // Options.Health and ShutdownDelay, and the Components' readiness (ADR 0052)
 	drains     drainSet             // the concurrency limiters this app has served a request through, told of Shutdown (ADR 0091)
 	limitNames map[string]limitSeen // the limiters given to the app, a group or a route, by kind and name (ADR 0055)
 
-	life lifecycle // App.Service and WithServiceTimeout (ADR 0079)
+	life  lifecycle     // App.Manage and Options.ComponentTimeout (ADR 0079)
+	grace time.Duration // Options.ShutdownGrace, its default filled in (ADR 0029)
 
-	goAwaySpread time.Duration // WithGoAwaySpread (ADR 0029); 0 for the engine's default
+	stopMu   sync.Mutex
+	stopping bool  // the drain has begun, by a context that ended or a Component that failed
+	stopErr  error // why the app stopped, when it was not a context: a Component's failure, or the drain's error
+
+	goAwaySpread time.Duration // Options.GoAwaySpread (ADR 0029); 0 for the engine's default
 	goAwayWhere  string        // where it was given, for the refusal of a second one
 
-	errMappers []func(error) *StatusError // WithErrorMapper, in order (ADR 0049)
+	errMappers []func(error) *StatusError // Options.ErrorMapper (ADR 0049)
 
-	traceOn    bool // WithTraceContext (ADR 0059)
+	traceOn    bool // Options.TraceContext (ADR 0059)
 	traceBegin bool // TraceContext.Begin
 	traceWhere string
 }
 
-// New returns an App with no routes.
-func New(opts ...Option) *App {
+// New returns an App with no routes, set by opts: zero or one Options, two panic. The app serves
+// "/livez" and "/readyz" unless Options.Health says otherwise. A setting that cannot work panics,
+// naming the line of the call (ADR 0007).
+func New(opts ...Options) *App {
+	where := callerWhere()
+	if len(opts) > 1 {
+		panic(&RegistrationError{msg: fmt.Sprintf("New: %d Options are given: give one bites.Options holding every setting\n\tregistered at %s", len(opts), where)})
+	}
+	var o Options
+	if len(opts) == 1 {
+		o = opts[0]
+	}
 	a := &App{
 		naming:  SnakeCase,
 		custom:  map[string]bool{},
@@ -472,8 +530,8 @@ func New(opts ...Option) *App {
 		methods: map[string]bool{},
 		stopped: make(chan struct{}),
 	}
-	for _, o := range opts {
-		o(a)
+	for _, apply := range o.settings(where) {
+		apply(a)
 	}
 	if a.log == nil {
 		a.log = slog.Default()
@@ -483,21 +541,119 @@ func New(opts ...Option) *App {
 	}
 	a.info = reqctx.App{Log: a.log, Clock: a.clk, IDs: new(idgen.Gen)}
 	a.runs.New = newRun(a)
-	a.limits.check()
+	a.limits.check(where)
 	a.given = a.limits
 	a.limits = a.limits.withDefaults()
 	return a
 }
 
+// settings are the options o sets, in the order New applies them, each with the checks it makes.
+func (o Options) settings(where string) []option {
+	fail := func(field, format string, args ...any) {
+		panic(&RegistrationError{msg: "Options." + field + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + where})
+	}
+	var out []option
+	add := func(f option) { out = append(out, f) }
+	if o.Logger != nil {
+		add(func(a *App) { a.log = o.Logger; a.custom["logger"] = true })
+	}
+	if o.Naming != nil {
+		add(func(a *App) { a.naming = wire.Policy(o.Naming); a.custom["naming"] = true })
+	}
+	if o.Clock != nil {
+		add(func(a *App) { a.clk = o.Clock; a.custom["clock"] = true })
+	}
+	if o.Limits != (Limits{}) {
+		add(func(a *App) { a.limits = o.Limits; a.custom["limits"] = true })
+	}
+	for i, t := range o.Types {
+		if t.apply == nil {
+			fail("Types", "Types[%d] is the zero TypeInfo: make each with bites.TextFormat or bites.JSONSchemaOf", i)
+		}
+		add(t.apply)
+	}
+	if o.RejectUnknownQueryKeys {
+		add(func(a *App) { a.rejectUnknownQuery = true; a.custom["rejectUnknownQuery"] = true })
+	}
+	if o.Compression != nil {
+		add(withCompression(*o.Compression, where))
+	}
+	if o.NoParking {
+		add(func(a *App) { a.noPark = true; a.custom["parking"] = true })
+	}
+	if o.TrustedProxies.given() {
+		add(withTrustedProxies(o.TrustedProxies, where))
+	}
+	add(withHealth(o.Health, where))
+	if o.ShutdownDelay != 0 {
+		add(withShutdownDelay(o.ShutdownDelay, where))
+	}
+	if len(o.Decompression) > 0 {
+		add(withDecompression(o.Decompression, where))
+	}
+	if o.WebSocketCompression != nil {
+		add(withWebSocketCompression(*o.WebSocketCompression, where))
+	}
+	if len(o.Observers) > 0 {
+		add(withObserver(o.Observers, where))
+	}
+	if o.ErrorMapper != nil {
+		add(func(a *App) { a.errMappers = []func(error) *StatusError{o.ErrorMapper}; a.custom["errorMapper"] = true })
+	}
+	if o.TraceContext.On || o.TraceContext.Begin {
+		add(withTraceContext(o.TraceContext, where))
+	}
+	switch {
+	case o.AnyWebSocketOrigin && len(o.WebSocketOrigins) > 0:
+		fail("AnyWebSocketOrigin", "it is true and WebSocketOrigins lists origins: AnyWebSocketOrigin lets every site in, so the list would mean nothing; keep one")
+	case o.AnyWebSocketOrigin:
+		add(withAllowAnyOrigin(where))
+	case o.WebSocketOrigins != nil:
+		add(withAllowOrigins(o.WebSocketOrigins, where))
+	}
+	if o.GoAwaySpread != 0 {
+		add(withGoAwaySpread(o.GoAwaySpread, where))
+	}
+	if o.ComponentTimeout != 0 {
+		add(withComponentTimeout(o.ComponentTimeout, where))
+	}
+	switch g := o.ShutdownGrace; {
+	case g < 0:
+		fail("ShutdownGrace", "%v is not a time to shut down in: give a positive duration shorter than the orchestrator's kill timeout, such as 25*time.Second under Kubernetes' 30 s, or zero for that default", g)
+	case g > 0 && o.ShutdownDelay > 0 && g < 2*o.ShutdownDelay:
+		fail("ShutdownGrace", "%v is less than twice ShutdownDelay (%v): the delay is bounded by half of the grace, so it would be cut short; give a grace of at least %v plus the time a request needs to finish", g, o.ShutdownDelay, 2*o.ShutdownDelay)
+	case g == 0 && o.ShutdownDelay > 0 && defaultShutdownGrace < 2*o.ShutdownDelay:
+		fail("ShutdownDelay", "%v is more than half of the default ShutdownGrace (%v): the delay is bounded by half of the grace, so it would be cut short; set ShutdownGrace to at least %v plus the time a request needs to finish", o.ShutdownDelay, defaultShutdownGrace, 2*o.ShutdownDelay)
+	}
+	add(func(a *App) {
+		a.grace = o.ShutdownGrace
+		if a.grace == 0 {
+			a.grace = defaultShutdownGrace
+		} else {
+			a.custom["shutdown grace"] = true
+		}
+	})
+	return out
+}
+
+// defaultShutdownGrace is the ShutdownGrace of an app that gives none.
+const defaultShutdownGrace = 25 * time.Second
+
 func init() {
 	servehook.Start = func(app any, ln net.Listener) (func() error, error) {
 		a := app.(*App)
+		if err := a.Check(); err != nil {
+			return nil, err
+		}
 		srv, err := a.bind(ln, false, false)
 		if err != nil {
 			return nil, err
 		}
 		return func() error { return a.serveOn(srv, ln, nil, nil) }, nil
 	}
+	servehook.Shutdown = func(app any, ctx context.Context) error { return app.(*App).shutdown(ctx) }
+	servehook.Close = func(app any) error { return app.(*App).close() }
+	servehook.Clock = func(app any) any { return app.(*App).clk }
 	testcodec.Encode = func(app any, v any) ([]byte, error) {
 		a := app.(*App)
 		rv := reflect.ValueOf(v)
@@ -546,14 +702,11 @@ func init() {
 	}
 }
 
-// Clock is the clock the app was given, or the real one.
-func (a *App) Clock() Clock { return a.clk }
-
-// Now is the time on the clock of the app that ctx's request belongs to (the one WithClock gave,
+// Now is the time on the clock of the app that ctx's request belongs to (the one Options.Clock gave,
 // else the real one), so a Provider, a middleware or a handler that checks a time against the
 // request (a session's absolute lifetime, a token's expiry) moves with the clock a test moves. It
-// works on a context derived from the request's and on one kept after the request ended. On a
-// context that is a Service's life (the ctx of its Start), it is the app's clock too. On any other
+// works on a context derived from the request's and on one kept after the request ended. On the
+// context a Component's Run, Check or Migrate is given, it is the app's clock too. On any other
 // context, or a nil one, it is time.Now().
 func Now(ctx context.Context) time.Time {
 	if clk := ctxClock(ctx); clk != nil {
@@ -704,10 +857,10 @@ func (a *App) unmatched(ex *engine.Exchange, res router.Result, allow string) {
 
 // Use adds app middleware (ADR 0048): it runs before the route is matched, so it sees every
 // request including a 404, a 405 and a CORS preflight. Calls add to the end of the chain, so the
-// first one given is outermost. Unlike a group's Use it may come after routes, because it is
-// read when a request arrives and a late call cannot skip a route. A nil middleware panics, and
-// so do one whose MiddlewareInfo says NotOnApp (bites/idempotency), one whose MiddlewareInfo cannot be kept,
-// and a call after the app started serving.
+// first one given is outermost, wherever the call sits among the routes: it is read when a
+// request arrives, so a late call cannot skip a route. A nil middleware panics, and so do one
+// whose MiddlewareInfo says NotOnApp (bites/idempotency), one whose MiddlewareInfo cannot be kept,
+// and a call after Check.
 func (a *App) Use(mw ...Middleware) {
 	where := callerWhere()
 	for i, m := range mw {
@@ -719,43 +872,44 @@ func (a *App) Use(mw ...Middleware) {
 			panic(&RegistrationError{msg: "app: Use: middleware " + strconv.Itoa(i+1) + " is " + why + "\n\tregistered at " + where})
 		}
 	}
+	a.refuseLate("Use", where)
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.serving {
-		panic(&RegistrationError{msg: "app: Use registered at " + where + " after the app started serving: middleware can be added only before it does"})
-	}
 	if err := a.bindMiddleware(mw, where); err != nil {
 		panic(&RegistrationError{msg: "app: Use: " + err.Error() + "\n\tregistered at " + where})
 	}
 	a.mw = append(a.mw, mw...)
 }
 
-// UseEach adds a function that builds a middleware from each route's RouteInfo, for every route
-// the app registers after it (ADR 0048): build is called once for each, at Registration. The
-// Middleware it returns runs inside every Use middleware of the route, next to the handler; a nil
-// Middleware means none for this route; an error refuses the route and the app panics, which is
-// what makes default-deny a start-up failure. Unlike Use it must come before the app's first
-// route and first group, because it cannot reach a route that exists already: after one it
-// panics, naming the line that sealed the app. A nil function panics. build runs with the
+// counted wraps a UseEach function so that Routes, called from it, knows Check is running on its
+// goroutine and lists the routes compiled so far instead of waiting for Check to end.
+func (a *App) counted(build func(RouteInfo) (Middleware, error)) func(RouteInfo) (Middleware, error) {
+	if build == nil {
+		return nil
+	}
+	return func(ri RouteInfo) (Middleware, error) {
+		a.inEach.Add(1)
+		defer a.inEach.Add(-1)
+		return build(ri)
+	}
+}
+
+// UseEach adds a function that builds a middleware from each route's RouteInfo, for every route of
+// the app (ADR 0048): build is called once for each, when Check compiles the route, whether the
+// route was added before or after this call. The Middleware it returns runs inside every Use
+// middleware of the route, next to the handler; a nil Middleware means none for this route; an
+// error refuses the route, which Check returns. A nil function panics. build runs with the
 // Registration lock held, so it must not register anything.
 func (a *App) UseEach(build func(r RouteInfo) (Middleware, error)) {
 	where := callerWhere()
-	opt := useEachOption(build, where)
+	opt := useEachOption(a.counted(build), where)
 	var scratch routeConfig
 	if err := applyOptions(&scratch, []RouteOption{opt}); err != nil {
 		panic(registrationFailure("app", err, where))
 	}
+	a.refuseLate("UseEach", where)
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.serving {
-		panic(&RegistrationError{msg: "app: UseEach registered at " + where + " after the app started serving: it can be added only before it does"})
-	}
-	if a.sealed != "" {
-		panic(&RegistrationError{msg: "app: UseEach is called after " + a.sealed + " was registered, so it would not reach it: move UseEach above it\n\tregistered at " + where})
-	}
-	if a.builtin != "" {
-		panic(&RegistrationError{msg: "app: UseEach is called after " + a.builtin + " was registered, so it would not reach it: move UseEach above it\n\tregistered at " + where})
-	}
 	a.provOpts = append(a.provOpts[:len(a.provOpts):len(a.provOpts)], opt)
 }
 
@@ -841,10 +995,10 @@ func (a *App) logSettings() {
 	a.formatless.Range(func(k, v any) bool {
 		t := k.(reflect.Type)
 		if t.Name() == "ULID" {
-			a.log.Info("bites: a ULID type of another package is read as text with no format: a value that does not decode is told \"expected a valid value\" and the API document says type string; use bites.ULID, which is read, written and described by the core (ADR 0109), or give the app bites.WithTextFormat["+t.String()+"](\"ulid\") to keep this type", "type", t.PkgPath()+"."+t.Name(), "first", v.(string))
+			a.log.Info("bites: a ULID type of another package is read as text with no format: a value that does not decode is told \"expected a valid value\" and the API document says type string; use bites.ULID, which is read, written and described by the core (ADR 0109), or give the app Options{Types: []bites.TypeInfo{bites.TextFormat["+t.String()+"](\"ulid\")}} to keep this type", "type", t.PkgPath()+"."+t.Name(), "first", v.(string))
 			return true
 		}
-		a.log.Info("bites: a uuid type is read as text with no format: a value that does not decode is told \"expected a valid value\" and the API document says type string; give the app bites.WithTextFormat["+t.String()+"](\"uuid\") for \"expected a UUID\" and format: uuid", "type", t.PkgPath()+"."+t.Name(), "first", v.(string))
+		a.log.Info("bites: a uuid type is read as text with no format: a value that does not decode is told \"expected a valid value\" and the API document says type string; give the app bites.Options{Types: []bites.TypeInfo{bites.TextFormat["+t.String()+"](\"uuid\")}} for \"expected a UUID\" and format: uuid", "type", t.PkgPath()+"."+t.Name(), "first", v.(string))
 		return true
 	})
 	if len(a.life.services) > 0 {
@@ -852,8 +1006,14 @@ func (a *App) logSettings() {
 		for i, e := range a.life.services {
 			names[i] = e.Name
 		}
-		log("services", strings.Join(names, ", "), true)
-		log("service timeout", a.life.wait(), a.custom["service timeout"])
+		log("components", strings.Join(names, ", "), true)
+		log("component timeout", a.life.wait(), a.custom["component timeout"])
+	}
+	log("shutdown grace", a.grace, a.custom["shutdown grace"])
+	if h := &a.health; h.on {
+		log("health paths", h.live+", "+h.ready+" (public)", a.custom["health"])
+	} else {
+		log("health paths", "off", true)
 	}
 	parking := "on"
 	if a.noPark {
@@ -927,49 +1087,6 @@ func (a *App) logSettings() {
 	}
 }
 
-// Listen serves on a TCP address until Shutdown or Close, and returns ErrServerClosed once that
-// call has returned. A main serves with Run, giving it a function that calls Listen.
-// ProxyProtocol among opts makes the listener read a PROXY header from a trusted balancer first
-// (ADR 0058).
-func (a *App) Listen(addr string, opts ...ListenOption) error {
-	px := a.proxyFor("Listen", false, opts)
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return err
-	}
-	return a.serveWith(ln, nil, px)
-}
-
-// ListenUnix serves on a Unix socket at path until Shutdown or Close, and returns
-// ErrServerClosed then (ADR 0068): a proxy on the same machine (nginx, a sidecar) reaches the app
-// without a TCP port. The socket file is made with the permission bits perm (0o660 lets the
-// group of the process connect; connecting needs write permission) and removed when the listener
-// closes. A file left at path by a process that is gone (a socket nothing answers on) is removed
-// first; anything else at path, a socket another process listens on or a file that is not a
-// socket, is an error and is left alone. A perm of zero or with bits beyond 0o777 panics.
-//
-// A Unix connection has no peer address: Request.RemoteAddr is the zero netip.AddrPort, and its
-// peer is a trusted proxy only with TrustedProxies.UnixSockets. ProxyProtocol among opts makes
-// the socket read a PROXY header first, whose client becomes the peer (ADR 0058).
-func (a *App) ListenUnix(path string, perm fs.FileMode, opts ...ListenOption) error {
-	if perm == 0 || perm&^0o777 != 0 {
-		panic(&RegistrationError{msg: fmt.Sprintf("ListenUnix: the permission %v is not a set of permission bits: give the bits of the socket file, such as 0o660 for the owner and its group, which is who may connect\n\tregistered at %s", perm, callerWhere())})
-	}
-	px := a.proxyFor("ListenUnix", true, opts)
-	if err := removeStaleSocket(path); err != nil {
-		return err
-	}
-	ln, err := net.Listen("unix", path)
-	if err != nil {
-		return err
-	}
-	if err := os.Chmod(path, perm); err != nil {
-		ln.Close()
-		return err
-	}
-	return a.serveWith(ln, nil, px)
-}
-
 // removeStaleSocket removes a socket file at path that no process answers on, as a server killed
 // without closing its listener leaves behind. Nothing else is removed.
 func removeStaleSocket(path string) error {
@@ -988,84 +1105,6 @@ func removeStaleSocket(path string) error {
 	return os.Remove(path)
 }
 
-// Serve serves on ln until Shutdown or Close. The listener may be any net.Listener, which is
-// how a test serves the app over memory (ADR 0027). More than one Serve may run on one App, each
-// from its own goroutine, plain and TLS, TCP and Unix together: Shutdown and Close reach every
-// one of them (ADR 0068). Each logs the address it serves on as it starts. ProxyProtocol among
-// opts makes the listener read a PROXY header from a trusted balancer first (ADR 0058).
-func (a *App) Serve(ln net.Listener, opts ...ListenOption) error {
-	return a.serveWith(ln, nil, a.proxyFor("Serve", isUnix(ln), opts))
-}
-
-// serveWith serves one listener, TLS when cfg is set (already checked), with the PROXY protocol
-// when px is set.
-func (a *App) serveWith(ln net.Listener, cfg *tls.Config, px *engine.ProxyProtocol) error {
-	srv, err := a.bind(ln, cfg != nil, px != nil)
-	if err != nil {
-		return err
-	}
-	return a.serveOn(srv, ln, cfg, px)
-}
-
-// bind freezes the app, logs the listener, and runs the services' start phase (ADR 0079): the
-// listener is bound already, and no connection is accepted until every Start has returned. When
-// a Start failed the listener is closed and the wrapped error returned; when Shutdown or Close
-// came first the listener is closed and ErrServerClosed returned once the services have stopped.
-func (a *App) bind(ln net.Listener, tls, proxy bool) (*engine.Server, error) {
-	srv := a.start()
-	a.logListener(ln, tls, proxy)
-	if err := a.beginServices(); err != nil {
-		ln.Close()
-		if err == ErrServerClosed {
-			a.waitStopped()
-			<-a.stopped
-		}
-		return nil, err
-	}
-	return srv, nil
-}
-
-// serveOn accepts on ln until the server closes, then waits for Shutdown or Close to return: the
-// drain and the services' stops are over before Listen returns (ADR 0029, ADR 0079).
-func (a *App) serveOn(srv *engine.Server, ln net.Listener, cfg *tls.Config, px *engine.ProxyProtocol) error {
-	err := srv.ServeWith(ln, cfg, px)
-	if errors.Is(err, engine.ErrServerClosed) {
-		a.waitStopped()
-		<-a.stopped
-		return ErrServerClosed
-	}
-	return err
-}
-
-// ListenTLS is Listen for TLS: it serves HTTPS on a TCP address until Shutdown or Close, and
-// returns ErrServerClosed then. cfg is checked first and a mistake in it panics (see ServeTLS);
-// an error from listening is returned.
-func (a *App) ListenTLS(addr string, cfg *tls.Config, opts ...ListenOption) error {
-	a.checkTLS("ListenTLS", cfg)
-	px := a.proxyFor("ListenTLS", false, opts)
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return err
-	}
-	return a.serveWith(ln, cfg, px)
-}
-
-// ServeTLS is Serve for TLS (ADR 0017): each connection handshakes on its own goroutine within
-// Limits.HandshakeTimeout before its first request, and only HTTP/1.1 is negotiated for traffic.
-// The config is refused with a panic, before anything is served, when it is nil, has no
-// certificate source (Certificates, GetCertificate or GetConfigForClient), offers an application
-// protocol other than "http/1.1" and "acme-tls/1" in NextProtos (h2 above all: the engine would
-// speak HTTP/1 to a client that agreed to h2), offers "acme-tls/1" with only static Certificates,
-// or verifies client certificates (ClientAuth) with no ClientCAs (ADR 0066). A tls-alpn-01
-// challenge on "acme-tls/1" is answered by the handshake and its connection closed. Loading
-// certificate files is the caller's: tls.LoadX509KeyPair returns its error there, and a Certs
-// reloads them while serving (ADR 0067). ProxyProtocol among opts makes the listener read a
-// PROXY header before each handshake (ADR 0058).
-func (a *App) ServeTLS(ln net.Listener, cfg *tls.Config, opts ...ListenOption) error {
-	a.checkTLS("ServeTLS", cfg)
-	return a.serveWith(ln, cfg, a.proxyFor("ServeTLS", isUnix(ln), opts))
-}
-
 // logListener is the start-up line of one listener: the network, the address, whether it is
 // TLS and whether it reads the PROXY protocol, so an app on several listeners says what each one
 // is (ADR 0068, ADR 0058).
@@ -1076,8 +1115,7 @@ func (a *App) logListener(ln net.Listener, tls, proxy bool) {
 
 // checkTLS panics with a RegistrationError for a TLS setup that cannot work (ADR 0007): these are
 // programming mistakes found before the first connection, not I/O.
-func (a *App) checkTLS(fn string, cfg *tls.Config) {
-	where := callerWhere()
+func checkTLS(fn string, cfg *tls.Config, where string) {
 	fail := func(format string, args ...any) {
 		panic(&RegistrationError{msg: fn + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + where})
 	}
@@ -1109,67 +1147,6 @@ func (a *App) checkTLS(fn string, cfg *tls.Config) {
 
 // acmeALPN is the protocol a CA's tls-alpn-01 validation offers (RFC 8737).
 const acmeALPN = "acme-tls/1"
-
-// Shutdown stops accepting, closes idle connections and waits for requests in flight; when ctx
-// ends first the rest are closed and their contexts cancelled (ADR 0029).
-//
-// Readiness (WithHealth) fails from the moment Shutdown is called. With WithShutdownDelay, Shutdown
-// first keeps serving for the delay, the listener open, and only then stops accepting (ADR 0052).
-//
-// With Services (ADR 0079) it first runs their BeforeShutdown functions, in reverse order, and
-// after the drain their Stop functions in reverse order, with ctx. It returns the errors of all
-// of them joined with the server's.
-//
-// Listen, ListenTLS, ListenUnix, Serve and ServeTLS return ErrServerClosed only once Shutdown has
-// returned, the drain and the Stop functions over, so a main that returns when Listen does never
-// cuts them; Run is how a main calls both (ADR 0029).
-func (a *App) Shutdown(ctx context.Context) error {
-	a.health.draining.Store(true)
-	a.mu.Lock()
-	srv := a.srv
-	a.mu.Unlock()
-	if srv == nil {
-		return nil
-	}
-	errs := []error{a.beforeShutdown(ctx)}
-	if a.health.delay > 0 {
-		a.waitDelay(ctx)
-	}
-	a.drains.drain() // the requests still waiting for a slot are sent away to retry elsewhere, after the delay that serves them
-	errs = append(errs, srv.Shutdown(ctx))
-	errs = append(errs, a.stopServices(ctx))
-	a.markStopped()
-	return joinErrors(errs...)
-}
-
-// Close stops accepting and closes every connection at once. A shutdown delay in progress ends.
-// Services are stopped with a context that is already done and no BeforeShutdown is called
-// (ADR 0079); Close returns after their Stop functions have returned or been abandoned.
-func (a *App) Close() error {
-	a.health.closeDelay()
-	a.mu.Lock()
-	srv := a.srv
-	a.mu.Unlock()
-	if srv == nil {
-		return nil
-	}
-	if len(a.life.services) == 0 {
-		err := srv.Close()
-		a.markStopped()
-		return err
-	}
-	a.life.markClosed()
-	wctx, cancel := context.WithTimeout(context.Background(), a.life.wait())
-	a.life.waitStart(wctx)
-	cancel()
-	err := srv.Close()
-	a.life.beforeOnce.Do(func() {})
-	ctx, done := context.WithCancelCause(context.Background())
-	done(ErrServerClosed)
-	err = joinErrors(err, a.stopServices(ctx))
-	a.markStopped()
-	return err
-}
 
 // joinErrors is errors.Join, except that a single error is returned as it is, so a Shutdown whose
 // only failure is the engine's returns ctx.Err() itself.

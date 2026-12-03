@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,7 +40,6 @@ const (
 	dOpt
 	dNull
 	dDelegate
-	dChecked
 	dPtr   // only in an Undescribed plan: null and an absent member are nil
 	dUnion // a struct with a Discriminator method (union.go)
 )
@@ -53,19 +53,18 @@ type dnode struct {
 	bits     int    // int, uint, float: 8, 16, 32 or 64
 	rangeMsg string // int, uint: the out-of-range sentence
 
-	con wire.Constraint // string, int: a constraint type's check (ADR 0021); Kind is ConNone otherwise
+	con wire.Constraint // string, int, float: the field's rule tags (ADR 0021); Kind is ConNone otherwise
 
-	vals    []string // enum
-	enumMsg string
-	delMsg  string // delegate: the sentence for a value its own method refuses
+	vals    []string // enum: the strings of a oneof
+	ivals   []int64  // int: the integers of a oneof, nil without one
+	enumMsg string   // enum, and int with ivals
+	delMsg  string   // delegate: the sentence for a value its own method refuses
 	delRule string
-
-	check func(unsafe.Pointer) error // checked: the type's Check, run after elem decoded
 
 	acceptsNull bool // delegate: json.RawMessage, jsontext.Value and RawJSON take null as a value (ADR 0084)
 
-	items   *wire.Items   // slice: the type's Items and Unique rules (ADR 0021), nil when it has neither
-	members *wire.Members // map: the type's Members bound (ADR 0021), nil when it has none
+	items   *wire.Items   // slice: the field's count and unique rules (ADR 0021), nil when it has neither
+	members *wire.Members // map: the field's count rule (ADR 0021), nil when it has none
 
 	elem   *dnode // slice, array, map, opt, null
 	arrLen int
@@ -91,6 +90,9 @@ type dfield struct {
 	name string
 	off  uintptr
 	node *dnode
+	// readOnly is a member a client may not send (validate:"readonly"): one that is sent is a 400
+	// naming it, and one that is absent is not required.
+	readOnly bool
 }
 
 // Decoder is a compiled decoding plan for one type. It is safe for concurrent use.
@@ -116,6 +118,11 @@ func CompileDecoder(t reflect.Type, o Options) (*Decoder, error) {
 	if err != nil {
 		return nil, err
 	}
+	if o.Rules.Checks() {
+		if n, err = c.ruled(t, o.Rules, typeName(t), false); err != nil {
+			return nil, err
+		}
+	}
 	d := &Decoder{root: n, opt: o}
 	d.required, d.fast = flatFields(n)
 	if o.Undescribed {
@@ -128,18 +135,72 @@ func CompileDecoder(t reflect.Type, o Options) (*Decoder, error) {
 // place an Opt can sit: an Opt elsewhere (a slice element, a map value) would have no
 // "absent" to mean.
 func (c *dcompiler) compile(t reflect.Type, path string, inField bool) (*dnode, error) {
-	n, err := c.compileValue(t, path, inField)
+	return c.compileValue(t, path, inField)
+}
+
+// ruled builds the node of a field of type t that carries the rules r (decisions D1): the node
+// of its type, copied, with r's constraint, enum, count and the rules of its elements set on the
+// copy. The copy is the field's own and never enters the memo, so another field of the same type
+// keeps the type's node; the request path runs the same checks on the same node shape.
+func (c *dcompiler) ruled(t reflect.Type, r *wire.FieldRules, path string, inField bool) (*dnode, error) {
+	base, err := c.compile(t, path, inField)
 	if err != nil {
 		return nil, err
 	}
-	check, err := wire.CheckOf(t)
-	if err != nil {
-		return nil, refusal(path, "%v", err)
+	if !r.Checks() {
+		return base, nil
 	}
-	if check != nil {
-		return &dnode{kind: dChecked, typ: t, elem: n, check: check}, nil
+	n := *base
+	switch n.kind {
+	case dOpt, dNull:
+		inner, err := c.ruled(n.elem.typ, r, path, false)
+		if err != nil {
+			return nil, err
+		}
+		n.elem = inner
+	case dString:
+		if r.Enum != nil {
+			n.kind, n.vals = dEnum, r.Enum
+			n.enumMsg = msgEnumPrefix + strings.Join(r.Enum, ", ")
+		} else if r.Con.Kind != wire.ConNone {
+			n.con = r.Con
+		}
+	case dInt:
+		if r.Enum != nil {
+			n.ivals = wire.IntEnum(r)
+			n.enumMsg = msgEnumPrefix + strings.Join(r.Enum, ", ")
+		}
+		if r.Con.Kind != wire.ConNone {
+			n.con = r.Con
+		}
+	case dFloat:
+		if r.Con.Kind != wire.ConNone {
+			n.con = r.Con
+		}
+	case dSlice, dArray:
+		if r.Items != nil {
+			n.items = r.Items
+		}
+		if r.Elem != nil {
+			el, err := c.ruled(t.Elem(), r.Elem, path+"[]", false)
+			if err != nil {
+				return nil, err
+			}
+			n.elem = el
+		}
+	case dMap:
+		if r.Members != nil {
+			n.members = r.Members
+		}
+		if r.Elem != nil {
+			el, err := c.ruled(t.Elem(), r.Elem, path+"[key]", false)
+			if err != nil {
+				return nil, err
+			}
+			n.elem = el
+		}
 	}
-	return n, nil
+	return &n, nil
 }
 
 func (c *dcompiler) compileValue(t reflect.Type, path string, inField bool) (*dnode, error) {
@@ -180,43 +241,18 @@ func (c *dcompiler) compileValue(t reflect.Type, path string, inField bool) (*dn
 	if t.Kind() == reflect.Interface {
 		return nil, refusal(path, "a field of interface type cannot be decoded")
 	}
+	if err := wire.RuleMethodRefusal(t); err != nil {
+		return nil, refusal(path, "%v", err)
+	}
 	if csv, err := wire.CSVOf(t); err != nil {
 		return nil, refusal(path, "%v", err)
 	} else if csv {
 		return nil, refusal(path, "%s is a comma-separated list, which only a Query or a Header section reads; in JSON a list is an array, so use []%s", wire.PublicName(t), wire.PublicName(t.Elem()))
 	}
-	fr, err := wire.FormatRuleOf(t)
-	if err != nil {
-		return nil, refusal(path, "%v", err)
-	}
-	items, hasItems, err := wire.ItemsOf(t)
-	if err != nil {
-		return nil, refusal(path, "%v", err)
-	}
-	members, hasMembers, err := wire.MembersOf(t)
-	if err != nil {
-		return nil, refusal(path, "%v", err)
-	}
-	pat, err := wire.PatternOf(t)
-	if err != nil {
-		return nil, refusal(path, "%v", err)
-	}
 	if c.opt.opaque(t, Decoding) {
 		return nil, c.opt.opaqueRefusal(path, t, Decoding)
 	}
 	if hasUnmarshaler(t) || isByteSeq(t) {
-		if hasItems {
-			return nil, refusal(path, "%s has %s, but it decodes itself, so its items are not counted", t, wire.ItemsRuleName(items))
-		}
-		if hasMembers {
-			return nil, refusal(path, "%s has a Members method, but it decodes itself, so its members are not counted", t)
-		}
-		if pat != nil {
-			return nil, refusal(path, "%s has a Pattern method, but it decodes itself, so its pattern would not be checked", t)
-		}
-		if fr != nil {
-			return nil, refusal(path, "%s has a Format method naming %q, which the framework checks, but it decodes itself, so its format would not be checked: drop the Format or check in its UnmarshalText", t, fr.Name)
-		}
 		dn := &dnode{kind: dDelegate, typ: t, delMsg: msgValid}
 		if err := checkRawJSON(t, path); err != nil {
 			return nil, err
@@ -277,10 +313,7 @@ func (c *dcompiler) compileValue(t reflect.Type, path string, inField bool) (*dn
 	case reflect.Float32, reflect.Float64:
 		n.kind, n.bits = dFloat, int(t.Size())*8
 	case reflect.String:
-		vals, has, err := valuesOf(t)
-		if err != nil {
-			return nil, refusal(path, "%v", err)
-		}
+		vals, has := wire.EnumOf(t)
 		n.kind = dString
 		if has {
 			n.kind, n.vals = dEnum, vals
@@ -295,12 +328,13 @@ func (c *dcompiler) compileValue(t reflect.Type, path string, inField bool) (*dn
 			return nil, err
 		}
 		for _, sp := range specs {
-			fn, err := c.compile(sp.typ, joinPath(path, goFieldName(sp.goPath)), true)
+			fn, err := c.ruled(sp.typ, &sp.rules, joinPath(path, goFieldName(sp.goPath)), true)
 			if err != nil {
 				delete(c.memo, t)
 				return nil, err
 			}
-			n.fields = append(n.fields, dfield{name: sp.name, off: sp.offset, node: fn})
+			ro := sp.rules.ReadOnly && !c.opt.ServerVariants && !c.opt.Undescribed
+			n.fields = append(n.fields, dfield{name: sp.name, off: sp.offset, node: fn, readOnly: ro})
 		}
 		if len(n.fields) > 8 {
 			n.byName = make(map[string]int, len(n.fields))
@@ -310,9 +344,6 @@ func (c *dcompiler) compileValue(t reflect.Type, path string, inField bool) (*dn
 		}
 	case reflect.Slice, reflect.Array:
 		n.kind = dSlice
-		if hasItems {
-			n.items = &items
-		}
 		if k == reflect.Array {
 			n.kind, n.arrLen = dArray, t.Len()
 			n.arrMsg = fmt.Sprintf("expected an array of %d items", n.arrLen)
@@ -332,9 +363,6 @@ func (c *dcompiler) compileValue(t reflect.Type, path string, inField bool) (*dn
 			return nil, refusal(path, "a map key cannot be %s: a key is not checked against a constraint, so the type would promise what nothing enforces", t.Key())
 		}
 		n.kind = dMap
-		if hasMembers {
-			n.members = &members
-		}
 		c.memo[t] = n
 		en, err := c.compile(t.Elem(), path+"[key]", false)
 		if err != nil {
@@ -689,15 +717,6 @@ func (s *state) value(n *dnode, dst unsafe.Pointer) (bool, error) {
 			*(*unsafe.Pointer)(dst) = p
 		}
 		return ok, err
-	case dChecked:
-		ok, err := s.value(n.elem, dst)
-		if ok {
-			if e := n.check(noescape(dst)); e != nil {
-				s.failRule("", e.Error(), wire.RuleCheck, 0, 0)
-				return false, nil
-			}
-		}
-		return ok, err
 	case dOpt:
 		ok, err := s.value(n.elem, unsafe.Add(dst, n.valOff))
 		if ok {
@@ -864,6 +883,10 @@ func (s *state) number(n *dnode, k jsontext.Kind, dst unsafe.Pointer) (bool, err
 			s.failNum(err, n.rangeMsg, msgInteger)
 			return false, nil
 		}
+		if n.ivals != nil && !slices.Contains(n.ivals, v) {
+			s.failRule("", n.enumMsg, wire.RuleValues, 0, 0)
+			return false, nil
+		}
 		if n.con.Kind != wire.ConNone && !n.con.OKInt(v) {
 			s.failInt(&n.con, v)
 			return false, nil
@@ -980,6 +1003,13 @@ func (s *state) object(n *dnode, k jsontext.Kind, dst unsafe.Pointer) (bool, err
 		}
 		s.seen[base+fi/64] |= 1 << (fi % 64)
 		f := &n.fields[fi]
+		if f.readOnly {
+			s.failRule(f.name, msgReadOnly, wire.RuleReadOnly, 0, 0)
+			if err := s.skip(); err != nil {
+				return false, err
+			}
+			continue
+		}
 		s.path = append(s.path, seg{name: f.name})
 		_, err = s.value(f.node, unsafe.Add(dst, f.off))
 		s.path = s.path[:len(s.path)-1]
@@ -989,7 +1019,7 @@ func (s *state) object(n *dnode, k jsontext.Kind, dst unsafe.Pointer) (bool, err
 	}
 	for i := range n.fields {
 		f := &n.fields[i]
-		if s.seen[base+i/64]&(1<<(i%64)) == 0 && f.node.kind != dOpt && !s.plan.opt.Undescribed {
+		if s.seen[base+i/64]&(1<<(i%64)) == 0 && f.node.kind != dOpt && !f.readOnly && !s.plan.opt.Undescribed {
 			s.failRule(f.name, msgRequired, wire.RuleRequired, 0, 0)
 		}
 	}
@@ -1323,4 +1353,33 @@ func (s *state) union(n *dnode, k jsontext.Kind, dst unsafe.Pointer) (bool, erro
 		*(*bool)(unsafe.Add(dst, vr.flagOff)) = true
 	}
 	return ok, err
+}
+
+// CheckValue decodes raw, the JSON of one value of t that carries the rules r, as a field of a
+// request would be decoded, and returns the first error a client sending it would be told, nil
+// when it is accepted. It runs at Registration, for an example tag (ADR 0020): an example its own
+// rules refuse is refused there rather than written in the document.
+func CheckValue(t reflect.Type, r *wire.FieldRules, raw []byte, o Options) error {
+	o = o.withDefaults()
+	c := &dcompiler{opt: o, memo: map[reflect.Type]*dnode{}}
+	n, err := c.ruled(t, r, typeName(t), true)
+	if err != nil {
+		return err
+	}
+	d := &Decoder{root: n, opt: o}
+	var slab wire.Slab
+	slab.Adopt(raw, len(raw))
+	var errs Errors
+	dst := reflect.New(t)
+	if err := d.decodeTokens(raw, dst.UnsafePointer(), &slab, &errs); err != nil {
+		return err
+	}
+	if len(errs.List) > 0 {
+		e := errs.List[0]
+		if e.Location != "" {
+			return errors.New(e.Location + ": " + e.Message)
+		}
+		return errors.New(e.Message)
+	}
+	return nil
 }

@@ -2,6 +2,7 @@ package limit
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"net"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/internal/clock"
 	"github.com/nevindra/bites/internal/memconn"
+	"github.com/nevindra/bites/internal/servehook"
 )
 
 // BenchmarkRate is the CPU of a typed JSON POST behind a Rate in memory, over in-memory
@@ -22,13 +24,13 @@ func BenchmarkRate(b *testing.B) {
 	const target = "/users/42?expand=true&page=3"
 	req := post(target, typedBody)
 	b.Run("1key", func(b *testing.B) {
-		app := bites.New(bites.WithClock(clock.Real()), bites.WithLogger(quiet()))
-		app.Public()
+		app := bites.New(bites.Options{Clock: clock.Real(), Logger: quiet()})
+
 		app.Use(NewRate(RateOptions{Name: "bench", Limit: 1_000_000_000, Period: time.Second}))
-		app.Post("/users/{id}", budgetHandler)
-		ln := memconn.Listen(app.Clock())
-		go app.Serve(ln)
-		defer app.Close()
+		app.Public().Post("/users/{id}", budgetHandler)
+		ln := memconn.Listen(servehook.Clock(app).(bites.Clock))
+		go app.Serve(context.Background(), ln)
+		defer servehook.Close(app)
 		var mu sync.Mutex
 		dial := func() (net.Conn, *bufio.Reader) {
 			mu.Lock()
@@ -61,13 +63,13 @@ func BenchmarkRate(b *testing.B) {
 	})
 	b.Run("10000addrs", func(b *testing.B) {
 		const n = 10000
-		app := bites.New(bites.WithClock(clock.Real()), bites.WithLogger(quiet()))
-		app.Public()
+		app := bites.New(bites.Options{Clock: clock.Real(), Logger: quiet()})
+
 		app.Use(NewRate(RateOptions{Name: "bench", Limit: 1_000_000_000, Period: time.Second}))
-		app.Post("/users/{id}", budgetHandler)
-		ln := memconn.Listen(app.Clock())
-		go app.Serve(ln)
-		defer app.Close()
+		app.Public().Post("/users/{id}", budgetHandler)
+		ln := memconn.Listen(servehook.Clock(app).(bites.Clock))
+		go app.Serve(context.Background(), ln)
+		defer servehook.Close(app)
 		conns := make([]net.Conn, n)
 		brs := make([]*bufio.Reader, n)
 		for i := range conns {

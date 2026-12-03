@@ -11,10 +11,10 @@ import (
 
 func TestTheGeneratedDescriptionsReachTheAPIDocumentThroughTheRegistrationCheck(t *testing.T) {
 	app := bites.New()
-	app.Public()
-	app.Get("/users/{user_id}/posts", described.ListPosts)
-	app.Get("/users/{id}", described.GetUser)
-	app.OpenAPI("/openapi.json", bites.Info{Title: "Described", Version: "1"})
+
+	app.Public().Get("/users/{user_id}/posts", described.ListPosts)
+	app.Public().Get("/users/{id}", described.GetUser)
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Described", Version: "1"})
 	r := bitetest.Start(t, app).Do(bitetest.Request{Method: "GET", Target: "/openapi.json"})
 	var doc map[string]any
 	if err := json.Unmarshal(r.Body, &doc); err != nil {

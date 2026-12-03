@@ -25,17 +25,19 @@ var whoIs = bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, ne
 	return res, nil
 })
 
-func proxied(t *testing.T, opts ...bites.Option) *bitetest.Server {
+func proxied(t *testing.T, opts ...func(*bites.Options)) *bitetest.Server {
 	t.Helper()
 	return startWith(t, func(app *bites.App) {
 		app.Use(whoIs)
-		app.Get("/users/{id}", getUser)
+		app.Public().Get("/users/{id}", getUser)
 	}, opts...)
 }
 
-var balancers = bites.WithTrustedProxies(bites.TrustedProxies{Prefixes: []netip.Prefix{
-	netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("2001:db8:ff::/48"),
-}})
+var balancers = func(o *bites.Options) {
+	o.TrustedProxies = bites.TrustedProxies{Prefixes: []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("2001:db8:ff::/48"),
+	}}
+}
 
 func fromPeer(peer string, h ...string) bitetest.Request {
 	r := bitetest.Request{Method: "GET", Target: "/users/7", Remote: peer, Header: map[string][]string{}}
@@ -104,9 +106,11 @@ func TestATrustedPeerWithNoForwardingHeaderIsItsOwnClient(t *testing.T) {
 }
 
 func TestASingleAddressHeaderIsReadOnlyFromATrustedPeer(t *testing.T) {
-	srv := proxied(t, bites.WithTrustedProxies(bites.TrustedProxies{
-		Prefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}, Header: "CF-Connecting-IP",
-	}))
+	srv := proxied(t, func(o *bites.Options) {
+		o.TrustedProxies = bites.TrustedProxies{
+			Prefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}, Header: "CF-Connecting-IP",
+		}
+	})
 	for _, tc := range []struct{ peer, value, want string }{
 		{"10.0.0.5:4000", "198.51.100.9", "198.51.100.9"},
 		{"10.0.0.5:4000", "garbage", "10.0.0.5"},
@@ -137,7 +141,9 @@ func TestTheSchemeIsTheForwardedProtoOfATrustedPeerAndHttpOtherwise(t *testing.T
 }
 
 func TestAPrefixWithHostBitsSetIsMaskedNotRefused(t *testing.T) {
-	srv := proxied(t, bites.WithTrustedProxies(bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("10.9.9.9/8")}}))
+	srv := proxied(t, func(o *bites.Options) {
+		o.TrustedProxies = bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("10.9.9.9/8")}}
+	})
 	if r := srv.Do(fromPeer("10.0.0.5:4000", "X-Forwarded-For", "198.51.100.9")); r.Get("x-client") != "198.51.100.9" {
 		t.Fatalf("%v", r.Header)
 	}
@@ -150,7 +156,7 @@ func TestARequestKeptPastItsAnswerHasNoClientAddrAndNoScheme(t *testing.T) {
 			kept = req
 			return next.Call(ctx), nil
 		}))
-		app.Get("/users/{id}", getUser)
+		app.Public().Get("/users/{id}", getUser)
 	}, balancers)
 	srv.Do(fromPeer("10.0.0.5:4000"))
 	if kept.ClientAddr().IsValid() || kept.Scheme() != "" {
@@ -160,17 +166,16 @@ func TestARequestKeptPastItsAnswerHasNoClientAddrAndNoScheme(t *testing.T) {
 
 func TestTheSchemeOfARequestOverTLSIsHttpsWhateverAForwardedProtoSays(t *testing.T) {
 	scfg, ccfg := tlsConfigs(t)
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
-		bites.WithTrustedProxies(bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}}))
-	app.Public()
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), TrustedProxies: bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}}})
+
 	app.Use(whoIs)
-	app.Get("/users/{id}", getUser)
+	app.Public().Get("/users/{id}", getUser)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Skip(err)
 	}
-	go app.ServeTLS(ln, scfg)
-	defer app.Close()
+	go app.Serve(context.Background(), ln, bites.TLS(scfg))
+	defer bites.CloseForTest(app)
 	c, err := tls.Dial("tcp", ln.Addr().String(), ccfg)
 	if err != nil {
 		t.Fatal(err)
@@ -213,17 +218,16 @@ func rawAnswer(t *testing.T, c net.Conn, send string) (client, scheme, status st
 }
 
 func TestBehindAPROXYProtocolBalancerTheClientItNamesIsThePeerAndItsOwnForwardingHeadersAreNotBelieved(t *testing.T) {
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
-		bites.WithTrustedProxies(bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}}))
-	app.Public()
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), TrustedProxies: bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}}})
+
 	app.Use(whoIs)
-	app.Get("/users/{id}", getUser)
+	app.Public().Get("/users/{id}", getUser)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Skip(err)
 	}
-	go app.Serve(ln, bites.ProxyProtocol())
-	defer app.Close()
+	go app.Serve(context.Background(), ln, bites.ProxyProtocol())
+	defer bites.CloseForTest(app)
 	c, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
@@ -247,13 +251,13 @@ func TestAUnixSocketPeerIsATrustedProxyOnlyWithUnixSockets(t *testing.T) {
 		{"only Prefixes", bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}, "invalid ip"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))), bites.WithTrustedProxies(tc.tp))
-			app.Public()
+			app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), TrustedProxies: tc.tp})
+
 			app.Use(whoIs)
-			app.Get("/users/{id}", getUser)
+			app.Public().Get("/users/{id}", getUser)
 			path := t.TempDir() + "/app.sock"
-			go app.ListenUnix(path, 0o600)
-			defer app.Close()
+			go serveUnix(app, path, 0o600)
+			defer bites.CloseForTest(app)
 			var c net.Conn
 			var err error
 			for range 200 {
@@ -275,14 +279,13 @@ func TestAUnixSocketPeerIsATrustedProxyOnlyWithUnixSockets(t *testing.T) {
 }
 
 func TestAPROXYHeaderOnATrustedUnixSocketNamesTheClient(t *testing.T) {
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
-		bites.WithTrustedProxies(bites.TrustedProxies{UnixSockets: true}))
-	app.Public()
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), TrustedProxies: bites.TrustedProxies{UnixSockets: true}})
+
 	app.Use(whoIs)
-	app.Get("/users/{id}", getUser)
+	app.Public().Get("/users/{id}", getUser)
 	path := t.TempDir() + "/app.sock"
-	go app.ListenUnix(path, 0o600, bites.ProxyProtocol())
-	defer app.Close()
+	go serveUnix(app, path, 0o600, bites.ProxyProtocol())
+	defer bites.CloseForTest(app)
 	var c net.Conn
 	var err error
 	for range 200 {
@@ -311,22 +314,24 @@ var whereIs = bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, 
 	return res, nil
 })
 
-func located(t *testing.T, opts ...bites.Option) *bitetest.Server {
+func located(t *testing.T, opts ...func(*bites.Options)) *bitetest.Server {
 	t.Helper()
 	return startWith(t, func(app *bites.App) {
 		app.Use(whereIs)
-		app.Get("/users/{id}", getUser)
+		app.Public().Get("/users/{id}", getUser)
 	}, opts...)
 }
 
 // rewriters are balancers that write X-Forwarded-Host and X-Forwarded-Prefix.
-var rewriters = bites.WithTrustedProxies(bites.TrustedProxies{
-	Prefixes:      []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
-	ForwardedHost: true, ForwardedPrefix: true,
-})
+var rewriters = func(o *bites.Options) {
+	o.TrustedProxies = bites.TrustedProxies{
+		Prefixes:      []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
+		ForwardedHost: true, ForwardedPrefix: true,
+	}
+}
 
 func TestAClientTalkingDirectlyCannotNameThePublicHostOrPrefixWhateverItSends(t *testing.T) {
-	for name, opts := range map[string][]bites.Option{"no trusted proxy": nil, "an untrusted peer": {rewriters}} {
+	for name, opts := range map[string][]func(*bites.Options){"no trusted proxy": nil, "an untrusted peer": {rewriters}} {
 		srv := located(t, opts...)
 		r := srv.Do(fromPeer("203.0.113.9:4000", "X-Forwarded-Host", "evil.example", "X-Forwarded-Prefix", "/evil", "X-Forwarded-Proto", "https"))
 		if r.Get("x-host") != "test" || r.Get("x-prefix") != "" || r.Get("x-url") != "http://test/rooms/7" {
@@ -414,7 +419,7 @@ func TestARequestKeptPastItsAnswerHasNoPublicHostPrefixOrURL(t *testing.T) {
 			kept = req
 			return next.Call(ctx), nil
 		}))
-		app.Get("/users/{id}", getUser)
+		app.Public().Get("/users/{id}", getUser)
 	}, rewriters)
 	srv.Do(fromPeer("10.0.0.5:4000", "X-Forwarded-Host", "api.example.com", "X-Forwarded-Prefix", "/api"))
 	if kept.PublicHost() != "" || kept.PublicPrefix() != "" || kept.PublicURL("/x") != "" {

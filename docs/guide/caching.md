@@ -17,7 +17,7 @@ A memory store is private to one process and bounded (10,000 entries and 64 MiB 
 ```go
 store := pgcache.New(pgcache.Options{DB: pool})
 err := pgmigrate.Run(ctx, pool, store.Migrations()) // before the app starts
-app.Service(store.Service())                        // deletes expired rows
+app.Manage(store.Service())                        // deletes expired rows
 c := cache.New(cache.Options{Store: store, Prefix: "myapp"})
 ```
 
@@ -34,8 +34,8 @@ Give the `Prefix` an application name when a Redis or a table is shared. Never p
 
 ```go
 func (h *Handler) Profile(ctx context.Context, in ProfileInput) (Profile, error) {
-	return h.cache.Remember(ctx, "profile:"+in.Path.ID, 5*time.Minute,
-		func(ctx context.Context) (Profile, error) { return h.load(ctx, in.Path.ID) })
+	return h.cache.Remember(ctx, "profile:"+in.ID, 5*time.Minute,
+		func(ctx context.Context) (Profile, error) { return h.load(ctx, in.ID) })
 }
 ```
 

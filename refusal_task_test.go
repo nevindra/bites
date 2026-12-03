@@ -1,44 +1,57 @@
 package bites_test
 
 import (
+	"context"
 	"testing"
 	"time"
+
+	"github.com/nevindra/bites/migrate"
 
 	"github.com/nevindra/bites"
 )
 
-// The rows of the refusal table of ADR 0007 for Services, Workers, Every and Cron. The harness
+// The rows of the refusal table of ADR 0007 for the Components given to Manage, Workers, Every and
+// Cron. The harness
 // (here, at, the runner and the shared fixtures) is refusal_test.go.
 
 func TestEveryMistakeInAServiceOrATaskIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testing.T) {
 	runRefusals(t, "refusal_task_test.go", []refusal{
-		{"a Service with no name is refused", func(a *bites.App) { here(); a.Service(bites.Service{Stop: svcNoop}) },
-			"app: Service has no name: set Service.Name, the word the log and the errors call this service by", false},
-		{"a Service whose name has a space is refused", func(a *bites.App) { here(); a.Service(bites.Service{Name: "order db", Stop: svcNoop}) },
-			"app: Service has no name: set Service.Name, the word the log and the errors call this service by", false},
-		{"a Service whose name has a quote is refused", func(a *bites.App) { here(); a.Service(bites.Service{Name: `a"b`, Stop: svcNoop}) },
-			"app: Service has no name: set Service.Name, the word the log and the errors call this service by", false},
-		{"a Service with no function is refused", func(a *bites.App) { here(); a.Service(bites.Service{Name: "queue"}) },
-			`app: Service "queue" has no Start, BeforeShutdown or Stop: a service with nothing to run is a mistake; set at least one of them`, false},
+		{"a Service with no name is refused", func(a *bites.App) { here(); a.Manage(bites.Service{Stop: svcNoop}) },
+			"app: Manage: argument 1 is a Service with no usable name: set Name, the word the log and the errors call it by, with no space, quote or control character", false},
+		{"a Service whose name has a space is refused", func(a *bites.App) { here(); a.Manage(bites.Service{Name: "order db", Stop: svcNoop}) },
+			"app: Manage: argument 1 is a Service with no usable name: set Name, the word the log and the errors call it by, with no space, quote or control character", false},
+		{"a Service whose name has a quote is refused", func(a *bites.App) { here(); a.Manage(bites.Service{Name: `a"b`, Stop: svcNoop}) },
+			"app: Manage: argument 1 is a Service with no usable name: set Name, the word the log and the errors call it by, with no space, quote or control character", false},
+		{"a Service with no function is refused", func(a *bites.App) { here(); a.Manage(bites.Service{Name: "queue"}) },
+			`app: Manage: argument 1 is a Service "queue" with no Start, BeforeShutdown or Stop: a service with nothing to run is a mistake; set at least one of them`, false},
 		{"a Service registered twice is refused naming both places", func(a *bites.App) {
-			a.Service(atFirst(bites.Service{Name: "queue", Stop: svcNoop}))
-			a.Service(at(bites.Service{Name: "queue", Stop: svcNoop}))
+			a.Manage(atFirst(bites.Service{Name: "queue", Stop: svcNoop}))
+			a.Manage(at(bites.Service{Name: "queue", Stop: svcNoop}))
 		},
-			`app: Service "queue" is registered twice, first at refusal_task_test.go:%[2]d: a name is one service; give the second its own name` + "\n\tregistered at refusal_task_test.go:%[1]d", true},
-		{"a Service registered after the app started serving is refused", func(a *bites.App) {
-			bites.StartForTest(a)
+			`app: Manage: "queue" is given twice, first at refusal_task_test.go:%[2]d: a name is one Component; give the second its own name` + "\n\tregistered at refusal_task_test.go:%[1]d", true},
+		{"a Component given to Manage after Check is refused", func(a *bites.App) {
+			a.Check()
 			here()
-			a.Service(bites.Service{Name: "queue", Stop: svcNoop})
+			a.Manage(bites.Service{Name: "queue", Stop: svcNoop})
 		},
-			`app: Service "queue" registered at refusal_task_test.go:%d after the app started serving: services can be added only before it does`, true},
-		{"WithServiceTimeout of zero is refused", func(*bites.App) { here(); bites.New(bites.WithServiceTimeout(0)) },
-			"app: WithServiceTimeout(0) is not a time to wait: give a positive duration, or leave it out for 30s", false},
-		{"a negative WithServiceTimeout is refused", func(*bites.App) { here(); bites.New(bites.WithServiceTimeout(-time.Second)) },
-			"app: WithServiceTimeout(-1s) is not a time to wait: give a positive duration, or leave it out for 30s", false},
-		{"WithServiceTimeout given twice is refused", func(*bites.App) {
-			bites.New(bites.WithServiceTimeout(time.Second), bites.WithServiceTimeout(at(2*time.Second)))
+			"app: Manage is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.Start", false},
+		{"a nil Component is refused", func(a *bites.App) { here(); a.Manage(nil) },
+			"app: Manage: argument 1 is nil: give the value whose life the app manages", false},
+		{"a zero Task is refused", func(a *bites.App) { here(); a.Manage(bites.Task{}) },
+			"app: Manage: argument 1 is the zero Task: make one with bites.Every, bites.Cron or bites.Worker", false},
+		{"a function given to Manage is refused naming what a Component has", func(a *bites.App) { here(); a.Manage(svcNoop) },
+			"app: Manage: argument 1 is a func(context.Context) error, which has none of the methods a Component has: Run(ctx) error, Check(ctx) error, Ready() bool, Migrate(ctx, ...migrate.Set) error, Migrations() migrate.Set, Close() error", false},
+		{"a value with none of a Component's methods is refused", func(a *bites.App) { here(); a.Manage(42) },
+			"app: Manage: argument 1 is a int, which has none of the methods a Component has: Run(ctx) error, Check(ctx) error, Ready() bool, Migrate(ctx, ...migrate.Set) error, Migrations() migrate.Set, Close() error", false},
+		{"a second Migrator is refused naming both", func(a *bites.App) {
+			a.Manage(atFirst(migratorA{}))
+			a.Manage(at(migratorB{}))
 		},
-			"app: WithServiceTimeout is given twice", false},
+			"app: Manage: b is a second Migrator (the first is a, given at refusal_task_test.go:%[2]d): an app runs its migrations through one; give one\n\tregistered at refusal_task_test.go:%[1]d", true},
+		{"migrations with no Migrator are refused", func(a *bites.App) { here(); a.Manage(sourceOnly{}) },
+			"app: Manage: src brings migrations, but no Component is a Migrator to run them: give Manage the database pool that runs them", false},
+		{"a negative ComponentTimeout is refused", func(*bites.App) { here(); bites.New(bites.Options{ComponentTimeout: -time.Second}) },
+			"Options.ComponentTimeout: -1s is not a time to wait: give a positive duration, or zero for 30s", false},
 		{"a Worker with no name is refused", func(*bites.App) { here(); bites.Worker("", svcNoop) },
 			`bites.Worker: the name is empty or has a space, a quote or a control character: give the word the log and the errors call this worker by, such as "mail-sender"`, false},
 		{"a Worker whose name has a space is refused", func(*bites.App) { here(); bites.Worker("mail sender", svcNoop) },
@@ -93,10 +106,24 @@ func TestEveryMistakeInAServiceOrATaskIsRefusedAtRegistrationWithTheMessageWritt
 		{"a Cron with @every is refused pointing at Every", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC @every 5m", svcNoop) },
 			`bites.Cron("report"): spec "CRON_TZ=UTC @every 5m" is not a schedule: @every is not a cron spec: an interval is bites.Every(name, interval, fn), which has no clock time to line up and so cannot share one run between instances`, false},
 		{"a Cron with @reboot is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC @reboot", svcNoop) },
-			`bites.Cron("report"): spec "CRON_TZ=UTC @reboot" is not a schedule: @reboot is not supported: a job at start is bites.EveryOptions{AtStart: true} on bites.Every, or a bites.Service Start`, false},
+			`bites.Cron("report"): spec "CRON_TZ=UTC @reboot" is not a schedule: @reboot is not supported: a job at start is bites.EveryOptions{AtStart: true} on bites.Every, or a bites.Worker`, false},
 		{"a Cron with an unknown shortcut is refused listing the shortcuts", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC @fortnightly", svcNoop) },
 			`bites.Cron("report"): spec "CRON_TZ=UTC @fortnightly" is not a schedule: "@fortnightly" is not a shortcut: the shortcuts are @yearly, @annually, @monthly, @weekly, @daily, @midnight and @hourly, each alone`, false},
 		{"a Cron that never matches a date is refused", func(*bites.App) { here(); bites.Cron("report", "CRON_TZ=UTC 0 0 31 2 *", svcNoop) },
 			`bites.Cron("report"): spec "CRON_TZ=UTC 0 0 31 2 *" is not a schedule: it never matches a date: day 31 is not in month 2, so no day of any year qualifies; check the day-of-month and month fields`, false},
 	})
 }
+
+// migratorA and migratorB are two Components that run migrations; sourceOnly brings some.
+type (
+	migratorA  struct{}
+	migratorB  struct{}
+	sourceOnly struct{}
+)
+
+func (migratorA) Name() string                                  { return "a" }
+func (migratorA) Migrate(context.Context, ...migrate.Set) error { return nil }
+func (migratorB) Name() string                                  { return "b" }
+func (migratorB) Migrate(context.Context, ...migrate.Set) error { return nil }
+func (sourceOnly) Name() string                                 { return "src" }
+func (sourceOnly) Migrations() migrate.Set                      { return migrate.Set{} }

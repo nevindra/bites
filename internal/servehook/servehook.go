@@ -1,14 +1,27 @@
-// Package servehook is the one door stdhttp.Handler uses to start an App before it returns
-// (ADR 0019). bites sets Start when it is imported. It is internal so that no application can
-// start an App by a way other than Listen, Serve and stdhttp.Handler.
+// Package servehook is the one door stdhttp.Handler and bitetest use to start and stop an App
+// (ADR 0019, ADR 0027). bites sets the functions when it is imported. It is internal so that no
+// application can start an App by a way other than ListenAndServe, Serve and stdhttp.Handler.
 package servehook
 
-import "net"
+import (
+	"context"
+	"net"
+)
 
-// Start does now what Serve does first: it freezes app's routes and builds its server, so a route
-// registered after it panics. It returns the function that serves ln until Shutdown or Close,
-// which the caller runs on a goroutine of its own. It also runs the app's services' Start
-// functions (ADR 0079) and returns the error of a failed one, with the listener closed and no
-// serve function. app is a *bites.App; the type is hidden here
-// because this package cannot import it.
+// Start does now what Serve does first: it runs the app's Check, returning its RegistrationErrors,
+// freezes the routes and builds the server. It returns the function that serves ln until Shutdown
+// or Close, which the caller runs on a goroutine of its own. It also runs the app's Components'
+// start (ADR 0079) and returns the error of a failed one, with the listener closed and no serve
+// function. app is a *bites.App; the type is hidden here because this package cannot import it.
 var Start func(app any, ln net.Listener) (serve func() error, err error)
+
+// Shutdown drains app within ctx and stops its Components, as the end of the context given to
+// Serve does (ADR 0029). It returns once the drain and the stops are over.
+var Shutdown func(app any, ctx context.Context) error
+
+// Close stops app at once: every connection is closed and its Components are stopped with a
+// context already done.
+var Close func(app any) error
+
+// Clock is the clock app measures its deadlines on, a bites.Clock.
+var Clock func(app any) any

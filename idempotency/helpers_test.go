@@ -31,12 +31,12 @@ func (l *logBuf) String() string {
 	return l.b.String()
 }
 
-func startLogged(t *testing.T, register func(app *bites.App), opts ...bites.Option) (*bitetest.Server, *logBuf) {
+func startLogged(t *testing.T, register func(app *bites.App), opts ...func(*bites.Options)) (*bitetest.Server, *logBuf) {
 	t.Helper()
 	lb := &logBuf{}
-	all := append([]bites.Option{bites.WithClock(bitetest.NewClock()), bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil)))}, opts...)
-	app := bites.New(all...)
-	app.Public()
+	all := append([]func(*bites.Options){func(o *bites.Options) { o.Clock = bitetest.NewClock() }, func(o *bites.Options) { o.Logger = slog.New(slog.NewTextHandler(lb, nil)) }}, opts...)
+	app := bites.New(optionsOf(all...))
+
 	register(app)
 	return bitetest.Start(t, app), lb
 }
@@ -78,4 +78,13 @@ func wait(t *testing.T, ch <-chan bitetest.Response) bitetest.Response {
 		t.Fatal("no response")
 		return bitetest.Response{}
 	}
+}
+
+// optionsOf is the Options the functions fs set, in order.
+func optionsOf(fs ...func(*bites.Options)) bites.Options {
+	var o bites.Options
+	for _, f := range fs {
+		f(&o)
+	}
+	return o
 }

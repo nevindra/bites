@@ -150,20 +150,20 @@ X-Request-ID: 0f65dfe672f324af
 
 ## Logging each request
 
-**[`AccessLog`](../reference/observability.md#accesslog) is an [Observer](./observability.md): it writes one `slog` record, with the message `request`, when each request has really ended, after the last byte of its answer was written.** It is given to the app when it is made, with `WithObserver`, not with `app.Use`.
+**[`AccessLog`](../reference/observability.md#accesslog) is an [Observer](./observability.md): it writes one `slog` record, with the message `request`, when each request has really ended, after the last byte of its answer was written.** It is given to the app when it is made, with `Options.Observers`, not with `app.Use`.
 
 <!-- compiles: body -->
 ```go
-logged := bites.New(bites.WithObserver(bites.AccessLog(bites.AccessLogOptions{
+logged := bites.New(bites.Options{Observers: []bites.Observer{bites.AccessLog(bites.AccessLogOptions{
 	Logger: slog.Default(),
 	Level:  slog.LevelInfo,
-})))
-logged.Get("/ping", ping, bites.Public())
+})}})
+logged.Public().Get("/ping", ping)
 ```
 
-[`AccessLogOptions`](../reference/observability.md#accesslogoptions) has three fields: `Logger`, which is the app's own logger ([`WithLogger`](../reference/app.md#withlogger)) when nil, `Level`, `slog.LevelInfo` by default, and `Path`, a function that replaces the path of each record, for a route whose path holds a secret (`Path: func(p string) string { if strings.HasPrefix(p, "/feed/") { return "/feed/[secret]" }; return p }`; a panic in it logs `[path function panicked]`, never the raw path). A logger that is not enabled at the level costs one `Enabled` call and nothing else. The record has these attributes:
+[`AccessLogOptions`](../reference/observability.md#accesslogoptions) has three fields: `Logger`, which is the app's own logger ([`Options.Logger`](../reference/app.md#options)) when nil, `Level`, `slog.LevelInfo` by default, and `Path`, a function that replaces the path of each record, for a route whose path holds a secret (`Path: func(p string) string { if strings.HasPrefix(p, "/feed/") { return "/feed/[secret]" }; return p }`; a panic in it logs `[path function panicked]`, never the raw path). A logger that is not enabled at the level costs one `Enabled` call and nothing else. The record has these attributes:
 
-- `method`, `path` (without the query, because a query is where secrets and personal data go), `status` (what was sent), `size` (the body bytes written, after gzip) and `duration` (from the parsed head to the last byte, on the app's [clock](../reference/app.md#appclock)).
+- `method`, `path` (without the query, because a query is where secrets and personal data go), `status` (what was sent), `size` (the body bytes written, after gzip) and `duration` (from the parsed head to the last byte, on the app's [clock](../reference/app.md#clock)).
 - `request_id`, when a middleware set one, and `trace_id` and `span_id` when the request has a [trace](./observability.md#following-a-request-across-services).
 - `streaming=true` for a [stream](./streaming.md), `abandoned=true` when the client left, which is how a vanished client differs from a failure of the server ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)), and `panicked=true` after a panic.
 - `error`, the text of the error the handler or a middleware returned, when there was one, so the line of a failure says why on its own ([ADR 0051](../adr/0051-a-request-is-observed-when-it-starts-and-when-it-has-really-ended.md)).
@@ -173,7 +173,7 @@ logged.Get("/ping", ping, bites.Public())
 level=INFO msg=request method=GET path=/ping status=200 size=11 duration=0s request_id=13f054ce1fa30bca
 ```
 
-**Because the record is written at the real end, it tells the truth about the answers a middleware cannot see.** A stream's record has its real status, the bytes it sent and its whole life as the duration; a panic leaves a record with the 500 and `panicked=true`; a gzipped answer logs its compressed size; and a `Problem` a middleware returned, such as an auth middleware's 401 or the 503 of `Timeout`, logs the size of the body that was sent. Every request that reaches the app is logged, a 404, a 405 and a CORS preflight included; the probes of [`WithHealth`](./deploying.md#health-readiness-and-the-shutdown-delay) are not. The record is written after the client has its answer, so a [test](./testing.md) that reads it waits for it.
+**Because the record is written at the real end, it tells the truth about the answers a middleware cannot see.** A stream's record has its real status, the bytes it sent and its whole life as the duration; a panic leaves a record with the 500 and `panicked=true`; a gzipped answer logs its compressed size; and a `Problem` a middleware returned, such as an auth middleware's 401 or the 503 of `Timeout`, logs the size of the body that was sent. Every request that reaches the app is logged, a 404, a 405 and a CORS preflight included; the probes of [`Options.Health`](./deploying.md#health-readiness-and-the-shutdown-delay) are not. The record is written after the client has its answer, so a [test](./testing.md) that reads it waits for it.
 
 **Its cost is 2 allocations with up to five attributes, and 3 with a request id, a trace or any attribute beyond five**, because a `slog.Record` holds five attributes inline ([ADR 0003](../adr/0003-the-trade-budget.md), the row for `AccessLog`). It panics if more than one options value is given.
 
@@ -197,7 +197,7 @@ _ = ping
 
 <!-- compiles: body -->
 ```go
-app.Get("/slow", slow, bites.Use(bites.Timeout(2*time.Second)))
+app.Public().Get("/slow", slow, bites.Use(bites.Timeout(2*time.Second)))
 ```
 
 After the duration (measured on the app's clock, so a [test](./testing.md) moves a `bitetest.Clock` instead of waiting) the context is cancelled with `context.DeadlineExceeded` as its cause. The middleware keeps waiting: the handler is never abandoned and never answered over, because Go cannot stop a goroutine and a second goroutine writing a response while the handler might still act would break [ADR 0009](../adr/0009-the-response-comes-only-from-the-return-value.md). When the handler returns, the answer is a 503 whatever it returned (a value, an error or a stream), and its own answer is dropped:
@@ -226,7 +226,7 @@ The other time limits, the ones the engine applies to every connection, are on [
 <!-- compiles: decls -->
 ```go
 func newApp(logger *slog.Logger) *bites.App {
-	app := bites.New(bites.WithLogger(logger), bites.WithObserver(bites.AccessLog()))
+	app := bites.New(bites.Options{Logger: logger, Observers: []bites.Observer{bites.AccessLog()}})
 	app.Use(
 		bites.RequestID(),
 		bites.CORS(bites.CORSOptions{
@@ -235,8 +235,8 @@ func newApp(logger *slog.Logger) *bites.App {
 		}),
 		bites.Timeout(5*time.Second),
 	)
-	app.Get("/ping", ping, bites.Public())
-	app.Get("/slow", slow, bites.Public(), bites.Use(bites.Timeout(2*time.Second)))
+	app.Public().Get("/ping", ping)
+	app.Public().Get("/slow", slow, bites.Use(bites.Timeout(2*time.Second)))
 	return app
 }
 ```

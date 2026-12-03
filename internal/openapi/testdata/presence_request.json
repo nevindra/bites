@@ -1,15 +1,36 @@
 {
   "components": {
-    "Level": {
-      "enum": [
-        "low",
-        "high"
+    "orderLine": {
+      "additionalProperties": false,
+      "properties": {
+        "qty": {
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sku": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sku",
+        "qty"
       ],
-      "type": "string"
+      "type": "object"
     },
     "withPresence": {
       "additionalProperties": false,
       "properties": {
+        "line": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/orderLine"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "null": {
           "type": [
             "string",
@@ -30,20 +51,22 @@
           "type": "string"
         },
         "status": {
-          "anyOf": [
-            {
-              "$ref": "#/components/schemas/Level"
-            },
-            {
-              "type": "null"
-            }
+          "enum": [
+            "low",
+            "high",
+            null
+          ],
+          "type": [
+            "string",
+            "null"
           ]
         }
       },
       "required": [
         "plain",
         "null",
-        "status"
+        "status",
+        "line"
       ],
       "type": "object"
     }

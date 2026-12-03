@@ -26,18 +26,18 @@ func operators(_ context.Context, _ bites.Request, d struct {
 
 <!-- compiles: body -->
 ```go
-stdhttp.Mount(app, "/debug/pprof/", http.DefaultServeMux, bites.Policy(operators))
+stdhttp.Mount(app.Require(bites.Allow(operators)), "/debug/pprof/", http.DefaultServeMux)
 ```
 
-Like every route a mount states who may call it ([policies](./policies.md)): `operators` is the application's policy here, and a mount that says neither `Policy` nor `Public()` (here, on its group or on the app) is refused. The `net/http/pprof` import registers its handlers on `http.DefaultServeMux`, so mounting that mux serves `/debug/pprof/` and the profiles under it. To hand a handler the path without its prefix, wrap it as you would in `net/http`:
+Like every route a mount states who may call it ([policies](./policies.md)): `operators` is the application's policy here, and a mount takes a [`Router`](../reference/app.md#router), which is `app.Public()` or `app.Require(...)`, so a mount that states neither does not compile. The `net/http/pprof` import registers its handlers on `http.DefaultServeMux`, so mounting that mux serves `/debug/pprof/` and the profiles under it. To hand a handler the path without its prefix, wrap it as you would in `net/http`:
 
 <!-- compiles: body -->
 ```go
 files := http.StripPrefix("/assets", http.FileServer(http.Dir("public")))
-stdhttp.Mount(app, "/assets/", files, bites.Public())
+stdhttp.Mount(app.Public(), "/assets/", files)
 ```
 
-`Mount` registers the handler for GET, POST, PUT, PATCH, DELETE and OPTIONS; a HEAD request is served by the GET route. Any other method is a 405 with an `Allow` header. [`stdhttp.MountMethods`](../reference/stdhttp.md#stdhttpmountmethods) names the methods when you want fewer (`"GET"` alone for a read-only mount) or more (PROPFIND for a WebDAV handler), and [`stdhttp.MountGroup`](../reference/stdhttp.md#stdhttpmountgroup) mounts inside a group, so the group's prefix, middleware and Providers apply. A mount is not in the [OpenAPI document](./openapi.md): its routes carry [`bites.Undocumented()`](../reference/openapi.md#undocumented), since a handler's types say nothing about what it serves.
+`Mount` registers the handler for GET, POST, PUT, PATCH, DELETE and OPTIONS; a HEAD request is served by the GET route. Any other method is a 405 with an `Allow` header. [`stdhttp.MountMethods`](../reference/stdhttp.md#stdhttpmountmethods) names the methods when you want fewer (`"GET"` alone for a read-only mount) or more (PROPFIND for a WebDAV handler), and [`stdhttp.MountGroup`](../reference/stdhttp.md#stdhttpmountgroup) mounts on a group of a Router, so the group's prefix, policies, middleware and Providers apply. A mount is not in the [OpenAPI document](./openapi.md): its routes carry [`bites.Undocumented()`](../reference/openapi.md#undocumented), since a handler's types say nothing about what it serves.
 
 ## Protecting it
 
@@ -45,8 +45,7 @@ A mount is a set of ordinary typed routes, so the route options of [the other pa
 
 <!-- compiles: body -->
 ```go
-stdhttp.Mount(app, "/debug/pprof/", http.DefaultServeMux,
-	bites.Policy(operators),
+stdhttp.Mount(app.Require(bites.Allow(operators)), "/debug/pprof/", http.DefaultServeMux,
 	bites.Use(bites.Timeout(2*time.Minute)),
 	bites.MaxBody(1<<20))
 ```

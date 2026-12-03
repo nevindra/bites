@@ -3,6 +3,7 @@ package jsoncodec
 import (
 	"encoding/binary"
 	"math/bits"
+	"slices"
 	"strconv"
 	"unsafe"
 
@@ -28,11 +29,8 @@ func flatFields(n *dnode) (required uint64, ok bool) {
 		k := f.node
 		if k.kind == dOpt {
 			k = k.elem
-		} else {
+		} else if !f.readOnly {
 			required |= 1 << i
-		}
-		if k.kind == dChecked {
-			k = k.elem
 		}
 		switch k.kind {
 		case dBool, dInt, dUint, dFloat, dString, dEnum:
@@ -76,6 +74,9 @@ func (d *Decoder) decodeFast(body []byte, dst unsafe.Pointer) bool {
 			}
 			i = skipSpace(body, i+1)
 			f := &n.fields[fi]
+			if f.readOnly {
+				return false // the tokenizer answers it with a 400 naming it
+			}
 			vn, p := f.node, unsafe.Add(dst, f.off)
 			var flag *bool
 			if vn.kind == dOpt {
@@ -113,12 +114,6 @@ func fastScalar(n *dnode, b []byte, i int, p unsafe.Pointer) (int, bool) {
 		return i, false
 	}
 	switch n.kind {
-	case dChecked:
-		j, ok := fastScalar(n.elem, b, i, p)
-		if !ok || n.check(noescape(p)) != nil {
-			return i, false // the tokenizer decodes it again and reports the check's error
-		}
-		return j, true
 	case dString, dEnum:
 		if b[i] != '"' {
 			return i, false
@@ -159,7 +154,7 @@ func fastScalar(n *dnode, b []byte, i int, p unsafe.Pointer) (int, bool) {
 			return i, false
 		}
 		v, err := strconv.ParseInt(asString(b[i:end]), 10, n.bits)
-		if err != nil || (n.con.Kind != wire.ConNone && !n.con.OKInt(v)) {
+		if err != nil || (n.con.Kind != wire.ConNone && !n.con.OKInt(v)) || (n.ivals != nil && !slices.Contains(n.ivals, v)) {
 			return i, false
 		}
 		switch n.bits {

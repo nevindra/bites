@@ -93,8 +93,8 @@ func serveTLSApp(t *testing.T, app *bites.App, cfg *tls.Config) string {
 	if err != nil {
 		t.Skip(err)
 	}
-	go app.ServeTLS(ln, cfg)
-	t.Cleanup(func() { app.Close() })
+	go app.Serve(context.Background(), ln, bites.TLS(cfg))
+	t.Cleanup(func() { bites.CloseForTest(app) })
 	return ln.Addr().String()
 }
 
@@ -128,10 +128,10 @@ func peerProvider(_ context.Context, req bites.Request, _ struct{}) (Peer, error
 }
 
 func mtlsApp(t *testing.T) *bites.App {
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
 	app.Provide(peerProvider)
-	app.Get("/who", func(_ context.Context, in WhoIn) (bites.Text, error) { return bites.Text{Body: in.Peer.CN}, nil })
+	app.Public().Get("/who", func(_ context.Context, in WhoIn) (bites.Text, error) { return bites.Text{Body: in.Peer.CN}, nil })
 	return app
 }
 
@@ -181,7 +181,7 @@ func TestVerifiedChainsIsNilOnAPlainConnectionAndAfterTheRequestWasAnswered(t *t
 			kept = req
 			return next.Call(ctx), nil
 		}))
-		a.Get("/x", ok[Empty])
+		a.Public().Get("/x", ok[Empty])
 	})
 	get(t, srv, "/x")
 	if kept.VerifiedChains() != nil {
@@ -216,9 +216,9 @@ func TestCertsReloadPutsTheNewCertificateInForceForTheNextHandshake(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	app.Get("/x", ok[Empty])
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	app.Public().Get("/x", ok[Empty])
 	addr := serveTLSApp(t, app, &tls.Config{GetCertificate: certs.GetCertificate})
 	if got := servedSerial(t, addr, ca.pool()); got.Cmp(first.Leaf.SerialNumber) != 0 {
 		t.Fatalf("serial %v", got)
@@ -244,9 +244,9 @@ func TestAReloadThatFailsReturnsItsErrorAndTheCertificateInForceGoesOnServing(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	app.Get("/x", ok[Empty])
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	app.Public().Get("/x", ok[Empty])
 	addr := serveTLSApp(t, app, &tls.Config{GetCertificate: certs.GetCertificate})
 	for _, tc := range []struct {
 		name       string
@@ -306,9 +306,9 @@ func TestHandshakesDuringReloadsEachGetAWholeCertificate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	app.Get("/x", ok[Empty])
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	app.Public().Get("/x", ok[Empty])
 	addr := serveTLSApp(t, app, &tls.Config{GetCertificate: certs.GetCertificate})
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
@@ -357,9 +357,9 @@ func TestAnAppWithAcmeTLSAndGetCertificateAnswersTheChallengeAndServesHTTP11(t *
 	certs := &bites.Certs{}
 	c, _, _ := ca.issue(t, "server", true, time.Now().Add(time.Hour))
 	certs.Set(c)
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	app.Get("/x", ok[Empty])
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	app.Public().Get("/x", ok[Empty])
 	addr := serveTLSApp(t, app, &tls.Config{GetCertificate: certs.GetCertificate, NextProtos: []string{"http/1.1", "acme-tls/1"}})
 	conn, err := tls.Dial("tcp", addr, &tls.Config{RootCAs: ca.pool(), ServerName: "bites.test", NextProtos: []string{"acme-tls/1"}})
 	if err != nil {

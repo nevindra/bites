@@ -19,11 +19,11 @@ type user struct {
 
 func start(t *testing.T, cfg docsui.Config) *bitetest.Server {
 	t.Helper()
-	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	app.Get("/users", func(context.Context, struct{}) (user, error) { return user{1}, nil })
-	app.OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1"})
-	docsui.Mount(app, "/docs", cfg)
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	app.Public().Get("/users", func(context.Context, struct{}) (user, error) { return user{1}, nil })
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1"})
+	docsui.Mount(app.Public(), "/docs", cfg)
 	return bitetest.Start(t, app)
 }
 
@@ -32,10 +32,10 @@ func TestThePageUnderTheDefaultSecurityHeadersStillLoadsItsPinnedCDNAssets(t *te
 	// embedder policy, so the page may load the CDN's scripts, styles and fonts and the images the
 	// API document names. Under "Cross-Origin-Embedder-Policy: require-corp" it would need the
 	// CDN's own Cross-Origin-Resource-Policy: cross-origin (jsdelivr sends it) and every https image.
-	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
 	app.Use(bites.SecurityHeaders())
-	docsui.Mount(app, "/docs", docsui.Config{SpecURL: "/openapi.json"})
+	docsui.Mount(app.Public(), "/docs", docsui.Config{SpecURL: "/openapi.json"})
 	r := bitetest.Start(t, app).Do(bitetest.Request{Method: "GET", Target: "/docs"})
 	for _, k := range []string{"cross-origin-embedder-policy", "cross-origin-opener-policy"} {
 		if got := r.Get(k); got != "" {
@@ -126,7 +126,7 @@ func TestAMistakeInTheConfigurationIsAPanicNamingTheLine(t *testing.T) {
 					t.Errorf("%s: %v", name, v)
 				}
 			}()
-			docsui.Mount(bites.New(), tc.path, tc.cfg)
+			docsui.Mount(bites.New().Public(), tc.path, tc.cfg)
 		}()
 	}
 }

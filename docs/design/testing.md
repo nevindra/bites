@@ -16,7 +16,7 @@ test --> bitetest.Start(t, app) --> Server over in-memory connections
               DialWS(req)   -> *WS               a WebSocket client: send, read, answer pings, close
               Client()      -> *Client           a browser: keeps cookies, follows redirects (Request.Follow)
          bitetest.ActingAs(srv, sessions, v)     a Client signed in as v with no sign-in request
-         bitetest.Clock  -> WithClock(...)       advance it to fire a timeout or a missed heartbeat
+         bitetest.Clock  -> Options{Clock}       advance it to fire a timeout or a missed heartbeat
 
 what runs: the engine's own read, parse, route, chain, write path. what does not: the kernel.
 ```
@@ -56,6 +56,6 @@ Because nothing is skipped between the bytes and the handler, a disconnect, a ti
 
 - **The WebSocket client cannot show backpressure or send a broken frame**, because it reads eagerly and speaks well-formed frames; those tests use `Dial` and bytes ([ADR 0074](../adr/0074-the-bitetest-websocket-client-reads-on-its-own-goroutine-and-times-out-in-real-time.md), [ADR 0037](../adr/0037-a-slow-reader-is-closed-not-buffered-forever.md)).
 - **A trusted proxy is tested through the remote address**: `bitetest.Request.Remote` set to an address inside the listed networks, as `proxies_test.go` does; a TLS connection, for `Request.Scheme`, needs a loopback listener ([ADR 0025](../adr/0025-no-proxy-is-trusted-by-default.md), [engine](engine.md)).
-- **A `bitetest` helper that checks a response against an enum's `Values()`** is a claim, not built ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)).
+- **A `bitetest` helper that checks a response against a field's `oneof`** is a claim, not built ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)).
 - **Over loopback, not memory:** TLS throughput, allocations a request over TLS and Autobahn conformance are not run ([roadmap](../roadmap.md#nice-to-have-what-few-applications-need), and Autobahn under [Fairly important](../roadmap.md#fairly-important-what-many-applications-need)).
 - **The documentation tests** are the other half of how this repository is held true ([docs tooling](docs-tooling.md)).

@@ -38,25 +38,29 @@ type seen struct {
 	span  trace.SpanContext
 }
 
-type userIn struct{ Path struct{ ID int64 } }
+type userIn struct {
+	ID int64 `path:"id"`
+}
 type user struct{ ID int64 }
 
 // serve starts an app with the Tracing Observer and a recorder, and routes that note what the
 // handler sees and start a child span as a database call would.
-func serve(t *testing.T, tp trace.TracerProvider, opts ...bites.Option) (*bitetest.Server, *seen, *bytes.Buffer) {
+func serve(t *testing.T, tp trace.TracerProvider, opts ...func(*bites.Options)) (*bitetest.Server, *seen, *bytes.Buffer) {
 	t.Helper()
 	var log bytes.Buffer
 	var mu sync.Mutex
 	logger := slog.New(slog.NewJSONHandler(lockedWriter{&mu, &log}, nil))
-	all := append([]bites.Option{
-		bites.WithClock(bitetest.NewClock()),
-		bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
-		bites.WithObserver(otelbites.Tracing(otelbites.Config{TracerProvider: tp}), bites.AccessLog(bites.AccessLogOptions{Logger: logger})),
+	all := append([]func(*bites.Options){
+		func(o *bites.Options) { o.Clock = bitetest.NewClock() },
+		func(o *bites.Options) { o.Logger = slog.New(slog.NewTextHandler(io.Discard, nil)) },
+		func(o *bites.Options) {
+			o.Observers = append(o.Observers, otelbites.Tracing(otelbites.Config{TracerProvider: tp}), bites.AccessLog(bites.AccessLogOptions{Logger: logger}))
+		},
 	}, opts...)
-	app := bites.New(all...)
-	app.Public()
+	app := bites.New(optionsOf(all...))
+
 	s := &seen{}
-	app.Get("/users/{id}", func(ctx context.Context, in userIn) (user, error) {
+	app.Public().Get("/users/{id}", func(ctx context.Context, in userIn) (user, error) {
 		s.mu.Lock()
 		s.trace, s.ok = bites.TraceFrom(ctx)
 		s.mu.Unlock()
@@ -65,18 +69,18 @@ func serve(t *testing.T, tp trace.TracerProvider, opts ...bites.Option) (*bitete
 		s.span = db.SpanContext()
 		s.mu.Unlock()
 		db.End()
-		return user{ID: in.Path.ID}, nil
+		return user{ID: in.ID}, nil
 	})
-	app.Get("/fail", func(context.Context, struct{}) (user, error) { return user{}, errors.New("the database is down") })
-	app.Get("/panic", func(context.Context, struct{}) (user, error) { panic("boom") })
-	app.Get("/slow", func(ctx context.Context, _ struct{}) (user, error) {
+	app.Public().Get("/fail", func(context.Context, struct{}) (user, error) { return user{}, errors.New("the database is down") })
+	app.Public().Get("/panic", func(context.Context, struct{}) (user, error) { panic("boom") })
+	app.Public().Get("/slow", func(ctx context.Context, _ struct{}) (user, error) {
 		s.mu.Lock()
 		s.ok = true
 		s.mu.Unlock()
 		<-ctx.Done()
 		return user{}, ctx.Err()
 	})
-	app.Post("/echo", func(_ context.Context, in struct{ Body user }) (user, error) { return in.Body, nil })
+	app.Public().Post("/echo", func(_ context.Context, in struct{ Body user }) (user, error) { return in.Body, nil })
 	return bitetest.Start(t, app), s, &log
 }
 
@@ -154,10 +158,10 @@ func TestARequestWithATraceparentIsAServerSpanChildOfTheCallersSpanWithTheHTTPAt
 func TestTheHandlersSpansAreChildrenOfTheServerSpanAndTraceFromNamesIt(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		opts []bites.Option
+		opts []func(*bites.Options)
 	}{
 		{"without WithTraceContext", nil},
-		{"with WithTraceContext", []bites.Option{bites.WithTraceContext(bites.TraceContext{})}},
+		{"with WithTraceContext", []func(*bites.Options){func(o *bites.Options) { o.TraceContext = bites.TraceContext{On: true} }}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec, tp := recorder()
@@ -182,7 +186,7 @@ func TestTheHandlersSpansAreChildrenOfTheServerSpanAndTraceFromNamesIt(t *testin
 }
 
 func TestARequestWithNoTraceparentBeginsATraceOfItsOwn(t *testing.T) {
-	for _, opts := range [][]bites.Option{nil, {bites.WithTraceContext(bites.TraceContext{Begin: true})}} {
+	for _, opts := range [][]func(*bites.Options){nil, {func(o *bites.Options) { o.TraceContext = bites.TraceContext{Begin: true} }}} {
 		rec, tp := recorder()
 		srv, seen, _ := serve(t, tp, opts...)
 		srv.Do(bitetest.Request{Method: "GET", Target: "/users/7"})
@@ -257,7 +261,7 @@ func TestTheBytesReadAndAnUnknownMethodAreRecordedWithoutGrowingTheMethodSet(t *
 }
 
 func TestANoOpProviderRecordsNothingAndLeavesTheCoresTrace(t *testing.T) {
-	srv, seen, _ := serve(t, noop.NewTracerProvider(), bites.WithTraceContext(bites.TraceContext{}))
+	srv, seen, _ := serve(t, noop.NewTracerProvider(), func(o *bites.Options) { o.TraceContext = bites.TraceContext{On: true} })
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/users/7", Header: map[string][]string{"traceparent": {traceparent}}}); r.Status != 200 {
 		t.Fatal(r.Status)
 	}
@@ -323,11 +327,11 @@ func TestAClientThatLeavesMidHandlerIsRecordedAsAbandonedAndNotAsAServerError(t 
 
 // allocsPerRequest is the allocations of one request through the in-memory server, client side
 // included; the difference between two apps is what the Observer adds.
-func allocsPerRequest(t *testing.T, opts ...bites.Option) float64 {
+func allocsPerRequest(t *testing.T, opts ...func(*bites.Options)) float64 {
 	t.Helper()
-	app := bites.New(append([]bites.Option{bites.WithClock(bitetest.NewClock()), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))}, opts...)...)
-	app.Public()
-	app.Get("/users/{id}", func(_ context.Context, in userIn) (user, error) { return user{ID: in.Path.ID}, nil })
+	app := bites.New(optionsOf(append([]func(*bites.Options){func(o *bites.Options) { o.Clock = bitetest.NewClock() }, func(o *bites.Options) { o.Logger = slog.New(slog.NewTextHandler(io.Discard, nil)) }}, opts...)...))
+
+	app.Public().Get("/users/{id}", func(_ context.Context, in userIn) (user, error) { return user{ID: in.ID}, nil })
 	srv := bitetest.Start(t, app)
 	r := bitetest.Request{Method: "GET", Target: "/users/7", Header: map[string][]string{"traceparent": {traceparent}}}
 	srv.Do(r)
@@ -350,7 +354,9 @@ func TestTheAllocationsTheObserverAddsToARequestAreMeasured(t *testing.T) {
 		{"SDK, never sampled", dropped, 20},
 		{"SDK, sampled, recorded", sampled, 60},
 	} {
-		got := allocsPerRequest(t, bites.WithObserver(otelbites.Tracing(otelbites.Config{TracerProvider: tc.tp})))
+		got := allocsPerRequest(t, func(o *bites.Options) {
+			o.Observers = append(o.Observers, otelbites.Tracing(otelbites.Config{TracerProvider: tc.tp}))
+		})
 		t.Logf("%s: %.0f allocations a request more than without the Observer (%.0f against %.0f)", tc.name, got-base, got, base)
 		if got-base > tc.max {
 			t.Errorf("%s: %.0f more allocations than without the Observer, over %.0f", tc.name, got-base, tc.max)
@@ -390,17 +396,13 @@ func TestA5xxSpanRecordsTheApplicationsErrorAndAPanicItsValueAndStack(t *testing
 
 func TestARequestConfigSkipPassesOverGetsNoSpanAndTheNextRequestStillDoes(t *testing.T) {
 	rec, tp := recorder()
-	app := bites.New(
-		bites.WithClock(bitetest.NewClock()),
-		bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
-		bites.WithObserver(otelbites.Tracing(otelbites.Config{
-			TracerProvider: tp,
-			Skip:           func(r bites.Request) bool { return r.Path() == "/ping" },
-		})),
-	)
-	app.Public()
-	app.Get("/ping", func(context.Context, struct{}) (user, error) { return user{}, nil })
-	app.Get("/users/{id}", func(_ context.Context, in userIn) (user, error) { return user{ID: in.Path.ID}, nil })
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Observers: []bites.Observer{otelbites.Tracing(otelbites.Config{
+		TracerProvider: tp,
+		Skip:           func(r bites.Request) bool { return r.Path() == "/ping" },
+	})}})
+
+	app.Public().Get("/ping", func(context.Context, struct{}) (user, error) { return user{}, nil })
+	app.Public().Get("/users/{id}", func(_ context.Context, in userIn) (user, error) { return user{ID: in.ID}, nil })
 	srv := bitetest.Start(t, app)
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/ping"}); r.Status != 200 {
 		t.Fatalf("%d %s", r.Status, r.Text())
@@ -417,4 +419,13 @@ func TestARequestConfigSkipPassesOverGetsNoSpanAndTheNextRequestStillDoes(t *tes
 			t.Errorf("a span was recorded for /ping: %q", e.Name())
 		}
 	}
+}
+
+// optionsOf is the Options the functions fs set, in order.
+func optionsOf(fs ...func(*bites.Options)) bites.Options {
+	var o bites.Options
+	for _, f := range fs {
+		f(&o)
+	}
+	return o
 }

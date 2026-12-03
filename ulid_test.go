@@ -24,8 +24,8 @@ type ulidPostIn struct {
 }
 
 type ulidGetIn struct {
-	Path  struct{ ID bites.ULID }
-	Query struct{ After bites.Opt[bites.ULID] }
+	ID    bites.ULID            `path:"id"`
+	After bites.Opt[bites.ULID] `query:"after"`
 }
 
 type ulidSetIn struct {
@@ -33,19 +33,19 @@ type ulidSetIn struct {
 }
 
 func ulidApp(clk *bitetest.Clock, made *[]bites.ULID) *bites.App {
-	app := bites.New(bites.WithClock(clk))
-	app.Public()
+	app := bites.New(bites.Options{Clock: clk})
+
 	var show bites.Route[ulidGetIn]
-	app.Post("/docs", func(ctx context.Context, in ulidPostIn) (bites.Created[ulidDoc], error) {
+	app.Public().Post("/docs", func(ctx context.Context, in ulidPostIn) (bites.Created[ulidDoc], error) {
 		d := ulidDoc{ID: bites.NewULID(ctx), Text: in.Body.Text}
 		*made = append(*made, d.ID)
-		return bites.CreatedAt(show, d, func(in *ulidGetIn) { in.Path.ID = d.ID }), nil
+		return bites.CreatedAt(show, d, func(in *ulidGetIn) { in.ID = d.ID }), nil
 	})
-	show = app.Get("/docs/{id}", func(_ context.Context, in ulidGetIn) (ulidDoc, error) {
-		return ulidDoc{ID: in.Path.ID, Text: in.Query.After.Or(bites.ULID{}).String()}, nil
+	show = app.Public().Get("/docs/{id}", func(_ context.Context, in ulidGetIn) (ulidDoc, error) {
+		return ulidDoc{ID: in.ID, Text: in.After.Or(bites.ULID{}).String()}, nil
 	})
-	app.Put("/docs", func(_ context.Context, in ulidSetIn) (bites.NoContent, error) { return bites.NoContent{}, nil })
-	app.OpenAPI("/openapi.json", bites.Info{Title: "Docs", Version: "1"})
+	app.Public().Put("/docs", func(_ context.Context, in ulidSetIn) (bites.NoContent, error) { return bites.NoContent{}, nil })
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Docs", Version: "1"})
 	return app
 }
 
@@ -105,11 +105,13 @@ func TestAULIDThatIsNotOneIsA400NamingTheFieldInThePathTheQueryAndTheBody(t *tes
 
 func TestAListOfULIDsMayBeRequiredToBeDistinct(t *testing.T) {
 	type in struct {
-		Body struct{ IDs ulidSet }
+		Body struct {
+			IDs ulidSet `validate:"unique"`
+		}
 	}
 	app := bites.New()
-	app.Public()
-	app.Put("/x", func(_ context.Context, _ in) (bites.NoContent, error) { return bites.NoContent{}, nil })
+
+	app.Public().Put("/x", func(_ context.Context, _ in) (bites.NoContent, error) { return bites.NoContent{}, nil })
 	srv := bitetest.Start(t, app)
 	id := bites.NewULID(context.Background()).String()
 	r := srv.Do(bitetest.Request{Method: "PUT", Target: "/x", Body: []byte(`{"ids":["` + id + `","` + strings.ToLower(id) + `"]}`), Header: map[string][]string{"Content-Type": {"application/json"}}})
@@ -119,8 +121,6 @@ func TestAListOfULIDsMayBeRequiredToBeDistinct(t *testing.T) {
 }
 
 type ulidSet []bites.ULID
-
-func (ulidSet) Unique() bool { return true }
 
 func TestTheAPIDocumentDescribesAULIDAsAStringOfFormatULIDWithItsPattern(t *testing.T) {
 	var made []bites.ULID
@@ -143,26 +143,26 @@ func TestAULIDCannotBeRegisteredWithATextFormatBecauseTheCoreReadsAndDescribesIt
 		if r := recover(); r != nil {
 			msg = r.(error).Error()
 		}
-		if !strings.Contains(msg, `WithTextFormat[ULID]: bites.ULID is read, written and described by the core as format "ulid"`) {
+		if !strings.Contains(msg, `TextFormat[ULID]: bites.ULID is read, written and described by the core as format "ulid"`) {
 			t.Fatalf("got %q", msg)
 		}
 	}()
-	bites.New(bites.WithTextFormat[bites.ULID]("ulid"))
+	bites.New(bites.Options{Types: []bites.TypeInfo{bites.TextFormat[bites.ULID]("ulid")}})
 }
 
 type foreignULIDIn struct {
-	Path struct{ ID testulid.ULID }
+	ID testulid.ULID `path:"id"`
 }
 
 func TestAULIDOfAnotherPackageIsNamedAtStartWithBitesULIDAsTheWayToGetOne(t *testing.T) {
 	var logs bytes.Buffer
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
-	app.Public()
-	app.Get("/docs/{id}", func(_ context.Context, in foreignULIDIn) (bites.NoContent, error) { return bites.NoContent{}, nil })
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+
+	app.Public().Get("/docs/{id}", func(_ context.Context, in foreignULIDIn) (bites.NoContent, error) { return bites.NoContent{}, nil })
 	bitetest.Start(t, app)
 	out := logs.String()
 	if strings.Count(out, "a ULID type of another package is read as text with no format") != 1 || !strings.Contains(out, "use bites.ULID") ||
-		!strings.Contains(out, `first="GET foreignULIDIn.Path.ID"`) {
+		!strings.Contains(out, `first="GET foreignULIDIn.ID"`) {
 		t.Fatalf("the start-up log does not name the type once with its field and bites.ULID:\n%s", out)
 	}
 }

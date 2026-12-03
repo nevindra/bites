@@ -9,18 +9,12 @@ import (
 	"github.com/nevindra/bites"
 )
 
-// A type says its length once in a Length method; decoding checks it and the OpenAPI document
-// states it.
+// The field that holds one says its length in a validate tag; decoding checks it and the OpenAPI
+// document states it.
 type (
 	roomName    string
 	messageText string
 )
-
-func (roomName) Length() (min, max int) { return 3, 40 }
-
-// A text is at most 1000 characters so a notification stays under Postgres's limit of 7999 bytes
-// (4 bytes a character, 6 when JSON escapes it, is 6000 at most).
-func (messageText) Length() (min, max int) { return 1, 1000 }
 
 const (
 	defaultPage = 20
@@ -53,7 +47,7 @@ type MessagePage struct {
 type CreateRoom struct {
 	User User
 	Body struct {
-		Name roomName
+		Name roomName `validate:"min=3,max=40"`
 	}
 }
 
@@ -72,28 +66,26 @@ func (c *Chat) CreateRoom(ctx context.Context, in CreateRoom) (bites.Created[Roo
 // the route that serves it. The Location is a path the client follows, so it carries the prefix a
 // proxy in front strips (ADR 0025): the app is told it by CHAT_PUBLIC_URL rather than by a header.
 func createdIn[T any](c *Chat, room int64, body T) bites.Created[T] {
-	out := bites.CreatedAt(c.history, body, func(in *ReadHistory) { in.Path.ID = room })
+	out := bites.CreatedAt(c.history, body, func(in *ReadHistory) { in.ID = room })
 	out.Location = c.prefix + out.Location
 	return out
 }
 
 type ListRooms struct {
-	Query struct {
-		After bites.Opt[bites.PositiveInt64]
-		Limit bites.Opt[bites.PositiveInt]
-	}
+	After bites.Opt[int64] `query:"after" validate:"min=1"`
+	Limit bites.Opt[int]   `query:"limit" validate:"min=1"`
 }
 
-func (l ListRooms) Validate() error {
-	if l.Query.Limit.Or(defaultPage) > maxPage {
-		return bites.Invalid("query.limit", "at most 100")
+func (l *ListRooms) Validate() error {
+	if l.Limit.Or(defaultPage) > maxPage {
+		return bites.InvalidAt("query.limit", "at most 100")
 	}
 	return nil
 }
 
 func (c *Chat) ListRooms(ctx context.Context, in ListRooms) (RoomPage, error) {
-	limit := int(in.Query.Limit.Or(defaultPage))
-	rooms, err := c.store.ListRooms(ctx, int64(in.Query.After.Or(0)), limit+1)
+	limit := int(in.Limit.Or(defaultPage))
+	rooms, err := c.store.ListRooms(ctx, int64(in.After.Or(0)), limit+1)
 	if err != nil {
 		return RoomPage{}, err
 	}
@@ -112,22 +104,24 @@ func (c *Chat) ListRooms(ctx context.Context, in ListRooms) (RoomPage, error) {
 
 type PostMessage struct {
 	User User
-	Path struct{ ID int64 }
+	ID   int64 `path:"id"`
 	Body struct {
-		Text messageText
+		// At most 1000 characters, so a notification stays under Postgres's limit of 7999 bytes (4
+		// bytes a character, 6 when JSON escapes it, is 6000 at most).
+		Text messageText `validate:"min=1,max=1000"`
 	}
 }
 
 // Validate refuses a text of spaces, which the length alone lets through.
-func (p PostMessage) Validate() error {
+func (p *PostMessage) Validate() error {
 	if strings.TrimSpace(string(p.Body.Text)) == "" {
-		return bites.Invalid("body.text", "must not be blank")
+		return bites.InvalidAt("body.text", "must not be blank")
 	}
 	return nil
 }
 
 func (c *Chat) PostMessage(ctx context.Context, in PostMessage) (bites.Created[Message], error) {
-	m, err := c.store.PostMessage(ctx, in.Path.ID, in.User.Name, string(in.Body.Text))
+	m, err := c.store.PostMessage(ctx, in.ID, in.User.Name, string(in.Body.Text))
 	if errors.Is(err, ErrNoRoom) {
 		return bites.Created[Message]{}, bites.NotFound("no such room")
 	}
@@ -140,28 +134,26 @@ func (c *Chat) PostMessage(ctx context.Context, in PostMessage) (bites.Created[M
 }
 
 type ReadHistory struct {
-	Path  struct{ ID int64 }
-	Query struct {
-		Before bites.Opt[bites.PositiveInt64]
-		Limit  bites.Opt[bites.PositiveInt]
-	}
+	ID     int64            `path:"id"`
+	Before bites.Opt[int64] `query:"before" validate:"min=1"`
+	Limit  bites.Opt[int]   `query:"limit" validate:"min=1"`
 }
 
-func (r ReadHistory) Validate() error {
-	if r.Query.Limit.Or(defaultPage) > maxPage {
-		return bites.Invalid("query.limit", "at most 100")
+func (r *ReadHistory) Validate() error {
+	if r.Limit.Or(defaultPage) > maxPage {
+		return bites.InvalidAt("query.limit", "at most 100")
 	}
 	return nil
 }
 
 func (c *Chat) History(ctx context.Context, in ReadHistory) (MessagePage, error) {
-	if ok, err := c.store.RoomExists(ctx, in.Path.ID); err != nil {
+	if ok, err := c.store.RoomExists(ctx, in.ID); err != nil {
 		return MessagePage{}, err
 	} else if !ok {
 		return MessagePage{}, bites.NotFound("no such room")
 	}
-	limit := int(in.Query.Limit.Or(defaultPage))
-	msgs, err := c.store.History(ctx, in.Path.ID, int64(in.Query.Before.Or(0)), limit+1)
+	limit := int(in.Limit.Or(defaultPage))
+	msgs, err := c.store.History(ctx, in.ID, int64(in.Before.Or(0)), limit+1)
 	if err != nil {
 		return MessagePage{}, err
 	}
@@ -185,23 +177,23 @@ type Say struct {
 
 type JoinRoom struct {
 	User User
-	Path struct{ ID int64 }
+	ID   int64 `path:"id"`
 }
 
 // Join runs after the Providers and before the 101: a caller with no token is a 401 and a room
 // that does not exist a 404, both as ordinary problem+json, and neither opens a socket.
 func (c *Chat) Join(ctx context.Context, in JoinRoom, s *bites.Socket[Frame]) (bites.Inbox[Frame, Say], error) {
-	ok, err := c.store.RoomExists(ctx, in.Path.ID)
+	ok, err := c.store.RoomExists(ctx, in.ID)
 	if err != nil {
 		return bites.Inbox[Frame, Say]{}, err
 	}
 	if !ok {
 		return bites.Inbox[Frame, Say]{}, bites.NotFound("no such room")
 	}
-	if err := c.hub.Join(in.Path.ID, s); err != nil {
+	if err := c.hub.Join(in.ID, s); err != nil {
 		return bites.Inbox[Frame, Say]{}, err
 	}
-	room, author := in.Path.ID, in.User.Name
+	room, author := in.ID, in.User.Name
 	return bites.Inbox[Frame, Say]{
 		// OnMessage stores the message and announces it. The sender sees it come back through
 		// the broker like every other socket, so there is one path from a message to a socket.
@@ -225,19 +217,19 @@ func (c *Chat) Join(ctx context.Context, in JoinRoom, s *bites.Socket[Frame]) (b
 }
 
 type WatchRoom struct {
-	Path struct{ ID int64 }
+	ID int64 `path:"id"`
 }
 
 // Watch is the room as Server-Sent Events, for a client that only reads: each message is one
 // event of JSON, and a resync event says to read the history again. A room that does not exist is
 // a 404 before the stream opens.
 func (c *Chat) Watch(ctx context.Context, in WatchRoom) (bites.Events[Frame], error) {
-	if ok, err := c.store.RoomExists(ctx, in.Path.ID); err != nil {
+	if ok, err := c.store.RoomExists(ctx, in.ID); err != nil {
 		return bites.Events[Frame]{}, err
 	} else if !ok {
 		return bites.Events[Frame]{}, bites.NotFound("no such room")
 	}
-	return c.hub.Watch(in.Path.ID)
+	return c.hub.Watch(in.ID)
 }
 
 func itoa(n int64) string {

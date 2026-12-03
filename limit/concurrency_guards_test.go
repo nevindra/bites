@@ -49,7 +49,7 @@ func inLimiterWait() bool {
 func TestARequestThatFindsLimitRunningWaitsInsteadOfRunningBesideThem(t *testing.T) {
 	rig := newLimiterRig()
 	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 2, Backlog: 2, MaxWait: time.Minute})
-	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim)) })
+	srv := startWith(t, func(app *bites.App) { app.Public().Get("/r", rig.handler, bites.Use(lim)) })
 	var chs []<-chan bitetest.Response
 	for range 3 {
 		chs = append(chs, doAsync(srv, req("GET", "/r")))
@@ -72,7 +72,7 @@ func TestARequestThatFindsLimitRunningWaitsInsteadOfRunningBesideThem(t *testing
 func TestARequestThatFindsTheBacklogFullIsRefusedAtOnceAndNeverJoinsIt(t *testing.T) {
 	rig := newLimiterRig()
 	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 1, MaxWait: time.Minute})
-	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim)) })
+	srv := startWith(t, func(app *bites.App) { app.Public().Get("/r", rig.handler, bites.Use(lim)) })
 	running := doAsync(srv, req("GET", "/r"))
 	<-rig.entered
 	waiting := doAsync(srv, req("GET", "/r"))
@@ -94,7 +94,7 @@ func TestARequestThatFindsTheBacklogFullIsRefusedAtOnceAndNeverJoinsIt(t *testin
 func TestARunningRequestThatEndsWithAWaiterHandsItsSlotToTheWaiterAtOnce(t *testing.T) {
 	rig := newLimiterRig()
 	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 2, MaxWait: time.Minute})
-	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim)) })
+	srv := startWith(t, func(app *bites.App) { app.Public().Get("/r", rig.handler, bites.Use(lim)) })
 	first := doAsync(srv, req("GET", "/r?id=a"))
 	<-rig.entered
 	second := doAsync(srv, req("GET", "/r?id=b"))
@@ -123,7 +123,7 @@ func TestARequestThatFindsItsSlotFreedBetweenItsLookAndItsJoinTakesTheSlotInstea
 	rig := newLimiterRig()
 	clk := &hookClock{Clock: bitetest.NewClock()}
 	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 1, MaxWait: time.Minute})
-	srv := startWith(t, func(app *bites.App) { app.Get("/r", rig.handler, bites.Use(lim)) }, bites.WithClock(clk))
+	srv := startWith(t, func(app *bites.App) { app.Public().Get("/r", rig.handler, bites.Use(lim)) }, func(o *bites.Options) { o.Clock = clk })
 	first := doAsync(srv, req("GET", "/r?id=a"))
 	<-rig.entered
 	firstDone := make(chan bitetest.Response, 1)

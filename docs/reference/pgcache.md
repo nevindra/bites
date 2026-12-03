@@ -9,7 +9,7 @@
 ```go
 store := pgcache.New(pgcache.Options{DB: pool})
 if err := pgmigrate.Run(ctx, pool, store.Migrations()); err != nil { /* before the app starts */ }
-app.Service(store.Service())
+app.Manage(store.Service())
 c := cache.New(cache.Options{Store: store})
 ```
 

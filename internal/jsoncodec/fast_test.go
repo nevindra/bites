@@ -2,7 +2,6 @@ package jsoncodec
 
 import (
 	"reflect"
-	"strings"
 	"testing"
 	"unsafe"
 
@@ -20,8 +19,8 @@ type Flat struct {
 	Ratio  float32
 	Score  float64
 	Active bool
-	Level  Level
-	Code   jCode
+	Level  Level `validate:"oneof=low high"`
+	Code   jCode `validate:"min=1,max=3"`
 	N      wire.PositiveInt
 	Nick   wire.Opt[string]
 	Page   wire.Opt[int]
@@ -170,53 +169,39 @@ func BenchmarkDecodeAFlatBody(b *testing.B) {
 
 type fastMail string
 
-func (m fastMail) Check() error {
-	if len(m) == 0 || m[0] == '@' {
-		return errFastMail
-	}
-	return nil
-}
-
-var errFastMail = &wire.TextError{}
-
 type CheckedFlat struct {
-	Mail fastMail
-	Cc   wire.Opt[fastMail]
+	Mail fastMail           `pattern:"^[^@]"`
+	Cc   wire.Opt[fastMail] `pattern:"^[^@]"`
+	N    int                `validate:"oneof=1 2"`
+	ID   int64              `validate:"readonly"`
 }
 
-func TestAFlatBodyWhoseFieldsHaveACheckStaysOnTheFastPathUntilACheckFails(t *testing.T) {
+func TestAFlatBodyWhoseFieldsHaveRulesStaysOnTheFastPathUntilARuleFails(t *testing.T) {
 	d, err := CompileDecoder(reflect.TypeFor[CheckedFlat](), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !d.fast {
-		t.Fatal("a flat struct whose fields have a Check is not on the fast path")
+		t.Fatal("a flat struct whose fields have rules is not on the fast path")
 	}
 	var v CheckedFlat
-	if !d.decodeFast([]byte(`{"mail":"a@b","cc":"c@d"}`), unsafe.Pointer(&v)) || v.Mail != "a@b" || v.Cc.Or("") != "c@d" {
-		t.Fatalf("a body whose checks pass was not decoded on the fast path: %+v", v)
+	if !d.decodeFast([]byte(`{"mail":"a@b","cc":"c@d","n":2}`), unsafe.Pointer(&v)) || v.Mail != "a@b" || v.Cc.Or("") != "c@d" || v.N != 2 {
+		t.Fatalf("a body whose rules pass was not decoded on the fast path: %+v", v)
 	}
-	if d.decodeFast([]byte(`{"mail":"@b"}`), unsafe.Pointer(&v)) {
-		t.Fatal("a body whose check fails was accepted by the fast path, which reports no errors")
+	for _, body := range []string{`{"mail":"@b","n":1}`, `{"mail":"a","n":3}`, `{"mail":"a","n":1,"id":4}`} {
+		if d.decodeFast([]byte(body), unsafe.Pointer(&v)) {
+			t.Fatalf("%s: a body a rule refuses was accepted by the fast path, which reports no errors", body)
+		}
 	}
 }
 
-// The cost of a Check on the fast path: one body, decoded into a type whose second field is a
-// plain string and into one whose second field checks itself (docs/research/type-rules).
-type benchMail string
-
-func (m benchMail) Check() error {
-	if strings.IndexByte(string(m), '@') < 1 {
-		return errFastMail
-	}
-	return nil
-}
-
+// The cost of a rule on the fast path: one body, decoded into a type whose second field is a
+// plain string and into one whose second field is checked as an email (docs/research/type-rules).
 type (
 	benchPlain   struct{ Name, Mail string }
 	benchChecked struct {
 		Name string
-		Mail benchMail
+		Mail string `validate:"email"`
 	}
 )
 

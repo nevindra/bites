@@ -53,24 +53,32 @@ func waitRecords(t *testing.T, srv *bitetest.Server, lb *logBuf, n int) []map[st
 
 // startJSON starts the app with a JSON logger into the returned buffer as the app's logger, and
 // AccessLog() as its Observer.
-func startJSON(t *testing.T, clk *bitetest.Clock, register func(*bites.App), opts ...bites.Option) (*bitetest.Server, *logBuf) {
+func startJSON(t *testing.T, clk *bitetest.Clock, register func(*bites.App), mods ...func(*bites.Options)) (*bitetest.Server, *logBuf) {
 	t.Helper()
 	lb := &logBuf{}
-	if len(opts) == 0 {
-		opts = []bites.Option{bites.WithObserver(bites.AccessLog())}
+	o := bites.Options{Clock: clk, Logger: slog.New(slog.NewJSONHandler(lb, nil))}
+	if len(mods) == 0 {
+		o.Observers = []bites.Observer{bites.AccessLog()}
 	}
-	opts = append([]bites.Option{bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewJSONHandler(lb, nil)))}, opts...)
-	app := bites.New(opts...)
-	app.Public()
+	for _, m := range mods {
+		m(&o)
+	}
+	app := bites.New(o)
+
 	register(app)
 	return bitetest.Start(t, app), lb
+}
+
+// withObservers is the modifier that sets the app's Observers.
+func withObservers(obs ...bites.Observer) func(*bites.Options) {
+	return func(o *bites.Options) { o.Observers = obs }
 }
 
 func TestTheAccessLogWritesOneRecordPerRequestWithMethodPathStatusSizeAndDuration(t *testing.T) {
 	clk := bitetest.NewClock()
 	srv, lb := startJSON(t, clk, func(app *bites.App) {
 		app.Use(bites.RequestID())
-		app.Get("/users/{id}", func(ctx context.Context, in GetUser) (User, error) {
+		app.Public().Get("/users/{id}", func(ctx context.Context, in GetUser) (User, error) {
 			clk.Advance(1500 * time.Microsecond)
 			return getUser(ctx, in)
 		})
@@ -97,9 +105,9 @@ func TestTheAccessLogRecordIsTimedAtEndOnTheAppsClockAndHasNoSourceEvenWithAddSo
 	clk := bitetest.NewClock()
 	lb := &logBuf{}
 	lg := slog.New(slog.NewJSONHandler(lb, &slog.HandlerOptions{AddSource: true}))
-	app := bites.New(bites.WithClock(clk), bites.WithObserver(bites.AccessLog(bites.AccessLogOptions{Logger: lg})))
-	app.Public()
-	app.Get("/users/{id}", func(ctx context.Context, in GetUser) (User, error) {
+	app := bites.New(bites.Options{Clock: clk, Observers: []bites.Observer{bites.AccessLog(bites.AccessLogOptions{Logger: lg})}})
+
+	app.Public().Get("/users/{id}", func(ctx context.Context, in GetUser) (User, error) {
 		clk.Advance(2 * time.Second)
 		return getUser(ctx, in)
 	})
@@ -116,7 +124,7 @@ func TestTheAccessLogRecordIsTimedAtEndOnTheAppsClockAndHasNoSourceEvenWithAddSo
 
 func TestTheAccessLogRecordsA404A405AndA400ByTheirStatus(t *testing.T) {
 	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
-		app.Get("/users/{id}", getUser)
+		app.Public().Get("/users/{id}", getUser)
 	})
 	srv.Do(req("GET", "/nope"))
 	waitRecords(t, srv, lb, 1)
@@ -136,7 +144,7 @@ func TestTheAccessLogAddsTheAttributesAMiddlewareOrProviderAddedAfterItsOwn(t *t
 	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
 		app.Provide(sessionFromHeader(nil))
 		app.Provide(callerFromSession)
-		app.Get("/me", me, bites.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		app.Public().Get("/me", me, bites.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			req.AddLogAttrs(slog.String("tenant", "t-9"))
 			return next.Call(ctx), nil
 		})))
@@ -151,7 +159,7 @@ func TestTheAccessLogAddsTheAttributesAMiddlewareOrProviderAddedAfterItsOwn(t *t
 func TestTheAccessLogOfAStreamIsWrittenWhenItEndsWithTheBytesItSent(t *testing.T) {
 	clk := bitetest.NewClock()
 	srv, lb := startJSON(t, clk, func(app *bites.App) {
-		app.Get("/s", func(context.Context, Empty) (bites.Events[string], error) {
+		app.Public().Get("/s", func(context.Context, Empty) (bites.Events[string], error) {
 			return bites.Events[string]{Send: func(_ context.Context, e bites.EventSender[string]) error {
 				e.Comment("hi")
 				clk.Advance(2 * time.Second) // the stream's life is in the duration, not only the time to produce it
@@ -170,7 +178,7 @@ func TestTheAccessLogOfAStreamIsWrittenWhenItEndsWithTheBytesItSent(t *testing.T
 
 func TestTheAccessLogOfAStreamThatFailsBeforeItsFirstByteSaysTheStatusSent(t *testing.T) {
 	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
-		app.Get("/s", func(context.Context, Empty) (bites.Stream, error) {
+		app.Public().Get("/s", func(context.Context, Empty) (bites.Stream, error) {
 			return bites.Stream{Write: func(context.Context, *bites.StreamWriter) error {
 				return &bites.StatusError{Status: 409, Message: "taken"}
 			}}, nil
@@ -186,7 +194,7 @@ func TestTheAccessLogOfAStreamThatFailsBeforeItsFirstByteSaysTheStatusSent(t *te
 func TestTheAccessLogWritesARecordAfterAPanicWithPanickedAndThe500(t *testing.T) {
 	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
 		app.Use(bites.RequestID())
-		app.Get("/boom", func(context.Context, Empty) (Empty, error) { panic("boom") })
+		app.Public().Get("/boom", func(context.Context, Empty) (Empty, error) { panic("boom") })
 	})
 	r := srv.Do(bitetestWith("/boom", "X-Request-ID", "req-9"))
 	m := waitRecords(t, srv, lb, 1)[0]
@@ -198,8 +206,11 @@ func TestTheAccessLogWritesARecordAfterAPanicWithPanickedAndThe500(t *testing.T)
 func TestTheAccessLogSizeIsTheCompressedSizeWhenGzipCompressedTheAnswer(t *testing.T) {
 	big := strings.Repeat("abcdefgh", 1024)
 	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
-		app.Get("/big", func(context.Context, Empty) (bites.Text, error) { return bites.Text{Body: big}, nil })
-	}, bites.WithGzip(bites.Gzip{}), bites.WithObserver(bites.AccessLog()))
+		app.Public().Get("/big", func(context.Context, Empty) (bites.Text, error) { return bites.Text{Body: big}, nil })
+	}, func(o *bites.Options) {
+		o.Compression = &bites.Compression{}
+		o.Observers = []bites.Observer{bites.AccessLog()}
+	})
 	r := srv.Do(bitetestWith("/big", "Accept-Encoding", "gzip"))
 	if r.Get("Content-Encoding") != "gzip" {
 		t.Fatalf("not compressed: %v", r.Header)
@@ -222,7 +233,7 @@ func TestTheAccessLogSizeOfAProblemAMiddlewareReturnedIsTheBodySent(t *testing.T
 		app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			return bites.Problem(401, "a token is required"), nil
 		}))
-		app.Get("/users/{id}", getUser)
+		app.Public().Get("/users/{id}", getUser)
 	})
 	r := srv.Do(req("GET", "/users/1"))
 	m := waitRecords(t, srv, lb, 1)[0]
@@ -234,7 +245,7 @@ func TestTheAccessLogSizeOfAProblemAMiddlewareReturnedIsTheBodySent(t *testing.T
 func TestTheAccessLogMarksARequestWhoseClientLeftAsAbandoned(t *testing.T) {
 	started := make(chan struct{})
 	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
-		app.Get("/slow", func(ctx context.Context, _ Empty) (Empty, error) {
+		app.Public().Get("/slow", func(ctx context.Context, _ Empty) (Empty, error) {
 			close(started)
 			<-ctx.Done()
 			return Empty{}, ctx.Err()
@@ -256,8 +267,8 @@ func TestTheAccessLogMarksARequestWhoseClientLeftAsAbandoned(t *testing.T) {
 func TestTheAccessLogUsesTheLoggerAndLevelItWasGivenInsteadOfTheApps(t *testing.T) {
 	own := &logBuf{}
 	srv, appLog := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
-		app.Get("/users/{id}", getUser)
-	}, bites.WithObserver(bites.AccessLog(bites.AccessLogOptions{
+		app.Public().Get("/users/{id}", getUser)
+	}, withObservers(bites.AccessLog(bites.AccessLogOptions{
 		Logger: slog.New(slog.NewJSONHandler(own, &slog.HandlerOptions{Level: slog.LevelDebug})),
 		Level:  slog.LevelDebug,
 	})))
@@ -273,8 +284,8 @@ func TestTheAccessLogUsesTheLoggerAndLevelItWasGivenInsteadOfTheApps(t *testing.
 
 func TestTheAccessLogWritesNothingWhenItsLevelIsNotEnabled(t *testing.T) {
 	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
-		app.Get("/users/{id}", getUser)
-	}, bites.WithObserver(bites.AccessLog(bites.AccessLogOptions{Level: slog.LevelDebug}))) // the app's handler is at Info
+		app.Public().Get("/users/{id}", getUser)
+	}, withObservers(bites.AccessLog(bites.AccessLogOptions{Level: slog.LevelDebug}))) // the app's handler is at Info
 	if r := srv.Do(req("GET", "/users/1")); r.Status != 200 {
 		t.Fatal(r.Status)
 	}
@@ -287,8 +298,11 @@ func TestTheAccessLogWritesNothingWhenItsLevelIsNotEnabled(t *testing.T) {
 
 func TestTheAccessLogWritesTheTraceIdAndSpanIdOfARequestThatHasATrace(t *testing.T) {
 	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
-		app.Get("/users/{id}", getUser)
-	}, bites.WithTraceContext(bites.TraceContext{}), bites.WithObserver(bites.AccessLog()))
+		app.Public().Get("/users/{id}", getUser)
+	}, func(o *bites.Options) {
+		o.TraceContext = bites.TraceContext{On: true}
+		o.Observers = []bites.Observer{bites.AccessLog()}
+	})
 	srv.Do(bitetestWith("/users/1", "traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
 	m := waitRecords(t, srv, lb, 1)[0]
 	span, _ := m["span_id"].(string)
@@ -299,8 +313,12 @@ func TestTheAccessLogWritesTheTraceIdAndSpanIdOfARequestThatHasATrace(t *testing
 
 func TestTheAccessLogOfAFailedRequestCarriesTheApplicationsErrorAndADecodingErrorDoesNot(t *testing.T) {
 	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
-		app.Get("/fail", func(context.Context, Empty) (Empty, error) { return Empty{}, errors.New("the database is down") })
-		app.Get("/users/{id}", func(context.Context, struct{ Path struct{ ID int64 } }) (Empty, error) { return Empty{}, nil })
+		app.Public().Get("/fail", func(context.Context, Empty) (Empty, error) { return Empty{}, errors.New("the database is down") })
+		app.Public().Get("/users/{id}", func(context.Context, struct {
+			ID int64 `path:"id"`
+		}) (Empty, error) {
+			return Empty{}, nil
+		})
 	})
 	srv.Do(bitetestWith("/fail", "X-Any", "1"))
 	srv.Do(bitetestWith("/users/x", "X-Any", "1"))
@@ -326,11 +344,13 @@ func TestTheAccessLogPathOptionReplacesThePathOfEveryRecordAndALogThatNeverSawTh
 		return p
 	}
 	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
-		app.Get("/feed/{token}", func(_ context.Context, in struct{ Path struct{ Token string } }) (string, error) {
+		app.Public().Get("/feed/{token}", func(_ context.Context, in struct {
+			Token string `path:"token"`
+		}) (string, error) {
 			return "ics", nil
 		})
-		app.Get("/users/{id}", getUser)
-	}, bites.WithObserver(bites.AccessLog(bites.AccessLogOptions{Path: hide})))
+		app.Public().Get("/users/{id}", getUser)
+	}, withObservers(bites.AccessLog(bites.AccessLogOptions{Path: hide})))
 	srv.Do(req("GET", "/feed/s3cr3t-token"))
 	srv.Do(req("GET", "/users/7"))
 	srv.Do(req("GET", "/feed/another-s3cr3t/missing")) // a 404 under the same prefix is logged hidden too
@@ -351,10 +371,12 @@ func TestTheAccessLogPathOptionReplacesThePathOfEveryRecordAndALogThatNeverSawTh
 
 func TestTheAccessLogPathOptionThatPanicsLogsAPlaceholderNeverTheRawPath(t *testing.T) {
 	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
-		app.Get("/feed/{token}", func(_ context.Context, in struct{ Path struct{ Token string } }) (string, error) {
+		app.Public().Get("/feed/{token}", func(_ context.Context, in struct {
+			Token string `path:"token"`
+		}) (string, error) {
 			return "ics", nil
 		})
-	}, bites.WithObserver(bites.AccessLog(bites.AccessLogOptions{Path: func(string) string { panic("redaction broke") }})))
+	}, withObservers(bites.AccessLog(bites.AccessLogOptions{Path: func(string) string { panic("redaction broke") }})))
 	srv.Do(req("GET", "/feed/s3cr3t-token"))
 	m := waitRecords(t, srv, lb, 1)[0]
 	if m["path"] != "[path function panicked]" {

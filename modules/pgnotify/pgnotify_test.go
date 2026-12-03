@@ -326,8 +326,8 @@ func TestATopicOnTheBrokerTellsItsSocketsToReloadAfterAGapAndDeliversAcrossInsta
 	for i := range topics {
 		topics[i] = realtime.NewTopics[frame]("room.", br[i], realtime.TopicsOptions[frame]{GapNotice: func(string) frame { return frame{Kind: "reload"} }})
 		app := bites.New()
-		app.Public()
-		app.WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[frame]) (bites.Inbox[frame, struct{}], error) {
+
+		app.Public().WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[frame]) (bites.Inbox[frame, struct{}], error) {
 			return bites.Inbox[frame, struct{}]{}, topics[i].Subscribe("1", s)
 		})
 		clients[i] = bitetest.Start(t, app).DialWS(bitetest.WSRequest{Target: "/ws"})

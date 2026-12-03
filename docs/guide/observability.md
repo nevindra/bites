@@ -27,7 +27,7 @@ func (s slowLog) End(ctx context.Context, req bites.Request, out bites.Outcome) 
 }
 
 func newWatched() *bites.App {
-	return bites.New(bites.WithObserver(bites.AccessLog(), slowLog{limit: time.Second, log: slog.Default()}))
+	return bites.New(bites.Options{Observers: []bites.Observer{bites.AccessLog(), slowLog{limit: time.Second, log: slog.Default()}}})
 }
 ```
 
@@ -35,7 +35,7 @@ End is given an [`Outcome`](../reference/observability.md#outcome): the route pa
 
 **Use an Observer to watch and a middleware to act.** A middleware sees the chain return, and the chain returns before four things an Observer sees: a stream's body, which is written after every middleware has returned; a panic, after which the chain does not return; the bytes gzip wrote; and the body of a `Problem` a middleware returned, rendered only when it is written. A middleware can refuse a request or add a header; an Observer cannot.
 
-- `WithObserver` takes every Observer at once. Start runs in the order given and End in reverse, so the first one wraps the others. Each End gets the context its own Start returned, which is where a tracer keeps its span.
+- `Options.Observers` takes every Observer at once. Start runs in the order given and End in reverse, so the first one wraps the others. Each End gets the context its own Start returned, which is where a tracer keeps its span.
 - A panic in Start is the request's panic: a 500, logged with its stack. A panic in End is logged and closes the connection, and the other Observers' End still run.
 - End runs on the connection's goroutine after the client has its answer: keep it short, and in a [test](./testing.md), call [`srv.WaitEnded()`](../reference/bitetest.md#bitetestserverwaitended) before reading what it recorded, rather than reading it as soon as the request returns.
 - A request the engine refuses before it could parse its head, and the health probes, are not observed.
@@ -72,7 +72,7 @@ func (o toTracker) End(ctx context.Context, req bites.Request, out bites.Outcome
 }
 
 func newReported(t tracker) *bites.App {
-	return bites.New(bites.WithObserver(bites.AccessLog(), toTracker{t: t}))
+	return bites.New(bites.Options{Observers: []bites.Observer{bites.AccessLog(), toTracker{t: t}}})
 }
 ```
 
@@ -89,15 +89,17 @@ func newReported(t tracker) *bites.App {
 
 ## Counting requests for Prometheus
 
-**[`NewMetrics()`](../reference/observability.md#newmetrics) is an Observer that counts requests by method, route pattern and status code, and [`ServeMetrics`](../reference/observability.md#appservemetrics) writes the counts in the Prometheus text format** ([ADR 0060](../adr/0060-metrics-are-an-observer-in-the-prometheus-text-format-labelled-by-what-the-app-bounds.md)). Nothing outside the standard library is involved.
+**[`NewMetrics()`](../reference/observability.md#newmetrics) is an Observer that counts requests by method, route pattern and status code, and [`ServeMetrics`](../reference/observability.md#routerservemetrics) writes the counts in the Prometheus text format** ([ADR 0060](../adr/0060-metrics-are-an-observer-in-the-prometheus-text-format-labelled-by-what-the-app-bounds.md)). Nothing outside the standard library is involved.
 
 <!-- compiles: decls -->
 ```go
+func operators(ctx context.Context, req bites.Request, d struct{}) error { return nil }
+
 func newCounted() *bites.App {
 	m := bites.NewMetrics()
-	app := bites.New(bites.WithObserver(bites.AccessLog(), m))
-	app.ServeMetrics("/metrics", m, bites.Public()) // or bites.Policy(fn) to choose who reads it
-	app.Get("/ping", func(ctx context.Context, in struct{}) (bites.Text, error) { return bites.Text{Body: "pong"}, nil }, bites.Public())
+	app := bites.New(bites.Options{Observers: []bites.Observer{bites.AccessLog(), m}})
+	app.Require(bites.Allow(operators)).ServeMetrics("/metrics", m) // the policy chooses who reads it
+	app.Public().Get("/ping", func(ctx context.Context, in struct{}) (bites.Text, error) { return bites.Text{Body: "pong"}, nil })
 	return app
 }
 ```
@@ -148,7 +150,7 @@ func (socketLog) SocketPongMissed(route string)                  {}
 
 ## Following a request across services
 
-**[`WithTraceContext`](../reference/observability.md#withtracecontext) reads the W3C `traceparent` and `tracestate` a caller sent, gives the request a span id of its own, and [`TraceFrom(ctx)`](../reference/observability.md#tracefrom) returns it to every Provider, middleware, handler and Observer** ([ADR 0059](../adr/0059-the-core-carries-w3c-trace-context-and-records-no-span.md)). The access log then carries `trace_id` and `span_id`, so one search finds this service's lines among those of the ingress, the database and the services it calls.
+**[`Options.TraceContext`](../reference/observability.md#optionstracecontext) reads the W3C `traceparent` and `tracestate` a caller sent, gives the request a span id of its own, and [`TraceFrom(ctx)`](../reference/observability.md#tracefrom) returns it to every Provider, middleware, handler and Observer** ([ADR 0059](../adr/0059-the-core-carries-w3c-trace-context-and-records-no-span.md)). The access log then carries `trace_id` and `span_id`, so one search finds this service's lines among those of the ingress, the database and the services it calls.
 
 <!-- compiles: decls -->
 ```go
@@ -171,11 +173,8 @@ func placeOrder(ctx context.Context, in struct{ Body Order }) (bites.Text, error
 }
 
 func newTraced() *bites.App {
-	app := bites.New(
-		bites.WithTraceContext(bites.TraceContext{Begin: true}),
-		bites.WithObserver(bites.AccessLog()),
-	)
-	app.Post("/orders", placeOrder, bites.Public())
+	app := bites.New(bites.Options{TraceContext: bites.TraceContext{Begin: true}, Observers: []bites.Observer{bites.AccessLog()}})
+	app.Public().Post("/orders", placeOrder)
 	return app
 }
 ```
@@ -195,13 +194,10 @@ The [`otelbites` package of `modules/otel`](../reference/otel.md) records one Op
 import "github.com/nevindra/bites/modules/otel" // the package is named otelbites
 
 tp := sdktrace.NewTracerProvider(sdktrace.WithBatcher(exporter))
-app := bites.New(
-	bites.WithTraceContext(bites.TraceContext{}),
-	bites.WithObserver(otelbites.Tracing(otelbites.Config{TracerProvider: tp}), bites.AccessLog()),
-)
+app := bites.New(bites.Options{TraceContext: bites.TraceContext{On: true}, Observers: []bites.Observer{otelbites.Tracing(otelbites.Config{TracerProvider: tp}), bites.AccessLog()}})
 ```
 
-- **The span is the caller's child.** The `traceparent` the caller sent is its remote parent; without one the span begins a trace and your sampler decides. `WithTraceContext` is optional: without it the module reads the header itself.
+- **The span is the caller's child.** The `traceparent` the caller sent is its remote parent; without one the span begins a trace and your sampler decides. `Options.TraceContext` is optional: without it the module reads the header itself.
 - **A noisy route can be left out.** `Config.Skip` takes the request and returns true for the ones that get no span, by path: `Skip: func(r bites.Request) bool { return r.Path() == "/metrics" }`.
 - **Your spans are its children.** The context the handler gets holds the span, so a database driver that traces with `ctx` makes child spans.
 - **One id everywhere.** The module gives the request the span's ids, so [`TraceFrom`](../reference/observability.md#tracefrom), an outgoing call's `TraceFrom(ctx).Child().Traceparent()` and the access log's `trace_id` and `span_id` name the span it records.

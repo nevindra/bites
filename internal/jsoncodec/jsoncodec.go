@@ -48,31 +48,67 @@ type Options struct {
 	MaxDepth int
 	// MaxErrors bounds the semantic errors one Errors holds. Default 20 (ADR 0012).
 	MaxErrors int
-	// Formats names the format of a type the app registered with WithTextFormat. A listed type
+	// Formats names the format of a type the app registered with TextFormat. A listed type
 	// is described with that format in both directions, and a request value that does not decode
 	// into it is told the format's sentence instead of "expected a valid value".
 	Formats wire.Formats
-	// JSONSchemas names the schema of a type the app registered with WithJSONSchema: a type that
+	// JSONSchemas names the schema of a type the app registered with JSONSchemaOf: a type that
 	// writes or reads its own JSON. A type like that with no entry here, and not json.RawMessage
 	// or jsontext.Value, is refused (ADR 0076).
 	JSONSchemas wire.JSONSchemas
 	// Undescribed is a plan for bytes no API document describes, the payload a Topic hands its
 	// broker (ADR 0081): a type that writes or reads its own JSON is delegated to with no
-	// WithJSONSchema registration, since there is no document for it to be opaque in; a pointer
+	// JSONSchemaOf registration, since there is no document for it to be opaque in; a pointer
 	// is read (null and an absent member are nil); and a member the payload left out is the zero
 	// value, as the encoder left out an empty Opt or an omitempty member, so nothing is required.
 	Undescribed bool
 	// ServerVariants is a plan for bytes only servers read and write, the payload a Topic hands
-	// its broker (ADR 0083): the variants of a union that its ServerOnly method names are
-	// encoded and decoded as any other. Without it an encoder refuses a value that holds one with
-	// a *ServerOnlyError and a decoder reads the tag as one the union does not have, so a client
-	// can neither be sent nor send a variant that is only the server's. The zero value is a plan
-	// for clients.
+	// its broker (ADR 0083): the variants of a union marked validate:"readonly", and the readonly
+	// members of a struct, are encoded and decoded as any other. Without it an encoder refuses a
+	// value that holds such a variant with a *ServerOnlyError, a decoder reads its tag as one the
+	// union does not have and answers a readonly member with a 400 naming it, so a client can
+	// neither be sent nor send what is only the server's. The zero value is a plan for clients.
 	ServerVariants bool
+	// Form says the type is a Form's (ADR 0044), described by the API document with the JSON
+	// codec's plan: its members' rule tags are read as a Form member's (wire.PlaceForm), whose
+	// examples are text and which may carry a default.
+	Form bool
+	// Rules are the rule tags of the field that holds the whole value, a Body section's own
+	// (Body []Item `validate:"max=100"`): CompileDecoder checks them on the root value as it checks
+	// a member's. Nil states none, and a decoder of a type alone (a WebSocket message) has none.
+	Rules *wire.FieldRules
 	// Binary reports a type that is a file of a multipart form (ADR 0044). The JSON codec never
 	// reads or writes one; the API document describes it as a string with format binary. Nil means
 	// no type is.
 	Binary func(reflect.Type) bool
+}
+
+// sourcePlace is the place of a field tagged path, query, header or cookie, PlaceNone for any other.
+func sourcePlace(tag reflect.StructTag) wire.FieldPlace {
+	for _, k := range []struct {
+		key   string
+		place wire.FieldPlace
+	}{{"path", wire.PlacePath}, {"query", wire.PlaceQuery}, {"header", wire.PlaceHeader}, {"cookie", wire.PlaceCookie}} {
+		if _, ok := tag.Lookup(k.key); ok {
+			return k.place
+		}
+	}
+	return wire.PlaceNone
+}
+
+// holdsBinary reports whether t is a file of a multipart form, or an Opt or a slice of one: the
+// members whose rule tags are a file's (accept, maxsize, width, height).
+func (o Options) holdsBinary(t reflect.Type) bool {
+	if o.Binary == nil {
+		return false
+	}
+	if k, elem, _, _ := wire.PresenceOf(t); k == wire.Optional {
+		t = elem
+	}
+	if t.Kind() == reflect.Slice {
+		t = t.Elem()
+	}
+	return o.Binary(t)
 }
 
 func (o Options) withDefaults() Options {
@@ -141,6 +177,7 @@ const (
 	msgULID       = "expected a ULID: 26 characters of Crockford base32"
 	msgValid      = "expected a valid value"
 	msgEnumPrefix = "expected one of: "
+	msgReadOnly   = "is set by the server: leave it out"
 )
 
 // ErrDepth is returned by Decode when the body nests deeper than Options.MaxDepth.
@@ -187,6 +224,7 @@ type fieldSpec struct {
 	typ       reflect.Type
 	omitEmpty bool
 	omitZero  bool
+	rules     wire.FieldRules // the field's rule tags (ADR 0021), zero when it has none
 }
 
 // collectFields lists the wire fields of struct t in Go order, inlining embedded structs and
@@ -248,9 +286,25 @@ func collectFields(t reflect.Type, o Options, path string, decoding bool) ([]fie
 				return refusal(fpath, "wire name %q is also the wire name of %s", name, prev)
 			}
 			byName[name] = fpath
+			place := wire.PlaceBody
+			if o.Form {
+				place = wire.PlaceForm
+				if o.holdsBinary(f.Type) {
+					place = wire.PlaceFile
+				}
+			} else if p := sourcePlace(f.Tag); p != wire.PlaceNone {
+				// A struct that carries a source tag is an Input written out as it is (an echo
+				// handler returns its Input): the field's rules are read as the place says, so
+				// its default and its example are the text field's and not a JSON member's.
+				place = p
+			}
+			rules, err := wire.ParseFieldRules(f, place)
+			if err != nil {
+				return refusal(fpath, "%v", err)
+			}
 			out = append(out, fieldSpec{
 				goPath: fpath, name: name, offset: base + f.Offset, typ: f.Type,
-				omitEmpty: omitEmpty, omitZero: omitZero,
+				omitEmpty: omitEmpty, omitZero: omitZero, rules: rules,
 			})
 		}
 		return nil

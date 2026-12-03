@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,15 +12,19 @@ import (
 	"github.com/nevindra/bites/bitetest"
 )
 
-func healthApp(t *testing.T, register func(*bites.App), opts ...bites.Option) (*bites.App, *bitetest.Server, *bitetest.Clock) {
+func healthApp(t *testing.T, register func(*bites.App), opts ...func(*bites.Options)) (*bites.App, *bitetest.Server, *bitetest.Clock) {
 	t.Helper()
 	clk := bitetest.NewClock()
-	app := bites.New(append([]bites.Option{bites.WithClock(clk), bites.WithHealth(bites.Health{Live: "/livez", Ready: "/readyz"})}, opts...)...)
-	app.Public()
+	o := bites.Options{Clock: clk}
+	for _, f := range opts {
+		f(&o)
+	}
+	app := bites.New(o)
+
 	if register != nil {
 		register(app)
 	}
-	app.Get("/users/{id}", getUser)
+	app.Public().Get("/users/{id}", getUser)
 	srv := bitetest.Start(t, app)
 	if r := srv.Do(req("GET", "/livez")); r.Status != 200 { // the app is serving: Shutdown has a server to stop
 		t.Fatalf("live: %d", r.Status)
@@ -51,9 +56,14 @@ func TestAHealthPathAnswersAnotherMethodWith405(t *testing.T) {
 	}
 }
 
-func TestReadyIs503ProblemJSONWhileSetReadyFalseHoldsAndLiveStays200(t *testing.T) {
-	app, srv, _ := healthApp(t, nil)
-	app.SetReady(false)
+// warming is a Component that is not ready until ready is set: a cache still filling.
+type warming struct{ ready atomic.Bool }
+
+func (w *warming) Ready() bool { return w.ready.Load() }
+
+func TestReadyIs503ProblemJSONWhileAComponentIsNotReadyAndLiveStays200(t *testing.T) {
+	w := &warming{}
+	_, srv, _ := healthApp(t, func(app *bites.App) { app.Manage(w) })
 	r := srv.Do(req("GET", "/readyz"))
 	if r.Status != 503 || r.Get("Content-Type") != "application/problem+json" || !strings.Contains(r.Text(), "the app is not ready") {
 		t.Fatalf("%d %v %s", r.Status, r.Header, r.Body)
@@ -61,7 +71,7 @@ func TestReadyIs503ProblemJSONWhileSetReadyFalseHoldsAndLiveStays200(t *testing.
 	if r := srv.Do(req("GET", "/livez")); r.Status != 200 {
 		t.Fatalf("live: %d", r.Status)
 	}
-	app.SetReady(true)
+	w.ready.Store(true)
 	if r := srv.Do(req("GET", "/readyz")); r.Status != 200 {
 		t.Fatalf("ready again: %d", r.Status)
 	}
@@ -75,7 +85,7 @@ func TestHealthIsAnsweredBeforeAppMiddlewareAndIsNotObserved(t *testing.T) {
 		app.Use(bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, _ bites.Next) (bites.Response, error) {
 			return bites.Problem(401, "a token is required"), nil
 		}))
-	}, bites.WithObserver(rec))
+	}, func(o *bites.Options) { o.Observers = []bites.Observer{rec} })
 	if r := srv.Do(req("GET", "/readyz")); r.Status != 200 {
 		t.Fatalf("an app middleware answered the probe: %d", r.Status)
 	}
@@ -88,10 +98,10 @@ func TestHealthIsAnsweredBeforeAppMiddlewareAndIsNotObserved(t *testing.T) {
 
 func TestHealthPathsAreNotInTheAPIDocument(t *testing.T) {
 	clk := bitetest.NewClock()
-	app := bites.New(bites.WithClock(clk), bites.WithHealth(bites.Health{Live: "/livez", Ready: "/readyz"}))
-	app.Public()
-	app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-	app.Get("/users/{id}", getUser)
+	app := bites.New(bites.Options{Clock: clk})
+
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+	app.Public().Get("/users/{id}", getUser)
 	srv := bitetest.Start(t, app)
 	doc := srv.Do(req("GET", "/openapi.json")).Text()
 	if !strings.Contains(doc, "/users/{id}") || strings.Contains(doc, "livez") || strings.Contains(doc, "readyz") {
@@ -100,9 +110,9 @@ func TestHealthPathsAreNotInTheAPIDocument(t *testing.T) {
 }
 
 func TestReadyFailsFromTheMomentShutdownStartsAndTheDelayKeepsServingUntilItEnds(t *testing.T) {
-	app, srv, clk := healthApp(t, nil, bites.WithShutdownDelay(5*time.Second))
+	app, srv, clk := healthApp(t, nil, func(o *bites.Options) { o.ShutdownDelay = 5 * time.Second })
 	done := make(chan error, 1)
-	go func() { done <- app.Shutdown(context.Background()) }()
+	go func() { done <- bites.ShutdownForTest(app, context.Background()) }()
 	waitFor(t, "the delay to be armed", func() bool { return clk.Pending() > 0 })
 	// During the delay the listener is open: a new connection is accepted and served.
 	if r := srv.Do(req("GET", "/readyz")); r.Status != 503 || !strings.Contains(r.Text(), "the app is shutting down") {
@@ -131,10 +141,10 @@ func TestReadyFailsFromTheMomentShutdownStartsAndTheDelayKeepsServingUntilItEnds
 }
 
 func TestTheShutdownDelayIsBoundedByHalfOfWhatIsLeftOfShutdownsContext(t *testing.T) {
-	app, _, clk := healthApp(t, nil, bites.WithShutdownDelay(time.Minute))
+	app, _, clk := healthApp(t, nil, func(o *bites.Options) { o.ShutdownDelay, o.ShutdownGrace = time.Minute, 3*time.Minute })
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	go app.Shutdown(ctx)
+	go bites.ShutdownForTest(app, ctx)
 	waitFor(t, "the delay to be armed", func() bool { return clk.Pending() > 0 })
 	at, _ := clk.Next()
 	if d := at.Sub(clk.Now()); d > 2*time.Second || d <= time.Second {
@@ -143,12 +153,12 @@ func TestTheShutdownDelayIsBoundedByHalfOfWhatIsLeftOfShutdownsContext(t *testin
 }
 
 func TestASecondShutdownDuringTheDelayWaitsForTheSameDelay(t *testing.T) {
-	app, _, clk := healthApp(t, nil, bites.WithShutdownDelay(5*time.Second))
+	app, _, clk := healthApp(t, nil, func(o *bites.Options) { o.ShutdownDelay = 5 * time.Second })
 	done := make(chan error, 2)
-	go func() { done <- app.Shutdown(context.Background()) }()
+	go func() { done <- bites.ShutdownForTest(app, context.Background()) }()
 	waitFor(t, "the delay to be armed", func() bool { return clk.Pending() > 0 })
 	clk.Advance(3 * time.Second)
-	go func() { done <- app.Shutdown(context.Background()) }()
+	go func() { done <- bites.ShutdownForTest(app, context.Background()) }()
 	time.Sleep(10 * time.Millisecond)
 	if n := clk.Pending(); n != 1 {
 		t.Fatalf("%d timers pending; the second Shutdown armed its own delay", n)
@@ -164,14 +174,57 @@ func TestASecondShutdownDuringTheDelayWaitsForTheSameDelay(t *testing.T) {
 }
 
 func TestCloseDuringTheShutdownDelayEndsIt(t *testing.T) {
-	app, _, clk := healthApp(t, nil, bites.WithShutdownDelay(5*time.Second))
+	app, _, clk := healthApp(t, nil, func(o *bites.Options) { o.ShutdownDelay = 5 * time.Second })
 	done := make(chan error, 1)
-	go func() { done <- app.Shutdown(context.Background()) }()
+	go func() { done <- bites.ShutdownForTest(app, context.Background()) }()
 	waitFor(t, "the delay to be armed", func() bool { return clk.Pending() > 0 })
-	app.Close()
+	bites.CloseForTest(app)
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Shutdown kept waiting after Close")
+	}
+}
+
+func TestHealthIsOnByDefaultAndOffTurnsItOff(t *testing.T) {
+	on := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	on.Public().Get("/users/{id}", getUser)
+	srv := bitetest.Start(t, on)
+	if r := srv.Do(req("GET", "/livez")); r.Status != 200 {
+		t.Fatalf("live by default: %d", r.Status)
+	}
+	if r := srv.Do(req("GET", "/readyz")); r.Status != 200 {
+		t.Fatalf("ready by default: %d", r.Status)
+	}
+	off := bites.New(bites.Options{Clock: bitetest.NewClock(), Health: bites.Health{Off: true}})
+	off.Public().Get("/users/{id}", getUser)
+	srv = bitetest.Start(t, off)
+	if r := srv.Do(req("GET", "/livez")); r.Status != 404 {
+		t.Fatalf("live with Health.Off: %d", r.Status)
+	}
+}
+
+func TestHealthPathsMayBeMovedOneAtATime(t *testing.T) {
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Health: bites.Health{Ready: "/ready"}})
+	app.Public().Get("/users/{id}", getUser)
+	srv := bitetest.Start(t, app)
+	if r := srv.Do(req("GET", "/ready")); r.Status != 200 {
+		t.Fatalf("ready: %d", r.Status)
+	}
+	if r := srv.Do(req("GET", "/livez")); r.Status != 200 {
+		t.Fatalf("live keeps its default: %d", r.Status)
+	}
+}
+
+func TestReadyIsTheAndOfEveryReadierComponent(t *testing.T) {
+	a, b := &warming{}, &warming{}
+	a.ready.Store(true)
+	_, srv, _ := healthApp(t, func(app *bites.App) { app.Manage(a, b) })
+	if r := srv.Do(req("GET", "/readyz")); r.Status != 503 {
+		t.Fatalf("one of two ready: %d", r.Status)
+	}
+	b.ready.Store(true)
+	if r := srv.Do(req("GET", "/readyz")); r.Status != 200 {
+		t.Fatalf("both ready: %d", r.Status)
 	}
 }

@@ -67,9 +67,15 @@ func TestDescribeFollowsTheDirectionForPointersAndInterfaces(t *testing.T) {
 	}
 }
 
-func TestDescribeReadsTheEnumFromValues(t *testing.T) {
-	sh, err := Describe(reflect.TypeFor[Level](), Options{}, Decoding)
-	if err != nil || sh.Kind != KindEnum || !slices.Equal(sh.Enum, []string{"low", "high"}) {
-		t.Errorf("%v %v", sh, err)
+func TestDescribeReadsTheEnumFromTheFieldsOneof(t *testing.T) {
+	sh, err := Describe(reflect.TypeFor[Order](), Options{}, Decoding)
+	if err != nil || sh.Kind != KindStruct {
+		t.Fatalf("%v %v", sh, err)
 	}
+	for _, f := range sh.Fields {
+		if f.Name == "level" && slices.Equal(f.Rules.Enum, []string{"low", "high"}) {
+			return
+		}
+	}
+	t.Errorf("no level field with its enum: %+v", sh.Fields)
 }

@@ -83,7 +83,7 @@ func TestAnObserverIsToldWhenASocketOpensAndWhyItClosedAfterOnCloseHasRun(t *tes
 		t.Run(tc.name, func(t *testing.T) {
 			rec := &sockRec{}
 			e := newRoom()
-			srv, _, _ := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) }, bites.WithObserver(rec))
+			srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) }, func(o *bites.Options) { o.Observers = append(o.Observers, rec) })
 			w := memWS(t, srv, "/rooms/1")
 			rec.waitFor(t, "opened /rooms/{id}")
 			tc.do(t, w, e)
@@ -100,10 +100,10 @@ func TestAnObserverIsToldWhyASocketOnAHandlerErrorOrASlowReaderOrAShutdownClosed
 	t.Run("OnMessage returns an error", func(t *testing.T) {
 		rec := &sockRec{}
 		srv, _, _ := startWS(t, func(app *bites.App) {
-			app.WebSocket("/rooms/{id}", func(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+			app.Public().WebSocket("/rooms/{id}", func(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
 				return bites.Inbox[wsOut, wsMsg]{OnMessage: func(context.Context, *bites.Socket[wsOut], wsMsg) error { return errors.New("boom") }}, nil
 			})
-		}, bites.WithObserver(rec))
+		}, func(o *bites.Options) { o.Observers = append(o.Observers, rec) })
 		w := memWS(t, srv, "/rooms/1")
 		w.text(`{"text":"x"}`)
 		w.expectClose(1011)
@@ -113,7 +113,7 @@ func TestAnObserverIsToldWhyASocketOnAHandlerErrorOrASlowReaderOrAShutdownClosed
 	t.Run("a reader a megabyte behind", func(t *testing.T) {
 		rec := &sockRec{}
 		e := newRoom()
-		srv, _, _ := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) }, bites.WithObserver(rec))
+		srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) }, func(o *bites.Options) { o.Observers = append(o.Observers, rec) })
 		w := memWS(t, srv, "/rooms/1")
 		s := e.sock(t)
 		big := wsOut{Text: strings.Repeat("x", 100<<10)}
@@ -135,7 +135,7 @@ func TestAnObserverIsToldWhyASocketOnAHandlerErrorOrASlowReaderOrAShutdownClosed
 	t.Run("Shutdown", func(t *testing.T) {
 		rec := &sockRec{}
 		e := newRoom()
-		addr, app := serveTCP(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) }, bites.WithObserver(rec))
+		addr, app := serveTCP(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) }, func(o *bites.Options) { o.Observers = append(o.Observers, rec) })
 		c, err := net.Dial("tcp", addr)
 		if err != nil {
 			t.Fatal(err)
@@ -146,7 +146,7 @@ func TestAnObserverIsToldWhyASocketOnAHandlerErrorOrASlowReaderOrAShutdownClosed
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		done := make(chan error, 1)
-		go func() { done <- app.Shutdown(ctx) }()
+		go func() { done <- bites.ShutdownForTest(app, ctx) }()
 		w.expectClose(1001)
 		w.closeWith(1001, "")
 		w.expectEOF()
@@ -158,7 +158,7 @@ func TestAnObserverIsToldWhyASocketOnAHandlerErrorOrASlowReaderOrAShutdownClosed
 func TestAnObserverIsToldOfEachMissedPongAndThenOfThePongTimeout(t *testing.T) {
 	rec := &sockRec{}
 	e := newRoom()
-	srv, clk, _ := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) }, bites.WithObserver(rec))
+	srv, clk, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) }, func(o *bites.Options) { o.Observers = append(o.Observers, rec) })
 	w := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1", NoAutoPong: true})
 	for range 2 {
 		clk.Advance(30 * time.Second)
@@ -173,7 +173,7 @@ func TestAnObserverIsToldOfEachMissedPongAndThenOfThePongTimeout(t *testing.T) {
 func TestAPanicInASocketObserverIsLoggedAndTheSocketAndTheOthersAreUnaffected(t *testing.T) {
 	bad, good := &sockRec{panics: true}, &sockRec{}
 	e := newRoom()
-	srv, _, lb := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) }, bites.WithObserver(bad, good))
+	srv, _, lb := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) }, func(o *bites.Options) { o.Observers = append(o.Observers, bad, good) })
 	w := memWS(t, srv, "/rooms/1")
 	w.text(`{"text":"hi"}`)
 	w.expectText(`{"text":"hi"}`)
@@ -186,8 +186,8 @@ func TestAPanicInASocketObserverIsLoggedAndTheSocketAndTheOthersAreUnaffected(t 
 
 func TestAnAppWhoseObserversWatchNoSocketsStillServesSocketsAndHasNothingToCall(t *testing.T) {
 	e := newRoom()
-	srv, _, _ := startWS(t, func(app *bites.App) { app.WebSocket("/rooms/{id}", e.join) },
-		bites.WithObserver(onlyObserver{}))
+	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) },
+		func(o *bites.Options) { o.Observers = append(o.Observers, onlyObserver{}) })
 	w := memWS(t, srv, "/rooms/1")
 	w.closeWith(1000, "")
 	if info := e.waitClosed(t); info.Cause != bites.CauseClient {
@@ -204,10 +204,10 @@ func TestMetricsCountOpenSocketsAndClosesByReasonAndMissedPongsPerRoute(t *testi
 	m := bites.NewMetrics()
 	clk := bitetest.NewClock()
 	e := newRoom()
-	app := bites.New(bites.WithClock(clk), bites.WithObserver(m), bites.WithLogger(slog.New(slog.NewTextHandler(&logBuf{}, nil))))
-	app.Public()
-	app.ServeMetrics("/metrics", m)
-	app.WebSocket("/rooms/{id}", e.join)
+	app := bites.New(bites.Options{Clock: clk, Observers: []bites.Observer{m}, Logger: slog.New(slog.NewTextHandler(&logBuf{}, nil))})
+
+	app.Public().ServeMetrics("/metrics", m)
+	app.Public().WebSocket("/rooms/{id}", e.join)
 	srv := bitetest.Start(t, app)
 
 	a := memWS(t, srv, "/rooms/1")
@@ -247,7 +247,7 @@ func TestMetricsCountOpenSocketsAndClosesByReasonAndMissedPongsPerRoute(t *testi
 
 func TestMetricsOfAnAppWithNoWebSocketRouteHaveNoSocketSamples(t *testing.T) {
 	m := bites.NewMetrics()
-	srv, _ := metricsApp(t, m, func(app *bites.App, _ *bitetest.Clock) { app.Get("/users/{id}", getUser) })
+	srv, _ := metricsApp(t, m, func(app *bites.App, _ *bitetest.Clock) { app.Public().Get("/users/{id}", getUser) })
 	text := scrape(t, srv, "bites_websocket_connections_open")
 	if strings.Contains(text, "bites_websocket_connections_open{") {
 		t.Errorf("a sample without a socket:\n%s", text)

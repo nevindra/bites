@@ -64,17 +64,14 @@ var (
 //
 // Supported: string, bool, every int and uint kind (range-checked), float32 and float64,
 // time.Time (RFC 3339 with an offset), uuid.UUID, Date, a type whose pointer implements
-// encoding.TextUnmarshaler, a named string type with a Values method (an enum), and Opt or
-// Null of any of these. Absence is the caller's business; Opt's decoder sets its flag.
-//
-// A type with both UnmarshalText and Values uses UnmarshalText: the author wrote the parser,
-// and listing values is then its job.
+// encoding.TextUnmarshaler, and Opt or Null of any of these. Absence is the caller's business;
+// Opt's decoder sets its flag. An enum is the oneof rule of the field (CompileTextRules).
 //
 // Slices are refused: repeated keys are the section decoder's job, which compiles the element
 // type with CompileText and calls the result once per key (ADR 0042).
 func CompileText(t reflect.Type) (TextDecoder, error) { return CompileTextWith(t, nil) }
 
-// Formats maps a type to the format its author gave it with WithTextFormat. A type listed here
+// Formats maps a type to the format its author gave it with TextFormat. A type listed here
 // decodes from text with its UnmarshalText, and says "expected a UUID" rather than "expected a
 // valid value" when that fails.
 type Formats map[reflect.Type]string
@@ -101,39 +98,14 @@ func UnmarshalError(t reflect.Type) *TextError {
 	return &TextError{msg: "expected a valid value of type " + t.String(), Rule: RuleType}
 }
 
-// CompileTextWith is CompileText for an app that registered formats of its own.
+// CompileTextWith is CompileText for an app that registered formats of its own. A type that
+// still declares a rule method that is no longer read is refused (RuleMethodRefusal); the rules
+// of a field are its tags, compiled in by CompileTextRules.
 func CompileTextWith(t reflect.Type, f Formats) (TextDecoder, error) {
-	dec, err := compileText(t, f)
-	if err != nil {
+	if err := RuleMethodRefusal(t); err != nil {
 		return nil, err
 	}
-	if _, err := FormatOf(t); err != nil {
-		return nil, err
-	}
-	if _, err := PatternOf(t); err != nil {
-		return nil, err
-	}
-	if it, has, err := ItemsOf(t); err != nil {
-		return nil, err
-	} else if has {
-		return nil, fmt.Errorf("%s has %s, but it decodes itself from text, so its items are not counted", t, ItemsRuleName(it))
-	}
-	check, err := CheckOf(t)
-	if err != nil {
-		return nil, err
-	}
-	if check == nil {
-		return dec, nil
-	}
-	return func(dst unsafe.Pointer, s string) error {
-		if err := dec(dst, s); err != nil {
-			return err
-		}
-		if err := check(dst); err != nil {
-			return &TextError{msg: err.Error(), Rule: RuleCheck}
-		}
-		return nil
-	}, nil
+	return compileText(t, f)
 }
 
 func compileText(t reflect.Type, f Formats) (TextDecoder, error) {
@@ -214,47 +186,13 @@ func compileText(t reflect.Type, f Formats) (TextDecoder, error) {
 }
 
 func compileString(t reflect.Type) (TextDecoder, error) {
-	if m, ok := valuesMethod(t); ok {
-		vals, err := enumValues(t, m)
-		if err != nil {
-			return nil, err
-		}
+	if vals, ok := frameworkValues(t); ok {
 		return enumDecoder(vals), nil
 	}
 	return func(dst unsafe.Pointer, s string) error {
 		*(*string)(dst) = s
 		return nil
 	}, nil
-}
-
-// valuesMethod finds Values on t, or on *t.
-func valuesMethod(t reflect.Type) (reflect.Method, bool) {
-	if m, ok := t.MethodByName("Values"); ok {
-		return m, true
-	}
-	return reflect.PointerTo(t).MethodByName("Values")
-}
-
-// enumValues calls Values once, on a zero receiver, and returns the listed strings.
-func enumValues(t reflect.Type, m reflect.Method) ([]string, error) {
-	mt := m.Type
-	if mt.NumIn() != 1 || mt.NumOut() != 1 || mt.Out(0).Kind() != reflect.Slice ||
-		(mt.Out(0).Elem() != t && mt.Out(0).Elem().Kind() != reflect.String) {
-		return nil, fmt.Errorf("%s has a Values method, so it is an enum, but Values must be func() []%s or func() []string", t, t.Name())
-	}
-	recv := reflect.New(t)
-	if mt.In(0) == t {
-		recv = recv.Elem()
-	}
-	out := m.Func.Call([]reflect.Value{recv})[0]
-	vals := make([]string, out.Len())
-	for i := range vals {
-		vals[i] = out.Index(i).String()
-	}
-	if len(vals) == 0 {
-		return nil, fmt.Errorf("%s: Values returned nothing, so no request could ever be valid", t)
-	}
-	return vals, nil
 }
 
 func enumDecoder(vals []string) TextDecoder {

@@ -29,12 +29,10 @@ import (
 // kernel, over loopback TCP. A count that rises fails the test (ADR 0033).
 
 type budgetIn struct {
-	Path  struct{ ID int64 }
-	Query struct {
-		Expand Opt[bool]
-		Page   int
-	}
-	Body struct {
+	ID     int64     `path:"id"`
+	Expand Opt[bool] `query:"expand"`
+	Page   int       `query:"page"`
+	Body   struct {
 		Name  string
 		Email string
 		Age   int
@@ -50,16 +48,14 @@ type budgetOut struct {
 }
 
 func budgetHandler(_ context.Context, in budgetIn) (budgetOut, error) {
-	return budgetOut{ID: in.Path.ID, Name: in.Body.Name, Email: in.Body.Email, Age: in.Body.Age, Page: in.Query.Page}, nil
+	return budgetOut{ID: in.ID, Name: in.Body.Name, Email: in.Body.Email, Age: in.Body.Age, Page: in.Page}, nil
 }
 
 type budgetFormIn struct {
-	Path  struct{ ID int64 }
-	Query struct {
-		Expand Opt[bool]
-		Page   int
-	}
-	Form struct {
+	ID     int64     `path:"id"`
+	Expand Opt[bool] `query:"expand"`
+	Page   int       `query:"page"`
+	Form   struct {
 		Name  string
 		Email string
 		Age   int
@@ -69,7 +65,7 @@ type budgetFormIn struct {
 
 func budgetFormHandler(_ context.Context, in budgetFormIn) (budgetOut, error) {
 	f := in.Form
-	return budgetOut{ID: in.Path.ID, Name: f.Name, Email: f.Email, Age: f.Age + len(f.Tags.Or(nil)), Page: in.Query.Page}, nil
+	return budgetOut{ID: in.ID, Name: f.Name, Email: f.Email, Age: f.Age + len(f.Tags.Or(nil)), Page: in.Page}, nil
 }
 
 func formPost(target, body string) []byte {
@@ -81,7 +77,7 @@ func TestAFormPOSTCostsWhatTheJSONPOSTCostsAndOneMorePerListItFills(t *testing.T
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
-	c := memRig(t, func(a *App) { a.Post("/users/{id}", budgetFormHandler) })
+	c := memRig(t, func(a *App) { a.Public().Post("/users/{id}", budgetFormHandler) })
 	for _, tc := range []struct {
 		name, body string
 		want       float64
@@ -104,9 +100,9 @@ type line struct {
 }
 
 type budgetListIn struct {
-	Path  struct{ ID int64 }
-	Query struct{ Tags Opt[[]string] }
-	Body  struct {
+	ID   int64         `path:"id"`
+	Tags Opt[[]string] `query:"tags"`
+	Body struct {
 		Name  string
 		Lines Opt[[]line]
 		Notes Opt[[]string]
@@ -114,7 +110,7 @@ type budgetListIn struct {
 }
 
 func budgetListHandler(_ context.Context, in budgetListIn) (budgetOut, error) {
-	return budgetOut{ID: in.Path.ID, Name: in.Body.Name, Age: len(in.Body.Lines.Or(nil)) + len(in.Body.Notes.Or(nil)) + len(in.Query.Tags.Or(nil))}, nil
+	return budgetOut{ID: in.ID, Name: in.Body.Name, Age: len(in.Body.Lines.Or(nil)) + len(in.Body.Notes.Or(nil)) + len(in.Tags.Or(nil))}, nil
 }
 
 func post(target, body string) []byte {
@@ -149,12 +145,12 @@ func keepAlive(t *testing.T, c net.Conn, request []byte, wantStatus string) floa
 
 func memRig(t *testing.T, register func(*App)) net.Conn {
 	t.Helper()
-	app := New(WithClock(clock.NewFake(time.Now())), WithLogger(quiet()))
-	app.Public()
+	app := New(Options{Clock: clock.NewFake(time.Now()), Logger: quiet()})
+
 	register(app)
-	ln := memconn.Listen(app.Clock())
-	go app.Serve(ln)
-	t.Cleanup(func() { app.Close() })
+	ln := memconn.Listen(app.clk)
+	go app.Serve(context.Background(), ln)
+	t.Cleanup(func() { app.close() })
 	c, err := ln.Dial(memconn.Addr{Name: "203.0.113.9:4000"})
 	if err != nil {
 		t.Fatal(err)
@@ -168,11 +164,11 @@ func tcpRig(t *testing.T, register func(*App)) net.Conn {
 	if err != nil {
 		t.Skip(err)
 	}
-	app := New(WithLogger(quiet()))
-	app.Public()
+	app := New(Options{Logger: quiet()})
+
 	register(app)
-	go app.Serve(ln)
-	t.Cleanup(func() { app.Close() })
+	go app.Serve(context.Background(), ln)
+	t.Cleanup(func() { app.close() })
 	c, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
@@ -187,7 +183,7 @@ func TestATypedJSONPOSTWithPathQueryAndBodyAndAJSONAnswerAllocatesTwice(t *testi
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
-	c := memRig(t, func(a *App) { a.Post("/users/{id}", budgetHandler) })
+	c := memRig(t, func(a *App) { a.Public().Post("/users/{id}", budgetHandler) })
 	got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
 	t.Logf("allocations per request, typed JSON POST, Done not called: %v (the slab, the context)", got)
 	if got != 2 {
@@ -200,7 +196,7 @@ func TestATypedGETWithNoBodyAllocatesTwice(t *testing.T) {
 		t.Skip("the race detector changes allocation counts")
 	}
 	c := memRig(t, func(a *App) {
-		a.Get("/users/{id}", func(_ context.Context, in GetPlain) (budgetOut, error) { return budgetOut{ID: in.Path.ID}, nil })
+		a.Public().Get("/users/{id}", func(_ context.Context, in GetPlain) (budgetOut, error) { return budgetOut{ID: in.ID}, nil })
 	})
 	got := keepAlive(t, c, []byte("GET /users/42 HTTP/1.1\r\nHost: x\r\n\r\n"), "HTTP/1.1 200 OK")
 	if got != 2 {
@@ -208,7 +204,9 @@ func TestATypedGETWithNoBodyAllocatesTwice(t *testing.T) {
 	}
 }
 
-type GetPlain struct{ Path struct{ ID int64 } }
+type GetPlain struct {
+	ID int64 `path:"id"`
+}
 
 func TestTheSameRequestWhoseHandlerCallsDoneAllocatesThriceOverLoopbackTCP(t *testing.T) {
 	if raceEnabled {
@@ -218,7 +216,7 @@ func TestTheSameRequestWhoseHandlerCallsDoneAllocatesThriceOverLoopbackTCP(t *te
 		t.Skip("the row of ADR 0003 is the epoll watcher's; elsewhere a reader goroutine watches the connection and costs its own")
 	}
 	c := tcpRig(t, func(a *App) {
-		a.Post("/users/{id}", func(ctx context.Context, in budgetIn) (budgetOut, error) {
+		a.Public().Post("/users/{id}", func(ctx context.Context, in budgetIn) (budgetOut, error) {
 			ctx.Done()
 			return budgetHandler(ctx, in)
 		})
@@ -234,7 +232,7 @@ func TestEachListARequestFillsCostsOneAllocationAndAnEmptyOrAbsentListCostsNone(
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
-	c := memRig(t, func(a *App) { a.Post("/orders/{id}", budgetListHandler) })
+	c := memRig(t, func(a *App) { a.Public().Post("/orders/{id}", budgetListHandler) })
 	for _, tc := range []struct {
 		name, target, body string
 		want               float64
@@ -255,39 +253,51 @@ func TestEachListARequestFillsCostsOneAllocationAndAnEmptyOrAbsentListCostsNone(
 
 type budgetEmail string
 
-func (budgetEmail) Length() (int, int) { return 3, 64 }
-
-// budgetValidIn is budgetIn with a constraint type in every section that has one and a Validate
-// that passes (ADR 0021).
+// budgetValidIn is budgetIn with a rule on a path, a query and a Body field and a Validate that
+// passes (ADR 0021).
 type budgetValidIn struct {
-	Path  struct{ ID PositiveInt64 }
-	Query struct {
-		Expand Opt[bool]
-		Page   PositiveInt
-	}
-	Body struct {
-		Name  NonEmpty
-		Email budgetEmail
+	ID     int64     `path:"id" validate:"min=1"`
+	Expand Opt[bool] `query:"expand"`
+	Page   int       `query:"page" validate:"min=1"`
+	Body   struct {
+		Name  string      `validate:"min=1"`
+		Email budgetEmail `validate:"min=3,max=64"`
 		Age   int
 	}
 }
 
-func (in budgetValidIn) Validate() error {
+func (in *budgetValidIn) Validate() error {
 	if in.Body.Age < 0 {
-		return Invalid("body.age", "must not be negative")
+		return Invalid(&in.Body.Age, "must not be negative")
 	}
 	return nil
 }
 
+// budgetInvalidIn is budgetIn with a Validate that reports a negative age by the field's
+// address, so the cost of locating an Invalid is measured with no rule tag in the way.
+type budgetInvalidIn struct{ budgetIn }
+
+func (in *budgetInvalidIn) Validate() error {
+	if in.Body.Age < 0 {
+		return Invalid(&in.Body.Age, "must not be negative")
+	}
+	return nil
+}
+
+func budgetInvalidHandler(_ context.Context, in budgetInvalidIn) (budgetOut, error) {
+	return budgetHandler(context.Background(), in.budgetIn)
+}
+
 func budgetValidHandler(_ context.Context, in budgetValidIn) (budgetOut, error) {
-	return budgetOut{ID: int64(in.Path.ID), Name: string(in.Body.Name), Email: string(in.Body.Email), Age: in.Body.Age, Page: int(in.Query.Page)}, nil
+	return budgetOut{ID: int64(in.ID), Name: string(in.Body.Name), Email: string(in.Body.Email), Age: in.Body.Age, Page: int(in.Page)}, nil
 }
 
 func TestATypedJSONPOSTWithConstraintTypesAndAPassingValidateStillAllocatesTwice(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
-	c := memRig(t, func(a *App) { a.Post("/users/{id}", budgetValidHandler) })
+	NeedsRuleTags(t)
+	c := memRig(t, func(a *App) { a.Public().Post("/users/{id}", budgetValidHandler) })
 	got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
 	t.Logf("allocations per request, constraint types and a Validate that returns nil: %v", got)
 	if got != 2 {
@@ -295,8 +305,8 @@ func TestATypedJSONPOSTWithConstraintTypesAndAPassingValidateStillAllocatesTwice
 	}
 }
 
-// The same request with the rules carried by the application's own named types: a Range on the
-// path id and the page, a Length on the name, a Check on the email.
+// The same request with the rules written as tags on fields of the application's own named types:
+// a range on the path id and the page, a length on the name, a format on the email.
 type (
 	ownID    int64
 	ownPage  int
@@ -304,47 +314,32 @@ type (
 	ownEmail string
 )
 
-func (ownID) Range() (min, max int64)   { return 1, 1 << 40 }
-func (ownPage) Range() (min, max int64) { return 1, 100 }
-func (ownName) Length() (min, max int)  { return 1, 64 }
-
-var errOwnEmail = errors.New("must be an email address")
-
-func (e ownEmail) Check() error {
-	if strings.IndexByte(string(e), '@') < 1 {
-		return errOwnEmail
-	}
-	return nil
-}
-
 type budgetOwnIn struct {
-	Path  struct{ ID ownID }
-	Query struct {
-		Expand Opt[bool]
-		Page   ownPage
-	}
-	Body struct {
-		Name  ownName
-		Email ownEmail
+	ID     ownID     `path:"id" validate:"min=1,max=1099511627776"`
+	Expand Opt[bool] `query:"expand"`
+	Page   ownPage   `query:"page" validate:"min=1,max=100"`
+	Body   struct {
+		Name  ownName  `validate:"min=1,max=64"`
+		Email ownEmail `validate:"email"`
 		Age   int
 	}
 }
 
 func budgetOwnHandler(_ context.Context, in budgetOwnIn) (budgetOut, error) {
-	return budgetOut{ID: int64(in.Path.ID), Name: string(in.Body.Name), Email: string(in.Body.Email), Age: in.Body.Age, Page: int(in.Query.Page)}, nil
+	return budgetOut{ID: int64(in.ID), Name: string(in.Body.Name), Email: string(in.Body.Email), Age: in.Body.Age, Page: int(in.Page)}, nil
 }
 
-func TestATypedJSONPOSTWhoseOwnTypesCarryLengthRangeAndCheckStillAllocatesTwice(t *testing.T) {
+func TestATypedJSONPOSTWhoseOwnTypesHaveLengthRangeAndFormatTagsStillAllocatesTwice(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
-	c := memRig(t, func(a *App) { a.Post("/users/{id}", budgetOwnHandler) })
+	c := memRig(t, func(a *App) { a.Public().Post("/users/{id}", budgetOwnHandler) })
 	got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
-	t.Logf("allocations per request, own types with Length, Range and Check, fast path: %v", got)
+	t.Logf("allocations per request, own types with length, range and format tags, fast path: %v", got)
 	if got != 2 {
 		t.Fatalf("allocs/request = %v, want exactly 2 (ADR 0003: the rules add none)", got)
 	}
-	// An escape keeps the body off the fast path, so the tokenizer runs the Check.
+	// An escape keeps the body off the fast path, so the tokenizer runs the format check.
 	got = keepAlive(t, c, post("/users/42?expand=true&page=3", `{"name":"Ada\u0020Lovelace","email":"ada@example.com","age":36}`), "HTTP/1.1 200 OK")
 	t.Logf("allocations per request, the same through the tokenizer: %v", got)
 	if got != 2 {
@@ -352,9 +347,51 @@ func TestATypedJSONPOSTWhoseOwnTypesCarryLengthRangeAndCheckStillAllocatesTwice(
 	}
 	wrong := keepAlive(t, c, post("/users/42?expand=true&page=3", `{"name":"Ada","email":5,"age":36}`), "HTTP/1.1 400 Bad Request")
 	got = keepAlive(t, c, post("/users/42?expand=true&page=3", `{"name":"Ada","email":"nobody","age":36}`), "HTTP/1.1 400 Bad Request")
-	t.Logf("allocations per request, a Check fails in the body: %v (a wrong type in that field: %v)", got, wrong)
+	t.Logf("allocations per request, a format fails in the body: %v (a wrong type in that field: %v)", got, wrong)
 	if got != wrong {
-		t.Fatalf("a failed Check costs %v allocations, a wrong type %v: they must cost the same", got, wrong)
+		t.Fatalf("a failed format costs %v allocations, a wrong type %v: they must cost the same", got, wrong)
+	}
+}
+
+// budgetTaggedIn is the typed JSON request with a rule tag on every field (decisions D1): each
+// constrained field gets its own decoding node, outside the type memo, and the request path runs
+// the same checks the type rules ran, so the count stays the slab and the context.
+type budgetTaggedIn struct {
+	ID   int64  `path:"id" validate:"min=1"`
+	Page int    `query:"page" validate:"min=1,max=100"`
+	Sort string `query:"sort" validate:"oneof=name age"`
+	Body struct {
+		Name  string      `validate:"min=1,max=64" pattern:"^[A-Z]"`
+		Email string      `validate:"max=254,email"`
+		Age   int         `validate:"min=0,max=150"`
+		Role  string      `validate:"oneof=admin member"`
+		Level int         `validate:"oneof=1 2 3"`
+		Score float64     `validate:"gt=0,lt=1"`
+		ID    int64       `json:"id" validate:"readonly"`
+		Nick  Opt[string] `validate:"max=32"`
+	}
+}
+
+func budgetTaggedHandler(_ context.Context, in budgetTaggedIn) (budgetOut, error) {
+	return budgetOut{ID: in.ID, Name: in.Body.Name, Email: in.Body.Email, Age: in.Body.Age, Page: in.Page}, nil
+}
+
+func TestATypedJSONPOSTWithARuleTagOnEveryFieldStillAllocatesTwice(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector changes allocation counts")
+	}
+	c := memRig(t, func(a *App) { a.Public().Post("/users/{id}", budgetTaggedHandler) })
+	const body = `{"name":"Ada Lovelace","email":"ada@example.com","age":36,"role":"admin","level":2,"score":0.5,"nick":"ada"}`
+	got := keepAlive(t, c, post("/users/42?page=3&sort=age", body), "HTTP/1.1 200 OK")
+	t.Logf("allocations per request, a rule tag on every field, fast path: %v", got)
+	if got != 2 {
+		t.Fatalf("allocs/request = %v, want exactly 2 (ADR 0003: rule tags add none)", got)
+	}
+	// An escape keeps the body off the fast path, so the tokenizer runs every rule.
+	got = keepAlive(t, c, post("/users/42?page=3&sort=age", `{"name":"Ada\u0020Lovelace","email":"ada@example.com","age":36,"role":"admin","level":2,"score":0.5,"nick":"ada"}`), "HTTP/1.1 200 OK")
+	t.Logf("allocations per request, the same through the tokenizer: %v", got)
+	if got != 2 {
+		t.Fatalf("allocs/request = %v through the tokenizer, want exactly 2", got)
 	}
 }
 
@@ -362,15 +399,18 @@ func TestARequestWhoseValidateFailsCostsTheErrorsItBuildsAndNothingElse(t *testi
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
-	c := memRig(t, func(a *App) { a.Post("/users/{id}", budgetValidHandler) })
+	c := memRig(t, func(a *App) { a.Public().Post("/users/{id}", budgetInvalidHandler) })
 	// Validate returns one Invalid: one FieldError. The answer is built into the response buffer.
 	got := keepAlive(t, c, post("/users/42?expand=true&page=3", `{"name":"Ada Lovelace","email":"ada@example.com","age":-1}`), "HTTP/1.1 400 Bad Request")
 	t.Logf("allocations per request, Validate fails with one Invalid: %v", got)
 	if got != 3 {
 		t.Fatalf("allocs/request = %v, want 3 (the slab, the context, the FieldError Validate builds)", got)
 	}
-	// A constraint type that fails is a decoding error, and costs what any other decoding error
-	// does (its location string): a wrong type in the same field is the baseline.
+	// A rule that fails is a decoding error, and costs what any other decoding error does (its
+	// location string): a wrong type in the same field is the baseline. A Body member's rules are
+	// read by the JSON codec (wave 1A).
+	NeedsRuleTags(t)
+	c = memRig(t, func(a *App) { a.Public().Post("/users/{id}", budgetValidHandler) })
 	wrong := keepAlive(t, c, post("/users/42?expand=true&page=3", `{"name":5,"email":"ada@example.com","age":36}`), "HTTP/1.1 400 Bad Request")
 	got = keepAlive(t, c, post("/users/42?expand=true&page=3", `{"name":"","email":"ada@example.com","age":36}`), "HTTP/1.1 400 Bad Request")
 	t.Logf("allocations per request, a constraint type fails in the body: %v (a wrong type in that field: %v)", got, wrong)
@@ -400,14 +440,14 @@ func TestATypedJSONPOSTBehindMiddlewareStillAllocatesTwice(t *testing.T) {
 		name string
 		reg  func(a *App)
 	}{
-		{"one route middleware", func(a *App) { a.Post("/users/{id}", budgetHandler, Use(passThrough)) }},
+		{"one route middleware", func(a *App) { a.Public().Post("/users/{id}", budgetHandler, Use(passThrough)) }},
 		{"three route middleware", func(a *App) {
-			a.Post("/users/{id}", budgetHandler, Use(readsHeader, passThrough, readsHeader))
+			a.Public().Post("/users/{id}", budgetHandler, Use(readsHeader, passThrough, readsHeader))
 		}},
-		{"one app middleware", func(a *App) { a.Use(readsHeader); a.Post("/users/{id}", budgetHandler) }},
+		{"one app middleware", func(a *App) { a.Use(readsHeader); a.Public().Post("/users/{id}", budgetHandler) }},
 		{"app, group and route middleware", func(a *App) {
 			a.Use(readsHeader)
-			g := a.Group("/users")
+			g := a.Public().Group("/users")
 			g.Use(readsHeader)
 			g.Post("/{id}", budgetHandler, Use(readsHeader))
 		}},
@@ -417,7 +457,7 @@ func TestATypedJSONPOSTBehindMiddlewareStillAllocatesTwice(t *testing.T) {
 				_ = req.Header("authorization")
 				return next.Call(ctx), nil
 			}))
-			a.Post("/users/{id}", budgetHandler)
+			a.Public().Post("/users/{id}", budgetHandler)
 		}},
 	} {
 		target := "/users/42?expand=true&page=3"
@@ -440,15 +480,15 @@ func TestATypedJSONPOSTBehindAUseEachMiddlewareCostsWhatTheSameUseCostsAndANilOn
 		name string
 		reg  func(a *App)
 	}{
-		{"Use, for the comparison", func(a *App) { a.Post("/users/{id}", budgetHandler, Use(readsHeader)) }},
-		{"app UseEach", func(a *App) { a.UseEach(built); a.Post("/users/{id}", budgetHandler) }},
+		{"Use, for the comparison", func(a *App) { a.Public().Post("/users/{id}", budgetHandler, Use(readsHeader)) }},
+		{"app UseEach", func(a *App) { a.UseEach(built); a.Public().Post("/users/{id}", budgetHandler) }},
 		{"group UseEach and a route's own Use", func(a *App) {
-			g := a.Group("/users")
+			g := a.Public().Group("/users")
 			g.UseEach(built)
 			g.Post("/{id}", budgetHandler, Use(passThrough))
 		}},
-		{"UseEach as a route option", func(a *App) { a.Post("/users/{id}", budgetHandler, UseEach(built)) }},
-		{"UseEach that returns nil, as a route with no middleware", func(a *App) { a.UseEach(none); a.Post("/users/{id}", budgetHandler) }},
+		{"UseEach as a route option", func(a *App) { a.Public().Post("/users/{id}", budgetHandler, UseEach(built)) }},
+		{"UseEach that returns nil, as a route with no middleware", func(a *App) { a.UseEach(none); a.Public().Post("/users/{id}", budgetHandler) }},
 	} {
 		c := memRig(t, tc.reg)
 		got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
@@ -465,7 +505,7 @@ func TestA404ThroughAppMiddlewareAllocatesOnlyTheContextAndTheSlab(t *testing.T)
 	}
 	c := memRig(t, func(a *App) {
 		a.Use(passThrough)
-		a.Get("/x", func(context.Context, struct{}) (struct{}, error) { return struct{}{}, nil })
+		a.Public().Get("/x", func(context.Context, struct{}) (struct{}, error) { return struct{}{}, nil })
 	})
 	got := keepAlive(t, c, []byte("GET /nope HTTP/1.1\r\nHost: x\r\n\r\n"), "HTTP/1.1 404 Not Found")
 	t.Logf("a 404 behind app middleware: %v allocations", got)
@@ -508,17 +548,17 @@ func TestAMiddlewareThatWritesNothingInTheSlabAddsNoByteToARequest(t *testing.T)
 	// p99 of a route behind middleware paid for the 80 bytes it reserved for RequestID and a
 	// RateLimiter whether they were there or not (docs/research/middleware-p99/).
 	target := "/users/42?expand=true&page=3"
-	base := keepAliveBytes(t, memRig(t, func(a *App) { a.Post("/users/{id}", budgetHandler) }), post(target, typedBody))
+	base := keepAliveBytes(t, memRig(t, func(a *App) { a.Public().Post("/users/{id}", budgetHandler) }), post(target, typedBody))
 	for _, tc := range []struct {
 		name string
 		reg  func(a *App)
 	}{
-		{"one pass-through route middleware", func(a *App) { a.Post("/users/{id}", budgetHandler, Use(passThrough)) }},
+		{"one pass-through route middleware", func(a *App) { a.Public().Post("/users/{id}", budgetHandler, Use(passThrough)) }},
 		{"three route middleware that read a header", func(a *App) {
-			a.Post("/users/{id}", budgetHandler, Use(readsHeader, readsHeader, readsHeader))
+			a.Public().Post("/users/{id}", budgetHandler, Use(readsHeader, readsHeader, readsHeader))
 		}},
-		{"one pass-through app middleware", func(a *App) { a.Use(passThrough); a.Post("/users/{id}", budgetHandler) }},
-		{"an Observer and no middleware", func(a *App) { WithObserver(&noopObserver{})(a); a.Post("/users/{id}", budgetHandler) }},
+		{"one pass-through app middleware", func(a *App) { a.Use(passThrough); a.Public().Post("/users/{id}", budgetHandler) }},
+		{"an Observer and no middleware", func(a *App) { WithObserver(&noopObserver{})(a); a.Public().Post("/users/{id}", budgetHandler) }},
 	} {
 		got := keepAliveBytes(t, memRig(t, tc.reg), post(target, typedBody))
 		t.Logf("%s: %.0f bytes a request, %.0f with no middleware", tc.name, got, base)
@@ -538,24 +578,24 @@ func TestRequestIDKeepsItsRoomOnEveryPathThroughTheChain(t *testing.T) {
 		name string
 		reg  func(a *App)
 	}{
-		{"RequestID on the route", func(a *App) { a.Post("/users/{id}", budgetHandler, Use(RequestID())) }},
+		{"RequestID on the route", func(a *App) { a.Public().Post("/users/{id}", budgetHandler, Use(RequestID())) }},
 		{"RequestID on a group", func(a *App) {
-			g := a.Group("/users")
+			g := a.Public().Group("/users")
 			g.Use(RequestID())
 			g.Post("/{id}", budgetHandler)
 		}},
 		{"RequestID on the route of an app with an Observer", func(a *App) {
 			WithObserver(&noopObserver{})(a)
-			a.Post("/users/{id}", budgetHandler, Use(RequestID()))
+			a.Public().Post("/users/{id}", budgetHandler, Use(RequestID()))
 		}},
 		{"RequestID on the route behind a pass-through app middleware", func(a *App) {
 			a.Use(passThrough)
-			a.Post("/users/{id}", budgetHandler, Use(RequestID()))
+			a.Public().Post("/users/{id}", budgetHandler, Use(RequestID()))
 		}},
 		{"RequestID on the app, wrapped in a function with Wrap", func(a *App) {
 			id := RequestID()
 			a.Use(Wrap(id, func(ctx context.Context, req Request, next Next) (Response, error) { return id.Serve(ctx, req, next) }))
-			a.Post("/users/{id}", budgetHandler)
+			a.Public().Post("/users/{id}", budgetHandler)
 		}},
 	} {
 		c := memRig(t, tc.reg)
@@ -568,7 +608,7 @@ func TestRequestIDKeepsItsRoomOnEveryPathThroughTheChain(t *testing.T) {
 }
 
 type budgetAuthIn struct {
-	Header struct{ Authorization string }
+	Authorization string `header:"Authorization"`
 }
 
 func TestAHeaderInTheInputAndInAMiddlewareShareOneSlabOfTwiceTheHead(t *testing.T) {
@@ -578,7 +618,7 @@ func TestAHeaderInTheInputAndInAMiddlewareShareOneSlabOfTwiceTheHead(t *testing.
 	// The Input copies the 380 byte value and the head copy holds it too: a slab of the head's
 	// size alone would overflow into a third allocation (ADR 0022, docs/research/decisions-middleware R10).
 	c := memRig(t, func(a *App) {
-		a.Get("/a", func(context.Context, budgetAuthIn) (budgetOut, error) { return budgetOut{}, nil }, Use(readsHeader))
+		a.Public().Get("/a", func(context.Context, budgetAuthIn) (budgetOut, error) { return budgetOut{}, nil }, Use(readsHeader))
 	})
 	auth := make([]byte, 380)
 	for i := range auth {
@@ -605,12 +645,12 @@ func BenchmarkTypedPOSTBehindMiddleware(b *testing.B) {
 			for i := range ms {
 				ms[i] = v.mw
 			}
-			app := New(WithClock(clock.NewFake(time.Now())), WithLogger(quiet()))
-			app.Public()
-			app.Post("/users/{id}", budgetHandler, Use(ms...))
-			ln := memconn.Listen(app.Clock())
-			go app.Serve(ln)
-			defer app.Close()
+			app := New(Options{Clock: clock.NewFake(time.Now()), Logger: quiet()})
+
+			app.Public().Post("/users/{id}", budgetHandler, Use(ms...))
+			ln := memconn.Listen(app.clk)
+			go app.Serve(context.Background(), ln)
+			defer app.close()
 			c, err := ln.Dial(memconn.Addr{Name: "203.0.113.9:4000"})
 			if err != nil {
 				b.Fatal(err)
@@ -630,10 +670,12 @@ func BenchmarkTypedPOSTBehindMiddleware(b *testing.B) {
 }
 
 type budgetWorstIn struct {
-	Path   struct{ Name string }
-	Query  struct{ Q, R string }
-	Header struct{ Authorization, XTrace string }
-	Cookie struct{ Session string }
+	Name          string `path:"name"`
+	Q             string `query:"q"`
+	R             string `query:"r"`
+	Authorization string `header:"Authorization"`
+	XTrace        string `header:"X-Trace"`
+	Session       string `cookie:"session"`
 }
 
 func TestTheLongestDecodedPathQueryAndHeadersBehindMiddlewareStillFitTheSlabInTwoAllocations(t *testing.T) {
@@ -643,7 +685,7 @@ func TestTheLongestDecodedPathQueryAndHeadersBehindMiddlewareStillFitTheSlabInTw
 	// Everything percent-encoded, so nothing can be answered with a substring of the head copy:
 	// the slab is the head plus the target, and this is the case that fills the target part.
 	c := memRig(t, func(a *App) {
-		a.Get("/files/{name}", func(context.Context, budgetWorstIn) (budgetOut, error) { return budgetOut{}, nil }, Use(readsHeader))
+		a.Public().Get("/files/{name}", func(context.Context, budgetWorstIn) (budgetOut, error) { return budgetOut{}, nil }, Use(readsHeader))
 	})
 	enc := strings.Repeat("%41", 40)
 	req := "GET /files/" + enc + "?q=" + enc + "&r=" + enc + " HTTP/1.1\r\nHost: x\r\nAuthorization: " + strings.Repeat("a", 300) +
@@ -658,7 +700,7 @@ func TestTheLongestDecodedPathQueryAndHeadersBehindMiddlewareStillFitTheSlabInTw
 	req = "GET /files/x?q=" + plus + "&r=" + plus + " HTTP/1.1\r\nHost: x\r\nAuthorization: " + strings.Repeat("a", 300) +
 		"\r\nX-Trace: t\r\nCookie: session=c\r\n\r\n"
 	c2 := memRig(t, func(a *App) {
-		a.Get("/files/{name}", func(context.Context, budgetWorstIn) (budgetOut, error) { return budgetOut{}, nil }, Use(readsHeader))
+		a.Public().Get("/files/{name}", func(context.Context, budgetWorstIn) (budgetOut, error) { return budgetOut{}, nil }, Use(readsHeader))
 	})
 	if got := keepAlive(t, c2, []byte(req), "HTTP/1.1 200 OK"); got != 2 {
 		t.Fatalf("plus signs: allocs/request = %v, want exactly 2", got)
@@ -679,12 +721,10 @@ type (
 	budgetProvidedIn struct {
 		Caller budgetCaller
 		S      budgetSession
-		Path   struct{ ID int64 }
-		Query  struct {
-			Expand Opt[bool]
-			Page   int
-		}
-		Body struct {
+		ID     int64     `path:"id"`
+		Expand Opt[bool] `query:"expand"`
+		Page   int       `query:"page"`
+		Body   struct {
 			Name  string
 			Email string
 			Age   int
@@ -694,7 +734,7 @@ type (
 
 func (in budgetProvidedIn) plain() budgetIn {
 	var b budgetIn
-	b.Path.ID, b.Query.Page, b.Query.Expand = in.Path.ID, in.Query.Page, in.Query.Expand
+	b.ID, b.Page, b.Expand = in.ID, in.Page, in.Expand
 	b.Body.Name, b.Body.Email, b.Body.Age = in.Body.Name, in.Body.Email, in.Body.Age
 	return b
 }
@@ -727,14 +767,14 @@ func TestATypedJSONPOSTWhoseInputAsksForProvidedTypesStillAllocatesTwice(t *test
 	}{
 		{"two Providers with no dependencies, one of them a route option", func(a *App) {
 			a.Provide(budgetSessionOf)
-			a.Post("/users/{id}", callerHandler, Provide(func(_ context.Context, _ Request, _ struct{}) (budgetCaller, error) {
+			a.Public().Post("/users/{id}", callerHandler, Provide(func(_ context.Context, _ Request, _ struct{}) (budgetCaller, error) {
 				return budgetCaller{ID: 7, Name: "x"}, nil
 			}))
 		}},
 		{"a Provider that needs another, and adds a log attribute", func(a *App) {
 			a.Provide(budgetSessionOf)
 			a.Provide(budgetCallerOf)
-			a.Post("/users/{id}", callerHandler)
+			a.Public().Post("/users/{id}", callerHandler)
 		}},
 		{"a Provider that reads its own Header section", func(a *App) {
 			a.Provide(func(_ context.Context, _ Request, deps struct {
@@ -743,7 +783,7 @@ func TestATypedJSONPOSTWhoseInputAsksForProvidedTypesStillAllocatesTwice(t *test
 				return budgetSession{Token: deps.Header.Authorization}, nil
 			})
 			a.Provide(budgetCallerOf)
-			a.Post("/users/{id}", callerHandler)
+			a.Public().Post("/users/{id}", callerHandler)
 		}},
 		{"the same behind app and route middleware, with the request's attributes read", func(a *App) {
 			a.Use(MiddlewareFunc(func(ctx context.Context, req Request, next Next) (Response, error) {
@@ -754,7 +794,7 @@ func TestATypedJSONPOSTWhoseInputAsksForProvidedTypesStillAllocatesTwice(t *test
 			}))
 			a.Provide(budgetSessionOf)
 			a.Provide(budgetCallerOf)
-			a.Post("/users/{id}", callerHandler, Use(readsHeader))
+			a.Public().Post("/users/{id}", callerHandler, Use(readsHeader))
 		}},
 	} {
 		c := memRig(t, tc.reg)
@@ -809,7 +849,7 @@ func TestAStreamAllocatesTwiceMoreThanARequestAndAnEventAllocatesNothing(t *test
 	}
 	events := &feedEvents
 	c := memRig(t, func(a *App) {
-		a.Get("/feed", func(_ context.Context, _ feedIn) (Events[string], error) { return Events[string]{Send: feedFunc}, nil })
+		a.Public().Get("/feed", func(_ context.Context, _ feedIn) (Events[string], error) { return Events[string]{Send: feedFunc}, nil })
 	})
 	var per [3]float64
 	for i, n := range []int64{0, 1, 100} {
@@ -847,7 +887,7 @@ func TestAnEventsStreamOfAStructAllocatesWhatOneOfStringsDoesAndATypedEventAlloc
 		t.Skip("the race detector changes allocation counts")
 	}
 	c := memRig(t, func(a *App) {
-		a.Get("/feed", func(_ context.Context, _ feedIn) (Events[feedTick], error) {
+		a.Public().Get("/feed", func(_ context.Context, _ feedIn) (Events[feedTick], error) {
 			return Events[feedTick]{Send: feedTypedFunc}, nil
 		})
 	})
@@ -873,21 +913,21 @@ func BenchmarkAnEvent(b *testing.B) {
 		reg  func(a *App)
 	}{
 		{"Events[string]", func(a *App) {
-			a.Get("/feed", func(_ context.Context, _ feedIn) (Events[string], error) { return Events[string]{Send: feedFunc}, nil })
+			a.Public().Get("/feed", func(_ context.Context, _ feedIn) (Events[string], error) { return Events[string]{Send: feedFunc}, nil })
 		}},
 		{"Events", func(a *App) {
-			a.Get("/feed", func(_ context.Context, _ feedIn) (Events[feedTick], error) {
+			a.Public().Get("/feed", func(_ context.Context, _ feedIn) (Events[feedTick], error) {
 				return Events[feedTick]{Send: feedTypedFunc}, nil
 			})
 		}},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			app := New(WithClock(clock.NewFake(time.Now())), WithLogger(quiet()))
-			app.Public()
+			app := New(Options{Clock: clock.NewFake(time.Now()), Logger: quiet()})
+
 			tc.reg(app)
-			ln := memconn.Listen(app.Clock())
-			go app.Serve(ln)
-			defer app.Close()
+			ln := memconn.Listen(app.clk)
+			go app.Serve(context.Background(), ln)
+			defer app.close()
 			c, err := ln.Dial(memconn.Addr{Name: "203.0.113.9:4000"})
 			if err != nil {
 				b.Fatal(err)
@@ -957,7 +997,7 @@ func TestATypedJSONPOSTBehindTheFirstPartyMiddlewareCostsWhatTheTableOfADR0032Sa
 			if len(tc.mw) > 0 {
 				a.Use(tc.mw...)
 			}
-			a.Post("/users/{id}", budgetHandler)
+			a.Public().Post("/users/{id}", budgetHandler)
 		})
 		got := keepAlive(t, c, postWith("/users/42?expand=true&page=3", tc.extra, typedBody), "HTTP/1.1 200 OK")
 		t.Logf("%s: %v allocations per request", tc.name, got)
@@ -993,7 +1033,7 @@ func TestATypedJSONPOSTWithANoOpObserverStillAllocatesTwice(t *testing.T) {
 			if len(tc.mw) > 0 {
 				a.Use(tc.mw...)
 			}
-			a.Post("/users/{id}", budgetHandler)
+			a.Public().Post("/users/{id}", budgetHandler)
 		})
 		got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
 		t.Logf("%s: %v allocations per request", tc.name, got)
@@ -1009,7 +1049,7 @@ func TestANoOpObserverOnTheRealClockCostsNothingOverLoopbackTCP(t *testing.T) {
 	}
 	c := tcpRig(t, func(a *App) {
 		WithObserver(&noopObserver{})(a)
-		a.Post("/users/{id}", budgetHandler)
+		a.Public().Post("/users/{id}", budgetHandler)
 	})
 	got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
 	t.Logf("a no-op Observer on the real clock over loopback: %v allocations per request", got)
@@ -1024,7 +1064,7 @@ func TestAHealthProbeCostsOnlyTheContextAndARouteBesideItIsUnchanged(t *testing.
 	}
 	c := memRig(t, func(a *App) {
 		WithHealth(Health{Live: "/livez", Ready: "/readyz"})(a)
-		a.Post("/users/{id}", budgetHandler)
+		a.Public().Post("/users/{id}", budgetHandler)
 	})
 	for _, target := range []string{"/livez", "/readyz"} {
 		got := keepAlive(t, c, []byte("GET "+target+" HTTP/1.1\r\nHost: x\r\n\r\n"), "HTTP/1.1 200 OK")
@@ -1059,7 +1099,7 @@ func TestATypedJSONPOSTWithATraceContextStillAllocatesTwice(t *testing.T) {
 			if tc.mw {
 				a.Use(RequestID())
 			}
-			a.Post("/users/{id}", func(ctx context.Context, in budgetIn) (budgetOut, error) {
+			a.Public().Post("/users/{id}", func(ctx context.Context, in budgetIn) (budgetOut, error) {
 				if tr, ok := TraceFrom(ctx); ok && tr.ID == (TraceID{}) {
 					return budgetOut{}, nil
 				}
@@ -1081,7 +1121,7 @@ func TestATypedJSONPOSTCountedByMetricsStillAllocatesTwice(t *testing.T) {
 	m := NewMetrics()
 	c := memRig(t, func(a *App) {
 		WithObserver(m)(a)
-		a.Post("/users/{id}", budgetHandler)
+		a.Public().Post("/users/{id}", budgetHandler)
 	})
 	got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
 	t.Logf("a typed POST counted by Metrics: %v allocations per request", got)
@@ -1098,7 +1138,7 @@ func TestAnAccessLogWithATraceCostsWhatTheTableOfADR0059Says(t *testing.T) {
 	c := memRig(t, func(a *App) {
 		WithTraceContext(TraceContext{})(a)
 		WithObserver(AccessLog(AccessLogOptions{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))}))(a)
-		a.Post("/users/{id}", budgetHandler)
+		a.Public().Post("/users/{id}", budgetHandler)
 	})
 	got := keepAlive(t, c, postWith("/users/42?expand=true&page=3", tp, typedBody), "HTTP/1.1 200 OK")
 	t.Logf("AccessLog with trace_id and span_id: %v allocations per request", got)
@@ -1111,7 +1151,7 @@ func TestATimeoutOnTheRealClockAlsoCostsNothingOverLoopbackTCP(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
-	c := tcpRig(t, func(a *App) { a.Post("/users/{id}", budgetHandler, Use(Timeout(time.Second))) })
+	c := tcpRig(t, func(a *App) { a.Public().Post("/users/{id}", budgetHandler, Use(Timeout(time.Second))) })
 	got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
 	t.Logf("Timeout on the real clock over loopback: %v allocations per request", got)
 	if got != 2 {
@@ -1122,13 +1162,13 @@ func TestATimeoutOnTheRealClockAlsoCostsNothingOverLoopbackTCP(t *testing.T) {
 // ---- Upload and File (ADR 0044, ADR 0043) ----
 
 type budgetUpIn struct {
-	Path struct{ ID int64 }
+	ID   int64 `path:"id"`
 	Body Upload
 }
 
 func budgetUpHandler(_ context.Context, in budgetUpIn) (Text, error) {
 	for {
-		p, err := in.Body.Next()
+		p, err := in.Body.NextPart()
 		if err != nil {
 			return Text{Body: "ok"}, nil
 		}
@@ -1159,7 +1199,7 @@ func TestAnUploadRequestAllocatesTheMultipartAndOneStringBlockForEachPart(t *tes
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
-	c := memRig(t, func(a *App) { a.Post("/up/{id}", budgetUpHandler, MaxBody(1<<20)) })
+	c := memRig(t, func(a *App) { a.Public().Post("/up/{id}", budgetUpHandler, MaxBody(1<<20)) })
 	var prev float64
 	for _, tc := range []struct {
 		name    string
@@ -1182,27 +1222,8 @@ func TestAnUploadRequestAllocatesTheMultipartAndOneStringBlockForEachPart(t *tes
 	_ = prev
 }
 
-// budgetUpEachHandler reads the parts as budgetUpHandler does, through Each, with a closure that
-// captures the handler's own variables.
-func budgetUpEachHandler(_ context.Context, in budgetUpIn) (Text, error) {
-	n := 0
-	err := in.Body.Each(func(p Part) error {
-		n++
-		var buf [512]byte
-		for {
-			if _, err := p.Read(buf[:]); err != nil {
-				return nil
-			}
-		}
-	})
-	if err != nil || n < 0 {
-		return Text{}, err
-	}
-	return Text{Body: "ok"}, nil
-}
-
 type budgetRawIn struct {
-	Path struct{ ID int64 }
+	ID   int64 `path:"id"`
 	Body BodyReader
 }
 
@@ -1223,7 +1244,7 @@ func TestABodyReaderRequestAllocatesOnlyItsHandle(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
-	c := memRig(t, func(a *App) { a.Put("/raw/{id}", budgetRawHandler, MaxBody(1<<20)) })
+	c := memRig(t, func(a *App) { a.Public().Put("/raw/{id}", budgetRawHandler, MaxBody(1<<20)) })
 	body := strings.Repeat("some body bytes ", 100)
 	plain := []byte("PUT /raw/42 HTTP/1.1\r\nHost: x\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body)
 	chunkedReq := []byte("PUT /raw/42 HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" + strconv.FormatInt(int64(len(body)), 16) + "\r\n" + body + "\r\n0\r\n\r\n")
@@ -1243,32 +1264,6 @@ func TestABodyReaderRequestAllocatesOnlyItsHandle(t *testing.T) {
 	}
 }
 
-func TestReadingAnUploadWithEachAllocatesWhatTheLoopOverNextDoes(t *testing.T) {
-	if raceEnabled {
-		t.Skip("the race detector changes allocation counts")
-	}
-	loop := memRig(t, func(a *App) { a.Post("/up/{id}", budgetUpHandler, MaxBody(1<<20)) })
-	each := memRig(t, func(a *App) { a.Post("/up/{id}", budgetUpEachHandler, MaxBody(1<<20)) })
-	for _, tc := range []struct {
-		name    string
-		parts   int
-		chunked bool
-		want    float64
-	}{
-		{"no part", 0, false, 3},
-		{"one part", 1, false, 4},
-		{"three parts", 3, false, 6},
-		{"three parts, chunked", 3, true, 6},
-	} {
-		byNext := keepAlive(t, loop, multipartPOST(tc.parts, tc.chunked), "HTTP/1.1 200 OK")
-		byEach := keepAlive(t, each, multipartPOST(tc.parts, tc.chunked), "HTTP/1.1 200 OK")
-		t.Logf("%s: %v allocations per request with Next, %v with Each", tc.name, byNext, byEach)
-		if byEach != byNext || byEach != tc.want {
-			t.Errorf("%s: allocs/request with Each = %v, with Next = %v, want %v for both", tc.name, byEach, byNext, tc.want)
-		}
-	}
-}
-
 func TestAFileAnswerAllocatesWhatTheStatTheOpenAndTheStreamNeed(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
@@ -1280,7 +1275,7 @@ func TestAFileAnswerAllocatesWhatTheStatTheOpenAndTheStreamNeed(t *testing.T) {
 	t.Cleanup(func() { root.Close() })
 	os.WriteFile(filepath.Join(root.Name(), "f.txt"), []byte("0123456789"), 0o644)
 	c := memRig(t, func(a *App) {
-		a.Get("/f", func(context.Context, struct{}) (File, error) { return FileRoot(root, "f.txt"), nil })
+		a.Public().Get("/f", func(context.Context, struct{}) (File, error) { return FileRoot(root, "f.txt"), nil })
 	})
 	got := keepAlive(t, c, []byte("GET /f HTTP/1.1\r\nHost: x\r\n\r\n"), "HTTP/1.1 200 OK")
 	t.Logf("allocations per request, a File of 10 bytes from an os.Root: %v", got)
@@ -1304,7 +1299,7 @@ func TestAConditionalOrRangeFileAnswerCostsNoMoreThanTheWholeFile(t *testing.T) 
 	os.WriteFile(filepath.Join(root.Name(), "f.txt"), []byte("0123456789"), 0o644)
 	fi, _ := root.Stat("f.txt")
 	c := memRig(t, func(a *App) {
-		a.Get("/f", func(context.Context, struct{}) (File, error) { return FileRoot(root, "f.txt"), nil })
+		a.Public().Get("/f", func(context.Context, struct{}) (File, error) { return FileRoot(root, "f.txt"), nil })
 	})
 	tag := fmt.Sprintf(`"%x-%x"`, fi.ModTime().UnixNano(), fi.Size())
 	whole := keepAlive(t, c, []byte("GET /f HTTP/1.1\r\nHost: x\r\n\r\n"), "HTTP/1.1 200 OK")
@@ -1337,8 +1332,8 @@ func TestAStaticAnswerCostsWhatTheFileAnswerCostsAndATwinLookupItsStats(t *testi
 	}
 	t.Cleanup(func() { root.Close() })
 	c := memRig(t, func(a *App) {
-		a.Static("/r", Static{Root: root})
-		a.Static("/e", Static{FS: budgetStatic})
+		a.Public().Static("/r", Static{Root: root})
+		a.Public().Static("/e", Static{FS: budgetStatic})
 	})
 	const browser = "Accept-Encoding: gzip, deflate, br, zstd\r\n"
 	for _, tc := range []struct {
@@ -1385,17 +1380,19 @@ func TestATypedJSONAnswerOf4KiBAllocatesTwiceWithGzipOffAndWithItOnWhetherCompre
 		{"gzip on, client accepts only identity", true, "Accept-Encoding: identity\r\n", false, false},
 		{"gzip on, client accepts it, body under MinSize", true, "Accept-Encoding: gzip\r\n", true, false},
 	} {
-		app := New(WithClock(clock.NewFake(time.Now())), WithLogger(quiet()))
-		app.Public()
+		app := New(Options{Clock: clock.NewFake(time.Now()), Logger: quiet()})
+
 		if tc.gzip {
-			app = New(WithClock(clock.NewFake(time.Now())), WithLogger(quiet()), WithGzip(Gzip{}))
-			app.Public()
+			app = New(Options{Clock: clock.NewFake(time.Now()), Logger: quiet(), Compression: &Compression{}})
+
 		}
-		app.Get("/list/{n}", func(_ context.Context, in struct{ Path struct{ N int } }) ([]budgetOut, error) {
-			return gzipList[:in.Path.N], nil
+		app.Public().Get("/list/{n}", func(_ context.Context, in struct {
+			N int `path:"n"`
+		}) ([]budgetOut, error) {
+			return gzipList[:in.N], nil
 		})
-		ln := memconn.Listen(app.Clock())
-		go app.Serve(ln)
+		ln := memconn.Listen(app.clk)
+		go app.Serve(context.Background(), ln)
 		c, err := ln.Dial(memconn.Addr{Name: "203.0.113.9:4000"})
 		if err != nil {
 			t.Fatal(err)
@@ -1411,7 +1408,7 @@ func TestATypedJSONAnswerOf4KiBAllocatesTwiceWithGzipOffAndWithItOnWhetherCompre
 			t.Errorf("%s: allocs/request = %v, want exactly 2 (ADR 0003, ADR 0031)", tc.name, got)
 		}
 		c.Close()
-		app.Close()
+		app.close()
 	}
 }
 
@@ -1457,7 +1454,7 @@ func TestAJSONAnswerOf300KiBAllocatesTwiceOnceItsRouteHasSeenOne(t *testing.T) {
 		big[i] = budgetOut{ID: int64(i), Name: "Ada Lovelace", Email: "ada@example.com", Age: 36, Page: i}
 	}
 	c := memRig(t, func(a *App) {
-		a.Get("/big", func(context.Context, struct{}) ([]budgetOut, error) { return big, nil })
+		a.Public().Get("/big", func(context.Context, struct{}) ([]budgetOut, error) { return big, nil })
 	})
 	req := []byte("GET /big HTTP/1.1\r\nHost: x\r\n\r\n")
 	br := bufio.NewReaderSize(c, 64<<10)
@@ -1506,7 +1503,7 @@ func TestAnInterfaceReturnWithReturnsAllocatesOnceMoreThanAPlainOneForTheBoxedVa
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
-			c := memRig(t, func(a *App) { a.Post("/users/{id}", row.h, row.opts...) })
+			c := memRig(t, func(a *App) { a.Public().Post("/users/{id}", row.h, row.opts...) })
 			got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
 			t.Logf("allocations per request, interface return, %s: %v", row.name, got)
 			if got != 3 {
@@ -1536,7 +1533,7 @@ func TestAOneOfReturnAllocatesNoMoreThanAPlainOneBecauseNothingIsBoxed(t *testin
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
-			c := memRig(t, func(a *App) { a.Post("/users/{id}", row.h) })
+			c := memRig(t, func(a *App) { a.Public().Post("/users/{id}", row.h) })
 			got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
 			t.Logf("allocations per request, OneOf return, %s: %v", row.name, got)
 			if got != 2 {
@@ -1553,13 +1550,10 @@ type (
 	budgetMail string
 )
 
-func (budgetTags) Items() (min, max int) { return 1, 8 }
-func (budgetMail) Format() string        { return "email" }
-
 type budgetItemsIn struct {
 	Body struct {
-		Tags budgetTags
-		Mail budgetMail
+		Tags budgetTags `validate:"min=1,max=8"`
+		Mail budgetMail `validate:"email"`
 		Ref  uuid.UUID
 	}
 }
@@ -1578,10 +1572,10 @@ func TestAListWithItemsAndAUUIDCostsWhatAPlainListAndAStringCost(t *testing.T) {
 	}
 	const body = `{"tags":["a","b","c"],"mail":"ada@example.com","ref":"123e4567-e89b-12d3-a456-426614174000"}`
 	withItems := keepAlive(t, memRig(t, func(a *App) {
-		a.Post("/x", func(_ context.Context, in budgetItemsIn) (budgetOut, error) { return budgetOut{}, nil })
+		a.Public().Post("/x", func(_ context.Context, in budgetItemsIn) (budgetOut, error) { return budgetOut{}, nil })
 	}), post("/x", body), "HTTP/1.1 200 OK")
 	plain := keepAlive(t, memRig(t, func(a *App) {
-		a.Post("/x", func(_ context.Context, in budgetPlainIn) (budgetOut, error) { return budgetOut{}, nil })
+		a.Public().Post("/x", func(_ context.Context, in budgetPlainIn) (budgetOut, error) { return budgetOut{}, nil })
 	}), post("/x", body), "HTTP/1.1 200 OK")
 	t.Logf("allocations per request: with Items, Format and uuid.UUID %v, plain list, string and uuid.UUID %v", withItems, plain)
 	if withItems != plain {
@@ -1593,10 +1587,10 @@ func TestAListWithItemsAndAUUIDCostsWhatAPlainListAndAStringCost(t *testing.T) {
 // into a string type with a Pattern and into a plain string, and costs the same.
 type budgetSlug string
 
-func (budgetSlug) Pattern() string { return `^[a-z0-9-]+$` }
-
 type budgetPatternIn struct {
-	Body struct{ Slug budgetSlug }
+	Body struct {
+		Slug budgetSlug `pattern:"^[a-z0-9-]+$"`
+	}
 }
 
 type budgetPlainSlugIn struct {
@@ -1609,10 +1603,10 @@ func TestAStringThatMatchesItsPatternCostsWhatAPlainStringCosts(t *testing.T) {
 	}
 	const body = `{"slug":"ada-lovelace-1815"}`
 	withPattern := keepAlive(t, memRig(t, func(a *App) {
-		a.Post("/x", func(_ context.Context, in budgetPatternIn) (budgetOut, error) { return budgetOut{}, nil })
+		a.Public().Post("/x", func(_ context.Context, in budgetPatternIn) (budgetOut, error) { return budgetOut{}, nil })
 	}), post("/x", body), "HTTP/1.1 200 OK")
 	plain := keepAlive(t, memRig(t, func(a *App) {
-		a.Post("/x", func(_ context.Context, in budgetPlainSlugIn) (budgetOut, error) { return budgetOut{}, nil })
+		a.Public().Post("/x", func(_ context.Context, in budgetPlainSlugIn) (budgetOut, error) { return budgetOut{}, nil })
 	}), post("/x", body), "HTTP/1.1 200 OK")
 	t.Logf("allocations per request: with a Pattern %v, plain string %v", withPattern, plain)
 	if withPattern != plain {
@@ -1635,27 +1629,17 @@ type (
 	budgetIdentity string
 )
 
-func (budgetAmount) Range() (min, max float64) { return 0.01, 1000000 }
-func (budgetMailFmt) Format() string           { return "email" }
-func (budgetURI) Format() string               { return "uri" }
-func (budgetHost) Format() string              { return "hostname" }
-func (budgetV4) Format() string                { return "ipv4" }
-func (budgetV6) Format() string                { return "ipv6" }
-func (budgetDay) Format() string               { return "date" }
-func (budgetStamp) Format() string             { return "date-time" }
-func (budgetIdentity) Format() string          { return "uuid" }
-
 type budgetBoundsIn struct {
 	Body struct {
-		Amount budgetAmount
-		Email  budgetMailFmt
-		URI    budgetURI
-		Host   budgetHost
-		V4     budgetV4
-		V6     budgetV6
-		Day    budgetDay
-		Stamp  budgetStamp
-		ID     budgetIdentity
+		Amount budgetAmount   `validate:"min=0.01,max=1000000"`
+		Email  budgetMailFmt  `validate:"email"`
+		URI    budgetURI      `validate:"uri"`
+		Host   budgetHost     `validate:"hostname"`
+		V4     budgetV4       `validate:"ipv4"`
+		V6     budgetV6       `validate:"ipv6"`
+		Day    budgetDay      `validate:"date"`
+		Stamp  budgetStamp    `validate:"datetime"`
+		ID     budgetIdentity `validate:"uuid"`
 	}
 }
 
@@ -1674,10 +1658,10 @@ func TestAFloatRangeAndEveryCheckedFormatCostWhatPlainFieldsCost(t *testing.T) {
 	}
 	const body = `{"amount":12.5,"email":"ada@example.com","uri":"https://example.com/a%20b?q=1","host":"api.example.com","v4":"192.168.0.1","v6":"2001:db8::1","day":"2026-11-03","stamp":"2026-11-03T10:20:30.5+07:00","id":"123e4567-e89b-12d3-a456-426614174000"}`
 	with := keepAlive(t, memRig(t, func(a *App) {
-		a.Post("/x", func(_ context.Context, in budgetBoundsIn) (budgetOut, error) { return budgetOut{}, nil })
+		a.Public().Post("/x", func(_ context.Context, in budgetBoundsIn) (budgetOut, error) { return budgetOut{}, nil })
 	}), post("/x", body), "HTTP/1.1 200 OK")
 	plain := keepAlive(t, memRig(t, func(a *App) {
-		a.Post("/x", func(_ context.Context, in budgetPlainBoundsIn) (budgetOut, error) { return budgetOut{}, nil })
+		a.Public().Post("/x", func(_ context.Context, in budgetPlainBoundsIn) (budgetOut, error) { return budgetOut{}, nil })
 	}), post("/x", body), "HTTP/1.1 200 OK")
 	t.Logf("allocations per request: with a float Range and eight checked formats %v, plain fields %v", with, plain)
 	if with != plain || with != 2 {
@@ -1688,14 +1672,12 @@ func TestAFloatRangeAndEveryCheckedFormatCostWhatPlainFieldsCost(t *testing.T) {
 // budgetCSV is a list of ints read as one comma-separated value.
 type budgetCSV []int
 
-func (budgetCSV) CommaSeparated() bool { return true }
-
 type budgetCSVIn struct {
-	Query struct{ Ids budgetCSV }
+	Ids budgetCSV `query:"ids,comma"`
 }
 
 type budgetRepeatedIn struct {
-	Query struct{ Ids []int }
+	Ids []int `query:"ids"`
 }
 
 func TestACSVOfThreeElementsCostsWhatThreeRepeatedKeysCost(t *testing.T) {
@@ -1704,18 +1686,18 @@ func TestACSVOfThreeElementsCostsWhatThreeRepeatedKeysCost(t *testing.T) {
 	}
 	get := func(target string) []byte { return []byte("GET " + target + " HTTP/1.1\r\nHost: x\r\n\r\n") }
 	csv := keepAlive(t, memRig(t, func(a *App) {
-		a.Get("/x", func(_ context.Context, in budgetCSVIn) (budgetOut, error) {
-			return budgetOut{Age: len(in.Query.Ids)}, nil
+		a.Public().Get("/x", func(_ context.Context, in budgetCSVIn) (budgetOut, error) {
+			return budgetOut{Age: len(in.Ids)}, nil
 		})
 	}), get("/x?ids=1,2,3"), "HTTP/1.1 200 OK")
 	repeated := keepAlive(t, memRig(t, func(a *App) {
-		a.Get("/x", func(_ context.Context, in budgetRepeatedIn) (budgetOut, error) {
-			return budgetOut{Age: len(in.Query.Ids)}, nil
+		a.Public().Get("/x", func(_ context.Context, in budgetRepeatedIn) (budgetOut, error) {
+			return budgetOut{Age: len(in.Ids)}, nil
 		})
 	}), get("/x?ids=1&ids=2&ids=3"), "HTTP/1.1 200 OK")
 	empty := keepAlive(t, memRig(t, func(a *App) {
-		a.Get("/x", func(_ context.Context, in budgetCSVIn) (budgetOut, error) {
-			return budgetOut{Age: len(in.Query.Ids)}, nil
+		a.Public().Get("/x", func(_ context.Context, in budgetCSVIn) (budgetOut, error) {
+			return budgetOut{Age: len(in.Ids)}, nil
 		})
 	}), get("/x?ids="), "HTTP/1.1 200 OK")
 	t.Logf("allocations per request: CSV of 3 %v, 3 repeated keys %v, empty CSV %v", csv, repeated, empty)
@@ -1725,11 +1707,9 @@ func TestACSVOfThreeElementsCostsWhatThreeRepeatedKeysCost(t *testing.T) {
 }
 
 type budgetDateIn struct {
-	Path  struct{ Day Date }
-	Query struct {
-		From Opt[Date]
-		Page int
-	}
+	Day  Date      `path:"day"`
+	From Opt[Date] `query:"from"`
+	Page int       `query:"page"`
 	Body struct {
 		Name string
 		Due  Date
@@ -1743,14 +1723,14 @@ type budgetDateOut struct {
 }
 
 func budgetDateHandler(_ context.Context, in budgetDateIn) (budgetDateOut, error) {
-	return budgetDateOut{Day: in.Path.Day, Due: in.Body.Due, Name: in.Body.Name}, nil
+	return budgetDateOut{Day: in.Day, Due: in.Body.Due, Name: in.Body.Name}, nil
 }
 
 func TestATypedJSONPOSTWithADateInPathQueryBodyAndAnswerStillAllocatesTwice(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
-	c := memRig(t, func(a *App) { a.Post("/days/{day}", budgetDateHandler) })
+	c := memRig(t, func(a *App) { a.Public().Post("/days/{day}", budgetDateHandler) })
 	got := keepAlive(t, c, post("/days/2026-11-03?from=2026-01-02&page=3", `{"name":"Ada","due":"2027-02-28"}`), "HTTP/1.1 200 OK")
 	t.Logf("allocations per request, a Date in every section: %v", got)
 	if got != 2 {
@@ -1762,7 +1742,7 @@ func TestATypedJSONPOSTOnARouteThatRejectsUnknownQueryKeysStillAllocatesTwice(t 
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
-	c := memRig(t, func(a *App) { a.Post("/users/{id}", budgetHandler, RejectUnknownQueryKeys()) })
+	c := memRig(t, func(a *App) { a.Public().Post("/users/{id}", budgetHandler, RejectUnknownQueryKeys()) })
 	got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
 	if got != 2 {
 		t.Fatalf("allocs/request = %v, want exactly 2 (ADR 0003: the check is a failed lookup)", got)
@@ -1787,14 +1767,14 @@ func TestAnErrorMapperCostsTheSuccessPathNothingAndAMappedErrorCostsWhatTheSameS
 	})
 	rig := func(opts ...Option) net.Conn {
 		t.Helper()
-		app := New(append([]Option{WithClock(clock.NewFake(time.Now())), WithLogger(quiet())}, opts...)...)
-		app.Public()
-		app.Post("/users/{id}", budgetHandler)
-		app.Post("/fail/{id}", func(context.Context, budgetIn) (budgetOut, error) { return budgetOut{}, budgetFailDB{} })
-		app.Post("/own/{id}", func(context.Context, budgetIn) (budgetOut, error) { return budgetOut{}, budgetNoSuchRecord })
-		ln := memconn.Listen(app.Clock())
-		go app.Serve(ln)
-		t.Cleanup(func() { app.Close() })
+		app := newWith(append([]Option{WithClock(clock.NewFake(time.Now())), WithLogger(quiet())}, opts...)...)
+
+		app.Public().Post("/users/{id}", budgetHandler)
+		app.Public().Post("/fail/{id}", func(context.Context, budgetIn) (budgetOut, error) { return budgetOut{}, budgetFailDB{} })
+		app.Public().Post("/own/{id}", func(context.Context, budgetIn) (budgetOut, error) { return budgetOut{}, budgetNoSuchRecord })
+		ln := memconn.Listen(app.clk)
+		go app.Serve(context.Background(), ln)
+		t.Cleanup(func() { app.close() })
 		c, err := ln.Dial(memconn.Addr{Name: "203.0.113.9:4000"})
 		if err != nil {
 			t.Fatal(err)
@@ -1818,26 +1798,21 @@ func TestAnErrorMapperCostsTheSuccessPathNothingAndAMappedErrorCostsWhatTheSameS
 
 type budgetSort string
 
-func (budgetSort) Values() []budgetSort { return []budgetSort{"risk", "due"} }
-
 type budgetPaged struct {
-	Limit    int
-	Sort     budgetSort
-	Archived bool
-	Label    string
-}
-
-func (budgetPaged) Defaults() map[string]string {
-	return map[string]string{"Limit": "50", "Sort": "risk", "Archived": "false", "Label": "all"}
+	Limit    int        `query:"limit" default:"50"`
+	Sort     budgetSort `query:"sort" validate:"oneof=risk due" default:"risk"`
+	Archived bool       `query:"archived" default:"false"`
+	Label    string     `query:"label" default:"all"`
 }
 
 func TestATypedGETThatTakesFourDefaultsAllocatesTwice(t *testing.T) {
+	NeedsRuleTags(t)
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
 	c := memRig(t, func(a *App) {
-		a.Get("/items", func(_ context.Context, in struct{ Query budgetPaged }) (budgetOut, error) {
-			return budgetOut{ID: int64(in.Query.Limit), Name: in.Query.Label, Page: len(in.Query.Sort)}, nil
+		a.Public().Get("/items", func(_ context.Context, in struct{ budgetPaged }) (budgetOut, error) {
+			return budgetOut{ID: int64(in.Limit), Name: in.Label, Page: len(in.Sort)}, nil
 		})
 	})
 	got := keepAlive(t, c, []byte("GET /items HTTP/1.1\r\nHost: x\r\n\r\n"), "HTTP/1.1 200 OK")
@@ -1851,13 +1826,15 @@ func TestAnObserverToldTheErrorOfAFailedRequestAddsNoAllocationToTheFailure(t *t
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
-	failing := func(context.Context, struct{ Path struct{ ID int64 } }) (budgetOut, error) {
+	failing := func(context.Context, struct {
+		ID int64 `path:"id"`
+	}) (budgetOut, error) {
 		return budgetOut{}, errBudget
 	}
-	bare := memRig(t, func(a *App) { a.Get("/users/{id}", failing) })
+	bare := memRig(t, func(a *App) { a.Public().Get("/users/{id}", failing) })
 	watched := memRig(t, func(a *App) {
 		WithObserver(&noopObserver{})(a)
-		a.Get("/users/{id}", failing)
+		a.Public().Get("/users/{id}", failing)
 	})
 	req := []byte("GET /users/42 HTTP/1.1\r\nHost: x\r\n\r\n")
 	without := keepAlive(t, bare, req, "HTTP/1.1 500")
@@ -1891,7 +1868,7 @@ func TestReadingTheRequestIDFromTheContextCostsNothingAndLoggerCostsItsWith(t *t
 		c := memRig(t, func(a *App) {
 			WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))(a)
 			a.Use(RequestID())
-			a.Post("/users/{id}", tc.h)
+			a.Public().Post("/users/{id}", tc.h)
 		})
 		got := keepAlive(t, c, postWith("/users/42?expand=true&page=3", "", typedBody), "HTTP/1.1 200 OK")
 		t.Logf("%s: %v allocations per request", tc.name, got)
@@ -1906,13 +1883,13 @@ func TestARouteBesideAServiceKeepsTheRequestAllocationsAtTwo(t *testing.T) {
 		t.Skip("the race detector changes allocation counts")
 	}
 	c := memRig(t, func(a *App) {
-		a.Service(Service{
+		a.Manage(Service{
 			Name:           "pool",
 			Start:          func(context.Context) error { return nil },
 			BeforeShutdown: func(context.Context) error { return nil },
 			Stop:           func(context.Context) error { return nil },
 		})
-		a.Post("/users/{id}", budgetHandler)
+		a.Public().Post("/users/{id}", budgetHandler)
 	})
 	got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
 	t.Logf("allocations per request, typed JSON POST beside a Service: %v", got)
@@ -1922,12 +1899,12 @@ func TestARouteBesideAServiceKeepsTheRequestAllocationsAtTwo(t *testing.T) {
 }
 
 type budgetMPIn struct {
-	Path struct{ ID int64 }
+	ID   int64 `path:"id"`
 	Form struct {
 		Title   string
 		Price   int64
-		Cover   Opt[FormFile]
-		Gallery []FormFile
+		Cover   Opt[FormFile] `validate:"maxsize=8MiB"`
+		Gallery []FormFile    `validate:"maxsize=8MiB"`
 	}
 }
 
@@ -1961,15 +1938,16 @@ func TestAMultipartRequestCostsTheTextBlockAndOneBlockForEachFileKeptInMemoryAnd
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
+	NeedsRuleTags(t)
 	dir := t.TempDir()
-	app := func(a *App) { a.Post("/users/{id}", budgetMPHandler, MaxBody(8<<20)) }
+	app := func(a *App) { a.Public().Post("/users/{id}", budgetMPHandler, MaxBody(8<<20)) }
 	c := func() net.Conn {
-		a := New(WithClock(clock.NewFake(time.Now())), WithLogger(quiet()), WithLimits(Limits{UploadDir: dir}))
-		a.Public()
+		a := New(Options{Clock: clock.NewFake(time.Now()), Logger: quiet(), Limits: Limits{UploadDir: dir}})
+
 		app(a)
-		ln := memconn.Listen(a.Clock())
-		go a.Serve(ln)
-		t.Cleanup(func() { a.Close() })
+		ln := memconn.Listen(a.clk)
+		go a.Serve(context.Background(), ln)
+		t.Cleanup(func() { a.close() })
 		conn, err := ln.Dial(memconn.Addr{Name: "203.0.113.9:4000"})
 		if err != nil {
 			t.Fatal(err)
@@ -1997,12 +1975,13 @@ func TestAMultipartRequestCostsTheTextBlockAndOneBlockForEachFileKeptInMemoryAnd
 }
 
 func TestATypedJSONRequestStillAllocatesTwiceWithTheMultipartPlanCompiledIntoTheApp(t *testing.T) {
+	NeedsRuleTags(t)
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
 	c := memRig(t, func(a *App) {
-		a.Post("/users/{id}", budgetHandler)
-		a.Post("/listings/{id}", budgetMPHandler, MaxBody(8<<20))
+		a.Public().Post("/users/{id}", budgetHandler)
+		a.Public().Post("/listings/{id}", budgetMPHandler, MaxBody(8<<20))
 	})
 	got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
 	t.Logf("allocations per request, typed JSON POST beside a multipart Form route: %v", got)
@@ -2022,22 +2001,14 @@ type (
 	budgetBag    map[string]int
 )
 
-func (budgetPrice) ExclusiveMin() float64 { return 0 }
-func (budgetPrice) ExclusiveMax() float64 { return 1e6 }
-func (budgetCents) MultipleOf() float64   { return 0.01 }
-func (budgetStep) MultipleOf() int64      { return 5 }
-func (budgetUnique) Unique() bool         { return true }
-func (budgetNums) Unique() bool           { return true }
-func (budgetBag) Members() (min, max int) { return 1, 8 }
-
 type budgetStrictIn struct {
 	Body struct {
-		Price budgetPrice
-		Cents budgetCents
-		Step  budgetStep
-		Tags  budgetUnique
-		Nums  budgetNums
-		Bag   budgetBag
+		Price budgetPrice  `validate:"gt=0,lt=1e6"`
+		Cents budgetCents  `validate:"multipleof=0.01"`
+		Step  budgetStep   `validate:"multipleof=5"`
+		Tags  budgetUnique `validate:"unique"`
+		Nums  budgetNums   `validate:"unique"`
+		Bag   budgetBag    `validate:"min=1,max=8"`
 	}
 }
 
@@ -2058,10 +2029,10 @@ func TestExclusiveBoundsAMultipleAUniqueListAndAMemberCountCostWhatPlainFieldsCo
 	}
 	const body = `{"price":12.5,"cents":19.99,"step":15,"tags":["a","b","c"],"nums":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16],"bag":{"x":1,"y":2}}`
 	with := keepAlive(t, memRig(t, func(a *App) {
-		a.Post("/x", func(_ context.Context, in budgetStrictIn) (budgetOut, error) { return budgetOut{}, nil })
+		a.Public().Post("/x", func(_ context.Context, in budgetStrictIn) (budgetOut, error) { return budgetOut{}, nil })
 	}), post("/x", body), "HTTP/1.1 200 OK")
 	plain := keepAlive(t, memRig(t, func(a *App) {
-		a.Post("/x", func(_ context.Context, in budgetLooseIn) (budgetOut, error) { return budgetOut{}, nil })
+		a.Public().Post("/x", func(_ context.Context, in budgetLooseIn) (budgetOut, error) { return budgetOut{}, nil })
 	}), post("/x", body), "HTTP/1.1 200 OK")
 	t.Logf("allocations per request: with the new rules %v, plain fields %v", with, plain)
 	if with != plain {
@@ -2071,9 +2042,9 @@ func TestExclusiveBoundsAMultipleAUniqueListAndAMemberCountCostWhatPlainFieldsCo
 
 type budgetScalarStrictIn struct {
 	Body struct {
-		Price budgetPrice
-		Cents budgetCents
-		Step  budgetStep
+		Price budgetPrice `validate:"gt=0,lt=1e6"`
+		Cents budgetCents `validate:"multipleof=0.01"`
+		Step  budgetStep  `validate:"multipleof=5"`
 	}
 }
 
@@ -2082,10 +2053,42 @@ func TestAnExclusiveBoundAndAMultipleOnScalarFieldsKeepATypedRequestAtTwoAllocat
 		t.Skip("the race detector changes allocation counts")
 	}
 	got := keepAlive(t, memRig(t, func(a *App) {
-		a.Post("/x", func(_ context.Context, in budgetScalarStrictIn) (budgetOut, error) { return budgetOut{}, nil })
+		a.Public().Post("/x", func(_ context.Context, in budgetScalarStrictIn) (budgetOut, error) { return budgetOut{}, nil })
 	}), post("/x", `{"price":12.5,"cents":19.99,"step":15}`), "HTTP/1.1 200 OK")
 	t.Logf("allocations per request: %v", got)
 	if got != 2 {
 		t.Fatalf("a request with an exclusive bound, a float multiple and an integer multiple costs %v allocations, want 2 (ADR 0003, ADR 0021)", got)
+	}
+}
+
+// budgetFlatIn is an Input of flat tagged fields from the path, the query and a header, two of
+// them through an embedded struct, as a route that shares its paging writes it. A list is left out:
+// its backing array is one allocation of its own, which the CSV case measures.
+type budgetFlatIn struct {
+	budgetFlatPaging
+	ID      int64       `path:"id"`
+	Expand  Opt[bool]   `query:"expand"`
+	TraceID Opt[string] `header:"X-Trace-Id"`
+	Region  string      `header:"X-Region"`
+}
+
+type budgetFlatPaging struct {
+	Page    int      `query:"page"`
+	PerPage Opt[int] `query:"per_page"`
+}
+
+func TestATypedGETOfFlatTaggedPathQueryAndHeaderFieldsAllocatesTwice(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector changes allocation counts")
+	}
+	c := memRig(t, func(a *App) {
+		a.Public().Get("/users/{id}", func(_ context.Context, in budgetFlatIn) (budgetOut, error) {
+			return budgetOut{ID: in.ID, Name: in.Region, Page: in.Page + in.PerPage.Or(0)}, nil
+		})
+	})
+	got := keepAlive(t, c, []byte("GET /users/42?expand=true&page=3&per_page=20 HTTP/1.1\r\nHost: x\r\nX-Trace-Id: t1\r\nX-Region: eu\r\n\r\n"), "HTTP/1.1 200 OK")
+	t.Logf("allocs/request, flat path, query and header fields = %v", got)
+	if got != 2 {
+		t.Fatalf("allocs/request = %v, want exactly 2 (ADR 0003): a flat Input is read at offsets fixed at Registration", got)
 	}
 }

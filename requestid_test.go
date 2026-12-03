@@ -27,7 +27,7 @@ var hexID = regexp.MustCompile(`^[0-9a-f]{16}$`)
 func TestARequestWithNoIDGetsAGeneratedOneInTheHeaderAndInItsProblemBody(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
 		app.Use(bites.RequestID())
-		app.Get("/users/{id}", getUser)
+		app.Public().Get("/users/{id}", getUser)
 	})
 	r := srv.Do(req("GET", "/nope"))
 	id := r.Get("x-request-id")
@@ -43,7 +43,7 @@ func TestARequestWithNoIDGetsAGeneratedOneInTheHeaderAndInItsProblemBody(t *test
 func TestAWellFormedIncomingIDIsKeptAndEchoed(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
 		app.Use(bites.RequestID())
-		app.Get("/users/{id}", getUser)
+		app.Public().Get("/users/{id}", getUser)
 	})
 	for _, id := range []string{"abc123", "3f2b8a4e-9c1d-4e8a-b0a1-5d6c7e8f9a0b", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "a.b_c-d:e", strings.Repeat("x", 64)} {
 		r := srv.Do(bitetestWith("/users/abc", "X-Request-ID", id))
@@ -56,7 +56,7 @@ func TestAWellFormedIncomingIDIsKeptAndEchoed(t *testing.T) {
 func TestAnIncomingIDThatIsTooLongOrHasOtherBytesIsReplacedNotRejected(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
 		app.Use(bites.RequestID())
-		app.Get("/users/{id}", getUser)
+		app.Public().Get("/users/{id}", getUser)
 	})
 	for name, id := range map[string]string{"too long": strings.Repeat("x", 65), "a space": "a b", "a quote": `a"b`, "a slash": "a/b", "non ASCII": "idé"} {
 		r := srv.Do(bitetestWith("/users/1", "X-Request-ID", id))
@@ -69,7 +69,7 @@ func TestAnIncomingIDThatIsTooLongOrHasOtherBytesIsReplacedNotRejected(t *testin
 func TestTheRequestIDHeaderNameIsConfigurable(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
 		app.Use(bites.RequestID(bites.RequestIDOptions{Header: "X-Correlation-ID"}))
-		app.Get("/users/{id}", getUser)
+		app.Public().Get("/users/{id}", getUser)
 	})
 	r := srv.Do(bitetestWith("/users/1", "X-Correlation-ID", "c-1", "X-Request-ID", "ignored"))
 	if r.Get("x-correlation-id") != "c-1" || r.Get("x-request-id") != "" {
@@ -84,7 +84,7 @@ func TestTheIDIsVisibleToMiddlewareInsideItAndToThePanicAnswer(t *testing.T) {
 			seen = req.RequestID()
 			return next.Call(ctx), nil
 		}))
-		app.Get("/boom", func(context.Context, Empty) (Empty, error) { panic("boom") })
+		app.Public().Get("/boom", func(context.Context, Empty) (Empty, error) { panic("boom") })
 	})
 	r := srv.Do(bitetestWith("/boom", "X-Request-ID", "p-1"))
 	wantProblem(t, r, 500, `{"title":"Internal Server Error","status":500,"request_id":"p-1"}`)
@@ -98,9 +98,10 @@ func TestTheIDIsVisibleToMiddlewareInsideItAndToThePanicAnswer(t *testing.T) {
 
 func TestThe500AfterAPanicCarriesTheIDInTheConfiguredHeaderAndAPlainOneCarriesNone(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		g := app.Group("/with", bites.Use(bites.RequestID(bites.RequestIDOptions{Header: "Trace-Id"})))
+		g := app.Public().Group("/with")
+		g.Use(bites.RequestID(bites.RequestIDOptions{Header: "Trace-Id"}))
 		g.Get("/boom", func(context.Context, Empty) (Empty, error) { panic("boom") })
-		app.Get("/without", func(context.Context, Empty) (Empty, error) { panic("boom") })
+		app.Public().Get("/without", func(context.Context, Empty) (Empty, error) { panic("boom") })
 	})
 	r := srv.Do(bitetestWith("/with/boom", "Trace-Id", "t-7"))
 	if r.Status != 500 || r.Get("Trace-Id") != "t-7" {
@@ -117,7 +118,7 @@ func TestTheHandlerReadsTheRequestIDFromItsContextAndItIsTheOneInTheProblemAndTh
 	var seen string
 	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
 		app.Use(bites.RequestID())
-		app.Get("/users/{id}", func(ctx context.Context, in GetUser) (User, error) {
+		app.Public().Get("/users/{id}", func(ctx context.Context, in GetUser) (User, error) {
 			mu.Lock()
 			seen = bites.RequestIDFrom(ctx)
 			mu.Unlock()
@@ -138,7 +139,7 @@ func TestRequestIDFromWorksThroughContextsTheHandlerDerived(t *testing.T) {
 	got := map[string]string{}
 	srv := start(t, func(app *bites.App) {
 		app.Use(bites.RequestID())
-		app.Get("/users/{id}", func(ctx context.Context, in GetUser) (User, error) {
+		app.Public().Get("/users/{id}", func(ctx context.Context, in GetUser) (User, error) {
 			tctx, cancel := context.WithTimeout(ctx, time.Minute)
 			defer cancel()
 			vctx := context.WithValue(tctx, struct{}{}, 1)
@@ -160,7 +161,7 @@ func TestRequestIDFromIsEmptyWithoutTheMiddlewareAndOnContextsThatAreNotARequest
 	var mu sync.Mutex
 	seen := "unset"
 	srv := start(t, func(app *bites.App) {
-		app.Get("/users/{id}", func(ctx context.Context, in GetUser) (User, error) {
+		app.Public().Get("/users/{id}", func(ctx context.Context, in GetUser) (User, error) {
 			mu.Lock()
 			seen = bites.RequestIDFrom(ctx)
 			mu.Unlock()
@@ -180,7 +181,7 @@ func TestAContextKeptPastTheRequestKeepsItsOwnRequestIDWhileOthersRun(t *testing
 	kept := map[string]context.Context{}
 	srv := start(t, func(app *bites.App) {
 		app.Use(bites.RequestID())
-		app.Get("/users/{id}", func(ctx context.Context, in GetUser) (User, error) {
+		app.Public().Get("/users/{id}", func(ctx context.Context, in GetUser) (User, error) {
 			mu.Lock()
 			kept[bites.RequestIDFrom(ctx)] = ctx
 			mu.Unlock()

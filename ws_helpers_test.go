@@ -210,13 +210,16 @@ func (w *wsc) expectEOF() {
 }
 
 // startWS serves an app over memory with a fake clock and a log the test can read.
-func startWS(t *testing.T, register func(app *bites.App), opts ...bites.Option) (*bitetest.Server, *bitetest.Clock, *logBuf) {
+func startWS(t *testing.T, register func(app *bites.App), opts ...func(*bites.Options)) (*bitetest.Server, *bitetest.Clock, *logBuf) {
 	t.Helper()
 	lb := &logBuf{}
 	clk := bitetest.NewClock()
-	all := append([]bites.Option{bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewTextHandler(lb, nil)))}, opts...)
-	app := bites.New(all...)
-	app.Public()
+	o := bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(lb, nil))}
+	for _, f := range opts {
+		f(&o)
+	}
+	app := bites.New(o)
+
 	register(app)
 	return bitetest.Start(t, app), clk, lb
 }

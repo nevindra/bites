@@ -15,9 +15,9 @@ import (
 func metricsApp(t *testing.T, m *bites.Metrics, register func(*bites.App, *bitetest.Clock)) (*bitetest.Server, *bitetest.Clock) {
 	t.Helper()
 	clk := bitetest.NewClock()
-	app := bites.New(bites.WithClock(clk), bites.WithObserver(m))
-	app.Public()
-	app.ServeMetrics("/metrics", m)
+	app := bites.New(bites.Options{Clock: clk, Observers: []bites.Observer{m}})
+
+	app.Public().ServeMetrics("/metrics", m)
 	register(app, clk)
 	return bitetest.Start(t, app), clk
 }
@@ -40,12 +40,12 @@ func scrape(t *testing.T, srv *bitetest.Server, want string) string {
 func TestMetricsWriteAHistogramAndByteCountersPerMethodRouteAndCode(t *testing.T) {
 	m := bites.NewMetrics(bites.MetricsOptions{Buckets: []time.Duration{100 * time.Millisecond, time.Second}})
 	srv, _ := metricsApp(t, m, func(app *bites.App, clk *bitetest.Clock) {
-		app.Post("/users/{id}", func(ctx context.Context, in struct {
-			Path struct{ ID int64 }
+		app.Public().Post("/users/{id}", func(ctx context.Context, in struct {
+			ID   int64 `path:"id"`
 			Body struct{ Name string }
 		}) (User, error) {
 			clk.Advance(250 * time.Millisecond)
-			return User{ID: in.Path.ID, Name: in.Body.Name}, nil
+			return User{ID: in.ID, Name: in.Body.Name}, nil
 		})
 	})
 	body := `{"name":"ada"}`
@@ -73,7 +73,7 @@ func TestMetricsWriteAHistogramAndByteCountersPerMethodRouteAndCode(t *testing.T
 
 func TestA404AnyPathAndAnUnknownMethodLandInOneSeriesWhateverAHostileClientSends(t *testing.T) {
 	m := bites.NewMetrics()
-	srv, _ := metricsApp(t, m, func(app *bites.App, _ *bitetest.Clock) { app.Get("/users/{id}", getUser) })
+	srv, _ := metricsApp(t, m, func(app *bites.App, _ *bitetest.Clock) { app.Public().Get("/users/{id}", getUser) })
 	for i := range 200 {
 		srv.Do(req("GET", fmt.Sprintf("/probe/%d/wp-login.php", i)))
 		srv.Do(req(fmt.Sprintf("X%d", i), "/users/1"))
@@ -93,9 +93,9 @@ func TestA404AnyPathAndAnUnknownMethodLandInOneSeriesWhateverAHostileClientSends
 func TestMaxSeriesBoundsTheSeriesAndCountsWhatItDropped(t *testing.T) {
 	m := bites.NewMetrics(bites.MetricsOptions{MaxSeries: 2})
 	srv, _ := metricsApp(t, m, func(app *bites.App, _ *bitetest.Clock) {
-		app.Get("/a", ok[Empty])
-		app.Get("/b", ok[Empty])
-		app.Get("/c", ok[Empty])
+		app.Public().Get("/a", ok[Empty])
+		app.Public().Get("/b", ok[Empty])
+		app.Public().Get("/c", ok[Empty])
 	})
 	// A series is added at the request's End, which runs after its answer is read, so each
 	// request is let end before the next: otherwise /c could end before /a and take its place.
@@ -116,7 +116,7 @@ func TestAnAbandonedRequestIsCountedAsAbandonedAndNotInTheHistogram(t *testing.T
 	m := bites.NewMetrics()
 	started := make(chan struct{})
 	srv, _ := metricsApp(t, m, func(app *bites.App, _ *bitetest.Clock) {
-		app.Get("/slow", func(ctx context.Context, _ Empty) (Empty, error) {
+		app.Public().Get("/slow", func(ctx context.Context, _ Empty) (Empty, error) {
 			close(started)
 			<-ctx.Done()
 			return Empty{}, ctx.Err()
@@ -136,7 +136,7 @@ func TestTheActiveGaugeCountsARequestWhileItRuns(t *testing.T) {
 	m := bites.NewMetrics()
 	release := make(chan struct{})
 	srv, _ := metricsApp(t, m, func(app *bites.App, _ *bitetest.Clock) {
-		app.Get("/wait", func(context.Context, Empty) (Empty, error) { <-release; return Empty{}, nil })
+		app.Public().Get("/wait", func(context.Context, Empty) (Empty, error) { <-release; return Empty{}, nil })
 	})
 	done := make(chan struct{})
 	go func() { srv.Do(req("GET", "/wait")); close(done) }()
@@ -149,7 +149,7 @@ func TestTheActiveGaugeCountsARequestWhileItRuns(t *testing.T) {
 func TestALabelValueIsEscapedAsTheTextFormatRequires(t *testing.T) {
 	m := bites.NewMetrics()
 	srv, _ := metricsApp(t, m, func(app *bites.App, _ *bitetest.Clock) {
-		app.Get(`/a"b\c`, ok[Empty])
+		app.Public().Get(`/a"b\c`, ok[Empty])
 	})
 	srv.Do(req("GET", `/a"b\c`))
 	scrape(t, srv, `route="/a\"b\\c"`)

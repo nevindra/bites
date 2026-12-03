@@ -6,7 +6,7 @@
 
 The API document is described at Registration, from the types, and written once when the app starts serving ([ADR 0020](../adr/0020-descriptions-come-from-registration-and-later-from-doc-comments.md)). Every typed route leaves a record when it is registered: its parameters, request body, responses and tags, built from the Input and Output types and the options below. A type the document cannot describe, and a description that names a missing field, are Registration panics naming the route and the line. The names of the component schemas can be decided only once every type is known, so the document is put together and written as JSON when the app starts serving, and a request for it copies those bytes into the response.
 
-What is described: the fields of `Path`, `Query`, `Header` and `Cookie` as parameters (a list is an array, an `Opt` is not required, a constraint type states its bounds); the Body by the way its type is read; the success responses by the Output type, including each type given to [`Returns`](./responses.md#returns), a `File` with the headers and statuses it sends itself, and a `Bytes`, `File` or `Stream` as any type (`*/*`) unless [`MediaType`](#mediatype) states it; and two shared error responses, `InvalidInput` (the 400 with its `errors` list) and `Error` (every other problem+json answer), which each operation refers to. A field a Provider fills is not a parameter. Prose cannot come from types, so it comes from the options below and from the `Descriptions` method.
+What is described: the Input's `path`, `query`, `header` and `cookie` fields as parameters (a list is an array, an `Opt` is not required, a constraint type states its bounds); the Body by the way its type is read; the success responses by the Output type, including each type given to [`Returns`](./responses.md#returns), a `File` with the headers and statuses it sends itself, and a `Bytes`, `File` or `Stream` as any type (`*/*`) unless [`MediaType`](#mediatype) states it; and two shared error responses, `InvalidInput` (the 400 with its `errors` list) and `Error` (every other problem+json answer), which each operation refers to. A field a Provider fills is not a parameter. Prose cannot come from types, so it comes from the options below and from the `Descriptions` method.
 
 Every operation has an `operationId`, made from its method and path (`GET /users/{id}` is `getUsersById`) unless [`OperationID`](#operationid) gives one; a client generator names the method that calls the operation by it ([ADR 0020](../adr/0020-descriptions-come-from-registration-and-later-from-doc-comments.md)).
 
@@ -21,8 +21,8 @@ Allocations: none per request. The document is built once and served as the same
 <!-- compiles: body -->
 
 ```go
-app.OpenAPI("/openapi.json", bites.Info{Title: "Users API", Version: "1.0.0", Description: "The users of the reference workload."})
-app.Get("/users", func(ctx context.Context, in struct{}) (bites.Text, error) {
+app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Users API", Version: "1.0.0", Description: "The users of the reference workload."})
+app.Public().Get("/users", func(ctx context.Context, in struct{}) (bites.Text, error) {
 	return bites.Text{Body: "ada"}, nil
 }, bites.Summary("List the users"), bites.Description("Every user, **newest first**."), bites.Tag("users"))
 ```
@@ -77,8 +77,8 @@ What Registration refuses, as rows of the refusal table (after the route label, 
 | `SendsHeader` with no description | `GET /x: SendsHeader X-Total-Count has no description: say what the header means to a client, as SendsHeader[int]("X-Total-Count", "...")` |
 | `SendsHeader` given one header twice, also by a group and its route | `GET /x: SendsHeader is given etag twice: state a header once, on the route or on its group` |
 | `SendsHeader` of a type that is not text | `GET /x: SendsHeader[[]string] is given for X-List, but a header value is text and []string cannot be read as text (...): use a string, a number, a bool or a named type of one` |
-| an `Example` its own type refuses | `POST /x: the API description cannot describe the Body: exBadHandle.Example returns "ab", which its own type refuses: must be between 3 and 12 characters: change the value so the type accepts it` |
-| an `Example` that panics, or a method named `Example` that returns another type | `GET /x: the API description cannot describe exPanicky: exPanicky.Example panicked: no example today`, `... exWrongSig.Example has the signature func() string, but an example is a method that returns the type's own value: write func (exWrongSig) Example() exWrongSig, or rename the method` |
+| an `example` tag its own field refuses | `POST /x: the API description cannot describe the Body: TagExampleBody.Body.H: example:"ab" is refused by the field's own type or rules: must be between 3 and 12 characters: change the example so the field accepts it` |
+| an `example` on a number `Body` member that is not JSON | `... TagExampleNotJSON.Body.N: example:"seven" is not JSON, and a Body member that is not a string has its example written as JSON (a number, true, an object or a list)` |
 | a `DeprecatedFields` name that is not a field | see [`DeprecatedFields` method](#deprecatedfields-method) |
 | `MediaType` or `SendsHeader` on an `Undocumented` or static route | as `ErrorStatuses` above, with the option's name: `GET /x: MediaType states answers in the API document, which Undocumented leaves this route out of: give one or the other` |
 | `MediaType` or `SendsHeader` on a WebSocket route | `WebSocket /x: SendsHeader states what a handler's answer sends, but a WebSocket route answers 101 with no body, and its messages are the Socket's type` |
@@ -89,19 +89,17 @@ What Registration refuses, as rows of the refusal table (after the route label, 
 
 ## Serving the document
 
-### `App.OpenAPI`
+### `Router.OpenAPI`
 
 ```go
-func (a *App) OpenAPI(path string, info Info, opts ...RouteOption)
+func (r *Router) OpenAPI(path string, info Info, opts ...RouteOption)
 ```
 
-OpenAPI serves the API document of the app's typed routes as `application/json` at `path`, for GET and HEAD. It is opt-in: nothing is served at a default path, because an API description is a decision about what to publish. The document is built once, when the app starts serving, and served as the same bytes every time; a route added after that is refused, as always. It is a method that registers a route, so a conflict with a route of the application is raised in order, at the line that registered the second.
+OpenAPI serves the API document of the app's typed routes as `application/json` at `path`, below the Router's prefix, for GET and HEAD, with the Router's policies. It is opt-in: nothing is served at a default path, because an API description is a decision about what to publish. The document is built once, when the app starts serving, and served as the same bytes every time. Like every route it states who may read it by the Router it is on ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)): `app.Public().OpenAPI(...)` for anyone, or a Router from `app.Require(...)`. `opts` takes `Use` and `UseEach`; an option that describes an operation, states an answer or bounds a body is refused, since the route is not in the document and has no Input (`OpenAPI /openapi.json: an option that describes an operation (Summary, Description, OperationID, Tag, Deprecated, Undocumented) is not an option of a route the app registers for itself, ...`).
 
-Like every route it states who may read it ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)): give it [`Public()`](./policies.md#public) or [`Policy(fn)`](./policies.md#policy) in `opts`, or state one on the app above it; with neither it panics (`OpenAPI /openapi.json: the route states no policy: give it bites.Policy(fn) to say who may read it, or bites.Public() if anyone may, after its other arguments, or state one for the whole app with app.Policy(fn) or app.Public() above it`). `opts` takes `Policy`, `Public`, `Provide`, `Override`, `Use` and `UseEach`; an option that describes an operation, states an answer or bounds a body is refused, since the route is not in the document and has no Input.
+It is refused when called twice, when `path` does not start with a slash or has a wildcard, a query or a fragment, when `Info.Title` or `Info.Version` is empty, or when a [`Server`](#server) URL is refused (the table above), and a conflict with a route of the application is raised in order, at the line that registered the second. A mistake only the whole set of types shows is returned by `Check`, naming the line that asked for the document.
 
-It panics when called twice, when `path` does not start with a slash or has a wildcard, a query or a fragment, when `Info.Title` or `Info.Version` is empty, or when a [`Server`](#server) URL is refused (the table above). A mistake only the whole set of types shows panics when serving starts, naming the line that asked for the document.
-
-The route is passed to the function of an app-level [`UseEach`](./middleware.md#useeach) with `RouteInfo.Builtin` set to `"openapi"`, so a default-deny guard sees it and must exempt it by that name or guard it (`GET /openapi.json` answers 401 behind a session guard); `UseEach` after `OpenAPI` panics, as after a route.
+The route is passed to the function of an app-level [`UseEach`](./middleware.md#useeach) with `RouteInfo.Builtin` set to `"openapi"`, so a default-deny guard sees it and must exempt it by that name or guard it (`GET /openapi.json` answers 401 behind a session guard).
 
 Guide: [the OpenAPI document](../guide/openapi.md).
 
@@ -111,7 +109,7 @@ Guide: [the OpenAPI document](../guide/openapi.md).
 func (a *App) OpenAPIDocument() ([]byte, error)
 ```
 
-OpenAPIDocument returns the bytes of the API document, the JSON that [`OpenAPI`](#appopenapi) serves, without serving it: a test that compares the document with a file checked into the repository, or a `go generate` program that writes it, calls it once the routes are registered. It builds the document of the routes registered so far, so call it after the last one; it does not start the app or freeze the routes, and a route registered afterwards is not in bytes already returned. The slice is the caller's copy and equals what the document route answers. It returns an error when `OpenAPI` was never called, and when the document cannot be built (two types given one component name), where serving the same app would panic. It allocates and is for a build step or a test, never for a request. The document is JSON only: the core has no YAML encoder ([ADR 0006](../adr/0006-no-third-party-dependency-in-the-core.md)), so a project that keeps `openapi.yaml` converts these bytes.
+OpenAPIDocument returns the bytes of the API document, the JSON that [`OpenAPI`](#routeropenapi) serves, without serving it: a test that compares the document with a file checked into the repository, or a `go generate` program that writes it, calls it once the routes are registered. It builds the document of the routes registered so far, so call it after the last one; it does not start the app or freeze the routes, and a route registered afterwards is not in bytes already returned. The slice is the caller's copy and equals what the document route answers. It returns an error when `OpenAPI` was never called, and when the document cannot be built (two types given one component name), where serving the same app would panic. It allocates and is for a build step or a test, never for a request. The document is JSON only: the core has no YAML encoder ([ADR 0006](../adr/0006-no-third-party-dependency-in-the-core.md)), so a project that keeps `openapi.yaml` converts these bytes.
 
 Guide: [the OpenAPI document](../guide/openapi.md#getting-the-document-without-serving-it).
 
@@ -170,7 +168,7 @@ Description sets the longer description of the route's operation in the API docu
 func Tag(names ...string) RouteOption
 ```
 
-Tag adds tags to the route's operation in the API document, or to every operation of a group when it is given to `Group`. A tag a group and its route both give is listed once, the group's first. A route's own tags follow the groups'.
+Tag adds tags to the route's operation in the API document, A setting every route of an area shares is a `[]RouteOption` kept in a variable and given to each route with `opts...`. A tag given twice is listed once, in the order given.
 
 ### `Deprecated`
 
@@ -178,7 +176,7 @@ Tag adds tags to the route's operation in the API document, or to every operatio
 func Deprecated() RouteOption
 ```
 
-Deprecated marks the route's operation deprecated in the API document: the operation gets `"deprecated": true`, which a client generator and a documentation page show as a warning. Given to `Group` (or inside [`Options`](./app.md#options-1)) it deprecates every route of the group and of the groups nested in it, as `Tag` does; giving it to a route and to its group as well is harmless. A route that is not deprecated has no `deprecated` member. It also sets [`RouteInfo.Deprecated`](./middleware.md#routeinfo), which a `UseEach` function reads to add the `Deprecation` and `Sunset` headers itself; the framework sends no header. On a Static or `Undocumented` route, which the document has no operation for, it is accepted and still reaches `RouteInfo`. Only the operation is marked: a deprecated field or parameter is not part of it.
+Deprecated marks the route's operation deprecated in the API document: the operation gets `"deprecated": true`, which a client generator and a documentation page show as a warning. Several routes that are deprecated together share a `[]RouteOption` given to each with `opts...`. A route that is not deprecated has no `deprecated` member. It also sets [`RouteInfo.Deprecated`](./middleware.md#routeinfo), which a `UseEach` function reads to add the `Deprecation` and `Sunset` headers itself; the framework sends no header. On a Static or `Undocumented` route, which the document has no operation for, it is accepted and still reaches `RouteInfo`. Only the operation is marked: a deprecated field or parameter is not part of it.
 
 ### `OperationID`
 
@@ -191,7 +189,9 @@ OperationID sets the `operationId` of the route's operation, which a client gene
 <!-- compiles: body -->
 
 ```go
-app.Get("/users/{id}", func(ctx context.Context, in struct{ Path struct{ ID int64 } }) (bites.Text, error) {
+app.Public().Get("/users/{id}", func(ctx context.Context, in struct {
+	ID int64 `path:"id"`
+}) (bites.Text, error) {
 	return bites.Text{Body: "ada"}, nil
 }, bites.OperationID("getUser"))
 ```
@@ -207,7 +207,9 @@ ErrorStatuses states the error statuses the route's handler, or its Providers, m
 <!-- compiles: body -->
 
 ```go
-app.Delete("/rooms/{id}", func(ctx context.Context, in struct{ Path struct{ ID int64 } }) (bites.NoContent, error) {
+app.Public().Delete("/rooms/{id}", func(ctx context.Context, in struct {
+	ID int64 `path:"id"`
+}) (bites.NoContent, error) {
 	return bites.NoContent{}, bites.NotFound("no room with this id")
 }, bites.ErrorStatuses(404, 409))
 ```
@@ -228,7 +230,9 @@ type StaleBlocks struct {
 }
 
 func registerOps(app *bites.App) {
-	app.Post("/docs/{id}/ops", func(ctx context.Context, in struct{ Path struct{ ID int64 } }) (bites.NoContent, error) {
+	app.Public().Post("/docs/{id}/ops", func(ctx context.Context, in struct {
+	ID int64 `path:"id"`
+}) (bites.NoContent, error) {
 		return bites.NoContent{}, bites.WithMembers(bites.Conflict("stale batch"), StaleBlocks{Conflicts: []string{"b1"}})
 	}, bites.ErrorStatus[StaleBlocks](409))
 }
@@ -245,7 +249,7 @@ MediaType states the media type of what a `Bytes`, `File` or `Stream` answer of 
 <!-- compiles: body -->
 
 ```go
-app.Get("/report.csv", func(ctx context.Context, in struct{}) (bites.Bytes, error) {
+app.Public().Get("/report.csv", func(ctx context.Context, in struct{}) (bites.Bytes, error) {
 	return bites.Bytes{ContentType: "text/csv; charset=utf-8", Body: []byte("id,name\n1,ada\n")}, nil
 }, bites.MediaType("text/csv; charset=utf-8"))
 ```
@@ -256,12 +260,14 @@ app.Get("/report.csv", func(ctx context.Context, in struct{}) (bites.Bytes, erro
 func SendsHeader[T any](name, description string) RouteOption
 ```
 
-SendsHeader states one response header the route's handler sets on a success answer, or the handler of every route of a group, so the document lists it on every success status beside the ones the framework states itself (a `Created`'s `Location`, a `File`'s `ETag`). `T` is the Go type of the value and gives the header's schema as it does for a `Query` field (a number is an `integer`, a named type states its `Length`, `Range`, `Pattern`, `Format` and its [`Example`](#example-method)); `description` says what the header means and may not be empty. The header is optional; a handler sends it only through the `Header` of the value it returns. A group's and a route's add up; where the framework already states the header, the route's description replaces it. Refused: a name that is not a header name, an empty description, a name given twice (a group and its route included), `Content-Type` (use `MediaType`) and `Location` (the answer's type states it: a `Created`, an `Accepted` or a redirect), a `T` that is not text (a struct, a slice, a map), and the option on an `Undocumented`, WebSocket or static route. It states and does not check: a header not named is still sent. Allocations: none per request. Decision: [ADR 0020](../adr/0020-descriptions-come-from-registration-and-later-from-doc-comments.md), [ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md).
+SendsHeader states one response header the route's handler sets on a success answer, or the handler of every route of a group, so the document lists it on every success status beside the ones the framework states itself (a `Created`'s `Location`, a `File`'s `ETag`). `T` is the Go type of the value and gives the header's schema as it does for a `Query` field (a number is an `integer`; a header has no field, so it states no rule tag or example); `description` says what the header means and may not be empty. The header is optional; a handler sends it only through the `Header` of the value it returns. A group's and a route's add up; where the framework already states the header, the route's description replaces it. Refused: a name that is not a header name, an empty description, a name given twice (a group and its route included), `Content-Type` (use `MediaType`) and `Location` (the answer's type states it: a `Created`, an `Accepted` or a redirect), a `T` that is not text (a struct, a slice, a map), and the option on an `Undocumented`, WebSocket or static route. It states and does not check: a header not named is still sent. Allocations: none per request. Decision: [ADR 0020](../adr/0020-descriptions-come-from-registration-and-later-from-doc-comments.md), [ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md).
 
 <!-- compiles: body -->
 
 ```go
-app.Get("/notes/{id}", func(ctx context.Context, in struct{ Path struct{ ID int64 } }) (bites.OK[string], error) {
+app.Public().Get("/notes/{id}", func(ctx context.Context, in struct {
+	ID int64 `path:"id"`
+}) (bites.OK[string], error) {
 	return bites.OK[string]{Body: "a note", ETag: bites.ETagOf("4"), Header: bites.Header{"X-Total-Count": {"12"}}}, nil
 }, bites.SendsHeader[string]("ETag", "The version of the note."), bites.SendsHeader[int]("X-Total-Count", "How many notes match, before paging."))
 ```
@@ -272,12 +278,12 @@ app.Get("/notes/{id}", func(ctx context.Context, in struct{ Path struct{ ID int6
 func Undocumented() RouteOption
 ```
 
-Undocumented leaves the route, or every route of a group when it is given to `Group`, out of the API document ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)): a mounted `http.Handler`, the documentation page, an internal or debugging route. The route is served as any other; it is not in `paths`, its types are not described (so a type the document could not describe is not refused there), and the check that the document can hold its path is not made. A `Tag` on it is ignored; a `Summary` or `Description` on the same route is refused. [`stdhttp.Mount`](./stdhttp.md#stdhttpmount) and [`docsui.Mount`](./docsui.md#docsuimount) give it to their routes. It hides the route from the document, not from a client.
+Undocumented leaves the route out of the API document ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)): a mounted `http.Handler`, the documentation page, an internal or debugging route. The route is served as any other; it is not in `paths`, its types are not described (so a type the document could not describe is not refused there), and the check that the document can hold its path is not made. A `Tag` on it is ignored; a `Summary` or `Description` on the same route is refused. [`stdhttp.Mount`](./stdhttp.md#stdhttpmount) and [`docsui.Mount`](./docsui.md#docsuimount) give it to their routes. It hides the route from the document, not from a client.
 
 <!-- compiles: body -->
 
 ```go
-app.Get("/internal/state", func(ctx context.Context, in struct{}) (bites.Text, error) {
+app.Public().Get("/internal/state", func(ctx context.Context, in struct{}) (bites.Text, error) {
 	return bites.Text{Body: "ok"}, nil
 }, bites.Undocumented())
 ```
@@ -290,13 +296,13 @@ A struct type may have the optional method `Descriptions() map[string]string`, w
 func (UserBody) Descriptions() map[string]string
 ```
 
-The description lands on the property (or the parameter); a property that is a `$ref` carries it beside the reference. It may be declared on a Body type, on a type in a response, on a type nested in either, and on the struct of a `Path`, `Query`, `Header` or `Cookie` section. Each name is checked at Registration against the fields the codec reads and writes for the type (so a field left out with `json:"-"`, or a typo, is a panic listing the fields that exist), and a nested type's method is checked only where the document reaches it. The checks are rows of the refusal table:
+The description lands on the property (or the parameter); a property that is a `$ref` carries it beside the reference. It may be declared on a Body type, on a type in a response, on a type nested in either, and on an Input (or a struct of tagged fields embedded in one), where it describes the `path`, `query`, `header` and `cookie` parameters by Go field name. Each name is checked at Registration against the fields the codec reads and writes for the type (so a field left out with `json:"-"`, or a typo, is a panic listing the fields that exist), and a nested type's method is checked only where the document reaches it. The checks are rows of the refusal table:
 
 | Where | Message (after the route label) |
 |---|---|
 | a Body | `the API description cannot describe the Body: typoBody.Descriptions names Nmae, which is not a field of typoBody on the wire (its fields: Name)` |
 | a response | `the API description cannot describe the response typoOut: typoOut.Descriptions names Totl, which is not a field of typoOut on the wire (its fields: Total)` |
-| a Section | `TypoQueryIn.Query.Descriptions names Pag, which is not a field of typoQuery (its fields: Page)` |
+| an Input | `TypoQueryIn.Descriptions names Pag, which is not a field of typoQuery (its fields: Page)` |
 
 <!-- compiles: decls -->
 
@@ -320,23 +326,23 @@ func createUser(ctx context.Context, in CreateUser) (bites.Created[NewUser], err
 }
 ```
 
-**Embedded sections.** A `Query` (or `Path`, `Header`, `Cookie`) built from embedded structs, `Query struct{ FilterQuery; Paging }`, is described by each embedded struct's own `Descriptions`, which describes that struct's own fields; Go promotes neither method when both exist, so the framework reads each type's own. The section struct's own `Descriptions`, when it declares one, may describe any field of the section, embedded ones included, and wins over an embedded type's entry for the same field. A method that exists only because one embedded type has it, promoted, is not the section's own. Each method's names are checked against the fields of the type that declares it, so an embedded type that names a field it lacks is a panic naming that type:
+**Embedded fields.** An Input built from embedded structs of tagged fields, `struct{ FilterQuery; Paging }`, is described by each embedded struct's own `Descriptions`, which describes that struct's own fields; Go promotes neither method when both exist, so the framework reads each type's own. The Input's own `Descriptions`, when it declares one, may describe any field, embedded ones included, and wins over an embedded type's entry for the same field. A method that exists only because one embedded type has it, promoted, is not the Input's own. Each method's names are checked against the fields of the type that declares it, so an embedded type that names a field it lacks is a panic naming that type:
 
 | Where | Message (after the route label) |
 |---|---|
-| an embedded section | `typoQuery.Descriptions names Pag, which is not a field of typoQuery (its fields: Page)` |
+| an embedded struct of tagged fields | `typoQuery.Descriptions names Pag, which is not a field of typoQuery (its fields: Page)` |
 
 Two embedded types cannot describe one field: a field of one name in both is two parameters with one wire name, which is already refused. An embedded struct in a JSON `Body` is not covered by this; its fields are read by the codec.
 
-### Example method
+### example tag
 
-A named type may have the optional method `Example() T`, with `T` the type itself, on `T` or on `*T`:
+A field may have the tag `example:"..."`, the value the document states beside the field's schema as `examples: [value]`, in a parameter, a body member, a `Form` field and a response member:
 
 ```go
-func (Handle) Example() Handle
+Handle string `validate:"min=3,max=12" example:"ayu_k"`
 ```
 
-It is read once at Registration on a zero receiver, written with the codec the wire uses and read back through the decoder the type is read with, so every rule of the type applies to it (`Length`, `Range`, `Items`, `Pattern`, `Format`, `Check`, a required member that is missing). The document states the JSON beside the type's schema as `examples: [value]`: a type that is a component carries it once, and every property, parameter, body and header that refers to it shows it. A struct's `Example` states every field in it, `Opt` and plain `string` fields included. A response type is read back by a plan in which nothing is required, but every rule of a type still applies. Refused at Registration, naming the type: a value the type refuses, a panic, a value the codec cannot write (a type of a multipart form has no JSON example), and a method named `Example` that returns another type and is not promoted from an embedded struct. The zero value is no method: the document states no example. Allocations: none per request. Decision: [ADR 0020](../adr/0020-descriptions-come-from-registration-and-later-from-doc-comments.md).
+It is checked once at Registration as a request's value would be, so every rule of the field applies to it: a path, query, header, cookie or `Form` field's example is decoded as a client would send it, and a `Body` member's is JSON (`example:"20"`, `example:"true"`, `example:"{\"city\":\"Bandung\"}"`), or the text itself for a member written as a JSON string. A number or boolean parameter's example is stated as the JSON value, `20` and not `"20"`. Refused at Registration, naming the field: an example the field's type or rules refuse, a `Body` member's example that is not JSON, and an example on a file. A type no longer carries its example: a type that still has an `Example() T` method is refused, naming the tag to write ([input](./input.md#a-type-that-still-declares-a-rule-method)). The zero value is no tag: the document states no example. Allocations: none per request. Decision: [ADR 0020](../adr/0020-descriptions-come-from-registration-and-later-from-doc-comments.md).
 
 ### DeprecatedFields method
 
@@ -346,6 +352,6 @@ A struct type may have the optional method `DeprecatedFields() []string`, which 
 func (SearchQuery) DeprecatedFields() []string
 ```
 
-A field of a `Path`, `Query`, `Header` or `Cookie` section is a deprecated parameter (`deprecated: true`); a field of a Body, a response and the types nested in them is a deprecated property. It is found where `Descriptions` is, through embedded structs, with the outer struct's own method winning. A name that is not a field of the struct is a panic at Registration listing the fields there are, as for `Descriptions`: `exStaleDeprecation.DeprecatedFields names Nmae, which is not a field of exStaleDeprecation on the wire (its fields: Name)`, and for a section `TypoQueryIn.Query.DeprecatedFields names Nmae, which is not a field of typoQuery (its fields: Name)`. A deprecated field is still accepted and still sent; the document states it. `Deprecated()` on a route or a group deprecates the whole operation. The zero value is no method: nothing is deprecated. Allocations: none per request. Decision: [ADR 0020](../adr/0020-descriptions-come-from-registration-and-later-from-doc-comments.md).
+A `path`, `query`, `header` or `cookie` field is a deprecated parameter (`deprecated: true`); a field of a Body, a response and the types nested in them is a deprecated property. It is found where `Descriptions` is, through embedded structs, with the outer struct's own method winning. A name that is not a field of the struct is a panic at Registration listing the fields there are, as for `Descriptions`: `exStaleDeprecation.DeprecatedFields names Nmae, which is not a field of exStaleDeprecation on the wire (its fields: Name)`, and for an Input `TypoQueryIn.DeprecatedFields names Nmae, which is not a field of typoQuery (its fields: Name)`. A deprecated field is still accepted and still sent; the document states it. `Deprecated()` on a route or a group deprecates the whole operation. The zero value is no method: nothing is deprecated. Allocations: none per request. Decision: [ADR 0020](../adr/0020-descriptions-come-from-registration-and-later-from-doc-comments.md).
 
 The method is the first of the two places prose comes from; the second is `bites-doc`, a `go generate` tool that writes `Descriptions` methods from the fields' doc comments ([doc comments](../guide/doc-comments.md)). The response types, `Returns` and the statuses of the wrappers are in [responses](./responses.md).

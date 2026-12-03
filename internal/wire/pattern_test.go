@@ -3,7 +3,6 @@ package wire
 import (
 	"encoding/json"
 	"os/exec"
-	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -11,22 +10,9 @@ import (
 
 type pSlug string
 
-func (pSlug) Pattern() string { return `^[a-z0-9-]+$` }
-
-type pOwn string
-
-func (pOwn) Pattern(layout string) string { return layout }
-
-type pInt int32
-
-func (pInt) Pattern() string { return `a` }
-
-type pTime struct{}
-
-func (pTime) Pattern(string) bool { return false }
-
-func TestAPatternMethodOnAStringTypeIsCompiledOnceAndTheTypeBecomesAPatternConstraint(t *testing.T) {
-	c, err := ConstraintOf(reflect.TypeFor[pSlug]())
+func TestAPatternTagOnAStringIsCompiledOnceAndTheFieldGetsAPatternConstraint(t *testing.T) {
+	r, err := parseRule[pSlug](`pattern:"^[a-z0-9-]+$"`)
+	c := r.Con
 	if err != nil || c.Kind != ConPattern || c.Rule != RulePattern || c.Pat == nil || c.Pat.Src != `^[a-z0-9-]+$` {
 		t.Fatalf("constraint %+v, err %v", c, err)
 	}
@@ -35,14 +21,18 @@ func TestAPatternMethodOnAStringTypeIsCompiledOnceAndTheTypeBecomesAPatternConst
 	}
 }
 
-func TestAMethodNamedPatternWithAnotherMeaningOnAnotherTypeIsTheDomainsOwn(t *testing.T) {
-	if p, err := PatternOf(reflect.TypeFor[pTime]()); p != nil || err != nil {
-		t.Fatalf("got %v, %v", p, err)
+func TestAPatternTagOnAListAppliesToEachElementAndOnANumberIsRefused(t *testing.T) {
+	r, err := parseRule[[]string](`pattern:"^a"`)
+	if err != nil || r.Elem == nil || r.Elem.Con.Pat == nil || r.Con.Kind != ConNone {
+		t.Fatalf("%+v %v", r, err)
 	}
-	if _, err := PatternOf(reflect.TypeFor[pOwn]()); err == nil || !strings.Contains(err.Error(), "must be func() string") {
+	if _, err := parseRule[int32](`pattern:"a"`); err == nil || !strings.Contains(err.Error(), "a pattern is checked on a string") {
 		t.Fatalf("got %v", err)
 	}
-	if _, err := PatternOf(reflect.TypeFor[pInt]()); err == nil || !strings.Contains(err.Error(), "read on a string type") {
+	if _, err := parseRule[string](`pattern:""`); err == nil || !strings.Contains(err.Error(), "an empty pattern matches every value") {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := parseRule[string](`pattern:"[[:alpha:]]"`); err == nil || !strings.HasPrefix(err.Error(), `pattern:"[[:alpha:]]": uses a POSIX class`) {
 		t.Fatalf("got %v", err)
 	}
 }

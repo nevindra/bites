@@ -18,8 +18,8 @@ import (
 
 func start(t *testing.T, register func(*bites.App)) *bitetest.Server {
 	t.Helper()
-	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
 	register(app)
 	return bitetest.Start(t, app)
 }
@@ -31,7 +31,7 @@ func TestAMountedHandlerSeesTheMethodPathQueryHeadersHostRemoteAndBody(t *testin
 			r.Method, r.URL.Path, r.URL.Query().Get("a"), r.URL.EscapedPath(), r.RequestURI, r.Host, r.RemoteAddr,
 			r.Header["X-Tag"], r.ContentLength, b, r.Context().Err(), r.Proto)
 	})
-	srv := start(t, func(app *bites.App) { stdhttp.Mount(app, "/mnt/", h) })
+	srv := start(t, func(app *bites.App) { stdhttp.Mount(app.Public(), "/mnt/", h) })
 	resp := srv.Do(bitetest.Request{Method: "POST", Target: "/mnt/a%20b/c?a=1&b=2", Body: []byte("hello"),
 		Header: map[string][]string{"x-tag": {"one"}}})
 	want := "POST /mnt/a b/c q=1 raw=/mnt/a%20b/c uri=/mnt/a%20b/c?a=1&b=2 host=test remote=203.0.113.9:4000 x=[one] len=5 body=hello ctx=<nil> proto=HTTP/1.1"
@@ -72,7 +72,7 @@ func TestTheStatusesAHandlerChoosesAreKeptWhateverTheirBody(t *testing.T) {
 			t.Errorf("write on a 204: %v", err)
 		}
 	})
-	srv := start(t, func(app *bites.App) { stdhttp.Mount(app, "/s/", h) })
+	srv := start(t, func(app *bites.App) { stdhttp.Mount(app.Public(), "/s/", h) })
 	for _, tc := range []struct {
 		path   string
 		status int
@@ -106,7 +106,7 @@ func TestAHandlerThatFlushesStreamsChunkedAndTheClientSeesEachChunkBeforeTheNext
 			<-step
 		}
 	})
-	srv := start(t, func(app *bites.App) { stdhttp.Mount(app, "/live", h) })
+	srv := start(t, func(app *bites.App) { stdhttp.Mount(app.Public(), "/live", h) })
 	c := srv.Dial("203.0.113.9:4000")
 	defer c.Close()
 	c.Write([]byte("GET /live HTTP/1.1\r\nHost: t\r\n\r\n"))
@@ -149,7 +149,7 @@ func TestABodyOver32KiBIsStreamedAndArrivesWhole(t *testing.T) {
 			w.Write([]byte(payload[i:min(i+5000, len(payload))]))
 		}
 	})
-	srv := start(t, func(app *bites.App) { stdhttp.Mount(app, "/big", h) })
+	srv := start(t, func(app *bites.App) { stdhttp.Mount(app.Public(), "/big", h) })
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/big"})
 	if r.Status != 200 || r.Text() != payload {
 		t.Fatalf("%d, %d bytes of %d", r.Status, len(r.Body), len(payload))
@@ -163,7 +163,7 @@ func TestAHEADRequestGetsTheHeadOfTheGETAnswerAndHandlerFlushesDoNotStreamIt(t *
 		w.(http.Flusher).Flush()
 		w.Write([]byte(" world"))
 	})
-	srv := start(t, func(app *bites.App) { stdhttp.Mount(app, "/h", h) })
+	srv := start(t, func(app *bites.App) { stdhttp.Mount(app.Public(), "/h", h) })
 	r := srv.Do(bitetest.Request{Method: "HEAD", Target: "/h"})
 	if r.Status != 200 || r.Get("x-seen") != "HEAD" || len(r.Body) != 0 || r.Get("content-length") != "11" {
 		t.Fatalf("%d %v %q", r.Status, r.Header, r.Body)
@@ -178,7 +178,7 @@ func TestAPanicBeforeTheFirstFlushIsA500AndAfterItTheConnectionIsCut(t *testing.
 		w.(http.Flusher).Flush()
 		panic("boom")
 	})
-	srv := start(t, func(app *bites.App) { stdhttp.Mount(app, "/p/", h) })
+	srv := start(t, func(app *bites.App) { stdhttp.Mount(app.Public(), "/p/", h) })
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/p/early"}); r.Status != 500 {
 		t.Fatalf("early: %d", r.Status)
 	}
@@ -202,7 +202,7 @@ func TestTheRequestContextIsCancelledWhenTheClientLeavesAndNoGoroutineIsLeftBehi
 		ended <- r.Context().Err()
 	})
 	before := runtime.NumGoroutine()
-	srv := start(t, func(app *bites.App) { stdhttp.Mount(app, "/wait", h) })
+	srv := start(t, func(app *bites.App) { stdhttp.Mount(app.Public(), "/wait", h) })
 	c := srv.Dial("203.0.113.9:4000")
 	c.Write([]byte("GET /wait HTTP/1.1\r\nHost: t\r\n\r\n"))
 	<-started
@@ -234,7 +234,7 @@ func TestAMiddlewareThatAnswersInsteadOfAStreamLeavesNoHandlerBlocked(t *testing
 		close(released)
 	})
 	srv := start(t, func(app *bites.App) {
-		stdhttp.Mount(app, "/m", h, bites.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		stdhttp.Mount(app.Public(), "/m", h, bites.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			resp := next.Call(ctx)
 			if resp.Streaming() {
 				return bites.Problem(503, "no"), nil
@@ -254,7 +254,7 @@ func TestAMiddlewareThatAnswersInsteadOfAStreamLeavesNoHandlerBlocked(t *testing
 
 func TestStripPrefixAndAFileServerWork(t *testing.T) {
 	h := http.StripPrefix("/files", http.FileServer(http.Dir("testdata")))
-	srv := start(t, func(app *bites.App) { stdhttp.Mount(app, "/files/", h) })
+	srv := start(t, func(app *bites.App) { stdhttp.Mount(app.Public(), "/files/", h) })
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/files/hello.txt"})
 	if r.Status != 200 || strings.TrimSpace(r.Text()) != "hello from a file" {
 		t.Fatalf("%d %q", r.Status, r.Body)
@@ -277,7 +277,7 @@ func TestAnUnsupportedResponseControllerCallReturnsErrNotSupported(t *testing.T)
 			t.Errorf("flush: %v", err)
 		}
 	})
-	srv := start(t, func(app *bites.App) { stdhttp.Mount(app, "/rc", h) })
+	srv := start(t, func(app *bites.App) { stdhttp.Mount(app.Public(), "/rc", h) })
 	srv.Do(bitetest.Request{Method: "GET", Target: "/rc"})
 	if hijack == nil || deadline == nil {
 		t.Fatalf("hijack %v, deadline %v", hijack, deadline)
@@ -290,12 +290,12 @@ func TestAMountedRouteIsRefusedAtRegistrationLikeAnyOtherWhenItsPatternHasAMetho
 			t.Fatal("no panic")
 		}
 	}()
-	stdhttp.Mount(bites.New(), "GET /x", http.NotFoundHandler())
+	stdhttp.Mount(bites.New().Public(), "GET /x", http.NotFoundHandler())
 }
 
 func TestAMountInAGroupTakesTheGroupsPrefix(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		stdhttp.MountGroup(app.Group("/ops"), "/debug/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stdhttp.MountGroup(app.Public().Group("/ops"), "/debug/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			io.WriteString(w, r.URL.Path)
 		}))
 	})
@@ -308,9 +308,9 @@ func TestAMountInAGroupTakesTheGroupsPrefix(t *testing.T) {
 // root package's budget tests do (the response must have the same length every time).
 func allocs(t *testing.T, h http.Handler, method, request string) float64 {
 	t.Helper()
-	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	stdhttp.MountMethods(app, []string{method}, "/a", h)
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	stdhttp.MountMethods(app.Public(), []string{method}, "/a", h)
 	srv := bitetest.Start(t, app)
 	c := srv.Dial("203.0.113.9:4000")
 	defer c.Close()
@@ -356,10 +356,10 @@ func TestAMountedRequestAllocationsAreMeasuredAndStated(t *testing.T) {
 
 func TestMountedRoutesAreServedButLeftOutOfTheAPIDocument(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Get("/users", func(context.Context, struct{}) ([]string, error) { return nil, nil })
-		stdhttp.Mount(app, "/debug/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok") }))
-		stdhttp.MountGroup(app.Group("/legacy"), "/x", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Get("/users", func(context.Context, struct{}) ([]string, error) { return nil, nil })
+		stdhttp.Mount(app.Public(), "/debug/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok") }))
+		stdhttp.MountGroup(app.Public().Group("/legacy"), "/x", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	})
 	doc := srv.Do(bitetest.Request{Method: "GET", Target: "/openapi.json"}).Text()
 	if !strings.Contains(doc, `"/users"`) || strings.Contains(doc, "/debug/") || strings.Contains(doc, "/legacy") {
@@ -384,7 +384,7 @@ func TestAMountedHandlerIsAnOrdinaryRouteToUseEachWithMethodAndPatternAndNoOpera
 				return res, nil
 			}), nil
 		})
-		stdhttp.MountMethods(app, []string{"GET"}, "/mnt/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "hi") }))
+		stdhttp.MountMethods(app.Public(), []string{"GET"}, "/mnt/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "hi") }))
 	})
 	if resp := srv.Do(bitetest.Request{Method: "GET", Target: "/mnt/x"}); resp.Status != 200 || resp.Get("x-audited") != "yes" {
 		t.Fatalf("%d %v", resp.Status, resp.Header)
@@ -405,21 +405,11 @@ func TestAMountedHandlerBehindAPolicyNeverRunsForARequestThePolicyDenies(t *test
 		}
 		return nil
 	}
-	srv := start(t, func(app *bites.App) { stdhttp.Mount(app, "/debug/", h, bites.Policy(ops)) })
+	srv := start(t, func(app *bites.App) { stdhttp.Mount(app.Require(bites.Allow(ops)), "/debug/", h) })
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/debug/x", Header: map[string][]string{"X-Ops": {"no"}}}); r.Status != 403 || ran != 0 {
 		t.Fatalf("a denied request: %d, the handler ran %d times", r.Status, ran)
 	}
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/debug/x", Header: map[string][]string{"X-Ops": {"yes"}}}); r.Status != 200 || r.Text() != "pprof" {
 		t.Fatalf("an allowed request: %d %s", r.Status, r.Text())
 	}
-}
-
-func TestAMountThatStatesNoPolicyIsRefusedLikeAnyRoute(t *testing.T) {
-	defer func() {
-		msg := fmt.Sprint(recover())
-		if !strings.HasPrefix(msg, "GET /debug/: the route states no policy: add bites.Policy(fn)") {
-			t.Fatalf("recovered %q", msg)
-		}
-	}()
-	stdhttp.Mount(bites.New(), "/debug/", http.NotFoundHandler())
 }

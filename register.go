@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
-	"strings"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -14,11 +13,10 @@ import (
 	"github.com/nevindra/bites/internal/router"
 )
 
-// RouteOption changes one route, or every route of a group when it is given to Group (ADR 0024,
-// ADR 0048), and so are middleware (Use), Providers (Provide, Override) and policies (Policy,
-// Public, ADR 0102).
-// Options apply in order from the app's limits inward: the group's, a nested group's, then the
-// route's own, so the innermost one wins.
+// RouteOption changes one route (ADR 0024, ADR 0048): it is given last to a route method. Options
+// apply in order from the app's limits inward: the scopes' (the app's and its Routers'), then the
+// route's own, so the route's wins. Options shared by several routes are kept in a []RouteOption
+// and passed to each with opts....
 type RouteOption func(*routeConfig)
 
 type routeConfig struct {
@@ -30,7 +28,7 @@ type routeConfig struct {
 	maxBodyDerived bool  // MaxBody was derived from the route's multipart Form (ADR 0044)
 	bodyTimeoutSet bool
 	maxParts       int            // MaxParts; zero is the default
-	decoders       []Decoder      // Decompress or WithDecompression: the codings a request body may arrive in
+	decoders       []Decoder      // Decompress or Options.Decompression: the codings a request body may arrive in
 	decodersSet    bool           // Decompress was given by an option, not seeded from the app
 	maxInFlight    int            // MaxInFlight; zero is unlimited
 	inflight       *atomic.Int64  // the route's counter, made at Registration when maxInFlight is set
@@ -84,7 +82,7 @@ func (c *routeConfig) refuse(format string, args ...any) {
 	}
 }
 
-// MaxBody sets the most bytes of request body this route (or every route of this group) reads;
+// MaxBody sets the most bytes of request body this route reads;
 // over it is a 413. It must be positive.
 func MaxBody(n int64) RouteOption {
 	return func(c *routeConfig) {
@@ -96,7 +94,7 @@ func MaxBody(n int64) RouteOption {
 	}
 }
 
-// BodyTimeout sets how long this route (or every route of this group) waits for its body; over
+// BodyTimeout sets how long this route waits for its body; over
 // it is a 408. It must be positive.
 func BodyTimeout(d time.Duration) RouteOption {
 	return func(c *routeConfig) {
@@ -108,13 +106,13 @@ func BodyTimeout(d time.Duration) RouteOption {
 	}
 }
 
-// MaxInFlight bounds the uploads of this route (or of each Upload route of this group) running
+// MaxInFlight bounds the uploads of this route running
 // at once (ADR 0024, ADR 0044). The counter is checked after the head and before 100 Continue,
 // and a request over it is answered 503 with Retry-After and the connection closed, so the client
 // never sends the body. n must be positive. There is no default, because one would turn away
-// legitimate traffic; the start-up log says "unlimited" for an Upload route without it. A group's
-// limit is counted per route, not across the group. It has no effect on a route whose Body is not
-// an Upload.
+// legitimate traffic; the start-up log says "unlimited" for an Upload route without it. The same
+// option given to several routes is a limit for each. It has no effect on a route whose Body is
+// not an Upload.
 func MaxInFlight(n int) RouteOption {
 	return func(c *routeConfig) {
 		if n <= 0 {
@@ -125,8 +123,7 @@ func MaxInFlight(n int) RouteOption {
 	}
 }
 
-// MaxParts sets the most parts one upload on this route (or on each Upload route of this group)
-// may have; more is a 413 (ADR 0044). The default is 128. n must be positive.
+// MaxParts sets the most parts one upload on this route may have; more is a 413 (ADR 0044). The default is 128. n must be positive.
 func MaxParts(n int) RouteOption {
 	return func(c *routeConfig) {
 		if n <= 0 {
@@ -138,38 +135,36 @@ func MaxParts(n int) RouteOption {
 }
 
 // AcceptUnknownMembers lets a JSON body carry members the Body type does not have; by default
-// each is a 400 naming it (ADR 0015). On a group it applies to every route of the group.
+// each is a 400 naming it (ADR 0015).
 func AcceptUnknownMembers() RouteOption { return func(c *routeConfig) { c.unknown = true } }
 
-// The three states of routeConfig.unknownQuery: the app's WithRejectUnknownQueryKeys decides
-// unless a group or the route said otherwise.
+// The three states of routeConfig.unknownQuery: the app's Options.RejectUnknownQueryKeys decides
+// unless the route says otherwise.
 const (
 	queryInherit uint8 = iota
 	queryReject
 	queryAccept
 )
 
-// RejectUnknownQueryKeys makes a request to this route (or to every route of this group) a 400
+// RejectUnknownQueryKeys makes a request to this route a 400
 // when its query holds a key the Query section does not name, located query.<key> (ADR 0015).
 // By default such a key is ignored. A route without a Query section is held to it too: it takes
-// no query at all. The innermost option wins, so a route can undo its group's.
+// no query at all. The last of it and AcceptUnknownQueryKeys given to a route wins.
 func RejectUnknownQueryKeys() RouteOption {
 	return func(c *routeConfig) { c.unknownQuery = queryReject }
 }
 
-// AcceptUnknownQueryKeys lets this route (or every route of this group) ignore query keys its
+// AcceptUnknownQueryKeys lets this route ignore query keys its
 // Query section does not name, as a route does by default. It is the way out of
-// WithRejectUnknownQueryKeys for the route that must tolerate tracking parameters it did not
+// Options.RejectUnknownQueryKeys for the route that must tolerate tracking parameters it did not
 // ask for.
 func AcceptUnknownQueryKeys() RouteOption {
 	return func(c *routeConfig) { c.unknownQuery = queryAccept }
 }
 
-// Use adds middleware to a route, or to every route of a group when it is given to Group
-// (ADR 0048). It is the second spelling of Group.Use, for a module that receives a group already
-// holding routes: g.Group("/orders", Use(audit)). Options apply from the outermost group inward,
-// so the group's middleware wraps the route's. A nil middleware is refused, and so are one whose
-// MiddlewareInfo says AppOnly (CORS) and one whose MiddlewareInfo cannot be kept.
+// Use adds middleware to one route (ADR 0048); Router.Use adds it to every route of a Router. The
+// app's middleware wraps the Routers', which wraps the route's. A nil middleware is refused, and
+// so are one whose MiddlewareInfo says AppOnly (CORS) and one whose MiddlewareInfo cannot be kept.
 func Use(mw ...Middleware) RouteOption {
 	return func(c *routeConfig) {
 		for i, m := range mw {
@@ -201,9 +196,9 @@ type RouteInfo struct {
 	// and one whose method the document has no name for. A WebSocket route has the id of its
 	// handshake's get.
 	OperationID string
-	// Tags are the tags of the route, the outermost group's first, as Tag gave them.
+	// Tags are the tags of the route, the outermost Router's first, as Tag gave them.
 	Tags []string
-	// Deprecated is true for a route given Deprecated, itself or through a group (ADR 0020). It is
+	// Deprecated is true for a route given Deprecated, itself (ADR 0020). It is
 	// true for a route the API document leaves out too, so a function that adds the Deprecation
 	// and Sunset headers sees every deprecated route. False is the zero value: not deprecated.
 	Deprecated bool
@@ -287,16 +282,21 @@ func (a *App) noteRoute(info RouteInfo) {
 	a.routeList.Store(&list)
 }
 
-// Routes returns every route registered so far, in the order it was registered, each as UseEach
-// is told about it (ADR 0048): the typed routes (those mounted with stdhttp.Mount among them),
-// WebSocket and Static routes, and the routes OpenAPI and ServeMetrics register, with Builtin set.
-// The paths of WithHealth are answered before routing and are not routes, so they are not listed.
-// An app with no route returns an empty slice. The slice is new on every call and each Tags is a
-// copy, so changing what it returns changes nothing in the app. It may be called at any time and
-// from any goroutine, before or while serving, and takes no lock. Called from a function given to
-// UseEach it returns the routes registered so far, the one being registered last, so a check of
-// every route belongs after the last route is registered, not in UseEach.
+// Routes returns every route of the app, in the order it was added, each as UseEach is told about
+// it (ADR 0048): the typed routes (those mounted with stdhttp.Mount among them), WebSocket and
+// Static routes, and the routes OpenAPI and ServeMetrics add, with Builtin set. The paths of
+// Options.Health are answered before routing and are not routes, so they are not listed. An app
+// with no route returns an empty slice. It runs Check first when nothing has, and panics with its
+// RegistrationErrors when the routes have mistakes. The slice is new on every call and each Tags
+// is a copy, so changing what it returns changes nothing in the app. It may be called from any
+// goroutine, before or while serving. Called from a function given to UseEach, which Check runs,
+// it returns the routes compiled so far, the one being compiled last (as does a call from another
+// goroutine while a UseEach function runs), so a check of every route belongs after Check, not in
+// UseEach.
 func (a *App) Routes() []RouteInfo {
+	if a.inEach.Load() == 0 {
+		a.mustCheck() // waits for a Check running on another goroutine
+	}
 	var list []RouteInfo
 	if p := a.routeList.Load(); p != nil {
 		list = *p
@@ -309,17 +309,17 @@ func (a *App) Routes() []RouteInfo {
 	return out
 }
 
-// eachBuiltin applies the app's options and the route's own to a route the app registered for
-// itself (OpenAPI, ServeMetrics): the app-level UseEach functions, so a default-deny function sees it
-// (ADR 0048), and the policies, which the route must state like any other (ADR 0102). rt.serve is
-// set. The Registration lock is held.
+// eachBuiltin applies the options of its scopes and its own to a route the app registered for
+// itself (OpenAPI, ServeMetrics): the UseEach functions, so a default-deny function sees it
+// (ADR 0048), and the Router's policies (ADR 0102). opts is the scoped list Check gives. rt.serve
+// is set. The Registration lock is held.
 func (a *App) eachBuiltin(rt *route, builtin, path, label, where string, opts []RouteOption) {
 	cfg := routeConfig{maxBody: a.limits.MaxBody, bodyTimeout: a.limits.BodyTimeout}
-	if err := applyOptions(&cfg, scoped(a.provOpts, opts)); err != nil {
+	if err := applyOptions(&cfg, opts); err != nil {
 		panic(registrationFailure(label, err, where))
 	}
 	if name := cfg.builtinRefuses(); name != "" {
-		panic(registrationFailure(label, refusalf("%s is not an option of a route the app registers for itself, which is not in the API document and has no Input: it takes Policy, Public, Provide, Override, Use and UseEach", name), where))
+		panic(registrationFailure(label, refusalf("%s is not an option of a route the app registers for itself, which is not in the API document and has no Input: it takes Use and UseEach", name), where))
 	}
 	info := RouteInfo{Method: "GET", Pattern: path, Builtin: builtin}
 	a.noteRoute(info)
@@ -336,9 +336,6 @@ func (a *App) eachBuiltin(rt *route, builtin, path, label, where string, opts []
 	rt.chain = len(cfg.mw) > 0
 	if err := a.guard(rt, &cfg, label, false); err != nil {
 		panic(registrationFailure(label, err, where))
-	}
-	if a.builtin == "" {
-		a.builtin = label + " (at " + where + ")"
 	}
 }
 
@@ -371,29 +368,6 @@ func routeOperationID(cfg *routeConfig, method, full string) string {
 	return operationID(method, template)
 }
 
-// Options bundles several options into one, applied in the order given. An application writes
-// func Op(id, summary string) bites.RouteOption { return bites.Options(bites.OperationID(id),
-// bites.Summary(summary)) } because RouteOption's parameter is not nameable outside this
-// package, and the result is an option like any other: it takes its place among the others of a
-// call or of a Group, and every refusal of a member (Summary on a group, MaxBody(0), a nil
-// middleware) is that member's own, naming the same route. A nil member is refused, naming its
-// position. Options() with none is an option that changes nothing.
-func Options(opts ...RouteOption) RouteOption {
-	opts = slices.Clone(opts)
-	return func(c *routeConfig) {
-		for i, o := range opts {
-			if o == nil {
-				c.refuse("Options: option %d is nil", i+1)
-				return
-			}
-			o(c)
-			if c.bad != "" {
-				return
-			}
-		}
-	}
-}
-
 // applyOptions applies opts to c in order and reports the first that cannot work.
 func applyOptions(c *routeConfig, opts []RouteOption) error {
 	for _, o := range opts {
@@ -408,250 +382,11 @@ func applyOptions(c *routeConfig, opts []RouteOption) error {
 	return nil
 }
 
-// Get registers a typed handler for GET pattern (and HEAD, ADR 0018). The handler is a plain
-// function or a method value, and its Input and Output types are checked against the pattern
-// now: a mistake panics with a *RegistrationError (ADR 0007).
-//
-// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
-func (a *App) Get[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
-	return registerApp(a, "GET", pattern, h, opts, callerWhere())
-}
-
-// Post registers a typed handler for POST pattern.
-//
-// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
-func (a *App) Post[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
-	return registerApp(a, "POST", pattern, h, opts, callerWhere())
-}
-
-// Put registers a typed handler for PUT pattern.
-//
-// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
-func (a *App) Put[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
-	return registerApp(a, "PUT", pattern, h, opts, callerWhere())
-}
-
-// Patch registers a typed handler for PATCH pattern.
-//
-// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
-func (a *App) Patch[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
-	return registerApp(a, "PATCH", pattern, h, opts, callerWhere())
-}
-
-// Delete registers a typed handler for DELETE pattern.
-//
-// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
-func (a *App) Delete[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
-	return registerApp(a, "DELETE", pattern, h, opts, callerWhere())
-}
-
-// Head registers a typed handler for HEAD pattern, which then wins over the GET route's implicit
-// HEAD (ADR 0018). The body of its answer is not sent.
-//
-// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
-func (a *App) Head[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
-	return registerApp(a, "HEAD", pattern, h, opts, callerWhere())
-}
-
-// Options registers a typed handler for OPTIONS pattern.
-//
-// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
-func (a *App) Options[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
-	return registerApp(a, "OPTIONS", pattern, h, opts, callerWhere())
-}
-
-// Handle registers a typed handler for any method token. A typed route always has a method
-// (ADR 0018), so an empty method panics.
-//
-// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
-func (a *App) Handle[In, Out any](method, pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
-	return registerApp(a, method, pattern, h, opts, callerWhere())
-}
-
-// Group is a path prefix on an App and the options its routes share (ADR 0048): limits,
-// middleware and Providers. A Group carries the prefix, and nests.
-type Group struct {
-	app    *App
-	prefix string
-	opts   []RouteOption // the options of every enclosing group, outermost first, then this one's
-	sealed string        // what was registered first in this group, and where; "" until then
-}
-
-// seal records the first route or child group of g, which Use refuses to come after: options are
-// copied into a child when it is made and into a route when it is registered, so a later Use would
-// reach neither (ADR 0048).
-func (g *Group) seal(what, where string) {
-	g.app.mu.Lock()
-	defer g.app.mu.Unlock()
-	if g.sealed == "" {
-		g.sealed = what + " (at " + where + ")"
-	}
-}
-
-// Use adds middleware to every route of this group and of the groups made in it afterwards, inside
-// the middleware of the groups around it (ADR 0048). It must come before the group's first route
-// and first child group: after one it panics, naming the line that sealed the group, because the
-// middleware would silently skip what exists already. A nil middleware panics.
-func (g *Group) Use(mw ...Middleware) {
-	g.addScoped("Use", Use(mw...), callerWhere())
-}
-
-// UseEach adds a function that builds a middleware from each route's RouteInfo to every route of
-// this group and of the groups made in it afterwards (see the function UseEach). Like Use it must
-// come before the group's first route and first child group.
-func (g *Group) UseEach(build func(r RouteInfo) (Middleware, error)) {
-	where := callerWhere()
-	g.addScoped("UseEach", useEachOption(build, where), where)
-}
-
-// addScoped adds opt to the options of every route to come, refusing it after the group is sealed.
-func (g *Group) addScoped(verb string, opt RouteOption, where string) {
-	label := `group "` + g.prefix + `"`
-	g.app.mu.Lock()
-	sealed := g.sealed
-	g.app.mu.Unlock()
-	if sealed != "" {
-		panic(&RegistrationError{msg: label + ": " + verb + " is called after " + sealed + " was registered in this group, so it would not reach it: move " + verb + " above it\n\tregistered at " + where})
-	}
-	var scratch routeConfig
-	if err := applyOptions(&scratch, []RouteOption{opt}); err != nil {
-		panic(registrationFailure(label, err, where))
-	}
-	g.opts = append(g.opts[:len(g.opts):len(g.opts)], opt)
-}
-
-// Group returns a Group whose routes all start with prefix. The prefix starts with a slash and
-// does not end with one; anything else panics. Its options apply to every route in it and in the
-// groups nested in it; a nested group's beat this group's, and a route's own beat both. An
-// option with a value that cannot work, such as MaxBody(0), panics here.
-func (a *App) Group(prefix string, opts ...RouteOption) *Group {
-	where := callerWhere()
-	a.seal(`the group "`+prefix+`"`, where)
-	a.mu.Lock()
-	inherited := a.provOpts
-	a.mu.Unlock()
-	return newGroup(a, "", inherited, prefix, opts, where)
-}
-
-// seal records the app's first route or group, which an app Provide may not come after
-// (ADR 0048): a route's Providers are checked at the route's own line.
-func (a *App) seal(what, where string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.sealed == "" {
-		a.sealed = what + " (at " + where + ")"
-	}
-}
-
-// scoped is the options of a route or a group: those of the enclosing scopes, outermost first,
-// then its own, with the mark between them that tells a Provider which scope it is in.
+// scoped is the options of a route: those of the enclosing scopes, outermost first, then its
+// own, with the mark between them that tells a Provider which scope it is in.
 func scoped(enclosing, own []RouteOption) []RouteOption {
 	all := make([]RouteOption, 0, len(enclosing)+1+len(own))
 	return append(append(append(all, enclosing...), enterScope), own...)
-}
-
-// Group returns a Group nested in g, which inherits g's options and may override them.
-func (g *Group) Group(prefix string, opts ...RouteOption) *Group {
-	where := callerWhere()
-	g.seal(`the group "`+g.prefix+prefix+`"`, where)
-	return newGroup(g.app, g.prefix, g.opts, prefix, opts, where)
-}
-
-func newGroup(a *App, outer string, inherited []RouteOption, prefix string, opts []RouteOption, where string) *Group {
-	if !strings.HasPrefix(prefix, "/") || strings.HasSuffix(prefix, "/") || strings.ContainsAny(prefix, "{}") {
-		panic(&RegistrationError{msg: "group " + `"` + prefix + `"` + ": a group prefix starts with a slash, does not end with one, and has no wildcard; to give options to routes that share no prefix, bundle them once with bites.Options(...) and pass that to each route\n\tregistered at " + where})
-	}
-	// Checked now rather than when a route is added, so a group with no routes yet is refused too.
-	// The scratch config is thrown away: the options are applied again, in order, per route. The
-	// enclosing scopes' options are applied too, so a second Provider of a type is found here.
-	all := scoped(inherited, opts)
-	scratch := routeConfig{inGroup: true}
-	if err := applyOptions(&scratch, all); err != nil {
-		panic(registrationFailure(`group "`+outer+prefix+`"`, err, where))
-	}
-	return &Group{app: a, prefix: outer + prefix, opts: all}
-}
-
-// Get registers a typed handler for GET prefix+pattern.
-//
-// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
-func (g *Group) Get[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
-	where := callerWhere()
-	g.seal("GET"+" "+g.prefix+pattern, where)
-	return register(g.app, g.prefix, "GET", pattern, h, scoped(g.opts, opts), where)
-}
-
-// Post registers a typed handler for POST prefix+pattern.
-//
-// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
-func (g *Group) Post[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
-	where := callerWhere()
-	g.seal("POST"+" "+g.prefix+pattern, where)
-	return register(g.app, g.prefix, "POST", pattern, h, scoped(g.opts, opts), where)
-}
-
-// Put registers a typed handler for PUT prefix+pattern.
-//
-// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
-func (g *Group) Put[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
-	where := callerWhere()
-	g.seal("PUT"+" "+g.prefix+pattern, where)
-	return register(g.app, g.prefix, "PUT", pattern, h, scoped(g.opts, opts), where)
-}
-
-// Patch registers a typed handler for PATCH prefix+pattern.
-//
-// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
-func (g *Group) Patch[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
-	where := callerWhere()
-	g.seal("PATCH"+" "+g.prefix+pattern, where)
-	return register(g.app, g.prefix, "PATCH", pattern, h, scoped(g.opts, opts), where)
-}
-
-// Delete registers a typed handler for DELETE prefix+pattern.
-//
-// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
-func (g *Group) Delete[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
-	where := callerWhere()
-	g.seal("DELETE"+" "+g.prefix+pattern, where)
-	return register(g.app, g.prefix, "DELETE", pattern, h, scoped(g.opts, opts), where)
-}
-
-// Head registers a typed handler for HEAD prefix+pattern.
-//
-// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
-func (g *Group) Head[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
-	where := callerWhere()
-	g.seal("HEAD"+" "+g.prefix+pattern, where)
-	return register(g.app, g.prefix, "HEAD", pattern, h, scoped(g.opts, opts), where)
-}
-
-// Options registers a typed handler for OPTIONS prefix+pattern.
-//
-// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
-func (g *Group) Options[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
-	where := callerWhere()
-	g.seal("OPTIONS"+" "+g.prefix+pattern, where)
-	return register(g.app, g.prefix, "OPTIONS", pattern, h, scoped(g.opts, opts), where)
-}
-
-// Handle registers a typed handler for method and prefix+pattern.
-//
-// It returns the route's Route, the one way to write its URL (ADR 0107); a caller that has no use for it ignores the value.
-func (g *Group) Handle[In, Out any](method, pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
-	where := callerWhere()
-	g.seal(method+" "+g.prefix+pattern, where)
-	return register(g.app, g.prefix, method, pattern, h, scoped(g.opts, opts), where)
-}
-
-// registerApp registers a route made on the app itself: the app's Providers are its enclosing
-// scope.
-func registerApp[In, Out any](a *App, method, pattern string, h func(context.Context, In) (Out, error), opts []RouteOption, where string) Route[In] {
-	a.seal(method+" "+pattern, where)
-	a.mu.Lock()
-	enclosing := a.provOpts
-	a.mu.Unlock()
-	return register(a, "", method, pattern, h, scoped(enclosing, opts), where)
 }
 
 // typedRoute is one route after Registration: the handler and the plans of its Input and Output.
@@ -661,27 +396,18 @@ type typedRoute[In, Out any] struct {
 	out *outPlan
 	cfg routeConfig
 
-	validate func(In) error // the Input's Validate as a method expression; nil when it has none
+	validate func(*In) error // the Input's Validate (validatorOf); nil when it has none
 }
 
-// register is the whole of Registration (ADR 0007): add the pattern to the table (which refuses a
-// malformed or conflicting one), read the Input and Output types, and keep a closure that holds
-// the plans.
-func register[In, Out any](a *App, prefix, method, pattern string, h func(context.Context, In) (Out, error), opts []RouteOption, where string) Route[In] {
+// register is the whole of Registration of a typed route (ADR 0007), run by Check: add the
+// pattern to the table (which refuses a conflicting one), read the Input and Output types, keep a
+// closure that holds the plans, and fill plan, the Route the route method returned.
+func register[In, Out any](a *App, prefix, method, pattern string, h func(context.Context, In) (Out, error), opts []RouteOption, where string, plan *routePlan) {
 	full := prefix + pattern
 	label := method + " " + full
 	fail := func(err error) { panic(registrationFailure(label, err, where)) }
-	if method == "" {
-		fail(refusalf("a typed route needs a method; a method-less pattern is for mounting a plain http.Handler"))
-	}
-	if h == nil {
-		fail(refusalf("the handler is nil"))
-	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.serving {
-		panic(&RegistrationError{msg: "route " + label + " registered at " + where + " after the app started serving: routes can be added only before it does"})
-	}
 	rt := a.addRoute(method, full, label, where)
 	cfg := routeConfig{maxBody: a.limits.MaxBody, bodyTimeout: a.limits.BodyTimeout, decoders: a.decoders}
 	if err := applyOptions(&cfg, opts); err != nil {
@@ -749,12 +475,7 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 	}
 	a.methods[method] = true
 	tr := &typedRoute[In, Out]{h: h, in: in, out: out, cfg: cfg}
-	if in.validates {
-		// The method expression, found once here: calling it per request is a plain call that
-		// takes the Input by value, with no interface to box it in (ADR 0021, ADR 0003).
-		m, _ := reflect.TypeFor[In]().MethodByName("Validate")
-		tr.validate = m.Func.Interface().(func(In) error)
-	}
+	tr.validate = validatorOf[In](in)
 	rt.serve = tr.serve
 	rt.maxBody, rt.bodyTimeout = cfg.maxBody, cfg.bodyTimeout
 	if err := checkOnRoute(cfg.mw, in, out); err != nil {
@@ -771,7 +492,8 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 	// A Provider and a policy receive the request view, which the chain builds; a route with
 	// either takes the chain's path even with no middleware.
 	rt.chain = len(cfg.mw) > 0 || len(in.provs) > 0
-	return Route[In]{p: newRoutePlan(method, full, where, in, reflect.TypeFor[In](), cfg.signer)}
+	*plan = *newRoutePlan(method, full, where, in, reflect.TypeFor[In](), cfg.signer)
+	plan.opID = info.OperationID
 }
 
 // serve is the hot path of a typed route: run its Providers, decode the Input in place, call the
@@ -812,7 +534,7 @@ func (rt *typedRoute[In, Out]) body(a *App, ex *engine.Exchange, ps *router.Para
 // call runs Validate and the handler on a decoded Input, and writes the answer.
 func (rt *typedRoute[In, Out]) call(a *App, ex *engine.Exchange, ctx context.Context, in In) {
 	if rt.validate != nil {
-		if err := rt.validate(in); err != nil {
+		if err := rt.validate((*In)(noescapeP(unsafe.Pointer(&in)))); err != nil {
 			a.answerInvalid(ex, err)
 			return
 		}
@@ -839,7 +561,7 @@ func (rt *typedRoute[In, Out]) call(a *App, ex *engine.Exchange, ctx context.Con
 }
 
 // addRoute adds a route to the table and returns it with its pattern (ADR 0051), refusing a path
-// WithHealth answers (ADR 0052) and whatever the router refuses. The Registration lock is held.
+// Options.Health answers (ADR 0052) and whatever the router refuses. The Registration lock is held.
 func (a *App) addRoute(method, full, label, where string) *route {
 	a.healthConflict(label, full, where)
 	rt := newRoute(full)

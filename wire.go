@@ -21,13 +21,18 @@ type wireRoute struct {
 }
 
 // WriteWireTable writes, route by route in registration order, every name a client sees: the
-// section, the Go field path, the wire name and the type of each Path, Query, Header and Cookie
-// field, of the Body (nested objects and lists included, as address.city and items[].sku), and of
-// the success responses. The names are the ones the app's naming policy, WireNames methods and
-// json tags produced, read from the plans Registration built, so the table cannot disagree with
+// source, the Go field path, the wire name and the type of each field tagged path, query, header
+// or cookie, of the Body and the Form (nested objects and lists included, as address.city and
+// items[].sku), and of the success responses. The names are the ones the source tags, the form and
+// json tags and the app's naming policy produced, read from the plans Registration built, so the
+// table cannot disagree with
 // the decoder, the encoder or the API document, and it works for any NamingPolicy. It is for a
-// test, a `go run` main or a review aid, never a request, and it allocates freely (ADR 0011).
+// test, a `go run` main or a review aid, never a request, and it allocates freely (ADR 0011). It
+// runs Check first and returns its RegistrationErrors.
 func (a *App) WriteWireTable(w io.Writer) error {
+	if err := a.Check(); err != nil {
+		return err
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	opts := jsoncodec.Options{Names: a.naming, Formats: a.formats, MaxDepth: a.limits.MaxDepth}

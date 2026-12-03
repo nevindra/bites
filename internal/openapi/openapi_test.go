@@ -58,14 +58,13 @@ func asJSON(v any) string { b, _ := json.Marshal(v); return string(b) }
 
 type Level string
 
-func (Level) Values() []string { return []string{"low", "high"} }
-
 type withPresence struct {
 	Plain  string
 	Opt    wire.Opt[string]
 	Null   wire.Null[string]
 	Patch  wire.Opt[wire.Null[int32]]
-	Status wire.Null[Level]
+	Status wire.Null[Level] `validate:"oneof=low high"`
+	Line   wire.Null[orderLine]
 }
 
 func TestAnOptFieldIsNotRequired(t *testing.T) {
@@ -90,8 +89,11 @@ func TestANullFieldIsNullable(t *testing.T) {
 	if got := asJSON(props["opt"]); got != `{"type":"string"}` {
 		t.Errorf("%s", got)
 	}
-	if got := asJSON(props["status"]); !strings.Contains(got, `anyOf`) || !strings.Contains(got, `"type":"null"`) {
+	if got := asJSON(props["line"]); !strings.Contains(got, `anyOf`) || !strings.Contains(got, `"type":"null"`) {
 		t.Errorf("a nullable reference is a union with null: %s", got)
+	}
+	if got := asJSON(props["status"]); got != `{"enum":["low","high",null],"type":["string","null"]}` {
+		t.Errorf("a nullable enum lists null: %s", got)
 	}
 }
 
@@ -160,13 +162,19 @@ func TestARecursiveTypeBecomesARefToItsComponent(t *testing.T) {
 	}
 }
 
-func TestAnEnumListsTheValuesItsValuesMethodReturns(t *testing.T) {
-	r := New(Options{})
-	s, _ := r.Schema(reflect.TypeFor[Level](), Request)
-	_ = s
-	comps, _ := r.Components()
-	if got := asJSON(comps["Level"]); got != `{"enum":["low","high"],"type":"string"}` {
-		t.Errorf("%s", got)
+func TestAnEnumListsTheValuesOfItsFieldsOneofInBothDirections(t *testing.T) {
+	type in struct {
+		L Level `validate:"oneof=low high"`
+		N int   `validate:"oneof=1 2"`
+	}
+	for _, m := range []Mode{Request, Response} {
+		props := schemaOf[in](t, m)["properties"].(Schema)
+		if got := asJSON(props["l"]); got != `{"enum":["low","high"],"type":"string"}` {
+			t.Errorf("%v: %s", m, got)
+		}
+		if got := asJSON(props["n"]); got != `{"enum":[1,2],"format":"int64","type":"integer"}` {
+			t.Errorf("%v: %s", m, got)
+		}
 	}
 }
 
@@ -424,7 +432,7 @@ func TestATypeUsedInARequestAndAResponseIsOneComponentWhenTheSchemasAgree(t *tes
 
 type order struct {
 	ID      uuid.UUID
-	Status  Level
+	Status  Level `validate:"oneof=low high"`
 	Placed  time.Time
 	Lines   []orderLine
 	Notes   wire.Opt[string]

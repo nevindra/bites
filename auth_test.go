@@ -37,7 +37,7 @@ func verifyToken(_ context.Context, token string) (Principal, error) {
 func authApp(provide func(app *bites.App)) func(app *bites.App) {
 	return func(app *bites.App) {
 		provide(app)
-		app.Get("/me", whoami)
+		app.Public().Get("/me", whoami)
 	}
 }
 
@@ -129,8 +129,8 @@ func TestNoCredentialIsWrittenInTheLogOrInAnyAnswer(t *testing.T) {
 			}
 			return Principal{}, bites.ErrInvalidCredentials
 		}))
-		app.Get("/me", whoami)
-	}, bites.WithObserver(bites.AccessLog()))
+		app.Public().Get("/me", whoami)
+	}, func(o *bites.Options) { o.Observers = append(o.Observers, bites.AccessLog()) })
 	var bodies strings.Builder
 	for _, v := range []string{"Bearer " + secret, "Bearer " + secret + "db", "Bearer " + secret + " x", "Basic " + secret} {
 		r := srv.Do(authReq("Authorization", v))
@@ -312,7 +312,7 @@ func TestAnOptFieldOfAnAuthProviderIsAbsentWithNoCredentialAndFilledWithAGoodOne
 			calls++
 			return verifyToken(ctx, tok)
 		}))
-		app.Get("/feed", maybeWho)
+		app.Public().Get("/feed", maybeWho)
 	})
 	feed := func(h ...string) bitetest.Response {
 		r := authReq(h...)
@@ -333,7 +333,7 @@ func TestAnOptFieldOfAnAuthProviderIsAbsentWithNoCredentialAndFilledWithAGoodOne
 func TestAnOptFieldStillAnswersACredentialThatIsNotGoodWith401AndAMalformedOneWith400(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
 		app.Provide(bites.BearerAuth(verifyToken))
-		app.Get("/feed", maybeWho)
+		app.Public().Get("/feed", maybeWho)
 	})
 	r := authReq("Authorization", "Bearer expired")
 	r.Target = "/feed"
@@ -359,7 +359,7 @@ func TestAProviderMayNeedTheCallerAsOptional(t *testing.T) {
 			}
 			return Viewer{Name: p.Name}, nil
 		})
-		app.Get("/v", func(_ context.Context, in struct{ V Viewer }) (Viewer, error) { return in.V, nil })
+		app.Public().Get("/v", func(_ context.Context, in struct{ V Viewer }) (Viewer, error) { return in.V, nil })
 	})
 	r := authReq()
 	r.Target = "/v"
@@ -422,10 +422,10 @@ func TestTheAuthConstructorsTakeMethodValuesAndTheDocumentStillNamesEachScheme(t
 	acc := &accounts{}
 	cookie := bites.SecurityScheme{Type: "apiKey", In: "cookie", Name: "sid"}
 	srv := start(t, func(app *bites.App) {
-		app.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 		app.Provide(bites.AnyAuth(bites.BearerAuth(acc.Verify), bites.CustomAuth(cookie, acc.FromCookie)))
-		app.Get("/me", whoami)
-		app.Get("/feed", maybeWho)
+		app.Public().Get("/me", whoami)
+		app.Public().Get("/feed", maybeWho)
 	})
 	if acc.calls != 0 {
 		t.Fatalf("a method was called %d times at Registration", acc.calls)
@@ -488,12 +488,12 @@ func TestTheCredentialIsCheckedBeforeAnyOtherProviderWhateverTheFieldOrder(t *te
 		app.Provide(func(_ context.Context, req bites.Request, _ struct{}) (tenantID, error) {
 			tenantRan = true
 			if req.Header("X-Tenant") == "" {
-				return tenantID{}, bites.Invalid("header.X-Tenant", "is required")
+				return tenantID{}, bites.InvalidAt("header.X-Tenant", "is required")
 			}
 			return tenantID{ID: req.Header("X-Tenant")}, nil
 		})
 		app.Provide(bites.BearerAuth(verifyToken))
-		app.Get("/me", func(_ context.Context, in TenantFirst) (Principal, error) { return in.P, nil })
+		app.Public().Get("/me", func(_ context.Context, in TenantFirst) (Principal, error) { return in.P, nil })
 	})
 	if r := srv.Do(authReq()); r.Status != 401 || tenantRan {
 		t.Fatalf("no credential and no tenant: %d %s (the tenant Provider ran: %v)", r.Status, r.Text(), tenantRan)
@@ -520,7 +520,7 @@ func TestAnOptOfABearerThatRecognisesLeavesAForeignTokenAnonymousAndStillAnswers
 			calls++
 			return verifyOwn(ctx, tok)
 		}, bites.AuthOptions{Recognise: ownToken}))
-		app.Get("/feed", maybeWho)
+		app.Public().Get("/feed", maybeWho)
 	})
 	feed := func(h ...string) bitetest.Response {
 		r := authReq(h...)

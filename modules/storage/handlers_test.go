@@ -127,22 +127,22 @@ func TestMemoryTemporaryURLsNameTheKeyTheMethodTheExpiryAndTheSizeOnTheClockItIs
 // --- a handler serves and receives a file ---
 
 type getIn struct {
-	Path struct{ Key string } // {key...}
+	Key string `path:"key"` // {key...}
 }
 
 type putIn struct {
-	Path struct{ Key string }
+	Key  string `path:"key"`
 	Body bites.BodyReader
 }
 
 func fileApp(store storage.Store) func(a *bites.App) {
 	return func(a *bites.App) {
-		a.Public() // the application's own Policy goes here
-		a.Get("/files/{key...}", func(ctx context.Context, in getIn) (bites.File, error) {
-			return storage.Serve(ctx, store, in.Path.Key)
+		// the application's own Policy goes here
+		a.Public().Get("/files/{key...}", func(ctx context.Context, in getIn) (bites.File, error) {
+			return storage.Serve(ctx, store, in.Key)
 		})
-		a.Put("/files/{key...}", func(ctx context.Context, in putIn) (bites.NoContent, error) {
-			_, err := store.Put(ctx, in.Path.Key, in.Body, storage.PutOptions{})
+		a.Public().Put("/files/{key...}", func(ctx context.Context, in putIn) (bites.NoContent, error) {
+			_, err := store.Put(ctx, in.Key, in.Body, storage.PutOptions{})
 			return bites.NoContent{}, err
 		}, bites.MaxBody(1<<20))
 	}
@@ -225,25 +225,25 @@ func TestALocalDiskServesAndTakesFilesThroughSignedURLsOfRoutesTheApplicationReg
 		t.Fatal(err)
 	}
 	defer l.Close()
-	app := bites.New(bites.WithClock(clk))
+	app := bites.New(bites.Options{Clock: clk})
 	type getQ struct {
-		Path  struct{ Key string }
-		Query struct{ Attachment string }
+		Key        string `path:"key"`
+		Attachment string `query:"attachment"`
 	}
 	type putQ struct {
-		Path  struct{ Key string }
-		Query struct{ Size int64 }
-		Body  bites.BodyReader
+		Key  string `path:"key"`
+		Size int64  `query:"size"`
+		Body bites.BodyReader
 	}
-	app.Get("/files/{key...}", func(ctx context.Context, in getQ) (bites.File, error) {
-		f, err := storage.Serve(ctx, l, in.Path.Key)
-		f.Attachment = in.Query.Attachment
+	app.Public().Get("/files/{key...}", func(ctx context.Context, in getQ) (bites.File, error) {
+		f, err := storage.Serve(ctx, l, in.Key)
+		f.Attachment = in.Attachment
 		return f, err
-	}, bites.SignedBy(signer), bites.Public())
-	app.Put("/files/{key...}", func(ctx context.Context, in putQ) (bites.NoContent, error) {
-		_, err := l.Put(ctx, in.Path.Key, in.Body, storage.PutOptions{Size: in.Query.Size})
+	}, bites.SignedBy(signer))
+	app.Public().Put("/files/{key...}", func(ctx context.Context, in putQ) (bites.NoContent, error) {
+		_, err := l.Put(ctx, in.Key, in.Body, storage.PutOptions{Size: in.Size})
 		return bites.NoContent{}, err
-	}, bites.SignedBy(signer), bites.Public(), bites.MaxBody(smallMax))
+	}, bites.SignedBy(signer), bites.MaxBody(smallMax))
 	srv := bitetest.Start(t, app)
 
 	put, err := l.PresignPut(context.Background(), "in/new file.txt", storage.PutURL{Size: 5})

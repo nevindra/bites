@@ -55,6 +55,9 @@ type Field struct {
 	Type      reflect.Type
 	OmitEmpty bool
 	OmitZero  bool
+	// Rules is what the field's rule tags say (ADR 0021): the document states them beside the
+	// field's schema. The zero FieldRules when it has none, and for a union's variant.
+	Rules wire.FieldRules
 }
 
 // Shape describes one type, one level deep, as the codec compiled it.
@@ -66,19 +69,15 @@ type Shape struct {
 	Len    int          // KindArray, KindBytes of an array (0 for a slice)
 	Fields []Field      // KindStruct
 
-	// Constraint is a constraint type's check (ADR 0021), for KindString and KindInt when
-	// describing a Decoding plan (KindFloat too); its Kind is ConNone otherwise.
+	// Constraint is the check of one of the constraint types NonEmpty, PositiveInt and
+	// PositiveInt64, for KindString and KindInt when describing a Decoding plan; its Kind is
+	// ConNone otherwise. Every other rule is a tag of a field, in Field.Rules.
 	Constraint wire.Constraint
 
-	// Items is a list type's bound (ADR 0021) for KindSlice, when describing a Decoding plan;
-	// Format is the type's Format method for a string kind, in both directions.
-	Items  *wire.Items
+	// Format is the format a type was registered with by WithTextFormat, in both directions.
 	Format string
 
-	// Members is a map type's bound (ADR 0021) for KindMap, when describing a Decoding plan.
-	Members *wire.Members
-
-	// Declared is the schema WithJSONSchema gave a type that writes or reads its own JSON,
+	// Declared is the schema JSONSchemaOf gave a type that writes or reads its own JSON,
 	// for KindDeclared.
 	Declared wire.JSONSchema
 
@@ -95,14 +94,6 @@ type Shape struct {
 func Describe(t reflect.Type, o Options, dir Direction) (Shape, error) {
 	o = o.withDefaults()
 	path := typeName(t)
-	var itemsOfType *wire.Items
-	var membersOfType *wire.Members
-	// Format annotates the type in both directions: it enforces nothing, so a response
-	// states what a request states (ADR 0021). The other rules are read only when decoding.
-	formatOfType, err := wire.FormatOf(t)
-	if err != nil {
-		return Shape{}, refusal(path, "%v", err)
-	}
 	if kind, elem, _, _ := wire.PresenceOf(t); kind != wire.None {
 		if kind == wire.Optional {
 			return Shape{Kind: KindOpt, Elem: elem}, nil
@@ -122,6 +113,9 @@ func Describe(t reflect.Type, o Options, dir Direction) (Shape, error) {
 	case ulidType:
 		return Shape{Kind: KindULID}, nil
 	}
+	if err := wire.RuleMethodRefusal(t); err != nil {
+		return Shape{}, refusal(path, "%v", err)
+	}
 	if o.Binary != nil && o.Binary(t) {
 		return Shape{Kind: KindDeclared, Declared: wire.JSONSchema{Type: "string", Format: "binary"}}, nil
 	}
@@ -130,9 +124,7 @@ func Describe(t reflect.Type, o Options, dir Direction) (Shape, error) {
 	} else if ok {
 		return Shape{Kind: KindDeclared, Declared: js}, nil
 	}
-	if f, ok := o.Formats[t]; ok {
-		formatOfType = f
-	}
+	format := o.Formats[t]
 	if dir == Decoding {
 		if t.Kind() == reflect.Pointer {
 			return Shape{}, refusal(path, "a pointer cannot say whether nil meant absent or null, use Opt[T] or Null[T]")
@@ -140,51 +132,13 @@ func Describe(t reflect.Type, o Options, dir Direction) (Shape, error) {
 		if t.Kind() == reflect.Interface {
 			return Shape{}, refusal(path, "a field of interface type cannot be decoded")
 		}
-		format, err := wire.FormatOf(t)
-		if err != nil {
-			return Shape{}, refusal(path, "%v", err)
-		}
-		items, hasItems, err := wire.ItemsOf(t)
-		if err != nil {
-			return Shape{}, refusal(path, "%v", err)
-		}
-		members, hasMembers, err := wire.MembersOf(t)
-		if err != nil {
-			return Shape{}, refusal(path, "%v", err)
-		}
-		if hasMembers {
-			if hasUnmarshaler(t) || isByteSeq(t) {
-				return Shape{}, refusal(path, "%s has a Members method, but it decodes itself, so its members are not counted", t)
-			}
-			membersOfType = &members
-		}
-		pat, err := wire.PatternOf(t)
-		if err != nil {
-			return Shape{}, refusal(path, "%v", err)
-		}
-		if fr, _ := wire.FormatRuleOf(t); fr != nil && (hasUnmarshaler(t) || isByteSeq(t)) {
-			return Shape{}, refusal(path, "%s has a Format method naming %q, which the framework checks, but it decodes itself, so its format would not be checked", t, fr.Name)
-		}
-		if pat != nil && (hasUnmarshaler(t) || isByteSeq(t)) {
-			return Shape{}, refusal(path, "%s has a Pattern method, but it decodes itself, so its pattern would not be checked", t)
-		}
-		if hasItems {
-			if hasUnmarshaler(t) || isByteSeq(t) {
-				return Shape{}, refusal(path, "%s has %s, but it decodes itself, so its items are not counted", t, wire.ItemsRuleName(items))
-			}
-			itemsOfType = &items
-		}
-		if f, ok := o.Formats[t]; ok {
-			format = f
-		}
-		formatOfType = format
 		if hasUnmarshaler(t) {
 			return Shape{Kind: delegateKind(t, true), Format: format}, nil
 		}
 	} else if t.Kind() == reflect.Interface {
 		return Shape{Kind: KindAny}, nil
 	} else if hasMarshaler(t) {
-		return Shape{Kind: delegateKind(t, false), Format: formatOfType}, nil
+		return Shape{Kind: delegateKind(t, false), Format: format}, nil
 	}
 	if isByteSeq(t) {
 		s := Shape{Kind: KindBytes}
@@ -210,17 +164,10 @@ func Describe(t reflect.Type, o Options, dir Direction) (Shape, error) {
 	case reflect.Float32, reflect.Float64:
 		return Shape{Kind: KindFloat, Bits: int(t.Size()) * 8, Constraint: con}, nil
 	case reflect.String:
-		vals, has, err := valuesOf(t)
-		if err != nil {
-			if dir == Decoding {
-				return Shape{}, refusal(path, "%v", err)
-			}
-			return Shape{Kind: KindString}, nil // the encoder never reads Values
+		if vals, has := wire.EnumOf(t); has {
+			return Shape{Kind: KindEnum, Enum: vals, Format: format}, nil
 		}
-		if has {
-			return Shape{Kind: KindEnum, Enum: vals, Format: formatOfType}, nil
-		}
-		return Shape{Kind: KindString, Constraint: con, Format: formatOfType}, nil
+		return Shape{Kind: KindString, Constraint: con, Format: format}, nil
 	case reflect.Pointer:
 		return Shape{Kind: KindPtr, Elem: t.Elem()}, nil // dir is Encoding here
 	case reflect.Struct:
@@ -244,11 +191,11 @@ func Describe(t reflect.Type, o Options, dir Direction) (Shape, error) {
 		}
 		s := Shape{Kind: KindStruct, Fields: make([]Field, len(specs))}
 		for i, sp := range specs {
-			s.Fields[i] = Field{Name: sp.name, GoPath: sp.goPath, Type: sp.typ, OmitEmpty: sp.omitEmpty, OmitZero: sp.omitZero}
+			s.Fields[i] = Field{Name: sp.name, GoPath: sp.goPath, Type: sp.typ, OmitEmpty: sp.omitEmpty, OmitZero: sp.omitZero, Rules: sp.rules}
 		}
 		return s, nil
 	case reflect.Slice:
-		return Shape{Kind: KindSlice, Elem: t.Elem(), Items: itemsOfType}, nil
+		return Shape{Kind: KindSlice, Elem: t.Elem()}, nil
 	case reflect.Array:
 		return Shape{Kind: KindArray, Elem: t.Elem(), Len: t.Len()}, nil
 	case reflect.Map:
@@ -260,7 +207,7 @@ func Describe(t reflect.Type, o Options, dir Direction) (Shape, error) {
 				return Shape{}, refusal(path, "a map key cannot be %s: a key is not checked against a constraint, so the type would promise what nothing enforces", t.Key())
 			}
 		}
-		return Shape{Kind: KindMap, Elem: t.Elem(), Members: membersOfType}, nil
+		return Shape{Kind: KindMap, Elem: t.Elem()}, nil
 	default:
 		verb := "encoded"
 		if dir == Decoding {

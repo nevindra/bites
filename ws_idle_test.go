@@ -23,7 +23,9 @@ import (
 // handshake, been given their Socket and Inbox, and sit with nothing to read. What is measured is
 // the marginal heap plus stack of one such connection through the whole app.
 
-type idleWSIn struct{ Path struct{ ID int64 } }
+type idleWSIn struct {
+	ID int64 `path:"id"`
+}
 type idleWSOut struct {
 	Text string `json:"text"`
 }
@@ -98,17 +100,13 @@ func wsIdleMarginal(t *testing.T, noPark bool, ceiling uint64) {
 	if err != nil {
 		t.Skip(err)
 	}
-	opts := []bites.Option{bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))}
-	if noPark {
-		opts = append(opts, bites.WithoutParking())
-	}
-	app := bites.New(opts...)
-	app.Public()
-	app.WebSocket("/ws/{id}", func(_ context.Context, _ idleWSIn, s *bites.Socket[idleWSOut]) (bites.Inbox[idleWSOut, idleWSMsg], error) {
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), NoParking: noPark})
+
+	app.Public().WebSocket("/ws/{id}", func(_ context.Context, _ idleWSIn, s *bites.Socket[idleWSOut]) (bites.Inbox[idleWSOut, idleWSMsg], error) {
 		return bites.Inbox[idleWSOut, idleWSMsg]{OnMessage: func(context.Context, *bites.Socket[idleWSOut], idleWSMsg) error { return nil }}, nil
 	})
-	go app.Serve(ln)
-	defer app.Close()
+	go app.Serve(context.Background(), ln)
+	defer bites.CloseForTest(app)
 
 	cmd := exec.Command(os.Args[0], "-test.run=^TestWSIdleClientHelper$")
 	cmd.Env = append(os.Environ(), "BITES_WSIDLE_ADDR="+ln.Addr().String())

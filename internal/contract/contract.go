@@ -48,8 +48,8 @@ const (
 	KindWebSocket
 	// KindStatic is the routes of Router.Static, which serve GET and HEAD under a prefix.
 	KindStatic
-	// KindDocument is the route of Router.OpenAPI. Check compiles it after every route of the
-	// other kinds, since the document describes them.
+	// KindDocument is the route of Router.OpenAPI. Check compiles it in its place among the
+	// others: the document it serves is built when the app starts, after every route.
 	KindDocument
 	// KindMetrics is the route of Router.ServeMetrics.
 	KindMetrics
@@ -67,7 +67,7 @@ const (
 //	func (r *Router) record(p contract.Pending[*App, RouteOption])
 //
 // which keeps p with the Router it was added to, in the order of the calls. At Check, for each
-// recorded route in that order (the KindDocument routes last), Check calls p.Compile with the
+// recorded route in that order, Check calls p.Compile with the
 // Router's full prefix and its scoped options, and gathers what each refuses into
 // RegistrationErrors, every route's refusal with its own Where; one refused route does not stop
 // the others from being compiled.

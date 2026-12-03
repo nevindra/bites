@@ -18,69 +18,78 @@ import (
 // Named routes and the typed URL builder (ADR 0107).
 
 type linkShow struct {
-	Path  struct{ ID int64 }
-	Query struct {
-		Expand bites.Opt[bool]
-		Tags   []string
-		Stages commaList[string]
-		Since  bites.Opt[bites.Date]
-		Page   int
-	}
+	ID     int64                 `path:"id"`
+	Expand bites.Opt[bool]       `query:"expand"`
+	Tags   []string              `query:"tags"`
+	Stages []string              `query:"stages,comma"`
+	Since  bites.Opt[bites.Date] `query:"since"`
+	Page   int                   `query:"page"`
 }
 
 type linkFile struct {
-	Path struct {
-		Name string
-		Rest string
-	}
+	Name string `path:"name"`
+	Rest string `path:"rest"`
 }
 
 type linkFilter struct {
-	Query struct {
-		Filter map[string]string
-	}
+	Filter map[string]string `query:"filter"`
 }
 
 type linkMixed struct {
-	Path   struct{ ID int64 }
-	Header struct{ XTrace bites.Opt[string] }
+	ID     int64             `path:"id"`
+	XTrace bites.Opt[string] `header:"X-Trace"`
 	Body   struct{ Name string }
 }
 
-func linkQuiet() bites.Option {
-	return bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
+func linkQuiet() bites.Options {
+	return bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+}
+
+// linkPanic runs f and returns what it panicked with as text, "" when it did not panic.
+func linkPanic(f func()) (msg string) {
+	defer func() {
+		if r := recover(); r != nil {
+			if err, ok := r.(error); ok {
+				msg = err.Error()
+				return
+			}
+			msg = fmt.Sprint(r)
+		}
+	}()
+	f()
+	return ""
 }
 
 func echoShow(_ context.Context, in linkShow) (string, error) {
-	return fmt.Sprintf("%d|%v|%v|%v|%d", in.Path.ID, in.Query.Expand.Or(false), in.Query.Tags, []string(in.Query.Stages), in.Query.Page), nil
+	return fmt.Sprintf("%d|%v|%v|%v|%d", in.ID, in.Expand.Or(false), in.Tags, []string(in.Stages), in.Page), nil
 }
 
 func echoFile(_ context.Context, in linkFile) (string, error) {
-	return in.Path.Name + "|" + in.Path.Rest, nil
+	return in.Name + "|" + in.Rest, nil
 }
 
 func echoFilter(_ context.Context, in linkFilter) (string, error) {
-	return fmt.Sprint(len(in.Query.Filter), " ", in.Query.Filter["a b"]), nil
+	return fmt.Sprint(len(in.Filter), " ", in.Filter["a b"]), nil
 }
 
 func nothing(context.Context, struct{}) (string, error) { return "", nil }
 
 func TestARouteBuildsTheURLOfItsPatternWithTheGroupPrefixAndTheQueryTheRouteReads(t *testing.T) {
 	app := bites.New(linkQuiet())
-	app.Public()
-	v1 := app.Group("/api").Group("/v1")
+
+	v1 := app.Public().Group("/api").Group("/v1")
 	show := v1.Get("/users/{id}", echoShow)
-	got, err := show.URL(func(in *linkShow) {
-		in.Path.ID = 42
-		in.Query.Expand = bites.Some(true)
-		in.Query.Tags = []string{"a b", "c&d"}
-		in.Query.Stages = commaList[string]{"won", "lost"}
-		in.Query.Since = bites.Some(bites.Date{})
-		in.Query.Page = 3
-	})
-	if err != nil {
+	if err := app.Check(); err != nil {
 		t.Fatal(err)
 	}
+	var in linkShow
+	in.ID = 42
+	in.Expand = bites.Some(true)
+	in.Tags = []string{"a b", "c&d"}
+	in.Stages = []string{"won", "lost"}
+	in.Since = bites.Some(bites.Date{})
+	in.Page = 3
+	got := show.URL(in)
 	want := "/api/v1/users/42?expand=true&page=3&since=0001-01-01&stages=won%2Clost&tags=a+b&tags=c%26d"
 	if got != want {
 		t.Fatalf("URL = %s, want %s", got, want)
@@ -91,20 +100,45 @@ func TestARouteBuildsTheURLOfItsPatternWithTheGroupPrefixAndTheQueryTheRouteRead
 	}
 }
 
-func TestARouteURLWorksBeforeTheAppServesAndAnUnsetOptIsLeftOut(t *testing.T) {
+func TestARouteURLWorksOnceTheAppIsCheckedBeforeItServesAndAnUnsetOptIsLeftOut(t *testing.T) {
 	app := bites.New(linkQuiet())
-	app.Public()
-	show := app.Get("/users/{id}", echoShow)
-	got, err := show.URL(func(in *linkShow) { in.Path.ID = 7 })
-	if err != nil || got != "/users/7?page=0&stages=" {
-		t.Fatalf("URL = %q, %v; an Opt that is unset is left out, and a required field is written as its zero value", got, err)
+
+	show := app.Public().Get("/users/{id}", echoShow)
+	if err := app.Check(); err != nil {
+		t.Fatal(err)
+	}
+	var in linkShow
+	in.ID = 7
+	if got := show.URL(in); got != "/users/7?page=0&stages=" {
+		t.Fatalf("URL = %q; an Opt that is unset is left out, and a required field is written as its zero value", got)
+	}
+}
+
+func TestARouteURLOfAnAppThatIsNotCheckedYetPanicsWithALinkErrorSayingToCheck(t *testing.T) {
+	app := bites.New(linkQuiet())
+
+	show := app.Public().Get("/users/{id}", echoShow)
+	var msg string
+	var le *bites.LinkError
+	func() {
+		defer func() {
+			r := recover()
+			le, _ = r.(*bites.LinkError)
+			if le != nil {
+				msg = le.Error()
+			}
+		}()
+		show.URL(linkShow{})
+	}()
+	if le == nil || !strings.Contains(msg, "Check") {
+		t.Fatalf("URL before Check: %v, want a *LinkError naming Check", msg)
 	}
 }
 
 func TestAPathValueIsEscapedPerSegmentAndAWildcardKeepsItsSlashes(t *testing.T) {
 	app := bites.New(linkQuiet())
-	app.Public()
-	file := app.Get("/files/{name}/{rest...}", echoFile)
+
+	file := app.Public().Get("/files/{name}/{rest...}", echoFile)
 	srv := bitetest.Start(t, app)
 	for _, tc := range []struct{ name, rest, want string }{
 		{"a b", "x/y z/é", "/files/a%20b/x/y%20z/%C3%A9"},
@@ -113,9 +147,11 @@ func TestAPathValueIsEscapedPerSegmentAndAWildcardKeepsItsSlashes(t *testing.T) 
 		{"n", "", "/files/n/"},
 		{"n", "dir/", "/files/n/dir/"},
 	} {
-		got, err := file.URL(func(in *linkFile) { in.Path.Name, in.Path.Rest = tc.name, tc.rest })
-		if err != nil || got != tc.want {
-			t.Errorf("URL(%q, %q) = %q, %v; want %q", tc.name, tc.rest, got, err, tc.want)
+		var in linkFile
+		in.Name, in.Rest = tc.name, tc.rest
+		got := file.URL(in)
+		if got != tc.want {
+			t.Errorf("URL(%q, %q) = %q; want %q", tc.name, tc.rest, got, tc.want)
 			continue
 		}
 		if r := srv.Do(bitetest.Request{Method: "GET", Target: got}); r.Status != 200 || r.Text() != `"`+tc.name+"|"+tc.rest+`"` {
@@ -126,14 +162,27 @@ func TestAPathValueIsEscapedPerSegmentAndAWildcardKeepsItsSlashes(t *testing.T) 
 
 func TestAPathValueTheRouterCannotMatchIsALinkErrorNamingTheField(t *testing.T) {
 	app := bites.New(linkQuiet())
-	app.Public()
-	file := app.Get("/files/{name}/{rest...}", echoFile)
+
+	file := app.Public().Get("/files/{name}/{rest...}", echoFile)
+	if err := app.Check(); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct{ name, rest, want string }{
-		{"", "x", "linkFile.Path.Name: is empty"},
-		{"n", "/x", "linkFile.Path.Rest: holds an empty segment"},
-		{"n", "a//b", "linkFile.Path.Rest: holds an empty segment"},
+		{"", "x", "linkFile.Name: is empty"},
+		{"n", "/x", "linkFile.Rest: holds an empty segment"},
+		{"n", "a//b", "linkFile.Rest: holds an empty segment"},
 	} {
-		_, err := file.URL(func(in *linkFile) { in.Path.Name, in.Path.Rest = tc.name, tc.rest })
+		var in linkFile
+		in.Name, in.Rest = tc.name, tc.rest
+		var err error
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					err, _ = r.(error)
+				}
+			}()
+			file.URL(in)
+		}()
 		var le *bites.LinkError
 		if !errors.As(err, &le) || !strings.Contains(err.Error(), tc.want) || le.Route != "GET /files/{name}/{rest...}" {
 			t.Errorf("(%q, %q): %v, want a *LinkError containing %q", tc.name, tc.rest, err, tc.want)
@@ -141,62 +190,63 @@ func TestAPathValueTheRouterCannotMatchIsALinkErrorNamingTheField(t *testing.T) 
 	}
 }
 
-func TestARouteWithPathParametersNeedsAFillAndTheZeroRouteIsNoRoute(t *testing.T) {
+func TestARouteWithNoParameterBuildsItsURLFromTheZeroInputAndTheZeroRouteIsNoRoute(t *testing.T) {
 	app := bites.New(linkQuiet())
-	app.Public()
-	show := app.Get("/users/{id}", echoShow)
-	if _, err := show.URL(nil); err == nil || !strings.Contains(err.Error(), "fill is nil, but the pattern has {id}") {
-		t.Fatalf("a nil fill for a route with a path parameter: %v", err)
+
+	home := app.Public().Get("/{$}", nothing)
+	if err := app.Check(); err != nil {
+		t.Fatal(err)
 	}
-	home := app.Get("/{$}", nothing)
-	if got, err := home.URL(nil); err != nil || got != "/" {
-		t.Fatalf("a route with no parameter takes a nil fill: %q, %v", got, err)
+	if got := home.URL(struct{}{}); got != "/" {
+		t.Fatalf("a route with no parameter takes the zero Input: %q", got)
 	}
 	var zero bites.Route[linkShow]
-	if _, err := zero.URL(nil); err == nil || !strings.Contains(err.Error(), "the Route is the zero value") {
-		t.Fatalf("the zero Route: %v", err)
+	if msg := linkPanic(func() { zero.URL(linkShow{}) }); !strings.Contains(msg, "the Route is the zero value") {
+		t.Fatalf("the zero Route: %q", msg)
 	}
 }
 
-func TestAFillThatSetsAFieldNoURLCarriesIsRefusedNamingTheField(t *testing.T) {
+func TestAnInputFieldNoURLCarriesIsNotReadSoAHandlerMayPassItsOwnInput(t *testing.T) {
 	app := bites.New(linkQuiet())
-	app.Public()
-	mixed := app.Post("/m/{id}", func(context.Context, linkMixed) (string, error) { return "", nil })
-	_, err := mixed.URL(func(in *linkMixed) { in.Path.ID = 1; in.Body.Name = "x" })
-	if err == nil || !strings.Contains(err.Error(), "linkMixed.Body") || !strings.Contains(err.Error(), "outside Path and Query") {
-		t.Fatalf("a fill that sets the Body: %v", err)
+
+	mixed := app.Public().Post("/m/{id}", func(context.Context, linkMixed) (string, error) { return "", nil })
+	if err := app.Check(); err != nil {
+		t.Fatal(err)
 	}
-	_, err = mixed.URL(func(in *linkMixed) { in.Path.ID = 1; in.Header.XTrace = bites.Some("t") })
-	if err == nil || !strings.Contains(err.Error(), "linkMixed.Header") {
-		t.Fatalf("a fill that sets a Header: %v", err)
-	}
-	if got, err := mixed.URL(func(in *linkMixed) { in.Path.ID = 1 }); err != nil || got != "/m/1" {
-		t.Fatalf("a fill that sets only the Path: %q, %v", got, err)
+	var in linkMixed
+	in.ID = 1
+	in.Body.Name = "x"
+	in.XTrace = bites.Some("t")
+	if got := mixed.URL(in); got != "/m/1" {
+		t.Fatalf("an Input that sets the Body and a Header: %q, want /m/1", got)
 	}
 }
 
 func TestAMapInTheQueryIsWrittenAsItsMembersAndARequiredEmptyMapIsRefused(t *testing.T) {
 	app := bites.New(linkQuiet())
-	app.Public()
-	filter := app.Get("/f", echoFilter)
-	got, err := filter.URL(func(in *linkFilter) { in.Query.Filter = map[string]string{"a b": "x&y"} })
-	if err != nil || got != "/f?filter%5Ba+b%5D=x%26y" {
-		t.Fatalf("URL = %q, %v", got, err)
-	}
+	filter := app.Public().Get("/f", echoFilter)
 	srv := bitetest.Start(t, app)
+	var in linkFilter
+	in.Filter = map[string]string{"a b": "x&y"}
+	got := filter.URL(in)
+	if got != "/f?filter%5Ba+b%5D=x%26y" {
+		t.Fatalf("URL = %q", got)
+	}
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: got}); r.Status != 200 || r.Text() != `"1 x&y"` {
 		t.Fatalf("following the URL: %d %q", r.Status, r.Text())
 	}
-	if _, err := filter.URL(nil); err == nil || !strings.Contains(err.Error(), "a map with no member") {
-		t.Fatalf("a required map with no member: %v", err)
+	if msg := linkPanic(func() { filter.URL(linkFilter{}) }); !strings.Contains(msg, "a map with no member") {
+		t.Fatalf("a required map with no member: %q", msg)
 	}
-	if _, err := filter.URL(func(in *linkFilter) { in.Query.Filter = map[string]string{"a[b]": "x"} }); err == nil || !strings.Contains(err.Error(), `"[" or "]"`) {
-		t.Fatalf("a map key with a bracket: %v", err)
+	var bad linkFilter
+	bad.Filter = map[string]string{"a[b]": "x"}
+	if msg := linkPanic(func() { filter.URL(bad) }); !strings.Contains(msg, `"[" or "]"`) {
+		t.Fatalf("a map key with a bracket: %q", msg)
 	}
 }
 
 type linkCSV struct {
-	Query struct{ Stages commaList[string] }
+	Stages []string `query:"stages,comma"`
 }
 
 type linkOnlyUnmarshal struct{ v string }
@@ -204,19 +254,24 @@ type linkOnlyUnmarshal struct{ v string }
 func (l *linkOnlyUnmarshal) UnmarshalText(b []byte) error { l.v = string(b); return nil }
 
 type linkNoMarshal struct {
-	Query struct{ V linkOnlyUnmarshal }
+	V linkOnlyUnmarshal `query:"v"`
 }
 
 func TestAnElementTheRouteCannotReadBackIsALinkErrorSayingWhatToAdd(t *testing.T) {
 	app := bites.New(linkQuiet())
-	app.Public()
-	c := app.Get("/c", func(context.Context, linkCSV) (string, error) { return "", nil })
-	if _, err := c.URL(func(in *linkCSV) { in.Query.Stages = commaList[string]{"a,b"} }); err == nil || !strings.Contains(err.Error(), "CSV with an element holding a comma") {
-		t.Fatalf("a CSV element with a comma: %v", err)
+
+	c := app.Public().Get("/c", func(context.Context, linkCSV) (string, error) { return "", nil })
+	n := app.Public().Get("/n", func(context.Context, linkNoMarshal) (string, error) { return "", nil })
+	if err := app.Check(); err != nil {
+		t.Fatal(err)
 	}
-	n := app.Get("/n", func(context.Context, linkNoMarshal) (string, error) { return "", nil })
-	if _, err := n.URL(nil); err == nil || !strings.Contains(err.Error(), "has no MarshalText") {
-		t.Fatalf("an UnmarshalText type with no MarshalText: %v", err)
+	var in linkCSV
+	in.Stages = []string{"a,b"}
+	if msg := linkPanic(func() { c.URL(in) }); !strings.Contains(msg, "CSV with an element holding a comma") {
+		t.Fatalf("a CSV element with a comma: %q", msg)
+	}
+	if msg := linkPanic(func() { n.URL(linkNoMarshal{}) }); !strings.Contains(msg, "has no MarshalText") {
+		t.Fatalf("an UnmarshalText type with no MarshalText: %q", msg)
 	}
 }
 
@@ -224,48 +279,55 @@ func TestASignedRouteHasNoPlainURLAndSignURLMakesTheURLTheRouteChecks(t *testing
 	sg := bites.NewSigner(signKey(1))
 	other := bites.NewSigner(signKey(2))
 	clk := bitetest.NewClock()
-	app := bites.New(bites.WithClock(clk), linkQuiet())
-	app.Public()
-	file := app.Get("/files/{id}", signedHandler, bites.SignedBy(sg))
-	open := app.Get("/open/{id}", signedHandler)
+	app := bites.New(bites.Options{Clock: clk, Logger: linkQuiet().Logger})
+
+	file := app.Public().Get("/files/{id}", signedHandler, bites.SignedBy(sg))
+	open := app.Public().Get("/open/{id}", signedHandler)
 	srv := bitetest.Start(t, app)
 
-	if _, err := file.URL(func(in *signedFileIn) { in.Path.ID = 7 }); err == nil || !strings.Contains(err.Error(), "Signer.SignURL") {
-		t.Fatalf("a plain URL to a SignedBy route: %v", err)
+	var seven signedFileIn
+	seven.ID = 7
+	if msg := linkPanic(func() { file.URL(seven) }); !strings.Contains(msg, "Signer.SignURL") {
+		t.Fatalf("a plain URL to a SignedBy route: %q", msg)
 	}
-	u, err := sg.SignURL(file, func(in *signedFileIn) { in.Path.ID = 7; in.Query.Name = bites.Some("a b.pdf") }, signedAt)
+	named := seven
+	named.Name = bites.Some("a b.pdf")
+	u, err := sg.SignURL(file, named, signedAt)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: u}); r.Status != 200 || !strings.Contains(r.Text(), "file 7 a b.pdf") {
 		t.Fatalf("following %s: %d %s", u, r.Status, r.Text())
 	}
-	if _, err := other.SignURL(file, func(in *signedFileIn) { in.Path.ID = 7 }, signedAt); err == nil || !strings.Contains(err.Error(), "another Signer") {
+	if _, err := other.SignURL(file, seven, signedAt); err == nil || !strings.Contains(err.Error(), "another Signer") {
 		t.Fatalf("a Signer that does not check the route: %v", err)
 	}
-	if _, err := sg.SignURL(open, func(in *signedFileIn) { in.Path.ID = 7 }, signedAt); err == nil || !strings.Contains(err.Error(), "not checked by SignedBy") {
+	if _, err := sg.SignURL(open, seven, signedAt); err == nil || !strings.Contains(err.Error(), "not checked by SignedBy") {
 		t.Fatalf("a route nothing checks: %v", err)
 	}
-	if _, err := sg.SignURL(file, func(in *signedFileIn) { in.Path.ID = 7 }, time.Time{}); err == nil || !strings.Contains(err.Error(), "expires") {
+	if _, err := sg.SignURL(file, seven, time.Time{}); err == nil || !strings.Contains(err.Error(), "expires") {
 		t.Fatalf("Sign's own refusal of a missing expiry comes through: %v", err)
 	}
 	var zero *bites.Signer
-	if _, err := zero.SignURL(file, func(in *signedFileIn) { in.Path.ID = 7 }, signedAt); err == nil {
+	if _, err := zero.SignURL(file, seven, signedAt); err == nil {
 		t.Fatal("a nil Signer must be refused")
 	}
 }
 
 type linkCreate struct{ Body struct{ Name string } }
 
-type linkShown struct{ Path struct{ ID int64 } }
+type linkShown struct {
+	ID int64 `path:"id"`
+}
 
 func TestACreatedLocationIsTheURLOfTheRouteThatShowsTheNewThing(t *testing.T) {
 	app := bites.New(linkQuiet())
-	app.Public()
-	show := app.Get("/things/{id}", func(context.Context, linkShown) (string, error) { return "", nil })
-	app.Post("/things", func(_ context.Context, in linkCreate) (bites.Created[string], error) {
-		loc, err := show.URL(func(s *linkShown) { s.Path.ID = 9 })
-		return bites.Created[string]{Body: in.Body.Name, Location: loc}, err
+
+	show := app.Public().Get("/things/{id}", func(context.Context, linkShown) (string, error) { return "", nil })
+	app.Public().Post("/things", func(_ context.Context, in linkCreate) (bites.Created[string], error) {
+		var s linkShown
+		s.ID = 9
+		return bites.Created[string]{Body: in.Body.Name, Location: show.URL(s)}, nil
 	})
 	srv := bitetest.Start(t, app)
 	r := srv.Do(bitetest.Request{Method: "POST", Target: "/things", Header: map[string][]string{"Content-Type": {"application/json"}}, Body: []byte(`{"name":"x"}`)})
@@ -275,55 +337,55 @@ func TestACreatedLocationIsTheURLOfTheRouteThatShowsTheNewThing(t *testing.T) {
 }
 
 type linkKinds struct {
-	Path  struct{ ID uuid.UUID }
-	Query struct {
-		At    time.Time
-		Ratio float64
-		Mode  linkMode
-		Big   uint8
-		Flag  bool
-	}
+	ID    uuid.UUID `path:"id"`
+	At    time.Time `query:"at"`
+	Ratio float64   `query:"ratio"`
+	Mode  linkMode  `query:"mode" validate:"oneof=fast slow"`
+	Big   uint8     `query:"big"`
+	Flag  bool      `query:"flag"`
 }
 
 type linkMode string
 
-func (linkMode) Values() []linkMode { return []linkMode{"fast", "slow"} }
-
-type linkSpace struct{ Path struct{ Space string } }
+type linkSpace struct {
+	Space string `path:"space"`
+}
 
 type linkEmbedded struct {
 	linkSpace
-	Query struct{ Page int }
+	Page int `query:"page"`
 }
 
 func TestEveryTextTypeAFieldMayHaveIsWrittenInTheFormTheRouteReadsBack(t *testing.T) {
 	app := bites.New(linkQuiet())
-	app.Public()
+
 	var got linkKinds
-	k := app.Get("/k/{id}", func(_ context.Context, in linkKinds) (string, error) { got = in; return "", nil })
+	k := app.Public().Get("/k/{id}", func(_ context.Context, in linkKinds) (string, error) { got = in; return "", nil })
 	id := uuid.MustParse("0b9ac1a2-7a43-4a35-9f3f-0a3b6f1d9c11")
 	at := time.Date(2026, 3, 4, 5, 6, 7, 0, time.FixedZone("", 7*3600))
-	u, err := k.URL(func(in *linkKinds) {
-		in.Path.ID, in.Query.At, in.Query.Ratio, in.Query.Mode, in.Query.Big, in.Query.Flag = id, at, 0.25, "fast", 200, true
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	srv := bitetest.Start(t, app)
+	var kin linkKinds
+	kin.ID, kin.At, kin.Ratio, kin.Mode, kin.Big, kin.Flag = id, at, 0.25, "fast", 200, true
+	u := k.URL(kin)
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: u}); r.Status != 200 {
 		t.Fatalf("following %s: %d %s", u, r.Status, r.Text())
 	}
-	if got.Path.ID != id || !got.Query.At.Equal(at) || got.Query.Ratio != 0.25 || got.Query.Mode != "fast" || got.Query.Big != 200 || !got.Query.Flag {
+	if got.ID != id || !got.At.Equal(at) || got.Ratio != 0.25 || got.Mode != "fast" || got.Big != 200 || !got.Flag {
 		t.Fatalf("the route read %+v back from %s", got, u)
 	}
 }
 
 func TestAnInputThatEmbedsASectionStructGivesItsPathParametersToTheRoute(t *testing.T) {
 	app := bites.New(linkQuiet())
-	app.Public()
-	e := app.Get("/s/{space}", func(_ context.Context, in linkEmbedded) (string, error) { return in.Path.Space, nil })
-	u, err := e.URL(func(in *linkEmbedded) { in.Path.Space = "a b"; in.Query.Page = 2 })
-	if err != nil || u != "/s/a%20b?page=2" {
-		t.Fatalf("%q, %v", u, err)
+
+	e := app.Public().Get("/s/{space}", func(_ context.Context, in linkEmbedded) (string, error) { return in.Space, nil })
+	if err := app.Check(); err != nil {
+		t.Fatal(err)
+	}
+	var in linkEmbedded
+	in.Space = "a b"
+	in.Page = 2
+	if u := e.URL(in); u != "/s/a%20b?page=2" {
+		t.Fatalf("%q", u)
 	}
 }

@@ -5,8 +5,8 @@
 // that leaves mid-handler, or a timeout reached by advancing the clock are all tests with no port.
 //
 //	clk := bitetest.NewClock()
-//	app := bites.New(bites.WithClock(clk))
-//	app.Get("/users/{id}", users.Get)
+//	app := bites.New(bites.Options{Clock: clk})
+//	app.Public().Get("/users/{id}", users.Get)
 //	srv := bitetest.Start(t, app)
 //	resp := srv.Do(bitetest.Request{Method: "GET", Target: "/users/abc"})
 //
@@ -16,6 +16,7 @@ package bitetest
 
 import (
 	"bufio"
+	"context"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -39,7 +40,7 @@ import (
 
 // Clock is a bites.Clock that moves only when Advance is called, so a timeout, an idle limit or a
 // job's interval is tested by moving time forward instead of waiting for it (ADR 0027). Give it to
-// the App with bites.WithClock before starting it. It is safe for concurrent use. Make one with
+// the App with bites.Options.Clock before starting it. It is safe for concurrent use. Make one with
 // NewClock; the zero Clock has no time and panics when used.
 type Clock struct{ f *clock.Fake }
 
@@ -97,23 +98,24 @@ func (st *stopper) close() {
 	if app == nil {
 		return
 	}
-	app.Close()
+	servehook.Close(app)
 	ln.Close()
 	logs.stop()
 }
 
-// Start serves app on an in-memory listener and stops it when the test ends. The app's clock is
-// the one its connections measure their deadlines on, so give the App a Clock to control them.
-// The app's server is built before Start returns: a mistake in its routes panics here, in the
-// test, and a Shutdown called right after Start stops a server that is serving.
+// Start runs the app's Check, serves app on an in-memory listener and stops it when the test ends.
+// The app's clock is the one its connections measure their deadlines on, so give the App a Clock
+// to control them. The app's server is built before Start returns: Check's mistakes fail the
+// test here, every one with its line, and a Shutdown called right after Start stops a server that
+// is serving.
 //
-// An App that was not given a logger with bites.WithLogger logs into tb.Log instead of to the
+// An App that was not given a logger with bites.Options.Logger logs into tb.Log instead of to the
 // process's default logger, so its start-up lines and handler errors show only when the test
 // fails or runs with -v. One that was given a logger keeps it. Nothing is logged into tb after
 // the server is closed.
 func Start(tb testing.TB, app *bites.App) *Server {
 	tb.Helper()
-	s := &Server{tb: tb, app: app, ln: memconn.Listen(app.Clock()), done: make(chan error, 1)}
+	s := &Server{tb: tb, app: app, ln: memconn.Listen(clockOf(app)), done: make(chan error, 1)}
 	s.logs = newTestLog(tb)
 	testlog.Set(app, slog.New(s.logs))
 	s.stop = &stopper{app: app, ln: s.ln, logs: s.logs}
@@ -130,6 +132,14 @@ func Start(tb testing.TB, app *bites.App) *Server {
 // Close stops the server and closes every connection. A second call, such as the cleanup's after
 // the test called it, does nothing.
 func (s *Server) Close() { s.stop.close() }
+
+// Shutdown drains the app within ctx as the end of the context given to bites.App.Serve does: it
+// fails readiness, waits Options.ShutdownDelay, stops accepting, waits for the requests in flight
+// and stops the Components in reverse (ADR 0029). It returns the drain's error.
+func (s *Server) Shutdown(ctx context.Context) error { return servehook.Shutdown(s.app, ctx) }
+
+// clockOf is the clock app measures its deadlines on.
+func clockOf(app *bites.App) bites.Clock { return servehook.Clock(app).(bites.Clock) }
 
 // WaitEnded returns once every request the server has received whole has ended, which is when
 // the End of its Observers has run (ADR 0051, ADR 0027). Do and Read return when the answer is
@@ -160,15 +170,16 @@ func (s *Server) Dial(remote string) net.Conn {
 }
 
 // explain adds to an error of a connection why a test most often meets it once the server has
-// stopped accepting: the app was shut down, and Shutdown with no WithShutdownDelay closes the
-// listener at once, so a request after it is refused or its connection closed unanswered.
+// stopped accepting: the app was shut down (Server.Shutdown, Server.Close or the test's end), and a
+// shutdown with no Options.ShutdownDelay closes the listener at once, so a request after it is
+// refused or its connection closed unanswered.
 func (s *Server) explain(err error) error {
 	if !s.ln.Closed() {
 		return err
 	}
-	return fmt.Errorf("%w: the app is not accepting connections, because Shutdown or Close has stopped it; "+
-		"to test requests served while the app shuts down, give the App bites.WithShutdownDelay, which keeps "+
-		"the listener open for the delay after Shutdown is called, and send them during it", err)
+	return fmt.Errorf("%w: the app is not accepting connections, because a shutdown has stopped it; "+
+		"to test requests served while the app shuts down, give bites.New an Options.ShutdownDelay, which keeps "+
+		"the listener open for the delay after the shutdown begins, and send them during it", err)
 }
 
 // Request is one request to send. Host is "test" and Content-Length is set from the body unless

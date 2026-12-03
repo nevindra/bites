@@ -19,6 +19,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/migrate"
 )
 
 // svcEvents records what services did, in order, from any goroutine.
@@ -110,20 +111,20 @@ func svcServeTCP(t *testing.T, app *bites.App) (string, chan error) {
 		t.Skip(err)
 	}
 	done := make(chan error, 1)
-	go func() { done <- app.Serve(ln) }()
-	t.Cleanup(func() { app.Close() })
+	go func() { done <- app.Serve(context.Background(), ln) }()
+	t.Cleanup(func() { bites.CloseForTest(app) })
 	return ln.Addr().String(), done
 }
 
 func TestServicesStartInRegistrationOrderAndStopInReverse(t *testing.T) {
 	var e svcEvents
-	app := bites.New(bites.WithClock(bitetest.NewClock()))
-	app.Public()
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+
 	for _, n := range []string{"a", "b", "c"} {
-		app.Service(e.recording(n))
+		app.Manage(e.recording(n))
 	}
 	bitetest.Start(t, app)
-	if err := app.Shutdown(shutdownCtx(t)); err != nil {
+	if err := bites.ShutdownForTest(app, shutdownCtx(t)); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"a start", "b start", "c start", "c before", "b before", "a before", "c stop", "b stop", "a stop"}
@@ -139,9 +140,9 @@ func TestAServiceStartRunsAfterTheListenerIsBoundAndBeforeTheFirstConnectionIsAc
 	}
 	var e svcEvents
 	app := bites.New()
-	app.Public()
-	app.Get("/ping", func(context.Context, Empty) (struct{}, error) { e.add("handled"); return struct{}{}, nil })
-	app.Service(bites.Service{Name: "probe", Start: func(context.Context) error {
+
+	app.Public().Get("/ping", func(context.Context, Empty) (struct{}, error) { e.add("handled"); return struct{}{}, nil })
+	app.Manage(bites.Service{Name: "probe", Start: func(context.Context) error {
 		c, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
 		if err != nil {
 			return fmt.Errorf("the listener was not bound: %w", err)
@@ -156,8 +157,8 @@ func TestAServiceStartRunsAfterTheListenerIsBoundAndBeforeTheFirstConnectionIsAc
 		return nil
 	}})
 	done := make(chan error, 1)
-	go func() { done <- app.Serve(ln) }()
-	t.Cleanup(func() { app.Close() })
+	go func() { done <- app.Serve(context.Background(), ln) }()
+	t.Cleanup(func() { bites.CloseForTest(app) })
 	svcEventually(t, "the probe's Start", func() bool { return e.has("probe start") })
 	r, err := http.Get("http://" + ln.Addr().String() + "/ping")
 	if err != nil || r.StatusCode != 204 && r.StatusCode != 200 {
@@ -171,15 +172,15 @@ func TestAConnectionDuringStartIsAnsweredOnlyAfterEveryStartHasReturned(t *testi
 	release := make(chan struct{})
 	entered := make(chan struct{})
 	app := bites.New()
-	app.Public()
-	app.Get("/ping", func(context.Context, Empty) (struct{}, error) { e.add("handled"); return struct{}{}, nil })
-	app.Service(bites.Service{Name: "slow", Start: func(context.Context) error {
+
+	app.Public().Get("/ping", func(context.Context, Empty) (struct{}, error) { e.add("handled"); return struct{}{}, nil })
+	app.Manage(bites.Service{Name: "slow", Start: func(context.Context) error {
 		close(entered)
 		<-release
 		e.add("slow start")
 		return nil
 	}})
-	app.Service(e.recording("fast"))
+	app.Manage(e.recording("fast"))
 	addr, _ := svcServeTCP(t, app)
 	<-entered
 	answered := make(chan string, 1)
@@ -213,18 +214,18 @@ func TestAConnectionDuringStartIsAnsweredOnlyAfterEveryStartHasReturned(t *testi
 	}
 }
 
-func TestAListenOnAnAddressInUseReturnsItsErrorBeforeAnyServiceStarts(t *testing.T) {
+func TestAListenAndServeOnAnAddressInUseReturnsItsErrorAndStopsTheComponents(t *testing.T) {
 	busy, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Skip(err)
 	}
 	defer busy.Close()
 	var e svcEvents
-	app := bites.New(bites.WithLogger(slog.New(slog.DiscardHandler)))
-	app.Public()
-	app.Service(e.recording("a"))
-	if err := app.Listen(busy.Addr().String()); err == nil || errors.Is(err, bites.ErrServerClosed) {
-		t.Fatalf("Listen = %v, want the bind error", err)
+	app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})
+
+	app.Manage(e.recording("a"))
+	if err := app.ListenAndServe(context.Background(), busy.Addr().String()); err == nil || errors.Is(err, bites.ErrServerClosed) {
+		t.Fatalf("ListenAndServe = %v, want the bind error", err)
 	}
 	if got := e.list(); len(got) != 0 {
 		t.Fatalf("a service ran: %v", got)
@@ -240,19 +241,19 @@ func svcFailing(e *svcEvents, name string, err error) bites.Service {
 func TestAFailedStartStopsTheEarlierServicesInReverseAndListenReturnsTheErrorNamingTheService(t *testing.T) {
 	var e svcEvents
 	lb, log := newSvcLogBuf()
-	app := bites.New(bites.WithLogger(log))
-	app.Public()
-	app.Service(e.recording("a"))
-	app.Service(e.recording("b"))
-	app.Service(svcFailing(&e, "c", errors.New("boom")))
-	app.Service(e.recording("d"))
+	app := bites.New(bites.Options{Logger: log})
+
+	app.Manage(e.recording("a"))
+	app.Manage(e.recording("b"))
+	app.Manage(svcFailing(&e, "c", errors.New("boom")))
+	app.Manage(e.recording("d"))
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Skip(err)
 	}
 	addr := ln.Addr().String()
 	var got error
-	svcWithin(t, "Serve", func() { got = app.Serve(ln) })
+	svcWithin(t, "Serve", func() { got = app.Serve(context.Background(), ln) })
 	if got == nil || got.Error() != `bites: service "c": Start: boom` {
 		t.Fatalf("Serve = %v", got)
 	}
@@ -284,14 +285,14 @@ func TestAFailedStartIsSeenByErrorsIsAndErrorsAs(t *testing.T) {
 		{"errors.As", &startErr{7}, func(e error) bool { var s *startErr; return errors.As(e, &s) && s.code == 7 }},
 	} {
 		var e svcEvents
-		app := bites.New(bites.WithLogger(slog.New(slog.DiscardHandler)))
-		app.Public()
-		app.Service(svcFailing(&e, "q", tc.err))
+		app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})
+
+		app.Manage(svcFailing(&e, "q", tc.err))
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Skip(err)
 		}
-		if got := app.Serve(ln); !tc.is(got) {
+		if got := app.Serve(context.Background(), ln); !tc.is(got) {
 			t.Errorf("%s does not see the cause in %v", tc.name, got)
 		}
 	}
@@ -299,15 +300,15 @@ func TestAFailedStartIsSeenByErrorsIsAndErrorsAs(t *testing.T) {
 
 func TestAServiceWhoseStartFailedIsNotStopped(t *testing.T) {
 	var e svcEvents
-	app := bites.New(bites.WithLogger(slog.New(slog.DiscardHandler)))
-	app.Public()
-	app.Service(svcFailing(&e, "x", errors.New("no")))
+	app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})
+
+	app.Manage(svcFailing(&e, "x", errors.New("no")))
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Skip(err)
 	}
-	app.Serve(ln)
-	app.Close()
+	app.Serve(context.Background(), ln)
+	bites.CloseForTest(app)
 	if got := e.list(); !slices.Equal(got, []string{"x start"}) {
 		t.Fatalf("got %v", got)
 	}
@@ -316,12 +317,12 @@ func TestAServiceWhoseStartFailedIsNotStopped(t *testing.T) {
 func TestAPanicInAServiceFunctionIsRecoveredLoggedAndTreatedAsItsError(t *testing.T) {
 	lb, log := newSvcLogBuf()
 	var e svcEvents
-	app := bites.New(bites.WithLogger(log), bites.WithClock(bitetest.NewClock()))
-	app.Public()
-	app.Service(e.recording("a"))
-	app.Service(bites.Service{Name: "bad", Stop: func(context.Context) error { panic("kaboom") }})
+	app := bites.New(bites.Options{Logger: log, Clock: bitetest.NewClock()})
+
+	app.Manage(e.recording("a"))
+	app.Manage(bites.Service{Name: "bad", Stop: func(context.Context) error { panic("kaboom") }})
 	bitetest.Start(t, app)
-	err := app.Shutdown(shutdownCtx(t))
+	err := bites.ShutdownForTest(app, shutdownCtx(t))
 	if err == nil || !strings.Contains(err.Error(), `bites: service "bad": Stop: panic: kaboom`) {
 		t.Fatalf("Shutdown = %v", err)
 	}
@@ -332,14 +333,14 @@ func TestAPanicInAServiceFunctionIsRecoveredLoggedAndTreatedAsItsError(t *testin
 		t.Fatalf("the panic and its stack are not logged:\n%s", s)
 	}
 	// A panic in Start refuses the start.
-	app2 := bites.New(bites.WithLogger(slog.New(slog.DiscardHandler)))
-	app2.Public()
-	app2.Service(bites.Service{Name: "p", Start: func(context.Context) error { panic("early") }})
+	app2 := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})
+
+	app2.Manage(bites.Service{Name: "p", Start: func(context.Context) error { panic("early") }})
 	ln, err2 := net.Listen("tcp", "127.0.0.1:0")
 	if err2 != nil {
 		t.Skip(err2)
 	}
-	if got := app2.Serve(ln); got == nil || got.Error() != `bites: service "p": Start: panic: early` {
+	if got := app2.Serve(context.Background(), ln); got == nil || got.Error() != `bites: service "p": Start: panic: early` {
 		t.Fatalf("Serve = %v", got)
 	}
 }
@@ -348,9 +349,9 @@ func TestTheContextOfStartIsTheServicesLifeAndIsCancelledJustBeforeItsStopWithCa
 	var life context.Context
 	var duringBefore, duringStop error
 	var cause error
-	app := bites.New(bites.WithClock(bitetest.NewClock()))
-	app.Public()
-	app.Service(bites.Service{
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+
+	app.Manage(bites.Service{
 		Name:           "w",
 		Start:          func(ctx context.Context) error { life = ctx; return nil },
 		BeforeShutdown: func(context.Context) error { duringBefore = life.Err(); return nil },
@@ -363,7 +364,7 @@ func TestTheContextOfStartIsTheServicesLifeAndIsCancelledJustBeforeItsStopWithCa
 	if life.Err() != nil {
 		t.Fatal("the life context ended when Start returned")
 	}
-	app.Shutdown(shutdownCtx(t))
+	bites.ShutdownForTest(app, shutdownCtx(t))
 	if duringBefore != nil || duringStop == nil || !errors.Is(cause, bites.ErrServerClosed) {
 		t.Fatalf("before %v, stop %v, cause %v", duringBefore, duringStop, cause)
 	}
@@ -372,9 +373,9 @@ func TestTheContextOfStartIsTheServicesLifeAndIsCancelledJustBeforeItsStopWithCa
 func TestAWorkerStartedWithTheStartContextKeepsRunningAfterStartReturns(t *testing.T) {
 	var running atomic.Bool
 	stopped := make(chan struct{})
-	app := bites.New(bites.WithClock(bitetest.NewClock()))
-	app.Public()
-	app.Service(bites.Service{Name: "worker", Start: func(ctx context.Context) error {
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+
+	app.Manage(bites.Service{Name: "worker", Start: func(ctx context.Context) error {
 		running.Store(true)
 		go func() { <-ctx.Done(); running.Store(false); close(stopped) }()
 		return nil
@@ -384,7 +385,7 @@ func TestAWorkerStartedWithTheStartContextKeepsRunningAfterStartReturns(t *testi
 	if !running.Load() {
 		t.Fatal("the worker ended after Start returned")
 	}
-	app.Shutdown(shutdownCtx(t))
+	bites.ShutdownForTest(app, shutdownCtx(t))
 	svcWithin(t, "the worker's end", func() { <-stopped })
 }
 
@@ -392,22 +393,22 @@ func TestStopRunsAfterTheDrainSoARequestInFlightStillUsesTheService(t *testing.T
 	var open atomic.Bool
 	var stopped atomic.Bool
 	entered, release := make(chan struct{}), make(chan struct{})
-	app := bites.New(bites.WithClock(bitetest.NewClock()))
-	app.Public()
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+
 	var usedOpen atomic.Bool
-	app.Get("/slow", func(context.Context, Empty) (struct{}, error) {
+	app.Public().Get("/slow", func(context.Context, Empty) (struct{}, error) {
 		close(entered)
 		<-release
 		usedOpen.Store(open.Load())
 		return struct{}{}, nil
 	})
-	app.Service(bites.Service{Name: "pool", Start: func(context.Context) error { open.Store(true); return nil },
+	app.Manage(bites.Service{Name: "pool", Start: func(context.Context) error { open.Store(true); return nil },
 		Stop: func(context.Context) error { open.Store(false); stopped.Store(true); return nil }})
 	srv := bitetest.Start(t, app)
 	go srv.Do(req("GET", "/slow"))
 	<-entered
 	done := make(chan error, 1)
-	go func() { done <- app.Shutdown(shutdownCtx(t)) }()
+	go func() { done <- bites.ShutdownForTest(app, shutdownCtx(t)) }()
 	time.Sleep(100 * time.Millisecond)
 	if stopped.Load() {
 		t.Fatal("Stop ran while a request was in flight")
@@ -426,10 +427,10 @@ func TestBeforeShutdownRunsAfterReadinessFailsAndBeforeTheShutdownDelayAndTheLis
 	var ready, other, delayStarted int
 	var srv *bitetest.Server
 	probed := make(chan struct{})
-	app := bites.New(bites.WithClock(clk), bites.WithHealth(bites.Health{Live: "/livez", Ready: "/readyz"}), bites.WithShutdownDelay(5*time.Second))
-	app.Public()
-	app.Get("/orders", func(context.Context, Empty) (struct{}, error) { return struct{}{}, nil })
-	app.Service(bites.Service{Name: "registry", BeforeShutdown: func(context.Context) error {
+	app := bites.New(bites.Options{Clock: clk, Health: bites.Health{Live: "/livez", Ready: "/readyz"}, ShutdownDelay: 5 * time.Second})
+
+	app.Public().Get("/orders", func(context.Context, Empty) (struct{}, error) { return struct{}{}, nil })
+	app.Manage(bites.Service{Name: "registry", BeforeShutdown: func(context.Context) error {
 		delayStarted = clk.Pending()
 		ready = srv.Do(req("GET", "/readyz")).Status
 		other = srv.Do(req("GET", "/orders")).Status
@@ -438,7 +439,7 @@ func TestBeforeShutdownRunsAfterReadinessFailsAndBeforeTheShutdownDelayAndTheLis
 	}})
 	srv = bitetest.Start(t, app)
 	done := make(chan error, 1)
-	go func() { done <- app.Shutdown(shutdownCtx(t)) }()
+	go func() { done <- bites.ShutdownForTest(app, shutdownCtx(t)) }()
 	// The two probes' connections keep read deadlines on clk until the server has closed them,
 	// after Do returns; once they are closed the only timer left to wait for is the delay's.
 	svcWithin(t, "BeforeShutdown", func() { <-probed })
@@ -455,11 +456,11 @@ func TestBeforeShutdownRunsAfterReadinessFailsAndBeforeTheShutdownDelayAndTheLis
 
 func TestBeforeShutdownIsSkippedByCloseAndStopStillRuns(t *testing.T) {
 	var e svcEvents
-	app := bites.New(bites.WithClock(bitetest.NewClock()))
-	app.Public()
-	app.Service(e.recording("a"))
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+
+	app.Manage(e.recording("a"))
 	bitetest.Start(t, app)
-	if err := app.Close(); err != nil {
+	if err := bites.CloseForTest(app); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := e.list(), []string{"a start", "a stop"}; !slices.Equal(got, want) {
@@ -469,15 +470,15 @@ func TestBeforeShutdownIsSkippedByCloseAndStopStillRuns(t *testing.T) {
 
 func TestEveryStopRunsEvenWhenAnEarlierOneReturnedAnError(t *testing.T) {
 	var e svcEvents
-	app := bites.New(bites.WithClock(bitetest.NewClock()))
-	app.Public()
-	app.Service(e.recording("a"))
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+
+	app.Manage(e.recording("a"))
 	bad := e.recording("b")
 	bad.Stop = func(context.Context) error { e.add("b stop"); return errors.New("flush failed") }
-	app.Service(bad)
-	app.Service(e.recording("c"))
+	app.Manage(bad)
+	app.Manage(e.recording("c"))
 	bitetest.Start(t, app)
-	app.Shutdown(shutdownCtx(t))
+	bites.ShutdownForTest(app, shutdownCtx(t))
 	if got := e.list(); !slices.Equal(got[len(got)-3:], []string{"c stop", "b stop", "a stop"}) {
 		t.Fatalf("got %v", got)
 	}
@@ -485,18 +486,18 @@ func TestEveryStopRunsEvenWhenAnEarlierOneReturnedAnError(t *testing.T) {
 
 func TestShutdownReturnsTheErrorsOfTheServicesJoinedWithTheEngines(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
-	app := bites.New(bites.WithClock(bitetest.NewClock()))
-	app.Public()
-	app.Get("/slow", func(context.Context, Empty) (struct{}, error) { close(entered); <-release; return struct{}{}, nil })
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+
+	app.Public().Get("/slow", func(context.Context, Empty) (struct{}, error) { close(entered); <-release; return struct{}{}, nil })
 	cause := errors.New("flush failed")
-	app.Service(bites.Service{Name: "a", BeforeShutdown: func(context.Context) error { return errors.New("leave failed") }, Stop: func(context.Context) error { return cause }})
+	app.Manage(bites.Service{Name: "a", BeforeShutdown: func(context.Context) error { return errors.New("leave failed") }, Stop: func(context.Context) error { return cause }})
 	srv := bitetest.Start(t, app)
 	c := srv.Dial("203.0.113.9:4000")
 	c.Write([]byte("GET /slow HTTP/1.1\r\nHost: x\r\n\r\n"))
 	<-entered
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	err := app.Shutdown(ctx)
+	err := bites.ShutdownForTest(app, ctx)
 	close(release)
 	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, cause) || !strings.Contains(err.Error(), "leave failed") {
 		t.Fatalf("Shutdown = %v", err)
@@ -508,14 +509,14 @@ func TestAStopThatIgnoresItsContextIsAbandonedLoggedAndTheNextStopStillRuns(t *t
 	var e svcEvents
 	block := make(chan struct{})
 	defer close(block)
-	app := bites.New(bites.WithLogger(log), bites.WithClock(bitetest.NewClock()))
-	app.Public()
-	app.Service(e.recording("first"))
-	app.Service(bites.Service{Name: "worker", Stop: func(context.Context) error { <-block; return nil }})
+	app := bites.New(bites.Options{Logger: log, Clock: bitetest.NewClock()})
+
+	app.Manage(e.recording("first"))
+	app.Manage(bites.Service{Name: "worker", Stop: func(context.Context) error { <-block; return nil }})
 	bitetest.Start(t, app)
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	err := app.Shutdown(ctx)
+	err := bites.ShutdownForTest(app, ctx)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Shutdown = %v", err)
 	}
@@ -531,10 +532,10 @@ func TestBeforeShutdownHooksCannotSpendMoreThanHalfOfWhatIsLeftOfShutdownsContex
 	block := make(chan struct{})
 	defer close(block)
 	var e svcEvents
-	app := bites.New(bites.WithLogger(slog.New(slog.DiscardHandler)), bites.WithClock(bitetest.NewClock()))
-	app.Public()
-	app.Service(bites.Service{Name: "hung", BeforeShutdown: func(context.Context) error { <-block; return nil }})
-	app.Service(bites.Service{Name: "after", Start: func(context.Context) error { return nil }, Stop: func(ctx context.Context) error {
+	app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler), Clock: bitetest.NewClock()})
+
+	app.Manage(bites.Service{Name: "hung", BeforeShutdown: func(context.Context) error { <-block; return nil }})
+	app.Manage(bites.Service{Name: "after", Start: func(context.Context) error { return nil }, Stop: func(ctx context.Context) error {
 		dl, _ := ctx.Deadline()
 		e.add(fmt.Sprint("left ", time.Until(dl) > 300*time.Millisecond))
 		return nil
@@ -543,7 +544,7 @@ func TestBeforeShutdownHooksCannotSpendMoreThanHalfOfWhatIsLeftOfShutdownsContex
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	begin := time.Now()
-	err := app.Shutdown(ctx)
+	err := bites.ShutdownForTest(app, ctx)
 	if took := time.Since(begin); took > 700*time.Millisecond {
 		t.Fatalf("a hung hook spent %v of a 1s context", took)
 	}
@@ -555,16 +556,16 @@ func TestBeforeShutdownHooksCannotSpendMoreThanHalfOfWhatIsLeftOfShutdownsContex
 	}
 }
 
-func TestListenReturnsErrServerClosedOnlyAfterTheStopsHaveReturned(t *testing.T) {
+func TestServeReturnsOnlyAfterTheStopsHaveReturned(t *testing.T) {
 	var stopped atomic.Bool
 	started := make(chan struct{})
 	release := make(chan struct{})
 	app := bites.New()
-	app.Public()
-	app.Service(bites.Service{Name: "slow", Stop: func(context.Context) error { <-release; stopped.Store(true); return nil }, Start: func(context.Context) error { close(started); return nil }})
+
+	app.Manage(bites.Service{Name: "slow", Stop: func(context.Context) error { <-release; stopped.Store(true); return nil }, Start: func(context.Context) error { close(started); return nil }})
 	_, done := svcServeTCP(t, app)
 	<-started
-	go app.Shutdown(shutdownCtx(t))
+	go bites.ShutdownForTest(app, shutdownCtx(t))
 	select {
 	case err := <-done:
 		t.Fatalf("Serve returned %v before the Stop", err)
@@ -573,7 +574,7 @@ func TestListenReturnsErrServerClosedOnlyAfterTheStopsHaveReturned(t *testing.T)
 	close(release)
 	select {
 	case err := <-done:
-		if err != bites.ErrServerClosed || !stopped.Load() {
+		if err != nil || !stopped.Load() {
 			t.Fatalf("Serve = %v, stopped %v", err, stopped.Load())
 		}
 	case <-time.After(5 * time.Second):
@@ -584,18 +585,18 @@ func TestListenReturnsErrServerClosedOnlyAfterTheStopsHaveReturned(t *testing.T)
 func TestTwoServesOnOneAppStartTheServicesOnceAndStopThemOnce(t *testing.T) {
 	var starts, stops atomic.Int32
 	app := bites.New()
-	app.Public()
-	app.Service(bites.Service{Name: "s", Start: func(context.Context) error { starts.Add(1); return nil }, Stop: func(context.Context) error { stops.Add(1); return nil }})
+
+	app.Manage(bites.Service{Name: "s", Start: func(context.Context) error { starts.Add(1); return nil }, Stop: func(context.Context) error { stops.Add(1); return nil }})
 	_, d1 := svcServeTCP(t, app)
 	_, d2 := svcServeTCP(t, app)
 	svcEventually(t, "the start", func() bool { return starts.Load() == 1 })
 	time.Sleep(50 * time.Millisecond)
-	if err := app.Shutdown(shutdownCtx(t)); err != nil {
+	if err := bites.ShutdownForTest(app, shutdownCtx(t)); err != nil {
 		t.Fatal(err)
 	}
 	for _, d := range []chan error{d1, d2} {
-		if err := <-d; err != bites.ErrServerClosed {
-			t.Fatalf("Serve = %v", err)
+		if err := <-d; err != nil {
+			t.Fatalf("Serve = %v, want nil after a clean drain", err)
 		}
 	}
 	if starts.Load() != 1 || stops.Load() != 1 {
@@ -603,29 +604,31 @@ func TestTwoServesOnOneAppStartTheServicesOnceAndStopThemOnce(t *testing.T) {
 	}
 }
 
-func TestAShutdownWhileStartIsRunningStopsWhatStartedAndEveryServeReturnsErrServerClosed(t *testing.T) {
+func TestAShutdownWhileStartIsRunningStopsWhatStartedAndEveryServeReturnsWithoutAnError(t *testing.T) {
 	var e svcEvents
 	entered := make(chan struct{})
 	var sawCancel atomic.Bool
-	app := bites.New(bites.WithLogger(slog.New(slog.DiscardHandler)))
-	app.Public()
-	app.Service(e.recording("a"))
-	app.Service(bites.Service{Name: "slow", Start: func(ctx context.Context) error {
+	app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})
+
+	app.Manage(e.recording("a"))
+	app.Manage(bites.Service{Name: "slow", Start: func(ctx context.Context) error {
 		close(entered)
 		<-ctx.Done()
 		sawCancel.Store(true)
 		return nil
 	}, Stop: func(context.Context) error { e.add("slow stop"); return nil }})
-	app.Service(e.recording("never"))
+	app.Manage(e.recording("never"))
 	_, d1 := svcServeTCP(t, app)
 	_, d2 := svcServeTCP(t, app)
 	<-entered
-	if err := app.Shutdown(shutdownCtx(t)); err != nil {
+	if err := bites.ShutdownForTest(app, shutdownCtx(t)); err != nil {
 		t.Fatal(err)
 	}
 	for _, d := range []chan error{d1, d2} {
-		if err := <-d; err != bites.ErrServerClosed {
-			t.Fatalf("Serve = %v", err)
+		// A Serve that reached the app before it stopped returns nil, the stop's result; one that
+		// reached it after returns ErrServerClosed, as for any app that has stopped.
+		if err := <-d; err != nil && !errors.Is(err, bites.ErrServerClosed) {
+			t.Fatalf("Serve = %v, want nil or ErrServerClosed", err)
 		}
 	}
 	if !sawCancel.Load() || e.has("never start") {
@@ -640,14 +643,14 @@ func TestAShutdownWhileStartIsRunningStopsWhatStartedAndEveryServeReturnsErrServ
 func TestEachServiceFunctionLogsWhenItEndsAndAFailureLogsTheError(t *testing.T) {
 	lb, log := newSvcLogBuf()
 	var e svcEvents
-	app := bites.New(bites.WithLogger(log), bites.WithClock(bitetest.NewClock()))
-	app.Public()
-	app.Service(e.recording("ok"))
+	app := bites.New(bites.Options{Logger: log, Clock: bitetest.NewClock()})
+
+	app.Manage(e.recording("ok"))
 	bad := e.recording("bad")
 	bad.Stop = func(context.Context) error { return errors.New("not flushed") }
-	app.Service(bad)
+	app.Manage(bad)
 	bitetest.Start(t, app)
-	app.Shutdown(shutdownCtx(t))
+	bites.ShutdownForTest(app, shutdownCtx(t))
 	s := lb.String()
 	for _, want := range []string{
 		"level=INFO msg=\"bites: service started\" service=ok took=",
@@ -662,25 +665,25 @@ func TestEachServiceFunctionLogsWhenItEndsAndAFailureLogsTheError(t *testing.T) 
 	}
 }
 
-func TestTheStartUpSettingsListTheServicesAndTheServiceTimeoutAsDefaultOrCustom(t *testing.T) {
+func TestTheStartUpSettingsListTheComponentsAndTheComponentTimeoutAsDefaultOrCustom(t *testing.T) {
 	for _, tc := range []struct {
-		opts   []bites.Option
-		source string
-		value  string
+		timeout time.Duration
+		source  string
+		value   string
 	}{
-		{nil, "default", "30s"},
-		{[]bites.Option{bites.WithServiceTimeout(time.Minute)}, "custom", "1m0s"},
+		{0, "default", "30s"},
+		{time.Minute, "custom", "1m0s"},
 	} {
 		lb, log := newSvcLogBuf()
-		app := bites.New(append(tc.opts, bites.WithLogger(log))...)
-		app.Public()
-		app.Service(bites.Service{Name: "db", Stop: func(context.Context) error { return nil }})
-		app.Service(bites.Service{Name: "queue", Stop: func(context.Context) error { return nil }})
+		app := bites.New(bites.Options{Logger: log, ComponentTimeout: tc.timeout})
+
+		app.Manage(bites.Service{Name: "db", Stop: func(context.Context) error { return nil }})
+		app.Manage(bites.Service{Name: "queue", Stop: func(context.Context) error { return nil }})
 		bites.StartForTest(app)
 		s := lb.String()
 		for _, want := range []string{
-			`setting=services value="db, queue" source=custom`,
-			"setting=\"service timeout\" value=" + tc.value + " source=" + tc.source,
+			`setting=components value="db, queue" source=custom`,
+			"setting=\"component timeout\" value=" + tc.value + " source=" + tc.source,
 		} {
 			if !strings.Contains(s, want) {
 				t.Errorf("the settings lack %s:\n%s", want, s)
@@ -706,8 +709,8 @@ func (f *fakeTB) Cleanup(func()) {}
 func TestBitetestStartRunsTheStartFunctionsBeforeItReturnsAndFailsTheTestWhenOneFails(t *testing.T) {
 	var started atomic.Bool
 	app := bites.New()
-	app.Public()
-	app.Service(bites.Service{Name: "s", Start: func(context.Context) error { started.Store(true); return nil }})
+
+	app.Manage(bites.Service{Name: "s", Start: func(context.Context) error { started.Store(true); return nil }})
 	bitetest.Start(t, app)
 	if !started.Load() {
 		t.Fatal("Start returned before the Start function")
@@ -718,8 +721,8 @@ func TestBitetestStartRunsTheStartFunctionsBeforeItReturnsAndFailsTheTestWhenOne
 	go func() {
 		defer close(failed)
 		bad := bites.New()
-		bad.Public()
-		bad.Service(bites.Service{Name: "bad", Start: func(context.Context) error { return errors.New("no database") }})
+
+		bad.Manage(bites.Service{Name: "bad", Start: func(context.Context) error { return errors.New("no database") }})
 		bitetest.Start(ft, bad)
 		t.Error("Start returned for a failed Start function")
 	}()
@@ -733,8 +736,8 @@ func TestBitetestShutdownAndCleanupStopTheServicesSoATestLeaksNoWorker(t *testin
 	var e svcEvents
 	t.Run("cleanup", func(t *testing.T) {
 		app := bites.New()
-		app.Public()
-		app.Service(e.recording("a"))
+
+		app.Manage(e.recording("a"))
 		bitetest.Start(t, app)
 	})
 	if got, want := e.list(), []string{"a start", "a stop"}; !slices.Equal(got, want) {
@@ -742,40 +745,44 @@ func TestBitetestShutdownAndCleanupStopTheServicesSoATestLeaksNoWorker(t *testin
 	}
 	var f svcEvents
 	app := bites.New()
-	app.Public()
-	app.Service(f.recording("b"))
+
+	app.Manage(f.recording("b"))
 	bitetest.Start(t, app)
-	app.Shutdown(shutdownCtx(t))
+	bites.ShutdownForTest(app, shutdownCtx(t))
 	if got := f.list(); !slices.Equal(got, []string{"b start", "b before", "b stop"}) {
 		t.Fatalf("after Shutdown: %v", got)
 	}
 }
 
-func TestAServiceRegisteredFromInsideAStartFailsTheStartWithTheRefusalNamingWhereItWasRegistered(t *testing.T) {
-	app := bites.New(bites.WithLogger(slog.New(slog.DiscardHandler)))
-	app.Public()
-	app.Service(bites.Service{Name: "outer", Start: func(context.Context) error {
-		app.Service(bites.Service{Name: "inner", Stop: svcNoop})
+func TestAComponentGivenToManageFromInsideAStartFailsTheStartWithTheRefusalNamingWhereItWasCalled(t *testing.T) {
+	app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})
+
+	app.Manage(bites.Service{Name: "outer", Start: func(context.Context) error {
+		app.Manage(bites.Service{Name: "inner", Stop: svcNoop})
 		return nil
 	}})
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Skip(err)
 	}
-	got := app.Serve(ln)
-	if got == nil || !strings.Contains(got.Error(), `bites: service "outer": Start: panic: app: Service "inner" registered at service_test.go:`) ||
-		!strings.Contains(got.Error(), "after the app started serving: services can be added only before it does") {
+	got := app.Serve(context.Background(), ln)
+	if got == nil || !strings.Contains(got.Error(), `bites: service "outer": Start: panic: app: Manage is called after Check, which has compiled every route already`) ||
+		!strings.Contains(got.Error(), "registered at service_test.go:") {
 		t.Fatalf("Serve = %v", got)
 	}
 }
 
 // everyApp serves one Every job on a fake clock and calls fn's start on each run.
-func everyApp(t *testing.T, interval time.Duration, fn func(context.Context) error, opts ...bites.Option) (*bitetest.Clock, *bites.App) {
+func everyApp(t *testing.T, interval time.Duration, fn func(context.Context) error, opts ...func(*bites.Options)) (*bitetest.Clock, *bites.App) {
 	t.Helper()
 	clk := bitetest.NewClock()
-	app := bites.New(append([]bites.Option{bites.WithClock(clk)}, opts...)...)
-	app.Public()
-	app.Service(bites.Every("job", interval, fn))
+	o := bites.Options{Clock: clk}
+	for _, f := range opts {
+		f(&o)
+	}
+	app := bites.New(o)
+
+	app.Manage(bites.Every("job", interval, fn))
 	bitetest.Start(t, app)
 	return clk, app
 }
@@ -812,7 +819,7 @@ func TestAnEveryThatWorksOnAServiceContextSeesTheAppsClockAndLogger(t *testing.T
 		seen.Store(bites.Now(ctx))
 		bites.Logger(ctx).Info("from the job")
 		return nil
-	}, bites.WithLogger(log))
+	}, func(o *bites.Options) { o.Logger = log })
 	clk.Advance(time.Hour)
 	svcEventually(t, "the run", func() bool { return seen.Load() != nil })
 	if got, want := seen.Load().(time.Time), clk.Now(); !got.Equal(want) {
@@ -837,7 +844,7 @@ func TestARunLongerThanTheIntervalDelaysTheNextAndNeverOverlaps(t *testing.T) {
 		<-release
 		running.Add(-1)
 		return nil
-	}, bites.WithLogger(log))
+	}, func(o *bites.Options) { o.Logger = log })
 	clk.Advance(time.Minute)
 	<-entered
 	clk.Advance(2*time.Minute + 10*time.Second) // two more ticks fall due while the run is in progress
@@ -861,7 +868,7 @@ func TestARunLongerThanTheIntervalDelaysTheNextAndNeverOverlaps(t *testing.T) {
 func TestAnErrorFromEveryIsLoggedAtWarnWithTheNameAndTheLoopContinues(t *testing.T) {
 	var runs atomic.Int32
 	lb, log := newSvcLogBuf()
-	clk, _ := everyApp(t, time.Minute, func(context.Context) error { runs.Add(1); return errors.New("db down") }, bites.WithLogger(log))
+	clk, _ := everyApp(t, time.Minute, func(context.Context) error { runs.Add(1); return errors.New("db down") }, func(o *bites.Options) { o.Logger = log })
 	for i := int32(1); i <= 2; i++ {
 		tick(t, clk, time.Minute)
 		svcEventually(t, "the run", func() bool { return runs.Load() == i })
@@ -881,7 +888,7 @@ func TestAPanicInEveryIsRecoveredLoggedAtErrorAndTheLoopContinues(t *testing.T) 
 			panic("boom")
 		}
 		return nil
-	}, bites.WithLogger(log))
+	}, func(o *bites.Options) { o.Logger = log })
 	clk.Advance(time.Minute)
 	svcEventually(t, "the first run", func() bool { return runs.Load() == 1 })
 	svcEventually(t, "the panic log", func() bool { return strings.Contains(lb.String(), "level=ERROR") })
@@ -904,7 +911,7 @@ func TestStopWaitsForARunInProgressAndEveryDoesNotRunAgain(t *testing.T) {
 	clk.Advance(time.Minute)
 	<-entered
 	stopped := make(chan struct{})
-	go func() { app.Shutdown(shutdownCtx(t)); close(stopped) }()
+	go func() { bites.ShutdownForTest(app, shutdownCtx(t)); close(stopped) }()
 	select {
 	case <-stopped:
 		t.Fatal("Shutdown returned while a run was in progress")
@@ -922,9 +929,9 @@ func TestStopWaitsForARunInProgressAndEveryDoesNotRunAgain(t *testing.T) {
 func TestAWorkerRunsWithTheServicesContextAndStopCancelsItAndWaits(t *testing.T) {
 	var cause atomic.Value
 	returned := make(chan struct{})
-	app := bites.New(bites.WithClock(bitetest.NewClock()))
-	app.Public()
-	app.Service(bites.Worker("w", func(ctx context.Context) error {
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+
+	app.Manage(bites.Worker("w", func(ctx context.Context) error {
 		<-ctx.Done()
 		cause.Store(context.Cause(ctx))
 		time.Sleep(30 * time.Millisecond)
@@ -932,7 +939,7 @@ func TestAWorkerRunsWithTheServicesContextAndStopCancelsItAndWaits(t *testing.T)
 		return ctx.Err()
 	}))
 	bitetest.Start(t, app)
-	svcWithin(t, "Shutdown", func() { app.Shutdown(shutdownCtx(t)) })
+	svcWithin(t, "Shutdown", func() { bites.ShutdownForTest(app, shutdownCtx(t)) })
 	select {
 	case <-returned:
 	default:
@@ -946,9 +953,9 @@ func TestAWorkerRunsWithTheServicesContextAndStopCancelsItAndWaits(t *testing.T)
 func TestAWorkerThatReturnsAnErrorIsLoggedAndNotRestarted(t *testing.T) {
 	var runs atomic.Int32
 	lb, log := newSvcLogBuf()
-	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithLogger(log))
-	app.Public()
-	app.Service(bites.Worker("mailer", func(context.Context) error { runs.Add(1); return errors.New("smtp refused") }))
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: log})
+
+	app.Manage(bites.Worker("mailer", func(context.Context) error { runs.Add(1); return errors.New("smtp refused") }))
 	bitetest.Start(t, app)
 	svcEventually(t, "the log line", func() bool { return strings.Contains(lb.String(), "not restarted") })
 	out := lb.String()
@@ -961,14 +968,14 @@ func TestAWorkerThatReturnsAnErrorIsLoggedAndNotRestarted(t *testing.T) {
 	if n := runs.Load(); n != 1 {
 		t.Fatalf("the worker ran %d times; want 1", n)
 	}
-	svcWithin(t, "Shutdown", func() { app.Shutdown(shutdownCtx(t)) })
+	svcWithin(t, "Shutdown", func() { bites.ShutdownForTest(app, shutdownCtx(t)) })
 }
 
 func TestAWorkerThatReturnsNilBeforeStopIsLoggedAtErrorToo(t *testing.T) {
 	lb, log := newSvcLogBuf()
-	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithLogger(log))
-	app.Public()
-	app.Service(bites.Worker("w", func(context.Context) error { return nil }))
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: log})
+
+	app.Manage(bites.Worker("w", func(context.Context) error { return nil }))
 	bitetest.Start(t, app)
 	svcEventually(t, "the log line", func() bool { return strings.Contains(lb.String(), "it returned nil") })
 	if !strings.Contains(lb.String(), "level=ERROR") {
@@ -978,25 +985,29 @@ func TestAWorkerThatReturnsNilBeforeStopIsLoggedAtErrorToo(t *testing.T) {
 
 func TestAPanicInAWorkerIsRecoveredLoggedNamingItAndNotRestarted(t *testing.T) {
 	lb, log := newSvcLogBuf()
-	app := bites.New(bites.WithClock(bitetest.NewClock()), bites.WithLogger(log))
-	app.Public()
-	app.Service(bites.Worker("w", func(context.Context) error { panic("kaput") }))
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: log})
+
+	app.Manage(bites.Worker("w", func(context.Context) error { panic("kaput") }))
 	bitetest.Start(t, app)
 	svcEventually(t, "the log lines", func() bool { return strings.Contains(lb.String(), "not restarted") })
 	out := lb.String()
 	if !strings.Contains(out, "kaput") || !strings.Contains(out, "worker=w") {
 		t.Fatalf("the panic is not logged with the worker's name:\n%s", out)
 	}
-	svcWithin(t, "Shutdown", func() { app.Shutdown(shutdownCtx(t)) })
+	svcWithin(t, "Shutdown", func() { bites.ShutdownForTest(app, shutdownCtx(t)) })
 }
 
 // everyAtStartApp is everyApp with EveryOptions{AtStart: true}.
-func everyAtStartApp(t *testing.T, interval time.Duration, fn func(context.Context) error, opts ...bites.Option) (*bitetest.Clock, *bites.App) {
+func everyAtStartApp(t *testing.T, interval time.Duration, fn func(context.Context) error, opts ...func(*bites.Options)) (*bitetest.Clock, *bites.App) {
 	t.Helper()
 	clk := bitetest.NewClock()
-	app := bites.New(append([]bites.Option{bites.WithClock(clk)}, opts...)...)
-	app.Public()
-	app.Service(bites.Every("job", interval, fn, bites.EveryOptions{AtStart: true}))
+	o := bites.Options{Clock: clk}
+	for _, f := range opts {
+		f(&o)
+	}
+	app := bites.New(o)
+
+	app.Manage(bites.Every("job", interval, fn, bites.EveryOptions{AtStart: true}))
 	bitetest.Start(t, app)
 	return clk, app
 }
@@ -1028,7 +1039,7 @@ func TestAnEveryWithAtStartSeesTheAppsClockAndLoggerAndLogsItsErrorLikeAnInterva
 		seen.Store(bites.Now(ctx))
 		runs.Add(1)
 		return errors.New("cache cold")
-	}, bites.WithLogger(log))
+	}, func(o *bites.Options) { o.Logger = log })
 	svcEventually(t, "the warning", func() bool { return strings.Contains(lb.String(), "level=WARN") })
 	out := lb.String()
 	if !strings.Contains(out, `job=job`) || !strings.Contains(out, `err="cache cold"`) {
@@ -1047,7 +1058,7 @@ func TestAPanicInTheCallAtStartOfAnEveryIsRecoveredAndTheLoopContinues(t *testin
 			panic("boom")
 		}
 		return nil
-	}, bites.WithLogger(log))
+	}, func(o *bites.Options) { o.Logger = log })
 	svcEventually(t, "the Error", func() bool { return strings.Contains(lb.String(), "level=ERROR") })
 	tick(t, clk, time.Minute)
 	svcEventually(t, "the interval call", func() bool { return runs.Load() == 2 })
@@ -1065,7 +1076,7 @@ func TestStopDuringTheCallAtStartCancelsItsContextAndWaitsForIt(t *testing.T) {
 		return ctx.Err()
 	})
 	<-entered
-	svcWithin(t, "Shutdown", func() { app.Shutdown(shutdownCtx(t)) })
+	svcWithin(t, "Shutdown", func() { bites.ShutdownForTest(app, shutdownCtx(t)) })
 	select {
 	case <-returned:
 	default:
@@ -1086,7 +1097,7 @@ func TestACallAtStartThatOverrunsTheIntervalDropsTheMissedTicksAndLogsHowManyWer
 			<-release
 		}
 		return nil
-	}, bites.WithLogger(log))
+	}, func(o *bites.Options) { o.Logger = log })
 	<-entered
 	clk.Advance(3*time.Minute + 30*time.Second)
 	time.Sleep(20 * time.Millisecond)
@@ -1101,4 +1112,67 @@ func TestACallAtStartThatOverrunsTheIntervalDropsTheMissedTicksAndLogsHowManyWer
 	}
 	tick(t, clk, 30*time.Second)
 	svcEventually(t, "the next call", func() bool { return runs.Load() == 2 })
+}
+
+// orderedComponent records Migrate, Check and Run in one shared list; it brings its own
+// migrations, so the app runs its Migrate.
+type orderedComponent struct {
+	name     string
+	log      *svcEvents
+	checkErr error
+}
+
+func (c orderedComponent) Name() string { return c.name }
+func (c orderedComponent) Migrate(context.Context, ...migrate.Set) error {
+	c.log.add(c.name + " migrate")
+	return nil
+}
+func (c orderedComponent) Migrations() migrate.Set { return migrate.Set{} }
+func (c orderedComponent) Check(context.Context) error {
+	c.log.add(c.name + " check")
+	return c.checkErr
+}
+func (c orderedComponent) Run(ctx context.Context) error {
+	c.log.add(c.name + " run")
+	<-ctx.Done()
+	return nil
+}
+
+// checkedOnly is a Component with only a Check.
+type checkedOnly struct {
+	log *svcEvents
+	err error
+}
+
+func (c checkedOnly) Name() string                { return "cache" }
+func (c checkedOnly) Check(context.Context) error { c.log.add("cache check"); return c.err }
+
+func TestComponentsAreMigratedThenCheckedThenRunInTheOrderManageGaveThem(t *testing.T) {
+	var e svcEvents
+	app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})
+	app.Manage(orderedComponent{name: "db", log: &e}, checkedOnly{log: &e})
+	ctx, cancel := context.WithCancel(context.Background())
+	_, ran := runOver(t, app, ctx)
+	svcEventually(t, "the run", func() bool { return e.has("db run") })
+	cancel()
+	if err := runReturns(t, ran); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.list(); len(got) < 4 || !slices.Equal(got[:4], []string{"db migrate", "db check", "cache check", "db run"}) {
+		t.Fatalf("events %v", got)
+	}
+}
+
+func TestAFailingCheckStopsTheStartBeforeAnyRunAndServeReturnsItNamingTheComponent(t *testing.T) {
+	var e svcEvents
+	app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})
+	app.Manage(orderedComponent{name: "db", log: &e}, checkedOnly{log: &e, err: errors.New("redis is not reachable")})
+	_, ran := runOver(t, app, context.Background())
+	err := runReturns(t, ran)
+	if err == nil || !strings.Contains(err.Error(), "cache") || !strings.Contains(err.Error(), "redis is not reachable") {
+		t.Fatalf("Serve = %v", err)
+	}
+	if e.has("db run") {
+		t.Fatalf("a Run started after a failed Check: %v", e.list())
+	}
 }

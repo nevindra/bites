@@ -101,7 +101,7 @@ func TestACronScheduleIsEnqueuedOncePerOccurrenceBetweenTwoInstances(t *testing.
 			at.Store(job.ScheduledAt.Unix(), job.UniqueKey)
 			return nil
 		}).Cron("CRON_TZ=UTC */5 * * * *", report{Name: "digest"})
-		serve(t, c, bites.WithClock(clk))
+		serve(t, c, func(o *bites.Options) { o.Clock = clk })
 	}
 	count := func() int {
 		var n int

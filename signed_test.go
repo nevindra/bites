@@ -18,12 +18,12 @@ import (
 )
 
 type signedFileIn struct {
-	Path  struct{ ID int64 }
-	Query struct{ Name bites.Opt[string] }
+	ID   int64             `path:"id"`
+	Name bites.Opt[string] `query:"name"`
 }
 
 func signedHandler(_ context.Context, in signedFileIn) (string, error) {
-	return fmt.Sprintf("file %d %s", in.Path.ID, in.Query.Name.Or("")), nil
+	return fmt.Sprintf("file %d %s", in.ID, in.Name.Or("")), nil
 }
 
 // signedApp serves GET /files/{id} behind SignedBy(signer) on the clock the test moves; the Clock
@@ -31,11 +31,11 @@ func signedHandler(_ context.Context, in signedFileIn) (string, error) {
 func signedApp(t *testing.T, s *bites.Signer, extra ...func(*bites.App)) (*bitetest.Server, *bitetest.Clock) {
 	t.Helper()
 	clk := bitetest.NewClock()
-	app := bites.New(bites.WithClock(clk), bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	app.Get("/files/{id}", signedHandler, bites.SignedBy(s))
-	app.Post("/files/{id}", signedHandler, bites.SignedBy(s))
-	app.Get("/open/{id}", signedHandler)
+	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	app.Public().Get("/files/{id}", signedHandler, bites.SignedBy(s))
+	app.Public().Post("/files/{id}", signedHandler, bites.SignedBy(s))
+	app.Public().Get("/open/{id}", signedHandler)
 	for _, f := range extra {
 		f(app)
 	}
@@ -143,8 +143,10 @@ func queryValue(q, name string) string {
 func TestTheOrderOfQueryParametersDoesNotMatterAndTheOrderOfOneKeysValuesDoes(t *testing.T) {
 	sg := bites.NewSigner(signKey(1))
 	srv, _ := signedApp(t, sg, func(a *bites.App) {
-		a.Get("/tags", func(_ context.Context, in struct{ Query struct{ Tag []string } }) (string, error) {
-			return strings.Join(in.Query.Tag, ","), nil
+		a.Public().Get("/tags", func(_ context.Context, in struct {
+			Tag []string `query:"tag"`
+		}) (string, error) {
+			return strings.Join(in.Tag, ","), nil
 		}, bites.SignedBy(sg))
 	})
 	u := mustSign(t, sg, "GET", "/tags", url.Values{"tag": {"a", "b"}, "x": {"1"}}, signedAt)
@@ -198,8 +200,8 @@ func TestAKeyAddedBeforeTheOldOneSignsNewURLsAndKeepsTheOldOnesGoodUntilItIsDrop
 func TestARouteNotGivenSignedByTakesNoSignatureAndASignedRouteWithRejectUnknownQueryKeysStillTakesTheTwoParameters(t *testing.T) {
 	sg := bites.NewSigner(signKey(1))
 	srv, _ := signedApp(t, sg, func(a *bites.App) {
-		a.Get("/strict/{id}", signedHandler, bites.SignedBy(sg), bites.RejectUnknownQueryKeys())
-		a.Get("/bare", func(context.Context, Empty) (string, error) { return "bare", nil }, bites.SignedBy(sg), bites.RejectUnknownQueryKeys())
+		a.Public().Get("/strict/{id}", signedHandler, bites.SignedBy(sg), bites.RejectUnknownQueryKeys())
+		a.Public().Get("/bare", func(context.Context, Empty) (string, error) { return "bare", nil }, bites.SignedBy(sg), bites.RejectUnknownQueryKeys())
 	})
 	if r := doSigned(srv, "GET", "/open/7"); r.Status != 200 {
 		t.Errorf("an unsigned route: %d", r.Status)
@@ -229,12 +231,12 @@ func TestSignedByChecksBeforeTheInputIsDecodedSoABadInputOfAnUnsignedURLIsA403(t
 	}
 }
 
-func TestSignedByOnAGroupChecksEveryRouteOfIt(t *testing.T) {
+func TestSignedByOnEveryRouteOfAGroupChecksEachOfThem(t *testing.T) {
 	sg := bites.NewSigner(signKey(1))
 	srv, _ := signedApp(t, sg, func(a *bites.App) {
-		g := a.Group("/dl", bites.SignedBy(sg))
-		g.Get("/one", func(context.Context, Empty) (string, error) { return "1", nil })
-		g.Get("/two", func(context.Context, Empty) (string, error) { return "2", nil })
+		g := a.Public().Group("/dl")
+		g.Get("/one", func(context.Context, Empty) (string, error) { return "1", nil }, bites.SignedBy(sg))
+		g.Get("/two", func(context.Context, Empty) (string, error) { return "2", nil }, bites.SignedBy(sg))
 	})
 	for _, p := range []string{"/dl/one", "/dl/two"} {
 		if r := doSigned(srv, "GET", p); r.Status != 403 {
@@ -249,7 +251,7 @@ func TestSignedByOnAGroupChecksEveryRouteOfIt(t *testing.T) {
 func TestSignedByOnAWebSocketHandshakeChecksTheURLToo(t *testing.T) {
 	sg := bites.NewSigner(signKey(1))
 	srv, _ := signedApp(t, sg, func(a *bites.App) {
-		a.WebSocket("/ws", wsOK, bites.SignedBy(sg))
+		a.Public().WebSocket("/ws", wsOK, bites.SignedBy(sg))
 	})
 	if r := doSigned(srv, "GET", "/ws"); r.Status != 403 {
 		t.Fatalf("an unsigned handshake: %d %s", r.Status, r.Text())
@@ -324,11 +326,11 @@ func TestNewSignerRefusesWhatCannotSign(t *testing.T) {
 
 func TestTheDocumentStatesTheTwoParametersAsRequiredAnd403And410OnASignedRoute(t *testing.T) {
 	sg := bites.NewSigner(signKey(1))
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	app.Get("/files/{id}", signedHandler, bites.SignedBy(sg))
-	app.Get("/open/{id}", signedHandler)
-	app.OpenAPI("/openapi.json", bites.Info{Title: "Files", Version: "1"})
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	app.Public().Get("/files/{id}", signedHandler, bites.SignedBy(sg))
+	app.Public().Get("/open/{id}", signedHandler)
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Files", Version: "1"})
 	srv := bitetest.Start(t, app)
 	body := srv.Do(bitetest.Request{Method: "GET", Target: "/openapi.json"}).Text()
 	signed, open, _ := strings.Cut(body, `"/open/{id}"`)
@@ -349,9 +351,9 @@ func TestAnErrorStatusForAStatusTheSignedCheckAnswersIsRefused(t *testing.T) {
 			t.Errorf("recovered %q", got)
 		}
 	}()
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	app.Get("/files/{id}", signedHandler, bites.SignedBy(bites.NewSigner(signKey(1))), bites.ErrorStatus[blocked](403))
-	app.OpenAPI("/openapi.json", bites.Info{Title: "Files", Version: "1"})
-	bitetest.Start(t, app)
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	app.Public().Get("/files/{id}", signedHandler, bites.SignedBy(bites.NewSigner(signKey(1))), bites.ErrorStatus[blocked](403))
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Files", Version: "1"})
+	checked(app)
 }

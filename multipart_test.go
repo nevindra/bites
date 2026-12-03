@@ -24,27 +24,18 @@ import (
 // A Form section with a file field (ADR 0044): a multipart form decoded into a struct before the
 // handler runs, through the in-memory connections, with the hostile clients of the ADR.
 
-type mpPhoto struct{ bites.FormFile }
-
-func (mpPhoto) Accept() []string { return []string{"image/png", "image/jpeg"} }
-func (mpPhoto) MaxSize() int64   { return 3 << 20 }
-
-type mpTiny struct{ bites.FormFile }
-
-func (mpTiny) MaxSize() int64 { return 1000 }
-
 type mpForm struct {
-	Title   bites.NonEmpty
+	Title   string `validate:"min=1"`
 	Price   int64
 	Tags    bites.Opt[[]string]
-	Cover   mpPhoto
-	Gallery []mpPhoto
-	Floor   bites.Opt[mpPhoto]
+	Cover   bites.FormFile            `validate:"accept=image/png image/jpeg,maxsize=3MiB"`
+	Gallery []bites.FormFile          `validate:"accept=image/png image/jpeg,maxsize=3MiB"`
+	Floor   bites.Opt[bites.FormFile] `validate:"accept=image/png image/jpeg,maxsize=3MiB"`
 }
 
 type mpIn struct {
-	Query struct{ Page bites.Opt[int] }
-	Form  mpForm
+	Page bites.Opt[int] `query:"page"`
+	Form mpForm
 }
 
 type mpFile struct {
@@ -65,7 +56,7 @@ type mpOut struct {
 }
 
 // describe opens the file, reads it whole and reports it.
-func describe(f bites.FormFile) (mpFile, error) {
+func describe(name string, f bites.FormFile) (mpFile, error) {
 	r, err := f.Open()
 	if err != nil {
 		return mpFile{}, err
@@ -79,7 +70,7 @@ func describe(f bites.FormFile) (mpFile, error) {
 	if n != f.Size {
 		return mpFile{}, fmt.Errorf("read %d bytes of a file of %d", n, f.Size)
 	}
-	return mpFile{f.Name, f.FileName, f.ContentType, f.Size, hex.EncodeToString(h.Sum(nil))[:12]}, nil
+	return mpFile{name, f.FileName, f.DeclaredType, f.Size, hex.EncodeToString(h.Sum(nil))[:12]}, nil
 }
 
 func sumOf(data string) string {
@@ -96,18 +87,18 @@ func mpHandler(hook func(mpIn)) func(context.Context, mpIn) (mpOut, error) {
 		f := in.Form
 		out := mpOut{Title: string(f.Title), Price: f.Price, Tags: f.Tags.Or(nil)}
 		var err error
-		if out.Cover, err = describe(f.Cover.FormFile); err != nil {
+		if out.Cover, err = describe("cover", f.Cover); err != nil {
 			return out, err
 		}
 		for _, g := range f.Gallery {
-			d, err := describe(g.FormFile)
+			d, err := describe("gallery", g)
 			if err != nil {
 				return out, err
 			}
 			out.Gallery = append(out.Gallery, d)
 		}
 		if p, ok := f.Floor.Get(); ok {
-			d, err := describe(p.FormFile)
+			d, err := describe("floor", p)
 			if err != nil {
 				return out, err
 			}
@@ -119,7 +110,7 @@ func mpHandler(hook func(mpIn)) func(context.Context, mpIn) (mpOut, error) {
 
 func mpApp(hook func(mpIn), opts ...bites.RouteOption) func(*bites.App) {
 	return func(a *bites.App) {
-		a.Post("/mp", mpHandler(hook), append([]bites.RouteOption{bites.MaxBody(8 << 20)}, opts...)...)
+		a.Public().Post("/mp", mpHandler(hook), append([]bites.RouteOption{bites.MaxBody(8 << 20)}, opts...)...)
 	}
 }
 
@@ -128,7 +119,7 @@ func startMP(t *testing.T, register func(*bites.App), l bites.Limits) *bitetest.
 	if l.UploadDir == "" {
 		l.UploadDir = t.TempDir()
 	}
-	return startWith(t, register, bites.WithLimits(l))
+	return startWith(t, register, func(o *bites.Options) { o.Limits = l })
 }
 
 func mpRequest(target, body string) string {
@@ -184,6 +175,7 @@ func spills(t *testing.T, dir string) int {
 }
 
 func TestAMultipartFormIsDecodedIntoItsFieldsAndItsFiles(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	srv := startMP(t, mpApp(nil), bites.Limits{})
 	body := field("title", "A flat") + field("price", "1200") + field("tags", "sea") + field("tags", "quiet") +
 		png("cover", "COVER") + fileField("gallery", "g1.jpg", "image/jpeg", jpgMagic+"ONE") + fileField("gallery", "g2.jpg", "image/jpeg", jpgMagic+"TWO") + closing()
@@ -196,6 +188,7 @@ func TestAMultipartFormIsDecodedIntoItsFieldsAndItsFiles(t *testing.T) {
 }
 
 func TestAChunkedMultipartFormIsDecodedTheSameAndTheConnectionServesTheNextRequest(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	srv := startMP(t, mpApp(nil), bites.Limits{})
 	c := srv.Dial("203.0.113.9:4000")
 	defer c.Close()
@@ -209,6 +202,7 @@ func TestAChunkedMultipartFormIsDecodedTheSameAndTheConnectionServesTheNextReque
 }
 
 func TestAFileUnder256KiBIsReadFromMemoryAndALargerOneFromAnUnlinkedTemporaryFile(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	dir := t.TempDir()
 	var held []int
 	srv := startMP(t, mpApp(func(mpIn) { held = append(held, spills(t, dir)) }), bites.Limits{UploadDir: dir})
@@ -229,6 +223,7 @@ func TestAFileUnder256KiBIsReadFromMemoryAndALargerOneFromAnUnlinkedTemporaryFil
 }
 
 func TestASecondFileThatWouldPassTheRequestsMemoryGoesToDiskAndTheFirstStaysInMemory(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	dir := t.TempDir()
 	var held int
 	srv := startMP(t, mpApp(func(mpIn) { held = spills(t, dir) }), bites.Limits{UploadDir: dir})
@@ -244,6 +239,7 @@ func TestASecondFileThatWouldPassTheRequestsMemoryGoesToDiskAndTheFirstStaysInMe
 }
 
 func TestTheAppsMemoryShareSpillsAFileToDiskWhenOtherRequestsHoldIt(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	dir := t.TempDir()
 	hold := make(chan struct{})
 	entered := make(chan struct{}, 2)
@@ -281,6 +277,7 @@ func TestTheAppsMemoryShareSpillsAFileToDiskWhenOtherRequestsHoldIt(t *testing.T
 }
 
 func TestTheTemporaryFileIsGoneFromTheDirectoryWhileTheHandlerReadsIt(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	dir := t.TempDir()
 	var listed []string
 	var open int
@@ -298,10 +295,11 @@ func TestTheTemporaryFileIsGoneFromTheDirectoryWhileTheHandlerReadsIt(t *testing
 }
 
 func TestAFileReadAfterTheHandlerReturnedIsErrUploadClosedInMemoryAndOnDisk(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	var kept []bites.FormFile
 	var readers []io.ReadSeekCloser
 	srv := startMP(t, mpApp(func(in mpIn) {
-		kept = append(kept, in.Form.Cover.FormFile)
+		kept = append(kept, in.Form.Cover)
 		rd, err := in.Form.Cover.Open()
 		if err != nil {
 			t.Error(err)
@@ -329,6 +327,7 @@ func TestAFileReadAfterTheHandlerReturnedIsErrUploadClosedInMemoryAndOnDisk(t *t
 }
 
 func TestTheTemporaryFileIsClosedWhenTheHandlerPanics(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	dir := t.TempDir()
 	srv := startMP(t, mpApp(func(mpIn) { panic("boom") }), bites.Limits{UploadDir: dir})
 	r := doRaw(t, srv, mpRequest("/mp", field("title", "x")+field("price", "1")+png("cover", filler(400<<10))+closing()))
@@ -341,9 +340,10 @@ func TestTheTemporaryFileIsClosedWhenTheHandlerPanics(t *testing.T) {
 }
 
 func TestAHandlerThatNeverOpensAFileLeaksNoDescriptor(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	dir := t.TempDir()
 	srv := startMP(t, func(a *bites.App) {
-		a.Post("/mp", func(_ context.Context, in mpIn) (bites.NoContent, error) { return bites.NoContent{}, nil }, bites.MaxBody(8<<20))
+		a.Public().Post("/mp", func(_ context.Context, in mpIn) (bites.NoContent, error) { return bites.NoContent{}, nil }, bites.MaxBody(8<<20))
 	}, bites.Limits{UploadDir: dir})
 	body := mpRequest("/mp", field("title", "x")+field("price", "1")+png("cover", filler(400<<10))+closing())
 	count := func() int {
@@ -369,6 +369,7 @@ func TestAHandlerThatNeverOpensAFileLeaksNoDescriptor(t *testing.T) {
 }
 
 func TestAnOptionalFileThatIsMissingIsNotSetAndOneThatIsSentIs(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	srv := startMP(t, mpApp(nil), bites.Limits{})
 	r := doRaw(t, srv, mpRequest("/mp", base()))
 	if r.Status != 200 || !strings.Contains(r.Text(), `"floor":null`) {
@@ -381,6 +382,7 @@ func TestAnOptionalFileThatIsMissingIsNotSetAndOneThatIsSentIs(t *testing.T) {
 }
 
 func TestSeveralFilesUnderOneNameFillAListInTheOrderSent(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	srv := startMP(t, mpApp(nil), bites.Limits{})
 	var parts []string
 	for i := range 5 {
@@ -414,6 +416,7 @@ func problemAt(t *testing.T, r bitetest.Response, status int, loc, msg string) {
 }
 
 func TestTwoFilesUnderANameGivenToASingleFileIsA400NamingBodyCover(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	srv := startMP(t, mpApp(nil), bites.Limits{})
 	r := doRaw(t, srv, mpRequest("/mp", base(png("cover", "AGAIN"))))
 	problemAt(t, r, 400, "body.cover", "expected one file, got 2")
@@ -422,18 +425,22 @@ func TestTwoFilesUnderANameGivenToASingleFileIsA400NamingBodyCover(t *testing.T)
 }
 
 func TestAMissingRequiredFileIsA400NamingBodyCover(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	srv := startMP(t, mpApp(nil), bites.Limits{})
 	r := doRaw(t, srv, mpRequest("/mp", field("title", "x")+field("price", "1")+closing()))
 	problemAt(t, r, 400, "body.cover", "required")
 }
 
 func TestAFileOverMaxSizeIsA413NamingBodyCoverAndItsTemporaryFileIsClosed(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	dir := t.TempDir()
 	type in struct {
-		Form struct{ Cover mpTiny }
+		Form struct {
+			Cover bites.FormFile `validate:"maxsize=1000B"`
+		}
 	}
 	srv := startMP(t, func(a *bites.App) {
-		a.Post("/t", func(context.Context, in) (bites.NoContent, error) { return bites.NoContent{}, nil }, bites.MaxBody(8<<20))
+		a.Public().Post("/t", func(context.Context, in) (bites.NoContent, error) { return bites.NoContent{}, nil }, bites.MaxBody(8<<20))
 	}, bites.Limits{UploadDir: dir})
 	for _, n := range []int{1001, 400 << 10} {
 		r := doRaw(t, srv, mpRequest("/t", fileField("cover", "c.bin", "application/octet-stream", filler(n))+closing()))
@@ -449,6 +456,7 @@ func TestAFileOverMaxSizeIsA413NamingBodyCoverAndItsTemporaryFileIsClosed(t *tes
 }
 
 func TestATextFieldOverMaxFieldBytesIsA413NamingIt(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	srv := startMP(t, mpApp(nil), bites.Limits{MaxFieldBytes: 100})
 	r := doRaw(t, srv, mpRequest("/mp", field("title", strings.Repeat("a", 101))+field("price", "1")+png("cover", "C")+closing()))
 	problemAt(t, r, 413, "body.title", "the field is over 100 bytes")
@@ -467,12 +475,14 @@ func TestATextFieldOverMaxFieldBytesIsA413NamingIt(t *testing.T) {
 }
 
 func TestAllTheTextOfARequestOverMaxFormBytesIsA413(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	srv := startMP(t, mpApp(nil), bites.Limits{MaxFormBytes: 150})
 	r := doRaw(t, srv, mpRequest("/mp", field("title", strings.Repeat("a", 100))+field("tags", strings.Repeat("b", 51))+png("cover", "C")+closing()))
 	problemAt(t, r, 413, "body.tags", "all the text of the request is over 150 bytes")
 }
 
 func TestAPartWithANameTheTypeLacksIsUnknownFieldAtBodyNameAndItsBytesAreNotKept(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	dir := t.TempDir()
 	srv := startMP(t, mpApp(nil), bites.Limits{UploadDir: dir})
 	r := doRaw(t, srv, mpRequest("/mp", base(fileField("secret", "s.bin", "application/octet-stream", filler(400<<10)))))
@@ -493,6 +503,7 @@ func TestAPartWithANameTheTypeLacksIsUnknownFieldAtBodyNameAndItsBytesAreNotKept
 }
 
 func TestMorePartsThanMaxPartsIsA413BeforeTheyAreKept(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	dir := t.TempDir()
 	srv := startMP(t, mpApp(nil, bites.MaxParts(4)), bites.Limits{UploadDir: dir})
 	var extra []string
@@ -509,6 +520,7 @@ func TestMorePartsThanMaxPartsIsA413BeforeTheyAreKept(t *testing.T) {
 }
 
 func TestATextPartSentUnderAFileFieldsNameAndAFileUnderATextFieldsNameAreEach400(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	srv := startMP(t, mpApp(nil), bites.Limits{})
 	r := doRaw(t, srv, mpRequest("/mp", field("title", "x")+field("price", "1")+field("cover", "not a file")+closing()))
 	problemAt(t, r, 400, "body.cover", "a file part needs a filename")
@@ -517,12 +529,14 @@ func TestATextPartSentUnderAFileFieldsNameAndAFileUnderATextFieldsNameAreEach400
 }
 
 func TestATextFieldThatIsNotTheTypeIsA400NamingIt(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	srv := startMP(t, mpApp(nil), bites.Limits{})
 	r := doRaw(t, srv, mpRequest("/mp", field("title", "x")+field("price", "cheap")+png("cover", "C")+closing()))
 	problemAt(t, r, 400, "body.price", "expected an integer")
 }
 
 func TestEveryMistakeOfTheFormIsInOne400UpToTheCap(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	srv := startMP(t, mpApp(nil), bites.Limits{})
 	r := doRaw(t, srv, mpRequest("/mp", field("price", "cheap")+fileField("cover", "c.gif", "image/gif", "G")+field("zzz", "1")+closing()))
 	for _, loc := range []string{"body.title", "body.price", "body.cover", "body.zzz"} {
@@ -536,6 +550,7 @@ func TestEveryMistakeOfTheFormIsInOne400UpToTheCap(t *testing.T) {
 }
 
 func TestAQueryMistakeIsAnsweredBeforeTheBodyIsReadAndABodyMistakeListsEveryField(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	ran := 0
 	srv := startMP(t, mpApp(func(mpIn) { ran++ }), bites.Limits{})
 	// The client asks for 100-continue and sends no body: a request the Input refuses never invites it.
@@ -555,7 +570,9 @@ func TestAQueryMistakeIsAnsweredBeforeTheBodyIsReadAndABodyMistakeListsEveryFiel
 }
 
 type mpValidated struct {
-	Form struct{ Cover mpPhoto }
+	Form struct {
+		Cover bites.FormFile `validate:"accept=image/png image/jpeg,maxsize=3MiB"`
+	}
 }
 
 var mpValidateSaw struct {
@@ -563,19 +580,20 @@ var mpValidateSaw struct {
 	typ  string
 }
 
-func (v mpValidated) Validate() error {
+func (v *mpValidated) Validate() error {
 	f := v.Form.Cover
 	mpValidateSaw.size, mpValidateSaw.typ = f.Size, f.ContentType
 	if f.Size > 3 {
-		return bites.Invalid("body.cover", "too big for this route")
+		return bites.Invalid(&v.Form.Cover, "too big for this route")
 	}
 	return nil
 }
 
 func TestValidateSeesTheFilesSizeAndTypeBeforeTheHandler(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	ran := false
 	srv := startMP(t, func(a *bites.App) {
-		a.Post("/v", func(context.Context, mpValidated) (bites.NoContent, error) { ran = true; return bites.NoContent{}, nil }, bites.MaxBody(8<<20))
+		a.Public().Post("/v", func(context.Context, mpValidated) (bites.NoContent, error) { ran = true; return bites.NoContent{}, nil }, bites.MaxBody(8<<20))
 	}, bites.Limits{})
 	r := doRaw(t, srv, mpRequest("/v", png("cover", "12345")+closing()))
 	problemAt(t, r, 400, "body.cover", "too big for this route")
@@ -585,6 +603,7 @@ func TestValidateSeesTheFilesSizeAndTypeBeforeTheHandler(t *testing.T) {
 }
 
 func TestATruncatedMultipartBodyIsA400AndTheConnectionCloses(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	dir := t.TempDir()
 	srv := startMP(t, mpApp(nil), bites.Limits{UploadDir: dir})
 	body := field("title", "x") + field("price", "1") + "--" + bnd + "\r\nContent-Disposition: form-data; name=\"cover\"; filename=\"c.png\"\r\nContent-Type: image/png\r\n\r\n" + pngMagic + filler(300<<10)
@@ -610,6 +629,7 @@ func TestATruncatedMultipartBodyIsA400AndTheConnectionCloses(t *testing.T) {
 }
 
 func TestAPartWithNoNameIsA400(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	srv := startMP(t, mpApp(nil), bites.Limits{})
 	for _, p := range []string{
 		"--" + bnd + "\r\nContent-Disposition: form-data\r\n\r\nx\r\n",
@@ -624,20 +644,23 @@ func TestAPartWithNoNameIsA400(t *testing.T) {
 }
 
 func TestABodyOverMaxBodyIsA413AndAMultipartFormNeedsTheRightMediaType(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	type plain struct {
 		Form struct {
 			Title string
-			Cover bites.Opt[bites.FormFile]
+			Cover bites.Opt[bites.FormFile] `validate:"maxsize=1000B"`
 		}
 	}
+	// The most this form can be is 1000 bytes of file, 900 of text and 1 KiB of framing for each of
+	// its 2 parts: 3948, within a MaxBody of 4000.
 	srv := startMP(t, func(a *bites.App) {
-		a.Post("/mp", func(context.Context, plain) (bites.NoContent, error) { return bites.NoContent{}, nil }, bites.MaxBody(2000))
-	}, bites.Limits{})
-	r := doRaw(t, srv, upHead("POST", "/mp", "Expect: 100-continue\r\nContent-Length: 3000\r\n\r\n"))
+		a.Public().Post("/mp", func(context.Context, plain) (bites.NoContent, error) { return bites.NoContent{}, nil }, bites.MaxBody(4000), bites.MaxParts(2))
+	}, bites.Limits{MaxFormBytes: 900})
+	r := doRaw(t, srv, upHead("POST", "/mp", "Expect: 100-continue\r\nContent-Length: 5000\r\n\r\n"))
 	if r.Status != 413 {
-		t.Fatalf("declared 3000 with a limit of 2000: %d %s", r.Status, r.Text())
+		t.Fatalf("declared 5000 with a limit of 4000: %d %s", r.Status, r.Text())
 	}
-	r = doRaw(t, srv, upHead("POST", "/mp", "Transfer-Encoding: chunked\r\n\r\n")+chunked(field("title", strings.Repeat("a", 3000))+closing(), 500))
+	r = doRaw(t, srv, upHead("POST", "/mp", "Transfer-Encoding: chunked\r\n\r\n")+chunked(field("title", strings.Repeat("a", 5000))+closing(), 500))
 	if r.Status != 413 {
 		t.Fatalf("chunked over the limit: %d %s", r.Status, r.Text())
 	}
@@ -650,6 +673,7 @@ func TestABodyOverMaxBodyIsA413AndAMultipartFormNeedsTheRightMediaType(t *testin
 }
 
 func TestAClientThatSendsFilesAndStopsHoldsNoMoreThanMaxInFlightUploadsOnDisk(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	dir := t.TempDir()
 	srv := startMP(t, mpApp(nil, bites.MaxInFlight(2)), bites.Limits{UploadDir: dir, UploadMemory: 1})
 	head := func(n int) string {
@@ -692,6 +716,7 @@ func mpWaitFor(t *testing.T, ok func() bool) {
 }
 
 func TestManyIdleConnectionsEachHoldingHalfAFileHoldNoMoreThanTheAppsMemoryShare(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	dir := t.TempDir()
 	const conns = 24
 	srv := startMP(t, mpApp(nil), bites.Limits{UploadDir: dir, UploadMemory: 1 << 20})
@@ -713,33 +738,19 @@ func TestManyIdleConnectionsEachHoldingHalfAFileHoldNoMoreThanTheAppsMemoryShare
 	mpWaitFor(t, func() bool { return spills(t, dir) == 0 })
 }
 
-// The Inputs of the Multipart rows of the refusal table (refusal_test.go).
+// The Inputs of the Multipart rows of the refusal table (refusal_input_test.go).
 type (
-	badAccept1  struct{ bites.FormFile }
-	badAccept4  struct{ bites.FormFile }
-	badAccept5  struct{ bites.FormFile }
-	badDimsSig  struct{ bites.FormFile }
-	badDimsZero struct{ bites.FormFile }
-	badDimsMin  struct{ bites.FormFile }
-	badDimsNone struct{ bites.FormFile }
-	badDimsWebp struct{ bites.FormFile }
-	badAccept2  struct{ bites.FormFile }
-	badAccept3  struct{ bites.FormFile }
-	badSize0    struct{ bites.FormFile }
-	badSizeBig  struct{ bites.FormFile }
-	badSizeType struct{ bites.FormFile }
-	extraFile   struct {
-		bites.FormFile
-		Note string
-	}
+	// wrappedFile is a file type of an earlier version: a struct embedding FormFile, whose rules
+	// were methods.
+	wrappedFile  struct{ bites.FormFile }
 	FormWithFile struct {
 		Form struct{ Cover bites.FormFile }
 	}
 	QueryFile struct {
-		Query struct{ Cover bites.FormFile }
+		Cover bites.FormFile `query:"cover"`
 	}
 	HeaderFile struct {
-		Header struct{ Cover bites.FormFile }
+		Cover bites.FormFile `header:"Cover"`
 	}
 	JSONFile struct {
 		Body struct{ Cover bites.FormFile }
@@ -768,67 +779,34 @@ type (
 	MPReader struct {
 		Form struct{ Cover io.Reader }
 	}
-	MPAccept1 struct {
-		Form struct{ Cover badAccept1 }
-	}
-	MPAccept4 struct {
-		Form struct{ Cover badAccept4 }
-	}
-	MPAccept5 struct {
-		Form struct{ Cover badAccept5 }
-	}
-	MPDimsSig struct {
-		Form struct{ Cover badDimsSig }
-	}
-	MPDimsZero struct {
-		Form struct{ Cover badDimsZero }
-	}
-	MPDimsMin struct {
-		Form struct{ Cover badDimsMin }
-	}
-	MPDimsNone struct {
-		Form struct{ Cover badDimsNone }
-	}
-	MPDimsWebp struct {
-		Form struct{ Cover badDimsWebp }
-	}
-	MPAccept2 struct {
-		Form struct{ Cover badAccept2 }
-	}
-	MPAccept3 struct {
-		Form struct{ Cover badAccept3 }
-	}
-	MPSize0 struct {
-		Form struct{ Cover badSize0 }
-	}
-	MPSizeBig struct {
-		Form struct{ Cover badSizeBig }
-	}
-	MPSizeType struct {
-		Form struct{ Cover badSizeType }
-	}
-	MPExtra struct {
-		Form struct{ Cover extraFile }
+	MPWrapped struct {
+		Form struct{ Cover wrappedFile }
 	}
 	MPNineLists struct {
 		Form struct {
-			Cover                     bites.FormFile
+			Cover                     bites.FormFile `validate:"maxsize=1KiB"`
 			A, B, C, D, E, F, G, H, I []string
 		}
 	}
-	MPNoSizeNamed struct {
-		Form struct{ Cover noSizeFile }
-	}
-	MPListNoItems struct {
-		Form struct{ Pics []sizedPic }
-	}
-	MPListUnique struct {
-		Form struct{ Pics uniquePics }
+	MPListNoMax struct {
+		Form struct {
+			Pics []bites.FormFile `validate:"maxsize=512KiB"`
+		}
 	}
 	MPSized struct {
 		Form struct {
 			Title string
-			Pic   sizedPic
+			Pic   bites.FormFile `validate:"maxsize=512KiB"`
+		}
+	}
+	MPSizeBig struct {
+		Form struct {
+			Cover bites.FormFile `validate:"maxsize=2MiB"`
+		}
+	}
+	MPDimsNoAccept struct {
+		Form struct {
+			Cover bites.FormFile `validate:"maxsize=1MiB,width=1-100,height=1-100"`
 		}
 	}
 	BodyAndForm struct {
@@ -841,51 +819,10 @@ type (
 	}
 )
 
-func (badAccept1) Accept() []string  { return []string{"image"} }
-func (badAccept4) Accept() []string  { return []string{"image/png", "text/csv"} }
-func (badAccept5) Accept() []string  { return []string{"font/*"} }
-func (badDimsSig) Accept() []string  { return []string{"image/png"} }
-func (badDimsSig) Dimensions() int   { return 5 }
-func (badDimsZero) Accept() []string { return []string{"image/png"} }
-func (badDimsZero) Dimensions() bites.Dimensions {
-	return bites.Dimensions{MinWidth: 10}
-}
-func (badDimsMin) Accept() []string { return []string{"image/png"} }
-func (badDimsMin) Dimensions() bites.Dimensions {
-	return bites.Dimensions{MaxWidth: 100, MaxHeight: 100, MinWidth: 101}
-}
-func (badDimsNone) Dimensions() bites.Dimensions {
-	return bites.Dimensions{MaxWidth: 100, MaxHeight: 100}
-}
-func (badDimsWebp) Accept() []string { return []string{"image/png", "image/webp"} }
-func (badDimsWebp) Dimensions() bites.Dimensions {
-	return bites.Dimensions{MaxWidth: 100, MaxHeight: 100}
-}
-func (badAccept2) Accept() []string { return nil }
-func (badAccept3) Accept() []string { return []string{"*/*"} }
-func (badSize0) MaxSize() int64     { return 0 }
-func (badSizeBig) MaxSize() int64   { return 2 << 20 }
-func (badSizeType) MaxSize() int    { return 5 }
-
-// noSizeFile is a file type that says what it accepts and not how large it may be.
-type noSizeFile struct{ bites.FormFile }
-
-func (noSizeFile) Accept() []string { return []string{"image/png"} }
-
-// sizedPic is a file type of at most 512 KiB.
-type sizedPic struct{ bites.FormFile }
-
-func (sizedPic) MaxSize() int64 { return 512 << 10 }
-
-// uniquePics is a list of files that asks for a Unique no file can be checked for.
-type uniquePics []sizedPic
-
-func (uniquePics) Items() (int, int) { return 0, 4 }
-func (uniquePics) Unique() bool      { return true }
-
 // FuzzAMultipartForm sends arbitrary bodies to a Multipart route: the answer is never a 500 and no
 // temporary file stays open.
 func FuzzAMultipartForm(f *testing.F) {
+	bites.NeedsRuleTags(f)
 	f.Add(base())
 	f.Add(field("title", "x") + fileField("cover", "c.png", "image/png", "x") + closing())
 	f.Add("--" + bnd + "\r\nContent-Disposition: form-data\r\n\r\nx\r\n" + closing())
@@ -906,14 +843,6 @@ func FuzzAMultipartForm(f *testing.F) {
 	})
 }
 
-// wordFile is a file field that embeds FormFile and sets its own limits, as an application's does.
-type wordFile struct{ bites.FormFile }
-
-func (wordFile) Accept() []string {
-	return []string{"application/zip"}
-}
-func (wordFile) MaxSize() int64 { return 4 << 20 }
-
 type nameOut struct {
 	FileName    string `json:"file"`
 	ContentType string `json:"type"`
@@ -928,15 +857,17 @@ var nameBodySizes = []int{5, 5 << 10, 100 << 10, 300 << 10, 2 << 20}
 const docxType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
 func registerNameForm(a *bites.App) {
-	a.Post("/word", func(_ context.Context, in struct {
-		Form struct{ File wordFile }
+	a.Public().Post("/word", func(_ context.Context, in struct {
+		Form struct {
+			File bites.FormFile `validate:"accept=application/zip,maxsize=4MiB"`
+		}
 	}) (nameOut, error) {
 		f := in.Form.File
-		d, err := describe(f.FormFile)
+		d, err := describe("file", f)
 		if err != nil {
 			return nameOut{}, err
 		}
-		return nameOut{f.FileName, f.ContentType, f.Name, f.Size, d.Sum}, nil
+		return nameOut{f.FileName, f.DeclaredType, "file", f.Size, d.Sum}, nil
 	}, bites.MaxBody(8<<20))
 }
 
@@ -945,6 +876,7 @@ func nameWant(data string) string {
 }
 
 func TestAFilesNameAndTypeSurviveTheReadingOfItsBytesWhateverItsSize(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	srv := startMP(t, registerNameForm, bites.Limits{})
 	for _, n := range nameBodySizes {
 		data := "PK\x03\x04[Content_Types].xml" + filler(n)
@@ -964,15 +896,16 @@ func TestAFilesNameAndTypeSurviveTheReadingOfItsBytesWhateverItsSize(t *testing.
 }
 
 func TestAFilesNameAndTypeSurviveTheReadingOfItsBytesOnARealSocket(t *testing.T) {
-	app := bites.New(bites.WithLimits(bites.Limits{UploadDir: t.TempDir()}))
-	app.Public()
+	bites.NeedsRuleTags(t)
+	app := bites.New(bites.Options{Limits: bites.Limits{UploadDir: t.TempDir()}})
+
 	registerNameForm(app)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	go app.Serve(ln)
-	t.Cleanup(func() { app.Close() })
+	go app.Serve(context.Background(), ln)
+	t.Cleanup(func() { bites.CloseForTest(app) })
 	for _, n := range nameBodySizes {
 		data := "PK\x03\x04[Content_Types].xml" + filler(n)
 		c, err := net.Dial("tcp", ln.Addr().String())
@@ -997,32 +930,25 @@ func TestAFilesNameAndTypeSurviveTheReadingOfItsBytesOnARealSocket(t *testing.T)
 	}
 }
 
-// derivedPic is a file of at most 4 KiB, and derivedPics a list of at most two of them: a Form
-// that holds only bounded files and text, whose route needs no MaxBody (ADR 0044).
-type derivedPic struct{ bites.FormFile }
-
-func (derivedPic) MaxSize() int64 { return 4 << 10 }
-
-type derivedPics []derivedPic
-
-func (derivedPics) Items() (int, int) { return 0, 2 }
-
+// derivedIn is a Form that holds only bounded files and text, a cover of at most 4 KiB and a list
+// of at most two more, whose route needs no MaxBody (ADR 0044).
 type derivedIn struct {
 	Form struct {
 		Title string
-		Cover derivedPic
-		More  derivedPics
+		Cover bites.FormFile   `validate:"maxsize=4KiB"`
+		More  []bites.FormFile `validate:"max=2,maxsize=4KiB"`
 	}
 }
 
 func countFiles(_ context.Context, in derivedIn) (int, error) { return 1 + len(in.Form.More), nil }
 
 func TestAMultipartFormWithNoMaxBodyGetsTheOneItsFilesTextAndPartsDeriveAndTheLogSaysSo(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	srv, lb := startLogged(t, func(a *bites.App) {
-		a.Post("/d", countFiles)
-		a.Post("/few", countFiles, bites.MaxParts(4))
-		a.Post("/given", countFiles, bites.MaxBody(1<<20))
-	}, bites.WithLimits(bites.Limits{MaxFormBytes: 8192, UploadDir: t.TempDir()}))
+		a.Public().Post("/d", countFiles)
+		a.Public().Post("/few", countFiles, bites.MaxParts(4))
+		a.Public().Post("/given", countFiles, bites.MaxBody(1<<20))
+	}, func(o *bites.Options) { o.Limits = bites.Limits{MaxFormBytes: 8192, UploadDir: t.TempDir()} })
 	// 4 KiB for Cover, 2 x 4 KiB for More, 8192 of text, and 1 KiB of framing for each of 128 parts.
 	const derived = 4096 + 2*4096 + 8192 + 128*1024
 	r := doRaw(t, srv, upHead("POST", "/d", "Expect: 100-continue\r\nContent-Length: "+strconv.Itoa(derived+1)+"\r\n\r\n"))
@@ -1049,9 +975,10 @@ func TestAMultipartFormWithNoMaxBodyGetsTheOneItsFilesTextAndPartsDeriveAndTheLo
 }
 
 func TestAListOfFilesOverItsItemsMaximumIsA400AtItsFieldAndTheFilesPastItAreNotReceived(t *testing.T) {
+	bites.NeedsRuleTags(t)
 	var got int
 	srv := startMP(t, func(a *bites.App) {
-		a.Post("/d", func(ctx context.Context, in derivedIn) (int, error) {
+		a.Public().Post("/d", func(ctx context.Context, in derivedIn) (int, error) {
 			got = len(in.Form.More)
 			return countFiles(ctx, in)
 		})

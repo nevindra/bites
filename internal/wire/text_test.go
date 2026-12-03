@@ -12,19 +12,7 @@ import (
 
 type status string
 
-func (status) Values() []status { return []status{"draft", "sent"} }
-
 type colour string
-
-func (*colour) Values() []string { return []string{"red", "green"} }
-
-type emptyEnum string
-
-func (emptyEnum) Values() []emptyEnum { return nil }
-
-type badEnum string
-
-func (badEnum) Values() int { return 0 }
 
 var errUnmarshal = errors.New("the type's own error text")
 
@@ -188,22 +176,26 @@ func TestATextUnmarshalerTypeUsesItsOwnParserAndHidesItsError(t *testing.T) {
 }
 
 func TestAnEnumAcceptsOnlyTheListedValues(t *testing.T) {
-	runText(t, []textCase[status]{
+	runRuled(t, `validate:"oneof=draft sent"`, []textCase[status]{
 		{"draft", "draft", ""}, {"sent", "sent", ""},
 		{"Draft", "", "expected one of: draft, sent"},
 		{"", "", "expected one of: draft, sent"},
 		{"other", "", "expected one of: draft, sent"},
 	})
-	// Values on a pointer receiver returning []string is also an enum.
-	runText(t, []textCase[colour]{
+	runRuled(t, `validate:"oneof=red green"`, []textCase[colour]{
 		{"red", "red", ""}, {"blue", "", "expected one of: red, green"},
 	})
 }
 
-func TestAnEnumWhoseValuesCannotWorkIsRefusedAtCompileTime(t *testing.T) {
-	for _, ty := range []reflect.Type{reflect.TypeFor[emptyEnum](), reflect.TypeFor[badEnum]()} {
-		if _, err := CompileText(ty); err == nil || !strings.Contains(err.Error(), "Values") {
-			t.Errorf("%v: err = %v", ty, err)
+func TestAnEnumWhoseValuesCannotWorkIsRefusedAtRegistration(t *testing.T) {
+	for tag, want := range map[reflect.StructTag]string{
+		`validate:"oneof="`:        "oneof takes an argument",
+		`validate:"oneof=a a"`:     "oneof lists a twice",
+		`validate:"oneof=a,min=1"`: "oneof lists every value",
+		`validate:"oneof=a,email"`: "oneof lists every value",
+	} {
+		if _, err := parseRule[status](tag); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want %q", tag, err, want)
 		}
 	}
 }
@@ -221,7 +213,7 @@ func TestOptAndNullDecodersFillTheValueAndSetTheFlag(t *testing.T) {
 	if v, ok := n.Get(); err != nil || !ok || v != "sent" {
 		t.Errorf("Null: %v, %v", n, err)
 	}
-	if _, err := decode[Null[status]]("zzz"); msg(err) != "expected one of: draft, sent" {
+	if _, err := decode[Null[int]]("zzz"); msg(err) != "expected an integer" {
 		t.Errorf("Null bad: %v", err)
 	}
 	nested, err := decode[Opt[Null[uuid.UUID]]]("123e4567-e89b-42d3-a456-426614174000")
@@ -265,7 +257,7 @@ func TestDecodersNeverEchoTheValueTheyRefuse(t *testing.T) {
 	secret := strings.Repeat("S3CRET", 100)
 	for _, ty := range []reflect.Type{
 		reflect.TypeFor[int](), reflect.TypeFor[uint8](), reflect.TypeFor[bool](), reflect.TypeFor[float64](),
-		reflect.TypeFor[time.Time](), reflect.TypeFor[uuid.UUID](), reflect.TypeFor[status](), reflect.TypeFor[hexByte](),
+		reflect.TypeFor[time.Time](), reflect.TypeFor[uuid.UUID](), reflect.TypeFor[hexByte](),
 	} {
 		dec, _ := CompileText(ty)
 		p := reflect.New(ty)
