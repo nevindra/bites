@@ -13,34 +13,34 @@ import (
 
 func TestALockIsHeldByOneCallerAtATimeAndFreeAfterRelease(t *testing.T) {
 	c, ctx, _ := newCache(t, cache.Options{})
-	l, err := c.Lock(ctx, "report", time.Minute, 0)
+	l, err := c.TryLock(ctx, "report", time.Minute)
 	if err != nil || l == nil || len(l.Token()) != 32 {
 		t.Fatalf("Lock = (%v, %v); want a lock with a 32 character token", l, err)
 	}
-	_, err = c.Lock(ctx, "report", time.Minute, 0)
-	if !errors.Is(err, cache.ErrLocked) || !strings.Contains(err.Error(), `lock "report" is held by another holder (wait was zero, so it tried once)`) {
+	_, err = c.TryLock(ctx, "report", time.Minute)
+	if !errors.Is(err, cache.ErrLocked) || !strings.Contains(err.Error(), `lock "report" is held by another holder; TryLock tried once and does not wait`) {
 		t.Fatalf("second Lock = %v; want ErrLocked saying it tried once", err)
 	}
 	if err := l.Release(ctx); err != nil {
 		t.Fatalf("Release = %v", err)
 	}
-	l2, err := c.Lock(ctx, "report", time.Minute, 0)
+	l2, err := c.TryLock(ctx, "report", time.Minute)
 	if err != nil || l2.Token() == l.Token() {
 		t.Fatalf("Lock after Release = (%v, %v); want a new holder with its own token", l2, err)
 	}
 	if err := l.Release(ctx); err != nil {
 		t.Fatalf("a second Release of the first lock = %v; want nil and nothing removed", err)
 	}
-	if _, err := c.Lock(ctx, "report", time.Minute, 0); !errors.Is(err, cache.ErrLocked) {
+	if _, err := c.TryLock(ctx, "report", time.Minute); !errors.Is(err, cache.ErrLocked) {
 		t.Fatal("a second Release of a released lock freed the lock of the holder after it")
 	}
 }
 
 func TestAHolderWhoseTTLEndedCannotReleaseTheLockOfTheOneAfterIt(t *testing.T) {
 	c, ctx, clk := newCache(t, cache.Options{})
-	old, _ := c.Lock(ctx, "job", time.Second, 0)
+	old, _ := c.TryLock(ctx, "job", time.Second)
 	clk.Advance(2 * time.Second)
-	cur, err := c.Lock(ctx, "job", time.Minute, 0)
+	cur, err := c.TryLock(ctx, "job", time.Minute)
 	if err != nil {
 		t.Fatalf("Lock after the ttl = %v; want it acquired", err)
 	}
@@ -48,7 +48,7 @@ func TestAHolderWhoseTTLEndedCannotReleaseTheLockOfTheOneAfterIt(t *testing.T) {
 	if !errors.Is(err, cache.ErrLockLost) || !strings.Contains(err.Error(), "ended before Release") {
 		t.Fatalf("Release by the old holder = %v; want ErrLockLost", err)
 	}
-	if _, err := c.Lock(ctx, "job", time.Minute, 0); !errors.Is(err, cache.ErrLocked) {
+	if _, err := c.TryLock(ctx, "job", time.Minute); !errors.Is(err, cache.ErrLocked) {
 		t.Fatal("the old holder's Release freed the new holder's lock")
 	}
 	if err := cur.Release(ctx); err != nil {
@@ -58,61 +58,93 @@ func TestAHolderWhoseTTLEndedCannotReleaseTheLockOfTheOneAfterIt(t *testing.T) {
 
 func TestALockThatWasNeverReleasedEndsWithItsTTL(t *testing.T) {
 	c, ctx, clk := newCache(t, cache.Options{})
-	c.Lock(ctx, "job", time.Minute, 0)
+	c.TryLock(ctx, "job", time.Minute)
 	clk.Advance(time.Minute - time.Millisecond)
-	if _, err := c.Lock(ctx, "job", time.Minute, 0); !errors.Is(err, cache.ErrLocked) {
+	if _, err := c.TryLock(ctx, "job", time.Minute); !errors.Is(err, cache.ErrLocked) {
 		t.Fatalf("Lock before the ttl = %v; want ErrLocked", err)
 	}
 	clk.Advance(time.Millisecond)
-	if _, err := c.Lock(ctx, "job", time.Minute, 0); err != nil {
+	if _, err := c.TryLock(ctx, "job", time.Minute); err != nil {
 		t.Fatalf("Lock after the ttl = %v; want it free", err)
 	}
 }
 
-func TestLockWithAWaitTakesTheLockWhenItIsReleasedAndGivesUpWhenTheWaitEnds(t *testing.T) {
+func TestLockWaitsForTheHolderToReleaseAndTakesTheLock(t *testing.T) {
 	c, ctx, _ := newCache(t, cache.Options{})
-	held, _ := c.Lock(ctx, "k", time.Minute, 0)
+	held, _ := c.TryLock(ctx, "k", time.Minute)
 	go func() { time.Sleep(60 * time.Millisecond); held.Release(ctx) }()
+	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	start := time.Now()
-	l, err := c.Lock(ctx, "k", time.Minute, 2*time.Second)
+	l, err := c.Lock(wait, "k", time.Minute)
 	if err != nil || l == nil {
-		t.Fatalf("Lock with a wait = %v; want it acquired once released", err)
+		t.Fatalf("Lock = %v; want it acquired once released", err)
 	}
 	if d := time.Since(start); d < 50*time.Millisecond || d > time.Second {
 		t.Fatalf("waited %v; want about 60ms", d)
 	}
-	start = time.Now()
-	_, err = c.Lock(ctx, "k", time.Minute, 100*time.Millisecond)
-	if !errors.Is(err, cache.ErrLocked) || !strings.Contains(err.Error(), "waited 100ms") {
-		t.Fatalf("Lock whose wait ended = %v; want ErrLocked saying it waited 100ms", err)
-	}
-	if d := time.Since(start); d < 90*time.Millisecond || d > time.Second {
-		t.Fatalf("gave up after %v; want about 100ms", d)
-	}
 }
 
-func TestLockStopsWaitingWhenItsContextEnds(t *testing.T) {
+func TestLockStopsWaitingWhenItsContextEndsAndTheErrorIsBothTheContextsAndErrLocked(t *testing.T) {
 	c, ctx, _ := newCache(t, cache.Options{})
-	c.Lock(ctx, "k", time.Minute, 0)
+	c.TryLock(ctx, "k", time.Minute)
 	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	_, err := c.Lock(short, "k", time.Minute, time.Hour)
-	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, cache.ErrLocked) {
-		t.Fatalf("Lock = %v; want the ctx's error, not ErrLocked", err)
+	_, err := c.Lock(short, "k", time.Minute)
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, cache.ErrLocked) {
+		t.Fatalf("Lock = %v; want an error that is both the ctx's and ErrLocked", err)
 	}
-	if time.Since(start) > time.Second {
-		t.Fatal("Lock kept waiting after its ctx ended")
+	if d := time.Since(start); d < 40*time.Millisecond || d > time.Second {
+		t.Fatalf("gave up after %v; want about 50ms", d)
 	}
-	if _, err := c.Lock(ctx, "k", time.Minute, -time.Second); err == nil || !strings.Contains(err.Error(), "or zero to try once") {
-		t.Fatalf("Lock with a negative wait = %v; want an error saying what to give", err)
+}
+
+func TestTryLockReturnsErrLockedAtOnceWhenTheLockIsHeld(t *testing.T) {
+	c, ctx, _ := newCache(t, cache.Options{})
+	if _, err := c.TryLock(ctx, "k", time.Minute); err != nil {
+		t.Fatalf("TryLock of a free lock = %v", err)
+	}
+	start := time.Now()
+	_, err := c.TryLock(ctx, "k", time.Minute)
+	if !errors.Is(err, cache.ErrLocked) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("TryLock of a held lock = %v; want ErrLocked", err)
+	}
+	if time.Since(start) > 5*time.Millisecond {
+		t.Fatal("TryLock waited")
+	}
+}
+
+func TestALockWaitedForIsJudgedOnTheAppsClockNotTheMachines(t *testing.T) {
+	c, ctx, clk := newCache(t, cache.Options{})
+	if _, err := c.TryLock(ctx, "k", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan error, 1)
+	go func() {
+		_, err := c.Lock(ctx, "k", time.Minute)
+		got <- err
+	}()
+	select {
+	case err := <-got:
+		t.Fatalf("Lock returned %v before the holder's minute had passed on the app's clock", err)
+	case <-time.After(60 * time.Millisecond):
+	}
+	clk.Advance(2 * time.Minute)
+	select {
+	case err := <-got:
+		if err != nil {
+			t.Fatalf("Lock = %v; want it taken once the holder's ttl ended on the app's clock", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Lock did not take the lock after the app's clock passed the holder's ttl")
 	}
 }
 
 func TestALockAndAValueOfTheSameNameDoNotMeet(t *testing.T) {
 	c, ctx, _ := newCache(t, cache.Options{})
 	c.Set(ctx, "user:42", "cached", time.Minute)
-	l, err := c.Lock(ctx, "user:42", time.Minute, 0)
+	l, err := c.TryLock(ctx, "user:42", time.Minute)
 	if err != nil {
 		t.Fatalf("Lock of a name a value has = %v", err)
 	}
@@ -127,6 +159,8 @@ func TestALockAndAValueOfTheSameNameDoNotMeet(t *testing.T) {
 
 func TestManyCallersNeverHoldOneLockAtOnce(t *testing.T) {
 	c, ctx, _ := newCache(t, cache.Options{})
+	wait, cancelWait := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelWait()
 	var (
 		wg      sync.WaitGroup
 		mu      sync.Mutex
@@ -139,7 +173,7 @@ func TestManyCallersNeverHoldOneLockAtOnce(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range 5 {
-				l, err := c.Lock(ctx, "crit", time.Minute, 5*time.Second)
+				l, err := c.Lock(wait, "crit", time.Minute)
 				if err != nil {
 					t.Errorf("Lock = %v", err)
 					return
@@ -167,17 +201,17 @@ func TestManyCallersNeverHoldOneLockAtOnce(t *testing.T) {
 
 func TestAHolderExtendsItsLockAndTheLockEndsTtlAfterTheExtend(t *testing.T) {
 	c, ctx, clk := newCache(t, cache.Options{})
-	l, _ := c.Lock(ctx, "job", time.Minute, 0)
+	l, _ := c.TryLock(ctx, "job", time.Minute)
 	clk.Advance(50 * time.Second)
 	if err := l.Extend(ctx, time.Minute); err != nil {
 		t.Fatalf("Extend of a live lock = %v; want nil", err)
 	}
 	clk.Advance(59 * time.Second)
-	if _, err := c.Lock(ctx, "job", time.Minute, 0); !errors.Is(err, cache.ErrLocked) {
+	if _, err := c.TryLock(ctx, "job", time.Minute); !errors.Is(err, cache.ErrLocked) {
 		t.Fatalf("Lock before the extended end = %v; want ErrLocked", err)
 	}
 	clk.Advance(time.Second)
-	if _, err := c.Lock(ctx, "job", time.Minute, 0); err != nil {
+	if _, err := c.TryLock(ctx, "job", time.Minute); err != nil {
 		t.Fatalf("Lock at the extended end = %v; want it free", err)
 	}
 	for _, d := range []time.Duration{0, -time.Second} {
@@ -189,9 +223,9 @@ func TestAHolderExtendsItsLockAndTheLockEndsTtlAfterTheExtend(t *testing.T) {
 
 func TestAHolderWhoseTTLEndedCannotExtendTheLockOfTheOneAfterIt(t *testing.T) {
 	c, ctx, clk := newCache(t, cache.Options{})
-	old, _ := c.Lock(ctx, "job", time.Second, 0)
+	old, _ := c.TryLock(ctx, "job", time.Second)
 	clk.Advance(2 * time.Second)
-	cur, err := c.Lock(ctx, "job", time.Second, 0)
+	cur, err := c.TryLock(ctx, "job", time.Second)
 	if err != nil {
 		t.Fatalf("Lock after the ttl = %v; want it acquired", err)
 	}
@@ -200,7 +234,7 @@ func TestAHolderWhoseTTLEndedCannotExtendTheLockOfTheOneAfterIt(t *testing.T) {
 		t.Fatalf("Extend by the old holder = %v; want ErrLockLost", err)
 	}
 	clk.Advance(time.Second)
-	if _, err := c.Lock(ctx, "job", time.Minute, 0); err != nil {
+	if _, err := c.TryLock(ctx, "job", time.Minute); err != nil {
 		t.Fatalf("Lock after the new holder's ttl = %v; want it free: the old holder's Extend extended the new holder's lock", err)
 	}
 	if err := cur.Release(ctx); !errors.Is(err, cache.ErrLockLost) {
@@ -210,12 +244,12 @@ func TestAHolderWhoseTTLEndedCannotExtendTheLockOfTheOneAfterIt(t *testing.T) {
 
 func TestAnExtendAfterReleaseIsLostAndTakesNothing(t *testing.T) {
 	c, ctx, _ := newCache(t, cache.Options{})
-	l, _ := c.Lock(ctx, "job", time.Minute, 0)
+	l, _ := c.TryLock(ctx, "job", time.Minute)
 	l.Release(ctx)
 	if err := l.Extend(ctx, time.Minute); !errors.Is(err, cache.ErrLockLost) || !strings.Contains(err.Error(), "it was released") {
 		t.Fatalf("Extend after Release = %v; want ErrLockLost saying it was released", err)
 	}
-	if _, err := c.Lock(ctx, "job", time.Minute, 0); err != nil {
+	if _, err := c.TryLock(ctx, "job", time.Minute); err != nil {
 		t.Fatalf("Lock after Release and Extend = %v; want it free", err)
 	}
 }

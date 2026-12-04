@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,65 +14,39 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/modules/pg"
+	"github.com/nevindra/bites/modules/pg/pgtest"
 	"github.com/nevindra/bites/modules/pgsession"
 )
 
-// pgDB has the four methods of modules/pg's DB (which this module does not import), so what
-// satisfies it, such as the transaction of pgtest.Begin, is accepted as the DB of an Options.
-type pgDB interface {
-	Begin(ctx context.Context) (pgx.Tx, error)
-	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-}
-
+// The DB of a Store is the *pg.Pool of pg.Open, which the module does not import outside its
+// tests, and what pgx gives: a pool, a transaction.
 var (
+	_ pgsession.DB = (*pg.Pool)(nil)
 	_ pgsession.DB = (*pgxpool.Pool)(nil)
 	_ pgsession.DB = pgx.Tx(nil)
-	_ pgsession.DB = pgDB(nil)
+	_ pgsession.DB = pg.DB(nil)
 )
 
-// pgURL is the Postgres the integration tests use. They are skipped without it, with a message
-// naming the variable, so a run with no database says what it left out.
-func pgURL(t *testing.T) string {
-	t.Helper()
-	u := os.Getenv("BITES_PG_URL")
-	if u == "" {
-		t.Skip("BITES_PG_URL names no Postgres, so this test that needs one is skipped; for example BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres")
-	}
-	return u
-}
+var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 
-var tableSeq atomic.Int32
-
-// newStore returns a Store on a table of its own to the test, created now and dropped at the end,
-// so tests that share a database run in parallel without hearing each other.
-func newStore(t *testing.T, o pgsession.Options) (*pgsession.Store, *pgxpool.Pool) {
+// newStore returns a Store on a pool of its own to the test (pgtest.Open: a schema that is dropped
+// at the end, so tests run in parallel without hearing each other), with its table made.
+func newStore(t *testing.T, o pgsession.Options) (*pgsession.Store, *pg.Pool) {
 	t.Helper()
-	url := pgURL(t)
-	pool, err := pgxpool.New(context.Background(), url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	o.DB = pool
-	o.Table = fmt.Sprintf("t_sess_%d_%d", os.Getpid(), tableSeq.Add(1))
+	pool := pgtest.Open(t)
 	if o.Log == nil {
-		o.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
+		o.Log = quiet
 	}
-	st := pgsession.New(o)
-	if err := pgsession.ApplyForTest(context.Background(), pool, st.Migrations()); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { pgsession.DropForTest(pool, o.Table) })
+	st := pgsession.NewWith(pool, o)
+	pgtest.Migrate(t, pool, st.Migrations())
 	return st, pool
 }
 
-func count(t *testing.T, pool *pgxpool.Pool, table string) int {
+func count(t *testing.T, pool *pg.Pool, table string) int {
 	t.Helper()
 	var n int
 	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM "`+table+`"`).Scan(&n); err != nil {
@@ -81,6 +54,13 @@ func count(t *testing.T, pool *pgxpool.Pool, table string) int {
 	}
 	return n
 }
+
+// lazyPool is a pool of a database that is not there: nothing connects until a statement runs.
+func lazyPool() *pg.Pool {
+	return pg.Open(bites.NewSecret("postgres://u@127.0.0.1:1/none"), pg.Options{})
+}
+
+func key(b byte) bites.Key { return bites.Key(bytes.Repeat([]byte{b}, 32)) }
 
 var ctx = context.Background()
 
@@ -235,17 +215,14 @@ func tableOf(st *pgsession.Store) string {
 	return s[:strings.Index(s[1:], `"`)+2]
 }
 
-func TestTheServiceSweepsOnItsInterval(t *testing.T) {
+func TestRunSweepsOnItsIntervalUntilItsContextEndsAndRunsOnlyOnce(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, pgsession.Options{SweepEvery: 20 * time.Millisecond})
 	st.Save(ctx, "dead", []byte("x"), time.Now().Add(-time.Minute))
-	svc := st.Service()
-	if err := svc.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.Start(ctx); err == nil || !strings.Contains(err.Error(), "one Service per Store") {
-		t.Fatalf("a second Start = %v", err)
-	}
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan error, 1)
+	go func() { done <- st.Run(runCtx) }()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		var n int
@@ -254,15 +231,21 @@ func TestTheServiceSweepsOnItsInterval(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("the service did not sweep the expired row")
+			t.Fatal("Run did not sweep the expired row")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if err := svc.Stop(ctx); err != nil {
-		t.Fatal(err)
+	if err := st.Run(ctx); err == nil || !strings.Contains(err.Error(), "give it to app.Manage once") {
+		t.Fatalf("a second Run = %v", err)
 	}
-	if err := svc.Stop(ctx); err != nil {
-		t.Fatalf("a second Stop: %v", err)
+	stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run returned %v after its context ended", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return when its context ended")
 	}
 }
 
@@ -278,7 +261,7 @@ func TestSweepsOnSeveralInstancesAtOnceDeleteEachRowOnce(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			n, err := pgsession.New(pgsession.Options{DB: pool, Table: tableName(st)}).Sweep(ctx)
+			n, err := pgsession.NewWith(pool, pgsession.Options{Table: tableName(st)}).Sweep(ctx)
 			if err != nil {
 				t.Error(err)
 			}
@@ -326,36 +309,62 @@ func TestMigrationsIsTheSetOfTheTableAndItsVersionOneRunsAgainOnIt(t *testing.T)
 	}
 }
 
-// ADR 0098: the Service refuses to start on a table its Migrations were not run for, naming the
-// runner.
-func TestTheServiceRefusesToStartOnATableBehindItsMigrations(t *testing.T) {
+// ADR 0098: Check refuses a table its Migrations were not run for, naming what to give app.Manage.
+func TestCheckRefusesATableBehindItsMigrations(t *testing.T) {
 	t.Parallel()
-	pool, err := pgxpool.New(ctx, pgURL(t))
+	pool := pgtest.Open(t)
+	st := pgsession.New(pool)
+	// The refusal is read on a connection of its own: a pool's connection keeps the plan of the
+	// version query, and with a migrations table left in public by another package's tests that
+	// plan would still name public's table after Migrate makes the schema's own.
+	conn, err := pgx.ConnectConfig(ctx, pool.ConnConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Close()
-	st := pgsession.New(pgsession.Options{DB: pool, Table: fmt.Sprintf("t_behind_%d", os.Getpid())})
-	err = st.Service().Start(ctx)
+	err = pgsession.New(conn).Check(ctx)
+	conn.Close(ctx)
 	if err == nil {
-		t.Fatal("the Service started on a database without its table")
+		t.Fatal("Check passed on a database without its table")
 	}
-	for _, want := range []string{`set "pgsession/t_behind_`, "at version 0", "needs version 1", "pgmigrate.Run"} {
+	for _, want := range []string{`set "pgsession/bites_sessions"`, "at version 0", "needs version 1", "app.Manage"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal %q does not say %q", err, want)
 		}
 	}
+	pgtest.Migrate(t, pool, st.Migrations())
+	if err := st.Check(ctx); err != nil {
+		t.Fatalf("Check on a table at its version: %v", err)
+	}
+}
+
+// ADR 0079: the Store is a Component. Given to Manage beside the pool, the app makes the table
+// at start, checks it and sweeps it on the app's clock, with nothing run by hand.
+func TestAStoreGivenToManageBesideItsPoolHasItsTableMadeAndIsSwept(t *testing.T) {
+	t.Parallel()
+	pool := pgtest.Open(t)
+	st := pgsession.NewWith(pool, pgsession.Options{SweepEvery: time.Minute, Log: quiet})
+	clk := bitetest.NewClock()
+	app := bites.New(bites.Options{Clock: clk, Logger: quiet})
+	app.Manage(pool, st)
+	bitetest.New(t, app)
+	// Expired for the app's clock after two minutes, live for the database's for years.
+	if err := st.Save(ctx, "a", []byte("x"), clk.Now().Add(90*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for range 100 {
+		clk.Advance(time.Minute)
+		time.Sleep(20 * time.Millisecond)
+		if count(t, pool, "bites_sessions") == 0 {
+			return
+		}
+	}
+	t.Fatal("the app did not sweep a row that expired on the app's clock")
 }
 
 func TestAStoreErrorIsWrappedWithTheOperation(t *testing.T) {
 	t.Parallel()
-	pool, err := pgxpool.New(ctx, pgURL(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
-	st := pgsession.New(pgsession.Options{DB: pool, Table: "t_sess_never_created"})
-	_, _, err = st.Load(ctx, "x")
+	st := pgsession.New(pgtest.Open(t)) // no table
+	_, _, err := st.Load(ctx, "x")
 	if err == nil || !strings.HasPrefix(err.Error(), "pgsession: load: ") {
 		t.Fatalf("Load on a missing table = %v", err)
 	}
@@ -367,24 +376,22 @@ func TestAStoreErrorIsWrappedWithTheOperation(t *testing.T) {
 	}
 }
 
-func TestNewRefusesABadOptionAndSaysWhatToChange(t *testing.T) {
+func TestNewAndNewWithRefuseABadArgumentAndSayWhatToChange(t *testing.T) {
 	t.Parallel()
-	pool, err := pgxpool.New(ctx, "postgres://u@127.0.0.1:1/none") // lazy: nothing connects
-	if err != nil {
-		t.Fatal(err)
-	}
+	pool := lazyPool()
 	defer pool.Close()
 	for _, c := range []struct {
 		name string
-		o    pgsession.Options
+		make func()
 		want string
 	}{
-		{"a nil pool", pgsession.Options{}, "DB is nil: give the application's *pgxpool.Pool"},
-		{"a table with a dash", pgsession.Options{DB: pool, Table: "my-sessions"}, `Table "my-sessions" is not a plain identifier`},
-		{"a table with a quote", pgsession.Options{DB: pool, Table: `a"; drop table x; --`}, "is not a plain identifier"},
-		{"a table that starts with a digit", pgsession.Options{DB: pool, Table: "1st"}, "is not a plain identifier"},
-		{"a table over 50 bytes", pgsession.Options{DB: pool, Table: strings.Repeat("a", 51)}, "at most 50 bytes"},
-		{"a negative sweep", pgsession.Options{DB: pool, SweepEvery: -time.Second}, "SweepEvery is -1s, which is not a time: give a positive duration, or zero for 10m0s"},
+		{"a nil db", func() { pgsession.New(nil) }, "pgsession.New: db is nil: give the application's pool, the *pg.Pool that pg.Open(url, pg.Options{}) returns"},
+		{"a nil db with options", func() { pgsession.NewWith(nil, pgsession.Options{}) }, "pgsession.NewWith: db is nil"},
+		{"a table with a dash", func() { pgsession.NewWith(pool, pgsession.Options{Table: "my-sessions"}) }, `Table "my-sessions" is not a plain identifier`},
+		{"a table with a quote", func() { pgsession.NewWith(pool, pgsession.Options{Table: `a"; drop table x; --`}) }, "is not a plain identifier"},
+		{"a table that starts with a digit", func() { pgsession.NewWith(pool, pgsession.Options{Table: "1st"}) }, "is not a plain identifier"},
+		{"a table over 50 bytes", func() { pgsession.NewWith(pool, pgsession.Options{Table: strings.Repeat("a", 51)}) }, "at most 50 bytes"},
+		{"a negative sweep", func() { pgsession.NewWith(pool, pgsession.Options{SweepEvery: -time.Second}) }, "SweepEvery is -1s, which is not a time: give a positive duration, or zero for 10m0s"},
 	} {
 		func() {
 			defer func() {
@@ -393,8 +400,8 @@ func TestNewRefusesABadOptionAndSaysWhatToChange(t *testing.T) {
 					t.Errorf("%s: panic = %q; want it to contain %q and the caller's line", c.name, msg, c.want)
 				}
 			}()
-			pgsession.New(c.o)
-			t.Errorf("%s: New did not panic", c.name)
+			c.make()
+			t.Errorf("%s: the constructor did not panic", c.name)
 		}()
 	}
 }
@@ -409,37 +416,34 @@ func (l Login) SessionOwner() string { return l.UserID }
 func TestARevokedOwnerIsSignedOutOnTheNextRequestThroughBites(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, pgsession.Options{})
-	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	app := bites.New(bites.Options{Logger: quiet})
 
-	logins := bites.NewSessions[Login](bites.SessionOptions{Keys: [][]byte{bytes.Repeat([]byte{7}, bites.SessionKeyLen)}, Store: st})
-	app.Provide(logins.Load)
-	app.Public().Post("/login/{user}", func(ctx context.Context, in struct {
+	logins := bites.NewSessions[Login](app, bites.SessionOptions{Keys: []bites.Key{key(7)}, Store: st})
+	app.Public().Post("/login/{user}", func(_ context.Context, in struct {
 		S    bites.Session[Login]
 		User string `path:"user"`
 	}) (bites.NoContent, error) {
-		c, err := in.S.Renew(ctx, Login{UserID: in.User})
-		return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
+		in.S.Set(Login{UserID: in.User})
+		return bites.NoContent{}, nil
 	})
 	app.Public().Get("/me", func(_ context.Context, in struct{ S bites.Session[Login] }) (string, error) {
-		if in.S.IsNew() {
-			return "anonymous", nil
+		if v, ok := in.S.Get(); ok {
+			return v.UserID, nil
 		}
-		return in.S.Value.UserID, nil
+		return "anonymous", nil
 	})
 	srv := bitetest.New(t, app)
-	login := func(user string) string {
-		sc := srv.Do(bitetest.Request{Method: "POST", Target: "/login/" + user}).Get("set-cookie")
-		return strings.SplitN(sc, ";", 2)[0]
+	login := func(user string) *bitetest.Client { // a browser of its own
+		c := srv.Fresh()
+		c.Post("/login/"+user, nil).Expect(204)
+		return c
 	}
-	me := func(cookie string) string {
-		r := srv.Do(bitetest.Request{Method: "GET", Target: "/me", Header: map[string][]string{"Cookie": {cookie}}})
-		return strings.Trim(r.Text(), `"`)
-	}
+	me := func(c *bitetest.Client) string { return strings.Trim(c.Get("/me").Expect(200).Text(), `"`) }
 	laptop, phone, budi := login("ana"), login("ana"), login("budi")
 	if me(laptop) != "ana" || me(phone) != "ana" || me(budi) != "budi" {
 		t.Fatal("the sessions were not kept in Postgres")
 	}
-	if n := count(t, pool, tableName(st)); n != 3 {
+	if n := count(t, pool, "bites_sessions"); n != 3 {
 		t.Fatalf("%d rows; want 3", n)
 	}
 	n, err := logins.RevokeOwner(ctx, "ana")
@@ -463,15 +467,14 @@ func TestTheStoreKeepsTheContractOfEverySessionStoreAndOwnerSessionStore(t *test
 	bitetest.TestOwnerSessionStore(t, newOwned)
 }
 
-// appCtx returns a ctx that bites.Now reads as clk: the ctx of a Service's Start in an app on a
+// appCtx returns a ctx that bites.Now reads as clk: the ctx of a Worker in an app on a
 // bitetest.Clock, which is what the sweep runs under.
 func appCtx(t *testing.T) (context.Context, *bitetest.Clock) {
 	t.Helper()
 	clk := bitetest.NewClock()
 	got := make(chan context.Context, 1)
 	app := bites.New(bites.Options{Clock: clk})
-
-	app.Manage(bites.Service{Name: "clock", Start: func(c context.Context) error { got <- c; return nil }})
+	app.Manage(bites.Worker("clock", func(c context.Context) error { got <- c; <-c.Done(); return nil }))
 	bitetest.New(t, app)
 	select {
 	case c := <-got:
@@ -505,28 +508,6 @@ func TestExpiryIsJudgedOnTheAppClockNotPostgresClock(t *testing.T) {
 	if n, err := st.Sweep(actx); err != nil || n != 1 {
 		t.Fatalf("Sweep = %d, %v; want the expired row deleted on the app's clock", n, err)
 	}
-}
-
-func TestTheServiceSweepsOnTheAppClock(t *testing.T) {
-	t.Parallel()
-	st, pool := newStore(t, pgsession.Options{SweepEvery: time.Minute})
-	clk := bitetest.NewClock()
-	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
-
-	app.Manage(st.Service())
-	bitetest.New(t, app)
-	// Expired for the app's clock after two minutes, live for the database's for years.
-	if err := st.Save(ctx, "a", []byte("x"), clk.Now().Add(90*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	for range 100 {
-		clk.Advance(time.Minute)
-		time.Sleep(20 * time.Millisecond)
-		if count(t, pool, tableName(st)) == 0 {
-			return
-		}
-	}
-	t.Fatal("the Service did not sweep a row that expired on the app's clock")
 }
 
 func TestAStoreBoundToATransactionHoldsTheSessionChangesUntilItCommits(t *testing.T) {
@@ -617,11 +598,11 @@ func TestACallOnAStoreBoundToAnEndedTransactionIsTheWrappedPgxErrorAndNeverFalls
 func TestAStoreCanBeBoundToAConnectionInsteadOfATransaction(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, pgsession.Options{})
-	conn, err := pool.Acquire(ctx)
+	conn, err := pgx.ConnectConfig(ctx, pool.ConnConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Release()
+	defer conn.Close(ctx)
 	bound := st.On(conn)
 	if err := bound.Save(ctx, "a", []byte("x"), time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
@@ -647,21 +628,21 @@ func TestOnRefusesANilDBAndSaysWhatToGive(t *testing.T) {
 func TestAPasswordChangeEndsTheSessionsOnlyWhenItsTransactionCommitsAndTheCallerStaysSignedIn(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, pgsession.Options{})
-	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	app := bites.New(bites.Options{Logger: quiet})
 
-	logins := bites.NewSessions[Login](bites.SessionOptions{Keys: [][]byte{bytes.Repeat([]byte{7}, bites.SessionKeyLen)}, Store: st})
-	app.Provide(logins.Load)
-	app.Public().Post("/login/{user}", func(ctx context.Context, in struct {
+	bites.NewSessions[Login](app, bites.SessionOptions{Keys: []bites.Key{key(7)}, Store: st})
+	app.Public().Post("/login/{user}", func(_ context.Context, in struct {
 		S    bites.Session[Login]
 		User string `path:"user"`
 	}) (bites.NoContent, error) {
-		c, err := in.S.Renew(ctx, Login{UserID: in.User})
-		return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
+		in.S.Set(Login{UserID: in.User})
+		return bites.NoContent{}, nil
 	})
 	app.Public().Post("/password/{outcome}", func(ctx context.Context, in struct {
 		S       bites.Session[Login]
 		Outcome string `path:"outcome"`
 	}) (bites.NoContent, error) {
+		login, _ := in.S.Get()
 		tx, err := pool.Begin(ctx)
 		if err != nil {
 			return bites.NoContent{}, err
@@ -669,7 +650,7 @@ func TestAPasswordChangeEndsTheSessionsOnlyWhenItsTransactionCommitsAndTheCaller
 		defer tx.Rollback(ctx)
 		// every session of the owner ends in the transaction, this one too: the caller is signed in
 		// again with a new session once the transaction has committed
-		if _, err := st.On(tx).DeleteOwner(ctx, in.S.Value.UserID, ""); err != nil {
+		if _, err := st.On(tx).DeleteOwner(ctx, login.UserID, ""); err != nil {
 			return bites.NoContent{}, err
 		}
 		if in.Outcome != "commit" {
@@ -678,56 +659,52 @@ func TestAPasswordChangeEndsTheSessionsOnlyWhenItsTransactionCommitsAndTheCaller
 		if err := tx.Commit(ctx); err != nil {
 			return bites.NoContent{}, err
 		}
-		c, err := in.S.Renew(ctx, in.S.Value)
-		return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
+		in.S.Set(login)
+		return bites.NoContent{}, nil
 	})
 	app.Public().Get("/me", func(_ context.Context, in struct{ S bites.Session[Login] }) (string, error) {
-		if in.S.IsNew() {
-			return "anonymous", nil
+		if v, ok := in.S.Get(); ok {
+			return v.UserID, nil
 		}
-		return in.S.Value.UserID, nil
+		return "anonymous", nil
 	})
 	srv := bitetest.New(t, app)
-	login := func() string {
-		sc := srv.Do(bitetest.Request{Method: "POST", Target: "/login/ana"}).Get("set-cookie")
-		return strings.SplitN(sc, ";", 2)[0]
+	login := func() *bitetest.Client {
+		c := srv.Fresh()
+		c.Post("/login/ana", nil).Expect(204)
+		return c
 	}
-	do := func(method, target, cookie string) (string, string) {
-		r := srv.Do(bitetest.Request{Method: method, Target: target, Header: map[string][]string{"Cookie": {cookie}}})
-		return strings.Trim(r.Text(), `"`), strings.SplitN(r.Get("set-cookie"), ";", 2)[0]
-	}
+	me := func(c *bitetest.Client) string { return strings.Trim(c.Get("/me").Expect(200).Text(), `"`) }
 	laptop, phone := login(), login()
-	do("POST", "/password/rollback", laptop)
-	if got, _ := do("GET", "/me", phone); got != "ana" {
+	laptop.Post("/password/rollback", nil).Expect(204)
+	if me(phone) != "ana" {
 		t.Fatal("the other session ended although the transaction rolled back")
 	}
-	if got, _ := do("GET", "/me", laptop); got != "ana" {
+	if me(laptop) != "ana" {
 		t.Fatal("the session ended although the transaction rolled back")
 	}
-	_, fresh := do("POST", "/password/commit", laptop)
-	if got, _ := do("GET", "/me", phone); got != "anonymous" {
+	laptop.Post("/password/commit", nil).Expect(204) // the client keeps the new cookie
+	if me(phone) != "anonymous" {
 		t.Fatal("the other session survived a committed transaction")
 	}
-	if got, _ := do("GET", "/me", laptop); got != "anonymous" {
-		t.Fatal("the old session of the caller survived a committed transaction")
+	if me(laptop) != "ana" {
+		t.Fatal("the caller is not signed in with the new session")
 	}
-	if got, _ := do("GET", "/me", fresh); got != "ana" {
-		t.Fatalf("the caller is not signed in with the new session: %q", got)
+	if n := count(t, pool, "bites_sessions"); n != 1 {
+		t.Fatalf("%d rows after the commit; want only the caller's new session", n)
 	}
 }
 
-func TestTheServiceIsNamedByItsTableSoTwoTablesRegisterAndTwoStoresOfOneTableShareAName(t *testing.T) {
-	pool, err := pgxpool.New(ctx, "postgres://u@127.0.0.1:1/none")
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestTheStoreIsNamedByItsTableSoTwoTablesAreTwoComponents(t *testing.T) {
+	t.Parallel()
+	pool := lazyPool()
 	defer pool.Close()
-	if got := pgsession.New(pgsession.Options{DB: pool}).Service().Name; got != "pgsession/bites_sessions" {
-		t.Fatalf("the default table's Service is named %q", got)
+	if got := pgsession.New(pool).Name(); got != "pgsession/bites_sessions" {
+		t.Fatalf("the default table's Store is named %q", got)
 	}
-	a := pgsession.New(pgsession.Options{DB: pool, Table: "t_a"}).Service().Name
-	b := pgsession.New(pgsession.Options{DB: pool, Table: "t_b"}).Service().Name
+	a := pgsession.NewWith(pool, pgsession.Options{Table: "t_a"}).Name()
+	b := pgsession.NewWith(pool, pgsession.Options{Table: "t_b"}).Name()
 	if a != "pgsession/t_a" || b != "pgsession/t_b" {
-		t.Fatalf("Services are named %q and %q, want pgsession/t_a and pgsession/t_b", a, b)
+		t.Fatalf("Stores are named %q and %q, want pgsession/t_a and pgsession/t_b", a, b)
 	}
 }

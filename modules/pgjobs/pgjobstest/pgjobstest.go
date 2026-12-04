@@ -1,11 +1,13 @@
 // Package pgjobstest is how a test of an application reads and runs the jobs its handlers
 // enqueued, on the real tables of a pgjobs.Queue (ADR 0095). There is one way: the test gives the
-// Queue a bitetest.Clock and a table of its own, sends a request, reads what was enqueued with
+// Queue a bitetest.Clock and a pool of its own (pgtest.Open), sends a request, reads what was enqueued with
 // Enqueued, runs the due jobs with RunDue and looks at what they did. There is no in-memory queue
 // to stand in for the tables, since a second implementation of the claim, the lease and the unique
 // key would be a second thing to keep true.
 //
-//	jobs := pgjobs.New(pgjobs.Options{DB: pool, Table: "t_signup_jobs", Clock: clk})
+//	pool := pgtest.Open(t)
+//	jobs := pgjobs.NewWith(pool, pgjobs.Options{Clock: clk})
+//	pgtest.Migrate(t, pool, jobs.Migrations())
 //	welcome := jobs.Kind("welcome-mail", sendWelcome)
 //	// ... send POST /signup through bitetest ...
 //	got := pgjobstest.Enqueued(t, jobs, welcome) // one entry, with its typed Args

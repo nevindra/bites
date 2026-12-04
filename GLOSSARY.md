@@ -126,7 +126,7 @@ The writer a Stream's function receives. It buffers up to 64 KiB, sends a chunk 
 _Avoid_: response writer, ResponseWriter
 
 **Events**:
-The one Server-Sent Events response, `Events[T]`: a Stream that is live by construction, whose events carry a value of one type `T`, written as JSON by an encoder compiled at Registration. Its function `Send` sends values through an EventSender (`Send(v)`, `SendEvent(Event{ID, Name, Retry}, v)`, `Comment`), a stream of text is an `Events[string]`, and the API document states `T` as the data of each event ([ADR 0030](docs/adr/0030-streaming-is-a-return-type.md)).
+The one Server-Sent Events response, `Events[T]`: a Stream that is live by construction, whose events carry a value of one type `T`, written as JSON by an encoder compiled at Registration. Its function `Run` sends values through an EventSender (`Send(v)`, `SendEvent(Event{ID, Name, Retry}, v)`, `Comment`), a stream of text is an `Events[string]`, and the API document states `T` as the data of each event ([ADR 0030](docs/adr/0030-streaming-is-a-return-type.md)).
 _Avoid_: SSE as the name of a type (the protocol is Server-Sent Events, the type is Events; the `SSE` type and its `EventWriter` were removed), typed SSE, JSON stream, event stream handler
 
 **Event reader**:
@@ -186,11 +186,11 @@ The file Static answers for a browser navigation that names no file, so a single
 _Avoid_: catch-all, SPA mode, history fallback
 
 **Registration**:
-The moment the routes and their typed handlers are compiled and their types checked against their patterns: `App.Check`, which `ListenAndServe`, `Serve` and `bitetest.Start` call. A route method only records the route and its line ([ADR 0007](docs/adr/0007-mistakes-are-refused-at-registration.md)).
+The moment the routes and their typed handlers are compiled and their types checked against their patterns: `App.Check`, which `ListenAndServe`, `Serve` and `bitetest.New` call. A route method only records the route and its line ([ADR 0007](docs/adr/0007-mistakes-are-refused-at-registration.md)).
 _Avoid_: mounting, binding
 
 **Check**:
-`App.Check() error`: Registration, run once for the whole app. It compiles every route with every option of its scopes, judges the Components against each other (one Migrator), and returns `RegistrationErrors`, every mistake at once, each with its line; nil when there is none. Anything added after it panics. Not `pg.Check` (Check of declarations), and not a Component's `Check` method, which runs at start against the world ([ADR 0007](docs/adr/0007-mistakes-are-refused-at-registration.md)).
+`App.Check() error`: Registration, run once for the whole app. It compiles every route with every option of its scopes, judges the Components against each other (one Migrator), and returns `RegistrationErrors`, every mistake at once, each with its line; nil when there is none. Anything added after it panics. Not `pg.Pool.Check` (Check of declarations), and not a Component's `Check` method, which runs at start against the world ([ADR 0007](docs/adr/0007-mistakes-are-refused-at-registration.md)).
 _Avoid_: build, compile (for the call), validate, freeze
 
 **Refusal**:
@@ -354,11 +354,11 @@ The route option, `Returns[T]()`, that declares one type a handler returning an 
 _Avoid_: Produces, response map
 
 **Slow path**:
-A route served by a plain `http.Handler` through `stdhttp.Mount`, whose request builds `net/http` objects and so is outside the allocation budget of ADR 0003.
+A route served by a plain `http.Handler` through `stdhttp.Handle`, whose request builds `net/http` objects and so is outside the allocation budget of ADR 0003.
 _Avoid_: compatibility mode, adapter, legacy handler
 
 **Mount**:
-Serving a plain `http.Handler` on a route with `stdhttp.Mount`, one typed route a method, as the slow path.
+Serving a plain `http.Handler` on a route with `stdhttp.Handle`, one typed route a method, as the slow path.
 _Avoid_: bridge, adapter, wrap
 
 **Module**:
@@ -434,7 +434,7 @@ A name registered with `queue.Kind` (a generic method of the Job queue) with the
 _Avoid_: job type, handler name, task name, event, domain event, listener (a reaction to a change is one Job kind, enqueued in the change's transaction, [ADR 0112](docs/adr/0112-a-domain-event-is-a-function-that-enqueues-in-the-changes-transaction-and-the-framework-has-no-event-bus.md))
 
 **Job queue**:
-A `pgjobs.Queue`: the Job kinds registered on one table, `Enqueue`, the Worker that runs the Jobs and the schedules of their kinds (`queue.Worker()`, a `bites.Service`), and what an operator reads and changes. An application has one (`pgjobs.New`), in every role that enqueues or runs a Job; only the roles that run them add its Worker. It was a `Client` until the API redesign of 2026-12-03.
+A `pgjobs.Queue`: the Job kinds registered on one table, `Enqueue`, the Job worker that runs the Jobs and the schedules of their kinds (`queue.Worker()`, a `*pgjobs.Worker`), and what an operator reads and changes. It is a Component that brings its tables and checks them. An application has one (`pgjobs.New(db)`, `NewWith(db, Options)` for the knobs), in every role that enqueues or runs a Job; only the roles that run them give `Manage` its Worker. It was a `Client` until the API redesign of 2026-12-03.
 _Avoid_: client, channel, topic, pool, broker (that carries Topics)
 
 **Named queue**:
@@ -546,11 +546,11 @@ _Avoid_: migration group, schema (for the set), plan
 ## Database
 
 **Declaration**:
-A statement of the `pg` module made once at package level, `pg.NewQuery[T]`, `pg.NewStatement`, `pg.NewTable[T]`, `pg.NewFeed[T]`, `pg.NewPage[T]` or their sorted forms, recording the line that made it, which `pg.Check` prepares against the database and every error of the statement names.
+A statement of the `pg` module made once at package level, `pg.NewQuery[T]`, `pg.NewStatement`, `pg.NewTable[T]`, `pg.NewFeed[T]`, `pg.NewPage[T]` or their sorted forms, recording the line that made it, which `pg.Pool.Check` prepares against the database and every error of the statement names.
 _Avoid_: raw query, inline SQL, ORM, model, repository (for the declaration), query builder
 
 **Check (of declarations)**:
-`pg.Check`: every Declaration prepared against the live database (Postgres's parse and describe, nothing read or written) and held to its Go type, with one error listing each that does not fit; run in `main` before the app starts and in a test with `pgtest.Check`.
+`pg.Pool.Check`: every Declaration prepared against the live database (Postgres's parse and describe, nothing read or written) and held to its Go type, with one error listing each that does not fit; the app runs it when it starts the `pg.Pool` given to `app.Manage`, and a test runs `pgtest.Check`.
 _Avoid_: schema validation, introspection, dry run
 
 **Row type**:
@@ -592,19 +592,19 @@ _Avoid_: fixture, fake, builder, generator
 ## Configuration
 
 **Setting**:
-One value an application reads at start-up from outside its code (a listen address, a pool size, a key): a field of the struct given to `config.Load`, with a canonical key such as `db.pool_max` that an origin finds it by ([ADR 0080](docs/adr/0080-configuration-is-a-module-that-fills-a-typed-struct-from-flags-environment-and-files.md)).
-_Avoid_: option (for a setting; an Option is what is given to `Load`), parameter, env var (for the setting itself)
+One value an application reads at start-up from outside its code (a listen address, a pool size, a key): a field of the struct given to `config.Load`, named by its `env` or `flag` tag and read from an origin ([ADR 0080](docs/adr/0080-configuration-is-a-module-that-fills-a-typed-struct-from-flags-environment-and-files.md)).
+_Avoid_: option (for a setting; the `bites.Options` struct is the app's own), parameter, env var (for the setting itself)
 
 **Origin**:
-Where a setting is read from: a flag, the environment, a dotenv file, a file or its default, tried in that order, the first that has it winning. The log and the error name the origin of each value.
+Where a setting is read from: a flag, the environment, a file given as a `config.File` or its `default` tag, tried in that order (the files with the last one given first), the first that has it winning. The error names the origin of each wrong value.
 _Avoid_: source (a source tag is already the word for where a value of a request comes from), provider (a Provider is another thing)
 
 **Dotenv file**:
-A file of `NAME=value` lines read with `config.EnvFile` as an environment of its own: the variables under the prefix of `Env` are settings, named as in the process's environment, which wins over the file for a setting both have. Its syntax is a subset that refuses what it does not read, with the line number, and it expands no variable ([ADR 0080](docs/adr/0080-configuration-is-a-module-that-fills-a-typed-struct-from-flags-environment-and-files.md)).
-_Avoid_: env file (the Go name is `EnvFile`, the thing is a dotenv file), .env (a name, not the concept), environment file
+A file of `NAME=value` lines given to `config.Load` as a `config.File` (a `FS` and a name such as `.env`) and read as an environment of its own: the variables the `env` tags name are settings, and the real environment wins over the file for a setting both have. Its syntax is a subset that refuses what it does not read, with the line number, and it expands no variable ([ADR 0080](docs/adr/0080-configuration-is-a-module-that-fills-a-typed-struct-from-flags-environment-and-files.md)).
+_Avoid_: env file (the thing is a dotenv file), .env (a name, not the concept), environment file
 
 **Secret**:
-A setting of type `config.Secret`, whose text prints as `[redacted]` everywhere and is reached only by `Reveal()`. It has no flag, and may be read from a file named by the variable with the suffix `_FILE`.
+A setting of type `config.Secret`, which is `bites.Secret`: its text prints as `[secret]` everywhere and is reached only by `Reveal()`. It has no flag, and it is read from the environment, from a dotenv file or from a JSON or YAML file like any text setting; a `NAME_FILE` variable naming a path is refused.
 _Avoid_: credential (for the type), sensitive string, password
 
 ## Specs
@@ -672,7 +672,7 @@ The engine's one epoll instance and goroutine where idle connections park, besid
 _Avoid_: event loop, reactor, netpoller (the Go runtime's own)
 
 **Verification function**:
-The application's function an auth Provider calls with the credential it parsed; it returns the value the credential stands for, or an error wrapping `ErrInvalidCredentials` for a credential that is not good ([ADR 0054](docs/adr/0054-auth-providers-parse-the-credential-and-the-application-verifies-it.md)).
+The application's function a Provider calls with the credential the framework read (a `BearerCredential`, a `BasicCredential` or an `APIKeyCredential`); it returns the value the credential stands for, or an error that is a `StatusError` (`Unauthorized`) for a credential that is not good ([ADR 0054](docs/adr/0054-auth-providers-parse-the-credential-and-the-application-verifies-it.md)).
 _Avoid_: authenticator, validator, strategy
 
 **Challenge**:
@@ -684,8 +684,8 @@ A value of the application's type kept for a browser across requests, sealed in 
 _Avoid_: session for a WebSocket's value (that is `Inbox`), session bag, flash
 
 **Signer**:
-The holder of the keys that signs a URL with an expiry (`Signer.Sign`, or `Signer.SignURL` for a typed route) and checks one before the Input is decoded (the route option `SignedBy`): a link that must not be forged or kept past its time, never one that works once ([ADR 0101](docs/adr/0101-a-signed-url-carries-an-expiry-and-a-signature-and-is-checked-before-the-input-is-decoded.md)).
-_Avoid_: signed route, presigned URL, token URL, Verifier (that is the function given to an auth Provider)
+The holder of the keys that signs a URL with an expiry (`Signer.SignURL`, for a typed route) and, given to the policy `SignedURL`, checks one before the Input is decoded: a link that must not be forged or kept past its time, never one that works once ([ADR 0101](docs/adr/0101-a-signed-url-carries-an-expiry-and-a-signature-and-is-checked-before-the-input-is-decoded.md)).
+_Avoid_: signed route, presigned URL, token URL, Verifier (that is the value a Provider of a token calls)
 
 **Sealer**:
 The holder of the keys that seals a value of the application's type for one purpose (`Sealer.Seal`) and opens it (`Sealer.Open`): a secret or tamper-evident value kept outside a session, such as a token in a URL, a refresh token in a column or a cookie of its own, as one base64url string with an optional expiry ([ADR 0108](docs/adr/0108-an-application-secret-is-sealed-with-aes-gcm-for-one-purpose-and-opened-with-any-key-it-has.md)).
@@ -696,7 +696,7 @@ The short name of what a sealed value is for, given to `NewSealer`; a value seal
 _Avoid_: context, scope, salt, audience
 
 **Verifier**:
-The value of `modules/jwt` whose `Verify` method checks a token's algorithm, signature and claims and decodes the claims into the application's type; it is the verification function given to `BearerAuth` ([ADR 0062](docs/adr/0062-jwt-verification-is-a-module-whose-key-fixes-the-algorithm.md)).
+The value of `modules/jwt` whose `Verify` method checks a token's algorithm, signature and claims and decodes the claims into the application's type; a Provider that asks for a `BearerCredential` calls it with the token ([ADR 0062](docs/adr/0062-jwt-verification-is-a-module-whose-key-fixes-the-algorithm.md)).
 _Avoid_: token parser, validator (a token that fails is an invalid credential, not invalid input)
 
 **Key source**:
@@ -704,11 +704,11 @@ What finds the key a token names by `kid`: a fixed set (`jwt.Keys`) or a fetched
 _Avoid_: keyring, keystore
 
 **Security scheme**:
-The kind of credential the API document says a route needs (`bearerAuth`, `basicAuth`, `apiKeyAuth`, `cookieAuth.sid`, `mutualTLS`), read at Registration from the auth Providers the route runs; a Provider the application wrote states its own with a `SecurityScheme` given to `CustomAuth` ([ADR 0069](docs/adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)).
+The kind of credential the API document says a route needs (`bearerAuth`, `basicAuth`, `apiKeyAuth`, `cookieAuth.sid`, `mutualTLS`), read at Registration from the credential types the route's Providers and policies ask for and from the policies `APIKey` and `BearerToken`; a Provider that reads a credential from a `Request` by hand states none ([ADR 0069](docs/adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)).
 _Avoid_: auth type, security definition (OpenAPI 2's word)
 
 **Auth Provider**:
-A Provider the framework knows reads a credential, because `BearerAuth`, `BasicAuth`, `APIKeyAuth`, `CustomAuth` or `AnyAuth` made it, typed `AuthProvider[T, D]`, which nothing else can make: the API document states its scheme, `AnyAuth` can offer it among others, and an `Opt` field can make it optional ([ADR 0069](docs/adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)).
+A Provider that asks for a credential type in its dependencies, so the framework reads the credential, answers a missing one with a 401 that wraps `ErrNoCredential` and a malformed one with a 400, states the scheme in the API document, and `AnyOf` can offer it among others; an `Opt` field makes it optional ([ADR 0069](docs/adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)).
 _Avoid_: authenticator, auth middleware, guard
 
 **Optional credential**:
@@ -771,12 +771,12 @@ _Avoid_: real IP middleware, proxy headers, proxy depth, trusted hops
 `Request.PublicHost`: the host, with its port, that the client asked for: the `X-Forwarded-Host` a trusted proxy wrote when the app says its proxies write it (`ForwardedHost`), the `Host` header otherwise. The `Host` header itself is what this hop was sent. With the public prefix (`Request.PublicPrefix`, the path a proxy strips, from `X-Forwarded-Prefix` under `ForwardedPrefix`) and the scheme it makes `Request.PublicURL` ([ADR 0025](docs/adr/0025-no-proxy-is-trusted-by-default.md)).
 _Avoid_: external host, real host, base path (for the prefix)
 
-**Client (of a Server)**:
-`bitetest.Client`, made by `Server.Client` or `bitetest.ActingAs`: a browser of a test Server that keeps the cookies the app sets, sends them back by a browser's rules and follows redirects when the Request says `Follow` ([ADR 0027](docs/adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)). Not the outbound `httpclient` module, and not a Client address.
+**Client (of a test app)**:
+`bitetest.Client`, made by `bitetest.New(t, app)`, `Client.Fresh`, `Client.WithHeader` or `bitetest.ActingAs`: a browser of the app a test started that keeps the cookies the app sets, sends them back by a browser's rules and follows redirects when the Request says `Follow` ([ADR 0027](docs/adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)). Not the outbound `httpclient` module, and not a Client address.
 _Avoid_: cookie jar (for the type), test browser, session helper
 
 **Acting as**:
-`bitetest.ActingAs(srv, sessions, value)`: a Client signed in as `value` with no sign-in request, by saving the session the sign-in handler would save, through the application's own `Sessions`, so every Provider and Policy still runs ([ADR 0027](docs/adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)). It is a function of `bitetest` and nothing in the core turns a Policy off for it.
+`bitetest.ActingAs(c, sessions, value)`: a Client signed in as `value` with no sign-in request, by saving the session the sign-in handler would save, through the application's own `Sessions`, so every Provider and Policy still runs ([ADR 0027](docs/adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)). It is a function of `bitetest` and nothing in the core turns a Policy off for it.
 _Avoid_: login helper, force login, impersonate, test user, auth bypass
 
 **Client address**:
@@ -826,7 +826,7 @@ The time `cache.StaleFor` keeps an entry after its ttl: a caller that finds it g
 _Avoid_: grace, soft ttl, stale-while-revalidate (that is the name of the technique)
 
 **Exclusive**:
-`cache.Exclusive(wait)`, the option that makes a `Remember` run its function only under the key's lock in the Store, so once at a time across instances; an instance that finds it held waits up to `wait` for the value and otherwise gets `ErrLocked`, never a run of its own.
+`cache.Exclusive()`, the option that makes a `Remember` run its function only under the key's lock in the Store, so once at a time across instances; an instance that finds it held waits, for as long as its context lasts, for the value, never running the function beside the holder's.
 _Avoid_: distributed single flight, global lock, stampede lock
 
 **Cache lock**:
@@ -861,16 +861,24 @@ _Avoid_: secret key, signing key (the Signer's, the Sealer's and the sessions' k
 
 **Policy constructors**:
 `Allow` (a function of the application's), `Authenticated[T]` (the Provider of `T` answers), `APIKey` and `BearerToken` (one shared secret), `SignedURL` (a link a `Signer` signed) and `AnyOf` (the first that finds its credential and allows): the only ways to make a `Policy` ([ADR 0102](docs/adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md), [ADR 0101](docs/adr/0101-a-signed-url-carries-an-expiry-and-a-signature-and-is-checked-before-the-input-is-decoded.md)).
-_Avoid_: guard, filter, authorizer, SignedBy (the route option it replaced)
+_Avoid_: guard, filter, authorizer, a route option that checks a policy (the policy is given to `Require`)
 
 **SendOnly**:
 `bites.SendOnly`, an `Inbox[struct{}]`: what the handler of a WebSocket the client only listens on returns, `return bites.SendOnly{}, topic.Subscribe(key, s)`. It has no `OnMessage`, so a message from the client closes the socket with 1003 and the reason `this socket takes no messages`.
 _Avoid_: `Inbox[struct{}]` written out, a no-op `OnMessage` to ignore the client, listen-only
 
 **Pool**:
-`pg.Pool`, the database of an application: a `pg.DB` that is also a Component made by `pg.Open(url, o)`. Given to `app.Manage`, it applies the migration Sets (it is the app's Migrator), connects and prepares every Declaration in its `Check`, feeds readiness with `Ready` and closes after the drain. It replaces the `*pgxpool.Pool` of `pg.Open`, `pg.Service` and `pg.Check` ([ADR 0099](docs/adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md)).
+`pg.Pool`, the database of an application: a `pg.DB` that is also a Component made by `pg.Open(url, o)`. Given to `app.Manage`, it applies the migration Sets (it is the app's Migrator), connects and prepares every Declaration in its `Check`, feeds readiness with `Ready` and closes after the drain ([ADR 0099](docs/adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md)).
 _Avoid_: connection pool in prose about the Pool of bites (pgx's own pool is inside it), `pg.Service`, a `pg.Check` call in `main`
 
 **FeedQuery**:
 `pg.FeedQuery`, the paging parameters of a Feed as the query struct a client sends (`after`, `limit`), with their rules as tags, embedded in an Input and given to `Fetch` whole; `pg.PageQuery` is the same for a Page (`offset`, `limit`).
 _Avoid_: `pg.Limit` and `pg.Offset` as types, passing the cursor and the limit to `Fetch` apart
+
+**Job worker**:
+`pgjobs.Worker`, the Component `queue.Worker()` returns: its `Run` claims the due Jobs of the Job queue, extends their leases, takes back the ones whose lease ran out and runs the schedules of the Job kinds, until the app stops it; then it waits `Options.StopWait` for the running Jobs and puts back the ones it could not wait for. Giving `Manage` the Job queue and not its Job worker migrates the tables and runs nothing.
+_Avoid_: Worker alone for it (a `bites.Worker` is a Task that runs one function), service, consumer, runner
+
+**TryLock**:
+`cache.Cache.TryLock(ctx, key, ttl)`: take a lock if no one holds it and otherwise return `ErrLocked` at once; `Cache.Lock` is the same lock that waits until it holds it or its context ends (the shapes of `sync.Mutex.TryLock` and `Lock`). There is no wait argument: the wait is the context's.
+_Avoid_: lock with a zero wait, `wait`, `block` (Laravel's), non-blocking lock

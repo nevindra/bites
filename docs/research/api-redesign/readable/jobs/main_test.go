@@ -38,8 +38,10 @@ func testDeps(db pg.DB, mail EmailSender) (Deps, *pgjobs.Queue) {
 	}, queue
 }
 
+// The web role registers over a real pool: pgjobs.New refuses a nil DB at the call (decided in
+// wave 3: the program had passed nil to register without a database).
 func TestTheWebRoleRegisters(t *testing.T) {
-	d, _ := testDeps(nil, &fakeSender{})
+	d, _ := testDeps(pgtest.Open(t), &fakeSender{})
 	bitetest.New(t, newApp(d))
 }
 
@@ -68,7 +70,7 @@ func TestAnOrderIsStoredAndItsConfirmationIsSentOnce(t *testing.T) {
 }
 
 func TestMoreThan50LinesIsA400NamingBodyItems(t *testing.T) {
-	d, _ := testDeps(nil, &fakeSender{})
+	d, _ := testDeps(pgtest.Open(t), &fakeSender{})
 	c := bitetest.New(t, newApp(d))
 	items := make([]map[string]any, 51)
 	for i := range items {

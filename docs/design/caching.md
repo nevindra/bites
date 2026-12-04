@@ -15,11 +15,12 @@ c.Remember(ctx, key, ttl, fn)                T inferred from fn
   miss: one run per key in this process      the others wait, each decodes its own copy
     run on WithoutCancel(ctx), ComputeTimeout
     Store.Get again, then fn, then Store.Set
-    with Exclusive(wait): fn only under the key's lock (ttl ComputeTimeout);
-      lock held elsewhere: read the Store until the value is there or wait ends (ErrLocked)
+    with Exclusive(): fn only under the key's lock (ttl ComputeTimeout);
+      lock held elsewhere: read the Store until the value is there, or the caller's ctx ends
   Store: Memory | pgcache (a row a key) | rediscache (a hash a key, one script a change)
 
-c.Lock(ctx, key, ttl, wait)   Store.Add of a random token; polls until wait
+c.Lock(ctx, key, ttl)         Store.Add of a random token; polls until it holds it or ctx ends
+c.TryLock(ctx, key, ttl)      the same Add once; ErrLocked when held
 l.Extend(ctx, ttl)            Store.ExtendIf of the token; ErrLockLost when it ended or is another's
 l.Release(ctx)                Store.DeleteIf of the token; ErrLockLost when it was no longer ours
 ```

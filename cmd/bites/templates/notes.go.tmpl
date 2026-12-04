@@ -29,9 +29,9 @@ type Title string
 // Text is a note's body, at most 10,000 characters.
 type Text string
 
-// The statements of the notes, declared once at package level: pg.Check prepares every one
-// against the database when the app starts and in TestEveryStatementFitsTheDatabase, so a
-// misspelled column fails there, with its line, and never in a request.
+// The statements of the notes, declared once at package level: the pool prepares every one against
+// the database when the app starts, and pgtest.Check does in TestEveryStatementFitsTheDatabase, so
+// a misspelled column fails there, with its line, and never in a request.
 var (
 	notesTable = pg.NewTable[Note]("notes")
 [[- if .Auth]]
@@ -77,22 +77,21 @@ func (h *Notes) Create(ctx context.Context, in CreateNote) (bites.Created[Note],
 	return bites.Created[Note]{Body: n, Location: h.show.URL(GetNote{ID: n.ID})}, nil
 }
 
-// ListNotes is the Input of a page of notes: ?after= is the next cursor of the page before, and
-// ?limit= is 1 to 200.
+// ListNotes is the Input of a page of notes: pg.FeedQuery reads ?after=, the next cursor of the
+// page before, and ?limit=, 1 to 100 and 50 when absent.
 type ListNotes struct {
 [[- if .Auth]]
-	User  User
+	User User
 [[- end]]
-	After bites.Opt[pg.Cursor] `query:"after" validate:"min=1,max=1024" pattern:"^[A-Za-z0-9_-]+$"`
-	Limit pg.Limit             `query:"limit" validate:"min=1,max=200" default:"50"`
+	pg.FeedQuery
 }
 
 // List answers a page of notes, newest first, and the cursor of the next page, absent on the last.
 func (h *Notes) List(ctx context.Context, in ListNotes) (pg.FeedPage[Note], error) {
 [[- if .Auth]]
-	return notesOf.Fetch(ctx, h.db, in.After, in.Limit, in.User.ID)
+	return notesOf.Fetch(ctx, h.db, in.FeedQuery, in.User.ID)
 [[- else]]
-	return allNotes.Fetch(ctx, h.db, in.After, in.Limit)
+	return allNotes.Fetch(ctx, h.db, in.FeedQuery)
 [[- end]]
 }
 
@@ -127,13 +126,8 @@ type DeleteNote struct {
 	ID   int64 `path:"id"`
 }
 
+// Delete removes a note; ExecOne answers a 404 when no row was deleted, so a second DELETE of the
+// same note, and a note of another user, are a 404.
 func (h *Notes) Delete(ctx context.Context, in DeleteNote) (bites.NoContent, error) {
-	n, err := deleteNote.Exec(ctx, h.db, in.ID[[if .Auth]], in.User.ID[[end]])
-	if err != nil {
-		return bites.NoContent{}, err
-	}
-	if n == 0 {
-		return bites.NoContent{}, bites.NotFound("no such note")
-	}
-	return bites.NoContent{}, nil
+	return bites.NoContent{}, deleteNote.ExecOne(ctx, h.db, in.ID[[if .Auth]], in.User.ID[[end]])
 }

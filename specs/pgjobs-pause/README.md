@@ -2,7 +2,9 @@
 
 **QueuePause.tla models a `Queue.Pause` of a queue racing the claim statements of every instance, under READ COMMITTED, so that once Pause has returned no claim of the queue commits a job ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 2e9ce09 (2026-12-03)
+Last verified against the code: c05600d (2026-12-04)
+
+Read again for the readable API: `pgjobs.New(db)` and `NewWith(db, Options)` take the `pg.DB` that `Options.DB` was, the Queue keeps it as `c.db`, and the Worker is a Component whose `Run` does what the Service's `Start` and `Stop` did; the statements, their order and the claim, the fence, the record and the rescue are the same, so the model is unchanged.
 
 The queue type was renamed from Client to Queue (and its Service to Worker); `Pause`, `queries.pause`, `Queue.claim` and version 2 of the migrations did not change.
 
@@ -18,7 +20,7 @@ The property is `NoClaimAfterPause`: a claim that commits a job after Pause has 
 
 ## What it leaves out
 
-The jobs themselves (a claim that may take a job is the worst case), `Resume`, several Pauses at once, and the claims of other queues. The table of queues is taken as made: version 2 of `Queue.Migrations`, which `pgmigrate.Run` applies before the app starts and the Service checks at `Start` ([ADR 0098](../../docs/adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)). The claim's own snapshot rules are the ones Postgres documents for a locking clause under READ COMMITTED (the newest version of a row it waited for is re-read, "EvalPlanQual"); they are taken from Postgres, not modelled.
+The jobs themselves (a claim that may take a job is the worst case), `Resume`, several Pauses at once, and the claims of other queues. The table of queues is taken as made: version 2 of `Queue.Migrations`, which the app applies at start, given the Queue and the pool, and the Queue's `Check` verifies ([ADR 0098](../../docs/adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)). The claim's own snapshot rules are the ones Postgres documents for a locking clause under READ COMMITTED (the newest version of a row it waited for is re-read, "EvalPlanQual"); they are taken from Postgres, not modelled.
 
 ## Configurations
 

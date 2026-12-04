@@ -12,7 +12,7 @@ go get github.com/nevindra/bites/modules/pgjobs
 
 ## A kind, an enqueue and the Worker
 
-**Register each kind of job with the type of its arguments and the function that runs one, enqueue it through the transaction of the write it belongs to, and give the Queue's Worker to the app.** The arguments are JSON, so a job carries the ids of what it works on, not the data.
+**Register each kind of job with the type of its arguments and the function that runs one, enqueue it through the transaction of the write it belongs to, and give the pool, the Queue and the Queue's Worker to the app, in that order.** The arguments are JSON, so a job carries the ids of what it works on, not the data.
 
 ```go
 type Welcome struct {
@@ -23,17 +23,14 @@ type SignUp struct {
 	Body struct{ Email string }
 }
 
-func newApp(ctx context.Context, pool *pgxpool.Pool, broker *pgnotify.Broker, mail Mailer) (*bites.App, error) {
-	jobs := pgjobs.New(pgjobs.Options{DB: pool, Notify: broker})
-	if err := pgmigrate.Run(ctx, pool, jobs.Migrations()); err != nil { // with your own set: Migrating the database
-		return nil, err
-	}
+func newApp(pool *pg.Pool, broker *pgnotify.Broker, mail Mailer) *bites.App {
+	jobs := pgjobs.NewWith(pool, pgjobs.Options{Notify: broker}) // pgjobs.New(pool) for the defaults
 	welcome := jobs.Kind("welcome-mail", func(ctx context.Context, job pgjobs.Job[Welcome]) error {
 		return mail.SendWelcome(ctx, job.Args.UserID, job.ID.String()) // the id makes a second send a no-op
 	}, pgjobs.KindOptions{MaxAttempts: 10, Timeout: 30 * time.Second})
 
-	app := bites.New()
-	app.Manage(jobs.Worker())
+	app := bites.New(bites.Options{})
+	app.Manage(pool, jobs, jobs.Worker()) // the pool makes the Queue's tables at start; the Worker runs the jobs
 	app.Public().Post("/signup", func(ctx context.Context, in SignUp) (bites.Created[User], error) {
 		tx, err := pool.Begin(ctx)
 		if err != nil {
@@ -49,12 +46,12 @@ func newApp(ctx context.Context, pool *pgxpool.Pool, broker *pgnotify.Broker, ma
 		}
 		return bites.Created[User]{Body: user}, tx.Commit(ctx)
 	}) // anyone may sign up: the route is on app.Public()
-	return app, nil
+	return app
 }
 ```
 
 - **The job exists if and only if the user does.** A rollback, a failed insert or a crash before the commit leaves no job; a commit leaves both. Through the pool instead of `tx`, the job is stored at once on its own.
-- **The job starts as soon as the transaction commits.** With `Options.Notify` (a [`pgjobs.Notifier`](../reference/pgjobs.md#pgjobsnotifier), which the [`pgnotify`](../reference/pgnotify.md) Broker the application runs for its Topics is; `natsbroker` is not, since NATS cannot send in a Postgres transaction) the enqueue sends a wake-up in the same transaction, which every instance hears at the commit; without one, the workers find it at their next poll, one second by default, and if the Notifier's subscription ends for good the Worker logs it at Error and goes on polling. `Options.DB` is the pool, or a `pg.DB` that wraps it ([`pgjobs.DB`](../reference/pgjobs.md#pgjobsdb)).
+- **The job starts as soon as the transaction commits.** With `Options.Notify` (a [`pgjobs.Notifier`](../reference/pgjobs.md#pgjobsnotifier), which the [`pgnotify`](../reference/pgnotify.md) Broker the application runs for its Topics is; `natsbroker` is not, since NATS cannot send in a Postgres transaction) the enqueue sends a wake-up in the same transaction, which every instance hears at the commit; without one, the workers find it at their next poll, one second by default, and if the Notifier's subscription ends for good the Worker logs it at Error and goes on polling. `pgjobs.New`'s `db` is the pool, or a `pg.DB` that wraps it ([`pg.DB`](../reference/pg.md#pgdb)).
 - **Every instance that adds the Worker runs jobs.** Each claims due jobs with `FOR UPDATE SKIP LOCKED`, so two never take the same one, and holds each under a lease its heartbeat extends. An instance that only enqueues (the web role, a migration tool, a CLI) registers the kinds, which it needs to enqueue them, and does not add the Worker; so a schedule on a kind runs only where the Worker does.
 - **Register every kind before the app starts.** A `Kind` after the Worker started, a kind registered twice, or a queue not in `Options.Queues` is a panic naming the line, as a route's mistakes are.
 
@@ -150,7 +147,7 @@ func (u *Users) SignUp(ctx context.Context, tx pgx.Tx, email string) (User, erro
 - **A reaction in this process that may be lost** (drop a cache entry): the line after `tx.Commit` returns nil. If losing it would matter, it is the second kind.
 
 ```go
-func signUp(users *Users, pool *pgxpool.Pool) func(context.Context, SignUpInput) (bites.Created[User], error) {
+func signUp(users *Users, pool *pg.Pool) func(context.Context, SignUpInput) (bites.Created[User], error) {
 	return func(ctx context.Context, in SignUpInput) (bites.Created[User], error) {
 		tx, err := pool.Begin(ctx)
 		if err != nil {
@@ -179,7 +176,7 @@ The admin route, the import job and the test that make a user call `users.SignUp
 **`Options.Queues` names the queues and how many of each one instance runs at once**: `{"default": 10}` when it is empty. Give a slow kind its own queue so it cannot take every worker. A queue is given to a kind, or to one enqueue, as the value `jobs.Named("extract")` returns, never as a string: `Named` panics at start for a name `Options.Queues` does not hold, so a misspelt queue cannot reach an `Enqueue` in a request:
 
 ```go
-jobs := pgjobs.New(pgjobs.Options{DB: pool, Notify: broker, Queues: map[string]int{"default": 10, "extract": 2}})
+jobs := pgjobs.NewWith(pool, pgjobs.Options{Notify: broker, Queues: map[string]int{"default": 10, "extract": 2}})
 extract := jobs.Kind("extract-text", extractText, pgjobs.KindOptions{Queue: jobs.Named("extract"), Timeout: 5 * time.Minute})
 ```
 
@@ -219,11 +216,11 @@ The claims of a queue with such a kind take a lock, one instance at a time, and 
 
 ## Pausing a queue
 
-**`Pause(ctx, queue, reason)` stops every instance from claiming the queue's jobs until `Resume(ctx, queue)`:** a licence that ran out, a quota spent, a service that is down. When `Pause` returns, no claim of the queue takes a job; jobs already running go on, and new jobs are stored and wait. `Pauses` lists the paused queues with their reasons for an operator page, and an instance that starts while a queue is paused logs it.
+**`Pause(ctx, queue, reason)` stops every instance from claiming the queue's jobs until `Resume(ctx, queue)`:** a licence that ran out, a quota spent, a service that is down. When `Pause` returns, no claim of the queue takes a job; jobs already running go on, and new jobs are stored and wait. `Pauses` lists the paused queues with their reasons for an operator page, and the Queue's `Check` logs each paused queue when an instance starts.
 
 ## Shutting down
 
-**`Shutdown` stops the claiming while the app still serves, waits for the running jobs until two seconds before its deadline, then cancels the rest and puts them back**, with their attempt given back, so another instance takes them at once. A handler that ignores its `ctx` keeps its job until the lease runs out (30 seconds by default) and is logged by id. Add the Worker after the pool's, so the pool is still open when the jobs end.
+**When the app stops, after it has drained, the Worker stops claiming, waits for the running jobs for `Options.StopWait` (20 seconds), then cancels the rest and puts them back**, with their attempt given back, so another instance takes them at once. Keep `StopWait` plus one second under the app's `ComponentTimeout` (30 seconds), or the app abandons the Worker with its jobs held to their lease. A handler that ignores its `ctx` keeps its job until the lease runs out (30 seconds by default) and is logged by id. Give `Manage` the Worker after the pool, so the pool is still open when the jobs end; the app stops its Components in reverse.
 
 ## In a generated application
 
@@ -235,18 +232,20 @@ The claims of a queue with such a kind take a lock, one instance at a time, and 
 
 ## Testing
 
-**Give the Queue a `bitetest.Clock` and a table of its own, send the request, read what it enqueued with `pgjobstest.Enqueued`, and run it with `pgjobstest.RunDue`: it runs every due job on the test's goroutine, with no Service and no sleep, and fails the test if a job's attempt ended in an error.** `Advance` reaches a delay, a back-off and the next period. Build the test's app without `jobs.Worker()`, so that only the test runs the jobs.
+**Give the Queue a `bitetest.Clock` and a schema of its own (`pgtest.Open`), send the request, read what it enqueued with `pgjobstest.Enqueued`, and run it with `pgjobstest.RunDue`: it runs every due job on the test's goroutine, with no Worker and no sleep, and fails the test if a job's attempt ended in an error.** `Advance` reaches a delay, a back-off and the next period. Give the test's app the pool and the Queue but not `jobs.Worker()`, so that only the test runs the jobs.
 
 ```go
 func TestSignUpSendsTheWelcomeThenTheReminderADayLater(t *testing.T) {
 	clk := bitetest.NewClock()
-	jobs := pgjobs.New(pgjobs.Options{DB: testPool(t), Table: "t_signup_jobs", Clock: clk})
+	pool := pgtest.Open(t) // a schema of its own, dropped when the test ends
+	jobs := pgjobs.NewWith(pool, pgjobs.Options{Clock: clk})
+	pgtest.Migrate(t, pool, jobs.Migrations())
 	welcome := jobs.Kind("welcome-mail", sendWelcome)
 	mail := &fakeMailer{}
 	app := newAppWith(jobs, mail, bites.Options{Clock: clk})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 
-	srv.Do(bitetest.Request{Method: "POST", Target: "/signup", Body: []byte(`{"email":"ada@example.com"}`), Header: map[string][]string{"Content-Type": {"application/json"}}})
+	srv.Post("/signup", map[string]string{"email": "ada@example.com"}).Expect(201)
 	if got := pgjobstest.Enqueued(t, jobs, welcome); len(got) != 1 || got[0].Args.Email != "ada@example.com" {
 		t.Fatalf("enqueued %+v, want the welcome mail for ada", got)
 	}

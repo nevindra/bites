@@ -9,11 +9,12 @@
 One connection of each instance does `LISTEN` on one Postgres channel and carries every topic; the notification is the topic name, a newline and the payload. Publishing uses a pool and `SELECT pg_notify($1, $2)`.
 
 ```go
-broker := pgnotify.New(pgnotify.Options{URL: dbURL, Pool: pool})
-go broker.Run(ctx)
-defer broker.Close()
+broker := pgnotify.New(pgnotify.Options{URL: cfg.DatabaseURL, Pool: db}) // db is the app's *pg.Pool; URL is a bites.Secret
 rooms := realtime.NewTopics[Frame]("room.", broker, realtime.TopicsOptions[Frame]{})
+app.Manage(db, broker) // runs the broker before the app listens, feeds /readyz with its Ready, closes it after the drain
 ```
+
+A Broker is a [Component](./app.md#appmanage): `Run`, `Ready` and `Close` are found by `app.Manage`, so there is no `go broker.Run(ctx)` and no readiness callback to write ([ADR 0081](../adr/0081-a-topic-reaches-other-instances-through-a-broker-and-postgres-is-a-module.md)). It has no `Listening`: `Ready` is the one word for "the `LISTEN` connection is live", which `/readyz` and a Topics both read.
 
 ### `pgnotify.New`
 
@@ -21,18 +22,17 @@ rooms := realtime.NewTopics[Frame]("room.", broker, realtime.TopicsOptions[Frame
 func New(o Options) *Broker
 ```
 
-New returns a Broker and connects nothing until `Run`. It panics, `pgnotify.New: <reason>` and `registered at file.go:N` on the next line, when `URL` and `Config` are both empty or both given, `URL` does not parse, `Channel` is over 63 bytes or holds a NUL, a duration is negative, or `MaxBackoff` is below `MinBackoff`.
+New returns a Broker and connects nothing until `Run`. It panics, `pgnotify.New: <reason>` and `registered at file.go:N` on the next line, when `URL` and `Config` are both empty or both given, `URL` is not a Postgres connection string (the message does not repeat the URL, which can hold a password), `Channel` is over 63 bytes or holds a NUL, a duration is negative, or `MaxBackoff` is below `MinBackoff`.
 
 ### `pgnotify.Options`
 
 ```go
 type Options struct {
-	URL            string
+	URL            bites.Secret
 	Config         *pgx.ConnConfig
 	Channel        string
-	Pool           *pgxpool.Pool
+	Pool           Execer
 	Log            *slog.Logger
-	OnState        func(listening bool)
 	MinBackoff     time.Duration
 	MaxBackoff     time.Duration
 	PublishTimeout time.Duration
@@ -40,7 +40,7 @@ type Options struct {
 }
 ```
 
-`URL` is the Postgres connection string of the `LISTEN` connection, and of the publishing pool when `Pool` is nil. `Config` is the same as a `*pgx.ConnConfig`, for a program that already holds one: `Config: pool.Config().ConnConfig` listens on the database the pool reaches, including a field set after parsing (`ConnConfig.Database` on a copied template database), which `ConnString()` would not name. One of the two is required, and giving both is refused, since they could name two databases. The line `pgnotify: listening` names the channel, the database and the host, so a broker listening on the wrong database shows in the log. `Channel` is the Postgres channel every topic is carried on, `bites` when empty: instances that share topics use the same one, applications that share a database use different ones. `Pool` is the pool Publish uses; nil makes the Broker open its own (no connection until the first Publish) and `Close` closes it, while a pool given is the caller's and stays open. `Log` is `slog.Default()` when nil. `OnState` is called from the goroutine of `Run` when the connection becomes live (true) and when it is lost (false): it is how an application fails its readiness, `app.SetReady`, while it cannot hear; it must not block. The reconnect pause starts at `MinBackoff` (100 ms), doubles on each failed attempt up to `MaxBackoff` (10 s), has 20% jitter and resets once a connection was listening. `PublishTimeout` (5 s) bounds one Publish. `KeepAlive` (30 s) is how often an idle connection is checked with `SELECT 1`, so one dropped without a reset is found.
+`URL` is the Postgres connection string of the `LISTEN` connection, and of the publishing pool when `Pool` is nil, as a [`bites.Secret`](./security.md#secret) so it never prints (read it with `config.Load` into a `bites.Secret` field, or wrap a string with `bites.NewSecret`). `Config` is the same as a `*pgx.ConnConfig`, for a program that already holds one: `Config: db.ConnConfig()` of the application's `pg.Pool` listens on the database the pool reaches, including a field set after parsing (`ConnConfig.Database` on a copied template database), which `ConnString()` would not name. One of the two is required, and giving both is refused, since they could name two databases. The line `pgnotify: listening` names the channel, the database and the host, so a broker listening on the wrong database shows in the log. `Channel` is the Postgres channel every topic is carried on, `bites` when empty: instances that share topics use the same one, applications that share a database use different ones. `Pool` is what Publish sends through: the application's `*pg.Pool`, a `*pgxpool.Pool` or anything with the `Exec` of pgx ([`Execer`](#pgnotifyexecer)); nil makes the Broker open its own pool (no connection until the first Publish) and `Close` closes it, while a pool given is the caller's and stays open. `Log` is `slog.Default()` when nil. The reconnect pause starts at `MinBackoff` (100 ms), doubles on each failed attempt up to `MaxBackoff` (10 s), has 20% jitter and resets once a connection was listening. `PublishTimeout` (5 s) bounds one Publish. `KeepAlive` (30 s) is how often an idle connection is checked with `SELECT 1`, so one dropped without a reset is found.
 
 ### `pgnotify.Broker`
 
@@ -56,7 +56,7 @@ Broker implements [`realtime.Broker`](./realtime.md#realtimebroker). Make one wi
 func (b *Broker) Run(ctx context.Context) error
 ```
 
-Run keeps the `LISTEN` connection until `ctx` is done or `Close` is called, and then returns nil. A connection that cannot be made or that drops is retried after the pause above; each failure is logged at Warn with `err` and `retry_in`, each success at Info. When the connection is back and listening again, the subscriptions that were live when it dropped, and those made while it was down, are told through their `gap` (a family's `GapNotice`, a SocketOwners' `OnGap`). It returns an error only when called twice. Run it on its own goroutine; under a lifecycle Service it is `Start: go broker.Run(ctx)` and `Stop: broker.Close` ([ADR 0081](../adr/0081-a-topic-reaches-other-instances-through-a-broker-and-postgres-is-a-module.md)).
+Run keeps the `LISTEN` connection until `ctx` is done or `Close` is called, and then returns nil. A connection that cannot be made or that drops is retried after the pause above; each failure is logged at Warn with `err` and `retry_in`, each success at Info. When the connection is back and listening again, the subscriptions that were live when it dropped, and those made while it was down, are told through their `gap` (a family's `GapNotice`, a SocketOwners' `OnGap`). It returns an error only when called twice. It is the Broker's `Run` facet: `app.Manage` runs it on its own goroutine for the life of the app, so an application does not call it ([ADR 0081](../adr/0081-a-topic-reaches-other-instances-through-a-broker-and-postgres-is-a-module.md)).
 
 ### `pgnotify.Broker.Close`
 
@@ -64,15 +64,15 @@ Run keeps the `LISTEN` connection until `ctx` is done or `Close` is called, and 
 func (b *Broker) Close() error
 ```
 
-Close stops `Run`, waits for it to return, ends every subscription (each one's `Fail` is called with `ErrClosed`), and closes the pool if the Broker opened it. Publish returns `ErrClosed` afterwards. Close the Broker before the pool it was given. Safe to call more than once; it returns nil.
+Close stops `Run`, waits for it to return, ends every subscription (each one's `Fail` is called with `ErrClosed`), and closes the pool if the Broker opened it. Publish returns `ErrClosed` afterwards. `app.Manage` calls it after the drain, and in reverse order, so a Broker managed after the pool is closed before it. Safe to call more than once; it returns nil.
 
-### `pgnotify.Broker.Listening`
+### `pgnotify.Broker.Ready`
 
 ```go
-func (b *Broker) Listening() bool
+func (b *Broker) Ready() bool
 ```
 
-Listening reports whether the `LISTEN` connection is live. It makes the Broker a [`realtime.BrokerReadiness`](./realtime.md#realtimebrokerreadiness), which a compile-time assertion in the package holds.
+Ready reports whether the `LISTEN` connection is live: false before `Run` has connected and while the connection is being re-made, true once it is listening. It makes the Broker a `bites.Readier`, so `app.Manage` fails `/readyz` with a 503 while this instance cannot hear, and a Topics asks it to tell [`ErrBrokerDown`](./realtime.md#realtimeerrbrokerdown) from another failure of a `Publish`. It reads a flag and does no I/O.
 
 ### `pgnotify.Broker.Publish`
 

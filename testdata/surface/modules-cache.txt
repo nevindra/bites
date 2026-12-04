@@ -17,16 +17,17 @@ field Options.MaxKeyBytes int
 field Options.MaxValueBytes int
 field Options.Prefix string
 field Options.Store Store
-func Exclusive(wait time.Duration) RememberOption
+func Exclusive() RememberOption
 func New(o Options) *Cache
 func NewMemory(o MemoryOptions) *Memory
 func StaleFor(d time.Duration) RememberOption
 method Cache.Forget func(ctx context.Context, key string) (bool, error)
 method Cache.Get func[T any](ctx context.Context, key string) (T, bool, error)
 method Cache.Increment func(ctx context.Context, key string, delta int64, ttl time.Duration) (int64, error)
-method Cache.Lock func(ctx context.Context, key string, ttl, wait time.Duration) (*Lock, error)
+method Cache.Lock func(ctx context.Context, key string, ttl time.Duration) (*Lock, error)
 method Cache.Remember func[T any](ctx context.Context, key string, ttl time.Duration, fn func(ctx context.Context) (T, error), opts ...RememberOption) (T, error)
 method Cache.Set func[T any](ctx context.Context, key string, v T, ttl time.Duration) error
+method Cache.TryLock func(ctx context.Context, key string, ttl time.Duration) (*Lock, error)
 method Lock.Extend func(ctx context.Context, ttl time.Duration) error
 method Lock.Release func(ctx context.Context) error
 method Lock.Token func() string

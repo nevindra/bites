@@ -74,7 +74,7 @@ The race the lapse leaves is now exactly one: a handler that runs longer than `I
 
 ## Conformance
 
-`conform_test.go` drives the real app through the exports of `bites`, `bites/idempotency` and `bitetest`: each model request is a `POST` via `Server.Do` on its own goroutine; the handler is held on a channel and takes each step when told (answer, answer over `MaxAnswer`, error, panic); `bites.WithClock` and `bitetest.Clock` move time (`Expire` is `Advance` past `InFlight` or `TTL`); `MaxKeys: 1` makes a request of another key drop the answer (`Evict`).
+`conform_test.go` drives the real app through the exports of `bites`, `bites/idempotency` and `bitetest`: each model request is a `POST` via `Client.Do` on its own goroutine; the handler is held on a channel and takes each step when told (answer, answer over `MaxAnswer`, error, panic); `Options.Clock` and `bitetest.Clock` move time (`Expire` is `Advance` past `InFlight` or `TTL`); `MaxKeys: 1` makes a request of another key drop the answer (`Evict`).
 
 Recorded per step: whether a handler was entered and has returned (`pc`), the answer (`res`: status, `Idempotent-Replayed`, the running or too-large text of a 409), how the handler ended (`out`, from the answer), and for a replay the request that made it (`from`, from the body). The entry is not exported (the store is made inside `idempotency.New`; `NewMemoryForTest` is in a `_test.go` file of the package), so `everystate conform` infers it, the token's owner and the history variables: an answer no entry could give is a run the spec forbids. A shadow of the entry and its owner, never recorded, only chooses steps.
 

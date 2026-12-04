@@ -4,7 +4,7 @@
 
 **Guide:** [policies](../guide/policies.md) · **Design:** [security](../design/security.md)
 
-Every route states its policy by the Router it is added to ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)): a typed route, a `WebSocket` route, a `Static` route, a route of `stdhttp.Mount` or `docsui.Mount`, and the routes of [`Router.OpenAPI`](./openapi.md#routeropenapi) and [`Router.ServeMetrics`](./observability.md#routerservemetrics). A Router comes only from `app.Public()` or `app.Require(policy)`, and the app has no route method of its own, so a route that states neither does not compile, and there is no switch that turns the check off. The health paths of `Options.Health` are not routes and are exempt.
+Every route states its policy by the Router it is added to ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)): a typed route, a `WebSocket` route, a `Static` route, a route of `stdhttp.Handle` or `docsui.Mount`, and the routes of [`Router.OpenAPI`](./openapi.md#routeropenapi) and [`Router.ServeMetrics`](./observability.md#routerservemetrics). A Router comes only from `app.Public()` or `app.Require(policy)`, and the app has no route method of its own, so a route that states neither does not compile, and there is no switch that turns the check off. The health paths of `Options.Health` are not routes and are exempt.
 
 A policy has the shape `func(ctx context.Context, d D) error`, a [Provider](./providers.md) that returns no value:
 

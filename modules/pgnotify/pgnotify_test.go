@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -49,14 +50,14 @@ var chanSeq atomic.Int32
 // database do not hear each other. A second Broker for the same instance set passes the channel.
 func newBroker(t *testing.T, url, channel string, o pgnotify.Options) *pgnotify.Broker {
 	t.Helper()
-	o.URL, o.Channel = url, channel
+	o.URL, o.Channel = bites.NewSecret(url), channel
 	if o.MinBackoff == 0 {
 		o.MinBackoff, o.MaxBackoff = 20*time.Millisecond, 100*time.Millisecond
 	}
 	b := pgnotify.New(o)
 	go b.Run(context.Background())
 	t.Cleanup(func() { b.Close() })
-	waitFor(t, "the broker to listen", b.Listening)
+	waitFor(t, "the broker to listen", b.Ready)
 	return b
 }
 
@@ -76,7 +77,7 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 
 func TestAPublishOverThePostgresLimitIsAnErrorNamingTheLimitAndTheSizeAndSendsNothing(t *testing.T) {
 	// The pool is lazy, so this reaches no database: the size is checked before the pool is used.
-	b := pgnotify.New(pgnotify.Options{URL: "postgres://nobody@127.0.0.1:1/none"})
+	b := pgnotify.New(pgnotify.Options{URL: bites.NewSecret("postgres://nobody@127.0.0.1:1/none")})
 	defer b.Close()
 	payload := bytes.Repeat([]byte("x"), 8000-len("room.1")-1) // the notification is 8000 bytes
 	// room.1 and its newline leave 7999 - 7 = 7992 bytes: the payload above is one more.
@@ -92,7 +93,7 @@ func TestAPublishOverThePostgresLimitIsAnErrorNamingTheLimitAndTheSizeAndSendsNo
 }
 
 func TestAPayloadPostgresCannotCarryIsRefusedBeforeItIsSent(t *testing.T) {
-	b := pgnotify.New(pgnotify.Options{URL: "postgres://nobody@127.0.0.1:1/none"})
+	b := pgnotify.New(pgnotify.Options{URL: bites.NewSecret("postgres://nobody@127.0.0.1:1/none")})
 	defer b.Close()
 	for _, p := range [][]byte{{'a', 0, 'b'}, {0xff, 0xfe}} {
 		if err := b.Publish(context.Background(), "t", p); err == nil || !strings.Contains(err.Error(), "send JSON") {
@@ -102,7 +103,7 @@ func TestAPayloadPostgresCannotCarryIsRefusedBeforeItIsSent(t *testing.T) {
 }
 
 func TestANameTheBrokerCannotCarryIsNotAccepted(t *testing.T) {
-	b := pgnotify.New(pgnotify.Options{URL: "postgres://nobody@127.0.0.1:1/none"})
+	b := pgnotify.New(pgnotify.Options{URL: bites.NewSecret("postgres://nobody@127.0.0.1:1/none")})
 	defer b.Close()
 	for name, want := range map[string]string{
 		"":                       "the name is empty",
@@ -124,16 +125,17 @@ func TestNewRefusesAnOptionThatCannotWorkNamingTheLine(t *testing.T) {
 		o    pgnotify.Options
 		want string
 	}{
-		"no url":         {pgnotify.Options{}, "pgnotify.New: URL and Config are empty: give the Postgres connection string"},
-		"url and config": {pgnotify.Options{URL: "postgres://h/d", Config: mustConfig(t, "postgres://h/e")}, "URL and Config are both given: give one"},
-		"long channel":   {pgnotify.Options{URL: "postgres://h/d", Channel: strings.Repeat("c", 64)}, "is not a Postgres identifier: give at most 63 bytes"},
-		"backoff":        {pgnotify.Options{URL: "postgres://h/d", MinBackoff: time.Second, MaxBackoff: time.Millisecond}, "MaxBackoff 1ms is below MinBackoff 1s"},
-		"negative":       {pgnotify.Options{URL: "postgres://h/d", KeepAlive: -1}, "a duration is negative"},
+		"no url":         {pgnotify.Options{}, "pgnotify.New: URL and Config are empty: give the Postgres connection string as a bites.Secret"},
+		"a bad url":      {pgnotify.Options{URL: bites.NewSecret("postgres://ana:hunter2@h:port/d")}, "URL is not a Postgres connection string: give postgres://user:password@host:5432/database"},
+		"url and config": {pgnotify.Options{URL: bites.NewSecret("postgres://h/d"), Config: mustConfig(t, "postgres://h/e")}, "URL and Config are both given: give one"},
+		"long channel":   {pgnotify.Options{URL: bites.NewSecret("postgres://h/d"), Channel: strings.Repeat("c", 64)}, "is not a Postgres identifier: give at most 63 bytes"},
+		"backoff":        {pgnotify.Options{URL: bites.NewSecret("postgres://h/d"), MinBackoff: time.Second, MaxBackoff: time.Millisecond}, "MaxBackoff 1ms is below MinBackoff 1s"},
+		"negative":       {pgnotify.Options{URL: bites.NewSecret("postgres://h/d"), KeepAlive: -1}, "a duration is negative"},
 	} {
 		func() {
 			defer func() {
 				r, _ := recover().(string)
-				if !strings.Contains(r, tc.want) || !strings.Contains(r, "\n\tregistered at pgnotify_test.go:") {
+				if !strings.Contains(r, tc.want) || !strings.Contains(r, "\n\tregistered at pgnotify_test.go:") || strings.Contains(r, "hunter2") {
 					t.Errorf("%s: panic %q, want %q and the line", name, r, tc.want)
 				}
 			}()
@@ -143,7 +145,7 @@ func TestNewRefusesAnOptionThatCannotWorkNamingTheLine(t *testing.T) {
 }
 
 func TestSocketOwnersRefuseABrokerNameItDoesNotCarry(t *testing.T) {
-	b := pgnotify.New(pgnotify.Options{URL: "postgres://nobody@127.0.0.1:1/none"})
+	b := pgnotify.New(pgnotify.Options{URL: bites.NewSecret("postgres://nobody@127.0.0.1:1/none")})
 	defer b.Close()
 	defer func() {
 		r := recover()
@@ -267,10 +269,8 @@ func TestTwoInstancesPublishingAtOnceAreHeardInTheSameOrderByBoth(t *testing.T) 
 func TestALostListenConnectionIsReopenedLoggedAndSignalsAGapAndMessagesFlowAgain(t *testing.T) {
 	url, ch := pgURL(t), channelName(t)
 	logs := &logBuf{}
-	var states []bool
-	var smu sync.Mutex
-	b := newBroker(t, url, ch, pgnotify.Options{Log: logs.logger(), OnState: func(up bool) { smu.Lock(); states = append(states, up); smu.Unlock() }})
-	pub := pgnotify.New(pgnotify.Options{URL: url, Channel: ch}) // publishes only: never Run, so it holds no LISTEN
+	b := newBroker(t, url, ch, pgnotify.Options{Log: logs.logger()})
+	pub := pgnotify.New(pgnotify.Options{URL: bites.NewSecret(url), Channel: ch}) // publishes only: never Run, so it holds no LISTEN
 	defer pub.Close()
 	var gaps atomic.Int32
 	got := make(chan string, 4)
@@ -287,12 +287,8 @@ func TestALostListenConnectionIsReopenedLoggedAndSignalsAGapAndMessagesFlowAgain
 	if err := admin.QueryRow(ctx, `SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'LISTEN "`+ch+`"%' AND pid <> pg_backend_pid()) k`).Scan(&killed); err != nil || killed != 1 {
 		t.Fatalf("killed %d listen connections, err %v", killed, err)
 	}
-	waitFor(t, "the connection to drop and come back", func() bool {
-		smu.Lock()
-		defer smu.Unlock()
-		return len(states) >= 3 && states[len(states)-1]
-	})
-	waitFor(t, "the gap", func() bool { return gaps.Load() == 1 })
+	waitFor(t, "the gap, which comes once the connection is back and listening", func() bool { return gaps.Load() == 1 })
+	waitFor(t, "the broker to be ready again", b.Ready)
 	if err := pub.Publish(ctx, "t", []byte("after")); err != nil {
 		t.Fatal(err)
 	}
@@ -307,11 +303,6 @@ func TestALostListenConnectionIsReopenedLoggedAndSignalsAGapAndMessagesFlowAgain
 	if !strings.Contains(logs.String(), "the LISTEN connection ended") || !strings.Contains(logs.String(), "retry_in") {
 		t.Fatalf("the lost connection was not logged with its retry: %s", logs.String())
 	}
-	smu.Lock()
-	defer smu.Unlock()
-	if fmt.Sprint(states) != "[true false true]" {
-		t.Fatalf("states %v, want [true false true]", states)
-	}
 }
 
 func TestATopicOnTheBrokerTellsItsSocketsToReloadAfterAGapAndDeliversAcrossInstances(t *testing.T) {
@@ -325,10 +316,10 @@ func TestATopicOnTheBrokerTellsItsSocketsToReloadAfterAGapAndDeliversAcrossInsta
 	var clients [2]*bitetest.WS
 	for i := range topics {
 		topics[i] = realtime.NewTopics[frame]("room.", br[i], realtime.TopicsOptions[frame]{GapNotice: func(string) frame { return frame{Kind: "reload"} }})
-		app := bites.New()
+		app := bites.New(bites.Options{})
 
-		app.Public().WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[frame]) (bites.Inbox[frame, struct{}], error) {
-			return bites.Inbox[frame, struct{}]{}, topics[i].Subscribe("1", s)
+		app.Public().WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[frame]) (bites.SendOnly, error) {
+			return bites.SendOnly{}, topics[i].Subscribe("1", s)
 		})
 		clients[i] = bitetest.New(t, app).Dial("/ws")
 	}
@@ -361,17 +352,17 @@ func TestATopicOnTheBrokerTellsItsSocketsToReloadAfterAGapAndDeliversAcrossInsta
 
 func TestACloseStopsRunAndPublishAfterItReturnsErrClosed(t *testing.T) {
 	url := pgURL(t)
-	b := pgnotify.New(pgnotify.Options{URL: url, Channel: channelName(t)})
+	b := pgnotify.New(pgnotify.Options{URL: bites.NewSecret(url), Channel: channelName(t)})
 	ran := make(chan error, 1)
 	go func() { ran <- b.Run(context.Background()) }()
-	waitFor(t, "listening", b.Listening)
+	waitFor(t, "listening", b.Ready)
 	if err := b.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-ran; err != nil {
 		t.Fatalf("Run returned %v after Close", err)
 	}
-	if b.Listening() {
+	if b.Ready() {
 		t.Fatal("still listening after Close")
 	}
 	if err := b.Publish(context.Background(), "t", []byte("x")); err != pgnotify.ErrClosed {
@@ -436,7 +427,7 @@ func TestABrokerGivenAConfigListensOnTheDatabaseItNamesNotTheOneItsConnStringNam
 	b := pgnotify.New(pgnotify.Options{Config: cfg, Channel: ch, Log: logs.logger(), MinBackoff: 20 * time.Millisecond, MaxBackoff: 100 * time.Millisecond})
 	go b.Run(ctx)
 	t.Cleanup(func() { b.Close() })
-	waitFor(t, "the broker to listen", b.Listening)
+	waitFor(t, "the broker to listen", b.Ready)
 	got := make(chan string, 4)
 	defer b.Subscribe("room", realtime.Subscriber{Deliver: func(p []byte) { got <- string(p) }})()
 
@@ -536,7 +527,7 @@ func TestAPublishInATransactionIsHeardWhenItCommitsAndNeverWhenItRollsBack(t *te
 }
 
 func TestAPublishInATransactionRefusesWhatPublishRefusesBeforeTouchingTheTransaction(t *testing.T) {
-	b := pgnotify.New(pgnotify.Options{URL: "postgres://nobody@127.0.0.1:1/none"})
+	b := pgnotify.New(pgnotify.Options{URL: bites.NewSecret("postgres://nobody@127.0.0.1:1/none")})
 	ctx := context.Background()
 	if err := b.PublishTx(ctx, nil, "a\nb", nil); err == nil || !strings.Contains(err.Error(), "newline") {
 		t.Fatalf("a name with a newline: %v", err)
@@ -555,7 +546,7 @@ func TestAPublishInATransactionRefusesWhatPublishRefusesBeforeTouchingTheTransac
 }
 
 func TestAPublishToAPostgresThatCannotBeReachedIsErrBrokerDownAndNotAnEncodingFailure(t *testing.T) {
-	b := pgnotify.New(pgnotify.Options{URL: "postgres://nobody@127.0.0.1:1/none?connect_timeout=1", PublishTimeout: 2 * time.Second})
+	b := pgnotify.New(pgnotify.Options{URL: bites.NewSecret("postgres://nobody@127.0.0.1:1/none?connect_timeout=1"), PublishTimeout: 2 * time.Second})
 	t.Cleanup(func() { b.Close() })
 	err := b.Publish(context.Background(), "n", []byte(`"x"`))
 	if err == nil || !errors.Is(err, realtime.ErrBrokerDown) {
@@ -568,7 +559,7 @@ func TestAPublishToAPostgresThatCannotBeReachedIsErrBrokerDownAndNotAnEncodingFa
 }
 
 func TestAClosedBrokerPublishesErrClosedWhichIsErrBrokerClosedAndEndsItsSubscriptionsWithFail(t *testing.T) {
-	b := pgnotify.New(pgnotify.Options{URL: "postgres://nobody@127.0.0.1:1/none"})
+	b := pgnotify.New(pgnotify.Options{URL: bites.NewSecret("postgres://nobody@127.0.0.1:1/none")})
 	failed := make(chan error, 2)
 	b.Subscribe("room.1", realtime.Subscriber{Deliver: func([]byte) {}, Fail: func(err error) { failed <- err }})
 	b.Close()
@@ -594,10 +585,42 @@ func TestAClosedBrokerPublishesErrClosedWhichIsErrBrokerClosedAndEndsItsSubscrip
 	}
 }
 
-func TestTheBrokerHasTheReadinessCapabilityOfTheCore(t *testing.T) {
-	var b realtime.Broker = pgnotify.New(pgnotify.Options{URL: "postgres://nobody@127.0.0.1:1/none"})
-	if r, ok := b.(realtime.BrokerReadiness); !ok || r.Listening() {
-		t.Fatalf("a Broker that never connected: BrokerReadiness %v, Listening %v, want the capability and false", ok, ok && r.Listening())
+func TestABrokerGivenToManageIsRunByTheAppAndFeedsReadyzWithItsConnection(t *testing.T) {
+	url := pgURL(t)
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	app.Public()
+	broker := pgnotify.New(pgnotify.Options{URL: bites.NewSecret(url), Channel: channelName(t), Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	app.Manage(broker)
+	c := bitetest.New(t, app)
+	waitFor(t, "the app to run the broker", broker.Ready)
+	c.Get("/readyz").Expect(200)
+	if c.Get("/livez").Status != 200 {
+		t.Fatal("the app is not live")
+	}
+	// A Broker that never connects: the app serves, and /readyz says it cannot hear.
+	app = bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	app.Public()
+	down := pgnotify.New(pgnotify.Options{URL: bites.NewSecret("postgres://nobody@127.0.0.1:1/none?connect_timeout=1"), Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	app.Manage(down)
+	bitetest.New(t, app).Get("/readyz").Expect(503)
+	if down.Ready() {
+		t.Fatal("a Broker that never connected is ready")
+	}
+}
+
+func TestTheBrokerIsAComponentWithRunReadyAndCloseAndNothingElse(t *testing.T) {
+	var b any = pgnotify.New(pgnotify.Options{URL: bites.NewSecret("postgres://nobody@127.0.0.1:1/none")})
+	if _, ok := b.(bites.Runner); !ok {
+		t.Error("the Broker has no Run")
+	}
+	if r, ok := b.(bites.Readier); !ok || r.Ready() {
+		t.Errorf("a Broker that never connected: Readier %v, Ready %v, want the facet and false", ok, ok && r.Ready())
+	}
+	if _, ok := b.(io.Closer); !ok {
+		t.Error("the Broker has no Close")
+	}
+	if _, ok := b.(interface{ Listening() bool }); ok {
+		t.Error("the Broker still has Listening, which Ready replaced")
 	}
 }
 

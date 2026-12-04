@@ -77,7 +77,7 @@ func newStore(t *testing.T) (cache.Store, *redis.Client, string) {
 			c.Del(context.Background(), keys...)
 		}
 	})
-	return prefixed{rediscache.New(rediscache.Options{Client: c}), p}, c, p
+	return prefixed{rediscache.New(c), p}, c, p
 }
 
 func TestTheStoreKeepsTheContractOfEveryCacheStore(t *testing.T) {
@@ -97,18 +97,41 @@ func TestTheStoreKeepsTheContractOnACluster(t *testing.T) {
 	t.Cleanup(func() { c.Close() })
 	cachetest.TestStore(t, func(t *testing.T) cache.Store {
 		p := fmt.Sprintf("t_cache_cl_%d_%d:", os.Getpid(), seq.Add(1))
-		return prefixed{rediscache.New(rediscache.Options{Client: c}), p}
+		return prefixed{rediscache.New(c), p}
 	})
 }
 
 func TestNewRefusesANilClient(t *testing.T) {
 	defer func() {
 		msg := fmt.Sprint(recover())
-		if !strings.Contains(msg, `rediscache.New: Client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: "localhost:6379"})`) || !strings.Contains(msg, "registered at rediscache_test.go:") {
+		if !strings.Contains(msg, `rediscache.New: client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: "localhost:6379"})`) || !strings.Contains(msg, "registered at rediscache_test.go:") {
 			t.Fatalf("panic = %q", msg)
 		}
 	}()
-	rediscache.New(rediscache.Options{})
+	rediscache.New(nil)
+}
+
+func TestNewRefusesATypedNilClient(t *testing.T) {
+	var c *redis.Client
+	defer func() {
+		if msg := fmt.Sprint(recover()); !strings.Contains(msg, "rediscache.New: client is nil") {
+			t.Fatalf("panic = %q", msg)
+		}
+	}()
+	rediscache.New(c)
+}
+
+func TestCheckPingsTheServerAndNamesTheStoreWhenItDoesNotAnswer(t *testing.T) {
+	_, c, _ := newStore(t)
+	if err := rediscache.New(c).Check(context.Background()); err != nil {
+		t.Fatalf("Check of a reachable server = %v", err)
+	}
+	dead := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1, DialTimeout: 200 * time.Millisecond})
+	t.Cleanup(func() { dead.Close() })
+	err := rediscache.New(dead).Check(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "rediscache: the server does not answer a PING") {
+		t.Fatalf("Check of an unreachable server = %v; want an error naming the Store and the PING", err)
+	}
 }
 
 func TestAnEntryIsAHashOfItsEndAndItsBytesAndRedisFreesItWhenItsTTLEnds(t *testing.T) {
@@ -144,14 +167,14 @@ func TestTheScriptsAreSentAgainWhenRedisForgotThem(t *testing.T) {
 func TestTwoStoresOnOneRedisShareTheirKeysAndNeverBothTakeALock(t *testing.T) {
 	a, c, p := newStore(t)
 	other := newClient(t) // a second instance has a client of its own
-	b := prefixed{rediscache.New(rediscache.Options{Client: other}), p}
+	b := prefixed{rediscache.New(other), p}
 	ctx, _ := cachetest.Context(t)
 	ca, cb := cache.New(cache.Options{Store: a}), cache.New(cache.Options{Store: b})
 	_ = c
 	for round := range 40 {
 		key := fmt.Sprintf("job%d", round)
-		la, ea := ca.Lock(ctx, key, time.Minute, 0)
-		lb, eb := cb.Lock(ctx, key, time.Minute, 0)
+		la, ea := ca.TryLock(ctx, key, time.Minute)
+		lb, eb := cb.TryLock(ctx, key, time.Minute)
 		if (ea == nil) == (eb == nil) {
 			t.Fatalf("round %d: instance a got the lock = %v, instance b = %v; want exactly one", round, ea == nil, eb == nil)
 		}
@@ -178,7 +201,7 @@ func BenchmarkGet(b *testing.B) {
 	c := redis.NewClient(o)
 	defer c.Close()
 	ctx := context.Background()
-	st := rediscache.New(rediscache.Options{Client: c})
+	st := rediscache.New(c)
 	k := fmt.Sprintf("t_cache_bench_%d", os.Getpid())
 	defer c.Del(ctx, k)
 	st.Set(ctx, k, []byte(`{"id":1}`), time.Hour)

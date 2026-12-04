@@ -8,11 +8,12 @@
 
 ```go
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379"}) // Valkey too
-store := redissession.New(redissession.Options{Client: client})
-logins := bites.NewSessions[Login](bites.SessionOptions{Keys: keys, Store: store})
+store := redissession.New(client)
+app.Manage(store) // optional: an unreachable Redis stops the start, naming the Store
+logins := bites.NewSessions[Login](app, bites.SessionOptions{Keys: keys, Store: store})
 ```
 
-There is no table to create and no Service to register: Redis deletes a session when its TTL ends. What a Store keeps, for the default prefix:
+There is no table to create and nothing to sweep: Redis deletes a session when its TTL ends. A Store is a [Component](./app.md#appmanage) with one facet, [`Check`](#redissessionstorecheck), so giving it to `app.Manage` makes a Redis that does not answer a refusal of the start instead of a 500 on the first request that asks for a session; a Store that is not given to `Manage` works the same without the check. What a Store keeps, for the default prefix:
 
 | Key | Type | Holds |
 |---|---|---|
@@ -32,26 +33,33 @@ What to know before using it:
 ### `redissession.New`
 
 ```go
-func New(o Options) *Store
+func New(client redis.UniversalClient) *Store
 ```
 
-New returns a Store and connects nothing. It panics, `redissession.New: <reason>` and `registered at file.go:N` on the next line, for each row of this table:
+New returns a Store on `client`, the application's: any `redis.UniversalClient`, a `*redis.Client` for one server (Redis or Valkey), a Sentinel client from `redis.NewFailoverClient`, a `*redis.ClusterClient` or a `*redis.Ring`. It uses the default prefix and connects nothing. The Store never closes the client; the application closes it after the app has stopped. [`NewWith`](#redissessionnewwith) takes the settings. It panics, `redissession.New: <reason>` (`redissession.NewWith: <reason>` from `NewWith`) and `registered at file.go:N` on the next line, for each row of this table:
 
 | Mistake | Message begins |
 |---|---|
-| `Client` is nil | `Client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: "localhost:6379"})` |
+| `client` is nil | `client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: "localhost:6379"})` |
 | `Prefix` contains `{` or `}` | `Prefix "<p>" contains a brace: the Store puts the prefix inside braces, a Redis Cluster hash tag, so give a prefix such as "<p without braces>" without '{' or '}', or leave it empty for "bites:session"` |
+
+### `redissession.NewWith`
+
+```go
+func NewWith(client redis.UniversalClient, o Options) *Store
+```
+
+NewWith is `New` with the settings of `o`; the rows above are its refusals.
 
 ### `redissession.Options`
 
 ```go
 type Options struct {
-	Client redis.UniversalClient
 	Prefix string
 }
 ```
 
-`Client` is the application's client; required. It is any `redis.UniversalClient`: a `*redis.Client` for one server (Redis or Valkey), a Sentinel client from `redis.NewFailoverClient`, a `*redis.ClusterClient` or a `*redis.Ring`. The Store never closes it. `Prefix` is what every key starts with, inside braces, `bites:session` when empty; it must not contain `{` or `}`. Applications that share a Redis and want separate sessions use different prefixes.
+`Prefix` is what every key starts with, inside braces, `bites:session` when empty; it must not contain `{` or `}`. Applications that share a Redis and want separate sessions use different prefixes. The client is not an option: it is the first argument of `New` and `NewWith`.
 
 ### `redissession.DefaultPrefix`
 
@@ -68,6 +76,22 @@ type Store struct { /* unexported */ }
 ```
 
 Store implements `bites.OwnerSessionStore` over Redis or Valkey. Make one with `New`; the zero value is not usable. It is safe for concurrent use, and any number of instances may share a Redis. A Redis error is returned wrapped, `redissession: <operation>: <error>`, with `errors.Is` and `errors.As` working through it; the framework answers a store error with a 500.
+
+### `redissession.Store.Name`
+
+```go
+func (s *Store) Name() string
+```
+
+Name is what the log and the errors of a failed start call the Store by: `redissession/<prefix>`, `redissession/bites:session` by default.
+
+### `redissession.Store.Check`
+
+```go
+func (s *Store) Check(ctx context.Context) error
+```
+
+Check pings Redis. It is the Store's check at start, run by `app.Manage` before the app accepts connections: an unreachable server, or credentials it refuses, stops the start with `redissession: Redis does not answer PING: <error>: check the address and the credentials of the client given to redissession.New`, naming the Store.
 
 ### `redissession.Store.Load`
 

@@ -469,10 +469,11 @@ func Context(t *testing.T) (context.Context, *bitetest.Clock) {
 	clk := bitetest.NewClock()
 	got := make(chan context.Context, 1)
 	app := bites.New(bites.Options{Clock: clk})
-	app.Manage(bites.Service{Name: "cachetest-clock", Start: func(ctx context.Context) error {
+	app.Manage(bites.Worker("cachetest-clock", func(ctx context.Context) error {
 		got <- ctx
+		<-ctx.Done()
 		return nil
-	}})
+	}))
 	bitetest.New(t, app)
 	select {
 	case ctx := <-got:

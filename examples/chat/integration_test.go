@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/pgnotify"
 )
@@ -36,12 +37,12 @@ func TestAMessagePostedOnOneInstanceReachesTheSocketsOfBothThroughTheBroker(t *t
 
 	// Two instances over one database: the sockets of each hear what the other posts.
 	instance := func() *bitetest.Client {
-		broker := pgnotify.New(pgnotify.Options{URL: url, Channel: "chat_it", Pool: store.pool, Log: quiet})
+		broker := pgnotify.New(pgnotify.Options{URL: bites.NewSecret(url), Channel: "chat_it", Pool: store.pool, Log: quiet})
 		done := make(chan struct{})
 		go func() { broker.Run(ctx); close(done) }()
 		t.Cleanup(func() { broker.Close(); <-done })
 		deadline := time.Now().Add(10 * time.Second)
-		for !broker.Listening() {
+		for !broker.Ready() {
 			if time.Now().After(deadline) {
 				t.Fatal("the LISTEN connection did not come up")
 			}

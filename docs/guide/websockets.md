@@ -284,11 +284,11 @@ func joinSpace(spaces *realtime.Topics[SpaceMsg], space string, s *bites.Socket[
 
 ```go
 broker := pgnotify.New(pgnotify.Options{
-	URL: dbURL, Pool: pool, // the pool Publish uses; nil opens one from URL
+	URL: cfg.DatabaseURL, Pool: db, // a bites.Secret; db is the app's *pg.Pool, which Publish uses (nil opens one from URL)
 })
 // Run holds the one LISTEN connection and reopens it when it drops; Close ends it, after the drain
 // and before the pool it publishes on is closed; Ready makes /readyz follow the connection.
-app.Manage(pool, broker)
+app.Manage(db, broker)
 
 rooms := realtime.NewTopics("room.", broker, realtime.TopicsOptions[Frame]{
 	GapNotice: func(key string) Frame { return Frame{Kind: "resync"} },
@@ -299,7 +299,7 @@ rooms := realtime.NewTopics("room.", broker, realtime.TopicsOptions[Frame]{
 
 ```go
 broker := natsbroker.New(natsbroker.Options{
-	URL:     "nats://nats-1:4222,nats://nats-2:4222",
+	URL:    cfg.NatsURL, // a bites.Secret, such as nats://nats-1:4222,nats://nats-2:4222
 	Prefix: "myapp", // the subject of "room.7" is "myapp.room.7"; applications on one server use different prefixes
 })
 app.Manage(broker)
@@ -309,7 +309,7 @@ It delivers at most once, so the gap of the third point below is how an applicat
 
 A broker is a Component with a `Run`, a `Ready` and a `Close`, so `Manage` is all the wiring it needs: it starts the connection before the app listens, fails `/readyz` while the connection is down and closes it after the drain. A `realtime.NewLocalBroker()` is a Component too, ready at once, so the same line serves a program of one instance.
 
-**A broker that is closed or loses its credential ends its subscriptions, and the family says so.** A connection that drops and returns is a gap (the third point below); a failure that will not mend, such as `Close` or a revoked credential, is reported once to the topic, which logs it at Error with the topic's name, closes its sockets with [`CloseInternalError`](../reference/websocket.md#closeinternalerror) and ends its event streams with a comment, so a client reconnects and the next socket subscribes again, instead of every socket silently hearing nothing. A `Publish` that fails because the broker is down wraps `realtime.ErrBrokerDown`, and one after `Close` wraps `realtime.ErrBrokerClosed`; a handler that returns either answers 503, and `errors.Is` tells them from a message that is too large (`*realtime.PayloadError`). A broker with a `Listening` method is a [`realtime.BrokerReadiness`](../reference/realtime.md#realtimebrokerreadiness), which is how a failed `Publish` is told to be the broker's being down; readiness follows its `Ready` through `Manage`. A broker you write implements `Subscribe(name, realtime.Subscriber)` and is held to the contract by `bitetest.TestBroker`.
+**A broker that is closed or loses its credential ends its subscriptions, and the family says so.** A connection that drops and returns is a gap (the third point below); a failure that will not mend, such as `Close` or a revoked credential, is reported once to the topic, which logs it at Error with the topic's name, closes its sockets with [`CloseInternalError`](../reference/websocket.md#closeinternalerror) and ends its event streams with a comment, so a client reconnects and the next socket subscribes again, instead of every socket silently hearing nothing. A `Publish` that fails because the broker is down wraps `realtime.ErrBrokerDown`, and one after `Close` wraps `realtime.ErrBrokerClosed`; a handler that returns either answers 503, and `errors.Is` tells them from a message that is too large (`*realtime.PayloadError`). `Ready` is also how a failed `Publish` is told to be the broker's being down: a `Topics` asks a broker that has `Ready` (or the older [`realtime.BrokerReadiness`](../reference/realtime.md#realtimebrokerreadiness) `Listening`), and `/readyz` follows the same word through `Manage`. A broker you write implements `Subscribe(name, realtime.Subscriber)` and is held to the contract by `bitetest.TestBroker`.
 
 Four things hold, and the design is [ADR 0081](../adr/0081-a-topic-reaches-other-instances-through-a-broker-and-postgres-is-a-module.md):
 

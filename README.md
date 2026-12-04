@@ -203,7 +203,7 @@ bites is designed so an agent that sees only the signatures, the doc comments an
 | [`modules/pgnotify`](modules/pgnotify/), [`modules/natsbroker`](modules/natsbroker/) | a `realtime.Topics` across instances over Postgres `LISTEN`/`NOTIFY` or NATS |
 | [`modules/password`](modules/password/) | argon2id password hashes in one PHC string, checked in constant time, with their memory bounded |
 | [`modules/jwt`](modules/jwt/) | JWT verification, with JWKS |
-| [`modules/config`](modules/config/) | typed settings from flags, the environment, `.env` files and secret files |
+| [`modules/config`](modules/config/) | typed settings from flags, the environment and `.env`, JSON and YAML files |
 | [`modules/httpclient`](modules/httpclient/) | an outbound HTTP client whose every failure says whether the request was sent, with opt-in bounded retries |
 | [`modules/otel`](modules/otel/) | OpenTelemetry server spans |
 | [`modules/docsui`](modules/docsui/) | an API documentation page |

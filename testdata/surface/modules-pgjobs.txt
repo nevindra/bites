@@ -4,6 +4,7 @@ const DefaultLease
 const DefaultMaxAttempts
 const DefaultPollEvery
 const DefaultQueue
+const DefaultStopWait
 const DefaultTable
 const DefaultTimeout
 const DefaultWorkers
@@ -48,7 +49,6 @@ field ListOptions.Limit int
 field ListOptions.Queue string
 field ListOptions.State State
 field Options.Clock bites.Clock
-field Options.DB DB
 field Options.KeepCompleted time.Duration
 field Options.KeepFailed time.Duration
 field Options.Lease time.Duration
@@ -57,6 +57,7 @@ field Options.Notify Notifier
 field Options.Observers []Observer
 field Options.PollEvery time.Duration
 field Options.Queues map[string]int
+field Options.StopWait time.Duration
 field Options.Table string
 field Outcome.Err error
 field Outcome.Lost bool
@@ -90,12 +91,9 @@ field Record.UniqueKey string
 field ScheduleOptions.Name string
 func DefaultBackoff(attempt int) time.Duration
 func Fail(err error) error
-func New(o Options) *Queue
+func New(db pg.DB) *Queue
+func NewWith(db pg.DB, o Options) *Queue
 func Snooze(d time.Duration) error
-method DB.Begin func(ctx context.Context) (pgx.Tx, error)
-method DB.Exec func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
-method DB.Query func(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
-method DB.QueryRow func(ctx context.Context, sql string, args ...any) pgx.Row
 method Job.Complete func(ctx context.Context, tx pgx.Tx) error
 method Job.Fence func(ctx context.Context, tx pgx.Tx) error
 method Kind.Cron func(spec string, args T, opts ...ScheduleOptions)
@@ -110,11 +108,13 @@ method Observer.Start func(ctx context.Context, job Record) context.Context
 method Querier.Exec func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 method Querier.QueryRow func(ctx context.Context, sql string, args ...any) pgx.Row
 method Queue.Cancel func(ctx context.Context, id uuid.UUID) error
+method Queue.Check func(ctx context.Context) error
 method Queue.Counts func(ctx context.Context) ([]Count, error)
 method Queue.Get func(ctx context.Context, id uuid.UUID) (Record, error)
 method Queue.Kind func[T any](name string, handle func(ctx context.Context, job Job[T]) error, opts ...KindOptions) *Kind[T]
 method Queue.List func(ctx context.Context, o ListOptions) ([]Record, error)
 method Queue.Migrations func() migrate.Set
+method Queue.Name func() string
 method Queue.Named func(name string) NamedQueue
 method Queue.Pause func(ctx context.Context, queue, reason string) error
 method Queue.Pauses func(ctx context.Context) ([]Paused, error)
@@ -122,9 +122,11 @@ method Queue.Prune func(ctx context.Context) (int, error)
 method Queue.Resume func(ctx context.Context, queue string) error
 method Queue.Retry func(ctx context.Context, id uuid.UUID) error
 method Queue.Work func(ctx context.Context) (int, error)
-method Queue.Worker func() bites.Service
+method Queue.Worker func() *Worker
+method Worker.Check func(ctx context.Context) error
+method Worker.Name func() string
+method Worker.Run func(ctx context.Context) error
 type Count struct
-type DB interface
 type EnqueueOptions struct
 type Enqueued struct
 type Job[T any] struct
@@ -142,6 +144,7 @@ type Queue struct
 type Record struct
 type ScheduleOptions struct
 type State string
+type Worker struct
 var ErrFinished error
 var ErrLost
 var ErrNotFound error

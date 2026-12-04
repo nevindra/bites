@@ -11,7 +11,7 @@
 // and works with Valkey as it does with Redis.
 //
 // A session's key carries a TTL that Redis enforces, so an expired session is deleted by Redis and
-// nothing sweeps: there is no Service to register. Whether a session has expired is judged on the
+// nothing sweeps and nothing migrates. Whether a session has expired is judged on the
 // application's clock, bites.Now(ctx), never on Redis's: the expiry is kept in the session and
 // compared with the application's now, and the TTL only frees the space.
 //
@@ -19,9 +19,14 @@
 // shard and its scripts work on a cluster. Give each Store its own Prefix to spread several over a
 // cluster.
 //
+// A Store is also a Component (ADR 0079) with one facet, Check: give it to app.Manage and an
+// unreachable Redis stops the start, naming the Store, instead of failing the first request that
+// asks for a session. The application owns the client and closes it after the app has stopped.
+//
 //	client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
-//	store := redissession.New(redissession.Options{Client: client})
-//	carts := bites.NewSessions[Login](bites.SessionOptions{Keys: keys, Store: store})
+//	store := redissession.New(client)
+//	app.Manage(store)
+//	carts := bites.NewSessions[Login](app, bites.SessionOptions{Keys: keys, Store: store})
 package redissession
 
 import (
@@ -56,12 +61,8 @@ var (
 	_ bites.OwnerSessionStore = (*Store)(nil)
 )
 
-// Options are the settings of New.
+// Options are the settings of NewWith. The zero Options is New's: the default prefix.
 type Options struct {
-	// Client is the application's client. Required. It is any redis.UniversalClient: a *redis.Client
-	// for one server (Redis or Valkey), a Sentinel client from redis.NewFailoverClient, a
-	// *redis.ClusterClient or a *redis.Ring. The Store never closes it.
-	Client redis.UniversalClient
 	// Prefix is what every key of this Store starts with, inside braces so a cluster keeps them on
 	// one shard. Empty means "bites:session". It must not contain '{' or '}'. Applications that
 	// share a Redis and want separate sessions use different prefixes; two Sessions types over one
@@ -72,8 +73,9 @@ type Options struct {
 // Store implements bites.OwnerSessionStore over Redis or Valkey. Make one with New; the zero value
 // is not usable. It is safe for concurrent use, and any number of instances may share a Redis.
 type Store struct {
-	opt Options
-	tag string // "{prefix}:"
+	client redis.UniversalClient
+	opt    Options
+	tag    string // "{prefix}:"
 }
 
 // save writes a session. KEYS: the session, the owner's set (the session again when the owner is
@@ -149,16 +151,25 @@ end
 return n
 `)
 
-// New returns a Store; it connects nothing and creates nothing. It panics, naming the line that
-// called it, when Client is nil or Prefix contains a brace.
-func New(o Options) *Store {
-	_, file, line, _ := runtime.Caller(1)
+// New returns a Store on client with the default prefix; it connects nothing and creates nothing.
+// client is the application's: any redis.UniversalClient, a *redis.Client for one server (Redis or
+// Valkey), a Sentinel client from redis.NewFailoverClient, a *redis.ClusterClient or a
+// *redis.Ring. The Store never closes it. New panics, naming the line that called it, when client
+// is nil.
+func New(client redis.UniversalClient) *Store { return newStore("New", client, Options{}) }
+
+// NewWith is New with the settings of o. It panics, naming the line that called it, when client is
+// nil or Prefix contains a brace.
+func NewWith(client redis.UniversalClient, o Options) *Store { return newStore("NewWith", client, o) }
+
+func newStore(fn string, client redis.UniversalClient, o Options) *Store {
+	_, file, line, _ := runtime.Caller(2)
 	where := fmt.Sprintf("%s:%d", filepath.Base(file), line)
 	fail := func(format string, args ...any) {
-		panic(fmt.Sprintf("redissession.New: %s\n\tregistered at %s", fmt.Sprintf(format, args...), where))
+		panic(fmt.Sprintf("redissession.%s: %s\n\tregistered at %s", fn, fmt.Sprintf(format, args...), where))
 	}
-	if o.Client == nil {
-		fail("Client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: \"localhost:6379\"})")
+	if client == nil {
+		fail("client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: \"localhost:6379\"})")
 	}
 	if o.Prefix == "" {
 		o.Prefix = DefaultPrefix
@@ -166,7 +177,21 @@ func New(o Options) *Store {
 	if strings.ContainsAny(o.Prefix, "{}") {
 		fail("Prefix %q contains a brace: the Store puts the prefix inside braces, a Redis Cluster hash tag, so give a prefix such as %q without '{' or '}', or leave it empty for %q", o.Prefix, strings.NewReplacer("{", "", "}", "").Replace(o.Prefix), DefaultPrefix)
 	}
-	return &Store{opt: o, tag: "{" + o.Prefix + "}:"}
+	return &Store{client: client, opt: o, tag: "{" + o.Prefix + "}:"}
+}
+
+// Name is what the log and the errors of a failed start call the Store by: "redissession/<prefix>"
+// ("redissession/bites:session" by default).
+func (s *Store) Name() string { return "redissession/" + s.opt.Prefix }
+
+// Check pings Redis. It is the Store's check at start, run by app.Manage before the app accepts
+// connections: an unreachable server, or a wrong password, stops the start naming the Store, and
+// the error says what Redis answered.
+func (s *Store) Check(ctx context.Context) error {
+	if err := s.client.Ping(ctx).Err(); err != nil {
+		return fmt.Errorf("redissession: Redis does not answer PING: %w: check the address and the credentials of the client given to redissession.New", err)
+	}
+	return nil
 }
 
 // hash is what an id or an owner is stored as: the id is never written to Redis.
@@ -194,7 +219,7 @@ func ttl(expires, now time.Time) int64 {
 // server whose clock drifts from the application's, or an application on a test clock, does not
 // disagree with the cookie. A ctx that carries no app (a test's context.Background) reads time.Now().
 func (s *Store) Load(ctx context.Context, id string) ([]byte, bool, error) {
-	v, err := s.opt.Client.HMGet(ctx, s.idKey(hash(id)), "e", "d").Result()
+	v, err := s.client.HMGet(ctx, s.idKey(hash(id)), "e", "d").Result()
 	if err != nil {
 		return nil, false, fmt.Errorf("redissession: load: %w", err)
 	}
@@ -231,7 +256,7 @@ func (s *Store) SaveOwned(ctx context.Context, id, owner string, data []byte, ex
 		oh = hash(owner)
 		ownerKey = s.ownerKey(oh)
 	}
-	err := save.Run(ctx, s.opt.Client, []string{s.idKey(h), ownerKey},
+	err := save.Run(ctx, s.client, []string{s.idKey(h), ownerKey},
 		oh, expires.UnixMicro(), ttl(expires, now), data, now.UnixMicro(), h).Err()
 	if err != nil {
 		return fmt.Errorf("redissession: save: %w", err)
@@ -251,7 +276,7 @@ func (s *Store) Touch(ctx context.Context, id string, expires time.Time) (bool, 
 	h := hash(id)
 	key := s.idKey(h)
 	for range touchTries {
-		oh, err := s.opt.Client.HGet(ctx, key, "o").Result()
+		oh, err := s.client.HGet(ctx, key, "o").Result()
 		if errors.Is(err, redis.Nil) {
 			return false, nil
 		}
@@ -262,7 +287,7 @@ func (s *Store) Touch(ctx context.Context, id string, expires time.Time) (bool, 
 		if oh != "" {
 			ownerKey = s.ownerKey(oh)
 		}
-		r, err := touch.Run(ctx, s.opt.Client, []string{key, ownerKey}, oh, expires.UnixMicro(), ttl(expires, now), now.UnixMicro(), h).Int()
+		r, err := touch.Run(ctx, s.client, []string{key, ownerKey}, oh, expires.UnixMicro(), ttl(expires, now), now.UnixMicro(), h).Int()
 		if err != nil {
 			return false, fmt.Errorf("redissession: touch: %w", err)
 		}
@@ -276,7 +301,7 @@ func (s *Store) Touch(ctx context.Context, id string, expires time.Time) (bool, 
 // Delete forgets id. Deleting an id that has nothing is not an error. The id stays in its owner's set
 // until the set is trimmed or DeleteOwner passes it, and is never counted there.
 func (s *Store) Delete(ctx context.Context, id string) error {
-	if err := s.opt.Client.Del(ctx, s.idKey(hash(id))).Err(); err != nil {
+	if err := s.client.Del(ctx, s.idKey(hash(id))).Err(); err != nil {
 		return fmt.Errorf("redissession: delete: %w", err)
 	}
 	return nil
@@ -294,7 +319,7 @@ func (s *Store) DeleteOwner(ctx context.Context, owner, keep string) (int, error
 	}
 	oh := hash(owner)
 	ownerKey := s.ownerKey(oh)
-	members, err := s.opt.Client.ZRange(ctx, ownerKey, 0, -1).Result()
+	members, err := s.client.ZRange(ctx, ownerKey, 0, -1).Result()
 	if err != nil {
 		return 0, fmt.Errorf("redissession: delete owner: %w", err)
 	}
@@ -313,7 +338,7 @@ func (s *Store) DeleteOwner(ctx context.Context, owner, keep string) (int, error
 			args = append(args, m)
 		}
 		members = members[n:]
-		c, err := deleteOwner.Run(ctx, s.opt.Client, keys, args...).Int()
+		c, err := deleteOwner.Run(ctx, s.client, keys, args...).Int()
 		if err != nil {
 			return total, fmt.Errorf("redissession: delete owner: %w", err)
 		}

@@ -60,7 +60,7 @@ func TestAKeyThatCannotBeUsedIsAnErrorSayingWhatToChange(t *testing.T) {
 		if _, err := c.Increment(ctx, key, 1, time.Minute); err == nil {
 			t.Errorf("Increment(%q) returned no error", key)
 		}
-		if _, err := c.Lock(ctx, key, time.Minute, 0); err == nil {
+		if _, err := c.TryLock(ctx, key, time.Minute); err == nil {
 			t.Errorf("Lock(%q) returned no error", key)
 		}
 	}
@@ -79,7 +79,7 @@ func TestATTLThatIsNotPositiveIsAnErrorNotAForeverEntry(t *testing.T) {
 		if _, err := c.Increment(ctx, "k", 1, ttl); err == nil {
 			t.Errorf("Increment with ttl %v returned no error", ttl)
 		}
-		if _, err := c.Lock(ctx, "k", ttl, 0); err == nil {
+		if _, err := c.TryLock(ctx, "k", ttl); err == nil {
 			t.Errorf("Lock with ttl %v returned no error", ttl)
 		}
 	}
@@ -468,7 +468,7 @@ func TestAStoreFailureIsReturnedWrappedAndNeverTakenForAMiss(t *testing.T) {
 	if err := c.Set(ctx, "k", 1, time.Minute); !errors.Is(err, boom) {
 		t.Errorf("Set = %v", err)
 	}
-	if _, err := c.Lock(ctx, "k", time.Minute, 0); !errors.Is(err, boom) || errors.Is(err, cache.ErrLocked) {
+	if _, err := c.TryLock(ctx, "k", time.Minute); !errors.Is(err, boom) || errors.Is(err, cache.ErrLocked) {
 		t.Errorf("Lock = %v; want the store's error, not ErrLocked: a store that is down is not a lock that is held", err)
 	}
 }
@@ -552,7 +552,7 @@ func BenchmarkRememberHit(b *testing.B) {
 	}
 }
 
-func TestAnExclusiveRememberWhoseWaitEndsIsErrLockedAndNeverRunsTheFunctionBesideTheHolder(t *testing.T) {
+func TestAnExclusiveRememberWhoseCtxEndsGetsItsErrorAndNeverRunsTheFunctionBesideTheHolder(t *testing.T) {
 	ctx, _ := cachetest.Context(t)
 	store := cache.NewMemory(cache.MemoryOptions{})
 	a, b := cache.New(cache.Options{Store: store}), cache.New(cache.Options{Store: store})
@@ -563,19 +563,21 @@ func TestAnExclusiveRememberWhoseWaitEndsIsErrLockedAndNeverRunsTheFunctionBesid
 			close(entered)
 			<-release
 			return 7, nil
-		}, cache.Exclusive(time.Second))
+		}, cache.Exclusive())
 		done <- err
 	}()
 	<-entered
 	var ranOnB atomic.Int32
 	fnB := func(context.Context) (int, error) { ranOnB.Add(1); return 8, nil }
 	start := time.Now()
-	_, err := b.Remember(ctx, "report", time.Minute, fnB, cache.Exclusive(100*time.Millisecond))
-	if !errors.Is(err, cache.ErrLocked) || !strings.Contains(err.Error(), `the value of "report" is being computed on another instance (Exclusive) and was not stored before the wait of 100ms ended, so the function was not run here: give Exclusive a longer wait`) {
-		t.Fatalf("Remember on the second instance = %v; want ErrLocked saying what to change", err)
+	short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	_, err := b.Remember(short, "report", time.Minute, fnB, cache.Exclusive())
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Remember on the second instance = %v; want its ctx's error: the wait is the context's", err)
 	}
 	if d := time.Since(start); d < 90*time.Millisecond || d > 2*time.Second {
-		t.Fatalf("gave up after %v; want about the wait of 100ms", d)
+		t.Fatalf("gave up after %v; want about the ctx's 100ms", d)
 	}
 	if ranOnB.Load() != 0 {
 		t.Fatal("the second instance ran the function while the first held the lock")
@@ -584,7 +586,7 @@ func TestAnExclusiveRememberWhoseWaitEndsIsErrLockedAndNeverRunsTheFunctionBesid
 	if err := <-done; err != nil {
 		t.Fatalf("Remember on the holder = %v", err)
 	}
-	if v, err := b.Remember(ctx, "report", time.Minute, fnB, cache.Exclusive(0)); err != nil || v != 7 || ranOnB.Load() != 0 {
+	if v, err := b.Remember(ctx, "report", time.Minute, fnB, cache.Exclusive()); err != nil || v != 7 || ranOnB.Load() != 0 {
 		t.Fatalf("Remember after the holder stored = (%d, %v), the function run %d times; want the holder's 7 and no run", v, err, ranOnB.Load())
 	}
 }
@@ -598,9 +600,9 @@ func TestAnExclusiveRememberWaitsForTheHoldersValue(t *testing.T) {
 		close(entered)
 		time.Sleep(80 * time.Millisecond)
 		return 1, nil
-	}, cache.Exclusive(time.Second))
+	}, cache.Exclusive())
 	<-entered
-	v, err := b.Remember(ctx, "k", time.Minute, func(context.Context) (int, error) { return 2, nil }, cache.Exclusive(5*time.Second))
+	v, err := b.Remember(ctx, "k", time.Minute, func(context.Context) (int, error) { return 2, nil }, cache.Exclusive())
 	if err != nil || v != 1 {
 		t.Fatalf("Remember while another instance computes = (%d, %v); want its 1", v, err)
 	}
@@ -617,11 +619,11 @@ func TestWhenTheExclusiveHolderFailsAWaiterTakesTheLockAndRunsTheFunction(t *tes
 			close(entered)
 			time.Sleep(50 * time.Millisecond)
 			return 0, errors.New("upstream down")
-		}, cache.Exclusive(time.Second))
+		}, cache.Exclusive())
 		failed <- err
 	}()
 	<-entered
-	v, err := b.Remember(ctx, "k", time.Minute, func(context.Context) (int, error) { return 2, nil }, cache.Exclusive(5*time.Second))
+	v, err := b.Remember(ctx, "k", time.Minute, func(context.Context) (int, error) { return 2, nil }, cache.Exclusive())
 	if err != nil || v != 2 {
 		t.Fatalf("Remember after the holder failed = (%d, %v); want its own 2, computed under the lock the holder gave back", v, err)
 	}
@@ -632,16 +634,13 @@ func TestWhenTheExclusiveHolderFailsAWaiterTakesTheLockAndRunsTheFunction(t *tes
 
 func TestTheLockOfExclusiveIsNotACallersLockOfTheSameName(t *testing.T) {
 	c, ctx, _ := newCache(t, cache.Options{})
-	l, err := c.Lock(ctx, "k", time.Minute, 0)
+	l, err := c.TryLock(ctx, "k", time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer l.Release(ctx)
-	if v, err := c.Remember(ctx, "k", time.Minute, func(context.Context) (int, error) { return 3, nil }, cache.Exclusive(0)); err != nil || v != 3 {
+	if v, err := c.Remember(ctx, "k", time.Minute, func(context.Context) (int, error) { return 3, nil }, cache.Exclusive()); err != nil || v != 3 {
 		t.Fatalf("Remember with Exclusive beside a Lock of the same name = (%d, %v); want (3, nil)", v, err)
-	}
-	if _, err := c.Remember(ctx, "j", time.Minute, func(context.Context) (int, error) { return 3, nil }, cache.Exclusive(-time.Second)); err == nil || !strings.Contains(err.Error(), "Exclusive's wait is -1s: give how long to wait for another instance's value, or zero to look once") {
-		t.Fatalf("Remember with a negative wait = %v; want an error saying what to give", err)
 	}
 }
 
@@ -649,7 +648,7 @@ func TestAStaleValueIsServedAtOnceWhileAnExclusiveRefreshRuns(t *testing.T) {
 	c, ctx, clk := newCache(t, cache.Options{})
 	var calls atomic.Int32
 	fn := func(context.Context) (int32, error) { return calls.Add(1), nil }
-	opts := []cache.RememberOption{cache.StaleFor(time.Hour), cache.Exclusive(time.Second)}
+	opts := []cache.RememberOption{cache.StaleFor(time.Hour), cache.Exclusive()}
 	if v, err := c.Remember(ctx, "k", time.Minute, fn, opts...); err != nil || v != 1 {
 		t.Fatalf("first Remember = (%d, %v)", v, err)
 	}

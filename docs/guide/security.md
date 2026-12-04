@@ -372,19 +372,21 @@ The API document lists the 429 of a limiter given with `Use` by itself, but it c
 The in-memory store holds at most `MaxKeys` keys (100,000 by default, about 5 MB), so a client that rotates keys cannot grow it. **Several instances of the app each count on their own**: with the in-memory store, N instances allow N times the limit, and a sign-in, an emailed code or an invitation limit is a security control that should hold for the application. Give the limiter a shared [`limit.Store`](../reference/limit.md#limitstore) to share its buckets. With Postgres it is the module [`pgratelimit`](../reference/pgratelimit.md): one table, one statement and one round trip for each limited request, the key kept only as a hash. One store serves every limiter: each `limit.Rate` gives the store its `Name` with every take, so one email limited for sign-in and for invitations is two buckets. Two limiters of one `Name` that the app is given are refused at Registration, naming both places; a limiter used only through `Allow` runs inside a handler, which Registration cannot see, so give it a `Name` no other limiter has:
 
 ```go
-store := pgratelimit.New(pgratelimit.Options{DB: pool})
-app.Manage(store.Service()) // deletes the rows of buckets that have been full for a while
+db := pg.Open(cfg.DatabaseURL, pg.Options{})
+store := pgratelimit.New(db)
+app.Manage(db, store) // the pool makes the table at start; the store deletes the rows of buckets that have been full for a while
 perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store})
 invites := limit.NewRate(limit.RateOptions{Name: "invite", Limit: 20, Period: time.Hour, Store: store})
 ```
 
-Make its table with `pgmigrate.Run(ctx, pool, store.Migrations())` before the app starts ([Migrating the database](./migrations.md)). Keep the cheap in-memory limit by address first (`app.Use` with a limiter that has no `Store`) so a flood is stopped before it reaches the database, and use the shared store for the limits that must hold across instances. The time a bucket is measured on is the app's clock, so keep the instances' clocks within a second of each other (NTP): a skew of `s` moves a limit by `s` of bucket. The table is `UNLOGGED`, so a crash or failover of Postgres resets every limit once. A store's error is a 500: if you would rather let requests through while the database is down, make your store say so.
+The store is a Component that brings its own table: `app.Manage(db, store)` has the pool apply it at start and refuses to start on a table behind it ([Migrating the database](./migrations.md)). Keep the cheap in-memory limit by address first (`app.Use` with a limiter that has no `Store`) so a flood is stopped before it reaches the database, and use the shared store for the limits that must hold across instances. The time a bucket is measured on is the app's clock, so keep the instances' clocks within a second of each other (NTP): a skew of `s` moves a limit by `s` of bucket. The table is `UNLOGGED`, so a crash or failover of Postgres resets every limit once. A store's error is a 500: if you would rather let requests through while the database is down, make your store say so.
 
-**With Redis or Valkey, it is the module [`redisratelimit`](../reference/redisratelimit.md)**, which takes the application's `redis.UniversalClient` and needs no table and no Service, because Redis deletes a bucket when its TTL ends. A limit is one Lua script and one round trip, the key kept only as a hash, and one store serves every limiter as above:
+**With Redis or Valkey, it is the module [`redisratelimit`](../reference/redisratelimit.md)**, which takes the application's `redis.UniversalClient` and needs no table and no sweep, because Redis deletes a bucket when its TTL ends (give it to `app.Manage` and an unreachable Redis stops the start instead of failing the first limited request). A limit is one Lua script and one round trip, the key kept only as a hash, and one store serves every limiter as above:
 
 ```go
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
-store := redisratelimit.New(redisratelimit.Options{Client: client})
+store := redisratelimit.New(client)
+app.Manage(store) // optional: a Redis that does not answer PING stops the start
 perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store})
 ```
 
@@ -472,19 +474,21 @@ func signOutElsewhere(ctx context.Context, login bites.Session[Login]) (int, err
 }
 ```
 
-**With Postgres, the store is the module [`pgsession`](../reference/pgsession.md).** It is an `OwnerSessionStore` over the application's `pgxpool.Pool` that keeps only the SHA-256 of each id; make its table with `pgmigrate.Run(ctx, pool, store.Migrations())` before the app starts and register `store.Service()`, which deletes expired rows:
+**With Postgres, the store is the module [`pgsession`](../reference/pgsession.md).** It is an `OwnerSessionStore` over the application's `*pg.Pool` that keeps only the SHA-256 of each id and is a Component: `app.Manage(db, store)` has the pool make its table at start and the store delete expired rows while the app serves:
 
 ```go
-store := pgsession.New(pgsession.Options{DB: pool})
-app.Manage(store.Service())
+db := pg.Open(cfg.DatabaseURL, pg.Options{})
+store := pgsession.New(db)
+app.Manage(db, store)
 bites.NewSessions[Login](app, bites.SessionOptions{Keys: keys, Store: store})
 ```
 
-**With Redis or Valkey, the store is the module [`redissession`](../reference/redissession.md).** It is an `OwnerSessionStore` over the application's `redis.UniversalClient` that keeps only the SHA-256 of each id and of each owner and gives each session a TTL, so Redis deletes it when it ends and nothing is registered or created:
+**With Redis or Valkey, the store is the module [`redissession`](../reference/redissession.md).** It is an `OwnerSessionStore` over the application's `redis.UniversalClient` that keeps only the SHA-256 of each id and of each owner and gives each session a TTL, so Redis deletes it when it ends and nothing is created or swept (`app.Manage(store)` is optional and makes a Redis that does not answer stop the start):
 
 ```go
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
-store := redissession.New(redissession.Options{Client: client})
+store := redissession.New(client)
+app.Manage(store)
 bites.NewSessions[Login](app, bites.SessionOptions{Keys: keys, Store: store})
 ```
 

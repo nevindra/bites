@@ -8,11 +8,12 @@
 
 ```go
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379"}) // Valkey too
-store := redisratelimit.New(redisratelimit.Options{Client: client})
+store := redisratelimit.New(client)
+app.Manage(store) // optional: an unreachable Redis stops the start, naming the Store
 perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store})
 ```
 
-There is no table to create and no Service to register: a bucket is one key, and Redis deletes it when its TTL ends.
+There is no table to create and nothing to sweep: a bucket is one key, and Redis deletes it when its TTL ends. A Store is a [Component](./app.md#appmanage) with one facet, [`Check`](#redisratelimitstorecheck), so giving it to `app.Manage` makes a Redis that does not answer a refusal of the start instead of a 500 on the first limited request; a Store that is not given to `Manage` works the same without the check.
 
 What to know before using it:
 
@@ -28,27 +29,50 @@ What to know before using it:
 ### `redisratelimit.New`
 
 ```go
-func New(o Options) *Store
+func New(client redis.UniversalClient) *Store
 ```
 
-New returns a Store and connects nothing. It panics, `redisratelimit.New: <reason>` and `registered at file.go:N` on the next line, for each row of this table:
+New returns a Store on `client`, the application's: any `redis.UniversalClient`, a `*redis.Client` for one server (Redis or Valkey), a Sentinel client from `redis.NewFailoverClient`, a `*redis.ClusterClient` or a `*redis.Ring`; a bucket is one key, so a cluster spreads buckets over its shards. It uses the default prefix and connects nothing. The Store never closes the client. [`NewWith`](#redisratelimitnewwith) takes the settings. It panics, `redisratelimit.New: <reason>` (`redisratelimit.NewWith: <reason>` from `NewWith`) and `registered at file.go:N` on the next line, for each row of this table:
 
 | Mistake | Message begins |
 |---|---|
-| `Client` is nil | `Client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: "localhost:6379"})` |
+| `client` is nil | `client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: "localhost:6379"})` |
 
 Not refused here: two limiters of one `Name` the app is given are refused at Registration by the core, and a limiter used only through `Allow` cannot be seen ([`limit`](./limit.md)); nor can a Redis that evicts keys, before a request.
+
+### `redisratelimit.NewWith`
+
+```go
+func NewWith(client redis.UniversalClient, o Options) *Store
+```
+
+NewWith is `New` with the settings of `o`; the row above is its refusal.
 
 ### `redisratelimit.Options`
 
 ```go
 type Options struct {
-	Client redis.UniversalClient
 	Prefix string
 }
 ```
 
-`Client` is the application's client; required. It is any `redis.UniversalClient`: a `*redis.Client` for one server (Redis or Valkey), a Sentinel client from `redis.NewFailoverClient`, a `*redis.ClusterClient` or a `*redis.Ring`. The Store never closes it. `Prefix` is what every key starts with, before a colon, `bites:ratelimit` when empty; applications that share a Redis and want separate buckets use different prefixes.
+`Prefix` is what every key starts with, before a colon, `bites:ratelimit` when empty; applications that share a Redis and want separate buckets use different prefixes. The client is not an option: it is the first argument of `New` and `NewWith`.
+
+### `redisratelimit.Store.Name`
+
+```go
+func (s *Store) Name() string
+```
+
+Name is what the log and the errors of a failed start call the Store by: `redisratelimit/<prefix>`, `redisratelimit/bites:ratelimit` by default.
+
+### `redisratelimit.Store.Check`
+
+```go
+func (s *Store) Check(ctx context.Context) error
+```
+
+Check pings Redis. It is the Store's check at start, run by `app.Manage` before the app accepts connections: an unreachable server, or credentials it refuses, stops the start with `redisratelimit: Redis does not answer PING: <error>: check the address and the credentials of the client given to redisratelimit.New`, naming the Store.
 
 ### `redisratelimit.DefaultPrefix`
 

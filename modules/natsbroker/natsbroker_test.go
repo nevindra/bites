@@ -54,14 +54,14 @@ func prefixFor(t *testing.T) string { return fmt.Sprintf("t%d_%d", os.Getpid(), 
 // newBroker returns a started Broker, with the short backoff the tests need.
 func newBroker(t *testing.T, url, prefix string, o natsbroker.Options) *natsbroker.Broker {
 	t.Helper()
-	o.URL, o.Prefix = url, prefix
+	o.URL, o.Prefix = bites.NewSecret(url), prefix
 	if o.MinBackoff == 0 {
 		o.MinBackoff, o.MaxBackoff = 20*time.Millisecond, 100*time.Millisecond
 	}
 	b := natsbroker.New(o)
 	go b.Run(context.Background())
 	t.Cleanup(func() { b.Close() })
-	waitFor(t, "the broker to listen", b.Listening)
+	waitFor(t, "the broker to listen", b.Ready)
 	return b
 }
 
@@ -147,23 +147,24 @@ func TestNewRefusesAnOptionThatCannotWorkNamingTheLine(t *testing.T) {
 		o    natsbroker.Options
 		want string
 	}{
-		"no url":          {natsbroker.Options{}, "natsbroker.New: URL is empty: give the NATS server, such as nats://127.0.0.1:4222"},
-		"no scheme":       {natsbroker.Options{URL: "127.0.0.1:4222"}, `has no scheme: give nats://host:4222`},
-		"a bad second":    {natsbroker.Options{URL: ok + ",http://x:1"}, `has the scheme "http"`},
-		"no host":         {natsbroker.Options{URL: "nats://"}, "has no host: give nats://host:4222"},
-		"long prefix":     {natsbroker.Options{URL: ok, Prefix: strings.Repeat("p", 65)}, "Prefix is 65 bytes, over 64"},
-		"wildcard prefix": {natsbroker.Options{URL: ok, Prefix: "app.>"}, `Prefix "app.>" is not a NATS subject prefix: Prefix has '>' at byte 4, which NATS reads as a wildcard`},
-		"space prefix":    {natsbroker.Options{URL: ok, Prefix: "my app"}, "Prefix has a space or control character"},
-		"empty part":      {natsbroker.Options{URL: ok, Prefix: "a..b"}, "Prefix has an empty part"},
-		"system prefix":   {natsbroker.Options{URL: ok, Prefix: "$SYS"}, `Prefix "$SYS" begins with a name NATS reserves`},
-		"inbox prefix":    {natsbroker.Options{URL: ok, Prefix: "_INBOX.x"}, "reserves"},
-		"backoff":         {natsbroker.Options{URL: ok, MinBackoff: time.Second, MaxBackoff: time.Millisecond}, "MaxBackoff 1ms is below MinBackoff 1s"},
-		"negative":        {natsbroker.Options{URL: ok, KeepAlive: -1}, "a duration is negative"},
+		"no url":                        {natsbroker.Options{}, "natsbroker.New: URL is empty: give the NATS server as a bites.Secret, such as bites.NewSecret(\"nats://127.0.0.1:4222\")"},
+		"no scheme":                     {natsbroker.Options{URL: bites.NewSecret("127.0.0.1:4222")}, `has no scheme: give nats://host:4222`},
+		"a bad second":                  {natsbroker.Options{URL: bites.NewSecret(ok + ",http://x:1")}, `has the scheme "http"`},
+		"a bad second, with a password": {natsbroker.Options{URL: bites.NewSecret(ok + ",hunter2@x:1")}, `entry 2 of the URL has no scheme`},
+		"no host":                       {natsbroker.Options{URL: bites.NewSecret("nats://")}, "has no host: give nats://host:4222"},
+		"long prefix":                   {natsbroker.Options{URL: bites.NewSecret(ok), Prefix: strings.Repeat("p", 65)}, "Prefix is 65 bytes, over 64"},
+		"wildcard prefix":               {natsbroker.Options{URL: bites.NewSecret(ok), Prefix: "app.>"}, `Prefix "app.>" is not a NATS subject prefix: Prefix has '>' at byte 4, which NATS reads as a wildcard`},
+		"space prefix":                  {natsbroker.Options{URL: bites.NewSecret(ok), Prefix: "my app"}, "Prefix has a space or control character"},
+		"empty part":                    {natsbroker.Options{URL: bites.NewSecret(ok), Prefix: "a..b"}, "Prefix has an empty part"},
+		"system prefix":                 {natsbroker.Options{URL: bites.NewSecret(ok), Prefix: "$SYS"}, `Prefix "$SYS" begins with a name NATS reserves`},
+		"inbox prefix":                  {natsbroker.Options{URL: bites.NewSecret(ok), Prefix: "_INBOX.x"}, "reserves"},
+		"backoff":                       {natsbroker.Options{URL: bites.NewSecret(ok), MinBackoff: time.Second, MaxBackoff: time.Millisecond}, "MaxBackoff 1ms is below MinBackoff 1s"},
+		"negative":                      {natsbroker.Options{URL: bites.NewSecret(ok), KeepAlive: -1}, "a duration is negative"},
 	} {
 		func() {
 			defer func() {
 				r, _ := recover().(string)
-				if !strings.Contains(r, tc.want) || !strings.Contains(r, "\n\tregistered at natsbroker_test.go:") {
+				if !strings.Contains(r, tc.want) || !strings.Contains(r, "\n\tregistered at natsbroker_test.go:") || strings.Contains(r, "hunter2") {
 					t.Errorf("%s: panic %q, want %q and the line", name, r, tc.want)
 				}
 			}()
@@ -173,7 +174,7 @@ func TestNewRefusesAnOptionThatCannotWorkNamingTheLine(t *testing.T) {
 }
 
 func TestANameNatsCouldReadAsSomethingElseIsRefusedAndNeverEscaped(t *testing.T) {
-	b := natsbroker.New(natsbroker.Options{URL: "nats://127.0.0.1:1"})
+	b := natsbroker.New(natsbroker.Options{URL: bites.NewSecret("nats://127.0.0.1:1")})
 	defer b.Close()
 	for name, want := range map[string]string{
 		"":                       "the name is empty",
@@ -208,24 +209,21 @@ func TestANameNatsCouldReadAsSomethingElseIsRefusedAndNeverEscaped(t *testing.T)
 }
 
 func TestAPublishBeforeRunHasConnectedIsNotConnectedAndSendsNothing(t *testing.T) {
-	b := natsbroker.New(natsbroker.Options{URL: "nats://127.0.0.1:1"})
+	b := natsbroker.New(natsbroker.Options{URL: bites.NewSecret("nats://127.0.0.1:1")})
 	defer b.Close()
 	err := b.Publish(context.Background(), "room.1", []byte(`"x"`))
-	if !errors.Is(err, natsbroker.ErrNotConnected) || !strings.Contains(err.Error(), "go broker.Run(ctx)") {
-		t.Fatalf("Publish before Run returned %v, want ErrNotConnected saying to start Run", err)
+	if !errors.Is(err, natsbroker.ErrNotConnected) || !strings.Contains(err.Error(), "give the Broker to app.Manage") {
+		t.Fatalf("Publish before Run returned %v, want ErrNotConnected saying to give the Broker to app.Manage", err)
 	}
-	if b.Listening() {
+	if b.Ready() {
 		t.Fatal("a Broker that never ran claims to listen")
 	}
 }
 
 func TestAServerThatIsNotThereIsRetriedWithTheErrorAndThePauseLoggedAndPublishIsNotConnected(t *testing.T) {
 	var logs logBuf
-	var states []bool
-	var mu sync.Mutex
 	b := natsbroker.New(natsbroker.Options{
-		URL: "nats://127.0.0.1:1", MinBackoff: 10 * time.Millisecond, MaxBackoff: 20 * time.Millisecond, Log: logs.logger(),
-		OnState: func(up bool) { mu.Lock(); states = append(states, up); mu.Unlock() },
+		URL: bites.NewSecret("nats://127.0.0.1:1"), MinBackoff: 10 * time.Millisecond, MaxBackoff: 20 * time.Millisecond, Log: logs.logger(),
 	})
 	go b.Run(context.Background())
 	defer b.Close()
@@ -236,15 +234,13 @@ func TestAServerThatIsNotThereIsRetriedWithTheErrorAndThePauseLoggedAndPublishIs
 	if err := b.Publish(context.Background(), "room.1", []byte("1")); !errors.Is(err, natsbroker.ErrNotConnected) {
 		t.Fatalf("Publish with no server returned %v", err)
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(states) != 0 {
-		t.Fatalf("OnState was called %v for a connection that never was live", states)
+	if b.Ready() {
+		t.Fatal("a Broker whose connection never was live is ready")
 	}
 }
 
 func TestACloseStopsRunAndEverythingAfterItIsRefused(t *testing.T) {
-	b := natsbroker.New(natsbroker.Options{URL: "nats://127.0.0.1:1"})
+	b := natsbroker.New(natsbroker.Options{URL: bites.NewSecret("nats://127.0.0.1:1")})
 	ran := make(chan error, 1)
 	go func() { ran <- b.Run(context.Background()) }()
 	time.Sleep(20 * time.Millisecond)
@@ -266,7 +262,7 @@ func TestACloseStopsRunAndEverythingAfterItIsRefused(t *testing.T) {
 		t.Fatalf("Publish after Close returned %v, want ErrClosed", err)
 	}
 	b.Subscribe("x", realtime.Subscriber{Deliver: func([]byte) { t.Error("a subscription after Close was delivered") }})() // a no-op
-	late := natsbroker.New(natsbroker.Options{URL: "nats://127.0.0.1:1"})
+	late := natsbroker.New(natsbroker.Options{URL: bites.NewSecret("nats://127.0.0.1:1")})
 	late.Close()
 	if err := late.Run(context.Background()); !errors.Is(err, natsbroker.ErrClosed) {
 		t.Fatalf("Run after Close returned %v", err)
@@ -274,7 +270,7 @@ func TestACloseStopsRunAndEverythingAfterItIsRefused(t *testing.T) {
 }
 
 func TestARunCalledTwiceReturnsAnErrorNamingTheFix(t *testing.T) {
-	b := natsbroker.New(natsbroker.Options{URL: "nats://127.0.0.1:1"})
+	b := natsbroker.New(natsbroker.Options{URL: bites.NewSecret("nats://127.0.0.1:1")})
 	defer b.Close()
 	go b.Run(context.Background())
 	time.Sleep(20 * time.Millisecond)
@@ -284,7 +280,7 @@ func TestARunCalledTwiceReturnsAnErrorNamingTheFix(t *testing.T) {
 }
 
 func TestSocketOwnersRefuseABrokerNameItDoesNotCarry(t *testing.T) {
-	b := natsbroker.New(natsbroker.Options{URL: "nats://127.0.0.1:1"})
+	b := natsbroker.New(natsbroker.Options{URL: bites.NewSecret("nats://127.0.0.1:1")})
 	defer b.Close()
 	defer func() {
 		r := recover()
@@ -296,7 +292,7 @@ func TestSocketOwnersRefuseABrokerNameItDoesNotCarry(t *testing.T) {
 }
 
 func TestAKeyFromDataThatIsAWildcardIsAnErrorOfTheFamilyAndNothingIsSent(t *testing.T) {
-	b := natsbroker.New(natsbroker.Options{URL: "nats://127.0.0.1:1"})
+	b := natsbroker.New(natsbroker.Options{URL: bites.NewSecret("nats://127.0.0.1:1")})
 	defer b.Close()
 	rooms := realtime.NewTopics[line]("room.", b, realtime.TopicsOptions[line]{})
 	for _, key := range []string{">", "*", "a b", "7.", "7..8"} {
@@ -501,14 +497,12 @@ func TestSeveralSubscriptionsOfOneNameShareOneNatsSubscriptionAndEachGetsItsOwnB
 	}
 }
 
-func TestALostConnectionIsReopenedLoggedAndTellsEverySubscriptionItsGapOnceAndOnStateFollowsIt(t *testing.T) {
+func TestALostConnectionIsReopenedLoggedAndTellsEverySubscriptionItsGapOnceAndReadyFollowsIt(t *testing.T) {
 	url := natsURL(t)
 	px := newProxy(t, url)
 	p := prefixFor(t)
 	var logs logBuf
-	var mu sync.Mutex
-	var states []bool
-	b := newBroker(t, px.URL(), p, natsbroker.Options{Log: logs.logger(), OnState: func(up bool) { mu.Lock(); states = append(states, up); mu.Unlock() }})
+	b := newBroker(t, px.URL(), p, natsbroker.Options{Log: logs.logger()})
 	peer := newBroker(t, url, p, natsbroker.Options{})
 	var gaps atomic.Int32
 	heard := make(chan string, 8)
@@ -525,7 +519,7 @@ func TestALostConnectionIsReopenedLoggedAndTellsEverySubscriptionItsGapOnceAndOn
 	}
 
 	px.cut(true)
-	waitFor(t, "the broker to notice", func() bool { return !b.Listening() })
+	waitFor(t, "the broker to notice", func() bool { return !b.Ready() })
 	waitFor(t, "the loss to be logged", func() bool { return strings.Contains(logs.String(), "the NATS connection was lost") })
 	// A message the peer publishes now is lost to the cut instance: at most once.
 	if err := peer.Publish(context.Background(), "room.1", []byte(`"during"`)); err != nil {
@@ -539,7 +533,7 @@ func TestALostConnectionIsReopenedLoggedAndTellsEverySubscriptionItsGapOnceAndOn
 	// A subscription made while it is down is told of a gap too, once the connection is back.
 	b.Subscribe("room.3", realtime.Subscriber{Deliver: func([]byte) {}, Gap: func() { gaps.Add(1) }})
 	px.resume()
-	waitFor(t, "the broker to listen again", b.Listening)
+	waitFor(t, "the broker to listen again", b.Ready)
 	waitFor(t, "three gaps", func() bool { return gaps.Load() == 3 })
 	time.Sleep(100 * time.Millisecond)
 	if n := gaps.Load(); n != 3 {
@@ -551,11 +545,6 @@ func TestALostConnectionIsReopenedLoggedAndTellsEverySubscriptionItsGapOnceAndOn
 	if got := <-heard; got != `"after"` {
 		t.Fatalf("heard %q after the reconnect: the message of the gap is gone (at most once) and nothing unsent came late", got)
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	if fmt.Sprint(states) != "[true false true]" {
-		t.Fatalf("OnState was called with %v, want [true false true]", states)
-	}
 	if !strings.Contains(logs.String(), "retrying") || !strings.Contains(logs.String(), "retry_in") {
 		t.Fatalf("the retry was not logged with its pause:\n%s", logs.String())
 	}
@@ -566,7 +555,7 @@ func TestASubscriptionMadeBeforeRunConnectsIsDeliveredAfterAndToldTheGapOfTheFir
 	px := newProxy(t, url)
 	px.cut(true) // the server is not reachable yet
 	p := prefixFor(t)
-	b := natsbroker.New(natsbroker.Options{URL: px.URL(), Prefix: p, MinBackoff: 10 * time.Millisecond, MaxBackoff: 20 * time.Millisecond})
+	b := natsbroker.New(natsbroker.Options{URL: bites.NewSecret(px.URL()), Prefix: p, MinBackoff: 10 * time.Millisecond, MaxBackoff: 20 * time.Millisecond})
 	t.Cleanup(func() { b.Close() })
 	var gaps atomic.Int32
 	heard := make(chan string, 1)
@@ -574,7 +563,7 @@ func TestASubscriptionMadeBeforeRunConnectsIsDeliveredAfterAndToldTheGapOfTheFir
 	go b.Run(context.Background())
 	time.Sleep(100 * time.Millisecond)
 	px.resume()
-	waitFor(t, "the broker to listen", b.Listening)
+	waitFor(t, "the broker to listen", b.Ready)
 	waitFor(t, "the first gap", func() bool { return gaps.Load() == 1 })
 	if err := b.Publish(context.Background(), "room.1", []byte(`"late"`)); err != nil {
 		t.Fatal(err)
@@ -663,7 +652,7 @@ func TestATopicOnTheBrokerReachesTheListenersOfEveryInstanceAndTellsAGap(t *test
 			t.Fatal(err)
 		}
 	}
-	waitFor(t, "both Topics to listen", func() bool { return br[0].Listening() && br[1].Listening() })
+	waitFor(t, "both Topics to listen", func() bool { return br[0].Ready() && br[1].Ready() })
 	if err := topics[1].Publish("1", frame{Kind: "message", Text: "hi"}); err != nil {
 		t.Fatal(err)
 	}
@@ -702,10 +691,10 @@ func TestAFamilyKeyReachesTheInstanceThatHoldsTheSocketFromAnInstanceThatHoldsNo
 	}
 	fa := realtime.NewTopics[frame]("user.", a, realtime.TopicsOptions[frame]{})
 	fb := realtime.NewTopics[frame]("user.", b, realtime.TopicsOptions[frame]{})
-	app := bites.New()
+	app := bites.New(bites.Options{})
 
-	app.Public().WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[frame]) (bites.Inbox[frame, struct{}], error) {
-		return bites.Inbox[frame, struct{}]{}, fb.Subscribe("42", s)
+	app.Public().WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[frame]) (bites.SendOnly, error) {
+		return bites.SendOnly{}, fb.Subscribe("42", s)
 	})
 	c := bitetest.New(t, app).Dial("/ws")
 	waitFor(t, "the socket to join", func() bool { return fb.Len("42") == 1 })
@@ -753,7 +742,7 @@ func TestConcurrentSubscribeStopAndPublishNeverRaceOrLoseTheBrokerOrLeakASubscri
 }
 
 func TestAPublishWithNoConnectionIsErrNotConnectedWhichIsErrBrokerDownAndAClosedBrokerIsErrBrokerClosed(t *testing.T) {
-	b := natsbroker.New(natsbroker.Options{URL: "nats://127.0.0.1:1"})
+	b := natsbroker.New(natsbroker.Options{URL: bites.NewSecret("nats://127.0.0.1:1")})
 	err := b.Publish(context.Background(), "n", []byte(`"x"`))
 	if !errors.Is(err, natsbroker.ErrNotConnected) || !errors.Is(err, realtime.ErrBrokerDown) || errors.Is(err, realtime.ErrBrokerClosed) {
 		t.Fatalf("a Publish before Run connected is %v, want ErrNotConnected, which is realtime.ErrBrokerDown", err)
@@ -783,9 +772,35 @@ func TestAPublishWithNoConnectionIsErrNotConnectedWhichIsErrBrokerDownAndAClosed
 	}
 }
 
-func TestTheBrokerHasTheReadinessCapabilityOfTheCoreAndIsNotListeningBeforeRun(t *testing.T) {
-	var b realtime.Broker = natsbroker.New(natsbroker.Options{URL: "nats://127.0.0.1:1"})
-	if r, ok := b.(realtime.BrokerReadiness); !ok || r.Listening() {
-		t.Fatalf("a Broker that never connected: BrokerReadiness %v, Listening %v, want the capability and false", ok, ok && r.Listening())
+func TestTheBrokerIsAComponentWithRunReadyAndCloseAndNothingElse(t *testing.T) {
+	var b any = natsbroker.New(natsbroker.Options{URL: bites.NewSecret("nats://127.0.0.1:1")})
+	if _, ok := b.(bites.Runner); !ok {
+		t.Error("the Broker has no Run")
 	}
+	if r, ok := b.(bites.Readier); !ok || r.Ready() {
+		t.Errorf("a Broker that never connected: Readier %v, Ready %v, want the facet and false", ok, ok && r.Ready())
+	}
+	if _, ok := b.(io.Closer); !ok {
+		t.Error("the Broker has no Close")
+	}
+	if _, ok := b.(interface{ Listening() bool }); ok {
+		t.Error("the Broker still has Listening, which Ready replaced")
+	}
+}
+
+func TestABrokerGivenToManageIsRunByTheAppAndFeedsReadyzWithItsConnection(t *testing.T) {
+	url := natsURL(t)
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	app.Public()
+	broker := natsbroker.New(natsbroker.Options{URL: bites.NewSecret(url), Prefix: prefixFor(t), Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	app.Manage(broker)
+	c := bitetest.New(t, app)
+	waitFor(t, "the app to run the broker", broker.Ready)
+	c.Get("/readyz").Expect(200)
+	// A Broker that never connects: the app serves, and /readyz says it cannot hear.
+	app = bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	app.Public()
+	down := natsbroker.New(natsbroker.Options{URL: bites.NewSecret("nats://127.0.0.1:1"), MinBackoff: 10 * time.Millisecond, MaxBackoff: 20 * time.Millisecond, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	app.Manage(down)
+	bitetest.New(t, app).Get("/readyz").Expect(503)
 }

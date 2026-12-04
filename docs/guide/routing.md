@@ -37,7 +37,7 @@ r.Get("/files/{rest...}", file) // the rest of the path, possibly empty
 r.Handle("PURGE", "/cache", purge) // any other method token
 ```
 
-The methods are [`Router.Get`](../reference/app.md#routerget), [`Router.Post`](../reference/app.md#routerpost), [`Router.Put`](../reference/app.md#routerput), [`Router.Patch`](../reference/app.md#routerpatch), [`Router.Delete`](../reference/app.md#routerdelete), [`Router.Head`](../reference/app.md#routerhead) and [`Router.Options`](../reference/app.md#routeroptions). [`Router.Handle`](../reference/app.md#routerhandle) takes any method token as its first argument, for `PURGE`, `PROPFIND` and the like, and it registers a typed handler like the others. A typed route always has a method, so an empty one panics. A plain `http.Handler` is mounted with [`stdhttp.Mount`](./mounting-net-http.md), a [slow path](../adr/0019-plain-http-handlers-are-a-slow-path.md) that registers it once for each method it serves.
+The methods are [`Router.Get`](../reference/app.md#routerget), [`Router.Post`](../reference/app.md#routerpost), [`Router.Put`](../reference/app.md#routerput), [`Router.Patch`](../reference/app.md#routerpatch), [`Router.Delete`](../reference/app.md#routerdelete), [`Router.Head`](../reference/app.md#routerhead) and [`Router.Options`](../reference/app.md#routeroptions). [`Router.Handle`](../reference/app.md#routerhandle) takes any method token as its first argument, for `PURGE`, `PROPFIND` and the like, and it registers a typed handler like the others. A typed route always has a method, so an empty one panics. A plain `http.Handler` is mounted with [`stdhttp.Handle`](./mounting-net-http.md), a [slow path](../adr/0019-plain-http-handlers-are-a-slow-path.md) that registers it once for each method it serves.
 
 ## Matching a wildcard to a field
 
@@ -123,7 +123,7 @@ func pages(app *bites.App) {
 
 ## Listing the routes
 
-**`app.Routes()` returns every route registered so far, in the order it was registered**, as a `[]RouteInfo`: the same value [`UseEach`](./middleware.md#default-deny-a-middleware-built-for-each-route) is given for each route, so a startup check, a route table for the logs or a test that every route has a permission reads what the guard read. It includes routes mounted with `stdhttp.Mount`, WebSocket and Static routes, and the API document and the metrics page (marked `Builtin`); the paths of `Options.Health` are answered before routing and are not listed. The slice and each `Tags` are copies, so changing them changes nothing in the app. Call it after the last route is registered: called earlier, or from a `UseEach` function, it lists only the routes so far.
+**`app.Routes()` returns every route registered so far, in the order it was registered**, as a `[]RouteInfo`: the same value [`UseEach`](./middleware.md#default-deny-a-middleware-built-for-each-route) is given for each route, so a startup check, a route table for the logs or a test that every route has a permission reads what the guard read. It includes routes mounted with `stdhttp.Handle`, WebSocket and Static routes, and the API document and the metrics page (marked `Builtin`); the paths of `Options.Health` are answered before routing and are not listed. The slice and each `Tags` are copies, so changing them changes nothing in the app. Call it after the last route is registered: called earlier, or from a `UseEach` function, it lists only the routes so far.
 
 <!-- compiles: decls -->
 ```go
@@ -169,7 +169,7 @@ func routeNotes(app *bites.App) {
 }
 ```
 
-`URL` takes an Input value and reads its fields tagged `path` and `query`. The result is the route's whole pattern, the prefixes of its groups included (`/api/v1/notes/42` above), then the query as the route reads it: an unset `Opt` is left out, a list is repeated keys, a `comma` list is one value, a map is `filter[key]=value`. Each path value is escaped as one segment, so a slash, a `?` or a `..` in it reaches the handler as it was written, and a `{path...}` value keeps its slashes. It works once [`App.Check`](../reference/app.md#appcheck) has run (`ListenAndServe`, `Serve` and `bitetest.Start` run it), and before the app serves, so a test or a seed can use it.
+`URL` takes an Input value and reads its fields tagged `path` and `query`. The result is the route's whole pattern, the prefixes of its groups included (`/api/v1/notes/42` above), then the query as the route reads it: an unset `Opt` is left out, a list is repeated keys, a `comma` list is one value, a map is `filter[key]=value`. Each path value is escaped as one segment, so a slash, a `?` or a `..` in it reaches the handler as it was written, and a `{path...}` value keeps its slashes. It works once [`App.Check`](../reference/app.md#appcheck) has run (`ListenAndServe`, `Serve` and `bitetest.New` run it), and before the app serves, so a test or a seed can use it.
 
 **The result is a path, not an absolute URL.** bites does not know the public address of the application, which behind a proxy is a per-request fact. In a handler, `req.PublicURL(path)` ([reference](../reference/middleware.md#requestpublicurl)) puts the scheme, the host and the proxy's prefix in front of it; where there is no request, a mail sent by a worker for instance, write the address of your site in front.
 

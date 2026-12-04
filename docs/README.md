@@ -24,7 +24,7 @@ Every page in the three folders starts the same way:
 - **Line 3** is one bold sentence saying what the page is about.
 - **Line 5** links the same topic in the other two layers.
 
-A reference heading is the exported name itself (`` `App.Get` ``, `` `Opt` ``, `` `bitetest.Start` ``), so its anchor is the name in lower case without the dot (`reference/app.md#appget`), and [every heading of the reference](./reference/README.md#every-heading) is listed on one page. A design page has the same four sections: Overview, Rules, Decisions and Open questions.
+A reference heading is the exported name itself (`` `App.Get` ``, `` `Opt` ``, `` `bitetest.New` ``), so its anchor is the name in lower case without the dot (`reference/app.md#appget`), and [every heading of the reference](./reference/README.md#every-heading) is listed on one page. A design page has the same four sections: Overview, Rules, Decisions and Open questions.
 
 **For an agent**, the fastest way in is the outline, then a search:
 

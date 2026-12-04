@@ -4,7 +4,7 @@
 // orders, and checks that what the limiter's own counts went through is a behaviour of the spec.
 //
 // It uses only what bites exports: requests on bitetest connections whose handlers are held on
-// channels, bitetest.Clock moved by WithClock, App.Shutdown, a client that closes its connection,
+// channels, bitetest.Clock moved by Options.Clock, App.Shutdown, a client that closes its connection,
 // and Concurrency.Stats, which is where every recorded value is read. One order needs a
 // request to finish between a waiting request's look at the running count and its join of the
 // backlog; the clock the app is given calls a function there (wait reads the time at that point).
@@ -207,7 +207,7 @@ func (r *rig) answer(id int) *bitetest.Response {
 		return resp
 	case <-time.After(settleLimit):
 		r.t.Fatalf("request %d was not answered in %v: %+v\nthe run so far:\n%s", id, settleLimit, r.lim.Stats(), r.rec.String())
-		return bitetest.Response{}
+		return nil
 	}
 }
 

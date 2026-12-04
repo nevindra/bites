@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -14,9 +15,10 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/modules/pg"
+	"github.com/nevindra/bites/modules/pg/pgtest"
 	"github.com/nevindra/bites/modules/pgjobs"
 )
 
@@ -42,47 +44,58 @@ type logBuf struct {
 func (l *logBuf) Write(p []byte) (int, error) { l.mu.Lock(); defer l.mu.Unlock(); return l.b.Write(p) }
 func (l *logBuf) String() string              { l.mu.Lock(); defer l.mu.Unlock(); return l.b.String() }
 
-// world is one test's database: a pool and a table of its own, dropped at the end, so tests that
-// share a database run in parallel without seeing each other's jobs.
+// world is one test's database: a pool on a schema of its own (pgtest.Open), dropped at the end, so
+// tests that share a server run in parallel without seeing each other's jobs.
 type world struct {
 	t     testing.TB
-	pool  *pgxpool.Pool
+	pool  *pg.Pool
 	table string
 	logs  *logBuf
 }
 
 func newWorld(t testing.TB) *world {
 	t.Helper()
-	pool, err := pgxpool.New(context.Background(), pgURL(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	w := &world{t: t, pool: pool, table: fmt.Sprintf("t_jobs_%d_%d", os.Getpid(), tableSeq.Add(1)), logs: &logBuf{}}
-	t.Cleanup(func() {
-		pgjobs.DropForTest(pool, w.table)
-		pool.Close()
-	})
-	return w
+	pool := pgtest.Open(t)
+	return &world{t: t, pool: pool, table: fmt.Sprintf("t_jobs_%d_%d", os.Getpid(), tableSeq.Add(1)), logs: &logBuf{}}
 }
 
-// client is a Queue on the world's table, which it creates.
+// client is a Queue on the world's table, whose tables it migrates.
 func (w *world) client(o pgjobs.Options) *pgjobs.Queue {
 	w.t.Helper()
-	if o.DB == nil {
-		o.DB = w.pool
-	}
+	return w.clientOn(w.pool, o)
+}
+
+// clientOn is client on db, a wrapper of the pool for a test of what the Queue needs of its DB.
+func (w *world) clientOn(db pg.DB, o pgjobs.Options) *pgjobs.Queue {
+	w.t.Helper()
 	o.Table = w.table
 	if o.Log == nil {
 		o.Log = slog.New(slog.NewTextHandler(w.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
-	c := pgjobs.New(o)
-	if err := pgjobs.ApplyForTest(context.Background(), w.pool, c.Migrations()); err != nil {
-		w.t.Fatal(err)
-	}
+	c := pgjobs.NewWith(db, o)
+	pgtest.Migrate(w.t, w.pool, c.Migrations())
 	return c
 }
 
-// serve starts an app whose only Service is c's, and returns it; the test's end stops it.
+// schemaURL is BITES_PG_URL with the search_path of the world's schema, so that another process
+// reaches the same tables.
+func (w *world) schemaURL() string {
+	w.t.Helper()
+	var schema string
+	if err := w.pool.QueryRow(context.Background(), `SELECT current_schema()`).Scan(&schema); err != nil {
+		w.t.Fatal(err)
+	}
+	u, err := url.Parse(pgURL(w.t))
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	q := u.Query()
+	q.Set("search_path", schema+",public")
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// serve starts an app whose only Component is c's Worker (the tables are made by client), and returns it; the test's end stops it.
 func serve(t testing.TB, c *pgjobs.Queue, opts ...func(*bites.Options)) *bites.App {
 	t.Helper()
 	app := bites.New(optionsOf(opts...))
@@ -149,38 +162,38 @@ func mustPanic(t *testing.T, name, want string, f func()) {
 }
 
 // lazyPool is a pool that connects nothing: enough for what is refused before the database.
-func lazyPool(t *testing.T) *pgxpool.Pool {
-	p, err := pgxpool.New(ctx, "postgres://nobody@127.0.0.1:1/none")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(p.Close)
+func lazyPool(t *testing.T) *pg.Pool {
+	p := pg.Open(bites.NewSecret("postgres://nobody@127.0.0.1:1/none"), pg.Options{})
+	t.Cleanup(func() { p.Close() })
 	return p
 }
 
 func TestNewRefusesAnOptionThatCannotWorkNamingTheLine(t *testing.T) {
 	pool := lazyPool(t)
+	var nilPool *pg.Pool
+	mustPanic(t, "no db", "pgjobs.New: db is nil: give the application's pool", func() { pgjobs.New(nil) })
+	mustPanic(t, "nil pool", "pgjobs.New: db is nil", func() { pgjobs.New(nilPool) })
+	mustPanic(t, "nil pool with options", "pgjobs.New: db is nil", func() { pgjobs.NewWith(nilPool, pgjobs.Options{}) })
 	for name, tc := range map[string]struct {
 		o    pgjobs.Options
 		want string
 	}{
-		"no pool":      {pgjobs.Options{}, "pgjobs.New: DB is nil"},
-		"nil pool":     {pgjobs.Options{DB: (*pgxpool.Pool)(nil)}, "pgjobs.New: DB is nil"},
-		"table":        {pgjobs.Options{DB: pool, Table: "jobs; drop"}, `Table "jobs; drop" is not a plain identifier`},
-		"long table":   {pgjobs.Options{DB: pool, Table: strings.Repeat("t", 41)}, "at most 40 bytes"},
-		"queue name":   {pgjobs.Options{DB: pool, Queues: map[string]int{"a b": 1}}, `queue "a b" is not a plain name`},
-		"no workers":   {pgjobs.Options{DB: pool, Queues: map[string]int{"mail": 0}}, `queue "mail" runs 0 jobs at once: give at least 1`},
-		"negative":     {pgjobs.Options{DB: pool, KeepFailed: -time.Second}, "KeepFailed is -1s, which is not a time"},
-		"poll":         {pgjobs.Options{DB: pool, PollEvery: time.Millisecond}, "PollEvery is 1ms: give at least 10ms"},
-		"lease":        {pgjobs.Options{DB: pool, Lease: 500 * time.Millisecond}, "Lease is 500ms: give at least one second"},
-		"nil observer": {pgjobs.Options{DB: pool, Observers: []pgjobs.Observer{nil}}, "Observers[0] is nil"},
+		"table":        {pgjobs.Options{Table: "jobs; drop"}, `Table "jobs; drop" is not a plain identifier`},
+		"long table":   {pgjobs.Options{Table: strings.Repeat("t", 41)}, "at most 40 bytes"},
+		"queue name":   {pgjobs.Options{Queues: map[string]int{"a b": 1}}, `queue "a b" is not a plain name`},
+		"no workers":   {pgjobs.Options{Queues: map[string]int{"mail": 0}}, `queue "mail" runs 0 jobs at once: give at least 1`},
+		"negative":     {pgjobs.Options{KeepFailed: -time.Second}, "KeepFailed is -1s, which is not a time"},
+		"stop wait":    {pgjobs.Options{StopWait: -time.Second}, "StopWait is -1s, which is not a time"},
+		"poll":         {pgjobs.Options{PollEvery: time.Millisecond}, "PollEvery is 1ms: give at least 10ms"},
+		"lease":        {pgjobs.Options{Lease: 500 * time.Millisecond}, "Lease is 500ms: give at least one second"},
+		"nil observer": {pgjobs.Options{Observers: []pgjobs.Observer{nil}}, "Observers[0] is nil"},
 	} {
-		mustPanic(t, name, tc.want, func() { pgjobs.New(tc.o) })
+		mustPanic(t, name, tc.want, func() { pgjobs.NewWith(pool, tc.o) })
 	}
 }
 
 func TestRegisterRefusesAKindThatCannotWorkNamingTheLine(t *testing.T) {
-	c := pgjobs.New(pgjobs.Options{DB: lazyPool(t), Queues: map[string]int{"mail": 2}})
+	c := pgjobs.NewWith(lazyPool(t), pgjobs.Options{Queues: map[string]int{"mail": 2}})
 	ok := func(context.Context, pgjobs.Job[mail]) error { return nil }
 	c.Kind("send", ok, pgjobs.KindOptions{Queue: c.Named("mail")})
 	mustPanic(t, "name", `pgjobs.Queue.Kind("send mail"): the name is not a plain name`, func() { c.Kind("send mail", ok) })
@@ -195,7 +208,7 @@ func TestRegisterRefusesAKindThatCannotWorkNamingTheLine(t *testing.T) {
 }
 
 func TestAScheduleThatCannotWorkIsRefusedNamingTheLine(t *testing.T) {
-	c := pgjobs.New(pgjobs.Options{DB: lazyPool(t), PollEvery: time.Second})
+	c := pgjobs.NewWith(lazyPool(t), pgjobs.Options{PollEvery: time.Second})
 	k := c.Kind("report", func(context.Context, pgjobs.Job[mail]) error { return nil })
 	k.Every(time.Hour, mail{})
 	mustPanic(t, "short", `Kind("report").Every("fast"): the interval 500ms is under PollEvery (1s)`, func() { k.Every(500*time.Millisecond, mail{}, pgjobs.ScheduleOptions{Name: "fast"}) })
@@ -214,9 +227,9 @@ func TestAScheduleThatCannotWorkIsRefusedNamingTheLine(t *testing.T) {
 }
 
 func TestNamedRefusesAQueueThatIsNotDeclaredAndAnEnqueueRefusesAnotherQueuesName(t *testing.T) {
-	c := pgjobs.New(pgjobs.Options{DB: lazyPool(t), Queues: map[string]int{"mail": 2}})
+	c := pgjobs.NewWith(lazyPool(t), pgjobs.Options{Queues: map[string]int{"mail": 2}})
 	mustPanic(t, "unknown", `pgjobs.Queue.Named("mial"): the queue is not one of Options.Queues (mail): add it there, as Queues: map[string]int{"mial": <workers>}, or name one of them`, func() { c.Named("mial") })
-	other := pgjobs.New(pgjobs.Options{DB: lazyPool(t), Queues: map[string]int{"mail": 2}})
+	other := pgjobs.NewWith(lazyPool(t), pgjobs.Options{Queues: map[string]int{"mail": 2}})
 	mustPanic(t, "kind", `KindOptions.Queue "mail" was made by another Queue`, func() {
 		c.Kind("send", func(context.Context, pgjobs.Job[mail]) error { return nil }, pgjobs.KindOptions{Queue: other.Named("mail")})
 	})
@@ -228,7 +241,7 @@ func TestNamedRefusesAQueueThatIsNotDeclaredAndAnEnqueueRefusesAnotherQueuesName
 }
 
 func TestEnqueueRefusesWhatCannotWorkAndStoresNothing(t *testing.T) {
-	c := pgjobs.New(pgjobs.Options{DB: lazyPool(t)})
+	c := pgjobs.NewWith(lazyPool(t), pgjobs.Options{})
 	k := c.Kind("send", func(context.Context, pgjobs.Job[mail]) error { return nil })
 	pool := lazyPool(t)
 	for name, tc := range map[string]struct {
@@ -312,16 +325,14 @@ func TestMigrationsIsTheSetOfTheTableAndItsLaterVersionsRunAgain(t *testing.T) {
 // versions existed is taken up as version 1, its jobs kept.
 func TestATableMadeBeforeVersionsExistedIsTakenUpAsVersionOne(t *testing.T) {
 	w := newWorld(t)
-	c := pgjobs.New(pgjobs.Options{DB: w.pool, Table: w.table})
+	c := pgjobs.NewWith(w.pool, pgjobs.Options{Table: w.table})
 	if _, err := w.pool.Exec(ctx, c.Migrations().Migrations[0].SQL); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := w.pool.Exec(ctx, `INSERT INTO "`+w.table+`" (id, kind, queue, state, args, priority, attempt, max_attempts, scheduled_at, run_at, created_at) VALUES (gen_random_uuid(), 'k', 'default', 'available', '{}', 0, 0, 1, now(), now(), now())`); err != nil {
 		t.Fatal(err)
 	}
-	if err := pgjobs.ApplyForTest(ctx, w.pool, c.Migrations()); err != nil {
-		t.Fatal(err)
-	}
+	pgtest.Migrate(t, w.pool, c.Migrations())
 	var jobs int
 	w.pool.QueryRow(ctx, `SELECT count(*) FROM "`+w.table+`"`).Scan(&jobs)
 	if jobs != 1 {
@@ -338,7 +349,7 @@ func TestEnqueueAndWorkOnTablesBehindTheCodeSayToRunTheMigrations(t *testing.T) 
 	if _, err := w.pool.Exec(ctx, `ALTER TABLE "`+w.table+`" DROP COLUMN limit_key`); err != nil {
 		t.Fatal(err)
 	}
-	const want = "run pgmigrate.Run with Queue.Migrations()"
+	const want = "give the Queue to app.Manage beside the pool"
 	if _, err := k.Enqueue(ctx, w.pool, mail{}); err == nil || !strings.Contains(err.Error(), want) {
 		t.Errorf("Enqueue on a table without limit_key returned %v; want it to say %q", err, want)
 	}
@@ -347,19 +358,25 @@ func TestEnqueueAndWorkOnTablesBehindTheCodeSayToRunTheMigrations(t *testing.T) 
 	}
 }
 
-// ADR 0095, "The schema has versions": the Service refuses to start on tables behind the code, and
-// the error names what to run.
-func TestTheServiceRefusesToStartOnTablesBehindTheCodeNamingTheRunner(t *testing.T) {
+// ADR 0095, "The schema has versions": the Queue's and the Worker's Check refuse tables behind the
+// code, and the error says to give the Queue to Manage beside the pool.
+func TestCheckRefusesTablesBehindTheCodeSayingToGiveTheQueueToManage(t *testing.T) {
 	w := newWorld(t)
-	c := pgjobs.New(pgjobs.Options{DB: w.pool, Table: w.table})
-	err := c.Worker().Start(ctx)
-	if err == nil {
-		t.Fatal("the Service started on a database with no jobs table")
-	}
-	for _, want := range []string{`set "pgjobs/` + w.table + `"`, "at version 0", fmt.Sprintf("needs version %d", c.Migrations().Version()), "pgmigrate.Run", "versions 1 to"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("the refusal %q does not say %q", err, want)
+	c := pgjobs.NewWith(w.pool, pgjobs.Options{Table: w.table})
+	for name, check := range map[string]func(context.Context) error{"Queue": c.Check, "Worker": c.Worker().Check} {
+		err := check(ctx)
+		if err == nil {
+			t.Fatalf("the %s's Check passed on a database with no jobs table", name)
 		}
+		for _, want := range []string{`set "pgjobs/` + w.table + `"`, "at version 0", fmt.Sprintf("needs version %d", c.Migrations().Version()), "give the set to app.Manage beside the pg.Pool", "versions 1 to"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("the %s's refusal %q does not say %q", name, err, want)
+			}
+		}
+	}
+	err := c.Worker().Check(ctx)
+	if !strings.Contains(err.Error(), "give the Queue to app.Manage, before the Worker") {
+		t.Errorf("the Worker's refusal %q does not say to give Manage the Queue before it", err)
 	}
 }
 

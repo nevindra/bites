@@ -42,7 +42,10 @@ func TestChat(t *testing.T) {
 		if got := bitetest.Read[Line](ws); got.From != "cy" || got.Text != "hi" {
 			t.Fatalf("socket got %+v", got)
 		}
-		if ev := events.Next(); ev.Name != "message" || !strings.Contains(ev.Data, `"text":"hi"`) {
+		// An event of a Topics stream has no event field, which a browser dispatches as "message";
+		// bitetest returns the event as it was written, so its Name is empty (decided in wave 3: the
+		// program had guessed "message").
+		if ev := events.Next(); ev.Name != "" || !strings.Contains(ev.Data, `"text":"hi"`) {
 			t.Fatalf("event got %+v", ev)
 		}
 	})

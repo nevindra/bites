@@ -11,6 +11,7 @@ import (
 
 	"[[.Core]]/bitetest"
 	"[[.Core]]/modules/pg"
+	"[[.Core]]/modules/pgjobs"
 )
 
 // execute runs the binary's first arguments as main does, with the environment env, and answers
@@ -98,28 +99,25 @@ func TestAFlagAfterTheRoleIsASettingAndHelpListsThem(t *testing.T) {
 	}
 }
 
-func TestTheWebRoleRunsNoJobsServiceAndServeAndWorkDo(t *testing.T) {
+func TestTheWebRoleRunsNoJobWorkerAndServeAndWorkDo(t *testing.T) {
 	t.Parallel()
 	c := newCLI(devEnv(), &bytes.Buffer{}, &bytes.Buffer{})
 	s, err := c.settings(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := build(context.Background(), c, s)
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := build(c, s)
 	defer st.Pool.Close()
-	has := func(r role, name string) bool {
-		for _, svc := range st.services(r) {
-			if svc.Name == name {
+	has := func(r role) bool {
+		for _, component := range st.components(r) {
+			if _, ok := component.(*pgjobs.Worker); ok {
 				return true
 			}
 		}
 		return false
 	}
-	if has(roleWeb, "pgjobs") || !has(roleServe, "pgjobs") || !has(roleWork, "pgjobs") {
-		t.Errorf("the job Service: web %v, serve %v, work %v; want false, true, true", has(roleWeb, "pgjobs"), has(roleServe, "pgjobs"), has(roleWork, "pgjobs"))
+	if has(roleWeb) || !has(roleServe) || !has(roleWork) {
+		t.Errorf("the job Worker: web %v, serve %v, work %v; want false, true, true", has(roleWeb), has(roleServe), has(roleWork))
 	}
 }
 
@@ -139,7 +137,7 @@ func TestTheWorkRoleAnswersTheHealthChecksAndServesNoRouteOfTheApp(t *testing.T)
 func TestCheckSaysEachSettingThatDoesNotLoadAndExitsWith1(t *testing.T) {
 	t.Parallel()
 	code, out, _ := execute(t, nil, "check")
-	if code != 1 || !strings.Contains(out, "APP_DATABASE_URL (-database-url): missing") || strings.Contains(out, "ready") {
+	if code != 1 || !strings.Contains(out, "APP_DATABASE_URL: missing") || strings.Contains(out, "ready") {
 		t.Fatalf("exit %d, stdout:\n%s", code, out)
 	}
 }
@@ -151,7 +149,7 @@ func TestCheckReportsTheFindingsOfTheDevelopmentDefaultsOnItsOwnLinesAndExitsWit
 		t.Fatalf("exit %d, stdout:\n%s", code, out)
 	}
 	for _, want := range []string{
-		"database: cannot connect with APP_DATABASE_URL (-database-url)",
+		"database: cannot connect with APP_DATABASE_URL",
 		"APP_TRUSTED_PROXIES (-trusted-proxies): is not set",
 [[- if .Auth]]
 		`APP_ORIGINS (-origins): "http://localhost:3000" is not an https origin`,
@@ -178,7 +176,7 @@ func TestCheckRefusesOneKeyForTheSessionsAndTheLinks(t *testing.T) {
 	t.Parallel()
 	env := append(devEnv()[:2], "APP_SIGN_KEY="+strings.Repeat("ab", 32))
 	_, out, _ := execute(t, env, "check")
-	if !strings.Contains(out, "APP_SIGN_KEY (-sign-key): is the same as APP_SESSION_KEY (-session-key)") {
+	if !strings.Contains(out, "APP_SIGN_KEY: is the same as APP_SESSION_KEY") {
 		t.Fatalf("stdout:\n%s", out)
 	}
 }

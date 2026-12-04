@@ -12,21 +12,23 @@ The module `github.com/nevindra/bites/modules/cache` keeps typed values with a l
 c := cache.New(cache.Options{Store: cache.NewMemory(cache.MemoryOptions{})}) // one process
 ```
 
-A memory store is private to one process and bounded (10,000 entries and 64 MiB unless you say), so two instances each have their own. When the cache must be one for the application, use `pgcache` (Postgres, with the table from `Migrations()` and its Service) or `rediscache` (Redis or Valkey, nothing to create):
+A memory store is private to one process and bounded (10,000 entries and 64 MiB unless you say), so two instances each have their own. When the cache must be one for the application, use `pgcache` (Postgres, whose table the app makes at start and whose `Run` sweeps it) or `rediscache` (Redis or Valkey, nothing to create):
 
 ```go
-store := pgcache.New(pgcache.Options{DB: pool})
-err := pgmigrate.Run(ctx, pool, store.Migrations()) // before the app starts
-app.Manage(store.Service())                        // deletes expired rows
+pool := pg.Open(url, pg.Options{})
+store := pgcache.New(pool) // pgcache.NewWith(pool, pgcache.Options{...}) for the table and the sweep
+app.Manage(pool, store)    // the pool makes the table at start; the Store checks it and deletes expired rows
 c := cache.New(cache.Options{Store: store, Prefix: "myapp"})
 ```
 
 ```go
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
-c := cache.New(cache.Options{Store: rediscache.New(rediscache.Options{Client: client}), Prefix: "myapp"})
+store := rediscache.New(client)
+app.Manage(store) // optional: its Check pings the server before the app accepts connections
+c := cache.New(cache.Options{Store: store, Prefix: "myapp"})
 ```
 
-`pgcache.Options.DB` takes the pool or any `pg.DB`, so a test can give it the transaction of `pgtest.Begin`. Its Service is named `pgcache/<table>`: two stores on different tables each register one, and stores that share a table are swept by one Service, so register one only (a second is refused at Registration as a name registered twice).
+`pgcache.New` takes the pool or any `pg.DB`, so a test can give it the transaction of `pgtest.Begin`. The Store is named `pgcache/<table>`: two stores on different tables are given to `Manage` each, and stores that share a table are swept by one `Run`, so give `Manage` one only (a second `Run` is refused at start).
 
 Give the `Prefix` an application name when a Redis or a table is shared. Never put an email or a secret in a key: keys are readable in the store.
 
@@ -62,11 +64,13 @@ For a minute the value is fresh. For the next hour a caller gets the old value a
 ## Compute it on one instance at a time
 
 ```go
-report, err := c.Remember(ctx, "report:daily", time.Hour, buildReport, cache.Exclusive(30*time.Second))
-// errors.Is(err, cache.ErrLocked): another instance was still building it after 30s
+wait, cancel := context.WithTimeout(ctx, 30*time.Second)
+defer cancel()
+report, err := c.Remember(wait, "report:daily", time.Hour, buildReport, cache.Exclusive())
+// errors.Is(err, context.DeadlineExceeded): another instance was still building it after 30s
 ```
 
-When the function must not run on two instances at once (a costly report, an upstream with a quota), `Exclusive` takes a lock on the key in the shared store before it runs. An instance that finds the lock held never runs the function: it waits up to the given time for the value the other instance stores, and returns it. When the wait ends first, it returns an error that satisfies `errors.Is(err, cache.ErrLocked)`, and the function has not run there; give a wait longer than the function usually takes. If the holder's function fails, a waiting instance takes the lock and runs it. It costs one round trip for the lock on every miss, so leave it out for a function that is safe to run twice. With a memory store it changes nothing that the default does not already do in one process. Give every call for that key the same options.
+When the function must not run on two instances at once (a costly report, an upstream with a quota), `Exclusive` takes a lock on the key in the shared store before it runs. An instance that finds the lock held never runs the function: it waits for the value the other instance stores, and returns it. The wait is the context's: when it ends first, `Remember` returns the context's error, and the function has not run there; give a context that outlasts the function's usual time. The run is bounded all the same, at twice `ComputeTimeout`, so a holder that never lets go does not keep it polling. If the holder's function fails, a waiting instance takes the lock and runs it. It costs one round trip for the lock on every miss, so leave it out for a function that is safe to run twice. With a memory store it changes nothing that the default does not already do in one process. Give every call for that key the same options.
 
 ## Count in a window
 
@@ -80,7 +84,7 @@ The window opens at the first increment and the next ones do not move its end. R
 ## Hold a lock
 
 ```go
-l, err := c.Lock(ctx, "nightly-report", 10*time.Minute, 0) // 0: try once
+l, err := c.TryLock(ctx, "nightly-report", 10*time.Minute) // c.Lock waits for the holder instead
 if errors.Is(err, cache.ErrLocked) {
 	return nil // another instance has it
 }
@@ -90,7 +94,7 @@ if err != nil {
 defer l.Release(context.WithoutCancel(ctx))
 ```
 
-One holder at a time has a lock across every instance that shares the store, and the third argument is how long to keep trying: zero tries once, a positive wait polls until the lock is free or the wait is over. There is no wait without a bound. **The ttl is a lease**: give one longer than the longest the work can take. A holder that works past it is not stopped, and another instance takes the lock; its `Release` then returns `cache.ErrLockLost`, which it should log, since the work may have overlapped. `Release` removes the lock only while it is still yours, so a late release never frees the next holder's lock.
+One holder at a time has a lock across every instance that shares the store, and `TryLock` tries once while `Lock` waits until the lock is free or its context ends, as `sync.Mutex.TryLock` and `Lock` do: give `Lock` a context with a deadline, since without one it waits for as long as the holder works. When the context ends first the error is both the context's and `cache.ErrLocked`. **The ttl is a lease**: give one longer than the longest the work can take. A holder that works past it is not stopped, and another instance takes the lock; its `Release` then returns `cache.ErrLockLost`, which it should log, since the work may have overlapped. `Release` removes the lock only while it is still yours, so a late release never frees the next holder's lock.
 
 Work whose length you cannot know ahead extends the lock as it goes, before the ttl ends:
 

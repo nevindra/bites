@@ -3,7 +3,7 @@
 // returns the middleware; give it to the routes that take such writes with bites.Use:
 //
 //	pay := idempotency.New(idempotency.Options{Required: true})
-//	app.Post("/payments", createPayment, bites.Use(pay))
+//	app.Public().Post("/payments", createPayment, bites.Use(pay))
 //
 // The middleware claims the key in a Store before the handler runs, keeps the answer when the
 // handler succeeded, and replays it for the same request sent again. The default Store is in the
@@ -68,7 +68,7 @@ type Options struct {
 	// InFlight is how long a claim holds while the handler runs; one minute when zero, at least a
 	// second and at most TTL. A request with the same key that arrives meanwhile is answered 409.
 	// A handler that runs longer than InFlight loses its claim, and a duplicate may then run it
-	// again beside it: set it above the longest the route can take (a Timeout belongs on the
+	// again beside it: set it above the longest the route can take (a bites.Timeout belongs on the
 	// route).
 	InFlight time.Duration
 

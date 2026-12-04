@@ -400,6 +400,9 @@ func TestAPutAndAnOpenOfALargeObjectHoldOnlyABuffer(t *testing.T) {
 	if testing.Short() {
 		t.Skip("-short")
 	}
+	if raceEnabled {
+		t.Skip("the race detector's own allocations move the heap this test measures")
+	}
 	const size = 256 << 20
 	l := storage.NewLocalWith(t.TempDir(), storage.LocalOptions{MaxSize: size})
 	defer l.Close()

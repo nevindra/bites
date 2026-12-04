@@ -8,7 +8,13 @@
 // LISTEN connection that drops is reopened with a growing pause and each attempt logged, and a
 // Topic is told when notifications may have been missed. It depends on github.com/jackc/pgx/v5.
 //
-// A Broker is started with Run, which blocks, and stopped with Close.
+// A Broker is a Component (ADR 0079, ADR 0081): give it to app.Manage and the app starts Run before
+// it listens, feeds /readyz with Ready (false while the LISTEN connection is down), and calls Close
+// after the drain. There is no go statement to write and no readiness callback to wire:
+//
+//	broker := pgnotify.New(pgnotify.Options{URL: cfg.DatabaseURL})
+//	rooms := realtime.NewTopics("room.", broker, realtime.TopicsOptions[Line]{})
+//	app.Manage(broker)
 package pgnotify
 
 import (
@@ -16,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/rand/v2"
 	"path/filepath"
@@ -28,6 +35,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/realtime"
 )
 
@@ -44,27 +52,26 @@ var ErrClosed = fmt.Errorf("pgnotify: the Broker is closed: %w", realtime.ErrBro
 
 // Options are the settings of New.
 type Options struct {
-	// URL is the Postgres connection string of the LISTEN connection, and of the publishing
-	// pool when Pool is nil. URL or Config is required, and not both.
-	URL string
+	// URL is the Postgres connection string of the LISTEN connection, and of the publishing pool
+	// when Pool is nil. It is a bites.Secret, so it never prints in a log: read it with config.Load
+	// into a bites.Secret field, or wrap a string with bites.NewSecret. URL or Config is
+	// required, and not both.
+	URL bites.Secret
 	// Config is the connection of the LISTEN connection, and of the publishing pool when Pool is
-	// nil, for a program that already holds one: give pool.Config().ConnConfig to listen on the
-	// database the pool reaches. A field set on a parsed config (ConnConfig.Database) is read as
-	// set, where its ConnString still names what was first parsed. The Broker copies it.
+	// nil, for a program that already holds one: give pool.ConnConfig() of the pg.Pool to listen
+	// on the database the pool reaches. A field set on a parsed config (ConnConfig.Database) is
+	// read as set, where its ConnString still names what was first parsed. The Broker copies it.
 	Config *pgx.ConnConfig
 	// Channel is the Postgres channel every Topic is carried on. Instances that share Topics
 	// must use the same one; applications that share a database must use different ones.
 	// Empty means "bites". It is at most 63 bytes, a Postgres identifier.
 	Channel string
-	// Pool is the pool Publish uses. Nil means the Broker opens its own from URL, and Close
-	// closes it; a pool given here is the caller's, and Close leaves it open.
-	Pool *pgxpool.Pool
+	// Pool is what Publish sends its notification through: the application's *pg.Pool, a
+	// *pgxpool.Pool, or anything with the Exec of pgx. Nil means the Broker opens its own from URL
+	// or Config, and Close closes it; a Pool given here is the caller's, and Close leaves it open.
+	Pool Execer
 	// Log receives each lost connection and each retry. Nil means slog.Default().
 	Log *slog.Logger
-	// OnState is called, from the goroutine of Run, when the LISTEN connection becomes live
-	// (true) and when it is lost (false). It is how an application fails its readiness while
-	// the instance cannot hear: app.SetReady. It must not block.
-	OnState func(listening bool)
 	// MinBackoff and MaxBackoff bound the pause before a reconnect: it starts at MinBackoff,
 	// doubles with each failed attempt up to MaxBackoff, and has 20% of jitter so instances
 	// that lost the database together do not return together. Zero means 100ms and 10s.
@@ -79,8 +86,8 @@ type Options struct {
 // Broker implements realtime.Broker over Postgres.
 type Broker struct {
 	opt     Options
-	pool    *pgxpool.Pool
-	ownPool bool
+	pool    Execer
+	ownPool *pgxpool.Pool // the pool the Broker opened, which Close closes; nil for the caller's
 
 	mu        sync.RWMutex
 	subs      map[string]map[*subscriber]struct{}
@@ -112,9 +119,9 @@ func New(o Options) *Broker {
 	}
 	var cfg *pgxpool.Config
 	switch {
-	case o.URL == "" && o.Config == nil:
-		fail("URL and Config are empty: give the Postgres connection string, such as postgres://user:pass@host/db, or the *pgx.ConnConfig of the pool, pool.Config().ConnConfig")
-	case o.URL != "" && o.Config != nil:
+	case o.URL.Reveal() == "" && o.Config == nil:
+		fail("URL and Config are empty: give the Postgres connection string as a bites.Secret, such as bites.NewSecret(\"postgres://user:pass@host/db\"), or the *pgx.ConnConfig of the pool, pool.ConnConfig()")
+	case o.URL.Reveal() != "" && o.Config != nil:
 		fail("URL and Config are both given: give one, since the two could name different databases")
 	case o.Config != nil:
 		c, err := pgxpool.ParseConfig("")
@@ -125,9 +132,10 @@ func New(o Options) *Broker {
 		c.ConnConfig = o.Config.Copy()
 		cfg = c
 	default:
-		c, err := pgxpool.ParseConfig(o.URL)
+		c, err := pgxpool.ParseConfig(o.URL.Reveal())
 		if err != nil {
-			fail("URL does not parse: %v", err)
+			// pgx's own words can quote the URL with its password, so the message is ours.
+			fail("URL is not a Postgres connection string: give postgres://user:password@host:5432/database; a user or password that holds @ : / ? # or a space must be percent-encoded (%%40 %%3A %%2F %%3F %%23 %%20), and the port must be a number")
 		}
 		o.Config = c.ConnConfig.Copy()
 		cfg = c
@@ -167,7 +175,7 @@ func New(o Options) *Broker {
 		if err != nil {
 			fail("the publishing pool could not be made: %v", err)
 		}
-		b.pool, b.ownPool = p, true
+		b.pool, b.ownPool = p, p
 	}
 	return b
 }
@@ -311,8 +319,12 @@ func (b *Broker) Subscribe(name string, sub realtime.Subscriber) func() {
 	}
 }
 
-// Listening reports whether the LISTEN connection is live.
-func (b *Broker) Listening() bool {
+// Ready reports whether the LISTEN connection is live: false before Run has connected and while the
+// connection is being re-made, true once it is listening. It is what makes the Broker a
+// bites.Readier, so an app that was given it with app.Manage fails /readyz while this instance
+// cannot hear, and a Topics uses it to tell ErrBrokerDown from another failure. It reads a flag and
+// does no I/O.
+func (b *Broker) Ready() bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return b.listening
@@ -321,7 +333,8 @@ func (b *Broker) Listening() bool {
 // Run keeps the LISTEN connection until ctx is done or Close is called, and then returns nil. A
 // connection that cannot be made or that drops is retried after a pause that grows from MinBackoff
 // to MaxBackoff, each failure logged at Warn with the error and the pause, and each success at
-// Info. It returns an error only when called twice. Run it on its own goroutine.
+// Info. It returns an error only when called twice. It is the Broker's Run facet: app.Manage runs
+// it on its own goroutine for the life of the app, so an application does not call it.
 func (b *Broker) Run(ctx context.Context) error {
 	if !b.running.CompareAndSwap(false, true) {
 		return errors.New("pgnotify: Run is already running, or has run: one Broker has one LISTEN loop")
@@ -360,7 +373,6 @@ func (b *Broker) Run(ctx context.Context) error {
 
 func (b *Broker) setListening(up bool) {
 	b.mu.Lock()
-	changed := b.listening != up
 	b.listening = up
 	var gaps []func()
 	if up {
@@ -382,9 +394,6 @@ func (b *Broker) setListening(up bool) {
 		}
 	}
 	b.mu.Unlock()
-	if changed && b.opt.OnState != nil {
-		b.opt.OnState(up)
-	}
 	for _, g := range gaps {
 		g()
 	}
@@ -479,14 +488,16 @@ func (b *Broker) Close() error {
 		for _, f := range failed {
 			f(ErrClosed)
 		}
-		if b.ownPool {
-			b.pool.Close()
+		if b.ownPool != nil {
+			b.ownPool.Close()
 		}
 	})
 	return nil
 }
 
 var (
-	_ realtime.Broker          = (*Broker)(nil)
-	_ realtime.BrokerReadiness = (*Broker)(nil)
+	_ realtime.Broker = (*Broker)(nil)
+	_ bites.Runner    = (*Broker)(nil)
+	_ bites.Readier   = (*Broker)(nil)
+	_ io.Closer       = (*Broker)(nil)
 )

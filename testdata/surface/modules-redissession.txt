@@ -1,10 +1,12 @@
 const DefaultPrefix
-field Options.Client redis.UniversalClient
 field Options.Prefix string
-func New(o Options) *Store
+func New(client redis.UniversalClient) *Store
+func NewWith(client redis.UniversalClient, o Options) *Store
+method Store.Check func(ctx context.Context) error
 method Store.Delete func(ctx context.Context, id string) error
 method Store.DeleteOwner func(ctx context.Context, owner, keep string) (int, error)
 method Store.Load func(ctx context.Context, id string) ([]byte, bool, error)
+method Store.Name func() string
 method Store.Save func(ctx context.Context, id string, data []byte, expires time.Time) error
 method Store.SaveOwned func(ctx context.Context, id, owner string, data []byte, expires time.Time) error
 method Store.Touch func(ctx context.Context, id string, expires time.Time) (bool, error)

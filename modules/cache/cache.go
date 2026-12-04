@@ -52,8 +52,9 @@ const DefaultComputeTimeout = 30 * time.Second
 // maxPrefix keeps the prefix short enough that a key of MaxKeyBytes still fits a store's own limit.
 const maxPrefix = 100
 
-// ErrLocked is the error, found with errors.Is, of a Lock that could not be acquired: another
-// holder has it and the wait ended.
+// ErrLocked is the error, found with errors.Is, of a lock that could not be acquired: TryLock found
+// another holder, or the ctx of a Lock ended while another holder had it (the error is then the
+// ctx's too).
 var ErrLocked = errors.New("cache: the lock is held by another holder")
 
 // ErrLockLost is the error, found with errors.Is, of an Extend or a Release that found the lock no
@@ -250,7 +251,6 @@ type RememberOption func(*rememberOptions)
 type rememberOptions struct {
 	stale     time.Duration
 	exclusive bool
-	wait      time.Duration
 }
 
 // StaleFor lets Remember serve a value that has outlived its ttl for up to d longer while one
@@ -263,20 +263,23 @@ func StaleFor(d time.Duration) RememberOption { return func(o *rememberOptions) 
 // shares the Store, not only once per process: the run first takes a lock on the key in the Store
 // (the Cache.Lock of the same key is a different lock), for Options.ComputeTimeout, and gives it back
 // when the value is stored. An instance that finds the lock held does not run the function: it looks
-// for the value in the Store, every 10 ms growing to 250 ms, for up to wait (in real time) and
-// returns it once it is there, or takes the lock itself if the holder gave it back without a value
-// (its function failed). When wait ends with neither, Remember returns an error that satisfies
-// errors.Is(err, ErrLocked) and names the key, and the function has not run there: Exclusive
-// promises that it never runs beside another instance's run, so it is never run without the lock.
-// Give a wait longer than the function usually takes; zero looks once.
+// for the value in the Store, every 10 ms growing to 250 ms, and returns it once it is there, or
+// takes the lock itself if the holder gave it back without a value (its function failed) or its
+// lock ended. The wait is the context's, as for Cache.Lock and as for any Remember: a caller whose
+// ctx ends first gets the ctx's error and the function has not run on its account. The run is
+// bounded all the same, since no caller can cancel it: the holder's lock ends ComputeTimeout after
+// it was taken and then this instance takes it, so a holder that never lets go cannot keep it
+// polling, and a run that ends at that bound returns an error that satisfies ErrLocked and the
+// ctx's error. Exclusive promises that the function never runs beside another instance's run, so
+// it is never run without the lock.
 //
 // Use it for a function that must not run twice at once (a costly report, an upstream with a quota);
 // it costs a round trip to the Store for the lock on every miss. The lock lasts ComputeTimeout, which
 // also bounds the function's context, so a function that returns when its context ends never runs
 // past the lock; one that ignores its context may, and the release then logs that the lock was lost.
-// Give every call for one key the same options. A negative wait is an error.
-func Exclusive(wait time.Duration) RememberOption {
-	return func(o *rememberOptions) { o.exclusive, o.wait = true, wait }
+// Give every call for one key the same options.
+func Exclusive() RememberOption {
+	return func(o *rememberOptions) { o.exclusive = true }
 }
 
 // Remember returns the value cached under key, or computes it with fn, caches it for ttl and
@@ -312,9 +315,6 @@ func (c *Cache) Remember[T any](ctx context.Context, key string, ttl time.Durati
 	}
 	if ro.stale < 0 {
 		return zero, fmt.Errorf("cache: StaleFor is %v: give a positive duration, or leave StaleFor out", ro.stale)
-	}
-	if ro.wait < 0 {
-		return zero, fmt.Errorf("cache: Exclusive's wait is %v: give how long to wait for another instance's value, or zero to look once", ro.wait)
 	}
 	if fn == nil {
 		return zero, errors.New("cache: Remember was given a nil function: give the function that computes the value")
@@ -419,7 +419,8 @@ type flight struct {
 // start returns the run in progress for j's key (and false), or begins one (and true): a goroutine
 // that, on a context no caller can cancel, looks once more at the store (another caller or instance
 // may have filled it while this one was queued), runs fn, stores what it returned and publishes the
-// result. The run is bounded by ComputeTimeout, and by Exclusive's wait on top of it.
+// result. The run is bounded by ComputeTimeout, and with Exclusive by twice that: up to
+// ComputeTimeout for the holder's lock to end, and up to ComputeTimeout for its own run.
 func (c *Cache) start(ctx context.Context, j *job) (*flight, bool) {
 	c.mu.Lock()
 	if f, ok := c.in[j.k]; ok {
@@ -431,7 +432,11 @@ func (c *Cache) start(ctx context.Context, j *job) (*flight, bool) {
 	c.mu.Unlock()
 	runCtx := context.WithoutCancel(ctx)
 	go func() {
-		runCtx, cancel := context.WithTimeout(runCtx, c.o.ComputeTimeout+j.ro.wait)
+		bound := c.o.ComputeTimeout
+		if j.ro.exclusive {
+			bound *= 2
+		}
+		runCtx, cancel := context.WithTimeout(runCtx, bound)
 		defer cancel()
 		f.b, f.err = c.run(runCtx, j)
 		c.mu.Lock()
@@ -472,15 +477,15 @@ func (c *Cache) fill(ctx, fnCtx context.Context, j *job) ([]byte, error) {
 }
 
 // runExclusive is the run of a Remember with Exclusive: it runs the function only while it holds the
-// key's lock in the Store, and otherwise waits for the value the holder stores, up to the wait.
+// key's lock in the Store, and otherwise waits for the value the holder stores. ctx is the run's,
+// bounded by start, so the wait ends when the holder's lock has.
 func (c *Cache) runExclusive(ctx context.Context, j *job) ([]byte, error) {
-	deadline := time.Now().Add(j.ro.wait)
 	delay := pollFirst
 	for {
 		// The function's deadline is set before the lock is taken, so the lock, which ends
 		// ComputeTimeout after the Store's now, never ends before the function's context does.
 		fnCtx, cancel := context.WithTimeout(ctx, c.o.ComputeTimeout)
-		l, err := c.lock(ctx, "r", j.key, c.o.ComputeTimeout, 0)
+		l, err := c.acquire(ctx, "r", j.key, c.o.ComputeTimeout, false)
 		if err == nil {
 			b, err := c.holding(ctx, fnCtx, j, l)
 			cancel()
@@ -490,15 +495,11 @@ func (c *Cache) runExclusive(ctx context.Context, j *job) ([]byte, error) {
 		if !errors.Is(err, ErrLocked) {
 			return nil, fmt.Errorf("cache: remember %q with Exclusive: %w", j.key, err)
 		}
-		left := time.Until(deadline)
-		if left <= 0 {
-			return nil, fmt.Errorf("cache: the value of %q is being computed on another instance (Exclusive) and was not stored before the wait of %v ended, so the function was not run here: give Exclusive a longer wait: %w", j.key, j.ro.wait, ErrLocked)
-		}
-		t := time.NewTimer(min(delay, left))
+		t := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			t.Stop()
-			return nil, fmt.Errorf("cache: waiting for the value of %q from another instance: %w", j.key, ctx.Err())
+			return nil, fmt.Errorf("cache: the value of %q is being computed on another instance (Exclusive) and was not stored before the wait ended, so the function was not run here: %w: %w", j.key, ErrLocked, ctx.Err())
 		case <-t.C:
 		}
 		delay = min(delay*2, pollMax)

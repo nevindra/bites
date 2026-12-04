@@ -2,7 +2,7 @@ package main
 
 // The first argument of the binary says what it runs (ADR 0113): a role (serve, web, work), a
 // built-in command (openapi, schema, check, help) or a command of this application (commands.go).
-// Settings are read the same way for all of them, and the migrations run at the start of every
+// Settings are read the same way for all of them, and the pool applies the migrations at the start of every
 // role, so there is no migrate command.
 
 import (
@@ -13,22 +13,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"slices"
 	"strings"
-
-[[- if .Auth]]
-	"encoding/hex"
-[[- end]]
-
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"[[.Core]]"
 	"[[.Core]]/migrate"
 	"[[.Core]]/modules/config"
 	"[[.Core]]/modules/pg"
 	"[[.Core]]/modules/pgjobs"
-	"[[.Core]]/modules/pgmigrate"
 [[- if .Auth]]
 	"[[.Core]]/modules/pgratelimit"
 	"[[.Core]]/modules/pgsession"
@@ -41,9 +33,9 @@ type role int
 const (
 	// roleServe is HTTP and the background work in one process: development and small deployments.
 	roleServe role = iota
-	// roleWeb is HTTP only. It can enqueue jobs, and registers no job Service and no schedule.
+	// roleWeb is HTTP only. It can enqueue jobs, and runs no job and no schedule.
 	roleWeb
-	// roleWork is the job Service and the schedules only, with no route of the application; it
+	// roleWork is the job Worker and the schedules only, with no route of the application; it
 	// still listens, so /livez and /readyz answer the orchestrator.
 	roleWork
 )
@@ -167,52 +159,36 @@ func (c *cli) help(_ context.Context, _ []string) error {
 	return nil
 }
 
-// settings reads Settings from the environment, the secret files and args as flags.
+// settings reads Settings from the environment and args as flags: the flag first, then the
+// variable, then the default.
 func (c *cli) settings(args []string) (Settings, error) {
-	return config.Load[Settings](
-		config.Env("APP", c.environ),
-		config.Flags(args),
-		config.SecretFiles(os.DirFS("/")),
-		config.Logger(c.logger),
-	)
+	return config.Load[Settings](config.Sources{Env: c.environ, Args: args})
 }
 
 // stack is what a command that uses the database is built from: the pool, the stores, the job
-// queue and the Deps of newApp. Nothing here has connected yet: pg.Open does not, and migrate and
-// the Components do once the app manages them.
+// queue and the Deps of newApp. Nothing here has connected yet: pg.Open does not, and the app does
+// once it manages the pool.
 type stack struct {
 	Settings Settings
 	Deps     Deps
-	Pool     *pgxpool.Pool
-	sets     []migrate.Set // the app's migrations and the modules', in the order they run
-	http     []bites.Service
+	Pool     *pg.Pool
+	Queue    *pgjobs.Queue
+	stores   []any // the session and the limit stores, which bring their tables and their sweeps
 }
 
 // build opens the pool and makes what newApp needs, from settings.
-func build(ctx context.Context, c *cli, s Settings) (*stack, error) {
-[[- if .Auth]]
-	sessionKey, err := key("session_key", s.SessionKey)
-	if err != nil {
-		return nil, err
-	}
-	signKey, err := key("sign_key", s.SignKey)
-	if err != nil {
-		return nil, err
-	}
-[[- end]]
-	pool, err := pg.Open(ctx, s.DatabaseURL.Reveal(), pg.Options{})
-	if err != nil {
-		return nil, err
-	}
-	queue := pgjobs.New(pgjobs.Options{DB: pool, Log: c.logger})
+func build(c *cli, s Settings) *stack {
+	pool := pg.Open(s.DatabaseURL, pg.Options{})
+	queue := pgjobs.NewWith(pool, pgjobs.Options{Log: c.logger})
 	jobs := registerJobs(queue[[if .Auth]], deliverReset(c.logger), deliverVerification(c.logger)[[end]])
 [[- if .Auth]]
-	sessions := pgsession.New(pgsession.Options{DB: pool, Log: c.logger})
-	limits := pgratelimit.New(pgratelimit.Options{DB: pool, Log: c.logger})
+	sessions := pgsession.NewWith(pool, pgsession.Options{Log: c.logger})
+	limits := pgratelimit.NewWith(pool, pgratelimit.Options{Log: c.logger})
 [[- end]]
 	return &stack{
 		Settings: s,
 		Pool:     pool,
+		Queue:    queue,
 		Deps: Deps{
 			DB:             pool,
 			Logger:         c.logger,
@@ -220,83 +196,61 @@ func build(ctx context.Context, c *cli, s Settings) (*stack, error) {
 			Jobs:           jobs,
 			Out:            c.stdout,
 [[- if .Auth]]
-			SessionKey:     sessionKey,
-			SignKey:        signKey,
+			SessionKey:     s.SessionKey,
+			SignKey:        s.SignKey,
 			Sessions:       sessions,
-			Limits:         limits,
+			Limits:         limits, // one store for every limit, each kept under its Name
 			Origins:        s.Origins,
 			ResetPage:      s.ResetPage,
 			VerifyPage:     s.VerifyPage,
 [[- end]]
 		},
-		sets: []migrate.Set{migrations(), queue.Migrations()[[if .Auth]], sessions.Migrations(), limits.Migrations()[[end]]},
-		http: []bites.Service{
 [[- if .Auth]]
-			sessions.Service(),
-			limits.Service(), // one store and one sweep for every limit, each kept under its Name
+		stores: []any{sessions, limits},
 [[- end]]
-		},
-	}, nil
-}
-[[- if .Auth]]
-
-// key reads a key of 32 bytes written as 64 hexadecimal characters. To rotate one, make the
-// setting a list and give every key to SessionOptions.Keys or NewSigner, the new one first.
-func key(name string, s config.Secret) ([]byte, error) {
-	k, err := hex.DecodeString(s.Reveal())
-	if err != nil || len(k) != 32 {
-		return nil, fmt.Errorf("%s: expected 64 hexadecimal characters (32 random bytes); make one with openssl rand -hex 32", name)
 	}
-	return k, nil
-}
-[[- end]]
-
-// migrate applies the migrations, then prepares every declared statement against them, so a
-// misspelled column stops the start and not a request.
-func (st *stack) migrate(ctx context.Context) error {
-	if err := pgmigrate.Run(ctx, st.Pool, st.sets...); err != nil {
-		return err
-	}
-	return pg.Check(ctx, st.Pool)
 }
 
-// services are the Services of a role, in the order they start; they stop in reverse, so the pool
-// closes last. The HTTP side keeps its own sweeps (each instance runs them, which is safe: they
-// delete what is expired, so two instances deleting at once delete it once), and only serve and
-// work run the jobs.
-func (st *stack) services(r role) []bites.Service {
-	svcs := []bites.Service{pg.Service(st.Pool)}
-	if r != roleWork {
-		svcs = append(svcs, st.http...)
+// sets are the migration sets of the application and of the modules it uses, the ones the pool
+// applies at start, for the check command to compare with the database.
+func (st *stack) sets() []migrate.Set {
+	sets := []migrate.Set{migrations, st.Queue.Migrations()}
+	for _, store := range st.stores {
+		sets = append(sets, store.(bites.MigrationSource).Migrations())
 	}
+	return sets
+}
+
+// components are what app.Manage is given for a role, in the order they start; they stop in
+// reverse, so the pool closes last. The pool comes first: it applies the migrations of every
+// Component after it, then checks the database and every declared statement, so a misspelled
+// column stops the start and not a request. The HTTP side keeps its own sweeps (each instance runs
+// them, which is safe: they delete what is expired, so two instances deleting at once delete it
+// once, so work runs them too), and only serve and work run the jobs.
+func (st *stack) components(r role) []any {
+	cs := []any{st.Pool, migrations}
+	cs = append(cs, st.stores...)
+	cs = append(cs, st.Queue)
 	if r != roleWeb {
-		svcs = append(svcs, backgroundServices(st.Deps.Jobs)...)
+		cs = append(cs, background(st.Queue)...)
 	}
-	return svcs
+	return cs
 }
 
-// roleCommand is the command of a role: it reads the settings from args, migrates, and serves
-// until SIGTERM ends ctx, then drains for up to 25 seconds.
+// roleCommand is the command of a role: it reads the settings from args, and serves until SIGTERM
+// ends ctx, then drains for up to 25 seconds.
 func (c *cli) roleCommand(r role) func(ctx context.Context, args []string) error {
 	return func(ctx context.Context, args []string) error {
 		s, err := c.settings(args)
 		if err != nil {
 			return err
 		}
-		st, err := build(ctx, c, s)
-		if err != nil {
-			return err
-		}
-		if err := st.migrate(ctx); err != nil {
-			return err
-		}
+		st := build(c, s)
 		app := newApp(st.Deps)
 		if r == roleWork {
 			app = newWorkerApp(st.Deps)
 		}
-		for _, svc := range st.services(r) {
-			app.Manage(svc)
-		}
+		app.Manage(st.components(r)...)
 		return app.ListenAndServe(ctx, s.Listen) // drains within Options.ShutdownGrace, 25s by default
 	}
 }
@@ -309,10 +263,7 @@ func (c *cli) appCommand(cmd Command) func(ctx context.Context, args []string) e
 		if err != nil {
 			return err
 		}
-		st, err := build(ctx, c, s)
-		if err != nil {
-			return err
-		}
+		st := build(c, s)
 		defer st.Pool.Close()
 		return cmd.Run(ctx, st.Deps, args)
 	}
@@ -320,35 +271,21 @@ func (c *cli) appCommand(cmd Command) func(ctx context.Context, args []string) e
 
 // registrationDeps are the Deps of a command that builds the app and never serves it: the shape
 // Registration needs and nothing that connects. The returned function releases them.
-func registrationDeps(ctx context.Context) (Deps, func(), error) {
+func registrationDeps() (Deps, func()) {
 [[- if .Auth]]
 	// pg.Open does not connect, so this pool lets the session store be made without a database.
-	pool, err := pg.Open(ctx, "postgres://localhost/registration-only", pg.Options{})
-	if err != nil {
-		return Deps{}, nil, err
-	}
+	pool := pg.Open(bites.NewSecret("postgres://localhost/registration-only"), pg.Options{})
 	d := Deps{
-		SessionKey: placeholderKey(1),
-		SignKey:    placeholderKey(2),
-		Sessions:   pgsession.New(pgsession.Options{DB: pool}),
+		SessionKey: bites.Key{1},
+		SignKey:    bites.Key{2},
+		Sessions:   pgsession.New(pool),
 		Origins:    []string{"http://localhost:3000"},
 	}
-	return d, pool.Close, nil
+	return d, func() { pool.Close() }
 [[- else]]
-	return Deps{}, func() {}, nil
+	return Deps{}, func() {}
 [[- end]]
 }
-[[- if .Auth]]
-
-// placeholderKey is a key for Registration only: it signs and seals nothing that is kept.
-func placeholderKey(b byte) []byte {
-	k := make([]byte, 32)
-	for i := range k {
-		k[i] = b
-	}
-	return k
-}
-[[- end]]
 
 // openapi prints the API document: the routes and their wire names, with no settings and no
 // database, so a tool reads the contract without a running server.
@@ -356,10 +293,7 @@ func (c *cli) openapi(ctx context.Context, args []string) error {
 	if len(args) > 0 {
 		return fmt.Errorf("it takes no arguments, got %q", args[0])
 	}
-	d, release, err := registrationDeps(ctx)
-	if err != nil {
-		return err
-	}
+	d, release := registrationDeps()
 	defer release()
 	doc, err := newApp(d).OpenAPIDocument()
 	if err != nil {
@@ -381,10 +315,7 @@ func (c *cli) schema(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	pool, err := pg.Open(ctx, s.DatabaseURL.Reveal(), pg.Options{})
-	if err != nil {
-		return err
-	}
+	pool := pg.Open(s.DatabaseURL, pg.Options{})
 	defer pool.Close()
 	sch, err := pg.ReadSchema(ctx, pool)
 	if err != nil {

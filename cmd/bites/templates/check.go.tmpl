@@ -6,29 +6,35 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"[[.Core]]/migrate"
-	"[[.Core]]/modules/pg"
+	"[[.Core]]/modules/config"
 )
 
-// finding is one thing to change before a deploy, said as a line: the setting it is about, as
-// config names it (the variable and the flag), or the part of the setup, then what to change.
+// finding is one thing to change before a deploy, said as a line: the setting it is about, as an
+// operator sets it (the variable and the flag), or the part of the setup, then what to change.
 type finding string
 
-// settingKey is how config names a setting in a problem: database_url, or db.pool_max.
-var settingKey = regexp.MustCompile(`^[a-z][a-z0-9_.]*$`)
-
-// setting names a setting as an operator sets it: APP_DATABASE_URL (-database-url).
-func setting(key string) string {
-	return "APP_" + strings.ToUpper(strings.ReplaceAll(key, ".", "_")) + " (-" + strings.NewReplacer(".", "-", "_", "-").Replace(key) + ")"
-}
+// The settings the findings name, as an operator sets them: the variable, and the flag when there
+// is one (a secret has none, since the command line shows in ps).
+const (
+	settingDatabaseURL    = "APP_DATABASE_URL"
+	settingTrustedProxies = "APP_TRUSTED_PROXIES (-trusted-proxies)"
+[[- if .Auth]]
+	settingSessionKey     = "APP_SESSION_KEY"
+	settingSignKey        = "APP_SIGN_KEY"
+	settingOrigins        = "APP_ORIGINS (-origins)"
+	settingResetPage      = "APP_RESET_PAGE (-reset-page)"
+	settingVerifyPage     = "APP_VERIFY_PAGE (-verify-page)"
+[[- end]]
+)
 
 func about(subject, format string, args ...any) finding {
 	return finding(subject + ": " + fmt.Sprintf(format, args...))
@@ -68,24 +74,22 @@ func (k *deployCheck) checks() []func(context.Context) []finding {
 func (c *cli) check(ctx context.Context, args []string) error {
 	s, err := c.settings(args)
 	if err != nil {
-		// The settings do not load: each problem is a finding, named as an operator sets it, and
-		// nothing else can be checked.
-		for _, line := range strings.Split(err.Error(), "\n") {
-			line = strings.TrimSpace(line)
-			if key, msg, ok := strings.Cut(line, ": "); ok && settingKey.MatchString(key) {
-				line = setting(key) + ": " + msg
-			} else if line == "" || strings.HasPrefix(line, "config: ") {
-				continue // the heading, "config: 3 settings are wrong"
+		// The settings do not load: each problem is a finding, named as config names it (the
+		// variable, or the flag), and nothing else can be checked.
+		var problems *config.Error
+		if !errors.As(err, &problems) {
+			return err
+		}
+		for _, p := range problems.Problems {
+			line := p.Key + ": " + p.Message
+			if p.Origin != "" {
+				line += " (" + p.Origin + ")"
 			}
 			fmt.Fprintln(c.stdout, line)
 		}
 		return errPrinted
 	}
-	st, err := build(ctx, c, s)
-	if err != nil {
-		fmt.Fprintln(c.stdout, "settings: "+err.Error())
-		return errPrinted
-	}
+	st := build(c, s)
 	defer st.Pool.Close()
 	k := &deployCheck{s: s, st: st}
 	n := 0
@@ -105,8 +109,8 @@ func (c *cli) check(ctx context.Context, args []string) error {
 func (k *deployCheck) databaseIsReachable(ctx context.Context) []finding {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if err := k.st.Pool.Ping(ctx); err != nil {
-		return []finding{about("database", "cannot connect with %s: %v; fix the URL or the network, the checks of the migrations and the statements wait for it", setting("database_url"), err)}
+	if _, err := k.st.Pool.Exec(ctx, "SELECT 1"); err != nil {
+		return []finding{about("database", "cannot connect with %s: %v; fix the URL or the network, the checks of the migrations and the statements wait for it", settingDatabaseURL, err)}
 	}
 	k.reachable = true
 	return nil
@@ -147,7 +151,7 @@ func (k *deployCheck) migrationsAreApplied(ctx context.Context) []finding {
 		}
 	}
 	var out []finding
-	for _, set := range k.st.sets {
+	for _, set := range k.st.sets() {
 		missing := 0
 		for _, m := range set.Migrations {
 			sum, ok := applied[set.Name][m.Version]
@@ -170,7 +174,7 @@ func (k *deployCheck) statementsFitTheDatabase(ctx context.Context) []finding {
 	if !k.reachable || k.pending {
 		return nil
 	}
-	if err := pg.Check(ctx, k.st.Pool); err != nil {
+	if err := k.st.Pool.Check(ctx); err != nil {
 		return []finding{about("statements", "%s", strings.Join(strings.Fields(strings.ReplaceAll(err.Error(), "\n\t", "; ")), " "))}
 	}
 	return nil
@@ -195,20 +199,20 @@ func (k *deployCheck) databaseAsksForTLS(context.Context) []finding {
 	if mode == "" {
 		mode = "unset, which is prefer"
 	}
-	return []finding{about(setting("database_url"), "sslmode is %s for the host %s, so the connection may carry the data in the clear; add ?sslmode=verify-full (or require) to the URL", mode, host)}
+	return []finding{about(settingDatabaseURL, "sslmode is %s for the host %s, so the connection may carry the data in the clear; add ?sslmode=verify-full (or require) to the URL", mode, host)}
 }
 
 func (k *deployCheck) trustedProxiesAreStated(context.Context) []finding {
 	if _, ok := k.s.TrustedProxies.Get(); ok {
 		return nil
 	}
-	return []finding{about(setting("trusted_proxies"), "is not set, so every client has the address of the load balancer and the limits by address limit them all together; set it to the networks of the load balancers (10.0.0.0/8), or to an empty list if clients connect directly")}
+	return []finding{about(settingTrustedProxies, "is not set, so every client has the address of the load balancer and the limits by address limit them all together; set it to the networks of the load balancers (10.0.0.0/8), or to an empty list if clients connect directly")}
 }
 [[- if .Auth]]
 
 func (k *deployCheck) keysDiffer(context.Context) []finding {
-	if k.s.SessionKey.Reveal() == k.s.SignKey.Reveal() {
-		return []finding{about(setting("sign_key"), "is the same as %s: a key that seals the session cookies must not also sign the links; make another with openssl rand -hex 32", setting("session_key"))}
+	if k.s.SessionKey == k.s.SignKey {
+		return []finding{about(settingSignKey, "is the same as %s: a key that seals the session cookies must not also sign the links; make another with openssl rand -hex 32", settingSessionKey)}
 	}
 	return nil
 }
@@ -217,7 +221,7 @@ func (k *deployCheck) originsAreHTTPS(context.Context) []finding {
 	var out []finding
 	for _, o := range k.s.Origins {
 		if !strings.HasPrefix(o, "https://") {
-			out = append(out, about(setting("origins"), "%q is not an https origin: a production page is served over https, and a session cookie is only sent over it; write https://app.example.com", o))
+			out = append(out, about(settingOrigins, "%q is not an https origin: a production page is served over https, and a session cookie is only sent over it; write https://app.example.com", o))
 		}
 	}
 	return out
@@ -225,7 +229,7 @@ func (k *deployCheck) originsAreHTTPS(context.Context) []finding {
 
 func (k *deployCheck) resetPageIsHTTPS(context.Context) []finding {
 	if !strings.HasPrefix(k.s.ResetPage, "https://") {
-		return []finding{about(setting("reset_page"), "%q is not an https URL: the reset link is opened by a person and carries a token; write https://app.example.com/reset-password", k.s.ResetPage)}
+		return []finding{about(settingResetPage, "%q is not an https URL: the reset link is opened by a person and carries a token; write https://app.example.com/reset-password", k.s.ResetPage)}
 	}
 	return nil
 }
@@ -239,7 +243,7 @@ func (k *deployCheck) resetDeliveryIsReplaced(context.Context) []finding {
 
 func (k *deployCheck) verifyPageIsHTTPS(context.Context) []finding {
 	if !strings.HasPrefix(k.s.VerifyPage, "https://") {
-		return []finding{about(setting("verify_page"), "%q is not an https URL: the verification link is opened by a person and carries a signature; write https://app.example.com/verify-email", k.s.VerifyPage)}
+		return []finding{about(settingVerifyPage, "%q is not an https URL: the verification link is opened by a person and carries a signature; write https://app.example.com/verify-email", k.s.VerifyPage)}
 	}
 	return nil
 }

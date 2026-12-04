@@ -21,7 +21,7 @@ type pgNotifier struct {
 var _ pgjobs.Notifier = (*pgNotifier)(nil)
 
 func newNotifier(w *world) *pgNotifier {
-	return &pgNotifier{channel: "jobs_" + w.table, cfg: w.pool.Config().ConnConfig}
+	return &pgNotifier{channel: "jobs_" + w.table, cfg: w.pool.ConnConfig()}
 }
 
 func (n *pgNotifier) PublishTx(ctx context.Context, tx interface {

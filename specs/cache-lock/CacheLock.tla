@@ -5,8 +5,8 @@
 \* with ExtendIf (move the end of the key to ttl from now only while its live entry holds the token,
 \* one atomic step). Time is the app's clock, moved by a host; an entry is live while its end is
 \* after now. A Lock that waits is the same Add tried again, so a retry is not a step of its own: an
-\* attempt that finds the key held changes nothing. A Remember with Exclusive is this lock taken with
-\* a wait of zero and the ttl ComputeTimeout, so it adds no step of its own.
+\* attempt that finds the key held changes nothing. A Remember with Exclusive is this lock taken as
+\* TryLock does (it does not wait) and the ttl ComputeTimeout, so it adds no step of its own.
 \*
 \* The promises:
 \*   Safe             two instances are never inside their leases at once: a lease is the ttl an

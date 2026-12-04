@@ -145,7 +145,7 @@ Your handler did not run, and you wrote no code for this answer. The same holds 
 
 ## What a Registration refusal looks like
 
-**A mistake in the types is refused before the first request, and the program does not start.** The routes are recorded as they are added and compiled by [`App.Check`](../reference/app.md#appcheck), which `ListenAndServe`, `Serve` and `bitetest.Start` call first. It returns every mistake at once, as [`RegistrationErrors`](../reference/app.md#registrationerrors), each a [`RegistrationError`](../reference/app.md#registrationerror) whose text names the route, the field and the file and line of the call ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)). Suppose the pattern names `{id}` and the Input forgot to declare it:
+**A mistake in the types is refused before the first request, and the program does not start.** The routes are recorded as they are added and compiled by [`App.Check`](../reference/app.md#appcheck), which `ListenAndServe`, `Serve` and `bitetest.New` call first. It returns every mistake at once, as [`RegistrationErrors`](../reference/app.md#registrationerrors), each a [`RegistrationError`](../reference/app.md#registrationerror) whose text names the route, the field and the file and line of the call ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)). Suppose the pattern names `{id}` and the Input forgot to declare it:
 
 ```go
 type GetNote struct {

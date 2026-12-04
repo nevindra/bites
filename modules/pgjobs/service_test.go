@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"strings"
@@ -18,6 +19,8 @@ import (
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/internal/servehook"
+	"github.com/nevindra/bites/modules/pg"
+	"github.com/nevindra/bites/modules/pg/pgtest"
 	"github.com/nevindra/bites/modules/pgjobs"
 	"github.com/nevindra/bites/realtime"
 )
@@ -26,13 +29,13 @@ import (
 // TestAWorkerThatDiesMidJobLeavesItToBeRunAgainOnceItsLeaseHasRunOut starts and kills; run alone
 // it is skipped.
 func TestTheChildOfTheCrashTestClaimsAJobAndHangsUntilItIsKilled(t *testing.T) {
-	table := os.Getenv("PGJOBS_CRASH_TABLE")
+	table, url := os.Getenv("PGJOBS_CRASH_TABLE"), os.Getenv("PGJOBS_CRASH_URL")
 	if table == "" {
 		t.Skip("run as the child of TestAWorkerThatDiesMidJobLeavesItToBeRunAgainOnceItsLeaseHasRunOut")
 	}
-	w := newWorld(t)
-	w.table = table
-	c := pgjobs.New(pgjobs.Options{DB: w.pool, Table: table, Lease: time.Second, PollEvery: 20 * time.Millisecond})
+	pool := pg.Open(bites.NewSecret(url), pg.Options{})
+	t.Cleanup(func() { pool.Close() })
+	c := pgjobs.NewWith(pool, pgjobs.Options{Table: table, Lease: time.Second, PollEvery: 20 * time.Millisecond})
 	c.Kind("slow", func(_ context.Context, job pgjobs.Job[mail]) error {
 		fmt.Printf("CLAIMED %s\n", job.ID)
 		select {}
@@ -56,7 +59,7 @@ func TestAWorkerThatDiesMidJobLeavesItToBeRunAgainOnceItsLeaseHasRunOut(t *testi
 	e := enqueue(t, k, w.pool, mail{To: "a@b"})
 
 	cmd := exec.Command(os.Args[0], "-test.run=^TestTheChildOfTheCrashTestClaimsAJobAndHangsUntilItIsKilled$", "-test.v")
-	cmd.Env = append(os.Environ(), "PGJOBS_CRASH_TABLE="+w.table)
+	cmd.Env = append(os.Environ(), "PGJOBS_CRASH_TABLE="+w.table, "PGJOBS_CRASH_URL="+w.schemaURL())
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -168,7 +171,7 @@ func TestStopWaitsForARunningJobToFinish(t *testing.T) {
 func TestStopPutsBackAJobThatDidNotFinishSoAnotherInstanceTakesItAtOnce(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
-	c := w.client(pgjobs.Options{PollEvery: 20 * time.Millisecond, Lease: time.Minute})
+	c := w.client(pgjobs.Options{PollEvery: 20 * time.Millisecond, Lease: time.Minute, StopWait: 300 * time.Millisecond})
 	started := make(chan struct{}, 1)
 	var cause atomic.Value
 	k := c.Kind("hang", func(ctx context.Context, job pgjobs.Job[mail]) error {
@@ -180,12 +183,12 @@ func TestStopPutsBackAJobThatDidNotFinishSoAnotherInstanceTakesItAtOnce(t *testi
 	e := enqueue(t, k, w.pool, mail{})
 	app := serve(t, c)
 	<-started
-	sctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond) // Stop keeps the last two seconds
+	sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	began := time.Now()
 	servehook.Shutdown(app, sctx)
-	if took := time.Since(began); took > 2500*time.Millisecond {
-		t.Fatalf("Shutdown took %v, past its context", took)
+	if took := time.Since(began); took < 250*time.Millisecond || took > 5*time.Second {
+		t.Fatalf("Shutdown took %v; want it to wait StopWait (300ms) for the job, cancel it and return within a second more", took)
 	}
 	if got, _ := cause.Load().(error); !errors.Is(got, pgjobs.ErrStopping) {
 		t.Fatalf("the job's ctx was cancelled with %v, want ErrStopping", got)
@@ -475,14 +478,15 @@ func TestCancelStopsAnAvailableJobAndTellsARunningOne(t *testing.T) {
 	}
 }
 
-func TestTheServiceRefusesToStartTwiceAndRegistrationClosesWhenItStarts(t *testing.T) {
+func TestASecondWorkerIsRefusedWhileOneRunsAndRegistrationClosesWhenItStarts(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{})
 	k := c.Kind("send", func(context.Context, pgjobs.Job[mail]) error { return nil })
 	serve(t, c)
-	if err := c.Worker().Start(ctx); err == nil || !strings.Contains(err.Error(), "already started") {
-		t.Fatalf("a second Start: %v", err)
+	waitFor(t, "the first Worker to run", func() bool { return strings.Contains(w.logs.String(), "pgjobs: working") })
+	if err := c.Worker().Run(ctx); err == nil || !strings.Contains(err.Error(), "the Worker is already running: give Manage one Worker per Queue") {
+		t.Fatalf("a second Run: %v", err)
 	}
 	mustPanic(t, "after start", "the Queue's Worker has started", func() {
 		c.Kind("late", func(context.Context, pgjobs.Job[mail]) error { return nil })
@@ -527,7 +531,7 @@ func TestIDsMadeAtOneInstantStillSortInTheOrderTheyWereMade(t *testing.T) {
 // countingDB is a DB that is not a pool: a wrapper that counts the statements it forwards, as an
 // observed pool or a pg.DB would.
 type countingDB struct {
-	pgjobs.DB
+	pg.DB
 	execs atomic.Int64
 }
 
@@ -536,11 +540,11 @@ func (c *countingDB) Exec(ctx context.Context, sql string, args ...any) (pgconn.
 	return c.DB.Exec(ctx, sql, args...)
 }
 
-func TestAClientRunsItsStatementsThroughAnyDBAndNotOnlyAPgxPool(t *testing.T) {
+func TestAQueueRunsItsStatementsThroughAnyPgDBAndNotOnlyAPool(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	db := &countingDB{DB: w.pool}
-	c := w.client(pgjobs.Options{DB: db})
+	c := w.clientOn(db, pgjobs.Options{})
 	ran := 0
 	k := c.Kind("send", func(context.Context, pgjobs.Job[mail]) error { ran++; return nil })
 	e := enqueue(t, k, w.pool, mail{To: "someone"})
@@ -579,5 +583,39 @@ func TestANotifierThatEndsItsSubscriptionIsLoggedAtErrorAndTheWorkersGoOnPolling
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("a job was not run by polling after the notification subscription ended")
+	}
+}
+
+func TestAnAppGivenThePoolTheQueueAndItsWorkerMakesTheTablesAtStartAndRunsTheJobs(t *testing.T) {
+	t.Parallel()
+	pool := pgtest.Open(t)
+	c := pgjobs.NewWith(pool, pgjobs.Options{PollEvery: 20 * time.Millisecond, Log: slog.New(slog.DiscardHandler)})
+	ran := make(chan string, 1)
+	k := c.Kind("send", func(_ context.Context, job pgjobs.Job[mail]) error { ran <- job.Args.To; return nil })
+	app := bites.New(bites.Options{})
+	app.Manage(pool, c, c.Worker())
+	bitetest.New(t, app) // migrates the tables, checks them, then runs the Worker
+	if _, err := k.Enqueue(ctx, pool, mail{To: "a@b"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case to := <-ran:
+		if to != "a@b" {
+			t.Fatalf("the handler got %q", to)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the Worker given to Manage did not run the job")
+	}
+}
+
+func TestTheQueueAndItsWorkerAreNamedByTheirTable(t *testing.T) {
+	pool := lazyPool(t)
+	q := pgjobs.New(pool)
+	if q.Name() != "pgjobs" || q.Worker().Name() != "pgjobs worker" {
+		t.Fatalf("the default table's Queue and Worker are %q and %q", q.Name(), q.Worker().Name())
+	}
+	o := pgjobs.NewWith(pool, pgjobs.Options{Table: "mail_jobs"})
+	if o.Name() != "pgjobs/mail_jobs" || o.Worker().Name() != "pgjobs/mail_jobs worker" {
+		t.Fatalf("a named table's Queue and Worker are %q and %q", o.Name(), o.Worker().Name())
 	}
 }

@@ -13,8 +13,8 @@ import (
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/modules/pg"
 )
 
 // Job is one job of a kind as its handler gets it: its arguments decoded into T and where it stands.
@@ -333,7 +333,7 @@ func (k *Kind[T]) Name() string { return k.k.name }
 // Delay or MaxAttempts, a priority outside -100 to 100, a queue that is not one of Options.Queues,
 // a unique key over MaxUniqueKey or not UTF-8, more than one EnqueueOptions, and an error of the
 // database (which, in a transaction, has aborted it); one naming a column or table the tables
-// lack says to run pgmigrate.Run with Queue.Migrations().
+// lack says to give the Queue to app.Manage beside the pool.
 func (k *Kind[T]) Enqueue(ctx context.Context, q Querier, args T, opts ...EnqueueOptions) (Enqueued, error) {
 	b, err := json.Marshal(args)
 	if err != nil {
@@ -451,7 +451,7 @@ func (c *Queue) wake(ctx context.Context, q Querier, queue string) error {
 	if err == nil {
 		return nil
 	}
-	if !inTransaction(c.opt.DB, q) {
+	if !inTransaction(c.db, q) {
 		c.log().Warn("pgjobs: the job is stored but the wake-up was not sent; the workers find it by polling", "queue", queue, "err", err)
 		return nil
 	}
@@ -499,9 +499,9 @@ func (f *failError) Unwrap() error { return f.err }
 // inTransaction reports whether a statement through q may belong to a transaction the caller
 // holds, so that its failure aborts it: true for anything that is not the Queue's own DB, a pool
 // or a plain connection. The doubt is resolved toward the error, which the caller sees.
-func inTransaction(own DB, q Querier) bool {
+func inTransaction(own pg.DB, q Querier) bool {
 	switch q.(type) {
-	case *pgxpool.Pool, *pgx.Conn:
+	case *pg.Pool, *pgx.Conn:
 		return false
 	}
 	if r := reflect.TypeOf(q); r != nil && r.Comparable() && reflect.TypeOf(own) == r {

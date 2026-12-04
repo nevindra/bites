@@ -12,13 +12,15 @@
 // Postgres's. To end sessions in the same transaction as the application's own change, such as a
 // password change, run the calls on Store.On(tx), a store bound to the transaction.
 //
-// Make the table by running Migrations with pgmigrate.Run before the app starts, give the Store to
-// bites.SessionOptions, and register its Service so expired rows are deleted:
+// A Store is a Component (ADR 0079): give it to app.Manage after the pg.Pool it runs on, and the
+// app makes its table at start (the Pool applies Migrations), refuses to start on a table behind
+// them (Check), and deletes expired rows while it serves (Run); there is no migration to run by
+// hand and no sweep to start:
 //
-//	store := pgsession.New(pgsession.Options{DB: pool})
-//	err := pgmigrate.Run(ctx, pool, store.Migrations())
-//	app.Service(store.Service())
-//	carts := bites.NewSessions[Login](bites.SessionOptions{Keys: keys, Store: store})
+//	db := pg.Open(cfg.DatabaseURL, pg.Options{})
+//	store := pgsession.New(db)
+//	app.Manage(db, store)
+//	carts := bites.NewSessions[Login](app, bites.SessionOptions{Keys: keys, Store: store})
 package pgsession
 
 import (
@@ -30,7 +32,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -60,20 +62,16 @@ var (
 	_ bites.OwnerSessionStore = (*Bound)(nil)
 )
 
-// Options are the settings of New.
+// Options are the settings of NewWith. The zero Options is New's: the default table, a sweep every
+// ten minutes, the default logger.
 type Options struct {
-	// DB is where the Store runs its statements: the application's *pgxpool.Pool, or any pg.DB.
-	// Required. The Store never closes it; close the Store's Service (stop the app) before a
-	// pool. Sweep and the schema check always run on it, and so does every other call of the Store
-	// itself; a call that must run on a transaction is made on Store.On(tx).
-	DB DB
 	// Table is the table the sessions are kept in: a plain identifier of letters, digits and
 	// underscores that does not start with a digit, at most 50 bytes. Empty means
 	// "bites_sessions". Applications that share a database and want separate sessions use
 	// different tables.
 	Table string
-	// SweepEvery is how often the Service deletes expired rows. Zero means 10 minutes. An expired
-	// row is never loaded whether or not it was swept; the sweep only frees the space.
+	// SweepEvery is how often Run deletes expired rows. Zero means 10 minutes. An expired row is
+	// never loaded whether or not it was swept; the sweep only frees the space.
 	SweepEvery time.Duration
 	// Log receives each failed sweep and each sweep that deleted rows. Nil means slog.Default().
 	Log *slog.Logger
@@ -82,27 +80,34 @@ type Options struct {
 // Store implements bites.OwnerSessionStore over Postgres. Make one with New; the zero value is
 // not usable. It is safe for concurrent use, and any number of instances may share a table.
 type Store struct {
+	db    DB
 	opt   Options
 	table string // quoted
 	q     queries
 
-	mu     sync.Mutex
-	cancel context.CancelFunc
+	sweeper bites.Task
+	running atomic.Bool
 }
 
 type queries struct{ load, save, touch, del, delOwner, sweep, schema string }
 
-// New returns a Store; it connects nothing and creates nothing. It panics, naming the line that
-// called it, when DB is nil, Table is not a plain identifier of at most 50 bytes, or SweepEvery
-// is negative.
-func New(o Options) *Store {
-	_, file, line, _ := runtime.Caller(1)
+// New returns a Store on db with the default table and sweep; it connects nothing and creates
+// nothing. db is the application's pool, the *pg.Pool of pg.Open, or any DB. New panics, naming
+// the line that called it, when db is nil.
+func New(db DB) *Store { return newStore("New", db, Options{}) }
+
+// NewWith is New with the settings of o. It panics, naming the line that called it, when db is
+// nil, Table is not a plain identifier of at most 50 bytes, or SweepEvery is negative.
+func NewWith(db DB, o Options) *Store { return newStore("NewWith", db, o) }
+
+func newStore(fn string, db DB, o Options) *Store {
+	_, file, line, _ := runtime.Caller(2)
 	where := fmt.Sprintf("%s:%d", filepath.Base(file), line)
 	fail := func(format string, args ...any) {
-		panic(fmt.Sprintf("pgsession.New: %s\n\tregistered at %s", fmt.Sprintf(format, args...), where))
+		panic(fmt.Sprintf("pgsession.%s: %s\n\tregistered at %s", fn, fmt.Sprintf(format, args...), where))
 	}
-	if o.DB == nil {
-		fail("DB is nil: give the application's *pgxpool.Pool, such as pgxpool.New(ctx, url), or any pg.DB")
+	if db == nil {
+		fail("db is nil: give the application's pool, the *pg.Pool that pg.Open(url, pg.Options{}) returns, or any DB")
 	}
 	if o.Table == "" {
 		o.Table = defaultTable
@@ -120,7 +125,7 @@ func New(o Options) *Store {
 		o.Log = slog.Default()
 	}
 	t := `"` + o.Table + `"`
-	s := &Store{opt: o, table: t}
+	s := &Store{db: db, opt: o, table: t}
 	s.q = queries{
 		load:     `SELECT data FROM ` + t + ` WHERE id_hash = $1 AND expires > $2`,
 		save:     `INSERT INTO ` + t + ` (id_hash, owner, data, expires) VALUES ($1, NULLIF($2, ''), $3, $4) ON CONFLICT (id_hash) DO UPDATE SET owner = EXCLUDED.owner, data = EXCLUDED.data, expires = EXCLUDED.expires`,
@@ -138,29 +143,46 @@ CREATE INDEX IF NOT EXISTS "%[2]s_owner_idx" ON %[1]s (owner) WHERE owner IS NOT
 CREATE INDEX IF NOT EXISTS "%[2]s_expires_idx" ON %[1]s (expires);
 `, t, o.Table),
 	}
+	s.sweeper = bites.Every(s.Name(), o.SweepEvery, func(ctx context.Context) error {
+		n, err := s.Sweep(ctx)
+		if err != nil {
+			return fmt.Errorf("%w (table %s, %d rows deleted before it failed)", err, s.opt.Table, n)
+		}
+		if n > 0 {
+			s.opt.Log.Info("pgsession: swept expired sessions", "table", s.opt.Table, "deleted", n)
+		}
+		return nil
+	})
 	return s
 }
 
 // Migrations is the schema of the Store's table as a migrate.Set named "pgsession/<table>": version
 // 1 creates the table and its two indexes, each statement with IF NOT EXISTS, so a table made before versions existed
-// is taken up as version 1. Run it with pgmigrate.Run before the app starts, beside the
-// application's own Set; the Service refuses to start on a table behind it. A release that changes
-// the table adds a version and never changes one that was released.
+// is taken up as version 1. It makes the Store a bites.MigrationSource: app.Manage gives the set to
+// the pg.Pool, which applies it at start, beside the application's own. A tool that is not an app
+// runs it with pgmigrate.Run. A release that changes the table adds a version and never changes
+// one that was released.
 func (s *Store) Migrations() migrate.Set {
 	return migrate.Set{Name: "pgsession/" + s.opt.Table, Migrations: []migrate.Migration{{Version: 1, SQL: s.q.schema}}}
 }
 
-// checkVersion is the Service's check at Start: an error naming pgmigrate.Run for a table behind
-// Migrations, nil otherwise.
-func (s *Store) checkVersion(ctx context.Context) error {
+// Name is what the log and the errors of a failed start call the Store by: "pgsession/<table>"
+// (Options.Table, so "pgsession/bites_sessions" by default).
+func (s *Store) Name() string { return "pgsession/" + s.opt.Table }
+
+// Check is the Store's check at start, run by app.Manage after the pool has migrated: it reads the
+// schema version of the table once and fails the start, naming the Store, for a table behind
+// Migrations (the Store was not given to app.Manage beside the pool, or the pool is not the one the
+// Store runs on). It returns nil otherwise.
+func (s *Store) Check(ctx context.Context) error {
 	set := s.Migrations()
 	var exists bool
-	if err := s.opt.DB.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, migrate.Table).Scan(&exists); err != nil {
+	if err := s.db.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, migrate.Table).Scan(&exists); err != nil {
 		return fmt.Errorf("pgsession: read the schema version of %s: %w", s.opt.Table, err)
 	}
 	v := 0
 	if exists {
-		if err := s.opt.DB.QueryRow(ctx, `SELECT coalesce(max(version), 0) FROM `+migrate.Table+` WHERE set_name = $1`, set.Name).Scan(&v); err != nil {
+		if err := s.db.QueryRow(ctx, `SELECT coalesce(max(version), 0) FROM `+migrate.Table+` WHERE set_name = $1`, set.Name).Scan(&v); err != nil {
 			return fmt.Errorf("pgsession: read the schema version of %s: %w", s.opt.Table, err)
 		}
 	}
@@ -170,9 +192,10 @@ func (s *Store) checkVersion(ctx context.Context) error {
 	return nil
 }
 
-// DB is where the Store runs its statements, and what Store.On accepts: the two methods of pgx it calls, so a *pgxpool.Pool,
-// a pgx.Tx, a *pgx.Conn and a pg.DB (the transaction of pgtest.Begin, a pg.Observe-d pool) all
-// satisfy it, and nothing needs wrapping.
+// DB is where the Store runs its statements, and what Store.On accepts: the two methods of pgx it
+// calls, so the *pg.Pool of pg.Open, a *pgxpool.Pool, a pgx.Tx, a *pgx.Conn and a pg.DB (the
+// transaction of pgtest.Begin) all satisfy it, and nothing needs wrapping. The Store never closes
+// it: the app closes the pool after it has stopped the Store.
 type DB interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
@@ -181,7 +204,7 @@ type DB interface {
 // Bound is a Store bound to one DB, usually the application's transaction: every call of it runs
 // on that DB and nowhere else, so a session change commits or rolls back with the application's
 // own statements. Make one with Store.On; its zero value is not usable. It implements
-// bites.OwnerSessionStore as the Store does, and has no Sweep, Service or Migrations: those are
+// bites.OwnerSessionStore as the Store does, and has no Sweep, Run, Check or Migrations: those are
 // the Store's, which always runs them on the pool.
 type Bound struct {
 	s  *Store
@@ -221,7 +244,7 @@ func hash(id string) []byte { h := sha256.Sum256([]byte(id)); return h[:] }
 // not disagree with the cookie. A ctx that carries no app (a test's context.Background) reads
 // time.Now().
 func (s *Store) Load(ctx context.Context, id string) ([]byte, bool, error) {
-	return s.load(ctx, s.opt.DB, id)
+	return s.load(ctx, s.db, id)
 }
 
 func (s *Store) load(ctx context.Context, db DB, id string) ([]byte, bool, error) {
@@ -239,7 +262,7 @@ func (s *Store) load(ctx context.Context, db DB, id string) ([]byte, bool, error
 // Save keeps data for id until expires with no owner, replacing what id had, owner included. The
 // framework calls SaveOwned, not Save, for a session type that states an owner.
 func (s *Store) Save(ctx context.Context, id string, data []byte, expires time.Time) error {
-	return s.saveOwned(ctx, s.opt.DB, id, "", data, expires)
+	return s.saveOwned(ctx, s.db, id, "", data, expires)
 }
 
 // SaveOwned is Save that also records owner for id, replacing the owner id had. An empty owner
@@ -247,7 +270,7 @@ func (s *Store) Save(ctx context.Context, id string, data []byte, expires time.T
 // Postgres can store: one with a NUL byte or invalid UTF-8 is an error from the database, which
 // the framework answers as a 500; a User's id is neither.
 func (s *Store) SaveOwned(ctx context.Context, id, owner string, data []byte, expires time.Time) error {
-	return s.saveOwned(ctx, s.opt.DB, id, owner, data, expires)
+	return s.saveOwned(ctx, s.db, id, owner, data, expires)
 }
 
 func (s *Store) saveOwned(ctx context.Context, db DB, id, owner string, data []byte, expires time.Time) error {
@@ -262,7 +285,7 @@ func (s *Store) saveOwned(ctx context.Context, db DB, id, owner string, data []b
 // the application's clock stays gone and Touch returns false; the framework calls it to slide a
 // session, so a slide that races Sessions.RevokeOwner cannot bring the session back.
 func (s *Store) Touch(ctx context.Context, id string, expires time.Time) (bool, error) {
-	return s.touch(ctx, s.opt.DB, id, expires)
+	return s.touch(ctx, s.db, id, expires)
 }
 
 func (s *Store) touch(ctx context.Context, db DB, id string, expires time.Time) (bool, error) {
@@ -275,7 +298,7 @@ func (s *Store) touch(ctx context.Context, db DB, id string, expires time.Time) 
 
 // Delete forgets id. Deleting an id that has nothing is not an error.
 func (s *Store) Delete(ctx context.Context, id string) error {
-	return s.del(ctx, s.opt.DB, id)
+	return s.del(ctx, s.db, id)
 }
 
 func (s *Store) del(ctx context.Context, db DB, id string) error {
@@ -290,7 +313,7 @@ func (s *Store) del(ctx context.Context, db DB, id string) error {
 // the digest of "". An owner with no session, and the empty owner, which names no one, are
 // (0, nil) without a query.
 func (s *Store) DeleteOwner(ctx context.Context, owner, keep string) (int, error) {
-	return s.deleteOwner(ctx, s.opt.DB, owner, keep)
+	return s.deleteOwner(ctx, s.db, owner, keep)
 }
 
 func (s *Store) deleteOwner(ctx context.Context, db DB, owner, keep string) (int, error) {
@@ -332,17 +355,16 @@ func (b *Bound) DeleteOwner(ctx context.Context, owner, keep string) (int, error
 	return b.s.deleteOwner(ctx, b.db, owner, keep)
 }
 
-// Sweep deletes the rows that have expired on the application's clock, bites.Now(ctx) (the
-// Service's ctx carries it; any other ctx reads time.Now()), in batches of 1000, and returns how
-// many. It always runs on the pool, never on a Bound. It is what
-// the Service runs every SweepEvery; call it directly to sweep at a moment of the application's
-// choosing. Several instances may sweep at once: a row being deleted by one is skipped by the
-// others.
+// Sweep deletes the rows that have expired on the application's clock, bites.Now(ctx) (Run's ctx
+// carries it; any other ctx reads time.Now()), in batches of 1000, and returns how many. It always
+// runs on the pool, never on a Bound. It is what Run does every SweepEvery; call it directly to
+// sweep at a moment of the application's choosing. Several instances may sweep at once: a row
+// being deleted by one is skipped by the others.
 func (s *Store) Sweep(ctx context.Context) (int, error) {
 	now := bites.Now(ctx)
 	total := 0
 	for {
-		tag, err := s.opt.DB.Exec(ctx, s.q.sweep, now)
+		tag, err := s.db.Exec(ctx, s.q.sweep, now)
 		if err != nil {
 			return total, fmt.Errorf("pgsession: sweep: %w", err)
 		}
@@ -354,81 +376,15 @@ func (s *Store) Sweep(ctx context.Context) (int, error) {
 	}
 }
 
-// Service returns the bites.Service that sweeps expired rows every SweepEvery: register it with
-// app.Service. It is a bites.Every named "pgsession/<table>" (Options.Table, so "pgsession/bites_sessions" by default): Start reads the table's schema version once,
-// refusing a table behind Migrations, and the sweeping goes on until Stop, which waits for a sweep in progress to end. It sweeps first after one SweepEvery,
-// not at start, and on the app's clock. A failed sweep
-// is logged at Warn by Every, with the app's logger, and tried again at the next tick. The Store
-// serves one Service at a time. Stores on one table share a name and a sweep: register the
-// Service of one only.
-func (s *Store) Service() bites.Service {
-	svc := taskService("pgsession/"+s.opt.Table, bites.Every("pgsession/"+s.opt.Table, s.opt.SweepEvery, func(ctx context.Context) error {
-		n, err := s.Sweep(ctx)
-		if err != nil {
-			return fmt.Errorf("%w (table %s, %d rows deleted before it failed)", err, s.opt.Table, n)
-		}
-		if n > 0 {
-			s.opt.Log.Info("pgsession: swept expired sessions", "table", s.opt.Table, "deleted", n)
-		}
-		return nil
-	}))
-	start, stop := svc.Start, svc.Stop
-	svc.Start = func(ctx context.Context) error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.cancel != nil {
-			return errors.New("pgsession: the Service is already started: register one Service per Store")
-		}
-		if err := s.checkVersion(ctx); err != nil {
-			return err
-		}
-		ctx, cancel := context.WithCancel(ctx)
-		if err := start(ctx); err != nil {
-			cancel()
-			return err
-		}
-		s.cancel = cancel
-		return nil
+// Run deletes expired rows every SweepEvery, on the application's clock, until ctx ends, and
+// returns once a sweep in progress has ended: it is what makes the Store a bites.Runner, which
+// app.Manage runs for the life of the app. It sweeps first after one SweepEvery, not at start. A
+// failed sweep is logged at Warn with the app's logger and tried again at the next tick. Run
+// returns an error, doing nothing, when it has run before: a Store has one sweep, so give it to
+// app.Manage once.
+func (s *Store) Run(ctx context.Context) error {
+	if !s.running.CompareAndSwap(false, true) {
+		return errors.New("pgsession: Run is already running, or has run: a Store has one sweep, so give it to app.Manage once")
 	}
-	svc.Stop = func(ctx context.Context) error {
-		s.mu.Lock()
-		cancel := s.cancel
-		s.cancel = nil
-		s.mu.Unlock()
-		if cancel == nil {
-			return nil
-		}
-		cancel()
-		return stop(ctx)
-	}
-	return svc
-}
-
-// taskService runs t as the bites.Service named name: Start runs it on its own goroutine with
-// the app's life context, Stop cancels it and waits for its work in progress. It is how this
-// module's Service is built from a bites.Task while modules still return a Service.
-func taskService(name string, t bites.Task) bites.Service {
-	var cancel context.CancelFunc
-	var done chan error
-	return bites.Service{
-		Name: name,
-		Start: func(life context.Context) error {
-			ctx, c := context.WithCancel(life)
-			cancel, done = c, make(chan error, 1)
-			go func() { done <- t.Run(ctx) }()
-			return nil
-		},
-		Stop: func(ctx context.Context) error {
-			if cancel == nil {
-				return nil
-			}
-			cancel()
-			select {
-			case err := <-done:
-				return err
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		},
-	}
+	return s.sweeper.Run(ctx)
 }

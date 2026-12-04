@@ -11,7 +11,7 @@ panic: Require: policy 1 is the zero Policy, which checks nothing: make one with
 	registered at routes.go:42
 ```
 
-Typed routes, WebSocket routes, `Static` routes, `stdhttp.Mount`, the docs page of `docsui`, and the two routes the app registers for itself, `OpenAPI` and `ServeMetrics`, are all added to a Router, so each states one. The paths of `Options.Health` are not routes (a load balancer's probe carries no credential) and are exempt.
+Typed routes, WebSocket routes, `Static` routes, `stdhttp.Handle`, the docs page of `docsui`, and the two routes the app registers for itself, `OpenAPI` and `ServeMetrics`, are all added to a Router, so each states one. The paths of `Options.Health` are not routes (a load balancer's probe carries no credential) and are exempt.
 
 ## Writing a policy
 

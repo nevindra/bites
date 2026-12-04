@@ -2,7 +2,9 @@
 
 **KeyLimit.tla models the claims of several instances taking the jobs of one limit key, under READ COMMITTED, so that no more of them run at once than the kind's `MaxRunningPerKey` ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 2e9ce09 (2026-12-03)
+Last verified against the code: c05600d (2026-12-04)
+
+Read again for the readable API: `pgjobs.New(db)` and `NewWith(db, Options)` take the `pg.DB` that `Options.DB` was, the Queue keeps it as `c.db`, and the Worker is a Component whose `Run` does what the Service's `Start` and `Stop` did; the statements, their order and the claim, the fence, the record and the rescue are the same, so the model is unchanged.
 
 The word for the key is now "limit key" (`EnqueueOptions.LimitKey`, the column `limit_key`, renamed from the concurrency key) and the queue type is Queue, not Client; `Queue.claim` and its two statements are the same SQL under the new column name.
 

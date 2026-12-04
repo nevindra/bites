@@ -18,47 +18,42 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/limit"
+	"github.com/nevindra/bites/modules/pg"
+	"github.com/nevindra/bites/modules/pg/pgtest"
 	"github.com/nevindra/bites/modules/pgratelimit"
 )
 
-// pgURL is the Postgres the integration tests use. They are skipped without it, with a message
-// naming the variable, so a run with no database says what it left out.
-func pgURL(t *testing.T) string {
+var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
+
+// newStore returns a Store on a pool of its own to the test (pgtest.Open: a schema that is dropped
+// at the end, so tests run in parallel without hearing each other), with its table made.
+func newStore(t *testing.T, o pgratelimit.Options) (*pgratelimit.Store, *pg.Pool) {
 	t.Helper()
-	u := os.Getenv("BITES_PG_URL")
-	if u == "" {
-		t.Skip("BITES_PG_URL names no Postgres, so this test that needs one is skipped; for example BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres")
+	pool := pgtest.Open(t)
+	if o.Log == nil {
+		o.Log = quiet
 	}
-	return u
+	st := pgratelimit.NewWith(pool, o)
+	pgtest.Migrate(t, pool, st.Migrations())
+	return st, pool
 }
 
-var tableSeq atomic.Int32
-
-// newStore returns a Store on a table of its own to the test, created now and dropped at the end,
-// so tests that share a database run in parallel without hearing each other.
-func newStore(t *testing.T, o pgratelimit.Options) (*pgratelimit.Store, *pgxpool.Pool) {
+// secondInstance is a second pool on the schema of pool, as another instance of the application
+// has: a pool of its own on the same database.
+func secondInstance(t *testing.T, pool *pg.Pool) *pg.Pool {
 	t.Helper()
-	pool, err := pgxpool.New(context.Background(), pgURL(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	o.DB = pool
-	o.Table = fmt.Sprintf("t_rl_%d_%d", os.Getpid(), tableSeq.Add(1))
-	if o.Log == nil {
-		o.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
-	}
-	st := pgratelimit.New(o)
-	if err := pgratelimit.ApplyForTest(context.Background(), pool, st.Migrations()); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { pgratelimit.DropForTest(pool, o.Table) })
-	return st, pool
+	other := pg.Open(bites.NewSecret(pool.ConnConfig().ConnString()), pg.Options{})
+	t.Cleanup(func() { other.Close() })
+	return other
+}
+
+// lazyPool is a pool of a database that is not there: nothing connects until a statement runs.
+func lazyPool() *pg.Pool {
+	return pg.Open(bites.NewSecret("postgres://u@127.0.0.1:1/none"), pg.Options{})
 }
 
 // tableOf reads the quoted table name out of the first migration, so a test needs no second name for it.
@@ -68,9 +63,7 @@ func tableOf(st *pgratelimit.Store) string {
 	return s[:strings.Index(s[1:], `"`)+2]
 }
 
-func tableName(st *pgratelimit.Store) string { return strings.Trim(tableOf(st), `"`) }
-
-func rows(t *testing.T, pool *pgxpool.Pool, st *pgratelimit.Store) int {
+func rows(t *testing.T, pool *pg.Pool, st *pgratelimit.Store) int {
 	t.Helper()
 	var n int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM `+tableOf(st)).Scan(&n); err != nil {
@@ -79,19 +72,13 @@ func rows(t *testing.T, pool *pgxpool.Pool, st *pgratelimit.Store) int {
 	return n
 }
 
-// pgDB is modules/pg's DB, written out so this module need not import it: the Store's DB is a
-// subset of it, so any pg.DB (a pg.Observe-d pool, the transaction of pgtest.Begin) is one.
-type pgDB interface {
-	Begin(ctx context.Context) (pgx.Tx, error)
-	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-}
-
+// The DB of a Store is the *pg.Pool of pg.Open, which the module does not import outside its
+// tests, and what pgx gives: a pool, a connection.
 var (
+	_ pgratelimit.DB = (*pg.Pool)(nil)
 	_ pgratelimit.DB = (*pgxpool.Pool)(nil)
 	_ pgratelimit.DB = (*pgx.Conn)(nil)
-	_ pgratelimit.DB = pgDB(nil)
+	_ pgratelimit.DB = pg.DB(nil)
 )
 
 var ctx = context.Background()
@@ -105,7 +92,7 @@ type fixedClock struct {
 func (c fixedClock) Now() time.Time { return c.now }
 
 // clockAt holds, for each time a test takes at, a context bites.Now reads as that time: the
-// context of the Start of a Service of an App on a fixedClock, kept for the life of the test binary.
+// context of a Worker of an App on a fixedClock, kept for the life of the test binary.
 var clockAt sync.Map // time.Time (UTC) -> context.Context
 
 // at returns a context that bites.Now reads as now, which is how a Store learns the time (I12).
@@ -117,7 +104,7 @@ func at(now time.Time) context.Context {
 	got := make(chan context.Context, 1)
 	app := bites.New(bites.Options{Clock: fixedClock{bitetest.NewClock(), now}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 
-	app.Manage(bites.Service{Name: "clock", Start: func(ctx context.Context) error { got <- ctx; return nil }})
+	app.Manage(bites.Worker("clock", func(ctx context.Context) error { got <- ctx; <-ctx.Done(); return nil }))
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		panic(err)
@@ -139,45 +126,23 @@ func TestTheStoreKeepsTheContractOfEveryRateLimitStore(t *testing.T) {
 	})
 }
 
-// roundTrips counts the queries a pool sends.
-type roundTrips struct{ n atomic.Int32 }
-
-func (r *roundTrips) TraceQueryStart(c context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
-	r.n.Add(1)
-	return c
-}
-func (r *roundTrips) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
-
 func TestATakeIsOneRoundTripWhetherItIsAllowedOrRefused(t *testing.T) {
 	t.Parallel()
-	url := pgURL(t)
-	cfg, err := pgxpool.ParseConfig(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rt := &roundTrips{}
-	cfg.ConnConfig.Tracer = rt
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
-	table := fmt.Sprintf("t_rl_rt_%d", os.Getpid())
-	st := pgratelimit.New(pgratelimit.Options{DB: pool, Table: table})
-	if err := pgratelimit.ApplyForTest(ctx, pool, st.Migrations()); err != nil {
-		t.Fatal(err)
-	}
-	defer pgratelimit.DropForTest(pool, table)
+	_, base := newStore(t, pgratelimit.Options{})
+	var n atomic.Int32
+	counted := pg.Open(bites.NewSecret(base.ConnConfig().ConnString()), pg.Options{Observer: func(context.Context, pg.Event) { n.Add(1) }})
+	defer counted.Close()
+	st := pgratelimit.New(counted)
 	now := time.Unix(1_700_000_000, 0)
 	take(st, now, limit.Take{Limiter: "login", Key: "warm", Burst: 1, Interval: time.Hour}) // the first use prepares the statement
 	for i, want := range []bool{true, true, false, false} {
-		before := rt.n.Load()
+		before := n.Load()
 		d, err := take(st, now, limit.Take{Limiter: "login", Key: "k", Burst: 2, Interval: time.Hour})
 		if err != nil || d.Allowed != want {
 			t.Fatalf("take %d: %+v, %v", i, d, err)
 		}
-		if n := rt.n.Load() - before; n != 1 {
-			t.Fatalf("take %d (allowed %v) sent %d queries, want 1", i, d.Allowed, n)
+		if got := n.Load() - before; got != 1 {
+			t.Fatalf("take %d (allowed %v) sent %d queries, want 1", i, d.Allowed, got)
 		}
 	}
 }
@@ -185,13 +150,7 @@ func TestATakeIsOneRoundTripWhetherItIsAllowedOrRefused(t *testing.T) {
 func TestTwoStoresOnOneTableShareTheirBucketsAndNeverBothGetTheLastRequest(t *testing.T) {
 	t.Parallel()
 	a, pool := newStore(t, pgratelimit.Options{})
-	other, err := pgxpool.New(ctx, pgURL(t)) // a second instance has a pool of its own
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer other.Close()
-	b := pgratelimit.New(pgratelimit.Options{DB: other, Table: tableName(a)})
-	_ = pool
+	b := pgratelimit.New(secondInstance(t, pool)) // a second instance has a pool of its own
 	now := time.Unix(1_700_000_000, 0)
 	for round := range 40 {
 		key := fmt.Sprint("shared-", round)
@@ -221,13 +180,8 @@ func TestTwoStoresOnOneTableShareTheirBucketsAndNeverBothGetTheLastRequest(t *te
 
 func TestARateOnTwoInstancesLimitsOnceNotTwice(t *testing.T) {
 	t.Parallel()
-	a, _ := newStore(t, pgratelimit.Options{})
-	other, err := pgxpool.New(ctx, pgURL(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer other.Close()
-	b := pgratelimit.New(pgratelimit.Options{DB: other, Table: tableName(a)})
+	a, pool := newStore(t, pgratelimit.Options{})
+	b := pgratelimit.New(secondInstance(t, pool))
 	opts := func(s limit.Store) limit.RateOptions {
 		return limit.RateOptions{Name: "login", Limit: 3, Period: time.Minute, Store: s}
 	}
@@ -379,29 +333,32 @@ func TestTheSweepDeletesBucketsThatHaveBeenFullForAWhileAndKeepsTheOthers(t *tes
 	}
 }
 
-func TestTheServiceSweepsOnItsInterval(t *testing.T) {
+func TestRunSweepsOnItsIntervalUntilItsContextEndsAndRunsOnlyOnce(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, pgratelimit.Options{SweepEvery: 20 * time.Millisecond})
 	take(st, time.Now().Add(-time.Hour), limit.Take{Limiter: "login", Key: "idle", Burst: 1, Interval: time.Second})
-	svc := st.Service()
-	if err := svc.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.Start(ctx); err == nil || !strings.Contains(err.Error(), "one Service per Store") {
-		t.Fatalf("a second Start = %v", err)
-	}
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan error, 1)
+	go func() { done <- st.Run(runCtx) }()
 	deadline := time.Now().Add(5 * time.Second)
 	for rows(t, pool, st) != 0 {
 		if time.Now().After(deadline) {
-			t.Fatal("the service did not sweep the idle row")
+			t.Fatal("Run did not sweep the idle row")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if err := svc.Stop(ctx); err != nil {
-		t.Fatal(err)
+	if err := st.Run(ctx); err == nil || !strings.Contains(err.Error(), "give it to app.Manage once") {
+		t.Fatalf("a second Run = %v", err)
 	}
-	if err := svc.Stop(ctx); err != nil {
-		t.Fatalf("a second Stop: %v", err)
+	stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run returned %v after its context ended", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return when its context ended")
 	}
 }
 
@@ -418,7 +375,7 @@ func TestSweepsOnSeveralInstancesAtOnceDeleteEachRowOnce(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			n, err := pgratelimit.New(pgratelimit.Options{DB: pool, Table: tableName(st)}).Sweep(ctx)
+			n, err := pgratelimit.NewWith(pool, pgratelimit.Options{Table: strings.Trim(tableOf(st), `"`)}).Sweep(ctx)
 			if err != nil {
 				t.Error(err)
 			}
@@ -435,7 +392,7 @@ func TestMigrationsIsTheSetOfTheTableAndItsVersionOneRunsAgainOnIt(t *testing.T)
 	t.Parallel()
 	st, pool := newStore(t, pgratelimit.Options{})
 	s := st.Migrations()
-	if err := s.Check(); err != nil || s.Name != "pgratelimit/"+tableName(st) || s.Version() != 1 {
+	if err := s.Check(); err != nil || s.Name != "pgratelimit/bites_ratelimit" || s.Version() != 1 {
 		t.Fatalf("Migrations() is %q at version %d (%v)", s.Name, s.Version(), err)
 	}
 	if _, err := pool.Exec(ctx, s.Migrations[0].SQL); err != nil {
@@ -448,35 +405,37 @@ func TestMigrationsIsTheSetOfTheTableAndItsVersionOneRunsAgainOnIt(t *testing.T)
 	}
 }
 
-// ADR 0098: the Service refuses to start on a table its Migrations were not run for, naming the
-// runner.
-func TestTheServiceRefusesToStartOnATableBehindItsMigrations(t *testing.T) {
+// ADR 0098: Check refuses a table its Migrations were not run for, naming what to give app.Manage.
+func TestCheckRefusesATableBehindItsMigrations(t *testing.T) {
 	t.Parallel()
-	pool, err := pgxpool.New(ctx, pgURL(t))
+	pool := pgtest.Open(t)
+	st := pgratelimit.New(pool)
+	// The refusal is read on a connection of its own: a pool's connection keeps the plan of the
+	// version query, and with a migrations table left in public by another package's tests that
+	// plan would still name public's table after Migrate makes the schema's own.
+	conn, err := pgx.ConnectConfig(ctx, pool.ConnConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Close()
-	st := pgratelimit.New(pgratelimit.Options{DB: pool, Table: fmt.Sprintf("t_behind_%d", os.Getpid())})
-	err = st.Service().Start(ctx)
+	err = pgratelimit.New(conn).Check(ctx)
+	conn.Close(ctx)
 	if err == nil {
-		t.Fatal("the Service started on a database without its table")
+		t.Fatal("Check passed on a database without its table")
 	}
-	for _, want := range []string{`set "pgratelimit/t_behind_`, "at version 0", "needs version 1", "pgmigrate.Run"} {
+	for _, want := range []string{`set "pgratelimit/bites_ratelimit"`, "at version 0", "needs version 1", "app.Manage"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal %q does not say %q", err, want)
 		}
+	}
+	pgtest.Migrate(t, pool, st.Migrations())
+	if err := st.Check(ctx); err != nil {
+		t.Fatalf("Check on a table at its version: %v", err)
 	}
 }
 
 func TestAStoreErrorIsWrappedWithTheOperation(t *testing.T) {
 	t.Parallel()
-	pool, err := pgxpool.New(ctx, pgURL(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
-	st := pgratelimit.New(pgratelimit.Options{DB: pool, Table: "t_rl_never_created"})
+	st := pgratelimit.New(pgtest.Open(t)) // no table
 	if _, err := take(st, time.Now(), limit.Take{Limiter: "login", Key: "x", Burst: 1, Interval: time.Second}); err == nil || !strings.HasPrefix(err.Error(), "pgratelimit: take: ") {
 		t.Fatalf("Take on a missing table = %v", err)
 	}
@@ -485,24 +444,22 @@ func TestAStoreErrorIsWrappedWithTheOperation(t *testing.T) {
 	}
 }
 
-func TestNewRefusesABadOptionAndSaysWhatToChange(t *testing.T) {
+func TestNewAndNewWithRefuseABadArgumentAndSayWhatToChange(t *testing.T) {
 	t.Parallel()
-	pool, err := pgxpool.New(ctx, "postgres://u@127.0.0.1:1/none") // lazy: nothing connects
-	if err != nil {
-		t.Fatal(err)
-	}
+	pool := lazyPool()
 	defer pool.Close()
 	for _, c := range []struct {
 		name string
-		o    pgratelimit.Options
+		make func()
 		want string
 	}{
-		{"a nil DB", pgratelimit.Options{}, "DB is nil: give the application's *pgxpool.Pool"},
-		{"a table with a dash", pgratelimit.Options{DB: pool, Table: "my-limits"}, `Table "my-limits" is not a plain identifier`},
-		{"a table with a quote", pgratelimit.Options{DB: pool, Table: `a"; drop table x; --`}, "is not a plain identifier"},
-		{"a table that starts with a digit", pgratelimit.Options{DB: pool, Table: "1st"}, "is not a plain identifier"},
-		{"a table over 50 bytes", pgratelimit.Options{DB: pool, Table: strings.Repeat("a", 51)}, "at most 50 bytes"},
-		{"a negative sweep", pgratelimit.Options{DB: pool, SweepEvery: -time.Second}, "SweepEvery is -1s, which is not a time: give a positive duration, or zero for 10m0s"},
+		{"a nil db", func() { pgratelimit.New(nil) }, "pgratelimit.New: db is nil: give the application's pool, the *pg.Pool that pg.Open(url, pg.Options{}) returns"},
+		{"a nil db with options", func() { pgratelimit.NewWith(nil, pgratelimit.Options{}) }, "pgratelimit.NewWith: db is nil"},
+		{"a table with a dash", func() { pgratelimit.NewWith(pool, pgratelimit.Options{Table: "my-limits"}) }, `Table "my-limits" is not a plain identifier`},
+		{"a table with a quote", func() { pgratelimit.NewWith(pool, pgratelimit.Options{Table: `a"; drop table x; --`}) }, "is not a plain identifier"},
+		{"a table that starts with a digit", func() { pgratelimit.NewWith(pool, pgratelimit.Options{Table: "1st"}) }, "is not a plain identifier"},
+		{"a table over 50 bytes", func() { pgratelimit.NewWith(pool, pgratelimit.Options{Table: strings.Repeat("a", 51)}) }, "at most 50 bytes"},
+		{"a negative sweep", func() { pgratelimit.NewWith(pool, pgratelimit.Options{SweepEvery: -time.Second}) }, "SweepEvery is -1s, which is not a time: give a positive duration, or zero for 10m0s"},
 	} {
 		func() {
 			defer func() {
@@ -511,30 +468,33 @@ func TestNewRefusesABadOptionAndSaysWhatToChange(t *testing.T) {
 					t.Errorf("%s: panic = %q; want it to contain %q and the caller's line", c.name, msg, c.want)
 				}
 			}()
-			pgratelimit.New(c.o)
-			t.Errorf("%s: New did not panic", c.name)
+			c.make()
+			t.Errorf("%s: the constructor did not panic", c.name)
 		}()
+	}
+}
+
+func TestTheStoreIsNamedByItsTableSoTwoTablesAreTwoComponents(t *testing.T) {
+	t.Parallel()
+	pool := lazyPool()
+	defer pool.Close()
+	if got := pgratelimit.New(pool).Name(); got != "pgratelimit/bites_ratelimit" {
+		t.Fatalf("the default table's Store is named %q", got)
+	}
+	if got := pgratelimit.NewWith(pool, pgratelimit.Options{Table: "t_a"}).Name(); got != "pgratelimit/t_a" {
+		t.Fatalf("a Store on t_a is named %q", got)
 	}
 }
 
 // BenchmarkTake is the cost of one Take against a Postgres on this machine, over distinct keys and
 // over one key shared by every goroutine (the worst case for the row lock).
 func BenchmarkTake(b *testing.B) {
-	url := os.Getenv("BITES_PG_URL")
-	if url == "" {
+	if os.Getenv("BITES_PG_URL") == "" {
 		b.Skip("BITES_PG_URL names no Postgres")
 	}
-	pool, err := pgxpool.New(ctx, url)
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer pool.Close()
-	table := fmt.Sprintf("t_rl_bench_%d", os.Getpid())
-	st := pgratelimit.New(pgratelimit.Options{DB: pool, Table: table})
-	if err := pgratelimit.ApplyForTest(ctx, pool, st.Migrations()); err != nil {
-		b.Fatal(err)
-	}
-	defer pgratelimit.DropForTest(pool, table)
+	pool := pgtest.Open(b)
+	st := pgratelimit.New(pool)
+	pgtest.Migrate(b, pool, st.Migrations())
 	now := time.Now()
 	b.Run("distinct keys, one caller", func(b *testing.B) {
 		for i := 0; b.Loop(); i++ {
@@ -563,13 +523,13 @@ func BenchmarkTake(b *testing.B) {
 	})
 }
 
-func TestTheSweepAndTheServiceJudgeIdleOnTheAppClock(t *testing.T) {
+func TestTheSweepOfAnAppsStoreJudgesIdleOnTheAppClock(t *testing.T) {
 	t.Parallel()
-	st, pool := newStore(t, pgratelimit.Options{SweepEvery: time.Minute})
+	pool := pgtest.Open(t)
+	st := pgratelimit.NewWith(pool, pgratelimit.Options{SweepEvery: time.Minute, Log: quiet})
 	clk := bitetest.NewClock() // 2026-01-01: far from the real now
-	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
-
-	app.Manage(st.Service())
+	app := bites.New(bites.Options{Clock: clk, Logger: quiet})
+	app.Manage(pool, st) // the pool makes the table at start
 	bitetest.New(t, app)
 	// A bucket that is full from 2026-01-01 00:00:10 on the app's clock.
 	take(st, clk.Now().Add(-time.Hour+10*time.Second), limit.Take{Limiter: "login", Key: "k", Burst: 1, Interval: time.Second})

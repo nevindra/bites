@@ -15,13 +15,16 @@
 // Postgres, or a failover to a replica, empties it.
 //
 // One Store serves every limiter of the application: each limit.Rate's Name reaches Take in
-// Take.Limiter and is hashed in front of the key, so two limiters never share a bucket. Make the
-// table by running Migrations with pgmigrate.Run before the app starts, give the Store to
-// limit.RateOptions, and register its Service so idle rows are deleted:
+// Take.Limiter and is hashed in front of the key, so two limiters never share a bucket.
 //
-//	store := pgratelimit.New(pgratelimit.Options{DB: pool})
-//	err := pgmigrate.Run(ctx, pool, store.Migrations())
-//	app.Service(store.Service())
+// A Store is a Component (ADR 0079): give it to app.Manage after the pg.Pool it runs on, and the
+// app makes its table at start (the Pool applies Migrations), refuses to start on a table behind
+// them (Check), and deletes idle rows while it serves (Run); there is no migration to run by hand
+// and no sweep to start:
+//
+//	db := pg.Open(cfg.DatabaseURL, pg.Options{})
+//	store := pgratelimit.New(db)
+//	app.Manage(db, store)
 //	perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store})
 package pgratelimit
 
@@ -36,7 +39,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -68,26 +71,23 @@ var tableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 var _ limit.Store = (*Store)(nil)
 
-// DB is where the Store runs its statements: the two methods of pgx it calls, so a *pgxpool.Pool,
-// a *pgx.Conn and a pg.DB (a pg.Observe-d pool) all satisfy it, and nothing needs wrapping.
+// DB is where the Store runs its statements: the two methods of pgx it calls, so the *pg.Pool of
+// pg.Open, a *pgxpool.Pool, a *pgx.Conn and a pg.DB all satisfy it, and nothing needs wrapping. The
+// Store never closes it: the app closes the pool after it has stopped the Store.
 type DB interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// Options are the settings of New.
+// Options are the settings of NewWith. The zero Options is New's: the default table, a sweep every
+// ten minutes, the default logger.
 type Options struct {
-	// DB is where the Store runs its statements: the application's *pgxpool.Pool, or any pg.DB.
-	// Required. The Store never closes it; stop the app (which stops the Service) before closing a
-	// pool. The Service's sweep and the schema check run on it too, so give a pool or a
-	// connection, not a transaction that ends before the app does.
-	DB DB
 	// Table is the table the buckets are kept in: a plain identifier of letters, digits and
 	// underscores that does not start with a digit, at most 50 bytes. Empty means
 	// "bites_ratelimit".
 	Table string
-	// SweepEvery is how often the Service deletes idle rows. Zero means 10 minutes. A row that is
-	// idle is the same as no row, so the sweep only frees space.
+	// SweepEvery is how often Run deletes idle rows. Zero means 10 minutes. A row that is idle is
+	// the same as no row, so the sweep only frees space.
 	SweepEvery time.Duration
 	// Log receives each failed sweep and each sweep that deleted rows. Nil means slog.Default().
 	Log *slog.Logger
@@ -97,27 +97,34 @@ type Options struct {
 // is safe for concurrent use, any number of limiters may share it, and any number of instances
 // may share a table.
 type Store struct {
+	db    DB
 	opt   Options
 	table string // quoted
 	q     queries
 
-	mu     sync.Mutex
-	cancel context.CancelFunc
+	sweeper bites.Task
+	running atomic.Bool
 }
 
 type queries struct{ take, read, sweep, schema string }
 
-// New returns a Store; it connects nothing and creates nothing. It panics, naming the line that
-// called it, when DB is nil, Table is not a plain identifier of at most 50 bytes, or SweepEvery
-// is negative.
-func New(o Options) *Store {
-	_, file, line, _ := runtime.Caller(1)
+// New returns a Store on db with the default table and sweep; it connects nothing and creates
+// nothing. db is the application's pool, the *pg.Pool of pg.Open, or any DB. New panics, naming
+// the line that called it, when db is nil.
+func New(db DB) *Store { return newStore("New", db, Options{}) }
+
+// NewWith is New with the settings of o. It panics, naming the line that called it, when db is
+// nil, Table is not a plain identifier of at most 50 bytes, or SweepEvery is negative.
+func NewWith(db DB, o Options) *Store { return newStore("NewWith", db, o) }
+
+func newStore(fn string, db DB, o Options) *Store {
+	_, file, line, _ := runtime.Caller(2)
 	where := fmt.Sprintf("%s:%d", filepath.Base(file), line)
 	fail := func(format string, args ...any) {
-		panic(fmt.Sprintf("pgratelimit.New: %s\n\tregistered at %s", fmt.Sprintf(format, args...), where))
+		panic(fmt.Sprintf("pgratelimit.%s: %s\n\tregistered at %s", fn, fmt.Sprintf(format, args...), where))
 	}
-	if o.DB == nil {
-		fail("DB is nil: give the application's *pgxpool.Pool, such as pgxpool.New(ctx, url), or a pg.DB")
+	if db == nil {
+		fail("db is nil: give the application's pool, the *pg.Pool that pg.Open(url, pg.Options{}) returns, or any DB")
 	}
 	if o.Table == "" {
 		o.Table = defaultTable
@@ -135,7 +142,7 @@ func New(o Options) *Store {
 		o.Log = slog.Default()
 	}
 	t := `"` + o.Table + `"`
-	s := &Store{opt: o, table: t}
+	s := &Store{db: db, opt: o, table: t}
 	s.q = queries{
 		// $1 key hash, $2 now, $3 the spend (cost intervals), $4 the bucket's length (burst
 		// intervals), all in nanoseconds. up is the spend: the insert of a new key (always
@@ -162,29 +169,46 @@ SELECT (SELECT tat FROM up), (SELECT tat FROM cur)`,
 CREATE INDEX IF NOT EXISTS "%[2]s_tat_idx" ON %[1]s (tat);
 `, t, o.Table),
 	}
+	s.sweeper = bites.Every(s.Name(), o.SweepEvery, func(ctx context.Context) error {
+		n, err := s.Sweep(ctx)
+		if err != nil {
+			return fmt.Errorf("%w (table %s, %d rows deleted before it failed)", err, s.opt.Table, n)
+		}
+		if n > 0 {
+			s.opt.Log.Info("pgratelimit: swept idle rate limit buckets", "table", s.opt.Table, "deleted", n)
+		}
+		return nil
+	})
 	return s
 }
 
 // Migrations is the schema of the Store's table as a migrate.Set named "pgratelimit/<table>": version
 // 1 creates the table (UNLOGGED, so a crash of Postgres empties it and every bucket is full again) and its index, each statement with IF NOT EXISTS, so a table made before versions existed
-// is taken up as version 1. Run it with pgmigrate.Run before the app starts, beside the
-// application's own Set; the Service refuses to start on a table behind it. A release that changes
-// the table adds a version and never changes one that was released.
+// is taken up as version 1. It makes the Store a bites.MigrationSource: app.Manage gives the set to
+// the pg.Pool, which applies it at start, beside the application's own. A tool that is not an app
+// runs it with pgmigrate.Run. A release that changes the table adds a version and never changes
+// one that was released.
 func (s *Store) Migrations() migrate.Set {
 	return migrate.Set{Name: "pgratelimit/" + s.opt.Table, Migrations: []migrate.Migration{{Version: 1, SQL: s.q.schema}}}
 }
 
-// checkVersion is the Service's check at Start: an error naming pgmigrate.Run for a table behind
-// Migrations, nil otherwise.
-func (s *Store) checkVersion(ctx context.Context) error {
+// Name is what the log and the errors of a failed start call the Store by: "pgratelimit/<table>"
+// (Options.Table, so "pgratelimit/bites_ratelimit" by default).
+func (s *Store) Name() string { return "pgratelimit/" + s.opt.Table }
+
+// Check is the Store's check at start, run by app.Manage after the pool has migrated: it reads the
+// schema version of the table once and fails the start, naming the Store, for a table behind
+// Migrations (the Store was not given to app.Manage beside the pool, or the pool is not the one the
+// Store runs on). It returns nil otherwise.
+func (s *Store) Check(ctx context.Context) error {
 	set := s.Migrations()
 	var exists bool
-	if err := s.opt.DB.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, migrate.Table).Scan(&exists); err != nil {
+	if err := s.db.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, migrate.Table).Scan(&exists); err != nil {
 		return fmt.Errorf("pgratelimit: read the schema version of %s: %w", s.opt.Table, err)
 	}
 	v := 0
 	if exists {
-		if err := s.opt.DB.QueryRow(ctx, `SELECT coalesce(max(version), 0) FROM `+migrate.Table+` WHERE set_name = $1`, set.Name).Scan(&v); err != nil {
+		if err := s.db.QueryRow(ctx, `SELECT coalesce(max(version), 0) FROM `+migrate.Table+` WHERE set_name = $1`, set.Name).Scan(&v); err != nil {
 			return fmt.Errorf("pgratelimit: read the schema version of %s: %w", s.opt.Table, err)
 		}
 	}
@@ -232,7 +256,7 @@ func (s *Store) Take(ctx context.Context, tk limit.Take) (limit.Decision, error)
 	spend := int64(cost) * iv
 	key := hash(tk.Limiter, tk.Key)
 	var up, cur *int64
-	if err := s.opt.DB.QueryRow(ctx, s.q.take, key, t, spend, length).Scan(&up, &cur); err != nil {
+	if err := s.db.QueryRow(ctx, s.q.take, key, t, spend, length).Scan(&up, &cur); err != nil {
 		return limit.Decision{}, fmt.Errorf("pgratelimit: take: %w", err)
 	}
 	if up != nil {
@@ -245,7 +269,7 @@ func (s *Store) Take(ctx context.Context, tk limit.Take) (limit.Decision, error)
 	if cur == nil {
 		// Two instances created the key in the same instant: this statement lost the insert,
 		// so its snapshot has no row yet and the row it was refused by does. Read it once.
-		if err := s.opt.DB.QueryRow(ctx, s.q.read, key).Scan(&cur); err != nil {
+		if err := s.db.QueryRow(ctx, s.q.read, key).Scan(&cur); err != nil {
 			return limit.Decision{}, fmt.Errorf("pgratelimit: take: %w", err)
 		}
 	}
@@ -266,15 +290,15 @@ func (s *Store) Take(ctx context.Context, tk limit.Take) (limit.Decision, error)
 }
 
 // Sweep deletes the rows whose bucket has been full for longer than sweepGrace, in batches of
-// 1000, and returns how many. It is what the Service runs every SweepEvery; call it directly to
-// sweep at a moment of the application's choosing. Several instances may sweep at once: a row
-// being deleted by one is skipped by the others. It decides with bites.Now(ctx), the application's
-// clock (the Service's ctx carries it; any other ctx reads time.Now()), the clock Take reads.
+// 1000, and returns how many. It is what Run does every SweepEvery; call it directly to sweep at a
+// moment of the application's choosing. Several instances may sweep at once: a row being deleted
+// by one is skipped by the others. It decides with bites.Now(ctx), the application's clock (Run's
+// ctx carries it; any other ctx reads time.Now()), the clock Take reads.
 func (s *Store) Sweep(ctx context.Context) (int, error) {
 	cutoff := bites.Now(ctx).Add(-sweepGrace).UnixNano()
 	total := 0
 	for {
-		tag, err := s.opt.DB.Exec(ctx, s.q.sweep, cutoff)
+		tag, err := s.db.Exec(ctx, s.q.sweep, cutoff)
 		if err != nil {
 			return total, fmt.Errorf("pgratelimit: sweep: %w", err)
 		}
@@ -286,84 +310,17 @@ func (s *Store) Sweep(ctx context.Context) (int, error) {
 	}
 }
 
-// Service returns the bites.Service that sweeps idle rows every SweepEvery: register it with
-// app.Service. It is a bites.Every named "pgratelimit/<table>": Start reads the table's schema
-// version once, refusing a table behind Migrations, and the sweeping goes on until Stop, which
-// waits for a sweep in progress. It sweeps first after one SweepEvery, not at start, and on the
-// app's clock. A failed sweep is logged at Warn by Every, with the app's logger, and tried again at
-// the next tick. The Store serves one Service at a time.
+// Run deletes idle rows every SweepEvery, on the application's clock, until ctx ends, and returns
+// once a sweep in progress has ended: it is what makes the Store a bites.Runner, which app.Manage
+// runs for the life of the app. It sweeps first after one SweepEvery, not at start. A failed sweep
+// is logged at Warn with the app's logger and tried again at the next tick. Run returns an error,
+// doing nothing, when it has run before: a Store has one sweep, so give it to app.Manage once.
 //
 // A sweep deletes the idle rows of every limiter in the table, so one Store on a table, serving
-// every limiter, registers one Service. Two Stores on two tables have Services of two names; two
-// Stores on one table would register two Services of one name, which the app refuses.
-func (s *Store) Service() bites.Service {
-	svc := taskService("pgratelimit/"+s.opt.Table, bites.Every("pgratelimit/"+s.opt.Table, s.opt.SweepEvery, func(ctx context.Context) error {
-		n, err := s.Sweep(ctx)
-		if err != nil {
-			return fmt.Errorf("%w (table %s, %d rows deleted before it failed)", err, s.opt.Table, n)
-		}
-		if n > 0 {
-			s.opt.Log.Info("pgratelimit: swept idle rate limit buckets", "table", s.opt.Table, "deleted", n)
-		}
-		return nil
-	}))
-	start, stop := svc.Start, svc.Stop
-	svc.Start = func(ctx context.Context) error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.cancel != nil {
-			return errors.New("pgratelimit: the Service is already started: register one Service per Store")
-		}
-		if err := s.checkVersion(ctx); err != nil {
-			return err
-		}
-		ctx, cancel := context.WithCancel(ctx)
-		if err := start(ctx); err != nil {
-			cancel()
-			return err
-		}
-		s.cancel = cancel
-		return nil
+// every limiter, is given to Manage once. Two Stores on two tables sweep two tables.
+func (s *Store) Run(ctx context.Context) error {
+	if !s.running.CompareAndSwap(false, true) {
+		return errors.New("pgratelimit: Run is already running, or has run: a Store has one sweep, so give it to app.Manage once")
 	}
-	svc.Stop = func(ctx context.Context) error {
-		s.mu.Lock()
-		cancel := s.cancel
-		s.cancel = nil
-		s.mu.Unlock()
-		if cancel == nil {
-			return nil
-		}
-		cancel()
-		return stop(ctx)
-	}
-	return svc
-}
-
-// taskService runs t as the bites.Service named name: Start runs it on its own goroutine with
-// the app's life context, Stop cancels it and waits for its work in progress. It is how this
-// module's Service is built from a bites.Task while modules still return a Service.
-func taskService(name string, t bites.Task) bites.Service {
-	var cancel context.CancelFunc
-	var done chan error
-	return bites.Service{
-		Name: name,
-		Start: func(life context.Context) error {
-			ctx, c := context.WithCancel(life)
-			cancel, done = c, make(chan error, 1)
-			go func() { done <- t.Run(ctx) }()
-			return nil
-		},
-		Stop: func(ctx context.Context) error {
-			if cancel == nil {
-				return nil
-			}
-			cancel()
-			select {
-			case err := <-done:
-				return err
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		},
-	}
+	return s.sweeper.Run(ctx)
 }

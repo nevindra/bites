@@ -6,20 +6,23 @@
 // A kind is a Go type for the job's arguments and a handler, registered once with Queue.Kind; its
 // Kind is the only way to enqueue it, so the arguments are checked by the compiler. Enqueue takes
 // the caller's pgx.Tx, so a job is stored if and only if the caller's change commits, or the pool
-// for a job on its own. The Worker (Queue.Worker, a bites.Service) claims due jobs with FOR UPDATE SKIP LOCKED under a lease that
-// a running job extends by heartbeat: a job whose instance died is taken again once the lease
-// has run out, and a slow job is not run twice. A failed attempt is tried again after an
+// for a job on its own. The Queue is a Component that brings its tables (Migrations) and checks
+// them at start; its Worker, another Component, claims due jobs with FOR UPDATE SKIP LOCKED under a
+// lease that a running job extends by heartbeat: a job whose instance died is taken again once the
+// lease has run out, and a slow job is not run twice. A failed attempt is tried again after an
 // exponential back-off with jitter, and after its last attempt the job is kept as failed with its
 // error. Delivery is at least once: a handler must be idempotent.
 //
-// The package depends on github.com/jackc/pgx/v5 only. A Notifier, which modules/pgnotify's Broker
-// is, wakes the workers of every instance as soon as a job is committed; without one they poll.
+// The package depends on github.com/jackc/pgx/v5 and modules/pg. A Notifier, which
+// modules/pgnotify's Broker is, wakes the workers of every instance as soon as a job is committed;
+// without one they poll.
 //
-//	jobs := pgjobs.New(pgjobs.Options{DB: pool, Notify: broker})
+//	pool := pg.Open(url, pg.Options{})
+//	jobs := pgjobs.NewWith(pool, pgjobs.Options{Notify: broker})
 //	welcome := jobs.Kind("welcome-mail", func(ctx context.Context, job pgjobs.Job[Welcome]) error {
 //		return mailer.Send(ctx, job.Args.Email)
 //	})
-//	app.Service(jobs.Worker())
+//	app.Manage(pool, jobs, jobs.Worker()) // a process that only enqueues leaves the Worker out
 //
 //	// in a handler, in the transaction that creates the user:
 //	_, err = welcome.Enqueue(ctx, tx, Welcome{Email: u.Email})
@@ -47,6 +50,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/migrate"
+	"github.com/nevindra/bites/modules/pg"
 	"github.com/nevindra/bites/realtime"
 )
 
@@ -71,11 +75,15 @@ const DefaultTimeout = time.Minute
 // DefaultLease is how long a claim holds a job without a heartbeat when Options.Lease is zero.
 const DefaultLease = 30 * time.Second
 
-// DefaultPollEvery is how often the Service looks for due jobs when Options.PollEvery is zero.
+// DefaultPollEvery is how often the Worker looks for due jobs when Options.PollEvery is zero.
 const DefaultPollEvery = time.Second
 
 // DefaultKeepCompleted is how long a completed job is kept when Options.KeepCompleted is zero.
 const DefaultKeepCompleted = 24 * time.Hour
+
+// DefaultStopWait is how long the Worker waits for running jobs when it stops, if Options.StopWait
+// is zero.
+const DefaultStopWait = 20 * time.Second
 
 // DefaultKeepFailed is how long a failed or cancelled job is kept when Options.KeepFailed is zero.
 const DefaultKeepFailed = 7 * 24 * time.Hour
@@ -128,12 +136,12 @@ type statusError struct {
 }
 
 func (e statusError) Error() string                 { return e.text }
-func (e statusError) HTTPError() *bites.StatusError { return bites.NewError(e.status, e.detail) }
+func (e statusError) HTTPError() *bites.StatusError { return bites.NewError(e.status, "%s", e.detail) }
 
-// ErrStopping is the cause of a running job's ctx when the Service stops and the job has not
-// returned in the time Stop could wait: context.Cause(ctx) == ErrStopping. A handler that returns
-// after it is released, not counted as an attempt, and runs again on another instance.
-var ErrStopping = errors.New("pgjobs: the Service is stopping and could not wait for this job any longer")
+// ErrStopping is the cause of a running job's ctx when the Worker stops and the job has not
+// returned in Options.StopWait: context.Cause(ctx) == ErrStopping. A handler that returns after it
+// is released, not counted as an attempt, and runs again on another instance.
+var ErrStopping = errors.New("pgjobs: the Worker is stopping and could not wait for this job any longer")
 
 // ErrLost is the cause of a running job's ctx when the job is no longer this worker's: it was
 // cancelled with Cancel, or the heartbeat could not extend its lease before it ran out and another
@@ -141,7 +149,7 @@ var ErrStopping = errors.New("pgjobs: the Service is stopping and could not wait
 var ErrLost = errors.New("pgjobs: the job is no longer this worker's: it was cancelled, or its lease ran out")
 
 // Querier is what Enqueue writes through: the two methods of a pgx connection. A pgx.Tx, a
-// *pgxpool.Pool, a *pgxpool.Conn and a *pgx.Conn all satisfy it. Give the pgx.Tx of the change
+// *pg.Pool, a pg.DB and a *pgx.Conn all satisfy it. Give the pgx.Tx of the change
 // the job belongs to, so the job is stored if and only if that change commits; give the pool for a
 // job that belongs to nothing.
 type Querier interface {
@@ -149,25 +157,12 @@ type Querier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// DB is where the Queue runs its statements: the four methods of a pgx pool. A *pgxpool.Pool and
-// a pg.DB (modules/pg) both satisfy it, and so does anything that wraps one, such as an observed
-// pool; it is declared here so that pgjobs imports neither. The Queue claims jobs, records
-// attempts and runs its housekeeping through it from several goroutines and begins its own
-// transactions, so give a pool and not a single pgx.Tx or *pgx.Conn: one connection cannot run the
-// Service's workers at once.
-type DB interface {
-	Begin(ctx context.Context) (pgx.Tx, error)
-	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-}
-
 // Notifier is what Options.Notify needs of a broker: send a notification in the caller's
 // transaction, which Postgres delivers when it commits, and hear the notifications of a name. A
 // *pgnotify.Broker satisfies it (modules/pgnotify checks that in its tests), and pgjobs does not
 // import it. Both methods are the ones the Broker documents: PublishTx's checks are Publish's, and
-// Subscribe's Subscriber is realtime.Subscriber, whose Gap the Service answers by looking for due
-// jobs and whose Fail it logs (the Service then polls). The tx parameter is written as the
+// Subscribe's Subscriber is realtime.Subscriber, whose Gap the Worker answers by looking for due
+// jobs and whose Fail it logs (the Worker then polls). The tx parameter is written as the
 // interface it is, with no name, so that a named interface of the broker's own is the same type.
 type Notifier interface {
 	PublishTx(ctx context.Context, tx interface {
@@ -176,12 +171,8 @@ type Notifier interface {
 	Subscribe(name string, s realtime.Subscriber) (stop func())
 }
 
-// Options are the settings of New.
+// Options are the settings of NewWith.
 type Options struct {
-	// DB is the application's pool, or anything with its four methods (see DB). Required. The
-	// Queue claims, records attempts and runs its housekeeping on it, and never closes it: stop
-	// the app, which stops the Service, before closing the pool.
-	DB DB
 	// Table is the table the jobs are kept in: a plain identifier of letters, digits and
 	// underscores that does not start with a digit, at most 40 bytes. Empty means "bites_jobs".
 	// The periodic jobs use a second table, Table with "_periodic" added.
@@ -189,11 +180,11 @@ type Options struct {
 	// Queues names the queues of the application and, for each, how many of its jobs one instance
 	// runs at once (at least 1). A kind's queue and an enqueue's queue must be one of them. Every
 	// instance of an application should give the same names; an instance that only enqueues does
-	// not register the Service. Empty means one queue, DefaultQueue, running DefaultWorkers at once.
+	// not give Manage the Worker. Empty means one queue, DefaultQueue, running DefaultWorkers at once.
 	Queues map[string]int
 	// Notify, when set, wakes the workers of every instance as soon as a due job is committed:
 	// Enqueue sends a notification in the caller's transaction (Notifier.PublishTx) and the
-	// Service subscribes to it. The application runs the Broker, as for its Topics. A broker that
+	// Worker subscribes to it. The application runs the Broker, as for its Topics. A broker that
 	// cannot send in a transaction (modules/natsbroker has no PublishTx) is not a Notifier: the
 	// compiler refuses it, and the workers poll. Nil means the workers find new jobs by polling
 	// only, within PollEvery.
@@ -203,11 +194,11 @@ type Options struct {
 	// given to bites.Options.Clock) to move the queue by advancing it. Nil means the real clock. The
 	// timeout of an attempt and the waits of Stop are in real time when it is nil.
 	Clock bites.Clock
-	// PollEvery is how often the Service looks for due jobs without a notification, and how often
+	// PollEvery is how often the Worker looks for due jobs without a notification, and how often
 	// it takes back the jobs whose lease ran out and enqueues the periodic jobs whose period has
 	// come. Zero means one second; at least 10ms.
 	PollEvery time.Duration
-	// Lease is how long a claim holds a job: the Service extends it every third of a Lease while
+	// Lease is how long a claim holds a job: the Worker extends it every third of a Lease while
 	// the job runs, and a job whose instance stopped extending it is taken again once it has run
 	// out. Zero means 30 seconds; at least one second.
 	Lease time.Duration
@@ -220,6 +211,13 @@ type Options struct {
 	// Observers see each attempt start and end, in the order given (the first is the outermost):
 	// for logs, metrics and traces.
 	Observers []Observer
+	// StopWait is how long the Worker lets the running jobs finish once the app stops it, before it
+	// cancels their contexts with the cause ErrStopping and puts back the jobs whose handler then
+	// returns, so another instance takes them at once. The app waits ComponentTimeout (30 seconds by
+	// default) for a Component to stop, so StopWait plus the one second the Worker allows after
+	// cancelling must stay under it, or the app abandons the Worker with its jobs still held to their
+	// lease. Zero means 20 seconds; negative is refused.
+	StopWait time.Duration
 	// Log receives the Queue's own lines: a failed attempt (Warn), a job that failed for good, a
 	// panic (Error), a lease that ran out (Warn), what the housekeeping deleted (Info). Nil means
 	// the app's logger once the Worker has started (bites.Logger of its context), and
@@ -228,10 +226,11 @@ type Options struct {
 }
 
 // Queue is the job queue of one application on one table: the kinds registered on it, Enqueue,
-// the Service that runs the jobs, Work for a test, and what an operator page reads and changes.
+// its Worker that runs the jobs, Work for a test, and what an operator page reads and changes.
 // Make one with New; the zero value is not usable. It is safe for concurrent use, and any number of
 // instances may share a table.
 type Queue struct {
+	db     pg.DB
 	opt    Options
 	clk    bites.Clock // nil is the machine's clock
 	table  string
@@ -242,9 +241,9 @@ type Queue struct {
 	mu        sync.Mutex
 	kinds     map[string]*kind
 	schedules map[string]*schedule
-	crons     []bites.Service
+	crons     []cron
 	started   bool    // the Worker has started: registration is closed
-	run       *runner // the running Service, or nil
+	run       *runner // the running Worker, or nil
 
 	appLog     atomic.Pointer[slog.Logger]
 	queuesMade atomic.Bool // the rows of Options.Queues exist in the table of queues
@@ -258,17 +257,28 @@ type queries struct {
 	migrations                                                                     []string // the SQL of version i+1
 }
 
-// New returns a Queue; it connects nothing and creates nothing. It panics, naming the line that
-// called it, when DB is nil, Table is not a plain identifier of at most 40 bytes, a queue name
-// is not a plain name or runs fewer than one job at once, a duration is negative, PollEvery is
-// under 10ms, Lease is under a second, or an Observer is nil.
-func New(o Options) *Queue {
-	where := callerWhere(2)
+// New returns a Queue on db with the defaults of Options: the table "bites_jobs", one queue of ten
+// workers, polling every second. It connects nothing and creates nothing: give the Queue to
+// app.Manage beside the pool, which makes its tables and checks them at start, and its Worker to
+// run the jobs. It panics, naming the line that called it, when db is nil.
+func New(db pg.DB) *Queue {
+	return newQueue(db, Options{}, callerWhere(2))
+}
+
+// NewWith is New with the knobs of Options. It panics, naming the line that called it, when db is
+// nil, Table is not a plain identifier of at most 40 bytes, a queue name is not a plain name or
+// runs fewer than one job at once, a duration is negative, PollEvery is under 10ms, Lease is under
+// a second, or an Observer is nil.
+func NewWith(db pg.DB, o Options) *Queue {
+	return newQueue(db, o, callerWhere(2))
+}
+
+func newQueue(db pg.DB, o Options, where string) *Queue {
 	fail := func(format string, args ...any) {
 		panic(fmt.Sprintf("pgjobs.New: %s\n\tregistered at %s", fmt.Sprintf(format, args...), where))
 	}
-	if o.DB == nil || nilPointer(o.DB) {
-		fail("DB is nil: give the application's pool, such as the *pgxpool.Pool of pgxpool.New(ctx, url), or a pg.DB")
+	if db == nil || nilPointer(db) {
+		fail("db is nil: give the application's pool, such as the *pg.Pool of pg.Open(url, pg.Options{}), or any pg.DB")
 	}
 	if o.Table == "" {
 		o.Table = DefaultTable
@@ -286,14 +296,14 @@ func New(o Options) *Queue {
 			fail("queue %q is not a plain name: give letters, digits and \".\", \"_\", \":\", \"-\", starting with a letter or digit, at most 100 bytes", name)
 		}
 		if n < 1 {
-			fail("queue %q runs %d jobs at once: give at least 1; an instance that runs none of them does not register the Service", name, n)
+			fail("queue %q runs %d jobs at once: give at least 1; an instance that runs none of them does not give Manage the Worker", name, n)
 		}
 		queues = append(queues, name)
 		copied[name] = n
 	}
 	o.Queues = copied
 	slices.Sort(queues)
-	for name, d := range map[string]time.Duration{"PollEvery": o.PollEvery, "Lease": o.Lease, "KeepCompleted": o.KeepCompleted, "KeepFailed": o.KeepFailed} {
+	for name, d := range map[string]time.Duration{"PollEvery": o.PollEvery, "Lease": o.Lease, "KeepCompleted": o.KeepCompleted, "KeepFailed": o.KeepFailed, "StopWait": o.StopWait} {
 		if d < 0 {
 			fail("%s is %v, which is not a time: give a positive duration, or zero for the default", name, d)
 		}
@@ -310,6 +320,9 @@ func New(o Options) *Queue {
 	if o.Lease < time.Second {
 		fail("Lease is %v: give at least one second, so a heartbeat every third of it can reach the database in time", o.Lease)
 	}
+	if o.StopWait == 0 {
+		o.StopWait = DefaultStopWait
+	}
 	if o.KeepCompleted == 0 {
 		o.KeepCompleted = DefaultKeepCompleted
 	}
@@ -322,7 +335,7 @@ func New(o Options) *Queue {
 		}
 	}
 	o.Observers = slices.Clone(o.Observers)
-	c := &Queue{opt: o, clk: o.Clock, table: o.Table, queues: queues, kinds: map[string]*kind{}, schedules: map[string]*schedule{}}
+	c := &Queue{db: db, opt: o, clk: o.Clock, table: o.Table, queues: queues, kinds: map[string]*kind{}, schedules: map[string]*schedule{}}
 	c.topic = "pgjobs:" + o.Table
 	c.q = buildQueries(o.Table)
 	return c
@@ -482,10 +495,9 @@ CREATE INDEX IF NOT EXISTS "` + table + `_limit_idx" ON ` + t + ` (kind, limit_k
 
 // Migrations is the schema of the Queue's tables as a migrate.Set named "pgjobs/<table>": the
 // first version creates the jobs table, its indexes and the table of the periodic jobs, the
-// second the table of queues (Pause), the third the limit key. Run it with pgmigrate.Run
-// before the app starts, beside the application's own Set; the Service refuses to start on tables
-// behind it. A release of pgjobs that needs a new column adds a version and never changes one that
-// was released.
+// second the table of queues (Pause), the third the limit key. The app runs it at start when the
+// Queue is given to Manage beside the pool; Check refuses to go on with tables behind it. A release
+// of pgjobs that needs a new column adds a version and never changes one that was released.
 func (c *Queue) Migrations() migrate.Set {
 	s := migrate.Set{Name: "pgjobs/" + c.table}
 	for i, sql := range c.q.migrations {
@@ -494,16 +506,47 @@ func (c *Queue) Migrations() migrate.Set {
 	return s
 }
 
+// Name is how the log and the errors of the app call the Queue: "pgjobs" for the default table,
+// "pgjobs/<table>" for another.
+func (c *Queue) Name() string {
+	if c.table == DefaultTable {
+		return "pgjobs"
+	}
+	return "pgjobs/" + c.table
+}
+
+// Check is the Queue's start-up check, run by the app after it has run the migrations: it refuses
+// tables behind Migrations, with the error of migrate.Set.Behind, which says to give the Queue to
+// app.Manage beside the pool; it logs tables ahead of this pgjobs, as during a rolling deploy; and
+// it warns, once for each, of the queues that are paused, so an operator reading the start-up log
+// sees why their jobs wait.
+func (c *Queue) Check(ctx context.Context) error {
+	if c.opt.Log == nil {
+		c.appLog.Store(bites.Logger(ctx))
+	}
+	if err := c.checkVersion(ctx); err != nil {
+		return err
+	}
+	ps, err := c.Pauses(ctx)
+	if err != nil {
+		return err
+	}
+	for _, p := range ps {
+		c.log().Warn("pgjobs: the queue is paused, so its jobs wait; Queue.Resume runs them", "table", c.table, "queue", p.Queue, "since", p.Since, "reason", p.Reason)
+	}
+	return nil
+}
+
 // checkVersion refuses tables behind the code, naming what to run, and logs tables ahead of it.
 func (c *Queue) checkVersion(ctx context.Context) error {
 	set := c.Migrations()
 	var exists bool
-	if err := c.opt.DB.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, migrate.Table).Scan(&exists); err != nil {
+	if err := c.db.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, migrate.Table).Scan(&exists); err != nil {
 		return fmt.Errorf("pgjobs: read the schema version of %s: %w", c.table, err)
 	}
 	v := 0
 	if exists {
-		if err := c.opt.DB.QueryRow(ctx, c.q.version, set.Name).Scan(&v); err != nil {
+		if err := c.db.QueryRow(ctx, c.q.version, set.Name).Scan(&v); err != nil {
 			return fmt.Errorf("pgjobs: read the schema version of %s: %w", c.table, err)
 		}
 	}
@@ -535,7 +578,7 @@ func (c *Queue) afterFunc(d time.Duration, f func()) timer {
 	return c.clk.AfterFunc(d, f)
 }
 
-// log is Options.Log, else the app's logger once the Service started, else slog.Default().
+// log is Options.Log, else the app's logger once the Worker started, else slog.Default().
 func (c *Queue) log() *slog.Logger {
 	if c.opt.Log != nil {
 		return c.opt.Log

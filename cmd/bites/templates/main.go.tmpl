@@ -6,57 +6,67 @@ package main
 import (
 	"context"
 	"embed"
-	"io/fs"
+	"fmt"
 	"net/netip"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"[[.Core]]"
 	"[[.Core]]/migrate"
-	"[[.Core]]/modules/config"
 )
 
 // Settings are what the app reads when it starts: each from a flag (-listen), the environment
-// (APP_LISTEN) or its default, in that order. A missing, malformed or misspelled setting stops the
-// start with a message naming it; a Secret is never printed.
+// (APP_LISTEN) or its default, in that order; a field with no flag tag is read from the environment
+// only, as a secret must be, since a command line shows in ps. A missing, malformed or misspelled
+// setting stops the start with one message that lists them all; a Secret is never printed.
 type Settings struct {
 	// Listen is the address the app serves on. Every role listens, work too, so /livez and /readyz
 	// answer the orchestrator.
-	Listen string
+	Listen string `env:"APP_LISTEN" flag:"listen" default:":8080"`
 	// DatabaseURL is the Postgres URL, postgres://user:password@host:5432/database.
-	DatabaseURL config.Secret
+	DatabaseURL bites.Secret `env:"APP_DATABASE_URL"`
 	// TrustedProxies are the networks of the load balancers in front of the app (10.0.0.0/8). Name
 	// them, or every client has the balancer's address and the limits by address limit them all
 	// together.
-	TrustedProxies bites.Opt[ []netip.Prefix]
+	TrustedProxies bites.Opt[Networks] `env:"APP_TRUSTED_PROXIES" flag:"trusted-proxies"`
 [[- if .Auth]]
 	// SessionKey seals the session cookies: 64 hexadecimal characters, openssl rand -hex 32.
-	SessionKey config.Secret
+	SessionKey bites.Key `env:"APP_SESSION_KEY"`
 	// SignKey signs the password reset and email verification links: 64 hexadecimal characters of its own.
-	SignKey config.Secret
+	SignKey bites.Key `env:"APP_SIGN_KEY"`
 	// Origins are the origins of the pages that call the API with the session cookie; a request
 	// with the cookie from any other site is refused (CSRF).
-	Origins []string
+	Origins []string `env:"APP_ORIGINS" flag:"origins" default:"http://localhost:3000"`
 	// ResetPage is the page of your front end that a reset link opens: it shows a form for the new
 	// password and posts it to /auth/password-reset/confirm with the query it was opened with.
-	ResetPage string
+	ResetPage string `env:"APP_RESET_PAGE" flag:"reset-page" default:"http://localhost:3000/reset-password"`
 	// VerifyPage is the page of your front end that an email verification link opens: it posts the
 	// query it was opened with to /auth/verify-email/confirm, and shows that the email is verified.
-	VerifyPage string
+	VerifyPage string `env:"APP_VERIFY_PAGE" flag:"verify-page" default:"http://localhost:3000/verify-email"`
 [[- end]]
 }
 
-// Defaults are the settings a development machine runs with.
-func (Settings) Defaults() map[string]string {
-	return map[string]string{
-		"Listen": ":8080",
-[[- if .Auth]]
-		"Origins":   "http://localhost:3000",
-		"ResetPage": "http://localhost:3000/reset-password",
-		"VerifyPage": "http://localhost:3000/verify-email",
-[[- end]]
+// Networks is a list of networks written as comma-separated prefixes: 10.0.0.0/8, 192.168.0.0/16.
+// Its UnmarshalText is what reads the text, so a bites.Opt[Networks] is a setting that may be absent.
+type Networks []netip.Prefix
+
+// UnmarshalText reads the prefixes; empty text is an empty list, the answer of an app that clients
+// reach directly.
+func (n *Networks) UnmarshalText(text []byte) error {
+	*n = nil
+	for part := range strings.SplitSeq(string(text), ",") {
+		if part = strings.TrimSpace(part); part == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(part)
+		if err != nil {
+			return fmt.Errorf("%q is not a network: write it as 10.0.0.0/8", part)
+		}
+		*n = append(*n, p)
 	}
+	return nil
 }
 
 // files are the migrations of the app's tables, numbered from 0001, applied in order at start.
@@ -64,15 +74,9 @@ func (Settings) Defaults() map[string]string {
 //go:embed migrations/*.sql
 var files embed.FS
 
-// migrations is the app's set of migrations: a new table or column is a new file, never an edit
-// of one that has run.
-func migrations() migrate.Set {
-	sub, err := fs.Sub(files, "migrations")
-	if err != nil {
-		panic(err)
-	}
-	return migrate.FS("[[.DBName]]", sub)
-}
+// migrations is the app's set of migrations, a Component the app applies at start: a new table or
+// column is a new file, never an edit of one that has run.
+var migrations = migrate.FS("[[.DBName]]", files, "migrations")
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

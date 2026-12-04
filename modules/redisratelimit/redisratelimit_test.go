@@ -33,7 +33,7 @@ type fixedClock struct {
 func (c fixedClock) Now() time.Time { return c.now }
 
 // clockAt holds, for each time a test takes at, a context bites.Now reads as that time: the
-// context of the Start of a Service of an App on a fixedClock, kept for the life of the test binary.
+// context of a Worker of an App on a fixedClock, kept for the life of the test binary.
 var clockAt sync.Map // time.Time (UTC) -> context.Context
 
 // at returns a context that bites.Now reads as now, which is how a Store learns the time (I12).
@@ -45,7 +45,7 @@ func at(now time.Time) context.Context {
 	got := make(chan context.Context, 1)
 	app := bites.New(bites.Options{Clock: fixedClock{bitetest.NewClock(), now}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 
-	app.Manage(bites.Service{Name: "clock", Start: func(ctx context.Context) error { got <- ctx; return nil }})
+	app.Manage(bites.Worker("clock", func(ctx context.Context) error { got <- ctx; <-ctx.Done(); return nil }))
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		panic(err)
@@ -90,10 +90,9 @@ var seq atomic.Int32
 func newStore(t *testing.T, o redisratelimit.Options) (*redisratelimit.Store, *redis.Client, string) {
 	t.Helper()
 	c := newClient(t)
-	o.Client = c
 	o.Prefix = fmt.Sprintf("t_rl_%d_%d", os.Getpid(), seq.Add(1))
 	t.Cleanup(func() { deleteAll(c, o.Prefix) })
-	return redisratelimit.New(o), c, o.Prefix
+	return redisratelimit.NewWith(c, o), c, o.Prefix
 }
 
 func deleteAll(c redis.UniversalClient, prefix string) {
@@ -120,7 +119,7 @@ func TestTheStoreKeepsTheContractOnACluster(t *testing.T) {
 	c := redis.NewClusterClient(&redis.ClusterOptions{Addrs: []string{addr}})
 	t.Cleanup(func() { c.Close() })
 	bitetest.TestRateLimitStore(t, func(t *testing.T) limit.Store {
-		return redisratelimit.New(redisratelimit.Options{Client: c, Prefix: fmt.Sprintf("t_rl_c_%d_%d", os.Getpid(), seq.Add(1))})
+		return redisratelimit.NewWith(c, redisratelimit.Options{Prefix: fmt.Sprintf("t_rl_c_%d_%d", os.Getpid(), seq.Add(1))})
 	})
 }
 
@@ -172,7 +171,7 @@ func TestTheScriptIsSentAgainWhenRedisForgotIt(t *testing.T) {
 func TestTwoStoresOnOneRedisShareTheirBucketsAndNeverBothGetTheLastRequest(t *testing.T) {
 	t.Parallel()
 	a, _, prefix := newStore(t, redisratelimit.Options{})
-	b := redisratelimit.New(redisratelimit.Options{Client: newClient(t), Prefix: prefix}) // an instance has a client of its own
+	b := redisratelimit.NewWith(newClient(t), redisratelimit.Options{Prefix: prefix}) // an instance has a client of its own
 	now := time.Unix(1_700_000_000, 0)
 	for round := range 40 {
 		key := fmt.Sprint("shared-", round)
@@ -203,7 +202,7 @@ func TestTwoStoresOnOneRedisShareTheirBucketsAndNeverBothGetTheLastRequest(t *te
 func TestARateOnTwoInstancesLimitsOnceNotTwice(t *testing.T) {
 	t.Parallel()
 	a, _, prefix := newStore(t, redisratelimit.Options{})
-	b := redisratelimit.New(redisratelimit.Options{Client: newClient(t), Prefix: prefix})
+	b := redisratelimit.NewWith(newClient(t), redisratelimit.Options{Prefix: prefix})
 	opts := func(s limit.Store) limit.RateOptions {
 		return limit.RateOptions{Name: "login", Limit: 3, Period: time.Minute, Store: s}
 	}
@@ -263,7 +262,7 @@ func TestACostSpendsThatManyRequestsInOneScript(t *testing.T) {
 func TestStoresWithDifferentPrefixesDoNotShareABucket(t *testing.T) {
 	t.Parallel()
 	a, c, prefix := newStore(t, redisratelimit.Options{})
-	b := redisratelimit.New(redisratelimit.Options{Client: c, Prefix: prefix + "_other"})
+	b := redisratelimit.NewWith(c, redisratelimit.Options{Prefix: prefix + "_other"})
 	t.Cleanup(func() { deleteAll(c, prefix+"_other") })
 	now := time.Unix(1_700_000_000, 0)
 	take(a, now, limit.Take{Limiter: "login", Key: "k", Burst: 1, Interval: time.Hour})
@@ -383,7 +382,7 @@ func TestAStoreErrorIsWrappedWithTheOperation(t *testing.T) {
 	l.Close()
 	c := redis.NewClient(&redis.Options{Addr: addr, MaxRetries: -1, DialTimeout: time.Second})
 	defer c.Close()
-	st := redisratelimit.New(redisratelimit.Options{Client: c})
+	st := redisratelimit.New(c)
 	_, err = take(st, time.Now(), limit.Take{Limiter: "login", Key: "x", Burst: 1, Interval: time.Second})
 	var op *net.OpError
 	if err == nil || !strings.HasPrefix(err.Error(), "redisratelimit: take: ") || !errors.As(err, &op) {
@@ -395,18 +394,62 @@ func TestAStoreErrorIsWrappedWithTheOperation(t *testing.T) {
 	}
 }
 
-func TestNewRefusesABadOptionAndSaysWhatToChange(t *testing.T) {
+func TestNewAndNewWithRefuseANilClientAndSayWhatToGive(t *testing.T) {
 	t.Parallel()
-	func() {
-		defer func() {
-			msg, _ := recover().(string)
-			if !strings.Contains(msg, "Client is nil: give the application's client, such as redis.NewClient(") || !strings.Contains(msg, "registered at redisratelimit_test.go:") {
-				t.Errorf("panic = %q; want it to say what to give and the caller's line", msg)
-			}
+	for _, tc := range []struct {
+		name string
+		make func()
+		want string
+	}{
+		{"New", func() { redisratelimit.New(nil) }, "redisratelimit.New: client is nil: give the application's client, such as redis.NewClient("},
+		{"NewWith", func() { redisratelimit.NewWith(nil, redisratelimit.Options{}) }, "redisratelimit.NewWith: client is nil"},
+	} {
+		func() {
+			defer func() {
+				msg, _ := recover().(string)
+				if !strings.Contains(msg, tc.want) || !strings.Contains(msg, "registered at redisratelimit_test.go:") {
+					t.Errorf("%s: panic = %q; want it to say what to give and the caller's line", tc.name, msg)
+				}
+			}()
+			tc.make()
+			t.Errorf("%s did not panic", tc.name)
 		}()
-		redisratelimit.New(redisratelimit.Options{})
-		t.Error("New did not panic")
-	}()
+	}
+}
+
+func TestCheckPingsRedisAndNamesTheStoreWhenItDoesNotAnswer(t *testing.T) {
+	t.Parallel()
+	st, _, prefix := newStore(t, redisratelimit.Options{})
+	if err := st.Check(ctx); err != nil {
+		t.Fatalf("Check on a Redis that answers: %v", err)
+	}
+	if st.Name() != "redisratelimit/"+prefix {
+		t.Fatalf("Name = %q", st.Name())
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0") // a port nothing listens on once it is closed
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	c := redis.NewClient(&redis.Options{Addr: addr, MaxRetries: -1, DialTimeout: time.Second})
+	defer c.Close()
+	err = redisratelimit.New(c).Check(ctx)
+	if err == nil || !strings.HasPrefix(err.Error(), "redisratelimit: Redis does not answer PING: ") || !strings.Contains(err.Error(), "check the address and the credentials") {
+		t.Fatalf("Check on a Redis that is down = %v", err)
+	}
+	// A Store given to Manage stops the start, naming itself.
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	app.Public()
+	app.Manage(redisratelimit.New(c))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if err := app.Serve(ctx, ln); err == nil || !strings.Contains(err.Error(), "redisratelimit/bites:ratelimit") {
+		t.Fatalf("an app with a Store whose Redis is down started: %v", err)
+	}
 }
 
 // BenchmarkTake is the cost of one Take against a Redis on this machine, over distinct keys and over
@@ -424,7 +467,7 @@ func BenchmarkTake(b *testing.B) {
 	defer c.Close()
 	prefix := fmt.Sprintf("t_rl_bench_%d", os.Getpid())
 	defer deleteAll(c, prefix)
-	st := redisratelimit.New(redisratelimit.Options{Client: c, Prefix: prefix})
+	st := redisratelimit.NewWith(c, redisratelimit.Options{Prefix: prefix})
 	now := time.Now()
 	b.Run("a new key each time", func(b *testing.B) {
 		for i := 0; b.Loop(); i++ {

@@ -4,8 +4,8 @@
 // orders, and checks that what the requests were answered is a behaviour of the spec.
 //
 // It drives the code only through what bites and bitetest export: one HTTP request for each
-// request of the model, sent with Server.Do on a goroutine of its own, a handler held on a channel
-// that takes each step when told, and time moved with bites.WithClock and bitetest.Clock. What is
+// request of the model, sent with Client.Do on a goroutine of its own, a handler held on a channel
+// that takes each step when told, and time moved with Options.Clock and bitetest.Clock. What is
 // recorded after each step is what the code did to the requests: the answer each got (its status,
 // Idempotent-Replayed and the body, which names the request whose handler made it) and whether its
 // handler has been entered and has returned. The store's own state is not exported (the in-memory

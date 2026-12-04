@@ -30,7 +30,7 @@ type Deps struct {
 	Out io.Writer
 [[- if .Auth]]
 	// SessionKey seals the session cookies, SignKey signs the reset and verification links: 32 random bytes each.
-	SessionKey, SignKey []byte
+	SessionKey, SignKey bites.Key
 	// Sessions keeps the sessions on the server, so a sign-out ends one at once and a password
 	// change ends them all. Required.
 	Sessions bites.OwnerSessionStore
@@ -105,7 +105,7 @@ func newApp(d Deps) *bites.App {
 	auth.resetRoute = confirm.Post("/password-reset/confirm", auth.ConfirmReset, limited)
 	auth.verifyRoute = confirm.Post("/verify-email/confirm", auth.ConfirmVerification, limited)
 
-	account := app.Require(bites.Allow(signedIn)).Group("/auth")
+	account := app.Require(bites.Authenticated[User]()).Group("/auth")
 	account.Get("/me", auth.Me)
 	account.Post("/verify-email", auth.ResendVerification)
 	account.Post("/sign-out", auth.SignOut)
@@ -116,7 +116,7 @@ func newApp(d Deps) *bites.App {
 	notes := &Notes{db: d.DB}
 [[- if .Auth]]
 	// Every route is for a signed-in user, and a note is its author's: another user's is a 404.
-	n := app.Require(bites.Allow(signedIn)).Group("/notes")
+	n := app.Require(bites.Authenticated[User]()).Group("/notes")
 [[- else]]
 	// There is no sign-in, so anyone may call these. Routes for some callers go on
 	// app.Require(bites.Allow(fn)) instead, with fn the function that decides (bites new -auth writes one).

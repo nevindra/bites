@@ -25,11 +25,10 @@ import (
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nevindra/bites/bitetest"
-	"github.com/nevindra/bites/migrate"
+	"github.com/nevindra/bites/modules/pg"
+	"github.com/nevindra/bites/modules/pg/pgtest"
 	"github.com/nevindra/bites/modules/pgjobs"
-	"github.com/nevindra/bites/modules/pgmigrate"
 	"github.com/nevindra/bites/specs/spectest"
 )
 
@@ -67,7 +66,7 @@ type op struct {
 // rig is one job on its own table, its Clients, and the runs of its handler.
 type rig struct {
 	t      *testing.T
-	pool   *pgxpool.Pool
+	pool   *pg.Pool
 	table  string
 	fx     string
 	clk    *bitetest.Clock
@@ -88,28 +87,19 @@ type rig struct {
 }
 
 func newRig(t *testing.T) *rig {
-	pool, err := pgxpool.New(context.Background(), pgURL(t))
-	if err != nil {
-		t.Fatal(err)
-	}
+	pgURL(t)               // skips the test, saying why, without a Postgres
+	pool := pgtest.Open(t) // a schema of its own, dropped with its tables when the test ends
 	r := &rig{t: t, pool: pool, table: fmt.Sprintf("t_lease_%d_%d", os.Getpid(), seq.Add(1)), clk: bitetest.NewClock(), started: make(chan int, maxRuns), tokens: map[string]int{}}
 	r.fx = r.table + "_effects"
 	ctx, cancel := context.WithCancel(context.Background())
 	r.ctx = ctx
-	t.Cleanup(func() {
-		pool.Exec(context.Background(), `DROP TABLE IF EXISTS "`+r.table+`", "`+r.table+`_periodic", "`+r.table+`_queues", "`+r.fx+`"`)
-		pool.Exec(context.Background(), `DELETE FROM `+migrate.Table+` WHERE set_name = $1`, "pgjobs/"+r.table)
-		pool.Close()
-	})
 	for i := range r.ops {
 		r.ops[i] = make(chan op)
 		r.worked[i] = make(chan struct{})
 	}
-	r.c = pgjobs.New(pgjobs.Options{DB: pool, Table: r.table, Clock: r.clk, Lease: lease, Log: discard()})
-	r.rescue = pgjobs.New(pgjobs.Options{DB: pool, Table: r.table, Clock: r.clk, Lease: lease, Log: discard()})
-	if err := pgmigrate.Run(ctx, pool, r.c.Migrations()); err != nil {
-		t.Fatal(err)
-	}
+	r.c = pgjobs.NewWith(pool, pgjobs.Options{Table: r.table, Clock: r.clk, Lease: lease, Log: discard()})
+	r.rescue = pgjobs.NewWith(pool, pgjobs.Options{Table: r.table, Clock: r.clk, Lease: lease, Log: discard()})
+	pgtest.Migrate(t, pool, r.c.Migrations())
 	if _, err := pool.Exec(ctx, `CREATE TABLE "`+r.fx+`" (job uuid NOT NULL, run int NOT NULL)`); err != nil {
 		t.Fatal(err)
 	}

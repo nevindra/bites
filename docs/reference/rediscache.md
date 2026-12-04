@@ -8,10 +8,12 @@
 
 ```go
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379"}) // Valkey too
-c := cache.New(cache.Options{Store: rediscache.New(rediscache.Options{Client: client})})
+store := rediscache.New(client)
+app.Manage(store) // optional: Check pings the server before the app accepts connections
+c := cache.New(cache.Options{Store: store})
 ```
 
-There is no table to create and no Service to register: Redis deletes a key when its TTL ends.
+There is no table to create and no sweep to run: Redis deletes a key when its TTL ends, so the Store is a Component with one facet, `Check`.
 
 What to know before using it:
 
@@ -25,20 +27,10 @@ What to know before using it:
 ### `rediscache.New`
 
 ```go
-func New(o Options) *Store
+func New(client redis.UniversalClient) *Store
 ```
 
-New returns a Store and connects nothing. It panics, `rediscache.New: <reason>` and `registered at file.go:N` on the next line, when `Client` is nil: `Client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: "localhost:6379"})`.
-
-### `rediscache.Options`
-
-```go
-type Options struct {
-	Client redis.UniversalClient
-}
-```
-
-`Client` is the application's client; required. It is any `redis.UniversalClient`: a `*redis.Client` for one server (Redis or Valkey), a Sentinel client from `redis.NewFailoverClient`, a `*redis.ClusterClient` or a `*redis.Ring`. The Store never closes it.
+New returns a Store over `client`, the application's: any `redis.UniversalClient`, a `*redis.Client` for one server (Redis or Valkey), a Sentinel client from `redis.NewFailoverClient`, a `*redis.ClusterClient` or a `*redis.Ring`. It connects nothing and the Store never closes the client. It panics, `rediscache.New: <reason>` and `registered at file.go:N` on the next line, when `client` is nil or a nil pointer: `client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: "localhost:6379"})`. There are no knobs, so there is no `NewWith`.
 
 ### `rediscache.Store`
 
@@ -47,3 +39,19 @@ type Store struct { /* unexported */ }
 ```
 
 Store implements `cache.Store` over Redis or Valkey. Make one with `New`; the zero value is not usable. It is safe for concurrent use, and any number of instances may share a Redis. A Redis error is returned wrapped, `rediscache: <operation>: <error>`, with `errors.Is` and `errors.As` working through it. An `Increment` of an entry that is not an integer, or that would overflow, says so and changes nothing. The methods are those of [`cache.Store`](./cache.md#cachestore); times are kept in whole microseconds, so a time after the year 2255 is an error.
+
+### `rediscache.Store.Name`
+
+```go
+func (s *Store) Name() string
+```
+
+Name is how the app's log and errors call the Store: `rediscache`.
+
+### `rediscache.Store.Check`
+
+```go
+func (s *Store) Check(ctx context.Context) error
+```
+
+Check pings the server. The app calls it at start when the Store is given to `Manage`, so a wrong address or credential stops the app before it serves, with `rediscache: the server does not answer a PING, so the cache cannot work: check the client's address and credentials: <error>`, instead of failing the first request that caches.

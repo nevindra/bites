@@ -103,8 +103,8 @@ func (k *Kind[T]) Cron(spec string, args T, opts ...ScheduleOptions) {
 	if bad != "" {
 		panic(fmt.Sprintf("pgjobs: Kind(%q).Cron: %s\n\tregistered at %s", k.k.name, bad, where))
 	}
-	k.c.addSchedule(where, "Cron", k.k, name, opts, args, 0, func(s *schedule) bites.Service {
-		var svc bites.Service
+	k.c.addSchedule(where, "Cron", k.k, name, opts, args, 0, func(s *schedule) bites.Task {
+		var task bites.Task
 		func() {
 			defer func() {
 				if v := recover(); v != nil {
@@ -112,16 +112,16 @@ func (k *Kind[T]) Cron(spec string, args T, opts ...ScheduleOptions) {
 					panic(fmt.Sprintf("pgjobs: Kind(%q).Cron(%q): %s\n\tregistered at %s", k.k.name, name, msg, where))
 				}
 			}()
-			svc = taskService("pgjobs-"+name, bites.Cron("pgjobs-"+name, spec, func(ctx context.Context) error {
+			task = bites.Cron("pgjobs-"+name, spec, func(ctx context.Context) error {
 				_, err := k.c.claimPeriod(ctx, s, bites.ScheduledAt(ctx))
 				return err
-			}))
+			})
 		}()
-		return svc
+		return task
 	})
 }
 
-func (c *Queue) addSchedule(where, method string, k *kind, name string, opts []ScheduleOptions, args any, interval time.Duration, cron func(*schedule) bites.Service) {
+func (c *Queue) addSchedule(where, method string, k *kind, name string, opts []ScheduleOptions, args any, interval time.Duration, cron func(*schedule) bites.Task) {
 	fail := func(format string, a ...any) {
 		panic(fmt.Sprintf("pgjobs: Kind(%q).%s(%q): %s\n\tregistered at %s", k.name, method, name, fmt.Sprintf(format, a...), where))
 	}
@@ -136,9 +136,9 @@ func (c *Queue) addSchedule(where, method string, k *kind, name string, opts []S
 		fail("the arguments are %d bytes of JSON, over MaxArgs (%d)", len(b), MaxArgs)
 	}
 	s := &schedule{name: name, k: k, args: b, interval: interval}
-	var svc bites.Service
+	var task bites.Task
 	if cron != nil {
-		svc = cron(s)
+		task = cron(s)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -153,7 +153,7 @@ func (c *Queue) addSchedule(where, method string, k *kind, name string, opts []S
 	}
 	c.schedules[name] = s
 	if cron != nil {
-		c.crons = append(c.crons, svc)
+		c.crons = append(c.crons, cronOf("pgjobs-"+name, task))
 	}
 }
 
@@ -188,7 +188,7 @@ func (c *Queue) enqueuePeriodic(ctx context.Context) error {
 // claimPeriod records period as the last of s and enqueues its job, in one transaction, unless an
 // instance recorded it (or a later one) first. It reports whether this instance enqueued it.
 func (c *Queue) claimPeriod(ctx context.Context, s *schedule, period time.Time) (bool, error) {
-	tx, err := c.opt.DB.Begin(ctx)
+	tx, err := c.db.Begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("pgjobs: schedule %s: %w", s.name, err)
 	}
@@ -212,31 +212,4 @@ func (c *Queue) claimPeriod(ctx context.Context, s *schedule, period time.Time) 
 	return true, nil
 }
 
-// taskService runs t as the bites.Service named name: Start runs it on its own goroutine with
-// the app's life context, Stop cancels it and waits for its work in progress. It is how this
-// module's Service is built from a bites.Task while modules still return a Service.
-func taskService(name string, t bites.Task) bites.Service {
-	var cancel context.CancelFunc
-	var done chan error
-	return bites.Service{
-		Name: name,
-		Start: func(life context.Context) error {
-			ctx, c := context.WithCancel(life)
-			cancel, done = c, make(chan error, 1)
-			go func() { done <- t.Run(ctx) }()
-			return nil
-		},
-		Stop: func(ctx context.Context) error {
-			if cancel == nil {
-				return nil
-			}
-			cancel()
-			select {
-			case err := <-done:
-				return err
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		},
-	}
-}
+func cronOf(name string, t bites.Task) cron { return cron{name: name, task: t} }

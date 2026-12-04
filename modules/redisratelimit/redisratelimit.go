@@ -7,12 +7,13 @@
 // the bucket is next full (GCRA, the algorithm of the in-memory store). Take is one Lua script and
 // so one round trip: Redis runs a script without running anything else, so two instances taking at
 // once cannot both get the last request, with no lock and no retry. The key carries a TTL that Redis
-// enforces, so a bucket that has been full for a while is deleted by Redis and nothing sweeps: there
-// is no Service to register. The time is bites.Now(ctx), the application's clock, never Redis's, so instances whose clocks differ by a skew differ in their limit by at most that skew.
+// enforces, so a bucket that has been full for a while is deleted by Redis and nothing sweeps or
+// migrates. The time is bites.Now(ctx), the application's clock, never Redis's, so instances whose clocks differ by a skew differ in their limit by at most that skew.
 // The package depends on github.com/redis/go-redis/v9 and works with Valkey as it does with Redis.
 //
 //	client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
-//	store := redisratelimit.New(redisratelimit.Options{Client: client})
+//	store := redisratelimit.New(client)
+//	app.Manage(store) // an unreachable Redis stops the start
 //	perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store})
 //
 // One Store serves every limiter of the application: each limit.Rate's Name reaches Take in
@@ -51,13 +52,8 @@ const maxExact = 1 << 53
 
 var _ limit.Store = (*Store)(nil)
 
-// Options are the settings of New.
+// Options are the settings of NewWith. The zero Options is New's: the default prefix.
 type Options struct {
-	// Client is the application's client. Required. It is any redis.UniversalClient: a *redis.Client
-	// for one server (Redis or Valkey), a Sentinel client from redis.NewFailoverClient, a
-	// *redis.ClusterClient or a *redis.Ring. A bucket is one key, so a cluster spreads buckets over
-	// its shards. The Store never closes it.
-	Client redis.UniversalClient
 	// Prefix is what every key of this Store starts with, before a colon. Empty means
 	// "bites:ratelimit". Applications that share a Redis and want separate buckets use different
 	// prefixes.
@@ -68,7 +64,8 @@ type Options struct {
 // usable. It is safe for concurrent use, any number of limiters may share it, and any number of
 // instances may share a Redis.
 type Store struct {
-	opt Options
+	client redis.UniversalClient
+	opt    Options
 }
 
 // take spends a cost of requests. KEYS[1] is the bucket; ARGV is now, the spend (the cost times the
@@ -89,21 +86,41 @@ end
 return {0, string.format('%.0f', base)}
 `)
 
-// New returns a Store; it connects nothing and creates nothing. It panics, naming the line that
-// called it, when Client is nil.
-func New(o Options) *Store {
-	_, file, line, _ := runtime.Caller(1)
+// New returns a Store on client with the default prefix; it connects nothing and creates nothing.
+// client is the application's: any redis.UniversalClient, a *redis.Client for one server (Redis or
+// Valkey), a Sentinel client from redis.NewFailoverClient, a *redis.ClusterClient or a
+// *redis.Ring; a bucket is one key, so a cluster spreads buckets over its shards. The Store never
+// closes it. New panics, naming the line that called it, when client is nil.
+func New(client redis.UniversalClient) *Store { return newStore("New", client, Options{}) }
+
+// NewWith is New with the settings of o. It panics, naming the line that called it, when client is
+// nil.
+func NewWith(client redis.UniversalClient, o Options) *Store { return newStore("NewWith", client, o) }
+
+func newStore(fn string, client redis.UniversalClient, o Options) *Store {
+	_, file, line, _ := runtime.Caller(2)
 	where := fmt.Sprintf("%s:%d", filepath.Base(file), line)
-	fail := func(format string, args ...any) {
-		panic(fmt.Sprintf("redisratelimit.New: %s\n\tregistered at %s", fmt.Sprintf(format, args...), where))
-	}
-	if o.Client == nil {
-		fail("Client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: \"localhost:6379\"})")
+	if client == nil {
+		panic(fmt.Sprintf("redisratelimit.%s: client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: \"localhost:6379\"})\n\tregistered at %s", fn, where))
 	}
 	if o.Prefix == "" {
 		o.Prefix = DefaultPrefix
 	}
-	return &Store{opt: o}
+	return &Store{client: client, opt: o}
+}
+
+// Name is what the log and the errors of a failed start call the Store by: "redisratelimit/<prefix>"
+// ("redisratelimit/bites:ratelimit" by default).
+func (s *Store) Name() string { return "redisratelimit/" + s.opt.Prefix }
+
+// Check pings Redis. It is the Store's check at start, run by app.Manage before the app accepts
+// connections: an unreachable server, or a wrong password, stops the start naming the Store, and
+// the error says what Redis answered.
+func (s *Store) Check(ctx context.Context) error {
+	if err := s.client.Ping(ctx).Err(); err != nil {
+		return fmt.Errorf("redisratelimit: Redis does not answer PING: %w: check the address and the credentials of the client given to redisratelimit.New", err)
+	}
+	return nil
 }
 
 // key is the Redis key a bucket is stored under: the limit's key is never written to Redis. The
@@ -148,7 +165,7 @@ func (s *Store) Take(ctx context.Context, tk limit.Take) (limit.Decision, error)
 	if t < 0 || t > maxExact/2 {
 		return limit.Decision{}, fmt.Errorf("redisratelimit: now is %v, which is outside the years 1970 to 2112 that a Lua number holds exactly in microseconds", now)
 	}
-	res, err := take.Run(ctx, s.opt.Client, []string{s.key(tk.Limiter, tk.Key)}, t, spend, length, grace.Microseconds()).Slice()
+	res, err := take.Run(ctx, s.client, []string{s.key(tk.Limiter, tk.Key)}, t, spend, length, grace.Microseconds()).Slice()
 	if err != nil {
 		return limit.Decision{}, fmt.Errorf("redisratelimit: take: %w", err)
 	}

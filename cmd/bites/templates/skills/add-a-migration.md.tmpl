@@ -7,7 +7,7 @@ description: Change the database schema of this bites application with a new num
 
 1. **Find the next number**: `ls migrations/`; the new file is the last number plus one, `NNNN_<what_it_does>.sql`, the words in lowercase letters, digits and underscores. A number missing or used twice stops the app at start.
 2. **Write the change as plain SQL** in the new file. A file that has run is never edited, not even a comment: the app compares each applied file's checksum and refuses to start on a change. To undo a change, write a migration that undoes it.
-3. **Change the code that reads the table in the same change**: the row type's fields and every declared statement that names the columns. `pg.Check` reports, with its line, each declaration that no longer fits.
+3. **Change the code that reads the table in the same change**: the row type's fields and every declared statement that names the columns. The pool reports, with its line, each declaration that no longer fits when the app starts, and `pgtest.Check` does in the tests.
 4. **Run `go test ./...` with `TEST_DATABASE_URL` set.** The tests make their database afresh from every migration, so the new file runs; done when it passes, `TestEveryStatementFitsTheDatabase` included.
 
 Each migration runs in a transaction of its own, so `CREATE INDEX CONCURRENTLY` cannot be one: create such an index by hand. During a rolling deploy the old instances run beside the new schema, so add a column before the code that needs it, and drop one only after no running code reads it.

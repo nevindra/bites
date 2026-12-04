@@ -9,9 +9,9 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"sync/atomic"
 	"syscall"
 
+	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/modules/pgnotify"
 )
 
@@ -38,29 +38,17 @@ func run(log *slog.Logger) error {
 	}
 	defer store.Close()
 
-	// The broker publishes on the store's pool and holds one more connection for LISTEN. The
-	// instance reports itself not ready while that connection is down, so a balancer sends new
-	// sockets to an instance that hears: listening is a Component whose Ready feeds /readyz.
-	listening := new(listening)
+	// The broker publishes on the store's pool and holds one more connection for LISTEN. It is a
+	// Component: Manage runs it before the app listens, /readyz answers 503 while its connection is
+	// down, so a balancer sends new sockets to an instance that hears, and Manage closes it after
+	// the drain, before the deferred store.Close closes the pool it publishes on.
 	broker := pgnotify.New(pgnotify.Options{
-		URL: cfg.DatabaseURL, Channel: "chat", Pool: store.pool, Log: log,
-		OnState: listening.set,
+		URL: bites.NewSecret(cfg.DatabaseURL), Channel: "chat", Pool: store.pool, Log: log,
 	})
-	defer broker.Close() // before store.Close, which closes the pool it publishes on
 	hub := NewHub(log, broker)
 	app := newApp(cfg, store, hub, log)
-	app.Manage(listening)
-	go broker.Run(stop)
+	app.Manage(broker)
 
 	// ListenAndServe shuts the app down when stop ends, within the delay and the drain's own time.
 	return app.ListenAndServe(stop, cfg.Addr)
 }
-
-// listening is whether the broker's LISTEN connection is up: a Component whose Ready makes /readyz
-// answer 503 while it is down.
-type listening struct{ up atomic.Bool }
-
-func (l *listening) set(up bool) { l.up.Store(up) }
-
-// Ready is true while the broker hears the other instances.
-func (l *listening) Ready() bool { return l.up.Load() }

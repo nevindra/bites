@@ -67,7 +67,7 @@ docker rm -f chat-pg-test
 | `hub.go` | the rooms as one `realtime.Topics` over a Broker: a key per room, made when its first socket or event stream joins, dropped when empty, framed once for every socket and encoded once for every reader, with a `GapNotice` telling the sockets and readers of a room to resync ([guide: websockets](../../docs/guide/websockets.md#across-several-instances)) |
 | `pgstore.go`, `store.go`, `schema.sql` | a struct that owns the database handle behind an interface, so the handlers never see pgx ([ADR 0014](../../docs/adr/0014-services-are-plain-go-values.md)); the `INSERT` and nothing else; the handler publishes once it is stored |
 | `config.go` | configuration from environment variables with defaults, each bad one named |
-| `main.go` | the `pgnotify` Broker (`Run`, `Close`, `OnState` into `SetReady`, sharing the store's pool), and graceful shutdown: the signal handling the framework leaves to the program ([guide: deploying](../../docs/guide/deploying.md#shutting-down-without-dropping-requests)) |
+| `main.go` | the `pgnotify` Broker as a Component (`app.Manage(broker)` runs it, feeds `/readyz` with its `Ready` and closes it, sharing the store's pool), and graceful shutdown: the signal handling the framework leaves to the program ([guide: deploying](../../docs/guide/deploying.md#shutting-down-without-dropping-requests)) |
 
 ## Decisions and limits
 

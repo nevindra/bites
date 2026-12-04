@@ -21,8 +21,14 @@
 // empty part ("a..b"), is refused by Accepts and not escaped, so a key from data cannot reach
 // another name's messages and the subject an operator sees is the name the code wrote.
 //
-// It depends on github.com/nats-io/nats.go. A Broker is started with Run, which blocks, and
-// stopped with Close.
+// It depends on github.com/nats-io/nats.go. A Broker is a Component (ADR 0079, ADR 0094): give it
+// to app.Manage and the app starts Run before it listens, feeds /readyz with Ready (false while the
+// connection to the server is down), and calls Close after the drain. There is no go statement to
+// write and no readiness callback to wire:
+//
+//	broker := natsbroker.New(natsbroker.Options{URL: cfg.NatsURL})
+//	rooms := realtime.NewTopics("room.", broker, realtime.TopicsOptions[Line]{})
+//	app.Manage(broker)
 package natsbroker
 
 import (
@@ -30,6 +36,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/rand/v2"
 	"net/url"
@@ -43,6 +50,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/realtime"
 )
 
@@ -81,8 +89,10 @@ var ErrNotConnected = fmt.Errorf("natsbroker: not connected to a NATS server: %w
 type Options struct {
 	// URL is the NATS server, such as nats://127.0.0.1:4222, or several of a cluster separated
 	// by commas. The scheme is required: nats, tls, ws or wss. User and password or a token in
-	// the URL are read by the client. Required.
-	URL string
+	// the URL are read by the client, so it is a bites.Secret, which never prints in a log: read
+	// it with config.Load into a bites.Secret field, or wrap a string with bites.NewSecret.
+	// Required.
+	URL bites.Secret
 	// Prefix is put before every Topic name to make the NATS subject: Prefix + "." + name.
 	// Instances that share Topics use the same one, and applications that share a NATS server use
 	// different ones, so a subject permission such as "bites.>" fits one application. Empty means
@@ -97,10 +107,6 @@ type Options struct {
 	ConnectOptions []nats.Option
 	// Log receives each lost connection and each retry. Nil means slog.Default().
 	Log *slog.Logger
-	// OnState is called when the connection becomes live (true) and when it is lost (false), on
-	// a goroutine of the NATS client, one call at a time, in order. It is how an application fails
-	// its readiness while the instance cannot hear: app.SetReady. It must not block.
-	OnState func(listening bool)
 	// MinBackoff and MaxBackoff bound the pause before a reconnect: it starts at MinBackoff,
 	// doubles with each failed attempt up to MaxBackoff, and has 20% of jitter so instances that
 	// lost the server together do not return together. Zero means 100ms and 10s.
@@ -124,8 +130,7 @@ type Broker struct {
 	up     bool // the connection is live, as the client last said
 	closed bool
 
-	evMu     sync.Mutex // serializes OnState and gap calls, so they keep the order of the events
-	reported bool       // what OnState was last told; guarded by evMu
+	evMu sync.Mutex // serializes the gap calls, so they keep the order of the events
 
 	running   atomic.Bool
 	ctx       context.Context
@@ -156,21 +161,29 @@ func New(o Options) *Broker {
 	fail := func(format string, args ...any) {
 		panic(fmt.Sprintf("natsbroker.New: %s\n\tregistered at %s", fmt.Sprintf(format, args...), where))
 	}
-	if o.URL == "" {
-		fail("URL is empty: give the NATS server, such as nats://127.0.0.1:4222, or several of a cluster separated by commas")
+	raw := o.URL.Reveal()
+	if raw == "" {
+		fail("URL is empty: give the NATS server as a bites.Secret, such as bites.NewSecret(\"nats://127.0.0.1:4222\"), or several of a cluster separated by commas")
 	}
-	for _, s := range strings.Split(o.URL, ",") {
+	// A URL can hold a user, a password or a token, so no message below repeats it: they name the
+	// entry by its place in the list, and the scheme and host that are safe to show.
+	entries := strings.Split(raw, ",")
+	for i, s := range entries {
 		s = strings.TrimSpace(s)
+		which := fmt.Sprintf("entry %d of the URL", i+1)
+		if len(entries) == 1 {
+			which = "the URL"
+		}
 		u, err := url.Parse(s)
 		switch {
 		case !strings.Contains(s, "://"):
-			fail("URL %q has no scheme: give nats://host:4222, or tls://, ws:// or wss:// for those transports", s)
+			fail("%s has no scheme: give nats://host:4222, or tls://, ws:// or wss:// for those transports", which)
 		case err != nil:
-			fail("URL %q does not parse: %v", s, err)
+			fail("%s does not parse as a URL: give nats://host:4222; a user or password that holds @ : / ? # or a space must be percent-encoded", which)
 		case u.Scheme != "nats" && u.Scheme != "tls" && u.Scheme != "ws" && u.Scheme != "wss":
-			fail("URL %q has the scheme %q: give nats://host:4222, or tls://, ws:// or wss:// for those transports", s, u.Scheme)
+			fail("%s has the scheme %q: give nats://host:4222, or tls://, ws:// or wss:// for those transports", which, u.Scheme)
 		case u.Hostname() == "":
-			fail("URL %q has no host: give nats://host:4222", s)
+			fail("%s has no host: give nats://host:4222", which)
 		}
 	}
 	if o.Prefix == "" {
@@ -269,13 +282,13 @@ func (b *Broker) Publish(ctx context.Context, name string, payload []byte) error
 		return ErrClosed
 	}
 	if nc == nil {
-		return fmt.Errorf("%w: Run has not connected yet: start it with go broker.Run(ctx) and wait for Listening", ErrNotConnected)
+		return fmt.Errorf("%w: Run has not connected yet: give the Broker to app.Manage, which runs it before the app listens", ErrNotConnected)
 	}
 	if limit := int(nc.MaxPayload()); limit > 0 && len(payload) > limit {
 		return &realtime.PayloadError{Name: name, Size: len(payload), Limit: limit}
 	}
 	if st := nc.Status(); st != nats.CONNECTED {
-		return fmt.Errorf("%w (%s): the message for %q was not sent and is not kept; the client is reconnecting by itself, and OnState says when it is live", ErrNotConnected, st, name)
+		return fmt.Errorf("%w (%s): the message for %q was not sent and is not kept; the client is reconnecting by itself, and Ready says when it is live", ErrNotConnected, st, name)
 	}
 	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, b.opt.PublishTimeout)
@@ -380,9 +393,12 @@ func (b *Broker) dispatch(m *nats.Msg) {
 	}
 }
 
-// Listening reports whether the connection to a NATS server is live and the subscriptions are
-// made.
-func (b *Broker) Listening() bool {
+// Ready reports whether the connection to a NATS server is live and the subscriptions are made:
+// false before Run has connected and while the client reconnects, true once it hears. It is what
+// makes the Broker a bites.Readier, so an app that was given it with app.Manage fails /readyz while
+// this instance cannot hear, and a Topics uses it to tell ErrBrokerDown from another failure. It
+// reads a flag and does no I/O.
+func (b *Broker) Ready() bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return b.conn != nil && b.up
@@ -392,10 +408,11 @@ func (b *Broker) Listening() bool {
 // returns nil. A server that cannot be reached, at the start or later, is retried forever after a
 // pause that grows from MinBackoff to MaxBackoff, each failure logged at Warn with the error and
 // the pause, and each success at Info; Run does not wait for the first connection, so a program
-// that must not serve before it hears waits for Listening or fails its readiness from OnState. It
+// that must not serve before it hears reads Ready, which app.Manage feeds to /readyz. It
 // returns an error when called twice, when the options of ConnectOptions are invalid, and when the
-// client library gives up for good (after two authentication failures, for one). Run it on its
-// own goroutine.
+// client library gives up for good (after two authentication failures, for one). It is the
+// Broker's Run facet: app.Manage runs it on its own goroutine for the life of the app, so an
+// application does not call it.
 func (b *Broker) Run(ctx context.Context) error {
 	if !b.running.CompareAndSwap(false, true) {
 		return errors.New("natsbroker: Run is already running, or has run: one Broker has one connection")
@@ -406,13 +423,13 @@ func (b *Broker) Run(ctx context.Context) error {
 	}
 	closedc := make(chan struct{})
 	opts := append(append([]nats.Option{}, b.opt.ConnectOptions...), b.options(closedc)...)
-	nc, err := nats.Connect(b.opt.URL, opts...)
+	nc, err := nats.Connect(b.opt.URL.Reveal(), opts...)
 	if err != nil {
 		return fmt.Errorf("natsbroker: the NATS client could not be started (check URL and ConnectOptions): %w", err)
 	}
 	defer b.shutdown(nc)
 	// The one subscription to every name is made before the connection counts as live, and the
-	// server is asked to confirm it, so a message published after Listening is true is heard.
+	// server is asked to confirm it, so a message published after Ready is true is heard.
 	ns, err := nc.Subscribe(b.prefix+">", b.dispatch)
 	if err != nil {
 		return fmt.Errorf("natsbroker: the subscription to %q could not be made: %w", b.prefix+">", err)
@@ -521,9 +538,9 @@ func (b *Broker) attach(nc *nats.Conn) {
 		return
 	}
 	b.conn = nc
-	gaps, live := b.collectLocked()
+	gaps := b.collectLocked()
 	b.mu.Unlock()
-	b.report(live, gaps)
+	b.report(gaps)
 }
 
 // setUp records what the client says about the connection. A connection that dropped makes every
@@ -540,15 +557,14 @@ func (b *Broker) setUp(up bool) {
 			}
 		}
 	}
-	gaps, live := b.collectLocked()
+	gaps := b.collectLocked()
 	b.mu.Unlock()
-	b.report(live, gaps)
+	b.report(gaps)
 }
 
-func (b *Broker) collectLocked() (gaps []func(), live bool) {
-	live = b.conn != nil && b.up
-	if !live {
-		return nil, false
+func (b *Broker) collectLocked() (gaps []func()) {
+	if b.conn == nil || !b.up {
+		return nil
 	}
 	for _, e := range b.names {
 		for s := range e.subs {
@@ -560,17 +576,11 @@ func (b *Broker) collectLocked() (gaps []func(), live bool) {
 			}
 		}
 	}
-	return gaps, true
+	return gaps
 }
 
-// report calls OnState if the state changed and then the gaps. The caller holds evMu.
-func (b *Broker) report(live bool, gaps []func()) {
-	if live != b.reported {
-		b.reported = live
-		if b.opt.OnState != nil {
-			b.opt.OnState(live)
-		}
-	}
+// report calls the gaps, in the order of the events. The caller holds evMu.
+func (b *Broker) report(gaps []func()) {
 	for _, g := range gaps {
 		g()
 	}
@@ -583,7 +593,7 @@ func (b *Broker) isClosed() bool {
 }
 
 // shutdown ends the Broker when Run ends: Publish and Subscribe are refused from now on, the
-// connection is closed and OnState hears false.
+// connection is closed and Ready is false.
 func (b *Broker) shutdown(nc *nats.Conn) {
 	err := ErrClosed
 	if last := nc.LastError(); last != nil && !b.ctxDone() {
@@ -640,6 +650,8 @@ func (b *Broker) Close() error {
 }
 
 var (
-	_ realtime.Broker          = (*Broker)(nil)
-	_ realtime.BrokerReadiness = (*Broker)(nil)
+	_ realtime.Broker = (*Broker)(nil)
+	_ bites.Runner    = (*Broker)(nil)
+	_ bites.Readier   = (*Broker)(nil)
+	_ io.Closer       = (*Broker)(nil)
 )

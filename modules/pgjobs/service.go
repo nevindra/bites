@@ -17,78 +17,87 @@ import (
 	"github.com/nevindra/bites/realtime"
 )
 
-// Worker returns the bites.Service that runs the jobs, and the schedules of the kinds (Kind.Every
-// and Kind.Cron), on this instance: register it with app.Service after the pool's Service and
-// before what the jobs need to outlive. A process that only enqueues (the web role of an
-// application, a migration tool) registers the kinds and does not add the Worker, so it runs no job
-// and no schedule. It is named
-// "pgjobs" ("pgjobs-<table>" for a table other than the default), and the Queue serves one at a
-// time.
+// Worker is the Component that runs the jobs of a Queue, and the schedules of its kinds (Kind.Every
+// and Kind.Cron), on this instance. Make one with Queue.Worker and give it to app.Manage after the
+// Queue, which brings its tables: a process that only enqueues (the web role of an application, a
+// migration tool) registers the kinds and does not give Manage the Worker, so it runs no job and no
+// schedule. The zero value is not usable.
 //
-// Start refuses tables whose schema version is behind this pgjobs, naming pgmigrate.Run with
-// Migrations; it reads the version once, and otherwise returns at once. From then on the Service claims the due jobs of each queue up to its
-// number of workers, as soon as a notification says one was committed and at least every
+// Its Check refuses tables behind the Queue's Migrations. Its Run claims the due jobs of each queue
+// up to its number of workers, as soon as a notification says one was committed and at least every
 // PollEvery; extends the lease of each running job every third of Lease; and every PollEvery takes
 // back the jobs whose lease ran out, enqueues the periodic jobs whose period has come, and once a
-// minute deletes the jobs past KeepCompleted and KeepFailed. Registration is closed once it has
-// started.
-//
-// BeforeShutdown stops the claiming while the app still serves. Stop waits for the running jobs to
-// return, until two seconds before its context's deadline (at once under Close); then it cancels
-// the jobs still running (cause ErrStopping), waits up to one second more, and puts back each job
-// whose handler returned, without counting the attempt, so another instance takes it at once. A
-// handler that ignores its ctx keeps its job until the lease runs out, and Stop logs its id.
-func (c *Queue) Worker() bites.Service {
-	name := "pgjobs"
-	if c.table != DefaultTable {
-		name += "-" + c.table
-	}
-	current := func() *runner {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		return c.run
-	}
-	return bites.Service{
-		Name:  name,
-		Start: c.start,
-		BeforeShutdown: func(context.Context) error {
-			if r := current(); r != nil {
-				r.leave()
-			}
-			return nil
-		},
-		Stop: func(ctx context.Context) error {
-			r := current()
-			if r == nil {
-				return nil
-			}
-			err := r.stop(ctx)
-			c.mu.Lock()
-			c.run = nil
-			c.mu.Unlock()
-			return err
-		},
-	}
+// minute deletes the jobs past KeepCompleted and KeepFailed. Registration is closed once Run has
+// started. When the app stops Run's context, which it does after it has drained, Run stops
+// claiming, waits up to Options.StopWait for the running jobs to return, then cancels the jobs
+// still running (cause ErrStopping), waits up to one second more, and puts back each job whose
+// handler returned, without counting the attempt, so another instance takes it at once. A handler
+// that ignores its ctx keeps its job until the lease runs out, and Run logs its id. Unlike a
+// bites.Service, Run keeps claiming until the app's drain is over, not until it starts: a job
+// claimed during the drain runs, or is put back, as any other.
+type Worker struct {
+	c *Queue
 }
 
-// runner is a started Service.
+// Worker returns the Worker of the Queue: the Component that claims and runs its jobs. Managing the
+// Queue alone runs nothing. The Queue serves one running Worker at a time, so give Manage one.
+func (c *Queue) Worker() *Worker { return &Worker{c: c} }
+
+// Name is how the log and the errors of the app call the Worker: "pgjobs worker" for the default
+// table, "pgjobs/<table> worker" for another.
+func (w *Worker) Name() string { return w.c.Name() + " worker" }
+
+// Check refuses tables behind the Queue's Migrations: the Worker cannot claim from tables that were
+// never made. The error says to give the Queue to app.Manage beside the pool and before the Worker.
+func (w *Worker) Check(ctx context.Context) error {
+	if err := w.c.checkVersion(ctx); err != nil {
+		return fmt.Errorf("%w; the Worker works on the tables of its Queue: give the Queue to app.Manage, before the Worker", err)
+	}
+	return nil
+}
+
+// Run starts the claiming, the heartbeat, the housekeeping and the schedules, and returns, with
+// nil, once ctx has ended and the running jobs have been waited for, put back or abandoned to their
+// lease (see Worker). It returns an error at once when the Queue already has a running Worker.
+func (w *Worker) Run(ctx context.Context) error {
+	r, err := w.c.start(ctx)
+	if err != nil {
+		return err
+	}
+	<-ctx.Done()
+	err = r.stop(w.c.opt.StopWait)
+	w.c.mu.Lock()
+	w.c.run = nil
+	w.c.mu.Unlock()
+	return err
+}
+
+// cron is the schedule of a Kind.Cron: a bites.Cron task the Worker runs.
+type cron struct {
+	name string
+	task bites.Task
+}
+
+// runner is a started Worker.
 type runner struct {
 	c      *Queue
-	life   context.Context         // the Service's life, cancelled by the app just before Stop
+	life   context.Context         // the Worker's life: Run's ctx, cancelled by the app when it stops
 	vals   context.Context         // the life's values (the app's logger and clock), never cancelled
-	base   context.Context         // the jobs' parent: cancelled only when Stop gives up waiting
+	base   context.Context         // the jobs' parent: cancelled only when stop gives up waiting
 	cancel context.CancelCauseFunc // cancels base
 	kinds  []string
-	crons  []bites.Service
 
-	wake      chan struct{}
-	leaving   chan struct{}
-	leaveOnce sync.Once
-	loops     sync.WaitGroup // the claim loop and the housekeeping loop
-	jobs      sync.WaitGroup // the running attempts
-	hbStop    chan struct{}
-	hbDone    chan struct{}
-	unsub     func()
+	crons      []cron
+	cronCancel context.CancelFunc
+	cronsDone  sync.WaitGroup
+	wake       chan struct{}
+	leaving    chan struct{}
+	leaveOnce  sync.Once
+	loops      sync.WaitGroup // the claim loop and the housekeeping loop
+	jobs       sync.WaitGroup // the running attempts
+	hbStop     chan struct{}
+	hbDone     chan struct{}
+	unsub      func()
 
 	mu   sync.Mutex
 	held map[uuid.UUID]*held
@@ -103,28 +112,14 @@ type held struct {
 	cancel context.CancelCauseFunc
 }
 
-func (c *Queue) start(life context.Context) error {
+func (c *Queue) start(life context.Context) (*runner, error) {
 	if c.opt.Log == nil {
 		c.appLog.Store(bites.Logger(life))
-	}
-	vctx, vcancel := context.WithTimeout(life, writeWait)
-	err := c.checkVersion(vctx)
-	if err == nil {
-		var ps []Paused
-		if ps, err = c.Pauses(vctx); err == nil {
-			for _, p := range ps {
-				c.log().Warn("pgjobs: the queue is paused, so its jobs wait; Queue.Resume runs them", "table", c.table, "queue", p.Queue, "since", p.Since, "reason", p.Reason)
-			}
-		}
-	}
-	vcancel()
-	if err != nil {
-		return err
 	}
 	c.mu.Lock()
 	if c.run != nil {
 		c.mu.Unlock()
-		return errors.New("pgjobs: the Worker is already started: add one Worker per Queue")
+		return nil, errors.New("pgjobs: the Worker is already running: give Manage one Worker per Queue")
 	}
 	c.started = true
 	r := &runner{
@@ -138,16 +133,16 @@ func (c *Queue) start(life context.Context) error {
 	}
 	c.run = r
 	c.mu.Unlock()
-	for i, svc := range r.crons {
-		if err := svc.Start(life); err != nil {
-			for _, started := range r.crons[:i] {
-				_ = started.Stop(context.Background())
+	cronCtx, cronCancel := context.WithCancel(life)
+	r.cronCancel = cronCancel
+	for _, cr := range r.crons {
+		r.cronsDone.Add(1)
+		go func() {
+			defer r.cronsDone.Done()
+			if err := cr.task.Run(cronCtx); err != nil && cronCtx.Err() == nil {
+				c.log().Error("pgjobs: a schedule stopped with an error and is not restarted on this instance", "schedule", cr.name, "err", err)
 			}
-			c.mu.Lock()
-			c.run = nil
-			c.mu.Unlock()
-			return fmt.Errorf("pgjobs: the schedule %s did not start: %w", svc.Name, err)
-		}
+		}()
 	}
 	if c.opt.Notify != nil {
 		r.unsub = c.opt.Notify.Subscribe(c.topic, realtime.Subscriber{
@@ -166,7 +161,7 @@ func (c *Queue) start(life context.Context) error {
 	}
 	c.log().Info("pgjobs: working", "table", c.table, "queues", strings.Join(queues, ","), "kinds", strings.Join(r.kinds, ","),
 		"notify", c.opt.Notify != nil, "poll", c.opt.PollEvery, "lease", c.opt.Lease)
-	return nil
+	return r, nil
 }
 
 // poke wakes the claim loop; a wake already pending is enough.
@@ -203,29 +198,24 @@ func (r *runner) isLeaving() bool {
 	}
 }
 
-func (r *runner) stop(ctx context.Context) error {
+func (r *runner) stop(wait time.Duration) error {
 	r.leave()
 	r.loops.Wait()
 	done := make(chan struct{})
 	go func() { r.jobs.Wait(); close(done) }()
-	var giveUp <-chan time.Time
-	if dl, ok := ctx.Deadline(); ok {
-		t := time.NewTimer(max(time.Until(dl)-stopReserve, 0))
-		defer t.Stop()
-		giveUp = t.C
-	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
 	finished := false
 	select {
 	case <-done:
 		finished = true
-	case <-giveUp:
-	case <-ctx.Done():
+	case <-t.C:
 	}
 	if !finished {
 		r.mu.Lock()
 		n := len(r.held)
 		r.mu.Unlock()
-		r.c.log().Info("pgjobs: stopping: cancelling the jobs still running so they can be put back", "running", n)
+		r.c.log().Info("pgjobs: stopping: cancelling the jobs still running so they can be put back", "running", n, "stopWait", wait)
 		r.cancel(ErrStopping)
 		select {
 		case <-done:
@@ -240,13 +230,9 @@ func (r *runner) stop(ctx context.Context) error {
 	close(r.hbStop)
 	<-r.hbDone
 	r.cancel(ErrStopping)
-	var errs []error
-	for _, svc := range r.crons {
-		if err := svc.Stop(ctx); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
+	r.cronCancel()
+	r.cronsDone.Wait()
+	return nil
 }
 
 // ticker sends on the returned channel every d on the Queue's clock, until stop is called.
@@ -393,7 +379,7 @@ func (r *runner) beat() {
 	until := now.Add(r.c.opt.Lease)
 	ctx, cancel := context.WithTimeout(r.vals, r.c.opt.Lease/3)
 	defer cancel()
-	rows, err := r.c.opt.DB.Query(ctx, r.c.q.heartbeat, until, ids, claims)
+	rows, err := r.c.db.Query(ctx, r.c.q.heartbeat, until, ids, claims)
 	var kept []uuid.UUID
 	if err == nil {
 		kept, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (uuid.UUID, error) {
@@ -475,7 +461,7 @@ func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, 
 		skip = [][16]byte{}
 	}
 	if !c.queuesMade.Load() {
-		if _, err := c.opt.DB.Exec(ctx, c.q.ensureQueues, c.queues); err != nil {
+		if _, err := c.db.Exec(ctx, c.q.ensureQueues, c.queues); err != nil {
 			return nil, token, fmt.Errorf("make the rows of the queues: %w", err)
 		}
 		c.queuesMade.Store(true)
@@ -492,7 +478,7 @@ func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, 
 	c.mu.Unlock()
 	scan := func(row pgx.CollectableRow) (Record, error) { return scanRecord(row) }
 	if len(limited) == 0 {
-		rows, err := c.opt.DB.Query(ctx, c.q.claim, now, now.Add(c.opt.Lease), token, queue, kinds, n, skip)
+		rows, err := c.db.Query(ctx, c.q.claim, now, now.Add(c.opt.Lease), token, queue, kinds, n, skip)
 		if err != nil {
 			return nil, token, err
 		}
@@ -502,7 +488,7 @@ func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, 
 	// A kind of this queue is limited per key: the lock first, in its own statement, so the claim's
 	// snapshot is taken after the claim before it has committed (specs/pgjobs-limit).
 	var recs []Record
-	err := pgx.BeginFunc(ctx, c.opt.DB, func(tx pgx.Tx) error {
+	err := pgx.BeginFunc(ctx, c.db, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, c.q.claimLock, "bites/pgjobs/claim/"+c.table+"/"+queue); err != nil {
 			return err
 		}
@@ -613,19 +599,19 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 	switch {
 	case err == nil:
 		out.State = StateCompleted
-		tag, werr = c.opt.DB.Exec(ctx, c.q.complete, id, claim, now)
+		tag, werr = c.db.Exec(ctx, c.q.complete, id, claim, now)
 	case stopping.Err() != nil && !failed:
 		out.State, out.Released, out.Next = StateAvailable, true, now
-		tag, werr = c.opt.DB.Exec(ctx, c.q.release, id, claim, now)
+		tag, werr = c.db.Exec(ctx, c.q.release, id, claim, now)
 	case snz != nil:
 		out.State, out.Snoozed, out.Next = StateAvailable, true, now.Add(snz.d)
-		tag, werr = c.opt.DB.Exec(ctx, c.q.snooze, id, claim, out.Next)
+		tag, werr = c.db.Exec(ctx, c.q.snooze, id, claim, out.Next)
 	case failed || rec.Attempt >= rec.MaxAttempts:
 		out.State = StateFailed
-		tag, werr = c.opt.DB.Exec(ctx, c.q.fail, id, claim, now, clean(err.Error()))
+		tag, werr = c.db.Exec(ctx, c.q.fail, id, claim, now, clean(err.Error()))
 	default:
 		out.State, out.Next = StateAvailable, now.Add(max(k.backoff(rec.Attempt), 0))
-		tag, werr = c.opt.DB.Exec(ctx, c.q.retry, id, claim, out.Next, clean(err.Error()))
+		tag, werr = c.db.Exec(ctx, c.q.retry, id, claim, out.Next, clean(err.Error()))
 	}
 	log := c.log().With("id", rec.ID.String(), "kind", rec.Kind, "queue", rec.Queue, "attempt", rec.Attempt)
 	switch {
@@ -635,7 +621,7 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 	case tag.RowsAffected() == 0:
 		var st string
 		var ours bool
-		if c.opt.DB.QueryRow(ctx, c.q.stateOwn, id, claim).Scan(&st, &ours) == nil {
+		if c.db.QueryRow(ctx, c.q.stateOwn, id, claim).Scan(&st, &ours) == nil {
 			out.State = State(st)
 		}
 		// Job.Complete keeps the claim on the row it completes, so a completed row that still
@@ -667,7 +653,7 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 func (c *Queue) rescue(ctx context.Context) (int, error) {
 	total := 0
 	for {
-		rows, err := c.opt.DB.Query(ctx, c.q.rescue, c.now())
+		rows, err := c.db.Query(ctx, c.q.rescue, c.now())
 		if err != nil {
 			return total, fmt.Errorf("pgjobs: rescue: %w", err)
 		}
@@ -703,7 +689,7 @@ func (c *Queue) Prune(ctx context.Context) (int, error) {
 		keep  time.Duration
 	}{{StateCompleted, c.opt.KeepCompleted}, {StateFailed, c.opt.KeepFailed}, {StateCancelled, c.opt.KeepFailed}} {
 		for {
-			tag, err := c.opt.DB.Exec(ctx, c.q.prune, string(p.state), now.Add(-p.keep))
+			tag, err := c.db.Exec(ctx, c.q.prune, string(p.state), now.Add(-p.keep))
 			if err != nil {
 				return total, fmt.Errorf("pgjobs: prune %s jobs: %w (%d deleted before it failed)", p.state, err, total)
 			}
@@ -785,7 +771,7 @@ func (c *Queue) kindNamesLocked() []string {
 func schemaBehind(c *Queue, err error) error {
 	var pe *pgconn.PgError
 	if errors.As(err, &pe) && (pe.Code == "42703" || pe.Code == "42P01") {
-		return fmt.Errorf("%w; the tables of %q may be at an older schema version than this pgjobs needs (%d): run pgmigrate.Run with Queue.Migrations() before the app starts", err, c.table, len(c.q.migrations))
+		return fmt.Errorf("%w; the tables of %q may be at an older schema version than this pgjobs needs (%d): give the Queue to app.Manage beside the pool, which migrates its tables when the app starts", err, c.table, len(c.q.migrations))
 	}
 	return err
 }

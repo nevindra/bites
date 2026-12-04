@@ -13,13 +13,16 @@
 // with Valkey as it does with Redis.
 //
 //	client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
-//	c := cache.New(cache.Options{Store: rediscache.New(rediscache.Options{Client: client})})
+//	store := rediscache.New(client)
+//	app.Manage(store) // optional: Check pings the server before the app accepts connections
+//	c := cache.New(cache.Options{Store: store})
 package rediscache
 
 import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -36,30 +39,45 @@ var _ cache.Store = (*Store)(nil)
 // Unix time (about 1.7e15) is exact.
 const maxExact = 1 << 53
 
-// Options are the settings of New.
-type Options struct {
-	// Client is the application's client. Required. It is any redis.UniversalClient: a
-	// *redis.Client for one server (Redis or Valkey), a Sentinel client from redis.NewFailoverClient,
-	// a *redis.ClusterClient or a *redis.Ring. The Store never closes it.
-	Client redis.UniversalClient
-}
-
 // Store implements cache.Store over Redis or Valkey. Make one with New; the zero value is not
 // usable. It is safe for concurrent use, and any number of instances may share a Redis. Keys are
 // written as the Cache gives them (its Prefix starts each), so a Redis shared with other
 // applications is kept apart by the Cache's Prefix, and a key can be read and deleted with redis-cli.
+// It is a Component with one facet, Check: given to app.Manage it pings the server at start, so a
+// wrong address stops the app before it serves instead of failing the first request that caches.
+// It has no tables to make and nothing to sweep, since Redis ends a key by itself.
 type Store struct {
 	c redis.UniversalClient
 }
 
-// New returns a Store; it connects nothing. It panics, naming the line that called it, when Client
-// is nil.
-func New(o Options) *Store {
-	if o.Client == nil {
+// New returns a Store over client, the application's: any redis.UniversalClient, a *redis.Client
+// for one server (Redis or Valkey), a Sentinel client from redis.NewFailoverClient, a
+// *redis.ClusterClient or a *redis.Ring. It connects nothing, and the Store never closes the
+// client. It panics, naming the line that called it, when client is nil.
+func New(client redis.UniversalClient) *Store {
+	if client == nil || nilPointer(client) {
 		_, file, line, _ := runtime.Caller(1)
-		panic(fmt.Sprintf("rediscache.New: Client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: \"localhost:6379\"})\n\tregistered at %s:%d", filepath.Base(file), line))
+		panic(fmt.Sprintf("rediscache.New: client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: \"localhost:6379\"})\n\tregistered at %s:%d", filepath.Base(file), line))
 	}
-	return &Store{c: o.Client}
+	return &Store{c: client}
+}
+
+// Name is how the log and the errors of the app call the Store: "rediscache".
+func (s *Store) Name() string { return "rediscache" }
+
+// Check pings the server and returns its error, naming the Store. The app calls it at start when
+// the Store is given to Manage.
+func (s *Store) Check(ctx context.Context) error {
+	if err := s.c.Ping(ctx).Err(); err != nil {
+		return fmt.Errorf("rediscache: the server does not answer a PING, so the cache cannot work: check the client's address and credentials: %w", err)
+	}
+	return nil
+}
+
+// nilPointer reports whether v is a nil pointer held in an interface, which is not == nil.
+func nilPointer(v any) bool {
+	r := reflect.ValueOf(v)
+	return r.Kind() == reflect.Pointer && r.IsNil()
 }
 
 // ARGV of the scripts: 1 now (microseconds), then each script's own.

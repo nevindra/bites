@@ -2,14 +2,12 @@ package pgjobs
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
-	"os"
-	"strings"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nevindra/bites/modules/pg"
+	"github.com/nevindra/bites/modules/pg/pgtest"
 )
 
 // ADR 0095, "A queue is paused and resumed", and specs/pgjobs-pause (ClaimLocksQueue): a claim that
@@ -36,25 +34,11 @@ func TestAClaimOfAQueueWhoseRowAPauseIsMakingWaitsForThePause(t *testing.T) {
 }
 
 // pauseWorld is a Queue on a table of its own with one job due.
-func pauseWorld(t *testing.T) (*Queue, *pgxpool.Pool) {
-	u := os.Getenv("BITES_PG_URL")
-	if u == "" {
-		t.Skip("BITES_PG_URL names no Postgres, so this test that needs one is skipped")
-	}
+func pauseWorld(t *testing.T) (*Queue, *pg.Pool) {
 	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, u)
-	if err != nil {
-		t.Fatal(err)
-	}
-	table := fmt.Sprintf("t_jobs_pause_%d_%s", os.Getpid(), strings.ToLower(t.Name()[len(t.Name())-12:]))
-	t.Cleanup(func() {
-		dropForTest(pool, table)
-		pool.Close()
-	})
-	c := New(Options{DB: pool, Table: table, Log: slog.New(slog.DiscardHandler)})
-	if err := applyForTest(ctx, pool, c.Migrations()); err != nil {
-		t.Fatal(err)
-	}
+	pool := pgtest.Open(t)
+	c := NewWith(pool, Options{Log: slog.New(slog.DiscardHandler)})
+	pgtest.Migrate(t, pool, c.Migrations())
 	k := c.Kind("k", func(context.Context, Job[struct{}]) error { return nil })
 	if _, err := k.Enqueue(ctx, pool, struct{}{}); err != nil {
 		t.Fatal(err)
@@ -64,7 +48,7 @@ func pauseWorld(t *testing.T) (*Queue, *pgxpool.Pool) {
 
 // claimMeetsPause holds a Pause uncommitted, runs Work beside it, and asserts that Work waits for
 // the Pause and, once it has committed, claims nothing.
-func claimMeetsPause(t *testing.T, c *Queue, pool *pgxpool.Pool) {
+func claimMeetsPause(t *testing.T, c *Queue, pool *pg.Pool) {
 	ctx := context.Background()
 	tx, err := pool.Begin(ctx)
 	if err != nil {

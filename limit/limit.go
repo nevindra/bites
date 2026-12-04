@@ -7,7 +7,7 @@
 //	perIP := limit.NewRate(limit.RateOptions{Name: "api", Limit: 100, Period: time.Minute})
 //	reports := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 8})
 //	app.Use(perIP)
-//	app.Get("/reports/{id}", getReport, bites.Use(reports))
+//	app.Public().Get("/reports/{id}", getReport, bites.Use(reports))
 //
 // One limiter given to several scopes is one limit they share; a limiter for each scope is a
 // limit for each. Two different limiters of one kind that the app is given (with Use on the app,

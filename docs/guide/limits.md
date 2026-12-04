@@ -153,13 +153,13 @@ s := reports.Stats()
 slog.Info("reports", "running", s.Running, "waiting", s.Waiting, "shed", s.ShedFull+s.ShedWait)
 ```
 
-**A request that leaves gives its place back.** When the client disconnects while its request waits, or a [`Timeout`](./first-party-middleware.md#cutting-off-a-slow-handler) outside the limiter passes, the request leaves the backlog and takes no slot; it is not counted as shed. A handler that panics or returns an error releases its slot. When [Shutdown](./deploying.md) begins (after `Options.ShutdownDelay` has served for its length), the requests waiting are refused at once with a 503 and `Retry-After` so their clients retry elsewhere, and the ones running finish.
+**A request that leaves gives its place back.** When the client disconnects while its request waits, or a [`bites.Timeout`](./first-party-middleware.md#cutting-off-a-slow-handler) given before the limiter in the route's options passes, the request leaves the backlog and takes no slot; it is not counted as shed. A handler that panics or returns an error releases its slot. When [Shutdown](./deploying.md) begins (after `Options.ShutdownDelay` has served for its length), the requests waiting are refused at once with a 503 and `Retry-After` so their clients retry elsewhere, and the ones running finish.
 
 **What it does not count.** A `Stream` or `Events` that a handler returns runs after the middleware has returned, so the limit bounds the time to produce it and not its life. The limit is by request, not by cost, and not by client. A limiter belongs to one app. An `Upload` route may carry both this and [`MaxInFlight`](../reference/input.md#maxinflight): `MaxInFlight` refuses at once, before `100 Continue`, so the client never sends the body, and this one bounds the handler's work.
 
 ## Timeouts
 
-**Four timeouts bound a connection, and none of them is the time a handler may take.** A handler's own deadline is [`Timeout`](./first-party-middleware.md#cutting-off-a-slow-handler), a middleware you add to the routes that need it.
+**Four timeouts bound a connection, and none of them is the time a handler may take.** A handler's own deadline is [`bites.Timeout(d)`](./first-party-middleware.md#cutting-off-a-slow-handler), a route option you give to the routes that need it.
 
 - `HeadTimeout` is the time to read a request head. It bounds a client that opens a connection and trickles bytes.
 - `BodyTimeout` is the time to read a body, per route.

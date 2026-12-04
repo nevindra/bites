@@ -6,6 +6,8 @@ go 1.27
 // (ADR 0096).
 replace github.com/nevindra/bites => ..
 
+replace github.com/nevindra/bites/modules/pg => ../modules/pg
+
 replace github.com/nevindra/bites/modules/pgjobs => ../modules/pgjobs
 
 replace github.com/nevindra/bites/modules/pgnotify => ../modules/pgnotify
@@ -13,6 +15,7 @@ replace github.com/nevindra/bites/modules/pgnotify => ../modules/pgnotify
 require (
 	github.com/jackc/pgx/v5 v5.10.0
 	github.com/nevindra/bites v0.0.0-20261203113421-b7f574aaf6e6
+	github.com/nevindra/bites/modules/pg v0.0.0-00010101000000-000000000000
 	github.com/nevindra/bites/modules/pgjobs v0.0.0-00010101000000-000000000000
 	github.com/nevindra/bites/modules/pgmigrate v0.0.0-00010101000000-000000000000
 )

@@ -141,10 +141,10 @@ StaleFor lets `Remember` serve a value that has outlived its `ttl` for up to `d`
 ### `cache.Exclusive`
 
 ```go
-func Exclusive(wait time.Duration) RememberOption
+func Exclusive() RememberOption
 ```
 
-Exclusive makes a miss run the function on one instance at a time across every instance that shares the Store, not only once per process. The run takes a lock on the key in the Store (apart from `Cache.Lock` of the same name) for `ComputeTimeout`, runs the function and stores its value, and gives the lock back. An instance that finds the lock held never runs the function: it reads the Store, every 10 ms growing to 250 ms, for up to `wait` (real time), and returns the value once it is there, or takes the lock itself when the holder gave it back without a value (its function failed). When `wait` ends with neither, `Remember` returns an error that satisfies `errors.Is(err, ErrLocked)`: `cache: the value of "k" is being computed on another instance (Exclusive) and was not stored before the wait of 100ms ended, so the function was not run here: give Exclusive a longer wait`. Zero looks once. A negative `wait` is an error: `Exclusive's wait is -1s: give how long to wait for another instance's value, or zero to look once`.
+Exclusive makes a miss run the function on one instance at a time across every instance that shares the Store, not only once per process. The run takes a lock on the key in the Store (apart from `Cache.Lock` of the same name) for `ComputeTimeout`, runs the function and stores its value, and gives the lock back. An instance that finds the lock held never runs the function: it reads the Store, every 10 ms growing to 250 ms, and returns the value once it is there, or takes the lock itself when the holder gave it back without a value (its function failed) or its lock ended. The wait is the context's, as for `Cache.Lock` and for any `Remember`: a caller whose `ctx` ends first gets the `ctx`'s error and the function has not run on its account. The run itself, which no caller can cancel, is bounded at twice `ComputeTimeout` (up to `ComputeTimeout` for the holder's lock to end, and up to `ComputeTimeout` for its own run), so a holder that never lets go cannot keep it polling; a run that ends at that bound returns an error that satisfies both `errors.Is(err, ErrLocked)` and `errors.Is(err, context.DeadlineExceeded)`.
 
 It costs a round trip to the Store for the lock on every miss. The function's context ends no later than the lock, so a function that returns when its context ends never runs beside another instance's; one that ignores its context may, and the release then logs at Warn that the lock was lost. The lock is the one of the spec `specs/cache-lock`, and the waiting is held by `cachetest.TestLock`.
 
@@ -167,12 +167,20 @@ Increment adds `delta` (negative to decrement) to the counter under `key` and re
 ### `cache.Cache.Lock`
 
 ```go
-func (c *Cache) Lock(ctx context.Context, key string, ttl, wait time.Duration) (*Lock, error)
+func (c *Cache) Lock(ctx context.Context, key string, ttl time.Duration) (*Lock, error)
 ```
 
-Lock acquires the lock named `key` for `ttl` and returns it, or an error that satisfies `errors.Is(err, ErrLocked)` when another holder has it for the whole of `wait`. One holder at a time has a lock across every instance that shares the Store: the acquisition is one atomic `Add` of a random token, and `Extend` and `Release` change the lock only while it still holds that token ([spec](../../specs/cache-lock/README.md)).
+Lock acquires the lock named `key` for `ttl` and returns it, waiting until it holds it or `ctx` ends: shape of `sync.Mutex.Lock`. One holder at a time has a lock across every instance that shares the Store: the acquisition is one atomic `Add` of a random token, and `Extend` and `Release` change the lock only while it still holds that token ([spec](../../specs/cache-lock/README.md)). While another holder has it, `Lock` tries again every 10 ms growing to 250 ms, in real time; whether the holder's lock has ended is judged by the Store on the app's clock (`bites.Now(ctx)`), so a test that moves a `bitetest.Clock` past the holder's `ttl` lets the waiting `Lock` take the lock. When `ctx` ends first the error wraps both `ErrLocked` and the `ctx`'s error, so `errors.Is` finds either. A `ctx` with no deadline waits for as long as the holder does: give one to bound the wait, or use `TryLock`.
 
-`wait` is required, in real time: zero tries once and gives up; a positive wait polls, every 10 ms growing to 250 ms, until the lock is free, the wait is over or `ctx` ends (then its error, not `ErrLocked`). `ttl` is how long the lock holds if its holder never releases: a lock whose work takes longer is taken by the next caller while the work still runs, and `Extend` and `Release` then return `ErrLockLost`, so make `ttl` longer than the longest the work can take, or call `Extend` before it ends. A negative `wait` and a `ttl` that is not positive are errors. A lock is a name apart from the values: `Lock("user:42")` never reads as `Get("user:42")`, and apart from the lock of a `Remember` with `Exclusive` of the same key.
+`ttl` is how long the lock holds if its holder never releases: a lock whose work takes longer is taken by the next caller while the work still runs, and `Extend` and `Release` then return `ErrLockLost`, so make `ttl` longer than the longest the work can take, or call `Extend` before it ends. A `ttl` that is not positive is an error. A lock is a name apart from the values: `Lock("user:42")` never reads as `Get("user:42")`, and apart from the lock of a `Remember` with `Exclusive` of the same key.
+
+### `cache.Cache.TryLock`
+
+```go
+func (c *Cache) TryLock(ctx context.Context, key string, ttl time.Duration) (*Lock, error)
+```
+
+TryLock acquires the lock named `key` for `ttl` if no other holder has it, and otherwise returns at once an error that satisfies `errors.Is(err, ErrLocked)`: `cache: lock "k" is held by another holder; TryLock tried once and does not wait (Lock waits until its ctx ends)`. Shape of `sync.Mutex.TryLock`. Use it for work that runs on one instance only and is skipped by the others. The lock, `ttl` and the namespace are those of `Lock`.
 
 ### `cache.Lock`
 
@@ -212,7 +220,7 @@ Release gives the lock back. It removes the lock only while the Store still hold
 var ErrLocked = errors.New("cache: the lock is held by another holder")
 ```
 
-ErrLocked is the error, found with `errors.Is`, of a `Lock` that could not be acquired: another holder has it and the wait ended. The message says the key and how long it waited.
+ErrLocked is the error, found with `errors.Is`, of a lock that could not be acquired: `TryLock` found another holder, or the `ctx` of a `Lock` ended while another holder had it (the error is then the `ctx`'s too). The message says the key.
 
 ### `cache.ErrLockLost`
 
@@ -330,7 +338,7 @@ TestStore checks a `cache.Store` against the contract of its doc comment, one su
 func TestLock(t *testing.T, newStore func(t *testing.T) cache.Store)
 ```
 
-TestLock holds a Store to the rule of the spec `specs/cache-lock` through `Cache.Lock`: at most one instance inside its lease on a moving clock with the holder extending at random, a `Release` that never removes and an `Extend` that never extends another holder's lock, an `Extend` after the ttl that never brings the lock back, `ErrLockLost` for a lock that ended, a waiting `Lock` that takes the lock once it is free, and a `Remember` with `Exclusive` that runs its function on one of three instances.
+TestLock holds a Store to the rule of the spec `specs/cache-lock` through `Cache.TryLock` and `Cache.Lock`: at most one instance inside its lease on a moving clock with the holder extending at random, a `Release` that never removes and an `Extend` that never extends another holder's lock, an `Extend` after the ttl that never brings the lock back, `ErrLockLost` for a lock that ended, a `Lock` that takes the lock once it is free and gives up with `ErrLocked` and its `ctx`'s error when its `ctx` ends, and a `Remember` with `Exclusive` that runs its function on one of three instances.
 
 ### `cachetest.Context`
 

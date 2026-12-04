@@ -11,11 +11,12 @@
 **A name is its subject under a prefix.** A key `7` of a family whose prefix is `room.` is the name `room.7`, which under the default `Prefix` is the subject `bites.room.7`, unchanged, so `nats sub "bites.>"` shows the traffic. One subscription to `Prefix.>` carries every name of an instance, and a name nothing listens to is dropped on arrival, so a key that starts listening hears the next message with no round trip to wait for.
 
 ```go
-broker := natsbroker.New(natsbroker.Options{URL: "nats://127.0.0.1:4222", Prefix: "myapp"})
-go broker.Run(ctx)
-defer broker.Close()
+broker := natsbroker.New(natsbroker.Options{URL: cfg.NatsURL, Prefix: "myapp"}) // URL is a bites.Secret
 rooms := realtime.NewTopics[Frame]("room.", broker, realtime.TopicsOptions[Frame]{})
+app.Manage(broker) // runs the broker before the app listens, feeds /readyz with its Ready, closes it after the drain
 ```
+
+A Broker is a [Component](./app.md#appmanage): `Run`, `Ready` and `Close` are found by `app.Manage`, so there is no `go broker.Run(ctx)` and no readiness callback to write ([ADR 0094](../adr/0094-a-nats-broker-is-a-module-with-at-most-once-delivery-and-a-name-is-its-subject.md)). It has no `Listening` and no `OnState`: `Ready` is the one word for "the connection is live and the subscription is made", which `/readyz` and a Topics both read.
 
 ### `natsbroker.New`
 
@@ -23,17 +24,16 @@ rooms := realtime.NewTopics[Frame]("room.", broker, realtime.TopicsOptions[Frame
 func New(o Options) *Broker
 ```
 
-New returns a Broker and connects nothing until `Run`. It panics, `natsbroker.New: <reason>` and `registered at file.go:N` on the next line, when `URL` is empty, has no scheme or one other than `nats`, `tls`, `ws` and `wss`, or has no host; when `Prefix` is over 64 bytes, has a wildcard (`*`, `>`), a space or control character, an empty part, a leading `$`, or is `_INBOX` or begins with `_INBOX.`; when a duration is negative; or when `MaxBackoff` is below `MinBackoff`.
+New returns a Broker and connects nothing until `Run`. It panics, `natsbroker.New: <reason>` and `registered at file.go:N` on the next line, when `URL` is empty, or an entry of it has no scheme or one other than `nats`, `tls`, `ws` and `wss`, or has no host (the message names the entry by its place and never repeats the URL, which can hold a user, a password or a token); when `Prefix` is over 64 bytes, has a wildcard (`*`, `>`), a space or control character, an empty part, a leading `$`, or is `_INBOX` or begins with `_INBOX.`; when a duration is negative; or when `MaxBackoff` is below `MinBackoff`.
 
 ### `natsbroker.Options`
 
 ```go
 type Options struct {
-	URL            string
+	URL            bites.Secret
 	Prefix         string
 	ConnectOptions []nats.Option
 	Log            *slog.Logger
-	OnState        func(listening bool)
 	MinBackoff     time.Duration
 	MaxBackoff     time.Duration
 	PublishTimeout time.Duration
@@ -41,7 +41,7 @@ type Options struct {
 }
 ```
 
-`URL` is the NATS server, such as `nats://127.0.0.1:4222`, or several servers of a cluster separated by commas; user and password or a token in the URL are read by the client. It is required. `Prefix` is put before every name to make the subject, `Prefix + "." + name`: instances that share names use the same one, applications that share a server use different ones, so a subject permission `bites.>` fits one application. Empty means `bites`. `ConnectOptions` are `nats.Option`s applied before the Broker's own, for what the Broker does not decide: TLS (`nats.RootCAs`, `nats.ClientCert`), credentials (`nats.UserCredentials`, `nats.Nkey`, `nats.UserInfo`, `nats.Token`) and `nats.Name`. The Broker sets reconnection (forever, with `MinBackoff` and `MaxBackoff`), publish buffering (off), echo (on, so it hears its own publishes), the ping interval and every handler after yours, so an option of yours for those is replaced. `Log` is `slog.Default()` when nil. `OnState` is called when the connection becomes live (true) and when it is lost (false), on a goroutine of the NATS client, one call at a time and in order: it is how an application fails its readiness, `app.SetReady`, while it cannot hear; it must not block. The reconnect pause starts at `MinBackoff` (100 ms), doubles on each failed attempt up to `MaxBackoff` (10 s) and has 20% jitter. `PublishTimeout` (5 s) bounds one Publish, the round trip that confirms the server has the message. `KeepAlive` (30 s) is how often an idle connection is pinged, so one dropped without a reset is found in at most three periods.
+`URL` is the NATS server, such as `nats://127.0.0.1:4222`, or several servers of a cluster separated by commas; user and password or a token in the URL are read by the client, so it is a [`bites.Secret`](./security.md#secret), which never prints: read it with `config.Load` into a `bites.Secret` field, or wrap a string with `bites.NewSecret`. It is required. `Prefix` is put before every name to make the subject, `Prefix + "." + name`: instances that share names use the same one, applications that share a server use different ones, so a subject permission `bites.>` fits one application. Empty means `bites`. `ConnectOptions` are `nats.Option`s applied before the Broker's own, for what the Broker does not decide: TLS (`nats.RootCAs`, `nats.ClientCert`), credentials (`nats.UserCredentials`, `nats.Nkey`, `nats.UserInfo`, `nats.Token`) and `nats.Name`. The Broker sets reconnection (forever, with `MinBackoff` and `MaxBackoff`), publish buffering (off), echo (on, so it hears its own publishes), the ping interval and every handler after yours, so an option of yours for those is replaced. `Log` is `slog.Default()` when nil. The reconnect pause starts at `MinBackoff` (100 ms), doubles on each failed attempt up to `MaxBackoff` (10 s) and has 20% jitter. `PublishTimeout` (5 s) bounds one Publish, the round trip that confirms the server has the message. `KeepAlive` (30 s) is how often an idle connection is pinged, so one dropped without a reset is found in at most three periods.
 
 ### `natsbroker.Broker`
 
@@ -57,7 +57,7 @@ Broker implements [`realtime.Broker`](./realtime.md#realtimebroker). Make one wi
 func (b *Broker) Run(ctx context.Context) error
 ```
 
-Run connects to NATS and keeps the connection until `ctx` is done or `Close` is called, and then returns nil. A server that cannot be reached, at the start or later, is retried forever; each failure is logged at Warn with the error, the attempt and `retry_in`, each connection at Info. `Run` does not wait for the first connection: a program that must not serve before it hears waits for `Listening` or fails its readiness from `OnState`. When the connection is live again after it dropped, the subscriptions that were live, and those made while it was down or before the first connection, are told through their `gap` once. `Run` returns an error when called twice, when `ConnectOptions` are invalid, and when the client gives up for good; `ErrClosed` when called after `Close`. Run it on its own goroutine; under a lifecycle Service it is `Start: go broker.Run(ctx)` and `Stop: broker.Close` ([ADR 0081](../adr/0081-a-topic-reaches-other-instances-through-a-broker-and-postgres-is-a-module.md)).
+Run connects to NATS and keeps the connection until `ctx` is done or `Close` is called, and then returns nil. A server that cannot be reached, at the start or later, is retried forever; each failure is logged at Warn with the error, the attempt and `retry_in`, each connection at Info. `Run` does not wait for the first connection: `Ready` is false until it is live, and `app.Manage` answers `/readyz` 503 meanwhile. When the connection is live again after it dropped, the subscriptions that were live, and those made while it was down or before the first connection, are told through their `gap` once. `Run` returns an error when called twice, when `ConnectOptions` are invalid, and when the client gives up for good; `ErrClosed` when called after `Close`. Run it on its own goroutine; under a lifecycle Service it is `Start: go broker.Run(ctx)` and `Stop: broker.Close` ([ADR 0081](../adr/0081-a-topic-reaches-other-instances-through-a-broker-and-postgres-is-a-module.md)).
 
 ### `natsbroker.Broker.Close`
 
@@ -67,13 +67,13 @@ func (b *Broker) Close() error
 
 Close stops `Run`, waits for it to return and closes the connection, and ends every subscription (each one's `Fail` is called with `ErrClosed`). `Publish` returns `ErrClosed` afterwards and `Subscribe` ends its subscription with `Fail`. Safe to call more than once; it returns nil.
 
-### `natsbroker.Broker.Listening`
+### `natsbroker.Broker.Ready`
 
 ```go
-func (b *Broker) Listening() bool
+func (b *Broker) Ready() bool
 ```
 
-Listening reports whether the connection to a NATS server is live and the subscription to the prefix is made.
+Ready reports whether the connection to a NATS server is live and the subscription to the prefix is made: false before `Run` has connected and while the client reconnects. It makes the Broker a `bites.Readier`, so `app.Manage` fails `/readyz` with a 503 while this instance cannot hear, and a Topics asks it to tell [`ErrBrokerDown`](./realtime.md#realtimeerrbrokerdown) from another failure of a `Publish`. It reads a flag and does no I/O.
 
 ### `natsbroker.Broker.Publish`
 

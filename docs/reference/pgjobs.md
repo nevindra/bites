@@ -4,13 +4,13 @@
 
 **Guide:** [Background jobs](../guide/background-jobs.md) · **Design:** [The engine](../design/engine.md)
 
-`github.com/nevindra/bites/modules/pgjobs` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/jackc/pgx/v5` at v5.10.0 and on no other module: its `Notify` is an interface ([`pgjobs.Notifier`](#pgjobsnotifier)) that `modules/pgnotify`'s Broker satisfies, and its `DB` is one ([`pgjobs.DB`](#pgjobsdb)) that a pool and a `pg.DB` satisfy. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/pgjobs && go test ./...`, and the tests that need a database run when `BITES_PG_URL` names one and are skipped, with a message naming it, otherwise. The decision is [ADR 0095](../adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md).
+`github.com/nevindra/bites/modules/pgjobs` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/jackc/pgx/v5` at v5.10.0 and on [`modules/pg`](./pg.md), whose `pg.DB` is what the Queue runs its statements on and whose `*pg.Pool` is the Component that migrates its tables; its `Notify` is an interface ([`pgjobs.Notifier`](#pgjobsnotifier)) that `modules/pgnotify`'s Broker satisfies, and the module imports neither. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/pgjobs && go test ./...`, and the tests that need a database run when `BITES_PG_URL` names one and are skipped, with a message naming it, otherwise. The decision is [ADR 0095](../adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md).
 
 ```go
-jobs := pgjobs.New(pgjobs.Options{DB: pool, Notify: broker})
-if err := pgmigrate.Run(ctx, pool, jobs.Migrations()); err != nil { /* before the app starts */ }
+pool := pg.Open(url, pg.Options{})
+jobs := pgjobs.NewWith(pool, pgjobs.Options{Notify: broker}) // pgjobs.New(pool) for the defaults
 welcome := jobs.Kind("welcome-mail", sendWelcome)
-app.Manage(jobs.Worker())
+app.Manage(pool, jobs, jobs.Worker()) // the pool migrates the Queue's tables at start; a process that only enqueues leaves the Worker out
 
 // in a handler, in the transaction that creates the user:
 _, err = welcome.Enqueue(ctx, tx, Welcome{UserID: id})
@@ -20,7 +20,7 @@ _, err = welcome.Enqueue(ctx, tx, Welcome{UserID: id})
 
 **The Postgres floor** is the oldest version the community supports, as for pgx (15 when this was written). The SQL uses nothing newer than Postgres 9.5; the module is tested on 18.7. Ids are `uuid.UUID` (the standard library's) of version 7 made in Go on the Queue's clock, to a 244 ns fraction of a millisecond and 62 random bits, so they sort by enqueue time and, within one process, in the order made; not `uuidv7()`, which needs 18. A route takes one as a path parameter and `uuid.Parse` reads one.
 
-The tables are made and moved by the versions of `Migrations`, which [`pgmigrate.Run`](./pgmigrate.md#pgmigraterun) applies and records in `bites_migrations`. Version 1, for the default name:
+The tables are made and moved by the versions of `Migrations`, which the app applies at start when the Queue and the `*pg.Pool` are given to `Manage` ([`pg.Pool.Migrate`](./pg.md)), recording them in `bites_migrations`; a tool outside an app runs the set with [`pgmigrate.Run`](./pgmigrate.md#pgmigraterun). Version 1, for the default name:
 
 ```sql
 CREATE TABLE IF NOT EXISTS "bites_jobs" (
@@ -62,8 +62,8 @@ CREATE TABLE IF NOT EXISTS "bites_jobs_queues" (
 	reason    text,
 	CHECK ((paused_at IS NULL) = (reason IS NULL))
 );
-ALTER TABLE "bites_jobs" ADD COLUMN IF NOT EXISTS concurrency_key text;
-CREATE INDEX IF NOT EXISTS "bites_jobs_concurrency_idx" ON "bites_jobs" (kind, concurrency_key) WHERE state = 'running' AND concurrency_key IS NOT NULL;
+ALTER TABLE "bites_jobs" ADD COLUMN IF NOT EXISTS limit_key text;
+CREATE INDEX IF NOT EXISTS "bites_jobs_limit_idx" ON "bites_jobs" (kind, limit_key) WHERE state = 'running' AND limit_key IS NOT NULL;
 ```
 
 The indexes are partial on the live states, so the claim stays an index scan however many completed jobs the table keeps: on 1,000,000 completed and 1,000 available jobs a claim of ten read 16 buffers in 0.18 to 0.24 ms ([ADR 0095](../adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md)). An application may read the table with its own SQL (a page that shows the jobs of a File, by `args->>'file_id'`) and add its own indexes; it changes the rows only through the Queue.
@@ -71,14 +71,15 @@ The indexes are partial on the live states, so the claim stays an index scan how
 ### `pgjobs.New`
 
 ```go
-func New(o Options) *Queue
+func New(db pg.DB) *Queue
+func NewWith(db pg.DB, o Options) *Queue
 ```
 
-New returns a Queue and connects nothing. It panics, `pgjobs.New: <reason>` and `registered at file.go:N` on the next line, for each row of this table:
+New returns a Queue on `db` with the defaults of [`pgjobs.Options`](#pgjobsoptions); NewWith takes the knobs. Neither connects anything: the tables are made and checked at start, when the Queue is given to `app.Manage` beside the pool. `db` is the application's pool (a `*pg.Pool`), or anything with the four methods of [`pg.DB`](./pg.md); it is never closed by the Queue. The Queue claims jobs, records attempts and runs its housekeeping on it from several goroutines and begins its own transactions, so give a pool and not a single transaction. Both panic, `pgjobs.New: <reason>` and `registered at file.go:N` on the next line, for each row of this table:
 
 | Mistake | Message begins |
 |---|---|
-| `DB` is nil, or a nil pointer such as `(*pgxpool.Pool)(nil)` | `DB is nil: give the application's pool` |
+| `db` is nil, or a nil pointer such as `(*pg.Pool)(nil)` | `db is nil: give the application's pool` |
 | `Table` is not letters, digits and underscore, starts with a digit, or is over 40 bytes | `Table "<name>" is not a plain identifier` |
 | a queue name is not a plain name | `queue "<name>" is not a plain name` |
 | a queue runs fewer than one job at once | `queue "<name>" runs 0 jobs at once: give at least 1` |
@@ -91,7 +92,6 @@ New returns a Queue and connects nothing. It panics, `pgjobs.New: <reason>` and 
 
 ```go
 type Options struct {
-	DB            DB
 	Table         string
 	Queues        map[string]int
 	Notify        Notifier
@@ -101,24 +101,12 @@ type Options struct {
 	KeepCompleted time.Duration
 	KeepFailed    time.Duration
 	Observers     []Observer
+	StopWait      time.Duration
 	Log           *slog.Logger
 }
 ```
 
-`DB` is the application's pool, or anything with its four methods ([`pgjobs.DB`](#pgjobsdb)); required, and never closed by the Queue. `Table` is the jobs table, `bites_jobs` when empty, and the periodic jobs use the same name with `_periodic`. `Queues` names each queue and how many of its jobs one instance runs at once; empty is `{"default": 10}`; a kind's queue and an enqueue's must be one of them. `Notify` is a [`pgjobs.Notifier`](#pgjobsnotifier), which a `*pgnotify.Broker` the application runs satisfies: Enqueue sends a wake-up in the caller's transaction and the Service hears it, so a job starts as soon as it commits; nil leaves the workers to poll. If the Notifier ends the subscription for good (`Fail`), the Service logs it at Error and goes on polling. `Clock` is the one clock every time of the Queue is read on (run times, leases, back-offs, periods, retentions) and its timers run on; give the test's `bitetest.Clock`, nil is the real clock. With the Service running on a test clock, an `Advance` past `Lease` while a job runs takes the job back, as a dead instance's would be, so such a test gives a longer `Lease` or runs its jobs with `Work`. `PollEvery` (one second) is how often the Service claims without a notification, takes back expired leases and enqueues due periods. `Lease` (30 s) is how long a claim holds a job without a heartbeat; the Service extends it every third. `KeepCompleted` (24 hours) and `KeepFailed` (7 days, for failed and cancelled jobs) are the retentions `Prune` applies. `Observers` see each attempt. `Log` receives the Queue's lines; nil is the app's logger once the Service started, else `slog.Default()`.
-
-### `pgjobs.DB`
-
-```go
-type DB interface {
-	Begin(ctx context.Context) (pgx.Tx, error)
-	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-}
-```
-
-DB is where the Queue runs its statements: the four methods of a pgx pool, declared here so that pgjobs imports neither `pgxpool` for the field nor `modules/pg`. A `*pgxpool.Pool` and a `pg.DB` satisfy it, and so does a wrapper such as an observed pool. The Queue runs statements from several goroutines and begins its own transactions, so give a pool and not a single `pgx.Tx` or `*pgx.Conn`, which cannot run the Service's workers at once.
+`Table` is the jobs table, `bites_jobs` when empty, and the periodic jobs use the same name with `_periodic`. `Queues` names each queue and how many of its jobs one instance runs at once; empty is `{"default": 10}`; a kind's queue and an enqueue's must be one of them. `Notify` is a [`pgjobs.Notifier`](#pgjobsnotifier), which a `*pgnotify.Broker` the application runs satisfies: Enqueue sends a wake-up in the caller's transaction and the Worker hears it, so a job starts as soon as it commits; nil leaves the workers to poll. If the Notifier ends the subscription for good (`Fail`), the Worker logs it at Error and goes on polling. `Clock` is the one clock every time of the Queue is read on (run times, leases, back-offs, periods, retentions) and its timers run on; give the test's `bitetest.Clock`, nil is the real clock. With the Worker running on a test clock, an `Advance` past `Lease` while a job runs takes the job back, as a dead instance's would be, so such a test gives a longer `Lease` or runs its jobs with `Work`. `PollEvery` (one second) is how often the Worker claims without a notification, takes back expired leases and enqueues due periods. `Lease` (30 s) is how long a claim holds a job without a heartbeat; the Worker extends it every third. `KeepCompleted` (24 hours) and `KeepFailed` (7 days, for failed and cancelled jobs) are the retentions `Prune` applies. `Observers` see each attempt. `StopWait` (20 seconds, [`pgjobs.DefaultStopWait`](#pgjobsdefaultstopwait)) is how long the Worker lets running jobs finish once the app stops it before it cancels them with `ErrStopping`; it and the second the Worker allows after cancelling must stay under the app's `ComponentTimeout` (30 seconds) or the app abandons the Worker with its jobs held to their lease; negative is refused. `Log` receives the Queue's lines; nil is the app's logger once the Worker started, else `slog.Default()`.
 
 ### `pgjobs.Notifier`
 
@@ -131,7 +119,7 @@ type Notifier interface {
 }
 ```
 
-Notifier is what `Options.Notify` needs of a broker: send a notification in the caller's transaction, which Postgres delivers when it commits, and hear the notifications of a name. A `*pgnotify.Broker` satisfies it (pgnotify's tests hold the method set), and pgjobs does not import it, so a breaking change to pgnotify does not need a pgjobs tag. `modules/natsbroker` is not a Notifier: NATS cannot send in a Postgres transaction, so the compiler refuses it and the workers poll. The `tx` parameter is the interface written out, because a named interface in a method signature is a different type from the one another package declares; `pgnotify.Execer` is an alias for the same reason. The Service answers `Gap` by looking for due jobs and `Fail` by logging at Error.
+Notifier is what `Options.Notify` needs of a broker: send a notification in the caller's transaction, which Postgres delivers when it commits, and hear the notifications of a name. A `*pgnotify.Broker` satisfies it (pgnotify's tests hold the method set), and pgjobs does not import it, so a breaking change to pgnotify does not need a pgjobs tag. `modules/natsbroker` is not a Notifier: NATS cannot send in a Postgres transaction, so the compiler refuses it and the workers poll. The `tx` parameter is the interface written out, because a named interface in a method signature is a different type from the one another package declares; `pgnotify.Execer` is an alias for the same reason. The Worker answers `Gap` by looking for due jobs and `Fail` by logging at Error.
 
 ### `pgjobs.Queue`
 
@@ -139,7 +127,7 @@ Notifier is what `Options.Notify` needs of a broker: send a notification in the 
 type Queue struct { /* unexported */ }
 ```
 
-Queue is the job queue of one application on one table: its kinds, Enqueue, the Worker, `Work`, and what an operator page reads and changes. Make one with `New`; the zero value is not usable. Safe for concurrent use; any number of instances may share a table.
+Queue is the job queue of one application on one table: its kinds, Enqueue, its Worker, `Work`, and what an operator page reads and changes. It is a Component with `Migrations`, `Check` and `Name`: give it to `app.Manage` beside the pool. Make one with `New` or `NewWith`; the zero value is not usable. Safe for concurrent use; any number of instances may share a table.
 
 ### `pgjobs.Queue.Migrations`
 
@@ -147,15 +135,42 @@ Queue is the job queue of one application on one table: its kinds, Enqueue, the 
 func (c *Queue) Migrations() migrate.Set
 ```
 
-Migrations is the schema of the Queue's tables as the [`migrate.Set`](./migrate.md#migrateset) named `pgjobs/<table>`: version 1 the jobs table, its indexes and the periodic table (with `IF NOT EXISTS`, so a table made before versions existed is taken up), version 2 the table of queues (`Pause`), version 3 the limit key. Versions 2 and 3 run again on tables they already changed. Run it with [`pgmigrate.Run`](./pgmigrate.md#pgmigraterun) before the app starts. The Service's `Start` refuses tables behind it with `pgjobs: the tables of set "pgjobs/bites_jobs" are at version 1 and this code needs version 3: run pgmigrate.Run with this set before the app starts, which applies versions 2 to 3`; `Enqueue` and `Work` add that advice to an error of Postgres naming a column or table the tables lack. A release adds a version and never changes a released one ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)).
+Migrations is the schema of the Queue's tables as the [`migrate.Set`](./migrate.md#migrateset) named `pgjobs/<table>`: version 1 the jobs table, its indexes and the periodic table (with `IF NOT EXISTS`, so a table made before versions existed is taken up), version 2 the table of queues (`Pause`), version 3 the limit key. Versions 2 and 3 run again on tables they already changed. The app applies it at start when the Queue is given to `Manage` beside the pool; `Enqueue` and `Work` add that advice to an error of Postgres naming a column or table the tables lack. A release adds a version and never changes a released one ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)).
+
+### `pgjobs.Queue.Check`
+
+```go
+func (c *Queue) Check(ctx context.Context) error
+```
+
+Check is the Queue's start-up check, which the app runs after it has run the migrations: it refuses tables behind `Migrations` with `pgjobs: the tables of set "pgjobs/bites_jobs" are at version 1 and this code needs version 3: give the set to app.Manage beside the pg.Pool, which applies versions 2 to 3 when the app starts (a tool runs pgmigrate.Run with it)`, logs tables ahead of this pgjobs at Info (a rolling deploy), and logs each paused queue at Warn with its reason, so the start-up log says why jobs wait.
+
+### `pgjobs.Queue.Name`
+
+```go
+func (c *Queue) Name() string
+```
+
+Name is how the app's log and errors call the Queue: `pgjobs` for the default table, `pgjobs/<table>` for another.
 
 ### `pgjobs.Queue.Worker`
 
 ```go
-func (c *Queue) Worker() bites.Service
+func (c *Queue) Worker() *Worker
 ```
 
-Worker returns the `bites.Service` that runs the jobs and the schedules of the kinds on this instance: register it with `app.Service`, after the pool's and before what the jobs need to outlive. An instance that only enqueues does not register it. It is named `pgjobs` (`pgjobs-<table>` for another table), and the Queue serves one at a time: a second `Start` returns an error. `Start` returns at once and closes registration; from then on the Service claims due jobs at a notification and every `PollEvery`, extends the leases of its running jobs, takes back expired ones, enqueues due periods, and prunes once a minute. `Start` reads the schema's version once and refuses tables behind `Migrations`, and logs each paused queue at Warn. Its start-up line is `pgjobs: working`, with the table, the queues, the kinds, `notify`, `poll` and `lease`. `BeforeShutdown` stops the claiming while the app still serves. `Stop` waits for the running jobs until two seconds before its context's deadline (at once under `Close`), cancels the rest with `ErrStopping`, waits up to one second more, and makes each job whose handler returned available again with its attempt given back, so another instance takes it at once; a handler that ignores its `ctx` keeps its job until the lease runs out, and its id is logged at Warn.
+Worker returns the [`pgjobs.Worker`](#pgjobsworker) of the Queue, the Component that claims and runs its jobs. Managing the Queue alone runs nothing. The Queue serves one running Worker at a time.
+
+### `pgjobs.Worker`
+
+```go
+type Worker struct { /* unexported */ }
+func (w *Worker) Name() string
+func (w *Worker) Check(ctx context.Context) error
+func (w *Worker) Run(ctx context.Context) error
+```
+
+Worker is the Component that runs the jobs of a Queue and the schedules of its kinds ([`Kind.Every`](#pgjobskindevery) and [`Kind.Cron`](#pgjobskindcron)) on this instance: give it to `app.Manage` after the Queue. An instance that only enqueues does not give it, so it runs no job and no schedule. `Name` is `pgjobs worker` (`pgjobs/<table> worker` for another table). `Check` refuses tables behind the Queue's `Migrations`, adding `give the Queue to app.Manage, before the Worker`. `Run` starts the claiming, the heartbeat, the housekeeping and the schedules and closes registration; from then on it claims due jobs at a notification and every `PollEvery`, extends the leases of its running jobs, takes back expired ones, enqueues due periods, and prunes once a minute. Its start-up line is `pgjobs: working`, with the table, the queues, the kinds, `notify`, `poll` and `lease`. A second `Run` while one goes on returns `the Worker is already running: give Manage one Worker per Queue`. When the app ends `Run`'s context, after its drain, `Run` stops claiming, waits for the running jobs up to `Options.StopWait`, cancels the rest with `ErrStopping`, waits up to one second more, and makes each job whose handler returned available again with its attempt given back, so another instance takes it at once; a handler that ignores its `ctx` keeps its job until the lease runs out, and its id is logged at Warn. Unlike a `bites.Service`'s `BeforeShutdown`, a `Runner` is not told when the drain starts, so the claiming goes on until it is over.
 
 ### `pgjobs.Queue.Work`
 
@@ -319,7 +334,7 @@ Name is the name the kind was registered with, for `ListOptions.Kind`.
 func (k *Kind[T]) Enqueue(ctx context.Context, q Querier, args T, opts ...EnqueueOptions) (Enqueued, error)
 ```
 
-Enqueue stores a job of the kind through `q`: the caller's `pgx.Tx`, so it is stored if and only if the transaction commits, or the pool. With `Options.Notify` a job due now also sends its wake-up through `q`. With a `UniqueKey` that an available or running job of the kind holds, nothing is stored and the result names that job with `Duplicate` set. The trace of `ctx` (`bites.TraceFrom`) is stored with the job. It returns an error beginning `pgjobs: enqueue <kind>: `, and stores nothing, for a nil `q`, arguments that do not encode or are over `MaxArgs`, `RunAt` and `Delay` both set, a negative `Delay` or `MaxAttempts`, a priority outside -100 to 100, a queue not in `Options.Queues`, a unique key over `MaxUniqueKey` or not UTF-8 with no NUL, two options values, and the database's error (which, in a transaction, has aborted it); an error naming a column or table the tables lack (42703, 42P01) adds that the tables may be behind the code and to run `pgmigrate.Run` with `Queue.Migrations()`, as `Work`'s does. A wake-up that fails through a pool or a `*pgx.Conn` is logged and the job is found by polling; in a transaction it is returned.
+Enqueue stores a job of the kind through `q`: the caller's `pgx.Tx`, so it is stored if and only if the transaction commits, or the pool. With `Options.Notify` a job due now also sends its wake-up through `q`. With a `UniqueKey` that an available or running job of the kind holds, nothing is stored and the result names that job with `Duplicate` set. The trace of `ctx` (`bites.TraceFrom`) is stored with the job. It returns an error beginning `pgjobs: enqueue <kind>: `, and stores nothing, for a nil `q`, arguments that do not encode or are over `MaxArgs`, `RunAt` and `Delay` both set, a negative `Delay` or `MaxAttempts`, a priority outside -100 to 100, a queue not in `Options.Queues`, a unique key over `MaxUniqueKey` or not UTF-8 with no NUL, two options values, and the database's error (which, in a transaction, has aborted it); an error naming a column or table the tables lack (42703, 42P01) adds that the tables may be behind the code and to give the Queue to `app.Manage` beside the pool, as `Work`'s does. A wake-up that fails through a pool or a `*pgx.Conn` is logged and the job is found by polling; in a transaction it is returned.
 
 ### `pgjobs.Kind.Every`
 
@@ -423,7 +438,7 @@ type Querier interface {
 }
 ```
 
-Querier is what Enqueue writes through. A `pgx.Tx`, a `*pgxpool.Pool`, a `*pgxpool.Conn` and a `*pgx.Conn` satisfy it.
+Querier is what Enqueue writes through. A `pgx.Tx`, a `*pg.Pool`, a `pg.DB` and a `*pgx.Conn` satisfy it.
 
 ### `pgjobs.Snooze`
 
@@ -605,10 +620,10 @@ Returned by `Cancel` for a job that has finished.
 ### `pgjobs.ErrStopping`
 
 ```go
-var ErrStopping = errors.New("pgjobs: the Service is stopping and could not wait for this job any longer")
+var ErrStopping = errors.New("pgjobs: the Worker is stopping and could not wait for this job any longer")
 ```
 
-The cause of a running job's `ctx` (`context.Cause`) when the Service stops and cannot wait for it. A handler that returns after it is put back without counting the attempt.
+The cause of a running job's `ctx` (`context.Cause`) when the Worker stops and cannot wait for it. A handler that returns after it is put back without counting the attempt.
 
 ### `pgjobs.ErrLost`
 
@@ -681,6 +696,14 @@ const DefaultKeepCompleted = 24 * time.Hour
 ```
 
 How long a completed job is kept when `Options.KeepCompleted` is zero.
+
+### `pgjobs.DefaultStopWait`
+
+```go
+const DefaultStopWait = 20 * time.Second
+```
+
+How long the Worker waits for running jobs when it stops, when `Options.StopWait` is zero.
 
 ### `pgjobs.DefaultKeepFailed`
 

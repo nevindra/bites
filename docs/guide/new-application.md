@@ -28,14 +28,14 @@ The files go into a directory named after the last element of the path, or the o
 notes/
   go.mod
   main.go                 Settings, the migrations, main
-  cli.go                  the first argument: roles and built-in commands; the pool, pg.Check, the Services, app.Run
+  cli.go                  the first argument: roles and built-in commands; the pool and the Components given to app.Manage, ListenAndServe
   check.go                the check command: one method per check
-  jobs.go                 the job queue: registerJobs lists the kinds, backgroundServices runs them
+  jobs.go                 the job queue: registerJobs lists the kinds, background runs them
   commands.go             the application's own commands (one example, notes-count)
   app.go                  Deps and newApp: the middleware and every route with its policy
   notes.go                the example resource: row type, declared statements, Inputs, handlers
   notes_test.go
-  main_test.go            TestMain (a fresh test database), testDB, TestTheAppRegisters, pgtest.Check
+  main_test.go            TestMain (a fresh test database), testDB, TestTheAppRegisters, TestEveryStatementFitsTheDatabase
   migrations/
     0001_create_notes.sql
   AGENTS.md               the commands, the layout and the rules a change keeps
@@ -54,9 +54,9 @@ With `-auth` it also writes `auth.go`, `auth_test.go`, `jobs_test.go` and `migra
 
 ## The settings
 
-**Every setting is a field of `Settings` in `main.go`, read by [`config.Load`](./configuration.md)** from a flag (`-listen`), the environment (`APP_LISTEN`) or its default, in that order. A missing, malformed or misspelled one stops the start with a message naming each, and `go run . -help` lists them. The database URL and the keys are `config.Secret`s, printed as `[redacted]` and settable from a file with `APP_DATABASE_URL_FILE`. `APP_TRUSTED_PROXIES` names the networks of the load balancers in front of the app: without it, every client has the balancer's address, and the limits by address limit them all together ([Deploying](./deploying.md#behind-a-load-balancer)).
+**Every setting is a field of `Settings` in `main.go`, read by [`config.Load`](./configuration.md)** from a flag (`-listen`), the environment (`APP_LISTEN`) or its `default` tag, in that order; its `env`, `flag`, `default` and `validate` tags say where it is read and what it must be. A missing, malformed or misspelled one stops the start with a message naming each, and `go run . -help` lists them. The database URL is a `bites.Secret` and the keys are `bites.Key`s, which print as `[secret]` and `[key]`, have no flag and are set by their variable. `APP_TRUSTED_PROXIES` names the networks of the load balancers in front of the app: without it, every client has the balancer's address, and the limits by address limit them all together ([Deploying](./deploying.md#behind-a-load-balancer)).
 
-A role opens the pool, runs the migrations of the app and of the modules it uses with `pgmigrate.Run`, prepares every declared statement with `pg.Check`, and serves until SIGTERM, then drains for up to 25 seconds. The pool is a Service registered first, so it closes last.
+A role opens the pool with `pg.Open` and gives `app.Manage` the pool first, then the app's migrations and the modules it uses (the job queue, with `-auth` the session and limit stores): at start the pool applies every migration Set the Components brought and prepares every declared statement, then the role serves until SIGTERM and drains for up to 25 seconds. The pool is first, so it closes last.
 
 ## Roles and commands
 
@@ -81,7 +81,7 @@ go run . check                  # is this configuration ready to deploy?
 
 **`newApp(Deps)` builds the app; `main` and the tests both call it.** `Deps` is what the app is built from: the `pg.DB` (the pool in `main`, a transaction in a test), the logger, the clock, and with `-auth` the keys, the stores and the function that delivers a reset link. The middleware are `RequestID`, `SecurityHeaders` and a limit of 600 requests a minute per client address; the access log, `/livez` and `/readyz` are options of the app, and the body limit is 64 KiB. `/openapi.json` serves the API document and states `Public()`.
 
-Every route states who may call it ([Policies](./policies.md)). Without `-auth` there is no user, so the notes routes are added to `app.Public()`, with a comment where a policy would go; with it, they are added to `app.Require(bites.Allow(signedIn))`.
+Every route states who may call it ([Policies](./policies.md)). Without `-auth` there is no user, so the notes routes are added to `app.Public()`, with a comment where a policy would go; with it, they are added to `app.Require(bites.Authenticated[User]())`.
 
 ## The database and the tests
 
@@ -114,7 +114,7 @@ Every route states who may call it ([Policies](./policies.md)). Without `-auth` 
 
 The session is a [cookie kept in Postgres](./security.md#keeping-a-session) by `pgsession`, for 30 days from its last use, and `CSRF` admits it only from the origins in `APP_ORIGINS`. The routes for callers with no session are limited to 20 a minute per client address, and the limits are kept in Postgres by `pgratelimit`, so they hold for every instance. The keys are `APP_SESSION_KEY` and `APP_SIGN_KEY`, 64 hexadecimal characters each (`openssl rand -hex 32`).
 
-**An email is verified by a signed link, delivered like the reset link.** Sign-up queues a `send-verification` job in the transaction of the insert, and its function calls `deliverVerification` in `jobs.go`, a placeholder that logs the link and that `check` reports until the line that marks it is deleted. The link opens `APP_VERIFY_PAGE`; that page posts the query it was opened with, and no body, to `/auth/verify-email/confirm`. It works for 48 hours and is signed for that route alone, so a reset link verifies nothing and a verification link resets nothing. `User.EmailVerified` is for a banner, and `bites.Policy(verified)`, stated beside `signedIn` on a route, answers 403 with what to do to a user whose email is not verified; no route of the skeleton states it. Changing a user's email is not written: when you add it, set `email_verified_at` to NULL and queue a new link.
+**An email is verified by a signed link, delivered like the reset link.** Sign-up queues a `send-verification` job in the transaction of the insert, and its function calls `deliverVerification` in `jobs.go`, a placeholder that logs the link and that `check` reports until the line that marks it is deleted. The link opens `APP_VERIFY_PAGE`; that page posts the query it was opened with, and no body, to `/auth/verify-email/confirm`. It works for 48 hours and is signed for that route alone, so a reset link verifies nothing and a verification link resets nothing. `User.EmailVerified` is for a banner, and `bites.Allow(verified)`, stated beside `bites.Authenticated[User]()` on a route, answers 403 with what to do to a user whose email is not verified; no route of the skeleton states it. Changing a user's email is not written: when you add it, set `email_verified_at` to NULL and queue a new link.
 
 **bites sends no mail, so the reset link is logged until you replace `deliverReset` in `jobs.go`, which the `send-reset` job runs, so a mail that fails is tried again.** The link is kept in the job's arguments until the queue deletes the job; `check` reports the placeholder until the line that marks it is deleted. The link opens `APP_RESET_PAGE`, your front end's page, with a [signed query](./security.md#signed-links); that page posts `{"password": "..."}` to `/auth/password-reset/confirm` with the same query. The query carries a stamp of the password hash, so the link works once, for 30 minutes, and dies with any other password change. Send the mail from a job ([Background jobs](./background-jobs.md)) rather than in the request, since a request that takes longer for an address with an account tells a watcher so.
 

@@ -24,27 +24,36 @@ type Lock struct {
 	released atomic.Bool
 }
 
-// Lock acquires the lock named key for ttl and returns it, or an error that satisfies
-// errors.Is(err, ErrLocked) when another holder has it for the whole of wait. One holder at a time
-// has a lock, across every instance that shares the Store: the acquisition is one atomic Add of a
-// random token, and Extend and Release change the lock only while it still holds that token.
+// Lock acquires the lock named key for ttl and returns it, waiting until it holds it or ctx ends.
+// One holder at a time has a lock, across every instance that shares the Store: the acquisition is
+// one atomic Add of a random token, and Extend and Release change the lock only while it still
+// holds that token. While another holder has it, Lock tries again every 10 ms growing to 250 ms;
+// when ctx ends first, the error wraps both ErrLocked and ctx's error, so errors.Is finds either
+// (give the ctx a deadline to bound the wait: Lock without one waits for as long as the holder
+// does). Use TryLock to try once. The poll interval runs in real time; what the lock lasts, and
+// whether it has ended, is judged by the Store on the app's clock (bites.Now(ctx)).
 //
-// wait is how long to keep trying, in real time, and is required: zero tries once and gives up (a
-// job that should run on one instance only); a positive wait polls, every 10 ms growing to 250 ms,
-// until the lock is free, the wait is over or ctx ends (then the ctx's error). There is no way to
-// wait without a bound. ttl is how long the lock holds if its holder never releases (a crashed
-// process): a lock whose work takes longer than ttl is taken by the next caller while the work
-// still runs, and Extend and Release then return ErrLockLost, so make ttl longer than the longest
-// the work can take, or call Extend before it ends. A negative wait and a ttl that is not positive
-// are errors. A lock is a name in the Store, apart from the values: Lock("user:42") never reads as
-// Get of "user:42".
-func (c *Cache) Lock(ctx context.Context, key string, ttl, wait time.Duration) (*Lock, error) {
-	return c.lock(ctx, "l", key, ttl, wait)
+// ttl is how long the lock holds if its holder never releases (a crashed process): a lock whose
+// work takes longer than ttl is taken by the next caller while the work still runs, and Extend and
+// Release then return ErrLockLost, so make ttl longer than the longest the work can take, or call
+// Extend before it ends. A ttl that is not positive is an error. A lock is a name in the Store,
+// apart from the values: Lock("user:42") never reads as Get of "user:42".
+func (c *Cache) Lock(ctx context.Context, key string, ttl time.Duration) (*Lock, error) {
+	return c.acquire(ctx, "l", key, ttl, true)
 }
 
-// lock is Lock in the namespace kind: "l" for the caller's locks, "r" for the ones Remember takes
-// with Exclusive, so a caller's Lock("k") and a Remember of "k" never wait on each other.
-func (c *Cache) lock(ctx context.Context, kind, key string, ttl, wait time.Duration) (*Lock, error) {
+// TryLock acquires the lock named key for ttl if no other holder has it, and otherwise returns at
+// once an error that satisfies errors.Is(err, ErrLocked): use it for work that should run on one
+// instance only, and is skipped by the others. It is Lock that does not wait; ttl and the lock
+// are as there.
+func (c *Cache) TryLock(ctx context.Context, key string, ttl time.Duration) (*Lock, error) {
+	return c.acquire(ctx, "l", key, ttl, false)
+}
+
+// acquire is Lock and TryLock in the namespace kind: "l" for the caller's locks, "r" for the ones
+// Remember takes with Exclusive, so a caller's Lock("k") and a Remember of "k" never wait on each
+// other.
+func (c *Cache) acquire(ctx context.Context, kind, key string, ttl time.Duration, wait bool) (*Lock, error) {
 	k, err := c.key(kind, key)
 	if err != nil {
 		return nil, err
@@ -52,15 +61,11 @@ func (c *Cache) lock(ctx context.Context, kind, key string, ttl, wait time.Durat
 	if err := checkTTL("the lock's ttl", ttl); err != nil {
 		return nil, err
 	}
-	if wait < 0 {
-		return nil, fmt.Errorf("cache: wait is %v: give how long to keep trying, or zero to try once", wait)
-	}
 	raw := make([]byte, 16)
 	if _, err := rand.Read(raw); err != nil {
 		return nil, fmt.Errorf("cache: lock %q: the random token: %w", key, err)
 	}
 	token := []byte(hex.EncodeToString(raw))
-	deadline := time.Now().Add(wait)
 	delay := pollFirst
 	for {
 		ok, err := c.o.Store.Add(ctx, k, token, ttl)
@@ -70,26 +75,18 @@ func (c *Cache) lock(ctx context.Context, kind, key string, ttl, wait time.Durat
 		if ok {
 			return &Lock{c: c, key: key, k: k, token: token}, nil
 		}
-		left := time.Until(deadline)
-		if left <= 0 {
-			return nil, fmt.Errorf("cache: lock %q is held by another holder%s: %w", key, waited(wait), ErrLocked)
+		if !wait {
+			return nil, fmt.Errorf("cache: lock %q is held by another holder; TryLock tried once and does not wait (Lock waits until its ctx ends): %w", key, ErrLocked)
 		}
-		t := time.NewTimer(min(delay, left))
+		t := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			t.Stop()
-			return nil, fmt.Errorf("cache: lock %q: %w", key, ctx.Err())
+			return nil, fmt.Errorf("cache: lock %q is held by another holder and ctx ended while waiting for it: %w: %w", key, ErrLocked, ctx.Err())
 		case <-t.C:
 		}
 		delay = min(delay*2, pollMax)
 	}
-}
-
-func waited(wait time.Duration) string {
-	if wait == 0 {
-		return " (wait was zero, so it tried once)"
-	}
-	return fmt.Sprintf(" (waited %v)", wait)
 }
 
 // Token is the random text this holder's Lock stored, which only it knows: log it to follow one

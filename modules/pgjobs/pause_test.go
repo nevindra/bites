@@ -87,15 +87,17 @@ func TestPauseRefusesAnUndeclaredQueueAndAnEmptyReason(t *testing.T) {
 }
 
 // ADR 0095: an instance that starts while a queue is paused says so.
-func TestTheServiceLogsThePausedQueuesWhenItStarts(t *testing.T) {
+func TestTheQueuesCheckLogsThePausedQueuesWhenTheAppStarts(t *testing.T) {
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{PollEvery: 10 * time.Millisecond})
 	c.Kind("k", func(context.Context, pgjobs.Job[mail]) error { return nil })
 	if err := c.Pause(ctx, pgjobs.DefaultQueue, "maintenance window"); err != nil {
 		t.Fatal(err)
 	}
-	serve(t, c)
-	waitFor(t, "the start's log of the paused queue", func() bool {
-		return strings.Contains(w.logs.String(), "the queue is paused, so its jobs wait") && strings.Contains(w.logs.String(), "maintenance window")
-	})
+	if err := c.Check(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(w.logs.String(), "the queue is paused, so its jobs wait") || !strings.Contains(w.logs.String(), "maintenance window") {
+		t.Fatalf("Check did not log the paused queue and its reason:\n%s", w.logs)
+	}
 }

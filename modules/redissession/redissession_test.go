@@ -53,7 +53,7 @@ func newStore(t *testing.T) (*redissession.Store, *redis.Client, string) {
 	c := newClient(t)
 	prefix := fmt.Sprintf("t_sess_%d_%d", os.Getpid(), seq.Add(1))
 	t.Cleanup(func() { deleteAll(c, prefix) })
-	return redissession.New(redissession.Options{Client: c, Prefix: prefix}), c, prefix
+	return redissession.NewWith(c, redissession.Options{Prefix: prefix}), c, prefix
 }
 
 func deleteAll(c redis.UniversalClient, prefix string) {
@@ -91,13 +91,13 @@ func TestTheStoreKeepsTheContractOnACluster(t *testing.T) {
 	c := redis.NewClusterClient(&redis.ClusterOptions{Addrs: []string{addr}})
 	t.Cleanup(func() { c.Close() })
 	newOwned := func(t *testing.T) bites.OwnerSessionStore {
-		return redissession.New(redissession.Options{Client: c, Prefix: fmt.Sprintf("t_sess_c_%d_%d", os.Getpid(), seq.Add(1))})
+		return redissession.NewWith(c, redissession.Options{Prefix: fmt.Sprintf("t_sess_c_%d_%d", os.Getpid(), seq.Add(1))})
 	}
 	bitetest.TestSessionStore(t, func(t *testing.T) bites.SessionStore { return newOwned(t) })
 	bitetest.TestOwnerSessionStore(t, newOwned)
 }
 
-// appCtx returns a ctx that bites.Now reads as clk: the ctx of a Service's Start in an app on a
+// appCtx returns a ctx that bites.Now reads as clk: the ctx of a Worker in an app on a
 // bitetest.Clock.
 func appCtx(t *testing.T) (context.Context, *bitetest.Clock) {
 	t.Helper()
@@ -105,7 +105,7 @@ func appCtx(t *testing.T) (context.Context, *bitetest.Clock) {
 	got := make(chan context.Context, 1)
 	app := bites.New(bites.Options{Clock: clk})
 
-	app.Manage(bites.Service{Name: "clock", Start: func(c context.Context) error { got <- c; return nil }})
+	app.Manage(bites.Worker("clock", func(c context.Context) error { got <- c; <-c.Done(); return nil }))
 	bitetest.New(t, app)
 	select {
 	case c := <-got:
@@ -329,7 +329,7 @@ func (h *changeOwnerOnce) ProcessPipelineHook(next redis.ProcessPipelineHook) re
 func TestATouchThatReadAStaleOwnerReadsAgainAndMovesTheRightSet(t *testing.T) {
 	t.Parallel()
 	st, c, prefix := newStore(t)
-	other := redissession.New(redissession.Options{Client: newClient(t), Prefix: prefix})
+	other := redissession.NewWith(newClient(t), redissession.Options{Prefix: prefix})
 	st.SaveOwned(ctx, "a", "ana", []byte("x"), time.Now().Add(time.Hour))
 	c.AddHook(&changeOwnerOnce{other: other})
 	if ok, err := st.Touch(ctx, "a", time.Now().Add(3*time.Hour)); err != nil || !ok {
@@ -343,7 +343,7 @@ func TestATouchThatReadAStaleOwnerReadsAgainAndMovesTheRightSet(t *testing.T) {
 func TestTwoStoresOnOneRedisShareTheirSessions(t *testing.T) {
 	t.Parallel()
 	a, _, prefix := newStore(t)
-	b := redissession.New(redissession.Options{Client: newClient(t), Prefix: prefix}) // an instance has a client of its own
+	b := redissession.NewWith(newClient(t), redissession.Options{Prefix: prefix}) // an instance has a client of its own
 	a.SaveOwned(ctx, "a1", "ana", []byte("x"), time.Now().Add(time.Hour))
 	if d, ok, err := b.Load(ctx, "a1"); err != nil || !ok || string(d) != "x" {
 		t.Fatalf("an instance did not see a session another saved: %q, %v, %v", d, ok, err)
@@ -359,7 +359,7 @@ func TestTwoStoresOnOneRedisShareTheirSessions(t *testing.T) {
 func TestStoresWithDifferentPrefixesDoNotShareSessionsOrOwners(t *testing.T) {
 	t.Parallel()
 	a, c, prefix := newStore(t)
-	b := redissession.New(redissession.Options{Client: c, Prefix: prefix + "_other"})
+	b := redissession.NewWith(c, redissession.Options{Prefix: prefix + "_other"})
 	t.Cleanup(func() { deleteAll(c, prefix+"_other") })
 	a.SaveOwned(ctx, "a1", "ana", []byte("x"), time.Now().Add(time.Hour))
 	b.SaveOwned(ctx, "b1", "ana", []byte("y"), time.Now().Add(time.Hour))
@@ -404,7 +404,7 @@ func TestAStoreErrorIsWrappedWithTheOperation(t *testing.T) {
 	l.Close()
 	c := redis.NewClient(&redis.Options{Addr: addr, MaxRetries: -1, DialTimeout: time.Second})
 	defer c.Close()
-	st := redissession.New(redissession.Options{Client: c})
+	st := redissession.New(c)
 	var op *net.OpError
 	check := func(name string, err error) {
 		t.Helper()
@@ -422,18 +422,19 @@ func TestAStoreErrorIsWrappedWithTheOperation(t *testing.T) {
 	check("delete owner", err)
 }
 
-func TestNewRefusesABadOptionAndSaysWhatToChange(t *testing.T) {
+func TestNewAndNewWithRefuseABadArgumentAndSayWhatToChange(t *testing.T) {
 	t.Parallel()
 	c := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"}) // lazy: nothing connects
 	defer c.Close()
 	for _, tc := range []struct {
 		name string
-		o    redissession.Options
+		make func()
 		want string
 	}{
-		{"a nil client", redissession.Options{}, "Client is nil: give the application's client, such as redis.NewClient("},
-		{"a prefix with an opening brace", redissession.Options{Client: c, Prefix: "my{app"}, `Prefix "my{app" contains a brace`},
-		{"a prefix with a closing brace", redissession.Options{Client: c, Prefix: "{myapp}"}, `give a prefix such as "myapp" without '{' or '}'`},
+		{"a nil client", func() { redissession.New(nil) }, "redissession.New: client is nil: give the application's client, such as redis.NewClient("},
+		{"a nil client with options", func() { redissession.NewWith(nil, redissession.Options{}) }, "redissession.NewWith: client is nil"},
+		{"a prefix with an opening brace", func() { redissession.NewWith(c, redissession.Options{Prefix: "my{app"}) }, `Prefix "my{app" contains a brace`},
+		{"a prefix with a closing brace", func() { redissession.NewWith(c, redissession.Options{Prefix: "{myapp}"}) }, `give a prefix such as "myapp" without '{' or '}'`},
 	} {
 		func() {
 			defer func() {
@@ -442,9 +443,44 @@ func TestNewRefusesABadOptionAndSaysWhatToChange(t *testing.T) {
 					t.Errorf("%s: panic = %q; want it to contain %q and the caller's line", tc.name, msg, tc.want)
 				}
 			}()
-			redissession.New(tc.o)
-			t.Errorf("%s: New did not panic", tc.name)
+			tc.make()
+			t.Errorf("%s: the constructor did not panic", tc.name)
 		}()
+	}
+}
+
+func TestCheckPingsRedisAndNamesTheStoreWhenItDoesNotAnswer(t *testing.T) {
+	t.Parallel()
+	st, _, prefix := newStore(t)
+	if err := st.Check(ctx); err != nil {
+		t.Fatalf("Check on a Redis that answers: %v", err)
+	}
+	if st.Name() != "redissession/"+prefix {
+		t.Fatalf("Name = %q", st.Name())
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0") // a port nothing listens on once it is closed
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	c := redis.NewClient(&redis.Options{Addr: addr, MaxRetries: -1, DialTimeout: time.Second})
+	defer c.Close()
+	err = redissession.New(c).Check(ctx)
+	if err == nil || !strings.HasPrefix(err.Error(), "redissession: Redis does not answer PING: ") || !strings.Contains(err.Error(), "check the address and the credentials") {
+		t.Fatalf("Check on a Redis that is down = %v", err)
+	}
+	// A Store given to Manage stops the start, naming itself.
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	app.Public()
+	app.Manage(redissession.New(c))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if err := app.Serve(ctx, ln); err == nil || !strings.Contains(err.Error(), "redissession/bites:session") {
+		t.Fatalf("an app with a Store whose Redis is down started: %v", err)
 	}
 }
 
@@ -459,30 +495,27 @@ func TestARevokedOwnerIsSignedOutOnTheNextRequestThroughBites(t *testing.T) {
 	st, c, prefix := newStore(t)
 	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 
-	logins := bites.NewSessions[Login](bites.SessionOptions{Keys: [][]byte{bytes.Repeat([]byte{7}, bites.SessionKeyLen)}, Store: st})
-	app.Provide(logins.Load)
-	app.Public().Post("/login/{user}", func(ctx context.Context, in struct {
+	logins := bites.NewSessions[Login](app, bites.SessionOptions{Keys: []bites.Key{bites.Key(bytes.Repeat([]byte{7}, 32))}, Store: st})
+	app.Public().Post("/login/{user}", func(_ context.Context, in struct {
 		S    bites.Session[Login]
 		User string `path:"user"`
 	}) (bites.NoContent, error) {
-		cookie, err := in.S.Renew(ctx, Login{UserID: in.User})
-		return bites.NoContent{Cookies: []bites.SetCookie{cookie}}, err
+		in.S.Set(Login{UserID: in.User})
+		return bites.NoContent{}, nil
 	})
 	app.Public().Get("/me", func(_ context.Context, in struct{ S bites.Session[Login] }) (string, error) {
-		if in.S.IsNew() {
-			return "anonymous", nil
+		if v, ok := in.S.Get(); ok {
+			return v.UserID, nil
 		}
-		return in.S.Value.UserID, nil
+		return "anonymous", nil
 	})
 	srv := bitetest.New(t, app)
-	login := func(user string) string {
-		sc := srv.Do(bitetest.Request{Method: "POST", Target: "/login/" + user}).Get("set-cookie")
-		return strings.SplitN(sc, ";", 2)[0]
+	login := func(user string) *bitetest.Client { // a browser of its own
+		b := srv.Fresh()
+		b.Post("/login/"+user, nil).Expect(204)
+		return b
 	}
-	me := func(cookie string) string {
-		r := srv.Do(bitetest.Request{Method: "GET", Target: "/me", Header: map[string][]string{"Cookie": {cookie}}})
-		return strings.Trim(r.Text(), `"`)
-	}
+	me := func(b *bitetest.Client) string { return strings.Trim(b.Get("/me").Expect(200).Text(), `"`) }
 	laptop, phone, budi := login("ana"), login("ana"), login("budi")
 	if me(laptop) != "ana" || me(phone) != "ana" || me(budi) != "budi" {
 		t.Fatal("the sessions were not kept in Redis")
