@@ -604,21 +604,17 @@ func (l *loader) locate(loc string) string {
 
 // invalidAt reads the address and the message of a bites.Invalid error, which the core builds
 // from a pointer into the struct Validate's receiver points to and locates by wire name for an
-// Input. Here the field is found by its address among the settings.
+// Input. Here the field is found by its address among the settings. The core's error answers these
+// two methods for it (validate.go), so no unexported field is read.
 func invalidAt(err error) (at uintptr, msg string, ok bool) {
-	rv := reflect.ValueOf(err)
-	if rv.Kind() != reflect.Pointer || rv.IsNil() || rv.Elem().Kind() != reflect.Struct {
+	inv, ok := err.(interface {
+		InvalidAddress() uintptr
+		InvalidMessage() string
+	})
+	if !ok {
 		return 0, "", false
 	}
-	st := rv.Elem()
-	if st.Type().Name() != "invalidField" || st.Type().PkgPath() != reflect.TypeFor[bites.FieldError]().PkgPath() {
-		return 0, "", false
-	}
-	a, m := st.FieldByName("at"), st.FieldByName("msg")
-	if !a.IsValid() || !m.IsValid() || a.Kind() != reflect.Uintptr || m.Kind() != reflect.String {
-		return 0, "", false
-	}
-	return uintptr(a.Uint()), m.String(), true
+	return inv.InvalidAddress(), inv.InvalidMessage(), true
 }
 
 func (l *loader) collect(err error) {

@@ -126,21 +126,23 @@ func checkTable(ctx context.Context, tx pgx.Tx, tm *pgtype.Map, t *tableFacts, p
 			problems = append(problems, fmt.Sprintf("%s (%s) cannot be written to the column %q, which is %s: change the field's type", f.goName, f.typ, f.column, typeName0(tm, oid)))
 		}
 	}
-	rows, err := tx.Query(ctx, `SELECT attname, attnotnull, (atthasdef OR attidentity <> '' OR attgenerated <> '') FROM pg_attribute WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum`, t.ref)
+	rows, err := tx.Query(ctx, `SELECT attname, attnotnull, (atthasdef OR attidentity <> '' OR attgenerated <> ''), attidentity = 'a' FROM pg_attribute WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum`, t.ref)
 	if err != nil {
 		return append(problems, "reading its columns: "+err.Error())
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var name string
-		var notNull, hasDefault bool
-		if err := rows.Scan(&name, &notNull, &hasDefault); err != nil {
+		var notNull, hasDefault, always bool
+		if err := rows.Scan(&name, &notNull, &hasDefault, &always); err != nil {
 			return append(problems, "reading its columns: "+err.Error())
 		}
 		i, ok := t.rt.byCol[name]
 		switch {
 		case !ok && notNull && !hasDefault:
 			problems = append(problems, fmt.Sprintf("the column %q of %s is NOT NULL with no default, and %s has no field for it, so Insert cannot write a row: add the field", name, t.name, t.rt.t))
+		case ok && always && !t.rt.fields[i].def:
+			problems = append(problems, fmt.Sprintf("the column %q of %s is GENERATED ALWAYS AS IDENTITY, which refuses a value, and %s is not tagged default, so Insert would write it and Postgres would refuse the row: tag the field db:\",default\"", name, t.name, t.rt.fields[i].goName))
 		case ok && t.rt.fields[i].def && !hasDefault:
 			problems = append(problems, fmt.Sprintf("%s is tagged default, and the column %q of %s has no default, so a zero %s would be written as NULL: give the column a DEFAULT in a migration, or drop the tag", t.rt.fields[i].goName, name, t.name, t.rt.fields[i].goName))
 		}

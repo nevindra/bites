@@ -115,6 +115,7 @@ Every mistake panics at the call, naming where it was called, with the label `Ne
 |---|---|
 | `app` is nil | `the app is nil: give the *App the sessions are for, as bites.NewSessions[Cart](app, bites.SessionOptions{...})` |
 | called after `Check` | `called after Check, which has compiled every route already, so the routes that ask for Session[Cart] would not have it: call NewSessions before Check, ListenAndServe, Serve or bitetest.New` |
+| a `Store` that brings migrations and was never given to `Manage` (refused by `Check`, a deployment's start and `bites check`, not by `bitetest.New`) | `app: NewSessions[Cart]: Store: pgsession/bites_sessions brings migrations (the set "pgsession/bites_sessions") but was never given to app.Manage, so its table is not created and the first request that uses it fails with relation does not exist: give it to Manage beside the database pool, as app.Manage(db, store)` |
 | the app already has sessions | `the app already has sessions, NewSessions[Cart] registered at main.go:21, and an answer carries one session cookie, so a second would lose the cookie of one of them: keep what both need in one session type` |
 | `T` is not a type of your own (`string`, an unnamed struct) | `the session's type string is not a type of your own, and every untagged field of that type in an Input would ask for the session: give it a name, as type Login struct{ UserID string }` |
 | `T` is an interface | `the session's type Cartish is an interface, which cannot be decoded from a cookie: give a struct of plain fields` |

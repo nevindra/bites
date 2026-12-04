@@ -57,6 +57,10 @@ CREATE TABLE notes (
 	id   uuid PRIMARY KEY,
 	body text NOT NULL
 );
+CREATE TABLE ledger (
+	id     bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+	amount bigint NOT NULL
+);
 `
 
 func TestMain(m *testing.M) {
@@ -124,7 +128,19 @@ type Account struct {
 	Balance int64
 }
 
+type LedgerRow struct {
+	ID     int64 `db:",default"`
+	Amount int64
+}
+
+// untaggedLedgerRow forgets to tag the identity column, so Insert would write the id.
+type untaggedLedgerRow struct {
+	ID     int64
+	Amount int64
+}
+
 var (
+	ledger   = NewTable[LedgerRow]("ledger")
 	users    = NewTable[User]("users")
 	orders   = NewTable[OrderRow]("orders")
 	accounts = NewTable[Account]("accounts")
@@ -953,6 +969,26 @@ func TestCheckListsEveryDeclarationThatDoesNotFitWithTheLineThatDeclaredIt(t *te
 	if _, err := findUser.One(ctx, db, int64(-1)); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("the test's transaction was lost to a failed prepare: %v", err)
 	}
+}
+
+func TestCheckPassesForATableWhoseIDIsAGeneratedAlwaysIdentityAndInsertStillWorks(t *testing.T) {
+	db := begin(t)
+	var err error
+	withOnly(t, []declared{ledger}, func() { err = checkDecls(ctx, db) })
+	if err != nil {
+		t.Fatalf("Check refused a GENERATED ALWAYS AS IDENTITY id that Insert never writes: %v", err)
+	}
+	row, err := ledger.Insert(ctx, db, LedgerRow{Amount: 5})
+	if err != nil || row.ID == 0 || row.Amount != 5 {
+		t.Fatalf("Insert = %+v, %v", row, err)
+	}
+}
+
+func TestCheckRefusesAGeneratedAlwaysIdentityFieldThatIsNotTaggedDefaultSinceInsertWouldWriteIt(t *testing.T) {
+	db := begin(t)
+	var err error
+	withOnly(t, []declared{NewTable[untaggedLedgerRow]("ledger")}, func() { err = checkDecls(ctx, db) })
+	mustContain(t, err, `the column "id" of ledger is GENERATED ALWAYS AS IDENTITY, which refuses a value, and untaggedLedgerRow.ID is not tagged default`, `tag the field db:",default"`)
 }
 
 func TestCheckPassesWhenEveryDeclarationOfTheTestsFits(t *testing.T) {

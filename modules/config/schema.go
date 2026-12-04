@@ -31,6 +31,8 @@ type field struct {
 	rules  fieldRules
 	def    string
 	hasDef bool
+	desc   string // the description bites-doc wrote from the field's doc comment, for the usage
+	deprec bool   // the field's doc comment has a Deprecated: paragraph
 }
 
 // schema is the settings of a struct, groups flattened.
@@ -82,6 +84,23 @@ func hasRuleTag(tag reflect.StructTag) bool {
 // list of structs (elem true) a field has no tag, its key in the file being its snake-case name.
 func (c *compiler) compileStruct(t reflect.Type, goPrefix string, index []int, elem bool) *schema {
 	sc := &schema{typ: t}
+	desc, deprec := c.documentation(t, goPrefix)
+	defer func() {
+		// sc.fields holds the fields of this struct and of the groups it holds: a group's own methods
+		// were read by its own call.
+		for _, f := range sc.fields {
+			key := strings.TrimPrefix(f.goPath, goPrefix)
+			if strings.Contains(key, ".") {
+				continue // a field of a group, which has its own methods
+			}
+			if d, ok := desc[key]; ok {
+				f.desc = d
+			}
+			if deprec[key] {
+				f.deprec = true
+			}
+		}
+	}()
 	for i := range t.NumField() {
 		sf := t.Field(i)
 		path := goPrefix + sf.Name
@@ -322,4 +341,69 @@ func sortedKeys[V any](m map[string]V) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// documentation reads the Descriptions and DeprecatedFields methods bites-doc writes from the doc
+// comments of a struct (ADR 0020), for the usage text: a field's description is shown under its
+// line in the usage and a deprecated field says so there. Nothing else reads them, and a value read
+// from the deployment is never changed by one. A name in either that is no field of t (a comment
+// that was edited, a field renamed, and the generated file not rewritten) is refused, as the core
+// refuses it on an Input, so a stale file is not left saying what the code no longer does.
+func (c *compiler) documentation(t reflect.Type, goPrefix string) (map[string]string, map[string]bool) {
+	pt := reflect.PointerTo(t)
+	var desc map[string]string
+	var deprec map[string]bool
+	label := strings.TrimSuffix(goPrefix, ".")
+	if label == "" {
+		label = t.Name()
+	}
+	if m, ok := pt.MethodByName("Descriptions"); ok {
+		if m.Type.NumIn() != 1 || m.Type.NumOut() != 1 || m.Type.Out(0) != reflect.TypeFor[map[string]string]() {
+			c.fail("%s has a Descriptions method that is not func() map[string]string, the shape bites-doc writes; delete it and write each description as the doc comment of its field", label)
+		}
+		desc = reflect.New(t).MethodByName("Descriptions").Call(nil)[0].Interface().(map[string]string)
+	}
+	if m, ok := pt.MethodByName("DeprecatedFields"); ok {
+		if m.Type.NumIn() != 1 || m.Type.NumOut() != 1 || m.Type.Out(0) != reflect.TypeFor[[]string]() {
+			c.fail("%s has a DeprecatedFields method that is not func() []string, the shape bites-doc writes; delete it and write a Deprecated: paragraph in the doc comment of the field", label)
+		}
+		deprec = map[string]bool{}
+		for _, n := range reflect.New(t).MethodByName("DeprecatedFields").Call(nil)[0].Interface().([]string) {
+			deprec[n] = true
+		}
+	}
+	if desc == nil && deprec == nil {
+		return nil, nil
+	}
+	names := fieldNames(t)
+	check := func(method, key string) {
+		if !names[key] {
+			c.fail("%s.%s names %q, which is no field of %s: the generated file is stale; run bites-doc again (or go generate) to rewrite it", label, method, key, t.Name())
+		}
+	}
+	for _, k := range sortedKeys(desc) {
+		check("Descriptions", k)
+	}
+	for _, k := range sortedKeys(deprec) {
+		check("DeprecatedFields", k)
+	}
+	return desc, deprec
+}
+
+// fieldNames is the keys a Descriptions or DeprecatedFields method of t may have: the Go names of
+// its fields and of the structs it embeds, which bites-doc describes in the outer type's methods.
+// A field of a named group is described by the group's own methods, and one of an unnamed struct
+// has no description (bites-doc says so and names the type to declare).
+func fieldNames(t reflect.Type) map[string]bool {
+	out := map[string]bool{}
+	for i := range t.NumField() {
+		f := t.Field(i)
+		out[f.Name] = true
+		if f.Anonymous && f.Type.Kind() == reflect.Struct {
+			for k := range fieldNames(f.Type) {
+				out[k] = true
+			}
+		}
+	}
+	return out
 }

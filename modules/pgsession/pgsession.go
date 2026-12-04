@@ -254,7 +254,7 @@ func (s *Store) load(ctx context.Context, db DB, id string) ([]byte, bool, error
 		return nil, false, nil
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("pgsession: load: %w", err)
+		return nil, false, fmt.Errorf("pgsession: load: %w", s.unmanaged(err))
 	}
 	return data, true, nil
 }
@@ -275,7 +275,7 @@ func (s *Store) SaveOwned(ctx context.Context, id, owner string, data []byte, ex
 
 func (s *Store) saveOwned(ctx context.Context, db DB, id, owner string, data []byte, expires time.Time) error {
 	if _, err := db.Exec(ctx, s.q.save, hash(id), owner, data, expires); err != nil {
-		return fmt.Errorf("pgsession: save: %w", err)
+		return fmt.Errorf("pgsession: save: %w", s.unmanaged(err))
 	}
 	return nil
 }
@@ -291,7 +291,7 @@ func (s *Store) Touch(ctx context.Context, id string, expires time.Time) (bool, 
 func (s *Store) touch(ctx context.Context, db DB, id string, expires time.Time) (bool, error) {
 	tag, err := db.Exec(ctx, s.q.touch, hash(id), bites.Now(ctx), expires)
 	if err != nil {
-		return false, fmt.Errorf("pgsession: touch: %w", err)
+		return false, fmt.Errorf("pgsession: touch: %w", s.unmanaged(err))
 	}
 	return tag.RowsAffected() == 1, nil
 }
@@ -303,7 +303,7 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 
 func (s *Store) del(ctx context.Context, db DB, id string) error {
 	if _, err := db.Exec(ctx, s.q.del, hash(id)); err != nil {
-		return fmt.Errorf("pgsession: delete: %w", err)
+		return fmt.Errorf("pgsession: delete: %w", s.unmanaged(err))
 	}
 	return nil
 }
@@ -322,7 +322,7 @@ func (s *Store) deleteOwner(ctx context.Context, db DB, owner, keep string) (int
 	}
 	tag, err := db.Exec(ctx, s.q.delOwner, owner, hash(keep))
 	if err != nil {
-		return 0, fmt.Errorf("pgsession: delete owner: %w", err)
+		return 0, fmt.Errorf("pgsession: delete owner: %w", s.unmanaged(err))
 	}
 	return int(tag.RowsAffected()), nil
 }
@@ -366,7 +366,7 @@ func (s *Store) Sweep(ctx context.Context) (int, error) {
 	for {
 		tag, err := s.db.Exec(ctx, s.q.sweep, now)
 		if err != nil {
-			return total, fmt.Errorf("pgsession: sweep: %w", err)
+			return total, fmt.Errorf("pgsession: sweep: %w", s.unmanaged(err))
 		}
 		n := int(tag.RowsAffected())
 		total += n
@@ -387,4 +387,15 @@ func (s *Store) Run(ctx context.Context) error {
 		return errors.New("pgsession: Run is already running, or has run: a Store has one sweep, so give it to app.Manage once")
 	}
 	return s.sweeper.Run(ctx)
+}
+
+// unmanaged adds to the error of a table that does not exist (42P01) what usually makes it: the
+// Store was not given to app.Manage beside the pool, so its migrations never ran. It costs a
+// type assertion on an error, never on a request that succeeds.
+func (s *Store) unmanaged(err error) error {
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) && pe.Code == "42P01" {
+		return fmt.Errorf("%w; the table %s is made by the Store's migrations: give the Store to app.Manage beside the pool, as app.Manage(db, store)", err, s.opt.Table)
+	}
+	return err
 }

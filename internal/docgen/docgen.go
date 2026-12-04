@@ -144,16 +144,9 @@ func Generate(dir string, opt Options) (*Result, error) {
 		pairs      [][2]string
 		deprecated []string
 	}
-	config := configTypes(structs)
 	var methods []method
 	for _, n := range names {
 		if !want(n) {
-			continue
-		}
-		if config[n] {
-			if c := commentedFields(structs[n].st, ""); len(c) > 0 {
-				res.Notes = append(res.Notes, fmt.Sprintf("%s: is a configuration struct (a field has an env or flag tag, or it is the type of one), which config.Load reads and refuses a Descriptions method on, so its comments (%s) are not descriptions", n, strings.Join(c, ", ")))
-			}
 			continue
 		}
 		out := &described{text: map[string]string{}, deprecated: map[string]bool{}}
@@ -210,46 +203,6 @@ func Generate(dir string, opt Options) (*Result, error) {
 	}
 	res.Source = src
 	return res, nil
-}
-
-// configTypes is the struct types that modules/config reads: those with a field tagged env or
-// flag, and the struct types of the package those fields are made of. config.Load refuses a type
-// that has a Descriptions method, so none is written for them.
-func configTypes(structs map[string]*structInfo) map[string]bool {
-	config := map[string]bool{}
-	for n, si := range structs {
-		for _, f := range si.st.Fields.List {
-			if f.Tag == nil {
-				continue
-			}
-			if tag, err := strconv.Unquote(f.Tag.Value); err == nil {
-				st := reflect.StructTag(tag)
-				if _, ok := st.Lookup("env"); ok {
-					config[n] = true
-				} else if _, ok := st.Lookup("flag"); ok {
-					config[n] = true
-				}
-			}
-		}
-	}
-	for changed := true; changed; {
-		changed = false
-		for n := range config {
-			for _, f := range structs[n].st.Fields.List {
-				ast.Inspect(f.Type, func(x ast.Node) bool {
-					if _, ok := x.(*ast.SelectorExpr); ok {
-						return false // pg.Options is another package's type, not this package's Options
-					}
-					if id, ok := x.(*ast.Ident); ok && structs[id.Name] != nil && !config[id.Name] {
-						config[id.Name] = true
-						changed = true
-					}
-					return true
-				})
-			}
-		}
-	}
-	return config
 }
 
 func recvName(e ast.Expr) string {
@@ -335,7 +288,11 @@ func collect(structs map[string]*structInfo, root, name string, out *described, 
 				continue
 			}
 			if st, ok := f.Type.(*ast.StructType); ok {
-				if commented := commentedFields(st, ""); len(commented) > 0 {
+				if id.Name == "Body" || id.Name == "Form" {
+					// The anonymous Body or Form of an Input: the Input's own Descriptions names its
+					// fields by dotted name, which the core reads and checks.
+					collectAnonymous(st, root+"."+id.Name, id.Name+".", out, res)
+				} else if commented := commentedFields(st, ""); len(commented) > 0 {
 					res.Notes = append(res.Notes, fmt.Sprintf("%s.%s: is an anonymous struct whose fields have comments (%s), and an unnamed struct has no method to carry them, so they reach no document: declare `type %s%s struct{...}` with those fields, and make it the type of %s.%s",
 						root, id.Name, strings.Join(commented, ", "), root, id.Name, root, id.Name))
 				}
@@ -348,6 +305,62 @@ func collect(structs map[string]*structInfo, root, name string, out *described, 
 			}
 		}
 	}
+}
+
+// collectAnonymous gathers the descriptions of the fields of an anonymous struct a field holds
+// (Body struct{ Title string }, at any depth of anonymous structs) under their dotted names from
+// the struct that holds it, Body.Title and Body.Inner.N: an unnamed struct has no method to carry
+// them, and the Input's own Descriptions names them, which the core checks against the struct's
+// fields at Registration. A field left off the wire with json:"-" and an embedded field are named
+// in a note, as in a named struct.
+func collectAnonymous(st *ast.StructType, label, prefix string, out *described, res *Result) {
+	for _, f := range st.Fields.List {
+		text, deprecated := commentText(f)
+		tag := jsonTag(f)
+		if len(f.Names) == 0 {
+			if text != "" {
+				res.Notes = append(res.Notes, fmt.Sprintf("%s.%s: is an embedded field with a comment, and a comment there describes nothing: describe the fields of the embedded type, in the package that declares it", label, embeddedName(f.Type)))
+			}
+			continue
+		}
+		for _, id := range f.Names {
+			if !id.IsExported() {
+				continue
+			}
+			if tag == "-" {
+				if text != "" {
+					res.Notes = append(res.Notes, fmt.Sprintf("%s.%s: has a comment but is not on the wire (json:\"-\"), so it gets no description", label, id.Name))
+				}
+				continue
+			}
+			if text != "" {
+				out.text[prefix+id.Name] = text
+				if deprecated {
+					out.deprecated[prefix+id.Name] = true
+				}
+			}
+			if inner := unnamedStruct(f.Type); inner != nil {
+				collectAnonymous(inner, label+"."+id.Name, prefix+id.Name+".", out, res)
+			}
+		}
+	}
+}
+
+// unnamedStruct is the unnamed struct a field's type is or holds the elements of ([]struct{...},
+// a map's values, a pointer to one), which the document describes where the field is; nil when
+// the type is not one.
+func unnamedStruct(e ast.Expr) *ast.StructType {
+	switch e := e.(type) {
+	case *ast.StructType:
+		return e
+	case *ast.ArrayType:
+		return unnamedStruct(e.Elt)
+	case *ast.MapType:
+		return unnamedStruct(e.Value)
+	case *ast.StarExpr:
+		return unnamedStruct(e.X)
+	}
+	return nil
 }
 
 // commentedFields lists the fields of st, at any depth of anonymous structs, that have a comment,

@@ -207,7 +207,7 @@ func ErrorStatus[T any](status int) RouteOption {
 		case t.Kind() != reflect.Struct:
 			c.refuse("ErrorStatus[%s](%d): the members of an error are the fields of a struct, so T must be a struct type, as ErrorStatus[StaleBlocks](%d)", typeLabel(t), status, status)
 		case slices.ContainsFunc(c.typedErrors, func(o typedError) bool { return o.status == status }):
-			c.refuse("ErrorStatus is given %d twice: state the members of a status once, on the route or on its group", status)
+			c.refuse("ErrorStatus is given %d twice: state the members of a status once, on the route", status)
 		default:
 			c.typedErrors = append(c.typedErrors, typedError{status: status, typ: t})
 		}
@@ -308,7 +308,7 @@ func SendsHeader[T any](name, description string) RouteOption {
 		case strings.TrimSpace(description) == "":
 			c.refuse("SendsHeader %s has no description: say what the header means to a client, as SendsHeader[%s](%q, \"...\")", name, t, name)
 		case slices.ContainsFunc(c.sendsHeaders, func(o sentHeader) bool { return strings.EqualFold(o.name, name) }):
-			c.refuse("SendsHeader is given %s twice: state a header once, on the route or on its group", name)
+			c.refuse("SendsHeader is given %s twice: state a header once, on the route", name)
 		default:
 			c.sendsHeaders = append(c.sendsHeaders, sentHeader{name: name, desc: description, typ: t})
 		}
@@ -859,7 +859,14 @@ func sectionFieldMap(s *textSection, get func(reflect.Type) map[string]string, m
 				if _, other := t.FieldByName(k); other {
 					continue // a field of the Input read from another source, or its Body
 				}
-				return nil, refusalf("%s.%s names %s, which is not a field of %s (its fields: %s)", label, method, k, typeLabel(t), strings.Join(names, ", "))
+				if head, _, dotted := strings.Cut(k, "."); dotted && t == s.typ && (head == "Body" || head == "Form") {
+					continue // a field of an anonymous Body or Form, which inputSectionDocs reads and checks
+				}
+				hint := ""
+				if strings.Contains(k, ".") {
+					hint = "; a name with a dot is Body.<field> or Form.<field>, a field of an anonymous Body or Form struct"
+				}
+				return nil, refusalf("%s.%s names %s, which is not a field of %s (its fields: %s)%s", label, method, k, typeLabel(t), strings.Join(names, ", "), hint)
 			}
 			merged[k] = own[k]
 		}
@@ -999,12 +1006,18 @@ func (a *App) describeRoute(method, full, where string, inT reflect.Type, in *in
 	if len(params) > 0 {
 		op["parameters"] = params
 	}
+	bodyDocs, formDocs, err := inputSectionDocs(inT)
+	if err != nil {
+		return nil, err
+	}
 	if in.body != nil {
 		bt, ok := inT.FieldByName("Body")
+		docs := bodyDocs
 		if !ok {
 			bt, _ = inT.FieldByName("Form")
+			docs = formDocs
 		}
-		rb, err := a.requestBody(reg, in.body, bodyValueType(bt.Type), inT, cfg.unknown)
+		rb, err := a.requestBody(reg, in.body, bodyValueType(bt.Type), inT, cfg.unknown, docs)
 		if err != nil {
 			return nil, err
 		}
@@ -1295,7 +1308,7 @@ func (a *App) textSchema(reg *openapi.Registry, t reflect.Type) (map[string]any,
 }
 
 // requestBody describes the Body or Form section by the way its type is read (ADR 0044).
-func (a *App) requestBody(reg *openapi.Registry, b *bodyPlan, t, input reflect.Type, unknown bool) (map[string]any, error) {
+func (a *App) requestBody(reg *openapi.Registry, b *bodyPlan, t, input reflect.Type, unknown bool, docs *openapi.SectionDocs) (map[string]any, error) {
 	mode := openapi.Request
 	if unknown {
 		mode = openapi.RequestOpen
@@ -1311,9 +1324,9 @@ func (a *App) requestBody(reg *openapi.Registry, b *bodyPlan, t, input reflect.T
 	case bodyMultipart:
 		// A file is a string with format binary (OpenAPI 3.1), which the registry knows through
 		// Options.Files; an Opt of one and a list of them are described as they are for text.
-		s, err := reg.FormSchema(t, mode, input)
+		s, err := reg.FormSchema(t, mode, input, docs)
 		if err != nil {
-			return nil, refusalf("the API description cannot describe the Form: %v", err)
+			return nil, sectionRefusal("Form", input, err)
 		}
 		entry := map[string]any{"schema": s}
 		enc := map[string]any{}
@@ -1327,8 +1340,12 @@ func (a *App) requestBody(reg *openapi.Registry, b *bodyPlan, t, input reflect.T
 		}
 		content = map[string]any{openapi.MediaMultipart: entry}
 	case bodyForm:
-		s, err := reg.FormSchema(t, mode, input)
+		s, err := reg.FormSchema(t, mode, input, docs)
 		if err != nil {
+			var dk *openapi.DocKeyError
+			if errors.As(err, &dk) {
+				return nil, sectionRefusal("Form", input, err)
+			}
 			var de *openapi.DescriptionError
 			var ee *openapi.ExampleError
 			if asDescription(err, &de) || errors.As(err, &ee) {
@@ -1338,9 +1355,9 @@ func (a *App) requestBody(reg *openapi.Registry, b *bodyPlan, t, input reflect.T
 		}
 		content = map[string]any{openapi.MediaForm: map[string]any{"schema": s}}
 	default:
-		s, err := reg.BodySchema(t, mode, input)
+		s, err := reg.BodySchema(t, mode, input, docs)
 		if err != nil {
-			return nil, refusalf("the API description cannot describe the Body: %v", err)
+			return nil, sectionRefusal("Body", input, err)
 		}
 		if b.rules.Checks() {
 			// The Body field's own rules (a count of a list Body) are stated beside its schema.
@@ -1351,6 +1368,87 @@ func (a *App) requestBody(reg *openapi.Registry, b *bodyPlan, t, input reflect.T
 		content = map[string]any{openapi.MediaJSON: map[string]any{"schema": s}}
 	}
 	return map[string]any{"required": !b.opt, "content": content}, nil
+}
+
+// sectionRefusal is the refusal of a Body or a Form the document cannot describe: the key of the
+// Input's Descriptions or DeprecatedFields that names no field of an anonymous struct, else what
+// the registry said.
+func sectionRefusal(section string, input reflect.Type, err error) error {
+	var dk *openapi.DocKeyError
+	if errors.As(err, &dk) {
+		fields := make([]string, len(dk.Fields))
+		for i, f := range dk.Fields {
+			fields[i] = section + "." + f
+		}
+		return refusalf("%s.%s names %s.%s, which is not a field of the anonymous %s struct on the wire (its fields: %s)", typeLabel(input), dk.Method, section, dk.Key, section, strings.Join(fields, ", "))
+	}
+	return refusalf("the API description cannot describe the %s: %v", section, err)
+}
+
+// inputSectionDocs reads the keys of the Input's own Descriptions and DeprecatedFields that no text
+// section reads (ADR 0020): a field of the Input, which a text section or the Body already reads or
+// which is the Body itself, and Body.Title or Form.Inner.N, the dotted name of a field of an
+// anonymous Body or Form struct, which has no type to carry a method of its own. It returns the
+// docs of the two sections, and refuses a key that is neither, so none is dropped in silence.
+func inputSectionDocs(inT reflect.Type) (body, form *openapi.SectionDocs, err error) {
+	if inT.Kind() != reflect.Struct {
+		return nil, nil, nil
+	}
+	docs := map[string]*openapi.SectionDocs{}
+	for _, m := range []struct {
+		name string
+		keys []string
+		add  func(d *openapi.SectionDocs, k, v string)
+		val  func(k string) string
+	}{
+		{"Descriptions", keysOf(declaredMap(inT, fieldDescriptions)), func(d *openapi.SectionDocs, k, v string) {
+			if d.Descriptions == nil {
+				d.Descriptions = map[string]string{}
+			}
+			d.Descriptions[k] = v
+		}, func(k string) string { return declaredMap(inT, fieldDescriptions)[k] }},
+		{"DeprecatedFields", keysOf(declaredMap(inT, fieldDeprecated)), func(d *openapi.SectionDocs, k, v string) {
+			if d.Deprecated == nil {
+				d.Deprecated = map[string]bool{}
+			}
+			d.Deprecated[k] = true
+		}, func(string) string { return "" }},
+	} {
+		for _, k := range m.keys {
+			head, rest, dotted := strings.Cut(k, ".")
+			if !dotted {
+				if _, ok := inT.FieldByName(k); !ok {
+					return nil, nil, refusalf("%s.%s names %s, which is not a field of %s (its fields: %s)", typeLabel(inT), m.name, k, typeLabel(inT), strings.Join(fieldNamesOf(inT), ", "))
+				}
+				continue
+			}
+			sf, ok := inT.FieldByName(head)
+			if !ok || (head != "Body" && head != "Form") {
+				return nil, nil, refusalf("%s.%s names %s, which is not a field of %s: a name with a dot is Body.<field> or Form.<field>, a field of an anonymous Body or Form struct", typeLabel(inT), m.name, k, typeLabel(inT))
+			}
+			if bt := bodyValueType(sf.Type); bt.Kind() != reflect.Struct || bt.Name() != "" {
+				return nil, nil, refusalf("%s.%s names %s, but the %s of %s is %s, which is not an anonymous struct: a named type describes its own fields (write the comment on the field of %s), and %s has no fields of its own", typeLabel(inT), m.name, k, head, typeLabel(inT), typeLabel(sf.Type), typeLabel(bodyValueType(sf.Type)), head)
+			}
+			d := docs[head]
+			if d == nil {
+				d = &openapi.SectionDocs{}
+				docs[head] = d
+			}
+			m.add(d, rest, m.val(k))
+		}
+	}
+	return docs["Body"], docs["Form"], nil
+}
+
+func keysOf(m map[string]string) []string { return slices.Sorted(maps.Keys(m)) }
+
+// fieldNamesOf is the Go names of the fields of a struct, for a refusal that lists them.
+func fieldNamesOf(t reflect.Type) []string {
+	var out []string
+	for i := range t.NumField() {
+		out = append(out, t.Field(i).Name)
+	}
+	return out
 }
 
 // bodyValueType is the type a Body section's value is read as: T for an Opt[T] Body, which may be

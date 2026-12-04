@@ -146,12 +146,41 @@ func New(t testing.TB, app *bites.App) *Client {
 	s.stop = &stopper{app: app, ln: s.ln, logs: s.logs}
 	// Not Client.Close: the cleanup must not hold the Client, and through it the App (see stopper).
 	t.Cleanup(s.stop.close)
+	servehook.ByHand(app)
 	serve, err := servehook.Start(app, s.ln) // the server is built now, so a Shutdown right after New stops it
 	if err != nil {
 		t.Fatalf("bitetest.New: the app did not start: %v", err)
 	}
 	go func() { s.done <- serve() }()
+	waitReady(t, app)
 	return &Client{tb: t, srv: s, jar: &jar{}, hdr: defaultHeader()}
+}
+
+// readyWait is the most New waits for the Components to be ready, however long BITETEST_WAIT is: a
+// Component that is ready in a test is ready within a connect and a handshake.
+const readyWait = 2 * time.Second
+
+// waitReady returns once every Component that has a Ready answers true, which is when /readyz
+// answers 200 and a deployment starts to send traffic (ADR 0079): a request of the test then meets
+// the app as a client does, with a broker listening and a cache warm. It polls on real time, for
+// the Components work on their own goroutines. A Component still not ready when the wait ends
+// (BITETEST_WAIT, or two seconds when that is longer) is named in the test's log and the test goes
+// on, as the app does: it serves while /readyz answers 503, which a test of that answer relies on.
+func waitReady(t testing.TB, app *bites.App) {
+	t.Helper()
+	d := min(wait(t), readyWait)
+	deadline := time.Now().Add(d)
+	for {
+		names := servehook.NotReady(app)
+		if len(names) == 0 {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			t.Logf("bitetest.New: %s not ready after %s: the test goes on, as the app serves while its Ready returns false and /readyz answers 503; a Component that should be ready here has failed to start, so read the app's log above", strings.Join(names, ", "), d)
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // Close stops the server and closes every connection at once, without the drain Shutdown runs.

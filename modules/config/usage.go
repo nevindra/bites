@@ -32,9 +32,15 @@ func (l *loader) usage() string {
 		default:
 			typ += ", required"
 		}
+		if f.deprec {
+			typ += ", deprecated"
+		}
 		line := fmt.Sprintf("\n  %s: %s (%s)", f.key, strings.Join(ways, ", "), typ)
 		if f.rules.HasExample && !f.secret {
 			line += " e.g. " + f.rules.Example
+		}
+		if f.desc != "" {
+			line += "\n      " + strings.ReplaceAll(strings.TrimSpace(f.desc), "\n", "\n      ")
 		}
 		b.WriteString(line)
 	}

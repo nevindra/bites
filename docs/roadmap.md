@@ -15,17 +15,7 @@ Found while building and not yet fixed, each owned by the wave in brackets:
 
 - **A broker's `GapNotice` has no clock**: it runs on the broker's goroutine through `Subscriber.Gap func()`, with no request and no app, so `readable/realtime` drops `At` from its notice since a broker learns the app only through `Run`'s context and `LocalBroker` and `bitetest.Broker` have none: declined in wave 3 for a timestamp a client told to reload does not read (ADR 0081) [open].
 
-- **`modules/config` imports the core's `internal/wire`** from one file (`corewire.go`), as the plan of the waves asks, against ADR 0070's rule that a module uses only the exported API; it also reads `bites.Invalid`'s unexported fields by reflection. Both end when the core exports its field rules and a way to locate an `Invalid` [5].
-
-- **`bites.Opt[[]T]` as a `config.Load` field panics** (`reflect: Elem of invalid type`, `modules/config/rules.go`): the list check runs on the `Opt` struct, not its element; the generated app works around it with a named list type with `UnmarshalText` [5].
-- **A Postgres store not given to `Manage`** (pgsession, pgratelimit, pgcache, a pgjobs Queue) fails only at its first request, with a relation-does-not-exist error; `NewSessions` or the Registration could refuse a store that has migrations and was never managed [5].
-
-- **An anonymous `Body` or `Form` struct gets no description from its doc comments**: the Input's `Descriptions` cannot name `Body.Title` (refused) and a key `Title` on an Input with no text section is accepted and dropped in silence; `openapi.go` needs to read dotted keys for an anonymous body, and `bites-doc` then emits them (it parses them already) [5].
-- **`config.Load` refuses any type with a `Descriptions` method** with a message about defaults, so `bites-doc` leaves the settings struct out; the message is wrong for a generated file [5].
-
-- **`Route.URL` writes a query field left at its zero value** (`?limit=0`) even when the field has a `default` tag; a Location built from a partly filled Input then carries a value the client did not ask for [5].
-- **`pgtest.Check` fails on a `GENERATED ALWAYS AS IDENTITY` column**: its prepared `INSERT` gives the id a value, which Postgres refuses, while `Table.Insert` works; it could use `OVERRIDING SYSTEM VALUE` or skip the column [5].
-- **`bitetest.New` does not wait for a Component's `Ready`**: a socket that joins before `pgnotify` listens gets a resync frame, so a test waits on the broker itself [5].
+- **`modules/config` imports the core's `internal/wire`** from one file (`corewire.go`), against ADR 0070's rule that a module uses only the exported API: kept, decided 2026-12-05, because exporting the rule parser would put some fifteen names in the core's surface for one caller (ADR 0080) and is a documented exception, not a defect. The reflection on `bites.Invalid`'s unexported fields is gone: its error answers two methods the module asserts.
 
 Decisions waiting for the maintainer:
 

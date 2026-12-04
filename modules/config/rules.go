@@ -21,6 +21,10 @@ func (c *compiler) fieldRules(f *field, sf reflect.StructField) {
 	if f.cplx && hasDef {
 		c.fail("field %s has a default tag, but a map or a list of structs is read from a file only, so write its default in a file", f.goPath)
 	}
+	if f.opt && f.list && hasDef {
+		// The core's parser refuses this for any other Opt, but a list's default is kept from it.
+		c.fail("field %s: default:%q: a default removes the absence an Opt exists to report; write the list as a plain field, or drop the default", f.goPath, def)
+	}
 	rsf := sf
 	rsf.Tag = ruleTags(sf.Tag, !(f.list && hasDef))
 	r, err := parseRules(rsf)
@@ -34,7 +38,7 @@ func (c *compiler) fieldRules(f *field, sf reflect.StructField) {
 		f.rules.Default, f.rules.HasDefault = def, true
 	}
 	if (r.Con.Kind != conNone || r.Enum != nil) && f.elem == durationType ||
-		f.list && f.typ.Elem() == durationType && r.Elem != nil && (r.Elem.Con.Kind != conNone || r.Elem.Enum != nil) {
+		f.list && f.elem.Elem() == durationType && r.Elem != nil && (r.Elem.Con.Kind != conNone || r.Elem.Enum != nil) {
 		c.fail("field %s is a time.Duration, whose bounds would be counted in nanoseconds; remove the validate tag and check it in Validate on %s", f.goPath, c.root)
 	}
 	if hasDef {

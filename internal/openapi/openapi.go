@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
 	"slices"
@@ -135,13 +136,13 @@ const (
 // type, and a component named after one of them would name the other's body wrongly (an update's
 // body called CreateRoomBody), so such a struct is written in place in each operation, where a
 // client generator names it after the operation.
-func (r *Registry) BodySchema(t reflect.Type, m Mode, input reflect.Type) (Schema, error) {
+func (r *Registry) BodySchema(t reflect.Type, m Mode, input reflect.Type, docs *SectionDocs) (Schema, error) {
 	if r.opt.Body != nil {
 		if bt, ok := r.opt.Body(t); ok {
 			t = bt
 		}
 	}
-	return r.sectionSchema(t, m, input, "Body")
+	return r.sectionSchema(t, m, input, "Body", docs)
 }
 
 // FormSchema describes the Form section of a route's Input, sent as MediaForm or, when it holds a
@@ -149,11 +150,50 @@ func (r *Registry) BodySchema(t reflect.Type, m Mode, input reflect.Type) (Schem
 // JSON body of the same struct (a list is repeated keys, which is how OpenAPI's form style reads
 // an array, and a file is a string with format binary). An anonymous struct is named after the
 // Input as BodySchema names one, Form appended (UploadFile's is UploadFileForm).
-func (r *Registry) FormSchema(t reflect.Type, m Mode, input reflect.Type) (Schema, error) {
-	return r.sectionSchema(t, m, input, "Form")
+func (r *Registry) FormSchema(t reflect.Type, m Mode, input reflect.Type, docs *SectionDocs) (Schema, error) {
+	return r.sectionSchema(t, m, input, "Form", docs)
 }
 
-func (r *Registry) sectionSchema(t reflect.Type, m Mode, input reflect.Type, suffix string) (Schema, error) {
+// SectionDocs are what the Input's own Descriptions and DeprecatedFields say about the fields of an
+// anonymous Body or Form struct, which has no type to carry a method of its own (ADR 0020): keys are
+// the dotted Go names of the fields from the section's struct ("Title", "Inner.N"), where the
+// Input wrote "Body.Title" and "Body.Inner.N". A key that is not a wire field of the section's
+// unnamed structs is a *DocKeyError; a named struct inside describes its own fields.
+type SectionDocs struct {
+	Descriptions map[string]string
+	Deprecated   map[string]bool
+}
+
+func (d *SectionDocs) empty() bool { return d == nil || len(d.Descriptions)+len(d.Deprecated) == 0 }
+
+// fingerprint tells two sets of docs apart, so that one anonymous struct that two Inputs describe
+// in different words is two components, not the first one's.
+func (d *SectionDocs) fingerprint() string {
+	if d.empty() {
+		return ""
+	}
+	var b strings.Builder
+	for _, k := range slices.Sorted(maps.Keys(d.Descriptions)) {
+		fmt.Fprintf(&b, "d%q=%q;", k, d.Descriptions[k])
+	}
+	for _, k := range slices.Sorted(maps.Keys(d.Deprecated)) {
+		fmt.Fprintf(&b, "x%q;", k)
+	}
+	return b.String()
+}
+
+// DocKeyError is a key of SectionDocs that names no wire field of the section's unnamed structs.
+type DocKeyError struct {
+	Method string   // Descriptions or DeprecatedFields
+	Key    string   // the dotted name, from the section's struct
+	Fields []string // the dotted names of the wire fields an unnamed struct of the section has
+}
+
+func (e *DocKeyError) Error() string {
+	return fmt.Sprintf("%s names %s, which is not a field of the section on the wire (its fields: %s)", e.Method, e.Key, strings.Join(e.Fields, ", "))
+}
+
+func (r *Registry) sectionSchema(t reflect.Type, m Mode, input reflect.Type, suffix string, docs *SectionDocs) (Schema, error) {
 	if t.Kind() == reflect.Struct && t.Name() == "" && input != nil && input.Name() != "" {
 		id := ident{pkg: input.PkgPath(), name: shortName(input) + suffix}
 		prev, ok := r.anon[t]
@@ -166,7 +206,7 @@ func (r *Registry) sectionSchema(t reflect.Type, m Mode, input reflect.Type, suf
 			r.final = nil
 		}
 	}
-	s, err := r.schema(t, m, suffix == "Form")
+	s, err := r.schema(t, m, suffix == "Form", docs)
 	var ee *ExampleError
 	if err != nil && t.Name() == "" && input != nil && input.Name() != "" && errors.As(err, &ee) && strings.HasPrefix(ee.Field, t.String()+".") {
 		// An anonymous section's member is named from the Input, as every other refusal names it.
@@ -181,6 +221,7 @@ type key struct {
 	t reflect.Type
 	m Mode
 	v string
+	d string // the fingerprint of the SectionDocs an anonymous Body or Form was described with
 }
 
 type entry struct {
@@ -215,11 +256,13 @@ func (r *Registry) codecOptions(m Mode) jsoncodec.Options {
 
 // Schema returns the schema of t for mode m. The codec compiles t first: whatever it refuses
 // is returned as its error, unchanged. Components the schema needs are added to the Registry.
-func (r *Registry) Schema(t reflect.Type, m Mode) (Schema, error) { return r.schema(t, m, false) }
+func (r *Registry) Schema(t reflect.Type, m Mode) (Schema, error) {
+	return r.schema(t, m, false, nil)
+}
 
 // schema is Schema for a Body (form false) or a Form (form true), whose members' rule tags are
 // read as a Form member's.
-func (r *Registry) schema(t reflect.Type, m Mode, form bool) (Schema, error) {
+func (r *Registry) schema(t reflect.Type, m Mode, form bool, docs *SectionDocs) (Schema, error) {
 	if r.opt.Body != nil {
 		if bt, ok := r.opt.Body(t); ok {
 			t = bt
@@ -238,7 +281,19 @@ func (r *Registry) schema(t reflect.Type, m Mode, form bool) (Schema, error) {
 	}
 	r.final = nil
 	g := &gen{r: r, m: m, o: o, building: map[key]*entry{}}
-	return g.schema(t)
+	if !docs.empty() {
+		g.docs, g.docRoot, g.docUsed = docs, t, map[string]bool{}
+	}
+	sch, err := g.schema(t)
+	if err != nil {
+		return nil, err
+	}
+	if g.docs != nil {
+		if err := g.unusedDocs(); err != nil {
+			return nil, err
+		}
+	}
+	return sch, nil
 }
 
 type gen struct {
@@ -246,6 +301,33 @@ type gen struct {
 	m        Mode
 	o        jsoncodec.Options
 	building map[key]*entry
+
+	// docs are the descriptions of the fields of the unnamed structs of a Body or Form (SectionDocs);
+	// path is the dotted name of the struct being described from the section's, and docSeen the dotted
+	// names of the wire fields of those structs, for a refusal that lists them.
+	docs    *SectionDocs
+	docRoot reflect.Type
+	path    string
+	docUsed map[string]bool
+	docSeen []string
+}
+
+// unusedDocs is the refusal of the first key of the docs that named no wire field of an unnamed struct.
+func (g *gen) unusedDocs() error {
+	if len(g.docSeen) == 0 {
+		return nil // the section's component was built by an earlier route of the same Input, which checked the keys
+	}
+	for _, c := range []struct {
+		method string
+		keys   []string
+	}{{"Descriptions", slices.Sorted(maps.Keys(g.docs.Descriptions))}, {"DeprecatedFields", slices.Sorted(maps.Keys(g.docs.Deprecated))}} {
+		for _, k := range c.keys {
+			if !g.docUsed[c.method+"\x00"+k] {
+				return &DocKeyError{Method: c.method, Key: k, Fields: g.docSeen}
+			}
+		}
+	}
+	return nil
 }
 
 // refTo stands for "#/components/schemas/<name>" until the names are known.
@@ -260,6 +342,9 @@ func (g *gen) schema(t reflect.Type) (Schema, error) {
 		return nil, err
 	}
 	k := key{t: t, m: g.m}
+	if g.docs != nil && t == g.docRoot {
+		k.d = g.docs.fingerprint()
+	}
 	_, isAnon := g.r.anon[t]
 	named := t.Name() != "" || isAnon
 	switch sh.Kind {
@@ -458,8 +543,35 @@ func (g *gen) object(t reflect.Type, sh jsoncodec.Shape) (Schema, error) {
 	if err != nil {
 		return nil, err
 	}
+	// An unnamed struct of a Body or a Form has no method: the Input's own keys describe its fields,
+	// by dotted name. A named struct describes its own, and what is inside it is not the section's.
+	docs, path := g.docs, g.path
+	if docs != nil && t.Name() != "" {
+		g.docs = nil
+	}
+	defer func() { g.docs, g.path = docs, path }()
 	for _, f := range sh.Fields {
+		dotted := g.path + goName(f.GoPath)
+		if g.docs != nil {
+			g.docSeen = append(g.docSeen, dotted)
+			if d, ok := g.docs.Descriptions[dotted]; ok {
+				if descs == nil {
+					descs = map[string]string{}
+				}
+				descs[goName(f.GoPath)] = d
+				g.docUsed["Descriptions\x00"+dotted] = true
+			}
+			if g.docs.Deprecated[dotted] {
+				if deprecated == nil {
+					deprecated = map[string]bool{}
+				}
+				deprecated[goName(f.GoPath)] = true
+				g.docUsed["DeprecatedFields\x00"+dotted] = true
+			}
+			g.path = dotted + "."
+		}
 		fs, err := g.schema(f.Type)
+		g.path = path
 		if err != nil {
 			return nil, err
 		}

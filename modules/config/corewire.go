@@ -6,7 +6,7 @@ import (
 	"github.com/nevindra/bites/internal/wire"
 )
 
-// This file is the one place the module reads the core's internal package, so that the day the
+// This file is the one place the module reads the core's internal package (a kept exception, ADR 0080: the core does not export its rule parser, for one caller). The day the
 // core exports what it needs (ADR 0070: a module uses the exported API and nothing else) the
 // change is this file and nothing else. What it takes, by name: ParseFieldRules, PlaceConfig,
 // FieldRules (with Constraint, Items, Members and their OK, OKString, OKInt, OKFloat, InRangeInt,

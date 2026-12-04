@@ -78,7 +78,7 @@ func TestEveryDeclarationFitsTheSchema(t *testing.T) {
 
 func TestACreatedRoomAnswers201WithItsLocation(t *testing.T) {
 	c, _ := start(t)
-	r := as(c, "ada").Post("/rooms", room("general")).Expect(201).ExpectHeader("Location", "/rooms/1/messages?limit=50")
+	r := as(c, "ada").Post("/rooms", room("general")).Expect(201).ExpectHeader("Location", "/rooms/1/messages")
 	if room := bitetest.JSON[Room](r); room.ID != 1 || room.Name != "general" || room.CreatedAt.IsZero() {
 		t.Fatalf("%+v", room)
 	}
@@ -139,7 +139,7 @@ func TestAPageLimitOutsideTheBoundsIsA400NamingQueryLimit(t *testing.T) {
 func TestAMessageIsStoredWithItsAuthorFromTheToken(t *testing.T) {
 	c, _ := start(t)
 	newRoom(t, c, "general")
-	r := as(c, "grace").Post("/rooms/1/messages", Say{Text: "hello"}).Expect(201).ExpectHeader("Location", "/rooms/1/messages?limit=50")
+	r := as(c, "grace").Post("/rooms/1/messages", Say{Text: "hello"}).Expect(201).ExpectHeader("Location", "/rooms/1/messages")
 	if m := bitetest.JSON[Message](r); m.Author != "grace" || m.Text != "hello" || m.RoomID != 1 || m.ID == 0 {
 		t.Fatalf("%s", r.Text())
 	}
@@ -208,7 +208,7 @@ func TestAnInvalidSocketMessageClosesTheSocketWith1007AndStoresNothing(t *testin
 		ws.SendText(bad)
 		ws.ExpectClose(1007)
 	}
-	if page := bitetest.JSON[pg.FeedPage[Message]](c.Get("/rooms/1/messages?limit=50").Expect(200)); len(page.Items) != 0 {
+	if page := bitetest.JSON[pg.FeedPage[Message]](c.Get("/rooms/1/messages").Expect(200)); len(page.Items) != 0 {
 		t.Fatalf("stored %+v", page)
 	}
 }
@@ -273,7 +273,7 @@ func TestTheOpenAPIDocumentDescribesTheRoutesAndTheSocketsHandshake(t *testing.T
 func TestBehindAProxyThatStripsAPrefixTheLocationAndTheDocumentsServersCarryThePublicURL(t *testing.T) {
 	s := settings(t, "CHAT_PUBLIC_URL=https://example.com/chat")
 	c := instance(t, s, database(t), bitetest.NewBroker())
-	as(c, "ada").Post("/rooms", room("general")).Expect(201).ExpectHeader("Location", "/chat/rooms/1/messages?limit=50")
+	as(c, "ada").Post("/rooms", room("general")).Expect(201).ExpectHeader("Location", "/chat/rooms/1/messages")
 	doc := bitetest.JSON[struct{ Servers []struct{ URL string } }](c.Get("/openapi.json").Expect(200))
 	if len(doc.Servers) != 1 || doc.Servers[0].URL != "https://example.com/chat" {
 		t.Fatalf("%+v", doc)

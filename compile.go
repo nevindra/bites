@@ -299,10 +299,10 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 				}
 				b.rules = bodyRules
 				if b.kind == bodyReader && !c.cfg.maxBodySet {
-					return refusalf("%s is a BodyReader, but the route has no MaxBody: how much a route may receive is the application's decision (a part wants 8 MiB, a video 2 GiB), so there is no default; give MaxBody(n) to the route or to a group above it", where)
+					return refusalf("%s is a BodyReader, but the route has no MaxBody: how much a route may receive is the application's decision (a part wants 8 MiB, a video 2 GiB), so there is no default; give the route MaxBody(n)", where)
 				}
 				if b.kind == bodyUpload && !c.cfg.maxBodySet {
-					return refusalf("%s is an Upload, but the route has no MaxBody: how much a route may receive is the application's decision (an avatar wants 2 MiB, a video 2 GiB), so there is no default; give MaxBody(n) to the route or to a group above it", where)
+					return refusalf("%s is an Upload, but the route has no MaxBody: how much a route may receive is the application's decision (an avatar wants 2 MiB, a video 2 GiB), so there is no default; give the route MaxBody(n)", where)
 				}
 				if c.cfg.decodersSet && (b.kind == bodyReader || b.kind == bodyUpload || b.kind == bodyMultipart) {
 					return refusalf("%s is read as a stream, which the framework does not decode, but the route is given Decompress: a compressed multipart Form, Upload or BodyReader body is not supported, so drop Decompress from this route (an app-wide Options.Decompression leaves such a route alone)", where)

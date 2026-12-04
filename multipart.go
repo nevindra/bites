@@ -277,12 +277,12 @@ func (c *compiler) formMaxBody(goPath string, s *textSection) error {
 			if c.cfg.maxBodySet {
 				return nil
 			}
-			return refusalf("%s is a FormFile with no maxsize, so the most the route may receive cannot be derived from %s: give it validate:\"maxsize=5MiB\" (with accept for the types it takes), or give the route or its group MaxBody", f.goPath, goPath)
+			return refusalf("%s is a FormFile with no maxsize, so the most the route may receive cannot be derived from %s: give it validate:\"maxsize=5MiB\" (with accept for the types it takes), or give the route MaxBody", f.goPath, goPath)
 		case spec.kind == fileMany && spec.items == nil:
 			if c.cfg.maxBodySet {
 				return nil
 			}
-			return refusalf("%s is a list of files with no count, so how many files it holds, and the most the route may receive, cannot be derived from %s: state the most it holds with validate:\"max=4\" on the field, or give the route or its group MaxBody", f.goPath, goPath)
+			return refusalf("%s is a list of files with no count, so how many files it holds, and the most the route may receive, cannot be derived from %s: state the most it holds with validate:\"max=4\" on the field, or give the route MaxBody", f.goPath, goPath)
 		case spec.kind == fileMany:
 			if m := int64(spec.items.Max); spec.maxSize > math.MaxInt64/m {
 				add(math.MaxInt64)

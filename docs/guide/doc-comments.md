@@ -60,37 +60,28 @@ A paragraph of the comment that starts with `Deprecated:`, the convention of `go
 
 A deprecated field is still accepted and still sent; the document only says so. `Deprecated()` on a route deprecates the whole operation.
 
-## Name the struct of a body
+## Comment the fields of an anonymous body
 
-A comment on a field of an anonymous struct reaches no document, because the generator writes a method and an unnamed struct has no type to hang one on:
+A `Body` or a `Form` written as an unnamed struct is described too. The generator writes the comments of its fields, at any depth of unnamed structs, in the `Descriptions` of the Input that holds it, under the dotted name from that Input:
 
 ```go
 type CreateNote struct {
 	Body struct {
-		Title string // never described
+		// Title is the headline.
+		Title string `validate:"min=1,max=200"`
+		Meta  struct {
+			// Pinned keeps the note at the top.
+			Pinned bool
+		}
 	}
 }
 ```
 
-Give the struct a name and make it the field's type; the generator describes the named type, and the document names the component after it:
-
-```go
-// NoteBody is what a client sends to write a note.
-type NoteBody struct {
-	// Title is the headline.
-	Title string `validate:"min=1,max=200"`
-}
-
-type CreateNote struct {
-	Body NoteBody
-}
-```
-
-`bites-doc` says so on standard error when it meets a commented field of an anonymous struct, naming the field and the type to write.
+The Input's `Descriptions` then has `"Body.Title"` and `"Body.Meta.Pinned"`, and a `Deprecated:` paragraph puts the dotted name in `DeprecatedFields`. Registration checks each dotted name against the fields of the unnamed structs, as it checks any name, so a comment on a field that is not on the wire, or a name left behind by a rename, is refused with the fields there are. A `Body` of a named type describes its own fields: write the comment on the field of that type, and a dotted name that reaches into it is refused. Only a field named `Body` or `Form` gets this: a comment on a field of any other unnamed struct (a `Meta struct{...}` of a response) reaches no document, and `bites-doc` says so on standard error, naming the type to declare.
 
 ## What it describes, and what it tells you
 
-Every named struct type in the package with a documented, exported field gets a method, unexported types included, and so do the fields of a same-package struct it embeds by value, as the codec reads them. An embedded struct that has a `json` name is a field of its own and its fields stay with it. An embedded struct from another package describes itself, if that package runs `bites-doc`; a comment on an embedded field describes nothing. A field with `json:"-"` is not on the wire, so a comment on it is reported and left out. A struct with an `env` or `flag` tag, and the structs its fields are made of, are configuration and get no method, because [`config.Load`](./configuration.md) refuses a type that has one.
+Every named struct type in the package with a documented, exported field gets a method, unexported types included, and so do the fields of a same-package struct it embeds by value, as the codec reads them. An embedded struct that has a `json` name is a field of its own and its fields stay with it. An embedded struct from another package describes itself, if that package runs `bites-doc`; a comment on an embedded field describes nothing. A field with `json:"-"` is not on the wire, so a comment on it is reported and left out. A settings struct for [`config.Load`](./configuration.md) gets its methods like any other: `Load` shows each description under its setting in the `-h` usage, and marks a deprecated one.
 
 A struct that declares `Descriptions` or `DeprecatedFields` by hand makes `bites-doc` fail, naming the type and the file: delete the method and write the comments.
 

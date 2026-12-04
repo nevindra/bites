@@ -120,6 +120,21 @@ func (h *health) wantsTraffic() bool {
 	return true
 }
 
+// notReady is the names of the Components whose Ready answers false, in Manage order. It is
+// read after Check, which fixes the Readiers, and reads each one's flag as /readyz does.
+func (a *App) notReady() []string {
+	a.mu.Lock()
+	rs := a.health.readiers
+	a.mu.Unlock()
+	var names []string
+	for _, r := range rs {
+		if !r.Ready() {
+			names = append(names, componentName(r))
+		}
+	}
+	return names
+}
+
 // answerHealth answers a request for one of the paths of Options.Health, and reports whether it did.
 // It runs before app middleware, and writes fixed bytes into the engine's buffer.
 func (a *App) answerHealth(ex *engine.Exchange, method, path []byte) bool {

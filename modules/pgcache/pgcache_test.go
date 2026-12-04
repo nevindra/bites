@@ -196,3 +196,12 @@ func TestTheStoreIsNamedByItsTableSoTwoTablesAreTwoComponents(t *testing.T) {
 		t.Fatalf("Stores are named %q and %q, want pgcache/t_a and pgcache/t_b", a, b)
 	}
 }
+
+func TestAStoreNeverGivenToManageFailsItsFirstUseSayingToGiveItToManage(t *testing.T) {
+	pool := pgtest.Open(t)
+	st := pgcache.New(pool) // no pgtest.Migrate: nothing made the table
+	_, _, err := st.Get(ctx, "k")
+	if err == nil || !strings.Contains(err.Error(), "pgcache: get:") || !strings.Contains(err.Error(), "give the Store to app.Manage beside the pool, as app.Manage(db, store)") {
+		t.Fatalf("%v", err)
+	}
+}

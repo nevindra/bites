@@ -66,15 +66,11 @@ func (c *Chat) CreateRoom(ctx context.Context, in CreateRoom) (bites.Created[Roo
 	return createdIn(c, room.ID, room), nil
 }
 
-// firstPage is the limit a client that follows a Location reads the history with: the default of
-// pg.FeedQuery.Limit, which Route.URL writes into the URL because the field is not an Opt.
-const firstPage = 50
-
 // createdIn is the 201 of something made in a room: its Location is the room's history, built from
-// the route that serves it. The Location is a path the client follows, so it carries the prefix a
+// the route that serves it, with no ?limit= since a limit left at zero is the route's own default. The Location is a path the client follows, so it carries the prefix a
 // proxy in front strips (ADR 0025): the app is told it by CHAT_PUBLIC_URL rather than by a header.
 func createdIn[T any](c *Chat, room int64, body T) bites.Created[T] {
-	return bites.Created[T]{Body: body, Location: c.prefix + c.history.URL(ReadHistory{ID: room, FeedQuery: pg.FeedQuery{Limit: firstPage}})}
+	return bites.Created[T]{Body: body, Location: c.prefix + c.history.URL(ReadHistory{ID: room})}
 }
 
 // ListRooms is the Input of GET /rooms: ?after= is the next of the page before, and ?limit= is

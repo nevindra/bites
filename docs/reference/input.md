@@ -915,7 +915,7 @@ Refused at Registration:
 
 | Mistake | Reason in the message |
 |---|---|
-| no `MaxBody` on the route | `UploadIn.Body is an Upload, but the route has no MaxBody: how much a route may receive is the application's decision (an avatar wants 2 MiB, a video 2 GiB), so there is no default; give MaxBody(n) to the route or to a group above it` |
+| no `MaxBody` on the route | `UploadIn.Body is an Upload, but the route has no MaxBody: how much a route may receive is the application's decision (an avatar wants 2 MiB, a video 2 GiB), so there is no default; give the route MaxBody(n)` |
 | an Upload on a GET, HEAD or DELETE route | `UploadIn.Body is the request body, but a GET route has no request body` |
 | an Upload as a field of a JSON body, or a list of them | `UploadInJSON.Body holds an Upload; an Upload is the whole Body, read part by part, not a field of a JSON body` |
 | an Upload in a text field | `UploadInQuery.File: bites.Upload is a struct; text holds one scalar, ...` |
@@ -1001,7 +1001,7 @@ Refused at Registration:
 
 | Mistake | Reason in the message |
 |---|---|
-| no `MaxBody` on the route | `BodyReaderIn.Body is a BodyReader, but the route has no MaxBody: how much a route may receive is the application's decision (a part wants 8 MiB, a video 2 GiB), so there is no default; give MaxBody(n) to the route or to a group above it` |
+| no `MaxBody` on the route | `BodyReaderIn.Body is a BodyReader, but the route has no MaxBody: how much a route may receive is the application's decision (a part wants 8 MiB, a video 2 GiB), so there is no default; give the route MaxBody(n)` |
 | a BodyReader on a GET, HEAD or DELETE route | `BodyReaderIn.Body is the request body, but a GET route has no request body` |
 | a BodyReader as a field of a JSON body, or a list of them | `BodyReaderInJSON.Body holds a BodyReader; a BodyReader is the whole Body, read as it arrives, not a field of a JSON body` |
 
@@ -1070,8 +1070,8 @@ Refused at Registration (each a row of the refusal table, after the route label)
 
 | Mistake | Message |
 |---|---|
-| a `FormFile` with no `maxsize` | `X.Form.Cover is a FormFile with no maxsize, so the most the route may receive cannot be derived from X.Form: give it validate:"maxsize=5MiB" (with accept for the types it takes), or give the route or its group MaxBody`; beside a `validate` tag that lacks it, `X.Form.Cover: validate:"accept=image/png": a file states the largest size it may have: add maxsize=5MiB (in B, KiB, MiB or GiB)` |
-| a list of files with no `max` | `X.Form.Pics is a list of files with no count, so how many files it holds, and the most the route may receive, cannot be derived from X.Form: state the most it holds with validate:"max=4" on the field, or give the route or its group MaxBody` |
+| a `FormFile` with no `maxsize` | `X.Form.Cover is a FormFile with no maxsize, so the most the route may receive cannot be derived from X.Form: give it validate:"maxsize=5MiB" (with accept for the types it takes), or give the route MaxBody`; beside a `validate` tag that lacks it, `X.Form.Cover: validate:"accept=image/png": a file states the largest size it may have: add maxsize=5MiB (in B, KiB, MiB or GiB)` |
+| a list of files with no `max` | `X.Form.Pics is a list of files with no count, so how many files it holds, and the most the route may receive, cannot be derived from X.Form: state the most it holds with validate:"max=4" on the field, or give the route MaxBody` |
 | a `MaxBody` below the derived number | `X.Form: the route is given MaxBody(1048576), but a valid request to this form can be 1703936 bytes (the maxsize of its files, 1048576 bytes of text by Limits.MaxFormBytes when it has a text field, and 1024 bytes of framing for each of 128 parts by MaxParts): leave MaxBody off the route so it is derived, or give at least MaxBody(1703936)` |
 | a `FormFile` in a `path`, `query`, `header` or `cookie` field | `NewListing.Cover is a FormFile outside a Form; a file is a part of a multipart body, so make it a member of the Input's Form field` |
 | a `FormFile` in a JSON Body | `X.Body.Cover is a FormFile in a JSON body; a file is a part of a multipart body, so move the fields to the Form field of the Input, which is read as multipart/form-data when it holds a file` |

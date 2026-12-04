@@ -233,7 +233,7 @@ Isolation is the isolation level of a transaction `pg.Tx` begins. A serializable
 func ReadSchema(ctx context.Context, db DB) (Schema, error)
 ```
 
-ReadSchema reads the shape of the database db reaches from Postgres's catalogs and returns it as a [`Schema`](#pgschema): in four read-only queries, with no write and no lock, the ordinary and partitioned tables of every schema but `information_schema` and Postgres's own `pg_*` schemas. The generated application's `schema` command prints it as JSON ([ADR 0113](../adr/0113-a-generated-application-is-one-binary-whose-first-argument-names-what-it-runs-and-its-built-in-commands-are-what-tools-read.md)). It returns the error of the first query that fails, and for a nil `db` an error saying to give the pool.
+ReadSchema reads the shape of the database db reaches from Postgres's catalogs and returns it as a [`Schema`](#pgschema): in four read-only queries, with no write and no lock, the ordinary and partitioned tables of the schemas on the connection's `search_path` (`current_schemas(false)`), the ones the application's statements see, so a schema another service or test makes or drops at the same time neither shows nor fails it. The generated application's `schema` command prints it as JSON ([ADR 0113](../adr/0113-a-generated-application-is-one-binary-whose-first-argument-names-what-it-runs-and-its-built-in-commands-are-what-tools-read.md)). It returns the error of the first query that fails, and for a nil `db` an error saying to give the pool.
 
 ### `pg.Schema`
 
@@ -819,7 +819,7 @@ Begin, in `github.com/nevindra/bites/modules/pg/pgtest`, begins a transaction on
 func Check(t testing.TB, db pg.DB)
 ```
 
-Check prepares every declaration linked into the test binary against the database db reaches (the pool of `pgtest.Open` after `Migrate`, or the transaction of `Begin`) and fails the test with the list of those that do not fit, each with the line that declared it: the check [`Pool.Check`](#pgpoolcheck) makes at the start of the app, in a test. One test per package that declares statements, or one for the app whose test binary imports them all, is enough.
+Check prepares every declaration linked into the test binary against the database db reaches (the pool of `pgtest.Open` after `Migrate`, or the transaction of `Begin`) and fails the test with the list of those that do not fit, each with the line that declared it: the check [`Pool.Check`](#pgpoolcheck) makes at the start of the app, in a test. A table whose id is `GENERATED ALWAYS AS IDENTITY` passes with the field tagged `db:",default"`, which `Insert` leaves out while it is zero: the check prepares the insert with `OVERRIDING SYSTEM VALUE`, since it prepares it with every field. A `GENERATED ALWAYS AS IDENTITY` column whose field is not tagged `db:",default"` is refused, since `Insert` would write it and Postgres would refuse the row: `the column "id" of ledger is GENERATED ALWAYS AS IDENTITY, which refuses a value, and LedgerRow.ID is not tagged default, so Insert would write it and Postgres would refuse the row: tag the field db:",default"`. One test per package that declares statements, or one for the app whose test binary imports them all, is enough.
 
 ### `pgtest.Exists`
 

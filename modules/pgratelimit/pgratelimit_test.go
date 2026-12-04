@@ -545,3 +545,12 @@ func TestTheSweepOfAnAppsStoreJudgesIdleOnTheAppClock(t *testing.T) {
 		t.Fatalf("%d rows left on the app's clock after the sweeps; want only the bucket that is not yet full", left)
 	}
 }
+
+func TestAStoreNeverGivenToManageFailsItsFirstUseSayingToGiveItToManage(t *testing.T) {
+	pool := pgtest.Open(t)
+	st := pgratelimit.New(pool) // no pgtest.Migrate: nothing made the table
+	_, err := take(st, time.Now(), limit.Take{Limiter: "login", Key: "k", Burst: 1, Interval: time.Hour})
+	if err == nil || !strings.Contains(err.Error(), "pgratelimit: take:") || !strings.Contains(err.Error(), "give the Store to app.Manage beside the pool, as app.Manage(db, store)") {
+		t.Fatalf("%v", err)
+	}
+}

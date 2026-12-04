@@ -215,7 +215,7 @@ Copy what you need before returning, or stream it to its destination inside the 
 **Each of these panics naming the route** ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)):
 
 ```text
-POST /up: Up.Body is an Upload, but the route has no MaxBody: how much a route may receive is the application's decision (an avatar wants 2 MiB, a video 2 GiB), so there is no default; give MaxBody(n) to the route or to a group above it
+POST /up: Up.Body is an Upload, but the route has no MaxBody: how much a route may receive is the application's decision (an avatar wants 2 MiB, a video 2 GiB), so there is no default; give the route MaxBody(n)
 	registered at main.go:15
 ```
 

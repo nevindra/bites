@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"reflect"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -265,6 +266,38 @@ func (a *App) runnerService(e serviceEntry) Service {
 	}
 }
 
+// usedValue is a value an App function (NewSessions) was handed and that brings migrations: it
+// must be given to Manage, or its table does not exist when the first request reaches it.
+type usedValue struct {
+	v          any
+	what       string // the call that took it: NewSessions[Login]: Store
+	where      string
+	migrations migrate.Set
+}
+
+// uses records that fn, called at where, was given v, so that Check refuses it when it brings
+// migrations (it is a MigrationSource) and was never given to Manage: a store whose table is made
+// by its migrations fails its first request with "relation does not exist" otherwise. The cost is
+// one assertion at Registration and none on a request (ADR 0079). The refusal is Check's, and so
+// is the start of a real server's and a deployment's check; bitetest.New does not make it, since a
+// test makes the tables by hand with pgtest.Migrate and has no database pool to give Manage.
+func (a *App) uses(v any, what, where string) {
+	src, ok := v.(MigrationSource)
+	if !ok || v == nil {
+		return
+	}
+	a.mu.Lock()
+	a.life.used = append(a.life.used, usedValue{v: v, what: what, where: where, migrations: src.Migrations()})
+	a.mu.Unlock()
+}
+
+// sameComponent says whether two values are the same Component: equal, when their type can be
+// compared (a pointer to a store), never a panic for one that cannot.
+func sameComponent(a, b any) bool {
+	ta := reflect.TypeOf(a)
+	return ta != nil && ta == reflect.TypeOf(b) && ta.Comparable() && a == b
+}
+
 // checkComponents is Check's part for the Components: one Migrator, and one at all when a set is
 // given. It fixes the Readiers of /readyz.
 func (a *App) checkComponents() []*RegistrationError {
@@ -287,6 +320,21 @@ func (a *App) checkComponents() []*RegistrationError {
 		}
 		if (e.source != nil || len(e.sets) > 0) && source == nil {
 			source = e
+		}
+	}
+	for _, u := range a.life.used {
+		if a.life.hand {
+			break
+		}
+		managed := false
+		for i := range a.life.services {
+			if e := &a.life.services[i]; e.source != nil && sameComponent(e.source, u.v) {
+				managed = true
+				break
+			}
+		}
+		if !managed {
+			errs = append(errs, &RegistrationError{msg: fmt.Sprintf("app: %s: %s brings migrations (the set %q) but was never given to app.Manage, so its table is not created and the first request that uses it fails with relation does not exist: give it to Manage beside the database pool, as app.Manage(db, store)\n\tregistered at %s", u.what, componentName(u.v), u.migrations.Name, u.where)})
 		}
 	}
 	if source != nil && migrator == nil {
@@ -326,6 +374,8 @@ type liveService struct {
 // lifecycle is the app's services and the one start and one stop they go through (ADR 0079).
 type lifecycle struct {
 	services []serviceEntry // App.Manage, in order; guarded by App.mu, frozen by Check
+	used     []usedValue    // what an App function was given that has migrations, to be Managed; guarded by App.mu
+	hand     bool           // bitetest.New starts the app: its tables may be made by hand (pgtest.Migrate), so used is not held to Manage; guarded by App.mu
 	timeout  time.Duration  // Options.ComponentTimeout; 0 is the default
 
 	mu        sync.Mutex

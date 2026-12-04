@@ -2,10 +2,13 @@ package bites_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/migrate"
 )
 
 // The rows of the refusal table of ADR 0007 for NewSessions. The harness (here, at, the runner and
@@ -16,6 +19,14 @@ type sessionChan chan int
 
 // sessionIface is a named interface, which no cookie can be decoded into.
 type sessionIface interface{ Name() string }
+
+// migratingStore is a session store that, like pgsession's, brings the migrations of its table.
+type migratingStore struct{ *memStore }
+
+func (migratingStore) Name() string { return "fake/sessions" }
+func (migratingStore) Migrations() migrate.Set {
+	return migrate.Set{Name: "fake/sessions", Migrations: []migrate.Migration{{Version: 1, SQL: "CREATE TABLE fake_sessions ()"}}}
+}
 
 func TestEveryMistakeInSessionsIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testing.T) {
 	runRefusals(t, "refusal_session_test.go", []refusal{
@@ -28,6 +39,10 @@ func TestEveryMistakeInSessionsIsRefusedAtRegistrationWithTheMessageWrittenForIt
 			bites.NewSessions[Cart](a, at(bites.SessionOptions{Keys: []bites.Key{key(1)}}))
 		},
 			"NewSessions[Cart]: called after Check, which has compiled every route already, so the routes that ask for Session[Cart] would not have it: call NewSessions before Check, ListenAndServe, Serve or bitetest.New", false},
+		{"a session store that brings migrations and was never given to Manage is refused at Check", func(a *bites.App) {
+			bites.NewSessions[Cart](a, at(bites.SessionOptions{Keys: []bites.Key{key(1)}, Store: migratingStore{newMemStore()}}))
+		},
+			"app: NewSessions[Cart]: Store: fake/sessions brings migrations (the set \"fake/sessions\") but was never given to app.Manage, so its table is not created and the first request that uses it fails with relation does not exist: give it to Manage beside the database pool, as app.Manage(db, store)\n\tregistered at refusal_session_test.go:%d", true},
 		{"a second NewSessions on one app is refused at construction", func(a *bites.App) {
 			bites.NewSessions[Cart](a, atFirst(bites.SessionOptions{Keys: []bites.Key{key(1)}}))
 			bites.NewSessions[Login](a, at(bites.SessionOptions{Keys: []bites.Key{key(2)}, Store: newMemStore()}))
@@ -107,4 +122,41 @@ func TestEveryMistakeInSessionsIsRefusedAtRegistrationWithTheMessageWrittenForIt
 		},
 			"app: Provide[Cart]: this scope already has a Provider of Cart (at refusal_session_test.go:%[2]d); a scope has one Provider for a type\n\tregistered at refusal_session_test.go:%[1]d", true},
 	})
+}
+
+// fakeMigrator is the Component that runs the sets of the app, as a database pool does.
+type fakeMigrator struct{ sets []migrate.Set }
+
+func (m *fakeMigrator) Migrate(_ context.Context, sets ...migrate.Set) error {
+	m.sets = append(m.sets, sets...)
+	return nil
+}
+
+func TestASessionStoreWithMigrationsGivenToManageStartsAndItsSetIsMigrated(t *testing.T) {
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	store := migratingStore{newMemStore()}
+	db := &fakeMigrator{}
+	bites.NewSessions[Cart](app, bites.SessionOptions{Keys: []bites.Key{key(1)}, Store: store})
+	app.Manage(db, store)
+	bitetest.New(t, app)
+	if len(db.sets) != 1 || db.sets[0].Name != "fake/sessions" {
+		t.Fatalf("the store's set was not migrated: %+v", db.sets)
+	}
+}
+
+func TestAStoreWhoseTablesATestMadeByHandStartsUnderBitetestNewButNotUnderCheck(t *testing.T) {
+	store := migratingStore{newMemStore()}
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	bites.NewSessions[Cart](app, bites.SessionOptions{Keys: []bites.Key{key(1)}, Store: store})
+	bitetest.New(t, app) // the idiom of pgtest.Migrate(t, db, store.Migrations()) and no Manage
+	if err := app.Check(); err != nil {
+		t.Fatalf("a second Check of the started app: %v", err)
+	}
+
+	other := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	bites.NewSessions[Cart](other, bites.SessionOptions{Keys: []bites.Key{key(1)}, Store: store})
+	err := other.Check()
+	if err == nil || !strings.Contains(err.Error(), "was never given to app.Manage") {
+		t.Fatalf("Check of an app a deployment would start: %v", err)
+	}
 }

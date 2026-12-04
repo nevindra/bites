@@ -6,11 +6,9 @@ package main
 import (
 	"context"
 	"embed"
-	"fmt"
 	"net/netip"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 
 	"[[.Core]]"
@@ -30,7 +28,7 @@ type Settings struct {
 	// TrustedProxies are the networks of the load balancers in front of the app (10.0.0.0/8). Name
 	// them, or every client has the balancer's address and the limits by address limit them all
 	// together.
-	TrustedProxies bites.Opt[Networks] `env:"APP_TRUSTED_PROXIES" flag:"trusted-proxies"`
+	TrustedProxies [[`bites.Opt[[]netip.Prefix]`]] `env:"APP_TRUSTED_PROXIES" flag:"trusted-proxies"`
 [[- if .Auth]]
 	// SessionKey seals the session cookies: 64 hexadecimal characters, openssl rand -hex 32.
 	SessionKey bites.Key `env:"APP_SESSION_KEY"`
@@ -46,27 +44,6 @@ type Settings struct {
 	// query it was opened with to /auth/verify-email/confirm, and shows that the email is verified.
 	VerifyPage string `env:"APP_VERIFY_PAGE" flag:"verify-page" default:"http://localhost:3000/verify-email"`
 [[- end]]
-}
-
-// Networks is a list of networks written as comma-separated prefixes: 10.0.0.0/8, 192.168.0.0/16.
-// Its UnmarshalText is what reads the text, so a bites.Opt[Networks] is a setting that may be absent.
-type Networks []netip.Prefix
-
-// UnmarshalText reads the prefixes; empty text is an empty list, the answer of an app that clients
-// reach directly.
-func (n *Networks) UnmarshalText(text []byte) error {
-	*n = nil
-	for part := range strings.SplitSeq(string(text), ",") {
-		if part = strings.TrimSpace(part); part == "" {
-			continue
-		}
-		p, err := netip.ParsePrefix(part)
-		if err != nil {
-			return fmt.Errorf("%q is not a network: write it as 10.0.0.0/8", part)
-		}
-		*n = append(*n, p)
-	}
-	return nil
 }
 
 // files are the migrations of the app's tables, numbered from 0001, applied in order at start.

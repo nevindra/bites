@@ -32,9 +32,11 @@ type Route[In any] struct {
 // The result is the route's full pattern (the prefixes of its Routers included) with each
 // wildcard replaced by the escaped value of in's path field, then "?" and in's query fields as the
 // route reads them. Fields of in that no URL carries (a header, a cookie, the body, a provided
-// value) are not read, so a handler may pass its own Input. An unset Opt query field is left out;
-// a query field of any other type is written as its value, zero included, because a route that
-// requires it needs it sent. A list is written as repeated keys, a comma-separated field as one
+// value) are not read, so a handler may pass its own Input. An unset Opt query field is left out,
+// and so is a field with a default tag whose value is that default or is left at its zero (a
+// number, a string, a time; a false bool is written), since the route fills the default for a key
+// that is absent; a query field of any other type is written as its value, zero included, because
+// a route that requires it needs it sent. A list is written as repeated keys, a comma-separated field as one
 // value and a map as filter[key]=value, the forms the route reads (ADR 0042). It is a path and not
 // an absolute URL: pass it to Request.PublicURL for the public address.
 //
@@ -339,6 +341,13 @@ func appendQuery(q url.Values, f *textField, t reflect.Type, ptr unsafe.Pointer)
 		s, err := textOf(v)
 		if err != nil {
 			return err
+		}
+		if f.hasDef && (s == f.def || v.IsZero() && v.Kind() != reflect.Bool) {
+			// The route fills its default for a key that is absent, so a value equal to it, and a
+			// number, string or time left at its zero (what a partly filled Input holds), are left
+			// out: the link reads as the route's own default, not as a value nobody asked for. A
+			// bool at false is written, since false is an answer and not an absence.
+			return nil
 		}
 		q.Add(f.wire, s)
 	}

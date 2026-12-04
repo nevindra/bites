@@ -100,11 +100,12 @@ func (U) DeprecatedFields() []string    { return []string{"B"} }
 	}
 }
 
-func TestAnAnonymousStructAGenericTypeAndAFieldOffTheWireAreSaidAndNotWritten(t *testing.T) {
+func TestAnAnonymousBodyOrFormGetsDottedKeysInTheInputsDescriptionsAtAnyDepthAndItsDeprecation(t *testing.T) {
 	dir := pkg(t, map[string]string{"a.go": `package a
 
 type In struct {
 	ID int ` + "`path:\"id\"`" + `
+	// Body is the note.
 	Body struct {
 		// Title is the title.
 		Title string
@@ -112,6 +113,60 @@ type In struct {
 			// N is a number.
 			N int
 		}
+		Tags []struct {
+			// Name is the tag.
+			Name string
+		}
+		// Old is not used.
+		//
+		// Deprecated: use Title.
+		Old string
+		// Hidden is not sent.
+		Hidden string ` + "`json:\"-\"`" + `
+	}
+}
+
+type Upload struct {
+	Form struct {
+		// Name is the name.
+		Name string
+	}
+}
+`})
+	res, err := docgen.Generate(dir, docgen.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := strings.Join(strings.Fields(string(res.Source)), " ") // gofmt aligns the map's values
+	for _, want := range []string{
+		`"Body": "Body is the note."`,
+		`"Body.Title": "Title is the title."`,
+		`"Body.Inner.N": "N is a number."`,
+		`"Body.Tags.Name": "Name is the tag."`,
+		`"Body.Old": "Old is not used.\n\nDeprecated: use Title."`,
+		`func (In) DeprecatedFields() []string {`,
+		`[]string{"Body.Old"}`,
+		`"Form.Name": "Name is the name."`,
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("no %q in\n%s", want, src)
+		}
+	}
+	if strings.Contains(src, "Hidden") {
+		t.Errorf("a field off the wire has no description:\n%s", src)
+	}
+	if joined := strings.Join(res.Notes, "\n"); !strings.Contains(joined, "In.Body.Hidden: has a comment but is not on the wire") {
+		t.Errorf("notes: %s", joined)
+	}
+}
+
+func TestAnAnonymousStructThatIsNotABodyOrAFormAGenericTypeAndAFieldOffTheWireAreSaidAndNotWritten(t *testing.T) {
+	dir := pkg(t, map[string]string{"a.go": `package a
+
+type Out struct {
+	Meta struct {
+		// Page is the page.
+		Page int
 	}
 }
 
@@ -134,8 +189,8 @@ type W struct {
 	}
 	joined := strings.Join(res.Notes, "\n")
 	for _, want := range []string{
-		"In.Body: is an anonymous struct whose fields have comments (Title, Inner.N)",
-		"declare `type InBody struct{...}` with those fields, and make it the type of In.Body",
+		"Out.Meta: is an anonymous struct whose fields have comments (Page)",
+		"declare `type OutMeta struct{...}` with those fields, and make it the type of Out.Meta",
 		"G: a generic type",
 		"W.Hidden: has a comment but is not on the wire",
 	} {
@@ -388,7 +443,7 @@ type V struct {
 	}
 }
 
-func TestAConfigurationStructIsLeftOutBecauseConfigLoadRefusesADescriptionsMethodOnIt(t *testing.T) {
+func TestAConfigurationStructGetsDescriptionsLikeAnyOtherBecauseConfigLoadReadsThemForItsUsage(t *testing.T) {
 	dir := pkg(t, map[string]string{"a.go": `package a
 
 type Settings struct {
@@ -409,23 +464,21 @@ type Note struct {
 	// Title is the title.
 	Title string
 }
-
-type Options struct {
-	// Sort is how to order.
-	Sort string
-}
 `})
 	res, err := docgen.Generate(dir, docgen.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Types) != 2 || res.Types[0] != "Note" || res.Types[1] != "Options" {
+	if got := strings.Join(res.Types, " "); got != "DBSettings Note Settings" {
 		t.Fatalf("types %v", res.Types)
 	}
-	joined := strings.Join(res.Notes, "\n")
-	for _, want := range []string{"Settings: is a configuration struct", "DBSettings: is a configuration struct"} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("no note %q in\n%s", want, joined)
+	src := string(res.Source)
+	for _, want := range []string{`func (Settings) Descriptions()`, `"Listen": "Listen is the address."`, `func (DBSettings) Descriptions()`} {
+		if !strings.Contains(src, want) {
+			t.Errorf("no %q in\n%s", want, src)
 		}
+	}
+	if len(res.Notes) != 0 {
+		t.Errorf("notes: %v", res.Notes)
 	}
 }

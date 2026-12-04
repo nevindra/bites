@@ -2,6 +2,8 @@ package bitetest_test
 
 import (
 	"context"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -161,4 +163,54 @@ func TestWaitEndedReturnsAtOnceWithNothingServedAndWithAnIdleConnection(t *testi
 	idle := srv.Conn("203.0.113.9:4000") // no request sent: idle, not in flight
 	defer idle.Close()
 	srv.WaitEnded()
+}
+
+// warmingComponent is a Component whose Ready turns true on its own goroutine after a real pause:
+// a broker that has not yet connected, a cache still filling.
+type warmingComponent struct {
+	ready atomic.Bool
+	after time.Duration
+}
+
+func (w *warmingComponent) Ready() bool { return w.ready.Load() }
+func (w *warmingComponent) Run(ctx context.Context) error {
+	if w.after >= 0 {
+		time.Sleep(w.after)
+		w.ready.Store(true)
+	}
+	<-ctx.Done()
+	return nil
+}
+
+func TestNewReturnsOnlyOnceEveryComponentIsReadyAsADeploymentSendsNoTrafficBefore(t *testing.T) {
+	w := &warmingComponent{after: 60 * time.Millisecond}
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	app.Manage(w)
+	bitetest.New(t, app)
+	if !w.Ready() {
+		t.Fatal("New returned while a Component was not ready: a request would meet it before /readyz says 200")
+	}
+}
+
+// TestChildNeverReady starts an app whose Component is never ready, and asks /readyz.
+func TestChildNeverReady(t *testing.T) {
+	if os.Getenv("BITETEST_WAIT_CHILD") == "" {
+		t.Skip("run by its parent")
+	}
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	app.Manage(&warmingComponent{after: -1})
+	srv := bitetest.New(t, app)
+	srv.Get("/readyz").Expect(503)
+}
+
+func TestNewGoesOnWithAComponentThatIsNeverReadyAfterTheWaitAndNamesItInTheLog(t *testing.T) {
+	out, took := runWithWait(t, "TestChildNeverReady", "50ms")
+	for _, want := range []string{"--- PASS: TestChildNeverReady", "bitetest.New: *bitetest_test.warmingComponent not ready after 50ms: the test goes on, as the app serves while its Ready returns false and /readyz answers 503"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("no %q in\n%s", want, out)
+		}
+	}
+	if took > 4*time.Second {
+		t.Fatalf("the child took %v: the wait was not the one set", took)
+	}
 }

@@ -365,7 +365,7 @@ func (m *middleware) Serve(ctx context.Context, req bites.Request, next bites.Ne
 	}
 	log := hooks.Logger(req)
 	if route == "" {
-		log.Error("bites: idempotency ran outside a route; give it to a route or a group with Use")
+		log.Error("bites: idempotency ran outside a route; give it to a route with Use")
 		return bites.Response{}, errors.New("idempotency: no route")
 	}
 	body, status, reason := hooks.ReadBody(req)

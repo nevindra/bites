@@ -113,7 +113,7 @@ type formBody struct {
 func TestAFormSectionIsDescribedWithTheSchemaOfItsStructNamedAfterTheInput(t *testing.T) {
 	type UploadNote struct{ Form struct{ Name wire.NonEmpty } }
 	r := New(Options{})
-	s, err := r.FormSchema(reflect.TypeFor[formBody](), Request, nil)
+	s, err := r.FormSchema(reflect.TypeFor[formBody](), Request, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +121,7 @@ func TestAFormSectionIsDescribedWithTheSchemaOfItsStructNamedAfterTheInput(t *te
 		t.Fatalf("a struct body is a reference to its component: %v", s)
 	}
 	anon := reflect.TypeFor[UploadNote]().Field(0).Type
-	if _, err := r.FormSchema(anon, Request, reflect.TypeFor[UploadNote]()); err != nil {
+	if _, err := r.FormSchema(anon, Request, reflect.TypeFor[UploadNote](), nil); err != nil {
 		t.Fatal(err)
 	}
 	comps, err := r.Components()

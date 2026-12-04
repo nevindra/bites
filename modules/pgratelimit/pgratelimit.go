@@ -257,7 +257,7 @@ func (s *Store) Take(ctx context.Context, tk limit.Take) (limit.Decision, error)
 	key := hash(tk.Limiter, tk.Key)
 	var up, cur *int64
 	if err := s.db.QueryRow(ctx, s.q.take, key, t, spend, length).Scan(&up, &cur); err != nil {
-		return limit.Decision{}, fmt.Errorf("pgratelimit: take: %w", err)
+		return limit.Decision{}, fmt.Errorf("pgratelimit: take: %w", s.unmanaged(err))
 	}
 	if up != nil {
 		return limit.Decision{
@@ -270,7 +270,7 @@ func (s *Store) Take(ctx context.Context, tk limit.Take) (limit.Decision, error)
 		// Two instances created the key in the same instant: this statement lost the insert,
 		// so its snapshot has no row yet and the row it was refused by does. Read it once.
 		if err := s.db.QueryRow(ctx, s.q.read, key).Scan(&cur); err != nil {
-			return limit.Decision{}, fmt.Errorf("pgratelimit: take: %w", err)
+			return limit.Decision{}, fmt.Errorf("pgratelimit: take: %w", s.unmanaged(err))
 		}
 	}
 	tat := *cur
@@ -300,7 +300,7 @@ func (s *Store) Sweep(ctx context.Context) (int, error) {
 	for {
 		tag, err := s.db.Exec(ctx, s.q.sweep, cutoff)
 		if err != nil {
-			return total, fmt.Errorf("pgratelimit: sweep: %w", err)
+			return total, fmt.Errorf("pgratelimit: sweep: %w", s.unmanaged(err))
 		}
 		n := int(tag.RowsAffected())
 		total += n
@@ -323,4 +323,15 @@ func (s *Store) Run(ctx context.Context) error {
 		return errors.New("pgratelimit: Run is already running, or has run: a Store has one sweep, so give it to app.Manage once")
 	}
 	return s.sweeper.Run(ctx)
+}
+
+// unmanaged adds to the error of a table that does not exist (42P01) what usually makes it: the
+// Store was not given to app.Manage beside the pool, so its migrations never ran. It costs a
+// type assertion on an error, never on a request that succeeds.
+func (s *Store) unmanaged(err error) error {
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) && pe.Code == "42P01" {
+		return fmt.Errorf("%w; the table %s is made by the Store's migrations: give the Store to app.Manage beside the pool, as app.Manage(db, store)", err, s.opt.Table)
+	}
+	return err
 }

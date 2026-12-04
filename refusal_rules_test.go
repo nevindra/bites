@@ -526,6 +526,42 @@ func (typoQuery) Descriptions() map[string]string { return map[string]string{"Pa
 
 type EmbeddedTypoIn struct{ typoQuery }
 
+type (
+	AnonKeyTypoIn struct {
+		Body struct{ Title string }
+	}
+	AnonDeprecatedTypoIn struct {
+		Body struct{ Title string }
+	}
+	AnonInnerTypoIn struct {
+		Body struct{ Inner struct{ N int } }
+	}
+	AnonNamedBodyIn struct{ Body typoNamedBody }
+	AnonNoSectionIn struct {
+		Body struct{ Title string }
+	}
+	AnonOtherHeadIn struct {
+		Page int `query:"page"`
+		Body struct{ Title string }
+	}
+	AnonFormTypoIn struct {
+		Form struct{ Title string }
+	}
+	typoNamedBody struct{ Title string }
+)
+
+func (AnonKeyTypoIn) Descriptions() map[string]string { return map[string]string{"Body.Titel": "x"} }
+func (AnonDeprecatedTypoIn) DeprecatedFields() []string {
+	return []string{"Body.Titel"}
+}
+func (AnonInnerTypoIn) Descriptions() map[string]string {
+	return map[string]string{"Body.Inner.M": "x"}
+}
+func (AnonNamedBodyIn) Descriptions() map[string]string { return map[string]string{"Body.Title": "x"} }
+func (AnonNoSectionIn) Descriptions() map[string]string { return map[string]string{"Title": "x"} }
+func (AnonOtherHeadIn) Descriptions() map[string]string { return map[string]string{"Query.Page": "x"} }
+func (AnonFormTypoIn) Descriptions() map[string]string  { return map[string]string{"Form.Titel": "x"} }
+
 func typoOutOut(context.Context, Empty) (typoOut, error) { return typoOut{}, nil }
 
 func TestEveryMistakeInARuleTagIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testing.T) {
@@ -769,6 +805,20 @@ func TestEveryMistakeInADescriptionOrADeprecationIsRefusedAtRegistrationWithTheM
 			"GET /x: exStaleSection.DeprecatedFields names Nmae, which is not a field of exStaleSection (its fields: Name)", false},
 		{"a body field description that names no field", func(a *bites.App) { here(); a.Public().Post("/x", ok[TypoBodyIn]) },
 			"POST /x: the API description cannot describe the Body: typoBody.Descriptions names Nmae, which is not a field of typoBody on the wire (its fields: Name)", false},
+		{"a dotted description that names no field of the anonymous Body", func(a *bites.App) { here(); a.Public().Post("/x", ok[AnonKeyTypoIn]) },
+			"POST /x: AnonKeyTypoIn.Descriptions names Body.Titel, which is not a field of the anonymous Body struct on the wire (its fields: Body.Title)", false},
+		{"a dotted deprecation that names no field of the anonymous Body", func(a *bites.App) { here(); a.Public().Post("/x", ok[AnonDeprecatedTypoIn]) },
+			"POST /x: AnonDeprecatedTypoIn.DeprecatedFields names Body.Titel, which is not a field of the anonymous Body struct on the wire (its fields: Body.Title)", false},
+		{"a dotted description that names no field of an inner anonymous struct", func(a *bites.App) { here(); a.Public().Post("/x", ok[AnonInnerTypoIn]) },
+			"POST /x: AnonInnerTypoIn.Descriptions names Body.Inner.M, which is not a field of the anonymous Body struct on the wire (its fields: Body.Inner, Body.Inner.N)", false},
+		{"a dotted description that names no field of the anonymous Form", func(a *bites.App) { here(); a.Public().Post("/x", ok[AnonFormTypoIn]) },
+			"POST /x: AnonFormTypoIn.Descriptions names Form.Titel, which is not a field of the anonymous Form struct on the wire (its fields: Form.Title)", false},
+		{"a dotted description for a Body of a named type", func(a *bites.App) { here(); a.Public().Post("/x", ok[AnonNamedBodyIn]) },
+			"POST /x: AnonNamedBodyIn.Descriptions names Body.Title, but the Body of AnonNamedBodyIn is typoNamedBody, which is not an anonymous struct: a named type describes its own fields (write the comment on the field of typoNamedBody), and Body has no fields of its own", false},
+		{"a description of an Input with no text section that names no field of it", func(a *bites.App) { here(); a.Public().Post("/x", ok[AnonNoSectionIn]) },
+			"POST /x: AnonNoSectionIn.Descriptions names Title, which is not a field of AnonNoSectionIn (its fields: Body)", false},
+		{"a dotted description that does not start with Body or Form", func(a *bites.App) { here(); a.Public().Post("/x", ok[AnonOtherHeadIn]) },
+			"POST /x: AnonOtherHeadIn.Descriptions names Query.Page, which is not a field of AnonOtherHeadIn (its fields: Page); a name with a dot is Body.<field> or Form.<field>, a field of an anonymous Body or Form struct", false},
 		{"a response field description that names no field", func(a *bites.App) { here(); a.Public().Get("/x", typoOutOut) },
 			"GET /x: the API description cannot describe the response typoOut: typoOut.Descriptions names Totl, which is not a field of typoOut on the wire (its fields: Total)", false},
 		{"an embedded section whose Descriptions names a field it lacks", func(a *bites.App) { here(); a.Public().Get("/x", ok[EmbeddedTypoIn]) },

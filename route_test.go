@@ -26,6 +26,15 @@ type linkShow struct {
 	Page   int                   `query:"page"`
 }
 
+type linkPaged struct {
+	Q      string            `query:"q"`
+	Limit  int               `query:"limit" default:"20"`
+	Sort   string            `query:"sort" default:"asc"`
+	Active bool              `query:"active" default:"true"`
+	Quiet  bool              `query:"quiet" default:"false"`
+	Since  bites.Opt[string] `query:"since"`
+}
+
 type linkFile struct {
 	Name string `path:"name"`
 	Rest string `path:"rest"`
@@ -111,6 +120,29 @@ func TestARouteURLWorksOnceTheAppIsCheckedBeforeItServesAndAnUnsetOptIsLeftOut(t
 	in.ID = 7
 	if got := show.URL(in); got != "/users/7?page=0&stages=" {
 		t.Fatalf("URL = %q; an Opt that is unset is left out, and a required field is written as its zero value", got)
+	}
+}
+
+func TestAQueryFieldWithADefaultIsLeftOutWhenItIsTheDefaultOrLeftAtItsZeroAndAFalseBoolIsWritten(t *testing.T) {
+	app := bites.New(linkQuiet())
+	list := app.Public().Get("/notes", func(context.Context, linkPaged) (string, error) { return "", nil })
+	if err := app.Check(); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name string
+		in   linkPaged
+		want string
+	}{
+		{"an Input with only the required field set", linkPaged{Q: "go"}, "/notes?active=false&q=go"},
+		{"every field at the default", linkPaged{Q: "go", Limit: 20, Sort: "asc", Active: true}, "/notes?q=go"},
+		{"a value other than the default", linkPaged{Q: "go", Limit: 5, Sort: "desc", Active: true, Quiet: true}, "/notes?limit=5&q=go&quiet=true&sort=desc"},
+		{"a required field at its zero is still written", linkPaged{Active: true}, "/notes?q="},
+		{"a set Opt is written", linkPaged{Active: true, Since: bites.Some("x")}, "/notes?q=&since=x"},
+	} {
+		if got := list.URL(c.in); got != c.want {
+			t.Errorf("%s: URL = %q, want %q", c.name, got, c.want)
+		}
 	}
 }
 

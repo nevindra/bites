@@ -65,7 +65,7 @@ What Registration refuses, as rows of the refusal table (after the route label, 
 | `ErrorStatus` given 400, 401 or 429 | `GET /x: ErrorStatus[StaleBlocks] is given 429, which the framework answers in a shape of its own (400 lists the Input's mistakes, 401 and 429 carry headers): use a status the handler decides, such as 409 or 422` |
 | `ErrorStatus` for a status the framework already answers on the route | `POST /x: ErrorStatus[StaleBlocks](413): the framework already answers 413 on this route with a shape of its own, so the document cannot state members for it: use a status the handler decides, such as 409 or 422` |
 | `ErrorStatus` given a type that is not a struct | `GET /x: ErrorStatus[string](409): the members of an error are the fields of a struct, so T must be a struct type, as ErrorStatus[StaleBlocks](409)` |
-| `ErrorStatus` given one status twice | `GET /x: ErrorStatus is given 409 twice: state the members of a status once, on the route or on its group` |
+| `ErrorStatus` given one status twice | `GET /x: ErrorStatus is given 409 twice: state the members of a status once, on the route` |
 | `ErrorStatus` with a field written as a member of the problem | `GET /x: ErrorStatus[Clashing](409): a field of Clashing is written as "title", a member the problem body already has (type, title, status, detail, instance, errors, truncated, request_id): give the field another wire name with a json tag` |
 | `ErrorStatus` on an `Undocumented` route | `GET /x: ErrorStatus states answers in the API document, which Undocumented leaves this route out of: give one or the other` |
 | a `MediaType` that is not a media type, or has a wildcard | `GET /x: MediaType "ndjson" is not a media type: give type/subtype, with no wildcard, as "application/x-ndjson" or "text/csv; charset=utf-8"` |
@@ -73,7 +73,7 @@ What Registration refuses, as rows of the refusal table (after the route label, 
 | `SendsHeader` with a name that is not a header name | `GET /x: SendsHeader is given "E Tag", which is not a header name` |
 | `SendsHeader` with `Content-Type` or `Location` | `GET /x: SendsHeader is given Content-Type, which the media type of the answer states: use MediaType`, `GET /x: SendsHeader is given Location, which the answer's type states: return a Created with Location: route.URL(in), an Accepted with its Location, or a redirect` |
 | `SendsHeader` with no description | `GET /x: SendsHeader X-Total-Count has no description: say what the header means to a client, as SendsHeader[int]("X-Total-Count", "...")` |
-| `SendsHeader` given one header twice | `GET /x: SendsHeader is given etag twice: state a header once, on the route or on its group` |
+| `SendsHeader` given one header twice | `GET /x: SendsHeader is given etag twice: state a header once, on the route` |
 | `SendsHeader` of a type that is not text | `GET /x: SendsHeader[[]string] is given for X-List, but a header value is text and []string cannot be read as text (...): use a string, a number, a bool or a named type of one` |
 | an `example` tag its own field refuses | `POST /x: the API description cannot describe the Body: TagExampleBody.Body.H: example:"ab" is refused by the field's own type or rules: must be between 3 and 12 characters: change the example so the field accepts it` |
 | an `example` on a number `Body` member that is not JSON | `... TagExampleNotJSON.Body.N: example:"seven" is not JSON, and a Body member that is not a string has its example written as JSON (a number, true, an object or a list)` |
@@ -318,6 +318,16 @@ func createUser(ctx context.Context, in CreateUser) (bites.Created[NewUser], err
 	return bites.Created[NewUser]{Body: in.Body, Location: "/users/1"}, nil
 }
 ```
+
+**An anonymous `Body` or `Form`.** An unnamed struct has no type to carry a method, so the Input that holds it describes its fields by dotted names in its own `Descriptions` and `DeprecatedFields`: `Body.Title`, `Body.Inner.N` for a struct inside it, `Body.Tags.Name` for the fields of the elements of a list, and `Form.Name` for a `Form`. `bites-doc` writes them from the comments of those fields. Each name is checked against the wire fields of the unnamed structs of that section, and a struct with its own name inside the body describes its own fields (a dotted name that reaches into it is refused). A key of the Input that is not the name of one of its fields and not a dotted name of its `Body` or `Form` is refused too, whether or not the Input has a `path`, `query`, `header` or `cookie` field. These are rows of the refusal table:
+
+| Where | Message (after the route label) |
+|---|---|
+| a dotted name that names no field | `AnonKeyTypoIn.Descriptions names Body.Titel, which is not a field of the anonymous Body struct on the wire (its fields: Body.Title)` |
+| a dotted name in `DeprecatedFields` | `AnonDeprecatedTypoIn.DeprecatedFields names Body.Titel, which is not a field of the anonymous Body struct on the wire (its fields: Body.Title)` |
+| a dotted name for a `Body` of a named type | `AnonNamedBodyIn.Descriptions names Body.Title, but the Body of AnonNamedBodyIn is typoNamedBody, which is not an anonymous struct: a named type describes its own fields (write the comment on the field of typoNamedBody), and Body has no fields of its own` |
+| a dotted name that does not start with `Body` or `Form` | `AnonOtherHeadIn.Descriptions names Query.Page, which is not a field of AnonOtherHeadIn (its fields: Page); a name with a dot is Body.<field> or Form.<field>, a field of an anonymous Body or Form struct` |
+| a name of an Input with no text section that is no field | `AnonNoSectionIn.Descriptions names Title, which is not a field of AnonNoSectionIn (its fields: Body)` |
 
 **Embedded fields.** An Input built from embedded structs of tagged fields, `struct{ FilterQuery; Paging }`, is described by each embedded struct's own method, which describes that struct's own fields; Go promotes neither method when both exist, so the framework reads each type's own, and an embedded type in another package describes itself if that package runs `bites-doc`. The Input's own method, when the generator wrote one, may describe any field, embedded ones included, and wins over an embedded type's entry for the same field. A method that exists only because one embedded type has it, promoted, is not the Input's own. Each method's names are checked against the fields of the type that declares it, so an embedded type that names a field it lacks is a panic naming that type:
 

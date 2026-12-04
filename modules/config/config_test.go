@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"os"
 	"reflect"
 	"strings"
@@ -420,8 +421,69 @@ type withDefaultsMethod struct {
 
 func (withDefaultsMethod) Defaults() map[string]string { return nil }
 
-func TestTheDefaultsWireNamesAndDescriptionsMethodsAreRefusedBecauseTheyAreNoLongerRead(t *testing.T) {
+func TestTheDefaultsAndWireNamesMethodsAreRefusedBecauseTheyAreNoLongerRead(t *testing.T) {
 	mustPanic(t, "withDefaultsMethod has a Defaults method, which is no longer read: a default is the default tag of the field", func() { config.Load[withDefaultsMethod](config.Sources{}) })
+}
+
+type documented struct {
+	Listen string `env:"LISTEN" flag:"listen" default:":8080"`
+	DB     documentedDB
+	Old    bites.Opt[string] `env:"OLD"`
+}
+type documentedDB struct {
+	URL config.Secret `env:"DB_URL" default:"postgres://x"`
+}
+
+// Descriptions is what bites-doc writes from the doc comments of the fields.
+func (documented) Descriptions() map[string]string {
+	return map[string]string{"Listen": "The address the app serves on.", "Old": "Use LISTEN."}
+}
+func (documented) DeprecatedFields() []string { return []string{"Old"} }
+func (documentedDB) Descriptions() map[string]string {
+	return map[string]string{"URL": "The Postgres URL."}
+}
+
+type staleDescription struct {
+	N int `env:"N"`
+}
+
+func (staleDescription) Descriptions() map[string]string {
+	return map[string]string{"Count": "How many."}
+}
+
+type staleDeprecated struct {
+	N int `env:"N"`
+}
+
+func (staleDeprecated) DeprecatedFields() []string { return []string{"Count"} }
+
+type wrongShapeDescriptions struct {
+	N int `env:"N"`
+}
+
+func (wrongShapeDescriptions) Descriptions() map[string]any { return nil }
+
+func TestAGeneratedDescriptionsMethodIsReadForTheUsageAndNeverChangesAValue(t *testing.T) {
+	c := mustLoad[documented](t, config.Sources{Env: []string{"LISTEN=:9"}})
+	if c.Listen != ":9" || c.DB.URL.Reveal() != "postgres://x" {
+		t.Fatalf("%+v", c)
+	}
+	_, err := config.Load[documented](config.Sources{Args: []string{"-h"}})
+	if !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("%v", err)
+	}
+	has(t, err.Error(), "LISTEN: -listen, LISTEN (string, default :8080)\n      The address the app serves on.")
+	has(t, err.Error(), "OLD: OLD (string, optional, deprecated)\n      Use LISTEN.")
+	has(t, err.Error(), "DB_URL: DB_URL (bites.Secret, default [secret])\n      The Postgres URL.")
+	if strings.Contains(err.Error(), "postgres://x") {
+		t.Fatalf("a secret's default is masked in the usage: %s", err)
+	}
+}
+
+func TestADescriptionsOrDeprecatedFieldsKeyThatNamesNoFieldIsRefusedAsStale(t *testing.T) {
+	mustPanic(t, `staleDescription.Descriptions names "Count", which is no field of staleDescription: the generated file is stale; run bites-doc again`, func() { config.Load[staleDescription](config.Sources{}) })
+	mustPanic(t, `staleDeprecated.DeprecatedFields names "Count", which is no field of staleDeprecated`, func() { config.Load[staleDeprecated](config.Sources{}) })
+	mustPanic(t, "wrongShapeDescriptions has a Descriptions method that is not func() map[string]string, the shape bites-doc writes", func() { config.Load[wrongShapeDescriptions](config.Sources{}) })
 }
 
 type validated struct {
@@ -636,6 +698,53 @@ func TestASliceIsAnArrayInAFileAndCommaSeparatedInTheEnvironmentAndAFlag(t *test
 	}
 	e := loadErr[S](t, config.Sources{Env: []string{"PEERS=a", "PORTS=1,x"}})
 	has(t, e.Error(), "PORTS[1]: expected an integer; an element cannot contain a comma here, a list of such values is set in a file (env PORTS)")
+}
+
+func TestAnOptOfAListIsAbsentWhenNothingSetsItAndFilledFromTheEnvironmentAFlagAndAFile(t *testing.T) {
+	type S struct {
+		Nets  bites.Opt[[]netip.Prefix] `env:"NETS" flag:"nets" validate:"min=1"`
+		Names bites.Opt[[]string]       `env:"NAMES"`
+	}
+	c := mustLoad[S](t, config.Sources{})
+	if _, ok := c.Nets.Get(); ok {
+		t.Fatalf("an unset Opt of a list is absent: %+v", c.Nets)
+	}
+	c = mustLoad[S](t, config.Sources{Env: []string{"NETS=10.0.0.0/8, 192.168.0.0/16"}})
+	if v, ok := c.Nets.Get(); !ok || len(v) != 2 || v[1] != netip.MustParsePrefix("192.168.0.0/16") {
+		t.Fatalf("%+v", c.Nets)
+	}
+	c = mustLoad[S](t, config.Sources{Args: []string{"-nets", "10.1.0.0/16"}, Env: []string{"NETS=10.0.0.0/8"}})
+	if v, _ := c.Nets.Get(); len(v) != 1 || v[0] != netip.MustParsePrefix("10.1.0.0/16") {
+		t.Fatalf("a flag beats the environment: %+v", c.Nets)
+	}
+	file := config.File{FS: files(map[string]string{"a.yaml": "names: [a, b]\nnets: [10.0.0.0/8]\n"}), Name: "a.yaml"}
+	c = mustLoad[S](t, config.Sources{Files: []config.File{file}})
+	if v, ok := c.Names.Get(); !ok || !reflect.DeepEqual(v, []string{"a", "b"}) {
+		t.Fatalf("%+v", c.Names)
+	}
+	c = mustLoad[S](t, config.Sources{Env: []string{"NAMES="}})
+	if v, ok := c.Names.Get(); !ok || len(v) != 0 {
+		t.Fatalf("an empty value is a present, empty list: %+v", c.Names)
+	}
+	e := loadErr[S](t, config.Sources{Env: []string{"NETS=10.0.0.0/8,nowhere"}})
+	has(t, e.Error(), "NETS[1]")
+}
+
+func TestARuleOnAnOptOfAListIsHeldWhenTheListIsPresent(t *testing.T) {
+	type S struct {
+		Ports bites.Opt[[]int] `env:"PORTS" validate:"min=1,max=2"`
+	}
+	if _, ok := mustLoad[S](t, config.Sources{}).Ports.Get(); ok {
+		t.Fatal("absent")
+	}
+	e := loadErr[S](t, config.Sources{Env: []string{"PORTS=1,2,3"}})
+	has(t, e.Error(), "PORTS")
+	mustPanic(t, `field Ports: default:"1": a default removes the absence an Opt exists to report`, func() {
+		type D struct {
+			Ports bites.Opt[[]int] `env:"PORTS" default:"1"`
+		}
+		config.Load[D](config.Sources{})
+	})
 }
 
 type Host struct {

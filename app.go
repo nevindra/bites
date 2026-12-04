@@ -668,6 +668,13 @@ func init() {
 	servehook.Shutdown = func(app any, ctx context.Context) error { return app.(*App).shutdown(ctx) }
 	servehook.Close = func(app any) error { return app.(*App).close() }
 	servehook.Clock = func(app any) any { return app.(*App).clk }
+	servehook.ByHand = func(app any) {
+		a := app.(*App)
+		a.mu.Lock()
+		a.life.hand = true
+		a.mu.Unlock()
+	}
+	servehook.NotReady = func(app any) []string { return app.(*App).notReady() }
 	testcodec.Encode = func(app any, v any) ([]byte, error) {
 		a := app.(*App)
 		rv := reflect.ValueOf(v)

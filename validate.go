@@ -49,6 +49,14 @@ type invalidField struct {
 	loc string // set once located
 }
 
+// InvalidAddress and InvalidMessage are how modules/config finds the field an Invalid was given in
+// its own struct, which has no wire names to locate it by: the address Invalid was given and the
+// message. They are methods of the unexported error type, so the exported surface of the core has
+// no name for them, and a program reads them through no other door than a type assertion.
+func (e *invalidField) InvalidAddress() uintptr { return e.at }
+
+func (e *invalidField) InvalidMessage() string { return e.msg }
+
 func (e *invalidField) Error() string {
 	if e.loc != "" {
 		return e.loc + ": " + e.msg
@@ -70,6 +78,9 @@ func (e *invalidField) Error() string {
 // field must point into the Input Validate's receiver points to. A handler, a Provider or a
 // middleware holds a copy of a value, not that Input, so a pointer it gives is not found: the
 // request is then answered 500 with the reason logged. They use InvalidAt.
+//
+// modules/config's Validate returns the same error and finds the setting by the address of field in
+// the struct Load filled (the error's InvalidAddress and InvalidMessage methods).
 func Invalid[F any](field *F, format string, args ...any) error {
 	msg := format
 	if len(args) > 0 {

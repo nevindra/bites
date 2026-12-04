@@ -37,6 +37,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/migrate"
 	"github.com/nevindra/bites/modules/cache"
@@ -231,7 +232,7 @@ func (s *Store) Get(ctx context.Context, key string) (cache.Entry, bool, error) 
 		return cache.Entry{}, false, nil
 	}
 	if err != nil {
-		return cache.Entry{}, false, fmt.Errorf("pgcache: get: %w", err)
+		return cache.Entry{}, false, fmt.Errorf("pgcache: get: %w", s.unmanaged(err))
 	}
 	return cache.Entry{Value: v, Expires: time.UnixMicro(e)}, true, nil
 }
@@ -246,7 +247,7 @@ func (s *Store) Set(ctx context.Context, key string, value []byte, ttl time.Dura
 		value = []byte{}
 	}
 	if _, err := s.db.Exec(ctx, s.q.set, key, value, end); err != nil {
-		return fmt.Errorf("pgcache: set: %w", err)
+		return fmt.Errorf("pgcache: set: %w", s.unmanaged(err))
 	}
 	return nil
 }
@@ -262,7 +263,7 @@ func (s *Store) Add(ctx context.Context, key string, value []byte, ttl time.Dura
 	}
 	tag, err := s.db.Exec(ctx, s.q.add, key, value, end, now)
 	if err != nil {
-		return false, fmt.Errorf("pgcache: add: %w", err)
+		return false, fmt.Errorf("pgcache: add: %w", s.unmanaged(err))
 	}
 	return tag.RowsAffected() == 1, nil
 }
@@ -274,7 +275,7 @@ func (s *Store) Delete(ctx context.Context, key string) (bool, error) {
 	}
 	var live bool
 	if err := s.db.QueryRow(ctx, s.q.del, key, bites.Now(ctx).UnixMicro()).Scan(&live); err != nil {
-		return false, fmt.Errorf("pgcache: delete: %w", err)
+		return false, fmt.Errorf("pgcache: delete: %w", s.unmanaged(err))
 	}
 	return live, nil
 }
@@ -289,7 +290,7 @@ func (s *Store) DeleteIf(ctx context.Context, key string, value []byte) (bool, e
 	}
 	tag, err := s.db.Exec(ctx, s.q.delIf, key, value, bites.Now(ctx).UnixMicro())
 	if err != nil {
-		return false, fmt.Errorf("pgcache: delete if: %w", err)
+		return false, fmt.Errorf("pgcache: delete if: %w", s.unmanaged(err))
 	}
 	return tag.RowsAffected() == 1, nil
 }
@@ -305,7 +306,7 @@ func (s *Store) ExtendIf(ctx context.Context, key string, value []byte, ttl time
 	}
 	tag, err := s.db.Exec(ctx, s.q.extendIf, key, value, now, end)
 	if err != nil {
-		return false, fmt.Errorf("pgcache: extend if: %w", err)
+		return false, fmt.Errorf("pgcache: extend if: %w", s.unmanaged(err))
 	}
 	return tag.RowsAffected() == 1, nil
 }
@@ -332,7 +333,7 @@ func (s *Store) Sweep(ctx context.Context) (int, error) {
 	for {
 		tag, err := s.db.Exec(ctx, s.q.sweep, now)
 		if err != nil {
-			return total, fmt.Errorf("pgcache: sweep: %w", err)
+			return total, fmt.Errorf("pgcache: sweep: %w", s.unmanaged(err))
 		}
 		n := int(tag.RowsAffected())
 		total += n
@@ -377,4 +378,15 @@ func (s *Store) Run(ctx context.Context) error {
 func nilPointer(v any) bool {
 	r := reflect.ValueOf(v)
 	return r.Kind() == reflect.Pointer && r.IsNil()
+}
+
+// unmanaged adds to the error of a table that does not exist (42P01) what usually makes it: the
+// Store was not given to app.Manage beside the pool, so its migrations never ran. It costs a
+// type assertion on an error, never on a request that succeeds.
+func (s *Store) unmanaged(err error) error {
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) && pe.Code == "42P01" {
+		return fmt.Errorf("%w; the table %s is made by the Store's migrations: give the Store to app.Manage beside the pool, as app.Manage(db, store)", err, s.opt.Table)
+	}
+	return err
 }

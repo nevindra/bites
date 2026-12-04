@@ -25,3 +25,13 @@ var Close func(app any) error
 
 // Clock is the clock app measures its deadlines on, a bites.Clock.
 var Clock func(app any) any
+
+// NotReady names the Components of app whose Ready answers false, in Manage order: what /readyz
+// answers 503 for. bitetest.New waits until it is empty, as a deployment sends no traffic before
+// /readyz answers 200 (ADR 0079).
+var NotReady func(app any) []string
+
+// ByHand says that app is started by a test that makes its tables by hand (pgtest.Migrate) and has
+// no database pool to give Manage, so Check does not hold a store the app uses to being Managed:
+// bitetest.New calls it before Start. A deployment's start and `check` still do.
+var ByHand func(app any)

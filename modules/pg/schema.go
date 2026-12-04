@@ -100,7 +100,9 @@ type SchemaCheck struct {
 
 // ReadSchema reads the shape of the database db reaches from Postgres's catalogs and returns it,
 // for a tool that needs the tables and columns without a connection of its own: the generated
-// application's schema command prints it as JSON. It only reads, in four queries, and returns the
+// application's schema command prints it as JSON. It reads the tables of the schemas on the
+// connection's search_path, the ones the application's statements see, so another schema being
+// made or dropped at the same time (another service, another test) neither shows nor fails it. It only reads, in four queries, and returns the
 // error of the first that fails. A nil db is an error saying to give the pool.
 func ReadSchema(ctx context.Context, db DB) (Schema, error) {
 	if db == nil {
@@ -111,7 +113,7 @@ func ReadSchema(ctx context.Context, db DB) (Schema, error) {
 	rows, err := db.Query(ctx, `
 SELECT c.oid::int8, n.nspname, c.relname
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE c.relkind IN ('r', 'p') AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\_%'
+WHERE c.relkind IN ('r', 'p') AND n.nspname = ANY(current_schemas(false))
 ORDER BY n.nspname, c.relname`)
 	if err != nil {
 		return Schema{}, fmt.Errorf("pg.ReadSchema: tables: %w", err)
@@ -133,7 +135,7 @@ ORDER BY n.nspname, c.relname`)
 	rows, err = db.Query(ctx, `
 SELECT a.attrelid::int8, a.attname::text, COALESCE(format_type(a.atttypid, a.atttypmod), ''), NOT a.attnotnull, COALESCE(pg_get_expr(d.adbin, d.adrelid), '')
 FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-WHERE a.attnum > 0 AND NOT a.attisdropped AND a.attrelid IN (SELECT c.oid FROM pg_class c WHERE c.relkind IN ('r', 'p'))
+WHERE a.attnum > 0 AND NOT a.attisdropped AND a.attrelid IN (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p') AND n.nspname = ANY(current_schemas(false)))
 ORDER BY a.attrelid, a.attnum`)
 	if err != nil {
 		return Schema{}, fmt.Errorf("pg.ReadSchema: columns: %w", err)
@@ -162,7 +164,7 @@ SELECT k.conrelid::int8, k.contype::text, k.conname::text,
   k.confdeltype::text, k.confupdtype::text, COALESCE(pg_get_constraintdef(k.oid), '')
 FROM pg_constraint k
 LEFT JOIN pg_class rc ON rc.oid = k.confrelid LEFT JOIN pg_namespace rn ON rn.oid = rc.relnamespace
-WHERE k.contype IN ('p', 'u', 'f', 'c') AND k.conrelid IN (SELECT c.oid FROM pg_class c WHERE c.relkind IN ('r', 'p'))
+WHERE k.contype IN ('p', 'u', 'f', 'c') AND k.conrelid IN (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p') AND n.nspname = ANY(current_schemas(false)))
 ORDER BY k.conrelid, k.conname`)
 	if err != nil {
 		return Schema{}, fmt.Errorf("pg.ReadSchema: constraints: %w", err)
@@ -198,7 +200,7 @@ ORDER BY k.conrelid, k.conname`)
 SELECT i.indrelid::int8, ic.relname::text, i.indisunique, i.indisprimary, COALESCE(pg_get_indexdef(i.indexrelid), ''),
   COALESCE((SELECT array_agg(a.attname::text ORDER BY u.ord) FROM unnest(i.indkey::int2[]) WITH ORDINALITY u(attnum, ord) JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = u.attnum WHERE u.attnum > 0), '{}'::text[])
 FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
-WHERE i.indrelid IN (SELECT c.oid FROM pg_class c WHERE c.relkind IN ('r', 'p'))
+WHERE i.indrelid IN (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p') AND n.nspname = ANY(current_schemas(false)))
 ORDER BY i.indrelid, ic.relname`)
 	if err != nil {
 		return Schema{}, fmt.Errorf("pg.ReadSchema: indexes: %w", err)

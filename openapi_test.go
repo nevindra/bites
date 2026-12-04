@@ -1876,3 +1876,132 @@ func TestAMethodSchemaThatIsNullableAddsNullToAResponseOnlyAndAMemberOfItIsState
 		t.Errorf("response: %s", got)
 	}
 }
+
+// DocAnonBodyIn describes the fields of its anonymous Body by dotted keys, and its Form of another
+// Input likewise: an unnamed struct has no method of its own to say them.
+type DocAnonBodyIn struct {
+	ID   int `path:"id"`
+	Body struct {
+		Title string
+		Inner struct{ N int }
+		Tags  []struct{ Name string }
+		Old   string
+		Named docAnonNamed
+	}
+}
+
+type docAnonNamed struct{ Own string }
+
+func (docAnonNamed) Descriptions() map[string]string {
+	return map[string]string{"Own": "The named struct says its own."}
+}
+
+func (DocAnonBodyIn) Descriptions() map[string]string {
+	return map[string]string{
+		"ID":             "The note's id.",
+		"Body.Title":     "The title.",
+		"Body.Inner.N":   "A number.",
+		"Body.Tags.Name": "A tag's name.",
+		"Body.Old":       "Use Title.",
+	}
+}
+func (DocAnonBodyIn) DeprecatedFields() []string { return []string{"Body.Old"} }
+
+type DocAnonFormIn struct {
+	Form struct {
+		Title string
+		Count int
+	}
+}
+
+func (DocAnonFormIn) Descriptions() map[string]string {
+	return map[string]string{"Form.Title": "The form title."}
+}
+
+// DocAnonBodyOtherIn has the same anonymous struct as DocAnonBodyIn and says other words.
+type DocAnonBodyOtherIn struct {
+	ID   int `path:"id"`
+	Body struct {
+		Title string
+		Inner struct{ N int }
+		Tags  []struct{ Name string }
+		Old   string
+		Named docAnonNamed
+	}
+}
+
+func (DocAnonBodyOtherIn) Descriptions() map[string]string {
+	return map[string]string{"Body.Title": "The other title."}
+}
+
+func TestADottedKeyOfTheInputsDescriptionsDescribesAFieldOfItsAnonymousBodyAtAnyDepth(t *testing.T) {
+	bites.NeedsRuleTags(t)
+	doc := docOf(t, func(app *bites.App) {
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Post("/notes/{id}", docEcho[DocAnonBodyIn, bites.NoContent])
+	})
+	props := dig(doc, "components", "schemas", "DocAnonBodyInBody", "properties")
+	if props == nil {
+		t.Fatalf("the anonymous Body is a component named after the Input: %s", jsonOf(dig(doc, "components")))
+	}
+	if dig(props, "title", "description") != "The title." || dig(props, "old", "description") != "Use Title." || dig(props, "old", "deprecated") != true {
+		t.Errorf("a field of the Body: %s", jsonOf(props))
+	}
+	if dig(props, "inner", "properties", "n", "description") != "A number." {
+		t.Errorf("a field of an inner anonymous struct: %s", jsonOf(props))
+	}
+	if dig(props, "tags", "items", "properties", "name", "description") != "A tag's name." {
+		t.Errorf("a field of the elements of a list: %s", jsonOf(props))
+	}
+	if dig(doc, "components", "schemas", "docAnonNamed", "properties", "own", "description") != "The named struct says its own." || dig(props, "named", "description") != nil {
+		t.Errorf("a named struct inside keeps its own descriptions: %s", jsonOf(props))
+	}
+	params := dig(doc, "paths", "/notes/{id}", "post", "parameters").([]any)
+	if dig(params[0], "description") != "The note's id." {
+		t.Errorf("the path parameter keeps its description: %s", jsonOf(params))
+	}
+}
+
+func TestADottedKeyDescribesAFieldOfTheAnonymousFormOfAMultipartOrUrlencodedBody(t *testing.T) {
+	bites.NeedsRuleTags(t)
+	doc := docOf(t, func(app *bites.App) {
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Post("/notes", docEcho[DocAnonFormIn, bites.NoContent])
+	})
+	props := dig(doc, "components", "schemas", "DocAnonFormInForm", "properties")
+	if dig(props, "title", "description") != "The form title." || dig(props, "count", "description") != nil {
+		t.Errorf("%s", jsonOf(doc["components"]))
+	}
+}
+
+func TestTwoInputsOfOneAnonymousBodyTypeEachKeepTheirOwnWords(t *testing.T) {
+	bites.NeedsRuleTags(t)
+	doc := docOf(t, func(app *bites.App) {
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Post("/notes/{id}", docEcho[DocAnonBodyIn, bites.NoContent])
+		app.Public().Put("/notes/{id}", docEcho[DocAnonBodyOtherIn, bites.NoContent])
+	})
+	post := dig(doc, "paths", "/notes/{id}", "post", "requestBody", "content", "application/json", "schema", "properties", "title", "description")
+	put := dig(doc, "paths", "/notes/{id}", "put", "requestBody", "content", "application/json", "schema", "properties", "title", "description")
+	if post != "The title." || put != "The other title." {
+		t.Errorf("post %v, put %v\n%s", post, put, jsonOf(doc["paths"]))
+	}
+}
+
+func TestOneInputWithDottedKeysOnTwoRoutesRegistersAndDescribesBoth(t *testing.T) {
+	bites.NeedsRuleTags(t)
+	doc := docOf(t, func(app *bites.App) {
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Post("/notes/{id}", docEcho[DocAnonBodyIn, bites.NoContent])
+		app.Public().Put("/notes/{id}", docEcho[DocAnonBodyIn, bites.NoContent])
+	})
+	for _, m := range []string{"post", "put"} {
+		ref := dig(doc, "paths", "/notes/{id}", m, "requestBody", "content", "application/json", "schema", "$ref")
+		if ref != "#/components/schemas/DocAnonBodyInBody" {
+			t.Errorf("%s: %v", m, ref)
+		}
+	}
+	if dig(doc, "components", "schemas", "DocAnonBodyInBody", "properties", "title", "description") != "The title." {
+		t.Errorf("%s", jsonOf(doc["components"]))
+	}
+}

@@ -63,7 +63,9 @@ func (w *warming) Ready() bool { return w.ready.Load() }
 
 func TestReadyIs503ProblemJSONWhileAComponentIsNotReadyAndLiveStays200(t *testing.T) {
 	w := &warming{}
+	w.ready.Store(true) // bitetest.New waits until every Component is ready, as a deployment does
 	_, srv, _ := healthApp(t, func(app *bites.App) { app.Manage(w) })
+	w.ready.Store(false)
 	r := srv.Do(req("GET", "/readyz"))
 	if r.Status != 503 || r.Get("Content-Type") != "application/problem+json" || !strings.Contains(r.Text(), "the app is not ready") {
 		t.Fatalf("%d %v %s", r.Status, r.Header, r.Body)

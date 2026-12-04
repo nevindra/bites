@@ -157,7 +157,7 @@ func TestEveryMistakeInAnOutputIsRefusedAtRegistrationWithTheMessageWrittenForIt
 		{"ErrorStatus given one status twice", func(a *bites.App) {
 			a.Public().Group("/g").Get(at("/x"), ok[Empty], bites.ErrorStatus[staleBlocks](409), bites.ErrorStatus[staleBlocks](409))
 		},
-			"GET /g/x: ErrorStatus is given 409 twice: state the members of a status once, on the route or on its group", false},
+			"GET /g/x: ErrorStatus is given 409 twice: state the members of a status once, on the route", false},
 		{"ErrorStatus with a field that is a member of the problem", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.ErrorStatus[clashingMembers](409)) },
 			`GET /x: ErrorStatus[clashingMembers](409): a field of clashingMembers is written as "title", a member the problem body already has (type, title, status, detail, instance, errors, truncated, request_id): give the field another wire name with a json tag`, false},
 		{"ErrorStatus for a status the framework answers on the route", func(a *bites.App) {
@@ -201,7 +201,7 @@ func TestEveryMistakeInAnOutputIsRefusedAtRegistrationWithTheMessageWrittenForIt
 			here()
 			a.Public().Get("/x", ok[Empty], bites.SendsHeader[string]("ETag", "d"), bites.SendsHeader[string]("etag", "d"))
 		},
-			"GET /x: SendsHeader is given etag twice: state a header once, on the route or on its group", false},
+			"GET /x: SendsHeader is given etag twice: state a header once, on the route", false},
 		{"SendsHeader of a type that is not text", func(a *bites.App) {
 			here()
 			a.Public().Get("/x", ok[Empty], bites.SendsHeader[[]string]("X-List", "d"))

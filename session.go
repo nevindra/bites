@@ -341,6 +341,9 @@ func NewSessions[T any](app *App, o SessionOptions) *Sessions[T] {
 		refuseMiddleware(fn, "Keys is empty: give at least one Key of 32 random bytes (crypto/rand), kept outside the source")
 	}
 	s := &Sessions[T]{a: app, store: o.Store, label: fn}
+	if o.Store != nil {
+		app.uses(o.Store, fn+": Store", where)
+	}
 	for i, k := range o.Keys {
 		if k == (Key{}) {
 			refuseMiddleware(fn, "Keys[%d] is all zeros, a placeholder and not a key: generate 32 random bytes with crypto/rand, or read one from your settings with bites.ParseKey", i)

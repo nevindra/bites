@@ -82,7 +82,10 @@ func (t *Table[T]) declaredAt() string { return t.where }
 
 func (t *Table[T]) statements() []stmt {
 	return []stmt{
-		{sql: t.insertSQL(0), rt: t.rt, table: &tableFacts{ref: t.ref, name: t.name, rt: t.rt}},
+		// The check prepares the insert with every field, which Insert does only once none is left out
+		// as a zero default: a GENERATED ALWAYS identity column refuses a value unless the insert
+		// says it overrides it, and Insert never gives one (the field is tagged default and zero).
+		{sql: strings.Replace(t.insertSQL(0), ") VALUES (", ") OVERRIDING SYSTEM VALUE VALUES (", 1), rt: t.rt, table: &tableFacts{ref: t.ref, name: t.name, rt: t.rt}},
 		{sql: t.updateSQL(0), rt: t.rt},
 		{sql: t.deleteSQL()},
 	}
