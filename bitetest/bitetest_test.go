@@ -168,7 +168,7 @@ func TestOpenEventsReadsEachEventAndCommentAsTheAppSendsIt(t *testing.T) {
 
 	publish := make(chan string)
 	app.Public().Get("/events", func(context.Context, struct{}) (bites.Events[string], error) {
-		return bites.Events[string]{Send: func(ctx context.Context, e bites.EventSender[string]) error {
+		return bites.Events[string]{Run: func(ctx context.Context, e bites.EventSender[string]) error {
 			if err := e.Comment("ready"); err != nil {
 				return err
 			}
@@ -186,11 +186,11 @@ func TestOpenEventsReadsEachEventAndCommentAsTheAppSendsIt(t *testing.T) {
 		t.Fatalf("first: %+v", c)
 	}
 	publish <- "paid\nshipped"
-	if ev := events.Next(); ev.ID != "7" || ev.Name != "status" || ev.Data != `"paid\nshipped"` { // a string's data is its JSON
+	if ev := events.Next(); ev.ID != "7" || ev.Name != "status" || ev.Data != "paid\nshipped" { // a string's data is its text, one data field a line
 		t.Fatalf("%+v", ev)
 	}
 	close(publish)
-	if ev := events.Next(); ev.Retry != 3*time.Second || ev.Data != `""` {
+	if ev := events.Next(); ev.Retry != 3*time.Second || ev.Data != "" {
 		t.Fatalf("%+v", ev)
 	}
 	if _, err := events.TryNext(0); err != io.EOF {
@@ -538,13 +538,13 @@ func TestOpenEventsSendsItsRequestJSONAsDoDoes(t *testing.T) {
 	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
 
 	app.Public().Post("/watch", func(_ context.Context, in struct{ Body order }) (bites.Events[string], error) {
-		return bites.Events[string]{Send: func(ctx context.Context, w bites.EventSender[string]) error {
+		return bites.Events[string]{Run: func(ctx context.Context, w bites.EventSender[string]) error {
 			return w.SendEvent(bites.Event{Name: "hello"}, in.Body.CustomerName)
 		}}, nil
 	})
 	srv := bitetest.Start(t, app)
 	events := srv.OpenEvents(bitetest.Request{Method: "POST", Target: "/watch", JSON: order{CustomerName: "Ada"}})
-	if ev := events.Next(); ev.Name != "hello" || ev.Data != `"Ada"` {
+	if ev := events.Next(); ev.Name != "hello" || ev.Data != "Ada" {
 		t.Fatalf("%+v", ev)
 	}
 }

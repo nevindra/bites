@@ -1,0 +1,285 @@
+package bites_test
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/bitetest"
+)
+
+// The constructors of a Policy that state a credential or compose others (ADR 0054, ADR 0102):
+// Authenticated, APIKey, BearerToken and AnyOf.
+
+func tokenReq(target, tok string) bitetest.Request {
+	r := bitetest.Request{Method: "GET", Target: target, Header: map[string][]string{}}
+	if tok != "" {
+		r.Header["Authorization"] = []string{"Bearer " + tok}
+	}
+	return r
+}
+
+func TestAuthenticatedAllowsARequestTheProviderAnswersAndIsTheProvidersAnswerOtherwise(t *testing.T) {
+	var calls atomic.Int64
+	app := newQuietApp()
+	app.Provide(polBearer(&calls))
+	app.Require(bites.Authenticated[polUser]()).Get("/me/{id}", polHandler)
+	srv := bitetest.Start(t, app)
+	if r := polGet(srv, "/me/3", "bob"); r.Status != 200 || r.Text() != `"bob 3"` {
+		t.Fatalf("a signed in user: %d %s", r.Status, r.Text())
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("the Provider ran %d times for a route whose policy and Input both need it, want once", calls.Load())
+	}
+	if r := polGet(srv, "/me/3", ""); r.Status != 401 || r.Get("WWW-Authenticate") != `Bearer realm="api"` {
+		t.Fatalf("no credential: %d %v", r.Status, r.Header)
+	}
+	if r := polGet(srv, "/me/3", "nobody"); r.Status != 401 || !strings.Contains(r.Get("WWW-Authenticate"), "invalid_token") {
+		t.Fatalf("a credential that is not good: %d %v", r.Status, r.Header)
+	}
+}
+
+func TestAuthenticatedNeedsNoHandlerFieldAndStillRunsTheProviderBeforeTheInputIsDecoded(t *testing.T) {
+	app := newQuietApp()
+	app.Provide(polBearer(nil))
+	app.Require(bites.Authenticated[polUser]()).Get("/n/{id}", func(_ context.Context, in struct {
+		ID int `path:"id"`
+	}) (string, error) {
+		return fmt.Sprint(in.ID), nil
+	})
+	srv := bitetest.Start(t, app)
+	if r := polGet(srv, "/n/abc", ""); r.Status != 401 {
+		t.Fatalf("an unauthenticated client with a bad path: %d %s", r.Status, r.Text())
+	}
+	if r := polGet(srv, "/n/abc", "bob"); r.Status != 400 || !strings.Contains(r.Text(), "path.id") {
+		t.Fatalf("a signed in client with a bad path: %d %s", r.Status, r.Text())
+	}
+}
+
+func TestAPIKeyAllowsTheKeyItIsGivenAnd401sTheRestWithTheChallenge(t *testing.T) {
+	app := newQuietApp()
+	app.Require(bites.APIKey("X-API-Key", bites.NewSecret("k_live_123"))).Get("/job", polPlain)
+	srv := bitetest.Start(t, app)
+	get := func(h ...string) bitetest.Response {
+		r := bitetest.Request{Method: "GET", Target: "/job", Header: map[string][]string{}}
+		for i := 0; i+1 < len(h); i += 2 {
+			r.Header[h[i]] = append(r.Header[h[i]], h[i+1])
+		}
+		return srv.Do(r)
+	}
+	if r := get("x-api-key", "k_live_123"); r.Status != 200 {
+		t.Fatalf("the key: %d %s", r.Status, r.Text())
+	}
+	for name, r := range map[string]bitetest.Response{
+		"no key":      get(),
+		"another key": get("X-API-Key", "k_live_124"),
+		"a prefix":    get("X-API-Key", "k_live_12"),
+		"empty":       get("X-API-Key", ""),
+	} {
+		if r.Status != 401 || r.Get("WWW-Authenticate") != `APIKey realm="api", header="X-API-Key"` {
+			t.Errorf("%s: %d %v", name, r.Status, r.Header)
+		}
+	}
+	if r := get("X-API-Key", "k_live_123", "x-api-key", "k_live_123"); r.Status != 400 {
+		t.Errorf("the header twice: %d", r.Status)
+	}
+	if r := get("X-API-Key", "k live"); r.Status != 401 {
+		t.Errorf("a key with a space that is not the key: %d", r.Status)
+	}
+}
+
+func TestBearerTokenAllowsTheTokenItIsGivenAnd401sTheRestAndNeverWritesItAnywhere(t *testing.T) {
+	const tok = "s3cr3t.t0ken"
+	app := newQuietApp()
+	app.Require(bites.BearerToken(bites.NewSecret(tok))).Get("/job", polPlain)
+	srv := bitetest.Start(t, app)
+	if r := srv.Do(tokenReq("/job", tok)); r.Status != 200 {
+		t.Fatalf("the token: %d %s", r.Status, r.Text())
+	}
+	r := srv.Do(tokenReq("/job", "other"))
+	if r.Status != 401 || r.Get("WWW-Authenticate") != `Bearer realm="api", error="invalid_token"` {
+		t.Fatalf("another token: %d %v", r.Status, r.Header)
+	}
+	if r := srv.Do(tokenReq("/job", "")); r.Status != 401 || r.Get("WWW-Authenticate") != `Bearer realm="api"` {
+		t.Fatalf("no token: %d %v", r.Status, r.Header)
+	}
+	if r := srv.Do(tokenReq("/job", "a b")); r.Status != 400 {
+		t.Fatalf("a malformed token: %d", r.Status)
+	}
+	for _, r := range []bitetest.Response{srv.Do(tokenReq("/job", "other")), srv.Do(tokenReq("/job", ""))} {
+		if strings.Contains(r.Text(), tok) || strings.Contains(fmt.Sprint(r.Header), tok) {
+			t.Fatalf("the secret is in an answer: %v %s", r.Header, r.Text())
+		}
+	}
+}
+
+func TestASecretPrintsAsSecretWhateverPrintsIt(t *testing.T) {
+	s := bites.NewSecret("hunter2")
+	type settings struct {
+		Token bites.Secret
+		Key   bites.Key
+	}
+	st := settings{Token: s, Key: keyOf(7)}
+	for name, got := range map[string]string{
+		"%v":         fmt.Sprintf("%v", s),
+		"%s":         fmt.Sprintf("%s", s),
+		"%+v":        fmt.Sprintf("%+v", st),
+		"%#v":        fmt.Sprintf("%#v", st),
+		"%x":         fmt.Sprintf("%x", s),
+		"%q":         fmt.Sprintf("%q", s),
+		"Println":    fmt.Sprintln(s),
+		"the struct": fmt.Sprint(st),
+	} {
+		if strings.Contains(got, "hunter2") || !strings.Contains(got, "[secret]") {
+			t.Errorf("%s printed %q", name, got)
+		}
+	}
+	if got := fmt.Sprintf("%v %x %#v", keyOf(7), keyOf(7), keyOf(7)); strings.Contains(got, "0707") || strings.Count(got, "[key]") != 3 {
+		t.Errorf("a Key printed %q", got)
+	}
+	if s.Reveal() != "hunter2" {
+		t.Errorf("Reveal = %q", s.Reveal())
+	}
+}
+
+func TestAnyOfAllowsTheFirstPolicyWhoseCredentialTheRequestCarries(t *testing.T) {
+	app := newQuietApp()
+	app.Require(bites.AnyOf(
+		bites.BearerToken(bites.NewSecret("tok")),
+		bites.APIKey("X-API-Key", bites.NewSecret("key")),
+	)).Get("/job", polPlain)
+	srv := bitetest.Start(t, app)
+	do := func(h ...string) bitetest.Response {
+		r := bitetest.Request{Method: "GET", Target: "/job", Header: map[string][]string{}}
+		for i := 0; i+1 < len(h); i += 2 {
+			r.Header[h[i]] = append(r.Header[h[i]], h[i+1])
+		}
+		return srv.Do(r)
+	}
+	if r := do("Authorization", "Bearer tok"); r.Status != 200 {
+		t.Errorf("the token: %d", r.Status)
+	}
+	if r := do("X-API-Key", "key"); r.Status != 200 {
+		t.Errorf("the key: %d", r.Status)
+	}
+	// A credential that is present and wrong is the answer: it never falls back to the other.
+	if r := do("Authorization", "Bearer wrong", "X-API-Key", "key"); r.Status != 401 || !strings.Contains(r.Get("WWW-Authenticate"), "invalid_token") {
+		t.Errorf("a wrong token beside a good key: %d %v", r.Status, r.Header)
+	}
+	// With every credential absent the answer is the first one's, with the challenges of the others.
+	r := do()
+	got := headerValues(r, "WWW-Authenticate")
+	if r.Status != 401 || strings.Join(got, " | ") != `Bearer realm="api" | APIKey realm="api", header="X-API-Key"` {
+		t.Errorf("no credential: %d %q", r.Status, got)
+	}
+}
+
+func TestAnyOfOfAnAuthenticatedPolicyAndATokenPassesAnAbsentCredentialOnAndAnswersABadOne(t *testing.T) {
+	var calls atomic.Int64
+	app := newQuietApp()
+	app.Provide(func(_ context.Context, d struct {
+		Key bites.APIKeyCredential `header:"X-Session"`
+	}) (polUser, error) {
+		calls.Add(1)
+		if d.Key == "good" {
+			return polUser{ID: "browser"}, nil
+		}
+		return polUser{}, bites.Unauthorized("the session is not valid")
+	})
+	app.Require(bites.AnyOf(bites.Authenticated[polUser](), bites.BearerToken(bites.NewSecret("tok")))).Get("/job", polPlain)
+	srv := bitetest.Start(t, app)
+	do := func(h ...string) bitetest.Response {
+		r := bitetest.Request{Method: "GET", Target: "/job", Header: map[string][]string{}}
+		for i := 0; i+1 < len(h); i += 2 {
+			r.Header[h[i]] = append(r.Header[h[i]], h[i+1])
+		}
+		return srv.Do(r)
+	}
+	if r := do("X-Session", "good"); r.Status != 200 {
+		t.Errorf("a session: %d %s", r.Status, r.Text())
+	}
+	if r := do("Authorization", "Bearer tok"); r.Status != 200 {
+		t.Errorf("no session, a token: the session Provider's absent credential passes to the token: %d %s", r.Status, r.Text())
+	}
+	if r := do("X-Session", "bad", "Authorization", "Bearer tok"); r.Status != 401 || !strings.Contains(r.Text(), "the session is not valid") {
+		t.Errorf("a session that is not good is the answer, not a fallback to the token: %d %s", r.Status, r.Text())
+	}
+	if r := do(); r.Status != 401 {
+		t.Errorf("neither: %d", r.Status)
+	}
+}
+
+func TestAnyOfOfASignedURLAndATokenOnOneRouteLetsEachInAndASignedLinkWorksWithoutAToken(t *testing.T) {
+	sg := bites.NewSigner(keyOf(1))
+	app := newQuietApp()
+	var show bites.Route[struct {
+		ID int `path:"id"`
+	}]
+	show = app.Require(bites.AnyOf(bites.SignedURL(sg), bites.BearerToken(bites.NewSecret("tok")))).Get("/f/{id}", func(_ context.Context, in struct {
+		ID int `path:"id"`
+	}) (string, error) {
+		return fmt.Sprint(in.ID), nil
+	})
+	srv := bitetest.Start(t, app)
+	if r := srv.Do(tokenReq("/f/3", "tok")); r.Status != 200 {
+		t.Fatalf("the token: %d %s", r.Status, r.Text())
+	}
+	if r := srv.Do(tokenReq("/f/3", "")); r.Status != 401 {
+		t.Fatalf("no signature, no token: %d", r.Status)
+	}
+	link, err := sg.SignURL(show, struct {
+		ID int `path:"id"`
+	}{ID: 3}, signedAt.AddDate(10, 0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := srv.Do(bitetest.Request{Method: "GET", Target: link}); r.Status != 200 {
+		t.Fatalf("the signed link: %d %s", r.Status, r.Text())
+	}
+	// A signature that is present and wrong never falls back to the token.
+	if r := srv.Do(bitetest.Request{Method: "GET", Target: link + "0", Header: map[string][]string{"Authorization": {"Bearer tok"}}}); r.Status != 403 {
+		t.Fatalf("an altered link beside a good token: %d %s", r.Status, r.Text())
+	}
+	if got := show.URL(struct {
+		ID int `path:"id"`
+	}{ID: 3}); got != "/f/3" {
+		t.Fatalf("the plain URL of a route a token also opens: %q", got)
+	}
+}
+
+func TestAProviderOnlyAnAnyOfNeedsIsNotRunWhenAnEarlierPolicyAlreadyKnowsTheAnswerItsCredentialIsAbsent(t *testing.T) {
+	app := newQuietApp()
+	app.Provide(func(_ context.Context, tok bites.BearerCredential) (polUser, error) { return polUser{ID: "u"}, nil })
+	app.Require(bites.AnyOf(bites.Authenticated[polUser](), bites.APIKey("X-API-Key", bites.NewSecret("k")))).Get("/job", polPlain)
+	srv := bitetest.Start(t, app)
+	// The Bearer credential is absent: the first policy passes, and the key decides.
+	r := bitetest.Request{Method: "GET", Target: "/job", Header: map[string][]string{"X-API-Key": {"k"}}}
+	if got := srv.Do(r); got.Status != 200 {
+		t.Fatalf("%d %s", got.Status, got.Text())
+	}
+	// A malformed bearer is not absent: it is the answer.
+	r = bitetest.Request{Method: "GET", Target: "/job", Header: map[string][]string{"Authorization": {"Bearer a b"}, "X-API-Key": {"k"}}}
+	if got := srv.Do(r); got.Status != 400 {
+		t.Fatalf("a malformed Bearer token beside a good key: %d %s", got.Status, got.Text())
+	}
+}
+
+func TestTheDocumentOfARouteBehindAnyOfStatesEachPoliciesCredentialAsAnAlternative(t *testing.T) {
+	app := newQuietApp()
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+	app.Require(bites.AnyOf(bites.BearerToken(bites.NewSecret("t")), bites.APIKey("X-API-Key", bites.NewSecret("k")))).Get("/job", polPlain)
+	app.Require(bites.APIKey("X-API-Key", bites.NewSecret("k"))).Get("/keyed", polPlain)
+	doc, err := app.OpenAPIDocument()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.ReplaceAll(string(doc), " ", "")
+	for _, want := range []string{`"security":[{"bearerAuth":[]},{"apiKeyAuth":[]}]`, `"security":[{"apiKeyAuth":[]}]`, `"401"`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the document lacks %s:\n%s", want, got)
+		}
+	}
+}

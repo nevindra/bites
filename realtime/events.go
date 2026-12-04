@@ -37,7 +37,7 @@ func (ts *Topics[Out]) Events(key string) (bites.Events[Out], error) {
 	if err := ts.check(key); err != nil {
 		return bites.Events[Out]{}, err
 	}
-	return bites.Events[Out]{Send: func(ctx context.Context, e bites.EventSender[Out]) error {
+	return bites.Events[Out]{Run: func(ctx context.Context, e bites.EventSender[Out]) error {
 		return ts.feed(ctx, key, e)
 	}}, nil
 }

@@ -278,8 +278,8 @@ func local[Out any]() *realtime.Topics[Out] {
 func feedApp(t *testing.T, rooms *realtime.Topics[wsOut], key string) *wsc {
 	t.Helper()
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		app.Public().WebSocket("/feed", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
-			return bites.Inbox[wsOut, wsMsg]{}, rooms.Subscribe(key, s)
+		app.Public().WebSocket("/feed", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+			return bites.Inbox[wsMsg]{}, rooms.Subscribe(key, s)
 		})
 	})
 	n := rooms.Len(key)
@@ -294,8 +294,8 @@ func roomsApp(t *testing.T, rooms *realtime.Topics[wsOut]) *bitetest.Server {
 	srv, _, _ := startWS(t, func(app *bites.App) {
 		app.Public().WebSocket("/room/{id}", func(_ context.Context, in struct {
 			ID string `path:"id"`
-		}, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
-			return bites.Inbox[wsOut, wsMsg]{}, rooms.Subscribe(in.ID, s)
+		}, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+			return bites.Inbox[wsMsg]{}, rooms.Subscribe(in.ID, s)
 		})
 	})
 	return srv
@@ -323,11 +323,11 @@ func newRoom() *room {
 	return &room{closed: make(chan bites.CloseInfo, 4), socket: make(chan *bites.Socket[wsOut], 4)}
 }
 
-func (e *room) join(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+func (e *room) join(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
 	e.socket <- s
-	return bites.Inbox[wsOut, wsMsg]{
-		OnMessage: func(_ context.Context, s *bites.Socket[wsOut], m wsMsg) error { return s.Send(wsOut{Text: m.Text}) },
-		OnClose:   func(_ *bites.Socket[wsOut], info bites.CloseInfo) { e.closed <- info },
+	return bites.Inbox[wsMsg]{
+		OnMessage: func(_ context.Context, m wsMsg) error { return s.Send(wsOut{Text: m.Text}) },
+		OnClose:   func(info bites.CloseInfo) { e.closed <- info },
 	}, nil
 }
 

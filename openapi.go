@@ -70,8 +70,6 @@ type Server struct {
 func Summary(s string) RouteOption {
 	return func(c *routeConfig) {
 		switch {
-		case c.inGroup:
-			c.refuse("Summary is given to a group, but one summary cannot describe every operation in it: give it to each route")
 		case strings.TrimSpace(s) == "":
 			c.refuse("Summary is empty")
 		default:
@@ -85,8 +83,6 @@ func Summary(s string) RouteOption {
 func Description(s string) RouteOption {
 	return func(c *routeConfig) {
 		switch {
-		case c.inGroup:
-			c.refuse("Description is given to a group, but one description cannot describe every operation in it: give it to each route")
 		case strings.TrimSpace(s) == "":
 			c.refuse("Description is empty")
 		default:
@@ -137,8 +133,6 @@ func Returns[T any]() RouteOption {
 	t := reflect.TypeFor[T]()
 	return func(c *routeConfig) {
 		switch {
-		case c.inGroup:
-			c.refuse("Returns[%s] is given to a group, but each route's handler returns its own types: give it to the route", t)
 		case slices.Contains(c.returns, t):
 			c.refuse("Returns[%s] is given twice", t)
 		default:
@@ -276,8 +270,6 @@ func MediaType(media string) RouteOption {
 	return func(c *routeConfig) {
 		mt, _, err := mime.ParseMediaType(media)
 		switch {
-		case c.inGroup:
-			c.refuse("MediaType is given to a group, but the routes of a group send different types: give it to each route")
 		case err != nil || !strings.Contains(mt, "/") || strings.Contains(mt, "*"):
 			c.refuse("MediaType %q is not a media type: give type/subtype, with no wildcard, as \"application/x-ndjson\" or \"text/csv; charset=utf-8\"", media)
 		default:
@@ -312,7 +304,7 @@ func SendsHeader[T any](name, description string) RouteOption {
 		case strings.EqualFold(name, "Content-Type"):
 			c.refuse("SendsHeader is given Content-Type, which the media type of the answer states: use MediaType")
 		case strings.EqualFold(name, "Location"):
-			c.refuse("SendsHeader is given Location, which the answer's type states: return a Created (bites.CreatedAt), an Accepted with its Location, or a redirect")
+			c.refuse("SendsHeader is given Location, which the answer's type states: return a Created with Location: route.URL(in), an Accepted with its Location, or a redirect")
 		case strings.TrimSpace(description) == "":
 			c.refuse("SendsHeader %s has no description: say what the header means to a client, as SendsHeader[%s](%q, \"...\")", name, t, name)
 		case slices.ContainsFunc(c.sendsHeaders, func(o sentHeader) bool { return strings.EqualFold(o.name, name) }):
@@ -397,8 +389,6 @@ type routeDoc struct {
 func OperationID(id string) RouteOption {
 	return func(c *routeConfig) {
 		switch {
-		case c.inGroup:
-			c.refuse("OperationID is given to a group, but an operationId names one operation: give it to each route")
 		case !validOperationID(id):
 			c.refuse("OperationID %q is not an operationId a client generator can name a method by: start with a letter and use letters, digits, '_', '.' and '-'", id)
 		default:
@@ -549,10 +539,11 @@ func (a *App) schemeName(c *credential) string {
 	return name
 }
 
-// security is the operation's security: one Security Requirement for each way through the auth
-// Providers the route runs. Every Provider must succeed, so their credentials are required
-// together; an AnyAuth offers each of its own as an alternative, and an optional one also offers
-// none, the empty requirement. It is nil for a route that runs no auth Provider.
+// security is the operation's security: one Security Requirement for each way through the
+// credentials the route asks for (ADR 0069). provs carries the route's requirement as one entry
+// whose alternatives each name every credential that must be sent together; an alternative that
+// names none is a request with no credential, the empty requirement. It is nil for a route that
+// asks for no credential.
 func (a *App) security(provs []*providerDef) []any {
 	reqs := [][]string{{}}
 	secured := false
@@ -565,8 +556,8 @@ func (a *App) security(provs []*providerDef) []any {
 		for _, r := range reqs {
 			for _, alt := range d.auth.alts {
 				n := slices.Clone(r)
-				if alt.cred != nil {
-					if name := a.schemeName(alt.cred); !slices.Contains(n, name) {
+				for _, cr := range alt.creds {
+					if name := a.schemeName(cr); !slices.Contains(n, name) {
 						n = append(n, name)
 					}
 				}
@@ -995,13 +986,14 @@ func (a *App) describeRoute(method, full, where string, inT reflect.Type, in *in
 		}
 	}
 	if cfg.signer != nil {
-		// SignedBy (ADR 0101): the two parameters Signer.Sign adds, which the route needs whatever its Input reads.
+		// SignedURL (ADR 0101): the two parameters Signer.SignURL adds, which the route needs whatever
+		// its Input reads, unless another policy of an AnyOf may let the request through without them.
 		for _, name := range []string{signExpiresParam, signSignatureParam} {
-			desc := "The moment the URL stops working, in Unix seconds, added by Signer.Sign."
+			desc := "The moment the URL stops working, in Unix seconds, added by Signer.SignURL."
 			if name == signSignatureParam {
-				desc = "The signature of the method, path, query and expiry, added by Signer.Sign."
+				desc = "The signature of the method, path, query and expiry, added by Signer.SignURL."
 			}
-			params = append(params, map[string]any{"name": name, "in": "query", "required": true, "description": desc, "schema": map[string]any{"type": "string"}})
+			params = append(params, map[string]any{"name": name, "in": "query", "required": !cfg.signerOptional, "description": desc, "schema": map[string]any{"type": "string"}})
 		}
 	}
 	if len(params) > 0 {
@@ -1053,8 +1045,8 @@ func (a *App) describeRoute(method, full, where string, inT reflect.Type, in *in
 		}
 	}
 	if cfg.signer != nil {
+		responses["401"] = map[string]any{"$ref": "#/components/responses/Unauthorized"}
 		responses["403"] = map[string]any{"$ref": "#/components/responses/Error"}
-		responses["410"] = map[string]any{"$ref": "#/components/responses/Error"}
 	}
 	if err := a.statedAnswers(reg, responses, cfg); err != nil {
 		return nil, err

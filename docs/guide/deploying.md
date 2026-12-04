@@ -121,7 +121,7 @@ app.ListenAndServe(ctx, ":443", bites.TLS(&tls.Config{GetCertificate: m.GetCerti
 ```go
 type Caller struct{ Name string }
 
-func caller(_ context.Context, req bites.Request, _ struct{}) (Caller, error) {
+func caller(_ context.Context, req bites.Request) (Caller, error) {
 	chains := req.VerifiedChains()
 	if len(chains) == 0 {
 		return Caller{}, bites.Unauthorized("a client certificate is required")
@@ -423,7 +423,7 @@ func newProxiedApp() *bites.App {
 		ForwardedPrefix: true, // and writes X-Forwarded-Prefix: /api
 	}})
 	// Links{Base: "https://api.example.com/api"}; a handler returns Location: links.Base + "/rooms/7".
-	app.Provide(func(ctx context.Context, req bites.Request, _ struct{}) (Links, error) {
+	app.Provide(func(ctx context.Context, req bites.Request) (Links, error) {
 		return Links{Base: req.PublicURL("")}, nil
 	})
 	return app

@@ -99,7 +99,7 @@ AccessLog is the access log, an Observer: one `slog` record, `request`, for each
 
 - A stream's record has its real status, the bytes it sent and its whole life as the duration.
 - A panic leaves a record with the 500 and `panicked=true`.
-- A `Problem` a middleware returned (a 401, the 503 of `Timeout`) has the size of the body sent.
+- An answer a middleware made (a 401 it returned as an error, the 503 of `Timeout`) has the size of the body sent.
 - When the client left, `size` is 0, `status` is what the chain left, and the record has `abandoned=true`.
 - The record's time is End on the app's clock (`Options.Clock`), and it has no source even when the handler has `AddSource`, since the source would be the same line of bites for every request.
 
@@ -358,6 +358,25 @@ func Logger(ctx context.Context) *slog.Logger
 Logger returns the app's logger (the one `Options.Logger` gave, else `slog.Default()` as it was when the app was made) with the attributes of the request `ctx` belongs to: `request_id` when a middleware gave the request an id, `method`, and `route`, the pattern that matched, when one did. `request_id` and `method` are the names of the access log, so a line a handler writes and the access line of the same request are joined on `request_id`. On a Service's life (the `ctx` its `Start` receives, and what derives from it) it returns the app's logger without request attributes. On any other context that is not a request's it returns `slog.Default()`. It works on a context the handler derived and on one kept after the request ended, which still names its own request.
 
 Allocations: it allocates when it is called, the `With` of the attributes (12 on a text handler, measured with a request id, a method and a route), and a request that does not call it pays nothing. Call it once in the handler and keep the logger for its lines.
+
+### `AddLogAttrs`
+
+```go
+func AddLogAttrs(ctx context.Context, attrs ...slog.Attr)
+```
+
+AddLogAttrs adds attributes to the access log line of the request `ctx` belongs to, as [`Request.AddLogAttrs`](./middleware.md#requestaddlogattrs) does for a Provider or a middleware. A handler has only its context, so this is how it says what the line should carry, such as the id of what it changed: `bites.AddLogAttrs(ctx, slog.Int64("order", o.ID))`. The attributes follow the line's own (`method`, `path`, `status`, ...) in the order they were added, after those a Provider or a middleware added. It is safe from any goroutine, but a call after the line was written adds to nothing, as does one on a context that is not a request's and one on an app with no Observer, which has no line to carry them. The attributes are copied.
+
+Allocations: a request that does not call it pays nothing, and the request's context stays 144 bytes; one that does allocates the lazily made part of its context that holds the attributes (a request behind `Timeout` has it already) and the room their slice grows to, and with an access log the record's sixth attribute is one allocation more ([ADR 0032](../adr/0032-four-first-party-middleware.md), [ADR 0003](../adr/0003-the-trade-budget.md)).
+
+<!-- compiles: body -->
+
+```go
+app.Public().Post("/orders", func(ctx context.Context, in struct{}) (bites.Text, error) {
+	bites.AddLogAttrs(ctx, slog.Int64("order", 42))
+	return bites.Text{Body: "created"}, nil
+})
+```
 
 ### `ContextWithTrace`
 

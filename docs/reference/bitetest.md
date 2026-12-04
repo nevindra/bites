@@ -310,7 +310,7 @@ Cookie is a cookie a Client keeps. `Domain` is the host that set it, or its `Dom
 func ActingAs[T any](srv *Server, sessions *bites.Sessions[T], value T) *Client
 ```
 
-ActingAs returns a Client that is signed in as `value`, with no sign-in request. It calls `Save` on `sessions` with `value`, as a sign-in handler does, so the cookie is sealed with the app's keys and a `SessionStore` holds a real row; the app then loads it with its own `Sessions.Load`, and every Provider, Policy and middleware runs on it. A route whose Policy refuses that user answers 403, and one that needs a user the Provider cannot find answers as it does for a deleted one. It skips the sign-in and nothing after it.
+ActingAs returns a Client that is signed in as `value`, with no sign-in request. It makes the cookie a sign-in handler's `Set` of `value` on `sessions` makes, so the cookie is sealed with the app's keys and a `SessionStore` holds a real row; the app then opens it with the Providers `NewSessions` registered, and every Provider, Policy and middleware runs on it. A route whose Policy refuses that user answers 403, and one that needs a user the Provider cannot find answers as it does for a deleted one. It skips the sign-in and nothing after it.
 
 - `value` is what the sign-in handler saves (`Login{UserID: 7}`).
 - `sessions` must be the `Sessions` the app loads, or made with the same `Keys`, `Cookie` name and `Store`: with others the cookie does not open and the Client is a signed-out browser.
@@ -741,7 +741,7 @@ func TestTimeout(t *testing.T) {
 		close(started)
 		<-ctx.Done()
 		return bites.Text{}, ctx.Err()
-	}, bites.Use(bites.Timeout(time.Second)))
+	}, bites.Timeout(time.Second))
 	srv := bitetest.Start(t, app)
 
 	done := make(chan bitetest.Response, 1)

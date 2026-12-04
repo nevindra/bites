@@ -31,21 +31,19 @@ type CartView struct {
 	Items []string `json:"items"`
 }
 
-func addToCart(ctx context.Context, in CartIn) (bites.OK[CartView], error) {
-	cart := in.S.Value
+func addToCart(_ context.Context, in CartIn) (CartView, error) {
+	cart, _ := in.S.Get()
 	cart.Items = append(cart.Items, in.Body.Add)
-	c, err := in.S.Save(ctx, cart)
-	if err != nil {
-		return bites.OK[CartView]{}, err
-	}
-	return bites.OK[CartView]{Body: CartView{New: in.S.IsNew(), Items: cart.Items}, Cookies: []bites.SetCookie{c}}, nil
+	in.S.Set(cart)
+	return CartView{New: in.S.IsNew(), Items: cart.Items}, nil
 }
 
 func showCart(_ context.Context, in struct{ S bites.Session[Cart] }) (CartView, error) {
-	return CartView{New: in.S.IsNew(), Items: in.S.Value.Items}, nil
+	cart, _ := in.S.Get()
+	return CartView{New: in.S.IsNew(), Items: cart.Items}, nil
 }
 
-func key(b byte) []byte { return bytes.Repeat([]byte{b}, bites.SessionKeyLen) }
+func key(b byte) bites.Key { return bites.Key(bytes.Repeat([]byte{b}, 32)) }
 
 // cartApp serves the cart over sessions made with o, on a clock the test moves.
 func cartApp(t *testing.T, o bites.SessionOptions, extra ...func(*bites.App, *bites.Sessions[Cart])) (*bitetest.Server, *bitetest.Clock) {
@@ -53,8 +51,7 @@ func cartApp(t *testing.T, o bites.SessionOptions, extra ...func(*bites.App, *bi
 	clk := bitetest.NewClock()
 	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 
-	carts := bites.NewSessions[Cart](o)
-	app.Provide(carts.Load)
+	carts := bites.NewSessions[Cart](app, o)
 	app.Public().Post("/cart", addToCart)
 	app.Public().Get("/cart", showCart)
 	for _, f := range extra {
@@ -86,8 +83,8 @@ func sessionCookie(t *testing.T, r bitetest.Response) string {
 	return pair
 }
 
-func TestASessionSavedInOneAnswerIsReadByTheNextRequest(t *testing.T) {
-	srv, _ := cartApp(t, bites.SessionOptions{Keys: [][]byte{key(1)}})
+func TestASessionSetInOneAnswerIsReadByTheNextRequest(t *testing.T) {
+	srv, _ := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(1)}})
 	r := srv.Do(add("tea", ""))
 	if r.Text() != `{"new":true,"items":["tea"]}` {
 		t.Fatalf("%d %s", r.Status, r.Text())
@@ -103,7 +100,7 @@ func TestASessionSavedInOneAnswerIsReadByTheNextRequest(t *testing.T) {
 }
 
 func TestTheSessionCookieHasTheSafeAttributesAndTheHostPrefix(t *testing.T) {
-	srv, _ := cartApp(t, bites.SessionOptions{Keys: [][]byte{key(1)}})
+	srv, _ := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(1)}})
 	sc := srv.Do(add("tea", "")).Get("set-cookie")
 	if !strings.HasPrefix(sc, "__Host-session=") || !strings.HasSuffix(sc, "; Path=/; Max-Age=86400; HttpOnly; Secure; SameSite=Lax") {
 		t.Fatalf("%s", sc)
@@ -114,7 +111,7 @@ func TestTheSessionCookieHasTheSafeAttributesAndTheHostPrefix(t *testing.T) {
 }
 
 func TestACookieThatWasTamperedWithOrForgedIsANewSession(t *testing.T) {
-	srv, _ := cartApp(t, bites.SessionOptions{Keys: [][]byte{key(1)}})
+	srv, _ := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(1)}})
 	c := sessionCookie(t, srv.Do(add("tea", "")))
 	name, value, _ := strings.Cut(c, "=")
 	flip := []byte(value)
@@ -125,7 +122,7 @@ func TestACookieThatWasTamperedWithOrForgedIsANewSession(t *testing.T) {
 		"not base64":     name + "=!!!",
 		"empty":          name + "=",
 		"from another key": sessionCookie(t, func() bitetest.Response {
-			other, _ := cartApp(t, bites.SessionOptions{Keys: [][]byte{key(9)}})
+			other, _ := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(9)}})
 			return other.Do(add("tea", ""))
 		}()),
 	} {
@@ -136,7 +133,7 @@ func TestACookieThatWasTamperedWithOrForgedIsANewSession(t *testing.T) {
 }
 
 func TestAValueSealedForAnotherCookieNameDoesNotOpenAsThisOne(t *testing.T) {
-	keys := [][]byte{key(1)}
+	keys := []bites.Key{key(1)}
 	srv, _ := cartApp(t, bites.SessionOptions{Keys: keys})
 	other, _ := cartApp(t, bites.SessionOptions{Keys: keys, Cookie: "__Host-other"})
 	_, value, _ := strings.Cut(sessionCookie(t, other.Do(add("tea", ""))), "=")
@@ -146,7 +143,7 @@ func TestAValueSealedForAnotherCookieNameDoesNotOpenAsThisOne(t *testing.T) {
 }
 
 func TestASessionPastItsMaxAgeIsNewEvenIfTheBrowserSendsIt(t *testing.T) {
-	srv, clk := cartApp(t, bites.SessionOptions{Keys: [][]byte{key(1)}, MaxAge: time.Hour})
+	srv, clk := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(1)}, MaxAge: time.Hour})
 	c := sessionCookie(t, srv.Do(add("tea", "")))
 	clk.Advance(59 * time.Minute)
 	if got := srv.Do(show(c)).Text(); got != `{"new":false,"items":["tea"]}` {
@@ -160,9 +157,9 @@ func TestASessionPastItsMaxAgeIsNewEvenIfTheBrowserSendsIt(t *testing.T) {
 
 // slideRoutes adds a handler that clears the session and one that refuses the request.
 func slideRoutes(app *bites.App, _ *bites.Sessions[Cart]) {
-	app.Public().Post("/logout", func(ctx context.Context, in struct{ S bites.Session[Cart] }) (bites.NoContent, error) {
-		c, err := in.S.Clear(ctx)
-		return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
+	app.Public().Post("/logout", func(_ context.Context, in struct{ S bites.Session[Cart] }) (bites.NoContent, error) {
+		in.S.Clear()
+		return bites.NoContent{}, nil
 	})
 	app.Public().Get("/forbidden", func(_ context.Context, in struct{ S bites.Session[Cart] }) (bites.NoContent, error) {
 		return bites.NoContent{}, bites.Forbidden("no")
@@ -170,7 +167,7 @@ func slideRoutes(app *bites.App, _ *bites.Sessions[Cart]) {
 }
 
 func TestASessionUsedAfterRefreshAfterIsSavedAgainSoItLivesMaxAgeFromItsLastUse(t *testing.T) {
-	srv, clk := cartApp(t, bites.SessionOptions{Keys: [][]byte{key(1)}, MaxAge: 2 * time.Hour, RefreshAfter: time.Hour}, slideRoutes)
+	srv, clk := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(1)}, MaxAge: 2 * time.Hour, RefreshAfter: time.Hour}, slideRoutes)
 	c := sessionCookie(t, srv.Do(add("tea", "")))
 	clk.Advance(30 * time.Minute)
 	if r := srv.Do(show(c)); r.Get("set-cookie") != "" {
@@ -192,7 +189,7 @@ func TestASessionUsedAfterRefreshAfterIsSavedAgainSoItLivesMaxAgeFromItsLastUse(
 }
 
 func TestARefreshGivesWayToTheHandlersOwnCookieAndToAnAnswerThatFailed(t *testing.T) {
-	srv, clk := cartApp(t, bites.SessionOptions{Keys: [][]byte{key(1)}, MaxAge: 2 * time.Hour, RefreshAfter: time.Hour}, slideRoutes)
+	srv, clk := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(1)}, MaxAge: 2 * time.Hour, RefreshAfter: time.Hour}, slideRoutes)
 	c := sessionCookie(t, srv.Do(add("tea", "")))
 	clk.Advance(90 * time.Minute)
 	r := srv.Do(bitetest.Request{Method: "POST", Target: "/logout", Header: map[string][]string{"Cookie": {c}}})
@@ -211,7 +208,7 @@ func TestARefreshGivesWayToTheHandlersOwnCookieAndToAnAnswerThatFailed(t *testin
 
 func TestARefreshOfAStoredSessionMovesItsExpiryInTheStoreAndKeepsItsId(t *testing.T) {
 	st := newMemStore()
-	srv, clk := cartApp(t, bites.SessionOptions{Keys: [][]byte{key(1)}, MaxAge: 2 * time.Hour, RefreshAfter: time.Hour, Store: st})
+	srv, clk := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(1)}, MaxAge: 2 * time.Hour, RefreshAfter: time.Hour, Store: st})
 	c := sessionCookie(t, srv.Do(add("tea", "")))
 	ids := st.ids()
 	before := st.expiry(ids[0])
@@ -226,14 +223,14 @@ func TestARefreshOfAStoredSessionMovesItsExpiryInTheStoreAndKeepsItsId(t *testin
 }
 
 func TestAKeyIsRotatedByPuttingTheNewOneFirstAndDroppingTheOldOneLater(t *testing.T) {
-	old, _ := cartApp(t, bites.SessionOptions{Keys: [][]byte{key(1)}})
+	old, _ := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(1)}})
 	c := sessionCookie(t, old.Do(add("tea", "")))
-	rotated, _ := cartApp(t, bites.SessionOptions{Keys: [][]byte{key(2), key(1)}})
+	rotated, _ := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(2), key(1)}})
 	if got := rotated.Do(show(c)).Text(); got != `{"new":false,"items":["tea"]}` {
 		t.Fatalf("an old key no longer opens: %s", got)
 	}
 	resealed := sessionCookie(t, rotated.Do(add("milk", c)))
-	dropped, _ := cartApp(t, bites.SessionOptions{Keys: [][]byte{key(2)}})
+	dropped, _ := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(2)}})
 	if got := dropped.Do(show(c)).Text(); got != `{"new":true,"items":[]}` {
 		t.Fatalf("a dropped key still opens: %s", got)
 	}
@@ -243,10 +240,10 @@ func TestAKeyIsRotatedByPuttingTheNewOneFirstAndDroppingTheOldOneLater(t *testin
 }
 
 func TestASessionTooLargeForACookieIsA500AndNotACookieTheBrowserDrops(t *testing.T) {
-	srv, _ := cartApp(t, bites.SessionOptions{Keys: [][]byte{key(1)}})
+	srv, _ := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(1)}})
 	r := srv.Do(add(strings.Repeat("x", 3500), ""))
-	if r.Status != 500 || r.Get("set-cookie") != "" {
-		t.Fatalf("%d %v", r.Status, r.Header)
+	if r.Status != 500 || r.Get("set-cookie") != "" || !strings.Contains(r.Text(), "NewSessions[Cart] failed after the handler") {
+		t.Fatalf("%d %v %s", r.Status, r.Header, r.Text())
 	}
 }
 
@@ -335,7 +332,7 @@ func (m *memStore) ids() []string {
 
 func TestWithAStoreTheCookieHoldsOnlyASealedIdAndTheValueIsInTheStore(t *testing.T) {
 	st := newMemStore()
-	srv, clk := cartApp(t, bites.SessionOptions{Keys: [][]byte{key(1)}, Store: st})
+	srv, clk := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(1)}, Store: st})
 	c := sessionCookie(t, srv.Do(add(strings.Repeat("x", 5000), "")))
 	ids := st.ids()
 	if len(ids) != 1 || len(ids[0]) != 22 || len(c) > 200 {
@@ -353,16 +350,17 @@ func TestWithAStoreTheCookieHoldsOnlyASealedIdAndTheValueIsInTheStore(t *testing
 	}
 }
 
-func TestRenewGivesTheSessionANewIdAndDeletesTheOldOne(t *testing.T) {
+func TestSetGivesTheSessionANewIdAndDeletesTheOldOne(t *testing.T) {
 	st := newMemStore()
-	srv, _ := cartApp(t, bites.SessionOptions{Keys: [][]byte{key(1)}, Store: st}, func(app *bites.App, _ *bites.Sessions[Cart]) {
-		app.Public().Post("/login", func(ctx context.Context, in struct{ S bites.Session[Cart] }) (bites.NoContent, error) {
-			c, err := in.S.Renew(ctx, in.S.Value)
-			return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
+	srv, _ := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(1)}, Store: st}, func(app *bites.App, _ *bites.Sessions[Cart]) {
+		app.Public().Post("/login", func(_ context.Context, in struct{ S bites.Session[Cart] }) (bites.NoContent, error) {
+			cart, _ := in.S.Get()
+			in.S.Set(cart)
+			return bites.NoContent{}, nil
 		})
-		app.Public().Post("/logout", func(ctx context.Context, in struct{ S bites.Session[Cart] }) (bites.NoContent, error) {
-			c, err := in.S.Clear(ctx)
-			return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
+		app.Public().Post("/logout", func(_ context.Context, in struct{ S bites.Session[Cart] }) (bites.NoContent, error) {
+			in.S.Clear()
+			return bites.NoContent{}, nil
 		})
 	})
 	before := sessionCookie(t, srv.Do(add("tea", "")))
@@ -386,7 +384,7 @@ func TestRenewGivesTheSessionANewIdAndDeletesTheOldOne(t *testing.T) {
 }
 
 func TestSessionsWithoutTheHostPrefixAreNamedSessionAndKeepTheirAttributes(t *testing.T) {
-	srv, _ := cartApp(t, bites.SessionOptions{Keys: [][]byte{key(1)}, Domain: "example.com", SameSite: bites.Strict, MaxAge: time.Hour})
+	srv, _ := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(1)}, Domain: "example.com", SameSite: bites.Strict, MaxAge: time.Hour})
 	sc := srv.Do(add("tea", "")).Get("set-cookie")
 	if !strings.HasPrefix(sc, "session=") || !strings.HasSuffix(sc, "; Path=/; Domain=example.com; Max-Age=3600; HttpOnly; Secure; SameSite=Strict") {
 		t.Fatalf("%s", sc)
@@ -394,7 +392,7 @@ func TestSessionsWithoutTheHostPrefixAreNamedSessionAndKeepTheirAttributes(t *te
 }
 
 func TestAMaxAgeShortenedInADeployAppliesToTheCookiesAlreadyOut(t *testing.T) {
-	keys := [][]byte{key(1)}
+	keys := []bites.Key{key(1)}
 	before, _ := cartApp(t, bites.SessionOptions{Keys: keys, MaxAge: 30 * 24 * time.Hour})
 	c := sessionCookie(t, before.Do(add("tea", "")))
 	after, clk2 := cartApp(t, bites.SessionOptions{Keys: keys, MaxAge: time.Hour})
@@ -409,19 +407,15 @@ func TestAMaxAgeShortenedInADeployAppliesToTheCookiesAlreadyOut(t *testing.T) {
 
 type signedIn struct{ Items int }
 
-func cartOwner(_ context.Context, _ bites.Request, deps struct{ S bites.Session[Cart] }) (signedIn, error) {
-	if deps.S.IsNew() {
-		return signedIn{}, bites.Unauthorized("sign in first")
-	}
-	return signedIn{Items: len(deps.S.Value.Items)}, nil
+func cartOwner(_ context.Context, cart Cart) (signedIn, error) {
+	return signedIn{Items: len(cart.Items)}, nil
 }
 
-func TestAUserReadFromTheSessionIsACustomAuthWhoseSchemeTheDocumentStates(t *testing.T) {
-	scheme := bites.SecurityScheme{Type: "apiKey", In: "cookie", Name: "__Host-session"}
-	srv, _ := cartApp(t, bites.SessionOptions{Keys: [][]byte{key(1)}}, func(app *bites.App, _ *bites.Sessions[Cart]) {
-		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Public().Get("/me", func(_ context.Context, in struct{ U signedIn }) (signedIn, error) { return in.U, nil },
-			bites.Provide(bites.CustomAuth(scheme, cartOwner)))
+func TestAUserReadFromTheSessionIsAProviderOfAnApplicationThatAsksForTheSession(t *testing.T) {
+	srv, _ := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(1)}}, func(app *bites.App, _ *bites.Sessions[Cart]) {
+		r := app.Public()
+		r.Provide(cartOwner)
+		r.Get("/me", func(_ context.Context, in struct{ U signedIn }) (signedIn, error) { return in.U, nil })
 	})
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/me"}); r.Status != 401 {
 		t.Fatalf("no session: %d %s", r.Status, r.Text())
@@ -429,15 +423,6 @@ func TestAUserReadFromTheSessionIsACustomAuthWhoseSchemeTheDocumentStates(t *tes
 	cookie := sessionCookie(t, srv.Do(add("tea", "")))
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/me", Header: map[string][]string{"Cookie": {cookie}}}); r.Status != 200 || r.Text() != `{"items":1}` {
 		t.Fatalf("a session: %d %s", r.Status, r.Text())
-	}
-	doc := srv.Do(bitetest.Request{Method: "GET", Target: "/openapi.json"}).Text()
-	var d map[string]any
-	if err := json.Unmarshal([]byte(doc), &d); err != nil {
-		t.Fatal(err)
-	}
-	me := d["paths"].(map[string]any)["/me"].(map[string]any)["get"].(map[string]any)
-	if me["security"] == nil || me["responses"].(map[string]any)["401"] == nil {
-		t.Fatalf("/me states its scheme and its 401: %v", me)
 	}
 }
 
@@ -453,18 +438,17 @@ func loginApp(t *testing.T, st bites.SessionStore) (*bitetest.Server, *bites.Ses
 	t.Helper()
 	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 
-	logins := bites.NewSessions[Login](bites.SessionOptions{Keys: [][]byte{key(1)}, Store: st})
-	app.Provide(logins.Load)
-	app.Public().Post("/login/{user}", func(ctx context.Context, in struct {
+	logins := bites.NewSessions[Login](app, bites.SessionOptions{Keys: []bites.Key{key(1)}, Store: st})
+	app.Public().Post("/login/{user}", func(_ context.Context, in struct {
 		S    bites.Session[Login]
 		User string `path:"user"`
 	}) (bites.NoContent, error) {
-		c, err := in.S.Renew(ctx, Login{UserID: in.User})
-		return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
+		in.S.Set(Login{UserID: in.User})
+		return bites.NoContent{}, nil
 	})
-	app.Public().Post("/anon", func(ctx context.Context, in struct{ S bites.Session[Login] }) (bites.NoContent, error) {
-		c, err := in.S.Save(ctx, Login{})
-		return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
+	app.Public().Post("/anon", func(_ context.Context, in struct{ S bites.Session[Login] }) (bites.NoContent, error) {
+		in.S.Set(Login{})
+		return bites.NoContent{}, nil
 	})
 	app.Public().Post("/logout-others", func(ctx context.Context, in struct{ S bites.Session[Login] }) (string, error) {
 		n, err := in.S.RevokeOthers(ctx)
@@ -473,18 +457,33 @@ func loginApp(t *testing.T, st bites.SessionStore) (*bitetest.Server, *bites.Ses
 		}
 		return fmt.Sprint(n), nil
 	})
-	app.Public().Post("/renew-then-revoke", func(ctx context.Context, in struct{ S bites.Session[Login] }) (string, error) {
-		if _, err := in.S.Renew(ctx, in.S.Value); err != nil {
-			return "", err
-		}
+	app.Public().Post("/set-then-revoke/{user}", func(ctx context.Context, in struct {
+		S    bites.Session[Login]
+		User string `path:"user"`
+	}) (string, error) {
+		in.S.Set(Login{UserID: in.User})
+		n, err := in.S.RevokeOthers(ctx)
+		return fmt.Sprint(n, err), nil
+	})
+	app.Public().Post("/revoke-then-set/{user}", func(ctx context.Context, in struct {
+		S    bites.Session[Login]
+		User string `path:"user"`
+	}) (string, error) {
+		n, err := in.S.RevokeOthers(ctx)
+		in.S.Set(Login{UserID: in.User})
+		return fmt.Sprint(n, err), nil
+	})
+	app.Public().Post("/clear-then-revoke", func(ctx context.Context, in struct{ S bites.Session[Login] }) (string, error) {
+		in.S.Clear()
 		_, err := in.S.RevokeOthers(ctx)
 		return fmt.Sprint(err), nil
 	})
 	app.Public().Get("/me", func(_ context.Context, in struct{ S bites.Session[Login] }) (string, error) {
-		if in.S.IsNew() {
+		l, ok := in.S.Get()
+		if !ok {
 			return "anonymous", nil
 		}
-		return in.S.Value.UserID, nil
+		return l.UserID, nil
 	})
 	return bitetest.Start(t, app), logins
 }
@@ -527,7 +526,7 @@ func TestRevokingAnOwnerDeletesEverySessionOfThatOwnerAndNoOtherOwnersAndReturns
 	}
 }
 
-func TestASessionSavedUnderAnotherOwnerIsFoundUnderTheNewOneAndRenewLeavesNoOldId(t *testing.T) {
+func TestASessionSetUnderAnotherOwnerIsFoundUnderTheNewOneAndLeavesNoOldId(t *testing.T) {
 	st := newMemStore()
 	srv, logins := loginApp(t, st)
 	c := loginAs(t, srv, "ana")
@@ -580,17 +579,48 @@ func TestRevokeOthersRefusesASessionItCannotKeepAndEndsNothing(t *testing.T) {
 	if r := srv.Do(bitetest.Request{Method: "POST", Target: "/logout-others"}); !strings.Contains(r.Text(), "on a new session, which is not in the store") {
 		t.Fatalf("a new session: %s", r.Text())
 	}
-	r := srv.Do(bitetest.Request{Method: "POST", Target: "/renew-then-revoke", Header: map[string][]string{"Cookie": {phone}}})
-	if !strings.Contains(r.Text(), "call RevokeOthers before Renew") {
-		t.Fatalf("after Renew: %s", r.Text())
+	r := srv.Do(bitetest.Request{Method: "POST", Target: "/clear-then-revoke", Header: map[string][]string{"Cookie": {phone}}})
+	if !strings.Contains(r.Text(), "call RevokeOthers before Clear") {
+		t.Fatalf("after Clear: %s", r.Text())
 	}
 	if whoAmI(srv, laptop) != "ana" {
 		t.Fatal("a refused RevokeOthers ended a session")
 	}
 }
 
+func TestRevokeOthersBeforeOrAfterASetLeavesTheSessionTheSetMadeAsTheOnlyOneOfItsOwner(t *testing.T) {
+	for _, target := range []string{"/set-then-revoke/ana", "/revoke-then-set/ana"} {
+		st := newMemStore()
+		srv, _ := loginApp(t, st)
+		laptop, phone, tablet := loginAs(t, srv, "ana"), loginAs(t, srv, "ana"), loginAs(t, srv, "ana")
+		r := srv.Do(bitetest.Request{Method: "POST", Target: target, Header: map[string][]string{"Cookie": {phone}}})
+		fresh := sessionCookie(t, r)
+		if whoAmI(srv, fresh) != "ana" {
+			t.Fatalf("%s: the session the handler set is not signed in: %s", target, r.Text())
+		}
+		for what, c := range map[string]string{"laptop": laptop, "tablet": tablet, "the old id of this one": phone} {
+			if whoAmI(srv, c) != "anonymous" {
+				t.Fatalf("%s: %s survived", target, what)
+			}
+		}
+		if ids := st.ids(); len(ids) != 1 {
+			t.Fatalf("%s: the store holds %q, want only the new session", target, ids)
+		}
+	}
+}
+
+func TestRevokeOthersAfterASetOnANewSessionEndsEveryOtherSessionOfTheOwner(t *testing.T) {
+	st := newMemStore()
+	srv, _ := loginApp(t, st)
+	laptop := loginAs(t, srv, "ana")
+	r := srv.Do(bitetest.Request{Method: "POST", Target: "/set-then-revoke/ana"})
+	if whoAmI(srv, sessionCookie(t, r)) != "ana" || whoAmI(srv, laptop) != "anonymous" {
+		t.Fatalf("a sign-in that signs out everywhere else: %s", r.Text())
+	}
+}
+
 func TestRevokeOwnerOnASessionTypeWithNoOwnerIsAnErrorThatSaysWhatToAdd(t *testing.T) {
-	carts := bites.NewSessions[Cart](bites.SessionOptions{Keys: [][]byte{key(1)}, Store: newMemStore()})
+	carts := bites.NewSessions[Cart](bites.New(bites.Options{}), bites.SessionOptions{Keys: []bites.Key{key(1)}, Store: newMemStore()})
 	_, err := carts.RevokeOwner(context.Background(), "ana")
 	if err == nil || !strings.Contains(err.Error(), "Cart, which has no SessionOwner method") {
 		t.Fatalf("err %v", err)
@@ -599,14 +629,14 @@ func TestRevokeOwnerOnASessionTypeWithNoOwnerIsAnErrorThatSaysWhatToAdd(t *testi
 
 func TestAnOwnerStoreIsNotToldAnOwnerForASessionTypeThatStatesNone(t *testing.T) {
 	st := newMemStore()
-	srv, _ := cartApp(t, bites.SessionOptions{Keys: [][]byte{key(1)}, Store: st})
+	srv, _ := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(1)}, Store: st})
 	srv.Do(add("tea", ""))
 	if len(st.ids()) != 1 || len(st.owners) != 0 {
 		t.Fatalf("ids %q owners %v", st.ids(), st.owners)
 	}
 }
 
-func TestRevokingWhileRequestsSaveAtOnceIsSafeUnderRace(t *testing.T) {
+func TestRevokingWhileRequestsSetAtOnceIsSafeUnderRace(t *testing.T) {
 	st := newMemStore()
 	srv, logins := loginApp(t, st)
 	var wg sync.WaitGroup
@@ -694,17 +724,17 @@ func TestASlideThatRacesARevokeCreatesNothingAndLeavesTheSessionEnded(t *testing
 	var logs logBuf
 	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
 
-	logins := bites.NewSessions[Login](bites.SessionOptions{Keys: [][]byte{key(1)}, Store: st, MaxAge: 2 * time.Hour, RefreshAfter: time.Hour})
-	app.Provide(logins.Load)
-	app.Public().Post("/login/{user}", func(ctx context.Context, in struct {
+	bites.NewSessions[Login](app, bites.SessionOptions{Keys: []bites.Key{key(1)}, Store: st, MaxAge: 2 * time.Hour, RefreshAfter: time.Hour})
+	app.Public().Post("/login/{user}", func(_ context.Context, in struct {
 		S    bites.Session[Login]
 		User string `path:"user"`
 	}) (bites.NoContent, error) {
-		c, err := in.S.Renew(ctx, Login{UserID: in.User})
-		return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
+		in.S.Set(Login{UserID: in.User})
+		return bites.NoContent{}, nil
 	})
 	app.Public().Get("/me", func(_ context.Context, in struct{ S bites.Session[Login] }) (string, error) {
-		return in.S.Value.UserID, nil
+		l, _ := in.S.Get()
+		return l.UserID, nil
 	})
 	srv := bitetest.Start(t, app)
 	c := sessionCookie(t, srv.Do(bitetest.Request{Method: "POST", Target: "/login/ana"}))
@@ -728,7 +758,7 @@ func TestASlideThatRacesARevokeCreatesNothingAndLeavesTheSessionEnded(t *testing
 
 func TestASlideOfAStoredSessionChangesOnlyItsExpiryNotTheDataAnotherRequestSaved(t *testing.T) {
 	st := newMemStore()
-	srv, clk := cartApp(t, bites.SessionOptions{Keys: [][]byte{key(1)}, MaxAge: 2 * time.Hour, RefreshAfter: time.Hour, Store: st})
+	srv, clk := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(1)}, MaxAge: 2 * time.Hour, RefreshAfter: time.Hour, Store: st})
 	c := sessionCookie(t, srv.Do(add("tea", "")))
 	clk.Advance(90 * time.Minute)
 	srv.Do(show(c))
@@ -740,7 +770,7 @@ func TestASlideOfAStoredSessionChangesOnlyItsExpiryNotTheDataAnotherRequestSaved
 func TestStoreIDIsTheStoresIdForALoadedSessionAndEmptyForANewOneAndForCookieSessions(t *testing.T) {
 	st := newMemStore()
 	var gotStore, gotCookie string
-	srv, _ := cartApp(t, bites.SessionOptions{Keys: [][]byte{key(1)}, Store: st}, func(app *bites.App, _ *bites.Sessions[Cart]) {
+	srv, _ := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(1)}, Store: st}, func(app *bites.App, _ *bites.Sessions[Cart]) {
 		app.Public().Get("/sid", func(_ context.Context, in struct{ S bites.Session[Cart] }) (string, error) {
 			gotStore = in.S.StoreID()
 			return "ok", nil
@@ -754,7 +784,7 @@ func TestStoreIDIsTheStoresIdForALoadedSessionAndEmptyForANewOneAndForCookieSess
 	if ids := st.ids(); len(ids) != 1 || gotStore != ids[0] || len(gotStore) != 22 {
 		t.Fatalf("StoreID %q, the store holds %q", gotStore, ids)
 	}
-	plain, _ := cartApp(t, bites.SessionOptions{Keys: [][]byte{key(1)}}, func(app *bites.App, _ *bites.Sessions[Cart]) {
+	plain, _ := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(1)}}, func(app *bites.App, _ *bites.Sessions[Cart]) {
 		app.Public().Get("/sid", func(_ context.Context, in struct{ S bites.Session[Cart] }) (string, error) {
 			gotCookie = "x" + in.S.StoreID()
 			return "ok", nil
@@ -764,5 +794,401 @@ func TestStoreIDIsTheStoresIdForALoadedSessionAndEmptyForANewOneAndForCookieSess
 	plain.Do(show2("/sid", pc))
 	if gotCookie != "x" {
 		t.Fatalf("a cookie session has the id %q", gotCookie)
+	}
+}
+
+// failingStore is memStore whose calls can be made to fail, to see what a handler's answer is when
+// the session cannot be read, saved or deleted.
+type failingStore struct {
+	*memStore
+	load, save, del atomic.Bool
+}
+
+var errStoreDown = fmt.Errorf("connection refused by the session database")
+
+func (f *failingStore) Load(ctx context.Context, id string) ([]byte, bool, error) {
+	if f.load.Load() {
+		return nil, false, errStoreDown
+	}
+	return f.memStore.Load(ctx, id)
+}
+
+func (f *failingStore) Save(ctx context.Context, id string, d []byte, exp time.Time) error {
+	if f.save.Load() {
+		return errStoreDown
+	}
+	return f.memStore.Save(ctx, id, d, exp)
+}
+
+func (f *failingStore) Delete(ctx context.Context, id string) error {
+	if f.del.Load() {
+		return errStoreDown
+	}
+	return f.memStore.Delete(ctx, id)
+}
+
+// cartAppLogging is cartApp with the app's log in logs, and the routes /login and /logout that Set
+// and Clear, and /fail that Sets then answers 403.
+func cartAppLogging(t *testing.T, o bites.SessionOptions, logs *logBuf) *bitetest.Server {
+	t.Helper()
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(logs, nil))})
+	bites.NewSessions[Cart](app, o)
+	app.Public().Post("/cart", addToCart)
+	app.Public().Get("/cart", showCart)
+	app.Public().Post("/login", func(_ context.Context, in struct{ S bites.Session[Cart] }) (bites.NoContent, error) {
+		in.S.Set(Cart{Items: []string{"x"}})
+		return bites.NoContent{}, nil
+	})
+	app.Public().Post("/logout", func(_ context.Context, in struct{ S bites.Session[Cart] }) (bites.NoContent, error) {
+		in.S.Clear()
+		return bites.NoContent{}, nil
+	})
+	app.Public().Post("/set-then-fail", func(_ context.Context, in struct{ S bites.Session[Cart] }) (bites.NoContent, error) {
+		in.S.Set(Cart{Items: []string{"never"}})
+		return bites.NoContent{}, bites.Forbidden("no")
+	})
+	app.Public().Post("/clear-then-fail", func(_ context.Context, in struct{ S bites.Session[Cart] }) (bites.NoContent, error) {
+		in.S.Clear()
+		return bites.NoContent{}, bites.Forbidden("no")
+	})
+	return bitetest.Start(t, app)
+}
+
+func post2(target, cookie string) bitetest.Request {
+	r := bitetest.Request{Method: "POST", Target: target}
+	if cookie != "" {
+		r.Header = map[string][]string{"Cookie": {cookie}}
+	}
+	return r
+}
+
+func TestAStoreThatFailsToSaveASetIsA500ThatNamesTheSessionsAndLogsTheCause(t *testing.T) {
+	st := &failingStore{memStore: newMemStore()}
+	var logs logBuf
+	srv := cartAppLogging(t, bites.SessionOptions{Keys: []bites.Key{key(1)}, Store: st}, &logs)
+	c := sessionCookie(t, srv.Do(post2("/login", "")))
+	st.save.Store(true)
+	r := srv.Do(post2("/login", c))
+	if r.Status != 500 || r.Get("set-cookie") != "" || !strings.Contains(r.Text(), "NewSessions[Cart] failed after the handler") {
+		t.Fatalf("%d %v %s", r.Status, r.Header, r.Text())
+	}
+	st.save.Store(false)
+	if got := srv.Do(show(c)).Text(); got != `{"new":false,"items":["x"]}` {
+		t.Fatalf("a Set whose save failed ended the session it was renewing: %s", got)
+	}
+	if strings.Contains(r.Text(), "connection refused") {
+		t.Fatalf("the cause of a server failure reached the client: %s", r.Text())
+	}
+	if !strings.Contains(logs.String(), "connection refused by the session database") || !strings.Contains(logs.String(), "NewSessions[Cart]") {
+		t.Fatalf("the log does not name the sessions and the cause:\n%s", &logs)
+	}
+}
+
+func TestAStoreThatFailsToDeleteOnClearIsA500ThatNamesTheSessions(t *testing.T) {
+	st := &failingStore{memStore: newMemStore()}
+	var logs logBuf
+	srv := cartAppLogging(t, bites.SessionOptions{Keys: []bites.Key{key(1)}, Store: st}, &logs)
+	c := sessionCookie(t, srv.Do(post2("/login", "")))
+	st.del.Store(true)
+	r := srv.Do(post2("/logout", c))
+	if r.Status != 500 || !strings.Contains(r.Text(), "NewSessions[Cart] failed after the handler") || !strings.HasSuffix(r.Get("content-type"), "json") {
+		t.Fatalf("%d %v %s", r.Status, r.Header, r.Text())
+	}
+	if r.Get("set-cookie") != "" || len(st.ids()) != 1 {
+		t.Fatalf("a Clear whose delete failed was sent as done: %q, store %q", r.Get("set-cookie"), st.ids())
+	}
+}
+
+func TestAStoreThatFailsToLoadASessionIsA500ThatNamesTheSessionsAndNotAnAnonymousUser(t *testing.T) {
+	st := &failingStore{memStore: newMemStore()}
+	var logs logBuf
+	srv := cartAppLogging(t, bites.SessionOptions{Keys: []bites.Key{key(1)}, Store: st}, &logs)
+	c := sessionCookie(t, srv.Do(post2("/login", "")))
+	st.load.Store(true)
+	r := srv.Do(show(c))
+	if r.Status != 500 || !strings.Contains(r.Text(), "NewSessions[Cart]: the session store failed to load the session") {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+	if !strings.Contains(logs.String(), "connection refused by the session database") {
+		t.Fatalf("the cause is not in the log:\n%s", &logs)
+	}
+}
+
+func TestASetOrClearInAHandlerThatAnswersAnErrorChangesNothing(t *testing.T) {
+	st := newMemStore()
+	var logs logBuf
+	srv := cartAppLogging(t, bites.SessionOptions{Keys: []bites.Key{key(1)}, Store: st}, &logs)
+	c := sessionCookie(t, srv.Do(post2("/login", "")))
+	before := st.ids()
+	for _, target := range []string{"/set-then-fail", "/clear-then-fail"} {
+		r := srv.Do(post2(target, c))
+		if r.Status != 403 || r.Get("set-cookie") != "" {
+			t.Fatalf("%s: %d %q", target, r.Status, r.Get("set-cookie"))
+		}
+	}
+	if got := st.ids(); len(got) != 1 || got[0] != before[0] || len(st.deleted) != 0 {
+		t.Fatalf("a refused answer changed the store: %q deleted %q", got, st.deleted)
+	}
+	if got := srv.Do(show(c)).Text(); got != `{"new":false,"items":["x"]}` {
+		t.Fatalf("the session changed with a refused answer: %s", got)
+	}
+}
+
+func TestGetAnswersWhatASetOrClearEarlierInTheRequestLeftAndIsNewAnswersForTheRequestAsItCame(t *testing.T) {
+	var got []string
+	record := func(s bites.Session[Cart], when string) {
+		v, ok := s.Get()
+		got = append(got, fmt.Sprint(when, ":", ok, ":", v.Items, ":new=", s.IsNew()))
+	}
+	srv, _ := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(1)}}, func(app *bites.App, _ *bites.Sessions[Cart]) {
+		app.Public().Post("/steps", func(_ context.Context, in struct{ S bites.Session[Cart] }) (bites.NoContent, error) {
+			record(in.S, "start")
+			in.S.Set(Cart{Items: []string{"a"}})
+			record(in.S, "set")
+			in.S.Clear()
+			record(in.S, "clear")
+			in.S.Set(Cart{Items: []string{"b"}})
+			record(in.S, "set again")
+			return bites.NoContent{}, nil
+		})
+	})
+	r := srv.Do(post2("/steps", ""))
+	want := []string{"start:false:[]:new=true", "set:true:[a]:new=true", "clear:false:[]:new=true", "set again:true:[b]:new=true"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if got := srv.Do(show(sessionCookie(t, r))).Text(); got != `{"new":false,"items":["b"]}` {
+		t.Fatalf("the last Set is not what was saved: %s", got)
+	}
+}
+
+func TestASetOrClearAfterTheHandlerReturnedChangesNothingAndIsLogged(t *testing.T) {
+	var kept bites.Session[Cart]
+	var logs logBuf
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	bites.NewSessions[Cart](app, bites.SessionOptions{Keys: []bites.Key{key(1)}})
+	app.Public().Post("/keep", func(_ context.Context, in struct{ S bites.Session[Cart] }) (bites.NoContent, error) {
+		kept = in.S
+		return bites.NoContent{}, nil
+	})
+	srv := bitetest.Start(t, app)
+	if r := srv.Do(post2("/keep", "")); r.Get("set-cookie") != "" {
+		t.Fatalf("a handler that changed nothing set a cookie: %q", r.Get("set-cookie"))
+	}
+	kept.Set(Cart{Items: []string{"late"}})
+	kept.Clear()
+	if v, ok := kept.Get(); ok || len(v.Items) != 0 {
+		t.Fatalf("a change after the answer reached the session: %v %v", v, ok)
+	}
+	if n := strings.Count(logs.String(), "was called on a Session after its handler returned, so nothing was saved"); n != 2 {
+		t.Fatalf("logged %d times, want 2 (Set and Clear):\n%s", n, &logs)
+	}
+	if !strings.Contains(logs.String(), "NewSessions[Cart]: Set was called") {
+		t.Fatalf("the log does not name the sessions:\n%s", &logs)
+	}
+}
+
+func TestSetOrClearOnASessionNoProviderFilledPanicsAndSaysWhatToChange(t *testing.T) {
+	for verb, call := range map[string]func(bites.Session[Cart]){
+		"Set":   func(s bites.Session[Cart]) { s.Set(Cart{}) },
+		"Clear": func(s bites.Session[Cart]) { s.Clear() },
+	} {
+		got := recoverMessage(func() { call(bites.Session[Cart]{}) })
+		want := "bites: " + verb + " on a Session that NewSessions did not provide: take the Session[Cart] as a field of the Input, which the app fills, and not as a value made by hand"
+		if got != want {
+			t.Errorf("%s:\n got  %q\n want %q", verb, got, want)
+		}
+	}
+	var zero bites.Session[Cart]
+	if v, ok := zero.Get(); ok || len(v.Items) != 0 || !zero.IsNew() || zero.StoreID() != "" {
+		t.Fatal("a zero Session is not an empty new one")
+	}
+}
+
+type optUser struct{ Items int }
+
+func TestARouteThatAsksForOptOfTheSessionsTypeIsPublicAndSeesNoSessionAsAbsent(t *testing.T) {
+	srv, _ := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(1)}}, func(app *bites.App, _ *bites.Sessions[Cart]) {
+		app.Public().Get("/maybe", func(_ context.Context, in struct{ C bites.Opt[Cart] }) (string, error) {
+			c, ok := in.C.Get()
+			return fmt.Sprint(ok, len(c.Items)), nil
+		})
+		app.Public().Get("/must", func(_ context.Context, in struct{ C Cart }) (string, error) { return "in", nil })
+	})
+	if got := srv.Do(bitetest.Request{Method: "GET", Target: "/maybe"}).Text(); got != `"false 0"` {
+		t.Fatalf("no session: %s", got)
+	}
+	c := sessionCookie(t, srv.Do(add("tea", "")))
+	if got := srv.Do(show2("/maybe", c)).Text(); got != `"true 1"` {
+		t.Fatalf("a session: %s", got)
+	}
+	r := srv.Do(bitetest.Request{Method: "GET", Target: "/must"})
+	if r.Status != 401 || !strings.Contains(r.Text(), "the request carries no session") {
+		t.Fatalf("no session: %d %s", r.Status, r.Text())
+	}
+}
+
+func TestTheAPIDocumentStatesTheSessionCookieOnRoutesThatAskForTheSessionsTypeAndNotOnASignIn(t *testing.T) {
+	srv, _ := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(1)}, Cookie: "sid", NotSecure: true}, func(app *bites.App, _ *bites.Sessions[Cart]) {
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Post("/login", func(_ context.Context, in struct{ S bites.Session[Cart] }) (bites.NoContent, error) {
+			in.S.Set(Cart{})
+			return bites.NoContent{}, nil
+		})
+		app.Public().Get("/me", func(_ context.Context, in struct{ C Cart }) (string, error) { return "me", nil })
+		app.Public().Get("/maybe", func(_ context.Context, in struct{ C bites.Opt[Cart] }) (string, error) { return "maybe", nil })
+	})
+	var doc map[string]any
+	if err := json.Unmarshal(srv.Do(bitetest.Request{Method: "GET", Target: "/openapi.json"}).Body, &doc); err != nil {
+		t.Fatal(err)
+	}
+	op := func(path, method string) map[string]any {
+		return doc["paths"].(map[string]any)[path].(map[string]any)[method].(map[string]any)
+	}
+	if sec := op("/login", "post")["security"]; sec != nil {
+		t.Errorf("a sign-in that only Sets the session states a credential: %v", sec)
+	}
+	if op("/login", "post")["responses"].(map[string]any)["401"] != nil {
+		t.Errorf("a sign-in states a 401 it never answers")
+	}
+	me := op("/me", "get")
+	if me["security"] == nil || me["responses"].(map[string]any)["401"] == nil {
+		t.Errorf("a route that needs the session's T states no credential or no 401: %v", me)
+	}
+	schemes := doc["components"].(map[string]any)["securitySchemes"].(map[string]any)
+	found := false
+	for _, v := range schemes {
+		m := v.(map[string]any)
+		if m["type"] == "apiKey" && m["in"] == "cookie" && m["name"] == "sid" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("the cookie scheme named sid is not in the document: %v", schemes)
+	}
+	maybe, _ := json.Marshal(op("/maybe", "get")["security"])
+	if !strings.Contains(string(maybe), "{}") {
+		t.Errorf("an Opt of the session's T is not optional in the document: %s", maybe)
+	}
+}
+
+func TestASetInAStreamedAnswerSendsTheCookieWithTheStreamsHead(t *testing.T) {
+	srv, _ := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(1)}}, func(app *bites.App, _ *bites.Sessions[Cart]) {
+		app.Public().Get("/feed", func(_ context.Context, in struct{ S bites.Session[Cart] }) (bites.Events[string], error) {
+			in.S.Set(Cart{Items: []string{"streamed"}})
+			return bites.Events[string]{Run: func(_ context.Context, e bites.EventSender[string]) error { return e.Send("one") }}, nil
+		})
+	})
+	r := srv.Do(bitetest.Request{Method: "GET", Target: "/feed"})
+	if got := srv.Do(show(sessionCookie(t, r))).Text(); got != `{"new":false,"items":["streamed"]}` {
+		t.Fatalf("the cookie of a streamed answer does not hold the Set: %s", got)
+	}
+}
+
+func TestAHandlerThatSetsTheSessionAndAnswersWithItsOwnCookieOfAnotherNameKeepsBoth(t *testing.T) {
+	srv, _ := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(1)}}, func(app *bites.App, _ *bites.Sessions[Cart]) {
+		app.Public().Post("/both", func(_ context.Context, in struct{ S bites.Session[Cart] }) (bites.NoContent, error) {
+			in.S.Set(Cart{Items: []string{"a"}})
+			return bites.NoContent{Cookies: []bites.SetCookie{{Name: "theme", Value: "dark"}}}, nil
+		})
+	})
+	r := srv.Do(post2("/both", ""))
+	got := r.Header["set-cookie"]
+	if len(got) != 2 {
+		t.Fatalf("%q", got)
+	}
+}
+
+func TestASetInAWebSocketHandshakeIsLoggedBecauseItsAnswerCannotCarryTheCookie(t *testing.T) {
+	var logs logBuf
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	bites.NewSessions[Cart](app, bites.SessionOptions{Keys: []bites.Key{key(1)}})
+	app.Public().WebSocket[struct{ S bites.Session[Cart] }, string, struct{}]("/ws", func(_ context.Context, in struct{ S bites.Session[Cart] }, _ *bites.Socket[string]) (bites.SendOnly, error) {
+		in.S.Set(Cart{Items: []string{"x"}})
+		return bites.SendOnly{}, nil
+	})
+	srv := bitetest.Start(t, app)
+	c := srv.Dial("203.0.113.9:1")
+	defer c.Close()
+	io.WriteString(c, "GET /ws HTTP/1.1\r\nHost: test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+	buf := make([]byte, 1024)
+	n, _ := c.Read(buf)
+	head := string(buf[:n])
+	if !strings.HasPrefix(head, "HTTP/1.1 101") || strings.Contains(strings.ToLower(head), "set-cookie") {
+		t.Fatalf("the handshake answered %q", head)
+	}
+	if !strings.Contains(logs.String(), "NewSessions[Cart]: the session was changed in a WebSocket handshake, whose answer cannot carry a cookie, so nothing was saved") {
+		t.Fatalf("the lost change was not logged:\n%s", &logs)
+	}
+}
+
+func TestAStoreThatFailsToDeleteTheOldIdOfASetIsA500AndTheSessionStillOpens(t *testing.T) {
+	st := &failingStore{memStore: newMemStore()}
+	var logs logBuf
+	srv := cartAppLogging(t, bites.SessionOptions{Keys: []bites.Key{key(1)}, Store: st}, &logs)
+	c := sessionCookie(t, srv.Do(post2("/login", "")))
+	st.del.Store(true)
+	r := srv.Do(post2("/login", c))
+	if r.Status != 500 || r.Get("set-cookie") != "" || !strings.Contains(r.Text(), "NewSessions[Cart] failed after the handler") {
+		t.Fatalf("%d %v %s", r.Status, r.Header, r.Text())
+	}
+	st.del.Store(false)
+	if got := srv.Do(show(c)).Text(); got != `{"new":false,"items":["x"]}` {
+		t.Fatalf("the session a refused Set was renewing no longer opens: %s", got)
+	}
+}
+
+func TestAStoreThatFailsToSaveASetInAStreamedAnswerSendsOnlyTheProblemAndEndsTheStreamOnce(t *testing.T) {
+	st := &failingStore{memStore: newMemStore()}
+	var done, ran atomic.Int32
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	bites.NewSessions[Cart](app, bites.SessionOptions{Keys: []bites.Key{key(1)}, Store: st})
+	app.Public().Get("/feed", func(_ context.Context, in struct{ S bites.Session[Cart] }) (bites.Events[string], error) {
+		in.S.Set(Cart{Items: []string{"streamed"}})
+		return bites.Events[string]{
+			Run:  func(_ context.Context, e bites.EventSender[string]) error { ran.Add(1); return e.Send("one") },
+			Done: func() { done.Add(1) },
+		}, nil
+	})
+	srv := bitetest.Start(t, app)
+	st.save.Store(true)
+	r := srv.Do(bitetest.Request{Method: "GET", Target: "/feed"})
+	if r.Status != 500 || strings.Contains(r.Text(), "one") || !strings.HasSuffix(r.Get("content-type"), "json") || !strings.Contains(r.Text(), "NewSessions[Cart] failed after the handler") {
+		t.Fatalf("%d %v %s", r.Status, r.Header, r.Text())
+	}
+	if ran.Load() != 0 || done.Load() != 1 {
+		t.Fatalf("the stream ran %d times and ended %d times, want a stream that never ran and ended once", ran.Load(), done.Load())
+	}
+}
+
+func TestASetInAWebSocketHandshakeWithAStoreSavesNothingSoTheOldSessionStillOpens(t *testing.T) {
+	st := newMemStore()
+	var logs logBuf
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	bites.NewSessions[Cart](app, bites.SessionOptions{Keys: []bites.Key{key(1)}, Store: st})
+	app.Public().Post("/cart", addToCart)
+	app.Public().Get("/cart", showCart)
+	app.Public().WebSocket[struct{ S bites.Session[Cart] }, string, struct{}]("/ws", func(_ context.Context, in struct{ S bites.Session[Cart] }, _ *bites.Socket[string]) (bites.SendOnly, error) {
+		in.S.Set(Cart{Items: []string{"from the handshake"}})
+		return bites.SendOnly{}, nil
+	})
+	srv := bitetest.Start(t, app)
+	c := sessionCookie(t, srv.Do(add("tea", "")))
+	before := st.ids()
+	conn := srv.Dial("203.0.113.9:1")
+	defer conn.Close()
+	io.WriteString(conn, "GET /ws HTTP/1.1\r\nHost: test\r\nCookie: "+c+"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+	buf := make([]byte, 1024)
+	if n, _ := conn.Read(buf); !strings.HasPrefix(string(buf[:n]), "HTTP/1.1 101") {
+		t.Fatalf("the handshake answered %q", buf[:n])
+	}
+	if got := st.ids(); len(got) != 1 || got[0] != before[0] || len(st.deleted) != 0 {
+		t.Fatalf("a Set in a handshake changed the store: %q, deleted %q", got, st.deleted)
+	}
+	if got := srv.Do(show(c)).Text(); got != `{"new":false,"items":["tea"]}` {
+		t.Fatalf("the session the handshake could not renew no longer opens: %s", got)
+	}
+	if !strings.Contains(logs.String(), "the session was changed in a WebSocket handshake, whose answer cannot carry a cookie, so nothing was saved") {
+		t.Fatalf("the dropped change was not logged:\n%s", &logs)
 	}
 }

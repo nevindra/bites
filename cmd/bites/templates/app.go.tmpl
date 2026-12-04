@@ -80,8 +80,7 @@ func newApp(d Deps) *bites.App {
 	app.Use(bites.CSRF(bites.CSRFOptions{Origins: d.Origins}))
 
 	auth := newAuth(app, d)
-	app.Provide(auth.sessions.Load)
-	app.Provide(bites.CustomAuth(bites.SecurityScheme{Type: "apiKey", In: "cookie", Name: "__Host-session"}, auth.User))
+	app.Provide(auth.User)
 [[- end]]
 
 	// Every route is added to a Router that says who may call it: app.Public() or
@@ -99,10 +98,12 @@ func newApp(d Deps) *bites.App {
 	open.Post("/sign-up", auth.SignUp, limited, bites.ErrorStatus[pg.Violation](409))
 	open.Post("/sign-in", auth.SignIn, limited)
 	open.Post("/password-reset", auth.RequestReset, limited)
-	// The signature is the check of this route: whoever holds a link the app signed may use it.
-	open.Post("/password-reset/confirm", auth.ConfirmReset, limited, bites.SignedBy(auth.signer))
-	// The verification link is signed for this path alone, so a reset link does not open it.
-	open.Post("/verify-email/confirm", auth.ConfirmVerification, limited, bites.SignedBy(auth.signer))
+	// The signature is the check of these routes: whoever holds a link the app signed may use it.
+	// Each link is signed for its own route, so a reset link does not open the verification one.
+	confirm := app.Require(bites.SignedURL(auth.signer)).Group("/auth")
+	confirm.Use(authLimit)
+	auth.resetRoute = confirm.Post("/password-reset/confirm", auth.ConfirmReset, limited)
+	auth.verifyRoute = confirm.Post("/verify-email/confirm", auth.ConfirmVerification, limited)
 
 	account := app.Require(bites.Allow(signedIn)).Group("/auth")
 	account.Get("/me", auth.Me)

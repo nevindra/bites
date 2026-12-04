@@ -25,8 +25,8 @@ func eventsApp(t *testing.T, rooms *realtime.Topics[wsOut], opts ...func(*bites.
 		app.Public().Get("/rooms/{room}/events", func(_ context.Context, in watchIn) (bites.Events[wsOut], error) {
 			return rooms.Events(in.Room)
 		})
-		app.Public().WebSocket("/rooms/{room}/ws", func(_ context.Context, in watchIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
-			return bites.Inbox[wsOut, wsMsg]{}, rooms.Subscribe(in.Room, s)
+		app.Public().WebSocket("/rooms/{room}/ws", func(_ context.Context, in watchIn, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+			return bites.Inbox[wsMsg]{}, rooms.Subscribe(in.Room, s)
 		})
 	}, opts...)
 }

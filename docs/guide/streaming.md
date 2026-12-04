@@ -21,7 +21,7 @@ type Tick struct {
 }
 
 func feed(ctx context.Context, in Feed) (bites.Events[Tick], error) {
-	return bites.Events[Tick]{Send: func(ctx context.Context, e bites.EventSender[Tick]) error {
+	return bites.Events[Tick]{Run: func(ctx context.Context, e bites.EventSender[Tick]) error {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for n := 1; ; n++ {
@@ -67,9 +67,9 @@ data: {"n":2}
 
 [`EventSender.Send`](../reference/responses.md#eventsendersend)`(v)` sends `v` as the data of an event of the browser's default type, `message`, and [`EventSender.SendEvent`](../reference/responses.md#eventsendersendevent)`(ev, v)` takes the `ID`, `Name` and `Retry` of an [`Event`](../reference/responses.md#event) as well: `Name` is the event type the browser dispatches, `ID` is the `Last-Event-ID` the browser sends back when it reconnects, and `Retry` is how long it waits before reconnecting, in whole milliseconds. The fields go out in the order `id`, `event`, `retry`, `data`, flushed at once. The value is one line of JSON, so it is one `data:` field, encoded with the field names of [`Options.Naming`](../reference/app.md#options) by the encoder compiled for `T` at Registration: an event allocates nothing, where a `json.Marshal` and a `string` of its result cost about 4 allocations an event and twice the time ([ADR 0030](../adr/0030-streaming-is-a-return-type.md)).
 
-**A stream of text is an `Events[string]`.** Each event's data is the string as JSON, quoted, so a line break in it is `\n` inside one `data:` field and the client reads it back with `JSON.parse(e.data)`. There is no second type for text of your own: data that is already JSON is a `T` whose `MarshalJSON` returns it.
+**A stream of text is an `Events[string]`.** Each event's data is the string as written, not as JSON: a line of a log goes out as `data: connected` and the client reads `e.data` as that text. A line break in the string (LF, CRLF or CR) starts a further `data:` field, which the browser joins again with `\n`, so a rendered fragment of several lines reads back whole. Only a `T` of exactly `string` is text; a named string type is a `T` like any other, written as JSON. There is no second type for text of your own: data that is already JSON is a `T` whose `MarshalJSON` returns it.
 
-**A `T` that cannot be JSON is refused at Registration, and the API document states `T`'s schema for every event.** A channel or a function in `T`, `Events[[]byte]` (bytes would go out as base64; send text as an `Events[string]`), and an `Events` of a response type such as `Events[bites.Text]` panic at the route's line. In the [API document](./openapi.md) the response is `text/event-stream` with an `x-itemSchema` that gives one event, whose `data` is JSON of `T`'s schema.
+**A `T` that cannot be JSON is refused at Registration, and the API document states `T`'s schema for every event.** A channel or a function in `T`, `Events[[]byte]` (bytes would go out as base64; send text as an `Events[string]`), and an `Events` of a response type such as `Events[bites.Text]` panic at the route's line. In the [API document](./openapi.md) the response is `text/event-stream` with an `x-itemSchema` that gives one event, whose `data` is JSON of `T`'s schema (a plain string for an `Events[string]`).
 
 **An `Events` is a `Stream` that is live, has the content type `text/event-stream` and `Cache-Control: no-cache` unless its `Header` says otherwise, and always answers 200.** Its function returns `nil` to end the response cleanly. Use `Header` and `Cookies` on the `Events` value to add headers and cookies to the head; a status other than 200 needs a `Stream`. A name or an ID with a line break fails with [`ErrBadEvent`](../reference/responses.md#errbadevent) and sends nothing, because it would end the field and let the sender begin another; a value JSON cannot hold, a NaN, fails with the encoder's error and sends nothing. The sender is safe to use from several goroutines, each event written whole.
 
@@ -110,7 +110,7 @@ It is held to what a Socket is held to, so a hand-written loop does not have to 
 
 ## Streaming a large export
 
-**A [`Stream`](../reference/responses.md#stream) carries a status, headers, cookies and a function that writes bytes to a [`StreamWriter`](../reference/responses.md#streamwriter).**
+**A [`Stream`](../reference/responses.md#stream) carries a content type, a status, headers, cookies and a function that writes bytes to a [`StreamWriter`](../reference/responses.md#streamwriter).**
 
 <!-- compiles: decls -->
 ```go
@@ -118,8 +118,8 @@ type Export struct{}
 
 func export(ctx context.Context, in Export) (bites.Stream, error) {
 	return bites.Stream{
-		Attachment: "rows.csv",
-		Header:     bites.Header{"Content-Type": {"text/csv; charset=utf-8"}},
+		ContentType: "text/csv; charset=utf-8",
+		Attachment:  "rows.csv",
 		Write: func(ctx context.Context, w *bites.StreamWriter) error {
 			for i := range 100000 {
 				if _, err := fmt.Fprintf(w, "%d,row\n", i); err != nil {
@@ -134,7 +134,7 @@ func export(ctx context.Context, in Export) (bites.Stream, error) {
 
 `Attachment` makes the stream a download saved under that name, quoted and encoded for a name outside ASCII ([Files](./files.md#sending-a-file-as-a-download)).
 
-`Status` is 200 when zero and must be a status that has a body (200 to 599 except 204 and 304). A `Content-Type` in `Header` is used; without one the stream is `application/octet-stream`. The `StreamWriter` is an `io.Writer` with `WriteString`, `ReadFrom` and `Flush`, and it is safe for concurrent use. Writes are buffered up to 64 KiB and sent as one chunk when the buffer fills, on `Flush`, and when the function returns.
+`Status` is 200 when zero and must be a status that has a body (200 to 599 except 204 and 304). `ContentType` is required, as a `Bytes`' is, and has `type/subtype` form: an empty one, or one that is not, is a 500 at the first answer, logged with the route, so a stream never goes out with a type nobody chose. A `Content-Type` in `Header` is a 500 as well, because `ContentType` is the one place for it. The `StreamWriter` is an `io.Writer` with `WriteString`, `ReadFrom` and `Flush`, and it is safe for concurrent use. Writes are buffered up to 64 KiB and sent as one chunk when the buffer fills, on `Flush`, and when the function returns.
 
 **Nothing is sent before the first chunk, not even the headers, so an error before it is an ordinary answer.** If the function returns an error or panics before the first byte, the client gets the usual problem+json or 500. A function that waits a long time for its first event calls `Flush` to open the response: a browser's `EventSource` is not open until then.
 
@@ -150,8 +150,8 @@ func export(ctx context.Context, in Export) (bites.Stream, error) {
 ```go
 func follow(ctx context.Context, in Export) (bites.Stream, error) {
 	return bites.Stream{
-		Live:   true,
-		Header: bites.Header{"Content-Type": {"application/x-ndjson"}},
+		ContentType: "application/x-ndjson",
+		Live:        true,
 		Write: func(ctx context.Context, w *bites.StreamWriter) error {
 			enc := json.NewEncoder(w)
 			for n := 1; ; n++ {
@@ -192,7 +192,8 @@ func exportOnce(ctx context.Context, in Export) (bites.Stream, error) {
 		return bites.Stream{}, bites.TooManyRequests("an export is already running") // nothing taken, nothing to give back
 	}
 	return bites.Stream{
-		Done: func() { <-exportTurns },
+		ContentType: "text/csv; charset=utf-8",
+		Done:        func() { <-exportTurns },
 		Write: func(ctx context.Context, w *bites.StreamWriter) error {
 			_, err := w.WriteString("rows")
 			return err
@@ -201,7 +202,7 @@ func exportOnce(ctx context.Context, in Export) (bites.Stream, error) {
 }
 ```
 
-`Done` runs once for every way the response can end: the function returned (nil, an error, a panic, a write that failed because the client left, a Shutdown cut), and in place of the function when it never runs (a HEAD, a nil `Write` or `Send`, a status without a body, a middleware that replaced the answer, returned an error or panicked after the handler). It also runs for a `Stream` the handler returned together with an error. It runs on the connection's goroutine after the last byte, never at the same time as the function, and a panic in it is recovered and logged. A handler that takes something and then returns an error alone, without a `Stream`, gives it back itself, since no `Done` was returned. `Done` follows the function's return: a function that never returns holds what the handler took, so end it on its context.
+`Done` runs once for every way the response can end: the function returned (nil, an error, a panic, a write that failed because the client left, a Shutdown cut), and in place of the function when it never runs (a HEAD, a nil `Write` or `Run`, a status without a body, a middleware that replaced the answer, returned an error or panicked after the handler). It also runs for a `Stream` the handler returned together with an error. It runs on the connection's goroutine after the last byte, never at the same time as the function, and a panic in it is recovered and logged. A handler that takes something and then returns an error alone, without a `Stream`, gives it back itself, since no `Done` was returned. `Done` follows the function's return: a function that never returns holds what the handler took, so end it on its context.
 
 ## Slow clients and write deadlines
 
@@ -228,7 +229,7 @@ GET /x: the handler returns *Stream; a stream is returned by value, because its 
 	registered at main.go:20
 ```
 
-A `Write` that is nil on a `Stream`, or a `Send` that is nil on an `Events`,, or a `Status` outside 200 to 599 (or 204 or 304), is a 500, logged, because the value is not known until the request.
+A `Write` that is nil on a `Stream`, or a `Run` that is nil on an `Events`, or a `ContentType` that is empty or not `type/subtype` on a `Stream`, or a `Status` outside 200 to 599 (or 204 or 304), is a 500, logged, because the value is not known until the request.
 
 ## Cost
 

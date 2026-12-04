@@ -160,7 +160,7 @@ var passthru = bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, n
 // The types of the Provider rows: PA needs PB in needsB, and PB needs PA in needsA.
 type PA struct{}
 
-func provA(context.Context, bites.Request, struct{}) (PA, error) { return PA{}, nil }
+func provA(context.Context, struct{}) (PA, error) { return PA{}, nil }
 
 func ok[In any](context.Context, In) (struct{}, error) { return struct{}{}, nil }
 
@@ -168,8 +168,8 @@ func ok[In any](context.Context, In) (struct{}, error) { return struct{}{}, nil 
 var wsOK = wsHandler[Empty, wsOut, wsMsg]
 
 // wsHandler is a WebSocket handler of the types a row names, for a refusal that never runs it.
-func wsHandler[In, Out, Msg any](context.Context, In, *bites.Socket[Out]) (bites.Inbox[Out, Msg], error) {
-	return bites.Inbox[Out, Msg]{}, nil
+func wsHandler[In, Out, Msg any](context.Context, In, *bites.Socket[Out]) (bites.Inbox[Msg], error) {
+	return bites.Inbox[Msg]{}, nil
 }
 
 type (

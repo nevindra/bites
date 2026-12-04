@@ -237,7 +237,7 @@ func TestAMiddlewareThatAnswersInsteadOfAStreamLeavesNoHandlerBlocked(t *testing
 		stdhttp.Mount(app.Public(), "/m", h, bites.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			resp := next.Call(ctx)
 			if resp.Streaming() {
-				return bites.Problem(503, "no"), nil
+				return bites.Response{}, bites.ServiceUnavailable("no")
 			}
 			return resp, nil
 		})))
@@ -397,10 +397,10 @@ func TestAMountedHandlerIsAnOrdinaryRouteToUseEachWithMethodAndPatternAndNoOpera
 func TestAMountedHandlerBehindAPolicyNeverRunsForARequestThePolicyDenies(t *testing.T) {
 	var ran int
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { ran++; fmt.Fprint(w, "pprof") })
-	ops := func(_ context.Context, _ bites.Request, d struct {
-		Header struct{ XOps string }
+	ops := func(_ context.Context, d struct {
+		XOps string `header:"X-Ops"`
 	}) error {
-		if d.Header.XOps != "yes" {
+		if d.XOps != "yes" {
 			return bites.Forbidden("operators only")
 		}
 		return nil

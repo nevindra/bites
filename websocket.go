@@ -20,6 +20,7 @@ import (
 	"github.com/nevindra/bites/internal/jsoncodec"
 	"github.com/nevindra/bites/internal/openapi"
 	"github.com/nevindra/bites/internal/realtimehook"
+	"github.com/nevindra/bites/internal/reqctx"
 	"github.com/nevindra/bites/internal/router"
 	"github.com/nevindra/bites/internal/wire"
 	"github.com/nevindra/bites/internal/ws"
@@ -162,36 +163,50 @@ const (
 )
 
 // Inbox is what a WebSocket route's handler returns on upgrade: the functions the engine calls
-// with the socket's messages and its close (ADR 0035, ADR 0047). Each is given the socket, so a
-// function declared once (a method of the application's type) serves every socket of the route
-// and the handler need not close over the Socket it was given. The engine owns the read loop;
-// there is no Read for user code. Out is the type the Socket sends and Msg the type a message
-// from the client is decoded into.
+// with the socket's messages and its close (ADR 0035, ADR 0047). The handler was given the Socket
+// and the callbacks close over it, as they close over the Input, so a callback that answers or
+// closes uses the handler's `s`; the engine passes nothing else. The engine owns the read loop;
+// there is no Read for user code. Msg is the type a message from the client is decoded into; the
+// type the server sends is the Socket's.
 //
 // A function that is nil is skipped, with two exceptions: a malformed message with no OnMalformed
 // closes the socket with CloseInvalidData (1007), and any message to an Inbox with no OnMessage
 // closes it with CloseUnsupportedData (1003) and the reason "this socket takes no messages". A
-// socket that only sends leaves OnMessage nil and takes struct{} as its Msg.
-type Inbox[Out, Msg any] struct {
+// socket the client only listens on returns SendOnly.
+type Inbox[Msg any] struct {
 	// OnMessage receives each message, decoded from JSON into Msg (a []byte Msg receives the
-	// bytes of a text or binary frame, a Raw[T] keeps the exact bytes), with the socket it came
-	// on. It runs for one socket's messages one at a time and in order, on the connection's own
-	// goroutine, and may block: that pauses reading from this socket alone, which is the inbound
-	// backpressure. An error closes the socket with CloseInternalError (1011), or with the status
-	// of a CloseError it wraps; so does a panic, which is recovered (ADR 0028). The context is
-	// cancelled when the socket starts to close. Nil means the socket only sends: a message from
-	// the client then closes it with CloseUnsupportedData (1003).
-	OnMessage func(ctx context.Context, s *Socket[Out], msg Msg) error
-	// OnMalformed receives a message that did not decode: the socket, the message's bytes, which
-	// are its own, and the *MalformedError. Returning nil drops the message and keeps the socket;
-	// an error closes it as OnMessage's does. Nil means a malformed message closes the socket
-	// with CloseInvalidData (1007).
-	OnMalformed func(ctx context.Context, s *Socket[Out], raw []byte, err error) error
-	// OnClose is called once, after the last OnMessage, when the connection has ended, with the
-	// socket (which then only returns ErrSocketClosed, but is the same pointer the handler was
-	// given, so it finds the socket in the application's own sets) and how it ended.
-	OnClose func(s *Socket[Out], info CloseInfo)
+	// bytes of a text or binary frame, a Raw[T] keeps the exact bytes). It runs for one socket's
+	// messages one at a time and in order, on the connection's own goroutine, and may block: that
+	// pauses reading from this socket alone, which is the inbound backpressure. An error closes
+	// the socket with CloseInternalError (1011), or with the status of a CloseError it wraps; so
+	// does a panic, which is recovered (ADR 0028). The context is cancelled when the socket starts
+	// to close, and carries the app's clock and logger, so Now(ctx) and Logger(ctx) answer as in
+	// the handler. Nil means the socket only sends: a message from the client then closes it with
+	// CloseUnsupportedData (1003).
+	OnMessage func(ctx context.Context, msg Msg) error
+	// OnMalformed receives a message that did not decode: its bytes, which are its own, and the
+	// *MalformedError. Returning nil drops the message and keeps the socket; an error closes it
+	// as OnMessage's does. Nil means a malformed message closes the socket with CloseInvalidData
+	// (1007).
+	OnMalformed func(ctx context.Context, raw []byte, err error) error
+	// OnClose is called once, after the last OnMessage, when the connection has ended, with how it
+	// ended. The Socket the handler was given then only returns ErrSocketClosed, and is the same
+	// pointer, so a callback that closes over it finds it in the application's own sets.
+	OnClose func(info CloseInfo)
 }
+
+// SendOnly is what the handler of a socket the client only listens on returns: an Inbox with no
+// OnMessage, so a message from the client closes the socket with CloseUnsupportedData (1003) and
+// the reason "this socket takes no messages". Its zero value is the whole answer:
+//
+//	return bites.SendOnly{}, topic.Subscribe(key, s)
+//
+// Its fields are those of Inbox (go doc does not list a field through an alias, so they are here):
+//
+//	OnMessage   func(ctx context.Context, msg struct{}) error  leave nil: a message then closes the socket with 1003
+//	OnMalformed func(ctx context.Context, raw []byte, err error) error  leave nil: a frame that is no message closes with 1003 as well
+//	OnClose     func(info CloseInfo)  called once when the connection has ended; set it when the socket's end matters
+type SendOnly = Inbox[struct{}]
 
 // Socket is the handle a WebSocket route's handler is given for sending to one client (ADR 0047).
 // It is safe to use from any goroutine and safe to keep: it is never reused for another
@@ -289,6 +304,7 @@ type wsPlan struct {
 	origin   *originPolicy
 	pattern  string
 	validate bool
+	app      *reqctx.App  // the app's logger and clock, which a callback's context answers with
 	watch    *socketWatch // the Observers that watch sockets; nil when no Observer does (ADR 0063)
 }
 
@@ -355,7 +371,21 @@ func (h *wsHandler[Out, Msg]) PongMissed(w *engine.WS) {
 type wsHandler[Out, Msg any] struct {
 	plan  *wsPlan
 	sock  Socket[Out]
-	inbox Inbox[Out, Msg]
+	inbox Inbox[Msg]
+}
+
+// The handler is the context its Inbox's callbacks are given (nothing is allocated for it): the
+// connection's own, which is cancelled when the socket starts to close and carries nothing, with
+// the app's clock and logger found as a Component's context carries them, so Now(ctx) and
+// Logger(ctx) answer in OnMessage and OnMalformed as they do in the handler.
+func (h *wsHandler[Out, Msg]) Deadline() (time.Time, bool) { return h.sock.c.W.Context().Deadline() }
+func (h *wsHandler[Out, Msg]) Done() <-chan struct{}       { return h.sock.c.W.Context().Done() }
+func (h *wsHandler[Out, Msg]) Err() error                  { return h.sock.c.W.Context().Err() }
+func (h *wsHandler[Out, Msg]) Value(key any) any {
+	if _, ok := key.(serviceAppKey); ok {
+		return h.plan.app
+	}
+	return h.sock.c.W.Context().Value(key)
 }
 
 // noMessages is the close reason of a socket with no OnMessage that was sent a message.
@@ -375,7 +405,7 @@ func (h *wsHandler[Out, Msg]) Message(w *engine.WS, op ws.Opcode, msg []byte, sl
 	p := h.plan
 	if p.msgKind == bodyBytes {
 		*(*[]byte)(unsafe.Pointer(&m)) = msg[:len(msg):len(msg)]
-		return closeError(in.OnMessage(w.Context(), &h.sock, m))
+		return closeError(in.OnMessage(h, m))
 	}
 	slab.Adopt(msg, len(msg))
 	st := getState()
@@ -403,12 +433,12 @@ func (h *wsHandler[Out, Msg]) Message(w *engine.WS, op ws.Opcode, msg []byte, sl
 		}
 		putState(st)
 		if in.OnMalformed != nil {
-			return closeError(in.OnMalformed(w.Context(), &h.sock, msg, me))
+			return closeError(in.OnMalformed(h, msg, me))
 		}
 		return &engine.WSError{Code: CloseInvalidData, Reason: closeReason("malformed message", me.Errors[0])}
 	}
 	putState(st)
-	return closeError(in.OnMessage(w.Context(), &h.sock, m))
+	return closeError(in.OnMessage(h, m))
 }
 
 // messageLocation prefixes a location relative to the message root with "message".
@@ -440,7 +470,7 @@ func (h *wsHandler[Out, Msg]) Closed(w *engine.WS, info engine.WSCloseInfo) {
 		defer sw.closed(info) // after OnClose, whether it returns or panics
 	}
 	if h.inbox.OnClose != nil {
-		h.inbox.OnClose(&h.sock, info)
+		h.inbox.OnClose(info)
 	}
 }
 
@@ -642,14 +672,14 @@ func originOf(ex *engine.Exchange) (origin string, bad bool) {
 // ---- Registration ----
 
 type wsRoute[In, Out, Msg any] struct {
-	h        func(context.Context, In, *Socket[Out]) (Inbox[Out, Msg], error)
+	h        func(context.Context, In, *Socket[Out]) (Inbox[Msg], error)
 	in       *inputPlan
 	cfg      routeConfig
 	plan     *wsPlan
 	validate func(*In) error
 }
 
-func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context.Context, In, *Socket[Out]) (Inbox[Out, Msg], error), opts []RouteOption, where string) Route[In] {
+func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context.Context, In, *Socket[Out]) (Inbox[Msg], error), opts []RouteOption, where string) Route[In] {
 	full := prefix + pattern
 	label := "WebSocket " + full
 	fail := func(err error) { panic(registrationFailure(label, err, where)) }
@@ -695,7 +725,7 @@ func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context
 	if err := a.checkNarrowed(&cfg); err != nil {
 		fail(err)
 	}
-	plan := &wsPlan{origin: cfg.origin, pattern: full, watch: a.socketWatch(full)}
+	plan := &wsPlan{origin: cfg.origin, pattern: full, app: &a.info, watch: a.socketWatch(full)}
 	lim := ws.DefaultLimits()
 	lim.MaxMessage = cfg.maxMessage
 	plan.lim = &lim

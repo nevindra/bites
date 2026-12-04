@@ -40,7 +40,7 @@ type Route[In any] struct {
 //
 // It panics with a *LinkError, naming the route and the field, for a mistake in the program, which
 // a handler answers as a logged 500: the zero Route, a Route of an app whose Check has not run, a
-// route checked by SignedBy (its URL needs a signature: use Signer.SignURL), an empty path value
+// route behind SignedURL alone (its URL needs a signature: use Signer.SignURL), an empty path value
 // or an empty segment in a {name...} rest, a field's type with no MarshalText, a comma-separated
 // element that holds a comma, a map key that holds "[" or "]", and an empty required map. A value
 // that holds "..", a slash, a "?" or any byte is escaped and reaches the handler as it was.
@@ -55,8 +55,8 @@ func (r Route[In]) URL(in In) string {
 // tryURL is URL returning its *LinkError.
 func (r Route[In]) tryURL(in In) (string, error) {
 	path, q, err := r.parts(&in)
-	if err == nil && r.p.signer != nil {
-		err = r.p.fail("", "the route is checked by SignedBy, so a URL without a signature is a 403: make its URL with Signer.SignURL")
+	if err == nil && r.p.signer != nil && !r.p.signerOptional {
+		err = r.p.fail("", "the route is behind SignedURL, so a URL without a signature is a 401: make its URL with Signer.SignURL")
 	}
 	if err != nil {
 		return "", err
@@ -95,9 +95,9 @@ func (r Route[In]) parts(in *In) (string, url.Values, error) {
 // handler, a Static prefix.
 //
 // It returns the *LinkError URL panics with, and one naming the fix when the route is not checked
-// by SignedBy at all (a signature nothing checks protects nothing), or is checked by another
-// Signer than s (its links would be a 403). Sign's own errors are returned for expires and for a
-// Signer with no key; a route registered for HEAD is refused as Sign refuses it.
+// by SignedURL at all (a signature nothing checks protects nothing), or is checked by another
+// Signer than s (its links would be a 403). Its own errors are returned for expires and for a
+// Signer with no key; a route registered for HEAD is refused.
 func (s *Signer) SignURL[In any](route Route[In], in In, expires time.Time) (string, error) {
 	path, q, err := route.parts(&in)
 	if err != nil {
@@ -108,11 +108,11 @@ func (s *Signer) SignURL[In any](route Route[In], in In, expires time.Time) (str
 	case s == nil || len(s.keys) == 0:
 		return "", signError("the Signer has no key: make it with NewSigner")
 	case p.signer == nil:
-		return "", p.fail("", "the route is not checked by SignedBy, so a signature on its URL protects nothing: give the route SignedBy(signer), or use Route.URL")
+		return "", p.fail("", "the route is not behind SignedURL, so a signature on its URL protects nothing: put bites.SignedURL(signer) among the policies of the route's Router, or use Route.URL")
 	case p.signer != s:
-		return "", p.fail("", "the route is checked by another Signer than this one, so its links would be a 403: sign with the Signer given to SignedBy")
+		return "", p.fail("", "the route is checked by another Signer than this one, so its links would be a 403: sign with the Signer given to SignedURL")
 	}
-	return s.Sign(p.method, path, q, expires)
+	return s.sign(p.method, path, q, expires)
 }
 
 // LinkError is why a URL could not be built from a Route (ADR 0107). It says which route and,
@@ -156,6 +156,7 @@ type routePlan struct {
 	parts           []patternPart
 	inT             reflect.Type
 	signer          *Signer
+	signerOptional  bool   // the SignedURL is one alternative of an AnyOf: a URL without a signature may be allowed by another
 	opID            string // the operation id, for Route.Info
 }
 

@@ -68,7 +68,7 @@ Allow spends one request of `key`'s bucket: nil when the request may go on, a 42
 ```go
 type User struct{ ID int64 }
 perUser := limit.NewRate(limit.RateOptions{Name: "per-user", Limit: 60, Period: time.Minute})
-app.Provide(func(ctx context.Context, req bites.Request, _ struct{}) (User, error) {
+app.Provide(func(ctx context.Context, _ struct{}) (User, error) {
 	u := User{ID: 1} // authenticate first
 	return u, perUser.Allow(ctx, strconv.FormatInt(u.ID, 10))
 })

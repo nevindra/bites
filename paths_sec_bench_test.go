@@ -134,13 +134,12 @@ type exploreCount struct{ n int }
 func (w *exploreCount) Write(p []byte) (int, error) { w.n += len(p); return len(p), nil }
 
 func BenchmarkExploreSecurity(b *testing.B) {
-	k := make([]byte, SessionKeyLen)
+	var k Key
 	for i := range k {
 		k[i] = byte(i + 1)
 	}
-	carts := NewSessions[budgetCart](SessionOptions{Keys: [][]byte{k}})
-	seed := Session[budgetCart]{s: carts, clk: clock.Real()}
-	sc, err := seed.Save(context.Background(), budgetCart{Items: []string{"tea", "milk"}})
+	seedApp := New(Options{})
+	sc, err := NewSessions[budgetCart](seedApp, SessionOptions{Keys: []Key{k}}).issue(seedApp, budgetCart{Items: []string{"tea", "milk"}})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -150,9 +149,9 @@ func BenchmarkExploreSecurity(b *testing.B) {
 	const csrfTok = "q1w2e3r4t5y6u7i8o9p0a1s2d3f4g5h6j7k8l9z0x1c"
 	csrfMW := CSRF(CSRFOptions{Origins: []string{"https://app.example.com"}})
 	trusted := WithTrustedProxies(TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}})
-	verifyBearer := func(_ context.Context, tok string) (budgetUser, error) {
-		if tok != token {
-			return budgetUser{}, ErrInvalidCredentials
+	verifyBearer := func(_ context.Context, tok BearerCredential) (budgetUser, error) {
+		if string(tok) != token {
+			return budgetUser{}, Unauthorized("the token is not valid")
 		}
 		return budgetUser{ID: "ada"}, nil
 	}
@@ -168,14 +167,15 @@ func BenchmarkExploreSecurity(b *testing.B) {
 		{"baseline_GET", nil, func(a *App) { a.Public().Get("/users/{id}", exploreGetHandler) }, getReq("/users/42", "")},
 		{"baseline_POST", nil, func(a *App) { a.Public().Post("/users/{id}", budgetHandler) }, post(target, typedBody)},
 		{"Sessions_read", nil, func(a *App) {
-			a.Provide(carts.Load)
-			a.Public().Get("/c/{id}", func(_ context.Context, in budgetCartIn) (budgetCart, error) { return in.S.Value, nil })
+			NewSessions[budgetCart](a, SessionOptions{Keys: []Key{k}})
+			a.Public().Get("/c/{id}", func(_ context.Context, in budgetCartIn) (budgetCart, error) { v, _ := in.S.Get(); return v, nil })
 		}, getReq("/c/1", cookie)},
 		{"Sessions_save", nil, func(a *App) {
-			a.Provide(carts.Load)
-			a.Public().Get("/c/{id}", func(ctx context.Context, in budgetCartIn) (OK[budgetCart], error) {
-				c, err := in.S.Save(ctx, in.S.Value)
-				return OK[budgetCart]{Body: in.S.Value, Cookies: []SetCookie{c}}, err
+			NewSessions[budgetCart](a, SessionOptions{Keys: []Key{k}})
+			a.Public().Get("/c/{id}", func(_ context.Context, in budgetCartIn) (budgetCart, error) {
+				v, _ := in.S.Get()
+				in.S.Set(v)
+				return v, nil
 			})
 		}, getReq("/c/1", cookie)},
 		{"CSRF_POST_token", nil, func(a *App) { a.Use(csrfMW); a.Public().Post("/users/{id}", budgetHandler) },
@@ -183,25 +183,32 @@ func BenchmarkExploreSecurity(b *testing.B) {
 		{"CSRF_POST_origin", nil, func(a *App) { a.Use(csrfMW); a.Public().Post("/users/{id}", budgetHandler) },
 			postWith(target, "Cookie: s=1\r\nSec-Fetch-Site: same-origin\r\n", typedBody)},
 		{"CSRF_GET_issues", nil, func(a *App) { a.Use(csrfMW); a.Public().Get("/users/{id}", exploreGetHandler) }, getReq("/users/42", "")},
-		{"BasicAuth", nil, func(a *App) {
-			a.Provide(BasicAuth(func(_ context.Context, u, p string) (budgetUser, error) {
-				if u != "ada" || p != "secret" {
-					return budgetUser{}, ErrInvalidCredentials
+		{"BasicCredential", nil, func(a *App) {
+			a.Provide(func(_ context.Context, c BasicCredential) (budgetUser, error) {
+				if c.User != "ada" || c.Password != "secret" {
+					return budgetUser{}, Unauthorized("the credentials are not valid")
 				}
-				return budgetUser{ID: u}, nil
-			}))
+				return budgetUser{ID: c.User}, nil
+			})
 			a.Public().Post("/users/{id}", budgetAuthedHandler)
 		}, postWith(target, "Authorization: "+basic+"\r\n", typedBody)},
-		{"BearerAuth", nil, func(a *App) { a.Provide(BearerAuth(verifyBearer)); a.Public().Post("/users/{id}", budgetAuthedHandler) },
+		{"BearerCredential", nil, func(a *App) { a.Provide(verifyBearer); a.Public().Post("/users/{id}", budgetAuthedHandler) },
 			postWith(target, "Authorization: Bearer "+token+"\r\n", typedBody)},
-		{"APIKeyAuth", nil, func(a *App) {
-			a.Provide(APIKeyAuth(func(_ context.Context, key string) (budgetUser, error) {
-				if key != "k_live_0123456789abcdef" {
-					return budgetUser{}, ErrInvalidCredentials
+		{"APIKeyCredential", nil, func(a *App) {
+			a.Provide(func(_ context.Context, d struct {
+				Key APIKeyCredential `header:"X-API-Key"`
+			}) (budgetUser, error) {
+				if string(d.Key) != "k_live_0123456789abcdef" {
+					return budgetUser{}, Unauthorized("the key is not valid")
 				}
 				return budgetUser{ID: "svc"}, nil
-			}))
+			})
 			a.Public().Post("/users/{id}", budgetAuthedHandler)
+		}, postWith(target, "X-API-Key: k_live_0123456789abcdef\r\n", typedBody)},
+		{"BearerToken", nil, func(a *App) { a.Require(BearerToken(NewSecret(token))).Post("/users/{id}", budgetHandler) },
+			postWith(target, "Authorization: Bearer "+token+"\r\n", typedBody)},
+		{"APIKey", nil, func(a *App) {
+			a.Require(APIKey("X-API-Key", NewSecret("k_live_0123456789abcdef"))).Post("/users/{id}", budgetHandler)
 		}, postWith(target, "X-API-Key: k_live_0123456789abcdef\r\n", typedBody)},
 		{"SecurityHeaders", nil, func(a *App) { a.Use(SecurityHeaders()); a.Public().Post("/users/{id}", budgetHandler) }, post(target, typedBody)},
 		{"CORS_preflight", nil, func(a *App) {

@@ -11,7 +11,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -90,6 +89,8 @@ type Auth struct {
 	passwords  *password.Hasher
 	sessions   *bites.Sessions[Login]
 	signer     *bites.Signer
+	resetRoute bites.Route[ConfirmReset]
+	verifyRoute bites.Route[ConfirmVerification]
 	perAccount *limit.Rate
 	now        func() time.Time
 	resetPage  string
@@ -110,8 +111,8 @@ func newAuth(app *bites.App, d Deps) *Auth {
 	return &Auth{
 		db:        d.DB,
 		passwords: &password.Hasher{},
-		sessions:  newSessions(d),
-		signer:     bites.NewSigner(d.SignKey),
+		sessions:  newSessions(app, d),
+		signer:     bites.NewSigner(bites.Key(d.SignKey)),
 		perAccount: limit.NewRate(limit.RateOptions{Name: "auth-account", Limit: 5, Period: time.Minute, Store: d.Limits}),
 		now:        now,
 		resetPage:  d.ResetPage,
@@ -123,10 +124,13 @@ func newAuth(app *bites.App, d Deps) *Auth {
 
 // newSessions is the sessions of the app: one lives 30 days from its last use, and a sign-out or a
 // password change ends it at once, since the store keeps it on the server. A test makes them again
-// from the same Deps, for bitetest.ActingAs to sign a client in with no sign-in request.
-func newSessions(d Deps) *bites.Sessions[Login] {
-	return bites.NewSessions[Login](bites.SessionOptions{
-		Keys:         [][]byte{d.SessionKey},
+// from the same Deps on an app of their own, for bitetest.ActingAs to sign a client in with no
+// sign-in request: the keys and the cookie's name are the same, so the cookie opens in the app
+// under test. NewSessions also gives the app the Providers of Session[Login] and of Login, so a
+// Provider that needs the signed-in user asks for a Login and a request with no session is a 401.
+func newSessions(app *bites.App, d Deps) *bites.Sessions[Login] {
+	return bites.NewSessions[Login](app, bites.SessionOptions{
+		Keys:         []bites.Key{bites.Key(d.SessionKey)},
 		Store:        d.Sessions,
 		MaxAge:       30 * 24 * time.Hour,
 		RefreshAfter: 24 * time.Hour,
@@ -135,11 +139,8 @@ func newSessions(d Deps) *bites.Sessions[Login] {
 
 // User is the Provider of the signed-in User: a request with no session, or whose user is gone, is
 // a 401. It reads the user on every request, so a deleted account is signed out everywhere at once.
-func (a *Auth) User(ctx context.Context, _ bites.Request, deps struct{ Session bites.Session[Login] }) (User, error) {
-	if deps.Session.IsNew() {
-		return User{}, bites.Unauthorized("sign in first")
-	}
-	u, err := userByID.One(ctx, a.db, deps.Session.Value.UserID)
+func (a *Auth) User(ctx context.Context, login Login) (User, error) {
+	u, err := userByID.One(ctx, a.db, login.UserID)
 	if errors.Is(err, pg.ErrNotFound) {
 		return User{}, bites.Unauthorized("sign in first")
 	}
@@ -148,15 +149,15 @@ func (a *Auth) User(ctx context.Context, _ bites.Request, deps struct{ Session b
 
 // signedIn is the policy of the routes for a signed-in user. Asking for the User is the check: the
 // User Provider has already answered 401 to a request without a session.
-func signedIn(context.Context, bites.Request, struct{ User User }) error { return nil }
+func signedIn(context.Context, struct{ User User }) error { return nil }
 
 // verified is the policy of the routes for a user whose email address is verified: any other
 // signed-in user is a 403 that says what to do, and a request with no session is the 401 of the
 // User Provider. Require it after signedIn, app.Require(bites.Allow(signedIn), bites.Allow(verified)),
 // on the routes that need a reachable owner (one that sends mail to the address, or shares something).
-func verified(_ context.Context, _ bites.Request, in struct{ User User }) error {
+func verified(_ context.Context, in struct{ User User }) error {
 	if !in.User.EmailVerified {
-		return bites.Forbidden("verify your email first: open the link sent to " + in.User.Email + ", or ask for a new one with POST /auth/verify-email")
+		return bites.Forbidden("verify your email first: open the link sent to %s, or ask for a new one with POST /auth/verify-email", in.User.Email)
 	}
 	return nil
 }
@@ -194,11 +195,8 @@ func (a *Auth) SignUp(ctx context.Context, in SignUp) (bites.Created[User], erro
 	if err != nil {
 		return bites.Created[User]{}, err
 	}
-	cookie, err := in.Session.Renew(ctx, Login{UserID: acct.ID})
-	if err != nil {
-		return bites.Created[User]{}, err
-	}
-	return bites.Created[User]{Body: acct.User(), Location: "/auth/me", Cookies: []bites.SetCookie{cookie}}, nil
+	in.Session.Set(Login{UserID: acct.ID})
+	return bites.Created[User]{Body: acct.User(), Location: "/auth/me"}, nil
 }
 
 type SignIn struct {
@@ -237,13 +235,10 @@ func (a *Auth) SignIn(ctx context.Context, in SignIn) (bites.OK[User], error) {
 			a.log.WarnContext(ctx, "the password hash was not upgraded", "user", acct.ID, "error", err)
 		}
 	}
-	// Renew gives the session a new id, so an id planted in the browser before the sign-in is not
-	// the one that is signed in.
-	cookie, err := in.Session.Renew(ctx, Login{UserID: acct.ID})
-	if err != nil {
-		return bites.OK[User]{}, err
-	}
-	return bites.OK[User]{Body: acct.User(), Cookies: []bites.SetCookie{cookie}}, nil
+	// Set gives the session a new id, so an id planted in the browser before the sign-in is not
+	// the one that is signed in; the framework saves it and sends the cookie after this returns.
+	in.Session.Set(Login{UserID: acct.ID})
+	return bites.OK[User]{Body: acct.User()}, nil
 }
 
 // Me answers the signed-in user.
@@ -257,11 +252,8 @@ type SignOut struct {
 
 // SignOut ends this session: the store forgets it, so a copy of the cookie opens nothing.
 func (a *Auth) SignOut(ctx context.Context, in SignOut) (bites.NoContent, error) {
-	cookie, err := in.Session.Clear(ctx)
-	if err != nil {
-		return bites.NoContent{}, err
-	}
-	return bites.NoContent{Cookies: []bites.SetCookie{cookie}}, nil
+	in.Session.Clear()
+	return bites.NoContent{}, nil
 }
 
 type SignOutEverywhere struct {
@@ -280,11 +272,8 @@ func (a *Auth) SignOutEverywhere(ctx context.Context, in SignOutEverywhere) (bit
 	if err != nil {
 		return bites.OK[SignedOut]{}, err
 	}
-	cookie, err := in.Session.Clear(ctx)
-	if err != nil {
-		return bites.OK[SignedOut]{}, err
-	}
-	return bites.OK[SignedOut]{Body: SignedOut{Sessions: n}, Cookies: []bites.SetCookie{cookie}}, nil
+	in.Session.Clear()
+	return bites.OK[SignedOut]{Body: SignedOut{Sessions: n}}, nil
 }
 
 type RequestReset struct {
@@ -315,8 +304,7 @@ func (a *Auth) RequestReset(ctx context.Context, in RequestReset) (bites.Accepte
 	}
 	// The link names the user and a stamp of the password hash it was made for, so it stops
 	// working when the password changes: once it has been used, or after any other change.
-	signed, err := a.signer.Sign("POST", "/auth/password-reset/confirm",
-		url.Values{"user": {owner(acct.ID)}, "stamp": {stamp(acct.PasswordHash)}}, a.now().Add(resetLife))
+	signed, err := a.signer.SignURL(a.resetRoute, ConfirmReset{User: acct.ID, Stamp: stamp(acct.PasswordHash)}, a.now().Add(resetLife))
 	if err != nil {
 		return bites.Accepted[ResetRequested]{}, err
 	}
@@ -383,8 +371,7 @@ func (a *Auth) ConfirmReset(ctx context.Context, in ConfirmReset) (bites.NoConte
 // the address, so it stops working if the address is ever changed, and it is signed for the path
 // of the verify route alone, so a reset link opens nothing here and this one resets nothing.
 func (a *Auth) queueVerification(ctx context.Context, db pg.DB, user int64, email string) error {
-	signed, err := a.signer.Sign("POST", "/auth/verify-email/confirm",
-		url.Values{"user": {owner(user)}, "stamp": {stamp(email)}}, a.now().Add(verifyLife))
+	signed, err := a.signer.SignURL(a.verifyRoute, ConfirmVerification{User: user, Stamp: stamp(email)}, a.now().Add(verifyLife))
 	if err != nil {
 		return err
 	}

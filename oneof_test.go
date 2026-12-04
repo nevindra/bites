@@ -59,7 +59,7 @@ func TestAStreamVariantOfAOneOfIsStreamedAsAStreamReturnedAlone(t *testing.T) {
 			if in.Fresh.Or(false) {
 				return answer{}.A(bites.NotModified{Header: bites.Header{"ETag": {`"v1"`}}}), nil
 			}
-			return answer{}.B(bites.Stream{Header: bites.Header{"Content-Type": {"text/plain"}}, Write: func(_ context.Context, w *bites.StreamWriter) error {
+			return answer{}.B(bites.Stream{ContentType: "text/plain", Write: func(_ context.Context, w *bites.StreamWriter) error {
 				_, err := w.Write([]byte("chunk"))
 				return err
 			}}), nil

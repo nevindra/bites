@@ -137,6 +137,7 @@ func withObserver(obs []Observer, where string) option {
 			}
 		}
 		a.obs, a.obsWhere = append([]Observer(nil), obs...), where
+		a.info.Observed = len(a.obs) > 0 // New builds info after its settings; a test applies an option to a built app
 		a.custom["observers"] = true
 	}
 }

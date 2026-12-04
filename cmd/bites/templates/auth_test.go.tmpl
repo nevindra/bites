@@ -356,8 +356,7 @@ func TestTheVerifiedPolicyRefusesAnUnverifiedUserWithA403SayingWhatToDoAndLetsAV
 	app := bites.New(appOptions(deps))
 	app.Use(bites.CSRF(bites.CSRFOptions{Origins: deps.Origins}))
 	auth := newAuth(app, deps)
-	app.Provide(auth.sessions.Load)
-	app.Provide(bites.CustomAuth(bites.SecurityScheme{Type: "apiKey", In: "cookie", Name: "__Host-session"}, auth.User))
+	app.Provide(auth.User)
 	app.Require(bites.Allow(verified)).Get("/needs-verified", func(context.Context, struct{ User User }) (bites.NoContent, error) {
 		return bites.NoContent{}, nil
 	})

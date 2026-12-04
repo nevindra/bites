@@ -1,12 +1,12 @@
 # Security
 
-**The security middleware and Providers: `SecurityHeaders`, the auth Providers `BearerAuth`, `BasicAuth`, `APIKeyAuth`, `CustomAuth` and `AnyAuth`, `Session` and its `Sessions`, `CSRF`, signed URLs with `Signer` and `SignedBy`, and sealed values with `Sealer`.**
+**The security middleware and values: `SecurityHeaders`, the credentials and `ErrNoCredential`, `Session` and its `Sessions`, `CSRF`, signed URLs with `Signer`, sealed values with `Sealer`, and the `Secret` and `Key` types that hold what must not be printed.**
 
 **Guide:** [security](../guide/security.md) · **Design:** [security](../design/security.md)
 
 Each is a constructor in the root package that refuses a configuration that cannot work with a `RegistrationError` naming the constructor, the field and the line it was called from ([ADR 0032](../adr/0032-four-first-party-middleware.md)). The client's address and scheme they rely on are [`Request.ClientAddr`](./middleware.md#requestclientaddr) and [`Request.Scheme`](./middleware.md#requestscheme), behind the proxies of [`Options.TrustedProxies`](./app.md#trustedproxies). A refused request is a problem+json answer like any other, carrying the request id ([errors](./errors.md)).
 
-The order, outermost first: `RequestID`, `CORS`, `SecurityHeaders`, a [`limit.Rate`](./limit.md#limitrate) by address, `CSRF`; then the auth Providers, which run after every middleware, and where a limit per user is called.
+The order, outermost first: `RequestID`, `CORS`, `SecurityHeaders`, a [`limit.Rate`](./limit.md#limitrate) by address, `CSRF`; then the Providers and policies, which run after every middleware, and where a limit per user is called.
 
 <!-- compiles: body -->
 ```go
@@ -70,169 +70,30 @@ DefaultPermissionsPolicy is the `Permissions-Policy` `SecurityHeaders` sends whe
 
 ## Authentication
 
-### `AuthProvider`
+A credential is a type a Provider or a policy asks for: [`BearerCredential`](./providers.md#bearercredential), [`BasicCredential`](./providers.md#basiccredential) or [`APIKeyCredential`](./providers.md#apikeycredential). The framework reads it, answers a missing or malformed one, writes the challenge and states the scheme in the API document; the application's Provider verifies it ([ADR 0054](../adr/0054-auth-providers-parse-the-credential-and-the-application-verifies-it.md)). A shared secret is a policy: [`APIKey`](./policies.md#apikey), [`BearerToken`](./policies.md#bearertoken); several ways in are [`AnyOf`](./policies.md#anyof). The realm of every challenge is [`Options.AuthRealm`](./app.md#options), or the title of the API document, or `api`.
+
+### `ErrNoCredential`
 
 ```go
-type AuthProvider[T, D any] func(ctx context.Context, req Request, deps authDeps[D]) (T, error)
+var ErrNoCredential error
 ```
 
-AuthProvider is a Provider of `T` that reads a credential whose place in the request the framework knows ([ADR 0054](../adr/0054-auth-providers-parse-the-credential-and-the-application-verifies-it.md), [ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)). `BearerAuth`, `BasicAuth`, `APIKeyAuth`, `CustomAuth` and `AnyAuth` return one, and nothing else can, because the type of its `deps` parameter is unexported. Give it to `Provide`, `App.Provide` or `Router.Provide` as any Provider: the API document then states its security scheme and its 401 on every route that runs it, an `Opt[T]` field gets its optional form, and `AnyAuth` takes it as an alternative. `D` is the Provider's own dependencies, `struct{}` for all but a `CustomAuth` Provider that needs other provided types; `AnyAuth` takes only those with `struct{}`, since it calls them with nothing filled. A plain function given to `AnyAuth` is a compile error, not a refusal: give it to `CustomAuth` with the `SecurityScheme` it reads. Name the type when a function returns one: `func tokens() bites.AuthProvider[User, struct{}] { return bites.BearerAuth(verify) }`.
-
-### `AuthProvider.Call`
-
-```go
-func (p AuthProvider[T, D]) Call(ctx context.Context, req Request, deps D) (T, error)
-```
-
-Call runs the Provider for a request, with its dependencies `deps`, from a Provider of the application's that builds on it: a `CustomAuth` that authenticates with `BearerAuth` and then limits the user, say ([security guide](../guide/security.md)). An AuthProvider cannot be called as a plain function outside the package, since its `deps` parameter's type is unexported; Call is the way.
-
-### `BearerAuth`
-
-```go
-func BearerAuth[T any](verify func(ctx context.Context, token string) (T, error), opts ...AuthOptions) AuthProvider[T, struct{}]
-```
-
-BearerAuth returns a Provider of `T` that reads a Bearer token (RFC 6750) from `Authorization` and calls `verify` with it. The scheme is matched without regard to case and the token must be a `b64token`. No `Authorization`, or another scheme, is a 401 with `WWW-Authenticate: Bearer realm="api"`; a malformed one (no token, a character a token cannot have, the header twice) is a 400 with `error="invalid_request"`. `verify` returning an error that wraps `ErrInvalidCredentials` is a 401 with `error="invalid_token"`; a `*StatusError` it returns is the answer as it is (a 401 among them given the challenge); any other error is a 500. The token is never logged nor written in an answer, and is not read from the query or a cookie. A JWT verifier is given as `verify`: [`jwt.Verifier.Verify`](./jwt.md#jwtverifierverify). A route that runs the Provider has `bearerAuth` in the API document's `security`, with a 401; `BasicAuth` and `APIKeyAuth` are described the same way ([`Undocumented`](./openapi.md#undocumented) and [ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md) have the rule).
+ErrNoCredential is wrapped by the error of a Provider or a policy whose request carries no credential of the kind it reads: the 401 of a `BearerCredential`, a `BasicCredential` or an `APIKeyCredential` that is absent, of `APIKey`, `BearerToken` and `SignedURL`, and of the Provider of `T` that `NewSessions` registers when the session holds no `T`. Find it with `errors.Is`. It is what makes "absent" different from "bad": a field `Opt[T]` of an Input or a bundle is absent when the Provider of `T` answers an error that wraps it, and [`AnyOf`](./policies.md#anyof) passes to its next policy on it; any other error, a credential that is present and not good among them, is the answer at once. A Provider of the application's that finds no credential says so with `fmt.Errorf("%w: %w", bites.ErrNoCredential, bites.Unauthorized("sign in first"))`, which answers 401 as `Unauthorized` does and is found as absent by whoever asks for the value.
 
 <!-- compiles: decls -->
+
 ```go
 type User struct{ ID int64 }
-```
 
-<!-- compiles: body -->
-```go
-app.Provide(bites.BearerAuth(func(ctx context.Context, token string) (User, error) {
-	if token != "s3cret" { // look the token up by its hash in your store instead
-		return User{}, bites.ErrInvalidCredentials
+func userOfCookie(ctx context.Context, req bites.Request) (User, error) {
+	if _, ok := req.Cookie("sid"); !ok {
+		return User{}, fmt.Errorf("%w: %w", bites.ErrNoCredential, bites.Unauthorized("sign in first"))
 	}
 	return User{ID: 1}, nil
-}))
-```
-
-It panics when `verify` is nil, the realm cannot be quoted, `Header` is set, or more than one options value is given. It allocates nothing for a token that verifies.
-
-Decision: [ADR 0054](../adr/0054-auth-providers-parse-the-credential-and-the-application-verifies-it.md).
-
-### `BasicAuth`
-
-```go
-func BasicAuth[T any](verify func(ctx context.Context, user, password string) (T, error), opts ...AuthOptions) AuthProvider[T, struct{}]
-```
-
-BasicAuth returns a Provider of `T` that reads Basic credentials (RFC 7617) from `Authorization` and calls `verify` with the user-id and the password. None is a 401 with `WWW-Authenticate: Basic realm="api", charset="UTF-8"`; credentials that are not base64, have no colon or are not UTF-8 are a 400; `verify`'s errors are answered as for `BearerAuth`. Compare the password's hash with `crypto/subtle.ConstantTimeCompare`, never with `==`. The decoded strings are in the request's slab, never in a pooled buffer. It panics as `BearerAuth` does.
-
-### `APIKeyAuth`
-
-```go
-func APIKeyAuth[T any](verify func(ctx context.Context, key string) (T, error), opts ...AuthOptions) AuthProvider[T, struct{}]
-```
-
-APIKeyAuth returns a Provider of `T` that reads an API key from a header of its own, `X-API-Key` unless `AuthOptions.Header` names another, and calls `verify` with it. None, or an empty one, is a 401 with `WWW-Authenticate: APIKey realm="api", header="X-API-Key"`; the header twice, or a key with a space or a control character, is a 400; `verify`'s errors are answered as for `BearerAuth`. Look a key up by its hash, so the stored keys are not secrets. It panics as `BearerAuth` does, and when `Header` is not a token or is `Authorization` or `Cookie`. It allocates nothing for a key that verifies.
-
-### `AnyAuth`
-
-```go
-func AnyAuth[T any](providers ...AuthProvider[T, struct{}]) AuthProvider[T, struct{}]
-```
-
-AnyAuth returns a Provider of `T` that accepts any one of several credentials: a Bearer token or an API key, a session cookie or a token ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)). Each of `providers` is an [`AuthProvider`](#authprovider) with no dependencies, made by `BearerAuth`, `BasicAuth`, `APIKeyAuth`, [`CustomAuth`](#customauth) or `AnyAuth`, so where its credential is sent is known, and a plain function does not compile here; a nested `AnyAuth`'s alternatives are taken in their order. The first Provider, in the order given, whose credential the request carries runs, and its answer is the answer: a credential that is not good is its 401 or 400, and the next one is not tried. A request that carries none is answered by the first, whose 401 gets the challenges of the others (`WWW-Authenticate` once for each). The API document lists each credential as an alternative requirement of the route's `security` (`[{"bearerAuth": []}, {"apiKeyAuth": []}]`). It adds, per request, a look at where each credential before the one sent would be, and no allocation.
-
-<!-- compiles: body -->
-```go
-type Caller struct{ ID string }
-app.Provide(bites.AnyAuth(
-	bites.BearerAuth(func(ctx context.Context, token string) (Caller, error) { return Caller{ID: "ada"}, nil }),
-	bites.APIKeyAuth(func(ctx context.Context, key string) (Caller, error) { return Caller{ID: "svc"}, nil }),
-))
-```
-
-It panics when fewer than two Providers are given, one is nil, or two read the same credential (the bearer scheme of `Authorization` from `BearerAuth` and from a `CustomAuth` of `Scheme: "bearer"`, say), since the second would never run.
-
-**An optional credential is an `Opt` field.** An Input field, or a Provider's dependency, of type `Opt[T]` that no Provider of `Opt[T]` covers is filled by the optional form of the Provider of `T` when that one is made by the five constructors here: a request that carries none of its credentials gets an absent `Opt` and the Provider does not run; one that carries one runs it, and its error is the answer, so an expired token is a 401 and not an anonymous request. The document adds the empty requirement `{}` to the route's `security`. A route that needs both `T` and `Opt[T]` is refused, since the credential is required there anyway; an `Opt[T]` whose `T` has a Provider the application wrote without `CustomAuth` is refused, since where its credential is sent is not known. It allocates nothing.
-
-<!-- compiles: body -->
-```go
-type Reader struct{ ID string }
-app.Provide(bites.BearerAuth(func(ctx context.Context, token string) (Reader, error) { return Reader{ID: "ada"}, nil }))
-app.Public().Get("/articles/{id}", func(ctx context.Context, in struct {
-	ID     int64 `path:"id"`
-	Reader bites.Opt[Reader]
-}) (bites.Text, error) {
-	if r, ok := in.Reader.Get(); ok {
-		return bites.Text{Body: "for " + r.ID}, nil
-	}
-	return bites.Text{Body: "for anyone"}, nil
-})
-```
-
-### `CustomAuth`
-
-```go
-func CustomAuth[T, D any](scheme SecurityScheme, provider func(ctx context.Context, req Request, deps D) (T, error)) AuthProvider[T, D]
-```
-
-CustomAuth returns `provider`, a Provider the application wrote that reads a credential, together with the [`SecurityScheme`](#securityscheme) it reads ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)). The API document states the scheme on every route that runs it, with its 401, as for `BearerAuth`; `AnyAuth` can offer it among other credentials, and an `Opt` field can make it optional, since the scheme says where the credential is sent. The Provider may have dependencies like any Provider (a user read from a session asks for `Session[Login]`); only one with none (`struct{}`) can be given to `AnyAuth`, which the type `AuthProvider[T, struct{}]` holds at compile time, or made optional, since both call it without filling anything first. The Provider is called as it is, never at Registration, and CustomAuth adds one comparison a request and no allocation. A Provider that needs other provided types cannot be given: it calls the function of the one it needs itself (a `Sessions.Load`, say). The framework cannot read `provider`, so the scheme is the application's word for what it reads.
-
-<!-- compiles: body -->
-```go
-type Member struct{ ID string }
-app.Provide(bites.CustomAuth(bites.SecurityScheme{Type: "apiKey", In: "cookie", Name: "sid"},
-	func(ctx context.Context, req bites.Request, _ struct{}) (Member, error) {
-		return Member{ID: "ada"}, nil // read the cookie and look the session up instead
-	}))
-```
-
-It panics when `provider` is nil, `Type` is not one of the four, a field `Type` has is missing or malformed, or a field `Type` does not have is given; the messages are rows of the refusal table.
-
-### `SecurityScheme`
-
-```go
-type SecurityScheme struct {
-	Type             string
-	Scheme           string
-	BearerFormat     string
-	In               string
-	Name             string
-	OpenIDConnectURL string
-	Description      string
 }
 ```
 
-SecurityScheme is how a request sends the credential a [`CustomAuth`](#customauth) Provider reads, as the API document states it. `Type` is one of four, each with its own fields: `"http"` with `Scheme`, the auth scheme of `Authorization` (`"bearer"`, `"digest"`; written in lower case), and `BearerFormat` for a bearer token (`"JWT"`); `"apiKey"` with `In`, `"header"` or `"cookie"`, and `Name`, the header's or the cookie's; `"mutualTLS"`, a client certificate, with no field of its own; `"openIdConnect"` with `OpenIDConnectURL`, the discovery document, the token sent as a Bearer token. `Description` is prose for any of them. A key in the query is refused, for the reason `APIKeyAuth` reads none: a query is written in access logs. OAuth 2 is not a `Type`: its flows and scopes are not described, so an OAuth 2 access token is `"http"` with `Scheme: "bearer"`.
-
-| Mistake | Message |
-|---|---|
-| a nil Provider | `CustomAuth: the Provider is nil` |
-| a `Type` it cannot state | `CustomAuth: Type "oauth2" is not a scheme CustomAuth states: give "http", "apiKey", "mutualTLS" or "openIdConnect" (an OAuth 2 access token is Type "http" with Scheme "bearer")` |
-| `"http"` with no `Scheme` | `CustomAuth: Scheme "" is not an HTTP auth scheme: give a token, such as "bearer" or "digest"` |
-| `BearerFormat` for another scheme | `CustomAuth: BearerFormat is given, but Scheme is "basic": a bearer format describes a Bearer token` |
-| a key anywhere but a header, a cookie or the query | `CustomAuth: In "body" is not where an API key is described: give "header", "cookie" or, for a Provider that reads a `Query` dependency on a WebSocket or event stream route, "query"` |
-| a key in `Authorization` or `Cookie` | `CustomAuth: Name "Authorization" is not the header of a key: give a header name of its own, such as X-API-Key (Authorization is Type "http", a cookie is In "cookie")` |
-| a cookie name that is not a token | `CustomAuth: Name "my sid" is not a cookie name: use an HTTP token` |
-| a discovery URL that is not absolute | `CustomAuth: OpenIDConnectURL "/.well-known/openid-configuration" is not an absolute URL: give the provider's discovery document, such as https://id.example.com/.well-known/openid-configuration` |
-| a field its `Type` does not have | `CustomAuth: Name is given, but a scheme of Type "mutualTLS" has no Name` |
-
-### `AuthOptions`
-
-```go
-type AuthOptions struct {
-	Realm     string
-	Header    string
-	Recognise func(token string) bool
-}
-```
-
-AuthOptions configures the three auth Providers. `Realm` is the realm of the challenge, `api` when empty, printable ASCII without a double quote or a backslash. `Header` is the header `APIKeyAuth` reads, `X-API-Key` when empty; it is refused on `BearerAuth` and `BasicAuth`.
-
-`Recognise` is for `BearerAuth`: it says whether a Bearer token is one of the Provider's own, so that a token it does not own is left to the next credential. It decides what counts as present. A token it returns false for is as if the request had sent none: an `Opt` of the Provider is absent instead of a 401, an alternative of `AnyAuth` is skipped, and the Provider itself answers 401 with the plain challenge (`a Bearer token of this API is required: the one sent is not one it recognises`) without running `verify`. It is for an app whose route also serves browsers by a cookie while a proxy in front (oauth2-proxy, IAP, Cloudflare Access) adds its own `Authorization: Bearer <jwt>`: a typical `Recognise` checks a prefix the app puts on its tokens or the shape of its own JWT. A token it returns true for goes to `verify`, and a `verify` that rejects it is still a 401. It is called with the token of every request that carries the Bearer scheme, on the goroutine that serves it, so it must be quick, must not block and must not keep the token. The API document is unchanged and still lists the scheme. An `Authorization` header sent twice is present whatever `Recognise` says, and answers its 400. Nil means every Bearer token is the Provider's own. It is refused on `BasicAuth` and `APIKeyAuth` (`BasicAuth: Recognise is set, but BasicAuth has no Bearer token to recognise; Recognise is for BearerAuth`).
-
-### `ErrInvalidCredentials`
-
-```go
-var ErrInvalidCredentials = errors.New("bites: invalid credentials")
-```
-
-ErrInvalidCredentials is what a verification function returns, wrapped or not, for a credential that is not good: unknown, expired, revoked, wrongly signed. The answer is a 401 with the scheme's challenge and a fixed detail; the error's own text never reaches the client. Any other error from a verifier is a failure to verify and is a 500, so an outage never tells every client its credential is wrong.
+Guide: [authentication](../guide/security.md#authentication). Decision: [ADR 0054](../adr/0054-auth-providers-parse-the-credential-and-the-application-verifies-it.md).
 
 ## Rate limiting
 
@@ -243,16 +104,34 @@ The rate limiter is [`limit.Rate`](./limit.md#limitrate), in the core's package 
 ### `NewSessions`
 
 ```go
-func NewSessions[T any](o SessionOptions) *Sessions[T]
+func NewSessions[T any](app *App, o SessionOptions) *Sessions[T]
 ```
 
-NewSessions returns the `Sessions` of type `T`, whose `Load` is the Provider of `Session[T]`. It panics when there is no key, a key is not `SessionKeyLen` bytes, is all zeros or is given twice, the cookie name is not a token or its prefix cannot hold with the other options, `MaxAge` is negative or not whole seconds, `SameSite` is `NoSameSite` without `Secure`, `T` cannot be encoded as JSON, or `T` has a `SessionOwner` method and the `Store` is missing or is not an `OwnerSessionStore`, or the method is on `*T` or is not `func() string` (the rows are under [`OwnerSessionStore`](#ownersessionstore)), or `RefreshAfter` is negative or not under `MaxAge`:
+NewSessions makes the sessions of type `T` for `app` and registers two Providers on it: one of `Session[T]`, which a handler asks for to `Get`, `Set` or `Clear` the session, and one of `T`, which a handler or another Provider asks for when it needs the signed-in value. A request whose session holds no `T` is a 401 that wraps `ErrNoCredential`, so `Opt[T]` and `AnyOf` treat it as absent. The API document states the session cookie, by the name in `SessionOptions.Cookie`, as the credential of every route that asks for `T`, directly or through another Provider or a policy, with the 401; a route that asks for `Session[T]` alone, a sign-in, is documented as needing none. The returned `Sessions` is for [`RevokeOwner`](#sessionsrevokeowner) and `bitetest.ActingAs`.
+
+Every mistake panics at the call, naming where it was called, with the label `NewSessions[T]:` (the type is written as the application names it):
 
 | Mistake | Message |
 |---|---|
+| `app` is nil | `the app is nil: give the *App the sessions are for, as bites.NewSessions[Cart](app, bites.SessionOptions{...})` |
+| called after `Check` | `called after Check, which has compiled every route already, so the routes that ask for Session[Cart] would not have it: call NewSessions before Check, ListenAndServe, Serve or bitetest.Start` |
+| the app already has sessions | `the app already has sessions, NewSessions[Cart] registered at main.go:21, and an answer carries one session cookie, so a second would lose the cookie of one of them: keep what both need in one session type` |
+| `T` is not a type of your own (`string`, an unnamed struct) | `the session's type string is not a type of your own, and every untagged field of that type in an Input would ask for the session: give it a name, as type Login struct{ UserID string }` |
+| `T` is an interface | `the session's type Cartish is an interface, which cannot be decoded from a cookie: give a struct of plain fields` |
+| `Keys` is empty | `Keys is empty: give at least one Key of 32 random bytes (crypto/rand), kept outside the source` |
+| a `Key` is all zeros | `Keys[0] is all zeros, a placeholder and not a key: generate 32 random bytes with crypto/rand, or read one from your settings with bites.ParseKey` |
+| a `Key` is given twice | `Keys[1] is the same key as Keys[0]` |
+| `Cookie` is not an HTTP token | `Cookie "my session" is not a cookie name: use an HTTP token` |
+| the `__Host-` prefix with a `Domain`, a `Path` other than `/` or `NotSecure` | `Cookie "__Host-s" has the __Host- prefix, which browsers accept only with Secure, Path=/ and no Domain: drop the prefix or those options` |
+| the `__Secure-` prefix with `NotSecure` | `Cookie "__Secure-s" has the __Secure- prefix, which browsers accept only with Secure: drop the prefix or NotSecure` |
+| `SameSite` is `NoSameSite` with `NotSecure` | `SameSite is None without Secure, which browsers reject: drop NotSecure` |
+| `MaxAge` is negative or not whole seconds | `MaxAge is -1s, which is not a whole number of seconds: give zero for 24 hours, or whole seconds` |
 | `RefreshAfter` is negative or not under `MaxAge` | `RefreshAfter is 1h0m0s, but it must be under MaxAge (1h0m0s) and not negative, or a session would expire before it is refreshed: give MaxAge/2, or zero for a session that does not slide` |
+| `T` cannot be encoded as JSON | `the session's type sessionChan cannot be encoded as JSON, so it cannot be kept in a cookie or a store: give a type of plain fields` |
 
-Decision: [ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md).
+The rows for a `T` that states an owner are under [`OwnerSessionStore`](#ownersessionstore). A second `Provide` of `T` or of `Session[T]` in the same scope is refused at `Check` as any second Provider of a type is.
+
+Guide: [keeping a session](../guide/security.md#keeping-a-session). Decision: [ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md).
 
 ### `Sessions`
 
@@ -262,26 +141,49 @@ type Sessions[T any] struct {
 }
 ```
 
-Sessions seals and opens the session cookie of type `T` with AES-256-GCM, or keeps the value in a `SessionStore` with a sealed id in the cookie.
-
-### `Sessions.Load`
-
-```go
-func (s *Sessions[T]) Load(ctx context.Context, req Request, _ struct{}) (Session[T], error)
-```
-
-Load is the Provider of `Session[T]`, given as `app.Provide(sessions.Load)`. A request with no cookie, one that opens with no key, or one past its `MaxAge` is a new session (`IsNew` true, `Value` zero), not an error; requiring a session is the application's own Provider. A store's error is a 500.
+Sessions seals and opens the session cookie of type `T` with AES-256-GCM, or keeps the value in a `SessionStore` with a sealed id in the cookie. It is what `NewSessions` returns: a handler reaches the session through the Providers it registered, so a `Sessions` is kept for `RevokeOwner` and for `bitetest.ActingAs`.
 
 ### `Session`
 
 ```go
 type Session[T any] struct {
-	Value T
 	// unexported fields
 }
 ```
 
-Session is the request's session: the value the application keeps for a browser, filled by `Sessions.Load` into an Input field. Changing `Value` changes nothing by itself; `Save`, `Renew` and `Clear` return the `Cookie` the handler puts in its answer's `Cookies`, so the answer stays the return value.
+Session is the request's session: the value `T` the application keeps for a browser, and the way to change it. An Input asks for it as an untagged field of the type `Session[T]`, which the Provider `NewSessions` registered fills with the session the cookie holds, or with an empty one for a request with no cookie, one that opens with no key, or one past its `MaxAge` (`IsNew` true, `Get` false), which is not an error. A store's error when it loads is logged and answers a 500 that names the sessions. `Get` reads it; `Set` and `Clear` change it, and the framework saves the change and sends the cookie after the handler returns, so the answer is still the return value and a handler has no cookie to forget. Nothing is saved when the answer is an error (a status of 400 or more). A `Session` is a handle on its request's session: do not keep it past the answer. A `Set` or `Clear` on it after the handler returned changes nothing and, when the answer succeeded, is logged at Warn. It is not safe for use from several goroutines at once. A `Session` made by hand (`var s bites.Session[T]`) has nowhere to keep a change: `Get` answers false, `Set` and `Clear` panic naming what to change.
+
+### `Session.Get`
+
+```go
+func (s Session[T]) Get() (T, bool)
+```
+
+Get returns the session's value and whether the session holds one: false for a new session and after `Clear`. A `Set` or `Clear` made earlier in the same request shows: `Get` answers what the session will hold when the answer is sent.
+
+```go
+cart, _ := in.Cart.Get() // the zero Cart for a new session
+```
+
+### `Session.Set`
+
+```go
+func (s Session[T]) Set(v T)
+```
+
+Set makes `v` the session's value, under a new session id, and saves it after the handler returns: the sealed cookie, or with a store the row and a cookie of the sealed id. The old id is deleted from the store, so an id that someone planted or saw before cannot follow the session up (session fixation): a sign-in has one call to make, and it is the safe one. The session lives `MaxAge` from the save. Nothing is saved when the answer is an error. When the cookie would be over 4096 bytes, or the store fails to delete the old id or to save the new one, the answer is a 500 problem+json that names `NewSessions[T]` and says the cause is in the log, nothing is sent, and the log line holds the cause (keep less in the session, or give `SessionOptions` a `Store`). The handler has already run when that happens, so what it did to its own database stands. Calling `Set` twice keeps the last value; a `Clear` after a `Set` wins, and a `Set` after a `Clear` starts a session again. The new row is saved before the old one is deleted, so a store that fails between the two leaves the session as it was. When the answer is a stream, the cookie is in its head; when it is a WebSocket's 101, which cannot carry one, the change is not saved and is logged at Warn. A middleware that turns a successful answer into an error after the handler has returned does not unsave it: with a store the session has moved to a new id and the browser is not told.
+
+```go
+in.Session.Set(Login{UserID: acct.ID}) // the answer carries the cookie
+```
+
+### `Session.Clear`
+
+```go
+func (s Session[T]) Clear()
+```
+
+Clear ends the session after the handler returns: it deletes it from the store and sends the cookie that deletes it from the browser (`Max-Age=0`). Without a store, a copy of the cookie taken before still opens until it expires: a session that must be revocable needs a store. Nothing is cleared when the answer is an error (a status of 400 or more), so a handler that signs the user out and then fails leaves them signed in.
 
 ### `Session.IsNew`
 
@@ -289,7 +191,7 @@ Session is the request's session: the value the application keeps for a browser,
 func (s Session[T]) IsNew() bool
 ```
 
-IsNew reports whether the request came with no session: no cookie, one that did not open, or one that had expired.
+IsNew reports whether the request came with no session: no cookie, one that did not open, or one that had expired. It answers for the request as it came, so it stays true after a `Set`; `Get` answers for the session as the handler has left it.
 
 ### `Session.StoreID`
 
@@ -297,31 +199,7 @@ IsNew reports whether the request came with no session: no cookie, one that did 
 func (s Session[T]) StoreID() string
 ```
 
-StoreID is the id the session has in its `Store`: the 22 characters the store was given by `Load`, `Save`, `SaveOwned`, `Touch` and `Delete`. It is what an application keys a row on when something should live and die with a browser's session, such as a push subscription, a list of "your sessions" with this one marked, or a lock or a draft per session. It is empty for a session with no `Store` (the cookie holds the whole value), for a new session, and for one no `Sessions.Load` filled. A `Save` of a new session makes its id in that call, which the `Session` in hand does not learn: load it again on the next request. `Renew` replaces the id and deletes the old one, so a row hung off the old id goes with it. The id is a secret of the same kind as the cookie that names it: do not log it or send it to the browser; key rows on a hash of it, as `pgsession` does.
-
-### `Session.Save`
-
-```go
-func (s Session[T]) Save(ctx context.Context, v T) (Cookie, error)
-```
-
-Save makes `v` the session's value for `MaxAge` from now and returns the cookie that carries it. With a store, `v` is saved there under the session's id (a new one for a new session). It is an error when the `Set-Cookie` would be over 4096 bytes, which a browser drops, and when the store fails.
-
-### `Session.Renew`
-
-```go
-func (s Session[T]) Renew(ctx context.Context, v T) (Cookie, error)
-```
-
-Renew is `Save` under a new id, deleting the old one from the store. Call it at login, so an id that was planted or seen before cannot follow the session up. Without a store it is `Save`.
-
-### `Session.Clear`
-
-```go
-func (s Session[T]) Clear(ctx context.Context) (Cookie, error)
-```
-
-Clear deletes the session from the store and returns the cookie that deletes it from the browser (`Max-Age=0`). Without a store, a copy of the cookie taken before still opens until it expires: a session that must be revocable needs a store.
+StoreID is the id the session has in its `Store`: the 22 characters the store was given by `Load`, `Save`, `SaveOwned`, `Touch` and `Delete`. It is what an application keys a row on when something should live and die with a browser's session, such as a push subscription, a list of "your sessions" with this one marked, or a lock or a draft per session. It is empty for a session with no `Store` (the cookie holds the whole value), for a new session, and for a zero `Session`. It is the id the request came with: a `Set` gives the session a new id after the handler returns, which the handler does not learn, and the old id goes with it, so a row hung off the old id goes with it. The id is a secret of the same kind as the cookie that names it: do not log it or send it to the browser; key rows on a hash of it, as `pgsession` does.
 
 ### `Session.RevokeOthers`
 
@@ -329,10 +207,10 @@ Clear deletes the session from the store and returns the cookie that deletes it 
 func (s Session[T]) RevokeOthers(ctx context.Context) (int, error)
 ```
 
-RevokeOthers ends every other session of this session's owner (from `s.Value.SessionOwner()`) and keeps this one, and returns how many it ended: "sign out everywhere else", and a password change. The browser keeps its cookie, so the handler returns none. It needs what [`RevokeOwner`](#sessionsrevokeowner) needs, a `T` with `SessionOwner` and an `OwnerSessionStore`, and returns an error, ending nothing, for: a new session (it is not in the store; `Save` it first); an empty owner; and a session whose id this request already replaced with `Renew` or deleted with `Clear`, found by loading its own id before deleting anything (the error says to call `RevokeOthers` before `Renew`). To renew the id as well, call `RevokeOthers` first and `Renew` after.
+RevokeOthers ends every other session of this session's owner (from `T.SessionOwner()`) now, and keeps this one, and returns how many it ended: "sign out everywhere else", and a password change. The browser keeps its cookie, so the handler returns none. It needs what [`RevokeOwner`](#sessionsrevokeowner) needs, a `T` with `SessionOwner` and an `OwnerSessionStore`, and returns an error, ending nothing, for: a new session that the handler has not `Set` (it is not in the store: `Set` it first); an empty owner; a session this request has `Clear`ed, which leaves nothing to keep (call `RevokeOthers` before `Clear`); and a session that ended elsewhere since the request loaded it, found by loading its own id before deleting anything. A session the handler `Set` is the one kept, whichever call comes first: the owner is the one the `Set` names, every other session of it ends, and the session the `Set` makes after the handler returns is the only one left. A sign-in that signs out everywhere else is `Set` and `RevokeOthers`.
 
 ```go
-n, err := login.RevokeOthers(ctx) // n other sessions of this User ended
+n, err := in.Session.RevokeOthers(ctx) // n other sessions of this User ended
 ```
 
 Decision: [ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md).
@@ -341,7 +219,7 @@ Decision: [ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-
 
 ```go
 type SessionOptions struct {
-	Keys         [][]byte
+	Keys         []Key
 	Cookie       string
 	MaxAge       time.Duration
 	Path, Domain string
@@ -352,7 +230,7 @@ type SessionOptions struct {
 }
 ```
 
-SessionOptions configures `NewSessions`. `Keys` are 32 random bytes each; the first seals and every one opens, so a key is rotated by putting the new one first and dropping the old one after `MaxAge`. `Cookie` is `__Host-session` when empty (`session` when `Domain`, another `Path` or `NotSecure` rule the prefix out). `MaxAge` is 24 hours when zero, sealed in the cookie and checked on every request. The cookie is always `HttpOnly`, and `Secure` and `SameSite=Lax` unless loosened. `RefreshAfter` makes a session slide: a request whose session was saved more than `RefreshAfter` ago gets its expiry moved by the framework, so a session in use lives `MaxAge` from its last use and one left alone still expires. `Load` does it: with a `Store` by [`SessionStore.Touch`](#sessionstore), which changes the expiry and nothing else, under the same id; with none by sealing the value again. It adds the new cookie to the answer when its status is under 400 and the answer sets no cookie of the session's name itself, so a `Save`, `Renew` or `Clear` of the handler wins; a WebSocket's 101 is not refreshed. Zero is never. It must be under `MaxAge`, and `MaxAge/2` saves a session at most twice a `MaxAge`. A refresh that fails is logged at Warn (`bites: a session was not refreshed; it keeps the expiry of its last Save`) and the request goes on. A refresh never recreates a session that ended since the request loaded it: `Touch` finds no row, the slide is logged at Info (`bites: a session ended before it could be refreshed, so its cookie is not extended`) and the answer carries no new cookie, so a `RevokeOwner` ("sign out everywhere") holds against a request in flight. A `Save` in a handler still puts a deleted row back, so the Provider of the User must refuse a disabled User on every request.
+SessionOptions configures `NewSessions`. `Keys` are [`Key`s](#key), 32 random bytes each (read one from a setting with `ParseKey`); the first seals and every one opens, so a key is rotated by putting the new one first and dropping the old one after `MaxAge`. `Cookie` is `__Host-session` when empty (`session` when `Domain`, another `Path` or `NotSecure` rule the prefix out); the API document states it by this name, so it is written here and nowhere else. `MaxAge` is 24 hours when zero, counted from the last `Set`, sealed in the cookie and checked on every request. The cookie is always `HttpOnly`, and `Secure` and `SameSite=Lax` unless loosened. `RefreshAfter` makes a session slide: a request whose session was set more than `RefreshAfter` ago gets its expiry moved by the framework, so a session in use lives `MaxAge` from its last use and one left alone still expires. The Provider of `Session[T]` does it: with a `Store` by [`SessionStore.Touch`](#sessionstore), which changes the expiry and nothing else, under the same id; with none by sealing the value again. It adds the new cookie to the answer when its status is under 400 and the answer sets no cookie of the session's name itself, so a `Set` or `Clear` of the handler wins; a WebSocket's 101 is not refreshed. Zero is never. It must be under `MaxAge`, and `MaxAge/2` saves a session at most twice a `MaxAge`. A refresh that fails is logged at Warn (`bites: a session was not refreshed; it keeps the expiry of its last Set`) and the request goes on. A refresh never recreates a session that ended since the request loaded it: `Touch` finds no row, the slide is logged at Info (`bites: a session ended before it could be refreshed, so its cookie is not extended`) and the answer carries no new cookie, so a `RevokeOwner` ("sign out everywhere") holds against a request in flight. A `Set` in a handler still puts a deleted row back, so the Provider of the User must refuse a disabled User on every request.
 
 ### `SessionStore`
 
@@ -377,9 +255,9 @@ type OwnerSessionStore interface {
 }
 ```
 
-OwnerSessionStore is a `SessionStore` that can find every session of one owner, the User a session belongs to. A session type `T` with a `SessionOwner` method needs one: every `Save` and `Renew` then calls `SaveOwned` with the owner, which replaces the owner the id had (an empty owner is a session no owner reaches), and `Sessions.RevokeOwner` calls `DeleteOwner` with an empty `keep`. `DeleteOwner` forgets every session of `owner` but the one whose id is `keep` (an empty `keep` keeps none; `Session.RevokeOthers` passes its own id), returns how many sessions it forgot and is `(0, nil)` for an owner with none. A store written before `keep` existed must add the parameter. A store that is an `OwnerSessionStore` is not told an owner for a `T` without `SessionOwner`: `Save` is called as before; for a `T` with one, `Save` is never called. The store is told no tenant or other column: what it needs beyond the owner it reads from its own rows of that owner. Two `Sessions` types over one store share its owners.
+OwnerSessionStore is a `SessionStore` that can find every session of one owner, the User a session belongs to. A session type `T` with a `SessionOwner` method needs one: every `Set` then calls `SaveOwned` with the owner, which replaces the owner the id had (an empty owner is a session no owner reaches), and `Sessions.RevokeOwner` calls `DeleteOwner` with an empty `keep`. `DeleteOwner` forgets every session of `owner` but the one whose id is `keep` (an empty `keep` keeps none; `Session.RevokeOthers` passes its own id, or none for a session the handler `Set`), returns how many sessions it forgot and is `(0, nil)` for an owner with none. A store written before `keep` existed must add the parameter. A store that is an `OwnerSessionStore` is not told an owner for a `T` without `SessionOwner`: `Save` is called as before; for a `T` with one, `Save` is never called. The store is told no tenant or other column: what it needs beyond the owner it reads from its own rows of that owner. Two `Sessions` types over one store share its owners.
 
-Refused by `NewSessions` (after the label `NewSessions:`):
+Refused by `NewSessions` (after the label `NewSessions[T]:`):
 
 | Mistake | Message |
 |---|---|
@@ -396,21 +274,13 @@ Decision: [ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-
 func (s *Sessions[T]) RevokeOwner(ctx context.Context, owner string) (int, error)
 ```
 
-RevokeOwner ends every session of `owner` at once and returns how many it ended: "sign out everywhere", and a User who has been disabled. `T` must have `func (T) SessionOwner() string` and the `Store` must be an `OwnerSessionStore`, both checked by `NewSessions`; for a `T` without `SessionOwner` it returns an error saying what to add, and an empty owner is an error too, since it names no one. A browser that holds the cookie of an ended session is a new session on its next request. A request that loaded the session before the call and saves it after puts it back, so the Provider of the User must refuse a disabled User on every request. To close the User's sockets as well, call [`realtime.SocketOwners.Close`](./realtime.md#realtimesocketownersclose) after this.
+RevokeOwner ends every session of `owner` at once and returns how many it ended: "sign out everywhere", and a User who has been disabled. `T` must have `func (T) SessionOwner() string` and the `Store` must be an `OwnerSessionStore`, both checked by `NewSessions`; for a `T` without `SessionOwner` it returns an error saying what to add, and an empty owner is an error too, since it names no one. A browser that holds the cookie of an ended session is a new session on its next request. A request that loaded the session before the call and `Set`s it after puts it back, so the Provider of the User must refuse a disabled User on every request. To close the User's sockets as well, call [`realtime.SocketOwners.Close`](./realtime.md#realtimesocketownersclose) after this.
 
 ```go
 func (l Login) SessionOwner() string { return l.UserID }
 
 n, err := logins.RevokeOwner(ctx, userID) // n sessions ended
 ```
-
-### `SessionKeyLen`
-
-```go
-const SessionKeyLen = 32
-```
-
-SessionKeyLen is the length of a session key, for AES-256-GCM. Generate one with `crypto/rand` and keep it out of the source.
 
 ## Cross-site request forgery
 
@@ -446,10 +316,10 @@ CSRFOptions configures `CSRF`. `Origins` are full origins, the app's own include
 ### `NewSigner`
 
 ```go
-func NewSigner(keys ...[]byte) *Signer
+func NewSigner(keys ...Key) *Signer
 ```
 
-NewSigner makes the `Signer` that signs URLs and checks them. The first key signs and every key verifies, so a key is rotated by putting the new one first and dropping the old one once the last URL it signed has expired. Each key is `SignKeyLen` random bytes from `crypto/rand`, kept out of the source. It panics, naming the line, when no key is given, a key is not `SignKeyLen` bytes, a key is all zeros or two keys are equal.
+NewSigner makes the `Signer` that signs URLs and, given to [`SignedURL`](./policies.md#signedurl), checks them. The first key signs and every key verifies, so a key is rotated by putting the new one first and dropping the old one once the last URL it signed has expired. Each key is a [`Key`](#key), 32 random bytes from `crypto/rand`, kept out of the source. It panics, naming the line, when no key is given, a key is all zeros or two keys are equal.
 
 Decision: [ADR 0101](../adr/0101-a-signed-url-carries-an-expiry-and-a-signature-and-is-checked-before-the-input-is-decoded.md).
 
@@ -459,50 +329,24 @@ Decision: [ADR 0101](../adr/0101-a-signed-url-carries-an-expiry-and-a-signature-
 type Signer struct{ /* unexported */ }
 ```
 
-Signer makes signed URLs with `Sign` and is the check `SignedBy` puts before a route. Make one with `NewSigner` and keep it for the life of the app: it holds the keys, is safe for use by many goroutines and never changes. The zero value has no key: `Sign` on it returns an error and `SignedBy` refuses it.
+Signer makes signed URLs with `SignURL` and is the check `SignedURL` puts before a route. Make one with `NewSigner` and keep it for the life of the app: it holds the keys, is safe for use by many goroutines and never changes. The zero value has no key: `SignURL` on it returns an error and `SignedURL` refuses it.
 
 A signed URL names the method, the path, the query and the moment it stops being valid, and the signature is HMAC-SHA256 over those, so a URL signed for one path or one value does not verify for another. It does not say who followed the link and it does not make a link work once: whoever holds the URL may use it, as often as they like, until it expires. A link that must work once is tied to state its use changes, as [the guide](../guide/security.md#signed-links) shows.
-
-### `Signer.Sign`
-
-```go
-func (s *Signer) Sign(method, path string, query url.Values, expires time.Time) (string, error)
-```
-
-Sign returns path with the query, then `expires` and `signature` added: `/files/7?name=a.pdf&expires=1767225600&signature=...`. Give it to [`Request.PublicURL`](./middleware.md#requestpublicurl) for the absolute URL; the scheme, the host and a proxy's prefix are not signed, the path the app routes is.
-
-- `method` is the one the link is followed with, upper case: `"GET"` for a link in a page or a mail, `"POST"` for a one-click unsubscribe. A URL signed for GET also opens a HEAD request; a URL signed for one method is a 403 on another. `"HEAD"` is refused: sign `"GET"`.
-- `path` starts with a slash and is as the client will send it, already percent-encoded, with no `?`, `#`, space, control or non-ASCII byte, and no `%` without two hex digits. It is signed as written.
-- `query` holds the parameters the route reads, or nil. It is encoded as `url.Values.Encode` encodes it, and must not hold `expires` or `signature`.
-- `expires` is the moment the URL stops working, to the second. The zero time and a time before 1970 are refused, so no URL is signed for ever. There is no longest lifetime. A time already past is not refused, since `Sign` does not know the app's clock; the URL is a 410 when followed.
-
-It returns an error, naming the argument and what to change, for each of those and for a `Signer` with no key. It allocates 10 times for a query of two parameters.
 
 ### `Signer.SignURL`
 
 ```go
-func (s *Signer) SignURL[In any](route Route[In], fill func(*In), expires time.Time) (string, error)
+func (s *Signer) SignURL[In any](route Route[In], in In, expires time.Time) (string, error)
 ```
 
-SignURL returns the signed URL of a typed route for the values `fill` sets, valid until `expires`: the path and the query [`Route.URL`](./app.md#routeurl) builds, signed by `s` for the route's own method, then `expires` and `signature` added. It is the way to sign the URL of a typed route, because the route and not a string says the method, the path and the query that are signed. `Sign` is for a path no Route names, a mounted handler or a `Static` prefix.
+SignURL returns the signed URL of a typed route for the values of `in`, valid until `expires`: the path and the query [`Route.URL`](./app.md#routeurl) builds, signed by `s` for the route's own method, then `expires` and `signature` added: `/files/7?name=a.pdf&expires=1767225600&signature=...`. The route and not a string says the method, the path and the query that are signed. Give the result to [`Request.PublicURL`](./middleware.md#requestpublicurl) for the absolute URL; the scheme, the host and a proxy's prefix are not signed, the path the app routes is. A URL signed for GET also opens a HEAD request; a URL signed for one method is a 403 on another.
 
-It returns an error for the mistakes `Route.URL` returns a `*LinkError` for, and for these: a `Signer` that is nil or has no key; a route that is not checked by `SignedBy` (`the route is not checked by SignedBy, so a signature on its URL protects nothing`); a route checked by another Signer than `s` (`its links would be a 403`); and, from `Sign`, an `expires` that is zero or before 1970 and a route registered for HEAD.
+`expires` is the moment the URL stops working, to the second. The zero time and a time before 1970 are refused, so no URL is signed for ever. There is no longest lifetime. A time already past is not refused, since signing does not know the app's clock; the URL is a 403 when followed. It allocates 10 times for a query of two parameters.
 
-Guide: [signed links](../guide/security.md#signed-links). Decision: [ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md), [ADR 0101](../adr/0101-a-signed-url-carries-an-expiry-and-a-signature-and-is-checked-before-the-input-is-decoded.md).
-
-### `SignedBy`
-
-```go
-func SignedBy(s *Signer) RouteOption
-```
-
-SignedBy checks the signature of every request to this route, or to every route of this group, before the Input is decoded and before any middleware or Provider given after it. A request with no `expires` or no `signature`, a repeated one, a malformed one, or a signature no key of `s` made for its method, path and query is a **403** problem+json; one whose signature is good and whose expiry has passed is a **410** that says when it expired. The expiry is read on the app's clock ([`Options.Clock`](./app.md#options)), so a test moves it with `bitetest.Clock`. The 403 does not say which part was wrong, and a forged signature is never answered 410.
-
-The two parameters are the framework's: a `query` field or a Provider that reads `expires` or `signature` on the route is refused, and [`RejectUnknownQueryKeys`](./input.md#rejectunknownquerykeys) lets them through. The API document lists them as required query parameters and states 403 and 410; an `ErrorStatus` for either is refused. It works on a WebSocket handshake and on a `Static` route. A request that passes allocates nothing.
-
-It is refused when `s` is nil or has no key, and when the route is given it twice, directly or through a group: a route has one `Signer`, and a route whose links come from two keys gives that `Signer` both.
+It returns an error for the mistakes `Route.URL` returns a `*LinkError` for, and for these: a `Signer` that is nil or has no key; a route that is not behind `SignedURL` (`the route is not behind SignedURL, so a signature on its URL protects nothing`); a route checked by another Signer than `s` (`its links would be a 403`); and an `expires` that is zero or before 1970.
 
 <!-- compiles: decls -->
+
 ```go
 type downloadIn struct {
 	ID int64 `path:"id"`
@@ -510,32 +354,33 @@ type downloadIn struct {
 
 func download(ctx context.Context, in downloadIn) (string, error) { return "the file", nil }
 
-func downloads(app *bites.App, signer *bites.Signer) {
-	app.Public().Get("/files/{id}", download, bites.SignedBy(signer))
+type downloads struct {
+	signer *bites.Signer
+	show   bites.Route[downloadIn]
 }
 
-func link(signer *bites.Signer, id int64) (string, error) {
-	return signer.Sign("GET", fmt.Sprintf("/files/%d", id), nil, time.Now().Add(15*time.Minute))
+func newDownloads(app *bites.App, signer *bites.Signer) *downloads {
+	d := &downloads{signer: signer}
+	d.show = app.Require(bites.SignedURL(signer)).Get("/files/{id}", download)
+	return d
+}
+
+func (d *downloads) link(id int64) (string, error) {
+	return d.signer.SignURL(d.show, downloadIn{ID: id}, time.Now().Add(15*time.Minute))
 }
 ```
 
-### `SignKeyLen`
-
-```go
-const SignKeyLen = 32
-```
-
-SignKeyLen is the length of a `Signer` key. Generate one with `crypto/rand` and keep it out of the source.
+Guide: [signed links](../guide/security.md#signed-links). Decision: [ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md), [ADR 0101](../adr/0101-a-signed-url-carries-an-expiry-and-a-signature-and-is-checked-before-the-input-is-decoded.md).
 
 ## Sealed values
 
 ### `NewSealer`
 
 ```go
-func NewSealer[T any](purpose string, keys ...[]byte) *Sealer[T]
+func NewSealer[T any](purpose string, keys ...Key) *Sealer[T]
 ```
 
-NewSealer makes the `Sealer` for one purpose. The first key seals and every key opens, so a key is rotated by putting the new one first and dropping the old one once the last value it sealed has expired or been sealed again. Each key is `SealKeyLen` random bytes from `crypto/rand`, kept out of the source. The purpose says what the value is for, as `"oauth-refresh-token"`: 1 to 64 visible ASCII characters, authenticated with the value and mixed into the key it is sealed with, so a value sealed for one purpose never opens as another. It panics, naming the line, when no key is given, a key is not `SealKeyLen` bytes, a key is all zeros, two keys are equal, the purpose is empty, too long or not visible ASCII, or `T` cannot be encoded as JSON.
+NewSealer makes the `Sealer` for one purpose. The first key seals and every key opens, so a key is rotated by putting the new one first and dropping the old one once the last value it sealed has expired or been sealed again. Each key is a [`Key`](#key), 32 random bytes from `crypto/rand`, kept out of the source. The purpose says what the value is for, as `"oauth-refresh-token"`: 1 to 64 visible ASCII characters, authenticated with the value and mixed into the key it is sealed with, so a value sealed for one purpose never opens as another. It panics, naming the line, when no key is given, a key is all zeros, two keys are equal, the purpose is empty, too long or not visible ASCII, or `T` cannot be encoded as JSON.
 
 Decision: [ADR 0108](../adr/0108-an-application-secret-is-sealed-with-aes-gcm-for-one-purpose-and-opened-with-any-key-it-has.md).
 
@@ -581,14 +426,6 @@ var ErrSealExpired error
 
 ErrSealExpired is a value that is authentic and whose expiry has passed. Find it with `errors.Is`. As an answer it is a 410 that says to ask for a new one. It is returned only after the value opened, so a forged value is never told it expired.
 
-### `SealKeyLen`
-
-```go
-const SealKeyLen = 32
-```
-
-SealKeyLen is the length of a `Sealer` key. Generate one with `crypto/rand` and keep it out of the source.
-
 ### `SealMaxLen`
 
 ```go
@@ -596,3 +433,159 @@ const SealMaxLen = 64 << 10
 ```
 
 SealMaxLen is the most JSON a sealed value may encode to: 64 KiB. `Seal` refuses a larger value, and `Open` refuses, without decoding it, a string longer than such a value seals to.
+
+## Secrets and keys
+
+### `Secret`
+
+```go
+type Secret struct {
+	// Has unexported fields.
+}
+```
+
+Secret is a value that must not reach a log, an error or an answer: a shared token, an API key, a database URL with its password. It holds its text in an unexported field, so `string(s)` does not compile, and it prints as `[secret]` under every `fmt` verb, in `slog` attributes, and in JSON and text encodings; the one way to read it is [`Reveal`](#secretreveal), a call a reader and a search can find. The zero Secret is empty: `Reveal` returns `""` and `APIKey` and `BearerToken` refuse it. A Secret compares with `==` byte by byte: to check a request's credential against one, use `APIKey` or `BearerToken`, which compare in constant time. `modules/config` fills a Secret field from the environment through `UnmarshalText` ([ADR 0108](../adr/0108-an-application-secret-is-sealed-with-aes-gcm-for-one-purpose-and-opened-with-any-key-it-has.md)).
+
+<!-- compiles: decls -->
+
+```go
+type Settings struct {
+	Token   bites.Secret
+	SignKey bites.Key
+}
+
+func fromSettings(s Settings) *bites.App {
+	app := bites.New()
+	app.Require(bites.BearerToken(s.Token)).Get("/jobs", func(ctx context.Context, in struct{}) (string, error) { return "ok", nil })
+	_ = bites.NewSigner(s.SignKey)
+	return app
+}
+```
+
+### `NewSecret`
+
+```go
+func NewSecret(s string) Secret
+```
+
+NewSecret makes a Secret holding `s`. An empty `s` makes the zero Secret.
+
+### `Secret.Reveal`
+
+```go
+func (s Secret) Reveal() string
+```
+
+Reveal returns the text of the Secret: the one place it leaves the type. Call it where the value is used (the Authorization header of an outgoing request, the password of a connection) and keep the result out of logs and errors.
+
+### `Secret.String`
+
+```go
+func (s Secret) String() string
+```
+
+String is `[secret]`, so a Secret printed with `%s` or `%v` shows nothing.
+
+### `Secret.GoString`
+
+```go
+func (s Secret) GoString() string
+```
+
+GoString is `[secret]`, so `%#v` shows nothing either.
+
+### `Secret.Format`
+
+```go
+func (s Secret) Format(f fmt.State, verb rune)
+```
+
+Format writes `[secret]` under every verb, including `%x` and `%q`.
+
+### `Secret.LogValue`
+
+```go
+func (s Secret) LogValue() slog.Value
+```
+
+LogValue is `[secret]`, so a Secret in a `slog` attribute is logged as nothing.
+
+### `Secret.MarshalJSON`
+
+```go
+func (s Secret) MarshalJSON() ([]byte, error)
+```
+
+MarshalJSON writes the JSON string `"[secret]"`: a Secret in a struct that is encoded for an answer or a log never writes its text.
+
+### `Secret.MarshalText`
+
+```go
+func (s Secret) MarshalText() ([]byte, error)
+```
+
+MarshalText writes `[secret]`, as `MarshalJSON` does.
+
+### `Secret.UnmarshalText`
+
+```go
+func (s *Secret) UnmarshalText(text []byte) error
+```
+
+UnmarshalText sets the Secret to `text`, which is how `modules/config` fills a settings field from the environment. It never fails.
+
+### `Key`
+
+```go
+type Key [32]byte
+```
+
+Key is 32 random bytes: what a `Signer`, a `Sealer` and `NewSessions` are made from. It is written in settings as 64 hexadecimal characters or as base64 (`openssl rand -hex 32`, `openssl rand -base64 32`), which `UnmarshalText` and `ParseKey` decode and check, so a key of the wrong length or all zeros is refused where the settings load and not when the first link is signed. The zero Key is all zeros, a placeholder: `NewSigner`, `NewSealer` and `NewSessions` refuse it. It prints as `[key]` under `%v`, `%s`, `%x` and `%#v`.
+
+### `Key.String`
+
+```go
+func (k Key) String() string
+```
+
+String is `[key]`.
+
+### `Key.GoString`
+
+```go
+func (k Key) GoString() string
+```
+
+GoString is `[key]`.
+
+### `Key.Format`
+
+```go
+func (k Key) Format(f fmt.State, verb rune)
+```
+
+Format writes `[key]` under every verb, including `%x` and `%q`.
+
+### `Key.LogValue`
+
+```go
+func (k Key) LogValue() slog.Value
+```
+
+LogValue is `[key]`, so a Key in a `slog` attribute is logged as nothing.
+
+### `Key.UnmarshalText`
+
+```go
+func (k *Key) UnmarshalText(text []byte) error
+```
+
+UnmarshalText sets the Key from 64 hexadecimal characters or from base64 of 32 bytes (standard or URL alphabet, padded or not), as `ParseKey` does. The error names what is wrong and never holds the value.
+
+### `ParseKey`
+
+```go
+func ParseKey(s string) (Key, error)
+```
+
+ParseKey reads a Key from 64 hexadecimal characters or from base64 of 32 bytes. It returns an error, naming what to write, for a text that is neither, for one that decodes to another length, and for one that decodes to all zeros. The error never holds the text.

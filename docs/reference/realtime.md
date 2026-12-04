@@ -41,13 +41,13 @@ func NewChat() *Chat {
 	})}
 }
 
-func (c *Chat) Join(ctx context.Context, in Room, s *bites.Socket[Line]) (bites.Inbox[Line, Line], error) {
+func (c *Chat) Join(ctx context.Context, in Room, s *bites.Socket[Line]) (bites.Inbox[Line], error) {
 	key := strconv.FormatInt(in.ID, 10)
 	if err := c.rooms.Subscribe(key, s); err != nil {
-		return bites.Inbox[Line, Line]{}, err
+		return bites.Inbox[Line]{}, err
 	}
-	return bites.Inbox[Line, Line]{
-		OnMessage: func(ctx context.Context, s *bites.Socket[Line], msg Line) error {
+	return bites.Inbox[Line]{
+		OnMessage: func(ctx context.Context, msg Line) error {
 			return c.rooms.Publish(key, msg)
 		},
 	}, nil
@@ -255,7 +255,7 @@ Broker carries the messages of a Topics or a SocketOwners between the instances 
 
 `Accepts` reports whether a name can be carried, so a name it cannot carry (too long, a character it refuses) is refused by `NewTopics` or `NewSocketOwners`, or is the error of the `Subscribe` or `Publish` of the key that makes it. `Publish` sends `payload` to every instance subscribed to `name`, this one included, returns once the broker has accepted it, and never truncates: a payload over the broker's own limit is a [`*PayloadError`](#realtimepayloaderror) whose `Limit` is what is left to the payload for `name`, with what the broker counts besides it (the name, a separator) already taken off, so a program never computes it; a failure because the broker cannot reach its server wraps [`ErrBrokerDown`](#realtimeerrbrokerdown), one after the broker was closed wraps [`ErrBrokerClosed`](#realtimeerrbrokerclosed), and any other failure is any other error. `Subscribe` starts delivering every payload published to `name`, in the order the broker received them, one at a time, and returns `stop`; the functions it calls are the [`Subscriber`](#realtimesubscriber). It never returns an error (a connection that dropped is not a failure: the broker delivers again when it is back and calls `Gap`), and neither `Subscribe` nor `stop` blocks on the network; a failure that will not mend is `Fail`. `stop` is safe to call more than once and after a `Fail`, and `Deliver` may call it synchronously, since a Topics calls `stop` from the goroutine of a closing Socket, so a broker must not hold a lock `stop` needs while it delivers. Each payload given to `Deliver` is the delivery's to keep: the broker gives every call bytes of its own and never changes them afterwards.
 
-The interface does not grow. What only some brokers have is an optional interface that a Topics finds with a type assertion on its broker, and a broker that lacks it need not mention it; the first is [`BrokerReadiness`](#realtimebrokerreadiness). A new callback of `Subscribe` is a new field of `Subscriber`, which a broker already written ignores. The Postgres broker is the module [`pgnotify`](./pgnotify.md), the NATS broker the module [`natsbroker`](./natsbroker.md), and [`bitetest.Broker`](./bitetest.md#bitetestbroker) is the in-memory one with a peer for tests.
+The interface does not grow. What only some brokers have is an optional interface that a Topics finds with a type assertion on its broker, and a broker that lacks it need not mention it; the first is [`BrokerReadiness`](#realtimebrokerreadiness). A new callback of `Subscribe` is a new field of `Subscriber`, which a broker already written ignores. A broker that has a connection to keep is also a Component ([`Manage`](./app.md#appmanage)): `Run(ctx) error` connects and runs until `ctx` ends, `Ready() bool` is true while the connection is live, and `Close() error` ends it, so the application writes `app.Manage(broker)` and the app starts it before it listens, fails `/readyz` while it cannot hear and stops it after the drain; there is no `go broker.Run` and no state callback. The Postgres broker is the module [`pgnotify`](./pgnotify.md), the NATS broker the module [`natsbroker`](./natsbroker.md), and [`bitetest.Broker`](./bitetest.md#bitetestbroker) is the in-memory one with a peer for tests.
 
 ### `realtime.Subscriber`
 
@@ -283,7 +283,7 @@ type BrokerReadiness interface {
 }
 ```
 
-BrokerReadiness is the optional capability of a broker that knows whether it can deliver now, found by a type assertion on the `Broker`: `modules/pgnotify` and `modules/natsbroker` have it, and a broker with no connection to keep (`LocalBroker`, `bitetest.Broker`) need not. `Listening` reports whether the connection that carries the subscriptions is live, and must be safe for concurrent use and not block. It is how readiness is wired (a Component whose `Ready` returns `broker.Listening()`, given to `app.Manage`), and when a `Publish` through a broker that implements it fails with an error that does not wrap `ErrBrokerDown` or `ErrBrokerClosed` while `Listening` is false, the Topics wraps the error with `ErrBrokerDown`, so a third-party broker is told apart from an encoding failure without writing the sentinel.
+BrokerReadiness is the optional capability of a broker that knows whether it can deliver now, found by a type assertion on the `Broker`: `modules/pgnotify` and `modules/natsbroker` have it, and a broker with no connection to keep (`LocalBroker`, `bitetest.Broker`) need not. `Listening` reports whether the connection that carries the subscriptions is live, and must be safe for concurrent use and not block. It is how a Topics tells a broker that is down from one that rejected a message: when a `Publish` through a broker that implements it fails with an error that does not wrap `ErrBrokerDown` or `ErrBrokerClosed` while `Listening` is false, the Topics wraps the error with `ErrBrokerDown`, so a third-party broker is told apart from an encoding failure without writing the sentinel. A broker that has `Ready` (see the Component below) and no `Listening` is asked `Ready` instead. Readiness of the app is not wired here: a broker with a connection is a Component, and `app.Manage(broker)` feeds `/readyz` with its `Ready`.
 
 ### `realtime.LocalBroker`
 
@@ -293,7 +293,7 @@ type LocalBroker struct {
 }
 ```
 
-LocalBroker is the Broker of one process: what is published is delivered to the subscriptions of this process only, at once, on the publisher's goroutine. It is how a Topics or a SocketOwners of an application that runs as one instance is made, and the Broker of a test that needs no second instance (`bitetest.NewBroker` is the one that has a peer). A Topics or a SocketOwners given a LocalBroker does not encode its messages at all: `Publish` hands the value to the Sockets, the readers and the functions of the key as it was published (`Resolve` still runs on it), so `MaxPayload` is not checked and a message costs what a frame costs. Its `Publish` and `Subscribe` also carry bytes, for a program that calls them itself. The zero value is not usable: make one with `NewLocalBroker`. It is safe for concurrent use.
+LocalBroker is the Broker of one process (a Component that is ready at once, so `app.Manage(broker)` takes it as it takes a broker with a connection): what is published is delivered to the subscriptions of this process only, at once, on the publisher's goroutine. It is how a Topics or a SocketOwners of an application that runs as one instance is made, and the Broker of a test that needs no second instance (`bitetest.NewBroker` is the one that has a peer). A Topics or a SocketOwners given a LocalBroker does not encode its messages at all: `Publish` hands the value to the Sockets, the readers and the functions of the key as it was published (`Resolve` still runs on it), so `MaxPayload` is not checked and a message costs what a frame costs. Its `Publish` and `Subscribe` also carry bytes, for a program that calls them itself. The zero value is not usable: make one with `NewLocalBroker`. It is safe for concurrent use.
 
 ### `realtime.NewLocalBroker`
 
@@ -318,6 +318,14 @@ func (b *LocalBroker) Publish(_ context.Context, name string, payload []byte) er
 ```
 
 Publish delivers a copy of `payload` to every subscription of `name` in this process, one after another, on the calling goroutine, and returns nil.
+
+### `realtime.LocalBroker.Ready`
+
+```go
+func (b *LocalBroker) Ready() bool
+```
+
+Ready reports true: a LocalBroker has no connection to lose, so it is ready from the moment it is made. It lets `app.Manage(broker)` take a LocalBroker as it takes a broker with a connection, so the program does not change when the broker does.
 
 ### `realtime.LocalBroker.Subscribe`
 

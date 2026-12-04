@@ -26,7 +26,7 @@ type sealedToken struct {
 	Scope  string `json:"scope"`
 }
 
-func sealKey(b byte) []byte { return bytes.Repeat([]byte{b}, bites.SealKeyLen) }
+func sealKey(b byte) bites.Key { return keyOf(b) }
 
 // sealCtx returns a context that bites.Now reads as the Clock it returns (the context of a
 // Service's Start), so a test moves an expiry.
@@ -206,8 +206,9 @@ func TestAValueSealedAsOneTypeThatIsNotAnotherIsInvalidAndSaysSo(t *testing.T) {
 }
 
 func TestAKeyAlsoGivenToSessionsOpensNoSessionCookieAsASealedValueAndTheOtherWayRound(t *testing.T) {
-	k := bytes.Repeat([]byte{9}, 32)
-	s := bites.NewSealer[string]("__Host-session", k)
+	kk := keyOf(9)
+	k := kk[:]
+	s := bites.NewSealer[string]("__Host-session", kk)
 	// Sealed by hand with the raw key and the cookie's name as additional data, as a session is:
 	// a Sealer derives its key, so it does not open.
 	blk, _ := aes.NewCipher(k)
@@ -227,7 +228,7 @@ func TestTheFormatIsAES256GCMOverTheExpiryAndTheJSONWithAKeyDerivedByHKDFFromThe
 	if err != nil {
 		t.Fatal(err)
 	}
-	okm, _ := hkdf.Key(sha256.New, k, nil, "bites/seal/v1\x00fmt-check", 36)
+	okm, _ := hkdf.Key(sha256.New, k[:], nil, "bites/seal/v1\x00fmt-check", 36)
 	blk, _ := aes.NewCipher(okm[:32])
 	g, _ := cipher.NewGCM(blk)
 	if raw[0] != 1 || !bytes.Equal(raw[1:5], okm[32:]) {

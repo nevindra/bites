@@ -179,7 +179,7 @@ type tenant struct{ ID string }
 func TestAProviderThatReturnsInvalidAnswersThe400BeforeTheHandlerRuns(t *testing.T) {
 	ran := false
 	srv := start(t, func(app *bites.App) {
-		app.Provide(func(context.Context, bites.Request, struct{}) (tenant, error) {
+		app.Provide(func(context.Context, struct{}) (tenant, error) {
 			return tenant{}, bites.InvalidAt("header.X-Tenant", "names no tenant")
 		})
 		app.Public().Get("/t", func(_ context.Context, in struct{ T tenant }) (struct{}, error) {

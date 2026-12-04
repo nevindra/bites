@@ -19,6 +19,7 @@ method Broker.Subscribe func(name string, s Subscriber) (stop func())
 method BrokerReadiness.Listening func() bool
 method LocalBroker.Accepts func(name string) error
 method LocalBroker.Publish func(_ context.Context, name string, payload []byte) error
+method LocalBroker.Ready func() bool
 method LocalBroker.Subscribe func(name string, s Subscriber) (stop func())
 method PayloadError.Error func() string
 method SocketOwners.Add func[Out any](owner string, s *bites.Socket[Out]) error

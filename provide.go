@@ -2,63 +2,87 @@ package bites
 
 import (
 	"context"
+	"errors"
 	"reflect"
-	"slices"
 	"strings"
 	"unsafe"
 
+	"github.com/nevindra/bites/internal/contract"
 	"github.com/nevindra/bites/internal/engine"
 	"github.com/nevindra/bites/internal/router"
 	"github.com/nevindra/bites/internal/wire"
 )
 
-// Providers (ADR 0023). A Provider is a function registered for a type T on the app, a group or a
-// route. An Input field of type T that is not a section is filled by it, and a Provider may need
-// other provided types through the fields of its third parameter, a struct. Everything about the
-// graph is decided at Registration: which Provider each type resolves to on a route (nearest scope
-// first, Override replacing an outer one), which run, and in which order. A request runs each
-// Provider its route needs exactly once, in that order, after the group and route middleware and
+// Providers (ADR 0023). A Provider is a function func(ctx context.Context, d D) (T, error)
+// registered for a type T on the app or on a Router. An Input field of type T that has no source
+// tag is filled by it, and a Policy or another Provider may need T through its own D. Everything
+// about the graph is decided at Registration: which Provider each type resolves to on a route
+// (the Router's own over the app's), which run, and in which order. A request runs each Provider
+// its route needs exactly once, in that order, after the app's and the Router's middleware and
 // before the Input is decoded (ADR 0048).
+//
+// D says what a Provider needs, in one of three forms:
+//
+//   - a named type is one dependency: a provided type (User), the request view (Request), or a
+//     credential the framework reads (BearerCredential, BasicCredential);
+//   - an unnamed struct is a bundle of dependencies, one per exported field: each field is a
+//     provided type, Request, a credential, or a value read from the request with a header,
+//     cookie or query tag (the same tags and rules as an Input field), and a field Opt[T] is
+//     absent, and not an error, when T's Provider answers with ErrNoCredential;
+//   - struct{} needs nothing.
 //
 // The values live on the stack. Each Provider's run is a frame that keeps its value while the next
 // Provider and finally the handler run below it, and the frame passes the value on by pointer, so
 // a route with Providers allocates nothing more than one without (ADR 0003). The pointers are to
 // stack frames that are still running and are never stored anywhere else.
 
-// maxProviders is the most Providers one route runs; their values are reached through a fixed
-// array on the stack.
+// maxProviders is the most steps (Providers and policies) one route runs; their values are
+// reached through a fixed array on the stack.
 const maxProviders = 16
 
-// Provide registers fn as the Provider of T for a route, or for every route of a group when it is
-// given to Group (ADR 0023, ADR 0048). It is the option spelling of App.Provide and Group.Provide.
-//
-// fn receives the request view and its dependencies: D is a struct whose fields are other provided
-// types, filled before fn runs, or struct{} when it needs none:
-//
-//	func(ctx context.Context, req bites.Request, deps struct{ Session Session }) (User, error)
-//
-// An error from fn is the answer (a 401 or a 403, ADR 0049), and the handler does not run. A
-// second Provider of T where one already covers the scope is refused; Router.Provide replaces one for a Router's routes.
-func Provide[T, D any](fn func(context.Context, Request, D) (T, error)) RouteOption {
-	def, err := newProvider(fn, false, callerWhere())
-	return provideOption(def, err)
-}
+var (
+	requestType = reflect.TypeFor[Request]()
+	bearerType  = reflect.TypeFor[BearerCredential]()
+	basicType   = reflect.TypeFor[BasicCredential]()
+	apiKeyType  = reflect.TypeFor[APIKeyCredential]()
+)
 
-// Override replaces the Provider of T that an enclosing scope registered, for this route or group
-// and everything inside it (ADR 0023): a fake User in a test, or a subtree that authenticates
-// differently. With nothing to replace it is refused. The Providers that need T, wherever they
-// were registered, receive the replacement on the routes it covers.
-func Override[T, D any](fn func(context.Context, Request, D) (T, error)) RouteOption {
-	def, err := newProvider(fn, true, callerWhere())
-	return provideOption(def, err)
-}
-
-// Provide registers fn as the Provider of T for every route of the app (see the function Provide).
-// It reaches every route, whether added before or after the call; a Router's Provide of the same
-// type replaces it for that Router's routes.
-func (a *App) Provide[T, D any](fn func(context.Context, Request, D) (T, error)) {
+// Provide registers fn as the Provider of T for every route of the app, whether the route is
+// added before or after the call (ADR 0023). A Router's Provide of the same type replaces it for
+// that Router's routes, and Check logs the replacement with both lines.
+//
+// fn receives what it needs as D (see Providers in the package documentation): a provided type,
+// Request, or an unnamed struct of several:
+//
+//	app.Provide(func(ctx context.Context, tok bites.BearerCredential) (User, error) { ... })
+//	app.Provide(func(ctx context.Context, d struct{ DB DB; Key bites.APIKeyCredential `header:"X-API-Key"` }) (Client, error) { ... })
+//
+// An error from fn is the answer (a 401 or a 403, ADR 0049), and the handler does not run: for a
+// caller with no credential of the kind fn reads, return an error that wraps ErrNoCredential,
+// which a credential type does for you. T is a named type; an unnamed struct, Request, a
+// credential type and an Opt are refused, as is a second Provider of T in the app.
+func (a *App) Provide[T, D any](fn func(ctx context.Context, d D) (T, error)) {
 	where := callerWhere()
-	def, err := newProvider(fn, false, where)
+	def, err := newProvider(fn, where, nil)
+	a.addProvider(def, err, where)
+}
+
+// provideWith is the one way the framework registers a Provider for the app that App.Provide
+// would not take as it is: NewSessions registers Session[T] and T through it (ADR 0056). It
+// records the Provider as App.Provide does, for every route of the app, resolved and refused at
+// Check with x.Where, and states Scheme in the API document on every route that asks for T, and
+// runs After once the handler has returned on the requests of those routes only.
+func provideWith[T, D any](a *App, fn func(ctx context.Context, d D) (T, error), x contract.ProviderExtras) {
+	where := x.Where
+	if where == "" {
+		where = callerWhere()
+	}
+	def, err := newProvider(fn, where, &x)
+	a.addProvider(def, err, where)
+}
+
+// addProvider records def for every route of the app.
+func (a *App) addProvider(def *providerDef, err error, where string) {
 	if err != nil {
 		panic(registrationFailure("app", err, where))
 	}
@@ -74,150 +98,270 @@ func (a *App) Provide[T, D any](fn func(context.Context, Request, D) (T, error))
 	a.provDefs = append(a.provDefs, def)
 }
 
-// providerDef is one Provide or Override call: the type it provides, the fields of its
-// dependencies, and the generic step that runs it.
+// providerDef is one Provide call: the type it provides, what it needs, and the generic step that
+// runs it.
 type providerDef struct {
-	t        reflect.Type
-	deps     []depField
-	node     provNode
-	copyT    func(dst, src unsafe.Pointer) // *(*T)(dst) = *(*T)(src)
-	where    string
-	override bool
-	replace  bool         // Router.Provide: replaces the Provider of an enclosing scope for its routes, or adds one
-	auth     *authDoc     // the credentials of an auth Provider the framework made, for the API document (ADR 0069)
-	opt      *providerDef // for an auth Provider of T, the optional form an Opt[T] field asks for (ADR 0069)
-	base     *providerDef // for that optional form, the Provider it is made from
-	secs     []provSecDef // the Header and Cookie sections of its dependencies, decoded before it runs
+	t       reflect.Type
+	dt      reflect.Type // D, the type the bundle's text sections are read into
+	deps    []depField
+	text    []textDep // the header, cookie and query fields of a bundle
+	node    provNode
+	copyT   func(dst, src unsafe.Pointer) // *(*T)(dst) = *(*T)(src)
+	copyOpt func(dst, src unsafe.Pointer) // *(*Opt[T])(dst) = Some(*(*T)(src))
+	where   string
+	replace bool // Router.Provide: replaces the Provider of an enclosing scope for its routes, or adds one
+	extras  *contract.ProviderExtras
+	auth    *authDoc // the credentials a route asks for, set only on the entry the API document reads (see planProviders)
+	scheme  *credential
 }
 
-// provSecDef is a Header or Cookie section in a Provider's dependencies: decoded from the request
-// as the Input's are, checked by the same rules, and stated in the API document (ADR 0023).
-type provSecDef struct {
-	kind secKind
-	name string
-	t    reflect.Type
-	off  uintptr
+// readsCredential reports whether the Provider asks for a credential the framework reads.
+func (d *providerDef) readsCredential() bool {
+	for _, dep := range d.deps {
+		if dep.cred != nil {
+			return true
+		}
+	}
+	return false
 }
 
+// depField is one dependency of a Provider or a policy: a provided type, the request view, or a
+// credential read from the request.
 type depField struct {
 	name string
-	t    reflect.Type
+	t    reflect.Type // the type asked for; for an Opt, its element
 	off  uintptr
+	opt  bool // the field is an Opt[t]: absent when t's Provider answers ErrNoCredential
+	req  bool // the request view
+	cred *credSpec
+}
+
+// textDep is a field of a bundle read from the request with a header, cookie or query tag.
+type textDep struct {
+	f     reflect.StructField
+	src   sourceTag
+	off   uintptr
+	where string
 }
 
 func (d *providerDef) verb() string {
-	if d.override {
-		return "Override[" + typeLabel(d.t) + "]"
+	if d.extras != nil && d.extras.Owner != "" {
+		return d.extras.Owner
 	}
 	return "Provide[" + typeLabel(d.t) + "]"
 }
 
-// newProvider checks what can be checked about fn without a route: that it exists and that its
-// dependencies are a struct of exported fields, none of them T.
-func newProvider[T, D any](fn func(context.Context, Request, D) (T, error), override bool, where string) (*providerDef, error) {
-	def := &providerDef{t: reflect.TypeFor[T](), where: where, override: override}
+// newProvider checks what can be checked about fn without a route: that it exists, that T may be
+// provided and that D is one of the forms a dependency takes.
+func newProvider[T, D any](fn func(context.Context, D) (T, error), where string, x *contract.ProviderExtras) (*providerDef, error) {
+	def := &providerDef{t: reflect.TypeFor[T](), dt: reflect.TypeFor[D](), where: where, extras: x}
 	if fn == nil {
 		return nil, refusalf("%s: the Provider is nil", def.verb())
 	}
-	// An AuthProvider's dependencies are its own D inside an authDeps, at offset 0, so they are
-	// read and filled as D's are; that type, which only this package can name, is also how an
-	// AuthProvider is told from any other function (ADR 0069).
-	// A CustomAuth around another AuthProvider holds one authDeps in another, each at offset 0.
-	dt := reflect.TypeFor[D]()
-	_, isAuth := any(*new(D)).(authDepsOf)
-	for {
-		ad, ok := reflect.Zero(dt).Interface().(authDepsOf)
-		if !ok {
-			break
-		}
-		dt = ad.authDepsType()
+	if err := checkProvided(def.verb(), def.t); err != nil {
+		return nil, err
 	}
-	deps, secs, err := readDeps(def.verb(), "Provider", dt, def.t,
-		"the path and the body are the Input's: ask for the value in the Input, or give the Provider a Header")
+	deps, text, err := readDeps(def.verb(), "Provider", def.dt, def.t, true)
 	if err != nil {
 		return nil, err
 	}
-	def.deps, def.secs = deps, secs
+	def.deps, def.text = deps, text
 	def.node = &provider[T, D]{fn: fn}
 	def.copyT = copyValue[T]
-	if !isAuth {
-		return def, nil
-	}
-	def.auth = probeAuth(fn)
-	if f, ok := any(fn).(func(context.Context, Request, authDeps[struct{}]) (T, error)); ok && def.auth != nil {
-		alts := append(slices.Clone(def.auth.alts), authAlt{})
-		def.opt = &providerDef{
-			t: reflect.TypeFor[Opt[T]](), where: where, base: def, copyT: copyValue[Opt[T]],
-			auth: &authDoc{alts: alts},
-			node: &optProvider[T]{fn: f, doc: def.auth},
-		}
+	def.copyOpt = copyOptValue[T]
+	if x != nil && x.Scheme != nil {
+		def.scheme = schemeCredential(x.Scheme)
 	}
 	return def, nil
 }
 
-// readDeps reads the dependencies D of a Provider or a policy (ADR 0023, ADR 0102): a struct whose
-// exported fields are provided types, and whose fields named Header, Cookie or Query are sections.
-// verb names the registration in a refusal ("Provide[User]", "Policy"), noun is "Provider" or
-// "policy", self is the type a Provider provides (nil for a policy), and pathBody ends the refusal
-// of a Path or Body section with what to do instead.
-func readDeps(verb, noun string, dt, self reflect.Type, pathBody string) ([]depField, []provSecDef, error) {
-	if dt.Kind() != reflect.Struct {
-		return nil, nil, refusalf("%s: the %s's dependencies are %s; they must be a struct whose fields are the provided types it needs, or struct{} when it needs none", verb, noun, dt)
+// checkProvided refuses a type that cannot be provided: the types the framework gives, and the
+// shapes an Input or a dependency would read differently.
+func checkProvided(verb string, t reflect.Type) error {
+	switch {
+	case t == requestType:
+		return refusalf("%s: Request is the request view, which a Provider or a policy asks for and the framework gives; provide a type of your own", verb)
+	case t == bearerType || t == basicType || t == apiKeyType:
+		return refusalf("%s: %s is a credential the framework reads from the request: ask for it in the dependencies of a Provider of the value it stands for, as func(ctx, tok bites.BearerCredential) (User, error)", verb, typeLabel(t))
+	case t.Kind() == reflect.Struct && t.Name() == "":
+		return refusalf("%s: the type %s is an unnamed struct, which a dependency reads as a bundle of several; give the provided type a name", verb, t)
+	}
+	if k, _, _, _ := wire.PresenceOf(t); k != wire.None {
+		return refusalf("%s: provide the value itself, not %s: a field Opt[T] is absent when T's Provider answers an error that wraps ErrNoCredential", verb, typeLabel(t))
+	}
+	return nil
+}
+
+// readDeps reads the dependencies D of a Provider or a policy (ADR 0023, ADR 0102) into the
+// fields that are provided or read by the framework and the fields read from the request by a
+// tag. verb names the registration in a refusal ("Provide[User]", "Allow"), noun is "Provider" or
+// "policy", and self is the type a Provider provides (nil for a policy).
+func readDeps(verb, noun string, dt, self reflect.Type, provider bool) ([]depField, []textDep, error) {
+	if dt == requestType {
+		return []depField{{t: dt, req: true}}, nil, nil
+	}
+	if dt.Kind() != reflect.Struct || dt.Name() != "" {
+		if dt.PkgPath() == "" && dt.Kind() != reflect.Struct {
+			return nil, nil, refusalf("%s: the %s's dependencies are %s, which no Provider provides: ask for a provided type (a named type), Request, a credential type, or an unnamed struct of them, or struct{} when it needs none", verb, noun, dt)
+		}
+		d, err := oneDep(verb, noun, "", dt, 0, self)
+		if err != nil {
+			return nil, nil, err
+		}
+		if d.cred != nil && d.cred.kind == credAPIKey {
+			return nil, nil, refusalf("%s: the %s asks for APIKeyCredential as its whole dependency, which does not say where the key is sent: ask for it in a struct whose field names the header or the cookie, as struct{ Key bites.APIKeyCredential `header:\"X-API-Key\"` }", verb, noun)
+		}
+		return []depField{d}, nil, nil
 	}
 	var (
 		deps []depField
-		secs []provSecDef
+		text []textDep
 	)
 	for i := range dt.NumField() {
 		f := dt.Field(i)
+		where := verb + " dependency " + f.Name
 		if !f.IsExported() {
 			return nil, nil, refusalf("%s: the dependency %s is unexported, so nothing can fill it", verb, f.Name)
 		}
+		keys, err := tagKeys(f.Tag)
+		if err != nil {
+			return nil, nil, refusalf("%s: %v", where, err)
+		}
+		var sources, rules []string
+		for _, k := range keys {
+			switch {
+			case k == "path":
+				return nil, nil, refusalf("%s: the dependency %s has a path tag, which a %s cannot read: the path and the body are the Input's, decoded after the %s has run; a check that needs the resource the route loads belongs in the handler, which returns Forbidden", verb, f.Name, noun, noun)
+			case k == "header" || k == "cookie" || k == "query":
+				sources = append(sources, k)
+			case isRuleTag(k):
+				rules = append(rules, k)
+			default:
+				return nil, nil, refusalf("%s: the dependency %s has a %s tag, which a %s does not read: a dependency takes header, cookie or query (where the value is sent) and the rule tags validate, pattern, default and example", verb, f.Name, k, noun)
+			}
+		}
 		switch f.Name {
 		case "Header", "Cookie", "Query":
-			if f.Type.Kind() != reflect.Struct {
-				return nil, nil, refusalf("%s: the dependency %s is a section and must be a struct, not %s", verb, f.Name, f.Type)
+			if f.Type.Kind() == reflect.Struct && len(sources) == 0 {
+				return nil, nil, refusalf("%s: the dependency %s is a section, which a %s no longer takes: give each value its own field with a %s tag, as `%s:\"X-Token\"`", verb, f.Name, noun, strings.ToLower(f.Name), strings.ToLower(f.Name))
 			}
-			kind := map[string]secKind{"Header": secHeader, "Cookie": secCookie, "Query": secQuery}[f.Name]
-			secs = append(secs, provSecDef{kind: kind, name: f.Name, t: f.Type, off: f.Offset})
-			continue
 		case "Path", "Form", "Body":
-			return nil, nil, refusalf("%s: the dependency %s is a section a %s cannot read; a %s reads a Header, a Cookie or (on a route a browser opens without headers) a Query section, and %s", verb, f.Name, noun, noun, pathBody)
+			if len(sources) == 0 && f.Type.Kind() == reflect.Struct {
+				return nil, nil, refusalf("%s: the dependency %s is a section a %s cannot read: the path and the body are the Input's, so ask for the value in the Input; a %s reads values from the headers, the cookies or (on a route a browser opens without headers) the query by their own tags", verb, f.Name, noun, noun)
+			}
 		}
-		if self != nil && f.Type == self {
-			return nil, nil, refusalf("%s: the Provider of %s needs %s, which is a cycle; a Provider that refines a value provides a distinct type, such as Admin from User", verb, typeLabel(self), typeLabel(self))
+		elem, isOpt := f.Type, false
+		if k, e, _, _ := wire.PresenceOf(f.Type); k == wire.Optional {
+			elem, isOpt = e, true
 		}
-		deps = append(deps, depField{name: f.Name, t: f.Type, off: f.Offset})
+		if len(sources) > 0 && elem == apiKeyType {
+			if len(sources) != 1 || sources[0] == "query" {
+				return nil, nil, refusalf("%s: the dependency %s is an APIKeyCredential read from a header or a cookie, `header:\"X-API-Key\"` or `cookie:\"sid\"`; a query is kept in logs and histories, so a key is not read from one", verb, f.Name)
+			}
+			if len(rules) > 0 {
+				return nil, nil, refusalf("%s: the dependency %s is a credential, which the framework checks as it reads it: drop its %s tag", verb, f.Name, rules[0])
+			}
+			src, err := inputTag(where, f)
+			if err != nil {
+				return nil, nil, err
+			}
+			spec, err := apiKeySpec(verb, f.Name, src)
+			if err != nil {
+				return nil, nil, err
+			}
+			spec.opt = isOpt
+			deps = append(deps, depField{name: f.Name, t: elem, off: f.Offset, opt: isOpt, cred: spec})
+			continue
+		}
+		if len(sources) > 0 {
+			src, err := inputTag(where, f)
+			if err != nil {
+				return nil, nil, err
+			}
+			text = append(text, textDep{f: f, src: src, off: f.Offset, where: verb + " " + f.Name})
+			continue
+		}
+		if len(rules) > 0 {
+			return nil, nil, refusalf("%s: the dependency %s has a %s tag but no source: give it a header, cookie or query tag, as `header:\"X-Token\" %s`", verb, f.Name, rules[0], string(f.Tag))
+		}
+		d, err := oneDep(verb, noun, f.Name, f.Type, f.Offset, self)
+		if err != nil {
+			return nil, nil, err
+		}
+		if d.cred != nil && d.cred.kind == credAPIKey {
+			return nil, nil, refusalf("%s: the dependency %s is an APIKeyCredential with no tag to say where the key is sent: write `header:\"X-API-Key\"` or `cookie:\"sid\"` on it", verb, f.Name)
+		}
+		deps = append(deps, d)
 	}
-	return deps, secs, nil
+	return deps, text, nil
 }
 
-// providerOf is the Provider of t on the route: the one in force for t, or, for an Opt[X] that
-// none covers, the optional form of the Provider of X when that one reads a credential
-// (ADR 0069). It is nil when there is neither.
+// oneDep is the dependency of type t at off: the request view, a credential, or a provided type,
+// which may be an Opt.
+func oneDep(verb, noun, name string, t reflect.Type, off uintptr, self reflect.Type) (depField, error) {
+	d := depField{name: name, t: t, off: off}
+	if k, elem, _, _ := wire.PresenceOf(t); k == wire.Optional {
+		d.t, d.opt = elem, true
+	}
+	switch d.t {
+	case requestType:
+		if d.opt {
+			return d, refusalf("%s: the dependency %s is Opt[Request], but the request view is always there", verb, orSelf(name))
+		}
+		d.req = true
+	case bearerType:
+		d.cred = &credSpec{kind: credBearer}
+	case basicType:
+		d.cred = &credSpec{kind: credBasic}
+	case apiKeyType:
+		d.cred = &credSpec{kind: credAPIKey}
+	}
+	if d.cred != nil {
+		d.cred.fillIn(d.opt)
+	}
+	if self != nil && d.t == self {
+		return d, refusalf("%s: the Provider of %s needs %s, which is a cycle; a Provider that refines a value provides a distinct type, such as Admin from User", verb, typeLabel(self), typeLabel(self))
+	}
+	return d, nil
+}
+
+func orSelf(name string) string {
+	if name == "" {
+		return "of the Provider"
+	}
+	return name
+}
+
+func isRuleTag(k string) bool {
+	for _, r := range wire.RuleTags {
+		if r == k {
+			return true
+		}
+	}
+	return false
+}
+
+// providerOf is the Provider of t on the route: the one in force for t, or nil.
 func (c *compiler) providerOf(t reflect.Type) *providerDef {
 	if i := c.cfg.provIndex(t); i >= 0 {
 		return c.cfg.provs[i].def
-	}
-	if k, elem, _, _ := wire.PresenceOf(t); k == wire.Optional {
-		if i := c.cfg.provIndex(elem); i >= 0 {
-			return c.cfg.provs[i].def.opt
-		}
 	}
 	return nil
 }
 
 // noProvider is the refusal for a type no Provider covers on the route, from what needs it.
 func (c *compiler) noProvider(lead string, t reflect.Type) error {
-	if k, elem, _, _ := wire.PresenceOf(t); k == wire.Optional {
-		if i := c.cfg.provIndex(elem); i >= 0 {
-			return refusalf("%s, and no Provider of %s covers this route; the Provider of %s (at %s) does not read a credential the framework knows, so it has no optional form: make it with BearerAuth, BasicAuth, APIKeyAuth, CustomAuth or AnyAuth, or provide %s itself", lead, "Opt["+typeLabel(elem)+"]", typeLabel(elem), c.cfg.provs[i].def.where, "Opt["+typeLabel(elem)+"]")
-		}
+	switch {
+	case t == bearerType || t == basicType || t == apiKeyType:
+		return refusalf("%s, which is a credential the framework reads from the request: ask for %s in the dependencies of a Provider or a policy, not in an Input", lead, typeLabel(t))
+	case t.Kind() == reflect.Struct && t.Name() != "" && t.PkgPath() != "" && t != requestType:
+		return refusalf("%s, and no Provider of %s covers this route; provide it with app.Provide, or, if it is a bundle of dependencies, write it as an unnamed struct in the parameter of the function (an unnamed struct is a bundle, a named type is one dependency)", lead, typeLabel(t))
 	}
-	return refusalf("%s, and no Provider of %s covers this route", lead, typeLabel(t))
+	return refusalf("%s, and no Provider of %s covers this route; provide it with app.Provide", lead, typeLabel(t))
 }
 
-func copyValue[T any](dst, src unsafe.Pointer) { *(*T)(dst) = *(*T)(src) }
+func copyValue[T any](dst, src unsafe.Pointer)    { *(*T)(dst) = *(*T)(src) }
+func copyOptValue[T any](dst, src unsafe.Pointer) { *(*Opt[T])(dst) = Some(*(*T)(src)) }
 
 // provEntry is a Provider in force in a scope, and the depth of the scope that registered it.
 type provEntry struct {
@@ -225,9 +369,9 @@ type provEntry struct {
 	depth int
 }
 
-// provideOption is the RouteOption of a Provide or Override: applied in order from the outermost
-// scope inward, it adds or replaces the entry for its type, refusing a second Provider of a type
-// and an Override with nothing to replace.
+// provideOption is the RouteOption of a Provide: applied in order from the outermost scope
+// inward, it adds the entry for its type, or, for a Router's, replaces the one of an enclosing
+// scope; a second Provider of a type in one scope is refused.
 func provideOption(def *providerDef, err error) RouteOption {
 	return func(c *routeConfig) {
 		if err != nil {
@@ -240,18 +384,10 @@ func provideOption(def *providerDef, err error) RouteOption {
 			ps := append([]provEntry(nil), c.provs...)
 			ps[i] = provEntry{def: def, depth: c.depth}
 			c.provs = ps
-		case def.override && i < 0:
-			c.refuse("%s: no enclosing scope has a Provider of %s to replace; use Provide[%s]", def.verb(), typeLabel(def.t), typeLabel(def.t))
-		case def.override && c.provs[i].depth == c.depth:
-			c.refuse("%s: the Provider of %s it would replace is this scope's own (at %s); an Override replaces one from an enclosing scope, so keep one of the two", def.verb(), typeLabel(def.t), c.provs[i].def.where)
-		case def.override:
-			ps := append([]provEntry(nil), c.provs...)
-			ps[i] = provEntry{def: def, depth: c.depth}
-			c.provs = ps
 		case i >= 0 && c.provs[i].depth == c.depth:
 			c.refuse("%s: this scope already has a Provider of %s (at %s); a scope has one Provider for a type", def.verb(), typeLabel(def.t), c.provs[i].def.where)
 		case i >= 0:
-			c.refuse("%s: an enclosing scope already has a Provider of %s (at %s); use Override[%s] to replace it for this scope and those inside it", def.verb(), typeLabel(def.t), c.provs[i].def.where, typeLabel(def.t))
+			c.refuse("%s: an enclosing scope already has a Provider of %s (at %s); a Router's Provider replaces it for its routes with Router.Provide", def.verb(), typeLabel(def.t), c.provs[i].def.where)
 		default:
 			c.provs = append(c.provs[:len(c.provs):len(c.provs)], provEntry{def: def, depth: c.depth})
 		}
@@ -268,26 +404,40 @@ func (c *routeConfig) provIndex(t reflect.Type) int {
 }
 
 // enterScope marks where one scope's options end and the next one's begin: the app's Providers,
-// then each group's from the outermost, then the route's own. A second Provider of a type is
+// then each Router's from the outermost, then the route's own. A second Provider of a type is
 // refused differently in the same scope and in an enclosing one.
 func enterScope(c *routeConfig) { c.depth++ }
 
-// provStep is one Provider a route runs: which one, where its dependencies' values are (the
-// earlier steps' slots) and where in its dependency struct they go, and the offsets of the Input
-// fields its value fills.
+// provStep is one step a route runs, a Provider or a policy: which one, where its dependencies'
+// values are (the earlier steps' slots) and where in its D they go, and the Input fields its
+// value fills.
 type provStep struct {
 	node   provNode
-	header *textSection // the Header section of the Provider's dependencies, or nil
-	cookie *textSection // its Cookie section, or nil
-	query  *textSection // its Query section, or nil; only on a WebSocket or event stream route
+	header *textSection // the header fields of the bundle, or nil
+	cookie *textSection // its cookie fields, or nil
+	query  *textSection // its query fields, or nil; only on a WebSocket or event stream route
 	deps   []depCopy
-	into   []uintptr
+	into   []intoField
+	alts   []provStep // the alternatives of an AnyOf policy, each with its own dependencies
+	soft   bool       // no hard consumer needs this Provider: its failure is recorded, not answered
+	after  contract.AfterHandler
+	owner  string
+	cred   *credSpec // the first credential the step reads, whose challenge a 401 it answers gets
 }
 
 type depCopy struct {
 	slot int
 	off  uintptr
 	copy func(dst, src unsafe.Pointer)
+	opt  bool
+	req  bool
+	cred *credSpec
+}
+
+// intoField is an Input field a Provider fills, and how: the value, or an Opt of it.
+type intoField struct {
+	off uintptr
+	set func(dst, src unsafe.Pointer)
 }
 
 // providedField is an Input field a Provider fills.
@@ -297,17 +447,25 @@ type providedField struct {
 	off    uintptr
 }
 
-// isAuthProvider reports whether def is a Provider the framework made for authentication, or the
-// optional form of one.
-func isAuthProvider(def *providerDef) bool {
-	return def.auth != nil || (def.base != nil && def.base.auth != nil)
+// leaves are the policies that have dependencies of their own: the policy itself, or the
+// alternatives of an AnyOf.
+func (p *policyDef) leaves() []*policyDef {
+	if p.alts != nil {
+		return p.alts
+	}
+	return []*policyDef{p}
 }
 
 // planProviders resolves the Input's provided fields and the route's policies (ADR 0102) into the
-// steps that run, in an order where the authentication Providers come first, then the Providers
-// the policies need, then the policies, outermost scope first, then the rest of the Input's
-// Providers, every Provider after those it needs. A type no Provider covers, and a cycle, are
-// refused naming the chain that led to them.
+// steps that run, in an order where the Providers the policies need come first, then the
+// policies, outermost scope first, then the rest of the Input's Providers, every Provider after
+// those it needs. A type no Provider covers, and a cycle, are refused naming the chain that led
+// to them.
+//
+// A Provider that only an Opt dependency or an AnyOf alternative needs is soft: when it fails, the
+// failure is kept for those consumers to read, which treat an error wrapping ErrNoCredential as
+// "absent" and pass to the next alternative, and answer any other error. Every other Provider is
+// hard: its failure is the answer at once.
 func (c *compiler) planProviders(fields []providedField) ([]provStep, error) {
 	pols := c.cfg.policies
 	if len(fields) == 0 && len(pols) == 0 {
@@ -336,41 +494,62 @@ func (c *compiler) planProviders(fields []providedField) ([]provStep, error) {
 		order = append(order, def)
 		return nil
 	}
-	fieldPass := func(authFirst bool) error {
-		for _, f := range fields {
-			def := c.providerOf(f.t)
-			if def == nil {
-				return c.noProvider(f.goPath+" is not a section (Path, Query, Header, Cookie, Form or Body)", f.t)
-			}
-			if isAuthProvider(def) != authFirst {
-				continue
-			}
-			if err := visit(def, []string{f.goPath}); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	// The credential is checked first: the Providers the framework made for authentication
-	// (BearerAuth, CustomAuth and the others) are visited before the rest, so a request with no
-	// credential is the 401 whatever the order of the Input's fields. Then the policies, with the
-	// Providers they need, so a request the route does not allow runs nothing else of it. The rest
-	// follow the fields' order, each after the Providers it needs.
-	if err := fieldPass(true); err != nil {
-		return nil, err
-	}
+	// The policies, with the Providers they need, first, so a request the route does not allow
+	// runs nothing else of it. The rest follow the fields' order, each after the Providers it needs.
 	for _, p := range pols {
-		if err := c.visitDeps(p.def.deps, []string{p.def.verb()}, visit); err != nil {
-			return nil, err
+		for _, leaf := range p.def.leaves() {
+			if err := c.visitDeps(leaf.deps, []string{p.def.verb()}, visit); err != nil {
+				return nil, err
+			}
 		}
 	}
 	polAt := len(order)
-	if err := fieldPass(false); err != nil {
-		return nil, err
+	elemOf := optElem
+	// The credential is checked first: a Provider that reads one goes before the others, so a
+	// request with no credential is the 401 whatever the order of the Input's fields.
+	for _, readsCred := range []bool{true, false} {
+		for _, f := range fields {
+			t, _ := elemOf(f.t)
+			def := c.providerOf(t)
+			if def == nil {
+				return nil, c.noProvider(f.goPath+" is not a section (Path, Query, Header, Cookie, Form or Body)", t)
+			}
+			if def.readsCredential() != readsCred {
+				continue
+			}
+			if err := visit(def, []string{f.goPath}); err != nil {
+				return nil, err
+			}
+		}
 	}
-	for _, def := range order {
-		if def.base != nil && state[def.base.t] == 2 {
-			return nil, refusalf("%s needs both %s and %s, so the credential is required on this route: ask for %s", c.inName, typeLabel(def.base.t), "Opt["+typeLabel(def.base.t)+"]", typeLabel(def.base.t))
+	// A Provider is hard when an Input field, a policy that is not an alternative of an AnyOf, or
+	// another hard Provider asks for it without an Opt.
+	hard := map[*providerDef]bool{}
+	var mark func(def *providerDef)
+	mark = func(def *providerDef) {
+		if hard[def] {
+			return
+		}
+		hard[def] = true
+		for _, d := range def.deps {
+			if p := c.providerOf(d.t); p != nil && !d.opt && !d.req && d.cred == nil {
+				mark(p)
+			}
+		}
+	}
+	for _, f := range fields {
+		if t, isOpt := elemOf(f.t); !isOpt {
+			mark(c.providerOf(t))
+		}
+	}
+	for _, p := range pols {
+		if p.def.alts != nil {
+			continue
+		}
+		for _, d := range p.def.deps {
+			if pr := c.providerOf(d.t); pr != nil && !d.opt && !d.req && d.cred == nil {
+				mark(pr)
+			}
 		}
 	}
 	c.provDefs = order
@@ -387,38 +566,81 @@ func (c *compiler) planProviders(fields []providedField) ([]provStep, error) {
 		}
 		return i
 	}
+	depCopies := func(deps []depField) []depCopy {
+		var out []depCopy
+		for _, d := range deps {
+			dc := depCopy{off: d.off, opt: d.opt, req: d.req, cred: d.cred}
+			if d.req || d.cred != nil {
+				out = append(out, dc)
+				continue
+			}
+			dc.slot = stepOf(slot[d.t])
+			if d.opt {
+				dc.copy = c.providerOf(d.t).copyOpt
+			} else {
+				dc.copy = c.providerOf(d.t).copyT
+			}
+			out = append(out, dc)
+		}
+		return out
+	}
 	steps := make([]provStep, len(order)+len(pols))
 	for k, def := range order {
-		st := provStep{node: def.node}
-		if err := c.depSections(def.verb(), "Provider", def.secs, &st); err != nil {
+		st := provStep{node: def.node, soft: !hard[def]}
+		if err := c.depSections(def.verb(), "Provider", def.dt, def.text, &st); err != nil {
 			return nil, err
 		}
+		st.deps = depCopies(def.deps)
 		for _, d := range def.deps {
-			st.deps = append(st.deps, depCopy{slot: stepOf(slot[d.t]), off: d.off, copy: c.providerOf(d.t).copyT})
+			if d.cred != nil && st.cred == nil && !(d.cred.kind == credAPIKey && d.cred.in == "cookie") {
+				st.cred = d.cred
+			}
+		}
+		if x := def.extras; x != nil {
+			st.after, st.owner = x.After, x.Owner
 		}
 		steps[stepOf(k)] = st
 	}
 	for j, p := range pols {
 		st := provStep{node: p.def.node}
-		if err := c.depSections(p.def.verb(), "policy", p.def.secs, &st); err != nil {
-			return nil, err
-		}
-		for _, d := range p.def.deps {
-			st.deps = append(st.deps, depCopy{slot: stepOf(slot[d.t]), off: d.off, copy: c.providerOf(d.t).copyT})
+		if p.def.alts == nil {
+			if err := c.depSections(p.def.verb(), "policy", p.def.dt, p.def.text, &st); err != nil {
+				return nil, err
+			}
+			st.deps = depCopies(p.def.deps)
+		} else {
+			for _, leaf := range p.def.alts {
+				alt := provStep{}
+				if err := c.depSections(leaf.verb(), "policy", leaf.dt, leaf.text, &alt); err != nil {
+					return nil, err
+				}
+				alt.deps = depCopies(leaf.deps)
+				st.alts = append(st.alts, alt)
+			}
 		}
 		steps[polAt+j] = st
 	}
 	for _, f := range fields {
-		k := stepOf(slot[f.t])
-		steps[k].into = append(steps[k].into, f.off)
+		t, isOpt := elemOf(f.t)
+		def := c.providerOf(t)
+		in := intoField{off: f.off, set: def.copyT}
+		if isOpt {
+			in.set = def.copyOpt
+		}
+		k := stepOf(slot[t])
+		steps[k].into = append(steps[k].into, in)
 	}
+	c.addAuthDoc(fields, order, slot)
 	return steps, nil
 }
 
 // visitDeps visits the Provider of each dependency, refusing one no Provider covers with the
-// chain that needs it.
+// chain that needs it. The request view and the credentials are the framework's own.
 func (c *compiler) visitDeps(deps []depField, chain []string, visit func(*providerDef, []string) error) error {
 	for _, d := range deps {
+		if d.req || d.cred != nil {
+			continue
+		}
 		dep := c.providerOf(d.t)
 		if dep == nil {
 			return c.noProvider(strings.Join(append(chain, typeLabel(d.t)), " needs "), d.t)
@@ -430,27 +652,42 @@ func (c *compiler) visitDeps(deps []depField, chain []string, visit func(*provid
 	return nil
 }
 
-// depSections compiles the Header, Cookie and Query sections of a Provider's or a policy's
-// dependencies into st, refusing a Query section where a browser sends headers of its own.
-func (c *compiler) depSections(verb, noun string, secs []provSecDef, st *provStep) error {
-	for _, sd := range secs {
-		if sd.kind == secQuery && !c.browserOpened {
-			return refusalf("%s: %s reads a Query section, which a %s may read only on a route a browser opens without headers of its own, a WebSocket route or one that answers Events: elsewhere send the value in a header, or ask for it in the Input", c.inName, verb, noun)
+// depSections compiles the header, cookie and query fields of a Provider's or a policy's bundle
+// into st, refusing a query field where a browser sends headers of its own.
+func (c *compiler) depSections(verb, noun string, dt reflect.Type, text []textDep, st *provStep) error {
+	for _, td := range text {
+		kind := td.src.kind
+		if kind == secQuery && !c.browserOpened {
+			return refusalf("%s: %s reads %s from the query, which a %s may do only on a route a browser opens without headers of its own, a WebSocket route or one that answers Events: elsewhere send the value in a header, or ask for it in the Input", c.inName, verb, td.f.Name, noun)
 		}
-		sec, err := c.section(sd.kind, verb+" deps."+sd.name, sd.t, sd.off)
+		var at **textSection
+		switch kind {
+		case secHeader:
+			at = &st.header
+		case secQuery:
+			at = &st.query
+		default:
+			at = &st.cookie
+		}
+		if *at == nil {
+			*at = &textSection{kind: kind, byName: map[string]int{}, typ: dt, goPath: verb}
+		}
+		tf, err := c.taggedField(td.src, td.where, td.f, td.off)
 		if err != nil {
 			return err
 		}
-		switch sd.kind {
-		case secHeader:
-			st.header = sec
-		case secQuery:
-			st.query = sec
-			c.provQueryKeys = append(c.provQueryKeys, sec.keys...)
-		default:
-			st.cookie = sec
+		if err := (*at).add(tf, td.where); err != nil {
+			return err
 		}
-		c.provSecs = append(c.provSecs, sec)
+	}
+	for _, s := range []*textSection{st.header, st.cookie, st.query} {
+		if s == nil {
+			continue
+		}
+		if s.kind == secQuery {
+			c.provQueryKeys = append(c.provQueryKeys, s.keys...)
+		}
+		c.provSecs = append(c.provSecs, s)
 	}
 	return nil
 }
@@ -468,11 +705,16 @@ type provFrame struct {
 	steps []provStep
 	tail  provTail
 	slots [maxProviders]unsafe.Pointer
+	fail  [maxProviders]error // why a soft step failed, for its consumers
 }
 
-// decodeProviderSections decodes the Header, Cookie and Query sections of a Provider's dependencies into
-// d, and answers the 400 that lists what is wrong when something is, as the Input's sections do.
-// It reports whether the Provider may run.
+// errAnswered is what a policy's check returns when it has already answered the request, with the
+// 400 that lists what is wrong in the bundle's header, cookie or query fields.
+var errAnswered = errors.New("bites: answered")
+
+// decodeProviderSections decodes the header, cookie and query fields of a bundle into d, and
+// answers the 400 that lists what is wrong when something is, as the Input's fields do. It
+// reports whether the step may run.
 func decodeProviderSections(f *provFrame, st *provStep, d unsafe.Pointer) bool {
 	rs := getState()
 	defer putState(rs)
@@ -493,6 +735,45 @@ func decodeProviderSections(f *provFrame, st *provStep, d unsafe.Pointer) bool {
 	return true
 }
 
+// fillDeps fills the dependencies of st into d from the earlier steps' values, the request view
+// and the credentials the request carries. A dependency that failed or whose credential is absent
+// is an error, except for an Opt, which is then left absent when the error wraps ErrNoCredential.
+func (f *provFrame) fillDeps(st *provStep, d unsafe.Pointer) error {
+	for i := range st.deps {
+		dc := &st.deps[i]
+		dst := unsafe.Add(d, dc.off)
+		switch {
+		case dc.req:
+			*(*Request)(dst) = *f.req
+		case dc.cred != nil:
+			if err := dc.cred.fill(f.a, *f.req, dst); err != nil {
+				if dc.opt && errors.Is(err, ErrNoCredential) {
+					continue
+				}
+				return err
+			}
+		default:
+			if err := f.fail[dc.slot]; err != nil {
+				if dc.opt && errors.Is(err, ErrNoCredential) {
+					continue
+				}
+				return err
+			}
+			dc.copy(dst, f.slots[dc.slot])
+		}
+	}
+	return nil
+}
+
+// next runs the step after k, or the rest of the route.
+func (f *provFrame) next(k int) {
+	if k+1 < len(f.steps) {
+		f.steps[k+1].node.run(f, k+1)
+	} else {
+		f.tail.afterProviders(f)
+	}
+}
+
 // provTail is the rest of the route after its Providers: decode the Input, call the handler.
 type provTail interface{ afterProviders(f *provFrame) }
 
@@ -500,32 +781,71 @@ type provTail interface{ afterProviders(f *provFrame) }
 type provNode interface{ run(f *provFrame, k int) }
 
 type provider[T, D any] struct {
-	fn func(context.Context, Request, D) (T, error)
+	fn func(context.Context, D) (T, error)
 }
 
 func (p *provider[T, D]) run(f *provFrame, k int) {
 	st := &f.steps[k]
+	// The dependencies are filled through dp and read back through it: the compiler cannot tell
+	// that d changed behind that pointer, and the race detector's build then passed the zero value.
 	var d D
 	dp := noescapeP(unsafe.Pointer(&d))
 	if (st.header != nil || st.cookie != nil || st.query != nil) && !decodeProviderSections(f, st, dp) {
 		return
 	}
-	for _, dc := range st.deps {
-		dc.copy(unsafe.Add(dp, dc.off), f.slots[dc.slot])
+	var v T
+	err := f.fillDeps(st, dp)
+	if err == nil {
+		v, err = p.fn(f.ctx, *(*D)(dp))
+		if err != nil && st.cred != nil {
+			err = st.cred.invalidated(f.a, err)
+		}
 	}
-	v, err := p.fn(f.ctx, *f.req, d)
 	if err != nil {
-		f.a.answerError(f.ex, err)
+		// A step nothing hard needs keeps its failure for its consumers, unless an Input field
+		// Opt of it is there to read it and the error says more than "absent".
+		if !st.soft || (len(st.into) > 0 && !errors.Is(err, ErrNoCredential)) {
+			f.a.answerError(f.ex, err)
+			return
+		}
+		f.fail[k] = err
+		f.next(k)
+		f.fail[k] = nil
 		return
 	}
-	f.slots[k] = noescapeP(unsafe.Pointer(&v))
-	for _, off := range st.into {
-		*(*T)(unsafe.Add(f.in, off)) = v
+	slot := noescapeP(unsafe.Pointer(&v))
+	f.slots[k] = slot
+	for _, in := range st.into {
+		in.set(unsafe.Add(f.in, in.off), slot)
 	}
-	if k+1 < len(f.steps) {
-		f.steps[k+1].node.run(f, k+1)
-	} else {
-		f.tail.afterProviders(f)
+	f.next(k)
+	if st.after != nil {
+		f.runAfter(st, slot)
 	}
 	f.slots[k] = nil
+}
+
+// runAfter runs the After of a Provider whose value the handler may have changed (a session that
+// was Set or Cleared), once the handler has returned and before the answer leaves: it asks for the
+// Set-Cookie value to be added to the answer, and turns a failure (the session store is down) into
+// a 500 that names the Provider's owner. An answer that is an error is left as it is, and the
+// value is not kept.
+func (f *provFrame) runAfter(st *provStep, slot unsafe.Pointer) {
+	if f.ex.Pending().Status() >= 400 {
+		return
+	}
+	ctx := f.ctx
+	if f.ex.Pending().Status() == 101 {
+		ctx = contract.WithCookieLost(ctx) // a WebSocket's handshake cannot carry a cookie
+	}
+	cookie, err := st.after(ctx, slot)
+	if err != nil {
+		f.a.log.Error("bites: "+st.owner+" failed after the handler", "err", err, "owner", st.owner, "method", string(f.ex.Head().Method), "path", string(f.ex.Head().Path))
+		problem(f.ex, 500, st.owner+" failed after the handler, so the answer was not sent; the cause is in the server log")
+		return
+	}
+	if cookie != "" {
+		name, _, _ := strings.Cut(cookie, "=")
+		f.ex.SetLateCookie(name, cookie)
+	}
 }

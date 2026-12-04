@@ -784,7 +784,7 @@ func TestTheListOfDeclaredQueryKeysInAnUnknownKeysMessageIsCapped(t *testing.T) 
 func TestAnUnknownQueryKeyIsReportedOnlyAfterTheRoutesMiddlewareHasLetTheRequestIn(t *testing.T) {
 	deny := bites.MiddlewareFunc(func(ctx context.Context, r bites.Request, next bites.Next) (bites.Response, error) {
 		if r.Header("Authorization") == "" {
-			return bites.Problem(401, "sign in"), nil
+			return bites.Response{}, bites.Unauthorized("sign in")
 		}
 		return next.Call(ctx), nil
 	})
@@ -958,7 +958,7 @@ type spaceAs struct {
 
 func TestAnInputThatEmbedsAStructOfTaggedFieldsReadsThemAsItsOwnAndAnEmbeddedProvidedTypeStillIsProvided(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Provide(func(context.Context, bites.Request, struct{}) (SpaceCaller, error) { return SpaceCaller{"ada"}, nil })
+		app.Provide(func(context.Context, struct{}) (SpaceCaller, error) { return SpaceCaller{"ada"}, nil })
 		app.Public().Get("/spaces/{id}", func(_ context.Context, in spaceAs) (string, error) {
 			return fmt.Sprintf("%d %s", in.ID, in.Name), nil
 		})

@@ -28,17 +28,17 @@ type feedOut struct {
 
 func ownedRoutes(owners *realtime.SocketOwners, closed chan bites.CloseInfo) func(*bites.App) {
 	return func(app *bites.App) {
-		app.Public().WebSocket("/rooms/{id}", func(_ context.Context, in wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/rooms/{id}", func(_ context.Context, in wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
 			if err := owners.Add(fmt.Sprint(in.ID), s); err != nil {
-				return bites.Inbox[wsOut, wsMsg]{}, err
+				return bites.Inbox[wsMsg]{}, err
 			}
-			return bites.Inbox[wsOut, wsMsg]{OnMessage: func(context.Context, *bites.Socket[wsOut], wsMsg) error { return nil }, OnClose: func(_ *bites.Socket[wsOut], i bites.CloseInfo) { closed <- i }}, nil
+			return bites.Inbox[wsMsg]{OnMessage: func(context.Context, wsMsg) error { return nil }, OnClose: func(i bites.CloseInfo) { closed <- i }}, nil
 		})
-		app.Public().WebSocket("/feed/{id}", func(_ context.Context, in wsIn, s *bites.Socket[feedOut]) (bites.Inbox[feedOut, wsMsg], error) {
+		app.Public().WebSocket("/feed/{id}", func(_ context.Context, in wsIn, s *bites.Socket[feedOut]) (bites.Inbox[wsMsg], error) {
 			if err := owners.Add(fmt.Sprint(in.ID), s); err != nil {
-				return bites.Inbox[feedOut, wsMsg]{}, err
+				return bites.Inbox[wsMsg]{}, err
 			}
-			return bites.Inbox[feedOut, wsMsg]{OnMessage: func(context.Context, *bites.Socket[feedOut], wsMsg) error { return nil }, OnClose: func(_ *bites.Socket[feedOut], i bites.CloseInfo) { closed <- i }}, nil
+			return bites.Inbox[wsMsg]{OnMessage: func(context.Context, wsMsg) error { return nil }, OnClose: func(i bites.CloseInfo) { closed <- i }}, nil
 		})
 	}
 }
@@ -88,9 +88,9 @@ func TestAnOwnerIsForgottenWhenItsLastSocketEndsWhetherByCloseByTheClientOrByAHa
 	closed := make(chan bites.CloseInfo, 8)
 	srv, _, _ := startWS(t, func(app *bites.App) {
 		ownedRoutes(owners, closed)(app)
-		app.Public().WebSocket("/refused/{id}", func(_ context.Context, in wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/refused/{id}", func(_ context.Context, in wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
 			owners.Add("9", s)
-			return bites.Inbox[wsOut, wsMsg]{}, bites.Forbidden("no")
+			return bites.Inbox[wsMsg]{}, bites.Forbidden("no")
 		})
 	})
 	w := memWS(t, srv, "/rooms/1")
@@ -116,11 +116,11 @@ func TestAnOwnerIsForgottenWhenItsLastSocketEndsWhetherByCloseByTheClientOrByAHa
 func TestAddingASocketUnderAnEmptyOwnerRefusesTheHandshakeAndNamesWhatToPass(t *testing.T) {
 	owners2 := localOwners()
 	srv2, _, _ := startWS(t, func(a *bites.App) {
-		a.Public().WebSocket("/x", func(_ context.Context, _ struct{}, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		a.Public().WebSocket("/x", func(_ context.Context, _ struct{}, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
 			if err := owners2.Add("", s); err != nil {
-				return bites.Inbox[wsOut, wsMsg]{}, err
+				return bites.Inbox[wsMsg]{}, err
 			}
-			return bites.Inbox[wsOut, wsMsg]{}, nil
+			return bites.Inbox[wsMsg]{}, nil
 		})
 	})
 	w := handshake(t, srv2.Dial("203.0.113.9:4000"), "/x")
@@ -136,12 +136,12 @@ func TestASocketHasOneOwnerAddingItAgainUnderTheSameOwnerIsFineAndUnderAnotherIs
 	owners := localOwners()
 	errs := make(chan [2]error, 1)
 	srv, _, _ := startWS(t, func(a *bites.App) {
-		a.Public().WebSocket("/x", func(_ context.Context, _ struct{}, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		a.Public().WebSocket("/x", func(_ context.Context, _ struct{}, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
 			e1 := owners.Add("ana", s)
 			e2 := owners.Add("ana", s)
 			e3 := owners.Add("budi", s)
 			errs <- [2]error{errors.Join(e1, e2), e3}
-			return bites.Inbox[wsOut, wsMsg]{}, nil
+			return bites.Inbox[wsMsg]{}, nil
 		})
 	})
 	memWS(t, srv, "/x")
@@ -188,11 +188,11 @@ func TestOnCloseOfAClosedOwnersSocketMayUseTheOwnersWithoutADeadlockAndConcurren
 	owners := localOwners()
 	lens := make(chan int, 64)
 	srv, _, _ := startWS(t, func(a *bites.App) {
-		a.Public().WebSocket("/rooms/{id}", func(_ context.Context, in wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		a.Public().WebSocket("/rooms/{id}", func(_ context.Context, in wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
 			if err := owners.Add("u", s); err != nil {
-				return bites.Inbox[wsOut, wsMsg]{}, err
+				return bites.Inbox[wsMsg]{}, err
 			}
-			return bites.Inbox[wsOut, wsMsg]{OnMessage: func(context.Context, *bites.Socket[wsOut], wsMsg) error { return nil }, OnClose: func(*bites.Socket[wsOut], bites.CloseInfo) { lens <- owners.Len("u") }}, nil
+			return bites.Inbox[wsMsg]{OnMessage: func(context.Context, wsMsg) error { return nil }, OnClose: func(bites.CloseInfo) { lens <- owners.Len("u") }}, nil
 		})
 	})
 	var conns []*wsc

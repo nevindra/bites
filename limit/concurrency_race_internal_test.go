@@ -39,14 +39,14 @@ func newRaceRig(t *testing.T, o ConcurrencyOptions, timeout time.Duration) *race
 	r := &raceRig{fake: clock.NewFake(time.Now()), lim: NewConcurrency(o)}
 	app := bites.New(bites.Options{Clock: r.fake, Logger: quiet()})
 
-	mw := []bites.Middleware{r.lim}
+	opts := []bites.RouteOption{bites.Use(r.lim)}
 	if timeout > 0 {
-		mw = []bites.Middleware{bites.Timeout(timeout), r.lim}
+		opts = []bites.RouteOption{bites.Timeout(timeout), bites.Use(r.lim)}
 	}
 	app.Public().Get("/r", func(context.Context, GetPlainNoPath) (budgetOut, error) {
 		r.entered.Add(1)
 		return budgetOut{}, nil
-	}, bites.Use(mw...))
+	}, opts...)
 	r.ln = memconn.Listen(servehook.Clock(app).(bites.Clock))
 	go app.Serve(context.Background(), r.ln)
 	t.Cleanup(func() { servehook.Close(app) })

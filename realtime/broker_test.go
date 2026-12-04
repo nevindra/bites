@@ -379,8 +379,8 @@ func relayWS(t *testing.T, rooms *realtime.Topics[RelayFrame], key string) *bite
 	t.Helper()
 	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: quiet()})
 
-	app.Public().WebSocket("/feed", func(_ context.Context, _ struct{}, s *bites.Socket[RelayFrame]) (bites.Inbox[RelayFrame, RelayFrame], error) {
-		return bites.Inbox[RelayFrame, RelayFrame]{}, rooms.Subscribe(key, s)
+	app.Public().WebSocket("/feed", func(_ context.Context, _ struct{}, s *bites.Socket[RelayFrame]) (bites.Inbox[RelayFrame], error) {
+		return bites.Inbox[RelayFrame]{}, rooms.Subscribe(key, s)
 	})
 	w := bitetest.Start(t, app).DialWS(bitetest.WSRequest{Target: "/feed"})
 	waitFor(t, "the socket to subscribe", func() bool { return rooms.Len(key) == 1 })
@@ -528,5 +528,40 @@ func TestAPublishThatFailsOnABrokerThatIsListeningOrHasNoReadinessIsNotErrBroker
 	var pe *realtime.PayloadError
 	if err := realtime.NewTopics[wsOut]("big.", bus, realtime.TopicsOptions[wsOut]{}).Publish("1", wsOut{Text: "too long"}); !errors.As(err, &pe) || errors.Is(err, realtime.ErrBrokerDown) {
 		t.Fatalf("a too large message is %v, want a *PayloadError that is not ErrBrokerDown", err)
+	}
+}
+
+// componentBroker is a Broker that is a Component: it has Ready and no Listening, as a broker
+// module does once it feeds /readyz through Manage.
+type componentBroker struct {
+	*bitetest.Broker
+	ready bool
+	err   error
+}
+
+func (c componentBroker) Ready() bool                                   { return c.ready }
+func (c componentBroker) Publish(context.Context, string, []byte) error { return c.err }
+
+func TestAPublishThatFailsOnABrokerThatIsNotReadyIsErrBrokerDownWhenItHasReadyAndNoListening(t *testing.T) {
+	cause := errors.New("connection refused")
+	down := componentBroker{Broker: bitetest.NewBroker(), err: cause}
+	if err := realtime.NewTopics[wsOut]("down.", down, realtime.TopicsOptions[wsOut]{}).Publish("1", wsOut{}); !errors.Is(err, realtime.ErrBrokerDown) || !errors.Is(err, cause) {
+		t.Fatalf("a failed Publish on a broker whose Ready is false is %v, want ErrBrokerDown wrapping the cause", err)
+	}
+	up := componentBroker{Broker: bitetest.NewBroker(), ready: true, err: cause}
+	if err := realtime.NewTopics[wsOut]("up.", up, realtime.TopicsOptions[wsOut]{}).Publish("1", wsOut{}); errors.Is(err, realtime.ErrBrokerDown) || !errors.Is(err, cause) {
+		t.Fatalf("a failed Publish on a broker whose Ready is true is %v, want the cause and not ErrBrokerDown", err)
+	}
+}
+
+func TestALocalBrokerGivenToManageIsAComponentThatIsReadyAtOnce(t *testing.T) {
+	app := bites.New()
+	broker := realtime.NewLocalBroker()
+	app.Manage(broker) // refused as a value with no facet if the LocalBroker had none
+	if !broker.Ready() {
+		t.Fatal("a LocalBroker has no connection to wait for, so it is ready from the start")
+	}
+	if err := app.Check(); err != nil {
+		t.Fatal(err)
 	}
 }

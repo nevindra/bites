@@ -175,7 +175,7 @@ func routeNotes(app *bites.App) {
 
 **What it tells you instead of a 404 later.** `URL` panics with a `*bites.LinkError` that names the route and the field when a path value is empty or has an empty segment in a `{rest...}`, when an element of a comma-separated list holds a comma, and for a type that is read with `UnmarshalText` and has no `MarshalText`. A `Route` nothing assigned is the zero value, and a route whose app was not checked yet is the same: both say so at the first call. The other sections of the value (a `Header`, a `Cookie`, a `Body`, a Provider's field) carry no URL and are not read. It cannot tell that a field you left unset, an `int64` id for instance, should not be 0.
 
-**A route that checks a signature has no plain URL.** A route given [`SignedBy`](../reference/security.md#signedby) answers 403 to a URL without one, so `URL` refuses it and `Signer.SignURL(route, in, expires)` writes the URL the route checks, for the route's own method, path and query; it is refused when the route is not `SignedBy`, or is `SignedBy` another Signer. `Sign` stays for a path no `Route` names: a mounted handler or a `Static` prefix. See [signed links](./security.md#signed-links).
+**A route that checks a signature has no plain URL.** A route behind [`SignedURL`](../reference/policies.md#signedurl) answers 401 to a URL without one, so `URL` refuses it and `Signer.SignURL(route, in, expires)` writes the URL the route checks, for the route's own method, path and query; it is refused when the route is not behind `SignedURL`, or is behind another Signer. A route that a token also opens, `AnyOf(SignedURL(s), token)`, has a plain URL as well. See [signed links](./security.md#signed-links).
 
 ## The order a request goes through
 

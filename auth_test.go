@@ -12,6 +12,10 @@ import (
 	"github.com/nevindra/bites/bitetest"
 )
 
+// Credentials (ADR 0054): BearerCredential, BasicCredential and APIKeyCredential are types a
+// Provider or a policy asks for, read and answered by the framework; the application's Provider
+// decides whether the credential is good.
+
 type Principal struct{ Name string }
 
 type WhoAmI struct{ P Principal }
@@ -20,7 +24,9 @@ func whoami(_ context.Context, in WhoAmI) (Principal, error) { return in.P, nil 
 
 const goodToken = "eyJhbGciOiJIUzI1NiJ9.e30.c2lnbmF0dXJl"
 
-func verifyToken(_ context.Context, token string) (Principal, error) {
+// userOfToken is the Provider of a Principal from a Bearer token: the application's own, which
+// decides what a token is worth and answers as it likes.
+func userOfToken(_ context.Context, token bites.BearerCredential) (Principal, error) {
 	switch token {
 	case goodToken:
 		return Principal{Name: "ada"}, nil
@@ -31,7 +37,7 @@ func verifyToken(_ context.Context, token string) (Principal, error) {
 	case "plain-401":
 		return Principal{}, bites.Unauthorized("session revoked")
 	}
-	return Principal{}, fmt.Errorf("token %s: unknown: %w", token, bites.ErrInvalidCredentials)
+	return Principal{}, bites.Unauthorized("the Bearer token is not valid")
 }
 
 func authApp(provide func(app *bites.App)) func(app *bites.App) {
@@ -49,8 +55,19 @@ func authReq(h ...string) bitetest.Request {
 	return r
 }
 
-func TestABearerTokenThatVerifiesFillsTheProvidedField(t *testing.T) {
-	srv := start(t, authApp(func(app *bites.App) { app.Provide(bites.BearerAuth(verifyToken)) }))
+// headerValues is every value of the header called name, by any case of the name.
+func headerValues(r bitetest.Response, name string) []string {
+	var out []string
+	for k, vs := range r.Header {
+		if strings.EqualFold(k, name) {
+			out = append(out, vs...)
+		}
+	}
+	return out
+}
+
+func TestABearerCredentialAProviderAsksForIsTheTokenOfAnyCaseOfTheScheme(t *testing.T) {
+	srv := start(t, authApp(func(app *bites.App) { app.Provide(userOfToken) }))
 	for _, scheme := range []string{"Bearer", "bearer", "BEARER"} {
 		r := srv.Do(authReq("Authorization", scheme+" "+goodToken))
 		if r.Status != 200 || r.Text() != `{"name":"ada"}` {
@@ -59,8 +76,8 @@ func TestABearerTokenThatVerifiesFillsTheProvidedField(t *testing.T) {
 	}
 }
 
-func TestARequestWithNoBearerTokenIsA401WithTheChallengeAndNoErrorCode(t *testing.T) {
-	srv := start(t, authApp(func(app *bites.App) { app.Provide(bites.BearerAuth(verifyToken)) }))
+func TestARequestWithNoBearerTokenIsA401WithTheChallenge(t *testing.T) {
+	srv := start(t, authApp(func(app *bites.App) { app.Provide(userOfToken) }))
 	for name, r := range map[string]bitetest.Request{
 		"no Authorization":       authReq(),
 		"another scheme":         authReq("Authorization", "Basic YWRhOnB3"),
@@ -74,7 +91,7 @@ func TestARequestWithNoBearerTokenIsA401WithTheChallengeAndNoErrorCode(t *testin
 }
 
 func TestAMalformedBearerTokenIsA400WithInvalidRequest(t *testing.T) {
-	srv := start(t, authApp(func(app *bites.App) { app.Provide(bites.BearerAuth(verifyToken)) }))
+	srv := start(t, authApp(func(app *bites.App) { app.Provide(userOfToken) }))
 	for _, v := range []string{"Bearer a b", "Bearer ab=cd", "Bearer =", "Bearer tok\"en"} {
 		r := srv.Do(authReq("Authorization", v))
 		if r.Status != 400 || r.Get("www-authenticate") != `Bearer realm="api", error="invalid_request"` {
@@ -89,19 +106,21 @@ func TestAMalformedBearerTokenIsA400WithInvalidRequest(t *testing.T) {
 	}
 }
 
-func TestABearerTokenVerifyRejectsIsA401WithInvalidTokenAndNeverTheVerifiersText(t *testing.T) {
-	srv := start(t, authApp(func(app *bites.App) {
-		app.Provide(bites.BearerAuth(verifyToken, bites.AuthOptions{Realm: "orders"}))
-	}))
+func TestAProvidersA401ForATokenThatIsNotGoodGetsTheInvalidTokenChallengeAndTheRealmOfTheOptions(t *testing.T) {
+	srv := startWith(t, authApp(func(app *bites.App) { app.Provide(userOfToken) }), func(o *bites.Options) { o.AuthRealm = "orders" })
 	r := srv.Do(authReq("Authorization", "Bearer expired.token"))
 	wantProblem(t, r, 401, `{"title":"Unauthorized","status":401,"detail":"the Bearer token is not valid"}`)
 	if r.Get("www-authenticate") != `Bearer realm="orders", error="invalid_token"` {
 		t.Fatalf("%v", r.Header)
 	}
+	r = srv.Do(authReq())
+	if r.Get("www-authenticate") != `Bearer realm="orders"` {
+		t.Fatalf("the challenge of an absent token: %v", r.Header)
+	}
 }
 
-func TestAStatusErrorFromVerifyIsTheAnswerAndA401OneGetsTheChallenge(t *testing.T) {
-	srv := start(t, authApp(func(app *bites.App) { app.Provide(bites.BearerAuth(verifyToken)) }))
+func TestAStatusErrorFromAProviderIsTheAnswerAndA401OneGetsTheChallenge(t *testing.T) {
+	srv := start(t, authApp(func(app *bites.App) { app.Provide(userOfToken) }))
 	r := srv.Do(authReq("Authorization", "Bearer no-scope"))
 	wantProblem(t, r, 403, `{"title":"Forbidden","status":403,"detail":"the token lacks the scope orders:write"}`)
 	if r.Get("www-authenticate") != "" {
@@ -113,8 +132,8 @@ func TestAStatusErrorFromVerifyIsTheAnswerAndA401OneGetsTheChallenge(t *testing.
 	}
 }
 
-func TestAVerifierThatFailsToVerifyIsA500AndNotA401(t *testing.T) {
-	srv := start(t, authApp(func(app *bites.App) { app.Provide(bites.BearerAuth(verifyToken)) }))
+func TestAProviderThatFailsToVerifyIsA500AndNotA401(t *testing.T) {
+	srv := start(t, authApp(func(app *bites.App) { app.Provide(userOfToken) }))
 	r := srv.Do(authReq("Authorization", "Bearer db-down"))
 	wantProblem(t, r, 500, `{"title":"Internal Server Error","status":500}`)
 }
@@ -123,12 +142,12 @@ func TestNoCredentialIsWrittenInTheLogOrInAnyAnswer(t *testing.T) {
 	const secret = "s3cr3tT0ken"
 	srv, lb := startLogged(t, func(app *bites.App) {
 		app.Use(bites.RequestID())
-		app.Provide(bites.BearerAuth(func(_ context.Context, token string) (Principal, error) {
-			if token == secret+"db" {
+		app.Provide(func(_ context.Context, token bites.BearerCredential) (Principal, error) {
+			if string(token) == secret+"db" {
 				return Principal{}, errors.New("lookup failed")
 			}
-			return Principal{}, bites.ErrInvalidCredentials
-		}))
+			return Principal{}, bites.Unauthorized("the Bearer token is not valid")
+		})
 		app.Public().Get("/me", whoami)
 	}, func(o *bites.Options) { o.Observers = append(o.Observers, bites.AccessLog()) })
 	var bodies strings.Builder
@@ -141,20 +160,20 @@ func TestNoCredentialIsWrittenInTheLogOrInAnyAnswer(t *testing.T) {
 	}
 }
 
-func TestBasicCredentialsAreDecodedAndGivenToVerify(t *testing.T) {
-	var gotUser, gotPass string
+func TestABasicCredentialIsDecodedAndGivenToTheProvider(t *testing.T) {
+	var got bites.BasicCredential
 	srv := start(t, authApp(func(app *bites.App) {
-		app.Provide(bites.BasicAuth(func(_ context.Context, user, pass string) (Principal, error) {
-			gotUser, gotPass = user, pass
-			if user == "ada" && pass == "pa:ss wörd" {
-				return Principal{Name: user}, nil
+		app.Provide(func(_ context.Context, c bites.BasicCredential) (Principal, error) {
+			got = c
+			if c.User == "ada" && c.Password == "pa:ss wörd" {
+				return Principal{Name: c.User}, nil
 			}
-			return Principal{}, bites.ErrInvalidCredentials
-		}))
+			return Principal{}, bites.Unauthorized("the credentials are not valid")
+		})
 	}))
 	basic := func(s string) string { return "basic " + base64.StdEncoding.EncodeToString([]byte(s)) }
 	if r := srv.Do(authReq("Authorization", basic("ada:pa:ss wörd"))); r.Status != 200 || r.Text() != `{"name":"ada"}` {
-		t.Fatalf("%d %s (user %q, password %q)", r.Status, r.Text(), gotUser, gotPass)
+		t.Fatalf("%d %s (credentials %+v)", r.Status, r.Text(), got)
 	}
 	r := srv.Do(authReq("Authorization", basic("ada:wrong")))
 	if r.Status != 401 || r.Get("www-authenticate") != `Basic realm="api", charset="UTF-8"` {
@@ -175,14 +194,20 @@ func TestBasicCredentialsAreDecodedAndGivenToVerify(t *testing.T) {
 	}
 }
 
-func TestAnAPIKeyIsReadFromItsOwnHeader(t *testing.T) {
-	verify := func(_ context.Context, key string) (Principal, error) {
+func TestAnAPIKeyCredentialIsReadFromTheHeaderOrTheCookieItsFieldNames(t *testing.T) {
+	verify := func(key bites.APIKeyCredential) (Principal, error) {
 		if key == "k_live_123" {
 			return Principal{Name: "svc"}, nil
 		}
-		return Principal{}, bites.ErrInvalidCredentials
+		return Principal{}, bites.Unauthorized("the key is not valid")
 	}
-	srv := start(t, authApp(func(app *bites.App) { app.Provide(bites.APIKeyAuth(verify)) }))
+	srv := start(t, authApp(func(app *bites.App) {
+		app.Provide(func(_ context.Context, d struct {
+			Key bites.APIKeyCredential `header:"X-API-Key"`
+		}) (Principal, error) {
+			return verify(d.Key)
+		})
+	}))
 	if r := srv.Do(authReq("x-api-key", "k_live_123")); r.Status != 200 || r.Text() != `{"name":"svc"}` {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
@@ -190,114 +215,30 @@ func TestAnAPIKeyIsReadFromItsOwnHeader(t *testing.T) {
 	if r.Status != 401 || r.Get("www-authenticate") != `APIKey realm="api", header="X-API-Key"` {
 		t.Fatalf("%d %v", r.Status, r.Header)
 	}
-	if r := srv.Do(authReq("X-API-Key", "nope")); r.Status != 401 {
-		t.Fatalf("%d", r.Status)
+	if r := srv.Do(authReq("X-API-Key", "nope")); r.Status != 401 || r.Get("www-authenticate") != `APIKey realm="api", header="X-API-Key"` {
+		t.Fatalf("a key that is not good: %d %v", r.Status, r.Header)
 	}
 	if r := srv.Do(authReq("X-API-Key", "a\x01b")); r.Status != 400 {
 		t.Fatalf("a key with a control character: %d", r.Status)
 	}
 
-	other := start(t, authApp(func(app *bites.App) {
-		app.Provide(bites.APIKeyAuth(verify, bites.AuthOptions{Header: "X-Service-Key"}))
+	cookie := start(t, authApp(func(app *bites.App) {
+		app.Provide(func(_ context.Context, d struct {
+			Key bites.APIKeyCredential `cookie:"sid"`
+		}) (Principal, error) {
+			return verify(d.Key)
+		})
 	}))
-	if r := other.Do(authReq("X-Service-Key", "k_live_123")); r.Status != 200 {
-		t.Fatalf("%d %s", r.Status, r.Text())
+	if r := cookie.Do(authReq("Cookie", "theme=dark; sid=k_live_123")); r.Status != 200 || r.Text() != `{"name":"svc"}` {
+		t.Fatalf("a key in a cookie: %d %s", r.Status, r.Text())
 	}
-	if r := other.Do(authReq("X-API-Key", "k_live_123")); r.Status != 401 || !strings.Contains(r.Get("www-authenticate"), `header="X-Service-Key"`) {
-		t.Fatalf("%d %v", r.Status, r.Header)
-	}
-}
-
-// Several credentials on one route, an optional credential, and a Provider the application wrote
-// (ADR 0069).
-
-func verifyKey(_ context.Context, key string) (Principal, error) {
-	if key == "k_live_123" {
-		return Principal{Name: "svc"}, nil
-	}
-	return Principal{}, bites.ErrInvalidCredentials
-}
-
-// headerValues is every value of the header called name, by any case of the name.
-func headerValues(r bitetest.Response, name string) []string {
-	var out []string
-	for k, vs := range r.Header {
-		if strings.EqualFold(k, name) {
-			out = append(out, vs...)
-		}
-	}
-	return out
-}
-
-func TestAnyAuthRunsTheFirstProviderWhoseCredentialTheRequestCarries(t *testing.T) {
-	srv := start(t, authApp(func(app *bites.App) {
-		app.Provide(bites.AnyAuth(bites.BearerAuth(verifyToken), bites.APIKeyAuth(verifyKey)))
-	}))
-	for name, c := range map[string]struct {
-		req  bitetest.Request
-		want string
-	}{
-		"a Bearer token":           {authReq("Authorization", "Bearer "+goodToken), `{"name":"ada"}`},
-		"an API key":               {authReq("X-API-Key", "k_live_123"), `{"name":"svc"}`},
-		"both, the first one wins": {authReq("Authorization", "Bearer "+goodToken, "X-API-Key", "k_live_123"), `{"name":"ada"}`},
-		"Basic, then an API key":   {authReq("Authorization", "Basic YWRhOnB3", "X-API-Key", "k_live_123"), `{"name":"svc"}`},
-	} {
-		if r := srv.Do(c.req); r.Status != 200 || r.Text() != c.want {
-			t.Errorf("%s: %d %s", name, r.Status, r.Text())
-		}
+	if r := cookie.Do(authReq("Cookie", "theme=dark")); r.Status != 401 {
+		t.Fatalf("no cookie: %d", r.Status)
 	}
 }
 
-func TestAProviderOfTheApplicationsRunsBearerAuthWithCallAndKeepsItsAnswers(t *testing.T) {
-	bearer := bites.BearerAuth(verifyToken)
-	calls := 0
-	srv := start(t, authApp(func(app *bites.App) {
-		app.Provide(bites.CustomAuth(bites.SecurityScheme{Type: "http", Scheme: "bearer"}, func(ctx context.Context, req bites.Request, deps struct{}) (Principal, error) {
-			calls++
-			return bearer.Call(ctx, req, deps)
-		}))
-	}))
-	if r := srv.Do(authReq("Authorization", "Bearer "+goodToken)); r.Status != 200 || r.Text() != `{"name":"ada"}` {
-		t.Errorf("a good token: %d %s", r.Status, r.Text())
-	}
-	if r := srv.Do(authReq()); r.Status != 401 || strings.Join(headerValues(r, "WWW-Authenticate"), " | ") != `Bearer realm="api"` {
-		t.Errorf("no token: %d %q %s", r.Status, headerValues(r, "WWW-Authenticate"), r.Text())
-	}
-	if calls != 2 {
-		t.Errorf("the application's Provider ran %d times for 2 requests", calls)
-	}
-}
-
-func TestAnyAuthWithNoCredentialIsA401WithTheChallengeOfEach(t *testing.T) {
-	srv := start(t, authApp(func(app *bites.App) {
-		app.Provide(bites.AnyAuth(bites.BearerAuth(verifyToken), bites.APIKeyAuth(verifyKey)))
-	}))
-	r := srv.Do(authReq())
-	got := headerValues(r, "WWW-Authenticate")
-	if r.Status != 401 || strings.Join(got, " | ") != `Bearer realm="api" | APIKey realm="api", header="X-API-Key"` {
-		t.Fatalf("%d %q %s", r.Status, got, r.Text())
-	}
-}
-
-func TestAnyAuthAnswersACredentialThatIsNotGoodWithItsOwnErrorAndTriesNoOther(t *testing.T) {
-	keys := 0
-	srv := start(t, authApp(func(app *bites.App) {
-		app.Provide(bites.AnyAuth(bites.BearerAuth(verifyToken), bites.APIKeyAuth(func(ctx context.Context, key string) (Principal, error) {
-			keys++
-			return verifyKey(ctx, key)
-		})))
-	}))
-	r := srv.Do(authReq("Authorization", "Bearer expired", "X-API-Key", "k_live_123"))
-	if r.Status != 401 || r.Get("www-authenticate") != `Bearer realm="api", error="invalid_token"` || keys != 0 {
-		t.Fatalf("%d %v, the key's verifier ran %d times", r.Status, r.Header, keys)
-	}
-	if r := srv.Do(authReq("Authorization", "Bearer a b")); r.Status != 400 {
-		t.Fatalf("a malformed token: %d", r.Status)
-	}
-	if r := srv.Do(authReq("X-API-Key", "nope")); r.Status != 401 || r.Get("www-authenticate") != `APIKey realm="api", header="X-API-Key"` {
-		t.Fatalf("a key that is not good: %d %v", r.Status, r.Header)
-	}
-}
+// An optional credential, a bundle that asks for several things, and the credential of a Provider
+// that is optional in an AnyOf (ADR 0069).
 
 type MaybeWho struct{ P bites.Opt[Principal] }
 
@@ -305,13 +246,13 @@ func maybeWho(_ context.Context, in MaybeWho) (Principal, error) {
 	return in.P.Or(Principal{Name: "anonymous"}), nil
 }
 
-func TestAnOptFieldOfAnAuthProviderIsAbsentWithNoCredentialAndFilledWithAGoodOne(t *testing.T) {
+func TestAnOptFieldOfAProvidedTypeIsAbsentWithNoCredentialAndFilledWithAGoodOne(t *testing.T) {
 	calls := 0
 	srv := start(t, func(app *bites.App) {
-		app.Provide(bites.BearerAuth(func(ctx context.Context, tok string) (Principal, error) {
+		app.Provide(func(ctx context.Context, tok bites.BearerCredential) (Principal, error) {
 			calls++
-			return verifyToken(ctx, tok)
-		}))
+			return userOfToken(ctx, tok)
+		})
 		app.Public().Get("/feed", maybeWho)
 	})
 	feed := func(h ...string) bitetest.Response {
@@ -320,7 +261,7 @@ func TestAnOptFieldOfAnAuthProviderIsAbsentWithNoCredentialAndFilledWithAGoodOne
 		return srv.Do(r)
 	}
 	if r := feed(); r.Status != 200 || r.Text() != `{"name":"anonymous"}` || calls != 0 {
-		t.Fatalf("no credential: %d %s, the verifier ran %d times", r.Status, r.Text(), calls)
+		t.Fatalf("no credential: %d %s, the Provider ran %d times", r.Status, r.Text(), calls)
 	}
 	if r := feed("Authorization", "Basic YWRhOnB3"); r.Status != 200 || r.Text() != `{"name":"anonymous"}` {
 		t.Fatalf("another scheme is no Bearer credential: %d %s", r.Status, r.Text())
@@ -332,7 +273,7 @@ func TestAnOptFieldOfAnAuthProviderIsAbsentWithNoCredentialAndFilledWithAGoodOne
 
 func TestAnOptFieldStillAnswersACredentialThatIsNotGoodWith401AndAMalformedOneWith400(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Provide(bites.BearerAuth(verifyToken))
+		app.Provide(userOfToken)
 		app.Public().Get("/feed", maybeWho)
 	})
 	r := authReq("Authorization", "Bearer expired")
@@ -349,10 +290,10 @@ func TestAnOptFieldStillAnswersACredentialThatIsNotGoodWith401AndAMalformedOneWi
 
 type Viewer struct{ Name string }
 
-func TestAProviderMayNeedTheCallerAsOptional(t *testing.T) {
+func TestAProviderMayNeedTheCallerAsOptionalAsAFieldOfItsBundle(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Provide(bites.BearerAuth(verifyToken))
-		app.Provide(func(_ context.Context, _ bites.Request, d struct{ P bites.Opt[Principal] }) (Viewer, error) {
+		app.Provide(userOfToken)
+		app.Provide(func(_ context.Context, d struct{ P bites.Opt[Principal] }) (Viewer, error) {
 			p, ok := d.P.Get()
 			if !ok {
 				return Viewer{Name: "guest"}, nil
@@ -373,82 +314,24 @@ func TestAProviderMayNeedTheCallerAsOptional(t *testing.T) {
 	}
 }
 
-func TestACustomAuthProviderRunsAsItIsAndInAnyAuthOnlyWhenItsCookieIsSent(t *testing.T) {
-	sessions := 0
-	fromCookie := func(_ context.Context, req bites.Request, _ struct{}) (Principal, error) {
-		sessions++
-		if strings.Contains(req.Header("Cookie"), "sid=good") {
-			return Principal{Name: "browser"}, nil
-		}
-		return Principal{}, bites.Unauthorized("no session")
-	}
-	cookie := bites.SecurityScheme{Type: "apiKey", In: "cookie", Name: "sid"}
-	srv := start(t, authApp(func(app *bites.App) {
-		app.Provide(bites.AnyAuth(bites.BearerAuth(verifyToken), bites.CustomAuth(cookie, fromCookie)))
-	}))
-	if r := srv.Do(authReq("Cookie", "theme=dark; sid=good")); r.Status != 200 || r.Text() != `{"name":"browser"}` {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
-	before := sessions
-	if r := srv.Do(authReq("Cookie", "theme=dark", "Authorization", "Bearer "+goodToken)); r.Status != 200 || r.Text() != `{"name":"ada"}` || sessions != before {
-		t.Fatalf("%d %s, the session Provider ran %d more times", r.Status, r.Text(), sessions-before)
-	}
-	alone := start(t, authApp(func(app *bites.App) { app.Provide(bites.CustomAuth(cookie, fromCookie)) }))
-	if r := alone.Do(authReq()); r.Status != 401 || !strings.Contains(r.Text(), "no session") {
-		t.Fatalf("CustomAuth alone runs the Provider as it is: %d %s", r.Status, r.Text())
-	}
-}
-
-// accounts is a service whose methods verify a token and read a session cookie, given to the
-// auth constructors as method values.
-type accounts struct {
-	calls int
-}
-
-func (a *accounts) Verify(ctx context.Context, token string) (Principal, error) {
-	a.calls++
-	return verifyToken(ctx, token)
-}
-
-func (a *accounts) FromCookie(_ context.Context, req bites.Request, _ struct{}) (Principal, error) {
-	a.calls++
-	if strings.Contains(req.Header("Cookie"), "sid=good") {
-		return Principal{Name: "browser"}, nil
-	}
-	return Principal{}, bites.Unauthorized("no session")
-}
-
-func TestTheAuthConstructorsTakeMethodValuesAndTheDocumentStillNamesEachScheme(t *testing.T) {
-	acc := &accounts{}
-	cookie := bites.SecurityScheme{Type: "apiKey", In: "cookie", Name: "sid"}
+func TestAProviderOfTheApplicationsThatWrapsErrNoCredentialIsAbsentForAnOptField(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Provide(bites.AnyAuth(bites.BearerAuth(acc.Verify), bites.CustomAuth(cookie, acc.FromCookie)))
-		app.Public().Get("/me", whoami)
+		app.Provide(func(_ context.Context, req bites.Request) (Principal, error) {
+			if !strings.Contains(req.Header("Cookie"), "sid=good") {
+				return Principal{}, fmt.Errorf("%w: %w", bites.ErrNoCredential, bites.Unauthorized("sign in first"))
+			}
+			return Principal{Name: "browser"}, nil
+		})
 		app.Public().Get("/feed", maybeWho)
+		app.Public().Get("/me", whoami)
 	})
-	if acc.calls != 0 {
-		t.Fatalf("a method was called %d times at Registration", acc.calls)
+	feed := authReq()
+	feed.Target = "/feed"
+	if r := srv.Do(feed); r.Status != 200 || r.Text() != `{"name":"anonymous"}` {
+		t.Fatalf("an Opt of a Provider that finds no credential: %d %s", r.Status, r.Text())
 	}
-	if r := srv.Do(authReq("Authorization", "Bearer "+goodToken)); r.Status != 200 || r.Text() != `{"name":"ada"}` {
-		t.Fatalf("a Bearer token: %d %s", r.Status, r.Text())
-	}
-	if r := srv.Do(authReq("Cookie", "sid=good")); r.Status != 200 || r.Text() != `{"name":"browser"}` {
-		t.Fatalf("a session cookie: %d %s", r.Status, r.Text())
-	}
-	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/feed"}); r.Status != 200 || r.Text() != `{"name":"anonymous"}` {
-		t.Fatalf("an Opt field with no credential: %d %s", r.Status, r.Text())
-	}
-	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/openapi.json"}); !strings.Contains(r.Text(), `"security":[{"bearerAuth":[]},{"cookieAuth.sid":[]}]`) {
-		t.Fatalf("the document: %s", r.Text())
-	}
-}
-
-func TestAMethodValueOfTheShapeOfAnAuthProviderIsNeverCalledAtRegistration(t *testing.T) {
-	acc := &accounts{}
-	srv := start(t, authApp(func(app *bites.App) { app.Provide(acc.FromCookie) }))
-	if acc.calls != 0 {
-		t.Fatalf("the application's method was called %d times at Registration", acc.calls)
+	if r := srv.Do(authReq()); r.Status != 401 || !strings.Contains(r.Text(), "sign in first") {
+		t.Fatalf("a required one answers the 401: %d %s", r.Status, r.Text())
 	}
 	if r := srv.Do(authReq("Cookie", "sid=good")); r.Status != 200 || r.Text() != `{"name":"browser"}` {
 		t.Fatalf("%d %s", r.Status, r.Text())
@@ -460,11 +343,11 @@ type revokedError struct{}
 func (revokedError) Error() string                 { return "session store: row 7 revoked" }
 func (revokedError) HTTPError() *bites.StatusError { return bites.Unauthorized("session revoked") }
 
-func TestAVerifyErrorTypeThatSaysItsStatusIsTheAnswerAndA401OneGetsTheChallenge(t *testing.T) {
+func TestAProviderErrorTypeThatSaysItsStatusIsTheAnswerAndA401OneGetsTheChallenge(t *testing.T) {
 	srv := start(t, authApp(func(app *bites.App) {
-		app.Provide(bites.BearerAuth(func(context.Context, string) (Principal, error) {
+		app.Provide(func(context.Context, bites.BearerCredential) (Principal, error) {
 			return Principal{}, fmt.Errorf("verify: %w", revokedError{})
-		}))
+		})
 	}))
 	r := srv.Do(authReq("Authorization", "Bearer x.y.z"))
 	wantProblem(t, r, 401, `{"title":"Unauthorized","status":401,"detail":"session revoked"}`)
@@ -485,14 +368,13 @@ type TenantFirst struct {
 func TestTheCredentialIsCheckedBeforeAnyOtherProviderWhateverTheFieldOrder(t *testing.T) {
 	tenantRan := false
 	srv := start(t, func(app *bites.App) {
-		app.Provide(func(_ context.Context, req bites.Request, _ struct{}) (tenantID, error) {
+		app.Provide(func(_ context.Context, d struct {
+			Tenant string `header:"X-Tenant"`
+		}) (tenantID, error) {
 			tenantRan = true
-			if req.Header("X-Tenant") == "" {
-				return tenantID{}, bites.InvalidAt("header.X-Tenant", "is required")
-			}
-			return tenantID{ID: req.Header("X-Tenant")}, nil
+			return tenantID{ID: d.Tenant}, nil
 		})
-		app.Provide(bites.BearerAuth(verifyToken))
+		app.Provide(userOfToken)
 		app.Public().Get("/me", func(_ context.Context, in TenantFirst) (Principal, error) { return in.P, nil })
 	})
 	if r := srv.Do(authReq()); r.Status != 401 || tenantRan {
@@ -503,80 +385,61 @@ func TestTheCredentialIsCheckedBeforeAnyOtherProviderWhateverTheFieldOrder(t *te
 	}
 }
 
-// ownToken is what a Recognise of these tests calls the app's own: the prefix its tokens carry.
-func ownToken(token string) bool { return strings.HasPrefix(token, "bts_") }
+// The credentials a route asks for are in the API document, with their 401 (ADR 0069).
 
-func verifyOwn(_ context.Context, token string) (Principal, error) {
-	if token == "bts_ada" {
-		return Principal{Name: "ada"}, nil
-	}
-	return Principal{}, fmt.Errorf("token: unknown: %w", bites.ErrInvalidCredentials)
-}
-
-func TestAnOptOfABearerThatRecognisesLeavesAForeignTokenAnonymousAndStillAnswersItsOwnBadOneWith401(t *testing.T) {
-	calls := 0
-	srv := start(t, func(app *bites.App) {
-		app.Provide(bites.BearerAuth(func(ctx context.Context, tok string) (Principal, error) {
-			calls++
-			return verifyOwn(ctx, tok)
-		}, bites.AuthOptions{Recognise: ownToken}))
+func TestTheDocumentNamesTheSchemeOfEachCredentialARouteAsksFor(t *testing.T) {
+	doc := docOf(t, func(app *bites.App) {
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Provide(userOfToken)
+		app.Provide(func(_ context.Context, d struct {
+			Key bites.APIKeyCredential `cookie:"sid"`
+		}) (Viewer, error) {
+			return Viewer{}, nil
+		})
+		app.Public().Get("/me", whoami)
 		app.Public().Get("/feed", maybeWho)
+		app.Public().Get("/v", func(_ context.Context, in struct{ V Viewer }) (Viewer, error) { return in.V, nil })
 	})
-	feed := func(h ...string) bitetest.Response {
-		r := authReq(h...)
-		r.Target = "/feed"
-		return srv.Do(r)
+	for path, want := range map[string]string{
+		"/me":   `[{"bearerAuth":[]}]`,
+		"/feed": `[{"bearerAuth":[]},{}]`,
+		"/v":    `[{"cookieAuth.sid":[]}]`,
+	} {
+		if got := jsonOf(dig(doc, "paths", path, "get", "security")); got != want {
+			t.Errorf("%s: security %s, want %s", path, got, want)
+		}
+		if jsonOf(dig(doc, "paths", path, "get", "responses", "401")) != `{"$ref":"#/components/responses/Unauthorized"}` {
+			t.Errorf("%s states no 401", path)
+		}
 	}
-	if r := feed("Authorization", "Bearer "+goodToken); r.Status != 200 || r.Text() != `{"name":"anonymous"}` || calls != 0 {
-		t.Fatalf("a proxy's token: %d %s, the verifier ran %d times; want anonymous and no verify", r.Status, r.Text(), calls)
-	}
-	if r := feed("Authorization", "Bearer bts_ada"); r.Status != 200 || r.Text() != `{"name":"ada"}` {
-		t.Fatalf("the app's own token: %d %s", r.Status, r.Text())
-	}
-	if r := feed("Authorization", "Bearer bts_expired"); r.Status != 401 || r.Get("www-authenticate") != `Bearer realm="api", error="invalid_token"` {
-		t.Fatalf("the app's own token that is not good is still a 401: %d %v", r.Status, r.Header)
-	}
-}
-
-func TestABearerThatRecognisesAnswersAForeignTokenAsMissingWithoutVerifyingIt(t *testing.T) {
-	calls := 0
-	srv := start(t, authApp(func(app *bites.App) {
-		app.Provide(bites.BearerAuth(func(ctx context.Context, tok string) (Principal, error) {
-			calls++
-			return verifyOwn(ctx, tok)
-		}, bites.AuthOptions{Recognise: ownToken}))
-	}))
-	r := srv.Do(authReq("Authorization", "Bearer "+goodToken))
-	if r.Status != 401 || r.Get("www-authenticate") != `Bearer realm="api"` || calls != 0 {
-		t.Fatalf("a foreign token on a required Bearer: %d %v, verify ran %d times; want the plain challenge", r.Status, r.Header, calls)
-	}
-	if !strings.Contains(r.Text(), "not one it recognises") {
-		t.Fatalf("the 401 does not say why: %s", r.Text())
-	}
-	if r := srv.Do(authReq("Authorization", "Bearer bts_ada")); r.Status != 200 {
-		t.Fatalf("the app's own token: %d", r.Status)
+	if got := jsonOf(dig(doc, "components", "securitySchemes", "bearerAuth")); got != `{"scheme":"bearer","type":"http"}` {
+		t.Errorf("the bearer scheme: %s", got)
 	}
 }
 
-func TestAnyAuthSkipsABearerThatDoesNotRecogniseTheTokenAndUsesTheNextCredential(t *testing.T) {
-	srv := start(t, authApp(func(app *bites.App) {
-		app.Provide(bites.AnyAuth(bites.BearerAuth(verifyOwn, bites.AuthOptions{Recognise: ownToken}), bites.APIKeyAuth(verifyKey)))
-	}))
-	r := srv.Do(authReq("Authorization", "Bearer "+goodToken, "X-API-Key", "k_live_123"))
-	if r.Status != 200 {
-		t.Fatalf("a proxy's token beside a good key: %d %s", r.Status, r.Text())
+func TestAnAuthRealmOfTheOptionsIsTheRealmOfEveryChallengeAndTheDocumentsTitleIsTheFallback(t *testing.T) {
+	titled := start(t, func(app *bites.App) {
+		app.Provide(userOfToken)
+		app.Public().Get("/me", whoami)
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Orders", Version: "1"})
+	})
+	if r := titled.Do(authReq()); r.Get("www-authenticate") != `Bearer realm="Orders"` {
+		t.Fatalf("the title of the API document is the realm: %v", r.Header)
 	}
-	if r := srv.Do(authReq("Authorization", "Bearer bts_ada")); r.Status != 200 || r.Text() != `{"name":"ada"}` {
-		t.Fatalf("the app's own token: %d %s", r.Status, r.Text())
+	given := startWith(t, func(app *bites.App) {
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Orders", Version: "1"})
+		app.Provide(userOfToken)
+		app.Public().Get("/me", whoami)
+	}, func(o *bites.Options) { o.AuthRealm = "shop" })
+	if r := given.Do(authReq()); r.Get("www-authenticate") != `Bearer realm="shop"` {
+		t.Fatalf("AuthRealm wins over the title: %v", r.Header)
 	}
 }
 
-func TestARecogniseOfABearerIsNotInTheAPIDocumentAndABearerSentTwiceIsStillA400(t *testing.T) {
-	srv := start(t, authApp(func(app *bites.App) {
-		app.Provide(bites.BearerAuth(verifyOwn, bites.AuthOptions{Recognise: func(string) bool { return false }}))
-	}))
-	r := srv.Do(authReq("Authorization", "Bearer a", "Authorization", "Bearer b"))
-	if r.Status != 400 {
-		t.Fatalf("two Authorization headers: %d", r.Status)
+func TestAnAuthRealmAQuotedStringCannotCarryIsRefusedInNewNamingTheField(t *testing.T) {
+	got := recoverMessage(func() { bites.New(bites.Options{AuthRealm: `my "api"`}) })
+	want := `Options.AuthRealm: the realm "my "api"" has a character a quoted realm cannot carry: use printable ASCII without a double quote or a backslash`
+	if !strings.HasPrefix(got, want) || !strings.Contains(got, "registered at auth_test.go:") {
+		t.Fatalf("recovered %q, want %q and the line", got, want)
 	}
 }

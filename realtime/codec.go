@@ -11,6 +11,7 @@ import (
 	"sync"
 	"unsafe"
 
+	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/internal/jsoncodec"
 	"github.com/nevindra/bites/internal/realtimehook"
 	"github.com/nevindra/bites/internal/wire"
@@ -88,7 +89,7 @@ func publishThrough(broker Broker, name string, max int, enc *jsoncodec.Encoder,
 			return pe // the broker's own limit, said as it is, with nothing around it to read past
 		}
 		if !errors.Is(err, ErrBrokerDown) && !errors.Is(err, ErrBrokerClosed) {
-			if r, ok := broker.(BrokerReadiness); ok && !r.Listening() {
+			if !brokerLive(broker) {
 				// A Broker that does not say so is found down by the capability it has.
 				err = fmt.Errorf("%w: the broker is not listening: %w", ErrBrokerDown, err)
 			}
@@ -96,6 +97,18 @@ func publishThrough(broker Broker, name string, max int, enc *jsoncodec.Encoder,
 		return fmt.Errorf("realtime: %q: publish through the broker: %w", name, err)
 	}
 	return nil
+}
+
+// brokerLive reports whether broker can deliver now: its Listening, or its Ready when it has no
+// Listening, and true for a Broker that has neither, which has no connection to lose.
+func brokerLive(broker Broker) bool {
+	switch b := broker.(type) {
+	case BrokerReadiness:
+		return b.Listening()
+	case bites.Readier:
+		return b.Ready()
+	}
+	return true
 }
 
 // refuse panics with the *bites.RegistrationError of a constructor of this package: label, the

@@ -55,7 +55,7 @@ func BenchmarkHotPaths(b *testing.B) {
 		}},
 		{"POST_requestid", post(target, typedBody), func(a *App) { a.Use(RequestID()); a.Public().Post("/users/{id}", budgetHandler) }},
 		{"POST_cors", postWith(target, origin, typedBody), func(a *App) { a.Use(cors); a.Public().Post("/users/{id}", budgetHandler) }},
-		{"POST_timeout", post(target, typedBody), func(a *App) { a.Use(Timeout(time.Second)); a.Public().Post("/users/{id}", budgetHandler) }},
+		{"POST_timeout", post(target, typedBody), func(a *App) { a.Public().Post("/users/{id}", budgetHandler, Timeout(time.Second)) }},
 		{"POST_accesslog_text", post(target, typedBody), func(a *App) {
 			WithObserver(AccessLog(AccessLogOptions{Logger: text}))(a)
 			a.Public().Post("/users/{id}", budgetHandler)
@@ -66,8 +66,8 @@ func BenchmarkHotPaths(b *testing.B) {
 		}},
 		{"POST_all_four", postWith(target, origin+"X-Request-ID: abc\r\n", typedBody), func(a *App) {
 			WithObserver(AccessLog(AccessLogOptions{Logger: jsonLog}))(a)
-			a.Use(RequestID(), cors, Timeout(time.Second))
-			a.Public().Post("/users/{id}", budgetHandler)
+			a.Use(RequestID(), cors)
+			a.Public().Post("/users/{id}", budgetHandler, Timeout(time.Second))
 		}},
 	} {
 		b.Run(v.name, func(b *testing.B) {

@@ -234,7 +234,7 @@ func TestATimeoutOutsideTheLimiterTakesAWaitingRequestOutOfTheBacklog(t *testing
 	rig := newLimiterRig()
 	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 1, MaxWait: 30 * time.Second})
 	srv := startWith(t, func(app *bites.App) {
-		app.Public().Get("/r", rig.handler, bites.Use(bites.Timeout(time.Second), lim))
+		app.Public().Get("/r", rig.handler, bites.Timeout(time.Second), bites.Use(lim))
 	}, func(o *bites.Options) { o.Clock = clk })
 	running := doAsync(srv, req("GET", "/r"))
 	<-rig.entered

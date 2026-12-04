@@ -336,7 +336,7 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 				_, inQuery = p.query.byName[name]
 			}
 			if inQuery || slices.Contains(c.provQueryKeys, name) {
-				return nil, refusalf("%s: the route is given SignedBy, whose URL carries a query parameter %q of its own, and a query field or a Provider also reads %q: rename that parameter, since the two would be one", c.inName, name, name)
+				return nil, refusalf("%s: the route is behind SignedURL, whose URL carries a query parameter %q of its own, and a query field or a Provider also reads %q: rename that parameter, since the two would be one", c.inName, name, name)
 			}
 		}
 	}

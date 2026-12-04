@@ -191,10 +191,10 @@ type OK[T any] struct {
 
 // Created is a 201 with a JSON body and the Location of what was made, which is required: a
 // Created with an empty Location is a logged 500 naming the route, and the API document states
-// the header as required on every route that may answer one (ADR 0013). Build it with CreatedAt,
-// which writes the Location from the typed Route of the record:
+// the header as required on every route that may answer one (ADR 0013). Build the Location with
+// Route.URL, from the typed Route of the record, so it cannot drift from the pattern:
 //
-//	return bites.CreatedAt(h.show, n, func(in *GetNote) { in.Path.ID = n.ID }), nil
+//	return bites.Created[Note]{Body: n, Location: h.show.URL(NoteID{ID: n.ID})}, nil
 //
 // A PUT that creates the record at its own URL gives that URL. ETag, when not zero, is sent in the
 // ETag header, never with a 304, since a 201 is the answer to a write.
@@ -210,26 +210,6 @@ type Created[T any] struct {
 	Header Header
 	// Cookies are the cookies the response sets.
 	Cookies []SetCookie
-
-	link error // why CreatedAt could not build Location, logged as the 500
-}
-
-// CreatedAt is a Created whose Location is the URL of route for the values fill sets, as
-// Route.URL builds it (ADR 0107): the URL of the record just made comes from the route that serves
-// it, never from a string written by hand, so it cannot drift from the pattern.
-//
-//	return bites.CreatedAt(h.show, n, func(in *GetNote) { in.Path.ID = n.ID }), nil
-//
-// A URL that cannot be built (the zero Route, a fill that leaves a path parameter empty, a route
-// checked by SignedBy) is not a panic in the handler: the answer is a logged 500 carrying the
-// *LinkError, which names the route and the field. Set ETag, Header and Cookies on the result.
-func CreatedAt[T, In any](route Route[In], body T, fill func(*In)) Created[T] {
-	var in In
-	if fill != nil {
-		fill(&in)
-	}
-	loc, err := route.tryURL(in)
-	return Created[T]{Body: body, Location: loc, link: err}
 }
 
 // Accepted is a 202 with a JSON body: the work was taken and is not done. Location, when not

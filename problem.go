@@ -3,9 +3,9 @@ package bites
 import (
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
+	"fmt"
 	"math"
 	"reflect"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -23,7 +23,7 @@ const maxErrors = 20
 // StatusError is an error that carries its own HTTP status (ADR 0049). A handler returns one,
 // directly or wrapped with %w, and the answer has that status and this message:
 //
-//	return User{}, fmt.Errorf("load user: %w", bites.NotFound("no such user"))
+//	return User{}, fmt.Errorf("load user: %w", bites.NotFound("no user with id %d", id))
 //
 // The outer text ("load user") never reaches the client; only Message does. Any other error is a
 // 500 with no message. The framework maps no driver's errors: turning pgx.ErrNoRows into a 404
@@ -33,8 +33,8 @@ type StatusError struct {
 	Status int
 	// Message is the detail of the answer, and the only text of the error the client sees.
 	Message string
-	members map[string]any
-	typed   any // WithMembers: a struct whose fields are members, written by the response codec
+	code    string // WithCode: the machine-readable code, written as the problem's "code" member
+	typed   any    // WithMembers: a struct whose fields are members, written by the response codec
 	headers []headerPair
 }
 
@@ -45,19 +45,20 @@ func (e *StatusError) Error() string {
 	return e.Message
 }
 
-// With returns a copy that also carries one problem+json member, such as a machine-readable code
-// (ADR 0049): With("code", "duplicate"). The value is written by the response codec, so a struct
-// in it has its wire names and an Opt is left out when empty, as in any answer. The members
-// title, status, detail and request_id belong to the framework: one of those names is left out
-// and logged. The API document does not know a member given here; members that a client reads
-// are given as a struct with WithMembers and stated with ErrorStatus.
-func (e *StatusError) With(name string, value any) *StatusError {
+// WithCode returns a copy that also carries a machine-readable code, written as the problem+json
+// member "code" (ADR 0088): the string a client branches on, where Message is the text a person
+// reads. Give it a stable snake_case name that says what happened, not a number:
+//
+//	return bites.Conflict("order %d is already paid", id).WithCode("order_paid")
+//
+// Every route's problem schema in the API document states the member, so a client's generator
+// knows it. An empty code sends none. A second call replaces the first. The code is a plain
+// string; an error that sends more data a client reads states a struct with WithMembers and
+// ErrorStatus[T] (a field of that struct written as "code" is left out and logged, as the code
+// belongs to this method).
+func (e *StatusError) WithCode(code string) *StatusError {
 	c := *e
-	c.members = make(map[string]any, len(e.members)+1)
-	for k, v := range e.members {
-		c.members[k] = v
-	}
-	c.members[name] = value
+	c.code = code
 	return &c
 }
 
@@ -74,8 +75,7 @@ func (e *StatusError) With(name string, value any) *StatusError {
 // status, detail, instance, errors, truncated, request_id) is refused by ErrorStatus[T] at
 // Registration. An error carries one T: a second call replaces the first. A route that returns
 // members for a status without stating ErrorStatus[T](status) still sends them, and logs a warning
-// that the document does not describe them. A member given with With under a name T has is left
-// out and logged.
+// that the document does not describe them.
 func WithMembers[T any](e *StatusError, members T) *StatusError {
 	c := *e
 	c.typed = members
@@ -98,11 +98,11 @@ func (e *StatusError) WithHeader(name, value string) *StatusError {
 // so a handler returns it, wrapped or not, without converting it (ADR 0049):
 //
 //	func (e *NotFoundError) HTTPError() *bites.StatusError {
-//		return bites.NotFound(e.What + " does not exist")
+//		return bites.NotFound("%s does not exist", e.What)
 //	}
 //
-// The method returns the whole answer, so a status, a detail, members (With, WithMembers) and
-// headers (WithHeader) are all available, and one added later is not a break for an implementer.
+// The method returns the whole answer, so a status, a detail, a code (WithCode), members
+// (WithMembers) and headers (WithHeader) are all available, and one added later is not a break for an implementer.
 // It is found through the same walk of the error chain as a StatusError, and the nearer of the
 // two wins. Build the value with NewError or a named constructor (NotFound, Conflict). A nil
 // return means this error has no answer of its own: the walk goes on to the error it wraps. The
@@ -166,81 +166,115 @@ func (a *App) mapError(err error) (se *StatusError) {
 }
 
 // NewError returns a StatusError for status, which should be 400 or above; any other status is
-// answered as a 500 and logged, because it can only be a mistake.
-func NewError(status int, message string) *StatusError {
-	return &StatusError{Status: status, Message: message}
+// answered as a 500 and logged, because it can only be a mistake. The message is format formatted
+// with args as fmt.Sprintf does, and the client reads it as the problem's detail; with no args it
+// is format as written, so a message that holds a percent sign needs no doubling. go vet checks
+// the call as it does fmt.Errorf:
+//
+//	return bites.NewError(418, "the pot %q is a teapot", name)
+func NewError(status int, format string, args ...any) *StatusError {
+	return &StatusError{Status: status, Message: sprintf(format, args...)}
 }
 
-// BadRequest is a 400 for a mistake the Input's types could not catch.
-func BadRequest(message string) *StatusError { return NewError(400, message) }
+// sprintf is the message of a constructor: format as written when there are no arguments, else
+// fmt.Sprintf. Each constructor forwards its own format and args to NewError, so go vet treats
+// every one as a printf wrapper.
+func sprintf(format string, args ...any) string {
+	if len(args) == 0 {
+		return format
+	}
+	return fmt.Sprintf(format, args...)
+}
 
-// Unauthorized is a 401.
-func Unauthorized(message string) *StatusError { return NewError(401, message) }
+// BadRequest is a 400 for a mistake the Input's types could not catch. The message is format
+// formatted with args as fmt.Sprintf does, as in every constructor below.
+func BadRequest(format string, args ...any) *StatusError { return NewError(400, format, args...) }
+
+// Unauthorized is a 401. A route's Provider that refuses with it sends the challenge its Policy
+// names; the message is the detail.
+func Unauthorized(format string, args ...any) *StatusError { return NewError(401, format, args...) }
 
 // Forbidden is a 403.
-func Forbidden(message string) *StatusError { return NewError(403, message) }
+func Forbidden(format string, args ...any) *StatusError { return NewError(403, format, args...) }
 
-// NotFound is a 404.
-func NotFound(message string) *StatusError { return NewError(404, message) }
+// NotFound is a 404: the message is the detail the client reads, formatted as fmt.Sprintf does,
+// so the line that finds nothing says which one:
+//
+//	return Note{}, bites.NotFound("no note with id %d", in.ID)
+func NotFound(format string, args ...any) *StatusError { return NewError(404, format, args...) }
 
 // Gone is a 410: the resource was here and is not any more, and will not come back at this
 // address. Use it for a one-time or expiring link that was used up or ran out (an invitation, a
 // password reset, a magic link, a download link), so a client stops retrying and asks for a new
 // one. Use NotFound when the address may simply be wrong, or the resource may never have existed.
-func Gone(message string) *StatusError { return NewError(410, message) }
+func Gone(format string, args ...any) *StatusError { return NewError(410, format, args...) }
 
 // Conflict is a 409.
-func Conflict(message string) *StatusError { return NewError(409, message) }
+func Conflict(format string, args ...any) *StatusError { return NewError(409, format, args...) }
 
 // PreconditionFailed is a 412: a condition the request sent, such as If-Match with the version
 // the client last read, does not hold for the resource now (RFC 9110 section 15.5.13). A handler
 // that compares the version itself returns it, so the client reads the resource again instead of
 // overwriting a change it has not seen.
-func PreconditionFailed(message string) *StatusError { return NewError(412, message) }
+func PreconditionFailed(format string, args ...any) *StatusError {
+	return NewError(412, format, args...)
+}
 
 // PreconditionRequired is a 428: the route changes a resource only when the request says which
 // version it read, and this one sent no If-Match (RFC 6585 section 3). Return it when the header
 // is missing and PreconditionFailed when it names an old version; the message says what to send.
-func PreconditionRequired(message string) *StatusError { return NewError(428, message) }
+func PreconditionRequired(format string, args ...any) *StatusError {
+	return NewError(428, format, args...)
+}
 
 // UnprocessableEntity is a 422, for an application that wants it; the framework itself answers
 // every input mistake with 400 (ADR 0012).
-func UnprocessableEntity(message string) *StatusError { return NewError(422, message) }
+func UnprocessableEntity(format string, args ...any) *StatusError {
+	return NewError(422, format, args...)
+}
 
 // TooManyRequests is a 429.
-func TooManyRequests(message string) *StatusError { return NewError(429, message) }
+func TooManyRequests(format string, args ...any) *StatusError { return NewError(429, format, args...) }
 
 // ServiceUnavailable is a 503.
-func ServiceUnavailable(message string) *StatusError { return NewError(503, message) }
+func ServiceUnavailable(format string, args ...any) *StatusError {
+	return NewError(503, format, args...)
+}
 
 // MethodNotAllowed is a 405, for a handler that decides by the resource's state that the method
 // does not apply to it. A path with no route for the method is answered by the framework, with
 // the Allow header.
-func MethodNotAllowed(message string) *StatusError { return NewError(405, message) }
+func MethodNotAllowed(format string, args ...any) *StatusError {
+	return NewError(405, format, args...)
+}
 
 // RequestTimeout is a 408: the client took too long to send what the handler waited for.
-func RequestTimeout(message string) *StatusError { return NewError(408, message) }
+func RequestTimeout(format string, args ...any) *StatusError { return NewError(408, format, args...) }
 
 // PayloadTooLarge is a 413, for a size the handler checks after decoding (a decoded image, a
 // count). The framework answers a body over its limit itself.
-func PayloadTooLarge(message string) *StatusError { return NewError(413, message) }
+func PayloadTooLarge(format string, args ...any) *StatusError { return NewError(413, format, args...) }
 
 // UnsupportedMediaType is a 415, for a content the handler checks after decoding. The framework
 // answers a Content-Type the route does not take itself.
-func UnsupportedMediaType(message string) *StatusError { return NewError(415, message) }
+func UnsupportedMediaType(format string, args ...any) *StatusError {
+	return NewError(415, format, args...)
+}
 
 // InternalServerError is a 500 whose message the client reads, as written. An error that is not a
 // StatusError is a 500 with no message, which is almost always what you want.
-func InternalServerError(message string) *StatusError { return NewError(500, message) }
+func InternalServerError(format string, args ...any) *StatusError {
+	return NewError(500, format, args...)
+}
 
 // NotImplemented is a 501: the route is declared and the application does not do this yet.
-func NotImplemented(message string) *StatusError { return NewError(501, message) }
+func NotImplemented(format string, args ...any) *StatusError { return NewError(501, format, args...) }
 
 // BadGateway is a 502: a service this one called answered with something unusable.
-func BadGateway(message string) *StatusError { return NewError(502, message) }
+func BadGateway(format string, args ...any) *StatusError { return NewError(502, format, args...) }
 
 // GatewayTimeout is a 504: a service this one called did not answer in time.
-func GatewayTimeout(message string) *StatusError { return NewError(504, message) }
+func GatewayTimeout(format string, args ...any) *StatusError { return NewError(504, format, args...) }
 
 // problem writes the answer of status as problem+json: title and status always, a detail when
 // there is one (ADR 0012). It is the one place an error answer is built, so 404, 405, 413, 415,
@@ -376,24 +410,12 @@ func (a *App) statusAnswer(ex *engine.Exchange, se *StatusError) {
 	if se.typed != nil {
 		taken = a.appendTyped(b, se)
 	}
-	for _, k := range slices.Sorted(mapKeys(se.members)) {
-		switch k {
-		case "title", "status", "detail", "request_id":
-			a.log.Warn("bites: a status error member was left out: its name belongs to the problem body", "member", k, "status", status)
-			continue
-		}
-		if _, ok := taken[k]; ok {
-			a.log.Warn("bites: a status error member was left out: the type given to WithMembers has a field of this name", "member", k, "status", status)
-			continue
-		}
-		before := len(*b)
-		*b = append(*b, ',')
-		*b = appendQuoted(*b, k)
-		*b = append(*b, ':')
-		var err error
-		if *b, err = a.appendMember(*b, se.members[k]); err != nil {
-			*b = (*b)[:before]
-			a.log.Warn("bites: a status error member could not be encoded", "member", k, "err", err)
+	if se.code != "" {
+		if _, ok := taken["code"]; ok {
+			a.log.Warn("bites: a status error code was left out: the type given to WithMembers has a field written as \"code\"; WithCode owns that member", "code", se.code, "status", status)
+		} else {
+			*b = append(*b, `,"code":`...)
+			*b = appendQuoted(*b, se.code)
 		}
 	}
 	*b = appendRequestID(*b, ex.RequestID())
@@ -498,16 +520,6 @@ func engineHeader(name string) bool {
 		}
 	}
 	return false
-}
-
-func mapKeys(m map[string]any) func(yield func(string) bool) {
-	return func(yield func(string) bool) {
-		for k := range m {
-			if !yield(k) {
-				return
-			}
-		}
-	}
 }
 
 // appendQuoted appends s as a JSON string. A string that is not valid UTF-8 (a client's bytes in

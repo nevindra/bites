@@ -1,679 +1,168 @@
 package bites
 
 import (
-	"context"
 	"encoding/base64"
 	"errors"
-	"net/url"
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 	"unsafe"
 
+	"github.com/nevindra/bites/internal/contract"
 	"github.com/nevindra/bites/internal/wire"
 )
 
-// The auth Providers of ADR 0054: Bearer tokens, Basic auth and API keys. Each is a constructor
-// that takes the application's verification function and returns an AuthProvider, a Provider
-// (ADR 0023) given to App.Provide, Group.Provide or the Provide option. The framework reads the
-// credential out of the request and answers a missing or malformed one; the application decides
-// whether a credential is good, and what the value it stands for is.
+// Credentials (ADR 0054). A credential is a type a Provider or a policy asks for in its
+// dependencies: BearerCredential, BasicCredential, or APIKeyCredential on a field that names the
+// header or the cookie it is read from. The framework reads the credential out of the request and
+// answers a missing or malformed one; the application's Provider decides whether the credential
+// is good, and what value it stands for. The API document states the scheme on every route that
+// asks for one, with its 401.
 
-// AuthProvider is a Provider of T that reads a credential whose place in the request the
-// framework knows (ADR 0054, ADR 0069): BearerAuth, BasicAuth, APIKeyAuth, CustomAuth and AnyAuth
-// return one, and nothing else can, because the type of its deps parameter is unexported. Give it
-// to Provide, App.Provide or Group.Provide as any Provider; the API document then states its
-// security scheme and its 401 on every route that runs it, an Opt[T] field gets its optional form,
-// and AnyAuth takes it as an alternative. D is the Provider's own dependencies, struct{} for all
-// but a CustomAuth Provider that needs other provided types; AnyAuth takes only those with
-// struct{}, since it calls them with nothing filled. A plain function given to AnyAuth is a compile
-// error, not a refusal: wrap it with CustomAuth and the SecurityScheme it reads.
-type AuthProvider[T, D any] func(ctx context.Context, req Request, deps authDeps[D]) (T, error)
+// ErrNoCredential is wrapped by the error of a Provider or a policy whose request carries no
+// credential of the kind it reads: the 401 of a BearerCredential, a BasicCredential or an
+// APIKeyCredential that is absent, of APIKey and BearerToken, of SignedURL, and of the Provider of
+// T that Sessions registers when the session holds no T. Find it with errors.Is.
+//
+// It is what makes "absent" different from "bad". A field Opt[T] of an Input or a bundle is absent
+// when the Provider of T answers an error that wraps it, and AnyOf passes to its next policy on
+// it; any other error, a credential that is present and not good among them, is the answer at
+// once. A Provider of the application's that finds no credential says so with
+//
+//	return User{}, fmt.Errorf("%w: %w", bites.ErrNoCredential, bites.Unauthorized("sign in first"))
+//
+// which answers 401 as Unauthorized does and is found as absent by whoever asks for the User.
+var ErrNoCredential = errors.New("bites: the request carries no credential")
 
-// Call runs the Provider for a request, with its dependencies deps, from a Provider of the
-// application's that builds on it: a CustomAuth that authenticates with BearerAuth and then
-// limits the user, say. It is how an AuthProvider is called outside Registration's own use.
-func (p AuthProvider[T, D]) Call(ctx context.Context, req Request, deps D) (T, error) {
-	return p(ctx, req, authDeps[D]{v: deps})
+// BearerCredential is the token of an Authorization: Bearer header (RFC 6750), read by the
+// framework for a Provider or a policy that asks for it in its dependencies:
+//
+//	app.Provide(func(ctx context.Context, tok bites.BearerCredential) (User, error) { ... })
+//
+// The scheme is matched without regard to case and the token must be a b64token. A request with no
+// Authorization header, or one of another scheme, is a 401 that wraps ErrNoCredential and carries
+// WWW-Authenticate: Bearer realm="api"; a malformed one (no token, a character a token cannot have,
+// the header twice) is a 400 with error="invalid_request". The Provider that asked for it returns
+// an error for a token that is not good: a 401 it returns gets the challenge with
+// error="invalid_token", a *StatusError of another status is the answer as it is, and any other
+// error is a 500, so an outage never tells every client its token is wrong. A JWT is verified by
+// the Provider: the framework parses no token. The token is a substring of the request's own
+// copy of the head (ADR 0022); never log it. A Provider that asks for it documents an http bearer
+// scheme on the routes that use it. The zero value is an empty token, which no request produces.
+type BearerCredential string
+
+// BasicCredential is the user-id and password of an Authorization: Basic header (RFC 7617), read
+// by the framework for a Provider or a policy that asks for it in its dependencies. A request with
+// none is a 401 that wraps ErrNoCredential and carries WWW-Authenticate: Basic realm="api",
+// charset="UTF-8"; credentials that are not base64, have no colon or are not UTF-8 are a 400. The
+// Provider compares the password: compare a hash with crypto/subtle.ConstantTimeCompare, never
+// with ==. The decoded strings are in the request's slab, never in a pooled buffer (ADR 0008), and
+// are never logged. Basic auth sends the password with every request, so serve it only over TLS.
+type BasicCredential struct {
+	// User is the user-id, which has no colon.
+	User string
+	// Password is the password, which may have colons.
+	Password string
 }
 
-// authDeps holds an AuthProvider's dependencies D. It is unexported so that only this package makes
-// an AuthProvider; it holds D at offset 0, so Registration fills it as it fills D (readDeps).
-type authDeps[D any] struct{ v D }
-
-// authDepsOf is what newProvider asks of the dependencies of a Provider to tell an AuthProvider
-// from any other function, by its type and not its code: the type of the D inside.
-type authDepsOf interface{ authDepsType() reflect.Type }
-
-func (authDeps[D]) authDepsType() reflect.Type { return reflect.TypeFor[D]() }
-
-// ErrInvalidCredentials is what a verification function given to BearerAuth, BasicAuth or
-// APIKeyAuth returns, wrapped or not, for a credential that is not good: unknown, expired,
-// revoked, signed by the wrong key. The answer is a 401 with the scheme's challenge. Any other
-// error is a failure to verify (the database is down) and is answered as a 500, so an outage
-// never tells every client its credential is wrong. Its text never reaches the client.
-var ErrInvalidCredentials = errors.New("bites: invalid credentials")
-
-// AuthOptions configures BearerAuth, BasicAuth and APIKeyAuth.
-type AuthOptions struct {
-	// Realm is the realm of the WWW-Authenticate challenge; "api" when empty. It is a quoted
-	// string, so it cannot hold a double quote, a backslash or a control character.
-	Realm string
-
-	// Header is the request header APIKeyAuth reads the key from; "X-API-Key" when empty. It is
-	// refused on BearerAuth and BasicAuth, which read Authorization as RFC 6750 and RFC 7617 say.
-	Header string
-
-	// Recognise says whether a Bearer token is one this Provider's own, so that a token it does
-	// not own is left to the next credential. It is for BearerAuth, called with the token of every
-	// request that carries an Authorization header of the Bearer scheme, on the goroutine that
-	// serves it, so it must be quick and must not block or keep the token. It decides what counts
-	// as present: a token it returns false for is as if the request had sent no Bearer token, so an
-	// Opt of the Provider is absent (not a 401), an alternative of AnyAuth is skipped, and the
-	// Provider itself answers 401 with the plain challenge, without running verify. It is for an app
-	// whose route also serves browsers by a cookie while a proxy in front (oauth2-proxy, IAP,
-	// Cloudflare Access) adds its own "Authorization: Bearer <jwt>", which is not the app's: a
-	// typical Recognise checks a prefix the app puts on the tokens it issues
-	// (strings.HasPrefix(token, "bts_")) or the shape of its own JWT. A token Recognise returns
-	// true for goes to verify, and a verify that rejects it is still a 401. The API document is
-	// unchanged: it lists the Bearer scheme as before. Nil means every Bearer token is the
-	// Provider's own. A header sent twice is present whatever Recognise says, so the Provider
-	// answers its 400. It is refused on BasicAuth and APIKeyAuth, which have no token to
-	// recognise.
-	Recognise func(token string) bool
-}
+// APIKeyCredential is the value of a header or a cookie that a Provider's or a policy's
+// dependencies name with a tag, read by the framework:
+//
+//	app.Provide(func(ctx context.Context, d struct {
+//		Key bites.APIKeyCredential `header:"X-API-Key"`
+//	}) (Client, error) { ... })
+//
+// A request without the header or the cookie, or with it empty, is a 401 that wraps
+// ErrNoCredential (with WWW-Authenticate: APIKey realm="api", header="X-API-Key" for a header,
+// since RFC 9110 asks a 401 for a challenge and no scheme for API keys is registered); the header
+// twice, or a key with a space or a control character, is a 400. A key in the query is not read:
+// a query is written in access logs and browser histories. A key is looked up by the Provider,
+// best by a hash of it (SHA-256 of a long random key), so the stored keys are not secrets and
+// nothing compares a secret byte by byte. The tag is required: a field of this type with none is
+// refused.
+type APIKeyCredential string
 
 const (
 	defaultRealm        = "api"
 	defaultAPIKeyHeader = "X-API-Key"
 )
 
-// authConfig is what the three constructors share once checked: the challenge and the header.
-type authConfig struct {
-	scheme    string // "Bearer", "Basic" or "APIKey"
-	header    string
-	challenge string // the WWW-Authenticate value for a request with no credential
-	invalid   string // the value for a credential that was not good
-	malformed string // the value for one that cannot be read, or "" for no challenge on a 400
-	cred      credential
-	doc       authDoc // what the probe reports: this one credential (ADR 0069)
+// credKind says which credential a credSpec reads.
+type credKind uint8
+
+const (
+	credBearer credKind = iota + 1
+	credBasic
+	credAPIKey
+)
+
+// credSpec is a credential a dependency reads from the request: its kind, and for an API key the
+// header or cookie it is in.
+type credSpec struct {
+	kind     credKind
+	in, name string // an API key: "header" or "cookie", and the header's or the cookie's name
+	opt      bool   // the field is an Opt of the credential
+
+	cached atomic.Pointer[challengeSet] // the challenges for the realm last asked for
 }
 
-func newAuthConfig(fn, scheme string, verifyNil bool, opts []AuthOptions) authConfig {
-	if verifyNil {
-		refuseMiddleware(fn, "the verification function is nil: give the function that decides whether a credential is good")
-	}
-	var o AuthOptions
-	switch len(opts) {
-	case 0:
-	case 1:
-		o = opts[0]
-	default:
-		refuseMiddleware(fn, "%d options values were given; give one AuthOptions", len(opts))
-	}
-	if o.Realm == "" {
-		o.Realm = defaultRealm
-	}
-	for i := 0; i < len(o.Realm); i++ {
-		if c := o.Realm[i]; c < 0x20 || c > 0x7e || c == '"' || c == '\\' {
-			refuseMiddleware(fn, "Realm %q has a character a quoted realm cannot carry: use printable ASCII without a double quote or a backslash", o.Realm)
+func (s *credSpec) fillIn(opt bool) { s.opt = opt }
+
+// apiKeySpec is the credSpec of an APIKeyCredential field with the given source tag.
+func apiKeySpec(verb, field string, src sourceTag) (*credSpec, error) {
+	s := &credSpec{kind: credAPIKey, name: src.name}
+	switch src.kind {
+	case secHeader:
+		s.in = "header"
+		if strings.EqualFold(s.name, "Authorization") || strings.EqualFold(s.name, "Cookie") {
+			return nil, refusalf("%s: the dependency %s reads the header %s, whose value is not a bare key: ask for BearerCredential for a token in Authorization, or name a header of the key's own (X-API-Key)", verb, field, s.name)
 		}
+	case secCookie:
+		s.in = "cookie"
 	}
-	c := authConfig{scheme: scheme, header: "Authorization"}
-	if scheme == "APIKey" {
-		c.header = o.Header
-		if c.header == "" {
-			c.header = defaultAPIKeyHeader
-		}
-		if !isToken(c.header) {
-			refuseMiddleware(fn, "Header %q is not an HTTP header name", o.Header)
-		}
-		if strings.EqualFold(c.header, "Authorization") || strings.EqualFold(c.header, "Cookie") {
-			refuseMiddleware(fn, "Header is %s, whose value is not a bare key: use BearerAuth for a token in Authorization, or a header of the key's own (X-API-Key)", c.header)
-		}
-	} else if o.Header != "" {
-		refuseMiddleware(fn, "Header is %q, but %s reads Authorization, as its RFC says; Header is for APIKeyAuth", o.Header, fn)
+	if src.comma {
+		return nil, refusalf("%s: the dependency %s is an APIKeyCredential, which holds one value: drop ,comma", verb, field)
 	}
-	if o.Recognise != nil && scheme != "Bearer" {
-		refuseMiddleware(fn, "Recognise is set, but %s has no Bearer token to recognise; Recognise is for BearerAuth", fn)
-	}
-	realm := `realm="` + o.Realm + `"`
-	switch scheme {
-	case "Bearer":
-		c.challenge = "Bearer " + realm
-		c.invalid = "Bearer " + realm + `, error="invalid_token"`
-		c.malformed = "Bearer " + realm + `, error="invalid_request"`
-		c.cred = credential{typ: "http", scheme: "bearer", recognise: o.Recognise}
-	case "Basic":
-		c.challenge = "Basic " + realm + `, charset="UTF-8"`
-		c.invalid = c.challenge
-		c.cred = credential{typ: "http", scheme: "basic"}
-	default:
-		c.challenge = "APIKey " + realm + `, header="` + c.header + `"`
-		c.invalid = c.challenge
-		c.cred = credential{typ: "apiKey", in: "header", name: c.header}
-	}
-	c.cred.challenge = c.challenge
-	return c
-}
-
-// done fills what the probe reports once the config sits where it stays, in its Provider.
-func (c *authConfig) done() { c.doc = authDoc{alts: []authAlt{{cred: &c.cred}}} }
-
-// missing is the 401 for a request with no credential of this scheme.
-func (c *authConfig) missing(detail string) error {
-	return Unauthorized(detail).WithHeader("WWW-Authenticate", c.challenge)
-}
-
-// bad is the 400 for a credential that cannot be read.
-func (c *authConfig) bad(detail string) error {
-	e := BadRequest(detail)
-	if c.malformed != "" {
-		e = e.WithHeader("WWW-Authenticate", c.malformed)
-	}
-	return e
-}
-
-// verified turns what the verification function returned into the Provider's answer.
-func verified[T any](c *authConfig, v T, err error, detail string) (T, error) {
-	if err == nil {
-		return v, nil
-	}
-	var zero T
-	se := findStatus(err)
-	switch {
-	case se != nil:
-		if se.Status == 401 && !se.hasHeader("WWW-Authenticate") {
-			return zero, se.WithHeader("WWW-Authenticate", c.invalid)
-		}
-		return zero, se
-	case errors.Is(err, ErrInvalidCredentials):
-		return zero, Unauthorized(detail).WithHeader("WWW-Authenticate", c.invalid)
-	}
-	return zero, err
-}
-
-func (e *StatusError) hasHeader(name string) bool {
-	for _, h := range e.headers {
-		if foldEq(h.name, name) {
-			return true
-		}
-	}
-	return false
-}
-
-// BearerAuth returns a Provider of T that reads a Bearer token (RFC 6750) from the Authorization
-// header and calls verify with it (ADR 0054):
-//
-//	app.Provide(bites.BearerAuth(func(ctx context.Context, token string) (User, error) { ... }))
-//
-// The scheme is matched without regard to case, as RFC 9110 says, and the token must be a
-// b64token. A request with no Authorization, or one of another scheme, is a 401 with
-// WWW-Authenticate: Bearer realm="api". A malformed one (no token, a character a token cannot
-// have, the header twice) is a 400 with error="invalid_request". verify returning an error that
-// wraps ErrInvalidCredentials is a 401 with error="invalid_token"; a *StatusError it returns is
-// the answer as it is (a 403 for a token without the scope), a 401 among them given the
-// challenge; any other error is a 500. A token in the query or a cookie is not read.
-//
-// A JWT is verified by giving BearerAuth the verifier's function; the framework parses no token.
-// The token reaches verify as a substring of the request's own copy of the head (ADR 0022) and
-// is never logged, nor written in any answer.
-//
-// It panics when verify is nil, the realm cannot be quoted, Header is set, or more than one
-// options value is given.
-func BearerAuth[T any](verify func(ctx context.Context, token string) (T, error), opts ...AuthOptions) AuthProvider[T, struct{}] {
-	p := &bearerAuth[T]{c: newAuthConfig("BearerAuth", "Bearer", verify == nil, opts), verify: verify}
-	p.c.done()
-	return p.provide
-}
-
-// bearerAuth is the Provider BearerAuth returns, as a method value. Called with an authProbe as
-// its context, it reports the credential it reads instead of reading a request (ADR 0069).
-type bearerAuth[T any] struct {
-	c      authConfig
-	verify func(ctx context.Context, token string) (T, error)
-}
-
-func (p *bearerAuth[T]) provide(ctx context.Context, req Request, _ authDeps[struct{}]) (T, error) {
-	var zero T
-	if pr, ok := ctx.(*authProbe); ok {
-		pr.doc = &p.c.doc
-		return zero, nil
-	}
-	v, n := req.uniqueHeader("Authorization")
-	if n > 1 {
-		return zero, p.c.bad("the request has more than one Authorization header")
-	}
-	rest, ok := cutScheme(v, "Bearer")
-	if !ok {
-		return zero, p.c.missing("a Bearer token is required")
-	}
-	if rec := p.c.cred.recognise; rec != nil && !rec(rest) {
-		return zero, p.c.missing("a Bearer token of this API is required: the one sent is not one it recognises")
-	}
-	if !isB64Token(rest) {
-		return zero, p.c.bad("the Bearer token is malformed")
-	}
-	u, err := p.verify(ctx, rest)
-	return verified(&p.c, u, err, "the Bearer token is not valid")
-}
-
-// BasicAuth returns a Provider of T that reads Basic credentials (RFC 7617) from the
-// Authorization header and calls verify with the user-id and the password (ADR 0054). A request
-// with none is a 401 with WWW-Authenticate: Basic realm="api", charset="UTF-8"; credentials that
-// are not base64, have no colon or are not UTF-8 are a 400; verify's errors are answered as for
-// BearerAuth. The comparison of a password is verify's: compare a hash with
-// crypto/subtle.ConstantTimeCompare, never with ==.
-//
-// The decoded user-id and password are in the request's slab, never in a pooled buffer
-// (ADR 0008), and are never logged. Basic auth sends the password with every request, so serve
-// it only over TLS. It panics as BearerAuth does.
-func BasicAuth[T any](verify func(ctx context.Context, user, password string) (T, error), opts ...AuthOptions) AuthProvider[T, struct{}] {
-	p := &basicAuth[T]{c: newAuthConfig("BasicAuth", "Basic", verify == nil, opts), verify: verify}
-	p.c.done()
-	return p.provide
-}
-
-// basicAuth is the Provider BasicAuth returns, as a method value (see bearerAuth).
-type basicAuth[T any] struct {
-	c      authConfig
-	verify func(ctx context.Context, user, password string) (T, error)
-}
-
-func (p *basicAuth[T]) provide(ctx context.Context, req Request, _ authDeps[struct{}]) (T, error) {
-	var zero T
-	if pr, ok := ctx.(*authProbe); ok {
-		pr.doc = &p.c.doc
-		return zero, nil
-	}
-	v, n := req.uniqueHeader("Authorization")
-	if n > 1 {
-		return zero, p.c.bad("the request has more than one Authorization header")
-	}
-	rest, ok := cutScheme(v, "Basic")
-	if !ok {
-		return zero, p.c.missing("Basic credentials are required")
-	}
-	cred, ok := req.decodeBasic(rest)
-	if !ok {
-		return zero, p.c.bad("the Basic credentials are malformed")
-	}
-	user, pass, ok := strings.Cut(cred, ":")
-	if !ok {
-		return zero, p.c.bad("the Basic credentials are malformed")
-	}
-	u, err := p.verify(ctx, user, pass)
-	return verified(&p.c, u, err, "the Basic credentials are not valid")
-}
-
-// APIKeyAuth returns a Provider of T that reads an API key from a header of its own,
-// "X-API-Key" unless AuthOptions.Header names another, and calls verify with it (ADR 0054). A
-// request without the header, or with it empty, is a 401 with WWW-Authenticate: APIKey
-// realm="api", header="X-API-Key" (RFC 9110 asks a 401 for a challenge; no scheme for API keys is
-// registered, so this one says where the key goes); the header twice, or a key with a space or a
-// control character, is a 400; verify's errors are answered as for BearerAuth.
-//
-// A key is looked up by verify, best by a hash of it (SHA-256 of a long random key), so the
-// stored keys are not secrets and nothing compares a secret byte by byte. A key in the query is
-// not read: a query is written in access logs and browser histories. It panics as BearerAuth
-// does, and when Header is not a token or is Authorization or Cookie.
-func APIKeyAuth[T any](verify func(ctx context.Context, key string) (T, error), opts ...AuthOptions) AuthProvider[T, struct{}] {
-	p := &apiKeyAuth[T]{c: newAuthConfig("APIKeyAuth", "APIKey", verify == nil, opts), verify: verify}
-	p.c.done()
-	return p.provide
-}
-
-// apiKeyAuth is the Provider APIKeyAuth returns, as a method value (see bearerAuth).
-type apiKeyAuth[T any] struct {
-	c      authConfig
-	verify func(ctx context.Context, key string) (T, error)
-}
-
-func (p *apiKeyAuth[T]) provide(ctx context.Context, req Request, _ authDeps[struct{}]) (T, error) {
-	var zero T
-	if pr, ok := ctx.(*authProbe); ok {
-		pr.doc = &p.c.doc
-		return zero, nil
-	}
-	v, n := req.uniqueHeader(p.c.header)
-	if n > 1 {
-		return zero, p.c.bad("the request has more than one " + p.c.header + " header")
-	}
-	if v == "" {
-		return zero, p.c.missing("an API key is required")
-	}
-	for i := 0; i < len(v); i++ {
-		if v[i] <= ' ' || v[i] == 0x7f {
-			return zero, p.c.bad("the API key is malformed")
-		}
-	}
-	u, err := p.verify(ctx, v)
-	return verified(&p.c, u, err, "the API key is not valid")
-}
-
-// SecurityScheme is how a request sends the credential that a Provider the application wrote
-// reads, as the API document states it (ADR 0069); CustomAuth gives it to the Provider. Type is
-// one of four, and each has its own fields:
-//
-//   - "http": Scheme is the auth scheme of Authorization ("bearer", "basic", "digest"), and
-//     BearerFormat a hint of what a bearer token is ("JWT");
-//   - "apiKey": In is "header" or "cookie", and Name the header's or the cookie's name;
-//   - "mutualTLS": a client certificate (ADR 0066), with no field of its own;
-//   - "openIdConnect": OpenIDConnectURL is the provider's discovery document, and the token is
-//     sent as a Bearer token.
-//
-// Description is prose for any of them.
-type SecurityScheme struct {
-	// Type is "http", "apiKey", "mutualTLS" or "openIdConnect".
-	Type string
-	// Scheme is the authorization scheme of an "http" type: "bearer", "basic" or "digest", in lower case.
-	Scheme string
-	// BearerFormat is the format of a bearer token, such as "JWT".
-	BearerFormat string
-	// In is where an "apiKey" credential is sent: "header" or "cookie".
-	In string
-	// Name is the name of the header or cookie that carries an "apiKey" credential.
-	Name string
-	// OpenIDConnectURL is the discovery document of an "openIdConnect" type.
-	OpenIDConnectURL string
-	// Description is prose about the scheme, for any type.
-	Description string
-}
-
-// CustomAuth returns provider, a Provider the application wrote that reads a credential, together
-// with the SecurityScheme it reads (ADR 0069): the API document states the scheme on every route
-// that runs it, with its 401, as for BearerAuth; AnyAuth can offer it among other credentials,
-// and an Opt field can make it optional. The Provider is called as it is; CustomAuth adds one
-// comparison a request and no allocation.
-//
-//	app.Provide(bites.CustomAuth(bites.SecurityScheme{Type: "apiKey", In: "cookie", Name: "sid"}, userFromSession))
-//
-// The Provider may have dependencies, as any Provider: a user read from a session asks for the
-// Session the session Provider gives (deps struct{ S bites.Session[Login] }), and is still
-// recognised. Only one with none (struct{}) can be given to AnyAuth or made optional by an Opt
-// field, since both call it without filling anything first.
-//
-// The framework cannot read provider, so the scheme is the application's word for what it reads.
-// It panics when provider is nil, Type is not one of the four, a field Type has is missing or
-// malformed, or a field Type does not have is given. An "apiKey" In "query" is for a Provider
-// that reads a Query section, which only a WebSocket or an event stream route allows, since a
-// browser opens those without a header of its own; BearerAuth and APIKeyAuth read none, since a
-// query is kept by proxies and browser histories, so a query credential is best a short-lived
-// ticket the page fetched with its own credential.
-func CustomAuth[T, D any](scheme SecurityScheme, provider func(ctx context.Context, req Request, deps D) (T, error)) AuthProvider[T, D] {
-	if provider == nil {
-		refuseMiddleware("CustomAuth", "the Provider is nil")
-	}
-	p := &customAuth[T, D]{c: schemeCredential(scheme), provider: provider}
-	p.doc = authDoc{alts: []authAlt{{cred: &p.c}}}
-	return p.provide
-}
-
-// customAuth is the Provider CustomAuth returns, as a method value (see bearerAuth).
-type customAuth[T, D any] struct {
-	c        credential
-	doc      authDoc
-	provider func(context.Context, Request, D) (T, error)
-}
-
-func (p *customAuth[T, D]) provide(ctx context.Context, req Request, d authDeps[D]) (T, error) {
-	if pr, ok := ctx.(*authProbe); ok {
-		pr.doc = &p.doc
-		var zero T
-		return zero, nil
-	}
-	return p.provider(ctx, req, d.v)
-}
-
-// schemeCredential checks a SecurityScheme and returns the credential it describes.
-func schemeCredential(s SecurityScheme) credential {
-	refuse := func(format string, args ...any) { refuseMiddleware("CustomAuth", format, args...) }
-	c := credential{typ: s.Type, description: s.Description}
-	has := map[string]bool{"Scheme": s.Scheme != "", "BearerFormat": s.BearerFormat != "", "In": s.In != "", "Name": s.Name != "", "OpenIDConnectURL": s.OpenIDConnectURL != ""}
-	var own []string
-	switch s.Type {
-	case "http":
-		own = []string{"Scheme", "BearerFormat"}
-		if !isToken(s.Scheme) {
-			refuse("Scheme %q is not an HTTP auth scheme: give a token, such as \"bearer\" or \"digest\"", s.Scheme)
-		}
-		c.scheme = strings.ToLower(s.Scheme)
-		if s.BearerFormat != "" && c.scheme != "bearer" {
-			refuse("BearerFormat is given, but Scheme is %q: a bearer format describes a Bearer token", s.Scheme)
-		}
-		c.bearerFormat = s.BearerFormat
-	case "apiKey":
-		own = []string{"In", "Name"}
-		switch s.In {
-		case "header":
-			if !isToken(s.Name) || strings.EqualFold(s.Name, "Authorization") || strings.EqualFold(s.Name, "Cookie") {
-				refuse("Name %q is not the header of a key: give a header name of its own, such as X-API-Key (Authorization is Type \"http\", a cookie is In \"cookie\")", s.Name)
-			}
-		case "cookie":
-			if !validCookieName(s.Name) {
-				refuse("Name %q is not a cookie name: use an HTTP token", s.Name)
-			}
-		case "query":
-			if !isToken(s.Name) {
-				refuse("Name %q is not the query key of a credential: use an HTTP token, such as ticket", s.Name)
-			}
-		default:
-			refuse("In %q is not where an API key is described: give \"header\", \"cookie\" or, for a Provider that reads a Query section on a WebSocket or event stream route, \"query\"", s.In)
-		}
-		c.in, c.name = s.In, s.Name
-	case "mutualTLS":
-	case "openIdConnect":
-		own = []string{"OpenIDConnectURL"}
-		if u, err := url.Parse(s.OpenIDConnectURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-			refuse("OpenIDConnectURL %q is not an absolute URL: give the provider's discovery document, such as https://id.example.com/.well-known/openid-configuration", s.OpenIDConnectURL)
-		}
-		c.oidcURL = s.OpenIDConnectURL
-	default:
-		refuse("Type %q is not a scheme CustomAuth states: give \"http\", \"apiKey\", \"mutualTLS\" or \"openIdConnect\" (an OAuth 2 access token is Type \"http\" with Scheme \"bearer\")", s.Type)
-	}
-	for _, f := range []string{"Scheme", "BearerFormat", "In", "Name", "OpenIDConnectURL"} {
-		if has[f] && !slices.Contains(own, f) {
-			refuse("%s is given, but a scheme of Type %q has no %s", f, s.Type, f)
-		}
-	}
-	return c
-}
-
-// AnyAuth returns a Provider of T that accepts any one of several credentials (ADR 0069): Bearer
-// or an API key, a session cookie or a Bearer token. Each of providers is an AuthProvider with no
-// dependencies, which BearerAuth, BasicAuth, APIKeyAuth, CustomAuth or AnyAuth made, so where its
-// credential is sent is known; a plain function does not compile here:
-//
-//	app.Provide(bites.AnyAuth(bites.BearerAuth(jwt.Verify), bites.APIKeyAuth(keys.Lookup)))
-//
-// The first of providers, in the order given, whose credential the request carries is the one
-// that runs, and its answer is the answer: a credential that is not good is its 401, and the next
-// one is not tried. A request that carries none is answered by the first, whose 401 gets the
-// challenges of the others. The API document lists each credential as an alternative of the
-// route's security. It panics when fewer than two Providers are given, one is nil, or two read
-// the same credential, since the second would never run.
-func AnyAuth[T any](providers ...AuthProvider[T, struct{}]) AuthProvider[T, struct{}] {
-	if len(providers) < 2 {
-		refuseMiddleware("AnyAuth", "it chooses among two Providers or more, and %d is given: give a single one to Provide directly", len(providers))
-	}
-	p := &anyAuth[T]{}
-	for i, fn := range providers {
-		if fn == nil {
-			refuseMiddleware("AnyAuth", "Provider %d is nil", i+1)
-		}
-		d := authOf(fn)
-		for _, alt := range d.alts {
-			for j, prev := range p.alts {
-				if prev.cred.place() == alt.cred.place() {
-					refuseMiddleware("AnyAuth", "Provider %d reads %s, as Provider %d does, so it would never run: keep one of the two", i+1, alt.cred.place(), p.from[j])
-				}
-			}
-			p.alts = append(p.alts, anyAlt[T]{cred: alt.cred, fn: alt.fn.(AuthProvider[T, struct{}])})
-			p.from = append(p.from, i+1)
-			p.doc.alts = append(p.doc.alts, alt)
-		}
-	}
-	return p.provide
-}
-
-// anyAuth is the Provider AnyAuth returns, as a method value (see bearerAuth). A nested AnyAuth's
-// alternatives are its own, in their order.
-type anyAuth[T any] struct {
-	alts []anyAlt[T]
-	from []int // the position in AnyAuth's arguments each alternative came from, for a refusal
-	doc  authDoc
-}
-
-type anyAlt[T any] struct {
-	cred *credential
-	fn   AuthProvider[T, struct{}]
-}
-
-func (p *anyAuth[T]) provide(ctx context.Context, req Request, d authDeps[struct{}]) (T, error) {
-	if pr, ok := ctx.(*authProbe); ok {
-		pr.doc = &p.doc
-		var zero T
-		return zero, nil
-	}
-	for i := range p.alts {
-		if p.alts[i].cred.present(req) {
-			return p.alts[i].fn(ctx, req, d)
-		}
-	}
-	v, err := p.alts[0].fn(ctx, req, d)
-	var se *StatusError
-	if err == nil {
-		return v, err
-	}
-	if se = findStatus(err); se == nil || se.Status != 401 {
-		return v, err
-	}
-	for _, a := range p.alts[1:] {
-		if c := a.cred.challenge; c != "" && c != p.alts[0].cred.challenge {
-			se = se.WithHeader("WWW-Authenticate", c)
-		}
-	}
-	return v, se
-}
-
-// authProbe is the context Registration passes to an AuthProvider, which only BearerAuth,
-// BasicAuth, APIKeyAuth, CustomAuth and AnyAuth make, so that the Provider reports the credentials
-// it reads instead of reading a request (ADR 0069). A Provider the framework did not make is never
-// called at Registration: its type is not an AuthProvider's.
-type authProbe struct {
-	context.Context
-	doc *authDoc
-}
-
-// authDoc is the credentials an auth Provider reads: one for BearerAuth, BasicAuth, APIKeyAuth
-// and CustomAuth, one for each alternative of AnyAuth in order, and, for the optional form an
-// Opt field asks for, a last entry with no credential (ADR 0069).
-type authDoc struct {
-	alts []authAlt
-}
-
-// authAlt is one way through an auth Provider: the credential, nil for none, and the Provider
-// that reads it, an AuthProvider[T, struct{}], nil until authOf fills it.
-type authAlt struct {
-	cred *credential
-	fn   any
-}
-
-// present reports whether req carries any of the credentials of d.
-func (d *authDoc) present(req Request) bool {
-	for i := range d.alts {
-		if c := d.alts[i].cred; c != nil && c.present(req) {
-			return true
-		}
-	}
-	return false
-}
-
-// probeAuth is the credentials an AuthProvider reads, fn being one with its deps as the plain
-// parameter Provide receives: it calls fn with a probe, which every AuthProvider answers with
-// what it reads instead of reading a request (ADR 0069). Only an AuthProvider, which this package
-// alone makes, is ever called so: newProvider asks first whether D is an AuthProvider's deps.
-func probeAuth[T, D any](fn func(context.Context, Request, D) (T, error)) *authDoc {
-	pr := &authProbe{Context: context.Background()}
-	var zero D
-	fn(pr, Request{}, zero)
-	if pr.doc == nil {
-		return nil
-	}
-	return &authDoc{alts: slices.Clone(pr.doc.alts)}
-}
-
-// authOf is the credentials fn reads, each alternative with the Provider AnyAuth calls for it:
-// fn's own, unless fn is an AnyAuth whose alternatives have theirs.
-func authOf[T any](fn AuthProvider[T, struct{}]) *authDoc {
-	d := probeAuth[T, authDeps[struct{}]](fn)
-	for i := range d.alts {
-		if d.alts[i].fn == nil {
-			d.alts[i].fn = fn
-		}
-	}
-	return d
+	return s, nil
 }
 
 // credential is where a request carries one kind of credential, as the API document states it
-// (ADR 0069): an HTTP auth scheme in Authorization, an API key in a header or a cookie, a client
-// certificate, or an OpenID Connect token, which is sent as a Bearer token.
+// (ADR 0069): an HTTP auth scheme in Authorization, or an API key in a header or a cookie.
 type credential struct {
-	typ          string // "http", "apiKey", "mutualTLS" or "openIdConnect"
+	typ          string // "http" or "apiKey"
 	scheme       string // http: the auth scheme, in lower case
 	in, name     string // apiKey: "header" or "cookie", and the header's or the cookie's name
 	bearerFormat string
-	oidcURL      string
 	description  string
-	challenge    string            // the WWW-Authenticate value of a 401 for a missing one; "" when not known
-	recognise    func(string) bool // BearerAuth: AuthOptions.Recognise, nil for every token
 }
 
-// present reports whether req carries this credential, well formed or not: what AnyAuth and an
-// optional field ask before running the Provider that reads it. A header sent twice is present,
-// so that the Provider answers its 400.
-func (c *credential) present(req Request) bool {
-	switch c.typ {
-	case "http", "openIdConnect":
-		scheme := c.scheme
-		if c.typ == "openIdConnect" {
-			scheme = "bearer"
-		}
-		v, n := req.uniqueHeader("Authorization")
-		rest, ok := cutScheme(v, scheme)
-		if ok && c.recognise != nil && n <= 1 {
-			ok = c.recognise(rest)
-		}
-		return n > 1 || ok
-	case "apiKey":
-		if c.in == "cookie" {
-			return hasCookie(req, c.name)
-		}
-		if c.in == "query" {
-			found := false
-			wire.EachQuery(unsafe.Slice(unsafe.StringData(req.RawQuery()), len(req.RawQuery())), func(k, v []byte) bool {
-				found = found || (string(k) == c.name && len(v) > 0)
-				return !found
-			})
-			return found
-		}
-		v, n := req.uniqueHeader(c.name)
-		return n > 1 || v != ""
-	case "mutualTLS":
-		return len(req.VerifiedChains()) > 0
+// credential is the document's entry for the credential s reads.
+func (s *credSpec) credential() *credential {
+	switch s.kind {
+	case credBearer:
+		return &credential{typ: "http", scheme: "bearer"}
+	case credBasic:
+		return &credential{typ: "http", scheme: "basic"}
 	}
-	return false
+	return &credential{typ: "apiKey", in: s.in, name: s.name}
 }
 
-// place names where the credential is sent: two alternatives of AnyAuth with one place would
-// never both run.
+// schemeCredential is the credential a Provider's ProviderExtras.Scheme states.
+func schemeCredential(s *contract.Scheme) *credential {
+	if s.Type == "http" {
+		return &credential{typ: "http", scheme: s.HTTPScheme, description: s.Description}
+	}
+	return &credential{typ: "apiKey", in: s.In, name: s.Name, description: s.Description}
+}
+
+// place names where the credential is sent: two alternatives of AnyOf with one place would never
+// both run.
 func (c *credential) place() string {
 	switch c.typ {
 	case "http":
 		return "the " + c.scheme + " scheme of Authorization"
-	case "openIdConnect":
-		return "the bearer scheme of Authorization"
 	case "apiKey":
 		if c.in == "cookie" {
 			return "the cookie " + c.name
@@ -694,8 +183,6 @@ func (c *credential) object() map[string]any {
 		}
 	case "apiKey":
 		o["in"], o["name"] = c.in, c.name
-	case "openIdConnect":
-		o["openIdConnectUrl"] = c.oidcURL
 	}
 	if c.description != "" {
 		o["description"] = c.description
@@ -703,55 +190,332 @@ func (c *credential) object() map[string]any {
 	return o
 }
 
-// hasCookie reports whether the request has a cookie called name.
-func hasCookie(req Request, name string) bool {
-	for b := req.headers; b != ""; {
-		var line string
-		var ok bool
-		if line, b, ok = cutLine(b); !ok {
-			return false
+// authDoc is the credentials a route asks for, as the API document states them: each alternative
+// is a set of credentials that together let a request through, and an alternative with none is "no
+// credential needed". The alternatives of a route are the product of what each thing it runs
+// asks for, and the union of what an AnyOf or an Opt offers.
+type authDoc struct {
+	alts []authAlt
+}
+
+// authAlt is one way through: every credential in it is sent.
+type authAlt struct {
+	creds []*credential
+}
+
+// noAuth asks for nothing: the identity of times and the alternative an Opt adds.
+func noAuth() authDoc { return authDoc{alts: []authAlt{{}}} }
+
+func oneCred(c *credential) authDoc { return authDoc{alts: []authAlt{{creds: []*credential{c}}}} }
+
+// times is the credentials of both d and o: every alternative of d with every one of o.
+func (d authDoc) times(o authDoc) authDoc {
+	var out authDoc
+	for _, a := range d.alts {
+		for _, b := range o.alts {
+			out.alts = append(out.alts, authAlt{creds: append(slices.Clone(a.creds), b.creds...)})
 		}
-		for line != "" {
-			var pair string
-			pair, line, _ = strings.Cut(line, ";")
-			if n, _, ok := strings.Cut(strings.TrimSpace(pair), "="); ok && n == name {
-				return true
-			}
+	}
+	return out
+}
+
+// or is the credentials of d or of o: the alternatives of both.
+func (d authDoc) or(o authDoc) authDoc {
+	return authDoc{alts: append(slices.Clone(d.alts), o.alts...)}
+}
+
+// secured reports whether any alternative names a credential.
+func (d authDoc) secured() bool {
+	for _, a := range d.alts {
+		if len(a.creds) > 0 {
+			return true
 		}
 	}
 	return false
 }
 
-// optProvider is the optional form of an auth Provider of T, which an Opt[T] field asks for
-// (ADR 0069): a request that carries none of its credentials gets an absent Opt and the Provider
-// does not run; one that carries one runs it, and its error is the answer, so a credential that
-// is not good is still a 401.
-type optProvider[T any] struct {
-	fn  AuthProvider[T, struct{}]
-	doc *authDoc
+// addAuthDoc states, for the API document, the credentials the route asks for through its Input's
+// Providers and its policies: one entry that carries the whole requirement, which the document's
+// security reads like a Provider's. It adds nothing for a route that asks for no credential.
+func (c *compiler) addAuthDoc(fields []providedField, order []*providerDef, slot map[reflect.Type]int) {
+	memo := map[*providerDef]authDoc{}
+	var ofDef func(def *providerDef) authDoc
+	ofDeps := func(deps []depField) authDoc {
+		d := noAuth()
+		for _, dep := range deps {
+			var x authDoc
+			switch {
+			case dep.req:
+				continue
+			case dep.cred != nil:
+				x = oneCred(dep.cred.credential())
+			default:
+				x = ofDef(c.providerOf(dep.t))
+			}
+			if dep.opt {
+				x = x.or(noAuth())
+			}
+			d = d.times(x)
+		}
+		return d
+	}
+	ofDef = func(def *providerDef) authDoc {
+		if d, ok := memo[def]; ok {
+			return d
+		}
+		d := ofDeps(def.deps)
+		if def.scheme != nil {
+			d = d.times(oneCred(def.scheme))
+		}
+		memo[def] = d
+		return d
+	}
+	total := noAuth()
+	for _, f := range fields {
+		t, isOpt := optElem(f.t)
+		x := ofDef(c.providerOf(t))
+		if isOpt {
+			x = x.or(noAuth())
+		}
+		total = total.times(x)
+	}
+	for _, p := range c.cfg.policies {
+		var pd authDoc
+		for i, leaf := range p.def.leaves() {
+			ld := ofDeps(leaf.deps)
+			if leaf.cred != nil {
+				ld = ld.times(oneCred(leaf.cred))
+			}
+			if i == 0 {
+				pd = ld
+			} else {
+				pd = pd.or(ld)
+			}
+		}
+		total = total.times(pd)
+	}
+	if total.secured() {
+		c.provDefs = append(slices.Clone(c.provDefs), &providerDef{auth: &total})
+	}
 }
 
-func (p *optProvider[T]) run(f *provFrame, k int) {
-	st := &f.steps[k]
-	var v Opt[T]
-	if p.doc.present(*f.req) {
-		u, err := p.fn(f.ctx, *f.req, authDeps[struct{}]{})
-		if err != nil {
-			f.a.answerError(f.ex, err)
-			return
+// optElem is the element of an Opt type, and whether t is one.
+func optElem(t reflect.Type) (reflect.Type, bool) {
+	if k, e, _, _ := wire.PresenceOf(t); k == wire.Optional {
+		return e, true
+	}
+	return t, false
+}
+
+// realm is the realm of the WWW-Authenticate challenge: Options.AuthRealm, or the title of the
+// app's API document, or "api". It is a quoted string, so a title is cleaned of what a quoted
+// string cannot carry.
+func (a *App) realm() string {
+	r := a.authRealm
+	if r == "" && a.docInfo != nil {
+		r = a.docInfo.Title
+	}
+	if r == "" {
+		return defaultRealm
+	}
+	return strings.Map(func(c rune) rune {
+		if c < 0x20 || c > 0x7e || c == '"' || c == '\\' {
+			return '_'
 		}
-		v = Some(u)
+		return c
+	}, r)
+}
+
+// checkRealm refuses a realm a quoted string cannot carry. It is the check Options.AuthRealm
+// makes in New, and returns the sentence of the refusal or "".
+func checkRealm(r string) string {
+	for i := 0; i < len(r); i++ {
+		if c := r[i]; c < 0x20 || c > 0x7e || c == '"' || c == '\\' {
+			return "the realm " + `"` + r + `"` + " has a character a quoted realm cannot carry: use printable ASCII without a double quote or a backslash"
+		}
 	}
-	f.slots[k] = noescapeP(unsafe.Pointer(&v))
-	for _, off := range st.into {
-		*(*Opt[T])(unsafe.Add(f.in, off)) = v
+	return ""
+}
+
+// credentialError is the 401 of an absent credential: a *StatusError for the answer and
+// ErrNoCredential for whoever asks whether the credential was absent.
+type credentialError struct {
+	se   *StatusError
+	errs []error // se and ErrNoCredential, made once: Unwrap is called by every errors.Is
+}
+
+func newCredentialError(se *StatusError) *credentialError {
+	return &credentialError{se: se, errs: []error{se, ErrNoCredential}}
+}
+
+func (e *credentialError) Error() string   { return e.se.Error() }
+func (e *credentialError) Unwrap() []error { return e.errs }
+
+// absent is the 401 of a request that carries no credential of the kind, with the challenge when
+// there is one.
+func absent(detail, challenge string) error {
+	se := &StatusError{Status: 401, Message: detail}
+	if challenge != "" {
+		se = se.WithHeader("WWW-Authenticate", challenge)
 	}
-	if k+1 < len(f.steps) {
-		f.steps[k+1].node.run(f, k+1)
-	} else {
-		f.tail.afterProviders(f)
+	return newCredentialError(se)
+}
+
+// malformed is the 400 for a credential that cannot be read.
+func malformedCredential(detail, challenge string) error {
+	se := &StatusError{Status: 400, Message: detail}
+	if challenge != "" {
+		se = se.WithHeader("WWW-Authenticate", challenge)
 	}
-	f.slots[k] = nil
+	return se
+}
+
+func (e *StatusError) hasHeader(name string) bool {
+	for _, h := range e.headers {
+		if foldEq(h.name, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// challenge is the WWW-Authenticate value of a request with no credential of this kind; invalid
+// is the value for a credential that was not good, and bad the value for one that cannot be read.
+//
+// The three strings are made once for a realm and kept, so a request that reads its credential
+// well, which asks for them, allocates nothing.
+func (s *credSpec) challenge(a *App) (absentValue, invalid, bad string) {
+	realm := a.realm()
+	if c := s.cached.Load(); c != nil && c.realm == realm {
+		return c.absent, c.invalid, c.bad
+	}
+	q := `realm="` + realm + `"`
+	c := &challengeSet{realm: realm}
+	switch {
+	case s.kind == credBearer:
+		c.absent, c.invalid, c.bad = "Bearer "+q, "Bearer "+q+`, error="invalid_token"`, "Bearer "+q+`, error="invalid_request"`
+	case s.kind == credBasic:
+		c.absent = "Basic " + q + `, charset="UTF-8"`
+		c.invalid = c.absent
+	case s.in == "cookie":
+	default:
+		c.absent = "APIKey " + q + `, header="` + s.name + `"`
+		c.invalid = c.absent
+	}
+	c.absentErr = absent(s.absentDetail(), c.absent)
+	s.cached.Store(c)
+	return c.absent, c.invalid, c.bad
+}
+
+// challengeSet is the challenges of one credential for one realm, and the error of its absence,
+// which is the same for every request that lacks it: made once, it costs a request nothing.
+type challengeSet struct {
+	realm, absent, invalid, bad string
+	absentErr                   error
+}
+
+// absentDetail is what the 401 of a request without the credential says.
+func (s *credSpec) absentDetail() string {
+	switch s.kind {
+	case credBearer:
+		return "a Bearer token is required"
+	case credBasic:
+		return "Basic credentials are required"
+	}
+	return "an API key is required"
+}
+
+// absentError is the 401 that wraps ErrNoCredential for a request without the credential, with the
+// challenge of the app's realm. It is shared, so nothing may change it.
+func (s *credSpec) absentError(a *App) error {
+	s.challenge(a)
+	return s.cached.Load().absentErr
+}
+
+// invalidated gives a 401 a Provider returned for a credential that was not good the challenge of
+// the credential it asked for, as RFC 9110 asks, unless the Provider gave one of its own.
+func (s *credSpec) invalidated(a *App, err error) error {
+	se := findStatus(err)
+	if se == nil || se.Status != 401 || se.hasHeader("WWW-Authenticate") {
+		return err
+	}
+	if _, inv, _ := s.challenge(a); inv != "" {
+		return se.WithHeader("WWW-Authenticate", inv)
+	}
+	return err
+}
+
+// fill reads the credential from req into dst, a BearerCredential, a BasicCredential or an
+// APIKeyCredential, or the Opt of one.
+func (s *credSpec) fill(a *App, req Request, dst unsafe.Pointer) error {
+	_, _, bad := s.challenge(a)
+	switch s.kind {
+	case credBearer:
+		v, n := req.uniqueHeader("Authorization")
+		if n > 1 {
+			return malformedCredential("the request has more than one Authorization header", bad)
+		}
+		rest, ok := cutScheme(v, "Bearer")
+		if !ok {
+			return s.absentError(a)
+		}
+		if !isB64Token(rest) {
+			return malformedCredential("the Bearer token is malformed", bad)
+		}
+		if s.opt {
+			*(*Opt[BearerCredential])(dst) = Some(BearerCredential(rest))
+		} else {
+			*(*BearerCredential)(dst) = BearerCredential(rest)
+		}
+	case credBasic:
+		v, n := req.uniqueHeader("Authorization")
+		if n > 1 {
+			return malformedCredential("the request has more than one Authorization header", bad)
+		}
+		rest, ok := cutScheme(v, "Basic")
+		if !ok {
+			return s.absentError(a)
+		}
+		cred, ok := req.decodeBasic(rest)
+		if !ok {
+			return malformedCredential("the Basic credentials are malformed", bad)
+		}
+		user, pass, ok := strings.Cut(cred, ":")
+		if !ok {
+			return malformedCredential("the Basic credentials are malformed", bad)
+		}
+		bc := BasicCredential{User: user, Password: pass}
+		if s.opt {
+			*(*Opt[BasicCredential])(dst) = Some(bc)
+		} else {
+			*(*BasicCredential)(dst) = bc
+		}
+	default:
+		var v string
+		if s.in == "cookie" {
+			v, _ = req.Cookie(s.name)
+		} else {
+			var n int
+			v, n = req.uniqueHeader(s.name)
+			if n > 1 {
+				return malformedCredential("the request has more than one "+s.name+" header", bad)
+			}
+		}
+		if v == "" {
+			return s.absentError(a)
+		}
+		for i := 0; i < len(v); i++ {
+			if v[i] <= ' ' || v[i] == 0x7f {
+				return malformedCredential("the API key is malformed", bad)
+			}
+		}
+		if s.opt {
+			*(*Opt[APIKeyCredential])(dst) = Some(APIKeyCredential(v))
+		} else {
+			*(*APIKeyCredential)(dst) = APIKeyCredential(v)
+		}
+	}
+	return nil
 }
 
 // uniqueHeader is the value of the first line of the header called name and how many lines of

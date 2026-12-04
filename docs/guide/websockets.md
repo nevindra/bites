@@ -19,8 +19,10 @@ type Line struct {
 	Text string
 }
 
-func userFromHeader(ctx context.Context, req bites.Request, _ struct{}) (User, error) {
-	name := req.Header("X-User")
+func userFromHeader(ctx context.Context, d struct {
+	Name string `header:"X-User"`
+}) (User, error) {
+	name := d.Name
 	if name == "" {
 		return User{}, bites.Unauthorized("no user")
 	}
@@ -43,22 +45,22 @@ type JoinChat struct {
 
 ## Receiving messages and replying
 
-**Register the route with [`app.WebSocket`](../reference/websocket.md#routerwebsocket); the handler returns an [`Inbox`](../reference/websocket.md#inbox) whose `OnMessage` receives each message already decoded, with the socket it came on.**
+**Register the route with [`app.WebSocket`](../reference/websocket.md#routerwebsocket); the handler returns an [`Inbox`](../reference/websocket.md#inbox) whose `OnMessage` receives each message already decoded; the functions use the `s` your handler was given.**
 
 <!-- compiles: decls -->
 ```go
-func (c *Chat) Join(ctx context.Context, in JoinChat, s *bites.Socket[Line]) (bites.Inbox[Line, Said], error) {
+func (c *Chat) Join(ctx context.Context, in JoinChat, s *bites.Socket[Line]) (bites.Inbox[Said], error) {
 	if err := c.rooms.Subscribe("lobby", s); err != nil {
-		return bites.Inbox[Line, Said]{}, err
+		return bites.Inbox[Said]{}, err
 	}
-	return bites.Inbox[Line, Said]{
-		OnMessage: func(ctx context.Context, s *bites.Socket[Line], m Said) error {
+	return bites.Inbox[Said]{
+		OnMessage: func(ctx context.Context, m Said) error {
 			return c.rooms.Publish("lobby", Line{From: in.User.Name, Text: m.Text})
 		},
-		OnMalformed: func(ctx context.Context, s *bites.Socket[Line], raw []byte, err error) error {
+		OnMalformed: func(ctx context.Context, raw []byte, err error) error {
 			return s.Send(Line{From: "server", Text: "that was not a message"})
 		},
-		OnClose: func(s *bites.Socket[Line], info bites.CloseInfo) {
+		OnClose: func(info bites.CloseInfo) {
 			slog.Info("left", "user", in.User.Name, "status", info.Status, "by_client", info.Remote)
 		},
 	}, nil
@@ -94,13 +96,13 @@ client -> {"text":"hello"}
 server -> {"from":"ada","text":"hello"}
 ```
 
-**The three type parameters are the Input, what the server sends and what it receives; the `Inbox` names the last two, `Inbox[Out, Msg]`.** `Msg` (here `Said`) is decoded from the JSON of each text message and a message that does not decode is [`OnMalformed`](../reference/websocket.md#inbox)'s; `Out` (`Line`) is encoded as JSON for each send. When `Msg` or `Out` is `[]byte` the route takes and sends bytes, a binary frame in either direction, and a `Raw[T]` message keeps the exact bytes beside the decoded value. A mistake in those types is a panic at Registration ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)). Each function of the `Inbox` is given the socket, the same pointer the handler got, so a function declared once (a method of your service) serves every socket of the route without closing over it. `app.WebSocket` returns the route's [`Route`](../reference/app.md#route), which builds its URL as an HTTP route's does.
+**The three type parameters are the Input, what the server sends and what it receives; the `Inbox` names the last, `Inbox[Msg]`; the first two are the handler's own.** `Msg` (here `Said`) is decoded from the JSON of each text message and a message that does not decode is [`OnMalformed`](../reference/websocket.md#inbox)'s; `Out` (`Line`) is encoded as JSON for each send. When `Msg` or `Out` is `[]byte` the route takes and sends bytes, a binary frame in either direction, and a `Raw[T]` message keeps the exact bytes beside the decoded value. A mistake in those types is a panic at Registration ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)). Each function of the `Inbox` closes over the handler's `in` and `s`, as any closure does; the context it is given carries the app's clock and logger, so `bites.Now(ctx)` is the app's time in `OnMessage` as it is in the handler. `app.WebSocket` returns the route's [`Route`](../reference/app.md#route), which builds its URL as an HTTP route's does.
 
 **`OnMessage` runs one message at a time, in order, on the connection's own goroutine, and may block.** A database call in it pauses reading from this socket alone, which is the inbound backpressure. An error it returns closes the socket with [`CloseInternalError`](../reference/websocket.md#closeinternalerror) (1011), and so does a panic, which is recovered ([ADR 0028](../adr/0028-panics-are-recovered-by-the-engine.md)); the error text is not sent to the client. To close with a status of your own, return a [`*bites.CloseError`](../reference/websocket.md#closeerror), wrapped or not: `&bites.CloseError{Status: 4001, Reason: "token expired"}` sends 4001 and that reason. A status a server may not send closes with `CloseInternalError` and is logged. The context is cancelled when the socket starts to close.
 
 **`OnMalformed` decides what a bad message costs.** It receives the message's own bytes and a [`*MalformedError`](../reference/websocket.md#malformederror) (matched by `errors.Is(err, bites.ErrMalformedMessage)`) naming the fields in the message's wire names. Returning `nil` drops the message and keeps the socket; returning an error closes it with `CloseInternalError`, or with the status of a `CloseError`. Without an `OnMalformed`, a malformed message closes the socket with `CloseInvalidData` (1007) and a reason that names the field. A binary frame to a route whose message is not `[]byte` closes with `CloseUnsupportedData` (1003).
 
-**`OnClose` is called once, after the last `OnMessage`, with the socket and how it ended.** [`CloseInfo`](../reference/websocket.md#closeinfo) has the `Status` and `Reason`, `Remote` (true when the client started the close) and `Err` (why a connection ended with no handshake, status 1006). A nil function in the `Inbox` is skipped, except `OnMessage` (below).
+**`OnClose` is called once, after the last `OnMessage`, with how the socket ended.** [`CloseInfo`](../reference/websocket.md#closeinfo) has the `Status` and `Reason`, `Remote` (true when the client started the close) and `Err` (why a connection ended with no handshake, status 1006). A nil function in the `Inbox` is skipped, except `OnMessage` (below).
 
 ## A protocol of several kinds of frame
 
@@ -128,8 +130,8 @@ type ServerFrame struct {
 
 func (ServerFrame) Discriminator() string { return "type" }
 
-func frames() bites.Inbox[ServerFrame, ClientFrame] {
-	return bites.Inbox[ServerFrame, ClientFrame]{OnMessage: func(_ context.Context, s *bites.Socket[ServerFrame], f ClientFrame) error {
+func frames(s *bites.Socket[ServerFrame]) bites.Inbox[ClientFrame] {
+	return bites.Inbox[ClientFrame]{OnMessage: func(_ context.Context, f ClientFrame) error {
 		if m, ok := f.Say.Get(); ok {
 			var out ServerFrame
 			out.Said.Set(SaidFrame{Text: m.Text, By: "ada"})
@@ -148,7 +150,7 @@ A union with only one variant is refused, so a server type with one frame today 
 
 ## A socket that only sends
 
-**A route that only pushes to the client (a status feed, a notification stream) takes `struct{}` as its `Msg` and returns an `Inbox` with no `OnMessage`.** The socket is subscribed or kept for sending as any other is; a message the client sends anyway closes it with `CloseUnsupportedData` (1003) and the reason `this socket takes no messages`, so a client that expected to be heard learns it was not ([ADR 0035](../adr/0035-websockets-are-message-handlers-with-no-user-read-loop.md)).
+**A route that only pushes to the client (a status feed, a notification stream) returns `bites.SendOnly{}`, an `Inbox` with no `OnMessage`.** The socket is subscribed or kept for sending as any other is; a message the client sends anyway closes it with `CloseUnsupportedData` (1003) and the reason `this socket takes no messages`, so a client that expected to be heard learns it was not ([ADR 0035](../adr/0035-websockets-are-message-handlers-with-no-user-read-loop.md)).
 
 <!-- compiles: decls -->
 ```go
@@ -163,12 +165,12 @@ type Status struct {
 
 type Orders struct{ updates *realtime.Topics[Status] } // keyed by the order's id
 
-func (o *Orders) Watch(ctx context.Context, in Watch, s *bites.Socket[Status]) (bites.Inbox[Status, struct{}], error) {
-	return bites.Inbox[Status, struct{}]{}, o.updates.Subscribe(strconv.FormatInt(in.ID, 10), s)
+func (o *Orders) Watch(ctx context.Context, in Watch, s *bites.Socket[Status]) (bites.SendOnly, error) {
+	return bites.SendOnly{}, o.updates.Subscribe(strconv.FormatInt(in.ID, 10), s)
 }
 ```
 
-A client that may send something harmless (a keep-alive of its own) is given an `OnMessage` that ignores it: `OnMessage: func(context.Context, *bites.Socket[Status], struct{}) error { return nil }`, with a `[]byte` `Msg` if what it sends is not JSON.
+A client that may send something harmless (a keep-alive of its own) is given an `OnMessage` that ignores it: `bites.SendOnly{OnMessage: func(context.Context, struct{}) error { return nil }}`, with an `Inbox[[]byte]` if what it sends is not JSON.
 
 ## Sending from anywhere
 
@@ -286,7 +288,7 @@ broker := pgnotify.New(pgnotify.Options{
 })
 // Run holds the one LISTEN connection and reopens it when it drops; Close ends it, after the drain
 // and before the pool it publishes on is closed; Ready makes /readyz follow the connection.
-app.Manage(pool, broker, brokerReady{broker})
+app.Manage(pool, broker)
 
 rooms := realtime.NewTopics("room.", broker, realtime.TopicsOptions[Frame]{
 	GapNotice: func(key string) Frame { return Frame{Kind: "resync"} },
@@ -300,14 +302,14 @@ broker := natsbroker.New(natsbroker.Options{
 	URL:     "nats://nats-1:4222,nats://nats-2:4222",
 	Prefix: "myapp", // the subject of "room.7" is "myapp.room.7"; applications on one server use different prefixes
 })
-app.Manage(broker, brokerReady{broker})
+app.Manage(broker)
 ```
 
 It delivers at most once, so the gap of the third point below is how an application learns it missed a message, and a `Publish` made while the connection is down returns `natsbroker.ErrNotConnected`, which is a [`realtime.ErrBrokerDown`](../reference/realtime.md#realtimeerrbrokerdown), and sends nothing, so the same "treat a failed publish as a log line" applies. A key with a space, a `*` or `>`, or an empty part between dots is refused, because NATS would read it as something else: encode a key that comes from data (hex, or `base64.RawURLEncoding`) before it is given to a `Topics`. Decision: [ADR 0094](../adr/0094-a-nats-broker-is-a-module-with-at-most-once-delivery-and-a-name-is-its-subject.md).
 
-`brokerReady` is the application's three lines, since a broker is a Component with a `Run` and a `Close` and its readiness is the application's to state: `type brokerReady struct{ b realtime.BrokerReadiness }` with `func (r brokerReady) Ready() bool { return r.b.Listening() }`.
+A broker is a Component with a `Run`, a `Ready` and a `Close`, so `Manage` is all the wiring it needs: it starts the connection before the app listens, fails `/readyz` while the connection is down and closes it after the drain. A `realtime.NewLocalBroker()` is a Component too, ready at once, so the same line serves a program of one instance.
 
-**A broker that is closed or loses its credential ends its subscriptions, and the family says so.** A connection that drops and returns is a gap (the third point below); a failure that will not mend, such as `Close` or a revoked credential, is reported once to the topic, which logs it at Error with the topic's name, closes its sockets with [`CloseInternalError`](../reference/websocket.md#closeinternalerror) and ends its event streams with a comment, so a client reconnects and the next socket subscribes again, instead of every socket silently hearing nothing. A `Publish` that fails because the broker is down wraps `realtime.ErrBrokerDown`, and one after `Close` wraps `realtime.ErrBrokerClosed`; a handler that returns either answers 503, and `errors.Is` tells them from a message that is too large (`*realtime.PayloadError`). A broker with a `Listening` method is a [`realtime.BrokerReadiness`](../reference/realtime.md#realtimebrokerreadiness): `app.SetReady(broker.Listening())` is how readiness follows it. A broker you write implements `Subscribe(name, realtime.Subscriber)` and is held to the contract by `bitetest.TestBroker`.
+**A broker that is closed or loses its credential ends its subscriptions, and the family says so.** A connection that drops and returns is a gap (the third point below); a failure that will not mend, such as `Close` or a revoked credential, is reported once to the topic, which logs it at Error with the topic's name, closes its sockets with [`CloseInternalError`](../reference/websocket.md#closeinternalerror) and ends its event streams with a comment, so a client reconnects and the next socket subscribes again, instead of every socket silently hearing nothing. A `Publish` that fails because the broker is down wraps `realtime.ErrBrokerDown`, and one after `Close` wraps `realtime.ErrBrokerClosed`; a handler that returns either answers 503, and `errors.Is` tells them from a message that is too large (`*realtime.PayloadError`). A broker with a `Listening` method is a [`realtime.BrokerReadiness`](../reference/realtime.md#realtimebrokerreadiness), which is how a failed `Publish` is told to be the broker's being down; readiness follows its `Ready` through `Manage`. A broker you write implements `Subscribe(name, realtime.Subscriber)` and is held to the contract by `bitetest.TestBroker`.
 
 Four things hold, and the design is [ADR 0081](../adr/0081-a-topic-reaches-other-instances-through-a-broker-and-postgres-is-a-module.md):
 
@@ -321,7 +323,7 @@ Four things hold, and the design is [ADR 0081](../adr/0081-a-topic-reaches-other
   }
   ```
 - **Notifications can be missed, and the family says so.** Postgres keeps none for a listener that is not connected. When the connection comes back, each key held on this instance is sent its `TopicsOptions.GapNotice`: the framework does not know your message type, so you say what the clients are told, a message that makes them read the history again, and its sockets, event readers and `Listen` functions get it. Without a `GapNotice` the gap is only logged at Warn, one line a second at most.
-- **A key listens while it has a socket, a reader or a function.** A key nobody is in costs the broker nothing. Report `/readyz` as failing while `Listening()` is false (`OnState`), so a balancer sends new sockets to an instance that hears.
+- **A key listens while it has a socket, a reader or a function.** A key nobody is in costs the broker nothing. `/readyz` fails while the broker's `Ready` is false, so a balancer sends new sockets to an instance that hears.
 
 **When a family's message is a [tagged union](#a-protocol-of-several-kinds-of-frame), make the reference a variant that only servers carry**, so no client is told of it: it crosses the broker as any variant, `Resolve` turns it into the one the sockets get, and one that is still there is not sent (a Warn names the topic and the variant):
 
@@ -449,8 +451,8 @@ func NewFeed(b realtime.Broker, sessions *bites.Sessions[Login]) *Feed {
 	return &Feed{sockets: realtime.NewSocketOwners("signout", b, realtime.SocketOwnersOptions{}), sessions: sessions}
 }
 
-func (f *Feed) Join(ctx context.Context, in struct{ Me Account }, s *bites.Socket[Event]) (bites.Inbox[Event, struct{}], error) {
-	return bites.Inbox[Event, struct{}]{}, f.sockets.Add(strconv.FormatInt(in.Me.ID, 10), s)
+func (f *Feed) Join(ctx context.Context, in struct{ Me Account }, s *bites.Socket[Event]) (bites.SendOnly, error) {
+	return bites.SendOnly{}, f.sockets.Add(strconv.FormatInt(in.Me.ID, 10), s)
 }
 
 // Disable signs a user out everywhere: sessions first, so no new request is let in, then sockets.
@@ -485,16 +487,16 @@ A Provider runs once at the handshake, not for each message; a message handler r
 
 ## A browser and its credential
 
-**A browser's `new WebSocket(url)` and `new EventSource(url)` send no header the page chose, so a route they open takes its credential from a cookie or from a ticket in the query.** A cookie needs nothing more: the session user of [security](./security.md#keeping-a-session) is given to `CustomAuth` and works here as on any route. A token kept by the page's script is exchanged first for a short-lived ticket, which the page puts in the URL, and a Provider reads it from a `Query` section of its dependencies (a Provider's dependency struct keeps its `Header`, `Query` and `Cookie` sections). A Provider may read a `Query` section only on a WebSocket route or a route that answers `Events`; it is decoded and checked as the Input's query is, and a strict query (`RejectUnknownQueryKeys`) lets its keys through:
+**A browser's `new WebSocket(url)` and `new EventSource(url)` send no header the page chose, so a route they open takes its credential from a cookie or from a ticket in the query.** A cookie needs nothing more: the session user of [security](./security.md#keeping-a-session) is a Provider like any other and works here as on any route. A token kept by the page's script is exchanged first for a short-lived ticket, which the page puts in the URL, and a Provider reads it from a field of its dependencies tagged `query` (a Provider's dependency struct names the source of each field with a `header`, `query` or `cookie` tag). A Provider may read a `query` field only on a WebSocket route or a route that answers `Events`; it is decoded and checked as the Input's query is, and a strict query (`RejectUnknownQueryKeys`) lets its keys through:
 
 <!-- compiles: decls -->
 ```go
 type Viewer struct{ Name string }
 
-func viewerFromTicket(ctx context.Context, req bites.Request, deps struct {
-	Query struct{ Ticket bites.Opt[string] }
+func viewerFromTicket(ctx context.Context, d struct {
+	Ticket bites.Opt[string] `query:"ticket"`
 }) (Viewer, error) {
-	t, ok := deps.Query.Ticket.Get()
+	t, ok := d.Ticket.Get()
 	if !ok || t == "" {
 		return Viewer{}, bites.Unauthorized("open the socket with ?ticket=, from POST /tickets")
 	}
@@ -504,9 +506,9 @@ func viewerFromTicket(ctx context.Context, req bites.Request, deps struct {
 
 <!-- compiles: body -->
 ```go
-app.Provide(bites.CustomAuth(bites.SecurityScheme{Type: "apiKey", In: "query", Name: "ticket"}, viewerFromTicket))
+app.Provide(viewerFromTicket)
 ```
 
-Make the ticket good once and for a minute: a URL is kept by proxies and, for a page, by the browser's history, though bites' access log writes the path without the query. `CustomAuth` with `In: "query"` puts the scheme in the API document for an event stream route; WebSocket routes are not in it.
+Make the ticket good once and for a minute: a URL is kept by proxies and, for a page, by the browser's history, though bites' access log writes the path without the query. The `ticket` is stated in the API document as a query parameter of an event stream route, since the Provider's `query` field is a parameter of every route that runs it; WebSocket routes are not in it.
 
-The [OpenAPI document](./openapi.md#what-is-left-out) states a WebSocket route as the `get` of its handshake, with its parameters, its credential (the ticket above as an API key in the query), its refusals and its messages under `x-websocket`; a [test](./testing.md#testing-a-websocket) speaks the frames over the in-memory connections.
+The [OpenAPI document](./openapi.md#what-is-left-out) states a WebSocket route as the `get` of its handshake, with its parameters (the ticket above as a query parameter), its refusals and its messages under `x-websocket`; a [test](./testing.md#testing-a-websocket) speaks the frames over the in-memory connections.

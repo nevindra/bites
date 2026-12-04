@@ -30,14 +30,14 @@ func ping(ctx context.Context, in Ping) (Pong, error) {
 func requireToken(token string) bites.Middleware {
 	return bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 		if req.Header("Authorization") != "Bearer "+token {
-			return bites.Problem(401, "missing or wrong token"), nil
+			return bites.Response{}, bites.Unauthorized("missing or wrong token")
 		}
 		return next.Call(ctx), nil
 	})
 }
 ```
 
-[`Problem`](../reference/middleware.md#problem) builds a fresh problem+json answer with a status and a detail, and it carries the request ID when a middleware set one. A middleware can also return an error: `return bites.Response{}, bites.Unauthorized("missing token")` is answered exactly as a handler's error is ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)), and the middleware outside this one then sees that answer as a `Response`. Use `Problem` when you have a status and a sentence, and an error when the code that produced it already returns [`StatusError`](../reference/errors.md#statuserror) values.
+**A middleware refuses a request by returning an error.** `return bites.Response{}, bites.Unauthorized("missing token")` is answered exactly as a handler's error is, a problem+json carrying the request ID ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)), and the middleware outside this one then sees that answer as a `Response`. Any [`StatusError`](../reference/errors.md#statuserror) works (`Forbidden`, `TooManyRequests`, `ServiceUnavailable`), and so does an error of your own that states its answer with `HTTPError`; there is no other way to refuse, so a middleware and a handler refuse the same way ([ADR 0022](../adr/0022-middleware-sees-a-request-view-and-returns-a-response-value.md)).
 
 **[`Next.Call`](../reference/middleware.md#nextcall) never returns an error.** An error from the handler, a Provider or an inner middleware is already a problem+json `Response` by the time `Call` returns, so the middleware outside always sees the final status.
 
@@ -53,7 +53,7 @@ Content-Type: application/problem+json
 {"title":"Unauthorized","status":401,"detail":"missing or wrong token"}
 ```
 
-**A middleware reads one cookie with [`req.Cookie(name)`](../reference/middleware.md#requestcookie)**, which returns the value of the first cookie of that name and whether there was one, with no allocation: `if v, ok := req.Cookie("session"); !ok { return bites.Problem(401, "no session"), nil }`. It reads the `Cookie` header the way the `Cookie` section does (quotes removed, malformed pairs skipped). A handler does not use it: it names the cookie in the `Cookie` section of its Input and receives it decoded and checked ([ADR 0043](../adr/0043-cookies-and-bodies-other-than-json.md)).
+**A middleware reads one cookie with [`req.Cookie(name)`](../reference/middleware.md#requestcookie)**, which returns the value of the first cookie of that name and whether there was one, with no allocation: `if v, ok := req.Cookie("session"); !ok { return bites.Response{}, bites.Unauthorized("no session") }`. It reads the `Cookie` header the way the `Cookie` section does (quotes removed, malformed pairs skipped). A handler does not use it: it names the cookie in the `Cookie` section of its Input and receives it decoded and checked ([ADR 0043](../adr/0043-cookies-and-bodies-other-than-json.md)).
 
 ## Adding a header on the way out
 
@@ -150,7 +150,7 @@ func permissionFor(audit func(op string, status int)) func(bites.RouteInfo) (bit
 		return bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			if !strings.Contains(req.Header("X-Permissions"), perm) {
 				audit(op, 403)
-				return bites.Response{}, bites.Forbidden("missing permission " + perm)
+				return bites.Response{}, bites.Forbidden("missing permission %s", perm)
 			}
 			res := next.Call(ctx)
 			audit(op, res.Status()) // the final status, as the client sees it
@@ -194,7 +194,7 @@ On the way out, a `Response` holds the headers middleware added. A header the ha
 
 **[`Request.SetRequestID`](../reference/middleware.md#requestsetrequestid) gives the request an ID that every problem+json answer then carries as `request_id`.** The [`RequestID`](./first-party-middleware.md#giving-every-request-an-id) middleware calls it for you; write your own only to take the ID from somewhere else.
 
-**[`Request.AddLogAttrs`](../reference/middleware.md#requestaddlogattrs) adds attributes to the request's log record.** The access log is an [Observer](./observability.md) that writes when the request has ended, so what a Provider or any middleware adds shows up on its line ([ADR 0023](../adr/0023-provided-sections-are-checked-at-registration.md)). [`Request.AppendLogAttrs`](../reference/middleware.md#requestappendlogattrs) reads them back, as `append` does.
+**[`Request.AddLogAttrs`](../reference/middleware.md#requestaddlogattrs) adds attributes to the request's log record.** The access log is an [Observer](./observability.md) that writes when the request has ended, so what a Provider or any middleware adds shows up on its line ([ADR 0023](../adr/0023-provided-sections-are-checked-at-registration.md)). A handler, which holds only its context, adds to the same line with [`bites.AddLogAttrs(ctx, slog.Int64("order", id))`](../reference/observability.md#addlogattrs). [`Request.AppendLogAttrs`](../reference/middleware.md#requestappendlogattrs) reads them back, as `append` does.
 
 <!-- compiles: decls -->
 ```go
@@ -208,7 +208,7 @@ var tenantAttr = bites.MiddlewareFunc(func(ctx context.Context, req bites.Reques
 
 ## Saying what a middleware answers and where it belongs
 
-**A middleware that may answer a status of its own, or that only makes sense on the app or only on a group or a route, says so with a [`MiddlewareInfo`](../reference/middleware.md#middlewareinfo).** Give the type a `Describe` method (the [`Describer`](../reference/middleware.md#describer) interface): the API document lists each of `Answers` on every route the middleware is on, and a `Place` of `AppOnly` or `NotOnApp` is refused anywhere else, naming the middleware by its `Name` ([ADR 0022](../adr/0022-middleware-sees-a-request-view-and-returns-a-response-value.md)). The first-party middleware state theirs the same way: a `limit.Rate` answers 429, CORS is `AppOnly`, Idempotency `NotOnApp`.
+**A middleware that may answer a status of its own, or that only makes sense on the app or only on a group or a route, says so with a [`MiddlewareInfo`](../reference/middleware.md#middlewareinfo).** Give the type a `Describe` method (the [`Describer`](../reference/middleware.md#describer) interface): the API document lists each of `Answers` on every route the middleware is on, and a `Place` of `AppOnly`, `NotOnApp` or `First` is refused anywhere else, naming the middleware by its `Name` ([ADR 0022](../adr/0022-middleware-sees-a-request-view-and-returns-a-response-value.md)). The first-party middleware state theirs the same way: a `limit.Rate` answers 429, CORS is `AppOnly`, `RequestID` is `First` (the first middleware the app is given), Idempotency `NotOnApp`.
 
 <!-- compiles: decls -->
 ```go
@@ -217,7 +217,7 @@ type maintenanceWindow struct{ on func() bool }
 
 func (m maintenanceWindow) Serve(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 	if m.on() {
-		return bites.Problem(503, "back soon"), nil
+		return bites.Response{}, bites.ServiceUnavailable("back soon")
 	}
 	return next.Call(ctx), nil
 }
@@ -247,16 +247,11 @@ func countLimited(rate *limit.Rate, limited *atomic.Int64) bites.Middleware {
 **A middleware that could not work is refused before the first request, naming where it was registered** ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)). These mistakes are caught:
 
 - A `nil` middleware or a nil `MiddlewareFunc`, in `app.Use`, `Router.Use` or the `Use` option, panics naming the position of the nil in the call.
-- A middleware given where its `MiddlewareInfo` says it does not belong panics naming it and where it belongs (`GET /x: Use: middleware 1 is CORS, declared AppOnly (...): give it to App.Use, ...`), and so does a `MiddlewareInfo` it cannot keep: one that states something with no `Name`, a status outside 100 to 599, a `Place` that is not one of the three.
+- A middleware given where its `MiddlewareInfo` says it does not belong panics naming it and where it belongs (`GET /x: Use: middleware 1 is CORS, declared AppOnly (...): give it to App.Use, ...`), and so does a `MiddlewareInfo` it cannot keep: one that states something with no `Name`, a status outside 100 to 599, a `Place` that is not one of the four. `RequestID` is declared `First`: given after another middleware, or to a Router or a route, it is refused with the line to change (`app: Use: middleware 2 is RequestID, declared First (...): it was given after ...: give RequestID as the first argument of the app's first Use call, before every other middleware`).
 - A `UseEach` function that is `nil` panics at the call, and an error returned by one is returned by `App.Check` naming the route (above). A `Use`, `UseEach` or `Provide` after `Check` panics, since the routes are already compiled; before it, the order of these calls and of the routes never matters.
 
-```text
-group "/g": Use is called after GET /g/x (at main.go:12) was registered in this group, so it would not reach it: move Use above it
-	registered at main.go:15
-```
-
-`app.Use` after `App.Check` panics, as adding a route does. What cannot be caught is what a middleware does at run time, such as a [`Timeout`](./first-party-middleware.md#cutting-off-a-slow-handler) on a route that returns a stream, because a middleware is opaque beyond what its `MiddlewareInfo` states.
+`app.Use` after `App.Check` panics, as adding a route does. What cannot be caught is what a middleware does at run time, because a middleware is opaque beyond what its `MiddlewareInfo` states; a [`Timeout`](./first-party-middleware.md#cutting-off-a-slow-handler) on a route that returns a stream bounds only the time to produce it.
 
 ## Cost
 
-**A typed request behind middleware costs 2 allocations, the same as without, at any number of layers, and a middleware built by `UseEach` costs what the same `Use` costs.** `Next` is a small struct and the chain's state is pooled, so no layer allocates ([ADR 0003](../adr/0003-the-trade-budget.md)). A fresh `Response` built by a middleware (`Problem`, `NewResponse`) is the short-circuit path and is not budgeted.
+**A typed request behind middleware costs 2 allocations, the same as without, at any number of layers, and a middleware built by `UseEach` costs what the same `Use` costs.** `Next` is a small struct and the chain's state is pooled, so no layer allocates ([ADR 0003](../adr/0003-the-trade-budget.md)). A fresh `Response` built by a middleware (`NewResponse`) or an error it returns is the short-circuit path and is not budgeted.

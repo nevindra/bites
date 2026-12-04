@@ -56,8 +56,7 @@ type outPlan struct {
 	locOff   uintptr
 	statOff  uintptr // Stream: where the Status is
 	etagOff  uintptr // OK, Created, Accepted: where the ETag is
-	linkOff  uintptr // Created: why CreatedAt could not build the Location
-	ctOff    uintptr // Bytes: where the content type is
+	ctOff    uintptr // Bytes, File, Stream: where the content type is
 	hasLoc   bool
 	hasETag  bool
 	mustLoc  bool    // Created and the redirects: an empty Location is a logged 500
@@ -122,6 +121,8 @@ func (a *App) compileOutput(t reflect.Type) (*outPlan, error) {
 				if f, ok := t.FieldByName("Live"); ok {
 					p.liveOff = f.Offset
 				}
+				f, _ = t.FieldByName("ContentType")
+				p.ctOff = f.Offset
 			}
 			if f, ok := t.FieldByName("Header"); ok {
 				p.hdrOff = f.Offset
@@ -147,9 +148,6 @@ func (a *App) compileOutput(t reflect.Type) (*outPlan, error) {
 			}
 			if f, ok := t.FieldByName("ETag"); ok {
 				p.etagOff, p.hasETag = f.Offset, true
-			}
-			if f, ok := t.FieldByName("link"); ok {
-				p.linkOff = f.Offset
 			}
 			if w.kind == wrapFile {
 				for name, off := range map[string]*uintptr{"src": &p.srcOff, "ContentType": &p.ctOff} {
@@ -398,25 +396,18 @@ func (p *outPlan) write(a *App, ex *engine.Exchange, src unsafe.Pointer, ctx con
 	p.noteSize(len(nb) - start)
 }
 
-// locationOK checks the Location of a Created or a redirect before anything is written: a Created
-// whose CreatedAt could not build the URL, or either with an empty Location, is a logged 500
-// naming the route, since a 201 names what it made and a redirect where to go. It reports whether
-// the answer may go on.
+// locationOK checks the Location of a Created or a redirect before anything is written: either
+// with an empty Location is a logged 500 naming the route, since a 201 names what it made and a
+// redirect where to go. It reports whether the answer may go on.
 func (p *outPlan) locationOK(a *App, ex *engine.Exchange, src unsafe.Pointer) bool {
 	if !p.mustLoc {
 		return true
-	}
-	if p.linkOff != 0 {
-		if err := *(*error)(unsafe.Add(src, p.linkOff)); err != nil {
-			a.internalError(ex, refusalf("%s: CreatedAt could not build the Location: %v", p.route, err))
-			return false
-		}
 	}
 	if *(*string)(unsafe.Add(src, p.locOff)) != "" {
 		return true
 	}
 	if p.wk == wrapCreated {
-		a.internalError(ex, refusalf("%s: a Created has an empty Location: a 201 names what it made, so build the answer with bites.CreatedAt(route, body, fill), or set Location to the URL of the record", p.route))
+		a.internalError(ex, refusalf("%s: a Created has an empty Location: a 201 names what it made, so set Location to the URL of the record, as route.URL(in) builds it", p.route))
 	} else {
 		a.internalError(ex, refusalf("%s: %s has an empty Location: a redirect names where to go, so set Location", p.route, aWrap(p.wk)))
 	}

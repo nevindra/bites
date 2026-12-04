@@ -2,6 +2,9 @@ package bites
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"errors"
 	"log/slog"
 	"reflect"
 	"runtime"
@@ -20,13 +23,23 @@ import (
 // need and before the Input is decoded. The policies of every Router a route's Router was made
 // from and its own all run, outermost first, and each must allow; a Router can be closed further
 // with Require, never opened.
+//
+// A Policy is made by Allow, Authenticated, APIKey, BearerToken, SignedURL or AnyOf, and by
+// nothing else: the zero Policy checks nothing and is refused.
 
-// policyDef is one Policy call: the function, its dependencies, and where it was given.
+// policyDef is one Policy: what it needs, what it runs, the credential it states in the API
+// document, and where it was given.
 type policyDef struct {
-	deps  []depField
-	secs  []provSecDef
-	node  provNode
-	where string
+	dt     reflect.Type
+	deps   []depField
+	text   []textDep
+	node   provNode
+	run    policyRunner // what checks one request; the alternatives of an AnyOf have their own
+	alts   []*policyDef // an AnyOf: its alternatives, in order, each a policy with no alternatives
+	cred   *credential  // the credential the policy states in the API document, or nil
+	signer *Signer      // a SignedURL: the Signer whose links it checks
+	label  string       // the function's name or the constructor, and where it was given: the "policy" attribute of a denial
+	where  string
 }
 
 func (d *policyDef) verb() string { return "Policy (at " + d.where + ")" }
@@ -37,47 +50,75 @@ type policyEntry struct {
 	depth int
 }
 
+// policyRunner checks one request for one policy: nil allows, an error is the answer, and
+// errAnswered says the answer is already written. st holds the policy's dependencies.
+type policyRunner interface {
+	check(f *provFrame, st *provStep) error
+}
+
 // Allow makes the Policy of fn, given to App.Require or Router.Require (ADR 0102).
 //
-// fn receives the request view and its dependencies, exactly as a Provider does: D is a struct
-// whose fields are provided types, filled by the route's Providers before fn runs, and Header,
-// Cookie or Query sections, or struct{} when it needs none:
+// fn receives what it needs as D, exactly as a Provider does: a provided type, Request, a
+// credential type, or an unnamed struct of several, whose fields the route's Providers fill before
+// fn runs:
 //
-//	func(ctx context.Context, req bites.Request, deps struct{ User User }) error
+//	func isAdmin(ctx context.Context, u User) error { ... }
+//	app.Require(bites.Allow(isAdmin))
 //
 // A nil error allows the request; an error is the answer, and nothing after it runs (the Input is
 // not decoded, the handler is not called). Return bites.Forbidden for a caller who is known and
 // not allowed; a caller who is not signed in is answered 401 by the Provider the policy depends
 // on. A check that needs the resource the route loads (the owner of a post) is not a policy: the
 // route's Router requires "signed in", and the handler returns Forbidden once it has loaded the
-// post. A nil fn, and a D that is not a struct of provided types and sections, panic here.
-func Allow[D any](fn func(ctx context.Context, req Request, deps D) error) Policy {
+// post. A nil fn, and a D that is not one of the forms a dependency takes, panic here.
+func Allow[D any](fn func(ctx context.Context, d D) error) Policy {
 	where := callerWhere()
 	def, err := newPolicy(fn, where)
 	if err != nil {
-		panic(registrationFailure("Allow", err, where))
+		panic(policyFailure("Allow", err, where))
 	}
-	return Policy{opt: policyOption(def, nil), where: where}
+	return Policy{opt: policyOption(def), where: where}
+}
+
+// Authenticated makes the Policy that allows a request when the Provider of T answers, and answers
+// what the Provider answers when it does not: the 401 of a credential that is absent or not good
+// (ADR 0102). It states "signed in" without a function of its own:
+//
+//	signedIn := app.Require(bites.Authenticated[User]())
+//
+// The Provider of T runs before the policy, so the User the route's handler asks for is the one
+// that was checked. T is a provided type; a type nothing provides is refused when the app is
+// checked.
+func Authenticated[T any]() Policy {
+	where := callerWhere()
+	fn := func(context.Context, T) error { return nil }
+	def, err := newPolicy(fn, where)
+	if err != nil {
+		panic(policyFailure("Authenticated", err, where))
+	}
+	def.label = "bites.Authenticated[" + typeLabel(reflect.TypeFor[T]()) + "] (at " + where + ")"
+	return Policy{opt: policyOption(def), where: where}
 }
 
 // newPolicy checks what can be checked about fn without a route: that it exists and that its
-// dependencies are a struct of exported fields and Header, Cookie or Query sections.
-func newPolicy[D any](fn func(context.Context, Request, D) error, where string) (*policyDef, error) {
+// dependencies are one of the forms a dependency takes.
+func newPolicy[D any](fn func(context.Context, D) error, where string) (*policyDef, error) {
 	if fn == nil {
 		return nil, refusalf("the policy is nil: give the function that decides who may call the route, or use app.Public() if anyone may")
 	}
-	def := &policyDef{where: where}
-	deps, secs, err := readDeps("Policy", "policy", reflect.TypeFor[D](), nil,
-		"the path and the body are the Input's, decoded after the policy has allowed the request: a check that needs the resource the route loads (its owner) belongs in the handler, which returns Forbidden")
+	def := &policyDef{where: where, dt: reflect.TypeFor[D]()}
+	deps, text, err := readDeps("Allow", "policy", def.dt, nil, false)
 	if err != nil {
 		return nil, err
 	}
-	def.deps, def.secs = deps, secs
-	def.node = &policyNode[D]{fn: fn, label: funcName(fn) + " (at " + where + ")"}
+	def.deps, def.text = deps, text
+	def.label = funcName(fn) + " (at " + where + ")"
+	node := &policyNode[D]{fn: fn, def: def}
+	def.node, def.run = node, node
 	return def, nil
 }
 
-// funcName is the name of fn's code with its import path dropped, "main.signedIn" or
+// funcName is the name of fn's code with its import path dropped, "main.isAdmin" or
 // "users.Routes.func1": what an agent reading a log searches the source for.
 func funcName(fn any) string {
 	f := runtime.FuncForPC(reflect.ValueOf(fn).Pointer())
@@ -88,20 +129,55 @@ func funcName(fn any) string {
 	return name[strings.LastIndexByte(name, '/')+1:]
 }
 
-// policyOption is the RouteOption of a Policy: applied in order from the outermost scope inward, it
-// adds the policy to the route's list, refusing it in a scope that states Public.
-func policyOption(def *policyDef, err error) RouteOption {
+// policyOption is the RouteOption of a Policy: applied in order from the outermost scope inward,
+// it adds the policy to the route's list, refusing it in a scope that states Public.
+func policyOption(def *policyDef) RouteOption {
 	return func(c *routeConfig) {
-		if err != nil {
-			c.refuse("%s", err.Error())
-			return
-		}
 		if c.public != "" && c.publicDepth == c.depth {
 			c.refuse("Policy: this scope also states Public (at %s); a scope states who may call its routes (Policy) or that anyone may (Public), not both: keep the one you mean", c.public)
 			return
 		}
+		if s, optional := def.signerOf(); s != nil {
+			if c.signer != nil && c.signer != s {
+				c.refuse("SignedURL: a route is checked by one Signer, and another SignedURL (a Router above may have given one) names a different one: keep one, and give its Signer the old key as a second key to rotate")
+				return
+			}
+			if c.signer == nil {
+				c.signerOptional = optional
+			} else {
+				c.signerOptional = c.signerOptional && optional
+			}
+			c.signer = s
+		}
 		c.policies = append(c.policies[:len(c.policies):len(c.policies)], policyEntry{def: def, depth: c.depth})
 	}
+}
+
+// definition is the policyDef of p, read back from the option it makes: the one place a Policy
+// is opened, by AnyOf.
+func (p Policy) definition() *policyDef {
+	var c routeConfig
+	if p.opt != nil {
+		p.opt(&c)
+	}
+	if len(c.policies) != 1 {
+		return nil
+	}
+	return c.policies[0].def
+}
+
+// signerOf is the Signer a SignedURL among the policy's alternatives checks, and whether a request
+// may pass without its signature (it is one alternative of an AnyOf).
+func (d *policyDef) signerOf() (*Signer, bool) {
+	if d.alts == nil {
+		return d.signer, false
+	}
+	for _, a := range d.alts {
+		if a.signer != nil {
+			return a.signer, true
+		}
+	}
+	return nil, false
 }
 
 // publicOption is the RouteOption of App.Public. Nothing can put a policy around it, since only
@@ -127,34 +203,291 @@ const (
 	howBuiltin = howRoute
 )
 
-// policyNode runs one policy as a step of the route's Providers (provide.go): its dependencies
-// come from the steps before it, and its error is the answer.
+// policyNode runs one policy, made by Allow, as a step of the route's Providers (provide.go): its
+// dependencies come from the steps before it, and its error is the answer.
 type policyNode[D any] struct {
-	fn    func(context.Context, Request, D) error
-	label string // the function's name and where it was given: the "policy" attribute of a denial
+	fn  func(context.Context, D) error
+	def *policyDef
 }
 
-func (p *policyNode[D]) run(f *provFrame, k int) {
-	st := &f.steps[k]
+func (p *policyNode[D]) check(f *provFrame, st *provStep) error {
 	var d D
 	dp := noescapeP(unsafe.Pointer(&d))
 	if (st.header != nil || st.cookie != nil || st.query != nil) && !decodeProviderSections(f, st, dp) {
+		return errAnswered
+	}
+	if err := f.fillDeps(st, dp); err != nil {
+		return err
+	}
+	return p.fn(f.ctx, *(*D)(dp))
+}
+
+func (p *policyNode[D]) run(f *provFrame, k int) { runPolicy(f, k, p, p.def.label) }
+
+// runPolicy is the step of a single policy: check, answer a refusal, or go on.
+func runPolicy(f *provFrame, k int, r policyRunner, label string) {
+	if err := r.check(f, &f.steps[k]); err != nil {
+		if err != errAnswered {
+			// Which policy said no is told to the access log, not to the client (ADR 0102).
+			f.req.AddLogAttrs(slog.String("policy", label))
+			f.a.answerError(f.ex, err)
+		}
 		return
 	}
-	for _, dc := range st.deps {
-		dc.copy(unsafe.Add(dp, dc.off), f.slots[dc.slot])
+	f.next(k)
+}
+
+// requestPolicy is a policy the framework makes that reads the request view only: APIKey,
+// BearerToken, SignedURL.
+type requestPolicy struct {
+	fn  func(f *provFrame, req Request) error
+	def *policyDef
+}
+
+func (p *requestPolicy) check(f *provFrame, st *provStep) error { return p.fn(f, *f.req) }
+func (p *requestPolicy) run(f *provFrame, k int)                { runPolicy(f, k, p, p.def.label) }
+
+func newRequestPolicy(label, where string, cred *credential, signer *Signer, fn func(f *provFrame, req Request) error) Policy {
+	def := &policyDef{where: where, dt: requestType, deps: []depField{{t: requestType, req: true}}, cred: cred, signer: signer, label: label + " (at " + where + ")"}
+	node := &requestPolicy{fn: fn, def: def}
+	def.node, def.run = node, node
+	return Policy{opt: policyOption(def), where: where}
+}
+
+// APIKey makes the Policy that allows a request whose header called header holds key, and answers
+// 401 otherwise (ADR 0054). It is for a shared secret between the app and one caller, a job runner
+// or a partner; keys that belong to many callers are looked up by a Provider that asks for an
+// APIKeyCredential.
+//
+//	keyed := app.Require(bites.APIKey("X-API-Key", settings.APIKey))
+//
+// The key is compared in constant time, over hashes of both, so the comparison reveals nothing of
+// the key's length or content. A request without the header is a 401 that wraps ErrNoCredential,
+// with WWW-Authenticate: APIKey realm="api", header="X-API-Key"; one with a different key is a 401
+// with the same challenge; the header twice is a 400. A key in the query is not read. The API
+// document states an apiKey scheme on the route. It panics when key is empty (an unset setting,
+// which would otherwise be a key anyone could guess), or header is not a header name or is
+// Authorization or Cookie (use BearerToken for a token in Authorization).
+func APIKey(header string, key Secret) Policy {
+	where := callerWhere()
+	switch {
+	case !isToken(header):
+		panic(refusePolicy("APIKey", where, "the header %q is not an HTTP header name: write a name such as X-API-Key", header))
+	case strings.EqualFold(header, "Authorization") || strings.EqualFold(header, "Cookie"):
+		panic(refusePolicy("APIKey", where, "the header is %s, whose value is not a bare key: use bites.BearerToken for a token in Authorization, or a header of the key's own (X-API-Key)", header))
+	case key.Reveal() == "":
+		panic(refusePolicy("APIKey", where, "the key is empty, which would be a key anyone can send (an unset setting): give the Secret the application keeps outside its source"))
 	}
-	if err := p.fn(f.ctx, *f.req, d); err != nil {
-		// Which policy said no is told to the access log, not to the client (ADR 0102).
-		f.req.AddLogAttrs(slog.String("policy", p.label))
-		f.a.answerError(f.ex, err)
-		return
+	want := sha256.Sum256([]byte(key.Reveal()))
+	spec := &credSpec{kind: credAPIKey, in: "header", name: header}
+	return newRequestPolicy("bites.APIKey", where, spec.credential(), nil, func(f *provFrame, req Request) error {
+		v, n := req.uniqueHeader(header)
+		switch {
+		case n > 1:
+			_, _, bad := spec.challenge(f.a)
+			return malformedCredential("the request has more than one "+header+" header", bad)
+		case v == "":
+			return spec.absentError(f.a)
+		}
+		// v is read, never written: viewed as bytes without the copy a conversion makes.
+		got := sha256.Sum256(unsafe.Slice(unsafe.StringData(v), len(v)))
+		if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
+			absentChallenge, _, _ := spec.challenge(f.a)
+			return (&StatusError{Status: 401, Message: "the API key is not valid"}).withChallenge(absentChallenge)
+		}
+		return nil
+	})
+}
+
+// BearerToken makes the Policy that allows a request whose Authorization header is Bearer token,
+// and answers 401 otherwise (ADR 0054). It is for a shared secret between the app and one caller;
+// a token that belongs to a user is a BearerCredential a Provider verifies.
+//
+//	withToken := app.Require(bites.BearerToken(settings.Token))
+//
+// The token is compared in constant time, over hashes. A request with no Bearer token is a 401 that
+// wraps ErrNoCredential, with WWW-Authenticate: Bearer realm="api"; a different token is a 401 with
+// error="invalid_token"; a malformed Authorization header is a 400. The API document states an
+// http bearer scheme on the route. It panics when token is empty.
+func BearerToken(token Secret) Policy {
+	where := callerWhere()
+	if token.Reveal() == "" {
+		panic(refusePolicy("BearerToken", where, "the token is empty, which would be a token anyone can send (an unset setting): give the Secret the application keeps outside its source"))
 	}
-	if k+1 < len(f.steps) {
-		f.steps[k+1].node.run(f, k+1)
-	} else {
-		f.tail.afterProviders(f)
+	want := sha256.Sum256([]byte(token.Reveal()))
+	spec := &credSpec{kind: credBearer}
+	return newRequestPolicy("bites.BearerToken", where, spec.credential(), nil, func(f *provFrame, req Request) error {
+		v, n := req.uniqueHeader("Authorization")
+		if n > 1 {
+			_, _, bad := spec.challenge(f.a)
+			return malformedCredential("the request has more than one Authorization header", bad)
+		}
+		rest, ok := cutScheme(v, "Bearer")
+		if !ok {
+			return spec.absentError(f.a)
+		}
+		if !isB64Token(rest) {
+			_, _, bad := spec.challenge(f.a)
+			return malformedCredential("the Bearer token is malformed", bad)
+		}
+		got := sha256.Sum256(unsafe.Slice(unsafe.StringData(rest), len(rest)))
+		if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
+			_, invalid, _ := spec.challenge(f.a)
+			return (&StatusError{Status: 401, Message: "the Bearer token is not valid"}).withChallenge(invalid)
+		}
+		return nil
+	})
+}
+
+// withChallenge is e with the WWW-Authenticate challenge, when there is one.
+func (e *StatusError) withChallenge(challenge string) *StatusError {
+	if challenge == "" {
+		return e
 	}
+	return e.WithHeader("WWW-Authenticate", challenge)
+}
+
+// SignedURL makes the Policy that allows a request whose "expires" and "signature" query
+// parameters s signed for its method, path and query and whose expiry has not passed (ADR 0101). It
+// is checked before the Input is decoded, so a link that is not good costs the app nothing more.
+//
+//	downloads := app.Require(bites.SignedURL(signer))
+//
+// A request with no signature is a 401 that wraps ErrNoCredential, which is what lets AnyOf offer
+// a signed link or a token on one route. A signature that is present and does not match (the URL
+// was changed, was signed for another method or path, or with a key the app no longer has), one
+// that is malformed or repeated, and one whose expiry has passed are all a 403 whose message says
+// which, so the answer tells a forger nothing more than a client holding a real link needs. The
+// expiry is read on the app's clock (Options.Clock), so a test moves it with a bitetest clock.
+//
+// The two parameters belong to the framework: a route behind SignedURL whose Input reads a query
+// field called "expires" or "signature" is refused, and RejectUnknownQueryKeys lets them
+// through. The API document states them as required query parameters, and 401 and 403. Make the
+// links with Signer.SignURL(route, in, expires). It panics when s is nil or has no key.
+func SignedURL(s *Signer) Policy {
+	where := callerWhere()
+	if s == nil || len(s.keys) == 0 {
+		panic(refusePolicy("SignedURL", where, "the Signer has no key: make one with bites.NewSigner(key) and give it here"))
+	}
+	return newRequestPolicy("bites.SignedURL", where, nil, s, func(f *provFrame, req Request) error { return s.check(f.ctx, req) })
+}
+
+// AnyOf makes the Policy that allows a request when one of its policies does, trying them in the
+// order given (ADR 0102):
+//
+//	app.Require(bites.AnyOf(bites.SignedURL(signer), bites.BearerToken(token)))
+//
+// A policy whose credential is absent, an error that wraps ErrNoCredential, passes to the next. Any
+// other refusal is the answer at once: a signature that is present and wrong is a 403 and never
+// falls back to the token, and a token that is present and wrong is a 401. When every policy finds
+// its credential absent, the answer is the first one's 401, which carries the challenges of the
+// others. The Providers the policies need run before the AnyOf, and one that only an AnyOf needs
+// is answered by the AnyOf: a failure of it that wraps ErrNoCredential passes to the next policy.
+//
+// The API document lists each policy's credential as an alternative of the route's security. It
+// panics when fewer than two policies are given, a policy is the zero Policy, two policies read the
+// same credential (the second would never run), or two name different Signers.
+func AnyOf(p Policy, more ...Policy) Policy {
+	where := callerWhere()
+	if len(more) == 0 {
+		panic(refusePolicy("AnyOf", where, "it chooses among two policies or more, and one is given: give a single policy to Require directly"))
+	}
+	var leaves []*policyDef
+	for i, q := range append([]Policy{p}, more...) {
+		d := q.definition()
+		if d == nil {
+			panic(refusePolicy("AnyOf", where, "policy %d is the zero Policy, which checks nothing: make one with bites.Allow, bites.Authenticated, bites.APIKey, bites.BearerToken or bites.SignedURL", i+1))
+		}
+		for _, leaf := range d.leaves() {
+			for _, prev := range leaves {
+				if leaf.cred != nil && prev.cred != nil && leaf.cred.place() == prev.cred.place() {
+					panic(refusePolicy("AnyOf", where, "policy %d reads %s, as an earlier one does, so it would never run: keep one of the two", i+1, leaf.cred.place()))
+				}
+				if leaf.signer != nil && prev.signer != nil && leaf.signer != prev.signer {
+					panic(refusePolicy("AnyOf", where, "policy %d is a SignedURL of another Signer than an earlier one: a route is checked by one Signer, so give it the old key as a second key to rotate", i+1))
+				}
+			}
+			leaves = append(leaves, leaf)
+		}
+	}
+	def := &policyDef{where: where, alts: leaves, label: "bites.AnyOf (at " + where + ")"}
+	node := &anyOfNode{def: def}
+	def.node = node
+	return Policy{opt: policyOption(def), where: where}
+}
+
+// policyFailure is the panic value of a policy constructor whose function was refused: the
+// message already names the constructor when readDeps wrote it.
+func policyFailure(fn string, err error, where string) *RegistrationError {
+	if strings.HasPrefix(err.Error(), fn+": ") {
+		return &RegistrationError{msg: err.Error() + "\n\tregistered at " + where}
+	}
+	return registrationFailure(fn, err, where)
+}
+
+// refusePolicy is the panic value of a constructor of a Policy that was given what cannot work.
+func refusePolicy(fn, where, format string, args ...any) *RegistrationError {
+	return registrationFailure(fn, refusalf(format, args...), where)
+}
+
+// anyOfNode runs the alternatives of an AnyOf in order as one step: each alternative's own
+// dependencies are in the step's alts.
+type anyOfNode struct {
+	def *policyDef
+}
+
+func (n *anyOfNode) run(f *provFrame, k int) {
+	st := &f.steps[k]
+	var first error
+	var challenges []string
+	for i, leaf := range n.def.alts {
+		err := leaf.run.check(f, &st.alts[i])
+		if err == nil {
+			f.next(k)
+			return
+		}
+		if err == errAnswered {
+			return
+		}
+		if !errors.Is(err, ErrNoCredential) {
+			f.req.AddLogAttrs(slog.String("policy", leaf.label))
+			f.a.answerError(f.ex, err)
+			return
+		}
+		if first == nil {
+			first = err
+		}
+		if se := findStatus(err); se != nil {
+			for _, h := range se.headers {
+				if foldEq(h.name, "WWW-Authenticate") {
+					challenges = append(challenges, h.value)
+				}
+			}
+		}
+	}
+	f.req.AddLogAttrs(slog.String("policy", n.def.alts[0].label))
+	f.a.answerError(f.ex, withChallenges(first, challenges))
+}
+
+// withChallenges gives the 401 err every challenge in challenges it does not carry already.
+func withChallenges(err error, challenges []string) error {
+	ce, ok := err.(*credentialError)
+	if !ok {
+		return err
+	}
+	se := ce.se
+	for _, c := range challenges {
+		have := false
+		for _, h := range se.headers {
+			if foldEq(h.name, "WWW-Authenticate") && h.value == c {
+				have = true
+			}
+		}
+		if !have {
+			se = se.WithHeader("WWW-Authenticate", c)
+		}
+	}
+	return newCredentialError(se)
 }
 
 // guardTail is the rest of a route that has no Input (Static, OpenAPI, ServeMetrics) once its

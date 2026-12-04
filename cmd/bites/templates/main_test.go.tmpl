@@ -216,7 +216,7 @@ func actingAs(t *testing.T, srv *bitetest.Server, deps Deps, email string) *brow
 	if err != nil {
 		t.Fatal(err)
 	}
-	return wrap(bitetest.ActingAs(srv, newSessions(deps), Login{UserID: acct.ID}))
+	return wrap(bitetest.ActingAs(srv, newSessions(bites.New(bites.Options{}), deps), Login{UserID: acct.ID}))
 }
 
 // emailOf is an address of the test's own, so tests that run at once never share an account.

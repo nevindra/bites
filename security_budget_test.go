@@ -145,18 +145,20 @@ func TestTheSecurityMiddlewareAndProvidersCostWhatTheirADRsSay(t *testing.T) {
 		t.Skip("the race detector changes allocation counts")
 	}
 	const token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZGEifQ.c2lnbmF0dXJlLXNpZ25hdHVyZQ"
-	bearer := BearerAuth(func(_ context.Context, tok string) (budgetUser, error) {
-		if tok != token {
-			return budgetUser{}, ErrInvalidCredentials
+	bearer := func(_ context.Context, tok BearerCredential) (budgetUser, error) {
+		if string(tok) != token {
+			return budgetUser{}, Unauthorized("the token is not valid")
 		}
 		return budgetUser{ID: "ada"}, nil
-	})
-	apiKey := APIKeyAuth(func(_ context.Context, key string) (budgetUser, error) {
-		if key != "k_live_0123456789abcdef" {
-			return budgetUser{}, ErrInvalidCredentials
+	}
+	apiKey := func(_ context.Context, d struct {
+		Key APIKeyCredential `header:"X-API-Key"`
+	}) (budgetUser, error) {
+		if string(d.Key) != "k_live_0123456789abcdef" {
+			return budgetUser{}, Unauthorized("the key is not valid")
 		}
 		return budgetUser{ID: "svc"}, nil
-	})
+	}
 	csrfMW := CSRF(CSRFOptions{Origins: []string{"https://app.example.com"}})
 	const csrfTok = "q1w2e3r4t5y6u7i8o9p0a1s2d3f4g5h6j7k8l9z0x1c"
 	for _, tc := range []struct {
@@ -169,17 +171,25 @@ func TestTheSecurityMiddlewareAndProvidersCostWhatTheirADRsSay(t *testing.T) {
 			a.Use(SecurityHeaders(SecurityHeadersOptions{CrossOriginOpenerPolicy: "same-origin-allow-popups", CrossOriginEmbedderPolicy: "credentialless", CrossOriginResourcePolicy: "cross-origin"}))
 			a.Public().Post("/users/{id}", budgetHandler)
 		}, 2},
-		{"BearerAuth, a token that verifies", "Authorization: Bearer " + token + "\r\n", func(a *App) { a.Provide(bearer); a.Public().Post("/users/{id}", budgetAuthedHandler) }, 2},
+		{"a Provider of a BearerCredential, a token that verifies", "Authorization: Bearer " + token + "\r\n", func(a *App) { a.Provide(bearer); a.Public().Post("/users/{id}", budgetAuthedHandler) }, 2},
 		{"CSRF, a POST from the same origin", "Cookie: s=1\r\nSec-Fetch-Site: same-origin\r\n", func(a *App) { a.Use(csrfMW); a.Public().Post("/users/{id}", budgetHandler) }, 2},
 		{"CSRF, a POST with the token and no Origin", "Cookie: s=1; __Host-csrf=" + csrfTok + "\r\nX-CSRF-Token: " + csrfTok + "\r\n", func(a *App) { a.Use(csrfMW); a.Public().Post("/users/{id}", budgetHandler) }, 2},
-		{"APIKeyAuth, a key that verifies", "X-API-Key: k_live_0123456789abcdef\r\n", func(a *App) { a.Provide(apiKey); a.Public().Post("/users/{id}", budgetAuthedHandler) }, 2},
-		{"AnyAuth of Bearer and an API key, the key, its second", "X-API-Key: k_live_0123456789abcdef\r\n", func(a *App) { a.Provide(AnyAuth(bearer, apiKey)); a.Public().Post("/users/{id}", budgetAuthedHandler) }, 2},
-		{"CustomAuth around the Bearer Provider", "Authorization: Bearer " + token + "\r\n", func(a *App) {
-			a.Provide(CustomAuth(SecurityScheme{Type: "http", Scheme: "bearer", BearerFormat: "JWT"}, bearer))
-			a.Public().Post("/users/{id}", budgetAuthedHandler)
+		{"a Provider of an APIKeyCredential, a key that verifies", "X-API-Key: k_live_0123456789abcdef\r\n", func(a *App) { a.Provide(apiKey); a.Public().Post("/users/{id}", budgetAuthedHandler) }, 2},
+		{"Authenticated over the Bearer Provider, a token that verifies", "Authorization: Bearer " + token + "\r\n", func(a *App) {
+			a.Provide(bearer)
+			a.Require(Authenticated[budgetUser]()).Post("/users/{id}", budgetAuthedHandler)
 		}, 2},
-		{"an Opt field of BearerAuth, a token that verifies", "Authorization: Bearer " + token + "\r\n", func(a *App) { a.Provide(bearer); a.Public().Post("/users/{id}", budgetOptHandler) }, 2},
-		{"an Opt field of BearerAuth, no credential", "", func(a *App) { a.Provide(bearer); a.Public().Post("/users/{id}", budgetOptHandler) }, 2},
+		{"APIKey, a key that matches", "X-API-Key: k_live_0123456789abcdef\r\n", func(a *App) {
+			a.Require(APIKey("X-API-Key", NewSecret("k_live_0123456789abcdef"))).Post("/users/{id}", budgetHandler)
+		}, 2},
+		{"BearerToken, a token that matches", "Authorization: Bearer " + token + "\r\n", func(a *App) {
+			a.Require(BearerToken(NewSecret(token))).Post("/users/{id}", budgetHandler)
+		}, 2},
+		{"AnyOf a Bearer token and an API key, the key, its second", "X-API-Key: k_live_0123456789abcdef\r\n", func(a *App) {
+			a.Require(AnyOf(BearerToken(NewSecret(token)), APIKey("X-API-Key", NewSecret("k_live_0123456789abcdef")))).Post("/users/{id}", budgetHandler)
+		}, 2},
+		{"an Opt field of the Bearer Provider's value, a token that verifies", "Authorization: Bearer " + token + "\r\n", func(a *App) { a.Provide(bearer); a.Public().Post("/users/{id}", budgetOptHandler) }, 2},
+		{"an Opt field of the Bearer Provider's value, no credential", "", func(a *App) { a.Provide(bearer); a.Public().Post("/users/{id}", budgetOptHandler) }, 2},
 	} {
 		c := memRigWith(t, nil, tc.reg)
 		got := keepAlive(t, c, postWith("/users/42?expand=true&page=3", tc.extra, typedBody), "HTTP/1.1 200 OK")
@@ -200,19 +210,21 @@ type budgetCartIn struct {
 }
 
 // TestASessionCostsTheAllocationsADR0056Names measures a route that reads a session from its
-// cookie, and one that also saves it. The numbers are named in ADR 0056 and held here exactly.
+// cookie, and one that also changes it with Set. The numbers ADR 0056 named before Set and Clear
+// were saved after the handler (6 and 18, exactly) are held here as ceilings: the route now costs 5
+// and 13, which TestARouteThatReadsOrSetsItsSessionAllocatesWhatTheSessionRouteOfADR0056Names holds
+// exactly.
 func TestASessionCostsTheAllocationsADR0056Names(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
-	k := make([]byte, SessionKeyLen)
+	var k Key
 	for i := range k {
 		k[i] = byte(i + 1)
 	}
-	carts := NewSessions[budgetCart](SessionOptions{Keys: [][]byte{k}})
-	// A cookie made by the same Sessions: Save on a Session it filled from nothing.
-	seed := Session[budgetCart]{s: carts, clk: clock.NewFake(time.Now())}
-	c, err := seed.Save(context.Background(), budgetCart{Items: []string{"tea", "milk"}})
+	// A cookie made by the same keys: the save a handler's Set causes, on a session made from nothing.
+	seedApp := New(Options{})
+	c, err := NewSessions[budgetCart](seedApp, SessionOptions{Keys: []Key{k}}).issue(seedApp, budgetCart{Items: []string{"tea", "milk"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,28 +233,30 @@ func TestASessionCostsTheAllocationsADR0056Names(t *testing.T) {
 		return []byte("GET " + target + " HTTP/1.1\r\nHost: x\r\n" + cookie + "\r\n")
 	}
 	read := memRigWith(t, nil, func(a *App) {
-		a.Provide(carts.Load)
-		a.Public().Get("/c/{id}", func(_ context.Context, in budgetCartIn) (budgetCart, error) { return in.S.Value, nil })
+		NewSessions[budgetCart](a, SessionOptions{Keys: []Key{k}})
+		a.Public().Get("/c/{id}", func(_ context.Context, in budgetCartIn) (budgetCart, error) { v, _ := in.S.Get(); return v, nil })
 	})
 	gotRead := keepAlive(t, read, get("/c/1"), "HTTP/1.1 200 OK")
 	saved := memRigWith(t, nil, func(a *App) {
-		a.Provide(carts.Load)
-		a.Public().Get("/c/{id}", func(ctx context.Context, in budgetCartIn) (OK[budgetCart], error) {
-			c, err := in.S.Save(ctx, in.S.Value)
-			return OK[budgetCart]{Body: in.S.Value, Cookies: []SetCookie{c}}, err
+		NewSessions[budgetCart](a, SessionOptions{Keys: []Key{k}})
+		a.Public().Get("/c/{id}", func(_ context.Context, in budgetCartIn) (budgetCart, error) {
+			v, _ := in.S.Get()
+			in.S.Set(v)
+			return v, nil
 		})
 	})
 	gotSave := keepAlive(t, saved, get("/c/1"), "HTTP/1.1 200 OK")
-	t.Logf("a session read from its cookie: %v allocations per request; read and saved: %v", gotRead, gotSave)
-	// Read: the slab and the context, the decoded cookie (opened in place), and what decoding a
-	// budgetCart of two items allocates (the slice and its two strings).
-	if gotRead != 6 {
-		t.Errorf("a session read: allocs/request = %v, want exactly 6", gotRead)
+	t.Logf("a session read from its cookie: %v allocations per request; read and changed with Set: %v", gotRead, gotSave)
+	// ADR 0056 names 6 for a read and 18 for a read and a save, for a budgetCart of two items; they
+	// are held as the most the route may cost. Read: the slab and the context, the session's state
+	// with the cookie opened in it, and what decoding a budgetCart of two items allocates (the slice
+	// and its two strings). Set: the encoding, the sealing and the base64 text, and the Set-Cookie
+	// value the framework adds to the head after the handler.
+	if gotRead > 6 {
+		t.Errorf("a session read: allocs/request = %v, want at most 6", gotRead)
 	}
-	// Saved: the read, then encoding, sealing and base64, the Cookies slice of the answer and the
-	// Set-Cookie line the engine writes, 12 more.
-	if gotSave != 18 {
-		t.Errorf("a session read and saved: allocs/request = %v, want exactly 18", gotSave)
+	if gotSave > 18 {
+		t.Errorf("a session read and changed with Set: allocs/request = %v, want at most 18", gotSave)
 	}
 }
 

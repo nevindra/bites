@@ -102,10 +102,10 @@ func sampleApp() *bites.App {
 		return answer{}.B(bites.OK[Pet]{Body: Pet{Name: "Rex"}}), nil
 	})
 	app.Public().Get("/feed/{room}", func(ctx context.Context, in Feed) (bites.Events[Tick], error) {
-		return bites.Events[Tick]{Send: func(ctx context.Context, e bites.EventSender[Tick]) error { return nil }}, nil
+		return bites.Events[Tick]{Run: func(ctx context.Context, e bites.EventSender[Tick]) error { return nil }}, nil
 	})
-	app.Public().WebSocket("/chat/{room}", func(ctx context.Context, in Chat, s *bites.Socket[Line]) (bites.Inbox[Line, Said], error) {
-		return bites.Inbox[Line, Said]{}, nil
+	app.Public().WebSocket("/chat/{room}", func(ctx context.Context, in Chat, s *bites.Socket[Line]) (bites.Inbox[Said], error) {
+		return bites.Inbox[Said]{}, nil
 	})
 	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Sample", Version: "1.2.3"})
 	return app

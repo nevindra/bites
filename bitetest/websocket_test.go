@@ -26,10 +26,10 @@ func startEcho(t *testing.T, closed chan bites.CloseInfo) (*bitetest.Server, *bi
 	clk := bitetest.NewClock()
 	app := bites.New(bites.Options{Clock: clk})
 
-	app.Public().WebSocket("/rooms/{id}", func(_ context.Context, _ in, s *bites.Socket[out]) (bites.Inbox[out, msg], error) {
-		return bites.Inbox[out, msg]{
-			OnMessage: func(_ context.Context, _ *bites.Socket[out], m msg) error { return s.Send(out{Text: m.Text}) },
-			OnClose: func(_ *bites.Socket[out], i bites.CloseInfo) {
+	app.Public().WebSocket("/rooms/{id}", func(_ context.Context, _ in, s *bites.Socket[out]) (bites.Inbox[msg], error) {
+		return bites.Inbox[msg]{
+			OnMessage: func(_ context.Context, m msg) error { return s.Send(out{Text: m.Text}) },
+			OnClose: func(i bites.CloseInfo) {
 				if closed != nil {
 					closed <- i
 				}
@@ -147,8 +147,8 @@ func TestSendJSONWritesTheRoutesOwnTypeUnderTheAppsNamingPolicy(t *testing.T) {
 	for name, opts := range map[string][]func(*bites.Options){"SnakeCase": nil, "CamelCase": {func(o *bites.Options) { o.Naming = bites.CamelCase }}} {
 		app := bites.New(optionsOf(append([]func(*bites.Options){func(o *bites.Options) { o.Clock = bitetest.NewClock() }}, opts...)...))
 
-		app.Public().WebSocket("/echo", func(_ context.Context, _ struct{}, s *bites.Socket[camelMsg]) (bites.Inbox[camelMsg, camelMsg], error) {
-			return bites.Inbox[camelMsg, camelMsg]{OnMessage: func(_ context.Context, _ *bites.Socket[camelMsg], m camelMsg) error { return s.Send(m) }}, nil
+		app.Public().WebSocket("/echo", func(_ context.Context, _ struct{}, s *bites.Socket[camelMsg]) (bites.Inbox[camelMsg], error) {
+			return bites.Inbox[camelMsg]{OnMessage: func(_ context.Context, m camelMsg) error { return s.Send(m) }}, nil
 		})
 		w := bitetest.Start(t, app).DialWS(bitetest.WSRequest{Target: "/echo"})
 		w.SendJSON(camelMsg{ItemName: "lamp"})
@@ -165,11 +165,11 @@ func TestQuietPassesForASocketTheTopicDidNotReachAndFailsNamingAMessageThatArriv
 	f := &fakeTB{TB: t}
 	app := bites.New()
 
-	app.Public().WebSocket("/rooms/{id}", func(_ context.Context, r in, s *bites.Socket[out]) (bites.Inbox[out, msg], error) {
+	app.Public().WebSocket("/rooms/{id}", func(_ context.Context, r in, s *bites.Socket[out]) (bites.Inbox[msg], error) {
 		if r.ID == 1 {
 			members.Subscribe("k", s)
 		}
-		return bites.Inbox[out, msg]{}, nil
+		return bites.Inbox[msg]{}, nil
 	})
 	srv := bitetest.Start(f, app)
 	member := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1"})
@@ -196,9 +196,9 @@ func TestPendingReturnsTheDataMessagesQueuedInOrderAndRemovesThemFromWhatIsLeftT
 	all := realtime.NewTopics[out]("t.", realtime.NewLocalBroker(), realtime.TopicsOptions[out]{})
 	app := bites.New()
 
-	app.Public().WebSocket("/rooms/{id}", func(_ context.Context, _ in, s *bites.Socket[out]) (bites.Inbox[out, msg], error) {
+	app.Public().WebSocket("/rooms/{id}", func(_ context.Context, _ in, s *bites.Socket[out]) (bites.Inbox[msg], error) {
 		all.Subscribe("k", s)
-		return bites.Inbox[out, msg]{}, nil
+		return bites.Inbox[msg]{}, nil
 	})
 	srv := bitetest.Start(t, app)
 	w := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1"})
@@ -230,9 +230,9 @@ func TestPendingReturnsAClosePastTheDataBeforeItAsTheLastMessage(t *testing.T) {
 	sockets := make(chan *bites.Socket[out], 1)
 	app := bites.New()
 
-	app.Public().WebSocket("/rooms/{id}", func(_ context.Context, _ in, s *bites.Socket[out]) (bites.Inbox[out, msg], error) {
+	app.Public().WebSocket("/rooms/{id}", func(_ context.Context, _ in, s *bites.Socket[out]) (bites.Inbox[msg], error) {
 		sockets <- s
-		return bites.Inbox[out, msg]{}, nil
+		return bites.Inbox[msg]{}, nil
 	})
 	w := bitetest.Start(t, app).DialWS(bitetest.WSRequest{Target: "/rooms/1"})
 	s := <-sockets
@@ -253,9 +253,9 @@ func TestQuietPassesTooEarlyForAFrameAnAsyncBrokerHasNotDeliveredAndAReadOfTheEx
 	topic := realtime.NewTopics[out]("room.", bus, realtime.TopicsOptions[out]{})
 	app := bites.New()
 
-	app.Public().WebSocket("/rooms/{id}", func(_ context.Context, _ in, s *bites.Socket[out]) (bites.Inbox[out, msg], error) {
+	app.Public().WebSocket("/rooms/{id}", func(_ context.Context, _ in, s *bites.Socket[out]) (bites.Inbox[msg], error) {
 		topic.Subscribe("1", s)
-		return bites.Inbox[out, msg]{}, nil
+		return bites.Inbox[msg]{}, nil
 	})
 	w := bitetest.Start(t, app).DialWS(bitetest.WSRequest{Target: "/rooms/1"})
 	for topic.Len("1") != 1 {
@@ -311,8 +311,8 @@ func TestAWebSocketMessageReadsIntoATaggedUnionWithTheAppsCodecWhateverVariantAr
 	clk := bitetest.NewClock()
 	app := bites.New(bites.Options{Clock: clk})
 
-	app.Public().WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[serverFrame]) (bites.Inbox[serverFrame, clientFrame], error) {
-		return bites.Inbox[serverFrame, clientFrame]{OnMessage: func(_ context.Context, _ *bites.Socket[serverFrame], f clientFrame) error {
+	app.Public().WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[serverFrame]) (bites.Inbox[clientFrame], error) {
+		return bites.Inbox[clientFrame]{OnMessage: func(_ context.Context, f clientFrame) error {
 			j, _ := f.Join.Get()
 			var out serverFrame
 			if j.RoomID == 0 {

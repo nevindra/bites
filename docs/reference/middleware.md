@@ -1,6 +1,6 @@
 # Middleware
 
-**The Middleware interface, the MiddlewareFunc adapter, the MiddlewareInfo a middleware states about itself and Wrap that keeps it, the read-only Request view and the Response value it works with, the Use option, and the first-party middleware CORS, RequestID and Timeout.**
+**The Middleware interface, the MiddlewareFunc adapter, the MiddlewareInfo a middleware states about itself and Wrap that keeps it, the read-only Request view and the Response value it works with, the Use option, and the first-party middleware CORS and RequestID, and the Timeout option.**
 
 **Guide:** [middleware](../guide/middleware.md) · **Design:** [middleware and Providers](../design/middleware-and-providers.md)
 
@@ -12,7 +12,7 @@ An error from a handler, a Provider or an inner middleware is already a problem+
 
 Allocations: a typed POST behind any number of layers of middleware, at app, group or route level, is 2, the same as without. Each of the first-party middleware adds none on its own ([ADR 0003](../adr/0003-the-trade-budget.md), [ADR 0032](../adr/0032-four-first-party-middleware.md)). The fourth, `AccessLog`, is an Observer given with `Options.Observers`, not a middleware; it is on the [observability](./observability.md#accesslog) page.
 
-What a middleware states about itself is its [`MiddlewareInfo`](#middlewareinfo), read through the optional [`Describer`](#describer) interface and nothing else: the statuses it may answer, which the API document lists on every route it is on, and where it may be given. The first-party middleware declare theirs the same way (CORS is `AppOnly`, Idempotency `NotOnApp`, a `limit.Rate` answers 429, a `limit.Concurrency` 503, CSRF 403), so a middleware is never recognised by its code, and one wrapped with [`Wrap`](#wrap) keeps what it declared.
+What a middleware states about itself is its [`MiddlewareInfo`](#middlewareinfo), read through the optional [`Describer`](#describer) interface and nothing else: the statuses it may answer, which the API document lists on every route it is on, and where it may be given. The first-party middleware declare theirs the same way (CORS is `AppOnly`, RequestID `First`, Idempotency `NotOnApp`, a `limit.Rate` answers 429, a `limit.Concurrency` 503, CSRF 403), so a middleware is never recognised by its code, and one wrapped with [`Wrap`](#wrap) keeps what it declared.
 
 What Registration refuses: a nil middleware or a nil `MiddlewareFunc`, wherever it is given (`app: Use: middleware 2 is nil`, `group "/g": Use: middleware 1 is nil`, `GET /x: Use: middleware 1 is nil`), a middleware given where its MiddlewareInfo's `Place` says it does not belong, a MiddlewareInfo it cannot keep, a group `Use` after the group has a route or a child group, and `App.Use` after the app started serving (the table under [`MiddlewareInfo`](#middlewareinfo)). The constructors of the first-party middleware refuse a configuration that cannot work with a `RegistrationError` naming the constructor, the field and the line it was called from (below).
 
@@ -21,7 +21,7 @@ What Registration refuses: a nil middleware or a nil `MiddlewareFunc`, wherever 
 ```go
 var serverHeader = bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 	if req.Path() == "/teapot" {
-		return bites.Problem(418, "short and stout"), nil
+		return bites.Response{}, bites.NewError(418, "short and stout")
 	}
 	res := next.Call(ctx)
 	res.AddHeader("X-Served-By", "a")
@@ -32,7 +32,7 @@ func wire(app *bites.App) {
 	app.Use(bites.RequestID(), serverHeader)
 	app.Public().Get("/slow", func(ctx context.Context, in struct{}) (bites.Text, error) {
 		return bites.Text{Body: "ok"}, nil
-	}, bites.Use(bites.Timeout(2*time.Second)))
+	}, bites.Timeout(2*time.Second))
 }
 ```
 
@@ -50,7 +50,7 @@ type Middleware interface {
 
 Middleware wraps the rest of the chain. `ctx` is the request's context, cancelled when the client leaves. `req` is a view of the head; the body is not part of it. `next` runs what is inside. The Response `Serve` returns is what is sent. A middleware that returns an error makes that error the answer, as a handler's would. A function becomes one with [`MiddlewareFunc`](#middlewarefunc); a type of your own implements `Serve`, and [`Describer`](#describer) when it has something to state. The call through the interface allocates nothing: the value is boxed once, when it is given to `Use`.
 
-Order inside a scope: the first middleware given to `Use` is outermost. Options apply from the outermost group inward, so a group's middleware wraps the route's. `RequestID` goes first so every answer carries the id, and `CORS` after it so a preflight's answer carries it too; `Timeout` goes on a route or a group. `AccessLog`, an Observer, sees every answer whatever the order.
+Order inside a scope: the first middleware given to `Use` is outermost. Options apply from the outermost group inward, so a group's middleware wraps the route's. `RequestID` is declared `First`, so every answer carries the id and a `RequestID` given after another middleware is refused, and `CORS` goes after it so a preflight's answer carries it too; `Timeout` is a [route option](#timeout), not middleware to order. `AccessLog`, an Observer, sees every answer whatever the order.
 
 ### `MiddlewareFunc`
 
@@ -86,7 +86,7 @@ type paywall struct{}
 
 func (paywall) Serve(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 	if req.Header("X-Plan") == "" {
-		return bites.Problem(402, "this route needs a plan"), nil
+		return bites.Response{}, bites.NewError(402, "this route needs a plan")
 	}
 	return next.Call(ctx), nil
 }
@@ -121,7 +121,8 @@ type MiddlewareInfo struct {
 	Answers []int
 
 	// Place is where the middleware may be given: AnyScope, the zero value, is anywhere; AppOnly is
-	// App.Use only; NotOnApp is a group or a route only. Given elsewhere it is refused at
+	// App.Use only; NotOnApp is a Router or a route only; First is App.Use only, and only as the
+	// first middleware the app is given. Given elsewhere it is refused at
 	// Registration, naming Name and where it belongs.
 	Place Placement
 
@@ -140,7 +141,9 @@ What Registration refuses, after the route or scope label (`app`, `group "/g"`, 
 | a middleware declared `AppOnly` returned by a `UseEach` function | `GET /x: the function given to UseEach (at file.go:N) returned edge, declared AppOnly: give it to App.Use` |
 | a MiddlewareInfo that states something and has no `Name` | `Use: middleware 1 (main.paywall) declares something but has no MiddlewareInfo.Name: give the name a refusal calls it by, such as "audit"` |
 | an `Answers` status outside 100 to 599 | `Use: middleware 1 is pay, whose MiddlewareInfo.Answers[1] is 42, which is not a status: give statuses from 100 to 599` |
-| a `Place` that is not one of the three | `app: Use: middleware 1 is edge, whose MiddlewareInfo.Place is Placement(9): give AnyScope, AppOnly or NotOnApp` |
+| a middleware declared `First` given after another to `App.Use`, in the same call or an earlier one | `app: Use: middleware 2 is RequestID, declared First (so that every answer, a 404 and a preflight included, carries the id): it was given after a middleware of type bites.MiddlewareFunc: give RequestID as the first argument of the app's first Use call, before every other middleware` |
+| a middleware declared `First` given to a group, a route or a `UseEach` function | `group "/g": Use: middleware 1 is RequestID, declared First (so that every answer, a 404 and a preflight included, carries the id): give it to App.Use, as the first middleware the app is given` |
+| a `Place` that is not one of the four | `app: Use: middleware 1 is edge, whose MiddlewareInfo.Place is Placement(9): give AnyScope, AppOnly, NotOnApp or First` |
 | a MiddlewareInfo a `UseEach` function's middleware cannot keep | `GET /x: the function given to UseEach (at file.go:N) returned a middleware that is refused: middleware 1 (main.edge) declares something but has no MiddlewareInfo.Name: ...` |
 
 ### `Placement`
@@ -175,13 +178,21 @@ const NotOnApp Placement = 2
 
 NotOnApp is a group or a route only (`Use`, `Router.Use`, `UseEach`), for a middleware that needs the route it runs for. The middleware of `bites/idempotency` declares it: it keeps an answer for each route. Given to `App.Use`, it is refused.
 
+### `First`
+
+```go
+const First Placement = 3
+```
+
+First is `App.Use` only, as the first middleware the app is given (the first argument of the first call), for a middleware that every other must run inside so that every answer, a 404 and a preflight included, carries what it adds. `RequestID` declares it. A middleware given before it, in the same `Use` call or an earlier one, is refused naming both; given to a Router or a route, or returned by a `UseEach` function, it is refused with where it belongs. Declared First instead of left to the order of the calls, because a `RequestID` placed second would still work and cost an allocation in silence.
+
 ### `Placement.String`
 
 ```go
 func (p Placement) String() string
 ```
 
-String is the Placement's Go name, `"AnyScope"`, `"AppOnly"` or `"NotOnApp"`, as a refusal says it.
+String is the Placement's Go name, `"AnyScope"`, `"AppOnly"`, `"NotOnApp"` or `"First"`, as a refusal says it.
 
 ### `Wrap`
 
@@ -391,7 +402,7 @@ type Response struct {
 
 Response is the answer as middleware sees it: a status, a content type, the headers middleware added, and the size of the body. The body bytes are not part of it: they are written once into the engine's own buffer by the innermost step, so no pooled buffer reaches a middleware and nothing here can be used to read or rewrite them. The value is 80 bytes and copied at each layer; the headers middleware added to an answer from `next` are kept in the chain's own list.
 
-Methods that change it take a pointer, so a middleware writes `res := next.Call(ctx)`, `res.AddHeader("X-Served-By", "a")`, `return res, nil`. A header the handler itself set (a wrapper's `Header`, `Location`, `Set-Cookie`) is not visible here and cannot be replaced; a middleware can add headers and change the status. To replace more, return a fresh Response (`NewResponse`, `Problem`) and the inner answer is dropped. A Response used after its request has been answered has no headers and ignores `AddHeader`. A Response returned from a different request than the one finishing is a 500.
+Methods that change it take a pointer, so a middleware writes `res := next.Call(ctx)`, `res.AddHeader("X-Served-By", "a")`, `return res, nil`. A header the handler itself set (a wrapper's `Header`, `Location`, `Set-Cookie`) is not visible here and cannot be replaced; a middleware can add headers and change the status. To replace more, return a fresh Response (`NewResponse`) or an error, and the inner answer is dropped. A Response used after its request has been answered has no headers and ignores `AddHeader`. A Response returned from a different request than the one finishing is a 500.
 
 ### `Response.Status`
 
@@ -480,14 +491,6 @@ func NewResponse(status int) Response
 ```
 
 NewResponse returns a fresh Response with `status` and no body, to return instead of calling `next`. The status must be 100 to 599; any other is answered as a 500 and logged. A fresh Response holds its headers on the heap, which is the short-circuit path and not budgeted.
-
-### `Problem`
-
-```go
-func Problem(status int, detail string) Response
-```
-
-Problem returns a fresh problem+json Response with `detail`, carrying the request id like every other error answer. It is how a middleware refuses a request without an error value.
 
 ### `Next`
 
@@ -659,7 +662,7 @@ RequestID is the request-ID middleware. It gives the request an id with `Request
 
 The id is the one the client sent in the header when it is well formed: 1 to 64 bytes, each a letter, a digit or one of `-_.:`. That covers a UUID, a ULID, a hex trace id and the ids gateways add, and keeps out whatever could split a header, break a log line or make an answer large. Anything else is not rejected: it is replaced. Without a usable incoming id it generates 16 lower-case hex digits of a random 64-bit value from `math/rand/v2`. That is unique enough to find one request in a log and is not a secret or a token; do not use it as one.
 
-Put it first in the chain so that every answer written inside it, a preflight or a 404 included, carries the id. A panic recovered by the engine after the middleware set the id carries it in the 500's body and in the same response header: the middleware records the header and the id for the engine when it sets the id, since the chain never returns to add it.
+It is declared `First` ([`Placement`](#first)): give it as the first middleware of `App.Use`, so that every answer written inside it, a preflight or a 404 included, carries the id; given to a Router or a route, or after another middleware, it is refused at Registration. An app that needs no id leaves it out; there is no default. A panic recovered by the engine after the middleware set the id carries it in the 500's body and in the same response header: the middleware records the header and the id for the engine when it sets the id, since the chain never returns to add it.
 
 Allocations: none, with the id generated or taken ([ADR 0003](../adr/0003-the-trade-budget.md)). Registration sees `RequestID` in a route's or the app's chain and sizes that chain's slab with 16 bytes for a generated id; called from inside another middleware it is not seen, and a generated id then costs one allocation.
 
@@ -680,18 +683,23 @@ RequestIDOptions configures `RequestID`.
 ### `Timeout`
 
 ```go
-func Timeout(d time.Duration) Middleware
+func Timeout(d time.Duration) RouteOption
 ```
 
-Timeout is the per-route timeout middleware. It is meant for a route or a group (`bites.Use(bites.Timeout(2*time.Second))`); as app middleware it covers every request, 404 included. Its `MiddlewareInfo` declares the 503, so every route behind it states that answer in the API document.
+Timeout ends the handler's context after `d` and answers the route 503. It is a route option, given to a route (`r.Get("/report", report, bites.Timeout(2*time.Second))`); to give one to several routes keep it in a `[]bites.RouteOption` and pass it to each with `opts...`. The route states the 503 in the API document. It runs as a middleware inside the route, at the place the option has among the route's `Use` options, so it bounds what comes after it: the middleware given after it, the route's Providers and the handler. A request no route matched, a 404 or a preflight, has no timeout; the app's own deadlines are [`Options.Limits`](./app.md#limits).
 
-When the rest of the chain has not returned after `d`, measured on the app's clock (so a test moves `bitetest.Clock` instead of waiting), the request's context is cancelled with `context.DeadlineExceeded` as its cause, and the middleware keeps waiting. The handler is never abandoned: Go cannot stop a goroutine, and answering while it still runs would put a second goroutine on the request ([ADR 0009](../adr/0009-the-response-comes-only-from-the-return-value.md), [ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)). When the handler returns, the answer is a 503 problem+json whatever it returned (a value, an error or a Stream), and its own answer is dropped; a handler that ignores its context is therefore late, visibly. One that ran more than twice the deadline is logged at Warn with how long it ran. A handler that returns before the deadline is not affected and the timer is stopped.
+When the rest of the chain has not returned after `d`, measured on the app's clock (so a test moves `bitetest.Clock` instead of waiting), the request's context is cancelled with `context.DeadlineExceeded` as its cause, and the route keeps waiting. The handler is never abandoned: Go cannot stop a goroutine, and answering while it still runs would put a second goroutine on the request ([ADR 0009](../adr/0009-the-response-comes-only-from-the-return-value.md), [ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)). When the handler returns, the answer is a 503 problem+json whatever it returned (a value, an error or a Stream), and its own answer is dropped; a handler that ignores its context is therefore late, visibly. One that ran more than twice the deadline is logged at Warn with how long it ran. A handler that returns before the deadline is not affected and the timer is stopped.
 
-The context is the request's own, so cancelling it also reaches a Provider's work and any middleware inside this one. An earlier cancellation (the client left) wins and stays the cause; then the 503 is written to nobody. A Stream or Events is not under the deadline once the handler has returned it: the timeout bounds only the time to produce the stream. If the deadline passes before the handler returns the stream, the 503 replaces it and its function never runs.
+The context is the request's own, so cancelling it also reaches a Provider's work and any middleware inside the deadline. An earlier cancellation (the client left) wins and stays the cause; then the 503 is written to nobody. A Stream or Events is not under the deadline once the handler has returned it: the timeout bounds only the time to produce the stream. If the deadline passes before the handler returns the stream, the 503 replaces it and its function never runs.
 
 Allocations: none for a request that finishes in time, after the first ([ADR 0003](../adr/0003-the-trade-budget.md)).
 
-It panics when `d` is zero or negative: `Timeout: the duration is 0s, which is not a deadline: give a positive duration such as 2*time.Second`.
+What Registration refuses, after the route label:
+
+| Mistake | Message |
+|---|---|
+| a zero or negative duration | `GET /x: Timeout(0s) is not a deadline: give a positive duration such as 2*time.Second` |
+| `Timeout` given twice to one route | `GET /x: Timeout is given twice: a route has one deadline, so keep the one you want` |
 
 <!-- compiles: body -->
 
@@ -703,7 +711,7 @@ app.Public().Get("/report", func(ctx context.Context, in struct{}) (bites.Text, 
 	case <-time.After(time.Millisecond):
 		return bites.Text{Body: "done"}, nil
 	}
-}, bites.Use(bites.Timeout(2*time.Second)))
+}, bites.Timeout(2*time.Second))
 ```
 
 ## Concurrency limit

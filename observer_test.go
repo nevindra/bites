@@ -168,7 +168,7 @@ func TestAStreamIsObservedWhenItEndsWithTheBytesItSent(t *testing.T) {
 	rec := newRecorder("r", &mu, &log)
 	srv, _, _ := observed(t, rec, func(app *bites.App) {
 		app.Public().Get("/s", func(context.Context, Empty) (bites.Stream, error) {
-			return bites.Stream{Write: func(_ context.Context, w *bites.StreamWriter) error {
+			return bites.Stream{ContentType: "application/octet-stream", Write: func(_ context.Context, w *bites.StreamWriter) error {
 				w.Write([]byte("hello "))
 				w.Flush()
 				w.Write([]byte("world"))
@@ -280,7 +280,7 @@ func TestTimeoutIsObservedWithThe503ItAnswered(t *testing.T) {
 			clk.Advance(2 * time.Second)
 			<-ctx.Done()
 			return Empty{}, nil
-		}, bites.Use(bites.Timeout(time.Second)))
+		}, bites.Timeout(time.Second))
 	})
 	r := srv.Do(req("GET", "/slow"))
 	if o := rec.outcome(t); r.Status != 503 || o.Status != 503 || o.Written != int64(len(r.Body)) {
@@ -518,7 +518,9 @@ func TestAPanicInAStreamFunctionGivesPanicAndAStackNamingTheFunction(t *testing.
 	var log []string
 	rec := newRecorder("r", &mu, &log)
 	srv, _, _ := observed(t, rec, func(app *bites.App) {
-		app.Public().Get("/s", func(context.Context, Empty) (bites.Stream, error) { return bites.Stream{Write: panickingStream}, nil })
+		app.Public().Get("/s", func(context.Context, Empty) (bites.Stream, error) {
+			return bites.Stream{ContentType: "application/octet-stream", Write: panickingStream}, nil
+		})
 	})
 	cutGet(t, srv, "/s")
 	o := rec.outcome(t)
@@ -547,7 +549,7 @@ func TestAStreamFunctionsErrorAfterTheFirstByteReachesEndAsErr(t *testing.T) {
 	rec := newRecorder("r", &mu, &log)
 	srv, _, _ := observed(t, rec, func(app *bites.App) {
 		app.Public().Get("/s", func(context.Context, Empty) (bites.Stream, error) {
-			return bites.Stream{Write: func(_ context.Context, w *bites.StreamWriter) error {
+			return bites.Stream{ContentType: "application/octet-stream", Write: func(_ context.Context, w *bites.StreamWriter) error {
 				w.Write([]byte("partial"))
 				w.Flush()
 				return &ledgerError{Account: "cut"}

@@ -99,12 +99,27 @@ type Subscriber struct {
 // BrokerReadiness is the optional capability of a Broker that knows whether it can deliver now,
 // found by a type assertion on the Broker: modules/pgnotify and modules/natsbroker have it, and a
 // Broker that has no connection to keep (LocalBroker, bitetest.Broker) need not. Listening reports
-// whether the connection that carries the subscriptions is live. It is how readiness is wired, and
-// how a Topics tells ErrBrokerDown from another failure when a Publish fails with an error that
-// does not say. It must be safe for concurrent use and must not block.
+// whether the connection that carries the subscriptions is live. It is how a Topics tells
+// ErrBrokerDown from another failure when a Publish fails with an error that does not say; a
+// Broker that has Ready (bites.Readier) and no Listening is asked Ready instead, so either one
+// says it. It must be safe for concurrent use and must not block.
 type BrokerReadiness interface {
 	Listening() bool
 }
+
+// A Broker is also a Component when it has a lifetime of its own (ADR 0081, ADR 0079): a Broker with
+// a connection to keep has Run(ctx) error, which connects and runs until ctx ends, Ready() bool,
+// true while the connection is live, and Close() error, and the application gives it to
+// app.Manage, which starts it before the app listens, feeds /readyz with its Ready, and stops it
+// after the drain. There is no Run to start with a go statement and no state callback to wire
+// into the app's readiness:
+//
+//	broker := pgnotify.New(pgnotify.Options{URL: dsn})
+//	rooms := realtime.NewTopics("room.", broker, realtime.TopicsOptions[Line]{})
+//	app.Manage(broker)
+//
+// NewLocalBroker's is ready from the start and has nothing to run, so the same Manage line serves
+// it in a test and in a program that runs as one instance.
 
 // ErrBrokerDown is what a Publish through a Broker wraps when the Broker cannot reach its server
 // (Postgres is down, the NATS connection is being re-made, Run has not connected yet). Find it
@@ -227,4 +242,12 @@ func (b *LocalBroker) Subscribe(name string, s Subscriber) (stop func()) {
 	}
 }
 
-var _ Broker = (*LocalBroker)(nil)
+// Ready reports true: a LocalBroker has no connection to lose, so it is ready from the moment it
+// is made. It is what lets app.Manage(broker) take a LocalBroker as it takes a Broker with a
+// connection, so the program does not change when the Broker does.
+func (b *LocalBroker) Ready() bool { return true }
+
+var (
+	_ Broker        = (*LocalBroker)(nil)
+	_ bites.Readier = (*LocalBroker)(nil)
+)

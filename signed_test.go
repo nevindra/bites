@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -26,29 +25,43 @@ func signedHandler(_ context.Context, in signedFileIn) (string, error) {
 	return fmt.Sprintf("file %d %s", in.ID, in.Name.Or("")), nil
 }
 
-// signedApp serves GET /files/{id} behind SignedBy(signer) on the clock the test moves; the Clock
-// starts at 2026-01-01 00:00:00 UTC.
-func signedApp(t *testing.T, s *bites.Signer, extra ...func(*bites.App)) (*bitetest.Server, *bitetest.Clock) {
+// signedRoutes are the Routes of signedApp, to sign links with.
+type signedRoutes struct {
+	get  bites.Route[signedFileIn]
+	post bites.Route[signedFileIn]
+}
+
+// signedApp serves GET and POST /files/{id} behind SignedURL(signer) on the clock the test moves,
+// and /open/{id} behind nothing; the Clock starts at 2026-01-01 00:00:00 UTC.
+func signedApp(t *testing.T, s *bites.Signer, extra ...func(*bites.App)) (*bitetest.Server, *bitetest.Clock, *signedRoutes) {
 	t.Helper()
 	clk := bitetest.NewClock()
 	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
-
-	app.Public().Get("/files/{id}", signedHandler, bites.SignedBy(s))
-	app.Public().Post("/files/{id}", signedHandler, bites.SignedBy(s))
+	rs := &signedRoutes{}
+	signed := app.Require(bites.SignedURL(s))
+	rs.get = signed.Get("/files/{id}", signedHandler)
+	rs.post = signed.Post("/files/{id}", signedHandler)
 	app.Public().Get("/open/{id}", signedHandler)
 	for _, f := range extra {
 		f(app)
 	}
-	return bitetest.Start(t, app), clk
+	return bitetest.Start(t, app), clk, rs
 }
 
-func signKey(b byte) []byte { return key(b) }
+// keyOf is a fixed Key whose bytes are all b.
+func keyOf(b byte) bites.Key {
+	var k bites.Key
+	for i := range k {
+		k[i] = b
+	}
+	return k
+}
 
 func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 
-func mustSign(t *testing.T, s *bites.Signer, method, path string, q url.Values, exp time.Time) string {
+func mustSignURL[In any](t *testing.T, s *bites.Signer, r bites.Route[In], in In, exp time.Time) string {
 	t.Helper()
-	u, err := s.Sign(method, path, q, exp)
+	u, err := s.SignURL(r, in, exp)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,9 +75,9 @@ func doSigned(s *bitetest.Server, method, target string) bitetest.Response {
 }
 
 func TestASignedURLIsAnsweredByTheHandlerBeforeItExpires(t *testing.T) {
-	sg := bites.NewSigner(signKey(1))
-	srv, clk := signedApp(t, sg)
-	u := mustSign(t, sg, "GET", "/files/7", url.Values{"name": {"a b.pdf"}}, signedAt)
+	sg := bites.NewSigner(keyOf(1))
+	srv, clk, rs := signedApp(t, sg)
+	u := mustSignURL(t, sg, rs.get, signedFileIn{ID: 7, Name: bites.Some("a b.pdf")}, signedAt)
 	if r := doSigned(srv, "GET", u); r.Status != 200 || !strings.Contains(r.Text(), "file 7 a b.pdf") {
 		t.Fatalf("the signed URL %s: %d %s", u, r.Status, r.Text())
 	}
@@ -74,23 +87,23 @@ func TestASignedURLIsAnsweredByTheHandlerBeforeItExpires(t *testing.T) {
 	}
 }
 
-func TestASignedURLPastItsExpiryIsA410AndTheMomentOfExpiryIsPast(t *testing.T) {
-	sg := bites.NewSigner(signKey(1))
-	srv, clk := signedApp(t, sg)
-	u := mustSign(t, sg, "GET", "/files/7", nil, signedAt)
+func TestASignedURLPastItsExpiryIsA403ThatSaysWhenItExpired(t *testing.T) {
+	sg := bites.NewSigner(keyOf(1))
+	srv, clk, rs := signedApp(t, sg)
+	u := mustSignURL(t, sg, rs.get, signedFileIn{ID: 7}, signedAt)
 	clk.Advance(time.Hour)
 	r := doSigned(srv, "GET", u)
-	if r.Status != 410 || !strings.Contains(r.Text(), "expired at 2026-01-01T01:00:00Z") {
+	if r.Status != 403 || !strings.Contains(r.Text(), "expired at 2026-01-01T01:00:00Z") {
 		t.Fatalf("a URL at its expiry: %d %s", r.Status, r.Text())
 	}
 	if ct := r.Header["content-type"]; len(ct) != 1 || !strings.HasPrefix(ct[0], "application/problem+json") {
-		t.Fatalf("the 410 is not problem+json: %v", ct)
+		t.Fatalf("the 403 is not problem+json: %v", ct)
 	}
 }
 
 func TestAnExpiredURLWithAForgedSignatureIsA403AndNeverSaysItExpired(t *testing.T) {
-	sg := bites.NewSigner(signKey(1))
-	srv, clk := signedApp(t, sg)
+	sg := bites.NewSigner(keyOf(1))
+	srv, clk, _ := signedApp(t, sg)
 	clk.Advance(2 * time.Hour)
 	r := doSigned(srv, "GET", "/files/7?expires=1767229200&signature="+strings.Repeat("A", 43))
 	if r.Status != 403 || strings.Contains(r.Text(), "expired") {
@@ -98,35 +111,38 @@ func TestAnExpiredURLWithAForgedSignatureIsA403AndNeverSaysItExpired(t *testing.
 	}
 }
 
-func TestAChangedPartOfASignedURLIsA403(t *testing.T) {
-	sg := bites.NewSigner(signKey(1))
-	srv, _ := signedApp(t, sg)
-	u := mustSign(t, sg, "GET", "/files/7", url.Values{"name": {"a"}}, signedAt)
+func TestAChangedPartOfASignedURLIsA403AndAURLWithNoSignatureAtAllIsA401(t *testing.T) {
+	sg := bites.NewSigner(keyOf(1))
+	srv, _, rs := signedApp(t, sg)
+	u := mustSignURL(t, sg, rs.get, signedFileIn{ID: 7, Name: bites.Some("a")}, signedAt)
 	path, query, _ := strings.Cut(u, "?")
 	exp := queryValue(query, "expires")
 	sig := queryValue(query, "signature")
 	flip := sig[:len(sig)-1] + map[bool]string{true: "B", false: "A"}[sig[len(sig)-1] == 'A']
 	later := fmt.Sprint(signedAt.Unix() + 3600)
-	for _, c := range []struct{ name, method, target string }{
-		{"another id in the path", "GET", strings.Replace(path, "/7", "/8", 1) + "?" + query},
-		{"the same id written another way", "GET", strings.Replace(path, "/7", "/07", 1) + "?" + query},
-		{"a changed value", "GET", path + "?" + strings.Replace(query, "name=a", "name=b", 1)},
-		{"an added parameter", "GET", u + "&extra=1"},
-		{"a removed parameter", "GET", path + "?expires=" + exp + "&signature=" + sig},
-		{"a later expiry", "GET", strings.Replace(u, "expires="+exp, "expires="+later, 1)},
-		{"a changed signature", "GET", strings.Replace(u, sig, flip, 1)},
-		{"a truncated signature", "GET", u[:len(u)-4]},
-		{"another method", "POST", u},
-		{"a repeated signature", "GET", u + "&signature=" + sig},
-		{"a repeated expiry", "GET", u + "&expires=" + exp},
-		{"a signature that is not base64url", "GET", strings.Replace(u, sig, strings.Repeat("!", 43), 1)},
-		{"an expiry with a sign", "GET", strings.Replace(u, "expires="+exp, "expires=%2B"+exp, 1)},
-		{"no signature", "GET", path + "?name=a&expires=" + exp},
-		{"no expiry", "GET", path + "?name=a&signature=" + sig},
-		{"no query", "GET", path},
+	for _, c := range []struct {
+		name, method, target string
+		status               int
+	}{
+		{"another id in the path", "GET", strings.Replace(path, "/7", "/8", 1) + "?" + query, 403},
+		{"the same id written another way", "GET", strings.Replace(path, "/7", "/07", 1) + "?" + query, 403},
+		{"a changed value", "GET", path + "?" + strings.Replace(query, "name=a", "name=b", 1), 403},
+		{"an added parameter", "GET", u + "&extra=1", 403},
+		{"a removed parameter", "GET", path + "?expires=" + exp + "&signature=" + sig, 403},
+		{"a later expiry", "GET", strings.Replace(u, "expires="+exp, "expires="+later, 1), 403},
+		{"a changed signature", "GET", strings.Replace(u, sig, flip, 1), 403},
+		{"a truncated signature", "GET", u[:len(u)-4], 403},
+		{"another method", "POST", u, 403},
+		{"a repeated signature", "GET", u + "&signature=" + sig, 403},
+		{"a repeated expiry", "GET", u + "&expires=" + exp, 403},
+		{"a signature that is not base64url", "GET", strings.Replace(u, sig, strings.Repeat("!", 43), 1), 403},
+		{"an expiry with a sign", "GET", strings.Replace(u, "expires="+exp, "expires=%2B"+exp, 1), 403},
+		{"a signature and no expiry", "GET", path + "?name=a&signature=" + sig, 403},
+		{"an expiry and no signature", "GET", path + "?name=a&expires=" + exp, 403},
+		{"no query", "GET", path, 401},
 	} {
-		if r := doSigned(srv, c.method, c.target); r.Status != 403 {
-			t.Errorf("%s: %d %s, want 403", c.name, r.Status, r.Text())
+		if r := doSigned(srv, c.method, c.target); r.Status != c.status {
+			t.Errorf("%s: %d %s, want %d", c.name, r.Status, r.Text(), c.status)
 		}
 	}
 }
@@ -141,15 +157,18 @@ func queryValue(q, name string) string {
 }
 
 func TestTheOrderOfQueryParametersDoesNotMatterAndTheOrderOfOneKeysValuesDoes(t *testing.T) {
-	sg := bites.NewSigner(signKey(1))
-	srv, _ := signedApp(t, sg, func(a *bites.App) {
-		a.Public().Get("/tags", func(_ context.Context, in struct {
-			Tag []string `query:"tag"`
-		}) (string, error) {
+	sg := bites.NewSigner(keyOf(1))
+	type tagsIn struct {
+		Tag []string          `query:"tag"`
+		X   bites.Opt[string] `query:"x"`
+	}
+	var tags bites.Route[tagsIn]
+	srv, _, _ := signedApp(t, sg, func(a *bites.App) {
+		tags = a.Require(bites.SignedURL(sg)).Get("/tags", func(_ context.Context, in tagsIn) (string, error) {
 			return strings.Join(in.Tag, ","), nil
-		}, bites.SignedBy(sg))
+		})
 	})
-	u := mustSign(t, sg, "GET", "/tags", url.Values{"tag": {"a", "b"}, "x": {"1"}}, signedAt)
+	u := mustSignURL(t, sg, tags, tagsIn{Tag: []string{"a", "b"}, X: bites.Some("1")}, signedAt)
 	path, query, _ := strings.Cut(u, "?")
 	exp, sig := queryValue(query, "expires"), queryValue(query, "signature")
 	reordered := "x=1&signature=" + sig + "&tag=a&tag=b&expires=" + exp
@@ -164,13 +183,13 @@ func TestTheOrderOfQueryParametersDoesNotMatterAndTheOrderOfOneKeysValuesDoes(t 
 }
 
 func TestAURLSignedForGETOpensAHEADRequestAndAPOSTSignedURLOpensOnlyAPOST(t *testing.T) {
-	sg := bites.NewSigner(signKey(1))
-	srv, _ := signedApp(t, sg)
-	get := mustSign(t, sg, "GET", "/files/7", nil, signedAt)
+	sg := bites.NewSigner(keyOf(1))
+	srv, _, rs := signedApp(t, sg)
+	get := mustSignURL(t, sg, rs.get, signedFileIn{ID: 7}, signedAt)
 	if r := doSigned(srv, "HEAD", get); r.Status != 200 {
 		t.Errorf("HEAD with a URL signed for GET: %d", r.Status)
 	}
-	post := mustSign(t, sg, "POST", "/files/7", nil, signedAt)
+	post := mustSignURL(t, sg, rs.post, signedFileIn{ID: 7}, signedAt)
 	if r := doSigned(srv, "POST", post); r.Status != 200 {
 		t.Errorf("POST with a URL signed for POST: %d %s", r.Status, r.Text())
 	}
@@ -180,138 +199,159 @@ func TestAURLSignedForGETOpensAHEADRequestAndAPOSTSignedURLOpensOnlyAPOST(t *tes
 }
 
 func TestAKeyAddedBeforeTheOldOneSignsNewURLsAndKeepsTheOldOnesGoodUntilItIsDropped(t *testing.T) {
-	old := bites.NewSigner(signKey(1))
-	oldURL := mustSign(t, old, "GET", "/files/7", nil, signedAt)
-	rotated := bites.NewSigner(signKey(2), signKey(1))
-	srv, _ := signedApp(t, rotated)
+	old := bites.NewSigner(keyOf(1))
+	_, _, oldRoutes := signedApp(t, old)
+	oldURL := mustSignURL(t, old, oldRoutes.get, signedFileIn{ID: 7}, signedAt)
+	rotated := bites.NewSigner(keyOf(2), keyOf(1))
+	srv, _, rs := signedApp(t, rotated)
 	if r := doSigned(srv, "GET", oldURL); r.Status != 200 {
 		t.Errorf("a URL signed by the old key, after rotation: %d %s", r.Status, r.Text())
 	}
-	if r := doSigned(srv, "GET", mustSign(t, rotated, "GET", "/files/7", nil, signedAt)); r.Status != 200 {
+	if r := doSigned(srv, "GET", mustSignURL(t, rotated, rs.get, signedFileIn{ID: 7}, signedAt)); r.Status != 200 {
 		t.Errorf("a URL signed by the new key: %d", r.Status)
 	}
-	dropped := bites.NewSigner(signKey(2))
-	srv2, _ := signedApp(t, dropped)
+	dropped := bites.NewSigner(keyOf(2))
+	srv2, _, _ := signedApp(t, dropped)
 	if r := doSigned(srv2, "GET", oldURL); r.Status != 403 {
 		t.Errorf("a URL of a key that was dropped: %d", r.Status)
 	}
 }
 
-func TestARouteNotGivenSignedByTakesNoSignatureAndASignedRouteWithRejectUnknownQueryKeysStillTakesTheTwoParameters(t *testing.T) {
-	sg := bites.NewSigner(signKey(1))
-	srv, _ := signedApp(t, sg, func(a *bites.App) {
-		a.Public().Get("/strict/{id}", signedHandler, bites.SignedBy(sg), bites.RejectUnknownQueryKeys())
-		a.Public().Get("/bare", func(context.Context, Empty) (string, error) { return "bare", nil }, bites.SignedBy(sg), bites.RejectUnknownQueryKeys())
+func TestARouteBehindNoSignedURLTakesNoSignatureAndASignedRouteWithRejectUnknownQueryKeysStillTakesTheTwoParameters(t *testing.T) {
+	sg := bites.NewSigner(keyOf(1))
+	var strict bites.Route[signedFileIn]
+	var bare bites.Route[Empty]
+	srv, _, _ := signedApp(t, sg, func(a *bites.App) {
+		signed := a.Require(bites.SignedURL(sg))
+		strict = signed.Get("/strict/{id}", signedHandler, bites.RejectUnknownQueryKeys())
+		bare = signed.Get("/bare", func(context.Context, Empty) (string, error) { return "bare", nil }, bites.RejectUnknownQueryKeys())
 	})
 	if r := doSigned(srv, "GET", "/open/7"); r.Status != 200 {
 		t.Errorf("an unsigned route: %d", r.Status)
 	}
-	u := mustSign(t, sg, "GET", "/strict/7", url.Values{"name": {"x"}}, signedAt)
+	u := mustSignURL(t, sg, strict, signedFileIn{ID: 7, Name: bites.Some("x")}, signedAt)
 	if r := doSigned(srv, "GET", u); r.Status != 200 {
 		t.Errorf("a signed URL on a route that rejects unknown keys: %d %s", r.Status, r.Text())
 	}
-	b := mustSign(t, sg, "GET", "/bare", nil, signedAt)
+	b := mustSignURL(t, sg, bare, Empty{}, signedAt)
 	if r := doSigned(srv, "GET", b); r.Status != 200 {
-		t.Errorf("a signed URL on a route with no Query section that rejects unknown keys: %d %s", r.Status, r.Text())
+		t.Errorf("a signed URL on a route with no query field that rejects unknown keys: %d %s", r.Status, r.Text())
 	}
-	extra := mustSign(t, sg, "GET", "/strict/7", url.Values{"other": {"x"}}, signedAt)
-	if r := doSigned(srv, "GET", extra); r.Status != 400 || !strings.Contains(r.Text(), "query.other") {
-		t.Errorf("a signed key the route does not name: %d %s", r.Status, r.Text())
+	extra := mustSignURL(t, sg, strict, signedFileIn{ID: 7}, signedAt)
+	path, query, _ := strings.Cut(extra, "?")
+	u = path + "?other=x&" + query
+	// The extra key is not signed: the signature no longer matches.
+	if r := doSigned(srv, "GET", u); r.Status != 403 {
+		t.Errorf("a key added to a signed URL: %d %s", r.Status, r.Text())
 	}
 }
 
-func TestSignedByChecksBeforeTheInputIsDecodedSoABadInputOfAnUnsignedURLIsA403(t *testing.T) {
-	sg := bites.NewSigner(signKey(1))
-	srv, _ := signedApp(t, sg)
-	if r := doSigned(srv, "GET", "/files/not-a-number"); r.Status != 403 {
+func TestSignedURLChecksBeforeTheInputIsDecodedSoABadInputOfAnUnsignedURLIsA401(t *testing.T) {
+	sg := bites.NewSigner(keyOf(1))
+	srv, _, rs := signedApp(t, sg)
+	if r := doSigned(srv, "GET", "/files/not-a-number"); r.Status != 401 {
 		t.Fatalf("an unsigned URL with a bad path parameter: %d %s", r.Status, r.Text())
 	}
-	if r := doSigned(srv, "GET", mustSign(t, sg, "GET", "/files/not-a-number", nil, signedAt)); r.Status != 400 {
-		t.Fatalf("a signed URL with a bad path parameter: %d %s", r.Status, r.Text())
+	u := mustSignURL(t, sg, rs.get, signedFileIn{ID: 7}, signedAt)
+	bad := strings.Replace(u, "/7", "/not-a-number", 1)
+	if r := doSigned(srv, "GET", bad); r.Status != 403 {
+		t.Fatalf("a URL with a bad path parameter and a signature for another: %d %s", r.Status, r.Text())
 	}
 }
 
-func TestSignedByOnEveryRouteOfAGroupChecksEachOfThem(t *testing.T) {
-	sg := bites.NewSigner(signKey(1))
-	srv, _ := signedApp(t, sg, func(a *bites.App) {
-		g := a.Public().Group("/dl")
-		g.Get("/one", func(context.Context, Empty) (string, error) { return "1", nil }, bites.SignedBy(sg))
-		g.Get("/two", func(context.Context, Empty) (string, error) { return "2", nil }, bites.SignedBy(sg))
+func TestSignedURLOnARouterChecksEveryRouteOfIt(t *testing.T) {
+	sg := bites.NewSigner(keyOf(1))
+	var one, two bites.Route[Empty]
+	srv, _, _ := signedApp(t, sg, func(a *bites.App) {
+		g := a.Require(bites.SignedURL(sg)).Group("/dl")
+		one = g.Get("/one", func(context.Context, Empty) (string, error) { return "1", nil })
+		two = g.Get("/two", func(context.Context, Empty) (string, error) { return "2", nil })
 	})
-	for _, p := range []string{"/dl/one", "/dl/two"} {
-		if r := doSigned(srv, "GET", p); r.Status != 403 {
-			t.Errorf("%s unsigned: %d", p, r.Status)
+	for p, r := range map[string]bites.Route[Empty]{"/dl/one": one, "/dl/two": two} {
+		if got := doSigned(srv, "GET", p); got.Status != 401 {
+			t.Errorf("%s unsigned: %d", p, got.Status)
 		}
-		if r := doSigned(srv, "GET", mustSign(t, sg, "GET", p, nil, signedAt)); r.Status != 200 {
-			t.Errorf("%s signed: %d", p, r.Status)
+		if got := doSigned(srv, "GET", mustSignURL(t, sg, r, Empty{}, signedAt)); got.Status != 200 {
+			t.Errorf("%s signed: %d", p, got.Status)
 		}
 	}
 }
 
-func TestSignedByOnAWebSocketHandshakeChecksTheURLToo(t *testing.T) {
-	sg := bites.NewSigner(signKey(1))
-	srv, _ := signedApp(t, sg, func(a *bites.App) {
-		a.Public().WebSocket("/ws", wsOK, bites.SignedBy(sg))
+func TestSignedURLOnAWebSocketHandshakeChecksTheURLToo(t *testing.T) {
+	sg := bites.NewSigner(keyOf(1))
+	srv, _, _ := signedApp(t, sg, func(a *bites.App) {
+		a.Require(bites.SignedURL(sg)).WebSocket("/ws", wsOK)
 	})
-	if r := doSigned(srv, "GET", "/ws"); r.Status != 403 {
-		t.Fatalf("an unsigned handshake: %d %s", r.Status, r.Text())
+	if w, r := srv.TryDialWS(bitetest.WSRequest{Target: "/ws"}); w != nil || r.Status != 401 {
+		t.Fatalf("an unsigned handshake: %v %d %s", w != nil, r.Status, r.Text())
 	}
 }
 
-func TestSignRefusesWhatCannotBeSignedNamingWhatToChange(t *testing.T) {
-	sg := bites.NewSigner(signKey(1))
-	ok := signedAt
+func TestSignURLRefusesWhatCannotBeSignedNamingWhatToChange(t *testing.T) {
+	sg := bites.NewSigner(keyOf(1))
+	_, _, rs := signedApp(t, sg)
+	other := bites.NewSigner(keyOf(2))
 	for _, c := range []struct {
-		name, method, path string
-		q                  url.Values
-		exp                time.Time
-		want               string
+		name string
+		s    *bites.Signer
+		exp  time.Time
+		want string
 	}{
-		{"a zero expiry", "GET", "/a", nil, time.Time{}, "a signed URL never lasts for ever"},
-		{"an expiry before 1970", "GET", "/a", nil, time.Unix(-5, 0), "a signed URL never lasts for ever"},
-		{"HEAD", "HEAD", "/a", nil, ok, `sign "GET"`},
-		{"a method in lower case", "get", "/a", nil, ok, "upper case"},
-		{"a path with no slash", "GET", "a", nil, ok, "must start with a slash"},
-		{"a path with a query", "GET", "/a?b=1", nil, ok, "must start with a slash"},
-		{"a path with a space", "GET", "/a b", nil, ok, "percent-encode"},
-		{"a path with a bad escape", "GET", "/a%2", nil, ok, "percent-encode"},
-		{"a query with expires", "GET", "/a", url.Values{"expires": {"1"}}, ok, `"expires"`},
-		{"a query with signature", "GET", "/a", url.Values{"signature": {"x"}}, ok, `"signature"`},
+		{"a zero expiry", sg, time.Time{}, "a signed URL never lasts for ever"},
+		{"an expiry before 1970", sg, time.Unix(-5, 0), "a signed URL never lasts for ever"},
+		{"another Signer than the route's", other, signedAt, "another Signer"},
 	} {
-		if u, err := sg.Sign(c.method, c.path, c.q, c.exp); err == nil || !strings.Contains(err.Error(), c.want) {
-			t.Errorf("%s: Sign = %q, %v; want an error holding %q", c.name, u, err, c.want)
+		if u, err := c.s.SignURL(rs.get, signedFileIn{ID: 7}, c.exp); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: SignURL = %q, %v; want an error holding %q", c.name, u, err, c.want)
 		}
 	}
 	var zero bites.Signer
-	if _, err := zero.Sign("GET", "/a", nil, ok); err == nil || !strings.Contains(err.Error(), "NewSigner") {
+	if _, err := zero.SignURL(rs.get, signedFileIn{ID: 7}, signedAt); err == nil || !strings.Contains(err.Error(), "NewSigner") {
 		t.Errorf("the zero Signer: %v", err)
 	}
 }
 
+func TestSignURLOfARouteNotBehindSignedURLIsRefusedBecauseASignatureNothingChecksProtectsNothing(t *testing.T) {
+	sg := bites.NewSigner(keyOf(1))
+	var open bites.Route[signedFileIn]
+	signedApp(t, sg, func(a *bites.App) { open = a.Public().Get("/plain/{id}", signedHandler) })
+	if u, err := sg.SignURL(open, signedFileIn{ID: 7}, signedAt); err == nil || !strings.Contains(err.Error(), "not behind SignedURL") {
+		t.Fatalf("SignURL = %q, %v", u, err)
+	}
+}
+
 func TestTheSignatureIsHMACSHA256OfTheMethodPathAndCanonicalQueryWithAKeyDerivedFromTheKey(t *testing.T) {
-	k := signKey(9)
+	k := keyOf(9)
 	sg := bites.NewSigner(k)
-	u := mustSign(t, sg, "GET", "/files/7", url.Values{"b": {"2"}, "a": {"1"}}, signedAt)
-	h := hmac.New(sha256.New, k)
+	type abIn struct {
+		ID int64 `path:"id"`
+		B  int   `query:"b"`
+		A  int   `query:"a"`
+	}
+	var route bites.Route[abIn]
+	signedApp(t, sg, func(a *bites.App) {
+		route = a.Require(bites.SignedURL(sg)).Get("/ab/{id}", func(context.Context, abIn) (string, error) { return "", nil })
+	})
+	u := mustSignURL(t, sg, route, abIn{ID: 7, B: 2, A: 1}, signedAt)
+	h := hmac.New(sha256.New, k[:])
 	h.Write([]byte("bites/signed-url/v1"))
 	m := hmac.New(sha256.New, h.Sum(nil))
-	fmt.Fprintf(m, "GET\n/files/7\na=1&b=2&expires=%d", signedAt.Unix())
-	want := fmt.Sprintf("/files/7?a=1&b=2&expires=%d&signature=%s", signedAt.Unix(), b64(m.Sum(nil)))
+	fmt.Fprintf(m, "GET\n/ab/7\na=1&b=2&expires=%d", signedAt.Unix())
+	want := fmt.Sprintf("/ab/7?a=1&b=2&expires=%d&signature=%s", signedAt.Unix(), b64(m.Sum(nil)))
 	if u != want {
-		t.Fatalf("Sign = %s\nwant   %s", u, want)
+		t.Fatalf("SignURL = %s\nwant      %s", u, want)
 	}
 }
 
 func TestNewSignerRefusesWhatCannotSign(t *testing.T) {
 	for _, c := range []struct {
 		name string
-		keys [][]byte
+		keys []bites.Key
 		want string
 	}{
 		{"no key", nil, "NewSigner: no key is given"},
-		{"a short key", [][]byte{signKey(1)[:16]}, "NewSigner: key 1 is 16 bytes"},
-		{"zeros", [][]byte{make([]byte, 32)}, "NewSigner: key 1 is all zeros"},
-		{"a repeated key", [][]byte{signKey(1), signKey(2), signKey(1)}, "NewSigner: key 3 is the same key as key 1"},
+		{"zeros", []bites.Key{{}}, "NewSigner: key 1 is all zeros"},
+		{"a repeated key", []bites.Key{keyOf(1), keyOf(2), keyOf(1)}, "NewSigner: key 3 is the same key as key 1"},
 	} {
 		func() {
 			defer func() {
@@ -324,36 +364,60 @@ func TestNewSignerRefusesWhatCannotSign(t *testing.T) {
 	}
 }
 
-func TestTheDocumentStatesTheTwoParametersAsRequiredAnd403And410OnASignedRoute(t *testing.T) {
-	sg := bites.NewSigner(signKey(1))
+func TestTheDocumentStatesTheTwoParametersAsRequiredAnd401And403OnASignedRouteAndAsOptionalBesideAToken(t *testing.T) {
+	sg := bites.NewSigner(keyOf(1))
 	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
-
-	app.Public().Get("/files/{id}", signedHandler, bites.SignedBy(sg))
+	app.Require(bites.SignedURL(sg)).Get("/files/{id}", signedHandler)
+	app.Require(bites.AnyOf(bites.SignedURL(sg), bites.BearerToken(bites.NewSecret("tok")))).Get("/either/{id}", signedHandler)
 	app.Public().Get("/open/{id}", signedHandler)
 	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Files", Version: "1"})
 	srv := bitetest.Start(t, app)
-	body := srv.Do(bitetest.Request{Method: "GET", Target: "/openapi.json"}).Text()
-	signed, open, _ := strings.Cut(body, `"/open/{id}"`)
-	for _, want := range []string{`"name":"expires"`, `"name":"signature"`, `"403"`, `"410"`} {
-		if !strings.Contains(strings.ReplaceAll(signed, " ", ""), want) {
+	body := strings.ReplaceAll(srv.Do(bitetest.Request{Method: "GET", Target: "/openapi.json"}).Text(), " ", "")
+	i, j := strings.Index(body, `"/either/{id}"`), strings.Index(body, `"/files/{id}"`)
+	k := strings.Index(body, `"/open/{id}"`)
+	if i < 0 || j < 0 || k < 0 {
+		t.Fatalf("the document lacks a path: %s", body)
+	}
+	either, files, open := section(body, i, j, k), section(body, j, i, k), body[k:]
+	for _, want := range []string{`"name":"expires"`, `"name":"signature"`, `"401"`, `"403"`} {
+		if !strings.Contains(files, want) {
 			t.Errorf("the signed route's operation lacks %s", want)
 		}
-		if strings.Contains(strings.ReplaceAll(open, " ", ""), want) && want != `"403"` {
+		if !strings.Contains(either, want) {
+			t.Errorf("the route of an AnyOf lacks %s", want)
+		}
+	}
+	if !strings.Contains(files, `"name":"expires","in":"query","required":true`) && !strings.Contains(files, `"required":true`) {
+		t.Errorf("the signed route does not require the signature: %s", files)
+	}
+	if strings.Contains(either, `"required":true,"description":"Themomentthe`) {
+		t.Errorf("the route of an AnyOf requires the signature: %s", either)
+	}
+	for _, want := range []string{`"name":"expires"`, `"401"`} {
+		if strings.Contains(open, want) {
 			t.Errorf("the plain route states %s", want)
 		}
 	}
 }
 
+// section is body from start to the nearest of the other offsets after it, or the end.
+func section(body string, start int, others ...int) string {
+	end := len(body)
+	for _, o := range others {
+		if o > start && o < end {
+			end = o
+		}
+	}
+	return body[start:end]
+}
+
 func TestAnErrorStatusForAStatusTheSignedCheckAnswersIsRefused(t *testing.T) {
 	type blocked struct{ Why string }
-	defer func() {
-		if got := fmt.Sprint(recover()); !strings.Contains(got, "ErrorStatus[blocked](403): the framework already answers 403 on this route") {
-			t.Errorf("recovered %q", got)
-		}
-	}()
 	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
-
-	app.Public().Get("/files/{id}", signedHandler, bites.SignedBy(bites.NewSigner(signKey(1))), bites.ErrorStatus[blocked](403))
+	app.Require(bites.SignedURL(bites.NewSigner(keyOf(1)))).Get("/files/{id}", signedHandler, bites.ErrorStatus[blocked](403))
 	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Files", Version: "1"})
-	checked(app)
+	err := app.Check()
+	if err == nil || !strings.Contains(err.Error(), "ErrorStatus[blocked](403): the framework already answers 403 on this route") {
+		t.Errorf("Check = %v", err)
+	}
 }

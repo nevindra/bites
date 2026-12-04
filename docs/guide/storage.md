@@ -123,7 +123,7 @@ A URL is built with no call to the store, so it is also given for a key that hol
 
 ### On the local disk
 
-**Local has no address of its own, so a temporary URL is a [signed URL](./security.md#signed-links) of two routes you register.** Give `NewLocal` the `Signer` and where the routes live, and register them with `SignedBy` and `Public()` (the link is the credential):
+**Local has no address of its own, so a temporary URL is a [signed URL](./security.md#signed-links) of two routes you register.** Give `NewLocal` the `Signer` and where the routes live, and register them on a Router from `app.Require(bites.SignedURL(signer))` (the link is the credential):
 
 ```go
 files, err := storage.NewLocal("var/uploads", storage.LocalOptions{Signer: signer, URL: "https://app.example.com/files"})
@@ -139,16 +139,18 @@ type PutFile struct {
 	Body  bites.BodyReader
 }
 
-app.Public().Get("/files/{key...}", func(ctx context.Context, in GetFile) (bites.File, error) {
+signed := app.Require(bites.SignedURL(signer))
+
+signed.Get("/files/{key...}", func(ctx context.Context, in GetFile) (bites.File, error) {
 	f, err := storage.Serve(ctx, files, in.Key)
 	f.Attachment = in.Attachment
 	return f, err
-}, bites.SignedBy(signer))
+})
 
-app.Public().Put("/files/{key...}", func(ctx context.Context, in PutFile) (bites.NoContent, error) {
+signed.Put("/files/{key...}", func(ctx context.Context, in PutFile) (bites.NoContent, error) {
 	_, err := files.Put(ctx, in.Key, in.Body, storage.PutOptions{Size: in.Size})
 	return bites.NoContent{}, err
-}, bites.SignedBy(signer), bites.MaxBody(100<<20))
+}, bites.MaxBody(100<<20))
 ```
 
 The signature covers the path and the query, so another key or another size is a 403 and an expired link a 410; a body that is not the signed size is refused by `Put`. The code that makes the URLs is the same as for S3.

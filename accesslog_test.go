@@ -156,11 +156,38 @@ func TestTheAccessLogAddsTheAttributesAMiddlewareOrProviderAddedAfterItsOwn(t *t
 	}
 }
 
+func TestAHandlerAddsAttributesToTheAccessLogLineThroughItsContext(t *testing.T) {
+	var kept context.Context
+	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
+		app.Public().Get("/orders/{id}", func(ctx context.Context, in struct {
+			ID int `path:"id"`
+		}) (Empty, error) {
+			bites.AddLogAttrs(ctx, slog.Int("order", in.ID), slog.String("source", "handler"))
+			bites.AddLogAttrs(ctx) // no attributes: nothing happens
+			kept = ctx
+			return Empty{}, nil
+		})
+	})
+	srv.Do(req("GET", "/orders/7"))
+	recs := waitRecords(t, srv, lb, 1)
+	if recs[0]["order"] != 7.0 || recs[0]["source"] != "handler" || recs[0]["status"] != 200.0 {
+		t.Fatalf("%v", recs)
+	}
+	// A context kept after the request, and one that is not a request's, add to nothing and do not panic.
+	bites.AddLogAttrs(kept, slog.String("late", "x"))
+	bites.AddLogAttrs(context.Background(), slog.String("late", "x"))
+	srv.Do(req("GET", "/orders/8"))
+	recs = waitRecords(t, srv, lb, 2)
+	if _, ok := recs[1]["late"]; ok || recs[1]["order"] != 8.0 {
+		t.Fatalf("a later request's line carries an attribute added after another request ended: %v", recs[1])
+	}
+}
+
 func TestTheAccessLogOfAStreamIsWrittenWhenItEndsWithTheBytesItSent(t *testing.T) {
 	clk := bitetest.NewClock()
 	srv, lb := startJSON(t, clk, func(app *bites.App) {
 		app.Public().Get("/s", func(context.Context, Empty) (bites.Events[string], error) {
-			return bites.Events[string]{Send: func(_ context.Context, e bites.EventSender[string]) error {
+			return bites.Events[string]{Run: func(_ context.Context, e bites.EventSender[string]) error {
 				e.Comment("hi")
 				clk.Advance(2 * time.Second) // the stream's life is in the duration, not only the time to produce it
 				e.Comment("bye")
@@ -179,7 +206,7 @@ func TestTheAccessLogOfAStreamIsWrittenWhenItEndsWithTheBytesItSent(t *testing.T
 func TestTheAccessLogOfAStreamThatFailsBeforeItsFirstByteSaysTheStatusSent(t *testing.T) {
 	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
 		app.Public().Get("/s", func(context.Context, Empty) (bites.Stream, error) {
-			return bites.Stream{Write: func(context.Context, *bites.StreamWriter) error {
+			return bites.Stream{ContentType: "application/octet-stream", Write: func(context.Context, *bites.StreamWriter) error {
 				return &bites.StatusError{Status: 409, Message: "taken"}
 			}}, nil
 		})
@@ -231,7 +258,7 @@ func TestTheAccessLogSizeIsTheCompressedSizeWhenGzipCompressedTheAnswer(t *testi
 func TestTheAccessLogSizeOfAProblemAMiddlewareReturnedIsTheBodySent(t *testing.T) {
 	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
 		app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
-			return bites.Problem(401, "a token is required"), nil
+			return bites.Response{}, bites.Unauthorized("a token is required")
 		}))
 		app.Public().Get("/users/{id}", getUser)
 	})

@@ -198,7 +198,7 @@ func TestAProviderStillFillsItsFieldOnAnUploadRoute(t *testing.T) {
 		Body bites.Upload
 	}
 	srv := start(t, func(a *bites.App) {
-		a.Provide(func(context.Context, bites.Request, struct{}) (who, error) { return who{"ada"}, nil })
+		a.Provide(func(context.Context, struct{}) (who, error) { return who{"ada"}, nil })
 		a.Public().Post("/up", func(_ context.Context, i in) (bites.Text, error) { return bites.Text{Body: i.Who.Name}, nil }, bites.MaxBody(1<<10))
 	})
 	if r := doRaw(t, srv, upRequest("/up", field("a", "1")+closing())); r.Text() != "ada" {

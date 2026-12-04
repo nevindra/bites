@@ -74,7 +74,7 @@ func (h *Notes) Create(ctx context.Context, in CreateNote) (bites.Created[Note],
 	if err != nil {
 		return bites.Created[Note]{}, err
 	}
-	return bites.CreatedAt(h.show, n, func(in *GetNote) { in.ID = n.ID }), nil
+	return bites.Created[Note]{Body: n, Location: h.show.URL(GetNote{ID: n.ID})}, nil
 }
 
 // ListNotes is the Input of a page of notes: ?after= is the next cursor of the page before, and

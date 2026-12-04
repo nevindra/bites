@@ -112,6 +112,10 @@ type Events struct {
 	W *engine.StreamWriter
 	// Enc writes a T as JSON.
 	Enc *jsoncodec.Encoder
+	// Text is true when T is string: an event's data is the text itself, not its JSON, and a
+	// line break in it starts a further data field. The stream's setup sets it, so an
+	// Events[string] fed by a Topic frames what an Events[string] sent by hand does.
+	Text bool
 	// Queue is the most bytes a reader fed by a Topic may have waiting: the app's
 	// Limits.SendQueue, the bound of a Socket's queue.
 	Queue int64
@@ -155,6 +159,9 @@ func appendHead(b []byte, id, name string, retry time.Duration) []byte {
 
 // appendData appends the data field of the T at v, and the blank line that ends the event.
 func (e *Events) appendData(b []byte, v unsafe.Pointer) ([]byte, error) {
+	if e.Text {
+		return appendTextData(b, *(*string)(v)), nil
+	}
 	b = append(b, "data: "...)
 	start := len(b)
 	b, err := e.Enc.Append(b, v)
@@ -169,6 +176,23 @@ func (e *Events) appendData(b []byte, v unsafe.Pointer) ([]byte, error) {
 		}
 	}
 	return append(b, '\n', '\n'), nil
+}
+
+// appendTextData appends text as data fields, one for each line (a break is "\n", "\r\n" or "\r"),
+// and the blank line that ends the event.
+func appendTextData(b []byte, text string) []byte {
+	for {
+		i := strings.IndexAny(text, "\r\n")
+		if i < 0 {
+			break
+		}
+		b = append(append(append(b, "data: "...), text[:i]...), '\n')
+		if text[i] == '\r' && i+1 < len(text) && text[i+1] == '\n' {
+			i++
+		}
+		text = text[i+1:]
+	}
+	return append(append(append(b, "data: "...), text...), '\n', '\n')
 }
 
 // Send writes one event of the T at v, with the id, name and retry given, and flushes it.

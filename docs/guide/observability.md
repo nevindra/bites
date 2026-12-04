@@ -33,7 +33,7 @@ func newWatched() *bites.App {
 
 End is given an [`Outcome`](../reference/observability.md#outcome): the route pattern that matched (`/users/{id}`, or `""` for a 404 and a 405), the status that was sent, the body bytes read and written (after gzip), the duration on the app's clock, and whether the request streamed, upgraded to a WebSocket, panicked or was abandoned by its client.
 
-**Use an Observer to watch and a middleware to act.** A middleware sees the chain return, and the chain returns before four things an Observer sees: a stream's body, which is written after every middleware has returned; a panic, after which the chain does not return; the bytes gzip wrote; and the body of a `Problem` a middleware returned, rendered only when it is written. A middleware can refuse a request or add a header; an Observer cannot.
+**Use an Observer to watch and a middleware to act.** A middleware sees the chain return, and the chain returns before four things an Observer sees: a stream's body, which is written after every middleware has returned; a panic, after which the chain does not return; the bytes gzip wrote; and the body of an error answer a middleware made, rendered only when it is written. A middleware can refuse a request or add a header; an Observer cannot.
 
 - `Options.Observers` takes every Observer at once. Start runs in the order given and End in reverse, so the first one wraps the others. Each End gets the context its own Start returned, which is where a tracer keeps its span.
 - A panic in Start is the request's panic: a 500, logged with its stack. A panic in End is logged and closes the connection, and the other Observers' End still run.
@@ -41,6 +41,8 @@ End is given an [`Outcome`](../reference/observability.md#outcome): the route pa
 - A request the engine refuses before it could parse its head, and the health probes, are not observed.
 
 An Observer that allocates nothing costs nothing: the typed JSON request stays at 2 allocations with any number of them ([ADR 0003](../adr/0003-the-trade-budget.md)).
+
+**A handler adds what it knows to the access log line with [`bites.AddLogAttrs(ctx, slog.Int64("order", id))`](../reference/observability.md#addlogattrs).** The attributes follow the line's own, after those a Provider or a middleware added, so the line that says a request failed also says which order it was about. Call it before the handler returns; it does nothing on an app with no Observer. A request that does not call it pays nothing; one that does pays one allocation for what holds its attributes and one for their slice.
 
 ## Reporting failures to a tracker
 
@@ -93,7 +95,7 @@ func newReported(t tracker) *bites.App {
 
 <!-- compiles: decls -->
 ```go
-func operators(ctx context.Context, req bites.Request, d struct{}) error { return nil }
+func operators(ctx context.Context, d struct{}) error { return nil }
 
 func newCounted() *bites.App {
 	m := bites.NewMetrics()

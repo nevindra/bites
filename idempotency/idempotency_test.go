@@ -115,7 +115,7 @@ func TestARequiredKeyThatIsMissingIsA400NamingTheHeader(t *testing.T) {
 	p := &payments{}
 	srv, _, _ := startPayments(t, idempotency.Options{Required: true}, p)
 	r := srv.Do(pay("", `{"amount":1}`))
-	want := `{"title":"Bad Request","status":400,"detail":"the Idempotency-Key header is required: send a key that is the same for every retry of this request and new for a different one","errors":[{"location":"header.Idempotency-Key","message":"the Idempotency-Key header is required: send a key that is the same for every retry of this request and new for a different one"}]}`
+	want := `{"title":"Bad Request","status":400,"errors":[{"location":"header.Idempotency-Key","message":"the Idempotency-Key header is required: send a key that is the same for every retry of this request and new for a different one"}]}`
 	wantProblem(t, r, 400, want)
 	if p.calls.Load() != 0 {
 		t.Fatal("the handler ran")

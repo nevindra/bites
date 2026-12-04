@@ -15,6 +15,9 @@
 // the handler returns, cancels, disarms, and lets go of the Watch, so a Ctx a handler kept after
 // its request (ADR 0008 allows that) can never reach the connection or a later request.
 //
+// A Ctx is made for each request and never pooled, so one a handler kept (ADR 0008) only adds to
+// its own AddLogAttrs list, which nobody reads once the line is written.
+//
 // context.Cause: the context package finds a cause through an unexported key that only its own
 // types answer, so context.Cause(c) on a Ctx returns c.Err() (context.Canceled), not
 // ErrClientGone. Use (*Ctx).Cause for the cause.
@@ -93,6 +96,9 @@ type App struct {
 	Log   *slog.Logger
 	Clock clock.Clock
 	IDs   *idgen.Gen
+	// Observed is true when the app has an Observer, the only reader of the attributes AddLogAttrs
+	// keeps: without one a request has no line to carry them and AddLogAttrs keeps nothing.
+	Observed bool
 }
 
 // Origin is the method a request came with and the pattern of the route it matched ("" before
@@ -150,9 +156,35 @@ func (c *Ctx) SetTrace(s string) { c.trace = s }
 // Trace is what SetTrace recorded, or "".
 func (c *Ctx) Trace() string { return c.trace }
 
+// AddLogAttrs adds attrs to the access log line of this request, which reads them with LogAttrs
+// when the line is written. They are kept in the lazily made ext, so a request that never calls it
+// pays nothing (nor does one of an app without an Observer, which has no line to carry them), and one that does pays that one allocation and the slice's growth. A Ctx is made
+// for one request and never pooled, so one kept after its request only adds to its own ext, which
+// nobody reads any more (ADR 0008). The attributes are copied.
+func (c *Ctx) AddLogAttrs(attrs []slog.Attr) {
+	if len(attrs) == 0 || c.app == nil || !c.app.Observed {
+		return
+	}
+	c.mu.Lock()
+	e := c.extLocked()
+	e.attrs = append(e.attrs, attrs...)
+	c.mu.Unlock()
+}
+
+// AppendLogAttrs appends the attributes AddLogAttrs kept to dst, in the order they were added, and
+// returns the result as append does; the slice is the caller's own.
+func (c *Ctx) AppendLogAttrs(dst []slog.Attr) []slog.Attr {
+	c.mu.Lock()
+	if c.ext != nil {
+		dst = append(dst, c.ext.attrs...)
+	}
+	c.mu.Unlock()
+	return dst
+}
+
 // ctxExt is the part of a Ctx most requests never use: a handler that registers no AfterFunc (and
-// derives no WithCancel or WithTimeout context from it) under a parent that cannot be cancelled
-// never makes one, so every request's Ctx is smaller by its size (ADR 0003). Guarded by Ctx.mu.
+// derives no WithCancel or WithTimeout context from it) under a parent that cannot be cancelled,
+// and adds no log attribute, never makes one, so every request's Ctx is smaller by its size (ADR 0003). Guarded by Ctx.mu.
 type ctxExt struct {
 	// first is the first AfterFunc's node, held here so the usual one (a derived context, a
 	// mounted net/http handler) needs no node and no slice of its own; later ones go to callbacks.
@@ -160,7 +192,8 @@ type ctxExt struct {
 	firstUsed  bool
 	callbacks  []*afterNode
 	stopParent func() bool
-	linked     bool // the parent registration was attempted
+	linked     bool        // the parent registration was attempted
+	attrs      []slog.Attr // AddLogAttrs: what a handler added to its request's access log line
 }
 
 // extLocked returns c.ext, making it first. c.mu is held.

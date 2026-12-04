@@ -43,8 +43,9 @@ func TestRequestIDAndARateKeepTheirRoomOnEveryPathThroughTheChain(t *testing.T) 
 			a.Use(bites.RequestID())
 			a.Public().Post("/users/{id}", budgetHandler, bites.Use(l))
 		}, nil},
-		{"two Rates and RequestID on the route", func(a *bites.App, l *Rate) {
-			a.Public().Post("/users/{id}", budgetHandler, bites.Use(bites.RequestID(), l, unreached("second")))
+		{"RequestID on the app and two Rates on the route", func(a *bites.App, l *Rate) {
+			a.Use(bites.RequestID())
+			a.Public().Post("/users/{id}", budgetHandler, bites.Use(l, unreached("second")))
 		}, nil},
 		{"a Rate on the route of an app with an Observer, behind a pass-through app middleware", func(a *bites.App, l *Rate) {
 			a.Use(passThrough)
@@ -115,12 +116,14 @@ func TestTheWholeSecurityStackOnATypedPOSTStillAllocatesTwice(t *testing.T) {
 	}}
 	c := memRigWith(t, opts, func(a *bites.App) {
 		a.Use(bites.RequestID(), bites.SecurityHeaders(), unreached("default"), bites.CSRF(bites.CSRFOptions{Origins: []string{"https://app.example.com"}}))
-		a.Provide(bites.BearerAuth(func(_ context.Context, tok string) (budgetUser, error) { return budgetUser{ID: "ada"}, nil }))
+		a.Provide(func(_ context.Context, tok bites.BearerCredential) (budgetUser, error) {
+			return budgetUser{ID: "ada"}, nil
+		})
 		a.Public().Post("/users/{id}", budgetAuthedHandler)
 	})
 	extra := "X-Forwarded-For: 198.51.100.9\r\nX-Forwarded-Proto: https\r\nOrigin: https://app.example.com\r\nCookie: s=1\r\nAuthorization: Bearer " + token + "\r\n"
 	got := keepAlive(t, c, postWith("/users/42?expand=true&page=3", extra, typedBody), "HTTP/1.1 200 OK")
-	t.Logf("RequestID, SecurityHeaders with HSTS, Rate, CSRF and BearerAuth behind a trusted proxy: %v allocations per request", got)
+	t.Logf("RequestID, SecurityHeaders with HSTS, Rate, CSRF and a BearerCredential Provider behind a trusted proxy: %v allocations per request", got)
 	if got != 2 {
 		t.Fatalf("allocs/request = %v, want exactly 2", got)
 	}

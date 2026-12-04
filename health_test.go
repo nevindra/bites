@@ -83,7 +83,7 @@ func TestHealthIsAnsweredBeforeAppMiddlewareAndIsNotObserved(t *testing.T) {
 	rec := newRecorder("r", &mu, &log)
 	_, srv, _ := healthApp(t, func(app *bites.App) {
 		app.Use(bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, _ bites.Next) (bites.Response, error) {
-			return bites.Problem(401, "a token is required"), nil
+			return bites.Response{}, bites.Unauthorized("a token is required")
 		}))
 	}, func(o *bites.Options) { o.Observers = []bites.Observer{rec} })
 	if r := srv.Do(req("GET", "/readyz")); r.Status != 200 {

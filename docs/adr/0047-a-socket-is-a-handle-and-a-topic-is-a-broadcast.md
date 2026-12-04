@@ -1,6 +1,6 @@
 # A socket is a typed handle that outlives nothing, and a Topic is how one message reaches many
 
-A WebSocket route's handler is `Join(ctx, in JoinRoom, s *Socket[Out]) (Inbox[Out, Msg], error)`: it receives the typed Input ([ADR 0036](0036-websocket-routes-are-typed-like-http-routes.md)) and a handle for sending, and returns the Inbox whose functions receive the socket's messages. One message reaches many sockets, and Server-Sent Events readers, through a key of a `realtime.Topics`, a family of topics in the package `realtime` ([ADR 0084](0084-a-name-made-from-data-is-a-key-of-a-topics-family.md)).
+A WebSocket route's handler is `Join(ctx, in JoinRoom, s *Socket[Out]) (Inbox[Msg], error)`: it receives the typed Input ([ADR 0036](0036-websocket-routes-are-typed-like-http-routes.md)) and a handle for sending, and returns the Inbox whose functions receive the socket's messages. One message reaches many sockets, and Server-Sent Events readers, through a key of a `realtime.Topics`, a family of topics in the package `realtime` ([ADR 0084](0084-a-name-made-from-data-is-a-key-of-a-topics-family.md)).
 
 **The Socket handle.**
 
@@ -8,7 +8,7 @@ A WebSocket route's handler is `Join(ctx, in JoinRoom, s *Socket[Out]) (Inbox[Ou
 - `s.Close(status, reason)`, and `s.Context()`, a context cancelled when the socket closes.
 - It is safe to use from any goroutine, and safe to keep: **a Socket is never reused for another connection**, so a handle kept after its socket closed only ever returns errors. This is [ADR 0008](0008-no-pooled-object-reaches-the-user.md) extended to connections, and it stays true now that idle sockets park ([ADR 0005](0005-our-own-http1-engine-with-a-goroutine-per-connection.md)): a parked socket is the same WS, woken, never a new one.
 
-**The Inbox.** Each function is given the socket it is called for. `OnMessage(ctx, s, msg Msg) error` runs for one socket's messages one at a time, in order; it may block (a database call), which pauses reading from that socket alone and is the inbound backpressure. Returning an error closes the socket with `CloseInternalError` (1011). `OnMalformed(ctx, s, raw, err) error` takes a message that did not decode ([ADR 0036](0036-websocket-routes-are-typed-like-http-routes.md)). `OnClose(s, info)` runs once, after the last `OnMessage`, with the same pointer the handler was given, so it finds the socket in the application's own sets. A panic in any of them is recovered ([ADR 0028](0028-panics-are-recovered-by-the-engine.md)) and closes the socket with `CloseInternalError`. Because the socket is an argument, the functions can be methods of the application's type declared once for every socket of the route, and a handler need not build three closures over its `s` (revised 2026-12-03; the closures are under _what was rejected_ below).
+**The Inbox.** Each function closes over the socket the handler was given. `OnMessage(ctx, msg Msg) error` runs for one socket's messages one at a time, in order; it may block (a database call), which pauses reading from that socket alone and is the inbound backpressure. Returning an error closes the socket with `CloseInternalError` (1011). `OnMalformed(ctx, raw, err) error` takes a message that did not decode ([ADR 0036](0036-websocket-routes-are-typed-like-http-routes.md)). `OnClose(info)` runs once, after the last `OnMessage`; the socket it closes over is the pointer the handler was given, so it finds the socket in the application's own sets. A panic in any of them is recovered ([ADR 0028](0028-panics-are-recovered-by-the-engine.md)) and closes the socket with `CloseInternalError`. The context the functions are given carries the app's clock and logger (`bites.Now(ctx)`, `bites.Logger(ctx)`), as a Component's does. A socket the client only listens on returns `bites.SendOnly{}`, an `Inbox[struct{}]` (revised 2026-12-04; the socket as an argument is under _what was rejected_ below).
 
 **Topics.** A topic is a set of sockets that one published message reaches, and it is one key of a `realtime.Topics[Out]`, the one family type: `Subscribe(key, s)`, `Unsubscribe(key, s)`, `Publish(key, v)`, `PublishLocal(key, v)`, `Events(key)` for a Server-Sent Events reader ([ADR 0030](0030-streaming-is-a-return-type.md)) and `Listen(key, fn)` for the server's own code ([ADR 0081](0081-a-topic-reaches-other-instances-through-a-broker-and-postgres-is-a-module.md)). A name the code knows is a constant key (`rooms.Publish("lobby", v)`), and a name made from data is a key from the handler's Input ([ADR 0084](0084-a-name-made-from-data-is-a-key-of-a-topics-family.md)). A publish encodes and frames `v` once and queues the shared frame on every subscriber ([ADR 0038](0038-a-broadcast-is-framed-once-and-shared.md)); a socket leaves every topic when it closes, including one whose handler subscribed it and then refused the handshake with an error (it is never upgraded, and what it queued goes back to the send budget), so no registry of the application's own leaks closed sockets. Server push from outside a request is a goroutine of the application's calling `Publish` or `Send`. Every `Topics` is made by `NewTopics(prefix, broker, TopicsOptions[Out]{...})` and carries its messages through its `Broker`: `realtime.NewLocalBroker()` for an application of one process, which the family recognises and does not encode for (a `Publish` hands the value to the key's sockets at once), and a module for several instances. A `Topics` that `NewTopics` did not make returns an error from every method that can fail, saying to make it with `NewTopics`. _Revised 2026-11-04: `SubscribeUnless(key, s, skip)` adds a Socket that is left out of each message `skip` returns true for, the mutes, blocks or language of one User on a topic they share ([ADR 0084](0084-a-name-made-from-data-is-a-key-of-a-topics-family.md)): `skip` reads the User's current state, runs outside the topic's lock on the delivering goroutine, fails closed on a panic (the Socket is left out and the panic logged at Error), is replaced by calling it again and taken away by `Subscribe`, and costs a topic with none nothing more per `Publish`. Rejected: `PublishExcept(v, keep)`, where the publisher must know each Socket's User and on another instance holds no Socket, and one filter in the options, which would look each Socket's User up on every message._
 
@@ -24,14 +24,14 @@ _Revised 2026-11-04: fan-out across processes was first the application's own, j
 
 ```go
 // package bites
-func (a *App) WebSocket[In, Out, Msg any](pattern string, h func(context.Context, In, *Socket[Out]) (Inbox[Out, Msg], error), opts ...RouteOption) Route[In]
-func (g *Group) WebSocket[In, Out, Msg any](pattern string, h func(context.Context, In, *Socket[Out]) (Inbox[Out, Msg], error), opts ...RouteOption) Route[In]
+func (r *Router) WebSocket[In, Out, Msg any](pattern string, h func(context.Context, In, *Socket[Out]) (Inbox[Msg], error), opts ...RouteOption) Route[In]
 
-type Inbox[Out, Msg any] struct {
-    OnMessage   func(ctx context.Context, s *Socket[Out], msg Msg) error
-    OnMalformed func(ctx context.Context, s *Socket[Out], raw []byte, err error) error
-    OnClose     func(s *Socket[Out], info CloseInfo)
+type Inbox[Msg any] struct {
+    OnMessage   func(ctx context.Context, msg Msg) error
+    OnMalformed func(ctx context.Context, raw []byte, err error) error
+    OnClose     func(info CloseInfo)
 }
+type SendOnly = Inbox[struct{}]
 
 func (s *Socket[Out]) Send(v Out) error
 func (s *Socket[Out]) Close(status uint16, reason string) error
@@ -60,7 +60,7 @@ func (ts *Topics[Out]) Keys() int
 
 - **`Topics` has `Len(key)` and `Keys()`**, so a test or a metric can read the Sockets of a key and the keys held on this instance; it was not in the text and costs one lock.
 - **`Subscribe` of a socket that has ended does nothing**, and a socket that ends leaves every topic it joined (through a list the socket keeps, set only when it subscribes, so an unsubscribed socket pays nothing).
-- **`OnMalformed` is in the Inbox**, not a route option, because it needs the socket and its state like the other two functions do ([ADR 0036](0036-websocket-routes-are-typed-like-http-routes.md)).
+- **`OnMalformed` is in the Inbox**, not a route option, because it needs the socket's state like the other two functions do ([ADR 0036](0036-websocket-routes-are-typed-like-http-routes.md)).
 - **`OnClose` runs on the connection's goroutine after the last `OnMessage`**, never concurrently with it, and a panic in it is recovered and logged.
 
 **An error chooses its close status with `CloseError`** (built 2026-11-01, milestone 3 wave 0). As first built, any error from `OnMessage` or `OnMalformed` closed with `CloseInternalError` (1011), because the engine's error type that carries a status was not exported. `*bites.CloseError{Status, Reason}`, found anywhere in the error's chain with `errors.As`, now closes with its own status and reason, so an application closes with 4001 when a token expires mid-session or 1008 for a policy breach without holding the `Socket` in its closure. The status and reason come from user code and are checked when the error arrives (a status a server may send, at most 123 bytes of UTF-8); one that fails closes with `CloseInternalError` and is logged at Error, because nothing about a returned error can be checked at Registration. It costs nothing on a message that returns nil: one nil comparison; the `errors.As` runs only on an error. Exporting the engine's `WSError` as it is was rejected: its field `Code` would sit beside `CloseInfo.Status` for the same number, and its unchecked path is the engine's own, for the 1007 it writes (`TestACloseErrorFromOnMessageClosesTheSocketWithItsStatusAndReasonEvenWrapped`, `TestACloseErrorWithAStatusAServerMayNotSendClosesWith1011AndIsLogged`).
@@ -95,11 +95,11 @@ type Login struct{ UserID string }
 func (l Login) SessionOwner() string { return l.UserID }
 
 // h.sockets = realtime.NewSocketOwners("signout", broker, realtime.SocketOwnersOptions{})
-func (h *Handlers) Join(ctx context.Context, in struct{ Me User }, s *bites.Socket[Event]) (bites.Inbox[Event, Cmd], error) {
+func (h *Handlers) Join(ctx context.Context, in struct{ Me User }, s *bites.Socket[Event]) (bites.Inbox[Cmd], error) {
 	if err := h.sockets.Add(in.Me.ID, s); err != nil {
-		return bites.Inbox[Event, Cmd]{}, err
+		return bites.Inbox[Cmd]{}, err
 	}
-	return bites.Inbox[Event, Cmd]{OnMessage: h.command}, nil
+	return bites.Inbox[Cmd]{OnMessage: func(ctx context.Context, c Cmd) error { return h.command(ctx, s, c) }}, nil
 }
 
 func (h *Handlers) Disable(ctx context.Context, in struct{ ID string `path:"id"` }) (bites.NoContent, error) {
@@ -138,7 +138,7 @@ func (h *Handlers) Disable(ctx context.Context, in struct{ ID string `path:"id"`
 - _Closing every Socket of an owner on the `Sessions` revoking_: see [ADR 0056](0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md), "What was rejected (owners)".
 - _A held "revoked" mark for the owner_ (so a late `Add` is refused): unbounded growth with owners revoked, above.
 - _`Close` returning only the count_: a status the server may not send would then close nothing and look like an owner with no Sockets.
-- _The Inbox's functions closing over the Socket_ (`Inbox[Msg]{OnMessage func(ctx, msg), OnMalformed func(ctx, raw, err), OnClose func(info)}`, the position until 2026-12-03): every handler built its closures over the `s` it was given, so the functions could not be methods declared once, and an `OnClose` had to have captured the socket to remove it from the application's set ([redesign I43](../research/api-redesign/redesign.md)). They are given the socket now, and the Inbox names `Out` as well as `Msg` to type it.
+- _The Inbox's functions given the socket again_ (`Inbox[Out, Msg]{OnMessage func(ctx, s, msg), OnMalformed func(ctx, s, raw, err), OnClose func(s, info)}`, the position from 2026-12-03 to 2026-12-04, which had itself replaced the closures): the socket reached each function twice, so `bites.Socket[Line]` was written five times in a chat handler and the Inbox repeated the socket's type parameter, where every Go WebSocket library a model knows gives the connection once ([readable decisions D12](../research/api-redesign/readable/decisions.md), sweep S29). What it gave, a method declared once for every socket of the route that finds a socket's state by the socket, is lost: the function closes over `s`, as the programs already close over `in` and the app. Its idle-memory number is measured against ADR 0003's row after the wave lands; if the row rises, the functions take the socket again and only the type parameter goes ([redesign I43](../research/api-redesign/redesign.md) for the first round).
 - _Close statuses as bare `uint16`s_ (the position until 2026-12-03): the framework itself sends 1008, 1011, 1012 and 1013, and an application compared `info.Status` with numbers it had to look up ([redesign I45](../research/api-redesign/redesign.md)); they are named constants now.
 
 **What was rejected for topics (2026-12-03, the API redesign before the first tag).**

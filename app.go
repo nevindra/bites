@@ -286,6 +286,13 @@ type Options struct {
 	// called with a context already done (ADR 0079). Zero is 30 s.
 	ComponentTimeout time.Duration
 
+	// AuthRealm is the realm of the WWW-Authenticate challenge a 401 carries for a BearerCredential,
+	// a BasicCredential, an APIKeyCredential, APIKey or BearerToken. Empty is the title of the
+	// app's API document (Router.OpenAPI), and "api" for an app with none. It is a quoted string,
+	// so it may not hold a double quote, a backslash or a control character: New panics when it
+	// does.
+	AuthRealm string
+
 	// GoAwaySpread is the longest window over which the drain spreads the Close 1001 it sends
 	// every open WebSocket, so the clients do not all reconnect in the same moment (ADR 0029). Zero
 	// is 3 s.
@@ -478,6 +485,7 @@ type App struct {
 	compressBy    string      // "Options.Compression" when it was given; "" for none
 	compress      Compression // what it was given, its Encoders filled in (ADR 0031, ADR 0061)
 	compressWhere string      // where, for the refusal of a second one
+	authRealm     string      // Options.AuthRealm; empty makes the realm the API document's title
 	noPark        bool        // Options.NoParking
 
 	statics []*staticRoute // App.Static and Group.Static, prepared when serving starts (ADR 0065)
@@ -539,7 +547,7 @@ func New(opts ...Options) *App {
 	if a.clk == nil {
 		a.clk = clock.Real()
 	}
-	a.info = reqctx.App{Log: a.log, Clock: a.clk, IDs: new(idgen.Gen)}
+	a.info = reqctx.App{Log: a.log, Clock: a.clk, IDs: new(idgen.Gen), Observed: len(a.obs) > 0}
 	a.runs.New = newRun(a)
 	a.limits.check(where)
 	a.given = a.limits
@@ -577,6 +585,12 @@ func (o Options) settings(where string) []option {
 	}
 	if o.Compression != nil {
 		add(withCompression(*o.Compression, where))
+	}
+	if o.AuthRealm != "" {
+		if msg := checkRealm(o.AuthRealm); msg != "" {
+			fail("AuthRealm", "%s", msg)
+		}
+		add(func(a *App) { a.authRealm = o.AuthRealm; a.custom["authRealm"] = true })
 	}
 	if o.NoParking {
 		add(func(a *App) { a.noPark = true; a.custom["parking"] = true })

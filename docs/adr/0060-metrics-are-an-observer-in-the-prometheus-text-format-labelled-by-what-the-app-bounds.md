@@ -1,11 +1,11 @@
 # Metrics are an Observer in the Prometheus text format, labelled by what the app bounds
 
-`NewMetrics(MetricsOptions{Buckets, MaxSeries})` returns a `*Metrics`, an Observer ([ADR 0051](0051-a-request-is-observed-when-it-starts-and-when-it-has-really-ended.md)) given with `WithObserver`, and `app.ServeMetrics("/metrics", m)` serves what it counted in the Prometheus text exposition format, version 0.0.4, written by the core with the standard library alone. Decided and built on 2026-11-01 for milestone 3 (`metrics.go`, `metrics_test.go`).
+`NewMetrics(MetricsOptions{Buckets, MaxSeries})` returns a `*Metrics`, an Observer ([ADR 0051](0051-a-request-is-observed-when-it-starts-and-when-it-has-really-ended.md)) given in `Options.Observers`, and `Router.ServeMetrics("/metrics", m)` serves what it counted in the Prometheus text exposition format, version 0.0.4, written by the core with the standard library alone. Decided and built on 2026-11-01 for milestone 3 (`metrics.go`, `metrics_test.go`).
 
 ```go
 m := bites.NewMetrics()
-app := bites.New(bites.WithObserver(bites.AccessLog(), m))
-app.ServeMetrics("/metrics", m)
+app := bites.New(bites.Options{Observers: []bites.Observer{bites.AccessLog(), m}})
+app.Require(isOperator).ServeMetrics("/metrics", m)
 ```
 
 **The families.**
@@ -36,7 +36,7 @@ The buckets are Prometheus' defaults (5 ms to 10 s) unless `Buckets` gives other
 
 **What it costs.** End allocates nothing once its series exists: **measured, the typed JSON POST stays at 2** (`TestATypedJSONPOSTCountedByMetricsStillAllocatesTwice`). The first request of a label set copies the map, once. A scrape allocates (the sorted keys, the text) and is not budgeted. A series is about 250 bytes (twelve bucket counters, the sum and three counters, the key and the map entry; arithmetic, not measured), so the 10,000-series ceiling is about 2.5 MB. Memory per idle connection: none. Under load the counters of a hot series are atomics shared by every core, which costs throughput under contention; throughput and p99 are not measured yet and wait for the serial run of wave 2.
 
-**Refusals** (rows of `refusal_test.go`): `NewMetrics` with two options values; an empty `Buckets` (nil is the default); a bucket that is not positive; a bucket not above the one before; a negative `MaxSeries`; `ServeMetrics` with a nil `Metrics`; a path that does not start with a slash or has a wildcard, query or fragment; a path a route already has (the router's conflict) or one `WithHealth` answers ([ADR 0052](0052-health-and-readiness-follow-shutdown.md)). **What cannot be caught before the first request:** a `Metrics` served by `ServeMetrics` and never given to `WithObserver` serves zeros; an app middleware that refuses the scrape (an auth middleware) is the application's choice.
+**Refusals** (rows of `refusal_test.go`): `NewMetrics` with two options values; an empty `Buckets` (nil is the default); a bucket that is not positive; a bucket not above the one before; a negative `MaxSeries`; `ServeMetrics` with a nil `Metrics`; a path that does not start with a slash or has a wildcard, query or fragment; a path a route already has (the router's conflict) or one `Options.Health` answers ([ADR 0052](0052-health-and-readiness-follow-shutdown.md)). **What cannot be caught before the first request:** a `Metrics` served by `ServeMetrics` and never given in `Options.Observers` serves zeros; an app middleware that refuses the scrape (an auth middleware) is the application's choice.
 
 **Scenarios it was put against.**
 
@@ -49,3 +49,5 @@ The buckets are Prometheus' defaults (5 ms to 10 s) unless `Buckets` gives other
 **What it fails at.** The family and label names are fixed: no namespace, no constant labels, no way to add an application's own metrics to the same registry, which an app that wants business metrics does with another library on another path. No process or Go runtime metrics (`go_*`, `process_*`). No OpenMetrics format, so no exemplars linking a bucket to a trace ([ADR 0059](0059-the-core-carries-w3c-trace-context-and-records-no-span.md)). `route=""` reads as an absent label in PromQL. A long stream's duration says little beyond `+Inf`. The scrape route is behind app middleware like any route, so an auth middleware must let Prometheus through. The `Accept` header is not read: the answer is always the text format.
 
 **What was rejected.** The raw path as a label: a client would choose the label values and grow memory without end. A status class (`2xx`) instead of the code: it loses 401 against 403 against 429. A summary with quantiles: quantiles cannot be added across instances. `sync.Map` or a map behind a read lock: boxing the key into an interface allocates on every request, and a read lock is a shared counter every core writes. `prometheus/client_golang`: a third-party dependency in the core ([ADR 0006](0006-no-third-party-dependency-in-the-core.md)). A subpackage: its refusals could not be `RegistrationError`s and its route could not be one the API document leaves out, for no gain. Counting abandoned requests with no status under `code="0"`: a code that is not a status.
+
+**Revised (wave 2 of the readable API, [decisions D3, D5](../research/api-redesign/readable/decisions.md)):** the Metrics is given in `Options.Observers` and served by `Router.ServeMetrics`, so the scrape is a route that states its policy like any other (`app.Public().ServeMetrics(...)` for an open one, `app.Require(isOperator).ServeMetrics(...)` for the usual); the families, the bounds and the refusals are unchanged.

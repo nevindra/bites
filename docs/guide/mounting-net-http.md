@@ -14,10 +14,10 @@ A pattern with a trailing slash covers a subtree, as in `http.ServeMux`, and the
 ```go
 // operators is the policy of the debugging routes. A real one asks for the signed-in user
 // (see Policies); a header stands in for it here.
-func operators(_ context.Context, _ bites.Request, d struct {
-	Header struct{ XOps string }
+func operators(_ context.Context, d struct {
+	XOps string `header:"X-Ops"`
 }) error {
-	if d.Header.XOps != "on-call" {
+	if d.XOps != "on-call" {
 		return bites.Forbidden("operators only")
 	}
 	return nil
@@ -46,7 +46,7 @@ A mount is a set of ordinary typed routes, so the route options of [the other pa
 <!-- compiles: body -->
 ```go
 stdhttp.Mount(app.Require(bites.Allow(operators)), "/debug/pprof/", http.DefaultServeMux,
-	bites.Use(bites.Timeout(2*time.Minute)),
+	bites.Timeout(2*time.Minute),
 	bites.MaxBody(1<<20))
 ```
 

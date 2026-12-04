@@ -103,10 +103,10 @@ func (r *Router) UseEach(build func(r RouteInfo) (Middleware, error)) {
 // from it (ADR 0023). A Provider of a type the app or an enclosing Router also provides replaces
 // it here, and Check logs the replacement with both lines. A second Provider of T on this Router
 // is refused.
-func (r *Router) Provide[T, D any](fn func(context.Context, Request, D) (T, error)) {
+func (r *Router) Provide[T, D any](fn func(ctx context.Context, d D) (T, error)) {
 	where := callerWhere()
 	a := r.mustApp("Provide", where)
-	def, err := newProvider(fn, false, where)
+	def, err := newProvider(fn, where, nil)
 	if err != nil {
 		panic(registrationFailure(r.label(), err, where))
 	}
@@ -301,7 +301,7 @@ func routeVerb(method string) string {
 // WebSocket adds a WebSocket route at GET pattern: the handshake's Input is decoded before the
 // upgrade, and h returns the Inbox that reads what the client sends (ADR 0035). It returns the
 // route's Route.
-func (r *Router) WebSocket[In, Out, Msg any](pattern string, h func(context.Context, In, *Socket[Out]) (Inbox[Out, Msg], error), opts ...RouteOption) Route[In] {
+func (r *Router) WebSocket[In, Out, Msg any](pattern string, h func(context.Context, In, *Socket[Out]) (Inbox[Msg], error), opts ...RouteOption) Route[In] {
 	where := callerWhere()
 	r.mustApp("WebSocket", where)
 	full := r.full + pattern
@@ -361,18 +361,28 @@ func (r *Router) ServeMetrics(path string, m *Metrics, opts ...RouteOption) {
 // a *RegistrationError naming the route and the file and line of the call.
 type RegistrationErrors []*RegistrationError
 
-// Error lists the mistakes one after another, each with its line.
+// Error lists the mistakes one after another, each numbered and with its line, so a log shows where
+// one ends and the next begins. A single mistake is its own text, as a panic at the call has it.
 func (e RegistrationErrors) Error() string {
 	if len(e) == 1 {
 		return e[0].Error()
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "bites: %d mistakes in the registration:", len(e))
-	for _, r := range e {
-		b.WriteString("\n")
-		b.WriteString(r.Error())
+	for i, r := range e {
+		fmt.Fprintf(&b, "\n%d. %s", i+1, r.Error())
 	}
 	return b.String()
+}
+
+// Unwrap returns each mistake as an error of its own, so errors.As(err, &re) with a
+// *RegistrationError reaches the first one and errors.Is finds a mistake by identity.
+func (e RegistrationErrors) Unwrap() []error {
+	errs := make([]error, len(e))
+	for i, r := range e {
+		errs[i] = r
+	}
+	return errs
 }
 
 // Check runs Registration for the whole app (ADR 0007): it compiles every route the Routers

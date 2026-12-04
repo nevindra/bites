@@ -42,11 +42,14 @@ const (
 // MiddlewareFunc) is not seen there, and its generated id then costs one allocation. An incoming
 // id is a substring of the copy of the head the Request already holds.
 //
-// Put it first in the chain (the first argument of app.Use) so that every answer written inside
-// it, a preflight or a 404 included, carries the id. The 500 the engine writes after a panic
-// carries it too, in its body and in the same header, although the chain never returned.
+// It is declared First (MiddlewareInfo.Place): it is given to App.Use, as the first middleware the
+// app is given, so that every answer written inside it, a preflight or a 404 included, carries the
+// id. Given to a Router or a route, or after another middleware, it is refused at Registration,
+// naming where it belongs. The 500 the engine writes after a panic carries the id too, in its
+// body and in the same header, although the chain never returned.
 //
-// It panics when more than one options value is given or the header is not a token.
+// It panics when more than one options value is given or the header is not a token. Its zero
+// options are the ones to use: RequestID() reads and writes X-Request-ID.
 func RequestID(opts ...RequestIDOptions) Middleware {
 	var o RequestIDOptions
 	switch len(opts) {
@@ -69,9 +72,9 @@ func RequestID(opts ...RequestIDOptions) Middleware {
 // of a request whose chain holds it is sized for that id at Registration (slabRoom).
 type requestID struct{ header string }
 
-// Declare states the room in the request's slab RequestID writes a generated id into.
+// Describe states the room in the request's slab RequestID writes a generated id into.
 func (m *requestID) Describe() MiddlewareInfo {
-	return MiddlewareInfo{Name: "RequestID", room: generatedIDLen}
+	return MiddlewareInfo{Name: "RequestID", Place: First, room: generatedIDLen, why: "so that every answer, a 404 and a preflight included, carries the id"}
 }
 
 // Serve is the RequestID middleware.

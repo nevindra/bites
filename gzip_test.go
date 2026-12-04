@@ -272,13 +272,13 @@ func TestA304A204AndAHEADAreNotCompressedButCarryVary(t *testing.T) {
 func TestAStreamAnEventsAndAFileAreNeverCompressedAndCarryVary(t *testing.T) {
 	srv := startGzip(t, &bites.Compression{}, func(a *bites.App) {
 		a.Public().Get("/stream", func(context.Context, Empty) (bites.Stream, error) {
-			return bites.Stream{Header: bites.Header{"Content-Type": {"text/plain"}}, Write: func(_ context.Context, w *bites.StreamWriter) error {
+			return bites.Stream{ContentType: "text/plain", Write: func(_ context.Context, w *bites.StreamWriter) error {
 				_, err := w.Write(bytes.Repeat([]byte("abc"), 3000))
 				return err
 			}}, nil
 		})
 		a.Public().Get("/sse", func(context.Context, Empty) (bites.Events[string], error) {
-			return bites.Events[string]{Send: func(_ context.Context, e bites.EventSender[string]) error {
+			return bites.Events[string]{Run: func(_ context.Context, e bites.EventSender[string]) error {
 				return e.Send(strings.Repeat("abc", 1000))
 			}}, nil
 		})

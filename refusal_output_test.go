@@ -191,7 +191,7 @@ func TestEveryMistakeInAnOutputIsRefusedAtRegistrationWithTheMessageWrittenForIt
 			here()
 			a.Public().Get("/x", ok[Empty], bites.SendsHeader[string]("Location", "d"))
 		},
-			"GET /x: SendsHeader is given Location, which the answer's type states: return a Created (bites.CreatedAt), an Accepted with its Location, or a redirect", false},
+			"GET /x: SendsHeader is given Location, which the answer's type states: return a Created with Location: route.URL(in), an Accepted with its Location, or a redirect", false},
 		{"SendsHeader with no description", func(a *bites.App) {
 			here()
 			a.Public().Get("/x", ok[Empty], bites.SendsHeader[int]("X-Total-Count", " "))

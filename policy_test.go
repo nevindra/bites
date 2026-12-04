@@ -24,9 +24,10 @@ type polUser struct {
 	Admin bool
 }
 
-// polToken is a token store: "ada" is an admin, "bob" is not, anything else is not a credential.
-func polBearer(calls *atomic.Int64) bites.AuthProvider[polUser, struct{}] {
-	return bites.BearerAuth(func(_ context.Context, tok string) (polUser, error) {
+// polBearer is the Provider of a polUser from a token store: "ada" is an admin, "bob" is not,
+// anything else is not a credential.
+func polBearer(calls *atomic.Int64) func(context.Context, bites.BearerCredential) (polUser, error) {
+	return func(_ context.Context, tok bites.BearerCredential) (polUser, error) {
 		if calls != nil {
 			calls.Add(1)
 		}
@@ -36,14 +37,14 @@ func polBearer(calls *atomic.Int64) bites.AuthProvider[polUser, struct{}] {
 		case "bob":
 			return polUser{ID: "bob"}, nil
 		}
-		return polUser{}, bites.ErrInvalidCredentials
-	})
+		return polUser{}, bites.Unauthorized("the Bearer token is not valid")
+	}
 }
 
-func polSignedIn(context.Context, bites.Request, struct{ User polUser }) error { return nil }
+func polSignedIn(context.Context, polUser) error { return nil }
 
-func isAdmin(_ context.Context, _ bites.Request, d struct{ User polUser }) error {
-	if !d.User.Admin {
+func isAdmin(_ context.Context, u polUser) error {
+	if !u.Admin {
 		return bites.Forbidden("this route is for administrators")
 	}
 	return nil
@@ -100,7 +101,7 @@ func TestAClientWithNoCredentialIsThe401OfTheProviderThePolicyNeedsAndThePolicyD
 	var ran atomic.Int64
 	app := newQuietApp()
 	app.Provide(polBearer(nil))
-	app.Require(bites.Allow(func(_ context.Context, _ bites.Request, d struct{ User polUser }) error {
+	app.Require(bites.Allow(func(_ context.Context, u polUser) error {
 		ran.Add(1)
 		return nil
 	})).Get("/me", polPlain)
@@ -121,8 +122,8 @@ func TestTheProviderAPolicyAndTheInputShareRunsOnceAndThePolicySeesTheSameValue(
 	var seen string
 	app := newQuietApp()
 	app.Provide(polBearer(&calls))
-	app.Require(bites.Allow(func(_ context.Context, _ bites.Request, d struct{ User polUser }) error {
-		seen = d.User.ID
+	app.Require(bites.Allow(func(_ context.Context, u polUser) error {
+		seen = u.ID
 		return nil
 	})).Get("/admin/{id}", polHandler)
 	srv := bitetest.Start(t, app)
@@ -158,11 +159,11 @@ func TestAPolicyRunsBeforeTheInputsOtherProvidersSoADeniedRequestPaysForNoneOfTh
 	var tenants atomic.Int64
 	app := newQuietApp()
 	app.Provide(polBearer(nil))
-	app.Provide(func(_ context.Context, _ bites.Request, d struct {
-		Header struct{ XTenant string }
+	app.Provide(func(_ context.Context, d struct {
+		Tenant string `header:"X-Tenant"`
 	}) (polTenant, error) {
 		tenants.Add(1)
-		return polTenant{Name: d.Header.XTenant}, nil
+		return polTenant{Name: d.Tenant}, nil
 	})
 	app.Require(bites.Allow(isAdmin)).Get("/t", func(_ context.Context, in polTenantIn) (string, error) { return in.Tenant.Name, nil })
 	srv := bitetest.Start(t, app)
@@ -182,13 +183,13 @@ func TestAPolicyRunsBeforeTheInputsOtherProvidersSoADeniedRequestPaysForNoneOfTh
 func TestThePoliciesOfTheRoutersOfARouteAndOfTheRouteAllRunOutermostFirstAndEachMustAllow(t *testing.T) {
 	var mu sync.Mutex
 	var order []string
-	step := func(name string, allow bool) func(context.Context, bites.Request, struct{}) error {
-		return func(context.Context, bites.Request, struct{}) error {
+	step := func(name string, allow bool) func(context.Context, struct{}) error {
+		return func(context.Context, struct{}) error {
 			mu.Lock()
 			order = append(order, name)
 			mu.Unlock()
 			if !allow {
-				return bites.Forbidden(name + " says no")
+				return bites.Forbidden("%s says no", name)
 			}
 			return nil
 		}
@@ -264,7 +265,7 @@ func TestATestSwapsWhoThePolicySeesByOverridingTheProviderNotThePolicy(t *testin
 	app := newQuietApp()
 	app.Provide(polBearer(nil))
 	g := app.Public().Group("/admin")
-	g.Provide(func(context.Context, bites.Request, struct{}) (polUser, error) {
+	g.Provide(func(context.Context, struct{}) (polUser, error) {
 		return polUser{ID: "fake", Admin: true}, nil
 	})
 	routes(g)
@@ -407,15 +408,13 @@ type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
-type polRoleDeps struct {
-	Header struct{ XRole string }
-}
-
-func TestAPolicyReadsAHeaderThroughASectionOfItsDependenciesWhichIsA400NamingIt(t *testing.T) {
+func TestAPolicyReadsAHeaderThroughAFieldOfItsBundleWhichIsA400NamingIt(t *testing.T) {
 	app := newQuietApp()
 	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-	app.Require(bites.Allow(func(_ context.Context, _ bites.Request, d polRoleDeps) error {
-		if d.Header.XRole != "ops" {
+	app.Require(bites.Allow(func(_ context.Context, d struct {
+		Role string `header:"X-Role"`
+	}) error {
+		if d.Role != "ops" {
 			return bites.Forbidden("ops only")
 		}
 		return nil
@@ -435,10 +434,10 @@ func TestAPolicyReadsAHeaderThroughASectionOfItsDependenciesWhichIsA400NamingIt(
 
 func TestAPolicysPlainErrorIsA500AndItsStatusErrorIsTheAnswer(t *testing.T) {
 	app := newQuietApp()
-	app.Require(bites.Allow(func(context.Context, bites.Request, struct{}) error {
+	app.Require(bites.Allow(func(context.Context, struct{}) error {
 		return errors.New("the permission store is down")
 	})).Get("/down", polPlain)
-	app.Require(bites.Allow(func(context.Context, bites.Request, struct{}) error {
+	app.Require(bites.Allow(func(context.Context, struct{}) error {
 		return bites.NewError(404, "no such thing")
 	})).Get("/gone", polPlain)
 	srv := bitetest.Start(t, app)
@@ -450,22 +449,24 @@ func TestAPolicysPlainErrorIsA500AndItsStatusErrorIsTheAnswer(t *testing.T) {
 	}
 }
 
-// The policies of the refusal rows (refusal_test.go).
-func allowAll(context.Context, bites.Request, struct{}) error             { return nil }
-func needsUser(context.Context, bites.Request, struct{ User User }) error { return nil }
+// The policies of the refusal rows (refusal_policy_test.go): each one's dependencies are an
+// unnamed struct, as a bundle must be.
+func allowAll(context.Context, struct{}) error             { return nil }
+func needsUser(context.Context, struct{ User User }) error { return nil }
 
-type (
-	polPathDeps   struct{ Path struct{ ID int } }
-	polBodyDeps   struct{ Body struct{ A int } }
-	polQueryDeps  struct{ Query struct{ T string } }
-	polHiddenDeps struct{ user User }
-)
-
-func pathPolicy(context.Context, bites.Request, polPathDeps) error     { return nil }
-func bodyPolicy(context.Context, bites.Request, polBodyDeps) error     { return nil }
-func queryPolicy(context.Context, bites.Request, polQueryDeps) error   { return nil }
-func hiddenPolicy(context.Context, bites.Request, polHiddenDeps) error { return nil }
-func intPolicy(context.Context, bites.Request, int) error              { return nil }
+func pathPolicy(context.Context, struct {
+	ID int `path:"id"`
+}) error {
+	return nil
+}
+func bodyPolicy(context.Context, struct{ Body struct{ A int } }) error { return nil }
+func queryPolicy(context.Context, struct {
+	T string `query:"t"`
+}) error {
+	return nil
+}
+func hiddenPolicy(context.Context, struct{ user User }) error { return nil }
+func intPolicy(context.Context, int) error                    { return nil }
 
 // seventeen is one policy more than a route runs.
 func seventeen() []bites.Policy {

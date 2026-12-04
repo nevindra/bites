@@ -40,7 +40,7 @@ type routeConfig struct {
 	originKind     uint8          // originInherited, originListed or originAny
 	originDepth    int            // the scope that set origin, -1 for the app's
 	depth          int            // the scope the options now applying belong to: the app's is 0
-	inGroup        bool           // the options are being checked for a Group, not applied to a route
+	timeoutSet     bool           // Timeout was given: its middleware is in mw
 	summary        string         // Summary, for the API document (ADR 0020)
 	description    string         // Description
 	operationID    string         // OperationID; empty to make one from the method and path
@@ -52,7 +52,8 @@ type routeConfig struct {
 	typedErrors    []typedError   // ErrorStatus: the error statuses with the type of their members, for the API document
 	mediaType      string         // MediaType: the media type of a Bytes, File or Stream answer, for the API document
 	sendsHeaders   []sentHeader   // SendsHeader: the headers a success answer carries, for the API document
-	signer         *Signer        // SignedBy: the Signer that checks the route's URL (ADR 0101)
+	signer         *Signer        // SignedURL: the Signer that checks the route's URL (ADR 0101)
+	signerOptional bool           // the SignedURL is one alternative of an AnyOf: a request may pass without a signature
 	policies       []policyEntry  // Policy, outermost scope first: each must allow (ADR 0102)
 	public         string         // where the innermost Public was given; "" when none was (ADR 0102)
 	publicDepth    int            // the scope that gave that Public
@@ -350,7 +351,7 @@ func (c *routeConfig) builtinRefuses() string {
 	case c.maxBodySet || c.bodyTimeoutSet || c.maxParts != 0 || c.maxInFlight != 0 || c.decodersSet || c.unknown || c.unknownQuery != queryInherit:
 		return "an option about the request's body or query"
 	case c.signer != nil:
-		return "SignedBy"
+		return "SignedURL"
 	}
 	return ""
 }
@@ -493,6 +494,7 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 	// either takes the chain's path even with no middleware.
 	rt.chain = len(cfg.mw) > 0 || len(in.provs) > 0
 	*plan = *newRoutePlan(method, full, where, in, reflect.TypeFor[In](), cfg.signer)
+	plan.signerOptional = cfg.signerOptional
 	plan.opID = info.OperationID
 }
 

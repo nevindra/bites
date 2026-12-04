@@ -34,12 +34,12 @@ type AccessLogOptions struct {
 //	trace_id and span_id (when the request has a Trace, ADR 0059),
 //	streaming=true (an answer that is a Stream or an Events), abandoned=true (the client left),
 //	panicked=true (a panic was answered with a 500),
-//	then every attribute a Provider or middleware added with Request.AddLogAttrs (ADR 0023)
+//	then every attribute a Provider or middleware added with Request.AddLogAttrs, or a handler with AddLogAttrs(ctx, ...) (ADR 0023)
 //
 // The path is the raw path without the query, because a query is where secrets and personal data
 // go; a secret that must travel in the path is kept out with AccessLogOptions.Path. status is what was sent: the real status of a stream, the 500 after a panic, the 503 of
-// Timeout. size is the body bytes written, after gzip: the bytes a stream sent, the size of a
-// Problem a middleware returned, 0 for a HEAD. duration is the Outcome's, from the parsed head to
+// Timeout. size is the body bytes written, after gzip: the bytes a stream sent, the size of an
+// answer a middleware made, 0 for a HEAD. duration is the Outcome's, from the parsed head to
 // the last byte, on the app's clock; for a stream it is the stream's whole life. The record's
 // time is End on the app's clock, and it has no source, which would be the same line of
 // bites for every request.

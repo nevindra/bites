@@ -87,7 +87,7 @@ func (s *Products) Create(ctx context.Context, in CreateProduct) (bites.Created[
 	if err != nil {
 		return bites.Created[Product]{}, mapErr(err)
 	}
-	return bites.CreatedAt(s.show, p, func(in *GetProduct) { in.ID = p.ID }), nil
+	return bites.Created[Product]{Body: p, Location: s.show.URL(GetProduct{ID: p.ID})}, nil
 }
 
 type UpdateProduct struct {
@@ -142,7 +142,9 @@ func newApp(cfg Config) *bites.App {
 	verifier := jwt.New[Claims](jwt.Config{
 		Keys: jwt.Keys(jwt.HS256("k1", cfg.JWTSecret)),
 	})
-	app.Provide(bites.BearerAuth(verifier.Verify))
+	app.Provide(func(ctx context.Context, tok bites.BearerCredential) (Claims, error) {
+		return verifier.Verify(ctx, string(tok))
+	})
 
 	products := &Products{store: cfg.Store}
 	public := app.Public()
@@ -163,10 +165,10 @@ func newApp(cfg Config) *bites.App {
 }
 
 // canWrite is the policy of the routes that change the catalog: the caller's token must carry the
-// write scope. A request with no token, or one that does not verify, is the 401 of BearerAuth,
-// which runs first because the policy asks for the Claims.
-func canWrite(_ context.Context, _ bites.Request, d struct{ Caller Claims }) error {
-	if !d.Caller.Scope.Has("write") {
+// write scope. A request with no token, or one that does not verify, is the 401 of the Provider of the
+// Claims, which runs first because the policy asks for them.
+func canWrite(_ context.Context, caller Claims) error {
+	if !caller.Scope.Has("write") {
 		return bites.Forbidden("changing the catalog needs a token with the write scope")
 	}
 	return nil

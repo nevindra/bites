@@ -31,13 +31,13 @@ type Docs struct {
 
 func (d *Docs) Create(ctx context.Context, in CreateDoc) (bites.Created[Doc], error) {
 	doc := Doc{ID: 42, Title: in.Body.Title}
-	return bites.CreatedAt(d.show, doc, func(in *GetDoc) { in.ID = doc.ID }), nil
+	return bites.Created[Doc]{Body: doc, Location: d.show.URL(GetDoc{ID: doc.ID})}, nil
 }
 ```
 
 ## Answering 201 with a Location
 
-**[`Created`](../reference/responses.md#created) is a 201 with a JSON body and the `Location` of what was made, built by [`CreatedAt`](../reference/responses.md#createdat) from the typed Route of the record.** The URL comes from the route that serves the record, never from a string put together by hand, so it cannot drift from the pattern ([ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)). `Location` is required: the API document states it on every route that may answer a `Created`, with no option to give, and a `Created` with an empty `Location`, or one whose URL `CreatedAt` could not build, is a logged 500 naming the route.
+**[`Created`](../reference/responses.md#created) is a 201 with a JSON body and the `Location` of what was made, built with [`Route.URL`](../reference/app.md#routeurl) from the typed Route of the record.** The URL comes from the route that serves the record, never from a string put together by hand, so it cannot drift from the pattern ([ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)). `Location` is required: the API document states it on every route that may answer a `Created`, with no option to give, and a `Created` with an empty `Location` is a logged 500 naming the route, and a `URL` that cannot be built (the zero `Route`, an empty path value) panics in the handler with a `*LinkError` naming the route and the field, which is the same logged 500.
 
 ```http
 POST /docs HTTP/1.1
@@ -176,7 +176,7 @@ func (d *Docs) putDoc(ctx context.Context, in PutDoc) (PutAnswer, error) {
 	if existed := in.ID < 100; existed {
 		return PutAnswer{}.A(bites.OK[Doc]{Body: doc}), nil
 	}
-	return PutAnswer{}.B(bites.CreatedAt(d.show, doc, func(in *GetDoc) { in.ID = doc.ID })), nil
+	return PutAnswer{}.B(bites.Created[Doc]{Body: doc, Location: d.show.URL(GetDoc{ID: doc.ID})}), nil
 }
 ```
 

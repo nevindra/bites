@@ -33,7 +33,7 @@ func idNotesApp(clk *bitetest.Clock, idsMade *[]uuid.UUID) *bites.App {
 	app.Public().Post("/notes", func(ctx context.Context, in idNoteIn) (bites.Created[idNote], error) {
 		n := idNote{ID: bites.NewID(ctx), Text: in.Body.Text}
 		*idsMade = append(*idsMade, n.ID)
-		return bites.CreatedAt(show, n, func(in *idNoteGet) { in.ID = n.ID }), nil
+		return bites.Created[idNote]{Body: n, Location: show.URL(idNoteGet{ID: n.ID})}, nil
 	})
 	show = app.Public().Get("/notes/{id}", func(_ context.Context, in idNoteGet) (idNote, error) {
 		return idNote{ID: in.ID, Text: "found"}, nil

@@ -41,14 +41,14 @@ func newApp(cfg Config, store Store, hub *Hub, log *slog.Logger) *bites.App {
 	})
 	app.Use(bites.RequestID(), bites.SecurityHeaders(), limiter)
 
-	// The auth Provider: an Input with a User field is refused with a 401 before its handler runs.
-	app.Provide(toyTokens())
+	// The Provider of the caller: an Input with a User field is refused with a 401 before its handler runs.
+	app.Provide(toyTokens)
 
 	// Every route states who may call it (ADR 0102): reading is open to anyone, and writing or
 	// joining a room needs a signed-in caller.
 	chat := &Chat{store: store, hub: hub, prefix: cfg.Prefix()}
 	public := app.Public()
-	members := app.Require(bites.Allow(signedIn))
+	members := app.Require(bites.Authenticated[User]())
 	members.Post("/rooms", chat.CreateRoom, bites.Summary("Create a room"), bites.Tag("rooms"))
 	public.Get("/rooms", chat.ListRooms, bites.Summary("List rooms, a page at a time"), bites.Tag("rooms"))
 	members.Post("/rooms/{id}/messages", chat.PostMessage, bites.Summary("Post a message"), bites.Tag("messages"))

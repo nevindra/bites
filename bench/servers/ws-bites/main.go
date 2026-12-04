@@ -20,11 +20,11 @@ func main() {
 	common.StartStats()
 	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), AnyWebSocketOrigin: true})
 
-	app.Public().WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[[]byte]) (bites.Inbox[[]byte, []byte], error) {
-		return bites.Inbox[[]byte, []byte]{OnMessage: func(_ context.Context, _ *bites.Socket[[]byte], m []byte) error { return s.Send(m) }}, nil
+	app.Public().WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[[]byte]) (bites.Inbox[[]byte], error) {
+		return bites.Inbox[[]byte]{OnMessage: func(_ context.Context, m []byte) error { return s.Send(m) }}, nil
 	})
-	app.Public().WebSocket("/wsjson", func(_ context.Context, _ struct{}, s *bites.Socket[common.Said]) (bites.Inbox[common.Said, common.Said], error) {
-		return bites.Inbox[common.Said, common.Said]{OnMessage: func(_ context.Context, _ *bites.Socket[common.Said], m common.Said) error { return s.Send(m) }}, nil
+	app.Public().WebSocket("/wsjson", func(_ context.Context, _ struct{}, s *bites.Socket[common.Said]) (bites.Inbox[common.Said], error) {
+		return bites.Inbox[common.Said]{OnMessage: func(_ context.Context, m common.Said) error { return s.Send(m) }}, nil
 	})
 	if err := app.ListenAndServe(context.Background(), *common.Addr); err != nil {
 		panic(err)

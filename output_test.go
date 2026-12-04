@@ -257,7 +257,7 @@ func TestAStatusErrorIsFoundThroughWrappingAndOnlyItsMessageReachesTheClient(t *
 			case "joined":
 				return none{}, errors.Join(errors.New("log me"), bites.Conflict("name taken"))
 			case "member":
-				return none{}, bites.Forbidden("not yours").With("code", "owner_only").With("n", 3).With("title", "ignored")
+				return none{}, bites.Forbidden("not yours").WithCode("owner_only")
 			case "bad":
 				return none{}, bites.NewError(200, "not an error status")
 			case "empty":
@@ -272,7 +272,7 @@ func TestAStatusErrorIsFoundThroughWrappingAndOnlyItsMessageReachesTheClient(t *
 	}{
 		"wrapped": {404, `{"title":"Not Found","status":404,"detail":"no such user"}`},
 		"joined":  {409, `{"title":"Conflict","status":409,"detail":"name taken"}`},
-		"member":  {403, `{"title":"Forbidden","status":403,"detail":"not yours","code":"owner_only","n":3}`},
+		"member":  {403, `{"title":"Forbidden","status":403,"detail":"not yours","code":"owner_only"}`},
 		"bad":     {500, `{"title":"Internal Server Error","status":500}`},
 		"empty":   {418, `{"title":"Status 418","status":418}`},
 		"plain":   {500, `{"title":"Internal Server Error","status":500}`},
@@ -401,16 +401,16 @@ func TestACreatedWithAnEmptyLocationIsALogged500NamingTheRoute(t *testing.T) {
 	if r := srv.Do(bitetest.Request{Method: "POST", Target: "/a?empty=true"}); r.Status != 500 {
 		t.Fatalf("an empty Location is %d, not 500", r.Status)
 	}
-	if !strings.Contains(logs.String(), "POST /a: a Created has an empty Location: a 201 names what it made, so build the answer with bites.CreatedAt(route, body, fill)") {
+	if !strings.Contains(logs.String(), "POST /a: a Created has an empty Location: a 201 names what it made, so set Location to the URL of the record, as route.URL(in) builds it") {
 		t.Fatalf("the 500 is logged with its cause: %s", logs.String())
 	}
 }
 
-func TestCreatedAtWritesTheLocationFromTheTypedRoute(t *testing.T) {
+func TestACreatedWhoseLocationIsBuiltWithRouteURLSendsTheTypedRoutesAddress(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
 		show := app.Public().Get("/things/{id}", func(context.Context, createdShow) (User, error) { return User{}, nil })
 		app.Public().Post("/things", func(context.Context, Empty) (bites.Created[User], error) {
-			return bites.CreatedAt(show, User{Name: "ada"}, func(in *createdShow) { in.ID = 42 }), nil
+			return bites.Created[User]{Body: User{Name: "ada"}, Location: show.URL(createdShow{ID: 42})}, nil
 		})
 	})
 	r := srv.Do(bitetest.Request{Method: "POST", Target: "/things"})
@@ -419,21 +419,17 @@ func TestCreatedAtWritesTheLocationFromTheTypedRoute(t *testing.T) {
 	}
 }
 
-func TestCreatedAtWhoseURLCannotBeBuiltIsALogged500CarryingTheLinkError(t *testing.T) {
+func TestACreatedWhoseRouteURLCannotBeBuiltIsALogged500NamingTheLinkError(t *testing.T) {
 	srv, logs := startLogged(t, func(app *bites.App) {
 		app.Public().Post("/zero", func(context.Context, Empty) (bites.Created[User], error) {
-			return bites.CreatedAt(bites.Route[createdShow]{}, User{}, func(in *createdShow) { in.ID = 1 }), nil
+			return bites.Created[User]{Location: bites.Route[createdShow]{}.URL(createdShow{ID: 1})}, nil
 		})
 	})
-	for _, p := range []string{"/zero"} {
-		if r := srv.Do(bitetest.Request{Method: "POST", Target: p}); r.Status != 500 {
-			t.Fatalf("%s: %d", p, r.Status)
-		}
+	if r := srv.Do(bitetest.Request{Method: "POST", Target: "/zero"}); r.Status != 500 {
+		t.Fatalf("/zero: %d", r.Status)
 	}
-	for _, want := range []string{"POST /zero: CreatedAt could not build the Location: bites: URL: the Route is the zero value"} {
-		if !strings.Contains(logs.String(), want) {
-			t.Errorf("log lacks %q: %s", want, logs.String())
-		}
+	if want := "bites: URL: the Route is the zero value"; !strings.Contains(logs.String(), want) {
+		t.Errorf("log lacks %q: %s", want, logs.String())
 	}
 }
 

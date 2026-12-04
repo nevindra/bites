@@ -177,7 +177,7 @@ func TestTheTraceIsSeenByObserversMiddlewareProvidersAndAContextKeptAfterTheRequ
 		got <- "middleware " + tr.ID.String()
 		return next.Call(ctx), nil
 	}))
-	app.Provide(func(ctx context.Context, _ bites.Request, _ struct{}) (spanCtx, error) {
+	app.Provide(func(ctx context.Context, _ struct{}) (spanCtx, error) {
 		tr, _ := bites.TraceFrom(ctx)
 		got <- "provider " + tr.ID.String()
 		return spanCtx{tr.Span}, nil

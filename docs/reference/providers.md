@@ -1,25 +1,25 @@
 # Providers
 
-**The functions that fill the untagged fields of an Input (those with no `path`, `query`, `header`, `cookie`, `form` tag and not named `Body` or `Form`), registered on the app, a group or a route, and checked at Registration.**
+**The functions that fill the untagged fields of an Input (those with no `path`, `query`, `header`, `cookie`, `form` tag and not named `Body` or `Form`), registered on the app or on a Router, and checked at Registration; and the credential types a Provider or a policy asks for.**
 
 **Guide:** [providers](../guide/providers.md) · **Design:** [middleware and Providers](../design/middleware-and-providers.md)
 
-Besides its tagged fields and its `Body` and `Form`, an Input may have fields of a type that a Provider fills: a function from the request view to that type or an error. The usual case is the authenticated user: `Auth User` in an Input is filled by the Provider registered for `User`. A Provider is a function the application registers; it reaches Postgres or a token key through whatever it closes over, as a handler does through its struct ([ADR 0014](../adr/0014-services-are-plain-go-values.md)). The framework injects nothing else.
+Besides its tagged fields and its `Body` and `Form`, an Input may have fields of a type that a Provider fills: a function from what it needs to that type or an error. The usual case is the authenticated user: `Auth User` in an Input is filled by the Provider registered for `User`. A Provider is a function the application registers; it reaches Postgres or a token key through whatever it closes over, as a handler does through its struct ([ADR 0014](../adr/0014-services-are-plain-go-values.md)). The framework injects nothing else.
 
-A Provider has the shape `func(ctx context.Context, req Request, deps D) (T, error)`:
+A Provider has the shape `func(ctx context.Context, d D) (T, error)`:
 
-- `T` is the type it provides. It must be a distinct type for each Provider; a Provider that refines a value provides a new type, such as `Admin` from `User`.
-- `D` is a struct whose exported fields are the other provided types it needs, filled before the Provider runs, or `struct{}` when it needs none. `T` and `D` are inferred from the function. A field of `D` named `Header` or `Cookie` is a section instead, a struct decoded and checked as the Input's is before the Provider runs (a missing or malformed value is the 400 naming it), and stated in the API document as a parameter of every route that runs the Provider. A `Query` field is a section too, on a WebSocket route or a route that answers `Events` only, since a browser opens those without a header of its own; on any other route it is refused (`GET /x: WithA: Provide[PA] reads a Query section, which a Provider may read only on a route a browser opens without headers of its own, a WebSocket route or one that answers Events: elsewhere send the value in a header, or ask for it in the Input`), and a strict query lets its keys through. A `Path` or `Body` field of `D` is refused (`app: Provide[PA]: the dependency Path is a section a Provider cannot read; a Provider reads a Header, a Cookie or (on a route a browser opens without headers) a Query section, and the path and the body are the Input's: ask for the value in the Input, or give the Provider a Header`), and so is a section that is not a struct (`app: Provide[PA]: the dependency Header is a section and must be a struct, not string`).
-- `req` is the read-only request view of [middleware](./middleware.md#request). `Request.AddLogAttrs` records what the Provider found for the access log.
+- `T` is the type it provides. It is a named type, distinct for each Provider; a Provider that refines a value provides a new type, such as `Admin` from `User`. An unnamed struct, `Request`, a credential type and an `Opt[T]` are refused as a `T`.
+- `D` is what it needs, in one of three forms, and `T` and `D` are inferred from the function. **A named type is one dependency**: a provided type, `Request`, `BearerCredential` or `BasicCredential`. **An unnamed struct is a bundle**, one dependency per exported field, each of which is a provided type, `Request`, a credential, or a value read from the request by a tag: `header:"X-Tenant"`, `cookie:"theme"` or `query:"ticket"`, with the rule tags `validate`, `pattern`, `default` and `example` of an [Input field](./input.md), decoded and checked before the Provider runs (a missing or malformed value is the 400 naming `header.X-Tenant`) and stated in the API document as a parameter of every route that runs the Provider. A `query` field is allowed on a WebSocket route or a route that answers `Events` only, since a browser opens those without a header of its own; a strict query lets its keys through. A field `APIKeyCredential` is tagged `header` or `cookie`. A field `Opt[T]` is absent, and not an error, when the Provider of `T` answers an error that wraps [`ErrNoCredential`](./security.md#errnocredential). **`struct{}`** needs nothing.
+- `Request` is the read-only request view of [middleware](./middleware.md#request): ask for it as the whole `D` (`func(ctx, req bites.Request) (T, error)`) or as a field of a bundle. `Request.AddLogAttrs` records what the Provider found for the access log.
 - An error it returns is the answer, like a handler's (a `Unauthorized` is a 401, a `Forbidden` a 403), and the handler does not run. A panic in one is the engine's 500.
 
-A Provider runs only when the route's Input, or a Provider it needs, names its type, so a costly one is paid only by the routes that ask for it, and at most once a request. It runs after the group and route middleware and before the Input is decoded. A route runs at most 16 Providers. A route with Providers is served through the middleware chain even when it has no middleware.
+A Provider runs only when the route's Input, a policy or a Provider it needs names its type, so a costly one is paid only by the routes that ask for it, and at most once a request. It runs after the app's and the Router's middleware and before the Input is decoded; the Providers a policy needs come first, then the policies, and a Provider that reads a credential runs before the Input's other Providers whatever the order of the fields. A route runs at most 16 Providers and policies together. A route with Providers is served through the middleware chain even when it has no middleware.
 
-Scopes: a Provider registered on the app covers every route; on a group, every route in it and in the groups made in it; as an option on a route, that route. Each route resolves one list, nearest scope first, at Registration, and a Provider's own dependencies resolve from that same list, so one request never holds two different `User` values. A second Provider of a type where one already covers the scope is refused; `Override` replaces one, for a scope and everything inside it, and is refused when there is nothing to replace.
+Scopes: a Provider registered on the app covers every route; on a Router, every route of it and of the Routers made from it. Each route resolves one list, nearest scope first, at Registration, and a Provider's own dependencies resolve from that same list, so one request never holds two different `User` values. A second Provider of a type in one scope is refused; a Router's Provider of a type an enclosing scope provides replaces it for that Router's routes, and `Check` logs the replacement with both lines.
 
-An optional credential: a field or a dependency of type `Opt[T]` that no Provider of `Opt[T]` covers resolves to the optional form of the route's Provider of `T` when that one is an auth Provider ([`AnyAuth`](./security.md#anyauth) has the rule), which runs only when the request carries its credential and leaves the `Opt` absent otherwise ([ADR 0023](../adr/0023-provided-sections-are-checked-at-registration.md), [ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)).
+An optional credential: a field or a dependency of type `Opt[T]` is filled when the Provider of `T` answers, and left absent when its error wraps `ErrNoCredential` (a credential type that is absent does; a Provider of the application's that finds none says so the same way). Any other error is the answer, so a token that is not good is still a 401 and a malformed one a 400 ([ADR 0023](../adr/0023-provided-sections-are-checked-at-registration.md), [ADR 0054](../adr/0054-auth-providers-parse-the-credential-and-the-application-verifies-it.md)).
 
-Allocations: a typed POST whose Input asks for provided types is 2, at any depth of the graph, with a Provider that reads its own `Header` section, and with or without middleware ([ADR 0003](../adr/0003-the-trade-budget.md)).
+Allocations: a typed POST whose Input asks for provided types is 2, at any depth of the graph, with a Provider that reads its own header field, and with or without middleware ([ADR 0003](../adr/0003-the-trade-budget.md)).
 
 <!-- compiles: decls -->
 
@@ -30,7 +30,7 @@ type User struct{ ID int64 }
 
 type Admin struct{ User User }
 
-func session(ctx context.Context, req bites.Request, _ struct{}) (Session, error) {
+func session(ctx context.Context, req bites.Request) (Session, error) {
 	tok := req.Header("Authorization")
 	if tok == "" {
 		return Session{}, bites.Unauthorized("sign in first")
@@ -38,16 +38,19 @@ func session(ctx context.Context, req bites.Request, _ struct{}) (Session, error
 	return Session{Token: tok}, nil
 }
 
-func user(ctx context.Context, req bites.Request, deps struct{ Session Session }) (User, error) {
-	req.AddLogAttrs(slog.String("token_len", strconv.Itoa(len(deps.Session.Token))))
+func user(ctx context.Context, d struct {
+	Req     bites.Request
+	Session Session
+}) (User, error) {
+	d.Req.AddLogAttrs(slog.String("token_len", strconv.Itoa(len(d.Session.Token))))
 	return User{ID: 1}, nil
 }
 
-func admin(ctx context.Context, req bites.Request, deps struct{ User User }) (Admin, error) {
-	if deps.User.ID != 1 {
+func admin(ctx context.Context, u User) (Admin, error) {
+	if u.ID != 1 {
 		return Admin{}, bites.Forbidden("admins only")
 	}
-	return Admin{User: deps.User}, nil
+	return Admin{User: u}, nil
 }
 
 type DeleteAccount struct {
@@ -58,10 +61,6 @@ type DeleteAccount struct {
 func deleteAccount(ctx context.Context, in DeleteAccount) (bites.NoContent, error) {
 	return bites.NoContent{}, nil
 }
-
-// adminOnly is the route's policy (ADR 0102): asking for the Admin is the check, since its
-// Provider answers 403 to a user who is not one.
-func adminOnly(context.Context, bites.Request, struct{ Admin Admin }) error { return nil }
 ```
 
 <!-- compiles: body -->
@@ -71,75 +70,106 @@ app = bites.New()
 app.Provide(session)
 app.Provide(user)
 app.Provide(admin)
-app.Require(bites.Allow(adminOnly)).Delete("/accounts/{id}", deleteAccount)
+// asking for the Admin is the check: its Provider answers 403 to a user who is not one.
+app.Require(bites.Authenticated[Admin]()).Delete("/accounts/{id}", deleteAccount)
 ```
 
-What Registration refuses, as rows of the refusal table (the label is `app`, `router (made at file.go:N)` or the route, and the line `registered at file.go:N` follows):
+What Registration refuses, as rows of the refusal table (the label is `app`, `group "/g"` or the route, and the line `registered at file.go:N` follows):
 
 | Mistake | Message |
 |---|---|
-| an untagged field that no Provider covers | `GET /x: WithAuth.Auth is not a section (Path, Query, Header, Cookie, Form or Body), and no Provider of string covers this route` |
-| a Provider needs a type no Provider covers | `GET /x: WithA.A needs PA (at file.go:N) needs PB, and no Provider of PB covers this route` |
+| an untagged field that no Provider covers | `GET /x: WithAuth.Auth is not a section (Path, Query, Header, Cookie, Form or Body), and no Provider of string covers this route; provide it with app.Provide` |
+| a Provider needs a type no Provider covers | `GET /x: WithA.A needs PA (at file.go:N) needs PB, and no Provider of PB covers this route; provide it with app.Provide, or, if it is a bundle of dependencies, write it as an unnamed struct in the parameter of the function (an unnamed struct is a bundle, a named type is one dependency)` |
 | Providers that need each other | `GET /x: the Providers form a cycle: WithA.A needs PA (at file.go:N) needs PB (at file.go:N) needs PA` |
 | a Provider that needs its own type | `app: Provide[PA]: the Provider of PA needs PA, which is a cycle; a Provider that refines a value provides a distinct type, such as Admin from User` |
-| dependencies that are not a struct | `app: Provide[PA]: the Provider's dependencies are int; they must be a struct whose fields are the provided types it needs, or struct{} when it needs none` |
+| dependencies that are a type no Provider provides | `app: Provide[PA]: the Provider's dependencies are int, which no Provider provides: ask for a provided type (a named type), Request, a credential type, or an unnamed struct of them, or struct{} when it needs none` |
 | an unexported dependency | `app: Provide[PA]: the dependency b is unexported, so nothing can fill it` |
+| a `path` tag, or a `Path`, `Form` or `Body` field | `app: Provide[PA]: the dependency ID has a path tag, which a Provider cannot read: the path and the body are the Input's, decoded after the Provider has run; a check that needs the resource the route loads belongs in the handler, which returns Forbidden` |
+| a section of the earlier form | `app: Provide[PA]: the dependency Header is a section, which a Provider no longer takes: give each value its own field with a header tag, as `header:"X-Token"`` |
+| a tag a bundle does not read, or a rule tag with no source | `app: Provide[PA]: the dependency T has a json tag, which a Provider does not read: a dependency takes header, cookie or query (where the value is sent) and the rule tags validate, pattern, default and example` |
+| a `query` field on a route a browser sends headers to | `GET /x: WithA: Provide[PA] reads Tenant from the query, which a Provider may do only on a route a browser opens without headers of its own, a WebSocket route or one that answers Events: elsewhere send the value in a header, or ask for it in the Input` |
+| an `APIKeyCredential` with no tag, from the query, in `Authorization`, or as the whole `D` | `app: Provide[PA]: the dependency Key is an APIKeyCredential with no tag to say where the key is sent: write `header:"X-API-Key"` or `cookie:"sid"` on it` |
+| an `Opt[Request]` | `app: Provide[PA]: the dependency R is Opt[Request], but the request view is always there` |
+| a `T` that is an unnamed struct, `Request`, a credential or an `Opt` | `app: Provide[Request]: Request is the request view, which a Provider or a policy asks for and the framework gives; provide a type of your own` |
 | a nil Provider | `app: Provide[PA]: the Provider is nil` |
-| a second Provider of a type in one scope | `app: Provide[PA]: this scope already has a Provider of PA (at file.go:N); a scope has one Provider for a type` (`router (made at file.go:N): Provide[PA]: ...` on a Router) |
-| a `Provide` option of a type an enclosing scope provides | `GET /g/x: Provide[PA]: an enclosing scope already has a Provider of PA (at file.go:N); use Override[PA] to replace it for this scope and those inside it` (a Router's `Provide` replaces it instead, and `Check` logs the replacement) |
-| an `Override` option with nothing to replace | `GET /x: Override[PA]: no enclosing scope has a Provider of PA to replace; use Provide[PA]` |
+| a second Provider of a type in one scope | `app: Provide[PA]: this scope already has a Provider of PA (at file.go:N); a scope has one Provider for a type` (`group "/g": Provide[PA]: ...` on a Router) |
 | a route that needs more than 16 Providers | `GET /x: Many needs 17 Providers; a route runs at most 16` |
-| an `Opt[T]` whose `T` has a Provider that reads no credential the framework knows | `GET /x: MaybeWho.P is not a section (Path, Query, Header, Cookie, Form or Body), and no Provider of Opt[Principal] covers this route; the Provider of Principal (at file.go:N) does not read a credential the framework knows, so it has no optional form: make it with BearerAuth, BasicAuth, APIKeyAuth, CustomAuth or AnyAuth, or provide Opt[Principal] itself` |
-| a route that needs `T` and `Opt[T]` | `GET /x: BothWho needs both Principal and Opt[Principal], so the credential is required on this route: ask for Principal` |
 | `Provide` after `Check` | `app: Provide is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.Start` |
 
-Guide: [providers](../guide/providers.md). Decisions: [ADR 0023](../adr/0023-provided-sections-are-checked-at-registration.md), [ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md).
-
-## The option and the function
-
-### `Provide`
-
-```go
-func Provide[T, D any](fn func(context.Context, Request, D) (T, error)) RouteOption
-```
-
-Provide registers `fn` as the Provider of `T` for one route, given after the handler. It is the option spelling of [`App.Provide`](#appprovide) and [`Router.Provide`](#routerprovide). A second Provider of `T` where one already covers the route is refused, and [`Override`](#override) replaces one. A nil `fn` is refused (`GET /x: Provide[PA]: the Provider is nil`).
-
-### `Override`
-
-```go
-func Override[T, D any](fn func(context.Context, Request, D) (T, error)) RouteOption
-```
-
-Override replaces the Provider of `T` that the app or a Router registered, for this route: a fake `User` in a test, or one route that authenticates differently. With nothing to replace it is refused. The Providers that need `T`, wherever they were registered, receive the replacement on the route. For every route of a Router use [`Router.Provide`](#routerprovide).
-
-<!-- compiles: body -->
-
-```go
-app = bites.New()
-app.Provide(session)
-app.Provide(user)
-api := app.Require(bites.Allow(adminOnly))
-api.Provide(func(ctx context.Context, req bites.Request, _ struct{ Session Session }) (User, error) {
-	return User{ID: 99}, nil
-})
-api.Delete("/accounts/{id}", deleteAccount, bites.Provide(admin))
-```
+Guide: [providers](../guide/providers.md). Decisions: [ADR 0023](../adr/0023-provided-sections-are-checked-at-registration.md), [ADR 0054](../adr/0054-auth-providers-parse-the-credential-and-the-application-verifies-it.md), [ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md).
 
 ## On the app and on a Router
 
 ### `App.Provide`
 
 ```go
-func (a *App) Provide[T, D any](fn func(context.Context, Request, D) (T, error))
+func (a *App) Provide[T, D any](fn func(ctx context.Context, d D) (T, error))
 ```
 
-Provide registers `fn` as the Provider of `T` for every route of the app. It may be called before or after the routes, because routes are compiled by `Check`; a call after `Check` panics. An app has no `Override`, since nothing encloses it.
+Provide registers `fn` as the Provider of `T` for every route of the app. It may be called before or after the routes, because routes are compiled by `Check`; a call after `Check` panics. A second Provider of `T` in the app is refused, and so is a `T` that is an unnamed struct, `Request`, a credential type or an `Opt`.
 
 ### `Router.Provide`
 
 ```go
-func (r *Router) Provide[T, D any](fn func(context.Context, Request, D) (T, error))
+func (r *Router) Provide[T, D any](fn func(ctx context.Context, d D) (T, error))
 ```
 
-Provide registers `fn` as the Provider of `T` for the routes of this Router and of the Routers made from it. A Provider of a type the app or an enclosing Router also provides replaces it here, which is what `Override` was for a group, and `Check` logs the replacement at Info with both lines (`bites: a Router's Provider replaces another for its routes`). A second Provider of `T` on this Router is refused. It may be called before or after the routes of the Router.
+Provide registers `fn` as the Provider of `T` for the routes of this Router and of the Routers made from it. A Provider of a type the app or an enclosing Router also provides replaces it here, which is how a test gives the routes a fake `User`, and `Check` logs the replacement at Info with both lines (`bites: a Router's Provider replaces another for its routes`). A second Provider of `T` on this Router is refused. It may be called before or after the routes of the Router.
+
+## The credential types
+
+A credential is a type a Provider or a policy asks for in its dependencies. The framework reads it out of the request, answers a missing one with a 401 that wraps [`ErrNoCredential`](./security.md#errnocredential) and carries the challenge, answers a malformed one with a 400, and states its scheme in the API document on every route that asks; the application's Provider decides whether the credential is good ([ADR 0054](../adr/0054-auth-providers-parse-the-credential-and-the-application-verifies-it.md)). The realm of the challenge is [`Options.AuthRealm`](./app.md#options), or the title of the app's API document, or `api`. A credential is an untagged field of no Input: ask for it in the Provider of the value it stands for.
+
+<!-- compiles: decls -->
+
+```go
+type Client struct{ Name string }
+
+func userOfToken(ctx context.Context, tok bites.BearerCredential) (User, error) {
+	if tok != "s3cret" {
+		return User{}, bites.Unauthorized("the token is not valid")
+	}
+	return User{ID: 1}, nil
+}
+
+func clientOfKey(ctx context.Context, d struct {
+	Key bites.APIKeyCredential `header:"X-API-Key"`
+}) (Client, error) {
+	return Client{Name: string(d.Key)}, nil
+}
+```
+
+<!-- compiles: body -->
+
+```go
+app = bites.New(bites.Options{AuthRealm: "orders"})
+app.Provide(userOfToken)
+app.Provide(clientOfKey)
+```
+
+### `BearerCredential`
+
+```go
+type BearerCredential string
+```
+
+BearerCredential is the token of an `Authorization: Bearer` header (RFC 6750). The scheme is matched without regard to case and the token must be a b64token. A request with no Authorization header, or one of another scheme, is a 401 that wraps `ErrNoCredential` with `WWW-Authenticate: Bearer realm="api"`; a malformed one (no token, a character a token cannot have, the header twice) is a 400 with `error="invalid_request"`. A 401 the Provider returns that carries no challenge gets `error="invalid_token"`; any other error it returns is a 500. The token is a substring of the request's own copy of the head; never log it.
+
+### `BasicCredential`
+
+```go
+type BasicCredential struct {
+	User     string
+	Password string
+}
+```
+
+BasicCredential is the user-id and password of an `Authorization: Basic` header (RFC 7617), decoded into the request's slab. A request with none is a 401 that wraps `ErrNoCredential` with `WWW-Authenticate: Basic realm="api", charset="UTF-8"`; credentials that are not base64, have no colon or are not UTF-8 are a 400. The Provider compares the password: compare a hash with `crypto/subtle.ConstantTimeCompare`, never with `==`. Serve Basic only over TLS.
+
+### `APIKeyCredential`
+
+```go
+type APIKeyCredential string
+```
+
+APIKeyCredential is the value of the header or the cookie the tag of its field names, in a bundle: `Key bites.APIKeyCredential `header:"X-API-Key"``. A request without it, or with it empty, is a 401 that wraps `ErrNoCredential` (with `WWW-Authenticate: APIKey realm="api", header="X-API-Key"` for a header); the header twice, or a key with a space or a control character, is a 400. A key in the query is not read. Look the key up by a hash of it, so the stored keys are not secrets. The tag is required: a field of this type with none is refused.

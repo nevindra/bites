@@ -354,7 +354,7 @@ func TestNowIsTheAppsClockInAProviderAHandlerAndAContextKeptAfterTheRequest(t *t
 
 	type seen struct{ At time.Time }
 	var kept context.Context
-	app.Provide(func(ctx context.Context, _ bites.Request, _ struct{}) (seen, error) { return seen{bites.Now(ctx)}, nil })
+	app.Provide(func(ctx context.Context, _ struct{}) (seen, error) { return seen{bites.Now(ctx)}, nil })
 	app.Public().Get("/now", func(ctx context.Context, in struct{ S seen }) (bites.NoContent, error) {
 		kept = context.WithValue(ctx, struct{}{}, 1)
 		if got := bites.Now(kept); !got.Equal(in.S.At) {

@@ -92,15 +92,7 @@ type Created[T any] struct {
 }
 ```
 
-Created is a 201 with a JSON body and the `Location` of what was made, which is required: a `Created` with an empty `Location` is a logged 500 naming the route (`POST /notes: a Created has an empty Location: a 201 names what it made, so build the answer with bites.CreatedAt(route, body, fill), or set Location to the URL of the record`), and the API document states `Location` as a required header of the 201 on every route that may answer a `Created`, plainly, as a `OneOf` variant or through `Returns`, with no option to give ([ADR 0013](../adr/0013-other-statuses-are-wrapper-types.md)). Build it with [`CreatedAt`](#createdat). A PUT that creates the record at its own URL gives that URL. A non-zero `ETag` is sent in the `ETag` header, never with a 304, since a 201 answers a write.
-
-### `CreatedAt`
-
-```go
-func CreatedAt[T, In any](route Route[In], body T, fill func(*In)) Created[T]
-```
-
-CreatedAt is a `Created` whose `Location` is the URL of `route` for the values `fill` sets, as [`Route.URL`](./app.md#routeurl) builds it ([ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)): the URL of the record just made comes from the route that serves it, never from a string written by hand, so it cannot drift from the pattern. A URL that cannot be built (the zero `Route`, a `fill` that leaves a path parameter empty, a route checked by `SignedBy`) is not a panic in the handler: the answer is a logged 500 carrying the `*LinkError`, which names the route and the field (`POST /notes: CreatedAt could not build the Location: bites: URL of GET /notes/{id}: fill is nil, ...`). Set `ETag`, `Header` and `Cookies` on the result. It costs what `Route.URL` costs: the path is built per answer.
+Created is a 201 with a JSON body and the `Location` of what was made, which is required: a `Created` with an empty `Location` is a logged 500 naming the route (`POST /notes: a Created has an empty Location: a 201 names what it made, so set Location to the URL of the record, as route.URL(in) builds it`), and the API document states `Location` as a required header of the 201 on every route that may answer a `Created`, plainly, as a `OneOf` variant or through `Returns`, with no option to give ([ADR 0013](../adr/0013-other-statuses-are-wrapper-types.md)). Build the `Location` with [`Route.URL`](./app.md#routeurl), from the typed Route of the record, so it cannot drift from the pattern ([ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)): `bites.Created[Note]{Body: n, Location: h.show.URL(GetNote{ID: n.ID})}`. A `URL` that cannot be built (the zero `Route`, an empty path value, a route checked by `SignedBy`) panics with a `*LinkError` naming the route and the field, which the handler's answer makes a logged 500. A PUT that creates the record at its own URL gives that URL. A non-zero `ETag` is sent in the `ETag` header, never with a 304, since a 201 answers a write.
 
 <!-- compiles: decls -->
 
@@ -124,7 +116,7 @@ type Notes struct {
 
 func (h *Notes) Create(ctx context.Context, in CreateNote) (bites.Created[Note], error) {
 	n := Note{ID: 7, Title: in.Body.Title}
-	return bites.CreatedAt(h.show, n, func(in *GetNote) { in.ID = n.ID }), nil
+	return bites.Created[Note]{Body: n, Location: h.show.URL(GetNote{ID: n.ID})}, nil
 }
 ```
 
@@ -715,10 +707,11 @@ Guide: [responses](../guide/responses.md). Decision: [ADR 0013](../adr/0013-othe
 
 ```go
 type Stream struct {
-	Status     int
-	Attachment string
-	Header     Header
-	Cookies    []SetCookie
+	ContentType string
+	Status      int
+	Attachment  string
+	Header      Header
+	Cookies     []SetCookie
 	// Live declares a stream with no end of its own (an NDJSON feed): Shutdown cancels its context
 	// with ErrServerClosed instead of waiting for it. An Events is live by construction. A stream that is
 	// not Live (a download) is drained.
@@ -737,7 +730,8 @@ Stream is a response whose body is written over time: a large download, NDJSON, 
 - It ends the response by returning: nil ends it cleanly (the terminating chunk). An error returned after the first byte, or a panic, closes the connection with no terminating chunk, so a client cannot mistake a cut stream for a complete one. An error or a panic before the first byte is the ordinary answer to an error or a panic.
 - The body is chunked on HTTP/1.1; an HTTP/1.0 client gets the body until the connection closes. A HEAD request gets the head and no body, and `Write` does not run.
 - `Done`, when it is not nil, is called exactly once when the response is over, so a limit the handler took before it returned (a per-user turn, a semaphore slot) is given back whichever way the response ends. See [Giving back what the handler took](../guide/streaming.md#giving-back-what-the-handler-took).
-- `Status` is 200 when zero and must be a status that has a body: 1xx, 204 and 304 are a 500. A nil `Write` is a 500, logged. A `Content-Type` in `Header` is used; without one the stream is `application/octet-stream`.
+- `Status` is 200 when zero and must be a status that has a body: 1xx, 204 and 304 are a 500. A nil `Write` is a 500, logged.
+- `ContentType` is the media type of the body (`application/x-ndjson`, `text/csv; charset=utf-8`) and is required, as a [`Bytes`](#bytes)' is: it is checked per response, and an empty one, or one that is not `type/subtype` or holds a control character, is a 500, logged (`GET /export: a Stream has the content type "", which is not type/subtype: set ContentType, as ContentType: "application/x-ndjson"`). A `Content-Type` in `Header` is a logged 500 too: `ContentType` is the one place for it. A route whose type is the same on every answer also states it with [`MediaType`](./openapi.md#mediatype), which puts it in the API document.
 - `Attachment`, when it is not empty, makes the answer a download saved under that name, as on a [`File`](#file).
 - Middleware sees a Stream as a `Response` with `Streaming()` true and `Size()` 0, and a `Timeout` bounds only the time to produce it ([middleware](./middleware.md#timeout)).
 
@@ -750,8 +744,8 @@ Guide: [streaming and Server-Sent Events](../guide/streaming.md). Decision: [ADR
 ```go
 func feed(ctx context.Context, in struct{}) (bites.Stream, error) {
 	return bites.Stream{
-		Header: bites.Header{"Content-Type": {"application/x-ndjson"}},
-		Live:   true,
+		ContentType: "application/x-ndjson",
+		Live:        true,
 		Write: func(ctx context.Context, w *bites.StreamWriter) error {
 			for i := 0; i < 3; i++ {
 				if _, err := fmt.Fprintf(w, "{\"n\":%d}\n", i); err != nil {
@@ -801,7 +795,7 @@ type Event struct {
 }
 ```
 
-Event is the head of one Server-Sent Event that [`EventSender.SendEvent`](#eventsendersendevent) sends: the fields that come before its data, which is the value sent. The zero value is an event of the browser's default type, `message`, with no id. There is no `Data` field: the data of an event is always the value, written as JSON.
+Event is the head of one Server-Sent Event that [`EventSender.SendEvent`](#eventsendersendevent) sends: the fields that come before its data, which is the value sent. The zero value is an event of the browser's default type, `message`, with no id. There is no `Data` field: the data of an event is always the value, written as JSON, or as it is for a `string`.
 
 ### `Events`
 
@@ -809,16 +803,16 @@ Event is the head of one Server-Sent Event that [`EventSender.SendEvent`](#event
 type Events[T any] struct {
 	Header  Header
 	Cookies []SetCookie
-	Send    func(ctx context.Context, e EventSender[T]) error
+	Run     func(ctx context.Context, e EventSender[T]) error
 	Done    func()
 }
 ```
 
-Events is a Server-Sent Events response whose events carry a `T`, written as JSON, and the one way to answer with Server-Sent Events. A stream of text is an `Events[string]`, each event's data a JSON string. `Send` is the function that sends the events: it runs after the handler and every middleware have returned, as a [`Stream`](#stream)'s `Write` does, and returning ends the stream. `Done` is the `Stream`'s. `T` is known at Registration, so its encoder is compiled there with the framework's codec and the field names of [`Options.Naming`](./app.md#options), a `T` that cannot be written as JSON is refused there, and the API document states `T`'s schema as the data of every event. It is live, it is `text/event-stream` with `Cache-Control: no-cache` unless `Header` says otherwise, its status is 200, and `Shutdown` cancels its context with `ErrServerClosed` and ends it cleanly with its terminating chunk. A `Send` that is nil is a 500, logged. It may be one of the types an interface return declares with [`Returns`](#returns).
+Events is a Server-Sent Events response whose events carry a `T`, written as JSON, and the one way to answer with Server-Sent Events. A `T` of exactly `string` is text: each event's data is the string as written, a line break in it starting a further `data:` field that the browser joins again with `\n`, so an `Events[string]` carries a log line or a rendered fragment as it is and not as a JSON string with quotes and escapes. `Run` is the function that sends the events: it runs after the handler and every middleware have returned, as a [`Stream`](#stream)'s `Write` does, and returning ends the stream. `Done` is the `Stream`'s. `T` is known at Registration, so its encoder is compiled there with the framework's codec and the field names of [`Options.Naming`](./app.md#options), a `T` that cannot be written as JSON is refused there, and the API document states `T`'s schema as the data of every event. It is live, it is `text/event-stream` with `Cache-Control: no-cache` unless `Header` says otherwise, its status is 200, and `Shutdown` cancels its context with `ErrServerClosed` and ends it cleanly with its terminating chunk. A `Run` that is nil is a 500, logged. It may be one of the types an interface return declares with [`Returns`](#returns).
 
 [`realtime.Topics.Events`](./realtime.md#realtimetopicsevents) returns an `Events` fed by a topic, with the bounded queue, the slow-reader close, the opening comment and the keep-alive a Socket gets.
 
-In the API document its content is `text/event-stream` with the schema `{"type": "string"}` and, under the extension `x-itemSchema`, one event: an object of `id`, `event`, `retry` and a required `data`, a string whose `contentMediaType` is `application/json` and whose `contentSchema` is `T`. It is the shape OpenAPI 3.2 gives an event under `itemSchema`, which 3.1 has no keyword for. An interface return that holds two `Events` states both under `oneOf`.
+In the API document its content is `text/event-stream` with the schema `{"type": "string"}` and, under the extension `x-itemSchema`, one event: an object of `id`, `event`, `retry` and a required `data`, a string whose `contentMediaType` is `application/json` and whose `contentSchema` is `T` (for an `Events[string]` a plain string, with neither). It is the shape OpenAPI 3.2 gives an event under `itemSchema`, which 3.1 has no keyword for. An interface return that holds two `Events` states both under `oneOf`.
 
 Allocations: 4 a stream, as for a `Stream`, and 0 an event; the runner carries a 512-byte buffer the events are built in ([ADR 0030](../adr/0030-streaming-is-a-return-type.md)).
 
@@ -841,7 +835,7 @@ Guide: [streaming and Server-Sent Events](../guide/streaming.md#sending-typed-ev
 type Tick struct{ N int }
 
 func ticks(ctx context.Context, in struct{}) (bites.Events[Tick], error) {
-	return bites.Events[Tick]{Send: func(ctx context.Context, e bites.EventSender[Tick]) error {
+	return bites.Events[Tick]{Run: func(ctx context.Context, e bites.EventSender[Tick]) error {
 		for i := 0; ; i++ {
 			if err := e.SendEvent(bites.Event{ID: strconv.Itoa(i), Name: "tick"}, Tick{N: i}); err != nil {
 				return err
@@ -864,7 +858,7 @@ type EventSender[T any] struct {
 }
 ```
 
-EventSender sends the events of an `Events` response. It is valid only while the `Events`' `Send` function runs, like the StreamWriter under it, and it is safe for concurrent use: each event is built and written whole. Each `Send`, `SendEvent` and `Comment` goes out at once. A sender kept past its function, and the zero `EventSender`, send nothing and return `ErrStreamClosed`.
+EventSender sends the events of an `Events` response. It is valid only while the `Events`' `Run` function runs, like the StreamWriter under it, and it is safe for concurrent use: each event is built and written whole. Each `Send`, `SendEvent` and `Comment` goes out at once. A sender kept past its function, and the zero `EventSender`, send nothing and return `ErrStreamClosed`.
 
 ### `EventSender.Send`
 
@@ -872,7 +866,7 @@ EventSender sends the events of an `Events` response. It is valid only while the
 func (e EventSender[T]) Send(v T) error
 ```
 
-Send writes `v` as the data of one event of the browser's default type, `message`, and flushes it. `v` is one line of JSON, so it is one `data` field; a line break a `MarshalJSON` wrote between tokens is sent as a space, which reads back to the same value. It fails with the encoder's error for a value JSON cannot hold (a NaN, a cycle), sending nothing, and with the writer's error once the client is gone or too slow.
+Send writes `v` as the data of one event of the browser's default type, `message`, and flushes it. `v` is one line of JSON, so it is one `data` field; a string is the exception, sent as the text it is (see [`Events`](#events)); a line break a `MarshalJSON` wrote between tokens is sent as a space, which reads back to the same value. It fails with the encoder's error for a value JSON cannot hold (a NaN, a cycle), sending nothing, and with the writer's error once the client is gone or too slow.
 
 ### `EventSender.SendEvent`
 

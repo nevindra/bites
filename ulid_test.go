@@ -39,7 +39,7 @@ func ulidApp(clk *bitetest.Clock, made *[]bites.ULID) *bites.App {
 	app.Public().Post("/docs", func(ctx context.Context, in ulidPostIn) (bites.Created[ulidDoc], error) {
 		d := ulidDoc{ID: bites.NewULID(ctx), Text: in.Body.Text}
 		*made = append(*made, d.ID)
-		return bites.CreatedAt(show, d, func(in *ulidGetIn) { in.ID = d.ID }), nil
+		return bites.Created[ulidDoc]{Body: d, Location: show.URL(ulidGetIn{ID: d.ID})}, nil
 	})
 	show = app.Public().Get("/docs/{id}", func(_ context.Context, in ulidGetIn) (ulidDoc, error) {
 		return ulidDoc{ID: in.ID, Text: in.After.Or(bites.ULID{}).String()}, nil

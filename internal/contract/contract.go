@@ -137,6 +137,23 @@ type ProviderExtras struct {
 // problem+json naming ProviderExtras.Owner, logged with err, before anything is written.
 type AfterHandler func(ctx context.Context, slot unsafe.Pointer) (setCookie string, err error)
 
+// cookieLostKey marks the context an AfterHandler is given when the answer cannot carry a cookie.
+type cookieLostKey struct{}
+
+// WithCookieLost returns ctx marked as the context of an AfterHandler whose answer cannot carry a
+// Set-Cookie: a WebSocket's 101, written by the engine's own upgrade. The engine marks it for that
+// answer only, so the step that saves a change can skip the change instead of saving it with no
+// cookie to tell the browser.
+func WithCookieLost(ctx context.Context) context.Context {
+	return context.WithValue(ctx, cookieLostKey{}, true)
+}
+
+// CookieLost reports whether ctx is marked by WithCookieLost.
+func CookieLost(ctx context.Context) bool {
+	_, ok := ctx.Value(cookieLostKey{}).(bool)
+	return ok
+}
+
 // Scheme is a security scheme of the API document, stated by a Provider or a credential type
 // rather than by a type the application builds (SecurityScheme leaves the public API, D4). The
 // zero Scheme is never stated.

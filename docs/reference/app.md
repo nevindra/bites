@@ -28,10 +28,10 @@ func getUser(ctx context.Context, in GetUser) (User, error) {
 }
 
 // isAdmin is the policy of the admin routes (ADR 0102); a real one asks for the signed-in user.
-func isAdmin(_ context.Context, _ bites.Request, d struct {
-	Header struct{ XRole string }
+func isAdmin(_ context.Context, d struct {
+	XRole string `header:"X-Role"`
 }) error {
-	if d.Header.XRole != "admin" {
+	if d.XRole != "admin" {
 		return bites.Forbidden("administrators only")
 	}
 	return nil
@@ -131,7 +131,7 @@ RegistrationErrors is every mistake `Check` found, in the order of the calls tha
 func (e RegistrationErrors) Error() string
 ```
 
-Error lists the mistakes one after another, each with its line. One mistake is its own message; several are `bites: N mistakes in the registration:` and a line each.
+Error lists the mistakes one after another, each with its line. One mistake is its own message; several are `bites: N mistakes in the registration:` and then each numbered on a line of its own (`1. GET /a: ...`). `RegistrationErrors` has `Unwrap() []error`, so `errors.As` reaches a `*RegistrationError` of the list.
 
 ## Options
 
@@ -158,6 +158,7 @@ type Options struct {
 	ShutdownGrace          time.Duration
 	ShutdownDelay          time.Duration
 	ComponentTimeout       time.Duration
+	AuthRealm              string
 	GoAwaySpread           time.Duration
 	NoParking              bool
 }
@@ -182,6 +183,7 @@ Options are the settings of an App, given to [`New`](#new). A zero field is the 
 - **`Types`** say how a type of another package is read and described: [`TextFormat`](#textformat) and [`JSONSchemaOf`](#jsonschemaof).
 - **`ShutdownGrace`** is how long the drain may take once the context given to `ListenAndServe` or `Serve` is done, the delay and the Components' stops included. Zero is 25 seconds, under the 30 Kubernetes waits before it kills; it must be at least twice `ShutdownDelay`. **`ShutdownDelay`** is how long readiness fails and serving goes on, the listener open, before it closes: a balancer learns of a deploy late. Zero is no delay ([observability](./observability.md#health-readiness-and-the-shutdown-delay)). Decision: [ADR 0029](../adr/0029-shutdown-drains-and-then-closes.md).
 - **`ComponentTimeout`** is how long the app waits for one [Component](#appmanage)'s `Migrate`, `Check` or start to return, and for one stop called with a context already done (every one when the drain ran out of grace). Zero is 30 seconds. A function that has not returned by then is abandoned: logged, and the next one goes on. The start-up log says `component timeout` is `default` or `custom` when the app has Components. It panics for a negative value (`Options.ComponentTimeout: -1s is not a time to wait: give a positive duration, or zero for 30s`). Guide: [deploying](../guide/deploying.md#services-that-live-as-long-as-the-app). Decision: [ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md).
+- **`AuthRealm`** is the realm of the `WWW-Authenticate` challenge a 401 carries for a [`BearerCredential`](./providers.md#bearercredential), a `BasicCredential`, an `APIKeyCredential`, [`APIKey`](./policies.md#apikey) or [`BearerToken`](./policies.md#bearertoken). Empty is the title of the app's API document ([`Router.OpenAPI`](./openapi.md#routeropenapi)), and `api` for an app with none. It is a quoted string, so it panics in `New` when it holds a double quote, a backslash or a character outside printable ASCII (`Options.AuthRealm: the realm "my "api"" has a character a quoted realm cannot carry: use printable ASCII without a double quote or a backslash`). Decision: [ADR 0054](../adr/0054-auth-providers-parse-the-credential-and-the-application-verifies-it.md).
 - **`NoParking`** keeps every idle connection on a goroutine of its own. By default a connection idle for 100 ms is parked on the engine's epoll and its goroutine ends, which takes about 2 KB off every idle connection ([ADR 0005](../adr/0005-our-own-http1-engine-with-a-goroutine-per-connection.md)); one that is woken pays a goroutine start and an epoll registration. Parking is used only where it can be (Linux, TCP). This setting is the way to compare against it, or to go back should it misbehave.
 
 <!-- compiles: body -->
@@ -482,7 +484,7 @@ It panics with a `*LinkError` naming the route and the field, because a link tha
 - a path value is empty, or a `{name...}` value has an empty segment (a leading slash or `//`), which the router would not match;
 - a `comma` list element holds a comma, a map key holds `[` or `]`, a required map has no member, or a float is NaN or infinite;
 - a field is of a type read with `UnmarshalText` that has no `MarshalText` to write it with;
-- the route is checked by [`SignedBy`](./security.md#signedby), whose URL needs a signature: use [`Signer.SignURL`](./security.md#signersignurl).
+- the route is behind [`SignedURL`](./policies.md#signedurl) alone, whose URL needs a signature: use [`Signer.SignURL`](./security.md#signersignurl).
 
 It does not run `Validate` or any constraint on the values, so a value the route would answer 400 is written as given. A URL for a route with one path parameter and no query is 3 allocations (`TestBuildingTheURLOfARouteWithOnePathParameterAndNoQueryCostsThreeAllocations`). The route methods that return a Route are those of `Router` for a typed route and `WebSocket`; `Static`, `OpenAPI` and `ServeMetrics` return none.
 

@@ -97,11 +97,11 @@ type caller struct {
 	Name string
 }
 
-func sessionOf(_ context.Context, req bites.Request, _ struct{}) (session, error) {
+func sessionOf(_ context.Context, req bites.Request) (session, error) {
 	return session{Token: req.Header("authorization")}, nil
 }
 
-func callerOf(_ context.Context, _ bites.Request, d struct{ S session }) (caller, error) {
+func callerOf(_ context.Context, d struct{ S session }) (caller, error) {
 	return caller{ID: 1, Name: d.S.Token}, nil
 }
 
@@ -182,7 +182,7 @@ func main() {
 			app.Use(bites.RequestID())
 		}
 		if v == "mw4" || v == "timeout" {
-			mw = append(mw, bites.Use(bites.Timeout(5*time.Second)))
+			mw = append(mw, bites.Timeout(5*time.Second))
 		}
 		fallthrough
 	default:

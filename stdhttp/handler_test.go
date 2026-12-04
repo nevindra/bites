@@ -148,7 +148,7 @@ func TestAnSSEReachesTheClientEventByEventThroughTheHandler(t *testing.T) {
 	release := make(chan struct{})
 	app := quietApp()
 	app.Public().Get("/events", func(context.Context, struct{}) (bites.Events[string], error) {
-		return bites.Events[string]{Send: func(ctx context.Context, e bites.EventSender[string]) error {
+		return bites.Events[string]{Run: func(ctx context.Context, e bites.EventSender[string]) error {
 			if err := e.Send("first"); err != nil {
 				return err
 			}
@@ -173,12 +173,12 @@ func TestAnSSEReachesTheClientEventByEventThroughTheHandler(t *testing.T) {
 	}
 	br := bufio.NewReader(res.Body)
 	line, err := br.ReadString('\n')
-	if err != nil || line != "data: \"first\"\n" {
+	if err != nil || line != "data: first\n" {
 		t.Fatalf("the first event arrived before the second was written: %q %v", line, err)
 	}
 	close(release)
 	rest, _ := io.ReadAll(br)
-	if !strings.Contains(string(rest), "data: \"second\"\n") {
+	if !strings.Contains(string(rest), "data: second\n") {
 		t.Fatalf("then the second: %q", rest)
 	}
 }
@@ -214,8 +214,8 @@ func TestTheAppsContextIsCancelledWhenTheNetHTTPClientLeaves(t *testing.T) {
 func TestAWebSocketRouteWorksUnderAnHTTP1ServerAndA501UnderARecorder(t *testing.T) {
 	app := quietApp()
 	type msg struct{ Text string }
-	app.Public().WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[msg]) (bites.Inbox[msg, msg], error) {
-		return bites.Inbox[msg, msg]{OnMessage: func(_ context.Context, _ *bites.Socket[msg], m msg) error { return s.Send(msg{"echo " + m.Text}) }}, nil
+	app.Public().WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[msg]) (bites.Inbox[msg], error) {
+		return bites.Inbox[msg]{OnMessage: func(_ context.Context, m msg) error { return s.Send(msg{"echo " + m.Text}) }}, nil
 	})
 	h := stdhttp.Handler(app)
 	srv := httptest.NewServer(h)

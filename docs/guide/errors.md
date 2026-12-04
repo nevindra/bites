@@ -57,7 +57,7 @@ Two answers are not 400, because the request's form is wrong rather than its con
 
 ## Answering with a status
 
-**Return a [`StatusError`](../reference/errors.md#statuserror) to answer with a status and a message of your choosing.** The constructors cover the common statuses: [`BadRequest`](../reference/errors.md#badrequest) (400), [`Unauthorized`](../reference/errors.md#unauthorized) (401), [`Forbidden`](../reference/errors.md#forbidden) (403), [`NotFound`](../reference/errors.md#notfound) (404), [`Gone`](../reference/errors.md#gone) (410, a one-time or expiring link that was used or ran out, where `NotFound` would suggest a wrong address), [`Conflict`](../reference/errors.md#conflict) (409), [`PreconditionFailed`](../reference/errors.md#preconditionfailed) (412), [`PreconditionRequired`](../reference/errors.md#preconditionrequired) (428), [`UnprocessableEntity`](../reference/errors.md#unprocessableentity) (422), [`TooManyRequests`](../reference/errors.md#toomanyrequests) (429) and [`ServiceUnavailable`](../reference/errors.md#serviceunavailable) (503), and for the rest of the family [`MethodNotAllowed`](../reference/errors.md#methodnotallowed) (405), [`RequestTimeout`](../reference/errors.md#requesttimeout) (408), [`PayloadTooLarge`](../reference/errors.md#payloadtoolarge) (413), [`UnsupportedMediaType`](../reference/errors.md#unsupportedmediatype) (415), [`InternalServerError`](../reference/errors.md#internalservererror) (500), [`NotImplemented`](../reference/errors.md#notimplemented) (501), [`BadGateway`](../reference/errors.md#badgateway) (502) and [`GatewayTimeout`](../reference/errors.md#gatewaytimeout) (504). State an answer with one of them and not with a `&StatusError{...}` literal. [`NewError`](../reference/errors.md#newerror) takes any status from 400 to 599, and its `title` is the status's registered reason phrase (`NewError(423, ...)` is `Locked`), or `Status N` for a status with none; any other status is answered as a 500 and logged, because it can only be a mistake. The message becomes `detail`.
+**Return a [`StatusError`](../reference/errors.md#statuserror) to answer with a status and a message of your choosing.** The constructors cover the common statuses: [`BadRequest`](../reference/errors.md#badrequest) (400), [`Unauthorized`](../reference/errors.md#unauthorized) (401), [`Forbidden`](../reference/errors.md#forbidden) (403), [`NotFound`](../reference/errors.md#notfound) (404), [`Gone`](../reference/errors.md#gone) (410, a one-time or expiring link that was used or ran out, where `NotFound` would suggest a wrong address), [`Conflict`](../reference/errors.md#conflict) (409), [`PreconditionFailed`](../reference/errors.md#preconditionfailed) (412), [`PreconditionRequired`](../reference/errors.md#preconditionrequired) (428), [`UnprocessableEntity`](../reference/errors.md#unprocessableentity) (422), [`TooManyRequests`](../reference/errors.md#toomanyrequests) (429) and [`ServiceUnavailable`](../reference/errors.md#serviceunavailable) (503), and for the rest of the family [`MethodNotAllowed`](../reference/errors.md#methodnotallowed) (405), [`RequestTimeout`](../reference/errors.md#requesttimeout) (408), [`PayloadTooLarge`](../reference/errors.md#payloadtoolarge) (413), [`UnsupportedMediaType`](../reference/errors.md#unsupportedmediatype) (415), [`InternalServerError`](../reference/errors.md#internalservererror) (500), [`NotImplemented`](../reference/errors.md#notimplemented) (501), [`BadGateway`](../reference/errors.md#badgateway) (502) and [`GatewayTimeout`](../reference/errors.md#gatewaytimeout) (504). State an answer with one of them and not with a `&StatusError{...}` literal. [`NewError`](../reference/errors.md#newerror) takes any status from 400 to 599, and its `title` is the status's registered reason phrase (`NewError(423, ...)` is `Locked`), or `Status N` for a status with none; any other status is answered as a 500 and logged, because it can only be a mistake. The message becomes `detail`. Every constructor takes a format and arguments, as `fmt.Errorf` does (`bites.NotFound("no note with id %d", in.ID)`), and `go vet` checks the call as it checks `fmt.Errorf`; with no arguments the message is sent as written, so text that holds a percent sign needs no doubling.
 
 <!-- compiles: decls -->
 ```go
@@ -77,7 +77,7 @@ func charge(ctx context.Context, id int64) error {
 func pay(ctx context.Context, in Pay) (bites.NoContent, error) {
 	switch err := charge(ctx, in.OrderID); {
 	case errors.Is(err, errPaid):
-		return bites.NoContent{}, bites.Conflict("this order is already paid")
+		return bites.NoContent{}, bites.Conflict("order %d is already paid", in.OrderID)
 	case err != nil:
 		return bites.NoContent{}, err
 	}
@@ -91,22 +91,20 @@ POST /orders/7/pay HTTP/1.1
 HTTP/1.1 409 Conflict
 Content-Type: application/problem+json
 
-{"title":"Conflict","status":409,"detail":"this order is already paid"}
+{"title":"Conflict","status":409,"detail":"order 7 is already paid"}
 ```
 
 The framework answers input mistakes with 400, never 422; [`UnprocessableEntity`](../reference/errors.md#unprocessableentity) is there for an application that wants it, and a client then has two codes for one kind of mistake.
 
-## Adding members to the problem
+## Adding a code to the problem
 
-**[`StatusError.With`](../reference/errors.md#statuserrorwith) returns a copy that carries one more problem+json member, such as a machine-readable code.** The members `title`, `status`, `detail` and `request_id` belong to the framework: one of those names is left out and logged ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)). The value is written by the same codec as every response, so a struct in it has its wire names. `With` is for a small member a client may read as a code; the document does not describe it.
+**[`StatusError.WithCode`](../reference/errors.md#statuserrorwithcode) returns a copy that carries a machine-readable `code`, the string a client branches on where the message is the text a person reads.** Give it a stable snake_case name that says what happened. It is a member of the problem, written after `detail`, and every route's problem schema in the [API document](./openapi.md) states it, so a client generated from the document knows it is there ([ADR 0088](../adr/0088-an-error-that-carries-data-states-its-type-with-error-status-and-sends-it-with-members.md)). The members `title`, `status`, `detail` and `request_id` belong to the framework. There is no way to add an untyped member: more data than a code is a struct, [below](#data-the-client-reads).
 
 <!-- compiles: decls -->
 ```go
 func payWithCode(ctx context.Context, in Pay) (bites.NoContent, error) {
 	if err := charge(ctx, in.OrderID); err != nil {
-		return bites.NoContent{}, bites.Conflict("this order is already paid").
-			With("code", "order_paid").
-			With("retryable", false)
+		return bites.NoContent{}, bites.Conflict("order %d is already paid", in.OrderID).WithCode("order_paid")
 	}
 	return bites.NoContent{}, nil
 }
@@ -116,7 +114,7 @@ func payWithCode(ctx context.Context, in Pay) (bites.NoContent, error) {
 HTTP/1.1 409 Conflict
 Content-Type: application/problem+json
 
-{"title":"Conflict","status":409,"detail":"this order is already paid","code":"order_paid","retryable":false}
+{"title":"Conflict","status":409,"detail":"order 7 is already paid","code":"order_paid"}
 ```
 
 ## Data the client reads
@@ -161,8 +159,8 @@ A field of the struct that is written as `type`, `title`, `status`, `detail`, `i
 func loadOrder(ctx context.Context, in Pay) (bites.NoContent, error) {
 	err := charge(ctx, in.OrderID)
 	if err != nil {
-		// "load order 7" never reaches the client; "no such order" does, as a 404.
-		return bites.NoContent{}, fmt.Errorf("load order %d: %w", in.OrderID, bites.NotFound("no such order"))
+		// "load order 7" never reaches the client; "no order with id 7" does, as a 404.
+		return bites.NoContent{}, fmt.Errorf("load order %d: %w", in.OrderID, bites.NotFound("no order with id %d", in.OrderID))
 	}
 	return bites.NoContent{}, nil
 }
@@ -183,7 +181,7 @@ type NotFoundError struct{ What string }
 func (e *NotFoundError) Error() string { return "repo: " + e.What + " not found" }
 
 func (e *NotFoundError) HTTPError() *bites.StatusError {
-	return bites.NotFound(e.What + " does not exist")
+	return bites.NotFound("%s does not exist", e.What)
 }
 
 func showDeal(ctx context.Context, in struct{}) (bites.NoContent, error) {
@@ -192,7 +190,7 @@ func showDeal(ctx context.Context, in struct{}) (bites.NoContent, error) {
 }
 ```
 
-If a chain holds both a `StatusError` and such a type, the nearer one decides. The message is all the client reads. A code or a header goes on the value the method returns (`bites.ServiceUnavailable("busy").WithHeader("Retry-After", "5").With("code", "busy")`), and a nil return says this error has no answer of its own, so the walk goes on to the error it wraps. An error without either is still a 500 with no message.
+If a chain holds both a `StatusError` and such a type, the nearer one decides. The message is all the client reads. A code or a header goes on the value the method returns (`bites.ServiceUnavailable("busy").WithHeader("Retry-After", "5").WithCode("busy")`), and a nil return says this error has no answer of its own, so the walk goes on to the error it wraps. An error without either is still a 500 with no message.
 
 A module's error that blames the client states its status the same way, so you return it as it is (`pg.ErrNotFound` is a 404, `storage.ErrTooLarge` a 413, `pgjobs.ErrNotFound` a 404); an error that means your own code was wrong, such as `password.ErrTooLong` reaching `Hash`, is a 500 and a log line, because the Input should have bounded the field and named it in a 400.
 
@@ -209,7 +207,7 @@ app := bites.New(bites.Options{ErrorMapper: func(err error) *bites.StatusError {
 	case errors.Is(err, pgx.ErrNoRows):
 		return bites.NotFound("no such record")
 	case errors.As(err, &pg) && pg.Code == "23505": // unique_violation
-		return bites.Conflict("already exists").With("code", "duplicate")
+		return bites.Conflict("already exists").WithCode("duplicate")
 	case errors.As(err, &pg) && (pg.Code == "23503" || pg.Code == "23514"): // foreign_key, check
 		return bites.UnprocessableEntity("the record breaks a rule")
 	}

@@ -224,7 +224,7 @@ func (l *Rate) Allow(ctx context.Context, key string) error {
 
 func (l *Rate) refusal(d Decision) error {
 	retry := ceilSeconds(d.RetryAfter)
-	return bites.TooManyRequests("the rate limit is reached; retry after "+strconv.FormatInt(retry, 10)+" s").
+	return bites.TooManyRequests("the rate limit is reached; retry after %d s", retry).
 		WithHeader("Retry-After", strconv.FormatInt(retry, 10)).
 		WithHeader("RateLimit-Policy", l.policy).
 		WithHeader("RateLimit", `"`+l.name+`";r=0;t=`+strconv.FormatInt(retry, 10))

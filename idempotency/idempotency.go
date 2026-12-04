@@ -370,7 +370,7 @@ func (m *middleware) Serve(ctx context.Context, req bites.Request, next bites.Ne
 	}
 	body, status, reason := hooks.ReadBody(req)
 	if status != 0 {
-		return bites.Problem(status, reason), nil
+		return bites.Response{}, &bites.StatusError{Status: status, Message: reason}
 	}
 	fp := fingerprint(req, body)
 	sk := m.storeKey(req, route, key)
@@ -379,7 +379,7 @@ func (m *middleware) Serve(ctx context.Context, req bites.Request, next bites.Ne
 	if err != nil {
 		if errors.Is(err, ErrStoreFull) {
 			log.Error("bites: the idempotency store is full of requests still running", "route", route, "error", err)
-			return bites.Response{}, bites.ServiceUnavailable("too many requests with an "+m.header+" are running; retry shortly").WithHeader("Retry-After", "1")
+			return bites.Response{}, bites.ServiceUnavailable("too many requests with an %s are running; retry shortly", m.header).WithHeader("Retry-After", "1")
 		}
 		return bites.Response{}, err
 	}
@@ -437,8 +437,7 @@ func newToken() Token {
 // badKey is the 400 of a missing, repeated or malformed key, naming the header in the location of
 // its error as every client error does (ADR 0012).
 func (m *middleware) badKey(message string) error {
-	type fault struct{ Location, Message string }
-	return bites.BadRequest(message).With("errors", []fault{{Location: "header." + m.header, Message: message}})
+	return bites.InvalidAt("header."+m.header, "%s", message)
 }
 
 // readKey reads the key from the header, which n lines carry.
@@ -466,16 +465,16 @@ func (m *middleware) readKey(req bites.Request, n int) (key, why string) {
 func (m *middleware) duplicate(req bites.Request, e Entry, fp string) (bites.Response, error) {
 	if e.Fingerprint != fp {
 		req.AddLogAttrs(slog.String("idempotency", "mismatch"))
-		return bites.Response{}, bites.UnprocessableEntity("this " + m.header + " was already used with a different request (another method, path, query or body): send a new key for a different request, and the same key only to repeat this one")
+		return bites.Response{}, bites.UnprocessableEntity("this %s was already used with a different request (another method, path, query or body): send a new key for a different request, and the same key only to repeat this one", m.header)
 	}
 	if e.State == Running {
 		req.AddLogAttrs(slog.String("idempotency", "in_flight"))
-		return bites.Response{}, bites.Conflict("a request with this "+m.header+" is still running: retry after it has finished").WithHeader("Retry-After", "1")
+		return bites.Response{}, bites.Conflict("a request with this %s is still running: retry after it has finished", m.header).WithHeader("Retry-After", "1")
 	}
 	a := e.Answer
 	if a.TooLarge {
 		req.AddLogAttrs(slog.String("idempotency", "too_large"))
-		return bites.Response{}, bites.Conflict("a request with this " + m.header + " was handled, but its answer was too large to keep and cannot be sent again: read the resource it changed instead of repeating the request")
+		return bites.Response{}, bites.Conflict("a request with this %s was handled, but its answer was too large to keep and cannot be sent again: read the resource it changed instead of repeating the request", m.header)
 	}
 	req.AddLogAttrs(slog.String("idempotency", "replayed"))
 	res := bites.NewResponse(a.Status)

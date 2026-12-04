@@ -218,6 +218,11 @@
         "name": "X-API-Key",
         "type": "apiKey"
       },
+      "apiKeyAuth.X-Partner-Key": {
+        "in": "header",
+        "name": "X-Partner-Key",
+        "type": "apiKey"
+      },
       "apiKeyAuth.X-Tenant-Key": {
         "in": "header",
         "name": "X-Tenant-Key",
@@ -235,14 +240,6 @@
         "in": "cookie",
         "name": "sid",
         "type": "apiKey"
-      },
-      "mutualTLS": {
-        "description": "A client certificate our CA issued.",
-        "type": "mutualTLS"
-      },
-      "openIdConnect": {
-        "openIdConnectUrl": "https://id.example.com/.well-known/openid-configuration",
-        "type": "openIdConnect"
       }
     }
   },
@@ -558,20 +555,14 @@
         },
         "security": [
           {
-            "bearerAuth": []
-          },
-          {
             "cookieAuth.sid": []
-          },
-          {
-            "mutualTLS": []
           }
         ]
       }
     },
-    "/v2/reports": {
+    "/v3/reports": {
       "get": {
-        "operationId": "getV2Reports",
+        "operationId": "getV3Reports",
         "responses": {
           "200": {
             "content": {
@@ -592,13 +583,19 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
           "default": {
             "$ref": "#/components/responses/Error"
           }
         },
         "security": [
           {
-            "openIdConnect": []
+            "bearerAuth": []
+          },
+          {
+            "apiKeyAuth.X-Partner-Key": []
           }
         ]
       }

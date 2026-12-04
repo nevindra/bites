@@ -61,7 +61,7 @@ func (u *Users) Create(ctx context.Context, in CreateUser) (bites.Created[User],
 	id := int64(len(u.byID) + 1)
 	user := User{ID: id, Name: in.Body.Name, Email: in.Body.Email.Or("")}
 	u.byID[id] = user
-	return bites.CreatedAt(u.show, user, func(in *GetUser) { in.ID = id }), nil
+	return bites.Created[User]{Body: user, Location: u.show.URL(GetUser{ID: id})}, nil
 }
 
 // newApp builds the app without serving it, so a test can build the router (ADR 0007).

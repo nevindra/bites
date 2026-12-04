@@ -64,8 +64,8 @@ type jarEntry struct {
 func (s *Server) Client() *Client { return &Client{srv: s} }
 
 // ActingAs returns a Client that is signed in as value, with no sign-in request: it puts in the
-// Client the cookie that sessions gives a browser after a handler Saves value, made by that same
-// Save and sealed with sessions' own keys, and kept in sessions' own Store when it has one. The
+// Client the cookie that sessions gives a browser after a handler Sets value, made by that same
+// save and sealed with sessions' own keys, and kept in sessions' own Store when it has one. The
 // app then loads it as it loads any session, so its Providers, Policies and middleware all run:
 // ActingAs skips the sign-in and nothing after it. value is what the sign-in handler saves (a
 // Login{UserID: 7}); whatever the app's Provider looks up from it (the user's row) must exist,

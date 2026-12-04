@@ -47,12 +47,12 @@ func budgetWS(t *testing.T, rig func(*testing.T, func(*bites.App)) net.Conn) *bu
 	r := &budgetWSRig{closeCh: make(chan bites.CloseInfo, 1)}
 	ready := make(chan struct{})
 	c := rig(t, func(a *bites.App) {
-		a.Public().WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[budgetWSOut]) (bites.Inbox[budgetWSOut, budgetWSMsg], error) {
+		a.Public().WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[budgetWSOut]) (bites.Inbox[budgetWSMsg], error) {
 			r.sock = s
 			close(ready)
-			return bites.Inbox[budgetWSOut, budgetWSMsg]{
-				OnMessage: func(context.Context, *bites.Socket[budgetWSOut], budgetWSMsg) error { r.got.Add(1); return nil },
-				OnClose:   func(_ *bites.Socket[budgetWSOut], info bites.CloseInfo) { r.closeCh <- info },
+			return bites.Inbox[budgetWSMsg]{
+				OnMessage: func(context.Context, budgetWSMsg) error { r.got.Add(1); return nil },
+				OnClose:   func(info bites.CloseInfo) { r.closeCh <- info },
 			}, nil
 		})
 	})

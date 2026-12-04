@@ -46,3 +46,27 @@ func Logger(ctx context.Context) *slog.Logger {
 	}
 	return lg.With(args...)
 }
+
+// AddLogAttrs adds attributes to the access log line of the request ctx belongs to (AccessLog,
+// ADR 0032), the way a Provider or a middleware does with Request.AddLogAttrs (ADR 0023). A handler
+// has only its ctx, so it is how a handler says what the line should carry, such as the id of what
+// it changed:
+//
+//	bites.AddLogAttrs(ctx, slog.Int64("order", o.ID))
+//
+// The attributes follow the line's own (method, path, status, ...) and those a Provider or a
+// middleware added, in the order they were added. It is safe from any goroutine, but a call after the
+// line was written adds to nothing. It does nothing on a context that is not a request's, and on an
+// app with no Observer, which has no line to carry them. The attributes are copied. A request that
+// does not call it pays nothing; one that does pays one allocation for the part of its context that
+// holds them and the growth of their slice (ADR 0032).
+func AddLogAttrs(ctx context.Context, attrs ...slog.Attr) {
+	if ctx == nil || len(attrs) == 0 {
+		return
+	}
+	if c := reqctx.Of(ctx); c != nil {
+		// AddLogAttrs copies the attributes and keeps no reference to the slice, so noescape keeps
+		// a caller's variadic slice on its stack.
+		c.AddLogAttrs(*noescape(&attrs))
+	}
+}

@@ -2,6 +2,7 @@ package bites
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"strconv"
 	"strings"
@@ -54,8 +55,9 @@ type MiddlewareInfo struct {
 	Answers []int
 
 	// Place is where the middleware may be given: AnyScope, the zero value, is anywhere; AppOnly is
-	// App.Use only; NotOnApp is a group or a route only. Given elsewhere it is refused at
-	// Registration, naming Name and where it belongs.
+	// App.Use only; NotOnApp is a Router or a route only; First is App.Use only, and only as the
+	// first middleware the app is given. Given elsewhere it is refused at Registration, naming
+	// Name and where it belongs.
 	Place Placement
 
 	// What only a first-party middleware declares: each reaches the chain's state or the route's
@@ -83,12 +85,17 @@ const (
 	// AppOnly is App.Use only, for a middleware that must see requests no route matches (CORS
 	// answers a preflight, an OPTIONS request no route has).
 	AppOnly
-	// NotOnApp is a group or a route only (Use, Group.Use, UseEach), for a middleware that needs
+	// NotOnApp is a Router or a route only (Router.Use, Use, UseEach), for a middleware that needs
 	// the route it runs for (bites/idempotency keeps an answer for each route).
 	NotOnApp
+	// First is App.Use only, as the first middleware the app is given (the first argument of the
+	// first call), for a middleware that every other must run inside so that every answer, a 404
+	// and a preflight included, carries what it adds (RequestID). A middleware given before it is
+	// refused at Registration, naming both.
+	First
 )
 
-// String is the Placement's Go name: "AnyScope", "AppOnly" or "NotOnApp".
+// String is the Placement's Go name: "AnyScope", "AppOnly", "NotOnApp" or "First".
 func (p Placement) String() string {
 	switch p {
 	case AnyScope:
@@ -97,6 +104,8 @@ func (p Placement) String() string {
 		return "AppOnly"
 	case NotOnApp:
 		return "NotOnApp"
+	case First:
+		return "First"
 	}
 	return "Placement(" + strconv.Itoa(int(p)) + ")"
 }
@@ -180,8 +189,8 @@ func checkMiddleware(m Middleware, n int) (MiddlewareInfo, error) {
 		}
 		return d, nil
 	}
-	if d.Place > NotOnApp {
-		return d, refusalf("middleware %d is %s, whose MiddlewareInfo.Place is %s: give AnyScope, AppOnly or NotOnApp", n, d.Name, d.Place)
+	if d.Place > First {
+		return d, refusalf("middleware %d is %s, whose MiddlewareInfo.Place is %s: give AnyScope, AppOnly, NotOnApp or First", n, d.Name, d.Place)
 	}
 	for i, st := range d.Answers {
 		if st < 100 || st > 599 {
@@ -198,6 +207,8 @@ func (d *MiddlewareInfo) misplaced(onApp bool) string {
 	switch {
 	case d.Place == AppOnly && !onApp:
 		fix = "give it to App.Use"
+	case d.Place == First && !onApp:
+		fix = "give it to App.Use, as the first middleware the app is given"
 	case d.Place == NotOnApp && onApp:
 		fix = "give it to a group or a route with Use"
 	default:
@@ -260,12 +271,38 @@ func (a *App) bindMiddleware(mw []Middleware, where string) error {
 	if err := a.checkLimitNames(mw, where); err != nil {
 		return err
 	}
-	for _, m := range mw {
-		if d := infoOf(m); d.bind != nil {
+	for i, m := range mw {
+		d := infoOf(m)
+		// Only App.Use reaches here with a First middleware, the others having been refused by
+		// misplaced, so a.mw is what the app has been given before mw.
+		if d.Place == First && len(a.mw)+i > 0 {
+			why := ""
+			if d.why != "" {
+				why = " (" + d.why + ")"
+			}
+			return refusalf("middleware %d is %s, declared First%s: it was given after %s: give %s as the first argument of the app's first Use call, before every other middleware", i+1, d.Name, why, a.firstGiven(mw, i), d.Name)
+		}
+		if d.bind != nil {
 			if err := d.bind(a); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// firstGiven names the middleware that was given to the app before middleware number i of mw: the
+// one before it in mw, or the first the app already had.
+func (a *App) firstGiven(mw []Middleware, i int) string {
+	var m Middleware
+	switch {
+	case len(a.mw) > 0:
+		m = a.mw[0]
+	default:
+		m = mw[0]
+	}
+	if n := infoOf(m).Name; n != "" {
+		return n
+	}
+	return fmt.Sprintf("a middleware of type %T", m)
 }

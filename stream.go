@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"time"
 	"unsafe"
@@ -54,9 +55,16 @@ var ErrStreamClosed = engine.ErrStreamClosed
 // does not run, but Done does. Middleware sees a Stream as a Response with Streaming() true and Size() 0.
 //
 // Status is 200 when zero and must be a status that has a body: 1xx, 204 and 304 are a 500. A
-// Write that is nil is a 500, logged. A Content-Type in Header is used; without one the stream is
-// application/octet-stream.
+// Write that is nil is a 500, logged. ContentType is required, as Bytes' is: an empty one, or one
+// that is not type/subtype, is a 500 at the first answer, logged, so a stream never goes out with
+// a type nobody chose.
 type Stream struct {
+	// ContentType is the media type of the body, such as "application/x-ndjson" or
+	// "text/csv; charset=utf-8". It is checked per response, as Bytes' is: an empty one, or one
+	// that is not type/subtype or holds a control character, is a 500, logged. A route whose type
+	// is the same on every answer also states it with MediaType, which puts it in the API
+	// document. A Content-Type in Header is a 500 as well: this field is the one place for it.
+	ContentType string
 	// Status is the response status; zero means 200. It must have a body, so 1xx, 204 and 304 are a 500.
 	Status int
 	// Attachment, when it is not empty, makes the answer a download saved under this name: the
@@ -69,7 +77,8 @@ type Stream struct {
 	// replaces it (an "inline" one, for instance). Empty sends no Content-Disposition, and the
 	// browser shows the body when it can.
 	Attachment string
-	// Header holds the response headers; a Content-Type in it is used, else application/octet-stream.
+	// Header holds the response headers. A Content-Type in it is a logged 500: ContentType is the
+	// one place for it.
 	Header Header
 	// Cookies are the cookies the response sets.
 	Cookies []SetCookie
@@ -115,10 +124,12 @@ var ErrBadEvent = errors.New("bites: an event id or name contains a line break")
 // Events is a Server-Sent Events response whose events carry a T, written as JSON (ADR 0030). T
 // is known at Registration, so its encoder is compiled there with the framework's codec, a T that
 // cannot be written as JSON is refused there, and the API document states T's schema as the data
-// of every event. A stream of text is an Events[string], each event's data a JSON string. It is
-// live (Shutdown cancels its context, ADR 0029), it is text/event-stream with Cache-Control:
-// no-cache unless Header says otherwise, and its status is 200. A Send that is nil is a 500,
-// logged.
+// of every event. The one exception is a T of exactly string, which is text: each event's data is
+// the string as written, a line break in it starting a further data field, which the browser
+// joins again with "\n", so an Events[string] carries a log line or a rendered fragment as it is
+// and not as a JSON string with its quotes and escapes. It is live (Shutdown cancels its context,
+// ADR 0029), it is text/event-stream with Cache-Control: no-cache unless Header says otherwise,
+// and its status is 200. A Run that is nil is a 500, logged.
 //
 // realtime.Topics.Events returns one fed by a topic, with the bounded queue, the slow-reader
 // close, the opening comment and the keep-alive a Socket gets.
@@ -127,14 +138,14 @@ type Events[T any] struct {
 	Header Header
 	// Cookies are the cookies the response sets.
 	Cookies []SetCookie
-	// Send is the function that sends the events: it runs after the handler and its middleware
+	// Run is the function that sends the events: it runs after the handler and its middleware
 	// have returned, as Stream.Write does, and returning ends the stream. Nil is a 500, logged.
-	Send func(ctx context.Context, e EventSender[T]) error
+	Run func(ctx context.Context, e EventSender[T]) error
 	// Done is called exactly once when the response is over, whichever way, as Stream.Done.
 	Done func()
 }
 
-// EventSender sends the events of an Events response. It is valid only while the Events' Send
+// EventSender sends the events of an Events response. It is valid only while the Events' Run
 // function runs, like the StreamWriter under it, and it is safe for concurrent use. Each Send,
 // SendEvent and Comment goes out at once. The zero EventSender sends nothing and returns
 // ErrStreamClosed.
@@ -146,17 +157,45 @@ type EventSender[T any] struct {
 func (e EventSender[T]) hookEvents() *realtimehook.Events { return e.s }
 
 // Send writes v as the data of one event of the browser's default type, "message", and flushes it.
-// v is one line of JSON, so it is one data field. It fails with the encoder's error for a value
-// JSON cannot hold (a NaN), and with the writer's error once the client is gone or too slow.
+// v is one line of JSON, so it is one data field; a string is text, sent as it is (see Events). It
+// fails with the encoder's error for a value JSON cannot hold (a NaN), and with the writer's error
+// once the client is gone or too slow.
 func (e EventSender[T]) Send(v T) error {
-	return e.s.Send("", "", 0, noescapeP(unsafe.Pointer(&v)))
+	return e.SendEvent(Event{}, v)
 }
 
 // SendEvent is Send with the ID, Name and Retry of ev: the Name is the event type a browser's
 // addEventListener names, and the ID becomes the Last-Event-ID the browser sends when it
 // reconnects. An ID or a Name with a line break is ErrBadEvent and nothing is sent.
 func (e EventSender[T]) SendEvent(ev Event, v T) error {
+	if text, ok := any(&v).(*string); ok {
+		return e.sendText(ev, *text)
+	}
 	return e.s.Send(ev.ID, ev.Name, ev.Retry, noescapeP(unsafe.Pointer(&v)))
+}
+
+// sendText sends the string of an Events[string] as it is: one data field per line of it, so the
+// browser's EventSource reads the text back with its line breaks.
+func (e EventSender[T]) sendText(ev Event, text string) error {
+	if e.s == nil {
+		return ErrStreamClosed
+	}
+	if realtimehook.BadHead(ev.ID, ev.Name) {
+		return ErrBadEvent
+	}
+	var arr [256]byte
+	b := arr[:0]
+	if ev.ID != "" {
+		b = append(append(append(b, "id: "...), ev.ID...), '\n')
+	}
+	if ev.Name != "" {
+		b = append(append(append(b, "event: "...), ev.Name...), '\n')
+	}
+	if ms := ev.Retry.Milliseconds(); ms > 0 {
+		b = append(strconv.AppendInt(append(b, "retry: "...), ms, 10), '\n')
+	}
+	b = append(realtimehook.AppendLines(b, "data: ", text), '\n')
+	return e.s.WriteFrames([][]byte{b})
 }
 
 // Comment writes a comment line, which the browser ignores, and flushes it: the heartbeat that
@@ -175,15 +214,16 @@ type eventsType interface {
 
 func (Events[T]) eventType() reflect.Type { return reflect.TypeFor[T]() }
 
-// newRun builds the runner of the Events at src, nil when its Send is nil. The runner is the one
+// newRun builds the runner of the Events at src, nil when its Run is nil. The runner is the one
 // allocation the stream makes beyond a request's own and the writer, as streamRun is for a Stream.
 func (Events[T]) newRun(a *App, ctx context.Context, src unsafe.Pointer, enc *jsoncodec.Encoder, done func()) engine.StreamRunner {
-	fn := (*Events[T])(src).Send
+	fn := (*Events[T])(src).Run
 	if fn == nil {
 		return nil
 	}
 	r := &eventsRun[T]{a: a, ctx: ctx, fn: fn, done: done}
 	r.s.Reset(enc)
+	_, r.s.Text = any((*T)(nil)).(*string) // an Events[string] sends its text, not its JSON
 	r.s.Queue, r.s.KeepAlive, r.s.Clock, r.s.Log = a.limits.SendQueue, a.limits.HeartbeatInterval, a.clk, a.log
 	return r
 }
@@ -295,9 +335,10 @@ func (p *outPlan) writeStream(a *App, ex *engine.Exchange, src unsafe.Pointer, c
 		a.internalError(ex, err)
 	}
 	var run engine.StreamRunner
+	ctype := "text/event-stream"
 	if sse {
 		if run = p.events.newRun(a, ctx, src, p.enc, done); run == nil {
-			fail(refusalf("an Events has no Send"))
+			fail(refusalf("an Events has no Run"))
 			return
 		}
 	} else {
@@ -315,6 +356,15 @@ func (p *outPlan) writeStream(a *App, ex *engine.Exchange, src unsafe.Pointer, c
 			fail(refusalf("a Stream has status %d; it must be a status that has a body, 200 to 599 except 204 and 304", status))
 			return
 		}
+		ctype = *(*string)(unsafe.Add(src, p.ctOff))
+		if !validContentType(ctype) {
+			fail(refusalf("%s: a Stream has the content type %q, which is not type/subtype: set ContentType, as ContentType: \"application/x-ndjson\"", p.route, ctype))
+			return
+		}
+		if hasHeader(*(*Header)(unsafe.Add(src, p.hdrOff)), "Content-Type") {
+			fail(refusalf("%s: a Stream has a Content-Type in its Header: ContentType is the one place for it, as ContentType: %q", p.route, ctype))
+			return
+		}
 	}
 	r := ex.Respond(status)
 	needType := true
@@ -326,11 +376,7 @@ func (p *outPlan) writeStream(a *App, ex *engine.Exchange, src unsafe.Pointer, c
 		writeAttachment(r, *(*Header)(unsafe.Add(src, p.hdrOff)), *(*string)(unsafe.Add(src, p.attOff)))
 	}
 	if needType {
-		if sse {
-			r.Header("Content-Type", "text/event-stream")
-		} else {
-			r.Header("Content-Type", "application/octet-stream")
-		}
+		r.Header("Content-Type", ctype)
 	}
 	if sse && !hasHeader(*(*Header)(unsafe.Add(src, p.hdrOff)), "Cache-Control") {
 		r.Header("Cache-Control", "no-cache")

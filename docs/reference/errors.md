@@ -24,7 +24,7 @@ An entry has `location` and `message`, and may have `rule`, a machine-readable c
 
 Every other error answer (404, 405 with `Allow`, 413, 415, 431, 500, 503 and the status of a `StatusError`) has `title`, `status`, and `detail` when there is a message, and `request_id` as the last member when a middleware set one ([`RequestID`](./middleware.md#requestid)). At most 20 errors are listed, with `"truncated": true` when there were more, and a message never echoes more than 64 bytes of the client's value. Decoding does not stop at the first error; a syntax error in a JSON body is the one that ends it. The two exceptions to 400 are about the request's form: a body the route does not accept is a 415 and a request over a limit is a 413 or a 431.
 
-A handler's error is found through the whole chain (a `*StatusError`, or an error type with an `HTTPError` method, [`HasStatus`](#hasstatus)), so `fmt.Errorf("load user: %w", bites.NotFound("no such user"))` is a 404 and the outer text never reaches the client ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)). Then the functions given to [`Options.ErrorMapper`](#optionserrormapper) are asked, for an error of a type the application does not own. Any error still without a status is a 500 with no message in the body, logged with the request. When the client disconnected, nothing is written and nothing is logged as an error. A `Timeout` answers 503 whatever the handler returned ([middleware](./middleware.md#timeout)). The framework maps no driver's errors: turning `sql.ErrNoRows` into a 404 is a line of the application's.
+A handler's error is found through the whole chain (a `*StatusError`, or an error type with an `HTTPError` method, [`HasStatus`](#hasstatus)), so `fmt.Errorf("load user: %w", bites.NotFound("no user with id %d", id))` is a 404 and the outer text never reaches the client ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)). Then the functions given to [`Options.ErrorMapper`](#optionserrormapper) are asked, for an error of a type the application does not own. Any error still without a status is a 500 with no message in the body, logged with the request. When the client disconnected, nothing is written and nothing is logged as an error. A `Timeout` answers 503 whatever the handler returned ([middleware](./middleware.md#timeout)). The framework maps no driver's errors: turning `sql.ErrNoRows` into a 404 is a line of the application's.
 
 <!-- compiles: decls -->
 
@@ -45,7 +45,7 @@ type GetUser struct {
 func getUserName(ctx context.Context, in GetUser) (bites.Text, error) {
 	name, err := findUser(in.ID)
 	if errors.Is(err, errNoRows) {
-		return bites.Text{}, fmt.Errorf("find user %d: %w", in.ID, bites.NotFound("no such user").With("code", "user_not_found"))
+		return bites.Text{}, fmt.Errorf("find user %d: %w", in.ID, bites.NotFound("no user with id %d", in.ID).WithCode("user_not_found"))
 	}
 	if err != nil {
 		return bites.Text{}, err
@@ -80,13 +80,23 @@ func (e *StatusError) Error() string
 
 Error returns `Message`, or the status and its text (`404 Not Found`) when the message is empty.
 
-### `StatusError.With`
+### `StatusError.WithCode`
 
 ```go
-func (e *StatusError) With(name string, value any) *StatusError
+func (e *StatusError) WithCode(code string) *StatusError
 ```
 
-With returns a copy that also carries one problem+json member, such as a machine-readable code. The value is written by the response codec, so a struct in it has its wire names and an `Opt` is left out when empty, as in any answer; a type the codec refuses is written by `encoding/json/v2`. The members `title`, `status`, `detail` and `request_id` belong to the framework: one of those names is left out and logged at `WARN`. The extra members are written in name order, so the answer is the same bytes every time. The receiver is not changed. The API document does not know a member given here: data a client reads is given with [`WithMembers`](#withmembers) and stated with [`ErrorStatus`](./openapi.md#errorstatus). Decision: [ADR 0088](../adr/0088-an-error-that-carries-data-states-its-type-with-error-status-and-sends-it-with-members.md).
+WithCode returns a copy that also carries a machine-readable code, written as the problem+json member `code`: the string a client branches on, where `Message` is the text a person reads. Give it a stable snake_case name that says what happened, not a number. It comes after `detail` (and after the members of [`WithMembers`](#withmembers)), and before `request_id`. Every route's problem schema in the API document states the member. An empty code sends none, a second call replaces the first, and the receiver is not changed. A type given to `WithMembers` that has a field written as `code` loses to this method: the code of the type is left in the answer, `WithCode`'s is left out, and the clash is logged at `WARN`. The members `title`, `status`, `detail` and `request_id` were never open to an application; a member of any other name is a field of a struct given to [`WithMembers`](#withmembers) and stated with [`ErrorStatus`](./openapi.md#errorstatus), which is how the document knows it. Decision: [ADR 0088](../adr/0088-an-error-that-carries-data-states-its-type-with-error-status-and-sends-it-with-members.md).
+
+<!-- compiles: body -->
+
+```go
+app.Public().Post("/orders/{id}/pay", func(ctx context.Context, in struct {
+	ID int64 `path:"id"`
+}) (bites.NoContent, error) {
+	return bites.NoContent{}, bites.Conflict("order %d is already paid", in.ID).WithCode("order_paid")
+}, bites.ErrorStatuses(409))
+```
 
 ### `WithMembers`
 
@@ -94,7 +104,7 @@ With returns a copy that also carries one problem+json member, such as a machine
 func WithMembers[T any](e *StatusError, members T) *StatusError
 ```
 
-WithMembers returns a copy that also carries the fields of `members`, a struct, as problem+json members, written by the response codec: wire names by the app's naming policy, an empty `Opt` left out. They come after `detail` and the members given with `With`, and before `request_id`. The route states the same type to the API document with [`ErrorStatus[T]`](./openapi.md#errorstatus), which refuses a field whose wire name is one of the problem's own (`type`, `title`, `status`, `detail`, `instance`, `errors`, `truncated`, `request_id`) at Registration. An error carries one `T`: a second call replaces the first. A member given with `With` under a name `T` has is left out and logged. Members of a type no route states for that status are sent and logged at `WARN`, naming the option to give; a value that is not a struct, or that the codec cannot write, is left out and logged at `ERROR`. The receiver is not changed. Allocations: none on a success; an error with members costs one more than one without. Decision: [ADR 0088](../adr/0088-an-error-that-carries-data-states-its-type-with-error-status-and-sends-it-with-members.md).
+WithMembers returns a copy that also carries the fields of `members`, a struct, as problem+json members, written by the response codec: wire names by the app's naming policy, an empty `Opt` left out. They come after `detail`, then the `code` of [`WithCode`](#statuserrorwithcode), and before `request_id`. The route states the same type to the API document with [`ErrorStatus[T]`](./openapi.md#errorstatus), which refuses a field whose wire name is one of the problem's own (`type`, `title`, `status`, `detail`, `instance`, `errors`, `truncated`, `request_id`) at Registration. An error carries one `T`: a second call replaces the first. Members of a type no route states for that status are sent and logged at `WARN`, naming the option to give; a value that is not a struct, or that the codec cannot write, is left out and logged at `ERROR`. The receiver is not changed. Allocations: none on a success; an error with members costs one more than one without. Decision: [ADR 0088](../adr/0088-an-error-that-carries-data-states-its-type-with-error-status-and-sends-it-with-members.md).
 
 <!-- compiles: decls -->
 
@@ -131,7 +141,15 @@ type HasStatus interface {
 }
 ```
 
-HasStatus is implemented by an application's own error type to say which HTTP answer it is, so a handler returns it, wrapped or not, without converting it at each return: `func (e *NotFoundError) HTTPError() *bites.StatusError { return bites.NotFound(e.What + " does not exist") }`. It is found by the same walk of the error chain as a [`StatusError`](#statuserror) (through `Unwrap` and through the branches of an `errors.Join`), and the nearer of the two wins: an application error wrapping a `StatusError` answers as itself, and a `StatusError` wrapping the application's error answers as the status error. The method returns the whole answer, so it may carry members ([`With`](#statuserrorwith), [`WithMembers`](#withmembers)) and headers ([`WithHeader`](#statuserrorwithheader)) as a `StatusError` returned by a handler does. Build the value with [`NewError`](#newerror) or a named constructor. A nil return means the error has no answer of its own, and the walk goes on to the error it wraps. The answer's `detail` is the message of the returned value; the text of the errors that wrap it, and the error's own `Error()`, never reach the client. A status below 400 or above 599 is answered as a 500 and logged, as for `NewError`. A `Verify` function given to the auth Providers may return one, and a 401 gets its `WWW-Authenticate` challenge like a `StatusError`'s. The framework still maps no driver's errors: the application implements the method on its own type, or maps a type it does not own with [`Options.ErrorMapper`](#optionserrormapper).
+HasStatus is implemented by an application's own error type to say which HTTP answer it is, so a handler returns it, wrapped or not, without converting it at each return: `func (e *NotFoundError) HTTPError() *bites.StatusError { return bites.NotFound("%s does not exist", e.What) }`. It is found by the same walk of the error chain as a [`StatusError`](#statuserror) (through `Unwrap` and through the branches of an `errors.Join`), and the nearer of the two wins: an application error wrapping a `StatusError` answers as itself, and a `StatusError` wrapping the application's error answers as the status error. The method returns the whole answer, so it may carry a code ([`WithCode`](#statuserrorwithcode)), members ([`WithMembers`](#withmembers)) and headers ([`WithHeader`](#statuserrorwithheader)) as a `StatusError` returned by a handler does. Build the value with [`NewError`](#newerror) or a named constructor. A nil return means the error has no answer of its own, and the walk goes on to the error it wraps. The answer's `detail` is the message of the returned value; the text of the errors that wrap it, and the error's own `Error()`, never reach the client. A status below 400 or above 599 is answered as a 500 and logged, as for `NewError`. A `Verify` function given to the auth Providers may return one, and a 401 gets its `WWW-Authenticate` challenge like a `StatusError`'s. The framework still maps no driver's errors: the application implements the method on its own type, or maps a type it does not own with [`Options.ErrorMapper`](#optionserrormapper).
+
+### `RegistrationErrors.Unwrap`
+
+```go
+func (e RegistrationErrors) Unwrap() []error
+```
+
+Unwrap returns each mistake [`Check`](./app.md#appcheck) found as an error of its own, so `errors.As(err, &re)` with a `var re *bites.RegistrationError` reaches the first one, and a test that wants one mistake by its text reads it without parsing the list. The list itself is [`RegistrationErrors`](./app.md#registrationerrors), whose `Error` numbers each mistake (`1. GET /a/{id}: ...`) after the line `bites: N mistakes in the registration:`.
 
 ### `Options.ErrorMapper`
 
@@ -148,7 +166,7 @@ bites.Options{ErrorMapper: func(err error) *bites.StatusError {
 	case errors.Is(err, pgx.ErrNoRows):
 		return bites.NotFound("no such record")
 	case errors.As(err, &pg) && pg.Code == "23505":
-		return bites.Conflict("already exists").With("code", "duplicate")
+		return bites.Conflict("already exists").WithCode("duplicate")
 	case errors.As(err, &pg) && (pg.Code == "23503" || pg.Code == "23514"):
 		return bites.UnprocessableEntity("the record breaks a rule")
 	}
@@ -156,7 +174,7 @@ bites.Options{ErrorMapper: func(err error) *bites.StatusError {
 }}
 ```
 
-It is asked only when the error's chain has no `*StatusError` and no [`HasStatus`](#hasstatus), so an answer the application's own types give always wins, and it is asked for every error that is answered: a handler's, a Provider's (a `Verify` function's included), a middleware's, a stream's and a WebSocket upgrade's. It is not asked when the client has left. The answer is exactly a `StatusError`'s: the message is the `detail` and an empty one leaves it out, `With` members and `WithHeader` headers are sent, and the message of a 5xx is sent as written, so write one the client may read. A mapped 401 gets no `WWW-Authenticate` unless the mapper adds it with `WithHeader`.
+It is asked only when the error's chain has no `*StatusError` and no [`HasStatus`](#hasstatus), so an answer the application's own types give always wins, and it is asked for every error that is answered: a handler's, a Provider's (a `Verify` function's included), a middleware's, a stream's and a WebSocket upgrade's. It is not asked when the client has left. The answer is exactly a `StatusError`'s: the message is the `detail` and an empty one leaves it out, the code of `WithCode`, the members of `WithMembers` and `WithHeader` headers are sent, and the message of a 5xx is sent as written, so write one the client may read. A mapped 401 gets no `WWW-Authenticate` unless the mapper adds it with `WithHeader`.
 
 Logging: a mapped 4xx is not logged, as a `StatusError` returned by a handler is not. A mapped 5xx is logged at Error with the original error, the status, the method and the path, because the mapper's message hides the reason. A status below 400 or above 599 is a 500 and is logged with the error, as for `NewError`. A function that panics is recovered: the panic and the original error are logged, the error is answered as unmapped (a 500 with no message).
 
@@ -167,15 +185,15 @@ Cost: none on a success, which stays at 2 allocations for a typed JSON request. 
 ### `NewError`
 
 ```go
-func NewError(status int, message string) *StatusError
+func NewError(status int, format string, args ...any) *StatusError
 ```
 
-NewError returns a StatusError for `status`, which should be 400 or above; any other status is answered as a 500 and logged. Use it for a status that has no named constructor (423, 451); the named ones below cover the rest. State an answer with a constructor and not with a `&StatusError{...}` literal. The problem's `title` is the status's registered reason phrase (`NewError(423, "...")` is `Locked`), or `Status N` for a status IANA registers no phrase for.
+NewError returns a StatusError for `status`, which should be 400 or above; any other status is answered as a 500 and logged. The message is `format` formatted with `args` as `fmt.Sprintf` does, and the client reads it as the `detail`; with no `args` it is `format` as written, so a message from data that holds a percent sign needs no doubling. `go vet` checks every constructor on this page as it checks `fmt.Errorf`: a verb with no argument, or an argument no verb takes, is reported. Use it for a status that has no named constructor (423, 451); the named ones below cover the rest. State an answer with a constructor and not with a `&StatusError{...}` literal. The problem's `title` is the status's registered reason phrase (`NewError(423, "...")` is `Locked`), or `Status N` for a status IANA registers no phrase for.
 
 ### `BadRequest`
 
 ```go
-func BadRequest(message string) *StatusError
+func BadRequest(format string, args ...any) *StatusError
 ```
 
 BadRequest is a 400 for a mistake the Input's types could not catch. Its answer has the second shape (`detail`), not the list of the decoding 400.
@@ -183,15 +201,15 @@ BadRequest is a 400 for a mistake the Input's types could not catch. Its answer 
 ### `Unauthorized`
 
 ```go
-func Unauthorized(message string) *StatusError
+func Unauthorized(format string, args ...any) *StatusError
 ```
 
-Unauthorized is a 401. It is what a Provider that authenticates returns ([providers](./providers.md#provide)).
+Unauthorized is a 401. It is what a Provider that authenticates returns ([providers](./providers.md#appprovide)).
 
 ### `Forbidden`
 
 ```go
-func Forbidden(message string) *StatusError
+func Forbidden(format string, args ...any) *StatusError
 ```
 
 Forbidden is a 403.
@@ -199,15 +217,15 @@ Forbidden is a 403.
 ### `NotFound`
 
 ```go
-func NotFound(message string) *StatusError
+func NotFound(format string, args ...any) *StatusError
 ```
 
-NotFound is a 404.
+NotFound is a 404. The message is the `detail` the client reads, so the line that finds nothing says which one: `return Note{}, bites.NotFound("no note with id %d", in.ID)`.
 
 ### `Gone`
 
 ```go
-func Gone(message string) *StatusError
+func Gone(format string, args ...any) *StatusError
 ```
 
 Gone is a 410: the resource was here and is not any more, and will not come back at this address. Use it for a one-time or expiring link that was used up or ran out (an invitation, a password reset, a magic link, a download link), so a client stops retrying and asks for a new one. Use [`NotFound`](#notfound) when the address may simply be wrong, or the resource may never have existed.
@@ -215,7 +233,7 @@ Gone is a 410: the resource was here and is not any more, and will not come back
 ### `Conflict`
 
 ```go
-func Conflict(message string) *StatusError
+func Conflict(format string, args ...any) *StatusError
 ```
 
 Conflict is a 409.
@@ -223,7 +241,7 @@ Conflict is a 409.
 ### `PreconditionFailed`
 
 ```go
-func PreconditionFailed(message string) *StatusError
+func PreconditionFailed(format string, args ...any) *StatusError
 ```
 
 PreconditionFailed is a 412: a condition the request sent, such as `If-Match` with the version the client last read, does not hold for the resource now (RFC 9110 section 15.5.13). A handler that compares the version itself returns it, so the client reads the resource again instead of overwriting a change it has not seen. [`File`](./responses.md#file) answers 412 by itself for its own validators.
@@ -246,7 +264,7 @@ app.Public().Put("/rooms/{id}", func(ctx context.Context, in struct {
 ### `PreconditionRequired`
 
 ```go
-func PreconditionRequired(message string) *StatusError
+func PreconditionRequired(format string, args ...any) *StatusError
 ```
 
 PreconditionRequired is a 428: the route changes a resource only when the request says which version it read, and this one sent no `If-Match` (RFC 6585 section 3). Return it when the header is missing, and [`PreconditionFailed`](#preconditionfailed) when it names an old version; the message says what to send. A required `Header` field would answer a missing `If-Match` with a 400 naming `header.If-Match`, which does not say which value to send, so an `Opt` field and this constructor are the way to say it.
@@ -273,7 +291,7 @@ app.Public().Put("/notes/{id}", func(ctx context.Context, in struct {
 ### `UnprocessableEntity`
 
 ```go
-func UnprocessableEntity(message string) *StatusError
+func UnprocessableEntity(format string, args ...any) *StatusError
 ```
 
 UnprocessableEntity is a 422, for an application that wants it; the framework itself answers every input mistake with 400.
@@ -281,15 +299,15 @@ UnprocessableEntity is a 422, for an application that wants it; the framework it
 ### `TooManyRequests`
 
 ```go
-func TooManyRequests(message string) *StatusError
+func TooManyRequests(format string, args ...any) *StatusError
 ```
 
-TooManyRequests is a 429. To send `Retry-After`, answer from a middleware with `Problem` and `SetHeader` ([middleware](./middleware.md#problem)).
+TooManyRequests is a 429. To send `Retry-After`, add it with [`WithHeader`](#statuserrorwithheader): `bites.TooManyRequests("slow down").WithHeader("Retry-After", "30")`.
 
 ### `ServiceUnavailable`
 
 ```go
-func ServiceUnavailable(message string) *StatusError
+func ServiceUnavailable(format string, args ...any) *StatusError
 ```
 
 ServiceUnavailable is a 503.
@@ -297,7 +315,7 @@ ServiceUnavailable is a 503.
 ### `MethodNotAllowed`
 
 ```go
-func MethodNotAllowed(message string) *StatusError
+func MethodNotAllowed(format string, args ...any) *StatusError
 ```
 
 MethodNotAllowed is a 405, for a handler that decides by the resource's state that the method does not apply to it. A path with no route for the method is answered by the framework, with `Allow`.
@@ -305,7 +323,7 @@ MethodNotAllowed is a 405, for a handler that decides by the resource's state th
 ### `RequestTimeout`
 
 ```go
-func RequestTimeout(message string) *StatusError
+func RequestTimeout(format string, args ...any) *StatusError
 ```
 
 RequestTimeout is a 408: the client took too long to send what the handler waited for.
@@ -313,7 +331,7 @@ RequestTimeout is a 408: the client took too long to send what the handler waite
 ### `PayloadTooLarge`
 
 ```go
-func PayloadTooLarge(message string) *StatusError
+func PayloadTooLarge(format string, args ...any) *StatusError
 ```
 
 PayloadTooLarge is a 413, for a size the handler checks after decoding (a decoded image, a count). The framework answers a body over its limit itself.
@@ -321,7 +339,7 @@ PayloadTooLarge is a 413, for a size the handler checks after decoding (a decode
 ### `UnsupportedMediaType`
 
 ```go
-func UnsupportedMediaType(message string) *StatusError
+func UnsupportedMediaType(format string, args ...any) *StatusError
 ```
 
 UnsupportedMediaType is a 415, for a content the handler checks after decoding. The framework answers a `Content-Type` the route does not take itself.
@@ -329,7 +347,7 @@ UnsupportedMediaType is a 415, for a content the handler checks after decoding. 
 ### `InternalServerError`
 
 ```go
-func InternalServerError(message string) *StatusError
+func InternalServerError(format string, args ...any) *StatusError
 ```
 
 InternalServerError is a 500 whose message the client reads, as written. An error that is not a `StatusError` is a 500 with no message, which is almost always what you want.
@@ -337,7 +355,7 @@ InternalServerError is a 500 whose message the client reads, as written. An erro
 ### `NotImplemented`
 
 ```go
-func NotImplemented(message string) *StatusError
+func NotImplemented(format string, args ...any) *StatusError
 ```
 
 NotImplemented is a 501: the route is declared and the application does not do this yet.
@@ -345,7 +363,7 @@ NotImplemented is a 501: the route is declared and the application does not do t
 ### `BadGateway`
 
 ```go
-func BadGateway(message string) *StatusError
+func BadGateway(format string, args ...any) *StatusError
 ```
 
 BadGateway is a 502: a service this one called answered with something unusable.
@@ -353,7 +371,7 @@ BadGateway is a 502: a service this one called answered with something unusable.
 ### `GatewayTimeout`
 
 ```go
-func GatewayTimeout(message string) *StatusError
+func GatewayTimeout(format string, args ...any) *StatusError
 ```
 
 GatewayTimeout is a 504: a service this one called did not answer in time.

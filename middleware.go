@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nevindra/bites/internal/engine"
+	"github.com/nevindra/bites/internal/reqctx"
 	"github.com/nevindra/bites/internal/router"
 	"github.com/nevindra/bites/internal/wire"
 )
@@ -229,7 +230,11 @@ func (r Request) AppendLogAttrs(dst []slog.Attr) []slog.Attr {
 	if !r.live() {
 		return dst
 	}
-	return append(dst, r.run.attrs...)
+	dst = append(dst, r.run.attrs...)
+	if rc := r.run.rc; rc != nil {
+		dst = rc.AppendLogAttrs(dst)
+	}
+	return dst
 }
 
 func (r Request) live() bool { return r.run != nil && r.run.gen.Load() == r.gen }
@@ -264,7 +269,7 @@ type headerPair struct{ name, value string }
 //
 // A header the handler itself set (a wrapper's Header, Location, Set-Cookie) is not visible here
 // and cannot be replaced; a middleware can add headers and change the status. To replace more,
-// return a fresh Response (NewResponse, Problem), and the inner answer is dropped. A Response
+// return a fresh Response (NewResponse) or an error, and the inner answer is dropped. A Response
 // used after its request has been answered has no headers and ignores AddHeader.
 type Response struct {
 	status int32
@@ -283,9 +288,10 @@ type Response struct {
 // next. The status must be 100 to 599; any other is answered as a 500 and logged.
 func NewResponse(status int) Response { return Response{kind: kindFresh, status: int32(status)} }
 
-// Problem returns a fresh problem+json Response with detail (ADR 0012), carrying the request id
-// like every other error answer. It is how a middleware refuses a request without an error value.
-func Problem(status int, detail string) Response {
+// problemResponse is a fresh problem+json Response with detail (ADR 0012), carrying the request id
+// like every other error answer. A first-party middleware that answers a status of its own
+// builds it; a middleware of the application's returns an error instead (ADR 0022).
+func problemResponse(status int, detail string) Response {
 	return Response{kind: kindProblem, status: int32(status), text: detail, ctype: problemType}
 }
 
@@ -435,6 +441,7 @@ type chainRun struct {
 	req   Request
 	hdr   []headerPair // the headers middleware added to the answers of this request, see Response
 	attrs []slog.Attr  // AddLogAttrs, in the order they were added
+	rc    *reqctx.Ctx  // the request's context, which holds what AddLogAttrs(ctx, ...) kept, read at End
 	err   error        // the last error answered (NoteError), told to Observers at End
 	reqID string       // SetRequestID, kept until End (the engine clears its own once the answer is built)
 
@@ -459,7 +466,7 @@ func newRun(a *App) func() any {
 // release ends the run: Next and Request values made for it stop working.
 func (r *chainRun) release() {
 	r.gen.Add(1)
-	r.ex, r.rt, r.req, r.reqID, r.err = nil, nil, Request{}, "", nil
+	r.ex, r.rt, r.req, r.reqID, r.err, r.rc = nil, nil, Request{}, "", nil, nil
 	clear(r.ctxs)
 	r.ctxs = r.ctxs[:0]
 	clear(r.ps.Values[:r.ps.N])
@@ -510,6 +517,7 @@ func (a *App) serveChain(ex *engine.Exchange, rt *route, ps *router.Params) {
 	r.buildRequest()
 	rc := ex.Context()
 	rc.SetRequest(&a.info, rt.originFor(r.req.method))
+	r.rc = rc
 	var ctx context.Context = rc
 	if observed {
 		ctx = r.observe(ctx)

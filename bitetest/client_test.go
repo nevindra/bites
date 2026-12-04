@@ -89,35 +89,29 @@ type echo struct{ Body []byte }
 // clientApp is an app with a session, a user the session names, a policy that needs the user, and
 // routes that set cookies and redirect.
 func clientApp(clk bites.Clock, key byte, store bites.SessionStore) (*bites.App, *bites.Sessions[login]) {
-	sessions := bites.NewSessions[login](bites.SessionOptions{Keys: [][]byte{bytes.Repeat([]byte{key}, 32)}, Store: store, MaxAge: time.Hour})
 	app := bites.New(bites.Options{Clock: clk})
-	app.Provide(sessions.Load)
-	app.Provide(func(_ context.Context, _ bites.Request, d struct{ Session bites.Session[login] }) (who, error) {
-		if d.Session.IsNew() {
-			return who{}, bites.Unauthorized("sign in first")
-		}
-		return who{ID: d.Session.Value.UserID}, nil
-	})
-	app.Provide(func(_ context.Context, req bites.Request, _ struct{}) (seen, error) {
+	sessions := bites.NewSessions[login](app, bites.SessionOptions{Keys: []bites.Key{bites.Key(bytes.Repeat([]byte{key}, 32))}, Store: store, MaxAge: time.Hour})
+	app.Provide(func(_ context.Context, l login) (who, error) { return who{ID: l.UserID}, nil })
+	app.Provide(func(_ context.Context, req bites.Request) (seen, error) {
 		return seen{Cookie: req.Header("Cookie")}, nil
 	})
-	signedIn := bites.Allow(func(context.Context, bites.Request, struct{ W who }) error { return nil })
-	onlyUserOne := bites.Allow(func(_ context.Context, _ bites.Request, d struct{ W who }) error {
+	signedIn := bites.Allow(func(context.Context, struct{ W who }) error { return nil })
+	onlyUserOne := bites.Allow(func(_ context.Context, d struct{ W who }) error {
 		if d.W.ID != 1 {
 			return bites.Forbidden("only user 1")
 		}
 		return nil
 	})
 
-	app.Public().Post("/sign-in", func(ctx context.Context, in signIn) (bites.OK[who], error) {
-		c, err := in.Session.Renew(ctx, login{UserID: in.Body.ID})
-		return bites.OK[who]{Body: who{ID: in.Body.ID}, Cookies: []bites.SetCookie{c}}, err
+	app.Public().Post("/sign-in", func(_ context.Context, in signIn) (who, error) {
+		in.Session.Set(login{UserID: in.Body.ID})
+		return who{ID: in.Body.ID}, nil
 	})
 	app.Require(signedIn).Get("/me", func(_ context.Context, in struct{ W who }) (who, error) { return in.W, nil })
 	app.Require(signedIn, onlyUserOne).Get("/admin", func(_ context.Context, in struct{ W who }) (who, error) { return in.W, nil })
-	app.Require(signedIn).Post("/sign-out", func(ctx context.Context, in signOut) (bites.NoContent, error) {
-		c, err := in.Session.Clear(ctx)
-		return bites.NoContent{Cookies: []bites.SetCookie{c}}, err
+	app.Require(signedIn).Post("/sign-out", func(_ context.Context, in signOut) (bites.NoContent, error) {
+		in.Session.Clear()
+		return bites.NoContent{}, nil
 	})
 
 	app.Public().Get("/seen", func(_ context.Context, in struct{ S seen }) (bites.Text, error) {

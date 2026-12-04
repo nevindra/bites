@@ -32,7 +32,7 @@ func slow(ctx context.Context, in struct{}) (User, error) {
 func newApp(opts ...bites.Options) *bites.App {
 	app := bites.New(opts...)
 	app.Public().Get("/users/{id}", getUser)
-	app.Public().Get("/slow", slow, bites.Use(bites.Timeout(2*time.Second)))
+	app.Public().Get("/slow", slow, bites.Timeout(2*time.Second))
 	return app
 }
 ```
@@ -167,18 +167,11 @@ type Login struct{ UserID int64 }
 
 type User struct{ ID int64 }
 
-var sessions = bites.NewSessions[Login](bites.SessionOptions{Keys: [][]byte{bytes.Repeat([]byte{7}, 32)}})
-
-func newApp() *bites.App {
-	app := bites.New()
-	app.Provide(sessions.Load)
-	app.Provide(func(_ context.Context, _ bites.Request, d struct{ Session bites.Session[Login] }) (User, error) {
-		if d.Session.IsNew() {
-			return User{}, bites.Unauthorized("sign in first")
-		}
-		return User{ID: d.Session.Value.UserID}, nil
-	})
-	adminOnly := bites.Allow(func(_ context.Context, _ bites.Request, d struct{ User User }) error {
+func newApp() (*bites.App, *bites.Sessions[Login]) {
+	app := bites.New(bites.Options{})
+	sessions := bites.NewSessions[Login](app, bites.SessionOptions{Keys: []bites.Key{bites.Key(bytes.Repeat([]byte{7}, 32))}})
+	app.Provide(func(_ context.Context, login Login) (User, error) { return User{ID: login.UserID}, nil })
+	adminOnly := bites.Allow(func(_ context.Context, d struct{ User User }) error {
 		if d.User.ID != 1 {
 			return bites.Forbidden("admins only")
 		}
@@ -188,11 +181,12 @@ func newApp() *bites.App {
 	app.Public().Get("/old", func(context.Context, struct{}) (bites.Redirect, error) {
 		return bites.Redirect{Location: "/admin"}, nil
 	})
-	return app
+	return app, sessions
 }
 
 func TestOnlyTheAdminReachesTheAdminPage(t *testing.T) {
-	srv := bitetest.Start(t, newApp())
+	app, sessions := newApp()
+	srv := bitetest.Start(t, app)
 	admin := bitetest.ActingAs(srv, sessions, Login{UserID: 1})
 	member := bitetest.ActingAs(srv, sessions, Login{UserID: 2})
 
@@ -208,7 +202,8 @@ func TestOnlyTheAdminReachesTheAdminPage(t *testing.T) {
 }
 
 func TestAFollowedRedirectKeepsTheSession(t *testing.T) {
-	srv := bitetest.Start(t, newApp())
+	app, sessions := newApp()
+	srv := bitetest.Start(t, app)
 	admin := bitetest.ActingAs(srv, sessions, Login{UserID: 1})
 
 	r := admin.Do(bitetest.Request{Method: "GET", Target: "/old", Follow: true})
@@ -219,7 +214,7 @@ func TestAFollowedRedirectKeepsTheSession(t *testing.T) {
 }
 ```
 
-`ActingAs` does not skip the sign-in's checks by turning a Policy off, and the framework has no such switch: it saves the session the sign-in handler would save, with the app's own keys and `SessionStore`, and sends its cookie. Give it the `Sessions` the app loads (the generated `-auth` application makes them in one function, `newSessions`, for `main` and the tests alike), or one made with the same `Keys`, `Cookie` name and `Store`; with others the cookie does not open and the Client is a signed-out browser. The value is what the sign-in handler saves, and what a Provider looks up from it (the user's row) must exist. A test of the sign-in itself still sends it, through `Client.Do`, and the Client keeps the cookie the answer sets.
+`ActingAs` does not skip the sign-in's checks by turning a Policy off, and the framework has no such switch: it saves the session the sign-in handler would save, with the app's own keys and `SessionStore`, and sends its cookie. Give it the `Sessions` that `NewSessions` returned for the app (the generated `-auth` application keeps them on its `Auth`, and its tests make a second pair from the same `Deps` on an app of their own), or ones made with the same `Keys`, `Cookie` name and `Store`; with others the cookie does not open and the Client is a signed-out browser. The value is what the sign-in handler saves, and what a Provider looks up from it (the user's row) must exist. A test of the sign-in itself still sends it, through `Client.Do`, and the Client keeps the cookie the answer sets.
 
 A Client keeps and sends cookies by a browser's rules, judged on the app's `Clock`: advance the `Clock` past a session's `MaxAge` and the next request is signed out. `Client.Cookies()` and `Client.Cookie(name)` read what it holds, for a test that the app set or deleted a cookie. A `Cookie` of a Request's own `Header` is sent as given and the jar adds the other names; `Client.Header` is sent with every request, which is where a test of an app behind [`bites.CSRF`](../reference/security.md#csrf) puts the `Sec-Fetch-Site: same-origin` a page's own fetch sends. A `Set-Cookie` a browser would refuse fails the test with the reason, as in a browser it is dropped without a word.
 
@@ -302,9 +297,9 @@ func TestAWebSocketEchoesAMessageAndAnswersAClose(t *testing.T) {
 	clk := bitetest.NewClock()
 	app := bites.New(bites.Options{Clock: clk})
 	app.Public()
-	app.Public().WebSocket("/echo", func(ctx context.Context, in struct{}, s *bites.Socket[Echo]) (bites.Inbox[Echo, Echo], error) {
-		return bites.Inbox[Echo, Echo]{
-			OnMessage: func(ctx context.Context, s *bites.Socket[Echo], m Echo) error { return s.Send(m) },
+	app.Public().WebSocket("/echo", func(ctx context.Context, in struct{}, s *bites.Socket[Echo]) (bites.Inbox[Echo], error) {
+		return bites.Inbox[Echo]{
+			OnMessage: func(ctx context.Context, m Echo) error { return s.Send(m) },
 		}, nil
 	})
 	srv := bitetest.Start(t, app)
@@ -375,7 +370,7 @@ func TestOrderEvents(t *testing.T) {
 	app := bites.New()
 	app.Public()
 	app.Public().Get("/orders/{id}/events", func(_ context.Context, in struct{ ID int64 `path:"id"` }) (bites.Events[string], error) {
-		return bites.Events[string]{Send: func(ctx context.Context, e bites.EventSender[string]) error {
+		return bites.Events[string]{Run: func(ctx context.Context, e bites.EventSender[string]) error {
 			if err := e.Comment("ready"); err != nil { // the test waits for this before it publishes
 				return err
 			}
@@ -392,7 +387,7 @@ func TestOrderEvents(t *testing.T) {
 	events := srv.OpenEvents(bitetest.Request{Target: "/orders/7/events"})
 	events.Next() // the "ready" comment
 	updates <- "paid"
-	if ev := events.Next(); ev.Name != "status" || ev.Data != `"paid"` { // a string's data is its JSON
+	if ev := events.Next(); ev.Name != "status" || ev.Data != "paid" { // an Events[string] sends the string as written
 		t.Fatalf("%+v", ev)
 	}
 	close(updates)

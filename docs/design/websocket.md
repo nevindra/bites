@@ -11,10 +11,10 @@ A WebSocket is a route whose handler receives a typed Input and a `Socket` to se
 ```text
 GET upgrade --> Origin check (403) --> Providers, Input, Validate, middleware --> handler(ctx, in, *Socket[Out])
                                                                                         |
-                                                                                        v returns Inbox[Out, Msg]
+                                                                                        v returns Inbox[Msg]
                                                                              101 Switching Protocols
-   client frames --> engine read loop --> OnMessage(ctx, s, msg)   one at a time, in order
-                                          OnMalformed / OnClose(s, info)
+   client frames --> engine read loop --> OnMessage(ctx, msg)      one at a time, in order
+                                          OnMalformed / OnClose(info)
    Socket.Send --> queue (1 MiB, then 1008; app budget, then 1013) --> inline write or flusher
    realtime.Topics.Publish(key, v) --> Broker --> one frame shared by the key's sockets,
                                                   one event shared by its Events readers

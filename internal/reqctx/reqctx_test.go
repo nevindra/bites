@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -408,5 +409,30 @@ func BenchmarkNewDoneFinishCancelableParent(b *testing.B) {
 		c := New(parent, w)
 		_ = c.Done()
 		c.Finish()
+	}
+}
+
+func TestAttributesAddedToARequestsContextAreKeptInOrderAndOnlyWhenTheAppHasAnObserver(t *testing.T) {
+	c := New(context.Background(), nil)
+	c.AddLogAttrs([]slog.Attr{slog.Int("a", 1)}) // no app yet: nothing to carry them
+	if got := c.AppendLogAttrs(nil); len(got) != 0 || c.ext != nil {
+		t.Fatalf("a context with no app kept %v (ext made: %v)", got, c.ext != nil)
+	}
+	c.SetRequest(&App{Observed: false}, nil)
+	c.AddLogAttrs([]slog.Attr{slog.Int("a", 1)})
+	if c.ext != nil {
+		t.Fatal("an app with no Observer made the lazy part for an attribute nobody reads")
+	}
+	c.SetRequest(&App{Observed: true}, nil)
+	c.AddLogAttrs(nil)
+	if c.ext != nil {
+		t.Fatal("no attributes made the lazy part")
+	}
+	c.AddLogAttrs([]slog.Attr{slog.Int("a", 1)})
+	c.AddLogAttrs([]slog.Attr{slog.Int("b", 2), slog.Int("c", 3)})
+	dst := []slog.Attr{slog.Int("first", 0)}
+	got := c.AppendLogAttrs(dst)
+	if len(got) != 4 || got[0].Key != "first" || got[1].Key != "a" || got[2].Key != "b" || got[3].Key != "c" {
+		t.Fatalf("got %v", got)
 	}
 }

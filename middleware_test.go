@@ -188,7 +188,7 @@ func TestTheRequestIDIsInEveryProblemJSONAnswer(t *testing.T) {
 	}
 	boom := func(context.Context, GetUser) (User, error) { return User{}, errors.New("secret") }
 	gone := func(context.Context, GetUser) (User, error) {
-		return User{}, bites.NotFound("no such user").With("code", "u1")
+		return User{}, bites.NotFound("no such user").WithCode("u1")
 	}
 	srv := start(t, func(app *bites.App) {
 		app.Use(setID)
@@ -197,7 +197,7 @@ func TestTheRequestIDIsInEveryProblemJSONAnswer(t *testing.T) {
 		app.Public().Get("/gone/{id}", gone)
 		app.Public().Post("/body", func(context.Context, Body) (User, error) { return User{}, nil })
 		app.Public().Get("/mw", getUserMw(), bites.Use(bites.MiddlewareFunc(func(context.Context, bites.Request, bites.Next) (bites.Response, error) {
-			return bites.Problem(403, "not you"), nil
+			return bites.Response{}, bites.Forbidden("not you")
 		})))
 		app.Public().Get("/mwerr/{id}", getUser, bites.Use(bites.MiddlewareFunc(func(context.Context, bites.Request, bites.Next) (bites.Response, error) {
 			return bites.Response{}, bites.Unauthorized("sign in")
@@ -482,7 +482,7 @@ func permissions(table map[string]string, exempt map[string]bool, audit *trail) 
 		return bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			if req.Header("X-Perm") != perm {
 				audit.add(id + " denied")
-				return bites.Response{}, bites.Forbidden("missing " + perm)
+				return bites.Response{}, bites.Forbidden("missing %s", perm)
 			}
 			res := next.Call(ctx)
 			audit.add(fmt.Sprintf("%s %d", id, res.Status()))
@@ -736,7 +736,7 @@ func TestAGuardOnEveryRouteHandsTheUserItProvedToAProviderThroughTheContextItPas
 				return next.Call(context.WithValue(ctx, ctxAccountKey{}, ctxAccount{Name: name})), nil
 			}), nil
 		})
-		app.Provide(func(ctx context.Context, _ bites.Request, _ struct{}) (ctxAccount, error) {
+		app.Provide(func(ctx context.Context, _ struct{}) (ctxAccount, error) {
 			a, ok := ctx.Value(ctxAccountKey{}).(ctxAccount)
 			if !ok {
 				return ctxAccount{}, bites.Unauthorized("not signed in")

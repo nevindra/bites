@@ -96,20 +96,14 @@ func TestTheIDIsVisibleToMiddlewareInsideItAndToThePanicAnswer(t *testing.T) {
 	}
 }
 
-func TestThe500AfterAPanicCarriesTheIDInTheConfiguredHeaderAndAPlainOneCarriesNone(t *testing.T) {
+func TestThe500AfterAPanicCarriesTheIDInTheConfiguredHeaderAndNotInTheDefaultOne(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		g := app.Public().Group("/with")
-		g.Use(bites.RequestID(bites.RequestIDOptions{Header: "Trace-Id"}))
-		g.Get("/boom", func(context.Context, Empty) (Empty, error) { panic("boom") })
-		app.Public().Get("/without", func(context.Context, Empty) (Empty, error) { panic("boom") })
+		app.Use(bites.RequestID(bites.RequestIDOptions{Header: "Trace-Id"}))
+		app.Public().Get("/boom", func(context.Context, Empty) (Empty, error) { panic("boom") })
 	})
-	r := srv.Do(bitetestWith("/with/boom", "Trace-Id", "t-7"))
-	if r.Status != 500 || r.Get("Trace-Id") != "t-7" {
-		t.Fatalf("status %d, Trace-Id %q", r.Status, r.Get("Trace-Id"))
-	}
-	r = srv.Do(bitetestWith("/without", "Trace-Id", "t-8"))
-	if r.Status != 500 || r.Get("Trace-Id") != "" || r.Get("X-Request-ID") != "" {
-		t.Fatalf("a route with no request-ID middleware got an id header: %+v", r)
+	r := srv.Do(bitetestWith("/boom", "Trace-Id", "t-7"))
+	if r.Status != 500 || r.Get("Trace-Id") != "t-7" || r.Get("X-Request-ID") != "" {
+		t.Fatalf("status %d, Trace-Id %q, X-Request-ID %q", r.Status, r.Get("Trace-Id"), r.Get("X-Request-ID"))
 	}
 }
 

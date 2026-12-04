@@ -60,7 +60,7 @@ func (*Notes) Get(ctx context.Context, in GetNote) (Note, error) {
 
 func (n *Notes) Create(ctx context.Context, in CreateNote) (bites.Created[Note], error) {
 	note := Note{ID: 1, Title: in.Body.Title}
-	return bites.CreatedAt(n.show, note, func(in *GetNote) { in.ID = note.ID }), nil
+	return bites.Created[Note]{Body: note, Location: n.show.URL(GetNote{ID: note.ID})}, nil
 }
 
 func newApp() *bites.App {
@@ -73,7 +73,7 @@ func newApp() *bites.App {
 }
 ```
 
-`Get` returns a `Note`, which is answered as a 200 with the value as JSON. `Create` returns [`Created`](../reference/responses.md#created), a wrapper that makes the status 201 and sets the `Location` header ([ADR 0013](../adr/0013-other-statuses-are-wrapper-types.md)); [`CreatedAt`](../reference/responses.md#createdat) builds that URL from the `Route` that `Get` returned, so it is the route's own ([ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)). `Opt` says a field may be absent ([`Opt`](../reference/input.md#opt)), and a `validate:"min=1"` tag says a string must not be empty ([rule tags](../reference/input.md#rule-tags)). A plain field is required ([ADR 0041](../adr/0041-presence-is-a-type.md)).
+`Get` returns a `Note`, which is answered as a 200 with the value as JSON. `Create` returns [`Created`](../reference/responses.md#created), a wrapper that makes the status 201 and sets the `Location` header ([ADR 0013](../adr/0013-other-statuses-are-wrapper-types.md)); `Route.URL` builds that URL from the `Route` that `Get` returned, so it is the route's own ([ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)). `Opt` says a field may be absent ([`Opt`](../reference/input.md#opt)), and a `validate:"min=1"` tag says a string must not be empty ([rule tags](../reference/input.md#rule-tags)). A plain field is required ([ADR 0041](../adr/0041-presence-is-a-type.md)).
 
 The routes are added to a [`Router`](../reference/app.md#router), which comes only from [`App.Public`](../reference/policies.md#apppublic) or [`App.Require`](../reference/policies.md#apprequire), on an app made by [`New`](../reference/app.md#new). **Every route states who may call it by the Router it is on**: `app.Public()` says anyone may, and `app.Require(bites.Allow(fn))` gives the function that decides ([`Allow`](../reference/policies.md#allow)). The app has no `Get` of its own, so a route that states neither does not compile ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)). Keep the Router in a variable to add several routes to it; see [Policies](./policies.md) for signed-in users, admin groups and the rest, and [Routing](./routing.md) for patterns and groups. The handlers are method values of a struct, which is how a handler reaches a database: see [Handlers](./handlers.md#handlers-that-need-a-service).
 

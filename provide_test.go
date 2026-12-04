@@ -20,8 +20,8 @@ type (
 	Org     struct{ Slug string }
 )
 
-func sessionFromHeader(n *atomic.Int32) func(context.Context, bites.Request, struct{}) (Session, error) {
-	return func(_ context.Context, req bites.Request, _ struct{}) (Session, error) {
+func sessionFromHeader(n *atomic.Int32) func(context.Context, bites.Request) (Session, error) {
+	return func(_ context.Context, req bites.Request) (Session, error) {
 		if n != nil {
 			n.Add(1)
 		}
@@ -33,12 +33,15 @@ func sessionFromHeader(n *atomic.Int32) func(context.Context, bites.Request, str
 	}
 }
 
-func callerFromSession(_ context.Context, req bites.Request, deps struct{ Session Session }) (Caller, error) {
-	req.AddLogAttrs(slog.String("caller", "user-"+deps.Session.Token))
+func callerFromSession(_ context.Context, deps struct {
+	Req     bites.Request
+	Session Session
+}) (Caller, error) {
+	deps.Req.AddLogAttrs(slog.String("caller", "user-"+deps.Session.Token))
 	return Caller{Name: "user-" + deps.Session.Token}, nil
 }
 
-func orgFromSession(_ context.Context, _ bites.Request, deps struct{ S Session }) (Org, error) {
+func orgFromSession(_ context.Context, deps struct{ S Session }) (Org, error) {
 	return Org{Slug: "org-" + deps.S.Token}, nil
 }
 
@@ -142,7 +145,7 @@ func TestProvidersRunAfterTheGroupAndRouteMiddlewareAndBeforeTheHandler(t *testi
 		app.Use(tr.tag("app"))
 		g := app.Public().Group("/api")
 		g.Use(tr.tag("group"))
-		g.Provide(func(_ context.Context, _ bites.Request, _ struct{}) (Session, error) {
+		g.Provide(func(_ context.Context, _ struct{}) (Session, error) {
 			tr.add("session")
 			return Session{Token: "t"}, nil
 		})
@@ -163,7 +166,7 @@ func TestProvidersRunAfterTheGroupAndRouteMiddlewareAndBeforeTheHandler(t *testi
 func TestAProviderOfAGroupCoversItsRoutesAndNotTheRoutesOutsideIt(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
 		g := app.Public().Group("/in")
-		g.Provide(func(context.Context, bites.Request, struct{}) (Session, error) { return Session{Token: "g"}, nil })
+		g.Provide(func(context.Context, struct{}) (Session, error) { return Session{Token: "g"}, nil })
 		g.Get("/s", echo[struct{ Session Session }])
 	})
 	if r := srv.Do(req("GET", "/in/s")); r.Status != 200 || r.Text() != `{"session":{"token":"g"}}` {
@@ -181,13 +184,13 @@ func TestAProviderOfAGroupCoversItsRoutesAndNotTheRoutesOutsideIt(t *testing.T) 
 	}
 }
 
-func TestOverrideInANestedGroupReplacesTheProviderThereAndTheProvidersAboveThatNeedItSeeTheReplacement(t *testing.T) {
+func TestARouterProviderReplacesTheAppsThereAndTheProvidersThatNeedItSeeTheReplacement(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
 		app.Provide(sessionFromHeader(nil))
 		app.Provide(callerFromSession)
 		app.Public().Get("/me", me)
 		test := app.Public().Group("/test")
-		test.Provide(func(context.Context, bites.Request, struct{}) (Session, error) { return Session{Token: "fake"}, nil })
+		test.Provide(func(context.Context, struct{}) (Session, error) { return Session{Token: "fake"}, nil })
 		test.Get("/me", me)
 	})
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/test/me"}); r.Status != 200 || r.Text() != `{"name":"user-fake","verbose":false}` {
@@ -196,14 +199,30 @@ func TestOverrideInANestedGroupReplacesTheProviderThereAndTheProvidersAboveThatN
 	wantProblem(t, srv.Do(req("GET", "/me")), 401, `{"title":"Unauthorized","status":401,"detail":"no session"}`)
 }
 
-func TestAProviderAsARouteOptionCoversOnlyThatRoute(t *testing.T) {
+func TestAProviderOfARouterCoversTheRoutesOfThatRouterAndOfTheRoutersMadeFromIt(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Public().Get("/s", echo[struct{ Session Session }], bites.Provide(func(context.Context, bites.Request, struct{}) (Session, error) {
-			return Session{Token: "r"}, nil
-		}))
+		r := app.Public()
+		r.Provide(func(context.Context, struct{}) (Session, error) { return Session{Token: "r"}, nil })
+		r.Get("/s", echo[struct{ Session Session }])
+		r.Group("/inner").Get("/s", echo[struct{ Session Session }])
 	})
-	if r := srv.Do(req("GET", "/s")); r.Status != 200 || r.Text() != `{"session":{"token":"r"}}` {
-		t.Fatalf("%d %s", r.Status, r.Text())
+	for _, target := range []string{"/s", "/inner/s"} {
+		if r := srv.Do(req("GET", target)); r.Status != 200 || r.Text() != `{"session":{"token":"r"}}` {
+			t.Fatalf("%s: %d %s", target, r.Status, r.Text())
+		}
+	}
+}
+
+func TestACheckLogsEachRouterProviderThatReplacesAnotherWithBothLines(t *testing.T) {
+	srv, lb := startLogged(t, func(app *bites.App) {
+		app.Provide(sessionFromHeader(nil))
+		g := app.Public().Group("/test")
+		g.Provide(func(context.Context, struct{}) (Session, error) { return Session{Token: "fake"}, nil })
+		g.Get("/s", echo[struct{ Session Session }])
+	})
+	_ = srv
+	if got := lb.String(); !strings.Contains(got, "replaces another") || !strings.Contains(got, "provide_test.go:") || !strings.Contains(got, "type=Session") {
+		t.Fatalf("the log does not say which Provider replaced which:\n%s", got)
 	}
 }
 
@@ -239,7 +258,7 @@ func TestWhatAProviderAddsToTheLogRecordIsReadByAMiddlewareThatRanBeforeIt(t *te
 
 func TestAPanicInAProviderIsA500AndTheConnectionServesTheNextRequest(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Provide(func(context.Context, bites.Request, struct{}) (Session, error) { panic("boom") })
+		app.Provide(func(context.Context, struct{}) (Session, error) { panic("boom") })
 		app.Public().Get("/s", echo[struct{ Session Session }])
 		app.Public().Get("/ok", ok[Empty])
 	})
@@ -273,10 +292,10 @@ func TestAProviderValueSurvivesTheStackGrowingAndACollectionWhileLaterProvidersR
 		Caller Caller
 	}
 	srv := start(t, func(app *bites.App) {
-		app.Provide(func(_ context.Context, req bites.Request, _ struct{}) (Session, error) {
+		app.Provide(func(_ context.Context, req bites.Request) (Session, error) {
 			return Session{Token: strings.Repeat(req.Header("authorization"), 2)}, nil
 		})
-		app.Provide(func(context.Context, bites.Request, struct{}) (Grow, error) { return Grow{Depth: deep(2000)}, nil })
+		app.Provide(func(context.Context, struct{}) (Grow, error) { return Grow{Depth: deep(2000)}, nil })
 		app.Provide(callerFromSession)
 		app.Public().Get("/me", echo[Deep])
 	})
@@ -293,14 +312,14 @@ func TestAStreamOfARouteWithProvidersSeesTheProvidedValuesAfterTheProvidersHaveR
 		app.Provide(sessionFromHeader(nil))
 		app.Provide(callerFromSession)
 		app.Public().Get("/me", func(_ context.Context, in Me) (bites.Events[string], error) {
-			return bites.Events[string]{Send: func(_ context.Context, e bites.EventSender[string]) error {
+			return bites.Events[string]{Run: func(_ context.Context, e bites.EventSender[string]) error {
 				deep(500) // the stack of the Providers' steps is gone; grow it over where they were
 				return e.Send(in.Caller.Name)
 			}}, nil
 		})
 	})
 	r := srv.Do(withAuth("ada"))
-	if r.Status != 200 || r.Text() != "data: \"user-ada\"\n\n" {
+	if r.Status != 200 || r.Text() != "data: user-ada\n\n" {
 		t.Fatalf("%d %q", r.Status, r.Text())
 	}
 	wantProblem(t, srv.Do(bitetest.Request{Method: "GET", Target: "/me"}), 401, `{"title":"Unauthorized","status":401,"detail":"no session"}`)
@@ -310,7 +329,7 @@ func TestAStreamOfARouteWithProvidersSeesTheProvidedValuesAfterTheProvidersHaveR
 // service through a method value (ADR 0014).
 type sessionService struct{ prefix string }
 
-func (s *sessionService) FromHeader(_ context.Context, req bites.Request, _ struct{}) (Session, error) {
+func (s *sessionService) FromHeader(_ context.Context, req bites.Request) (Session, error) {
 	tok := req.Header("authorization")
 	if tok == "" {
 		return Session{}, bites.Unauthorized("no session")
@@ -318,67 +337,69 @@ func (s *sessionService) FromHeader(_ context.Context, req bites.Request, _ stru
 	return Session{Token: s.prefix + tok}, nil
 }
 
-func (s sessionService) Fake(context.Context, bites.Request, struct{}) (Session, error) {
+func (s sessionService) Fake(context.Context, struct{}) (Session, error) {
 	return Session{Token: s.prefix + "fake"}, nil
 }
 
-func (s *sessionService) Caller(_ context.Context, _ bites.Request, deps struct{ Session Session }) (Caller, error) {
+func (s *sessionService) Caller(_ context.Context, deps struct{ Session Session }) (Caller, error) {
 	return Caller{Name: "user-" + deps.Session.Token}, nil
 }
 
-func (s *sessionService) Org(_ context.Context, _ bites.Request, deps struct{ Session Session }) (Org, error) {
+func (s *sessionService) Org(_ context.Context, deps struct{ Session Session }) (Org, error) {
 	return Org{Slug: "org-" + deps.Session.Token}, nil
 }
 
-func TestAMethodValueIsAProviderOnTheAppAGroupARouteAndAsAnOverride(t *testing.T) {
+func TestAMethodValueIsAProviderOnTheAppAndOnARouterAndARouterOneReplacesTheApps(t *testing.T) {
 	svc := &sessionService{prefix: "s:"}
 	srv := start(t, func(app *bites.App) {
 		app.Provide(svc.FromHeader)
 		app.Provide(svc.Caller)
 		app.Public().Get("/me", me)
-		app.Public().Get("/route", me, bites.Override(sessionService{prefix: "r:"}.Fake))
+		route := app.Public().Group("/route")
+		route.Provide(sessionService{prefix: "r:"}.Fake)
+		route.Get("/me", me)
 		test := app.Public().Group("/test")
 		test.Provide(sessionService{prefix: "g:"}.Fake)
 		test.Get("/me", me)
 		org := app.Public().Group("/org")
 		org.Provide(svc.Org)
 		org.Get("/s", echo[struct{ Org Org }])
-		app.Public().Get("/one", echo[struct{ Org Org }], bites.Provide(svc.Org))
+		one := app.Public().Group("/one")
+		one.Provide(svc.Org)
+		one.Get("/o", echo[struct{ Org Org }])
 	})
 	if r := srv.Do(withAuth("ada")); r.Status != 200 || r.Text() != `{"name":"user-s:ada","verbose":false}` {
 		t.Fatalf("the app's Providers: %d %s", r.Status, r.Text())
 	}
 	wantProblem(t, srv.Do(req("GET", "/me")), 401, `{"title":"Unauthorized","status":401,"detail":"no session"}`)
-	if r := srv.Do(req("GET", "/route")); r.Status != 200 || r.Text() != `{"name":"user-r:fake","verbose":false}` {
-		t.Fatalf("a route's Override: %d %s", r.Status, r.Text())
+	if r := srv.Do(req("GET", "/route/me")); r.Status != 200 || r.Text() != `{"name":"user-r:fake","verbose":false}` {
+		t.Fatalf("a Router of its own: %d %s", r.Status, r.Text())
 	}
 	if r := srv.Do(req("GET", "/test/me")); r.Status != 200 || r.Text() != `{"name":"user-g:fake","verbose":false}` {
-		t.Fatalf("a group's Override: %d %s", r.Status, r.Text())
+		t.Fatalf("a group's replacement: %d %s", r.Status, r.Text())
 	}
-	for _, target := range []string{"/org/s", "/one"} {
+	for _, target := range []string{"/org/s", "/one/o"} {
 		if r := srv.Do(bitetest.Request{Method: "GET", Target: target, Header: map[string][]string{"Authorization": {"ada"}}}); r.Status != 200 || r.Text() != `{"org":{"slug":"org-s:ada"}}` {
-			t.Fatalf("%s, a Provider of a group or a route: %d %s", target, r.Status, r.Text())
+			t.Fatalf("%s, a Provider of a Router: %d %s", target, r.Status, r.Text())
 		}
 	}
 }
 
-// ---- a Provider's own Header and Cookie sections (ADR 0023) ----
+// ---- a Provider's own header, cookie and query fields (ADR 0023) ----
 
 type Tenant struct{ ID string }
 
 type tenantSlug string
 
-func tenantFromHeader(_ context.Context, _ bites.Request, deps struct {
-	Header struct {
-		XTenant tenantSlug `validate:"min=2,max=20"`
-	}
+func tenantFromHeader(_ context.Context, deps struct {
+	XTenant tenantSlug `header:"X-Tenant" validate:"min=2,max=20"`
 }) (Tenant, error) {
-	return Tenant{ID: string(deps.Header.XTenant)}, nil
+	return Tenant{ID: string(deps.XTenant)}, nil
 }
 
 type InTenant struct{ T Tenant }
 
-func TestAProvidersHeaderSectionIsDecodedAndCheckedAsTheInputsWouldBe(t *testing.T) {
+func TestAProvidersHeaderFieldIsDecodedAndCheckedAsTheInputsWouldBe(t *testing.T) {
 	ran := false
 	srv := start(t, func(app *bites.App) {
 		app.Provide(tenantFromHeader)
@@ -425,10 +446,10 @@ func TestTheAPIDocumentStatesTheHeaderAProviderReadsOnceBesideTheInputs(t *testi
 type viewer struct{ Name string }
 
 // viewerFromTicket reads a ticket from the query, as a browser's EventSource or WebSocket sends it.
-func viewerFromTicket(_ context.Context, _ bites.Request, deps struct {
-	Query struct{ Ticket bites.Opt[string] }
+func viewerFromTicket(_ context.Context, deps struct {
+	Ticket bites.Opt[string] `query:"ticket"`
 }) (viewer, error) {
-	t, ok := deps.Query.Ticket.Get()
+	t, ok := deps.Ticket.Get()
 	if !ok || t != "good" {
 		return viewer{}, bites.Unauthorized("open the stream with ?ticket=")
 	}
@@ -436,28 +457,27 @@ func viewerFromTicket(_ context.Context, _ bites.Request, deps struct {
 }
 
 func TestAProviderReadsATicketFromTheQueryOfAWebSocketAndAnEventStreamRoute(t *testing.T) {
-	scheme := bites.SecurityScheme{Type: "apiKey", In: "query", Name: "ticket"}
 	var doc string
 	srv := start(t, func(app *bites.App) {
-		app.Provide(bites.CustomAuth(scheme, viewerFromTicket))
+		app.Provide(viewerFromTicket)
 		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 		app.Public().Get("/feed", func(_ context.Context, in struct {
 			V     viewer
 			Since bites.Opt[int64] `query:"since"`
 		}) (bites.Events[string], error) {
-			return bites.Events[string]{Send: func(ctx context.Context, e bites.EventSender[string]) error {
+			return bites.Events[string]{Run: func(ctx context.Context, e bites.EventSender[string]) error {
 				return e.Send(in.V.Name)
 			}}, nil
 		}, bites.RejectUnknownQueryKeys())
-		app.Public().WebSocket("/ws", func(_ context.Context, in struct{ V viewer }, _ *bites.Socket[string]) (bites.Inbox[string, struct{}], error) {
-			return bites.Inbox[string, struct{}]{}, nil
+		app.Public().WebSocket("/ws", func(_ context.Context, in struct{ V viewer }, _ *bites.Socket[string]) (bites.SendOnly, error) {
+			return bites.SendOnly{}, nil
 		})
 	})
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/feed?since=3"}); r.Status != 401 {
 		t.Fatalf("no ticket: %d %s", r.Status, r.Text())
 	}
 	ev := srv.OpenEvents(bitetest.Request{Target: "/feed?ticket=good&since=3"}).Next()
-	if ev.Data != `"ada"` {
+	if ev.Data != "ada" {
 		t.Fatalf("a ticket, and a strict query that lets the Provider's key through: %+v", ev)
 	}
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/feed?ticket=good&other=1"}); r.Status != 400 || !strings.Contains(r.Text(), "query.other") {
@@ -468,7 +488,7 @@ func TestAProviderReadsATicketFromTheQueryOfAWebSocketAndAnEventStreamRoute(t *t
 	}
 	srv.DialWS(bitetest.WSRequest{Target: "/ws?ticket=good"}).Leave()
 	doc = srv.Do(bitetest.Request{Method: "GET", Target: "/openapi.json"}).Text()
-	if !strings.Contains(doc, `"in":"query","name":"ticket"`) || strings.Count(doc, `"security":[{"apiKeyAuth.ticket":[]}]`) != 2 {
-		t.Fatalf("the document states the ticket and its scheme on the stream and the WebSocket: %s", doc)
+	if strings.Count(doc, `"in":"query","name":"ticket"`) != 2 {
+		t.Fatalf("the document states the ticket on the stream and the WebSocket: %s", doc)
 	}
 }

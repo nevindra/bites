@@ -152,7 +152,7 @@ func TestEveryMistakeInMiddlewareIsRefusedAtRegistrationWithTheMessageWrittenFor
 		{"a MiddlewareInfo with a Place that is not one", func(a *bites.App) {
 			here()
 			a.Use(declared{bites.MiddlewareInfo{Name: "edge", Place: bites.Placement(9)}})
-		}, "app: Use: middleware 1 is edge, whose MiddlewareInfo.Place is Placement(9): give AnyScope, AppOnly or NotOnApp", false},
+		}, "app: Use: middleware 1 is edge, whose MiddlewareInfo.Place is Placement(9): give AnyScope, AppOnly, NotOnApp or First", false},
 		{"a nil MiddlewareFunc given to a route", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.Use(bites.MiddlewareFunc(nil))) },
 			"GET /x: Use: middleware 1 is nil", false},
 		{"a middleware declared NotOnApp returned by a UseEach function is accepted, and one with no Name is refused", func(a *bites.App) {
@@ -286,14 +286,27 @@ func TestEveryMistakeInMiddlewareIsRefusedAtRegistrationWithTheMessageWrittenFor
 			bites.AccessLog(at(bites.AccessLogOptions{}), bites.AccessLogOptions{})
 		},
 			"AccessLog: 2 options values were given; give one AccessLogOptions", false},
-		{"Timeout of zero is refused at construction", func(*bites.App) {
-			bites.Timeout(at(time.Duration(0)))
+		{"Timeout of zero given to a route is refused", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.Timeout(0)) },
+			"GET /x: Timeout(0s) is not a deadline: give a positive duration such as 2*time.Second", false},
+		{"Timeout of a negative duration given to a route is refused", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.Timeout(-time.Second)) },
+			"GET /x: Timeout(-1s) is not a deadline: give a positive duration such as 2*time.Second", false},
+		{"Timeout given twice to a route is refused", func(a *bites.App) {
+			here()
+			a.Public().Get("/x", ok[Empty], bites.Timeout(time.Second), bites.Timeout(2*time.Second))
 		},
-			"Timeout: the duration is 0s, which is not a deadline: give a positive duration such as 2*time.Second", false},
-		{"Timeout of a negative duration is refused at construction", func(*bites.App) {
-			bites.Timeout(at(-time.Second))
+			"GET /x: Timeout is given twice: a route has one deadline, so keep the one you want", false},
+		{"RequestID given after another middleware in the same Use call", func(a *bites.App) { here(); a.Use(passthru, bites.RequestID()) },
+			"app: Use: middleware 2 is RequestID, declared First (so that every answer, a 404 and a preflight included, carries the id): it was given after a middleware of type bites.MiddlewareFunc: give RequestID as the first argument of the app's first Use call, before every other middleware", false},
+		{"RequestID given in a later Use call than another middleware", func(a *bites.App) {
+			a.Use(passthru)
+			here()
+			a.Use(bites.RequestID())
 		},
-			"Timeout: the duration is -1s, which is not a deadline: give a positive duration such as 2*time.Second", false},
+			"app: Use: middleware 1 is RequestID, declared First (so that every answer, a 404 and a preflight included, carries the id): it was given after a middleware of type bites.MiddlewareFunc: give RequestID as the first argument of the app's first Use call, before every other middleware", false},
+		{"RequestID given to a Router's Use", func(a *bites.App) { here(); a.Public().Group("/g").Use(bites.RequestID()) },
+			`group "/g": Use: middleware 1 is RequestID, declared First (so that every answer, a 404 and a preflight included, carries the id): give it to App.Use, as the first middleware the app is given`, false},
+		{"RequestID given to a route", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.Use(bites.RequestID())) },
+			"GET /x: Use: middleware 1 is RequestID, declared First (so that every answer, a 404 and a preflight included, carries the id): give it to App.Use, as the first middleware the app is given", false},
 		{"SecurityHeaders with two options values is refused at construction", func(*bites.App) {
 			bites.SecurityHeaders(at(bites.SecurityHeadersOptions{}), bites.SecurityHeadersOptions{})
 		},

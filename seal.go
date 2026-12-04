@@ -21,9 +21,6 @@ import (
 // column, a cookie of the application's own. The Sealer encrypts and authenticates it, binds it to
 // one purpose, and carries an optional expiry.
 
-// SealKeyLen is the length of a Sealer's key: 32 random bytes, for AES-256-GCM.
-const SealKeyLen = 32
-
 // SealMaxLen is the most JSON a sealed value may encode to: 64 KiB. Seal refuses a larger value
 // and Open refuses, without decoding it, a string longer than such a value seals to, so a client
 // cannot make the application decrypt or decode more than this.
@@ -37,12 +34,14 @@ const sealPurposeMax = 64
 const sealPrefix = "bites/seal/v1"
 
 const (
-	sealVersion   = 1
-	sealKeyIDLen  = 4
-	sealHeadLen   = 1 + sealKeyIDLen // version, key id: the additional data besides the purpose
-	sealNonceLen  = 12
-	sealExpiryLen = 8
-	sealTagLen    = 16
+	// sealAEADKeyLen is the length of the AES-256 key derived from a Key.
+	sealAEADKeyLen = 32
+	sealVersion    = 1
+	sealKeyIDLen   = 4
+	sealHeadLen    = 1 + sealKeyIDLen // version, key id: the additional data besides the purpose
+	sealNonceLen   = 12
+	sealExpiryLen  = 8
+	sealTagLen     = 16
 	// sealOverhead is what a sealed value adds to the JSON it holds, before base64.
 	sealOverhead = sealHeadLen + sealNonceLen + sealExpiryLen + sealTagLen
 	// sealMaxText is the longest string Open looks at.
@@ -71,7 +70,7 @@ type sealError struct {
 }
 
 func (e sealError) Error() string           { return "bites: " + e.msg }
-func (e sealError) HTTPError() *StatusError { return NewError(e.status, e.msg) }
+func (e sealError) HTTPError() *StatusError { return NewError(e.status, "%s", e.msg) }
 
 func sealFail(why string, a ...any) error {
 	return &sealDetail{base: ErrSealInvalid, why: fmt.Sprintf(why, a...)}
@@ -108,7 +107,7 @@ type sealKey struct {
 	aead cipher.AEAD
 }
 
-// NewSealer returns the Sealer for purpose, with keys, each SealKeyLen random bytes (crypto/rand),
+// NewSealer returns the Sealer for purpose, with keys, each a Key (32 random bytes, for AES-256-GCM),
 // kept outside the source as any secret. The first key seals; every one opens, so a key is rotated
 // by putting the new one first and dropping the old one once the last value sealed with it has
 // expired or been sealed again. A value names its key by an id sealed in its header, so opening
@@ -121,10 +120,10 @@ type sealKey struct {
 // own if you can, since the framework derives a different key for each purpose from one key but
 // cannot know which of your uses share a type.
 //
-// It panics, with a *RegistrationError naming the line, when no key is given, a key is not
-// SealKeyLen bytes, a key is all zeros (a placeholder), two keys are the same, purpose is empty,
-// too long or not visible ASCII, or T cannot be encoded as JSON.
-func NewSealer[T any](purpose string, keys ...[]byte) *Sealer[T] {
+// It panics, with a *RegistrationError naming the line, when no key is given, a key is all zeros
+// (a placeholder), two keys are the same, purpose is empty, too long or not visible ASCII, or T
+// cannot be encoded as JSON.
+func NewSealer[T any](purpose string, keys ...Key) *Sealer[T] {
 	const fn = "NewSealer"
 	switch {
 	case purpose == "":
@@ -137,36 +136,25 @@ func NewSealer[T any](purpose string, keys ...[]byte) *Sealer[T] {
 			refuseMiddleware(fn, "purpose %q holds a space, a control or a non-ASCII byte: use visible ASCII characters, as \"oauth-refresh-token\"", purpose)
 		}
 	}
-	if len(keys) == 0 {
-		refuseMiddleware(fn, "no key is given: give at least one key of %d random bytes (crypto/rand), kept outside the source", SealKeyLen)
+	if msg := checkKeys(keys); msg != "" {
+		refuseMiddleware(fn, "%s", msg)
 	}
 	var zero T
 	if _, err := jsonv2.Marshal(zero); err != nil {
 		refuseMiddleware(fn, "%s cannot be encoded as JSON: a sealed value is the JSON of its type, so give a type of exported fields, as a Session's", typeLabel(reflect.TypeFor[T]()))
 	}
 	s := &Sealer[T]{purpose: purpose}
-	for i, k := range keys {
-		if len(k) != SealKeyLen {
-			refuseMiddleware(fn, "key %d is %d bytes; a sealing key is %d random bytes, for AES-256-GCM", i+1, len(k), SealKeyLen)
-		}
-		if subtle.ConstantTimeCompare(k, make([]byte, SealKeyLen)) == 1 {
-			refuseMiddleware(fn, "key %d is all zeros, a placeholder and not a key: generate %d random bytes with crypto/rand", i+1, SealKeyLen)
-		}
-		for j := range i {
-			if subtle.ConstantTimeCompare(k, keys[j]) == 1 {
-				refuseMiddleware(fn, "key %d is the same key as key %d", i+1, j+1)
-			}
-		}
+	for _, k := range keys {
 		// One derivation gives the AEAD key and the id, from the key and the purpose, so the id
 		// of a key differs between purposes and says nothing about the key.
-		okm, err := hkdf.Key(sha256.New, k, nil, sealPrefix+"\x00"+purpose, SealKeyLen+sealKeyIDLen)
+		okm, err := hkdf.Key(sha256.New, k[:], nil, sealPrefix+"\x00"+purpose, sealAEADKeyLen+sealKeyIDLen)
 		if err != nil {
 			panic(err) // unreachable: the length is far under what HKDF-SHA256 gives
 		}
-		b, _ := aes.NewCipher(okm[:SealKeyLen])
+		b, _ := aes.NewCipher(okm[:sealAEADKeyLen])
 		g, _ := cipher.NewGCMWithRandomNonce(b)
 		sk := sealKey{aead: g}
-		copy(sk.id[:], okm[SealKeyLen:])
+		copy(sk.id[:], okm[sealAEADKeyLen:])
 		s.keys = append(s.keys, sk)
 	}
 	return s

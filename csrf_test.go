@@ -154,8 +154,8 @@ func originsApp(t *testing.T, o bites.Options, register func(*bites.App)) *bitet
 	return bitetest.Start(t, app)
 }
 
-func wsAny(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
-	return bites.Inbox[wsOut, wsMsg]{}, nil
+func wsAny(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+	return bites.Inbox[wsMsg]{}, nil
 }
 
 func TestACSRFWithNoOriginsTakesTheAppsListAndTheAppsWebSocketsUseTheSameOne(t *testing.T) {

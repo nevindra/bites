@@ -37,9 +37,11 @@ type Chat struct{ rooms *realtime.Topics[Line] }
 
 func newChat(broker realtime.Broker) *Chat {
 	return &Chat{rooms: realtime.NewTopics("room.", broker, realtime.TopicsOptions[Line]{
-		// What a room hears when the broker may have dropped messages.
+		// What a room hears when the broker may have dropped messages. It has no At: it runs on the
+		// broker's goroutine, with no request and so no app clock to read (bites.Now takes a
+		// context), and a notice that tells a client to reload needs no time.
 		GapNotice: func(room string) Line {
-			return Line{From: "server", Text: "messages may have been missed", At: time.Now()}
+			return Line{From: "server", Text: "messages may have been missed"}
 		},
 	})}
 }

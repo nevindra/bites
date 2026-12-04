@@ -119,7 +119,7 @@ type Peer struct{ CN string }
 
 type WhoIn struct{ Peer Peer }
 
-func peerProvider(_ context.Context, req bites.Request, _ struct{}) (Peer, error) {
+func peerProvider(_ context.Context, req bites.Request) (Peer, error) {
 	chains := req.VerifiedChains()
 	if len(chains) == 0 {
 		return Peer{}, bites.Unauthorized("a client certificate is required")

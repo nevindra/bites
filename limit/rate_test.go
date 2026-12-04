@@ -116,7 +116,7 @@ type Account struct{ ID string }
 func TestALimitPerUserIsAllowCalledByTheProviderThatKnowsTheUser(t *testing.T) {
 	perUser := limit.NewRate(perMinute(1))
 	srv, _ := limited(t, func(app *bites.App) {
-		app.Provide(func(ctx context.Context, req bites.Request, _ struct{}) (Account, error) {
+		app.Provide(func(ctx context.Context, req bites.Request) (Account, error) {
 			id := req.Header("X-User")
 			if id == "" {
 				return Account{}, bites.Unauthorized("who are you")

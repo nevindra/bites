@@ -5,8 +5,8 @@
 package sessionhook
 
 // Issue makes the session cookie that sessions (a *bites.Sessions[T]) would give a browser
-// after a sign-in that saved value (a T), by the same Save the application's handlers call, on
-// the clock of app (a *bites.App). It returns a bites.SetCookie, as any, because this package cannot
-// import bites. It is an error when value is not a T, or when Save fails (a cookie over 4096
-// bytes, the Store's error).
+// after a sign-in that Set value (a T), by the same save the application's handlers cause with
+// Session.Set, on the clock of app (a *bites.App). It returns a bites.SetCookie, as any, because
+// this package cannot import bites. It is an error when value is not a T, or when the save fails
+// (a cookie over 4096 bytes, the Store's error).
 var Issue func(app, sessions, value any) (cookie any, err error)

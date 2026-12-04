@@ -1,6 +1,6 @@
 # CORS, request IDs, access logs and timeouts
 
-**Four first-party pieces ship with bites: the middleware `CORS`, `RequestID` and `Timeout`, which you register like your own, and `AccessLog`, an Observer given to the app when it is made.**
+**Four first-party pieces ship with bites: the middleware `CORS` and `RequestID`, which you register like your own, `Timeout`, an option of a route, and `AccessLog`, an Observer given to the app when it is made.**
 
 **Reference:** [Middleware](../reference/middleware.md) · **Design:** [Middleware and Providers](../design/middleware-and-providers.md)
 
@@ -167,7 +167,7 @@ logged.Public().Get("/ping", ping)
 - `request_id`, when a middleware set one, and `trace_id` and `span_id` when the request has a [trace](./observability.md#following-a-request-across-services).
 - `streaming=true` for a [stream](./streaming.md), `abandoned=true` when the client left, which is how a vanished client differs from a failure of the server ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)), and `panicked=true` after a panic.
 - `error`, the text of the error the handler or a middleware returned, when there was one, so the line of a failure says why on its own ([ADR 0051](../adr/0051-a-request-is-observed-when-it-starts-and-when-it-has-really-ended.md)).
-- Every attribute a Provider or middleware added with [`Request.AddLogAttrs`](../reference/middleware.md#requestaddlogattrs), such as the authenticated user ([ADR 0023](../adr/0023-provided-sections-are-checked-at-registration.md)).
+- Every attribute a Provider or middleware added with [`Request.AddLogAttrs`](../reference/middleware.md#requestaddlogattrs), or a handler with [`bites.AddLogAttrs(ctx, ...)`](../reference/observability.md#addlogattrs), such as the authenticated user ([ADR 0023](../adr/0023-provided-sections-are-checked-at-registration.md)).
 
 ```text
 level=INFO msg=request method=GET path=/ping status=200 size=11 duration=0s request_id=13f054ce1fa30bca
@@ -193,11 +193,11 @@ _ = ping
 
 ## Cutting off a slow handler
 
-**[`Timeout`](../reference/middleware.md#timeout) cancels the request's context after a duration, waits for the handler to return, and then answers 503.** It is meant for a route or a group; as app middleware it covers every request.
+**[`Timeout`](../reference/middleware.md#timeout) is a route option that cancels the request's context after a duration, waits for the handler to return, and then answers 503.** Give it to the routes that need a deadline; to give one to several, keep it in a `[]bites.RouteOption` and pass it to each with `opts...`. It is not middleware, so there is no order to get right, and a request no route matched has no timeout. The route states the 503 in its API document.
 
 <!-- compiles: body -->
 ```go
-app.Public().Get("/slow", slow, bites.Use(bites.Timeout(2*time.Second)))
+app.Public().Get("/slow", slow, bites.Timeout(2*time.Second))
 ```
 
 After the duration (measured on the app's clock, so a [test](./testing.md) moves a `bitetest.Clock` instead of waiting) the context is cancelled with `context.DeadlineExceeded` as its cause. The middleware keeps waiting: the handler is never abandoned and never answered over, because Go cannot stop a goroutine and a second goroutine writing a response while the handler might still act would break [ADR 0009](../adr/0009-the-response-comes-only-from-the-return-value.md). When the handler returns, the answer is a 503 whatever it returned (a value, an error or a stream), and its own answer is dropped:
@@ -215,13 +215,13 @@ X-Request-ID: 73d00cb857a7ebf4
 
 A handler that ignores its context is therefore late, visibly. One that ran more than twice the deadline is logged at Warn with how long it ran ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)). The same context reaches a Provider's work and the middleware inside, which is the intent of a deadline. If the client left first, that cancellation wins and the 503 is written to nobody.
 
-**A stream is not under the deadline once the handler has returned it.** Its function runs after every middleware has returned, so the timeout bounds only the time to produce the stream; a stream that must end by a time ends itself on its context or its own timer. If the deadline passes before the handler returns the stream, the 503 replaces it and its function never runs. `Timeout` panics at Registration for a duration of zero or less. It allocates nothing for a request that finishes in time, after the first.
+**A stream is not under the deadline once the handler has returned it.** Its function runs after every middleware has returned, so the timeout bounds only the time to produce the stream; a stream that must end by a time ends itself on its context or its own timer. If the deadline passes before the handler returns the stream, the 503 replaces it and its function never runs. A duration of zero or less, or a second `Timeout` on one route, is refused at Registration naming the route. It allocates nothing for a request that finishes in time, after the first.
 
 The other time limits, the ones the engine applies to every connection, are on [the limits page](./limits.md).
 
 ## Combining them, and in which order
 
-**Give `AccessLog` to `New`, and put `RequestID` first, then `CORS`, then any app-wide `Timeout`.** The first `app.Use` argument is outermost, so each middleware sees the answers of everything after it; `AccessLog`, an Observer, sees every answer whatever the order.
+**Give `AccessLog` to `New`, and put `RequestID` first, then `CORS`; give `Timeout` to the routes that need it.** The first `app.Use` argument is outermost, so each middleware sees the answers of everything after it; `AccessLog`, an Observer, sees every answer whatever the order.
 
 <!-- compiles: decls -->
 ```go
@@ -233,19 +233,18 @@ func newApp(logger *slog.Logger) *bites.App {
 			Origins: []string{"https://app.example.com"},
 			Headers: []string{"Content-Type", "Authorization"},
 		}),
-		bites.Timeout(5*time.Second),
 	)
 	app.Public().Get("/ping", ping)
-	app.Public().Get("/slow", slow, bites.Use(bites.Timeout(2*time.Second)))
+	app.Public().Get("/slow", slow, bites.Timeout(2*time.Second))
 	return app
 }
 ```
 
 The reasons for each place:
 
-- `RequestID` first, so every answer written inside it, a preflight and a 404 included, carries the ID. A panic recovered by the engine after the ID was set carries it in the 500's body and in the same header, although the chain never returned.
+- `RequestID` first, so every answer written inside it, a preflight and a 404 included, carries the ID. It is the one order the framework holds you to: `RequestID` is declared `First`, so one given after another middleware, or to a Router or a route, is refused at Registration with the line to change. A panic recovered by the engine after the ID was set carries it in the 500's body and in the same header, although the chain never returned.
 - `AccessLog` is not in the chain: it reads the ID that `RequestID` set and the answer that was sent, such as the CORS 204 and the timeout's 503, when the request has ended.
-- `CORS` before `Timeout`, so the 503 of a timeout still carries the CORS headers and the page can read it.
-- A route's own `Timeout` runs after routing, inside all of these, so a shorter limit on `/slow` wins over the app-wide five seconds.
+- `CORS` outside every route's `Timeout`, as it always is, so the 503 of a timeout still carries the CORS headers and the page can read it.
+- A route's `Timeout` runs after routing, inside all of these.
 
 A panic recovered by the engine is a 500 written after these middleware were left, and it still carries what the client needs to read it: the request ID's header, and the CORS headers for the origin CORS decided before it called the route, so a browser shows the page the 500 and not a CORS error. A panic before CORS has decided (in a middleware registered outside it, or in `AllowOrigin`) gets no CORS headers, which is another reason to register CORS first. Security headers and rate-limit headers are not on that 500. Its access record says `status=500` and `panicked=true` ([ADR 0028](../adr/0028-panics-are-recovered-by-the-engine.md), [ADR 0032](../adr/0032-four-first-party-middleware.md)).

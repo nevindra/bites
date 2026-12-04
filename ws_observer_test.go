@@ -100,8 +100,8 @@ func TestAnObserverIsToldWhyASocketOnAHandlerErrorOrASlowReaderOrAShutdownClosed
 	t.Run("OnMessage returns an error", func(t *testing.T) {
 		rec := &sockRec{}
 		srv, _, _ := startWS(t, func(app *bites.App) {
-			app.Public().WebSocket("/rooms/{id}", func(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
-				return bites.Inbox[wsOut, wsMsg]{OnMessage: func(context.Context, *bites.Socket[wsOut], wsMsg) error { return errors.New("boom") }}, nil
+			app.Public().WebSocket("/rooms/{id}", func(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+				return bites.Inbox[wsMsg]{OnMessage: func(context.Context, wsMsg) error { return errors.New("boom") }}, nil
 			})
 		}, func(o *bites.Options) { o.Observers = append(o.Observers, rec) })
 		w := memWS(t, srv, "/rooms/1")

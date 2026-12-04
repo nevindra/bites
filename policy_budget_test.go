@@ -14,24 +14,23 @@ func TestATypedJSONPOSTBehindPoliciesStillAllocatesTwice(t *testing.T) {
 		t.Skip("the race detector changes allocation counts")
 	}
 	const token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZGEifQ.c2lnbmF0dXJlLXNpZ25hdHVyZQ"
-	bearer := BearerAuth(func(_ context.Context, tok string) (budgetUser, error) {
-		if tok != token {
-			return budgetUser{}, ErrInvalidCredentials
+	bearer := func(_ context.Context, tok BearerCredential) (budgetUser, error) {
+		if string(tok) != token {
+			return budgetUser{}, Unauthorized("the token is not valid")
 		}
 		return budgetUser{ID: "ada"}, nil
-	})
-	anyone := func(context.Context, Request, struct{}) error { return nil }
-	isAda := func(_ context.Context, _ Request, d struct{ User budgetUser }) error {
-		if d.User.ID != "ada" {
+	}
+	anyone := func(context.Context, struct{}) error { return nil }
+	isAda := func(_ context.Context, u budgetUser) error {
+		if u.ID != "ada" {
 			return Forbidden("only ada")
 		}
 		return nil
 	}
-	type role struct {
-		Header struct{ XRole string }
-	}
-	admin := func(_ context.Context, _ Request, d role) error {
-		if d.Header.XRole != "admin" {
+	admin := func(_ context.Context, d struct {
+		Role string `header:"X-Role"`
+	}) error {
+		if d.Role != "admin" {
 			return Forbidden("not an admin")
 		}
 		return nil
@@ -42,7 +41,7 @@ func TestATypedJSONPOSTBehindPoliciesStillAllocatesTwice(t *testing.T) {
 	}{
 		{"a Public route", "", func(a *App) { a.Public().Post("/users/{id}", budgetHandler) }},
 		{"a policy with no dependency", "", func(a *App) { a.Require(Allow(anyone)).Post("/users/{id}", budgetHandler) }},
-		{"a policy that reads the User of BearerAuth, which the Input reads too", "Authorization: Bearer " + token + "\r\n", func(a *App) {
+		{"a policy that reads the User of a BearerCredential Provider, which the Input reads too", "Authorization: Bearer " + token + "\r\n", func(a *App) {
 			a.Provide(bearer)
 			a.Require(Allow(isAda)).Post("/users/{id}", budgetAuthedHandler)
 		}},
@@ -50,7 +49,7 @@ func TestATypedJSONPOSTBehindPoliciesStillAllocatesTwice(t *testing.T) {
 			a.Provide(bearer)
 			a.Require(Allow(isAda)).Post("/users/{id}", budgetHandler)
 		}},
-		{"three policies, a group's and the route's, one reading a Header section", "Authorization: Bearer " + token + "\r\nX-Role: admin\r\n", func(a *App) {
+		{"three policies, a group's and the route's, one reading a header field", "Authorization: Bearer " + token + "\r\nX-Role: admin\r\n", func(a *App) {
 			a.Provide(bearer)
 			g := a.Require(Allow(anyone), Allow(admin)).Group("/users")
 			g.Require(Allow(isAda)).Post("/{id}", budgetAuthedHandler)
@@ -72,7 +71,7 @@ func TestADenialByAPolicyCostsNoMoreThanAForbiddenFromTheHandler(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
-	deny := func(context.Context, Request, struct{}) error { return Forbidden("no") }
+	deny := func(context.Context, struct{}) error { return Forbidden("no") }
 	handlerDenies := func(context.Context, struct{}) (string, error) { return "", Forbidden("no") }
 	measure := func(reg func(a *App)) float64 {
 		c := memRigWith(t, nil, reg)

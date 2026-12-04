@@ -199,7 +199,7 @@ func (e *shedError) Error() string   { return e.se.Error() }
 func (e *shedError) Unwrap() []error { return e.errs }
 
 func (l *Concurrency) shedError(detail string) error {
-	se := bites.ServiceUnavailable(detail).WithHeader("Retry-After", l.retry)
+	se := bites.ServiceUnavailable("%s", detail).WithHeader("Retry-After", l.retry)
 	return &shedError{se, []error{se, ErrShed}}
 }
 

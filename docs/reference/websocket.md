@@ -6,7 +6,7 @@
 
 Broadcasting to many sockets and event readers, and closing the sockets of one User, are in [realtime](./realtime.md).
 
-A WebSocket route is typed like an HTTP route, and so are its messages ([ADR 0036](../adr/0036-websocket-routes-are-typed-like-http-routes.md)). Its handler is `func(ctx context.Context, in In, s *Socket[Out]) (Inbox[Out, Msg], error)`. The upgrade request is an HTTP request: the Input is decoded and checked exactly as an HTTP route's is (its tagged fields, its Providers, `Validate`, the refusals at Registration and the 400 policy), and the middleware around the route runs, all before the 101 and after the Origin check, so a request that would be refused is never upgraded. An error the handler returns before the Inbox is the answer in place of the upgrade, and the Socket it was given is dead. The returned Inbox carries the functions the engine calls with the socket's messages and its close; there is no `Read` for user code, because the engine owns the read loop and an idle socket holds no goroutine ([ADR 0035](../adr/0035-websockets-are-message-handlers-with-no-user-read-loop.md)).
+A WebSocket route is typed like an HTTP route, and so are its messages ([ADR 0036](../adr/0036-websocket-routes-are-typed-like-http-routes.md)). Its handler is `func(ctx context.Context, in In, s *Socket[Out]) (Inbox[Msg], error)`. The upgrade request is an HTTP request: the Input is decoded and checked exactly as an HTTP route's is (its tagged fields, its Providers, `Validate`, the refusals at Registration and the 400 policy), and the middleware around the route runs, all before the 101 and after the Origin check, so a request that would be refused is never upgraded. An error the handler returns before the Inbox is the answer in place of the upgrade, and the Socket it was given is dead. The returned Inbox carries the functions the engine calls with the socket's messages and its close, which use the handler's `s` and `in` as any closure does (`bites.SendOnly{}` for a socket the client only listens on); there is no `Read` for user code, because the engine owns the read loop and an idle socket holds no goroutine ([ADR 0035](../adr/0035-websockets-are-message-handlers-with-no-user-read-loop.md)).
 
 Messages: `Msg` is a struct, slice or map (decoded from the JSON of each text message), `[]byte` (the bytes of a text or binary frame, copied), or `Raw[T]` (decoded, with the exact bytes kept). `Out` is any type JSON can write, sent as a text frame, or `[]byte`, sent as a binary frame. Any `Msg` other than `[]byte` answers a binary frame with a close of [`CloseUnsupportedData`](#closeunsupporteddata) (1003).
 
@@ -53,19 +53,19 @@ type Rooms struct {
 	rooms *realtime.Topics[ChatOut]
 }
 
-func (r *Rooms) Join(ctx context.Context, in JoinRoom, s *bites.Socket[ChatOut]) (bites.Inbox[ChatOut, ChatIn], error) {
+func (r *Rooms) Join(ctx context.Context, in JoinRoom, s *bites.Socket[ChatOut]) (bites.Inbox[ChatIn], error) {
 	key := strconv.FormatInt(in.ID, 10)
 	if err := r.rooms.Subscribe(key, s); err != nil {
-		return bites.Inbox[ChatOut, ChatIn]{}, err
+		return bites.Inbox[ChatIn]{}, err
 	}
-	return bites.Inbox[ChatOut, ChatIn]{
-		OnMessage: func(ctx context.Context, s *bites.Socket[ChatOut], msg ChatIn) error {
+	return bites.Inbox[ChatIn]{
+		OnMessage: func(ctx context.Context, msg ChatIn) error {
 			return r.rooms.Publish(key, ChatOut{From: "someone", Text: msg.Text})
 		},
-		OnMalformed: func(ctx context.Context, s *bites.Socket[ChatOut], raw []byte, err error) error {
+		OnMalformed: func(ctx context.Context, raw []byte, err error) error {
 			return s.Send(ChatOut{From: "server", Text: "could not read that"})
 		},
-		OnClose: func(s *bites.Socket[ChatOut], info bites.CloseInfo) {},
+		OnClose: func(info bites.CloseInfo) {},
 	}, nil
 }
 ```
@@ -85,7 +85,7 @@ Guide: [WebSockets](../guide/websockets.md). Decisions: [ADR 0035](../adr/0035-w
 ### `Router.WebSocket`
 
 ```go
-func (r *Router) WebSocket[In, Out, Msg any](pattern string, h func(context.Context, In, *Socket[Out]) (Inbox[Out, Msg], error), opts ...RouteOption) Route[In]
+func (r *Router) WebSocket[In, Out, Msg any](pattern string, h func(context.Context, In, *Socket[Out]) (Inbox[Msg], error), opts ...RouteOption) Route[In]
 ```
 
 WebSocket adds a WebSocket route at GET `pattern`, below the Router's prefix and under its policies: the handshake runs the pipeline of a typed route. The `Origin` is checked first, before the Providers and the Input run ([`AllowOrigins`](#alloworigins)). The route options it takes are `MaxMessage`, `AllowOrigins`, `AllowAnyOrigin`, `Use`, `Provide`, `Override` and `Tag`. A message sent from the handler before it returns goes out after the 101. A mistake in the types is returned by `Check`. It returns the route's [`Route`](./app.md#route), the one way to write its URL ([`Route.URL`](./app.md#routeurl)), as `Get` does: a page that opens the socket is given `join.URL(in)`, with the `ws:` or `wss:` scheme in front.
@@ -157,18 +157,26 @@ ErrSendQueueFull is what `Send` returns when the message would overflow the sock
 ### `Inbox`
 
 ```go
-type Inbox[Out, Msg any] struct {
-	OnMessage   func(ctx context.Context, s *Socket[Out], msg Msg) error
-	OnMalformed func(ctx context.Context, s *Socket[Out], raw []byte, err error) error
-	OnClose     func(s *Socket[Out], info CloseInfo)
+type Inbox[Msg any] struct {
+	OnMessage   func(ctx context.Context, msg Msg) error
+	OnMalformed func(ctx context.Context, raw []byte, err error) error
+	OnClose     func(info CloseInfo)
 }
 ```
 
-Inbox is what a WebSocket route's handler returns on upgrade: the functions the engine calls with the socket's messages and its close ([ADR 0035](../adr/0035-websockets-are-message-handlers-with-no-user-read-loop.md), [ADR 0047](../adr/0047-a-socket-is-a-handle-and-a-topic-is-a-broadcast.md)). Each is given the socket, so a function declared once (a method of the application's type) serves every socket of the route and the handler need not close over the Socket it was given. `Out` is the type the Socket sends and `Msg` the type a message from the client is decoded into. A function that is nil is skipped, with two exceptions: a malformed message with no `OnMalformed` closes the socket with [`CloseInvalidData`](#closeinvaliddata) (1007), and any message to an Inbox with no `OnMessage` closes it with [`CloseUnsupportedData`](#closeunsupporteddata) (1003) and the reason `this socket takes no messages`. A socket that only sends leaves `OnMessage` nil and takes `struct{}` as its `Msg`.
+Inbox is what a WebSocket route's handler returns on upgrade: the functions the engine calls with the socket's messages and its close ([ADR 0035](../adr/0035-websockets-are-message-handlers-with-no-user-read-loop.md), [ADR 0047](../adr/0047-a-socket-is-a-handle-and-a-topic-is-a-broadcast.md)). The handler was given the Socket and the functions close over it, as they close over the Input, so a function that answers or closes uses the handler's `s`; the engine passes nothing else. `Msg` is the type a message from the client is decoded into; the type the server sends is the Socket's. A function that is nil is skipped, with two exceptions: a malformed message with no `OnMalformed` closes the socket with [`CloseInvalidData`](#closeinvaliddata) (1007), and any message to an Inbox with no `OnMessage` closes it with [`CloseUnsupportedData`](#closeunsupporteddata) (1003) and the reason `this socket takes no messages`. A socket the client only listens on returns [`SendOnly`](#sendonly).
 
-- `OnMessage` receives each message, decoded from JSON into `Msg` (a `[]byte` `Msg` receives the bytes of a text or binary frame, a `Raw[T]` keeps the exact bytes), with the socket it came on. It runs for one socket's messages one at a time and in order, on the connection's own goroutine, and may block: that pauses reading from this socket alone, which is the inbound backpressure. An error closes the socket with [`CloseInternalError`](#closeinternalerror) (1011), unless a [`CloseError`](#closeerror) in its chain chooses the status; a panic closes with 1011 too, and is recovered. The context is cancelled when the socket starts to close.
-- `OnMalformed` receives the socket, a message that did not decode (its bytes, which are its own) and the `*MalformedError`. Returning nil drops the message and keeps the socket; an error closes it as `OnMessage`'s does.
-- `OnClose` is called once, after the last `OnMessage`, when the connection has ended, on the connection's goroutine, with the socket and how it ended. The socket then only returns `ErrSocketClosed`, but it is the same pointer the handler was given, so it finds the socket in the application's own sets. A panic in it is recovered and logged.
+- `OnMessage` receives each message, decoded from JSON into `Msg` (a `[]byte` `Msg` receives the bytes of a text or binary frame, a `Raw[T]` keeps the exact bytes). It runs for one socket's messages one at a time and in order, on the connection's own goroutine, and may block: that pauses reading from this socket alone, which is the inbound backpressure. An error closes the socket with [`CloseInternalError`](#closeinternalerror) (1011), unless a [`CloseError`](#closeerror) in its chain chooses the status; a panic closes with 1011 too, and is recovered. The context is cancelled when the socket starts to close, and carries the app's clock and logger, so [`Now(ctx)`](./app.md#now) and [`Logger(ctx)`](./observability.md#logger) answer as in the handler.
+- `OnMalformed` receives a message that did not decode (its bytes, which are its own) and the `*MalformedError`, with the same context. Returning nil drops the message and keeps the socket; an error closes it as `OnMessage`'s does.
+- `OnClose` is called once, after the last `OnMessage`, when the connection has ended, on the connection's goroutine, with how it ended. The Socket the handler was given then only returns `ErrSocketClosed`, and it is the same pointer, so a function that closes over it finds it in the application's own sets. A panic in it is recovered and logged.
+
+### `SendOnly`
+
+```go
+type SendOnly = Inbox[struct{}]
+```
+
+SendOnly is what the handler of a socket the client only listens on returns: an Inbox with no `OnMessage`, so a message from the client closes the socket with [`CloseUnsupportedData`](#closeunsupporteddata) (1003) and the reason `this socket takes no messages`. Its zero value is the whole answer, `return bites.SendOnly{}, topic.Subscribe(key, s)`; set `OnClose` on it when the socket's end matters.
 
 The inbound limits close the socket with the status RFC 6455 gives: a message over `MaxMessage` with [`CloseMessageTooBig`](#closemessagetoobig) (1009), one not finished in `MessageTimeout` with [`ClosePolicyViolation`](#closepolicyviolation) (1008), messages being assembled over `ReassemblyBudget` with [`CloseTryAgainLater`](#closetryagainlater) (1013), a binary frame to a route whose message is not `[]byte` with `CloseUnsupportedData`, a text message that is not UTF-8 with `CloseInvalidData`, a frame that is not masked with 1002 ([ADR 0046](../adr/0046-websocket-origins-and-inbound-limits.md)).
 

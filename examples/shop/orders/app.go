@@ -130,7 +130,7 @@ func (s *Orders) Create(ctx context.Context, in CreateOrder) (bites.Created[Orde
 	s.next++
 	s.orders[o.ID] = o
 	s.mu.Unlock()
-	return bites.CreatedAt(s.show, *o, func(in *GetOrder) { in.ID = o.ID }), nil
+	return bites.Created[Order]{Body: *o, Location: s.show.URL(GetOrder{ID: o.ID})}, nil
 }
 
 type GetOrder struct {
@@ -193,15 +193,15 @@ type Watch struct {
 	ID int64 `path:"id"`
 }
 
-func (s *Orders) Watch(ctx context.Context, in Watch, sock *bites.Socket[StatusChange]) (bites.Inbox[StatusChange, struct{}], error) {
+func (s *Orders) Watch(ctx context.Context, in Watch, sock *bites.Socket[StatusChange]) (bites.SendOnly, error) {
 	if _, err := s.get(in.ID); err != nil {
-		return bites.Inbox[StatusChange, struct{}]{}, err
+		return bites.SendOnly{}, err
 	}
-	return bites.Inbox[StatusChange, struct{}]{}, s.watch.Subscribe(strconv.FormatInt(in.ID, 10), sock)
+	return bites.SendOnly{}, s.watch.Subscribe(strconv.FormatInt(in.ID, 10), sock)
 }
 
 func (s *Orders) Events(ctx context.Context, in struct{}) (bites.Events[StatusChange], error) {
-	return bites.Events[StatusChange]{Send: func(ctx context.Context, e bites.EventSender[StatusChange]) error {
+	return bites.Events[StatusChange]{Run: func(ctx context.Context, e bites.EventSender[StatusChange]) error {
 		ch := make(chan StatusChange, 16)
 		s.mu.Lock()
 		s.subs[ch] = struct{}{}

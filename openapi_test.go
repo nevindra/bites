@@ -83,7 +83,7 @@ func docEcho[In, Out any](_ context.Context, _ In) (Out, error) {
 // docApp registers one route of every kind the document describes.
 func docApp(app *bites.App) {
 	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1.4.0", Description: "The users API."})
-	app.Provide(func(context.Context, bites.Request, struct{}) (docAdmin, error) { return docAdmin{}, nil })
+	app.Provide(func(context.Context, struct{}) (docAdmin, error) { return docAdmin{}, nil })
 	app.Public().Get("/users", docEcho[docListIn2, docPage], bites.Summary("List users"), bites.Tag("users"))
 	app.Public().Get("/users/{id}", docEcho[docGetIn, docUser], bites.Summary("Get a user"), bites.Description("Finds a user by id.\n\nA missing user is a 404."), bites.Tag("users"))
 	app.Public().Post("/users", docEcho[struct{ Body docNewUser }, bites.Created[docUser]], bites.Tag("users"))
@@ -113,8 +113,8 @@ func docApp(app *bites.App) {
 	legacy.Group("/admin").Get("/stats", docEcho[struct{}, map[string]int], deprecated...)
 }
 
-func docEcho3(context.Context, struct{}, *bites.Socket[docMsg]) (bites.Inbox[docMsg, docMsg], error) {
-	return bites.Inbox[docMsg, docMsg]{}, nil
+func docEcho3(context.Context, struct{}, *bites.Socket[docMsg]) (bites.Inbox[docMsg], error) {
+	return bites.Inbox[docMsg]{}, nil
 }
 
 func docBytes(t *testing.T, register func(*bites.App)) (*bitetest.Server, []byte) {
@@ -561,13 +561,25 @@ type (
 	docStaff   struct{ Name string }
 )
 
-func docBearer(context.Context, string) (docCaller, error) { return docCaller{ID: "u1"}, nil }
+func docBearer(context.Context, bites.BearerCredential) (docCaller, error) {
+	return docCaller{ID: "u1"}, nil
+}
 
-func docAPIKey(context.Context, string) (docService, error) { return docService{Name: "s"}, nil }
+func docAPIKey(context.Context, struct {
+	Key bites.APIKeyCredential `header:"X-API-Key"`
+}) (docService, error) {
+	return docService{Name: "s"}, nil
+}
 
-func docTenantKey(context.Context, string) (docTenant, error) { return docTenant{ID: "t"}, nil }
+func docTenantKey(context.Context, struct {
+	Key bites.APIKeyCredential `header:"X-Tenant-Key"`
+}) (docTenant, error) {
+	return docTenant{ID: "t"}, nil
+}
 
-func docBasic(context.Context, string, string) (docStaff, error) { return docStaff{Name: "ada"}, nil }
+func docBasic(context.Context, bites.BasicCredential) (docStaff, error) {
+	return docStaff{Name: "ada"}, nil
+}
 
 // securedApp is a representative app with every scheme, a limit.Rate, CSRF and routes left out
 // of the document, served behind a proxy that strips /shop (its servers, ADR 0025).
@@ -575,23 +587,25 @@ func securedApp(app *bites.App) {
 	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Shop", Version: "2.0.0", Servers: []bites.Server{
 		{URL: "https://shop.example.com/shop", Description: "production"}, {URL: "/shop"},
 	}})
-	app.Provide(bites.BearerAuth(docBearer))
+	app.Provide(docBearer)
 	rate := limit.NewRate(limit.RateOptions{Name: "api", Limit: 100, Period: time.Minute})
 	app.Public().Get("/health/deep", docEcho[struct{}, bites.NoContent], bites.Undocumented())
 	app.Public().Get("/me", docEcho[struct{ Caller docCaller }, docCaller], bites.Summary("The signed-in caller"))
 	app.Public().Get("/products", docEcho[struct{}, []docEvent], bites.Use(rate))
 	machines := app.Public().Group("/v1")
-	machines.Provide(bites.APIKeyAuth(docAPIKey))
+	machines.Provide(docAPIKey)
 	machines.Post("/orders", docEcho[struct {
 		Service docService
 		Body    docEvent
 	}, bites.Created[docEvent]], bites.Tag("machines"))
-	machines.Post("/tenants/orders", docEcho[struct {
+	tenants := machines.Group("/tenants")
+	tenants.Provide(docTenantKey)
+	tenants.Post("/orders", docEcho[struct {
 		Service docService
 		Tenant  docTenant
-	}, bites.NoContent], bites.Tag("machines"), bites.Provide(bites.APIKeyAuth(docTenantKey, bites.AuthOptions{Header: "X-Tenant-Key"})))
+	}, bites.NoContent], bites.Tag("machines"))
 	pages := app.Public().Group("/admin")
-	pages.Provide(bites.BasicAuth(docBasic))
+	pages.Provide(docBasic)
 	pages.Use(bites.CSRF(bites.CSRFOptions{Origins: []string{"https://shop.example.com"}}))
 	pages.Get("/stats", docEcho[struct{ Staff docStaff }, map[string]int])
 	pages.Post("/reindex", docEcho[struct{ Staff docStaff }, bites.Accepted[docEvent]])
@@ -602,32 +616,20 @@ func securedApp(app *bites.App) {
 		ID     int64 `path:"id"`
 		Caller bites.Opt[docCaller]
 	}, docEvent], bites.OperationID("getProduct"))
-	// Partners reach /v2 with a token, a session cookie or a client certificate.
+	// Partners reach /v2 with a session cookie, and /v3 with a token or a key.
 	partners := app.Public().Group("/v2")
-	partners.Provide(bites.AnyAuth(
-		bites.BearerAuth(docPartnerToken),
-		bites.CustomAuth(bites.SecurityScheme{Type: "apiKey", In: "cookie", Name: "sid"}, docPartnerSession),
-		bites.CustomAuth(bites.SecurityScheme{Type: "mutualTLS", Description: "A client certificate our CA issued."}, docPartnerSession),
-	))
+	partners.Provide(docPartnerSession)
 	partners.Get("/orders", docEcho[struct{ Partner docPartner }, []docEvent])
-	partners.Get("/reports", docEcho[struct{ Auditor docAuditor }, []docEvent], bites.Provide(bites.CustomAuth(bites.SecurityScheme{
-		Type: "openIdConnect", OpenIDConnectURL: "https://id.example.com/.well-known/openid-configuration",
-	}, docAuditorToken)))
+	either := app.Require(bites.AnyOf(bites.BearerToken(bites.NewSecret("partner")), bites.APIKey("X-Partner-Key", bites.NewSecret("partner")))).Group("/v3")
+	either.Get("/reports", docEcho[struct{}, []docEvent])
 }
 
-type (
-	docPartner struct{ ID string }
-	docAuditor struct{ ID string }
-)
+type docPartner struct{ ID string }
 
-func docPartnerToken(context.Context, string) (docPartner, error) { return docPartner{ID: "p"}, nil }
-
-func docPartnerSession(context.Context, bites.Request, struct{}) (docPartner, error) {
+func docPartnerSession(context.Context, struct {
+	Sid bites.APIKeyCredential `cookie:"sid"`
+}) (docPartner, error) {
 	return docPartner{ID: "p"}, nil
-}
-
-func docAuditorToken(context.Context, bites.Request, struct{}) (docAuditor, error) {
-	return docAuditor{ID: "a"}, nil
 }
 
 func TestTheDocumentOfASecuredAppMatchesItsGolden(t *testing.T) {
@@ -664,7 +666,7 @@ func TestARouteWhoseProviderReadsACredentialRequiresItsSchemeAndCanAnswer401(t *
 	if dig(doc, "components", "responses", "Unauthorized", "headers", "WWW-Authenticate") == nil {
 		t.Errorf("components: %s", jsonOf(dig(doc, "components", "responses")))
 	}
-	want := `{"apiKeyAuth":{"in":"header","name":"X-API-Key","type":"apiKey"},"apiKeyAuth.X-Tenant-Key":{"in":"header","name":"X-Tenant-Key","type":"apiKey"},"basicAuth":{"scheme":"basic","type":"http"},"bearerAuth":{"scheme":"bearer","type":"http"},"cookieAuth.sid":{"in":"cookie","name":"sid","type":"apiKey"},"mutualTLS":{"description":"A client certificate our CA issued.","type":"mutualTLS"},"openIdConnect":{"openIdConnectUrl":"https://id.example.com/.well-known/openid-configuration","type":"openIdConnect"}}`
+	want := `{"apiKeyAuth":{"in":"header","name":"X-API-Key","type":"apiKey"},"apiKeyAuth.X-Partner-Key":{"in":"header","name":"X-Partner-Key","type":"apiKey"},"apiKeyAuth.X-Tenant-Key":{"in":"header","name":"X-Tenant-Key","type":"apiKey"},"basicAuth":{"scheme":"basic","type":"http"},"bearerAuth":{"scheme":"bearer","type":"http"},"cookieAuth.sid":{"in":"cookie","name":"sid","type":"apiKey"}}`
 	if got := jsonOf(dig(doc, "components", "securitySchemes")); got != want {
 		t.Errorf("securitySchemes:\n got  %s\n want %s", got, want)
 	}
@@ -692,9 +694,9 @@ func TestAProviderThatNeedsTheCallerMakesItsRouteRequireTheCallersScheme(t *test
 	type admin struct{ Name string }
 	doc := docOf(t, func(app *bites.App) {
 		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Provide(bites.BearerAuth(docBearer))
-		app.Provide(func(_ context.Context, _ bites.Request, d struct{ Caller docCaller }) (admin, error) {
-			return admin{d.Caller.ID}, nil
+		app.Provide(docBearer)
+		app.Provide(func(_ context.Context, c docCaller) (admin, error) {
+			return admin{c.ID}, nil
 		})
 		app.Public().Get("/admin", docEcho[struct{ Admin admin }, bites.NoContent])
 	})
@@ -703,11 +705,11 @@ func TestAProviderThatNeedsTheCallerMakesItsRouteRequireTheCallersScheme(t *test
 	}
 }
 
-func TestAProviderOfTheSameShapeAsBearerAuthIsNeverCalledAtRegistrationAndAddsNoSecurity(t *testing.T) {
+func TestAProviderThatAsksForNoCredentialTypeIsNeverCalledAtRegistrationAndAddsNoSecurity(t *testing.T) {
 	calls := 0
 	doc := docOf(t, func(app *bites.App) {
 		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Provide(func(context.Context, bites.Request, struct{}) (docCaller, error) { calls++; return docCaller{}, nil })
+		app.Provide(func(context.Context, struct{}) (docCaller, error) { calls++; return docCaller{}, nil })
 		app.Public().Get("/me", docEcho[struct{ Caller docCaller }, bites.NoContent])
 	})
 	if calls != 0 {
@@ -781,7 +783,7 @@ func TestAMiddlewareOfTheApplicationsPutsTheStatusesItDeclaresInTheDocumentOfIts
 func TestARouteBehindTimeoutStatesThe503ItAnswersWhenTheDeadlinePasses(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
 		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Public().Get("/slow", docEcho[struct{}, bites.NoContent], bites.Use(bites.Timeout(time.Second)))
+		app.Public().Get("/slow", docEcho[struct{}, bites.NoContent], bites.Timeout(time.Second))
 		app.Public().Get("/fast", docEcho[struct{}, bites.NoContent])
 	})
 	if dig(doc, "paths", "/slow", "get", "responses", "503") == nil {
@@ -897,44 +899,29 @@ func TestAnOptFieldMakesTheCredentialOptionalWithAnEmptyRequirement(t *testing.T
 	}
 }
 
-func TestAnAnyAuthRouteListsEachCredentialAsAnAlternative(t *testing.T) {
+func TestAnAnyOfRouteListsEachPoliciesCredentialAsAnAlternative(t *testing.T) {
 	doc := docOf(t, securedApp)
-	if got := jsonOf(dig(doc, "paths", "/v2/orders", "get", "security")); got != `[{"bearerAuth":[]},{"cookieAuth.sid":[]},{"mutualTLS":[]}]` {
+	if got := jsonOf(dig(doc, "paths", "/v2/orders", "get", "security")); got != `[{"cookieAuth.sid":[]}]` {
+		t.Errorf("security: %s", got)
+	}
+	if got := jsonOf(dig(doc, "paths", "/v3/reports", "get", "security")); got != `[{"bearerAuth":[]},{"apiKeyAuth.X-Partner-Key":[]}]` {
 		t.Errorf("security: %s", got)
 	}
 }
 
-func TestACustomAuthProviderStatesItsSchemeAndIsNeverCalledAtRegistration(t *testing.T) {
-	calls := 0
-	doc := docOf(t, func(app *bites.App) {
-		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Provide(bites.CustomAuth(bites.SecurityScheme{Type: "http", Scheme: "Bearer", BearerFormat: "JWT", Description: "A token from our identity provider."},
-			func(context.Context, bites.Request, struct{}) (docCaller, error) { calls++; return docCaller{}, nil }))
-		app.Public().Get("/me", docEcho[struct{ Caller docCaller }, bites.NoContent])
-	})
-	if calls != 0 {
-		t.Errorf("the application's Provider was called %d times at Registration", calls)
-	}
-	if got := jsonOf(dig(doc, "paths", "/me", "get", "security")); got != `[{"bearerAuth":[]}]` {
-		t.Errorf("security: %s", got)
-	}
-	if got := jsonOf(dig(doc, "components", "securitySchemes")); got != `{"bearerAuth":{"bearerFormat":"JWT","description":"A token from our identity provider.","scheme":"bearer","type":"http"}}` {
-		t.Errorf("securitySchemes: %s", got)
-	}
-}
-
-func TestEveryAlternativeIsRequiredTogetherWithACredentialTheRouteAlsoNeeds(t *testing.T) {
+func TestEveryAlternativeOfAnAnyOfIsRequiredTogetherWithACredentialTheRouteAlsoAsksFor(t *testing.T) {
 	type tenant struct{ ID string }
 	doc := docOf(t, func(app *bites.App) {
 		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Provide(bites.AnyAuth(bites.BearerAuth(docBearer), bites.APIKeyAuth(func(context.Context, string) (docCaller, error) { return docCaller{}, nil })))
-		app.Provide(bites.APIKeyAuth(func(context.Context, string) (tenant, error) { return tenant{}, nil }, bites.AuthOptions{Header: "X-Tenant-Key"}))
-		app.Public().Get("/orders", docEcho[struct {
-			Caller docCaller
-			Tenant bites.Opt[tenant]
-		}, bites.NoContent])
+		app.Provide(func(context.Context, struct {
+			Key bites.APIKeyCredential `header:"X-Tenant-Key"`
+		}) (tenant, error) {
+			return tenant{}, nil
+		})
+		either := app.Require(bites.AnyOf(bites.BearerToken(bites.NewSecret("t")), bites.APIKey("X-API-Key", bites.NewSecret("k"))))
+		either.Get("/orders", docEcho[struct{ Tenant bites.Opt[tenant] }, bites.NoContent])
 	})
-	want := `[{"apiKeyAuth.X-Tenant-Key":[],"bearerAuth":[]},{"bearerAuth":[]},{"apiKeyAuth":[],"apiKeyAuth.X-Tenant-Key":[]},{"apiKeyAuth":[]}]`
+	want := `[{"apiKeyAuth.X-Tenant-Key":[],"bearerAuth":[]},{"apiKeyAuth":[],"apiKeyAuth.X-Tenant-Key":[]},{"bearerAuth":[]},{"apiKeyAuth":[]}]`
 	if got := jsonOf(dig(doc, "paths", "/orders", "get", "security")); got != want {
 		t.Errorf("security:\n got  %s\n want %s", got, want)
 	}

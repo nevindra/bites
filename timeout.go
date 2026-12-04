@@ -10,13 +10,20 @@ import (
 	"github.com/nevindra/bites/internal/reqctx"
 )
 
-// Timeout is the per-route timeout middleware of ADR 0032 and ADR 0049. It is meant for a route
-// or a group (bites.Use(bites.Timeout(2*time.Second))); as app middleware it covers every
-// request, 404 included.
+// Timeout ends the handler's context after d and answers the route 503 (ADR 0032, ADR 0049):
+//
+//	r.Get("/report", report, bites.Timeout(2*time.Second))
+//
+// It is a RouteOption, given to a route; to give one to several routes keep it in a
+// []bites.RouteOption and pass it to each with opts.... The API document states the 503 on the
+// route. It is a middleware inside, run at the place the option has among the route's Use options,
+// so the time it bounds is that of what comes after it: the other middleware given after it, the
+// route's Providers and the handler. A request no route matched (a 404, a preflight) has no
+// timeout: the app's own deadlines are Options.Limits.
 //
 // When the rest of the chain has not returned after d, measured on the app's clock with
 // AfterFunc (so a test moves bitetest.Clock instead of waiting), the request's context is
-// cancelled with context.DeadlineExceeded as its cause, and the middleware keeps waiting. The
+// cancelled with context.DeadlineExceeded as its cause, and the route keeps waiting. The
 // handler is never abandoned: Go cannot stop a goroutine, and answering while it still runs
 // would put a second goroutine on the request and write a response while the handler might
 // still act (ADR 0009). When the handler returns, the answer is a 503 problem+json whatever it
@@ -25,8 +32,8 @@ import (
 // Warn with how long it ran. A handler that returns before the deadline is not affected, and
 // the timer is stopped.
 //
-// The context is the request's own: cancelling it also reaches a Provider's work, any
-// middleware inside this one, and the middleware outside it if it keeps using ctx after Call,
+// The context is the request's own: cancelling it also reaches a Provider's work and any
+// middleware inside the deadline, and the middleware outside it if it keeps using ctx after Call,
 // all of which is the intent of a deadline. An earlier cancellation (the client left) wins and
 // stays the cause; then the 503 is written to nobody.
 //
@@ -37,11 +44,24 @@ import (
 // its function never runs.
 //
 // It allocates nothing for a request that finishes in time after the first: the timer, its
-// callback and its state are reused. It panics when d is zero or negative.
-func Timeout(d time.Duration) Middleware {
-	if d <= 0 {
-		refuseMiddleware("Timeout", "the duration is %v, which is not a deadline: give a positive duration such as 2*time.Second", d)
+// callback and its state are reused. d must be positive and a route is given one Timeout; both
+// are refused at Registration, naming the route.
+func Timeout(d time.Duration) RouteOption {
+	return func(c *routeConfig) {
+		switch {
+		case d <= 0:
+			c.refuse("Timeout(%v) is not a deadline: give a positive duration such as 2*time.Second", d)
+		case c.timeoutSet:
+			c.refuse("Timeout is given twice: a route has one deadline, so keep the one you want")
+		default:
+			c.timeoutSet = true
+			c.mw = append(c.mw, newTimeout(d))
+		}
 	}
+}
+
+// newTimeout is the middleware a Timeout option adds to its route.
+func newTimeout(d time.Duration) Middleware {
 	var pool sync.Pool
 	return timeoutMiddleware{MiddlewareFunc(func(ctx context.Context, req Request, next Next) (Response, error) {
 		a := req.run.a
@@ -73,11 +93,11 @@ func Timeout(d time.Duration) Middleware {
 			a.log.Warn("bites: a handler returned long after its Timeout",
 				"method", req.Method(), "path", req.Path(), "timeout", d, "ran", ran, "request_id", req.RequestID())
 		}
-		return Problem(503, "the request did not finish in time"), nil
+		return problemResponse(503, "the request did not finish in time"), nil
 	})}
 }
 
-// timeoutMiddleware is Timeout's Middleware. It declares the 503 it answers when the deadline
+// timeoutMiddleware is the Middleware of a Timeout option. It declares the 503 it answers when the deadline
 // passes, so every route behind it states that answer in the API document (ADR 0069).
 type timeoutMiddleware struct{ f MiddlewareFunc }
 

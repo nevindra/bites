@@ -374,7 +374,7 @@ The exported names of a package, with the methods and fields of its exported typ
 _Avoid_: API snapshot, public API list
 
 **Inbox**:
-The value a WebSocket route returns on upgrade, `Inbox[Out, Msg]`: the functions the engine calls with the socket's messages (`OnMessage`, `OnMalformed`) and its close (`OnClose`), each given the socket, so they may be methods of the application's type declared once for every socket of the route.
+The value a WebSocket route returns on upgrade, `Inbox[Msg]`: the functions the engine calls with the socket's messages (`OnMessage`, `OnMalformed`) and its close (`OnClose`); they close over the handler's `s` and `in`.
 _Avoid_: session (Session means a cookie session, from milestone 3), handlers, connection, client
 
 **Reassembly budget**:
@@ -680,7 +680,7 @@ The `WWW-Authenticate` value of a 401, naming the scheme and realm a client must
 _Avoid_: auth header, prompt
 
 **Session**:
-A value of the application's type kept for a browser across requests, sealed in a cookie or held in a store, read as `Session[T]` through a Provider and changed by returning the cookie `Save` gives ([ADR 0056](docs/adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md)).
+A value of the application's type kept for a browser across requests, sealed in a cookie or held in a store, read as `Session[T]` through the Provider `NewSessions` registers (`Get`) and changed by `Set` and `Clear`, which the framework saves after the handler returns and sends as the answer's `Set-Cookie` ([ADR 0056](docs/adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md)).
 _Avoid_: session for a WebSocket's value (that is `Inbox`), session bag, flash
 
 **Signer**:
@@ -832,3 +832,37 @@ _Avoid_: distributed single flight, global lock, stampede lock
 **Cache lock**:
 `cache.Lock`, a name one holder at a time has across instances, taken with a random token and a ttl, extended (`Lock.Extend`) and released only by that token while it is live; a lock that ended before `Extend` or `Release` is `ErrLockLost`, and an extend never brings it back. A lease, not a fence ([ADR 0105](docs/adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md), `specs/cache-lock`).
 _Avoid_: mutex (that is in-process), semaphore, distributed lock, Redlock
+
+## Credentials, secrets and keys
+
+**Credential**:
+A type a Provider or a policy asks for in its dependencies and the framework reads from the request: `BearerCredential` (the token of `Authorization: Bearer`), `BasicCredential` (the user-id and password of `Authorization: Basic`) and `APIKeyCredential` (the value of the header or cookie its field's `header` or `cookie` tag names). The framework answers an absent one (a 401 that wraps `ErrNoCredential`, with the challenge) and a malformed one (a 400), and states the scheme in the API document; the application's Provider decides whether it is good ([ADR 0054](docs/adr/0054-auth-providers-parse-the-credential-and-the-application-verifies-it.md)). It replaces the auth Providers and the verification function below, which are the words of the constructors that are gone.
+_Avoid_: token type, auth type, principal (that is who the credential stands for)
+
+**ErrNoCredential**:
+The error a Provider's or a policy's 401 wraps when the request carries no credential of the kind it reads. It is what makes "absent" differ from "bad": an `Opt[T]` is absent and an `AnyOf` passes to its next policy on it, and any other error is the answer ([ADR 0054](docs/adr/0054-auth-providers-parse-the-credential-and-the-application-verifies-it.md), [ADR 0023](docs/adr/0023-provided-sections-are-checked-at-registration.md)).
+_Avoid_: ErrUnauthenticated, ErrAnonymous
+
+**Bundle**:
+The form of a Provider's or a policy's dependencies that is an unnamed struct: one dependency per exported field, each a provided type, `Request`, a credential, or a value read from the request by a `header`, `cookie` or `query` tag. A named type is one dependency, so the two never mean the same thing ([ADR 0023](docs/adr/0023-provided-sections-are-checked-at-registration.md)).
+_Avoid_: deps struct, parameter object, section (a Provider's dependencies no longer have sections)
+
+**Soft Provider**:
+A Provider that only an `Opt[T]` field or an alternative of an `AnyOf` asks for: its failure is kept for those consumers, who read it as "absent" and pass on, or answer it, and every other Provider is hard and answers its failure at once ([ADR 0023](docs/adr/0023-provided-sections-are-checked-at-registration.md)).
+_Avoid_: optional Provider, lazy Provider
+
+**Secret**:
+`bites.Secret`: a value that must not be printed, held in an unexported field so that `string(s)` does not compile, and written as `[secret]` by every `fmt` verb, `slog`, JSON and text; the one way out is `Reveal`. `APIKey` and `BearerToken` take one and compare it in constant time ([ADR 0108](docs/adr/0108-an-application-secret-is-sealed-with-aes-gcm-for-one-purpose-and-opened-with-any-key-it-has.md)).
+_Avoid_: password string, sensitive string, redacted
+
+**Key**:
+`bites.Key`: the 32 random bytes of a `Signer`, a `Sealer` and the sessions, read from 64 hexadecimal characters or base64 by `UnmarshalText` and `ParseKey` and refused when the length is wrong or all bytes are zero; it prints as `[key]` ([ADR 0108](docs/adr/0108-an-application-secret-is-sealed-with-aes-gcm-for-one-purpose-and-opened-with-any-key-it-has.md)).
+_Avoid_: secret key, signing key (the Signer's, the Sealer's and the sessions' keys are one type), SignKeyLen, SealKeyLen
+
+**Policy constructors**:
+`Allow` (a function of the application's), `Authenticated[T]` (the Provider of `T` answers), `APIKey` and `BearerToken` (one shared secret), `SignedURL` (a link a `Signer` signed) and `AnyOf` (the first that finds its credential and allows): the only ways to make a `Policy` ([ADR 0102](docs/adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md), [ADR 0101](docs/adr/0101-a-signed-url-carries-an-expiry-and-a-signature-and-is-checked-before-the-input-is-decoded.md)).
+_Avoid_: guard, filter, authorizer, SignedBy (the route option it replaced)
+
+**SendOnly**:
+`bites.SendOnly`, an `Inbox[struct{}]`: what the handler of a WebSocket the client only listens on returns, `return bites.SendOnly{}, topic.Subscribe(key, s)`. It has no `OnMessage`, so a message from the client closes the socket with 1003 and the reason `this socket takes no messages`.
+_Avoid_: `Inbox[struct{}]` written out, a no-op `OnMessage` to ignore the client, listen-only

@@ -276,19 +276,19 @@ func TestAnElementTheRouteCannotReadBackIsALinkErrorSayingWhatToAdd(t *testing.T
 }
 
 func TestASignedRouteHasNoPlainURLAndSignURLMakesTheURLTheRouteChecks(t *testing.T) {
-	sg := bites.NewSigner(signKey(1))
-	other := bites.NewSigner(signKey(2))
+	sg := bites.NewSigner(keyOf(1))
+	other := bites.NewSigner(keyOf(2))
 	clk := bitetest.NewClock()
 	app := bites.New(bites.Options{Clock: clk, Logger: linkQuiet().Logger})
 
-	file := app.Public().Get("/files/{id}", signedHandler, bites.SignedBy(sg))
+	file := app.Require(bites.SignedURL(sg)).Get("/files/{id}", signedHandler)
 	open := app.Public().Get("/open/{id}", signedHandler)
 	srv := bitetest.Start(t, app)
 
 	var seven signedFileIn
 	seven.ID = 7
 	if msg := linkPanic(func() { file.URL(seven) }); !strings.Contains(msg, "Signer.SignURL") {
-		t.Fatalf("a plain URL to a SignedBy route: %q", msg)
+		t.Fatalf("a plain URL to a route behind SignedURL: %q", msg)
 	}
 	named := seven
 	named.Name = bites.Some("a b.pdf")
@@ -302,7 +302,7 @@ func TestASignedRouteHasNoPlainURLAndSignURLMakesTheURLTheRouteChecks(t *testing
 	if _, err := other.SignURL(file, seven, signedAt); err == nil || !strings.Contains(err.Error(), "another Signer") {
 		t.Fatalf("a Signer that does not check the route: %v", err)
 	}
-	if _, err := sg.SignURL(open, seven, signedAt); err == nil || !strings.Contains(err.Error(), "not checked by SignedBy") {
+	if _, err := sg.SignURL(open, seven, signedAt); err == nil || !strings.Contains(err.Error(), "not behind SignedURL") {
 		t.Fatalf("a route nothing checks: %v", err)
 	}
 	if _, err := sg.SignURL(file, seven, time.Time{}); err == nil || !strings.Contains(err.Error(), "expires") {

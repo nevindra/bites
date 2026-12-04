@@ -74,7 +74,8 @@ func MountMethods(r *bites.Router, methods []string, pattern string, h http.Hand
 	if h == nil {
 		panic("stdhttp: Mount was given a nil handler")
 	}
-	opts = withAnswers(append([]bites.RouteOption{bites.Provide(provider)}, opts...))
+	provideCall(r)
+	opts = withAnswers(opts)
 	for _, m := range methods {
 		if hasBody(m) {
 			r.Handle(m, pattern, serveBody(h), opts...)
@@ -90,13 +91,24 @@ func MountGroup(g *bites.Router, pattern string, h http.Handler, opts ...bites.R
 	if h == nil {
 		panic("stdhttp: MountGroup was given a nil handler")
 	}
-	opts = withAnswers(append([]bites.RouteOption{bites.Provide(provider)}, opts...))
+	provideCall(g)
+	opts = withAnswers(opts)
 	for _, m := range Methods() {
 		if hasBody(m) {
 			g.Handle(m, pattern, serveBody(h), opts...)
 		} else {
 			g.Handle(m, pattern, serveHead(h), opts...)
 		}
+	}
+}
+
+// provided is the Routers whose routes already have the Provider of a mounted request: a Router
+// is given it once, however many handlers are mounted on it (a scope has one Provider for a type).
+var provided sync.Map
+
+func provideCall(r *bites.Router) {
+	if _, loaded := provided.LoadOrStore(r, true); !loaded {
+		r.Provide(provider)
 	}
 }
 
@@ -120,7 +132,7 @@ func serveBody(h http.Handler) func(context.Context, withBody) (any, error) {
 }
 
 // provider builds the *http.Request from the engine's view of the head.
-func provider(_ context.Context, r bites.Request, _ struct{}) (call, error) {
+func provider(_ context.Context, r bites.Request) (call, error) {
 	path, err := url.PathUnescape(r.Path())
 	if err != nil {
 		return call{}, bites.BadRequest("the path is not valid percent-encoding")
@@ -328,7 +340,7 @@ func run(ctx context.Context, h http.Handler, req *http.Request, body []byte) (a
 		}
 		return buffered(status, hdr, prefix), nil
 	}
-	out := bites.Stream{Status: status, Header: convert(hdr, true, prefix)}
+	out := streamOf(status, hdr, prefix)
 	out.Write = func(ctx context.Context, sw *bites.StreamWriter) error {
 		defer stop()
 		err := pump(ctx, w, sw, prefix)
@@ -392,10 +404,12 @@ func buffered(status int, h http.Header, body []byte) any {
 		return bites.Bytes{ContentType: ct, Body: bytes.Clone(body), Header: convert(h, false, nil)}
 	}
 	data := bytes.Clone(body)
-	return bites.Stream{Status: status, Header: convert(h, true, data), Write: func(_ context.Context, sw *bites.StreamWriter) error {
+	out := streamOf(status, h, data)
+	out.Write = func(_ context.Context, sw *bites.StreamWriter) error {
 		_, err := sw.Write(data)
 		return err
-	}}
+	}
+	return out
 }
 
 func sniff(body []byte) string {
@@ -408,6 +422,19 @@ func sniff(body []byte) string {
 // convert copies h without the fields the engine writes itself. keepType keeps Content-Type,
 // which a Bytes carries in its own field; for a stream without one, the type is sniffed from the
 // first bytes as net/http does.
+// streamOf is the Stream that carries a handler's status and headers: the handler's
+// Content-Type (or the one sniffed from first, or application/octet-stream when there is nothing
+// to sniff) goes in ContentType, the one place a Stream takes it, and the rest in Header.
+func streamOf(status int, h http.Header, first []byte) bites.Stream {
+	hdr := convert(h, true, first)
+	ct := "application/octet-stream"
+	if v := hdr["Content-Type"]; len(v) > 0 && v[0] != "" {
+		ct = v[0]
+	}
+	delete(hdr, "Content-Type")
+	return bites.Stream{Status: status, ContentType: ct, Header: hdr}
+}
+
 func convert(h http.Header, keepType bool, first []byte) bites.Header {
 	out := make(bites.Header, len(h)+1)
 	for k, v := range h {

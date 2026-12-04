@@ -29,13 +29,19 @@ type Greeting struct {
 }
 ```
 
+## What a Provider needs
+
+**A Provider is `func(ctx context.Context, d D) (T, error)`, and `D` says what it needs in the way that reads most plainly.** A named type is one dependency, so a Provider of the user from a credential is `func(ctx, c Credential) (User, error)`. Several dependencies are an unnamed struct, one exported field each, matched by type: `struct{ Req bites.Request; Credential Credential }`. A Provider that needs nothing takes `struct{}`. `bites.Request` is the read-only view of the request (its headers, its cookies, `AddLogAttrs`); ask for it as the whole `D` when it is all the Provider needs.
+
+**The rule that keeps this unambiguous: a named type is one dependency, and an unnamed struct is a bundle.** A Provider's `T` is therefore a named type; one that is an unnamed struct is refused. If you write a named struct of dependencies and nothing provides it, the refusal says to write it as an unnamed struct in the parameter.
+
 ## Reading the authenticated user from a header
 
-**Register a Provider with [`app.Provide`](../reference/providers.md#appprovide), then put a field of the provided type in the Input.** The Provider receives the context, the [`Request`](../reference/middleware.md#request) view and its dependencies, and returns the value and an error. Any function of that shape is a Provider: a plain function for one that needs nothing, and a method on the service that owns the lookup for one that does, registered as a method value exactly as a handler is ([ADR 0014](../adr/0014-services-are-plain-go-values.md)).
+**Register a Provider with [`app.Provide`](../reference/providers.md#appprovide), then put a field of the provided type in the Input.** Any function of that shape is a Provider: a plain function for one that needs nothing, and a method on the service that owns the lookup for one that does, registered as a method value exactly as a handler is ([ADR 0014](../adr/0014-services-are-plain-go-values.md)).
 
 <!-- compiles: decls -->
 ```go
-func credentialFromHeader(ctx context.Context, req bites.Request, _ struct{}) (Credential, error) {
+func credentialFromHeader(ctx context.Context, req bites.Request) (Credential, error) {
 	token := strings.TrimPrefix(req.Header("Authorization"), "Bearer ")
 	if token == "" {
 		return Credential{}, bites.Unauthorized("no credential")
@@ -43,12 +49,15 @@ func credentialFromHeader(ctx context.Context, req bites.Request, _ struct{}) (C
 	return Credential{Token: token}, nil
 }
 
-func (u *Users) FromCredential(ctx context.Context, req bites.Request, deps struct{ Credential Credential }) (User, error) {
-	name, _, ok := u.dir.Find(ctx, deps.Credential.Token)
+func (u *Users) FromCredential(ctx context.Context, d struct {
+	Req        bites.Request
+	Credential Credential
+}) (User, error) {
+	name, _, ok := u.dir.Find(ctx, d.Credential.Token)
 	if !ok {
 		return User{}, bites.Unauthorized("unknown credential")
 	}
-	req.AddLogAttrs(slog.String("user", name))
+	d.Req.AddLogAttrs(slog.String("user", name))
 	return User{Name: name}, nil
 }
 
@@ -97,27 +106,29 @@ Content-Type: application/problem+json
 {"title":"Unauthorized","status":401,"detail":"no credential"}
 ```
 
-**A Provider can add to the request's log record.** `req.AddLogAttrs(slog.String("user", name))` above puts the user on the line the [access log](./first-party-middleware.md#logging-each-request) writes: the access log is an [Observer](./observability.md) that writes when the request has ended, after every Provider has run.
+**A Provider can add to the request's log record.** `d.Req.AddLogAttrs(slog.String("user", name))` above puts the user on the line the [access log](./first-party-middleware.md#logging-each-request) writes: the access log is an [Observer](./observability.md) that writes when the request has ended, after every Provider has run.
+
+**The framework reads the three common credentials for you.** A Provider that asks for a `bites.BearerCredential`, a `bites.BasicCredential`, or a field `bites.APIKeyCredential` tagged `header:"X-API-Key"` gets the token parsed, the 401 with its challenge when there is none, and the scheme in the API document; it decides whether the credential is good. See [Authentication](./security.md#authentication).
 
 ## Depending on another Provider
 
-**A Provider's dependencies are the fields of a struct, matched by type.** `FromCredential` declares `struct{ Credential Credential }`, so the framework runs the `Credential` Provider first and copies its value into that field. A Provider that needs nothing takes `struct{}`. The fields must be exported, and their names are free: only the types matter.
+**A Provider's dependencies are matched by type.** `FromCredential` declares `Credential Credential` in its bundle, so the framework runs the `Credential` Provider first and copies its value into that field. The fields must be exported, and their names are free: only the types matter.
 
 **A Provider that refines a value provides a distinct type.** A Provider of `User` cannot need a `User`, which is a cycle the constructor refuses. To ask "is this user an administrator", provide `Admin` from `User`:
 
 <!-- compiles: decls -->
 ```go
-func (u *Users) Admin(ctx context.Context, req bites.Request, deps struct{ User User }) (Admin, error) {
-	_, admin, ok := u.dir.Find(ctx, deps.User.Name)
+func (u *Users) Admin(ctx context.Context, user User) (Admin, error) {
+	_, admin, ok := u.dir.Find(ctx, user.Name)
 	if !ok || !admin {
 		return Admin{}, bites.Forbidden("administrators only")
 	}
-	return Admin{Name: deps.User.Name}, nil
+	return Admin{Name: user.Name}, nil
 }
 
 type Locale struct{ Tag string }
 
-func localeFromHeader(ctx context.Context, req bites.Request, _ struct{}) (Locale, error) {
+func localeFromHeader(ctx context.Context, req bites.Request) (Locale, error) {
 	return Locale{Tag: req.Header("Accept-Language")}, nil
 }
 
@@ -142,7 +153,7 @@ A route that asks for `Admin` runs the `Credential`, `User` and `Admin` Provider
 
 ## Reading a header the Provider needs
 
-**A Provider reads a header or a cookie through a `Header` or `Cookie` section in its dependencies, as an Input does.** The field named `Header` (or `Cookie`) of the dependency struct is a section, not a provided type: it is decoded and checked before the Provider runs, a missing or malformed value is the 400 that names it, and the [OpenAPI document](./openapi.md) states it as a parameter of every route that runs the Provider. `req.Header(...)` still works, and is what a Provider made by `BearerAuth` uses inside; the section is for a value the Provider needs, so the client is told when it is missing.
+**A Provider reads a header, a cookie or a query value through a field of its bundle with the tag an Input field has.** The field is decoded and checked before the Provider runs with the same rules and defaults (`validate`, `pattern`, `default`), a missing or malformed value is the 400 that names it, and the [OpenAPI document](./openapi.md) states it as a parameter of every route that runs the Provider. `req.Header(...)` still works; the tagged field is for a value the Provider needs, so the client is told when it is missing.
 
 <!-- compiles: decls -->
 ```go
@@ -150,12 +161,10 @@ type Tenant struct{ Slug string }
 
 type TenantSlug string
 
-func tenantFromHeader(ctx context.Context, req bites.Request, deps struct {
-	Header struct {
-		XTenant TenantSlug `validate:"min=2,max=20"`
-	}
+func tenantFromHeader(ctx context.Context, d struct {
+	XTenant TenantSlug `header:"X-Tenant" validate:"min=2,max=20"`
 }) (Tenant, error) {
-	return Tenant{Slug: string(deps.Header.XTenant)}, nil
+	return Tenant{Slug: string(d.XTenant)}, nil
 }
 ```
 
@@ -168,11 +177,11 @@ Content-Type: application/problem+json
 {"title":"Bad Request","status":400,"errors":[{"location":"header.X-Tenant","message":"required","rule":"required"}]}
 ```
 
-The path and the body are the Input's: a `Path` or `Body` field in a Provider's dependencies is refused, since a Provider runs on routes whose paths and bodies differ. Ask for the value in the Input, or send it in a header. A `Query` section is the one exception, on the routes a browser opens without a header of its own (a WebSocket route, and a route that answers `Events`, which `EventSource` opens): there a Provider may read a ticket from the query, as [WebSockets](./websockets.md#a-browser-and-its-credential) shows; on any other route a Provider's `Query` is refused, naming the route. A `Header` the Input also has is decoded twice, once for each; the document lists the parameter once.
+The path and the body are the Input's: a `path` tag, or a `Body` or `Form` field, in a Provider's dependencies is refused, since a Provider runs on routes whose paths and bodies differ. Ask for the value in the Input, or send it in a header. A `query` tag is the one exception, on the routes a browser opens without a header of its own (a WebSocket route, and a route that answers `Events`, which `EventSource` opens): there a Provider may read a ticket from the query, as [WebSockets](./websockets.md#a-browser-and-its-credential) shows; on any other route a Provider's `query` field is refused, naming the route. A header the Input also has is decoded twice, once for each; the document lists the parameter once.
 
-## Providing for a Router or a single route
+## Providing for a Router
 
-**A Provider covers the scope it is registered in: the whole app, a Router and the groups made from it, or one route.** [`Router.Provide`](../reference/providers.md#routerprovide) registers for a Router, and the option [`bites.Provide`](../reference/providers.md#provide) for one route.
+**A Provider covers the scope it is registered in: the whole app, or a Router and the groups made from it.** [`Router.Provide`](../reference/providers.md#routerprovide) registers for a Router.
 
 <!-- compiles: body -->
 ```go
@@ -184,13 +193,16 @@ admin := app.Public().Group("/admin")
 admin.Provide(users.Admin)
 admin.Post("/purge", purge)
 
+hello := app.Public().Group("/hello")
+hello.Provide(localeFromHeader)
+hello.Get("", greet)
+
 app.Public().Get("/me", whoAmI)
-app.Public().Get("/hello", greet, bites.Provide(localeFromHeader))
 ```
 
 `/admin/purge` is covered by `users.Admin`, `/hello` has a Provider of its own that no other route sees, and `/me` has neither: a route whose Input asks for `Admin` outside that Router is refused by `App.Check`. Providers of an outer scope are visible inside it, so the admin routes read the app's `User` Provider without registering it again.
 
-**A type has one Provider in a scope, and a Router's replaces the app's for its routes.** A second `Provide` of a type on the same Router is refused. `Router.Provide` of a type the app or an enclosing Router provides replaces it for the Router's routes and the groups made from it, and `Check` logs the replacement at Info with both lines; the option [`Override`](../reference/providers.md#override) does the same for one route. The Providers that need the type, wherever they were registered, receive the replacement on the routes it covers.
+**A type has one Provider in a scope, and a Router's replaces the app's for its routes.** A second `Provide` of a type on the same Router is refused. `Router.Provide` of a type the app or an enclosing Router provides replaces it for the Router's routes and the groups made from it, and `Check` logs the replacement at Info with both lines. The Providers that need the type, wherever they were registered, receive the replacement on the routes it covers.
 
 <!-- compiles: body -->
 ```go
@@ -199,13 +211,13 @@ app.Provide(credentialFromHeader)
 app.Provide(users.FromCredential)
 
 internal := app.Public().Group("/internal")
-internal.Provide(func(ctx context.Context, req bites.Request, _ struct{}) (User, error) {
+internal.Provide(func(ctx context.Context, req bites.Request) (User, error) {
 	return User{Name: "service:" + req.Header("X-Service")}, nil
 })
 internal.Get("/me", whoAmI)
 ```
 
-Under `/internal`, `User` no longer comes from a credential, and the `Credential` Provider does not run there at all. [`Router.Provide`](../reference/providers.md#routerprovide) is the method; the function `Override` is the option for one route, refused when it has nothing to replace. A test uses either to put a fake user in place of the real one.
+Under `/internal`, `User` no longer comes from a credential, and the `Credential` Provider does not run there at all. A test uses the same call to put a fake user in place of the real one.
 
 ## A session on every route, and the user in the handlers that ask
 
@@ -243,7 +255,7 @@ func requireSession(r bites.RouteInfo) (bites.Middleware, error) {
 }
 
 // accountFromContext is the Provider: it does not authenticate, it reads what the guard proved.
-func accountFromContext(ctx context.Context, _ bites.Request, _ struct{}) (Account, error) {
+func accountFromContext(ctx context.Context, _ struct{}) (Account, error) {
 	acct, ok := ctx.Value(accountKey{}).(Account)
 	if !ok {
 		return Account{}, bites.Unauthorized("not signed in") // an exempt route that asked for a user
@@ -276,12 +288,8 @@ The guard sees a request before the Input is decoded, so it can read headers and
 **Every way to build the graph wrongly is a panic naming the route, the field and the line.** Each refusal is a row of the refusal table ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)):
 
 ```text
-GET /me: WhoAmI.User is not a section (Path, Query, Header, Cookie, Form or Body), and no Provider of User covers this route
+GET /me: WhoAmI.User is not a section (Path, Query, Header, Cookie, Form or Body), and no Provider of User covers this route; provide it with app.Provide
 	registered at main.go:21
-```
-
-```text
-GET /x: WithA.A needs PA (at main.go:12) needs PB, and no Provider of PB covers this route
 ```
 
 ```text
@@ -292,21 +300,40 @@ The full list:
 
 - a field of a type no Provider covers on that route, and a Provider whose dependency no Provider covers, naming the chain;
 - Providers that need each other (a cycle), and a Provider that needs its own type;
-- dependencies that are not a struct, or have an unexported field, or a nil function;
-- a `Path` or `Body` section in a Provider's dependencies, a `Query` section there on a route that is not a WebSocket route or an event stream, and a `Header`, `Cookie` or `Query` there that is not a struct;
-- a second Provider of a type in the same scope, or in an inner scope without `Override`, each naming where the first was registered;
-- an `Override` with no enclosing Provider to replace, and an `Override` of the same scope's own Provider;
-- a route that needs more than 16 Providers;
-- `Provide` or `Override` on a group after its first route or child group, and `app.Provide` after the app's first route or group, because the earlier route was checked without it ([ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)). The option spellings cannot be late.
+- a `D` that is a type no Provider provides (`int`), an unexported field of a bundle, and a nil function;
+- a `path` tag, a `Path`, `Form` or `Body` field and a section of the earlier form (`Header struct{...}`) in a Provider's dependencies, a tag a dependency does not read, and a `query` field on a route that is not a WebSocket route or an event stream;
+- an `APIKeyCredential` with no tag, tagged `query`, or asked for as the whole `D`;
+- a `T` that is an unnamed struct, `Request`, a credential type or an `Opt`;
+- a second Provider of a type in the same scope, naming where the first was registered;
+- a route that needs more than 16 Providers and policies;
+- `Provide` after `Check`, because the routes were compiled without it ([ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)).
 
 ## When a Provider runs, and what an error from it does
 
-**A Provider runs once a request, and only when the route needs it.** A route whose Input has no field of the type does not run that type's Provider, and two Providers that need `Credential` share one run. The order is decided at Registration: after the group and route middleware, before the Input is decoded ([ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)). Among the Providers, those made by `BearerAuth`, `BasicAuth`, `APIKeyAuth` and `CustomAuth` run first, so a request with no credential is the 401 whatever the order of the Input's fields; the others run in the order of the fields that ask for them, each after the Providers it needs. A tenant read from a header and a `User` from a token, on one request with neither, answers the 401. A `User` field and a malformed body on one request therefore answers the 401 and never the 400, and a Provider that does a database lookup is not run for a request a middleware refused.
+**A Provider runs once a request, and only when the route needs it.** A route whose Input has no field of the type does not run that type's Provider, and two Providers that need `Credential` share one run. The order is decided at Registration: after the app's and the Router's middleware, before the Input is decoded ([ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)). The Providers the route's policies need run first, then the policies; among the Input's Providers, those that read a credential run before the others, so a request with no credential is the 401 whatever the order of the Input's fields; the others run in the order of the fields that ask for them, each after the Providers it needs. A tenant read from a header and a `User` from a token, on one request with neither, answers the 401. A `User` field and a malformed body on one request therefore answers the 401 and never the 400, and a Provider that does a database lookup is not run for a request a middleware refused.
 
 **An error from a Provider is the answer.** The handler does not run, and the error is turned into a problem+json like a handler's: [`Unauthorized`](../reference/errors.md#unauthorized) and [`Forbidden`](../reference/errors.md#forbidden) for who the caller is, [`ServiceUnavailable`](../reference/errors.md#serviceunavailable) for a directory that is down, and any other error a 500 that does not leak its text ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md); see [errors](./errors.md)). A panic in a Provider is a 500 too, and the connection serves its next request.
 
-A provided field leaves no trace in the [OpenAPI document](./openapi.md): it is neither a parameter nor a body. What a Provider reads through its `Header` or `Cookie` section is a parameter of each route that runs it.
+**"Not signed in" and "signed in wrongly" are different, and `Opt[T]` tells them apart.** A field `Opt[User]` in an Input is filled when the Provider of `User` answers, and left absent when its error wraps `bites.ErrNoCredential`; any other error is the answer. A Provider of the application's that finds no credential says so:
+
+<!-- compiles: decls -->
+```go
+func userFromCookie(ctx context.Context, req bites.Request) (User, error) {
+	if _, ok := req.Cookie("sid"); !ok {
+		return User{}, fmt.Errorf("%w: %w", bites.ErrNoCredential, bites.Unauthorized("sign in first"))
+	}
+	return User{Name: "ada"}, nil
+}
+
+type Feed struct {
+	Viewer bites.Opt[User]
+}
+```
+
+A route that asks for `User` gets the 401; a route that asks for `Opt[User]` serves the signed-out page; a cookie that is present and wrong is a 401 on both.
+
+A provided field leaves no trace in the [OpenAPI document](./openapi.md): it is neither a parameter nor a body. What a Provider reads through its tagged fields is a parameter of each route that runs it.
 
 ## Cost
 
-**Providers add no allocation: a route with any number of them costs the 2 allocations of a plain typed request.** Each Provider's value and dependency struct live on the stack, in a frame that stays while the later Providers and the handler run below it ([ADR 0003](../adr/0003-the-trade-budget.md), the row for provided types). A Provider that reads a `Header` or `Cookie` section is 2 as well: the values are decoded into the request's slab, as the Input's are. A route runs at most 16.
+**Providers add no allocation: a route with any number of them costs the 2 allocations of a plain typed request.** Each Provider's value and dependency struct live on the stack, in a frame that stays while the later Providers and the handler run below it ([ADR 0003](../adr/0003-the-trade-budget.md), the row for provided types). A Provider that reads a header or a cookie field is 2 as well: the values are decoded into the request's slab, as the Input's are. A route runs at most 16 Providers and policies.

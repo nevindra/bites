@@ -23,6 +23,7 @@ var aliasTypes = map[string]reflect.Type{
 	"CloseInfo":       reflect.TypeFor[bites.CloseInfo](),
 	"ServerOnlyError": reflect.TypeFor[bites.ServerOnlyError](),
 	"CloseCause":      reflect.TypeFor[bites.CloseCause](),
+	"SendOnly":        reflect.TypeFor[bites.SendOnly](),
 }
 
 // go doc shows an alias with its own doc comment only, never the methods and fields of the type

@@ -77,8 +77,8 @@ func (w *wsc) nextRaw() (b0 byte, op ws.Opcode, p []byte) {
 }
 
 // echoRoute echoes each message and keeps no channel a test must drain, so a test may open many.
-func echoRoute(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
-	return bites.Inbox[wsOut, wsMsg]{OnMessage: func(_ context.Context, _ *bites.Socket[wsOut], m wsMsg) error { return s.Send(wsOut{Text: m.Text}) }}, nil
+func echoRoute(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+	return bites.Inbox[wsMsg]{OnMessage: func(_ context.Context, m wsMsg) error { return s.Send(wsOut{Text: m.Text}) }}, nil
 }
 
 func deflateApp(t *testing.T, opts ...func(*bites.Options)) *bitetest.Server {
@@ -216,9 +216,9 @@ func TestRSV1IsRefusedWithoutTheExtensionOnAContinuationAndOnAControlFrame(t *te
 func TestATopicMessageIsCompressedOnceForTheSocketsThatNegotiatedAndSentPlainToTheOthers(t *testing.T) {
 	topic := realtime.NewTopics[wsOut]("t.", realtime.NewLocalBroker(), realtime.TopicsOptions[wsOut]{})
 	srv, _, _ := startWS(t, func(app *bites.App) {
-		app.Public().WebSocket("/t", func(_ context.Context, _ struct{}, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
+		app.Public().WebSocket("/t", func(_ context.Context, _ struct{}, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
 			topic.Subscribe("1", s)
-			return bites.Inbox[wsOut, wsMsg]{}, nil
+			return bites.Inbox[wsMsg]{}, nil
 		})
 	}, func(o *bites.Options) { o.WebSocketCompression = &bites.WebSocketCompression{MinSize: 64} })
 	a, b := memWS(t, srv, "/t", offerDeflate), memWS(t, srv, "/t")
