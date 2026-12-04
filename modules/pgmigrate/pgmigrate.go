@@ -4,11 +4,14 @@
 // recorded in migrate.Table with its checksum, so instances that start together apply it once and
 // a migration changed after it was applied is refused.
 //
+// An application does not call it: it gives its sets to app.Manage beside the pg.Pool, whose
+// Migrate runs them through Run at start, before any Check. Run is for a program that is not an
+// app, such as a migration tool a deploy runs before the instances start:
+//
 //	//go:embed migrations/*.sql
 //	var files embed.FS
 //
-//	sub, _ := fs.Sub(files, "migrations")
-//	err := pgmigrate.Run(ctx, pool, migrate.FS("app", sub), jobs.Migrations(), sessions.Migrations())
+//	err := pgmigrate.Run(ctx, pool, migrate.FS("app", files, "migrations"))
 package pgmigrate
 
 import (
@@ -22,8 +25,8 @@ import (
 
 // DB is what Run applies migrations through: the one method it calls, Begin, since each version is
 // a transaction of its own under an advisory lock (taken with pg_advisory_xact_lock, so the lock
-// ends with the transaction and no pooled connection has to be held). A *pgxpool.Pool, a *pgx.Conn
-// and a pg.DB all satisfy it, so no Acquire is needed. Run takes the DB as an argument: it has no
+// ends with the transaction and no pooled connection has to be held). A *pg.Pool, a
+// *pgxpool.Pool, a *pgx.Conn and a pg.DB all satisfy it, so no Acquire is needed. Run takes the DB as an argument: it has no
 // Options.
 type DB interface {
 	Begin(ctx context.Context) (pgx.Tx, error)

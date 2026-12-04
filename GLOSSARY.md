@@ -866,3 +866,11 @@ _Avoid_: guard, filter, authorizer, SignedBy (the route option it replaced)
 **SendOnly**:
 `bites.SendOnly`, an `Inbox[struct{}]`: what the handler of a WebSocket the client only listens on returns, `return bites.SendOnly{}, topic.Subscribe(key, s)`. It has no `OnMessage`, so a message from the client closes the socket with 1003 and the reason `this socket takes no messages`.
 _Avoid_: `Inbox[struct{}]` written out, a no-op `OnMessage` to ignore the client, listen-only
+
+**Pool**:
+`pg.Pool`, the database of an application: a `pg.DB` that is also a Component made by `pg.Open(url, o)`. Given to `app.Manage`, it applies the migration Sets (it is the app's Migrator), connects and prepares every Declaration in its `Check`, feeds readiness with `Ready` and closes after the drain. It replaces the `*pgxpool.Pool` of `pg.Open`, `pg.Service` and `pg.Check` ([ADR 0099](docs/adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md)).
+_Avoid_: connection pool in prose about the Pool of bites (pgx's own pool is inside it), `pg.Service`, a `pg.Check` call in `main`
+
+**FeedQuery**:
+`pg.FeedQuery`, the paging parameters of a Feed as the query struct a client sends (`after`, `limit`), with their rules as tags, embedded in an Input and given to `Fetch` whole; `pg.PageQuery` is the same for a Page (`offset`, `limit`).
+_Avoid_: `pg.Limit` and `pg.Offset` as types, passing the cursor and the limit to `Fetch` apart

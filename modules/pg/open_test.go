@@ -1,0 +1,220 @@
+package pg
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/migrate"
+)
+
+// freshPool is a Pool on a schema of its own, dropped when the test ends, with no table in it.
+func freshPool(t *testing.T) *Pool {
+	t.Helper()
+	if noDB != "" {
+		t.Skip(noDB)
+	}
+	name := fmt.Sprintf("pooltest_%d_%d", os.Getpid(), time.Now().UnixNano())
+	if _, err := pool.Exec(ctx, `CREATE SCHEMA `+name); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pool.Exec(context.Background(), `DROP SCHEMA `+name+` CASCADE`) })
+	p := Open(bites.NewSecret(os.Getenv("BITES_PG_URL")+"?search_path="+name), Options{})
+	t.Cleanup(func() { p.Close() })
+	return p
+}
+
+func notesSet(name string) migrate.Set {
+	return migrate.Set{Name: name, Migrations: []migrate.Migration{
+		{Version: 1, SQL: `CREATE TABLE pool_notes (id bigint PRIMARY KEY)`},
+		{Version: 2, SQL: `ALTER TABLE pool_notes ADD COLUMN body text`},
+	}}
+}
+
+func TestAPoolOfAMalformedURLFailsCheckAndEveryStatementNamingTheLineAndNeverThePassword(t *testing.T) {
+	t.Parallel()
+	p := Open(bites.NewSecret("postgres://someone:hunter2@db.example:notaport/app"), Options{})
+	errs := []error{p.Check(ctx), p.Migrate(ctx, notesSet("x"))}
+	_, err := p.Exec(ctx, `SELECT 1`)
+	errs = append(errs, err)
+	_, err = p.Query(ctx, `SELECT 1`)
+	errs = append(errs, err)
+	_, err = p.Begin(ctx)
+	errs = append(errs, err, p.QueryRow(ctx, `SELECT 1`).Scan(new(int)))
+	for i, err := range errs {
+		mustContain(t, err, "pg.Open", "open_test.go:", "not a Postgres connection string", "postgres://user:password@host:5432/database")
+		if strings.Contains(err.Error(), "hunter2") {
+			t.Errorf("call %d: the error prints the password: %v", i, err)
+		}
+	}
+	// The usual reasons a URL is malformed hold the password: an @, a : or a # in it, a port that is no number.
+	for _, c := range []struct{ url, secret string }{
+		{"postgres://u:pa@ss:w/rd@db.example:5432/app", "pa@ss"},
+		{"postgres://u:s3cr#t@db.example:5432/app", "s3cr#t"},
+		{"postgres://u:s3cr3t%zz@db.example:5432/app", "s3cr3t%zz"},
+		{"postgres://u:s3cr3t@db.example:port/app", "s3cr3t"},
+		{"postgres://u:s3cr3t@[::1/app", "s3cr3t"},
+		{"host=db.example port=oops user=u password=s3cr3t dbname=app", "s3cr3t"},
+	} {
+		err := Open(bites.NewSecret(c.url), Options{}).Check(ctx)
+		if err == nil {
+			t.Errorf("%q: Check = nil; want the URL refused", c.url)
+			continue
+		}
+		for _, part := range []string{c.secret, "s3cr", "hunter"} {
+			if strings.Contains(err.Error(), part) {
+				t.Errorf("%q: the error prints %q of the password: %v", c.url, part, err)
+			}
+		}
+	}
+	if p.Ready() || p.ConnConfig() != nil {
+		t.Error("a Pool whose URL could not be read is ready or has a configuration")
+	}
+	if err := p.Close(); err != nil {
+		t.Errorf("Close of a Pool with no connections = %v", err)
+	}
+}
+
+func TestAPoolWhoseDatabaseIsDownFailsCheckSayingSoAndIsNeverReady(t *testing.T) {
+	t.Parallel()
+	p := Open(bites.NewSecret("postgres://u:p@127.0.0.1:1/app"), Options{ConnectTimeout: 500 * time.Millisecond})
+	defer p.Close()
+	mustContain(t, p.Check(ctx), "pg: cannot reach the database")
+	mustContain(t, p.Migrate(ctx, notesSet("x")), "pg: cannot reach the database")
+	if p.Ready() {
+		t.Error("a pool that never reached its database is ready")
+	}
+}
+
+func TestOpenRefusesANegativeMaxConnsNamingTheLine(t *testing.T) {
+	t.Parallel()
+	defer func() {
+		err, _ := recover().(error)
+		mustContain(t, err, "open_test.go:", "pg.Open", "Options.MaxConns is -1")
+	}()
+	Open(bites.NewSecret("postgres://u:p@127.0.0.1:1/app"), Options{MaxConns: -1})
+	t.Fatal("Open did not panic")
+}
+
+// Not parallel: it narrows the registry of declarations while it runs (withOnly), and a parallel test
+// that declares meanwhile would be checked with it.
+func TestAPoolChecksItsDeclarationsAtStartIsReadyAfterwardsAndNotAfterClose(t *testing.T) {
+	p := Open(bites.NewSecret(os.Getenv("BITES_PG_URL")+"?search_path="+schema), Options{})
+	if noDB != "" {
+		t.Skip(noDB)
+	}
+	if p.Ready() {
+		t.Fatal("a pool is ready before Check")
+	}
+	var err error
+	withOnly(t, []declared{users, findUser}, func() { err = p.Check(ctx) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.Ready() {
+		t.Error("the pool is not ready after a Check that passed")
+	}
+	bad := NewQuery[User](`SELECT id, emial FROM users`)
+	withOnly(t, []declared{bad}, func() { err = p.Check(ctx) })
+	mustContain(t, err, "open_test.go:", "pg.NewQuery[pg.User]", `column "emial" does not exist`)
+	p.Close()
+	if p.Ready() {
+		t.Error("the pool is ready after Close")
+	}
+}
+
+func TestAPoolMigratesTheSetsItIsGivenOnceAndEveryStatementSeesTheirTables(t *testing.T) {
+	t.Parallel()
+	p := freshPool(t)
+	set := notesSet("pool-test")
+	if err := p.Migrate(ctx, set); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Migrate(ctx, set); err != nil {
+		t.Fatalf("a second Migrate of the same set = %v; want nothing to apply", err)
+	}
+	if _, err := p.Exec(ctx, `INSERT INTO pool_notes (id, body) VALUES (1, 'x')`); err != nil {
+		t.Fatalf("the table of the set is not there: %v", err)
+	}
+	var applied int
+	if err := p.QueryRow(ctx, `SELECT count(*) FROM `+migrate.Table+` WHERE set_name = 'pool-test'`).Scan(&applied); err != nil || applied != 2 {
+		t.Fatalf("%d versions recorded, %v; want 2", applied, err)
+	}
+	err := p.Migrate(ctx, migrate.Set{Name: "pool-test", Migrations: []migrate.Migration{{Version: 1, SQL: `CREATE TABLE changed ()`}}})
+	mustContain(t, err, "version 1 was changed after it was applied")
+}
+
+// The rule of specs/pgmigrate-run, through the Pool: instances that start together each call
+// Migrate on their own pool of one database, and none fails on another's work.
+func TestPoolsThatMigrateTheSameDatabaseAtTheSameTimeApplyEachVersionOnceAndNoneFails(t *testing.T) {
+	t.Parallel()
+	first := freshPool(t)
+	url := first.pool.Config().ConnString()
+	var pools []*Pool
+	for range 4 {
+		p := Open(bites.NewSecret(url), Options{})
+		defer p.Close()
+		pools = append(pools, p)
+	}
+	set := notesSet("pool-together")
+	errs := make([]error, len(pools))
+	var wg sync.WaitGroup
+	for i, p := range pools {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = p.Migrate(ctx, set)
+		}()
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("instance %d: %v", i, err)
+		}
+	}
+	var applied int
+	if err := first.QueryRow(ctx, `SELECT count(*) FROM `+migrate.Table+` WHERE set_name = 'pool-together'`).Scan(&applied); err != nil || applied != 2 {
+		t.Fatalf("%d versions recorded, %v; want 2, each once", applied, err)
+	}
+}
+
+// An app that gives the pool and a set to Manage starts migrated and checked, serves /readyz as the
+// pool's Ready, and a start whose database cannot be reached is refused naming the pool.
+func TestAnAppManagingAPoolAndASetStartsMigratedAndCheckedAndReady(t *testing.T) {
+	p := freshPool(t)
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	app.Manage(p, notesSet("pool-app"))
+	insert := NewStatement(`INSERT INTO pool_notes (id) VALUES ($1)`) // the Check prepares it, so the set was applied first
+	withOnly(t, []declared{insert}, func() {
+		srv := bitetest.New(t, app)
+		srv.Get("/readyz").Expect(200)
+		if !p.Ready() {
+			t.Error("the pool is not ready once the app is")
+		}
+		if err := insert.ExecOne(ctx, p, 1); err != nil {
+			t.Fatalf("the app did not migrate its set: %v", err)
+		}
+	})
+}
+
+func TestAnAppWhoseDatabaseIsDownRefusesToStartNamingThePoolAndTheCause(t *testing.T) {
+	t.Parallel()
+	p := Open(bites.NewSecret("postgres://u:p@127.0.0.1:1/app"), Options{ConnectTimeout: 500 * time.Millisecond})
+	defer p.Close()
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	app.Manage(p, notesSet("pool-down"))
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	err := app.ListenAndServe(ctx, "127.0.0.1:0")
+	if err == nil || !strings.Contains(err.Error(), "*pg.Pool") || !strings.Contains(err.Error(), "Migrate") || !strings.Contains(err.Error(), "pg: cannot reach the database") {
+		t.Fatalf("ListenAndServe = %v; want a refusal that names the *pg.Pool, its Migrate and that it cannot reach the database", err)
+	}
+}

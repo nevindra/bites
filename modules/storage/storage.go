@@ -7,7 +7,11 @@
 // that returns File (the route's Policy decides who reads it), or through a temporary URL from a
 // Presigner, which the client uses against the store directly.
 //
-//	store, err := storage.NewLocal("var/uploads", storage.LocalOptions{})
+//	store := storage.NewLocal("var/uploads")
+//	app.Manage(store) // its Check fails the start when the directory is missing or cannot be written
+//
+//	// in a handler whose Input has a Form with a bites.FormFile:
+//	obj, err := store.PutFile(ctx, "avatars/"+id+".png", in.Form.Avatar)
 //
 //	// in a handler whose Input has Body bites.BodyReader, with MaxBody on the route:
 //	obj, err := store.Put(ctx, "avatars/"+id+".png", in.Body, storage.PutOptions{ContentType: "image/png"})
@@ -15,11 +19,15 @@
 //	// in a handler that serves it, with ranges and conditional requests answered:
 //	f, err := storage.Serve(ctx, store, "avatars/"+id+".png")
 //
-// Store is the least a disk must do: Put, Open, Stat, Delete and List. Anything beyond that is an
+// Store is the least a disk must do: Put, PutFile, Open, Stat, Delete and List. PutFile is the one
+// way a form's file is stored, so every disk has it (it is Put with the file's size and sniffed
+// type, and a disk of an application's own writes it as one line, putting the file's reader through
+// its own Put). Anything beyond that is an
 // optional interface the application asserts where it needs it, as it does Presigner: Copier (a
 // copy the store makes without moving the bytes) and Presigner (temporary URLs). A new capability
 // is added as another optional interface and never as a method of Store, so a disk written
-// against an earlier Store keeps compiling (a GCS or an Azure disk of an application's own). Copy
+// against an earlier Store keeps compiling (a GCS or an Azure disk of an application's own);
+// PutFile was a part of Store before the first release, which is why it is not one of them. Copy
 // is the function Copy, which uses a Copier when the disk is one and reads and writes otherwise.
 // List stays in Store because every store lists, and a disk that cannot has nothing to give a
 // cleanup job; a write-only disk is not a Store.
@@ -29,7 +37,8 @@
 // 500 whose cause is in the log.
 //
 // A test uses NewMemory in place of a disk, and a disk of an application's own is held to the same
-// promises by storagetest.TestStore. The only dependency is the core of bites.
+// promises by storagetest.TestStore. The only dependencies are the core of bites and, for the one
+// interface S3's HTTPClient is given (httpclient.Doer), the httpclient module beside it.
 package storage
 
 import (
@@ -90,6 +99,19 @@ type Store interface {
 	// unknown Size holds 8 MiB; Memory holds the object, being the disk of tests.
 	Put(ctx context.Context, key string, r io.Reader, o PutOptions) (Object, error)
 
+	// PutFile stores the file a form uploaded under key: it opens the file, writes its bytes with
+	// Put, closes it, and stores what the framework knows of it, the size it received and the type
+	// it sniffed from the bytes (FormFile.ContentType, never the client's claim), so a handler is
+	// one line and the stored object is served with the type of what it is:
+	//
+	//	obj, err := store.PutFile(ctx, "avatars/"+id+f.Ext(), in.Form.Avatar)
+	//
+	// Everything Put promises holds: the key rules, MaxSize, nothing visible until the whole file
+	// is written. A zero FormFile (an Opt that was not sent) is an error that says so, and nothing is
+	// stored. The cache control, the metadata and the create-only check of PutOptions are Put's:
+	// open the file and call Put to give them.
+	PutFile(ctx context.Context, key string, f bites.FormFile) (Object, error)
+
 	// Open returns the object's bytes. The reader is at the start, seeks (a ranged request seeks)
 	// and must be closed. A key that holds no object is ErrNotFound at Open, not at the first Read.
 	// The reader reads the object as Open found it: an object replaced while it is read fails the
@@ -145,6 +167,19 @@ func Copy(ctx context.Context, s Store, from, to string) error {
 		return retag("copy", to, err)
 	}
 	return nil
+}
+
+// putFile is PutFile of every disk: the file's bytes, with the size and the sniffed type it has.
+func putFile(ctx context.Context, s Store, key string, f bites.FormFile) (Object, error) {
+	if err := checkKey("put", key); err != nil {
+		return Object{}, err
+	}
+	r, err := f.Open()
+	if err != nil {
+		return Object{}, refused("put", key, fmt.Errorf("the file cannot be read: %w", err))
+	}
+	defer r.Close()
+	return s.Put(ctx, key, r, PutOptions{Size: f.Size, ContentType: f.ContentType})
 }
 
 // retag gives the error of a call made for another the name of the call the application made.
@@ -323,7 +358,7 @@ type statusError struct {
 }
 
 func (e *statusError) Error() string                 { return e.msg }
-func (e *statusError) HTTPError() *bites.StatusError { return bites.NewError(e.status, e.msg) }
+func (e *statusError) HTTPError() *bites.StatusError { return bites.NewError(e.status, "%s", e.msg) }
 func (e *statusError) Is(target error) bool          { return e.is != nil && target == e.is }
 
 // Error is the error of a call to a disk. It names the operation and the key and wraps the cause:

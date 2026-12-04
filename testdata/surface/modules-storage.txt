@@ -21,9 +21,9 @@ field ListOptions.After string
 field ListOptions.Limit int
 field ListOptions.Prefix string
 field LocalOptions.Clock bites.Clock
+field LocalOptions.GetLink func(key, attachment string, expires time.Time) (string, error)
 field LocalOptions.MaxSize int64
-field LocalOptions.Signer *bites.Signer
-field LocalOptions.URL string
+field LocalOptions.PutLink func(key string, size int64, expires time.Time) (string, error)
 field MemoryOptions.Clock bites.Clock
 field MemoryOptions.MaxSize int64
 field Object.CacheControl string
@@ -46,7 +46,7 @@ field S3Options.Bucket string
 field S3Options.Clock bites.Clock
 field S3Options.Credentials CredentialsFunc
 field S3Options.Endpoint string
-field S3Options.HTTPClient HTTPDoer
+field S3Options.HTTPClient httpclient.Doer
 field S3Options.MaxSize int64
 field S3Options.Region string
 field Signed.Expires time.Time
@@ -54,7 +54,8 @@ field Signed.Header map[string]string
 field Signed.Method string
 field Signed.URL string
 func Copy(ctx context.Context, s Store, from, to string) error
-func NewLocal(dir string, o LocalOptions) (*Local, error)
+func NewLocal(dir string) *Local
+func NewLocalWith(dir string, o LocalOptions) *Local
 func NewMemory(o MemoryOptions) *Memory
 func NewS3(o S3Options) *S3
 func Serve(ctx context.Context, s Store, key string) (bites.File, error)
@@ -62,7 +63,7 @@ func StaticCredentials(accessKey, secretKey, sessionToken string) CredentialsFun
 method Copier.Copy func(ctx context.Context, from, to string) error
 method Error.Error func() string
 method Error.Unwrap func() error
-method HTTPDoer.Do func(*http.Request) (*http.Response, error)
+method Local.Check func(ctx context.Context) error
 method Local.Close func() error
 method Local.Delete func(ctx context.Context, key string) error
 method Local.List func(ctx context.Context, o ListOptions) (Page, error)
@@ -70,6 +71,7 @@ method Local.Open func(ctx context.Context, key string) (io.ReadSeekCloser, erro
 method Local.PresignGet func(ctx context.Context, key string, o GetURL) (Signed, error)
 method Local.PresignPut func(ctx context.Context, key string, o PutURL) (Signed, error)
 method Local.Put func(ctx context.Context, key string, r io.Reader, po PutOptions) (Object, error)
+method Local.PutFile func(ctx context.Context, key string, f bites.FormFile) (Object, error)
 method Local.Stat func(ctx context.Context, key string) (Object, error)
 method Memory.Copy func(ctx context.Context, from, to string) error
 method Memory.Delete func(ctx context.Context, key string) error
@@ -78,6 +80,7 @@ method Memory.Open func(ctx context.Context, key string) (io.ReadSeekCloser, err
 method Memory.PresignGet func(ctx context.Context, key string, o GetURL) (Signed, error)
 method Memory.PresignPut func(ctx context.Context, key string, o PutURL) (Signed, error)
 method Memory.Put func(ctx context.Context, key string, r io.Reader, po PutOptions) (Object, error)
+method Memory.PutFile func(ctx context.Context, key string, f bites.FormFile) (Object, error)
 method Memory.Stat func(ctx context.Context, key string) (Object, error)
 method Presigner.PresignGet func(ctx context.Context, key string, o GetURL) (Signed, error)
 method Presigner.PresignPut func(ctx context.Context, key string, o PutURL) (Signed, error)
@@ -89,18 +92,19 @@ method S3.Open func(ctx context.Context, key string) (io.ReadSeekCloser, error)
 method S3.PresignGet func(ctx context.Context, key string, o GetURL) (Signed, error)
 method S3.PresignPut func(ctx context.Context, key string, o PutURL) (Signed, error)
 method S3.Put func(ctx context.Context, key string, r io.Reader, po PutOptions) (Object, error)
+method S3.PutFile func(ctx context.Context, key string, f bites.FormFile) (Object, error)
 method S3.Stat func(ctx context.Context, key string) (Object, error)
 method Store.Delete func(ctx context.Context, key string) error
 method Store.List func(ctx context.Context, o ListOptions) (Page, error)
 method Store.Open func(ctx context.Context, key string) (io.ReadSeekCloser, error)
 method Store.Put func(ctx context.Context, key string, r io.Reader, o PutOptions) (Object, error)
+method Store.PutFile func(ctx context.Context, key string, f bites.FormFile) (Object, error)
 method Store.Stat func(ctx context.Context, key string) (Object, error)
 type Copier interface
 type Credentials struct
 type CredentialsFunc func(ctx context.Context) (Credentials, error)
 type Error struct
 type GetURL struct
-type HTTPDoer interface
 type ListOptions struct
 type Local struct
 type LocalOptions struct

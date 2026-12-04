@@ -9,34 +9,47 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net/url"
 	"os"
 	"path"
+	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/nevindra/bites"
 )
 
-// LocalOptions configure a Local disk. The zero value is a disk that accepts objects up to
-// DefaultMaxSize.
+// LocalOptions configure a Local disk with NewLocalWith. The zero value is a disk that accepts
+// objects up to DefaultMaxSize and gives no temporary URL.
 type LocalOptions struct {
 	// MaxSize is the largest object Put accepts, in bytes. Zero is DefaultMaxSize (1 GiB); a
 	// negative value is refused.
 	MaxSize int64
-	// Signer and URL make Local a Presigner: a temporary URL is a bites signed URL (ADR 0101) of a
-	// route the application registers. URL is where the route lives, "/files" or
-	// "https://app.example.com/files": the URL of an object is URL + "/" + the key, percent-encoded,
-	// and the route is "GET /files/{key...}" given bites.SignedBy(Signer) and bites.Public(), which
-	// returns storage.Serve (and, for an upload, "PUT /files/{key...}" with a bites.BodyReader and a
-	// MaxBody, which calls Put with the "size" query parameter). Both are given or neither: Local with
-	// neither answers PresignGet and PresignPut with an error that says so. URL has no query, no
-	// fragment and no trailing "/".
-	Signer *bites.Signer
-	URL    string
+	// GetLink and PutLink make Local a Presigner: each signs the URL of one of the application's own
+	// routes, which a Local cannot know, so the application writes the line that does (ADR 0106,
+	// ADR 0107). Both are given or neither. PresignGet and PresignPut call them with the key (already
+	// checked) and the moment the link stops working (the clock's now plus the expiry the caller
+	// asked for), and Signed.URL is what they return, as Signer.SignURL returns it, with the scheme
+	// and host in front when the client is on another origin:
+	//
+	//	GetLink: func(key, attachment string, exp time.Time) (string, error) {
+	//		return signer.SignURL(f.show, FileIn{Key: key, Attachment: attachment}, exp)
+	//	},
+	//	PutLink: func(key string, size int64, exp time.Time) (string, error) {
+	//		return signer.SignURL(f.put, PutIn{Key: key, Size: size}, exp)
+	//	},
+	//
+	// The routes are the application's, each behind bites.SignedURL(signer) and each stating its
+	// policy: a GET that returns storage.Serve, and a PUT whose Body is a bites.BodyReader and that
+	// calls Put with the signed size. GetLink gets the Attachment name of GetURL, "" for none, for
+	// the GET route to set File.Attachment from. A Local with neither answers PresignGet and
+	// PresignPut with an error that says so.
+	GetLink func(key, attachment string, expires time.Time) (string, error)
+	PutLink func(key string, size int64, expires time.Time) (string, error)
 	// Clock gives the expiry of a temporary URL its starting point. Nil is the system clock.
 	Clock bites.Clock
 }
@@ -66,49 +79,118 @@ type LocalOptions struct {
 // IfNoneMatch hard-links the new file to the key, so it needs a file system that has hard links
 // (every Linux and macOS one but FAT and some network mounts, where it is an error naming that).
 //
-// Local is a Presigner only when LocalOptions gives it a Signer, and a key may not be both an object and a folder
+// Local is a Component (give it to App.Manage): its Check fails, naming the directory and the
+// reason, when the directory does not exist or cannot be written, so the app does not start with a
+// disk it cannot use, and its Close lets go of the directory. It opens the directory when it is
+// first used, so a Local that was never given to Manage works in a test; a call on a directory that
+// is missing is an error that says so, never a created directory. Local is a Presigner only when
+// LocalOptions gives it GetLink and PutLink, and a key may not be both an object and a folder
 // (ErrConflict). List is in key order whatever the file system's own order is, and its memory is a
 // folder's listing for each level of depth.
 type Local struct {
-	root   *os.Root
-	max    int64
-	signer *bites.Signer
-	prefix string // URL, without a trailing slash
-	clock  bites.Clock
+	dir     string
+	max     int64
+	getLink func(key, attachment string, expires time.Time) (string, error)
+	putLink func(key string, size int64, expires time.Time) (string, error)
+	clock   bites.Clock
+
+	mu     sync.Mutex
+	root   *os.Root // opened by the first call; read only after open() returned nil, and never set to nil again
+	closed bool
 }
 
-// NewLocal returns the disk that keeps its objects in dir, creating dir when it does not exist.
-// It fails when dir cannot be created or opened. Close the disk at shutdown.
-func NewLocal(dir string, o LocalOptions) (*Local, error) {
-	if dir == "" {
-		return nil, errors.New("storage.NewLocal: dir is empty: give the directory that holds the files, for example var/uploads")
+// NewLocal returns the disk that keeps its objects in dir, a directory that exists. Give it to
+// App.Manage: its Check fails the start when dir is missing or cannot be written, and its Close
+// lets go of the directory. NewLocal touches nothing on disk. It panics, "storage.NewLocal: reason"
+// and "registered at file.go:N" on the next line, when dir is empty; use NewLocalWith for the
+// options.
+func NewLocal(dir string) *Local {
+	return newLocal("NewLocal", dir, LocalOptions{})
+}
+
+// NewLocalWith is NewLocal with the options of LocalOptions: the largest object, the clock, and
+// the two functions that make temporary URLs. It panics, "storage.NewLocalWith: reason" and
+// "registered at file.go:N" on the next line, when dir is empty, MaxSize is negative, or only one of
+// GetLink and PutLink is given.
+func NewLocalWith(dir string, o LocalOptions) *Local {
+	return newLocal("NewLocalWith", dir, o)
+}
+
+func newLocal(fn, dir string, o LocalOptions) *Local {
+	refuse := func(format string, args ...any) {
+		_, file, line, _ := runtime.Caller(3)
+		panic(fmt.Sprintf("storage.%s: %s\n\tregistered at %s:%d", fn, fmt.Sprintf(format, args...), filepath.Base(file), line))
 	}
-	if o.MaxSize < 0 {
-		return nil, fmt.Errorf("storage.NewLocal: MaxSize %d is negative: give a number of bytes, or 0 for %d", o.MaxSize, DefaultMaxSize)
+	switch {
+	case dir == "":
+		refuse("dir is empty: give the directory that holds the files, for example var/uploads")
+	case o.MaxSize < 0:
+		refuse("MaxSize %d is negative: give a number of bytes, or 0 for %d", o.MaxSize, DefaultMaxSize)
+	case (o.GetLink == nil) != (o.PutLink == nil):
+		refuse("GetLink and PutLink go together: give both to make temporary URLs, or neither")
 	}
 	if o.MaxSize == 0 {
 		o.MaxSize = DefaultMaxSize
 	}
-	if (o.Signer == nil) != (o.URL == "") {
-		return nil, errors.New("storage.NewLocal: Signer and URL go together: give both to make temporary URLs, or neither")
-	}
-	if o.URL != "" {
-		if u, err := url.Parse(o.URL); err != nil || u.RawQuery != "" || u.Fragment != "" || strings.HasSuffix(o.URL, "/") || (u.Host == "") != (u.Scheme == "") || (u.Host == "" && !strings.HasPrefix(o.URL, "/")) {
-			return nil, fmt.Errorf("storage.NewLocal: URL %q is not where the route is: give \"/files\" or \"https://app.example.com/files\", with no query and no trailing slash", o.URL)
-		}
-	}
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return nil, fmt.Errorf("storage.NewLocal: %w", err)
-	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return nil, fmt.Errorf("storage.NewLocal: %w", err)
-	}
-	return &Local{root: root, max: o.MaxSize, signer: o.Signer, prefix: o.URL, clock: o.Clock}, nil
+	return &Local{dir: dir, max: o.MaxSize, getLink: o.GetLink, putLink: o.PutLink, clock: o.Clock}
 }
 
-// Close releases the directory. Calls after it fail.
-func (l *Local) Close() error { return l.root.Close() }
+// open opens the directory on the first call. The mutex orders it before every use of l.root.
+func (l *Local) open() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	switch {
+	case l.closed:
+		return errors.New("the disk is closed")
+	case l.root != nil:
+		return nil
+	}
+	root, err := os.OpenRoot(l.dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("the directory %q does not exist: create it (mkdir -p %s), or give NewLocal the directory that holds the files", l.dir, l.dir)
+		}
+		return fmt.Errorf("the directory %q cannot be opened: %w", l.dir, err)
+	}
+	l.root = root
+	return nil
+}
+
+// ready is open, as the *Error of a call that was refused before it began.
+func (l *Local) ready(op, key string) error {
+	if err := l.open(); err != nil {
+		return refused(op, key, err)
+	}
+	return nil
+}
+
+// Check implements bites.Checker: the directory exists and a file can be created in it. It leaves
+// nothing behind.
+func (l *Local) Check(ctx context.Context) error {
+	if err := l.open(); err != nil {
+		return fmt.Errorf("storage: %w", err)
+	}
+	tmp, f, err := l.createTemp(".")
+	if err != nil {
+		return fmt.Errorf("storage: the directory %q cannot be written: %w", l.dir, err)
+	}
+	f.Close()
+	l.root.Remove(tmp)
+	return nil
+}
+
+// Close lets go of the directory. Calls after it fail.
+func (l *Local) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.closed = true
+	if l.root == nil {
+		return nil
+	}
+	// l.root stays set: a call that passed open() before the Close reads it without the mutex and
+	// gets the error of a closed directory, not a nil pointer.
+	return l.root.Close()
+}
 
 func notFound(err error) bool {
 	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
@@ -188,6 +270,9 @@ func (l *Local) Put(ctx context.Context, key string, r io.Reader, po PutOptions)
 	}
 	if err := ctx.Err(); err != nil {
 		return Object{}, refused("put", key, err)
+	}
+	if err := l.ready("put", key); err != nil {
+		return Object{}, err
 	}
 	if po.IfNoneMatch {
 		if fi, err := l.root.Lstat(key); err == nil && !fi.IsDir() {
@@ -270,6 +355,11 @@ func (l *Local) Put(ctx context.Context, key string, r io.Reader, po PutOptions)
 	return o, nil
 }
 
+// PutFile implements Store.
+func (l *Local) PutFile(ctx context.Context, key string, f bites.FormFile) (Object, error) {
+	return putFile(ctx, l, key, f)
+}
+
 // putErr turns the file system's refusal to hold a key into ErrConflict when that is what it is.
 func (l *Local) putErr(key string, err error) error {
 	if errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.EEXIST) || errors.Is(err, syscall.EISDIR) {
@@ -300,6 +390,9 @@ func (l *Local) Open(ctx context.Context, key string) (io.ReadSeekCloser, error)
 	if err := ctx.Err(); err != nil {
 		return nil, refused("open", key, err)
 	}
+	if err := l.ready("open", key); err != nil {
+		return nil, err
+	}
 	f, err := l.root.Open(key)
 	if err != nil {
 		return nil, l.readErr("open", key, err)
@@ -327,6 +420,9 @@ func (l *Local) Stat(ctx context.Context, key string) (Object, error) {
 	if err := ctx.Err(); err != nil {
 		return Object{}, refused("stat", key, err)
 	}
+	if err := l.ready("stat", key); err != nil {
+		return Object{}, err
+	}
 	fi, err := l.root.Stat(key)
 	if err != nil {
 		return Object{}, l.readErr("stat", key, err)
@@ -345,6 +441,9 @@ func (l *Local) Delete(ctx context.Context, key string) error {
 	}
 	if err := ctx.Err(); err != nil {
 		return refused("delete", key, err)
+	}
+	if err := l.ready("delete", key); err != nil {
+		return err
 	}
 	fi, err := l.root.Lstat(key)
 	if err != nil {
@@ -368,6 +467,9 @@ func (l *Local) Delete(ctx context.Context, key string) error {
 // List implements Store.
 func (l *Local) List(ctx context.Context, o ListOptions) (Page, error) {
 	if err := checkList(o); err != nil {
+		return Page{}, err
+	}
+	if err := l.ready("list", ""); err != nil {
 		return Page{}, err
 	}
 	limit := limitOf(o)
@@ -459,56 +561,41 @@ func (l *Local) now() time.Time {
 	return time.Now()
 }
 
-var errNoSigner = errors.New("this Local has no Signer: give LocalOptions a Signer and the URL of the route that serves it to make temporary URLs, or serve the file through a handler that returns storage.Serve")
+var errNoLinks = errors.New("this Local makes no temporary URLs: give NewLocalWith the GetLink and PutLink that sign the application's two routes (signer.SignURL), or serve the file through a handler that returns storage.Serve")
 
-// signURL signs the URL of an object for a method. The path and query are signed; the scheme and
-// host of URL are not, and are put back in front.
-func (l *Local) signURL(method, key string, q url.Values, d time.Duration) (string, time.Time, error) {
-	exp := l.now().Add(d)
-	p := l.prefix
-	host := ""
-	if u, _ := url.Parse(p); u.Host != "" {
-		host, p = u.Scheme+"://"+u.Host, u.EscapedPath()
-	}
-	signed, err := l.signer.Sign(method, p+"/"+uriEncode(key, true), q, exp)
-	if err != nil {
-		return "", time.Time{}, err
-	}
-	return host + signed, exp, nil
-}
-
-// PresignGet implements Presigner. The URL is signed for GET; Attachment, when given, is its
-// "attachment" query parameter, which the route reads to set File.Attachment.
+// PresignGet implements Presigner. GetLink signs the URL; Attachment, when given, is the name it is
+// asked to carry, for the application's route to set File.Attachment from.
 func (l *Local) PresignGet(ctx context.Context, key string, o GetURL) (Signed, error) {
 	if err := checkKey("presign", key); err != nil {
 		return Signed{}, err
 	}
-	if l.signer == nil {
-		return Signed{}, refused("presign", key, errNoSigner)
+	if l.getLink == nil {
+		return Signed{}, refused("presign", key, errNoLinks)
 	}
 	d, err := checkExpires(o.Expires)
 	if err != nil {
 		return Signed{}, err
 	}
-	var q url.Values
+	exp := l.now().Add(d)
+	attachment := ""
 	if o.Attachment != "" {
-		q = url.Values{"attachment": {attachmentName(o.Attachment)}}
+		attachment = attachmentName(o.Attachment)
 	}
-	u, exp, err := l.signURL("GET", key, q, d)
+	u, err := l.getLink(key, attachment, exp)
 	if err != nil {
-		return Signed{}, refused("presign", key, err)
+		return Signed{}, refused("presign", key, fmt.Errorf("GetLink failed: %w", err))
 	}
 	return Signed{Method: "GET", URL: u, Expires: exp}, nil
 }
 
-// PresignPut implements Presigner. The URL is signed for PUT with the "size" query parameter,
-// which the route passes to Put as its size, so a body of another length is ErrSizeMismatch.
+// PresignPut implements Presigner. PutLink signs the URL with the size, which the application's
+// route passes to Put, so a body of another length is ErrSizeMismatch.
 func (l *Local) PresignPut(ctx context.Context, key string, o PutURL) (Signed, error) {
 	if err := checkKey("presign", key); err != nil {
 		return Signed{}, err
 	}
-	if l.signer == nil {
-		return Signed{}, refused("presign", key, errNoSigner)
+	if l.putLink == nil {
+		return Signed{}, refused("presign", key, errNoLinks)
 	}
 	d, err := checkExpires(o.Expires)
 	if err != nil {
@@ -517,9 +604,10 @@ func (l *Local) PresignPut(ctx context.Context, key string, o PutURL) (Signed, e
 	if o.Size < 0 || o.Size > l.max {
 		return Signed{}, refused("presign", key, fmt.Errorf("%w: Size %d is outside 0 to %d (MaxSize): a direct upload states the exact size", ErrTooLarge, o.Size, l.max))
 	}
-	u, exp, err := l.signURL("PUT", key, url.Values{"size": {strconv.FormatInt(o.Size, 10)}}, d)
+	exp := l.now().Add(d)
+	u, err := l.putLink(key, o.Size, exp)
 	if err != nil {
-		return Signed{}, refused("presign", key, err)
+		return Signed{}, refused("presign", key, fmt.Errorf("PutLink failed: %w", err))
 	}
 	return Signed{Method: "PUT", URL: u, Header: map[string]string{"Content-Length": strconv.FormatInt(o.Size, 10)}, Expires: exp}, nil
 }

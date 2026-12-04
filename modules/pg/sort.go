@@ -128,7 +128,7 @@ type SortedFeed[T any, P SortSpec] struct {
 }
 
 // NewSortedFeed declares a query read in pages after a cursor, ordered by a column a client names
-// from the list the spec P holds, at package level so pg.Check prepares it before the first
+// from the list the spec P holds, at package level so Pool.Check prepares it before the first
 // request:
 //
 //	type UserSort struct{}
@@ -140,9 +140,8 @@ type SortedFeed[T any, P SortSpec] struct {
 //	var usersList = pg.NewSortedFeed[User, UserSort](`SELECT id, name, created_at FROM users WHERE org_id = $1`)
 //
 //	type ListUsers struct {
-//		Sort  pg.Sort[UserSort]    `query:"sort" default:"-created_at"` // ?sort=name ascending, ?sort=-created_at descending
-//		After bites.Opt[pg.Cursor] `query:"after" validate:"min=1,max=1024" pattern:"^[A-Za-z0-9_-]+$"`
-//		Limit pg.Limit             `query:"limit" validate:"min=1,max=200" default:"50"`
+//		Sort pg.Sort[UserSort] `query:"sort" default:"-created_at"` // ?sort=name ascending, ?sort=-created_at descending
+//		pg.FeedQuery           // ?after=<cursor>&limit=50
 //	}
 //
 // P.SortBy().Unique is a column that is unique among the rows (an id): every order ends with it,
@@ -166,14 +165,13 @@ func NewSortedFeed[T any, P SortSpec](sql string) *SortedFeed[T, P] {
 	return f
 }
 
-// Fetch is Feed.Fetch of the sort: the page after after (absent: the first page) of at most limit
-// rows in the order sort names. A sort the spec does not list, and an empty one, are errors that
+// Fetch is Feed.Fetch of the sort: the page q asks for, in the order sort names. A sort the spec does not list, and an empty one, are errors that
 // say what to change.
-func (f *SortedFeed[T, P]) Fetch(ctx context.Context, db DB, sort Sort[P], after bites.Opt[Cursor], limit Limit, args ...any) (FeedPage[T], error) {
+func (f *SortedFeed[T, P]) Fetch(ctx context.Context, db DB, sort Sort[P], q FeedQuery, args ...any) (FeedPage[T], error) {
 	if _, err := f.s.order(sort, f.s.where); err != nil {
 		return FeedPage[T]{}, err
 	}
-	return f.feeds[sort].Fetch(ctx, db, after, limit, args...)
+	return f.feeds[sort].Fetch(ctx, db, q, args...)
 }
 
 // SortedPage is a Page whose order the client chooses among the columns the spec allows. Make one
@@ -184,7 +182,7 @@ type SortedPage[T any, P SortSpec] struct {
 }
 
 // NewSortedPage declares a query read in pages by offset with its total, ordered by a column a
-// client names from the list the spec P holds, at package level so pg.Check prepares it before
+// client names from the list the spec P holds, at package level so Pool.Check prepares it before
 // the first request. Everything is as NewSortedFeed's: the spec, its Unique and Columns, the
 // values (name and -name), the pg.Sort field with its default tag, a Page of its own for
 // each value, and the panics.
@@ -198,12 +196,11 @@ func NewSortedPage[T any, P SortSpec](sql string) *SortedPage[T, P] {
 	return p
 }
 
-// Fetch is Page.Fetch of the sort: the page of at most limit rows after offset rows in the order
-// sort names, and the total. A sort the spec does not list, and an empty one, are errors that say
+// Fetch is Page.Fetch of the sort: the page q asks for, in the order sort names, and the total. A sort the spec does not list, and an empty one, are errors that say
 // what to change.
-func (p *SortedPage[T, P]) Fetch(ctx context.Context, db DB, sort Sort[P], offset Offset, limit Limit, args ...any) (OffsetPage[T], error) {
+func (p *SortedPage[T, P]) Fetch(ctx context.Context, db DB, sort Sort[P], q PageQuery, args ...any) (OffsetPage[T], error) {
 	if _, err := p.s.order(sort, p.s.where); err != nil {
-		return OffsetPage[T]{Offset: offset}, err
+		return OffsetPage[T]{Offset: q.Offset}, err
 	}
-	return p.pages[sort].Fetch(ctx, db, offset, limit, args...)
+	return p.pages[sort].Fetch(ctx, db, q, args...)
 }

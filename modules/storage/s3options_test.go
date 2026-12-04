@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/storage"
 )
 
@@ -152,7 +154,7 @@ func TestS3WhoseCredentialsFunctionFailsSendsNothingAndSaysSo(t *testing.T) {
 	}
 }
 
-func TestAnS3DiskMakesItsRequestsWithAnyHTTPDoer(t *testing.T) {
+func TestAnS3DiskMakesItsRequestsWithAnyHTTPClientDoer(t *testing.T) {
 	f := &fakeS3{objs: map[string]fakeObject{}}
 	srv := httptest.NewServer(f)
 	defer srv.Close()
@@ -179,4 +181,32 @@ func TestStaticCredentialsWithAnEmptyKeyPanicsNamingTheLine(t *testing.T) {
 		}
 	}()
 	storage.StaticCredentials("a", "", "")
+}
+
+func TestAnS3DiskStoresAFormFileWithTheSniffedTypeAndTheSizeItReceived(t *testing.T) {
+	f := &fakeS3{objs: map[string]fakeObject{}}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	s := storage.NewS3(storage.S3Options{Endpoint: srv.URL, Region: "us-east-1", Bucket: "bucket", Credentials: storage.StaticCredentials("a", "b", "")})
+	type in struct {
+		Form struct {
+			File bites.FormFile `validate:"maxsize=1MiB"`
+		}
+	}
+	app := bites.New()
+	app.Public().Post("/put", func(ctx context.Context, in in) (bites.OK[storage.Object], error) {
+		o, err := s.PutFile(ctx, "up/a.dat", in.Form.File)
+		return bites.OK[storage.Object]{Body: o}, err
+	})
+	png := append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 40)...)
+	r := bitetest.New(t, app).PostForm("/put", bitetest.Form{"file": bitetest.FileField{Name: "a.txt", ContentType: "text/plain", Data: png}}).Expect(200)
+	if got := bitetest.JSON[storage.Object](r); got.Size != int64(len(png)) {
+		t.Fatalf("PutFile returned %+v, want size %d", got, len(png))
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	o, ok := f.objs["up/a.dat"]
+	if !ok || len(o.body) != len(png) || o.header.Get("Content-Type") != "image/png" {
+		t.Fatalf("the store holds %d bytes of type %q (found: %v), want %d bytes of image/png: the type is the sniffed one, not the client's text/plain", len(o.body), o.header.Get("Content-Type"), ok, len(png))
+	}
 }

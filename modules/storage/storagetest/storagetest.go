@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/storage"
 )
 
@@ -705,3 +706,82 @@ func (zeros) Read(p []byte) (int, error) { clear(p); return len(p), nil }
 type errReader struct{}
 
 func (errReader) Read([]byte) (int, error) { return 0, errors.New("the connection broke") }
+
+// putFileIn is the Input of the route TestPutFile registers: a title and one file of any type.
+type putFileIn struct {
+	Key  string `query:"key"`
+	Form struct {
+		File bites.FormFile `validate:"maxsize=1MiB"`
+	}
+}
+
+// TestPutFile holds a disk's PutFile to its promise: the file a form uploaded is stored whole,
+// with the size the framework received and the type it sniffed from the bytes, never the type the
+// client declared; the key rules and MaxSize are Put's; a file that cannot be read stores nothing.
+// It serves a route of its own through bitetest, so it needs only the disk. newStore is called once
+// for each subtest, as for TestStore.
+func TestPutFile(t *testing.T, newStore func(t *testing.T) storage.Store) {
+	t.Helper()
+	if newStore == nil {
+		t.Fatal("storagetest.TestPutFile: newStore is nil: give a function that returns an empty storage.Store")
+	}
+	png := append([]byte("\x89PNG\r\n\x1a\n"), bytes.Repeat([]byte{0}, 64)...)
+	run := func(name string, f func(t *testing.T, s storage.Store, c *bitetest.Client)) {
+		t.Run(name, func(t *testing.T) {
+			s := newStore(t)
+			app := bites.New()
+			app.Public().Post("/put", func(ctx context.Context, in putFileIn) (bites.OK[storage.Object], error) {
+				obj, err := s.PutFile(ctx, in.Key, in.Form.File)
+				return bites.OK[storage.Object]{Body: obj}, err
+			})
+			f(t, s, bitetest.New(t, app))
+		})
+	}
+	run("a file is stored whole with the type sniffed from its bytes and the size received", func(t *testing.T, s storage.Store, c *bitetest.Client) {
+		r := c.PostForm("/put?key=up/a.dat", bitetest.Form{"file": bitetest.FileField{Name: "a.txt", ContentType: "text/plain", Data: png}}).Expect(200)
+		got := bitetest.JSON[storage.Object](r)
+		if got.Size != int64(len(png)) || got.ContentType != "image/png" {
+			t.Fatalf("PutFile returned %+v, want size %d and image/png (the bytes say PNG, the client said text/plain)", got, len(png))
+		}
+		o, err := s.Stat(context.Background(), "up/a.dat")
+		if err != nil || o.Size != int64(len(png)) || !sameType(o.ContentType, "image/png") {
+			t.Fatalf("Stat = %+v, %v", o, err)
+		}
+		rc, err := s.Open(context.Background(), "up/a.dat")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rc.Close()
+		if b, _ := io.ReadAll(rc); !bytes.Equal(b, png) {
+			t.Fatalf("the stored bytes differ: %d of %d", len(b), len(png))
+		}
+	})
+	run("an empty file is stored as an empty object", func(t *testing.T, s storage.Store, c *bitetest.Client) {
+		c.PostForm("/put?key=up/empty.bin", bitetest.Form{"file": bitetest.File("e.bin", []byte{})}).Expect(200)
+		if o, err := s.Stat(context.Background(), "up/empty.bin"); err != nil || o.Size != 0 {
+			t.Fatalf("Stat = %+v, %v", o, err)
+		}
+	})
+	run("a key the rules refuse is a 400 and stores nothing", func(t *testing.T, s storage.Store, c *bitetest.Client) {
+		c.PostForm("/put?key=../x", bitetest.Form{"file": bitetest.File("x.png", png)}).Expect(400)
+		if pg, err := s.List(context.Background(), storage.ListOptions{}); err != nil || len(pg.Objects) != 0 {
+			t.Fatalf("List = %+v, %v", pg, err)
+		}
+	})
+	run("a second file under one key replaces the first", func(t *testing.T, s storage.Store, c *bitetest.Client) {
+		c.PostForm("/put?key=k.bin", bitetest.Form{"file": bitetest.File("a", []byte("one"))}).Expect(200)
+		c.PostForm("/put?key=k.bin", bitetest.Form{"file": bitetest.File("a", []byte("three"))}).Expect(200)
+		if o, err := s.Stat(context.Background(), "k.bin"); err != nil || o.Size != 5 {
+			t.Fatalf("Stat = %+v, %v", o, err)
+		}
+	})
+	run("a file that was never sent is an error that says so and stores nothing", func(t *testing.T, s storage.Store, _ *bitetest.Client) {
+		_, err := s.PutFile(context.Background(), "k.bin", bites.FormFile{})
+		if err == nil || !strings.Contains(err.Error(), "holds no file") {
+			t.Fatalf("PutFile of the zero FormFile = %v, want an error naming it", err)
+		}
+		if _, err := s.Stat(context.Background(), "k.bin"); !errors.Is(err, storage.ErrNotFound) {
+			t.Fatalf("Stat = %v, want ErrNotFound", err)
+		}
+	})
+}

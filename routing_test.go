@@ -341,7 +341,7 @@ func TestRoutesListsEveryRouteInTheOrderItWasRegisteredAsUseEachSeesIt(t *testin
 		api.Get("/users", ok[Empty], bites.Tag("api"), bites.Tag("users"))
 		a.Public().WebSocket("/rooms/{id}", room.join)
 		a.Public().Static("/assets", bites.Static{FS: staticFS(t)})
-		stdhttp.Mount(a.Public(), "/debug/", http.NotFoundHandler())
+		stdhttp.Handle(a.Public(), "/debug/", http.NotFoundHandler())
 	})
 	got := app.Routes()
 	if len(got) != 6+len(stdhttp.Methods()) || !reflect.DeepEqual(got, seen) {

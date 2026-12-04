@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/modules/httpclient"
 )
 
 const (
@@ -56,12 +57,6 @@ func StaticCredentials(accessKey, secretKey, sessionToken string) CredentialsFun
 	return func(context.Context) (Credentials, error) { return c, nil }
 }
 
-// HTTPDoer is what S3 makes its requests with: the one method of *http.Client, so that is a fit,
-// and so is the httpclient module's *Client, which adds timeouts, retries and a trace to the call.
-type HTTPDoer interface {
-	Do(*http.Request) (*http.Response, error)
-}
-
 // S3Options configure the S3 disk. Region, Bucket and Credentials are required.
 type S3Options struct {
 	// Endpoint is the address of the store, "https://s3.eu-west-1.amazonaws.com" or
@@ -90,7 +85,7 @@ type S3Options struct {
 	// context is the bound. A client given has the same responsibility, and must not follow
 	// redirects, which would send the signature somewhere the store did not name. An Error's Sent is
 	// read from the request's trace, which both clients fire.
-	HTTPClient HTTPDoer
+	HTTPClient httpclient.Doer
 	// Clock gives the time a request or a temporary URL is signed at. Nil is the system clock.
 	Clock bites.Clock
 }
@@ -111,7 +106,7 @@ type S3 struct {
 	base   *url.URL
 	bucket string
 	max    int64
-	hc     HTTPDoer
+	hc     httpclient.Doer
 	clock  bites.Clock
 }
 
@@ -334,6 +329,11 @@ func (s *S3) Check(ctx context.Context) error {
 	}
 	io.Copy(io.Discard, io.LimitReader(resp.Body, s3ErrorBody))
 	return resp.Body.Close()
+}
+
+// PutFile implements Store.
+func (s *S3) PutFile(ctx context.Context, key string, f bites.FormFile) (Object, error) {
+	return putFile(ctx, s, key, f)
 }
 
 // Put implements Store.

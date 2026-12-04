@@ -75,7 +75,7 @@ func Tx(ctx context.Context, db DB, opts TxOptions, fn func(tx DB) error) (err e
 			BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
 		})
 		if !ok {
-			return fmt.Errorf("pg: %s: %T cannot begin a transaction with options: give the *pgxpool.Pool or the *pgx.Conn", where, db)
+			return fmt.Errorf("pg: %s: %T cannot begin a transaction with options: give the *pg.Pool or the *pgx.Conn", where, db)
 		}
 		mode := pgx.ReadWrite
 		if opts.ReadOnly {

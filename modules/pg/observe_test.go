@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nevindra/bites"
 )
 
 type recorder struct {
@@ -153,11 +154,8 @@ func poolFor(t *testing.T, opts Options) DB {
 	if noDB != "" {
 		t.Skip(noDB)
 	}
-	p, err := Open(ctx, os.Getenv("BITES_PG_URL")+"?search_path="+schema, opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(p.Close)
+	p := Open(bites.NewSecret(os.Getenv("BITES_PG_URL")+"?search_path="+schema), opts)
+	t.Cleanup(func() { p.Close() })
 	return p
 }
 
@@ -237,18 +235,21 @@ func TestOpenRefusesAnObserverTogetherWithALogOrASlowQueryAndInstallsNoTracerWhe
 	t.Parallel()
 	obs := func(context.Context, Event) {}
 	for _, o := range []Options{{Observer: obs, SlowQuery: time.Second}, {Observer: obs, Log: slog.Default()}} {
-		_, err := Open(ctx, "postgres://u:p@127.0.0.1:1/app", o)
-		mustContain(t, err, "Options.Observer replaces the logging", "Log", "SlowQuery")
+		func() {
+			defer func() {
+				p := recover()
+				err, _ := p.(error)
+				mustContain(t, err, "observe_test.go:", "pg.Open", "Options.Observer replaces the logging", "Log", "SlowQuery")
+			}()
+			Open(bites.NewSecret("postgres://u:p@127.0.0.1:1/app"), o)
+		}()
 	}
 	for _, c := range []struct {
 		o      Options
 		tracer bool
 	}{{Options{}, true}, {Options{SlowQuery: -1}, false}, {Options{SlowQuery: -1, Log: slog.Default()}, true}, {Options{Observer: obs}, true}} {
-		p, err := Open(ctx, "postgres://u:p@127.0.0.1:1/app", c.o)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := p.Config().ConnConfig.Tracer != nil; got != c.tracer {
+		p := Open(bites.NewSecret("postgres://u:p@127.0.0.1:1/app"), c.o)
+		if got := p.ConnConfig().Tracer != nil; got != c.tracer {
 			t.Errorf("Options %+v: tracer installed = %v, want %v", c.o, got, c.tracer)
 		}
 		p.Close()
@@ -282,7 +283,11 @@ func TestTheAllocationsOfObservingAStatementStayWhereTheADRStatesThem(t *testing
 	var n int
 	counted := Observe(bare, func(context.Context, Event) { n++ })
 	base, withLog, wrapped := measure(bare), measure(logged), measure(counted)
-	t.Logf("One through the pool: %.0f allocations with nothing observing, %.0f with the default log of Open (nothing slow), %.0f through Observe", base, withLog, wrapped)
+	raw := measure(pool) // the pgxpool.Pool the Pool is made over
+	t.Logf("One through the pool: %.0f allocations with nothing observing, %.0f with the default log of Open (nothing slow), %.0f through Observe, %.0f through pgx's own pool", base, withLog, wrapped, raw)
+	if d := base - raw; d > 1 {
+		t.Errorf("a *pg.Pool adds %.0f allocations to a statement over the *pgxpool.Pool it wraps, more than the 1 that pgx's own count varies by between runs: its methods forward and must add none", d)
+	}
 	if d := withLog - base; d > 1 {
 		t.Errorf("the default log of Open adds %.0f allocations to a statement, more than the 1 ADR 0099 states: say the new number and why in the ADR, then raise the bound", d)
 	}

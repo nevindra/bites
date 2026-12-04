@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/storage"
 )
 
@@ -20,9 +19,9 @@ func TestAHandlerServesTheContentTypeAndCacheControlStoredWithTheObject(t *testi
 			// The key says .txt, the stored type says otherwise: the stored type wins.
 			s.Put(ctx, "docs/a.txt", strings.NewReader("<b>hi</b>"), storage.PutOptions{ContentType: "text/html; charset=utf-8", CacheControl: "public, max-age=60"})
 			srv := start(t, fileApp(s))
-			r := srv.Do(bitetest.Request{Method: "GET", Target: "/files/docs/a.txt"})
-			if r.Status != 200 || r.Get("content-type") != "text/html; charset=utf-8" || r.Get("cache-control") != "public, max-age=60" {
-				t.Fatalf("%d content-type %q cache-control %q", r.Status, r.Get("content-type"), r.Get("cache-control"))
+			r := srv.Get("/files/docs/a.txt").Expect(200)
+			if r.Get("content-type") != "text/html; charset=utf-8" || r.Get("cache-control") != "public, max-age=60" {
+				t.Fatalf("content-type %q cache-control %q", r.Get("content-type"), r.Get("cache-control"))
 			}
 		})
 	}
@@ -30,10 +29,7 @@ func TestAHandlerServesTheContentTypeAndCacheControlStoredWithTheObject(t *testi
 
 func TestALocalObjectPutByHandHasNoStoredTypeSoFileSendsTheTypeOfItsExtension(t *testing.T) {
 	dir := t.TempDir()
-	l, err := storage.NewLocal(dir, storage.LocalOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	l := storage.NewLocal(dir)
 	defer l.Close()
 	if err := os.WriteFile(filepath.Join(dir, "hand.png"), []byte("png"), 0o640); err != nil {
 		t.Fatal(err)
@@ -42,18 +38,12 @@ func TestALocalObjectPutByHandHasNoStoredTypeSoFileSendsTheTypeOfItsExtension(t 
 	if err != nil || o.ContentType != "" {
 		t.Fatalf("Stat = %+v, %v; want no stored type", o, err)
 	}
-	r := start(t, fileApp(l)).Do(bitetest.Request{Method: "GET", Target: "/files/hand.png"})
-	if r.Status != 200 || r.Get("content-type") != "image/png" {
-		t.Fatalf("%d %q", r.Status, r.Get("content-type"))
-	}
+	start(t, fileApp(l)).Get("/files/hand.png").Expect(200).ExpectHeader("Content-Type", "image/png")
 }
 
 func TestALocalSidecarIsHiddenFromListingsGoneWithItsObjectAndIgnoredWhenItDescribesAnotherObject(t *testing.T) {
 	dir := t.TempDir()
-	l, err := storage.NewLocal(dir, storage.LocalOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	l := storage.NewLocal(dir)
 	defer l.Close()
 	ctx := context.Background()
 	if _, err := l.Put(ctx, "a/b.bin", strings.NewReader("one"), storage.PutOptions{ContentType: "application/x-one", Metadata: map[string]string{"k": "v"}}); err != nil {

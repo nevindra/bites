@@ -278,7 +278,7 @@ app.Public().Get("/notes/{id}", func(ctx context.Context, in struct {
 func Undocumented() RouteOption
 ```
 
-Undocumented leaves the route out of the API document ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)): a mounted `http.Handler`, the documentation page, an internal or debugging route. The route is served as any other; it is not in `paths`, its types are not described (so a type the document could not describe is not refused there), and the check that the document can hold its path is not made. A `Tag` on it is ignored; a `Summary` or `Description` on the same route is refused. [`stdhttp.Mount`](./stdhttp.md#stdhttpmount) and [`docsui.Mount`](./docsui.md#docsuimount) give it to their routes. It hides the route from the document, not from a client.
+Undocumented leaves the route out of the API document ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)): a mounted `http.Handler`, the documentation page, an internal or debugging route. The route is served as any other; it is not in `paths`, its types are not described (so a type the document could not describe is not refused there), and the check that the document can hold its path is not made. A `Tag` on it is ignored; a `Summary` or `Description` on the same route is refused. [`stdhttp.Mount`](./stdhttp.md#stdhttphandle) and [`docsui.Mount`](./docsui.md#docsuimount) give it to their routes. It hides the route from the document, not from a client.
 
 <!-- compiles: body -->
 

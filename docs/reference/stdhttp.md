@@ -12,31 +12,15 @@ The handler sees the method, the decoded path (`RawPath` when it differs), the q
 
 It can `WriteHeader`, set `Header`, `Write` and `Flush` (also through `http.NewResponseController(w).Flush()`). The response is buffered and sent with a `Content-Length` when the handler returns before it flushes and before it has written 32 KiB; otherwise it is streamed, chunked. A 204 and a 304 carry no body and a `Write` on them returns `http.ErrBodyNotAllowed`. A panic is a 500 before the first flush and a cut connection after it.
 
-Not supported: `Hijack` and the deadline setters (the `ResponseController` returns an error), trailers and 1xx responses (dropped), HTTP/2 push, and a `Content-Length` set by the handler (the engine's replaces it). The request is built by a Provider that `Mount` registers for the route ([ADR 0023](../adr/0023-provided-sections-are-checked-at-registration.md)), so a mounted route also takes a `Provide` of its own. A mounted route shows in the OpenAPI document as operations answering `Bytes`, `Stream`, `NoContent` and `NotModified`.
+Not supported: `Hijack` and the deadline setters (the `ResponseController` returns an error), trailers and 1xx responses (dropped), HTTP/2 push, and a `Content-Length` set by the handler (the engine's replaces it). The request is built by a Provider that `Handle` registers on the Router ([ADR 0023](../adr/0023-provided-sections-are-checked-at-registration.md)). A mounted route shows in the OpenAPI document as operations answering `Bytes`, `Stream`, `NoContent` and `NotModified`.
 
-### `stdhttp.Mount`
-
-```go
-func Mount(app *bites.App, pattern string, h http.Handler, opts ...bites.RouteOption)
-```
-
-Mount serves `h` for every method of `Methods` on `pattern`, a path with no method in it and, to cover a subtree, a trailing slash (`"/debug/pprof/"`). The handler sees the full path; wrap it in `http.StripPrefix` to hand it the rest. `opts` are the route options of the typed routes (`MaxBody`, `Use`, `Provide`, `Policy`, `Public`), and like every route a mount states [`Policy` or `Public`](./policies.md) here, on its group or on the app, or it is refused. The routes are left out of the app's API document: each carries [`bites.Undocumented`](./openapi.md#undocumented), so a `Summary` or `Description` in `opts` is refused. It panics at the line that called it for a nil handler, and with the usual Registration message for a pattern with a method, a conflict with another route or an option that cannot work.
-
-### `stdhttp.MountGroup`
+### `stdhttp.Handle`
 
 ```go
-func MountGroup(g *bites.Group, pattern string, h http.Handler, opts ...bites.RouteOption)
+func Handle(r *bites.Router, pattern string, h http.Handler, opts ...bites.RouteOption)
 ```
 
-MountGroup is `Mount` on a group; the pattern is relative to the group's prefix, and the group's middleware, Providers and limits apply.
-
-### `stdhttp.MountMethods`
-
-```go
-func MountMethods(app *bites.App, methods []string, pattern string, h http.Handler, opts ...bites.RouteOption)
-```
-
-MountMethods is `Mount` for the methods given. A method that is not a standard one is allowed (PROPFIND for a WebDAV handler), and so is a subset: `"GET"` alone makes a read-only mount whose other methods are a 405. `HEAD` is not listed: a GET route answers HEAD.
+Handle serves `h` on `pattern`, an `http.ServeMux` pattern: an optional method, a space and a path. `"GET /metrics"` serves GET (and HEAD, which a GET route answers) and nothing else, so another method is a 405 with an `Allow` header; a method outside `Methods` is allowed, in upper case (`"PROPFIND /dav/"`); a pattern with no method (`"/debug/pprof/"`) serves every method of `Methods`. A path that ends in a slash covers a subtree. The handler sees the full path, the Router's prefix included; wrap it in `http.StripPrefix` to hand it the rest. `opts` are the route options of the typed routes (`MaxBody`, `Timeout`, `Use`), and like every route a mount states who may call it by the Router it is given, `app.Public()` or `app.Require(policy)` ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)); a Router made by `Group` puts its prefix in front of the pattern, and its policies, middleware and Providers apply. The routes are left out of the app's API document: each carries [`bites.Undocumented`](./openapi.md#undocumented), so a `Summary` or `Description` in `opts` is refused. It panics at the line that called it, naming the pattern, for a nil Router, a nil handler, a pattern that starts with a space (an empty method), a method that is not upper case and a path that does not start with a slash (a host in the pattern is not supported); a conflict with another route is refused by `Check` like any other. It replaces `Mount`, `MountGroup` and `MountMethods`.
 
 ### `stdhttp.Methods`
 
@@ -44,7 +28,7 @@ MountMethods is `Mount` for the methods given. A method that is not a standard o
 func Methods() []string
 ```
 
-Methods returns the set `Mount` registers, GET, POST, PUT, PATCH, DELETE and OPTIONS, in a slice of the caller's own. A HEAD request is served by the GET route, with the handler's body dropped and its `Content-Length` kept.
+Methods returns the set `Handle` registers for a pattern with no method, GET, POST, PUT, PATCH, DELETE and OPTIONS, in a slice of the caller's own. A HEAD request is served by the GET route, with the handler's body dropped and its `Content-Length` kept.
 
 ### `stdhttp.Handler`
 

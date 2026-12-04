@@ -4,7 +4,7 @@ field Config.Issuers []string
 field Config.Keys KeySource
 field Config.Leeway time.Duration
 field Config.MaxSize int
-field JWKSOptions.Client Doer
+field JWKSOptions.Client httpclient.Doer
 field JWKSOptions.Clock bites.Clock
 field JWKSOptions.MaxAge time.Duration
 field JWKSOptions.MaxSize int64
@@ -15,7 +15,6 @@ func JWKS(rawURL string, o JWKSOptions) KeySource
 func Keys(keys ...Key) KeySource
 func New[C any](cfg Config) *Verifier[C]
 func RS256(id string, pub *rsa.PublicKey) Key
-method Doer.Do func(*http.Request) (*http.Response, error)
 method Key.Algorithm func() string
 method Key.ID func() string
 method KeySource.Key func(ctx context.Context, kid string) (Key, error)
@@ -24,18 +23,18 @@ method Scopes.HasAll func(scopes ...string) bool
 method Scopes.UnmarshalJSON func(b []byte) error
 method Verifier.Verify func(ctx context.Context, token string) (C, error)
 type Config struct
-type Doer interface
 type JWKSOptions struct
 type Key struct
 type KeySource interface
 type Scopes []string
 type Verifier[C any] struct
-var ErrAlgorithm
-var ErrAudience
-var ErrExpired
-var ErrIssuer
-var ErrMalformed
-var ErrNoExpiry
-var ErrNotYetValid
-var ErrSignature
-var ErrUnknownKey
+var ErrAlgorithm error
+var ErrAudience error
+var ErrExpired error
+var ErrIssuer error
+var ErrMalformed error
+var ErrNoExpiry error
+var ErrNoToken error
+var ErrNotYetValid error
+var ErrSignature error
+var ErrUnknownKey error

@@ -1,6 +1,6 @@
 # Mounting an http.Handler
 
-**An existing `net/http` handler (pprof, expvar, a file server, a third-party handler) is served on a route with `stdhttp.Mount`, and the whole app is served from a `net/http` server with `stdhttp.Handler`, both as slow paths that sit outside the allocation budget.**
+**An existing `net/http` handler (pprof, expvar, a file server, a third-party handler) is served on a route with `stdhttp.Handle`, and the whole app is served from a `net/http` server with `stdhttp.Handler`, both as slow paths that sit outside the allocation budget.**
 
 **Reference:** [`stdhttp`](../reference/stdhttp.md) · **Design:** [Routing](../design/routing.md)
 
@@ -8,7 +8,7 @@ The engine is not `net/http`, and the core never imports it ([ADR 0019](../adr/0
 
 ## Mounting a handler
 
-A pattern with a trailing slash covers a subtree, as in `http.ServeMux`, and the handler sees the full path.
+The pattern is an `http.ServeMux` pattern: a path, with or without a method before it. A path with a trailing slash covers a subtree, as in `http.ServeMux`, and the handler sees the full path.
 
 <!-- compiles: decls -->
 ```go
@@ -26,7 +26,7 @@ func operators(_ context.Context, d struct {
 
 <!-- compiles: body -->
 ```go
-stdhttp.Mount(app.Require(bites.Allow(operators)), "/debug/pprof/", http.DefaultServeMux)
+stdhttp.Handle(app.Require(bites.Allow(operators)), "/debug/pprof/", http.DefaultServeMux)
 ```
 
 Like every route a mount states who may call it ([policies](./policies.md)): `operators` is the application's policy here, and a mount takes a [`Router`](../reference/app.md#router), which is `app.Public()` or `app.Require(...)`, so a mount that states neither does not compile. The `net/http/pprof` import registers its handlers on `http.DefaultServeMux`, so mounting that mux serves `/debug/pprof/` and the profiles under it. To hand a handler the path without its prefix, wrap it as you would in `net/http`:
@@ -34,10 +34,27 @@ Like every route a mount states who may call it ([policies](./policies.md)): `op
 <!-- compiles: body -->
 ```go
 files := http.StripPrefix("/assets", http.FileServer(http.Dir("public")))
-stdhttp.Mount(app.Public(), "/assets/", files)
+stdhttp.Handle(app.Public(), "/assets/", files)
 ```
 
-`Mount` registers the handler for GET, POST, PUT, PATCH, DELETE and OPTIONS; a HEAD request is served by the GET route. Any other method is a 405 with an `Allow` header. [`stdhttp.MountMethods`](../reference/stdhttp.md#stdhttpmountmethods) names the methods when you want fewer (`"GET"` alone for a read-only mount) or more (PROPFIND for a WebDAV handler), and [`stdhttp.MountGroup`](../reference/stdhttp.md#stdhttpmountgroup) mounts on a group of a Router, so the group's prefix, policies, middleware and Providers apply. A mount is not in the [OpenAPI document](./openapi.md): its routes carry [`bites.Undocumented()`](../reference/openapi.md#undocumented), since a handler's types say nothing about what it serves.
+A pattern with no method registers the handler for GET, POST, PUT, PATCH, DELETE and OPTIONS; a HEAD request is served by the GET route. Any other method is a 405 with an `Allow` header. Put the method in the pattern when you want fewer or more, as `http.ServeMux` does: `"GET /version"` is a read-only mount, and `"PROPFIND /dav/"` serves a method outside the standard set for a WebDAV handler.
+
+<!-- compiles: body -->
+```go
+stdhttp.Handle(app.Public(), "GET /version", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	w.Write([]byte("v1.2.3"))
+}))
+```
+
+To mount under a prefix, make the Router with [`Group`](../reference/policies.md#routergroup): the group's prefix goes in front of the pattern, and its policies, middleware and Providers apply.
+
+<!-- compiles: body -->
+```go
+ops := app.Require(bites.Allow(operators)).Group("/ops")
+stdhttp.Handle(ops, "/debug/pprof/", http.DefaultServeMux) // served at /ops/debug/pprof/
+```
+
+A mount is not in the [OpenAPI document](./openapi.md): its routes carry [`bites.Undocumented()`](../reference/openapi.md#undocumented), since a handler's types say nothing about what it serves. `Handle` panics, naming the pattern and the line, for a nil Router or handler and for a method that is empty or in lower case (`"get /x"` would never match a request).
 
 ## Protecting it
 
@@ -45,7 +62,7 @@ A mount is a set of ordinary typed routes, so the route options of [the other pa
 
 <!-- compiles: body -->
 ```go
-stdhttp.Mount(app.Require(bites.Allow(operators)), "/debug/pprof/", http.DefaultServeMux,
+stdhttp.Handle(app.Require(bites.Allow(operators)), "/debug/pprof/", http.DefaultServeMux,
 	bites.Timeout(2*time.Minute),
 	bites.MaxBody(1<<20))
 ```

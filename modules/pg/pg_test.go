@@ -193,7 +193,7 @@ func TestOneWithNoRowIsErrNotFoundAndAnswers404WithoutTheSQL(t *testing.T) {
 	}) (User, error) {
 		return findUser.One(ctx, db, in.ID)
 	})
-	r := bitetest.New(t, app).Do(bitetest.Request{Method: "GET", Target: "/users/12345"})
+	r := bitetest.New(t, app).Get("/users/12345")
 	if r.Status != 404 || !strings.Contains(r.Text(), `"detail":"not found"`) || strings.Contains(r.Text(), "SELECT") {
 		t.Fatalf("answer %d %s; want a 404 problem+json without the SQL", r.Status, r.Text())
 	}
@@ -423,6 +423,36 @@ func TestUpdateWritesEveryFieldButTheKeyAndAMissingRowIsErrNotFound(t *testing.T
 	}
 }
 
+// ADR 0099 (ExecOne): a statement that must change one row answers 404 for none and refuses many.
+func TestExecOneAnswersNotFoundForNoRowAndRefusesAStatementThatChangedManyRowsRollingItBackInATx(t *testing.T) {
+	t.Parallel()
+	db := begin(t)
+	u := mustInsertUser(t, db, "execone@x", "E")
+	if err := deleteUser.ExecOne(ctx, db, u.ID); err != nil {
+		t.Fatalf("ExecOne of a row that exists = %v; want nil", err)
+	}
+	err := deleteUser.ExecOne(ctx, db, u.ID)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ExecOne of a row that is gone = %v; want ErrNotFound", err)
+	}
+	mustContain(t, err, "pg_test.go:", "pg.NewStatement", "no row was changed")
+	var hs bites.HasStatus
+	if !errors.As(err, &hs) || hs.HTTPError().Status != 404 {
+		t.Fatalf("error %v states no 404 answer", err)
+	}
+	mustInsertUser(t, db, "execone-a@x", "many")
+	mustInsertUser(t, db, "execone-b@x", "many")
+	err = Tx(ctx, db, TxOptions{}, func(tx DB) error { return renameAll.ExecOne(ctx, tx, "renamed", "many") })
+	mustContain(t, err, "pg.NewStatement", "changed 2 rows", "ExecOne is for a statement that changes one", "rolls the change back")
+	if n, err := countUsers.One(ctx, db); err != nil || n < 2 {
+		t.Fatalf("users = %d, %v", n, err)
+	}
+	var left int64
+	if err := db.QueryRow(ctx, `SELECT count(*) FROM users WHERE name = 'many'`).Scan(&left); err != nil || left != 2 {
+		t.Fatalf("after the refused statement inside Tx %d rows are still named many (%v); want both, since Tx rolled it back", left, err)
+	}
+}
+
 // newWriteApp is an app whose routes write through db, as an application's would.
 func newWriteApp(db DB) *bites.App {
 	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
@@ -454,14 +484,14 @@ func TestADuplicateIsA409AndAMissingReferredRowA422CarryingTheConstraintAndColum
 	t.Parallel()
 	db := begin(t)
 	srv := bitetest.New(t, newWriteApp(db))
-	if r := srv.Do(bitetest.Request{Method: "POST", Target: "/api/users", JSON: User{Email: "dup@secret.example", Name: "A"}}); r.Status != 201 {
+	if r := srv.Post("/api/users", User{Email: "dup@secret.example", Name: "A"}); r.Status != 201 {
 		t.Fatalf("first insert: %d %s", r.Status, r.Text())
 	}
-	r := srv.Do(bitetest.Request{Method: "POST", Target: "/api/users", JSON: User{Email: "dup@secret.example", Name: "B"}})
+	r := srv.Post("/api/users", User{Email: "dup@secret.example", Name: "B"})
 	if r.Status != 409 || !strings.Contains(r.Text(), `"constraint":"users_email_key"`) || !strings.Contains(r.Text(), `"columns":["email"]`) || strings.Contains(r.Text(), "secret") {
 		t.Fatalf("duplicate: %d %s; want a 409 naming users_email_key and email, without the value", r.Status, r.Text())
 	}
-	r = srv.Do(bitetest.Request{Method: "POST", Target: "/api/orders", JSON: OrderRow{UserID: 999999, Total: 1}})
+	r = srv.Post("/api/orders", OrderRow{UserID: 999999, Total: 1})
 	if r.Status != 422 || !strings.Contains(r.Text(), `"constraint":"orders_user_id_fkey"`) || !strings.Contains(r.Text(), `"columns":["user_id"]`) || strings.Contains(r.Text(), "999999") {
 		t.Fatalf("missing user: %d %s; want a 422 naming orders_user_id_fkey", r.Status, r.Text())
 	}
@@ -631,7 +661,7 @@ func TestASerializationFailureAndALockNotAvailableAreErrContentionAnswering503Wi
 		_, err := serializeErr.Exec(ctx, pool)
 		return bites.NoContent{}, err
 	})
-	r := bitetest.New(t, app).Do(bitetest.Request{Method: "POST", Target: "/busy"})
+	r := bitetest.New(t, app).Post("/busy", nil)
 	if r.Status != 503 || r.Get("retry-after") != "1" {
 		t.Fatalf("answer %d retry-after %q; want 503 with Retry-After 1", r.Status, r.Get("retry-after"))
 	}
@@ -666,9 +696,9 @@ func TestAFeedPagesInKeysetOrderAndItsLastPageHasNoNext(t *testing.T) {
 		}
 	}
 	var seen []int64
-	after := bites.Opt[Cursor]{}
+	q := FeedQuery{Limit: 2}
 	for page := 0; ; page++ {
-		got, err := ordersOf.Fetch(ctx, db, after, 2, u.ID)
+		got, err := ordersOf.Fetch(ctx, db, q, u.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -682,7 +712,7 @@ func TestAFeedPagesInKeysetOrderAndItsLastPageHasNoNext(t *testing.T) {
 		if page > 5 {
 			t.Fatal("the feed never ended")
 		}
-		after = bites.Some(c)
+		q.After = bites.Some(c)
 	}
 	if fmt.Sprint(seen) != "[4 3 2 1 0]" {
 		t.Fatalf("read %v; want [4 3 2 1 0], newest first with the id deciding a tie", seen)
@@ -699,34 +729,91 @@ func TestATamperedCursorIsA400AndNeverA500(t *testing.T) {
 	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 
 	app.Public().Get("/users/{id}/orders", func(ctx context.Context, in struct {
-		ID    int64             `path:"id"`
-		After bites.Opt[Cursor] `query:"after" validate:"min=1,max=1024" pattern:"^[A-Za-z0-9_-]+$"`
-		Limit Limit             `query:"limit" validate:"min=1,max=200"`
+		ID int64 `path:"id"`
+		FeedQuery
 	}) (FeedPage[OrderRow], error) {
-		return ordersOf.Fetch(ctx, db, in.After, in.Limit, in.ID)
+		return ordersOf.Fetch(ctx, db, in.FeedQuery, in.ID)
 	})
 	srv := bitetest.New(t, app)
 	base := "/users/" + strconv.FormatInt(u.ID, 10) + "/orders?limit=1"
-	var first FeedPage[OrderRow]
-	r := srv.Do(bitetest.Request{Method: "GET", Target: base})
-	if r.Status != 200 || r.JSON(&first) != nil || !first.Next.IsSet() {
-		t.Fatalf("first page: %d %s", r.Status, r.Text())
+	first := bitetest.JSON[FeedPage[OrderRow]](srv.Get(base).Expect(200))
+	if !first.Next.IsSet() {
+		t.Fatalf("first page: %+v; want a next cursor", first)
 	}
 	other := foreignCursor(t)
 	for _, bad := range []string{"not*base64", "bm90IGpzb24", "WyJ4Il0", other, strings.Repeat("A", 2000)} {
-		r := srv.Do(bitetest.Request{Method: "GET", Target: base + "&after=" + bad})
+		r := srv.Get(base + "&after=" + bad)
 		if r.Status != 400 {
 			t.Errorf("after=%s: %d %s; want a 400", bad, r.Status, r.Text())
 		}
 	}
-	r = srv.Do(bitetest.Request{Method: "GET", Target: base + "&after=bad*"})
+	r := srv.Get(base + "&after=bad*")
 	if !strings.Contains(r.Text(), "query.after") {
 		t.Errorf("a cursor that is not base64url does not name the parameter: %s", r.Text())
 	}
-	r = srv.Do(bitetest.Request{Method: "GET", Target: "/users/1/orders?limit=500"})
+	r = srv.Get("/users/1/orders?limit=101")
 	if r.Status != 400 || !strings.Contains(r.Text(), "query.limit") {
-		t.Errorf("limit=500: %d %s; want a 400 naming query.limit", r.Status, r.Text())
+		t.Errorf("limit=101: %d %s; want a 400 naming query.limit", r.Status, r.Text())
 	}
+}
+
+func TestFeedQueryAndPageQueryStateTheirRulesAsTagsWhetherEmbeddedOrUsedAsTheInput(t *testing.T) {
+	t.Parallel()
+	db := begin(t)
+	u := mustInsertUser(t, db, "tags@x", "T")
+	for i := range 3 {
+		orders.Insert(ctx, db, OrderRow{UserID: u.ID, Total: int64(i)})
+	}
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	app.Public().Get("/embedded", func(ctx context.Context, in struct {
+		ID int64 `query:"id"`
+		FeedQuery
+	}) (FeedPage[OrderRow], error) {
+		return ordersOf.Fetch(ctx, db, in.FeedQuery, in.ID)
+	})
+	app.Public().Get("/input", func(ctx context.Context, in FeedQuery) (FeedPage[OrderRow], error) {
+		return ordersOf.Fetch(ctx, db, in, u.ID)
+	})
+	app.Public().Get("/offset", func(ctx context.Context, in PageQuery) (OffsetPage[OrderRow], error) {
+		return ordersByID.Fetch(ctx, db, in, u.ID)
+	})
+	srv := bitetest.New(t, app)
+	id := "id=" + strconv.FormatInt(u.ID, 10)
+	if got := bitetest.JSON[FeedPage[OrderRow]](srv.Get("/embedded?" + id).Expect(200)); len(got.Items) != 3 || got.Next.IsSet() {
+		t.Errorf("no limit sent: %+v; want the default 50, so all 3 rows and no next page", got)
+	}
+	for _, target := range []string{"/embedded?" + id + "&limit=101", "/embedded?" + id + "&limit=0"} {
+		srv.Get(target).Expect(400).ExpectInvalid("query.limit")
+	}
+	srv.Get("/embedded?" + id + "&after=bad*").Expect(400).ExpectInvalid("query.after")
+	if got := bitetest.JSON[FeedPage[OrderRow]](srv.Get("/input?limit=2").Expect(200)); len(got.Items) != 2 || !got.Next.IsSet() {
+		t.Errorf("FeedQuery as the Input, limit 2: %+v; want 2 rows and a next cursor", got)
+	}
+	srv.Get("/input?limit=101").Expect(400).ExpectInvalid("query.limit")
+	if got := bitetest.JSON[OffsetPage[OrderRow]](srv.Get("/offset?limit=2&offset=1").Expect(200)); len(got.Items) != 2 || got.Total != 3 || got.Offset != 1 {
+		t.Errorf("offset 1 limit 2: %+v; want 2 rows of 3", got)
+	}
+	srv.Get("/offset?offset=10001").Expect(400).ExpectInvalid("query.offset")
+	srv.Get("/offset?limit=101").Expect(400).ExpectInvalid("query.limit")
+	if got := bitetest.JSON[OffsetPage[OrderRow]](srv.Get("/offset").Expect(200)); len(got.Items) != 3 || got.Offset != 0 {
+		t.Errorf("nothing sent: %+v; want offset 0 and the default limit 50", got)
+	}
+}
+
+func TestFetchRefusesAQueryBuiltByHandWithoutALimitSayingWhichStructToGive(t *testing.T) {
+	t.Parallel()
+	db := begin(t)
+	_, err := ordersOf.Fetch(ctx, db, FeedQuery{}, int64(1))
+	mustContain(t, err, "pg.NewFeed[pg.OrderRow]", "the limit 0 is outside 1 to 100", "pg.FeedQuery the request decoded")
+	_, err = ordersOf.Fetch(ctx, db, FeedQuery{Limit: 101}, int64(1))
+	mustContain(t, err, "the limit 101 is outside 1 to 100")
+	_, err = ordersByID.Fetch(ctx, db, PageQuery{}, int64(1))
+	mustContain(t, err, "pg.NewPage[pg.OrderRow]", "the limit 0 or the offset 0 is outside its range", "pg.PageQuery the request decoded")
+	_, err = ordersByID.Fetch(ctx, db, PageQuery{Limit: 10, Offset: 10001}, int64(1))
+	mustContain(t, err, "the offset 10001")
+	_, err = ordersByID.Fetch(ctx, db, PageQuery{Limit: 10, Offset: -1}, int64(1))
+	mustContain(t, err, "the offset -1")
 }
 
 // foreignCursor is a cursor of the right shape made by another list: its tag is not ordersOf's.
@@ -746,14 +833,14 @@ func TestAPageCountsTheTotalInTheSameStatementAndPastTheLastRow(t *testing.T) {
 	for i := range 5 {
 		orders.Insert(ctx, db, OrderRow{UserID: u.ID, Total: int64(i)})
 	}
-	p, err := ordersByID.Fetch(ctx, db, 2, 2, u.ID)
+	p, err := ordersByID.Fetch(ctx, db, PageQuery{Offset: 2, Limit: 2}, u.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if p.Total != 5 || p.Offset != 2 || len(p.Items) != 2 || p.Items[0].Total != 2 {
 		t.Fatalf("page = %+v; want rows 2 and 3 of 5", p)
 	}
-	past, err := ordersByID.Fetch(ctx, db, 50, 2, u.ID)
+	past, err := ordersByID.Fetch(ctx, db, PageQuery{Offset: 50, Limit: 2}, u.ID)
 	if err != nil || past.Total != 5 || len(past.Items) != 0 || past.Items == nil {
 		t.Fatalf("past the end = %+v, %v; want no rows and the total 5", past, err)
 	}
@@ -845,7 +932,7 @@ func TestCheckListsEveryDeclarationThatDoesNotFitWithTheLineThatDeclaredIt(t *te
 		ordersOf,
 	}
 	var err error
-	withOnly(t, ds, func() { err = Check(ctx, db) })
+	withOnly(t, ds, func() { err = checkDecls(ctx, db) })
 	mustContain(t, err,
 		"pg: 9 of 11 declarations do not fit the database",
 		`column "emial" does not exist (SQLSTATE 42703)`,
@@ -871,7 +958,7 @@ func TestCheckListsEveryDeclarationThatDoesNotFitWithTheLineThatDeclaredIt(t *te
 func TestCheckPassesWhenEveryDeclarationOfTheTestsFits(t *testing.T) {
 	db := begin(t)
 	var err error
-	withOnly(t, []declared{users, orders, accounts, findUser, usersNamed, countUsers, usersByAge, lockAccount, deleteUser, renameAll, serializeErr, ordersOf, ordersByID}, func() { err = Check(ctx, db) })
+	withOnly(t, []declared{users, orders, accounts, findUser, usersNamed, countUsers, usersByAge, lockAccount, deleteUser, renameAll, serializeErr, ordersOf, ordersByID}, func() { err = checkDecls(ctx, db) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -945,26 +1032,17 @@ func TestDeclarationsThatCannotWorkPanicNamingTheLineAndTheFix(t *testing.T) {
 
 func TestOpenSetsTheTimeoutsByDefaultAndKeepsTheURLsOwn(t *testing.T) {
 	t.Parallel()
-	p, err := Open(ctx, "postgres://u:p@127.0.0.1:1/app", Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	p := Open(bites.NewSecret("postgres://u:p@127.0.0.1:1/app"), Options{})
 	defer p.Close()
-	c := p.Config().ConnConfig
+	c := p.ConnConfig()
 	if c.ConnectTimeout != 5*time.Second || c.RuntimeParams["statement_timeout"] != "30000" || c.RuntimeParams["idle_in_transaction_session_timeout"] != "60000" {
 		t.Fatalf("defaults: %v %v", c.ConnectTimeout, c.RuntimeParams)
 	}
-	p2, err := Open(ctx, "postgres://u:p@127.0.0.1:1/app?statement_timeout=1000&connect_timeout=2", Options{IdleInTransactionTimeout: -1, MaxConns: 3})
-	if err != nil {
-		t.Fatal(err)
-	}
+	p2 := Open(bites.NewSecret("postgres://u:p@127.0.0.1:1/app?statement_timeout=1000&connect_timeout=2"), Options{IdleInTransactionTimeout: -1, MaxConns: 3})
 	defer p2.Close()
-	c2 := p2.Config()
+	c2 := p2.pool.Config()
 	if c2.ConnConfig.ConnectTimeout != 2*time.Second || c2.ConnConfig.RuntimeParams["statement_timeout"] != "1000" || c2.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"] != "0" || c2.MaxConns != 3 {
 		t.Fatalf("the URL's settings or the Options were not kept: %v %v %d", c2.ConnConfig.ConnectTimeout, c2.ConnConfig.RuntimeParams, c2.MaxConns)
-	}
-	if s := Service(p); s.Name != "pg/app" || s.Stop == nil {
-		t.Fatalf("Service = %+v", s)
 	}
 }
 

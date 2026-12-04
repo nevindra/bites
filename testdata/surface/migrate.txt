@@ -3,7 +3,7 @@ field Migration.SQL string
 field Migration.Version int
 field Set.Migrations []Migration
 field Set.Name string
-func FS(name string, fsys fs.FS) Set
+func FS(name string, fsys fs.FS, dir string) Set
 method Migration.Checksum func() string
 method Set.Behind func(at int) error
 method Set.Check func() error

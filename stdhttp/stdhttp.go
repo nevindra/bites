@@ -4,10 +4,11 @@
 // only package of the module that imports net/http, so an application that uses neither links
 // nothing of it.
 //
-//	stdhttp.Mount(app, "/debug/pprof/", http.DefaultServeMux)
+//	stdhttp.Handle(app.Require(bites.Allow(operators)), "/debug/pprof/", http.DefaultServeMux)
+//	stdhttp.Handle(app.Public(), "GET /healthz", health)
 //	mux.Handle("/v2/", http.StripPrefix("/v2", stdhttp.Handler(app)))
 //
-// What follows is about Mount; Handler says what it does in its own comment.
+// What follows is about Handle; Handler says what it does in its own comment.
 //
 // Each request builds an *http.Request and an http.ResponseWriter over the engine's exchange and
 // runs the handler on a goroutine of its own, which is what lets a handler stream and flush while
@@ -36,13 +37,17 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
+	"weak"
 
 	"github.com/nevindra/bites"
 )
 
 // call is the request a mounted handler serves, built from the engine's view of the head by a
-// Provider (ADR 0023) that Mount registers for each route.
+// Provider (ADR 0023) that Handle registers for each Router it mounts on.
 type call struct{ req *http.Request }
 
 type headOnly struct{ Call call }
@@ -51,63 +56,92 @@ type withBody struct {
 	Body []byte
 }
 
-// Methods returns the set Mount registers, in a slice of the caller's own: the methods whose
-// requests a mounted handler may serve. A HEAD request is served by the GET route.
+// Methods returns the set Handle registers for a pattern with no method: the methods whose
+// requests a mounted handler may serve, in a slice of the caller's own. A HEAD request is
+// served by the GET route.
 func Methods() []string { return []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"} }
 
-// Mount serves h for every method of Methods on pattern, a path with no method and, to cover a
-// subtree, a trailing slash ("/debug/pprof/"). The request the handler sees has the full path;
-// wrap h in http.StripPrefix to hand it the rest. Options are the route options of the typed
-// routes (MaxBody, Use, Provide), and like every route a mount states who may call it by the
-// Router it is given: app.Public() or app.Require(policy) (ADR 0102); pprof behind a policy is the
-// usual case. The mounted routes are left out of the app's API document
-// (ADR 0069), since a handler's types do not say what it serves; a Summary or Description given
-// here is refused for that reason. A registration mistake panics at the line that called Mount,
-// like any other (ADR 0007).
-func Mount(r *bites.Router, pattern string, h http.Handler, opts ...bites.RouteOption) {
-	MountMethods(r, Methods(), pattern, h, opts...)
-}
-
-// MountMethods is Mount for the methods given. A method that is not a standard one is allowed,
-// and so is a subset: "GET" alone makes a read-only mount whose other methods are a 405.
-func MountMethods(r *bites.Router, methods []string, pattern string, h http.Handler, opts ...bites.RouteOption) {
+// Handle serves h on pattern, which is an http.ServeMux pattern: an optional method, a space and
+// a path ("GET /metrics"); a path that ends in a slash covers a subtree ("/debug/pprof/"). A
+// pattern with no method serves every method of Methods; "GET /x" serves GET and HEAD only, and
+// any other method is a 405 with an Allow header. A method outside Methods is allowed (a WebDAV handler: "PROPFIND /dav/"), written in
+// upper case. The request the handler sees has the full path, the Router's prefix included; wrap
+// h in http.StripPrefix to hand it the rest.
+//
+// opts are the route options of the typed routes (MaxBody, Timeout, Use), and like every route a
+// mount states who may call it by the Router it is given: app.Public() or app.Require(policy)
+// (ADR 0102); pprof behind a policy is the usual case. A Router made by Group puts its prefix in
+// front of pattern, and its policies, middleware and Providers apply. The mounted routes are
+// left out of the app's API document (ADR 0069), since a handler's types do not say what it
+// serves; a Summary or Description given here is refused for that reason.
+//
+// Handle panics, naming the pattern and the line that called it, for a nil Router, a nil
+// handler, a pattern whose method is empty or not upper case, and a path that does not start
+// with a slash (a host is not supported). A pattern that conflicts with another route is refused
+// by Check as for any route.
+func Handle(r *bites.Router, pattern string, h http.Handler, opts ...bites.RouteOption) {
+	where := callerWhere()
+	if r == nil {
+		refuse(pattern, where, "the Router is nil: get one from app.Public() or app.Require(policy)")
+	}
 	if h == nil {
-		panic("stdhttp: Mount was given a nil handler")
+		refuse(pattern, where, "the handler is nil: give an http.Handler, or http.NotFoundHandler() for a path that answers nothing")
+	}
+	methods, path := Methods(), pattern
+	if m, rest, found := strings.Cut(pattern, " "); found {
+		path = strings.TrimLeft(rest, " \t")
+		switch {
+		case m == "":
+			refuse(pattern, where, "the pattern starts with a space, which leaves the method empty: write \"GET /path\" or just \"/path\" for every method")
+		case !upperToken(m):
+			refuse(pattern, where, fmt.Sprintf("the method %q is not upper case: write %q, since a request's method matches exactly", m, strings.ToUpper(m)+" "+path))
+		}
+		methods = []string{m}
+	}
+	if !strings.HasPrefix(path, "/") {
+		refuse(pattern, where, fmt.Sprintf("the path %q must start with a slash: a host in the pattern is not supported, the engine routes by method and path; write \"/path\" or \"GET /path\"", path))
 	}
 	provideCall(r)
 	opts = withAnswers(opts)
 	for _, m := range methods {
 		if hasBody(m) {
-			r.Handle(m, pattern, serveBody(h), opts...)
+			r.Handle(m, path, serveBody(h), opts...)
 		} else {
-			r.Handle(m, pattern, serveHead(h), opts...)
+			r.Handle(m, path, serveHead(h), opts...)
 		}
 	}
 }
 
-// MountGroup is Mount on a Router made by Group; the pattern is relative to its prefix. It is Mount
-// itself now that a group is a Router, kept until stdhttp.Handle replaces both.
-func MountGroup(g *bites.Router, pattern string, h http.Handler, opts ...bites.RouteOption) {
-	if h == nil {
-		panic("stdhttp: MountGroup was given a nil handler")
-	}
-	provideCall(g)
-	opts = withAnswers(opts)
-	for _, m := range Methods() {
-		if hasBody(m) {
-			g.Handle(m, pattern, serveBody(h), opts...)
-		} else {
-			g.Handle(m, pattern, serveHead(h), opts...)
+func upperToken(m string) bool {
+	for i := 0; i < len(m); i++ {
+		if c := m[i]; !(c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
 		}
 	}
+	return true
+}
+
+// refuse panics with a Registration message in the shape of the core's: what was refused, what
+// to change, and the line that called Handle.
+func refuse(pattern, where, why string) {
+	panic(fmt.Sprintf("stdhttp.Handle %q: %s\n\tregistered at %s", pattern, why, where))
+}
+
+// callerWhere is "file.go:line" of the application's call to Handle.
+func callerWhere() string {
+	_, file, line, _ := runtime.Caller(2)
+	return fmt.Sprintf("%s:%d", filepath.Base(file), line)
 }
 
 // provided is the Routers whose routes already have the Provider of a mounted request: a Router
 // is given it once, however many handlers are mounted on it (a scope has one Provider for a type).
+// Its keys are weak, so a Router that is dropped is not kept alive by it.
 var provided sync.Map
 
 func provideCall(r *bites.Router) {
-	if _, loaded := provided.LoadOrStore(r, true); !loaded {
+	key := weak.Make(r)
+	if _, loaded := provided.LoadOrStore(key, true); !loaded {
+		runtime.AddCleanup(r, func(k weak.Pointer[bites.Router]) { provided.Delete(k) }, key)
 		r.Provide(provider)
 	}
 }
@@ -118,7 +152,7 @@ func hasBody(m string) bool { return m != "GET" && m != "HEAD" && m != "DELETE" 
 // API document: a net/http handler's types say nothing about what it reads or answers
 // (ADR 0019, ADR 0069).
 func withAnswers(opts []bites.RouteOption) []bites.RouteOption {
-	return append(opts, bites.Undocumented(),
+	return append(opts[:len(opts):len(opts)], bites.Undocumented(),
 		bites.Returns[bites.Bytes](), bites.Returns[bites.Stream](),
 		bites.Returns[bites.NoContent](), bites.Returns[bites.NotModified]())
 }

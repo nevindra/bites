@@ -24,6 +24,8 @@ replace github.com/nevindra/bites/modules/pgcache => ../../../modules/pgcache
 
 replace github.com/nevindra/bites/modules/config => ../../../modules/config
 
+replace github.com/nevindra/bites/modules/httpclient => ../../../modules/httpclient
+
 replace github.com/nevindra/bites => ../../..
 
 require (
@@ -31,6 +33,7 @@ require (
 	github.com/nevindra/bites v0.0.0
 	github.com/nevindra/bites/modules/cache v0.0.0
 	github.com/nevindra/bites/modules/config v0.0.0
+	github.com/nevindra/bites/modules/httpclient v0.0.0 // indirect
 	github.com/nevindra/bites/modules/password v0.0.0
 	github.com/nevindra/bites/modules/pg v0.0.0
 	github.com/nevindra/bites/modules/pgcache v0.0.0

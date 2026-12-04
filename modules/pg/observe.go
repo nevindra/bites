@@ -20,7 +20,7 @@ type Event struct {
 	// Where is the declaration that ran, as every error of it begins: "users.go:12
 	// pg.NewQuery[app.User]", or for a table's write "users.go:20 pg.NewTable[app.User](\"users\").Insert".
 	// It is empty for a statement not declared with this package (a raw db.Query, whose SQL pg does
-	// not hold and pg.Check does not see).
+	// not hold and Pool.Check does not see).
 	Where string
 	// Verb is the first word of the SQL in upper case (SELECT, INSERT, UPDATE, DELETE, WITH ...).
 	Verb string
@@ -350,7 +350,7 @@ func logObserver(log *slog.Logger, slow time.Duration) Observer {
 		if e.Where != "" {
 			attrs = append(attrs, slog.String("where", e.Where))
 		} else {
-			attrs = append(attrs, slog.String("hint", "this statement is not declared with pg, so pg.Check does not see it and the log cannot name its line"))
+			attrs = append(attrs, slog.String("hint", "this statement is not declared with pg, so Pool.Check does not see it and the log cannot name its line"))
 		}
 		var pe *pgconn.PgError
 		if errors.As(e.Err, &pe) {

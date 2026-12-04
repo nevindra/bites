@@ -4,8 +4,8 @@
 // from a CDN at a pinned version, so nothing is vendored and nothing is added to the core's
 // binary.
 //
-//	app.OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1"}, bites.Public())
-//	docsui.Mount(app, "/docs", docsui.Config{SpecURL: "/openapi.json", Title: "Users API"}, bites.Public())
+//	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1"})
+//	docsui.Mount(app.Public(), "/docs", docsui.Config{SpecURL: "/openapi.json", Title: "Users API"})
 //
 // The page has no inline script: Scalar reads its settings from data attributes and Swagger UI
 // from a small script the module serves beside the page, so a Content-Security-Policy that names

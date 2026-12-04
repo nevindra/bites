@@ -4,7 +4,7 @@ Route patterns are written as `http.ServeMux` writes them (`/users/{id}`, `/file
 
 Where it departs from ServeMux, deliberately (ServeMux's behaviour probed on Go 1.27.2, [`docs/research/facts/`](../research/facts/report.md)):
 
-- **A typed route always has a method.** ServeMux lets a method-less pattern catch every other method, so that path never answers 405; here a method-less pattern exists only for mounting a Slow path ([ADR 0019](0019-plain-http-handlers-are-a-slow-path.md)).
+- **A typed route always has a method.** ServeMux lets a method-less pattern catch every other method, so that path never answers 405; here a pattern with no method is only given to `stdhttp.Handle`, which registers it once for each method of `stdhttp.Methods()`, and a pattern with a method in it ("GET /metrics") is registered for that method alone ([ADR 0019](0019-plain-http-handlers-are-a-slow-path.md)).
 - **Matching is on raw segments, decoding after.** `/files/a%2Fb` matches `/files/{name}` with `name` = `a/b`, and an encoded slash never splits a segment. A decoded `..` is just text in a parameter; code that turns a parameter into a file path goes through `os.Root`, which refuses to leave its directory.
 - **No automatic redirects.** ServeMux redirects `/static` to `/static/` and cleans `//` with 307s; here `/users` and `/users/` are two paths, and a path with `//`, `/./` or `/../` is refused with 400. A load balancer that normalises paths differently from us is how routing gets bypassed, so the path is never second-guessed.
 - **No host patterns** in the first versions; ServeMux's are case-sensitive, which is a surprise in itself.

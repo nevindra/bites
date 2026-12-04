@@ -1,5 +1,5 @@
-// Package jwt verifies JSON Web Tokens (RFC 7519) for bites.BearerAuth, with the standard library
-// and nothing else.
+// Package jwt verifies JSON Web Tokens (RFC 7519) for a Provider of the application's that asks
+// for a bites.BearerCredential, with the standard library's crypto.
 //
 // The key fixes the algorithm. A Key is made for one algorithm (HS256, RS256 or ES256) and that
 // algorithm is never taken from the token: a token whose header names another one, "none" included,
@@ -12,21 +12,31 @@
 // Config.Leeway (30 seconds when zero). iss and aud are checked when Config.Issuers and
 // Config.Audiences are set. The payload is decoded into the type C only after all of that holds.
 //
-// Every failure wraps bites.ErrInvalidCredentials, so BearerAuth answers 401 with
-// error="invalid_token", except a key source that could not look (a key set endpoint that is
-// down): that is any other error, and BearerAuth answers 500. No error text holds the token or a
-// part of it.
+// Every failure of the token is one of the Err values below, which answer 401: a Provider that
+// returns it unchanged gives the client the challenge with error="invalid_token". A key source
+// that could not look (a key set endpoint that is down) is any other error, and the answer is a
+// 500 that the framework logs, so an outage never tells every client its token is wrong. The
+// framework answers a request that carries no Bearer token itself, before the Provider runs, with
+// a 401 that wraps bites.ErrNoCredential; an empty token given to Verify is ErrNoToken, the same
+// answer, and no other error of this package wraps it, so a bad token is never passed over as an
+// absent one. The 401 says which check failed ("the token has expired", "the signature is not
+// valid") and never holds the token, a part of it, or what was expected (the issuer, the
+// audience).
 //
 // JWKS, a KeySource that fetches a JSON Web Key Set, uses net/http and is optional: an app with
-// fixed keys never needs it.
+// fixed keys never needs it. Its client is an httpclient.Doer, the one interface of the modules
+// that make a request (an *http.Client and the httpclient module's *Client both are one); the
+// module requires the httpclient module for that type and nothing else besides the core.
 //
 //	v := jwt.New[Claims](jwt.Config{
 //		Keys:     jwt.Keys(jwt.HS256("2026-11", secret)),
 //		Issuers:   []string{"https://id.example.com"},
 //		Audiences: []string{"api"},
-//		Clock:    app.Clock(),
+//		Clock:    clock, // the one given to bites.Options.Clock
 //	})
-//	app.Provide(bites.BearerAuth(v.Verify))
+//	app.Provide(func(ctx context.Context, tok bites.BearerCredential) (Claims, error) {
+//		return v.Verify(ctx, string(tok))
+//	})
 package jwt
 
 import (
@@ -52,27 +62,57 @@ import (
 	"github.com/nevindra/bites"
 )
 
-// The errors Verify returns. Each wraps bites.ErrInvalidCredentials.
+// tokenError is a failure of the token itself: the Err values below. It is a bites.HasStatus, so a
+// Provider that returns it, or an error that wraps it, answers 401 with a message that says what
+// was wrong with the token and never holds a part of it.
+type tokenError struct{ msg string }
+
+func (e *tokenError) Error() string { return "jwt: " + e.msg }
+
+// HTTPError is the 401 a client reads: the same text, without the package's name.
+func (e *tokenError) HTTPError() *bites.StatusError { return bites.Unauthorized("%s", e.msg) }
+
+// noToken is ErrNoToken: a 401 that is also an absent credential.
+type noToken struct{}
+
+func (noToken) Error() string { return "jwt: there is no token" }
+
+// HTTPError is the 401 a client reads.
+func (noToken) HTTPError() *bites.StatusError { return bites.Unauthorized("a token is required") }
+
+// Unwrap makes it an absent credential, which AnyOf passes to the next policy and an Opt leaves
+// absent.
+func (noToken) Unwrap() error { return bites.ErrNoCredential }
+
+// ErrNoToken is what Verify returns for an empty token: a 401 that wraps bites.ErrNoCredential, so
+// a Provider that reads its token from somewhere the framework does not parse (a cookie, a query
+// parameter) and has none says "absent", and the route's AnyOf tries its next policy. A token that
+// is there and not good is one of the Err values below, which wrap nothing of the kind: a bad
+// token is the answer at once.
+var ErrNoToken error = noToken{}
+
+// The errors Verify returns for a token that is there. Each answers 401 (a bites.HasStatus), and
+// none wraps bites.ErrNoCredential.
 var (
 	// ErrMalformed is a token that is not three base64url parts, has bad JSON, is over MaxSize, has a
 	// crit header, padding or bytes outside the base64url alphabet.
-	ErrMalformed = fmt.Errorf("jwt: the token is malformed: %w", bites.ErrInvalidCredentials)
+	ErrMalformed error = &tokenError{"the token is malformed"}
 	// ErrAlgorithm is a header whose alg is not the algorithm of the key selected for the token.
-	ErrAlgorithm = fmt.Errorf("jwt: the token's algorithm is not the key's: %w", bites.ErrInvalidCredentials)
+	ErrAlgorithm error = &tokenError{"the token's algorithm is not the key's"}
 	// ErrUnknownKey is a kid the key source does not have.
-	ErrUnknownKey = fmt.Errorf("jwt: no key matches the token: %w", bites.ErrInvalidCredentials)
+	ErrUnknownKey error = &tokenError{"no key matches the token"}
 	// ErrSignature is a signature that does not verify.
-	ErrSignature = fmt.Errorf("jwt: the signature is not valid: %w", bites.ErrInvalidCredentials)
+	ErrSignature error = &tokenError{"the signature is not valid"}
 	// ErrExpired is a token whose exp has passed, beyond the leeway.
-	ErrExpired = fmt.Errorf("jwt: the token has expired: %w", bites.ErrInvalidCredentials)
+	ErrExpired error = &tokenError{"the token has expired"}
 	// ErrNotYetValid is a token whose nbf, or whose iat beyond the leeway, is in the future.
-	ErrNotYetValid = fmt.Errorf("jwt: the token is not valid yet: %w", bites.ErrInvalidCredentials)
+	ErrNotYetValid error = &tokenError{"the token is not valid yet"}
 	// ErrIssuer is an iss that is none of Config.Issuers.
-	ErrIssuer = fmt.Errorf("jwt: the issuer is not the expected one: %w", bites.ErrInvalidCredentials)
+	ErrIssuer error = &tokenError{"the issuer is not the expected one"}
 	// ErrAudience is an aud that holds none of Config.Audiences.
-	ErrAudience = fmt.Errorf("jwt: the audience does not hold the expected one: %w", bites.ErrInvalidCredentials)
+	ErrAudience error = &tokenError{"the audience does not hold the expected one"}
 	// ErrNoExpiry is a token without exp, which is refused.
-	ErrNoExpiry = fmt.Errorf("jwt: the token has no exp: %w", bites.ErrInvalidCredentials)
+	ErrNoExpiry error = &tokenError{"the token has no exp"}
 )
 
 // Key is one verification key. Its algorithm is fixed when it is made and never taken from a token.
@@ -138,8 +178,8 @@ func (k Key) Algorithm() string { return k.alg }
 
 // KeySource finds the key a token names by its kid, "" when the header has none. It returns an
 // error wrapping ErrUnknownKey for a kid it does not have, which is the token's fault and an
-// invalid credential. Any other error means it could not look (a key set endpoint that is down):
-// that is not an invalid credential, and BearerAuth answers 500 for it.
+// bad token. Any other error means it could not look (a key set endpoint that is down): that is
+// not the token's fault, and the answer is a 500.
 type KeySource interface {
 	Key(ctx context.Context, kid string) (Key, error)
 }
@@ -201,7 +241,8 @@ type Config struct {
 	// Leeway is the clock skew allowed for exp, nbf and iat. 30 seconds when zero; New refuses a
 	// negative one and one over 5 minutes.
 	Leeway time.Duration
-	// Clock is the app's clock (App.Clock). The real clock when nil.
+	// Clock is the clock the app was given (bites.Options.Clock), so a test that moves it moves token
+	// time too. The real clock when nil.
 	Clock bites.Clock
 	// MaxSize is the longest token accepted, in bytes. 8192 when zero; New refuses a negative one.
 	MaxSize int
@@ -253,11 +294,16 @@ type registered struct {
 	Aud json.RawMessage `json:"aud"`
 }
 
-// Verify checks the token and decodes its claims into a C. Its shape fits bites.BearerAuth. The
-// error wraps bites.ErrInvalidCredentials and one of the Err values, except when the key source
-// failed, which is returned wrapped and does not wrap ErrInvalidCredentials.
+// Verify checks the token and decodes its claims into a C. Call it from a Provider that asks for a
+// bites.BearerCredential, with string(tok), and return its error as it is. The error is or wraps
+// one of the Err values, which answer 401, except for an empty token (ErrNoToken, a 401 that is an
+// absent credential) and when the key source failed: that error is returned wrapped, answers 500 and
+// is not one of the Err values.
 func (v *Verifier[C]) Verify(ctx context.Context, token string) (C, error) {
 	var zero C
+	if token == "" {
+		return zero, ErrNoToken
+	}
 	if len(token) > v.maxSize {
 		return zero, fmt.Errorf("the token is longer than %d bytes: %w", v.maxSize, ErrMalformed)
 	}

@@ -1,6 +1,6 @@
 # pg
 
-**The module that reads and writes Postgres with SQL written by hand: every statement declared at package level and checked against the database before the first request, rows read into structs by name, transactions, constraint violations answered with their status, keyset and offset pages (in an order the client chooses from a list), seeds and factories, a log of slow statements, and a pool with limits on.**
+**The module that reads and writes Postgres with SQL written by hand: every statement declared at package level and checked against the database before the first request, rows read into structs by name, transactions, constraint violations answered with their status, keyset and offset pages (in an order the client chooses from a list), seeds and factories, a log of slow statements, and a pool that is a Component of the app, with limits on.**
 
 **Guide:** [Using the database](../guide/database.md) · **Design:** [Database](../design/database.md)
 
@@ -63,7 +63,7 @@ type DB interface {
 }
 ```
 
-DB is where a statement runs: a `*pgxpool.Pool`, a `pgx.Tx` or a `*pgx.Conn`. A handler's struct holds one, so a test gives it the transaction of [`pgtest.Begin`](#pgtestbegin). A DB that is a `pgx.Tx` is a transaction to `pg`: a row lock is allowed through it and [`pg.Tx`](#pgtx) makes a savepoint in it.
+DB is where a statement runs: a [`*pg.Pool`](#pgpool), a `pgx.Tx` or a `*pgx.Conn`. A handler's struct holds one, so a test gives it the transaction of [`pgtest.Begin`](#pgtestbegin). A DB that is a `pgx.Tx` is a transaction to `pg`: a row lock is allowed through it and [`pg.Tx`](#pgtx) makes a savepoint in it.
 
 ### `pg.NewQuery`
 
@@ -71,7 +71,7 @@ DB is where a statement runs: a `*pgxpool.Pool`, a `pgx.Tx` or a `*pgx.Conn`. A 
 func NewQuery[T any](sql string) *Query[T]
 ```
 
-NewQuery declares a statement whose rows fill `T`. It is called at package level (`var findUser = pg.NewQuery[User](...)`), so [`pg.Check`](#pgcheck) prepares it before the first request; a declaration inside a function works and is checked by the next `Check`. It records the file and line it was called from, which every error of the statement begins with (`users.go:12 pg.NewQuery[app.User] (SELECT id, email ...)`).
+NewQuery declares a statement whose rows fill `T`. It is called at package level (`var findUser = pg.NewQuery[User](...)`), so [`Pool.Check`](#pgpoolcheck) prepares it before the first request; a declaration inside a function works and is checked by the next `Check`. It records the file and line it was called from, which every error of the statement begins with (`users.go:12 pg.NewQuery[app.User] (SELECT id, email ...)`).
 
 It panics, naming the file and line, for: empty SQL (`the SQL is empty`); an unterminated literal, quoted name, comment or dollar-quoted string (`a string literal ' is never closed in the SQL`); a `T` that is a pointer (`is a pointer: give the type itself`), an interface, a func or a channel; a struct with no exported field; two fields of one column (`User.UserID and User.User are both the column "user_id"`); a `db` tag whose name is not a lower-case SQL name or whose option is not `key` or `default`; a field tagged both `key` and `default`.
 
@@ -105,7 +105,7 @@ One runs the statement and returns its one row. No row is an error that `errors.
 func NewStatement(sql string) *Statement
 ```
 
-NewStatement declares a statement that answers no rows (`DELETE`, `UPDATE` or `INSERT` without `RETURNING`, a `CALL`), at package level as `NewQuery` is. A statement that answers rows is a `NewQuery`, and `Check` says so. It panics, naming the line, for empty SQL and an unterminated literal, quoted name, comment or dollar-quoted string.
+NewStatement declares a statement that answers no rows (`DELETE`, `UPDATE` or `INSERT` without `RETURNING`, a `CALL`), at package level as `NewQuery` is. A statement that answers rows is a `NewQuery`, and the pool's `Check` says so. It panics, naming the line, for empty SQL and an unterminated literal, quoted name, comment or dollar-quoted string.
 
 ### `pg.Statement`
 
@@ -121,7 +121,15 @@ Statement is a declared statement that answers no rows, made by [`pg.NewStatemen
 func (s *Statement) Exec(ctx context.Context, db DB, args ...any) (int64, error)
 ```
 
-Exec runs the statement and returns the number of rows it changed. No row changed is 0 and no error; a handler for which that matters returns `bites.NotFound(...)` itself. The checks before sending are those of `Query.All`.
+Exec runs the statement and returns the number of rows it changed. No row changed is 0 and no error; a handler for which that matters uses [`ExecOne`](#pgstatementexecone). The checks before sending are those of `Query.All`.
+
+### `pg.Statement.ExecOne`
+
+```go
+func (s *Statement) ExecOne(ctx context.Context, db DB, args ...any) error
+```
+
+ExecOne runs a statement that must change exactly one row, a `DELETE` or an `UPDATE` by its key. No row changed is `ErrNotFound` wrapped with the declaration (`errors.Is(err, pg.ErrNotFound)`, a 404 from a handler). More than one row changed is an error naming the declaration and the count (`changed 2 rows, and ExecOne is for a statement that changes one: narrow its WHERE to a key ...`), and the rows stay changed: inside [`pg.Tx`](#pgtx) the error rolls the change back, outside one it cannot, so run a statement whose `WHERE` may match many rows in `pg.Tx`. The checks before sending are those of `Query.All`.
 
 ### `pg.NewTable`
 
@@ -129,7 +137,7 @@ Exec runs the statement and returns the number of rows it changed. No row change
 func NewTable[T any](name string) *Table[T]
 ```
 
-NewTable declares the table `name` (a lower-case name, or `schema.name`), which rows of `T` are written to, at package level so `Check` prepares its insert and update and reads its columns. Every exported field of `T` is a column, named as in a query.
+NewTable declares the table `name` (a lower-case name, or `schema.name`), which rows of `T` are written to, at package level so the pool's `Check` prepares its insert and update and reads its columns. Every exported field of `T` is a column, named as in a query.
 
 - **The key** is the fields tagged `` `db:",key"` ``, or else the field whose column is `id`. `Update` finds the row by it.
 - **A field tagged `` `db:",default"` `` is left out of `Insert` and `Update` while it holds its zero value**, so the column's default applies on an insert (a `bigserial` key, `DEFAULT now()`) and the stored value stays on an update; a field that is set is written. `Check` refuses the tag on a column that has no default.
@@ -218,22 +226,6 @@ const (
 ```
 
 Isolation is the isolation level of a transaction `pg.Tx` begins. A serializable transaction can fail with `ErrContention`, which the client or the caller runs again.
-
-### `pg.Check`
-
-```go
-func Check(ctx context.Context, db DB) error
-```
-
-Check prepares every declaration (query, statement, table, feed, page) against the database db reaches and returns one error listing each that does not fit, every line beginning with where it was declared, or nil:
-
-```text
-pg: 2 of 31 declarations do not fit the database:
-	users.go:12 pg.NewQuery[app.User]: column "emial" does not exist (SQLSTATE 42703)
-	users.go:20 pg.NewQuery[app.Stats]: the column "total" is text and cannot be read into Stats.Total (int64): change the field's type, or cast the column in the SQL
-```
-
-Preparing is Postgres's parse and describe of an unnamed statement in a transaction (a savepoint when db is one) rolled back after it: no row is read or written. Reported: what Postgres refuses (an unknown table or column, a syntax error, a parameter whose type it cannot work out), in its words and with its hint; a column `T` has no field for, a field no column fills, a column whose type pgx cannot read into its field; a `NewStatement` that answers rows and a `NewQuery` that answers none; for a table, a field whose type cannot be written to its column, a `NOT NULL` column with no default that `T` has no field for, and a `default` tag on a column with no default. A database it cannot reach is returned at once, as the error of the first declaration. Call it in `main` before the app starts and in a test with [`pgtest.Check`](#pgtestcheck).
 
 ### `pg.ReadSchema`
 
@@ -420,7 +412,7 @@ Desc orders by the columns, descending: `pg.Desc("created_at", "id")` is newest 
 func NewFeed[T any](sql string, order Order) *Feed[T]
 ```
 
-NewFeed declares a query read a page at a time after a cursor, at package level so `Check` prepares it. The SQL is the query without `ORDER BY` or `LIMIT`; `pg` wraps it as `SELECT * FROM (sql) AS q WHERE (q."created_at", q."id") < ($2, $3) ORDER BY q."created_at" DESC, q."id" DESC LIMIT $4` (`>` for `Asc`), which Postgres flattens, so an index whose columns end with the order's serves each page in what the first costs. It panics as `NewQuery` does, and for an order with no column, an order column `T` has no field for, and one whose field may be NULL.
+NewFeed declares a query read a page at a time after a cursor, at package level so the pool's `Check` prepares it. The SQL is the query without `ORDER BY` or `LIMIT`; `pg` wraps it as `SELECT * FROM (sql) AS q WHERE (q."created_at", q."id") < ($2, $3) ORDER BY q."created_at" DESC, q."id" DESC LIMIT $4` (`>` for `Asc`), which Postgres flattens, so an index whose columns end with the order's serves each page in what the first costs. It panics as `NewQuery` does, and for an order with no column, an order column `T` has no field for, and one whose field may be NULL.
 
 ### `pg.Feed`
 
@@ -433,10 +425,10 @@ Feed is a declared query read in keyset pages, made by [`pg.NewFeed`](#pgnewfeed
 ### `pg.Feed.Fetch`
 
 ```go
-func (f *Feed[T]) Fetch(ctx context.Context, db DB, after bites.Opt[Cursor], limit Limit, args ...any) (FeedPage[T], error)
+func (f *Feed[T]) Fetch(ctx context.Context, db DB, q FeedQuery, args ...any) (FeedPage[T], error)
 ```
 
-Fetch reads the page after `after` (absent: the first page) of at most `limit` rows; `args` fill the declaration's own placeholders. It reads one row more than the limit to know whether a next page exists. A cursor that is not one this Feed gave (another list's, a wrong number of values, a value not of its field's type) is a 400, `the cursor is not one this list gave`. A limit outside 1 to 200 is an error.
+Fetch reads the page `q` asks for: the rows after `q.After` (absent: the first page), at most `q.Limit` of them; `args` fill the declaration's own placeholders. It reads one row more than the limit to know whether a next page exists. A cursor that is not one this Feed gave (another list's, a wrong number of values, a value not of its field's type) is a 400, `the cursor is not one this list gave`. A `Limit` outside 1 to 100 is an error that says to give the [`FeedQuery`](#pgfeedquery) the request decoded: a `FeedQuery{}` built by hand has no limit and is never defaulted in silence.
 
 ### `pg.FeedPage`
 
@@ -455,23 +447,29 @@ FeedPage is a page of a Feed, written as `{"items": [...], "next": "..."}`: the 
 type Cursor string
 ```
 
-Cursor is where the next page of a Feed starts, opaque text a client sends back in a query parameter (`After bites.Opt[pg.Cursor]`). It holds the last row's order values as base64url of JSON, readable by anyone who decodes it and not signed: a changed cursor can only start the list somewhere else the declared query allows. A cursor is 1 to 1024 characters of the base64url alphabet, which the field states (``After bites.Opt[pg.Cursor] `validate:"min=1,max=1024" pattern:"^[A-Za-z0-9_-]+$"` ``), so other text is a 400 naming the parameter ([ADR 0021](../adr/0021-validation-is-a-method-and-a-few-constraint-types.md)).
+Cursor is where the next page of a Feed starts, opaque text a client sends back in a query parameter ([`FeedQuery.After`](#pgfeedquery)). It holds the last row's order values as base64url of JSON, readable by anyone who decodes it and not signed: a changed cursor can only start the list somewhere else the declared query allows. A cursor is 1 to 1024 characters of the base64url alphabet, which the tags of `FeedQuery.After` state, so other text is a 400 naming `query.after` ([ADR 0021](../adr/0021-validation-is-a-method-and-a-few-constraint-types.md)).
 
-### `pg.Limit`
-
-```go
-type Limit int
-```
-
-Limit is how many rows a page holds, 1 to 200; the field states the bound (``Limit pg.Limit `query:"limit" validate:"min=1,max=200" default:"50"` ``), so a value outside it is a 400 naming the parameter, and `Fetch` refuses one with an error. Its default is the `default` tag of the field, so the API document states it ([ADR 0041](../adr/0041-presence-is-a-type.md)); without one the parameter is required.
-
-### `pg.Offset`
+### `pg.FeedQuery`
 
 ```go
-type Offset int
+type FeedQuery struct {
+	After bites.Opt[Cursor] `query:"after" validate:"min=1,max=1024" pattern:"^[A-Za-z0-9_-]+$"`
+	Limit int               `query:"limit" default:"50" validate:"min=1,max=100"`
+}
 ```
 
-Offset is how many rows a Page skips, 0 to 10000, which the field states (``Offset pg.Offset `validate:"min=0,max=10000"` ``): a deeper offset makes Postgres read and drop every row before it, a cost the client would choose. A list read to its end is a Feed.
+FeedQuery is the paging of a list read after a cursor, as the query parameters a client sends. Embed it in the Input of the route (or use it as the Input) and give it to [`Feed.Fetch`](#pgfeedfetch) whole: `in.FeedQuery`. Its rules are its tags, so a `limit` outside 1 to 100 and text that is not a cursor are a 400 naming `query.limit` or `query.after`, and the API document states the bounds and the default of 50. `After` is the `Next` of the page before, absent for the first page; `Limit` is how many rows the page holds, 100 at most. Its zero value is not a request: `Fetch` refuses it.
+
+### `pg.PageQuery`
+
+```go
+type PageQuery struct {
+	Offset int `query:"offset" default:"0" validate:"min=0,max=10000"`
+	Limit  int `query:"limit" default:"50" validate:"min=1,max=100"`
+}
+```
+
+PageQuery is the paging of a list read by offset, as the query parameters a client sends, embedded in an Input or used as one and given to [`Page.Fetch`](#pgpagefetch) whole. `Offset` is how many rows come before the page, 0 to 10000: a deeper offset makes Postgres read and drop every row before it, a cost the client would choose, and a list read to its end is a Feed. `Limit` is as for `FeedQuery`. A value outside a bound is a 400 naming `query.offset` or `query.limit`; its zero value is not a request: `Fetch` refuses it.
 
 ### `pg.NewPage`
 
@@ -492,10 +490,10 @@ Page is a declared query read in offset pages, made by [`pg.NewPage`](#pgnewpage
 ### `pg.Page.Fetch`
 
 ```go
-func (p *Page[T]) Fetch(ctx context.Context, db DB, offset Offset, limit Limit, args ...any) (OffsetPage[T], error)
+func (p *Page[T]) Fetch(ctx context.Context, db DB, q PageQuery, args ...any) (OffsetPage[T], error)
 ```
 
-Fetch reads at most `limit` rows after `offset` rows, and the total; `args` fill the declaration's own placeholders. An offset past the last row is an empty page with the total, read by a second statement. A limit or offset outside its range is an error.
+Fetch reads at most `q.Limit` rows after `q.Offset` rows, and the total; `args` fill the declaration's own placeholders. An offset past the last row is an empty page with the total, read by a second statement. A `Limit` outside 1 to 100 or an `Offset` outside 0 to 10000 is an error that says to give the [`PageQuery`](#pgpagequery) the request decoded.
 
 ### `pg.OffsetPage`
 
@@ -503,7 +501,7 @@ Fetch reads at most `limit` rows after `offset` rows, and the total; `args` fill
 type OffsetPage[T any] struct {
 	Items  []T
 	Total  int64
-	Offset Offset
+	Offset int
 }
 ```
 
@@ -546,7 +544,7 @@ Sort is the sort a client chose for a list of the spec `P`, `name` for ascending
 func NewSortedFeed[T any, P SortSpec](sql string) *SortedFeed[T, P]
 ```
 
-NewSortedFeed declares a [Feed](#pgfeed) whose order the client chooses among the columns the spec `P` lists, at package level so `Check` prepares every sort before the first request:
+NewSortedFeed declares a [Feed](#pgfeed) whose order the client chooses among the columns the spec `P` lists, at package level so the pool's `Check` prepares every sort before the first request:
 
 ```go
 type UserSort struct{}
@@ -558,9 +556,8 @@ func (UserSort) SortBy() pg.SortBy {
 var usersList = pg.NewSortedFeed[User, UserSort](`SELECT id, name, created_at FROM users WHERE org_id = $1`)
 
 type ListQuery struct {
-	Sort  pg.Sort[UserSort]    `query:"sort" default:"-created_at"` // ?sort=name ascending, ?sort=-created_at descending
-	After bites.Opt[pg.Cursor] `query:"after" validate:"min=1,max=1024" pattern:"^[A-Za-z0-9_-]+$"`
-	Limit pg.Limit             `query:"limit" validate:"min=1,max=200" default:"50"`
+	Sort pg.Sort[UserSort] `query:"sort" default:"-created_at"` // ?sort=name ascending, ?sort=-created_at descending
+	pg.FeedQuery           // ?after=<cursor>&limit=50
 }
 ```
 
@@ -579,7 +576,7 @@ SortedFeed is a Feed with a sort chosen by the client, made by [`pg.NewSortedFee
 ### `pg.SortedFeed.Fetch`
 
 ```go
-func (f *SortedFeed[T, P]) Fetch(ctx context.Context, db DB, sort Sort[P], after bites.Opt[Cursor], limit Limit, args ...any) (FeedPage[T], error)
+func (f *SortedFeed[T, P]) Fetch(ctx context.Context, db DB, sort Sort[P], q FeedQuery, args ...any) (FeedPage[T], error)
 ```
 
 Fetch is [`Feed.Fetch`](#pgfeedfetch) in the order `sort` names. An empty sort is an error that says to give the `Sort` field a `default` tag, and a sort the spec does not list (one converted by hand) a 400 whose log line says the field must be a `pg.Sort` of the declaration's spec; neither reaches the SQL.
@@ -603,7 +600,7 @@ SortedPage is a Page with a sort chosen by the client, made by [`pg.NewSortedPag
 ### `pg.SortedPage.Fetch`
 
 ```go
-func (p *SortedPage[T, P]) Fetch(ctx context.Context, db DB, sort Sort[P], offset Offset, limit Limit, args ...any) (OffsetPage[T], error)
+func (p *SortedPage[T, P]) Fetch(ctx context.Context, db DB, sort Sort[P], q PageQuery, args ...any) (OffsetPage[T], error)
 ```
 
 Fetch is [`Page.Fetch`](#pgpagefetch) in the order `sort` names; an empty or unlisted sort is refused as for `SortedFeed.Fetch`.
@@ -611,10 +608,68 @@ Fetch is [`Page.Fetch`](#pgpagefetch) in the order `sort` names; an empty or unl
 ### `pg.Open`
 
 ```go
-func Open(ctx context.Context, url string, opts Options) (*pgxpool.Pool, error)
+func Open(url bites.Secret, o Options) *Pool
 ```
 
-Open makes a pool for `url` with the limits of `opts`. It does not connect: the first statement does, so a database that is down at start fails a request and not the start. It returns pgx's own pool, which `pgjobs`, `pgsession` and `pgmigrate` take as it is. An unreadable URL is an error.
+Open makes the [`Pool`](#pgpool) for `url` with the limits of `o`. It opens no connection and returns no error, so a database that is down when the program starts is not a crash of `main`: the app's start reports it, from the pool's [`Check`](#pgpoolcheck). `url` is a `bites.Secret` (a `config.Load` field of that type, or `bites.NewSecret(s)`), so the password never prints; a URL pgx cannot read is kept by the pool and returned by `Check` and by every statement run on it, naming the line of `Open` and never the password (`pg.Open: the database URL (main.go:14) is not a Postgres connection string: ...: give postgres://user:password@host:5432/database`).
+
+It panics, naming the line, for what cannot be a setting: a negative `MaxConns` (`Options.MaxConns is -1, which is not a number of connections: leave it 0 for the default ...`), and an `Observer` together with `Log` or `SlowQuery`. A Pool that is not given to `app.Manage` is closed with `Close`.
+
+### `pg.Pool`
+
+```go
+type Pool struct { /* unexported */ }
+```
+
+Pool is the database of an application: a [`DB`](#pgdb) and a Component. Give it to `app.Manage` before everything that uses it: it is the app's `Migrator` (it applies the migration sets the app brings, before any `Check`), checks the database and every declaration in its `Check` (a database that is down or a statement that does not fit stops the start), feeds `/readyz` with `Ready`, and is closed after the drain. It has `Begin`, `Exec`, `Query` and `QueryRow` as `DB` states, `BeginTx` (which `pg.Tx` uses to begin a transaction with an isolation level), `ConnConfig`, and the Component methods below. A `*Pool` is safe for use from many goroutines; its zero value is not usable. Make one with [`pg.Open`](#pgopen), or in a test with [`pgtest.Open`](#pgtestopen).
+
+### `pg.Pool.Check`
+
+```go
+func (p *Pool) Check(ctx context.Context) error
+```
+
+Check is the start-up check the app runs once the migrations are applied. It returns the error of a URL `Open` could not read, the error of a database it cannot reach (`pg: cannot reach the database: ...`), or one error that lists each declaration that does not fit, every line beginning with where it was declared:
+
+```text
+pg: 2 of 31 declarations do not fit the database:
+	users.go:12 pg.NewQuery[app.User]: column "emial" does not exist (SQLSTATE 42703)
+	users.go:20 pg.NewQuery[app.Stats]: the column "total" is text and cannot be read into Stats.Total (int64): change the field's type, or cast the column in the SQL
+```
+
+It prepares every declaration (query, statement, table, feed, page) linked into the program: Postgres's parse and describe of an unnamed statement in a transaction rolled back after it, so no row is read or written. Reported: what Postgres refuses (an unknown table or column, a syntax error, a parameter whose type it cannot work out), in its words and with its hint; a column `T` has no field for, a field no column fills, a column whose type pgx cannot read into its field; a `NewStatement` that answers rows and a `NewQuery` that answers none; for a table, a field whose type cannot be written to its column, a `NOT NULL` column with no default that `T` has no field for, and a `default` tag on a column with no default. A declaration made after `Check` ran is usable and is checked by the next `Check`. A test runs the same check with [`pgtest.Check`](#pgtestcheck).
+
+### `pg.Pool.Ready`
+
+```go
+func (p *Pool) Ready() bool
+```
+
+Ready is true once `Check` has passed and until `Close`: what `/readyz` reads. It reads a flag and does no I/O, so a database that goes down later does not take every replica out of the balancer at once ([ADR 0052](../adr/0052-health-and-readiness-follow-shutdown.md)).
+
+### `pg.Pool.Migrate`
+
+```go
+func (p *Pool) Migrate(ctx context.Context, sets ...migrate.Set) error
+```
+
+Migrate applies the migration sets in order, each version in a transaction of its own under an advisory lock, recorded with its checksum in `bites_migrations`, so instances that start together apply it once: it is [`pgmigrate.Run`](./pgmigrate.md) on the pool. The app calls it once at start with every set its Components brought (the sets given to `app.Manage`, and each `Migrations()` of a store), before any `Check`; `app.Check` refuses an app with a set and no Migrator, and one with two. The errors are `Run`'s, naming the set and the version.
+
+### `pg.Pool.Close`
+
+```go
+func (p *Pool) Close() error
+```
+
+Close closes the connections once the statements running on them have finished, after which `Ready` is false. The app calls it last, after the drain, so a statement still running at shutdown finishes; calling it again is harmless. It returns nil.
+
+### `pg.Pool.ConnConfig`
+
+```go
+func (p *Pool) ConnConfig() *pgx.ConnConfig
+```
+
+ConnConfig is a copy of the configuration the pool connects with (host, user, the settings of `Options`), for a connection made apart from the pool, such as the one that `LISTEN`s (`pgx.ConnectConfig(ctx, pool.ConnConfig())`). It carries the password: do not log it. It is nil for a Pool whose URL could not be read.
 
 ### `pg.Options`
 
@@ -630,11 +685,11 @@ type Options struct {
 }
 ```
 
-Options are the limits of the pool and what it reports of its statements. `MaxConns` is the most connections; 0 is pgxpool's default, the larger of 4 and the number of CPUs. `ConnectTimeout` bounds opening one connection; 0 is 5 seconds. `StatementTimeout` is the server's `statement_timeout`; 0 is 30 seconds, negative is none. `IdleInTransactionTimeout` is the server's `idle_in_transaction_session_timeout`; 0 is 60 seconds, negative is none. A setting the URL gives (`?statement_timeout=1000&connect_timeout=2&pool_max_conns=20`) is kept where its Option is zero; an Option that is set wins.
+Options are the limits of the [`Pool`](#pgpool) `Open` makes and what it reports of its statements. `MaxConns` is the most connections; 0 is pgxpool's default, the larger of 4 and the number of CPUs. `ConnectTimeout` bounds opening one connection; 0 is 5 seconds. `StatementTimeout` is the server's `statement_timeout`; 0 is 30 seconds, negative is none. `IdleInTransactionTimeout` is the server's `idle_in_transaction_session_timeout`; 0 is 60 seconds, negative is none. A setting the URL gives (`?statement_timeout=1000&connect_timeout=2&pool_max_conns=20`) is kept where its Option is zero; an Option that is set wins.
 
 - **`SlowQuery`** is how long a statement may take before the pool logs it at Warn; 0 is 500 milliseconds, negative none. The line is written on the logger of the request (`bites.Logger` of the statement's context, so it carries `request_id` and the route) with `where` (the declaration), `verb`, `duration`, `rows`, `args` (how many), `threshold`, the `sqlstate` of an error and never its text, and never an argument. A statement not declared with `pg` says so in the line.
 - **`Log`** is the logger the lines go to. Nil writes the slow statements on the request's logger and nothing else. A logger given here receives the slow statements and also every statement as a Debug line, which its handler shows or drops; Debug lines are written only to a logger given here, because asking the request's logger whether Debug is on would cost an allocation for each statement.
-- **`Observer`** is told of every statement (see [`pg.Observer`](#pgobserver)) and replaces the logging above, for metrics or a log of the application's own. `Open` refuses it together with `Log` or `SlowQuery` (`Options.Observer replaces the logging, so Options.Log and Options.SlowQuery would be ignored`).
+- **`Observer`** is told of every statement (see [`pg.Observer`](#pgobserver)) and replaces the logging above, for metrics or a log of the application's own. `Open` panics for it together with `Log` or `SlowQuery` (`pg.Open: Options.Observer replaces the logging, so Options.Log and Options.SlowQuery would be ignored`).
 
 With `SlowQuery` negative and neither `Log` nor `Observer`, no tracer is installed and nothing is paid. Reporting costs one allocation for each statement ([ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md)).
 
@@ -734,13 +789,21 @@ func (f *Factory[T]) Insert(ctx context.Context, db DB, overrides ...func(*T)) (
 
 Insert is `Make` followed by the table's [`Insert`](#pgtableinsert), so a field tagged `default` is left to the database, and returns the row as stored. A broken constraint is the table's `*ConstraintError`: a unique column the build wrote the same twice is a `KindUnique`.
 
-### `pg.Service`
+### `pgtest.Open`
 
 ```go
-func Service(pool *pgxpool.Pool) bites.Service
+func Open(t testing.TB) *pg.Pool
 ```
 
-Service is the pool as a `bites.Service` named `pg/<database>`, with nothing to start and a `Stop` that closes the pool once the app has drained: `app.Manage(pg.Service(pool))`. It checks nothing at start, and readiness does not ping the database ([ADR 0052](../adr/0052-health-and-readiness-follow-shutdown.md)).
+Open, in `github.com/nevindra/bites/modules/pg/pgtest`, makes a pool on a schema of its own in the database `BITES_PG_URL` names, and drops the schema with everything in it when the test ends, so tests that each `Open` run side by side and never meet one another's tables. The pool reaches the schema through its `search_path`, so statements name their tables unqualified as the application's do. It has no tables: give it the app's with [`pgtest.Migrate`](#pgtestmigrate). The test is skipped, saying how to run it (`BITES_PG_URL names no Postgres, so this test that needs one is skipped; for example BITES_PG_URL=postgres://...`), when the variable is not set, and fails when the database cannot be reached. It does not run the declaration check, since a fresh schema has no tables yet: `pgtest.Check` does, after `Migrate`.
+
+### `pgtest.Migrate`
+
+```go
+func Migrate(t testing.TB, db pg.DB, sets ...migrate.Set) 
+```
+
+Migrate runs the migration sets on db and fails the test with the error of the one that does not apply, naming its set and version (`pgmigrate: set "app" version 2 failed and was rolled back ...`). It is what the app does at start for the sets given to `app.Manage`, so a test sees the tables the app has: `pgtest.Migrate(t, pool, migrations)`.
 
 ### `pgtest.Begin`
 
@@ -756,7 +819,7 @@ Begin, in `github.com/nevindra/bites/modules/pg/pgtest`, begins a transaction on
 func Check(t testing.TB, db pg.DB)
 ```
 
-Check runs `pg.Check` on db and fails the test with its list. One test per package that declares statements, or one for the app whose test binary imports them all, is enough: it checks every declaration linked into the test binary.
+Check prepares every declaration linked into the test binary against the database db reaches (the pool of `pgtest.Open` after `Migrate`, or the transaction of `Begin`) and fails the test with the list of those that do not fit, each with the line that declared it: the check [`Pool.Check`](#pgpoolcheck) makes at the start of the app, in a test. One test per package that declares statements, or one for the app whose test binary imports them all, is enough.
 
 ### `pgtest.Exists`
 
@@ -804,7 +867,7 @@ pgtest.Statements: 11 statements ran, want 2
 	10 x users.go:12 pg.NewQuery[app.User] (4.8ms in all)
 ```
 
-It is the guard against a list that asks the database once for each row it shows. A test gives the DB to the handler it builds, so the count is the request's: `pgtest.Statements(t, db, 2, func(db pg.DB) { srv := bitetest.Start(t, newApp(&Orders{db: db})); srv.Do(...) })`. The count is of statements through the DB `fn` was given, including those of a transaction begun on it; the savepoints `pg.Tx` makes are not counted, and a statement run through another DB is not. `fn` may run requests concurrently.
+It is the guard against a list that asks the database once for each row it shows. A test gives the DB to the handler it builds, so the count is the request's: `pgtest.Statements(t, db, 2, func(db pg.DB) { bitetest.New(t, newApp(&Orders{db: db})).Get("/orders").Expect(200) })`. The count is of statements through the DB `fn` was given, including those of a transaction begun on it; the savepoints `pg.Tx` makes are not counted, and a statement run through another DB is not. `fn` may run requests concurrently.
 
 ### `pgtest.CheckSeed`
 

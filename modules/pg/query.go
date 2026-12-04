@@ -19,7 +19,7 @@ type decl struct {
 	facts sqlFacts
 }
 
-// stmt is one statement pg.Check prepares for a declaration.
+// stmt is one statement Pool.Check prepares for a declaration.
 type stmt struct {
 	sql   string
 	rt    *rowType    // the row its result fills; nil for a statement that answers no rows
@@ -27,7 +27,7 @@ type stmt struct {
 	table *tableFacts // a Table's insert, whose table Check also reads
 }
 
-// declared is a declaration pg.Check knows.
+// declared is a declaration Pool.Check knows.
 type declared interface {
 	declaredAt() string
 	statements() []stmt
@@ -120,7 +120,7 @@ type Query[T any] struct {
 	plans planCache
 }
 
-// NewQuery declares a statement whose rows fill T, at package level so pg.Check prepares it before
+// NewQuery declares a statement whose rows fill T, at package level so Pool.Check prepares it before
 // the first request:
 //
 //	var findUser = pg.NewQuery[User](`SELECT id, email FROM users WHERE id = $1`)
@@ -230,12 +230,12 @@ type Statement struct {
 	decl
 }
 
-// NewStatement declares a statement that answers no rows, at package level so pg.Check prepares
+// NewStatement declares a statement that answers no rows, at package level so Pool.Check prepares
 // it before the first request:
 //
 //	var deleteUser = pg.NewStatement(`DELETE FROM users WHERE id = $1`)
 //
-// A statement that answers rows (a SELECT, a RETURNING) is declared with NewQuery, and pg.Check
+// A statement that answers rows (a SELECT, a RETURNING) is declared with NewQuery, and Pool.Check
 // says so. NewStatement panics, naming the line, for empty SQL and an unterminated literal, quoted
 // name, comment or dollar-quoted string.
 func NewStatement(sql string) *Statement {
@@ -248,8 +248,8 @@ func (s *Statement) declaredAt() string { return s.where }
 func (s *Statement) statements() []stmt { return []stmt{{sql: s.sql}} }
 
 // Exec runs the statement and returns the number of rows it changed. No row changed is 0 and no
-// error: a DELETE of a row that is gone is a decision of the handler (bites.NotFound when it
-// matters). The arguments are as for Query.All.
+// error: for a statement that must change one row, which is what a DELETE or UPDATE of one row by
+// its key is, use ExecOne. The arguments are as for Query.All.
 func (s *Statement) Exec(ctx context.Context, db DB, args ...any) (int64, error) {
 	if err := s.before(db, len(args)); err != nil {
 		return 0, err
@@ -259,4 +259,30 @@ func (s *Statement) Exec(ctx context.Context, db DB, args ...any) (int64, error)
 		return 0, translate(err, s.named())
 	}
 	return tag.RowsAffected(), nil
+}
+
+// ExecOne runs the statement, which must change exactly one row, and returns ErrNotFound (a 404)
+// when it changed none, so a handler that deletes or updates a row by its key answers 404 for a row
+// that is not there without counting rows itself:
+//
+//	if err := deleteUser.ExecOne(ctx, h.db, in.ID); err != nil {
+//		return bites.NoContent{}, err
+//	}
+//
+// A statement that changed more than one row is an error naming the declaration and the count, and
+// the rows stay changed: inside pg.Tx the error rolls the transaction back, outside one it cannot,
+// so a statement whose WHERE may match many rows is run in pg.Tx or narrowed to a key. The
+// arguments are as for Query.All.
+func (s *Statement) ExecOne(ctx context.Context, db DB, args ...any) error {
+	n, err := s.Exec(ctx, db, args...)
+	if err != nil {
+		return err
+	}
+	switch {
+	case n == 0:
+		return fmt.Errorf("pg: %s: no row was changed: %w", s.named(), ErrNotFound)
+	case n > 1:
+		return fmt.Errorf("pg: %s: changed %d rows, and ExecOne is for a statement that changes one: narrow its WHERE to a key, or use Exec when many rows are meant; inside pg.Tx this error rolls the change back", s.named(), n)
+	}
+	return nil
 }

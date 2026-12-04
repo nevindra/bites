@@ -2,7 +2,14 @@
 // checked against the database before the first request (ADR 0099). It depends on
 // github.com/jackc/pgx/v5.
 //
-// Every statement is a package-level declaration, so pg.Check can prepare each one against the
+// The database of an application is a Pool, a Component the app starts and stops: Open makes it,
+// app.Manage runs the migrations through it and checks the database and every declaration in its
+// Check before the app serves, and a test makes one with pgtest.Open:
+//
+//	db := pg.Open(cfg.DatabaseURL, pg.Options{}) // cfg.DatabaseURL is a bites.Secret
+//	app.Manage(db, migrations)                   // migrations is a migrate.FS set
+//
+// Every statement is a package-level declaration, so Pool.Check can prepare each one against the
 // live database at start and in a test, and Postgres itself reports a misspelled table or column:
 //
 //	var findUser = pg.NewQuery[User](`SELECT id, email, created_at FROM users WHERE id = $1`)
@@ -34,7 +41,7 @@ import (
 	"github.com/nevindra/bites"
 )
 
-// DB is where a statement runs: a *pgxpool.Pool, a pgx.Tx or a *pgx.Conn. A handler's struct holds
+// DB is where a statement runs: a *pg.Pool, a pgx.Tx or a *pgx.Conn. A handler's struct holds
 // a DB (ADR 0014), so a test gives it the transaction of pgtest.Begin and production the pool.
 type DB interface {
 	Begin(ctx context.Context) (pgx.Tx, error)

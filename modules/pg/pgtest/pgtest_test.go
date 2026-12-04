@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nevindra/bites/migrate"
 	"github.com/nevindra/bites/modules/pg"
 	"github.com/nevindra/bites/modules/pg/pgtest"
 )
@@ -95,6 +97,82 @@ type failRecorder struct {
 func (f *failRecorder) Helper() {}
 func (f *failRecorder) Fatal(args ...any) {
 	f.msg = fmt.Sprint(args...)
+}
+
+// skipRecorder is a testing.TB that records Skip and Fatal and stops the goroutine it is called in.
+type skipRecorder struct {
+	testing.TB
+	skipped, failed string
+}
+
+func (r *skipRecorder) Helper()           {}
+func (r *skipRecorder) Cleanup(func())    {}
+func (r *skipRecorder) Skip(args ...any)  { r.skipped = fmt.Sprint(args...); runtime.Goexit() }
+func (r *skipRecorder) Fatal(args ...any) { r.failed = fmt.Sprint(args...); runtime.Goexit() }
+func (r *skipRecorder) Fatalf(f string, args ...any) {
+	r.failed = fmt.Sprintf(f, args...)
+	runtime.Goexit()
+}
+
+func run(f func()) {
+	done := make(chan struct{})
+	go func() { defer close(done); f() }()
+	<-done
+}
+
+var notesSet = migrate.Set{Name: "pgtest-notes", Migrations: []migrate.Migration{{Version: 1, SQL: `CREATE TABLE pgtest_notes (id bigint PRIMARY KEY)`}}}
+
+func TestOpenGivesEachTestASchemaOfItsOwnWithNoTablesAndDropsItWhenTheTestEnds(t *testing.T) {
+	needDB(t)
+	ctx := context.Background()
+	var names []string
+	t.Run("two pools", func(t *testing.T) {
+		a, b := pgtest.Open(t), pgtest.Open(t)
+		pgtest.Migrate(t, a, notesSet)
+		for _, p := range []*pg.Pool{a, b} {
+			var name string
+			if err := p.QueryRow(ctx, `SELECT current_schema()`).Scan(&name); err != nil {
+				t.Fatal(err)
+			}
+			names = append(names, name)
+		}
+		if names[0] == names[1] || !strings.HasPrefix(names[0], "pgtest_") {
+			t.Fatalf("the schemas are %v; want two of their own", names)
+		}
+		var n int
+		if err := a.QueryRow(ctx, `SELECT count(*) FROM pgtest_notes`).Scan(&n); err != nil {
+			t.Fatalf("the migrated table is not in the schema: %v", err)
+		}
+		if err := b.QueryRow(ctx, `SELECT count(*) FROM pgtest_notes`).Scan(&n); err == nil {
+			t.Fatal("the other schema sees the table of the first")
+		}
+	})
+	for _, name := range names {
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_namespace WHERE nspname = $1`, name).Scan(&n); err != nil || n != 0 {
+			t.Errorf("the schema %s still exists after its test ended (%d, %v)", name, n, err)
+		}
+	}
+}
+
+func TestOpenSkipsTheTestSayingHowToRunItWhenNoDatabaseIsNamed(t *testing.T) {
+	t.Setenv("BITES_PG_URL", "")
+	rec := &skipRecorder{TB: t}
+	run(func() { pgtest.Open(rec) })
+	if !strings.Contains(rec.skipped, "BITES_PG_URL names no Postgres") || !strings.Contains(rec.skipped, "for example BITES_PG_URL=postgres://") {
+		t.Fatalf("Open skipped with %q; want it to say what to set", rec.skipped)
+	}
+}
+
+func TestMigrateFailsTheTestNamingTheSetAndVersionThatDoesNotApply(t *testing.T) {
+	needDB(t)
+	p := pgtest.Open(t)
+	rec := &skipRecorder{TB: t}
+	bad := migrate.Set{Name: "pgtest-bad", Migrations: []migrate.Migration{{Version: 1, SQL: `CREATE TABL oops`}}}
+	run(func() { pgtest.Migrate(rec, p, bad) })
+	if !strings.Contains(rec.failed, `set "pgtest-bad" version 1 failed`) {
+		t.Fatalf("Migrate failed the test with %q; want the set and version", rec.failed)
+	}
 }
 
 func TestCheckPassesForDeclarationsThatFitAndFailsTheTestListingThoseThatDoNot(t *testing.T) {

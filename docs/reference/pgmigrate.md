@@ -4,13 +4,14 @@
 
 **Guide:** [Migrating the database](../guide/migrations.md) · **Design:** [Migrations](../design/migrations.md)
 
+An application does not call this module: it gives its sets to `app.Manage` and the [`pg.Pool`](./pg.md#pgpoolmigrate) it manages calls `Run` for it at start, before any `Check`. `Run` is for a program that is not an app, such as a migration tool a deploy runs before the instances start.
+
 `github.com/nevindra/bites/modules/pgmigrate` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/jackc/pgx/v5` at v5.10.0. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/pgmigrate && go test ./...`, and the tests that need a database run when `BITES_PG_URL` names one and are skipped, with a message naming it, otherwise. The decision is [ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md); the types are the core's [`migrate`](./migrate.md).
 
 ```go
-sub, _ := fs.Sub(files, "migrations")
-err := pgmigrate.Run(ctx, pool, migrate.FS("app", sub), jobs.Migrations(), sessions.Migrations())
+err := pgmigrate.Run(ctx, pool, migrate.FS("app", files, "migrations"), jobs.Migrations(), sessions.Migrations())
 if err != nil {
-	log.Fatal(err) // before app.Start: a failed migration stops the deploy
+	log.Fatal(err) // in a migration tool: a failed migration stops the deploy
 }
 ```
 
@@ -44,4 +45,4 @@ type DB interface {
 }
 ```
 
-DB is what `Run` applies migrations through: the one method it calls, `Begin`, since each version is a transaction of its own and its advisory lock (`pg_advisory_xact_lock`) ends with it, so no pooled connection has to be held. A `*pgxpool.Pool`, a `*pgx.Conn` and a `pg.DB` all satisfy it. `Run` takes it as an argument: there is no Options.
+DB is what `Run` applies migrations through: the one method it calls, `Begin`, since each version is a transaction of its own and its advisory lock (`pg_advisory_xact_lock`) ends with it, so no pooled connection has to be held. A `*pg.Pool`, a `*pgxpool.Pool`, a `*pgx.Conn` and a `pg.DB` all satisfy it. `Run` takes it as an argument: there is no Options.

@@ -32,25 +32,23 @@ var (
 )
 
 type sortedQuery struct {
-	Sort  Sort[UserSort]    `query:"sort" default:"-name"`
-	After bites.Opt[Cursor] `query:"after" validate:"min=1,max=1024" pattern:"^[A-Za-z0-9_-]+$"`
-	Limit Limit             `query:"limit" validate:"min=1,max=200" default:"2"`
+	Sort Sort[UserSort] `query:"sort" default:"-name"`
+	FeedQuery
 }
 
 type pagedQuery struct {
-	Sort   Sort[NumberedSort] `query:"sort" default:"name"`
-	Offset Offset             `query:"offset" validate:"min=0,max=10000" default:"0"`
-	Limit  Limit              `query:"limit" validate:"min=1,max=200" default:"2"`
+	Sort Sort[NumberedSort] `query:"sort" default:"name"`
+	PageQuery
 }
 
 func sortApp(db DB) *bites.App {
 	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 
 	app.Public().Get("/users", func(ctx context.Context, in struct{ sortedQuery }) (FeedPage[User], error) {
-		return sortedUsers.Fetch(ctx, db, in.Sort, in.After, in.Limit, "sorted-%")
+		return sortedUsers.Fetch(ctx, db, in.Sort, in.FeedQuery, "sorted-%")
 	})
 	app.Public().Get("/paged", func(ctx context.Context, in struct{ pagedQuery }) (OffsetPage[User], error) {
-		return pagedUsers.Fetch(ctx, db, in.Sort, in.Offset, in.Limit, "sorted-%")
+		return pagedUsers.Fetch(ctx, db, in.Sort, in.PageQuery, "sorted-%")
 	})
 	return app
 }
@@ -79,11 +77,7 @@ func readAllPages(t *testing.T, srv *bitetest.Client, sort string) []User {
 	var out []User
 	target := "/users?limit=2&sort=" + sort
 	for page := 0; ; page++ {
-		var got FeedPage[User]
-		r := srv.Do(bitetest.Request{Method: "GET", Target: target})
-		if r.Status != 200 || r.JSON(&got) != nil {
-			t.Fatalf("sort=%s page %d: %d %s", sort, page, r.Status, r.Text())
-		}
+		got := bitetest.JSON[FeedPage[User]](srv.Get(target).Expect(200))
 		out = append(out, got.Items...)
 		c, ok := got.Next.Get()
 		if !ok {
@@ -97,7 +91,6 @@ func readAllPages(t *testing.T, srv *bitetest.Client, sort string) []User {
 }
 
 func TestASortedFeedPagesInTheOrderTheClientChoseAndTheUniqueColumnBreaksTies(t *testing.T) {
-	needsRuleTags(t)
 	t.Parallel()
 	db, _ := sortedFixture(t)
 	srv := bitetest.New(t, sortApp(db))
@@ -117,16 +110,14 @@ func TestASortedFeedPagesInTheOrderTheClientChoseAndTheUniqueColumnBreaksTies(t 
 }
 
 func TestASortFromTheDefaultsIsUsedWhenNoneIsSentAndABadOneIsA400NamingQuerySortAndTheValues(t *testing.T) {
-	needsRuleTags(t)
 	t.Parallel()
 	db, _ := sortedFixture(t)
 	srv := bitetest.New(t, sortApp(db))
-	var got FeedPage[User]
-	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/users"}); r.Status != 200 || r.JSON(&got) != nil || emails(got.Items) != "0c 2b" {
-		t.Fatalf("no sort: %d %s; want the default -name, cara and bo first", r.Status, r.Text())
+	if got := bitetest.JSON[FeedPage[User]](srv.Get("/users?limit=2").Expect(200)); emails(got.Items) != "0c 2b" {
+		t.Fatalf("no sort: %q; want the default -name, cara and bo first", emails(got.Items))
 	}
 	for _, bad := range []string{"email", "password", "name;drop", "-", "NAME", "name,-id"} {
-		r := srv.Do(bitetest.Request{Method: "GET", Target: "/users?sort=" + bad})
+		r := srv.Get("/users?sort=" + bad)
 		if r.Status != 400 || !strings.Contains(r.Text(), "query.sort") || !strings.Contains(r.Text(), "-created_at") {
 			t.Errorf("sort=%s: %d %s; want a 400 naming query.sort and the values allowed", bad, r.Status, r.Text())
 		}
@@ -134,39 +125,32 @@ func TestASortFromTheDefaultsIsUsedWhenNoneIsSentAndABadOneIsA400NamingQuerySort
 }
 
 func TestACursorOfOneSortSentWithAnotherIsA400AndNeverAWrongPage(t *testing.T) {
-	needsRuleTags(t)
 	t.Parallel()
 	db, _ := sortedFixture(t)
 	srv := bitetest.New(t, sortApp(db))
-	var got FeedPage[User]
-	r := srv.Do(bitetest.Request{Method: "GET", Target: "/users?sort=name"})
-	if r.Status != 200 || r.JSON(&got) != nil {
-		t.Fatalf("first page: %d %s", r.Status, r.Text())
-	}
+	got := bitetest.JSON[FeedPage[User]](srv.Get("/users?sort=name&limit=2").Expect(200))
 	c, ok := got.Next.Get()
 	if !ok {
 		t.Fatal("no next cursor")
 	}
-	r = srv.Do(bitetest.Request{Method: "GET", Target: "/users?sort=-name&after=" + string(c)})
+	r := srv.Get("/users?sort=-name&limit=2&after=" + string(c))
 	if r.Status != 400 {
 		t.Fatalf("a cursor of sort=name with sort=-name: %d %s; want a 400", r.Status, r.Text())
 	}
 }
 
 func TestASortedPageSortsByTheChosenColumnAndCountsTheTotal(t *testing.T) {
-	needsRuleTags(t)
 	t.Parallel()
 	db, _ := sortedFixture(t)
 	srv := bitetest.New(t, sortApp(db))
-	var got OffsetPage[User]
-	r := srv.Do(bitetest.Request{Method: "GET", Target: "/paged?sort=-id&limit=2&offset=1"})
-	if r.Status != 200 || r.JSON(&got) != nil || emails(got.Items) != "3a 2b" || got.Total != 5 || got.Offset != 1 {
-		t.Fatalf("sort=-id offset=1: %d %s; want 3a 2b of 5", r.Status, r.Text())
+	got := bitetest.JSON[OffsetPage[User]](srv.Get("/paged?sort=-id&limit=2&offset=1").Expect(200))
+	if emails(got.Items) != "3a 2b" || got.Total != 5 || got.Offset != 1 {
+		t.Fatalf("sort=-id offset=1: %+v; want 3a 2b of 5", got)
 	}
-	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/paged"}); r.Status != 200 || r.JSON(&got) != nil || emails(got.Items) != "1a 3a" {
-		t.Fatalf("no sort: %d %s; want the default name with ties by id", r.Status, r.Text())
+	if got := bitetest.JSON[OffsetPage[User]](srv.Get("/paged?limit=2").Expect(200)); emails(got.Items) != "1a 3a" {
+		t.Fatalf("no sort: %q; want the default name with ties by id", emails(got.Items))
 	}
-	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/paged?sort=age"}); r.Status != 400 || !strings.Contains(r.Text(), "query.sort") {
+	if r := srv.Get("/paged?sort=age"); r.Status != 400 || !strings.Contains(r.Text(), "query.sort") {
 		t.Fatalf("sort=age: %d %s; want a 400 naming query.sort", r.Status, r.Text())
 	}
 }
@@ -174,14 +158,14 @@ func TestASortedPageSortsByTheChosenColumnAndCountsTheTotal(t *testing.T) {
 func TestFetchWithAnEmptyOrAnUnlistedSortSaysWhatToChange(t *testing.T) {
 	t.Parallel()
 	db := begin(t)
-	_, err := sortedUsers.Fetch(ctx, db, "", bites.Opt[Cursor]{}, 2, "x%")
+	_, err := sortedUsers.Fetch(ctx, db, "", FeedQuery{Limit: 2}, "x%")
 	mustContain(t, err, "the sort is empty", `default:"name"`)
-	_, err = sortedUsers.Fetch(ctx, db, "age", bites.Opt[Cursor]{}, 2, "x%")
+	_, err = sortedUsers.Fetch(ctx, db, "age", FeedQuery{Limit: 2}, "x%")
 	mustContain(t, err, `the sort "age" is not in the allow-list (name, -name, created_at, -created_at)`, "Sort field must be a pg.Sort")
 	if se := statusOf(err); se == nil || se.Status != 400 {
 		t.Fatalf("status of an unlisted sort = %v; want a 400", se)
 	}
-	_, err = pagedUsers.Fetch(ctx, db, "age", 0, 2, "x%")
+	_, err = pagedUsers.Fetch(ctx, db, "age", PageQuery{Limit: 2}, "x%")
 	mustContain(t, err, "not in the allow-list")
 }
 
@@ -303,30 +287,5 @@ func TestAnOptionalFilterInTheDeclaredSQLNeedsNothingMoreThanAnOptArgument(t *te
 		if strings.Join(names, " ") != c.wantNames {
 			t.Errorf("%s: read %v; want %s", c.name, names, c.wantNames)
 		}
-	}
-}
-
-// needsRuleTags skips a test whose Input reads a rule tag while the core still refuses every
-// rule tag (the stub of wave 0), probing through the exported API, since a module imports only
-// the exported core (ADR 0070).
-func needsRuleTags(t *testing.T) {
-	t.Helper()
-	msg := func() (m string) {
-		defer func() {
-			if r := recover(); r != nil {
-				m = fmt.Sprint(r)
-			}
-		}()
-		a := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
-
-		a.Public().Get("/probe", func(context.Context, struct {
-			N int `query:"n" validate:"min=1"`
-		}) (string, error) {
-			return "", nil
-		})
-		return ""
-	}()
-	if strings.Contains(msg, "not read yet") {
-		t.Skip("needs wave 1A's rule tags: the core still refuses them")
 	}
 }

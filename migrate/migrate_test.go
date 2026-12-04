@@ -27,11 +27,12 @@ func mustPanic(t *testing.T, want string, f func()) {
 
 func TestFSReadsTheNumberedSQLFilesInOrderAndNothingElse(t *testing.T) {
 	s := migrate.FS("app", fstest.MapFS{
-		"0002_add_email.sql":    file("ALTER TABLE users ADD COLUMN email text;"),
-		"0001_create_users.sql": file("CREATE TABLE users (id bigint PRIMARY KEY);"),
-		"README.md":             file("not a migration"),
-		"seed/0001_x.sql":       file("in a folder, not read"),
-	})
+		"migrations/0002_add_email.sql":    file("ALTER TABLE users ADD COLUMN email text;"),
+		"migrations/0001_create_users.sql": file("CREATE TABLE users (id bigint PRIMARY KEY);"),
+		"migrations/README.md":             file("not a migration"),
+		"migrations/seed/0001_x.sql":       file("in a folder, not read"),
+		"other/0009_elsewhere.sql":         file("another folder, not read"),
+	}, "migrations")
 	if s.Name != "app" || s.Version() != 2 || s.Migrations[0].Version != 1 || !strings.Contains(s.Migrations[0].SQL, "CREATE TABLE users") || !strings.Contains(s.Migrations[1].SQL, "ADD COLUMN email") {
 		t.Fatalf("FS read %+v", s)
 	}
@@ -39,16 +40,29 @@ func TestFSReadsTheNumberedSQLFilesInOrderAndNothingElse(t *testing.T) {
 
 func TestFSRefusesAFolderOfMigrationsThatCannotWorkNamingTheFile(t *testing.T) {
 	for want, fsys := range map[string]fstest.MapFS{
-		"0001_Create.sql is not named":          {"0001_Create.sql": file("x")},
-		"both version 1":                        {"1_a.sql": file("x"), "0001_b.sql": file("y")},
-		"version 2 is missing":                  {"0001_a.sql": file("x"), "0003_c.sql": file("z")},
-		"the file 0001_a.sql is empty":          {"0001_a.sql": file(" \n")},
-		"versions count from 1":                 {"0000_a.sql": file("x")},
-		"create.sql is not named <version>_<wo": {"create.sql": file("x")},
+		"0001_Create.sql is not named":          {"m/0001_Create.sql": file("x")},
+		"both version 1":                        {"m/1_a.sql": file("x"), "m/0001_b.sql": file("y")},
+		"version 2 is missing":                  {"m/0001_a.sql": file("x"), "m/0003_c.sql": file("z")},
+		"the file 0001_a.sql is empty":          {"m/0001_a.sql": file(" \n")},
+		"versions count from 1":                 {"m/0000_a.sql": file("x")},
+		"create.sql is not named <version>_<wo": {"m/create.sql": file("x")},
 	} {
-		mustPanic(t, want, func() { migrate.FS("app", fsys) })
+		mustPanic(t, want, func() { migrate.FS("app", fsys, "m") })
 	}
-	mustPanic(t, `the set name "-app" is not`, func() { migrate.FS("-app", fstest.MapFS{"0001_a.sql": file("x")}) })
+	mustPanic(t, `the set name "-app" is not`, func() { migrate.FS("-app", fstest.MapFS{"m/0001_a.sql": file("x")}, "m") })
+}
+
+func TestFSRefusesAMissingOrEmptyFolderNamingTheLineOfTheCall(t *testing.T) {
+	mustPanic(t, `migrate.FS("app") at migrate_test.go:`, func() { migrate.FS("app", fstest.MapFS{"m/0001_a.sql": file("x")}, "migrations") })
+	mustPanic(t, `reading the folder "migrations"`, func() { migrate.FS("app", fstest.MapFS{"m/0001_a.sql": file("x")}, "migrations") })
+	mustPanic(t, `the folder "m" holds no .sql file`, func() { migrate.FS("app", fstest.MapFS{"m/README.md": file("x")}, "m") })
+}
+
+func TestFSReadsTheTopOfAFileSystemWhenTheFolderIsADot(t *testing.T) {
+	s := migrate.FS("app", fstest.MapFS{"0001_a.sql": file("CREATE TABLE a ()")}, ".")
+	if s.Version() != 1 {
+		t.Fatalf("FS read %+v", s)
+	}
 }
 
 func TestCheckRefusesASetWithoutANameOrWithVersionsOutOfOrder(t *testing.T) {
@@ -68,13 +82,13 @@ func TestCheckRefusesASetWithoutANameOrWithVersionsOutOfOrder(t *testing.T) {
 	}
 }
 
-func TestBehindNamesTheRunnerAndTheMissingVersionsAndIsNilWhenTheTablesAreCurrentOrAhead(t *testing.T) {
+func TestBehindNamesWhereTheSetIsAppliedAndTheMissingVersionsAndIsNilWhenTheTablesAreCurrentOrAhead(t *testing.T) {
 	s := migrate.Set{Name: "app", Migrations: []migrate.Migration{{1, "a"}, {2, "b"}, {3, "c"}}}
 	err := s.Behind(1)
 	if err == nil {
 		t.Fatal("Behind(1) of a set at version 3 returned nil")
 	}
-	for _, want := range []string{`set "app"`, "at version 1", "needs version 3", "pgmigrate.Run", "versions 2 to 3"} {
+	for _, want := range []string{`set "app"`, "at version 1", "needs version 3", "app.Manage", "pg.Pool", "versions 2 to 3"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("%q does not say %q", err, want)
 		}

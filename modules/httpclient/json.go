@@ -15,8 +15,11 @@ import (
 // proxy's HTML page is not worth more.
 const maxProblemBody = 64 << 10
 
-// Doer is what JSON calls: the one method of *Client, so a *Client fits, and so does a fake in a
-// test. Its Do has the contract of Client.Do.
+// Doer is the one interface of the modules that make an HTTP request: what JSON calls, what
+// jwt.JWKSOptions.Client fetches a key set with and what storage.S3Options.HTTPClient talks to the
+// store with. It is the one method of *Client, and of *http.Client, so both fit, and so does a fake in a
+// test (or httpclienttest.Fake's client). It is defined here, where *Client is, so that jwt and
+// storage name no interface of their own. Its Do has the contract of Client.Do.
 type Doer interface {
 	Do(*http.Request) (*http.Response, error)
 }

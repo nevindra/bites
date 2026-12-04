@@ -7,11 +7,13 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/storage"
 	"github.com/nevindra/bites/modules/storage/storagetest"
 )
@@ -20,10 +22,7 @@ const smallMax = 100 << 10
 
 func newLocal(t *testing.T) storage.Store {
 	t.Helper()
-	l, err := storage.NewLocal(t.TempDir(), storage.LocalOptions{MaxSize: smallMax})
-	if err != nil {
-		t.Fatal(err)
-	}
+	l := storage.NewLocalWith(t.TempDir(), storage.LocalOptions{MaxSize: smallMax})
 	t.Cleanup(func() { l.Close() })
 	return l
 }
@@ -83,28 +82,31 @@ func TestS3WithTheDefaultMaxSizeStoresAMultipartUpload(t *testing.T) {
 	storagetest.TestStore(t, newS3(0))
 }
 
+func TestLocalMemoryAndS3StoreAFormFileWithItsSniffedTypeAndSize(t *testing.T) {
+	t.Run("local", func(t *testing.T) { storagetest.TestPutFile(t, newLocal) })
+	t.Run("memory", func(t *testing.T) { storagetest.TestPutFile(t, newMemory) })
+	t.Run("s3", func(t *testing.T) { storagetest.TestPutFile(t, newS3(smallMax)) })
+}
+
 func TestMemoryAndS3AndLocalGiveTemporaryURLsAsPresigners(t *testing.T) {
 	t.Run("memory", func(t *testing.T) { storagetest.TestPresigner(t, newMemory) })
 	t.Run("s3", func(t *testing.T) { storagetest.TestPresigner(t, newS3(smallMax)) })
 	t.Run("local", func(t *testing.T) {
 		storagetest.TestPresigner(t, func(t *testing.T) storage.Store {
-			l, err := storage.NewLocal(t.TempDir(), storage.LocalOptions{MaxSize: smallMax, Signer: testSigner(), URL: "https://app.example.com/files"})
-			if err != nil {
-				t.Fatal(err)
-			}
+			l := storage.NewLocalWith(t.TempDir(), storage.LocalOptions{MaxSize: smallMax,
+				GetLink: func(key, _ string, exp time.Time) (string, error) {
+					return "https://app.example.com/files/" + key + "?expires=" + exp.Format(time.RFC3339), nil
+				},
+				PutLink: func(key string, size int64, exp time.Time) (string, error) {
+					return "https://app.example.com/files/" + key + "?size=" + strconv.FormatInt(size, 10), nil
+				}})
 			t.Cleanup(func() { l.Close() })
 			return l
 		})
 	})
 }
 
-func testSigner() *bites.Signer {
-	k := make([]byte, bites.SignKeyLen)
-	for i := range k {
-		k[i] = byte(i + 1)
-	}
-	return bites.NewSigner(k)
-}
+func testSigner() *bites.Signer { return bites.NewSigner(bitetest.Key()) }
 
 // The example of AWS's documentation of a presigned GET (virtual-hosted style, so its host and path are used as they are).
 func TestTheSignerGivesTheSignatureAWSDocumentsForItsExample(t *testing.T) {

@@ -11,32 +11,17 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/nevindra/bites/modules/pg/internal/checkhook"
 )
 
-// Check prepares every declared query, statement, feed, page and table against the database db
-// reaches, and returns one error listing every one that does not fit, each with the line that
-// declared it, or nil when all fit:
-//
-//	pg: 2 of 31 declarations do not fit the database:
-//		users.go:12 pg.NewQuery[app.User]: column "emial" does not exist (SQLSTATE 42703)
-//		users.go:20 pg.NewTable[app.User]("users"): the column "age" is text and cannot be read into User.Age (int)
-//
-// Preparing is Postgres's own parse and describe (no row is read or written), so an unknown table
-// or column, a syntax error and a parameter whose type cannot be worked out are reported in its
-// words. Each result is then compared with its T: a column T has no field for, a field no column
-// fills, and a column whose type cannot be read into its field. A table's insert and update are
-// prepared too, its fields' types held to its columns', and its columns read from pg_attribute: a
-// NOT NULL column with no default that T has no field for (an Insert would fail), and a field
-// tagged default whose column has none. A declaration that answers rows must be a NewQuery and one
-// that answers none a NewStatement.
-//
-// Call it in main before the app starts, and in a test with pgtest.Check, so `go test` fails
-// before a deploy does. It returns at once with the error of a database it cannot reach. Each
-// declaration is prepared in a transaction (a savepoint when db is one) that is rolled back. A
-// declaration made after Check ran is still usable; it is checked by the next Check.
-func Check(ctx context.Context, db DB) error {
+// checkDecls prepares every declared query, statement, feed, page and table against the database
+// db reaches, and returns one error listing every one that does not fit, each with the line that
+// declared it, or nil when all fit (the words of Pool.Check). Pool.Check and pgtest.Check are its
+// two callers. Each declaration is prepared in a transaction (a savepoint when db is one) that is
+// rolled back.
+func checkDecls(ctx context.Context, db DB) error {
 	if db == nil {
-		return errors.New("pg.Check: the DB is nil: give the pool")
+		return errors.New("pg: checking the declarations: the DB is nil: give the pool")
 	}
 	registry.mu.Lock()
 	list := append([]declared(nil), registry.list...)
@@ -48,7 +33,7 @@ func Check(ctx context.Context, db DB) error {
 		for _, s := range d.statements() {
 			ps, err := checkStmt(ctx, db, s)
 			if err != nil {
-				return fmt.Errorf("pg.Check: %s: %w", d.declaredAt(), err)
+				return fmt.Errorf("pg: checking %s: %w", d.declaredAt(), err)
 			}
 			for _, p := range ps {
 				mine = append(mine, d.declaredAt()+": "+p)
@@ -215,4 +200,14 @@ func canEncode(tm *pgtype.Map, oid uint32, v any) bool {
 // version the module requires.
 func failed(p pgtype.ScanPlan) bool {
 	return p == nil || reflect.TypeOf(p).String() == "*pgtype.scanPlanFail"
+}
+
+func init() {
+	checkhook.Decls = func(ctx context.Context, db any) error {
+		d, ok := db.(DB)
+		if !ok {
+			return fmt.Errorf("pg: checking the declarations: %T is not a pg.DB: give the pool or the transaction of pgtest.Begin", db)
+		}
+		return checkDecls(ctx, d)
+	}
 }

@@ -112,7 +112,7 @@ type Doer interface {
 }
 ```
 
-Doer is what `JSON` calls: the one method of `*Client`, so a `*Client` fits, and so does a fake in a test. Its `Do` has the contract of `Client.Do`.
+Doer is the one interface of the modules that make an HTTP request: what `JSON` calls, what [`jwt.JWKSOptions.Client`](./jwt.md#jwtjwksoptions) fetches a key set with and what [`storage.S3Options.HTTPClient`](./storage.md#storages3options) talks to the store with. It is the one method of `*Client` and of `*http.Client`, so both fit, and so does a fake in a test. It is defined here, where `*Client` is, so that `jwt` and `storage` name no interface of their own (they require this module for it, and it requires the core only). Its `Do` has the contract of `Client.Do`.
 
 ### `httpclient.StatusError`
 

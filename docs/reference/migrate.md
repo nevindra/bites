@@ -4,14 +4,16 @@
 
 **Guide:** [Migrating the database](../guide/migrations.md) · **Design:** [Migrations](../design/migrations.md)
 
-`github.com/nevindra/bites/migrate` is part of the core and imports only the standard library. It runs nothing: the runner for Postgres is the module [`pgmigrate`](./pgmigrate.md), and the modules that keep tables ([`pgjobs`](./pgjobs.md), [`pgsession`](./pgsession.md), [`pgratelimit`](./pgratelimit.md)) give their schema as a `Set` from a `Migrations` method. The decision is [ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md).
+`github.com/nevindra/bites/migrate` is part of the core and imports only the standard library. It runs nothing: an application gives its sets to `app.Manage` and the `pg.Pool` it manages applies them at start ([`pg`](./pg.md#pgpoolmigrate)); the module [`pgmigrate`](./pgmigrate.md) is the runner it uses, and a tool that is not an app calls it. The modules that keep tables ([`pgjobs`](./pgjobs.md), [`pgsession`](./pgsession.md), [`pgratelimit`](./pgratelimit.md)) bring their schema as a `Set` from a `Migrations` method. A `Set` is a Component: `app.Manage(set)` is all it takes, and `Set` has no `Migrations()` method of its own, since its field of that name holds the versions. The decision is [ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md).
 
 ```go
 //go:embed migrations/*.sql
 var files embed.FS
 
-sub, _ := fs.Sub(files, "migrations")
-app := migrate.FS("app", sub) // 0001_create_users.sql, 0002_add_email.sql, ...
+// 0001_create_users.sql, 0002_add_email.sql, ... of the folder migrations
+var migrations = migrate.FS("app", files, "migrations")
+
+app.Manage(pool, migrations) // the pg.Pool applies it at start
 ```
 
 ### `migrate.Table`
@@ -74,12 +76,12 @@ Check returns what is wrong with the set, or nil: a `Name` that is not 1 to 100 
 func (s Set) Behind(at int) error
 ```
 
-Behind is the error a module returns when its tables are at version `at` and its code needs `Version()`: `the tables of set "pgjobs/bites_jobs" are at version 1 and this code needs version 3: run pgmigrate.Run with this set before the app starts, which applies versions 2 to 3`. It is nil when `at` is `Version()` or higher, since an instance of older code during a rolling deploy reads a higher version and goes on.
+Behind is the error a module returns when its tables are at version `at` and its code needs `Version()`: `the tables of set "pgjobs/bites_jobs" are at version 1 and this code needs version 3: give the set to app.Manage beside the pg.Pool, which applies versions 2 to 3 when the app starts (a tool runs pgmigrate.Run with it)`. It is nil when `at` is `Version()` or higher, since an instance of older code during a rolling deploy reads a higher version and goes on.
 
 ### `migrate.FS`
 
 ```go
-func FS(name string, fsys fs.FS) Set
+func FS(name string, fsys fs.FS, dir string) Set
 ```
 
-FS reads a set named `name` from the `.sql` files at the top of `fsys`, usually an `embed.FS` narrowed with `fs.Sub`: each file is one migration, named `<version>_<words>.sql` (`0001_create_users.sql`), the version in decimal and the words in lowercase letters, digits and underscores. Other files and folders are not read. It panics, naming the file, for a `.sql` file named otherwise, two files of one version, a version missing, an empty file and a name `Check` refuses: mistakes of the program, refused when it starts as a Registration mistake is.
+FS reads a set named `name` from the `.sql` files in the folder `dir` of `fsys`, usually an `embed.FS` of `migrations/*.sql` with `dir` `"migrations"` (`"."` when the files are at its top): each file is one migration, named `<version>_<words>.sql` (`0001_create_users.sql`), the version in decimal and the words in lowercase letters, digits and underscores. Other files and folders are not read. It panics, naming the line of the call and the file, for a `dir` that is missing or holds no `.sql` file (`migrate.FS("app") at main.go:12: the folder "migrations" holds no .sql file: ... check that the //go:embed pattern matches the files`), a `.sql` file named otherwise, two files of one version, a version missing, an empty file and a name `Check` refuses: mistakes of the program, refused when it starts as a Registration mistake is. The set it returns is a Component: give it to `app.Manage`.

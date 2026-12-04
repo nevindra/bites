@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -20,10 +21,7 @@ import (
 
 func TestLocalAndMemoryWithTheirDefaultMaxSizeStoreABodyOfSeveralParts(t *testing.T) {
 	storagetest.TestStore(t, func(t *testing.T) storage.Store {
-		l, err := storage.NewLocal(t.TempDir(), storage.LocalOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
+		l := storage.NewLocal(t.TempDir())
 		t.Cleanup(func() { l.Close() })
 		return l
 	})
@@ -56,10 +54,10 @@ func TestLocalAndMemoryRefuseAKeyThatIsAlsoAFolder(t *testing.T) {
 
 func TestLocalLeavesNoTemporaryFileAndNeverWritesOutsideItsDirectory(t *testing.T) {
 	dir := t.TempDir()
-	l, err := storage.NewLocal(filepath.Join(dir, "root"), storage.LocalOptions{MaxSize: 1 << 20})
-	if err != nil {
+	if err := os.Mkdir(filepath.Join(dir, "root"), 0o750); err != nil {
 		t.Fatal(err)
 	}
+	l := storage.NewLocalWith(filepath.Join(dir, "root"), storage.LocalOptions{MaxSize: 1 << 20})
 	defer l.Close()
 	ctx := context.Background()
 	l.Put(ctx, "a/ok.txt", strings.NewReader("1234"), storage.PutOptions{Size: 4})
@@ -88,26 +86,164 @@ func TestLocalLeavesNoTemporaryFileAndNeverWritesOutsideItsDirectory(t *testing.
 	}
 }
 
-func TestADirectoryThatCannotBeUsedIsRefusedWithTheReason(t *testing.T) {
-	if _, err := storage.NewLocal("", storage.LocalOptions{}); err == nil || !strings.Contains(err.Error(), "dir is empty") {
-		t.Errorf("empty dir: %v", err)
-	}
-	if _, err := storage.NewLocal(t.TempDir(), storage.LocalOptions{MaxSize: -1}); err == nil || !strings.Contains(err.Error(), "MaxSize") {
-		t.Errorf("negative MaxSize: %v", err)
-	}
-	if _, err := storage.NewLocal(t.TempDir(), storage.LocalOptions{Signer: testSigner()}); err == nil || !strings.Contains(err.Error(), "go together") {
-		t.Errorf("a Signer without a URL: %v", err)
-	}
-	if _, err := storage.NewLocal(t.TempDir(), storage.LocalOptions{Signer: testSigner(), URL: "/files/"}); err == nil {
-		t.Error("a URL with a trailing slash was accepted")
+func recoverPanic(f func()) (msg string) {
+	defer func() {
+		if r := recover(); r != nil {
+			msg, _ = r.(string)
+		}
+	}()
+	f()
+	return ""
+}
+
+func TestALocalDiskThatCannotWorkIsRefusedAtRegistrationNamingTheLine(t *testing.T) {
+	link := func(string, string, time.Time) (string, error) { return "/x", nil }
+	putLink := func(string, int64, time.Time) (string, error) { return "/x", nil }
+	for name, tc := range map[string]struct {
+		build func()
+		want  string
+	}{
+		"an empty dir":       {func() { storage.NewLocal("") }, "storage.NewLocal: dir is empty"},
+		"an empty dir, with": {func() { storage.NewLocalWith("", storage.LocalOptions{}) }, "storage.NewLocalWith: dir is empty"},
+		"a negative MaxSize": {func() { storage.NewLocalWith("d", storage.LocalOptions{MaxSize: -1}) }, "MaxSize -1 is negative"},
+		"a GetLink alone": {func() {
+			storage.NewLocalWith("d", storage.LocalOptions{GetLink: func(string, string, time.Time) (string, error) { return "", nil }})
+		}, "GetLink and PutLink go together"},
+		"a PutLink alone": {func() { storage.NewLocalWith("d", storage.LocalOptions{PutLink: putLink}) }, "GetLink and PutLink go together"},
+		"both links are fine": {func() {
+			storage.NewLocalWith("d", storage.LocalOptions{GetLink: func(string, string, time.Time) (string, error) { return "", nil }, PutLink: putLink})
+		}, ""},
+	} {
+		_ = link
+		msg := recoverPanic(tc.build)
+		switch {
+		case tc.want == "" && msg != "":
+			t.Errorf("%s: panic %q", name, msg)
+		case tc.want != "" && (!strings.Contains(msg, tc.want) || !strings.Contains(msg, "\n\tregistered at handlers_test.go:")):
+			t.Errorf("%s: panic %q, want it to hold %q and the line of the call", name, msg, tc.want)
+		}
 	}
 }
 
-func TestALocalDiskWithNoSignerSaysHowToMakeTemporaryURLs(t *testing.T) {
+func TestALocalDiskWhoseDirectoryIsMissingFailsItsCheckNamingTheDirectoryAndEveryCallSaysTheSame(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "uploads")
+	l := storage.NewLocal(dir) // touches nothing: the directory does not exist yet
+	defer l.Close()
+	err := l.Check(context.Background())
+	if err == nil || !strings.Contains(err.Error(), dir) || !strings.Contains(err.Error(), "does not exist") || !strings.Contains(err.Error(), "mkdir -p") {
+		t.Fatalf("Check = %v, want it to name the directory and say to create it", err)
+	}
+	if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("Check created the directory: %v", statErr)
+	}
+	_, err = l.Put(context.Background(), "a.txt", strings.NewReader("x"), storage.PutOptions{})
+	var e *storage.Error
+	if !errors.As(err, &e) || e.Sent || !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("Put = %v, want a refused call that says the directory is missing", err)
+	}
+	if err := os.Mkdir(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Check(context.Background()); err != nil {
+		t.Fatalf("Check after the directory was made = %v", err)
+	}
+	if _, err := l.Put(context.Background(), "a.txt", strings.NewReader("x"), storage.PutOptions{}); err != nil {
+		t.Fatalf("Put after the directory was made = %v", err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, ".put-*")); len(left) != 0 {
+		t.Fatalf("Check left %v behind", left)
+	}
+}
+
+func TestALocalDiskInADirectoryThatCannotBeWrittenFailsItsCheck(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes to a read-only directory: run as another user to run this test")
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0o700)
+	l := storage.NewLocal(dir)
+	defer l.Close()
+	if err := l.Check(context.Background()); err == nil || !strings.Contains(err.Error(), "cannot be written") {
+		t.Fatalf("Check = %v, want it to say the directory cannot be written", err)
+	}
+}
+
+func TestAnAppThatManagesALocalDiskWithAMissingDirectoryDoesNotStartAndOneWithTheDirectoryDoes(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "uploads")
+	start := func() error {
+		app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+		l := storage.NewLocal(dir)
+		app.Manage(l)
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() { time.Sleep(200 * time.Millisecond); cancel() }()
+		return app.ListenAndServe(ctx, "127.0.0.1:0")
+	}
+	err := start()
+	if err == nil || !strings.Contains(err.Error(), dir) || !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("ListenAndServe with a missing directory = %v, want a refused start naming %s", err, dir)
+	}
+	if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("the start created the directory: %v", statErr)
+	}
+	if err := os.Mkdir(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := start(); err != nil {
+		t.Fatalf("ListenAndServe with the directory made = %v", err)
+	}
+}
+
+func TestACallOnAClosedLocalDiskIsAnErrorAndNeverAPanic(t *testing.T) {
+	l := storage.NewLocal(t.TempDir())
+	ctx := context.Background()
+	if _, err := l.Put(ctx, "a.txt", strings.NewReader("x"), storage.PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for name, err := range map[string]error{
+		"Stat":  func() error { _, err := l.Stat(ctx, "a.txt"); return err }(),
+		"Put":   func() error { _, err := l.Put(ctx, "b.txt", strings.NewReader("x"), storage.PutOptions{}); return err }(),
+		"Open":  func() error { _, err := l.Open(ctx, "a.txt"); return err }(),
+		"List":  func() error { _, err := l.List(ctx, storage.ListOptions{}); return err }(),
+		"Check": l.Check(ctx),
+	} {
+		if err == nil || !strings.Contains(err.Error(), "closed") {
+			t.Errorf("%s after Close = %v, want an error that says the disk is closed", name, err)
+		}
+	}
+	if err := l.Close(); err != nil {
+		t.Errorf("a second Close = %v, want nil", err)
+	}
+}
+
+func TestALocalDiskWithNoLinksSaysHowToMakeTemporaryURLs(t *testing.T) {
 	p := newLocal(t).(storage.Presigner)
 	_, err := p.PresignGet(context.Background(), "a.txt", storage.GetURL{})
-	if err == nil || !strings.Contains(err.Error(), "give LocalOptions a Signer") {
+	if err == nil || !strings.Contains(err.Error(), "give NewLocalWith the GetLink and PutLink") {
 		t.Fatalf("PresignGet: %v", err)
+	}
+	if _, err := p.PresignPut(context.Background(), "a.txt", storage.PutURL{Size: 1}); err == nil || !strings.Contains(err.Error(), "GetLink and PutLink") {
+		t.Fatalf("PresignPut: %v", err)
+	}
+}
+
+func TestALocalDiskThatCannotSignSaysWhichLinkFailed(t *testing.T) {
+	boom := errors.New("the route is not behind SignedURL")
+	l := storage.NewLocalWith(t.TempDir(), storage.LocalOptions{
+		GetLink: func(string, string, time.Time) (string, error) { return "", boom },
+		PutLink: func(string, int64, time.Time) (string, error) { return "", boom },
+	})
+	defer l.Close()
+	if _, err := l.PresignGet(context.Background(), "a.txt", storage.GetURL{}); !errors.Is(err, boom) || !strings.Contains(err.Error(), "GetLink failed") {
+		t.Fatalf("PresignGet = %v", err)
+	}
+	if _, err := l.PresignPut(context.Background(), "a.txt", storage.PutURL{Size: 1}); !errors.Is(err, boom) || !strings.Contains(err.Error(), "PutLink failed") {
+		t.Fatalf("PresignPut = %v", err)
 	}
 }
 
@@ -161,27 +297,20 @@ func TestAHandlerServesAStoredObjectWithRangesAndValidators(t *testing.T) {
 			s := mk(t)
 			s.Put(context.Background(), "docs/a.txt", strings.NewReader("0123456789"), storage.PutOptions{Size: 10})
 			srv := start(t, fileApp(s))
-			r := srv.Do(bitetest.Request{Method: "GET", Target: "/files/docs/a.txt"})
+			r := srv.Get("/files/docs/a.txt").Expect(200)
 			etag := r.Get("etag")
-			if r.Status != 200 || r.Text() != "0123456789" || etag == "" || !strings.HasPrefix(r.Get("content-type"), "text/plain") || r.Get("accept-ranges") != "bytes" {
-				t.Fatalf("%d %v %q", r.Status, r.Header, r.Text())
+			if r.Text() != "0123456789" || etag == "" || !strings.HasPrefix(r.Get("content-type"), "text/plain") || r.Get("accept-ranges") != "bytes" {
+				t.Fatalf("%v %q", r.Header, r.Text())
 			}
-			r = srv.Do(bitetest.Request{Method: "GET", Target: "/files/docs/a.txt", Header: map[string][]string{"Range": {"bytes=2-4"}}})
-			if r.Status != 206 || r.Text() != "234" {
-				t.Fatalf("range: %d %q", r.Status, r.Text())
+			if r := srv.WithHeader("Range", "bytes=2-4").Get("/files/docs/a.txt").Expect(206); r.Text() != "234" {
+				t.Fatalf("range: %q", r.Text())
 			}
-			r = srv.Do(bitetest.Request{Method: "GET", Target: "/files/docs/a.txt", Header: map[string][]string{"If-None-Match": {etag}}})
-			if r.Status != 304 {
-				t.Fatalf("If-None-Match: %d", r.Status)
+			srv.WithHeader("If-None-Match", etag).Get("/files/docs/a.txt").Expect(304)
+			r = srv.Get("/files/docs/none.txt").Expect(404)
+			if r.Get("content-type") != "application/problem+json" {
+				t.Fatalf("missing: %v", r.Header)
 			}
-			r = srv.Do(bitetest.Request{Method: "GET", Target: "/files/docs/none.txt"})
-			if r.Status != 404 || r.Get("content-type") != "application/problem+json" {
-				t.Fatalf("missing: %d %v", r.Status, r.Header)
-			}
-			r = srv.Do(bitetest.Request{Method: "GET", Target: "/files/docs/.hidden"})
-			if r.Status != 400 {
-				t.Fatalf("invalid key: %d %s", r.Status, r.Text())
-			}
+			srv.Get("/files/docs/.hidden").Expect(400)
 		})
 	}
 }
@@ -190,18 +319,12 @@ func TestAHandlerStreamsAnUploadStraightIntoTheStore(t *testing.T) {
 	s := newMemory(t)
 	srv := start(t, fileApp(s))
 	body := strings.Repeat("abcdefgh", 4000)
-	r := srv.Do(bitetest.Request{Method: "PUT", Target: "/files/up/x.bin", Body: []byte(body), Header: map[string][]string{"Content-Type": {"application/octet-stream"}}})
-	if r.Status != 204 {
-		t.Fatalf("PUT: %d %s", r.Status, r.Text())
-	}
+	srv.Do(bitetest.Request{Method: "PUT", Target: "/files/up/x.bin", Body: []byte(body), Header: map[string][]string{"Content-Type": {"application/octet-stream"}}}).Expect(204)
 	o, err := s.Stat(context.Background(), "up/x.bin")
 	if err != nil || o.Size != int64(len(body)) {
 		t.Fatalf("Stat = %+v, %v", o, err)
 	}
-	r = srv.Do(bitetest.Request{Method: "PUT", Target: "/files/up/big.bin", Body: []byte(strings.Repeat("z", 1<<20+5))})
-	if r.Status != 413 {
-		t.Fatalf("a body over MaxBody: %d, want 413", r.Status)
-	}
+	srv.Do(bitetest.Request{Method: "PUT", Target: "/files/up/big.bin", Body: []byte(strings.Repeat("z", 1<<20+5))}).Expect(413)
 	if _, err := s.Stat(context.Background(), "up/big.bin"); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("a refused upload left an object: %v", err)
 	}
@@ -211,20 +334,12 @@ func TestAHandlerStreamsAnUploadStraightIntoTheStore(t *testing.T) {
 func TestAnUploadOverTheDisksMaxSizeIsA413FromTheStore(t *testing.T) {
 	s := newMemory(t) // 100 KiB
 	srv := start(t, fileApp(s))
-	r := srv.Do(bitetest.Request{Method: "PUT", Target: "/files/up/m.bin", Body: []byte(strings.Repeat("z", 200<<10))})
-	if r.Status != 413 {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
+	srv.Do(bitetest.Request{Method: "PUT", Target: "/files/up/m.bin", Body: []byte(strings.Repeat("z", 200<<10))}).Expect(413)
 }
 
 func TestALocalDiskServesAndTakesFilesThroughSignedURLsOfRoutesTheApplicationRegisters(t *testing.T) {
 	clk := bitetest.NewClock()
 	signer := testSigner()
-	l, err := storage.NewLocal(t.TempDir(), storage.LocalOptions{MaxSize: smallMax, Signer: signer, URL: "/files", Clock: clk})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
 	app := bites.New(bites.Options{Clock: clk})
 	type getQ struct {
 		Key        string `path:"key"`
@@ -235,45 +350,49 @@ func TestALocalDiskServesAndTakesFilesThroughSignedURLsOfRoutesTheApplicationReg
 		Size int64  `query:"size"`
 		Body bites.BodyReader
 	}
-	app.Public().Get("/files/{key...}", func(ctx context.Context, in getQ) (bites.File, error) {
+	var show bites.Route[getQ]
+	var put bites.Route[putQ]
+	l := storage.NewLocalWith(t.TempDir(), storage.LocalOptions{MaxSize: smallMax, Clock: clk,
+		GetLink: func(key, attachment string, exp time.Time) (string, error) {
+			return signer.SignURL(show, getQ{Key: key, Attachment: attachment}, exp)
+		},
+		PutLink: func(key string, size int64, exp time.Time) (string, error) {
+			return signer.SignURL(put, putQ{Key: key, Size: size}, exp)
+		},
+	})
+	defer l.Close()
+	signed := app.Require(bites.SignedURL(signer))
+	show = signed.Get("/files/{key...}", func(ctx context.Context, in getQ) (bites.File, error) {
 		f, err := storage.Serve(ctx, l, in.Key)
 		f.Attachment = in.Attachment
 		return f, err
-	}, bites.SignedBy(signer))
-	app.Public().Put("/files/{key...}", func(ctx context.Context, in putQ) (bites.NoContent, error) {
+	})
+	put = signed.Put("/files/{key...}", func(ctx context.Context, in putQ) (bites.NoContent, error) {
 		_, err := l.Put(ctx, in.Key, in.Body, storage.PutOptions{Size: in.Size})
 		return bites.NoContent{}, err
-	}, bites.SignedBy(signer), bites.MaxBody(smallMax))
+	}, bites.MaxBody(smallMax))
 	srv := bitetest.New(t, app)
 
-	put, err := l.PresignPut(context.Background(), "in/new file.txt", storage.PutURL{Size: 5})
+	up, err := l.PresignPut(context.Background(), "in/new file.txt", storage.PutURL{Size: 5})
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := srv.Do(bitetest.Request{Method: "PUT", Target: put.URL, Body: []byte("hello")})
-	if r.Status != 204 {
-		t.Fatalf("PUT %s: %d %s", put.URL, r.Status, r.Text())
+	srv.Do(bitetest.Request{Method: "PUT", Target: up.URL, Body: []byte("hello")}).Expect(204)
+	forged := strings.Replace(up.URL, "size=5", "size=6", 1)
+	srv.Do(bitetest.Request{Method: "PUT", Target: forged, Body: []byte("hello!")}).Expect(403)
+	srv.Do(bitetest.Request{Method: "PUT", Target: up.URL, Body: []byte("hello!")}).Expect(500) // the ErrSizeMismatch of a body longer than the signed size
+	get, err := l.PresignGet(context.Background(), "in/new file.txt", storage.GetURL{Expires: time.Minute, Attachment: "saved.txt"})
+	if err != nil {
+		t.Fatal(err)
 	}
-	forged := strings.Replace(put.URL, "size=5", "size=6", 1)
-	if r := srv.Do(bitetest.Request{Method: "PUT", Target: forged, Body: []byte("hello!")}); r.Status != 403 {
-		t.Fatalf("a size the signature does not cover: %d, want 403", r.Status)
+	r := srv.Get(get.URL).Expect(200)
+	if r.Text() != "hello" || !strings.Contains(r.Get("content-disposition"), "saved.txt") {
+		t.Fatalf("GET %s: %q %v", get.URL, r.Text(), r.Header)
 	}
-	if r := srv.Do(bitetest.Request{Method: "PUT", Target: put.URL, Body: []byte("hello!")}); r.Status != 500 {
-		t.Fatalf("a body of another length than the signed size: %d, want the 500 of ErrSizeMismatch", r.Status)
-	}
-	get, _ := l.PresignGet(context.Background(), "in/new file.txt", storage.GetURL{Expires: time.Minute, Attachment: "saved.txt"})
-	r = srv.Do(bitetest.Request{Method: "GET", Target: get.URL})
-	if r.Status != 200 || r.Text() != "hello" || !strings.Contains(r.Get("content-disposition"), "saved.txt") {
-		t.Fatalf("GET %s: %d %q %v", get.URL, r.Status, r.Text(), r.Header)
-	}
-
-	if r := srv.Do(bitetest.Request{Method: "GET", Target: strings.Replace(get.URL, "in/new%20file.txt", "other.txt", 1)}); r.Status != 403 {
-		t.Fatalf("a signature of another key: %d, want 403", r.Status)
-	}
+	srv.Get(strings.Replace(get.URL, "in/new%20file.txt", "other.txt", 1)).Expect(403) // a signature of another key
+	srv.Get("/files/in/new%20file.txt").Expect(401)                                    // no signature at all
 	clk.Advance(2 * time.Minute)
-	if r := srv.Do(bitetest.Request{Method: "GET", Target: get.URL}); r.Status != 410 {
-		t.Fatalf("after the expiry: %d, want 410", r.Status)
-	}
+	srv.Get(get.URL).Expect(403) // after the expiry on the app's clock
 }
 
 // What memory a large Put and a large Open need: bounded by buffers, not by the object.
@@ -282,10 +401,7 @@ func TestAPutAndAnOpenOfALargeObjectHoldOnlyABuffer(t *testing.T) {
 		t.Skip("-short")
 	}
 	const size = 256 << 20
-	l, err := storage.NewLocal(t.TempDir(), storage.LocalOptions{MaxSize: size})
-	if err != nil {
-		t.Fatal(err)
-	}
+	l := storage.NewLocalWith(t.TempDir(), storage.LocalOptions{MaxSize: size})
 	defer l.Close()
 	ctx := context.Background()
 	var peak uint64

@@ -65,7 +65,7 @@ func TestAULIDOverATextColumnPassesCheckAndIsWrittenAsUUIDText(t *testing.T) {
 	}
 	q := NewQuery[NoteULID](`SELECT id, body FROM zulid`)
 	var err error
-	withOnly(t, []declared{q}, func() { err = Check(ctx, db) })
+	withOnly(t, []declared{q}, func() { err = checkDecls(ctx, db) })
 	if err != nil {
 		t.Fatalf("Check over a text column: %v", err)
 	}

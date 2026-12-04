@@ -28,7 +28,7 @@ docsui.Mount(app.Public(), "/docs", docsui.Config{SpecURL: "/openapi.json", Titl
 The browser loads the interface from `https://cdn.jsdelivr.net/npm` at an exact version, so the page you tested is the page it gets. The defaults are in `docsui.SwaggerVersion` and `docsui.ScalarVersion`; they were not fetched when the module was written, so confirm one on the CDN or set your own:
 
 ```go
-docsui.Mount(app, "/docs", docsui.Config{
+docsui.Mount(app.Public(), "/docs", docsui.Config{
 	SpecURL:         "/openapi.json",
 	Version:         "5.34.1",
 	ScriptIntegrity: "sha384-...", // from the CDN, once

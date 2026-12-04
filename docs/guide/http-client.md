@@ -32,6 +32,8 @@ func (s *Charges) Lookup(ctx context.Context, id string) (Charge, error) {
 
 A call with a body is `httpclient.NewJSONRequest(ctx, http.MethodPost, url, payload)`, which encodes `payload`, sets `Content-Type` and keeps the body replayable so a retry can send it again. A call whose answer is empty (a `204`, or a body of nothing) is `httpclient.JSON[struct{}]`.
 
+**`JSON` takes an `httpclient.Doer`, and so do the other modules that make a request.** A `Doer` is the one method `Do(*http.Request) (*http.Response, error)`, which `*httpclient.Client` and `*http.Client` both have. The [`jwt`](../reference/jwt.md#jwtjwksoptions) module's `JWKSOptions.Client` and the [`storage`](../reference/storage.md#storages3options) module's `S3Options.HTTPClient` are `httpclient.Doer` too, so one client, with its timeouts, its retries and the trace of the request, serves the key set, the object store and the call to a payment API; each of those two modules requires this one for the type.
+
 **A status that is not 2xx is an error you can read.** `errors.As` finds the `*StatusError`; its `Problem` has the `Detail`, the `Errors` that name the fields of a 400 and the `RequestID` to quote to whoever runs the service, and `Problem.Raw` holds the whole body for the members a service adds. An answer that is not problem+json (a proxy's page) leaves `Problem` zero and the `Status` is the answer.
 
 ```go

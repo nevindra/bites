@@ -31,7 +31,7 @@ func TestAMountedHandlerSeesTheMethodPathQueryHeadersHostRemoteAndBody(t *testin
 			r.Method, r.URL.Path, r.URL.Query().Get("a"), r.URL.EscapedPath(), r.RequestURI, r.Host, r.RemoteAddr,
 			r.Header["X-Tag"], r.ContentLength, b, r.Context().Err(), r.Proto)
 	})
-	srv := start(t, func(app *bites.App) { stdhttp.Mount(app.Public(), "/mnt/", h) })
+	srv := start(t, func(app *bites.App) { stdhttp.Handle(app.Public(), "/mnt/", h) })
 	resp := srv.Do(bitetest.Request{Method: "POST", Target: "/mnt/a%20b/c?a=1&b=2", Body: []byte("hello"),
 		Header: map[string][]string{"x-tag": {"one"}}})
 	want := "POST /mnt/a b/c q=1 raw=/mnt/a%20b/c uri=/mnt/a%20b/c?a=1&b=2 host=test remote=203.0.113.9:4000 x=[one] len=5 body=hello ctx=<nil> proto=HTTP/1.1"
@@ -72,7 +72,7 @@ func TestTheStatusesAHandlerChoosesAreKeptWhateverTheirBody(t *testing.T) {
 			t.Errorf("write on a 204: %v", err)
 		}
 	})
-	srv := start(t, func(app *bites.App) { stdhttp.Mount(app.Public(), "/s/", h) })
+	srv := start(t, func(app *bites.App) { stdhttp.Handle(app.Public(), "/s/", h) })
 	for _, tc := range []struct {
 		path   string
 		status int
@@ -106,7 +106,7 @@ func TestAHandlerThatFlushesStreamsChunkedAndTheClientSeesEachChunkBeforeTheNext
 			<-step
 		}
 	})
-	srv := start(t, func(app *bites.App) { stdhttp.Mount(app.Public(), "/live", h) })
+	srv := start(t, func(app *bites.App) { stdhttp.Handle(app.Public(), "/live", h) })
 	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	c.Write([]byte("GET /live HTTP/1.1\r\nHost: t\r\n\r\n"))
@@ -149,7 +149,7 @@ func TestABodyOver32KiBIsStreamedAndArrivesWhole(t *testing.T) {
 			w.Write([]byte(payload[i:min(i+5000, len(payload))]))
 		}
 	})
-	srv := start(t, func(app *bites.App) { stdhttp.Mount(app.Public(), "/big", h) })
+	srv := start(t, func(app *bites.App) { stdhttp.Handle(app.Public(), "/big", h) })
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/big"})
 	if r.Status != 200 || r.Text() != payload {
 		t.Fatalf("%d, %d bytes of %d", r.Status, len(r.Body), len(payload))
@@ -163,7 +163,7 @@ func TestAHEADRequestGetsTheHeadOfTheGETAnswerAndHandlerFlushesDoNotStreamIt(t *
 		w.(http.Flusher).Flush()
 		w.Write([]byte(" world"))
 	})
-	srv := start(t, func(app *bites.App) { stdhttp.Mount(app.Public(), "/h", h) })
+	srv := start(t, func(app *bites.App) { stdhttp.Handle(app.Public(), "/h", h) })
 	r := srv.Do(bitetest.Request{Method: "HEAD", Target: "/h"})
 	if r.Status != 200 || r.Get("x-seen") != "HEAD" || len(r.Body) != 0 || r.Get("content-length") != "11" {
 		t.Fatalf("%d %v %q", r.Status, r.Header, r.Body)
@@ -178,7 +178,7 @@ func TestAPanicBeforeTheFirstFlushIsA500AndAfterItTheConnectionIsCut(t *testing.
 		w.(http.Flusher).Flush()
 		panic("boom")
 	})
-	srv := start(t, func(app *bites.App) { stdhttp.Mount(app.Public(), "/p/", h) })
+	srv := start(t, func(app *bites.App) { stdhttp.Handle(app.Public(), "/p/", h) })
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/p/early"}); r.Status != 500 {
 		t.Fatalf("early: %d", r.Status)
 	}
@@ -202,7 +202,7 @@ func TestTheRequestContextIsCancelledWhenTheClientLeavesAndNoGoroutineIsLeftBehi
 		ended <- r.Context().Err()
 	})
 	before := runtime.NumGoroutine()
-	srv := start(t, func(app *bites.App) { stdhttp.Mount(app.Public(), "/wait", h) })
+	srv := start(t, func(app *bites.App) { stdhttp.Handle(app.Public(), "/wait", h) })
 	c := srv.Conn("203.0.113.9:4000")
 	c.Write([]byte("GET /wait HTTP/1.1\r\nHost: t\r\n\r\n"))
 	<-started
@@ -234,7 +234,7 @@ func TestAMiddlewareThatAnswersInsteadOfAStreamLeavesNoHandlerBlocked(t *testing
 		close(released)
 	})
 	srv := start(t, func(app *bites.App) {
-		stdhttp.Mount(app.Public(), "/m", h, bites.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		stdhttp.Handle(app.Public(), "/m", h, bites.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 			resp := next.Call(ctx)
 			if resp.Streaming() {
 				return bites.Response{}, bites.ServiceUnavailable("no")
@@ -254,7 +254,7 @@ func TestAMiddlewareThatAnswersInsteadOfAStreamLeavesNoHandlerBlocked(t *testing
 
 func TestStripPrefixAndAFileServerWork(t *testing.T) {
 	h := http.StripPrefix("/files", http.FileServer(http.Dir("testdata")))
-	srv := start(t, func(app *bites.App) { stdhttp.Mount(app.Public(), "/files/", h) })
+	srv := start(t, func(app *bites.App) { stdhttp.Handle(app.Public(), "/files/", h) })
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/files/hello.txt"})
 	if r.Status != 200 || strings.TrimSpace(r.Text()) != "hello from a file" {
 		t.Fatalf("%d %q", r.Status, r.Body)
@@ -277,25 +277,100 @@ func TestAnUnsupportedResponseControllerCallReturnsErrNotSupported(t *testing.T)
 			t.Errorf("flush: %v", err)
 		}
 	})
-	srv := start(t, func(app *bites.App) { stdhttp.Mount(app.Public(), "/rc", h) })
+	srv := start(t, func(app *bites.App) { stdhttp.Handle(app.Public(), "/rc", h) })
 	srv.Do(bitetest.Request{Method: "GET", Target: "/rc"})
 	if hijack == nil || deadline == nil {
 		t.Fatalf("hijack %v, deadline %v", hijack, deadline)
 	}
 }
 
-func TestAMountedRouteIsRefusedAtRegistrationLikeAnyOtherWhenItsPatternHasAMethod(t *testing.T) {
-	defer func() {
-		if recover() == nil {
-			t.Fatal("no panic")
+func TestAPatternWithAMethodServesThatMethodAndHEADAndNothingElse(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, r.Method) })
+	srv := start(t, func(app *bites.App) { stdhttp.Handle(app.Public(), "GET /metrics", h) })
+	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/metrics"}); r.Status != 200 || r.Text() != "GET" {
+		t.Fatalf("GET: %d %q", r.Status, r.Text())
+	}
+	if r := srv.Do(bitetest.Request{Method: "HEAD", Target: "/metrics"}); r.Status != 200 || len(r.Body) != 0 {
+		t.Fatalf("HEAD: %d %q", r.Status, r.Body)
+	}
+	r := srv.Do(bitetest.Request{Method: "POST", Target: "/metrics"})
+	if r.Status != 405 || !strings.Contains(r.Get("allow"), "GET") {
+		t.Fatalf("POST: %d, Allow %q", r.Status, r.Get("allow"))
+	}
+}
+
+func TestAPatternWithAMethodOutsideMethodsMountsThatMethod(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, r.Method) })
+	srv := start(t, func(app *bites.App) { stdhttp.Handle(app.Public(), "PROPFIND /dav/", h) })
+	if r := srv.Do(bitetest.Request{Method: "PROPFIND", Target: "/dav/x"}); r.Status != 200 || r.Text() != "PROPFIND" {
+		t.Fatalf("PROPFIND: %d %q", r.Status, r.Text())
+	}
+	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/dav/x"}); r.Status != 405 {
+		t.Fatalf("GET: %d", r.Status)
+	}
+}
+
+func TestAPatternWithNoMethodServesEveryMethodOfMethods(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, r.Method) })
+	srv := start(t, func(app *bites.App) { stdhttp.Handle(app.Public(), "/any", h) })
+	for _, m := range stdhttp.Methods() {
+		if r := srv.Do(bitetest.Request{Method: m, Target: "/any"}); r.Status != 200 || r.Text() != m {
+			t.Fatalf("%s: %d %q", m, r.Status, r.Text())
 		}
-	}()
-	stdhttp.Mount(bites.New().Public(), "GET /x", http.NotFoundHandler())
+	}
+}
+
+// The refusal table of stdhttp.Handle (ADR 0007): each row is a call that panics with the whole
+// message, the line of the call included.
+func TestHandleRefusesWhatCannotWorkNamingThePatternAndTheLine(t *testing.T) {
+	ok := http.NotFoundHandler()
+	rows := []struct {
+		name string
+		call func()
+		want string
+	}{
+		{"a nil Router", func() { stdhttp.Handle(nil, "/x", ok) },
+			"stdhttp.Handle \"/x\": the Router is nil: get one from app.Public() or app.Require(policy)\n\tregistered at stdhttp_test.go:LINE"},
+		{"a nil handler", func() { stdhttp.Handle(bites.New().Public(), "GET /x", nil) },
+			"stdhttp.Handle \"GET /x\": the handler is nil: give an http.Handler, or http.NotFoundHandler() for a path that answers nothing\n\tregistered at stdhttp_test.go:LINE"},
+		{"a method in lower case", func() { stdhttp.Handle(bites.New().Public(), "get /x", ok) },
+			"stdhttp.Handle \"get /x\": the method \"get\" is not upper case: write \"GET /x\", since a request's method matches exactly\n\tregistered at stdhttp_test.go:LINE"},
+		{"an empty method", func() { stdhttp.Handle(bites.New().Public(), " /x", ok) },
+			"stdhttp.Handle \" /x\": the pattern starts with a space, which leaves the method empty: write \"GET /path\" or just \"/path\" for every method\n\tregistered at stdhttp_test.go:LINE"},
+		{"a host in the pattern", func() { stdhttp.Handle(bites.New().Public(), "example.com/x", ok) },
+			"stdhttp.Handle \"example.com/x\": the path \"example.com/x\" must start with a slash: a host in the pattern is not supported, the engine routes by method and path; write \"/path\" or \"GET /path\"\n\tregistered at stdhttp_test.go:LINE"},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			var got any
+			func() {
+				defer func() { got = recover() }()
+				row.call()
+			}()
+			msg, _ := got.(string)
+			i := strings.LastIndex(msg, ":")
+			if i < 0 {
+				t.Fatalf("panicked with %#v", got)
+			}
+			if want := strings.Replace(row.want, "LINE", msg[i+1:], 1); msg != want {
+				t.Fatalf("panic:\n%s\nwant:\n%s", msg, want)
+			}
+		})
+	}
+}
+
+func TestAMountThatConflictsWithAnotherRouteIsRefusedByCheck(t *testing.T) {
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	app.Public().Get("/debug/x", func(context.Context, struct{}) (string, error) { return "", nil })
+	stdhttp.Handle(app.Public(), "GET /debug/x", http.NotFoundHandler())
+	if err := app.Check(); err == nil {
+		t.Fatal("a mount on a path a typed route has was accepted")
+	}
 }
 
 func TestAMountInAGroupTakesTheGroupsPrefix(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		stdhttp.MountGroup(app.Public().Group("/ops"), "/debug/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stdhttp.Handle(app.Public().Group("/ops"), "/debug/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			io.WriteString(w, r.URL.Path)
 		}))
 	})
@@ -310,7 +385,7 @@ func allocs(t *testing.T, h http.Handler, method, request string) float64 {
 	t.Helper()
 	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 
-	stdhttp.MountMethods(app.Public(), []string{method}, "/a", h)
+	stdhttp.Handle(app.Public(), method+" /a", h)
 	srv := bitetest.New(t, app)
 	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
@@ -358,8 +433,8 @@ func TestMountedRoutesAreServedButLeftOutOfTheAPIDocument(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
 		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 		app.Public().Get("/users", func(context.Context, struct{}) ([]string, error) { return nil, nil })
-		stdhttp.Mount(app.Public(), "/debug/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok") }))
-		stdhttp.MountGroup(app.Public().Group("/legacy"), "/x", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		stdhttp.Handle(app.Public(), "/debug/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok") }))
+		stdhttp.Handle(app.Public().Group("/legacy"), "/x", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	})
 	doc := srv.Do(bitetest.Request{Method: "GET", Target: "/openapi.json"}).Text()
 	if !strings.Contains(doc, `"/users"`) || strings.Contains(doc, "/debug/") || strings.Contains(doc, "/legacy") {
@@ -384,7 +459,7 @@ func TestAMountedHandlerIsAnOrdinaryRouteToUseEachWithMethodAndPatternAndNoOpera
 				return res, nil
 			}), nil
 		})
-		stdhttp.MountMethods(app.Public(), []string{"GET"}, "/mnt/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "hi") }))
+		stdhttp.Handle(app.Public(), "GET /mnt/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "hi") }))
 	})
 	if resp := srv.Do(bitetest.Request{Method: "GET", Target: "/mnt/x"}); resp.Status != 200 || resp.Get("x-audited") != "yes" {
 		t.Fatalf("%d %v", resp.Status, resp.Header)
@@ -405,7 +480,7 @@ func TestAMountedHandlerBehindAPolicyNeverRunsForARequestThePolicyDenies(t *test
 		}
 		return nil
 	}
-	srv := start(t, func(app *bites.App) { stdhttp.Mount(app.Require(bites.Allow(ops)), "/debug/", h) })
+	srv := start(t, func(app *bites.App) { stdhttp.Handle(app.Require(bites.Allow(ops)), "/debug/", h) })
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/debug/x", Header: map[string][]string{"X-Ops": {"no"}}}); r.Status != 403 || ran != 0 {
 		t.Fatalf("a denied request: %d, the handler ran %d times", r.Status, ran)
 	}

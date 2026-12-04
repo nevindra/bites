@@ -1,22 +1,101 @@
-// Package pgtest gives a test of code on package pg a transaction of its own and a check of every
-// declaration (ADR 0099).
+// Package pgtest gives a test of code on package pg a database of its own, a transaction of its own
+// and a check of every declaration (ADR 0099).
 //
 //	func TestCreatingAUserWithATakenEmailIsA409(t *testing.T) {
 //		t.Parallel()
-//		db := pgtest.Begin(t, pool) // rolled back when the test ends
+//		pool := pgtest.Open(t)                        // a fresh schema of BITES_PG_URL, dropped at the end
+//		pgtest.Migrate(t, pool, migrate.FS("app", migrations, "migrations"))
+//		db := pgtest.Begin(t, pool)                   // rolled back when the test ends
 //		h := &Users{db: db}
 //		...
 //	}
 //
-//	func TestEveryDeclarationFitsTheDatabase(t *testing.T) { pgtest.Check(t, pool) }
+//	func TestEveryDeclarationFitsTheDatabase(t *testing.T) {
+//		pool := pgtest.Open(t)
+//		pgtest.Migrate(t, pool, migrate.FS("app", migrations, "migrations"))
+//		pgtest.Check(t, pool)
+//	}
 package pgtest
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"net/url"
+	"os"
+	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/migrate"
 	"github.com/nevindra/bites/modules/pg"
+	"github.com/nevindra/bites/modules/pg/internal/checkhook"
+	"github.com/nevindra/bites/modules/pgmigrate"
 )
+
+// Open makes a pool on a schema of its own in the database BITES_PG_URL names, so tests that each
+// Open run side by side without meeting one another's tables, and drops the schema, with
+// everything in it, when the test ends. The pool reaches the schema through its search_path, so
+// statements name their tables unqualified as the application's do. It has no tables yet: give
+// it the app's with Migrate. The test is skipped, saying how to run it, when BITES_PG_URL is not
+// set, and fails when the database cannot be reached.
+func Open(t testing.TB) *pg.Pool {
+	t.Helper()
+	base := os.Getenv("BITES_PG_URL")
+	if base == "" {
+		t.Skip("BITES_PG_URL names no Postgres, so this test that needs one is skipped; for example BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres")
+	}
+	ctx := context.Background()
+	var id [8]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		t.Fatalf("pgtest.Open: %v", err)
+	}
+	schema := "pgtest_" + hex.EncodeToString(id[:])
+	admin, err := pgx.Connect(ctx, base)
+	if err != nil {
+		t.Fatalf("pgtest.Open: cannot reach the database BITES_PG_URL names: %v", err)
+	}
+	if _, err := admin.Exec(ctx, `CREATE SCHEMA `+schema); err != nil {
+		admin.Close(ctx)
+		t.Fatalf("pgtest.Open: making the schema %s: %v", schema, err)
+	}
+	t.Cleanup(func() {
+		admin.Exec(context.Background(), `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
+		admin.Close(context.Background())
+	})
+	pool := pg.Open(bites.NewSecret(withSearchPath(base, schema)), pg.Options{})
+	t.Cleanup(func() { pool.Close() })
+	return pool
+}
+
+// withSearchPath is the connection string with the server setting search_path = schema, public:
+// the test's own tables first, then what the database offers everyone (extensions).
+func withSearchPath(conn, schema string) string {
+	value := schema + ",public"
+	if strings.Contains(conn, "://") {
+		if u, err := url.Parse(conn); err == nil {
+			q := u.Query()
+			q.Set("search_path", value)
+			u.RawQuery = q.Encode()
+			return u.String()
+		}
+	}
+	return conn + " search_path='" + value + "'"
+}
+
+// Migrate runs the migration sets on db and fails the test with the error of the one that does not
+// apply, naming its set and version. It is what the app does at start for the sets given to
+// app.Manage (the app's own and those of the stores), so a test sees the tables the app has.
+func Migrate(t testing.TB, db pg.DB, sets ...migrate.Set) {
+	t.Helper()
+	if db == nil {
+		t.Fatal("pgtest.Migrate: the DB is nil: give the pool of pgtest.Open")
+	}
+	if err := pgmigrate.Run(context.Background(), db, sets...); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // Begin begins a transaction on db and rolls it back when the test ends, so what the test writes
 // is seen by the test alone and never kept: tests that each Begin their own run in parallel with
@@ -38,13 +117,17 @@ func Begin(t testing.TB, db pg.DB) pg.DB {
 	return tx
 }
 
-// Check runs pg.Check on db and fails the test with its error, which lists every declaration that
-// does not fit the database with the line that declared it. One test in each package that
-// declares statements, or one for the app, is enough: Check reads every declaration linked into
-// the test binary.
+// Check prepares every declaration linked into the test binary against the database db reaches,
+// and fails the test with an error that lists every one that does not fit, with the line that
+// declared it: what pool.Check does at the start of the app, in a test, so `go test` fails before
+// a deploy does. One test in each package that declares statements, or one for the app, is enough.
+// Give it the pool of pgtest.Open after Migrate, or the transaction of Begin.
 func Check(t testing.TB, db pg.DB) {
 	t.Helper()
-	if err := pg.Check(context.Background(), db); err != nil {
+	if db == nil {
+		t.Fatal("pgtest.Check: the DB is nil: give the pool of pgtest.Open")
+	}
+	if err := checkhook.Decls(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
 }

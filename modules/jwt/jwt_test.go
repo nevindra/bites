@@ -90,8 +90,18 @@ func mustErr(t *testing.T, err, want error) {
 	if !errors.Is(err, want) {
 		t.Fatalf("error = %v, want %v", err, want)
 	}
-	if !errors.Is(err, bites.ErrInvalidCredentials) {
-		t.Fatalf("error %v does not wrap bites.ErrInvalidCredentials", err)
+	wants401(t, err)
+}
+
+// wants401 checks that err answers 401 through bites.HasStatus and is not an absent credential.
+func wants401(t *testing.T, err error) {
+	t.Helper()
+	var hs bites.HasStatus
+	if !errors.As(err, &hs) || hs.HTTPError().Status != 401 {
+		t.Fatalf("error %v does not answer 401", err)
+	}
+	if errors.Is(err, bites.ErrNoCredential) {
+		t.Fatalf("error %v wraps bites.ErrNoCredential: the token was present", err)
 	}
 }
 
@@ -238,7 +248,6 @@ func TestAMalformedTokenIsRefused(t *testing.T) {
 	valid := hsToken(secret, hs(""), good(nil))
 	parts := strings.Split(valid, ".")
 	cases := map[string]string{
-		"empty":            "",
 		"one part":         "abc",
 		"two parts":        parts[0] + "." + parts[1],
 		"four parts":       valid + ".AAAA",
@@ -258,9 +267,7 @@ func TestAMalformedTokenIsRefused(t *testing.T) {
 		if !errors.Is(err, jwt.ErrMalformed) {
 			t.Errorf("%s: error = %v, want ErrMalformed", name, err)
 		}
-		if !errors.Is(err, bites.ErrInvalidCredentials) {
-			t.Errorf("%s: does not wrap ErrInvalidCredentials", name)
-		}
+		wants401(t, err)
 	}
 }
 
@@ -368,11 +375,12 @@ type failing struct{ err error }
 
 func (f failing) Key(context.Context, string) (jwt.Key, error) { return jwt.Key{}, f.err }
 
-func TestAKeySourceThatCouldNotLookIsNotAnInvalidCredential(t *testing.T) {
+func TestAKeySourceThatCouldNotLookIsNotAnAnswerOf401(t *testing.T) {
 	boom := errors.New("endpoint down")
 	v := newHS(jwt.Config{Keys: failing{boom}})
 	_, err := v.Verify(context.Background(), hsToken(secret, hs(""), good(nil)))
-	if !errors.Is(err, boom) || errors.Is(err, bites.ErrInvalidCredentials) {
+	var hs bites.HasStatus
+	if !errors.Is(err, boom) || errors.As(err, &hs) {
 		t.Fatalf("error = %v", err)
 	}
 }
@@ -460,7 +468,9 @@ func meApp(t *testing.T, ks jwt.KeySource, c *clk) *bitetest.Client {
 	app := bites.New(bites.Options{Clock: c, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 
 	v := jwt.New[claims](jwt.Config{Keys: ks, Clock: servehook.Clock(app).(bites.Clock)})
-	app.Provide(bites.BearerAuth(v.Verify))
+	app.Provide(func(ctx context.Context, tok bites.BearerCredential) (claims, error) {
+		return v.Verify(ctx, string(tok))
+	})
 	app.Public().Get("/me", func(_ context.Context, in meInput) (claims, error) { return in.Claims, nil })
 	return bitetest.New(t, app)
 }
@@ -468,22 +478,40 @@ func meApp(t *testing.T, ks jwt.KeySource, c *clk) *bitetest.Client {
 func TestThroughTheFrameworkAGoodTokenIs200AnExpiredOneIs401AndAFailingSourceIs500(t *testing.T) {
 	c := clockAt(base)
 	srv := meApp(t, jwt.Keys(jwt.HS256("", secret)), c)
-	get := func(tok string) *bitetest.Response {
-		return srv.Do(bitetest.Request{Method: "GET", Target: "/me", Header: map[string][]string{"Authorization": {"Bearer " + tok}}})
+	bearer := func(tok string) *bitetest.Client { return srv.WithHeader("Authorization", "Bearer "+tok) }
+	got := bitetest.JSON[claims](bearer(hsToken(secret, hs(""), good(map[string]any{"http://example.com/is_root": true}))).Get("/me").Expect(200))
+	if got.Sub != "ann" || !got.IsRoot {
+		t.Fatalf("good = %+v", got)
 	}
-	r := get(hsToken(secret, hs(""), good(map[string]any{"http://example.com/is_root": true})))
-	var got claims
-	if r.Status != 200 || r.JSON(&got) != nil || got.Sub != "ann" || !got.IsRoot {
-		t.Fatalf("good = %d %s", r.Status, r.Body)
+	r := bearer(hsToken(secret, hs(""), good(map[string]any{"exp": base.Add(-time.Hour).Unix()}))).Get("/me").Expect(401)
+	if !strings.Contains(r.Get("WWW-Authenticate"), `error="invalid_token"`) {
+		t.Fatalf("expired = %v", r.Header)
 	}
-	r = get(hsToken(secret, hs(""), good(map[string]any{"exp": base.Add(-time.Hour).Unix()})))
-	if r.Status != 401 || !strings.Contains(r.Get("WWW-Authenticate"), `error="invalid_token"`) {
-		t.Fatalf("expired = %d %v", r.Status, r.Header)
+	if !strings.Contains(r.Text(), "the token has expired") {
+		t.Fatalf("expired: the answer does not say what was wrong: %s", r.Body)
 	}
 	srv2 := meApp(t, failing{errors.New("down")}, c)
-	r = srv2.Do(bitetest.Request{Method: "GET", Target: "/me", Header: map[string][]string{"Authorization": {"Bearer " + hsToken(secret, hs(""), good(nil))}}})
-	if r.Status != 500 {
-		t.Fatalf("source failure = %d", r.Status)
+	srv2.WithHeader("Authorization", "Bearer "+hsToken(secret, hs(""), good(nil))).Get("/me").Expect(500)
+}
+
+func TestAnEmptyTokenIsAn401ThatIsAnAbsentCredentialAndABadOneIsNot(t *testing.T) {
+	v := newHS(jwt.Config{})
+	_, err := v.Verify(context.Background(), "")
+	var hs bites.HasStatus
+	if !errors.Is(err, jwt.ErrNoToken) || !errors.Is(err, bites.ErrNoCredential) || !errors.As(err, &hs) || hs.HTTPError().Status != 401 {
+		t.Fatalf("Verify of an empty token = %v, want ErrNoToken, an absent credential, a 401", err)
+	}
+	_, err = v.Verify(context.Background(), "not.a.token")
+	if errors.Is(err, bites.ErrNoCredential) || errors.Is(err, jwt.ErrNoToken) {
+		t.Fatalf("Verify of a bad token = %v, which says the credential was absent: AnyOf would try the next policy", err)
+	}
+}
+
+func TestThroughTheFrameworkARequestWithNoTokenIsTheFrameworks401NotTheModules(t *testing.T) {
+	srv := meApp(t, jwt.Keys(jwt.HS256("", secret)), clockAt(base))
+	r := srv.Get("/me").Expect(401)
+	if got := r.Get("WWW-Authenticate"); got != `Bearer realm="api"` {
+		t.Fatalf("WWW-Authenticate = %q, want the challenge of an absent token, without error=invalid_token", got)
 	}
 }
 

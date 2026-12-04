@@ -4,12 +4,14 @@
 
 **Guide:** [Storing files](../guide/storage.md) · **Design:** [File storage](../design/storage.md)
 
-`github.com/nevindra/bites/modules/storage` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on the core of bites and on nothing else; the S3 disk signs its own requests. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/storage && go test ./...`, and the S3 ones read `BITES_S3_URL` (`http://access:secret@host:port`) and are skipped, saying so, without it. The decision is [ADR 0106](../adr/0106-file-storage-is-a-module-with-one-interface-three-disks-and-keys-that-cannot-leave-it.md).
+`github.com/nevindra/bites/modules/storage` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on the core of bites and on the [`httpclient`](./httpclient.md) module, for the one interface `httpclient.Doer` that `S3Options.HTTPClient` is; the S3 disk signs its own requests. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/storage && go test ./...`, and the S3 ones read `BITES_S3_URL` (`http://access:secret@host:port`) and are skipped, saying so, without it. The decision is [ADR 0106](../adr/0106-file-storage-is-a-module-with-one-interface-three-disks-and-keys-that-cannot-leave-it.md).
 
 ```go
-store, err := storage.NewLocal("var/uploads", storage.LocalOptions{})
+store := storage.NewLocal("var/uploads")
+app.Manage(store) // Check: the directory exists and can be written; Close lets go of it
 
-obj, err := store.Put(ctx, "avatars/42.png", in.Body, storage.PutOptions{ContentType: "image/png"}) // in.Body is a bites.BodyReader
+obj, err := store.PutFile(ctx, "avatars/42"+in.Form.Avatar.Ext(), in.Form.Avatar) // in.Form.Avatar is a bites.FormFile
+obj, err = store.Put(ctx, "avatars/42.png", in.Body, storage.PutOptions{ContentType: "image/png"}) // in.Body is a bites.BodyReader
 f, err := storage.Serve(ctx, store, "avatars/42.png")                   // return f from a handler
 ```
 
@@ -18,6 +20,7 @@ f, err := storage.Serve(ctx, store, "avatars/42.png")                   // retur
 ```go
 type Store interface {
 	Put(ctx context.Context, key string, r io.Reader, o PutOptions) (Object, error)
+	PutFile(ctx context.Context, key string, f bites.FormFile) (Object, error)
 	Open(ctx context.Context, key string) (io.ReadSeekCloser, error)
 	Stat(ctx context.Context, key string) (Object, error)
 	Delete(ctx context.Context, key string) error
@@ -25,11 +28,15 @@ type Store interface {
 }
 ```
 
-Where an application keeps files; the least a disk must do. Anything beyond it is an optional interface the application asserts (`Presigner`, `Copier`), never a method added to `Store`. Every disk implements it with the same promises, held by `storagetest.TestStore`. A key that breaks the rules is `ErrInvalidKey` before the disk is touched; a call stops when its context is done; a Store is safe for concurrent use.
+Where an application keeps files; the least a disk must do. Anything beyond it is an optional interface the application asserts (`Presigner`, `Copier`), never a method added to `Store`; `PutFile` is the one method added before the first release, since a form's file is stored by every application that takes one. Every disk implements it with the same promises, held by `storagetest.TestStore` and, for `PutFile`, `storagetest.TestPutFile`. A key that breaks the rules is `ErrInvalidKey` before the disk is touched; a call stops when its context is done; a Store is safe for concurrent use.
 
 ### `storage.Store.Put`
 
 `Put(ctx, key, r, o)` writes the bytes of `r` under `key` with the type and headers `o` says, replacing what the key held (the bytes and everything stored with them), and returns the Object as stored. Nothing is visible under the key until the whole body has been written: a failed Put leaves the old object, or none. See `PutOptions` for each field; the zero `PutOptions` is a body of unknown size with the type of the key's extension. A field a disk cannot keep is an error that names it. The body is streamed: Local, and S3 with a known `Size`, hold a buffer of 32 KiB, S3 with an unknown `Size` 8 MiB, Memory the object.
+
+### `storage.Store.PutFile`
+
+`PutFile(ctx, key, f)` stores the file a form uploaded under `key`: it opens `f`, writes its bytes with `Put`, closes it, and stores the size the framework received (`FormFile.Size`) and the type it sniffed from the bytes (`FormFile.ContentType`, never the client's `DeclaredType`), and returns the Object as stored, so a handler is one line and the object is served as what it is. Everything `Put` promises holds: the key rules are checked first, `MaxSize` and the size are `Put`'s, nothing is visible until the whole file is written, and the reader is closed whatever the outcome. It takes no `PutOptions`: `CacheControl`, `Metadata` and `IfNoneMatch` are `Put`'s, given by opening the file with `FormFile.Open` and calling `Put`. A zero `FormFile` (an `Opt[FormFile]` that was not sent) is an error, `the file cannot be read: bites: FormFile.Open on a FormFile that holds no file`, and nothing is stored. A disk of an application's own writes it in four lines: check the key, `f.Open()`, `defer r.Close()`, `Put(ctx, key, r, PutOptions{Size: f.Size, ContentType: f.ContentType})`.
 
 ### `storage.Store.Open`
 
@@ -88,7 +95,7 @@ type Presigner interface {
 }
 ```
 
-Implemented by S3, Memory and Local (Local only when it has a Signer). Assert it where it is needed: `p, ok := store.(storage.Presigner)`. A URL is built from the key and a signature with no call to the store, so it is also given for a key that holds no object, and the client that uses it learns that from the store. `PresignGet` returns a URL that reads the object until `Expires`; `PresignPut` returns a URL that writes exactly `Size` bytes under the key, replacing what it held.
+Implemented by S3, Memory and Local (Local only when `LocalOptions` gives it `GetLink` and `PutLink`). Assert it where it is needed: `p, ok := store.(storage.Presigner)`. A URL is built from the key and a signature with no call to the store, so it is also given for a key that holds no object, and the client that uses it learns that from the store. `PresignGet` returns a URL that reads the object until `Expires`; `PresignPut` returns a URL that writes exactly `Size` bytes under the key, replacing what it held.
 
 ### `storage.GetURL`
 
@@ -258,31 +265,47 @@ Returns `Err`, so `errors.Is(err, storage.ErrNotFound)` and `errors.Is(err, cont
 ### `storage.NewLocal`
 
 ```go
-func NewLocal(dir string, o LocalOptions) (*Local, error)
+func NewLocal(dir string) *Local
 ```
 
-Returns the disk that keeps its objects in `dir`, creating `dir` (`0750`) when it does not exist. It returns an error, `storage.NewLocal: <reason>`, when `dir` is empty or cannot be created or opened, `MaxSize` is negative, `Signer` and `URL` are not both given or both empty, or `URL` is not an address or ends in `/`. Close the disk at shutdown.
+Returns the disk that keeps its objects in `dir`, a directory that exists. It touches nothing on disk: the directory is opened by the first call or by `Check`, so a Local that was never given to `App.Manage` (a test) works. Give it to `app.Manage`: it is a Component (a `Checker` and an `io.Closer`) whose `Check` fails the start, `storage: the directory "var/uploads" does not exist: create it (mkdir -p var/uploads), or give NewLocal the directory that holds the files` or `storage: the directory "..." cannot be written: ...`, so a mistyped path is a refused start and never a new empty disk; `Check` creates a file in the directory and removes it. A call before the directory exists is an `*Error` with `Sent` false that says the same. `Close` lets go of the directory; calls after it fail. It panics, `storage.NewLocal: dir is empty: give the directory that holds the files, for example var/uploads` and `registered at file.go:N` on the next line, when `dir` is empty.
+
+### `storage.NewLocalWith`
+
+```go
+func NewLocalWith(dir string, o LocalOptions) *Local
+```
+
+`NewLocal` with the options of `LocalOptions`. It panics, `storage.NewLocalWith: <reason>` and `registered at file.go:N` on the next line, when `dir` is empty (`dir is empty: ...`), `MaxSize` is negative (`MaxSize -1 is negative: give a number of bytes, or 0 for 1073741824`), or only one of `GetLink` and `PutLink` is given (`GetLink and PutLink go together: give both to make temporary URLs, or neither`).
 
 ### `storage.LocalOptions`
 
 ```go
 type LocalOptions struct {
 	MaxSize int64
-	Signer  *bites.Signer
-	URL     string
+	GetLink func(key, attachment string, expires time.Time) (string, error)
+	PutLink func(key string, size int64, expires time.Time) (string, error)
 	Clock   bites.Clock
 }
 ```
 
-`MaxSize` is the largest object `Put` accepts: zero is `DefaultMaxSize`. `Signer` and `URL` make Local a Presigner: a temporary URL is a bites signed URL of a route the application registers. `URL` is where that route lives, `/files` or `https://app.example.com/files`: the URL of an object is `URL`, `/`, the key percent-encoded, signed for `GET` or, for an upload, for `PUT` with the query `size`. The route is the application's: `GET /files/{key...}` on a Router from `app.Require(bites.SignedURL(signer))` that returns `storage.Serve` (and reads `attachment` from the query for `File.Attachment`), and `PUT /files/{key...}` with a `bites.BodyReader` and a `MaxBody` that calls `Put` with the signed `size`. Give both or neither; Local with neither answers `PresignGet` and `PresignPut` with an error that says what to give. `Clock` gives the expiry its starting point: nil is the system clock.
+`MaxSize` is the largest object `Put` accepts: zero is `DefaultMaxSize`. `GetLink` and `PutLink` make Local a Presigner. A temporary URL of Local is a bites signed URL of a route the application registers, and `Signer.SignURL(route, in, expires)` signs the URL of a typed `Route`, which only the application holds, so the application gives Local the two lines that call it: `GetLink` for a download (with the `Attachment` name of `GetURL`, empty for none) and `PutLink` for an upload (with the exact `Size`). Each is called with the key (already checked) and the moment the link stops working (the clock's now plus the expiry asked for) and returns the URL the client uses, which `Signed.URL` carries as it is; a failure is an `*Error` that says `GetLink failed` or `PutLink failed` and wraps the cause. The routes are the application's: `GET /files/{key...}` on a Router from `app.Require(bites.SignedURL(signer))` that returns `storage.Serve` (and reads `attachment` from the query for `File.Attachment`), and `PUT /files/{key...}` with a `bites.BodyReader` and a `MaxBody` that calls `Put` with the signed `size`. Give both or neither; Local with neither answers `PresignGet` and `PresignPut` with an error that says what to give. `Clock` gives the expiry its starting point: nil is the system clock.
 
 ### `storage.Local`
 
-A disk that keeps objects as files in one directory: the key `a/b.png` is the file `b.png` in the folder `a`. It opens the directory as an `os.Root`, so a name that leaves it, a symbolic link that points out included, is refused by the operating system. `Put` writes a temporary file in the target's folder (named `.put-...`), writes it to disk and renames it over the key; a crash leaves a `.put-` file that no listing shows. Files are created `0640`, folders `0750`. A key that is also a folder is `ErrConflict`. `Delete` leaves an emptied folder. `List` is in the order of the keys as bytes whatever the file system's order is, and holds one folder's listing for each level of depth. It implements `Store`, `Copier` and `Presigner`. `PutOptions` become the `Content-Type`, `Cache-Control` and `x-amz-meta-*` headers of the object and `If-None-Match: *` for `IfNoneMatch`; `Stat` reads them back from the `HEAD`. The content type, Cache-Control and metadata of an object are kept in a JSON sidecar at `.meta/<dir>/.<name>.json` (no key can name it), which records the ETag of the object it describes: `Stat` ignores a sidecar that does not match (a crash between two renames, a file replaced by hand), and the object then has no stored type and `File` sends the extension's. `Delete` removes both. `IfNoneMatch` hard-links the new file to the key, so it needs a file system with hard links.
+A disk that keeps objects as files in one directory: the key `a/b.png` is the file `b.png` in the folder `a`. It opens the directory as an `os.Root`, so a name that leaves it, a symbolic link that points out included, is refused by the operating system. `Put` writes a temporary file in the target's folder (named `.put-...`), writes it to disk and renames it over the key; a crash leaves a `.put-` file that no listing shows. Files are created `0640`, folders `0750`. A key that is also a folder is `ErrConflict`. `Delete` leaves an emptied folder. `List` is in the order of the keys as bytes whatever the file system's order is, and holds one folder's listing for each level of depth. It implements `Store`, `Presigner` (with `GetLink` and `PutLink`), `bites.Checker` and `io.Closer`. The content type, Cache-Control and metadata of an object are kept in a JSON sidecar at `.meta/<dir>/.<name>.json` (no key can name it), which records the ETag of the object it describes: `Stat` ignores a sidecar that does not match (a crash between two renames, a file replaced by hand), and the object then has no stored type and `File` sends the extension's. `Delete` removes both. `IfNoneMatch` hard-links the new file to the key, so it needs a file system with hard links.
+
+### `storage.Local.Check`
+
+`Check(ctx)` is the start-up check `App.Manage` runs: it opens the directory and creates a file in it, which it removes, and returns an error that names the directory and says why when it does not exist (`mkdir -p` it) or cannot be written. It creates no directory.
 
 ### `storage.Local.Close`
 
-Releases the directory. Calls after it fail.
+`Close()` lets go of the directory; calls after it fail with `the disk is closed`. `App.Manage` calls it at shutdown, after the drain.
+
+### `storage.Local.PutFile`, `storage.Memory.PutFile`, `storage.S3.PutFile`
+
+`PutFile(ctx, key, f)` of each disk is [`Store.PutFile`](#storagestoreputfile): the size and the sniffed type of the form's file, stored with `Put`.
 
 ### `storage.NewMemory`
 
@@ -342,16 +365,6 @@ func StaticCredentials(accessKey, secretKey, sessionToken string) CredentialsFun
 
 Returns a `CredentialsFunc` that always answers with these keys, read by the application from its configuration. It panics, `storage.StaticCredentials: <reason>` and `registered at file.go:N` on the next line, when the access key or the secret key is empty.
 
-### `storage.HTTPDoer`
-
-```go
-type HTTPDoer interface {
-	Do(*http.Request) (*http.Response, error)
-}
-```
-
-What `S3` makes its requests with: the one method of `*http.Client`, so that is a fit, and so is the `httpclient` module's `*Client`, which adds timeouts, retries of what is safe and a trace.
-
 ### `storage.S3Options`
 
 ```go
@@ -361,12 +374,12 @@ type S3Options struct {
 	Bucket       string
 	Credentials  CredentialsFunc
 	MaxSize      int64
-	HTTPClient   HTTPDoer
+	HTTPClient   httpclient.Doer
 	Clock        bites.Clock
 }
 ```
 
-`Endpoint` is the address of the store with a scheme and a host and no path; empty is AWS in `Region` (`https://s3.<Region>.amazonaws.com`). Cloudflare R2 is `https://<account>.r2.cloudflarestorage.com` with `Region` `auto`; MinIO is its address with any region (`us-east-1`). `Region` is the region the requests are signed for, `Bucket` the bucket, addressed in the path (`<endpoint>/<bucket>/<key>`). `Credentials` gives the keys every request is signed with: `StaticCredentials` for a key read from the application's configuration, or a `CredentialsFunc` of the application's own for temporary ones. Nothing is looked up in the environment or from an instance role by the module. `MaxSize` is zero for `DefaultMaxSize`, at most 5 GiB. `HTTPClient` is an `*http.Client` or any `HTTPDoer`, such as the `httpclient` module's `*Client`; it must not follow redirects, which would send the signature somewhere the store did not name. Nil is a client that keeps up to 32 idle connections to the store, waits 60 seconds for its answer and has no timeout of its own, since an object is streamed and the context is the bound; a client given has the same responsibility. `Clock` nil is the system clock.
+`Endpoint` is the address of the store with a scheme and a host and no path; empty is AWS in `Region` (`https://s3.<Region>.amazonaws.com`). Cloudflare R2 is `https://<account>.r2.cloudflarestorage.com` with `Region` `auto`; MinIO is its address with any region (`us-east-1`). `Region` is the region the requests are signed for, `Bucket` the bucket, addressed in the path (`<endpoint>/<bucket>/<key>`). `Credentials` gives the keys every request is signed with: `StaticCredentials` for a key read from the application's configuration, or a `CredentialsFunc` of the application's own for temporary ones. Nothing is looked up in the environment or from an instance role by the module. `MaxSize` is zero for `DefaultMaxSize`, at most 5 GiB. `HTTPClient` is an [`httpclient.Doer`](./httpclient.md#httpclientdoer), the one method `Do(*http.Request) (*http.Response, error)` that an `*http.Client` and the `httpclient` module's `*Client` (timeouts, retries of what is safe, a trace) both have, and which this module and `jwt` take from that module instead of each naming its own; it must not follow redirects, which would send the signature somewhere the store did not name. Nil is a client that keeps up to 32 idle connections to the store, waits 60 seconds for its answer and has no timeout of its own, since an object is streamed and the context is the bound; a client given has the same responsibility. `Clock` nil is the system clock.
 
 ### `storage.S3`
 
@@ -383,6 +396,14 @@ func TestStore(t *testing.T, newStore func(t *testing.T) storage.Store, opts ...
 ```
 
 Runs one subtest for each promise of `storage.Store`, named as a sentence about behaviour, from the package `modules/storage/storagetest`. `newStore` is called once for each subtest and must return a disk with no object in it (a new directory, a new bucket), built with the `MaxSize` given in `Options`. Give at most one `Options`; a nil factory fails the test with what to give.
+
+### `storagetest.TestPutFile`
+
+```go
+func TestPutFile(t *testing.T, newStore func(t *testing.T) storage.Store)
+```
+
+Holds a disk's `PutFile` to its promise: a file is stored whole with the size received and the type sniffed from its bytes (a PNG that the client called `text/plain` is `image/png`), an empty file is an empty object, a key the rules refuse is a 400 that stores nothing, a second file under one key replaces the first, and the zero `FormFile` is an error that says so and stores nothing. It serves a route of its own through `bitetest`, since a `FormFile` exists only inside a request, so it needs only the disk. `newStore` is called once for each subtest, as for `TestStore`.
 
 ### `storagetest.Options`
 

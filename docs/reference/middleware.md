@@ -282,7 +282,7 @@ Cookie returns the value of the first cookie called `name` (matched exactly: coo
 func (r Request) Headers() iter.Seq2[string, string]
 ```
 
-Headers yields every header field of the request as received, in order: the name with the capitalisation the client used, and the value with the whitespace around it trimmed. A field sent twice is yielded twice. The strings are the copies the view holds, so keeping one is safe, and the iteration allocates nothing. It exists for code that must hand the whole head to something else, such as [`stdhttp.Mount`](./stdhttp.md#stdhttpmount) building an `http.Request`; a middleware that wants one field uses [`Request.Header`](#requestheader).
+Headers yields every header field of the request as received, in order: the name with the capitalisation the client used, and the value with the whitespace around it trimmed. A field sent twice is yielded twice. The strings are the copies the view holds, so keeping one is safe, and the iteration allocates nothing. It exists for code that must hand the whole head to something else, such as [`stdhttp.Mount`](./stdhttp.md#stdhttphandle) building an `http.Request`; a middleware that wants one field uses [`Request.Header`](#requestheader).
 
 ### `Request.RemoteAddr`
 

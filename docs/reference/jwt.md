@@ -1,12 +1,21 @@
 # jwt
 
-**The module that verifies JSON Web Tokens for `bites.BearerAuth`, with the standard library only, where the key fixes the algorithm and a token's header never chooses it.**
+**The module that verifies JSON Web Tokens for a Provider that asks for a `bites.BearerCredential`, with the standard library's crypto, where the key fixes the algorithm and a token's header never chooses it.**
 
 **Guide:** [security](../guide/security.md) · **Design:** [security](../design/security.md)
 
 `github.com/nevindra/bites/modules/jwt` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/jwt && go test ./...`. The decision is [ADR 0062](../adr/0062-jwt-verification-is-a-module-whose-key-fixes-the-algorithm.md).
 
-Every error `Verify` returns wraps `bites.ErrInvalidCredentials`, so `BearerAuth` answers 401 with `error="invalid_token"`, except a key source that could not look: that is any other error and a 500. No error text holds the token or a part of it.
+It depends on the core of bites and on the [`httpclient`](./httpclient.md) module, for the one interface `httpclient.Doer` that `JWKSOptions.Client` is.
+
+```go
+v := jwt.New[Claims](jwt.Config{Keys: jwt.Keys(jwt.HS256("2026-11", secret)), Issuers: []string{"https://id.example.com"}, Audiences: []string{"api"}, Clock: clock})
+app.Provide(func(ctx context.Context, tok bites.BearerCredential) (Claims, error) {
+	return v.Verify(ctx, string(tok))
+})
+```
+
+Every failure of the token is one of the `Err` values below, each a `bites.HasStatus` that answers 401 with a message naming the check that failed, so a Provider that returns what `Verify` returned gives the client the challenge with `error="invalid_token"`, except a key source that could not look: that is any other error and a 500. A request with no Bearer token never reaches `Verify`: the framework answers it, a 401 that wraps `bites.ErrNoCredential`; an empty token given to `Verify` is `ErrNoToken`, the same. No error text holds the token or a part of it.
 
 ### `jwt.Key`
 
@@ -87,7 +96,7 @@ type Config struct {
 }
 ```
 
-Config configures `New`. `Keys` is required. `Issuers`, when not empty, are the `iss` values accepted: the token's `iss` must equal one of them. `Audiences`, when not empty, are the `aud` values accepted: the token's `aud` (a string or an array) must hold at least one of them. Empty checks nothing and so accepts a token from any issuer the key source has a key for: give both whenever the key source is shared. `Leeway` is the clock skew allowed for `exp`, `nbf` and `iat`: 30 seconds when zero, refused when negative or over 5 minutes. `Clock` is the app's clock (`App.Clock`), the real clock when nil. `MaxSize` is the longest token accepted in bytes, 8192 when zero, refused when negative.
+Config configures `New`. `Keys` is required. `Issuers`, when not empty, are the `iss` values accepted: the token's `iss` must equal one of them. `Audiences`, when not empty, are the `aud` values accepted: the token's `aud` (a string or an array) must hold at least one of them. Empty checks nothing and so accepts a token from any issuer the key source has a key for: give both whenever the key source is shared. `Leeway` is the clock skew allowed for `exp`, `nbf` and `iat`: 30 seconds when zero, refused when negative or over 5 minutes. `Clock` is the clock the app was given (`bites.Options.Clock`), the real clock when nil. `MaxSize` is the longest token accepted in bytes, 8192 when zero, refused when negative.
 
 ### `jwt.Scopes`
 
@@ -143,7 +152,7 @@ New returns a `Verifier` of `C`. It panics, with a message starting `jwt.New: ` 
 func (v *Verifier[C]) Verify(ctx context.Context, token string) (C, error)
 ```
 
-Verify checks the token and decodes its claims into a `C`; its shape fits `bites.BearerAuth(v.Verify)`. It checks, in this order: the size, the three strict base64url parts and the header (`crit` is refused), the key the `kid` names, that the header's `alg` is the key's algorithm, the signature, and only then the claims: `exp` is required, then `exp`, `nbf` and `iat` against the clock and the leeway, `iss` and `aud`. Unknown claims are ignored.
+Verify checks the token and decodes its claims into a `C`; call it from a Provider that asks for a `bites.BearerCredential`, with `string(tok)`, and return its error as it is. An empty token is `ErrNoToken`. It checks, in this order: the size, the three strict base64url parts and the header (`crit` is refused), the key the `kid` names, that the header's `alg` is the key's algorithm, the signature, and only then the claims: `exp` is required, then `exp`, `nbf` and `iat` against the clock and the leeway, `iss` and `aud`. Unknown claims are ignored.
 
 ### `jwt.JWKS`
 
@@ -153,21 +162,11 @@ func JWKS(url string, o JWKSOptions) KeySource
 
 JWKS returns a `KeySource` that fetches a JSON Web Key Set (RFC 7517) from `url`, on the first lookup and then when `MaxAge` has passed or when a `kid` is not in the set and the last attempt is older than `MinRefresh`. One fetch serves all concurrent lookups, and it does not take the request's cancellation, so a client that leaves does not fail it for the others; the default client gives up after 10 seconds and follows a redirect only to https, at most five. A failed fetch keeps the old set; a lookup whose own fetch failed returns that error, which is not an invalid credential. RSA keys of 2048 bits or more and EC P-256 keys are read; a key whose `use` is not `sig`, whose `alg` does not fit, a symmetric key and any other type are skipped. It panics for a `url` that is not https (http is allowed for `localhost`, `127.0.0.1` and `::1`) and for a negative option.
 
-### `jwt.Doer`
-
-```go
-type Doer interface {
-	Do(*http.Request) (*http.Response, error)
-}
-```
-
-Doer is what `JWKS` fetches the key set with: the one method of `*http.Client`, which is a fit, and so is `*httpclient.Client`.
-
 ### `jwt.JWKSOptions`
 
 ```go
 type JWKSOptions struct {
-	Client     Doer
+	Client     httpclient.Doer
 	MinRefresh time.Duration
 	MaxAge     time.Duration
 	MaxSize    int64
@@ -175,7 +174,15 @@ type JWKSOptions struct {
 }
 ```
 
-JWKSOptions configures `JWKS`. `Client` fetches the document: an `*http.Client` or the `httpclient` module's `*Client`; nil is an `*http.Client` with a 10 second timeout that follows at most 5 redirects, and only to https. A client given has the same responsibility: one that follows a redirect to http would fetch keys in the clear. `MinRefresh` is the shortest time between two fetches, 1 minute when zero. `MaxAge` is how long a set is used, 1 hour when zero. `MaxSize` is the largest document read, 1 MiB when zero. `Clock` is the real clock when nil.
+JWKSOptions configures `JWKS`. `Client` fetches the document: an [`httpclient.Doer`](./httpclient.md#httpclientdoer), which an `*http.Client` and the `httpclient` module's `*Client` both are; nil is an `*http.Client` with a 10 second timeout that follows at most 5 redirects, and only to https. A client given has the same responsibility: one that follows a redirect to http would fetch keys in the clear. `MinRefresh` is the shortest time between two fetches, 1 minute when zero. `MaxAge` is how long a set is used, 1 hour when zero. `MaxSize` is the largest document read, 1 MiB when zero. `Clock` is the real clock when nil.
+
+### `jwt.ErrNoToken`
+
+```go
+var ErrNoToken error
+```
+
+An empty token given to `Verify`: a 401 that wraps `bites.ErrNoCredential`, so a Provider that reads its token from somewhere the framework does not parse and has none says "absent", `AnyOf` tries the next policy and an `Opt` is left absent. No other error of the module wraps it: a token that is there and not good is the answer at once.
 
 ### `jwt.ErrMalformed`
 
@@ -231,7 +238,7 @@ A token whose `nbf` is in the future, or whose `iat` is in the future beyond the
 var ErrIssuer error
 ```
 
-An `iss` that is not `Config.Issuer`.
+An `iss` that is none of `Config.Issuers`.
 
 ### `jwt.ErrAudience`
 
@@ -239,7 +246,7 @@ An `iss` that is not `Config.Issuer`.
 var ErrAudience error
 ```
 
-An `aud` that does not hold `Config.Audience`.
+An `aud` that holds none of `Config.Audiences`.
 
 ### `jwt.ErrNoExpiry`
 

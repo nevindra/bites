@@ -1,9 +1,11 @@
 // Package migrate holds what a schema migration is in bites, apart from any database driver
 // (ADR 0098): a Set of numbered Migrations that a module or an application gives, read from SQL
-// files with FS, and the table a runner records them in. The runner is a module, since it needs a
-// driver: modules/pgmigrate runs Sets on Postgres. The modules that keep tables (pgjobs,
-// pgsession, pgratelimit) give their Set from a Migrations method and refuse to start on tables
-// behind it, with the error of Set.Behind.
+// files with FS, and the table a runner records them in. A Set is a Component: give it to
+// app.Manage and the app's Migrator, the pg.Pool, applies it at start, in the order given and
+// before any Check. The runner is a module, since it needs a driver: modules/pgmigrate runs Sets
+// on Postgres, and a tool that is not an app calls pgmigrate.Run itself. The modules that keep
+// tables (pgjobs, pgsession, pgratelimit) bring their Set from a Migrations method and refuse to
+// start on tables behind it, with the error of Set.Behind.
 //
 // A migration only goes forward: there is no down migration, and a migration that was applied
 // never changes (a runner compares its checksum and refuses).
@@ -15,7 +17,9 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -80,23 +84,36 @@ func (s Set) Behind(at int) error {
 	if at >= s.Version() {
 		return nil
 	}
-	return fmt.Errorf("the tables of set %q are at version %d and this code needs version %d: run pgmigrate.Run with this set before the app starts, which applies versions %d to %d", s.Name, at, s.Version(), at+1, s.Version())
+	return fmt.Errorf("the tables of set %q are at version %d and this code needs version %d: give the set to app.Manage beside the pg.Pool, which applies versions %d to %d when the app starts (a tool runs pgmigrate.Run with it)", s.Name, at, s.Version(), at+1, s.Version())
 }
 
 var fileRe = regexp.MustCompile(`^(\d+)_[a-z0-9_]+\.sql$`)
 
-// FS reads a Set from the .sql files at the top of fsys (usually an embed.FS of a folder of
-// migrations): each file is one migration, named "<version>_<words>.sql", such as
-// "0001_create_users.sql", with the version in decimal and the words in lowercase letters, digits
-// and underscores. Other files, folders included, are not read.
+// FS reads a Set from the .sql files in the folder dir of fsys (usually an embed.FS holding the
+// application's migrations folder):
 //
-// It panics, naming the file, for a .sql file whose name does not follow that form, two files of
-// one version, a version missing, an empty file and a name Check refuses: these are mistakes of
-// the program, refused when it starts as a Registration mistake is (ADR 0007).
-func FS(name string, fsys fs.FS) Set {
-	entries, err := fs.ReadDir(fsys, ".")
+//	//go:embed migrations/*.sql
+//	var files embed.FS
+//
+//	app.Manage(pool, migrate.FS("app", files, "migrations"))
+//
+// Each file is one migration, named "<version>_<words>.sql", such as "0001_create_users.sql", with
+// the version in decimal and the words in lowercase letters, digits and underscores. Other files,
+// folders included, are not read. Use "." for dir when the .sql files are at the top of fsys.
+//
+// It panics, naming the line of the call, for a dir that is missing or holds no .sql file, a .sql
+// file whose name does not follow that form, two files of one version, a version missing, an empty
+// file and a name Check refuses: these are mistakes of the program, refused when it starts as a
+// Registration mistake is (ADR 0007). A Set is a Component: give it to app.Manage and the app's
+// Migrator applies it at start.
+func FS(name string, fsys fs.FS, dir string) Set {
+	where := callerWhere()
+	fail := func(format string, a ...any) {
+		panic(fmt.Sprintf("migrate.FS(%q) at %s: ", name, where) + fmt.Sprintf(format, a...))
+	}
+	entries, err := fs.ReadDir(fsys, dir)
 	if err != nil {
-		panic(fmt.Sprintf("migrate.FS(%q): reading the folder: %v", name, err))
+		fail("reading the folder %q: %v: give the folder of the .sql files inside the embedded or opened file system, such as \"migrations\" for //go:embed migrations/*.sql", dir, err)
 	}
 	byVersion := map[int]string{}
 	var versions []int
@@ -107,34 +124,45 @@ func FS(name string, fsys fs.FS) Set {
 		}
 		m := fileRe.FindStringSubmatch(e.Name())
 		if m == nil {
-			panic(fmt.Sprintf("migrate.FS(%q): the file %s is not named <version>_<words>.sql, such as 0001_create_users.sql, with the words in lowercase letters, digits and underscores", name, e.Name()))
+			fail("the file %s is not named <version>_<words>.sql, such as 0001_create_users.sql, with the words in lowercase letters, digits and underscores", e.Name())
 		}
 		v, err := strconv.Atoi(m[1])
 		if err != nil || v < 1 {
-			panic(fmt.Sprintf("migrate.FS(%q): the file %s has version %s; versions count from 1", name, e.Name(), m[1]))
+			fail("the file %s has version %s; versions count from 1", e.Name(), m[1])
 		}
 		if prev, ok := byVersion[v]; ok {
-			panic(fmt.Sprintf("migrate.FS(%q): the files %s and %s are both version %d; give each migration a version of its own", name, prev, e.Name(), v))
+			fail("the files %s and %s are both version %d; give each migration a version of its own", prev, e.Name(), v)
 		}
 		byVersion[v] = e.Name()
 		versions = append(versions, v)
 	}
+	if len(versions) == 0 {
+		fail("the folder %q holds no .sql file: a Set with no migration brings no table; put 0001_<words>.sql in it, or check that the //go:embed pattern matches the files", dir)
+	}
 	sort.Ints(versions)
 	for i, v := range versions {
 		if v != i+1 {
-			panic(fmt.Sprintf("migrate.FS(%q): version %d is missing (the file after it is %s); the versions are 1, 2, 3 and on with none missing", name, i+1, byVersion[v]))
+			fail("version %d is missing (the file after it is %s); the versions are 1, 2, 3 and on with none missing", i+1, byVersion[v])
 		}
-		b, err := fs.ReadFile(fsys, byVersion[v])
+		b, err := fs.ReadFile(fsys, path.Join(dir, byVersion[v]))
 		if err != nil {
-			panic(fmt.Sprintf("migrate.FS(%q): reading %s: %v", name, byVersion[v], err))
+			fail("reading %s: %v", byVersion[v], err)
 		}
 		if strings.TrimSpace(string(b)) == "" {
-			panic(fmt.Sprintf("migrate.FS(%q): the file %s is empty", name, byVersion[v]))
+			fail("the file %s is empty", byVersion[v])
 		}
 		s.Migrations = append(s.Migrations, Migration{Version: v, SQL: string(b)})
 	}
 	if err := s.Check(); err != nil {
-		panic("migrate.FS: " + strings.TrimPrefix(err.Error(), "migrate: "))
+		fail("%s", strings.TrimPrefix(err.Error(), "migrate: "))
 	}
 	return s
+}
+
+// callerWhere is the file and line of the call of FS.
+func callerWhere() string {
+	if _, file, line, ok := runtime.Caller(2); ok {
+		return fmt.Sprintf("%s:%d", path.Base(filepath.ToSlash(file)), line)
+	}
+	return "unknown"
 }

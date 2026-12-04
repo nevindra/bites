@@ -1,10 +1,10 @@
 # Instances running the migrations at once
 
-**MigrateRun.tla models the instances of an application that start together and each call `pgmigrate.Run` on one database, under READ COMMITTED, so that none fails on another's work ([ADR 0098](../../docs/adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
+**MigrateRun.tla models the instances of an application that start together and each call `pgmigrate.Run` on one database (an app calls it through `Pool.Migrate` of its `pg.Pool`, which only checks the pool's own error and then runs `Run`), under READ COMMITTED, so that none fails on another's work ([ADR 0098](../../docs/adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 9074bcd (2026-12-03)
+Last verified against the code: ccbdc30 (2026-12-04)
 
-Sources: `modules/pgmigrate/pgmigrate.go` (Run, step, applied)
+Sources: `modules/pgmigrate/pgmigrate.go` (Run, step, applied), `modules/pg/open.go` (Pool.Migrate)
 
 ## What it models
 
@@ -28,7 +28,7 @@ Several sets (each is applied the same way, one after the other, under the same 
 
 ## Conformance
 
-The steps are statements inside one transaction, so the planted run is played with a transaction the test holds open: `TestARunThatMeetsAnotherInstancesVersionInFlightWaitsAndSucceeds` (`modules/pgmigrate/run_internal_test.go`) is the other instance, with the lock taken and version 1 applied and recorded, uncommitted; it starts `Run` beside it, commits, and asserts that `Run` succeeds with both versions recorded. The mutation in `mutations.json` takes the lock out of `step` and makes the test fail.
+The steps are statements inside one transaction, so the planted run is played with a transaction the test holds open: `TestARunThatMeetsAnotherInstancesVersionInFlightWaitsAndSucceeds` (`modules/pgmigrate/run_internal_test.go`) is the other instance, with the lock taken and version 1 applied and recorded, uncommitted; it starts `Run` beside it, commits, and asserts that `Run` succeeds with both versions recorded. The mutation in `mutations.json` takes the lock out of `step` and makes the test fail. Through the Pool: `TestPoolsThatMigrateTheSameDatabaseAtTheSameTimeApplyEachVersionOnceAndNoneFails` (`modules/pg/open_test.go`) is four instances, each a `pg.Pool` that calls `Migrate` on one database at once, and asserts that none fails and each version is recorded once.
 
 ## How to run it
 

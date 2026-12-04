@@ -77,6 +77,11 @@ func (m *Memory) object(key string, o *memObject) Object {
 	return Object{Key: key, Size: int64(len(o.data)), ModTime: o.mod, ETag: o.etag, ContentType: o.ctype, CacheControl: o.cache, Metadata: cloneMeta(o.meta)}
 }
 
+// PutFile implements Store.
+func (m *Memory) PutFile(ctx context.Context, key string, f bites.FormFile) (Object, error) {
+	return putFile(ctx, m, key, f)
+}
+
 // Put implements Store.
 func (m *Memory) Put(ctx context.Context, key string, r io.Reader, po PutOptions) (Object, error) {
 	if err := checkKey("put", key); err != nil {

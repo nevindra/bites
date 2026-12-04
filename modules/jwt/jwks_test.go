@@ -149,7 +149,7 @@ func TestRandomKidsWithinMinRefreshCauseNoExtraFetch(t *testing.T) {
 	}
 }
 
-func TestAFailingServerWithNoCachedSetIsNotAnInvalidCredential(t *testing.T) {
+func TestAFailingServerWithNoCachedSetIsNotAnAnswerOf401(t *testing.T) {
 	srv := newKeyServer(t)
 	srv.set(500, "")
 	c := clockAt(base)
@@ -157,7 +157,7 @@ func TestAFailingServerWithNoCachedSetIsNotAnInvalidCredential(t *testing.T) {
 	tok := hsToken(secret, hs("x"), good(nil))
 	for i := 0; i < 3; i++ {
 		_, err := v.Verify(context.Background(), tok)
-		if err == nil || errors.Is(err, bites.ErrInvalidCredentials) {
+		if err == nil || answers401(err) {
 			t.Fatalf("error = %v", err)
 		}
 	}
@@ -190,7 +190,7 @@ func TestAServerFailureAfterAGoodFetchStillVerifiesCachedKids(t *testing.T) {
 	}
 	c.t = c.t.Add(3 * time.Minute)
 	_, err := src.Key(context.Background(), "zz")
-	if err == nil || errors.Is(err, bites.ErrInvalidCredentials) {
+	if err == nil || answers401(err) {
 		t.Fatalf("unknown kid while the server fails = %v, want the fetch error", err)
 	}
 }
@@ -252,13 +252,13 @@ func TestADocumentOverMaxSizeOrNotAKeySetFails(t *testing.T) {
 	srv := newKeyServer(t, rsJWK("a", &a.PublicKey, nil))
 	src := jwt.JWKS(srv.URL, jwt.JWKSOptions{MaxSize: 100, Clock: clockAt(base)})
 	_, err := src.Key(context.Background(), "a")
-	if err == nil || errors.Is(err, jwt.ErrUnknownKey) || errors.Is(err, bites.ErrInvalidCredentials) {
+	if err == nil || errors.Is(err, jwt.ErrUnknownKey) || answers401(err) {
 		t.Fatalf("error = %v", err)
 	}
 	for _, body := range []string{"not json", `{"nokeys":1}`, `[]`} {
 		srv.set(200, body)
 		src := jwt.JWKS(srv.URL, jwt.JWKSOptions{Clock: clockAt(base)})
-		if _, err := src.Key(context.Background(), "a"); err == nil || errors.Is(err, bites.ErrInvalidCredentials) {
+		if _, err := src.Key(context.Background(), "a"); err == nil || answers401(err) {
 			t.Errorf("%q: error = %v", body, err)
 		}
 	}
@@ -322,4 +322,10 @@ func TestAClientThatLeavesDoesNotCancelTheFetchEveryOtherLookupWaitsFor(t *testi
 	if _, err := v.Verify(context.Background(), rsSign(t, rk, map[string]any{"alg": "RS256", "kid": "r"}, good(nil))); err != nil || srv.hits.Load() != 1 {
 		t.Fatalf("%v after %d fetches", err, srv.hits.Load())
 	}
+}
+
+// answers401 reports whether err is one a Provider answers 401 for: a bites.HasStatus.
+func answers401(err error) bool {
+	var hs bites.HasStatus
+	return errors.As(err, &hs)
 }

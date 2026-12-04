@@ -3,6 +3,8 @@ func Check(t testing.TB, db pg.DB)
 func CheckSeed(t testing.TB, db pg.DB, seeds ...pg.SeedFunc)
 func Exists[T any](t testing.TB, db pg.DB, q *pg.Query[T], args ...any)
 func Insert[T any](t testing.TB, db pg.DB, f *pg.Factory[T], overrides ...func(*T)) T
+func Migrate(t testing.TB, db pg.DB, sets ...migrate.Set)
 func Missing[T any](t testing.TB, db pg.DB, q *pg.Query[T], args ...any)
+func Open(t testing.TB) *pg.Pool
 func Rows[T any](t testing.TB, db pg.DB, q *pg.Query[T], want int, args ...any)
 func Statements(t testing.TB, db pg.DB, want int, fn func(db pg.DB))

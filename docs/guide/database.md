@@ -12,31 +12,32 @@ go get github.com/nevindra/bites/modules/pg
 
 ## Opening the pool
 
-**Open the pool in `main`, check every statement against the database, and give the pool to the app as a Service so it closes at Shutdown:**
+**Open the pool in `main` and give it to `app.Manage` first**, before everything that uses it and with the migrations it applies. The app then migrates, checks every statement against the database, serves, and closes the pool last:
 
 ```go
-pool, err := pg.Open(ctx, os.Getenv("DATABASE_URL"), pg.Options{})
-if err != nil {
-	log.Fatal(err)
+func main() {
+	cfg, err := config.Load[Config](config.Process())
+	if err != nil {
+		log.Fatal(err)
+	}
+	db := pg.Open(cfg.DatabaseURL, pg.Options{}) // cfg.DatabaseURL is a bites.Secret
+	app := bites.New()
+	app.Manage(db, migrations) // the pool is the Migrator; see Migrating the database
+	users := &Users{db: db}
+	app.Public().Get("/users/{id}", users.Get)
+	stop, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	if err := app.ListenAndServe(stop, ":8080"); err != nil {
+		log.Fatal(err) // a database that is down, a migration that fails or a statement that does not fit stops here, naming it
+	}
 }
-if err := pgmigrate.Run(ctx, pool, appMigrations()); err != nil {
-	log.Fatal(err)
-}
-if err := pg.Check(ctx, pool); err != nil {
-	log.Fatal(err) // lists every statement that does not fit the database, with its line
-}
-app := bites.New()
-app.Public() // every route here is public; see the policies guide for routes that are not
-app.Manage(pg.Service(pool))
-users := &Users{db: pool}
-app.Public().Get("/users/{id}", users.Get)
 ```
 
-The zero `pg.Options` has a connect timeout of 5 s, a statement timeout of 30 s and an idle-in-transaction timeout of 60 s; a setting in the URL is kept. `pg.Open` does not connect, so a database that is down when an instance starts fails its requests, not its start: `pg.Check` is where `main` waits for the database, by your choice.
+The zero `pg.Options` has a connect timeout of 5 s, a statement timeout of 30 s and an idle-in-transaction timeout of 60 s; a setting in the URL is kept. `pg.Open` connects to nothing and returns no error: the pool's `Check`, which the app runs after the migrations, connects, and refuses the start when the database is down, the URL is not a Postgres connection string, or a declared statement does not fit the schema (one error that lists each with its line). `/readyz` is 503 until that check has passed. Two mistakes panic at `pg.Open` naming its line: a negative `MaxConns`, and an `Observer` together with `Log` or `SlowQuery`.
 
 ## Declaring a statement
 
-**Every statement is a package-level variable**, so `pg.Check` can prepare it before the first request and Postgres itself says when a table or column is misspelled:
+**Every statement is a package-level variable**, so the pool's `Check` can prepare it before the first request and Postgres itself says when a table or column is misspelled:
 
 ```go
 type User struct {
@@ -168,15 +169,14 @@ var ordersOf = pg.NewFeed[Order](`SELECT id, total, created_at FROM orders WHERE
 	pg.Desc("created_at", "id"))
 
 func (h *Orders) List(ctx context.Context, in struct {
-	UserID int64              `path:"user_id"`
-	After  bites.Opt[pg.Cursor] `query:"after" validate:"min=1,max=1024" pattern:"^[A-Za-z0-9_-]+$"`
-	Limit  pg.Limit            `query:"limit" validate:"min=1,max=200" default:"50"`
+	UserID int64 `path:"user_id"`
+	pg.FeedQuery // ?after=<cursor>&limit=50
 }) (pg.FeedPage[Order], error) {
-	return ordersOf.Fetch(ctx, h.db, in.After, in.Limit, in.UserID)
+	return ordersOf.Fetch(ctx, h.db, in.FeedQuery, in.UserID)
 }
 ```
 
-The answer is `{"items": [...], "next": "..."}`, and the client sends `next` back as `?after=`; the last page has no `next`. Write the SQL without `ORDER BY` or `LIMIT`; give it an index that ends with the order's columns (`(user_id, created_at, id)`) and every page costs what the first does. `pg.Limit` is 1 to 200, as its field's tag says, its default the field's `default` tag. A cursor a client changed is a 400.
+The answer is `{"items": [...], "next": "..."}`, and the client sends `next` back as `?after=`; the last page has no `next`. Write the SQL without `ORDER BY` or `LIMIT`; give it an index that ends with the order's columns (`(user_id, created_at, id)`) and every page costs what the first does. `pg.FeedQuery` holds the paging parameters and their rules as tags: `limit` is 1 to 100 and 50 when absent, `after` is a cursor, and anything else is a 400 naming `query.limit` or `query.after`, with the bounds in the API document. Pass the struct the request decoded: a `pg.FeedQuery{}` built by hand has no limit, and `Fetch` refuses it. A cursor a client changed is a 400.
 
 **A table a person pages through by number is a Page**, with the total from the same statement:
 
@@ -184,11 +184,11 @@ The answer is `{"items": [...], "next": "..."}`, and the client sends `next` bac
 var usersByName = pg.NewPage[User](`SELECT id, email, name, age, created_at FROM users WHERE org_id = $1`,
 	pg.Asc("name", "id"))
 
-page, err := usersByName.Fetch(ctx, h.db, in.Offset, in.Limit, in.OrgID)
+page, err := usersByName.Fetch(ctx, h.db, in.PageQuery, in.OrgID) // pg.PageQuery embedded in the Input: ?offset=20&limit=50
 // {"items": [...], "total": 47, "offset": 20}
 ```
 
-`pg.Offset` stops at 10000 (`validate:"min=0,max=10000"` on its field); a list deeper than that is a Feed.
+`pg.PageQuery.Offset` stops at 10000 (`validate:"min=0,max=10000"` on its field), and a `limit` at 100; a list deeper than that is a Feed.
 
 ## Sorting and filtering a list
 
@@ -205,23 +205,22 @@ func (UserSort) SortBy() pg.SortBy {
 var usersList = pg.NewSortedFeed[User, UserSort](`SELECT id, name, created_at FROM users WHERE org_id = $1`)
 
 func (h *Users) List(ctx context.Context, in struct {
-	OrgID int64                `path:"org_id"`
-	Sort  pg.Sort[UserSort]    `query:"sort" default:"-created_at"` // ?sort=name, ?sort=-created_at
-	After bites.Opt[pg.Cursor] `query:"after" validate:"min=1,max=1024" pattern:"^[A-Za-z0-9_-]+$"`
-	Limit pg.Limit             `query:"limit" validate:"min=1,max=200" default:"50"`
+	OrgID int64             `path:"org_id"`
+	Sort  pg.Sort[UserSort] `query:"sort" default:"-created_at"` // ?sort=name, ?sort=-created_at
+	pg.FeedQuery
 }) (pg.FeedPage[User], error) {
-	return usersList.Fetch(ctx, h.db, in.Sort, in.After, in.Limit, in.OrgID)
+	return usersList.Fetch(ctx, h.db, in.Sort, in.FeedQuery, in.OrgID)
 }
 ```
 
-`?sort=name` is ascending and `?sort=-name` descending; anything else (`?sort=password_hash`) is a 400 at `query.sort` that lists the values, and the API document lists them too. The text of the request never reaches the SQL: each allowed sort is a Feed declared at package level, which `pgtest.Check` prepares like any other. `Unique` is a column unique among the rows (an id), which ends every order so rows that tie are neither skipped nor repeated. Four things to know:
+`?sort=name` is ascending and `?sort=-name` descending; anything else (`?sort=password_hash`) is a 400 at `query.sort` that lists the values, and the API document lists them too. The text of the request never reaches the SQL: each allowed sort is a Feed declared at package level, which the pool's `Check` prepares like any other. `Unique` is a column unique among the rows (an id), which ends every order so rows that tie are neither skipped nor repeated. Four things to know:
 
 - Give each sort an index that ends in the unique column (`(org_id, name, id)`), or each page of that sort sorts the matches. Nothing checks this.
 - A column that may be NULL cannot be sorted by, as in any Feed: select `coalesce(...)` in the SQL.
 - A cursor belongs to the sort that made it: a client that changes `sort` starts again from the first page, and a cursor sent with another sort is a 400.
 - One column and the unique one: `?sort=status,-created_at` is not built. List a computed column in the SQL when you need a combination.
 
-A Page is the same, with `NewSortedPage` and `Fetch(ctx, db, sort, offset, limit, args...)`.
+A Page is the same, with `NewSortedPage` and `Fetch(ctx, db, sort, pageQuery, args...)`.
 
 **A filter needs nothing more than the declared SQL.** Write each optional condition so it is true when its argument is NULL, and pass the query field's `bites.Opt` as it is (an absent `Opt` is NULL):
 
@@ -275,7 +274,7 @@ func (h *Notes) Create(ctx context.Context, in struct{ Body struct{ Body string 
 }
 ```
 
-`pg` stores and reads both with no tag: pgx does a `uuid.UUID`, and `ULID` carries `Value` and `Scan`. A ULID over a `text` column passes `pg.Check` and reads back, but a write stores the 36 characters of uuid text, so use a `uuid` column.
+`pg` stores and reads both with no tag: pgx does a `uuid.UUID`, and `ULID` carries `Value` and `Scan`. A ULID over a `text` column passes the pool's `Check` and reads back, but a write stores the 36 characters of uuid text, so use a `uuid` column.
 
 **What to know:**
 
@@ -307,8 +306,9 @@ func seedPlans(ctx context.Context, tx pg.DB) error {
 }
 
 func main() {
-	pool, _ := pg.Open(ctx, os.Getenv("DATABASE_URL"), pg.Options{})
-	if err := pg.Seed(ctx, pool, seedPlans, seedAdmin); err != nil {
+	db := pg.Open(bites.NewSecret(os.Getenv("DATABASE_URL")), pg.Options{})
+	defer db.Close()
+	if err := pg.Seed(ctx, db, seedPlans, seedAdmin); err != nil {
 		log.Fatal(err)
 	}
 }
@@ -317,7 +317,7 @@ func main() {
 The seeds run in order in one transaction, so a seed that fails leaves none applied and the error names the function. **Every seed must be safe to run again** (`ON CONFLICT DO NOTHING`, or look first), because it will be: the next developer, the next deploy. bites has no environment, so it cannot refuse a seed in production; keep the call in a main the production image does not build, and let a test hold the seeds to running twice:
 
 ```go
-func TestTheSeedsAreSafeToRunAgain(t *testing.T) { pgtest.CheckSeed(t, testPool, seedPlans, seedAdmin) }
+func TestTheSeedsAreSafeToRunAgain(t *testing.T) { pgtest.CheckSeed(t, pool, seedPlans, seedAdmin) }
 ```
 
 Reference data every environment needs (the plans themselves, the roles) belongs in a migration, which runs once. A seed is for the rest, and it is Go so it can hash a password with `password.Hash`.
@@ -338,20 +338,19 @@ order := pgtest.Insert(t, db, orderFactory, func(o *Order) { o.UserID = u.ID }) 
 
 ## Seeing the statements
 
-**A statement that takes longer than 500 ms is a Warn line** with no code of yours: `pg.Open` reports it on the request's logger, so it carries the `request_id` and the route:
+**A statement that takes longer than 500 ms is a Warn line** with no code of yours: the pool reports it on the request's logger, so it carries the `request_id` and the route:
 
 ```text
 level=WARN msg="pg: slow statement" request_id=7f3a route="GET /orders" where="orders.go:41 pg.NewQuery[app.Order]" verb=SELECT duration=3.2s rows=18204 args=2 threshold=500ms
 ```
 
-The line has the declaration, never an argument (they may be a password or an email), and for a failure its SQLSTATE and not its text. A statement not declared with `pg` says that `Check` cannot see it. Change the threshold with `Options.SlowQuery` (negative for none). To see every statement while debugging, give `Options.Log` a logger at Debug level: each statement is a line with the same fields. For metrics or a log of your own give `Options.Observer`, which replaces both; `pg.Observe(db, fn)` wraps any `DB` with the same event, and a test counts with it:
+The line has the declaration, never an argument (they may be a password or an email), and for a failure its SQLSTATE and not its text. A statement not declared with `pg` says that the pool's `Check` cannot see it. Change the threshold with `Options.SlowQuery` (negative for none). To see every statement while debugging, give `Options.Log` a logger at Debug level: each statement is a line with the same fields. For metrics or a log of your own give `Options.Observer`, which replaces both; `pg.Observe(db, fn)` wraps any `DB` with the same event, and a test counts with it:
 
 ```go
 func TestTheOrdersListAsksTheDatabaseTwice(t *testing.T) {
-	db := pgtest.Begin(t, testPool)
+	db := pgtest.Begin(t, newPool(t))
 	pgtest.Statements(t, db, 2, func(db pg.DB) {
-		srv := bitetest.Start(t, newApp(&Orders{db: db}))
-		srv.Do(bitetest.Request{Method: "GET", Target: "/orders"})
+		bitetest.New(t, newApp(&Orders{db: db})).Get("/orders").Expect(200)
 	})
 }
 ```
@@ -360,24 +359,27 @@ A list that asks once for each row fails with `11 statements ran, want 2` and `1
 
 ## Testing
 
-**Give each test a transaction of its own and check every declaration in one test:**
+**Give each test a pool on a schema of its own and a transaction of its own, and check every declaration in one test:**
 
 ```go
-func TestEveryStatementFitsTheDatabase(t *testing.T) { pgtest.Check(t, testPool) }
+func newPool(t *testing.T) *pg.Pool {
+	pool := pgtest.Open(t) // a fresh schema of BITES_PG_URL, dropped when the test ends; skipped, saying so, without it
+	pgtest.Migrate(t, pool, migrations)
+	return pool
+}
+
+func TestEveryStatementFitsTheDatabase(t *testing.T) { pgtest.Check(t, newPool(t)) }
 
 func TestATakenEmailIsA409(t *testing.T) {
 	t.Parallel()
-	db := pgtest.Begin(t, testPool) // rolled back when the test ends
-	srv := bitetest.Start(t, newApp(db))
-	srv.Do(bitetest.Request{Method: "POST", Target: "/api/users", JSON: NewUser{Email: "a@example.com"}})
-	r := srv.Do(bitetest.Request{Method: "POST", Target: "/api/users", JSON: NewUser{Email: "a@example.com"}})
-	if r.Status != 409 {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
+	db := pgtest.Begin(t, newPool(t)) // rolled back when the test ends
+	srv := bitetest.New(t, newApp(db))
+	srv.Post("/api/users", NewUser{Email: "a@example.com"}).Expect(201)
+	srv.Post("/api/users", NewUser{Email: "a@example.com"}).Expect(409)
 }
 ```
 
-`pgtest.Check` fails with every declaration that does not fit, each with its line, so a misspelled column fails `go test` before it reaches a deploy. Tests that each `pgtest.Begin` run in parallel on one database and keep nothing; a `pg.Tx` in the code under test is a savepoint. A statement that fails outside a `pg.Tx` aborts the test's transaction, so a test that goes on after an expected failure runs it in `pg.Tx`.
+`pgtest.Check` fails with every declaration that does not fit, each with its line, so a misspelled column fails `go test` before it reaches a deploy; it is the check the pool runs at the start of the app. `pgtest.Open` has no tables until `pgtest.Migrate` applies the sets your app gives `Manage`. Tests that each `pgtest.Begin` run in parallel on one database and keep nothing; a `pg.Tx` in the code under test is a savepoint. A statement that fails outside a `pg.Tx` aborts the test's transaction, so a test that goes on after an expected failure runs it in `pg.Tx`.
 
 **Assert with the declared statements.** Declare the query the assertion needs in the test file, where `pgtest.Check` holds it to the database like the rest:
 

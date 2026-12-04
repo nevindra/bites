@@ -68,29 +68,60 @@ func (o Order) check(where string, rt *rowType) []int {
 // parameter: Items.Next of one answer is the After of the next request. It holds the values of
 // the order's columns in the last row, readable by anyone who decodes it, and is not signed: a
 // changed cursor can only start the list somewhere else the query already allows. A cursor is 1 to
-// 1024 characters of the base64url alphabet; the field that holds one states it, so text that is
-// not a cursor is a 400 naming the parameter:
-//
-//	After bites.Opt[pg.Cursor] `query:"after" validate:"min=1,max=1024" pattern:"^[A-Za-z0-9_-]+$"`
-//
-// A cursor of another list or with values of the wrong type is a 400 from Fetch. The zero Cursor
+// 1024 characters of the base64url alphabet; FeedQuery.After states it, so text that is not a
+// cursor is a 400 naming query.after. A cursor of another list or with values of the wrong type is a 400 from Fetch. The zero Cursor
 // is not a cursor.
 type Cursor string
 
-// Limit is how many rows a page holds, from 1 to 200, the bound a client cannot raise. The field
-// that holds one states the bound, so a value outside it is a 400 naming the parameter, and the
-// default it wants with a default tag (ADR 0041), so the API document states both:
-//
-//	Limit pg.Limit `query:"limit" validate:"min=1,max=200" default:"50"`
-//
-// Fetch refuses a limit outside 1 to 200 with an error.
-type Limit int
+// maxLimit is the most rows one page holds, the bound a client cannot raise, and maxOffset the
+// deepest offset a Page skips: a deeper offset makes Postgres read and throw away every row
+// before it, a cost a client would control. FeedQuery and PageQuery state both as tags, so a
+// request outside them is a 400 naming the query parameter, and Fetch refuses a hand-built value
+// outside them with an error.
+const (
+	maxLimit  = 100
+	maxOffset = 10000
+)
 
-// Offset is how many rows a Page skips, from 0 to 10000: a deeper offset makes Postgres read and
-// throw away every row before it, a cost a client would control. A list deeper than that is a
-// Feed. The field that holds one states the bound (Offset pg.Offset `query:"offset" validate:"min=0,max=10000"`);
-// Fetch refuses an offset outside it with an error.
-type Offset int
+// FeedQuery is the paging of a list read after a cursor, as the query parameters a client sends:
+// embed it in the Input of the route, or use it as the Input, and give it to Feed.Fetch:
+//
+//	type ListOrders struct {
+//		UserID int64 `path:"user_id"`
+//		pg.FeedQuery        // ?after=<cursor>&limit=50
+//	}
+//
+//	page, err := ordersOf.Fetch(ctx, h.db, in.FeedQuery, in.UserID)
+//
+// The rules are its tags, so a limit outside 1 to 100 and text that is not a cursor are a 400
+// naming query.limit or query.after, and the API document states the bounds and the default of 50.
+// Its zero value is not a request: Fetch refuses a Limit outside 1 to 100.
+type FeedQuery struct {
+	// After is the Cursor of the page before this one, the Next of its answer; absent for the first
+	// page.
+	After bites.Opt[Cursor] `query:"after" validate:"min=1,max=1024" pattern:"^[A-Za-z0-9_-]+$"`
+	// Limit is how many rows the page holds, 1 to 100; a request that sends none gets 50.
+	Limit int `query:"limit" default:"50" validate:"min=1,max=100"`
+}
+
+// PageQuery is the paging of a list read by offset, as the query parameters a client sends: embed
+// it in the Input of the route, or use it as the Input, and give it to Page.Fetch:
+//
+//	type ListUsers struct {
+//		pg.PageQuery // ?offset=100&limit=50
+//	}
+//
+//	page, err := usersByName.Fetch(ctx, h.db, in.PageQuery, orgID)
+//
+// The rules are its tags, so an offset outside 0 to 10000 and a limit outside 1 to 100 are a 400
+// naming query.offset or query.limit. A list deeper than the offset allows is a Feed. Its zero
+// value is not a request: Fetch refuses a Limit outside 1 to 100.
+type PageQuery struct {
+	// Offset is how many rows come before the page, 0 to 10000; a request that sends none gets 0.
+	Offset int `query:"offset" default:"0" validate:"min=0,max=10000"`
+	// Limit is how many rows the page holds, 1 to 100; a request that sends none gets 50.
+	Limit int `query:"limit" default:"50" validate:"min=1,max=100"`
+}
 
 // FeedPage is a page of a Feed: the rows, and the cursor of the next page, absent on the last.
 type FeedPage[T any] struct {
@@ -115,7 +146,7 @@ type Feed[T any] struct {
 }
 
 // NewFeed declares a query read in pages after a cursor, ordered by order, at package level so
-// pg.Check prepares it before the first request:
+// Pool.Check prepares it before the first request:
 //
 //	var ordersOf = pg.NewFeed[Order](`SELECT id, total, created_at FROM orders WHERE user_id = $1`,
 //		pg.Desc("created_at", "id"))
@@ -160,20 +191,22 @@ func (f *Feed[T]) statements() []stmt {
 	return []stmt{{sql: f.first, rt: f.rt}, {sql: f.after, rt: f.rt}}
 }
 
-// Fetch reads the page after after (absent: the first page) of at most limit rows. The arguments
-// fill the declaration's own $1, $2 ... as for Query.All. A cursor that is not one this Feed gave
-// is a 400.
-func (f *Feed[T]) Fetch(ctx context.Context, db DB, after bites.Opt[Cursor], limit Limit, args ...any) (FeedPage[T], error) {
+// Fetch reads the page q asks for: the rows after q.After (absent: the first page), at most
+// q.Limit of them. The arguments fill the declaration's own $1, $2 ... as for Query.All. A cursor
+// that is not one this Feed gave is a 400; a Limit outside 1 to 100 is an error that says to give
+// the FeedQuery the request decoded.
+func (f *Feed[T]) Fetch(ctx context.Context, db DB, q FeedQuery, args ...any) (FeedPage[T], error) {
 	var out FeedPage[T]
 	if err := f.before(db, len(args)); err != nil {
 		return out, err
 	}
-	if limit < 1 || limit > 200 {
-		return out, fmt.Errorf("pg: %s: the limit %d is outside 1 to 200: pass the pg.Limit the query field decoded", f.named(), limit)
+	limit := q.Limit
+	if limit < 1 || limit > maxLimit {
+		return out, fmt.Errorf("pg: %s: the limit %d is outside 1 to %d: pass the pg.FeedQuery the request decoded, whose default is 50, not a FeedQuery{} built by hand", f.named(), limit, maxLimit)
 	}
 	send := pgArgs(args)
 	sql := f.first
-	if c, ok := after.Get(); ok {
+	if c, ok := q.After.Get(); ok {
 		vals, err := f.decode(c)
 		if err != nil {
 			return out, fmt.Errorf("pg: %s: %v: %w", f.named(), err, bites.BadRequest("the cursor is not one this list gave: send the next cursor of an answer of this list, or none to start from the first page"))
@@ -186,7 +219,7 @@ func (f *Feed[T]) Fetch(ctx context.Context, db DB, after bites.Opt[Cursor], lim
 	if err != nil {
 		return out, err
 	}
-	if len(items) > int(limit) {
+	if len(items) > limit {
 		items = items[:limit]
 		c, err := f.encode(items[len(items)-1])
 		if err != nil {
@@ -244,7 +277,7 @@ type OffsetPage[T any] struct {
 	// Total is how many rows the query answers in all, counted in the same statement as the page.
 	Total int64
 	// Offset is how many rows come before the page.
-	Offset Offset
+	Offset int
 }
 
 // Page is a declared query read a page at a time by offset, with the total in the same statement
@@ -261,7 +294,7 @@ type Page[T any] struct {
 }
 
 // NewPage declares a query read in pages by offset with its total, ordered by order, at package
-// level so pg.Check prepares it before the first request:
+// level so Pool.Check prepares it before the first request:
 //
 //	var usersByName = pg.NewPage[User](`SELECT id, name FROM users WHERE org_id = $1`, pg.Asc("name", "id"))
 //
@@ -290,16 +323,18 @@ func (p *Page[T]) statements() []stmt {
 	return []stmt{{sql: p.paged, rt: p.rt, extra: 1}, {sql: p.count, rt: p.countRT}}
 }
 
-// Fetch reads the page of at most limit rows after offset rows, and the total. The arguments fill
-// the declaration's own $1, $2 ... as for Query.All. An offset past the last row is an empty page
-// with the total, read by a second statement.
-func (p *Page[T]) Fetch(ctx context.Context, db DB, offset Offset, limit Limit, args ...any) (OffsetPage[T], error) {
+// Fetch reads the page q asks for: at most q.Limit rows after q.Offset rows, and the total. The
+// arguments fill the declaration's own $1, $2 ... as for Query.All. An offset past the last row
+// is an empty page with the total, read by a second statement. A Limit outside 1 to 100 or an
+// Offset outside 0 to 10000 is an error that says to give the PageQuery the request decoded.
+func (p *Page[T]) Fetch(ctx context.Context, db DB, q PageQuery, args ...any) (OffsetPage[T], error) {
+	offset, limit := q.Offset, q.Limit
 	out := OffsetPage[T]{Offset: offset}
 	if err := p.before(db, len(args)); err != nil {
 		return out, err
 	}
-	if limit < 1 || limit > 200 || offset < 0 || offset > 10000 {
-		return out, fmt.Errorf("pg: %s: the limit %d or the offset %d is outside its range (1 to 200, 0 to 10000): pass the pg.Limit and pg.Offset the query fields decoded", p.named(), limit, offset)
+	if limit < 1 || limit > maxLimit || offset < 0 || offset > maxOffset {
+		return out, fmt.Errorf("pg: %s: the limit %d or the offset %d is outside its range (1 to %d, 0 to %d): pass the pg.PageQuery the request decoded, whose default is limit 50 and offset 0, not a PageQuery{} built by hand", p.named(), limit, offset, maxLimit, maxOffset)
 	}
 	send := append(pgArgs(args)[:len(args):len(args)], int64(limit), int64(offset))
 	items, err := readAll[T](ctx, db, &p.decl, p.rt, &p.plans, p.paged, send, 1, &out.Total)

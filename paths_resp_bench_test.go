@@ -328,7 +328,7 @@ func BenchmarkExploreResponses(b *testing.B) {
 			})
 		}, nil},
 		{"stdhttp_mount", xrGet("/plain", ""), 1, 200, func(a *bites.App) {
-			stdhttp.Mount(a.Public(), "/plain", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			stdhttp.Handle(a.Public(), "/plain", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				w.Write([]byte(`{"id":42,"name":"Ada Lovelace","email":"ada@example.com","age":36}`))
 			}))

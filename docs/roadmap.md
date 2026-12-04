@@ -18,8 +18,9 @@ Found while building and not yet fixed, each owned by the wave in brackets:
 - **Type-level rule methods are still described as valid** on some guide and reference pages written before 1A refused them, and `providers.md` and `websocket.md` quote the old "is not a section" refusal [5D].
 - **`docs/design/openapi.md` and ADR 0020 are stale** on the `Example` method and `SendsHeader` [5E].
 - **`cache.Lock` waits on `time.Now`**, not the app's clock [3C]; **a broker's `GapNotice` has no clock**: it runs on the broker's goroutine through `Subscriber.Gap func()`, with no request and no app, so `readable/realtime` drops `At` from its notice until `Subscriber.Gap` is given a context in every broker [3E].
-- **ADRs 0081, 0082 and 0098 still describe `bites.Service`**, and the `Service` struct is accepted only until the modules return Components [3E, 3B].
-- **Three identical `Doer` interfaces** across the modules [3D].
+- **ADRs 0081 and 0082 still describe `bites.Service`**, and the `Service` struct is accepted only until the modules return Components [3E].
+
+- **`modules/config` imports the core's `internal/wire`** from one file (`corewire.go`), as the plan of the waves asks, against ADR 0070's rule that a module uses only the exported API; it also reads `bites.Invalid`'s unexported fields by reflection. Both end when the core exports its field rules and a way to locate an `Invalid` [5].
 
 Decisions waiting for the maintainer:
 
@@ -74,7 +75,7 @@ What few applications need, often only those facing clients on the internet dire
 19. **Rewrites and redirects by rule**, and the redirects to HTTPS and to or from `www` (Fiber, Echo, chi, Gin's secure) ([ADR 0018](adr/0018-the-router-follows-servemux-rules.md)).
 20. **Protocol answers**: 103 Early Hints (Fiber), HTTP trailers (net/http, Hertz), a connection closed with no answer (Fiber `Drop`) ([ADR 0013](adr/0013-other-statuses-are-wrapper-types.md), [ADR 0030](adr/0030-streaming-is-a-return-type.md)).
 21. **Older JSON forms**: JSONP, a prefixed JSON against hijacking, ASCII-only JSON, `?pretty` (Gin, Echo, Fiber) ([ADR 0015](adr/0015-json-is-our-own-codec-on-jsontext.md)).
-22. **Operations endpoints of our own**: pprof, expvar, the favicon, selected environment variables (Fiber, chi, gin-contrib, Hertz); pprof and expvar are served today through `stdhttp.Mount`.
+22. **Operations endpoints of our own**: pprof, expvar, the favicon, selected environment variables (Fiber, chi, gin-contrib, Hertz); pprof and expvar are served today through `stdhttp.Handle`.
 23. **Small middleware**: the time a request took and `Server-Timing` as headers (Fiber `responsetime`), pagination read from the query (Fiber `paginate`), any cookie encrypted beyond the session's (Fiber `encryptcookie`, [ADR 0056](adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md)), `Access-Control-Allow-Private-Network` (Fiber, Gin's cors).
 24. **More credentials**: PASETO (Fiber, Hertz), HTTP Signatures (Gin's `httpsign`), Kerberos and SPNEGO (Fiber) ([ADR 0054](adr/0054-auth-providers-parse-the-credential-and-the-application-verifies-it.md)).
 25. **The engine**: several processes on one port with `SO_REUSEPORT` (Fiber, Hertz), a guard for TLS 1.3 early data answered 425 (Fiber) ([ADR 0005](adr/0005-our-own-http1-engine-with-a-goroutine-per-connection.md), [ADR 0017](adr/0017-tls-now-http2-later.md)).

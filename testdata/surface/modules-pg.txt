@@ -19,8 +19,10 @@ field Event.Verb string
 field Event.Where string
 field FeedPage.Items []T
 field FeedPage.Next bites.Opt[Cursor]
+field FeedQuery.After bites.Opt[Cursor]
+field FeedQuery.Limit int
 field OffsetPage.Items []T
-field OffsetPage.Offset Offset
+field OffsetPage.Offset int
 field OffsetPage.Total int64
 field Options.ConnectTimeout time.Duration
 field Options.IdleInTransactionTimeout time.Duration
@@ -29,6 +31,8 @@ field Options.MaxConns int32
 field Options.Observer Observer
 field Options.SlowQuery time.Duration
 field Options.StatementTimeout time.Duration
+field PageQuery.Limit int
+field PageQuery.Offset int
 field Schema.Tables []SchemaTable
 field SchemaCheck.Definition string
 field SchemaCheck.Name string
@@ -65,7 +69,6 @@ field TxOptions.ReadOnly bool
 field Violation.Columns []string
 field Violation.Constraint string
 func Asc(columns ...string) Order
-func Check(ctx context.Context, db DB) error
 func Desc(columns ...string) Order
 func NewFactory[T any](table *Table[T], build func(n int) T) *Factory[T]
 func NewFeed[T any](sql string, order Order) *Feed[T]
@@ -76,10 +79,9 @@ func NewSortedPage[T any, P SortSpec](sql string) *SortedPage[T, P]
 func NewStatement(sql string) *Statement
 func NewTable[T any](name string) *Table[T]
 func Observe(db DB, fn Observer) DB
-func Open(ctx context.Context, url string, opts Options) (*pgxpool.Pool, error)
+func Open(url bites.Secret, o Options) *Pool
 func ReadSchema(ctx context.Context, db DB) (Schema, error)
 func Seed(ctx context.Context, db DB, seeds ...SeedFunc) error
-func Service(pool *pgxpool.Pool) bites.Service
 func Tx(ctx context.Context, db DB, opts TxOptions, fn func(tx DB) error) (err error)
 method ConstraintError.Error func() string
 method ConstraintError.Unwrap func() []error
@@ -89,15 +91,26 @@ method DB.Query func(ctx context.Context, sql string, args ...any) (pgx.Rows, er
 method DB.QueryRow func(ctx context.Context, sql string, args ...any) pgx.Row
 method Factory.Insert func(ctx context.Context, db DB, overrides ...func(*T)) (T, error)
 method Factory.Make func(overrides ...func(*T)) T
-method Feed.Fetch func(ctx context.Context, db DB, after bites.Opt[Cursor], limit Limit, args ...any) (FeedPage[T], error)
-method Page.Fetch func(ctx context.Context, db DB, offset Offset, limit Limit, args ...any) (OffsetPage[T], error)
+method Feed.Fetch func(ctx context.Context, db DB, q FeedQuery, args ...any) (FeedPage[T], error)
+method Page.Fetch func(ctx context.Context, db DB, q PageQuery, args ...any) (OffsetPage[T], error)
+method Pool.Begin func(ctx context.Context) (pgx.Tx, error)
+method Pool.BeginTx func(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error)
+method Pool.Check func(ctx context.Context) error
+method Pool.Close func() error
+method Pool.ConnConfig func() *pgx.ConnConfig
+method Pool.Exec func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+method Pool.Migrate func(ctx context.Context, sets ...migrate.Set) error
+method Pool.Query func(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+method Pool.QueryRow func(ctx context.Context, sql string, args ...any) pgx.Row
+method Pool.Ready func() bool
 method Query.All func(ctx context.Context, db DB, args ...any) ([]T, error)
 method Query.One func(ctx context.Context, db DB, args ...any) (T, error)
 method Sort.Values func() []Sort[P]
 method SortSpec.SortBy func() SortBy
-method SortedFeed.Fetch func(ctx context.Context, db DB, sort Sort[P], after bites.Opt[Cursor], limit Limit, args ...any) (FeedPage[T], error)
-method SortedPage.Fetch func(ctx context.Context, db DB, sort Sort[P], offset Offset, limit Limit, args ...any) (OffsetPage[T], error)
+method SortedFeed.Fetch func(ctx context.Context, db DB, sort Sort[P], q FeedQuery, args ...any) (FeedPage[T], error)
+method SortedPage.Fetch func(ctx context.Context, db DB, sort Sort[P], q PageQuery, args ...any) (OffsetPage[T], error)
 method Statement.Exec func(ctx context.Context, db DB, args ...any) (int64, error)
+method Statement.ExecOne func(ctx context.Context, db DB, args ...any) error
 method Table.Delete func(ctx context.Context, db DB, key ...any) error
 method Table.Insert func(ctx context.Context, db DB, v T) (T, error)
 method Table.Update func(ctx context.Context, db DB, v T) (T, error)
@@ -108,15 +121,16 @@ type DB interface
 type Event struct
 type Factory[T any] struct
 type FeedPage[T any] struct
+type FeedQuery struct
 type Feed[T any] struct
 type Isolation string
-type Limit int
 type Observer func(ctx context.Context, e Event)
-type Offset int
 type OffsetPage[T any] struct
 type Options struct
 type Order struct
+type PageQuery struct
 type Page[T any] struct
+type Pool struct
 type Query[T any] struct
 type Schema struct
 type SchemaCheck struct

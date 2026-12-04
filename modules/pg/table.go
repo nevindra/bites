@@ -22,7 +22,7 @@ type Table[T any] struct {
 	plans planCache
 }
 
-// NewTable declares the table name, which rows of T are written to, at package level so pg.Check
+// NewTable declares the table name, which rows of T are written to, at package level so Pool.Check
 // compares it with the database before the first request:
 //
 //	type User struct {
@@ -36,7 +36,7 @@ type Table[T any] struct {
 // Every exported field of T is a column, named as in a query. The key is the fields tagged
 // db:",key", or else the field whose column is id; Update finds the row by it. A field tagged
 // db:",default" is left out of Insert and Update while it holds its zero value, so the column's
-// default applies on an insert and the stored value stays on an update; pg.Check refuses the tag
+// default applies on an insert and the stored value stays on an update; Pool.Check refuses the tag
 // on a column that has no default.
 //
 // NewTable panics, naming the line, for a name that is not a lower-case SQL name or schema.name,
@@ -300,7 +300,7 @@ func (t *Table[T]) write(ctx context.Context, db DB, sql string, a []any, verb s
 	return out, nil
 }
 
-// tableFacts is what pg.Check compares with the table itself.
+// tableFacts is what Pool.Check compares with the table itself.
 type tableFacts struct {
 	ref, name string
 	rt        *rowType

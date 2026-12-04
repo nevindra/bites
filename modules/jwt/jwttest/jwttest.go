@@ -4,10 +4,12 @@
 // in production: the jwt module verifies tokens and does not issue them.
 //
 //	secret := []byte("a test secret of at least 32 bytes")
-//	v := jwt.New[Claims](jwt.Config{Keys: jwt.Keys(jwt.HS256("k1", secret)), Clock: app.Clock()})
-//	app.Provide(bites.BearerAuth(v.Verify))
+//	v := jwt.New[Claims](jwt.Config{Keys: jwt.Keys(jwt.HS256("k1", secret)), Clock: clock})
+//	app.Provide(func(ctx context.Context, tok bites.BearerCredential) (Claims, error) {
+//		return v.Verify(ctx, string(tok))
+//	})
 //	tok := jwttest.Token(t, secret, "k1", Claims{Sub: "ada", Exp: time.Now().Add(time.Hour).Unix()})
-//	srv.Do(bitetest.Request{Method: "GET", Target: "/me", Header: map[string][]string{"Authorization": {"Bearer " + tok}}})
+//	c := bitetest.New(t, app).WithHeader("Authorization", "Bearer "+tok)
 package jwttest
 
 import (
