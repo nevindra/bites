@@ -1,0 +1,18 @@
+package main
+
+import (
+	"os/exec"
+	"testing"
+)
+
+// TestTheGeneratedDescriptionsAreUpToDate fails when bites_descriptions_gen.go is not what bites-doc
+// writes from the doc comments now, so a comment edited without `go generate` never reaches the
+// API document unseen. It runs the tool with -check, which writes nothing.
+func TestTheGeneratedDescriptionsAreUpToDate(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go is not on PATH, so bites-doc cannot be run")
+	}
+	if out, err := exec.Command("go", "run", "[[.Core]]/cmd/bites-doc", "-check").CombinedOutput(); err != nil {
+		t.Fatalf("%s\n%v", out, err)
+	}
+}

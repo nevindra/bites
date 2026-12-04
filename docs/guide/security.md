@@ -308,6 +308,64 @@ For an e-mail that has no account, pass `""` as the stored hash (a lookup that f
 - **Do not skip the check for an account that does not exist.** An answer that is faster for an unknown e-mail tells an attacker who is registered. When the lookup finds no user, call `passwords.Check(ctx, password, "")`: it takes as long as a `Check` against a real hash, never reports OK, and you answer the same 401.
 - **The password is its bytes.** It is not trimmed or Unicode-normalised, and a stored hash that asks for more than 128 MiB, 8 passes or 16 lanes is refused, since the column may have been written by someone else.
 
+## Signing in with the auth module
+
+The [`auth` module](../reference/auth.md) is a sign-in as one call, so the handler is the call and the session it opens ([ADR 0104](../adr/0104-bites-new-auth-writes-sign-in-and-a-password-reset-as-the-applications-own-code.md)). `Attempt` takes one try from a limit per email, finds the account, checks the password (an email with no account against a decoy hash, so the answer does not come sooner), answers the same 401 for a wrong password, an unknown email and an account with no password, and stores a stronger hash when the stored one is weak. Its doc comment lists each of those choices and a test holds each, so a handler that calls it has not left one out. It owns no table and no session: you give it two functions that read and write your accounts.
+
+```go
+import (
+	"github.com/nevindra/bites/limit"
+	"github.com/nevindra/bites/modules/auth"
+)
+
+accounts := auth.New(auth.Options[Account]{
+	Find: func(ctx context.Context, email auth.Email) (Account, string, error) {
+		a, err := accountByEmail.One(ctx, db, string(email)) // pg.ErrNotFound is a 404: no such account
+		return a, a.PasswordHash, err
+	},
+	SetHash: func(ctx context.Context, a Account, hash string) error {
+		return setPassword.ExecOne(ctx, db, a.ID, hash)
+	},
+	PerEmail: limit.NewRate(limit.RateOptions{Name: "login-email", Limit: 5, Period: time.Minute, Store: limits}),
+})
+
+type Credentials struct {
+	Email    auth.Email                           // trimmed, lower-cased and checked as it is decoded
+	Password string `validate:"min=12,max=128"` // 128 is under password.MaxLen
+}
+
+func (a *Auth) SignUp(ctx context.Context, in struct{ Body Credentials }) (bites.Created[User], error) {
+	hash, err := a.accounts.Hash(ctx, in.Body.Password) // store this, never the password
+	if err != nil {
+		return bites.Created[User]{}, err
+	}
+	acct, err := accounts.Insert(ctx, a.db, Account{Email: string(in.Body.Email), PasswordHash: hash}) // a taken email is a 409
+	if err != nil {
+		return bites.Created[User]{}, err
+	}
+	return bites.Created[User]{Body: acct.User(), Location: "/me"}, nil
+}
+
+func (a *Auth) LogIn(ctx context.Context, in struct {
+	Session bites.Session[Login]
+	Body    Credentials
+}) (User, error) {
+	acct, err := a.accounts.Attempt(ctx, in.Body.Email, in.Body.Password)
+	if err != nil {
+		return User{}, err // a 401 (auth.ErrInvalidCredentials) or a 429 with Retry-After
+	}
+	in.Session.Set(Login{UserID: acct.ID}) // a new session id: the answer carries its cookie
+	return acct.User(), nil
+}
+```
+
+- **Give the route `bites.ErrorStatuses(401, 429)`**, since the API document cannot see inside the handler.
+- **The limit by email is not the limit by address.** `Attempt` limits the tries at one account, so a guesser who spreads over many accounts is not slowed by it; put a `limit.Rate` keyed by the client address on the route as well, as [Limiting requests](#limiting-requests) shows. Give `PerEmail` a `pgratelimit` or `redisratelimit` store when the application runs more than one instance, or each instance counts its own five.
+- **The limit can be used to lock an account out.** Anyone can spend an address's five tries a minute, so its owner is told to retry after a few seconds for as long as the attacker keeps trying. That is the price of a limit that does not say which emails exist; a limit by address cannot do it, and a lock that lasts longer than the Period would be worse.
+- **A store that fails is a 500, not an open door.** When the limit's store cannot be reached the sign-in is refused.
+- **A stored hash that cannot be read is a 500 that names the cause**, not a wrong password: a damaged row is for the application to see.
+- **A failure to store a stronger hash is a logged warning and the sign-in succeeds**, since the password was right; the hash is tried again at the next sign-in.
+
 ## Limiting requests
 
 **A [`limit.Rate`](../reference/limit.md#limitrate) gives each client a bucket**: `Limit` requests a `Period` on average, `Burst` at once. It is a middleware itself, and it keys by the client's address, an IPv6 client by its /64, and on the app it also counts 404s, so a client scanning paths is limited too.

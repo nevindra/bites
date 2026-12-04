@@ -5,6 +5,7 @@ use (
 	./bench
 	./examples/chat
 	./examples/shop
+	./modules/auth
 	./modules/brotli
 	./modules/cache
 	./modules/config

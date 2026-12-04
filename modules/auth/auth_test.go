@@ -1,0 +1,569 @@
+package auth_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/limit"
+	"github.com/nevindra/bites/modules/auth"
+	"github.com/nevindra/bites/modules/password"
+)
+
+// account is the application's own row: the module never sees its fields.
+type account struct {
+	ID    int
+	Email string
+	Hash  string
+}
+
+// store is an in-memory accounts table with the calls Find and SetHash make counted.
+type store struct {
+	mu      sync.Mutex
+	byEmail map[string]account
+	finds   atomic.Int32
+	sets    atomic.Int32
+	setErr  error
+	lastSet string
+}
+
+func (s *store) add(a account) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.byEmail == nil {
+		s.byEmail = map[string]account{}
+	}
+	s.byEmail[a.Email] = a
+}
+
+// noSuchAccount is a database module's "not found": an error that answers 404 through HasStatus,
+// as pg.ErrNotFound does, so the module must not need to import it.
+type noSuchAccount struct{}
+
+func (noSuchAccount) Error() string                 { return "no such account" }
+func (noSuchAccount) HTTPError() *bites.StatusError { return bites.NotFound("no such account") }
+
+func (s *store) find(_ context.Context, email auth.Email) (account, string, error) {
+	s.finds.Add(1)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a, ok := s.byEmail[string(email)]
+	if !ok {
+		return account{}, "", fmt.Errorf("find %q: %w", email, noSuchAccount{})
+	}
+	return a, a.Hash, nil
+}
+
+func (s *store) setHash(_ context.Context, a account, hash string) error {
+	s.sets.Add(1)
+	if s.setErr != nil {
+		return s.setErr
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a.Hash = hash
+	s.byEmail[a.Email] = a
+	s.lastSet = hash
+	return nil
+}
+
+// rate is a limit with its own Name and a generous count unless a test narrows it.
+func rate(n int) *limit.Rate {
+	return limit.NewRate(limit.RateOptions{Name: "login-email", Limit: n, Period: time.Minute})
+}
+
+const correct = "correct horse battery staple"
+
+var (
+	hashOnce sync.Once
+	theHash  string
+)
+
+// hashOfCorrect is the hash of correct, made once for the whole run: each costs 70 ms and 64 MiB.
+func hashOfCorrect(t testing.TB) string {
+	t.Helper()
+	hashOnce.Do(func() {
+		h, err := new(password.Hasher).Hash(context.Background(), correct)
+		if err != nil {
+			t.Fatal(err)
+		}
+		theHash = h
+	})
+	return theHash
+}
+
+func newAccounts(t testing.TB, s *store, o auth.Options[account]) *auth.Accounts[account] {
+	t.Helper()
+	if o.Find == nil {
+		o.Find = s.find
+	}
+	if o.SetHash == nil {
+		o.SetHash = s.setHash
+	}
+	if o.PerEmail == nil {
+		o.PerEmail = rate(1000)
+	}
+	return auth.New(o)
+}
+
+type credentials struct {
+	Body struct {
+		Email    auth.Email
+		Password string
+	}
+}
+
+type signedIn struct {
+	ID int `json:"id"`
+}
+
+// loginApp serves POST /login on accounts, as the application's handler does: the call and its
+// answer. The logger writes to buf, so a test reads what the module logged.
+func loginApp(t *testing.T, accounts *auth.Accounts[account], buf *bytes.Buffer) *bitetest.Client {
+	t.Helper()
+	opts := bites.Options{}
+	if buf != nil {
+		opts.Logger = slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
+	app := bites.New(opts)
+	app.Public().Post("/login", func(ctx context.Context, in credentials) (signedIn, error) {
+		a, err := accounts.Attempt(ctx, in.Body.Email, in.Body.Password)
+		if err != nil {
+			return signedIn{}, err
+		}
+		return signedIn{ID: a.ID}, nil
+	}, bites.ErrorStatuses(401, 429))
+	return bitetest.New(t, app)
+}
+
+func login(c *bitetest.Client, email, pw string) *bitetest.Response {
+	return c.Post("/login", map[string]string{"email": email, "password": pw})
+}
+
+func TestAnAttemptWithTheRightPasswordReturnsTheAccount(t *testing.T) {
+	s := &store{}
+	s.add(account{ID: 7, Email: "ada@example.com", Hash: hashOfCorrect(t)})
+	got, err := newAccounts(t, s, auth.Options[account]{}).Attempt(context.Background(), "ada@example.com", correct)
+	if err != nil || got.ID != 7 {
+		t.Fatalf("Attempt = %+v, %v; want account 7", got, err)
+	}
+	if s.sets.Load() != 0 {
+		t.Errorf("SetHash ran %d times for a hash with the current parameters; want 0", s.sets.Load())
+	}
+}
+
+func TestAWrongPasswordAndAnEmailWithNoAccountAreTheSameOne401(t *testing.T) {
+	s := &store{}
+	s.add(account{ID: 7, Email: "ada@example.com", Hash: hashOfCorrect(t)})
+	s.add(account{ID: 8, Email: "oauth@example.com"}) // an account with no password
+	c := loginApp(t, newAccounts(t, s, auth.Options[account]{}), nil)
+
+	var bodies []string
+	for _, tc := range []struct{ email, pw string }{
+		{"ada@example.com", "a wrong password"},
+		{"nobody@example.com", correct},
+		{"oauth@example.com", correct},
+	} {
+		r := login(c, tc.email, tc.pw).Expect(401)
+		r.ExpectHeader("Content-Type", "application/problem+json")
+		bodies = append(bodies, string(r.Body))
+	}
+	if !strings.Contains(bodies[0], "the email or the password is wrong") {
+		t.Fatalf("the 401 does not say what the module promises: %s", bodies[0])
+	}
+	for i, b := range bodies[1:] {
+		if stripID(b) != stripID(bodies[0]) {
+			t.Errorf("answer %d differs from a wrong password's:\n%s\n%s", i+1, b, bodies[0])
+		}
+	}
+}
+
+// stripID removes the request id, the one part of a problem that differs between two answers.
+func stripID(b string) string {
+	i := strings.Index(b, `"request_id"`)
+	if i < 0 {
+		return b
+	}
+	return b[:i]
+}
+
+func TestErrInvalidCredentialsIsAHasStatus401ThatEveryAnswerBuildsAnew(t *testing.T) {
+	var hs bites.HasStatus
+	if !errors.As(auth.ErrInvalidCredentials, &hs) {
+		t.Fatal("ErrInvalidCredentials is not a bites.HasStatus")
+	}
+	a, b := hs.HTTPError(), hs.HTTPError()
+	if a.Status != 401 || a.Message != "the email or the password is wrong" {
+		t.Errorf("answer = %d %q", a.Status, a.Message)
+	}
+	if a == b {
+		t.Error("two answers are one value: a change to one would change the other")
+	}
+	s := &store{}
+	_, err := newAccounts(t, s, auth.Options[account]{}).Attempt(context.Background(), "nobody@example.com", correct)
+	if !errors.Is(err, auth.ErrInvalidCredentials) {
+		t.Errorf("an unknown email = %v; want errors.Is ErrInvalidCredentials", err)
+	}
+}
+
+func TestAnyFindErrorThatIsA404IsAnUnknownEmail(t *testing.T) {
+	for name, find := range map[string]func(context.Context, auth.Email) (account, string, error){
+		"a StatusError": func(context.Context, auth.Email) (account, string, error) {
+			return account{}, "", bites.NotFound("none")
+		},
+		"a HasStatus": func(context.Context, auth.Email) (account, string, error) { return account{}, "", noSuchAccount{} },
+		"a wrapped one": func(context.Context, auth.Email) (account, string, error) {
+			return account{}, "", fmt.Errorf("a: %w", fmt.Errorf("b: %w", noSuchAccount{}))
+		},
+		"a hash that is kept": func(context.Context, auth.Email) (account, string, error) {
+			return account{ID: 1}, hashOfCorrect(t), bites.NotFound("none")
+		},
+	} {
+		_, err := newAccounts(t, &store{}, auth.Options[account]{Find: find}).Attempt(context.Background(), "x@example.com", correct)
+		if !errors.Is(err, auth.ErrInvalidCredentials) {
+			t.Errorf("%s: Attempt = %v; want ErrInvalidCredentials, and the hash a 404 returned is never read", name, err)
+		}
+	}
+}
+
+func TestAFindThatFailsIsAnErrorTheCallerSeesAndNever401(t *testing.T) {
+	boom := errors.New("connection refused")
+	_, err := newAccounts(t, &store{}, auth.Options[account]{
+		Find: func(context.Context, auth.Email) (account, string, error) { return account{}, "", boom },
+	}).Attempt(context.Background(), "x@example.com", correct)
+	if !errors.Is(err, boom) || errors.Is(err, auth.ErrInvalidCredentials) {
+		t.Fatalf("Attempt = %v; want the store's error, not the 401", err)
+	}
+	if !strings.Contains(err.Error(), "auth: Find failed") {
+		t.Errorf("the error does not say where it came from: %v", err)
+	}
+}
+
+func TestAPasswordOverTheHashersLimitIsTheSame401AndIsNeverHashed(t *testing.T) {
+	s := &store{}
+	s.add(account{ID: 7, Email: "ada@example.com", Hash: hashOfCorrect(t)})
+	_, err := newAccounts(t, s, auth.Options[account]{}).Attempt(context.Background(), "ada@example.com", strings.Repeat("x", password.MaxLen+1))
+	if !errors.Is(err, auth.ErrInvalidCredentials) {
+		t.Fatalf("Attempt = %v; want ErrInvalidCredentials", err)
+	}
+}
+
+func TestAStoredHashThatCannotBeReadIsAnErrorNamingTheCauseAndNever401(t *testing.T) {
+	s := &store{}
+	s.add(account{ID: 7, Email: "ada@example.com", Hash: "$2a$10$notargon"})
+	_, err := newAccounts(t, s, auth.Options[account]{}).Attempt(context.Background(), "ada@example.com", correct)
+	if !errors.Is(err, password.ErrUnsupported) || errors.Is(err, auth.ErrInvalidCredentials) {
+		t.Fatalf("Attempt = %v; want password.ErrUnsupported, wrapped, and not the 401", err)
+	}
+}
+
+func TestATryPastTheLimitIsA429WithRetryAfterWhetherTheEmailHasAnAccountOrNot(t *testing.T) {
+	s := &store{}
+	s.add(account{ID: 7, Email: "ada@example.com", Hash: hashOfCorrect(t)})
+	c := loginApp(t, newAccounts(t, s, auth.Options[account]{PerEmail: rate(2)}), nil)
+
+	for _, email := range []string{"ada@example.com", "nobody@example.com"} {
+		login(c, email, "wrong one").Expect(401)
+		login(c, email, "wrong two").Expect(401)
+		r := login(c, email, correct).Expect(429)
+		if r.Get("Retry-After") == "" {
+			t.Errorf("%s: the 429 has no Retry-After: %v", email, r.Header)
+		}
+	}
+	// The limit is per email: another address is its own bucket.
+	login(c, "another@example.com", "wrong").Expect(401)
+}
+
+func TestTheLimitIsTakenBeforeTheLookupSoALimitedTryCostsNoQuery(t *testing.T) {
+	s := &store{}
+	a := newAccounts(t, s, auth.Options[account]{PerEmail: rate(1)})
+	ctx := context.Background()
+	if _, err := a.Attempt(ctx, "x@example.com", "a"); !errors.Is(err, auth.ErrInvalidCredentials) {
+		t.Fatal(err)
+	}
+	finds := s.finds.Load()
+	_, err := a.Attempt(ctx, "x@example.com", "a")
+	var se *bites.StatusError
+	if !errors.As(err, &se) || se.Status != 429 {
+		t.Fatalf("second try = %v; want a 429", err)
+	}
+	if s.finds.Load() != finds {
+		t.Errorf("a limited try ran Find (%d calls, was %d)", s.finds.Load(), finds)
+	}
+}
+
+func TestAnEmailMadeByConversionIsLimitedAndLookedUpInItsCanonicalForm(t *testing.T) {
+	s := &store{}
+	var seen []auth.Email
+	a := newAccounts(t, s, auth.Options[account]{
+		PerEmail: rate(1),
+		Find: func(_ context.Context, e auth.Email) (account, string, error) {
+			seen = append(seen, e)
+			return account{}, "", noSuchAccount{}
+		},
+	})
+	ctx := context.Background()
+	if _, err := a.Attempt(ctx, " Ada@Example.COM ", "x"); !errors.Is(err, auth.ErrInvalidCredentials) {
+		t.Fatal(err)
+	}
+	// The same address in another spelling is the same bucket: the limit cannot be got round.
+	_, err := a.Attempt(ctx, "ADA@example.com", "x")
+	var se *bites.StatusError
+	if !errors.As(err, &se) || se.Status != 429 {
+		t.Fatalf("a second spelling = %v; want a 429", err)
+	}
+	if !slices.Equal(seen, []auth.Email{"ada@example.com"}) {
+		t.Errorf("Find saw %q; want the canonical form once", seen)
+	}
+}
+
+func TestAnEmailOver254BytesIsNoAccountsAndIsAnsweredWithoutALimitOrALookup(t *testing.T) {
+	s := &store{}
+	a := newAccounts(t, s, auth.Options[account]{PerEmail: rate(1)})
+	long := auth.Email(strings.Repeat("a", 250) + "@b.co")
+	for range 3 {
+		if _, err := a.Attempt(context.Background(), long, correct); !errors.Is(err, auth.ErrInvalidCredentials) {
+			t.Fatalf("Attempt = %v; want ErrInvalidCredentials, never a 429 or a store key of 255 bytes", err)
+		}
+	}
+	if s.finds.Load() != 0 {
+		t.Errorf("Find ran %d times for an address no account has", s.finds.Load())
+	}
+}
+
+// failingStore is a limit.Store that cannot be reached.
+type failingStore struct{}
+
+func (failingStore) Take(context.Context, limit.Take) (limit.Decision, error) {
+	return limit.Decision{}, errors.New("the limit store is down")
+}
+
+func TestALimitStoreThatFailsRefusesTheSignInAndNeverLetsItThroughUnlimited(t *testing.T) {
+	s := &store{}
+	s.add(account{ID: 7, Email: "ada@example.com", Hash: hashOfCorrect(t)})
+	a := newAccounts(t, s, auth.Options[account]{
+		PerEmail: limit.NewRate(limit.RateOptions{Name: "login-email", Limit: 5, Period: time.Minute, Store: failingStore{}}),
+	})
+	got, err := a.Attempt(context.Background(), "ada@example.com", correct)
+	if err == nil || errors.Is(err, auth.ErrInvalidCredentials) || got.ID != 0 {
+		t.Fatalf("Attempt = %+v, %v; want the store's error and no account", got, err)
+	}
+	if s.finds.Load() != 0 {
+		t.Error("Find ran although the limit could not be taken")
+	}
+}
+
+// legacy reads the hash "legacy:<password>", which stands for any hash of another algorithm.
+func legacyHasher() *password.Hasher {
+	return &password.Hasher{Legacy: func(hash string) (password.Verifier, bool) {
+		if !strings.HasPrefix(hash, "legacy:") {
+			return nil, false
+		}
+		return func(_ context.Context, plain, hash string) (bool, error) { return hash == "legacy:"+plain, nil }, true
+	}}
+}
+
+func TestASignInWithAWeakerStoredHashStoresTheStrongerOneAndTheNextSignInNeedsNone(t *testing.T) {
+	s := &store{}
+	s.add(account{ID: 7, Email: "ada@example.com", Hash: "legacy:" + correct})
+	h := legacyHasher()
+	a := newAccounts(t, s, auth.Options[account]{Hasher: h})
+
+	got, err := a.Attempt(context.Background(), "ada@example.com", correct)
+	if err != nil || got.ID != 7 {
+		t.Fatalf("Attempt = %+v, %v", got, err)
+	}
+	if s.sets.Load() != 1 || !strings.HasPrefix(s.lastSet, "$argon2id$") {
+		t.Fatalf("SetHash ran %d times with %q; want once with an argon2id hash", s.sets.Load(), s.lastSet)
+	}
+	if res, err := h.Check(context.Background(), correct, s.lastSet); err != nil || !res.OK {
+		t.Errorf("the stored hash does not check: %+v %v", res, err)
+	}
+	if _, err := a.Attempt(context.Background(), "ada@example.com", correct); err != nil || s.sets.Load() != 1 {
+		t.Errorf("second sign-in = %v with %d SetHash calls; want a sign-in that stores nothing", err, s.sets.Load())
+	}
+}
+
+func TestAWrongPasswordNeverStoresAHash(t *testing.T) {
+	s := &store{}
+	s.add(account{ID: 7, Email: "ada@example.com", Hash: "legacy:" + correct})
+	a := newAccounts(t, s, auth.Options[account]{Hasher: legacyHasher()})
+	if _, err := a.Attempt(context.Background(), "ada@example.com", "not it"); !errors.Is(err, auth.ErrInvalidCredentials) {
+		t.Fatal(err)
+	}
+	if s.sets.Load() != 0 {
+		t.Errorf("SetHash ran %d times after a wrong password", s.sets.Load())
+	}
+}
+
+func TestAStrongerHashThatCannotBeStoredIsLoggedAsAWarningAndTheSignInSucceeds(t *testing.T) {
+	s := &store{setErr: errors.New("the users table is read-only")}
+	s.add(account{ID: 7, Email: "ada@example.com", Hash: "legacy:" + correct})
+	var buf bytes.Buffer
+	c := loginApp(t, newAccounts(t, s, auth.Options[account]{Hasher: legacyHasher()}), &buf)
+
+	r := login(c, "ada@example.com", correct).Expect(200)
+	if got := bitetest.JSON[signedIn](r); got.ID != 7 {
+		t.Fatalf("answer = %+v; want account 7", got)
+	}
+	log := buf.String()
+	var line string
+	for _, l := range strings.Split(log, "\n") {
+		if strings.Contains(l, "a stronger password hash was not stored") {
+			line = l
+		}
+	}
+	switch {
+	case line == "":
+		t.Fatalf("no warning in the log:\n%s", log)
+	case !strings.Contains(line, "level=WARN"):
+		t.Errorf("the line is not a warning: %s", line)
+	case !strings.Contains(line, "the users table is read-only"):
+		t.Errorf("the line does not carry the cause: %s", line)
+	case !strings.Contains(line, "method=POST") || !strings.Contains(line, "route=/login"):
+		t.Errorf("the line does not name the request's method and route: %s", line)
+	}
+	if strings.Contains(log, correct) || strings.Contains(log, "legacy:") || strings.Contains(log, "$argon2id") {
+		t.Errorf("the log holds the password or a hash:\n%s", log)
+	}
+}
+
+func TestHashReturnsAHashAttemptAcceptsAndRefusesWhatThePasswordModuleRefuses(t *testing.T) {
+	s := &store{}
+	a := newAccounts(t, s, auth.Options[account]{})
+	hash, err := a.Hash(context.Background(), correct)
+	if err != nil || !strings.HasPrefix(hash, "$argon2id$v=19$") {
+		t.Fatalf("Hash = %q, %v", hash, err)
+	}
+	s.add(account{ID: 3, Email: "new@example.com", Hash: hash})
+	if got, err := a.Attempt(context.Background(), "new@example.com", correct); err != nil || got.ID != 3 {
+		t.Errorf("the account signed up with Hash does not sign in: %+v %v", got, err)
+	}
+	if _, err := a.Hash(context.Background(), ""); !errors.Is(err, password.ErrEmpty) {
+		t.Errorf("Hash(\"\") = %v; want password.ErrEmpty", err)
+	}
+	if _, err := a.Hash(context.Background(), strings.Repeat("x", password.MaxLen+1)); !errors.Is(err, password.ErrTooLong) {
+		t.Errorf("a password over MaxLen = %v; want password.ErrTooLong", err)
+	}
+}
+
+func TestAHasherInTheOptionsIsTheOneHashAndAttemptUse(t *testing.T) {
+	s := &store{}
+	h := legacyHasher()
+	a := newAccounts(t, s, auth.Options[account]{Hasher: h})
+	hash, err := a.Hash(context.Background(), correct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := h.Check(context.Background(), correct, hash); err != nil || !res.OK {
+		t.Errorf("the Hasher given does not accept what Accounts.Hash made: %+v %v", res, err)
+	}
+}
+
+// panicOf is what f panics with, and "" when it does not.
+func panicOf(f func()) (msg string) {
+	defer func() {
+		if r := recover(); r != nil {
+			msg = fmt.Sprint(r)
+		}
+	}()
+	f()
+	return ""
+}
+
+func TestNewRefusesAMissingFindSetHashOrPerEmailNamingTheLineThatCalledIt(t *testing.T) {
+	ok := auth.Options[account]{
+		Find:     func(context.Context, auth.Email) (account, string, error) { return account{}, "", nil },
+		SetHash:  func(context.Context, account, string) error { return nil },
+		PerEmail: rate(5),
+	}
+	for _, tc := range []struct {
+		name string
+		mod  func(*auth.Options[account])
+		want string
+	}{
+		{"Find", func(o *auth.Options[account]) { o.Find = nil },
+			"auth.New: Find is nil: give the function that returns the account with the email and its stored hash (a 404 error when there is none), such as func(ctx context.Context, email auth.Email) (Account, string, error)"},
+		{"SetHash", func(o *auth.Options[account]) { o.SetHash = nil },
+			"auth.New: SetHash is nil: give the function that stores a stronger hash for an account after a sign-in, such as func(ctx context.Context, a Account, hash string) error that updates the password column"},
+		{"PerEmail", func(o *auth.Options[account]) { o.PerEmail = nil },
+			"auth.New: PerEmail is nil: a sign-in without a limit of tries per email can be guessed at without end, and there is no switch to turn it off: give limit.NewRate(limit.RateOptions{Name: \"login-email\", Limit: 5, Period: time.Minute})"},
+	} {
+		o := ok
+		tc.mod(&o)
+		var line int
+		got := panicOf(func() { _, _, line, _ = runtime.Caller(0); auth.New(o) }) // one line: the call is the line named
+		if want := tc.want + fmt.Sprintf("\n\tregistered at auth_test.go:%d", line); got != want {
+			t.Errorf("%s nil:\n got %q\nwant %q", tc.name, got, want)
+		}
+	}
+	if got := panicOf(func() { auth.New(ok) }); got != "" {
+		t.Errorf("a complete Options panicked: %v", got)
+	}
+}
+
+// TestTheDecoyAnswersAsSlowlyAsARealAccount is the timing of ADR 0104's rule: an email with no
+// account is checked against a decoy hash, so it is not answered faster than a wrong password for an
+// account, which would say which emails are registered. It interleaves the two so that load on the
+// machine falls on both, warms the decoy (the first check that needs it costs a second hash), and
+// compares medians within a wide band: without the decoy the unknown email is answered in microseconds
+// and the ratio is about 0.0001, and with it both are one argon2id hash and the ratio is about 1.
+func TestTheDecoyAnswersAsSlowlyAsARealAccount(t *testing.T) {
+	if testing.Short() {
+		t.Skip("each of its 24 checks is an argon2id hash of 70 ms")
+	}
+	s := &store{}
+	s.add(account{ID: 7, Email: "ada@example.com", Hash: hashOfCorrect(t)})
+	a := newAccounts(t, s, auth.Options[account]{PerEmail: rate(100000)})
+	ctx := context.Background()
+	attempt := func(email auth.Email) time.Duration {
+		start := time.Now()
+		_, err := a.Attempt(ctx, email, "a wrong password")
+		d := time.Since(start)
+		if !errors.Is(err, auth.ErrInvalidCredentials) {
+			t.Fatalf("Attempt(%q) = %v; a timed call must be a 401, or a 429 would be timed", email, err)
+		}
+		return d
+	}
+	attempt("warm@example.com") // the decoy is made by this call
+	attempt("ada@example.com")
+
+	var known, unknown []time.Duration
+	for range 12 {
+		known = append(known, attempt("ada@example.com"))
+		unknown = append(unknown, attempt("nobody@example.com"))
+	}
+	km, um := median(known), median(unknown)
+	t.Logf("a wrong password for an account: median %v, spread %v to %v", km, slices.Min(known), slices.Max(known))
+	t.Logf("an email with no account:        median %v, spread %v to %v", um, slices.Min(unknown), slices.Max(unknown))
+	if ratio := float64(um) / float64(km); ratio < 0.5 || ratio > 2 {
+		t.Errorf("an unknown email took %v against %v for a wrong password (ratio %.2f): outside 0.5 to 2, so the answer says which emails exist", um, km, ratio)
+	}
+}
+
+func median(ds []time.Duration) time.Duration {
+	c := slices.Clone(ds)
+	slices.Sort(c)
+	return c[len(c)/2]
+}
+
+func TestAnAnswerToAnAttemptIsPlain401JSONAProblemThatNamesNoEmail(t *testing.T) {
+	s := &store{}
+	c := loginApp(t, newAccounts(t, s, auth.Options[account]{}), nil)
+	r := login(c, "nobody@example.com", correct).Expect(http.StatusUnauthorized)
+	if strings.Contains(string(r.Body), "nobody@example.com") {
+		t.Errorf("the 401 names the email: %s", r.Body)
+	}
+}

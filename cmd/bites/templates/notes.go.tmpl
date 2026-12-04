@@ -8,6 +8,11 @@ import (
 	"[[.Core]]/modules/pg"
 )
 
+// The doc comment of a field is its description in the API document: bites-doc writes them to
+// bites_descriptions_gen.go, and descriptions_test.go fails when that file is stale.
+//
+//go:generate go run [[.Core]]/cmd/bites-doc
+
 // Note is the example resource, one row of the notes table: a column fills the field whose name
 // in snake_case it is (CreatedAt is created_at), and a field tagged default is left to the
 // database while it is zero.

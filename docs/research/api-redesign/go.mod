@@ -2,6 +2,8 @@ module github.com/nevindra/bites/docs/research/api-redesign
 
 go 1.27
 
+replace github.com/nevindra/bites/modules/auth => ../../../modules/auth
+
 replace github.com/nevindra/bites/modules/pg => ../../../modules/pg
 
 replace github.com/nevindra/bites/modules/pgsession => ../../../modules/pgsession
@@ -31,6 +33,7 @@ replace github.com/nevindra/bites => ../../..
 require (
 	github.com/jackc/pgx/v5 v5.10.0
 	github.com/nevindra/bites v0.0.0
+	github.com/nevindra/bites/modules/auth v0.0.0
 	github.com/nevindra/bites/modules/cache v0.0.0
 	github.com/nevindra/bites/modules/config v0.0.0
 	github.com/nevindra/bites/modules/httpclient v0.0.0 // indirect

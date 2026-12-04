@@ -6,22 +6,24 @@ What is built next, in order of importance. Decisions live in [`adr/`](adr/); th
 
 ## The readable API, before the first tag
 
-The overhaul decided 2026-12-03 ([`readable/API.md`](research/api-redesign/readable/API.md), [`decisions.md`](research/api-redesign/readable/decisions.md)) is built in the waves of [`readable/waves.md`](research/api-redesign/readable/waves.md), each landed and committed on its own once its gates pass. Waves 0 to 3 are built: rules as tags (`validate`, `pattern`, `default`, `example`), flat Inputs with source tags, routes on a `Router` from `app.Public()` or `app.Require(...)`, deferred Registration with `app.Check()`, one `bites.Options` struct, `ListenAndServe`, `Manage`; then policies and Providers on `(ctx, D)` with credential types, `Key` and `Secret`, sessions with `Get`, `Set` and `Clear`, printf error constructors, `Inbox[Msg]`, and `Timeout` as a route option; then the fluent `bitetest.New` client and every module on one required DB or client with `NewWith`, as Components given to `Manage`. What is left, in order:
+The overhaul decided 2026-12-03 ([`readable/API.md`](research/api-redesign/readable/API.md), [`decisions.md`](research/api-redesign/readable/decisions.md)) is built in the waves of [`readable/waves.md`](research/api-redesign/readable/waves.md), each landed and committed on its own once its gates pass. Waves 0 to 4 are built: rules as tags (`validate`, `pattern`, `default`, `example`), flat Inputs with source tags, routes on a `Router` from `app.Public()` or `app.Require(...)`, deferred Registration with `app.Check()`, one `bites.Options` struct, `ListenAndServe`, `Manage`; then policies and Providers on `(ctx, D)` with credential types, `Key` and `Secret`, sessions with `Get`, `Set` and `Clear`, printf error constructors, `Inbox[Msg]`, and `Timeout` as a route option; then the fluent `bitetest.New` client and every module on one required DB or client with `NewWith`, as Components given to `Manage`; then `modules/auth` with `Accounts.Attempt`, and descriptions from doc comments checked for staleness. What is left, in order:
 
-1. **Wave 4**: `modules/auth` with `Attempt` (ADR 0104), and descriptions from doc comments.
-2. **Wave 5, what a model reads**: `bites new` on the new API, the examples, the guides, the design pages and glossary, the agent files.
-3. **Wave 6, the proof**: the axes measured against `readable-before`, then the six-program blind study again.
+1. **Wave 5, what a model reads**: `bites new` on the new API, the examples, the guides, the design pages and glossary, the agent files.
+2. **Wave 6, the proof**: the axes measured against `readable-before`, then the six-program blind study again.
 
 Found while building and not yet fixed, each owned by the wave in brackets:
 
 - **Type-level rule methods are still described as valid** on some guide and reference pages written before 1A refused them, and `providers.md` and `websocket.md` quote the old "is not a section" refusal [5D].
-- **`docs/design/openapi.md` and ADR 0020 are stale** on the `Example` method and `SendsHeader` [5E].
+- **`docs/design/openapi.md` is stale** on the `Example` method and `SendsHeader`, and `docs/guide/openapi.md`, `docs/reference/openapi.md` and `docs/design/docs-tooling.md` still teach a hand-written `Descriptions` method, which `bites-doc` now refuses [5E].
 - **A broker's `GapNotice` has no clock**: it runs on the broker's goroutine through `Subscriber.Gap func()`, with no request and no app, so `readable/realtime` drops `At` from its notice since a broker learns the app only through `Run`'s context and `LocalBroker` and `bitetest.Broker` have none: declined in wave 3 for a timestamp a client told to reload does not read (ADR 0081) [open].
 
 - **`modules/config` imports the core's `internal/wire`** from one file (`corewire.go`), as the plan of the waves asks, against ADR 0070's rule that a module uses only the exported API; it also reads `bites.Invalid`'s unexported fields by reflection. Both end when the core exports its field rules and a way to locate an `Invalid` [5].
 
 - **`bites.Opt[[]T]` as a `config.Load` field panics** (`reflect: Elem of invalid type`, `modules/config/rules.go`): the list check runs on the `Opt` struct, not its element; the generated app works around it with a named list type with `UnmarshalText` [5].
 - **A Postgres store not given to `Manage`** (pgsession, pgratelimit, pgcache, a pgjobs Queue) fails only at its first request, with a relation-does-not-exist error; `NewSessions` or the Registration could refuse a store that has migrations and was never managed [5].
+
+- **An anonymous `Body` or `Form` struct gets no description from its doc comments**: the Input's `Descriptions` cannot name `Body.Title` (refused) and a key `Title` on an Input with no text section is accepted and dropped in silence; `openapi.go` needs to read dotted keys for an anonymous body, and `bites-doc` then emits them (it parses them already) [5].
+- **`config.Load` refuses any type with a `Descriptions` method** with a message about defaults, so `bites-doc` leaves the settings struct out; the message is wrong for a generated file [5].
 
 Decisions waiting for the maintainer:
 

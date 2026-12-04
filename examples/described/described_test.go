@@ -45,6 +45,12 @@ func TestTheGeneratedDescriptionsReachTheAPIDocumentThroughTheRegistrationCheck(
 	if d := props["created_by"].(map[string]any)["description"]; d != "CreatedBy is the id of the account that created the record." {
 		t.Errorf("an embedded field: %v", d)
 	}
+	if d := props["nick"].(map[string]any); d["deprecated"] != true || d["description"] != "Nick is the name the person had before Name.\n\nDeprecated: use Name." {
+		t.Errorf("a field whose comment has a Deprecated: paragraph is deprecated, and says why in its description: %v", d)
+	}
+	if d := props["name"].(map[string]any)["deprecated"]; d != nil {
+		t.Errorf("a field with no such paragraph is deprecated: %v", d)
+	}
 	if _, ok := props["password"]; ok {
 		t.Error("a field left off the wire is in the document")
 	}

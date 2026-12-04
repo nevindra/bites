@@ -1,20 +1,24 @@
 // Package docgen reads the Go doc comments of the struct types of one package and writes the
-// Descriptions methods that bites reads (ADR 0020, ADR 0072). A comment above a field, or after
-// it on the same line, becomes that field's description in the API document, so a project writes
+// Descriptions and DeprecatedFields methods that bites reads (ADR 0020, ADR 0072). A comment above
+// a field, or after it on the same line, becomes that field's description in the API document, and
+// a paragraph of it that starts with "Deprecated:" marks the field deprecated, so a project writes
 // its prose once, where Go programmers already write it. The package uses the standard library
 // only and is driven by cmd/bites-doc.
 package docgen
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"go/ast"
+	"go/doc/comment"
 	"go/format"
 	"go/parser"
 	"go/token"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -40,12 +44,29 @@ type Result struct {
 	// Types are the names that got a method, sorted.
 	Types []string
 	// Notes say, one a line, what was skipped and why: a documented field the generator could not
-	// attach, or a type that already has a hand-written method.
+	// attach, because it is not on the wire, sits in an anonymous struct or in a generic type, or
+	// is an embedded field whose type the generator cannot read.
 	Notes []string
 }
 
+// structInfo is one named struct type of the package.
+type structInfo struct {
+	st      *ast.StructType
+	generic bool
+}
+
+// described is what the comments of one type say: a description by Go field name, and the names
+// of the fields whose comment has a paragraph that starts with "Deprecated:".
+type described struct {
+	text       map[string]string
+	deprecated map[string]bool
+}
+
 // Generate parses the package in dir (test files and the generated file itself excluded) and
-// returns the Descriptions methods for its documented struct types.
+// returns the Descriptions and DeprecatedFields methods for its documented struct types. It is an
+// error for a struct type of the package to have either method written by hand: the doc comments
+// are the one place descriptions are written (ADR 0020), so a second one is refused, naming the
+// type, rather than left to disagree with the comments.
 func Generate(dir string, opt Options) (*Result, error) {
 	fset := token.NewFileSet()
 	entries, err := os.ReadDir(dir)
@@ -68,9 +89,8 @@ func Generate(dir string, opt Options) (*Result, error) {
 		return nil, fmt.Errorf("docgen: no Go files in %s", dir)
 	}
 	pkg := files[0].Name.Name
-	structs := map[string]*ast.StructType{}
-	generic := map[string]bool{}
-	hand := map[string]bool{} // types with a Descriptions method written by hand
+	structs := map[string]*structInfo{}
+	hand := map[string]map[string]string{} // type -> method -> file of a method written by hand
 	for _, f := range files {
 		if f.Name.Name != pkg {
 			return nil, fmt.Errorf("docgen: %s holds packages %s and %s", dir, pkg, f.Name.Name)
@@ -81,14 +101,17 @@ func Generate(dir string, opt Options) (*Result, error) {
 				for _, s := range d.Specs {
 					if ts, ok := s.(*ast.TypeSpec); ok {
 						if st, ok := ts.Type.(*ast.StructType); ok {
-							structs[ts.Name.Name] = st
-							generic[ts.Name.Name] = ts.TypeParams != nil
+							structs[ts.Name.Name] = &structInfo{st: st, generic: ts.TypeParams != nil}
 						}
 					}
 				}
 			case *ast.FuncDecl:
-				if d.Name.Name == "Descriptions" && d.Recv != nil && len(d.Recv.List) == 1 {
-					hand[recvName(d.Recv.List[0].Type)] = true
+				if d.Recv != nil && len(d.Recv.List) == 1 && (d.Name.Name == "Descriptions" || d.Name.Name == "DeprecatedFields") {
+					r := recvName(d.Recv.List[0].Type)
+					if hand[r] == nil {
+						hand[r] = map[string]string{}
+					}
+					hand[r][d.Name.Name] = filepath.Base(fset.Position(d.Pos()).Filename)
 				}
 			}
 		}
@@ -100,35 +123,59 @@ func Generate(dir string, opt Options) (*Result, error) {
 		names = append(names, n)
 	}
 	sort.Strings(names)
-	type method struct {
-		name  string
-		pairs [][2]string
+
+	var refused []string
+	for _, n := range names {
+		if !want(n) {
+			continue
+		}
+		for _, m := range []string{"Descriptions", "DeprecatedFields"} {
+			if file, ok := hand[n][m]; ok {
+				refused = append(refused, fmt.Sprintf("%s has a %s method written by hand, in %s: delete it and write each description as the doc comment of its field, which bites-doc turns into the method (a `Deprecated:` paragraph marks a field deprecated); descriptions have one spelling", n, m, file))
+			}
+		}
 	}
+	if len(refused) > 0 {
+		return nil, errors.New("docgen: " + strings.Join(refused, "\ndocgen: "))
+	}
+
+	type method struct {
+		name       string
+		pairs      [][2]string
+		deprecated []string
+	}
+	config := configTypes(structs)
 	var methods []method
 	for _, n := range names {
 		if !want(n) {
 			continue
 		}
-		descs := map[string]string{}
-		collect(structs, n, n, descs, res, map[string]bool{})
-		if len(descs) == 0 {
+		if config[n] {
+			if c := commentedFields(structs[n].st, ""); len(c) > 0 {
+				res.Notes = append(res.Notes, fmt.Sprintf("%s: is a configuration struct (a field has an env or flag tag, or it is the type of one), which config.Load reads and refuses a Descriptions method on, so its comments (%s) are not descriptions", n, strings.Join(c, ", ")))
+			}
+			continue
+		}
+		out := &described{text: map[string]string{}, deprecated: map[string]bool{}}
+		collect(structs, n, n, out, res, map[string]bool{})
+		if len(out.text) == 0 {
 			if slices.Contains(opt.Types, n) {
 				res.Notes = append(res.Notes, n+": no field has a comment")
 			}
 			continue
 		}
-		switch {
-		case generic[n]:
+		if structs[n].generic {
 			res.Notes = append(res.Notes, n+": a generic type gets no method; document its fields in a named, non-generic type")
-			continue
-		case hand[n]:
-			res.Notes = append(res.Notes, n+": has a Descriptions method written by hand, which is left as it is")
 			continue
 		}
 		m := method{name: n}
-		for _, k := range sortedKeys(descs) {
-			m.pairs = append(m.pairs, [2]string{k, descs[k]})
+		for _, k := range sortedKeys(out.text) {
+			m.pairs = append(m.pairs, [2]string{k, out.text[k]})
 		}
+		for k := range out.deprecated {
+			m.deprecated = append(m.deprecated, k)
+		}
+		sort.Strings(m.deprecated)
 		methods = append(methods, m)
 		res.Types = append(res.Types, n)
 	}
@@ -145,6 +192,17 @@ func Generate(dir string, opt Options) (*Result, error) {
 			fmt.Fprintf(&b, "\t\t%s: %s,\n", strconv.Quote(p[0]), strconv.Quote(p[1]))
 		}
 		b.WriteString("\t}\n}\n")
+		if len(m.deprecated) > 0 {
+			fmt.Fprintf(&b, "\n// DeprecatedFields returns the Go names of the fields of %s whose doc comment has a Deprecated: paragraph (ADR 0020).\n", m.name)
+			fmt.Fprintf(&b, "func (%s) DeprecatedFields() []string {\n\treturn []string{", m.name)
+			for i, d := range m.deprecated {
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				b.WriteString(strconv.Quote(d))
+			}
+			b.WriteString("}\n}\n")
+		}
 	}
 	src, err := format.Source(b.Bytes())
 	if err != nil {
@@ -152,6 +210,46 @@ func Generate(dir string, opt Options) (*Result, error) {
 	}
 	res.Source = src
 	return res, nil
+}
+
+// configTypes is the struct types that modules/config reads: those with a field tagged env or
+// flag, and the struct types of the package those fields are made of. config.Load refuses a type
+// that has a Descriptions method, so none is written for them.
+func configTypes(structs map[string]*structInfo) map[string]bool {
+	config := map[string]bool{}
+	for n, si := range structs {
+		for _, f := range si.st.Fields.List {
+			if f.Tag == nil {
+				continue
+			}
+			if tag, err := strconv.Unquote(f.Tag.Value); err == nil {
+				st := reflect.StructTag(tag)
+				if _, ok := st.Lookup("env"); ok {
+					config[n] = true
+				} else if _, ok := st.Lookup("flag"); ok {
+					config[n] = true
+				}
+			}
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for n := range config {
+			for _, f := range structs[n].st.Fields.List {
+				ast.Inspect(f.Type, func(x ast.Node) bool {
+					if _, ok := x.(*ast.SelectorExpr); ok {
+						return false // pg.Options is another package's type, not this package's Options
+					}
+					if id, ok := x.(*ast.Ident); ok && structs[id.Name] != nil && !config[id.Name] {
+						config[id.Name] = true
+						changed = true
+					}
+					return true
+				})
+			}
+		}
+	}
+	return config
 }
 
 func recvName(e ast.Expr) string {
@@ -166,23 +264,67 @@ func recvName(e ast.Expr) string {
 	return ""
 }
 
+// embeddedName is the name an embedded field has in Go: its type's, without the package, the
+// pointer or the type arguments.
+func embeddedName(e ast.Expr) string {
+	switch e := e.(type) {
+	case *ast.StarExpr:
+		return embeddedName(e.X)
+	case *ast.IndexExpr:
+		return embeddedName(e.X)
+	case *ast.IndexListExpr:
+		return embeddedName(e.X)
+	case *ast.SelectorExpr:
+		return e.Sel.Name
+	case *ast.Ident:
+		return e.Name
+	}
+	return ""
+}
+
 // collect gathers the descriptions of the fields of structs[name], those of the structs it embeds
-// by value from this package included (the codec reads them as the outer type's own fields, and
-// a promoted method would be shadowed by the one written for the outer type).
-func collect(structs map[string]*ast.StructType, root, name string, out map[string]string, res *Result, seen map[string]bool) {
+// by value from this package included, as the codec inlines them: an embedded struct with no
+// json name of its own and not left out with "-" (the codec reads its fields as the outer type's
+// own, and a promoted method would be shadowed by the one written for the outer type). A comment
+// on an embedded field is no description unless the embedded type is a field with a json name; an
+// embedded type from another package, a pointer and a generic instance are named in a note,
+// because the generator reads syntax and cannot say what the codec does with them: the other
+// package's own bites-doc describes its fields.
+func collect(structs map[string]*structInfo, root, name string, out *described, res *Result, seen map[string]bool) {
 	if seen[name] {
 		return
 	}
 	seen[name] = true
-	for _, f := range structs[name].Fields.List {
-		text := commentText(f)
+	for _, f := range structs[name].st.Fields.List {
+		text, deprecated := commentText(f)
+		tag := jsonTag(f)
 		if len(f.Names) == 0 { // embedded
-			if id, ok := f.Type.(*ast.Ident); ok && structs[id.Name] != nil {
+			emb := embeddedName(f.Type)
+			if tag == "-" {
+				if text != "" {
+					res.Notes = append(res.Notes, fmt.Sprintf("%s.%s: has a comment but is not on the wire (json:\"-\"), so it gets no description", root, emb))
+				}
+				continue
+			}
+			if jsonName(tag) != "" { // a field of its own, named like its type
+				if text != "" && emb != "" {
+					out.text[emb] = text
+					if deprecated {
+						out.deprecated[emb] = true
+					}
+				}
+				continue
+			}
+			if id, ok := f.Type.(*ast.Ident); ok && structs[id.Name] != nil && !structs[id.Name].generic {
 				collect(structs, root, id.Name, out, res, seen)
+				continue
+			}
+			if text != "" {
+				res.Notes = append(res.Notes, fmt.Sprintf("%s.%s: is an embedded field with a comment, and a comment there describes nothing: describe the fields of the embedded type, in the package that declares it", root, emb))
 			}
 			continue
 		}
-		if skipTag(f) {
+		if tag == "-" {
 			if text != "" {
 				res.Notes = append(res.Notes, fmt.Sprintf("%s.%s: has a comment but is not on the wire (json:\"-\"), so it gets no description", root, f.Names[0].Name))
 			}
@@ -192,53 +334,133 @@ func collect(structs map[string]*ast.StructType, root, name string, out map[stri
 			if !id.IsExported() {
 				continue
 			}
-			if st, ok := f.Type.(*ast.StructType); ok && hasComments(st) {
-				res.Notes = append(res.Notes, fmt.Sprintf("%s.%s: is an anonymous struct whose fields have comments; a method needs a named type, so name it and the generator will describe it", root, id.Name))
+			if st, ok := f.Type.(*ast.StructType); ok {
+				if commented := commentedFields(st, ""); len(commented) > 0 {
+					res.Notes = append(res.Notes, fmt.Sprintf("%s.%s: is an anonymous struct whose fields have comments (%s), and an unnamed struct has no method to carry them, so they reach no document: declare `type %s%s struct{...}` with those fields, and make it the type of %s.%s",
+						root, id.Name, strings.Join(commented, ", "), root, id.Name, root, id.Name))
+				}
 			}
 			if text != "" {
-				out[id.Name] = text
+				out.text[id.Name] = text
+				if deprecated {
+					out.deprecated[id.Name] = true
+				}
 			}
 		}
 	}
 }
 
-func hasComments(st *ast.StructType) bool {
+// commentedFields lists the fields of st, at any depth of anonymous structs, that have a comment,
+// as dotted paths from st.
+func commentedFields(st *ast.StructType, prefix string) []string {
+	var out []string
 	for _, f := range st.Fields.List {
-		if commentText(f) != "" {
-			return true
+		text, _ := commentText(f)
+		for _, id := range f.Names {
+			if text != "" {
+				out = append(out, prefix+id.Name)
+			}
+			if inner, ok := f.Type.(*ast.StructType); ok {
+				out = append(out, commentedFields(inner, prefix+id.Name+".")...)
+			}
 		}
 	}
-	return false
+	return out
 }
 
-func skipTag(f *ast.Field) bool {
+func jsonTag(f *ast.Field) string {
 	if f.Tag == nil {
-		return false
+		return ""
 	}
 	s, err := strconv.Unquote(f.Tag.Value)
 	if err != nil {
-		return false
+		return ""
 	}
-	return reflect.StructTag(s).Get("json") == "-"
+	return reflect.StructTag(s).Get("json")
 }
 
-// commentText is the doc comment above a field, or the comment after it, as prose: the lines of
-// a paragraph joined with one space and the paragraphs with a blank line.
-func commentText(f *ast.Field) string {
+func jsonName(tag string) string {
+	name, _, _ := strings.Cut(tag, ",")
+	return name
+}
+
+// commentText is the doc comment above a field, or the comment after it, as Markdown prose: the
+// lines of a paragraph joined with one space, a list kept as a list and a code block as a fenced
+// one, the blocks apart by a blank line. deprecated is whether a paragraph starts with
+// "Deprecated:", the convention of Go and of go doc.
+func commentText(f *ast.Field) (text string, deprecated bool) {
 	cg := f.Doc
 	if cg == nil {
 		cg = f.Comment
 	}
 	if cg == nil {
-		return ""
+		return "", false
 	}
-	var paras []string
-	for _, p := range strings.Split(strings.TrimSpace(cg.Text()), "\n\n") {
-		if p = strings.Join(strings.Fields(p), " "); p != "" {
-			paras = append(paras, p)
+	var p comment.Parser
+	doc := p.Parse(cg.Text())
+	var blocks []string
+	for _, b := range doc.Content {
+		switch b := b.(type) {
+		case *comment.Paragraph:
+			s := flatten(b.Text)
+			if strings.HasPrefix(s, "Deprecated:") {
+				deprecated = true
+			}
+			blocks = append(blocks, s)
+		case *comment.Heading:
+			blocks = append(blocks, flatten(b.Text))
+		case *comment.List:
+			var lines []string
+			for i, it := range b.Items {
+				marker := "- "
+				if it.Number != "" {
+					marker = strconv.Itoa(i+1) + ". "
+					if n, err := strconv.Atoi(it.Number); err == nil {
+						marker = strconv.Itoa(n) + ". "
+					}
+				}
+				var parts []string
+				for _, c := range it.Content {
+					if para, ok := c.(*comment.Paragraph); ok {
+						parts = append(parts, flatten(para.Text))
+					}
+				}
+				lines = append(lines, marker+strings.Join(parts, " "))
+			}
+			blocks = append(blocks, strings.Join(lines, "\n"))
+		case *comment.Code:
+			blocks = append(blocks, "```\n"+strings.TrimRight(b.Text, "\n")+"\n```")
 		}
 	}
-	return strings.Join(paras, "\n\n")
+	return strings.Join(blocks, "\n\n"), deprecated
+}
+
+// flatten is the text of a paragraph on one line, a link as Markdown.
+func flatten(ts []comment.Text) string {
+	var b strings.Builder
+	var walk func(ts []comment.Text)
+	walk = func(ts []comment.Text) {
+		for _, t := range ts {
+			switch t := t.(type) {
+			case comment.Plain:
+				b.WriteString(string(t))
+			case comment.Italic:
+				b.WriteString(string(t))
+			case *comment.Link:
+				if t.Auto {
+					b.WriteString(t.URL)
+					continue
+				}
+				b.WriteString("[")
+				walk(t.Text)
+				b.WriteString("](" + t.URL + ")")
+			case *comment.DocLink:
+				walk(t.Text)
+			}
+		}
+	}
+	walk(ts)
+	return strings.Join(strings.Fields(b.String()), " ")
 }
 
 func sortedKeys(m map[string]string) []string {
@@ -269,4 +491,72 @@ func Write(dir string, opt Options) (*Result, bool, error) {
 		return res, false, nil
 	}
 	return res, true, os.WriteFile(path, res.Source, 0o644)
+}
+
+var methodBlock = regexp.MustCompile(`(?ms)^func \((\w+)\) (Descriptions|DeprecatedFields)\(\)[^\n]*\{\n.*?^\}\n`)
+
+// methodsOf is the methods of a generated file by "Type.Method", for a report of what differs.
+func methodsOf(src []byte) map[string]string {
+	out := map[string]string{}
+	for _, m := range methodBlock.FindAllSubmatch(src, -1) {
+		out[string(m[1])+"."+string(m[2])] = string(m[0])
+	}
+	return out
+}
+
+// Check generates dir's file in memory and compares it with the one on disk, writing nothing. It
+// returns nil when they are the same bytes, and otherwise an error that says what differs (the
+// methods added, changed or removed, or a missing or leftover file) and what to run, so a test or
+// a CI step that fails with it needs no other output. The Result carries the notes of the run.
+func Check(dir string, opt Options) (*Result, error) {
+	res, err := Generate(dir, opt)
+	if err != nil {
+		return nil, err
+	}
+	path := filepath.Join(dir, FileName)
+	old, rerr := os.ReadFile(path)
+	fix := "run `go generate ./...` in the package (or `go run github.com/nevindra/bites/cmd/bites-doc` in " + dir + ") and commit the result"
+	switch {
+	case res.Source == nil && rerr != nil:
+		return res, nil
+	case res.Source == nil:
+		return res, fmt.Errorf("%s is left over: no field of the package has a doc comment now, so there is nothing for it to say; %s, which deletes it", path, fix)
+	case rerr != nil:
+		return res, fmt.Errorf("%s is missing, and the doc comments of %s would be written to it, so the API document has none of their descriptions; %s", path, strings.Join(res.Types, ", "), fix)
+	case bytes.Equal(old, res.Source):
+		return res, nil
+	}
+	have, want := methodsOf(old), methodsOf(res.Source)
+	keys := map[string]bool{}
+	for k := range have {
+		keys[k] = true
+	}
+	for k := range want {
+		keys[k] = true
+	}
+	var diffs []string
+	for _, k := range slices.Sorted(func(yield func(string) bool) {
+		for k := range keys {
+			if !yield(k) {
+				return
+			}
+		}
+	}) {
+		switch {
+		case have[k] == "":
+			diffs = append(diffs, k+" is missing")
+		case want[k] == "":
+			diffs = append(diffs, k+" is left over")
+		case have[k] != want[k]:
+			diffs = append(diffs, k+" has other text")
+		}
+	}
+	what := "its text is not what the generator writes"
+	if len(diffs) > 0 {
+		if len(diffs) > 6 {
+			diffs = append(diffs[:6], fmt.Sprintf("and %d more", len(diffs)-6))
+		}
+		what = strings.Join(diffs, ", ")
+	}
+	return res, fmt.Errorf("%s is out of date (%s): a doc comment was edited, or a field was renamed, added or removed, without regenerating, so the API document would show the old text; %s", path, what, fix)
 }

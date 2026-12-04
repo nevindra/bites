@@ -1,4 +1,6 @@
-// Command bites-doc writes the Descriptions methods of a package from its doc comments (ADR 0020).
+// Command bites-doc writes the Descriptions and DeprecatedFields methods of a package from its doc
+// comments (ADR 0020, ADR 0072): a comment above a field, or after it, is its description in the
+// API document, and a "Deprecated:" paragraph in it marks the field deprecated.
 //
 //	//go:generate go run github.com/nevindra/bites/cmd/bites-doc
 //
@@ -7,15 +9,14 @@
 //
 //	-dir d      the package directory (the current one)
 //	-types a,b  only these types
-//	-check      write nothing and exit 1 when the file on disk is not what would be written
+//	-check      write nothing and exit 1, saying what differs, when the file on disk is not what
+//	            would be written; a test holds the generated file to this
 package main
 
 import (
-	"bytes"
 	"flag"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/nevindra/bites/internal/docgen"
@@ -31,14 +32,12 @@ func main() {
 		opt.Types = strings.Split(*types, ",")
 	}
 	if *check {
-		res, err := docgen.Generate(*dir, opt)
+		res, err := docgen.Check(*dir, opt)
+		if res != nil {
+			notes(res)
+		}
 		if err != nil {
 			fatal(err)
-		}
-		old, _ := os.ReadFile(filepath.Join(*dir, docgen.FileName))
-		if !bytes.Equal(old, res.Source) {
-			fmt.Fprintf(os.Stderr, "bites-doc: %s is out of date; run go generate\n", filepath.Join(*dir, docgen.FileName))
-			os.Exit(1)
 		}
 		return
 	}
@@ -46,11 +45,15 @@ func main() {
 	if err != nil {
 		fatal(err)
 	}
-	for _, n := range res.Notes {
-		fmt.Fprintln(os.Stderr, "bites-doc: "+n)
-	}
+	notes(res)
 	if changed {
 		fmt.Fprintf(os.Stderr, "bites-doc: wrote %s for %s\n", docgen.FileName, strings.Join(res.Types, ", "))
+	}
+}
+
+func notes(res *docgen.Result) {
+	for _, n := range res.Notes {
+		fmt.Fprintln(os.Stderr, "bites-doc: "+n)
 	}
 }
 

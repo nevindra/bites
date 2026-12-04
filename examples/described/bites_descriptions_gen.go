@@ -47,5 +47,11 @@ func (User) Descriptions() map[string]string {
 		"Email":     "Email receives the sign-in link.",
 		"ID":        "ID is assigned by the server and never changes.",
 		"Name":      "Name is how the person is shown to others. It is not unique.",
+		"Nick":      "Nick is the name the person had before Name.\n\nDeprecated: use Name.",
 	}
+}
+
+// DeprecatedFields returns the Go names of the fields of User whose doc comment has a Deprecated: paragraph (ADR 0020).
+func (User) DeprecatedFields() []string {
+	return []string{"Nick"}
 }

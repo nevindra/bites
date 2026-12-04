@@ -88,6 +88,56 @@ func TestANewApplicationFormatsVetsBuildsAndPassesItsOwnTests(t *testing.T) {
 	}
 }
 
+// TestAGeneratedApplicationFailsItsOwnTestWhenACommentIsEditedWithoutGoGenerate holds ADR 0072's
+// line for the skeleton: bites new writes the descriptions file of its own doc comments, a comment
+// edited after that makes the generated application's test fail saying what to run, and go
+// generate makes it pass again.
+func TestAGeneratedApplicationFailsItsOwnTestWhenACommentIsEditedWithoutGoGenerate(t *testing.T) {
+	if testing.Short() {
+		t.Skip("-short: it runs the go command in a generated application")
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("no go command on PATH")
+	}
+	dir := filepath.Join(t.TempDir(), "app")
+	if code, _, errOut := newApp(t, "-local", repoRoot(t), "example.com/gendocs", dir); code != 0 {
+		t.Fatalf("bites new exited %d: %s", code, errOut)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "bites_descriptions_gen.go")); err != nil {
+		t.Fatalf("bites new wrote no descriptions file for the comments of its own types: %v", err)
+	}
+	goCmd(t, dir, nil, "mod", "tidy")
+	const test = "TestTheGeneratedDescriptionsAreUpToDate"
+	goCmd(t, dir, nil, "test", "-count=1", "-run", test, ".") // as generated, it is current
+
+	notes := filepath.Join(dir, "notes.go")
+	src, err := os.ReadFile(notes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := strings.Replace(string(src), "type NoteBody struct {\n", "type NoteBody struct {\n\t// Title is the headline of the note.\n", 1)
+	if edited == string(src) {
+		t.Fatal("the NoteBody type of notes.go.tmpl changed: update this test to edit one of its fields")
+	}
+	if err := os.WriteFile(notes, []byte(edited), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("go", "test", "-count=1", "-run", test, ".")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("a comment edited without go generate passed the test:\n%s", out)
+	}
+	for _, want := range []string{"is out of date", "NoteBody.Descriptions", "go generate"} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("the failure does not say %q:\n%s", want, out)
+		}
+	}
+	goCmd(t, dir, nil, "generate", "./...")
+	goCmd(t, dir, nil, "test", "-count=1", "-run", test, ".")
+}
+
 // binary runs the built application with its environment cleared of every APP_ variable and then
 // given env, and answers the exit code and what it wrote. (go run reports every failure as exit 1,
 // so the contract of the exit codes is held on the binary.)

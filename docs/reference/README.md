@@ -40,6 +40,7 @@ Every exported name of `bites`, `bitetest` and `stdhttp`, one heading each, with
 | [docsui](./docsui.md) | the module that serves Swagger UI or Scalar for the OpenAPI document |
 | [jwt](./jwt.md) | the module that verifies HS256, RS256 and ES256 tokens for a Provider that asks for a `BearerCredential`, with fixed keys or a JWKS |
 | [password](./password.md) | the module that hashes passwords with argon2id into a PHC string, checks them in constant time, says when a stored hash is weaker than the current parameters, and bounds how many hashes run at once |
+| [auth](./auth.md) | the module that signs a user in with `Accounts.Attempt`: a limit per email, a decoy check for an email with no account, one 401 for every failure, a stronger hash stored when the stored one is weak, and `Email`, an address that trims and lower-cases itself |
 | [otel](./otel.md) | the module whose Observer records an OpenTelemetry server span for each request |
 | [config](./config.md) | the module that fills a typed struct from flags, the environment and files, and lists every wrong setting at once |
 | [zstd](./zstd.md) | the module that adds the `zstd` content coding to response compression |
@@ -142,6 +143,14 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [Registration errors](./app.md#registration-errors)
 - [`RegistrationError`](./app.md#registrationerror)
 - [`RegistrationError.Error`](./app.md#registrationerrorerror)
+- [`auth.Email`](./auth.md#authemail)
+- [`auth.Options`](./auth.md#authoptions)
+- [`auth.New`](./auth.md#authnew)
+- [`auth.Accounts`](./auth.md#authaccounts)
+- [`auth.Accounts.Attempt`](./auth.md#authaccountsattempt)
+- [`auth.Accounts.Hash`](./auth.md#authaccountshash)
+- [`auth.ErrInvalidCredentials`](./auth.md#autherrinvalidcredentials)
+- [What it costs](./auth.md#what-it-costs)
 - [Starting an app](./bitetest.md#starting-an-app)
 - [`bitetest.New`](./bitetest.md#bitetestnew)
 - [`bitetest.Key`](./bitetest.md#bitetestkey)

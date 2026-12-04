@@ -49,13 +49,14 @@ Serves the Model Context Protocol over stdio (JSON-RPC 2.0, a message a line, ve
 bites-doc [-dir d] [-types A,B] [-check]
 ```
 
-Writes `bites_descriptions_gen.go` in the package directory `-dir` (the current one): for each named, non-generic struct type, exported or not, with a documented, exported field, a `Descriptions() map[string]string` method keyed by Go field name ([ADR 0072](../adr/0072-descriptions-are-generated-from-doc-comments-by-bites-doc.md)). It is meant for a `//go:generate go run github.com/nevindra/bites/cmd/bites-doc` line.
+Writes `bites_descriptions_gen.go` in the package directory `-dir` (the current one): for each named, non-generic struct type, exported or not, with a documented, exported field, a `Descriptions() map[string]string` method keyed by Go field name, and a `DeprecatedFields() []string` method naming the fields whose comment has a `Deprecated:` paragraph ([ADR 0072](../adr/0072-descriptions-are-generated-from-doc-comments-by-bites-doc.md), [guide](../guide/doc-comments.md)). It is meant for a `//go:generate go run github.com/nevindra/bites/cmd/bites-doc` line.
 
-- A description is the comment above a field, or after it on the same line; the lines of a paragraph are joined with one space and paragraphs with a blank line. The text is kept as written.
-- Fields of a struct embedded by value from the same package are included in the outer type.
-- `-types` limits the types written. `-check` writes nothing and exits 1 when the file on disk is not what would be written.
-- A type with a `Descriptions` method written by hand is left alone. A field with `json:"-"`, a commented field of an anonymous struct and a generic type are named on standard error and skipped.
-- It exits 1 for a directory with no Go files, with two packages, or that does not parse. When nothing is left to describe, a stale generated file is deleted.
+- A description is the comment above a field, or after it on the same line, read with `go/doc/comment` and written as Markdown: the lines of a paragraph are joined with one space and the paragraphs with a blank line, a list stays a list, a code block a fenced one and a link `[text](url)`. The text is kept as written.
+- A paragraph that starts with `Deprecated:` marks the field deprecated; the paragraph stays in its description.
+- Fields of a struct embedded by value from the same package are included in the outer type, unless the embedded field has a `json` name, which makes it a field of its own. A comment on an embedded field is no description.
+- `-types` limits the types written, and the types held to the hand-written check. `-check` writes nothing and exits 1 when the file on disk is not what would be written, saying which methods differ (`NoteBody.Descriptions has other text`, a missing file, a leftover one) and what to run.
+- A struct with an `env` or `flag` tag and the structs its fields are made of are configuration and are left out, since `config.Load` refuses a type that has a `Descriptions` method. A field with `json:"-"`, a commented field of an anonymous struct (with the dotted names of the fields and the type to declare), a comment on an embedded field, a configuration struct and a generic type are named on standard error and skipped; the run still succeeds.
+- It exits 1 for a directory with no Go files, with two packages, or that does not parse, and for a struct type that declares `Descriptions` or `DeprecatedFields` by hand (the message names the type and the file, and says to write the comment and delete the method). When nothing is left to describe, a stale generated file is deleted.
 
 ### `bites-site`
 

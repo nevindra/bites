@@ -40,6 +40,8 @@ import (
 	"slices"
 	"strings"
 	"text/template"
+
+	"github.com/nevindra/bites/internal/docgen"
 )
 
 const core = "github.com/nevindra/bites"
@@ -244,6 +246,7 @@ func files(o options) []file {
 		{from: "jobs_test.go.tmpl", to: "jobs_test.go", auth: true},
 		{from: "notes.go.tmpl", to: "notes.go"},
 		{from: "notes_test.go.tmpl", to: "notes_test.go"},
+		{from: "descriptions_test.go.tmpl", to: "descriptions_test.go"},
 		{from: "auth.go.tmpl", to: "auth.go", auth: true},
 		{from: "auth_test.go.tmpl", to: "auth_test.go", auth: true},
 		{from: "users.sql.tmpl", to: "migrations/0001_create_users.sql", auth: true},
@@ -291,6 +294,13 @@ func write(o options) ([]string, error) {
 			return written, err
 		}
 		written = append(written, f.to)
+	}
+	// The descriptions of the doc comments the files carry, so the first test run finds the
+	// generated file current; go generate rewrites it when a comment changes (ADR 0072).
+	if _, changed, err := docgen.Write(o.Dir, docgen.Options{}); err != nil {
+		return written, err
+	} else if changed {
+		written = append(written, docgen.FileName)
 	}
 	return written, nil
 }

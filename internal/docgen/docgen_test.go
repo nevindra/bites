@@ -3,6 +3,7 @@ package docgen_test
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -67,7 +68,7 @@ type T struct {
 	}
 }
 
-func TestATypeWithAHandWrittenDescriptionsMethodIsLeftAloneAndSaid(t *testing.T) {
+func TestATypeWithAHandWrittenDescriptionsOrDeprecatedFieldsMethodIsRefusedNamingTheFix(t *testing.T) {
 	dir := pkg(t, map[string]string{
 		"a.go": `package a
 
@@ -82,26 +83,35 @@ type U struct {
 }
 
 func (T) Descriptions() map[string]string { return map[string]string{"A": "by hand"} }
+func (U) DeprecatedFields() []string    { return []string{"B"} }
 `})
-	res, err := docgen.Generate(dir, docgen.Options{})
-	if err != nil {
-		t.Fatal(err)
+	_, err := docgen.Generate(dir, docgen.Options{})
+	if err == nil {
+		t.Fatal("a hand-written method was accepted")
 	}
-	if len(res.Types) != 1 || res.Types[0] != "U" {
-		t.Fatalf("types %v", res.Types)
+	for _, want := range []string{"T has a Descriptions method written by hand, in a.go: delete it and write each description as the doc comment of its field", "U has a DeprecatedFields method written by hand"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("no %q in\n%v", want, err)
+		}
 	}
-	if len(res.Notes) != 1 || !strings.Contains(res.Notes[0], "T: has a Descriptions method written by hand") {
-		t.Fatalf("notes %v", res.Notes)
+	// -types leaves the other type out of the question.
+	if _, err := docgen.Generate(dir, docgen.Options{Types: []string{"T"}}); err == nil || strings.Contains(err.Error(), "U has") {
+		t.Errorf("-types T: %v", err)
 	}
 }
 
-func TestAnAnonymousSectionAGenericTypeAndAFieldOffTheWireAreSaidAndNotWritten(t *testing.T) {
+func TestAnAnonymousStructAGenericTypeAndAFieldOffTheWireAreSaidAndNotWritten(t *testing.T) {
 	dir := pkg(t, map[string]string{"a.go": `package a
 
 type In struct {
-	Path struct {
-		// ID is the id.
-		ID int
+	ID int ` + "`path:\"id\"`" + `
+	Body struct {
+		// Title is the title.
+		Title string
+		Inner struct {
+			// N is a number.
+			N int
+		}
 	}
 }
 
@@ -123,7 +133,12 @@ type W struct {
 		t.Fatalf("something was written:\n%s", res.Source)
 	}
 	joined := strings.Join(res.Notes, "\n")
-	for _, want := range []string{"In.Path: is an anonymous struct", "G: a generic type", "W.Hidden: has a comment but is not on the wire"} {
+	for _, want := range []string{
+		"In.Body: is an anonymous struct whose fields have comments (Title, Inner.N)",
+		"declare `type InBody struct{...}` with those fields, and make it the type of In.Body",
+		"G: a generic type",
+		"W.Hidden: has a comment but is not on the wire",
+	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("no note %q in\n%s", want, joined)
 		}
@@ -196,5 +211,221 @@ type listQuery struct {
 	}
 	if len(res.Types) != 2 {
 		t.Errorf("types %v", res.Types)
+	}
+}
+
+func TestADeprecatedParagraphMarksTheFieldDeprecatedAndStaysInItsDescription(t *testing.T) {
+	dir := pkg(t, map[string]string{"a.go": `package a
+
+type T struct {
+	// Name is the display name.
+	Name string
+	// Nick is the old display name.
+	//
+	// Deprecated: use Name.
+	Nick string
+	Old  string // Deprecated: gone in v2.
+	// Deprecation is a word in a sentence, not a paragraph that starts with the marker.
+	// It says Deprecated: in the middle.
+	Fine string
+}
+`})
+	res, err := docgen.Generate(dir, docgen.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(res.Source)
+	for _, want := range []string{
+		`"Nick": "Nick is the old display name.\n\nDeprecated: use Name."`,
+		`func (T) DeprecatedFields() []string {`,
+		`return []string{"Nick", "Old"}`,
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("missing %s in\n%s", want, src)
+		}
+	}
+	if strings.Contains(src, `"Fine"}`) || strings.Contains(src, `"Name"}`) {
+		t.Errorf("a field that is not deprecated is listed:\n%s", src)
+	}
+}
+
+func TestAListAndACodeBlockInACommentAreKeptAsMarkdownAndTheParagraphsAroundThemAreFlattened(t *testing.T) {
+	dir := pkg(t, map[string]string{"a.go": `package a
+
+type T struct {
+	// Status is one of:
+	//
+	//   - open, which wraps
+	//     onto a second line;
+	//   - closed.
+	//
+	// Steps:
+	//
+	//  1. first
+	//  2. second
+	//
+	// Sent as
+	//
+	//	{"status": "open"}
+	//
+	// and see [Other] and [the docs]: the rest.
+	//
+	// [the docs]: https://example.com/docs
+	Status string
+}
+`})
+	res, err := docgen.Generate(dir, docgen.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "Status is one of:\n\n- open, which wraps onto a second line;\n- closed.\n\nSteps:\n\n1. first\n2. second\n\nSent as\n\n```\n{\"status\": \"open\"}\n```\n\nand see [Other] and [the docs](https://example.com/docs): the rest."
+	if !strings.Contains(string(res.Source), strconv.Quote(want)) {
+		t.Errorf("got\n%s\nwant %q", res.Source, want)
+	}
+}
+
+func TestEmbeddedFieldsAreReadAsTheCodecInlinesThem(t *testing.T) {
+	dir := pkg(t, map[string]string{"a.go": `package a
+
+import "other"
+
+type Audit struct {
+	// CreatedBy is who made it.
+	CreatedBy string
+}
+
+type Stamp struct {
+	// At is when.
+	At string
+}
+
+type Inner struct {
+	Audit
+	// Deep is in a struct embedded twice.
+	Deep int
+}
+
+type Outer struct {
+	Inner
+	// Named is an embedded struct with a json name: a field of its own, not inlined.
+	Stamp ` + "`json:\"stamp\"`" + `
+	// Skipped is left off the wire.
+	*Audit ` + "`json:\"-\"`" + `
+	// A comment on an embedded field of another package describes nothing.
+	other.Thing
+	// A pointer is refused by the codec.
+	*Stamp
+	// Own is a field.
+	Own int
+}
+`})
+	res, err := docgen.Generate(dir, docgen.Options{Types: []string{"Outer"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(res.Source)
+	for _, want := range []string{`"CreatedBy": "CreatedBy is who made it."`, `"Deep"`, `"Own"`, `"Named is an embedded struct`} {
+		if !strings.Contains(src, want) {
+			t.Errorf("missing %q in\n%s", want, src)
+		}
+	}
+	if strings.Contains(src, `"At"`) {
+		t.Errorf("the fields of a struct embedded with a json name are inlined:\n%s", src)
+	}
+	joined := strings.Join(res.Notes, "\n")
+	for _, want := range []string{"Outer.Audit: has a comment but is not on the wire", "Outer.Thing: is an embedded field with a comment", "Outer.Stamp: is an embedded field with a comment"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("no note %q in\n%s", want, joined)
+		}
+	}
+}
+
+func TestCheckSaysWhatDiffersInAStaleFileAndPassesAFreshOne(t *testing.T) {
+	src := `package a
+
+type T struct {
+	// A is a.
+	A int
+}
+
+type U struct {
+	// B is b.
+	B int
+}
+`
+	dir := pkg(t, map[string]string{"a.go": src})
+	if _, err := docgen.Check(dir, docgen.Options{}); err == nil || !strings.Contains(err.Error(), "is missing") || !strings.Contains(err.Error(), "T, U") || !strings.Contains(err.Error(), "go generate") {
+		t.Fatalf("a missing file: %v", err)
+	}
+	if _, _, err := docgen.Write(dir, docgen.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := docgen.Check(dir, docgen.Options{}); err != nil {
+		t.Fatalf("a fresh file: %v", err)
+	}
+	// A comment edited, a type added and a type removed.
+	os.WriteFile(filepath.Join(dir, "a.go"), []byte(strings.Replace(src, "A is a.", "A is now another sentence.", 1)+`
+type V struct {
+	// C is c.
+	C int
+}
+`), 0o644)
+	_, err := docgen.Check(dir, docgen.Options{})
+	if err == nil {
+		t.Fatal("a stale file passed")
+	}
+	for _, want := range []string{"T.Descriptions has other text", "V.Descriptions is missing", "out of date", "go generate"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("no %q in\n%v", want, err)
+		}
+	}
+	os.WriteFile(filepath.Join(dir, "a.go"), []byte("package a\n\ntype T struct{ A int }\n"), 0o644)
+	if _, err := docgen.Check(dir, docgen.Options{}); err == nil || !strings.Contains(err.Error(), "is left over") {
+		t.Fatalf("a leftover file: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, docgen.FileName)); err != nil {
+		t.Fatal("Check deleted the file: it writes nothing")
+	}
+}
+
+func TestAConfigurationStructIsLeftOutBecauseConfigLoadRefusesADescriptionsMethodOnIt(t *testing.T) {
+	dir := pkg(t, map[string]string{"a.go": `package a
+
+type Settings struct {
+	// Listen is the address.
+	Listen string ` + "`env:\"LISTEN\"`" + `
+	// DB is the database.
+	DB DBSettings
+	// Pool is another package's type.
+	Pool pg.Options
+}
+
+type DBSettings struct {
+	// Pool is the size.
+	Pool int
+}
+
+type Note struct {
+	// Title is the title.
+	Title string
+}
+
+type Options struct {
+	// Sort is how to order.
+	Sort string
+}
+`})
+	res, err := docgen.Generate(dir, docgen.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Types) != 2 || res.Types[0] != "Note" || res.Types[1] != "Options" {
+		t.Fatalf("types %v", res.Types)
+	}
+	joined := strings.Join(res.Notes, "\n")
+	for _, want := range []string{"Settings: is a configuration struct", "DBSettings: is a configuration struct"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("no note %q in\n%s", want, joined)
+		}
 	}
 }

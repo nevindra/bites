@@ -1,6 +1,6 @@
 // Package described shows the doc-comment generator of ADR 0020: the prose of the API document
 // is written once, in the comments of the fields, and `go generate` turns it into the
-// Descriptions methods that bites checks against the wire at Registration.
+// Descriptions and DeprecatedFields methods that bites checks against the wire at Registration.
 package described
 
 import (
@@ -25,7 +25,11 @@ type User struct {
 	ID int64
 	// Name is how the person is shown to others.
 	// It is not unique.
-	Name  string
+	Name string
+	// Nick is the name the person had before Name.
+	//
+	// Deprecated: use Name.
+	Nick  string
 	Email string // Email receives the sign-in link.
 
 	// Password is never sent.
