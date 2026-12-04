@@ -14,13 +14,14 @@ bites new [-auth] [-local path] <module-path> [dir]
   go.mod: the core at the binary's version (or v0.0.0 + replace with -local); go mod tidy adds the modules
 
 the skeleton (one package main)
-  main.go   Settings (config), migrations, main -> cli.go
+  main.go   Settings (tagged struct for config.Load), migrations (migrate.FS), main -> cli.go
   cli.go    first argument: role (serve | web | work) or command (openapi | schema | check | help | the app's own)
-            a role: pg.Open -> pgmigrate.Run -> pg.Check -> newApp -> app.Manage -> app.ListenAndServe
-  jobs.go   pgjobs Queue, registerJobs, backgroundServices      commands.go  the app's own commands
+            a role: Settings (config.Load) -> pg.Open -> newApp -> app.Manage(pool, migrations, stores, queue, background) -> app.ListenAndServe
+            (the pool migrates and checks at start, the stores bring their tables, the Components stop in reverse)
+  jobs.go   pgjobs Queue, registerJobs, background (the Worker and the periodic tasks)      commands.go  the app's own commands
   app.go    Deps, newApp: middleware, every route with its policy
   notes.go  row type, declared statements, Inputs, handlers       (+ auth.go with -auth)
-  tests     TestMain: <name>_test made afresh from TEST_DATABASE_URL; pgtest.Begin per test
+  tests     TestMain: <name>_test made afresh from TEST_DATABASE_URL and migrated; pgtest.Begin per test; bitetest.New(t, app) for requests
 
 held by cmd/bites/main_test.go: both variants -> go mod tidy, gofmt -l, go vet, go build, go test (Postgres)
 ```
@@ -31,10 +32,10 @@ held by cmd/bites/main_test.go: both variants -> go mod tidy, gofmt -l, go vet, 
 2. **It writes files and runs nothing, and refuses a directory that is not empty.** Its output is the list of files and the next commands, so it is deterministic and offline. [ADR 0103](../adr/0103-bites-new-writes-an-application-that-builds-tests-and-tells-an-agent-its-rules.md)
 3. **The core is required at the version the binary was built from; a build from a checkout needs `-local`.** The modules are versioned apart, so `go mod tidy` chooses theirs. [ADR 0103](../adr/0103-bites-new-writes-an-application-that-builds-tests-and-tells-an-agent-its-rules.md), [ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)
 4. **What it writes is held to what a user runs first.** The repository's test generates both variants against the checkout and runs `go mod tidy`, `gofmt -l`, `go vet`, `go build` and `go test` in each, against Postgres when `BITES_PG_URL` is set. [ADR 0103](../adr/0103-bites-new-writes-an-application-that-builds-tests-and-tells-an-agent-its-rules.md)
-5. **The skeleton keeps the framework's rules and shows each once**: settings through `config` with secrets, statements declared and checked, migrations numbered, every route stating its policy, tests on their own transaction of a database made afresh. [ADR 0103](../adr/0103-bites-new-writes-an-application-that-builds-tests-and-tells-an-agent-its-rules.md)
+5. **The skeleton keeps the framework's rules and shows each once**: settings through `config` as a tagged struct with `bites.Secret` and `bites.Key` fields, statements declared and checked by the pool at start, migrations numbered and run by the pool, every route added to a Router from `app.Public()` or `app.Require(policy)` so a route that states neither does not compile, tests on their own transaction (`pgtest.Begin`) of a database made afresh from `TEST_DATABASE_URL`, requests through `bitetest.New`. [ADR 0103](../adr/0103-bites-new-writes-an-application-that-builds-tests-and-tells-an-agent-its-rules.md)
 6. **An agent is told the rules and where the documentation of its version is**, in `AGENTS.md` and four skills, never in a copy of the docs that goes stale. [ADR 0103](../adr/0103-bites-new-writes-an-application-that-builds-tests-and-tells-an-agent-its-rules.md)
 7. **The binary's first argument names what it runs, and four built-in commands are what tools read.** `serve`, `web` and `work` are one `app.ListenAndServe` with different Components given to `app.Manage`; `openapi` needs no settings, `schema` and `check` read the database and change nothing, and an unknown command exits 2. [ADR 0113](../adr/0113-a-generated-application-is-one-binary-whose-first-argument-names-what-it-runs-and-its-built-in-commands-are-what-tools-read.md)
-8. **Sign-in is the application's code.** A session in a cookie kept by `pgsession`, a password checked by the `Hasher` checking an empty hash for an unknown email, limits per account and per address in `pgratelimit`, a reset link signed with a stamp of the password hash that makes it work once, and an email verification link signed for its own path, delivered by a job like the reset; bites sends no mail. [ADR 0104](../adr/0104-bites-new-auth-writes-sign-in-and-a-password-reset-as-the-applications-own-code.md)
+8. **Sign-in is the application's code, except what `Accounts.Attempt` of `modules/auth` does.** A session in a cookie kept by `pgsession`, the handler calling `Attempt` with the email and password and opening the session with the account it returns (`Attempt` takes one try from the account's limit, checks an unknown email against a decoy hash so its time matches a wrong password's, answers one 401 for both and stores a stronger hash when the stored one is weak), a limit per address in `pgratelimit`, a reset link signed with a stamp of the password hash that makes it work once, and an email verification link signed for its own path, delivered by a job like the reset; bites sends no mail. [ADR 0104](../adr/0104-bites-new-auth-writes-sign-in-and-a-password-reset-as-the-applications-own-code.md)
 9. **An agent can ask the application, and the docs of its own version, through `bites mcp`.** Routes, schema and readiness come from the application's built-in commands, the documentation from the module the application requires, and nothing is cached between calls. [ADR 0115](../adr/0115-bites-mcp-gives-a-coding-agent-the-routes-the-schema-the-readiness-and-the-docs-of-the-version-an-application-uses.md)
 
 ## Decisions
@@ -42,7 +43,7 @@ held by cmd/bites/main_test.go: both variants -> go mod tidy, gofmt -l, go vet, 
 | ADR | Decides |
 |---|---|
 | [0103](../adr/0103-bites-new-writes-an-application-that-builds-tests-and-tells-an-agent-its-rules.md) | `bites new`: the command, its flags and refusals, the version it requires, the flat skeleton, the test database, `AGENTS.md` and the skills, the deployment files |
-| [0104](../adr/0104-bites-new-auth-writes-sign-in-and-a-password-reset-as-the-applications-own-code.md) | `-auth`: the routes, the session, sign-in with the empty-hash check, the limits, the reset link and its stamp, the email verification, what it cannot hide |
+| [0104](../adr/0104-bites-new-auth-writes-sign-in-and-a-password-reset-as-the-applications-own-code.md) | `-auth`: the routes, the session, sign-in through `Accounts.Attempt` with its decoy, limit and rehash, the limit by address, the reset link and its stamp, the email verification, what it cannot hide |
 | [0113](../adr/0113-a-generated-application-is-one-binary-whose-first-argument-names-what-it-runs-and-its-built-in-commands-are-what-tools-read.md) | the roles, the job queue in the skeleton, `openapi`, `schema` and `check` and their contract, the application's own commands |
 | [0115](../adr/0115-bites-mcp-gives-a-coding-agent-the-routes-the-schema-the-readiness-and-the-docs-of-the-version-an-application-uses.md) | `bites mcp`: the MCP server an agent starts for routes, schema, readiness and the docs of the version the application requires, and why it has no logs tool |
 

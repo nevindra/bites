@@ -13,7 +13,7 @@ import (
 // Jobs is the application's job queue: the Queue, and the kind of each job the app enqueues. A
 // handler holds Deps.Jobs and enqueues with a kind's Enqueue, in the transaction of the change the
 // job belongs to, so the job exists if and only if the change does. Every role registers the kinds
-// (a process that only enqueues needs them too); only serve and work run them (background).
+// (a process that only enqueues needs them too); only serve and work run them (roleApp in app.go).
 type Jobs struct {
 	// Queue is the job queue, on the table bites_jobs, with the one named queue "default".
 	Queue *pgjobs.Queue
@@ -25,16 +25,19 @@ type Jobs struct {
 [[- end]]
 }
 
-// registerJobs registers every kind of the application on the queue, before the app starts.
-// A kind is a name, the type of its arguments and the function that runs one job; it is added here
-// and its type and function go beside it (AGENTS.md, skill add-a-job). A job is run at least once,
-// so its function keys what it writes on job.ID and is safe to run twice.
-func registerJobs(q *pgjobs.Queue[[if .Auth]], deliverReset, deliverVerification func(ctx context.Context, email, link string) error[[end]]) *Jobs {
+// registerJobs registers every kind of the application on the queue, in every role: a kind cannot
+// exist without its function, and a process that only enqueues needs the kinds too. Only a role
+// that manages queue.Worker() runs them (roleApp). A kind is a name, the type of its arguments and
+// the function that runs one job; it is added here and its type and function go beside it
+// (AGENTS.md, skill add-a-job). A job is run at least once, so its function keys what it writes on
+// job.ID and is safe to run twice.
+func registerJobs(q *pgjobs.Queue) *Jobs {
 [[- if .Auth]]
+	log := slog.Default()
 	return &Jobs{
-		Queue:     q,
-		SendReset: q.Kind("send-reset", sendReset(deliverReset), pgjobs.KindOptions{MaxAttempts: 5}),
-		SendVerification: q.Kind("send-verification", sendVerification(deliverVerification), pgjobs.KindOptions{MaxAttempts: 5}),
+		Queue:            q,
+		SendReset:        q.Kind("send-reset", sendReset(deliverReset(log)), pgjobs.KindOptions{MaxAttempts: 5}),
+		SendVerification: q.Kind("send-verification", sendVerification(deliverVerification(log)), pgjobs.KindOptions{MaxAttempts: 5}),
 	}
 [[- else]]
 	// No kind is registered yet: this app enqueues nothing. A kind is added as
@@ -48,18 +51,6 @@ func registerJobs(q *pgjobs.Queue[[if .Auth]], deliverReset, deliverVerification
 	// kind takes pgjobs.ScheduleOptions{Name: "..."}. It runs only where the Worker runs: serve and work.
 	return &Jobs{Queue: q}
 [[- end]]
-}
-
-// background are the Components that do the application's work apart from requests: the Worker of
-// the job queue, which also drives the schedules of Kind.Every and Kind.Cron, and any bites.Cron or
-// bites.Every of the application's own, listed here. serve runs them beside HTTP, work alone, web
-// not at all (cli.go).
-func background(q *pgjobs.Queue) []any {
-	return []any{
-		q.Worker(),
-		// bites.Cron("nightly-report", "CRON_TZ=Asia/Jakarta 0 3 * * *", nightlyReport) runs on every instance that
-		// serves it; a schedule that must run once across instances is a Kind.Cron above.
-	}
 }
 [[- if .Auth]]
 

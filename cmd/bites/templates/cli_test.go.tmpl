@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -14,12 +13,12 @@ import (
 	"[[.Core]]/modules/pgjobs"
 )
 
-// execute runs the binary's first arguments as main does, with the environment env, and answers
-// the exit code and what it wrote.
+// execute runs the binary's arguments as main does, with the environment env, and answers the exit
+// code and what it wrote.
 func execute(t *testing.T, env []string, args ...string) (code int, stdout, stderr string) {
 	t.Helper()
 	var out, errOut bytes.Buffer
-	code = newCLI(env, &out, &errOut).run(context.Background(), args)
+	code = run(context.Background(), args, env, &out, &errOut)
 	return code, out.String(), errOut.String()
 }
 
@@ -31,6 +30,22 @@ func devEnv() []string {
 [[- if .Auth]]
 		"APP_SESSION_KEY=" + strings.Repeat("ab", 32),
 		"APP_SIGN_KEY=" + strings.Repeat("cd", 32),
+[[- end]]
+	}
+}
+
+// readyEnv is the settings of a deploy that has all a deploy sets, on the database at url (this
+// machine, so it needs no TLS).
+func readyEnv(url string) []string {
+	return []string{
+		"APP_DATABASE_URL=" + url,
+		"APP_TRUSTED_PROXIES=10.0.0.0/8",
+[[- if .Auth]]
+		"APP_SESSION_KEY=" + strings.Repeat("ab", 32),
+		"APP_SIGN_KEY=" + strings.Repeat("cd", 32),
+		"APP_ORIGINS=https://app.example.com",
+		"APP_RESET_PAGE=https://app.example.com/reset-password",
+		"APP_VERIFY_PAGE=https://app.example.com/verify-email",
 [[- end]]
 	}
 }
@@ -59,33 +74,10 @@ func TestAnUnknownCommandExitsWith2AndListsTheCommands(t *testing.T) {
 	if code != 2 || out != "" || !strings.Contains(errOut, `unknown command "nope"`) {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, errOut)
 	}
-	for _, name := range []string{"serve", "web", "work", "openapi", "schema", "check", "help", "notes-count"} {
-		if !strings.Contains(errOut, "  "+name+" ") {
-			t.Errorf("the list does not name %s:\n%s", name, errOut)
+	for _, c := range commands {
+		if !strings.Contains(errOut, "  "+c.name+" ") {
+			t.Errorf("the list does not name %s:\n%s", c.name, errOut)
 		}
-	}
-}
-
-func TestACommandOfTheAppWithTheNameOfAnotherCommandStopsTheBinaryNamingIt(t *testing.T) {
-	t.Parallel()
-	run := func(context.Context, Deps, []string) error { return nil }
-	for _, c := range []struct {
-		name  string
-		extra []Command
-		want  string
-	}{
-		{"a built-in one", []Command{{Name: "check", Summary: "mine", Run: run}}, `the command "check" of commands.go has the name of the built-in command "check"`},
-		{"another of the app", []Command{{Name: "a", Run: run}, {Name: "a", Run: run}}, `has the name of another command of commands.go`},
-		{"none", []Command{{Name: "", Run: run}}, "has the name"},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			var out, errOut bytes.Buffer
-			cmd := newCLI(nil, &out, &errOut)
-			cmd.appCommands = func() []Command { return c.extra }
-			if code := cmd.run(context.Background(), []string{"help"}); code != 1 || !strings.Contains(errOut.String(), c.want) {
-				t.Fatalf("exit %d, stderr %q, want it to say %q", code, errOut.String(), c.want)
-			}
-		})
 	}
 }
 
@@ -99,38 +91,51 @@ func TestAFlagAfterTheRoleIsASettingAndHelpListsThem(t *testing.T) {
 	}
 }
 
-func TestTheWebRoleRunsNoJobWorkerAndServeAndWorkDo(t *testing.T) {
+func TestTheWorkRoleAnswersTheHealthChecksAndServesNoRouteOfTheApp(t *testing.T) {
 	t.Parallel()
-	c := newCLI(devEnv(), &bytes.Buffer{}, &bytes.Buffer{})
-	s, err := c.settings(nil)
-	if err != nil {
-		t.Fatal(err)
+	c := bitetest.New(t, roleApp("work", testDeps(t)))
+	for _, path := range []string{"/livez", "/readyz"} {
+		c.Get(path).Expect(200)
 	}
-	st := build(c, s)
-	defer st.Pool.Close()
-	has := func(r role) bool {
-		for _, component := range st.components(r) {
-			if _, ok := component.(*pgjobs.Worker); ok {
-				return true
-			}
-		}
-		return false
-	}
-	if has(roleWeb) || !has(roleServe) || !has(roleWork) {
-		t.Errorf("the job Worker: web %v, serve %v, work %v; want false, true, true", has(roleWeb), has(roleServe), has(roleWork))
+	c.Get("/notes").Expect(404)
+}
+
+func TestTheServeAndWebRolesServeTheRoutesOfTheApp(t *testing.T) {
+	t.Parallel()
+	for _, role := range []string{"serve", "web"} {
+		bitetest.New(t, roleApp(role, testDeps(t))).Get("/openapi.json").Expect(200)
 	}
 }
 
-func TestTheWorkRoleAnswersTheHealthChecksAndServesNoRouteOfTheApp(t *testing.T) {
+// probe is the arguments of the job kind the next test registers.
+type probe struct{}
+
+func TestServeAndWorkRunTheJobsOfTheQueueAndWebLeavesThemWaiting(t *testing.T) {
 	t.Parallel()
-	srv := bitetest.New(t, newWorkerApp(Deps{}))
-	for _, path := range []string{"/livez", "/readyz"} {
-		if r := srv.Do(bitetest.Request{Method: "GET", Target: path}); r.Status != 200 {
-			t.Errorf("%s: %d %s", path, r.Status, r.Text())
-		}
-	}
-	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/notes"}); r.Status != 404 {
-		t.Errorf("/notes on the work role: %d %s", r.Status, r.Text())
+	for _, c := range []struct {
+		role string
+		runs bool
+	}{{"serve", true}, {"work", true}, {"web", false}} {
+		t.Run(c.role, func(t *testing.T) {
+			t.Parallel()
+			d := testDeps(t)
+			done := make(chan struct{})
+			kind := d.Jobs.Queue.Kind("probe", func(context.Context, pgjobs.Job[probe]) error { close(done); return nil })
+			bitetest.New(t, roleApp(c.role, d)) // the queue's tables exist once the app has started
+			if _, err := kind.Enqueue(context.Background(), d.DB, probe{}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-done:
+				if !c.runs {
+					t.Fatalf("the %s role ran a job", c.role)
+				}
+			case <-time.After(2500 * time.Millisecond): // the Worker looks every second
+				if c.runs {
+					t.Fatalf("the %s role ran no job in 2.5 seconds", c.role)
+				}
+			}
+		})
 	}
 }
 
@@ -149,7 +154,7 @@ func TestCheckReportsTheFindingsOfTheDevelopmentDefaultsOnItsOwnLinesAndExitsWit
 		t.Fatalf("exit %d, stdout:\n%s", code, out)
 	}
 	for _, want := range []string{
-		"database: cannot connect with APP_DATABASE_URL",
+		"database: ",
 		"APP_TRUSTED_PROXIES (-trusted-proxies): is not set",
 [[- if .Auth]]
 		`APP_ORIGINS (-origins): "http://localhost:3000" is not an https origin`,
@@ -169,7 +174,6 @@ func TestCheckReportsTheFindingsOfTheDevelopmentDefaultsOnItsOwnLinesAndExitsWit
 		}
 	}
 }
-
 [[- if .Auth]]
 
 func TestCheckRefusesOneKeyForTheSessionsAndTheLinks(t *testing.T) {
@@ -182,28 +186,11 @@ func TestCheckRefusesOneKeyForTheSessionsAndTheLinks(t *testing.T) {
 }
 [[- end]]
 
-// readyEnv is the settings of a deploy that has all a deploy sets, on the database at url (this
-// machine, so it needs no TLS).
-func readyEnv(url string) []string {
-	return []string{
-		"APP_DATABASE_URL=" + url,
-		"APP_TRUSTED_PROXIES=10.0.0.0/8",
-[[- if .Auth]]
-		"APP_SESSION_KEY=" + strings.Repeat("ab", 32),
-		"APP_SIGN_KEY=" + strings.Repeat("cd", 32),
-		"APP_ORIGINS=https://app.example.com",
-		"APP_RESET_PAGE=https://app.example.com/reset-password",
-		"APP_VERIFY_PAGE=https://app.example.com/verify-email",
-[[- end]]
-	}
-}
-
 func TestCheckOfAMigratedDatabaseAndAllTheSettingsHasNothingLeftToSay(t *testing.T) {
-	if testPool == nil {
-		t.Skip("TEST_DATABASE_URL is not set")
-	}
 	t.Parallel()
-	code, out, _ := execute(t, readyEnv(testDatabaseURL), "check")
+	d := testDeps(t)
+	bitetest.New(t, newApp(d)) // starts the app, which migrates the database as a role does
+	code, out, _ := execute(t, readyEnv(d.DB.ConnConfig().ConnString()), "check")
 [[- if .Auth]]
 	// What is left is the two placeholders, which the application replaces when it sends mail.
 	if code != 1 || strings.Count(out, "\n") != 2 || !strings.HasPrefix(out, "deliverReset (jobs.go)") || !strings.Contains(out, "\ndeliverVerification (jobs.go)") {
@@ -216,29 +203,20 @@ func TestCheckOfAMigratedDatabaseAndAllTheSettingsHasNothingLeftToSay(t *testing
 [[- end]]
 }
 
-func TestCheckNamesTheMigrationsADatabaseHasNotApplied(t *testing.T) {
-	if testPool == nil {
-		t.Skip("TEST_DATABASE_URL is not set")
-	}
+func TestCheckOfADatabaseNoRoleHasStartedAgainstNamesTheMissingTablesAndWhatToRun(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
-	empty, emptyURL, err := freshDatabase(ctx, os.Getenv("TEST_DATABASE_URL"), "[[.DBName]]_unmigrated")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer empty.Close()
-	_, out, _ := execute(t, readyEnv(emptyURL), "check")
-	if !strings.Contains(out, `migrations: [[if .Auth]]2 of 2[[else]]1 of 1[[end]] versions of the set "[[.DBName]]" are not applied`) {
+	d := testDeps(t) // a schema with no table yet
+	_, out, _ := execute(t, readyEnv(d.DB.ConnConfig().ConnString()), "check")
+	if !strings.Contains(out, "database: ") || !strings.Contains(out, "start serve, web or work once") {
 		t.Fatalf("stdout:\n%s", out)
 	}
 }
 
 func TestTheSchemaCommandPrintsTheTablesOfTheDatabaseAsJSON(t *testing.T) {
-	if testPool == nil {
-		t.Skip("TEST_DATABASE_URL is not set")
-	}
 	t.Parallel()
-	code, out, errOut := execute(t, readyEnv(testDatabaseURL), "schema")
+	d := testDeps(t)
+	bitetest.New(t, newApp(d))
+	code, out, errOut := execute(t, readyEnv(d.DB.ConnConfig().ConnString()), "schema")
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut)
 	}
@@ -259,17 +237,26 @@ func TestTheSchemaCommandPrintsTheTablesOfTheDatabaseAsJSON(t *testing.T) {
 	t.Fatalf("no notes.title column in %s", out)
 }
 
-func TestEachRoleServesUntilItsContextEndsAndExitsWith0(t *testing.T) {
-	if testPool == nil {
-		t.Skip("TEST_DATABASE_URL is not set")
-	}
+func TestACommandOfTheAppRunsFromTheBinaryWithTheSettingsOfTheEnvironmentOnly(t *testing.T) {
 	t.Parallel()
-	for _, name := range []string{"serve", "web", "work"} {
-		t.Run(name, func(t *testing.T) {
+	d := testDeps(t)
+	bitetest.New(t, newApp(d))
+	code, out, errOut := execute(t, readyEnv(d.DB.ConnConfig().ConnString()), "notes-count")
+	if code != 0 || out != "0\n" {
+		t.Fatalf("exit %d, stdout %q, stderr %q; want 0 and \"0\\n\"", code, out, errOut)
+	}
+}
+
+func TestEachRoleServesUntilItsContextEndsAndExitsWith0(t *testing.T) {
+	t.Parallel()
+	for _, role := range []string{"serve", "web", "work"} {
+		t.Run(role, func(t *testing.T) {
+			t.Parallel()
+			d := testDeps(t)
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			var out, errOut bytes.Buffer
-			if code := newCLI(readyEnv(testDatabaseURL), &out, &errOut).run(ctx, []string{name, "-listen", "127.0.0.1:0"}); code != 0 {
+			if code := run(ctx, []string{role, "-listen", "127.0.0.1:0"}, readyEnv(d.DB.ConnConfig().ConnString()), &out, &errOut); code != 0 {
 				t.Fatalf("exit %d\nstdout: %s\nstderr: %s", code, out.String(), errOut.String())
 			}
 		})

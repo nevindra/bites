@@ -4,120 +4,40 @@ import (
 [[- if .Auth]]
 	"context"
 	"encoding/json"
-[[- else]]
-	"context"
-[[- end]]
-	"fmt"
-[[- if .Auth]]
-	"hash/fnv"
-[[- end]]
-	"net/url"
-	"os"
-[[- if .Auth]]
 	"strings"
 [[- end]]
 	"testing"
 
+[[- if .Auth]]
+
 	"[[.Core]]"
-[[- if .Auth]]
 	"[[.Core]]/bitetest"
-[[- end]]
 	"[[.Core]]/modules/pg"
-	"[[.Core]]/modules/pg/pgtest"
-	"[[.Core]]/modules/pgjobs"
-[[- if .Auth]]
-	"[[.Core]]/modules/pgratelimit"
-	"[[.Core]]/modules/pgsession"
 [[- end]]
+	"[[.Core]]/modules/pg/pgtest"
 )
 
-// testPool is the database of this package's tests, made afresh from the migrations by TestMain on
-// the server TEST_DATABASE_URL names; nil when it is not set, and the tests that need it skip.
-var testPool *pg.Pool
-
-// testDatabaseURL is the URL of the database testPool is on, for the tests of the commands that
-// are given settings; empty when TEST_DATABASE_URL is not set.
-var testDatabaseURL string
-
-func TestMain(m *testing.M) { os.Exit(runTests(m)) }
-
-func runTests(m *testing.M) int {
-	server := os.Getenv("TEST_DATABASE_URL")
-	if server == "" {
-		fmt.Println("TEST_DATABASE_URL is not set, so the tests that need Postgres are skipped: " +
-			"set it to a server, postgres://postgres:postgres@localhost:5432/postgres (docker compose up -d)")
-		return m.Run()
-	}
-	ctx := context.Background()
-	pool, dbURL, err := freshDatabase(ctx, server, "[[.DBName]]_test")
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "the test database:", err)
-		return 1
-	}
-	defer pool.Close()
-	// What app.Manage has the pool do at start: the app's migrations and those of the modules.
-	if err := pool.Migrate(ctx, migrations, pgjobs.New(pool).Migrations()[[if .Auth]], pgsession.New(pool).Migrations(), pgratelimit.New(pool).Migrations()[[end]]); err != nil {
-		fmt.Fprintln(os.Stderr, "the migrations:", err)
-		return 1
-	}
-	testPool, testDatabaseURL = pool, dbURL
-	return m.Run()
-}
-
-// freshDatabase drops the database name on the server, makes it again and opens it, so every run
-// starts from the migrations as a deploy to an empty database does. It answers the database's URL
-// too, for the tests of the commands that are given settings.
-func freshDatabase(ctx context.Context, server, name string) (*pg.Pool, string, error) {
-	admin := pg.Open(bites.NewSecret(server), pg.Options{})
-	defer admin.Close()
-	if _, err := admin.Exec(ctx, "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)"); err != nil {
-		return nil, "", err
-	}
-	if _, err := admin.Exec(ctx, "CREATE DATABASE "+name); err != nil {
-		return nil, "", err
-	}
-	u, err := url.Parse(server)
-	if err != nil {
-		return nil, "", fmt.Errorf("TEST_DATABASE_URL is not a URL: %w", err)
-	}
-	u.Path = "/" + name
-	return pg.Open(bites.NewSecret(u.String()), pg.Options{}), u.String(), nil
-}
-
-// testDB gives the test a transaction of its own, rolled back when it ends, so tests run in
-// parallel and keep nothing; without TEST_DATABASE_URL the test is skipped, saying so.
-func testDB(t *testing.T) pg.DB {
+// testDeps are the Deps of a test: a database of its own (a fresh schema of BITES_PG_URL, dropped
+// when the test ends, so tests run side by side and keep nothing; the test is skipped, saying so,
+// without the variable) and the Settings a test needs. The app migrates it as a role does at
+// start, so a test that builds the app needs no more.
+func testDeps(t *testing.T) Deps {
 	t.Helper()
-	if testPool == nil {
-		t.Skip("TEST_DATABASE_URL is not set")
-	}
-	return pgtest.Begin(t, testPool)
-}
+	return newDeps(pgtest.Open(t), Settings{
 [[- if .Auth]]
-
-// testDeps are the Deps of a test: its transaction, the keys bitetest and this file fix, the
-// session store bound to that transaction (so a session is rolled back with the test, and the test
-// holds one connection of the pool and never waits for a second), the limits in memory, and the
-// job queue on the same tables, whose jobs the test reads from its own transaction (outbox).
-func testDeps(t *testing.T, db pg.DB, clock bites.Clock) (Deps, *outbox) {
-	t.Helper()
-	return Deps{
-		DB:         db,
-		Clock:      clock,
 		SessionKey: bitetest.Key(),
 		SignKey:    bites.Key{2},
-		Sessions:   pgsession.New(testPool).On(db),
 		Origins:    []string{"http://localhost:3000"},
 		ResetPage:  "http://localhost:3000/reset-password",
 		VerifyPage: "http://localhost:3000/verify-email",
-		Jobs: registerJobs(pgjobs.New(testPool),
-			func(context.Context, string, string) error { return nil }, func(context.Context, string, string) error { return nil }),
-	}, &outbox{db: db}
+[[- end]]
+	})
 }
+[[- if .Auth]]
 
-// outbox reads the links the app queued: the send-reset and send-verification jobs of the test's
-// transaction. Nothing committed them, so no worker sees them and no other test does; what a link
-// does when a worker runs it is the test of sendReset in jobs_test.go.
+// outbox reads the links the app queued: the send-reset and send-verification jobs. No Worker runs
+// in a test of the routes, so the jobs wait in the table; what a link does when a Worker runs it is
+// the test of sendReset in jobs_test.go.
 type outbox struct{ db pg.DB }
 
 // mail is what both kinds of link job carry in their arguments.
@@ -188,20 +108,13 @@ func hasSession(c *bitetest.Client) bool {
 // the sign-in saves, through the app's own sessions, so the routes' policies and the User Provider
 // run as they do for a user who signed in. Use it for every test that is not about signing in,
 // since it skips the password hash.
-func actingAs(t *testing.T, srv *bitetest.Client, deps Deps, email string) *bitetest.Client {
+func actingAs(t *testing.T, c *bitetest.Client, d Deps, email string) *bitetest.Client {
 	t.Helper()
-	acct, err := accounts.Insert(context.Background(), deps.DB, Account{Email: email, PasswordHash: "not a hash: this user signs in only through actingAs"})
+	acct, err := accounts.Insert(context.Background(), d.DB, Account{Email: email, PasswordHash: "not a hash: this user signs in only through actingAs"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return bitetest.ActingAs(srv, newSessions(bites.New(bites.Options{}), deps), Login{UserID: acct.ID})
-}
-
-// emailOf is an address of the test's own, so tests that run at once never share an account.
-func emailOf(t *testing.T) string {
-	h := fnv.New64a()
-	h.Write([]byte(t.Name()))
-	return fmt.Sprintf("t%x@example.com", h.Sum64())
+	return bitetest.ActingAs(c, newSessions(bites.New(), d), Login{UserID: acct.ID})
 }
 [[- end]]
 
@@ -209,8 +122,8 @@ func emailOf(t *testing.T) string {
 // does not fit its pattern, an option a route cannot take) fails here, each naming the route and
 // the line, with no database. It builds it as the openapi command does.
 func TestTheAppRegisters(t *testing.T) {
-	d, release := registrationDeps()
-	defer release()
+	d := placeholderDeps()
+	defer d.DB.Close()
 	if err := newApp(d).Check(); err != nil {
 		t.Fatal(err)
 	}
@@ -219,8 +132,7 @@ func TestTheAppRegisters(t *testing.T) {
 // TestEveryStatementFitsTheDatabase prepares every declared statement against the migrated
 // database, so a misspelled table or column fails here, naming its line, and not in a request.
 func TestEveryStatementFitsTheDatabase(t *testing.T) {
-	if testPool == nil {
-		t.Skip("TEST_DATABASE_URL is not set")
-	}
-	pgtest.Check(t, testPool)
+	d := testDeps(t)
+	pgtest.Migrate(t, d.DB, migrations, d.Jobs.Queue.Migrations()[[if .Auth]], d.Sessions.Migrations(), d.Limits.Migrations()[[end]])
+	pgtest.Check(t, d.DB)
 }

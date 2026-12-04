@@ -3,41 +3,24 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 
 	"[[.Core]]/modules/pg"
 )
 
-// Command is a command of this application, run as `[[.Name]] <Name> [args]` (AGENTS.md, "Commands").
-// A role and the built-in commands have names of their own (cli.go), and a Name that is one of
-// them stops the binary at start, naming both.
-type Command struct {
-	// Name is what the first argument is: letters, digits and dashes.
-	Name string
-	// Summary is the line the list of commands shows for it.
-	Summary string
-	// Run does the work with the app's Deps: the pool in DB, the Jobs to enqueue, Out to print on.
-	// args are what follows the name, all of them its own: the settings come from APP_* variables
-	// only. It does not migrate, so it needs a database a role has started against. A non-nil error
-	// is printed and the exit code is 1.
-	Run func(ctx context.Context, d Deps, args []string) error
-}
-
-// commands lists the commands of the application. The example prints how many notes there are;
-// replace it with yours, one entry and one function each, and a test beside it.
-func commands() []Command {
-	return []Command{
-		{Name: "notes-count", Summary: "print how many notes there are", Run: notesCount},
-	}
-}
+// A command of this application is a function and a case of the switch in run (cli.go), with a
+// line in commands there so `help` lists it: a name that two cases share does not compile. It reads
+// its settings from the environment only, since its arguments are its own, and it does not migrate:
+// a role did (AGENTS.md, "Commands").
 
 var countNotes = pg.NewQuery[int64](`SELECT count(*) FROM notes`)
 
-// notesCount prints the number of notes.
-func notesCount(ctx context.Context, d Deps, _ []string) error {
-	n, err := countNotes.One(ctx, d.DB)
+// notesCount prints how many notes there are: the example command; replace it with yours.
+func notesCount(ctx context.Context, out io.Writer, db pg.DB) error {
+	n, err := countNotes.One(ctx, db)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(d.Out, n)
-	return nil
+	_, err = fmt.Fprintln(out, n)
+	return err
 }

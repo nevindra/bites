@@ -16,7 +16,7 @@ bites new example.com/notes          # or: bites new -auth example.com/notes
 cd notes
 go mod tidy
 docker compose up -d
-TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres go test ./...
+BITES_PG_URL=postgres://postgres:postgres@localhost:5432/postgres go test ./...
 APP_DATABASE_URL=postgres://postgres:postgres@localhost:5432/notes go run .
 ```
 
@@ -27,15 +27,17 @@ The files go into a directory named after the last element of the path, or the o
 ```text
 notes/
   go.mod
-  main.go                 Settings, the migrations, main
-  cli.go                  the first argument: roles and built-in commands; the pool and the Components given to app.Manage, ListenAndServe
-  check.go                the check command: one method per check
-  jobs.go                 the job queue: registerJobs lists the kinds, background runs them
+  main.go                 Settings, the migrations, main with its signal
+  cli.go                  run: a switch over the roles and the commands, and the list help prints
+  check.go                the check command: app.Check, the database, and the findings of a deploy
+  jobs.go                 the job queue: registerJobs lists the kinds
   commands.go             the application's own commands (one example, notes-count)
-  app.go                  Deps and newApp: the middleware and every route with its policy
+  app.go                  Deps, newDeps, roleApp and newApp: the Components, the middleware and every route with its policy
   notes.go                the example resource: row type, declared statements, Inputs, handlers
   notes_test.go
-  main_test.go            TestMain (a fresh test database), testDB, TestTheAppRegisters, TestEveryStatementFitsTheDatabase
+  main_test.go            testDeps (a schema of its own), TestTheAppRegisters, TestEveryStatementFitsTheDatabase
+  cli_test.go             the roles and the built-in commands, run in process
+  bites_descriptions_gen.go  the doc comments of the types, as the API document's descriptions (go generate)
   migrations/
     0001_create_notes.sql
   AGENTS.md               the commands, the layout and the rules a change keeps
@@ -56,7 +58,7 @@ With `-auth` it also writes `auth.go`, `auth_test.go`, `jobs_test.go` and `migra
 
 **Every setting is a field of `Settings` in `main.go`, read by [`config.Load`](./configuration.md)** from a flag (`-listen`), the environment (`APP_LISTEN`) or its `default` tag, in that order; its `env`, `flag`, `default` and `validate` tags say where it is read and what it must be. A missing, malformed or misspelled one stops the start with a message naming each, and `go run . -help` lists them. The database URL is a `bites.Secret` and the keys are `bites.Key`s, which print as `[secret]` and `[key]`, have no flag and are set by their variable. `APP_TRUSTED_PROXIES` names the networks of the load balancers in front of the app: without it, every client has the balancer's address, and the limits by address limit them all together ([Deploying](./deploying.md#behind-a-load-balancer)).
 
-A role opens the pool with `pg.Open` and gives `app.Manage` the pool first, then the app's migrations and the modules it uses (the job queue, with `-auth` the session and limit stores): at start the pool applies every migration Set the Components brought and prepares every declared statement, then the role serves until SIGTERM and drains for up to 25 seconds. The pool is first, so it closes last.
+A role opens the pool with `pg.Open` and `newApp` gives `app.Manage` the pool first, then the app's migrations and the modules it uses (the job queue, with `-auth` the session and limit stores): at start the pool applies every migration Set the Components brought and prepares every declared statement, then `ListenAndServe` serves until the context of `signal.NotifyContext` in `main` ends and drains for up to 25 seconds. The pool is first, so it closes last.
 
 ## Roles and commands
 
@@ -69,32 +71,32 @@ go run . schema                 # the database schema as JSON
 go run . check                  # is this configuration ready to deploy?
 ```
 
-`openapi` and `schema` are how a tool reads the routes with their wire names and the tables without a running server. `check` reads the settings and the database, changes nothing, and prints a finding on its own line for each thing the development defaults leave undone (TLS to the database, `APP_TRUSTED_PROXIES`, with `-auth` the keys, `https` origins, reset and verify pages, `deliverReset` and `deliverVerification`), naming the setting and the flag; it exits 1 if there is any. Run it with the production settings before each deploy. [`bites new` in the reference](../reference/tools.md#bites-new) has the contract of each command and its exit codes.
+`openapi` and `schema` are how a tool reads the routes with their wire names and the tables without a running server. `check` reads the settings, builds the app and runs `app.Check`, connects to the database and prepares every declared statement (it applies no migration, so it changes nothing), and prints a finding on its own line for each thing the development defaults leave undone (TLS to the database, `APP_TRUSTED_PROXIES`, with `-auth` the keys, `https` origins, reset and verify pages, `deliverReset` and `deliverVerification`), naming the setting and the flag; it exits 1 if there is any. Run it with the production settings before each deploy. [`bites new` in the reference](../reference/tools.md#bites-new) has the contract of each command and its exit codes.
 
-**A command of your own is an entry of `commands()` in `commands.go`**: a name, a summary and `Run(ctx, d Deps, args []string) error`, which gets the `Deps` of the app (the pool, the queue, `d.Out` to print on) and its own arguments, and reads its settings from `APP_*` variables. `notes-count` is the example, with its test. A name that is a role's or a built-in command's stops the binary at start, naming both.
+**A command of your own is a function in `commands.go`, a `case` in the `switch` of `run` in `cli.go`, and a line of `commands` there for `help`**: the function takes the writer to print on and the pool, which the case opens from the settings in the environment (a command's arguments are its own, so there are no flags). `notes-count` is the example, with its test. A name two cases share does not compile.
 
 ## Background jobs
 
-**The skeleton has a job queue ([`pgjobs`](./background-jobs.md)) and registers no kind, or with `-auth` two: `send-reset` and `send-verification`, which deliver the password reset and the email verification links.** `jobs.go` is where a kind is registered (`registerJobs`) and from where `Deps.Jobs` hands it to a handler, which enqueues with the `DB` of its change so the job exists if and only if the change committed. The queue's tables are migrated with the others. The skill `.agents/skills/add-a-job` has the steps.
+**The skeleton has a job queue ([`pgjobs`](./background-jobs.md)) and registers no kind, or with `-auth` two: `send-reset` and `send-verification`, which deliver the password reset and the email verification links.** `jobs.go` is where a kind is registered (`registerJobs`) and from where `Deps.Jobs` hands it to a handler, which enqueues with the `DB` of its change so the job exists if and only if the change committed. The queue's tables are migrated with the others; `roleApp` in `app.go` manages the queue's Worker in `serve` and `work` and not in `web`. The skill `.agents/skills/add-a-job` has the steps.
 
 ## The routes
 
-**`newApp(Deps)` builds the app; `main` and the tests both call it.** `Deps` is what the app is built from: the `pg.DB` (the pool in `main`, a transaction in a test), the logger, the clock, and with `-auth` the keys, the stores and the function that delivers a reset link. The middleware are `RequestID`, `SecurityHeaders` and a limit of 600 requests a minute per client address; the access log, `/livez` and `/readyz` are options of the app, and the body limit is 64 KiB. `/openapi.json` serves the API document and states `Public()`.
+**`newApp(Deps)` builds the app; `main` and the tests both call it.** `Deps` is what the app is built from: the pool, the job queue, the clock, and with `-auth` the keys and the stores; `newDeps(pool, settings)` is the one place Settings become Deps, for `main` and for the tests alike. The middleware are `RequestID`, `SecurityHeaders` and a limit of 600 requests a minute per client address; the access log, `/livez` and `/readyz` are options of the app, and the body limit is 64 KiB. `/openapi.json` serves the API document and states `Public()`.
 
 Every route states who may call it ([Policies](./policies.md)). Without `-auth` there is no user, so the notes routes are added to `app.Public()`, with a comment where a policy would go; with it, they are added to `app.Require(bites.Authenticated[User]())`.
 
 ## The database and the tests
 
-**The tests need a Postgres server, named by `TEST_DATABASE_URL`, and make their own database on it.** `TestMain` drops and creates `<name>_test` and runs every migration into it, so each run starts as a deploy to an empty database does; each test takes a transaction from `pgtest.Begin` that is rolled back when it ends, so the tests run in parallel and keep nothing ([Using the database](./database.md#testing)). Without the variable, the tests that need Postgres skip and `TestMain` says what to set. Two tests run for the whole app: `TestTheAppRegisters` builds it with no database, so a Registration refusal fails `go test`, and `TestEveryStatementFitsTheDatabase` is `pgtest.Check`, so a misspelled column fails it with its line.
+**The tests need a Postgres server, named by `BITES_PG_URL`, and make a schema of their own on it.** Each test calls `testDeps(t)`, which is `pgtest.Open` (a fresh schema, dropped when the test ends) and `newDeps`; `bitetest.New(t, newApp(d))` then migrates it as a role does at start, so each test starts as a deploy to an empty database does, and the tests run in parallel and keep nothing ([Using the database](./database.md#testing)). Without the variable, the tests that need Postgres skip, saying what to set. Two tests run for the whole app: `TestTheAppRegisters` builds it with no database, so a Registration refusal fails `go test`, and `TestEveryStatementFitsTheDatabase` is `pgtest.Check`, so a misspelled column fails it with its line.
 
 ## Adding a resource
 
 **Copy the shape of the notes, in four steps**, each done when its check passes; the skill `.agents/skills/add-a-resource` holds the same steps for an agent.
 
 1. A migration, the next number, never an edit of one that ran ([Migrating the database](./migrations.md)).
-2. A file with the row type, the types that carry the fields' rules ([Validation](./validation.md)), the statements declared at package level, the struct holding the `pg.DB`, and one Input and one handler per route ([Using the database](./database.md)). `go vet ./...` is clean.
-3. A group in `newApp` with its policy, and a line per route. `TestTheAppRegisters` passes.
-4. A test file with a test per behaviour. `go test ./...` passes with `TEST_DATABASE_URL` set.
+2. A file with the row type, the Inputs with their fields' rules ([Validation](./validation.md)) and a doc comment on each type and field (the API document's description; `go generate ./...` writes them), the statements declared at package level, the struct holding the `pg.DB`, and one Input and one handler per route ([Using the database](./database.md)). `go vet ./...` is clean.
+3. A line per route in `newApp` on the Router that states who may call it. `TestTheAppRegisters` passes.
+4. A test file with a test per behaviour. `go test ./...` passes with `BITES_PG_URL` set.
 
 ## Signing in
 
@@ -103,7 +105,7 @@ Every route states who may call it ([Policies](./policies.md)). Without `-auth` 
 | Route | Who | What it does |
 |---|---|---|
 | `POST /auth/sign-up` | anyone | makes the account, queues the verification link and signs it in; a taken email is a 409 naming `users_email_key` |
-| `POST /auth/sign-in` | anyone | checks the password; a wrong one and an email with no account are the same 401, in the same time; 5 tries a minute per account |
+| `POST /auth/sign-in` | anyone | `Accounts.Attempt` of the [auth module](../reference/auth.md): a wrong password and an email with no account are the same 401, in the same time; 5 tries a minute per email, then a 429 |
 | `POST /auth/password-reset` | anyone | always 202; for an account, queues a job that hands a signed link to `deliverReset` |
 | `POST /auth/password-reset/confirm` | whoever holds the link | sets the new password and ends every session; a used or older link is a 410 |
 | `POST /auth/verify-email/confirm` | whoever holds the link | sets `email_verified_at` if it is NULL and answers 204, the same 204 when used again; a changed link is a 403, an expired one or one for another address a 410 |

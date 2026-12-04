@@ -9,8 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/nevindra/bites/internal/pendingrules"
 )
 
 // newApp runs bites new with args and answers its exit code and what it printed.
@@ -50,7 +48,6 @@ func TestANewApplicationFormatsVetsBuildsAndPassesItsOwnTests(t *testing.T) {
 	if testing.Short() {
 		t.Skip("-short: generating and testing two applications runs the go command for a minute")
 	}
-	pendingrules.Skip(t) // the generated List takes its limit with a default tag
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skip("no go command on PATH")
 	}
@@ -81,7 +78,7 @@ func TestANewApplicationFormatsVetsBuildsAndPassesItsOwnTests(t *testing.T) {
 			}
 			goCmd(t, dir, nil, "vet", "./...")
 			goCmd(t, dir, nil, "build", "./...")
-			out := goCmd(t, dir, []string{"TEST_DATABASE_URL=" + db}, "test", "-count=1", "./...")
+			out := goCmd(t, dir, []string{"BITES_PG_URL=" + db}, "test", "-count=1", "./...")
 			t.Logf("go test in the generated %s:\n%s", v.name, out)
 			checkTheBinary(t, dir, len(v.args) > 0)
 		})
@@ -115,9 +112,9 @@ func TestAGeneratedApplicationFailsItsOwnTestWhenACommentIsEditedWithoutGoGenera
 	if err != nil {
 		t.Fatal(err)
 	}
-	edited := strings.Replace(string(src), "type NoteBody struct {\n", "type NoteBody struct {\n\t// Title is the headline of the note.\n", 1)
+	edited := strings.Replace(string(src), "// Title is the note's headline, 1 to 200 characters.", "// Title is what the note is called, 1 to 200 characters.", 1)
 	if edited == string(src) {
-		t.Fatal("the NoteBody type of notes.go.tmpl changed: update this test to edit one of its fields")
+		t.Fatal("the NoteBody type of notes.go.tmpl changed: update this test to edit the comment of one of its fields")
 	}
 	if err := os.WriteFile(notes, []byte(edited), 0o644); err != nil {
 		t.Fatal(err)
@@ -182,7 +179,7 @@ func checkTheBinary(t *testing.T, dir string, auth bool) {
 	}
 
 	env := []string{"APP_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:1/dev"}
-	want := []string{"database: cannot connect", "APP_TRUSTED_PROXIES (-trusted-proxies): is not set"}
+	want := []string{"database: ", "APP_TRUSTED_PROXIES (-trusted-proxies): is not set"}
 	if auth {
 		env = append(env, "APP_SESSION_KEY="+strings.Repeat("ab", 32), "APP_SIGN_KEY="+strings.Repeat("cd", 32))
 		want = append(want, "APP_ORIGINS (-origins)", "APP_RESET_PAGE (-reset-page)", "APP_VERIFY_PAGE (-verify-page)", "deliverReset (jobs.go)", "deliverVerification (jobs.go)")

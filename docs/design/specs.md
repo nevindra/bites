@@ -29,7 +29,7 @@ go run ./cmd/mutate <rule>      each planted bug brought back into the code: its
 4. **The code is checked against the spec.** Conformance drives the real code through each planted run and through seeded orders, records the spec's variables from the code's own state, and checks the recording with `everystate conform`; steps inside a SQL statement are played with a transaction the test holds open. Each plant has a mutation of the code whose test must fail, run by `go run ./cmd/mutate`.
 5. **A spec moves with its code.** A change to a function its `Sources` names, with nothing changed in its folder, fails the tests until the spec is read again and `Last verified` moves.
 6. **The specs are a module of their own**, so the core stays standard-library-only and no module's `go.mod` gains a requirement for its tests. The checker is pinned in `specs/package.json`.
-7. **An application puts a bites module into its own model through what the module exports**: for `pgjobs`, `Work` on a goroutine per run, a handler held on a channel, the test's clock past the lease, and a `Client` with no kinds as the rescue ([Background jobs](../guide/background-jobs.md)).
+7. **An application puts a bites module into its own model through what the module exports**: for `pgjobs`, `Work` on a goroutine per run, a handler held on a channel, the test's clock past the lease, and a second `Queue` on the table with no kinds as the rescue ([Background jobs](../guide/background-jobs.md)).
 
 ## Decisions
 

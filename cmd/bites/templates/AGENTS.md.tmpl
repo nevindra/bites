@@ -6,30 +6,30 @@ An HTTP/JSON API in Go 1.27 on [bites](https://github.com/nevindra/bites), a fra
 
 ```sh
 docker compose up -d                       # Postgres on localhost:5432
-export TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres
-go test ./...                              # the tests make a database [[.DBName]]_test of their own, from the migrations
+export BITES_PG_URL=postgres://postgres:postgres@localhost:5432/postgres
+go test ./...                              # each test makes a schema of its own in that database, from the migrations, and drops it
 go vet ./...
 APP_DATABASE_URL=postgres://postgres:postgres@localhost:5432/[[.DBName]] [[if .Auth]]APP_SESSION_KEY=$(openssl rand -hex 32) APP_SIGN_KEY=$(openssl rand -hex 32) [[end]]go run .
 ```
 
-The migrations run when a role starts, before it serves: there is no separate migrate command. Without `TEST_DATABASE_URL` the tests that need Postgres skip, saying so; a change is done when `go vet ./...` is clean and `go test ./...` passes **with** the database.
+The migrations run when a role starts, before it serves: there is no separate migrate command. Without `BITES_PG_URL` the tests that need Postgres skip, saying so; a change is done when `go vet ./...` is clean and `go test ./...` passes **with** the database.
 
 ## Layout
 
 | File | What it holds |
 |---|---|
-| `main.go` | `Settings` (read by `config.Load` from `APP_*` variables and flags), the migrations, and `main` |
-| `cli.go` | the first argument: the roles (`serve`, `web`, `work`) and the built-in commands; the pool, the stores, the Components given to `app.Manage`, `app.ListenAndServe` |
-| `check.go` | the `check` command: one method per check, one line each in `checks()` |
-| `jobs.go` | the job queue (`pgjobs`): `registerJobs` lists the kinds, `background` the Components that run them |
-| `commands.go` | the application's own commands, one `Command` each |
-| `app.go` | `Deps` and `newApp`: the middleware and **every route, with its policy**, in one function |
+| `main.go` | `Settings` (read by `config.Load` from `APP_*` variables and flags), the migrations, and `main` with its signal |
+| `cli.go` | `run`: the first argument, a `switch` over the roles (`serve`, `web`, `work`) and the commands, and the list `help` prints |
+| `check.go` | the `check` command: the findings of a deploy, one line each in `deployFindings`, and `app.Check` |
+| `jobs.go` | the job queue (`pgjobs`): `registerJobs` lists the kinds |
+| `commands.go` | the application's own commands, one function each |
+| `app.go` | `Deps`, `newDeps` (Settings to Deps), `roleApp` and `newApp`: the middleware and **every route, with its policy**, in one function, and the Components the app manages |
 | `notes.go` | the example resource: its row type, its declared statements, its Inputs and its handlers |
 [[- if .Auth]]
 | `auth.go` | sign-up, sign-in, sign-out (here and everywhere), the email verification, the password reset, the `User` Provider and the `verified` policy |
 [[- end]]
 | `migrations/NNNN_words.sql` | the schema, one numbered file per change |
-| `*_test.go` | one test file beside each file it tests; `main_test.go` holds `TestMain`, `testDB` and the checks of the whole app; `cli_test.go` holds the tests of the roles and the built-in commands |
+| `*_test.go` | one test file beside each file it tests; `main_test.go` holds `testDeps` and the checks of the whole app; `cli_test.go` holds the tests of the roles and the built-in commands |
 
 One resource is one file and its test. When a resource grows past a file, it moves to `internal/<name>/` as a package with the same parts.
 
@@ -41,14 +41,14 @@ The binary's first argument says what it runs: `go run . <command> [-setting val
 |---|---|
 | `serve` | HTTP and the background work (the job queue and its schedules) in one process: development and small deployments |
 | `web` | HTTP only: handlers enqueue jobs, none is run here |
-| `work` | the job queue and its schedules only, with no route of the app; it still listens (`APP_LISTEN`), so `/livez` and `/readyz` answer the orchestrator[[if .Auth]]; the sweeps of the session and limit stores run on every role[[end]] |
+| `work` | the job queue and its schedules only, with no route of the app; it still listens (`APP_LISTEN`), so `/livez` and `/readyz` answer the orchestrator[[if .Auth]]; the sweeps of the session and limit stores run on every role[[end]] (`roleApp` in `app.go`) |
 | `openapi` | prints the API document as JSON on stdout, exit 0. It needs no settings and no database: this is how a tool reads the routes and their wire names |
 | `schema` | reads the settings, connects, and prints the database schema as JSON on stdout: `tables`, each with `columns` (`name`, `type`, `nullable`, `default`), `primary_key`, `unique`, `foreign_keys`, `indexes` and `checks`. It migrates nothing |
-| `check` | the deployment readiness check: one finding per line, naming the setting (`APP_TRUSTED_PROXIES (-trusted-proxies): ...`) and what to change; exit 1 if there is any, otherwise a `ready` line and exit 0. It never changes the database. It reports what the development defaults leave undone: TLS to the database, `TrustedProxies`[[if .Auth]], the keys, `https` origins, reset and verify pages, and `deliverReset` and `deliverVerification` still logging[[end]]; run it against the production settings before a deploy |
+| `check` | the deployment readiness check: one finding per line, naming the setting (`APP_TRUSTED_PROXIES (-trusted-proxies): ...`) and what to change; exit 1 if there is any, otherwise a `ready` line and exit 0. It builds the app and runs `app.Check`, connects and prepares every declared statement, and never changes the database. It reports what the development defaults leave undone: TLS to the database, `TrustedProxies`[[if .Auth]], the keys, `https` origins, reset and verify pages, and `deliverReset` and `deliverVerification` still logging[[end]]; run it against the production settings before a deploy |
 | `help` | lists the commands; an unknown command prints the list on stderr and exits 2 |
 | `notes-count` | the example command of the app (`commands.go`) |
 
-A command of the app is an entry of `commands()` in `commands.go`: `{Name, Summary, Run func(ctx, d Deps, args []string) error}`. It gets the `Deps` of the app with the pool, prints on `d.Out`, reads its settings from `APP_*` variables only (its arguments are its own) and does not migrate. A name that a role or a built-in command has stops the binary at start, naming both. Each command has a test beside it, as `commands_test.go` shows.
+A command of the app is a function in `commands.go` (`notesCount(ctx, out, db)`), a `case` in the `switch` of `run` in `cli.go` that opens the pool and calls it, and a line in `commands` there so `help` lists it. It prints on the writer it is given, reads its settings from `APP_*` variables only (its arguments are its own) and does not migrate. A name that two cases share does not compile. Each command has a test beside it, as `commands_test.go` shows.
 
 ## Background work
 
@@ -58,24 +58,24 @@ A job is the work a request starts but does not wait for, or a task on a schedul
 
 Each rule is held by the framework, by a test or by the start of the app; the message that refuses a change says what to do instead, so read it and do that.
 
-1. **One Input struct per handler.** A handler is `func(ctx context.Context, in X) (T, error)`, and `X` says where each field comes from: a `path`, `query`, `header` or `cookie` tag, a field named `Body` (JSON) or `Form`, or a provided type such as [[if .Auth]]`User`[[else]]a `User`[[end]]. A field's rules are its tags, in go-playground's words: `validate:"min=1,max=200"`, `validate:"email"`, `validate:"oneof=draft sent"`, `pattern:"^[a-z]+$"`, `example:"Ada"`; rules across fields are a `Validate() error` method. A plain field is required; `bites.Opt[T]` may be absent.
-2. **The answer is the return value.** Return the value, a wrapper (`bites.Created[Row]{Body: row, Location: h.show.URL(GetRow{ID: row.ID})}` for a 201 whose `Location` is built from the route that shows the row, `bites.NoContent`, `bites.OK` with `Cookies` or an `ETag`), or an error: `bites.NotFound`, `bites.Forbidden`, `bites.Conflict`, `bites.InvalidAt("body.title", "...")`. A `pg` error is already the right answer: no row is a 404, a unique violation a 409, a foreign key a 422. Any other error is a 500 whose text goes to the log, never to the client.
-3. **Every route states who may call it**: it is added to a Router from `app.Public()` or `app.Require(bites.Allow(fn))` in `newApp`; the App has no route methods, so a route that states neither does not compile.[[if .Auth]] A route for a signed-in user goes on `app.Require(bites.Authenticated[User]())`; a check that needs the row (only the author may edit) is in the handler, which answers 404 for a row that is not the caller's, as `notes.go` does.[[end]]
+1. **One Input struct per handler.** A handler is `func(ctx context.Context, in X) (T, error)`, and `X` says where each field comes from: a `path`, `query`, `header` or `cookie` tag, a field named `Body` (JSON) or `Form`, or a provided type such as [[if .Auth]]`User`[[else]]a `User`[[end]]. A field's rules are its tags, in go-playground's words: `validate:"min=1,max=200"`, `validate:"email"`, `validate:"oneof=draft sent"`, `pattern:"^[a-z]+$"`, `example:"Ada"`; rules across fields are a `Validate() error` method. A plain field is required; `bites.Opt[T]` may be absent. **The doc comment of a type or a field is its description in the API document**: write one for each, and run `go generate ./...` after editing one (it rewrites `bites_descriptions_gen.go`; `TestTheGeneratedDescriptionsAreUpToDate` fails when it is stale).
+2. **The answer is the return value.** Return the value, a wrapper (`bites.Created[Row]{Body: row, Location: h.show.URL(RowID{ID: row.ID})}` for a 201 whose `Location` is built from the route that shows the row, `bites.NoContent`, `bites.OK` with `Cookies` or an `ETag`), or an error: `bites.NotFound`, `bites.Forbidden`, `bites.Conflict`, `bites.InvalidAt("body.title", "...")`. A `pg` error is already the right answer: no row is a 404, a unique violation a 409, a foreign key a 422. Any other error is a 500 whose text goes to the log, never to the client.
+3. **Every route states who may call it**: it is added to a Router from `app.Public()` or `app.Require(policy)` in `newApp` (`bites.Allow(fn)` makes a policy of `func(ctx, D) error`, and `D` is what the policy needs, such as a `User`); the App has no route methods, so a route that states neither does not compile.[[if .Auth]] A route for a signed-in user goes on `app.Require(bites.Authenticated[User]())`; a check that needs the row (only the author may edit) is in the handler, which answers 404 for a row that is not the caller's, as `notes.go` does.[[end]]
 4. **SQL is declared at package level** with `pg.NewQuery[T]`, `pg.NewStatement`, `pg.NewTable[T]`, `pg.NewFeed[T]` or `pg.NewPage[T]`, and its text is fixed: a varying filter is in the SQL (`$2::text IS NULL OR status = $2`). The pool prepares every declaration at start, and `pgtest.Check` in `TestEveryStatementFitsTheDatabase` in the tests, so a misspelled column fails with its line. Statements that must happen together run in `pg.Tx`.
-5. **The schema changes by a new migration file**, the next number: a file that has run is never edited (the app refuses to start on a changed one).
+5. **The schema changes by a new migration file**, the next number: a file that has run is never edited (the app refuses to start on a changed one). `app.Manage` applies them at the start of every role.
 6. **A Registration refusal is an error of `app.Check`**, which serving calls first: every mistake at once, each naming the route, the field and the file and line, with what to change. `TestTheAppRegisters` runs Check, so `go test` shows them first.
 7. **Settings are fields of `Settings`**, each with an `env` tag (`APP_<NAME>`), a `flag` tag when it may be given on the command line, and a `default` tag when it has one; a password or a URL with a password is a `bites.Secret` and a key is a `bites.Key`, printed as `[secret]` and `[key]`, and neither has a flag. A setting that is missing or wrong, and a misspelled flag, stop the start with one message that lists them all.
 8. **Every value a handler receives is its own**: keep it, send it to a goroutine. Work that outlives the request takes `context.WithoutCancel(ctx)`, since the request's context ends with it.
-9. **A test is named as a sentence about behaviour** (`TestANoteWithAnEmptyTitleIsA400NamingTheField`), runs through `bitetest.New` on `newApp`, and gets a transaction of its own from `testDB(t)`, rolled back at its end, so it calls `t.Parallel()`.
+9. **A test is named as a sentence about behaviour** (`TestANoteWithAnEmptyTitleIsA400NamingTheField`), runs through `bitetest.New` on `newApp(testDeps(t))`, and has a schema of its own in the test database (`pgtest.Open`), dropped at its end, so it calls `t.Parallel()`.
 
 ## Adding a resource
 
-The skill `.agents/skills/add-a-resource` has the steps. In short: a migration, a file with the row type, the declared statements and the handlers, its routes with their policy in `newApp`, and a test file; done when `go test ./...` passes with `TEST_DATABASE_URL` set.
+The skill `.agents/skills/add-a-resource` has the steps. In short: a migration, a file with the row type, the declared statements and the handlers, its routes with their policy in `newApp`, and a test file; done when `go test ./...` passes with `BITES_PG_URL` set.
 [[- if .Auth]]
 
 ## Signing in
 
-`auth.go` is the application's code, changed like any other file. A session is a cookie (`__Host-session`) for 30 days from its last use, kept in Postgres by `pgsession`, so a sign-out ends it at once; `CSRF` refuses the cookie from any origin not in `APP_ORIGINS`. Sign-in has 5 tries a minute per account and 20 a minute per client address, kept in Postgres for every instance.
+`auth.go` is the application's code, changed like any other file. A session is a cookie (`__Host-session`) for 30 days from its last use, kept in Postgres by `pgsession`, so a sign-out ends it at once; `CSRF` refuses the cookie from any origin not in `APP_ORIGINS`. `Attempt` of the `auth` module checks a sign-in: 5 tries a minute per email (a 429 after that), one 401 for a wrong password and for an email with no account, and a stronger hash stored when the old one is weak; the route adds 20 a minute per client address. Both limits are kept in Postgres for every instance.
 
 - **The reset link is logged, not sent**: replace `deliverReset` in `jobs.go` with your mail provider (bites sends no mail); the `send-reset` job calls it, so a failed mail is tried again, and `check` reports the placeholder until you delete the line that marks it. The link opens `APP_RESET_PAGE` with a signed query; that page posts `{"password": ...}` to `/auth/password-reset/confirm` with the same query. It works for 30 minutes and dies when the password changes.
 - **The verification link is logged, not sent**: replace `deliverVerification` in `jobs.go` with your mail provider, as for the reset; the `send-verification` job calls it, and `check` reports the placeholder. Sign-up queues the job in the transaction of the insert. The link opens `APP_VERIFY_PAGE` with a signed query; that page posts it, with no body, to `POST /auth/verify-email/confirm` (204, and the same 204 when used again). It works for 48 hours and is signed for that path only, so a reset link verifies nothing and the reverse. `POST /auth/verify-email` (signed in, 5 a minute, always 202) queues a new link while the email is not verified. `User.EmailVerified` (`email_verified` on the wire) is for a banner. Changing a user's email is not written: when you add it, set `email_verified_at` to NULL, queue a new link, and the stamp of the old one stops it working.
@@ -94,7 +94,7 @@ The version in `go.mod` is the one to read, not the latest one on the web:
 
 ```sh
 go doc github.com/nevindra/bites                # every name of the core; go doc github.com/nevindra/bites.Router.Get for one
-go doc github.com/nevindra/bites/modules/pg     # and modules/config, modules/pgmigrate[[if .Auth]], modules/password, modules/pgsession[[end]]
+go doc github.com/nevindra/bites/modules/pg     # and modules/config, modules/pgjobs[[if .Auth]], modules/auth, modules/pgsession[[end]]
 ls "$(go list -m -f '{{.Dir}}' github.com/nevindra/bites)/docs/guide"   # the guides: one task each
 ```
 

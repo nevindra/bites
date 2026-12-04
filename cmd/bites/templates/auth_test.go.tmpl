@@ -8,22 +8,27 @@ import (
 
 	"[[.Core]]"
 	"[[.Core]]/bitetest"
+	"[[.Core]]/modules/auth"
 )
 
-// startAuth serves the app on a transaction of the test's own, with a clock the test moves, and
-// answers a client of it and the links the app delivered.
+// adaEmail is the address of the user of most tests: each test has a database of its own, so none
+// shares an account with another.
+const adaEmail = "ada@example.com"
+
+// startAuth serves the app on a database of the test's own, with a clock the test moves, and
+// answers a client of it and the links the app queued.
 func startAuth(t *testing.T) (*bitetest.Client, *outbox, *bitetest.Clock) {
 	t.Helper()
-	clock := bitetest.NewClock()
-	deps, box := testDeps(t, testDB(t), clock)
-	return bitetest.New(t, newApp(deps)), box, clock
+	d := testDeps(t)
+	d.Clock = bitetest.NewClock()
+	return bitetest.New(t, newApp(d)), &outbox{db: d.DB}, d.Clock.(*bitetest.Clock)
 }
 
 // signUp makes the account of email with password and answers the client signed in to it, which keeps the session cookie.
 func signUp(t *testing.T, srv *bitetest.Client, email, password string) *bitetest.Client {
 	t.Helper()
 	b := srv.Fresh()
-	if r := b.Post("/auth/sign-up", Credentials{Email: Email(email), Password: Password(password)}); r.Status != 201 {
+	if r := b.Post("/auth/sign-up", Credentials{Email: auth.Email(email), Password: password}); r.Status != 201 {
 		t.Fatalf("sign-up: %d %s", r.Status, r.Text())
 	}
 	return b
@@ -32,12 +37,12 @@ func signUp(t *testing.T, srv *bitetest.Client, email, password string) *bitetes
 func TestSigningUpSignsInAndMeAnswersTheUser(t *testing.T) {
 	t.Parallel()
 	srv, _, _ := startAuth(t)
-	b := signUp(t, srv, emailOf(t), "a long password")
+	b := signUp(t, srv, adaEmail, "a long password")
 	if !hasSession(b) {
 		t.Fatal("sign-up set no session cookie")
 	}
 	r := b.Get("/auth/me")
-	if got := bitetest.JSON[User](r); r.Status != 200 || got.Email != emailOf(t) {
+	if got := bitetest.JSON[User](r); r.Status != 200 || got.Email != adaEmail {
 		t.Fatalf("me: %d %s", r.Status, r.Text())
 	}
 	if strings.Contains(r.Text(), "argon2") {
@@ -47,12 +52,12 @@ func TestSigningUpSignsInAndMeAnswersTheUser(t *testing.T) {
 
 func TestAClientActingAsAUserReachesMeWithNoSignIn(t *testing.T) {
 	t.Parallel()
-	clock := bitetest.NewClock()
-	deps, _ := testDeps(t, testDB(t), clock)
-	srv := bitetest.New(t, newApp(deps))
-	b := actingAs(t, srv, deps, emailOf(t))
+	d, clock := testDeps(t), bitetest.NewClock()
+	d.Clock = clock
+	srv := bitetest.New(t, newApp(d))
+	b := actingAs(t, srv, d, adaEmail)
 	r := b.Get("/auth/me")
-	if got := bitetest.JSON[User](r); r.Status != 200 || got.Email != emailOf(t) {
+	if got := bitetest.JSON[User](r); r.Status != 200 || got.Email != adaEmail {
 		t.Fatalf("me: %d %s", r.Status, r.Text())
 	}
 	clock.Advance(31 * 24 * time.Hour) // past the session's 30 days
@@ -64,8 +69,8 @@ func TestAClientActingAsAUserReachesMeWithNoSignIn(t *testing.T) {
 func TestAnEmailThatHasAnAccountIsA409NamingTheConstraintWhateverItsCase(t *testing.T) {
 	t.Parallel()
 	srv, _, _ := startAuth(t)
-	signUp(t, srv, emailOf(t), "a long password")
-	r := srv.Fresh().Post("/auth/sign-up", Credentials{Email: Email(strings.ToUpper(emailOf(t))), Password: "another password"})
+	signUp(t, srv, adaEmail, "a long password")
+	r := srv.Fresh().Post("/auth/sign-up", Credentials{Email: auth.Email(strings.ToUpper(adaEmail)), Password: "another password"})
 	if r.Status != 409 || !strings.Contains(r.Text(), "users_email_key") {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
@@ -74,9 +79,9 @@ func TestAnEmailThatHasAnAccountIsA409NamingTheConstraintWhateverItsCase(t *test
 func TestSigningInWithTheRightPasswordStartsASession(t *testing.T) {
 	t.Parallel()
 	srv, _, _ := startAuth(t)
-	signUp(t, srv, emailOf(t), "a long password")
+	signUp(t, srv, adaEmail, "a long password")
 	b := srv.Fresh()
-	if r := b.Post("/auth/sign-in", Credentials{Email: Email(emailOf(t)), Password: "a long password"}); r.Status != 200 {
+	if r := b.Post("/auth/sign-in", Credentials{Email: auth.Email(adaEmail), Password: "a long password"}); r.Status != 200 {
 		t.Fatalf("sign-in: %d %s", r.Status, r.Text())
 	}
 	if r := b.Get("/auth/me"); r.Status != 200 {
@@ -87,13 +92,13 @@ func TestSigningInWithTheRightPasswordStartsASession(t *testing.T) {
 func TestAnEmailWithNoAccountGetsTheSame401AsAWrongPasswordAndTakesAsLong(t *testing.T) {
 	t.Parallel()
 	srv, _, _ := startAuth(t)
-	signUp(t, srv, emailOf(t), "a long password")
+	signUp(t, srv, adaEmail, "a long password")
 
 	start := time.Now()
-	wrong := srv.Fresh().Post("/auth/sign-in", Credentials{Email: Email(emailOf(t)), Password: "not the password"})
+	wrong := srv.Fresh().Post("/auth/sign-in", Credentials{Email: auth.Email(adaEmail), Password: "not the password"})
 	wrongTook := time.Since(start)
 	start = time.Now()
-	unknown := srv.Fresh().Post("/auth/sign-in", Credentials{Email: Email("nobody." + emailOf(t)), Password: "not the password"})
+	unknown := srv.Fresh().Post("/auth/sign-in", Credentials{Email: auth.Email("nobody." + adaEmail), Password: "not the password"})
 	unknownTook := time.Since(start)
 
 	type problem struct{ Status int; Detail string } // the request_id differs, and nothing else may
@@ -111,11 +116,11 @@ func TestSignInIsLimitedPerAccountWithA429(t *testing.T) {
 	srv, _, _ := startAuth(t)
 	b := srv.Fresh()
 	for i := range 5 {
-		if r := b.Post("/auth/sign-in", Credentials{Email: Email(emailOf(t)), Password: "guess number one"}); r.Status != 401 {
+		if r := b.Post("/auth/sign-in", Credentials{Email: auth.Email(adaEmail), Password: "guess number one"}); r.Status != 401 {
 			t.Fatalf("try %d: %d %s", i+1, r.Status, r.Text())
 		}
 	}
-	r := b.Post("/auth/sign-in", Credentials{Email: Email(emailOf(t)), Password: "guess number six"})
+	r := b.Post("/auth/sign-in", Credentials{Email: auth.Email(adaEmail), Password: "guess number six"})
 	if r.Status != 429 || r.Get("Retry-After") == "" {
 		t.Fatalf("the sixth try in a minute: %d %s", r.Status, r.Text())
 	}
@@ -124,7 +129,7 @@ func TestSignInIsLimitedPerAccountWithA429(t *testing.T) {
 func TestSigningOutEndsTheSessionAndACopyOfItsCookieOpensNothing(t *testing.T) {
 	t.Parallel()
 	srv, _, _ := startAuth(t)
-	b := signUp(t, srv, emailOf(t), "a long password")
+	b := signUp(t, srv, adaEmail, "a long password")
 	session, _ := b.Cookie("__Host-session")
 	copied := srv.Fresh().WithHeader("Cookie", session.Name+"="+session.Value)
 	if r := b.Post("/auth/sign-out", nil); r.Status != 204 || hasSession(b) {
@@ -138,9 +143,9 @@ func TestSigningOutEndsTheSessionAndACopyOfItsCookieOpensNothing(t *testing.T) {
 func TestSigningOutEverywhereEndsTheSessionsOfOtherDevices(t *testing.T) {
 	t.Parallel()
 	srv, _, _ := startAuth(t)
-	laptop := signUp(t, srv, emailOf(t), "a long password")
+	laptop := signUp(t, srv, adaEmail, "a long password")
 	phone := srv.Fresh()
-	if r := phone.Post("/auth/sign-in", Credentials{Email: Email(emailOf(t)), Password: "a long password"}); r.Status != 200 {
+	if r := phone.Post("/auth/sign-in", Credentials{Email: auth.Email(adaEmail), Password: "a long password"}); r.Status != 200 {
 		t.Fatalf("sign-in: %d %s", r.Status, r.Text())
 	}
 	r := laptop.Post("/auth/sign-out-everywhere", nil)
@@ -155,15 +160,15 @@ func TestSigningOutEverywhereEndsTheSessionsOfOtherDevices(t *testing.T) {
 func TestAResetIsA202WhetherTheEmailHasAnAccountOrNot(t *testing.T) {
 	t.Parallel()
 	srv, box, _ := startAuth(t)
-	signUp(t, srv, emailOf(t), "a long password")
+	signUp(t, srv, adaEmail, "a long password")
 	b := srv.Fresh()
-	known := b.Post("/auth/password-reset", map[string]string{"email": emailOf(t)})
-	unknown := b.Post("/auth/password-reset", map[string]string{"email": "nobody." + emailOf(t)})
+	known := b.Post("/auth/password-reset", map[string]string{"email": adaEmail})
+	unknown := b.Post("/auth/password-reset", map[string]string{"email": "nobody." + adaEmail})
 	if known.Status != 202 || unknown.Status != 202 || known.Text() != unknown.Text() {
 		t.Fatalf("known: %d %s\nunknown: %d %s", known.Status, known.Text(), unknown.Status, unknown.Text())
 	}
-	box.last(t, emailOf(t))
-	if box.count(t, "nobody."+emailOf(t)) != 0 {
+	box.last(t, adaEmail)
+	if box.count(t, "nobody."+adaEmail) != 0 {
 		t.Fatal("a link was queued for an email with no account")
 	}
 }
@@ -171,21 +176,21 @@ func TestAResetIsA202WhetherTheEmailHasAnAccountOrNot(t *testing.T) {
 func TestAResetLinkSetsTheNewPasswordAndEndsEverySession(t *testing.T) {
 	t.Parallel()
 	srv, box, _ := startAuth(t)
-	signedIn := signUp(t, srv, emailOf(t), "the old password")
+	signedIn := signUp(t, srv, adaEmail, "the old password")
 	b := srv.Fresh()
-	b.Post("/auth/password-reset", map[string]string{"email": emailOf(t)})
+	b.Post("/auth/password-reset", map[string]string{"email": adaEmail})
 
-	r := b.Post("/auth/password-reset/confirm?"+box.last(t, emailOf(t)), map[string]string{"password": "the new password"})
+	r := b.Post("/auth/password-reset/confirm?"+box.last(t, adaEmail), map[string]string{"password": "the new password"})
 	if r.Status != 204 {
 		t.Fatalf("confirm: %d %s", r.Status, r.Text())
 	}
 	if r := signedIn.Get("/auth/me"); r.Status != 401 {
 		t.Fatalf("a session from before the reset: %d %s", r.Status, r.Text())
 	}
-	if r := b.Post("/auth/sign-in", Credentials{Email: Email(emailOf(t)), Password: "the old password"}); r.Status != 401 {
+	if r := b.Post("/auth/sign-in", Credentials{Email: auth.Email(adaEmail), Password: "the old password"}); r.Status != 401 {
 		t.Fatalf("the old password: %d %s", r.Status, r.Text())
 	}
-	if r := b.Post("/auth/sign-in", Credentials{Email: Email(emailOf(t)), Password: "the new password"}); r.Status != 200 {
+	if r := b.Post("/auth/sign-in", Credentials{Email: auth.Email(adaEmail), Password: "the new password"}); r.Status != 200 {
 		t.Fatalf("the new password: %d %s", r.Status, r.Text())
 	}
 }
@@ -193,12 +198,12 @@ func TestAResetLinkSetsTheNewPasswordAndEndsEverySession(t *testing.T) {
 func TestAResetLinkUsedAfterThePasswordChangedIsA410(t *testing.T) {
 	t.Parallel()
 	srv, box, _ := startAuth(t)
-	signUp(t, srv, emailOf(t), "the old password")
+	signUp(t, srv, adaEmail, "the old password")
 	b := srv.Fresh()
-	b.Post("/auth/password-reset", map[string]string{"email": emailOf(t)})
-	first := box.last(t, emailOf(t))
-	b.Post("/auth/password-reset", map[string]string{"email": emailOf(t)})
-	second := box.last(t, emailOf(t))
+	b.Post("/auth/password-reset", map[string]string{"email": adaEmail})
+	first := box.last(t, adaEmail)
+	b.Post("/auth/password-reset", map[string]string{"email": adaEmail})
+	second := box.last(t, adaEmail)
 
 	if r := b.Post("/auth/password-reset/confirm?"+second, map[string]string{"password": "the new password"}); r.Status != 204 {
 		t.Fatalf("the second link: %d %s", r.Status, r.Text())
@@ -213,10 +218,10 @@ func TestAResetLinkUsedAfterThePasswordChangedIsA410(t *testing.T) {
 func TestAResetLinkIsRefusedWhenChangedOrExpired(t *testing.T) {
 	t.Parallel()
 	srv, box, clock := startAuth(t)
-	signUp(t, srv, emailOf(t), "the old password")
+	signUp(t, srv, adaEmail, "the old password")
 	b := srv.Fresh()
-	b.Post("/auth/password-reset", map[string]string{"email": emailOf(t)})
-	query := box.last(t, emailOf(t))
+	b.Post("/auth/password-reset", map[string]string{"email": adaEmail})
+	query := box.last(t, adaEmail)
 
 	changed := strings.Replace(query, "user=", "user=1", 1)
 	if r := b.Post("/auth/password-reset/confirm?"+changed, map[string]string{"password": "the new password"}); r.Status != 403 {
@@ -231,8 +236,8 @@ func TestAResetLinkIsRefusedWhenChangedOrExpired(t *testing.T) {
 func TestSigningUpQueuesAVerificationLinkAndTheUserIsNotVerifiedYet(t *testing.T) {
 	t.Parallel()
 	srv, box, _ := startAuth(t)
-	b := signUp(t, srv, emailOf(t), "a long password")
-	if n := box.verifications(t, emailOf(t)); n != 1 {
+	b := signUp(t, srv, adaEmail, "a long password")
+	if n := box.verifications(t, adaEmail); n != 1 {
 		t.Fatalf("%d verification links were queued by the sign-up, want 1", n)
 	}
 	r := b.Get("/auth/me")
@@ -244,9 +249,9 @@ func TestSigningUpQueuesAVerificationLinkAndTheUserIsNotVerifiedYet(t *testing.T
 func TestAnEmailThatHasAnAccountQueuesNoVerificationLinkForTheRefusedSignUp(t *testing.T) {
 	t.Parallel()
 	srv, box, _ := startAuth(t)
-	signUp(t, srv, emailOf(t), "a long password")
-	srv.Fresh().Post("/auth/sign-up", Credentials{Email: Email(emailOf(t)), Password: "another password"})
-	if n := box.verifications(t, emailOf(t)); n != 1 {
+	signUp(t, srv, adaEmail, "a long password")
+	srv.Fresh().Post("/auth/sign-up", Credentials{Email: auth.Email(adaEmail), Password: "another password"})
+	if n := box.verifications(t, adaEmail); n != 1 {
 		t.Fatalf("%d verification links for one account, want 1", n)
 	}
 }
@@ -254,8 +259,8 @@ func TestAnEmailThatHasAnAccountQueuesNoVerificationLinkForTheRefusedSignUp(t *t
 func TestAVerificationLinkVerifiesTheEmailAndUsingItAgainIsTheSame204(t *testing.T) {
 	t.Parallel()
 	srv, box, _ := startAuth(t)
-	b := signUp(t, srv, emailOf(t), "a long password")
-	query := box.lastVerification(t, emailOf(t))
+	b := signUp(t, srv, adaEmail, "a long password")
+	query := box.lastVerification(t, adaEmail)
 	// The page of the front end posts the query with no session, as a link opened on a phone does.
 	for i := range 2 {
 		if r := srv.Fresh().Post("/auth/verify-email/confirm?"+query, nil); r.Status != 204 {
@@ -271,17 +276,17 @@ func TestAVerificationLinkVerifiesTheEmailAndUsingItAgainIsTheSame204(t *testing
 func TestAResetLinkDoesNotVerifyAndAVerificationLinkDoesNotReset(t *testing.T) {
 	t.Parallel()
 	srv, box, _ := startAuth(t)
-	signUp(t, srv, emailOf(t), "the old password")
+	signUp(t, srv, adaEmail, "the old password")
 	b := srv.Fresh()
-	b.Post("/auth/password-reset", map[string]string{"email": emailOf(t)})
+	b.Post("/auth/password-reset", map[string]string{"email": adaEmail})
 
-	if r := b.Post("/auth/verify-email/confirm?"+box.last(t, emailOf(t)), nil); r.Status != 403 {
+	if r := b.Post("/auth/verify-email/confirm?"+box.last(t, adaEmail), nil); r.Status != 403 {
 		t.Errorf("a reset link used to verify: %d %s", r.Status, r.Text())
 	}
-	if r := b.Post("/auth/password-reset/confirm?"+box.lastVerification(t, emailOf(t)), map[string]string{"password": "an attacker's password"}); r.Status != 403 {
+	if r := b.Post("/auth/password-reset/confirm?"+box.lastVerification(t, adaEmail), map[string]string{"password": "an attacker's password"}); r.Status != 403 {
 		t.Errorf("a verification link used to reset: %d %s", r.Status, r.Text())
 	}
-	if r := b.Post("/auth/sign-in", Credentials{Email: Email(emailOf(t)), Password: "the old password"}); r.Status != 200 {
+	if r := b.Post("/auth/sign-in", Credentials{Email: auth.Email(adaEmail), Password: "the old password"}); r.Status != 200 {
 		t.Errorf("the password after the refused reset: %d %s", r.Status, r.Text())
 	}
 	if r := b.Get("/auth/me"); bitetest.JSON[User](r).EmailVerified {
@@ -292,9 +297,9 @@ func TestAResetLinkDoesNotVerifyAndAVerificationLinkDoesNotReset(t *testing.T) {
 func TestAVerificationLinkIsRefusedWhenChangedOrExpired(t *testing.T) {
 	t.Parallel()
 	srv, box, clock := startAuth(t)
-	signUp(t, srv, emailOf(t), "a long password")
+	signUp(t, srv, adaEmail, "a long password")
 	b := srv.Fresh()
-	query := box.lastVerification(t, emailOf(t))
+	query := box.lastVerification(t, adaEmail)
 
 	changed := strings.Replace(query, "user=", "user=1", 1)
 	if r := b.Post("/auth/verify-email/confirm?"+changed, nil); r.Status != 403 {
@@ -309,16 +314,16 @@ func TestAVerificationLinkIsRefusedWhenChangedOrExpired(t *testing.T) {
 func TestAskingAgainQueuesANewLinkUntilTheEmailIsVerifiedAndThenNone(t *testing.T) {
 	t.Parallel()
 	srv, box, _ := startAuth(t)
-	b := signUp(t, srv, emailOf(t), "a long password")
+	b := signUp(t, srv, adaEmail, "a long password")
 
-	first, second := box.lastVerification(t, emailOf(t)), ""
+	first, second := box.lastVerification(t, adaEmail), ""
 	if r := b.Post("/auth/verify-email", nil); r.Status != 202 {
 		t.Fatalf("resend: %d %s", r.Status, r.Text())
 	}
-	if n := box.verifications(t, emailOf(t)); n != 2 {
+	if n := box.verifications(t, adaEmail); n != 2 {
 		t.Fatalf("%d links after asking again, want 2", n)
 	}
-	second = box.lastVerification(t, emailOf(t))
+	second = box.lastVerification(t, adaEmail)
 	if r := srv.Fresh().Post("/auth/verify-email/confirm?"+second, nil); r.Status != 204 {
 		t.Fatalf("confirm: %d %s (the first link was %s)", r.Status, r.Text(), first)
 	}
@@ -326,7 +331,7 @@ func TestAskingAgainQueuesANewLinkUntilTheEmailIsVerifiedAndThenNone(t *testing.
 	if r := b.Post("/auth/verify-email", nil); r.Status != 202 {
 		t.Fatalf("resend when verified: %d %s", r.Status, r.Text())
 	}
-	if n := box.verifications(t, emailOf(t)); n != 2 {
+	if n := box.verifications(t, adaEmail); n != 2 {
 		t.Fatalf("%d links after asking when verified, want still 2", n)
 	}
 }
@@ -337,7 +342,7 @@ func TestAskingForAVerificationLinkNeedsASessionAndIsLimitedPerUserWithA429(t *t
 	if r := srv.Fresh().Post("/auth/verify-email", nil); r.Status != 401 {
 		t.Fatalf("with no session: %d %s", r.Status, r.Text())
 	}
-	b := signUp(t, srv, emailOf(t), "a long password")
+	b := signUp(t, srv, adaEmail, "a long password")
 	for i := range 5 {
 		if r := b.Post("/auth/verify-email", nil); r.Status != 202 {
 			t.Fatalf("ask %d: %d %s", i+1, r.Status, r.Text())
@@ -350,12 +355,9 @@ func TestAskingForAVerificationLinkNeedsASessionAndIsLimitedPerUserWithA429(t *t
 
 func TestTheVerifiedPolicyRefusesAnUnverifiedUserWithA403SayingWhatToDoAndLetsAVerifiedOneThrough(t *testing.T) {
 	t.Parallel()
-	clock := bitetest.NewClock()
-	deps, _ := testDeps(t, testDB(t), clock)
-	app := bites.New(appOptions(deps))
-	app.Use(bites.CSRF(bites.CSRFOptions{Origins: deps.Origins}))
-	auth := newAuth(app, deps)
-	app.Provide(auth.User)
+	deps, clock := testDeps(t), bitetest.NewClock()
+	deps.Clock = clock
+	app := newApp(deps)
 	app.Require(bites.Allow(verified)).Get("/needs-verified", func(context.Context, struct{ User User }) (bites.NoContent, error) {
 		return bites.NoContent{}, nil
 	})
@@ -364,12 +366,12 @@ func TestTheVerifiedPolicyRefusesAnUnverifiedUserWithA403SayingWhatToDoAndLetsAV
 	if r := srv.Fresh().Get("/needs-verified"); r.Status != 401 {
 		t.Fatalf("with no session: %d %s", r.Status, r.Text())
 	}
-	b := actingAs(t, srv, deps, emailOf(t))
+	b := actingAs(t, srv, deps, adaEmail)
 	r := b.Get("/needs-verified")
 	if r.Status != 403 || !strings.Contains(r.Text(), "POST /auth/verify-email") {
 		t.Fatalf("an unverified user: %d %s", r.Status, r.Text())
 	}
-	acct, err := accountByEmail.One(context.Background(), deps.DB, emailOf(t))
+	acct, err := accountByEmail.One(context.Background(), deps.DB, adaEmail)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -74,13 +74,15 @@ func (n *Networks) UnmarshalText(text []byte) error {
 //go:embed migrations/*.sql
 var files embed.FS
 
-// migrations is the app's set of migrations, a Component the app applies at start: a new table or
-// column is a new file, never an edit of one that has run.
+// migrations is the app's set of migrations, a Component the app applies at start, in every role: a
+// new table or column is a new file, never an edit of one that has run.
 var migrations = migrate.FS("[[.DBName]]", files, "migrations")
 
+// main is the whole of the process: the signal that ends ctx, and run (cli.go), whose exit code is
+// 0, 1 for a command that failed and 2 for a name that is no command.
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	code := newCLI(os.Environ(), os.Stdout, os.Stderr).run(ctx, os.Args[1:])
+	code := run(ctx, os.Args[1:], os.Environ(), os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)
 }

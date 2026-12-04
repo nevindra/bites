@@ -113,7 +113,7 @@ func (o options) Modules() []string {
 	// pgnotify is pgjobs's own requirement; a -local checkout needs its replace line too.
 	m := []string{"config", "pg", "pgjobs", "pgmigrate", "pgnotify"}
 	if o.Auth {
-		m = append(m, "password", "pgratelimit", "pgsession")
+		m = append(m, "auth", "password", "pgratelimit", "pgsession")
 	}
 	return m
 }
@@ -347,7 +347,7 @@ func report(w io.Writer, o options, written []string) {
 	fmt.Fprintf(w, "  cd %s\n", o.Dir)
 	fmt.Fprintln(w, "  go mod tidy                 # resolves the modules and writes go.sum")
 	fmt.Fprintln(w, "  docker compose up -d        # a Postgres on localhost:5432")
-	fmt.Fprintln(w, "  TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres go test ./...")
+	fmt.Fprintln(w, "  BITES_PG_URL=postgres://postgres:postgres@localhost:5432/postgres go test ./...")
 	if o.Auth {
 		fmt.Fprintln(w, "  export APP_SESSION_KEY=$(openssl rand -hex 32) APP_SIGN_KEY=$(openssl rand -hex 32)")
 	}

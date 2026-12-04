@@ -14,7 +14,7 @@ The overhaul decided 2026-12-03 ([`readable/API.md`](research/api-redesign/reada
 Found while building and not yet fixed, each owned by the wave in brackets:
 
 - **Type-level rule methods are still described as valid** on some guide and reference pages written before 1A refused them, and `providers.md` and `websocket.md` quote the old "is not a section" refusal [5D].
-- **`docs/design/openapi.md` is stale** on the `Example` method and `SendsHeader`, and `docs/guide/openapi.md`, `docs/reference/openapi.md` and `docs/design/docs-tooling.md` still teach a hand-written `Descriptions` method, which `bites-doc` now refuses [5E].
+- **`docs/guide/openapi.md` and `docs/reference/openapi.md` still teach a hand-written `Descriptions` method and the `Example` method**, which `bites-doc` and Registration now refuse; `docs/design/openapi.md` and `docs/design/docs-tooling.md` were rewritten in wave 5 to state the doc comment as the one spelling [5E].
 - **A broker's `GapNotice` has no clock**: it runs on the broker's goroutine through `Subscriber.Gap func()`, with no request and no app, so `readable/realtime` drops `At` from its notice since a broker learns the app only through `Run`'s context and `LocalBroker` and `bitetest.Broker` have none: declined in wave 3 for a timestamp a client told to reload does not read (ADR 0081) [open].
 
 - **`modules/config` imports the core's `internal/wire`** from one file (`corewire.go`), as the plan of the waves asks, against ADR 0070's rule that a module uses only the exported API; it also reads `bites.Invalid`'s unexported fields by reflection. Both end when the core exports its field rules and a way to locate an `Invalid` [5].

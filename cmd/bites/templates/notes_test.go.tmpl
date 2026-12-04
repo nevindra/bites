@@ -8,14 +8,14 @@ import (
 	"[[.Core]]/modules/pg"
 )
 
-// startNotes serves the app on a transaction of the test's own and answers a client of it[[if .Auth]], signed in as a user[[end]].
+// startNotes serves the app on a database of the test's own and answers a client of it[[if .Auth]], signed in as a user[[end]].
 func startNotes(t *testing.T) *bitetest.Client {
 	t.Helper()
+	d := testDeps(t)
 [[- if .Auth]]
-	deps, _ := testDeps(t, testDB(t), nil)
-	return actingAs(t, bitetest.New(t, newApp(deps)), deps, emailOf(t))
+	return actingAs(t, bitetest.New(t, newApp(d)), d, "ada@example.com")
 [[- else]]
-	return bitetest.New(t, newApp(Deps{DB: testDB(t)}))
+	return bitetest.New(t, newApp(d))
 [[- end]]
 }
 
@@ -42,7 +42,7 @@ func TestNotesArePagedNewestFirstWithTheCursorOfTheNextPage(t *testing.T) {
 	t.Parallel()
 	c := startNotes(t)
 	for _, title := range []string{"one", "two", "three"} {
-		c.Post("/notes", NoteBody{Title: Title(title)}).Expect(201)
+		c.Post("/notes", NoteBody{Title: title}).Expect(201)
 	}
 
 	first := bitetest.JSON[pg.FeedPage[Note]](c.Get("/notes?limit=2").Expect(200))
@@ -69,9 +69,9 @@ func TestAListLimitOutOfItsRangeIsA400NamingTheQuery(t *testing.T) {
 
 func TestNotesAreForASignedInUserAndAnotherUsersNoteIsA404(t *testing.T) {
 	t.Parallel()
-	deps, _ := testDeps(t, testDB(t), nil)
-	srv := bitetest.New(t, newApp(deps))
-	ada, bob := actingAs(t, srv, deps, "ada."+emailOf(t)), actingAs(t, srv, deps, "bob."+emailOf(t))
+	d := testDeps(t)
+	srv := bitetest.New(t, newApp(d))
+	ada, bob := actingAs(t, srv, d, "ada@example.com"), actingAs(t, srv, d, "bob@example.com")
 
 	srv.Fresh().Get("/notes").Expect(401) // no session
 	note := bitetest.JSON[Note](ada.Post("/notes", NoteBody{Title: "ada's"}).Expect(201))

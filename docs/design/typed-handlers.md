@@ -20,7 +20,7 @@ api.Get("/users/{id}", users.Get)          api is a Router from app.Public() or 
    per request: walk the plans with offsets, call the handler, write the return value once
 ```
 
-Get, Post and the other route methods are generic methods of `Router` (Go 1.27), so the compiler knows the Input and output types at the call. The call records the route and its line; `app.Check`, which `ListenAndServe`, `Serve` and `bitetest.Start` call, compiles every route and returns everything that does not fit as `RegistrationErrors`, every mistake of the app at once, each naming the line of the call that added it. One test that checks the application turns every such mistake into a failing test. What the check does not give is a compile-time guarantee, except for the mistakes the types already forbid (a route with no policy, a handler without an error result): an application with no test that checks it finds out when it starts.
+Get, Post and the other route methods are generic methods of `Router` (Go 1.27), so the compiler knows the Input and output types at the call. The call records the route and its line; `app.Check`, which `ListenAndServe`, `Serve` and `bitetest.New` call, compiles every route and returns everything that does not fit as `RegistrationErrors`, every mistake of the app at once, each naming the line of the call that added it. One test that checks the application turns every such mistake into a failing test. What the check does not give is a compile-time guarantee, except for the mistakes the types already forbid (a route with no policy, a handler without an error result): an application with no test that checks it finds out when it starts.
 
 ## Rules
 
@@ -30,7 +30,7 @@ Get, Post and the other route methods are generic methods of `Router` (Go 1.27),
 3. **A route's input is exactly one flat struct, each of whose fields says where it comes from with a `path`, `query`, `header` or `cookie` tag, or is named `Body` or `Form`; a route with no input takes `struct{}`.** An untagged field of any other name is filled by a Provider or refused at Registration. A `Body` on a GET, HEAD or DELETE route is refused, `Opt` and lists are refused in a `path` field, and an Input has at most 64 tagged fields and 8 lists. A single struct was chosen over one argument a part because Go has no variadic generics; a struct of tagged fields may be embedded in an Input to share fields. [ADR 0010](../adr/0010-one-input-struct-with-sections-by-field-name.md)
 
 4. **In the `path`, `query`, `header` and `cookie` fields an unknown query parameter is ignored and a non-list field sent twice is a 400.** A URL carries tracking and cache-busting parameters the client does not control, but an ambiguous request is refused. [ADR 0010](../adr/0010-one-input-struct-with-sections-by-field-name.md)
-5. **A handler reaches Postgres and other services through the struct it is a method of.** The application builds and owns the struct and registers its method value; the framework has no container, no injection, no registry of services and no global state for them. Values that depend on the request, such as the authenticated user, are Providers, a separate decision. [ADR 0014](../adr/0014-services-are-plain-go-values.md)
+5. **A handler reaches Postgres and other services through the struct it is a method of.** The application builds and owns the struct and registers its method value; the framework has no container, no injection, no registry of services and no global state for them. Values that depend on the request, such as the authenticated user, are Providers (`app.Provide(fn)` with `fn(ctx, d D) (T, error)`), a separate decision, and who may call a route is the Router it is added to, never a field of the Input. [ADR 0014](../adr/0014-services-are-plain-go-values.md)
 
 ## Decisions
 
@@ -39,7 +39,7 @@ Get, Post and the other route methods are generic methods of `Router` (Go 1.27),
 | [0007](../adr/0007-mistakes-are-refused-at-registration.md) | a mismatch between a handler's types and its route is refused at Registration, which is `App.Check`, with route, field and the line of the call; every mistake is returned at once |
 | [0009](../adr/0009-the-response-comes-only-from-the-return-value.md) | a typed handler holds no writer; the response is the return value, written once |
 | [0010](../adr/0010-one-input-struct-with-sections-by-field-name.md) | one flat Input struct whose fields say where they come from |
-| [0014](../adr/0014-services-are-plain-go-values.md) | services are fields of the struct the handler is a method of; the framework owns none |
+| [0014](../adr/0014-services-are-plain-go-values.md) | what a handler uses (a pool, a client, a store) is a field of the struct the handler is a method of; the framework owns no container |
 
 ## Open questions
 

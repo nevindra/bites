@@ -13,26 +13,25 @@ import (
 //
 //go:generate go run [[.Core]]/cmd/bites-doc
 
-// Note is the example resource, one row of the notes table: a column fills the field whose name
-// in snake_case it is (CreatedAt is created_at), and a field tagged default is left to the
-// database while it is zero.
+// Note is one row of the notes table and what the API answers: a column fills the field whose name
+// in snake_case it is (CreatedAt is created_at), and a field tagged default is left to the database
+// while it is zero.
 type Note struct {
+	// ID is the database's own number for the note.
 	ID int64 `db:",default"`
 [[- if .Auth]]
+	// AuthorID is the user who wrote the note, the only one who may read or change it.
 	AuthorID int64
 [[- end]]
-	Title     string
-	Body      string
+	// Title is the note's headline.
+	Title string
+	// Body is the note's text.
+	Body string
+	// CreatedAt is when the note was made.
 	CreatedAt time.Time `db:",default"`
+	// UpdatedAt is when the note was last changed.
 	UpdatedAt time.Time `db:",default"`
 }
-
-// Title is a note's title, 1 to 200 characters: the field's validate tag states the rule, and a
-// title out of it is a 400 naming body.title before the handler runs.
-type Title string
-
-// Text is a note's body, at most 10,000 characters.
-type Text string
 
 // The statements of the notes, declared once at package level: the pool prepares every one against
 // the database when the app starts, and pgtest.Check does in TestEveryStatementFitsTheDatabase, so
@@ -54,16 +53,19 @@ var (
 [[- end]]
 )
 
-// Notes holds what the notes handlers need; its methods are the handlers, registered in newApp.
+// Notes holds what the handlers need; its methods are the handlers, registered in newApp.
 type Notes struct {
 	db   pg.DB
-	show bites.Route[GetNote] // GET /notes/{id}, which the Location of a new note is built from
+	show bites.Route[NoteID] // GET /notes/{id}, which the Location of a new note is built from
 }
 
-// NoteBody is what a client sends to write a note.
+// NoteBody is what a client sends to write a note. A title out of its rule, or a missing one, is a
+// 400 naming body.title before the handler runs.
 type NoteBody struct {
-	Title Title `validate:"min=1,max=200"`
-	Body  Text  `validate:"max=10000"`
+	// Title is the note's headline, 1 to 200 characters.
+	Title string `validate:"min=1,max=200"`
+	// Body is the note's text, up to 10,000 characters, and may be empty.
+	Body string `validate:"max=10000"`
 }
 
 // CreateNote is the Input of POST /notes: each field says where it is read from.
@@ -75,11 +77,21 @@ type CreateNote struct {
 }
 
 func (h *Notes) Create(ctx context.Context, in CreateNote) (bites.Created[Note], error) {
-	n, err := notesTable.Insert(ctx, h.db, Note{[[if .Auth]]AuthorID: in.User.ID, [[end]]Title: string(in.Body.Title), Body: string(in.Body.Body)})
-	if err != nil {
-		return bites.Created[Note]{}, err
-	}
-	return bites.Created[Note]{Body: n, Location: h.show.URL(GetNote{ID: n.ID})}, nil
+	n, err := notesTable.Insert(ctx, h.db, Note{[[if .Auth]]AuthorID: in.User.ID, [[end]]Title: in.Body.Title, Body: in.Body.Body})
+	return bites.Created[Note]{Body: n, Location: h.show.URL(NoteID{ID: n.ID})}, err
+}
+
+// NoteID is the Input of every route of one note.
+type NoteID struct {
+[[- if .Auth]]
+	User User
+[[- end]]
+	ID int64 `path:"id"`
+}
+
+// Get answers one note; a note that does not exist[[if .Auth]], or is another user's,[[end]] is a 404.
+func (h *Notes) Get(ctx context.Context, in NoteID) (Note, error) {
+	return findNote.One(ctx, h.db, in.ID[[if .Auth]], in.User.ID[[end]])
 }
 
 // ListNotes is the Input of a page of notes: pg.FeedQuery reads ?after=, the next cursor of the
@@ -100,18 +112,7 @@ func (h *Notes) List(ctx context.Context, in ListNotes) (pg.FeedPage[Note], erro
 [[- end]]
 }
 
-type GetNote struct {
-[[- if .Auth]]
-	User User
-[[- end]]
-	ID   int64 `path:"id"`
-}
-
-// Get answers one note; a note that does not exist[[if .Auth]], or is another user's,[[end]] is a 404.
-func (h *Notes) Get(ctx context.Context, in GetNote) (Note, error) {
-	return findNote.One(ctx, h.db, in.ID[[if .Auth]], in.User.ID[[end]])
-}
-
+// UpdateNote is the Input of PUT /notes/{id}: it replaces the title and the body.
 type UpdateNote struct {
 [[- if .Auth]]
 	User User
@@ -121,18 +122,11 @@ type UpdateNote struct {
 }
 
 func (h *Notes) Update(ctx context.Context, in UpdateNote) (Note, error) {
-	return updateNote.One(ctx, h.db, in.ID[[if .Auth]], in.User.ID[[end]], string(in.Body.Title), string(in.Body.Body))
-}
-
-type DeleteNote struct {
-[[- if .Auth]]
-	User User
-[[- end]]
-	ID   int64 `path:"id"`
+	return updateNote.One(ctx, h.db, in.ID[[if .Auth]], in.User.ID[[end]], in.Body.Title, in.Body.Body)
 }
 
 // Delete removes a note; ExecOne answers a 404 when no row was deleted, so a second DELETE of the
 // same note, and a note of another user, are a 404.
-func (h *Notes) Delete(ctx context.Context, in DeleteNote) (bites.NoContent, error) {
+func (h *Notes) Delete(ctx context.Context, in NoteID) (bites.NoContent, error) {
 	return bites.NoContent{}, deleteNote.ExecOne(ctx, h.db, in.ID[[if .Auth]], in.User.ID[[end]])
 }

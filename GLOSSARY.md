@@ -41,7 +41,7 @@ The key an application shows its clients, made by `bites.NewID(ctx)` (a version 
 _Avoid_: public id, sequence number in a URL, random id, `uuid.New()` for a key, snowflake, KSUID, nanoid
 
 **ULID**:
-`bites.ULID`, a 128-bit identifier of 26 Crockford base32 characters (upper case written, either case read) whose first 48 bits are its time in milliseconds, read in every Section and a JSON body, described as `format: ulid` with a pattern, and stored as a `uuid` column; a text that is not one is a 400 saying `expected a ULID`.
+`bites.ULID`, a 128-bit identifier of 26 Crockford base32 characters (upper case written, either case read) whose first 48 bits are its time in milliseconds, read in every text source and a JSON body, described as `format: ulid` with a pattern, and stored as a `uuid` column; a text that is not one is a 400 saying `expected a ULID`.
 _Avoid_: ulid string, short id
 
 **Registered text type**:
@@ -58,19 +58,15 @@ _Avoid_: `Form[T]`, `Multipart[T]`, `.Value` (they were removed)
 _Avoid_: form binding, form params
 
 **Provider**:
-A function registered for a type that fills Input fields of that type from the request, such as the authenticated user. It may need other provided types, which it receives as the fields of its dependency struct.
-_Avoid_: extractor, injector, resolver
+A function `func(ctx, d D) (T, error)` given to `app.Provide` or `r.Provide` for a type `T`, which fills Input fields of that type, such as the authenticated user. `D` says what it needs: a named type is one dependency (a provided type, `Request` or a Credential) and an unnamed struct is a Bundle of several. A Provider runs only on the routes that ask for its type.
+_Avoid_: extractor, injector, resolver, Override (a Router's Provider replaces the app's for its routes, and `Check` logs it; there was a call of that name until 2026-12-04, now gone)
 
 **Scope**:
 Where `Use`, `UseEach`, `Provide` and `Require` apply: the app, a Router, a Router made from it, or one route, each enclosing the next. A scope has one Provider for a type; a Router's Provider replaces the app's or an enclosing Router's for its routes. Policies are a Router's: a Router from `app.Public()` has none, and one made by `Require` adds to those around it.
 _Avoid_: level, layer, container
 
-**Override**:
-A Provider that replaces, for a Router's routes, the Provider of the same type the app or an enclosing Router has, given with `r.Provide` and logged by `Check` with both lines; a fake user in a test is the usual case. Until 2026-12-04 it was a call of its own, `Override`, which is gone ([ADR 0048](docs/adr/0048-groups-and-the-order-things-run-in.md)).
-_Avoid_: shadowing, rebinding
-
 **Policy**:
-The function that decides who may call a route, `func(ctx, req, deps D) error`: a Provider that returns no value, whose dependencies come from the route's Providers and whose error is the answer. Made with `bites.Allow(fn)` and given to `Require`; every route is on a Router that states one, or is Public, and the policies of every Router around a route all run, outermost first, and each must allow ([ADR 0102](docs/adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)).
+The value that decides who may call a route, a `bites.Policy` made only by the Policy constructors: `bites.Allow(fn)` takes `func(ctx, d D) error`, a Provider that returns no value, whose dependencies come from the route's Providers and whose error is the answer. It is given to `app.Require`; every route is on a Router that states one, or is Public, and the policies of every Router around a route all run, outermost first, and each must allow ([ADR 0102](docs/adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)).
 _Avoid_: guard, authorizer, permission middleware, access rule
 
 **Public**:
@@ -78,7 +74,7 @@ The statement that anyone may call a route: `app.Public()` is the Router whose r
 _Avoid_: anonymous, unauthenticated, allow-all, open route
 
 **Wire name**:
-The name a client sends or receives for a field, derived from its Go name by the Naming policy or taken from a `json` tag.
+The name a client sends or receives for a field: the exact name in its source tag (`query:"per-page"`), a `form` or `json` tag, or for a member with none the Go name turned by the Naming policy.
 _Avoid_: key, param name
 
 **Naming policy**:
@@ -94,8 +90,8 @@ A tag of a field that states its rules, parsed once at Registration: `validate` 
 _Avoid_: validation tag, constraint method, binding
 
 **Member**:
-One name and value of a JSON object, and what a `Members` method counts on a named map type (ADR 0021). A list has items and an object has members, as RFC 8259 says.
-_Avoid_: property, entry, field (for a map's), key (for the whole pair)
+One name and value of a JSON object, and what `validate:"max=n"` counts on a map ([ADR 0021](docs/adr/0021-validation-is-a-method-and-a-few-constraint-types.md)). A list has items and an object has members, as RFC 8259 says.
+_Avoid_: property, entry, field (for a map's), key (for the whole pair), a `Members` method (retired)
 
 **Error mapper**:
 A function given in `Options.ErrorMapper` that turns an error of a type the application does not own (a driver's) into the `StatusError` it stands for. It is asked only when the error's chain has no status of its own (ADR 0049).
@@ -170,7 +166,7 @@ The pixels an image in a file member may have: the `width` and `height` rules of
 _Avoid_: image rules, size rules, ImageSize, Dimensions (the type is gone)
 
 **File**:
-An output type: a file sent with its length, its validators (ETag, Last-Modified) and one Range from an `os.Root` or an `fs.FS` (so its name cannot name anything outside the directory), from an `Open` function that receives the request's context (a blob store), or from `Content` bytes in memory; it answers its own conditional requests.
+An output type: a file sent with its length, its validators (ETag, Last-Modified) and one Range from an `os.Root` or an `fs.FS` (so its name cannot name anything outside the directory), from an `Open` function that receives the request's context (a blob store), or from bytes in memory (`FileRoot`, `FileFS`, `FileOpen` and `FileBytes` are the only ways to say where it is); it answers its own conditional requests.
 _Avoid_: static file handler, ServeFile
 
 **Static**:
@@ -202,11 +198,11 @@ The shape of every error answer, `application/problem+json` with `title`, `statu
 _Avoid_: error envelope, error JSON
 
 **Rule method**:
-A method of a fixed name and shape that Registration reads once, on a zero value, on a type an Input reaches: `Descriptions` on a struct's type, `Validate` on the Input. The rules of a field's value are Rule tags; a type that still declares one of the rule methods they replaced (`Length`, `Range`, `Items`, `Members`, `MultipleOf`, `ExclusiveMin`, `ExclusiveMax`, `Unique`, `Pattern`, `Format`, `Values`, `Check`, `Example`, `ServerOnly`) is refused naming the tag ([ADR 0021](docs/adr/0021-validation-is-a-method-and-a-few-constraint-types.md)).
+A method of a fixed name and shape that Registration reads on a type an Input reaches: `Validate` on the Input, and `Discriminator` and `JSONSchema` on a type whose meaning they state. The rules of a field's value are Rule tags; a type that still declares one of the rule methods they replaced (`Length`, `Range`, `Items`, `Members`, `MultipleOf`, `ExclusiveMin`, `ExclusiveMax`, `Unique`, `Pattern`, `Format`, `Values`, `Check`, `Example`, `ServerOnly`) is refused naming the tag ([ADR 0021](docs/adr/0021-validation-is-a-method-and-a-few-constraint-types.md)).
 _Avoid_: marker, marker type, validation tag
 
 **Rule code**:
-The optional `rule` member of an entry in a 400's `errors` (`type`, `required`, `length`, `range`, `items`, `members`, `unique`, `multiple`, `pattern`, `nonempty`, `positive`, `values`, `check`), with `min` and `max` for `length`, `range`, `items` and `members`: a short code a client translates instead of parsing the English `message` ([ADR 0012](docs/adr/0012-client-errors-are-400-problem-json.md)).
+The optional `rule` member of an entry in a 400's `errors` (`type`, `required`, `length`, `range`, `items`, `members`, `unique`, `multiple`, `pattern`, `values`, `check`; `nonempty` and `positive` went with the types that answered them, and a `validate:"min=1"` answers `length` or `range`), with `min` and `max` for `length`, `range`, `items` and `members`: a short code a client translates instead of parsing the English `message` ([ADR 0012](docs/adr/0012-client-errors-are-400-problem-json.md)).
 _Avoid_: error code, error key, validation tag
 
 **Wire location**:
@@ -238,7 +234,7 @@ The id a middleware gives a request with `SetRequestID`; every problem+json answ
 _Avoid_: correlation id, trace id
 
 **First-party middleware**:
-The first-party pieces of [ADR 0032](docs/adr/0032-four-first-party-middleware.md): the middleware `CORS`, `RequestID` and `Timeout`, and the `AccessLog` Observer, made by constructors that refuse a configuration that cannot work.
+The first-party pieces of [ADR 0032](docs/adr/0032-four-first-party-middleware.md): the middleware `CORS` and `RequestID`, the route option `Timeout`, and the `AccessLog` Observer, made by constructors that refuse a configuration that cannot work.
 _Avoid_: plugin, built-in filter
 
 **Preflight**:
@@ -302,7 +298,7 @@ A route served as any other but left out of the API document by `Undocumented()`
 _Avoid_: hidden route, private route (it is not access control)
 
 **API document**:
-The OpenAPI 3.1 document of the app's typed routes, built once from the route records when the app starts serving and served as fixed bytes at the path `OpenAPI` was given. WebSocket routes are not in it.
+The OpenAPI 3.1 document of the app's typed routes, built once from the route records when the app starts serving and served as fixed bytes at the path `OpenAPI` was given. A WebSocket route is in it as its handshake, with its messages under `x-websocket`.
 _Avoid_: swagger file, spec, API schema
 
 **Route record**:
@@ -318,16 +314,12 @@ The name of a schema under `components.schemas` in the API document, which a cli
 _Avoid_: model name, schema id, definition name
 
 **Descriptions**:
-The optional `Descriptions() map[string]string` method of a struct type, giving its fields' prose by Go field name; Registration checks each name against the type's fields so a description cannot outlive its field.
-_Avoid_: doc tag, field comment
-
-**Example**:
-The optional `Example() T` method of a named type, giving a value of the type for the API document; Registration writes it with the codec and reads it back through the type's own rules, so an example the type refuses is a panic, and the document states it as `examples` in the type's schema.
-_Avoid_: sample, example tag, example JSON
+The `Descriptions() map[string]string` method of a struct type, giving its fields' prose by Go field name, which `bites-doc` writes from the doc comments of the fields and nothing else may: a hand-written one is refused by the generator. Registration checks each name against the type's fields so a description cannot outlive its field.
+_Avoid_: doc tag, hand-written `Descriptions` (the comment on the field is the one spelling)
 
 **DeprecatedFields**:
-The optional `DeprecatedFields() []string` method of a struct type, naming its deprecated fields by Go field name; a tagged field of an Input is a deprecated parameter, and Registration checks each name against the type's fields as it does for Descriptions.
-_Avoid_: deprecated tag, deprecated marker
+The `DeprecatedFields() []string` method of a struct type, naming the fields whose doc comment has a paragraph that starts `Deprecated:`, which `bites-doc` writes beside Descriptions; a tagged field of an Input is a deprecated parameter, and Registration checks each name against the type's fields.
+_Avoid_: deprecated tag, deprecated marker, hand-written `DeprecatedFields`
 
 **Default tag**:
 The `default:"50"` tag of a query, header, cookie or Form field, saying what an omitted field means, as text a client would send; the field stays a plain type, is no longer required, and the API document states `default` ([ADR 0041](docs/adr/0041-presence-is-a-type.md)). The `Defaults` method of earlier versions is retired.
@@ -358,8 +350,8 @@ A route served by a plain `http.Handler` through `stdhttp.Handle`, whose request
 _Avoid_: compatibility mode, adapter, legacy handler
 
 **Mount**:
-Serving a plain `http.Handler` on a route with `stdhttp.Handle`, one typed route a method, as the slow path.
-_Avoid_: bridge, adapter, wrap
+Serving a plain `http.Handler` on a Router with `stdhttp.Handle(router, pattern, h)`, one typed route a method, as the slow path; the routes are undocumented and state the policy of the Router they are added to.
+_Avoid_: bridge, adapter, wrap, `stdhttp.Mount`, `MountGroup` and `MountMethods` (gone, `Handle` takes a Router and a pattern with an optional method)
 
 **Module**:
 A feature with a third-party dependency, or one most applications do not need, kept in its own Go module under `modules/` so the core never imports it ([ADR 0070](docs/adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)).
@@ -374,8 +366,8 @@ The exported names of a package, with the methods and fields of its exported typ
 _Avoid_: API snapshot, public API list
 
 **Inbox**:
-The value a WebSocket route returns on upgrade, `Inbox[Msg]`: the functions the engine calls with the socket's messages (`OnMessage`, `OnMalformed`) and its close (`OnClose`); they close over the handler's `s` and `in`.
-_Avoid_: session (Session means a cookie session, from milestone 3), handlers, connection, client
+The value a WebSocket route returns on upgrade, `Inbox[Msg]`: the functions the engine calls with the socket's messages (`OnMessage`, `OnMalformed`) and its close (`OnClose`); they close over the handler's `s` and `in`, and `SendOnly` is the one a socket with no `OnMessage` returns.
+_Avoid_: session (Session means a cookie session), handlers, connection, client, `Inbox[Out, Msg]` (the first form, whose functions were given the socket again)
 
 **Reassembly budget**:
 The app-wide cap on the memory held for WebSocket messages that did not arrive whole; a socket that would exceed it is closed with 1013.
@@ -518,7 +510,7 @@ _Avoid_: unexpected request, unmatched request, leaked call
 ## Storing files
 
 **Store**:
-`storage.Store`: where an application keeps files, an interface of `Put`, `Open`, `Stat`, `Delete` and `List` that every disk keeps the same promises of (more is an optional interface such as `Presigner` and `Copier`); an object is named by a key and stored with the content type, Cache-Control and metadata `PutOptions` gave, or the type of the key's extension when none was.
+`storage.Store`: where an application keeps files, an interface of `Put`, `PutFile`, `Open`, `Stat`, `Delete` and `List` that every disk keeps the same promises of (more is an optional interface such as `Presigner` and `Copier`); an object is named by a key and stored with the content type, Cache-Control and metadata `PutOptions` gave, or the type of the key's extension when none was.
 _Avoid_: bucket (that is S3's), filesystem, blob store, Drive
 
 **Disk**:
@@ -530,7 +522,7 @@ The name of an object in a `Store`, `avatars/42.png`: 1 to 1024 bytes of UTF-8 w
 _Avoid_: path, file name, object name, filename
 
 **Temporary URL**:
-An address a client uses against the store itself until it expires, from a `storage.Presigner`: `PresignGet` to download, `PresignPut` to upload exactly the size signed. On S3 a signed query string; on Local a bites signed URL of a route the application registers.
+An address a client uses against the store itself until it expires, from a `storage.Presigner`: `PresignGet` to download, `PresignPut` to upload exactly the size signed. On S3 a signed query string; on Local the bites signed URL that the application's `GetLink` and `PutLink` functions build for the two routes it registers.
 _Avoid_: presigned URL (S3's word, kept for the method names), signed link, share link, upload token
 
 ## Migrations
@@ -629,7 +621,7 @@ _Avoid_: mutant (for the edit as a file), sabotage
 
 **Role**:
 What one process of a generated application runs, named by its first argument: `serve` (HTTP and the background work), `web` (HTTP only) or `work` (the job queue and the schedules, with no route of the application) ([ADR 0113](docs/adr/0113-a-generated-application-is-one-binary-whose-first-argument-names-what-it-runs-and-its-built-in-commands-are-what-tools-read.md)).
-_Avoid_: mode, process type, worker (for the role; a Worker is a Service)
+_Avoid_: mode, process type, worker (for the role; a Worker is a Task)
 
 **Command**:
 What a generated application's first argument names when it is not a Role: a built-in one (`openapi`, `schema`, `check`, `help`) or an entry of `commands()` in the application's `commands.go`, run with the app's Deps and its own arguments ([ADR 0113](docs/adr/0113-a-generated-application-is-one-binary-whose-first-argument-names-what-it-runs-and-its-built-in-commands-are-what-tools-read.md)).
@@ -671,10 +663,6 @@ _Avoid_: resume (in prose), unpark, notify
 The engine's one epoll instance and goroutine where idle connections park, beside the disconnect watcher of [ADR 0016](docs/adr/0016-the-handler-context-is-cancelled-on-disconnect.md).
 _Avoid_: event loop, reactor, netpoller (the Go runtime's own)
 
-**Verification function**:
-The application's function a Provider calls with the credential the framework read (a `BearerCredential`, a `BasicCredential` or an `APIKeyCredential`); it returns the value the credential stands for, or an error that is a `StatusError` (`Unauthorized`) for a credential that is not good ([ADR 0054](docs/adr/0054-auth-providers-parse-the-credential-and-the-application-verifies-it.md)).
-_Avoid_: authenticator, validator, strategy
-
 **Challenge**:
 The `WWW-Authenticate` value of a 401, naming the scheme and realm a client must answer with.
 _Avoid_: auth header, prompt
@@ -704,15 +692,11 @@ What finds the key a token names by `kid`: a fixed set (`jwt.Keys`) or a fetched
 _Avoid_: keyring, keystore
 
 **Security scheme**:
-The kind of credential the API document says a route needs (`bearerAuth`, `basicAuth`, `apiKeyAuth`, `cookieAuth.sid`, `mutualTLS`), read at Registration from the credential types the route's Providers and policies ask for and from the policies `APIKey` and `BearerToken`; a Provider that reads a credential from a `Request` by hand states none ([ADR 0069](docs/adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)).
+The kind of credential the API document says a route needs (`bearerAuth`, `basicAuth`, `apiKeyAuth`, `cookieAuth.sid`), read at Registration from the credential types the route's Providers and policies ask for and from the policies `APIKey` and `BearerToken`; a Provider that reads a credential from a `Request` by hand states none ([ADR 0069](docs/adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)).
 _Avoid_: auth type, security definition (OpenAPI 2's word)
 
-**Auth Provider**:
-A Provider that asks for a credential type in its dependencies, so the framework reads the credential, answers a missing one with a 401 that wraps `ErrNoCredential` and a malformed one with a 400, states the scheme in the API document, and `AnyOf` can offer it among others; an `Opt` field makes it optional ([ADR 0069](docs/adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)).
-_Avoid_: authenticator, auth middleware, guard
-
 **Optional credential**:
-An Input field or dependency `Opt[T]` whose `T` has an auth Provider: the Provider runs only when the request sends its credential, the field is absent otherwise, and a credential that is sent and not good is still a 401. The API document adds the empty requirement `{}` ([ADR 0069](docs/adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)).
+An Input field or bundle field `Opt[T]` whose Provider of `T` answers an error that wraps `ErrNoCredential` when the request sends none (whoever wrote that Provider, a credential type's or the application's own): the field is absent then, and any other error is the answer, so a credential that is sent and not good is still a 401. The API document adds the empty requirement `{}` ([ADR 0069](docs/adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)).
 _Avoid_: anonymous auth, soft auth, guest mode
 
 **Password hash**:
@@ -752,7 +736,7 @@ The `idempotency.Token`, 16 random bytes the middleware makes for each claim and
 _Avoid_: lock token, fencing token, nonce
 
 **Concurrency limiter**:
-`limit.Concurrency`: a middleware made by `limit.NewConcurrency`, given with `Use` to the app, a group or a route, that lets at most `Limit` requests run behind it, holds `Backlog` more for at most `MaxWait` in arrival order, and answers the rest 503 with `Retry-After`. One limiter given to several scopes is one limit shared by them, and two different ones of one Name are refused at Registration ([ADR 0091](docs/adr/0091-a-concurrency-limiter-bounds-the-requests-running-queues-a-few-and-answers-the-rest-503.md)).
+`limit.Concurrency`: a middleware made by `limit.NewConcurrency`, given with `Use` to the app, a Router or a route, that lets at most `Limit` requests run behind it, holds `Backlog` more for at most `MaxWait` in arrival order, and answers the rest 503 with `Retry-After`. One limiter given to several scopes is one limit shared by them, and two different ones of one Name are refused at Registration ([ADR 0091](docs/adr/0091-a-concurrency-limiter-bounds-the-requests-running-queues-a-few-and-answers-the-rest-503.md)).
 _Avoid_: throttle, bulkhead, semaphore, max connections
 
 **Backlog**:
@@ -799,10 +783,6 @@ _Avoid_: grace period (that is the drain's whole bound), pre-stop sleep, drain d
 `Options.ShutdownGrace`, 25 s when zero: how long the drain may take once the context given to `ListenAndServe` or `Serve` has ended, which the shutdown delay, the drain and the Components' stops all spend; shorter than the orchestrator's kill timeout ([ADR 0029](docs/adr/0029-shutdown-drains-and-then-closes.md)).
 _Avoid_: shutdown timeout (for this one number), drain timeout, kill timeout (that is the orchestrator's)
 
-**Serve function**:
-Until 2026-12-04, a `func() error` given to `app.Run` that served one listener of the app: a call of `Listen`, `ListenTLS`, `ListenUnix`, `Serve` or `ServeTLS`. Gone with `Run`: several listeners are several `Serve` calls with one context ([ADR 0029](docs/adr/0029-shutdown-drains-and-then-closes.md)).
-_Avoid_: runner, listener func, server goroutine
-
 **Reference workload**:
 The application shape every design is judged against first: a JSON API over Postgres, with long-lived WebSockets.
 _Avoid_: benchmark, use case
@@ -836,8 +816,8 @@ _Avoid_: mutex (that is in-process), semaphore, distributed lock, Redlock
 ## Credentials, secrets and keys
 
 **Credential**:
-A type a Provider or a policy asks for in its dependencies and the framework reads from the request: `BearerCredential` (the token of `Authorization: Bearer`), `BasicCredential` (the user-id and password of `Authorization: Basic`) and `APIKeyCredential` (the value of the header or cookie its field's `header` or `cookie` tag names). The framework answers an absent one (a 401 that wraps `ErrNoCredential`, with the challenge) and a malformed one (a 400), and states the scheme in the API document; the application's Provider decides whether it is good ([ADR 0054](docs/adr/0054-auth-providers-parse-the-credential-and-the-application-verifies-it.md)). It replaces the auth Providers and the verification function below, which are the words of the constructors that are gone.
-_Avoid_: token type, auth type, principal (that is who the credential stands for)
+A type a Provider or a policy asks for in its dependencies and the framework reads from the request: `BearerCredential` (the token of `Authorization: Bearer`), `BasicCredential` (the user-id and password of `Authorization: Basic`) and `APIKeyCredential` (the value of the header or cookie its field's `header` or `cookie` tag names). The framework answers an absent one (a 401 that wraps `ErrNoCredential`, with the challenge) and a malformed one (a 400), and states the scheme in the API document; the application's Provider decides whether it is good ([ADR 0054](docs/adr/0054-auth-providers-parse-the-credential-and-the-application-verifies-it.md)).
+_Avoid_: token type, auth type, principal (that is who the credential stands for), auth Provider and verification function (the words of the `BearerAuth`, `BasicAuth` and `APIKeyAuth` constructors, which are gone: a Provider that asks for a Credential is a Provider, and what it does with it is its own code)
 
 **ErrNoCredential**:
 The error a Provider's or a policy's 401 wraps when the request carries no credential of the kind it reads. It is what makes "absent" differ from "bad": an `Opt[T]` is absent and an `AnyOf` passes to its next policy on it, and any other error is the answer ([ADR 0054](docs/adr/0054-auth-providers-parse-the-credential-and-the-application-verifies-it.md), [ADR 0023](docs/adr/0023-provided-sections-are-checked-at-registration.md)).

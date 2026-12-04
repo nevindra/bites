@@ -1,9 +1,8 @@
 package main
 
-// The first argument of the binary says what it runs (ADR 0113): a role (serve, web, work), a
-// built-in command (openapi, schema, check, help) or a command of this application (commands.go).
-// Settings are read the same way for all of them, and the pool applies the migrations at the start of every
-// role, so there is no migrate command.
+// The first argument of the binary says what it runs (ADR 0113): a role (serve, web, work) or a
+// command. A role is an app; a command is a function. Every one reads the same Settings, and every
+// role applies the migrations at its start, so there is no migrate command.
 
 import (
 	"context"
@@ -13,315 +12,134 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"slices"
 	"strings"
 
-	"[[.Core]]"
-	"[[.Core]]/migrate"
 	"[[.Core]]/modules/config"
 	"[[.Core]]/modules/pg"
-	"[[.Core]]/modules/pgjobs"
-[[- if .Auth]]
-	"[[.Core]]/modules/pgratelimit"
-	"[[.Core]]/modules/pgsession"
-[[- end]]
 )
 
-// role is what a process of the application runs.
-type role int
-
-const (
-	// roleServe is HTTP and the background work in one process: development and small deployments.
-	roleServe role = iota
-	// roleWeb is HTTP only. It can enqueue jobs, and runs no job and no schedule.
-	roleWeb
-	// roleWork is the job Worker and the schedules only, with no route of the application; it
-	// still listens, so /livez and /readyz answer the orchestrator.
-	roleWork
-)
+// commands is the list `help` and an unknown name print, in the order of the switch in run. Adding
+// a command is a line here, a case in run, and its function (commands.go).
+var commands = []struct{ name, summary string }{
+	{"serve", "run the HTTP API and the background jobs in one process (the default with no command)"},
+	{"web", "run the HTTP API only; it can enqueue jobs and runs none"},
+	{"work", "run the job queue and the schedules only, with /livez and /readyz and no routes"},
+	{"openapi", "print the OpenAPI document as JSON; needs no settings and no database"},
+	{"schema", "print the database schema as JSON: tables, columns, keys, indexes and checks"},
+	{"check", "check the settings, the routes and the database for a deploy; exits 1 with each finding on its own line"},
+	{"notes-count", "print how many notes there are"},
+	{"help", "list the commands"},
+}
 
 // errPrinted is what a command returns when it has already said why it failed: the exit code is 1
 // and nothing more is printed.
 var errPrinted = errors.New("already printed")
 
-// cli is one run of the binary: where it reads settings from and where it writes.
-type cli struct {
-	environ        []string
-	stdout, stderr io.Writer
-	logger         *slog.Logger
-	appCommands    func() []Command // commands, except in the test of the refusal of a name
-}
-
-func newCLI(environ []string, stdout, stderr io.Writer) *cli {
-	return &cli{environ: environ, stdout: stdout, stderr: stderr, appCommands: commands}
-}
-
-// entry is a command as the dispatcher sees it, built-in or the application's.
-type entry struct {
-	name, summary string
-	run           func(ctx context.Context, args []string) error
-	// role is true for the commands that serve: they log JSON on stdout and report a failure there.
-	// Every other command keeps stdout for its result and logs on stderr.
-	role bool
-}
-
-// table is every command, the built-in ones first. A name that two commands share is an error
-// naming both, so a command of commands.go never takes the place of a built-in one in silence.
-func (c *cli) table() ([]entry, error) {
-	// Each built-in command is one line; add one here and document it in AGENTS.md.
-	all := []entry{
-		{name: "serve", summary: "run the HTTP API and the background jobs in one process (the default with no command)", run: c.roleCommand(roleServe), role: true},
-		{name: "web", summary: "run the HTTP API only; it can enqueue jobs and runs none", run: c.roleCommand(roleWeb), role: true},
-		{name: "work", summary: "run the job queue and the schedules only, with /livez and /readyz and no routes", run: c.roleCommand(roleWork), role: true},
-		{name: "openapi", summary: "print the OpenAPI document as JSON; needs no settings and no database", run: c.openapi},
-		{name: "schema", summary: "print the database schema as JSON: tables, columns, keys, indexes and checks", run: c.schema},
-		{name: "check", summary: "check the settings and the database for a deploy; exits 1 with each finding on its own line", run: c.check},
-		{name: "help", summary: "list the commands", run: c.help},
-	}
-	owner := map[string]string{}
-	for _, e := range all {
-		owner[e.name] = "the built-in command"
-	}
-	for _, cmd := range c.appCommands() {
-		if cmd.Name == "" || cmd.Run == nil || strings.HasPrefix(cmd.Name, "-") || strings.ContainsAny(cmd.Name, " \t") {
-			return nil, fmt.Errorf("a command of commands.go has the name %q, or no Run: give a name of letters, digits and dashes, and the function that runs it", cmd.Name)
-		}
-		if what, taken := owner[cmd.Name]; taken {
-			return nil, fmt.Errorf("the command %q of commands.go has the name of %s %q: rename it in commands()", cmd.Name, what, cmd.Name)
-		}
-		owner[cmd.Name] = "another command of commands.go, named"
-		all = append(all, entry{name: cmd.Name, summary: cmd.Summary, run: c.appCommand(cmd)})
-	}
-	return all, nil
-}
-
-// run dispatches args and returns the exit code: 0, 1 for a command that failed, 2 for a command
-// that is not one (the commands are listed).
-func (c *cli) run(ctx context.Context, args []string) int {
-	name, rest := "serve", args
+// run runs the command args name, with the environment environ, and returns the exit code: 0, 1
+// for a command that failed, 2 for a name that is no command (the commands are listed on stderr).
+// With no command, or a first argument that starts with a dash, it runs serve, so
+// `[[.Name]] -listen :9000` means what `[[.Name]] serve -listen :9000` does.
+func run(ctx context.Context, args, environ []string, stdout, stderr io.Writer) int {
+	command, rest := "serve", args
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		name, rest = args[0], args[1:]
+		command, rest = args[0], args[1:]
 	}
-	table, err := c.table()
-	if err != nil {
-		fmt.Fprintln(c.stderr, "[[.Name]]:", err)
-		return 1
+	// A role logs everything on stdout, as a service does. A command keeps stdout for its result
+	// and logs only what is wrong, on stderr.
+	role := command == "serve" || command == "web" || command == "work"
+	logTo, level := stderr, slog.LevelWarn
+	if role {
+		logTo, level = stdout, slog.LevelInfo
 	}
-	i := slices.IndexFunc(table, func(e entry) bool { return e.name == name })
-	if i < 0 {
-		fmt.Fprintf(c.stderr, "[[.Name]]: unknown command %q; the commands are:\n", name)
-		c.list(c.stderr, table)
+	slog.SetDefault(slog.New(slog.NewJSONHandler(logTo, &slog.HandlerOptions{Level: level})))
+
+	var err error
+	switch command {
+	case "serve", "web", "work":
+		err = withSettings(environ, rest, func(s Settings) error {
+			return roleApp(command, newDeps(pg.Open(s.DatabaseURL, pg.Options{}), s)).ListenAndServe(ctx, s.Listen)
+		})
+	case "openapi":
+		err = openapi(stdout, rest)
+	case "schema":
+		err = withSettings(environ, rest, func(s Settings) error { return schema(ctx, stdout, s) })
+	case "check":
+		err = check(ctx, stdout, environ, rest)
+	case "notes-count":
+		// A command of the app takes no flags: its arguments are its own, the settings are the environment's.
+		err = withSettings(environ, nil, func(s Settings) error {
+			db := pg.Open(s.DatabaseURL, pg.Options{})
+			defer db.Close()
+			return notesCount(ctx, stdout, db)
+		})
+	case "help":
+		fmt.Fprintln(stdout, "usage: [[.Name]] [command] [-setting value ...]\n\nWith no command, serve runs. The commands:")
+		list(stdout)
+		fmt.Fprintln(stdout, "\nA role (serve, web, work), schema and check read the settings of Settings from APP_* and flags; -help after one lists them.")
+	default:
+		fmt.Fprintf(stderr, "[[.Name]]: unknown command %q; the commands are:\n", command)
+		list(stderr)
 		return 2
 	}
-	// A role logs everything on stdout, as a service does. Another command keeps stdout for its
-	// result, and logs only what is wrong, on stderr.
-	out, level := c.stderr, slog.LevelWarn
-	if table[i].role {
-		out, level = c.stdout, slog.LevelInfo
-	}
-	c.logger = slog.New(slog.NewJSONHandler(out, &slog.HandlerOptions{Level: level}))
-	slog.SetDefault(c.logger) // the modules that log to the default log write JSON too
-	err = table[i].run(ctx, rest)
 	switch {
 	case err == nil:
 		return 0
 	case errors.Is(err, flag.ErrHelp):
-		fmt.Fprintln(c.stdout, err)
+		fmt.Fprintln(stdout, err)
 		return 0
 	case errors.Is(err, errPrinted):
-	case table[i].role:
-		c.logger.Error("the app stopped", "error", err)
+	case role:
+		slog.Error("the app stopped", "error", err)
 	default:
-		fmt.Fprintf(c.stderr, "[[.Name]] %s: %v\n", name, err)
+		fmt.Fprintf(stderr, "[[.Name]] %s: %v\n", command, err)
 	}
 	return 1
 }
 
 // list writes one line per command.
-func (c *cli) list(w io.Writer, table []entry) {
-	width := 0
-	for _, e := range table {
-		width = max(width, len(e.name))
-	}
-	for _, e := range table {
-		fmt.Fprintf(w, "  %-*s  %s\n", width, e.name, e.summary)
+func list(w io.Writer) {
+	for _, c := range commands {
+		fmt.Fprintf(w, "  %-12s  %s\n", c.name, c.summary)
 	}
 }
 
-func (c *cli) help(_ context.Context, _ []string) error {
-	table, err := c.table()
+// withSettings reads Settings from the environment and from args as flags (the flag first, then
+// the variable, then the default) and gives them to fn.
+func withSettings(environ, args []string, fn func(Settings) error) error {
+	s, err := config.Load[Settings](config.Sources{Env: environ, Args: args})
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(c.stdout, "usage: [[.Name]] [command] [-setting value ...]\n\nWith no command, serve runs. The commands:")
-	c.list(c.stdout, table)
-	fmt.Fprintln(c.stdout, "\nA role (serve, web, work), schema and check read the settings of Settings from APP_* and flags; -help after one lists them.")
-	return nil
-}
-
-// settings reads Settings from the environment and args as flags: the flag first, then the
-// variable, then the default.
-func (c *cli) settings(args []string) (Settings, error) {
-	return config.Load[Settings](config.Sources{Env: c.environ, Args: args})
-}
-
-// stack is what a command that uses the database is built from: the pool, the stores, the job
-// queue and the Deps of newApp. Nothing here has connected yet: pg.Open does not, and the app does
-// once it manages the pool.
-type stack struct {
-	Settings Settings
-	Deps     Deps
-	Pool     *pg.Pool
-	Queue    *pgjobs.Queue
-	stores   []any // the session and the limit stores, which bring their tables and their sweeps
-}
-
-// build opens the pool and makes what newApp needs, from settings.
-func build(c *cli, s Settings) *stack {
-	pool := pg.Open(s.DatabaseURL, pg.Options{})
-	queue := pgjobs.NewWith(pool, pgjobs.Options{Log: c.logger})
-	jobs := registerJobs(queue[[if .Auth]], deliverReset(c.logger), deliverVerification(c.logger)[[end]])
-[[- if .Auth]]
-	sessions := pgsession.NewWith(pool, pgsession.Options{Log: c.logger})
-	limits := pgratelimit.NewWith(pool, pgratelimit.Options{Log: c.logger})
-[[- end]]
-	return &stack{
-		Settings: s,
-		Pool:     pool,
-		Queue:    queue,
-		Deps: Deps{
-			DB:             pool,
-			Logger:         c.logger,
-			TrustedProxies: s.TrustedProxies.Or(nil),
-			Jobs:           jobs,
-			Out:            c.stdout,
-[[- if .Auth]]
-			SessionKey:     s.SessionKey,
-			SignKey:        s.SignKey,
-			Sessions:       sessions,
-			Limits:         limits, // one store for every limit, each kept under its Name
-			Origins:        s.Origins,
-			ResetPage:      s.ResetPage,
-			VerifyPage:     s.VerifyPage,
-[[- end]]
-		},
-[[- if .Auth]]
-		stores: []any{sessions, limits},
-[[- end]]
-	}
-}
-
-// sets are the migration sets of the application and of the modules it uses, the ones the pool
-// applies at start, for the check command to compare with the database.
-func (st *stack) sets() []migrate.Set {
-	sets := []migrate.Set{migrations, st.Queue.Migrations()}
-	for _, store := range st.stores {
-		sets = append(sets, store.(bites.MigrationSource).Migrations())
-	}
-	return sets
-}
-
-// components are what app.Manage is given for a role, in the order they start; they stop in
-// reverse, so the pool closes last. The pool comes first: it applies the migrations of every
-// Component after it, then checks the database and every declared statement, so a misspelled
-// column stops the start and not a request. The HTTP side keeps its own sweeps (each instance runs
-// them, which is safe: they delete what is expired, so two instances deleting at once delete it
-// once, so work runs them too), and only serve and work run the jobs.
-func (st *stack) components(r role) []any {
-	cs := []any{st.Pool, migrations}
-	cs = append(cs, st.stores...)
-	cs = append(cs, st.Queue)
-	if r != roleWeb {
-		cs = append(cs, background(st.Queue)...)
-	}
-	return cs
-}
-
-// roleCommand is the command of a role: it reads the settings from args, and serves until SIGTERM
-// ends ctx, then drains for up to 25 seconds.
-func (c *cli) roleCommand(r role) func(ctx context.Context, args []string) error {
-	return func(ctx context.Context, args []string) error {
-		s, err := c.settings(args)
-		if err != nil {
-			return err
-		}
-		st := build(c, s)
-		app := newApp(st.Deps)
-		if r == roleWork {
-			app = newWorkerApp(st.Deps)
-		}
-		app.Manage(st.components(r)...)
-		return app.ListenAndServe(ctx, s.Listen) // drains within Options.ShutdownGrace, 25s by default
-	}
-}
-
-// appCommand runs a command of commands.go: the settings come from the environment (its arguments
-// are its own), and it gets the Deps of the app with the pool, already migrated by a role.
-func (c *cli) appCommand(cmd Command) func(ctx context.Context, args []string) error {
-	return func(ctx context.Context, args []string) error {
-		s, err := c.settings(nil)
-		if err != nil {
-			return err
-		}
-		st := build(c, s)
-		defer st.Pool.Close()
-		return cmd.Run(ctx, st.Deps, args)
-	}
-}
-
-// registrationDeps are the Deps of a command that builds the app and never serves it: the shape
-// Registration needs and nothing that connects. The returned function releases them.
-func registrationDeps() (Deps, func()) {
-[[- if .Auth]]
-	// pg.Open does not connect, so this pool lets the session store be made without a database.
-	pool := pg.Open(bites.NewSecret("postgres://localhost/registration-only"), pg.Options{})
-	d := Deps{
-		SessionKey: bites.Key{1},
-		SignKey:    bites.Key{2},
-		Sessions:   pgsession.New(pool),
-		Origins:    []string{"http://localhost:3000"},
-	}
-	return d, func() { pool.Close() }
-[[- else]]
-	return Deps{}, func() {}
-[[- end]]
+	return fn(s)
 }
 
 // openapi prints the API document: the routes and their wire names, with no settings and no
-// database, so a tool reads the contract without a running server.
-func (c *cli) openapi(ctx context.Context, args []string) error {
+// database, so a tool reads the contract without a running server. The pool it builds the app on
+// never connects.
+func openapi(w io.Writer, args []string) error {
 	if len(args) > 0 {
 		return fmt.Errorf("it takes no arguments, got %q", args[0])
 	}
-	d, release := registrationDeps()
-	defer release()
+	d := placeholderDeps()
+	defer d.DB.Close()
 	doc, err := newApp(d).OpenAPIDocument()
 	if err != nil {
 		return err
 	}
-	if _, err := c.stdout.Write(doc); err != nil {
-		return err
-	}
-	if len(doc) > 0 && doc[len(doc)-1] != '\n' {
-		fmt.Fprintln(c.stdout)
-	}
-	return nil
+	_, err = fmt.Fprintln(w, strings.TrimSuffix(string(doc), "\n"))
+	return err
 }
 
 // schema prints the schema of the database the settings name as JSON, as it is now: it migrates
 // nothing.
-func (c *cli) schema(ctx context.Context, args []string) error {
-	s, err := c.settings(args)
+func schema(ctx context.Context, w io.Writer, s Settings) error {
+	db := pg.Open(s.DatabaseURL, pg.Options{})
+	defer db.Close()
+	sch, err := pg.ReadSchema(ctx, db)
 	if err != nil {
 		return err
 	}
-	pool := pg.Open(s.DatabaseURL, pg.Options{})
-	defer pool.Close()
-	sch, err := pg.ReadSchema(ctx, pool)
-	if err != nil {
-		return err
-	}
-	enc := json.NewEncoder(c.stdout)
+	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(sch)
 }
