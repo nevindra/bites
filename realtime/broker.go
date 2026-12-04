@@ -8,10 +8,23 @@
 // carry their messages through a Broker: NewLocalBroker for one process, a module
 // (modules/pgnotify, modules/natsbroker) for several instances, bitetest.NewBroker in a test.
 //
-//	rooms := realtime.NewTopics[Line]("room.", broker, realtime.TopicsOptions[Line]{})
-//	rooms.Subscribe(in.Path.Room, s)   // in a WebSocket handler
-//	return rooms.Events(in.Path.Room)  // in an event-stream handler
-//	rooms.Publish(in.Path.Room, line)  // anywhere
+//	rooms := realtime.NewTopics[Line]("room.", realtime.NewLocalBroker(), realtime.TopicsOptions[Line]{})
+//
+//	// a WebSocket route: app.Public().WebSocket("/rooms/{room}", join)
+//	func join(ctx context.Context, in struct {
+//		Room string `path:"room"`
+//	}, s *bites.Socket[Line]) (bites.SendOnly, error) {
+//		return bites.SendOnly{}, rooms.Subscribe(in.Room, s) // s now receives what is published to the key
+//	}
+//
+//	// an event-stream route: app.Public().Get("/rooms/{room}/events", watch)
+//	func watch(ctx context.Context, in struct {
+//		Room string `path:"room"`
+//	}) (bites.Events[Line], error) {
+//		return rooms.Events(in.Room)
+//	}
+//
+//	err := rooms.Publish("42", Line{Text: "hello"}) // anywhere, reaching every instance of the Broker
 package realtime
 
 import (

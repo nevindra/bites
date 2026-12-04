@@ -3,7 +3,7 @@ package bites
 import "fmt"
 
 // Opt is a value that may be absent (ADR 0041): the zero Opt is absent, Some(v) is present, and
-// OptOf(p) is absent for a nil p. It is a field type, in every section of an Input and in an
+// OptOf(p) is absent for a nil p. It is a field type, in a field of an Input and in an
 // Output, where an absent Opt is left out of the JSON; as a list element or a map value it is
 // refused, since absence means nothing there. Opt[Null[T]] is the PATCH field: absent leaves the
 // stored value, null clears it. It is comparable when T is. In the API document an Opt field is

@@ -282,7 +282,8 @@ func Exclusive() RememberOption {
 	return func(o *rememberOptions) { o.exclusive = true }
 }
 
-// Remember returns the value cached under key, or computes it with fn, caches it for ttl and
+// Remember is a generic method of a Cache, called c.Remember(ctx, key, ttl, fn) and not a package
+// function: it returns the value cached under key, or computes it with fn, caches it for ttl and
 // returns it; T is inferred from fn. fn is run once per key at a time in this process, however many
 // callers miss at once: the others wait for that run and get its value. Across instances every one
 // that misses runs it once, unless the call gives Exclusive, which runs it on one instance at a time.

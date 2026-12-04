@@ -40,7 +40,7 @@ const (
 //
 //	return bites.OK[Doc]{Body: d, ETag: bites.ETagOf(strconv.FormatInt(d.Version, 10))}, nil
 //	...
-//	err := in.Header.IfMatch.Check(strconv.FormatInt(cur.Version, 10))
+//	err := in.IfMatch.Check(strconv.FormatInt(cur.Version, 10))
 //
 // It is made by ETagOf, WeakETagOf or ETagOfBody, and its fields are not exported, so a tag with
 // no version cannot be written as a literal. The zero ETag is no tag: the answer sends none. A
@@ -215,18 +215,18 @@ const (
 )
 
 // IfMatch is the If-Match header of a write: the version of the record the client read and means to
-// change (RFC 9110 section 13.1.1). It is a field of an Input's Header section, named IfMatch, and
+// change (RFC 9110 section 13.1.1). It is a field of an Input tagged header:"If-Match", and
 // is how a PUT, a PATCH or a DELETE refuses to overwrite an edit the client has not seen:
 //
 //	type Update struct {
-//		Path   struct{ ID int64 }
-//		Header struct{ IfMatch bites.IfMatch }
-//		Body   Doc
+//		ID      int64           `path:"id"`
+//		IfMatch bites.IfMatch `header:"If-Match"`
+//		Body    Doc
 //	}
 //
-//	cur, err := load(ctx, in.Path.ID) // in a transaction, with the row locked
+//	cur, err := load(ctx, in.ID) // in a transaction, with the row locked
 //	if err != nil { return Doc{}, err }
-//	if err := in.Header.IfMatch.Check(strconv.FormatInt(cur.Version, 10)); err != nil {
+//	if err := in.IfMatch.Check(strconv.FormatInt(cur.Version, 10)); err != nil {
 //		return Doc{}, err // a 428 when the client sent no If-Match, a 412 when it is not the version
 //	}
 //
@@ -236,8 +236,8 @@ const (
 // one that never asks either is logged on every success, as a write that was not conditional.
 // The zero IfMatch is a request that sent none. A header that is not "*" or a list of entity-tags,
 // longer than 1024 bytes, or naming more than 16 tags is a 400 at header.If-Match; a second
-// If-Match line is a 400, since the list is sent on one. IfMatch is read only from the Header
-// section, the field must be named IfMatch, and it may not be an Opt or a list element: all are
+// If-Match line is a 400, since the list is sent on one. IfMatch is read only from a field tagged
+// header:"If-Match", the field must be named IfMatch, and it may not be an Opt or a list element: all are
 // refused at Registration.
 type IfMatch struct {
 	list string // the header's value, or "" when the request sent none

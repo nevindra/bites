@@ -68,9 +68,10 @@ func (o Order) check(where string, rt *rowType) []int {
 // parameter: Items.Next of one answer is the After of the next request. It holds the values of
 // the order's columns in the last row, readable by anyone who decodes it, and is not signed: a
 // changed cursor can only start the list somewhere else the query already allows. A cursor is 1 to
-// 1024 characters of the base64url alphabet; FeedQuery.After states it, so text that is not a
-// cursor is a 400 naming query.after. A cursor of another list or with values of the wrong type is a 400 from Fetch. The zero Cursor
-// is not a cursor.
+// 1024 characters of the base64url alphabet; FeedQuery.After states it, so text outside that is a
+// 400 naming query.after. A cursor inside the alphabet that is not one this list gave (cut,
+// changed, another list's, with values of the wrong type) is the same 400 naming query.after, from
+// Fetch. The zero Cursor is not a cursor.
 type Cursor string
 
 // maxLimit is the most rows one page holds, the bound a client cannot raise, and maxOffset the
@@ -209,7 +210,7 @@ func (f *Feed[T]) Fetch(ctx context.Context, db DB, q FeedQuery, args ...any) (F
 	if c, ok := q.After.Get(); ok {
 		vals, err := f.decode(c)
 		if err != nil {
-			return out, fmt.Errorf("pg: %s: %v: %w", f.named(), err, bites.BadRequest("the cursor is not one this list gave: send the next cursor of an answer of this list, or none to start from the first page"))
+			return out, fmt.Errorf("pg: %s: %v: %w", f.named(), err, bites.InvalidAt("query.after", "is not a cursor this list gave (%s): send the next cursor of an answer of this list unchanged, or none to start from the first page", err))
 		}
 		send = append(send[:len(send):len(send)], vals...)
 		sql = f.after

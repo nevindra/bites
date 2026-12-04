@@ -390,7 +390,7 @@ func TestEveryMistakeInAnInputIsRefusedAtRegistrationWithTheMessageWrittenForIt(
 		{"a required tag on a Body field", func(a *bites.App) { here(); a.Public().Post("/x", ok[tagRequired]) },
 			"POST /x: tagRequired.Body.Note has a required tag, which bites does not read: a plain field is required and an Opt[T] may be absent", false},
 		{"a json tag that renames a Query field", func(a *bites.App) { here(); a.Public().Get("/x", ok[tagJSONQuery]) },
-			"GET /x: tagJSONQuery.PageSize has a json tag, but json names a member of a JSON Body: a field of the Input says where it comes from with path, query, header or cookie, as `query:\"limit\"`", false},
+			"GET /x: tagJSONQuery.PageSize has a json tag, but json names a member of a JSON Body: a JSON body is one field named Body of a struct type, as Body struct{ Title string `json:\"title\"` }; a field of the Input that is not in the body says where it comes from with path, query, header or cookie, as `query:\"limit\"`", false},
 		{"a field named Query that is not a struct", func(a *bites.App) { here(); a.Public().Get("/x", ok[BadSection]) },
 			"GET /x: BadSection.Query has no source: give it a path, query, header or cookie tag, name it Body or Form, or provide its type string with app.Provide", false},
 		{"a section that is a pointer", func(a *bites.App) { here(); a.Public().Get("/x", ok[PtrSection]) },

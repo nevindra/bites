@@ -428,7 +428,7 @@ Feed is a declared query read in keyset pages, made by [`pg.NewFeed`](#pgnewfeed
 func (f *Feed[T]) Fetch(ctx context.Context, db DB, q FeedQuery, args ...any) (FeedPage[T], error)
 ```
 
-Fetch reads the page `q` asks for: the rows after `q.After` (absent: the first page), at most `q.Limit` of them; `args` fill the declaration's own placeholders. It reads one row more than the limit to know whether a next page exists. A cursor that is not one this Feed gave (another list's, a wrong number of values, a value not of its field's type) is a 400, `the cursor is not one this list gave`. A `Limit` outside 1 to 100 is an error that says to give the [`FeedQuery`](#pgfeedquery) the request decoded: a `FeedQuery{}` built by hand has no limit and is never defaulted in silence.
+Fetch reads the page `q` asks for: the rows after `q.After` (absent: the first page), at most `q.Limit` of them; `args` fill the declaration's own placeholders. It reads one row more than the limit to know whether a next page exists. A cursor that is not one this Feed gave (another list's, a wrong number of values, a value not of its field's type) is a 400 naming `query.after` (`bites.InvalidAt`), the same answer as for text outside the base64url alphabet, which the `FeedQuery` tag refuses first. A `Limit` outside 1 to 100 is an error that says to give the [`FeedQuery`](#pgfeedquery) the request decoded: a `FeedQuery{}` built by hand has no limit and is never defaulted in silence.
 
 ### `pg.FeedPage`
 

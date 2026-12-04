@@ -151,9 +151,9 @@ func inputTag(where string, f reflect.StructField) (sourceTag, error) {
 		case slices.Contains(wire.RuleTags, k):
 			rules = append(rules, k)
 		case k == "json":
-			return none, refusalf("%s has a json tag, but json names a member of a JSON Body: a field of the Input says where it comes from with %s, as `query:\"limit\"`", where, keyList(sourceKeys))
+			return none, refusalf("%s has a json tag, but json names a member of a JSON Body: a JSON body is one field named Body of a struct type, as Body struct{ Title string `json:\"title\"` }; a field of the Input that is not in the body says where it comes from with %s, as `query:\"limit\"`", where, keyList(sourceKeys))
 		case k == "form":
-			return none, refusalf("%s has a form tag, but form names a member of the Input's Form field: a field of the Input says where it comes from with %s, as `query:\"limit\"`", where, keyList(sourceKeys))
+			return none, refusalf("%s has a form tag, but form names a member of the Input's Form field: a form is one field named Form of a struct type, as Form struct{ Name string `form:\"name\"` }; a field of the Input that is not in the form says where it comes from with %s, as `query:\"limit\"`", where, keyList(sourceKeys))
 		case foreignKey(k) != "":
 			return none, refusalf("%s has a %s tag, which bites does not read: %s", where, k, foreignKey(k))
 		default:

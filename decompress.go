@@ -76,7 +76,7 @@ func (gzipDec) Decode(dst, src []byte, max int64) ([]byte, error) {
 
 // Decompress makes this route (or every route of this group) decode a request body that arrives
 // with Content-Encoding, with the Decoders it lists, or gzip alone when it lists none (ADR 0044).
-// The decoded body is what the handler's Body section reads, and its size is counted against
+// The decoded body is what the Input's Body field reads, and its size is counted against
 // MaxBody, never the compressed size, so a body that expands past the limit is a 413 at the limit.
 // A body sent in a coding the route does not list is a 415 naming the coding it may use, and an
 // invalid one is a 400. Without Decompress, Options.Decompression or a group's, a request with a

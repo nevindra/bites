@@ -24,7 +24,7 @@ import (
 // says so. It must not be copied, and it is safe for concurrent use.
 //
 //	rooms := realtime.NewTopics[Frame]("room.", broker, realtime.TopicsOptions[Frame]{})
-//	rooms.Subscribe(strconv.FormatInt(in.Path.Room, 10), s) // in the socket's handler
+//	rooms.Subscribe(strconv.FormatInt(in.Room, 10), s) // in the socket's handler
 //	rooms.Publish("7", frame)                                // anywhere
 //
 // A key is taken from what the handler knows (a path parameter its Input checked, the User a

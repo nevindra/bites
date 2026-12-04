@@ -16,8 +16,10 @@ import (
 // event each, the messages of key a Socket of it would get, until the client leaves or Shutdown
 // ends it (ADR 0030). A handler returns it as it is:
 //
-//	func (c *Chat) Watch(ctx context.Context, in Watch) (bites.Events[Line], error) {
-//		return c.rooms.Events(in.Path.Room)
+//	func (c *Chat) Watch(ctx context.Context, in struct {
+//		Room string `path:"room"`
+//	}) (bites.Events[Line], error) {
+//		return c.rooms.Events(in.Room)
 //	}
 //
 // The stream is held to what a Socket is held to (ADR 0037, ADR 0038). It joins the key when it

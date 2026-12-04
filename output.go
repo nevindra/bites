@@ -18,7 +18,7 @@ import (
 //
 // works, and a wrapper that sets no header allocates nothing for it. A map literal
 // (bites.Header{"Cache-Control": {"no-store"}}) is the same value. The type shares its name with
-// the Header section of an Input on purpose: both are the header fields of a message, name to
+// the header fields of an Input on purpose: both are the header fields of a message, name to
 // values, one read from the request and one written in the answer.
 type Header map[string][]string
 
@@ -52,7 +52,7 @@ const (
 
 // SetCookie is a cookie a response sets, one Set-Cookie header, with the safe defaults of ADR
 // 0043: HttpOnly, Secure, SameSite=Lax and Path=/. It is named for the header it becomes, so it is
-// not taken for the Cookie section of an Input, which reads the name=value pairs a request sends.
+// not taken for the cookie fields of an Input, which read the name=value pairs a request sends.
 // Loosening any of the defaults is written out, so a cookie that browser scripts can read says so
 // in the code that sets it. Browsers treat localhost as a secure
 // context, so Secure does not get in the way of development over plain HTTP.

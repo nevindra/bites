@@ -119,11 +119,11 @@ func (r Request) Header(name string) string {
 // case-sensitive) across the request's Cookie header fields, in the order the client sent them,
 // and whether there was one. One pair of double quotes around the value is removed and the value
 // is not percent-decoded. A pair with no '=' or an empty name is skipped, and an empty name
-// returns "", false. The parsing is the Cookie section's own, so a handler's Cookie section and
-// this method read the same header the same way (ADR 0043). The value is a substring of the
+// returns "", false. The parsing is the one an Input's cookie fields use, so a handler's
+// cookie field and this method read the same header the same way (ADR 0043). The value is a substring of the
 // request's copy of the head and nothing is allocated; like Header it keeps working on a Request
-// kept past the call, and returns what that request sent. A handler reads its cookies through its
-// Input's Cookie section instead; this is for a middleware that decides before the Input exists.
+// kept past the call, and returns what that request sent. A handler reads its cookies through a
+// field of its Input tagged cookie:"name" instead; this is for a middleware that decides before the Input exists.
 func (r Request) Cookie(name string) (value string, ok bool) {
 	if name == "" {
 		return "", false

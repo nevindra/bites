@@ -6,9 +6,16 @@
 //
 //	clk := bitetest.NewClock()
 //	app := bites.New(bites.Options{Clock: clk})
-//	app.Public().Get("/users/{id}", users.Get)
-//	srv := bitetest.New(t, app)
-//	resp := srv.Do(bitetest.Request{Method: "GET", Target: "/users/abc"})
+//	app.Public().Get("/users/{id}", getUser)
+//	c := bitetest.New(t, app) // runs app.Check, serves the app and stops it when the test ends
+//
+//	c.Get("/users/7").Expect(200)                                       // fails the test on another status
+//	c.Get("/users/abc").Expect(400).ExpectInvalid("path.id")            // the 400 names the field
+//	user := bitetest.JSON[User](c.Get("/users/7").Expect(200))          // decoded as a client would
+//	c.WithHeader("X-Token", "t").Post("/users", map[string]any{"name": "Ada"}).Expect(201)
+//	clk.Advance(time.Minute)                                            // time moves only when told to
+//
+//	resp := c.Do(bitetest.Request{Method: "GET", Target: "/users/abc"}) // a request with every part named
 //
 // What it cannot simulate is the kernel: a reset connection, a partial write and a full socket
 // buffer are covered by the engine's own loopback tests.
@@ -276,8 +283,8 @@ type Request struct {
 	JSON any
 	// Form is the request body as a Form (its keys are the wire names, its files FileField values
 	// made with File) or as the value of the route's Form field, written as a client of the app
-	// writes the form: each text field under its wire name (the app's naming policy and the type's
-	// WireNames), a list as repeated fields, an Opt that is absent left out. The body is
+	// writes the form: each text field under its wire name (the app's naming policy, or the
+	// member's form tag), a list as repeated fields, an Opt that is absent left out. The body is
 	// multipart/form-data when the Form holds a file, or the route's value has a file field, and
 	// application/x-www-form-urlencoded otherwise. A file field of a route's value is never sent,
 	// since it holds no content a test can give: send a Form with File values instead.

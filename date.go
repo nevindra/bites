@@ -7,7 +7,7 @@ import (
 )
 
 // Date is a calendar date: a year, a month and a day with no time of day and no zone (ADR 0042).
-// It is read from YYYY-MM-DD in every section and a JSON body, written the same way, and described
+// It is read from YYYY-MM-DD in a path, query, header, cookie or Form field and a JSON body, written the same way, and described
 // as type string, format date. A text that is not a calendar day (a timestamp, 2026-02-30, a year
 // outside 1 to 9999, 2026-1-3) is a 400 saying "expected a date as YYYY-MM-DD", which never holds
 // the client's value. It is decoded where it lies and costs no allocation.

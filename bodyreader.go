@@ -18,12 +18,12 @@ import (
 // passes, so an 8 MiB body costs the handler's own choices, not 8 MiB.
 //
 //	type PutPart struct {
-//		Path struct{ ID string }
+//		ID   string `path:"id"`
 //		Body bites.BodyReader
 //	}
 //
 //	func putPart(ctx context.Context, in PutPart) (bites.NoContent, error) {
-//		_, err := io.Copy(store.Writer(in.Path.ID), in.Body)
+//		_, err := io.Copy(store.Writer(in.ID), in.Body)
 //		return bites.NoContent{}, err
 //	}
 //
@@ -31,12 +31,12 @@ import (
 // may receive is a decision of the application, so there is no default and a route without one is
 // refused at Registration. BodyTimeout defaults to max(30 s, MaxBody / 128 KiB/s), as for an
 // Upload, and covers the whole body from the first Read. MaxInFlight(n) bounds the bodies in
-// flight. The media type is not checked: a handler that wants one checks the Header section. A
+// flight. The media type is not checked: a handler that wants one reads the Content-Type header into a field of its Input (`header:"Content-Type"`). A
 // request with no body reads as an empty one: the first Read returns io.EOF.
 //
 // The error Read returns when the body is refused (too large, too slow, cut short, malformed) is a
 // *StatusError with the status the client should see, so returning it answers correctly; the
-// connection is closed after the answer. The Section values of the Input are decoded, and
+// connection is closed after the answer. The other fields of the Input are decoded, and
 // Validate has run, before the handler is called; the body has not been read.
 //
 // A BodyReader is valid only while the handler runs. Once the handler has returned, Read fails

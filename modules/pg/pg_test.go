@@ -763,6 +763,11 @@ func TestATamperedCursorIsA400AndNeverA500(t *testing.T) {
 			t.Errorf("after=%s: %d %s; want a 400", bad, r.Status, r.Text())
 		}
 	}
+	// Altered inside the base64url alphabet, so the FeedQuery tag lets it through to Fetch, which
+	// names the parameter all the same.
+	for _, bad := range []string{"not_base64url_json", "bm90IGpzb24", "WyJ4Il0", other, string(first.Next.Or("")) + "A", "A" + string(first.Next.Or(""))[1:]} {
+		srv.Get(base + "&after=" + bad).Expect(400).ExpectInvalid("query.after")
+	}
 	r := srv.Get(base + "&after=bad*")
 	if !strings.Contains(r.Text(), "query.after") {
 		t.Errorf("a cursor that is not base64url does not name the parameter: %s", r.Text())

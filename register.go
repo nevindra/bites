@@ -148,15 +148,15 @@ const (
 )
 
 // RejectUnknownQueryKeys makes a request to this route a 400
-// when its query holds a key the Query section does not name, located query.<key> (ADR 0015).
-// By default such a key is ignored. A route without a Query section is held to it too: it takes
-// no query at all. The last of it and AcceptUnknownQueryKeys given to a route wins.
+// when its query holds a key that no field of the Input names with a query tag, located
+// query.<key> (ADR 0015). By default such a key is ignored. A route whose Input has no query
+// field is held to it too: it takes no query at all. The last of it and AcceptUnknownQueryKeys given to a route wins.
 func RejectUnknownQueryKeys() RouteOption {
 	return func(c *routeConfig) { c.unknownQuery = queryReject }
 }
 
-// AcceptUnknownQueryKeys lets this route ignore query keys its
-// Query section does not name, as a route does by default. It is the way out of
+// AcceptUnknownQueryKeys lets this route ignore query keys that no field of its Input names with a
+// query tag, as a route does by default. It is the way out of
 // Options.RejectUnknownQueryKeys for the route that must tolerate tracking parameters it did not
 // ask for.
 func AcceptUnknownQueryKeys() RouteOption {

@@ -9,7 +9,7 @@ import (
 )
 
 // NewID returns a new identifier for a row or a resource an application shows to its clients: a
-// version 7 UUID (RFC 9562), a standard library uuid.UUID that every Section decodes, every JSON
+// version 7 UUID (RFC 9562), a standard library uuid.UUID that every path, query, header, cookie and Form field decodes, every JSON
 // body writes as its hyphenated lowercase text, the API document describes as format uuid and a
 // Postgres uuid column stores. Its first 48 bits are the time in milliseconds on the clock of
 // the app that ctx belongs to ([Now]: the one Options.Clock gave, so a test moves it), so identifiers
