@@ -1,6 +1,6 @@
 # Tools
 
-**The programs of the repository: `bites new`, which writes a new application, `bites mcp`, which serves it to an agent, `bites-doc` for the API document's prose, `bites-site` for the static site and `release`, which tags a version, with their flags and what they refuse.**
+**The programs of the repository: `bites new`, which writes a new application, `bites ts`, which writes a TypeScript client from its API document, `bites mcp`, which serves it to an agent, `bites-doc` for the API document's prose, `bites-site` for the static site and `release`, which tags a version, with their flags and what they refuse.**
 
 **Guide:** [a new application](../guide/new-application.md), [doc comments](../guide/doc-comments.md) and [the documentation site](../guide/documentation-site.md) and [releasing](../guide/releasing.md) · **Design:** [New applications](../design/new-application.md), [Documentation tooling](../design/docs-tooling.md)
 
@@ -32,6 +32,18 @@ The application it writes is one binary whose first argument names what it runs 
 | `help` | nothing | the list of commands | 0 |
 
 A line of `check` is `APP_NAME (-name): what to change` for a setting, as `config` names it, or `routes:`, `database:`, `deliverReset (jobs.go):` or `deliverVerification (jobs.go):` for the part of the setup. The checks: the settings load (each problem is a finding, and nothing else is checked then); `app.Check` accepts the routes (`routes:` with its error, every mistake at once); the pool's `Check` connects and prepares every declared statement against the schema (`database:` with its error); the database URL has `sslmode=require`, `verify-ca` or `verify-full` unless its host is this machine; `TrustedProxies` is stated; and with `-auth` the session and signing keys differ, `Origins`, `ResetPage` and `VerifyPage` are `https`, and `deliverReset` and `deliverVerification` are not the placeholder. `check` applies no migration, so on a database no role has started against, the `database:` finding names the missing tables and says to start a role once. A command of the application is an entry of `commands()` in `commands.go`, run as `app <name> [args]` with the `Deps` of the app; a name that a role or a built-in command has stops the binary at start, naming both.
+### `bites ts`
+
+```text
+bites ts [-o path] [document.json]
+```
+
+Writes one TypeScript client from the API document ([ADR 0114](../adr/0114-bites-ts-writes-a-typed-typescript-client-from-the-api-document-and-refuses-what-it-cannot-type.md), [guide](../guide/openapi.md#a-typescript-client)). The document is `document.json`, or, with no file, what `go run . openapi` prints in the current directory.
+
+- `-o path` writes the client to `path`; without it the client goes to standard output. A flag may come before or after the document.
+- The file has no dependency, uses `fetch` and has no timestamp. Each operation is a method named by its operationId, each schema a type, and each answer that is not 2xx a thrown `ProblemError`. A WebSocket route has no method and is named on standard error as `bites ts: left out: <operationId> (...)`.
+- It exits 2, with the usage, for more than one document, an unknown flag or a missing value for `-o`, and 1 for a document it cannot read or map: an operation with no operationId, no 2xx answer, a keyword with no TypeScript type, or a schema named like one of the client's own (`Problem`, `Client`), each named with what to change, all at once.
+
 ### `bites mcp`
 
 ```text

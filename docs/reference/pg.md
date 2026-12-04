@@ -756,11 +756,11 @@ NewFactory declares the rows of `table` that `build` makes, at package level in 
 
 ```go
 var userFactory = pg.NewFactory(users, func(n int) User {
-	return User{Email: fmt.Sprintf("user%d@example.test", n), Name: "User " + strconv.Itoa(n)}
+	return User{Email: fmt.Sprintf("user%d@example.test", n)}
 })
 
-u, err := userFactory.Insert(ctx, db)                                         // the defaults
-admin, err := userFactory.Insert(ctx, db, func(u *User) { u.Role = "admin" }) // one field changed
+u, err := userFactory.Insert(ctx, db)                                              // the defaults
+grown, err := userFactory.Insert(ctx, db, func(u *User) { u.Age = bites.Some(30) }) // one field changed
 ```
 
 `build` is given `n`, which is 1 for the first row the factory makes and one more for each next (an atomic counter, so safe from many goroutines), and writes each unique column from it. It leaves a field tagged `default` at its zero value, so the column's default applies. A row of another table that this row refers to is made first and given by an override (`func(o *Order) { o.UserID = u.ID }`), which keeps each factory about one table and inserts nothing that was not asked for. It panics, naming the line, for a nil table or `build`.

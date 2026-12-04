@@ -27,10 +27,10 @@ GET /search?page=0&color=blue HTTP/1.1
 HTTP/1.1 400 Bad Request
 Content-Type: application/problem+json
 
-{"title":"Bad Request","status":400,"errors":[{"location":"query.page","message":"expected a positive integer","rule":"positive"},{"location":"query.color","message":"expected one of: red, green","rule":"values"}]}
+{"title":"Bad Request","status":400,"errors":[{"location":"query.page","message":"expected an integer of at least 1","rule":"range","min":1},{"location":"query.color","message":"expected one of: red, green","rule":"values"}]}
 ```
 
-The `rule` is one of `type`, `required`, `length`, `range`, `items`, `members`, `unique`, `multiple`, `pattern`, `format`, `nonempty`, `positive`, `values` and `check`; `length`, `range`, `items` and `members` also carry the bounds as `min` and `max` (a `range` on a float whose bound excludes its value names it `exclusive_min` or `exclusive_max`), `multiple` carries the step as `multiple`, and `format` carries a `format` member naming the format (`"format":"email"`), as in `{"location":"body.room","message":"must be between 3 and 40 characters","rule":"length","min":3,"max":40}`, so a client can show "between 3 and 40" in its own language. A mistake without a code has no `rule` member, and an error from your `Validate` method never has one. The server does not translate; the code is what lets the client do it.
+The `rule` is one of `type`, `required`, `length`, `range`, `items`, `members`, `unique`, `multiple`, `pattern`, `format`, `values` and `readonly`; `length`, `range`, `items` and `members` also carry the bounds as `min` and `max` (a `range` on a float whose bound excludes its value names it `exclusive_min` or `exclusive_max`), `multiple` carries the step as `multiple`, and `format` carries a `format` member naming the format (`"format":"email"`), as in `{"location":"body.room","message":"must be between 3 and 40 characters","rule":"length","min":3,"max":40}`, so a client can show "between 3 and 40" in its own language. A mistake without a code has no `rule` member, and an error from your `Validate` method never has one. The server does not translate; the code is what lets the client do it.
 
 At most 20 errors are listed, with `"truncated":true` when there were more, so a body of a million bad items cannot become a million-line answer. A message never echoes the client's value, and a field name the client sent is echoed cut to 64 bytes, so an error answer cannot be used to reflect content. An error from a `Validate` method is listed in the same answer ([Validation](./validation.md)), and so is one a handler returns when it finds a field wrong only after a lookup:
 
@@ -254,7 +254,7 @@ HTTP/1.1 400 Bad Request
 Content-Type: application/problem+json
 X-Request-ID: 4256382ac0011b6f
 
-{"title":"Bad Request","status":400,"errors":[{"location":"query.page","message":"expected a positive integer","rule":"positive"}],"request_id":"4256382ac0011b6f"}
+{"title":"Bad Request","status":400,"errors":[{"location":"query.page","message":"expected an integer of at least 1","rule":"range","min":1}],"request_id":"4256382ac0011b6f"}
 ```
 
 A refusal of the request head (431) is answered before any middleware has run, so it has no ID to carry. After a panic the `request_id` is in the body and in the `RequestID` middleware's header, and the CORS headers are there for an allowed origin, so a browser shows the 500 ([ADR 0028](../adr/0028-panics-are-recovered-by-the-engine.md)).

@@ -28,7 +28,7 @@ type Config struct {
 }
 ```
 
-`SpecURL` is where the document is served, the path given to `App.OpenAPI`; it is required, and behind a prefix it carries the prefix. `Title` is the page title (`API reference` when empty). `UI` is `Swagger` (the zero value) or `Scalar`. `Version` is the exact CDN version of the interface, the package's default for the UI when empty. `CDN` is the base of the CDN, `https://cdn.jsdelivr.net/npm` when empty; set it to a mirror to keep the page working with no third party. `ScriptIntegrity` and `StyleIntegrity` are Subresource Integrity values (`sha384-...`) of the script and the stylesheet at that version, added to the tags when set; Swagger UI has both, Scalar the script only.
+`SpecURL` is where the document is served, the path given to `Router.OpenAPI`; it is required, and behind a prefix it carries the prefix. `Title` is the page title (`API reference` when empty). `UI` is `Swagger` (the zero value) or `Scalar`. `Version` is the exact CDN version of the interface, the package's default for the UI when empty. `CDN` is the base of the CDN, `https://cdn.jsdelivr.net/npm` when empty; set it to a mirror to keep the page working with no third party. `ScriptIntegrity` and `StyleIntegrity` are Subresource Integrity values (`sha384-...`) of the script and the stylesheet at that version, added to the tags when set; Swagger UI has both, Scalar the script only.
 
 ### `docsui.UI`
 

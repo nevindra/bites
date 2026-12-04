@@ -106,7 +106,7 @@ GET /users/abc
 HTTP/1.1 400 Bad Request
 Content-Type: application/problem+json
 
-{"title":"Bad Request","status":400,"errors":[{"location":"path.id","message":"expected an integer"}]}
+{"title":"Bad Request","status":400,"errors":[{"location":"path.id","message":"expected an integer","rule":"type"}]}
 ```
 
 `app.Public()` says anyone may call the routes added to it, and `app.Require(bites.Allow(fn))` says who may; the App has no route methods, so a route that says neither does not compile. A route that cannot work never starts: `app.Check()`, which `ListenAndServe` and `bitetest.New` call first, returns every such mistake at once, each naming the route, the field and the line:

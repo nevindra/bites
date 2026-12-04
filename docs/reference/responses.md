@@ -672,7 +672,6 @@ Refused at Registration:
 | `T` does not implement the output | `Returns[bites_test.Empty]: bites_test.Empty does not implement bites_test.namer, the type the handler returns` |
 | the same `T` twice | `Returns[bites_test.User] is given twice` |
 | the output is not an interface | `Returns[bites_test.User] is given, but the handler returns bites_test.User, which is not an interface: Returns declares what an interface return may hold` |
-| given to a group | `Returns[bites_test.User] is given to a group, but each route's handler returns its own types: give it to the route` |
 | `T` a pointer or an interface | `Returns[*bites_test.User] names a pointer; declare bites_test.User, which the handler may return by value or by pointer` |
 | `T` a OneOf, or `Returns` on a route that returns one | see [`OneOf2`](#oneof2) |
 | `T` a stream on a HEAD route, or on a WebSocket route | the HEAD refusal above; `Returns lists the answers of a handler that returns an interface, but a WebSocket handler returns an Inbox and answers 101: its messages are the Socket's and the Inbox's types` |

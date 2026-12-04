@@ -43,7 +43,7 @@ name=Bob&tags=a&tags=b&age=x&zip=1
 HTTP/1.1 400 Bad Request
 Content-Type: application/problem+json
 
-{"title":"Bad Request","status":400,"errors":[{"location":"body.age","message":"expected an integer"},{"location":"body.zip","message":"unknown field"}]}
+{"title":"Bad Request","status":400,"errors":[{"location":"body.age","message":"expected an integer","rule":"type"},{"location":"body.zip","message":"unknown field"}]}
 ```
 
 A form with no file field is read as urlencoded only: a `multipart/form-data` body sent to it is a 415 that says the form has no file field, so it is not read as multipart. It stays a body read whole, like JSON, so [`Decompress`](../reference/input.md#decompress), `Idempotency` and the allocation budget apply to it, and the API document states one media type. `Form` must be a struct taken by value, and a `Body` beside it is refused (a request has one body). A `Null` member or a nested struct in it is refused at Registration with the text a query field gets, and so is a `Form` on a `GET` route. A form has at most 64 fields and 8 lists, and at most `Limits.MaxFields` (100) keys in a request; raise that app-wide with [`Options.Limits`](../reference/app.md#options) ([Limits and timeouts](./limits.md)).
@@ -145,7 +145,7 @@ func create(save func(title string, size int64, r io.Reader) error) func(context
 }
 ```
 
-Route it with no `MaxBody` at all: `app.Public().Post("/listings", create(save))`. **The most the route may receive is derived at Registration** from the form: the `maxsize` of every file member (a list of files is `maxsize` times its `max`, so `Cover` once, `Gallery` 8 times and `Floor` once is 10 files of 5 MiB), plus `Limits.MaxFormBytes` (1 MiB by default) when the form has any text field, plus 1 KiB of framing for each of the route's `MaxParts` parts (128 by default, so 128 KiB). A browser writes about 200 bytes of framing for a part; 1 KiB covers a boundary line, a `Content-Disposition` with a 255-byte file name and a `Content-Type`. The start-up log says so, as `upload POST /listings: max body bytes, derived from the Form's maxsize, MaxFormBytes and MaxParts` with `source=default`, and the body timeout is derived from it as for any upload. A `MaxBody` you give, on the route or a group above it, is kept when it is at least the derived number and refused, naming that number, when it is smaller; a number written by hand drifts from the types, which is why none is needed. A list of files with no `max` cannot be derived from, so the route is refused until it is given `MaxBody` (a file with no `maxsize` is refused as a rule mistake). Files past the `max` are a 400 at the field and are not received.
+Route it with no `MaxBody` at all: `app.Public().Post("/listings", create(save))`. **The most the route may receive is derived at Registration** from the form: the `maxsize` of every file member (a list of files is `maxsize` times its `max`, so `Cover` once, `Gallery` 8 times and `Floor` once is 10 files of 5 MiB), plus `Limits.MaxFormBytes` (1 MiB by default) when the form has any text field, plus 1 KiB of framing for each of the route's `MaxParts` parts (128 by default, so 128 KiB). A browser writes about 200 bytes of framing for a part; 1 KiB covers a boundary line, a `Content-Disposition` with a 255-byte file name and a `Content-Type`. The start-up log says so, as `upload POST /listings: max body bytes, derived from the Form's MaxSize, MaxFormBytes and MaxParts` with `source=default`, and the body timeout is derived from it as for any upload. A `MaxBody` you give the route is kept when it is at least the derived number and refused, naming that number, when it is smaller; a number written by hand drifts from the types, which is why none is needed. A list of files with no `max` cannot be derived from, so the route is refused until it is given `MaxBody` (a file with no `maxsize` is refused as a rule mistake). Files past the `max` are a 400 at the field and are not received.
 
 - **A file is valid only while the handler runs.** After the handler returns, `Open` and every reader from it return `ErrUploadClosed`, whether the file is small or large, so a goroutine that kept one fails the same way every time. A handler that wants the file after it returns (a queue, a worker) copies it inside the handler.
 - **Small files stay in memory and large ones go to a temporary file.** Up to 256 KiB of files a request, and 32 MiB for the whole app (`Limits.UploadMemory`), are kept in memory; a file that would pass either goes to an unlinked temporary file in `Limits.UploadDir` (`os.TempDir()` by default) and the client is told nothing. Both figures are judgements, not measurements of your workload. The framework closes the file when the request ends, so a panic or a crash leaves nothing in the directory. If the directory is on `tmpfs`, the start-up log warns that a file written there is memory.
@@ -219,7 +219,7 @@ POST /up: Up.Body is an Upload, but the route has no MaxBody: how much a route m
 	registered at main.go:15
 ```
 
-- an `Upload` route with no `MaxBody`, on the route or a group;
+- an `Upload` route with no `MaxBody`;
 - an `Upload` on a `GET`, `HEAD` or `DELETE` route;
 - an `Upload` held by a JSON body, a list, or a text field;
 - a `BodyReader` with no `MaxBody`, on a `GET`, `HEAD` or `DELETE` route, or held by a JSON body or a list;

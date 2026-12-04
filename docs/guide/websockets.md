@@ -389,7 +389,7 @@ By default the origin's host and port must equal the request's `Host`, or, behin
 // for every WebSocket route of the app
 app = bites.New(bites.Options{WebSocketOrigins: []string{"https://app.example.com"}})
 
-// for one route, or a group; the nearest list replaces the enclosing one
+// for one route; the route's list replaces the app's
 app.Public().WebSocket("/chat", (&Chat{}).Join, bites.AllowOrigins("https://app.example.com", "http://localhost:5173"))
 ```
 
@@ -414,7 +414,7 @@ The other handshake answers are 405 with `Allow: GET` for another method, 400 fo
 
 **Everything a client sends and everything queued for it is bounded, and a socket that passes a bound is closed with the status RFC 6455 gives.** The defaults are on the [limits page](./limits.md#websocket-limits).
 
-- [`MaxMessage(n)`](../reference/websocket.md#maxmessage) sets the most bytes of one reassembled message on a route or a group (64 KiB by default); over it the socket is closed with `CloseMessageTooBig` (1009). It cannot exceed the app-wide reassembly budget, which is refused at Registration.
+- [`MaxMessage(n)`](../reference/websocket.md#maxmessage) sets the most bytes of one reassembled message on a route (64 KiB by default); over it the socket is closed with `CloseMessageTooBig` (1009). It cannot exceed the app-wide reassembly budget, which is refused at Registration.
 - A message not finished within the message timeout closes with `ClosePolicyViolation` (1008), and the memory all sockets hold for messages being assembled is one app-wide budget; a socket that would pass it closes with `CloseTryAgainLater` (1013).
 - **A socket's send queue is bounded, 1 MiB by default.** `Send` and `Publish` never block; a message that would overflow the queue makes `Send` return [`ErrSendQueueFull`](../reference/websocket.md#errsendqueuefull) and closes the socket with `ClosePolicyViolation`. The bytes queued on all sockets together are bounded too (64 MiB), and a socket that would pass that closes with `CloseTryAgainLater` ([ADR 0037](../adr/0037-a-slow-reader-is-closed-not-buffered-forever.md)). A reader that falls behind loses its connection and does not grow the server's memory.
 - **The server pings every socket every 30 seconds and closes it at the second ping in a row that goes unanswered**, with `ClosePolicyViolation`. Any pong, solicited or not, counts. All sockets share one timer wheel, so an idle socket holds no timer of its own ([ADR 0039](../adr/0039-heartbeats-run-on-one-timer-wheel.md)). A burst of more than 32 pings or pongs closes with `ClosePolicyViolation`.

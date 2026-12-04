@@ -785,6 +785,6 @@ Every piece runs over `bitetest`'s in-memory connections. `bitetest.Request.Remo
 ```go
 secret := []byte("a test secret of at least 32 bytes")
 tok := jwttest.Token(t, secret, "k1", map[string]any{"sub": "ada", "exp": time.Now().Add(time.Hour).Unix()})
-req := bitetest.Request{Method: "GET", Target: "/me", Header: map[string][]string{"Authorization": {"Bearer " + tok}}}
-_ = req
+srv := bitetest.New(t, app) // an app whose verifier holds secret
+srv.WithHeader("Authorization", "Bearer "+tok).Get("/me").Expect(200)
 ```

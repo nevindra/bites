@@ -96,7 +96,7 @@ So the smallest body `placeOrder` accepts is:
 {"customer": "Ada", "lines": [{"sku": "A1", "qty": 2}], "note": null}
 ```
 
-A value converts back to a plain Go value where you need one: `string(in.Body.Name)` for a named string type, `in.Express.Or(false)` for an `Opt`. When a rule belongs to a type of your own (`type CustomerName string` with its own `UnmarshalText`), your service can take that type and nothing converts. The [API document](./openapi.md) lists every field with its wire name, type, whether it is required and its bounds, which is the quickest way to see an Input whole.
+A value converts back to a plain Go value where you need one: `string(in.Body.Name)` for a named string type, `in.Express.Or(false)` for an `Opt`. When a value is read by a type of your own (`type CustomerName string` with its own `UnmarshalText`), your service can take that type and nothing converts. The [API document](./openapi.md) lists every field with its wire name, type, whether it is required and its bounds, which is the quickest way to see an Input whole.
 
 **A struct of tagged fields may be embedded, so a filter or a page is written once.** `struct{ Filter; Paging }` embedded in an Input reads the fields of both as the Input's own, under their own tags; two embedded structs with a field of one wire name are refused as any two fields with one wire name are. Embed by value; an embedded pointer is refused. A field's description is its doc comment, which the API document reads ([descriptions](./openapi.md)).
 
@@ -108,7 +108,7 @@ A value converts back to a plain Go value where you need one: `string(in.Body.Na
 
 **A field tagged `query:"name"` is read from the query string by that name, and a key the Input does not name is ignored unless you ask for it to be refused.** A repeated key fills a list: `?coupon=a&coupon=b` gives `Coupon` two values. A comma is not a separator, because values contain commas ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)). An API that already sends `?stage=won,lost` tags the field `query:"stage,comma"` instead ([a list sent as one value](#a-list-sent-as-one-comma-separated-value)), and `?filter[name]=x&filter[age]=3` is a [map](#a-map-in-the-query).
 
-**An ignored key hides a misspelled filter.** `?knid=government` against a `Kind` field returns every row, and the answer looks exactly like a filter that worked. [`RejectUnknownQueryKeys()`](../reference/input.md#rejectunknownquerykeys) on a route or a group, or [`Options.RejectUnknownQueryKeys`](../reference/app.md#options) for the whole app, makes each such key a 400 located `query.knid` with the sentence `unknown query parameter` and what the route takes (`; did you mean "kind"?; this route takes kind, page, tags`: the nearest declared key when one is close, then the declared keys), and [`AcceptUnknownQueryKeys()`](../reference/input.md#acceptunknownquerykeys) takes one route back out (a link shortener adds parameters to URLs your API did not ask for). The app-wide switch holds a route with no query field too: it takes no query at all. The default stays lenient because the parameters a proxy or an analytics tag adds would otherwise break working clients ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)).
+**An ignored key hides a misspelled filter.** `?knid=government` against a `Kind` field returns every row, and the answer looks exactly like a filter that worked. [`RejectUnknownQueryKeys()`](../reference/input.md#rejectunknownquerykeys) on a route, or [`Options.RejectUnknownQueryKeys`](../reference/app.md#options) for the whole app, makes each such key a 400 located `query.knid` with the sentence `unknown query parameter` and what the route takes (`; did you mean "kind"?; this route takes kind, page, tags`: the nearest declared key when one is close, then the declared keys), and [`AcceptUnknownQueryKeys()`](../reference/input.md#acceptunknownquerykeys) takes one route back out (a link shortener adds parameters to URLs your API did not ask for). The app-wide switch holds a route with no query field too: it takes no query at all. The default stays lenient because the parameters a proxy or an analytics tag adds would otherwise break working clients ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)).
 
 ## Reading a header or a cookie
 
@@ -247,7 +247,7 @@ Content-Type: application/json
 HTTP/1.1 400 Bad Request
 Content-Type: application/problem+json
 
-{"title":"Bad Request","status":400,"errors":[{"location":"path.shop_id","message":"expected an integer"},{"location":"query.express","message":"expected true or false"},{"location":"header.Idempotency-Key","message":"required"},{"location":"body.lines[1].qty","message":"expected an integer"},{"location":"body.note","message":"expected a string"}]}
+{"title":"Bad Request","status":400,"errors":[{"location":"path.shop_id","message":"expected an integer","rule":"type"},{"location":"query.express","message":"expected true or false","rule":"type"},{"location":"header.Idempotency-Key","message":"required","rule":"required"},{"location":"body.lines[1].qty","message":"expected an integer","rule":"type"},{"location":"body.note","message":"expected a string","rule":"type"}]}
 ```
 
 Three more answers are worth knowing:
@@ -386,7 +386,7 @@ A form is read by the `Form` field (multipart when it holds a file) and a multip
 
 ## Limits on the request
 
-**A request is bounded before your code sees it.** A head over 8 KiB is a 431, a body over 1 MiB is a 413, a slow body is a 408, and JSON nested deeper than 64 levels is a 400. All are on by default and change for the app, a group or a route: [`MaxBody`](../reference/input.md#maxbody) and [`BodyTimeout`](../reference/input.md#bodytimeout) are route options, and [`Options.Limits`](../reference/app.md#options) sets the app's. See [Limits and timeouts](./limits.md) and [ADR 0024](../adr/0024-limits-are-on-by-default.md).
+**A request is bounded before your code sees it.** A head over 8 KiB is a 431, a body over 1 MiB is a 413, a slow body is a 408, and JSON nested deeper than 64 levels is a 400. All are on by default and change for the app or a route: [`MaxBody`](../reference/input.md#maxbody) and [`BodyTimeout`](../reference/input.md#bodytimeout) are route options, and [`Options.Limits`](../reference/app.md#options) sets the app's. See [Limits and timeouts](./limits.md) and [ADR 0024](../adr/0024-limits-are-on-by-default.md).
 
 ## Where to go next
 

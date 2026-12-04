@@ -246,8 +246,8 @@ func TestSignUpSendsTheWelcomeThenTheReminderADayLater(t *testing.T) {
 	srv := bitetest.New(t, app)
 
 	srv.Post("/signup", map[string]string{"email": "ada@example.com"}).Expect(201)
-	if got := pgjobstest.Enqueued(t, jobs, welcome); len(got) != 1 || got[0].Args.Email != "ada@example.com" {
-		t.Fatalf("enqueued %+v, want the welcome mail for ada", got)
+	if got := pgjobstest.Enqueued(t, jobs, welcome); len(got) != 1 || got[0].Args.UserID == 0 {
+		t.Fatalf("enqueued %+v, want one welcome mail for the new user", got)
 	}
 	if n := pgjobstest.RunDue(t, jobs); n != 1 || len(mail.sent) != 1 {
 		t.Fatalf("RunDue ran %d; sent %v", n, mail.sent)

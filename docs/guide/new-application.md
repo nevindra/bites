@@ -108,7 +108,7 @@ Every route states who may call it ([Policies](./policies.md)). Without `-auth` 
 | `POST /auth/sign-in` | anyone | `Accounts.Attempt` of the [auth module](../reference/auth.md): a wrong password and an email with no account are the same 401, in the same time; 5 tries a minute per email, then a 429 |
 | `POST /auth/password-reset` | anyone | always 202; for an account, queues a job that hands a signed link to `deliverReset` |
 | `POST /auth/password-reset/confirm` | whoever holds the link | sets the new password and ends every session; a used or older link is a 410 |
-| `POST /auth/verify-email/confirm` | whoever holds the link | sets `email_verified_at` if it is NULL and answers 204, the same 204 when used again; a changed link is a 403, an expired one or one for another address a 410 |
+| `POST /auth/verify-email/confirm` | whoever holds the link | sets `email_verified_at` if it is NULL and answers 204, the same 204 when used again; a changed or expired link is a 403, one for an address the account no longer has a 410 |
 | `POST /auth/verify-email` | signed in | always 202; queues a new verification link unless the email is verified; 5 a minute per user |
 | `GET /auth/me` | signed in | the user, with `email_verified` |
 | `POST /auth/sign-out` | signed in | ends this session |

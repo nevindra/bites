@@ -19,9 +19,9 @@ What Registration refuses (rows of the refusal table, after the label `WebSocket
 | Mistake | Reason in the message |
 |---|---|
 | a nil handler | `the handler is nil` |
-| a wildcard and no `path` field | `the pattern has {id}, but Empty has no path field` |
-| an Input with a `Body` | `BodyOnGet.Body is a Body section, but a GET route has no request body` |
-| an untagged Input field no Provider covers | `WithAuth.Auth is not a section (Path, Query, Header, Cookie, Form or Body), and no Provider of string covers this route` |
+| a wildcard and no `path` field | ``the pattern has {id}, but Empty has no field tagged path:"id": add one, as ID string `path:"id"` `` |
+| an Input with a `Body` | `BodyOnGet.Body is the request body, but a GET route has no request body` |
+| an untagged Input field no Provider covers | `WithAuth.Auth has no source: give it a path, query, header or cookie tag, name it Body or Form, or provide its type string with app.Provide` |
 | a Socket that sends a status wrapper | `the handler's Socket sends OK[...], one of the framework's response types; a WebSocket message is a plain value, written as JSON (or []byte, written as a binary frame), and has no status or headers` |
 | an `Out` that cannot be written as JSON | `the Socket's message type cannot be written as JSON: chan int: a field of kind chan cannot be encoded` |
 | a `Msg` that is a number or other scalar | `the Inbox's message type is int; a message is a struct, slice or map (read as JSON), []byte or Raw[T]` |
@@ -369,7 +369,7 @@ DefaultWebSocketCompressionMinSize is the `MinSize` of a `WebSocketCompression` 
 func MaxMessage(n int) RouteOption
 ```
 
-MaxMessage sets the most bytes of one message, reassembled, this WebSocket route (or every WebSocket route of this group) accepts; over it the socket is closed with `CloseMessageTooBig`. It must be positive and not above the app's `Limits.ReassemblyBudget`. The default is `Limits.MaxMessage`, 64 KiB. It has no effect on a route that is not a WebSocket.
+MaxMessage sets the most bytes of one message, reassembled, this WebSocket route accepts; over it the socket is closed with `CloseMessageTooBig`. It must be positive and not above the app's `Limits.ReassemblyBudget`. The default is `Limits.MaxMessage`, 64 KiB. It has no effect on a route that is not a WebSocket.
 
 ### `AllowOrigins`
 
@@ -377,9 +377,9 @@ MaxMessage sets the most bytes of one message, reassembled, this WebSocket route
 func AllowOrigins(origins ...string) RouteOption
 ```
 
-AllowOrigins lets the listed origins open a WebSocket on this route, or on every WebSocket route of this group, besides the request's own host. A browser attaches cookies to a WebSocket handshake from any site and CORS does not apply to WebSockets, so every WebSocket route checks `Origin` before its Providers run, and a refused one is a 403 problem+json. By default the Origin's authority must equal the request's `Host`, or the `X-Forwarded-Host` a trusted proxy wrote when [`TrustedProxies.ForwardedHost`](./app.md#trustedproxies) is set (what [`Request.PublicHost`](./middleware.md#requestpublichost) reads), compared without case, dropping a port only when it is the default of the Origin's own scheme; the scheme of the connection is never inferred, because behind a TLS-terminating proxy the engine sees plain HTTP. Each origin listed is a full origin, `scheme://host[:port]`, compared exactly after lower-casing. A nearer scope's list replaces an enclosing one's.
+AllowOrigins lets the listed origins open a WebSocket on this route besides the request's own host. A browser attaches cookies to a WebSocket handshake from any site and CORS does not apply to WebSockets, so every WebSocket route checks `Origin` before its Providers run, and a refused one is a 403 problem+json. By default the Origin's authority must equal the request's `Host`, or the `X-Forwarded-Host` a trusted proxy wrote when [`TrustedProxies.ForwardedHost`](./app.md#trustedproxies) is set (what [`Request.PublicHost`](./middleware.md#requestpublichost) reads), compared without case, dropping a port only when it is the default of the Origin's own scheme; the scheme of the connection is never inferred, because behind a TLS-terminating proxy the engine sees plain HTTP. Each origin listed is a full origin, `scheme://host[:port]`, compared exactly after lower-casing. A nearer scope's list replaces an enclosing one's.
 
-Refused at Registration (after the label `WebSocket /x:`, or `group "/g":`):
+Refused at Registration (after the label `WebSocket /x:`):
 
 | Mistake | Message |
 |---|---|
@@ -399,7 +399,7 @@ Decision: [ADR 0046](../adr/0046-websocket-origins-and-inbound-limits.md).
 func AllowAnyOrigin() RouteOption
 ```
 
-AllowAnyOrigin lets a page on any site open a WebSocket on this route, or on every WebSocket route of this group. It is its own name, not `AllowOrigins("*")`, so the choice shows in review and in a search: a browser attaches cookies to a WebSocket handshake from any site, so a route that authenticates by cookie is then open to cross-site hijacking. Given with `AllowOrigins` in one scope it is refused (above).
+AllowAnyOrigin lets a page on any site open a WebSocket on this route. It is its own name, not `AllowOrigins("*")`, so the choice shows in review and in a search: a browser attaches cookies to a WebSocket handshake from any site, so a route that authenticates by cookie is then open to cross-site hijacking. Given with `AllowOrigins` in one scope it is refused (above).
 
 ### `Options.WebSocketOrigins`
 

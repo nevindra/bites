@@ -133,7 +133,7 @@ admin.Get("/users/{id}", getUser,
 v1 := app.Public().Group("/v1")
 old := []bites.RouteOption{bites.Deprecated()}
 v1.Get("/users/{id}", getUser, old...) // deprecated
-v1.Group("/admin").Get("/stats", getUser, old...) // deprecated, in the nested group too
+v1.Group("/admin").Get("/stats", getUser, old...) // deprecated: the route is given old
 app.Public().Get("/users/{id}", getUser, bites.Tag("users"))
 ```
 
@@ -156,7 +156,7 @@ func deprecationHeaders(r bites.RouteInfo) (bites.Middleware, error) {
 
 <!-- compiles: body -->
 ```go
-app.UseEach(deprecationHeaders) // before the first route
+app.UseEach(deprecationHeaders)
 ```
 
 **Tag an area once instead of every route.** An API usually has one tag per area of the product: keep `bites.Tag("commitments")` in a `[]bites.RouteOption` and give it to each route of the area with `opts...`. A route that belongs to a second area adds its own `Tag`, listed after the first.
@@ -289,7 +289,7 @@ type Profile struct {
 }
 ```
 
-**A comment paragraph that starts with `Deprecated:` marks its field deprecated.** It is the convention of `go doc`, and `bites-doc` turns it into the `deprecated: true` of a `path`, `query`, `header` or `cookie` parameter, of a property of a body or of a response; the paragraph stays in the description, so a client sees why and what to use ([doc comments](./doc-comments.md#mark-a-field-deprecated), [`DeprecatedFields`](../reference/openapi.md#deprecatedfields-method)). A deprecated field is still accepted and still sent: the document states it, and nothing is refused. `Deprecated()` on a route or a group deprecates the whole operation.
+**A comment paragraph that starts with `Deprecated:` marks its field deprecated.** It is the convention of `go doc`, and `bites-doc` turns it into the `deprecated: true` of a `path`, `query`, `header` or `cookie` parameter, of a property of a body or of a response; the paragraph stays in the description, so a client sees why and what to use ([doc comments](./doc-comments.md#mark-a-field-deprecated), [`DeprecatedFields`](../reference/openapi.md#deprecatedfields-method)). A deprecated field is still accepted and still sent: the document states it, and nothing is refused. `Deprecated()` on a route deprecates the whole operation.
 
 <!-- compiles: decls -->
 ```go
@@ -322,7 +322,7 @@ app.Public().Put("/notes/{id}", func(ctx context.Context, in struct{ ID int64 `p
 }, bites.SendsHeader[string]("ETag", "The version of the note, for If-Match on the next write."))
 ```
 
-Both state and do not check, like `ErrorStatuses`: an answer of another type, or a header not named, is still sent. `MediaType` is for a route, and is refused on a route whose answers already have a media type (JSON, text, an event stream); `SendsHeader` may be given to a group too: its type says the header's schema (`SendsHeader[int]("X-Total-Count", "How many records match, before paging.")` is an integer), and it needs a description, a name not given twice, and a text type; it refuses `Content-Type` and `Location`, which `MediaType` and the answer's type (a `Created`, an `Accepted`, a redirect) state.
+Both state and do not check, like `ErrorStatuses`: an answer of another type, or a header not named, is still sent. `MediaType` is for a route, and is refused on a route whose answers already have a media type (JSON, text, an event stream); `SendsHeader`'s type says the header's schema (`SendsHeader[int]("X-Total-Count", "How many records match, before paging.")` is an integer), and it needs a description, a name not given twice, and a text type; it refuses `Content-Type` and `Location`, which `MediaType` and the answer's type (a `Created`, an `Accepted`, a redirect) state.
 
 ## Security
 

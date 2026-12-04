@@ -7,11 +7,11 @@ Every exported name of `bites`, `bitetest` and `stdhttp`, one heading each, with
 | Page | Covers |
 |---|---|
 | [App, Routers, options and serving](./app.md) | `New`, `App`, `Options`, `Check` and `RegistrationErrors`, `Router` and its route methods, `Use`, `ListenAndServe` and `Serve`, several listeners, `TLS` and Unix sockets, Components (`Manage`, `Runner`, `Checker`, `Readier`, `Migrator`), TLS certificates (`Certs`), shutdown, `Limits` and `Compression`, `TrustedProxies`, `Clock`, naming policies, `RegistrationError` |
-| [Input types](./input.md) | the source and rule tags, `Opt`, `Null`, the constraint types, `Form`, `Raw`, `Upload` and `Part`, and the options that bound a body |
+| [Input types](./input.md) | the source and rule tags, `Opt`, `Null`, `Form`, `Raw`, `Upload` and `Part`, and the options that bound a body |
 | [Responses](./responses.md) | the status wrappers, `Text`, `Bytes`, `File`, `Static`, `Header`, `Cookie`, `OneOf2` to `OneOf4`, `Returns`, `Stream`, `Events`, `EventSender` and their errors |
 | [Errors](./errors.md) | `StatusError` and its constructors, `Invalid` and `FieldError`, `ErrClientGone` and `Cause`, and the problem+json shape |
 | [Middleware](./middleware.md) | `Middleware`, `Request`, `Response`, `Next`, `Use`, `CORS`, `RequestID` and `Timeout` |
-| [Observability](./observability.md) | `Observer`, `Outcome`, `Options.Observers`, `AccessLog`, `Metrics` and `ServeMetrics`, `Trace` and `Options.TraceContext`, `Options.Health`, `Options.ShutdownDelay` and `SetReady` |
+| [Observability](./observability.md) | `Observer`, `Outcome`, `Options.Observers`, `AccessLog`, `Metrics` and `ServeMetrics`, `Trace` and `Options.TraceContext`, `Options.Health` and `Options.ShutdownDelay` |
 | [Idempotency](./idempotency.md) | the package `bites/idempotency`: `idempotency.New`, `idempotency.Options`, the `idempotency.Store` interface, the claim `Token` and the types the store passes |
 | [Providers](./providers.md) | `Provide` on the app and on a Router, and the credential types `BearerCredential`, `BasicCredential` and `APIKeyCredential` |
 | [Policies](./policies.md) | `Policy`, `Allow`, `Authenticated`, `APIKey`, `BearerToken`, `SignedURL`, `AnyOf` and `Public` on the app and a Router: who may call each route |
@@ -19,8 +19,8 @@ Every exported name of `bites`, `bitetest` and `stdhttp`, one heading each, with
 | [limit](./limit.md) | the core's package of request limits: `limit.Rate`, a token bucket per key with its `limit.Store`, and `limit.Concurrency`, a bound on the requests running with a bounded backlog |
 | [WebSockets](./websocket.md) | `WebSocket` routes, `Socket`, `Inbox`, the close statuses, close information, and the origin and message limits |
 | [realtime](./realtime.md) | the package `realtime`: `Topics` (`Subscribe`, `Events`, `Listen`, `Publish`), `SocketOwners`, the `Broker` interface, `LocalBroker`, `PayloadError` and the broker errors |
-| [OpenAPI](./openapi.md) | `App.OpenAPI`, `Info`, `Summary`, `Description`, `Tag`, `Undocumented` and the `Descriptions` method |
-| [bitetest](./bitetest.md) | `Start`, `Server`, `Request`, `Response`, the WebSocket client `WS`, the fake `Clock`, the in-memory `Broker` and the conformance suites of the store interfaces |
+| [OpenAPI](./openapi.md) | `Router.OpenAPI`, `Info`, `Summary`, `Description`, `Tag`, `Undocumented` and the `Descriptions` method |
+| [bitetest](./bitetest.md) | `New`, `Client`, `Request`, `Response`, the WebSocket client `WS`, the fake `Clock`, the in-memory `Broker` and the conformance suites of the store interfaces |
 | [pgnotify](./pgnotify.md) | the module that carries a Topics and a SocketOwners between instances over Postgres `LISTEN`/`NOTIFY` |
 | [natsbroker](./natsbroker.md) | the module that carries a Topics and a SocketOwners between instances over core NATS, at most once, with a name as its subject under a prefix |
 | [pgsession](./pgsession.md) | the module that keeps sessions in Postgres as an `OwnerSessionStore`, revocable by owner |
@@ -30,11 +30,9 @@ Every exported name of `bites`, `bitetest` and `stdhttp`, one heading each, with
 | [storage](./storage.md) | the module that keeps files behind one interface with a directory, an S3-compatible store and a memory disk, keys that cannot leave the store, a size limit on by default, and temporary URLs for download and direct upload |
 | [pgratelimit](./pgratelimit.md) | the module that keeps the buckets of every `limit.Rate` in Postgres as a `limit.Store`, so a limit holds across instances |
 | [redissession](./redissession.md) | the module that keeps sessions in Redis or Valkey as an `OwnerSessionStore`, revocable by owner |
-| [redisratelimit](./redisratelimit.md) | the module that keeps the buckets of every `limit.Rate` in Redis or Valkey as a `limit.Store`, so a limit holds across instances |
-| [cache](./cache.md) | the module that keeps typed values with a lifetime, counters and atomic locks in a Store, with `Remember`, `StaleFor`, the memory store and the suite a Store is tested with |
 | [redisratelimit](./redisratelimit.md) | the module that keeps the buckets of a `limit.Rate` in Redis or Valkey as a `limit.Store`, so a limit holds across instances |
 | [cache](./cache.md) | the module that keeps typed values with a lifetime, counters and atomic locks a holder can extend in a Store, with `Remember`, `StaleFor`, `Exclusive`, the memory store and the suite a Store is tested with |
-| [pgcache](./pgcache.md) | the module that keeps a Cache in Postgres as a `cache.Store`, with its table from `Migrations()` and a Service that deletes expired rows |
+| [pgcache](./pgcache.md) | the module that keeps a Cache in Postgres as a `cache.Store`, with its table from `Migrations()` and a Component whose `Run` deletes expired rows |
 | [rediscache](./rediscache.md) | the module that keeps a Cache in Redis or Valkey as a `cache.Store`, every change one Lua script |
 | [stdhttp](./stdhttp.md) | `Handle`, `Methods` and `Handler`, for serving a plain `http.Handler` and serving an app as one |
 | [docsui](./docsui.md) | the module that serves Swagger UI or Scalar for the OpenAPI document |
@@ -45,7 +43,7 @@ Every exported name of `bites`, `bitetest` and `stdhttp`, one heading each, with
 | [config](./config.md) | the module that fills a typed struct from flags, the environment and files, and lists every wrong setting at once |
 | [zstd](./zstd.md) | the module that adds the `zstd` content coding to response compression |
 | [brotli](./brotli.md) | the module that adds the `br` content coding to response compression |
-| [Tools](./tools.md) | the `bites new`, `bites-doc` and `bites-site` programs |
+| [Tools](./tools.md) | the `bites new`, `bites ts`, `bites mcp`, `bites-doc`, `bites-site` and `release` programs |
 
 A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#routerget`. The guide for each page is linked on its fifth line, and the map of all three layers is [the documentation map](../README.md).
 
@@ -1180,6 +1178,7 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [`storagetest.Options`](./storage.md#storagetestoptions)
 - [`storagetest.TestPresigner`](./storage.md#storagetesttestpresigner)
 - [`bites new`](./tools.md#bites-new)
+- [`bites ts`](./tools.md#bites-ts)
 - [`bites mcp`](./tools.md#bites-mcp)
 - [`bites-doc`](./tools.md#bites-doc)
 - [`bites-site`](./tools.md#bites-site)

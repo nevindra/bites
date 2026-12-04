@@ -320,7 +320,7 @@ The seeds run in order in one transaction, so a seed that fails leaves none appl
 func TestTheSeedsAreSafeToRunAgain(t *testing.T) { pgtest.CheckSeed(t, pool, seedPlans, seedAdmin) }
 ```
 
-Reference data every environment needs (the plans themselves, the roles) belongs in a migration, which runs once. A seed is for the rest, and it is Go so it can hash a password with `password.Hash`.
+Reference data every environment needs (the plans themselves, the roles) belongs in a migration, which runs once. A seed is for the rest, and it is Go so it can hash a password with a [`password.Hasher`](../reference/password.md).
 
 **Build rows for a test or a seed with a factory**, which is a function from a number to a valid row:
 
@@ -330,7 +330,7 @@ var userFactory = pg.NewFactory(users, func(n int) User {
 })
 
 u := pgtest.Insert(t, db, userFactory)                                   // a row of defaults, as stored
-admin := pgtest.Insert(t, db, userFactory, func(u *User) { u.Role = "admin" })
+ada := pgtest.Insert(t, db, userFactory, func(u *User) { u.Name = "Ada" })
 order := pgtest.Insert(t, db, orderFactory, func(o *Order) { o.UserID = u.ID }) // the parent first
 ```
 

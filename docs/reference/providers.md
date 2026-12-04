@@ -78,7 +78,7 @@ What Registration refuses, as rows of the refusal table (the label is `app`, `gr
 
 | Mistake | Message |
 |---|---|
-| an untagged field that no Provider covers | `GET /x: WithAuth.Auth is not a section (Path, Query, Header, Cookie, Form or Body), and no Provider of string covers this route; provide it with app.Provide` |
+| an untagged field that no Provider covers | `GET /x: WithAuth.Auth has no source: give it a path, query, header or cookie tag, name it Body or Form, or provide its type string with app.Provide` |
 | a Provider needs a type no Provider covers | `GET /x: WithA.A needs PA (at file.go:N) needs PB, and no Provider of PB covers this route; provide it with app.Provide, or, if it is a bundle of dependencies, write it as an unnamed struct in the parameter of the function (an unnamed struct is a bundle, a named type is one dependency)` |
 | Providers that need each other | `GET /x: the Providers form a cycle: WithA.A needs PA (at file.go:N) needs PB (at file.go:N) needs PA` |
 | a Provider that needs its own type | `app: Provide[PA]: the Provider of PA needs PA, which is a cycle; a Provider that refines a value provides a distinct type, such as Admin from User` |

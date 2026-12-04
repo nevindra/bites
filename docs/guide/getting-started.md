@@ -138,7 +138,7 @@ Host: localhost:8080
 HTTP/1.1 400 Bad Request
 Content-Type: application/problem+json
 
-{"title":"Bad Request","status":400,"errors":[{"location":"path.id","message":"expected an integer"},{"location":"query.shout","message":"expected true or false"}]}
+{"title":"Bad Request","status":400,"errors":[{"location":"path.id","message":"expected an integer","rule":"type"},{"location":"query.shout","message":"expected true or false","rule":"type"}]}
 ```
 
 Your handler did not run, and you wrote no code for this answer. The same holds for a body: an empty title, a member the type does not have, and a missing `Content-Type` are each refused before `Create` is called ([Requests](./requests.md), [Errors](./errors.md)).

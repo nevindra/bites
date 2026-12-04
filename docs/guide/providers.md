@@ -272,7 +272,7 @@ func login(ctx context.Context, in struct{}) (bites.NoContent, error) { return b
 
 <!-- compiles: body -->
 ```go
-app.UseEach(requireSession) // before the first route, and before OpenAPI
+app.UseEach(requireSession)
 app.Provide(accountFromContext)
 app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1"})
 app.Public().Post("/login", login, bites.OperationID("login"))
@@ -288,7 +288,7 @@ The guard sees a request before the Input is decoded, so it can read headers and
 **Every way to build the graph wrongly is a panic naming the route, the field and the line.** Each refusal is a row of the refusal table ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)):
 
 ```text
-GET /me: WhoAmI.User is not a section (Path, Query, Header, Cookie, Form or Body), and no Provider of User covers this route; provide it with app.Provide
+GET /me: WhoAmI.User has no source: give it a path, query, header or cookie tag, name it Body or Form, or provide its type User with app.Provide
 	registered at main.go:21
 ```
 

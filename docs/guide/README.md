@@ -14,7 +14,7 @@ For the pieces together in one program, [`examples/chat`](../../examples/chat/RE
 2. [A new application](./new-application.md): `bites new` writes the skeleton (settings, the database, migrations, a resource with its tests, a Dockerfile, CI and the `AGENTS.md` an agent reads), and `-auth` adds sign-in and a password reset.
 3. [Handlers](./handlers.md): the shape of a handler, its Input and output, errors, services as plain Go values, and the context.
 4. [Routing](./routing.md): patterns, methods, 404 and 405, groups, and the order a request goes through.
-5. [Requests](./requests.md): the Path, Query, Header, Cookie and Body sections, optional and nullable fields, wire names and JSON bodies.
+5. [Requests](./requests.md): the `path`, `query`, `header` and `cookie` tags and the `Body`, optional and nullable fields, wire names and JSON bodies.
 6. [Validation](./validation.md): the rules a field carries in its `validate`, `pattern` and `example` tags, the `Validate` method for a rule across fields, and how the 400 lists every mistake.
 7. [Forms and uploads](./forms-and-uploads.md): the `Form` section and the `Upload` read part by part, with the limits an upload requires.
 8. [Errors](./errors.md): problem+json for every error, status errors, unknown errors, panics and the request ID.
@@ -30,7 +30,7 @@ For the pieces together in one program, [`examples/chat`](../../examples/chat/RE
 18. [Security](./security.md): security headers, authenticating with Bearer tokens, Basic auth and API keys, rate limiting, sessions and CSRF.
 19. [WebSockets](./websockets.md): typed WebSocket routes, sending, topics and closing.
 20. [The OpenAPI document](./openapi.md): serving the API description the types already carry, and enriching it.
-21. [Limits and timeouts](./limits.md): the limits that are on by default, and how to change them for the app, a group or a route.
+21. [Limits and timeouts](./limits.md): the limits that are on by default, and how to change them for the app or a route.
 22. [Deploying](./deploying.md): listening, TLS, graceful shutdown, health and readiness, gzip and running behind a proxy.
 23. [Observability](./observability.md): Observers, the access log, Prometheus metrics and following a request across services.
 24. [Testing](./testing.md): testing an app over memory with `bitetest`, with a clock you move yourself and a WebSocket client.
@@ -38,7 +38,7 @@ For the pieces together in one program, [`examples/chat`](../../examples/chat/RE
 26. [The API documentation UI](./api-docs-ui.md): Swagger UI or Scalar for your OpenAPI document, from the `docsui` module.
 27. [Writing descriptions as doc comments](./doc-comments.md): the API document's descriptions and deprecations are the doc comments of your fields, written into the file `bites-doc` generates.
 28. [Building the documentation site](./documentation-site.md): rendering these pages to static HTML.
-29. [Background jobs](./background-jobs.md): work a request starts but does not wait for, kept in Postgres with the `pgjobs` module: enqueued in the request's transaction, retried, periodic, and run in a test with `Work`.
+29. [Background jobs](./background-jobs.md): work a request starts but does not wait for, kept in Postgres with the `pgjobs` module: enqueued in the request's transaction, retried, periodic, and run in a test with `pgjobstest.RunDue`.
 30. [Calling other services](./http-client.md): outbound calls with the `httpclient` module, which says on every failure whether the request was sent, retries only what is safe to repeat and logs each retry.
 31. [Migrating the database](./migrations.md): your tables as numbered SQL files, given to `app.Manage` beside the pool and applied with the modules' tables when the app starts, once for all instances.
 32. [Using the database](./database.md): statements declared once and checked against Postgres before the first request, rows read into structs by name, transactions, the 404, 409 and 422 a client gets, and pages, with the `pg` module.

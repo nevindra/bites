@@ -212,7 +212,7 @@ app.Public().Get("/find/{id}", findDoc,
 )
 ```
 
-A route whose output is an interface with no `Returns`, a `Returns[T]` whose `T` does not implement the interface, a repeated one, and `Returns` on a route whose output is not an interface or on a group are all refused at Registration. A handler that returns a type it did not declare is a logged 500 that names the `Returns` to add; the compiler cannot catch that, so a test that runs the handler should. An interface return costs one allocation more than a plain value or a OneOf, the one the handler makes boxing its value ([ADR 0003](../adr/0003-the-trade-budget.md)).
+A route whose output is an interface with no `Returns`, a `Returns[T]` whose `T` does not implement the interface, a repeated one, and `Returns` on a route whose output is not an interface are all refused at Registration. A handler that returns a type it did not declare is a logged 500 that names the `Returns` to add; the compiler cannot catch that, so a test that runs the handler should. An interface return costs one allocation more than a plain value or a OneOf, the one the handler makes boxing its value ([ADR 0003](../adr/0003-the-trade-budget.md)).
 
 ## Compressing responses
 

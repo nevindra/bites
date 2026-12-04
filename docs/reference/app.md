@@ -390,7 +390,7 @@ Guide: [routing](../guide/routing.md) and [handlers](../guide/handlers.md). Deci
 func (r *Router) Get[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
-Get registers a typed handler for GET and, unless a `Head` route says otherwise, for HEAD ([ADR 0018](../adr/0018-the-router-follows-servemux-rules.md)). A HEAD request to a GET route gets the head of the answer, with the same `Content-Length`, and no body. The Input of a GET route may not have a `Body` section: `GET /x: BodyOnGet.Body is a Body section, but a GET route has no request body`.
+Get registers a typed handler for GET and, unless a `Head` route says otherwise, for HEAD ([ADR 0018](../adr/0018-the-router-follows-servemux-rules.md)). A HEAD request to a GET route gets the head of the answer, with the same `Content-Length`, and no body. The Input of a GET route may not have a `Body` field: `GET /x: BodyOnGet.Body is the request body, but a GET route has no request body`.
 
 ### `Router.Head`
 
@@ -1150,7 +1150,7 @@ Limits are the limits of ADR 0024 that the app has. A zero field takes its defau
 | `UploadMemory` | 32 MiB of multipart `Form` file bytes in memory, all requests together (one request keeps at most 256 KiB, fixed in code) | the file goes to a temporary file, with no answer |
 | `UploadDir` | `os.TempDir()`, where those files go, unlinked | `New` panics when it does not exist or is not writable |
 
-At most 20 errors are listed in a 400 and a message echoes at most 64 bytes of the client's value; these are fixed ([ADR 0012](../adr/0012-client-errors-are-400-problem-json.md)). An `Upload` route has no default `MaxBody` ([input](./input.md#upload)), and a multipart `Form` route has one derived from its types ([input](./input.md#a-multipart-form)); the 256 KiB and 32 MiB of `UploadMemory` are judgements, not measurements of a workload, and a spill directory on tmpfs is memory, which the start-up log warns about. The `MaxMessage` option sets the WebSocket limit for a route or a group, and may not exceed `ReassemblyBudget`.
+At most 20 errors are listed in a 400 and a message echoes at most 64 bytes of the client's value; these are fixed ([ADR 0012](../adr/0012-client-errors-are-400-problem-json.md)). An `Upload` route has no default `MaxBody` ([input](./input.md#upload)), and a multipart `Form` route has one derived from its types ([input](./input.md#a-multipart-form)); the 256 KiB and 32 MiB of `UploadMemory` are judgements, not measurements of a workload, and a spill directory on tmpfs is memory, which the start-up log warns about. The `MaxMessage` option sets the WebSocket limit for a route, and may not exceed `ReassemblyBudget`.
 
 Guide: [limits and timeouts](../guide/limits.md). Decisions: [ADR 0024](../adr/0024-limits-are-on-by-default.md), [ADR 0037](../adr/0037-a-slow-reader-is-closed-not-buffered-forever.md), [ADR 0039](../adr/0039-heartbeats-run-on-one-timer-wheel.md), [ADR 0046](../adr/0046-websocket-origins-and-inbound-limits.md).
 
@@ -1280,7 +1280,7 @@ type RegistrationError struct {
 RegistrationError is one mistake of the registration: the panic value of a call that cannot work, and an element of [`RegistrationErrors`](#registrationerrors), which `Check` returns. Its text is the label, the reason, and where it was registered:
 
 ```text
-GET /users/{id}: the pattern has {id}, but GetUser.Path has no field for it
+GET /users/{id}: the pattern has {id}, but GetUser has no field tagged path:"id": add one, as ID string `path:"id"`
 	registered at main.go:14
 ```
 

@@ -41,7 +41,7 @@ A field of an Input says where its value comes from with one source tag, whose v
 
 The retired `Path`, `Query`, `Header` and `Cookie` sections are refused: an Input that still has a field of one of those names whose type is a struct of fields panics at Registration with a message that gives the tags to write, ``Path is a Path section, which bites no longer reads: a field says where it comes from with its own tag, so write the fields on GetUser itself (or on a struct it embeds, to share them): ID int64 `path:"id"`; and read them as in.ID, not in.ID``. (A Provider's dependency struct, the third parameter of a Provider or a Policy function, is a different thing and keeps its `Header`, `Query`, `Path` and `Cookie` sections, [providers](./providers.md).)
 
-The text sources (`path`, `query`, `header`, `cookie` and a `Form`) decode each field by its type ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)). A field may be a string, a bool (`true`, `false`, `1`, `0`), a signed or unsigned integer, a float, a `time.Time` (RFC 3339 with an offset, kept as sent), a `uuid.UUID` (the Go 1.27 standard library package `uuid`), a [`Date`](#date), any `encoding.TextUnmarshaler` (a type from another module is registered with [`TextFormat`](./app.md#textformat)), an enum, or a slice of one of these. A slice is filled from repeated keys (`?tag=a&tag=b`); a comma is not a separator, unless the field is tagged `,comma`. An enum is a named string type with a `Values() []T` method that Registration calls once; decoding refuses a value not listed.
+The text sources (`path`, `query`, `header`, `cookie` and a `Form`) decode each field by its type ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)). A field may be a string, a bool (`true`, `false`, `1`, `0`), a signed or unsigned integer, a float, a `time.Time` (RFC 3339 with an offset, kept as sent), a `uuid.UUID` (the Go 1.27 standard library package `uuid`), a [`Date`](#date), any `encoding.TextUnmarshaler` (a type from another module is registered with [`TextFormat`](./app.md#textformat)), an enum, or a slice of one of these. A slice is filled from repeated keys (`?tag=a&tag=b`); a comma is not a separator, unless the field is tagged `,comma`. An enum is a string or an integer field tagged `validate:"oneof=won lost open"` ([rule tags](#rule-tags)); decoding refuses a value not listed.
 
 - A plain field is required: a request without it is a 400 that says `required` at its location, unless it has a `default` tag ([Rule tags](#rule-tags)).
 - A repeated key for a field that is not a slice is a 400 `sent more than once`; a key the Input does not name is ignored in the query unless the route asks for it to be refused ([`RejectUnknownQueryKeys`](#rejectunknownquerykeys)).
@@ -465,7 +465,7 @@ type ULID [16]byte
 
 ULID is a 128-bit identifier written as 26 characters of Crockford base32, the first 48 bits of which are the time in milliseconds it was made, so ULIDs made by one app sort in the order they were made as bytes, as text and as a Postgres `uuid`. It is read from a Path, Query, Header, Cookie, `Form` or JSON body in either case and written in upper case. The API document says `type: string, format: ulid` with `pattern: ^[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}$` and `minLength` and `maxLength` of 26, in requests and in responses. A text that is not a ULID (another length, a character outside the alphabet, `I`, `L`, `O` and `U` included, a first character above `7`, or a UUID) is a 400 with the sentence `expected a ULID: 26 characters of Crockford base32` and the rule `type`, which never contains the client's value. A ULID is a `[16]byte`: comparable with `==`, usable as a map key and in a list that states `Unique`; the zero ULID is `00000000000000000000000000`, an unset field, and [`NewULID`](./app.md#newulid) never returns it. It is decoded where it lies and costs no allocation, and it may sit in an `Opt` or a list.
 
-It is stored as a Postgres `uuid` column: `Value` gives the hyphenated uuid text and `Scan` reads 16 bytes, uuid text or ULID text and refuses NULL, with a message saying to read a nullable column into `Opt[ULID]` or `Null[ULID]`. Use a `uuid` column: a `text` column passes `pg.Check` and reads back, but a write stores 36 characters of uuid text.
+It is stored as a Postgres `uuid` column: `Value` gives the hyphenated uuid text and `Scan` reads 16 bytes, uuid text or ULID text and refuses NULL, with a message saying to read a nullable column into `Opt[ULID]` or `Null[ULID]`. Use a `uuid` column: a `text` column passes `pgtest.Check` and reads back, but a write stores 36 characters of uuid text.
 
 Its methods are listed below, from [`ULID.String`](#ulidstring) to [`ULID.Scan`](#ulidscan). `TextFormat[ULID]` is refused: the core already reads and describes it. A ULID type of another package, such as `github.com/oklog/ulid`'s, is a registered text type like another uuid package's, and the app names it once at start with `use bites.ULID` as the way out.
 
@@ -909,13 +909,13 @@ Upload is a Body whose handler reads a `multipart/form-data` request part by par
 
 An Upload and every Part from it are valid only while the handler runs; after that `NextPart` and `Read` fail with [`ErrUploadClosed`](#erruploadclosed). A handler that returns before the last part leaves a body unread, and the connection is closed after the answer.
 
-Limits: an Upload route must be given [`MaxBody`](#maxbody) on the route or a group above it; `MaxBody` set only through `Options.Limits` does not count. `BodyTimeout` defaults to `max(30 s, MaxBody / 128 KiB/s)`. [`MaxInFlight`](#maxinflight) bounds the uploads in flight and [`MaxParts`](#maxparts) the parts of one (128 by default). A part header over 8 KiB or with more than 16 fields is a 431, and a boundary over 70 bytes is a 400.
+Limits: an Upload route must be given [`MaxBody`](#maxbody) on the route; `MaxBody` set only through `Options.Limits` does not count. `BodyTimeout` defaults to `max(30 s, MaxBody / 128 KiB/s)`. [`MaxInFlight`](#maxinflight) bounds the uploads in flight and [`MaxParts`](#maxparts) the parts of one (128 by default). A part header over 8 KiB or with more than 16 fields is a 431, and a boundary over 70 bytes is a 400.
 
 Refused at Registration:
 
 | Mistake | Reason in the message |
 |---|---|
-| no `MaxBody` on the route or a group above | `UploadIn.Body is an Upload, but the route has no MaxBody: how much a route may receive is the application's decision (an avatar wants 2 MiB, a video 2 GiB), so there is no default; give MaxBody(n) to the route or to a group above it` |
+| no `MaxBody` on the route | `UploadIn.Body is an Upload, but the route has no MaxBody: how much a route may receive is the application's decision (an avatar wants 2 MiB, a video 2 GiB), so there is no default; give MaxBody(n) to the route or to a group above it` |
 | an Upload on a GET, HEAD or DELETE route | `UploadIn.Body is the request body, but a GET route has no request body` |
 | an Upload as a field of a JSON body, or a list of them | `UploadInJSON.Body holds an Upload; an Upload is the whole Body, read part by part, not a field of a JSON body` |
 | an Upload in a text field | `UploadInQuery.File: bites.Upload is a struct; text holds one scalar, ...` |
@@ -995,13 +995,13 @@ BodyReader is a Body whose handler reads the request body as it arrives, as an `
 
 A BodyReader is valid only while the handler runs; after that `Read` fails with [`ErrUploadClosed`](#erruploadclosed), as does the zero value. A handler that returns before the end of the body leaves bytes unread, and the connection is closed after the answer. A request with no body reads as an empty one.
 
-Limits: the rules of an Upload. A BodyReader route must be given [`MaxBody`](#maxbody) on the route or a group above it; `BodyTimeout` defaults to `max(30 s, MaxBody / 128 KiB/s)` and covers the whole body from the first `Read`; [`MaxInFlight`](#maxinflight) bounds the bodies in flight. The media type is not checked (a handler that wants one reads a `header:"Content-Type"` field); in the API document the body is `*/*` with the schema `{"type": "string", "format": "binary"}`.
+Limits: the rules of an Upload. A BodyReader route must be given [`MaxBody`](#maxbody) on the route; `BodyTimeout` defaults to `max(30 s, MaxBody / 128 KiB/s)` and covers the whole body from the first `Read`; [`MaxInFlight`](#maxinflight) bounds the bodies in flight. The media type is not checked (a handler that wants one reads a `header:"Content-Type"` field); in the API document the body is `*/*` with the schema `{"type": "string", "format": "binary"}`.
 
 Refused at Registration:
 
 | Mistake | Reason in the message |
 |---|---|
-| no `MaxBody` on the route or a group above | `BodyReaderIn.Body is a BodyReader, but the route has no MaxBody: how much a route may receive is the application's decision (a part wants 8 MiB, a video 2 GiB), so there is no default; give MaxBody(n) to the route or to a group above it` |
+| no `MaxBody` on the route | `BodyReaderIn.Body is a BodyReader, but the route has no MaxBody: how much a route may receive is the application's decision (a part wants 8 MiB, a video 2 GiB), so there is no default; give MaxBody(n) to the route or to a group above it` |
 | a BodyReader on a GET, HEAD or DELETE route | `BodyReaderIn.Body is the request body, but a GET route has no request body` |
 | a BodyReader as a field of a JSON body, or a list of them | `BodyReaderInJSON.Body holds a BodyReader; a BodyReader is the whole Body, read as it arrives, not a field of a JSON body` |
 
@@ -1057,12 +1057,12 @@ type NewListing struct {
 
 Where a file lives: in memory while the request's files stay at or under 256 KiB (fixed in code) and the app's share (`Limits.UploadMemory`, 32 MiB) has room, and otherwise in an unlinked temporary file in `Limits.UploadDir` (`os.TempDir()` by default). Both figures are judgements, not measurements of a workload. The file is unlinked the moment it is made and the framework closes it when the request ends, so a handler that panics or a crash leaves nothing in the directory. A file part is read, and a file made, only for a field the type has.
 
-Limits, all on by default and none a way out of `MaxBody`: the body (`MaxBody`, derived at Registration when the route and its groups give none, see below; 413); one file (its `maxsize`; 413 at `body.cover`, `the file is over 5242880 bytes`); the parts (`MaxParts`, 128, 413); one text field (`Limits.MaxFieldBytes`, 64 KiB) and all the text of a request (`Limits.MaxFormBytes`, 1 MiB), 413 at the field; the routes in flight (`MaxInFlight`). A file that would pass the memory bounds goes to disk and the client is told nothing. A part with no name, a truncated body and malformed framing are the 400 an `Upload` gives, and close the connection.
+Limits, all on by default and none a way out of `MaxBody`: the body (`MaxBody`, derived at Registration when the route gives none, see below; 413); one file (its `maxsize`; 413 at `body.cover`, `the file is over 5242880 bytes`); the parts (`MaxParts`, 128, 413); one text field (`Limits.MaxFieldBytes`, 64 KiB) and all the text of a request (`Limits.MaxFormBytes`, 1 MiB), 413 at the field; the routes in flight (`MaxInFlight`). A file that would pass the memory bounds goes to disk and the client is told nothing. A part with no name, a truncated body and malformed framing are the 400 an `Upload` gives, and close the connection.
 
 The located answers: `required` for a missing field or file; `the file must be image/png or image/jpeg, and its content is application/pdf` (400, from `accept`, which checks the first bytes of the file and never the name or the type the client declared); `the image is 5000 pixels wide, at most 4096 are allowed` (400, from `width` and `height`); `expected one file, got 2` for a repeated name given to a single file; `a file part needs a filename` for a plain text part sent under a file field's name; `a text field was sent as a file` for the reverse.
 
 
-**The route's `MaxBody` is derived** when the route, or a group above it, gives none: the `maxsize` of every file member (a list of files is `maxsize` times its `max`), plus `Limits.MaxFormBytes` (1 MiB by default) when the form has any text field, plus 1 KiB of framing for each of the route's `MaxParts` parts (128 by default, so 128 KiB). The 1 KiB bounds a part's boundary line (at most 74 bytes), its `Content-Disposition` with a 255-byte file name, its `Content-Type` and the CRLFs; a browser writes about 200 bytes. A `MaxBody` that is given and at least the derived number is kept; a smaller one is refused naming the number. A list of files with no `max` cannot be derived from, so the route must be given `MaxBody` (a file with no `maxsize` is refused as a rule mistake, since `maxsize` is required). The start-up log line is `upload POST /x: max body bytes, derived from the Form's maxsize, MaxFormBytes and MaxParts` with `source=default`, and `upload POST /x: max body bytes` with `source=custom` when given; the body timeout is derived from it as for any upload. A list over its `max` is a 400 at the field, and the files past it are not received. A multipart `Form` is a stream, so `Decompress` on its route is refused.
+**The route's `MaxBody` is derived** when the route gives none: the `maxsize` of every file member (a list of files is `maxsize` times its `max`), plus `Limits.MaxFormBytes` (1 MiB by default) when the form has any text field, plus 1 KiB of framing for each of the route's `MaxParts` parts (128 by default, so 128 KiB). The 1 KiB bounds a part's boundary line (at most 74 bytes), its `Content-Disposition` with a 255-byte file name, its `Content-Type` and the CRLFs; a browser writes about 200 bytes. A `MaxBody` that is given and at least the derived number is kept; a smaller one is refused naming the number. A list of files with no `max` cannot be derived from, so the route must be given `MaxBody` (a file with no `maxsize` is refused as a rule mistake, since `maxsize` is required). The start-up log line is `upload POST /x: max body bytes, derived from the Form's MaxSize, MaxFormBytes and MaxParts` with `source=default`, and `upload POST /x: max body bytes` with `source=custom` when given; the body timeout is derived from it as for any upload. A list over its `max` is a 400 at the field, and the files past it are not received. A multipart `Form` is a stream, so `Decompress` on its route is refused.
 
 In the API document the body is `multipart/form-data` with the object schema of the Form: a text field as in a `Form`, a file `{"type": "string", "format": "binary"}`, a list of files an array of those and not required, and an `encoding` entry for each file member that has `accept` (`{"contentType": "image/png, image/jpeg"}`); `maxsize` is stated in the member's description.
 
@@ -1070,18 +1070,18 @@ Refused at Registration (each a row of the refusal table, after the route label)
 
 | Mistake | Message |
 |---|---|
-| a `FormFile` with no `maxsize` | `X.Form.Cover: a FormFile has no maxsize, which is the most bytes of the file and what the most the route may receive is derived from: add maxsize, as validate:"maxsize=5MiB"` |
-| a list of files with no `max` | `X.Form.Pics is a list of files with no max, so how many files it holds, and the most the route may receive, cannot be derived from X.Form: add max to its validate tag, or give the route or its group MaxBody` |
+| a `FormFile` with no `maxsize` | `X.Form.Cover is a FormFile with no maxsize, so the most the route may receive cannot be derived from X.Form: give it validate:"maxsize=5MiB" (with accept for the types it takes), or give the route or its group MaxBody`; beside a `validate` tag that lacks it, `X.Form.Cover: validate:"accept=image/png": a file states the largest size it may have: add maxsize=5MiB (in B, KiB, MiB or GiB)` |
+| a list of files with no `max` | `X.Form.Pics is a list of files with no count, so how many files it holds, and the most the route may receive, cannot be derived from X.Form: state the most it holds with validate:"max=4" on the field, or give the route or its group MaxBody` |
 | a `MaxBody` below the derived number | `X.Form: the route is given MaxBody(1048576), but a valid request to this form can be 1703936 bytes (the maxsize of its files, 1048576 bytes of text by Limits.MaxFormBytes when it has a text field, and 1024 bytes of framing for each of 128 parts by MaxParts): leave MaxBody off the route so it is derived, or give at least MaxBody(1703936)` |
 | a `FormFile` in a `path`, `query`, `header` or `cookie` field | `NewListing.Cover is a FormFile outside a Form; a file is a part of a multipart body, so make it a member of the Input's Form field` |
 | a `FormFile` in a JSON Body | `X.Body.Cover is a FormFile in a JSON body; a file is a part of a multipart body, so move the fields to the Form field of the Input, which is read as multipart/form-data when it holds a file` |
-| a pointer, map, array, `[]Opt[F]`, `Opt[[]F]`, `[]byte`, `*multipart.FileHeader` or `io.Reader` as a file member | `NewListing.Form.Cover is a *bites.FormFile; a file member is a FormFile, an Opt of one, or a slice of one` (with `(bites has no multipart.FileHeader; FormFile.Open returns the reader)` for the last three) |
+| a pointer, map, array, `[]Opt[F]`, `Opt[[]F]`, `[]byte`, `*multipart.FileHeader` or `io.Reader` as a file member | `NewListing.Form.Cover is a *bites.FormFile; a file field is a FormFile, an Opt of one, or a slice of one` (with ` (bites has no multipart.FileHeader; FormFile.Open returns the reader)` after it for a `[]byte`, a `*multipart.FileHeader` or an `io.Reader`) |
 | a struct that embeds `FormFile` (the wrapper type with `Accept`, `MaxSize` and `Dimensions` methods) | ``X.Form.Cover is a Photo, a struct that embeds FormFile, which bites no longer reads: a file member is a bites.FormFile (or an Opt or a slice of one) whose rules are its validate tag, as validate:"accept=image/png image/jpeg,maxsize=5MiB", in place of the Accept, MaxSize and Dimensions methods`` |
-| an `accept` entry that bites cannot tell by content (`text/csv`, `font/*`) | `NewListing.Form.Cover: validate:"accept=text/csv": the content of a file is checked, and bites can tell only image/png, image/jpeg, image/gif, image/webp, image/bmp, image/x-icon, image/avif, image/heic, application/pdf, application/zip, application/gzip, audio/mpeg, audio/wav, application/ogg, video/mp4, video/webm, text/plain, application/octet-stream: list one of those (text/plain is any text, such as CSV, JSON or HTML, so check the rest in Validate)` |
+| an `accept` entry that bites cannot tell by content (`text/csv`, `font/*`) | `NewListing.Form.Cover: validate:"accept=text/csv,maxsize=1MiB": accept lists text/csv, which the sniffer never answers, so no file could be accepted: list types of image/png, image/jpeg, image/gif, image/webp, image/bmp, image/x-icon, image/avif, image/heic, application/pdf, application/zip, application/gzip, audio/mpeg, audio/wav, application/ogg, video/mp4, video/webm, text/plain, application/octet-stream` |
 | a `width` or `height` that is not a range, whose minimum is over its maximum, or beside an `accept` that is not only `image/png`, `image/jpeg` and `image/gif` | a refusal naming the field and the tag; both bounds are needed because a small file can declare a huge image (a decompression bomb) |
 | an `accept` entry that is not `type/subtype` or `type/*`, an empty list, or `*/*` | a refusal naming the field and the tag |
 | a `maxsize` under 1 or over the route's given `MaxBody` | a refusal naming the field and the tag |
-| more than 8 lists, files included | `NewListing.Form.Gallery has more than 8 lists` |
+| more than 8 lists, files included | `NewListing.Form.Gallery: a Form can hold at most 8 lists` |
 | a multipart `Form` on a GET, HEAD or DELETE route, beside a `Body`, or beside an `Upload` | the rows of [`Form`](#form) |
 
 `Limits.UploadMemory`, `MaxFieldBytes` and `MaxFormBytes` below zero, and a `Limits.UploadDir` that does not exist or cannot be written, are refused by `New` (see [`Limits`](./app.md#limits)). A spill directory on tmpfs is not refused: the start-up log warns that a file written there is memory.
@@ -1198,7 +1198,7 @@ Decision: [ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md).
 
 ## Body and upload options
 
-These are `RouteOption` values: given to a route they apply to it, given to a `Group` they apply to every route in it, and the innermost wins. A value that cannot work panics where it is written: `POST /x: MaxBody(0) is not a limit: it must be a positive number of bytes`, `group "/g": BodyTimeout(0s) is not a limit: it must be a positive duration`.
+These are `RouteOption` values, given to a route: a group has no route options, so routes that share some keep them in a `[]bites.RouteOption` and pass it to each. A value that cannot work panics where it is written: `POST /x: MaxBody(0) is not a limit: it must be a positive number of bytes`, `GET /y: BodyTimeout(0s) is not a limit: it must be a positive duration`.
 
 ### Discriminator method
 
@@ -1259,7 +1259,7 @@ Decision: [ADR 0083](../adr/0083-a-json-value-of-several-kinds-is-a-tagged-union
 func AcceptUnknownMembers() RouteOption
 ```
 
-AcceptUnknownMembers lets a JSON body (or a `Form` body) carry members the Body type does not have; by default each is a 400 naming it. The unknown member is ignored. On a group it applies to every route of the group.
+AcceptUnknownMembers lets a JSON body (or a `Form` body) carry members the Body type does not have; by default each is a 400 naming it. The unknown member is ignored.
 
 Decision: [ADR 0015](../adr/0015-json-is-our-own-codec-on-jsontext.md).
 
@@ -1269,7 +1269,7 @@ Decision: [ADR 0015](../adr/0015-json-is-our-own-codec-on-jsontext.md).
 func RejectUnknownQueryKeys() RouteOption
 ```
 
-RejectUnknownQueryKeys makes a request to this route a 400 when its query holds a key no query field names. By default such a key is ignored, so a misspelled filter (`?knid=government`) returns every row and looks like one that worked. The error is located `query.<key>` with the sentence `unknown query parameter` followed by what the route accepts, is listed with the other errors, and appears once however many times the key is repeated; only the key, cut to 64 bytes, is echoed, never the value. The rest of the message names the nearest declared key when one is near (`; did you mean "user_access_id"?` for `userAccessId`, `user-access-id` or a one-letter slip; `knid` names `kind`) and then lists the declared keys, the first eight and `, and N more` (`; this route takes user_access_id, limit`), or says `; this route takes no query parameters` for a route with no query field; the whole entry is `{"location":"query.account_id","message":"unknown query parameter; this route takes user_access_id, limit"}`. The names are the route's own, and its `Use` middleware has already run, so a client that sign-in refuses never reads them. The hint is built on the error path only. A broken percent-encoding in a key is a 400 at `query`. A route with no query field takes no query at all. Header and cookie names are not checked. On a group it applies to every route of the group, and the innermost option wins. The check costs no allocation on a request that passes.
+RejectUnknownQueryKeys makes a request to this route a 400 when its query holds a key no query field names. By default such a key is ignored, so a misspelled filter (`?knid=government`) returns every row and looks like one that worked. The error is located `query.<key>` with the sentence `unknown query parameter` followed by what the route accepts, is listed with the other errors, and appears once however many times the key is repeated; only the key, cut to 64 bytes, is echoed, never the value. The rest of the message names the nearest declared key when one is near (`; did you mean "user_access_id"?` for `userAccessId`, `user-access-id` or a one-letter slip; `knid` names `kind`) and then lists the declared keys, the first eight and `, and N more` (`; this route takes user_access_id, limit`), or says `; this route takes no query parameters` for a route with no query field; the whole entry is `{"location":"query.account_id","message":"unknown query parameter; this route takes user_access_id, limit"}`. The names are the route's own, and its `Use` middleware has already run, so a client that sign-in refuses never reads them. The hint is built on the error path only. A broken percent-encoding in a key is a 400 at `query`. A route with no query field takes no query at all. Header and cookie names are not checked. The check costs no allocation on a request that passes.
 
 Decision: [ADR 0042](../adr/0042-text-values-are-decoded-by-type.md).
 
@@ -1279,7 +1279,7 @@ Decision: [ADR 0042](../adr/0042-text-values-are-decoded-by-type.md).
 func AcceptUnknownQueryKeys() RouteOption
 ```
 
-AcceptUnknownQueryKeys lets this route ignore query keys no query field names, which is what a route does by default. It is the way out of [`Options.RejectUnknownQueryKeys`](./app.md#options) or of a group's `RejectUnknownQueryKeys` for the route that must tolerate tracking parameters it did not ask for.
+AcceptUnknownQueryKeys lets this route ignore query keys no query field names, which is what a route does by default. It is the way out of [`Options.RejectUnknownQueryKeys`](./app.md#options) for the route that must tolerate tracking parameters it did not ask for.
 
 ### `MaxBody`
 
@@ -1287,7 +1287,7 @@ AcceptUnknownQueryKeys lets this route ignore query keys no query field names, w
 func MaxBody(n int64) RouteOption
 ```
 
-MaxBody sets the most bytes of request body this route (or every route of this group) reads; over it is a 413, before `100 Continue` when the `Content-Length` says so, and when the `n+1`th byte arrives for a chunked body. It must be positive. The default is `Limits.MaxBody`, 1 MiB. It is required for an Upload or a BodyReader route, and for a multipart Form whose most cannot be derived from its types ([`Form`](#a-multipart-form)); a multipart Form that can be derived from is given the sum of its files' `MaxSize`, its text and its parts' framing when no `MaxBody` is given, and a smaller one is refused.
+MaxBody sets the most bytes of request body this route reads; over it is a 413, before `100 Continue` when the `Content-Length` says so, and when the `n+1`th byte arrives for a chunked body. It must be positive. The default is `Limits.MaxBody`, 1 MiB. It is required for an Upload or a BodyReader route, and for a multipart Form whose most cannot be derived from its types ([`Form`](#a-multipart-form)); a multipart Form that can be derived from is given the sum of its files' `maxsize`, its text and its parts' framing when no `MaxBody` is given, and a smaller one is refused.
 
 Decision: [ADR 0024](../adr/0024-limits-are-on-by-default.md).
 
@@ -1297,7 +1297,7 @@ Decision: [ADR 0024](../adr/0024-limits-are-on-by-default.md).
 func BodyTimeout(d time.Duration) RouteOption
 ```
 
-BodyTimeout sets how long this route (or every route of this group) waits for its whole body; over it is a 408 and the connection is closed. It must be positive. The default is `Limits.BodyTimeout`, 30 s, unless `MaxBody` makes `max(30 s, MaxBody / 128 KiB/s)` longer: that is the default of every route with a request body, an Upload and a BodyReader included, so a route with `MaxBody(8 MiB)` waits 64 s. The start-up log names a route whose timeout was derived.
+BodyTimeout sets how long this route waits for its whole body; over it is a 408 and the connection is closed. It must be positive. The default is `Limits.BodyTimeout`, 30 s, unless `MaxBody` makes `max(30 s, MaxBody / 128 KiB/s)` longer: that is the default of every route with a request body, an Upload and a BodyReader included, so a route with `MaxBody(8 MiB)` waits 64 s. The start-up log names a route whose timeout was derived.
 
 ### `Decompress`
 
@@ -1305,9 +1305,9 @@ BodyTimeout sets how long this route (or every route of this group) waits for it
 func Decompress(decoders ...Decoder) RouteOption
 ```
 
-Decompress makes this route (or every route of this group) decode a request body that arrives with `Content-Encoding`, with the [`Decoder`](./app.md#decoder)s it lists, or gzip alone when it lists none. The decoded body is what the handler's `Body` field reads, and its size is counted against [`MaxBody`](#maxbody), never the compressed size: a body that expands past the limit is a 413 at the limit (`the body is over the 1024 bytes this route reads once decoded from gzip`), whatever its ratio. Several codings (`Content-Encoding: gzip, br`) are undone last first; `identity` is skipped; a coding is matched without regard to case.
+Decompress makes this route decode a request body that arrives with `Content-Encoding`, with the [`Decoder`](./app.md#decoder)s it lists, or gzip alone when it lists none. The decoded body is what the handler's `Body` field reads, and its size is counted against [`MaxBody`](#maxbody), never the compressed size: a body that expands past the limit is a 413 at the limit (`the body is over the 1024 bytes this route reads once decoded from gzip`), whatever its ratio. Several codings (`Content-Encoding: gzip, br`) are undone last first; `identity` is skipped; a coding is matched without regard to case.
 
-A body sent in a coding the route does not list is a 415 that names the codings it accepts, with them in `Accept-Encoding` (`this route does not decode Content-Encoding: br; it accepts gzip, or an uncompressed body`), and a body that is not valid in its coding is a 400 (`the body is not valid gzip`). Without `Decompress`, [`Options.Decompression`](./app.md#options) or a group's, a request with a `Content-Encoding` other than `identity` is a 415 that says so (`this route does not decode a body sent with Content-Encoding: gzip; send it uncompressed`): compressed bytes are never handed to a JSON decoder. The innermost option wins.
+A body sent in a coding the route does not list is a 415 that names the codings it accepts, with them in `Accept-Encoding` (`this route does not decode Content-Encoding: br; it accepts gzip, or an uncompressed body`), and a body that is not valid in its coding is a 400 (`the body is not valid gzip`). Without `Decompress`, [`Options.Decompression`](./app.md#options), a request with a `Content-Encoding` other than `identity` is a 415 that says so (`this route does not decode a body sent with Content-Encoding: gzip; send it uncompressed`): compressed bytes are never handed to a JSON decoder. The innermost option wins.
 
 It covers a JSON, `Raw` and `[]byte` Body and a urlencoded `Form`. A multipart `Form`, `Upload` or `BodyReader` is a stream the framework does not decode, and `Decompress` on its route is a Registration panic (`a compressed multipart Form, Upload or BodyReader body is not supported`) (an app-wide `Options.Decompression` leaves such a route alone). A nil Decoder, a `Coding` that is not a lowercase token (or is `identity` or `*`) and a coding listed twice are refused naming the option. It costs nothing for a request without `Content-Encoding`: one scan of the head's headers for the name; a compressed request allocates its decoded body, which is the heap's and not pooled.
 
@@ -1319,7 +1319,7 @@ Decision: [ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md).
 func MaxParts(n int) RouteOption
 ```
 
-MaxParts sets the most parts one upload on this route (or on each Upload route of this group) may have; more is a 413. The default is 128. `n` must be positive. It has no effect on a route whose Body is not an Upload.
+MaxParts sets the most parts one upload on this route may have; more is a 413. The default is 128. `n` must be positive. It has no effect on a route whose Body is not an Upload.
 
 ### `MaxInFlight`
 
@@ -1327,4 +1327,4 @@ MaxParts sets the most parts one upload on this route (or on each Upload route o
 func MaxInFlight(n int) RouteOption
 ```
 
-MaxInFlight bounds the uploads of this route (or of each Upload route of this group, counted per route, not across the group) running at once. The counter is checked after the head and before `100 Continue`, and a request over it is answered 503 with `Retry-After` and the connection closed, so the client never sends the body. `n` must be positive. There is no default, because one would turn away legitimate traffic; the start-up log says `unlimited` for an Upload or BodyReader route without it. It has no effect on a route whose Body is not an Upload or a BodyReader.
+MaxInFlight bounds the uploads of this route running at once. The counter is checked after the head and before `100 Continue`, and a request over it is answered 503 with `Retry-After` and the connection closed, so the client never sends the body. `n` must be positive. There is no default, because one would turn away legitimate traffic; the start-up log says `unlimited` for an Upload or BodyReader route without it. It has no effect on a route whose Body is not an Upload or a BodyReader.
