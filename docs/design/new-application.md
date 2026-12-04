@@ -21,7 +21,7 @@ the skeleton (one package main)
   jobs.go   pgjobs Queue, registerJobs, background (the Worker and the periodic tasks)      commands.go  the app's own commands
   app.go    Deps, newApp: middleware, every route with its policy
   notes.go  row type, declared statements, Inputs, handlers       (+ auth.go with -auth)
-  tests     TestMain: <name>_test made afresh from TEST_DATABASE_URL and migrated; pgtest.Begin per test; bitetest.New(t, app) for requests
+  tests     testDeps: a schema of its own per test from BITES_PG_URL (pgtest.Open), which the tests that need tables fill with pgtest.Migrate; bitetest.New(t, app) for requests
 
 held by cmd/bites/main_test.go: both variants -> go mod tidy, gofmt -l, go vet, go build, go test (Postgres)
 ```

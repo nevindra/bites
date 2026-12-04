@@ -12,7 +12,7 @@ The `go.work` at the root lists the core, every folder under `modules/`, `exampl
 
 ```text
 go test ./...                        the core only: a nested module is not entered
-cd modules/pgjobs && go test ./...   the module, against the core and pgnotify beside it
+cd modules/pgjobs && go test ./...   the module, against the core and pg beside it
 ```
 
 A probe under `docs/research/` is a module of its own and is not in the workspace, so `go test ./...` at the root never builds it. Do not run `go work sync`: it raises the requirements of every module to the highest in the workspace and rewrites the `go.mod` an application resolves.
@@ -53,7 +53,7 @@ A release is one version for the core and every module, on one commit. State the
    go run ./cmd/release -pin v0.1.0
    ```
 
-3. Create the tags. The command states the version and the commit, then tags the core first, then each module after the modules it requires (`pgnotify` before `pgjobs`, `cache` before `pgcache` and `rediscache`):
+3. Create the tags. The command states the version and the commit, then tags the core first, then each module after the modules it requires (`pgmigrate` before `pg`, `pg` before `pgjobs`, `pgcache`, `pgsession` and `pgratelimit`, `cache` before `pgcache` and `rediscache`, `password` before `auth`):
 
    ```text
    go run ./cmd/release -create v0.1.0

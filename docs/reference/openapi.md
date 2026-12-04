@@ -1,12 +1,12 @@
 # OpenAPI
 
-**The OpenAPI 3.1 document of an app's typed routes: how to serve it, the options that give an operation its prose, and the Descriptions method that describes fields.**
+**The OpenAPI 3.1 document of an app's typed routes: how to serve it, the options that give an operation its prose, and the `Descriptions` and `DeprecatedFields` methods `bites-doc` writes from the doc comments of fields.**
 
 **Guide:** [the OpenAPI document](../guide/openapi.md) · **Design:** [OpenAPI](../design/openapi.md)
 
 The API document is described at Registration, from the types, and written once when the app starts serving ([ADR 0020](../adr/0020-descriptions-come-from-registration-and-later-from-doc-comments.md)). Every typed route leaves a record when it is registered: its parameters, request body, responses and tags, built from the Input and Output types and the options below. A type the document cannot describe, and a description that names a missing field, are Registration panics naming the route and the line. The names of the component schemas can be decided only once every type is known, so the document is put together and written as JSON when the app starts serving, and a request for it copies those bytes into the response.
 
-What is described: the Input's `path`, `query`, `header` and `cookie` fields as parameters (a list is an array, an `Opt` is not required, a constraint type states its bounds); the Body by the way its type is read; the success responses by the Output type, including each type given to [`Returns`](./responses.md#returns), a `File` with the headers and statuses it sends itself, and a `Bytes`, `File` or `Stream` as any type (`*/*`) unless [`MediaType`](#mediatype) states it; and two shared error responses, `InvalidInput` (the 400 with its `errors` list) and `Error` (every other problem+json answer), which each operation refers to. A field a Provider fills is not a parameter. Prose cannot come from types, so it comes from the options below and from the `Descriptions` method.
+What is described: the Input's `path`, `query`, `header` and `cookie` fields as parameters (a list is an array, an `Opt` is not required, a constraint type states its bounds); the Body by the way its type is read; the success responses by the Output type, including each type given to [`Returns`](./responses.md#returns), a `File` with the headers and statuses it sends itself, and a `Bytes`, `File` or `Stream` as any type (`*/*`) unless [`MediaType`](#mediatype) states it; and two shared error responses, `InvalidInput` (the 400 with its `errors` list) and `Error` (every other problem+json answer), which each operation refers to. A field a Provider fills is not a parameter. Prose cannot come from types, so it comes from the options below and from the doc comments of fields, which `bites-doc` turns into the `Descriptions` method.
 
 Every operation has an `operationId`, made from its method and path (`GET /users/{id}` is `getUsersById`) unless [`OperationID`](#operationid) gives one; a client generator names the method that calls the operation by it ([ADR 0020](../adr/0020-descriptions-come-from-registration-and-later-from-doc-comments.md)).
 
@@ -290,13 +290,13 @@ app.Public().Get("/internal/state", func(ctx context.Context, in struct{}) (bite
 
 ### Descriptions method
 
-A struct type may have the optional method `Descriptions() map[string]string`, which returns its field descriptions by Go field name:
+A field's description is the doc comment above it (or the comment after it on its line), and `bites-doc` writes it into `bites_descriptions_gen.go` as an optional method of the struct type, which returns the descriptions by Go field name ([doc comments](../guide/doc-comments.md), [ADR 0072](../adr/0072-descriptions-are-generated-from-doc-comments-by-bites-doc.md)):
 
 ```go
 func (UserBody) Descriptions() map[string]string
 ```
 
-The description lands on the property (or the parameter); a property that is a `$ref` carries it beside the reference. It may be declared on a Body type, on a type in a response, on a type nested in either, and on an Input (or a struct of tagged fields embedded in one), where it describes the `path`, `query`, `header` and `cookie` parameters by Go field name. Each name is checked at Registration against the fields the codec reads and writes for the type (so a field left out with `json:"-"`, or a typo, is a panic listing the fields that exist), and a nested type's method is checked only where the document reaches it. The checks are rows of the refusal table:
+The method is the form the core reads and the generator is the only thing that writes it: `bites-doc` refuses a type that declares `Descriptions` by hand, so a field has one spelling of its prose, the comment. The description lands on the property (or the parameter); a property that is a `$ref` carries it beside the reference. The method may be on a Body type, on a type in a response, on a type nested in either, and on an Input (or a struct of tagged fields embedded in one), where it describes the `path`, `query`, `header` and `cookie` parameters by Go field name. Each name is checked at Registration against the fields the codec reads and writes for the type (so a field left out with `json:"-"`, or a field renamed since the last `go generate`, is a panic listing the fields that exist), and a nested type's method is checked only where the document reaches it. The checks are rows of the refusal table:
 
 | Where | Message (after the route label) |
 |---|---|
@@ -307,16 +307,12 @@ The description lands on the property (or the parameter); a property that is a `
 <!-- compiles: decls -->
 
 ```go
+// NewUser is what a client sends to make a user.
 type NewUser struct {
-	Name  string
+	// Name is the name shown to other users.
+	Name string
+	// Email is where the confirmation is sent.
 	Email string
-}
-
-func (NewUser) Descriptions() map[string]string {
-	return map[string]string{
-		"Name":  "The name shown to other users.",
-		"Email": "Where the confirmation is sent.",
-	}
 }
 
 type CreateUser struct{ Body NewUser }
@@ -326,13 +322,13 @@ func createUser(ctx context.Context, in CreateUser) (bites.Created[NewUser], err
 }
 ```
 
-**Embedded fields.** An Input built from embedded structs of tagged fields, `struct{ FilterQuery; Paging }`, is described by each embedded struct's own `Descriptions`, which describes that struct's own fields; Go promotes neither method when both exist, so the framework reads each type's own. The Input's own `Descriptions`, when it declares one, may describe any field, embedded ones included, and wins over an embedded type's entry for the same field. A method that exists only because one embedded type has it, promoted, is not the Input's own. Each method's names are checked against the fields of the type that declares it, so an embedded type that names a field it lacks is a panic naming that type:
+**Embedded fields.** An Input built from embedded structs of tagged fields, `struct{ FilterQuery; Paging }`, is described by each embedded struct's own method, which describes that struct's own fields; Go promotes neither method when both exist, so the framework reads each type's own, and an embedded type in another package describes itself if that package runs `bites-doc`. The Input's own method, when the generator wrote one, may describe any field, embedded ones included, and wins over an embedded type's entry for the same field. A method that exists only because one embedded type has it, promoted, is not the Input's own. Each method's names are checked against the fields of the type that declares it, so an embedded type that names a field it lacks is a panic naming that type:
 
 | Where | Message (after the route label) |
 |---|---|
 | an embedded struct of tagged fields | `typoQuery.Descriptions names Pag, which is not a field of typoQuery (its fields: Page)` |
 
-Two embedded types cannot describe one field: a field of one name in both is two parameters with one wire name, which is already refused. An embedded struct in a JSON `Body` is not covered by this; its fields are read by the codec.
+Two embedded types cannot describe one field: a field of one name in both is two parameters with one wire name, which is already refused. An embedded struct in a JSON `Body` is not covered by this; its fields are read by the codec. The fields of an anonymous struct, `Body struct{ Title string }`, have no method to hang a description on: `bites-doc` says so and the fix is a named body type.
 
 ### example tag
 
@@ -346,12 +342,12 @@ It is checked once at Registration as a request's value would be, so every rule 
 
 ### DeprecatedFields method
 
-A struct type may have the optional method `DeprecatedFields() []string`, which returns the Go names of its deprecated fields:
+A field is deprecated by a paragraph of its doc comment that starts with `Deprecated:`, the convention of `go doc`. `bites-doc` writes the Go names of those fields into an optional method of the struct type, in the same generated file as `Descriptions`, and refuses a type that declares it by hand:
 
 ```go
 func (SearchQuery) DeprecatedFields() []string
 ```
 
-A `path`, `query`, `header` or `cookie` field is a deprecated parameter (`deprecated: true`); a field of a Body, a response and the types nested in them is a deprecated property. It is found where `Descriptions` is, through embedded structs, with the outer struct's own method winning. A name that is not a field of the struct is a panic at Registration listing the fields there are, as for `Descriptions`: `exStaleDeprecation.DeprecatedFields names Nmae, which is not a field of exStaleDeprecation on the wire (its fields: Name)`, and for an Input `TypoQueryIn.DeprecatedFields names Nmae, which is not a field of typoQuery (its fields: Name)`. A deprecated field is still accepted and still sent; the document states it. `Deprecated()` on a route or a group deprecates the whole operation. The zero value is no method: nothing is deprecated. Allocations: none per request. Decision: [ADR 0020](../adr/0020-descriptions-come-from-registration-and-later-from-doc-comments.md).
+A `path`, `query`, `header` or `cookie` field is a deprecated parameter (`deprecated: true`); a field of a Body, a response and the types nested in them is a deprecated property. It is found where `Descriptions` is, through embedded structs, with the outer struct's own method winning, and the paragraph stays in the description so the document says why and what to use. A name that is not a field of the struct is a panic at Registration listing the fields there are, as for `Descriptions`: `exStaleDeprecation.DeprecatedFields names Nmae, which is not a field of exStaleDeprecation on the wire (its fields: Name)`, and for an Input `TypoQueryIn.DeprecatedFields names Nmae, which is not a field of typoQuery (its fields: Name)`. A deprecated field is still accepted and still sent; the document states it. `Deprecated()` on a route or a group deprecates the whole operation. The zero value is no paragraph: nothing is deprecated. Allocations: none per request. Decision: [ADR 0020](../adr/0020-descriptions-come-from-registration-and-later-from-doc-comments.md).
 
-The method is the first of the two places prose comes from; the second is `bites-doc`, a `go generate` tool that writes `Descriptions` methods from the fields' doc comments ([doc comments](../guide/doc-comments.md)). The response types, `Returns` and the statuses of the wrappers are in [responses](./responses.md).
+The doc comment is the only place a field's prose comes from, and a route option the only place an operation's does. The response types, `Returns` and the statuses of the wrappers are in [responses](./responses.md).

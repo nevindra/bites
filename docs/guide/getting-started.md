@@ -156,7 +156,7 @@ app.Public().Get("/notes/{id}", notes.Get)
 ```
 
 ```text
-GET /notes/{id}: the pattern has {id}, but GetNote has no field tagged path:"id"
+GET /notes/{id}: the pattern has {id}, but GetNote has no field tagged path:"id": add one, as ID string `path:"id"`
 	registered at main.go:14
 ```
 

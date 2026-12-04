@@ -11,7 +11,7 @@ Write a plain Go function. Its input struct becomes routing, decoding, validatio
 bites is a Go framework for APIs that are right before they run. Write a function. Its types become the route, the validation, the errors and the documentation. And everything an application needs next is already here:
 
 - [Routing](docs/guide/handlers.md) that reads your types. And refuses the wrong ones before the first request.
-- [Validation](docs/guide/validation.md) that lives on the type. Not in a tag.
+- [Validation](docs/guide/validation.md) that lives on the field. Said once, in a tag.
 - [Errors](docs/guide/errors.md) that point to the exact field. Every single time.
 - [OpenAPI and a TypeScript client](docs/guide/openapi.md), written for you. Always in sync.
 - [Policies](docs/guide/policies.md), denied by default. No route slips through.
@@ -43,7 +43,7 @@ bites new -auth example.com/notes
 cd notes && go mod tidy && docker compose up -d
 ```
 
-`bites new` writes an application that builds and passes its tests on the first run: typed settings, Postgres with declared statements and migrations, a job queue, one resource with its tests, a Dockerfile, a CI workflow, and the `AGENTS.md`, skills and `.mcp.json` an agent reads first. `-auth` adds sign-up, sign-in, sign-out here and everywhere, a password reset and email verification, as code the application owns ([A new application](docs/guide/new-application.md)). The README it writes has the line that runs it with its settings.
+`bites new` writes an application that builds and passes its tests on the first run: typed settings, Postgres with declared statements and migrations, a job queue, one resource with its tests, a Dockerfile, a CI workflow, and the `AGENTS.md`, skills and `.mcp.json` an agent reads first. `-auth` adds sign-up, sign-in, sign-out here and everywhere, a password reset and email verification, as code the application owns, with the checks of a sign-in (a limit per email, an unknown email answered as slowly as a wrong password, one 401 for every failure, a stronger hash stored) in one call of [`modules/auth`](docs/reference/auth.md) ([A new application](docs/guide/new-application.md)). The README it writes has the line that runs it with its settings.
 
 The application is one binary whose first argument names what it runs:
 
@@ -109,10 +109,10 @@ Content-Type: application/problem+json
 {"title":"Bad Request","status":400,"errors":[{"location":"path.id","message":"expected an integer"}]}
 ```
 
-`app.Public()` says anyone may call the routes added to it, and `app.Require(bites.Allow(fn))` says who may; the App has no route methods, so a route that says neither does not compile. A route that cannot work never starts, and `ListenAndServe` returns every such mistake at once:
+`app.Public()` says anyone may call the routes added to it, and `app.Require(bites.Allow(fn))` says who may; the App has no route methods, so a route that says neither does not compile. A route that cannot work never starts: `app.Check()`, which `ListenAndServe` and `bitetest.New` call first, returns every such mistake at once, each naming the route, the field and the line:
 
 ```text
-panic: GET /users/{id}: the pattern has {id}, but GetUser.Path has no field for it
+GET /users/{id}: the pattern has {id}, but GetUser has no field tagged path:"id": add one, as ID string `path:"id"`
 	registered at main.go:21
 ```
 
@@ -139,7 +139,7 @@ bites is designed so an agent that sees only the signatures, the doc comments an
 
 **HTTP**
 - **Typed handlers**: `func(ctx, Input) (Output, error)`, whose fields say where each value comes from (`path:"id"`, `query:"page"`, `header:"X-Token"`, `cookie:"session"`, a field named `Body` or `Form`) and what it must hold (`validate:"min=1"`)
-- **Validation** as a method on the type and a few constraint types; uploads checked by their content, not the client's word
+- **Validation** as tags on the field (`validate:"min=1,max=40"`, `oneof=`, `email`) and a `Validate` method for a rule across fields, each mistake located by the field's address; uploads checked by their content, not the client's word
 - **OpenAPI 3.1** from the same types, with descriptions from doc comments, and a typed TypeScript client from `bites ts`
 - **Typed links**: a route method returns a `Route` whose URL is built from its own Input, signed with an expiry when it must not be forged
 - **Middleware, groups and Providers** for what a route needs from the request, checked at Registration
@@ -155,13 +155,13 @@ bites is designed so an agent that sees only the signatures, the doc comments an
 
 **Security**
 - **Policies, denied by default**, with no switch to turn the check off
-- **Sign-in**: sessions in a sealed cookie, revocable by owner, CSRF, argon2id passwords, auth Providers (bearer, basic, API key, JWT with JWKS)
+- **Sign-in**: sessions in a sealed cookie, revocable by owner, CSRF, argon2id passwords, `modules/auth` for the checks of a sign-in, credential types a Provider verifies (`BearerCredential`, `BasicCredential`, `APIKeyCredential`, JWT with JWKS)
 - **Secrets**: signed URLs and a `Sealer` for application values, both with key rotation
 - **Transport**: CORS, security headers, TLS and mTLS, trusted proxies and the PROXY protocol
 
 **Running and testing**
 - **Observability**: access log, Prometheus metrics, OpenTelemetry spans, trace context, health and readiness
-- **Graceful shutdown** that drains, then closes, in the order Services started
+- **Graceful shutdown** that drains, then closes the Components (a pool, a worker, a broker) in the reverse of the order they were given to `Manage`
 - **`bitetest`** runs the whole app in memory, WebSockets included, with a client that keeps cookies, follows redirects and acts as a signed-in user
 
 ## Compared with
@@ -195,6 +195,7 @@ bites is designed so an agent that sees only the signatures, the doc comments an
 | [`cmd/bites`](cmd/bites/) | `bites new`, `bites ts` and `bites mcp` |
 | [`modules/pg`](modules/pg/) | SQL written by hand, declared once and checked against Postgres before the first request, read into structs by name, with transactions, 404/409/422 answers, pages, seeds and factories |
 | [`modules/pgmigrate`](modules/pgmigrate/) | the migrations of the application and of the modules' tables, applied once for all instances |
+| [`modules/auth`](modules/auth/) | the checks of a sign-in in one call: a limit per email, a decoy hash for an unknown email, one 401 for every failure, a stronger hash stored on the way |
 | [`modules/pgjobs`](modules/pgjobs/) | background jobs in Postgres: enqueued in a transaction, retried, periodic |
 | [`modules/cache`](modules/cache/), [`modules/pgcache`](modules/pgcache/), [`modules/rediscache`](modules/rediscache/) | typed values, `Remember` once per key, counters and locks held to a spec, over memory, Postgres or Redis |
 | [`modules/storage`](modules/storage/) | files on a directory, S3-compatible stores (S3, R2, MinIO) or memory, with temporary URLs for download and direct upload |

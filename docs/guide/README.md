@@ -15,7 +15,7 @@ For the pieces together in one program, [`examples/chat`](../../examples/chat/RE
 3. [Handlers](./handlers.md): the shape of a handler, its Input and output, errors, services as plain Go values, and the context.
 4. [Routing](./routing.md): patterns, methods, 404 and 405, groups, and the order a request goes through.
 5. [Requests](./requests.md): the Path, Query, Header, Cookie and Body sections, optional and nullable fields, wire names and JSON bodies.
-6. [Validation](./validation.md): the rules a field carries in its `validate`, `pattern` and `example` tags, the constraint types, the `Validate` method and how the 400 lists every mistake.
+6. [Validation](./validation.md): the rules a field carries in its `validate`, `pattern` and `example` tags, the `Validate` method for a rule across fields, and how the 400 lists every mistake.
 7. [Forms and uploads](./forms-and-uploads.md): the `Form` section and the `Upload` read part by part, with the limits an upload requires.
 8. [Errors](./errors.md): problem+json for every error, status errors, unknown errors, panics and the request ID.
 9. [Responses](./responses.md): status wrappers, headers, cookies, text and bytes, and handlers that return an interface.
@@ -23,7 +23,7 @@ For the pieces together in one program, [`examples/chat`](../../examples/chat/RE
 11. [Conditional requests](./conditional-requests.md): a version on an answer so a client that has it gets a 304, and a write that checks the version it read so two editors cannot overwrite each other.
 12. [Streaming and SSE](./streaming.md): responses written over time, and Server-Sent Events.
 13. [Middleware](./middleware.md): writing a middleware, where it runs and what it can see.
-14. [CORS, request IDs, access logs and timeouts](./first-party-middleware.md): the three middleware the framework ships, and its access log.
+14. [CORS, request IDs, access logs and timeouts](./first-party-middleware.md): the two middleware the framework ships (`CORS` and `RequestID`), the `Timeout` route option, and the access log, an Observer.
 15. [Idempotency keys](./idempotency.md): answering a write sent again with the same key with the first answer, so a payment is made once.
 16. [Providers](./providers.md): filling Input fields from the request, such as the signed-in user, and replacing them in a test.
 17. [Policies](./policies.md): every route states who may call it, or that anyone may: a policy over the signed-in user, admin groups, a public page beside them, the check that needs the resource, and testing with a policy.
@@ -36,7 +36,7 @@ For the pieces together in one program, [`examples/chat`](../../examples/chat/RE
 24. [Testing](./testing.md): testing an app over memory with `bitetest`, with a clock you move yourself and a WebSocket client.
 25. [Mounting an http.Handler](./mounting-net-http.md): serving pprof, a file server or any `net/http` handler on a route, as a slow path.
 26. [The API documentation UI](./api-docs-ui.md): Swagger UI or Scalar for your OpenAPI document, from the `docsui` module.
-27. [Writing descriptions as doc comments](./doc-comments.md): generating the `Descriptions` methods from the comments of your fields.
+27. [Writing descriptions as doc comments](./doc-comments.md): the API document's descriptions and deprecations are the doc comments of your fields, written into the file `bites-doc` generates.
 28. [Building the documentation site](./documentation-site.md): rendering these pages to static HTML.
 29. [Background jobs](./background-jobs.md): work a request starts but does not wait for, kept in Postgres with the `pgjobs` module: enqueued in the request's transaction, retried, periodic, and run in a test with `Work`.
 30. [Calling other services](./http-client.md): outbound calls with the `httpclient` module, which says on every failure whether the request was sent, retries only what is safe to repeat and logs each retry.

@@ -4,7 +4,7 @@
 
 **Reference:** [OpenAPI](../reference/openapi.md) · **Design:** [OpenAPI](../design/openapi.md)
 
-The document is described at Registration, from the Input and output types, and written once when the app starts serving; a request for it copies those bytes, so it costs none of the four axes of [ADR 0003](../adr/0003-the-trade-budget.md) ([ADR 0020](../adr/0020-descriptions-come-from-registration-and-later-from-doc-comments.md)). Types give the paths, parameters, schemas and statuses. Prose, which types cannot give, comes from route options and from a method on a type.
+The document is described at Registration, from the Input and output types, and written once when the app starts serving; a request for it copies those bytes, so it costs none of the four axes of [ADR 0003](../adr/0003-the-trade-budget.md) ([ADR 0020](../adr/0020-descriptions-come-from-registration-and-later-from-doc-comments.md)). Types give the paths, parameters, schemas and statuses. Prose, which types cannot give, comes from route options and from the doc comments of fields.
 
 <!-- compiles: decls -->
 ```go
@@ -181,66 +181,40 @@ app.Public().Get("/users/{id}/avatar", getUser, bites.OperationID("getAvatar"))
 
 Two operations whose ids a generator would make one method of (`listUsers` and `list_users`, or `GET /x` and `GET /x/`, which both make `getX`) are refused at the second route's line, naming the first; give one of them an `OperationID`.
 
-**A type describes its own fields with a `Descriptions() map[string]string` method.** The keys are Go field names. It may be defined on a struct of tagged fields embedded in an Input, on a body type or on an output type ([`Descriptions`](../reference/openapi.md#descriptions-method)).
+**A field's description is its doc comment.** Write the comment above the field, as `go doc` shows it, and put a `//go:generate go run github.com/nevindra/bites/cmd/bites-doc` line in the package: `bites-doc` reads the comments and writes `bites_descriptions_gen.go`, which is how the document gets them ([doc comments](./doc-comments.md), [ADR 0072](../adr/0072-descriptions-are-generated-from-doc-comments-by-bites-doc.md)). It works on an Input, on a struct of tagged fields embedded in an Input, on a body type and on an output type.
 
 <!-- compiles: decls -->
 ```go
+// ListQuery is what a client may filter and page the list of users by.
 type ListQuery struct {
-	Page int      `query:"page" validate:"min=1"`
+	// Page counts from 1.
+	Page int `query:"page" validate:"min=1"`
+	// Tags keeps the users that have all of them.
 	Tags []string `query:"tags"`
 }
 
-func (ListQuery) Descriptions() map[string]string {
-	return map[string]string{
-		"Page": "The page, from 1.",
-		"Tags": "Only users with all of these tags.",
-	}
-}
-
+// ListUsers is the Input of GET /users.
 type ListUsers struct {
 	ListQuery
 }
 
-func (User) Descriptions() map[string]string {
-	return map[string]string{"Name": "The display name."}
+// UserBody is a user as the API sends it.
+type UserBody struct {
+	// Name is the display name.
+	Name string
 }
 ```
 
-The description lands on the parameter or on the property of the schema. **A description cannot outlive its field**: a key that is not a field of the type is a panic at Registration, naming the type, the key and the fields it has.
+The description lands on the parameter or on the property of the schema. **A comment cannot outlive its field**: the generated file names a field by its Go name, and a name that is not a field of the type any more is a panic at Registration, naming the type, the key and the fields it has, so a field renamed without running `go generate` stops the start and the generated application's test fails first.
 
 ```text
 GET /x: TypoQueryIn.Descriptions names Pag, which is not a field of typoQuery (its fields: Page)
 	registered at main.go:30
 ```
 
-**An Input built from embedded structs is described by each embedded struct's own method.** The usual way to share a filter and a page between routes is to embed `Filter` and `Paging` in each Input; each embedded struct's `Descriptions` describes its own fields, and the Input's own `Descriptions`, if it has one, is the route's view: it can describe any tagged field of the Input and wins over the embedded entry for the same field.
+**Do not write a `Descriptions` method yourself.** `bites-doc` refuses a type that declares one, saying to write the comment and delete the method: a field has one spelling of its prose, the comment ([ADR 0020](../adr/0020-descriptions-come-from-registration-and-later-from-doc-comments.md)). The methods in the generated file are the form the core reads ([`Descriptions`](../reference/openapi.md#descriptions-method)).
 
-<!-- compiles: decls -->
-```go
-type Paging struct {
-	Limit  int `query:"limit" validate:"min=1"`
-	Offset int `query:"offset"`
-}
-
-func (Paging) Descriptions() map[string]string {
-	return map[string]string{"Limit": "How many rows.", "Offset": "How many rows to skip."}
-}
-
-type Filter struct {
-	Status string `query:"status"`
-}
-
-func (Filter) Descriptions() map[string]string {
-	return map[string]string{"Status": "Only rows in this status."}
-}
-
-type ListOrders struct {
-	Filter
-	Paging
-}
-```
-
-The prose can live in the doc comment of the field instead: `bites-doc` writes the same method from it ([doc comments](./doc-comments.md), [ADR 0072](../adr/0072-descriptions-are-generated-from-doc-comments-by-bites-doc.md)). To browse the document, [mount a documentation UI](./api-docs-ui.md).
+**An Input built from embedded structs is described by the comments of each struct.** The usual way to share a filter and a page between routes is to embed `Filter` and `Paging` in each Input: comment the fields of `Filter` and `Paging` once, and every Input that embeds them shows the prose. To browse the document, [mount a documentation UI](./api-docs-ui.md).
 
 ## Handlers with more than one answer
 
@@ -315,17 +289,19 @@ type Profile struct {
 }
 ```
 
-**A struct names its deprecated fields with `DeprecatedFields() []string`.** The strings are Go field names, as the keys of `Descriptions` are, and it works on an Input or an embedded struct of `path`, `query`, `header` or `cookie` fields (the parameters get `deprecated: true`), on a body and on a response; a name that is not a field is a panic at Registration, listing the fields there are ([`DeprecatedFields` method](../reference/openapi.md#deprecatedfields-method)). A deprecated field is still accepted and still sent: the document states it, and nothing is refused. `Deprecated()` on a route or a group deprecates the whole operation.
+**A comment paragraph that starts with `Deprecated:` marks its field deprecated.** It is the convention of `go doc`, and `bites-doc` turns it into the `deprecated: true` of a `path`, `query`, `header` or `cookie` parameter, of a property of a body or of a response; the paragraph stays in the description, so a client sees why and what to use ([doc comments](./doc-comments.md#mark-a-field-deprecated), [`DeprecatedFields`](../reference/openapi.md#deprecatedfields-method)). A deprecated field is still accepted and still sent: the document states it, and nothing is refused. `Deprecated()` on a route or a group deprecates the whole operation.
 
 <!-- compiles: decls -->
 ```go
+// SearchQuery is the Input of GET /search.
 type SearchQuery struct {
-	Term   string `query:"term"`
-	Sort   string `query:"sort"`
-	Offset int    `query:"offset"`
+	// Term is what to look for.
+	Term string `query:"term"`
+	// Offset skips that many results.
+	//
+	// Deprecated: use a cursor.
+	Offset int `query:"offset"`
 }
-
-func (SearchQuery) DeprecatedFields() []string { return []string{"Offset"} }
 ```
 
 ## Media types and headers the handler sets

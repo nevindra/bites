@@ -32,7 +32,7 @@ err := app.Run(ctx, 25*time.Second,
 
 ## Refusals
 
-Rows of `refusal_test.go`, each a panic at the serving call naming its file and line: `ProxyProtocol` on an app with no `WithTrustedProxies` ("no peer could send the header"); on a Unix socket (`ListenUnix`, or `Serve` or `ServeTLS` of a Unix listener) when `UnixSockets` is false; on a TCP listener when `Prefixes` is empty (only Unix peers are trusted); a nil `ListenOption`. `WithTrustedProxies` with an empty `Prefixes` is refused only when `UnixSockets` is false too; its row's message says so.
+Rows of `refusal_test.go`, each a panic at the serving call naming its file and line: `ProxyProtocol` on an app with no `Options.TrustedProxies` ("no peer could send the header"); on a Unix socket (`ListenUnix`, or `Serve` or `ServeTLS` of a Unix listener) when `UnixSockets` is false; on a TCP listener when `Prefixes` is empty (only Unix peers are trusted); a nil `ListenOption`. `Options.TrustedProxies` with an empty `Prefixes` is refused only when `UnixSockets` is false too; its row's message says so.
 
 What cannot be caught before the first connection: a balancer that is not configured to send the header, or sends it from an address outside `Prefixes`. Both close every connection, and both are the rate-limited Warn of rule 4, so the log says which it is.
 
@@ -56,7 +56,7 @@ A trusted peer can name any client; the protocol has no signature, so the trust 
 
 ## What was rejected
 
-- **One switch for the whole app** (`WithProxyProtocol()` beside `WithTrustedProxies`): the balancer speaks it on one port and the orchestrator's probes reach another without it, and one switch would close every probe.
+- **One switch for the whole app** (`WithProxyProtocol()` beside `Options.TrustedProxies`): the balancer speaks it on one port and the orchestrator's probes reach another without it, and one switch would close every probe.
 - **A field of `TrustedProxies`** turning it on: the list says who may speak, not which ports speak it, and the same list serves forwarding headers on plain listeners.
 - **A listener wrapper** (`bites.ProxyListener(ln)`): it would not work with `Listen`, `ListenTLS` and `ListenUnix`, which make their own listener, and a wrapper that reads the header in `Accept` would read it on the accept loop's goroutine, where one slow balancer stalls every connection behind it.
 - **Serving an untrusted peer plainly on a PROXY port**, refusing only a header from it: the port would answer two protocols, a direct client's `PROXY` request line (a valid extension method) would have to be told from a header by sniffing, and a stale `Prefixes` would quietly serve every client with the balancer as its address instead of failing loudly.

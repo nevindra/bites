@@ -1,6 +1,6 @@
 # A request is observed once when it starts and once when it has really ended
 
-An app may be given one or more **Observers** with `WithObserver(...Observer)`. An Observer is told when a request starts and when it has really ended, and it is what metrics, tracing and the access log are built on, in the core or in a module. Decided on 2026-11-01 for milestone 3 and built the same day (`observer.go`, `observer_test.go`).
+An app may be given one or more **Observers** in `Options.Observers`. An Observer is told when a request starts and when it has really ended, and it is what metrics, tracing and the access log are built on, in the core or in a module. Decided on 2026-11-01 for milestone 3 and built the same day (`observer.go`, `observer_test.go`); given as `Options.Observers` since 2026-12-04, the readable API, which gives `New` every setting in one `Options` struct (a renamed spelling: the option `WithObserver`, which was refused when given twice, is a list now).
 
 ```go
 type Observer interface {
@@ -29,15 +29,15 @@ type Outcome struct {
 
 **A request a `limit.Concurrency` refused** ([ADR 0091](0091-a-concurrency-limiter-bounds-the-requests-running-queues-a-few-and-answers-the-rest-503.md)) has its 503 in `Err`, and `errors.Is(out.Err, limit.ErrShed)` tells it from a 503 the handler chose; `Metrics` counts it in `bites_requests_shed_total`. A waiting request whose client leaves is `Abandoned`, as any other.
 
-**Why a middleware is not enough.** A middleware sees the chain return, and the chain returns before four things an observer must see: a stream's function, which runs after every middleware has returned ([ADR 0030](0030-streaming-is-a-return-type.md)), so its end, its size and its failure are invisible; a panic, after which the chain does not return at all ([ADR 0028](0028-panics-are-recovered-by-the-engine.md)); the bytes written, which gzip changes after the chain ([ADR 0031](0031-gzip-only-and-off-by-default.md)); and the body of a `Problem` a middleware returned, rendered only when it is written. These are the faults [ADR 0032](0032-four-first-party-middleware.md) listed for `AccessLog`.
+**Why a middleware is not enough.** A middleware sees the chain return, and the chain returns before four things an observer must see: a stream's function, which runs after every middleware has returned ([ADR 0030](0030-streaming-is-a-return-type.md)), so its end, its size and its failure are invisible; a panic, after which the chain does not return at all ([ADR 0028](0028-panics-are-recovered-by-the-engine.md)); the bytes written, which gzip changes after the chain ([ADR 0031](0031-gzip-only-and-off-by-default.md)); and the body of an error answer a middleware returned, rendered only when it is written. These are the faults [ADR 0032](0032-four-first-party-middleware.md) listed for `AccessLog`.
 
 **Why Start returns a context.** Tracing needs its span in the context the handler passes to its database calls, so that their spans become children. Returning the context is how Start puts it there; returning `ctx` unchanged costs nothing.
 
 **One interface with both methods.** An Observer that only counts writes a Start that returns `ctx`, one line, rather than the framework finding optional methods by type assertion on every request.
 
-**Order.** Observers run in the order given for Start and in reverse for End, so the first one given wraps the others, as the first middleware does. `WithObserver` given twice is refused in `New`. Health and readiness answers ([ADR 0052](0052-health-and-readiness-follow-shutdown.md)) are not observed.
+**Order.** Observers run in the order given for Start and in reverse for End, so the first one given wraps the others, as the first middleware does. `Options.Observers` is the one list an app gives, in the order it is written, so a second place to give one does not exist. Health and readiness answers ([ADR 0052](0052-health-and-readiness-follow-shutdown.md)) are not observed.
 
-**AccessLog is an Observer.** `AccessLog(...)` returns an `Observer` and is given with `WithObserver(AccessLog())`, not `app.Use`. Its record is written at End, so it has the real status and size of a stream, a record after a panic with `panicked=true`, the compressed size, and the size of a `Problem` a middleware answered ([ADR 0032](0032-four-first-party-middleware.md) has the record). `RequestID` stays a middleware, and End reads the id it set. This changes the type of an exported name, which is done before v0.1.0 or not at all.
+**AccessLog is an Observer.** `AccessLog(...)` returns an `Observer` and is given in `Options.Observers`, as `Observers: []Observer{AccessLog()}`, not `app.Use`. Its record is written at End, so it has the real status and size of a stream, a record after a panic with `panicked=true`, the compressed size, and the size of an error answer a middleware gave ([ADR 0032](0032-four-first-party-middleware.md) has the record). `RequestID` stays a middleware, and End reads the id it set. This changes the type of an exported name, which is done before v0.1.0 or not at all.
 
 **A head the engine refuses before it parses** (a request line that is not HTTP, a head over its limit) has no `Request` and is not observed; it is logged at Debug, as now. A metric of malformed traffic is a later decision, taken when a deployment asks for it.
 
@@ -52,7 +52,7 @@ type Outcome struct {
 - _Abandoned_ is the client's cause on the context ([ADR 0016](0016-the-handler-context-is-cancelled-on-disconnect.md)) or a write of the answer that failed (the client left without the context noticing, or stopped reading until the write deadline); `Written` is then 0 and `Status` what the chain left (`TestAClientThatLeavesMidHandlerIsObservedAsAbandonedWithNothingWritten`).
 - _Not observed_: a head the engine refuses (`TestAHeadTheEngineRefusesBeforeParsingIsNotObserved`), an `OPTIONS *`, which is answered before any route exists to match, and the probes of [ADR 0052](0052-health-and-readiness-follow-shutdown.md).
 - _Timeout, panics, streams_: `TestTimeoutIsObservedWithThe503ItAnswered`, `TestAPanicInTheHandlerIsObservedAsPanickedWithThe500`, `TestAStreamIsObservedWhenItEndsWithTheBytesItSent`, `TestAPanicInAnObserversStartIsTheRequestsPanicAndTheObserversBeforeItStillEnd`, `TestAPanicInAnObserversEndIsLoggedTheOthersStillEndAndTheConnectionCloses`.
-- _Refusals_ (rows of `refusal_test.go`): `WithObserver` given twice, naming both places; a nil Observer, naming its place in the list.
+- _Refusals_ (rows of `refusal_test.go`): a nil Observer, naming its place in the list (`Options.Observers: Observers[1] is nil`).
 
 **AccessLog, built.** `AccessLog(...)` returns an `Observer` (the type change of an exported name, made before v0.1.0) and its record is written at End, as decided; [ADR 0032](0032-four-first-party-middleware.md) has the record as it is now.
 
@@ -67,7 +67,7 @@ type Outcome struct {
 - _A WebSocket_: End at the 101 with `Upgraded`. A socket's life is not a request; its own events are below (revised 2026-11-04).
 - _Pooled memory_ ([ADR 0008](0008-no-pooled-object-reaches-the-user.md)): `Request` is the view middleware already gets, so an Observer that keeps one keeps that request's own bytes; its live methods answer zero values once End has returned.
 
-**An Observer of sockets (decided 2026-11-04, the roadmap's "rest of the production modules").** The first numbers a chat watches in production are the sockets open, the sockets closed because a send overflowed the queue, and the pongs missed; none was observable, since End at the 101 ends the request. An Observer that also implements `SocketObserver` is told, with no second registration (`WithObserver` finds it):
+**An Observer of sockets (decided 2026-11-04, the roadmap's "rest of the production modules").** The first numbers a chat watches in production are the sockets open, the sockets closed because a send overflowed the queue, and the pongs missed; none was observable, since End at the 101 ends the request. An Observer that also implements `SocketObserver` is told, with no second registration (`Options.Observers` finds it):
 
 ```go
 type SocketObserver interface {

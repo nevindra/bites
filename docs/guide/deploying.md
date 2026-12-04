@@ -464,7 +464,7 @@ Without `Options.TrustedProxies`, with only Unix peers trusted on a TCP listener
 
 ## Reading the clock
 
-**[`Options.Clock`](../reference/app.md#clock) gives the app the clock its timeouts, access-log durations and [`Timeout`](./first-party-middleware.md#cutting-off-a-slow-handler) middleware measure on; it is for tests.** The default is real time, and [`bitetest.NewClock`](../reference/bitetest.md#bitetestnewclock) is a clock that moves only when told to ([ADR 0027](../adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)).
+**[`Options.Clock`](../reference/app.md#clock) gives the app the clock its timeouts, access-log durations and [`Timeout`](./first-party-middleware.md#cutting-off-a-slow-handler) route option measure on; it is for tests.** The default is real time, and [`bitetest.NewClock`](../reference/bitetest.md#bitetestnewclock) is a clock that moves only when told to ([ADR 0027](../adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)).
 
 ## The start-up log
 
