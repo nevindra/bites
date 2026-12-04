@@ -100,6 +100,8 @@
             "type": "string"
           },
           "name": {
+            "maxLength": 80,
+            "minLength": 1,
             "type": "string"
           }
         },

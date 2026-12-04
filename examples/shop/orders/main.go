@@ -1,3 +1,6 @@
+// Command orders is the orders service of the shop: it prices an order with the catalog service,
+// tells sockets and an event stream when an order's status changes, and keeps an invoice per
+// order. Its orders live in memory.
 package main
 
 import (
@@ -6,33 +9,21 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+
+	"github.com/nevindra/bites/modules/config"
 )
 
 func main() {
-	dir := os.Getenv("INVOICE_DIR")
-	if dir == "" {
-		dir = "invoices"
-	}
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		log.Fatal(err)
-	}
-	root, err := os.OpenRoot(dir)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	s, err := config.Load[Settings](config.Process())
 	if err != nil {
 		log.Fatal(err)
 	}
-	catalog := os.Getenv("CATALOG_URL")
-	if catalog == "" {
-		catalog = "http://localhost:8081"
+	if err := os.MkdirAll(s.InvoiceDir, 0o750); err != nil {
+		log.Fatal(err)
 	}
-	app := newApp(Config{CatalogURL: catalog, Invoices: root})
-
-	addr := os.Getenv("ADDR")
-	if addr == "" {
-		addr = ":8082"
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	if err := app.ListenAndServe(ctx, addr); err != nil {
+	if err := newApp(s).ListenAndServe(ctx, s.Listen); err != nil {
 		log.Fatal(err)
 	}
 }

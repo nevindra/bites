@@ -25,6 +25,10 @@ Found while building and not yet fixed, each owned by the wave in brackets:
 - **An anonymous `Body` or `Form` struct gets no description from its doc comments**: the Input's `Descriptions` cannot name `Body.Title` (refused) and a key `Title` on an Input with no text section is accepted and dropped in silence; `openapi.go` needs to read dotted keys for an anonymous body, and `bites-doc` then emits them (it parses them already) [5].
 - **`config.Load` refuses any type with a `Descriptions` method** with a message about defaults, so `bites-doc` leaves the settings struct out; the message is wrong for a generated file [5].
 
+- **`Route.URL` writes a query field left at its zero value** (`?limit=0`) even when the field has a `default` tag; a Location built from a partly filled Input then carries a value the client did not ask for [5].
+- **`pgtest.Check` fails on a `GENERATED ALWAYS AS IDENTITY` column**: its prepared `INSERT` gives the id a value, which Postgres refuses, while `Table.Insert` works; it could use `OVERRIDING SYSTEM VALUE` or skip the column [5].
+- **`bitetest.New` does not wait for a Component's `Ready`**: a socket that joins before `pgnotify` listens gets a resync frame, so a test waits on the broker itself [5].
+
 Decisions waiting for the maintainer:
 
 - **A 304 stated on every `GET`** in the API document, or only on a route that answers conditional requests.

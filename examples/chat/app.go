@@ -1,19 +1,20 @@
 package main
 
 import (
-	"log/slog"
 	"time"
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/limit"
+	"github.com/nevindra/bites/modules/pg"
+	"github.com/nevindra/bites/realtime"
 )
 
-// newApp builds the app without serving it, so a test builds the router (ADR 0007) and drives it
-// over memory (ADR 0027). The Store and the Hub are given, so a test passes a fake.
-func newApp(cfg Config, store Store, hub *Hub, log *slog.Logger) *bites.App {
+// newApp builds the app without serving it, so a test checks it (ADR 0007) and drives it over
+// memory (ADR 0027). The pool and the broker are given, so a test passes a pool of its own and an
+// in-memory broker.
+func newApp(s Settings, db pg.DB, broker realtime.Broker) *bites.App {
 	metrics := bites.NewMetrics()
 	o := bites.Options{
-		Logger: log,
 		// The access log and the metrics are Observers: they see the real status of every request,
 		// a stream or a panic included, after the last byte (ADR 0051).
 		Observers: []bites.Observer{bites.AccessLog(), metrics},
@@ -21,32 +22,32 @@ func newApp(cfg Config, store Store, hub *Hub, log *slog.Logger) *bites.App {
 		// has a trace id.
 		TraceContext: bites.TraceContext{Begin: true},
 		// /livez says the process is not wedged, /readyz says it wants traffic (the default
-		// paths). Readiness here follows the LISTEN connection (see main.go), and goes 503 as the
-		// drain starts.
-		// After the drain starts the app keeps serving for this long with /readyz failing, so a
-		// balancer stops sending traffic before the listeners close.
-		ShutdownDelay: cfg.ShutdownDelay,
-		ShutdownGrace: cfg.ShutdownTimeout + cfg.ShutdownDelay,
+		// paths). Readiness is the AND of the Components', the broker's LISTEN connection among
+		// them, and it goes 503 as the drain starts. After that the app keeps serving for
+		// ShutdownDelay with /readyz failing, so a balancer stops sending traffic before the
+		// listeners close.
+		ShutdownDelay: s.ShutdownDelay,
+		ShutdownGrace: s.ShutdownTimeout + s.ShutdownDelay,
 	}
-	if len(cfg.TrustedProxies) > 0 {
+	if len(s.TrustedProxies) > 0 {
 		// Without this, every client's address is the balancer's, and the rate limit below would
 		// count all clients as one.
-		o.TrustedProxies = bites.TrustedProxies{Prefixes: cfg.TrustedProxies}
+		o.TrustedProxies = bites.TrustedProxies{Prefixes: s.TrustedProxies}
 	}
 	app := bites.New(o)
+	app.Use(
+		bites.RequestID(),
+		bites.SecurityHeaders(),
+		limit.NewRate(limit.RateOptions{Name: "chat", Limit: s.RateLimit, Period: time.Minute, Burst: max(s.RateLimit/6, 1)}),
+	)
 
-	limiter := limit.NewRate(limit.RateOptions{
-		Name:  "chat",
-		Limit: cfg.RateLimitPerMinute, Period: time.Minute, Burst: max(cfg.RateLimitPerMinute/6, 1),
-	})
-	app.Use(bites.RequestID(), bites.SecurityHeaders(), limiter)
-
-	// The Provider of the caller: an Input with a User field is refused with a 401 before its handler runs.
+	// The Provider of the caller: an Input with a User field is refused with a 401 before its
+	// handler runs.
 	app.Provide(toyTokens)
 
 	// Every route states who may call it (ADR 0102): reading is open to anyone, and writing or
 	// joining a room needs a signed-in caller.
-	chat := &Chat{store: store, hub: hub, prefix: cfg.Prefix()}
+	chat := newChat(db, broker, s.Prefix())
 	public := app.Public()
 	members := app.Require(bites.Authenticated[User]())
 	members.Post("/rooms", chat.CreateRoom, bites.Summary("Create a room"), bites.Tag("rooms"))
@@ -64,10 +65,10 @@ func newApp(cfg Config, store Store, hub *Hub, log *slog.Logger) *bites.App {
 		Version:     "1.0.0",
 		Description: "The bites example: a JSON API over Postgres, and a WebSocket and an event stream per room fed through a Broker over LISTEN/NOTIFY. The auth is a toy.",
 	}
-	if cfg.PublicURL != "" {
+	if u := s.PublicURL.Or(""); u != "" {
 		// The document is fixed bytes, the same for every request, so where the API is served is
 		// configuration, not something read from a request (ADR 0025).
-		info.Servers = []bites.Server{{URL: cfg.PublicURL}}
+		info.Servers = []bites.Server{{URL: u}}
 	}
 	public.OpenAPI("/openapi.json", info)
 	return app

@@ -1,18 +1,17 @@
 package main
 
 import (
-	"bytes"
 	"fmt"
-	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 
 	"github.com/nevindra/bites/bitetest"
 )
 
+// fakeCatalog answers product 1 with a price, product 500 with a failure and any other with the
+// 404 problem+json a bites service sends.
 func fakeCatalog(t *testing.T) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -32,26 +31,17 @@ func fakeCatalog(t *testing.T) *httptest.Server {
 	return srv
 }
 
-func start(t *testing.T) *bitetest.Client {
+func newClient(t *testing.T) *bitetest.Client {
 	t.Helper()
-	root, err := os.OpenRoot(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	cat := fakeCatalog(t)
-	return bitetest.New(t, newApp(Config{CatalogURL: cat.URL, Invoices: root}))
+	return bitetest.New(t, newApp(Settings{CatalogURL: fakeCatalog(t).URL, InvoiceDir: t.TempDir()}))
 }
 
-type problem struct {
-	Errors []struct{ Location, Message string }
-}
-
-// order is the Body of POST /orders, sent as JSON the way the app writes it.
+// order is the Body of POST /orders.
 func order(customer string, items ...Item) any {
 	var in CreateOrder
-	in.Body.Customer, in.Body.Items = customer, Items(items)
+	in.Body.Customer, in.Body.Items = customer, items
 	if in.Body.Items == nil {
-		in.Body.Items = Items{}
+		in.Body.Items = []Item{}
 	}
 	return in.Body
 }
@@ -63,91 +53,59 @@ func status(s Status) any {
 	return in.Body
 }
 
-func newOrder(t *testing.T, srv *bitetest.Client) Order {
+func newOrder(t *testing.T, c *bitetest.Client) Order {
 	t.Helper()
-	r := srv.Do(bitetest.Request{Method: "POST", Target: "/orders", JSON: order("Ada", Item{ProductID: 1, Qty: 2})})
-	if r.Status != 201 {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
-	return bitetest.JSON[Order](r)
+	return bitetest.JSON[Order](c.Post("/orders", order("Ada", Item{ProductID: 1, Qty: 2})).Expect(201))
 }
 
 func TestCreatingAnOrderChecksEachProductWithCatalog(t *testing.T) {
-	srv := start(t)
-	o := newOrder(t, srv)
+	c := newClient(t)
+	r := c.Post("/orders", order("Ada", Item{ProductID: 1, Qty: 2})).Expect(201).ExpectHeader("Location", "/orders/1")
+	o := bitetest.JSON[Order](r)
 	if o.ID != 1 || o.Status != "pending" || len(o.Lines) != 1 || o.Lines[0].Price != 19.5 {
 		t.Fatalf("%+v", o)
 	}
 }
 
 func TestAProductCatalogDoesNotKnowIsRefusedNamingTheItem(t *testing.T) {
-	srv := start(t)
-	r := srv.Do(bitetest.Request{Method: "POST", Target: "/orders", JSON: order("Ada", Item{ProductID: 1, Qty: 2}, Item{ProductID: 42, Qty: 1})})
-	p := bitetest.JSON[struct {
-		Errors []struct{ Location, Message string }
-	}](r)
-	if r.Status != 400 || len(p.Errors) != 1 || p.Errors[0].Location != "body.items[1].product_id" {
-		t.Fatalf("%d %s", r.Status, r.Text())
+	c := newClient(t)
+	r := c.Post("/orders", order("Ada", Item{ProductID: 1, Qty: 2}, Item{ProductID: 42, Qty: 1})).ExpectInvalid("body.items[1].product_id")
+	if strings.Contains(r.Text(), "body.items[0]") {
+		t.Fatalf("the priced line is named too: %s", r.Text())
 	}
 }
 
 func TestACatalogFailureIs502(t *testing.T) {
-	srv := start(t)
-	r := srv.Do(bitetest.Request{Method: "POST", Target: "/orders", JSON: order("Ada", Item{ProductID: 500, Qty: 2})})
-	if r.Status != 502 {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
+	c := newClient(t)
+	c.Post("/orders", order("Ada", Item{ProductID: 500, Qty: 2})).Expect(502)
 }
 
 func TestABadOrderBodyIsA400NamingEveryField(t *testing.T) {
-	needsRuleTags(t) // the Body's validate tags are read by wave 1A's JSON codec
-	srv := start(t)
-	r := srv.Do(bitetest.Request{Method: "POST", Target: "/orders", JSON: order("", Item{ProductID: 1, Qty: 0})})
-	p := bitetest.JSON[problem](r)
-	var locs []string
-	for _, e := range p.Errors {
-		locs = append(locs, e.Location)
-	}
-	if r.Status != 400 || strings.Join(locs, ",") != "body.customer,body.items[0].qty" {
-		t.Fatalf("%d %v %s", r.Status, locs, r.Text())
-	}
-	r = srv.Do(bitetest.Request{Method: "POST", Target: "/orders", JSON: order("Ada")})
-	if r.Status != 400 || !strings.Contains(r.Text(), "body.items") {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
+	c := newClient(t)
+	c.Post("/orders", order("", Item{ProductID: 1, Qty: 0})).ExpectInvalid("body.customer", "body.items[0].qty")
+	c.Post("/orders", order("Ada")).ExpectInvalid("body.items")
 }
 
 func TestAMissingOrderIs404(t *testing.T) {
-	srv := start(t)
-	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/orders/9"}); r.Status != 404 {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
-	if r := srv.Do(bitetest.Request{Method: "PUT", Target: "/orders/9/status", JSON: status("paid")}); r.Status != 404 {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
+	c := newClient(t)
+	c.Get("/orders/9").Expect(404)
+	c.Put("/orders/9/status", status("paid")).Expect(404)
 }
 
 func TestAStatusThatIsNotOneOfTheValuesIsA400(t *testing.T) {
-	srv := start(t)
-	newOrder(t, srv)
-	r := srv.Do(bitetest.Request{Method: "PUT", Target: "/orders/1/status", JSON: status("lost")})
-	if r.Status != 400 || !strings.Contains(r.Text(), "body.status") {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
+	c := newClient(t)
+	newOrder(t, c)
+	c.Put("/orders/1/status", status("lost")).ExpectInvalid("body.status")
 }
 
 func TestAStatusChangeReachesTheSocketsWatchingTheOrder(t *testing.T) {
-	srv := start(t)
-	newOrder(t, srv)
-	ws := srv.Dial("/orders/1/ws")
-	other := srv.Dial("/orders/1/ws")
+	c := newClient(t)
+	newOrder(t, c)
+	ws, other := c.Dial("/orders/1/ws"), c.Dial("/orders/1/ws")
 
-	if r := srv.Do(bitetest.Request{Method: "PUT", Target: "/orders/1/status", JSON: status("paid")}); r.Status != 200 {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
-	for _, c := range []*bitetest.WS{ws, other} {
-		got := bitetest.Read[StatusChange](c)
-		if got.OrderID != 1 || got.Status != "paid" {
+	c.Put("/orders/1/status", status("paid")).Expect(200)
+	for _, w := range []*bitetest.WS{ws, other} {
+		if got := bitetest.Read[StatusChange](w); got.OrderID != 1 || got.Status != "paid" {
 			t.Fatalf("%+v", got)
 		}
 	}
@@ -155,78 +113,61 @@ func TestAStatusChangeReachesTheSocketsWatchingTheOrder(t *testing.T) {
 	ws.ExpectClose(1000)
 }
 
-func TestWatchingAnOrderThatDoesNotExistIsRefusedBeforeTheUpgrade(t *testing.T) {
-	srv := start(t)
-	_, resp := srv.TryDial("/orders/9/ws")
-	if resp.Status != 404 {
-		t.Fatalf("%d %s", resp.Status, resp.Text())
-	}
+func TestASocketThatSendsAnythingIsClosedBecauseItOnlyListens(t *testing.T) {
+	c := newClient(t)
+	newOrder(t, c)
+	ws := c.Dial("/orders/1/ws")
+	ws.Send(map[string]string{"hello": "there"})
+	ws.ExpectClose(1003)
 }
 
-func TestTheEventStreamSendsAStatusChange(t *testing.T) {
-	srv := start(t)
-	newOrder(t, srv)
-	events := srv.Events("/events")
-	if c, err := events.TryNext(0); err != nil || c.Comment != "open" { // sent once the stream is subscribed
-		t.Fatalf("%+v", c)
-	}
-	srv.Do(bitetest.Request{Method: "PUT", Target: "/orders/1/status", JSON: status("shipped")})
-	if ev := events.Next(); ev.Name != "status" || ev.Data != `{"order_id":1,"status":"shipped"}` {
+func TestWatchingAnOrderThatDoesNotExistIsRefusedBeforeTheUpgrade(t *testing.T) {
+	c := newClient(t)
+	_, resp := c.TryDial("/orders/9/ws")
+	resp.Expect(404)
+}
+
+func TestTheEventStreamSendsEveryStatusChange(t *testing.T) {
+	c := newClient(t)
+	newOrder(t, c)
+	events := c.Events("/events")
+
+	c.Put("/orders/1/status", status("shipped")).Expect(200)
+	// An event of a Topics stream has no event field, so a browser dispatches it as "message".
+	if ev := events.Next(); ev.Name != "" || ev.Data != `{"order_id":1,"status":"shipped"}` {
 		t.Fatalf("%+v", ev)
 	}
 }
 
-func multipartBody(t *testing.T, field, filename string, content []byte) (string, []byte) {
-	t.Helper()
-	var buf bytes.Buffer
-	w := multipart.NewWriter(&buf)
-	fw, err := w.CreateFormFile(field, filename)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fw.Write(content)
-	w.Close()
-	return w.FormDataContentType(), buf.Bytes()
-}
-
 func TestAnInvoiceCanBeUploadedAndDownloadedAgain(t *testing.T) {
-	srv := start(t)
-	newOrder(t, srv)
-	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/orders/1/invoice"}); r.Status != 404 {
-		t.Fatalf("%d %s", r.Status, r.Text())
+	c := newClient(t)
+	newOrder(t, c)
+	c.Get("/orders/1/invoice").Expect(404)
+
+	pdf := []byte("%PDF-1.4 hello")
+	c.PostForm("/orders/1/invoice", bitetest.Form{"invoice": bitetest.File("inv.pdf", pdf)}).Expect(204)
+
+	r := c.Get("/orders/1/invoice").Expect(200).ExpectHeader("Content-Type", "application/pdf")
+	if string(r.Body) != string(pdf) || !strings.Contains(r.Get("Content-Disposition"), "invoice-1.pdf") {
+		t.Fatalf("%v %q", r.Header, r.Body)
 	}
-	ct, body := multipartBody(t, "invoice", "inv.pdf", []byte("%PDF-1.4 hello"))
-	r := srv.Do(bitetest.Request{Method: "POST", Target: "/orders/1/invoice", Header: map[string][]string{"Content-Type": {ct}}, Body: body})
-	if r.Status != 204 {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
-	r = srv.Do(bitetest.Request{Method: "GET", Target: "/orders/1/invoice"})
-	if r.Status != 200 || r.Get("Content-Type") != "application/pdf" || string(r.Body) != "%PDF-1.4 hello" ||
-		!strings.Contains(r.Get("Content-Disposition"), "invoice-1.pdf") {
-		t.Fatalf("%d %v %q", r.Status, r.Header, r.Body)
+	if got := bitetest.JSON[Order](c.Get("/orders/1").Expect(200)); got.Invoice != "invoice-1.pdf" {
+		t.Fatalf("the order does not name its invoice: %+v", got)
 	}
 }
 
-func TestAnUploadWithoutTheInvoicePartIsA400AndABigOneIsA413(t *testing.T) {
-	srv := start(t)
-	newOrder(t, srv)
-	ct, body := multipartBody(t, "other", "x.txt", []byte("x"))
-	r := srv.Do(bitetest.Request{Method: "POST", Target: "/orders/1/invoice", Header: map[string][]string{"Content-Type": {ct}}, Body: body})
-	if r.Status != 400 {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
-	big := make([]byte, 6<<20)
-	r = srv.Do(bitetest.Request{Method: "POST", Target: "/orders/1/invoice", Header: map[string][]string{"Content-Type": {ct}}, Body: big})
-	if r.Status != 413 {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
+func TestAnInvoiceThatIsNotAPDFOrIsTooBigIsRefused(t *testing.T) {
+	c := newClient(t)
+	newOrder(t, c)
+	c.PostForm("/orders/1/invoice", bitetest.Form{"invoice": bitetest.File("inv.pdf", []byte("just text"))}).ExpectInvalid("body.invoice")
+	c.PostForm("/orders/1/invoice", bitetest.Form{"other": bitetest.File("x.txt", []byte("x"))}).ExpectInvalid("body.invoice")
+
+	big := append([]byte("%PDF-1.4 "), make([]byte, 6<<20)...)
+	c.PostForm("/orders/1/invoice", bitetest.Form{"invoice": bitetest.File("inv.pdf", big)}).Expect(413)
 }
 
 func TestHealth(t *testing.T) {
-	srv := start(t)
-	for _, p := range []string{"/livez", "/readyz"} {
-		if r := srv.Do(bitetest.Request{Method: "GET", Target: p}); r.Status != 200 {
-			t.Fatalf("%s %d", p, r.Status)
-		}
-	}
+	c := newClient(t)
+	c.Get("/livez").Expect(200)
+	c.Get("/readyz").Expect(200)
 }

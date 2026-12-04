@@ -1,235 +1,187 @@
 package main
 
 import (
-	"encoding/json"
-	"errors"
-	"io"
-	"log/slog"
-	"regexp"
+	"encoding/json/v2"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/modules/config"
+	"github.com/nevindra/bites/modules/pg"
+	"github.com/nevindra/bites/modules/pg/pgtest"
 )
 
-var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
-
-var requestID = regexp.MustCompile(`,"request_id":"[0-9a-f]+"`)
-
-// withoutID is the body with the request ID taken out, which differs for every request.
-func withoutID(r *bitetest.Response) string { return requestID.ReplaceAllString(r.Text(), "") }
-
-func testConfig() Config {
-	cfg, err := LoadConfig(func(string) string { return "" })
-	if err != nil {
-		panic(err)
-	}
-	return cfg
-}
-
-// start builds the app over a fake store and an in-memory broker.
-func start(t *testing.T) (*bitetest.Client, *fakeStore, *Hub) {
+// settings is what the process reads with nothing set: the defaults of Settings.
+func settings(t *testing.T, env ...string) Settings {
 	t.Helper()
-	hub := NewHub(quiet, bitetest.NewBroker())
-	store := &fakeStore{}
-	return bitetest.New(t, newApp(testConfig(), store, hub, quiet)), store, hub
+	s, err := config.Load[Settings](config.Sources{Env: env})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
 }
 
-func auth(name string) map[string][]string {
-	return map[string][]string{"Authorization": {"Bearer toy-" + name}}
+// database is a pool on a schema of its own with the chat tables; the test is skipped without
+// BITES_PG_URL.
+func database(t *testing.T) *pg.Pool {
+	t.Helper()
+	db := pgtest.Open(t)
+	pgtest.Migrate(t, db, migrations)
+	return db
 }
 
-// dialAs opens the WebSocket at target as user.
-func dialAs(srv *bitetest.Client, target, user string) *bitetest.WS {
-	return srv.WithHeader("Authorization", "Bearer toy-"+user).Dial(target)
+// instance serves the app over db and the broker, as one process of a deployment would.
+func instance(t *testing.T, s Settings, db pg.DB, broker *bitetest.Broker) *bitetest.Client {
+	t.Helper()
+	return bitetest.New(t, newApp(s, db, broker))
 }
 
-// tryDialAs is dialAs for a handshake the app may refuse.
-func tryDialAs(srv *bitetest.Client, target, user string) (*bitetest.WS, *bitetest.Response) {
-	return srv.WithHeader("Authorization", "Bearer toy-"+user).TryDial(target)
+// start is one instance over a database of its own and an in-memory broker.
+func start(t *testing.T) (*bitetest.Client, *bitetest.Broker) {
+	t.Helper()
+	broker := bitetest.NewBroker()
+	return instance(t, settings(t), database(t), broker), broker
 }
 
-// post sends body as JSON as user.
-func post(srv *bitetest.Client, target, user string, body any) *bitetest.Response {
-	return srv.Do(bitetest.Request{Method: "POST", Target: target, Header: auth(user), JSON: body})
+// as is the client signed in as name, with the toy token.
+func as(c *bitetest.Client, name string) *bitetest.Client {
+	return c.WithHeader("Authorization", "Bearer toy-"+name)
+}
+
+// waitSubscribed returns once the broker holds n subscriptions to name: a socket subscribes to its
+// room when it joins, and an event stream when it opens.
+func waitSubscribed(t *testing.T, broker *bitetest.Broker, name string, n int) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); broker.Subscriptions(name) != n; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the broker holds %d subscriptions to %s, want %d", broker.Subscriptions(name), name, n)
+		}
+	}
+}
+
+func newRoom(t *testing.T, c *bitetest.Client, name string) Room {
+	t.Helper()
+	return bitetest.JSON[Room](as(c, "ada").Post("/rooms", room(name)).Expect(201))
 }
 
 // room is the Body of POST /rooms.
 func room(name string) any {
 	var in CreateRoom
-	in.Body.Name = roomName(name)
+	in.Body.Name = name
 	return in.Body
 }
 
-// message is the Body of POST /rooms/{id}/messages.
-func message(text string) any {
-	var in PostMessage
-	in.Body.Text = messageText(text)
-	return in.Body
-}
-
-func get(srv *bitetest.Client, target string) *bitetest.Response {
-	return srv.Do(bitetest.Request{Method: "GET", Target: target})
-}
-
-func TestTheAppRegisters(t *testing.T) {
-	needsRuleTags(t)
-	_ = newApp(testConfig(), &fakeStore{}, NewHub(quiet, bitetest.NewBroker()), quiet) // a Registration mistake fails here
+func TestEveryDeclarationFitsTheSchema(t *testing.T) {
+	pgtest.Check(t, database(t))
 }
 
 func TestACreatedRoomAnswers201WithItsLocation(t *testing.T) {
-	needsRuleTags(t)
-	srv, _, _ := start(t)
-	r := post(srv, "/rooms", "ada", room("general"))
-	if r.Status != 201 || r.Get("location") != "/rooms/1/messages" {
-		t.Fatalf("%d %v %s", r.Status, r.Header, r.Text())
-	}
-	if room := bitetest.JSON[Room](r); room.ID != 1 || room.Name != "general" {
+	c, _ := start(t)
+	r := as(c, "ada").Post("/rooms", room("general")).Expect(201).ExpectHeader("Location", "/rooms/1/messages?limit=50")
+	if room := bitetest.JSON[Room](r); room.ID != 1 || room.Name != "general" || room.CreatedAt.IsZero() {
 		t.Fatalf("%+v", room)
 	}
 }
 
 func TestARoomNameThatIsTakenIs409(t *testing.T) {
-	needsRuleTags(t)
-	srv, _, _ := start(t)
-	post(srv, "/rooms", "ada", room("general"))
-	r := post(srv, "/rooms", "ada", room("general"))
-	want := `{"title":"Conflict","status":409,"detail":"a room with that name exists"}`
-	if r.Status != 409 || withoutID(r) != want {
-		t.Fatalf("%d %s", r.Status, r.Text())
+	c, _ := start(t)
+	newRoom(t, c, "general")
+	r := as(c, "ada").Post("/rooms", room("general")).Expect(409)
+	if !strings.Contains(r.Text(), "a room with that name exists") {
+		t.Fatalf("%s", r.Text())
 	}
 }
 
 func TestARoomNameThatIsTooShortIsA400NamingBodyName(t *testing.T) {
-	needsRuleTags(t)
-	srv, _, _ := start(t)
-	r := post(srv, "/rooms", "ada", room("x"))
-	if r.Status != 400 || r.Get("content-type") != "application/problem+json" || !strings.Contains(r.Text(), `"location":"body.name"`) {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
+	c, _ := start(t)
+	as(c, "ada").Post("/rooms", room("x")).ExpectInvalid("body.name")
 }
 
 func TestACallerWithoutATokenIs401AndATokenThatIsNotToyIs401(t *testing.T) {
-	needsRuleTags(t)
-	srv, _, _ := start(t)
-	r := srv.Do(bitetest.Request{Method: "POST", Target: "/rooms", JSON: room("general")})
-	if r.Status != 401 || r.Get("www-authenticate") == "" {
-		t.Fatalf("%d %v %s", r.Status, r.Header, r.Text())
+	c, _ := start(t)
+	r := c.Post("/rooms", room("general")).Expect(401)
+	if r.Get("WWW-Authenticate") == "" {
+		t.Fatalf("%v", r.Header)
 	}
-	r = srv.Do(bitetest.Request{Method: "POST", Target: "/rooms", JSON: room("general"),
-		Header: map[string][]string{"Authorization": {"Bearer nope"}}})
-	if r.Status != 401 || !strings.Contains(r.Get("www-authenticate"), "invalid_token") {
-		t.Fatalf("%d %v", r.Status, r.Header)
-	}
-}
-
-func TestAStoreThatFailsIsA500ThatDoesNotLeakTheReason(t *testing.T) {
-	needsRuleTags(t)
-	srv, store, _ := start(t)
-	store.fail = errors.New("connection refused by 10.1.2.3")
-	r := post(srv, "/rooms", "ada", room("general"))
-	if r.Status != 500 || strings.Contains(r.Text(), "10.1.2.3") {
-		t.Fatalf("%d %s", r.Status, r.Text())
+	r = c.WithHeader("Authorization", "Bearer nope").Post("/rooms", room("general")).Expect(401)
+	if !strings.Contains(r.Get("WWW-Authenticate"), "invalid_token") {
+		t.Fatalf("%v", r.Header)
 	}
 }
 
 func TestRoomsArePagedWithACursor(t *testing.T) {
-	needsRuleTags(t)
-	srv, _, _ := start(t)
+	c, _ := start(t)
 	for _, n := range []string{"alpha", "bravo", "charlie"} {
-		post(srv, "/rooms", "ada", room(n))
+		newRoom(t, c, n)
 	}
-	r := get(srv, "/rooms?limit=2").Expect(200)
-	if page := bitetest.JSON[RoomPage](r); len(page.Items) != 2 || page.Next == nil || *page.Next != 2 {
-		t.Fatalf("%s", r.Text())
+	page := bitetest.JSON[pg.FeedPage[Room]](c.Get("/rooms?limit=2").Expect(200))
+	next, ok := page.Next.Get()
+	if len(page.Items) != 2 || page.Items[0].Name != "alpha" || !ok {
+		t.Fatalf("%+v", page)
 	}
-	r = get(srv, "/rooms?limit=2&after=2").Expect(200)
-	if page := bitetest.JSON[RoomPage](r); len(page.Items) != 1 || page.Next != nil {
-		t.Fatalf("%s", r.Text())
+	page = bitetest.JSON[pg.FeedPage[Room]](c.Get("/rooms?limit=2&after=" + string(next)).Expect(200))
+	if len(page.Items) != 1 || page.Items[0].Name != "charlie" || page.Next.IsSet() {
+		t.Fatalf("%+v", page)
 	}
-	if r := get(srv, "/rooms?after=99"); r.Text() != `{"items":[]}` {
-		t.Fatalf("%s", r.Text())
+	if r := c.Get("/rooms?after=" + string(next)[:3]); r.Status != 400 {
+		t.Fatalf("a cursor this list did not give: %d %s", r.Status, r.Text())
 	}
 }
 
-func TestAPageLimitOverTheMaximumIsA400NamingQueryLimit(t *testing.T) {
-	needsRuleTags(t)
-	srv, _, _ := start(t)
-	r := get(srv, "/rooms?limit=101")
-	want := `{"title":"Bad Request","status":400,"errors":[{"location":"query.limit","message":"at most 100"}]}`
-	if r.Status != 400 || withoutID(r) != want {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
-	if r := get(srv, "/rooms?limit=abc"); r.Status != 400 || !strings.Contains(r.Text(), "query.limit") {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
+func TestAPageLimitOutsideTheBoundsIsA400NamingQueryLimit(t *testing.T) {
+	c, _ := start(t)
+	c.Get("/rooms?limit=101").ExpectInvalid("query.limit")
+	c.Get("/rooms?limit=0").ExpectInvalid("query.limit")
+	c.Get("/rooms?limit=abc").ExpectInvalid("query.limit")
 }
 
 func TestAMessageIsStoredWithItsAuthorFromTheToken(t *testing.T) {
-	needsRuleTags(t)
-	srv, _, _ := start(t)
-	post(srv, "/rooms", "ada", room("general"))
-	r := post(srv, "/rooms/1/messages", "grace", message("hello"))
-	if m := bitetest.JSON[Message](r.Expect(201)); m.Author != "grace" || m.Text != "hello" || m.RoomID != 1 {
-		t.Fatalf("%d %s", r.Status, r.Text())
+	c, _ := start(t)
+	newRoom(t, c, "general")
+	r := as(c, "grace").Post("/rooms/1/messages", Say{Text: "hello"}).Expect(201).ExpectHeader("Location", "/rooms/1/messages?limit=50")
+	if m := bitetest.JSON[Message](r); m.Author != "grace" || m.Text != "hello" || m.RoomID != 1 || m.ID == 0 {
+		t.Fatalf("%s", r.Text())
 	}
 }
 
 func TestABlankMessageIsA400NamingBodyText(t *testing.T) {
-	needsRuleTags(t)
-	srv, _, _ := start(t)
-	post(srv, "/rooms", "ada", room("general"))
-	r := post(srv, "/rooms/1/messages", "ada", message("   "))
-	want := `{"title":"Bad Request","status":400,"errors":[{"location":"body.text","message":"must not be blank"}]}`
-	if r.Status != 400 || withoutID(r) != want {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
-	r = post(srv, "/rooms/1/messages", "ada", message(""))
-	if r.Status != 400 || !strings.Contains(r.Text(), `"location":"body.text"`) {
-		t.Fatalf("%d %s", r.Status, r.Text())
+	c, _ := start(t)
+	newRoom(t, c, "general")
+	for _, text := range []string{"   ", "", strings.Repeat("x", 1001)} {
+		as(c, "ada").Post("/rooms/1/messages", Say{Text: text}).ExpectInvalid("body.text")
 	}
 }
 
-func TestAMessageInARoomThatDoesNotExistIs404(t *testing.T) {
-	needsRuleTags(t)
-	srv, _, _ := start(t)
-	r := post(srv, "/rooms/7/messages", "ada", message("hello"))
-	if r.Status != 404 {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
-	if r := get(srv, "/rooms/7/messages"); r.Status != 404 {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
+func TestAMessageOrAHistoryOfARoomThatDoesNotExistIs404(t *testing.T) {
+	c, _ := start(t)
+	as(c, "ada").Post("/rooms/7/messages", Say{Text: "hello"}).Expect(404)
+	c.Get("/rooms/7/messages").Expect(404)
 }
 
 func TestHistoryIsNewestFirstAndPaged(t *testing.T) {
-	needsRuleTags(t)
-	srv, _, _ := start(t)
-	post(srv, "/rooms", "ada", room("general"))
+	c, _ := start(t)
+	newRoom(t, c, "general")
 	for _, text := range []string{"one", "two", "three"} {
-		post(srv, "/rooms/1/messages", "ada", message(text))
+		as(c, "ada").Post("/rooms/1/messages", Say{Text: text}).Expect(201)
 	}
-	r := get(srv, "/rooms/1/messages?limit=2")
-	if page := bitetest.JSON[MessagePage](r); len(page.Items) != 2 ||
-		page.Items[0].Text != "three" || page.Items[1].Text != "two" || page.Next == nil || *page.Next != 2 {
-		t.Fatalf("%s", r.Text())
+	page := bitetest.JSON[pg.FeedPage[Message]](c.Get("/rooms/1/messages?limit=2").Expect(200))
+	next, ok := page.Next.Get()
+	if len(page.Items) != 2 || page.Items[0].Text != "three" || page.Items[1].Text != "two" || !ok {
+		t.Fatalf("%+v", page)
 	}
-	r = get(srv, "/rooms/1/messages?limit=2&before=2")
-	if page := bitetest.JSON[MessagePage](r); len(page.Items) != 1 ||
-		page.Items[0].Text != "one" || page.Next != nil {
-		t.Fatalf("%s", r.Text())
+	page = bitetest.JSON[pg.FeedPage[Message]](c.Get("/rooms/1/messages?limit=2&after=" + string(next)).Expect(200))
+	if len(page.Items) != 1 || page.Items[0].Text != "one" || page.Next.IsSet() {
+		t.Fatalf("%+v", page)
 	}
 }
 
 func TestEverySocketInTheRoomHearsAMessageAndTheSenderToo(t *testing.T) {
-	needsRuleTags(t)
-	srv, _, hub := start(t)
-	post(srv, "/rooms", "ada", room("general"))
-	post(srv, "/rooms", "ada", room("random"))
-	ada := dialAs(srv, "/rooms/1/ws", "ada")
-	grace := dialAs(srv, "/rooms/1/ws", "grace")
-	other := dialAs(srv, "/rooms/2/ws", "linus")
+	c, _ := start(t)
+	newRoom(t, c, "general")
+	newRoom(t, c, "random")
+	ada, grace := as(c, "ada").Dial("/rooms/1/ws"), as(c, "grace").Dial("/rooms/1/ws")
+	other := as(c, "linus").Dial("/rooms/2/ws")
 
 	ada.Send(Say{Text: "hello"}) // inserted by the socket, announced, delivered to both
 	for name, ws := range map[string]*bitetest.WS{"ada": ada, "grace": grace} {
@@ -239,82 +191,60 @@ func TestEverySocketInTheRoomHearsAMessageAndTheSenderToo(t *testing.T) {
 		}
 	}
 
-	post(srv, "/rooms/1/messages", "grace", message("from http")) // the HTTP route reaches the sockets too
-	f := bitetest.Read[Frame](grace)
-	if f.Message == nil || f.Message.Text != "from http" || f.Message.Author != "grace" {
-		t.Fatalf("%+v", f)
-	}
-	f = bitetest.Read[Frame](ada)
-	other.ExpectNothing() // room 2 hears nothing of room 1
-	if hub.Rooms() != 2 {
-		t.Fatalf("rooms with a topic: %d", hub.Rooms())
-	}
-}
-
-func TestAnInvalidSocketMessageIsAnErrorFrameAndTheSocketStaysOpen(t *testing.T) {
-	needsRuleTags(t)
-	srv, store, _ := start(t)
-	post(srv, "/rooms", "ada", room("general"))
-	ws := dialAs(srv, "/rooms/1/ws", "ada")
-	for _, bad := range []string{`{"text":"   "}`, `not json`} {
-		ws.SendText(bad)
-		f := bitetest.Read[Frame](ws)
-		if f.Kind != "error" || f.Error == "" {
-			t.Fatalf("%q: %+v", bad, f)
+	as(c, "grace").Post("/rooms/1/messages", Say{Text: "from http"}).Expect(201) // the HTTP route reaches the sockets too
+	for _, ws := range []*bitetest.WS{ada, grace} {
+		if f := bitetest.Read[Frame](ws); f.Message == nil || f.Message.Text != "from http" || f.Message.Author != "grace" {
+			t.Fatalf("%+v", f)
 		}
 	}
-	if len(store.msgs) != 0 {
-		t.Fatalf("stored %d", len(store.msgs))
+	other.ExpectNothing() // room 2 hears nothing of room 1
+}
+
+func TestAnInvalidSocketMessageClosesTheSocketWith1007AndStoresNothing(t *testing.T) {
+	c, _ := start(t)
+	newRoom(t, c, "general")
+	for _, bad := range []string{`{"text":"   "}`, `{"text":""}`, `not json`} {
+		ws := as(c, "ada").Dial("/rooms/1/ws")
+		ws.SendText(bad)
+		ws.ExpectClose(1007)
 	}
-	ws.Send(Say{Text: "fine"})
-	f := bitetest.Read[Frame](ws)
-	if f.Kind != "message" {
-		t.Fatalf("%+v", f)
+	if page := bitetest.JSON[pg.FeedPage[Message]](c.Get("/rooms/1/messages?limit=50").Expect(200)); len(page.Items) != 0 {
+		t.Fatalf("stored %+v", page)
 	}
 }
 
 func TestASocketForARoomThatDoesNotExistOrWithoutATokenIsRefusedBeforeTheUpgrade(t *testing.T) {
-	needsRuleTags(t)
-	srv, _, _ := start(t)
-	post(srv, "/rooms", "ada", room("general"))
-	if _, r := tryDialAs(srv, "/rooms/9/ws", "ada"); r.Status != 404 {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
-	if _, r := srv.TryDial("/rooms/1/ws"); r.Status != 401 {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
-	if _, r := tryDialAs(srv, "/rooms/1/ws", "ada"); r.Status == 401 || r.Status == 404 {
-		t.Fatalf("%d", r.Status)
+	c, _ := start(t)
+	newRoom(t, c, "general")
+	_, r := as(c, "ada").TryDial("/rooms/9/ws")
+	r.Expect(404)
+	_, r = c.TryDial("/rooms/1/ws")
+	r.Expect(401)
+	if ws, r := as(c, "ada").TryDial("/rooms/1/ws"); ws == nil {
+		t.Fatalf("a member of an existing room was refused: %d %s", r.Status, r.Text())
 	}
 }
 
-func TestADroppedSocketLeavesNoTopicBehindOnTheNextDelivery(t *testing.T) {
-	needsRuleTags(t)
-	srv, _, hub := start(t)
-	post(srv, "/rooms", "ada", room("general"))
-	ws := dialAs(srv, "/rooms/1/ws", "ada")
+func TestADroppedSocketLeavesNoSubscriptionBehind(t *testing.T) {
+	c, broker := start(t)
+	newRoom(t, c, "general")
+	ws := as(c, "ada").Dial("/rooms/1/ws")
+	waitSubscribed(t, broker, "room.1", 1)
 	ws.Close(1000, "bye")
 	ws.ExpectClose(1000)
 	ws.ExpectEOF()
-	post(srv, "/rooms/1/messages", "ada", message("anyone?"))
-	if hub.Rooms() != 0 {
-		t.Fatalf("rooms with a topic: %d", hub.Rooms())
-	}
+	waitSubscribed(t, broker, "room.1", 0)
+	as(c, "ada").Post("/rooms/1/messages", Say{Text: "anyone?"}).Expect(201)
 }
 
 func TestTheOperationalRoutesAnswer(t *testing.T) {
-	needsRuleTags(t)
-	srv, _, _ := start(t)
-	if r := get(srv, "/livez"); r.Status != 200 {
-		t.Fatalf("livez %d", r.Status)
-	}
-	if r := get(srv, "/readyz"); r.Status != 200 {
-		t.Fatalf("readyz %d", r.Status)
-	}
-	get(srv, "/rooms")
-	r := get(srv, "/metrics")
-	if r.Status != 200 || !strings.Contains(r.Text(), `route="/rooms"`) {
-		t.Fatalf("metrics %d %s", r.Status, r.Text())
+	c, _ := start(t)
+	c.Get("/livez").Expect(200)
+	c.Get("/readyz").Expect(200)
+	c.Get("/rooms").Expect(200)
+	r := c.Get("/metrics").Expect(200)
+	if !strings.Contains(r.Text(), `route="/rooms"`) {
+		t.Fatalf("metrics %s", r.Text())
 	}
 	if r.Get("x-content-type-options") != "nosniff" || r.Get("x-request-id") == "" {
 		t.Fatalf("headers %v", r.Header)
@@ -322,23 +252,17 @@ func TestTheOperationalRoutesAnswer(t *testing.T) {
 }
 
 func TestTheOpenAPIDocumentDescribesTheRoutesAndTheSocketsHandshake(t *testing.T) {
-	needsRuleTags(t)
-	srv, _, _ := start(t)
-	r := get(srv, "/openapi.json")
-	var doc struct {
-		Paths map[string]map[string]any `json:"paths"`
+	c, _ := start(t)
+	doc := bitetest.JSON[struct {
+		Paths map[string]map[string]map[string]any
+	}](c.Get("/openapi.json").Expect(200))
+	for _, p := range []struct{ path, method string }{{"/rooms", "post"}, {"/rooms", "get"}, {"/rooms/{id}/messages", "get"}, {"/rooms/{id}/events", "get"}} {
+		if _, ok := doc.Paths[p.path][p.method]; !ok {
+			t.Errorf("the document has no %s %s", p.method, p.path)
+		}
 	}
-	if err := json.Unmarshal(r.Body, &doc); err != nil || r.Status != 200 {
-		t.Fatalf("%d %v", r.Status, err)
-	}
-	if _, ok := doc.Paths["/rooms"]["post"]; !ok {
-		t.Fatalf("paths %v", doc.Paths)
-	}
-	if _, ok := doc.Paths["/rooms/{id}/messages"]["get"]; !ok {
-		t.Fatalf("paths %v", doc.Paths)
-	}
-	ws, ok := doc.Paths["/rooms/{id}/ws"]["get"].(map[string]any)
-	if !ok {
+	ws := doc.Paths["/rooms/{id}/ws"]["get"]
+	if ws == nil {
 		t.Fatalf("the socket route is the get of its handshake: %v", doc.Paths["/rooms/{id}/ws"])
 	}
 	if _, ok := ws["responses"].(map[string]any)["101"]; !ok || ws["x-websocket"] == nil {
@@ -347,119 +271,94 @@ func TestTheOpenAPIDocumentDescribesTheRoutesAndTheSocketsHandshake(t *testing.T
 }
 
 func TestBehindAProxyThatStripsAPrefixTheLocationAndTheDocumentsServersCarryThePublicURL(t *testing.T) {
-	needsRuleTags(t)
-	env := map[string]string{"CHAT_PUBLIC_URL": "https://example.com/chat"}
-	cfg, err := LoadConfig(func(k string) string { return env[k] })
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := bitetest.New(t, newApp(cfg, &fakeStore{}, NewHub(quiet, bitetest.NewBroker()), quiet))
-	if r := post(srv, "/rooms", "ada", room("general")); r.Status != 201 || r.Get("location") != "/chat/rooms/1/messages" {
-		t.Fatalf("%d %v", r.Status, r.Header)
-	}
-	var doc struct {
-		Servers []struct{ URL string } `json:"servers"`
-	}
-	if err := json.Unmarshal(get(srv, "/openapi.json").Body, &doc); err != nil || len(doc.Servers) != 1 || doc.Servers[0].URL != "https://example.com/chat" {
-		t.Fatalf("%v %+v", err, doc)
+	s := settings(t, "CHAT_PUBLIC_URL=https://example.com/chat")
+	c := instance(t, s, database(t), bitetest.NewBroker())
+	as(c, "ada").Post("/rooms", room("general")).Expect(201).ExpectHeader("Location", "/chat/rooms/1/messages?limit=50")
+	doc := bitetest.JSON[struct{ Servers []struct{ URL string } }](c.Get("/openapi.json").Expect(200))
+	if len(doc.Servers) != 1 || doc.Servers[0].URL != "https://example.com/chat" {
+		t.Fatalf("%+v", doc)
 	}
 }
 
 func TestTheRateLimitAnswers429WhenTheBucketIsEmpty(t *testing.T) {
-	needsRuleTags(t)
-	hub := NewHub(quiet, bitetest.NewBroker())
-	cfg := testConfig()
-	cfg.RateLimitPerMinute = 6 // a bucket of 1
-	srv := bitetest.New(t, newApp(cfg, &fakeStore{}, hub, quiet))
-	if r := get(srv, "/rooms"); r.Status != 200 {
-		t.Fatalf("%d", r.Status)
-	}
-	if r := get(srv, "/rooms"); r.Status != 429 || r.Get("retry-after") == "" {
-		t.Fatalf("%d %v", r.Status, r.Header)
+	c := instance(t, settings(t, "CHAT_RATE_LIMIT=6"), database(t), bitetest.NewBroker()) // a bucket of 1
+	c.Get("/rooms").Expect(200)
+	if r := c.Get("/rooms").Expect(429); r.Get("retry-after") == "" {
+		t.Fatalf("%v", r.Header)
 	}
 }
 
-func TestTheConfigHasDefaultsAndNamesEveryBadVariable(t *testing.T) {
-	cfg := testConfig()
-	if cfg.Addr != ":8080" || cfg.RateLimitPerMinute != 600 || len(cfg.TrustedProxies) != 0 {
-		t.Fatalf("%+v", cfg)
+func TestTheSettingsHaveDefaultsAndNameEveryBadVariable(t *testing.T) {
+	s := settings(t)
+	if s.Listen != ":8080" || s.RateLimit != 600 || len(s.TrustedProxies) != 0 || s.ShutdownDelay != 2*time.Second || s.PublicURL.IsSet() {
+		t.Fatalf("%+v", s)
 	}
-	env := map[string]string{"CHAT_TRUSTED_PROXIES": "10.0.0.0/8, 192.168.0.0/16", "CHAT_RATE_LIMIT": "30", "CHAT_SHUTDOWN_DELAY": "0s"}
-	cfg, err := LoadConfig(func(k string) string { return env[k] })
-	if err != nil || len(cfg.TrustedProxies) != 2 || cfg.RateLimitPerMinute != 30 || cfg.ShutdownDelay != 0 {
-		t.Fatalf("%v %+v", err, cfg)
+	s = settings(t, "CHAT_TRUSTED_PROXIES=10.0.0.0/8, 192.168.0.0/16", "CHAT_RATE_LIMIT=30", "CHAT_SHUTDOWN_DELAY=0s")
+	if len(s.TrustedProxies) != 2 || s.RateLimit != 30 || s.ShutdownDelay != 0 {
+		t.Fatalf("%+v", s)
 	}
-	env = map[string]string{"CHAT_TRUSTED_PROXIES": "10.0.0.0/99", "CHAT_RATE_LIMIT": "many", "CHAT_SHUTDOWN_DELAY": "soon", "CHAT_PUBLIC_URL": "https://example.com/chat/"}
-	_, err = LoadConfig(func(k string) string { return env[k] })
+	_, err := config.Load[Settings](config.Sources{Env: []string{
+		"CHAT_TRUSTED_PROXIES=10.0.0.0/99", "CHAT_RATE_LIMIT=many", "CHAT_SHUTDOWN_DELAY=soon", "CHAT_PUBLIC_URL=not a url"}})
 	for _, name := range []string{"CHAT_TRUSTED_PROXIES", "CHAT_RATE_LIMIT", "CHAT_SHUTDOWN_DELAY", "CHAT_PUBLIC_URL"} {
 		if err == nil || !strings.Contains(err.Error(), name) {
 			t.Fatalf("%q not named in %v", name, err)
 		}
 	}
+	if _, err = config.Load[Settings](config.Sources{Env: []string{"CHAT_PUBLIC_URL=https://example.com/chat/"}}); err == nil || !strings.Contains(err.Error(), "CHAT_PUBLIC_URL") {
+		t.Fatalf("a trailing slash: %v", err)
+	}
 }
 
 func TestTrustedProxiesFromTheEnvironmentRegister(t *testing.T) {
-	needsRuleTags(t)
-	cfg := testConfig()
-	cfg.TrustedProxies = nil
-	env := map[string]string{"CHAT_TRUSTED_PROXIES": "10.0.0.0/8"}
-	cfg, _ = LoadConfig(func(k string) string { return env[k] })
-	_ = newApp(cfg, &fakeStore{}, NewHub(quiet, bitetest.NewBroker()), quiet)
+	instance(t, settings(t, "CHAT_TRUSTED_PROXIES=10.0.0.0/8"), database(t), bitetest.NewBroker())
 }
 
 func TestAGapInTheBrokerTellsTheSocketsOfThatInstanceToReadTheHistoryAgain(t *testing.T) {
-	needsRuleTags(t)
-	broker := bitetest.NewBroker()
-	hub := NewHub(quiet, broker)
-	srv := bitetest.New(t, newApp(testConfig(), &fakeStore{}, hub, quiet))
-	post(srv, "/rooms", "ada", room("general"))
-	ada := dialAs(srv, "/rooms/1/ws", "ada")
-	for broker.Subscriptions("room.1") == 0 {
-		time.Sleep(time.Millisecond)
-	}
+	c, broker := start(t)
+	newRoom(t, c, "general")
+	ada := as(c, "ada").Dial("/rooms/1/ws")
+	waitSubscribed(t, broker, "room.1", 1)
 	broker.Gap()
-	f := bitetest.Read[Frame](ada)
-	if f.Kind != "resync" || f.Message != nil {
+	if f := bitetest.Read[Frame](ada); f.Kind != "resync" || f.Message != nil {
 		t.Fatalf("%+v", f)
 	}
 }
 
 func TestAMessagePostedOnAnotherInstanceReachesThisInstancesSocketsOnce(t *testing.T) {
-	needsRuleTags(t)
-	broker := bitetest.NewBroker()
-	store := &fakeStore{}
-	here := bitetest.New(t, newApp(testConfig(), store, NewHub(quiet, broker), quiet))
-	there := bitetest.New(t, newApp(testConfig(), store, NewHub(quiet, broker.Peer()), quiet))
-	post(here, "/rooms", "ada", room("general"))
-	ada := dialAs(here, "/rooms/1/ws", "ada")
-	for broker.Subscriptions("room.1") == 0 {
-		time.Sleep(time.Millisecond)
+	db, broker := database(t), bitetest.NewBroker()
+	here, there := instance(t, settings(t), db, broker), instance(t, settings(t), db, broker.Peer())
+	newRoom(t, here, "general")
+	ada := as(here, "ada").Dial("/rooms/1/ws")
+	waitSubscribed(t, broker, "room.1", 1)
+
+	as(there, "grace").Post("/rooms/1/messages", Say{Text: "from afar"}).Expect(201)
+	as(there, "grace").Post("/rooms/1/messages", Say{Text: "second"}).Expect(201)
+	for _, want := range []string{"from afar", "second"} {
+		if f := bitetest.Read[Frame](ada); f.Message == nil || f.Message.Text != want {
+			t.Fatalf("got %+v, want %q", f, want)
+		}
 	}
-	post(there, "/rooms/1/messages", "grace", message("from afar"))
-	post(there, "/rooms/1/messages", "grace", message("second"))
-	f := bitetest.Read[Frame](ada)
-	if f.Message == nil || f.Message.Text != "from afar" {
-		t.Fatalf("%+v", f)
-	}
-	f = bitetest.Read[Frame](ada)
-	if f.Message == nil || f.Message.Text != "second" {
-		t.Fatalf("%+v", f)
-	}
+	ada.ExpectNothing()
 }
 
 func TestAWatcherOfARoomGetsEachMessagePostedOnAnyInstanceAsAnEventAndAResyncAfterAGap(t *testing.T) {
-	needsRuleTags(t)
-	broker := bitetest.NewBroker()
-	store := &fakeStore{}
-	here := bitetest.New(t, newApp(testConfig(), store, NewHub(quiet, broker), quiet))
-	there := bitetest.New(t, newApp(testConfig(), store, NewHub(quiet, broker.Peer()), quiet))
-	post(here, "/rooms", "ada", room("general"))
+	db, broker := database(t), bitetest.NewBroker()
+	here, there := instance(t, settings(t), db, broker), instance(t, settings(t), db, broker.Peer())
+	newRoom(t, here, "general")
 	ev := here.Events("/rooms/1/events")
 	if first, err := ev.TryNext(0); err != nil || first.Comment != "open" {
 		t.Fatalf("the stream opened with %+v %v", first, err)
 	}
-	post(there, "/rooms/1/messages", "grace", message("from afar"))
-	var f Frame
+	waitSubscribed(t, broker, "room.1", 1)
+
+	as(there, "grace").Post("/rooms/1/messages", Say{Text: "from afar"}).Expect(201)
+	// What an event carries is the wire, so the test reads it by the wire's names.
+	var f struct {
+		Kind    string `json:"kind"`
+		Message *struct {
+			Text string `json:"text"`
+		} `json:"message"`
+	}
 	if err := json.Unmarshal([]byte(ev.Next().Data), &f); err != nil || f.Kind != "message" || f.Message == nil || f.Message.Text != "from afar" {
 		t.Fatalf("%v %+v", err, f)
 	}
@@ -470,12 +369,9 @@ func TestAWatcherOfARoomGetsEachMessagePostedOnAnyInstanceAsAnEventAndAResyncAft
 }
 
 func TestWatchingARoomThatDoesNotExistIsA404AndOpensNoStream(t *testing.T) {
-	needsRuleTags(t)
-	srv, _, hub := start(t)
-	if r := get(srv, "/rooms/9/events"); r.Status != 404 {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
-	if hub.Rooms() != 0 {
-		t.Fatalf("rooms with a topic: %d", hub.Rooms())
+	c, broker := start(t)
+	c.Get("/rooms/9/events").Expect(404)
+	if n := broker.Subscriptions("room.9"); n != 0 {
+		t.Fatalf("%d subscriptions", n)
 	}
 }

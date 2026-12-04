@@ -15,10 +15,10 @@ type User struct {
 
 // toyTokens is a TOY. A token is "toy-" and a name of 2 to 20 lower-case letters and digits, so
 // "toy-ada" is ada. Anyone can make a token for any name: it proves nothing and exists so the
-// example has a caller to show a Provider with. A real service verifies a signed token or looks a
-// hash up (docs/guide/security.md); only this function would change. The framework reads the
-// Bearer token and answers a request with none; a 401 returned here for a token that is not good
-// gets the challenge.
+// example has a caller to show a Provider with. A real service verifies a signed token with the
+// jwt module or looks a hash up with modules/auth (docs/guide/security.md); only this function
+// would change. The framework reads the Bearer token and answers a request with none; a 401
+// returned here for a token that is not good gets the challenge.
 func toyTokens(ctx context.Context, token bites.BearerCredential) (User, error) {
 	name, ok := strings.CutPrefix(string(token), "toy-")
 	if !ok || len(name) < 2 || len(name) > 20 {

@@ -55,3 +55,10 @@ func (User) Descriptions() map[string]string {
 func (User) DeprecatedFields() []string {
 	return []string{"Nick"}
 }
+
+// Descriptions returns the field descriptions of UserPath, taken from its doc comments (ADR 0020).
+func (UserPath) Descriptions() map[string]string {
+	return map[string]string{
+		"ID": "ID is the id of the account.",
+	}
+}

@@ -65,9 +65,13 @@ type Post struct {
 // ListPosts lists the posts of a user.
 func ListPosts(_ context.Context, in ListIn) ([]Post, error) { return []Post{{Title: "hello"}}, nil }
 
-// GetUser returns an account.
-func GetUser(_ context.Context, _ struct {
+// UserPath is the Input of the route of one account.
+type UserPath struct {
+	// ID is the id of the account.
 	ID int64 `path:"id"`
-}) (User, error) {
+}
+
+// GetUser returns an account.
+func GetUser(_ context.Context, _ UserPath) (User, error) {
 	return User{ID: 1, Name: "Ada"}, nil
 }

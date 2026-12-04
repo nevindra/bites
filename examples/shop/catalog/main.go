@@ -1,3 +1,5 @@
+// Command catalog is the products service of the shop: a public read API and a write API behind a
+// token that holds the write scope. Its products live in memory.
 package main
 
 import (
@@ -6,26 +8,18 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+
+	"github.com/nevindra/bites/modules/config"
 )
 
 func main() {
-	secret := os.Getenv("JWT_SECRET")
-	if secret == "" {
-		log.Fatal("JWT_SECRET is required (32 bytes or more)")
-	}
-	app := newApp(Config{
-		Store:     NewMemStore(),
-		JWTSecret: []byte(secret),
-		Origins:   []string{"http://localhost:5173"},
-	})
-
-	addr := os.Getenv("ADDR")
-	if addr == "" {
-		addr = ":8081"
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := app.ListenAndServe(ctx, addr); err != nil {
+	s, err := config.Load[Settings](config.Process())
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := newApp(s, NewMemStore()).ListenAndServe(ctx, s.Listen); err != nil {
 		log.Fatal(err)
 	}
 }

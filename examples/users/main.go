@@ -17,23 +17,28 @@ import (
 	"github.com/nevindra/bites"
 )
 
+// GetUser is the Input of the route of one user: the id comes from the path, and ?expand=true is
+// read from the query (false when absent).
 type GetUser struct {
 	ID     int64           `path:"id"`
 	Expand bites.Opt[bool] `query:"expand"`
 }
 
+// CreateUser is the Input of the route that makes a user: the JSON body is the Body field. A name
+// of "" is a 400 naming body.name, and an email is optional.
 type CreateUser struct {
 	Body struct {
-		Name  string
+		Name  string `validate:"min=1,max=80"`
 		Email bites.Opt[string]
 	}
 }
 
+// User is what the routes answer. An empty email and a false admin are left off the wire.
 type User struct {
-	ID    int64  `json:"id"`
-	Name  string `json:"name"`
-	Email string `json:"email,omitzero"`
-	Admin bool   `json:"admin,omitzero"`
+	ID    int64
+	Name  string
+	Email string `json:",omitzero"`
+	Admin bool   `json:",omitzero"`
 }
 
 // Users stands in for the struct that owns a database pool (ADR 0014): handlers are its methods,
@@ -44,6 +49,7 @@ type Users struct {
 	show bites.Route[GetUser] // the route of one user, which Create's Location is built from (ADR 0107)
 }
 
+// Get answers a user, and as an administrator when ?expand=true asks about user 1.
 func (u *Users) Get(ctx context.Context, in GetUser) (User, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -55,6 +61,7 @@ func (u *Users) Get(ctx context.Context, in GetUser) (User, error) {
 	return user, nil
 }
 
+// Create stores a user and answers 201 with the path of the new user as its Location.
 func (u *Users) Create(ctx context.Context, in CreateUser) (bites.Created[User], error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -64,7 +71,7 @@ func (u *Users) Create(ctx context.Context, in CreateUser) (bites.Created[User],
 	return bites.Created[User]{Body: user, Location: u.show.URL(GetUser{ID: id})}, nil
 }
 
-// newApp builds the app without serving it, so a test can build the router (ADR 0007).
+// newApp builds the app without serving it, so a test can check it (ADR 0007).
 func newApp() *bites.App {
 	app := bites.New()
 	// Every route states who may call it (ADR 0102). This demo has no sign-in, so all of them are
@@ -79,10 +86,9 @@ func newApp() *bites.App {
 }
 
 func main() {
-	app := newApp()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := app.ListenAndServe(ctx, ":8080"); err != nil {
+	if err := newApp().ListenAndServe(ctx, ":8080"); err != nil {
 		log.Fatal(err)
 	}
 }

@@ -1,39 +1,67 @@
 package main
 
 import (
+	"context"
+	"strings"
 	"testing"
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 )
 
-// One test that builds the router turns every mismatch in the app's types into a failing test
-// (ADR 0007), and the same app is then driven over memory (ADR 0027).
-func TestTheREADMEsRoutesRegisterAndAnswer(t *testing.T) {
-	app := newApp()
-	srv := bitetest.New(t, app)
+// bitetest.New runs the app's Check, so one test that builds the client turns every mismatch in
+// the app's types into a failing test (ADR 0007); the same app is then driven over memory (ADR 0027).
+func TestAUserIsReadWithAnExpandedFlagAndAMissingOneIsA404(t *testing.T) {
+	c := bitetest.New(t, newApp())
 
-	r := srv.Do(bitetest.Request{Method: "GET", Target: "/users/1?expand=true"})
-	if r.Status != 200 || r.Text() != `{"id":1,"name":"Ada","admin":true}` {
-		t.Fatalf("%d %s", r.Status, r.Text())
+	got := c.Get("/users/1?expand=true").Expect(200).Text()
+	if want := `{"id":1,"name":"Ada","admin":true}`; got != want {
+		t.Fatalf("got %s, want %s", got, want)
+	}
+	if got := bitetest.JSON[User](c.Get("/users/1").Expect(200)); got.Admin {
+		t.Fatalf("an admin without ?expand=true: %+v", got)
 	}
 
-	r = srv.Do(bitetest.Request{Method: "GET", Target: "/users/abc"})
+	r := c.Get("/users/9").Expect(404)
+	if want := `{"title":"Not Found","status":404,"detail":"no such user"}`; r.Text() != want {
+		t.Fatalf("got %s, want %s", r.Text(), want)
+	}
+}
+
+func TestAPathIdThatIsNotANumberIsA400NamingPathId(t *testing.T) {
+	c := bitetest.New(t, newApp())
+
+	r := c.Get("/users/abc").Expect(400).ExpectHeader("Content-Type", "application/problem+json").ExpectInvalid("path.id")
 	want := `{"title":"Bad Request","status":400,"errors":[{"location":"path.id","message":"expected an integer","rule":"type"}]}`
-	if r.Status != 400 || r.Get("content-type") != "application/problem+json" || r.Text() != want {
-		t.Fatalf("%d %s", r.Status, r.Text())
+	if r.Text() != want {
+		t.Fatalf("got %s, want %s", r.Text(), want)
 	}
+}
 
-	r = srv.Do(bitetest.Request{Method: "GET", Target: "/users/9"})
-	if r.Status != 404 || r.Text() != `{"title":"Not Found","status":404,"detail":"no such user"}` {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
+func TestAUserIsCreatedWithItsLocationAndABlankNameIsA400NamingBodyName(t *testing.T) {
+	c := bitetest.New(t, newApp())
 
 	var create CreateUser
 	create.Body.Name = "Grace"
-	r = srv.Do(bitetest.Request{Method: "POST", Target: "/users", JSON: create.Body})
-	if r.Status != 201 || r.Get("location") != "/users/2" || r.Text() != `{"id":2,"name":"Grace"}` {
-		t.Fatalf("%d %v %s", r.Status, r.Header, r.Text())
+	r := c.Post("/users", create.Body).Expect(201).ExpectHeader("Location", "/users/2")
+	if want := `{"id":2,"name":"Grace"}`; r.Text() != want {
+		t.Fatalf("got %s, want %s", r.Text(), want)
+	}
+	c.Get("/users/2").Expect(200)
+
+	create.Body.Name = ""
+	c.Post("/users", create.Body).ExpectInvalid("body.name")
+}
+
+// A route whose Input does not fit its pattern is a refusal before the first request, naming the
+// route and the field (ADR 0007); Check returns it where a test can read it.
+func TestARouteWhoseInputHasNoFieldForItsPathParameterIsRefused(t *testing.T) {
+	app := bites.New()
+	app.Public().Get("/users/{id}", func(context.Context, struct{}) (User, error) { return User{}, nil })
+
+	err := app.Check()
+	if err == nil || !strings.Contains(err.Error(), "id") {
+		t.Fatalf("Check returned %v, want a refusal naming the path parameter id", err)
 	}
 }
 

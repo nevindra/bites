@@ -12,231 +12,148 @@ import (
 
 var secret = []byte("0123456789abcdef0123456789abcdef")
 
-func mint(t testing.TB, exp time.Time) string {
+// token signs a token of the claims the catalog reads, valid until exp.
+func token(t testing.TB, scope string, exp time.Time) string {
 	t.Helper()
-	return jwttest.Token(t, secret, "k1", map[string]any{"sub": "ada", "scope": "write", "exp": exp.Unix()})
+	return jwttest.Token(t, secret, "k1", map[string]any{"sub": "ada", "scope": scope, "exp": exp.Unix()})
 }
 
-func start(t *testing.T) (*bitetest.Client, struct{}) {
-	t.Helper()
-	app := newApp(Config{Store: NewMemStore(), JWTSecret: secret, Origins: []string{"http://localhost:5173"}})
-	srv := bitetest.New(t, app)
-	return srv, struct{}{}
+// newClient serves the catalog over memory; the client it returns holds no token.
+func newClient(t *testing.T) *bitetest.Client {
+	return bitetest.New(t, newApp(Settings{
+		JWTSecret: bites.NewSecret(string(secret)),
+		Origins:   []string{"http://localhost:5173"},
+	}, NewMemStore()))
 }
 
-type problem struct {
-	Status int
-	Detail string
-	Errors []struct{ Location, Message string }
+// newWriter is a client whose token holds the write scope.
+func newWriter(t *testing.T) *bitetest.Client {
+	return newClient(t).WithHeader("Authorization", "Bearer "+token(t, "write", time.Now().Add(time.Hour)))
 }
 
-// authed is a request with a valid token; body, when not nil, is sent as JSON.
-func authed(t testing.TB, method, target string, body any) bitetest.Request {
-	return bitetest.Request{Method: method, Target: target, JSON: body, Header: map[string][]string{
-		"Authorization": {"Bearer " + mint(t, time.Now().Add(time.Hour))},
-	}}
-}
-
-// product is the Body of POST /products and PUT /products/{id}.
-func product(name, sku string, price float64) any {
-	var in CreateProduct
-	in.Body.Name, in.Body.SKU, in.Body.Price = ProductName(name), SKU(sku), Price(price)
-	return in.Body
-}
-
-func TestTheAppRegisters(t *testing.T) {
-	needsRuleTags(t)
-	start(t)
-}
-
-func create(t *testing.T, srv *bitetest.Client, body any) *bitetest.Response {
-	t.Helper()
-	return srv.Do(authed(t, "POST", "/products", body))
+func product(name, sku string, price float64) ProductBody {
+	return ProductBody{Name: name, SKU: sku, Price: price}
 }
 
 func TestCreatingAProductAnswers201WithALocation(t *testing.T) {
-	needsRuleTags(t)
-	srv, _ := start(t)
-	resp := create(t, srv, product("Lamp", "LMP-0001", 19.5))
-	if resp.Status != 201 || resp.Get("Location") != "/products/1" {
-		t.Fatalf("%d %s %v", resp.Status, resp.Text(), resp.Header)
-	}
-	got := bitetest.JSON[Product](resp)
-	if got.ID != 1 || got.SKU != "LMP-0001" {
+	c := newWriter(t)
+	r := c.Post("/products", product("Lamp", "LMP-0001", 19.5)).Expect(201).ExpectHeader("Location", "/products/1")
+	if got := bitetest.JSON[Product](r); got.ID != 1 || got.SKU != "LMP-0001" {
 		t.Fatalf("%+v", got)
 	}
+	c.Get("/products/1").Expect(200)
 }
 
 func TestABadSkuNameAndPriceAreAll400sNamingTheirFields(t *testing.T) {
-	needsRuleTags(t)
-	srv, _ := start(t)
-	resp := create(t, srv, product("L", "lmp1", 0))
-	if resp.Status != 400 {
-		t.Fatalf("%d %s", resp.Status, resp.Text())
-	}
-	p := bitetest.JSON[problem](resp)
-	var locs []string
-	for _, e := range p.Errors {
-		locs = append(locs, e.Location)
-	}
-	if strings.Join(locs, ",") != "body.name,body.sku,body.price" {
-		t.Fatalf("%v: %s", locs, resp.Text())
-	}
+	c := newWriter(t)
+	c.Post("/products", product("L", "lmp1", 0)).ExpectInvalid("body.name", "body.sku", "body.price")
 }
 
-func TestAWriteWithoutATokenIs401(t *testing.T) {
-	needsRuleTags(t)
-	srv, _ := start(t)
-	resp := srv.Do(bitetest.Request{Method: "POST", Target: "/products",
-		JSON: product("Lamp", "LMP-0001", 19.5)})
-	if resp.Status != 401 || !strings.HasPrefix(resp.Get("WWW-Authenticate"), "Bearer") {
-		t.Fatalf("%d %s %v", resp.Status, resp.Text(), resp.Header)
+func TestAWriteWithoutATokenIs401WithAChallenge(t *testing.T) {
+	c := newClient(t)
+	r := c.Post("/products", product("Lamp", "LMP-0001", 19.5)).Expect(401)
+	if got := r.Get("WWW-Authenticate"); !strings.HasPrefix(got, "Bearer") || strings.Contains(got, "invalid_token") {
+		t.Fatalf("the challenge of a request with no token is %q", got)
 	}
 }
 
 func TestAnExpiredTokenIs401InvalidToken(t *testing.T) {
-	needsRuleTags(t)
-	srv, _ := start(t)
-	r := authed(t, "DELETE", "/products/1", nil)
-	r.Header["Authorization"] = []string{"Bearer " + mint(t, time.Now().Add(-time.Hour))}
-	resp := srv.Do(r)
-	if resp.Status != 401 || !strings.Contains(resp.Get("WWW-Authenticate"), "invalid_token") {
-		t.Fatalf("%d %s %v", resp.Status, resp.Text(), resp.Header)
+	c := newClient(t).WithHeader("Authorization", "Bearer "+token(t, "write", time.Now().Add(-time.Hour)))
+	r := c.Delete("/products/1").Expect(401)
+	if got := r.Get("WWW-Authenticate"); !strings.Contains(got, `error="invalid_token"`) {
+		t.Fatalf("the challenge is %q", got)
 	}
 }
 
-func TestAMissingProductIs404(t *testing.T) {
-	needsRuleTags(t)
-	srv, _ := start(t)
-	resp := srv.Do(bitetest.Request{Method: "GET", Target: "/products/99"})
-	if resp.Status != 404 {
-		t.Fatalf("%d %s", resp.Status, resp.Text())
+func TestATokenWithoutTheWriteScopeReadsTheCatalogAndCannotChangeIt(t *testing.T) {
+	c := newClient(t).WithHeader("Authorization", "Bearer "+token(t, "read", time.Now().Add(time.Hour)))
+	if r := c.Post("/products", product("Lamp", "LMP-0001", 19.5)).Expect(403); r.Text() == "" {
+		t.Fatal("a 403 with no explanation")
 	}
+	c.Get("/products").Expect(200)
+	newClient(t).Get("/products").Expect(200) // reading takes no token at all
 }
 
-func TestAProductIdThatIsNotANumberIsA400NamingPathId(t *testing.T) {
-	needsRuleTags(t)
-	srv, _ := start(t)
-	resp := srv.Do(bitetest.Request{Method: "GET", Target: "/products/abc"})
-	p := bitetest.JSON[problem](resp)
-	if resp.Status != 400 || len(p.Errors) != 1 || p.Errors[0].Location != "path.id" {
-		t.Fatalf("%d %s", resp.Status, resp.Text())
-	}
+func TestAMissingProductIs404AndAnIdThatIsNotANumberIsA400NamingPathId(t *testing.T) {
+	c := newClient(t)
+	c.Get("/products/99").Expect(404)
+	c.Get("/products/abc").ExpectInvalid("path.id")
 }
 
 func TestADuplicateSkuIs409(t *testing.T) {
-	needsRuleTags(t)
-	srv, _ := start(t)
+	c := newWriter(t)
 	body := product("Lamp", "LMP-0001", 19.5)
-	if r := create(t, srv, body); r.Status != 201 {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
-	if r := create(t, srv, body); r.Status != 409 {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
+	c.Post("/products", body).Expect(201)
+	c.Post("/products", body).Expect(409)
 }
 
 func TestListingPagesAndFiltersByName(t *testing.T) {
-	needsRuleTags(t)
-	srv, _ := start(t)
-	for _, b := range []any{
+	c := newWriter(t)
+	for _, p := range []ProductBody{
 		product("Desk lamp", "LMP-0001", 10),
 		product("Floor lamp", "LMP-0002", 20),
 		product("Chair", "CHR-0001", 30),
 	} {
-		create(t, srv, b)
+		c.Post("/products", p).Expect(201)
 	}
-	resp := srv.Do(bitetest.Request{Method: "GET", Target: "/products?per_page=1&page=2"})
-	list := bitetest.JSON[ProductList](resp)
-	if resp.Status != 200 || list.Total != 3 || len(list.Items) != 1 || list.Items[0].SKU != "LMP-0002" {
-		t.Fatalf("%d %s", resp.Status, resp.Text())
-	}
-	list = bitetest.JSON[ProductList](srv.Do(bitetest.Request{Method: "GET", Target: "/products?name=lamp"}))
-	if list.Total != 2 {
+	list := bitetest.JSON[ProductList](c.Get("/products?per_page=1&page=2").Expect(200))
+	if list.Total != 3 || len(list.Items) != 1 || list.Items[0].SKU != "LMP-0002" {
 		t.Fatalf("%+v", list)
 	}
-	resp = srv.Do(bitetest.Request{Method: "GET", Target: "/products?page=0"})
-	if resp.Status != 400 || !strings.Contains(resp.Text(), "query.page") {
-		t.Fatalf("%d %s", resp.Status, resp.Text())
+	if list := bitetest.JSON[ProductList](c.Get("/products?name=lamp").Expect(200)); list.Total != 2 || list.PerPage != 20 {
+		t.Fatalf("an absent per_page is 20: %+v", list)
 	}
+	c.Get("/products?page=0").ExpectInvalid("query.page")
+	c.Get("/products?per_page=101").ExpectInvalid("query.per_page")
 }
 
 func TestUpdatingAndDeletingAProduct(t *testing.T) {
-	needsRuleTags(t)
-	srv, _ := start(t)
-	create(t, srv, product("Lamp", "LMP-0001", 19.5))
-	create(t, srv, product("Chair", "CHR-0001", 30))
+	c := newWriter(t)
+	c.Post("/products", product("Lamp", "LMP-0001", 19.5)).Expect(201)
+	c.Post("/products", product("Chair", "CHR-0001", 30)).Expect(201)
 
-	resp := srv.Do(authed(t, "PUT", "/products/1", product("Lamp 2", "LMP-0001", 25)))
-	if resp.Status != 200 || bitetest.JSON[Product](resp).Name != "Lamp 2" {
-		t.Fatalf("%d %s", resp.Status, resp.Text())
+	if got := bitetest.JSON[Product](c.Put("/products/1", product("Lamp 2", "LMP-0001", 25)).Expect(200)); got.Name != "Lamp 2" {
+		t.Fatalf("%+v", got)
 	}
-	if r := srv.Do(authed(t, "PUT", "/products/1", product("Lamp 2", "CHR-0001", 25))); r.Status != 409 {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
-	if r := srv.Do(authed(t, "PUT", "/products/9", product("Lamp 2", "ZZZ-0001", 25))); r.Status != 404 {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
-	if r := srv.Do(authed(t, "DELETE", "/products/1", nil)); r.Status != 204 {
-		t.Fatalf("%d %s", r.Status, r.Text())
-	}
-	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/products/1"}); r.Status != 404 {
-		t.Fatalf("%d", r.Status)
-	}
+	c.Put("/products/1", product("Lamp 2", "CHR-0001", 25)).Expect(409)
+	c.Put("/products/9", product("Lamp 2", "ZZZ-0001", 25)).Expect(404)
+	c.Delete("/products/1").Expect(204)
+	c.Get("/products/1").Expect(404)
 }
 
 func TestEveryAnswerCarriesARequestIDAndCORSForAListedOrigin(t *testing.T) {
-	needsRuleTags(t)
-	srv, _ := start(t)
-	resp := srv.Do(bitetest.Request{Method: "GET", Target: "/products", Header: map[string][]string{"Origin": {"http://localhost:5173"}}})
-	if resp.Get("X-Request-ID") == "" || resp.Get("Access-Control-Allow-Origin") != "http://localhost:5173" {
-		t.Fatalf("%v", resp.Header)
+	c := newClient(t).WithHeader("Origin", "http://localhost:5173")
+	r := c.Get("/products").Expect(200).ExpectHeader("Access-Control-Allow-Origin", "http://localhost:5173")
+	if r.Get("X-Request-ID") == "" {
+		t.Fatalf("%v", r.Header)
 	}
-	pre := srv.Do(bitetest.Request{Method: "OPTIONS", Target: "/products", Header: map[string][]string{
-		"Origin": {"http://localhost:5173"}, "Access-Control-Request-Method": {"POST"}, "Access-Control-Request-Headers": {"authorization"}}})
-	if pre.Status != 204 || pre.Get("Access-Control-Allow-Headers") == "" {
-		t.Fatalf("%d %v", pre.Status, pre.Header)
+	pre := c.Do(bitetest.Request{Method: "OPTIONS", Target: "/products", Header: map[string][]string{
+		"Access-Control-Request-Method": {"POST"}, "Access-Control-Request-Headers": {"authorization"}}})
+	if pre.Expect(204).Get("Access-Control-Allow-Headers") == "" {
+		t.Fatalf("%v", pre.Header)
 	}
 }
 
 func TestTheRateLimiterAnswers429WhenTheBurstIsSpent(t *testing.T) {
-	needsRuleTags(t)
-	srv, _ := start(t)
+	c := newClient(t)
 	var last *bitetest.Response
 	for range 150 {
-		last = srv.Do(bitetest.Request{Method: "GET", Target: "/products"})
+		last = c.Get("/products")
 	}
-	if last.Status != 429 || last.Get("Retry-After") == "" {
-		t.Fatalf("%d %s", last.Status, last.Text())
+	if last.Expect(429).Get("Retry-After") == "" {
+		t.Fatalf("%v", last.Header)
 	}
 }
 
-func TestHealthReadinessTheDocumentAndTheDocsPage(t *testing.T) {
-	needsRuleTags(t)
-	srv, _ := start(t)
-	for _, path := range []string{"/livez", "/readyz", "/openapi.json", "/docs"} {
-		if r := srv.Do(bitetest.Request{Method: "GET", Target: path}); r.Status != 200 {
-			t.Fatalf("%s: %d %s", path, r.Status, r.Text())
+func TestHealthReadinessTheDocumentAndTheDocsPageAreServed(t *testing.T) {
+	c := newClient(t)
+	for _, path := range []string{"/livez", "/readyz", "/docs"} {
+		c.Get(path).Expect(200)
+	}
+	doc := c.Get("/openapi.json").Expect(200).Text()
+	for _, want := range []string{"bearerAuth", "/products/{id}", `"pattern"`} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("the API document has no %s", want)
 		}
-	}
-	doc := srv.Do(bitetest.Request{Method: "GET", Target: "/openapi.json"}).Text()
-	if !strings.Contains(doc, "bearerAuth") || !strings.Contains(doc, "/products/{id}") {
-		t.Fatalf("%s", doc)
-	}
-}
-
-var _ = bites.New
-
-func TestATokenWithoutTheWriteScopeReadsTheCatalogAndCannotChangeIt(t *testing.T) {
-	needsRuleTags(t)
-	srv, _ := start(t)
-	tok := jwttest.Token(t, secret, "k1", map[string]any{"sub": "bob", "scope": "read", "exp": time.Now().Add(time.Hour).Unix()})
-	r := srv.Do(bitetest.Request{Method: "POST", Target: "/products", JSON: product("Lamp", "LMP-0001", 19.5),
-		Header: map[string][]string{"Authorization": {"Bearer " + tok}}})
-	if r.Status != 403 || !strings.Contains(r.Text(), "write scope") {
-		t.Fatalf("a read-only token creating a product: %d %s", r.Status, r.Text())
-	}
-	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/products"}); r.Status != 200 {
-		t.Fatalf("reading the catalog with no token: %d %s", r.Status, r.Text())
 	}
 }
