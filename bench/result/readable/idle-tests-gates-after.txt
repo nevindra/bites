@@ -1,0 +1,57 @@
+run 1 load 1.71 1.84 2.73 1/576 1696579
+    idle_test.go:196: marginal bytes per idle connection through the whole app: 1091 (200 to 1200), 924 (1200 to 2200); ADR 0005: 3.1 to 3.5 KB for the bare engine
+    idle_test.go:196: marginal bytes per idle connection through the whole app: 2119 (200 to 1200), 3231 (1200 to 2200); ADR 0005: 3.1 to 3.5 KB for the bare engine
+--- PASS: TestTheMarginalHeapAndStackOfAnIdleConnectionThroughTheWholeAppStaysUnderItsCeiling (3.27s)
+    --- PASS: TestTheMarginalHeapAndStackOfAnIdleConnectionThroughTheWholeAppStaysUnderItsCeiling/parked (1.67s)
+    --- PASS: TestTheMarginalHeapAndStackOfAnIdleConnectionThroughTheWholeAppStaysUnderItsCeiling/without_parking (1.59s)
+    idle_test.go:196: marginal bytes per idle connection through the whole app: 526 (200 to 1200), 986 (1200 to 2200); ADR 0005: 3.1 to 3.5 KB for the bare engine
+--- PASS: TestTheMarginalHeapAndStackOfAnIdlePROXYProtocolConnectionStaysUnderItsCeiling (1.58s)
+    --- PASS: TestTheMarginalHeapAndStackOfAnIdlePROXYProtocolConnectionStaysUnderItsCeiling/parked (1.58s)
+    idle_test.go:196: marginal bytes per idle connection through the whole app: 7568 (200 to 1200), 7602 (1200 to 2200); ADR 0005: 3.1 to 3.5 KB for the bare engine
+    idle_test.go:196: marginal bytes per idle connection through the whole app: 11552 (200 to 1200), 11490 (1200 to 2200); ADR 0005: 3.1 to 3.5 KB for the bare engine
+--- PASS: TestTheMarginalHeapAndStackOfAnIdleTLSConnectionStaysUnderItsCeiling (11.08s)
+    --- PASS: TestTheMarginalHeapAndStackOfAnIdleTLSConnectionStaysUnderItsCeiling/parked (5.46s)
+    --- PASS: TestTheMarginalHeapAndStackOfAnIdleTLSConnectionStaysUnderItsCeiling/without_parking (5.62s)
+    ws_idle_test.go:145: marginal bytes per idle WebSocket through the whole app: 1086 (200 to 1200), 1514 (1200 to 2200)
+    ws_idle_test.go:145: marginal bytes per idle WebSocket through the whole app: 2556 (200 to 1200), 3404 (1200 to 2200)
+--- PASS: TestTheMarginalHeapAndStackOfAnIdleWebSocketStaysUnderItsCeiling (3.19s)
+    --- PASS: TestTheMarginalHeapAndStackOfAnIdleWebSocketStaysUnderItsCeiling/parked (1.57s)
+    --- PASS: TestTheMarginalHeapAndStackOfAnIdleWebSocketStaysUnderItsCeiling/without_parking (1.62s)
+run 2 load 1.72 1.83 2.71 1/571 1697027
+    idle_test.go:196: marginal bytes per idle connection through the whole app: 1116 (200 to 1200), 906 (1200 to 2200); ADR 0005: 3.1 to 3.5 KB for the bare engine
+    idle_test.go:196: marginal bytes per idle connection through the whole app: 2289 (200 to 1200), 3121 (1200 to 2200); ADR 0005: 3.1 to 3.5 KB for the bare engine
+--- PASS: TestTheMarginalHeapAndStackOfAnIdleConnectionThroughTheWholeAppStaysUnderItsCeiling (3.37s)
+    --- PASS: TestTheMarginalHeapAndStackOfAnIdleConnectionThroughTheWholeAppStaysUnderItsCeiling/parked (1.78s)
+    --- PASS: TestTheMarginalHeapAndStackOfAnIdleConnectionThroughTheWholeAppStaysUnderItsCeiling/without_parking (1.58s)
+    idle_test.go:196: marginal bytes per idle connection through the whole app: 558 (200 to 1200), 986 (1200 to 2200); ADR 0005: 3.1 to 3.5 KB for the bare engine
+--- PASS: TestTheMarginalHeapAndStackOfAnIdlePROXYProtocolConnectionStaysUnderItsCeiling (1.65s)
+    --- PASS: TestTheMarginalHeapAndStackOfAnIdlePROXYProtocolConnectionStaysUnderItsCeiling/parked (1.65s)
+    idle_test.go:196: marginal bytes per idle connection through the whole app: 7536 (200 to 1200), 7602 (1200 to 2200); ADR 0005: 3.1 to 3.5 KB for the bare engine
+    idle_test.go:196: marginal bytes per idle connection through the whole app: 11520 (200 to 1200), 11516 (1200 to 2200); ADR 0005: 3.1 to 3.5 KB for the bare engine
+--- PASS: TestTheMarginalHeapAndStackOfAnIdleTLSConnectionStaysUnderItsCeiling (11.10s)
+    --- PASS: TestTheMarginalHeapAndStackOfAnIdleTLSConnectionStaysUnderItsCeiling/parked (5.76s)
+    --- PASS: TestTheMarginalHeapAndStackOfAnIdleTLSConnectionStaysUnderItsCeiling/without_parking (5.34s)
+    ws_idle_test.go:145: marginal bytes per idle WebSocket through the whole app: 1119 (200 to 1200), 1514 (1200 to 2200)
+    ws_idle_test.go:145: marginal bytes per idle WebSocket through the whole app: 2785 (200 to 1200), 3405 (1200 to 2200)
+--- PASS: TestTheMarginalHeapAndStackOfAnIdleWebSocketStaysUnderItsCeiling (3.30s)
+    --- PASS: TestTheMarginalHeapAndStackOfAnIdleWebSocketStaysUnderItsCeiling/parked (1.65s)
+    --- PASS: TestTheMarginalHeapAndStackOfAnIdleWebSocketStaysUnderItsCeiling/without_parking (1.64s)
+run 3 load 1.81 1.82 2.65 1/570 1698376
+    idle_test.go:196: marginal bytes per idle connection through the whole app: 1073 (200 to 1200), 955 (1200 to 2200); ADR 0005: 3.1 to 3.5 KB for the bare engine
+    idle_test.go:196: marginal bytes per idle connection through the whole app: 2305 (200 to 1200), 3233 (1200 to 2200); ADR 0005: 3.1 to 3.5 KB for the bare engine
+--- PASS: TestTheMarginalHeapAndStackOfAnIdleConnectionThroughTheWholeAppStaysUnderItsCeiling (3.26s)
+    --- PASS: TestTheMarginalHeapAndStackOfAnIdleConnectionThroughTheWholeAppStaysUnderItsCeiling/parked (1.67s)
+    --- PASS: TestTheMarginalHeapAndStackOfAnIdleConnectionThroughTheWholeAppStaysUnderItsCeiling/without_parking (1.59s)
+    idle_test.go:196: marginal bytes per idle connection through the whole app: 755 (200 to 1200), 986 (1200 to 2200); ADR 0005: 3.1 to 3.5 KB for the bare engine
+--- PASS: TestTheMarginalHeapAndStackOfAnIdlePROXYProtocolConnectionStaysUnderItsCeiling (1.66s)
+    --- PASS: TestTheMarginalHeapAndStackOfAnIdlePROXYProtocolConnectionStaysUnderItsCeiling/parked (1.66s)
+    idle_test.go:196: marginal bytes per idle connection through the whole app: 7372 (200 to 1200), 7602 (1200 to 2200); ADR 0005: 3.1 to 3.5 KB for the bare engine
+    idle_test.go:196: marginal bytes per idle connection through the whole app: 11552 (200 to 1200), 11487 (1200 to 2200); ADR 0005: 3.1 to 3.5 KB for the bare engine
+--- PASS: TestTheMarginalHeapAndStackOfAnIdleTLSConnectionStaysUnderItsCeiling (11.24s)
+    --- PASS: TestTheMarginalHeapAndStackOfAnIdleTLSConnectionStaysUnderItsCeiling/parked (5.63s)
+    --- PASS: TestTheMarginalHeapAndStackOfAnIdleTLSConnectionStaysUnderItsCeiling/without_parking (5.60s)
+    ws_idle_test.go:145: marginal bytes per idle WebSocket through the whole app: 1152 (200 to 1200), 1514 (1200 to 2200)
+    ws_idle_test.go:145: marginal bytes per idle WebSocket through the whole app: 2654 (200 to 1200), 3371 (1200 to 2200)
+--- PASS: TestTheMarginalHeapAndStackOfAnIdleWebSocketStaysUnderItsCeiling (3.20s)
+    --- PASS: TestTheMarginalHeapAndStackOfAnIdleWebSocketStaysUnderItsCeiling/parked (1.61s)
+    --- PASS: TestTheMarginalHeapAndStackOfAnIdleWebSocketStaysUnderItsCeiling/without_parking (1.59s)

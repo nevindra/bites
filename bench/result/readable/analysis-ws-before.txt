@@ -1,0 +1,36 @@
+run: {'date': '2026-12-05T02:45:27+07:00', 'nilo_go_commit': 'cdbb7ab', 'go': 'go version go1.27.4 linux/amd64', 'rounds': 1, 'conns': 256, 'dur': '10s'}
+
+## WebSocket allocations per message (raw echo of 32 B, one socket, server mallocs delta)
+| server | runs | allocs/msg | bytes/msg |
+|---|---|---|---|
+| bites | 3 | 1.00 [1.00-1.00] | 32 [32-32] |
+
+## WebSocket load: raw echo, 32 B
+| server | runs | msg/s | server CPU ns/msg | p50 us | p99 us | p999 us | errors | peak RSS MB |
+|---|---|---|---|---|---|---|---|---|
+| bites | 3 | 80342 [78711-81979] | 17793 [17434-18113] | 2521 [2478-2590] | 13530 [13278-13863] | 23762 [23552-23949] | 0 | 19.5 [19.4-19.6] |
+
+## WebSocket load: raw echo, 4 KiB
+| server | runs | msg/s | server CPU ns/msg | p50 us | p99 us | p999 us | errors | peak RSS MB |
+|---|---|---|---|---|---|---|---|---|
+| bites | 3 | 37844 [35933-40047] | 34897 [33421-36456] | 5294 [4959-5628] | 27873 [27256-28583] | 40785 [39021-41871] | 0 | 25.0 [24.5-25.6] |
+
+## WebSocket load: JSON echo, 32 B
+| server | runs | msg/s | server CPU ns/msg | p50 us | p99 us | p999 us | errors | peak RSS MB |
+|---|---|---|---|---|---|---|---|---|
+| bites | 3 | 78046 [76385-79448] | 18242 [18048-18592] | 2596 [2531-2661] | 14271 [14249-14301] | 24390 [24303-24450] | 0 | 19.5 [19.4-19.6] |
+
+## WebSocket load: JSON echo, 4 KiB
+| server | runs | msg/s | server CPU ns/msg | p50 us | p99 us | p999 us | errors | peak RSS MB |
+|---|---|---|---|---|---|---|---|---|
+| bites | 3 | 32364 [31435-32945] | 41648 [40713-43094] | 6405 [6256-6697] | 31076 [30009-32759] | 44203 [43266-45695] | 0 | 24.4 [23.9-24.7] |
+
+## idle memory per WebSocket, each echoed one message, bytes (marginal n1 to n2)
+| server | runs | RSS marginal | heap+stack marginal | RSS avg 0 to n1 | goroutines @n2 | failed conns |
+|---|---|---|---|---|---|---|
+| bites | 3 | 2450 [2401-2493] | 1641 [1638-1644] | 4363 [4268-4474] | 4 [4-4] | 0 |
+
+## binary size (stripped; Go: -trimpath -ldflags '-s -w', Zig: ReleaseFast strip)
+| server | bytes | MB |
+|---|---|---|
+| bites | 9871623 | 9.87 |

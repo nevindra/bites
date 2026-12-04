@@ -1,0 +1,197 @@
+module-brotli	TestATypedJSONAnswerOf4KiBCompressedWithBrotliAllocatesTwice	brotli_test.go:161	a 4 KiB typed JSON answer as br: 2 allocations per request
+module-jwt	TestVerifyingAnHS256TokenAllocatesLittle	jwt_test.go:535	HS256 Verify: 23 allocations
+module-otel	TestTheAllocationsTheObserverAddsToARequestAreMeasured	otel_test.go:360	no-op provider: 7 allocations a request more than without the Observer (78 against 71)
+module-otel	TestTheAllocationsTheObserverAddsToARequestAreMeasured	otel_test.go:360	SDK, never sampled: 11 allocations a request more than without the Observer (82 against 71)
+module-otel	TestTheAllocationsTheObserverAddsToARequestAreMeasured	otel_test.go:360	SDK, sampled, recorded: 16 allocations a request more than without the Observer (87 against 71)
+module-pg	TestTheAllocationsOfAReadAndAWriteStayWhereTheADRStatesThem	allocs_test.go:78	All of User: 23 allocations for a call of one row, 4.1 a further row with the plan kept; 26 and 4.1 with a plan built for each call
+module-pg	TestTheAllocationsOfObservingAStatementStayWhereTheADRStatesThem	observe_test.go:287	One through the pool: 19 allocations with nothing observing, 20 with the default log of Open (nothing slow), 20 through Observe, 19 through pgx's own pool
+module-zstd	TestATypedJSONAnswerOf4KiBCompressedWithZstdAllocatesTwice	zstd_test.go:163	a 4 KiB typed JSON answer as zstd: 2 allocations per request
+root	TestAFormPOSTCostsWhatTheJSONPOSTCostsAndOneMorePerListItFills	budget_test.go:90	form POST, plain fields: 2 allocations
+root	TestAFormPOSTCostsWhatTheJSONPOSTCostsAndOneMorePerListItFills	budget_test.go:90	form POST, percent escapes and plus signs: 2 allocations
+root	TestAFormPOSTCostsWhatTheJSONPOSTCostsAndOneMorePerListItFills	budget_test.go:90	form POST, a list: 3 allocations
+root	TestATypedJSONPOSTWithPathQueryAndBodyAndAJSONAnswerAllocatesTwice	budget_test.go:188	allocations per request, typed JSON POST, Done not called: 2 (the slab, the context)
+root	TestTheSameRequestWhoseHandlerCallsDoneAllocatesThriceOverLoopbackTCP	budget_test.go:225	allocations per request over TCP, Done called: 3 (the slab, the context, its done channel)
+root	TestEachListARequestFillsCostsOneAllocationAndAnEmptyOrAbsentListCostsNone	budget_test.go:247	no list sent: 2 allocations
+root	TestEachListARequestFillsCostsOneAllocationAndAnEmptyOrAbsentListCostsNone	budget_test.go:247	empty lists: 2 allocations
+root	TestEachListARequestFillsCostsOneAllocationAndAnEmptyOrAbsentListCostsNone	budget_test.go:247	one list in the body: 3 allocations
+root	TestEachListARequestFillsCostsOneAllocationAndAnEmptyOrAbsentListCostsNone	budget_test.go:247	two lists in the body: 4 allocations
+root	TestEachListARequestFillsCostsOneAllocationAndAnEmptyOrAbsentListCostsNone	budget_test.go:247	a list in the query and one in the body: 4 allocations
+root	TestATypedJSONPOSTWithConstraintTypesAndAPassingValidateStillAllocatesTwice	budget_test.go:302	allocations per request, constraint types and a Validate that returns nil: 2
+root	TestATypedJSONPOSTWhoseOwnTypesHaveLengthRangeAndFormatTagsStillAllocatesTwice	budget_test.go:338	allocations per request, own types with length, range and format tags, fast path: 2
+root	TestATypedJSONPOSTWhoseOwnTypesHaveLengthRangeAndFormatTagsStillAllocatesTwice	budget_test.go:344	allocations per request, the same through the tokenizer: 2
+root	TestATypedJSONPOSTWhoseOwnTypesHaveLengthRangeAndFormatTagsStillAllocatesTwice	budget_test.go:350	allocations per request, a format fails in the body: 4 (a wrong type in that field: 4)
+root	TestATypedJSONPOSTWithARuleTagOnEveryFieldStillAllocatesTwice	budget_test.go:386	allocations per request, a rule tag on every field, fast path: 2
+root	TestATypedJSONPOSTWithARuleTagOnEveryFieldStillAllocatesTwice	budget_test.go:392	allocations per request, the same through the tokenizer: 2
+root	TestARequestWhoseValidateFailsCostsTheErrorsItBuildsAndNothingElse	budget_test.go:405	allocations per request, Validate fails with one Invalid: 3
+root	TestARequestWhoseValidateFailsCostsTheErrorsItBuildsAndNothingElse	budget_test.go:416	allocations per request, a constraint type fails in the body: 4 (a wrong type in that field: 4)
+root	TestATypedJSONPOSTBehindMiddlewareStillAllocatesTwice	budget_test.go:466	one route middleware: 2 allocations per request
+root	TestATypedJSONPOSTBehindMiddlewareStillAllocatesTwice	budget_test.go:466	three route middleware: 2 allocations per request
+root	TestATypedJSONPOSTBehindMiddlewareStillAllocatesTwice	budget_test.go:466	one app middleware: 2 allocations per request
+root	TestATypedJSONPOSTBehindMiddlewareStillAllocatesTwice	budget_test.go:466	app, group and route middleware: 2 allocations per request
+root	TestATypedJSONPOSTBehindMiddlewareStillAllocatesTwice	budget_test.go:466	a request ID set and a header read: 2 allocations per request
+root	TestATypedJSONPOSTBehindAUseEachMiddlewareCostsWhatTheSameUseCostsAndANilOneCostsNothing	budget_test.go:495	Use, for the comparison: 2 allocations per request
+root	TestATypedJSONPOSTBehindAUseEachMiddlewareCostsWhatTheSameUseCostsAndANilOneCostsNothing	budget_test.go:495	app UseEach: 2 allocations per request
+root	TestATypedJSONPOSTBehindAUseEachMiddlewareCostsWhatTheSameUseCostsAndANilOneCostsNothing	budget_test.go:495	group UseEach and a route's own Use: 2 allocations per request
+root	TestATypedJSONPOSTBehindAUseEachMiddlewareCostsWhatTheSameUseCostsAndANilOneCostsNothing	budget_test.go:495	UseEach as a route option: 2 allocations per request
+root	TestATypedJSONPOSTBehindAUseEachMiddlewareCostsWhatTheSameUseCostsAndANilOneCostsNothing	budget_test.go:495	UseEach that returns nil, as a route with no middleware: 2 allocations per request
+root	TestA404ThroughAppMiddlewareAllocatesOnlyTheContextAndTheSlab	budget_test.go:511	a 404 behind app middleware: 2 allocations
+root	TestAMiddlewareThatWritesNothingInTheSlabAddsNoByteToARequest	budget_test.go:564	one pass-through route middleware: 321 bytes a request, 320 with no middleware
+root	TestAMiddlewareThatWritesNothingInTheSlabAddsNoByteToARequest	budget_test.go:564	three route middleware that read a header: 321 bytes a request, 320 with no middleware
+root	TestAMiddlewareThatWritesNothingInTheSlabAddsNoByteToARequest	budget_test.go:564	one pass-through app middleware: 321 bytes a request, 320 with no middleware
+root	TestAMiddlewareThatWritesNothingInTheSlabAddsNoByteToARequest	budget_test.go:564	an Observer and no middleware: 320 bytes a request, 320 with no middleware
+root	TestRequestIDKeepsItsRoomOnEveryPathThroughTheChain	budget_test.go:605	RequestID on the app: 2 allocations per request
+root	TestRequestIDKeepsItsRoomOnEveryPathThroughTheChain	budget_test.go:605	RequestID on the app, before a group's pass-through middleware: 2 allocations per request
+root	TestRequestIDKeepsItsRoomOnEveryPathThroughTheChain	budget_test.go:605	RequestID on the app of an app with an Observer: 2 allocations per request
+root	TestRequestIDKeepsItsRoomOnEveryPathThroughTheChain	budget_test.go:605	RequestID on the app, before a pass-through app middleware: 2 allocations per request
+root	TestRequestIDKeepsItsRoomOnEveryPathThroughTheChain	budget_test.go:605	RequestID on the app, wrapped in a function with Wrap: 2 allocations per request
+root	TestAHeaderInTheInputAndInAMiddlewareShareOneSlabOfTwiceTheHead	budget_test.go:630	a 380 byte Authorization read by the Input and by a middleware: 2 allocations
+root	TestTheLongestDecodedPathQueryAndHeadersBehindMiddlewareStillFitTheSlabInTwoAllocations	budget_test.go:696	fully encoded target with long headers: 2 allocations
+root	TestATypedJSONPOSTWhoseInputAsksForProvidedTypesStillAllocatesTwice	budget_test.go:809	two Providers with no dependencies, one of them a Router's: 2 allocations per request
+root	TestATypedJSONPOSTWhoseInputAsksForProvidedTypesStillAllocatesTwice	budget_test.go:809	a Provider that needs another, and adds a log attribute: 2 allocations per request
+root	TestATypedJSONPOSTWhoseInputAsksForProvidedTypesStillAllocatesTwice	budget_test.go:809	a Provider that reads its own header field: 2 allocations per request
+root	TestATypedJSONPOSTWhoseInputAsksForProvidedTypesStillAllocatesTwice	budget_test.go:809	the same behind app and route middleware, with the request's attributes read: 2 allocations per request
+root	TestAStreamAllocatesTwiceMoreThanARequestAndAnEventAllocatesNothing	budget_test.go:866	allocations per Events[string] request with 0, 1 and 100 events: 4, 4, 4
+root	TestAnEventsStreamOfAStructAllocatesWhatOneOfStringsDoesAndATypedEventAllocatesNothing	budget_test.go:906	allocations per Events request with 0, 1 and 100 events: 4, 4, 4
+root	TestATypedJSONPOSTBehindTheFirstPartyMiddlewareCostsWhatTheTableOfADR0032Says	budget_test.go:1016	RequestID, one generated: 2 allocations per request
+root	TestATypedJSONPOSTBehindTheFirstPartyMiddlewareCostsWhatTheTableOfADR0032Says	budget_test.go:1016	RequestID, one taken from the request: 2 allocations per request
+root	TestATypedJSONPOSTBehindTheFirstPartyMiddlewareCostsWhatTheTableOfADR0032Says	budget_test.go:1016	CORS, a simple request from a listed origin: 2 allocations per request
+root	TestATypedJSONPOSTBehindTheFirstPartyMiddlewareCostsWhatTheTableOfADR0032Says	budget_test.go:1016	CORS, a request with no Origin: 2 allocations per request
+root	TestATypedJSONPOSTBehindTheFirstPartyMiddlewareCostsWhatTheTableOfADR0032Says	budget_test.go:1016	CORS, a simple request matched by a wildcard subdomain: 2 allocations per request
+root	TestATypedJSONPOSTBehindTheFirstPartyMiddlewareCostsWhatTheTableOfADR0032Says	budget_test.go:1016	CORS, a simple request allowed by an AllowOrigin that allocates nothing: 2 allocations per request
+root	TestATypedJSONPOSTBehindTheFirstPartyMiddlewareCostsWhatTheTableOfADR0032Says	budget_test.go:1016	CORS, a simple request from an origin no wildcard matches: 2 allocations per request
+root	TestATypedJSONPOSTBehindTheFirstPartyMiddlewareCostsWhatTheTableOfADR0032Says	budget_test.go:1016	Timeout, finished in time: 2 allocations per request
+root	TestATypedJSONPOSTBehindTheFirstPartyMiddlewareCostsWhatTheTableOfADR0032Says	budget_test.go:1016	all four, a JSON access log: 3 allocations per request
+root	TestATypedJSONPOSTBehindTheFirstPartyMiddlewareCostsWhatTheTableOfADR0032Says	budget_test.go:1016	AccessLog, a text handler that discards: 2 allocations per request
+root	TestATypedJSONPOSTBehindTheFirstPartyMiddlewareCostsWhatTheTableOfADR0032Says	budget_test.go:1016	AccessLog, a JSON handler that discards: 2 allocations per request
+root	TestATypedJSONPOSTBehindTheFirstPartyMiddlewareCostsWhatTheTableOfADR0032Says	budget_test.go:1016	RequestID and AccessLog, a text handler that discards: 3 allocations per request
+root	TestATypedJSONPOSTBehindTheFirstPartyMiddlewareCostsWhatTheTableOfADR0032Says	budget_test.go:1016	RequestID and AccessLog, a JSON handler that discards: 3 allocations per request
+root	TestATypedJSONPOSTBehindTheFirstPartyMiddlewareCostsWhatTheTableOfADR0032Says	budget_test.go:1016	AccessLog, a level the logger does not log: 2 allocations per request
+root	TestATypedJSONPOSTWithANoOpObserverStillAllocatesTwice	budget_test.go:1052	one Observer, no middleware: 2 allocations per request
+root	TestATypedJSONPOSTWithANoOpObserverStillAllocatesTwice	budget_test.go:1052	three Observers, no middleware: 2 allocations per request
+root	TestATypedJSONPOSTWithANoOpObserverStillAllocatesTwice	budget_test.go:1052	one Observer behind RequestID: 2 allocations per request
+root	TestANoOpObserverOnTheRealClockCostsNothingOverLoopbackTCP	budget_test.go:1068	a no-op Observer on the real clock over loopback: 2 allocations per request
+root	TestAHealthProbeCostsOnlyTheContextAndARouteBesideItIsUnchanged	budget_test.go:1084	GET /livez: 1 allocations per request
+root	TestAHealthProbeCostsOnlyTheContextAndARouteBesideItIsUnchanged	budget_test.go:1084	GET /readyz: 1 allocations per request
+root	TestATypedJSONPOSTWithATraceContextStillAllocatesTwice	budget_test.go:1123	a valid traceparent and tracestate, no middleware: 2 allocations per request
+root	TestATypedJSONPOSTWithATraceContextStillAllocatesTwice	budget_test.go:1123	a valid traceparent and tracestate, behind middleware: 2 allocations per request
+root	TestATypedJSONPOSTWithATraceContextStillAllocatesTwice	budget_test.go:1123	no traceparent, Begin: 2 allocations per request
+root	TestATypedJSONPOSTWithATraceContextStillAllocatesTwice	budget_test.go:1123	no traceparent, not Begin: 2 allocations per request
+root	TestATypedJSONPOSTCountedByMetricsStillAllocatesTwice	budget_test.go:1140	a typed POST counted by Metrics: 2 allocations per request
+root	TestAnAccessLogWithATraceCostsWhatTheTableOfADR0059Says	budget_test.go:1157	AccessLog with trace_id and span_id: 3 allocations per request
+root	TestAHandlerThatAddsALogAttributeThroughItsContextPaysThreeAllocationsOnALineAndNothingWithoutOne	budget_test.go:1197	no Observer: 2 allocations per request
+root	TestAHandlerThatAddsALogAttributeThroughItsContextPaysThreeAllocationsOnALineAndNothingWithoutOne	budget_test.go:1197	an access log, a JSON handler that discards: 5 allocations per request
+root	TestATimeoutOnTheRealClockAlsoCostsNothingOverLoopbackTCP	budget_test.go:1210	Timeout on the real clock over loopback: 2 allocations per request
+root	TestAnUploadRequestAllocatesTheMultipartAndOneStringBlockForEachPart	budget_test.go:1270	no part: 3 allocations per request
+root	TestAnUploadRequestAllocatesTheMultipartAndOneStringBlockForEachPart	budget_test.go:1270	one part: 4 allocations per request
+root	TestAnUploadRequestAllocatesTheMultipartAndOneStringBlockForEachPart	budget_test.go:1270	three parts: 6 allocations per request
+root	TestAnUploadRequestAllocatesTheMultipartAndOneStringBlockForEachPart	budget_test.go:1270	three parts, chunked: 6 allocations per request
+root	TestABodyReaderRequestAllocatesOnlyItsHandle	budget_test.go:1314	a length body: 3 allocations per request
+root	TestABodyReaderRequestAllocatesOnlyItsHandle	budget_test.go:1314	a chunked body: 3 allocations per request
+root	TestAFileAnswerAllocatesWhatTheStatTheOpenAndTheStreamNeed	budget_test.go:1335	allocations per request, a File of 10 bytes from an os.Root: 13
+root	TestAConditionalOrRangeFileAnswerCostsNoMoreThanTheWholeFile	budget_test.go:1362	allocations per request: whole 13, 304 5, 206 13
+root	TestAStaticAnswerCostsWhatTheFileAnswerCostsAndATwinLookupItsStats	budget_test.go:1404	os.Root, no Accept-Encoding: 13 allocations per request
+root	TestAStaticAnswerCostsWhatTheFileAnswerCostsAndATwinLookupItsStats	budget_test.go:1404	os.Root, a browser, no twin (remembered after the first request): 13 allocations per request
+root	TestAStaticAnswerCostsWhatTheFileAnswerCostsAndATwinLookupItsStats	budget_test.go:1404	os.Root, a browser, the br twin: 18 allocations per request
+root	TestAStaticAnswerCostsWhatTheFileAnswerCostsAndATwinLookupItsStats	budget_test.go:1404	embed.FS, a browser, the br twin: 7 allocations per request
+root	TestAStaticAnswerCostsWhatTheFileAnswerCostsAndATwinLookupItsStats	budget_test.go:1404	embed.FS, no twin: 5 allocations per request
+root	TestATypedJSONAnswerOf4KiBAllocatesTwiceWithGzipOffAndWithItOnWhetherCompressedOrNot	budget_test.go:1460	gzip off, client sends Accept-Encoding: gzip: 2 allocations
+root	TestATypedJSONAnswerOf4KiBAllocatesTwiceWithGzipOffAndWithItOnWhetherCompressedOrNot	budget_test.go:1460	gzip on, client accepts it, body compressed: 2 allocations
+root	TestATypedJSONAnswerOf4KiBAllocatesTwiceWithGzipOffAndWithItOnWhetherCompressedOrNot	budget_test.go:1460	gzip on, client accepts only identity: 2 allocations
+root	TestATypedJSONAnswerOf4KiBAllocatesTwiceWithGzipOffAndWithItOnWhetherCompressedOrNot	budget_test.go:1460	gzip on, client accepts it, body under MinSize: 2 allocations
+root	TestAJSONAnswerOf300KiBAllocatesTwiceOnceItsRouteHasSeenOne	budget_test.go:1528	2 allocations a request, 321781-byte answer
+root	TestAnInterfaceReturnWithReturnsAllocatesOnceMoreThanAPlainOneForTheBoxedValue	budget_test.go:1562	allocations per request, interface return, a wrapper by value: 3
+root	TestAnInterfaceReturnWithReturnsAllocatesOnceMoreThanAPlainOneForTheBoxedValue	budget_test.go:1562	allocations per request, interface return, a plain value: 3
+root	TestAnInterfaceReturnWithReturnsAllocatesOnceMoreThanAPlainOneForTheBoxedValue	budget_test.go:1562	allocations per request, interface return, a pointer to a wrapper: 3
+root	TestAOneOfReturnAllocatesNoMoreThanAPlainOneBecauseNothingIsBoxed	budget_test.go:1592	allocations per request, OneOf return, a wrapper variant: 2
+root	TestAOneOfReturnAllocatesNoMoreThanAPlainOneBecauseNothingIsBoxed	budget_test.go:1592	allocations per request, OneOf return, a plain value variant: 2
+root	TestAListWithItemsAndAUUIDCostsWhatAPlainListAndAStringCost	budget_test.go:1634	allocations per request: with Items, Format and uuid.UUID 3, plain list, string and uuid.UUID 3
+root	TestAStringThatMatchesItsPatternCostsWhatAPlainStringCosts	budget_test.go:1665	allocations per request: with a Pattern 2, plain string 2
+root	TestAFloatRangeAndEveryCheckedFormatCostWhatPlainFieldsCost	budget_test.go:1720	allocations per request: with a float Range and eight checked formats 2, plain fields 2
+root	TestACSVOfThreeElementsCostsWhatThreeRepeatedKeysCost	budget_test.go:1757	allocations per request: CSV of 3 3, 3 repeated keys 3, empty CSV 2
+root	TestATypedJSONPOSTWithADateInPathQueryBodyAndAnswerStillAllocatesTwice	budget_test.go:1789	allocations per request, a Date in every section: 2
+root	TestAnErrorMapperCostsTheSuccessPathNothingAndAMappedErrorCostsWhatTheSameStatusErrorCosts	budget_test.go:1844	allocations per request: success without the option 2, with it 2; a StatusError the handler returned 2; the same answer from the mapper 2
+root	TestATypedGETThatTakesFourDefaultsAllocatesTwice	budget_test.go:1873	allocs/request with four defaults taken = 2
+root	TestAnObserverToldTheErrorOfAFailedRequestAddsNoAllocationToTheFailure	budget_test.go:1896	a handler error answered 500: 7 allocations per request, 7 with an Observer told Err
+root	TestReadingTheRequestIDFromTheContextCostsNothingAndLoggerCostsItsWith	budget_test.go:1928	RequestIDFrom in the handler: 2 allocations per request
+root	TestReadingTheRequestIDFromTheContextCostsNothingAndLoggerCostsItsWith	budget_test.go:1928	Logger in the handler, with the request id: 14 allocations per request
+root	TestARouteBesideAServiceKeepsTheRequestAllocationsAtTwo	budget_test.go:1949	allocations per request, typed JSON POST beside a Service: 2
+root	TestAMultipartRequestCostsTheTextBlockAndOneBlockForEachFileKeptInMemoryAndOneForEachSpilled	budget_test.go:2023	text fields only: 3 allocations per request
+root	TestAMultipartRequestCostsTheTextBlockAndOneBlockForEachFileKeptInMemoryAndOneForEachSpilled	budget_test.go:2023	one file of 1 KiB: 5 allocations per request
+root	TestAMultipartRequestCostsTheTextBlockAndOneBlockForEachFileKeptInMemoryAndOneForEachSpilled	budget_test.go:2023	two files of 1 KiB: 8 allocations per request
+root	TestAMultipartRequestCostsTheTextBlockAndOneBlockForEachFileKeptInMemoryAndOneForEachSpilled	budget_test.go:2023	one file of 100 KiB: 5 allocations per request
+root	TestAMultipartRequestCostsTheTextBlockAndOneBlockForEachFileKeptInMemoryAndOneForEachSpilled	budget_test.go:2023	one file of 300 KiB, spilled: 12 allocations per request
+root	TestATypedJSONRequestStillAllocatesTwiceWithTheMultipartPlanCompiledIntoTheApp	budget_test.go:2041	allocations per request, typed JSON POST beside a multipart Form route: 2
+root	TestExclusiveBoundsAMultipleAUniqueListAndAMemberCountCostWhatPlainFieldsCost	budget_test.go:2091	allocations per request: with the new rules 12, plain fields 12
+root	TestAnExclusiveBoundAndAMultipleOnScalarFieldsKeepATypedRequestAtTwoAllocations	budget_test.go:2112	allocations per request: 2
+root	TestATypedGETOfFlatTaggedPathQueryAndHeaderFieldsAllocatesTwice	budget_test.go:2144	allocs/request, flat path, query and header fields = 2
+root	TestARouteThatReadsOrSetsItsSessionAllocatesWhatTheSessionRouteOfADR0056Names	budget_test.go:2199	a session read with Get: 5 allocations per request (6 before)
+root	TestARouteThatReadsOrSetsItsSessionAllocatesWhatTheSessionRouteOfADR0056Names	budget_test.go:2199	a session read with Get and changed with Set: 13 allocations per request (18 before)
+root	TestARouteThatReadsOrSetsItsSessionAllocatesWhatTheSessionRouteOfADR0056Names	budget_test.go:2199	a new session read with Get: 3 allocations per request (2 before)
+root	TestARouteThatReadsOrSetsItsSessionAllocatesWhatTheSessionRouteOfADR0056Names	budget_test.go:2199	a new session made with Set: 10 allocations per request (13 before)
+root	TestARouteBesideACronKeepsTheRequestAllocationsAtTwo	cron_budget_test.go:17	allocations per request, typed JSON POST beside a Cron: 2
+root	TestAnOKWithAnETagItsMatching304ATagMadeFromTheBodyAndACreatedWithAnETagAllocateTwice	etag_budget_test.go:52	allocations per request, an OK with the ETag of a version: 2
+root	TestAnOKWithAnETagItsMatching304ATagMadeFromTheBodyAndACreatedWithAnETagAllocateTwice	etag_budget_test.go:52	allocations per request, its 304: 2
+root	TestAnOKWithAnETagItsMatching304ATagMadeFromTheBodyAndACreatedWithAnETagAllocateTwice	etag_budget_test.go:52	allocations per request, an OK whose ETag is made from the body: 2
+root	TestAnOKWithAnETagItsMatching304ATagMadeFromTheBodyAndACreatedWithAnETagAllocateTwice	etag_budget_test.go:52	allocations per request, a Created with a Location and an ETag: 2
+root	TestAPutThatChecksIfMatchAndAnswersAnOKWithAnETagAllocatesTwice	etag_budget_test.go:74	allocations per request, a PUT that checks If-Match and answers an OK with an ETag: 2
+root	TestAUUIDInThePathAndANewIDInTheHandlerStillAllocateTwice	id_budget_test.go:45	allocations per request: uuid.UUID in the path 2, a string in the path 2
+root	TestAULIDInThePathTheQueryAndTheBodyAndAnotherInTheAnswerStillAllocateTwice	id_budget_test.go:105	allocations per request: ULID in path, query and body 2, strings 2
+root	TestACheckOfAFilesContentCostsNoAllocationAndItsPixelBoundsCostTheHeaderReader	multipart_content_budget_test.go:67	one PNG of 64 x 64 in memory: 5 allocations with no rule, 5 with Accept, 10 with Accept and Dimensions
+root	TestATypedJSONPOSTBehindPoliciesStillAllocatesTwice	policy_budget_test.go:60	a Public route: 2 allocations per request
+root	TestATypedJSONPOSTBehindPoliciesStillAllocatesTwice	policy_budget_test.go:60	a policy with no dependency: 2 allocations per request
+root	TestATypedJSONPOSTBehindPoliciesStillAllocatesTwice	policy_budget_test.go:60	a policy that reads the User of a BearerCredential Provider, which the Input reads too: 2 allocations per request
+root	TestATypedJSONPOSTBehindPoliciesStillAllocatesTwice	policy_budget_test.go:60	a policy that reads the User the Input does not read: 2 allocations per request
+root	TestATypedJSONPOSTBehindPoliciesStillAllocatesTwice	policy_budget_test.go:60	three policies, a group's and the route's, one reading a header field: 2 allocations per request
+root	TestADenialByAPolicyCostsNoMoreThanAForbiddenFromTheHandler	policy_budget_test.go:82	a 403 from the handler: 3 allocations; from a policy: 3
+root	TestAMapInTheQueryCostsAFixedNumberOfAllocationsWhateverItsSize	querymap_budget_test.go:43	allocations per request: map[string]string of 1 member 6, 8 members 6, 9 members 8, 100 members 8; map[string]int of 3 6
+root	TestSealingAndOpeningAValueAllocateASmallFixedNumber	seal_budget_test.go:33	Seal: 8 allocations, Open: 3 allocations
+root	TestClientAddrAndSchemeAllocateNothingBehindTrustedProxies	security_budget_test.go:43	no trusted proxy: 2 allocations per request
+root	TestClientAddrAndSchemeAllocateNothingBehindTrustedProxies	security_budget_test.go:43	a trusted peer, X-Forwarded-For of three: 2 allocations per request
+root	TestClientAddrAndSchemeAllocateNothingBehindTrustedProxies	security_budget_test.go:43	a trusted peer, IPv6 in brackets: 2 allocations per request
+root	TestClientAddrAndSchemeAllocateNothingBehindTrustedProxies	security_budget_test.go:43	a trusted peer, a single-address header: 2 allocations per request
+root	TestPublicHostAndPrefixAllocateNothingAndPublicURLAllocatesItsString	security_budget_test.go:82	PublicHost and PublicPrefix from a trusted peer: 2 allocations per request
+root	TestPublicHostAndPrefixAllocateNothingAndPublicURLAllocatesItsString	security_budget_test.go:82	PublicURL from a trusted peer: 3 allocations per request
+root	TestTheSecurityMiddlewareAndProvidersCostWhatTheirADRsSay	security_budget_test.go:196	SecurityHeaders, plain HTTP: 2 allocations per request
+root	TestTheSecurityMiddlewareAndProvidersCostWhatTheirADRsSay	security_budget_test.go:196	SecurityHeaders, every option set (Permissions-Policy, opener, embedder and resource policies): 2 allocations per request
+root	TestTheSecurityMiddlewareAndProvidersCostWhatTheirADRsSay	security_budget_test.go:196	a Provider of a BearerCredential, a token that verifies: 2 allocations per request
+root	TestTheSecurityMiddlewareAndProvidersCostWhatTheirADRsSay	security_budget_test.go:196	CSRF, a POST from the same origin: 2 allocations per request
+root	TestTheSecurityMiddlewareAndProvidersCostWhatTheirADRsSay	security_budget_test.go:196	CSRF, a POST with the token and no Origin: 2 allocations per request
+root	TestTheSecurityMiddlewareAndProvidersCostWhatTheirADRsSay	security_budget_test.go:196	a Provider of an APIKeyCredential, a key that verifies: 2 allocations per request
+root	TestTheSecurityMiddlewareAndProvidersCostWhatTheirADRsSay	security_budget_test.go:196	Authenticated over the Bearer Provider, a token that verifies: 2 allocations per request
+root	TestTheSecurityMiddlewareAndProvidersCostWhatTheirADRsSay	security_budget_test.go:196	APIKey, a key that matches: 2 allocations per request
+root	TestTheSecurityMiddlewareAndProvidersCostWhatTheirADRsSay	security_budget_test.go:196	BearerToken, a token that matches: 2 allocations per request
+root	TestTheSecurityMiddlewareAndProvidersCostWhatTheirADRsSay	security_budget_test.go:196	AnyOf a Bearer token and an API key, the key, its second: 2 allocations per request
+root	TestTheSecurityMiddlewareAndProvidersCostWhatTheirADRsSay	security_budget_test.go:196	an Opt field of the Bearer Provider's value, a token that verifies: 2 allocations per request
+root	TestTheSecurityMiddlewareAndProvidersCostWhatTheirADRsSay	security_budget_test.go:196	an Opt field of the Bearer Provider's value, no credential: 2 allocations per request
+root	TestASessionCostsTheAllocationsADR0056Names	security_budget_test.go:249	a session read from its cookie: 5 allocations per request; read and changed with Set: 13
+root	TestATypedRequestOverAPROXYProtocolConnectionStillAllocatesTwice	security_budget_test.go:285	a typed POST over a PROXY protocol connection: 2 allocations per request
+root	TestATypedJSONPOSTBehindSignedURLStillAllocatesTwice	signed_budget_test.go:23	signed route: 2 allocations per request
+root	TestSigningAURLAllocatesTheStringsItReturnsAndNothingElse	signed_budget_test.go:37	sign: 10 allocations
+root	TestATypedJSONPOSTBehindIdempotencyCostsWhatTheTableOfADR0003Says	idempotency_budget_test.go:42	no middleware, the route of ADR 0003: 2 allocations per request
+root	TestATypedJSONPOSTBehindIdempotencyCostsWhatTheTableOfADR0003Says	idempotency_budget_test.go:42	idempotency, a request with no key: 2 allocations per request
+root	TestATypedJSONPOSTBehindIdempotencyCostsWhatTheTableOfADR0003Says	idempotency_budget_test.go:42	idempotency, a key whose answer is kept: the request sent again, which is a replay: 20 allocations per request
+root	TestATypedJSONPOSTBehindIdempotencyCostsWhatTheTableOfADR0003Says	idempotency_budget_test.go:42	idempotency, a key claimed and kept every time (the first request of each key): 22 allocations per request
+root	TestAMessageReadOnAWebSocketCostsOneAllocationOverTCPAndThroughMemory	ws_budget_test.go:129	allocations per message read, memory: 1 (the buffer the message is copied into)
+root	TestAMessageReadOnAWebSocketCostsOneAllocationOverTCPAndThroughMemory	ws_budget_test.go:129	allocations per message read, tcp: 1 (the buffer the message is copied into)
+root	TestASendOnAWebSocketWrittenInlineAllocatesNothing	ws_budget_test.go:148	allocations per Send over TCP, inline write: 0
+root	TestAPublishToManySubscribersBuildsTheFrameOnceAndCostsTheSameForOneAsForAHundred	ws_budget_test.go:180	allocations per Publish over TCP: 1 subscriber 1, 10 1, 100 3, 300 3
+root	TestABrokeredPublishCostsTheEncodingTheDeliveryAndTheFrameAndNothingPerSubscriber	ws_budget_test.go:249	allocations per brokered Publish over TCP: 1 subscriber 7, 10 7
+root	TestAKeepAliveGETWithNoBodyAllocatesTwiceAndTheContextsDoneChannelIsNotMadeUnlessAsked	budget_test.go:57	allocations per request, Done not called: 2
+root	TestABodyThatArrivesWithItsHeadIsReadWithOneAllocation	budget_test.go:78	allocations per request, body with its head: 2
+root	TestCallingDoneOverMemconnCostsTheArmingHelperAndNotTheEpollPath	budget_test.go:92	allocations per request, Done called, memconn helper goroutine: 4
+root	TestCallingDoneOverLoopbackTCPWithTheWatcherCostsTheDoneChannelAndNothingElse	budget_test.go:214	allocations per request over TCP, Done called, epoll watcher: 2
+root	TestAChunkedBodyIsNotCopiedTwice	engine_test.go:778	bytes allocated per request, in units of the body: 2.72
+root	TestATypedJSONPOSTBehindAConcurrencyWithAFreeSlotStillAllocatesTwice	concurrency_budget_test.go:27	a typed JSON POST behind a Concurrency, a slot free: 2 allocations per request
+root	TestARequestThatWaitsInAConcurrencysBacklogCostsALogAttributeAndAChannelMore	concurrency_budget_test.go:142	a hold and a typed POST: 8.0 mallocs a cycle when the POST finds a free slot, 11.4 when it waits for the hold's: 3.4 more
+root	TestARequestRefusedByAConcurrencyCostsWhatAnErrorAnswerCosts	concurrency_budget_test.go:166	a typed JSON POST refused by a Concurrency: 2 allocations per request; refused by a middleware returning a ready 503: 2
+root	TestRequestIDAndARateKeepTheirRoomOnEveryPathThroughTheChain	rate_budget_test.go:71	a Rate on the route: 2 allocations per request
+root	TestRequestIDAndARateKeepTheirRoomOnEveryPathThroughTheChain	rate_budget_test.go:71	RequestID on the app and a Rate on the route: 2 allocations per request
+root	TestRequestIDAndARateKeepTheirRoomOnEveryPathThroughTheChain	rate_budget_test.go:71	RequestID on the app and two Rates on the route: 2 allocations per request
+root	TestRequestIDAndARateKeepTheirRoomOnEveryPathThroughTheChain	rate_budget_test.go:71	a Rate on the route of an app with an Observer, behind a pass-through app middleware: 2 allocations per request
+root	TestRequestIDAndARateKeepTheirRoomOnEveryPathThroughTheChain	rate_budget_test.go:71	RequestID and a Rate on the app, each wrapped in a function with Wrap: 2 allocations per request
+root	TestRequestIDAndARateKeepTheirRoomOnEveryPathThroughTheChain	rate_budget_test.go:71	a Rate, in memory, keyed by the client address, on the app: 2 allocations per request
+root	TestTheRatesNameReachesAStoreInTheTakeWithNoAllocation	rate_budget_test.go:100	a typed JSON POST behind a Rate with a Store: 2 allocations per request
+root	TestTheWholeSecurityStackOnATypedPOSTStillAllocatesTwice	rate_budget_test.go:126	RequestID, SecurityHeaders with HSTS, Rate, CSRF and a BearerCredential Provider behind a trusted proxy: 2 allocations per request
+root	TestAPublishToEventReadersEncodesTheEventOnceAndCostsTheSameForOneReaderAsForTen	budget_test.go:82	allocations per Publish to event readers: 1 reader 1, 10 readers 1
+root	TestARequestThroughHandlerAllocationsAreMeasuredAndStated	handler_test.go:381	allocations a typed GET through Handler: 64
+root	TestAMountedRequestAllocationsAreMeasuredAndStated	stdhttp_test.go:426	allocations a request: GET 32, POST 1 KiB 35, GET with three flushes 38

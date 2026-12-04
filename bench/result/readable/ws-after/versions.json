@@ -1,0 +1,9 @@
+{"date":"2026-12-05T02:45:42+07:00","nilo_go_commit":"cdbb7ab",
+"nilo_go_dirty":"1 paths","go":"go version go1.27.4 linux/amd64",
+"lxzan/gws":"v1.10.2",
+"lesismal/fib":"v1.6.0",
+"gorilla/websocket":"v1.5.3",
+"coder/websocket":"v1.8.15",
+"goccy/go-json":"v0.12.0",
+"kernel":"7.0.0-30-generic","cpu":"Intel Xeon Processor (Cascadelake)","server_cpus":"0,1","client_cpus":"2,3",
+"rounds":1,"conns":256,"warm":"3s","dur":"10s","n1":10000,"n2":20000,"settle":"5s"}

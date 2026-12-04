@@ -1,0 +1,66 @@
+=== RUN   TestTheWebRoleRegisters
+    log.go:24: level=INFO msg="bites: settings" setting=naming source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max head bytes" value=8192 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max header fields" value=100 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max body bytes" value=1048576 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="head timeout" value=10s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="body timeout" value=30s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="idle timeout" value=1m0s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="write timeout" value=30s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="tls handshake timeout" value=10s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max connections" value=471852 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="json depth" value=64 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="errors listed in a 400" value=20 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="shutdown grace" value=25s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="health paths" value="/livez, /readyz (public)" source=default
+    log.go:24: level=INFO msg="bites: settings" setting="idle connections park" value=on source=default
+    log.go:24: level=INFO msg="bites: settings" setting="unknown query keys" value=ignored source=default
+    log.go:24: level=INFO msg="bites: settings" setting="trusted proxies" value=none source=default
+    log.go:24: level=INFO msg="bites: listening" network=memconn addr=memconn tls=false proxy_protocol=false
+--- PASS: TestTheWebRoleRegisters (0.04s)
+=== RUN   TestAnOrderIsStoredAndItsConfirmationIsSentOnce
+2026/12/05 03:01:17 INFO pgmigrate: applied set=orders version=1
+2026/12/05 03:01:17 INFO pgmigrate: applied set=pgjobs/bites_jobs version=1
+2026/12/05 03:01:17 INFO pgmigrate: applied set=pgjobs/bites_jobs version=2
+2026/12/05 03:01:17 INFO pgmigrate: applied set=pgjobs/bites_jobs version=3
+    log.go:24: level=INFO msg="bites: settings" setting=naming source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max head bytes" value=8192 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max header fields" value=100 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max body bytes" value=1048576 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="head timeout" value=10s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="body timeout" value=30s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="idle timeout" value=1m0s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="write timeout" value=30s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="tls handshake timeout" value=10s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max connections" value=471852 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="json depth" value=64 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="errors listed in a 400" value=20 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="shutdown grace" value=25s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="health paths" value="/livez, /readyz (public)" source=default
+    log.go:24: level=INFO msg="bites: settings" setting="idle connections park" value=on source=default
+    log.go:24: level=INFO msg="bites: settings" setting="unknown query keys" value=ignored source=default
+    log.go:24: level=INFO msg="bites: settings" setting="trusted proxies" value=none source=default
+    log.go:24: level=INFO msg="bites: listening" network=memconn addr=memconn tls=false proxy_protocol=false
+--- PASS: TestAnOrderIsStoredAndItsConfirmationIsSentOnce (0.17s)
+=== RUN   TestMoreThan50LinesIsA400NamingBodyItems
+    log.go:24: level=INFO msg="bites: settings" setting=naming source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max head bytes" value=8192 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max header fields" value=100 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max body bytes" value=1048576 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="head timeout" value=10s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="body timeout" value=30s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="idle timeout" value=1m0s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="write timeout" value=30s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="tls handshake timeout" value=10s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max connections" value=471852 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="json depth" value=64 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="errors listed in a 400" value=20 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="shutdown grace" value=25s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="health paths" value="/livez, /readyz (public)" source=default
+    log.go:24: level=INFO msg="bites: settings" setting="idle connections park" value=on source=default
+    log.go:24: level=INFO msg="bites: settings" setting="unknown query keys" value=ignored source=default
+    log.go:24: level=INFO msg="bites: settings" setting="trusted proxies" value=none source=default
+    log.go:24: level=INFO msg="bites: listening" network=memconn addr=memconn tls=false proxy_protocol=false
+--- PASS: TestMoreThan50LinesIsA400NamingBodyItems (0.05s)
+PASS
+ok  	github.com/nevindra/bites/docs/research/api-redesign/zz_scratch_jobs	1.315s

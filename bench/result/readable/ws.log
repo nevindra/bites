@@ -1,0 +1,72 @@
+round 1: wsallocs bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before
+round 1: wsallocs bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after
+round 1: wsraw32 bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before
+round 1: wsraw32 bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after
+round 1: wsraw4k bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before
+round 1: wsraw4k bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after
+round 1: wsjson32 bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before
+round 1: wsjson32 bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after
+round 1: wsjson4k bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before
+round 1: wsjson4k bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after
+round 1: wsidle bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before
+round 1: wsidle bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after
+round 1: wsallocs bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after
+round 1: wsallocs bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before
+round 1: wsraw32 bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after
+round 1: wsraw32 bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before
+round 1: wsraw4k bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after
+round 1: wsraw4k bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before
+round 1: wsjson32 bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after
+round 1: wsjson32 bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before
+round 1: wsjson4k bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after
+round 1: wsjson4k bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before
+round 1: wsidle bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after
+round 1: wsidle bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before
+round 1: wsallocs bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before
+round 1: wsallocs bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after
+round 1: wsraw32 bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before
+round 1: wsraw32 bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after
+round 1: wsraw4k bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before
+round 1: wsraw4k bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after
+round 1: wsjson32 bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before
+round 1: wsjson32 bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after
+round 1: wsjson4k bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before
+round 1: wsjson4k bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after
+round 1: wsidle bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-before
+round 1: wsidle bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after; python3 -I /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-ws-after

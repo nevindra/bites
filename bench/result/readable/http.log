@@ -1,0 +1,60 @@
+round 1: allocs bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before
+round 1: allocs bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after
+round 1: get bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before
+round 1: get bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after
+round 1: post bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before
+round 1: post bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after
+round 1: block bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before
+round 1: block bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after
+round 1: idle bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before
+round 1: idle bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after
+round 1: allocs bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after
+round 1: allocs bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before
+round 1: get bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after
+round 1: get bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before
+round 1: post bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after
+round 1: post bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before
+round 1: block bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after
+round 1: block bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before
+round 1: idle bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after
+round 1: idle bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before
+round 1: allocs bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before
+round 1: allocs bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after
+round 1: get bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before
+round 1: get bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after
+round 1: post bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before
+round 1: post bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after
+round 1: block bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before
+round 1: block bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after
+round 1: idle bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-before
+round 1: idle bites
+done, raw runs in /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after; python3 /root/development/bites/bench/analyze.py /tmp/claude-0/-root-development-bites/d4f9a79b-0f9a-4e8e-b2b5-05f3837413e4/scratchpad/6a/tmp-http-after

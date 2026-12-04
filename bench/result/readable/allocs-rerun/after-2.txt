@@ -1,0 +1,130 @@
+=== RUN   TestAMiddlewareThatWritesNothingInTheSlabAddsNoByteToARequest
+    budget_test.go:564: one pass-through route middleware: 320 bytes a request, 320 with no middleware
+    budget_test.go:564: three route middleware that read a header: 320 bytes a request, 320 with no middleware
+    budget_test.go:564: one pass-through app middleware: 321 bytes a request, 320 with no middleware
+    budget_test.go:564: an Observer and no middleware: 320 bytes a request, 320 with no middleware
+--- PASS: TestAMiddlewareThatWritesNothingInTheSlabAddsNoByteToARequest (0.21s)
+=== RUN   TestAnErrorMapperCostsTheSuccessPathNothingAndAMappedErrorCostsWhatTheSameStatusErrorCosts
+    budget_test.go:1844: allocations per request: success without the option 2, with it 2; a StatusError the handler returned 2; the same answer from the mapper 2
+--- PASS: TestAnErrorMapperCostsTheSuccessPathNothingAndAMappedErrorCostsWhatTheSameStatusErrorCosts (0.04s)
+=== RUN   TestAnObserverToldTheErrorOfAFailedRequestAddsNoAllocationToTheFailure
+    budget_test.go:1896: a handler error answered 500: 7 allocations per request, 7 with an Observer told Err
+--- PASS: TestAnObserverToldTheErrorOfAFailedRequestAddsNoAllocationToTheFailure (0.03s)
+=== RUN   TestARouteThatReadsOrSetsItsSessionAllocatesWhatTheSessionRouteOfADR0056Names
+    budget_test.go:2199: a session read with Get: 5 allocations per request (6 before)
+    budget_test.go:2199: a session read with Get and changed with Set: 13 allocations per request (18 before)
+    budget_test.go:2199: a new session read with Get: 3 allocations per request (2 before)
+    budget_test.go:2199: a new session made with Set: 10 allocations per request (13 before)
+--- PASS: TestARouteThatReadsOrSetsItsSessionAllocatesWhatTheSessionRouteOfADR0056Names (0.07s)
+=== RUN   TestADenialByAPolicyCostsNoMoreThanAForbiddenFromTheHandler
+    policy_budget_test.go:82: a 403 from the handler: 3 allocations; from a policy: 3
+--- PASS: TestADenialByAPolicyCostsNoMoreThanAForbiddenFromTheHandler (0.01s)
+=== RUN   TestASessionCostsTheAllocationsADR0056Names
+    security_budget_test.go:249: a session read from its cookie: 5 allocations per request; read and changed with Set: 13
+--- PASS: TestASessionCostsTheAllocationsADR0056Names (0.03s)
+=== RUN   TestATypedJSONPOSTBehindSignedURLStillAllocatesTwice
+    signed_budget_test.go:23: signed route: 2 allocations per request
+--- PASS: TestATypedJSONPOSTBehindSignedURLStillAllocatesTwice (0.02s)
+=== RUN   TestAPanicOnARouteBehindALimiterAndIdempotencyCarriesTheCORSHeadersAndGivesBackTheSlotAndTheKey
+--- PASS: TestAPanicOnARouteBehindALimiterAndIdempotencyCarriesTheCORSHeadersAndGivesBackTheSlotAndTheKey (0.00s)
+=== RUN   TestATypedJSONPOSTBehindIdempotencyCostsWhatTheTableOfADR0003Says
+    idempotency_budget_test.go:42: no middleware, the route of ADR 0003: 2 allocations per request
+    idempotency_budget_test.go:42: idempotency, a request with no key: 2 allocations per request
+    idempotency_budget_test.go:42: idempotency, a key whose answer is kept: the request sent again, which is a replay: 22 allocations per request
+    idempotency_budget_test.go:42: idempotency, a key claimed and kept every time (the first request of each key): 22 allocations per request
+--- PASS: TestATypedJSONPOSTBehindIdempotencyCostsWhatTheTableOfADR0003Says (0.05s)
+=== RUN   TestAnyOfOfASignedURLAndATokenOnOneRouteLetsEachInAndASignedLinkWorksWithoutAToken
+--- PASS: TestAnyOfOfASignedURLAndATokenOnOneRouteLetsEachInAndASignedLinkWorksWithoutAToken (0.00s)
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewConcurrency_with_no_Limit_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewConcurrency_with_a_negative_Limit_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewConcurrency_with_a_Backlog_and_no_Limit_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewConcurrency_with_a_MaxWait_and_no_Limit_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewConcurrency_with_a_Limit_too_large_to_count_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewConcurrency_with_a_negative_Backlog_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewConcurrency_with_a_negative_MaxWait_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewConcurrency_with_NoBacklog_and_a_Backlog_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewConcurrency_with_NoBacklog_and_a_MaxWait_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewConcurrency_with_no_Name_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewConcurrency_with_a_Name_that_is_not_a_token_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewRate_with_no_limit_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewRate_with_a_period_that_is_not_whole_seconds_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewRate_with_no_period_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewRate_with_a_negative_burst_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewRate_with_a_negative_MaxKeys_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewRate_with_MaxKeys_and_a_Store_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewRate_with_a_name_that_is_not_a_token_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewRate_with_no_Name_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/two_limit.Rates_of_one_Name,_one_on_the_app_and_one_on_a_route,_are_refused_naming_both_places
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/two_limit.Concurrency_of_one_Name_on_two_routes_are_refused_naming_both_places
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewRate_with_more_than_a_request_a_nanosecond_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency.New_with_a_header_that_is_not_a_token_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency.New_with_a_negative_MaxKeyLength_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency.New_with_a_MaxKeyLength_over_1024_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency.New_with_a_TTL_under_a_second_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency.New_with_an_InFlight_over_the_TTL_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency.New_with_a_negative_MaxAnswer_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency.New_with_a_negative_MaxKeys_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency.New_with_a_negative_MaxBytes_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency.New_with_MaxKeys_and_a_Store_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency.New_with_a_MaxBytes_under_twice_MaxAnswer_is_refused_at_construction
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency_given_to_the_app_is_refused
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency_on_a_route_that_returns_a_stream_is_refused
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency_on_a_route_that_reads_an_Upload_is_refused
+=== RUN   TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewRate_with_a_bucket_that_takes_more_than_ten_years_to_refill_is_refused_at_construction
+--- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewConcurrency_with_no_Limit_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewConcurrency_with_a_negative_Limit_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewConcurrency_with_a_Backlog_and_no_Limit_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewConcurrency_with_a_MaxWait_and_no_Limit_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewConcurrency_with_a_Limit_too_large_to_count_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewConcurrency_with_a_negative_Backlog_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewConcurrency_with_a_negative_MaxWait_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewConcurrency_with_NoBacklog_and_a_Backlog_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewConcurrency_with_NoBacklog_and_a_MaxWait_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewConcurrency_with_no_Name_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewConcurrency_with_a_Name_that_is_not_a_token_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewRate_with_no_limit_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewRate_with_a_period_that_is_not_whole_seconds_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewRate_with_no_period_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewRate_with_a_negative_burst_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewRate_with_a_negative_MaxKeys_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewRate_with_MaxKeys_and_a_Store_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewRate_with_a_name_that_is_not_a_token_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewRate_with_no_Name_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/two_limit.Rates_of_one_Name,_one_on_the_app_and_one_on_a_route,_are_refused_naming_both_places (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/two_limit.Concurrency_of_one_Name_on_two_routes_are_refused_naming_both_places (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewRate_with_more_than_a_request_a_nanosecond_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency.New_with_a_header_that_is_not_a_token_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency.New_with_a_negative_MaxKeyLength_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency.New_with_a_MaxKeyLength_over_1024_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency.New_with_a_TTL_under_a_second_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency.New_with_an_InFlight_over_the_TTL_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency.New_with_a_negative_MaxAnswer_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency.New_with_a_negative_MaxKeys_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency.New_with_a_negative_MaxBytes_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency.New_with_MaxKeys_and_a_Store_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency.New_with_a_MaxBytes_under_twice_MaxAnswer_is_refused_at_construction (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency_given_to_the_app_is_refused (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency_on_a_route_that_returns_a_stream_is_refused (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/idempotency_on_a_route_that_reads_an_Upload_is_refused (0.00s)
+    --- PASS: TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageWrittenForIt/limit.NewRate_with_a_bucket_that_takes_more_than_ten_years_to_refill_is_refused_at_construction (0.00s)
+=== RUN   TestASignedURLIsAnsweredByTheHandlerBeforeItExpires
+--- PASS: TestASignedURLIsAnsweredByTheHandlerBeforeItExpires (0.00s)
+=== RUN   TestASignedURLPastItsExpiryIsA403ThatSaysWhenItExpired
+--- PASS: TestASignedURLPastItsExpiryIsA403ThatSaysWhenItExpired (0.00s)
+=== RUN   TestAChangedPartOfASignedURLIsA403AndAURLWithNoSignatureAtAllIsA401
+--- PASS: TestAChangedPartOfASignedURLIsA403AndAURLWithNoSignatureAtAllIsA401 (0.00s)
+=== RUN   TestAURLSignedForGETOpensAHEADRequestAndAPOSTSignedURLOpensOnlyAPOST
+--- PASS: TestAURLSignedForGETOpensAHEADRequestAndAPOSTSignedURLOpensOnlyAPOST (0.00s)
+=== RUN   TestARouteBehindNoSignedURLTakesNoSignatureAndASignedRouteWithRejectUnknownQueryKeysStillTakesTheTwoParameters
+--- PASS: TestARouteBehindNoSignedURLTakesNoSignatureAndASignedRouteWithRejectUnknownQueryKeysStillTakesTheTwoParameters (0.00s)
+=== RUN   TestSignedURLChecksBeforeTheInputIsDecodedSoABadInputOfAnUnsignedURLIsA401
+--- PASS: TestSignedURLChecksBeforeTheInputIsDecodedSoABadInputOfAnUnsignedURLIsA401 (0.00s)
+=== RUN   TestSignedURLOnARouterChecksEveryRouteOfIt
+--- PASS: TestSignedURLOnARouterChecksEveryRouteOfIt (0.00s)
+=== RUN   TestSignedURLOnAWebSocketHandshakeChecksTheURLToo
+--- PASS: TestSignedURLOnAWebSocketHandshakeChecksTheURLToo (0.00s)
+=== RUN   TestSignURLOfARouteNotBehindSignedURLIsRefusedBecauseASignatureNothingChecksProtectsNothing
+--- PASS: TestSignURLOfARouteNotBehindSignedURLIsRefusedBecauseASignatureNothingChecksProtectsNothing (0.00s)
+PASS

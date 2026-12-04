@@ -1,0 +1,4 @@
+=== RUN   TestAMountedRequestAllocationsAreMeasuredAndStated
+    stdhttp_test.go:351: allocations a request: GET 32, POST 1 KiB 35, GET with three flushes 39
+--- PASS: TestAMountedRequestAllocationsAreMeasuredAndStated (0.08s)
+PASS

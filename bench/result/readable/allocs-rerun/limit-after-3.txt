@@ -1,0 +1,16 @@
+=== RUN   TestATypedJSONPOSTBehindAConcurrencyWithAFreeSlotStillAllocatesTwice
+    concurrency_budget_test.go:27: a typed JSON POST behind a Concurrency, a slot free: 2 allocations per request
+--- PASS: TestATypedJSONPOSTBehindAConcurrencyWithAFreeSlotStillAllocatesTwice (0.03s)
+=== RUN   TestARequestThatWaitsInAConcurrencysBacklogCostsALogAttributeAndAChannelMore
+    concurrency_budget_test.go:142: a hold and a typed POST: 8.0 mallocs a cycle when the POST finds a free slot, 11.8 when it waits for the hold's: 3.8 more
+--- PASS: TestARequestThatWaitsInAConcurrencysBacklogCostsALogAttributeAndAChannelMore (0.08s)
+=== RUN   TestARequestRefusedByAConcurrencyCostsWhatAnErrorAnswerCosts
+    concurrency_budget_test.go:166: a typed JSON POST refused by a Concurrency: 2 allocations per request; refused by a middleware returning a ready 503: 2
+--- PASS: TestARequestRefusedByAConcurrencyCostsWhatAnErrorAnswerCosts (0.02s)
+=== RUN   TestAConcurrencyLimiterGivenToTheAppBoundsEveryRequestIncluding404
+--- PASS: TestAConcurrencyLimiterGivenToTheAppBoundsEveryRequestIncluding404 (0.00s)
+=== RUN   TestTheAPIDocumentStatesTheA503WithRetryAfterOnARouteBehindAConcurrencyLimiterAndOnNoOther
+--- PASS: TestTheAPIDocumentStatesTheA503WithRetryAfterOnARouteBehindAConcurrencyLimiterAndOnNoOther (0.00s)
+=== RUN   TestAConcurrencyLimiterOnTheAppGivesEveryOperationTheA503
+--- PASS: TestAConcurrencyLimiterOnTheAppGivesEveryOperationTheA503 (0.00s)
+PASS

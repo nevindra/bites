@@ -1,0 +1,22 @@
+{
+"date":"2026-12-05T02:37:45+07:00",
+"nilo_go_commit":"cdbb7ab",
+"nilo_go_dirty":"1 paths",
+"nilo_commit":"",
+"nilo_dirty":"0 paths",
+"go":"go version go1.27.4 linux/amd64",
+"zig":"",
+"huma":"v2.40.0",
+"fib":"v1.6.0",
+"gin-gonic/gin":"v1.12.0",
+"gofiber/fiber/v3":"v3.6.1",
+"labstack/echo/v5":"v5.4.4",
+"go-chi/chi/v5":"v5.5.0",
+"cloudwego/hertz":"v0.10.6",
+"goccy/go-json":"v0.12.0",
+"kernel":"7.0.0-30-generic",
+"cpu":"Intel Xeon Processor (Cascadelake)",
+"server_cpus":"0,1","client_cpus":"2,3",
+"tls":0,
+"rounds":1,"conns":256,"warm":"3s","dur":"10s","n1":10000,"n2":20000,"settle":"5s"
+}

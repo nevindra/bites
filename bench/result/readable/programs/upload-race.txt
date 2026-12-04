@@ -1,0 +1,142 @@
+=== RUN   TestAPNGIsUploadedAndDownloaded
+    log.go:24: level=INFO msg="bites: settings" setting=naming source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max head bytes" value=8192 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max header fields" value=100 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max body bytes" value=1048576 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="head timeout" value=10s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="body timeout" value=30s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="idle timeout" value=1m0s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="write timeout" value=30s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="tls handshake timeout" value=10s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max connections" value=471852 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="json depth" value=64 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="errors listed in a 400" value=20 source=default
+    log.go:24: level=INFO msg="bites: settings" setting=components value=*storage.Local source=custom
+    log.go:24: level=INFO msg="bites: settings" setting="component timeout" value=30s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="shutdown grace" value=25s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="health paths" value="/livez, /readyz (public)" source=default
+    log.go:24: level=INFO msg="bites: settings" setting="idle connections park" value=on source=default
+    log.go:24: level=INFO msg="bites: settings" setting="unknown query keys" value=ignored source=default
+    log.go:24: level=INFO msg="bites: settings" setting="trusted proxies" value=none source=default
+    log.go:24: level=INFO msg="bites: settings" setting=compression value=gzip source=custom
+    log.go:24: level=INFO msg="bites: settings" setting="compression min size bytes" value=1024 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload POST /files: max body bytes, derived from the Form's MaxSize, MaxFormBytes and MaxParts" value=6422528 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload POST /files: body timeout" value=49s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload POST /files: in flight" value=unlimited source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload POST /files: worst case" value="unbounded: the upload directory is on tmpfs, so a file written to it is memory, and the route has no MaxInFlight" source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload files in memory, bytes" value=33554432 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload field bytes" value=65536 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload text bytes" value=1048576 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload directory" value=/tmp source=default
+    log.go:24: level=WARN msg="bites: the upload directory is on tmpfs, so a file written there is held in memory and the limit on memory does not bound it; set Limits.UploadDir to a directory on disk" dir=/tmp
+    log.go:24: level=INFO msg="bites: listening" network=memconn addr=memconn tls=false proxy_protocol=false
+    log.go:24: level=INFO msg="bites: component checked" service=*storage.Local took=405.327µs
+    log.go:24: level=INFO msg="bites: service stopped" service=*storage.Local took=77.598µs
+--- PASS: TestAPNGIsUploadedAndDownloaded (0.02s)
+=== RUN   TestAFileThatIsNotAnImageIsA400NamingTheField
+    log.go:24: level=INFO msg="bites: settings" setting=naming source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max head bytes" value=8192 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max header fields" value=100 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max body bytes" value=1048576 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="head timeout" value=10s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="body timeout" value=30s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="idle timeout" value=1m0s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="write timeout" value=30s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="tls handshake timeout" value=10s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max connections" value=471852 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="json depth" value=64 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="errors listed in a 400" value=20 source=default
+    log.go:24: level=INFO msg="bites: settings" setting=components value=*storage.Local source=custom
+    log.go:24: level=INFO msg="bites: settings" setting="component timeout" value=30s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="shutdown grace" value=25s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="health paths" value="/livez, /readyz (public)" source=default
+    log.go:24: level=INFO msg="bites: settings" setting="idle connections park" value=on source=default
+    log.go:24: level=INFO msg="bites: settings" setting="unknown query keys" value=ignored source=default
+    log.go:24: level=INFO msg="bites: settings" setting="trusted proxies" value=none source=default
+    log.go:24: level=INFO msg="bites: settings" setting=compression value=gzip source=custom
+    log.go:24: level=INFO msg="bites: settings" setting="compression min size bytes" value=1024 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload POST /files: max body bytes, derived from the Form's MaxSize, MaxFormBytes and MaxParts" value=6422528 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload POST /files: body timeout" value=49s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload POST /files: in flight" value=unlimited source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload POST /files: worst case" value="unbounded: the upload directory is on tmpfs, so a file written to it is memory, and the route has no MaxInFlight" source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload files in memory, bytes" value=33554432 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload field bytes" value=65536 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload text bytes" value=1048576 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload directory" value=/tmp source=default
+    log.go:24: level=WARN msg="bites: the upload directory is on tmpfs, so a file written there is held in memory and the limit on memory does not bound it; set Limits.UploadDir to a directory on disk" dir=/tmp
+    log.go:24: level=INFO msg="bites: listening" network=memconn addr=memconn tls=false proxy_protocol=false
+    log.go:24: level=INFO msg="bites: component checked" service=*storage.Local took=243.77µs
+    log.go:24: level=INFO msg="bites: service stopped" service=*storage.Local took=55.158µs
+--- PASS: TestAFileThatIsNotAnImageIsA400NamingTheField (0.01s)
+=== RUN   TestARequestWithoutTheTokenIsA401
+    log.go:24: level=INFO msg="bites: settings" setting=naming source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max head bytes" value=8192 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max header fields" value=100 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max body bytes" value=1048576 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="head timeout" value=10s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="body timeout" value=30s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="idle timeout" value=1m0s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="write timeout" value=30s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="tls handshake timeout" value=10s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max connections" value=471852 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="json depth" value=64 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="errors listed in a 400" value=20 source=default
+    log.go:24: level=INFO msg="bites: settings" setting=components value=*storage.Local source=custom
+    log.go:24: level=INFO msg="bites: settings" setting="component timeout" value=30s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="shutdown grace" value=25s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="health paths" value="/livez, /readyz (public)" source=default
+    log.go:24: level=INFO msg="bites: settings" setting="idle connections park" value=on source=default
+    log.go:24: level=INFO msg="bites: settings" setting="unknown query keys" value=ignored source=default
+    log.go:24: level=INFO msg="bites: settings" setting="trusted proxies" value=none source=default
+    log.go:24: level=INFO msg="bites: settings" setting=compression value=gzip source=custom
+    log.go:24: level=INFO msg="bites: settings" setting="compression min size bytes" value=1024 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload POST /files: max body bytes, derived from the Form's MaxSize, MaxFormBytes and MaxParts" value=6422528 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload POST /files: body timeout" value=49s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload POST /files: in flight" value=unlimited source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload POST /files: worst case" value="unbounded: the upload directory is on tmpfs, so a file written to it is memory, and the route has no MaxInFlight" source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload files in memory, bytes" value=33554432 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload field bytes" value=65536 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload text bytes" value=1048576 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload directory" value=/tmp source=default
+    log.go:24: level=WARN msg="bites: the upload directory is on tmpfs, so a file written there is held in memory and the limit on memory does not bound it; set Limits.UploadDir to a directory on disk" dir=/tmp
+    log.go:24: level=INFO msg="bites: listening" network=memconn addr=memconn tls=false proxy_protocol=false
+    log.go:24: level=INFO msg="bites: component checked" service=*storage.Local took=248.257µs
+    log.go:24: level=INFO msg="bites: service stopped" service=*storage.Local took=92.175µs
+--- PASS: TestARequestWithoutTheTokenIsA401 (0.02s)
+=== RUN   TestASignedLinkDownloadsWithoutATokenAndAnAlteredOneIsA403
+    log.go:24: level=INFO msg="bites: settings" setting=naming source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max head bytes" value=8192 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max header fields" value=100 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max body bytes" value=1048576 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="head timeout" value=10s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="body timeout" value=30s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="idle timeout" value=1m0s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="write timeout" value=30s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="tls handshake timeout" value=10s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="max connections" value=471852 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="json depth" value=64 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="errors listed in a 400" value=20 source=default
+    log.go:24: level=INFO msg="bites: settings" setting=components value=*storage.Local source=custom
+    log.go:24: level=INFO msg="bites: settings" setting="component timeout" value=30s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="shutdown grace" value=25s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="health paths" value="/livez, /readyz (public)" source=default
+    log.go:24: level=INFO msg="bites: settings" setting="idle connections park" value=on source=default
+    log.go:24: level=INFO msg="bites: settings" setting="unknown query keys" value=ignored source=default
+    log.go:24: level=INFO msg="bites: settings" setting="trusted proxies" value=none source=default
+    log.go:24: level=INFO msg="bites: settings" setting=compression value=gzip source=custom
+    log.go:24: level=INFO msg="bites: settings" setting="compression min size bytes" value=1024 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload POST /files: max body bytes, derived from the Form's MaxSize, MaxFormBytes and MaxParts" value=6422528 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload POST /files: body timeout" value=49s source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload POST /files: in flight" value=unlimited source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload POST /files: worst case" value="unbounded: the upload directory is on tmpfs, so a file written to it is memory, and the route has no MaxInFlight" source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload files in memory, bytes" value=33554432 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload field bytes" value=65536 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload text bytes" value=1048576 source=default
+    log.go:24: level=INFO msg="bites: settings" setting="upload directory" value=/tmp source=default
+    log.go:24: level=WARN msg="bites: the upload directory is on tmpfs, so a file written there is held in memory and the limit on memory does not bound it; set Limits.UploadDir to a directory on disk" dir=/tmp
+    log.go:24: level=INFO msg="bites: listening" network=memconn addr=memconn tls=false proxy_protocol=false
+    log.go:24: level=INFO msg="bites: component checked" service=*storage.Local took=221.826µs
+    log.go:24: level=INFO msg="bites: service stopped" service=*storage.Local took=52.234µs
+--- PASS: TestASignedLinkDownloadsWithoutATokenAndAnAlteredOneIsA403 (0.02s)
+PASS
+ok  	github.com/nevindra/bites/docs/research/api-redesign/zz_scratch_upload	1.106s
