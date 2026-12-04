@@ -1,0 +1,7 @@
+# go build output of the study programs
+/sonnet/*/hello
+/sonnet/*/crud
+/sonnet/*/auth
+/sonnet/*/upload
+/sonnet/*/realtime
+/sonnet/*/jobs
