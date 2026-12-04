@@ -21,7 +21,7 @@ type out struct {
 	Text string `json:"text"`
 }
 
-func startEcho(t *testing.T, closed chan bites.CloseInfo) (*bitetest.Server, *bitetest.Clock) {
+func startEcho(t *testing.T, closed chan bites.CloseInfo) (*bitetest.Client, *bitetest.Clock) {
 	t.Helper()
 	clk := bitetest.NewClock()
 	app := bites.New(bites.Options{Clock: clk})
@@ -36,12 +36,12 @@ func startEcho(t *testing.T, closed chan bites.CloseInfo) (*bitetest.Server, *bi
 			},
 		}, nil
 	})
-	return bitetest.Start(t, app), clk
+	return bitetest.New(t, app), clk
 }
 
 func TestAWebSocketClientSendsTextAndJSONAndReadsTheEchoAsTextAndJSON(t *testing.T) {
 	srv, _ := startEcho(t, nil)
-	w := srv.DialWS(bitetest.WSRequest{Target: "/rooms/7"})
+	w := srv.Dial("/rooms/7")
 	if w.Response.Status != 101 || w.Response.Get("upgrade") != "websocket" {
 		t.Fatalf("handshake answer %d %v", w.Response.Status, w.Response.Header)
 	}
@@ -49,17 +49,15 @@ func TestAWebSocketClientSendsTextAndJSONAndReadsTheEchoAsTextAndJSON(t *testing
 	if got := w.ReadText(); got != `{"text":"hello"}` {
 		t.Fatalf("got %q", got)
 	}
-	w.SendJSON(map[string]string{"text": "again"})
-	var o out
-	w.ReadJSON(&o)
-	if o.Text != "again" {
+	w.Send(map[string]string{"text": "again"})
+	if o := bitetest.Read[out](w); o.Text != "again" {
 		t.Fatalf("got %+v", o)
 	}
 }
 
 func TestAMessageSentInFragmentsIsOneMessageToTheServer(t *testing.T) {
 	srv, _ := startEcho(t, nil)
-	w := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1"})
+	w := srv.Dial("/rooms/1")
 	w.SendFragments(`{"te`, `xt":"in `, `parts"}`)
 	if got := w.ReadText(); got != `{"text":"in parts"}` {
 		t.Fatalf("got %q", got)
@@ -69,7 +67,7 @@ func TestAMessageSentInFragmentsIsOneMessageToTheServer(t *testing.T) {
 func TestACloseWithAStatusIsAnsweredWithTheSameStatusAndThenTheConnectionEnds(t *testing.T) {
 	closed := make(chan bites.CloseInfo, 1)
 	srv, _ := startEcho(t, closed)
-	w := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1"})
+	w := srv.Dial("/rooms/1")
 	w.Close(3001, "bye")
 	w.ExpectClose(3001)
 	w.ExpectEOF()
@@ -88,7 +86,7 @@ func TestACloseWithAStatusIsAnsweredWithTheSameStatusAndThenTheConnectionEnds(t 
 
 func TestAClientAnswersPingsUnlessToldNotToAndTheServerClosesAtTheSecondMissedPong(t *testing.T) {
 	srv, clk := startEcho(t, nil)
-	alive := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1"})
+	alive := srv.Dial("/rooms/1")
 	for range 5 {
 		clk.Advance(30 * time.Second)
 		alive.ReadPing()
@@ -97,7 +95,8 @@ func TestAClientAnswersPingsUnlessToldNotToAndTheServerClosesAtTheSecondMissedPo
 		alive.ReadText()
 	}
 
-	dead := srv.DialWS(bitetest.WSRequest{Target: "/rooms/2", NoAutoPong: true})
+	dead := srv.Dial("/rooms/2")
+	dead.NoAutoPong()
 	for range 2 {
 		clk.Advance(30 * time.Second)
 		dead.ReadPing()
@@ -108,20 +107,20 @@ func TestAClientAnswersPingsUnlessToldNotToAndTheServerClosesAtTheSecondMissedPo
 
 func TestAPingFromTheClientIsAnsweredWithAPongOfTheSamePayload(t *testing.T) {
 	srv, _ := startEcho(t, nil)
-	w := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1"})
+	w := srv.Dial("/rooms/1")
 	w.Ping("hello")
-	if m := w.Read(); m.Kind != bitetest.Pong || m.Text() != "hello" {
+	if m, err := w.TryRead(0); err != nil || m.Kind != bitetest.Pong || m.Text() != "hello" {
 		t.Fatalf("got a %s %q", m.Kind, m.Data)
 	}
 }
 
 func TestARefusedHandshakeComesBackAsTheHTTPAnswerWithNoClient(t *testing.T) {
 	srv, _ := startEcho(t, nil)
-	w, resp := srv.TryDialWS(bitetest.WSRequest{Target: "/rooms/abc"})
+	w, resp := srv.TryDial("/rooms/abc")
 	if w != nil || resp.Status != 400 {
 		t.Fatalf("got a client %v and %d %s", w != nil, resp.Status, resp.Body)
 	}
-	w, resp = srv.TryDialWS(bitetest.WSRequest{Target: "/nowhere"})
+	w, resp = srv.TryDial("/nowhere")
 	if w != nil || resp.Status != 404 {
 		t.Fatalf("got a client %v and %d", w != nil, resp.Status)
 	}
@@ -130,7 +129,7 @@ func TestARefusedHandshakeComesBackAsTheHTTPAnswerWithNoClient(t *testing.T) {
 func TestBinaryMessagesAndTheLeaveOfAClientWithoutACloseAreSentAndSeen(t *testing.T) {
 	closed := make(chan bites.CloseInfo, 1)
 	srv, _ := startEcho(t, closed)
-	w := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1"})
+	w := srv.Dial("/rooms/1")
 	w.SendBinary([]byte{1, 2, 3}) // a JSON route closes a binary message with 1003
 	w.ExpectClose(1003)
 	w.Leave()
@@ -143,24 +142,22 @@ func TestBinaryMessagesAndTheLeaveOfAClientWithoutACloseAreSentAndSeen(t *testin
 
 type camelMsg struct{ ItemName string }
 
-func TestSendJSONWritesTheRoutesOwnTypeUnderTheAppsNamingPolicy(t *testing.T) {
+func TestSendWritesTheRoutesOwnTypeUnderTheAppsNamingPolicy(t *testing.T) {
 	for name, opts := range map[string][]func(*bites.Options){"SnakeCase": nil, "CamelCase": {func(o *bites.Options) { o.Naming = bites.CamelCase }}} {
 		app := bites.New(optionsOf(append([]func(*bites.Options){func(o *bites.Options) { o.Clock = bitetest.NewClock() }}, opts...)...))
 
 		app.Public().WebSocket("/echo", func(_ context.Context, _ struct{}, s *bites.Socket[camelMsg]) (bites.Inbox[camelMsg], error) {
 			return bites.Inbox[camelMsg]{OnMessage: func(_ context.Context, m camelMsg) error { return s.Send(m) }}, nil
 		})
-		w := bitetest.Start(t, app).DialWS(bitetest.WSRequest{Target: "/echo"})
-		w.SendJSON(camelMsg{ItemName: "lamp"})
-		var got camelMsg
-		w.ReadJSON(&got)
-		if got.ItemName != "lamp" {
+		w := bitetest.New(t, app).Dial("/echo")
+		w.Send(camelMsg{ItemName: "lamp"})
+		if got := bitetest.Read[camelMsg](w); got.ItemName != "lamp" {
 			t.Errorf("%s: echoed %+v", name, got)
 		}
 	}
 }
 
-func TestQuietPassesForASocketTheTopicDidNotReachAndFailsNamingAMessageThatArrived(t *testing.T) {
+func TestExpectNothingPassesForASocketTheTopicDidNotReachAndFailsNamingAMessageThatArrived(t *testing.T) {
 	members := realtime.NewTopics[out]("t.", realtime.NewLocalBroker(), realtime.TopicsOptions[out]{})
 	f := &fakeTB{TB: t}
 	app := bites.New()
@@ -171,82 +168,70 @@ func TestQuietPassesForASocketTheTopicDidNotReachAndFailsNamingAMessageThatArriv
 		}
 		return bites.Inbox[msg]{}, nil
 	})
-	srv := bitetest.Start(f, app)
-	member := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1"})
-	outsider := srv.DialWS(bitetest.WSRequest{Target: "/rooms/2"})
+	srv := bitetest.New(f, app)
+	member := srv.Dial("/rooms/1")
+	outsider := srv.Dial("/rooms/2")
 	for members.Len("k") != 1 {
 		time.Sleep(time.Millisecond)
 	}
 	start := time.Now()
 	members.Publish("k", out{Text: "private"})
-	outsider.Quiet()
+	outsider.ExpectNothing()
 	if f.failed {
-		t.Fatalf("Quiet failed for a socket that was sent nothing: %s", f.msg)
+		t.Fatalf("ExpectNothing failed for a socket that was sent nothing: %s", f.msg)
 	}
 	if d := time.Since(start); d > time.Second {
-		t.Fatalf("Quiet took %v: it waited a real interval", d)
+		t.Fatalf("ExpectNothing took %v: it waited a real interval", d)
 	}
-	f.run(func(testing.TB) { member.Quiet() })
-	if !f.failed || !strings.Contains(f.msg, `the server sent a text message, want nothing: "{\"text\":\"private\"}"`) {
-		t.Fatalf("Quiet on a socket with an unread message: failed %v, %q", f.failed, f.msg)
-	}
-}
-
-func TestPendingReturnsTheDataMessagesQueuedInOrderAndRemovesThemFromWhatIsLeftToRead(t *testing.T) {
-	all := realtime.NewTopics[out]("t.", realtime.NewLocalBroker(), realtime.TopicsOptions[out]{})
-	app := bites.New()
-
-	app.Public().WebSocket("/rooms/{id}", func(_ context.Context, _ in, s *bites.Socket[out]) (bites.Inbox[msg], error) {
-		all.Subscribe("k", s)
-		return bites.Inbox[msg]{}, nil
-	})
-	srv := bitetest.Start(t, app)
-	w := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1"})
-	for all.Len("k") != 1 {
-		time.Sleep(time.Millisecond)
-	}
-	if got := w.Pending(); got != nil {
-		t.Fatalf("Pending with nothing queued returned %v, want nil", got)
-	}
-	all.Publish("k", out{Text: "one"})
-	all.Publish("k", out{Text: "two"})
-	got := w.Pending()
-	if len(got) != 2 || got[0].Text() != `{"text":"one"}` || got[1].Text() != `{"text":"two"}` {
-		t.Fatalf("Pending returned %v, want both messages in the order sent", got)
-	}
-	var m out
-	if err := got[1].JSON(&m); err != nil || m.Text != "two" {
-		t.Fatalf("a Message from Pending decoded as %+v, %v", m, err)
-	}
-	w.Quiet() // they were removed: nothing is left to read
-	all.Publish("k", out{Text: "three"})
-	w.ReadJSON(&m)
-	if m.Text != "three" {
-		t.Fatalf("the next read was %q, want three", m.Text)
+	f.run(func(testing.TB) { member.ExpectNothing() })
+	if !f.failed || !strings.Contains(f.msg, `the server sent a text frame, want nothing: "{\"text\":\"private\"}"`) {
+		t.Fatalf("ExpectNothing on a socket with an unread message: failed %v, %q", f.failed, f.msg)
 	}
 }
 
-func TestPendingReturnsAClosePastTheDataBeforeItAsTheLastMessage(t *testing.T) {
+func TestExpectNothingNamesAClosePastTheDataBeforeIt(t *testing.T) {
 	sockets := make(chan *bites.Socket[out], 1)
+	f := &fakeTB{TB: t}
 	app := bites.New()
 
 	app.Public().WebSocket("/rooms/{id}", func(_ context.Context, _ in, s *bites.Socket[out]) (bites.Inbox[msg], error) {
 		sockets <- s
 		return bites.Inbox[msg]{}, nil
 	})
-	w := bitetest.Start(t, app).DialWS(bitetest.WSRequest{Target: "/rooms/1"})
+	w := bitetest.New(f, app).Dial("/rooms/1")
 	s := <-sockets
-	if err := s.Send(out{Text: "last"}); err != nil {
-		t.Fatal(err)
-	}
 	s.Close(4000, "done")
-	got := w.Pending()
-	if len(got) != 2 || got[0].Kind != bitetest.Text || got[1].Kind != bitetest.Close || got[1].Code != 4000 || got[1].Reason != "done" {
-		t.Fatalf("Pending returned %+v, want the data message and then the Close 4000 done", got)
+	f.run(func(testing.TB) { w.ExpectNothing() })
+	if !f.failed || !strings.Contains(f.msg, `the server sent a Close (4000 "done"), want nothing`) {
+		t.Fatalf("ExpectNothing on a socket the server closed: failed %v, %q", f.failed, f.msg)
 	}
 }
 
-func TestQuietPassesTooEarlyForAFrameAnAsyncBrokerHasNotDeliveredAndAReadOfTheExpectedFrameFixesIt(t *testing.T) {
+func TestExpectNothingConsumesTheFramesItFailedOnSoTheNextReadStartsAfterThem(t *testing.T) {
+	all := realtime.NewTopics[out]("t.", realtime.NewLocalBroker(), realtime.TopicsOptions[out]{})
+	f := &fakeTB{TB: t}
+	app := bites.New()
+
+	app.Public().WebSocket("/rooms/{id}", func(_ context.Context, _ in, s *bites.Socket[out]) (bites.Inbox[msg], error) {
+		all.Subscribe("k", s)
+		return bites.Inbox[msg]{}, nil
+	})
+	w := bitetest.New(f, app).Dial("/rooms/1")
+	for all.Len("k") != 1 {
+		time.Sleep(time.Millisecond)
+	}
+	all.Publish("k", out{Text: "one"})
+	f.run(func(testing.TB) { w.ExpectNothing() })
+	if !f.failed {
+		t.Fatal("ExpectNothing did not fail for a frame that arrived")
+	}
+	all.Publish("k", out{Text: "two"})
+	if m := bitetest.Read[out](w); m.Text != "two" {
+		t.Fatalf("the next read was %q, want two", m.Text)
+	}
+}
+
+func TestExpectNothingPassesTooEarlyForAFrameAnAsyncBrokerHasNotDeliveredAndAReadOfTheExpectedFrameFixesIt(t *testing.T) {
 	gate := make(chan struct{})
 	bus := &gatedBroker{Broker: bitetest.NewBroker(), gate: gate}
 	bus.Async()
@@ -257,23 +242,19 @@ func TestQuietPassesTooEarlyForAFrameAnAsyncBrokerHasNotDeliveredAndAReadOfTheEx
 		topic.Subscribe("1", s)
 		return bites.Inbox[msg]{}, nil
 	})
-	w := bitetest.Start(t, app).DialWS(bitetest.WSRequest{Target: "/rooms/1"})
+	w := bitetest.New(t, app).Dial("/rooms/1")
 	for topic.Len("1") != 1 {
 		time.Sleep(time.Millisecond)
 	}
 	if err := topic.Publish("1", out{Text: "late"}); err != nil {
 		t.Fatal(err)
 	}
-	w.Quiet() // passes: the broker has not handed the frame to the Topic, so the server has queued nothing
+	w.ExpectNothing() // passes: the broker has not handed the frame to the Topic, so the server has queued nothing
 	close(gate)
-	var m out
-	w.ReadJSON(&m) // the fix: read the frame the test expects, and assert absence only after it
-	if m.Text != "late" {
-		t.Fatalf("read %q, want the frame Quiet passed too early for", m.Text)
+	if m := bitetest.Read[out](w); m.Text != "late" { // the fix: read the frame the test expects, and assert absence only after it
+		t.Fatalf("read %q, want the frame ExpectNothing passed too early for", m.Text)
 	}
-	if got := w.Pending(); got != nil {
-		t.Fatalf("Pending after the frame returned %v, want nil", got)
-	}
+	w.ExpectNothing()
 }
 
 // gatedBroker holds each delivery until gate is closed, so a test chooses when the broker's
@@ -323,10 +304,9 @@ func TestAWebSocketMessageReadsIntoATaggedUnionWithTheAppsCodecWhateverVariantAr
 			return s.Send(out)
 		}}, nil
 	})
-	w := bitetest.Start(t, app).DialWS(bitetest.WSRequest{Target: "/ws"})
-	w.SendJSON(clientFrame{Join: bites.Some(joinMsg{RoomID: 7})})
-	var f serverFrame
-	w.ReadJSON(&f)
+	w := bitetest.New(t, app).Dial("/ws")
+	w.Send(clientFrame{Join: bites.Some(joinMsg{RoomID: 7})})
+	f := bitetest.Read[serverFrame](w)
 	if j, ok := f.Joined.Get(); !ok || j.RoomID != 7 {
 		t.Errorf("joined: %+v", f)
 	}
@@ -334,14 +314,12 @@ func TestAWebSocketMessageReadsIntoATaggedUnionWithTheAppsCodecWhateverVariantAr
 		t.Errorf("the other variant is set: %+v", f)
 	}
 	w.SendText(`{"type":"join","room_id":0}`)
-	var g serverFrame
-	w.ReadJSON(&g)
+	g := bitetest.Read[serverFrame](w)
 	if l, ok := g.Left.Get(); !ok || l.RoomID != 9 {
 		t.Errorf("left: %+v", g)
 	}
 	w.SendText(`{"type":"join","room_id":3}`)
-	var m map[string]any
-	w.ReadJSON(&m)
+	m := bitetest.Read[map[string]any](w)
 	if m["type"] != "joined" || m["room_id"] != float64(3) {
 		t.Errorf("map: %v", m)
 	}

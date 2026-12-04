@@ -106,7 +106,7 @@ func appCtx(t *testing.T) (context.Context, *bitetest.Clock) {
 	app := bites.New(bites.Options{Clock: clk})
 
 	app.Manage(bites.Service{Name: "clock", Start: func(c context.Context) error { got <- c; return nil }})
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	select {
 	case c := <-got:
 		return c, clk
@@ -474,7 +474,7 @@ func TestARevokedOwnerIsSignedOutOnTheNextRequestThroughBites(t *testing.T) {
 		}
 		return in.S.Value.UserID, nil
 	})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	login := func(user string) string {
 		sc := srv.Do(bitetest.Request{Method: "POST", Target: "/login/" + user}).Get("set-cookie")
 		return strings.SplitN(sc, ";", 2)[0]

@@ -16,14 +16,14 @@ import (
 )
 
 // limited serves GET /users/{id} behind register's limiter, on a clock the test moves.
-func limited(t *testing.T, register func(app *bites.App), opts ...func(*bites.Options)) (*bitetest.Server, *bitetest.Clock) {
+func limited(t *testing.T, register func(app *bites.App), opts ...func(*bites.Options)) (*bitetest.Client, *bitetest.Clock) {
 	t.Helper()
 	clk := bitetest.NewClock()
 	app := bites.New(optionsOf(append([]func(*bites.Options){func(o *bites.Options) { o.Clock = clk }, func(o *bites.Options) { o.Logger = slog.New(slog.NewTextHandler(io.Discard, nil)) }}, opts...)...))
 
 	register(app)
 	app.Public().Get("/users/{id}", getUser)
-	return bitetest.Start(t, app), clk
+	return bitetest.New(t, app), clk
 }
 
 func perMinute(n int) limit.RateOptions {
@@ -125,7 +125,7 @@ func TestALimitPerUserIsAllowCalledByTheProviderThatKnowsTheUser(t *testing.T) {
 		})
 		app.Public().Get("/account", func(_ context.Context, in struct{ A Account }) (Account, error) { return in.A, nil })
 	})
-	as := func(user string) bitetest.Response {
+	as := func(user string) *bitetest.Response {
 		return srv.Do(bitetest.Request{Method: "GET", Target: "/account", Header: map[string][]string{"X-User": {user}}})
 	}
 	if r := as("ada"); r.Status != 200 {
@@ -149,7 +149,7 @@ func TestAHandlerLimitsByAKeyFromTheBodyWithAllowOnTheAppsClock(t *testing.T) {
 			return bites.NoContent{}, perEmail.Allow(ctx, in.Body.Email)
 		})
 	})
-	as := func(email string) bitetest.Response {
+	as := func(email string) *bitetest.Response {
 		return srv.Do(bitetest.Request{Method: "POST", Target: "/sign-in", Header: map[string][]string{"Content-Type": {"application/json"}}, Body: []byte(`{"email":"` + email + `"}`)})
 	}
 	if r := as("ada@example.com"); r.Status != 204 {

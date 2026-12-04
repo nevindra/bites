@@ -426,7 +426,7 @@ func TestARevokedOwnerIsSignedOutOnTheNextRequestThroughBites(t *testing.T) {
 		}
 		return in.S.Value.UserID, nil
 	})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	login := func(user string) string {
 		sc := srv.Do(bitetest.Request{Method: "POST", Target: "/login/" + user}).Get("set-cookie")
 		return strings.SplitN(sc, ";", 2)[0]
@@ -472,7 +472,7 @@ func appCtx(t *testing.T) (context.Context, *bitetest.Clock) {
 	app := bites.New(bites.Options{Clock: clk})
 
 	app.Manage(bites.Service{Name: "clock", Start: func(c context.Context) error { got <- c; return nil }})
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	select {
 	case c := <-got:
 		return c, clk
@@ -514,7 +514,7 @@ func TestTheServiceSweepsOnTheAppClock(t *testing.T) {
 	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 
 	app.Manage(st.Service())
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	// Expired for the app's clock after two minutes, live for the database's for years.
 	if err := st.Save(ctx, "a", []byte("x"), clk.Now().Add(90*time.Second)); err != nil {
 		t.Fatal(err)
@@ -687,7 +687,7 @@ func TestAPasswordChangeEndsTheSessionsOnlyWhenItsTransactionCommitsAndTheCaller
 		}
 		return in.S.Value.UserID, nil
 	})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	login := func() string {
 		sc := srv.Do(bitetest.Request{Method: "POST", Target: "/login/ana"}).Get("set-cookie")
 		return strings.SplitN(sc, ";", 2)[0]

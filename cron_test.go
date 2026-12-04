@@ -50,7 +50,7 @@ func startCron(t *testing.T, start time.Time, spec string, loc *time.Location, f
 	app := bites.New(bites.Options{Clock: clk, Logger: log})
 
 	app.Manage(bites.Cron("job", "CRON_TZ="+loc.String()+" "+spec, fn))
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	return clk, lb, app
 }
 
@@ -158,7 +158,7 @@ func TestACronJobAtARepeatedTimeRunsOnceAndAnHourlyOneRunsTwice(t *testing.T) {
 
 	app.Manage(bites.Cron("daily", "CRON_TZ=America/New_York 30 1 * * *", func(context.Context) error { daily.Add(1); return nil }))
 	app.Manage(bites.Cron("hourly", "CRON_TZ=America/New_York 30 * * * *", func(context.Context) error { hourly.Add(1); return nil }))
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	for u := start.Add(30 * time.Minute); !u.After(time.Date(2026, 11, 1, 8, 30, 0, 0, time.UTC)); u = u.Add(time.Hour) {
 		cronAdvanceTo(t, clk, u)
 		time.Sleep(10 * time.Millisecond) // let the runs end before the clock moves on
@@ -312,7 +312,7 @@ func TestAShutdownWhileACronRunIsGoingCancelsItsContextAndWaitsForItToReturn(t *
 		close(returned)
 		return ctx.Err()
 	}))
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	_ = srv
 	cronAdvanceTo(t, clk, start.Add(time.Minute))
 	svcWithin(t, "the run to start", func() { <-entered })
@@ -362,7 +362,7 @@ func TestACronTimerOfAnEarlierArmingThatArrivesLateIsIgnoredAndArmsAndLogsNothin
 	app := bites.New(bites.Options{Clock: clk, Logger: log})
 
 	app.Manage(bites.Cron("job", "CRON_TZ=UTC "+"* * * * *", func(context.Context) error { runs.Add(1); return nil }))
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	svcEventually(t, "the timer", func() bool { return len(clk.timers()) == 1 })
 	clk.Advance(time.Minute) // 00:01 runs, and the job arms the timer for 00:02
 	svcEventually(t, "the run at 00:01", func() bool { return runs.Load() == 1 })
@@ -390,7 +390,7 @@ func TestACronTimerCallbackThatWasAlreadyStartedWhenTheServiceStoppedStartsNoRun
 	app := bites.New(bites.Options{Clock: clk})
 
 	app.Manage(bites.Cron("job", "CRON_TZ=UTC "+"* * * * *", func(context.Context) error { runs.Add(1); return nil }))
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	svcEventually(t, "the timer", func() bool { return len(clk.timers()) == 1 })
 	if err := bites.ShutdownForTest(app, shutdownCtx(t)); err != nil {
 		t.Fatalf("Shutdown: %v", err)

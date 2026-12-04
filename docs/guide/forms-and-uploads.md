@@ -154,7 +154,7 @@ Route it with no `MaxBody` at all: `app.Public().Post("/listings", create(save))
 - **The whole body is read before the handler.** A route that wants to refuse after the first field (a quota on the owner named in field one) pays for the whole body, where an `Upload` could stop at once.
 - **A `FormFile` says what the client sent and what the file is.** `FileName` and `DeclaredType` are data the client sent, as for a `Part`; `ContentType` is the type the framework found in the file's own bytes, the one to trust; `Size` is the bytes received; and `Ext()` is the extension of `ContentType`, with its dot (`.png`), the one to give a file stored under a name of your choosing.
 
-Test it without building the body by hand: `srv.Do(bitetest.Request{Method: "POST", Target: "/listings", Form: listingForm{Title: "Flat"}, Files: []bitetest.File{{Field: "cover", FileName: "c.png", Content: png}}})` writes the text members under the form's names and the files as parts ([Testing](./testing.md)).
+Test it without building the body by hand: `c.PostForm("/listings", bitetest.Form{"title": "Flat", "cover": bitetest.File("c.png", png)})` writes the text fields under the names given and the files as parts ([Testing](./testing.md)).
 
 ## Checking what a file is
 

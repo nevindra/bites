@@ -193,7 +193,7 @@ func TestOneWithNoRowIsErrNotFoundAndAnswers404WithoutTheSQL(t *testing.T) {
 	}) (User, error) {
 		return findUser.One(ctx, db, in.ID)
 	})
-	r := bitetest.Start(t, app).Do(bitetest.Request{Method: "GET", Target: "/users/12345"})
+	r := bitetest.New(t, app).Do(bitetest.Request{Method: "GET", Target: "/users/12345"})
 	if r.Status != 404 || !strings.Contains(r.Text(), `"detail":"not found"`) || strings.Contains(r.Text(), "SELECT") {
 		t.Fatalf("answer %d %s; want a 404 problem+json without the SQL", r.Status, r.Text())
 	}
@@ -453,7 +453,7 @@ func newWriteApp(db DB) *bites.App {
 func TestADuplicateIsA409AndAMissingReferredRowA422CarryingTheConstraintAndColumnsAndNoValues(t *testing.T) {
 	t.Parallel()
 	db := begin(t)
-	srv := bitetest.Start(t, newWriteApp(db))
+	srv := bitetest.New(t, newWriteApp(db))
 	if r := srv.Do(bitetest.Request{Method: "POST", Target: "/api/users", JSON: User{Email: "dup@secret.example", Name: "A"}}); r.Status != 201 {
 		t.Fatalf("first insert: %d %s", r.Status, r.Text())
 	}
@@ -631,7 +631,7 @@ func TestASerializationFailureAndALockNotAvailableAreErrContentionAnswering503Wi
 		_, err := serializeErr.Exec(ctx, pool)
 		return bites.NoContent{}, err
 	})
-	r := bitetest.Start(t, app).Do(bitetest.Request{Method: "POST", Target: "/busy"})
+	r := bitetest.New(t, app).Do(bitetest.Request{Method: "POST", Target: "/busy"})
 	if r.Status != 503 || r.Get("retry-after") != "1" {
 		t.Fatalf("answer %d retry-after %q; want 503 with Retry-After 1", r.Status, r.Get("retry-after"))
 	}
@@ -705,7 +705,7 @@ func TestATamperedCursorIsA400AndNeverA500(t *testing.T) {
 	}) (FeedPage[OrderRow], error) {
 		return ordersOf.Fetch(ctx, db, in.After, in.Limit, in.ID)
 	})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	base := "/users/" + strconv.FormatInt(u.ID, 10) + "/orders?limit=1"
 	var first FeedPage[OrderRow]
 	r := srv.Do(bitetest.Request{Method: "GET", Target: base})

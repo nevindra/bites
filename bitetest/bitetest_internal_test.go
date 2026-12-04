@@ -20,7 +20,7 @@ func TestTheCleanupStartRegistersLetsTheAppGoOnceItHasRun(t *testing.T) {
 
 		app.Public().Get("/x", func(context.Context, struct{}) (struct{}, error) { return struct{}{}, nil })
 		runtime.AddCleanup(app, func(ch chan struct{}) { close(ch) }, freed)
-		srv := Start(rec, app)
+		srv := New(rec, app)
 		if r := srv.Do(Request{Method: "GET", Target: "/x"}); r.Status != 200 {
 			t.Fatalf("%d", r.Status)
 		}
@@ -45,7 +45,7 @@ func TestCloseCalledByTheTestAndAgainByTheCleanupStopsTheServerOnce(t *testing.T
 	app := bites.New(bites.Options{Clock: NewClock()})
 
 	app.Public().Get("/x", func(context.Context, struct{}) (struct{}, error) { return struct{}{}, nil })
-	srv := Start(rec, app)
+	srv := New(rec, app)
 	srv.Close()
 	srv.Close()
 	rec.finish()

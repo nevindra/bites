@@ -37,13 +37,13 @@ func rows(n int) []Row {
 	return out
 }
 
-func startGzip(t *testing.T, g *bites.Compression, register func(a *bites.App)) *bitetest.Server {
+func startGzip(t *testing.T, g *bites.Compression, register func(a *bites.App)) *bitetest.Client {
 	t.Helper()
 	opts := bites.Options{Logger: quietLog(), Compression: g}
 	app := bites.New(opts)
 
 	register(app)
-	return bitetest.Start(t, app)
+	return bitetest.New(t, app)
 }
 
 func sized(a *bites.App) {
@@ -67,7 +67,7 @@ func ungzip(t *testing.T, b []byte) []byte {
 	return out
 }
 
-func varyHas(r bitetest.Response, want string) bool {
+func varyHas(r *bitetest.Response, want string) bool {
 	for _, v := range r.Header["vary"] {
 		for _, p := range strings.Split(v, ",") {
 			if strings.EqualFold(strings.TrimSpace(p), want) {
@@ -125,10 +125,10 @@ func TestAcceptEncodingIsReadWithItsWeightsAndWildcard(t *testing.T) {
 
 func TestSeveralAcceptEncodingLinesAreReadAsOneList(t *testing.T) {
 	srv := startGzip(t, &bites.Compression{}, sized)
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	c.Write([]byte("GET /rows/2048 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: br\r\nAccept-Encoding: gzip\r\n\r\n"))
-	if r := srv.Read(c, false); r.Get("content-encoding") != "gzip" {
+	if r := srv.ReadResponse(c, false); r.Get("content-encoding") != "gzip" {
 		t.Fatalf("%v", r.Header)
 	}
 }
@@ -169,7 +169,7 @@ func TestAnAnswerOf300KBRoundTripsThroughGzip(t *testing.T) {
 
 func TestTheSameConnectionServesACompressedAndAPlainAnswerInTurn(t *testing.T) {
 	srv := startGzip(t, &bites.Compression{}, sized)
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	for i, ae := range []string{"gzip", "", "gzip", ""} {
 		h := ""
@@ -177,7 +177,7 @@ func TestTheSameConnectionServesACompressedAndAPlainAnswerInTurn(t *testing.T) {
 			h = "Accept-Encoding: " + ae + "\r\n"
 		}
 		c.Write([]byte("GET /rows/2048 HTTP/1.1\r\nHost: x\r\n" + h + "\r\n"))
-		r := srv.Read(c, false)
+		r := srv.ReadResponse(c, false)
 		if (r.Get("content-encoding") == "gzip") != (ae != "") {
 			t.Fatalf("request %d: %v", i, r.Header)
 		}
@@ -370,12 +370,12 @@ func (reverse) Encode(dst, src []byte) []byte {
 	return dst
 }
 
-func startCompression(t *testing.T, c bites.Compression) *bitetest.Server {
+func startCompression(t *testing.T, c bites.Compression) *bitetest.Client {
 	t.Helper()
 	app := bites.New(bites.Options{Logger: quietLog(), Compression: &[]bites.Compression{c}[0]})
 
 	sized(app)
-	return bitetest.Start(t, app)
+	return bitetest.New(t, app)
 }
 
 func TestWithCompressionTheClientsWeightsChooseAndATieGoesToTheAppsOrder(t *testing.T) {

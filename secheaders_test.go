@@ -9,8 +9,8 @@ import (
 	"github.com/nevindra/bites/bitetest"
 )
 
-func headersApp(o bites.SecurityHeadersOptions, opts ...func(*bites.Options)) func(*testing.T) *bitetest.Server {
-	return func(t *testing.T) *bitetest.Server {
+func headersApp(o bites.SecurityHeadersOptions, opts ...func(*bites.Options)) func(*testing.T) *bitetest.Client {
+	return func(t *testing.T) *bitetest.Client {
 		return startWith(t, func(app *bites.App) {
 			app.Use(bites.SecurityHeaders(o))
 			app.Public().Get("/users/{id}", getUser)

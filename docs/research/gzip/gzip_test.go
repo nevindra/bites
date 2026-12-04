@@ -69,7 +69,7 @@ func BenchmarkRequest(b *testing.B) {
 					return nilogo.Bytes{ContentType: "application/json", Body: body}, nil
 				})
 				srv := nilotest.Start(b, app)
-				c := srv.Dial("203.0.113.9:4000")
+				c := srv.Conn("203.0.113.9:4000")
 				defer c.Close()
 				req := []byte("GET /b HTTP/1.1\r\nHost: x\r\n\r\n")
 				if mode == "gzip" {

@@ -13,20 +13,20 @@ import (
 )
 
 // doAsync sends r and returns the channel its response arrives on.
-func doAsync(srv *bitetest.Server, r bitetest.Request) <-chan bitetest.Response {
-	ch := make(chan bitetest.Response, 1)
+func doAsync(srv *bitetest.Client, r bitetest.Request) <-chan *bitetest.Response {
+	ch := make(chan *bitetest.Response, 1)
 	go func() { ch <- srv.Do(r) }()
 	return ch
 }
 
-func wait(t *testing.T, ch <-chan bitetest.Response) bitetest.Response {
+func wait(t *testing.T, ch <-chan *bitetest.Response) *bitetest.Response {
 	t.Helper()
 	select {
 	case r := <-ch:
 		return r
 	case <-time.After(5 * time.Second):
 		t.Fatal("no response")
-		return bitetest.Response{}
+		return nil
 	}
 }
 

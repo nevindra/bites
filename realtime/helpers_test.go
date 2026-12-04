@@ -94,9 +94,9 @@ func (w *wsc) line() string {
 }
 
 // memWS opens a WebSocket on an in-memory server and requires the 101.
-func memWS(t *testing.T, srv *bitetest.Server, target string, extra ...string) *wsc {
+func memWS(t *testing.T, srv *bitetest.Client, target string, extra ...string) *wsc {
 	t.Helper()
-	w := handshake(t, srv.Dial("203.0.113.9:4000"), target, extra...)
+	w := handshake(t, srv.Conn("203.0.113.9:4000"), target, extra...)
 	if w.status != 101 {
 		t.Fatalf("handshake answered %d %v %s", w.status, w.hdr, w.body)
 	}
@@ -213,7 +213,7 @@ func (w *wsc) expectEOF() {
 }
 
 // startWS serves an app over memory with a fake clock and a log the test can read.
-func startWS(t *testing.T, register func(app *bites.App), opts ...func(*bites.Options)) (*bitetest.Server, *bitetest.Clock, *logBuf) {
+func startWS(t *testing.T, register func(app *bites.App), opts ...func(*bites.Options)) (*bitetest.Client, *bitetest.Clock, *logBuf) {
 	t.Helper()
 	lb := &logBuf{}
 	clk := bitetest.NewClock()
@@ -221,7 +221,7 @@ func startWS(t *testing.T, register func(app *bites.App), opts ...func(*bites.Op
 	app := bites.New(optionsOf(all...))
 
 	register(app)
-	return bitetest.Start(t, app), clk, lb
+	return bitetest.New(t, app), clk, lb
 }
 
 // waitFor polls cond for up to five real seconds.
@@ -289,7 +289,7 @@ func feedApp(t *testing.T, rooms *realtime.Topics[wsOut], key string) *wsc {
 }
 
 // roomsApp registers /room/{id}, which subscribes each socket to the key of its room in rooms.
-func roomsApp(t *testing.T, rooms *realtime.Topics[wsOut]) *bitetest.Server {
+func roomsApp(t *testing.T, rooms *realtime.Topics[wsOut]) *bitetest.Client {
 	t.Helper()
 	srv, _, _ := startWS(t, func(app *bites.App) {
 		app.Public().WebSocket("/room/{id}", func(_ context.Context, in struct {

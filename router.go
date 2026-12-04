@@ -135,7 +135,7 @@ func (r *Router) addScoped(verb string, opt RouteOption, where string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.checked.Load() {
-		panic(&RegistrationError{msg: r.label() + ": " + verb + " is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.Start\n\tregistered at " + where})
+		panic(&RegistrationError{msg: r.label() + ": " + verb + " is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.New\n\tregistered at " + where})
 	}
 	r.opts = append(r.opts[:len(r.opts):len(r.opts)], opt)
 }
@@ -200,7 +200,7 @@ func (r *Router) record(p contract.Pending[*App, RouteOption]) {
 	defer a.mu.Unlock()
 	if a.checked.Load() {
 		label := strings.TrimSpace(p.Method + " " + r.full + p.Pattern)
-		panic(&RegistrationError{msg: "route " + label + " registered at " + p.Where + " after Check, which has compiled every route already: add every route before Check, ListenAndServe, Serve or bitetest.Start"})
+		panic(&RegistrationError{msg: "route " + label + " registered at " + p.Where + " after Check, which has compiled every route already: add every route before Check, ListenAndServe, Serve or bitetest.New"})
 	}
 	a.pending = append(a.pending, pendingRoute{r: r, p: p})
 }
@@ -478,6 +478,6 @@ func (a *App) refuseLate(verb, where string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.checked.Load() {
-		panic(&RegistrationError{msg: "app: " + verb + " is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.Start\n\tregistered at " + where})
+		panic(&RegistrationError{msg: "app: " + verb + " is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.New\n\tregistered at " + where})
 	}
 }

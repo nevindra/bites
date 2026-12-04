@@ -366,7 +366,7 @@ func clockContextOn(t *testing.T, clk bites.Clock) context.Context {
 		got <- ctx
 		return nil
 	}})
-	Start(t, app)
+	New(t, app)
 	select {
 	case ctx := <-got:
 		return ctx
@@ -631,9 +631,9 @@ type OwnerSessionSuite struct {
 	// table does. The subtest about a session saved with an empty owner is then skipped, and the
 	// skip says why in the test output. The store then cannot keep an anonymous session: the
 	// application's session type must never return "" from SessionOwner, because bites cannot
-	// tell before the first request (the owner is read from each session value at Save and
-	// Renew, and NewSessions sees only the type), so such a session surfaces as the store's error
-	// at the request that saves it. False means the store keeps a session with an empty owner
+	// tell before the first request (the owner is read from each session value when a handler's
+	// Set is saved, and NewSessions sees only the type), so such a session surfaces as the store's
+	// error at the request that saves it. False means the store keeps a session with an empty owner
 	// that DeleteOwner never finds, as the interface says.
 	NoEmptyOwner bool
 }
@@ -1308,7 +1308,7 @@ func clockContext(t *testing.T) (context.Context, *Clock) {
 		got <- ctx
 		return nil
 	}})
-	Start(t, app)
+	New(t, app)
 	select {
 	case ctx := <-got:
 		return ctx, clk

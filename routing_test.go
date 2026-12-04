@@ -56,9 +56,9 @@ func TestOPTIONSStarListsTheMethodsTheAppServes(t *testing.T) {
 		app.Public().Get("/a/{id}", getUser)
 		app.Public().Post("/b", ok[none])
 	})
-	c := srv.Dial("203.0.113.9:1")
+	c := srv.Conn("203.0.113.9:1")
 	c.Write([]byte("OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n"))
-	r := srv.Read(c, false)
+	r := srv.ReadResponse(c, false)
 	if r.Status != 204 || r.Get("allow") != "GET, HEAD, OPTIONS, POST" {
 		t.Fatalf("%d %v", r.Status, r.Header)
 	}
@@ -109,10 +109,10 @@ func TestAddingARouteAfterCheckPanicsNamingWhereItWasCalled(t *testing.T) {
 
 	pub := app.Public()
 	pub.Get("/a/{id}", getUser)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	srv.Do(req("GET", "/a/1"))
 	msg := recoverMessage(func() { pub.Get("/b", ok[none]) })
-	if !strings.HasPrefix(msg, "route GET /b registered at routing_test.go:") || !strings.HasSuffix(msg, "after Check, which has compiled every route already: add every route before Check, ListenAndServe, Serve or bitetest.Start") {
+	if !strings.HasPrefix(msg, "route GET /b registered at routing_test.go:") || !strings.HasSuffix(msg, "after Check, which has compiled every route already: add every route before Check, ListenAndServe, Serve or bitetest.New") {
 		t.Fatalf("%q", msg)
 	}
 	msg = recoverMessage(func() { app.Public() })
@@ -134,8 +134,8 @@ func TestABodyThatIsSentTooSlowlyIsA408WhenTheFakeClockPassesTheRoutesDeadline(t
 	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 
 	app.Public().Post("/c", echo[Create], bites.BodyTimeout(2*time.Second))
-	srv := bitetest.Start(t, app)
-	c := srv.Dial("203.0.113.9:1")
+	srv := bitetest.New(t, app)
+	c := srv.Conn("203.0.113.9:1")
 	fmt.Fprint(c, "POST /c HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 40\r\n\r\n{")
 	deadline := clk.Now().Add(2 * time.Second)
 	for end := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
@@ -147,7 +147,7 @@ func TestABodyThatIsSentTooSlowlyIsA408WhenTheFakeClockPassesTheRoutesDeadline(t
 		}
 	}
 	clk.Advance(3 * time.Second)
-	r := srv.Read(c, false)
+	r := srv.ReadResponse(c, false)
 	wantProblem(t, r, 408, `{"title":"Request Timeout","status":408,"detail":"request body too slow"}`)
 }
 
@@ -186,7 +186,7 @@ func TestAShutdownEndsServeWhichReturnsNilAfterACleanDrain(t *testing.T) {
 
 const smallBody = `{"name":"Ada","bio":null,"items":[]}`
 
-func postStatus(srv *bitetest.Server, path, body string) int {
+func postStatus(srv *bitetest.Client, path, body string) int {
 	return srv.Do(jsonReq("POST", path, body)).Status
 }
 

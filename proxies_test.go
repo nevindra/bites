@@ -25,7 +25,7 @@ var whoIs = bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, ne
 	return res, nil
 })
 
-func proxied(t *testing.T, opts ...func(*bites.Options)) *bitetest.Server {
+func proxied(t *testing.T, opts ...func(*bites.Options)) *bitetest.Client {
 	t.Helper()
 	return startWith(t, func(app *bites.App) {
 		app.Use(whoIs)
@@ -86,14 +86,14 @@ func TestBehindATrustedBalancerTheClientAddrIsTheRightmostUntrustedElementNotThe
 
 func TestEveryLineOfARepeatedForwardedForIsReadWithTheLastLineRightmost(t *testing.T) {
 	srv := proxied(t, balancers)
-	c := srv.Dial("10.0.0.5:4000")
+	c := srv.Conn("10.0.0.5:4000")
 	defer c.Close()
 	c.Write([]byte("GET /users/7 HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 198.51.100.1\r\nX-Forwarded-For: 198.51.100.2, 10.3.3.3\r\n\r\n"))
-	if r := srv.Read(c, false); r.Get("x-client") != "198.51.100.2" {
+	if r := srv.ReadResponse(c, false); r.Get("x-client") != "198.51.100.2" {
 		t.Fatalf("%v", r.Header)
 	}
 	c.Write([]byte("GET /users/7 HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 198.51.100.1\r\nX-Forwarded-For: 10.3.3.3\r\n\r\n"))
-	if r := srv.Read(c, false); r.Get("x-client") != "198.51.100.1" {
+	if r := srv.ReadResponse(c, false); r.Get("x-client") != "198.51.100.1" {
 		t.Fatalf("the walk did not go on to the earlier line: %v", r.Header)
 	}
 }
@@ -314,7 +314,7 @@ var whereIs = bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, 
 	return res, nil
 })
 
-func located(t *testing.T, opts ...func(*bites.Options)) *bitetest.Server {
+func located(t *testing.T, opts ...func(*bites.Options)) *bitetest.Client {
 	t.Helper()
 	return startWith(t, func(app *bites.App) {
 		app.Use(whereIs)
@@ -367,10 +367,10 @@ func TestOfTwoProxiesTheForwardedHostAndPrefixAreTheElementsTheNearestWrote(t *t
 	if r.Get("x-host") != "api.example.com" || r.Get("x-prefix") != "/api" {
 		t.Fatalf("%v", r.Header)
 	}
-	c := srv.Dial("10.0.0.5:4000")
+	c := srv.Conn("10.0.0.5:4000")
 	defer c.Close()
 	c.Write([]byte("GET /users/7 HTTP/1.1\r\nHost: x\r\nX-Forwarded-Host: evil.example\r\nX-Forwarded-Host: api.example.com\r\n\r\n"))
-	if r := srv.Read(c, false); r.Get("x-host") != "api.example.com" {
+	if r := srv.ReadResponse(c, false); r.Get("x-host") != "api.example.com" {
 		t.Fatalf("a repeated X-Forwarded-Host is read from its last line: %v", r.Header)
 	}
 }

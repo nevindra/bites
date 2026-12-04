@@ -53,7 +53,7 @@ func (p *payments) handler(_ context.Context, in payIn) (bites.Created[payOut], 
 	}, nil
 }
 
-func startPayments(t *testing.T, o idempotency.Options, p *payments, opts ...func(*bites.Options)) (*bitetest.Server, *bitetest.Clock, *logBuf) {
+func startPayments(t *testing.T, o idempotency.Options, p *payments, opts ...func(*bites.Options)) (*bitetest.Client, *bitetest.Clock, *logBuf) {
 	t.Helper()
 	clk := bitetest.NewClock()
 	srv, logs := startLogged(t, func(app *bites.App) {
@@ -228,7 +228,7 @@ func TestTheSameKeyOnTwoRoutesIsTwoKeys(t *testing.T) {
 		g.Post("/a", func(context.Context, struct{}) (string, error) { return fmt.Sprint("a", a.Add(1)), nil })
 		g.Post("/b", func(context.Context, struct{}) (string, error) { return fmt.Sprint("b", b.Add(1)), nil })
 	})
-	send := func(path string) bitetest.Response {
+	send := func(path string) *bitetest.Response {
 		r := req("POST", path)
 		r.Header = map[string][]string{"Idempotency-Key": {"k"}}
 		return srv.Do(r)
@@ -343,7 +343,7 @@ func TestOnlyPostAndPatchAreClaimed(t *testing.T) {
 func TestAnAnswerIsKeptWhenTheClientHasGoneAwayBeforeItWasReady(t *testing.T) {
 	p := &payments{hold: make(chan struct{}), enter: make(chan struct{}, 4)}
 	srv, _, _ := startPayments(t, idempotency.Options{}, p)
-	c := srv.Dial("")
+	c := srv.Conn("")
 	r := pay("k", `{"amount":50}`)
 	fmt.Fprintf(c, "POST %s HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nIdempotency-Key: k\r\nContent-Length: %d\r\n\r\n%s", r.Target, len(r.Body), r.Body)
 	<-p.enter
@@ -470,7 +470,7 @@ func TestRequestsSentTogetherWithTheSameKeyRunTheHandlerOnce(t *testing.T) {
 			release := sync.OnceFunc(func() { close(p.hold) })
 			defer release() // a handler the test failed on does not stay held
 			srv, _, _ := startPayments(t, idempotency.Options{}, p)
-			answers := make(chan bitetest.Response, callers)
+			answers := make(chan *bitetest.Response, callers)
 			for range callers {
 				go func() { answers <- srv.Do(pay("together", `{"amount":50}`)) }()
 			}
@@ -524,14 +524,14 @@ func (h *held) handler(_ context.Context, in struct {
 
 func TestARequestThatLostItsClaimAndFailsDoesNotReleaseTheClaimOfTheRequestAfterIt(t *testing.T) {
 	h := newHeld()
-	srv, clk, _ := func() (*bitetest.Server, *bitetest.Clock, *logBuf) {
+	srv, clk, _ := func() (*bitetest.Client, *bitetest.Clock, *logBuf) {
 		clk := bitetest.NewClock()
 		srv, logs := startLogged(t, func(app *bites.App) {
 			app.Public().Post("/pay", h.handler, bites.Use(idempotency.New(idempotency.Options{InFlight: time.Minute})))
 		}, func(o *bites.Options) { o.Clock = clk })
 		return srv, clk, logs
 	}()
-	send := func(n int) <-chan bitetest.Response {
+	send := func(n int) <-chan *bitetest.Response {
 		r := pay("k", `{"amount":1}`, "X-Run", fmt.Sprint(n))
 		r.Target = "/pay"
 		return doAsync(srv, r)

@@ -8,6 +8,8 @@
 
 Registration mistakes are not a matter for this package: they panic when the route is registered, so a test recovers a `*bites.RegistrationError` around the registration call ([`RegistrationError`](./app.md#registrationerror)).
 
+Registration mistakes are a matter for this package only as far as `New` is concerned: it runs [`App.Check`](./app.md#appcheck) and fails the test with every mistake it returns, each with the file and line of its route, so a test that only calls `New` proves the app registers.
+
 <!-- compiles: decls -->
 
 ```go
@@ -22,242 +24,123 @@ func echo(ctx context.Context, in EchoIn) (bites.Text, error) {
 func TestEcho(t *testing.T) {
 	clk := bitetest.NewClock()
 	app := bites.New(bites.Options{Clock: clk})
-	app.Public()
 	app.Public().Get("/echo", echo)
-	srv := bitetest.Start(t, app)
+	c := bitetest.New(t, app)
 
-	ok := srv.Do(bitetest.Request{Method: "GET", Target: "/echo?name=ada"})
-	if ok.Status != 200 || ok.Text() != "hello ada" {
-		t.Fatalf("got %d %q", ok.Status, ok.Text())
+	if got := c.Get("/echo?name=ada").Expect(200).Text(); got != "hello ada" {
+		t.Fatalf("got %q", got)
 	}
-
-	bad := srv.Do(bitetest.Request{Method: "GET", Target: "/echo"})
-	if bad.Status != 400 || bad.Get("Content-Type") != "application/problem+json" {
-		t.Fatalf("got %d %q", bad.Status, bad.Get("Content-Type"))
-	}
-	problem := bitetest.JSON[struct {
-		Errors []struct{ Location, Message string }
-	}](t, bad)
-	if len(problem.Errors) != 1 || problem.Errors[0].Location != "query.name" {
-		t.Fatalf("got %+v", problem.Errors)
-	}
+	c.Get("/echo").ExpectInvalid("query.name")
 }
 ```
 
 Guide: [testing](../guide/testing.md). Decision: [ADR 0027](../adr/0027-an-in-memory-entry-point-runs-the-engine-path.md).
 
-## Starting a server
+## Starting an app
 
-### `bitetest.Start`
-
-```go
-func Start(tb testing.TB, app *bites.App) *Server
-```
-
-Start serves `app` on an in-memory listener and stops it when the test ends (it registers with `tb.Cleanup` a function that does what `Close` does and then lets go of the App, since `testing` keeps a finished parallel test's cleanups until its parent test ends). The app's clock is the one its connections measure their deadlines on, so give the App a Clock with `bites.Options.Clock` to control them. Starting freezes the route table like `Serve`: a route registered afterwards panics. The app's server is built before `Start` returns, so a Registration mistake panics in the test, and a `Shutdown` called right after `Start` stops a server that is serving rather than finding none. An App that was not given a logger with `bites.Options.Logger` logs into `tb.Log`, as text with no time stamp, instead of to the process's default logger: the start-up settings, a handler's error and a recovered panic then show only when the test fails or runs with `-v`. An App given a logger keeps it, and a line logged after `Close` is dropped, so nothing reaches `tb` once the test is over. The `Start` function of every `bites.Service` runs before `Start` returns, and one that fails fails the test with `tb.Fatalf` and its error; the cleanup runs the services' `Stop` functions with a context already done and waits for them ([ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)). A failure to dial fails the test with `tb.Fatalf`, and once the app was shut down the message says so and names `Options.ShutdownDelay`.
-
-### `bitetest.Server`
+### `bitetest.New`
 
 ```go
-type Server struct {
-	// Has unexported fields.
-}
+func New(t testing.TB, app *bites.App) *Client
 ```
 
-Server is an App being served over memory. It is made by `Start`; the methods below fail the test with `tb.Fatal` rather than returning an error.
+New runs the app's `Check` and fails `t` with every mistake it returns, starts the app's Components, serves `app` on an in-memory listener and stops it when the test ends (it registers with `t.Cleanup` a function that does what `Client.Close` does and then lets go of the App, since `testing` keeps a finished parallel test's cleanups until its parent test ends). It returns the [`Client`](#bitetestclient) a test sends requests with, bound to `t`. The app's clock is the one its connections measure their deadlines on, so give the App a Clock with `bites.Options.Clock` to control them. The app's server is built before `New` returns, so a Registration mistake fails the test there, and a `Shutdown` called right after `New` stops a server that is serving rather than finding none. An App that was not given a logger with `bites.Options.Logger` logs into `t.Log`, as text with no time stamp, instead of to the process's default logger: the start-up settings, a handler's error and a recovered panic then show only when the test fails or runs with `-v`. An App given a logger keeps it, and a line logged after `Close` is dropped, so nothing reaches `t` once the test is over. A Component whose start fails fails the test with its error; the cleanup stops the Components with a context already done and waits for them ([ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)). A failure to dial fails the test, and once the app was shut down the message says so and names `Options.ShutdownDelay`.
 
-### `bitetest.Server.Do`
+### `bitetest.Key`
 
 ```go
-func (s *Server) Do(r Request) Response
+func Key() bites.Key
 ```
 
-Do sends `r` on a new connection, reads one response and closes the connection. It is `Dial`, a request written as HTTP/1.1, and `Read`. A response that does not arrive in five real seconds (or the wait [`WaitEnv`](#bitetestwaitenv) sets) fails the test. The response is read while the request is written, so an answer the app gives before it has read the whole body (a 413 for a body over `MaxBody`, a 401 from a middleware) is returned as any other. A request whose `Method` is `HEAD` is read as a head with no body. A request after the app was shut down (`Shutdown` with no `Options.ShutdownDelay`, or `Close`) fails the test with a message that says the app stopped accepting and names `Options.ShutdownDelay`, as do `Dial`, `Read`, `OpenEvents` and `DialWS`. Use `Dial` and `Read` for a pipelined request, a request that is not valid HTTP, or a client that keeps the connection open.
-
-### `bitetest.Server.Dial`
+Key is a fixed key for a test's sessions, signer and sealer: the same 32 bytes on every call and in every process, so a cookie or a signed link made by one test is read by another App given the same Key, and never the zero key `bites` refuses. It is a test's key: an application that gave it to a production App would sign with a key anyone can read.
 
 ```go
-func (s *Server) Dial(remote string) net.Conn
+sessions := bites.NewSessions[Login](app, bites.SessionOptions{Keys: []bites.Key{bitetest.Key()}})
 ```
 
-Dial opens a connection to the server as the client at `remote` (`"203.0.113.9:4000"`), for a test that writes its own bytes: a pipelined request, a client that leaves, a slow head, a WebSocket handshake. The address is what a middleware sees as `Request.RemoteAddr`. The caller closes the connection.
-
-### `bitetest.Server.Read`
-
-```go
-func (s *Server) Read(c net.Conn, head bool) Response
-```
-
-Read reads one response from `c`. `head` says the request was HEAD, so the body is not read. A response that does not arrive in five real seconds (or the wait [`WaitEnv`](#bitetestwaitenv) sets) fails the test.
-
-### `bitetest.Server.Close`
-
-```go
-func (s *Server) Close()
-```
-
-Close stops the server and closes every connection at once, without a drain. `Start` calls it when the test ends, so a test calls it only to stop early; a second call, such as the cleanup's after the test called it, does nothing.
-
-### `bitetest.Server.Shutdown`
-
-```go
-func (s *Server) Shutdown(ctx context.Context) error
-```
-
-Shutdown drains the app as the end of the context given to [`ListenAndServe`](./app.md#applistenandserve) does: readiness fails, the requests in flight finish, the open WebSockets get a close 1001 and the Components stop in reverse. It returns nil after a clean drain, and an error when `ctx` ended first. A test uses it to see what a client gets while the app drains ([testing](../guide/testing.md#testing-shutdown)).
-
-### `bitetest.Server.WaitEnded`
-
-```go
-func (s *Server) WaitEnded()
-```
-
-WaitEnded returns once every request the server has received whole has ended, which is when the End of its Observers has run ([ADR 0051](../adr/0051-a-request-is-observed-when-it-starts-and-when-it-has-really-ended.md)). `Do` and `Read` return when the answer is read, and End runs after the last byte, so a test that looks at what an Observer recorded (an access record, a counter) calls `WaitEnded` first. It neither sleeps nor polls: it waits on the connections, and a connection reads its next request only after End ([ADR 0027](../adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)). A request being handled, a stream still sending and a client that left mid-handler are waited for; a WebSocket is settled once its upgrade has been answered, since End runs at the 101, not when the socket closes; a request the client has only partly sent is not waited for. If the requests do not end in five real seconds (or the wait [`WaitEnv`](#bitetestwaitenv) sets), for a handler held on the fake `Clock` for example, it fails the test with `tb.Fatal`.
-
-```go
-srv.Do(bitetest.Request{Method: "GET", Target: "/users/1"})
-srv.WaitEnded()
-// the access record, the counter, the span: all written
-```
-
-## Requests and responses
-
-### `bitetest.Request`
-
-```go
-type Request struct {
-	Method string
-	Target string
-	Header map[string][]string
-	Body   []byte
-	JSON   any
-	Form   any
-	Files  []File
-	// Remote is the client address the server sees; "203.0.113.9:4000" if empty.
-	Remote string
-	// Follow makes Client.Do follow redirects, up to ten.
-	Follow bool
-}
-```
-
-Request is one request to send.
-
-- `Method` and `Target` make the request line (`GET /users/42?expand=true`).
-- `Header` gives the header fields in the shape `Response.Header` has: a name with several values is sent as that many lines (`{"Authorization": {"Bearer " + token}}`). `Host` is `test` unless `Header` gives it.
-- `Body` is the request body as bytes: JSON that is deliberately broken, a literal `null`, a form, anything that is not JSON. `Content-Length` is set from the body unless `Header` gives `Content-Length` or `Transfer-Encoding`.
-- `JSON` is the request body as a Go value, usually the value of the route's `Body` field, written as a client of the app writes it: with the app's own codec and naming policy, as [`WS.SendJSON`](#bitetestwssendjson) writes a message, so a struct with no `json` tags arrives under the route's wire names, an absent `Opt` is left out and a `Null` is written as the app writes it; a map is written with its keys as they are, and a tagged union by its variant. `Content-Type` is `application/json` unless `Header` gives one. A nil `JSON` sends no body. A Request with both `Body` and `JSON` fails the test (`bitetest: the Request to POST /orders has both Body and JSON: give JSON for a Go value written as the app writes JSON, or Body for the bytes themselves, not both`), and so does a value the app's codec cannot write, a type with a channel or func field, with the reason and `send hand-written JSON in Body instead`, and a Body type of bites that is not a JSON value: a `Raw[T]` (give `in.Body.Value`), an `Upload` or a `BodyReader`. `Do` and `OpenEvents` both send it.
-- `Form` is the request body as the value of the route's `Form` field, written as a client of the app writes the form: each member under its form name (its `form:"name"` tag, or the app's naming policy), a list as repeated fields, an absent `Opt` left out. It is `application/x-www-form-urlencoded` when the type has no file field and `multipart/form-data` when it has; a file field of the value is never sent, since a `FormFile` holds no content a test can give, so give its content in `Files`. `Content-Type` is set unless `Header` gives one.
-- `Files` are the files of a multipart `Form`, sent after its text fields in the order given, each a [`File`](#bitetestfile); with no `Form` they are the whole body. Files with a `Form` whose type has no file field, or a `File` whose `Field` is not one of its file fields, fails the test naming them.
-- Give one of `Body`, `JSON` and `Form` (with or without `Files`): a Request with two fails the test.
-- `Remote` is the client address the server sees; `203.0.113.9:4000` when empty.
-- `Follow` makes [`Client.Do`](#bitetestclientdo) follow the redirect it is answered with (301, 302, 303, 307, 308) as a browser does, up to ten, and answer the last response with the ones it followed in `Response.Redirects`. A 303, and a 301 or 302 to a POST, become a GET with no body; a 307 and a 308 keep the method and body. False answers the redirect itself. `Follow` on `Server.Do` or `OpenEvents` fails the test, since only a Client carries the cookies each redirect sets.
-
-### `bitetest.File`
-
-```go
-type File struct {
-	Field       string
-	FileName    string
-	ContentType string
-	Content     []byte
-}
-```
-
-File is one file of a multipart form a [`Request`](#bitetestrequest) sends in `Files`. `Field` is the form field the file is sent under as a client names it, its wire name (`"cover"` for a field `Cover` under the default naming policy, as the location of a 400 names it). `FileName` is the file name sent with it, `upload` when empty, since a file part needs one. `ContentType` is the media type declared for the file, `application/octet-stream` when empty; bites checks the content, never this. `Content` is the file's bytes.
-
-```go
-resp := srv.Do(bitetest.Request{
-	Method: "POST", Target: "/listings",
-	Form:  listingForm{Title: "Flat"},
-	Files: []bitetest.File{{Field: "cover", FileName: "c.png", Content: png}},
-})
-```
-
-### `bitetest.Response`
-
-```go
-type Response struct {
-	Status int
-	Header map[string][]string
-	Body   []byte
-	// Redirects are the redirects a Client followed to reach this response, first to last.
-	Redirects []Response
-}
-```
-
-Response is one response read back. `Status` is the status code, `Header` holds the header fields with their names lower-cased, and `Body` is the body bytes (a chunked body is decoded). `Redirects` holds the responses of the redirects a [`Client`](#bitetestclient) followed to reach this one (`Request.Follow`), each with its status, `Location` and cookies, and is nil when none was followed. Use `Get` to read a header by any case of its name.
-
-### `bitetest.Response.JSON`
-
-```go
-func (r Response) JSON(v any) error
-```
-
-JSON decodes the body into `v`, a pointer, as a client of the app reads it: with the app's own codec and naming policy ([ADR 0027](../adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)), so an answer fills the handler's own output type, an `Opt`, a `Null`, a `Date` and a tagged union included (`created_at` fills `CreatedAt` under `SnakeCase`, a union's variant is chosen by its discriminator). The read is lenient where a request is strict: a member `v` has no field for is skipped, and a member the answer left out leaves its field zero, even one a request would require. A member of the wrong type, or a body that is not JSON, returns an error. For a type the app's codec has no plan for (`map[string]any`, `any`, a type with a channel field), and for a `Response` built by hand with no app behind it, the body is read with `encoding/json/v2` instead, matching a member to a field ignoring case, underscores and dashes. A test of the exact wire names compares `Text`. [`bitetest.JSON`](#bitetestjson) is the same decoding for a test that wants the value.
-
-### `bitetest.JSON`
-
-```go
-func JSON[T any](tb testing.TB, r Response) T
-```
-
-JSON decodes the body of `r` as a `T`, as `Response.JSON` does, and returns it. A body that is not JSON of that shape fails the test with `tb.Fatalf`, naming the status, the type, the error and the body. It does not look at the status: check it first, since a problem+json answer decoded as a success type gives the fields it shares and zero for the rest.
-
-```go
-resp := srv.Do(bitetest.Request{Method: "GET", Target: "/users/7"})
-if resp.Status != 200 {
-	t.Fatalf("%d %s", resp.Status, resp.Text())
-}
-got := bitetest.JSON[User](t, resp)
-```
-
-### `bitetest.Response.Text`
-
-```go
-func (r Response) Text() string
-```
-
-Text is the body as a string.
-
-### `bitetest.Response.Get`
-
-```go
-func (r Response) Get(name string) string
-```
-
-Get returns the first value of a header, by any case of its name, or the empty string when there is none.
-
-## A browser: cookies, redirects and a user acted as
-
-### `bitetest.Server.Client`
-
-```go
-func (s *Server) Client() *Client
-```
-
-Client returns a [`Client`](#bitetestclient) of `s` with no cookies. `Server.Do` keeps nothing between requests, so a test that needs a session, a CSRF cookie or a redirect followed uses a Client; its [`Do`](#bitetestclientdo) takes the same `Request`. Two Clients of one Server are two browsers with their own cookies.
+## The client
 
 ### `bitetest.Client`
 
 ```go
 type Client struct {
-	// Header is sent with every request unless the Request's own Header has the name.
-	Header map[string][]string
-	// unexported fields
+	// Has unexported fields.
 }
 ```
 
-Client is a browser of a Server: it keeps the cookies the app sets and sends them back with the next request, and can follow redirects. Make one with `Server.Client`, or with [`ActingAs`](#bitetestactingas) for one that is signed in. A Client may be used from several goroutines.
+Client is a browser of the App `New` started, bound to the test that made it. It keeps the cookies the app sets and sends them back with the next request, sends the header fields given to `WithHeader` on every request, can follow redirects (`Request.Follow`), and fails the test, with what it expected and what came, when a request cannot be sent or an `Expect` does not hold. A `Client` may be used from several goroutines. `New` makes the first one; [`WithHeader`](#bitetestclientwithheader), [`Fresh`](#bitetestclientfresh), [`For`](#bitetestclientfor) and [`ActingAs`](#bitetestactingas) make others. It sends `Sec-Fetch-Site: same-origin` unless told otherwise, as a page's own fetch does, so a CSRF check is met as a browser meets it.
 
-`Header` holds the fields sent with every request of the Client, such as the `Sec-Fetch-Site: same-origin` a page's own fetch sends and `bites.CSRF` reads. A field the Request's `Header` has too is not sent twice: the Request's wins. Nil sends none, so a Client sends no `Sec-Fetch-Site` and no `Origin` unless told to.
+### `bitetest.Client.Get`
+
+```go
+func (c *Client) Get(target string) *Response
+```
+
+Get sends a GET for `target`, a path and a query (`"/users/7?expand=true"`). It is [`Do`](#bitetestclientdo) with a `Request` of that method.
+
+### `bitetest.Client.Delete`
+
+```go
+func (c *Client) Delete(target string) *Response
+```
+
+Delete sends a DELETE for `target`.
+
+### `bitetest.Client.Head`
+
+```go
+func (c *Client) Head(target string) *Response
+```
+
+Head sends a HEAD for `target`; the response has no body.
+
+### `bitetest.Client.Post`
+
+```go
+func (c *Client) Post(target string, body any) *Response
+```
+
+Post sends `body` as JSON, written as the app writes JSON ([`Request.JSON`](#bitetestrequest)): the route's own `Body` type, with no `json` tags, arrives under the wire names the route reads. A nil `body` sends none. A `string` or a `[]byte` is refused with a failure that says it would be sent as a JSON string; send the bytes themselves with `Do` and a `Request`'s `Body`.
+
+```go
+created := bitetest.JSON[Note](c.Post("/notes", NoteBody{Title: "milk"}).Expect(201))
+```
+
+### `bitetest.Client.Put`
+
+```go
+func (c *Client) Put(target string, body any) *Response
+```
+
+Put sends a PUT for `target` with `body` written as JSON, as [`Post`](#bitetestclientpost) does.
+
+### `bitetest.Client.Patch`
+
+```go
+func (c *Client) Patch(target string, body any) *Response
+```
+
+Patch sends a PATCH for `target` with `body` written as JSON, as [`Post`](#bitetestclientpost) does.
+
+### `bitetest.Client.PostForm`
+
+```go
+func (c *Client) PostForm(target string, f Form) *Response
+```
+
+PostForm sends a POST with `f` as the form body: `application/x-www-form-urlencoded`, or `multipart/form-data` when `f` holds a file. The keys of `f` are the wire names the route reads.
+
+```go
+c.PostForm("/files", bitetest.Form{"title": "dot", "file": bitetest.File("x.png", png)})
+```
 
 ### `bitetest.Client.Do`
 
 ```go
-func (c *Client) Do(r Request) Response
+func (c *Client) Do(r Request) *Response
 ```
 
-Do sends `r` as `Server.Do` does, with the cookies the Client holds for it added, keeps what the answer sets, and with `r.Follow` follows the redirects. The jar works as a browser's at `https://test` does:
+Do sends `r` on a new connection, reads one response and closes the connection. It is the primitive the other methods are built on: use it for what they cannot say (a `Header` of the request's own, a `Body` that is not JSON, `Follow`, `Remote`). It adds the Client's header fields and the cookies the Client holds for the request, keeps what the answer sets, and with `r.Follow` follows the redirects. A response that does not arrive in five real seconds (or the wait [`WaitEnv`](#bitetestwaitenv) sets) fails the test. The response is read while the request is written, so an answer the app gives before it has read the whole body (a 413 for a body over `MaxBody`, a 401 from a middleware) is returned as any other. A request whose `Method` is `HEAD` is read as a head with no body. A request after the app was shut down (`Shutdown` with no `Options.ShutdownDelay`, or `Close`) fails the test with a message that says the app stopped accepting and names `Options.ShutdownDelay`, as do `Conn`, `Events` and `Dial`. The jar works as a browser's at `https://test` does:
 
 - A cookie is for the host that set it (a `Host` header on the Request is another host), or for the host and its subdomains when it has a `Domain` that covers the host; its `Path` is the attribute's or the directory of the request.
 - `Max-Age` wins over `Expires`; a `Max-Age` of zero or under, or an `Expires` in the past, deletes the cookie. Both are judged on the app's `Clock`, so advancing the `Clock` expires a cookie in the Client.
@@ -267,11 +150,92 @@ Do sends `r` as `Server.Do` does, with the cookies the Client holds for it added
 A `Set-Cookie` a browser would refuse fails the test with the line and the reason: a `Domain` that does not cover the host, a `__Host-` cookie that is not `Secure` with `Path=/` and no `Domain`, a `__Secure-` cookie that is not `Secure`, a `Max-Age` or `Expires` it cannot read. A redirect with no `Location`, one to another host, and a chain over ten fail it too, the last with the chain (`302 /a, 302 /b, ...`).
 
 ```go
-c := srv.Client()
-c.Do(bitetest.Request{Method: "POST", Target: "/sign-in", JSON: creds})
+c.Do(bitetest.Request{Method: "POST", Target: "/sign-in", JSON: creds}).Expect(200)
 page := c.Do(bitetest.Request{Method: "GET", Target: "/old", Follow: true})
 // page.Redirects[0].Get("Location") == "/new"
 ```
+
+### `bitetest.Client.WithHeader`
+
+```go
+func (c *Client) WithHeader(name, value string) *Client
+```
+
+WithHeader returns a Client that sends the header field `name` with `value` on every request, and shares this Client's cookies and test. A `Request`'s own `Header` wins over it. An empty `value` removes the field, including the `Sec-Fetch-Site: same-origin` every Client starts with: `WithHeader("Sec-Fetch-Site", "cross-site")` is the request of another site's page and `WithHeader("Sec-Fetch-Site", "")` is a request that sends none, as a script does. The Client it was called on is not changed.
+
+```go
+api := c.WithHeader("Authorization", "Bearer "+token)
+api.Get("/me").Expect(200)
+```
+
+### `bitetest.Client.Fresh`
+
+```go
+func (c *Client) Fresh() *Client
+```
+
+Fresh returns another Client on the same app with no cookies and none of the header fields given to `WithHeader`: another browser, which is how a test says that a second user, or a signed-out visitor, sends the same request. It sends `Sec-Fetch-Site: same-origin` as `New`'s Client does.
+
+### `bitetest.Client.For`
+
+```go
+func (c *Client) For(t testing.TB) *Client
+```
+
+For returns this Client bound to `t`, a subtest: the same cookies and header fields, with every failure reported on `t` instead of the test that made it. A subtest that used the Client of its parent would fail the parent when it should fail itself.
+
+```go
+t.Run("a note is created", func(t *testing.T) {
+	c := c.For(t)
+	c.Post("/notes", body).Expect(201)
+})
+```
+
+### `bitetest.Client.Shutdown`
+
+```go
+func (c *Client) Shutdown()
+```
+
+Shutdown drains the app as a SIGTERM does: readiness fails, `Options.ShutdownDelay` passes on the app's clock, the listener closes, the requests in flight finish, the open WebSockets get a close 1001 and the Components stop in reverse. It returns once the drain is over, and fails the test when the drain returns an error or lasts longer than the real-time wait. A test that sends requests during `Options.ShutdownDelay` calls it on its own goroutine and moves the `Clock` ([testing](../guide/testing.md#testing-shutdown)).
+
+### `bitetest.Client.Close`
+
+```go
+func (c *Client) Close()
+```
+
+Close stops the server and closes every connection at once, without a drain. `New` calls it when the test ends, so a test calls it only to stop early; a second call, such as the cleanup's after the test called it, does nothing.
+
+### `bitetest.Client.WaitEnded`
+
+```go
+func (c *Client) WaitEnded()
+```
+
+WaitEnded returns once every request the server has received whole has ended, which is when the End of its Observers has run ([ADR 0051](../adr/0051-a-request-is-observed-when-it-starts-and-when-it-has-really-ended.md)). `Do` returns when the answer is read, and End runs after the last byte, so a test that looks at what an Observer recorded (an access record, a counter) calls `WaitEnded` first. It neither sleeps nor polls: it waits on the connections, and a connection reads its next request only after End ([ADR 0027](../adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)). A request being handled, a stream still sending and a client that left mid-handler are waited for; a WebSocket is settled once its upgrade has been answered, since End runs at the 101, not when the socket closes; a request the client has only partly sent is not waited for. If the requests do not end in five real seconds (or the wait [`WaitEnv`](#bitetestwaitenv) sets), for a handler held on the fake `Clock` for example, it fails the test.
+
+```go
+c.Get("/users/1")
+c.WaitEnded()
+// the access record, the counter, the span: all written
+```
+
+### `bitetest.Client.Conn`
+
+```go
+func (c *Client) Conn(remote string) net.Conn
+```
+
+Conn opens a raw connection to the server as the client at `remote` (`"203.0.113.9:4000"`), for a test that writes its own bytes: a pipelined request, a request that is not valid HTTP, a client that leaves, a slow head. The address is what a middleware sees as `Request.RemoteAddr`. The caller closes the connection. It is the one door below `Do`; a request a `Request` can say is sent with `Do`.
+
+### `bitetest.Client.ReadResponse`
+
+```go
+func (c *Client) ReadResponse(conn net.Conn, head bool) *Response
+```
+
+ReadResponse reads one response from `conn`, a connection from `Conn`. `head` says the request was HEAD, so the body is not read. A response that does not arrive in five real seconds (or the wait [`WaitEnv`](#bitetestwaitenv) sets) fails the test.
 
 ### `bitetest.Client.Cookies`
 
@@ -307,74 +271,210 @@ Cookie is a cookie a Client keeps. `Domain` is the host that set it, or its `Dom
 ### `bitetest.ActingAs`
 
 ```go
-func ActingAs[T any](srv *Server, sessions *bites.Sessions[T], value T) *Client
+func ActingAs[T any](c *Client, sessions *bites.Sessions[T], value T) *Client
 ```
 
 ActingAs returns a Client that is signed in as `value`, with no sign-in request. It makes the cookie a sign-in handler's `Set` of `value` on `sessions` makes, so the cookie is sealed with the app's keys and a `SessionStore` holds a real row; the app then opens it with the Providers `NewSessions` registered, and every Provider, Policy and middleware runs on it. A route whose Policy refuses that user answers 403, and one that needs a user the Provider cannot find answers as it does for a deleted one. It skips the sign-in and nothing after it.
 
+- The result is another browser of `c`'s app, with `c`'s header fields and its own cookies; `c` keeps its cookies, so one test holds a signed-out Client and the Clients of several users.
 - `value` is what the sign-in handler saves (`Login{UserID: 7}`).
 - `sessions` must be the `Sessions` the app loads, or made with the same `Keys`, `Cookie` name and `Store`: with others the cookie does not open and the Client is a signed-out browser.
 - The cookie is as old as the app's clock says, so advancing the `Clock` past the session's `MaxAge` signs it out.
 - It panics outside a test binary, and fails the test when `sessions` is nil or the cookie cannot be made (over 4096 bytes, the Store's error).
-- A Bearer token or an API key is not a session: send one the app's own code minted, in `Request.Header` or `Client.Header`.
+- A Bearer token or an API key is not a session: send one the app's own code minted, with `WithHeader` or in `Request.Header`.
 
 ```go
-ada := bitetest.ActingAs(srv, sessions, Login{UserID: 1})
-bob := bitetest.ActingAs(srv, sessions, Login{UserID: 2})
-if r := ada.Do(bitetest.Request{Method: "GET", Target: "/admin"}); r.Status != 200 {
-	t.Fatalf("ada: %d", r.Status)
-}
-if r := bob.Do(bitetest.Request{Method: "GET", Target: "/admin"}); r.Status != 403 {
-	t.Fatalf("bob: %d", r.Status)
+ada := bitetest.ActingAs(c, sessions, Login{UserID: 1})
+bob := bitetest.ActingAs(c, sessions, Login{UserID: 2})
+ada.Get("/admin").Expect(200)
+bob.Get("/admin").Expect(403)
+```
+
+## Requests and responses
+
+### `bitetest.Request`
+
+```go
+type Request struct {
+	Method string
+	Target string
+	Header map[string][]string
+	Body   []byte
+	JSON   any
+	Form   any
+	// Remote is the client address the server sees; "203.0.113.9:4000" if empty.
+	Remote string
+	// Follow makes Client.Do follow redirects, up to ten.
+	Follow bool
 }
 ```
+
+Request is one request to send with [`Client.Do`](#bitetestclientdo).
+
+- `Method` and `Target` make the request line (`GET /users/42?expand=true`).
+- `Header` gives the header fields in the shape `Response.Header` has: a name with several values is sent as that many lines (`{"Authorization": {"Bearer " + token}}`). `Host` is `test` unless `Header` gives it. A field the Client sends on every request (`WithHeader`) is not sent twice: this one wins.
+- `Body` is the request body as bytes: JSON that is deliberately broken, a literal `null`, anything that is not JSON. `Content-Length` is set from the body unless `Header` gives `Content-Length` or `Transfer-Encoding`.
+- `JSON` is the request body as a Go value, usually the value of the route's `Body` field, written as a client of the app writes it: with the app's own codec and naming policy, as [`WS.Send`](#bitetestwssend) writes a message, so a struct with no `json` tags arrives under the route's wire names, an absent `Opt` is left out and a `Null` is written as the app writes it; a map is written with its keys as they are, and a tagged union by its variant. `Content-Type` is `application/json` unless `Header` gives one. A nil `JSON` sends no body. A value the app's codec cannot write, a type with a channel or func field, fails the test with the reason and `send hand-written JSON in Body instead`, and so does a Body type of bites that is not a JSON value: a `Raw[T]` (give `in.Body.Value`), an `Upload` or a `BodyReader`.
+- `Form` is the request body as a [`Form`](#bitetestform) (its keys are the wire names) or as the value of the route's `Form` field, written as a client of the app writes the form: each member under its form name (its `form:"name"` tag, or the app's naming policy), a list as repeated fields, an absent `Opt` left out. It is `application/x-www-form-urlencoded`, or `multipart/form-data` when the `Form` holds a file or the value's type has a file field. A file field of a route's value is never sent, since a `FormFile` holds no content a test can give: the test logs it, so send a `Form` with [`File`](#bitetestfile) values instead. `Content-Type` is set unless `Header` gives one.
+- Give one of `Body`, `JSON` and `Form`: a Request with two fails the test (`bitetest: the Request to POST /orders has more than one of Body, JSON and Form: give JSON for a Go value written as the app writes JSON, Form for a form written as the route reads it, or Body for the bytes themselves, one of them`).
+- `Remote` is the client address the server sees; `203.0.113.9:4000` when empty.
+- `Follow` makes `Client.Do` follow the redirect it is answered with (301, 302, 303, 307, 308) as a browser does, up to ten, and answer the last response with the ones it followed in `Response.Redirects`. A 303, and a 301 or 302 to a POST, become a GET with no body; a 307 and a 308 keep the method and body. False answers the redirect itself.
+
+### `bitetest.Form`
+
+```go
+type Form map[string]any
+```
+
+Form is the body of a form request: the field names a browser sends, which are the wire names the route reads, each with its value. A value is a string or anything that prints as one (a number, a bool, a `time.Time` as RFC 3339, a `fmt.Stringer`, an `encoding.TextMarshaler`); a slice sends the field once for each element, which is how a list field arrives; a nil value is left out, as an absent `Opt` is; a [`FileField`](#bitetestfilefield), or a slice of them, is a file. [`PostForm`](#bitetestclientpostform) sends it urlencoded, or as `multipart/form-data` when it holds a file. The fields are sent in the order of their names.
+
+### `bitetest.FileField`
+
+```go
+type FileField struct {
+	Name        string
+	ContentType string
+	Data        []byte
+}
+```
+
+FileField is a file of a [`Form`](#bitetestform), made with [`File`](#bitetestfile). `Name` is the file name sent with it, `upload` when empty, since a file part needs one. `ContentType` is the media type the client declares for it, `application/octet-stream` when empty; bites checks the content, never this. `Data` is the file's bytes.
+
+### `bitetest.File`
+
+```go
+func File(name string, data []byte) FileField
+```
+
+File is a file for a `Form`: `name` is the file name a browser sends and `data` its bytes. Set `ContentType` on the result to declare a media type.
+
+```go
+cover := bitetest.File("c.png", png)
+cover.ContentType = "image/png"
+c.PostForm("/listings", bitetest.Form{"title": "Flat", "cover": cover}).Expect(201)
+```
+
+### `bitetest.Response`
+
+```go
+type Response struct {
+	Status int
+	Header bites.Header
+	Body   []byte
+	// Redirects are the redirects a Client followed to reach this response, first to last.
+	Redirects []*Response
+}
+```
+
+Response is one response read back, bound to the test that sent the request. `Status` is the status code, `Header` holds the header fields with their names lower-cased, and `Body` is the body bytes (a chunked body is decoded). `Redirects` holds the responses of the redirects a [`Client`](#bitetestclient) followed to reach this one (`Request.Follow`), each with its status, `Location` and cookies, and is nil when none was followed. A Response made by hand has no test to fail and its `Expect` methods and `JSON` panic.
+
+### `bitetest.Response.Expect`
+
+```go
+func (r *Response) Expect(status int) *Response
+```
+
+Expect fails the test unless the status is `status`, naming the request, the status it got, the header and the body, and returns `r`, so a check chains onto the next.
+
+```go
+got := bitetest.JSON[User](c.Get("/users/7").Expect(200))
+```
+
+### `bitetest.Response.ExpectInvalid`
+
+```go
+func (r *Response) ExpectInvalid(locations ...string) *Response
+```
+
+ExpectInvalid fails the test unless the answer is a 400 problem+json whose `errors` name every one of `locations`, each as the wire location the field reads from (`"body.title"`, `"query.limit"`, `"path.id"`, `"header.x-token"`): the answer a client sees for an Input that does not hold ([ADR 0012](../adr/0012-client-errors-are-400-problem-json.md)). It reads the errors' `location` and does not match the text, so a reworded message does not break it. Other locations in the answer are allowed; with none given it requires only the 400. It returns `r`.
+
+```go
+c.Post("/notes", NoteBody{}).ExpectInvalid("body.title")
+```
+
+### `bitetest.Response.ExpectHeader`
+
+```go
+func (r *Response) ExpectHeader(name, value string) *Response
+```
+
+ExpectHeader fails the test unless the header field `name`, by any case, has `value` as its first value; an empty `value` requires the field to be absent or empty. It returns `r`.
+
+### `bitetest.JSON`
+
+```go
+func JSON[T any](r *Response) T
+```
+
+JSON decodes the body of `r` as a `T` and returns it, as a client of the app reads it: with the app's own codec and naming policy ([ADR 0027](../adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)), so an answer fills the handler's own output type, an `Opt`, a `Null`, a `Date` and a tagged union included (`created_at` fills `CreatedAt` under `SnakeCase`, a union's variant is chosen by its discriminator). The read is lenient where a request is strict: a member `T` has no field for is skipped, and a member the answer left out leaves its field zero, even one a request would require. A member of the wrong type, or a body that is not JSON, fails the test with the status, the type, the error and the body. For a type the app's codec has no plan for (`map[string]any`, `any`, a type with a channel field) the body is read with `encoding/json/v2` instead, matching a member to a field ignoring case, underscores and dashes. It does not look at the status: `Expect` it first, since a problem+json answer decoded as a success type gives the fields it shares and zero for the rest. A test of the exact wire names compares `Text`.
+
+```go
+got := bitetest.JSON[User](c.Get("/users/7").Expect(200))
+```
+
+### `bitetest.Response.Text`
+
+```go
+func (r *Response) Text() string
+```
+
+Text is the body as a string.
+
+### `bitetest.Response.Get`
+
+```go
+func (r *Response) Get(name string) string
+```
+
+Get returns the first value of a header, by any case of its name, or the empty string when there is none.
 
 ## The WebSocket client
 
-A WebSocket route is tested by dialling it over the same in-memory connections ([ADR 0074](../adr/0074-the-bitetest-websocket-client-reads-on-its-own-goroutine-and-times-out-in-real-time.md)). Every method fails the test with `tb.Fatal` rather than returning an error, except `TryDialWS` and `TryRead`, which return what a test about a refusal or a close needs.
+A WebSocket route is tested by dialling it over the same in-memory connections ([ADR 0074](../adr/0074-the-bitetest-websocket-client-reads-on-its-own-goroutine-and-times-out-in-real-time.md)). Every method fails the test rather than returning an error, except `TryDial` and `TryRead`, which return what a test about a refusal or a close needs.
 
-### `bitetest.WSRequest`
-
-```go
-type WSRequest struct {
-	Target string
-	Header map[string][]string
-	// Remote is the client address the server sees; "203.0.113.9:4000" if empty.
-	Remote string
-	NoAutoPong bool
-	Timeout time.Duration
-}
-```
-
-WSRequest is the handshake to send. `Target` is the path and query of the route. `Header` adds fields (an `Origin`, a cookie), each with its values as in `Request.Header`, or replaces the `Host`, which is `test`; the upgrade headers and the key are set by the client. `NoAutoPong` stops the client answering the server's pings, for the test of the missed pong. `Timeout` is how long a read waits in real time (when zero, five seconds or the wait [`WaitEnv`](#bitetestwaitenv) sets); the server's own timeouts run on the app's clock and are moved with `Clock.Advance`.
-
-### `bitetest.Server.DialWS`
+### `bitetest.Client.Dial`
 
 ```go
-func (s *Server) DialWS(r WSRequest) *WS
+func (c *Client) Dial(target string) *WS
 ```
 
-DialWS opens a WebSocket to `r.Target` and requires the 101; it fails the test, printing the answer, otherwise. It also checks the `Sec-WebSocket-Accept` the server sent.
+Dial opens a WebSocket to `target`, a path and a query, with the Client's cookies and header fields (`WithHeader` gives an `Origin` or a credential), and requires the 101; it fails the test, printing the answer, otherwise. It also checks the `Sec-WebSocket-Accept` the server sent.
 
-### `bitetest.Server.TryDialWS`
+### `bitetest.Client.TryDial`
 
 ```go
-func (s *Server) TryDialWS(r WSRequest) (*WS, Response)
+func (c *Client) TryDial(target string) (*WS, *Response)
 ```
 
-TryDialWS sends the handshake and returns the client when the server answered 101, or a nil client and the answer (a 400 naming a field, a 401 from a Provider, a 403 for an origin, a 404, a 405, a 426) when it did not.
+TryDial sends the handshake and returns the WebSocket when the server answered 101, or a nil WebSocket and the answer (a 400 naming a field, a 401 from a Provider, a 403 for an origin, a 404, a 405, a 426) when it did not.
 
 ### `bitetest.WS`
 
 ```go
 type WS struct {
 	// Response is the 101 the server answered.
-	Response Response
+	Response *Response
 	// Has unexported fields.
 }
 ```
 
-WS is a WebSocket client after a successful handshake. One goroutine reads from the moment it is dialled, so the server's writes never wait on the test, and it answers each ping with a pong of the same payload before delivering the ping, unless `NoAutoPong` is set. Because it reads eagerly it cannot show a slow reader, and it sends only well-formed frames: the tests of [ADR 0037](../adr/0037-a-slow-reader-is-closed-not-buffered-forever.md) and of protocol errors use `Server.Dial` and bytes. The Send methods and `Close` may be called from several goroutines; the Read methods are for the test's goroutine.
+WS is a WebSocket client after a successful handshake. One goroutine reads from the moment it is dialled, so the server's writes never wait on the test, and it answers each ping with a pong of the same payload before delivering the ping, unless `NoAutoPong` was called. Because it reads eagerly it cannot show a slow reader, and it sends only well-formed frames: the tests of [ADR 0037](../adr/0037-a-slow-reader-is-closed-not-buffered-forever.md) and of protocol errors use `Client.Conn` and bytes. The Send methods and `Close` may be called from several goroutines; the Read methods are for the test's goroutine.
+
+### `bitetest.WS.NoAutoPong`
+
+```go
+func (w *WS) NoAutoPong()
+```
+
+NoAutoPong stops the client answering the server's pings, for the test of the missed pong: call it right after `Dial`, before the clock moves.
+
+### `bitetest.WS.ReadTimeout`
+
+```go
+func (w *WS) ReadTimeout(d time.Duration)
+```
+
+ReadTimeout sets how long a read of this socket waits in real time for the server, instead of five seconds or the wait [`WaitEnv`](#bitetestwaitenv) sets. The server's own timeouts run on the app's clock and are moved with `Clock.Advance`, not by this.
 
 ### `bitetest.WS.SendText`
 
@@ -392,13 +492,13 @@ func (w *WS) SendBinary(p []byte)
 
 SendBinary sends `p` as one binary message. A route whose message type is a struct closes the socket with [`CloseUnsupportedData`](./websocket.md#closeunsupporteddata) (1003).
 
-### `bitetest.WS.SendJSON`
+### `bitetest.WS.Send`
 
 ```go
-func (w *WS) SendJSON(v any)
+func (w *WS) Send(v any)
 ```
 
-SendJSON sends `v` as one text message, written as the app writes JSON: with its naming policy and its codec, so the route's own message type, with no `json` tags, arrives under the wire names the route reads (`{"text":...}` under `SnakeCase`, not `{"Text":...}`). A value the app's codec cannot write fails the test with the reason; send hand-written JSON with `SendText`.
+Send sends `v` as one text message, written as the app writes JSON: with its naming policy and its codec, so the route's own message type, with no `json` tags, arrives under the wire names the route reads (`{"text":...}` under `SnakeCase`, not `{"Text":...}`). A value the app's codec cannot write fails the test with the reason; send hand-written JSON with `SendText`.
 
 ### `bitetest.WS.SendFragments`
 
@@ -443,26 +543,22 @@ Leave drops the connection with no Close frame, as a client whose network died d
 ### `bitetest.WS.TryRead`
 
 ```go
-func (w *WS) TryRead(d time.Duration) (Message, error)
+func (w *WS) TryRead(d time.Duration) (Frame, error)
 ```
 
-TryRead returns the next message the server sent, or the error that ended the connection (`io.EOF` when the server closed it), or a timeout error when nothing came in `d` of real time (the `WSRequest`'s `Timeout` when `d` is zero). After the connection ended every call returns the same error.
+TryRead returns the next frame the server sent, pings and pongs included, or the error that ended the connection (`io.EOF` when the server closed it), or a timeout error when nothing came in `d` of real time (the socket's `ReadTimeout` when `d` is zero). After the connection ended every call returns the same error. It is how a test reads a binary frame or a ping with its `Kind`.
 
-### `bitetest.WS.Read`
+### `bitetest.Read`
 
 ```go
-func (w *WS) Read() Message
+func Read[T any](ws *WS) T
 ```
 
-Read returns the next message of any kind, pings and pongs included, and fails the test if the connection ended or nothing came in time.
-
-### `bitetest.WS.ReadData`
+Read decodes the next text message of `ws` as a `T` and returns it, skipping pings and pongs (a heartbeat that fell due while the test moved the clock). It decodes as the app's clients do, with its codec and naming policy, so `bitetest.Read[ServerFrame](ws).Activity.Get()` works on the route's own types, an `Opt`, a `Null` and a tagged union included, with the leniency and the fallback of [`JSON`](#bitetestjson). It fails the test when the next frame is a Close or a binary frame, the connection ended, nothing came in time, or the message is not a `T`.
 
 ```go
-func (w *WS) ReadData() Message
+line := bitetest.Read[Line](ws)
 ```
-
-ReadData returns the next text or binary message, skipping pings and pongs (a heartbeat that fell due while the test moved the clock), and fails the test on anything else.
 
 ### `bitetest.WS.ReadText`
 
@@ -470,15 +566,7 @@ ReadData returns the next text or binary message, skipping pings and pongs (a he
 func (w *WS) ReadText() string
 ```
 
-ReadText returns the next text message as a string, and fails the test if it is binary (see `ReadData`).
-
-### `bitetest.WS.ReadJSON`
-
-```go
-func (w *WS) ReadJSON(v any)
-```
-
-ReadJSON decodes the next text message into `v` as [`Message.JSON`](#bitetestmessagejson) does, with the app's codec, so `var f ServerFrame; ws.ReadJSON(&f); f.Activity.Get()` works on the route's own types (see `ReadData`). A message that does not decode fails the test.
+ReadText returns the next text message as a string, skipping pings and pongs, and fails the test if it is binary or anything else.
 
 ### `bitetest.WS.ReadPing`
 
@@ -486,7 +574,7 @@ ReadJSON decodes the next text message into `v` as [`Message.JSON`](#bitetestmes
 func (w *WS) ReadPing() string
 ```
 
-ReadPing returns the payload of the next ping, skipping pongs, and fails the test on any other message. The client has already answered it unless `NoAutoPong` is set.
+ReadPing returns the payload of the next ping, skipping pongs, and fails the test on any other frame. The client has already answered it unless `NoAutoPong` was called.
 
 ### `bitetest.WS.ReadClose`
 
@@ -512,28 +600,20 @@ func (w *WS) ExpectEOF()
 
 ExpectEOF requires the connection to end, discarding any messages still in flight.
 
-### `bitetest.WS.Quiet`
+### `bitetest.WS.ExpectNothing`
 
 ```go
-func (w *WS) Quiet()
+func (w *WS) ExpectNothing()
 ```
 
-Quiet fails the test if the server has sent the socket a data message or a Close the test has not read. It is [`Pending`](#bitetestwspending) that fails when the list is not empty, so it waits exactly as Pending does (a ping with a payload of its own, read up to its pong, with no real-time wait) and the failure names the first message that arrived. It is how a test says that something did not arrive, such as a message of a Topics for a private room read by the socket of someone outside it: publish, then call `Quiet` on that socket. A message a handler or an application goroutine has not queued yet when the ping is read is not waited for; a message sent only after the clock moves is tested by moving the clock first. The test fails if the connection ended or the pong does not come within the `WSRequest`'s `Timeout`. **Three cases pass too early**, because the frame is queued by a goroutine the ping does not wait for: a frame that another socket's handler publishes (ping that socket first, so its handler has run, then call `Quiet` on this one), a frame a socket's `OnClose` sends after the client closed it (wait for the close to be handled, such as with `waitFor` on the Topics' `Len`), and a frame carried by a broker that delivers on its own goroutine, as `modules/pgnotify` does and `bitetest.Broker` does after [`Async`](#bitetestbrokerasync) (the test of such a path calls [`Broker.Settle`](#bitetestbrokersettle) before `Quiet`, or reads the frame it expects and asserts the absence only once that frame arrived).
+ExpectNothing fails the test if the server has sent the socket a data frame or a Close the test has not read: it sends a ping with a payload of its own and reads up to the pong that answers it, which the engine queues behind every frame already queued, so no real-time wait is spent, and the failure names the first frame that arrived. It is how a test says that something did not arrive, such as a message of a Topics for a private room read by the socket of someone outside it: publish, then call `ExpectNothing` on that socket. A frame a handler or an application goroutine has not queued yet when the ping is read is not waited for; a frame sent only after the clock moves is tested by moving the clock first. The frames it consumed are not left to read. The test fails if the connection ended or the pong does not come within the socket's `ReadTimeout`. **Three cases pass too early**, because the frame is queued by a goroutine the ping does not wait for: a frame that another socket's handler publishes (ping that socket first, so its handler has run, then call `ExpectNothing` on this one), a frame a socket's `OnClose` sends after the client closed it (wait for the close to be handled, such as with `waitFor` on the Topics' `Len`), and a frame carried by a broker that delivers on its own goroutine, as `modules/pgnotify` does and `bitetest.Broker` does after [`Async`](#bitetestbrokerasync) (the test of such a path calls [`Broker.Settle`](#bitetestbrokersettle) before `ExpectNothing`, or reads the frame it expects and asserts the absence only once that frame arrived).
 
-### `bitetest.WS.Pending`
-
-```go
-func (w *WS) Pending() []Message
-```
-
-Pending returns the text and binary messages the server queued for the socket before the call, in the order they were sent, and removes them from what the test has still to read; it returns nil when there are none. It is for a test that checks what arrived without knowing how many messages to read, such as the frames another socket's handler produced after the test pinged that socket. It waits as `Quiet` does, and the three cases that pass too early for `Quiet` are too early for it. If the server's Close is among the messages it is the last one returned, with `Kind` `Close`, and Pending does not wait for a pong, since a closed connection answers nothing; a test that wants no Close checks the last `Kind`. The test fails if the connection ended with no Close, or the pong does not come within the `WSRequest`'s `Timeout`.
-
-### `bitetest.Message`
+### `bitetest.Frame`
 
 ```go
-type Message struct {
-	Kind Kind
-	// Data is the payload of a text, binary, ping or pong message; for a Close, the raw payload.
+type Frame struct {
+	Kind FrameKind
+	// Data is the payload of a text, binary, ping or pong frame; for a Close, the raw payload.
 	Data []byte
 	// Code and Reason are the status and reason of a Close; Code is 1005 when none was sent.
 	Code   uint16
@@ -541,36 +621,28 @@ type Message struct {
 }
 ```
 
-Message is one thing the server sent: a whole text or binary message (fragments are joined), a ping or pong with its payload, or a Close.
+Frame is one thing the server sent: a whole text or binary message (fragments are joined), a ping or pong with its payload, or a Close. `TryRead` returns it.
 
-### `bitetest.Message.Text`
+### `bitetest.Frame.Text`
 
 ```go
-func (m Message) Text() string
+func (m Frame) Text() string
 ```
 
 Text is `Data` as a string.
 
-### `bitetest.Message.JSON`
+### `bitetest.FrameKind`
 
 ```go
-func (m Message) JSON(v any) error
+type FrameKind uint8
 ```
 
-JSON decodes `Data` into `v`, a pointer, as the app's clients read it: with the app's codec and naming policy, an `Opt`, a `Null` and a tagged union included, with the leniency and the fallback of [`Response.JSON`](#bitetestresponsejson).
+FrameKind is what a `Frame` is. It has a `String` method that gives its name (`text`, `binary`, `ping`, `pong`, `close`).
 
-### `bitetest.Kind`
-
-```go
-type Kind uint8
-```
-
-Kind is what a `Message` is. It has a `String` method that gives its name (`text`, `binary`, `ping`, `pong`, `close`).
-
-### `bitetest.Kind.String`
+### `bitetest.FrameKind.String`
 
 ```go
-func (k Kind) String() string
+func (k FrameKind) String() string
 ```
 
 String is the name of the kind.
@@ -578,7 +650,7 @@ String is the name of the kind.
 ### `bitetest.Text`
 
 ```go
-const Text Kind = ...
+const Text FrameKind = ...
 ```
 
 The kind of a text message.
@@ -586,7 +658,7 @@ The kind of a text message.
 ### `bitetest.Binary`
 
 ```go
-const Binary Kind = ...
+const Binary FrameKind = ...
 ```
 
 The kind of a binary message.
@@ -594,7 +666,7 @@ The kind of a binary message.
 ### `bitetest.Ping`
 
 ```go
-const Ping Kind = ...
+const Ping FrameKind = ...
 ```
 
 The kind of a ping.
@@ -602,7 +674,7 @@ The kind of a ping.
 ### `bitetest.Pong`
 
 ```go
-const Pong Kind = ...
+const Pong FrameKind = ...
 ```
 
 The kind of a pong.
@@ -610,27 +682,32 @@ The kind of a pong.
 ### `bitetest.Close`
 
 ```go
-const Close Kind = ...
+const Close FrameKind = ...
 ```
 
 The kind of a Close frame; its `Code` and `Reason` are set.
 
 ## The event stream client
 
-### `bitetest.Server.OpenEvents`
+### `bitetest.Client.Events`
 
 ```go
-func (s *Server) OpenEvents(r Request) *EventStream
+func (c *Client) Events(target string) *EventStream
 ```
 
-OpenEvents sends `r` (a GET when `Method` is empty) on a new connection and reads the head of the answer, which must be a 200 with the content type `text/event-stream`: the answer of a route that returns `bites.Events[T]`. Any other answer fails the test with its status and body; test such an answer with `Do`. The events are then read with `Next` as the app sends them, and the connection is closed when the test ends, or earlier by `Close`.
+Events sends a GET for `target` with the Client's cookies and header fields and reads the head of the answer, which must be a 200 with the content type `text/event-stream`: the answer of a route that returns `bites.Events[T]`. Any other answer fails the test with its status and body; test such an answer with `Get`. The events are then read with `Next` as the app sends them, and the connection is closed when the test ends, or earlier by `Close`. A `Last-Event-ID` is given with `WithHeader`.
+
+```go
+events := c.Events("/orders/7/events")
+ev := events.Next()
+```
 
 ### `bitetest.EventStream`
 
 ```go
 type EventStream struct {
 	Status int
-	Header map[string][]string
+	Header bites.Header
 	// Has unexported fields.
 }
 ```
@@ -643,7 +720,7 @@ EventStream is a Server-Sent Events answer being read as it arrives. `Status` is
 func (e *EventStream) Next() Event
 ```
 
-Next returns the next event or comment, and fails the test if the stream ended or nothing came in five real seconds (or the wait [`WaitEnv`](#bitetestwaitenv) sets).
+Next returns the next event, skipping comment lines, and fails the test if the stream ended or nothing came in five real seconds (or the wait [`WaitEnv`](#bitetestwaitenv) sets). A test that waits for a comment uses `TryNext`.
 
 ### `bitetest.EventStream.TryNext`
 
@@ -651,7 +728,7 @@ Next returns the next event or comment, and fails the test if the stream ended o
 func (e *EventStream) TryNext(d time.Duration) (Event, error)
 ```
 
-TryNext returns the next event or comment, `io.EOF` once the app has ended the stream, or a timeout error when nothing came in `d` of real time (when `d` is zero, five seconds or the wait [`WaitEnv`](#bitetestwaitenv) sets). After the stream ended every call returns the same error.
+TryNext returns the next event or comment, `io.EOF` once the app has ended the stream, or a timeout error when nothing came in `d` of real time (when `d` is zero, five seconds or the wait [`WaitEnv`](#bitetestwaitenv) sets). A comment line comes back as an `Event` with only `Comment` set. After the stream ended every call returns the same error.
 
 ### `bitetest.EventStream.Close`
 
@@ -673,7 +750,7 @@ type Event struct {
 }
 ```
 
-Event is one thing a Server-Sent Events answer sent, as it was written: `ID`, `Name` (the `event` field, empty when the app sent none), `Data` (the data fields joined by `\n`) and `Retry`, or, for a comment line, only `Comment`. An event with only a `Retry`, which a browser would not dispatch, is returned too. A handler that writes a comment as soon as it is ready (after subscribing to what it streams) lets a test wait for it before it publishes.
+Event is one thing a Server-Sent Events answer sent, as it was written: `ID`, `Name` (the `event` field, empty when the app sent none), `Data` (the data fields joined by `\n`) and `Retry`, or, for a comment line, only `Comment`. An event with only a `Retry`, which a browser would not dispatch, is returned too. A handler that writes a comment as soon as it is ready (after subscribing to what it streams) lets a test wait for it with `TryNext` before it publishes.
 
 ## The API document
 
@@ -707,7 +784,7 @@ UpdateEnv is the name of the environment variable that makes [`Document`](#bitet
 const WaitEnv = "BITETEST_WAIT"
 ```
 
-WaitEnv is the name of the environment variable that sets how long bitetest waits in real time for the server before it fails the test: a Go duration such as `30s`. Unset, the wait is five seconds. It is for a machine slower than the one the tests were written on, a shared CI runner, where an answer that took two seconds on a laptop takes ten; it changes the default of every real-time wait of `Do`, `Read`, `WaitEnded`, `OpenEvents`, `EventStream.Next` and `TryNext` with `d` zero, a `WSRequest` with `Timeout` zero and a `BrokerSuite` with `Wait` zero, and not the server's own timeouts, which run on the App's clock. A value that is not a positive duration fails every test that waits, naming the value. A failure at the default wait says it can be raised (`no response in 5 s; a slower machine can set BITETEST_WAIT=30s`), and one at a wait it set names it (`no response in 30 s (BITETEST_WAIT)`). The variable is read once per test process. Decision: [ADR 0074](../adr/0074-the-bitetest-websocket-client-reads-on-its-own-goroutine-and-times-out-in-real-time.md).
+WaitEnv is the name of the environment variable that sets how long bitetest waits in real time for the server before it fails the test: a Go duration such as `30s`. Unset, the wait is five seconds. It is for a machine slower than the one the tests were written on, a shared CI runner, where an answer that took two seconds on a laptop takes ten; it changes the default of every real-time wait of `Do`, `ReadResponse`, `WaitEnded`, `Events`, `Dial`, `WS.TryRead` with `d` zero (and the `ReadTimeout` a socket starts with), `EventStream.Next` and `TryNext` with `d` zero and a `BrokerSuite` with `Wait` zero, and not the server's own timeouts, which run on the App's clock. A value that is not a positive duration fails every test that waits, naming the value. A failure at the default wait says it can be raised (`no response in 5 s; a slower machine can set BITETEST_WAIT=30s`), and one at a wait it set names it (`no response in 30 s (BITETEST_WAIT)`). The variable is read once per test process. Decision: [ADR 0074](../adr/0074-the-bitetest-websocket-client-reads-on-its-own-goroutine-and-times-out-in-real-time.md).
 
 ### `bitetest.DiffDocuments`
 
@@ -735,17 +812,16 @@ Clock is a `bites.Clock` that moves only when [`Advance`](#bitetestclockadvance)
 func TestTimeout(t *testing.T) {
 	clk := bitetest.NewClock()
 	app := bites.New(bites.Options{Clock: clk})
-	app.Public()
 	started := make(chan struct{})
 	app.Public().Get("/slow", func(ctx context.Context, in struct{}) (bites.Text, error) {
 		close(started)
 		<-ctx.Done()
 		return bites.Text{}, ctx.Err()
 	}, bites.Timeout(time.Second))
-	srv := bitetest.Start(t, app)
+	c := bitetest.New(t, app)
 
-	done := make(chan bitetest.Response, 1)
-	go func() { done <- srv.Do(bitetest.Request{Method: "GET", Target: "/slow"}) }()
+	done := make(chan *bitetest.Response, 1)
+	go func() { done <- c.Get("/slow") }()
 	<-started
 	clk.Advance(time.Second)
 	if res := <-done; res.Status != 503 {
@@ -834,7 +910,7 @@ Peer returns a Broker on the same bus: another instance of the application.
 func (b *Broker) Async()
 ```
 
-Async makes every subscription on the bus deliver on a goroutine of its own, in the order of the Publish calls for that subscription, as `modules/pgnotify` does: Publish returns before the sockets have the message. Use it for a test of a path that production reaches through such a broker, where the frame may arrive after the code that published it moved on; the test then reads the frame it expects, or calls [`Settle`](#bitetestbrokersettle) and then `Quiet` or `Pending`, instead of assuming it arrived. Leave it off, the default, for every other test: delivery on the publisher's goroutine needs no wait. Call it before the first Publish. A subscription that stopped is delivered nothing more, queued payloads included.
+Async makes every subscription on the bus deliver on a goroutine of its own, in the order of the Publish calls for that subscription, as `modules/pgnotify` does: Publish returns before the sockets have the message. Use it for a test of a path that production reaches through such a broker, where the frame may arrive after the code that published it moved on; the test then reads the frame it expects, or calls [`Settle`](#bitetestbrokersettle) and then `ExpectNothing`, instead of assuming it arrived. Leave it off, the default, for every other test: delivery on the publisher's goroutine needs no wait. Call it before the first Publish. A subscription that stopped is delivered nothing more, queued payloads included.
 
 ### `bitetest.Broker.Fail`
 
@@ -876,6 +952,14 @@ func (b *Broker) Accepts(name string) error
 
 Accepts accepts any name; it is part of `realtime.Broker`.
 
+### `bitetest.Broker.Ready`
+
+```go
+func (b *Broker) Ready() bool
+```
+
+Ready reports true: a `Broker` has no connection to lose, so it is ready from the moment it exists. It is what lets `app.Manage(bitetest.NewBroker())` take the `Broker` as a Component, as it takes a `realtime.LocalBroker`, and feed `/readyz` with it.
+
 ### `bitetest.Broker.Publish`
 
 ```go
@@ -890,7 +974,7 @@ Publish delivers `payload` to every live subscription to `name` on the bus, this
 func (b *Broker) Settle()
 ```
 
-Settle returns once the bus is idle: no payload is queued and none is being delivered, under `Async`. It is how a test asserts that something did not arrive without a real-time wait: publish, `Settle`, then ask the receiving side (`WS.Quiet`, a counter the subscriber would have bumped). It waits for every delivery queued before the call and for the deliveries those publish in turn, since it returns only when nothing is queued or running; a chain that never ends, or a publisher on another goroutine that keeps publishing, keeps it waiting. Without `Async` delivery has finished when Publish returns, so Settle returns at once. It does not wait for what a delivery causes after its callback returned: a frame a Topics wrote to a socket still travels through the in-memory connection, which [`WS.Quiet`](#bitetestwsquiet) and [`WS.Pending`](#bitetestwspending) wait for with a ping, so call `Settle` first and `Quiet` after it. `Gap` callbacks run on the caller of `Gap` and are not deliveries. Called from inside a subscription's callback under `Async` it panics, because it would wait for its own delivery; call it from the test's goroutine, after the Publish that started the chain.
+Settle returns once the bus is idle: no payload is queued and none is being delivered, under `Async`. It is how a test asserts that something did not arrive without a real-time wait: publish, `Settle`, then ask the receiving side (`WS.ExpectNothing`, a counter the subscriber would have bumped). It waits for every delivery queued before the call and for the deliveries those publish in turn, since it returns only when nothing is queued or running; a chain that never ends, or a publisher on another goroutine that keeps publishing, keeps it waiting. Without `Async` delivery has finished when Publish returns, so Settle returns at once. It does not wait for what a delivery causes after its callback returned: a frame a Topics wrote to a socket still travels through the in-memory connection, which [`WS.ExpectNothing`](#bitetestwsexpectnothing) waits for with a ping, so call `Settle` first and `ExpectNothing` after it. `Gap` callbacks run on the caller of `Gap` and are not deliveries. Called from inside a subscription's callback under `Async` it panics, because it would wait for its own delivery; call it from the test's goroutine, after the Publish that started the chain.
 
 ### `bitetest.Broker.FailSubscriptions`
 

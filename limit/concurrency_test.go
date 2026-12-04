@@ -106,7 +106,7 @@ func TestRequestsOverTheLimitWaitAndRunInTheOrderTheyArrived(t *testing.T) {
 	rig := newLimiterRig()
 	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 4})
 	srv := startWith(t, func(app *bites.App) { app.Public().Get("/r", rig.handler, bites.Use(lim)) })
-	chs := make([]<-chan bitetest.Response, 5)
+	chs := make([]<-chan *bitetest.Response, 5)
 	for i := range chs {
 		chs[i] = doAsync(srv, req("GET", "/r?id="+strconv.Itoa(i)))
 		want := i
@@ -162,7 +162,7 @@ func TestARequestPastTheBacklogIsA503ProblemNamingTheLimiterWithRetryAfter(t *te
 		t.Fatalf("%+v", s)
 	}
 	close(rig.release)
-	for _, ch := range []<-chan bitetest.Response{running, waiting} {
+	for _, ch := range []<-chan *bitetest.Response{running, waiting} {
 		if r := wait(t, ch); r.Status != 200 {
 			t.Fatalf("%d", r.Status)
 		}
@@ -210,7 +210,7 @@ func TestAClientThatDisconnectsWhileQueuedLeavesTheBacklogAndFreesItsPlace(t *te
 	srv := startWith(t, func(app *bites.App) { app.Public().Get("/r", rig.handler, bites.Use(lim)) }, func(o *bites.Options) { o.Observers = append(o.Observers, rec) })
 	running := doAsync(srv, req("GET", "/r"))
 	<-rig.entered
-	c := srv.Dial("203.0.113.9:1")
+	c := srv.Conn("203.0.113.9:1")
 	fmt.Fprint(c, "GET /r HTTP/1.1\r\nHost: x\r\n\r\n")
 	limiterUntil(t, "the client waiting", func() bool { return lim.Stats().Waiting == 1 })
 	c.Close()
@@ -219,7 +219,7 @@ func TestAClientThatDisconnectsWhileQueuedLeavesTheBacklogAndFreesItsPlace(t *te
 	next := doAsync(srv, req("GET", "/r"))
 	limiterUntil(t, "the next request waiting", func() bool { return lim.Stats().Waiting == 1 })
 	close(rig.release)
-	for _, ch := range []<-chan bitetest.Response{running, next} {
+	for _, ch := range []<-chan *bitetest.Response{running, next} {
 		if r := wait(t, ch); r.Status != 200 {
 			t.Fatalf("%d", r.Status)
 		}
@@ -289,7 +289,7 @@ func TestABurstOfTenTimesTheLimitRunsLimitAtOnceQueuesBacklogAndRefusesTheRest(t
 	rec := &shedRecorder{}
 	srv := startWith(t, func(app *bites.App) { app.Public().Get("/r", rig.handler, bites.Use(lim)) }, func(o *bites.Options) { o.Observers = append(o.Observers, rec) })
 	const burst = 10 * running
-	chs := make([]<-chan bitetest.Response, burst)
+	chs := make([]<-chan *bitetest.Response, burst)
 	for i := range chs {
 		chs[i] = doAsync(srv, req("GET", "/r"))
 	}
@@ -348,7 +348,7 @@ func TestShutdownSendsTheWaitingRequestsAwayAndLetsTheRunningOnesFinish(t *testi
 	})
 	running := doAsync(srv, req("GET", "/r"))
 	<-rig.entered
-	var waiting []<-chan bitetest.Response
+	var waiting []<-chan *bitetest.Response
 	for range 3 {
 		waiting = append(waiting, doAsync(srv, req("GET", "/r")))
 	}
@@ -403,7 +403,7 @@ func TestOneLimiterOnAGroupIsOneLimitForItsRoutesAndOneForEachRouteIsALimitEach(
 	o2 := doAsync(srv, req("GET", "/own2"))
 	<-rig.entered
 	close(rig.release)
-	for _, ch := range []<-chan bitetest.Response{a, o1, o2} {
+	for _, ch := range []<-chan *bitetest.Response{a, o1, o2} {
 		if r := wait(t, ch); r.Status != 200 {
 			t.Fatalf("%d", r.Status)
 		}
@@ -445,7 +445,7 @@ func TestARequestThatWaitedSaysSoInTheAccessLog(t *testing.T) {
 	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Observers: []bites.Observer{bites.AccessLog(bites.AccessLogOptions{Logger: slog.New(slog.NewTextHandler(lb, nil))})}})
 
 	app.Public().Get("/r", rig.handler, bites.Use(lim))
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	running := doAsync(srv, req("GET", "/r"))
 	<-rig.entered
 	waiting := doAsync(srv, req("GET", "/r"))
@@ -468,7 +468,7 @@ func TestAManyClientsThatLeaveWhileQueuedNeverLeakASlotOrAPlace(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			c := srv.Dial("203.0.113." + strconv.Itoa(1+i%200) + ":1")
+			c := srv.Conn("203.0.113." + strconv.Itoa(1+i%200) + ":1")
 			fmt.Fprint(c, "GET /r HTTP/1.1\r\nHost: x\r\n\r\n")
 			time.Sleep(time.Duration(i%7) * 10 * time.Millisecond) // some leave before MaxWait, some after, some as a slot frees
 			c.Close()

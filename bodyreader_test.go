@@ -77,11 +77,11 @@ func TestABodyReaderStreamsABodyLargerThanTheReadWindowWhateverItsMediaType(t *t
 func TestAChunkedBodyReaderBodyIsReadTheSameAndTheConnectionServesTheNextRequest(t *testing.T) {
 	srv := start(t, func(a *bites.App) { a.Public().Put("/files/{name}", sumBody, bites.MaxBody(4<<20)) })
 	body := strings.Repeat("xyz", 30000)
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	for range 2 {
 		fmt.Fprint(c, putHead("/files/a", "Transfer-Encoding: chunked\r\n\r\n")+chunked(body, 777))
-		if r := srv.Read(c, false); r.Status != 200 || r.Text() != bodySum(body) {
+		if r := srv.ReadResponse(c, false); r.Status != 200 || r.Text() != bodySum(body) {
 			t.Fatalf("%d %q", r.Status, r.Text())
 		}
 	}
@@ -114,13 +114,13 @@ func TestABodyReaderClientThatTricklesIsA408WhenTheBodyTimeoutPasses(t *testing.
 	app := bites.New(bites.Options{Clock: clk, Logger: quietLog()})
 
 	app.Public().Put("/files/{name}", sumBody, bites.MaxBody(1<<20), bites.BodyTimeout(10*time.Second))
-	srv := bitetest.Start(t, app)
-	c := srv.Dial("203.0.113.9:1")
+	srv := bitetest.New(t, app)
+	c := srv.Conn("203.0.113.9:1")
 	defer c.Close()
 	fmt.Fprint(c, putHead("/files/a", "Content-Length: 5000\r\n\r\n")+"only a little")
 	waitForTimer(t, clk, clk.Now().Add(10*time.Second))
 	clk.Advance(11 * time.Second)
-	r := srv.Read(c, false)
+	r := srv.ReadResponse(c, false)
 	if r.Status != 408 || !strings.Contains(r.Text(), "request body too slow") {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
@@ -128,11 +128,11 @@ func TestABodyReaderClientThatTricklesIsA408WhenTheBodyTimeoutPasses(t *testing.
 
 func TestABodyReaderBodyCutShortIsA400AndTheConnectionCloses(t *testing.T) {
 	srv := start(t, func(a *bites.App) { a.Public().Put("/files/{name}", sumBody, bites.MaxBody(1<<20)) })
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	fmt.Fprint(c, putHead("/files/a", "Content-Length: 5000\r\n\r\n")+"half")
 	c.(interface{ CloseWrite() error }).CloseWrite()
-	r := srv.Read(c, false)
+	r := srv.ReadResponse(c, false)
 	if r.Status != 400 || !strings.Contains(r.Text(), "request body ended early") || r.Get("connection") != "close" {
 		t.Fatalf("%d %v %s", r.Status, r.Header, r.Text())
 	}
@@ -177,11 +177,11 @@ func TestAKeptBodyReaderCannotReadTheNextRequestsBytes(t *testing.T) {
 			return bites.Text{Body: "ok"}, nil
 		}, bites.MaxBody(1<<20))
 	})
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	for _, body := range []string{"first-secret", "second-secret"} {
 		fmt.Fprint(c, putHead("/files/a", "Content-Length: "+strconv.Itoa(len(body))+"\r\n\r\n")+body)
-		if r := srv.Read(c, false); r.Status != 200 {
+		if r := srv.ReadResponse(c, false); r.Status != 200 {
 			t.Fatalf("%d %s", r.Status, r.Text())
 		}
 	}
@@ -213,25 +213,25 @@ func TestABodyReaderRouteBoundedByMaxInFlightAnswers503WithRetryAfterBeforeTheBo
 			return bites.Text{Body: "done"}, nil
 		}, bites.MaxBody(1<<20), bites.MaxInFlight(1))
 	})
-	c1 := srv.Dial("203.0.113.9:5000")
+	c1 := srv.Conn("203.0.113.9:5000")
 	fmt.Fprint(c1, putHead("/files/a", "Content-Length: 1\r\n\r\nx"))
 	<-entered
-	c2 := srv.Dial("203.0.113.9:5001")
+	c2 := srv.Conn("203.0.113.9:5001")
 	defer c2.Close()
 	fmt.Fprint(c2, putHead("/files/a", "Expect: 100-continue\r\nContent-Length: 1\r\n\r\n"))
-	r := srv.Read(c2, false)
+	r := srv.ReadResponse(c2, false)
 	if r.Status != 503 || r.Get("retry-after") != "5" || r.Get("connection") != "close" {
 		t.Fatalf("%d %v %s", r.Status, r.Header, r.Text())
 	}
 	close(release)
-	if r := srv.Read(c1, false); r.Status != 200 {
+	if r := srv.ReadResponse(c1, false); r.Status != 200 {
 		t.Fatalf("%d", r.Status)
 	}
 	c1.Close()
-	c3 := srv.Dial("203.0.113.9:5002")
+	c3 := srv.Conn("203.0.113.9:5002")
 	defer c3.Close()
 	fmt.Fprint(c3, putHead("/files/a", "Content-Length: 1\r\n\r\nx"))
-	if r := srv.Read(c3, false); r.Status != 200 {
+	if r := srv.ReadResponse(c3, false); r.Status != 200 {
 		t.Fatalf("the slot was not freed: %d", r.Status)
 	}
 }
@@ -264,14 +264,14 @@ func TestAByteSliceRouteWithAnEightMiBMaxBodyGetsADerivedBodyTimeoutThatIsLogged
 	app.Public().Put("/parts", echo, bites.MaxBody(8<<20))
 	app.Public().Put("/small", echo, bites.MaxBody(1<<20))
 	app.Public().Put("/set", echo, bites.MaxBody(8<<20), bites.BodyTimeout(45*time.Second))
-	srv := bitetest.Start(t, app)
-	c := srv.Dial("203.0.113.9:1")
+	srv := bitetest.New(t, app)
+	c := srv.Conn("203.0.113.9:1")
 	defer c.Close()
 	// 8 MiB / 128 KiB/s = 64 s, not 30 s: the deadline is armed 64 s ahead.
 	fmt.Fprint(c, "PUT /parts HTTP/1.1\r\nHost: x\r\nContent-Length: 5000000\r\n\r\nabc")
 	waitForTimer(t, clk, clk.Now().Add(64*time.Second))
 	clk.Advance(65 * time.Second)
-	if r := srv.Read(c, false); r.Status != 408 {
+	if r := srv.ReadResponse(c, false); r.Status != 408 {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 	log := lb.String()

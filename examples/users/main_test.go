@@ -11,7 +11,7 @@ import (
 // (ADR 0007), and the same app is then driven over memory (ADR 0027).
 func TestTheREADMEsRoutesRegisterAndAnswer(t *testing.T) {
 	app := newApp()
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/users/1?expand=true"})
 	if r.Status != 200 || r.Text() != `{"id":1,"name":"Ada","admin":true}` {

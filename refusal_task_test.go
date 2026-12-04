@@ -34,7 +34,7 @@ func TestEveryMistakeInAServiceOrATaskIsRefusedAtRegistrationWithTheMessageWritt
 			here()
 			a.Manage(bites.Service{Name: "queue", Stop: svcNoop})
 		},
-			"app: Manage is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.Start", false},
+			"app: Manage is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.New", false},
 		{"a nil Component is refused", func(a *bites.App) { here(); a.Manage(nil) },
 			"app: Manage: argument 1 is nil: give the value whose life the app manages", false},
 		{"a zero Task is refused", func(a *bites.App) { here(); a.Manage(bites.Task{}) },

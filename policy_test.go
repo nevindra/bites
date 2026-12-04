@@ -68,7 +68,7 @@ func polAs(tok string) map[string][]string {
 	return map[string][]string{"Authorization": {"Bearer " + tok}}
 }
 
-func polGet(srv *bitetest.Server, target, tok string) bitetest.Response {
+func polGet(srv *bitetest.Client, target, tok string) *bitetest.Response {
 	return srv.Do(bitetest.Request{Method: "GET", Target: target, Header: polAs(tok)})
 }
 
@@ -84,7 +84,7 @@ func TestAPolicyAllowsWhatItReturnsNilForAndItsErrorIsTheAnswer(t *testing.T) {
 	app := newQuietApp()
 	app.Provide(polBearer(nil))
 	app.Require(bites.Allow(isAdmin)).Get("/admin/{id}", polHandler)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if r := polGet(srv, "/admin/7", "ada"); r.Status != 200 || r.Text() != `"ada 7"` {
 		t.Fatalf("an admin: %d %s", r.Status, r.Text())
 	}
@@ -105,7 +105,7 @@ func TestAClientWithNoCredentialIsThe401OfTheProviderThePolicyNeedsAndThePolicyD
 		ran.Add(1)
 		return nil
 	})).Get("/me", polPlain)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if r := polGet(srv, "/me", ""); r.Status != 401 || r.Get("WWW-Authenticate") == "" {
 		t.Fatalf("no credential: %d %v", r.Status, r.Header)
 	}
@@ -126,7 +126,7 @@ func TestTheProviderAPolicyAndTheInputShareRunsOnceAndThePolicySeesTheSameValue(
 		seen = u.ID
 		return nil
 	})).Get("/admin/{id}", polHandler)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if r := polGet(srv, "/admin/3", "bob"); r.Status != 200 || r.Text() != `"bob 3"` {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
@@ -139,7 +139,7 @@ func TestAPolicyRunsBeforeTheInputIsDecodedSoADeniedClientLearnsNothingFromValid
 	app := newQuietApp()
 	app.Provide(polBearer(nil))
 	app.Require(bites.Allow(isAdmin)).Get("/admin/{id}", polHandler)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if r := polGet(srv, "/admin/not-a-number", "bob"); r.Status != 403 || strings.Contains(r.Text(), "path.id") {
 		t.Fatalf("a denied client with a bad path: %d %s", r.Status, r.Text())
 	}
@@ -166,7 +166,7 @@ func TestAPolicyRunsBeforeTheInputsOtherProvidersSoADeniedRequestPaysForNoneOfTh
 		return polTenant{Name: d.Tenant}, nil
 	})
 	app.Require(bites.Allow(isAdmin)).Get("/t", func(_ context.Context, in polTenantIn) (string, error) { return in.Tenant.Name, nil })
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	// No X-Tenant: a client who is denied gets the 403, not the 400 that names the header.
 	if r := polGet(srv, "/t", "bob"); r.Status != 403 {
 		t.Fatalf("a denied client without the tenant header: %d %s", r.Status, r.Text())
@@ -200,7 +200,7 @@ func TestThePoliciesOfTheRoutersOfARouteAndOfTheRouteAllRunOutermostFirstAndEach
 	inner.Require(bites.Allow(step("route", true))).Get("/yes", polPlain)
 	inner.Require(bites.Allow(step("route", false))).Get("/no", polPlain)
 	g.Get("/plain", polPlain)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	for _, tc := range []struct {
 		target string
 		status int
@@ -227,7 +227,7 @@ func TestARouteThatMustBePublicBesideAGroupWithAPolicyIsRegisteredOnAGroupOfTheS
 	admin.Get("/users/{id}", polHandler)
 	open := app.Public().Group("/admin")
 	open.Post("/sign-in", polPlain)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if r := srv.Do(bitetest.Request{Method: "POST", Target: "/admin/sign-in"}); r.Status != 200 {
 		t.Fatalf("the sign-in route: %d %s", r.Status, r.Text())
 	}
@@ -242,7 +242,7 @@ func TestAPolicyOnOneRouterClosesTheRoutesItCoversAndLeavesThoseOfAPublicRouterO
 	app.Public().Get("/health-ish", polPlain)
 	admin := app.Require(bites.Allow(isAdmin)).Group("/admin")
 	admin.Get("/stats", polPlain)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if r := polGet(srv, "/health-ish", ""); r.Status != 200 {
 		t.Fatalf("a route of the public app: %d", r.Status)
 	}
@@ -269,7 +269,7 @@ func TestATestSwapsWhoThePolicySeesByOverridingTheProviderNotThePolicy(t *testin
 		return polUser{ID: "fake", Admin: true}, nil
 	})
 	routes(g)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if r := polGet(srv, "/admin/stats", ""); r.Status != 200 {
 		t.Fatalf("the fake admin of the test: %d %s", r.Status, r.Text())
 	}
@@ -285,7 +285,7 @@ func TestTheResourceLevelCheckIsTheHandlersForbiddenAfterThePolicyHasLetASignedI
 		}
 		return bites.NoContent{}, nil
 	})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	del := func(target, tok string) int {
 		return srv.Do(bitetest.Request{Method: "DELETE", Target: target, Header: polAs(tok)}).Status
 	}
@@ -304,11 +304,11 @@ func TestAWebSocketRouteWithAPolicyRefusesTheHandshakeOfAClientItDenies(t *testi
 	app := newQuietApp()
 	app.Provide(polBearer(nil))
 	app.Require(bites.Allow(isAdmin)).WebSocket("/ws", wsHandler[struct{}, wsOut, wsMsg])
-	srv := bitetest.Start(t, app)
-	if w, r := srv.TryDialWS(bitetest.WSRequest{Target: "/ws", Header: polAs("bob")}); w != nil || r.Status != 403 {
+	srv := bitetest.New(t, app)
+	if w, r := srv.WithHeader("Authorization", "Bearer bob").TryDial("/ws"); w != nil || r.Status != 403 {
 		t.Fatalf("a user: %v %d", w != nil, r.Status)
 	}
-	w := srv.DialWS(bitetest.WSRequest{Target: "/ws", Header: polAs("ada")})
+	w := srv.WithHeader("Authorization", "Bearer ada").Dial("/ws")
 	w.Close(1000, "")
 }
 
@@ -318,7 +318,7 @@ func TestAStaticRouteRunsItsPolicyBeforeItLooksForTheFile(t *testing.T) {
 	app.Provide(polBearer(nil))
 	app.Require(bites.Allow(isAdmin)).Static("/reports", bites.Static{FS: files})
 	app.Public().Static("/public", bites.Static{FS: files})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if r := polGet(srv, "/reports/report.txt", ""); r.Status != 401 {
 		t.Fatalf("no credential: %d", r.Status)
 	}
@@ -340,7 +340,7 @@ func TestTheAPIDocumentAndTheMetricsPageStateTheirPolicyAsAnyRouteDoes(t *testin
 	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 	app.Require(bites.Allow(isAdmin)).ServeMetrics("/metrics", m)
 	app.Public().Get("/x", polPlain)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if r := polGet(srv, "/openapi.json", ""); r.Status != 200 {
 		t.Fatalf("the public document: %d", r.Status)
 	}
@@ -390,7 +390,7 @@ func TestADenialNamesThePolicyThatSaidNoInTheAccessLogAndNotInTheAnswer(t *testi
 	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(w, nil)), Observers: []bites.Observer{bites.AccessLog()}})
 	app.Provide(polBearer(nil))
 	app.Require(bites.Allow(isAdmin)).Get("/admin", polPlain)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	r := polGet(srv, "/admin", "bob")
 	if r.Status != 403 || strings.Contains(r.Text(), "isAdmin") {
 		t.Fatalf("%d %s", r.Status, r.Text())
@@ -419,7 +419,7 @@ func TestAPolicyReadsAHeaderThroughAFieldOfItsBundleWhichIsA400NamingIt(t *testi
 		}
 		return nil
 	})).Get("/ops", polPlain)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if r := polGet(srv, "/ops", ""); r.Status != 400 || !strings.Contains(r.Text(), "header.X-Role") {
 		t.Fatalf("no X-Role: %d %s", r.Status, r.Text())
 	}
@@ -440,7 +440,7 @@ func TestAPolicysPlainErrorIsA500AndItsStatusErrorIsTheAnswer(t *testing.T) {
 	app.Require(bites.Allow(func(context.Context, struct{}) error {
 		return bites.NewError(404, "no such thing")
 	})).Get("/gone", polPlain)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if r := polGet(srv, "/down", ""); r.Status != 500 || strings.Contains(r.Text(), "permission store") {
 		t.Fatalf("a policy that could not decide: %d %s", r.Status, r.Text())
 	}

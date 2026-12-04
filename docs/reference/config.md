@@ -4,19 +4,21 @@
 
 **Guide:** [configuration](../guide/configuration.md) · **Design:** [principles](../design/principles.md)
 
-`github.com/nevindra/bites/modules/config` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/config && go test ./...`. The decision is [ADR 0080](../adr/0080-configuration-is-a-module-that-fills-a-typed-struct-from-flags-environment-and-files.md). It depends on `go.yaml.in/yaml/v3` for YAML files, in its own `go.mod`.
+`github.com/nevindra/bites/modules/config` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/config && go test ./...`. The decision is [ADR 0080](../adr/0080-configuration-is-a-module-that-fills-a-typed-struct-from-flags-environment-and-files.md). It depends on `go.yaml.in/yaml/v3` for YAML files, in its own `go.mod`, and reads the rule tags of a field with the core's own parser, the one an Input's fields are read with ([ADR 0021](../adr/0021-validation-is-a-method-and-a-few-constraint-types.md)).
 
-A setting is read from the first origin that has it: flag, then environment, then file (a later file before an earlier one), then `Defaults`. The order is fixed and does not depend on the order of the options. The module reads no environment variable, no `os.Args` and no path by itself.
+A setting is read from the first origin that has it: the flag, then the environment, then the files (the last one given first), then the `default` tag. The order is fixed. The module reads no environment variable, no `os.Args` and no path by itself: `Load` takes `Sources`, and `Process` is the one place that reads the process.
 
 ## The struct
 
-The key of a field is its Go name in snake case joined with dots, under the naming policy of [ADR 0011](../adr/0011-one-naming-policy-for-wire-names.md): `DB.PoolMax` is `db.pool_max`, in a file nested as the struct is. Its variable is the `Env` prefix and the key in capitals, `APP_DB_POOL_MAX`, and its flag is the key with dashes, `-db-pool-max`. A `WireNames() map[string]string` method on the struct that has the field changes the word in all three forms. An embedded struct is flattened.
+A field is a setting by its tags, and its name is never derived from the Go name. `env:"DATABASE_URL"` names the variable, `flag:"listen"` names the flag (`-listen`), and a field has one or both. A field with neither is refused. A struct field with no tag groups the fields it holds, at any depth, and adds nothing to their names; an embedded struct does the same. The key of the setting in a JSON or YAML file is its variable name in lower case (`database_url`), or its flag name with `_` for `-` when it has no variable (`read_only`), and a file is one flat object.
 
-A field is a string, a bool (`true`, `false`, `1`, `0`), an integer, a float, a `time.Duration` (`5s`, `1m30s`; `30` has no unit and is refused), a `time.Time` (RFC 3339 with an offset), a `bites.Date`, a type with `UnmarshalText`, a `Secret`, a struct of these to any depth, or a slice of these. A slice is an array in a file and one comma-separated value in the environment and in a flag. A map and a slice of structs are read from a file only. A pointer, a channel, a function, an interface and a `bites.Null` are refused when `Load` is called.
+A field is a string, a bool (`true`, `false`, `1`, `0`), an integer, a float, a `time.Duration` (`5s`, `1m30s`; `30` has no unit and is refused), a `time.Time` (RFC 3339 with an offset), a `bites.Date`, a type with `UnmarshalText` (so a `bites.Secret` and a `bites.Key` are filled as text), or a slice of these. A slice is an array in a file and one comma-separated value in the environment and in a flag. A map and a slice of structs are read from a JSON or YAML file only; they take an `env` tag that names their key in the file, and the variable of that name is refused. Inside such a value a struct's fields have no tags and are read by their snake-case names (`PoolMax` is `pool_max`), and none takes a rule tag. A pointer, a channel, a function, an interface and a `bites.Null` are refused when `Load` is called.
 
-A plain field is required. A `bites.Opt[T]` may be absent: read it with `Get` and `Or`. A struct, at any depth, may have `Defaults() map[string]string` by Go field name, written as an operator would write it (`"Timeout": "5s"`, or `"DB.PoolMax": "20"` for a field of a nested struct); the outer struct's entry wins for a field both name. A list of plain values takes its default as the comma-separated text the environment takes (`"Origins": "https://a.example, https://b.example"`), each element checked by its type, and any origin that sets the list replaces it whole; a default on an `Opt`, a map, a list of structs or a struct is refused. A value that is present but wrong is never replaced by the default. `Descriptions() map[string]string` gives the usage its sentences.
+A plain field is required. A `bites.Opt[T]` may be absent: read it with `Get` and `Or`. The rules are the tags of an Input's field, read by the same code, so the words and the sentences are the same: `default:"5s"` fills what no origin sets, `validate:"min=1,max=100"`, `validate:"oneof=fast slow"`, `validate:"email"`, `validate:"min=1,max=3,unique,dive,min=2"` and `pattern:"^[a-z-]+$"` check it, and `example:"20"` is shown in the usage. A list of plain values takes its default as the comma-separated text the environment takes (`default:"https://a.example, https://b.example"`), and any origin that sets the list replaces it whole. A value that is present but wrong is never replaced by the default. A rule on a `time.Duration` is refused, since its bound would be counted in nanoseconds: check it in `Validate`. A default on an `Opt`, a map or a list of structs is refused.
 
-A named type carries the rules a type carries in an Input ([ADR 0021](../adr/0021-validation-is-a-method-and-a-few-constraint-types.md)): `Length`, `Range`, `Values` and `Check`, with the same sentences. `Items`, `Format` and `Pattern` are refused, with a message saying to put the rule in `Check`. The root struct may have `Validate() error`, run once after every setting decoded, which may return `bites.Invalid("db.pool_max", "must not exceed db.max_conns")` (several joined with `errors.Join`); a `Validate` on a nested struct is refused.
+A type that still carries a rule in a method (`Length`, `Range`, `Values`, `Check`, ...) is refused with the tag that says the same. A `Defaults`, `WireNames` or `Descriptions` method on the settings struct is refused, since each would be skipped in silence.
+
+The root struct may have `Validate() error` on its pointer receiver, run once after every setting decoded, which may return `bites.Invalid(&s.PoolMax, "must not exceed MAX_CONNS")` or `bites.InvalidAt("POOL_MAX", "must not exceed MAX_CONNS")` (several joined with `errors.Join`); each is listed under the variable name of the setting. A `Validate` on a group is refused.
 
 ### Registration-class refusals
 
@@ -24,132 +26,89 @@ These are panics when `Load` is called, before any origin is read, and each ends
 
 | Mistake | Message |
 |---|---|
-| a type that cannot be a setting | `config.Load[Config]: field DB.Conn has type net.Conn, which cannot be read from text; use a string and open it in main` |
+| a field with neither tag | `config.Load[Config]: field PoolMax has no env or flag tag, so no origin can fill it; write env:"POOL_MAX"` |
+| an `env` tag that is not a variable name | `config.Load[Config]: field A has the tag env:"9A", which is not a variable name (letters, digits and _, not starting with a digit; no options after a comma)` |
+| a `flag` tag that is not a flag name | `config.Load[Config]: field A has the tag flag:"-a", which is not a flag name (lower-case words joined by -): write the name without its dash` |
+| the flag `h` or `help` | `config.Load[Config]: field A has the tag flag:"help", which -h and -help own; choose another name` |
+| two fields with one variable, one flag or one file key | `config.Load[Config]: A and B are both read from the variable X; give one another env tag` |
+| a tag on a group | `config.Load[Config]: field DB is a struct, a group of settings, so it takes no tag: put the env, flag, default and validate tags on the fields it holds` |
+| a flag on a `Secret` or a `Key` | `config.Load[Config]: field Token is a bites.Secret, which has no flag, because the command line is visible to every user of the machine; remove the flag tag and set it by the variable or a file` |
+| a type that cannot be a setting | `config.Load[Config]: field Conn has type net.Conn, which cannot be read from text; use a string and open it in main` |
 | a pointer | `config.Load[Config]: field Trace is a *string; use bites.Opt[string] for a setting that may be missing` |
-| two fields with one key | `config.Load[Config]: DBUrl and DB.URL are both db_url (APP_DB_URL, -db-url); name one with WireNames` |
 | an unexported field | `config.Load[Config]: field cache is unexported, so no origin can fill it; export it or move it out of Config` |
-| `Items`, `Format` or `Pattern` | `config.Load[Config]: field Peers has an Items rule, which settings do not check; put the rule in a Check method` |
-| a default its type refuses | `config.Load[Config]: the default of Timeout, "5 seconds", is not a duration: expected a duration such as 5s or 1m30s` |
-| a list default with an element its type refuses | `config.Load[Config]: the default of Ports, "80,http", has element 1, "http", which is refused: expected an integer` |
-| a default for a map or a list of structs | `config.Load[Config]: Defaults names Tags, which is a map or a list of structs; those are read from a file only, so write its default in a file` |
-| a `Defaults`, `WireNames` or `Descriptions` entry naming nothing | `config.Load[Config]: Defaults names Timout, which is not a field of Config; did you mean Timeout?` |
-| `Env` with an empty prefix | `config.Env: the prefix is empty, which would read PATH and HOME; give the application's name, such as "APP"` |
-| two `Env`, two `Flags`, two `SecretFiles` | `config.Load[Config]: Env was given twice; give one Env` |
-| a `Validate` on a nested struct | `config.Load[Config]: field DB has a Validate method, which is never called; declare it on Config` |
-| a key that is the flag set's own `h` or `help` | `config.Load[Config]: key help collides with the flag -help; rename the field with WireNames` |
-| `EnvFile` or `OptionalEnvFile` with a nil `fs.FS` or a name that is not a path inside it | `config.EnvFile: the name "/etc/app/.env" is not a path inside the fs.FS (no leading slash, no ".."); pass os.DirFS(dir) and ".env"` |
-| `EnvFile` without `Env` | `config.Load[Config]: EnvFile was given without Env, and the prefix of Env is what says which variables of the file are settings; add config.Env("APP", os.Environ()), or config.Env("APP", nil) to read only the file` |
-| a file with another extension | `config.File: the file "app.toml" does not end in .json, .yaml or .yml, the two formats read` |
+| a rule tag the core refuses | `config.Load[Config]: field N: validate:"mx=3": mx is not a rule: did you mean max? (the rules: ...)` |
+| a rule on a `time.Duration` | `config.Load[Config]: field Timeout is a time.Duration, whose bounds would be counted in nanoseconds; remove the validate tag and check it in Validate on Config` |
+| a rule tag inside a map or a list of structs | `config.Load[Config]: field Hosts.Name is inside a map or a list of structs, whose members no rule tag checks; remove the tag, or check the value in Validate on Config` |
+| a type with a rule method | `config.Load[Config]: field N: Name3 has a Length method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:"min=N,max=M" on each field of type Name3` |
+| a default its type or its rules refuse | `config.Load[Config]: the default of Timeout, "5 seconds", is refused: expected a duration such as 5s or 1m30s` |
+| a default for a map or a list of structs | `config.Load[Config]: field Tags has a default tag, but a map or a list of structs is read from a file only, so write its default in a file` |
+| a `Defaults`, `WireNames` or `Descriptions` method | `config.Load[Config]: Config has a Defaults method, which is no longer read: a default is the default tag of the field, and a name is its env or flag tag` |
+| a `Validate` on a group | `config.Load[Config]: field DB has a Validate method, which is never called; declare it on Config` |
+| a `Validate` on the value receiver | `config.Load[Config]: Config has a Validate method on its value receiver, which Load does not call; declare it on the pointer receiver, func (s *Config) Validate() error` |
+| a `Validate` of another shape | `config.Load[Config]: Config has a Validate method, but it must be func() error: rename the method if it means something else` |
+| a `File` with a nil `FS` | `config.Load[Config]: Files[0] (".env") has a nil FS; pass os.DirFS(dir) or an fstest.MapFS` |
+| a `File` of no known kind | `config.Load[Config]: Files[0] is "app.toml", which is neither a dotenv file (.env, .env.local, prod.env) nor a .json, .yaml or .yml file` |
+| a `File` name that is not a path inside its `FS` | `config.Load[Config]: Files[0] is "/etc/app.yaml", which is not a path inside the FS (no leading slash, no ".."); pass os.DirFS(dir) and ".env"` |
 
 ### `config.Load`
 
 ```go
-func Load[T any](opts ...Option) (T, error)
+func Load[T any](src Sources) (T, error)
 ```
 
-Load returns a `T` filled from the origins it is given, or an error: a `*Error` that lists every wrong setting, or, for `-h` and `-help`, an error for which `errors.Is(err, flag.ErrHelp)` holds and whose text is the usage (one line per key: its flag, its variable, its file key, its type, its default or `required`, and its description). Load prints nothing and never exits; there is no `MustLoad`, so the exit code and the stream stay `main`'s choice.
+Load returns a `T` filled from `src`, or an error: a `*Error` that lists every wrong setting, or, for `-h` and `-help`, an error for which `errors.Is(err, flag.ErrHelp)` holds and whose text is the usage (one line per setting: its variable and flag, its file key, its type, its default or `required`, and its example). Load prints nothing, reads nothing but `src` and never exits; there is no `MustLoad`, so the exit code and the stream stay `main`'s choice.
 
-`T` must be a struct. A mistake in `T` or in the options is a panic (above); a mistake in the deployment is the returned error.
+`T` must be a struct. A mistake in `T` or in `src` is a panic (above); a mistake in the deployment is the returned error.
 
-### `config.Option`
+### `config.Sources`
 
 ```go
-type Option interface{ /* unexported */ }
+type Sources struct {
+	Env   []string
+	Args  []string
+	Files []File
+}
 ```
 
-Option says one origin, or the logger, to `Load`. It is made by `File`, `OptionalFile`, `Env`, `EnvFile`, `OptionalEnvFile`, `Flags`, `SecretFiles` and `Logger`. The order of the options does not decide which origin wins; it decides the order in which the unknown settings of each origin are listed.
+Sources is what `Load` reads, and a zero field reads nothing. `Env` is the environment in the form `os.Environ()` returns it; a variable that no field's `env` tag names is not a setting, as `PATH` is not, and is not read. `Args` is the command line without the program's name, read as `-db-pool-max=20`, `--db-pool-max 20` or, for a bool, `-read-only`, and only when some field has a `flag` tag: a struct with none reads no argument, so a subcommand (`app serve`) or the flags of `go test` in `os.Args` are not a mistake. When it is read, a flag no field names, a flag given twice and a flag without its value are errors listed with the others, and a word that is not a flag is the program's own and is skipped. `Files` are read before the environment, a later one winning over an earlier.
+
+### `config.Process`
+
+```go
+func Process() Sources
+```
+
+Process is the `Sources` of a running program: `os.Environ()` and `os.Args[1:]`, with no file. It is the one function of the module that reads the process. Add the files of the deployment to the result: `src := config.Process(); src.Files = []config.File{{FS: os.DirFS("."), Name: ".env", Optional: true}}`.
 
 ### `config.File`
 
 ```go
-func File(fsys fs.FS, name string) Option
+type File struct {
+	FS       fs.FS
+	Name     string
+	Optional bool
+}
 ```
 
-File reads the settings in the file `name` of `fsys`, JSON (through `encoding/json/jsontext`) or YAML (through `go.yaml.in/yaml/v3`), chosen by the extension `.json`, `.yaml` or `.yml`. It may be given more than once, and a later file wins over an earlier one. A file that does not exist or cannot be read is an error naming it. A file that is not valid is one error naming the file, the line and the parser's reason, and no setting is read from it. A scalar is the text written: `no` is the string `no` and `1e3` stays `1e3`. A duplicate key is an error naming both lines, `null` is refused, and so are a YAML tag, anchor, alias and merge key. It panics for a nil `fsys` and for another extension.
+File is one file of settings, read through `FS`, with `Name` a path inside it with no leading slash. Its name says its kind. A dotenv file has a base name that is `.env`, starts with `.env.` or ends in `.env`, and holds the variables the `env` tags name, read as an environment of its own: a name no field has is not an error, as it is not in the real environment, but a name that is a near miss of one that a field has is (`LISTN: unknown setting (file .env, line 5); did you mean LISTEN?`). A JSON or YAML file has the extension `.json`, `.yaml` or `.yml` and is one flat object whose keys are the file keys above; a key no setting has is an error with its line and, when one is near, `did you mean`. A file that is not valid is one error naming the file, the line and the parser's reason, and no setting is read from it. A scalar is the text written: `no` is the string `no` and `1e3` stays `1e3`. A duplicate key is an error naming both lines, `null` is refused, and so are a YAML tag, anchor, alias and merge key.
 
-### `config.OptionalFile`
+`Optional` makes a file that does not exist skipped, as a developer's `.env` does on a server; a file that exists and is wrong is still an error. The zero value makes a missing file an error that names it.
 
-```go
-func OptionalFile(fsys fs.FS, name string) Option
-```
+The syntax of a dotenv file is this subset, and nothing else is read. A line is `NAME=value`, with an optional `export ` before `NAME`; `NAME` is letters, digits and `_`, does not start with a digit, and has nothing between it and the `=`. A blank line, and a line whose first character after space or tab is `#`, is skipped. An unquoted value runs to the end of the line, is trimmed, and ends at a `#` that follows a space or a tab; a quote inside it is literal. A single-quoted value is literal. A double-quoted value takes `\n`, `\r`, `\t`, `\"` and `\\`, and no other backslash. After a closing quote only a `#` comment after a space may follow. A value is one line, and a control character other than a tab is refused. There is no expansion: a `$` followed by a letter, `_` or `{` in an unquoted or double-quoted value is refused, and the way out is single quotes. A name set twice is refused naming both lines. A byte-order mark and `\r\n` line ends are accepted. The file is at most 1 MiB. Every line the subset refuses is listed with the other wrong settings, as `.env: <rule> (file .env, line 5)`, naming its line and never holding any of its text, since the text is a value.
 
-OptionalFile is `File` for a file that may not exist. A file that exists and is wrong is still an error.
-
-### `config.Env`
-
-```go
-func Env(prefix string, environ []string, notSettings ...string) Option
-```
-
-Env reads the variables of `environ` (`os.Environ()`) that start with `prefix` and an underscore. The prefix must not be empty. A variable under the prefix that no setting maps to is an error that names the near setting when there is one (`APP_DB_UrL: unknown setting (env); did you mean APP_DB_URL?`). The names after `environ` are variables the application says are not settings, skipped.
-
-A Kubernetes pod holds variables a service did not choose: for every Service in the namespace Kubernetes injects `<SERVICE>_SERVICE_HOST`, `<SERVICE>_PORT`, `<SERVICE>_PORT_<n>_TCP...`, so a prefix equal to a Service's name meets them. The message for such a variable says so:
-
-```text
-APP_PORT: unknown setting (env); Kubernetes injects APP_SERVICE_HOST, APP_PORT and APP_PORT_<n>_TCP... for a Service named app: set enableServiceLinks: false on the pod, or list APP_PORT among the non-settings of Env
-```
-
-A `Secret` may also be set by its variable with the suffix `_FILE`. The same key in a map or a list of structs is an unknown setting whose message says to use the file. It panics for an empty prefix.
-
-### `config.EnvFile`
-
-```go
-func EnvFile(fsys fs.FS, name string) Option
-```
-
-EnvFile reads the settings from a dotenv file, the file `name` of `fsys` (`.env`, `.env.local`), as an environment of its own: the variables that start with the prefix of `Env` and an underscore are settings, named as there (`APP_DB_POOL_MAX`), and the others are not read (a `Logger` records their names, never their values). A setting is read from the real environment first and from this file only when the environment does not have it, and the file beats a configuration file: **flag, then environment, then dotenv file, then file, then default.** It needs `Env`, whose prefix says which variables are settings; `Env("APP", nil)` is the form for a program that reads only the file. It may be given more than once, and a later file wins over an earlier one. A file that does not exist or cannot be read is an error naming it. A variable under the prefix that no setting maps to is an error with its line (`APP_LISTN: unknown setting (env file .env, line 5); did you mean APP_LISTEN?`), the names `Env` was told are not settings are skipped, and a `_FILE` variable works for a `Secret` as in the environment. The origin in the log and in the errors is `env file .env, line 5`.
-
-The syntax is this subset, and nothing else is read. A line is `NAME=value`, with an optional `export ` before `NAME`; `NAME` is letters, digits and `_`, does not start with a digit, and has nothing between it and the `=`. A blank line, and a line whose first character after space or tab is `#`, is skipped. An unquoted value runs to the end of the line, is trimmed, and ends at a `#` that follows a space or a tab; a quote inside it is literal. A single-quoted value is literal. A double-quoted value takes `\n`, `\r`, `\t`, `\"` and `\\`, and no other backslash. After a closing quote only a `#` comment after a space may follow. A value is one line, and a control character other than a tab is refused. There is no expansion: a `$` followed by a letter, `_` or `{` in an unquoted or double-quoted value is refused, and the way out is single quotes. A name set twice is refused naming both lines. A byte-order mark and `\r\n` line ends are accepted. The file is at most 1 MiB.
-
-Every line the subset refuses is listed with the other wrong settings, as `.env: <rule> (env file .env, line 5)`, naming its line and never holding any of its text, since the text is a value; a name that was read is named, and a name that did not parse is not. It panics for a nil `fsys`, for a name that is not a path inside it, and for a `Load` with an `EnvFile` and no `Env`, naming the line of the call.
-
-### `config.OptionalEnvFile`
-
-```go
-func OptionalEnvFile(fsys fs.FS, name string) Option
-```
-
-OptionalEnvFile is `EnvFile` for a file that may not exist, as a developer's `.env` does not on a server. A file that exists and is wrong is still an error; only a missing file is skipped, and `Load` logs nothing about it.
-
-### `config.Flags`
-
-```go
-func Flags(args []string) Option
-```
-
-Flags reads `args` (`os.Args[1:]`) as `-db-pool-max=20`, `--db-pool-max 20` or, for a bool, `-read-only`. A flag nobody defined, a flag given twice, a flag without its value and an argument that is not a flag are errors listed with the others. A `Secret` has no flag: setting one is an error that never holds the value. `-h` and `-help` return the usage as described under `Load`.
-
-### `config.SecretFiles`
-
-```go
-func SecretFiles(fsys fs.FS) Option
-```
-
-SecretFiles gives the `fs.FS` from which the files named by `_FILE` variables are read; for a real deployment `os.DirFS("/")`, so that `APP_DB_URL_FILE=/run/secrets/db_url` reads that file (a leading slash is removed). The content, with one trailing newline removed, is the value. Without it a `_FILE` variable is an error that says so. Both the variable and its `_FILE` form set is an error. It is a separate option from `File` because the directory of the configuration files is not where a platform mounts secrets. It panics for a nil `fsys`.
-
-### `config.Logger`
-
-```go
-func Logger(l *slog.Logger) Option
-```
-
-Logger makes `Load`, when it succeeds, write one record per setting: `config: setting key=db.pool_max value=20 origin="file app.yaml, line 12"`. The origin is `default`, `absent` for an `Opt` nothing set, `file <name>, line <n>`, `env <NAME>` or `flag -<name>`, and the value of a `Secret` is `[redacted]`. Without `Logger` nothing is logged.
+A `NAME_FILE` variable in the environment is refused for a `Secret` or a `Key` named `NAME`, unless a field declares `NAME_FILE` itself: `Load` reads no path named by a variable, and the message says to put the value in `NAME`, or in a dotenv file given as a `File`.
 
 ### `config.Secret`
 
 ```go
-type Secret string
+type Secret = bites.Secret
 ```
 
-Secret is a setting whose text must never be printed. `Println`, `%v`, `%+v` and `%#v`, `log/slog` and a JSON or text encoding of the whole configuration write `[redacted]`. A Secret has no flag, because the command line is visible in `ps` and `/proc`.
+Secret is an alias for `bites.Secret`, for a program that imports only this module: a setting that prints as `[secret]` under every verb, in `log/slog` and in JSON, and whose text is read with `Reveal`. It is filled through its `UnmarshalText`, like any text setting, and has no flag, because the command line is visible in `ps` and `/proc`. A `bites.Key` is filled the same way, from 64 hexadecimal characters or base64, and a wrong length or all zeros is an error naming the setting and never holding the text:
 
-### `config.Secret.Reveal`
-
-```go
-func (s Secret) Reveal() string
+```text
+SESSION_KEY: the key is not 64 hexadecimal characters or base64 (it has 4 characters): generate one with openssl rand -hex 32 (env SESSION_KEY)
 ```
-
-Reveal returns the secret's text. It is the only way to it. The other methods, `String`, `GoString`, `Format`, `MarshalText`, `MarshalJSON` and `LogValue`, return `[redacted]`.
 
 ### `config.Error`
 
@@ -157,18 +116,18 @@ Reveal returns the secret's text. It is the only way to it. The other methods, `
 type Error struct{ Problems []Problem }
 ```
 
-Error is what `Load` returns when settings are wrong; find it with `errors.As`. `Problems` holds every wrong setting, in field order, then the unknown ones in the order their origins were given. Its text shows at most 20 lines, then `and N more`:
+Error is what `Load` returns when settings are wrong; find it with `errors.As`. `Problems` holds every wrong setting, in field order, then the unknown ones in the order the files and the flags were given. Its text shows at most 20 lines, then `and N more`:
 
 ```text
 config: 5 settings are wrong
-  db.url: missing; set APP_DB_URL, APP_DB_URL_FILE or "db.url" in app.yaml
-  timeout: expected a duration such as 5s or 1m30s (env APP_TIMEOUT)
-  db.pool_max: expected an integer between 1 and 100 (file app.yaml, line 12)
-  peers[1]: expected a host:port (flag -peers)
-  APP_DB_UrL: unknown setting (env); did you mean APP_DB_URL?
+  DATABASE_URL: missing; set DATABASE_URL or "database_url" in app.yaml
+  TIMEOUT: expected a duration such as 5s or 1m30s (env TIMEOUT)
+  POOL_MAX: expected an integer between 1 and 100 (file app.yaml, line 12)
+  PEERS[1]: expected an integer (flag -peers)
+  -lisen: unknown setting (flag); did you mean -listen?
 ```
 
-No message of the module contains a setting's value, secret or not: a password pasted into `APP_DB_POOL_MAX` is `expected an integer`, with the key and the origin to look at.
+No message of the module contains a setting's value, secret or not: a password pasted into `POOL_MAX` is `expected an integer`, with the key and the origin to look at.
 
 ### `config.Problem`
 
@@ -176,4 +135,4 @@ No message of the module contains a setting's value, secret or not: a password p
 type Problem struct{ Key, Origin, Message string }
 ```
 
-Problem is one wrong setting. `Key` is the canonical key (`db.pool_max`), the variable or flag for an unknown setting, or the file name for a file that could not be read. `Origin` says where the wrong value came from (`env APP_TIMEOUT`, `file app.yaml, line 12`, `flag -peers`) and is empty for a missing setting. `Message` says what is wrong and never holds the value.
+Problem is one wrong setting. `Key` is the variable name of the field (`DATABASE_URL`), with an index for an element of a list (`PEERS[1]`), its flag (`-listen`) when it has no variable, the variable, key or flag of an unknown setting, or the file name for a file that could not be read. `Origin` says where the wrong value came from (`env TIMEOUT`, `file app.yaml, line 12`, `flag -peers`) and is empty for a missing setting. `Message` says what is wrong and never holds the value.

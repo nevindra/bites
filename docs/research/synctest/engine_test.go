@@ -31,7 +31,7 @@ func TestEngineInABubble(t *testing.T) {
 				return user{}, context.Cause(ctx)
 			}
 		}, bites.Use(bites.Timeout(2*time.Second)))
-		srv := bitetest.Start(t, app)
+		srv := bitetest.New(t, app)
 
 		if r := srv.Do(bitetest.Request{Method: "GET", Target: "/u"}); r.Status != 200 {
 			t.Fatalf("GET /u: %d %s", r.Status, r.Text())
@@ -59,7 +59,7 @@ func TestAppBuiltOutsideStartedInsideABubble(t *testing.T) {
 		}
 	}, bites.Use(bites.Timeout(2*time.Second)))
 	synctest.Test(t, func(t *testing.T) {
-		srv := bitetest.Start(t, app)
+		srv := bitetest.New(t, app)
 		start := time.Now()
 		r := srv.Do(bitetest.Request{Method: "GET", Target: "/slow"})
 		if r.Status != 503 || time.Since(start) != 2*time.Second {

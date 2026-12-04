@@ -339,12 +339,12 @@ func TestARequestAMiddlewareKeptCannotSeeAnotherRequestsBytes(t *testing.T) {
 		return next.Call(ctx), nil
 	})
 	srv := start(t, func(app *bites.App) { app.Use(keep); app.Public().Get("/users/{id}", getUser) })
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	for i := range 300 {
 		auth := fmt.Sprintf("Bearer %s", strings.Repeat(string(rune('A'+i%26)), 20+i%7))
 		c.Write([]byte(fmt.Sprintf("GET /users/%d?n=%d HTTP/1.1\r\nHost: h%d\r\nAuthorization: %s\r\n\r\n", i, i, i, auth)))
-		if r := srv.Read(c, false); r.Status != 200 {
+		if r := srv.ReadResponse(c, false); r.Status != 200 {
 			t.Fatalf("request %d: %d", i, r.Status)
 		}
 		runtime.GC()
@@ -438,10 +438,10 @@ func TestAppUseAfterCheckPanicsNamingWhereItWasCalled(t *testing.T) {
 	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
 
 	app.Public().Get("/a/{id}", getUser)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	srv.Do(req("GET", "/a/1"))
 	msg := recoverMessage(func() { app.Use(passthru) })
-	if !strings.HasPrefix(msg, "app: Use is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.Start\n\tregistered at middleware_test.go:") {
+	if !strings.HasPrefix(msg, "app: Use is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.New\n\tregistered at middleware_test.go:") {
 		t.Fatalf("%q", msg)
 	}
 }
@@ -457,11 +457,11 @@ func TestHeadersYieldsEveryFieldAsReceivedAndAFieldSentTwiceTwice(t *testing.T) 
 		return next.Call(ctx), nil
 	}))
 	app.Public().Get("/x", func(context.Context, Empty) (bites.NoContent, error) { return bites.NoContent{}, nil })
-	srv := bitetest.Start(t, app)
-	c := srv.Dial("203.0.113.9:4000")
+	srv := bitetest.New(t, app)
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	c.Write([]byte("GET /x HTTP/1.1\r\nHost: test\r\nX-Tag: a\r\nx-tag:   b \r\n\r\n"))
-	srv.Read(c, false)
+	srv.ReadResponse(c, false)
 	want := "Host=test X-Tag=a x-tag=b"
 	if s := strings.Join(got, " "); s != want {
 		t.Fatalf("got %q, want %q", s, want)
@@ -782,12 +782,12 @@ func cookieProbe(t *testing.T, lines ...string) bites.Request {
 	for _, l := range lines {
 		head += "Cookie: " + l + "\r\n"
 	}
-	c := srv.Dial("203.0.113.9:1")
+	c := srv.Conn("203.0.113.9:1")
 	defer c.Close()
 	if _, err := c.Write([]byte(head + "\r\n")); err != nil {
 		t.Fatal(err)
 	}
-	if r := srv.Read(c, false); r.Status != 200 {
+	if r := srv.ReadResponse(c, false); r.Status != 200 {
 		t.Fatalf("status %d: %s", r.Status, r.Body)
 	}
 	return kept
@@ -879,10 +879,7 @@ func TestRequestCookieAgreesWithTheCookieFieldsOnTheSameHeader(t *testing.T) {
 			app.Public().Get("/c", echo[in])
 		})
 		resp := srv.Do(bitetest.Request{Method: "GET", Target: "/c", Header: map[string][]string{"Cookie": {h}}})
-		var got map[string]string
-		if err := resp.JSON(&got); err != nil {
-			t.Fatalf("%q: %v: %s", h, err, resp.Text())
-		}
+		got := bitetest.JSON[map[string]string](resp)
 		if !maps.Equal(got, viaView) {
 			t.Errorf("%q: cookie fields %v, view %v", h, got, viaView)
 		}

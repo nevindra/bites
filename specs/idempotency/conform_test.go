@@ -95,7 +95,7 @@ func (s shadow) canExpire(lapse bool) bool {
 // rig is the app of one run, the requests sent to it, and what was recorded.
 type rig struct {
 	t       *testing.T
-	srv     *bitetest.Server
+	srv     *bitetest.Client
 	clk     *bitetest.Clock
 	lapse   bool // the configuration's ClaimsLapse
 	evicts  bool // the configuration's Evicts
@@ -103,7 +103,7 @@ type rig struct {
 	entered chan int
 	ops     [requests + 1]chan string
 	stop    chan struct{}
-	resp    [requests + 1]chan bitetest.Response
+	resp    [requests + 1]chan *bitetest.Response
 	phase   [requests + 1]string
 	res     [requests + 1]string
 	out     [requests + 1]string
@@ -137,7 +137,7 @@ func newRig(t *testing.T, cfg spectest.Config) *rig {
 	app := bites.New(bites.Options{Clock: r.clk, Logger: slog.New(slog.DiscardHandler)})
 
 	app.Public().Post("/pay", r.handle, bites.Use(idem.New(opts)))
-	r.srv = bitetest.Start(t, app)
+	r.srv = bitetest.New(t, app)
 	t.Cleanup(func() { // runs before the server is closed: the held handlers return, and their requests end
 		close(r.stop)
 		r.sent.Wait()
@@ -202,7 +202,7 @@ func (r *rig) state() map[string]any {
 func (r *rig) observe(action string) { r.rec.Observe(action, r.state()) }
 
 // classify reads an answer the way a client would.
-func (r *rig) classify(n int, resp bitetest.Response) {
+func (r *rig) classify(n int, resp *bitetest.Response) {
 	r.phase[n] = "ended"
 	var body payOut
 	json.Unmarshal(resp.Body, &body)
@@ -234,7 +234,7 @@ func (r *rig) claim(n int) {
 	if r.phase[n] != "new" {
 		return
 	}
-	ch := make(chan bitetest.Response, 1)
+	ch := make(chan *bitetest.Response, 1)
 	r.resp[n] = ch
 	req := r.request(n, "k")
 	r.sent.Add(1)

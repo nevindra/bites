@@ -40,7 +40,7 @@ func slowApp() *bites.App {
 // the requests are made inside it.
 func TestProbeServerStartedOutsideTheBubble(t *testing.T) {
 	probe(t, "outside", func(t *testing.T) {
-		srv := bitetest.Start(t, slowApp())
+		srv := bitetest.New(t, slowApp())
 		synctest.Test(t, func(t *testing.T) {
 			start := time.Now()
 			r := srv.Do(bitetest.Request{Method: "GET", Target: "/slow"})

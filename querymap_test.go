@@ -98,7 +98,7 @@ type mapDefaultQuery struct {
 
 func (mapItems) Items() (int, int) { return 1, 2 }
 
-func mapSrv(t *testing.T, opts ...func(*bites.Options)) *bitetest.Server {
+func mapSrv(t *testing.T, opts ...func(*bites.Options)) *bitetest.Client {
 	return startWith(t, func(app *bites.App) {
 		app.Public().Get("/m", func(_ context.Context, in MapIn) (map[string]string, error) { return in.Filter, nil })
 		app.Public().Get("/o", func(_ context.Context, in MapOptIn) (struct {
@@ -139,7 +139,7 @@ func mapSrv(t *testing.T, opts ...func(*bites.Options)) *bitetest.Server {
 	}, opts...)
 }
 
-func getMap(srv *bitetest.Server, target string) bitetest.Response {
+func getMap(srv *bitetest.Client, target string) *bitetest.Response {
 	return srv.Do(bitetest.Request{Method: "GET", Target: target})
 }
 

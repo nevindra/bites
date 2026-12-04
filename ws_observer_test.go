@@ -159,7 +159,8 @@ func TestAnObserverIsToldOfEachMissedPongAndThenOfThePongTimeout(t *testing.T) {
 	rec := &sockRec{}
 	e := newRoom()
 	srv, clk, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) }, func(o *bites.Options) { o.Observers = append(o.Observers, rec) })
-	w := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1", NoAutoPong: true})
+	w := srv.Dial("/rooms/1")
+	w.NoAutoPong()
 	for range 2 {
 		clk.Advance(30 * time.Second)
 		w.ReadPing()
@@ -208,10 +209,11 @@ func TestMetricsCountOpenSocketsAndClosesByReasonAndMissedPongsPerRoute(t *testi
 
 	app.Public().ServeMetrics("/metrics", m)
 	app.Public().WebSocket("/rooms/{id}", e.join)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 
 	a := memWS(t, srv, "/rooms/1")
-	b := srv.DialWS(bitetest.WSRequest{Target: "/rooms/2", NoAutoPong: true})
+	b := srv.Dial("/rooms/2")
+	b.NoAutoPong()
 	text := scrape(t, srv, `bites_websocket_connections_open{route="/rooms/{id}"} 2`)
 	for _, want := range []string{
 		"# TYPE bites_websocket_connections_open gauge\n",

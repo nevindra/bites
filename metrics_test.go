@@ -12,18 +12,18 @@ import (
 )
 
 // metricsApp serves an app observed by m, with the metrics at /metrics.
-func metricsApp(t *testing.T, m *bites.Metrics, register func(*bites.App, *bitetest.Clock)) (*bitetest.Server, *bitetest.Clock) {
+func metricsApp(t *testing.T, m *bites.Metrics, register func(*bites.App, *bitetest.Clock)) (*bitetest.Client, *bitetest.Clock) {
 	t.Helper()
 	clk := bitetest.NewClock()
 	app := bites.New(bites.Options{Clock: clk, Observers: []bites.Observer{m}})
 
 	app.Public().ServeMetrics("/metrics", m)
 	register(app, clk)
-	return bitetest.Start(t, app), clk
+	return bitetest.New(t, app), clk
 }
 
 // scrape reads the metrics once the requests before it have ended.
-func scrape(t *testing.T, srv *bitetest.Server, want string) string {
+func scrape(t *testing.T, srv *bitetest.Client, want string) string {
 	t.Helper()
 	var text string
 	waitFor(t, "the metrics to show "+want, func() bool {
@@ -122,7 +122,7 @@ func TestAnAbandonedRequestIsCountedAsAbandonedAndNotInTheHistogram(t *testing.T
 			return Empty{}, ctx.Err()
 		})
 	})
-	c := srv.Dial("203.0.113.9:1")
+	c := srv.Conn("203.0.113.9:1")
 	fmt.Fprint(c, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
 	<-started
 	c.Close()

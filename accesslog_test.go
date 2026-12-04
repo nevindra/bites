@@ -41,7 +41,7 @@ func accessRecords(t *testing.T, lb *logBuf) []map[string]any {
 // returns the n "request" records lb then holds. The record is written at End, after the last
 // byte, so a client can read its answer before the record exists (ADR 0051); WaitEnded waits for
 // it without sleeping (ADR 0027).
-func waitRecords(t *testing.T, srv *bitetest.Server, lb *logBuf, n int) []map[string]any {
+func waitRecords(t *testing.T, srv *bitetest.Client, lb *logBuf, n int) []map[string]any {
 	t.Helper()
 	srv.WaitEnded()
 	recs := accessRecords(t, lb)
@@ -53,7 +53,7 @@ func waitRecords(t *testing.T, srv *bitetest.Server, lb *logBuf, n int) []map[st
 
 // startJSON starts the app with a JSON logger into the returned buffer as the app's logger, and
 // AccessLog() as its Observer.
-func startJSON(t *testing.T, clk *bitetest.Clock, register func(*bites.App), mods ...func(*bites.Options)) (*bitetest.Server, *logBuf) {
+func startJSON(t *testing.T, clk *bitetest.Clock, register func(*bites.App), mods ...func(*bites.Options)) (*bitetest.Client, *logBuf) {
 	t.Helper()
 	lb := &logBuf{}
 	o := bites.Options{Clock: clk, Logger: slog.New(slog.NewJSONHandler(lb, nil))}
@@ -66,7 +66,7 @@ func startJSON(t *testing.T, clk *bitetest.Clock, register func(*bites.App), mod
 	app := bites.New(o)
 
 	register(app)
-	return bitetest.Start(t, app), lb
+	return bitetest.New(t, app), lb
 }
 
 // withObservers is the modifier that sets the app's Observers.
@@ -111,7 +111,7 @@ func TestTheAccessLogRecordIsTimedAtEndOnTheAppsClockAndHasNoSourceEvenWithAddSo
 		clk.Advance(2 * time.Second)
 		return getUser(ctx, in)
 	})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	srv.Do(req("GET", "/users/1"))
 	m := waitRecords(t, srv, lb, 1)[0]
 	if want := "2026-01-01T00:00:02Z"; m["time"] != want {
@@ -278,7 +278,7 @@ func TestTheAccessLogMarksARequestWhoseClientLeftAsAbandoned(t *testing.T) {
 			return Empty{}, ctx.Err()
 		})
 	})
-	c := srv.Dial("203.0.113.9:1")
+	c := srv.Conn("203.0.113.9:1")
 	fmt.Fprint(c, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
 	<-started
 	c.Close()

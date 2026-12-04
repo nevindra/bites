@@ -27,7 +27,7 @@ func TestCauseIsErrClientGoneForAHandlerWhoseClientLeftAlsoThroughDerivedContext
 			return Empty{}, ctx.Err()
 		})
 	})
-	conn := srv.Dial("203.0.113.9:1")
+	conn := srv.Conn("203.0.113.9:1")
 	fmt.Fprint(conn, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
 	<-started
 	conn.Close()

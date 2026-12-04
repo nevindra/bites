@@ -36,7 +36,7 @@ Observer is told when a request starts and when it has really ended. Start runs 
 
 - Observers run in the order given for Start and in reverse for End.
 - A panic in Start is the request's panic: answered 500 and logged, and End still runs for every Observer whose Start had returned. A panic in End is logged, the other Observers' End still run, and the connection is closed.
-- End runs on the connection's goroutine after the client has its answer: an End that blocks holds the connection, and a test that reads what an Observer recorded calls [`bitetest.Server.WaitEnded`](./bitetest.md#bitetestserverwaitended) first.
+- End runs on the connection's goroutine after the client has its answer: an End that blocks holds the connection, and a test that reads what an Observer recorded calls [`bitetest.Client.WaitEnded`](./bitetest.md#bitetestclientwaitended) first.
 - Not observed: a head the engine refuses before parsing it, an `OPTIONS *`, and the probes of `Options.Health`.
 
 ### `SocketObserver`

@@ -326,7 +326,7 @@ func NewSessions[T any](app *App, o SessionOptions) *Sessions[T] {
 		refuseMiddleware(fn, "the app is nil: give the *App the sessions are for, as bites.NewSessions[%s](app, bites.SessionOptions{...})", typeLabel(t))
 	}
 	if app.checked.Load() {
-		refuseMiddleware(fn, "called after Check, which has compiled every route already, so the routes that ask for Session[%[1]s] would not have it: call NewSessions before Check, ListenAndServe, Serve or bitetest.Start", typeLabel(t))
+		refuseMiddleware(fn, "called after Check, which has compiled every route already, so the routes that ask for Session[%[1]s] would not have it: call NewSessions before Check, ListenAndServe, Serve or bitetest.New", typeLabel(t))
 	}
 	if prior := app.sessionsOf(); prior != nil {
 		refuseMiddleware(fn, "the app already has sessions, %s registered at %s, and an answer carries one session cookie, so a second would lose the cookie of one of them: keep what both need in one session type", prior.extras.Owner, prior.where)

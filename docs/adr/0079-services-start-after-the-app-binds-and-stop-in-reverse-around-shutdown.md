@@ -50,7 +50,7 @@ An application owns things that must live exactly as long as the app does: a dat
 - `app: Manage: argument 1 is a Service with no usable name: set Name, the word the log and the errors call it by, with no space, quote or control character` (also for a name with a space or a quote, which the log line would not show whole).
 - `app: Manage: argument 1 is a Service "queue" with no Start, BeforeShutdown or Stop: a service with nothing to run is a mistake; set at least one of them`
 - `app: Manage: "queue" is given twice, first at <where>: a name is one Component; give the second its own name`
-- `app: Manage is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.Start` (a `Start` that calls `Manage` meets it).
+- `app: Manage is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.New` (a `Start` that calls `Manage` meets it).
 - From `Check`: `app: Manage: b is a second Migrator (the first is a, given at <where>): an app runs its migrations through one; give one`, and `app: Manage: src brings migrations, but no Component is a Migrator to run them: give Manage the database pool that runs them`.
 - `Options.ComponentTimeout: -1s is not a time to wait: give a positive duration, or zero for 30s`.
 - `bites.Worker: the name is empty or has a space, a quote or a control character: give the word the log and the errors call this worker by, such as "mail-sender"` and `bites.Worker("mail"): run is nil: give the function the worker runs until its ctx is cancelled`.

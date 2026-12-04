@@ -45,7 +45,7 @@ func TestARawMessageAndARawJSONTakeNullOverHTTPAndAreEchoedUnchanged(t *testing.
 	}
 }
 
-func wantProblem(t *testing.T, r bitetest.Response, status int, body string) {
+func wantProblem(t *testing.T, r *bitetest.Response, status int, body string) {
 	t.Helper()
 	if r.Status != status || r.Get("content-type") != "application/problem+json" || r.Text() != body {
 		t.Fatalf("got %d %s %s\nwant %d %s", r.Status, r.Get("content-type"), r.Text(), status, body)
@@ -386,10 +386,10 @@ func TestTheBodyLimitOfTheAppAppliesToEveryRoute(t *testing.T) {
 
 func TestAChunkedBodyIsDecodedLikeAnyOther(t *testing.T) {
 	srv := start(t, func(app *bites.App) { app.Public().Post("/c", echo[Create]) })
-	c := srv.Dial("203.0.113.9:1")
+	c := srv.Conn("203.0.113.9:1")
 	body := `{"name":"Ada","bio":null,"items":[]}`
 	fmt.Fprintf(c, "POST /c HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n", len(body), body)
-	if r := srv.Read(c, false); r.Status != 200 {
+	if r := srv.ReadResponse(c, false); r.Status != 200 {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 }
@@ -718,7 +718,7 @@ type accountIn struct {
 	Limit        bites.Opt[int]    `query:"limit"`
 }
 
-func queryMessage(t *testing.T, srv *bitetest.Server, target string) string {
+func queryMessage(t *testing.T, srv *bitetest.Client, target string) string {
 	t.Helper()
 	r := srv.Do(req("GET", target))
 	var p struct{ Errors []struct{ Message string } }
@@ -990,7 +990,7 @@ func TestAUUIDOfAnotherPackageWithNoFormatIsNamedAtStartWithTheOptionThatGivesIt
 	h := func(_ context.Context, in foreignUUIDIn) (bites.NoContent, error) { return bites.NoContent{}, nil }
 	app.Public().Get("/spaces/{id}", h)
 	app.Public().Delete("/spaces/{id}", h)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/spaces/nope"}); r.Status != 400 || !strings.Contains(r.Text(), "expected a valid value") {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
@@ -1006,7 +1006,7 @@ func TestAUUIDOfAnotherPackageWithNoFormatIsNamedAtStartWithTheOptionThatGivesIt
 	app = bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(&logs, nil)), Types: []bites.TypeInfo{bites.TextFormat[testuuid.UUID]("uuid")}})
 
 	app.Public().Get("/spaces/{id}", h)
-	srv = bitetest.Start(t, app)
+	srv = bitetest.New(t, app)
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/spaces/nope"}); r.Status != 400 || !strings.Contains(r.Text(), "expected a UUID") {
 		t.Fatalf("with the format: %d %s", r.Status, r.Text())
 	}
@@ -1033,7 +1033,7 @@ func gzReq(target string, body []byte, encoding string) bitetest.Request {
 
 type sheetPaste struct{ Cells []string }
 
-func decompressApp(t *testing.T, opts ...func(*bites.Options)) *bitetest.Server {
+func decompressApp(t *testing.T, opts ...func(*bites.Options)) *bitetest.Client {
 	return startWith(t, func(app *bites.App) {
 		app.Public().Post("/paste", func(_ context.Context, in struct{ Body sheetPaste }) (int, error) { return len(in.Body.Cells), nil }, bites.Decompress(), bites.MaxBody(1024))
 		app.Public().Post("/plain", func(_ context.Context, in struct{ Body sheetPaste }) (int, error) { return len(in.Body.Cells), nil })

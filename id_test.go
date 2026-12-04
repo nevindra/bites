@@ -44,13 +44,13 @@ func idNotesApp(clk *bitetest.Clock, idsMade *[]uuid.UUID) *bites.App {
 func TestAnIDMadeInAHandlerCarriesTheMillisecondOfTheAppsClockAndSortsAfterTheEarlierOnes(t *testing.T) {
 	clk := bitetest.NewClock()
 	var made []uuid.UUID
-	srv := bitetest.Start(t, idNotesApp(clk, &made))
+	srv := bitetest.New(t, idNotesApp(clk, &made))
 	create := func() idNote {
 		r := srv.Do(bitetest.Request{Method: "POST", Target: "/notes", JSON: map[string]string{"text": "x"}})
 		if r.Status != 201 {
 			t.Fatalf("status %d: %s", r.Status, r.Body)
 		}
-		return bitetest.JSON[idNote](t, r)
+		return bitetest.JSON[idNote](r)
 	}
 	a, b := create(), create()
 	clk.Advance(time.Hour)
@@ -77,7 +77,7 @@ func TestAnIDMadeInAHandlerCarriesTheMillisecondOfTheAppsClockAndSortsAfterTheEa
 func TestAnIDIsWrittenAsLowercaseHyphenatedTextAndReadBackFromThePath(t *testing.T) {
 	clk := bitetest.NewClock()
 	var made []uuid.UUID
-	srv := bitetest.Start(t, idNotesApp(clk, &made))
+	srv := bitetest.New(t, idNotesApp(clk, &made))
 	r := srv.Do(bitetest.Request{Method: "POST", Target: "/notes", JSON: map[string]string{"text": "x"}})
 	text := made[0].String()
 	if !strings.Contains(string(r.Body), `"id":"`+text+`"`) || text != strings.ToLower(text) || strings.Count(text, "-") != 4 {
@@ -91,7 +91,7 @@ func TestAnIDIsWrittenAsLowercaseHyphenatedTextAndReadBackFromThePath(t *testing
 
 func TestAnIDInThePathThatIsNotAUUIDIsA400NamingPathID(t *testing.T) {
 	var made []uuid.UUID
-	srv := bitetest.Start(t, idNotesApp(bitetest.NewClock(), &made))
+	srv := bitetest.New(t, idNotesApp(bitetest.NewClock(), &made))
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/notes/42"})
 	if r.Status != 400 || !strings.Contains(string(r.Body), `"location":"path.id"`) || !strings.Contains(string(r.Body), "expected a UUID") {
 		t.Fatalf("got %d %s, want a 400 naming path.id and saying it expected a UUID", r.Status, r.Body)
@@ -116,7 +116,7 @@ func TestAnIDMadeInAServiceMovesWithTheAppsClockToo(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}))
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	id := <-got
 	ms := int64(id[0])<<40 | int64(id[1])<<32 | int64(id[2])<<24 | int64(id[3])<<16 | int64(id[4])<<8 | int64(id[5])
 	if ms != clk.Now().UnixMilli() {
@@ -138,7 +138,7 @@ func TestAnApplicationsOwnTypePerResourceEmbeddingAUUIDIsReadAsAUUIDOnceRegister
 	app.Public().Get("/users/{id}", func(_ context.Context, in userIDIn) (struct{ ID userID }, error) {
 		return struct{ ID userID }{in.ID}, nil
 	})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	id := bites.NewID(context.Background()).String()
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/users/" + id}); r.Status != 200 || !strings.Contains(string(r.Body), id) {
 		t.Fatalf("%d %s", r.Status, r.Body)

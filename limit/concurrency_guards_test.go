@@ -50,7 +50,7 @@ func TestARequestThatFindsLimitRunningWaitsInsteadOfRunningBesideThem(t *testing
 	rig := newLimiterRig()
 	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 2, Backlog: 2, MaxWait: time.Minute})
 	srv := startWith(t, func(app *bites.App) { app.Public().Get("/r", rig.handler, bites.Use(lim)) })
-	var chs []<-chan bitetest.Response
+	var chs []<-chan *bitetest.Response
 	for range 3 {
 		chs = append(chs, doAsync(srv, req("GET", "/r")))
 	}
@@ -84,7 +84,7 @@ func TestARequestThatFindsTheBacklogFullIsRefusedAtOnceAndNeverJoinsIt(t *testin
 		t.Fatalf("%+v", s)
 	}
 	close(rig.release)
-	for _, ch := range []<-chan bitetest.Response{running, waiting} {
+	for _, ch := range []<-chan *bitetest.Response{running, waiting} {
 		if r := wait(t, ch); r.Status != 200 {
 			t.Fatalf("%d", r.Status)
 		}
@@ -112,7 +112,7 @@ func TestARunningRequestThatEndsWithAWaiterHandsItsSlotToTheWaiterAtOnce(t *test
 		t.Fatalf("%+v", s)
 	}
 	close(rig.release)
-	for _, ch := range []<-chan bitetest.Response{first, second} {
+	for _, ch := range []<-chan *bitetest.Response{first, second} {
 		if r := wait(t, ch); r.Status != 200 {
 			t.Fatalf("%d", r.Status)
 		}
@@ -126,7 +126,7 @@ func TestARequestThatFindsItsSlotFreedBetweenItsLookAndItsJoinTakesTheSlotInstea
 	srv := startWith(t, func(app *bites.App) { app.Public().Get("/r", rig.handler, bites.Use(lim)) }, func(o *bites.Options) { o.Clock = clk })
 	first := doAsync(srv, req("GET", "/r?id=a"))
 	<-rig.entered
-	firstDone := make(chan bitetest.Response, 1)
+	firstDone := make(chan *bitetest.Response, 1)
 	hook := func() {
 		// The second request holds the limiter's lock and has seen the slot taken. The first
 		// finishes now: nobody waits, so it gives its slot back without the lock.

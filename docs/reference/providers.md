@@ -94,7 +94,7 @@ What Registration refuses, as rows of the refusal table (the label is `app`, `gr
 | a nil Provider | `app: Provide[PA]: the Provider is nil` |
 | a second Provider of a type in one scope | `app: Provide[PA]: this scope already has a Provider of PA (at file.go:N); a scope has one Provider for a type` (`group "/g": Provide[PA]: ...` on a Router) |
 | a route that needs more than 16 Providers | `GET /x: Many needs 17 Providers; a route runs at most 16` |
-| `Provide` after `Check` | `app: Provide is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.Start` |
+| `Provide` after `Check` | `app: Provide is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.New` |
 
 Guide: [providers](../guide/providers.md). Decisions: [ADR 0023](../adr/0023-provided-sections-are-checked-at-registration.md), [ADR 0054](../adr/0054-auth-providers-parse-the-credential-and-the-application-verifies-it.md), [ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md).
 

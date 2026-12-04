@@ -473,7 +473,7 @@ func Context(t *testing.T) (context.Context, *bitetest.Clock) {
 		got <- ctx
 		return nil
 	}})
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	select {
 	case ctx := <-got:
 		return ctx, clk

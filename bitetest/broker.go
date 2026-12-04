@@ -254,6 +254,11 @@ func (b *Broker) live(name string) []*subscription {
 // Accepts accepts any name.
 func (b *Broker) Accepts(string) error { return nil }
 
+// Ready reports true: a Broker has no connection to lose, so it is ready from the moment it exists.
+// It is what lets app.Manage(bitetest.NewBroker()) take the Broker as a Component, as it takes a
+// realtime.LocalBroker, and feed /readyz with it.
+func (b *Broker) Ready() bool { return true }
+
 // Publish delivers payload to every live subscription to name, this Broker's included, on the
 // calling goroutine, or on the goroutine of each subscription after Async. It returns
 // the error given to Fail, and a *realtime.PayloadError for a payload over Limit.

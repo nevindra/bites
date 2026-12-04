@@ -1,11 +1,9 @@
 package config
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io/fs"
-	"log/slog"
 	"reflect"
 	"strconv"
 	"strings"
@@ -13,47 +11,39 @@ import (
 	"github.com/nevindra/bites"
 )
 
+// layer is one File, read: a dotenv file as the variables it holds, or a JSON or YAML file as a
+// tree. Both are nil for an optional file that does not exist, or one that is wrong (reported).
+type layer struct {
+	name string
+	dot  *envLayer
+	tree *node
+}
+
 type loader struct {
 	c      *compiler
-	lo     *loadOptions
+	src    Sources
 	sc     *schema
 	leaves []*field
 	root   reflect.Value
 
-	probs   []Problem
-	unknown map[originRef][]Problem // by origin, in the order each was found
-	files   []*loadedFile
-	flagSet map[string]string // flag name -> text
-	flagBad map[string]bool   // flags already reported
-	procEnv *envLayer         // the real environment, nil without Env
-	dotEnv  []*envLayer       // one per EnvFile, nil for a file that is missing or wrong
-	dotSkip map[int][]string  // per EnvFile, the names outside the prefix that were not read
-	origins map[string]string // key -> origin, for the log
-	texts   map[string]string // key -> text written, for the log
-}
-
-type loadedFile struct {
-	name string
-	root *node
+	probs       []Problem
+	layers      []layer
+	fileProbs   [][]Problem // per File: what is wrong with reading it
+	fileUnknown [][]Problem // per File: the keys and variables no setting has
+	flagSet     map[string]string
+	flagProbs   []Problem // flag mistakes and unknown flags, in the order found
+	procEnv     map[string]string
 }
 
 func (l *loader) add(key, origin, msg string) {
 	l.probs = append(l.probs, Problem{Key: key, Origin: origin, Message: msg})
 }
 
-// flagProblem lists a mistake in a flag with the flags' unknown ones, in the order found.
-func (l *loader) flagProblem(ref originRef, key, origin, msg string) {
-	if l.unknown == nil {
-		l.unknown = map[originRef][]Problem{}
+// addBad lists the things wrong with the value of f, each at its place in it.
+func (l *loader) addBad(f *field, origin string, errs []bad) {
+	for _, e := range errs {
+		l.add(f.key+e.at, origin, e.msg)
 	}
-	l.unknown[ref] = append(l.unknown[ref], Problem{Key: key, Origin: origin, Message: msg})
-}
-
-func (l *loader) addUnknown(ref originRef, key, origin, msg string) {
-	if l.unknown == nil {
-		l.unknown = map[originRef][]Problem{}
-	}
-	l.unknown[ref] = append(l.unknown[ref], Problem{Key: key, Origin: origin, Message: msg, unknown: true})
 }
 
 func fileOrigin(name string, line int) string {
@@ -62,71 +52,67 @@ func fileOrigin(name string, line int) string {
 
 // run reads every origin and fills the struct. It returns a *Error, or the help error.
 func (l *loader) run() error {
-	fileProbs := map[int][]Problem{}
-	// Files first: parsing needs no schema.
-	for i, f := range l.lo.files {
-		l.files = append(l.files, nil)
-		data, err := fs.ReadFile(f.fsys, f.name)
-		if err != nil {
-			if f.optional && errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
-			msg := "the file cannot be read: " + trimPath(err, f.name)
-			if errors.Is(err, fs.ErrNotExist) {
-				msg = "the file does not exist"
-			}
-			fileProbs[i] = append(fileProbs[i], Problem{Key: f.name, Origin: "file " + f.name, Message: msg})
-			continue
-		}
-		root, probs, fatal := parseFile(f.name, data)
-		if fatal != nil {
-			fileProbs[i] = append(fileProbs[i], Problem{Key: f.name, Origin: fileOrigin(f.name, fatal.line), Message: fatal.msg})
-			continue
-		}
-		root.nulls("", &probs)
-		for _, p := range probs {
-			fileProbs[i] = append(fileProbs[i], Problem{Key: p.key, Origin: fileOrigin(f.name, p.line), Message: p.msg})
-		}
-		l.files[i] = &loadedFile{f.name, root}
+	n := len(l.src.Files)
+	l.layers = make([]layer, n)
+	l.fileProbs = make([][]Problem, n)
+	l.fileUnknown = make([][]Problem, n)
+	for i, f := range l.src.Files {
+		l.readFile(i, f)
 	}
-	dotProbs := map[int][]Problem{}
-	l.dotEnv = make([]*envLayer, len(l.lo.envFiles))
-	for i, d := range l.lo.envFiles {
-		l.readEnvFile(i, d, dotProbs)
-	}
-	if len(l.lo.flags) == 1 {
-		if help := l.readFlags(l.lo.flags[0].args); help {
+	if len(l.src.Args) > 0 && l.anyFlag() {
+		if help := l.readFlags(l.src.Args); help {
 			return &helpError{l.usage()}
 		}
 	}
-	if len(l.lo.env) == 1 {
-		l.readEnv(l.lo.env[0])
+	l.procEnv = map[string]string{}
+	for _, kv := range l.src.Env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			l.procEnv[k] = v
+		}
 	}
 	for _, f := range l.leaves {
 		l.resolve(f)
 	}
-	// Unknown settings, in the order their origins were given.
-	for _, ref := range l.lo.order {
-		switch ref.kind {
-		case 'f':
-			l.probs = append(l.probs, fileProbs[ref.idx]...)
-			if lf := l.files[ref.idx]; lf != nil {
-				l.walkUnknown(l.sc, lf.root, "", lf.name, ref)
-			}
-		case 'e':
-			l.unknownEnv(l.lo.env[ref.idx], ref, nil)
-		case 'd':
-			l.probs = append(l.probs, dotProbs[ref.idx]...)
-			if ly := l.dotEnv[ref.idx]; ly != nil {
-				l.unknownEnv(l.lo.env[0], ref, ly)
-			}
-		}
-		l.probs = append(l.probs, l.unknown[ref]...)
+	for i := range l.src.Files {
+		l.probs = append(l.probs, l.fileProbs[i]...)
+		l.probs = append(l.probs, l.fileUnknown[i]...)
 	}
+	l.probs = append(l.probs, l.flagProbs...)
 	if len(l.probs) > 0 {
 		return &Error{Problems: l.probs}
 	}
 	return nil
+}
+
+// readFile reads the i-th File into its layer and lists what is wrong with it.
+func (l *loader) readFile(i int, f File) {
+	data, err := fs.ReadFile(f.FS, f.Name)
+	if err != nil {
+		if f.Optional && errors.Is(err, fs.ErrNotExist) {
+			return
+		}
+		msg := "the file cannot be read: " + trimPath(err, f.Name)
+		if errors.Is(err, fs.ErrNotExist) {
+			msg = "the file does not exist"
+		}
+		l.fileProbs[i] = append(l.fileProbs[i], Problem{Key: f.Name, Origin: "file " + f.Name, Message: msg})
+		return
+	}
+	if kindOf(f.Name) == kindDotenv {
+		l.readDotenv(i, f, data)
+		return
+	}
+	root, probs, fatal := parseFile(f.Name, data)
+	if fatal != nil {
+		l.fileProbs[i] = append(l.fileProbs[i], Problem{Key: f.Name, Origin: fileOrigin(f.Name, fatal.line), Message: fatal.msg})
+		return
+	}
+	root.nulls("", &probs)
+	for _, p := range probs {
+		l.fileProbs[i] = append(l.fileProbs[i], Problem{Key: p.key, Origin: fileOrigin(f.Name, p.line), Message: p.msg})
+	}
+	l.layers[i] = layer{name: f.Name, tree: root}
+	l.walkUnknown(i, root, f.Name)
 }
 
 func trimPath(err error, name string) string {
@@ -137,9 +123,69 @@ func trimPath(err error, name string) string {
 	return err.Error()
 }
 
-// sources of one setting.
+// envLayer is the variables of a dotenv file.
+type envLayer struct {
+	set   map[string]string
+	order []string       // names in file order, for the unknown ones
+	lines map[string]int // line of each name
+	file  string
+}
+
+// origin says where the variable name was read from.
+func (ly *envLayer) origin(name string) string { return fileOrigin(ly.file, ly.lines[name]) }
+
+// readDotenv reads a dotenv file into a layer. A name no setting has is not an error, as PATH is
+// not, but a name that is a near miss of one that a setting has is.
+func (l *loader) readDotenv(i int, f File, data []byte) {
+	if len(data) > maxDotenv {
+		l.fileProbs[i] = append(l.fileProbs[i], Problem{Key: f.Name, Origin: "file " + f.Name, Message: fmt.Sprintf("the file is over %d bytes, which a file of settings is not", maxDotenv)})
+		return
+	}
+	entries, probs := parseDotenv(data)
+	for _, p := range probs {
+		l.fileProbs[i] = append(l.fileProbs[i], Problem{Key: f.Name, Origin: fileOrigin(f.Name, p.line), Message: p.msg})
+	}
+	ly := &envLayer{set: map[string]string{}, lines: map[string]int{}, file: f.Name}
+	for _, e := range entries {
+		ly.set[e.name] = e.value
+		ly.lines[e.name] = e.line
+		ly.order = append(ly.order, e.name)
+	}
+	if len(probs) > 0 {
+		return
+	}
+	l.layers[i] = layer{name: f.Name, dot: ly}
+	var names []string
+	known := map[string]bool{}
+	for _, f := range l.leaves {
+		if f.env != "" {
+			names = append(names, f.env)
+			known[f.env] = true
+		}
+	}
+	for _, name := range ly.order {
+		if known[name] {
+			continue
+		}
+		if near, ok := nearest(name, names); ok && len(name) >= 5 {
+			l.fileUnknown[i] = append(l.fileUnknown[i], Problem{Key: name, Origin: ly.origin(name), Message: "unknown setting; did you mean " + near + "?", unknown: true})
+		}
+	}
+}
+
+// declared says whether some field is read from the variable name.
+func (l *loader) declared(name string) bool {
+	for _, f := range l.leaves {
+		if f.env == name {
+			return true
+		}
+	}
+	return false
+}
+
+// source is where one setting was read.
 type source struct {
-	origin string // "env APP_X"
+	origin string // "env X"
 	text   string
 	n      *node // a file's value
 	line   int
@@ -148,36 +194,43 @@ type source struct {
 func (l *loader) resolve(f *field) {
 	var src *source
 	bad := false
-	if fn := flagName(f.key); len(l.lo.flags) == 1 && !f.cplx {
-		if v, ok := l.flagSet[fn]; ok {
-			if f.secret {
+	if v, ok := l.flagSet[f.flag]; ok && f.flag != "" && !f.cplx {
+		src = &source{origin: "flag -" + f.flag, text: v}
+	}
+	if f.env != "" {
+		if _, ok := l.procEnv[f.env+"_FILE"]; ok && f.secret && !l.declared(f.env+"_FILE") {
+			l.add(f.key, "env "+f.env+"_FILE", f.env+"_FILE names a file, which Load does not read: put the value in "+f.env+", or in a dotenv file given as a File")
+			bad = true
+		}
+		if v, ok := l.procEnv[f.env]; ok {
+			if f.cplx {
+				l.add(f.key, "env "+f.env, "a map or a list of structs is read from a file only; set "+strconv.Quote(f.fkey)+" in a JSON or YAML file")
 				bad = true
-			} else {
-				src = &source{origin: "flag -" + fn, text: v}
+			} else if src == nil && !bad {
+				src = &source{origin: "env " + f.env, text: v}
 			}
 		}
 	}
-	if src == nil && !bad && len(l.lo.env) == 1 && !f.cplx {
-		src, bad = l.envSource(f, l.procEnv)
-	}
-	for i := len(l.dotEnv) - 1; i >= 0 && src == nil && !bad && !f.cplx; i-- {
-		if l.dotEnv[i] != nil {
-			src, bad = l.envSource(f, l.dotEnv[i])
-		}
-	}
-	if src == nil && !bad {
-		for i := len(l.files) - 1; i >= 0; i-- {
-			if l.files[i] == nil {
-				continue
+	for i := len(l.layers) - 1; i >= 0 && src == nil && !bad; i-- {
+		ly := l.layers[i]
+		switch {
+		case ly.dot != nil && f.env != "":
+			if v, ok := ly.dot.set[f.env]; ok {
+				if f.cplx {
+					l.add(f.key, ly.dot.origin(f.env), "a map or a list of structs is read from a file only; set "+strconv.Quote(f.fkey)+" in a JSON or YAML file")
+					bad = true
+				} else {
+					src = &source{origin: ly.dot.origin(f.env), text: v}
+				}
 			}
-			if n, line := lookup(l.files[i].root, f.key); n != nil {
+		case ly.tree != nil:
+			if n, line := lookup(ly.tree, f.fkey); n != nil {
 				switch n.kind {
 				case nNull, nRefused:
 					bad = true // reported with the file
 				default:
-					src = &source{origin: fileOrigin(l.files[i].name, line), n: n, line: line}
+					src = &source{origin: fileOrigin(ly.name, line), n: n, line: line}
 				}
-				break
 			}
 		}
 	}
@@ -189,7 +242,6 @@ func (l *loader) resolve(f *field) {
 	}
 	if src == nil {
 		if f.opt {
-			l.origins[f.key] = "absent"
 			return
 		}
 		l.add(f.key, "", "missing"+l.ways(f))
@@ -201,27 +253,24 @@ func (l *loader) resolve(f *field) {
 // ways says every way to set f, for the missing sentence.
 func (l *loader) ways(f *field) string {
 	var parts []string
-	if len(l.lo.flags) == 1 && !f.secret && !f.cplx {
-		parts = append(parts, "-"+flagName(f.key))
+	if f.flag != "" && !f.cplx {
+		parts = append(parts, "-"+f.flag)
 	}
-	if len(l.lo.env) == 1 && !f.cplx {
-		v := envName(l.lo.env[0].prefix, f.key)
-		parts = append(parts, v)
-		if f.secret {
-			parts = append(parts, v+"_FILE")
+	if f.env != "" && !f.cplx {
+		parts = append(parts, f.env)
+	}
+	for _, fo := range l.src.Files {
+		if kindOf(fo.Name) == kindDotenv {
+			if f.env != "" && !f.cplx {
+				parts = append(parts, fmt.Sprintf("%s in %s", f.env, fo.Name))
+			}
+			continue
 		}
-	}
-	if len(l.lo.env) == 1 && !f.cplx {
-		for _, d := range l.lo.envFiles {
-			parts = append(parts, envName(l.lo.env[0].prefix, f.key)+" in "+d.name)
-		}
-	}
-	for _, fo := range l.lo.files {
-		parts = append(parts, fmt.Sprintf("%q in %s", f.key, fo.name))
+		parts = append(parts, fmt.Sprintf("%q in %s", f.fkey, fo.Name))
 	}
 	switch len(parts) {
 	case 0:
-		return "; no origin was given to Load, and it has no default"
+		return "; it is read from a JSON or YAML file only, and no File was given to Load"
 	case 1:
 		return "; set " + parts[0]
 	}
@@ -229,101 +278,54 @@ func (l *loader) ways(f *field) string {
 }
 
 func lookup(root *node, key string) (*node, int) {
-	n, line := root, 0
-	for _, seg := range strings.Split(key, ".") {
-		if n.kind != nMap {
-			return nil, 0
-		}
-		n, line = n.child(seg)
-		if n == nil {
-			return nil, 0
-		}
+	if root.kind != nMap {
+		return nil, 0
 	}
-	return n, line
-}
-
-func (l *loader) envSource(f *field, ly *envLayer) (src *source, bad bool) {
-	name := envName(l.lo.env[0].prefix, f.key)
-	v, has := ly.set[name]
-	fv, hasFile := ly.set[name+"_FILE"]
-	if !f.secret {
-		hasFile = false
-	}
-	switch {
-	case has && hasFile:
-		l.add(f.key, ly.origin(name+"_FILE"), fmt.Sprintf("%s and %s_FILE are both set; set one", name, name))
-		return nil, true
-	case has:
-		return &source{origin: ly.origin(name), text: v}, false
-	case hasFile:
-		text, err := l.readSecretFile(fv)
-		if err != "" {
-			l.add(f.key, ly.origin(name+"_FILE"), err)
-			return nil, true
-		}
-		return &source{origin: ly.origin(name + "_FILE"), text: text}, false
-	}
-	return nil, false
-}
-
-func (l *loader) readSecretFile(p string) (string, string) {
-	if len(l.lo.secretFS) == 0 {
-		return "", "the variable names a file, but Load was given no SecretFiles option to read it from; pass config.SecretFiles(os.DirFS(\"/\"))"
-	}
-	p = strings.TrimPrefix(p, "/")
-	if !fs.ValidPath(p) {
-		return "", "the path is not valid for the fs.FS given to SecretFiles (no \"..\", no empty element)"
-	}
-	b, err := fs.ReadFile(l.lo.secretFS[0].fsys, p)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return "", "the file does not exist"
-		}
-		return "", "the file cannot be read: " + trimPath(err, p)
-	}
-	return strings.TrimSuffix(string(b), "\n"), ""
+	return root.child(key)
 }
 
 // fill decodes src into f's place in the struct.
 func (l *loader) fill(f *field, src *source) {
 	target := l.root.FieldByIndex(f.index)
-	v := reflect.New(f.elem).Elem()
-	ok := true
+	var v reflect.Value
 	switch {
 	case f.cplx:
 		if src.n == nil {
 			l.add(f.key, src.origin, "a map or a list of structs is read from a file only")
 			return
 		}
-		ok = l.fillTree(src.n, v, f.key, fileNameOf(src.origin))
-	case f.list:
-		ok = l.fillList(f, src, v)
+		v = reflect.New(f.elem).Elem()
+		if !l.fillTree(src.n, v, f.key, fileNameOf(src.origin)) {
+			return
+		}
+		if errs := f.check(v); len(errs) > 0 {
+			l.addBad(f, src.origin, errs)
+			return
+		}
+	case f.list && src.n != nil:
+		var ok bool
+		if v, ok = l.fillList(f, src); !ok {
+			return
+		}
 	default:
+		text := src.text
 		if src.n != nil {
 			if src.n.kind != nScalar {
 				l.add(f.key, src.origin, "expected a single value, not "+kindName(src.n.kind))
 				return
 			}
-			src.text = src.n.text
+			text = src.n.text
 		}
-		if err := f.lf.dec(v, src.text); err != nil {
-			l.add(f.key, src.origin, err.Error())
-			ok = false
+		var errs []bad
+		if v, errs = f.fromText(text); len(errs) > 0 {
+			l.addBad(f, src.origin, errs)
+			return
 		}
-	}
-	if !ok {
-		return
 	}
 	if f.opt {
 		target.Addr().MethodByName("Set").Call([]reflect.Value{v})
 	} else {
 		target.Set(v)
-	}
-	l.origins[f.key] = src.origin
-	if src.n != nil && (f.list || f.cplx) {
-		l.texts[f.key] = "(from the file)"
-	} else {
-		l.texts[f.key] = src.text
 	}
 }
 
@@ -342,47 +344,38 @@ func kindName(k nodeKind) string {
 	return "a value"
 }
 
-func (l *loader) fillList(f *field, src *source, v reflect.Value) bool {
-	var items []string
-	if src.n != nil {
-		if src.n.kind != nList {
-			l.add(f.key, src.origin, "expected a list, not "+kindName(src.n.kind))
-			return false
-		}
-		ok := true
-		sl := reflect.MakeSlice(f.elem, len(src.n.vals), len(src.n.vals))
-		for i, it := range src.n.vals {
-			key := f.key + "[" + strconv.Itoa(i) + "]"
-			if it.kind != nScalar {
-				if it.kind == nMap || it.kind == nList {
-					l.add(key, fileOrigin(fileNameOf(src.origin), it.line), "expected a single value, not "+kindName(it.kind))
-				}
-				ok = false
-				continue
-			}
-			if err := f.lf.dec(sl.Index(i), it.text); err != nil {
-				l.add(key, fileOrigin(fileNameOf(src.origin), it.line), err.Error())
-				ok = false
-			}
-		}
-		v.Set(sl)
-		return ok
+// fillList decodes a list written in a file, one element a node.
+func (l *loader) fillList(f *field, src *source) (reflect.Value, bool) {
+	v := reflect.New(f.elem).Elem()
+	if src.n.kind != nList {
+		l.add(f.key, src.origin, "expected a list, not "+kindName(src.n.kind))
+		return v, false
 	}
-	if strings.TrimSpace(src.text) != "" {
-		for _, p := range strings.Split(src.text, ",") {
-			items = append(items, strings.TrimSpace(p))
-		}
-	}
-	sl := reflect.MakeSlice(f.elem, len(items), len(items))
 	ok := true
-	for i, it := range items {
-		if err := f.lf.dec(sl.Index(i), it); err != nil {
-			l.add(f.key+"["+strconv.Itoa(i)+"]", src.origin, err.Error()+"; an element cannot contain a comma here, a list of such values is set in a file")
+	sl := reflect.MakeSlice(f.elem, len(src.n.vals), len(src.n.vals))
+	for i, it := range src.n.vals {
+		key := f.key + "[" + strconv.Itoa(i) + "]"
+		if it.kind != nScalar {
+			if it.kind == nMap || it.kind == nList {
+				l.add(key, fileOrigin(fileNameOf(src.origin), it.line), "expected a single value, not "+kindName(it.kind))
+			}
+			ok = false
+			continue
+		}
+		if err := f.lf.dec(sl.Index(i), it.text); err != nil {
+			l.add(key, fileOrigin(fileNameOf(src.origin), it.line), err.Error())
 			ok = false
 		}
 	}
+	if !ok {
+		return v, false
+	}
 	v.Set(sl)
-	return ok
+	if errs := f.check(v); len(errs) > 0 {
+		l.addBad(f, src.origin, errs)
+		return v, false
+	}
+	return v, true
 }
 
 // fillTree fills dst from a file node. It reports false when something was wrong.
@@ -432,20 +425,22 @@ func (l *loader) fillTree(n *node, dst reflect.Value, key, file string) bool {
 			l.add(key, origin, "expected an object, not "+kindName(n.kind))
 			return false
 		}
-		sub := &compiler{root: l.c.root, site: l.c.site, envP: l.c.envP}
-		sc := sub.compileStruct(t, "", "", nil)
+		sub := &compiler{root: l.c.root, site: l.c.site}
+		sc := sub.compileStruct(t, "", nil, true)
 		ok = l.fillStruct(sc, n, dst, key, file)
 	}
 	return ok
 }
 
+// fillStruct fills a struct inside a map or a list from an object, by the snake-case names of
+// its fields.
 func (l *loader) fillStruct(sc *schema, n *node, dst reflect.Value, key, file string) bool {
 	ok := true
 	known := make([]string, 0, len(sc.fields))
 	for _, f := range sc.fields {
-		known = append(known, f.seg)
-		k := joinKey(key, f.seg)
-		child, _ := n.child(f.seg)
+		known = append(known, f.fkey)
+		k := joinKey(key, f.fkey)
+		child, _ := n.child(f.fkey)
 		target := dst.FieldByIndex(f.index)
 		switch {
 		case f.sub != nil:
@@ -494,65 +489,64 @@ func (l *loader) fillStruct(sc *schema, n *node, dst reflect.Value, key, file st
 	return ok
 }
 
-// walkUnknown reports the keys of a file that no field has.
-func (l *loader) walkUnknown(sc *schema, n *node, prefix, file string, ref originRef) {
-	var segs []string
-	for _, f := range sc.fields {
-		segs = append(segs, f.seg)
+// walkUnknown lists the keys of a JSON or YAML file that no setting has.
+func (l *loader) walkUnknown(i int, root *node, file string) {
+	var keys []string
+	byKey := map[string]*field{}
+	for _, f := range l.leaves {
+		keys = append(keys, f.fkey)
+		byKey[f.fkey] = f
 	}
-	for i, k := range n.keys {
-		f := (*field)(nil)
-		for _, c := range sc.fields {
-			if c.seg == k {
-				f = c
-			}
-		}
-		key := joinKey(prefix, k)
-		if f == nil {
-			msg := "unknown setting"
-			if near, ok := nearest(k, segs); ok {
-				msg += "; did you mean " + joinKey(prefix, near) + "?"
-			}
-			l.addUnknown(ref, key, fileOrigin(file, n.keyLines[i]), msg)
+	for j, k := range root.keys {
+		if byKey[k] != nil {
 			continue
 		}
-		if f.sub != nil {
-			v := n.vals[i]
-			if v.kind == nMap {
-				l.walkUnknown(f.sub, v, key, file, ref)
-			} else if v.kind == nScalar || v.kind == nList {
-				l.addUnknown(ref, key, fileOrigin(file, n.keyLines[i]), "expected an object of settings, not "+kindName(v.kind))
-			}
+		msg := "unknown setting"
+		if near, ok := nearest(k, keys); ok {
+			msg += "; did you mean " + near + "?"
 		}
+		l.fileUnknown[i] = append(l.fileUnknown[i], Problem{Key: k, Origin: fileOrigin(file, root.keyLines[j]), Message: msg, unknown: true})
 	}
 }
 
-// readFlags parses the arguments. It reports true for -h and -help.
+// anyFlag says whether some setting has a flag. Without one the arguments are not Load's: they
+// are the program's own (a subcommand, or what go test passes), and none is a mistake.
+func (l *loader) anyFlag() bool {
+	for _, f := range l.leaves {
+		if f.flag != "" && !f.cplx {
+			return true
+		}
+	}
+	return false
+}
+
+// readFlags parses the arguments. It reports true for -h and -help. A word that is not a flag
+// (a subcommand: app serve -listen=:9) is the program's own and is skipped; a flag no setting has
+// is an error.
 func (l *loader) readFlags(args []string) (help bool) {
-	ref := originRef{'a', 0}
 	l.flagSet = map[string]string{}
 	byName := map[string]*field{}
 	var names []string
 	for _, f := range l.leaves {
-		byName[flagName(f.key)] = f
-		if !f.cplx {
-			names = append(names, "-"+flagName(f.key))
+		if f.flag != "" && !f.cplx {
+			byName[f.flag] = f
+			names = append(names, "-"+f.flag)
 		}
 	}
-	unknownSeen := false
-	positional := 0
+	problem := func(key, origin, msg string, unknown bool) {
+		l.flagProbs = append(l.flagProbs, Problem{Key: key, Origin: origin, Message: msg, unknown: unknown})
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
-			positional += len(args) - i - 1
 			break
 		}
 		if !strings.HasPrefix(a, "-") || a == "-" {
-			positional++
 			continue
 		}
 		name := strings.TrimPrefix(strings.TrimPrefix(a, "-"), "-")
-		val, hasVal := "", false
+		val := ""
+		hasVal := false
 		if k, v, ok := strings.Cut(name, "="); ok {
 			name, val, hasVal = k, v, true
 		}
@@ -560,20 +554,12 @@ func (l *loader) readFlags(args []string) (help bool) {
 			return true
 		}
 		f := byName[name]
-		if f == nil || f.cplx {
-			unknownSeen = true
+		if f == nil {
 			msg := "unknown setting"
-			if f != nil {
-				msg = "unknown setting; a map or a list of structs is read from a file only, set " + f.key + " in the file"
-			} else if near, ok := nearest("-"+name, names); ok {
+			if near, ok := nearest("-"+name, names); ok {
 				msg += "; did you mean " + near + "?"
 			}
-			l.addUnknown(ref, "-"+name, "flag", msg)
-			continue
-		}
-		if f.secret {
-			l.flagProblem(ref, f.key, "flag -"+name, "a Secret cannot be set by flag (the command line is visible to every user of the machine); use "+l.secretWays(f))
-			l.flagSet[name] = ""
+			problem("-"+name, "flag", msg, true)
 			continue
 		}
 		if !hasVal {
@@ -583,167 +569,15 @@ func (l *loader) readFlags(args []string) (help bool) {
 				i++
 				val = args[i]
 			} else {
-				l.flagProblem(ref, f.key, "flag -"+name, "needs a value")
+				problem(f.key, "flag -"+name, "needs a value", false)
 				continue
 			}
 		}
 		if _, dup := l.flagSet[name]; dup {
-			l.flagProblem(ref, f.key, "flag -"+name, "given twice; give it once")
+			problem(f.key, "flag -"+name, "given twice; give it once", false)
 			continue
 		}
 		l.flagSet[name] = val
-	}
-	if positional > 0 && !unknownSeen {
-		l.flagProblem(ref, "args", "flag", fmt.Sprintf("%d argument(s) are not flags; settings are given as -name=value", positional))
-	}
-	return false
-}
-
-func (l *loader) secretWays(f *field) string {
-	var parts []string
-	if len(l.lo.env) == 1 {
-		v := envName(l.lo.env[0].prefix, f.key)
-		parts = append(parts, v, v+"_FILE")
-	}
-	parts = append(parts, fmt.Sprintf("%q in a file", f.key))
-	if len(parts) == 1 {
-		return parts[0]
-	}
-	return strings.Join(parts[:len(parts)-1], ", ") + " or " + parts[len(parts)-1]
-}
-
-func (l *loader) readEnv(e envOpt) {
-	l.procEnv = &envLayer{set: map[string]string{}}
-	for _, kv := range e.environ {
-		if k, v, ok := strings.Cut(kv, "="); ok {
-			l.procEnv.set[k] = v
-		}
-	}
-}
-
-// envLayer is one environment: the process's, or the variables of a dotenv file.
-type envLayer struct {
-	set   map[string]string
-	order []string       // names in file order, for the unknown ones
-	lines map[string]int // line of each name; nil for the process's environment
-	file  string
-}
-
-// origin says where the variable name was read from.
-func (ly *envLayer) origin(name string) string {
-	if ly.lines == nil {
-		return "env " + name
-	}
-	return "env file " + ly.file + ", line " + strconv.Itoa(ly.lines[name])
-}
-
-// readEnvFile reads the i-th EnvFile into a layer, keeping the variables under the prefix. The
-// names outside it are not settings, as PATH is not, and are counted for the log.
-func (l *loader) readEnvFile(i int, d envFileOpt, probs map[int][]Problem) {
-	origin := "env file " + d.name
-	data, err := fs.ReadFile(d.fsys, d.name)
-	if err != nil {
-		if d.optional && errors.Is(err, fs.ErrNotExist) {
-			return
-		}
-		msg := "the file cannot be read: " + trimPath(err, d.name)
-		if errors.Is(err, fs.ErrNotExist) {
-			msg = "the file does not exist"
-		}
-		probs[i] = append(probs[i], Problem{Key: d.name, Origin: origin, Message: msg})
-		return
-	}
-	if len(data) > maxDotenv {
-		probs[i] = append(probs[i], Problem{Key: d.name, Origin: origin, Message: fmt.Sprintf("the file is over %d bytes, which a file of settings is not", maxDotenv)})
-		return
-	}
-	entries, bad := parseDotenv(data)
-	for _, p := range bad {
-		probs[i] = append(probs[i], Problem{Key: d.name, Origin: origin + ", line " + strconv.Itoa(p.line), Message: p.msg})
-	}
-	prefix := l.lo.env[0].prefix + "_"
-	ly := &envLayer{set: map[string]string{}, lines: map[string]int{}, file: d.name}
-	for _, e := range entries {
-		if !strings.HasPrefix(e.name, prefix) {
-			if l.dotSkip == nil {
-				l.dotSkip = map[int][]string{}
-			}
-			l.dotSkip[i] = append(l.dotSkip[i], e.name)
-			continue
-		}
-		ly.set[e.name] = e.value
-		ly.lines[e.name] = e.line
-		ly.order = append(ly.order, e.name)
-	}
-	if len(bad) == 0 {
-		l.dotEnv[i] = ly
-	}
-}
-
-func (l *loader) unknownEnv(e envOpt, ref originRef, ly *envLayer) {
-	valid := map[string]*field{}
-	var names []string
-	for _, f := range l.leaves {
-		n := envName(e.prefix, f.key)
-		valid[n] = f
-		names = append(names, n)
-		if f.secret {
-			valid[n+"_FILE"] = f
-			names = append(names, n+"_FILE")
-		}
-	}
-	skip := map[string]bool{}
-	for _, s := range e.skip {
-		skip[s] = true
-	}
-	var vars []string
-	if ly != nil {
-		vars = ly.order
-	} else {
-		for _, kv := range e.environ {
-			if name, _, ok := strings.Cut(kv, "="); ok {
-				vars = append(vars, name)
-			}
-		}
-	}
-	for _, name := range vars {
-		if !strings.HasPrefix(name, e.prefix+"_") || skip[name] {
-			continue
-		}
-		where := "env"
-		if ly != nil {
-			where = ly.origin(name)
-		}
-		if f, ok := valid[name]; ok {
-			if !f.cplx {
-				continue
-			}
-			l.addUnknown(ref, name, where, "unknown setting; a map or a list of structs is read from a file only, set "+f.key+" in the file")
-			continue
-		}
-		msg := "unknown setting"
-		if base, ok := strings.CutSuffix(name, "_FILE"); ok && valid[base] != nil && !valid[base].cplx {
-			msg += "; only a Secret is read from a file named by a _FILE variable, and " + valid[base].key + " is not one"
-		} else if near, ok := nearest(name, names); ok {
-			msg += "; did you mean " + near + "?"
-		} else if ly == nil && k8sLink(strings.TrimPrefix(name, e.prefix+"_")) {
-			svc := strings.ToLower(strings.ReplaceAll(e.prefix, "_", "-"))
-			msg += fmt.Sprintf("; Kubernetes injects %s_SERVICE_HOST, %s_PORT and %s_PORT_<n>_TCP... for a Service named %s: set enableServiceLinks: false on the pod, or list %s among the non-settings of Env", e.prefix, e.prefix, e.prefix, svc, name)
-		}
-		l.addUnknown(ref, name, where, msg)
-	}
-}
-
-// k8sLink says whether rest, the name after the prefix, has the shape of a variable Kubernetes
-// injects for a Service: PORT, PORT_80_TCP..., SERVICE_HOST, SERVICE_PORT...
-func k8sLink(rest string) bool {
-	if rest == "PORT" || rest == "SERVICE_HOST" || rest == "SERVICE_PORT" || strings.HasPrefix(rest, "SERVICE_PORT_") {
-		return true
-	}
-	if after, ok := strings.CutPrefix(rest, "PORT_"); ok {
-		num, _, _ := strings.Cut(after, "_")
-		_, err := strconv.Atoi(num)
-		return err == nil
 	}
 	return false
 }
@@ -758,9 +592,48 @@ func (l *loader) validate(cfg any) {
 	l.collect(err.(error))
 }
 
+// locate names the setting a location of InvalidAt means: its variable, its -flag or its file key.
+func (l *loader) locate(loc string) string {
+	for _, f := range l.leaves {
+		if loc == f.env || loc == f.fkey || loc == "-"+f.flag && f.flag != "" || loc == f.goPath {
+			return f.key
+		}
+	}
+	return loc
+}
+
+// invalidAt reads the address and the message of a bites.Invalid error, which the core builds
+// from a pointer into the struct Validate's receiver points to and locates by wire name for an
+// Input. Here the field is found by its address among the settings.
+func invalidAt(err error) (at uintptr, msg string, ok bool) {
+	rv := reflect.ValueOf(err)
+	if rv.Kind() != reflect.Pointer || rv.IsNil() || rv.Elem().Kind() != reflect.Struct {
+		return 0, "", false
+	}
+	st := rv.Elem()
+	if st.Type().Name() != "invalidField" || st.Type().PkgPath() != reflect.TypeFor[bites.FieldError]().PkgPath() {
+		return 0, "", false
+	}
+	a, m := st.FieldByName("at"), st.FieldByName("msg")
+	if !a.IsValid() || !m.IsValid() || a.Kind() != reflect.Uintptr || m.Kind() != reflect.String {
+		return 0, "", false
+	}
+	return uintptr(a.Uint()), m.String(), true
+}
+
 func (l *loader) collect(err error) {
 	if fe, ok := err.(*bites.FieldError); ok {
-		l.add(fe.Location, "", fe.Message)
+		l.add(l.locate(fe.Location), "", fe.Message)
+		return
+	}
+	if at, msg, ok := invalidAt(err); ok {
+		for _, f := range l.leaves {
+			if uintptr(l.root.FieldByIndex(f.index).Addr().Pointer()) == at {
+				l.add(f.key, "", msg)
+				return
+			}
+		}
+		l.add("", "", "Validate: bites.Invalid was given a pointer that is not a field of the settings ("+msg+"); give a pointer into the receiver, or name the setting with bites.InvalidAt(\"NAME\", ...)")
 		return
 	}
 	if j, ok := err.(interface{ Unwrap() []error }); ok {
@@ -775,28 +648,4 @@ func (l *loader) collect(err error) {
 		return
 	}
 	l.add("", "", "Validate: "+err.Error())
-}
-
-func (l *loader) log() {
-	if l.lo.logger == nil {
-		return
-	}
-	for i, d := range l.lo.envFiles {
-		if names := l.dotSkip[i]; len(names) > 0 {
-			l.lo.logger.LogAttrs(context.Background(), slog.LevelInfo, "config: env file variables outside the prefix were not read",
-				slog.String("file", d.name), slog.String("prefix", l.lo.env[0].prefix+"_"), slog.Int("count", len(names)), slog.String("names", strings.Join(names, ",")))
-		}
-	}
-	for _, f := range l.leaves {
-		origin := l.origins[f.key]
-		val := l.texts[f.key]
-		switch {
-		case f.secret:
-			val = redacted
-		case origin == "absent":
-			val = "<absent>"
-		}
-		l.lo.logger.LogAttrs(context.Background(), slog.LevelInfo, "config: setting",
-			slog.String("key", f.key), slog.String("value", val), slog.String("origin", origin))
-	}
 }

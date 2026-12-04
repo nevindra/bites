@@ -65,7 +65,7 @@ func TestAnOrderIsStoredAndItsConfirmationIsSentOnce(t *testing.T) {
 	if _, err := pool.Exec(ctx, `TRUNCATE t_orders_jobs, t_orders_jobs_periodic`); err != nil {
 		t.Fatal(err)
 	}
-	srv := bitetest.Start(t, newApp(d))
+	srv := bitetest.New(t, newApp(d))
 
 	resp := srv.Do(bitetest.Request{Method: "POST", Target: "/orders", JSON: map[string]any{
 		"email": "ada@example.com",
@@ -74,7 +74,7 @@ func TestAnOrderIsStoredAndItsConfirmationIsSentOnce(t *testing.T) {
 	if resp.Status != 201 {
 		t.Fatalf("%d %s", resp.Status, resp.Text())
 	}
-	order := bitetest.JSON[Order](t, resp)
+	order := bitetest.JSON[Order](resp)
 
 	if got := pgjobstest.Enqueued(t, queue, d.Jobs.Confirm); len(got) != 1 || got[0].Args.OrderID != order.ID {
 		t.Fatalf("enqueued %+v, want one confirmation for order %d", got, order.ID)
@@ -84,14 +84,14 @@ func TestAnOrderIsStoredAndItsConfirmationIsSentOnce(t *testing.T) {
 	}
 
 	got := srv.Do(bitetest.Request{Method: "GET", Target: resp.Get("Location")})
-	if s := bitetest.JSON[Summary](t, got); got.Status != 200 || s.Lines != 2 || s.Units != 5 {
+	if s := bitetest.JSON[Summary](got); got.Status != 200 || s.Lines != 2 || s.Units != 5 {
 		t.Fatalf("%d %s", got.Status, got.Text())
 	}
 }
 
 func TestMoreThan50LinesIsA400NamingBodyItems(t *testing.T) {
 	d, _, _ := testStack(t, "postgres://localhost/registration-only", &fakeSender{}, bitetest.NewClock())
-	srv := bitetest.Start(t, newApp(d))
+	srv := bitetest.New(t, newApp(d))
 	items := make([]map[string]any, 51)
 	for i := range items {
 		items[i] = map[string]any{"sku": "A", "qty": 1}

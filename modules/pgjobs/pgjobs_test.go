@@ -88,7 +88,7 @@ func serve(t testing.TB, c *pgjobs.Queue, opts ...func(*bites.Options)) *bites.A
 	app := bites.New(optionsOf(opts...))
 
 	app.Manage(c.Worker())
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	return app
 }
 

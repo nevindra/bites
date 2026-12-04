@@ -17,10 +17,10 @@ func mint(t testing.TB, exp time.Time) string {
 	return jwttest.Token(t, secret, "k1", map[string]any{"sub": "ada", "scope": "write", "exp": exp.Unix()})
 }
 
-func start(t *testing.T) (*bitetest.Server, struct{}) {
+func start(t *testing.T) (*bitetest.Client, struct{}) {
 	t.Helper()
 	app := newApp(Config{Store: NewMemStore(), JWTSecret: secret, Origins: []string{"http://localhost:5173"}})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	return srv, struct{}{}
 }
 
@@ -49,7 +49,7 @@ func TestTheAppRegisters(t *testing.T) {
 	start(t)
 }
 
-func create(t *testing.T, srv *bitetest.Server, body any) bitetest.Response {
+func create(t *testing.T, srv *bitetest.Client, body any) *bitetest.Response {
 	t.Helper()
 	return srv.Do(authed(t, "POST", "/products", body))
 }
@@ -61,7 +61,7 @@ func TestCreatingAProductAnswers201WithALocation(t *testing.T) {
 	if resp.Status != 201 || resp.Get("Location") != "/products/1" {
 		t.Fatalf("%d %s %v", resp.Status, resp.Text(), resp.Header)
 	}
-	got := bitetest.JSON[Product](t, resp)
+	got := bitetest.JSON[Product](resp)
 	if got.ID != 1 || got.SKU != "LMP-0001" {
 		t.Fatalf("%+v", got)
 	}
@@ -74,7 +74,7 @@ func TestABadSkuNameAndPriceAreAll400sNamingTheirFields(t *testing.T) {
 	if resp.Status != 400 {
 		t.Fatalf("%d %s", resp.Status, resp.Text())
 	}
-	p := bitetest.JSON[problem](t, resp)
+	p := bitetest.JSON[problem](resp)
 	var locs []string
 	for _, e := range p.Errors {
 		locs = append(locs, e.Location)
@@ -118,7 +118,7 @@ func TestAProductIdThatIsNotANumberIsA400NamingPathId(t *testing.T) {
 	needsRuleTags(t)
 	srv, _ := start(t)
 	resp := srv.Do(bitetest.Request{Method: "GET", Target: "/products/abc"})
-	p := bitetest.JSON[problem](t, resp)
+	p := bitetest.JSON[problem](resp)
 	if resp.Status != 400 || len(p.Errors) != 1 || p.Errors[0].Location != "path.id" {
 		t.Fatalf("%d %s", resp.Status, resp.Text())
 	}
@@ -147,11 +147,11 @@ func TestListingPagesAndFiltersByName(t *testing.T) {
 		create(t, srv, b)
 	}
 	resp := srv.Do(bitetest.Request{Method: "GET", Target: "/products?per_page=1&page=2"})
-	list := bitetest.JSON[ProductList](t, resp)
+	list := bitetest.JSON[ProductList](resp)
 	if resp.Status != 200 || list.Total != 3 || len(list.Items) != 1 || list.Items[0].SKU != "LMP-0002" {
 		t.Fatalf("%d %s", resp.Status, resp.Text())
 	}
-	list = bitetest.JSON[ProductList](t, srv.Do(bitetest.Request{Method: "GET", Target: "/products?name=lamp"}))
+	list = bitetest.JSON[ProductList](srv.Do(bitetest.Request{Method: "GET", Target: "/products?name=lamp"}))
 	if list.Total != 2 {
 		t.Fatalf("%+v", list)
 	}
@@ -168,7 +168,7 @@ func TestUpdatingAndDeletingAProduct(t *testing.T) {
 	create(t, srv, product("Chair", "CHR-0001", 30))
 
 	resp := srv.Do(authed(t, "PUT", "/products/1", product("Lamp 2", "LMP-0001", 25)))
-	if resp.Status != 200 || bitetest.JSON[Product](t, resp).Name != "Lamp 2" {
+	if resp.Status != 200 || bitetest.JSON[Product](resp).Name != "Lamp 2" {
 		t.Fatalf("%d %s", resp.Status, resp.Text())
 	}
 	if r := srv.Do(authed(t, "PUT", "/products/1", product("Lamp 2", "CHR-0001", 25))); r.Status != 409 {
@@ -202,7 +202,7 @@ func TestEveryAnswerCarriesARequestIDAndCORSForAListedOrigin(t *testing.T) {
 func TestTheRateLimiterAnswers429WhenTheBurstIsSpent(t *testing.T) {
 	needsRuleTags(t)
 	srv, _ := start(t)
-	var last bitetest.Response
+	var last *bitetest.Response
 	for range 150 {
 		last = srv.Do(bitetest.Request{Method: "GET", Target: "/products"})
 	}

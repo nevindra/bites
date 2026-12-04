@@ -9,7 +9,7 @@ import (
 
 // sink writes each log line into tb.Log until it is stopped. testing panics when Log is called
 // after a test has finished, and a connection's goroutine can log after its handler returned, so
-// stop (called by Server.Close, which runs as a cleanup, before the test finishes) makes the sink
+// stop (called by Client.Close, which runs as a cleanup, before the test finishes) makes the sink
 // drop lines, under the lock a write holds.
 type sink struct {
 	tb   testing.TB

@@ -36,21 +36,26 @@ type Cookie struct {
 	Secure, HttpOnly bool
 }
 
-// Client is a browser of a Server: it keeps the cookies the app sets and sends them back with
-// the next request, as a browser does, and can follow redirects (Request.Follow). Make one with
-// Server.Client, or with ActingAs for a client that is already signed in. Clients of one Server
-// are separate browsers: each has its own cookies, so two users in one test are two Clients.
-// A Client may be used from several goroutines.
+// Client is a browser of the App New started, bound to the test that made it: it keeps the cookies
+// the app sets and sends them back with the next request, as a browser does, sends the header
+// fields given to WithHeader on every request, can follow redirects (Request.Follow), and fails
+// the test when a request cannot be sent or an Expect does not hold. Make one with New. Two users
+// in one test are two browsers: Fresh gives another with no cookies, ActingAs one already signed
+// in. A Client may be used from several goroutines.
 type Client struct {
-	// Header holds header fields sent with every request of the Client, such as the
-	// "Sec-Fetch-Site: same-origin" a browser's own page sends and a CSRF check reads. A field the
-	// Request's Header has too is not sent twice: the Request's wins. Nil sends none.
-	Header map[string][]string
+	tb  testing.TB
+	srv *server
+	jar *jar
+	// hdr is what the Client sends on every request; it is never changed once made, so a Client
+	// copied by WithHeader or For does not share a map that moves under it.
+	hdr map[string][]string
+}
 
-	srv *Server
-	mu  sync.Mutex
-	jar []jarEntry
-	seq int
+// jar is the cookies of one browser, shared by the Clients made from it with WithHeader and For.
+type jar struct {
+	mu      sync.Mutex
+	entries []jarEntry
+	seq     int
 }
 
 type jarEntry struct {
@@ -58,10 +63,50 @@ type jarEntry struct {
 	seq int // creation order, which breaks a tie between cookies of one path length
 }
 
-// Client returns a Client of s with no cookies. The Server's own Do keeps nothing between
-// requests; a test that needs a session, a CSRF cookie or a redirect followed uses a Client, and
-// its Do takes the same Request.
-func (s *Server) Client() *Client { return &Client{srv: s} }
+// defaultHeader is what a Client sends before WithHeader changes it: the Sec-Fetch-Site a page's
+// own fetch sends.
+func defaultHeader() map[string][]string {
+	return map[string][]string{"Sec-Fetch-Site": {"same-origin"}}
+}
+
+// WithHeader returns a Client that sends the header field name with value on every request, and
+// shares this Client's cookies and test. A Request's own Header wins over it. An empty value
+// removes the field, including the Sec-Fetch-Site: same-origin every Client starts with, so
+// WithHeader("Sec-Fetch-Site", "cross-site") is the request of another site's page and
+// WithHeader("Sec-Fetch-Site", "") is a request that sends none, as a script does.
+//
+//	api := c.WithHeader("Authorization", "Bearer "+token)
+func (c *Client) WithHeader(name, value string) *Client {
+	h := make(map[string][]string, len(c.hdr)+1)
+	for k, v := range c.hdr {
+		if !strings.EqualFold(k, name) {
+			h[k] = v
+		}
+	}
+	if value != "" {
+		h[name] = []string{value}
+	}
+	return &Client{tb: c.tb, srv: c.srv, jar: c.jar, hdr: h}
+}
+
+// Fresh returns another Client on the same app with no cookies and none of the header fields given
+// to WithHeader: another browser, which is how a test says that a second user, or a signed-out
+// visitor, sends the same request. It sends Sec-Fetch-Site: same-origin as New's Client does.
+func (c *Client) Fresh() *Client {
+	return &Client{tb: c.tb, srv: c.srv, jar: &jar{}, hdr: defaultHeader()}
+}
+
+// For returns this Client bound to t, a subtest: the same cookies and header fields, with every
+// failure reported on t instead of the test that made it. A subtest that used the Client of its
+// parent would fail the parent when it should fail itself.
+//
+//	t.Run("a note is created", func(t *testing.T) {
+//		c := c.For(t)
+//		c.Post("/notes", body).Expect(201)
+//	})
+func (c *Client) For(t testing.TB) *Client {
+	return &Client{tb: t, srv: c.srv, jar: c.jar, hdr: c.hdr}
+}
 
 // ActingAs returns a Client that is signed in as value, with no sign-in request: it puts in the
 // Client the cookie that sessions gives a browser after a handler Sets value, made by that same
@@ -71,30 +116,32 @@ func (s *Server) Client() *Client { return &Client{srv: s} }
 // Login{UserID: 7}); whatever the app's Provider looks up from it (the user's row) must exist,
 // or the request is refused as it would be for a user who was deleted.
 //
-// sessions must be the Sessions the app loads (the one given to Provide), or one made with the
-// same Keys, Cookie name and Store, since the cookie opens only with those: a Client made with
+// The result is another browser of c's app, with c's header fields and its own cookies: c itself
+// keeps its cookies, so one test can hold a signed-out Client and the Clients of several users.
+// sessions must be the Sessions the app loads (the one the app's Providers read), or one made with
+// the same Keys, Cookie name and Store, since the cookie opens only with those: a Client made with
 // other Sessions is a signed-out browser, and its requests are answered as for one. The cookie
 // is as old as the app's clock says: advance the Clock past MaxAge and it has expired.
 //
 // ActingAs runs only inside a test binary and panics anywhere else, and the framework has no
 // switch that lets a request in without a credential: this makes a real one. A route that reads
-// a Bearer token or an API key is acted as by sending a token the app's own code minted, in
-// Request.Header or Client.Header.
-func ActingAs[T any](srv *Server, sessions *bites.Sessions[T], value T) *Client {
-	srv.tb.Helper()
+// a Bearer token or an API key is acted as by sending a token the app's own code minted, with
+// WithHeader or in Request.Header.
+func ActingAs[T any](c *Client, sessions *bites.Sessions[T], value T) *Client {
+	c.tb.Helper()
 	if !testing.Testing() {
 		panic("bitetest.ActingAs runs only inside a test binary")
 	}
 	if sessions == nil {
-		srv.tb.Fatalf("bitetest.ActingAs: sessions is nil: give the *bites.Sessions the app loads, the one it passes to Provide")
+		c.tb.Fatalf("bitetest.ActingAs: sessions is nil: give the *bites.Sessions the app loads, the one its Providers read")
 	}
-	issued, err := sessionhook.Issue(srv.app, sessions, value)
+	issued, err := sessionhook.Issue(c.srv.app, sessions, value)
 	if err != nil {
-		srv.tb.Fatalf("bitetest.ActingAs: the session cookie was not made: %v", err)
+		c.tb.Fatalf("bitetest.ActingAs: the session cookie was not made: %v", err)
 	}
 	ck := issued.(bites.SetCookie)
-	c := srv.Client()
-	now := clockOf(srv.app).Now()
+	out := &Client{tb: c.tb, srv: c.srv, jar: &jar{}, hdr: c.hdr}
+	now := clockOf(c.srv.app).Now()
 	e := Cookie{Name: ck.Name, Value: ck.Value, Domain: hostOf(nil), HostOnly: ck.Domain == "", Path: ck.Path, Secure: !ck.NotSecure, HttpOnly: !ck.NotHttpOnly}
 	if ck.Domain != "" {
 		e.Domain = ck.Domain
@@ -108,32 +155,34 @@ func ActingAs[T any](srv *Server, sessions *bites.Sessions[T], value T) *Client 
 	case !ck.Expires.IsZero():
 		e.Expires = ck.Expires
 	}
-	c.put(e)
-	return c
+	out.put(e)
+	return out
 }
 
-// Do sends r as Server.Do does, with the cookies the Client holds for it added, and keeps what
-// the answer sets. A "Cookie" field of r's own Header is sent as given, and the Client's cookies
-// of other names are added to it. With r.Follow it then follows the redirects. Cookies are sent
-// by the rules of a browser at https://test: the host (a Header "Host" of r changes it), the
-// Path, Expires and Max-Age on the app's clock, the longest Path first.
-func (c *Client) Do(r Request) Response {
-	tb := c.srv.tb
-	tb.Helper()
+// Do sends r and returns the answer, with the cookies the Client holds for it added, and keeps
+// what the answer sets. It is the primitive Get, Post and the others are built on: use it for what
+// they cannot say (a Header of the Request's own, a Body that is not JSON, Follow, Remote). A
+// "Cookie" field of r's own Header is sent as given, and the Client's cookies of other names are
+// added to it. With r.Follow it then follows the redirects. Cookies are sent by the rules of a
+// browser at https://test: the host (a Header "Host" of r changes it), the Path, Expires and
+// Max-Age on the app's clock, the longest Path first. A response that does not arrive in five real
+// seconds (or the wait WaitEnv sets) fails the test.
+func (c *Client) Do(r Request) *Response {
+	c.tb.Helper()
 	follow := r.Follow
 	r.Follow = false
-	var chain []Response
+	var chain []*Response
 	for hop := 0; ; hop++ {
 		cur := r
 		cur.Header = c.headers(r)
-		resp := c.srv.Do(cur)
-		c.keep(r, resp)
+		resp := c.send(cur)
+		c.keep(cur, resp)
 		if !follow || !isRedirect(resp.Status) {
 			resp.Redirects = chain
 			return resp
 		}
 		if hop == maxRedirects {
-			tb.Fatalf("bitetest: more than %d redirects: %s\nthe app redirects in a loop, or the chain is too long to be a page; "+
+			c.tb.Fatalf("bitetest: more than %d redirects: %s\nthe app redirects in a loop, or the chain is too long to be a page; "+
 				"send the Request without Follow to read each Location", maxRedirects, trail(chain, resp))
 		}
 		chain = append(chain, resp)
@@ -141,10 +190,69 @@ func (c *Client) Do(r Request) Response {
 	}
 }
 
+// Get sends a GET for target, a path and query such as "/users/7?expand=true".
+func (c *Client) Get(target string) *Response {
+	c.tb.Helper()
+	return c.Do(Request{Method: "GET", Target: target})
+}
+
+// Delete sends a DELETE for target.
+func (c *Client) Delete(target string) *Response {
+	c.tb.Helper()
+	return c.Do(Request{Method: "DELETE", Target: target})
+}
+
+// Head sends a HEAD for target; the response has no body.
+func (c *Client) Head(target string) *Response {
+	c.tb.Helper()
+	return c.Do(Request{Method: "HEAD", Target: target})
+}
+
+// Post sends a POST for target with body written as JSON, as the app writes JSON (Request.JSON);
+// a nil body sends none. A string or []byte body is refused, since it would be written as a JSON
+// string: send raw bytes with Do and a Request's Body.
+func (c *Client) Post(target string, body any) *Response {
+	c.tb.Helper()
+	return c.Do(c.jsonRequest("POST", target, body))
+}
+
+// Put sends a PUT for target with body written as JSON, as Post does.
+func (c *Client) Put(target string, body any) *Response {
+	c.tb.Helper()
+	return c.Do(c.jsonRequest("PUT", target, body))
+}
+
+// Patch sends a PATCH for target with body written as JSON, as Post does.
+func (c *Client) Patch(target string, body any) *Response {
+	c.tb.Helper()
+	return c.Do(c.jsonRequest("PATCH", target, body))
+}
+
+// jsonRequest is the Request of Post, Put and Patch: it refuses a body that is already bytes.
+func (c *Client) jsonRequest(method, target string, body any) Request {
+	c.tb.Helper()
+	switch body.(type) {
+	case string, []byte:
+		c.tb.Fatalf("bitetest: the body of %s %s is a %T, which would be sent as a JSON string: give a Go value to send as JSON, "+
+			"or send the bytes themselves with c.Do(bitetest.Request{Method: %q, Target: %q, Body: ...})", method, target, body, method, target)
+	}
+	return Request{Method: method, Target: target, JSON: body}
+}
+
+// PostForm sends a POST for target with f as the form body: application/x-www-form-urlencoded, or
+// multipart/form-data when f holds a File. Its keys are the wire names the route reads, as a
+// browser's field names are.
+//
+//	c.PostForm("/files", bitetest.Form{"title": "dot", "file": bitetest.File("x.png", png)})
+func (c *Client) PostForm(target string, f Form) *Response {
+	c.tb.Helper()
+	return c.Do(Request{Method: "POST", Target: target, Form: f})
+}
+
 // trail is the redirects of a chain as "302 /a, 302 /b".
-func trail(chain []Response, last Response) string {
+func trail(chain []*Response, last *Response) string {
 	var b strings.Builder
-	for i, r := range append(append([]Response(nil), chain...), last) {
+	for i, r := range append(append([]*Response(nil), chain...), last) {
 		if i > 0 {
 			b.WriteString(", ")
 		}
@@ -163,8 +271,8 @@ func isRedirect(status int) bool {
 
 // nextRequest is the request a redirect asks for. A redirect with no Location, or to another
 // host, fails the test.
-func (c *Client) nextRequest(r Request, resp Response) Request {
-	tb := c.srv.tb
+func (c *Client) nextRequest(r Request, resp *Response) Request {
+	tb := c.tb
 	tb.Helper()
 	loc := resp.Get("Location")
 	if loc == "" {
@@ -172,6 +280,9 @@ func (c *Client) nextRequest(r Request, resp Response) Request {
 			"a redirect names where to go; a handler returns one with bites.Redirect, bites.RedirectPermanent or bites.SeeOther", resp.Status, r.Method, r.Target)
 	}
 	host := hostHeader(r.Header)
+	if host == "test" {
+		host = hostHeader(c.hdr)
+	}
 	base, err := url.ParseRequestURI(r.Target)
 	if err != nil {
 		tb.Fatalf("bitetest: the Target %q is not a path: %v", r.Target, err)
@@ -183,7 +294,7 @@ func (c *Client) nextRequest(r Request, resp Response) Request {
 	}
 	to := base.ResolveReference(ref)
 	if !strings.EqualFold(to.Host, host) {
-		tb.Fatalf("bitetest: the %d answer to %s %s redirects to %s, which is not the host %s this Server answers for, so it cannot be followed: "+
+		tb.Fatalf("bitetest: the %d answer to %s %s redirects to %s, which is not the host %s this app answers for, so it cannot be followed: "+
 			"send the Request without Follow and check its Location", resp.Status, r.Method, r.Target, to.Host, host)
 	}
 	next := r
@@ -191,7 +302,7 @@ func (c *Client) nextRequest(r Request, resp Response) Request {
 	toGet := resp.Status == 303 && r.Method != "HEAD" || (resp.Status == 301 || resp.Status == 302) && r.Method == "POST"
 	if toGet {
 		next.Method = "GET"
-		next.Body, next.JSON, next.Form, next.Files = nil, nil, nil, nil
+		next.Body, next.JSON, next.Form = nil, nil, nil
 		h := make(map[string][]string, len(r.Header))
 		for k, v := range r.Header {
 			switch strings.ToLower(k) {
@@ -205,13 +316,13 @@ func (c *Client) nextRequest(r Request, resp Response) Request {
 	return next
 }
 
-// headers is r's Header with the Client's own fields and the cookies the jar holds for r added.
+// headers is r's Header with the Client's own fields (WithHeader) and the cookies the jar holds for r added.
 func (c *Client) headers(r Request) map[string][]string {
-	h := make(map[string][]string, len(r.Header)+len(c.Header)+1)
+	h := make(map[string][]string, len(r.Header)+len(c.hdr)+1)
 	for k, v := range r.Header {
 		h[k] = v
 	}
-	for k, v := range c.Header {
+	for k, v := range c.hdr {
 		if !hasHeader(h, k) {
 			h[k] = v
 		}
@@ -235,7 +346,7 @@ func (c *Client) headers(r Request) map[string][]string {
 	}
 	now := clockOf(c.srv.app).Now()
 	path, _, _ := strings.Cut(r.Target, "?")
-	for _, e := range c.matching(hostHeader(r.Header), path, now) {
+	for _, e := range c.matching(hostHeader(h), path, now) {
 		if !given[e.Name] {
 			pairs = append(pairs, e.Name+"="+e.Value)
 		}
@@ -248,11 +359,11 @@ func (c *Client) headers(r Request) map[string][]string {
 
 // matching are the cookies a browser would send to host and path, longest path first.
 func (c *Client) matching(host, path string, now time.Time) []Cookie {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	live := c.jar[:0]
+	c.jar.mu.Lock()
+	defer c.jar.mu.Unlock()
+	live := c.jar.entries[:0]
 	var hit []jarEntry
-	for _, e := range c.jar {
+	for _, e := range c.jar.entries {
 		if !e.c.Expires.IsZero() && !e.c.Expires.After(now) {
 			continue // expired: dropped
 		}
@@ -261,7 +372,7 @@ func (c *Client) matching(host, path string, now time.Time) []Cookie {
 			hit = append(hit, e)
 		}
 	}
-	c.jar = live
+	c.jar.entries = live
 	sort.SliceStable(hit, func(i, j int) bool {
 		if len(hit[i].c.Path) != len(hit[j].c.Path) {
 			return len(hit[i].c.Path) > len(hit[j].c.Path)
@@ -295,32 +406,32 @@ func pathMatches(cp, p string) bool {
 
 // put adds e, replacing the cookie of the same name, domain and path, which keeps its place.
 func (c *Client) put(e Cookie) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for i, old := range c.jar {
+	c.jar.mu.Lock()
+	defer c.jar.mu.Unlock()
+	for i, old := range c.jar.entries {
 		if old.c.Name == e.Name && strings.EqualFold(old.c.Domain, e.Domain) && old.c.Path == e.Path {
-			c.jar[i].c = e
+			c.jar.entries[i].c = e
 			return
 		}
 	}
-	c.seq++
-	c.jar = append(c.jar, jarEntry{c: e, seq: c.seq})
+	c.jar.seq++
+	c.jar.entries = append(c.jar.entries, jarEntry{c: e, seq: c.jar.seq})
 }
 
 func (c *Client) remove(name, domain, path string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for i, old := range c.jar {
+	c.jar.mu.Lock()
+	defer c.jar.mu.Unlock()
+	for i, old := range c.jar.entries {
 		if old.c.Name == name && strings.EqualFold(old.c.Domain, domain) && old.c.Path == path {
-			c.jar = append(c.jar[:i], c.jar[i+1:]...)
+			c.jar.entries = append(c.jar.entries[:i], c.jar.entries[i+1:]...)
 			return
 		}
 	}
 }
 
 // keep stores the cookies resp set, as a browser that asked for r would.
-func (c *Client) keep(r Request, resp Response) {
-	tb := c.srv.tb
+func (c *Client) keep(r Request, resp *Response) {
+	tb := c.tb
 	tb.Helper()
 	host := hostOf(r.Header)
 	reqPath, _, _ := strings.Cut(r.Target, "?")
@@ -343,10 +454,10 @@ func (c *Client) keep(r Request, resp Response) {
 // cookie that should be gone after a sign-out, a Secure or HttpOnly attribute).
 func (c *Client) Cookies() []Cookie {
 	now := clockOf(c.srv.app).Now()
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.jar.mu.Lock()
+	defer c.jar.mu.Unlock()
 	var out []Cookie
-	for _, e := range c.jar {
+	for _, e := range c.jar.entries {
 		if e.c.Expires.IsZero() || e.c.Expires.After(now) {
 			out = append(out, e.c)
 		}

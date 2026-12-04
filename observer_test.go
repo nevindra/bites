@@ -78,7 +78,7 @@ func (r *recorder) none(t *testing.T) {
 }
 
 // observed starts an app with the recorder as its only Observer and a log the test can read.
-func observed(t *testing.T, rec bites.Observer, register func(*bites.App), opts ...func(*bites.Options)) (*bitetest.Server, *bitetest.Clock, *logBuf) {
+func observed(t *testing.T, rec bites.Observer, register func(*bites.App), opts ...func(*bites.Options)) (*bitetest.Client, *bitetest.Clock, *logBuf) {
 	t.Helper()
 	lb := &logBuf{}
 	clk := bitetest.NewClock()
@@ -89,7 +89,7 @@ func observed(t *testing.T, rec bites.Observer, register func(*bites.App), opts 
 	app := bites.New(o)
 
 	register(app)
-	return bitetest.Start(t, app), clk, lb
+	return bitetest.New(t, app), clk, lb
 }
 
 func TestObserversStartInTheOrderGivenAndEndInReverseEachWithTheContextItsStartReturned(t *testing.T) {
@@ -110,7 +110,7 @@ func TestObserversStartInTheOrderGivenAndEndInReverseEachWithTheContextItsStartR
 		mu.Unlock()
 		return getUser(ctx, in)
 	})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	srv.Do(req("GET", "/users/1"))
 	a.outcome(t)
 	b.outcome(t)
@@ -206,7 +206,7 @@ func TestAPanicInAnObserversStartIsTheRequestsPanicAndTheObserversBeforeItStillE
 	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(lb, nil)), Observers: []bites.Observer{a, b, c}})
 
 	app.Public().Get("/users/{id}", getUser)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if r := srv.Do(req("GET", "/users/1")); r.Status != 500 {
 		t.Fatalf("status %d", r.Status)
 	}
@@ -229,11 +229,11 @@ func TestAPanicInAnObserversEndIsLoggedTheOthersStillEndAndTheConnectionCloses(t
 	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(lb, nil)), Observers: []bites.Observer{a, b}})
 
 	app.Public().Get("/users/{id}", getUser)
-	srv := bitetest.Start(t, app)
-	c := srv.Dial("203.0.113.9:1")
+	srv := bitetest.New(t, app)
+	c := srv.Conn("203.0.113.9:1")
 	defer c.Close()
 	fmt.Fprint(c, "GET /users/1 HTTP/1.1\r\nHost: x\r\n\r\n")
-	if r := srv.Read(c, false); r.Status != 200 {
+	if r := srv.ReadResponse(c, false); r.Status != 200 {
 		t.Fatalf("status %d", r.Status)
 	}
 	b.outcome(t)
@@ -261,7 +261,7 @@ func TestAClientThatLeavesMidHandlerIsObservedAsAbandonedWithNothingWritten(t *t
 			return Empty{}, ctx.Err()
 		})
 	})
-	c := srv.Dial("203.0.113.9:1")
+	c := srv.Conn("203.0.113.9:1")
 	fmt.Fprint(c, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
 	<-started
 	c.Close()
@@ -309,10 +309,10 @@ func TestAHeadTheEngineRefusesBeforeParsingIsNotObserved(t *testing.T) {
 	var log []string
 	rec := newRecorder("r", &mu, &log)
 	srv, _, _ := observed(t, rec, func(app *bites.App) { app.Public().Get("/users/{id}", getUser) })
-	c := srv.Dial("203.0.113.9:1")
+	c := srv.Conn("203.0.113.9:1")
 	defer c.Close()
 	fmt.Fprint(c, "NOT HTTP AT ALL\r\n\r\n")
-	if r := srv.Read(c, false); r.Status != 400 {
+	if r := srv.ReadResponse(c, false); r.Status != 400 {
 		t.Fatalf("status %d", r.Status)
 	}
 	rec.none(t)
@@ -564,9 +564,9 @@ func TestAStreamFunctionsErrorAfterTheFirstByteReachesEndAsErr(t *testing.T) {
 }
 
 // cutGet sends a GET whose stream is cut, and so has no complete response to read.
-func cutGet(t *testing.T, srv *bitetest.Server, target string) {
+func cutGet(t *testing.T, srv *bitetest.Client, target string) {
 	t.Helper()
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	t.Cleanup(func() { c.Close() })
 	if _, err := c.Write([]byte("GET " + target + " HTTP/1.1\r\nHost: test\r\n\r\n")); err != nil {
 		t.Fatal(err)

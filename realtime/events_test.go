@@ -19,7 +19,7 @@ type watchIn struct {
 
 // eventsApp serves GET /rooms/{room}/events, the event stream of the room's key in rooms, and
 // /rooms/{room}/ws, a socket of it, with a fake clock and a log the test reads.
-func eventsApp(t *testing.T, rooms *realtime.Topics[wsOut], opts ...func(*bites.Options)) (*bitetest.Server, *bitetest.Clock, *logBuf) {
+func eventsApp(t *testing.T, rooms *realtime.Topics[wsOut], opts ...func(*bites.Options)) (*bitetest.Client, *bitetest.Clock, *logBuf) {
 	t.Helper()
 	return startWS(t, func(app *bites.App) {
 		app.Public().Get("/rooms/{room}/events", func(_ context.Context, in watchIn) (bites.Events[wsOut], error) {
@@ -33,11 +33,11 @@ func eventsApp(t *testing.T, rooms *realtime.Topics[wsOut], opts ...func(*bites.
 
 // open opens the event stream of room and reads its opening comment, after which the reader is
 // in the key and gets every message published.
-func open(t *testing.T, srv *bitetest.Server, room string) *bitetest.EventStream {
+func open(t *testing.T, srv *bitetest.Client, room string) *bitetest.EventStream {
 	t.Helper()
-	ev := srv.OpenEvents(bitetest.Request{Target: "/rooms/" + room + "/events"})
-	if first := ev.Next(); first.Comment != "open" {
-		t.Fatalf("the stream opened with %+v, want the comment open", first)
+	ev := srv.Events("/rooms/" + room + "/events")
+	if first, err := ev.TryNext(0); err != nil || first.Comment != "open" {
+		t.Fatalf("the stream opened with %+v %v, want the comment open", first, err)
 	}
 	return ev
 }
@@ -135,8 +135,8 @@ func TestAnIdleEventStreamIsSentAKeepAliveCommentEachHeartbeatIntervalOnTheAppsC
 	}
 	for range 2 {
 		clk.Advance(10 * time.Second)
-		if got := ev.Next(); got.Comment != "keep-alive" {
-			t.Fatalf("got %+v, want the keep-alive comment", got)
+		if got, err := ev.TryNext(0); err != nil || got.Comment != "keep-alive" {
+			t.Fatalf("got %+v %v, want the keep-alive comment", got, err)
 		}
 	}
 }
@@ -159,8 +159,8 @@ func TestABrokerThatEndsASubscriptionForGoodEndsTheEventStreamsOfTheKeyWithAComm
 	srv, _, _ := eventsApp(t, rooms)
 	ev := open(t, srv, "4")
 	bus.FailSubscriptions(nil)
-	if got := ev.Next(); !strings.Contains(got.Comment, "the broker ended") {
-		t.Fatalf("got %+v, want a comment that the broker ended the subscription", got)
+	if got, err := ev.TryNext(0); err != nil || !strings.Contains(got.Comment, "the broker ended") {
+		t.Fatalf("got %+v %v, want a comment that the broker ended the subscription", got, err)
 	}
 	if _, err := ev.TryNext(0); !errors.Is(err, io.EOF) {
 		t.Fatalf("the stream did not end: %v", err)

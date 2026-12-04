@@ -382,7 +382,7 @@ func relayWS(t *testing.T, rooms *realtime.Topics[RelayFrame], key string) *bite
 	app.Public().WebSocket("/feed", func(_ context.Context, _ struct{}, s *bites.Socket[RelayFrame]) (bites.Inbox[RelayFrame], error) {
 		return bites.Inbox[RelayFrame]{}, rooms.Subscribe(key, s)
 	})
-	w := bitetest.Start(t, app).DialWS(bitetest.WSRequest{Target: "/feed"})
+	w := bitetest.New(t, app).Dial("/feed")
 	waitFor(t, "the socket to subscribe", func() bool { return rooms.Len(key) == 1 })
 	return w
 }

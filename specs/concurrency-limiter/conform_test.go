@@ -93,7 +93,7 @@ type out struct{}
 type rig struct {
 	t     *testing.T
 	app   *bites.App
-	srv   *bitetest.Server
+	srv   *bitetest.Client
 	fake  *bitetest.Clock
 	clk   *hookClock
 	lim   *limit.Concurrency
@@ -127,7 +127,7 @@ func newRig(t *testing.T, slots, backlog int) *rig {
 	r.app = bites.New(bites.Options{Clock: r.clk, Logger: discard()})
 
 	r.app.Public().Get("/r", r.handle, bites.Use(r.lim))
-	r.srv = bitetest.Start(t, r.app)
+	r.srv = bitetest.New(t, r.app)
 	t.Cleanup(func() {
 		close(r.stop)
 		if r.drain != nil {
@@ -191,17 +191,17 @@ func (r *rig) running() (ids []int) {
 
 func (r *rig) send(id int) {
 	r.t.Helper()
-	c := r.srv.Dial(fmt.Sprintf("203.0.113.%d:1", id))
+	c := r.srv.Conn(fmt.Sprintf("203.0.113.%d:1", id))
 	r.conns[id] = c
 	fmt.Fprintf(c, "GET /r?id=%d HTTP/1.1\r\nHost: x\r\n\r\n", id)
 	r.next = id + 1
 }
 
 // answer reads the response of request id, and fails the test when none comes.
-func (r *rig) answer(id int) bitetest.Response {
+func (r *rig) answer(id int) *bitetest.Response {
 	r.t.Helper()
-	got := make(chan bitetest.Response, 1)
-	go func() { got <- r.srv.Read(r.conns[id], false) }()
+	got := make(chan *bitetest.Response, 1)
+	go func() { got <- r.srv.ReadResponse(r.conns[id], false) }()
 	select {
 	case resp := <-got:
 		return resp
@@ -257,8 +257,8 @@ func (r *rig) arriveRacing(done int) {
 	var finished atomic.Bool
 	hook := func() {
 		close(r.gates[done])
-		got := make(chan bitetest.Response, 1)
-		go func() { got <- r.srv.Read(r.conns[done], false) }()
+		got := make(chan *bitetest.Response, 1)
+		go func() { got <- r.srv.ReadResponse(r.conns[done], false) }()
 		select {
 		case <-got:
 			finished.Store(true)

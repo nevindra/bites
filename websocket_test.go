@@ -192,7 +192,7 @@ func TestAWebSocketRouteReturnsARouteThatBuildsItsURL(t *testing.T) {
 func TestAPathParamThatIsNotANumberRefusesTheHandshakeWithA400NamingPathIDAndNoUpgrade(t *testing.T) {
 	e := newRoom()
 	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
-	w := handshake(t, srv.Dial("203.0.113.9:4000"), "/rooms/abc")
+	w := handshake(t, srv.Conn("203.0.113.9:4000"), "/rooms/abc")
 	want := `{"title":"Bad Request","status":400,"errors":[{"location":"path.id","message":"expected an integer","rule":"type"}]}`
 	if w.status != 400 || w.body != want {
 		t.Fatalf("%d %s", w.status, w.body)
@@ -222,7 +222,7 @@ func TestAHandshakeThatIsNotAValidWebSocketOpeningIsRefusedWithTheStatusADR0046G
 		{"no key", "GET /rooms/1 HTTP/1.1\r\nHost: test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\r\n", 400, "", ""},
 		{"a body", "GET /rooms/1 HTTP/1.1\r\n" + base + "Content-Length: 2\r\n\r\nhi", 400, "", ""},
 	} {
-		w := rawHandshake(t, srv.Dial("203.0.113.9:4000"), tc.req)
+		w := rawHandshake(t, srv.Conn("203.0.113.9:4000"), tc.req)
 		if w.status != tc.status || w.hdr["content-type"] != "application/problem+json" {
 			t.Fatalf("%s: %d %v %s", tc.name, w.status, w.hdr, w.body)
 		}
@@ -236,7 +236,7 @@ func TestAHandshakeThatIsNotAValidWebSocketOpeningIsRefusedWithTheStatusADR0046G
 			t.Fatalf("%s: the detail does not name the route as a WebSocket route: %s", tc.name, w.body)
 		}
 	}
-	if w := rawHandshake(t, srv.Dial("203.0.113.9:4000"), "POST /rooms/1 HTTP/1.1\r\n"+base+"Content-Length: 0\r\n\r\n"); w.status != 405 {
+	if w := rawHandshake(t, srv.Conn("203.0.113.9:4000"), "POST /rooms/1 HTTP/1.1\r\n"+base+"Content-Length: 0\r\n\r\n"); w.status != 405 {
 		t.Fatalf("POST: %d", w.status)
 	}
 }
@@ -282,7 +282,7 @@ func TestAnOriginOfAnotherSiteIsRefusedWith403BeforeAnyProviderRunsAndTheRulesOf
 		{"AllowAnyOrigin lets null in", "/any", []string{"Origin: null"}, 101},
 	} {
 		before := providers.Load()
-		w := handshake(t, srv.Dial("203.0.113.9:4000"), tc.target, tc.origin...)
+		w := handshake(t, srv.Conn("203.0.113.9:4000"), tc.target, tc.origin...)
 		if w.status != tc.status {
 			t.Fatalf("%s: %d %s", tc.name, w.status, w.body)
 		}
@@ -335,7 +335,7 @@ func TestBehindAProxyThatRewritesHostTheOriginIsComparedWithTheForwardedHostItWr
 			[]string{"X-Forwarded-Host: evil.example/x", "Origin: https://evil.example"}, 403},
 	} {
 		srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/open", h) }, tc.opts...)
-		if w := handshake(t, srv.Dial(tc.peer), "/open", tc.extra...); w.status != tc.status {
+		if w := handshake(t, srv.Conn(tc.peer), "/open", tc.extra...); w.status != tc.status {
 			t.Errorf("%s: %d %s", tc.name, w.status, w.body)
 		}
 	}
@@ -356,11 +356,11 @@ func TestTheAppsOwnAllowedOriginsApplyToEveryWebSocketRouteAndARoutesOwnReplaceT
 		"/a":   {"https://app.example", 101},
 		"/g/b": {"https://other.example", 101},
 	} {
-		if w := handshake(t, srv.Dial("203.0.113.9:4000"), target, "Origin: "+tc.origin); w.status != tc.status {
+		if w := handshake(t, srv.Conn("203.0.113.9:4000"), target, "Origin: "+tc.origin); w.status != tc.status {
 			t.Fatalf("%s: %d", target, w.status)
 		}
 	}
-	if w := handshake(t, srv.Dial("203.0.113.9:4000"), "/g/b", "Origin: https://app.example"); w.status != 403 {
+	if w := handshake(t, srv.Conn("203.0.113.9:4000"), "/g/b", "Origin: https://app.example"); w.status != 403 {
 		t.Fatalf("the group's list replaces the app's: %d", w.status)
 	}
 }
@@ -397,7 +397,7 @@ func TestAProviderAnswersAnUnauthenticatedHandshakeWith401AndFillsTheInputOfAnAu
 			}}, nil
 		})
 	})
-	w := handshake(t, srv.Dial("203.0.113.9:4000"), "/rooms/1")
+	w := handshake(t, srv.Conn("203.0.113.9:4000"), "/rooms/1")
 	if w.status != 401 || !strings.Contains(w.body, "no token") {
 		t.Fatalf("%d %s", w.status, w.body)
 	}
@@ -417,7 +417,7 @@ func TestAnInputsValidateRunsBeforeTheUpgradeAndItsErrorIsTheAnswer(t *testing.T
 			return bites.Inbox[wsMsg]{}, nil
 		})
 	})
-	w := handshake(t, srv.Dial("203.0.113.9:4000"), "/rooms/13")
+	w := handshake(t, srv.Conn("203.0.113.9:4000"), "/rooms/13")
 	if w.status != 400 || !strings.Contains(w.body, `"location":"path.id","message":"unlucky"`) {
 		t.Fatalf("%d %s", w.status, w.body)
 	}
@@ -443,7 +443,7 @@ func TestMiddlewareRunsBeforeTheUpgradeCanAddAHeaderToThe101AndCanRefuseIt(t *te
 	}
 	w.text(`{"text":"x"}`)
 	w.expectText(`{"text":"x"}`)
-	if d := handshake(t, srv.Dial("203.0.113.9:4000"), "/api/rooms/1", "X-Deny: 1"); d.status != 403 || !strings.Contains(d.body, "denied by middleware") {
+	if d := handshake(t, srv.Conn("203.0.113.9:4000"), "/api/rooms/1", "X-Deny: 1"); d.status != 403 || !strings.Contains(d.body, "denied by middleware") {
 		t.Fatalf("%d %s", d.status, d.body)
 	}
 }
@@ -456,7 +456,7 @@ func TestAHandlerErrorBeforeTheInboxIsTheAnswerAndTheSocketItWasGivenIsDead(t *t
 			return bites.Inbox[wsMsg]{}, bites.Forbidden("room is full")
 		})
 	})
-	w := handshake(t, srv.Dial("203.0.113.9:4000"), "/rooms/1")
+	w := handshake(t, srv.Conn("203.0.113.9:4000"), "/rooms/1")
 	if w.status != 403 || !strings.Contains(w.body, "room is full") || w.hdr["upgrade"] != "" {
 		t.Fatalf("%d %v %s", w.status, w.hdr, w.body)
 	}
@@ -478,7 +478,7 @@ func TestAMessageSentBeforeTheHandlerReturnsGoesOutAfterThe101(t *testing.T) {
 			return bites.Inbox[wsMsg]{}, nil
 		})
 	})
-	w := srv.DialWS(bitetest.WSRequest{Target: "/hello"})
+	w := srv.Dial("/hello")
 	if got := w.ReadText(); got != `{"text":"welcome"}` {
 		t.Fatalf("got %q", got)
 	}
@@ -489,7 +489,7 @@ func TestAMessageSentBeforeTheHandlerReturnsGoesOutAfterThe101(t *testing.T) {
 func TestAClientCloseIsAnsweredWithTheSameStatusAndOnCloseSeesItAsTheClients(t *testing.T) {
 	e := newRoom()
 	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
-	w := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1"})
+	w := srv.Dial("/rooms/1")
 	w.Close(3001, "bye")
 	w.ExpectClose(3001)
 	w.ExpectEOF()
@@ -576,7 +576,8 @@ func TestAClientThatLeavesWithoutAClosePutsOnCloseAt1006WithTheError(t *testing.
 func TestAPingTheClientNeverAnswersClosesTheSocketAtTheSecondMissedPongWith1008(t *testing.T) {
 	e := newRoom()
 	srv, clk, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
-	w := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1", NoAutoPong: true})
+	w := srv.Dial("/rooms/1")
+	w.NoAutoPong()
 	for range 2 {
 		clk.Advance(30 * time.Second)
 		w.ReadPing()
@@ -614,9 +615,9 @@ func TestAClientThatAnswersEveryPingKeepsTheSocketOpenAndAnUnsolicitedPongCounts
 func TestAPingFromTheClientIsAnsweredWithAPongOfTheSamePayload(t *testing.T) {
 	e := newRoom()
 	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
-	w := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1"})
+	w := srv.Dial("/rooms/1")
 	w.Ping("hello")
-	if m := w.Read(); m.Kind != bitetest.Pong || m.Text() != "hello" {
+	if m, err := w.TryRead(0); err != nil || m.Kind != bitetest.Pong || m.Text() != "hello" {
 		t.Fatalf("got a %s %q", m.Kind, m.Data)
 	}
 }
@@ -1103,7 +1104,7 @@ func TestShutdownDropsAWebSocketThatDoesNotAnswerItsCloseAfterTheCloseTimeoutAnd
 	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(&logBuf{}, nil))})
 
 	app.Public().WebSocket("/rooms/{id}", e.join)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	w := memWS(t, srv, "/rooms/1")
 	e.sock(t)
 	done := make(chan error, 1)
@@ -1212,7 +1213,7 @@ func TestARefusedHandshakeLeavesItsTopicsAndGivesBackTheSendBudgetItsEarlySendsT
 		})
 	}, func(o *bites.Options) { o.Limits = bites.Limits{SendBudget: 1000} })
 	for range 3 {
-		if w := handshake(t, srv.Dial("203.0.113.9:4000"), "/refused"); w.status != 403 {
+		if w := handshake(t, srv.Conn("203.0.113.9:4000"), "/refused"); w.status != 403 {
 			t.Fatalf("status %d, want 403", w.status)
 		}
 	}
@@ -1290,7 +1291,7 @@ func shutdownSpreadLog(t *testing.T, ctx context.Context, spread time.Duration) 
 	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(lb, nil)), GoAwaySpread: spread})
 
 	app.Public().WebSocket("/rooms/{id}", e.join)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	for range 3 {
 		memWS(t, srv, "/rooms/1")
 	}

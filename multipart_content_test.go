@@ -239,7 +239,7 @@ func TestAFileOfTheWrongTypeIsNeverKeptNotInMemoryAndNotOnDisk(t *testing.T) {
 	}{{pngMagic, 1}, {"%PDF-1.7 ", 0}} {
 		partial := pdf(c.magic + filler(half))
 		total := len(partial) + half + 200
-		conn := srv.Dial("203.0.113.9:7000")
+		conn := srv.Conn("203.0.113.9:7000")
 		fmt.Fprint(conn, upHead("POST", "/mp", fmt.Sprintf("Content-Length: %d\r\n\r\n", total))+partial)
 		mpWaitFor(t, func() bool { return spills(t, dir) == c.spill })
 		if c.spill == 0 {

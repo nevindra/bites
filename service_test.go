@@ -123,7 +123,7 @@ func TestServicesStartInRegistrationOrderAndStopInReverse(t *testing.T) {
 	for _, n := range []string{"a", "b", "c"} {
 		app.Manage(e.recording(n))
 	}
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	if err := bites.ShutdownForTest(app, shutdownCtx(t)); err != nil {
 		t.Fatal(err)
 	}
@@ -321,7 +321,7 @@ func TestAPanicInAServiceFunctionIsRecoveredLoggedAndTreatedAsItsError(t *testin
 
 	app.Manage(e.recording("a"))
 	app.Manage(bites.Service{Name: "bad", Stop: func(context.Context) error { panic("kaboom") }})
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	err := bites.ShutdownForTest(app, shutdownCtx(t))
 	if err == nil || !strings.Contains(err.Error(), `bites: service "bad": Stop: panic: kaboom`) {
 		t.Fatalf("Shutdown = %v", err)
@@ -357,7 +357,7 @@ func TestTheContextOfStartIsTheServicesLifeAndIsCancelledJustBeforeItsStopWithCa
 		BeforeShutdown: func(context.Context) error { duringBefore = life.Err(); return nil },
 		Stop:           func(context.Context) error { duringStop = life.Err(); cause = context.Cause(life); return nil },
 	})
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	if _, ok := life.Deadline(); ok {
 		t.Fatal("the life context has a deadline")
 	}
@@ -380,7 +380,7 @@ func TestAWorkerStartedWithTheStartContextKeepsRunningAfterStartReturns(t *testi
 		go func() { <-ctx.Done(); running.Store(false); close(stopped) }()
 		return nil
 	}})
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	time.Sleep(50 * time.Millisecond)
 	if !running.Load() {
 		t.Fatal("the worker ended after Start returned")
@@ -404,7 +404,7 @@ func TestStopRunsAfterTheDrainSoARequestInFlightStillUsesTheService(t *testing.T
 	})
 	app.Manage(bites.Service{Name: "pool", Start: func(context.Context) error { open.Store(true); return nil },
 		Stop: func(context.Context) error { open.Store(false); stopped.Store(true); return nil }})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	go srv.Do(req("GET", "/slow"))
 	<-entered
 	done := make(chan error, 1)
@@ -425,7 +425,7 @@ func TestStopRunsAfterTheDrainSoARequestInFlightStillUsesTheService(t *testing.T
 func TestBeforeShutdownRunsAfterReadinessFailsAndBeforeTheShutdownDelayAndTheListenerClosing(t *testing.T) {
 	clk := bitetest.NewClock()
 	var ready, other, delayStarted int
-	var srv *bitetest.Server
+	var srv *bitetest.Client
 	probed := make(chan struct{})
 	app := bites.New(bites.Options{Clock: clk, Health: bites.Health{Live: "/livez", Ready: "/readyz"}, ShutdownDelay: 5 * time.Second})
 
@@ -437,7 +437,7 @@ func TestBeforeShutdownRunsAfterReadinessFailsAndBeforeTheShutdownDelayAndTheLis
 		close(probed)
 		return nil
 	}})
-	srv = bitetest.Start(t, app)
+	srv = bitetest.New(t, app)
 	done := make(chan error, 1)
 	go func() { done <- bites.ShutdownForTest(app, shutdownCtx(t)) }()
 	// The two probes' connections keep read deadlines on clk until the server has closed them,
@@ -459,7 +459,7 @@ func TestBeforeShutdownIsSkippedByCloseAndStopStillRuns(t *testing.T) {
 	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
 
 	app.Manage(e.recording("a"))
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	if err := bites.CloseForTest(app); err != nil {
 		t.Fatal(err)
 	}
@@ -477,7 +477,7 @@ func TestEveryStopRunsEvenWhenAnEarlierOneReturnedAnError(t *testing.T) {
 	bad.Stop = func(context.Context) error { e.add("b stop"); return errors.New("flush failed") }
 	app.Manage(bad)
 	app.Manage(e.recording("c"))
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	bites.ShutdownForTest(app, shutdownCtx(t))
 	if got := e.list(); !slices.Equal(got[len(got)-3:], []string{"c stop", "b stop", "a stop"}) {
 		t.Fatalf("got %v", got)
@@ -491,8 +491,8 @@ func TestShutdownReturnsTheErrorsOfTheServicesJoinedWithTheEngines(t *testing.T)
 	app.Public().Get("/slow", func(context.Context, Empty) (struct{}, error) { close(entered); <-release; return struct{}{}, nil })
 	cause := errors.New("flush failed")
 	app.Manage(bites.Service{Name: "a", BeforeShutdown: func(context.Context) error { return errors.New("leave failed") }, Stop: func(context.Context) error { return cause }})
-	srv := bitetest.Start(t, app)
-	c := srv.Dial("203.0.113.9:4000")
+	srv := bitetest.New(t, app)
+	c := srv.Conn("203.0.113.9:4000")
 	c.Write([]byte("GET /slow HTTP/1.1\r\nHost: x\r\n\r\n"))
 	<-entered
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
@@ -513,7 +513,7 @@ func TestAStopThatIgnoresItsContextIsAbandonedLoggedAndTheNextStopStillRuns(t *t
 
 	app.Manage(e.recording("first"))
 	app.Manage(bites.Service{Name: "worker", Stop: func(context.Context) error { <-block; return nil }})
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	err := bites.ShutdownForTest(app, ctx)
@@ -540,7 +540,7 @@ func TestBeforeShutdownHooksCannotSpendMoreThanHalfOfWhatIsLeftOfShutdownsContex
 		e.add(fmt.Sprint("left ", time.Until(dl) > 300*time.Millisecond))
 		return nil
 	}})
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	begin := time.Now()
@@ -649,7 +649,7 @@ func TestEachServiceFunctionLogsWhenItEndsAndAFailureLogsTheError(t *testing.T) 
 	bad := e.recording("bad")
 	bad.Stop = func(context.Context) error { return errors.New("not flushed") }
 	app.Manage(bad)
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	bites.ShutdownForTest(app, shutdownCtx(t))
 	s := lb.String()
 	for _, want := range []string{
@@ -711,7 +711,7 @@ func TestBitetestStartRunsTheStartFunctionsBeforeItReturnsAndFailsTheTestWhenOne
 	app := bites.New()
 
 	app.Manage(bites.Service{Name: "s", Start: func(context.Context) error { started.Store(true); return nil }})
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	if !started.Load() {
 		t.Fatal("Start returned before the Start function")
 	}
@@ -723,7 +723,7 @@ func TestBitetestStartRunsTheStartFunctionsBeforeItReturnsAndFailsTheTestWhenOne
 		bad := bites.New()
 
 		bad.Manage(bites.Service{Name: "bad", Start: func(context.Context) error { return errors.New("no database") }})
-		bitetest.Start(ft, bad)
+		bitetest.New(ft, bad)
 		t.Error("Start returned for a failed Start function")
 	}()
 	svcWithin(t, "the svcFailing Start", func() { <-failed })
@@ -738,7 +738,7 @@ func TestBitetestShutdownAndCleanupStopTheServicesSoATestLeaksNoWorker(t *testin
 		app := bites.New()
 
 		app.Manage(e.recording("a"))
-		bitetest.Start(t, app)
+		bitetest.New(t, app)
 	})
 	if got, want := e.list(), []string{"a start", "a stop"}; !slices.Equal(got, want) {
 		t.Fatalf("after the cleanup: %v", got)
@@ -747,7 +747,7 @@ func TestBitetestShutdownAndCleanupStopTheServicesSoATestLeaksNoWorker(t *testin
 	app := bites.New()
 
 	app.Manage(f.recording("b"))
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	bites.ShutdownForTest(app, shutdownCtx(t))
 	if got := f.list(); !slices.Equal(got, []string{"b start", "b before", "b stop"}) {
 		t.Fatalf("after Shutdown: %v", got)
@@ -783,7 +783,7 @@ func everyApp(t *testing.T, interval time.Duration, fn func(context.Context) err
 	app := bites.New(o)
 
 	app.Manage(bites.Every("job", interval, fn))
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	return clk, app
 }
 
@@ -938,7 +938,7 @@ func TestAWorkerRunsWithTheServicesContextAndStopCancelsItAndWaits(t *testing.T)
 		close(returned)
 		return ctx.Err()
 	}))
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	svcWithin(t, "Shutdown", func() { bites.ShutdownForTest(app, shutdownCtx(t)) })
 	select {
 	case <-returned:
@@ -956,7 +956,7 @@ func TestAWorkerThatReturnsAnErrorIsLoggedAndNotRestarted(t *testing.T) {
 	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: log})
 
 	app.Manage(bites.Worker("mailer", func(context.Context) error { runs.Add(1); return errors.New("smtp refused") }))
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	svcEventually(t, "the log line", func() bool { return strings.Contains(lb.String(), "not restarted") })
 	out := lb.String()
 	for _, want := range []string{"level=ERROR", "worker=mailer", `err="smtp refused"`} {
@@ -976,7 +976,7 @@ func TestAWorkerThatReturnsNilBeforeStopIsLoggedAtErrorToo(t *testing.T) {
 	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: log})
 
 	app.Manage(bites.Worker("w", func(context.Context) error { return nil }))
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	svcEventually(t, "the log line", func() bool { return strings.Contains(lb.String(), "it returned nil") })
 	if !strings.Contains(lb.String(), "level=ERROR") {
 		t.Fatalf("not at Error:\n%s", lb.String())
@@ -988,7 +988,7 @@ func TestAPanicInAWorkerIsRecoveredLoggedNamingItAndNotRestarted(t *testing.T) {
 	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: log})
 
 	app.Manage(bites.Worker("w", func(context.Context) error { panic("kaput") }))
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	svcEventually(t, "the log lines", func() bool { return strings.Contains(lb.String(), "not restarted") })
 	out := lb.String()
 	if !strings.Contains(out, "kaput") || !strings.Contains(out, "worker=w") {
@@ -1008,7 +1008,7 @@ func everyAtStartApp(t *testing.T, interval time.Duration, fn func(context.Conte
 	app := bites.New(o)
 
 	app.Manage(bites.Every("job", interval, fn, bites.EveryOptions{AtStart: true}))
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	return clk, app
 }
 

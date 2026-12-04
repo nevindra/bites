@@ -16,13 +16,13 @@ import (
 
 const key = "secret"
 
-func send(srv *bitetest.Server, method, target string, body any) bitetest.Response {
+func send(srv *bitetest.Client, method, target string, body any) *bitetest.Response {
 	return srv.Do(bitetest.Request{Method: method, Target: target, JSON: body,
 		Header: map[string][]string{"X-API-Key": {key}}})
 }
 
 func TestTheAppRegistersAndRefusesARequestWithoutAKey(t *testing.T) {
-	srv := bitetest.Start(t, newApp(nil, key))
+	srv := bitetest.New(t, newApp(nil, key))
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/notes"}); r.Status != 401 {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
@@ -70,7 +70,7 @@ func TestANoteIsCreatedReadPatchedListedAndDeleted(t *testing.T) {
 		t.Fatal(err)
 	}
 	pgtest.Check(t, pool)
-	srv := bitetest.Start(t, newApp(pgtest.Begin(t, pool), key))
+	srv := bitetest.New(t, newApp(pgtest.Begin(t, pool), key))
 
 	r := send(srv, "POST", "/notes", CreateNote{}.Body)
 	if r.Status != 400 {
@@ -80,15 +80,15 @@ func TestANoteIsCreatedReadPatchedListedAndDeleted(t *testing.T) {
 	if r.Status != 201 {
 		t.Fatalf("create: %d %s", r.Status, r.Text())
 	}
-	path := "/notes/" + strconv.FormatInt(bitetest.JSON[Note](t, r).ID, 10)
+	path := "/notes/" + strconv.FormatInt(bitetest.JSON[Note](r).ID, 10)
 	if got := r.Get("Location"); got != path {
 		t.Errorf("Location %q, want %q", got, path)
 	}
-	if got := bitetest.JSON[Note](t, send(srv, "GET", path, nil)); got.Title != "milk" || got.Body != "two" {
+	if got := bitetest.JSON[Note](send(srv, "GET", path, nil)); got.Title != "milk" || got.Body != "two" {
 		t.Errorf("read %+v", got)
 	}
 	r = send(srv, "PATCH", path, map[string]string{"body": "three"})
-	if got := bitetest.JSON[Note](t, r); got.Title != "milk" || got.Body != "three" {
+	if got := bitetest.JSON[Note](r); got.Title != "milk" || got.Body != "three" {
 		t.Errorf("patch: %d %s", r.Status, r.Text())
 	}
 	page := bitetest.JSON[pg.Items[Note]](t, send(srv, "GET", "/notes?limit=1", nil))

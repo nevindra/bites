@@ -54,7 +54,7 @@ func fileRoot(t *testing.T) (*os.Root, string) {
 	return root, dir
 }
 
-func serveFiles(t *testing.T, root *os.Root) *bitetest.Server {
+func serveFiles(t *testing.T, root *os.Root) *bitetest.Client {
 	return start(t, func(a *bites.App) {
 		a.Public().Get("/files/{name...}", func(_ context.Context, in FileIn) (bites.File, error) {
 			return bites.FileRoot(root, in.Name), nil
@@ -89,11 +89,11 @@ func TestALargeFileIsSentWholeInChunksOfTheWriterAndKeepsTheConnectionOpen(t *te
 	root, dir := fileRoot(t)
 	srv := serveFiles(t, root)
 	want, _ := os.ReadFile(filepath.Join(dir, "pub", "big.bin"))
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	for range 2 {
 		fmt.Fprint(c, "GET /files/big.bin HTTP/1.1\r\nHost: x\r\n\r\n")
-		r := srv.Read(c, false)
+		r := srv.ReadResponse(c, false)
 		if r.Status != 200 || r.Get("content-length") != "300000" || string(r.Body) != string(want) {
 			t.Fatalf("%d %v len=%d", r.Status, r.Header, len(r.Body))
 		}
@@ -253,7 +253,7 @@ func TestMiddlewareSeesAFileAsAStreamingResponse(t *testing.T) {
 
 // ---- Validators, conditional and range requests (ADR 0064) ----
 
-func doFile(t *testing.T, srv *bitetest.Server, method, target string, h map[string]string) bitetest.Response {
+func doFile(t *testing.T, srv *bitetest.Client, method, target string, h map[string]string) *bitetest.Response {
 	t.Helper()
 	hdr := map[string][]string{}
 	for k, v := range h {
@@ -773,7 +773,7 @@ func TestTheClientLeavingMidFileCancelsTheContextGivenToOpenAndClosesTheReader(t
 			}), nil
 		})
 	})
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	c.Write([]byte("GET /big HTTP/1.1\r\nHost: x\r\nRange: bytes=0-\r\n\r\n"))
 	ctx := <-opened
 	c.Close()

@@ -222,7 +222,7 @@ func TestAHandlerTestAssertsWhatARequestEnqueuedThenRunsItAndSeesItsEffect(t *te
 		_, err := k.Enqueue(ctx, w.pool, in.Body)
 		return bites.Created[welcome]{Body: in.Body, Location: "/signup/1"}, err
 	})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if resp := srv.Do(bitetest.Request{Method: "POST", Target: "/signup", JSON: welcome{Email: "ada@x"}}); resp.Status != 201 {
 		t.Fatalf("POST /signup: %d %s", resp.Status, resp.Body)
 	}

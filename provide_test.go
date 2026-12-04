@@ -476,17 +476,17 @@ func TestAProviderReadsATicketFromTheQueryOfAWebSocketAndAnEventStreamRoute(t *t
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/feed?since=3"}); r.Status != 401 {
 		t.Fatalf("no ticket: %d %s", r.Status, r.Text())
 	}
-	ev := srv.OpenEvents(bitetest.Request{Target: "/feed?ticket=good&since=3"}).Next()
+	ev := srv.Events("/feed?ticket=good&since=3").Next()
 	if ev.Data != "ada" {
 		t.Fatalf("a ticket, and a strict query that lets the Provider's key through: %+v", ev)
 	}
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/feed?ticket=good&other=1"}); r.Status != 400 || !strings.Contains(r.Text(), "query.other") {
 		t.Fatalf("a key neither reads is still refused: %d %s", r.Status, r.Text())
 	}
-	if _, r := srv.TryDialWS(bitetest.WSRequest{Target: "/ws"}); r.Status != 401 {
+	if _, r := srv.TryDial("/ws"); r.Status != 401 {
 		t.Fatalf("a WebSocket with no ticket: %d %s", r.Status, r.Text())
 	}
-	srv.DialWS(bitetest.WSRequest{Target: "/ws?ticket=good"}).Leave()
+	srv.Dial("/ws?ticket=good").Leave()
 	doc = srv.Do(bitetest.Request{Method: "GET", Target: "/openapi.json"}).Text()
 	if strings.Count(doc, `"in":"query","name":"ticket"`) != 2 {
 		t.Fatalf("the document states the ticket on the stream and the WebSocket: %s", doc)

@@ -522,7 +522,7 @@ type CSVIn struct {
 	Name  []string         `query:"name,comma" validate:"dive,min=1"`
 }
 
-func csvSrv(t *testing.T) *bitetest.Server {
+func csvSrv(t *testing.T) *bitetest.Client {
 	bites.NeedsRuleTags(t)
 	return start(t, func(app *bites.App) {
 		app.Public().Get("/c", func(_ context.Context, in CSVIn) (struct {
@@ -1068,7 +1068,7 @@ var invWhich = map[string]func(in *invIn) error{
 
 func (in *invIn) Validate() error { return invWhich[in.Token](in) }
 
-func invServer(t *testing.T) (*bitetest.Server, *logBuf) {
+func invServer(t *testing.T) (*bitetest.Client, *logBuf) {
 	return startLogged(t, func(app *bites.App) {
 		app.Public().Post("/o/{id}", func(context.Context, invIn) (bites.NoContent, error) { return bites.NoContent{}, nil })
 	})

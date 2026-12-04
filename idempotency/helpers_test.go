@@ -31,17 +31,17 @@ func (l *logBuf) String() string {
 	return l.b.String()
 }
 
-func startLogged(t *testing.T, register func(app *bites.App), opts ...func(*bites.Options)) (*bitetest.Server, *logBuf) {
+func startLogged(t *testing.T, register func(app *bites.App), opts ...func(*bites.Options)) (*bitetest.Client, *logBuf) {
 	t.Helper()
 	lb := &logBuf{}
 	all := append([]func(*bites.Options){func(o *bites.Options) { o.Clock = bitetest.NewClock() }, func(o *bites.Options) { o.Logger = slog.New(slog.NewTextHandler(lb, nil)) }}, opts...)
 	app := bites.New(optionsOf(all...))
 
 	register(app)
-	return bitetest.Start(t, app), lb
+	return bitetest.New(t, app), lb
 }
 
-func start(t *testing.T, register func(app *bites.App)) *bitetest.Server {
+func start(t *testing.T, register func(app *bites.App)) *bitetest.Client {
 	t.Helper()
 	srv, _ := startLogged(t, register)
 	return srv
@@ -55,7 +55,7 @@ func jsonReq(method, target, body string) bitetest.Request {
 	return bitetest.Request{Method: method, Target: target, Body: []byte(body), Header: map[string][]string{"Content-Type": {"application/json"}}}
 }
 
-func wantProblem(t *testing.T, r bitetest.Response, status int, body string) {
+func wantProblem(t *testing.T, r *bitetest.Response, status int, body string) {
 	t.Helper()
 	if r.Status != status || r.Get("content-type") != "application/problem+json" || r.Text() != body {
 		t.Fatalf("got %d %s %s\nwant %d %s", r.Status, r.Get("content-type"), r.Text(), status, body)
@@ -63,20 +63,20 @@ func wantProblem(t *testing.T, r bitetest.Response, status int, body string) {
 }
 
 // doAsync sends r and returns the channel its response arrives on.
-func doAsync(srv *bitetest.Server, r bitetest.Request) <-chan bitetest.Response {
-	ch := make(chan bitetest.Response, 1)
+func doAsync(srv *bitetest.Client, r bitetest.Request) <-chan *bitetest.Response {
+	ch := make(chan *bitetest.Response, 1)
 	go func() { ch <- srv.Do(r) }()
 	return ch
 }
 
-func wait(t *testing.T, ch <-chan bitetest.Response) bitetest.Response {
+func wait(t *testing.T, ch <-chan *bitetest.Response) *bitetest.Response {
 	t.Helper()
 	select {
 	case r := <-ch:
 		return r
 	case <-time.After(5 * time.Second):
 		t.Fatal("no response")
-		return bitetest.Response{}
+		return nil
 	}
 }
 

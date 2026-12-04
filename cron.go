@@ -123,7 +123,7 @@ type cronJob struct {
 }
 
 // begin arms the first timer before Start returns, so a test that advances the clock right
-// after bitetest.Start cannot miss it.
+// after bitetest.New cannot miss it.
 func (c *cronJob) begin(ctx context.Context) {
 	c.ctx = ctx
 	c.clk = clock.Real()

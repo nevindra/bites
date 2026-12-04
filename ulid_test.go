@@ -52,7 +52,7 @@ func ulidApp(clk *bitetest.Clock, made *[]bites.ULID) *bites.App {
 func TestAULIDMadeInAHandlerIsStrictlyIncreasingOnAFrozenClockAndCarriesTheClocksMillisecond(t *testing.T) {
 	clk := bitetest.NewClock()
 	var made []bites.ULID
-	srv := bitetest.Start(t, ulidApp(clk, &made))
+	srv := bitetest.New(t, ulidApp(clk, &made))
 	for range 3 {
 		srv.Do(bitetest.Request{Method: "POST", Target: "/docs", JSON: map[string]string{"text": "x"}})
 	}
@@ -72,7 +72,7 @@ func TestAULIDMadeInAHandlerIsStrictlyIncreasingOnAFrozenClockAndCarriesTheClock
 
 func TestAULIDIsWrittenInUpperCaseAndReadInEitherCaseFromThePathAndTheQuery(t *testing.T) {
 	var made []bites.ULID
-	srv := bitetest.Start(t, ulidApp(bitetest.NewClock(), &made))
+	srv := bitetest.New(t, ulidApp(bitetest.NewClock(), &made))
 	r := srv.Do(bitetest.Request{Method: "POST", Target: "/docs", JSON: map[string]string{"text": "x"}})
 	text := made[0].String()
 	if !strings.Contains(string(r.Body), `"id":"`+text+`"`) || text != strings.ToUpper(text) || len(text) != 26 {
@@ -86,7 +86,7 @@ func TestAULIDIsWrittenInUpperCaseAndReadInEitherCaseFromThePathAndTheQuery(t *t
 
 func TestAULIDThatIsNotOneIsA400NamingTheFieldInThePathTheQueryAndTheBody(t *testing.T) {
 	var made []bites.ULID
-	srv := bitetest.Start(t, ulidApp(bitetest.NewClock(), &made))
+	srv := bitetest.New(t, ulidApp(bitetest.NewClock(), &made))
 	good := bites.NewULID(context.Background()).String()
 	for name, c := range map[string]struct {
 		req      bitetest.Request
@@ -112,7 +112,7 @@ func TestAListOfULIDsMayBeRequiredToBeDistinct(t *testing.T) {
 	app := bites.New()
 
 	app.Public().Put("/x", func(_ context.Context, _ in) (bites.NoContent, error) { return bites.NoContent{}, nil })
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	id := bites.NewULID(context.Background()).String()
 	r := srv.Do(bitetest.Request{Method: "PUT", Target: "/x", Body: []byte(`{"ids":["` + id + `","` + strings.ToLower(id) + `"]}`), Header: map[string][]string{"Content-Type": {"application/json"}}})
 	if r.Status != 400 || !strings.Contains(string(r.Body), `"location":"body.ids[1]"`) || !strings.Contains(string(r.Body), "repeats an earlier item") {
@@ -124,7 +124,7 @@ type ulidSet []bites.ULID
 
 func TestTheAPIDocumentDescribesAULIDAsAStringOfFormatULIDWithItsPattern(t *testing.T) {
 	var made []bites.ULID
-	srv := bitetest.Start(t, ulidApp(bitetest.NewClock(), &made))
+	srv := bitetest.New(t, ulidApp(bitetest.NewClock(), &made))
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/openapi.json"})
 	var doc map[string]any
 	if err := json.Unmarshal(r.Body, &doc); err != nil {
@@ -159,7 +159,7 @@ func TestAULIDOfAnotherPackageIsNamedAtStartWithBitesULIDAsTheWayToGetOne(t *tes
 	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))})
 
 	app.Public().Get("/docs/{id}", func(_ context.Context, in foreignULIDIn) (bites.NoContent, error) { return bites.NoContent{}, nil })
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	out := logs.String()
 	if strings.Count(out, "a ULID type of another package is read as text with no format") != 1 || !strings.Contains(out, "use bites.ULID") ||
 		!strings.Contains(out, `first="GET foreignULIDIn.ID"`) {

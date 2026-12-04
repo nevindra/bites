@@ -16,12 +16,12 @@ import (
 	"github.com/nevindra/bites/stdhttp"
 )
 
-func start(t *testing.T, register func(*bites.App)) *bitetest.Server {
+func start(t *testing.T, register func(*bites.App)) *bitetest.Client {
 	t.Helper()
 	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 
 	register(app)
-	return bitetest.Start(t, app)
+	return bitetest.New(t, app)
 }
 
 func TestAMountedHandlerSeesTheMethodPathQueryHeadersHostRemoteAndBody(t *testing.T) {
@@ -76,17 +76,17 @@ func TestTheStatusesAHandlerChoosesAreKeptWhateverTheirBody(t *testing.T) {
 	for _, tc := range []struct {
 		path   string
 		status int
-		check  func(bitetest.Response) bool
+		check  func(*bitetest.Response) bool
 	}{
-		{"/s/nf", 404, func(r bitetest.Response) bool { return strings.Contains(r.Text(), "404 page not found") }},
-		{"/s/nc", 204, func(r bitetest.Response) bool { return len(r.Body) == 0 }},
-		{"/s/nm", 304, func(r bitetest.Response) bool { return r.Get("etag") == `"v1"` }},
-		{"/s/rd", 302, func(r bitetest.Response) bool { return r.Get("location") == "/elsewhere" }},
-		{"/s/ck", 200, func(r bitetest.Response) bool {
+		{"/s/nf", 404, func(r *bitetest.Response) bool { return strings.Contains(r.Text(), "404 page not found") }},
+		{"/s/nc", 204, func(r *bitetest.Response) bool { return len(r.Body) == 0 }},
+		{"/s/nm", 304, func(r *bitetest.Response) bool { return r.Get("etag") == `"v1"` }},
+		{"/s/rd", 302, func(r *bitetest.Response) bool { return r.Get("location") == "/elsewhere" }},
+		{"/s/ck", 200, func(r *bitetest.Response) bool {
 			return r.Get("set-cookie") == "a=1" && len(r.Header["x-many"]) == 2 && r.Get("content-type") == "application/json" && r.Text() == "{}"
 		}},
-		{"/s/none", 200, func(r bitetest.Response) bool { return len(r.Body) == 0 }},
-		{"/s/body204", 204, func(r bitetest.Response) bool { return len(r.Body) == 0 }},
+		{"/s/none", 200, func(r *bitetest.Response) bool { return len(r.Body) == 0 }},
+		{"/s/body204", 204, func(r *bitetest.Response) bool { return len(r.Body) == 0 }},
 	} {
 		r := srv.Do(bitetest.Request{Method: "GET", Target: tc.path})
 		if r.Status != tc.status || !tc.check(r) {
@@ -107,7 +107,7 @@ func TestAHandlerThatFlushesStreamsChunkedAndTheClientSeesEachChunkBeforeTheNext
 		}
 	})
 	srv := start(t, func(app *bites.App) { stdhttp.Mount(app.Public(), "/live", h) })
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	c.Write([]byte("GET /live HTTP/1.1\r\nHost: t\r\n\r\n"))
 	buf := make([]byte, 4096)
@@ -182,7 +182,7 @@ func TestAPanicBeforeTheFirstFlushIsA500AndAfterItTheConnectionIsCut(t *testing.
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/p/early"}); r.Status != 500 {
 		t.Fatalf("early: %d", r.Status)
 	}
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	c.Write([]byte("GET /p/late HTTP/1.1\r\nHost: t\r\n\r\n"))
 	all, _ := io.ReadAll(c)
@@ -203,7 +203,7 @@ func TestTheRequestContextIsCancelledWhenTheClientLeavesAndNoGoroutineIsLeftBehi
 	})
 	before := runtime.NumGoroutine()
 	srv := start(t, func(app *bites.App) { stdhttp.Mount(app.Public(), "/wait", h) })
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	c.Write([]byte("GET /wait HTTP/1.1\r\nHost: t\r\n\r\n"))
 	<-started
 	c.Close()
@@ -311,8 +311,8 @@ func allocs(t *testing.T, h http.Handler, method, request string) float64 {
 	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 
 	stdhttp.MountMethods(app.Public(), []string{method}, "/a", h)
-	srv := bitetest.Start(t, app)
-	c := srv.Dial("203.0.113.9:4000")
+	srv := bitetest.New(t, app)
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	req := []byte(request)
 	buf := make([]byte, 8192)

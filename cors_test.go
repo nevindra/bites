@@ -30,7 +30,7 @@ func from(origin, method, target string, h ...string) bitetest.Request {
 	return r
 }
 
-func hasVary(r bitetest.Response, want string) bool {
+func hasVary(r *bitetest.Response, want string) bool {
 	for _, v := range r.Header["vary"] {
 		if v == want {
 			return true
@@ -175,7 +175,7 @@ func TestACORSMethodsDefaultToGetHeadAndPost(t *testing.T) {
 	}
 }
 
-func allowed(t *testing.T, srv *bitetest.Server, origin string) bool {
+func allowed(t *testing.T, srv *bitetest.Client, origin string) bool {
 	t.Helper()
 	r := srv.Do(from(origin, "GET", "/users/7"))
 	if r.Status != 200 || !hasVary(r, "Origin") {
@@ -334,7 +334,7 @@ func TestCORSWithPathsCoversOnlyThoseAndTheRestOfTheAppIsUntouched(t *testing.T)
 		app.Public().Get("/apis", getUserRoot)
 		app.Public().Get("/page", getUserRoot)
 	})
-	pre := func(target string) bitetest.Response {
+	pre := func(target string) *bitetest.Response {
 		return srv.Do(from("https://app.example.com", "OPTIONS", target, "Access-Control-Request-Method", "PUT"))
 	}
 	if r := pre("/api/users/7"); r.Status != 204 || r.Get("access-control-allow-methods") != "GET, PUT" {
@@ -356,7 +356,7 @@ func TestCORSWithPathsCoversOnlyThoseAndTheRestOfTheAppIsUntouched(t *testing.T)
 func getUserRoot(context.Context, struct{}) (string, error) { return "ok", nil }
 
 // corsHeaders is the CORS headers and Vary of an answer, for comparing two answers.
-func corsHeaders(r bitetest.Response) map[string][]string {
+func corsHeaders(r *bitetest.Response) map[string][]string {
 	out := map[string][]string{}
 	for k, v := range r.Header {
 		if k == "vary" || strings.HasPrefix(k, "access-control-") {
@@ -424,13 +424,13 @@ func TestThe500AfterAPanicOnAKeptConnectionCarriesNoCORSHeaderOfTheRequestBefore
 		app.Public().Get("/api/users/{id}", getUser)
 		app.Public().Get("/page", boom)
 	})
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
-	send := func(target string) bitetest.Response {
+	send := func(target string) *bitetest.Response {
 		if _, err := c.Write([]byte("GET " + target + " HTTP/1.1\r\nHost: test\r\nOrigin: https://app.example.com\r\n\r\n")); err != nil {
 			t.Fatal(err)
 		}
-		return srv.Read(c, false)
+		return srv.ReadResponse(c, false)
 	}
 	if r := send("/api/users/7"); r.Get("access-control-allow-origin") != "https://app.example.com" {
 		t.Fatalf("the first answer: %d %v", r.Status, r.Header)

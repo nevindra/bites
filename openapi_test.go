@@ -117,7 +117,7 @@ func docEcho3(context.Context, struct{}, *bites.Socket[docMsg]) (bites.Inbox[doc
 	return bites.Inbox[docMsg]{}, nil
 }
 
-func docBytes(t *testing.T, register func(*bites.App)) (*bitetest.Server, []byte) {
+func docBytes(t *testing.T, register func(*bites.App)) (*bitetest.Client, []byte) {
 	t.Helper()
 	srv := start(t, register)
 	r := srv.Do(req("GET", "/openapi.json"))
@@ -1240,7 +1240,7 @@ func TestOpenAPIDocumentReturnsTheBytesTheAppServes(t *testing.T) {
 	if again[0] != '{' {
 		t.Fatal("a caller changed the app's document")
 	}
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if served := srv.Do(bitetest.Request{Method: "GET", Target: "/openapi.json"}).Text(); served != string(again) {
 		t.Fatalf("the returned bytes and the served ones differ:\n%s\n%s", again, served)
 	}

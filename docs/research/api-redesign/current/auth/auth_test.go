@@ -17,7 +17,7 @@ import (
 
 // start serves the app on the database url names. pg.Open does not connect, so with no database
 // the app still registers and answers what needs none.
-func start(t *testing.T, url string) *bitetest.Server {
+func start(t *testing.T, url string) *bitetest.Client {
 	t.Helper()
 	ctx := context.Background()
 	pool, err := pg.Open(ctx, url, pg.Options{})
@@ -32,7 +32,7 @@ func start(t *testing.T, url string) *bitetest.Server {
 			t.Fatal(err)
 		}
 	}
-	return bitetest.Start(t, newApp(Deps{
+	return bitetest.New(t, newApp(Deps{
 		DB: pool, SessionKey: bytes.Repeat([]byte{1}, 32), Sessions: sessions, EmailLimits: limits,
 		Origins: []string{"http://localhost:3000"},
 	}))
@@ -56,7 +56,7 @@ func TestSigningUpInAndOut(t *testing.T) {
 	b.Header = map[string][]string{"Sec-Fetch-Site": {"same-origin"}} // what a page's own fetch sends
 	email := fmt.Sprintf("t%d@example.com", time.Now().UnixNano())
 	creds := map[string]string{"email": email, "password": "a long enough password"}
-	do := func(method, target string, body any) bitetest.Response {
+	do := func(method, target string, body any) *bitetest.Response {
 		return b.Do(bitetest.Request{Method: method, Target: target, JSON: body})
 	}
 
@@ -73,7 +73,7 @@ func TestSigningUpInAndOut(t *testing.T) {
 	if r := do("POST", "/login", creds); r.Status != 200 {
 		t.Fatalf("login: %d %s", r.Status, r.Text())
 	}
-	if r := do("GET", "/me", nil); r.Status != 200 || bitetest.JSON[User](t, r).Email != email {
+	if r := do("GET", "/me", nil); r.Status != 200 || bitetest.JSON[User](r).Email != email {
 		t.Fatalf("me: %d %s", r.Status, r.Text())
 	}
 	if r := do("GET", "/admin/stats", nil); r.Status != 403 {

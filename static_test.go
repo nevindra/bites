@@ -42,7 +42,7 @@ func embedTag(t *testing.T, name string) string {
 	return `"` + base64.RawURLEncoding.EncodeToString(sum[:16]) + `"`
 }
 
-func doStatic(t *testing.T, srv *bitetest.Server, target string, h map[string]string) bitetest.Response {
+func doStatic(t *testing.T, srv *bitetest.Client, target string, h map[string]string) *bitetest.Response {
 	t.Helper()
 	hdr := map[string][]string{}
 	for k, v := range h {
@@ -185,7 +185,7 @@ func TestAStaticOsRootServesFilesAsTheyAreNowAndEveryForbiddenNameIsTheSame404(t
 	}
 }
 
-func spaApp(t *testing.T) *bitetest.Server {
+func spaApp(t *testing.T) *bitetest.Client {
 	mem := fstest.MapFS{
 		"index.html":             {Data: []byte("<div id=app></div>"), ModTime: time.Unix(1700000000, 0)},
 		"assets/app-3f2a1b9c.js": {Data: []byte("app()"), ModTime: time.Unix(1700000000, 0)},

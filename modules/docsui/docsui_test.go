@@ -17,14 +17,14 @@ type user struct {
 	ID int64 `json:"id"`
 }
 
-func start(t *testing.T, cfg docsui.Config) *bitetest.Server {
+func start(t *testing.T, cfg docsui.Config) *bitetest.Client {
 	t.Helper()
 	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 
 	app.Public().Get("/users", func(context.Context, struct{}) (user, error) { return user{1}, nil })
 	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1"})
 	docsui.Mount(app.Public(), "/docs", cfg)
-	return bitetest.Start(t, app)
+	return bitetest.New(t, app)
 }
 
 func TestThePageUnderTheDefaultSecurityHeadersStillLoadsItsPinnedCDNAssets(t *testing.T) {
@@ -36,7 +36,7 @@ func TestThePageUnderTheDefaultSecurityHeadersStillLoadsItsPinnedCDNAssets(t *te
 
 	app.Use(bites.SecurityHeaders())
 	docsui.Mount(app.Public(), "/docs", docsui.Config{SpecURL: "/openapi.json"})
-	r := bitetest.Start(t, app).Do(bitetest.Request{Method: "GET", Target: "/docs"})
+	r := bitetest.New(t, app).Do(bitetest.Request{Method: "GET", Target: "/docs"})
 	for _, k := range []string{"cross-origin-embedder-policy", "cross-origin-opener-policy"} {
 		if got := r.Get(k); got != "" {
 			t.Errorf("%s = %q on the documentation page", k, got)

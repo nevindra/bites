@@ -5,34 +5,26 @@ import (
 	"strings"
 )
 
-// usage describes every setting, one line each: the key, how each origin names it, its type,
-// whether it is required and its description.
+// usage describes every setting, one line each: how each origin names it, its type, whether it is
+// required, its default and its example.
 func (l *loader) usage() string {
 	var b strings.Builder
-	if len(l.lo.envFiles) > 0 {
-		b.WriteString("config: the settings (a flag beats the environment, which beats a dotenv file, which beats a file, which beats the default)")
-	} else {
-		b.WriteString("config: the settings (a flag beats the environment, which beats a file, which beats the default)")
-	}
+	b.WriteString("config: the settings (a flag beats the environment, which beats a file, which beats the default)")
 	for _, f := range l.leaves {
 		var ways []string
-		if len(l.lo.flags) == 1 && !f.secret && !f.cplx {
-			ways = append(ways, "-"+flagName(f.key))
+		if f.flag != "" && !f.cplx {
+			ways = append(ways, "-"+f.flag)
 		}
-		if len(l.lo.env) == 1 && !f.cplx {
-			v := envName(l.lo.env[0].prefix, f.key)
-			if f.secret {
-				v += " or " + v + "_FILE"
-			}
-			ways = append(ways, v)
+		if f.env != "" && !f.cplx {
+			ways = append(ways, f.env)
 		}
-		if len(l.lo.files) > 0 {
-			ways = append(ways, fmt.Sprintf("%q in a file", f.key))
+		if len(l.src.Files) > 0 {
+			ways = append(ways, fmt.Sprintf("%q in a file", f.fkey))
 		}
 		typ := f.lf.descOf(f)
 		switch {
 		case f.hasDef && f.secret:
-			typ += ", default [redacted]"
+			typ += ", default [secret]"
 		case f.hasDef:
 			typ += ", default " + f.def
 		case f.opt:
@@ -41,8 +33,8 @@ func (l *loader) usage() string {
 			typ += ", required"
 		}
 		line := fmt.Sprintf("\n  %s: %s (%s)", f.key, strings.Join(ways, ", "), typ)
-		if f.desc != "" {
-			line += " " + f.desc
+		if f.rules.HasExample && !f.secret {
+			line += " e.g. " + f.rules.Example
 		}
 		b.WriteString(line)
 	}

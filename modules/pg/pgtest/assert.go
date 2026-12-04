@@ -86,7 +86,7 @@ func Insert[T any](t testing.TB, db pg.DB, f *pg.Factory[T], overrides ...func(*
 // against a list that asks the database once for each row it shows:
 //
 //	pgtest.Statements(t, db, 2, func(db pg.DB) {
-//		srv := bitetest.Start(t, newApp(&Orders{db: db}))
+//		srv := bitetest.New(t, newApp(&Orders{db: db}))
 //		srv.Do(bitetest.Request{Method: "GET", Target: "/orders"})
 //	})
 //

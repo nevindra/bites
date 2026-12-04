@@ -94,7 +94,7 @@ func TestARouteBuildsTheURLOfItsPatternWithTheGroupPrefixAndTheQueryTheRouteRead
 	if got != want {
 		t.Fatalf("URL = %s, want %s", got, want)
 	}
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: got}); r.Status != 200 || !strings.Contains(r.Text(), "42|true|[a b c&d]|[won lost]|3") {
 		t.Fatalf("following the URL: %d %s", r.Status, r.Text())
 	}
@@ -139,7 +139,7 @@ func TestAPathValueIsEscapedPerSegmentAndAWildcardKeepsItsSlashes(t *testing.T) 
 	app := bites.New(linkQuiet())
 
 	file := app.Public().Get("/files/{name}/{rest...}", echoFile)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	for _, tc := range []struct{ name, rest, want string }{
 		{"a b", "x/y z/é", "/files/a%20b/x/y%20z/%C3%A9"},
 		{"a/b", "p?q#r", "/files/a%2Fb/p%3Fq%23r"},
@@ -225,7 +225,7 @@ func TestAnInputFieldNoURLCarriesIsNotReadSoAHandlerMayPassItsOwnInput(t *testin
 func TestAMapInTheQueryIsWrittenAsItsMembersAndARequiredEmptyMapIsRefused(t *testing.T) {
 	app := bites.New(linkQuiet())
 	filter := app.Public().Get("/f", echoFilter)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	var in linkFilter
 	in.Filter = map[string]string{"a b": "x&y"}
 	got := filter.URL(in)
@@ -283,7 +283,7 @@ func TestASignedRouteHasNoPlainURLAndSignURLMakesTheURLTheRouteChecks(t *testing
 
 	file := app.Require(bites.SignedURL(sg)).Get("/files/{id}", signedHandler)
 	open := app.Public().Get("/open/{id}", signedHandler)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 
 	var seven signedFileIn
 	seven.ID = 7
@@ -329,7 +329,7 @@ func TestACreatedLocationIsTheURLOfTheRouteThatShowsTheNewThing(t *testing.T) {
 		s.ID = 9
 		return bites.Created[string]{Body: in.Body.Name, Location: show.URL(s)}, nil
 	})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	r := srv.Do(bitetest.Request{Method: "POST", Target: "/things", Header: map[string][]string{"Content-Type": {"application/json"}}, Body: []byte(`{"name":"x"}`)})
 	if r.Status != 201 || r.Get("Location") != "/things/9" {
 		t.Fatalf("%d %v", r.Status, r.Header)
@@ -363,7 +363,7 @@ func TestEveryTextTypeAFieldMayHaveIsWrittenInTheFormTheRouteReadsBack(t *testin
 	k := app.Public().Get("/k/{id}", func(_ context.Context, in linkKinds) (string, error) { got = in; return "", nil })
 	id := uuid.MustParse("0b9ac1a2-7a43-4a35-9f3f-0a3b6f1d9c11")
 	at := time.Date(2026, 3, 4, 5, 6, 7, 0, time.FixedZone("", 7*3600))
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	var kin linkKinds
 	kin.ID, kin.At, kin.Ratio, kin.Mode, kin.Big, kin.Flag = id, at, 0.25, "fast", 200, true
 	u := k.URL(kin)

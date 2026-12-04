@@ -570,7 +570,7 @@ func TestTheSweepAndTheServiceJudgeIdleOnTheAppClock(t *testing.T) {
 	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 
 	app.Manage(st.Service())
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	// A bucket that is full from 2026-01-01 00:00:10 on the app's clock.
 	take(st, clk.Now().Add(-time.Hour+10*time.Second), limit.Take{Limiter: "login", Key: "k", Burst: 1, Interval: time.Second})
 	take(st, clk.Now(), limit.Take{Limiter: "login", Key: "k2", Burst: 1, Interval: time.Hour}) // full at 01:00:00

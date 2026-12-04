@@ -114,7 +114,7 @@ func mpApp(hook func(mpIn), opts ...bites.RouteOption) func(*bites.App) {
 	}
 }
 
-func startMP(t *testing.T, register func(*bites.App), l bites.Limits) *bitetest.Server {
+func startMP(t *testing.T, register func(*bites.App), l bites.Limits) *bitetest.Client {
 	t.Helper()
 	if l.UploadDir == "" {
 		l.UploadDir = t.TempDir()
@@ -190,11 +190,11 @@ func TestAMultipartFormIsDecodedIntoItsFieldsAndItsFiles(t *testing.T) {
 func TestAChunkedMultipartFormIsDecodedTheSameAndTheConnectionServesTheNextRequest(t *testing.T) {
 	bites.NeedsRuleTags(t)
 	srv := startMP(t, mpApp(nil), bites.Limits{})
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	for range 2 {
 		fmt.Fprint(c, upHead("POST", "/mp", "Transfer-Encoding: chunked\r\n\r\n")+chunked(base(), 37))
-		r := srv.Read(c, false)
+		r := srv.ReadResponse(c, false)
 		if r.Status != 200 || !strings.Contains(r.Text(), `"title":"A flat"`) || !strings.Contains(r.Text(), sumOf(pngMagic+"COVER")) {
 			t.Fatalf("%d %s", r.Status, r.Text())
 		}
@@ -254,17 +254,17 @@ func TestTheAppsMemoryShareSpillsAFileToDiskWhenOtherRequestsHoldIt(t *testing.T
 	}), bites.Limits{UploadDir: dir, UploadMemory: 150 << 10})
 	data := filler(100 << 10)
 	body := mpRequest("/mp", field("title", "x")+field("price", "1")+png("cover", data)+closing())
-	c1 := srv.Dial("203.0.113.9:4001")
+	c1 := srv.Conn("203.0.113.9:4001")
 	defer c1.Close()
 	fmt.Fprint(c1, body)
 	<-entered
-	c2 := srv.Dial("203.0.113.9:4002")
+	c2 := srv.Conn("203.0.113.9:4002")
 	defer c2.Close()
 	fmt.Fprint(c2, body)
 	<-entered
 	close(hold)
 	for _, c := range []net.Conn{c1, c2} {
-		if r := srv.Read(c, false); r.Status != 200 || !strings.Contains(r.Text(), sumOf(pngMagic+data)) {
+		if r := srv.ReadResponse(c, false); r.Status != 200 || !strings.Contains(r.Text(), sumOf(pngMagic+data)) {
 			t.Fatalf("%d %.300s", r.Status, r.Text())
 		}
 	}
@@ -407,7 +407,7 @@ func TestSeveralFilesUnderOneNameFillAListInTheOrderSent(t *testing.T) {
 	}
 }
 
-func problemAt(t *testing.T, r bitetest.Response, status int, loc, msg string) {
+func problemAt(t *testing.T, r *bitetest.Response, status int, loc, msg string) {
 	t.Helper()
 	want := `{"location":"` + loc + `","message":"` + msg + `"`
 	if r.Status != status || !strings.Contains(r.Text(), want) || r.Get("content-type") != "application/problem+json" {
@@ -554,10 +554,10 @@ func TestAQueryMistakeIsAnsweredBeforeTheBodyIsReadAndABodyMistakeListsEveryFiel
 	ran := 0
 	srv := startMP(t, mpApp(func(mpIn) { ran++ }), bites.Limits{})
 	// The client asks for 100-continue and sends no body: a request the Input refuses never invites it.
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	fmt.Fprint(c, upHead("POST", "/mp?page=x", "Expect: 100-continue\r\nContent-Length: "+strconv.Itoa(len(base()))+"\r\n\r\n"))
-	r := srv.Read(c, false)
+	r := srv.ReadResponse(c, false)
 	problemAt(t, r, 400, "query.page", "expected an integer")
 	if strings.Contains(r.Text(), "body.") || ran != 0 {
 		t.Fatalf("the body was read for a request whose query was wrong: %s ran=%d", r.Text(), ran)
@@ -607,14 +607,14 @@ func TestATruncatedMultipartBodyIsA400AndTheConnectionCloses(t *testing.T) {
 	dir := t.TempDir()
 	srv := startMP(t, mpApp(nil), bites.Limits{UploadDir: dir})
 	body := field("title", "x") + field("price", "1") + "--" + bnd + "\r\nContent-Disposition: form-data; name=\"cover\"; filename=\"c.png\"\r\nContent-Type: image/png\r\n\r\n" + pngMagic + filler(300<<10)
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	// The client declares more than it sends and closes its side.
 	go func() {
 		c.Write([]byte(upHead("POST", "/mp", "Content-Length: "+strconv.Itoa(len(body)+500)+"\r\n\r\n") + body))
 		c.(interface{ CloseWrite() error }).CloseWrite()
 	}()
-	r := srv.Read(c, false)
+	r := srv.ReadResponse(c, false)
 	if r.Status != 400 || r.Get("connection") != "close" {
 		t.Fatalf("%d %v %s", r.Status, r.Header, r.Text())
 	}
@@ -682,16 +682,16 @@ func TestAClientThatSendsFilesAndStopsHoldsNoMoreThanMaxInFlightUploadsOnDisk(t 
 	partial := field("title", "x") + field("price", "1") + "--" + bnd + "\r\nContent-Disposition: form-data; name=\"cover\"; filename=\"c.png\"\r\nContent-Type: image/png\r\n\r\n" + pngMagic + filler(300<<10)
 	var conns []net.Conn
 	for i := range 2 {
-		c := srv.Dial("203.0.113.9:" + strconv.Itoa(6000+i))
+		c := srv.Conn("203.0.113.9:" + strconv.Itoa(6000+i))
 		conns = append(conns, c)
 		fmt.Fprint(c, head(len(partial)+(1<<20))+partial)
 	}
 	// Both are mid-file: wait until both hold their spill, then a third is turned away.
 	mpWaitFor(t, func() bool { return spills(t, dir) == 2 })
-	c3 := srv.Dial("203.0.113.9:6002")
+	c3 := srv.Conn("203.0.113.9:6002")
 	defer c3.Close()
 	fmt.Fprint(c3, head(100)+"x")
-	if r := srv.Read(c3, false); r.Status != 503 {
+	if r := srv.ReadResponse(c3, false); r.Status != 503 {
 		t.Fatalf("a third upload of a route with MaxInFlight 2: %d %s", r.Status, r.Text())
 	}
 	if n := spills(t, dir); n != 2 {
@@ -723,7 +723,7 @@ func TestManyIdleConnectionsEachHoldingHalfAFileHoldNoMoreThanTheAppsMemoryShare
 	partial := field("title", "x") + field("price", "1") + "--" + bnd + "\r\nContent-Disposition: form-data; name=\"cover\"; filename=\"c.png\"\r\nContent-Type: image/png\r\n\r\n" + pngMagic + filler(100<<10)
 	var cs []net.Conn
 	for i := range conns {
-		c := srv.Dial("203.0.113." + strconv.Itoa(10+i) + ":7000")
+		c := srv.Conn("203.0.113." + strconv.Itoa(10+i) + ":7000")
 		cs = append(cs, c)
 		// Each declares a 400 KiB body and sends a quarter of it, then stops.
 		fmt.Fprint(c, upHead("POST", "/mp", "Content-Length: "+strconv.Itoa(400<<10)+"\r\n\r\n")+partial)
@@ -885,9 +885,9 @@ func TestAFilesNameAndTypeSurviveTheReadingOfItsBytesWhateverItsSize(t *testing.
 		if r.Status != 200 || r.Text() != nameWant(data) {
 			t.Fatalf("%d bytes: %d\n%s\nwant\n%s", n, r.Status, r.Text(), nameWant(data))
 		}
-		c := srv.Dial("203.0.113.9:4000")
+		c := srv.Conn("203.0.113.9:4000")
 		fmt.Fprint(c, upHead("POST", "/word", "Transfer-Encoding: chunked\r\n\r\n")+chunked(body, 37))
-		r = srv.Read(c, false)
+		r = srv.ReadResponse(c, false)
 		c.Close()
 		if r.Status != 200 || r.Text() != nameWant(data) {
 			t.Fatalf("%d bytes chunked: %d\n%s", n, r.Status, r.Text())

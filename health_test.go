@@ -12,7 +12,7 @@ import (
 	"github.com/nevindra/bites/bitetest"
 )
 
-func healthApp(t *testing.T, register func(*bites.App), opts ...func(*bites.Options)) (*bites.App, *bitetest.Server, *bitetest.Clock) {
+func healthApp(t *testing.T, register func(*bites.App), opts ...func(*bites.Options)) (*bites.App, *bitetest.Client, *bitetest.Clock) {
 	t.Helper()
 	clk := bitetest.NewClock()
 	o := bites.Options{Clock: clk}
@@ -25,7 +25,7 @@ func healthApp(t *testing.T, register func(*bites.App), opts ...func(*bites.Opti
 		register(app)
 	}
 	app.Public().Get("/users/{id}", getUser)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if r := srv.Do(req("GET", "/livez")); r.Status != 200 { // the app is serving: Shutdown has a server to stop
 		t.Fatalf("live: %d", r.Status)
 	}
@@ -102,7 +102,7 @@ func TestHealthPathsAreNotInTheAPIDocument(t *testing.T) {
 
 	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 	app.Public().Get("/users/{id}", getUser)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	doc := srv.Do(req("GET", "/openapi.json")).Text()
 	if !strings.Contains(doc, "/users/{id}") || strings.Contains(doc, "livez") || strings.Contains(doc, "readyz") {
 		t.Fatalf("%s", doc)
@@ -189,7 +189,7 @@ func TestCloseDuringTheShutdownDelayEndsIt(t *testing.T) {
 func TestHealthIsOnByDefaultAndOffTurnsItOff(t *testing.T) {
 	on := bites.New(bites.Options{Clock: bitetest.NewClock()})
 	on.Public().Get("/users/{id}", getUser)
-	srv := bitetest.Start(t, on)
+	srv := bitetest.New(t, on)
 	if r := srv.Do(req("GET", "/livez")); r.Status != 200 {
 		t.Fatalf("live by default: %d", r.Status)
 	}
@@ -198,7 +198,7 @@ func TestHealthIsOnByDefaultAndOffTurnsItOff(t *testing.T) {
 	}
 	off := bites.New(bites.Options{Clock: bitetest.NewClock(), Health: bites.Health{Off: true}})
 	off.Public().Get("/users/{id}", getUser)
-	srv = bitetest.Start(t, off)
+	srv = bitetest.New(t, off)
 	if r := srv.Do(req("GET", "/livez")); r.Status != 404 {
 		t.Fatalf("live with Health.Off: %d", r.Status)
 	}
@@ -207,7 +207,7 @@ func TestHealthIsOnByDefaultAndOffTurnsItOff(t *testing.T) {
 func TestHealthPathsMayBeMovedOneAtATime(t *testing.T) {
 	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Health: bites.Health{Ready: "/ready"}})
 	app.Public().Get("/users/{id}", getUser)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if r := srv.Do(req("GET", "/ready")); r.Status != 200 {
 		t.Fatalf("ready: %d", r.Status)
 	}

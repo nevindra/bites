@@ -27,7 +27,7 @@ func TestAuthenticatedAllowsARequestTheProviderAnswersAndIsTheProvidersAnswerOth
 	app := newQuietApp()
 	app.Provide(polBearer(&calls))
 	app.Require(bites.Authenticated[polUser]()).Get("/me/{id}", polHandler)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if r := polGet(srv, "/me/3", "bob"); r.Status != 200 || r.Text() != `"bob 3"` {
 		t.Fatalf("a signed in user: %d %s", r.Status, r.Text())
 	}
@@ -50,7 +50,7 @@ func TestAuthenticatedNeedsNoHandlerFieldAndStillRunsTheProviderBeforeTheInputIs
 	}) (string, error) {
 		return fmt.Sprint(in.ID), nil
 	})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if r := polGet(srv, "/n/abc", ""); r.Status != 401 {
 		t.Fatalf("an unauthenticated client with a bad path: %d %s", r.Status, r.Text())
 	}
@@ -62,8 +62,8 @@ func TestAuthenticatedNeedsNoHandlerFieldAndStillRunsTheProviderBeforeTheInputIs
 func TestAPIKeyAllowsTheKeyItIsGivenAnd401sTheRestWithTheChallenge(t *testing.T) {
 	app := newQuietApp()
 	app.Require(bites.APIKey("X-API-Key", bites.NewSecret("k_live_123"))).Get("/job", polPlain)
-	srv := bitetest.Start(t, app)
-	get := func(h ...string) bitetest.Response {
+	srv := bitetest.New(t, app)
+	get := func(h ...string) *bitetest.Response {
 		r := bitetest.Request{Method: "GET", Target: "/job", Header: map[string][]string{}}
 		for i := 0; i+1 < len(h); i += 2 {
 			r.Header[h[i]] = append(r.Header[h[i]], h[i+1])
@@ -73,7 +73,7 @@ func TestAPIKeyAllowsTheKeyItIsGivenAnd401sTheRestWithTheChallenge(t *testing.T)
 	if r := get("x-api-key", "k_live_123"); r.Status != 200 {
 		t.Fatalf("the key: %d %s", r.Status, r.Text())
 	}
-	for name, r := range map[string]bitetest.Response{
+	for name, r := range map[string]*bitetest.Response{
 		"no key":      get(),
 		"another key": get("X-API-Key", "k_live_124"),
 		"a prefix":    get("X-API-Key", "k_live_12"),
@@ -95,7 +95,7 @@ func TestBearerTokenAllowsTheTokenItIsGivenAnd401sTheRestAndNeverWritesItAnywher
 	const tok = "s3cr3t.t0ken"
 	app := newQuietApp()
 	app.Require(bites.BearerToken(bites.NewSecret(tok))).Get("/job", polPlain)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if r := srv.Do(tokenReq("/job", tok)); r.Status != 200 {
 		t.Fatalf("the token: %d %s", r.Status, r.Text())
 	}
@@ -109,7 +109,7 @@ func TestBearerTokenAllowsTheTokenItIsGivenAnd401sTheRestAndNeverWritesItAnywher
 	if r := srv.Do(tokenReq("/job", "a b")); r.Status != 400 {
 		t.Fatalf("a malformed token: %d", r.Status)
 	}
-	for _, r := range []bitetest.Response{srv.Do(tokenReq("/job", "other")), srv.Do(tokenReq("/job", ""))} {
+	for _, r := range []*bitetest.Response{srv.Do(tokenReq("/job", "other")), srv.Do(tokenReq("/job", ""))} {
 		if strings.Contains(r.Text(), tok) || strings.Contains(fmt.Sprint(r.Header), tok) {
 			t.Fatalf("the secret is in an answer: %v %s", r.Header, r.Text())
 		}
@@ -151,8 +151,8 @@ func TestAnyOfAllowsTheFirstPolicyWhoseCredentialTheRequestCarries(t *testing.T)
 		bites.BearerToken(bites.NewSecret("tok")),
 		bites.APIKey("X-API-Key", bites.NewSecret("key")),
 	)).Get("/job", polPlain)
-	srv := bitetest.Start(t, app)
-	do := func(h ...string) bitetest.Response {
+	srv := bitetest.New(t, app)
+	do := func(h ...string) *bitetest.Response {
 		r := bitetest.Request{Method: "GET", Target: "/job", Header: map[string][]string{}}
 		for i := 0; i+1 < len(h); i += 2 {
 			r.Header[h[i]] = append(r.Header[h[i]], h[i+1])
@@ -190,8 +190,8 @@ func TestAnyOfOfAnAuthenticatedPolicyAndATokenPassesAnAbsentCredentialOnAndAnswe
 		return polUser{}, bites.Unauthorized("the session is not valid")
 	})
 	app.Require(bites.AnyOf(bites.Authenticated[polUser](), bites.BearerToken(bites.NewSecret("tok")))).Get("/job", polPlain)
-	srv := bitetest.Start(t, app)
-	do := func(h ...string) bitetest.Response {
+	srv := bitetest.New(t, app)
+	do := func(h ...string) *bitetest.Response {
 		r := bitetest.Request{Method: "GET", Target: "/job", Header: map[string][]string{}}
 		for i := 0; i+1 < len(h); i += 2 {
 			r.Header[h[i]] = append(r.Header[h[i]], h[i+1])
@@ -223,7 +223,7 @@ func TestAnyOfOfASignedURLAndATokenOnOneRouteLetsEachInAndASignedLinkWorksWithou
 	}) (string, error) {
 		return fmt.Sprint(in.ID), nil
 	})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if r := srv.Do(tokenReq("/f/3", "tok")); r.Status != 200 {
 		t.Fatalf("the token: %d %s", r.Status, r.Text())
 	}
@@ -254,7 +254,7 @@ func TestAProviderOnlyAnAnyOfNeedsIsNotRunWhenAnEarlierPolicyAlreadyKnowsTheAnsw
 	app := newQuietApp()
 	app.Provide(func(_ context.Context, tok bites.BearerCredential) (polUser, error) { return polUser{ID: "u"}, nil })
 	app.Require(bites.AnyOf(bites.Authenticated[polUser](), bites.APIKey("X-API-Key", bites.NewSecret("k")))).Get("/job", polPlain)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	// The Bearer credential is absent: the first policy passes, and the key decides.
 	r := bitetest.Request{Method: "GET", Target: "/job", Header: map[string][]string{"X-API-Key": {"k"}}}
 	if got := srv.Do(r); got.Status != 200 {

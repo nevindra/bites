@@ -42,7 +42,7 @@ func sockets(t *testing.T, n int) []*bites.Socket[frame] {
 		got <- s
 		return bites.Inbox[frame, struct{}]{}, nil
 	})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	out := make([]*bites.Socket[frame], 0, n)
 	for range n {
 		srv.DialWS(bitetest.WSRequest{Target: "/ws", Timeout: 30 * time.Second})

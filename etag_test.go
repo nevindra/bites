@@ -74,7 +74,7 @@ type (
 	}
 )
 
-func startDocs(t *testing.T, opts ...func(*bites.Options)) (*bitetest.Server, *etagStore, *logBuf) {
+func startDocs(t *testing.T, opts ...func(*bites.Options)) (*bitetest.Client, *etagStore, *logBuf) {
 	t.Helper()
 	st := &etagStore{doc: etagDoc{Title: "first", Version: 1}}
 	srv, lb := startLogged(t, func(a *bites.App) {

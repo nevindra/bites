@@ -81,7 +81,7 @@ func echoRoute(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[w
 	return bites.Inbox[wsMsg]{OnMessage: func(_ context.Context, m wsMsg) error { return s.Send(wsOut{Text: m.Text}) }}, nil
 }
 
-func deflateApp(t *testing.T, opts ...func(*bites.Options)) *bitetest.Server {
+func deflateApp(t *testing.T, opts ...func(*bites.Options)) *bitetest.Client {
 	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", echoRoute) },
 		append([]func(*bites.Options){func(o *bites.Options) { o.WebSocketCompression = &bites.WebSocketCompression{MinSize: 64} }}, opts...)...)
 	return srv

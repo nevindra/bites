@@ -15,13 +15,13 @@ import (
 
 const token = "s3cret"
 
-func testServer(t *testing.T) *bitetest.Server {
+func testServer(t *testing.T) *bitetest.Client {
 	t.Helper()
 	app, err := newApp(Config{StorageDir: t.TempDir(), Token: token, SignKey: bytes.Repeat([]byte{7}, bites.SignKeyLen)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return bitetest.Start(t, app)
+	return bitetest.New(t, app)
 }
 
 func smallPNG(t *testing.T) []byte {
@@ -32,7 +32,7 @@ func smallPNG(t *testing.T) []byte {
 	return b.Bytes()
 }
 
-func upload(srv *bitetest.Server, auth, title string, file []byte) bitetest.Response {
+func upload(srv *bitetest.Client, auth, title string, file []byte) *bitetest.Response {
 	var body bytes.Buffer
 	w := multipart.NewWriter(&body)
 	w.WriteField("title", title)
@@ -59,7 +59,7 @@ func TestAPNGIsUploadedAndDownloaded(t *testing.T) {
 	if r.Status != 201 {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
-	meta := bitetest.JSON[Meta](t, r)
+	meta := bitetest.JSON[Meta](r)
 	if meta.Title != "dot" || meta.ContentType != "image/png" || meta.Size != int64(len(img)) || r.Get("Location") != "/files/"+meta.Key {
 		t.Fatalf("%+v %s", meta, r.Get("Location"))
 	}
@@ -90,13 +90,13 @@ func TestARequestWithoutTheTokenIsA401(t *testing.T) {
 func TestASignedLinkDownloadsWithoutATokenAndAnAlteredOneIsA403(t *testing.T) {
 	srv := testServer(t)
 	img := smallPNG(t)
-	meta := bitetest.JSON[Meta](t, upload(srv, token, "dot", img))
+	meta := bitetest.JSON[Meta](upload(srv, token, "dot", img))
 
 	l := srv.Do(bitetest.Request{Method: "GET", Target: "/files/" + meta.Key + "/link", Header: authed()})
 	if l.Status != 200 {
 		t.Fatalf("%d %s", l.Status, l.Text())
 	}
-	link := bitetest.JSON[Link](t, l)
+	link := bitetest.JSON[Link](l)
 
 	if d := srv.Do(bitetest.Request{Method: "GET", Target: link.URL}); d.Status != 200 || !bytes.Equal(d.Body, img) {
 		t.Fatalf("link: %d", d.Status)

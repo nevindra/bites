@@ -2,7 +2,7 @@ const Binary
 const Close
 const Ping
 const Pong
-const Text Kind
+const Text FrameKind
 const UpdateEnv
 const WaitEnv
 field BrokerSuite.MaxPayload int
@@ -10,7 +10,6 @@ field BrokerSuite.Name string
 field BrokerSuite.New func(t *testing.T) (a, b realtime.Broker)
 field BrokerSuite.Refused []string
 field BrokerSuite.Wait time.Duration
-field Client.Header map[string][]string
 field Cookie.Domain string
 field Cookie.Expires time.Time
 field Cookie.HostOnly bool
@@ -24,20 +23,18 @@ field Event.Data string
 field Event.ID string
 field Event.Name string
 field Event.Retry time.Duration
-field EventStream.Header map[string][]string
+field EventStream.Header bites.Header
 field EventStream.Status int
-field File.Content []byte
-field File.ContentType string
-field File.Field string
-field File.FileName string
-field Message.Code uint16
-field Message.Data []byte
-field Message.Kind Kind
-field Message.Reason string
+field FileField.ContentType string
+field FileField.Data []byte
+field FileField.Name string
+field Frame.Code uint16
+field Frame.Data []byte
+field Frame.Kind FrameKind
+field Frame.Reason string
 field OwnerSessionSuite.NoEmptyOwner bool
 field OwnerSessionSuite.Owner func(t *testing.T, s bites.OwnerSessionStore, name string) string
 field Request.Body []byte
-field Request.Files []File
 field Request.Follow bool
 field Request.Form any
 field Request.Header map[string][]string
@@ -46,22 +43,20 @@ field Request.Method string
 field Request.Remote string
 field Request.Target string
 field Response.Body []byte
-field Response.Header map[string][]string
-field Response.Redirects []Response
+field Response.Header bites.Header
+field Response.Redirects []*Response
 field Response.Status int
-field WS.Response Response
-field WSRequest.Header map[string][]string
-field WSRequest.NoAutoPong bool
-field WSRequest.Remote string
-field WSRequest.Target string
-field WSRequest.Timeout time.Duration
-func ActingAs[T any](srv *Server, sessions *bites.Sessions[T], value T) *Client
+field WS.Response *Response
+func ActingAs[T any](c *Client, sessions *bites.Sessions[T], value T) *Client
 func DiffDocuments(before, after []byte) ([]string, error)
 func Document(tb testing.TB, app *bites.App, path string)
-func JSON[T any](tb testing.TB, r Response) T
+func File(name string, data []byte) FileField
+func JSON[T any](r *Response) T
+func Key() bites.Key
+func New(t testing.TB, app *bites.App) *Client
 func NewBroker() *Broker
 func NewClock() *Clock
-func Start(tb testing.TB, app *bites.App) *Server
+func Read[T any](ws *WS) T
 func TestBroker(t *testing.T, s BrokerSuite)
 func TestIdempotencyStore(t *testing.T, newStore func(t *testing.T) idempotency.Store)
 func TestOwnerSessionStore(t *testing.T, newStore func(t *testing.T) bites.OwnerSessionStore, suite ...OwnerSessionSuite)
@@ -75,12 +70,31 @@ method Broker.Gap func()
 method Broker.Limit func(n int)
 method Broker.Peer func() *Broker
 method Broker.Publish func(_ context.Context, name string, payload []byte) error
+method Broker.Ready func() bool
 method Broker.Settle func()
 method Broker.Subscribe func(name string, sub realtime.Subscriber) func()
 method Broker.Subscriptions func(name string) int
+method Client.Close func()
+method Client.Conn func(remote string) net.Conn
 method Client.Cookie func(name string) (Cookie, bool)
 method Client.Cookies func() []Cookie
-method Client.Do func(r Request) Response
+method Client.Delete func(target string) *Response
+method Client.Dial func(target string) *WS
+method Client.Do func(r Request) *Response
+method Client.Events func(target string) *EventStream
+method Client.For func(t testing.TB) *Client
+method Client.Fresh func() *Client
+method Client.Get func(target string) *Response
+method Client.Head func(target string) *Response
+method Client.Patch func(target string, body any) *Response
+method Client.Post func(target string, body any) *Response
+method Client.PostForm func(target string, f Form) *Response
+method Client.Put func(target string, body any) *Response
+method Client.ReadResponse func(conn net.Conn, head bool) *Response
+method Client.Shutdown func()
+method Client.TryDial func(target string) (*WS, *Response)
+method Client.WaitEnded func()
+method Client.WithHeader func(name, value string) *Client
 method Clock.Advance func(d time.Duration)
 method Clock.AfterFunc func(d time.Duration, f func()) bites.Timer
 method Clock.Next func() (time.Time, bool)
@@ -89,41 +103,30 @@ method Clock.Pending func() int
 method EventStream.Close func()
 method EventStream.Next func() Event
 method EventStream.TryNext func(d time.Duration) (Event, error)
-method Kind.String func() string
-method Message.JSON func(v any) error
-method Message.Text func() string
+method Frame.Text func() string
+method FrameKind.String func() string
+method Response.Expect func(status int) *Response
+method Response.ExpectHeader func(name, value string) *Response
+method Response.ExpectInvalid func(locations ...string) *Response
 method Response.Get func(name string) string
-method Response.JSON func(v any) error
 method Response.Text func() string
-method Server.Client func() *Client
-method Server.Close func()
-method Server.Dial func(remote string) net.Conn
-method Server.DialWS func(r WSRequest) *WS
-method Server.Do func(r Request) Response
-method Server.OpenEvents func(r Request) *EventStream
-method Server.Read func(c net.Conn, head bool) Response
-method Server.Shutdown func(ctx context.Context) error
-method Server.TryDialWS func(r WSRequest) (*WS, Response)
-method Server.WaitEnded func()
 method WS.Close func(code uint16, reason string)
 method WS.ExpectClose func(code uint16) string
 method WS.ExpectEOF func()
+method WS.ExpectNothing func()
 method WS.Leave func()
-method WS.Pending func() []Message
+method WS.NoAutoPong func()
 method WS.Ping func(payload string)
 method WS.Pong func(payload string)
-method WS.Quiet func()
-method WS.Read func() Message
 method WS.ReadClose func() (code uint16, reason string)
-method WS.ReadData func() Message
-method WS.ReadJSON func(v any)
 method WS.ReadPing func() string
 method WS.ReadText func() string
+method WS.ReadTimeout func(d time.Duration)
+method WS.Send func(v any)
 method WS.SendBinary func(p []byte)
 method WS.SendFragments func(parts ...string)
-method WS.SendJSON func(v any)
 method WS.SendText func(s string)
-method WS.TryRead func(d time.Duration) (Message, error)
+method WS.TryRead func(d time.Duration) (Frame, error)
 type Broker struct
 type BrokerSuite struct
 type Client struct
@@ -131,12 +134,11 @@ type Clock struct
 type Cookie struct
 type Event struct
 type EventStream struct
-type File struct
-type Kind uint8
-type Message struct
+type FileField struct
+type Form map[string]any
+type Frame struct
+type FrameKind uint8
 type OwnerSessionSuite struct
 type Request struct
 type Response struct
-type Server struct
 type WS struct
-type WSRequest struct

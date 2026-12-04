@@ -36,7 +36,7 @@ var list = func() []item {
 	return l
 }()
 
-func serve(t testing.TB, encs ...bites.Encoder) *bitetest.Server {
+func serve(t testing.TB, encs ...bites.Encoder) *bitetest.Client {
 	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Compression: &bites.Compression{Encoders: encs}})
 
 	app.Public().Get("/list/{n}", func(_ context.Context, in struct {
@@ -44,7 +44,7 @@ func serve(t testing.TB, encs ...bites.Encoder) *bitetest.Server {
 	}) ([]item, error) {
 		return list[:in.N], nil
 	})
-	return bitetest.Start(t, app)
+	return bitetest.New(t, app)
 }
 
 // get sends one request on c and returns the answer's headers, lowercased, and its body.
@@ -76,7 +76,7 @@ func get(t testing.TB, br *bufio.Reader, c net.Conn, accept string) (map[string]
 
 func TestAClientThatAcceptsZstdGetsAZstdAnswerThatDecodesToTheJSON(t *testing.T) {
 	srv := serve(t, zstd.Encoder())
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	h, b := get(t, bufio.NewReader(c), c, "gzip, deflate, br, zstd")
 	if h["content-encoding"] != "zstd" || h["vary"] != "Accept-Encoding" {
 		t.Fatalf("headers %v", h)
@@ -95,7 +95,7 @@ func TestAClientThatAcceptsZstdGetsAZstdAnswerThatDecodesToTheJSON(t *testing.T)
 
 func TestZstdAndGzipAreChosenByWeightAndATieGoesToTheOrderTheAppGave(t *testing.T) {
 	srv := serve(t, zstd.Encoder(), bites.GzipEncoder())
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	br := bufio.NewReader(c)
 	for accept, want := range map[string]string{
 		"gzip, zstd":        "zstd",
@@ -140,7 +140,7 @@ func TestATypedJSONAnswerOf4KiBCompressedWithZstdAllocatesTwice(t *testing.T) {
 		t.Skip("the race detector changes allocation counts")
 	}
 	srv := serve(t, zstd.Encoder())
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	req := []byte("GET /list/40 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: zstd\r\n\r\n")
 	buf := make([]byte, 16<<10)
 	want := 0
@@ -172,9 +172,9 @@ func TestAZstdBodyIsDecodedByARouteThatOptsInAndTheDecodedSizeIsHeldToMaxBody(t 
 	app.Public().Post("/paste", func(_ context.Context, in struct{ Body struct{ Cells []string } }) (int, error) {
 		return len(in.Body.Cells), nil
 	}, bites.Decompress(zstd.Decoder()), bites.MaxBody(1024))
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	enc, _ := kzstd.NewWriter(nil)
-	send := func(body string) bitetest.Response {
+	send := func(body string) *bitetest.Response {
 		return srv.Do(bitetest.Request{Method: "POST", Target: "/paste", Body: enc.EncodeAll([]byte(body), nil),
 			Header: map[string][]string{"Content-Type": {"application/json"}, "Content-Encoding": {"zstd"}}})
 	}

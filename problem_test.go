@@ -152,7 +152,7 @@ func dbMapper(err error) *bites.StatusError {
 }
 
 // startMapped is start with options.
-func startMapped(t *testing.T, register func(app *bites.App), opts ...func(*bites.Options)) *bitetest.Server {
+func startMapped(t *testing.T, register func(app *bites.App), opts ...func(*bites.Options)) *bitetest.Client {
 	t.Helper()
 	srv, _ := startLogged(t, register, opts...)
 	return srv

@@ -35,12 +35,12 @@ func (e *endCounter) outcome() bites.Outcome {
 
 type none struct{}
 
-func startCounting(t *testing.T, e *endCounter, register func(*bites.App)) *bitetest.Server {
+func startCounting(t *testing.T, e *endCounter, register func(*bites.App)) *bitetest.Client {
 	t.Helper()
 	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Observers: []bites.Observer{e}})
 
 	register(app)
-	return bitetest.Start(t, app)
+	return bitetest.New(t, app)
 }
 
 func getX(app *bites.App) {
@@ -122,7 +122,7 @@ func TestWaitEndedSeesTheEndOfAWebSocketUpgradeWithoutClosingTheSocket(t *testin
 			return bites.Inbox[msg]{OnMessage: func(_ context.Context, m msg) error { return s.Send(out{Text: m.Text}) }}, nil
 		})
 	})
-	w := srv.DialWS(bitetest.WSRequest{Target: "/ws"})
+	w := srv.Dial("/ws")
 	srv.WaitEnded()
 	if o := e.outcome(); e.ended.Load() != 1 || !o.Upgraded {
 		t.Fatalf("%d Ends, outcome %+v", e.ended.Load(), o)
@@ -143,7 +143,7 @@ func TestWaitEndedSeesTheEndOfARequestWhoseClientLeftMidHandler(t *testing.T) {
 			return none{}, nil
 		})
 	})
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	if _, err := c.Write([]byte("GET /slow HTTP/1.1\r\nHost: test\r\n\r\n")); err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +158,7 @@ func TestWaitEndedSeesTheEndOfARequestWhoseClientLeftMidHandler(t *testing.T) {
 func TestWaitEndedReturnsAtOnceWithNothingServedAndWithAnIdleConnection(t *testing.T) {
 	srv := startCounting(t, &endCounter{}, getX)
 	srv.WaitEnded()
-	idle := srv.Dial("203.0.113.9:4000") // no request sent: idle, not in flight
+	idle := srv.Conn("203.0.113.9:4000") // no request sent: idle, not in flight
 	defer idle.Close()
 	srv.WaitEnded()
 }

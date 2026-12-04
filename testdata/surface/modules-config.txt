@@ -1,25 +1,18 @@
 field Error.Problems []Problem
+field File.FS fs.FS
+field File.Name string
+field File.Optional bool
 field Problem.Key string
 field Problem.Message string
 field Problem.Origin string
-func Env(prefix string, environ []string, notSettings ...string) Option
-func EnvFile(fsys fs.FS, name string) Option
-func File(fsys fs.FS, name string) Option
-func Flags(args []string) Option
-func Load[T any](opts ...Option) (T, error)
-func Logger(l *slog.Logger) Option
-func OptionalEnvFile(fsys fs.FS, name string) Option
-func OptionalFile(fsys fs.FS, name string) Option
-func SecretFiles(fsys fs.FS) Option
+field Sources.Args []string
+field Sources.Env []string
+field Sources.Files []File
+func Load[T any](src Sources) (T, error)
+func Process() Sources
 method Error.Error func() string
-method Secret.Format func(f fmt.State, _ rune)
-method Secret.GoString func() string
-method Secret.LogValue func() slog.Value
-method Secret.MarshalJSON func() ([]byte, error)
-method Secret.MarshalText func() ([]byte, error)
-method Secret.Reveal func() string
-method Secret.String func() string
 type Error struct
-type Option interface
+type File struct
 type Problem struct
-type Secret string
+type Secret = bites.Secret
+type Sources struct

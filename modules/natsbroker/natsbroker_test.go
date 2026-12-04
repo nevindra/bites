@@ -707,7 +707,7 @@ func TestAFamilyKeyReachesTheInstanceThatHoldsTheSocketFromAnInstanceThatHoldsNo
 	app.Public().WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[frame]) (bites.Inbox[frame, struct{}], error) {
 		return bites.Inbox[frame, struct{}]{}, fb.Subscribe("42", s)
 	})
-	c := bitetest.Start(t, app).DialWS(bitetest.WSRequest{Target: "/ws"})
+	c := bitetest.New(t, app).Dial("/ws")
 	waitFor(t, "the socket to join", func() bool { return fb.Len("42") == 1 })
 	if err := fa.Publish("42", frame{Text: "for you"}); err != nil {
 		t.Fatal(err)

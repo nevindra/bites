@@ -157,23 +157,28 @@ func clientApp(clk bites.Clock, key byte, store bites.SessionStore) (*bites.App,
 	app.Public().Get("/away", func(context.Context, struct{}) (bites.Redirect, error) {
 		return bites.Redirect{Location: "https://other.example/x"}, nil
 	})
-	app.Public().Get("/hdr", func(_ context.Context, in struct {
-		XTrace string `header:"X-Trace"`
+	app.Public().Get("/sfs", func(_ context.Context, in struct {
+		Site bites.Opt[string] `header:"Sec-Fetch-Site"`
 	}) (bites.Text, error) {
-		return bites.Text{Body: in.XTrace}, nil
+		return bites.Text{Body: in.Site.Or("")}, nil
+	})
+	app.Public().Get("/hdr", func(_ context.Context, in struct {
+		XTrace bites.Opt[string] `header:"X-Trace"`
+	}) (bites.Text, error) {
+		return bites.Text{Body: in.XTrace.Or("")}, nil
 	})
 	return app, sessions
 }
 
-func get(c *bitetest.Client, target string) bitetest.Response {
+func get(c *bitetest.Client, target string) *bitetest.Response {
 	return c.Do(bitetest.Request{Method: "GET", Target: target})
 }
 
 func TestAClientSendsBackTheSessionCookieTheAppSetAtSignIn(t *testing.T) {
 	t.Parallel()
 	app, _ := clientApp(bitetest.NewClock(), 1, &memStore{})
-	srv := bitetest.Start(t, app)
-	c := srv.Client()
+	srv := bitetest.New(t, app)
+	c := srv.Fresh()
 	if r := get(c, "/me"); r.Status != 401 {
 		t.Fatalf("before sign-in: %d %s", r.Status, r.Text())
 	}
@@ -181,7 +186,7 @@ func TestAClientSendsBackTheSessionCookieTheAppSetAtSignIn(t *testing.T) {
 		t.Fatalf("sign-in: %d %s", r.Status, r.Text())
 	}
 	r := get(c, "/me")
-	if got := bitetest.JSON[who](t, r); r.Status != 200 || got.ID != 7 {
+	if got := bitetest.JSON[who](r); r.Status != 200 || got.ID != 7 {
 		t.Fatalf("after sign-in: %d %s", r.Status, r.Text())
 	}
 	ck, ok := c.Cookie("__Host-session")
@@ -189,7 +194,7 @@ func TestAClientSendsBackTheSessionCookieTheAppSetAtSignIn(t *testing.T) {
 		t.Fatalf("the session cookie as the Client holds it: %+v %v", ck, ok)
 	}
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/me"}); r.Status != 401 {
-		t.Fatalf("Server.Do keeps no cookies, so it is signed out: %d", r.Status)
+		t.Fatalf("another Client has its own cookies, so it is signed out: %d", r.Status)
 	}
 }
 
@@ -197,14 +202,14 @@ func TestActingAsSignsInWithNoSignInRequestAndTheAppsPolicyStillRuns(t *testing.
 	t.Parallel()
 	store := &memStore{}
 	app, sessions := clientApp(bitetest.NewClock(), 1, store)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	one := bitetest.ActingAs(srv, sessions, login{UserID: 1})
 	two := bitetest.ActingAs(srv, sessions, login{UserID: 2})
 
-	if r := get(one, "/me"); bitetest.JSON[who](t, r).ID != 1 || r.Status != 200 {
+	if r := get(one, "/me"); bitetest.JSON[who](r).ID != 1 || r.Status != 200 {
 		t.Fatalf("user 1: %d %s", r.Status, r.Text())
 	}
-	if r := get(two, "/me"); bitetest.JSON[who](t, r).ID != 2 || r.Status != 200 {
+	if r := get(two, "/me"); bitetest.JSON[who](r).ID != 2 || r.Status != 200 {
 		t.Fatalf("user 2: %d %s", r.Status, r.Text())
 	}
 	if r := get(one, "/admin"); r.Status != 200 {
@@ -213,7 +218,7 @@ func TestActingAsSignsInWithNoSignInRequestAndTheAppsPolicyStillRuns(t *testing.
 	if r := get(two, "/admin"); r.Status != 403 {
 		t.Fatalf("the user the policy refuses is refused, so ActingAs skips no policy: %d %s", r.Status, r.Text())
 	}
-	if r := get(srv.Client(), "/admin"); r.Status != 401 {
+	if r := get(srv.Fresh(), "/admin"); r.Status != 401 {
 		t.Fatalf("a Client that is not acting as anyone: %d %s", r.Status, r.Text())
 	}
 	if store.count() != 2 {
@@ -224,7 +229,7 @@ func TestActingAsSignsInWithNoSignInRequestAndTheAppsPolicyStillRuns(t *testing.
 func TestActingAsClientSignsOutThroughTheAppAndLosesTheCookie(t *testing.T) {
 	t.Parallel()
 	app, sessions := clientApp(bitetest.NewClock(), 1, &memStore{})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	c := bitetest.ActingAs(srv, sessions, login{UserID: 1})
 	if r := c.Do(bitetest.Request{Method: "POST", Target: "/sign-out"}); r.Status != 204 {
 		t.Fatalf("sign-out: %d %s", r.Status, r.Text())
@@ -241,7 +246,7 @@ func TestActingAsWithSessionsOfOtherKeysIsASignedOutBrowser(t *testing.T) {
 	t.Parallel()
 	app, _ := clientApp(bitetest.NewClock(), 1, &memStore{})
 	_, other := clientApp(bitetest.NewClock(), 2, &memStore{})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if r := get(bitetest.ActingAs(srv, other, login{UserID: 1}), "/me"); r.Status != 401 {
 		t.Fatalf("a cookie sealed with another key: %d %s", r.Status, r.Text())
 	}
@@ -251,7 +256,7 @@ func TestActingAsExpiresWhenTheClockPassesTheSessionsMaxAge(t *testing.T) {
 	t.Parallel()
 	clk := bitetest.NewClock()
 	app, sessions := clientApp(clk, 1, &memStore{})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	c := bitetest.ActingAs(srv, sessions, login{UserID: 1})
 	clk.Advance(59 * time.Minute)
 	if r := get(c, "/me"); r.Status != 200 {
@@ -270,7 +275,7 @@ func TestActingAsWithNoSessionsFailsTheTestSayingWhatToGive(t *testing.T) {
 	t.Parallel()
 	app, _ := clientApp(bitetest.NewClock(), 1, &memStore{})
 	tb := &exitTB{TB: t}
-	srv := bitetest.Start(tb, app)
+	srv := bitetest.New(tb, app)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -285,8 +290,8 @@ func TestActingAsWithNoSessionsFailsTheTestSayingWhatToGive(t *testing.T) {
 func TestACookieIsSentOnlyToTheHostAndPathItIsFor(t *testing.T) {
 	t.Parallel()
 	app, _ := clientApp(bitetest.NewClock(), 1, &memStore{})
-	srv := bitetest.Start(t, app)
-	c := srv.Client()
+	srv := bitetest.New(t, app)
+	c := srv.Fresh()
 	get(c, "/set")
 	if got := get(c, "/seen").Text(); got != "plain=1; timed=3; dated=4" {
 		t.Fatalf("at /seen: %q", got)
@@ -304,8 +309,8 @@ func TestAMaxAgeAndAnExpiresDropTheCookieOnTheAppsClockAndAnotherCookieDeletesIt
 	t.Parallel()
 	clk := bitetest.NewClock() // 2026-01-01 00:00 UTC
 	app, _ := clientApp(clk, 1, &memStore{})
-	srv := bitetest.Start(t, app)
-	c := srv.Client()
+	srv := bitetest.New(t, app)
+	c := srv.Fresh()
 	get(c, "/set")
 	clk.Advance(30 * time.Second)
 	if got := get(c, "/seen").Text(); got != "plain=1; timed=3; dated=4" {
@@ -328,8 +333,8 @@ func TestAMaxAgeAndAnExpiresDropTheCookieOnTheAppsClockAndAnotherCookieDeletesIt
 func TestACookieOfTheRequestsOwnHeaderIsSentAsGivenAndTheJarFillsTheOtherNames(t *testing.T) {
 	t.Parallel()
 	app, _ := clientApp(bitetest.NewClock(), 1, &memStore{})
-	srv := bitetest.Start(t, app)
-	c := srv.Client()
+	srv := bitetest.New(t, app)
+	c := srv.Fresh()
 	get(c, "/set")
 	r := c.Do(bitetest.Request{Method: "GET", Target: "/seen", Header: map[string][]string{"Cookie": {"plain=mine; extra=1"}}})
 	if r.Text() != "plain=mine; extra=1; timed=3; dated=4" {
@@ -340,9 +345,8 @@ func TestACookieOfTheRequestsOwnHeaderIsSentAsGivenAndTheJarFillsTheOtherNames(t
 func TestAClientsHeaderIsSentWithEveryRequestAndARequestsOwnFieldWins(t *testing.T) {
 	t.Parallel()
 	app, _ := clientApp(bitetest.NewClock(), 1, &memStore{})
-	srv := bitetest.Start(t, app)
-	c := srv.Client()
-	c.Header = map[string][]string{"X-Trace": {"client"}}
+	srv := bitetest.New(t, app)
+	c := srv.Fresh().WithHeader("X-Trace", "client")
 	if got := get(c, "/hdr").Text(); got != "client" {
 		t.Fatalf("the Client's field: %q", got)
 	}
@@ -355,8 +359,8 @@ func TestAClientsHeaderIsSentWithEveryRequestAndARequestsOwnFieldWins(t *testing
 func TestARedirectIsAnsweredAsItIsUnlessFollowIsSet(t *testing.T) {
 	t.Parallel()
 	app, _ := clientApp(bitetest.NewClock(), 1, &memStore{})
-	srv := bitetest.Start(t, app)
-	c := srv.Client()
+	srv := bitetest.New(t, app)
+	c := srv.Fresh()
 	if r := get(c, "/old"); r.Status != 307 || r.Get("Location") != "/new" || r.Redirects != nil {
 		t.Fatalf("without Follow: %d %q", r.Status, r.Get("Location"))
 	}
@@ -369,8 +373,8 @@ func TestARedirectIsAnsweredAsItIsUnlessFollowIsSet(t *testing.T) {
 func TestAFollowedRedirectCarriesTheCookieTheRedirectSet(t *testing.T) {
 	t.Parallel()
 	app, _ := clientApp(bitetest.NewClock(), 1, &memStore{})
-	srv := bitetest.Start(t, app)
-	c := srv.Client()
+	srv := bitetest.New(t, app)
+	c := srv.Fresh()
 	r := c.Do(bitetest.Request{Method: "GET", Target: "/start", Follow: true})
 	if r.Text() != "flash=hi" {
 		t.Fatalf("the page after the redirect saw %q", r.Text())
@@ -380,8 +384,8 @@ func TestAFollowedRedirectCarriesTheCookieTheRedirectSet(t *testing.T) {
 func TestA303BecomesAGetWithNoBodyAndA307KeepsTheMethodAndBody(t *testing.T) {
 	t.Parallel()
 	app, _ := clientApp(bitetest.NewClock(), 1, &memStore{})
-	srv := bitetest.Start(t, app)
-	c := srv.Client()
+	srv := bitetest.New(t, app)
+	c := srv.Fresh()
 	r := c.Do(bitetest.Request{Method: "POST", Target: "/form", Body: []byte("x"), Header: map[string][]string{"Content-Type": {"text/plain"}}, Follow: true})
 	if r.Status != 200 || r.Text() != "done" {
 		t.Fatalf("303: %d %q", r.Status, r.Text())
@@ -405,24 +409,53 @@ func TestARedirectToAnotherHostFailsTheTestSayingItCannotBeFollowed(t *testing.T
 	t.Parallel()
 	app, _ := clientApp(bitetest.NewClock(), 1, &memStore{})
 	msg := clientFails(t, app, bitetest.Request{Method: "GET", Target: "/away", Follow: true})
-	if !strings.Contains(msg, "redirects to other.example, which is not the host test this Server answers for") {
+	if !strings.Contains(msg, "redirects to other.example, which is not the host test this app answers for") {
 		t.Fatalf("the failure was %q", msg)
 	}
 }
 
-func TestFollowOnServerDoFailsTheTestNamingTheClient(t *testing.T) {
+func TestWithHeaderSharesTheCookiesAndFreshStartsAgainWithNoneOfThemAndForBindsASubtest(t *testing.T) {
 	t.Parallel()
 	app, _ := clientApp(bitetest.NewClock(), 1, &memStore{})
-	tb := &exitTB{TB: t}
-	srv := bitetest.Start(tb, app)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		srv.Do(bitetest.Request{Method: "GET", Target: "/old", Follow: true})
-	}()
-	<-done
-	if !strings.Contains(tb.msg, "has Follow, which only a Client follows") || !strings.Contains(tb.msg, "srv.Client().Do") {
-		t.Fatalf("the failure was %q", tb.msg)
+	srv := bitetest.New(t, app)
+	if r := srv.Do(bitetest.Request{Method: "POST", Target: "/sign-in", JSON: struct{ ID int64 }{7}}); r.Status != 200 {
+		t.Fatalf("sign-in: %d %s", r.Status, r.Text())
+	}
+	traced := srv.WithHeader("X-Trace", "a")
+	if r := get(traced, "/me"); r.Status != 200 {
+		t.Fatalf("WithHeader shares the cookies: %d %s", r.Status, r.Text())
+	}
+	if got := get(traced, "/hdr").Text(); got != "a" {
+		t.Fatalf("the field of WithHeader: %q", got)
+	}
+	if got := get(srv, "/hdr").Text(); got != "" {
+		t.Fatalf("the Client WithHeader was called on sends nothing of it: %q", got)
+	}
+	if got := get(traced.WithHeader("X-Trace", ""), "/hdr").Text(); got != "" {
+		t.Fatalf("an empty value removes the field: %q", got)
+	}
+	if r := get(traced.Fresh(), "/me"); r.Status != 401 || get(traced.Fresh(), "/hdr").Text() != "" {
+		t.Fatalf("Fresh has no cookies and no fields: %d", r.Status)
+	}
+	t.Run("a subtest uses the cookies of its parent", func(t *testing.T) {
+		if r := get(srv.For(t), "/me"); r.Status != 200 {
+			t.Fatalf("For shares the cookies: %d %s", r.Status, r.Text())
+		}
+	})
+}
+
+func TestAClientSendsSecFetchSiteSameOriginUnlessWithHeaderRemovesIt(t *testing.T) {
+	t.Parallel()
+	app, _ := clientApp(bitetest.NewClock(), 1, &memStore{})
+	srv := bitetest.New(t, app)
+	if got := get(srv, "/sfs").Text(); got != "same-origin" {
+		t.Fatalf("the default: %q", got)
+	}
+	if got := get(srv.WithHeader("Sec-Fetch-Site", ""), "/sfs").Text(); got != "" {
+		t.Fatalf("removed: %q", got)
+	}
+	if got := get(srv.WithHeader("Sec-Fetch-Site", "cross-site"), "/sfs").Text(); got != "cross-site" {
+		t.Fatalf("replaced: %q", got)
 	}
 }
 
@@ -451,11 +484,11 @@ func TestACookieABrowserWouldRefuseFailsTheTestSayingWhy(t *testing.T) {
 func clientFails(t *testing.T, app *bites.App, r bitetest.Request) string {
 	t.Helper()
 	tb := &exitTB{TB: t}
-	srv := bitetest.Start(tb, app)
+	srv := bitetest.New(tb, app)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		srv.Client().Do(r)
+		srv.Fresh().Do(r)
 	}()
 	<-done
 	return tb.msg

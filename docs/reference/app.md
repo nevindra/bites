@@ -66,8 +66,8 @@ A mistake that depends on nothing but its own call (a nil handler, a pattern tha
 | a nil option | `an option is nil` |
 | a setting of `Options` that cannot work | the message starts with `Options.<Field>:` and says what to give instead; see [`Options`](#options) |
 | a Component with no method, a nil one, a zero `Task`, a name given twice, or `Manage` after `Check` | see [`App.Manage`](#appmanage) |
-| a route added after `Check` | `route GET /late registered at file.go:N after Check, which has compiled every route already: add every route before Check, ListenAndServe, Serve or bitetest.Start` |
-| `Use`, `UseEach`, `Provide` or `Manage` after `Check` | `app: Use is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.Start` (`group "/g": Use ...` on a Router) |
+| a route added after `Check` | `route GET /late registered at file.go:N after Check, which has compiled every route already: add every route before Check, ListenAndServe, Serve or bitetest.New` |
+| `Use`, `UseEach`, `Provide` or `Manage` after `Check` | `app: Use is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.New` (`group "/g": Use ...` on a Router) |
 | a zero `Policy`, a nil `Allow` function, a route on a nil `*Router` | see [`Allow`](./policies.md#allow), [`App.Require`](./policies.md#apprequire) and [`Router`](#router) |
 | `ListenAndServe` or `Serve` with a nil context, `TLS` given twice | see [`App.ListenAndServe`](#applistenandserve); each message starts with the call and says what to give instead |
 

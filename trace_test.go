@@ -71,7 +71,7 @@ func TestAChildKeepsTheTraceAndNamesThisSpanAsItsParent(t *testing.T) {
 }
 
 // traced serves an app with Options.TraceContext whose handler reports the trace it sees.
-func traced(t *testing.T, tc bites.TraceContext, mods ...func(*bites.Options)) (*bitetest.Server, chan bites.Trace) {
+func traced(t *testing.T, tc bites.TraceContext, mods ...func(*bites.Options)) (*bitetest.Client, chan bites.Trace) {
 	t.Helper()
 	seen := make(chan bites.Trace, 4)
 	o := bites.Options{Clock: bitetest.NewClock(), TraceContext: tc}
@@ -88,15 +88,15 @@ func traced(t *testing.T, tc bites.TraceContext, mods ...func(*bites.Options)) (
 		seen <- tr
 		return Empty{}, nil
 	})
-	return bitetest.Start(t, app), seen
+	return bitetest.New(t, app), seen
 }
 
 func TestARequestWithAValidTraceparentGetsTheCallersTraceAndASpanOfItsOwn(t *testing.T) {
 	srv, seen := traced(t, bites.TraceContext{On: true})
-	c := srv.Dial("203.0.113.9:1")
+	c := srv.Conn("203.0.113.9:1")
 	defer c.Close()
 	fmt.Fprint(c, "GET /t HTTP/1.1\r\nHost: x\r\nTraceparent: "+tpValid+"\r\ntracestate: congo=t61rcWkgMzE\r\ntracestate: rojo=00f067aa0ba902b7\r\n\r\n")
-	r := srv.Read(c, false)
+	r := srv.ReadResponse(c, false)
 	tr := <-seen
 	if tr.ID.String() != tpTrace || tr.Parent.String() != tpParent || tr.Span == (bites.SpanID{}) || tr.Span == tr.Parent || !tr.Sampled() {
 		t.Fatalf("%+v", tr)
@@ -138,10 +138,10 @@ func TestAnInvalidOrMissingTraceparentGivesNoTraceUnlessBeginIsSet(t *testing.T)
 
 func TestTwoTraceparentHeadersAreNotATrace(t *testing.T) {
 	srv, seen := traced(t, bites.TraceContext{On: true})
-	c := srv.Dial("203.0.113.9:1")
+	c := srv.Conn("203.0.113.9:1")
 	defer c.Close()
 	fmt.Fprint(c, "GET /t HTTP/1.1\r\nHost: x\r\ntraceparent: "+tpValid+"\r\ntraceparent: "+tpValid+"\r\n\r\n")
-	srv.Read(c, false)
+	srv.ReadResponse(c, false)
 	if tr := <-seen; tr.State != "none" {
 		t.Fatalf("%+v", tr)
 	}
@@ -186,7 +186,7 @@ func TestTheTraceIsSeenByObserversMiddlewareProvidersAndAContextKeptAfterTheRequ
 		kept <- ctx
 		return Empty{}, nil
 	})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	srv.Do(bitetestWith("/t", "traceparent", tpValid))
 	for _, want := range []string{"middleware ", "provider ", "end "} {
 		select {

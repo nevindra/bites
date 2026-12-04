@@ -27,7 +27,7 @@ func TestEveryMistakeInSessionsIsRefusedAtRegistrationWithTheMessageWrittenForIt
 			checked(a)
 			bites.NewSessions[Cart](a, at(bites.SessionOptions{Keys: []bites.Key{key(1)}}))
 		},
-			"NewSessions[Cart]: called after Check, which has compiled every route already, so the routes that ask for Session[Cart] would not have it: call NewSessions before Check, ListenAndServe, Serve or bitetest.Start", false},
+			"NewSessions[Cart]: called after Check, which has compiled every route already, so the routes that ask for Session[Cart] would not have it: call NewSessions before Check, ListenAndServe, Serve or bitetest.New", false},
 		{"a second NewSessions on one app is refused at construction", func(a *bites.App) {
 			bites.NewSessions[Cart](a, atFirst(bites.SessionOptions{Keys: []bites.Key{key(1)}}))
 			bites.NewSessions[Login](a, at(bites.SessionOptions{Keys: []bites.Key{key(2)}, Store: newMemStore()}))

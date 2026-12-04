@@ -188,15 +188,12 @@ func (o *outbox) lastOf(t *testing.T, kind, email string) string {
 // does, so CSRF lets it through. The Client keeps the session cookie between requests.
 type browser struct{ *bitetest.Client }
 
-func wrap(c *bitetest.Client) *browser {
-	c.Header = map[string][]string{"Sec-Fetch-Site": {"same-origin"}}
-	return &browser{c}
-}
+func wrap(c *bitetest.Client) *browser { return &browser{c.WithHeader("Sec-Fetch-Site", "same-origin")} }
 
 // newBrowser is a browser with no session.
-func newBrowser(srv *bitetest.Server) *browser { return wrap(srv.Client()) }
+func newBrowser(srv *bitetest.Client) *browser { return wrap(srv.Fresh()) }
 
-func (b *browser) do(method, target string, body any) bitetest.Response {
+func (b *browser) do(method, target string, body any) *bitetest.Response {
 	return b.Do(bitetest.Request{Method: method, Target: target, JSON: body})
 }
 
@@ -210,7 +207,7 @@ func (b *browser) signedIn() bool {
 // the sign-in saves, through the app's own sessions, so the routes' policies and the User Provider
 // run as they do for a user who signed in. Use it for every test that is not about signing in,
 // since it skips the password hash.
-func actingAs(t *testing.T, srv *bitetest.Server, deps Deps, email string) *browser {
+func actingAs(t *testing.T, srv *bitetest.Client, deps Deps, email string) *browser {
 	t.Helper()
 	acct, err := accounts.Insert(context.Background(), deps.DB, Account{Email: email, PasswordHash: "not a hash: this user signs in only through actingAs"})
 	if err != nil {

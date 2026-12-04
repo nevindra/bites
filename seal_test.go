@@ -37,7 +37,7 @@ func sealCtx(t *testing.T) (context.Context, *bitetest.Clock) {
 	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 
 	app.Manage(bites.Service{Name: "seal-clock", Start: func(ctx context.Context) error { got <- ctx; return nil }})
-	bitetest.Start(t, app)
+	bitetest.New(t, app)
 	select {
 	case ctx := <-got:
 		return ctx, clk
@@ -282,7 +282,7 @@ func TestAHandlerThatReturnsTheOpenErrorAnswers403ForABadValueAnd410ForAnExpired
 		}
 		return v.Scope, nil
 	})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	good := mustSeal(t, s, sealedToken{UserID: 1, Scope: "team-7"}, clk.Now().Add(time.Hour))
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/invite?token=" + good}); r.Status != 200 {
 		t.Fatalf("good: %d %s", r.Status, r.Body)

@@ -11,96 +11,78 @@ import (
 	"github.com/nevindra/bites"
 )
 
-// field is one setting, or a nested struct of settings.
+// field is one setting, or, inside a map or a list of structs, one member of an element.
 type field struct {
 	goName string       // the field's own Go name
 	goPath string       // from the root: DB.PoolMax
-	seg    string       // the key's last segment: pool_max
-	key    string       // the canonical key: db.pool_max
+	env    string       // the env tag, "" when the field has none
+	flag   string       // the flag tag, "" when the field has none
+	fkey   string       // the key in a JSON or YAML file: the env name in lower case
+	key    string       // what a problem calls the setting: the variable, else -flag
 	index  []int        // from the root struct
 	typ    reflect.Type // the declared type
 	elem   reflect.Type // the type after Opt is removed
 	opt    bool
 	list   bool    // a slice of leaves: comma-separated in the environment and in a flag
 	cplx   bool    // a map or a slice of structs: read from a file only
-	sub    *schema // a nested struct
+	sub    *schema // a nested struct inside an element
 	lf     *leaf   // the leaf, or the element leaf of a list
-	secret bool
+	secret bool    // a Secret or a Key: no flag
+	rules  fieldRules
 	def    string
 	hasDef bool
-	desc   string
 }
 
+// schema is the settings of a struct, groups flattened.
 type schema struct {
 	typ    reflect.Type
 	fields []*field
 }
 
-// leaves lists the settings in field order, depth first.
-func (s *schema) leaves() []*field {
-	var out []*field
-	for _, f := range s.fields {
-		if f.sub != nil {
-			out = append(out, f.sub.leaves()...)
-			continue
-		}
-		out = append(out, f)
-	}
-	return out
-}
-
-func (s *schema) find(goName string) *field {
-	for _, f := range s.fields {
-		if f.goName == goName {
-			return f
-		}
-	}
-	return nil
-}
-
 type compiler struct {
 	root string // the root type's name, for messages
 	site string
-	envP string // the Env prefix, "" when Env was not given
 }
 
 func (c *compiler) fail(format string, args ...any) {
 	panic(fmt.Sprintf("config.Load[%s]: %s\n\tcalled at %s", c.root, fmt.Sprintf(format, args...), c.site))
 }
 
-var wirePath = reflect.TypeFor[bites.Opt[int]]().PkgPath()
-
-// presence says whether t is a bites.Opt (opt) or a bites.Null, and the type it holds.
-func presence(t reflect.Type) (opt, null bool, elem reflect.Type) {
-	if t.Kind() != reflect.Struct || t.PkgPath() != wirePath || t.NumField() != 2 {
-		return false, false, nil
-	}
-	switch {
-	case strings.HasPrefix(t.Name(), "Opt["):
-		return true, false, t.Field(0).Type
-	case strings.HasPrefix(t.Name(), "Null["):
-		return false, true, t.Field(0).Type
-	}
-	return false, false, nil
-}
+var (
+	envNameRe  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	flagNameRe = regexp.MustCompile(`^[a-z][a-z0-9]*(-[a-z0-9]+)*$`)
+	secretType = reflect.TypeFor[bites.Secret]()
+	keyType    = reflect.TypeFor[bites.Key]()
+)
 
 func isLeafStruct(t reflect.Type) bool {
 	return t == timeType || t == dateType || reflect.PointerTo(t).Implements(textUnm)
 }
 
-var wordRe = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+// isGroup says whether t is a plain struct, whose fields are settings of the same struct.
+func isGroup(t reflect.Type) bool {
+	if t.Kind() != reflect.Struct || isLeafStruct(t) {
+		return false
+	}
+	o, n, _ := presence(t)
+	return !o && !n
+}
 
-func (c *compiler) compileStruct(t reflect.Type, goPrefix, keyPrefix string, index []int) *schema {
-	sc := &schema{typ: t}
-	wire := c.stringMap(t, "WireNames")
-	own := map[string]bool{}
-	for i := 0; i < t.NumField(); i++ {
-		if sf := t.Field(i); sf.IsExported() || sf.Anonymous {
-			own[sf.Name] = true
+func hasRuleTag(tag reflect.StructTag) bool {
+	for _, k := range ruleTagKeys {
+		if _, ok := tag.Lookup(k); ok {
+			return true
 		}
 	}
-	c.checkNames("WireNames", t, wire, own)
-	for i := 0; i < t.NumField(); i++ {
+	return false
+}
+
+// compileStruct reads the settings of struct t. At the top (elem false) a field is a setting by
+// its env or flag tag and a struct without a tag groups the fields it holds; inside a map or a
+// list of structs (elem true) a field has no tag, its key in the file being its snake-case name.
+func (c *compiler) compileStruct(t reflect.Type, goPrefix string, index []int, elem bool) *schema {
+	sc := &schema{typ: t}
+	for i := range t.NumField() {
 		sf := t.Field(i)
 		path := goPrefix + sf.Name
 		idx := append(slices.Clone(index), i)
@@ -108,30 +90,81 @@ func (c *compiler) compileStruct(t reflect.Type, goPrefix, keyPrefix string, ind
 			c.fail("field %s is unexported, so no origin can fill it; export it or move it out of %s", path, c.root)
 		}
 		ft := sf.Type
-		if sf.Anonymous && ft.Kind() == reflect.Struct && !isLeafStruct(ft) {
-			if o, n, _ := presence(ft); !o && !n {
-				inner := c.compileStruct(ft, goPrefix, keyPrefix, idx)
-				sc.fields = append(sc.fields, inner.fields...)
-				continue
+		envTag, hasEnv := sf.Tag.Lookup("env")
+		flagTag, hasFlag := sf.Tag.Lookup("flag")
+		if isGroup(ft) && (!elem || sf.Anonymous) {
+			if hasEnv || hasFlag || hasRuleTag(sf.Tag) {
+				c.fail("field %s is a struct, a group of settings, so it takes no tag: put the env, flag, default and validate tags on the fields it holds", path)
 			}
-		}
-		seg := bites.SnakeCase(sf.Name)
-		if w, ok := wire[sf.Name]; ok {
-			if !wordRe.MatchString(w) {
-				c.fail("WireNames gives %s the word %q, which is not letters, digits and underscores", sf.Name, w)
+			if hasMethod(reflect.PointerTo(ft), "Validate") {
+				c.fail("field %s has a Validate method, which is never called; declare it on %s", path, c.root)
 			}
-			seg = w
+			sub := goPrefix
+			if !sf.Anonymous {
+				sub = path + "."
+			}
+			sc.fields = append(sc.fields, c.compileStruct(ft, sub, idx, elem).fields...)
+			continue
 		}
-		f := &field{goName: sf.Name, goPath: path, seg: seg, key: joinKey(keyPrefix, seg), index: idx, typ: ft, elem: ft}
-		c.classify(f, sc, t)
+		f := &field{goName: sf.Name, goPath: path, index: idx, typ: ft, elem: ft}
+		if elem {
+			if hasRuleTag(sf.Tag) {
+				c.fail("field %s is inside a map or a list of structs, whose members no rule tag checks; remove the tag, or check the value in Validate on %s", path, c.root)
+			}
+			f.fkey = bites.SnakeCase(sf.Name)
+			if hasEnv {
+				f.fkey = strings.ToLower(envTag)
+			}
+			f.key = f.fkey
+		} else {
+			c.nameTags(f, sf, envTag, hasEnv, flagTag, hasFlag)
+		}
+		c.classify(f)
+		if !elem {
+			if f.secret && f.flag != "" {
+				c.fail("field %s is a %s, which has no flag, because the command line is visible to every user of the machine; remove the flag tag and set it by the variable or a file", f.goPath, typeName(f.elem))
+			}
+			c.fieldRules(f, sf)
+		}
 		sc.fields = append(sc.fields, f)
 	}
-	c.applyDefaults(sc, t)
 	return sc
 }
 
+// nameTags reads the env and flag tags of a top-level setting.
+func (c *compiler) nameTags(f *field, sf reflect.StructField, envTag string, hasEnv bool, flagTag string, hasFlag bool) {
+	if !hasEnv && !hasFlag {
+		c.fail("field %s has no env or flag tag, so no origin can fill it; write env:%q", f.goPath, strings.ToUpper(bites.SnakeCase(sf.Name)))
+	}
+	if hasEnv {
+		if !envNameRe.MatchString(envTag) {
+			c.fail("field %s has the tag env:%q, which is not a variable name (letters, digits and _, not starting with a digit; no options after a comma)", f.goPath, envTag)
+		}
+		f.env = envTag
+		f.fkey = strings.ToLower(envTag)
+		f.key = envTag
+	}
+	if hasFlag {
+		if !flagNameRe.MatchString(flagTag) {
+			hint := ""
+			if strings.HasPrefix(flagTag, "-") {
+				hint = ": write the name without its dash"
+			}
+			c.fail("field %s has the tag flag:%q, which is not a flag name (lower-case words joined by -)%s", f.goPath, flagTag, hint)
+		}
+		if flagTag == "h" || flagTag == "help" {
+			c.fail("field %s has the tag flag:%q, which -h and -help own; choose another name", f.goPath, flagTag)
+		}
+		f.flag = flagTag
+		if !hasEnv {
+			f.fkey = strings.ReplaceAll(flagTag, "-", "_")
+			f.key = "-" + flagTag
+		}
+	}
+}
+
 // classify decides what a field is, or refuses it.
-func (c *compiler) classify(f *field, parent *schema, owner reflect.Type) {
+func (c *compiler) classify(f *field) {
 	t := f.typ
 	if t.Kind() == reflect.Pointer {
 		c.fail("field %s is a %s; use bites.Opt[%s] for a setting that may be missing", f.goPath, t, t.Elem())
@@ -148,10 +181,10 @@ func (c *compiler) classify(f *field, parent *schema, owner reflect.Type) {
 	} else if null {
 		c.fail("field %s has type %s, which cannot be read from text; a setting is present or absent, use bites.Opt[%s]", f.goPath, typeName(t), el)
 	}
-	c.noRules(f, t)
+	c.noRuleMethods(f, t)
 	if lf, refusal := compileLeaf(t); lf != nil {
 		f.lf = lf
-		f.secret = t == secretType
+		f.secret = isSecret(t)
 		return
 	} else if refusal != "" {
 		c.fail("field %s %s", f.goPath, refusal)
@@ -161,18 +194,19 @@ func (c *compiler) classify(f *field, parent *schema, owner reflect.Type) {
 		if f.opt {
 			c.fail("field %s is an Opt of a struct, which cannot be read from text; make the struct's fields Opt", f.goPath)
 		}
-		if hasMethod(reflect.PointerTo(t), "Validate") {
-			c.fail("field %s has a Validate method, which is never called; declare it on %s", f.goPath, c.root)
+		if f.env != "" || f.flag != "" {
+			c.fail("field %s is a struct, a group of settings, so it takes no env or flag tag: put them on the fields it holds", f.goPath)
 		}
-		f.sub = c.compileStruct(t, f.goPath+".", f.key, f.index)
+		f.sub = c.compileStruct(t, f.goPath+".", f.index, true)
 		return
 	case reflect.Slice:
 		el := t.Elem()
 		if el.Kind() == reflect.Pointer {
 			c.fail("field %s is a %s; use bites.Opt[%s] for a setting that may be missing", f.goPath, el, el.Elem())
 		}
+		c.noRuleMethods(f, el)
 		if lf, refusal := compileLeaf(el); lf != nil {
-			f.list, f.lf, f.secret = true, lf, el == secretType
+			f.list, f.lf, f.secret = true, lf, isSecret(el)
 			return
 		} else if refusal != "" {
 			c.fail("field %s %s", f.goPath, refusal)
@@ -191,62 +225,14 @@ func (c *compiler) classify(f *field, parent *schema, owner reflect.Type) {
 	c.fail("field %s has type %s, which cannot be read from text; use a string and open it in main", f.goPath, typeName(t))
 }
 
-// noRules refuses the rules a setting does not check: they would be accepted and not run.
-func (c *compiler) noRules(f *field, t reflect.Type) {
-	for _, rule := range []string{"Items", "Format", "Pattern"} {
-		if isRule(reflect.PointerTo(t), rule) {
-			c.fail("field %s has %s %s rule, which settings do not check; put the rule in a Check method", f.goPath, article(rule), rule)
-		}
-	}
-	for _, r := range numberAndCollectionRules {
-		if r.kind(t.Kind()) && isRule(reflect.PointerTo(t), r.name) {
-			c.fail("field %s has %s %s rule, which settings do not check; put the rule in a Check method", f.goPath, article(r.name), r.name)
-		}
-	}
-	if t.Kind() == reflect.Slice {
-		if lf, _ := compileLeaf(t.Elem()); lf != nil {
-			for _, rule := range []string{"Format", "Pattern"} {
-				if isRule(reflect.PointerTo(t.Elem()), rule) {
-					c.fail("field %s has %s %s rule, which settings do not check; put the rule in a Check method", f.goPath, article(rule), rule)
-				}
-			}
-		}
-	}
-}
+func isSecret(t reflect.Type) bool { return t == secretType || t == keyType }
 
-// numberAndCollectionRules are the rules of ADR 0021 a type states for a request and a setting
-// does not check, each read only on the kind it applies to: a struct's own Unique is not one.
-var numberAndCollectionRules = []struct {
-	name string
-	kind func(reflect.Kind) bool
-}{
-	{"Unique", func(k reflect.Kind) bool { return k == reflect.Slice }},
-	{"Members", func(k reflect.Kind) bool { return k == reflect.Map }},
-	{"MultipleOf", isNumberKind},
-	{"ExclusiveMin", isNumberKind},
-	{"ExclusiveMax", isNumberKind},
-}
-
-func isNumberKind(k reflect.Kind) bool {
-	return k >= reflect.Int && k <= reflect.Uint64 || k == reflect.Float32 || k == reflect.Float64
-}
-
-// isRule says whether t has the method of a core rule with the core's signature: Format on a
-// Secret is fmt.Formatter's, not a rule.
-func isRule(t reflect.Type, name string) bool {
-	m, ok := t.MethodByName(name)
-	if !ok || m.Type.NumIn() != 1 {
-		return false
+// noRuleMethods refuses a type that still carries its rules in methods: they are no longer read,
+// and would be accepted and not run.
+func (c *compiler) noRuleMethods(f *field, t reflect.Type) {
+	if err := ruleMethodRefusal(t); err != nil {
+		c.fail("field %s: %v", f.goPath, err)
 	}
-	switch name {
-	case "Items", "Members":
-		return m.Type.NumOut() == 2
-	case "Unique":
-		return m.Type.NumOut() == 1 && m.Type.Out(0).Kind() == reflect.Bool
-	case "MultipleOf", "ExclusiveMin", "ExclusiveMax":
-		return m.Type.NumOut() == 1 && (m.Type.Out(0).Kind() == reflect.Int64 || m.Type.Out(0).Kind() == reflect.Float64)
-	}
-	return m.Type.NumOut() == 1 && m.Type.Out(0).Kind() == reflect.String
 }
 
 func hasMethod(t reflect.Type, name string) bool {
@@ -254,11 +240,12 @@ func hasMethod(t reflect.Type, name string) bool {
 	return ok
 }
 
-// complexOK checks that the element of a map or a list of structs can be read from a file.
+// complexOK checks that the element of a map or of a list of structs can be read from a file.
 func (c *compiler) complexOK(f *field, el reflect.Type) {
 	if el.Kind() == reflect.Pointer {
 		c.fail("field %s is a %s; use bites.Opt[%s] for a setting that may be missing", f.goPath, el, el.Elem())
 	}
+	c.noRuleMethods(f, el)
 	if lf, refusal := compileLeaf(el); lf != nil {
 		return
 	} else if refusal != "" {
@@ -269,12 +256,7 @@ func (c *compiler) complexOK(f *field, el reflect.Type) {
 		if o, n, _ := presence(el); o || n {
 			c.fail("field %s has type %s, which cannot be read from text; use a plain struct", f.goPath, el)
 		}
-		if hasMethod(reflect.PointerTo(el), "Defaults") {
-			c.fail("field %s holds %s, which has a Defaults method; a default is not applied inside a map or a list, so it would be ignored: drop the method or flatten the struct", f.goPath, el)
-		}
-		sub := &compiler{root: c.root, site: c.site, envP: c.envP}
-		s := sub.compileStruct(el, f.goPath+".", "", f.index)
-		_ = s
+		c.compileStruct(el, f.goPath+".", f.index, true)
 	case reflect.Slice:
 		c.complexOK(f, el.Elem())
 	case reflect.Map:
@@ -285,123 +267,6 @@ func (c *compiler) complexOK(f *field, el reflect.Type) {
 	default:
 		c.fail("field %s has type %s, which cannot be read from text; use a string and open it in main", f.goPath, el)
 	}
-}
-
-// stringMap calls a method func() map[string]string on a zero T, or returns nil.
-func (c *compiler) stringMap(t reflect.Type, name string) map[string]string {
-	m, ok := reflect.PointerTo(t).MethodByName(name)
-	if !ok {
-		return nil
-	}
-	if m.Type.NumIn() != 1 || m.Type.NumOut() != 1 || m.Type.Out(0) != reflect.TypeFor[map[string]string]() {
-		c.fail("%s has a %s method, but it must be func() map[string]string: rename the method if it means something else", t.Name(), name)
-	}
-	return m.Func.Call([]reflect.Value{reflect.New(t)})[0].Interface().(map[string]string)
-}
-
-func (c *compiler) checkNames(method string, t reflect.Type, m map[string]string, own map[string]bool) {
-	var names []string
-	for n := range m {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	for _, n := range names {
-		if !own[n] {
-			var have []string
-			for k := range own {
-				have = append(have, k)
-			}
-			sort.Strings(have)
-			hint := ""
-			if near, ok := nearest(n, have); ok {
-				hint = "; did you mean " + near + "?"
-			}
-			c.fail("%s names %s, which is not a field of %s%s", method, n, t.Name(), hint)
-		}
-	}
-}
-
-// applyDefaults reads the Defaults and Descriptions of a struct onto its fields. It runs after
-// the nested structs did, so the outer entry wins for a field both name.
-func (c *compiler) applyDefaults(sc *schema, t reflect.Type) {
-	for _, method := range []string{"Defaults", "Descriptions"} {
-		m := c.stringMap(t, method)
-		names := make([]string, 0, len(m))
-		for n := range m {
-			names = append(names, n)
-		}
-		sort.Strings(names)
-		for _, name := range names {
-			f := c.resolve(sc, name)
-			if f == nil {
-				var have []string
-				for _, l := range sc.leaves() {
-					have = append(have, strings.TrimPrefix(l.goPath, ""))
-				}
-				hint := ""
-				if near, ok := nearest(name, have); ok {
-					hint = "; did you mean " + near + "?"
-				}
-				c.fail("%s names %s, which is not a field of %s%s", method, name, t.Name(), hint)
-			}
-			if method == "Descriptions" {
-				f.desc = m[name]
-				continue
-			}
-			c.setDefault(f, m[name])
-		}
-	}
-}
-
-// resolve finds a field by Go name, or by a dotted path of Go names through nested structs.
-func (c *compiler) resolve(sc *schema, name string) *field {
-	head, rest, more := strings.Cut(name, ".")
-	f := sc.find(head)
-	if f == nil {
-		return nil
-	}
-	if !more {
-		return f
-	}
-	if f.sub == nil {
-		return nil
-	}
-	return c.resolve(f.sub, rest)
-}
-
-func (c *compiler) setDefault(f *field, text string) {
-	switch {
-	case f.sub != nil:
-		c.fail("Defaults names %s, which is a struct; name its fields", f.goPath)
-	case f.opt:
-		c.fail("Defaults names %s, which is an Opt: an Opt is absent when nothing sets it, so a default would make it present; drop the entry or the Opt", f.goPath)
-	case f.cplx:
-		c.fail("Defaults names %s, which is a map or a list of structs; those are read from a file only, so write its default in a file", f.goPath)
-	case f.list:
-		// A list's default is the comma-separated text the environment and a flag take, each
-		// element held to the element type's rules here, so the list fills as from the environment.
-		if strings.TrimSpace(text) != "" {
-			for i, p := range strings.Split(text, ",") {
-				if err := f.lf.dec(reflect.New(f.typ.Elem()).Elem(), strings.TrimSpace(p)); err != nil {
-					c.fail("the default of %s, %q, has element %d, %q, which is refused: %s", f.goPath, text, i, strings.TrimSpace(p), err)
-				}
-			}
-		}
-		f.def, f.hasDef = text, true
-		return
-	}
-	if err := f.lf.dec(reflect.New(f.elem).Elem(), text); err != nil {
-		if isTypeError(err) {
-			c.fail("the default of %s, %q, is not %s: %s", f.goPath, text, f.lf.noun, err)
-		}
-		c.fail("the default of %s, %q, is refused: %s", f.goPath, text, err)
-	}
-	f.def, f.hasDef = text, true
-}
-
-// normalise folds case and the separators together, for a near miss.
-func normalise(s string) string {
-	return strings.NewReplacer("_", "", "-", "", ".", "").Replace(strings.ToLower(s))
 }
 
 // nearest returns the candidate that differs from s in case, in _ and -, or by one edit.
@@ -418,6 +283,11 @@ func nearest(s string, candidates []string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// normalise folds case and the separators together, for a near miss.
+func normalise(s string) string {
+	return strings.NewReplacer("_", "", "-", "", ".", "").Replace(strings.ToLower(s))
 }
 
 func oneEdit(a, b string) bool {
@@ -441,16 +311,15 @@ func oneEdit(a, b string) bool {
 	return a[i:] == b[i+1:]
 }
 
-func article(word string) string {
-	if word == "Unique" {
-		return "a" // pronounced with a consonant
-	}
-	if strings.ContainsAny(word[:1], "AEIOU") {
-		return "an"
-	}
-	return "a"
-}
-
 // typeName writes a type as the application spells it: the core's presence types live in an
 // internal package and are exported as bites.Opt and bites.Null.
 func typeName(t reflect.Type) string { return strings.ReplaceAll(t.String(), "wire.", "bites.") }
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}

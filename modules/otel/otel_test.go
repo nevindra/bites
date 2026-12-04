@@ -45,7 +45,7 @@ type user struct{ ID int64 }
 
 // serve starts an app with the Tracing Observer and a recorder, and routes that note what the
 // handler sees and start a child span as a database call would.
-func serve(t *testing.T, tp trace.TracerProvider, opts ...func(*bites.Options)) (*bitetest.Server, *seen, *bytes.Buffer) {
+func serve(t *testing.T, tp trace.TracerProvider, opts ...func(*bites.Options)) (*bitetest.Client, *seen, *bytes.Buffer) {
 	t.Helper()
 	var log bytes.Buffer
 	var mu sync.Mutex
@@ -81,7 +81,7 @@ func serve(t *testing.T, tp trace.TracerProvider, opts ...func(*bites.Options)) 
 		return user{}, ctx.Err()
 	})
 	app.Public().Post("/echo", func(_ context.Context, in struct{ Body user }) (user, error) { return in.Body, nil })
-	return bitetest.Start(t, app), s, &log
+	return bitetest.New(t, app), s, &log
 }
 
 type lockedWriter struct {
@@ -303,7 +303,7 @@ func TestTheModuleImportsOnlyTheCoresExportedAPI(t *testing.T) {
 func TestAClientThatLeavesMidHandlerIsRecordedAsAbandonedAndNotAsAServerError(t *testing.T) {
 	rec, tp := recorder()
 	srv, seen, _ := serve(t, tp)
-	c := srv.Dial("203.0.113.9:1")
+	c := srv.Conn("203.0.113.9:1")
 	fmt.Fprint(c, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
 	for {
 		seen.mu.Lock()
@@ -332,7 +332,7 @@ func allocsPerRequest(t *testing.T, opts ...func(*bites.Options)) float64 {
 	app := bites.New(optionsOf(append([]func(*bites.Options){func(o *bites.Options) { o.Clock = bitetest.NewClock() }, func(o *bites.Options) { o.Logger = slog.New(slog.NewTextHandler(io.Discard, nil)) }}, opts...)...))
 
 	app.Public().Get("/users/{id}", func(_ context.Context, in userIn) (user, error) { return user{ID: in.ID}, nil })
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	r := bitetest.Request{Method: "GET", Target: "/users/7", Header: map[string][]string{"traceparent": {traceparent}}}
 	srv.Do(r)
 	return testing.AllocsPerRun(500, func() { srv.Do(r) })
@@ -403,7 +403,7 @@ func TestARequestConfigSkipPassesOverGetsNoSpanAndTheNextRequestStillDoes(t *tes
 
 	app.Public().Get("/ping", func(context.Context, struct{}) (user, error) { return user{}, nil })
 	app.Public().Get("/users/{id}", func(_ context.Context, in userIn) (user, error) { return user{ID: in.ID}, nil })
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/ping"}); r.Status != 200 {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}

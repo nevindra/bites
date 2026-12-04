@@ -82,7 +82,7 @@ func (r Route[In]) parts(in *In) (string, url.Values, error) {
 		return "", nil, &LinkError{Reason: "the Route is the zero value: use the Route a route method returned (router.Get and the others), and assign it before a handler runs"}
 	}
 	if r.p.in == nil {
-		return "", nil, r.p.fail("", "the route is not compiled yet: the app's Check compiles every route (ListenAndServe, Serve and bitetest.Start call it), so build a URL from a handler, or after app.Check()")
+		return "", nil, r.p.fail("", "the route is not compiled yet: the app's Check compiles every route (ListenAndServe, Serve and bitetest.New call it), so build a URL from a handler, or after app.Check()")
 	}
 	return r.p.build(unsafe.Pointer(in))
 }

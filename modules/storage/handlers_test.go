@@ -148,11 +148,11 @@ func fileApp(store storage.Store) func(a *bites.App) {
 	}
 }
 
-func start(t *testing.T, setup func(*bites.App)) *bitetest.Server {
+func start(t *testing.T, setup func(*bites.App)) *bitetest.Client {
 	t.Helper()
 	app := bites.New()
 	setup(app)
-	return bitetest.Start(t, app)
+	return bitetest.New(t, app)
 }
 
 func TestAHandlerServesAStoredObjectWithRangesAndValidators(t *testing.T) {
@@ -244,7 +244,7 @@ func TestALocalDiskServesAndTakesFilesThroughSignedURLsOfRoutesTheApplicationReg
 		_, err := l.Put(ctx, in.Key, in.Body, storage.PutOptions{Size: in.Size})
 		return bites.NoContent{}, err
 	}, bites.SignedBy(signer), bites.MaxBody(smallMax))
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 
 	put, err := l.PresignPut(context.Background(), "in/new file.txt", storage.PutURL{Size: 5})
 	if err != nil {

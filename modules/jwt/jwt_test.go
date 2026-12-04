@@ -455,20 +455,20 @@ type meInput struct {
 	Claims claims
 }
 
-func meApp(t *testing.T, ks jwt.KeySource, c *clk) *bitetest.Server {
+func meApp(t *testing.T, ks jwt.KeySource, c *clk) *bitetest.Client {
 	t.Helper()
 	app := bites.New(bites.Options{Clock: c, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 
 	v := jwt.New[claims](jwt.Config{Keys: ks, Clock: servehook.Clock(app).(bites.Clock)})
 	app.Provide(bites.BearerAuth(v.Verify))
 	app.Public().Get("/me", func(_ context.Context, in meInput) (claims, error) { return in.Claims, nil })
-	return bitetest.Start(t, app)
+	return bitetest.New(t, app)
 }
 
 func TestThroughTheFrameworkAGoodTokenIs200AnExpiredOneIs401AndAFailingSourceIs500(t *testing.T) {
 	c := clockAt(base)
 	srv := meApp(t, jwt.Keys(jwt.HS256("", secret)), c)
-	get := func(tok string) bitetest.Response {
+	get := func(tok string) *bitetest.Response {
 		return srv.Do(bitetest.Request{Method: "GET", Target: "/me", Header: map[string][]string{"Authorization": {"Bearer " + tok}}})
 	}
 	r := get(hsToken(secret, hs(""), good(map[string]any{"http://example.com/is_root": true})))

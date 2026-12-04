@@ -37,7 +37,7 @@ End is given an [`Outcome`](../reference/observability.md#outcome): the route pa
 
 - `Options.Observers` takes every Observer at once. Start runs in the order given and End in reverse, so the first one wraps the others. Each End gets the context its own Start returned, which is where a tracer keeps its span.
 - A panic in Start is the request's panic: a 500, logged with its stack. A panic in End is logged and closes the connection, and the other Observers' End still run.
-- End runs on the connection's goroutine after the client has its answer: keep it short, and in a [test](./testing.md), call [`srv.WaitEnded()`](../reference/bitetest.md#bitetestserverwaitended) before reading what it recorded, rather than reading it as soon as the request returns.
+- End runs on the connection's goroutine after the client has its answer: keep it short, and in a [test](./testing.md), call [`c.WaitEnded()`](../reference/bitetest.md#bitetestclientwaitended) before reading what it recorded, rather than reading it as soon as the request returns.
 - A request the engine refuses before it could parse its head, and the health probes, are not observed.
 
 An Observer that allocates nothing costs nothing: the typed JSON request stays at 2 allocations with any number of them ([ADR 0003](../adr/0003-the-trade-budget.md)).

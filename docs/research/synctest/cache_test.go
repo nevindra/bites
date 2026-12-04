@@ -104,12 +104,12 @@ func TestCacheTTLInAHandlerOfTheEngineInABubble(t *testing.T) {
 			v, err := c.Remember(ctx, "u", time.Minute, func(context.Context) (user, error) { return user{ID: time.Now().Unix()}, nil })
 			return v, err
 		})
-		srv := bitetest.Start(t, app)
-		a := bitetest.JSON[user](t, srv.Do(bitetest.Request{Method: "GET", Target: "/c"}))
+		srv := bitetest.New(t, app)
+		a := bitetest.JSON[user](srv.Do(bitetest.Request{Method: "GET", Target: "/c"}))
 		time.Sleep(30 * time.Second)
-		b := bitetest.JSON[user](t, srv.Do(bitetest.Request{Method: "GET", Target: "/c"}))
+		b := bitetest.JSON[user](srv.Do(bitetest.Request{Method: "GET", Target: "/c"}))
 		time.Sleep(31 * time.Second)
-		d := bitetest.JSON[user](t, srv.Do(bitetest.Request{Method: "GET", Target: "/c"}))
+		d := bitetest.JSON[user](srv.Do(bitetest.Request{Method: "GET", Target: "/c"}))
 		if a.ID != b.ID || d.ID == a.ID {
 			t.Fatalf("ids %d %d %d: want the first two equal and the third new", a.ID, b.ID, d.ID)
 		}

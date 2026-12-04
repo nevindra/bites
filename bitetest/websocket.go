@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -22,19 +23,19 @@ import (
 	"github.com/nevindra/bites/internal/ws"
 )
 
-// Kind is what a WebSocket Message is.
-type Kind uint8
+// FrameKind is what a WebSocket Frame is.
+type FrameKind uint8
 
-// The kinds of message a WebSocket client reads.
+// The kinds of frame a WebSocket client reads.
 const (
-	Text Kind = iota + 1
+	Text FrameKind = iota + 1
 	Binary
 	Ping
 	Pong
 	Close
 )
 
-func (k Kind) String() string {
+func (k FrameKind) String() string {
 	switch k {
 	case Text:
 		return "text"
@@ -50,51 +51,26 @@ func (k Kind) String() string {
 	return "kind(" + strconv.Itoa(int(k)) + ")"
 }
 
-// Message is one thing the server sent: a whole text or binary message (fragments are joined), a
-// ping or pong with its payload, or a Close with its status and reason.
-type Message struct {
-	// Kind is the kind of message: Text, Binary, Ping, Pong or Close.
-	Kind Kind
-	// Data is the payload of a text, binary, ping or pong message. For a Close it is the raw payload.
+// Frame is one thing the server sent: a whole text or binary message (fragments are joined), a
+// ping or pong with its payload, or a Close with its status and reason. WS.TryRead returns it;
+// the tests that read a message use Read, ReadText or ExpectClose instead.
+type Frame struct {
+	// Kind is the kind of frame: Text, Binary, Ping, Pong or Close.
+	Kind FrameKind
+	// Data is the payload of a text, binary, ping or pong frame. For a Close it is the raw payload.
 	Data []byte
 	// Code and Reason are the status and reason of a Close; Code is 1005 when the server sent none.
 	Code uint16
 	// Reason is the reason the server sent with a Close.
 	Reason string
-
-	app *bites.App // the app that sent it, whose codec JSON reads with
 }
 
 // Text is Data as a string.
-func (m Message) Text() string { return string(m.Data) }
-
-// JSON decodes Data into v, a pointer, as the app's clients read it: with the app's codec and
-// naming policy, an Opt, a Null and a tagged union included, and with the leniency and the
-// fallback of Response.JSON.
-func (m Message) JSON(v any) error { return decodeJSON(m.app, m.Data, v) }
-
-// WSRequest is the handshake to send. Host is "test"; the key, version and upgrade headers are
-// set by the client, and Header may add others ("Origin") or replace the Host.
-type WSRequest struct {
-	// Target is the path and query of the route.
-	Target string
-	// Header adds header fields, such as Origin, or replaces Host, which is "test". A name with
-	// several values is sent as that many lines, as for Request.Header.
-	Header map[string][]string
-	// Remote is the client address the server sees; "203.0.113.9:4000" if empty.
-	Remote string
-	// NoAutoPong stops the client answering the server's pings. By default it answers each with a
-	// pong of the same payload, as a browser does; a test of the missed-heartbeat close turns it off.
-	NoAutoPong bool
-	// Timeout is how long a read waits in real time for the server; when zero, five seconds or the
-	// wait WaitEnv sets. The
-	// server's own timeouts run on the App's clock and are moved with Clock.Advance, not by this.
-	Timeout time.Duration
-}
+func (m Frame) Text() string { return string(m.Data) }
 
 // WS is a WebSocket client over an in-memory connection, after a successful handshake. It reads
 // on its own goroutine from the moment it is dialled, so a server that writes never waits on the
-// test; a slow reader (ADR 0037) is tested with Server.Dial and frames written by hand instead.
+// test; a slow reader (ADR 0037) is tested with Client.Conn and frames written by hand instead.
 // Its methods may be called from the test's goroutine only, except Send*, Ping, Pong and
 // Close, which are safe to call concurrently.
 type WS struct {
@@ -103,45 +79,46 @@ type WS struct {
 	c        net.Conn
 	in       chan frame
 	timeout  time.Duration
-	autoPong bool
+	autoPong atomic.Bool
 
 	wmu sync.Mutex
 	// ended is the error that ended the connection, set once the reader has stopped.
 	ended error
 	// Response is the 101 the server answered.
-	Response Response
+	Response *Response
 }
 
 type frame struct {
-	m   Message
+	m   Frame
 	err error
 }
 
-// DialWS opens a WebSocket to r.Target and requires the 101; it fails the test with the answer
-// otherwise. Use TryDialWS to test a refused handshake.
-func (s *Server) DialWS(r WSRequest) *WS {
-	s.tb.Helper()
-	w, resp := s.TryDialWS(r)
+// Dial opens a WebSocket to target, a path and query, with the Client's cookies and header fields
+// (WithHeader gives an Origin or a credential), and requires the 101; it fails the test with the
+// answer otherwise. Use TryDial to test a refused handshake.
+//
+//	ws := c.Dial("/rooms/lobby/ws")
+func (c *Client) Dial(target string) *WS {
+	c.tb.Helper()
+	w, resp := c.TryDial(target)
 	if w == nil {
-		s.tb.Fatalf("bitetest: the handshake for %s answered %d %v %s", r.Target, resp.Status, resp.Header, resp.Body)
+		c.tb.Fatalf("bitetest: the handshake for %s answered %d %v %s", target, resp.Status, resp.Header, resp.Body)
 	}
 	return w
 }
 
-// TryDialWS sends the handshake and returns the client when the server answered 101, or a nil
-// client and the answer (a 400, 401, 403, 404, 405 or 426) when it did not.
-func (s *Server) TryDialWS(r WSRequest) (*WS, Response) {
-	s.tb.Helper()
-	remote := r.Remote
-	if remote == "" {
-		remote = "203.0.113.9:4000"
-	}
-	c := s.Dial(remote)
+// TryDial sends the handshake and returns the WebSocket when the server answered 101, or a nil
+// WebSocket and the answer (a 400, 401, 403, 404, 405 or 426) when it did not.
+func (c *Client) TryDial(target string) (*WS, *Response) {
+	c.tb.Helper()
+	r := Request{Method: "GET", Target: target}
+	r.Header = c.headers(r)
+	conn := c.Conn(remoteOf(r))
 	var keyRaw [16]byte
 	rand.Read(keyRaw[:])
 	key := base64.StdEncoding.EncodeToString(keyRaw[:])
 	var b bytes.Buffer
-	fmt.Fprintf(&b, "GET %s HTTP/1.1\r\n", r.Target)
+	fmt.Fprintf(&b, "GET %s HTTP/1.1\r\n", target)
 	has := map[string]bool{}
 	for k, vs := range r.Header {
 		has[strings.ToLower(k)] = true
@@ -153,21 +130,18 @@ func (s *Server) TryDialWS(r WSRequest) (*WS, Response) {
 		b.WriteString("Host: test\r\n")
 	}
 	fmt.Fprintf(&b, "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n", key)
-	if _, err := c.Write(b.Bytes()); err != nil {
-		s.tb.Fatalf("bitetest: writing the handshake: %v", err)
+	if _, err := conn.Write(b.Bytes()); err != nil {
+		c.tb.Fatalf("bitetest: writing the handshake: %v", err)
 	}
-	timeout := r.Timeout
-	if timeout == 0 {
-		timeout = wait(s.tb)
-	}
+	timeout := wait(c.tb)
 	type result struct {
-		resp Response
+		resp *Response
 		br   *bufio.Reader
 		err  error
 	}
 	ch := make(chan result, 1)
 	go func() {
-		br := bufio.NewReader(c)
+		br := bufio.NewReader(conn)
 		resp, err := readResponse(br, false)
 		ch <- result{resp, br, err}
 	}()
@@ -175,28 +149,40 @@ func (s *Server) TryDialWS(r WSRequest) (*WS, Response) {
 	select {
 	case res = <-ch:
 	case <-time.After(timeout):
-		c.Close()
-		s.tb.Fatalf("bitetest: no handshake answer in %v", timeout)
+		conn.Close()
+		c.tb.Fatalf("bitetest: no handshake answer in %v", timeout)
 	}
 	if res.err != nil {
-		c.Close()
-		s.tb.Fatalf("bitetest: reading the handshake answer: %v", s.explain(res.err))
+		conn.Close()
+		c.tb.Fatalf("bitetest: reading the handshake answer: %v", c.explain(res.err))
 	}
-	res.resp.app = s.app
+	res.resp.app, res.resp.tb, res.resp.req = c.srv.app, c.tb, "GET "+target
+	c.keep(r, res.resp)
 	if res.resp.Status != 101 {
-		c.Close()
+		conn.Close()
 		return nil, res.resp
 	}
 	want := string(ws.AppendAccept(nil, []byte(key)))
 	if got := res.resp.Get("Sec-WebSocket-Accept"); got != want {
-		c.Close()
-		s.tb.Fatalf("bitetest: Sec-WebSocket-Accept is %q, want %q", got, want)
+		conn.Close()
+		c.tb.Fatalf("bitetest: Sec-WebSocket-Accept is %q, want %q", got, want)
 	}
-	w := &WS{tb: s.tb, app: s.app, c: c, in: make(chan frame, 64), timeout: timeout, autoPong: !r.NoAutoPong, Response: res.resp}
-	s.tb.Cleanup(func() { c.Close() })
+	w := &WS{tb: c.tb, app: c.srv.app, c: conn, in: make(chan frame, 64), timeout: timeout, Response: res.resp}
+	w.autoPong.Store(true)
+	c.tb.Cleanup(func() { conn.Close() })
 	go w.read(res.br)
 	return w, res.resp
 }
+
+// NoAutoPong stops the client answering the server's pings. By default it answers each with a
+// pong of the same payload, as a browser does; a test of the missed-heartbeat close turns it off
+// right after Dial, before it moves the Clock.
+func (w *WS) NoAutoPong() { w.autoPong.Store(false) }
+
+// ReadTimeout sets how long a read waits in real time for the server, for this socket, instead of
+// the five seconds (or the wait WaitEnv sets) a read waits by default. The server's own timeouts
+// run on the App's clock and are moved with Clock.Advance, not by this.
+func (w *WS) ReadTimeout(d time.Duration) { w.timeout = d }
 
 var errTimeout = errors.New("bitetest: no message in time")
 
@@ -204,7 +190,7 @@ var errTimeout = errors.New("bitetest: no message in time")
 // is answered here before it is delivered.
 func (w *WS) read(br *bufio.Reader) {
 	var msg []byte
-	var kind Kind
+	var kind FrameKind
 	for {
 		fin, op, p, err := readFrame(br)
 		if err != nil {
@@ -221,16 +207,16 @@ func (w *WS) read(br *bufio.Reader) {
 		case ws.OpContinuation:
 			msg = append(msg, p...)
 		case ws.OpPing:
-			if w.autoPong {
+			if w.autoPong.Load() {
 				w.write(true, ws.OpPong, p)
 			}
-			w.in <- frame{m: Message{Kind: Ping, Data: p}}
+			w.in <- frame{m: Frame{Kind: Ping, Data: p}}
 			continue
 		case ws.OpPong:
-			w.in <- frame{m: Message{Kind: Pong, Data: p}}
+			w.in <- frame{m: Frame{Kind: Pong, Data: p}}
 			continue
 		case ws.OpClose:
-			m := Message{Kind: Close, Data: p, Code: 1005}
+			m := Frame{Kind: Close, Data: p, Code: 1005}
 			if len(p) >= 2 {
 				m.Code = binary.BigEndian.Uint16(p)
 				m.Reason = string(p[2:])
@@ -243,7 +229,7 @@ func (w *WS) read(br *bufio.Reader) {
 				w.in <- frame{err: errors.New("bitetest: the server sent a text message that is not UTF-8")}
 				return
 			}
-			w.in <- frame{m: Message{Kind: kind, Data: append([]byte(nil), msg...)}}
+			w.in <- frame{m: Frame{Kind: kind, Data: append([]byte(nil), msg...)}}
 		}
 	}
 }
@@ -298,11 +284,11 @@ func (w *WS) SendText(s string) { w.tb.Helper(); w.send(ws.OpText, []byte(s)) }
 // SendBinary sends p as one binary message.
 func (w *WS) SendBinary(p []byte) { w.tb.Helper(); w.send(ws.OpBinary, p) }
 
-// SendJSON sends v as one text message, written as the app writes JSON: with its naming policy
+// Send sends v as one text message, written as the app writes JSON: with its naming policy
 // and its codec, so the route's own message type, with no json tags, arrives under the wire
 // names the route reads ({"text":...} under SnakeCase, not {"Text":...}). A value the app's codec
 // cannot write fails the test with the reason; send hand-written JSON with SendText instead.
-func (w *WS) SendJSON(v any) {
+func (w *WS) Send(v any) {
 	w.tb.Helper()
 	b, err := testcodec.Encode(w.app, v)
 	if err != nil {
@@ -346,9 +332,9 @@ func (w *WS) Leave() { w.c.Close() }
 // (io.EOF when the server closed it) or a timeout error when nothing came in the real time given
 // (the WSRequest's Timeout when d is zero). After the connection ended every call returns the
 // same error.
-func (w *WS) TryRead(d time.Duration) (Message, error) {
+func (w *WS) TryRead(d time.Duration) (Frame, error) {
 	if w.ended != nil {
-		return Message{}, w.ended
+		return Frame{}, w.ended
 	}
 	if d == 0 {
 		d = w.timeout
@@ -357,61 +343,48 @@ func (w *WS) TryRead(d time.Duration) (Message, error) {
 	case f := <-w.in:
 		if f.err != nil {
 			w.ended = f.err
-			return Message{}, f.err
+			return Frame{}, f.err
 		}
-		f.m.app = w.app
 		return f.m, nil
 	case <-time.After(d):
-		return Message{}, errTimeout
+		return Frame{}, errTimeout
 	}
 }
 
-// Quiet fails the test if the server has sent this socket a data message or a Close that the test
-// has not read: every frame the server queued for it before Quiet was called is waited for, and
-// nothing else. It is how a test says that something did not arrive (a Topic's message for the
-// members of a private room, read by a socket of one who is not) without waiting a real interval.
-// It is Pending that fails when the list is not empty, so it waits exactly as Pending does, and
-// the failure names the first message that arrived; the messages it consumed are not left to
-// read. A message that a handler or a goroutine of the application has not queued yet when the
-// ping is read is not waited for: publish first, then call Quiet. It fails the test when the
-// connection ended, or the pong did not come within the WSRequest's Timeout.
-func (w *WS) Quiet() {
+// ExpectNothing fails the test if the server has sent this socket a data frame or a Close that the
+// test has not read: every frame the server queued for it before ExpectNothing was called is
+// waited for, and nothing else. It is how a test says that something did not arrive (a Topic's
+// message for the members of a private room, read by a socket of one who is not) without waiting
+// a real interval. It sends a ping with a payload of its own and reads up to the pong that answers
+// it, which the engine queues behind every frame already queued, so no real interval is spent; a
+// frame that arrives before it fails the test and is named, and the frames it consumed are not
+// left to read. A frame that a handler or a goroutine of the application has not queued yet when
+// the ping is read is not waited for: publish first, then call ExpectNothing. It fails the test
+// when the connection ended, or the pong did not come within the socket's read timeout.
+func (w *WS) ExpectNothing() {
 	w.tb.Helper()
-	got := w.pending("Quiet")
+	got := w.pending("ExpectNothing")
 	if len(got) == 0 {
 		return
 	}
 	m := got[0]
 	if m.Kind == Close {
-		w.tb.Fatalf("bitetest: Quiet: the server sent a Close (%d %q), want nothing", m.Code, m.Reason)
+		w.tb.Fatalf("bitetest: ExpectNothing: the server sent a Close (%d %q), want nothing", m.Code, m.Reason)
 	}
-	w.tb.Fatalf("bitetest: Quiet: the server sent a %s message, want nothing: %q", m.Kind, m.Data)
+	w.tb.Fatalf("bitetest: ExpectNothing: the server sent a %s frame, want nothing: %q", m.Kind, m.Data)
 }
 
-// Pending returns the text and binary messages the server queued for this socket before the call,
-// in the order they were sent, and removes them from what the test has still to read; nil when
-// there are none. It is for a test that checks what arrived without knowing how many messages to
-// read, such as the frames another socket's handler produced. It waits as Quiet does: it sends a
-// ping with a payload of its own and reads up to the pong that answers it, which the server
-// queues behind every frame already queued, so no real interval is spent. Pings, and pongs that
-// answer other pings, are skipped. If the server's Close is among them it is the last Message
-// returned, with Kind Close, and Pending does not wait for a pong, since a closed connection
-// answers nothing: a Close is a message the test asked about, and failing here would hide the
-// data before it. A message a handler or a goroutine of the application has not queued yet is
-// not waited for. It fails the test when the connection ended with no Close, or the pong did not
-// come within the WSRequest's Timeout.
-func (w *WS) Pending() []Message {
-	w.tb.Helper()
-	return w.pending("Pending")
-}
-
-func (w *WS) pending(caller string) []Message {
+// pending returns the text and binary frames the server queued for this socket before the call,
+// removing them from what the test has still to read. Pings, and pongs that answer other pings,
+// are skipped. If the server's Close is among them it is the last Frame returned, with Kind Close,
+// and pending does not wait for a pong, since a closed connection answers nothing.
+func (w *WS) pending(caller string) []Frame {
 	w.tb.Helper()
 	var tag [8]byte
 	rand.Read(tag[:])
 	mark := "bitetest-quiet-" + base64.RawURLEncoding.EncodeToString(tag[:])
 	w.send(ws.OpPing, []byte(mark))
-	var got []Message
+	var got []Frame
 	for {
 		m, err := w.TryRead(0)
 		if err != nil {
@@ -429,50 +402,58 @@ func (w *WS) pending(caller string) []Message {
 	}
 }
 
-// Read returns the next message, pings and pongs included, and fails the test if the connection
+// next returns the next frame, pings and pongs included, and fails the test if the connection
 // ended or nothing came in time.
-func (w *WS) Read() Message {
+func (w *WS) next() Frame {
 	w.tb.Helper()
 	m, err := w.TryRead(0)
 	if err != nil {
-		w.tb.Fatalf("bitetest: reading a message: %v", err)
+		w.tb.Fatalf("bitetest: reading a frame: %v", err)
 	}
 	return m
 }
 
-// ReadData returns the next text or binary message, skipping pings and pongs (a heartbeat that fell
+// data returns the next text or binary frame, skipping pings and pongs (a heartbeat that fell
 // due while the test moved the clock), and fails the test on anything else.
-func (w *WS) ReadData() Message {
+func (w *WS) data() Frame {
 	w.tb.Helper()
 	for {
-		m := w.Read()
+		m := w.next()
 		switch m.Kind {
 		case Text, Binary:
 			return m
 		case Ping, Pong:
 		default:
-			w.tb.Fatalf("bitetest: got a %s (%d %q), want a data message", m.Kind, m.Code, m.Reason)
+			w.tb.Fatalf("bitetest: got a %s (%d %q), want a data frame", m.Kind, m.Code, m.Reason)
 		}
 	}
 }
 
-// ReadText returns the next text message as a string (see ReadData).
+// ReadText returns the next text message as a string, skipping pings and pongs, and fails the
+// test on a binary frame, a Close or the end of the connection.
 func (w *WS) ReadText() string {
 	w.tb.Helper()
-	m := w.ReadData()
+	m := w.data()
 	if m.Kind != Text {
-		w.tb.Fatalf("bitetest: got a %s message, want text", m.Kind)
+		w.tb.Fatalf("bitetest: got a %s frame, want text", m.Kind)
 	}
 	return m.Text()
 }
 
-// ReadJSON decodes the next text message into v as Message.JSON does, with the app's codec (see ReadData).
-func (w *WS) ReadJSON(v any) {
-	w.tb.Helper()
-	m := w.ReadData()
-	if err := m.JSON(v); err != nil {
-		w.tb.Fatalf("bitetest: decoding %q: %v", m.Data, err)
+// Read decodes the next text message of ws as a T and returns it, skipping pings and pongs. It
+// reads as the app's clients do, with its codec and naming policy (an Opt, a Null and a tagged
+// union included), and with the leniency and the fallback of JSON. It fails the test when
+// the next frame is a Close, the connection ended, nothing came in time, or the message is not a T.
+//
+//	line := bitetest.Read[Line](ws)
+func Read[T any](ws *WS) T {
+	ws.tb.Helper()
+	m := ws.data()
+	var v T
+	if err := decodeJSON(ws.app, m.Data, &v); err != nil {
+		ws.tb.Fatalf("bitetest: decoding %q as %T: %v", m.Data, v, err)
 	}
+	return v
 }
 
 // ReadPing returns the payload of the next ping, skipping pongs, and fails the test on any
@@ -480,7 +461,7 @@ func (w *WS) ReadJSON(v any) {
 func (w *WS) ReadPing() string {
 	w.tb.Helper()
 	for {
-		m := w.Read()
+		m := w.next()
 		switch m.Kind {
 		case Ping:
 			return m.Text()
@@ -496,7 +477,7 @@ func (w *WS) ReadPing() string {
 func (w *WS) ReadClose() (code uint16, reason string) {
 	w.tb.Helper()
 	for {
-		m := w.Read()
+		m := w.next()
 		switch m.Kind {
 		case Close:
 			return m.Code, m.Reason

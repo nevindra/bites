@@ -98,12 +98,12 @@ func registerUpload(opts ...bites.RouteOption) func(*bites.App) {
 	}
 }
 
-func doRaw(t *testing.T, srv *bitetest.Server, raw string) bitetest.Response {
+func doRaw(t *testing.T, srv *bitetest.Client, raw string) *bitetest.Response {
 	t.Helper()
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	fmt.Fprint(c, raw)
-	return srv.Read(c, false)
+	return srv.ReadResponse(c, false)
 }
 
 func TestAnUploadIsReadPartByPartWithItsNamesTypesAndBytes(t *testing.T) {
@@ -121,11 +121,11 @@ func TestAnUploadIsReadPartByPartWithItsNamesTypesAndBytes(t *testing.T) {
 func TestAChunkedUploadIsReadTheSameAndTheConnectionServesTheNextRequest(t *testing.T) {
 	srv := start(t, registerUpload())
 	body := field("a", strings.Repeat("x", 10000)) + field("b", "tail") + closing()
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	for range 2 {
 		fmt.Fprint(c, upHead("POST", "/up", "Transfer-Encoding: chunked\r\n\r\n")+chunked(body, 777))
-		r := srv.Read(c, false)
+		r := srv.ReadResponse(c, false)
 		if r.Status != 200 || !strings.Contains(r.Text(), `"data":"tail"`) || strings.Count(r.Text(), "x") != 10000 {
 			t.Fatalf("%d %.200s", r.Status, r.Text())
 		}
@@ -135,7 +135,7 @@ func TestAChunkedUploadIsReadTheSameAndTheConnectionServesTheNextRequest(t *test
 func TestTwoUploadsPipelinedOnOneConnectionBothAnswerAfterTheEpilogueIsSkipped(t *testing.T) {
 	srv := start(t, registerUpload())
 	body := field("a", "1") + "--" + bnd + "--\r\nan epilogue that nobody reads"
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	fmt.Fprint(c, upRequest("/up", body)+upRequest("/up", field("b", "2")+closing()))
 	// bitetest.Read buffers, so a pipelined pair is read by hand.
@@ -264,12 +264,12 @@ func TestAKeptPartCannotReadTheNextRequestsBytes(t *testing.T) {
 			}
 		}, bites.MaxBody(1<<20))
 	})
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	fmt.Fprint(c, upRequest("/up", field("a", "FIRST-SECRET")+closing()))
-	srv.Read(c, false)
+	srv.ReadResponse(c, false)
 	fmt.Fprint(c, upRequest("/up", field("b", "SECOND-SECRET")+closing()))
-	srv.Read(c, false)
+	srv.ReadResponse(c, false)
 	if leaked != "" {
 		t.Fatalf("a part kept from the first request read %q in the second", leaked)
 	}
@@ -366,12 +366,12 @@ func TestAPartHeaderOverTheLimitIsRefusedWhetherItEndsOrNot(t *testing.T) {
 func TestABodyThatStopsInTheMiddleOfAPartIsA400AndTheConnectionCloses(t *testing.T) {
 	srv := start(t, registerUpload())
 	body := "--" + bnd + "\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhalf a val"
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	// The client declares more than it sends and closes its side.
 	fmt.Fprint(c, upHead("POST", "/up", "Content-Length: "+strconv.Itoa(len(body)+500)+"\r\n\r\n")+body)
 	c.(interface{ CloseWrite() error }).CloseWrite()
-	r := srv.Read(c, false)
+	r := srv.ReadResponse(c, false)
 	if r.Status != 400 || !strings.Contains(r.Text(), "request body ended early") {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
@@ -387,8 +387,8 @@ func TestAClientThatTricklesItsUploadIsA408WhenTheBodyTimeoutPasses(t *testing.T
 	app := bites.New(bites.Options{Clock: clk, Logger: quietLog()})
 
 	app.Public().Post("/up", collect, bites.MaxBody(1<<20), bites.BodyTimeout(10*time.Second))
-	srv := bitetest.Start(t, app)
-	c := srv.Dial("203.0.113.9:1")
+	srv := bitetest.New(t, app)
+	c := srv.Conn("203.0.113.9:1")
 	defer c.Close()
 	fmt.Fprint(c, upHead("POST", "/up", "Content-Length: 5000\r\n\r\n")+"--"+bnd+"\r\nContent-Disposition: form-data; na")
 	deadline := clk.Now().Add(10 * time.Second)
@@ -401,7 +401,7 @@ func TestAClientThatTricklesItsUploadIsA408WhenTheBodyTimeoutPasses(t *testing.T
 		}
 	}
 	clk.Advance(11 * time.Second)
-	r := srv.Read(c, false)
+	r := srv.ReadResponse(c, false)
 	if r.Status != 408 || !strings.Contains(r.Text(), "request body too slow") {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
@@ -431,10 +431,10 @@ func TestTheDefaultBodyTimeoutOfAnUploadRouteIsDerivedFromMaxBodyAndLogged(t *te
 
 func TestADeclaredLengthOverMaxBodyIsA413BeforeContinueAndAChunkedBodyOverItIsA413AsItArrives(t *testing.T) {
 	srv := start(t, func(a *bites.App) { a.Public().Post("/up", collect, bites.MaxBody(2000)) })
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	fmt.Fprint(c, upHead("POST", "/up", "Expect: 100-continue\r\nContent-Length: 3000\r\n\r\n"))
-	r := srv.Read(c, false)
+	r := srv.ReadResponse(c, false)
 	if r.Status != 413 {
 		t.Fatalf("declared 3000 with a limit of 2000: %d %s (a 100 Continue would have been read as status 100)", r.Status, r.Text())
 	}
@@ -447,15 +447,15 @@ func TestADeclaredLengthOverMaxBodyIsA413BeforeContinueAndAChunkedBodyOverItIsA4
 
 func TestContinueIsSentOnlyWhenTheHandlerFirstAsksForAPart(t *testing.T) {
 	srv := start(t, registerUpload())
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	body := field("a", "1") + closing()
 	fmt.Fprint(c, upHead("POST", "/up", "Expect: 100-continue\r\nContent-Length: "+strconv.Itoa(len(body))+"\r\n\r\n"))
-	if r := srv.Read(c, false); r.Status != 100 {
+	if r := srv.ReadResponse(c, false); r.Status != 100 {
 		t.Fatalf("first response %d, want 100", r.Status)
 	}
 	fmt.Fprint(c, body)
-	if r := srv.Read(c, false); r.Status != 200 {
+	if r := srv.ReadResponse(c, false); r.Status != 200 {
 		t.Fatalf("%d", r.Status)
 	}
 	// A request the Input refuses never invites the body.
@@ -466,10 +466,10 @@ func TestContinueIsSentOnlyWhenTheHandlerFirstAsksForAPart(t *testing.T) {
 	srv = start(t, func(a *bites.App) {
 		a.Public().Post("/up", func(context.Context, in) (struct{}, error) { return struct{}{}, nil }, bites.MaxBody(1<<20))
 	})
-	c2 := srv.Dial("203.0.113.9:4001")
+	c2 := srv.Conn("203.0.113.9:4001")
 	defer c2.Close()
 	fmt.Fprint(c2, upHead("POST", "/up?n=x", "Expect: 100-continue\r\nContent-Length: "+strconv.Itoa(len(body))+"\r\n\r\n"))
-	if r := srv.Read(c2, false); r.Status != 400 {
+	if r := srv.ReadResponse(c2, false); r.Status != 400 {
 		t.Fatalf("a bad query with Expect: %d, want the 400 and no 100", r.Status)
 	}
 }
@@ -533,10 +533,10 @@ func TestAHandlerThatReturnsBeforeTheLastPartAnswersAndTheConnectionCloses(t *te
 			return bites.Text{Body: "first=" + p.Name}, nil
 		}, bites.MaxBody(1<<20))
 	})
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	fmt.Fprint(c, upRequest("/up", field("a", "1")+field("b", "2")+closing()))
-	r := srv.Read(c, false)
+	r := srv.ReadResponse(c, false)
 	if r.Status != 200 || r.Text() != "first=a" || r.Get("connection") != "close" {
 		t.Fatalf("%d %q %v", r.Status, r.Text(), r.Header)
 	}
@@ -555,30 +555,30 @@ func TestAnUploadRouteBoundedByMaxInFlightAnswers503WithRetryAfterBeforeTheBody(
 	body := field("a", "1") + closing()
 	var conns []net.Conn
 	for i := range 2 {
-		c := srv.Dial("203.0.113.9:" + strconv.Itoa(5000+i))
+		c := srv.Conn("203.0.113.9:" + strconv.Itoa(5000+i))
 		conns = append(conns, c)
 		fmt.Fprint(c, upRequest("/up", body))
 		<-entered
 	}
-	c3 := srv.Dial("203.0.113.9:5002")
+	c3 := srv.Conn("203.0.113.9:5002")
 	defer c3.Close()
 	fmt.Fprint(c3, upHead("POST", "/up", "Expect: 100-continue\r\nContent-Length: "+strconv.Itoa(len(body))+"\r\n\r\n"))
-	r := srv.Read(c3, false)
+	r := srv.ReadResponse(c3, false)
 	if r.Status != 503 || r.Get("retry-after") != "5" || r.Get("connection") != "close" || r.Get("content-type") != "application/problem+json" {
 		t.Fatalf("%d %v %s", r.Status, r.Header, r.Text())
 	}
 	close(release)
 	for _, c := range conns {
-		if r := srv.Read(c, false); r.Status != 200 || r.Text() != "done" {
+		if r := srv.ReadResponse(c, false); r.Status != 200 || r.Text() != "done" {
 			t.Fatalf("%d %s", r.Status, r.Text())
 		}
 		c.Close()
 	}
 	// The slots are free again.
-	c4 := srv.Dial("203.0.113.9:5003")
+	c4 := srv.Conn("203.0.113.9:5003")
 	defer c4.Close()
 	fmt.Fprint(c4, upRequest("/up", body))
-	if r := srv.Read(c4, false); r.Status != 200 {
+	if r := srv.ReadResponse(c4, false); r.Status != 200 {
 		t.Fatalf("after the uploads finished: %d", r.Status)
 	}
 }
@@ -786,7 +786,7 @@ func collectEach(_ context.Context, in eachIn) (UpOut, error) {
 func TestNextPartGivesEveryPartInOrderAndAPartLeftUnreadIsSkipped(t *testing.T) {
 	srv := start(t, func(a *bites.App) { a.Public().Post("/up", collectEach, bites.MaxBody(1<<20)) })
 	body := field("title", "hello") + fileField("doc", "a.txt", "text/plain", strings.Repeat("d", 40000)) + field("tail", "end") + closing()
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	for _, chunk := range []bool{false, true} {
 		raw := upRequest("/up?skip=doc", body)
@@ -794,7 +794,7 @@ func TestNextPartGivesEveryPartInOrderAndAPartLeftUnreadIsSkipped(t *testing.T) 
 			raw = upHead("POST", "/up?skip=doc", "Transfer-Encoding: chunked\r\n\r\n") + chunked(body, 777)
 		}
 		fmt.Fprint(c, raw)
-		r := srv.Read(c, false)
+		r := srv.ReadResponse(c, false)
 		want := `{"tag":"","parts":[{"name":"title","file":"","type":"","data":"hello"},{"name":"doc","file":"","type":"","data":""},{"name":"tail","file":"","type":"","data":"end"}]}`
 		if r.Status != 200 || r.Text() != want || r.Get("connection") == "close" {
 			t.Fatalf("chunked %v: %d %v\n%s\nwant\n%s", chunk, r.Status, r.Header, r.Text(), want)

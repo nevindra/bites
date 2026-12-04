@@ -91,11 +91,11 @@ func TestAChargeSentAgainIsAnsweredOnce(t *testing.T) {
 	app := bites.New(bites.Options{Clock: clk})
 	app.Public() // a test of the key, not of who may call
 	app.Public().Post("/accounts/{account}/charges", charge, bites.Use(idempotency.New(idempotency.Options{})))
-	srv := bitetest.Start(t, app)
-	send := func() bitetest.Response {
-		return srv.Do(bitetest.Request{
+	c := bitetest.New(t, app).WithHeader("Idempotency-Key", "order-42")
+	send := func() *bitetest.Response {
+		return c.Do(bitetest.Request{
 			Method: "POST", Target: "/accounts/7/charges", Body: []byte(`{"cents":500}`),
-			Header: map[string][]string{"Content-Type": {"application/json"}, "Idempotency-Key": {"order-42"}},
+			Header: map[string][]string{"Content-Type": {"application/json"}},
 		})
 	}
 	first, again := send(), send()

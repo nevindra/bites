@@ -33,7 +33,7 @@ type signedRoutes struct {
 
 // signedApp serves GET and POST /files/{id} behind SignedURL(signer) on the clock the test moves,
 // and /open/{id} behind nothing; the Clock starts at 2026-01-01 00:00:00 UTC.
-func signedApp(t *testing.T, s *bites.Signer, extra ...func(*bites.App)) (*bitetest.Server, *bitetest.Clock, *signedRoutes) {
+func signedApp(t *testing.T, s *bites.Signer, extra ...func(*bites.App)) (*bitetest.Client, *bitetest.Clock, *signedRoutes) {
 	t.Helper()
 	clk := bitetest.NewClock()
 	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
@@ -45,7 +45,7 @@ func signedApp(t *testing.T, s *bites.Signer, extra ...func(*bites.App)) (*bitet
 	for _, f := range extra {
 		f(app)
 	}
-	return bitetest.Start(t, app), clk, rs
+	return bitetest.New(t, app), clk, rs
 }
 
 // keyOf is a fixed Key whose bytes are all b.
@@ -70,7 +70,7 @@ func mustSignURL[In any](t *testing.T, s *bites.Signer, r bites.Route[In], in In
 
 var signedAt = time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
 
-func doSigned(s *bitetest.Server, method, target string) bitetest.Response {
+func doSigned(s *bitetest.Client, method, target string) *bitetest.Response {
 	return s.Do(bitetest.Request{Method: method, Target: target})
 }
 
@@ -282,7 +282,7 @@ func TestSignedURLOnAWebSocketHandshakeChecksTheURLToo(t *testing.T) {
 	srv, _, _ := signedApp(t, sg, func(a *bites.App) {
 		a.Require(bites.SignedURL(sg)).WebSocket("/ws", wsOK)
 	})
-	if w, r := srv.TryDialWS(bitetest.WSRequest{Target: "/ws"}); w != nil || r.Status != 401 {
+	if w, r := srv.TryDial("/ws"); w != nil || r.Status != 401 {
 		t.Fatalf("an unsigned handshake: %v %d %s", w != nil, r.Status, r.Text())
 	}
 }
@@ -371,7 +371,7 @@ func TestTheDocumentStatesTheTwoParametersAsRequiredAnd401And403OnASignedRouteAn
 	app.Require(bites.AnyOf(bites.SignedURL(sg), bites.BearerToken(bites.NewSecret("tok")))).Get("/either/{id}", signedHandler)
 	app.Public().Get("/open/{id}", signedHandler)
 	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Files", Version: "1"})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	body := strings.ReplaceAll(srv.Do(bitetest.Request{Method: "GET", Target: "/openapi.json"}).Text(), " ", "")
 	i, j := strings.Index(body, `"/either/{id}"`), strings.Index(body, `"/files/{id}"`)
 	k := strings.Index(body, `"/open/{id}"`)

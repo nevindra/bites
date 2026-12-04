@@ -66,7 +66,7 @@ Each rule is held by the framework, by a test or by the start of the app; the me
 6. **A Registration refusal is an error of `app.Check`**, which serving calls first: every mistake at once, each naming the route, the field and the file and line, with what to change. `TestTheAppRegisters` runs Check, so `go test` shows them first.
 7. **Settings are fields of `Settings`**, read from `APP_<NAME>` or `-<name>`; a password, key or URL with a password is a `config.Secret`, printed as `[redacted]`. A misspelled variable stops the start.
 8. **Every value a handler receives is its own**: keep it, send it to a goroutine. Work that outlives the request takes `context.WithoutCancel(ctx)`, since the request's context ends with it.
-9. **A test is named as a sentence about behaviour** (`TestANoteWithAnEmptyTitleIsA400NamingTheField`), runs through `bitetest.Start` on `newApp`, and gets a transaction of its own from `testDB(t)`, rolled back at its end, so it calls `t.Parallel()`.
+9. **A test is named as a sentence about behaviour** (`TestANoteWithAnEmptyTitleIsA400NamingTheField`), runs through `bitetest.New` on `newApp`, and gets a transaction of its own from `testDB(t)`, rolled back at its end, so it calls `t.Parallel()`.
 
 ## Adding a resource
 

@@ -11,13 +11,19 @@ import (
 
 const csrfTok = "q1w2e3r4t5y6u7i8o9p0a1s2d3f4g5h6j7k8l9z0x1c"
 
-func csrfApp(t *testing.T, o bites.CSRFOptions) *bitetest.Server {
+func csrfApp(t *testing.T, o bites.CSRFOptions) *bitetest.Client {
 	t.Helper()
 	return start(t, func(app *bites.App) {
 		app.Use(bites.CSRF(o))
 		app.Public().Get("/users/{id}", getUser)
 		app.Public().Post("/transfer", func(context.Context, Empty) (struct{}, error) { return struct{}{}, nil })
 	})
+}
+
+// send is one request of a browser that is a script: no cookie from an earlier request, and none of the
+// Sec-Fetch-Site a page's own fetch sends, which exempts the request from the check these tests are about.
+func send(srv *bitetest.Client, r bitetest.Request) *bitetest.Response {
+	return srv.Fresh().WithHeader("Sec-Fetch-Site", "").Do(r)
 }
 
 var appOnly = bites.CSRFOptions{Origins: []string{"https://app.example.com"}}
@@ -44,7 +50,7 @@ func TestAStateChangingRequestFromAListedOriginOrTheSameOriginPasses(t *testing.
 		"no Origin, the token sent back":     transfer("Cookie", "__Host-session=abc; __Host-csrf="+csrfTok, "X-CSRF-Token", csrfTok),
 		"no cookie at all, so no credential": transfer("Cookie", "", "Origin", "https://evil.example"),
 	} {
-		if got := srv.Do(r); got.Status != 200 {
+		if got := send(srv, r); got.Status != 200 {
 			t.Errorf("%s: %d %s", name, got.Status, got.Text())
 		}
 	}
@@ -64,7 +70,7 @@ func TestAStateChangingRequestFromAnotherSiteIsA403(t *testing.T) {
 		"no Origin and a token not echoed":  transfer("Cookie", "__Host-csrf="+csrfTok),
 		"a header token with no cookie":     transfer("X-CSRF-Token", csrfTok),
 	} {
-		got := srv.Do(r)
+		got := send(srv, r)
 		if got.Status != 403 || got.Get("content-type") != "application/problem+json" {
 			t.Errorf("%s: %d %s", name, got.Status, got.Text())
 		}
@@ -73,7 +79,7 @@ func TestAStateChangingRequestFromAnotherSiteIsA403(t *testing.T) {
 
 func TestASafeRequestPassesAndGetsTheTokenCookieOnlyWhenItHasNone(t *testing.T) {
 	srv := csrfApp(t, appOnly)
-	r := srv.Do(bitetest.Request{Method: "GET", Target: "/users/7", Header: map[string][]string{"Origin": {"https://evil.example"}}})
+	r := send(srv, bitetest.Request{Method: "GET", Target: "/users/7", Header: map[string][]string{"Origin": {"https://evil.example"}}})
 	sc := r.Get("set-cookie")
 	if r.Status != 200 || !strings.HasPrefix(sc, "__Host-csrf=") || !strings.HasSuffix(sc, "; Path=/; SameSite=Strict; Secure") || strings.Contains(sc, "HttpOnly") {
 		t.Fatalf("%d %s", r.Status, sc)
@@ -82,36 +88,36 @@ func TestASafeRequestPassesAndGetsTheTokenCookieOnlyWhenItHasNone(t *testing.T) 
 	if len(token) != 43 {
 		t.Fatalf("token %q", token)
 	}
-	r = srv.Do(bitetest.Request{Method: "GET", Target: "/users/7", Header: map[string][]string{"Cookie": {"__Host-csrf=" + token}}})
+	r = send(srv, bitetest.Request{Method: "GET", Target: "/users/7", Header: map[string][]string{"Cookie": {"__Host-csrf=" + token}}})
 	if r.Get("set-cookie") != "" {
 		t.Fatalf("a token was given again: %v", r.Header)
 	}
-	if got := srv.Do(transfer("Cookie", "__Host-session=abc; __Host-csrf="+token, "X-CSRF-Token", token)); got.Status != 200 {
+	if got := send(srv, transfer("Cookie", "__Host-session=abc; __Host-csrf="+token, "X-CSRF-Token", token)); got.Status != 200 {
 		t.Fatalf("the token given does not pass: %d", got.Status)
 	}
 }
 
 func TestCSRFWithNotSecureNamesItsCookieWithoutAPrefix(t *testing.T) {
 	srv := csrfApp(t, bites.CSRFOptions{Origins: []string{"http://localhost:5173"}, NotSecure: true, Header: "X-XSRF"})
-	sc := srv.Do(req("GET", "/users/7")).Get("set-cookie")
+	sc := send(srv, req("GET", "/users/7")).Get("set-cookie")
 	if !strings.HasPrefix(sc, "csrf=") || strings.Contains(sc, "Secure") {
 		t.Fatalf("%s", sc)
 	}
-	if got := srv.Do(transfer("Cookie", "csrf="+csrfTok, "X-XSRF", csrfTok)); got.Status != 200 {
+	if got := send(srv, transfer("Cookie", "csrf="+csrfTok, "X-XSRF", csrfTok)); got.Status != 200 {
 		t.Fatalf("%d", got.Status)
 	}
-	if got := srv.Do(transfer("Origin", "http://localhost:5173")); got.Status != 200 {
+	if got := send(srv, transfer("Origin", "http://localhost:5173")); got.Status != 200 {
 		t.Fatalf("%d", got.Status)
 	}
 }
 
 func TestACrossSiteRequestCarryingCachedBasicCredentialsIsRefusedEvenWithNoCookie(t *testing.T) {
 	srv := csrfApp(t, appOnly)
-	r := srv.Do(transfer("Cookie", "", "Authorization", "Basic YWRhOnB3", "Origin", "https://evil.example"))
+	r := send(srv, transfer("Cookie", "", "Authorization", "Basic YWRhOnB3", "Origin", "https://evil.example"))
 	if r.Status != 403 {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
-	if r := srv.Do(transfer("Cookie", "", "Authorization", "Bearer abc", "Origin", "https://evil.example")); r.Status != 200 {
+	if r := send(srv, transfer("Cookie", "", "Authorization", "Bearer abc", "Origin", "https://evil.example")); r.Status != 200 {
 		t.Fatalf("a Bearer token, which no browser adds on its own, was refused: %d", r.Status)
 	}
 }
@@ -125,7 +131,7 @@ func TestACrossSiteFormWithNoCookieIsRefusedAsLoginCSRFAndAJSONOrSameSiteOneIsNo
 		"text/plain, as a no-cors fetch":    transfer("Cookie", "", "Content-Type", "Text/Plain;charset=utf-8", "Origin", "https://evil.example"),
 		"a form from an unlisted same site": transfer("Cookie", "", "Content-Type", form, "Sec-Fetch-Site", "same-site", "Origin", "https://blog.example.com"),
 	} {
-		got := srv.Do(r)
+		got := send(srv, r)
 		if got.Status != 403 || !strings.Contains(got.Text(), "login CSRF") {
 			t.Errorf("%s: %d %s", name, got.Status, got.Text())
 		}
@@ -137,7 +143,7 @@ func TestACrossSiteFormWithNoCookieIsRefusedAsLoginCSRFAndAJSONOrSameSiteOneIsNo
 		"JSON from another site, no cookie": transfer("Cookie", "", "Content-Type", "application/json", "Origin", "https://evil.example"),
 		"a form with a Bearer token":        transfer("Cookie", "", "Content-Type", form, "Authorization", "Bearer abc", "Origin", "https://evil.example"),
 	} {
-		if got := srv.Do(r); got.Status == 403 {
+		if got := send(srv, r); got.Status == 403 {
 			t.Errorf("%s was refused: %s", name, got.Text())
 		}
 	}
@@ -145,13 +151,13 @@ func TestACrossSiteFormWithNoCookieIsRefusedAsLoginCSRFAndAJSONOrSameSiteOneIsNo
 
 // ---- one list of origins for CSRF and WebSockets (ADR 0057, ADR 0046) ----
 
-func originsApp(t *testing.T, o bites.Options, register func(*bites.App)) *bitetest.Server {
+func originsApp(t *testing.T, o bites.Options, register func(*bites.App)) *bitetest.Client {
 	t.Helper()
 	o.Clock, o.Logger = bitetest.NewClock(), quietLog()
 	app := bites.New(o)
 
 	register(app)
-	return bitetest.Start(t, app)
+	return bitetest.New(t, app)
 }
 
 func wsAny(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
@@ -165,17 +171,17 @@ func TestACSRFWithNoOriginsTakesTheAppsListAndTheAppsWebSocketsUseTheSameOne(t *
 		app.Public().WebSocket("/live", wsAny)
 	})
 	for _, org := range []string{"https://app.example.com", "https://admin.example.com"} {
-		if got := srv.Do(transfer("Origin", org)); got.Status != 200 {
+		if got := send(srv, transfer("Origin", org)); got.Status != 200 {
 			t.Errorf("CSRF, Origin %s: %d %s", org, got.Status, got.Text())
 		}
 		if w := memWS(t, srv, "/live", "Origin: "+org); w.status != 101 {
 			t.Errorf("WebSocket, Origin %s: %d", org, w.status)
 		}
 	}
-	if got := srv.Do(transfer("Origin", "https://evil.example")); got.Status != 403 {
+	if got := send(srv, transfer("Origin", "https://evil.example")); got.Status != 403 {
 		t.Errorf("CSRF, an origin outside the list: %d", got.Status)
 	}
-	if w := handshake(t, srv.Dial("203.0.113.9:4000"), "/live", "Origin: https://evil.example"); w.status != 403 {
+	if w := handshake(t, srv.Conn("203.0.113.9:4000"), "/live", "Origin: https://evil.example"); w.status != 403 {
 		t.Errorf("WebSocket, an origin outside the list: %d", w.status)
 	}
 }
@@ -191,12 +197,12 @@ func TestACSRFWithNoOriginsOnAGroupOrARouteTakesTheAppsListToo(t *testing.T) {
 	for _, target := range []string{"/g/t", "/r"} {
 		r := transfer("Origin", "https://app.example.com")
 		r.Target = target
-		if got := srv.Do(r); got.Status != 200 {
+		if got := send(srv, r); got.Status != 200 {
 			t.Errorf("%s from the listed origin: %d", target, got.Status)
 		}
 		r = transfer("Origin", "https://evil.example")
 		r.Target = target
-		if got := srv.Do(r); got.Status != 403 {
+		if got := send(srv, r); got.Status != 403 {
 			t.Errorf("%s from another origin: %d", target, got.Status)
 		}
 	}
@@ -209,13 +215,13 @@ func TestACSRFThatListsOriginsOfItsOwnKeepsThemAndTheSocketsKeepTheAppsList(t *t
 		app.Public().WebSocket("/live", wsAny)
 		app.Public().Group("/c").WebSocket("/live", wsAny, bites.AllowOrigins("https://chat.example.com"))
 	})
-	if got := srv.Do(transfer("Origin", "https://chat.example.com")); got.Status != 403 {
+	if got := send(srv, transfer("Origin", "https://chat.example.com")); got.Status != 403 {
 		t.Errorf("CSRF with its own list: %d", got.Status)
 	}
 	if w := memWS(t, srv, "/live", "Origin: https://chat.example.com"); w.status != 101 {
 		t.Errorf("the socket keeps the whole list: %d", w.status)
 	}
-	if w := handshake(t, srv.Dial("203.0.113.9:4000"), "/c/live", "Origin: https://app.example.com"); w.status != 403 {
+	if w := handshake(t, srv.Conn("203.0.113.9:4000"), "/c/live", "Origin: https://app.example.com"); w.status != 403 {
 		t.Errorf("a group narrowed to the chat page: %d", w.status)
 	}
 }
@@ -227,7 +233,7 @@ func TestAnAppThatListsOriginsForCSRFAndForSocketsApartKeepsBothAsLongAsTheCSRFL
 		app.Public().Post("/transfer", func(context.Context, Empty) (struct{}, error) { return struct{}{}, nil })
 		app.Public().WebSocket("/live", wsAny)
 	})
-	if got := srv.Do(transfer("Origin", "https://app.example.com")); got.Status != 200 {
+	if got := send(srv, transfer("Origin", "https://app.example.com")); got.Status != 200 {
 		t.Errorf("CSRF: %d", got.Status)
 	}
 	if w := memWS(t, srv, "/live", "Origin: https://chat.example.com"); w.status != 101 {

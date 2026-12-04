@@ -192,20 +192,13 @@ func TestTheSecondEditorIsRefused(t *testing.T) {
 	app.Public() // a test of the answers, not of who may call
 	app.Public().Get("/rooms/{id}", rooms.Get)
 	app.Public().Put("/rooms/{id}", rooms.Update)
-	srv := bitetest.Start(t, app)
-	a := srv.Do(bitetest.Request{Method: "GET", Target: "/rooms/7"})
-	b := srv.Do(bitetest.Request{Method: "GET", Target: "/rooms/7"})
-	put := func(tag string) bitetest.Response {
-		return srv.Do(bitetest.Request{
-			Method: "PUT", Target: "/rooms/7", Body: []byte(`{"name":"lounge"}`),
-			Header: map[string][]string{"Content-Type": {"application/json"}, "If-Match": {tag}},
-		})
+	c := bitetest.New(t, app)
+	a := c.Get("/rooms/7")
+	b := c.Get("/rooms/7")
+	put := func(tag string) *bitetest.Response {
+		return c.WithHeader("If-Match", tag).Put("/rooms/7", map[string]string{"name": "lounge"})
 	}
-	if r := put(a.Get("ETag")); r.Status != 200 {
-		t.Fatalf("the first editor: %d", r.Status)
-	}
-	if r := put(b.Get("ETag")); r.Status != 412 {
-		t.Fatalf("the second editor read the old version and must be refused, got %d", r.Status)
-	}
+	put(a.Get("ETag")).Expect(200)                          // the first editor
+	put(b.Get("ETag")).Expect(412) // the second editor read the old version and must be refused
 }
 ```

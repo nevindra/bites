@@ -7,7 +7,7 @@
 //	clk := bitetest.NewClock()
 //	app := bites.New(bites.Options{Clock: clk})
 //	app.Public().Get("/users/{id}", users.Get)
-//	srv := bitetest.Start(t, app)
+//	srv := bitetest.New(t, app)
 //	resp := srv.Do(bitetest.Request{Method: "GET", Target: "/users/abc"})
 //
 // What it cannot simulate is the kernel: a reset connection, a partial write and a full socket
@@ -23,6 +23,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -67,9 +68,22 @@ func (c *Clock) Pending() int { return c.f.Pending() }
 // Next is the time of the earliest pending function, and false when none is pending.
 func (c *Clock) Next() (time.Time, bool) { return c.f.Next() }
 
-// Server is an App being served over memory.
-type Server struct {
-	tb   testing.TB
+// Key is a fixed key for a test's sessions, signer and sealer: the same 32 bytes on every call and
+// in every process, so a cookie or a signed link one test made is read by another App given
+// the same Key, and never the zero key bites refuses. It is a test's: bites keeps no secret in it, so
+// an application that gave it to a production App would sign with a key anyone can read.
+//
+//	sessions := bites.NewSessions[Login](app, bites.SessionOptions{Keys: []bites.Key{bitetest.Key()}})
+func Key() bites.Key {
+	var k bites.Key
+	for i := range k {
+		k[i] = byte(i*7 + 1)
+	}
+	return k
+}
+
+// server is an App being served over memory: what every Client of one New shares.
+type server struct {
 	app  *bites.App
 	ln   *memconn.Listener
 	done chan error
@@ -77,10 +91,10 @@ type Server struct {
 	stop *stopper
 }
 
-// stopper is what the cleanup Start registers holds of a Server: what Close stops, given up once it
+// stopper is what the cleanup New registers holds of a server: what Close stops, given up once it
 // is stopped. testing keeps a finished parallel test, with the cleanup functions it registered, until
 // its parent test ends (for a top-level test, until the binary's last parallel test has finished), so a
-// cleanup holding the Server kept the whole App reachable, its routes, codecs and OpenAPI document,
+// cleanup holding the server kept the whole App reachable, its routes, codecs and OpenAPI document,
 // long after the test that started it, so a package of many parallel tests that each start an App
 // held every one of them until its last test ended.
 type stopper struct {
@@ -103,46 +117,66 @@ func (st *stopper) close() {
 	logs.stop()
 }
 
-// Start runs the app's Check, serves app on an in-memory listener and stops it when the test ends.
-// The app's clock is the one its connections measure their deadlines on, so give the App a Clock
-// to control them. The app's server is built before Start returns: Check's mistakes fail the
-// test here, every one with its line, and a Shutdown called right after Start stops a server that
-// is serving.
+// New runs the app's Check, starts its Components, serves app on an in-memory listener and stops
+// it when the test ends, returning the Client a test sends requests with. Every method of the
+// Client fails t, with what it expected and what came, so a test reads as a list of sentences:
 //
-// An App that was not given a logger with bites.Options.Logger logs into tb.Log instead of to the
+//	c := bitetest.New(t, app)
+//	created := bitetest.JSON[Note](c.Post("/notes", NoteBody{Title: "milk"}).Expect(201))
+//	c.Post("/notes", NoteBody{}).ExpectInvalid("body.title")
+//
+// The app's clock is the one its connections measure their deadlines on, so give the App a Clock
+// to control them. Check's mistakes fail the test here, every one with its line, so a test that
+// only calls New proves the app registers. A Shutdown called right after New stops a server that is
+// serving.
+//
+// The Client keeps the cookies the app sets and sends them back, and sends Sec-Fetch-Site:
+// same-origin as a page's own fetch does, so a CSRF check is met as a browser meets it; remove the
+// field with WithHeader("Sec-Fetch-Site", "") to send the request of another site's page.
+//
+// An App that was not given a logger with bites.Options.Logger logs into t.Log instead of to the
 // process's default logger, so its start-up lines and handler errors show only when the test
-// fails or runs with -v. One that was given a logger keeps it. Nothing is logged into tb after
+// fails or runs with -v. One that was given a logger keeps it. Nothing is logged into t after
 // the server is closed.
-func Start(tb testing.TB, app *bites.App) *Server {
-	tb.Helper()
-	s := &Server{tb: tb, app: app, ln: memconn.Listen(clockOf(app)), done: make(chan error, 1)}
-	s.logs = newTestLog(tb)
+func New(t testing.TB, app *bites.App) *Client {
+	t.Helper()
+	s := &server{app: app, ln: memconn.Listen(clockOf(app)), done: make(chan error, 1)}
+	s.logs = newTestLog(t)
 	testlog.Set(app, slog.New(s.logs))
 	s.stop = &stopper{app: app, ln: s.ln, logs: s.logs}
-	// Not s.Close: the cleanup must not hold the Server, and through it the App (see stopper).
-	tb.Cleanup(s.stop.close)
-	serve, err := servehook.Start(app, s.ln) // the server is built now, so a Shutdown right after Start stops it
+	// Not Client.Close: the cleanup must not hold the Client, and through it the App (see stopper).
+	t.Cleanup(s.stop.close)
+	serve, err := servehook.Start(app, s.ln) // the server is built now, so a Shutdown right after New stops it
 	if err != nil {
-		tb.Fatalf("bitetest.Start: the app did not start: %v", err)
+		t.Fatalf("bitetest.New: the app did not start: %v", err)
 	}
 	go func() { s.done <- serve() }()
-	return s
+	return &Client{tb: t, srv: s, jar: &jar{}, hdr: defaultHeader()}
 }
 
-// Close stops the server and closes every connection. A second call, such as the cleanup's after
-// the test called it, does nothing.
-func (s *Server) Close() { s.stop.close() }
+// Close stops the server and closes every connection at once, without the drain Shutdown runs.
+// A second call, such as the cleanup's after the test called it, does nothing.
+func (c *Client) Close() { c.srv.stop.close() }
 
-// Shutdown drains the app within ctx as the end of the context given to bites.App.Serve does: it
-// fails readiness, waits Options.ShutdownDelay, stops accepting, waits for the requests in flight
-// and stops the Components in reverse (ADR 0029). It returns the drain's error.
-func (s *Server) Shutdown(ctx context.Context) error { return servehook.Shutdown(s.app, ctx) }
+// Shutdown drains the app as a SIGTERM does: it fails readiness, waits Options.ShutdownDelay on
+// the app's clock, stops accepting, waits for the requests in flight and stops the Components in
+// reverse (ADR 0029). It returns once the drain is over, and fails the test when the drain returns
+// an error or lasts longer than the real-time wait. A test of the requests served during
+// Options.ShutdownDelay calls it on its own goroutine and moves the Clock.
+func (c *Client) Shutdown() {
+	c.tb.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), wait(c.tb))
+	defer cancel()
+	if err := servehook.Shutdown(c.srv.app, ctx); err != nil {
+		c.tb.Errorf("bitetest: the shutdown ended with an error: %v", err)
+	}
+}
 
 // clockOf is the clock app measures its deadlines on.
 func clockOf(app *bites.App) bites.Clock { return servehook.Clock(app).(bites.Clock) }
 
 // WaitEnded returns once every request the server has received whole has ended, which is when
-// the End of its Observers has run (ADR 0051, ADR 0027). Do and Read return when the answer is
+// the End of its Observers has run (ADR 0051, ADR 0027). Do returns when the answer is
 // read, and the Observers' End runs after the last byte, so a test that looks at what an Observer
 // recorded (an access record, a counter) calls WaitEnded first. It does not sleep or poll: it
 // waits on the connections, and a connection reads its next request only after End. A request
@@ -151,30 +185,32 @@ func clockOf(app *bites.App) bites.Clock { return servehook.Clock(app).(bites.Cl
 // (End runs at the 101), not when the socket closes, and a request the client has only partly
 // sent is not waited for. If they do not settle in five real seconds (or the wait WaitEnv sets),
 // for a handler held on the fake Clock for example, the test fails.
-func (s *Server) WaitEnded() {
-	s.tb.Helper()
-	if d := wait(s.tb); !s.ln.Settled(d) {
-		s.tb.Fatal("bitetest: a request has not ended in " + waitText(d))
+func (c *Client) WaitEnded() {
+	c.tb.Helper()
+	if d := wait(c.tb); !c.srv.ln.Settled(d) {
+		c.tb.Fatal("bitetest: a request has not ended in " + waitText(d))
 	}
 }
 
-// Dial opens a connection to the server as the client at remote ("203.0.113.9:4000"), for a test
-// that writes its own bytes: a pipelined request, a client that leaves, a slow head.
-func (s *Server) Dial(remote string) net.Conn {
-	s.tb.Helper()
-	c, err := s.ln.Dial(memconn.Addr{Name: remote})
+// Conn opens a raw connection to the server as the client at remote ("203.0.113.9:4000"), for a
+// test that writes its own bytes: a pipelined request, a client that leaves, a slow head. Read an
+// answer from it with ReadResponse. It is the one door below Do; a request that a Request can
+// say is sent with Do.
+func (c *Client) Conn(remote string) net.Conn {
+	c.tb.Helper()
+	conn, err := c.srv.ln.Dial(memconn.Addr{Name: remote})
 	if err != nil {
-		s.tb.Fatalf("bitetest: %v", s.explain(err))
+		c.tb.Fatalf("bitetest: %v", c.explain(err))
 	}
-	return c
+	return conn
 }
 
 // explain adds to an error of a connection why a test most often meets it once the server has
-// stopped accepting: the app was shut down (Server.Shutdown, Server.Close or the test's end), and a
+// stopped accepting: the app was shut down (Client.Shutdown, Client.Close or the test's end), and a
 // shutdown with no Options.ShutdownDelay closes the listener at once, so a request after it is
 // refused or its connection closed unanswered.
-func (s *Server) explain(err error) error {
-	if !s.ln.Closed() {
+func (c *Client) explain(err error) error {
+	if !c.srv.ln.Closed() {
 		return err
 	}
 	return fmt.Errorf("%w: the app is not accepting connections, because a shutdown has stopped it; "+
@@ -182,22 +218,24 @@ func (s *Server) explain(err error) error {
 		"the listener open for the delay after the shutdown begins, and send them during it", err)
 }
 
-// Request is one request to send. Host is "test" and Content-Length is set from the body unless
-// Header gives them. A JSON body is given as a Go value in JSON, a form as the value of the route's
-// Form section in Form with its files in Files; Body is for the bytes themselves, such as JSON that
-// is deliberately broken or a body that is neither JSON nor a form. Give one of Body, JSON and
-// Form (with or without Files): a Request with two fails the test.
+// Request is one request to send with Client.Do, the primitive every other method of the Client is
+// built on. Host is "test" and Content-Length is set from the body unless Header gives them. A
+// JSON body is given as a Go value in JSON, a form as a Form or as the value of the route's Form
+// field in Form; Body is for the bytes themselves, such as JSON that is deliberately broken or a
+// body that is neither JSON nor a form. Give one of Body, JSON and Form: a Request with two fails
+// the test.
 type Request struct {
 	// Method is the HTTP method, such as GET.
 	Method string
 	// Target is the request path and query, such as /users/42?expand=true.
 	Target string
 	// Header holds the header fields to send, as Response.Header holds them: a name sent with
-	// several values is sent as that many lines. Host is "test" unless set here.
+	// several values is sent as that many lines. Host is "test" unless set here. A field the
+	// Client sends on every request (WithHeader) is not sent twice: this one wins.
 	Header map[string][]string
 	// Body is the request body as bytes; Content-Length is set from it unless Header sets it.
 	Body []byte
-	// JSON is the request body as a Go value, usually the value of the route's Body section, written
+	// JSON is the request body as a Go value, usually the value of the route's Body field, written
 	// as a client of the app writes it: with the app's own codec and naming policy (ADR 0074), so a
 	// struct with no json tags arrives under the wire names the route reads ({"customer_name":...}
 	// under SnakeCase), and a bites.Opt that is absent is left out. A map is written with its keys
@@ -207,46 +245,23 @@ type Request struct {
 	// fails the test with the reason, and so does a Body type of bites that is not a JSON value
 	// (a Raw, whose Value is what to give, an Upload).
 	JSON any
-	// Form is the request body as the value of the route's Form section, written as a client of
-	// the app writes the form: each text field under its wire name (the app's naming policy and the
-	// type's WireNames), a list as repeated fields, an Opt that is absent left out, and a value as
-	// Route.URL writes a query parameter. The body is written as the route reads it: as
-	// multipart/form-data when the type holds a file field, with the files of Files, and as
-	// application/x-www-form-urlencoded otherwise. A file field of the value is never sent, since a
-	// FormFile holds no content a test can give: give its content in Files. Content-Type is set
-	// unless Header gives one.
-	//
-	//	srv.Do(bitetest.Request{Method: "POST", Target: "/listings",
-	//		Form:  NewListing{}.Form, // or a value of the section's named type
-	//		Files: []bitetest.File{{Field: "cover", FileName: "c.png", Content: png}}})
+	// Form is the request body as a Form (its keys are the wire names, its files FileField values
+	// made with File) or as the value of the route's Form field, written as a client of the app
+	// writes the form: each text field under its wire name (the app's naming policy and the type's
+	// WireNames), a list as repeated fields, an Opt that is absent left out. The body is
+	// multipart/form-data when the Form holds a file, or the route's value has a file field, and
+	// application/x-www-form-urlencoded otherwise. A file field of a route's value is never sent,
+	// since it holds no content a test can give: send a Form with File values instead.
+	// Content-Type is set unless Header gives one.
 	Form any
-	// Files are the files of a multipart Form, sent after its text fields in the order given. With
-	// no Form they are the whole body, as multipart/form-data. A Files with a Form whose type has no
-	// file field, or a File whose Field is not one of its file fields, fails the test, naming them.
-	Files []File
 	// Remote is the client address the server sees; "203.0.113.9:4000" if empty.
 	Remote string
 	// Follow makes Client.Do follow redirects (301, 302, 303, 307, 308) as a browser does, up to
 	// ten, and answer the last response, with the ones it followed in its Redirects. A 301 or 302
 	// to a POST, and a 303, become a GET with no body; a 307 and a 308 keep the method and body.
-	// False answers the redirect itself, which is what a test of the redirect wants. Only a
-	// Client follows, since a redirect is followed with the cookies it set on the way: Follow on
-	// Server.Do or OpenEvents fails the test.
+	// False answers the redirect itself, which is what a test of the redirect wants. A redirect is
+	// followed with the cookies it set on the way.
 	Follow bool
-}
-
-// File is one file of a multipart form a Request sends (Request.Files).
-type File struct {
-	// Field is the form field the file is sent under, as a client names it: its wire name, such as
-	// "cover" for a field Cover under the default naming policy, as the location of a 400 names it.
-	Field string
-	// FileName is the file name sent with the file; "upload" when empty, since a file part needs one.
-	FileName string
-	// ContentType is the media type declared for the file; application/octet-stream when empty.
-	// bites checks the content, never this.
-	ContentType string
-	// Content is the file's bytes.
-	Content []byte
 }
 
 // Response is one response read back. Header names are lower-cased.
@@ -254,39 +269,116 @@ type Response struct {
 	// Status is the status code of the response.
 	Status int
 	// Header holds the header fields, with names lower-cased.
-	Header map[string][]string
+	Header bites.Header
 	// Body is the body bytes, with a chunked body decoded.
 	Body []byte
 	// Redirects are the redirect responses a Client followed to reach this one (Request.Follow),
 	// first to last, each with its Location; nil when none was followed.
-	Redirects []Response
+	Redirects []*Response
 
+	tb  testing.TB // the test that sent the request, which the Expect methods and JSON fail
 	app *bites.App // the app that answered, whose codec JSON reads with; nil for a Response built by hand
+	req string     // "GET /users/7", for a failure's words
 }
 
-// JSON decodes the body into v, a pointer, as a client of the app reads it: with the app's own
+// Expect fails the test unless the status is status, naming the request, the status it got and
+// the body. It returns r, so a check chains onto the next:
+//
+//	got := bitetest.JSON[User](c.Get("/users/7").Expect(200))
+func (r *Response) Expect(status int) *Response {
+	r.fail().Helper()
+	if r.Status != status {
+		r.fail().Fatalf("bitetest: %s answered %d, want %d\nheader: %v\nbody: %s", r.req, r.Status, status, r.Header, r.Body)
+	}
+	return r
+}
+
+// ExpectInvalid fails the test unless the answer is a 400 problem+json whose errors name every one
+// of locations, each as the wire location the field reads from ("body.title", "query.limit",
+// "path.id", "header.x-token"): the answer a client sees for an Input that does not hold. It
+// reads the errors' locations and does not match the text, so a reworded message does not break
+// it. Other locations in the answer are allowed; with none given it requires only the 400. It
+// returns r.
+//
+//	c.Post("/notes", NoteBody{}).ExpectInvalid("body.title")
+func (r *Response) ExpectInvalid(locations ...string) *Response {
+	r.fail().Helper()
+	if r.Status != 400 {
+		r.fail().Fatalf("bitetest: %s answered %d, want a 400 naming %s\nbody: %s", r.req, r.Status, quoteList(locations), r.Body)
+	}
+	if ct := r.Get("Content-Type"); !strings.HasPrefix(ct, "application/problem+json") {
+		r.fail().Fatalf("bitetest: %s answered 400 with Content-Type %q, want application/problem+json\nbody: %s", r.req, ct, r.Body)
+	}
+	var p struct {
+		Errors []struct {
+			Location string `json:"location"`
+		} `json:"errors"`
+	}
+	if err := json.Unmarshal(r.Body, &p); err != nil {
+		r.fail().Fatalf("bitetest: the 400 of %s is not problem+json: %v\nbody: %s", r.req, err, r.Body)
+	}
+	have := make([]string, len(p.Errors))
+	for i, e := range p.Errors {
+		have[i] = e.Location
+	}
+	for _, want := range locations {
+		if !slices.Contains(have, want) {
+			r.fail().Fatalf("bitetest: the 400 of %s names %s, want it to name %q\nbody: %s", r.req, quoteList(have), want, r.Body)
+		}
+	}
+	return r
+}
+
+// quoteList is names as `"a", "b"`, or "no location" for none.
+func quoteList(names []string) string {
+	if len(names) == 0 {
+		return "no location"
+	}
+	q := make([]string, len(names))
+	for i, n := range names {
+		q[i] = strconv.Quote(n)
+	}
+	return strings.Join(q, ", ")
+}
+
+// ExpectHeader fails the test unless the header field name, by any case, has value as its first
+// value; an empty value requires that the field is absent or empty. It returns r.
+func (r *Response) ExpectHeader(name, value string) *Response {
+	r.fail().Helper()
+	if got := r.Get(name); got != value {
+		r.fail().Fatalf("bitetest: %s answered with %s %q, want %q\nheader: %v", r.req, name, got, value, r.Header)
+	}
+	return r
+}
+
+// fail is the test a Response fails: the one that sent the request. A Response a test built by
+// hand has none, and fails nothing it can name, so it panics instead.
+func (r *Response) fail() testing.TB {
+	if r.tb == nil {
+		panic("bitetest: a Response a test built by hand has no test to fail: take it from a Client")
+	}
+	return r.tb
+}
+
+// JSON decodes the body of r as a T and returns it, failing the test with the status and the body
+// when it is not JSON of that shape. It reads as a client of the app reads: with the app's own
 // codec and naming policy (ADR 0074), so an answer fills the handler's own output type, a
 // bites.Opt, a bites.Null and a tagged union included ("created_at" fills CreatedAt under
 // SnakeCase, and a union's variant is chosen by its discriminator).
 //
-// An answer is not a request, so the read is lenient where a request is strict: a member v has no
+// An answer is not a request, so the read is lenient where a request is strict: a member T has no
 // field for is skipped, and a member the answer left out leaves its field zero, even one a
-// request would require. A member of the wrong type, or JSON that is not JSON, is an error. For a
-// type the app's codec has no plan for (a map[string]any, an any, a type with a channel field) the
-// body is read with encoding/json instead, matching a field name without case, underscores and
-// dashes. A Response a test built by hand, with no app behind it, is read that way too.
-func (r Response) JSON(v any) error { return decodeJSON(r.app, r.Body, v) }
-
-// JSON decodes the body of r as a T and returns it, failing the test with the status and the body
-// when it is not JSON of that shape. It decodes as Response.JSON does:
+// request would require. A member of the wrong type, or JSON that is not JSON, fails the test.
+// For a type the app's codec has no plan for (a map[string]any, an any, a type with a channel
+// field) the body is read with encoding/json instead, matching a field name without case,
+// underscores and dashes.
 //
-//	resp := srv.Do(bitetest.Request{Method: "GET", Target: "/users/7"})
-//	got := bitetest.JSON[User](t, resp)
-func JSON[T any](tb testing.TB, r Response) T {
-	tb.Helper()
+//	got := bitetest.JSON[User](c.Get("/users/7").Expect(200))
+func JSON[T any](r *Response) T {
+	r.fail().Helper()
 	var v T
-	if err := r.JSON(&v); err != nil {
-		tb.Fatalf("bitetest: decoding the %d answer as %T: %v\nbody: %s", r.Status, v, err, r.Body)
+	if err := decodeJSON(r.app, r.Body, &v); err != nil {
+		r.fail().Fatalf("bitetest: decoding the %d answer of %s as %T: %v\nbody: %s", r.Status, r.req, v, err, r.Body)
 	}
 	return v
 }
@@ -306,104 +398,107 @@ func decodeJSON(app *bites.App, b []byte, v any) error {
 }
 
 // Text is the body as a string.
-func (r Response) Text() string { return string(r.Body) }
+func (r *Response) Text() string { return string(r.Body) }
 
 // Get returns the first value of a header, by any case of its name.
-func (r Response) Get(name string) string {
+func (r *Response) Get(name string) string {
 	if v := r.Header[strings.ToLower(name)]; len(v) > 0 {
 		return v[0]
 	}
 	return ""
 }
 
-// Do sends r on a new connection, reads one response and closes the connection. A response that
-// does not arrive in five real seconds (or the wait WaitEnv sets) fails the test. The response is
-// read while the request is written, so an answer the app gives before it has read the whole body (a 413 for a body over
-// MaxBody, a 401 from a middleware) is returned as any other, though the app closed the connection
-// on the rest of the body.
-func (s *Server) Do(r Request) Response {
-	s.tb.Helper()
-	req := s.requestBytes(r)
-	c := s.Dial(remoteOf(r))
-	defer c.Close()
+// send writes one request on a new connection, reads one response and closes the connection. A
+// response that does not arrive in five real seconds (or the wait WaitEnv sets) fails the test. The
+// response is read while the request is written, so an answer the app gives before it has read the
+// whole body (a 413 for a body over MaxBody, a 401 from a middleware) is returned as any other,
+// though the app closed the connection on the rest of the body.
+func (c *Client) send(r Request) *Response {
+	c.tb.Helper()
+	req := c.requestBytes(r)
+	conn := c.Conn(remoteOf(r))
+	defer conn.Close()
 	written := make(chan error, 1)
 	go func() {
-		_, err := c.Write(req)
+		_, err := conn.Write(req)
 		written <- err
 	}()
-	resp, err := s.read(c, r.Method == "HEAD")
+	resp, err := c.read(conn, r.Method == "HEAD")
 	if err != nil {
 		select {
 		case werr := <-written:
 			if werr != nil {
-				s.tb.Fatalf("bitetest: writing the request: %v", werr)
+				c.tb.Fatalf("bitetest: writing the request: %v", werr)
 			}
 		default:
 		}
-		s.tb.Fatalf("bitetest: %v", s.explain(err))
+		c.tb.Fatalf("bitetest: %s %s: %v", r.Method, r.Target, c.explain(err))
 	}
+	resp.req = r.Method + " " + r.Target
 	return resp
 }
 
-// Read reads one response from c. head says the request was HEAD, so the body is not read.
-func (s *Server) Read(c net.Conn, head bool) Response {
-	s.tb.Helper()
-	r, err := s.read(c, head)
+// ReadResponse reads one response from conn, a connection from Conn. head says the request was
+// HEAD, so the body is not read.
+func (c *Client) ReadResponse(conn net.Conn, head bool) *Response {
+	c.tb.Helper()
+	r, err := c.read(conn, head)
 	if err != nil {
-		s.tb.Fatalf("bitetest: %v", s.explain(err))
+		c.tb.Fatalf("bitetest: %v", c.explain(err))
 	}
+	r.req = "the request"
 	return r
 }
 
-// read reads one response from c within the real-time wait (five seconds unless WaitEnv sets one).
-func (s *Server) read(c net.Conn, head bool) (Response, error) {
-	s.tb.Helper()
-	d := wait(s.tb)
+// read reads one response from conn within the real-time wait (five seconds unless WaitEnv sets one).
+func (c *Client) read(conn net.Conn, head bool) (*Response, error) {
+	c.tb.Helper()
+	d := wait(c.tb)
 	type result struct {
-		r   Response
+		r   *Response
 		err error
 	}
 	ch := make(chan result, 1)
 	go func() {
-		r, err := readResponse(bufio.NewReader(c), head)
+		r, err := readResponse(bufio.NewReader(conn), head)
 		ch <- result{r, err}
 	}()
 	select {
 	case res := <-ch:
 		if res.err != nil {
-			return Response{}, fmt.Errorf("reading the response: %w", res.err)
+			return nil, fmt.Errorf("reading the response: %w", res.err)
 		}
-		res.r.app = s.app
+		res.r.app, res.r.tb = c.srv.app, c.tb
 		return res.r, nil
 	case <-time.After(d):
-		return Response{}, errors.New("no response in " + waitText(d))
+		return nil, errors.New("no response in " + waitText(d))
 	}
 }
 
-func readResponse(br *bufio.Reader, head bool) (Response, error) {
+func readResponse(br *bufio.Reader, head bool) (*Response, error) {
 	r, err := readHead(br)
 	if err != nil {
-		return Response{}, err
+		return nil, err
 	}
 	return readBody(br, r, head)
 }
 
 // readHead reads a response's status line and header fields.
-func readHead(br *bufio.Reader) (Response, error) {
+func readHead(br *bufio.Reader) (*Response, error) {
 	line, err := br.ReadString('\n')
 	if err != nil {
-		return Response{}, err
+		return nil, err
 	}
 	f := strings.Fields(line)
 	if len(f) < 2 {
-		return Response{}, io.ErrUnexpectedEOF
+		return nil, io.ErrUnexpectedEOF
 	}
-	r := Response{Header: map[string][]string{}}
+	r := &Response{Header: bites.Header{}}
 	r.Status, _ = strconv.Atoi(f[1])
 	for {
 		l, err := br.ReadString('\n')
 		if err != nil {
-			return Response{}, err
+			return nil, err
 		}
 		l = strings.TrimRight(l, "\r\n")
 		if l == "" {
@@ -416,7 +511,7 @@ func readHead(br *bufio.Reader) (Response, error) {
 }
 
 // readBody reads the body of the response whose head is r. head says the request was HEAD.
-func readBody(br *bufio.Reader, r Response, head bool) (Response, error) {
+func readBody(br *bufio.Reader, r *Response, head bool) (*Response, error) {
 	hasBody := !head && r.Status >= 200 && r.Status != 204 && r.Status != 304
 	if te := r.Header["transfer-encoding"]; hasBody && len(te) > 0 && strings.EqualFold(te[0], "chunked") {
 		// A stream (ADR 0030): the chunks are joined; a connection cut before the terminating chunk
@@ -424,25 +519,25 @@ func readBody(br *bufio.Reader, r Response, head bool) (Response, error) {
 		for {
 			l, err := br.ReadString('\n')
 			if err != nil {
-				return Response{}, err
+				return nil, err
 			}
 			n, err := strconv.ParseInt(strings.TrimSpace(l), 16, 64)
 			if err != nil {
-				return Response{}, err
+				return nil, err
 			}
 			if n == 0 {
 				if _, err := br.ReadString('\n'); err != nil {
-					return Response{}, err
+					return nil, err
 				}
 				return r, nil
 			}
 			off := len(r.Body)
 			r.Body = append(r.Body, make([]byte, n)...)
 			if _, err := io.ReadFull(br, r.Body[off:]); err != nil {
-				return Response{}, err
+				return nil, err
 			}
 			if _, err := br.Discard(2); err != nil {
-				return Response{}, err
+				return nil, err
 			}
 		}
 	}
@@ -450,7 +545,7 @@ func readBody(br *bufio.Reader, r Response, head bool) (Response, error) {
 		// An HTTP/1.0 stream: the body ends when the connection does.
 		b, err := io.ReadAll(br)
 		if err != nil {
-			return Response{}, err
+			return nil, err
 		}
 		r.Body = b
 		return r, nil
@@ -459,7 +554,7 @@ func readBody(br *bufio.Reader, r Response, head bool) (Response, error) {
 		cl, _ := strconv.Atoi(n[0])
 		r.Body = make([]byte, cl)
 		if _, err := io.ReadFull(br, r.Body); err != nil {
-			return Response{}, err
+			return nil, err
 		}
 	}
 	return r, nil

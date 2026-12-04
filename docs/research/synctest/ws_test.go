@@ -16,7 +16,7 @@ type wsOut struct {
 	Text string `json:"text"`
 }
 
-func startEcho(t *testing.T) *bitetest.Server {
+func startEcho(t *testing.T) *bitetest.Client {
 	app := bites.New()
 	app.Public()
 	app.WebSocket("/rooms/{id}", func(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsOut, wsMsg], error) {
@@ -24,14 +24,14 @@ func startEcho(t *testing.T) *bitetest.Server {
 			OnMessage: func(_ context.Context, _ *bites.Socket[wsOut], m wsMsg) error { return s.Send(wsOut{Text: m.Text}) },
 		}, nil
 	})
-	return bitetest.Start(t, app)
+	return bitetest.New(t, app)
 }
 
 // time.Sleep replaces clk.Advance: the wheel's one timer is a time.AfterFunc made in the bubble.
 func TestWebSocketHeartbeatInABubble(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		srv := startEcho(t)
-		alive := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1"})
+		alive := srv.Dial("/rooms/1")
 		for range 5 {
 			time.Sleep(30 * time.Second)
 			alive.ReadPing()

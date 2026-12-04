@@ -18,7 +18,7 @@ var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 var requestID = regexp.MustCompile(`,"request_id":"[0-9a-f]+"`)
 
 // withoutID is the body with the request ID taken out, which differs for every request.
-func withoutID(r bitetest.Response) string { return requestID.ReplaceAllString(r.Text(), "") }
+func withoutID(r *bitetest.Response) string { return requestID.ReplaceAllString(r.Text(), "") }
 
 func testConfig() Config {
 	cfg, err := LoadConfig(func(string) string { return "" })
@@ -29,19 +29,29 @@ func testConfig() Config {
 }
 
 // start builds the app over a fake store and an in-memory broker.
-func start(t *testing.T) (*bitetest.Server, *fakeStore, *Hub) {
+func start(t *testing.T) (*bitetest.Client, *fakeStore, *Hub) {
 	t.Helper()
 	hub := NewHub(quiet, bitetest.NewBroker())
 	store := &fakeStore{}
-	return bitetest.Start(t, newApp(testConfig(), store, hub, quiet)), store, hub
+	return bitetest.New(t, newApp(testConfig(), store, hub, quiet)), store, hub
 }
 
 func auth(name string) map[string][]string {
 	return map[string][]string{"Authorization": {"Bearer toy-" + name}}
 }
 
+// dialAs opens the WebSocket at target as user.
+func dialAs(srv *bitetest.Client, target, user string) *bitetest.WS {
+	return srv.WithHeader("Authorization", "Bearer toy-"+user).Dial(target)
+}
+
+// tryDialAs is dialAs for a handshake the app may refuse.
+func tryDialAs(srv *bitetest.Client, target, user string) (*bitetest.WS, *bitetest.Response) {
+	return srv.WithHeader("Authorization", "Bearer toy-"+user).TryDial(target)
+}
+
 // post sends body as JSON as user.
-func post(srv *bitetest.Server, target, user string, body any) bitetest.Response {
+func post(srv *bitetest.Client, target, user string, body any) *bitetest.Response {
 	return srv.Do(bitetest.Request{Method: "POST", Target: target, Header: auth(user), JSON: body})
 }
 
@@ -59,7 +69,7 @@ func message(text string) any {
 	return in.Body
 }
 
-func get(srv *bitetest.Server, target string) bitetest.Response {
+func get(srv *bitetest.Client, target string) *bitetest.Response {
 	return srv.Do(bitetest.Request{Method: "GET", Target: target})
 }
 
@@ -75,9 +85,8 @@ func TestACreatedRoomAnswers201WithItsLocation(t *testing.T) {
 	if r.Status != 201 || r.Get("location") != "/rooms/1/messages" {
 		t.Fatalf("%d %v %s", r.Status, r.Header, r.Text())
 	}
-	var room Room
-	if err := r.JSON(&room); err != nil || room.ID != 1 || room.Name != "general" {
-		t.Fatalf("%v %+v", err, room)
+	if room := bitetest.JSON[Room](r); room.ID != 1 || room.Name != "general" {
+		t.Fatalf("%+v", room)
 	}
 }
 
@@ -131,13 +140,13 @@ func TestRoomsArePagedWithACursor(t *testing.T) {
 	for _, n := range []string{"alpha", "bravo", "charlie"} {
 		post(srv, "/rooms", "ada", room(n))
 	}
-	var page RoomPage
-	if r := get(srv, "/rooms?limit=2"); r.Status != 200 || r.JSON(&page) != nil || len(page.Items) != 2 || page.Next == nil || *page.Next != 2 {
-		t.Fatalf("%d %s", r.Status, r.Text())
+	r := get(srv, "/rooms?limit=2").Expect(200)
+	if page := bitetest.JSON[RoomPage](r); len(page.Items) != 2 || page.Next == nil || *page.Next != 2 {
+		t.Fatalf("%s", r.Text())
 	}
-	page = RoomPage{}
-	if r := get(srv, "/rooms?limit=2&after=2"); r.Status != 200 || r.JSON(&page) != nil || len(page.Items) != 1 || page.Next != nil {
-		t.Fatalf("%d %s", r.Status, r.Text())
+	r = get(srv, "/rooms?limit=2&after=2").Expect(200)
+	if page := bitetest.JSON[RoomPage](r); len(page.Items) != 1 || page.Next != nil {
+		t.Fatalf("%s", r.Text())
 	}
 	if r := get(srv, "/rooms?after=99"); r.Text() != `{"items":[]}` {
 		t.Fatalf("%s", r.Text())
@@ -162,8 +171,7 @@ func TestAMessageIsStoredWithItsAuthorFromTheToken(t *testing.T) {
 	srv, _, _ := start(t)
 	post(srv, "/rooms", "ada", room("general"))
 	r := post(srv, "/rooms/1/messages", "grace", message("hello"))
-	var m Message
-	if r.Status != 201 || r.JSON(&m) != nil || m.Author != "grace" || m.Text != "hello" || m.RoomID != 1 {
+	if m := bitetest.JSON[Message](r.Expect(201)); m.Author != "grace" || m.Text != "hello" || m.RoomID != 1 {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 }
@@ -202,13 +210,13 @@ func TestHistoryIsNewestFirstAndPaged(t *testing.T) {
 	for _, text := range []string{"one", "two", "three"} {
 		post(srv, "/rooms/1/messages", "ada", message(text))
 	}
-	var page MessagePage
-	if r := get(srv, "/rooms/1/messages?limit=2"); r.JSON(&page) != nil || len(page.Items) != 2 ||
+	r := get(srv, "/rooms/1/messages?limit=2")
+	if page := bitetest.JSON[MessagePage](r); len(page.Items) != 2 ||
 		page.Items[0].Text != "three" || page.Items[1].Text != "two" || page.Next == nil || *page.Next != 2 {
 		t.Fatalf("%s", r.Text())
 	}
-	page = MessagePage{}
-	if r := get(srv, "/rooms/1/messages?limit=2&before=2"); r.JSON(&page) != nil || len(page.Items) != 1 ||
+	r = get(srv, "/rooms/1/messages?limit=2&before=2")
+	if page := bitetest.JSON[MessagePage](r); len(page.Items) != 1 ||
 		page.Items[0].Text != "one" || page.Next != nil {
 		t.Fatalf("%s", r.Text())
 	}
@@ -219,27 +227,25 @@ func TestEverySocketInTheRoomHearsAMessageAndTheSenderToo(t *testing.T) {
 	srv, _, hub := start(t)
 	post(srv, "/rooms", "ada", room("general"))
 	post(srv, "/rooms", "ada", room("random"))
-	ada := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1/ws", Header: auth("ada")})
-	grace := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1/ws", Header: auth("grace")})
-	other := srv.DialWS(bitetest.WSRequest{Target: "/rooms/2/ws", Header: auth("linus")})
+	ada := dialAs(srv, "/rooms/1/ws", "ada")
+	grace := dialAs(srv, "/rooms/1/ws", "grace")
+	other := dialAs(srv, "/rooms/2/ws", "linus")
 
-	ada.SendJSON(Say{Text: "hello"}) // inserted by the socket, announced, delivered to both
+	ada.Send(Say{Text: "hello"}) // inserted by the socket, announced, delivered to both
 	for name, ws := range map[string]*bitetest.WS{"ada": ada, "grace": grace} {
-		var f Frame
-		ws.ReadJSON(&f)
+		f := bitetest.Read[Frame](ws)
 		if f.Kind != "message" || f.Message == nil || f.Message.Author != "ada" || f.Message.Text != "hello" || f.Message.RoomID != 1 {
 			t.Fatalf("%s got %+v", name, f)
 		}
 	}
 
 	post(srv, "/rooms/1/messages", "grace", message("from http")) // the HTTP route reaches the sockets too
-	var f Frame
-	grace.ReadJSON(&f)
+	f := bitetest.Read[Frame](grace)
 	if f.Message == nil || f.Message.Text != "from http" || f.Message.Author != "grace" {
 		t.Fatalf("%+v", f)
 	}
-	ada.ReadJSON(&f)
-	other.Quiet() // room 2 hears nothing of room 1
+	f = bitetest.Read[Frame](ada)
+	other.ExpectNothing() // room 2 hears nothing of room 1
 	if hub.Rooms() != 2 {
 		t.Fatalf("rooms with a topic: %d", hub.Rooms())
 	}
@@ -249,11 +255,10 @@ func TestAnInvalidSocketMessageIsAnErrorFrameAndTheSocketStaysOpen(t *testing.T)
 	needsRuleTags(t)
 	srv, store, _ := start(t)
 	post(srv, "/rooms", "ada", room("general"))
-	ws := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1/ws", Header: auth("ada")})
+	ws := dialAs(srv, "/rooms/1/ws", "ada")
 	for _, bad := range []string{`{"text":"   "}`, `not json`} {
 		ws.SendText(bad)
-		var f Frame
-		ws.ReadJSON(&f)
+		f := bitetest.Read[Frame](ws)
 		if f.Kind != "error" || f.Error == "" {
 			t.Fatalf("%q: %+v", bad, f)
 		}
@@ -261,9 +266,8 @@ func TestAnInvalidSocketMessageIsAnErrorFrameAndTheSocketStaysOpen(t *testing.T)
 	if len(store.msgs) != 0 {
 		t.Fatalf("stored %d", len(store.msgs))
 	}
-	ws.SendJSON(Say{Text: "fine"})
-	var f Frame
-	ws.ReadJSON(&f)
+	ws.Send(Say{Text: "fine"})
+	f := bitetest.Read[Frame](ws)
 	if f.Kind != "message" {
 		t.Fatalf("%+v", f)
 	}
@@ -273,13 +277,13 @@ func TestASocketForARoomThatDoesNotExistOrWithoutATokenIsRefusedBeforeTheUpgrade
 	needsRuleTags(t)
 	srv, _, _ := start(t)
 	post(srv, "/rooms", "ada", room("general"))
-	if _, r := srv.TryDialWS(bitetest.WSRequest{Target: "/rooms/9/ws", Header: auth("ada")}); r.Status != 404 {
+	if _, r := tryDialAs(srv, "/rooms/9/ws", "ada"); r.Status != 404 {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
-	if _, r := srv.TryDialWS(bitetest.WSRequest{Target: "/rooms/1/ws"}); r.Status != 401 {
+	if _, r := srv.TryDial("/rooms/1/ws"); r.Status != 401 {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
-	if _, r := srv.TryDialWS(bitetest.WSRequest{Target: "/rooms/1/ws", Header: auth("ada")}); r.Status == 401 || r.Status == 404 {
+	if _, r := tryDialAs(srv, "/rooms/1/ws", "ada"); r.Status == 401 || r.Status == 404 {
 		t.Fatalf("%d", r.Status)
 	}
 }
@@ -288,7 +292,7 @@ func TestADroppedSocketLeavesNoTopicBehindOnTheNextDelivery(t *testing.T) {
 	needsRuleTags(t)
 	srv, _, hub := start(t)
 	post(srv, "/rooms", "ada", room("general"))
-	ws := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1/ws", Header: auth("ada")})
+	ws := dialAs(srv, "/rooms/1/ws", "ada")
 	ws.Close(1000, "bye")
 	ws.ExpectClose(1000)
 	ws.ExpectEOF()
@@ -349,7 +353,7 @@ func TestBehindAProxyThatStripsAPrefixTheLocationAndTheDocumentsServersCarryTheP
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := bitetest.Start(t, newApp(cfg, &fakeStore{}, NewHub(quiet, bitetest.NewBroker()), quiet))
+	srv := bitetest.New(t, newApp(cfg, &fakeStore{}, NewHub(quiet, bitetest.NewBroker()), quiet))
 	if r := post(srv, "/rooms", "ada", room("general")); r.Status != 201 || r.Get("location") != "/chat/rooms/1/messages" {
 		t.Fatalf("%d %v", r.Status, r.Header)
 	}
@@ -366,7 +370,7 @@ func TestTheRateLimitAnswers429WhenTheBucketIsEmpty(t *testing.T) {
 	hub := NewHub(quiet, bitetest.NewBroker())
 	cfg := testConfig()
 	cfg.RateLimitPerMinute = 6 // a bucket of 1
-	srv := bitetest.Start(t, newApp(cfg, &fakeStore{}, hub, quiet))
+	srv := bitetest.New(t, newApp(cfg, &fakeStore{}, hub, quiet))
 	if r := get(srv, "/rooms"); r.Status != 200 {
 		t.Fatalf("%d", r.Status)
 	}
@@ -407,15 +411,14 @@ func TestAGapInTheBrokerTellsTheSocketsOfThatInstanceToReadTheHistoryAgain(t *te
 	needsRuleTags(t)
 	broker := bitetest.NewBroker()
 	hub := NewHub(quiet, broker)
-	srv := bitetest.Start(t, newApp(testConfig(), &fakeStore{}, hub, quiet))
+	srv := bitetest.New(t, newApp(testConfig(), &fakeStore{}, hub, quiet))
 	post(srv, "/rooms", "ada", room("general"))
-	ada := srv.DialWS(bitetest.WSRequest{Target: "/rooms/1/ws", Header: auth("ada")})
+	ada := dialAs(srv, "/rooms/1/ws", "ada")
 	for broker.Subscriptions("room.1") == 0 {
 		time.Sleep(time.Millisecond)
 	}
 	broker.Gap()
-	var f Frame
-	ada.ReadJSON(&f)
+	f := bitetest.Read[Frame](ada)
 	if f.Kind != "resync" || f.Message != nil {
 		t.Fatalf("%+v", f)
 	}
@@ -425,21 +428,20 @@ func TestAMessagePostedOnAnotherInstanceReachesThisInstancesSocketsOnce(t *testi
 	needsRuleTags(t)
 	broker := bitetest.NewBroker()
 	store := &fakeStore{}
-	here := bitetest.Start(t, newApp(testConfig(), store, NewHub(quiet, broker), quiet))
-	there := bitetest.Start(t, newApp(testConfig(), store, NewHub(quiet, broker.Peer()), quiet))
+	here := bitetest.New(t, newApp(testConfig(), store, NewHub(quiet, broker), quiet))
+	there := bitetest.New(t, newApp(testConfig(), store, NewHub(quiet, broker.Peer()), quiet))
 	post(here, "/rooms", "ada", room("general"))
-	ada := here.DialWS(bitetest.WSRequest{Target: "/rooms/1/ws", Header: auth("ada")})
+	ada := dialAs(here, "/rooms/1/ws", "ada")
 	for broker.Subscriptions("room.1") == 0 {
 		time.Sleep(time.Millisecond)
 	}
 	post(there, "/rooms/1/messages", "grace", message("from afar"))
 	post(there, "/rooms/1/messages", "grace", message("second"))
-	var f Frame
-	ada.ReadJSON(&f)
+	f := bitetest.Read[Frame](ada)
 	if f.Message == nil || f.Message.Text != "from afar" {
 		t.Fatalf("%+v", f)
 	}
-	ada.ReadJSON(&f)
+	f = bitetest.Read[Frame](ada)
 	if f.Message == nil || f.Message.Text != "second" {
 		t.Fatalf("%+v", f)
 	}
@@ -449,12 +451,12 @@ func TestAWatcherOfARoomGetsEachMessagePostedOnAnyInstanceAsAnEventAndAResyncAft
 	needsRuleTags(t)
 	broker := bitetest.NewBroker()
 	store := &fakeStore{}
-	here := bitetest.Start(t, newApp(testConfig(), store, NewHub(quiet, broker), quiet))
-	there := bitetest.Start(t, newApp(testConfig(), store, NewHub(quiet, broker.Peer()), quiet))
+	here := bitetest.New(t, newApp(testConfig(), store, NewHub(quiet, broker), quiet))
+	there := bitetest.New(t, newApp(testConfig(), store, NewHub(quiet, broker.Peer()), quiet))
 	post(here, "/rooms", "ada", room("general"))
-	ev := here.OpenEvents(bitetest.Request{Target: "/rooms/1/events"})
-	if first := ev.Next(); first.Comment != "open" {
-		t.Fatalf("the stream opened with %+v", first)
+	ev := here.Events("/rooms/1/events")
+	if first, err := ev.TryNext(0); err != nil || first.Comment != "open" {
+		t.Fatalf("the stream opened with %+v %v", first, err)
 	}
 	post(there, "/rooms/1/messages", "grace", message("from afar"))
 	var f Frame

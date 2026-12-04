@@ -175,15 +175,12 @@ func TestTheAppRegisters(t *testing.T) {
 }
 
 func TestGettingANote(t *testing.T) {
-	srv := bitetest.Start(t, newApp())
-	resp := srv.Do(bitetest.Request{Method: "GET", Target: "/notes/7"})
-	if resp.Status != 200 {
-		t.Fatalf("status %d: %s", resp.Status, resp.Text())
-	}
+	c := bitetest.New(t, newApp())
+	c.Get("/notes/7").Expect(200)
 }
 ```
 
-[`bitetest.Start`](../reference/bitetest.md#biteteststart) serves the app over memory, through the same engine a socket would reach, so the second test needs no port ([Testing](./testing.md), [ADR 0027](../adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)).
+[`bitetest.New`](../reference/bitetest.md#bitetestnew) serves the app over memory, through the same engine a socket would reach, so the second test needs no port ([Testing](./testing.md), [ADR 0027](../adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)).
 
 ## Where to go next
 

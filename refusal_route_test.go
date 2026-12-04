@@ -67,15 +67,15 @@ func TestEveryMistakeInARouteOrItsScopeIsRefusedAtRegistrationWithTheMessageWrit
 			_ = a.Check()
 			here()
 			r.Get("/late", ok[Empty])
-		}, "route GET /late registered at refusal_route_test.go:%d after Check, which has compiled every route already: add every route before Check, ListenAndServe, Serve or bitetest.Start", true},
+		}, "route GET /late registered at refusal_route_test.go:%d after Check, which has compiled every route already: add every route before Check, ListenAndServe, Serve or bitetest.New", true},
 		{"Use on a Router after Check", func(a *bites.App) {
 			r := a.Public().Group("/g")
 			_ = a.Check()
 			here()
 			r.Use(passthru)
-		}, `group "/g": Use is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.Start`, false},
+		}, `group "/g": Use is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.New`, false},
 		{"app Provide after Check", func(a *bites.App) { _ = a.Check(); here(); a.Provide(provA) },
-			"app: Provide is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.Start", false},
+			"app: Provide is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.New", false},
 		{"a second Provider of one type on one Router", func(a *bites.App) { r := a.Public(); r.Provide(provA); here(); r.Provide(provA) },
 			"router (made at refusal_route_test.go:%[1]d): Provide[PA]: this scope already has a Provider of PA (at refusal_route_test.go:%[1]d); a scope has one Provider for a type\n\tregistered at refusal_route_test.go:%[1]d", true},
 		{"MaxInFlight of zero", func(a *bites.App) {

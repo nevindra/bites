@@ -18,7 +18,7 @@ import (
 	"github.com/nevindra/bites/bitetest"
 )
 
-func get(t *testing.T, s *bitetest.Server, target string) bitetest.Response {
+func get(t *testing.T, s *bitetest.Client, target string) *bitetest.Response {
 	t.Helper()
 	return s.Do(bitetest.Request{Method: "GET", Target: target})
 }
@@ -201,7 +201,7 @@ func TestAPanicAfterTheFirstByteClosesTheConnectionWithNoTerminatingChunk(t *tes
 			}}, nil
 		})
 	})
-	c := s.Dial("203.0.113.9:4000")
+	c := s.Conn("203.0.113.9:4000")
 	c.Write([]byte("GET /s HTTP/1.1\r\nHost: x\r\n\r\n"))
 	b, _ := io.ReadAll(bufio.NewReader(c)) // reads to the close
 	got := string(b)
@@ -216,7 +216,7 @@ func TestAnHTTP10ClientGetsNoChunkingAndTheBodyEndsWithTheConnection(t *testing.
 			return bites.Events[string]{Run: func(_ context.Context, e bites.EventSender[string]) error { return e.Send("x") }}, nil
 		})
 	})
-	c := s.Dial("203.0.113.9:4000")
+	c := s.Conn("203.0.113.9:4000")
 	c.Write([]byte("GET /s HTTP/1.0\r\n\r\n"))
 	b, _ := io.ReadAll(c)
 	head, body, _ := strings.Cut(string(b), "\r\n\r\n")
@@ -239,7 +239,7 @@ func TestTheClientLeavingCancelsTheStreamFunctionsContext(t *testing.T) {
 			}}, nil
 		})
 	})
-	c := s.Dial("203.0.113.9:4000")
+	c := s.Conn("203.0.113.9:4000")
 	c.Write([]byte("GET /s HTTP/1.1\r\nHost: x\r\n\r\n"))
 	<-started
 	c.Close()
@@ -340,12 +340,12 @@ func TestAWriterUsedFromOtherGoroutinesWhileTheFunctionReturnsDoesNotRace(t *tes
 
 // ---- Shutdown (ADR 0029) ----
 
-func startApp(t *testing.T, register func(a *bites.App)) (*bitetest.Server, *bites.App) {
+func startApp(t *testing.T, register func(a *bites.App)) (*bitetest.Client, *bites.App) {
 	t.Helper()
 	app := bites.New()
 
 	register(app)
-	return bitetest.Start(t, app), app
+	return bitetest.New(t, app), app
 }
 
 func TestALiveEventStreamIsEndedWithErrServerClosedWhenShutdownStarts(t *testing.T) {
@@ -361,7 +361,7 @@ func TestALiveEventStreamIsEndedWithErrServerClosedWhenShutdownStarts(t *testing
 			}}, nil
 		})
 	})
-	c := s.Dial("203.0.113.9:4000")
+	c := s.Conn("203.0.113.9:4000")
 	c.Write([]byte("GET /feed HTTP/1.1\r\nHost: t\r\n\r\n"))
 	<-started
 	done := make(chan error, 1)
@@ -372,7 +372,7 @@ func TestALiveEventStreamIsEndedWithErrServerClosedWhenShutdownStarts(t *testing
 	if err := <-done; err != nil {
 		t.Fatalf("Shutdown returned %v: the stream was cut, so nothing was left", err)
 	}
-	rp := s.Read(c, false)
+	rp := s.ReadResponse(c, false)
 	if rp.Text() != "data: first\n\n" {
 		t.Fatalf("body %q: the event stream should end cleanly after its first event", rp.Text())
 	}
@@ -391,7 +391,7 @@ func TestALiveStreamThatIsNotAnEventsIsCutWithNoTerminatingChunkWhenShutdownStar
 			}}, nil
 		})
 	})
-	c := s.Dial("203.0.113.9:4000")
+	c := s.Conn("203.0.113.9:4000")
 	c.Write([]byte("GET /nd HTTP/1.1\r\nHost: t\r\n\r\n"))
 	<-started
 	if err := bites.ShutdownForTest(app, context.Background()); err != nil {
@@ -422,7 +422,7 @@ func TestAPlainStreamDrainsWhenShutdownStartsAndShutdownWaitsForIt(t *testing.T)
 			}}, nil
 		})
 	})
-	c := s.Dial("203.0.113.9:4000")
+	c := s.Conn("203.0.113.9:4000")
 	c.Write([]byte("GET /dl HTTP/1.1\r\nHost: t\r\n\r\n"))
 	<-started
 	done := make(chan error, 1)
@@ -436,7 +436,7 @@ func TestAPlainStreamDrainsWhenShutdownStartsAndShutdownWaitsForIt(t *testing.T)
 	if err := <-done; err != nil {
 		t.Fatalf("Shutdown returned %v", err)
 	}
-	if rp := s.Read(c, false); rp.Text() != "part one, part two" {
+	if rp := s.ReadResponse(c, false); rp.Text() != "part one, part two" {
 		t.Fatalf("body %q, want the whole download", rp.Text())
 	}
 }
@@ -665,7 +665,7 @@ func TestALiveEventsStreamIsEndedCleanlyWithErrServerClosedWhenShutdownStarts(t 
 			}}, nil
 		})
 	})
-	c := s.Dial("203.0.113.9:4000")
+	c := s.Conn("203.0.113.9:4000")
 	c.Write([]byte("GET /feed HTTP/1.1\r\nHost: t\r\n\r\n"))
 	<-started
 	done := make(chan error, 1)
@@ -676,7 +676,7 @@ func TestALiveEventsStreamIsEndedCleanlyWithErrServerClosedWhenShutdownStarts(t 
 	if err := <-done; err != nil {
 		t.Fatalf("Shutdown returned %v: the stream was cut, so nothing was left", err)
 	}
-	if rp := s.Read(c, false); rp.Text() != "data: {\"n\":1}\n\n" {
+	if rp := s.ReadResponse(c, false); rp.Text() != "data: {\"n\":1}\n\n" {
 		t.Fatalf("body %q: an Events should end cleanly after its first event", rp.Text())
 	}
 }
@@ -722,7 +722,7 @@ func doneRoute(taken, done *atomic.Int64, fn func(context.Context, *bites.Stream
 }
 
 // settled waits for every request to end and fails unless Done ran exactly once for each turn taken.
-func settled(t *testing.T, s *bitetest.Server, taken, done *atomic.Int64) {
+func settled(t *testing.T, s *bitetest.Client, taken, done *atomic.Int64) {
 	t.Helper()
 	s.WaitEnded()
 	if taken.Load() != done.Load() || done.Load() != 1 {
@@ -771,7 +771,7 @@ func TestADoneOfAStreamRunsOnceWhenTheClientLeavesMidStream(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}))
-	c := s.Dial("203.0.113.9:4000")
+	c := s.Conn("203.0.113.9:4000")
 	c.Write([]byte("GET /s HTTP/1.1\r\nHost: x\r\n\r\n"))
 	<-started
 	c.Close()
@@ -794,7 +794,7 @@ func TestADoneOfAStreamRunsOnceWhenAWriteFailsBecauseTheClientIsGone(t *testing.
 			}
 		}
 	}))
-	c := s.Dial("203.0.113.9:4000")
+	c := s.Conn("203.0.113.9:4000")
 	c.Write([]byte("GET /s HTTP/1.1\r\nHost: x\r\n\r\n"))
 	c.Close()
 	close(gone)
@@ -813,7 +813,7 @@ func TestADoneOfAStreamRunsOnceWhenItsFunctionReturnsAnErrorBeforeOrAfterTheFirs
 		t.Run(name, func(t *testing.T) {
 			var taken, done atomic.Int64
 			s := start(t, doneRoute(&taken, &done, fn))
-			s.Dial("203.0.113.9:4000").Write([]byte("GET /s HTTP/1.1\r\nHost: x\r\n\r\n")) // the cut stream is no response to read
+			s.Conn("203.0.113.9:4000").Write([]byte("GET /s HTTP/1.1\r\nHost: x\r\n\r\n")) // the cut stream is no response to read
 			settled(t, s, &taken, &done)
 		})
 	}
@@ -831,7 +831,7 @@ func TestADoneOfAStreamRunsOnceWhenItsFunctionPanicsBeforeOrAfterTheFirstByte(t 
 		t.Run(name, func(t *testing.T) {
 			var taken, done atomic.Int64
 			s := start(t, doneRoute(&taken, &done, fn))
-			s.Dial("203.0.113.9:4000").Write([]byte("GET /s HTTP/1.1\r\nHost: x\r\n\r\n")) // the cut stream is no response to read
+			s.Conn("203.0.113.9:4000").Write([]byte("GET /s HTTP/1.1\r\nHost: x\r\n\r\n")) // the cut stream is no response to read
 			settled(t, s, &taken, &done)
 		})
 	}
@@ -925,10 +925,10 @@ func TestAPanicInADoneIsRecoveredAndLoggedAndTheConnectionServesTheNextRequest(t
 			}}, nil
 		})
 	})
-	c := s.Dial("203.0.113.9:4000")
+	c := s.Conn("203.0.113.9:4000")
 	for range 2 {
 		c.Write([]byte("GET /s HTTP/1.1\r\nHost: x\r\n\r\n"))
-		if rp := s.Read(c, false); rp.Text() != "x" {
+		if rp := s.ReadResponse(c, false); rp.Text() != "x" {
 			t.Fatalf("body %q", rp.Text())
 		}
 	}
@@ -953,7 +953,7 @@ func TestADoneOfALiveStreamRunsOnceWhenShutdownCutsIt(t *testing.T) {
 			}}, nil
 		})
 	})
-	c := s.Dial("203.0.113.9:4000")
+	c := s.Conn("203.0.113.9:4000")
 	c.Write([]byte("GET /s HTTP/1.1\r\nHost: x\r\n\r\n"))
 	<-started
 	if err := bites.ShutdownForTest(app, context.Background()); err != nil {
@@ -978,7 +978,7 @@ func TestADoneOfAPlainStreamRunsOnceWhenShutdownDrainsIt(t *testing.T) {
 			}}, nil
 		})
 	})
-	c := s.Dial("203.0.113.9:4000")
+	c := s.Conn("203.0.113.9:4000")
 	c.Write([]byte("GET /s HTTP/1.1\r\nHost: x\r\n\r\n"))
 	<-started
 	shut := make(chan error, 1)

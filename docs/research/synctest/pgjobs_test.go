@@ -83,7 +83,7 @@ func TestPgjobsHeartbeatKeepsALeaseInABubble(t *testing.T) {
 			app := bites.New()
 			app.Public()
 			app.Service(q.Worker())
-			bitetest.Start(t, app)
+			bitetest.New(t, app)
 			if q == a {
 				<-started
 			}

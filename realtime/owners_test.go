@@ -94,7 +94,7 @@ func TestAnOwnerIsForgottenWhenItsLastSocketEndsWhetherByCloseByTheClientOrByAHa
 		})
 	})
 	w := memWS(t, srv, "/rooms/1")
-	if w2 := handshake(t, srv.Dial("203.0.113.9:4001"), "/refused/9"); w2.status != 403 {
+	if w2 := handshake(t, srv.Conn("203.0.113.9:4001"), "/refused/9"); w2.status != 403 {
 		t.Fatalf("%d", w2.status)
 	}
 	if owners.Len("9") != 0 {
@@ -108,7 +108,7 @@ func TestAnOwnerIsForgottenWhenItsLastSocketEndsWhetherByCloseByTheClientOrByAHa
 		t.Fatalf("closing a forgotten owner returned %d, %v", n, err)
 	}
 	w = memWS(t, srv, "/rooms/1")
-	srv.Dial("203.0.113.9:4002").Close() // an unrelated connection ends
+	srv.Conn("203.0.113.9:4002").Close() // an unrelated connection ends
 	w.c.Close()
 	waitFor(t, "the owner to be forgotten after the client dropped", func() bool { return owners.Len("1") == 0 })
 }
@@ -123,7 +123,7 @@ func TestAddingASocketUnderAnEmptyOwnerRefusesTheHandshakeAndNamesWhatToPass(t *
 			return bites.Inbox[wsMsg]{}, nil
 		})
 	})
-	w := handshake(t, srv2.Dial("203.0.113.9:4000"), "/x")
+	w := handshake(t, srv2.Conn("203.0.113.9:4000"), "/x")
 	if w.status != 500 || owners2.Len("") != 0 {
 		t.Fatalf("an empty owner answered %d, not a refusal", w.status)
 	}
@@ -226,7 +226,7 @@ func TestOnCloseOfAClosedOwnersSocketMayUseTheOwnersWithoutADeadlockAndConcurren
 
 // twoInstances makes two apps with their own SocketOwners over one bus, each with one open socket
 // of owner "1" and one of owner "2" on the route /rooms/{id}.
-func twoInstances(t *testing.T, bus *bitetest.Broker, oa, ob realtime.SocketOwnersOptions) (a, b *realtime.SocketOwners, sa, sb *bitetest.Server) {
+func twoInstances(t *testing.T, bus *bitetest.Broker, oa, ob realtime.SocketOwnersOptions) (a, b *realtime.SocketOwners, sa, sb *bitetest.Client) {
 	t.Helper()
 	a = realtime.NewSocketOwners("signout", bus, oa)
 	b = realtime.NewSocketOwners("signout", bus.Peer(), ob)

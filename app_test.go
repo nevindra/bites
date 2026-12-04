@@ -43,7 +43,7 @@ func getUser(_ context.Context, in GetUser) (User, error) {
 	return User{ID: in.ID, Name: "Ada", Expand: in.Expand.Or(false)}, nil
 }
 
-func start(t *testing.T, register func(app *bites.App)) *bitetest.Server {
+func start(t *testing.T, register func(app *bites.App)) *bitetest.Client {
 	t.Helper()
 	return startWith(t, register)
 }
@@ -75,13 +75,13 @@ func serveUnix(app *bites.App, path string, perm fs.FileMode, opts ...bites.List
 	return app.Serve(context.Background(), ln, opts...)
 }
 
-func startWith(t *testing.T, register func(app *bites.App), opts ...func(*bites.Options)) *bitetest.Server {
+func startWith(t *testing.T, register func(app *bites.App), opts ...func(*bites.Options)) *bitetest.Client {
 	t.Helper()
 	srv, _ := startLogged(t, register, opts...)
 	return srv
 }
 
-func startLogged(t *testing.T, register func(app *bites.App), opts ...func(*bites.Options)) (*bitetest.Server, *logBuf) {
+func startLogged(t *testing.T, register func(app *bites.App), opts ...func(*bites.Options)) (*bitetest.Client, *logBuf) {
 	t.Helper()
 	lb := &logBuf{}
 	o := bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(lb, nil))}
@@ -91,7 +91,7 @@ func startLogged(t *testing.T, register func(app *bites.App), opts ...func(*bite
 	app := bites.New(o)
 
 	register(app)
-	return bitetest.Start(t, app), lb
+	return bitetest.New(t, app), lb
 }
 
 func TestAPlainValueIsA200WithItsJSON(t *testing.T) {
@@ -362,7 +362,7 @@ func TestNowIsTheAppsClockInAProviderAHandlerAndAContextKeptAfterTheRequest(t *t
 		}
 		return bites.NoContent{}, nil
 	})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	clk.Advance(90 * time.Minute)
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/now"}); r.Status != 204 {
 		t.Fatalf("%d %s", r.Status, r.Text())

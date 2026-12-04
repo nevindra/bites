@@ -330,7 +330,7 @@ func TestATopicOnTheBrokerTellsItsSocketsToReloadAfterAGapAndDeliversAcrossInsta
 		app.Public().WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[frame]) (bites.Inbox[frame, struct{}], error) {
 			return bites.Inbox[frame, struct{}]{}, topics[i].Subscribe("1", s)
 		})
-		clients[i] = bitetest.Start(t, app).DialWS(bitetest.WSRequest{Target: "/ws"})
+		clients[i] = bitetest.New(t, app).Dial("/ws")
 	}
 	waitFor(t, "both sockets to join", func() bool { return topics[0].Len("1") == 1 && topics[1].Len("1") == 1 })
 	if err := topics[0].Publish("1", frame{Kind: "message", Text: "hi"}); err != nil {

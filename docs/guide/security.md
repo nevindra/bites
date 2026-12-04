@@ -556,16 +556,16 @@ fetch("/transfer", {
 })
 ```
 
-**A plain HTML form, with no script, passes by the browser's own headers.** The token is read only from the `X-CSRF-Token` header, never from a form field, and a form cannot set a header; it needs none, because every current browser sends `Origin` on a form's POST, and `Sec-Fetch-Site` as well. A request a test builds sends neither, so a test of a form route behind `CSRF` sends what the browser would, or it gets the 403 `the request has no Origin, and its CSRF token is missing or does not match`:
+**A plain HTML form, with no script, passes by the browser's own headers.** The token is read only from the `X-CSRF-Token` header, never from a form field, and a form cannot set a header; it needs none, because every current browser sends `Origin` on a form's POST, and `Sec-Fetch-Site` as well. The `bitetest` Client sends `Sec-Fetch-Site: same-origin` as a page's own fetch does, so a test of a form route behind `CSRF` is met as a browser's form is; a test of the refusal removes it or sends another site's, and gets the 403 `the request has no Origin, and its CSRF token is missing or does not match`:
 
 <!-- compiles: decls -->
 ```go
-func postEventForm(srv *bitetest.Server, session string) bitetest.Response {
-	return srv.Do(bitetest.Request{Method: "POST", Target: "/events", Body: []byte("name=Gala"), Header: map[string][]string{
-		"Content-Type":   {"application/x-www-form-urlencoded"},
-		"Sec-Fetch-Site": {"same-origin"},
-		"Cookie":         {"__Host-session=" + session},
-	}})
+func postEventForm(c *bitetest.Client, session string) *bitetest.Response {
+	return c.WithHeader("Cookie", "__Host-session="+session).PostForm("/events", bitetest.Form{"name": "Gala"})
+}
+
+func postEventFormFromAnotherSite(c *bitetest.Client, session string) *bitetest.Response {
+	return c.WithHeader("Sec-Fetch-Site", "cross-site").WithHeader("Cookie", "__Host-session="+session).PostForm("/events", bitetest.Form{"name": "Gala"}).Expect(403)
 }
 ```
 
@@ -611,16 +611,12 @@ func linkExpires(t *testing.T) {
 	signer := bites.NewSigner(bites.Key{7})
 	app := bites.New(bites.Options{Clock: clk})
 	file := app.Require(bites.SignedURL(signer)).Get("/files/{id}", serveFile)
-	srv := bitetest.Start(t, app)
+	c := bitetest.New(t, app)
 
 	u, _ := signer.SignURL(file, fileIn{ID: 7, Name: "a.pdf"}, clk.Now().Add(time.Hour))
-	if r := srv.Do(bitetest.Request{Method: "GET", Target: u}); r.Status != 200 {
-		t.Fatalf("a fresh link: %d", r.Status)
-	}
+	c.Get(u).Expect(200) // a fresh link
 	clk.Advance(time.Hour)
-	if r := srv.Do(bitetest.Request{Method: "GET", Target: u}); r.Status != 403 {
-		t.Fatalf("an expired link: %d", r.Status)
-	}
+	c.Get(u).Expect(403) // an expired link
 }
 ```
 

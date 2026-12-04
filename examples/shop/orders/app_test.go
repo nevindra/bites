@@ -32,14 +32,14 @@ func fakeCatalog(t *testing.T) *httptest.Server {
 	return srv
 }
 
-func start(t *testing.T) *bitetest.Server {
+func start(t *testing.T) *bitetest.Client {
 	t.Helper()
 	root, err := os.OpenRoot(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	cat := fakeCatalog(t)
-	return bitetest.Start(t, newApp(Config{CatalogURL: cat.URL, Invoices: root}))
+	return bitetest.New(t, newApp(Config{CatalogURL: cat.URL, Invoices: root}))
 }
 
 type problem struct {
@@ -63,13 +63,13 @@ func status(s Status) any {
 	return in.Body
 }
 
-func newOrder(t *testing.T, srv *bitetest.Server) Order {
+func newOrder(t *testing.T, srv *bitetest.Client) Order {
 	t.Helper()
 	r := srv.Do(bitetest.Request{Method: "POST", Target: "/orders", JSON: order("Ada", Item{ProductID: 1, Qty: 2})})
 	if r.Status != 201 {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
-	return bitetest.JSON[Order](t, r)
+	return bitetest.JSON[Order](r)
 }
 
 func TestCreatingAnOrderChecksEachProductWithCatalog(t *testing.T) {
@@ -85,7 +85,7 @@ func TestAProductCatalogDoesNotKnowIsRefusedNamingTheItem(t *testing.T) {
 	r := srv.Do(bitetest.Request{Method: "POST", Target: "/orders", JSON: order("Ada", Item{ProductID: 1, Qty: 2}, Item{ProductID: 42, Qty: 1})})
 	p := bitetest.JSON[struct {
 		Errors []struct{ Location, Message string }
-	}](t, r)
+	}](r)
 	if r.Status != 400 || len(p.Errors) != 1 || p.Errors[0].Location != "body.items[1].product_id" {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
@@ -103,7 +103,7 @@ func TestABadOrderBodyIsA400NamingEveryField(t *testing.T) {
 	needsRuleTags(t) // the Body's validate tags are read by wave 1A's JSON codec
 	srv := start(t)
 	r := srv.Do(bitetest.Request{Method: "POST", Target: "/orders", JSON: order("", Item{ProductID: 1, Qty: 0})})
-	p := bitetest.JSON[problem](t, r)
+	p := bitetest.JSON[problem](r)
 	var locs []string
 	for _, e := range p.Errors {
 		locs = append(locs, e.Location)
@@ -139,15 +139,14 @@ func TestAStatusThatIsNotOneOfTheValuesIsA400(t *testing.T) {
 func TestAStatusChangeReachesTheSocketsWatchingTheOrder(t *testing.T) {
 	srv := start(t)
 	newOrder(t, srv)
-	ws := srv.DialWS(bitetest.WSRequest{Target: "/orders/1/ws"})
-	other := srv.DialWS(bitetest.WSRequest{Target: "/orders/1/ws"})
+	ws := srv.Dial("/orders/1/ws")
+	other := srv.Dial("/orders/1/ws")
 
 	if r := srv.Do(bitetest.Request{Method: "PUT", Target: "/orders/1/status", JSON: status("paid")}); r.Status != 200 {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 	for _, c := range []*bitetest.WS{ws, other} {
-		var got StatusChange
-		c.ReadJSON(&got)
+		got := bitetest.Read[StatusChange](c)
 		if got.OrderID != 1 || got.Status != "paid" {
 			t.Fatalf("%+v", got)
 		}
@@ -158,7 +157,7 @@ func TestAStatusChangeReachesTheSocketsWatchingTheOrder(t *testing.T) {
 
 func TestWatchingAnOrderThatDoesNotExistIsRefusedBeforeTheUpgrade(t *testing.T) {
 	srv := start(t)
-	_, resp := srv.TryDialWS(bitetest.WSRequest{Target: "/orders/9/ws"})
+	_, resp := srv.TryDial("/orders/9/ws")
 	if resp.Status != 404 {
 		t.Fatalf("%d %s", resp.Status, resp.Text())
 	}
@@ -167,8 +166,8 @@ func TestWatchingAnOrderThatDoesNotExistIsRefusedBeforeTheUpgrade(t *testing.T) 
 func TestTheEventStreamSendsAStatusChange(t *testing.T) {
 	srv := start(t)
 	newOrder(t, srv)
-	events := srv.OpenEvents(bitetest.Request{Target: "/events"})
-	if c := events.Next(); c.Comment != "open" { // sent once the stream is subscribed
+	events := srv.Events("/events")
+	if c, err := events.TryNext(0); err != nil || c.Comment != "open" { // sent once the stream is subscribed
 		t.Fatalf("%+v", c)
 	}
 	srv.Do(bitetest.Request{Method: "PUT", Target: "/orders/1/status", JSON: status("shipped")})

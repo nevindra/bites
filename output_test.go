@@ -143,7 +143,7 @@ func TestACookieLoosensItsDefaultsOnlyWhenTheCodeSaysSo(t *testing.T) {
 			}}, nil
 		})
 	})
-	r := srv.Do(req("GET", "/c"))
+	r := srv.WithHeader("Host", "example.com").Do(req("GET", "/c"))
 	want := []string{
 		"a=1; Path=/; HttpOnly; Secure; SameSite=Lax",
 		"b=2; Path=/app; Domain=example.com; SameSite=Strict",
@@ -317,7 +317,7 @@ func TestAClientThatLeavesCancelsTheHandlersContextAndNothingIsLoggedAsAnError(t
 			return none{}, ctx.Err()
 		})
 	})
-	c := srv.Dial("203.0.113.9:1")
+	c := srv.Conn("203.0.113.9:1")
 	fmt.Fprint(c, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
 	<-started
 	c.Close()
@@ -527,7 +527,7 @@ var downloadCases = []struct{ name, want string }{
 }
 
 // oneDisposition fails unless the response carries exactly one Content-Disposition and it is want.
-func oneDisposition(t *testing.T, r bitetest.Response, want string) {
+func oneDisposition(t *testing.T, r *bitetest.Response, want string) {
 	t.Helper()
 	if vs := headerValues(r, "Content-Disposition"); len(vs) != 1 || vs[0] != want {
 		t.Errorf("Content-Disposition %q, want exactly one %q (status %d)", vs, want, r.Status)

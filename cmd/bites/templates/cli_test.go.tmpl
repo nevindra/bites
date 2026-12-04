@@ -125,7 +125,7 @@ func TestTheWebRoleRunsNoJobsServiceAndServeAndWorkDo(t *testing.T) {
 
 func TestTheWorkRoleAnswersTheHealthChecksAndServesNoRouteOfTheApp(t *testing.T) {
 	t.Parallel()
-	srv := bitetest.Start(t, newWorkerApp(Deps{}))
+	srv := bitetest.New(t, newWorkerApp(Deps{}))
 	for _, path := range []string{"/livez", "/readyz"} {
 		if r := srv.Do(bitetest.Request{Method: "GET", Target: path}); r.Status != 200 {
 			t.Errorf("%s: %d %s", path, r.Status, r.Text())

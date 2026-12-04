@@ -56,7 +56,7 @@ func authReq(h ...string) bitetest.Request {
 }
 
 // headerValues is every value of the header called name, by any case of the name.
-func headerValues(r bitetest.Response, name string) []string {
+func headerValues(r *bitetest.Response, name string) []string {
 	var out []string
 	for k, vs := range r.Header {
 		if strings.EqualFold(k, name) {
@@ -98,10 +98,10 @@ func TestAMalformedBearerTokenIsA400WithInvalidRequest(t *testing.T) {
 			t.Errorf("%q: %d %v", v, r.Status, r.Header)
 		}
 	}
-	c := srv.Dial("203.0.113.9:4000")
+	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	c.Write([]byte("GET /me HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + goodToken + "\r\nAuthorization: Bearer other\r\n\r\n"))
-	if r := srv.Read(c, false); r.Status != 400 {
+	if r := srv.ReadResponse(c, false); r.Status != 400 {
 		t.Fatalf("two Authorization headers: %d %s", r.Status, r.Text())
 	}
 }
@@ -255,7 +255,7 @@ func TestAnOptFieldOfAProvidedTypeIsAbsentWithNoCredentialAndFilledWithAGoodOne(
 		})
 		app.Public().Get("/feed", maybeWho)
 	})
-	feed := func(h ...string) bitetest.Response {
+	feed := func(h ...string) *bitetest.Response {
 		r := authReq(h...)
 		r.Target = "/feed"
 		return srv.Do(r)

@@ -74,7 +74,7 @@ func emails(us []User) string {
 }
 
 // readAllPages follows the cursors of one sort to the end.
-func readAllPages(t *testing.T, srv *bitetest.Server, sort string) []User {
+func readAllPages(t *testing.T, srv *bitetest.Client, sort string) []User {
 	t.Helper()
 	var out []User
 	target := "/users?limit=2&sort=" + sort
@@ -100,7 +100,7 @@ func TestASortedFeedPagesInTheOrderTheClientChoseAndTheUniqueColumnBreaksTies(t 
 	needsRuleTags(t)
 	t.Parallel()
 	db, _ := sortedFixture(t)
-	srv := bitetest.Start(t, sortApp(db))
+	srv := bitetest.New(t, sortApp(db))
 	for sort, want := range map[string]string{
 		"name":  "1a 3a 4a 2b 0c", // ana x3 in id order, then bo, then cara
 		"-name": "0c 2b 4a 3a 1a", // cara, bo, then ana x3 with the id descending too
@@ -120,7 +120,7 @@ func TestASortFromTheDefaultsIsUsedWhenNoneIsSentAndABadOneIsA400NamingQuerySort
 	needsRuleTags(t)
 	t.Parallel()
 	db, _ := sortedFixture(t)
-	srv := bitetest.Start(t, sortApp(db))
+	srv := bitetest.New(t, sortApp(db))
 	var got FeedPage[User]
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/users"}); r.Status != 200 || r.JSON(&got) != nil || emails(got.Items) != "0c 2b" {
 		t.Fatalf("no sort: %d %s; want the default -name, cara and bo first", r.Status, r.Text())
@@ -137,7 +137,7 @@ func TestACursorOfOneSortSentWithAnotherIsA400AndNeverAWrongPage(t *testing.T) {
 	needsRuleTags(t)
 	t.Parallel()
 	db, _ := sortedFixture(t)
-	srv := bitetest.Start(t, sortApp(db))
+	srv := bitetest.New(t, sortApp(db))
 	var got FeedPage[User]
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/users?sort=name"})
 	if r.Status != 200 || r.JSON(&got) != nil {
@@ -157,7 +157,7 @@ func TestASortedPageSortsByTheChosenColumnAndCountsTheTotal(t *testing.T) {
 	needsRuleTags(t)
 	t.Parallel()
 	db, _ := sortedFixture(t)
-	srv := bitetest.Start(t, sortApp(db))
+	srv := bitetest.New(t, sortApp(db))
 	var got OffsetPage[User]
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/paged?sort=-id&limit=2&offset=1"})
 	if r.Status != 200 || r.JSON(&got) != nil || emails(got.Items) != "3a 2b" || got.Total != 5 || got.Offset != 1 {

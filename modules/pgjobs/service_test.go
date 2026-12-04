@@ -363,7 +363,7 @@ func TestObserversSeeEachAttemptOutermostFirstWithTheTraceOfTheRequestThatEnqueu
 		_, err := k.Enqueue(ctx, w.pool, in.Body)
 		return bites.Created[mail]{Body: in.Body, Location: "/signup/1"}, err
 	})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	resp := srv.Do(bitetest.Request{Method: "POST", Target: "/signup", JSON: mail{To: "a@b"}, Header: map[string][]string{
 		"Traceparent": {"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"},
 	}})
@@ -423,7 +423,7 @@ func TestAnApplicationTestRunsTheJobsARequestEnqueuedWithWorkAndNoSleep(t *testi
 		}
 		return bites.Created[mail]{Body: in.Body, Location: "/signup/1"}, tx.Commit(ctx)
 	})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	srv.Do(bitetest.Request{Method: "POST", Target: "/signup", JSON: mail{To: "ada@example.com"}})
 	if n := work(t, jobs); n != 1 || strings.Join(sent, ",") != "ada@example.com" {
 		t.Fatalf("Work ran %d, sent %v", n, sent)

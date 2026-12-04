@@ -34,7 +34,7 @@ func TestChildSlowAnswer(t *testing.T) {
 		time.Sleep(300 * time.Millisecond)
 		return none{}, nil
 	})
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/slow"}); r.Status != 200 {
 		t.Fatalf("status %d", r.Status)
 	}

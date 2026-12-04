@@ -51,8 +51,8 @@ func unionApp() *bites.App {
 }
 
 func TestASocketReadsAndSendsATaggedUnionAndAnUnknownTagIsAnErrorThatNamesTheTags(t *testing.T) {
-	srv := bitetest.Start(t, unionApp())
-	w := srv.DialWS(bitetest.WSRequest{Target: "/ws"})
+	srv := bitetest.New(t, unionApp())
+	w := srv.Dial("/ws")
 	w.SendText(`{"type":"join","room":7}`)
 	if got := w.ReadText(); got != `{"type":"joined","room":7}` {
 		t.Fatalf("got %s", got)
@@ -177,8 +177,8 @@ func TestSendRefusesAServerOnlyVariantNamingItAndSendsNothing(t *testing.T) {
 			}}, nil
 		})
 	}, &logBuf{})
-	srv := bitetest.Start(t, app)
-	w := srv.DialWS(bitetest.WSRequest{Target: "/ws"})
+	srv := bitetest.New(t, app)
+	w := srv.Dial("/ws")
 	w.SendText(`{"type":"said","text":"hi","by":"x"}`)
 	if got := w.ReadText(); got != `{"type":"said","text":"after","by":""}` {
 		t.Fatalf("the first frame the client got is %s: the server-only variant must send nothing", got)
@@ -201,7 +201,7 @@ func TestAnAnswerHoldingAServerOnlyVariantIsA500WithTheReasonLoggedAndNothingSen
 			return out, nil
 		})
 	}, lb)
-	srv := bitetest.Start(t, app)
+	srv := bitetest.New(t, app)
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/relay"})
 	if r.Status != 500 || strings.Contains(r.Text(), "n1") {
 		t.Fatalf("answered %d %s", r.Status, r.Text())
