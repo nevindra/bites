@@ -10,7 +10,7 @@ The overhaul decided 2026-12-03 ([`readable/API.md`](research/api-redesign/reada
 
 The proof ([`readable-after/report.md`](research/readable-after/report.md), [`readable-study/report.md`](research/readable-study/report.md)): no guarded axis rose against `7f6480f`, and a fresh Sonnet agent wrote the six programs from `go doc` alone in 731 lines against 1,003 for the first study, with one compile error from a guessed name (`cache.Remember`) and one refusal that did not name its fix (now fixed), so the v0.1.0 target is not met yet. What is left of the overhaul:
 
-1. **Decide D4 and the rest of D3 to D10** of the study report (D1, D2 and D5 are fixed).
+1. **Decide the rest of D3 to D10** of the study report (D1, D2 and D5 are fixed; D4 is decided: no second spelling of `Cache.Remember`, see the report).
 2. **Rerun the study** against the fixed tree, with a fresh Sonnet and an Opus agent, from a `go mod tidy`-ed study module.
 
 Found while building and not yet fixed, each owned by the wave in brackets:

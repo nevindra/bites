@@ -141,5 +141,5 @@ Each has the evidence (the file and the line of the log, or what I ran) and a pr
 ## What to do next, in order
 
 1. Land D1 and D2 (in progress), then D3, D5 and D6, which are doc and message changes that need no decision except D5's choice between "a cursor is a position" and "a cursor is sealed".
-2. Decide D4 (a rule in the guides first, an ADR for a second spelling only if a rerun shows the guess again).
+2. Decide D4 (a rule in the guides first, an ADR for a second spelling only if a rerun shows the guess again). Decided by the maintainer on 2026-12-05: no package function `cache.Remember`, since principle 1 allows one spelling and one guess from one model is not the evidence an ADR needs; the method stays the one way, its comment now says how it is called (`1265c21`), and the rerun checks whether the guess comes back.
 3. Rerun the study against the fixed tree with a fresh Sonnet and the Opus agent the plan asked for, each starting at a different program, from a `go mod tidy`-ed module, with the binaries out of the repository; count by this report's method and compare with the table above. The target has two clauses and a rerun that shows zero compile errors from a guessed name and zero refusals not fixed from their message is the evidence to call v0.1.0's API readable; this run is the evidence that it is close.
