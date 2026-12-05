@@ -33,7 +33,7 @@ func main() {
 }
 ```
 
-The zero `pg.Options` has a connect timeout of 5 s, a statement timeout of 30 s and an idle-in-transaction timeout of 60 s; a setting in the URL is kept. `pg.Open` connects to nothing and returns no error: the pool's `Check`, which the app runs after the migrations, connects, and refuses the start when the database is down, the URL is not a Postgres connection string, or a declared statement does not fit the schema (one error that lists each with its line). `/readyz` is 503 until that check has passed. Two mistakes panic at `pg.Open` naming its line: a negative `MaxConns`, and an `Observer` together with `Log` or `SlowQuery`.
+The zero `pg.Options` has a connect timeout of 5 s, a statement timeout of 30 s and an idle-in-transaction timeout of 60 s; a setting in the URL is kept. `pg.Open` connects to nothing and returns no error: the pool's `Check`, which the app runs after the migrations, connects, and refuses the start when the database is down, the URL is not a Postgres connection string, or a declared statement does not fit the schema (one error that lists each with its line). `/readyz` is 503 until that check has passed. Two mistakes panic at `pg.Open` naming its line: a negative `MaxConns`, and a nil Observer in `Options.Observers`.
 
 ## Declaring a statement
 
@@ -72,6 +72,21 @@ func (h *Users) Get(ctx context.Context, in struct{ ID int64 `path:"id"` }) (Use
 
 `One` with no row returns an error that `errors.Is(err, pg.ErrNotFound)` and answers a 404 with the detail `not found`; the SQL goes to the log, not the client. For your own words, answer `bites.NotFound("no such user")` when `errors.Is(err, pg.ErrNotFound)`. `One` with two rows is an error, not the first row; `All` with no row is an empty slice.
 
+**Loading the resource a path names is this one call, with the owner in the `WHERE`.** There is no route model binding: a Provider cannot read the path, and the line it would save is the one that says whose row it is ([ADR 0023](../adr/0023-provided-sections-are-checked-at-registration.md)). A row of another user is the same 404 as a row that does not exist, so the answer does not say that it exists:
+
+```go
+var findNote = pg.NewQuery[Note](`SELECT id, title, created_at FROM notes WHERE id = $1 AND user_id = $2`)
+
+func (h *Notes) Get(ctx context.Context, in struct {
+	ID   int64 `path:"id"`
+	User User
+}) (Note, error) {
+	return findNote.One(ctx, h.db, in.ID, in.User.ID) // none, or another user's: a 404
+}
+```
+
+A handler that loads the row and then changes it does both in [`pg.Tx`](#transactions), reading it `FOR UPDATE`; a `DELETE` or an `UPDATE` by the key and the owner is one `ExecOne`, whose no row is the same 404.
+
 **An optional filter is part of the declared SQL**, and a `bites.Opt` argument is NULL when absent:
 
 ```go
@@ -100,6 +115,30 @@ func (h *Users) Create(ctx context.Context, in struct{ Body NewUser }) (bites.Cr
 ```
 
 `Insert` returns the row as stored, with the key and the defaults. A field tagged `` `db:",default"` `` is left out while it is zero, so `ID` comes from the `bigserial` and `CreatedAt` from `DEFAULT now()`; set it and it is written. `Update` writes every field but the key to the row the key finds (the field `ID`, or the fields tagged `` `db:",key"` ``), leaves a zero `default` field as stored, and is `ErrNotFound` when no row has the key. To change only some columns, declare the `UPDATE` with `NewQuery` or `NewStatement`.
+
+**`updated_at` is set by the database, and the field says so with `` `db:",updated"` ``.** `Insert` and `Update` never write it, whatever it holds, and read it back; the column's `DEFAULT now()` sets it on an insert and a trigger on every update, so a declared `UPDATE` sets it too. The pool's `Check` refuses the tag until the migration has both, and its message gives this SQL:
+
+```sql
+CREATE TABLE notes (
+	id         bigserial   PRIMARY KEY,
+	title      text        NOT NULL,
+	created_at timestamptz NOT NULL DEFAULT now(),
+	updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE FUNCTION set_updated_at() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.updated_at := now(); RETURN NEW; END $$;
+CREATE TRIGGER notes_updated_at BEFORE UPDATE ON notes FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+```
+
+```go
+type Note struct {
+	ID        int64 `db:",default"`
+	Title     string
+	CreatedAt time.Time `db:",default"`
+	UpdatedAt time.Time `db:",updated"`
+}
+```
+
+The function is made once, in the first migration that needs it, and every table with an `updated_at` gets its own `CREATE TRIGGER`. `now()` is the time the transaction began, so two writes in one `pg.Tx` share it.
 
 **`Update` writes every column but the key, so the last write wins on all of them.** A row read, changed and written back undoes what another request wrote to it in between, and nothing fails. When the new value depends on the old one (a balance, a counter, a status that may only move forward), read the row with `SELECT ... FOR UPDATE` inside `pg.Tx` and update through that transaction, as the example under [Transactions](#transactions) does. A row that only one request writes at a time needs nothing more.
 
@@ -344,7 +383,7 @@ order := pgtest.Insert(t, db, orderFactory, func(o *Order) { o.UserID = u.ID }) 
 level=WARN msg="pg: slow statement" request_id=7f3a route="GET /orders" where="orders.go:41 pg.NewQuery[app.Order]" verb=SELECT duration=3.2s rows=18204 args=2 threshold=500ms
 ```
 
-The line has the declaration, never an argument (they may be a password or an email), and for a failure its SQLSTATE and not its text. A statement not declared with `pg` says that the pool's `Check` cannot see it. Change the threshold with `Options.SlowQuery` (negative for none). To see every statement while debugging, give `Options.Log` a logger at Debug level: each statement is a line with the same fields. For metrics or a log of your own give `Options.Observer`, which replaces both; `pg.Observe(db, fn)` wraps any `DB` with the same event, and a test counts with it:
+The line has the declaration, never an argument (they may be a password or an email), and for a failure its SQLSTATE and not its text. A statement not declared with `pg` says that the pool's `Check` cannot see it. Change the threshold with `Options.SlowQuery` (negative for none). To see every statement while debugging, give `Options.Log` a logger at Debug level: each statement is a line with the same fields. For metrics, OpenTelemetry spans ([`modules/otelpg`](./observability.md#statements-and-jobs)) or a log of your own give `Options.Observers`, which are told beside the log and do not replace it; `pg.Observe(db, fn)` wraps any `DB` with the same event, and a test counts with it:
 
 ```go
 func TestTheOrdersListAsksTheDatabaseTwice(t *testing.T) {

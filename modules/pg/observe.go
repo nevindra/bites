@@ -131,8 +131,8 @@ func eventOf(sql string, nargs int, d time.Duration, rows int64, err error) Even
 // pgx.Tx the result gives is not observed: declare the statement instead. Observe costs a call of
 // the function and, for a query, one allocation for the rows it wraps; a DB that is not wrapped
 // costs nothing. It panics, naming the line, for a nil db or fn, since both are a mistake of the
-// wiring. The pool Open makes already reports to its Options.Observer or log, so wrapping that
-// pool for the same purpose reports each statement twice.
+// wiring. The pool Open makes already reports to its Options.Observers and its log, so wrapping
+// that pool for the same purpose reports each statement twice.
 func Observe(db DB, fn Observer) DB {
 	if db == nil || fn == nil {
 		panic("pg.Observe: " + callerWhere() + ": give the DB to observe and the function that is told of each statement")
@@ -331,7 +331,23 @@ func (t *tracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, d pgx.TraceQuer
 	t.fn(ctx, e)
 }
 
-// logObserver is what Open reports to when no Observer was given: a statement at least slow long
+// observeAll is one Observer that tells each of obs in order, nil for none: the one itself when
+// there is one, so the pool's default log costs no more than before.
+func observeAll(obs []Observer) Observer {
+	switch len(obs) {
+	case 0:
+		return nil
+	case 1:
+		return obs[0]
+	}
+	return func(ctx context.Context, e Event) {
+		for _, fn := range obs {
+			fn(ctx, e)
+		}
+	}
+}
+
+// logObserver is what Open reports to unless SlowQuery is negative and Log nil: a statement at least slow long
 // is a Warn line on the logger of the request, and with a logger given, every statement is a Debug
 // line on it too. Neither line holds an argument, nor the error's text, which can quote a value:
 // only its SQLSTATE.

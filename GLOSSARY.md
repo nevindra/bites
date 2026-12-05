@@ -261,6 +261,14 @@ _Avoid_: correlation id (for this), span context, trace header
 The OpenTelemetry span `modules/otel` records for one request from Observer Start to End, the child of the caller's span, and named to the core with `Request.SetTrace` ([ADR 0063](docs/adr/0063-opentelemetry-is-a-module-whose-observer-records-the-server-span-and-names-it-to-the-core.md)).
 _Avoid_: request span, root span (it is a root only when no caller sent a trace)
 
+**Statement span**:
+The OpenTelemetry client span `modules/otelpg` records for one statement of `modules/pg` run inside a span, its start set back by the statement's duration, named for its verb and declaration and holding neither its arguments nor an error's text ([ADR 0116](docs/adr/0116-statements-and-job-attempts-are-spans-of-a-module-of-their-own-and-the-pools-log-stays.md)).
+_Avoid_: query span, SQL span, db span
+
+**Job span**:
+The OpenTelemetry consumer span `modules/otelpg` records for one attempt of a job of `modules/pgjobs`, the child of the span that enqueued the job and linked to it, or a root when none did ([ADR 0116](docs/adr/0116-statements-and-job-attempts-are-spans-of-a-module-of-their-own-and-the-pools-log-stays.md)).
+_Avoid_: worker span, task span
+
 **SocketObserver**:
 What an Observer also implements to be told of the app's WebSockets ([ADR 0051](docs/adr/0051-a-request-is-observed-when-it-starts-and-when-it-has-really-ended.md)): a socket opened, closed with its cause, and a pong missed, by route. `Metrics` is one.
 _Avoid_: socket hook, WebSocket listener
@@ -638,6 +646,14 @@ _Avoid_: agent server, dev server, language server
 **Stamp**:
 A short fingerprint of the current password hash, signed into a password reset link and compared, under a row lock, when the link is used: the reset changes the hash, so the link works once and dies with any other password change ([ADR 0104](docs/adr/0104-bites-new-auth-writes-sign-in-and-a-password-reset-as-the-applications-own-code.md)).
 _Avoid_: nonce, reset token (it is not stored), version
+
+**API token**:
+A personal token a signed-in user of a generated application makes for a client that is not a browser (a script, a CLI, another service), sent as `Authorization: Bearer <token>`: `bt_` and 32 random bytes in base64url, answered once and stored as its SHA-256, carrying its Abilities and an optional expiry, made and revoked only by the session ([ADR 0104](docs/adr/0104-bites-new-auth-writes-sign-in-and-a-password-reset-as-the-applications-own-code.md)).
+_Avoid_: access token (a word of OAuth), personal access token, PAT, API key (an `APIKeyCredential` is read from a header of its own, and `APIKey` is one shared secret)
+
+**Ability**:
+One thing an API token may do (`notes:read`), chosen from the application's list when the token is made and stated by a route with the policy `can(ability)`. A session has every Ability; a token without the route's is a 403 that names it ([ADR 0104](docs/adr/0104-bites-new-auth-writes-sign-in-and-a-password-reset-as-the-applications-own-code.md)).
+_Avoid_: scope (a word of OAuth, which bites does not state), permission, role (a role is a user's, an Ability a token's)
 
 ## Documentation
 

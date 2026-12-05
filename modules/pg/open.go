@@ -37,7 +37,7 @@ type Options struct {
 	IdleInTransactionTimeout time.Duration
 	// SlowQuery is how long a statement may take before Open's pool logs it at Warn, with its
 	// declaration, duration, row count and number of arguments, never the arguments; 0 is 500
-	// milliseconds, a negative value none. Open refuses it set together with Observer.
+	// milliseconds, a negative value none, which with Log nil turns the pool's log off.
 	SlowQuery time.Duration
 	// Log is the logger the lines of the pool go to. Nil sends the slow statements to the logger of
 	// the request (bites.Logger of the statement's context) and writes nothing else. A logger given
@@ -45,10 +45,10 @@ type Options struct {
 	// asking the logger of the request whether Debug is on would cost an allocation for each
 	// statement.
 	Log *slog.Logger
-	// Observer is told of every statement the pool runs, and replaces the logging of SlowQuery and
-	// Log: for metrics or a log of your own (ADR 0099). Nil logs as above. Setting it together with
-	// Log or SlowQuery is refused by Open, since they would be ignored.
-	Observer Observer
+	// Observers are told of every statement the pool runs, in the order given, after the logging of
+	// SlowQuery and Log, which they do not replace: for metrics, spans (modules/otelpg) or a log of
+	// your own (ADR 0099). Nil or empty adds nothing. A nil Observer in it is refused by Open.
+	Observers []Observer
 }
 
 // Pool is the database of an application: a pg.DB that opens its connections as the statements
@@ -88,16 +88,17 @@ var (
 // bites.Secret, so it never prints in a log: read it with config.Load into a bites.Secret field,
 // or wrap a string with bites.NewSecret.
 //
-// Open panics, naming the line, for what cannot be a limit: a negative MaxConns, and Observer set
-// together with Log or SlowQuery, since the Observer replaces them. A Pool that is never given to
-// app.Manage is closed with Close.
+// Open panics, naming the line, for what cannot be a setting: a negative MaxConns, and a nil
+// Observer in Observers. A Pool that is never given to app.Manage is closed with Close.
 func Open(url bites.Secret, o Options) *Pool {
 	where := callerWhere()
 	if o.MaxConns < 0 {
 		panic(fmt.Errorf("%s: pg.Open: Options.MaxConns is %d, which is not a number of connections: leave it 0 for the default (the larger of 4 and the number of CPUs), or give the most the database may serve this app", where, o.MaxConns))
 	}
-	if o.Observer != nil && (o.Log != nil || o.SlowQuery != 0) {
-		panic(fmt.Errorf("%s: pg.Open: Options.Observer replaces the logging, so Options.Log and Options.SlowQuery would be ignored: set the Observer alone, or Log and SlowQuery without it", where))
+	for i, ob := range o.Observers {
+		if ob == nil {
+			panic(fmt.Errorf("%s: pg.Open: Options.Observers[%d] is nil: give the function that is told of each statement, or leave it out", where, i))
+		}
 	}
 	cfg, err := pgxpool.ParseConfig(url.Reveal())
 	if err != nil {
@@ -113,16 +114,17 @@ func Open(url bites.Secret, o Options) *Pool {
 	}
 	setParam(cfg, "statement_timeout", o.StatementTimeout, 30*time.Second)
 	setParam(cfg, "idle_in_transaction_session_timeout", o.IdleInTransactionTimeout, 60*time.Second)
-	obs := o.Observer
-	if obs == nil && (o.SlowQuery >= 0 || o.Log != nil) {
+	var obs []Observer
+	if o.SlowQuery >= 0 || o.Log != nil {
 		slow := o.SlowQuery
 		if slow == 0 {
 			slow = 500 * time.Millisecond
 		}
-		obs = logObserver(o.Log, slow)
+		obs = append(obs, logObserver(o.Log, slow))
 	}
-	if obs != nil {
-		cfg.ConnConfig.Tracer = &tracer{fn: obs}
+	obs = append(obs, o.Observers...)
+	if fn := observeAll(obs); fn != nil {
+		cfg.ConnConfig.Tracer = &tracer{fn: fn}
 	}
 	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
 	if err != nil {

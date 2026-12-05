@@ -201,9 +201,26 @@ app := bites.New(bites.Options{TraceContext: bites.TraceContext{On: true}, Obser
 
 - **The span is the caller's child.** The `traceparent` the caller sent is its remote parent; without one the span begins a trace and your sampler decides. `Options.TraceContext` is optional: without it the module reads the header itself.
 - **A noisy route can be left out.** `Config.Skip` takes the request and returns true for the ones that get no span, by path: `Skip: func(r bites.Request) bool { return r.Path() == "/metrics" }`.
-- **Your spans are its children.** The context the handler gets holds the span, so a database driver that traces with `ctx` makes child spans.
+- **Your spans are its children.** The context the handler gets holds the span, so the statements and jobs below, and any span you start with `ctx`, are its children.
 - **One id everywhere.** The module gives the request the span's ids, so [`TraceFrom`](../reference/observability.md#tracefrom), an outgoing call's `TraceFrom(ctx).Child().Traceparent()` and the access log's `trace_id` and `span_id` name the span it records.
 - **What is recorded.** The span is named `GET /users/{id}` from the route pattern, with the method, route, status and body sizes of the HTTP semantic conventions; a 5xx and a panic are errors, a 4xx is not, and a client that left is an `abandoned` event.
 
 It costs 7 allocations a request with a no-op provider and 16 when sampled, the module's own; the core's two are unchanged.
+
+### Statements and jobs
+
+[`modules/otelpg`](../reference/otelpg.md) records a span for each statement of `modules/pg` and each attempt of a `modules/pgjobs` job ([ADR 0116](../adr/0116-statements-and-job-attempts-are-spans-of-a-module-of-their-own-and-the-pools-log-stays.md)), so the trace of a request shows the SQL it ran, the jobs it enqueued, and the SQL each attempt ran. Give the same provider to all three:
+
+```go
+spans := otelpg.Config{TracerProvider: tp}
+pool := pg.Open(settings.DatabaseURL, pg.Options{Observers: []pg.Observer{otelpg.Statements(spans)}})
+jobs := pgjobs.NewWith(pool, pgjobs.Options{Observers: []pgjobs.Observer{otelpg.Jobs(spans)}})
+```
+
+- **The slow-statement log stays.** `pg.Options.Observers` are told beside the pool's log, so `SlowQuery` and `Log` work as before; turn the log off with `SlowQuery: -1`.
+- **A statement is a span only inside a span.** Inside a request or a job it is the child of that span, named `SELECT users.go:12 pg.NewQuery[app.User]` after its declaration, and it starts and ends when the statement did. The worker's poll, `Check` and the migrations run outside any span and record none.
+- **A job's attempt is the child of the request that enqueued it**, with a link to it, named `job <kind>`; a job enqueued outside a request, such as a periodic one, begins a trace. In the handler, `bites.TraceFrom(ctx)` names the job's span.
+- **No argument and no error's text reach a span.** A failed statement carries its SQLSTATE as `error.type`, a failed job its SQLSTATE or `_OTHER`, a panic `panic`; the text of a job's error is its `LastError`, read with `Queue.Get`. The server span keeps a database error's text off too, since Postgres's message can quote the value it refused.
+
+A statement span costs 5 allocations with a no-op provider and 10 when sampled; a job attempt 11 and 26.
 

@@ -43,6 +43,8 @@ type CSRFOptions struct {
 //
 //   - GET, HEAD, OPTIONS and TRACE pass: they must not change state. One that arrives without
 //     the token cookie gets it on its answer, a random 32 bytes readable by the page's scripts.
+//   - A request with an Authorization: Bearer header passes, cookies or not: no browser adds one on
+//     its own, so a script or a CLI whose cookie jar kept the token cookie is not refused for it.
 //   - A request with no Cookie header and no Basic credentials passes: it carries no ambient
 //     credential a browser would add on its own, so a token-authenticated API (Bearer, API key)
 //     behind the same middleware is untouched. The exception is a form's body (urlencoded,
@@ -164,6 +166,12 @@ func (c *csrf) Serve(ctx context.Context, req Request, next Next) (Response, err
 		}
 		return res, nil
 	}
+	if bearerCredentials(req) {
+		// A Bearer token is never added by a browser: a form cannot set it, and a script on another
+		// origin only after a CORS preflight this app would have to allow with credentials, so a
+		// request that carries one is not forged, whatever cookies a client's jar sends beside it.
+		return next.Call(ctx), nil
+	}
 	if !hasCookies && !basicCredentials(req) {
 		// No ambient credential, but a form a page elsewhere made the browser send can still sign
 		// it in to the attacker's account (login CSRF): a form's body, from an origin the browser
@@ -220,6 +228,13 @@ func (c *csrf) foreign(req Request) bool {
 		return origin != "" && !c.listed(req, origin)
 	}
 	return !c.listed(req, origin)
+}
+
+// bearerCredentials reports whether the request carries an Authorization: Bearer header, which
+// no browser sends on its own.
+func bearerCredentials(req Request) bool {
+	_, ok := cutScheme(req.Header("Authorization"), "Bearer")
+	return ok
 }
 
 // basicCredentials reports whether the request carries Basic credentials, which a browser caches

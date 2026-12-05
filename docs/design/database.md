@@ -17,7 +17,8 @@ main: app.Manage(pg.Open(url, pg.Options{}))      a test: pgtest.Check(t, pool)
     for each declaration: BEGIN, prepare (parse + describe), rollback
       Postgres's own error                    unknown table or column, syntax, parameter types
       columns against T's fields              a column with no field, a field with no column, a type pgx cannot read
-      a table's pg_attribute                  NOT NULL with no default and no field, a default tag with no default
+      a table's pg_attribute                  NOT NULL with no default and no field, a default or updated tag with no default
+      a table's pg_trigger                    an updated tag with no BEFORE UPDATE row trigger naming its column
     one error listing every declaration that does not fit, each with its line
 a request
   findUser.One(ctx, h.db, id)

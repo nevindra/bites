@@ -358,7 +358,7 @@ func TestTheVerifiedPolicyRefusesAnUnverifiedUserWithA403SayingWhatToDoAndLetsAV
 	deps, clock := testDeps(t), bitetest.NewClock()
 	deps.Clock = clock
 	app := newApp(deps)
-	app.Require(bites.Allow(verified)).Get("/needs-verified", func(context.Context, struct{ User User }) (bites.NoContent, error) {
+	app.Require(signedIn(), bites.Allow(verified)).Get("/needs-verified", func(context.Context, struct{ User User }) (bites.NoContent, error) {
 		return bites.NoContent{}, nil
 	})
 	srv := bitetest.New(t, app)

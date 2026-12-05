@@ -28,7 +28,7 @@ field Options.ConnectTimeout time.Duration
 field Options.IdleInTransactionTimeout time.Duration
 field Options.Log *slog.Logger
 field Options.MaxConns int32
-field Options.Observer Observer
+field Options.Observers []Observer
 field Options.SlowQuery time.Duration
 field Options.StatementTimeout time.Duration
 field PageQuery.Limit int

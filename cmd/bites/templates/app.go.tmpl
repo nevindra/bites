@@ -123,6 +123,7 @@ func newApp(d Deps) *bites.App {
 	app.Use(bites.CSRF(bites.CSRFOptions{Origins: d.Origins}))
 	auth := newAuth(app, d)
 	app.Provide(auth.User)
+	app.Provide(auth.TokenLogin)
 [[- end]]
 
 	// Every route is added to a Router that says who may call it: app.Public() or
@@ -136,17 +137,19 @@ func newApp(d Deps) *bites.App {
 	// The example resource; replace it with yours (AGENTS.md, "Adding a resource").
 	notes := &Notes{db: d.DB}
 [[- if .Auth]]
-	// Every route is for a signed-in user, and a note is its author's: another user's is a 404.
-	r := app.Require(bites.Authenticated[User]())
+	// Every route is for a signed-in user, by the session or an API token, and a note is its
+	// author's: another user's is a 404. A token needs the ability of the route; a session has all.
+	read := app.Require(signedIn(), can(NotesRead))
+	write := app.Require(signedIn(), can(NotesWrite))
 [[- else]]
-	// There is no sign-in, so anyone may call these. Routes for some callers go on
+	// There is no sign-in, so anyone may read and write. Routes for some callers go on
 	// app.Require(bites.Allow(fn)) instead, with fn the function that decides (bites new -auth writes one).
-	r := public
+	read, write := public, public
 [[- end]]
-	notes.show = r.Get("/notes/{id}", notes.Get)
-	r.Post("/notes", notes.Create)
-	r.Get("/notes", notes.List)
-	r.Put("/notes/{id}", notes.Update)
-	r.Delete("/notes/{id}", notes.Delete)
+	notes.show = read.Get("/notes/{id}", notes.Get)
+	read.Get("/notes", notes.List)
+	write.Post("/notes", notes.Create)
+	write.Put("/notes/{id}", notes.Update)
+	write.Delete("/notes/{id}", notes.Delete)
 	return app
 }

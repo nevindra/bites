@@ -29,6 +29,7 @@ type Table[T any] struct {
 //		ID        int64     `db:",default"` // the key: a field ID, or the fields tagged key
 //		Email     string
 //		CreatedAt time.Time `db:",default"` // left out while zero, so the column's default applies
+//		UpdatedAt time.Time `db:",updated"` // never written: the database sets it on every write
 //	}
 //
 //	var users = pg.NewTable[User]("users")
@@ -38,6 +39,12 @@ type Table[T any] struct {
 // db:",default" is left out of Insert and Update while it holds its zero value, so the column's
 // default applies on an insert and the stored value stays on an update; Pool.Check refuses the tag
 // on a column that has no default.
+//
+// A field tagged db:",updated" is never written by Insert or Update, whatever it holds: the
+// column's default sets it on an insert and a BEFORE UPDATE trigger on every update, so a declared
+// Statement that updates the row sets it too, and Insert and Update read it back. Pool.Check refuses
+// the tag on a column with no default, or on a table with no BEFORE UPDATE row trigger whose
+// function names the column, and its message gives the SQL of the trigger.
 //
 // NewTable panics, naming the line, for a name that is not a lower-case SQL name or schema.name,
 // a T that cannot be a row (as NewQuery), and a T with no key.
@@ -81,14 +88,17 @@ func NewTable[T any](name string) *Table[T] {
 func (t *Table[T]) declaredAt() string { return t.where }
 
 func (t *Table[T]) statements() []stmt {
-	return []stmt{
-		// The check prepares the insert with every field, which Insert does only once none is left out
-		// as a zero default: a GENERATED ALWAYS identity column refuses a value unless the insert
-		// says it overrides it, and Insert never gives one (the field is tagged default and zero).
+	s := []stmt{
+		// The check prepares the insert with every field but the updated ones, which Insert does only
+		// once none is left out as a zero default: a GENERATED ALWAYS identity column refuses a value
+		// unless the insert says it overrides it, and Insert never gives one (the field is tagged
+		// default and zero).
 		{sql: strings.Replace(t.insertSQL(0), ") VALUES (", ") OVERRIDING SYSTEM VALUE VALUES (", 1), rt: t.rt, table: &tableFacts{ref: t.ref, name: t.name, rt: t.rt}},
-		{sql: t.updateSQL(0), rt: t.rt},
-		{sql: t.deleteSQL()},
 	}
+	if u := t.updateSQL(0); u != "" { // empty when every field but the key is tagged updated
+		s = append(s, stmt{sql: u, rt: t.rt})
+	}
+	return append(s, stmt{sql: t.deleteSQL()})
 }
 
 // mask has a bit set for each default field left out because it is zero.
@@ -103,6 +113,9 @@ func (t *Table[T]) mask(row reflect.Value) uint64 {
 }
 
 func (t *Table[T]) skipped(m uint64, i int) bool {
+	if t.rt.fields[i].upd {
+		return true // the database sets it
+	}
 	for b, d := range t.defs {
 		if d == i {
 			return m&(1<<b) != 0
@@ -189,7 +202,7 @@ func (t *Table[T]) isKey(i int) bool {
 
 // Insert writes v as a new row and returns the row as the database stored it (RETURNING every
 // column of T), so a key, a default and what a trigger set come back. A field tagged default is
-// left out while zero; a bites.Opt that is absent is NULL. A broken constraint is a
+// left out while zero, and one tagged updated always; a bites.Opt that is absent is NULL. A broken constraint is a
 // *ConstraintError: a duplicate a 409, a missing referred row a 422.
 func (t *Table[T]) Insert(ctx context.Context, db DB, v T) (T, error) {
 	row := reflect.ValueOf(&v).Elem()
@@ -204,9 +217,10 @@ func (t *Table[T]) Insert(ctx context.Context, db DB, v T) (T, error) {
 }
 
 // Update writes every field of v but the key to the row v's key finds, and returns the row as the
-// database stored it. A field tagged default is left out while zero, so the stored value stays. No
-// row of that key is an error that errors.Is ErrNotFound and answers 404. A T whose fields are all
-// key, or default and zero, has nothing to write and is an error.
+// database stored it. A field tagged default is left out while zero, so the stored value stays, and
+// one tagged updated always, so the trigger sets it. No row of that key is an error that errors.Is
+// ErrNotFound and answers 404. A T whose fields are all key, updated, or default and zero, has
+// nothing to write and is an error.
 //
 // Update writes every column it names, not only the ones the caller changed: the last write wins on
 // all of them, so a v read earlier and written now undoes what another request changed in between,
@@ -228,7 +242,7 @@ func (t *Table[T]) Update(ctx context.Context, db DB, v T) (T, error) {
 	sql := t.updateSQL(m)
 	if sql == "" {
 		var zero T
-		return zero, fmt.Errorf("pg: %s: Update has no column to write: every field of %s is the key, or tagged default and zero", t.where, t.rt.t)
+		return zero, fmt.Errorf("pg: %s: Update has no column to write: every field of %s is the key, tagged updated, or tagged default and zero", t.where, t.rt.t)
 	}
 	var a []any
 	for i := range t.rt.fields {

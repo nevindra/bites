@@ -206,7 +206,7 @@ bites is designed so an agent that sees only the signatures, the doc comments an
 | [`modules/jwt`](modules/jwt/) | JWT verification, with JWKS |
 | [`modules/config`](modules/config/) | typed settings from flags, the environment and `.env`, JSON and YAML files |
 | [`modules/httpclient`](modules/httpclient/) | an outbound HTTP client whose every failure says whether the request was sent, with opt-in bounded retries |
-| [`modules/otel`](modules/otel/) | OpenTelemetry server spans |
+| [`modules/otel`](modules/otel/), [`modules/otelpg`](modules/otelpg/) | OpenTelemetry server spans, and spans for each statement and job attempt |
 | [`modules/docsui`](modules/docsui/) | an API documentation page |
 | [`modules/zstd`](modules/zstd/), [`modules/brotli`](modules/brotli/) | extra response encoders |
 

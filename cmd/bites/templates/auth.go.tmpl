@@ -3,13 +3,15 @@ package main
 // Signing up, in and out, verifying an email and resetting a password. This is the application's
 // code, written by bites new -auth and changed like any other file: the auth module checks a
 // sign-in (Attempt), the sessions of bites remember a browser, the rate limiter slows a guesser,
-// and a signed link carries the verification and the reset (ADR 0104).
+// and a signed link carries the verification and the reset (ADR 0104). The API tokens, the other
+// way to be signed in, are in tokens.go.
 
 import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -130,11 +132,19 @@ func (a *Auth) routes(app *bites.App, public *bites.Router) {
 	a.resetRoute = confirm.Post("/password-reset/confirm", a.ConfirmReset)
 	a.verifyRoute = confirm.Post("/verify-email/confirm", a.ConfirmVerification)
 
-	account := app.Require(bites.Authenticated[User]()).Group("/auth")
+	// A signed-in user, by the session or by an API token (tokens.go).
+	account := app.Require(signedIn()).Group("/auth")
 	account.Get("/me", a.Me)
 	account.Post("/verify-email", a.ResendVerification, bites.ErrorStatuses(429))
-	account.Post("/sign-out", a.SignOut)
-	account.Post("/sign-out-everywhere", a.SignOutEverywhere)
+	// Managing the sessions and the tokens takes the session: an API token is a 403 here.
+	// A token alone is the session's 401 (it carries no session); beside a cookie, bySession's 403.
+	session := app.Require(bites.Authenticated[Login](), bites.Allow(bySession)).Group("/auth")
+	session.Provide(a.SessionUser)
+	session.Post("/sign-out", a.SignOut)
+	session.Post("/sign-out-everywhere", a.SignOutEverywhere)
+	session.Post("/tokens", a.CreateToken, bites.ErrorStatuses(409))
+	session.Get("/tokens", a.ListTokens)
+	session.Delete("/tokens/{id}", a.RevokeToken)
 }
 
 // newSessions is the sessions of the app: one lives 30 days from its last use, and a sign-out or a
@@ -142,7 +152,8 @@ func (a *Auth) routes(app *bites.App, public *bites.Router) {
 // from the same Deps on an app of their own, for bitetest.ActingAs to sign a client in with no
 // sign-in request: the keys and the cookie's name are the same, so the cookie opens in the app
 // under test. NewSessions also gives the app the Providers of Session[Login] and of Login, so a
-// Provider that needs the signed-in user asks for a Login and a request with no session is a 401.
+// Provider that needs the session asks for a Login and a request with no session is a 401 that
+// wraps bites.ErrNoCredential: a bites.Opt[Login] is absent, as the User Provider reads it.
 func newSessions(app *bites.App, d Deps) *bites.Sessions[Login] {
 	return bites.NewSessions[Login](app, bites.SessionOptions{
 		Keys:         []bites.Key{d.SessionKey},
@@ -152,9 +163,33 @@ func newSessions(app *bites.App, d Deps) *bites.Sessions[Login] {
 	})
 }
 
-// User is the Provider of the signed-in User: a request with no session, or whose user is gone, is
-// a 401. It reads the user on every request, so a deleted account is signed out everywhere at once.
-func (a *Auth) User(ctx context.Context, login Login) (User, error) {
+// User is the Provider of the signed-in User, by the session or by an API token. A request with a
+// token is the token's, whatever cookie it also carries, so a token that is not good is its 401
+// even beside a session; a request with neither, or whose user is gone, is a 401. It reads the user
+// on every request, so a deleted account is signed out everywhere at once.
+func (a *Auth) User(ctx context.Context, in struct {
+	Login bites.Opt[Login]
+	Token bites.Opt[TokenLogin]
+}) (User, error) {
+	var id int64
+	if tok, ok := in.Token.Get(); ok {
+		id = tok.UserID
+	} else if login, ok := in.Login.Get(); ok {
+		id = login.UserID
+	} else {
+		return User{}, fmt.Errorf("%w: %w", bites.ErrNoCredential, bites.Unauthorized("sign in, or send an API token as Authorization: Bearer <token>"))
+	}
+	u, err := userByID.One(ctx, a.db, id)
+	if errors.Is(err, pg.ErrNotFound) {
+		return User{}, bites.Unauthorized("sign in first")
+	}
+	return u, err
+}
+
+// SessionUser is the Provider of the User on the routes that manage sessions and tokens, which the
+// session's Router gives in place of User: it reads the session alone, so a token beside a cookie
+// can never act as its owner there, and the API document offers those routes the cookie only.
+func (a *Auth) SessionUser(ctx context.Context, login Login) (User, error) {
 	u, err := userByID.One(ctx, a.db, login.UserID)
 	if errors.Is(err, pg.ErrNotFound) {
 		return User{}, bites.Unauthorized("sign in first")
@@ -164,7 +199,7 @@ func (a *Auth) User(ctx context.Context, login Login) (User, error) {
 
 // verified is the policy of the routes for a user whose email address is verified: any other
 // signed-in user is a 403 that says what to do, and a request with no session is the 401 of the
-// User Provider. Require it after Authenticated, app.Require(bites.Authenticated[User](), bites.Allow(verified)),
+// User Provider. Require it after signedIn, app.Require(signedIn(), bites.Allow(verified)),
 // on the routes that need a reachable owner (one that sends mail to the address, or shares something).
 func verified(_ context.Context, user User) error {
 	if !user.EmailVerified {
@@ -332,9 +367,10 @@ type ConfirmReset struct {
 	}
 }
 
-// ConfirmReset sets the new password of a reset link and ends every session of the user. A link
-// whose password has changed since it was made, by this link or otherwise, is a 410; one past its
-// expiry never gets here, since bites.SignedURL answers it with a 403.
+// ConfirmReset sets the new password of a reset link and ends every session and every API token of
+// the user, since whoever knew the old password could have made one. A link whose password has
+// changed since it was made, by this link or otherwise, is a 410; one past its expiry never gets
+// here, since bites.SignedURL answers it with a 403.
 func (a *Auth) ConfirmReset(ctx context.Context, in ConfirmReset) (bites.NoContent, error) {
 	hash, err := a.accounts.Hash(ctx, in.Body.Password)
 	if err != nil {
@@ -350,7 +386,10 @@ func (a *Auth) ConfirmReset(ctx context.Context, in ConfirmReset) (bites.NoConte
 		if err != nil {
 			return err
 		}
-		_, err = setPassword.Exec(ctx, tx, acct.ID, hash)
+		if _, err := setPassword.Exec(ctx, tx, acct.ID, hash); err != nil {
+			return err
+		}
+		_, err = revokeTokensOf.Exec(ctx, tx, acct.ID)
 		return err
 	})
 	if err != nil {

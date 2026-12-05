@@ -130,7 +130,7 @@ func TestATakeIsOneRoundTripWhetherItIsAllowedOrRefused(t *testing.T) {
 	t.Parallel()
 	_, base := newStore(t, pgratelimit.Options{})
 	var n atomic.Int32
-	counted := pg.Open(bites.NewSecret(base.ConnConfig().ConnString()), pg.Options{Observer: func(context.Context, pg.Event) { n.Add(1) }})
+	counted := pg.Open(bites.NewSecret(base.ConnConfig().ConnString()), pg.Options{SlowQuery: -1, Observers: []pg.Observer{func(context.Context, pg.Event) { n.Add(1) }}})
 	defer counted.Close()
 	st := pgratelimit.New(counted)
 	now := time.Unix(1_700_000_000, 0)

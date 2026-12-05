@@ -1,0 +1,221 @@
+package main
+
+// Personal API tokens: how a client that is not a browser (a script, a CLI, another service) acts
+// for a user. A signed-in user makes a token with the abilities it needs, sees it once, and sends it
+// as Authorization: Bearer <token>; the app keeps only its SHA-256. This is the application's code,
+// written by bites new -auth beside auth.go (ADR 0104).
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"slices"
+	"strings"
+	"time"
+
+	"[[.Core]]"
+	"[[.Core]]/modules/pg"
+)
+
+// Ability is one thing an API token may do, chosen when the token is made. A session may do
+// everything; a token only what it was given. A route states the one it needs with can.
+type Ability string
+
+// The abilities a token may be given. A new one is a constant here, a word in the oneof of
+// CreateToken.Body.Abilities, an entry of abilities, and can(...) on its routes in newApp;
+// TestEveryAbilityCanBeGivenToAToken fails while the oneof does not list one of abilities.
+const (
+	NotesRead  Ability = "notes:read"
+	NotesWrite Ability = "notes:write"
+)
+
+// abilities is every Ability a token may be given.
+var abilities = []Ability{NotesRead, NotesWrite}
+
+const (
+	// tokenPrefix starts every token, so one found in a log or a repository is recognised as this app's.
+	tokenPrefix = "bt_"
+	// maxTokens is how many tokens one user may have, revoked ones not counted: past it, making one is a 409.
+	maxTokens = 100
+	// tokenUseEvery is how often a token's last_used_at is written at most: a token used on every
+	// request costs one write a minute, not one a request.
+	tokenUseEvery = time.Minute
+)
+
+// APIToken is a token as its owner sees it: never the token or its hash.
+type APIToken struct {
+	// ID is the token's number, which DELETE /auth/tokens/{id} revokes it by.
+	ID int64
+	// Name says what the token is for, as its owner wrote it.
+	Name string
+	// Abilities are what the token may do.
+	Abilities []Ability
+	// CreatedAt is when the token was made.
+	CreatedAt time.Time
+	// LastUsedAt is when a request last carried the token, to the minute; absent until one has.
+	LastUsedAt bites.Opt[time.Time]
+	// ExpiresAt is when the token stops working; absent for a token that works until it is revoked.
+	ExpiresAt bites.Opt[time.Time]
+}
+
+// TokenLogin is a request that carries an API token which is good: the token's row, read by the
+// TokenLogin Provider. A route asks for the User, as for a session; a policy asks for a
+// bites.Opt[TokenLogin], which is absent for a request with no token.
+type TokenLogin struct {
+	TokenID   int64
+	UserID    int64
+	Abilities []Ability
+}
+
+// tokenUse is what a request's token is checked against.
+type tokenUse struct {
+	ID         int64
+	UserID     int64
+	Abilities  []Ability
+	LastUsedAt bites.Opt[time.Time]
+}
+
+var (
+	// insertToken makes a token unless the user has maxTokens already: no row is the 409.
+	insertToken = pg.NewQuery[APIToken](`INSERT INTO api_tokens (user_id, name, token_hash, abilities, expires_at)
+		SELECT $1::bigint, $2::text, $3::bytea, $4::text[], $5::timestamptz
+		WHERE (SELECT count(*) FROM api_tokens WHERE user_id = $1::bigint) < $6::bigint
+		RETURNING id, name, abilities, created_at, last_used_at, expires_at`)
+	tokensOf    = pg.NewQuery[APIToken](`SELECT id, name, abilities, created_at, last_used_at, expires_at FROM api_tokens WHERE user_id = $1 ORDER BY id DESC`)
+	revokeToken = pg.NewStatement(`DELETE FROM api_tokens WHERE id = $1 AND user_id = $2`)
+	// revokeTokensOf ends every token of a user: a password reset runs it.
+	revokeTokensOf = pg.NewStatement(`DELETE FROM api_tokens WHERE user_id = $1`)
+	// tokenByHash finds a token that has not expired at $2, the app's clock.
+	tokenByHash = pg.NewQuery[tokenUse](`SELECT id, user_id, abilities, last_used_at FROM api_tokens
+		WHERE token_hash = $1 AND (expires_at IS NULL OR expires_at > $2)`)
+	// touchToken writes last_used_at unless another request did since $3, so requests at once write it once.
+	touchToken = pg.NewStatement(`UPDATE api_tokens SET last_used_at = $2 WHERE id = $1 AND (last_used_at IS NULL OR last_used_at <= $3)`)
+)
+
+// signedIn is the policy of the routes for a signed-in user: the session cookie, or an API token as
+// Authorization: Bearer. Every Router of such routes requires it, app.Require(signedIn()), and adds
+// can(...) for what a token needs. It states the two as alternatives, so the API document offers
+// each and not a call with neither; Authenticated[User]() alone lets the same requests in, but the
+// document would also offer the route to a caller with no credential.
+func signedIn() bites.Policy {
+	return bites.AnyOf(bites.Authenticated[Login](), bites.Authenticated[TokenLogin]())
+}
+
+// can is the policy of a route that a token needs ability for, given after signedIn, as
+// app.Require(signedIn(), can(NotesWrite)). A session may do everything; a token without the ability
+// is a 403 that names it.
+func can(ability Ability) bites.Policy {
+	return bites.Allow(func(_ context.Context, in struct{ Token bites.Opt[TokenLogin] }) error {
+		if tok, ok := in.Token.Get(); ok && !slices.Contains(tok.Abilities, ability) {
+			return bites.Forbidden("this API token does not have the ability %s: make a token that has it", ability)
+		}
+		return nil
+	})
+}
+
+// bySession is the policy of the routes that manage tokens and sessions, after
+// Authenticated[Login](), which answers a token with no cookie with the session's 401: a request
+// that sends an API token beside a session cookie is a 403, so a token that leaks can not make another token (one with more abilities, or one that outlives
+// its own revocation), nor sign its owner out. It reads the header and not the token, so the API
+// document offers these routes the session cookie only.
+func bySession(_ context.Context, req bites.Request) error {
+	if scheme, _, _ := strings.Cut(req.Header("Authorization"), " "); strings.EqualFold(scheme, "Bearer") {
+		return bites.Forbidden("an API token cannot manage tokens or sessions: sign in with the password and send the session cookie")
+	}
+	return nil
+}
+
+// TokenLogin is the Provider of the request's API token. A request with no Bearer token is the 401
+// of BearerCredential, which wraps bites.ErrNoCredential, so a bites.Opt[TokenLogin] is absent; a
+// token that is unknown, revoked or expired is the one 401 for all three. A good token's
+// last_used_at is written when it is older than tokenUseEvery, and a failure of that write is
+// logged and the request goes on.
+func (a *Auth) TokenLogin(ctx context.Context, token bites.BearerCredential) (TokenLogin, error) {
+	now := bites.Now(ctx)
+	t, err := tokenByHash.One(ctx, a.db, tokenHash(string(token)), now)
+	if errors.Is(err, pg.ErrNotFound) {
+		return TokenLogin{}, bites.Unauthorized("the API token is unknown, revoked or expired")
+	}
+	if err != nil {
+		return TokenLogin{}, err
+	}
+	if last, ok := t.LastUsedAt.Get(); !ok || now.Sub(last) >= tokenUseEvery {
+		if _, err := touchToken.Exec(ctx, a.db, t.ID, now, now.Add(-tokenUseEvery)); err != nil {
+			bites.Logger(ctx).WarnContext(ctx, "the last use of an API token was not written", "token", t.ID, "error", err)
+		}
+	}
+	return TokenLogin{TokenID: t.ID, UserID: t.UserID, Abilities: t.Abilities}, nil
+}
+
+// newToken is a new token: the prefix and 32 random bytes in base64url, 46 characters.
+func newToken() string {
+	var b [32]byte
+	_, _ = rand.Read(b[:]) // crypto/rand.Read never fails: the process stops first
+	return tokenPrefix + base64.RawURLEncoding.EncodeToString(b[:])
+}
+
+// tokenHash is what a token is stored and looked up by. A token is 32 random bytes, so one
+// SHA-256 is enough: there is nothing to guess that a slow hash would slow.
+func tokenHash(token string) []byte {
+	sum := sha256.Sum256([]byte(token))
+	return sum[:]
+}
+
+// CreateToken is the Input of POST /auth/tokens.
+type CreateToken struct {
+	User User
+	Body struct {
+		// Name says what the token is for ("deploy script"), 1 to 100 characters.
+		Name string `validate:"min=1,max=100"`
+		// Abilities are what the token may do, at least one; a route a token has no ability for is a 403.
+		Abilities []Ability `validate:"min=1,unique,dive,oneof=notes:read notes:write"`
+		// ExpiresInDays is how many days the token works, 1 to 365; absent, it works until it is revoked.
+		ExpiresInDays bites.Opt[int] `validate:"min=1,max=365"`
+	}
+}
+
+// IssuedToken is the answer to making a token: the token itself, this once.
+type IssuedToken struct {
+	// Token is sent as Authorization: Bearer <token>. It is shown this once: the app keeps only its
+	// SHA-256, so a lost token is revoked and made again.
+	Token string
+	// Details is the token as GET /auth/tokens lists it.
+	Details APIToken
+}
+
+// CreateToken makes a token for the signed-in user and answers it once. A user with maxTokens
+// tokens is a 409 saying to revoke one.
+func (a *Auth) CreateToken(ctx context.Context, in CreateToken) (bites.Created[IssuedToken], error) {
+	var expires bites.Opt[time.Time]
+	if days, ok := in.Body.ExpiresInDays.Get(); ok {
+		expires = bites.Some(bites.Now(ctx).Add(time.Duration(days) * 24 * time.Hour))
+	}
+	token := newToken()
+	t, err := insertToken.One(ctx, a.db, in.User.ID, in.Body.Name, tokenHash(token), in.Body.Abilities, expires, maxTokens)
+	if errors.Is(err, pg.ErrNotFound) {
+		return bites.Created[IssuedToken]{}, bites.Conflict("you have %d API tokens, the most a user may have: revoke one with DELETE /auth/tokens/{id}", maxTokens)
+	}
+	if err != nil {
+		return bites.Created[IssuedToken]{}, err
+	}
+	return bites.Created[IssuedToken]{Body: IssuedToken{Token: token, Details: t}, Location: "/auth/tokens"}, nil
+}
+
+// ListTokens answers the signed-in user's tokens, newest first: at most maxTokens, so no page.
+func (a *Auth) ListTokens(ctx context.Context, in struct{ User User }) ([]APIToken, error) {
+	return tokensOf.All(ctx, a.db, in.User.ID)
+}
+
+// TokenID is the Input of DELETE /auth/tokens/{id}.
+type TokenID struct {
+	User User
+	ID   int64 `path:"id"`
+}
+
+// RevokeToken deletes a token of the signed-in user, so the next request that carries it is a 401.
+// ExecOne answers 404 when no row was deleted: a token revoked already, and another user's.
+func (a *Auth) RevokeToken(ctx context.Context, in TokenID) (bites.NoContent, error) {
+	return bites.NoContent{}, revokeToken.ExecOne(ctx, a.db, in.ID, in.User.ID)
+}

@@ -103,7 +103,7 @@ In the order the guide teaches them. Each row is one guide page and the referenc
 | [Using the database](./guide/database.md) | [`pg`](./reference/pg.md) | [Database](./design/database.md) |
 | [Storing files](./guide/storage.md) | [`storage`](./reference/storage.md) | [File storage](./design/storage.md) |
 | [Configuration](./guide/configuration.md) | [`config`](./reference/config.md) | [Principles](./design/principles.md) |
-| [Observability](./guide/observability.md) | [Observers, metrics, traces, health](./reference/observability.md), [`otel`](./reference/otel.md) | [Observability](./design/observability.md) |
+| [Observability](./guide/observability.md) | [Observers, metrics, traces, health](./reference/observability.md), [`otel`](./reference/otel.md), [`otelpg`](./reference/otelpg.md) | [Observability](./design/observability.md) |
 | [Testing](./guide/testing.md) | [`bitetest`](./reference/bitetest.md) | [Testing](./design/testing.md) |
 | [Mounting an http.Handler](./guide/mounting-net-http.md) | [`stdhttp`](./reference/stdhttp.md) | [Routing](./design/routing.md) |
 | [The API documentation UI](./guide/api-docs-ui.md) | [`docsui`](./reference/docsui.md) | [OpenAPI](./design/openapi.md) |

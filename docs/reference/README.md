@@ -40,6 +40,7 @@ Every exported name of `bites`, `bitetest` and `stdhttp`, one heading each, with
 | [password](./password.md) | the module that hashes passwords with argon2id into a PHC string, checks them in constant time, says when a stored hash is weaker than the current parameters, and bounds how many hashes run at once |
 | [auth](./auth.md) | the module that signs a user in with `Accounts.Attempt`: a limit per email, a decoy check for an email with no account, one 401 for every failure, a stronger hash stored when the stored one is weak, and `Email`, an address that trims and lower-cases itself |
 | [otel](./otel.md) | the module whose Observer records an OpenTelemetry server span for each request |
+| [otelpg](./otelpg.md) | the module whose Observers record an OpenTelemetry span for each statement of `pg` and each attempt of a `pgjobs` job, the child of the request that ran or enqueued it |
 | [config](./config.md) | the module that fills a typed struct from flags, the environment and files, and lists every wrong setting at once |
 | [zstd](./zstd.md) | the module that adds the `zstd` content coding to response compression |
 | [brotli](./brotli.md) | the module that adds the `br` content coding to response compression |
@@ -702,6 +703,10 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [`otelbites.Tracing`](./otel.md#otelbitestracing)
 - [`otelbites.Config`](./otel.md#otelbitesconfig)
 - [`otelbites.ScopeName`](./otel.md#otelbitesscopename)
+- [`otelpg.Statements`](./otelpg.md#otelpgstatements)
+- [`otelpg.Jobs`](./otelpg.md#otelpgjobs)
+- [`otelpg.Config`](./otelpg.md#otelpgconfig)
+- [`otelpg.ScopeName`](./otelpg.md#otelpgscopename)
 - [`password.Hasher`](./password.md#passwordhasher)
 - [`password.Hasher.Hash`](./password.md#passwordhasherhash)
 - [`password.Hasher.Check`](./password.md#passwordhashercheck)

@@ -122,6 +122,23 @@ func TestACrossSiteRequestCarryingCachedBasicCredentialsIsRefusedEvenWithNoCooki
 	}
 }
 
+func TestARequestWithABearerTokenPassesEvenWithCookiesAndNoOriginAndOneWithoutItIsStillRefused(t *testing.T) {
+	srv := csrfApp(t, appOnly)
+	// A script whose cookie jar kept the token cookie (and a session's) from an earlier GET, with
+	// no Origin and no X-CSRF-Token: the Bearer header is what says no browser forged it.
+	if r := send(srv, transfer("Authorization", "Bearer t0k")); r.Status != 200 {
+		t.Fatalf("a Bearer request with cookies was refused: %d %s", r.Status, r.Text())
+	}
+	if r := send(srv, transfer("Authorization", "Bearer t0k", "Origin", "https://evil.example")); r.Status != 200 {
+		t.Fatalf("a Bearer request was refused for its Origin, which a browser could send only after a preflight: %d", r.Status)
+	}
+	for _, auth := range []string{"", "Basic YWRhOnB3", "Bearer"} {
+		if r := send(srv, transfer("Authorization", auth)); r.Status != 403 {
+			t.Fatalf("a cookie request with Authorization %q and no token passed: %d", auth, r.Status)
+		}
+	}
+}
+
 func TestACrossSiteFormWithNoCookieIsRefusedAsLoginCSRFAndAJSONOrSameSiteOneIsNot(t *testing.T) {
 	srv := csrfApp(t, appOnly)
 	form := "application/x-www-form-urlencoded"

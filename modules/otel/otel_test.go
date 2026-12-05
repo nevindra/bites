@@ -73,6 +73,9 @@ func serve(t *testing.T, tp trace.TracerProvider, opts ...func(*bites.Options)) 
 	})
 	app.Public().Get("/fail", func(context.Context, struct{}) (user, error) { return user{}, errors.New("the database is down") })
 	app.Public().Get("/panic", func(context.Context, struct{}) (user, error) { panic("boom") })
+	app.Public().Get("/dbfail", func(context.Context, struct{}) (user, error) {
+		return user{}, fmt.Errorf("pg: users.go:12 pg.NewQuery[app.User]: %w", dbError{})
+	})
 	app.Public().Get("/slow", func(ctx context.Context, _ struct{}) (user, error) {
 		s.mu.Lock()
 		s.ok = true
@@ -82,6 +85,35 @@ func serve(t *testing.T, tp trace.TracerProvider, opts ...func(*bites.Options)) 
 	})
 	app.Public().Post("/echo", func(_ context.Context, in struct{ Body user }) (user, error) { return in.Body, nil })
 	return bitetest.New(t, app), s, &log
+}
+
+// dbError is a database's error as pgx's *pgconn.PgError is one: its text quotes an argument, and
+// it has the SQLSTATE method.
+type dbError struct{}
+
+func (dbError) Error() string {
+	return `ERROR: invalid input syntax for type integer: "secret@example.com" (SQLSTATE 22P02)`
+}
+func (dbError) SQLState() string { return "22P02" }
+
+func TestA5xxFromADatabasesErrorPutsItsSQLStateOnTheSpanAndNotItsText(t *testing.T) {
+	rec, tp := recorder()
+	srv, _, _ := serve(t, tp)
+	srv.Do(bitetest.Request{Method: "GET", Target: "/dbfail"})
+	s := serverSpan(t, rec)
+	a := attrs(s)
+	if s.Status().Code != codes.Error || a["error.type"].AsString() != "500" || a["db.response.status_code"].AsString() != "22P02" || !strings.Contains(s.Status().Description, "SQLSTATE 22P02") {
+		t.Errorf("status %v attrs %v", s.Status(), a)
+	}
+	all := s.Status().Description
+	for _, e := range s.Events() {
+		for _, kv := range e.Attributes {
+			all += " " + kv.Value.Emit()
+		}
+	}
+	if strings.Contains(all, "secret") || strings.Contains(all, "invalid input") {
+		t.Errorf("the span holds the database error's text, which quotes an argument: %s", all)
+	}
 }
 
 type lockedWriter struct {

@@ -14,6 +14,7 @@ github.com/labstack/echo/v4 v4.16.2/go.mod h1:V/EQaTVHYJH92QhbQe7kFQ4mjgcjxLQQUQ
 github.com/labstack/gommon v0.5.0/go.mod h1:Rzlg7HHy1maLfzBYGg9NZcVuz1sA68HHhLjhcEllYE0=
 github.com/mattn/go-runewidth v0.0.31/go.mod h1:3qAiGCV4Koz/yuveO58qUefmUTRm8r0IGEXZ9jeHp/8=
 github.com/nevindra/bites/modules/httpclient v0.0.0-20261203113421-b7f574aaf6e6/go.mod h1:rP6ZQ6fiM7CTfRpjZ6dUjVQJcFKvO340ZMMkIlK8bvY=
+github.com/nevindra/bites/modules/otel v0.0.0-20261203113421-b7f574aaf6e6/go.mod h1:Cd8JF2Cf9U/TRxL7lldIMNtLqlFBlqKUSMT3MeTBUMo=
 github.com/nevindra/bites/modules/password v0.0.0-20261203113421-b7f574aaf6e6/go.mod h1:AxaOw+VnlQuweHNcZieN6bsEUptKOhEM9sNUIw6gph4=
 github.com/nevindra/bites/modules/pg v0.0.0-20261203113421-b7f574aaf6e6/go.mod h1:N0epcdMNzxmNiGJIWB3543IPMqUO3/hciMeT1coanhM=
 github.com/rogpeppe/go-internal v1.14.1/go.mod h1:MaRKkUm5W0goXpeCfT7UZI6fk/L7L7so1lCWt35ZSgc=

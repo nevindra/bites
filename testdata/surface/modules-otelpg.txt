@@ -1,0 +1,5 @@
+const ScopeName
+field Config.TracerProvider trace.TracerProvider
+func Jobs(cfg Config) pgjobs.Observer
+func Statements(cfg Config) pg.Observer
+type Config struct

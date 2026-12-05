@@ -548,7 +548,7 @@ type Observer interface {
 }
 ```
 
-Observer sees each attempt, as a `bites.Observer` sees a request: `Start` before the handler, returning the `ctx` the handler runs with, and `End` with that `ctx` after the attempt was recorded. The first of `Options.Observers` is the outermost. A panic in either is recovered and logged. A tracing Observer starts its span in `Start` from `bites.TraceFrom(ctx)`, whose `Parent` is the enqueuing request's span, as the otel module does for a request.
+Observer sees each attempt, as a `bites.Observer` sees a request: `Start` before the handler, returning the `ctx` the handler runs with, and `End` with that `ctx` after the attempt was recorded. The first of `Options.Observers` is the outermost. A panic in either is recovered and logged. A tracing Observer starts its span in `Start` from `bites.TraceFrom(ctx)`, whose `Parent` is the enqueuing request's span, as the otel module does for a request; [`otelpg.Jobs`](./otelpg.md#otelpgjobs) is that Observer for OpenTelemetry.
 
 ### `pgjobs.Outcome`
 

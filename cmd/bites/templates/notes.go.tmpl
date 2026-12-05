@@ -14,8 +14,8 @@ import (
 //go:generate go run [[.Core]]/cmd/bites-doc
 
 // Note is one row of the notes table and what the API answers: a column fills the field whose name
-// in snake_case it is (CreatedAt is created_at), and a field tagged default is left to the database
-// while it is zero.
+// in snake_case it is (CreatedAt is created_at), a field tagged default is left to the database
+// while it is zero, and a field tagged updated always.
 type Note struct {
 	// ID is the database's own number for the note.
 	ID int64 `db:",default"`
@@ -29,8 +29,8 @@ type Note struct {
 	Body string
 	// CreatedAt is when the note was made.
 	CreatedAt time.Time `db:",default"`
-	// UpdatedAt is when the note was last changed.
-	UpdatedAt time.Time `db:",default"`
+	// UpdatedAt is when the note was last changed, set by the database's trigger on every update.
+	UpdatedAt time.Time `db:",updated"`
 }
 
 // The statements of the notes, declared once at package level: the pool prepares every one against
@@ -41,13 +41,13 @@ var (
 [[- if .Auth]]
 	findNote   = pg.NewQuery[Note](`SELECT id, author_id, title, body, created_at, updated_at FROM notes WHERE id = $1 AND author_id = $2`)
 	notesOf    = pg.NewFeed[Note](`SELECT id, author_id, title, body, created_at, updated_at FROM notes WHERE author_id = $1`, pg.Desc("id"))
-	updateNote = pg.NewQuery[Note](`UPDATE notes SET title = $3, body = $4, updated_at = now() WHERE id = $1 AND author_id = $2
+	updateNote = pg.NewQuery[Note](`UPDATE notes SET title = $3, body = $4 WHERE id = $1 AND author_id = $2
 		RETURNING id, author_id, title, body, created_at, updated_at`)
 	deleteNote = pg.NewStatement(`DELETE FROM notes WHERE id = $1 AND author_id = $2`)
 [[- else]]
 	findNote   = pg.NewQuery[Note](`SELECT id, title, body, created_at, updated_at FROM notes WHERE id = $1`)
 	allNotes   = pg.NewFeed[Note](`SELECT id, title, body, created_at, updated_at FROM notes`, pg.Desc("id"))
-	updateNote = pg.NewQuery[Note](`UPDATE notes SET title = $2, body = $3, updated_at = now() WHERE id = $1
+	updateNote = pg.NewQuery[Note](`UPDATE notes SET title = $2, body = $3 WHERE id = $1
 		RETURNING id, title, body, created_at, updated_at`)
 	deleteNote = pg.NewStatement(`DELETE FROM notes WHERE id = $1`)
 [[- end]]
@@ -71,7 +71,7 @@ type NoteBody struct {
 // CreateNote is the Input of POST /notes: each field says where it is read from.
 type CreateNote struct {
 [[- if .Auth]]
-	User User // the signed-in user, from the session
+	User User // the signed-in user, from the session or an API token
 [[- end]]
 	Body NoteBody
 }

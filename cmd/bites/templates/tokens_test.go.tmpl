@@ -1,0 +1,284 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"reflect"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"[[.Core]]/bitetest"
+)
+
+// startTokens serves the app on a database of the test's own, with a clock the test moves, and
+// answers a client signed in as a new user of email, with its Deps.
+func startTokens(t *testing.T) (*bitetest.Client, Deps, *bitetest.Clock) {
+	t.Helper()
+	d, clock := testDeps(t), bitetest.NewClock()
+	d.Clock = clock
+	return actingAs(t, bitetest.New(t, newApp(d)), d, adaEmail), d, clock
+}
+
+// makeToken makes a token through the API with the session of c, and answers what POST /auth/tokens answered.
+func makeToken(t *testing.T, c *bitetest.Client, body map[string]any) IssuedToken {
+	t.Helper()
+	return bitetest.JSON[IssuedToken](c.Post("/auth/tokens", body).Expect(201))
+}
+
+// bearer is a client with no cookie that sends token, as a script does.
+func bearer(c *bitetest.Client, token string) *bitetest.Client {
+	return c.Fresh().WithHeader("Authorization", "Bearer "+token)
+}
+
+func TestATokenIsAnsweredOnceAndOpensTheRoutesOfItsAbilities(t *testing.T) {
+	t.Parallel()
+	c, _, _ := startTokens(t)
+	issued := makeToken(t, c, map[string]any{"name": "deploy script", "abilities": []Ability{NotesRead, NotesWrite}})
+	if !strings.HasPrefix(issued.Token, tokenPrefix) || issued.Details.Name != "deploy script" {
+		t.Fatalf("issued %+v", issued)
+	}
+
+	script := bearer(c, issued.Token)
+	if got := bitetest.JSON[User](script.Get("/auth/me").Expect(200)); got.Email != adaEmail {
+		t.Fatalf("me with the token: %+v", got)
+	}
+	n := bitetest.JSON[Note](script.Post("/notes", NoteBody{Title: "from the script"}).Expect(201))
+	// The session reads what the token wrote: they are the same user.
+	c.Get("/notes/" + strconv.FormatInt(n.ID, 10)).Expect(200)
+}
+
+func TestTheListOfTokensHoldsNeitherATokenNorItsHash(t *testing.T) {
+	t.Parallel()
+	c, _, _ := startTokens(t)
+	issued := makeToken(t, c, map[string]any{"name": "ci", "abilities": []Ability{NotesRead}})
+	r := c.Get("/auth/tokens").Expect(200)
+	list := bitetest.JSON[ []APIToken](r)
+	if len(list) != 1 || list[0].ID != issued.Details.ID || list[0].Name != "ci" {
+		t.Fatalf("list: %s", r.Text())
+	}
+	if strings.Contains(r.Text(), issued.Token) || strings.Contains(r.Text(), "hash") {
+		t.Fatalf("the list answers the token or its hash: %s", r.Text())
+	}
+}
+
+func TestARevokedTokenIsA401AndRevokingItAgainIsA404(t *testing.T) {
+	t.Parallel()
+	c, _, _ := startTokens(t)
+	issued := makeToken(t, c, map[string]any{"name": "ci", "abilities": []Ability{NotesRead}})
+	script := bearer(c, issued.Token)
+	script.Get("/notes").Expect(200)
+	path := "/auth/tokens/" + strconv.FormatInt(issued.Details.ID, 10)
+	c.Delete(path).Expect(204)
+	script.Get("/notes").Expect(401)
+	c.Delete(path).Expect(404)
+}
+
+func TestRevokingAnotherUsersTokenIsA404AndTheTokenStillWorks(t *testing.T) {
+	t.Parallel()
+	ada, d, _ := startTokens(t)
+	issued := makeToken(t, ada, map[string]any{"name": "ci", "abilities": []Ability{NotesRead}})
+	grace := actingAs(t, ada.Fresh(), d, "grace@example.com")
+	grace.Delete("/auth/tokens/" + strconv.FormatInt(issued.Details.ID, 10)).Expect(404)
+	bearer(ada, issued.Token).Get("/notes").Expect(200)
+}
+
+func TestAnExpiredTokenIsTheSame401AsAnUnknownOne(t *testing.T) {
+	t.Parallel()
+	c, _, clock := startTokens(t)
+	issued := makeToken(t, c, map[string]any{"name": "a day", "abilities": []Ability{NotesRead}, "expires_in_days": 1})
+	bearer(c, issued.Token).Get("/notes").Expect(200)
+	clock.Advance(24 * time.Hour)
+	expired := bearer(c, issued.Token).Get("/notes").Expect(401)
+	unknown := bearer(c, newToken()).Get("/notes").Expect(401)
+	type problem struct {
+		Status int
+		Detail string
+	}
+	if bitetest.JSON[problem](expired) != bitetest.JSON[problem](unknown) || expired.Get("WWW-Authenticate") != unknown.Get("WWW-Authenticate") {
+		t.Fatalf("expired: %s %s\nunknown: %s %s", expired.Get("WWW-Authenticate"), expired.Text(), unknown.Get("WWW-Authenticate"), unknown.Text())
+	}
+}
+
+func TestATokenWithoutTheAbilityOfARouteIsA403NamingIt(t *testing.T) {
+	t.Parallel()
+	c, _, _ := startTokens(t)
+	issued := makeToken(t, c, map[string]any{"name": "read only", "abilities": []Ability{NotesRead}})
+	script := bearer(c, issued.Token)
+	script.Get("/notes").Expect(200)
+	r := script.Post("/notes", NoteBody{Title: "not allowed"}).Expect(403)
+	if !strings.Contains(r.Text(), string(NotesWrite)) {
+		t.Fatalf("the 403 does not name the ability: %s", r.Text())
+	}
+	// The session has every ability.
+	c.Post("/notes", NoteBody{Title: "allowed"}).Expect(201)
+}
+
+func TestAUserWithTheMostTokensGetsA409UntilOneIsRevoked(t *testing.T) {
+	t.Parallel()
+	c, d, _ := startTokens(t)
+	issued := makeToken(t, c, map[string]any{"name": "first", "abilities": []Ability{NotesRead}})
+	_, err := d.DB.Exec(context.Background(), `INSERT INTO api_tokens (user_id, name, token_hash, abilities)
+		SELECT user_id, 'more', sha256(n::text::bytea), abilities FROM api_tokens, generate_series(2, $1) AS n`, maxTokens)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := c.Post("/auth/tokens", map[string]any{"name": "one too many", "abilities": []Ability{NotesRead}}).Expect(409)
+	if !strings.Contains(r.Text(), "revoke one") {
+		t.Fatalf("the 409 does not say what to do: %s", r.Text())
+	}
+	c.Delete("/auth/tokens/" + strconv.FormatInt(issued.Details.ID, 10)).Expect(204)
+	makeToken(t, c, map[string]any{"name": "in its place", "abilities": []Ability{NotesRead}})
+}
+
+func TestAnUnknownAbilityOrAnExpiryPastAYearIsA400NamingTheField(t *testing.T) {
+	t.Parallel()
+	c, _, _ := startTokens(t)
+	c.Post("/auth/tokens", map[string]any{"name": "x", "abilities": []string{"notes:read", "notes:delete"}}).ExpectInvalid("body.abilities[1]")
+	c.Post("/auth/tokens", map[string]any{"name": "x", "abilities": []string{}}).ExpectInvalid("body.abilities")
+	c.Post("/auth/tokens", map[string]any{"name": "x", "abilities": []Ability{NotesRead}, "expires_in_days": 366}).ExpectInvalid("body.expires_in_days")
+}
+
+// TestEveryAbilityCanBeGivenToAToken holds the constants and the oneof of CreateToken together: an
+// ability declared and not in the oneof would be refused at creation.
+func TestEveryAbilityCanBeGivenToAToken(t *testing.T) {
+	t.Parallel()
+	field, _ := reflect.TypeFor[CreateToken]().FieldByName("Body")
+	abilitiesField, _ := field.Type.FieldByName("Abilities")
+	_, oneof, _ := strings.Cut(abilitiesField.Tag.Get("validate"), "oneof=")
+	for _, a := range abilities {
+		if !strings.Contains(" "+oneof+" ", " "+string(a)+" ") {
+			t.Errorf("the ability %s is not in the oneof of CreateToken.Body.Abilities (%s): add it there", a, oneof)
+		}
+	}
+	c, _, _ := startTokens(t)
+	makeToken(t, c, map[string]any{"name": "all", "abilities": abilities})
+}
+
+func TestATokenCannotManageTokensOrSessions(t *testing.T) {
+	t.Parallel()
+	c, _, _ := startTokens(t)
+	issued := makeToken(t, c, map[string]any{"name": "ci", "abilities": []Ability{NotesRead, NotesWrite}})
+	script := bearer(c, issued.Token)
+	for _, r := range []*bitetest.Response{
+		script.Post("/auth/tokens", map[string]any{"name": "more", "abilities": []Ability{NotesRead}}),
+		script.Get("/auth/tokens"),
+		script.Delete("/auth/tokens/" + strconv.FormatInt(issued.Details.ID, 10)),
+		script.Post("/auth/sign-out-everywhere", nil),
+	} {
+		// The token alone is the session's 401, which says the request carries no session.
+		if r.Status != 401 || !strings.Contains(r.Text(), "no session") {
+			t.Errorf("%d %s", r.Status, r.Text())
+		}
+	}
+	// Beside the session's cookie, the token is bySession's 403: it never acts as its owner there.
+	c.WithHeader("Authorization", "Bearer "+issued.Token).Get("/auth/tokens").Expect(403)
+	c.Get("/auth/me").Expect(200) // the session was not signed out
+}
+
+func TestABadTokenBesideAGoodSessionIsA401(t *testing.T) {
+	t.Parallel()
+	c, _, _ := startTokens(t)
+	c.WithHeader("Authorization", "Bearer "+newToken()).Get("/notes").Expect(401)
+	c.Get("/notes").Expect(200)
+}
+
+func TestTheLastUseOfATokenIsWrittenAtMostOnceAMinute(t *testing.T) {
+	t.Parallel()
+	c, d, clock := startTokens(t)
+	issued := makeToken(t, c, map[string]any{"name": "ci", "abilities": []Ability{NotesRead}})
+	lastUsed := func() time.Time {
+		t.Helper()
+		list := bitetest.JSON[ []APIToken](c.Get("/auth/tokens").Expect(200))
+		at, _ := list[0].LastUsedAt.Get()
+		return at
+	}
+	if !lastUsed().IsZero() {
+		t.Fatal("a token never used has a last use")
+	}
+	script := bearer(c, issued.Token)
+	first := clock.Now()
+	script.Get("/notes").Expect(200)
+	clock.Advance(30 * time.Second)
+	script.Get("/notes").Expect(200)
+	if got := lastUsed(); !got.Equal(first) {
+		t.Fatalf("after a use 30 seconds later: last used %v, want %v", got, first)
+	}
+	clock.Advance(30 * time.Second)
+	script.Get("/notes").Expect(200)
+	if got := lastUsed(); !got.Equal(clock.Now()) {
+		t.Fatalf("after a use a minute later: last used %v, want %v", got, clock.Now())
+	}
+	// Requests at once each read a last use older than a minute; the statement writes it for one.
+	if n, err := touchToken.Exec(context.Background(), d.DB, issued.Details.ID, clock.Now(), clock.Now().Add(-tokenUseEvery)); err != nil || n != 0 {
+		t.Fatalf("a second write in the same minute changed %d rows (%v), want 0", n, err)
+	}
+}
+
+func TestAPasswordResetRevokesEveryToken(t *testing.T) {
+	t.Parallel()
+	srv, box, _ := startAuth(t)
+	b := signUp(t, srv, adaEmail, "the old password")
+	issued := makeToken(t, b, map[string]any{"name": "ci", "abilities": []Ability{NotesRead}})
+	bearer(srv, issued.Token).Get("/notes").Expect(200)
+	srv.Fresh().Post("/auth/password-reset", map[string]string{"email": adaEmail}).Expect(202)
+	srv.Fresh().Post("/auth/password-reset/confirm?"+box.last(t, adaEmail), map[string]string{"password": "the new password"}).Expect(204)
+	bearer(srv, issued.Token).Get("/notes").Expect(401)
+}
+
+// A script sends no Origin and no Sec-Fetch-Site. CSRF lets its token through, since it carries no
+// cookie, and still refuses a session cookie sent that way.
+func TestATokenNeedsNoCSRFCheckAndASessionCookieStillDoes(t *testing.T) {
+	t.Parallel()
+	c, _, _ := startTokens(t)
+	issued := makeToken(t, c, map[string]any{"name": "ci", "abilities": []Ability{NotesWrite}})
+	bearer(c, issued.Token).WithHeader("Sec-Fetch-Site", "").Post("/notes", NoteBody{Title: "from a script"}).Expect(201)
+	// A script whose cookie jar kept the session's and the CSRF cookie: the Bearer header still passes.
+	c.WithHeader("Authorization", "Bearer "+issued.Token).WithHeader("Sec-Fetch-Site", "").Post("/notes", NoteBody{Title: "from a jar"}).Expect(201)
+	c.WithHeader("Sec-Fetch-Site", "").Post("/notes", NoteBody{Title: "forged"}).Expect(403)
+}
+
+func TestTheAPIDocumentOffersTheSessionOrATokenOnTheNotesAndNeverNeither(t *testing.T) {
+	t.Parallel()
+	d := placeholderDeps()
+	defer d.DB.Close()
+	var doc struct {
+		Paths map[string]map[string]struct {
+			Security []map[string][]string
+		}
+	}
+	raw, err := newApp(d).OpenAPIDocument()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []struct{ path, method string }{{"/notes", "post"}, {"/notes", "get"}, {"/auth/me", "get"}} {
+		security := doc.Paths[op.path][op.method].Security
+		var bearer, cookie bool
+		for _, alt := range security {
+			if len(alt) == 0 {
+				t.Errorf("%s %s offers a call with no credential: %v", op.method, op.path, security)
+			}
+			_, b := alt["bearerAuth"]
+			_, c := alt["cookieAuth.__Host-session"]
+			bearer, cookie = bearer || (b && len(alt) == 1), cookie || (c && len(alt) == 1)
+		}
+		if !bearer || !cookie {
+			t.Errorf("%s %s does not offer the token and the session each alone: %v", op.method, op.path, security)
+		}
+	}
+	// The routes that manage tokens and sessions take the session alone, and say so.
+	for _, op := range []struct{ path, method string }{{"/auth/tokens", "post"}, {"/auth/tokens", "get"}, {"/auth/tokens/{id}", "delete"}, {"/auth/sign-out", "post"}, {"/auth/sign-out-everywhere", "post"}} {
+		security := doc.Paths[op.path][op.method].Security
+		if len(security) != 1 || len(security[0]) != 1 {
+			t.Errorf("%s %s offers %v; want the session cookie alone", op.method, op.path, security)
+			continue
+		}
+		if _, ok := security[0]["cookieAuth.__Host-session"]; !ok {
+			t.Errorf("%s %s offers %v; want the session cookie alone", op.method, op.path, security)
+		}
+	}
+}

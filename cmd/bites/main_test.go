@@ -216,8 +216,10 @@ func TestBitesNewWritesTheFilesOfEachVariantAndPrintsTheNextCommands(t *testing.
 			t.Errorf("%s was not written: %v", f, err)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(dir, "auth.go")); err == nil {
-		t.Error("auth.go was written without -auth")
+	for _, f := range []string{"auth.go", "tokens.go", "migrations/0003_create_api_tokens.sql"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err == nil {
+			t.Errorf("%s was written without -auth", f)
+		}
 	}
 	if !strings.Contains(out, "go mod tidy") || !strings.Contains(out, "AGENTS.md") {
 		t.Errorf("the next commands are not printed:\n%s", out)
@@ -228,7 +230,7 @@ func TestBitesNewWritesTheFilesOfEachVariantAndPrintsTheNextCommands(t *testing.
 	if code, _, errOut := newApp(t, "example.com/notes", authDir, "-local", repoRoot(t), "--auth"); code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut)
 	}
-	for _, f := range []string{"auth.go", "auth_test.go", "jobs_test.go", "migrations/0001_create_users.sql", "migrations/0002_create_notes.sql"} {
+	for _, f := range []string{"auth.go", "auth_test.go", "tokens.go", "tokens_test.go", "jobs_test.go", "migrations/0001_create_users.sql", "migrations/0002_create_notes.sql", "migrations/0003_create_api_tokens.sql"} {
 		if _, err := os.Stat(filepath.Join(authDir, f)); err != nil {
 			t.Errorf("-auth: %s was not written: %v", f, err)
 		}

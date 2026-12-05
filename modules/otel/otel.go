@@ -23,6 +23,7 @@ package otelbites
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 
@@ -91,6 +92,7 @@ const (
 	keyServer         = "server.address"
 	keyUserAgent      = "user_agent.original"
 	keyErrorType      = "error.type"
+	keyDBStatus       = "db.response.status_code"
 )
 
 // knownMethod reports whether m is one of the methods the conventions name; any other is
@@ -205,16 +207,14 @@ func (o *tracing) End(ctx context.Context, req bites.Request, out bites.Outcome)
 	case out.Status >= 500:
 		attrs = append(attrs, attribute.String(keyErrorType, strconv.Itoa(out.Status)))
 		if out.Err != nil {
-			span.RecordError(out.Err)
-			span.SetStatus(codes.Error, out.Err.Error())
+			attrs = recordError(span, out.Err, attrs)
 		} else {
 			span.SetStatus(codes.Error, "")
 		}
 	case out.Err != nil && out.Streamed:
 		// A stream cut by its function's error after a 2xx head: the status says nothing of it.
 		attrs = append(attrs, attribute.String(keyErrorType, "stream"))
-		span.RecordError(out.Err)
-		span.SetStatus(codes.Error, out.Err.Error())
+		attrs = recordError(span, out.Err, attrs)
 	}
 	if out.Upgraded {
 		attrs = append(attrs, attribute.Bool("bites.upgraded", true))
@@ -230,4 +230,27 @@ func (o *tracing) End(ctx context.Context, req bites.Request, out bites.Outcome)
 	}
 	span.SetAttributes(attrs...)
 	span.End()
+}
+
+// sqlStater is a database's error, found by the SQLSTATE it answers with: *pgconn.PgError of pgx
+// has the method, and so does any error that wraps one with %w, as modules/pg's errors of a
+// statement Postgres refused do. An error pgx makes before sending (an argument it cannot encode,
+// whose text quotes the argument) has no SQLSTATE and is not found: its text reaches the span. The
+// module names no driver, so it imports none.
+type sqlStater interface{ SQLState() string }
+
+// recordError puts the application's error on the span: its text as the status and the exception
+// event, unless a database's error is in its chain, whose text can quote a value of the row or an
+// argument ("invalid input syntax for type integer: \"...\""): then only its SQLSTATE is on the
+// span, as db.response.status_code, and the text stays in the log of the 500.
+func recordError(span trace.Span, err error, attrs []attribute.KeyValue) []attribute.KeyValue {
+	var db sqlStater
+	if errors.As(err, &db) {
+		code := db.SQLState()
+		span.SetStatus(codes.Error, "the database answered SQLSTATE "+code+"; the error's text is in the log and not on the span, since it can quote a value")
+		return append(attrs, attribute.String(keyDBStatus, code))
+	}
+	span.RecordError(err)
+	span.SetStatus(codes.Error, err.Error())
+	return attrs
 }

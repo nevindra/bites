@@ -28,7 +28,7 @@ func (h *Users) Get(ctx context.Context, in struct {
 }
 ```
 
-**Rows and fields.** A result's columns fill the exported fields of `T` by name: a field's column is its name in snake_case (`bites.SnakeCase`: `CreatedAt` is `created_at`, `UserID` is `user_id`), or the name its `db` tag gives (`` `db:"mail"` ``). `db:"-"` leaves a field out; unexported fields are not columns; an embedded struct's fields are the row's. The tag's options are `key` and `default` (see [`pg.NewTable`](#pgnewtable)). A field that may be NULL is a `bites.Opt` (absent for NULL) or a pointer. `T` may instead be one scalar (`int64`, `string`, `bool`, `time.Time`, a type pgx reads) for a statement of one column. Errors that a result does not fit begin with the declaration:
+**Rows and fields.** A result's columns fill the exported fields of `T` by name: a field's column is its name in snake_case (`bites.SnakeCase`: `CreatedAt` is `created_at`, `UserID` is `user_id`), or the name its `db` tag gives (`` `db:"mail"` ``). `db:"-"` leaves a field out; unexported fields are not columns; an embedded struct's fields are the row's. The tag's options are `key`, `default` and `updated` (see [`pg.NewTable`](#pgnewtable)). A field that may be NULL is a `bites.Opt` (absent for NULL) or a pointer. `T` may instead be one scalar (`int64`, `string`, `bool`, `time.Time`, a type pgx reads) for a statement of one column. Errors that a result does not fit begin with the declaration:
 
 | What does not fit | Error contains |
 |---|---|
@@ -141,8 +141,9 @@ NewTable declares the table `name` (a lower-case name, or `schema.name`), which 
 
 - **The key** is the fields tagged `` `db:",key"` ``, or else the field whose column is `id`. `Update` finds the row by it.
 - **A field tagged `` `db:",default"` `` is left out of `Insert` and `Update` while it holds its zero value**, so the column's default applies on an insert (a `bigserial` key, `DEFAULT now()`) and the stored value stays on an update; a field that is set is written. `Check` refuses the tag on a column that has no default.
+- **A field tagged `` `db:",updated"` `` is never written by `Insert` or `Update`, whatever it holds**: the database sets it, the column's default on an insert and a `BEFORE UPDATE` row trigger on every update, so a declared `Statement` that updates the row sets it too, and both writes read it back. `Check` refuses the tag on a column with no default (`Note.UpdatedAt is tagged updated, and the column "updated_at" of notes has no default ... give the column DEFAULT now() in a migration`) and on a table with no enabled `BEFORE UPDATE` row trigger whose function names the column (`Note.UpdatedAt is tagged updated, and notes has no BEFORE UPDATE row trigger that sets the column "updated_at" ... CREATE FUNCTION set_updated_at() ... CREATE TRIGGER notes_updated_at BEFORE UPDATE ON notes FOR EACH ROW EXECUTE FUNCTION set_updated_at();`). A trigger limited to some columns (`BEFORE UPDATE OF title`) or by a `WHEN` is refused too, since it does not fire on every update. The function is not run, so a trigger that names the column and does not set it passes.
 
-It panics, naming the line, for a name that is not a lower-case SQL name or `schema.name` (`the table name "Users" is not a lower-case SQL name`), a `T` that cannot be a row (as `NewQuery`), a scalar `T`, and a `T` with no key (`has no key, so Update cannot find its row: name the key field ID, or tag the key fields db:",key"`).
+It panics, naming the line, for a name that is not a lower-case SQL name or `schema.name` (`the table name "Users" is not a lower-case SQL name`), a `T` that cannot be a row (as `NewQuery`), a scalar `T`, a field tagged `updated` beside `key` or `default` (`Note.UpdatedAt is tagged updated with key or default ... tag it updated only`), and a `T` with no key (`has no key, so Update cannot find its row: name the key field ID, or tag the key fields db:",key"`).
 
 ### `pg.Table`
 
@@ -613,7 +614,7 @@ func Open(url bites.Secret, o Options) *Pool
 
 Open makes the [`Pool`](#pgpool) for `url` with the limits of `o`. It opens no connection and returns no error, so a database that is down when the program starts is not a crash of `main`: the app's start reports it, from the pool's [`Check`](#pgpoolcheck). `url` is a `bites.Secret` (a `config.Load` field of that type, or `bites.NewSecret(s)`), so the password never prints; a URL pgx cannot read is kept by the pool and returned by `Check` and by every statement run on it, naming the line of `Open` and never the password (`pg.Open: the database URL (main.go:14) is not a Postgres connection string: ...: give postgres://user:password@host:5432/database`).
 
-It panics, naming the line, for what cannot be a setting: a negative `MaxConns` (`Options.MaxConns is -1, which is not a number of connections: leave it 0 for the default ...`), and an `Observer` together with `Log` or `SlowQuery`. A Pool that is not given to `app.Manage` is closed with `Close`.
+It panics, naming the line, for what cannot be a setting: a negative `MaxConns` (`Options.MaxConns is -1, which is not a number of connections: leave it 0 for the default ...`), and a nil Observer in `Observers` (`Options.Observers[1] is nil: give the function that is told of each statement, or leave it out`). A Pool that is not given to `app.Manage` is closed with `Close`.
 
 ### `pg.Pool`
 
@@ -681,7 +682,7 @@ type Options struct {
 	IdleInTransactionTimeout time.Duration
 	SlowQuery                time.Duration
 	Log                      *slog.Logger
-	Observer                 Observer
+	Observers                []Observer
 }
 ```
 
@@ -689,9 +690,9 @@ Options are the limits of the [`Pool`](#pgpool) `Open` makes and what it reports
 
 - **`SlowQuery`** is how long a statement may take before the pool logs it at Warn; 0 is 500 milliseconds, negative none. The line is written on the logger of the request (`bites.Logger` of the statement's context, so it carries `request_id` and the route) with `where` (the declaration), `verb`, `duration`, `rows`, `args` (how many), `threshold`, the `sqlstate` of an error and never its text, and never an argument. A statement not declared with `pg` says so in the line.
 - **`Log`** is the logger the lines go to. Nil writes the slow statements on the request's logger and nothing else. A logger given here receives the slow statements and also every statement as a Debug line, which its handler shows or drops; Debug lines are written only to a logger given here, because asking the request's logger whether Debug is on would cost an allocation for each statement.
-- **`Observer`** is told of every statement (see [`pg.Observer`](#pgobserver)) and replaces the logging above, for metrics or a log of the application's own. `Open` panics for it together with `Log` or `SlowQuery` (`pg.Open: Options.Observer replaces the logging, so Options.Log and Options.SlowQuery would be ignored`).
+- **`Observers`** are told of every statement (see [`pg.Observer`](#pgobserver)), in the order given, after the logging above, which they do not replace: for metrics, OpenTelemetry spans ([`otelpg.Statements`](./otelpg.md#otelpgstatements)) or a log of the application's own. `Open` panics for a nil one, naming its index ([ADR 0116](../adr/0116-statements-and-job-attempts-are-spans-of-a-module-of-their-own-and-the-pools-log-stays.md)).
 
-With `SlowQuery` negative and neither `Log` nor `Observer`, no tracer is installed and nothing is paid. Reporting costs one allocation for each statement ([ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md)).
+With `SlowQuery` negative, no `Log` and no `Observers`, no tracer is installed and nothing is paid. Reporting costs one allocation for each statement, the same with the log alone, with `Observers` alone or with both, since they are joined into one function at `Open` ([ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md)).
 
 ### `pg.Event`
 
@@ -728,7 +729,7 @@ Observe returns a DB that runs every statement on `db` and tells `fn` of each af
 db := pg.Observe(pool, func(ctx context.Context, e pg.Event) { metrics.Observe(e.Where, e.Duration) })
 ```
 
-A transaction begun on the result, a `pg.Tx` on it and the savepoints in it are observed too, and the result is a `pgx.Tx` exactly when `db` is one, so `pg.Tx` and the refusal of a row lock outside a transaction treat it as `db`. A copy, a batch or a prepared statement made with the `pgx.Tx` it gives is not observed: declare the statement. It costs a call of `fn` and one allocation for a query. The pool `Open` makes already reports to its `Options.Observer` or its log, so wrapping that pool for the same purpose reports each statement twice. It panics, naming the line, for a nil `db` or `fn`.
+A transaction begun on the result, a `pg.Tx` on it and the savepoints in it are observed too, and the result is a `pgx.Tx` exactly when `db` is one, so `pg.Tx` and the refusal of a row lock outside a transaction treat it as `db`. A copy, a batch or a prepared statement made with the `pgx.Tx` it gives is not observed: declare the statement. It costs a call of `fn` and one allocation for a query. The pool `Open` makes already reports to its `Options.Observers` and its log, so wrapping that pool for the same purpose reports each statement twice. It panics, naming the line, for a nil `db` or `fn`.
 
 ### `pg.Seed`
 

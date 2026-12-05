@@ -117,11 +117,17 @@ func checkStmt(ctx context.Context, db DB, s stmt) (problems []string, err error
 // NOT NULL columns with no default T lacks, and the default tags on columns with no default.
 func checkTable(ctx context.Context, tx pgx.Tx, tm *pgtype.Map, t *tableFacts, params []uint32) []string {
 	var problems []string
+	var written []field // the insert's parameters: every field but the updated ones
+	for _, f := range t.rt.fields {
+		if !f.upd {
+			written = append(written, f)
+		}
+	}
 	for i, oid := range params {
-		if i >= len(t.rt.fields) {
+		if i >= len(written) {
 			break
 		}
-		f := t.rt.fields[i]
+		f := written[i]
 		if !canEncode(tm, oid, encodeSample(f)) {
 			problems = append(problems, fmt.Sprintf("%s (%s) cannot be written to the column %q, which is %s: change the field's type", f.goName, f.typ, f.column, typeName0(tm, oid)))
 		}
@@ -145,12 +151,45 @@ func checkTable(ctx context.Context, tx pgx.Tx, tm *pgtype.Map, t *tableFacts, p
 			problems = append(problems, fmt.Sprintf("the column %q of %s is GENERATED ALWAYS AS IDENTITY, which refuses a value, and %s is not tagged default, so Insert would write it and Postgres would refuse the row: tag the field db:\",default\"", name, t.name, t.rt.fields[i].goName))
 		case ok && t.rt.fields[i].def && !hasDefault:
 			problems = append(problems, fmt.Sprintf("%s is tagged default, and the column %q of %s has no default, so a zero %s would be written as NULL: give the column a DEFAULT in a migration, or drop the tag", t.rt.fields[i].goName, name, t.name, t.rt.fields[i].goName))
+		case ok && t.rt.fields[i].upd && !hasDefault:
+			problems = append(problems, fmt.Sprintf("%s is tagged updated, and the column %q of %s has no default, so Insert, which never writes it, would leave it NULL: give the column DEFAULT now() in a migration", t.rt.fields[i].goName, name, t.name))
 		}
 	}
 	if err := rows.Err(); err != nil {
 		problems = append(problems, "reading its columns: "+err.Error())
 	}
+	rows.Close()
+	for _, f := range t.rt.fields {
+		if f.upd {
+			problems = append(problems, checkUpdatedTrigger(ctx, tx, t, f)...)
+		}
+	}
 	return problems
+}
+
+// checkUpdatedTrigger holds a field tagged updated to a trigger that sets its column: an enabled
+// BEFORE UPDATE row trigger on the table, with no column list (UPDATE OF) and no WHEN, so it fires
+// on every update, whose function names the column as a word. The function is not run, so a trigger
+// that names the column and does not set it passes; one that is missing, disabled, AFTER, per
+// statement, limited to some updates, or that sets another column is refused.
+func checkUpdatedTrigger(ctx context.Context, tx pgx.Tx, t *tableFacts, f field) []string {
+	var n int
+	err := tx.QueryRow(ctx, `SELECT count(*) FROM pg_trigger tg JOIN pg_proc p ON p.oid = tg.tgfoid
+		WHERE tg.tgrelid = $1::regclass AND NOT tg.tgisinternal AND tg.tgenabled <> 'D'
+		AND tg.tgtype & 1 = 1 AND tg.tgtype & 2 = 2 AND tg.tgtype & 16 = 16
+		AND cardinality(tg.tgattr::int2[]) = 0 AND tg.tgqual IS NULL
+		AND p.prosrc ~* ('\m' || $2 || '\M')`, t.ref, f.column).Scan(&n)
+	if err != nil {
+		return []string{"reading its triggers: " + err.Error()}
+	}
+	if n > 0 {
+		return nil
+	}
+	table := t.name
+	if _, name, ok := strings.Cut(t.name, "."); ok {
+		table = name
+	}
+	return []string{fmt.Sprintf("%s is tagged updated, and %s has no BEFORE UPDATE row trigger that sets the column %q, so an update would leave it as it was: add one in a migration, CREATE FUNCTION set_%s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.%s := now(); RETURN NEW; END $$; CREATE TRIGGER %s_%s BEFORE UPDATE ON %s FOR EACH ROW EXECUTE FUNCTION set_%s();", f.goName, t.name, f.column, f.column, f.column, table, f.column, t.name, f.column)}
 }
 
 func fieldNames(fds []pgconn.FieldDescription) string {

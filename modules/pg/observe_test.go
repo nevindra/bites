@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -214,7 +215,7 @@ func TestAPoolWithALoggerWritesEveryStatementAtDebugAndASlowOneAtWarnAndNoSQLSta
 
 func TestAPoolTellsTheObserverOfEveryStatementInATransactionToo(t *testing.T) {
 	var rec recorder
-	p := poolFor(t, Options{Observer: rec.observe})
+	p := poolFor(t, Options{Observers: []Observer{rec.observe}})
 	err := Tx(ctx, p, TxOptions{}, func(tx DB) error {
 		_, err := countUsers.One(ctx, tx)
 		if err != nil {
@@ -231,28 +232,54 @@ func TestAPoolTellsTheObserverOfEveryStatementInATransactionToo(t *testing.T) {
 	}
 }
 
-func TestOpenRefusesAnObserverTogetherWithALogOrASlowQueryAndInstallsNoTracerWhenNoneIsWanted(t *testing.T) {
+func TestOpenRefusesANilObserverNamingTheLineAndInstallsNoTracerWhenNoneIsWanted(t *testing.T) {
 	t.Parallel()
 	obs := func(context.Context, Event) {}
-	for _, o := range []Options{{Observer: obs, SlowQuery: time.Second}, {Observer: obs, Log: slog.Default()}} {
-		func() {
-			defer func() {
-				p := recover()
-				err, _ := p.(error)
-				mustContain(t, err, "observe_test.go:", "pg.Open", "Options.Observer replaces the logging", "Log", "SlowQuery")
-			}()
-			Open(bites.NewSecret("postgres://u:p@127.0.0.1:1/app"), o)
+	func() {
+		defer func() {
+			p := recover()
+			err, _ := p.(error)
+			mustContain(t, err, "observe_test.go:", "pg.Open", "Options.Observers[1] is nil")
 		}()
-	}
+		Open(bites.NewSecret("postgres://u:p@127.0.0.1:1/app"), Options{Observers: []Observer{obs, nil}})
+	}()
 	for _, c := range []struct {
 		o      Options
 		tracer bool
-	}{{Options{}, true}, {Options{SlowQuery: -1}, false}, {Options{SlowQuery: -1, Log: slog.Default()}, true}, {Options{Observer: obs}, true}} {
+	}{{Options{}, true}, {Options{SlowQuery: -1}, false}, {Options{SlowQuery: -1, Log: slog.Default()}, true}, {Options{Observers: []Observer{obs}}, true}, {Options{SlowQuery: -1, Observers: []Observer{obs}}, true}, {Options{SlowQuery: -1, Observers: []Observer{}}, false}} {
 		p := Open(bites.NewSecret("postgres://u:p@127.0.0.1:1/app"), c.o)
 		if got := p.ConnConfig().Tracer != nil; got != c.tracer {
 			t.Errorf("Options %+v: tracer installed = %v, want %v", c.o, got, c.tracer)
 		}
 		p.Close()
+	}
+}
+
+func TestAPoolWithObserversStillLogsASlowStatementAndTellsEachObserverInOrder(t *testing.T) {
+	if noDB != "" {
+		t.Skip(noDB)
+	}
+	var buf bytes.Buffer
+	var order []string
+	var mu sync.Mutex
+	note := func(name string) Observer {
+		return func(_ context.Context, e Event) {
+			mu.Lock()
+			defer mu.Unlock()
+			order = append(order, name+" "+e.Verb)
+		}
+	}
+	p := poolFor(t, Options{SlowQuery: time.Nanosecond, Log: slog.New(slog.NewTextHandler(&buf, nil)), Observers: []Observer{note("first"), note("second")}})
+	if _, err := countUsers.One(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if out := buf.String(); !strings.Contains(out, "pg: slow statement") {
+		t.Errorf("the slow statement was not logged with Observers set, which they must not replace:\n%s", out)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(order, []string{"first SELECT", "second SELECT"}) {
+		t.Errorf("the Observers were told %q, want each once in the order given", order)
 	}
 }
 
@@ -282,9 +309,11 @@ func TestTheAllocationsOfObservingAStatementStayWhereTheADRStatesThem(t *testing
 	logged := poolFor(t, Options{})
 	var n int
 	counted := Observe(bare, func(context.Context, Event) { n++ })
-	base, withLog, wrapped := measure(bare), measure(logged), measure(counted)
+	var m int
+	both := poolFor(t, Options{Observers: []Observer{func(context.Context, Event) { m++ }}})
+	base, withLog, wrapped, withBoth := measure(bare), measure(logged), measure(counted), measure(both)
 	raw := measure(pool) // the pgxpool.Pool the Pool is made over
-	t.Logf("One through the pool: %.0f allocations with nothing observing, %.0f with the default log of Open (nothing slow), %.0f through Observe, %.0f through pgx's own pool", base, withLog, wrapped, raw)
+	t.Logf("One through the pool: %.0f allocations with nothing observing, %.0f with the default log of Open (nothing slow), %.0f with the log and one of Options.Observers, %.0f through Observe, %.0f through pgx's own pool", base, withLog, withBoth, wrapped, raw)
 	if d := base - raw; d > 1 {
 		t.Errorf("a *pg.Pool adds %.0f allocations to a statement over the *pgxpool.Pool it wraps, more than the 1 that pgx's own count varies by between runs: its methods forward and must add none", d)
 	}
@@ -294,7 +323,10 @@ func TestTheAllocationsOfObservingAStatementStayWhereTheADRStatesThem(t *testing
 	if d := wrapped - base; d > 1 {
 		t.Errorf("Observe adds %.0f allocations to a statement, more than the 1 ADR 0099 states: say the new number and why in the ADR, then raise the bound", d)
 	}
-	if n == 0 {
-		t.Error("Observe told its function of nothing")
+	if d := withBoth - withLog; d > 0 {
+		t.Errorf("an Observer of Options.Observers beside the default log adds %.0f allocations to a statement, more than the 0 ADR 0099 states: say the new number and why in the ADR, then raise the bound", d)
+	}
+	if n == 0 || m == 0 {
+		t.Error("Observe or Options.Observers told its function of nothing")
 	}
 }

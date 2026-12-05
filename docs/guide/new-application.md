@@ -50,7 +50,7 @@ notes/
   README.md  .gitignore  .dockerignore
 ```
 
-With `-auth` it also writes `auth.go`, `auth_test.go`, `jobs_test.go` and `migrations/0001_create_users.sql`, and the notes migration becomes `0002`.
+With `-auth` it also writes `auth.go`, `auth_test.go`, `tokens.go`, `tokens_test.go`, `jobs_test.go`, `migrations/0001_create_users.sql` and `migrations/0003_create_api_tokens.sql`, and the notes migration becomes `0002`.
 
 **It is one package `main`, one file a resource.** Every route and its policy are in `newApp`, so the API is read in one function, and every statement of a resource sits at the top of its file. A resource that outgrows its file moves to `internal/<name>/` as a package with the same parts: its row type, its statements, a struct holding a `pg.DB`, its handlers, and a function that registers its routes on a group `newApp` gives it.
 
@@ -83,7 +83,7 @@ go run . check                  # is this configuration ready to deploy?
 
 **`newApp(Deps)` builds the app; `main` and the tests both call it.** `Deps` is what the app is built from: the pool, the job queue, the clock, and with `-auth` the keys and the stores; `newDeps(pool, settings)` is the one place Settings become Deps, for `main` and for the tests alike. The middleware are `RequestID`, `SecurityHeaders` and a limit of 600 requests a minute per client address; the access log, `/livez` and `/readyz` are options of the app, and the body limit is 64 KiB. `/openapi.json` serves the API document and states `Public()`.
 
-Every route states who may call it ([Policies](./policies.md)). Without `-auth` there is no user, so the notes routes are added to `app.Public()`, with a comment where a policy would go; with it, they are added to `app.Require(bites.Authenticated[User]())`.
+Every route states who may call it ([Policies](./policies.md)). Without `-auth` there is no user, so the notes routes are added to `app.Public()`, with a comment where a policy would go; with it, they are added to `app.Require(signedIn(), can(NotesRead))` and `app.Require(signedIn(), can(NotesWrite))`: a session or an API token, and the ability a token needs.
 
 ## The database and the tests
 
@@ -100,23 +100,28 @@ Every route states who may call it ([Policies](./policies.md)). Without `-auth` 
 
 ## Signing in
 
-**`bites new -auth` writes sign-up, sign-in, sign-out here and everywhere, an email verification and a password reset, in `auth.go`, as the application's code** ([ADR 0104](../adr/0104-bites-new-auth-writes-sign-in-and-a-password-reset-as-the-applications-own-code.md)):
+**`bites new -auth` writes sign-up, sign-in, sign-out here and everywhere, an email verification and a password reset, in `auth.go`, and personal API tokens, in `tokens.go`, as the application's code** ([ADR 0104](../adr/0104-bites-new-auth-writes-sign-in-and-a-password-reset-as-the-applications-own-code.md)):
 
 | Route | Who | What it does |
 |---|---|---|
 | `POST /auth/sign-up` | anyone | makes the account, queues the verification link and signs it in; a taken email is a 409 naming `users_email_key` |
 | `POST /auth/sign-in` | anyone | `Accounts.Attempt` of the [auth module](../reference/auth.md): a wrong password and an email with no account are the same 401, in the same time; 5 tries a minute per email, then a 429 |
 | `POST /auth/password-reset` | anyone | always 202; for an account, queues a job that hands a signed link to `deliverReset` |
-| `POST /auth/password-reset/confirm` | whoever holds the link | sets the new password and ends every session; a used or older link is a 410 |
+| `POST /auth/password-reset/confirm` | whoever holds the link | sets the new password and ends every session and every API token; a used or older link is a 410 |
 | `POST /auth/verify-email/confirm` | whoever holds the link | sets `email_verified_at` if it is NULL and answers 204, the same 204 when used again; a changed or expired link is a 403, one for an address the account no longer has a 410 |
 | `POST /auth/verify-email` | signed in | always 202; queues a new verification link unless the email is verified; 5 a minute per user |
 | `GET /auth/me` | signed in | the user, with `email_verified` |
-| `POST /auth/sign-out` | signed in | ends this session |
-| `POST /auth/sign-out-everywhere` | signed in | ends every session of the user, and says how many |
+| `POST /auth/sign-out` | signed in by the session | ends this session |
+| `POST /auth/sign-out-everywhere` | signed in by the session | ends every session of the user, and says how many |
+| `POST /auth/tokens` | signed in by the session | makes an API token with a name, its abilities and an optional expiry of 1 to 365 days, and answers the token this once (201); an unknown ability is a 400 naming `body.abilities[i]`; a user with 100 tokens gets a 409 |
+| `GET /auth/tokens` | signed in by the session | the user's tokens, newest first, never a token or its hash |
+| `DELETE /auth/tokens/{id}` | signed in by the session | revokes a token (204); one revoked already, or another user's, is a 404 |
 
 The session is a [cookie kept in Postgres](./security.md#keeping-a-session) by `pgsession`, for 30 days from its last use, and `CSRF` admits it only from the origins in `APP_ORIGINS`. The routes for callers with no session are limited to 20 a minute per client address, and the limits are kept in Postgres by `pgratelimit`, so they hold for every instance. The keys are `APP_SESSION_KEY` and `APP_SIGN_KEY`, 64 hexadecimal characters each (`openssl rand -hex 32`).
 
-**An email is verified by a signed link, delivered like the reset link.** Sign-up queues a `send-verification` job in the transaction of the insert, and its function calls `deliverVerification` in `jobs.go`, a placeholder that logs the link and that `check` reports until the line that marks it is deleted. The link opens `APP_VERIFY_PAGE`; that page posts the query it was opened with, and no body, to `/auth/verify-email/confirm`. It works for 48 hours and is signed for that route alone, so a reset link verifies nothing and a verification link resets nothing. `User.EmailVerified` is for a banner, and `bites.Allow(verified)`, stated beside `bites.Authenticated[User]()` on a route, answers 403 with what to do to a user whose email is not verified; no route of the skeleton states it. Changing a user's email is not written: when you add it, set `email_verified_at` to NULL and queue a new link.
+**A client that is not a browser signs in with a personal API token.** A user signed in by the session makes one with `POST /auth/tokens`; the answer holds the token, `bt_` and 43 characters of base64url, and the app keeps only its SHA-256 in `api_tokens`, so a lost token is revoked and made again. The client sends it as `Authorization: Bearer <token>`. "Signed in" is the policy `signedIn()` in `tokens.go`, an `AnyOf` of the session and the token, so the API document offers each on the routes that take them and never a call with neither; the `User` Provider reads the token when one is sent and the session otherwise, so a handler asks for `User` either way, and a token that is unknown, revoked or expired is the one 401 even beside a cookie. A token carries the abilities it was made with (`notes:read`, `notes:write`), and a route states the one it needs with `can(NotesWrite)` after `signedIn()`: a token without it is a 403 that names it, and a session has every ability. Making, listing and revoking tokens, and signing out, take the session alone (`app.Require(bites.Authenticated[Login](), bites.Allow(bySession))`, whose Router provides `SessionUser` as the User): a token is the session's 401 there, or a 403 beside a cookie, so a leaked token cannot make another. The time a token was last used is written at most once a minute. A request with a token passes `CSRF`, with cookies or without, since no browser adds a Bearer header on its own; a session cookie sent with no `Origin` and no token is still a 403. A new ability is a constant in `tokens.go`, a word in the `oneof` of `CreateToken.Body.Abilities` and an entry of `abilities`, which `TestEveryAbilityCanBeGivenToAToken` holds together.
+
+**An email is verified by a signed link, delivered like the reset link.** Sign-up queues a `send-verification` job in the transaction of the insert, and its function calls `deliverVerification` in `jobs.go`, a placeholder that logs the link and that `check` reports until the line that marks it is deleted. The link opens `APP_VERIFY_PAGE`; that page posts the query it was opened with, and no body, to `/auth/verify-email/confirm`. It works for 48 hours and is signed for that route alone, so a reset link verifies nothing and a verification link resets nothing. `User.EmailVerified` is for a banner, and `bites.Allow(verified)`, stated beside `signedIn()` on a route, answers 403 with what to do to a user whose email is not verified; no route of the skeleton states it. Changing a user's email is not written: when you add it, set `email_verified_at` to NULL and queue a new link.
 
 **bites sends no mail, so the reset link is logged until you replace `deliverReset` in `jobs.go`, which the `send-reset` job runs, so a mail that fails is tried again.** The link is kept in the job's arguments until the queue deletes the job; `check` reports the placeholder until the line that marks it is deleted. The link opens `APP_RESET_PAGE`, your front end's page, with a [signed query](./security.md#signed-links); that page posts `{"password": "..."}` to `/auth/password-reset/confirm` with the same query. The query carries a stamp of the password hash, so the link works once, for 30 minutes, and dies with any other password change. Send the mail from a job ([Background jobs](./background-jobs.md)) rather than in the request, since a request that takes longer for an address with an account tells a watcher so.
 

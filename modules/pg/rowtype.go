@@ -31,6 +31,7 @@ type field struct {
 	optElem reflect.Type // E
 	key     bool         // tag option key
 	def     bool         // tag option default
+	upd     bool         // tag option updated: set by the database, never written by Table
 }
 
 var rowTypes sync.Map // reflect.Type -> *rowType or string (the refusal)
@@ -141,12 +142,17 @@ func (rt *rowType) addFields(t reflect.Type, index []int) error {
 				f.key = true
 			case "default":
 				f.def = true
+			case "updated":
+				f.upd = true
 			default:
-				return fmt.Errorf("%s has the tag db:%q, whose option %q is not one pg knows: the options are key (the column Update finds the row by) and default (left out of Insert and Update while the field is zero, so the column's default applies)", f.goName, tag, o)
+				return fmt.Errorf("%s has the tag db:%q, whose option %q is not one pg knows: the options are key (the column Update finds the row by), default (left out of Insert and Update while the field is zero, so the column's default applies) and updated (never written: the column's default and a trigger set it on every insert and update)", f.goName, tag, o)
 			}
 		}
 		if f.key && f.def {
 			return fmt.Errorf("%s is tagged both key and default: a key is what Update finds the row by, so it is always written; tag it key only", f.goName)
+		}
+		if f.upd && (f.key || f.def) {
+			return fmt.Errorf("%s is tagged updated with key or default: an updated column is never written, since the database sets it, so it cannot be the key and is left out whatever it holds; tag it updated only", f.goName)
 		}
 		if isOpt(sf.Type) {
 			f.opt = true
