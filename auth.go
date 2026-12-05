@@ -582,7 +582,12 @@ func (r Request) decodeBasic(s string) (string, bool) {
 	if n == 0 {
 		return "", false
 	}
-	b := r.run.ex.Slab().Reserve(n)
+	var b []byte
+	if r.run.guard != nil {
+		b = make([]byte, n) // a Guard's request has no slab; this copy is its own
+	} else {
+		b = r.run.ex.Slab().Reserve(n)
+	}
 	m, err := base64.StdEncoding.Decode(b, unsafe.Slice(unsafe.StringData(s), len(s))) // read, never written
 	if err != nil || !utf8.Valid(b[:m]) {
 		return "", false

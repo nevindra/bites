@@ -488,6 +488,7 @@ type App struct {
 	provOpts  []RouteOption  // App.Provide and App.UseEach, in order: the enclosing scope of every route (ADR 0023)
 	provDefs  []*providerDef // the Providers of App.Provide, for Check's log of a Router's replacement
 	pending   []pendingRoute // the routes the Routers recorded, compiled by Check (guarded by mu)
+	guards    []*guardDef    // App.Guard, compiled by Check (guarded by mu; ADR 0121)
 	checked   atomic.Bool    // Check has begun: a route or a scope added now is refused
 	inEach    atomic.Int32   // a UseEach function is running, inside Check: Routes lists what is compiled
 	checkMu   sync.Mutex     // one Check at a time

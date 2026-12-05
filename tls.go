@@ -25,6 +25,9 @@ func (r Request) VerifiedChains() [][]*x509.Certificate {
 	if !r.live() {
 		return nil
 	}
+	if g := r.run.guard; g != nil {
+		return g.chains
+	}
 	return r.run.ex.VerifiedChains()
 }
 

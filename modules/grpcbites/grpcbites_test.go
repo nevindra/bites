@@ -1,0 +1,335 @@
+package grpcbites_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/modules/grpcbites"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/health"
+	healthgrpc "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/types/known/wrapperspb"
+)
+
+type User struct {
+	ID    string
+	Admin bool
+}
+
+// userOf is the app's Provider of a User from a Bearer token: "ada" is an admin, "bob" is not.
+func userOf(_ context.Context, tok bites.BearerCredential) (User, error) {
+	switch tok {
+	case "ada":
+		return User{ID: "ada", Admin: true}, nil
+	case "bob":
+		return User{ID: "bob"}, nil
+	}
+	return User{}, bites.Unauthorized("the token is not valid")
+}
+
+var adminOnly = bites.Allow(func(_ context.Context, u User) error {
+	if !u.Admin {
+		return bites.Forbidden("only an admin may call this")
+	}
+	return nil
+})
+
+// echo is the test.Echo service: what it answers depends on what it is sent.
+type echo struct{ counted atomic.Int64 }
+
+func (e *echo) Echo(ctx context.Context, in *wrapperspb.StringValue) (*wrapperspb.StringValue, error) {
+	switch v := in.GetValue(); v {
+	case "notfound":
+		return nil, fmt.Errorf("load order: %w", bites.NotFound("no order 7"))
+	case "invalid":
+		return nil, errors.Join(bites.InvalidAt("body.sku", "must name a product"), bites.InvalidAt("body.qty", "must be at least 1"))
+	case "boom":
+		return nil, errors.New("the database refused password=hunter2")
+	case "panic":
+		panic("the handler panicked")
+	case "status":
+		return nil, status.Error(codes.Aborted, "try again")
+	case "wrapped":
+		return nil, fmt.Errorf("charge: %w", status.Error(codes.Aborted, "try again"))
+	case "limited":
+		return nil, bites.TooManyRequests("slow down")
+	case "trace":
+		t, ok := bites.TraceFrom(ctx)
+		bites.Logger(ctx).Info("from the handler")
+		return wrapperspb.String(fmt.Sprint(ok, " ", t.ID.String())), nil
+	default:
+		return wrapperspb.String(v), nil
+	}
+}
+
+func (e *echo) Count(in *wrapperspb.StringValue, st grpc.ServerStreamingServer[wrapperspb.StringValue]) error {
+	e.counted.Add(1)
+	for i := range 3 {
+		if err := st.Send(wrapperspb.String(fmt.Sprint(in.GetValue(), i))); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// syncBuffer is a log the server's goroutines write while the test reads it.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+// records are the log's records whose message is msg.
+func (s *syncBuffer) records(t *testing.T, msg string) []map[string]any {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(s.b.String()), "\n") {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("a log line that is not JSON: %q", line)
+		}
+		if m["msg"] == msg {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// served is an app with the Provider of User, a gRPC server on an in-memory listener, health public
+// and test.Echo behind adminOnly unless setup registers otherwise, running, and a client of it.
+type served struct {
+	conn *grpc.ClientConn
+	log  *syncBuffer
+	http *bitetest.Client
+	echo *echo
+}
+
+func serve(t *testing.T, o grpcbites.Options, setup func(srv *grpcbites.Server, e *echo)) *served {
+	t.Helper()
+	log := &syncBuffer{}
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewJSONHandler(log, nil))})
+	app.Provide(userOf)
+	lis := bufconn.Listen(1 << 20)
+	o.Listener = lis
+	srv := grpcbites.New(app, o)
+	e := &echo{}
+	if setup == nil {
+		setup = func(srv *grpcbites.Server, e *echo) {
+			healthgrpc.RegisterHealthServer(srv.Public(), health.NewServer())
+			srv.Require(adminOnly).RegisterService(&echoDesc, e)
+		}
+	}
+	setup(srv, e)
+	c := bitetest.New(t, app)
+	conn, err := grpc.NewClient("passthrough:///bufnet", grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return &served{conn: conn, log: log, http: c, echo: e}
+}
+
+func withToken(tok string) context.Context {
+	return metadata.AppendToOutgoingContext(context.Background(), "authorization", "Bearer "+tok)
+}
+
+func TestAPublicServiceIsCalledWithoutACredential(t *testing.T) {
+	s := serve(t, grpcbites.Options{}, nil)
+	res, err := healthgrpc.NewHealthClient(s.conn).Check(context.Background(), &healthgrpc.HealthCheckRequest{})
+	if err != nil || res.GetStatus() != healthgrpc.HealthCheckResponse_SERVING {
+		t.Fatalf("Check = %v, %v; want SERVING", res, err)
+	}
+}
+
+func TestAServiceBehindRequireRunsTheAppsPoliciesBeforeEachCall(t *testing.T) {
+	s := serve(t, grpcbites.Options{}, nil)
+	c := echoClient{s.conn}
+	t.Run("a call with no token is Unauthenticated", func(t *testing.T) {
+		_, err := c.Echo(context.Background(), "hi")
+		if st := status.Convert(err); st.Code() != codes.Unauthenticated {
+			t.Fatalf("got %v, want Unauthenticated", err)
+		}
+	})
+	t.Run("a call with a token the Provider refuses is Unauthenticated with its message", func(t *testing.T) {
+		_, err := c.Echo(withToken("eve"), "hi")
+		if st := status.Convert(err); st.Code() != codes.Unauthenticated || st.Message() != "the token is not valid" {
+			t.Fatalf("got %v", err)
+		}
+	})
+	t.Run("a call by a caller the policy refuses is PermissionDenied with the policy's message", func(t *testing.T) {
+		_, err := c.Echo(withToken("bob"), "hi")
+		if st := status.Convert(err); st.Code() != codes.PermissionDenied || st.Message() != "only an admin may call this" {
+			t.Fatalf("got %v", err)
+		}
+	})
+	t.Run("a call by a caller the policy allows is served", func(t *testing.T) {
+		got, err := c.Echo(withToken("ada"), "hi")
+		if err != nil || got != "hi" {
+			t.Fatalf("got %q, %v", got, err)
+		}
+	})
+	t.Run("a streaming call the policy refuses never reaches its handler", func(t *testing.T) {
+		_, err := c.Count(withToken("bob"), "n")
+		if status.Code(err) != codes.PermissionDenied || s.echo.counted.Load() != 0 {
+			t.Fatalf("got %v, the handler ran %d times", err, s.echo.counted.Load())
+		}
+		got, err := c.Count(withToken("ada"), "n")
+		if err != nil || len(got) != 3 {
+			t.Fatalf("allowed: got %v, %v", got, err)
+		}
+	})
+	t.Run("a service nobody registered is Unimplemented", func(t *testing.T) {
+		err := s.conn.Invoke(context.Background(), "/test.Nobody/Call", wrapperspb.String(""), new(wrapperspb.StringValue))
+		if status.Code(err) != codes.Unimplemented {
+			t.Fatalf("got %v", err)
+		}
+	})
+}
+
+func TestAHandlersErrorIsTheStatusAnHTTPRouteWouldAnswer(t *testing.T) {
+	s := serve(t, grpcbites.Options{}, func(srv *grpcbites.Server, e *echo) {
+		srv.Public().RegisterService(&echoDesc, e)
+	})
+	c := echoClient{s.conn}
+	for _, tc := range []struct {
+		send string
+		code codes.Code
+		msg  string
+	}{
+		{"notfound", codes.NotFound, "no order 7"},
+		{"limited", codes.ResourceExhausted, "slow down"},
+		{"status", codes.Aborted, "try again"},
+		{"wrapped", codes.Aborted, "charge: rpc error: code = Aborted desc = try again"}, // grpc-go's status.FromError: the whole text
+		{"boom", codes.Internal, "internal error"},
+		{"panic", codes.Internal, "internal error"},
+	} {
+		t.Run(tc.send, func(t *testing.T) {
+			_, err := c.Echo(context.Background(), tc.send)
+			if st := status.Convert(err); st.Code() != tc.code || st.Message() != tc.msg {
+				t.Fatalf("got %v %q, want %v %q", st.Code(), st.Message(), tc.code, tc.msg)
+			}
+		})
+	}
+	t.Run("located field errors are InvalidArgument with a BadRequest naming each", func(t *testing.T) {
+		_, err := c.Echo(context.Background(), "invalid")
+		st := status.Convert(err)
+		if st.Code() != codes.InvalidArgument {
+			t.Fatalf("got %v", err)
+		}
+		var got []string
+		for _, d := range st.Details() {
+			if br, ok := d.(*errdetails.BadRequest); ok {
+				for _, v := range br.GetFieldViolations() {
+					got = append(got, v.GetField()+": "+v.GetDescription())
+				}
+			}
+		}
+		if strings.Join(got, "; ") != "body.sku: must name a product; body.qty: must be at least 1" {
+			t.Fatalf("violations %q", got)
+		}
+	})
+	t.Run("an Internal leaks nothing to the client and logs the cause with the method", func(t *testing.T) {
+		var found bool
+		for _, r := range s.log.records(t, "grpc") {
+			if r["method"] == "/test.Echo/Echo" && r["code"] == "Internal" && strings.Contains(fmt.Sprint(r["error"]), "password=hunter2") && r["level"] == "ERROR" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("no ERROR record of the Internal with its cause")
+		}
+		panics := s.log.records(t, "bites: panic in a gRPC call; answered Internal")
+		if len(panics) != 1 || !strings.Contains(fmt.Sprint(panics[0]["stack"]), "goroutine") {
+			t.Fatalf("the panic's record: %v", panics)
+		}
+	})
+}
+
+func TestEachCallIsOneLogRecordWithItsMethodCodeDurationRequestIDAndTrace(t *testing.T) {
+	s := serve(t, grpcbites.Options{}, nil)
+	ctx := metadata.AppendToOutgoingContext(withToken("ada"), "x-request-id", "req-42", "traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	got, err := echoClient{s.conn}.Echo(ctx, "trace")
+	if err != nil || got != "true 4bf92f3577b34da6a3ce929d0e0e4736" {
+		t.Fatalf("the handler saw the trace %q, %v", got, err)
+	}
+	if _, err := (echoClient{s.conn}).Echo(withToken("bob"), "hi"); status.Code(err) != codes.PermissionDenied {
+		t.Fatal(err)
+	}
+	recs := s.log.records(t, "grpc")
+	if len(recs) != 2 {
+		t.Fatalf("%d records, want 2", len(recs))
+	}
+	ok := recs[0]
+	if ok["method"] != "/test.Echo/Echo" || ok["code"] != "OK" || ok["request_id"] != "req-42" || ok["trace_id"] != "4bf92f3577b34da6a3ce929d0e0e4736" || (ok["span_id"] == "00f067aa0ba902b7" || ok["span_id"] == "0000000000000000") || ok["duration"] == nil {
+		t.Fatalf("the allowed call's record: %v", ok)
+	}
+	denied := recs[1]
+	if denied["code"] != "PermissionDenied" || !strings.HasPrefix(fmt.Sprint(denied["policy"]), "grpcbites_test.init.func1 (at grpcbites_test.go:") {
+		t.Fatalf("the refused call's record: %v", denied)
+	}
+	if len(s.log.records(t, "from the handler")) != 1 {
+		t.Fatal("bites.Logger(ctx) in the handler did not write to the app's logger")
+	}
+}
+
+func TestTheServersLimitsAreOnByDefault(t *testing.T) {
+	s := serve(t, grpcbites.Options{MaxRecvMsgSize: 1024}, func(srv *grpcbites.Server, e *echo) {
+		srv.Public().RegisterService(&echoDesc, e)
+	})
+	c := echoClient{s.conn}
+	if _, err := c.Echo(context.Background(), strings.Repeat("x", 2048)); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("a message over MaxRecvMsgSize: got %v, want ResourceExhausted", err)
+	}
+	big := metadata.AppendToOutgoingContext(context.Background(), "x-big", strings.Repeat("y", 10<<10))
+	if _, err := c.Echo(big, "hi"); err == nil {
+		t.Fatal("metadata over the default 8 KiB MaxHeaderListSize was served")
+	}
+	if _, err := c.Echo(context.Background(), "hi"); err != nil {
+		t.Fatalf("a call within the limits: %v", err)
+	}
+}
+
+func TestTheServerStopsWithTheApp(t *testing.T) {
+	s := serve(t, grpcbites.Options{}, nil)
+	h := healthgrpc.NewHealthClient(s.conn)
+	if _, err := h.Check(context.Background(), &healthgrpc.HealthCheckRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	s.http.Shutdown()
+	_, err := h.Check(context.Background(), &healthgrpc.HealthCheckRequest{})
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("after the app's shutdown: got %v, want Unavailable", err)
+	}
+}
+
+func ignoreEOF(err error) error {
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
+}

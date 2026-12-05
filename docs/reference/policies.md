@@ -1,6 +1,6 @@
 # Policies and Routers
 
-**The function that decides who may call a route, made with `Allow` (or `Authenticated`, `APIKey`, `BearerToken`, `SignedURL`, `AnyOf`) and given to `Require`, or the statement that anyone may, `Public`: the two ways to get a Router, and so the only ways to add a route.**
+**The function that decides who may call a route, made with `Allow` (or `Authenticated`, `APIKey`, `BearerToken`, `SignedURL`, `AnyOf`) and given to `Require`, or the statement that anyone may, `Public`: the two ways to get a Router, and so the only ways to add a route; and `App.Guard`, the same policies checked for a request that is not an HTTP route.**
 
 **Guide:** [policies](../guide/policies.md) · **Design:** [security](../design/security.md)
 
@@ -196,3 +196,77 @@ func (r *Router) Group(prefix string) *Router
 Group returns a Router whose routes start with `prefix`, under `r`'s own prefix, with `r`'s policies, middleware and Providers. The prefix starts with a slash, does not end with one and has no wildcard; anything else panics (`group "admin": a group prefix starts with a slash, does not end with one, and has no wildcard; ...`). A Group takes no options: a setting that several routes share is a middleware (`Use`) or a Provider (`Provide`) of the Router, or a `[]RouteOption` given to each route with `opts...`. Policies are added with `Require`.
 
 Guide: [routing](../guide/routing.md#grouping-routes). Decision: [ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md).
+
+## A Guard: the policies of a request that is not an HTTP route
+
+A module that serves another protocol on its own listener runs the app's policies through a Guard, so auth has one spelling ([ADR 0121](../adr/0121-a-grpc-service-is-served-by-a-module-on-its-own-listener-and-its-policies-are-the-apps-through-a-guard.md)): [`grpcbites`](./grpcbites.md) checks each gRPC call with one. An application that serves only HTTP never calls it.
+
+### `App.Guard`
+
+```go
+func (a *App) Guard(p Policy, more ...Policy) Guard
+```
+
+Guard returns a Guard that checks `p` and every policy in `more`, in order, each of which must allow, against a request that did not come through an HTTP route. The policies are the same values a Router is given, with the Providers given to the app (`App.Provide`); a Router's own Providers and middleware do not reach it, and nothing of it is in the API document. It is compiled when `App.Check` runs, which refuses, naming the line the policy was made on (`Guard: bites.SignedURL (at main.go:12) is a SignedURL, which reads the query a Guard's request does not have, so it could never allow one: ...`): a `SignedURL`; a policy or a Provider whose bundle reads a `header`, `cookie` or `query` field (read the value with `req.Header` from a `Request` dependency, or ask for a credential type); a Provider with a step after the handler (a `Session`); and a provided type no app Provider covers. A zero Policy panics, naming its position (`Guard: policy 1 is the zero Policy, which checks nothing: ...`), and so does a call after `Check`.
+
+### `Guard`
+
+```go
+type Guard struct{ /* unexported */ }
+```
+
+Guard is a Policy, or several, compiled at Registration to check a request that did not come through an HTTP route. Make one with `App.Guard`. The zero Guard checks nothing, and its `Check` panics. It decides allow or deny only: a value a Provider made for its policies (the `User` an `Allow[User]` read) is not handed on.
+
+### `Guard.Check`
+
+```go
+func (g Guard) Check(ctx context.Context, r GuardRequest) error
+```
+
+Check runs the Guard's policies, and the app's Providers they need, against `r`, and returns nil when every policy allows, or a `*GuardError` with the answer an HTTP route with the same policies would have given. `ctx` is what the policies and Providers receive; when it holds no app, the app's logger and clock are added, so `Logger(ctx)` and `Now(ctx)` work in them. The policies read `r` through the [`Request`](./middleware.md#request) view, as on a route: `Method`, `Path`, `Header`, `Cookie`, `Headers` and `Host` read its fields; `RemoteAddr` reads `Peer` and `ClientAddr` starts from it, reading `X-Forwarded-For` only when `Peer` is one of `Options.TrustedProxies`; `Scheme` is `https` with `TLS`; `VerifiedChains` is `r.VerifiedChains`; `RawQuery` is empty; `AddLogAttrs` and `SetRequestID` keep their values for the call and `SetTrace` does nothing. A `BearerCredential`, `BasicCredential` or `APIKeyCredential` is read from `Header` as from a request's headers. A `Request` kept past the call reads nothing of the connection, as one kept past its request. A header name that is not an HTTP token and a value with a CR, LF or NUL are a 400 `GuardError` naming it, since written into the view they would forge a line of their own. It panics for the zero Guard, before `App.Check` has run, and for a Guard `App.Check` refused: each is a program that would otherwise let every request through or none, and the message says what to change. Each call allocates the view's headers and its connection; the run it uses is the pooled one of the HTTP path, released before `Check` returns.
+
+### `GuardRequest`
+
+```go
+type GuardRequest struct {
+	Method         string
+	Path           string
+	Header         Header
+	Peer           netip.AddrPort
+	TLS            bool
+	VerifiedChains [][]*x509.Certificate
+}
+```
+
+GuardRequest is what a Guard's policies and their Providers see of a request that did not come through an HTTP route. `Method` is what `Request.Method` answers, `POST` when empty (every gRPC call is a `POST`). `Path` is what `Request.Path` answers; `grpcbites` gives the full method name, `/orders.v1.Orders/Get`. `Header` holds the headers, a name to its values, matched without regard to case; nil is none, and an entry that cannot be a header line is refused (above), so drop gRPC's binary `-bin` metadata and its pseudo-headers first, as `grpcbites` does, giving `:authority` as `host`. `Peer` is the connection's address, the zero `AddrPort` when the transport reported none. `TLS` says the connection was TLS the app terminated. `VerifiedChains` is the client certificate of an mTLS connection as `crypto/tls` verified it, nil without one; give only verified chains, never the certificates a client merely sent.
+
+### `GuardError`
+
+```go
+type GuardError struct {
+	Status  int
+	Message string
+	Code    string
+	Fields  []FieldError
+	Policy  string
+	Err     error
+}
+```
+
+GuardError is what `Guard.Check` returns when the request is not allowed: the answer an HTTP route with the same policies would have given, resolved as a handler's error is (located field errors, then a `StatusError` or `HasStatus` in the chain, then `Options.ErrorMapper`, else a 500 whose cause is logged as `bites: guard error`). `Status` is the HTTP status: 401 for a credential absent or not good, 403 for a caller who is known and not allowed, 400 for a malformed credential or a header that cannot be read, 429 from a policy that limits, 500 for an error with no status. `Message` is the detail a client may read, empty for a 500. `Code` is the code the `StatusError` carries (`WithCode`). `Fields` are the located input errors the error held, which make the status 400. `Policy` names the policy that said no and the line it was made on, as the access log's `policy` attribute does on a route, and is empty when a Provider the policies need failed first. `Err` is the error the policy or the Provider returned, for the server log and never for a client.
+
+### `GuardError.Error`
+
+```go
+func (e *GuardError) Error() string
+```
+
+Error is `bites: guard: ` followed by the status and the message (or, for a 500, the text of `Err`): for a log line, not for a client.
+
+### `GuardError.Unwrap`
+
+```go
+func (e *GuardError) Unwrap() error
+```
+
+Unwrap is `Err`, so `errors.Is(err, bites.ErrNoCredential)` tells a request that carried no credential from one whose credential was refused.

@@ -10,6 +10,7 @@ import (
 	"github.com/nevindra/bites/internal/engine"
 	"github.com/nevindra/bites/internal/jsoncodec"
 	"github.com/nevindra/bites/internal/wire"
+	"github.com/nevindra/bites/internal/xmlcodec"
 )
 
 // An Input may have a Validate method (ADR 0021): the checks its tags cannot state, such as "end
@@ -292,6 +293,16 @@ func (c *compiler) spotsOf(p *inputPlan) []fieldSpot {
 		for _, f := range b.form.fields {
 			out = append(out, fieldSpot{off: b.form.off + f.off, typ: f.ft, loc: f.loc})
 		}
+	case bodyXML:
+		bt := fieldTypeAt(p.inT, b.off)
+		if b.opt {
+			_, elem, _, _ := wire.PresenceOf(bt)
+			bt = elem
+		}
+		if sh, err := xmlcodec.Describe(bt, xmlcodec.Options{}); err == nil {
+			out = append(out, fieldSpot{off: b.off, typ: bt, loc: "body"})
+			out = xmlSpots(out, sh, b.off, "body")
+		}
 	case bodyJSON:
 		t := p.inT
 		bt := fieldTypeAt(t, b.off)
@@ -303,7 +314,15 @@ func (c *compiler) spotsOf(p *inputPlan) []fieldSpot {
 			out = c.jsonSpots(out, bt, b.off, "body", 0)
 		}
 	case bodyRaw:
-		if bt := fieldTypeAt(p.inT, b.off); bt != nil {
+		bt := fieldTypeAt(p.inT, b.off)
+		switch {
+		case bt == nil:
+		case b.xdec != nil:
+			if sh, err := xmlcodec.Describe(bt.Field(0).Type, xmlcodec.Options{}); err == nil {
+				out = append(out, fieldSpot{off: b.off + b.valOff, typ: bt.Field(0).Type, loc: "body"})
+				out = xmlSpots(out, sh, b.off+b.valOff, "body")
+			}
+		default:
 			out = c.jsonSpots(out, bt.Field(0).Type, b.off+b.valOff, "body", 0)
 		}
 	}
@@ -370,6 +389,39 @@ func (c *compiler) jsonSpots(out []fieldSpot, t reflect.Type, off uintptr, loc s
 				}
 			}
 			out = c.jsonSpots(out, f.Type, off+f.Offset, loc+"."+name, depth+1)
+		}
+	}
+	return out
+}
+
+// xmlSpots adds the spots of the members of an XML struct at off, located as the XML codec locates
+// them: body.Qty, body.@id, body.Line[1].SKU (ADR 0120).
+func xmlSpots(out []fieldSpot, sh *xmlcodec.Shape, off uintptr, loc string) []fieldSpot {
+	for _, m := range sh.Members {
+		mloc := loc + "." + m.Loc
+		if m.Text {
+			mloc = loc
+		}
+		at := off + m.Offset
+		switch {
+		case m.Group:
+			out = xmlSpots(out, m.Struct, off, mloc)
+			continue
+		case m.List:
+			sp := fieldSpot{off: at, typ: m.Field, loc: mloc, elemT: m.Value}
+			if m.Struct != nil {
+				sp.elem = xmlSpots(nil, m.Struct, 0, mloc)
+			}
+			out = append(out, sp)
+			continue
+		}
+		out = append(out, fieldSpot{off: at, typ: m.Field, loc: mloc})
+		if k, _, vOff, _ := wire.PresenceOf(m.Field); k == wire.Optional {
+			at += vOff
+			out = append(out, fieldSpot{off: at, typ: m.Value, loc: mloc})
+		}
+		if m.Struct != nil {
+			out = xmlSpots(out, m.Struct, at, mloc)
 		}
 	}
 	return out

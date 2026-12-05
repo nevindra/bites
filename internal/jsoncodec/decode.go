@@ -320,6 +320,9 @@ func (c *dcompiler) compileValue(t reflect.Type, path string, inField bool) (*dn
 			n.enumMsg = msgEnumPrefix + strings.Join(vals, ", ")
 		}
 	case reflect.Struct:
+		if err := refuseXML(t, path); err != nil {
+			return nil, err
+		}
 		c.memo[t] = n // before the fields, so a recursive type finds itself
 		n.kind = dStruct
 		specs, err := collectFields(t, c.opt, typeName(t), true)

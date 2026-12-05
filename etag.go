@@ -144,15 +144,25 @@ func (p *outPlan) writeTagged(a *App, ex *engine.Exchange, src unsafe.Pointer) {
 	if !a.writeCookies(ex, r, cookies) {
 		return
 	}
+	ctype := "application/json"
+	if p.xenc != nil {
+		ctype = mediaXML
+	}
 	if jsonType {
-		r.Header("Content-Type", "application/json")
+		r.Header("Content-Type", ctype)
 	}
 	if h := p.sizeHint.Load(); h > 0 {
 		r.Reserve(int(h))
 	}
 	body := r.Body()
 	start := len(*body)
-	nb, err := p.enc.Append(*body, unsafe.Add(src, p.bodyOff))
+	var nb []byte
+	var err error
+	if p.xenc != nil {
+		nb, err = p.xenc.Append(*body, unsafe.Add(src, p.bodyOff))
+	} else {
+		nb, err = p.enc.Append(*body, unsafe.Add(src, p.bodyOff))
+	}
 	if err != nil {
 		a.internalError(ex, err)
 		return

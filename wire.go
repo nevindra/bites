@@ -8,6 +8,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/nevindra/bites/internal/jsoncodec"
+	"github.com/nevindra/bites/internal/xmlcodec"
 )
 
 // wireRoute is what a typed route keeps for WriteWireTable: the types and the plans Registration
@@ -79,6 +80,12 @@ func (r *wireRoute) rows(tw *tabwriter.Writer, opts jsoncodec.Options) error {
 			if isOwn(t, "Raw[") {
 				t = t.Field(0).Type
 			}
+			if b.xdec != nil {
+				if err := walkXML(tw, "body", label+".Body", "", t); err != nil {
+					return err
+				}
+				break
+			}
 			o := opts
 			o.AllowUnknown = r.unknown
 			if err := walkWire(tw, "body", label+".Body", "", t, o, jsoncodec.Decoding, nil); err != nil {
@@ -125,6 +132,9 @@ func (r *wireRoute) responses(tw *tabwriter.Writer, opts jsoncodec.Options) erro
 		if p.wk != wrapNone && p.wk != wrapEvents {
 			label += ".Body"
 		}
+		if p.xenc != nil {
+			return walkXML(tw, fmt.Sprintf("response %d", status), label, "", bt)
+		}
 		return walkWire(tw, fmt.Sprintf("response %d", status), label, "", bt, opts, jsoncodec.Encoding, nil)
 	}
 	switch {
@@ -144,6 +154,48 @@ func (r *wireRoute) responses(tw *tabwriter.Writer, opts jsoncodec.Options) erro
 		return one(r.outT, r.out)
 	}
 	return nil
+}
+
+// walkXML prints the members of the XML struct t by their XML locations (ADR 0120): Qty, @id,
+// Line[].SKU, Tags.Tag[].
+func walkXML(tw *tabwriter.Writer, section, goPath, wirePath string, t reflect.Type) error {
+	sh, err := xmlcodec.Describe(t, xmlcodec.Options{AllowUnknown: true})
+	if err != nil {
+		return err
+	}
+	if wirePath == "" {
+		fmt.Fprintf(tw, "  %s\t%s\t(XML, the element %s)\t%s\n", section, goPath, strings.TrimSpace(sh.Space+" "+sh.Local), typeText(t))
+	}
+	walkXMLShape(tw, section, goPath, wirePath, sh)
+	return nil
+}
+
+func walkXMLShape(tw *tabwriter.Writer, section, goPath, wirePath string, sh *xmlcodec.Shape) {
+	for _, m := range sh.Members {
+		gp := goPath + "." + m.GoPath[strings.LastIndexByte(m.GoPath, '.')+1:]
+		wp := m.Loc
+		if m.Text {
+			wp = "(text)"
+		}
+		if wirePath != "" {
+			wp = wirePath + "." + wp
+		}
+		if m.List {
+			wp += "[]"
+		}
+		if m.Group {
+			walkXMLShape(tw, section, goPath, wp, m.Struct)
+			continue
+		}
+		typ := typeText(m.Field)
+		if m.Optional && !m.List {
+			typ += " (optional)"
+		}
+		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", section, gp, wp, typ)
+		if m.Struct != nil {
+			walkXMLShape(tw, section, gp, wp, m.Struct)
+		}
+	}
 }
 
 // walkWire prints the fields of t, the body or response type, through the codec's own Describe, and

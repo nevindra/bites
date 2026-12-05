@@ -10,7 +10,7 @@ A design page is where a reader starts and an ADR is where the evidence is. Ever
 | [The trade budget](trade-budget.md) | the four axes, allocation and idle-memory budgets, nothing pooled reaching the user, rules as tests | 0003, 0008, 0033 |
 | [The engine](engine.md) | the HTTP/1.1 engine, parking, cancellation on disconnect, TLS, panics, shutdown and the shutdown delay, Components and tasks, parser strictness, trusted proxies | 0005, 0016, 0017, 0025, 0028, 0029, 0045, 0052 |
 | [Typed handlers](typed-handlers.md) | the handler signature, the flat Input and its source tags, refusal at Registration, what a handler uses as fields of its own struct | 0007, 0009, 0010, 0014 |
-| [Request input](request-input.md) | wire names, the JSON codec, presence, text decoding, body types, validation | 0011, 0015, 0021, 0041, 0042, 0044, 0076, 0109 |
+| [Request input](request-input.md) | wire names, the JSON codec, presence, text decoding, body types (XML among them), validation | 0011, 0015, 0021, 0041, 0042, 0044, 0076, 0109, 0120 |
 | [Responses](responses.md) | status wrappers, streaming and SSE, gzip, cookies, files | 0013, 0030, 0031, 0043 |
 | [Errors](errors.md) | problem+json, 400 for input mistakes, status errors, timeouts | 0012, 0049 |
 | [Routing](routing.md) | patterns, groups, the order of steps, mounting a plain `http.Handler`, the typed Route and its URL | 0018, 0019, 0048, 0107 |

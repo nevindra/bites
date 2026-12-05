@@ -10,6 +10,7 @@ use (
 	./modules/cache
 	./modules/config
 	./modules/docsui
+	./modules/grpcbites
 	./modules/httpclient
 	./modules/jwt
 	./modules/natsbroker

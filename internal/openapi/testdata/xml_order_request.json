@@ -1,0 +1,131 @@
+{
+  "components": {},
+  "schema": {
+    "additionalProperties": false,
+    "properties": {
+      "At": {
+        "format": "date-time",
+        "type": "string",
+        "xml": {
+          "namespace": "urn:audit"
+        }
+      },
+      "Line": {
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "Qty": {
+              "format": "int64",
+              "maximum": 99,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "SKU": {
+              "examples": [
+                "A-1"
+              ],
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "SKU",
+            "Qty"
+          ],
+          "type": "object",
+          "xml": {
+            "name": "Line"
+          }
+        },
+        "minItems": 1,
+        "type": "array",
+        "xml": {
+          "wrapped": false
+        }
+      },
+      "Note": {
+        "type": "string"
+      },
+      "Qty": {
+        "format": "int64",
+        "minimum": 1,
+        "type": "integer"
+      },
+      "Ship": {
+        "additionalProperties": false,
+        "properties": {
+          "City": {
+            "type": "string"
+          },
+          "Zip": {
+            "pattern": "^[0-9]{5}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "City",
+          "Zip"
+        ],
+        "type": "object"
+      },
+      "Tags": {
+        "items": {
+          "type": "string",
+          "xml": {
+            "name": "Tag"
+          }
+        },
+        "maxItems": 5,
+        "minItems": 0,
+        "type": "array",
+        "xml": {
+          "name": "Tags",
+          "wrapped": true
+        }
+      },
+      "Total": {
+        "additionalProperties": false,
+        "properties": {
+          "#text": {
+            "format": "double",
+            "type": "number",
+            "xml": {
+              "x-nodeType": "text"
+            }
+          },
+          "currency": {
+            "maxLength": 3,
+            "minLength": 3,
+            "type": "string",
+            "xml": {
+              "attribute": true
+            }
+          }
+        },
+        "required": [
+          "currency",
+          "#text"
+        ],
+        "type": "object"
+      },
+      "id": {
+        "minLength": 1,
+        "type": "string",
+        "xml": {
+          "attribute": true
+        }
+      }
+    },
+    "required": [
+      "id",
+      "Qty",
+      "Total",
+      "Ship"
+    ],
+    "type": "object",
+    "xml": {
+      "name": "Order",
+      "namespace": "urn:shop"
+    }
+  }
+}

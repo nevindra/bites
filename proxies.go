@@ -127,6 +127,15 @@ func (p *proxyPolicy) peer(ex *engine.Exchange) (netip.Addr, bool) {
 	return a, p.unix && ex.PeerIsUnix()
 }
 
+// peerOf is p.peer for the request run serves: the exchange's peer, or a Guard's (ADR 0121).
+func (run *chainRun) peerOf(p *proxyPolicy) (netip.Addr, bool) {
+	if g := run.guard; g != nil {
+		a := g.peer.Addr().Unmap()
+		return a, p != nil && a.IsValid() && p.trusts(a)
+	}
+	return p.peer(run.ex)
+}
+
 // trusts reports whether addr is inside one of the prefixes: a linear scan, a comparison or two
 // a prefix (ADR 0025 says why a table waits).
 func (p *proxyPolicy) trusts(addr netip.Addr) bool {
@@ -156,7 +165,7 @@ func (r Request) ClientAddr() netip.Addr {
 		return netip.Addr{}
 	}
 	p := r.run.a.proxies
-	peer, trusted := p.peer(r.run.ex)
+	peer, trusted := r.run.peerOf(p)
 	if !trusted {
 		return peer
 	}
@@ -211,11 +220,10 @@ func (r Request) Scheme() string {
 	if !r.live() {
 		return ""
 	}
-	ex := r.run.ex
-	if ex.IsTLS() {
+	if g := r.run.guard; g != nil && g.tls || g == nil && r.run.ex.IsTLS() {
 		return "https"
 	}
-	if _, trusted := r.run.a.proxies.peer(ex); !trusted {
+	if _, trusted := r.run.peerOf(r.run.a.proxies); !trusted {
 		return "http"
 	}
 	v, ok := r.lastHeader("X-Forwarded-Proto")
@@ -243,7 +251,7 @@ func (r Request) PublicHost() string {
 		return ""
 	}
 	if p := r.run.a.proxies; p != nil && p.host {
-		if _, trusted := p.peer(r.run.ex); trusted {
+		if _, trusted := r.run.peerOf(p); trusted {
 			if v, ok := r.lastHeader("X-Forwarded-Host"); ok {
 				if h := rightmost(v); validHost(h) {
 					return h
@@ -298,7 +306,7 @@ func (r Request) PublicPrefix() string {
 	if p == nil || !p.prefix {
 		return ""
 	}
-	if _, trusted := p.peer(r.run.ex); !trusted {
+	if _, trusted := r.run.peerOf(p); !trusted {
 		return ""
 	}
 	v, ok := r.lastHeader("X-Forwarded-Prefix")

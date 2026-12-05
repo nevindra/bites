@@ -27,6 +27,9 @@ func init() {
 		if !req.live() {
 			return nil
 		}
+		if req.run.guard != nil {
+			return make([]byte, n)
+		}
 		return req.run.ex.Slab().Reserve(n)
 	}
 	limithook.AppOf = func(req Request) *App {

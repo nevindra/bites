@@ -14,7 +14,7 @@ Every exported name of `bites`, `bitetest` and `stdhttp`, one heading each, with
 | [Observability](./observability.md) | `Observer`, `Outcome`, `Options.Observers`, `AccessLog`, `Metrics` and `ServeMetrics`, `Trace` and `Options.TraceContext`, `Options.Health` and `Options.ShutdownDelay` |
 | [Idempotency](./idempotency.md) | the package `bites/idempotency`: `idempotency.New`, `idempotency.Options`, the `idempotency.Store` interface, the claim `Token` and the types the store passes |
 | [Providers](./providers.md) | `Provide` on the app and on a Router, and the credential types `BearerCredential`, `BasicCredential` and `APIKeyCredential` |
-| [Policies](./policies.md) | `Policy`, `Allow`, `Authenticated`, `APIKey`, `BearerToken`, `SignedURL`, `AnyOf` and `Public` on the app and a Router: who may call each route |
+| [Policies](./policies.md) | `Policy`, `Allow`, `Authenticated`, `APIKey`, `BearerToken`, `SignedURL`, `AnyOf` and `Public` on the app and a Router: who may call each route; `App.Guard`, `Guard`, `GuardRequest` and `GuardError`: the same policies for a request that is not an HTTP route |
 | [Security](./security.md) | `SecurityHeaders`, `ErrNoCredential`, `Session` and `Sessions`, `CSRF`, `Signer`, `Sealer`, `Secret` and `Key` |
 | [limit](./limit.md) | the core's package of request limits: `limit.Rate`, a token bucket per key with its `limit.Store`, and `limit.Concurrency`, a bound on the requests running with a bounded backlog |
 | [WebSockets](./websocket.md) | `WebSocket` routes, `Socket`, `Inbox`, the close statuses, close information, and the origin and message limits |
@@ -43,6 +43,7 @@ Every exported name of `bites`, `bitetest` and `stdhttp`, one heading each, with
 | [password](./password.md) | the module that hashes passwords with argon2id into a PHC string, checks them in constant time, says when a stored hash is weaker than the current parameters, and bounds how many hashes run at once |
 | [auth](./auth.md) | the module that signs a user in with `Accounts.Attempt`: a limit per email, a decoy check for an email with no account, one 401 for every failure, a stronger hash stored when the stored one is weak, and `Email`, an address that trims and lower-cases itself |
 | [otel](./otel.md) | the module whose Observer records an OpenTelemetry server span for each request |
+| [grpcbites](./grpcbites.md) | the module that serves gRPC services on a listener of its own, each registered under the app's policies or stated public, with limits on by default |
 | [otelpg](./otelpg.md) | the module whose Observers record an OpenTelemetry span for each statement of `pg` and each attempt of a `pgjobs` job, the child of the request that ran or enqueued it |
 | [config](./config.md) | the module that fills a typed struct from flags, the environment and files, and lists every wrong setting at once |
 | [zstd](./zstd.md) | the module that adds the `zstd` content coding to response compression |
@@ -355,6 +356,18 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [Cancellation](./errors.md#cancellation)
 - [`ErrClientGone`](./errors.md#errclientgone)
 - [`Cause`](./errors.md#cause)
+- [`grpcbites.New`](./grpcbites.md#grpcbitesnew)
+- [`grpcbites.Options`](./grpcbites.md#grpcbitesoptions)
+- [`grpcbites.DefaultMaxConcurrentStreams`](./grpcbites.md#grpcbitesdefaultmaxconcurrentstreams)
+- [`grpcbites.DefaultMaxHeaderListSize`](./grpcbites.md#grpcbitesdefaultmaxheaderlistsize)
+- [`grpcbites.DefaultMaxRecvMsgSize`](./grpcbites.md#grpcbitesdefaultmaxrecvmsgsize)
+- [`grpcbites.DefaultConnectionTimeout`](./grpcbites.md#grpcbitesdefaultconnectiontimeout)
+- [`grpcbites.DefaultKeepaliveMinTime`](./grpcbites.md#grpcbitesdefaultkeepalivemintime)
+- [`grpcbites.Server`](./grpcbites.md#grpcbitesserver)
+- [`grpcbites.Server.Public`](./grpcbites.md#grpcbitesserverpublic)
+- [`grpcbites.Server.Require`](./grpcbites.md#grpcbitesserverrequire)
+- [`grpcbites.Registrar`](./grpcbites.md#grpcbitesregistrar)
+- [`grpcbites.Registrar.RegisterService`](./grpcbites.md#grpcbitesregistrarregisterservice)
 - [`httpclient.New`](./httpclient.md#httpclientnew)
 - [`httpclient.Options`](./httpclient.md#httpclientoptions)
 - [`httpclient.Retry`](./httpclient.md#httpclientretry)
@@ -955,6 +968,14 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [`App.Require`](./policies.md#apprequire)
 - [`Router.Require`](./policies.md#routerrequire)
 - [`Router.Group`](./policies.md#routergroup)
+- [A Guard: the policies of a request that is not an HTTP route](./policies.md#a-guard-the-policies-of-a-request-that-is-not-an-http-route)
+- [`App.Guard`](./policies.md#appguard)
+- [`Guard`](./policies.md#guard)
+- [`Guard.Check`](./policies.md#guardcheck)
+- [`GuardRequest`](./policies.md#guardrequest)
+- [`GuardError`](./policies.md#guarderror)
+- [`GuardError.Error`](./policies.md#guarderrorerror)
+- [`GuardError.Unwrap`](./policies.md#guarderrorunwrap)
 - [On the app and on a Router](./providers.md#on-the-app-and-on-a-router)
 - [`App.Provide`](./providers.md#appprovide)
 - [`Router.Provide`](./providers.md#routerprovide)

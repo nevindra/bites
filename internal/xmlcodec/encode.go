@@ -1,0 +1,289 @@
+package xmlcodec
+
+import (
+	"encoding"
+	"fmt"
+	"reflect"
+	"strconv"
+	"time"
+	"unicode/utf8"
+	"unsafe"
+)
+
+// textEncoder appends the value at p as XML text, escaped.
+type textEncoder func(dst []byte, p unsafe.Pointer) ([]byte, error)
+
+var (
+	textAppender  = reflect.TypeFor[encoding.TextAppender]()
+	textMarshaler = reflect.TypeFor[encoding.TextMarshaler]()
+)
+
+// compileText returns the writer of a leaf of type t, which is not an Opt.
+func compileText(t reflect.Type) (textEncoder, error) {
+	if t == timeType {
+		return func(dst []byte, p unsafe.Pointer) ([]byte, error) {
+			return (*time.Time)(p).AppendFormat(dst, time.RFC3339Nano), nil
+		}, nil
+	}
+	if pt := reflect.PointerTo(t); pt.Implements(textAppender) || pt.Implements(textMarshaler) {
+		return func(dst []byte, p unsafe.Pointer) ([]byte, error) {
+			v := reflect.NewAt(t, p).Interface()
+			var b []byte
+			var err error
+			if a, ok := v.(encoding.TextAppender); ok {
+				b, err = a.AppendText(nil)
+			} else {
+				b, err = v.(encoding.TextMarshaler).MarshalText()
+			}
+			if err != nil {
+				return dst, fmt.Errorf("xmlcodec: %s: %w", t, err)
+			}
+			return appendEscaped(dst, b), nil
+		}, nil
+	}
+	switch t.Kind() {
+	case reflect.String:
+		return func(dst []byte, p unsafe.Pointer) ([]byte, error) {
+			s := *(*string)(p)
+			return appendEscaped(dst, unsafe.Slice(unsafe.StringData(s), len(s))), nil
+		}, nil
+	case reflect.Bool:
+		return func(dst []byte, p unsafe.Pointer) ([]byte, error) { return strconv.AppendBool(dst, *(*bool)(p)), nil }, nil
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		size := t.Size()
+		return func(dst []byte, p unsafe.Pointer) ([]byte, error) {
+			var v int64
+			switch size {
+			case 1:
+				v = int64(*(*int8)(p))
+			case 2:
+				v = int64(*(*int16)(p))
+			case 4:
+				v = int64(*(*int32)(p))
+			default:
+				v = *(*int64)(p)
+			}
+			return strconv.AppendInt(dst, v, 10), nil
+		}, nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		size := t.Size()
+		return func(dst []byte, p unsafe.Pointer) ([]byte, error) {
+			var v uint64
+			switch size {
+			case 1:
+				v = uint64(*(*uint8)(p))
+			case 2:
+				v = uint64(*(*uint16)(p))
+			case 4:
+				v = uint64(*(*uint32)(p))
+			default:
+				v = *(*uint64)(p)
+			}
+			return strconv.AppendUint(dst, v, 10), nil
+		}, nil
+	case reflect.Float32:
+		return func(dst []byte, p unsafe.Pointer) ([]byte, error) {
+			return strconv.AppendFloat(dst, float64(*(*float32)(p)), 'g', -1, 32), nil
+		}, nil
+	case reflect.Float64:
+		return func(dst []byte, p unsafe.Pointer) ([]byte, error) {
+			return strconv.AppendFloat(dst, *(*float64)(p), 'g', -1, 64), nil
+		}, nil
+	}
+	return nil, fmt.Errorf("%s cannot be written as XML text: give it a MarshalText method", sourceName(t))
+}
+
+// appendEscaped appends b escaped as xml.EscapeText escapes it: the five markup characters, tab,
+// newline and carriage return as character references, and a byte that is not valid UTF-8 or a
+// character XML does not allow as U+FFFD.
+func appendEscaped(dst, b []byte) []byte {
+	last := 0
+	for i := 0; i < len(b); {
+		r, width := utf8.DecodeRune(b[i:])
+		var esc string
+		switch r {
+		case '"':
+			esc = "&#34;"
+		case '\'':
+			esc = "&#39;"
+		case '&':
+			esc = "&amp;"
+		case '<':
+			esc = "&lt;"
+		case '>':
+			esc = "&gt;"
+		case '\t':
+			esc = "&#x9;"
+		case '\n':
+			esc = "&#xA;"
+		case '\r':
+			esc = "&#xD;"
+		default:
+			if !inCharRange(r) || (r == utf8.RuneError && width == 1) {
+				esc = "�"
+				break
+			}
+			i += width
+			continue
+		}
+		dst = append(dst, b[last:i]...)
+		dst = append(dst, esc...)
+		i += width
+		last = i
+	}
+	return append(dst, b[last:]...)
+}
+
+// inCharRange is the Char production of XML 1.0.
+func inCharRange(r rune) bool {
+	return r == 0x09 || r == 0x0A || r == 0x0D || r >= 0x20 && r <= 0xD7FF || r >= 0xE000 && r <= 0xFFFD || r >= 0x10000 && r <= 0x10FFFF
+}
+
+// Append appends the value at src, a *T of the type the plan was compiled for, as an XML
+// document: its root element, in its namespace, with no XML declaration.
+func (e *Encoder) Append(dst []byte, src unsafe.Pointer) ([]byte, error) {
+	return appendElement(dst, e.root, src, e.root.space, e.root.local, "", true)
+}
+
+// appendElement writes the struct n at base as the element local. space is its namespace and
+// inherited the default namespace of its parent: a different one is declared on the element.
+func appendElement(dst []byte, n *node, base unsafe.Pointer, space, local, inherited string, root bool) ([]byte, error) {
+	dst = append(dst, '<')
+	dst = append(dst, local...)
+	if space != inherited || (root && space != "") {
+		dst = append(dst, ` xmlns="`...)
+		dst = appendEscaped(dst, []byte(space))
+		dst = append(dst, '"')
+	}
+	var err error
+	for _, m := range n.attrs {
+		p := unsafe.Add(base, m.off)
+		if m.opt {
+			if !*(*bool)(unsafe.Add(p, m.flagOff)) {
+				continue
+			}
+			p = unsafe.Add(p, m.valOff)
+		}
+		dst = append(dst, ' ')
+		if m.space != "" {
+			dst = append(dst, "xmlns:"...)
+			dst = append(dst, m.nsAttr...)
+			dst = append(dst, `="`...)
+			dst = appendEscaped(dst, []byte(m.space))
+			dst = append(dst, `" `...)
+			dst = append(dst, m.nsAttr...)
+			dst = append(dst, ':')
+		}
+		dst = append(dst, m.local...)
+		dst = append(dst, `="`...)
+		if dst, err = m.enc(dst, p); err != nil {
+			return dst, err
+		}
+		dst = append(dst, '"')
+	}
+	dst = append(dst, '>')
+	if dst, err = appendContent(dst, n, base, space); err != nil {
+		return dst, err
+	}
+	dst = append(dst, "</"...)
+	dst = append(dst, local...)
+	return append(dst, '>'), nil
+}
+
+// appendContent writes the text and the child elements of the struct n at base, in field order.
+func appendContent(dst []byte, n *node, base unsafe.Pointer, space string) ([]byte, error) {
+	var err error
+	if m := n.text; m != nil {
+		p := unsafe.Add(base, m.off)
+		if m.opt {
+			if !*(*bool)(unsafe.Add(p, m.flagOff)) {
+				p = nil
+			} else {
+				p = unsafe.Add(p, m.valOff)
+			}
+		}
+		if p != nil {
+			if dst, err = m.enc(dst, p); err != nil {
+				return dst, err
+			}
+		}
+	}
+	for _, m := range n.elems {
+		p := unsafe.Add(base, m.off)
+		childSpace := space
+		if m.space != "" {
+			childSpace = m.space
+		}
+		switch m.kind {
+		case mLeaf:
+			if m.opt {
+				if !*(*bool)(unsafe.Add(p, m.flagOff)) {
+					continue
+				}
+				p = unsafe.Add(p, m.valOff)
+			}
+			dst = openTag(dst, m.local, childSpace, space)
+			if dst, err = m.enc(dst, p); err != nil {
+				return dst, err
+			}
+			dst = closeTag(dst, m.local)
+		case mStruct:
+			if m.opt {
+				if !*(*bool)(unsafe.Add(p, m.flagOff)) {
+					continue
+				}
+				p = unsafe.Add(p, m.valOff)
+			}
+			if dst, err = appendElement(dst, m.sub, p, childSpace, m.local, space, false); err != nil {
+				return dst, err
+			}
+		case mGroup:
+			// The a of a>b is written only when something inside it is.
+			mark := len(dst)
+			dst = openTag(dst, m.local, childSpace, space)
+			inner := len(dst)
+			if dst, err = appendContent(dst, m.sub, base, childSpace); err != nil {
+				return dst, err
+			}
+			if len(dst) == inner {
+				dst = dst[:mark]
+				continue
+			}
+			dst = closeTag(dst, m.local)
+		case mList, mStructList:
+			hdr := (*sliceHeader)(p)
+			for i := range hdr.len {
+				ep := unsafe.Add(hdr.data, uintptr(i)*m.elemSize)
+				if m.kind == mList {
+					dst = openTag(dst, m.local, childSpace, space)
+					if dst, err = m.enc(dst, ep); err != nil {
+						return dst, err
+					}
+					dst = closeTag(dst, m.local)
+					continue
+				}
+				if dst, err = appendElement(dst, m.sub, ep, childSpace, m.local, space, false); err != nil {
+					return dst, err
+				}
+			}
+		}
+	}
+	return dst, nil
+}
+
+func openTag(dst []byte, local, space, inherited string) []byte {
+	dst = append(dst, '<')
+	dst = append(dst, local...)
+	if space != inherited {
+		dst = append(dst, ` xmlns="`...)
+		dst = appendEscaped(dst, []byte(space))
+		dst = append(dst, '"')
+	}
+	return append(dst, '>')
+}
+
+func closeTag(dst []byte, local string) []byte {
+	dst = append(dst, "</"...)
+	dst = append(dst, local...)
+	return append(dst, '>')
+}

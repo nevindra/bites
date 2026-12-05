@@ -306,7 +306,7 @@ func ContextWithTrace(ctx context.Context, t Trace) context.Context {
 // zero removes the request's trace. It allocates the encoding (one string), and does nothing once
 // the handler has returned.
 func (r Request) SetTrace(t Trace) {
-	if !r.live() {
+	if !r.live() || r.run.guard != nil {
 		return
 	}
 	c := r.run.ex.Context()

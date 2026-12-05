@@ -11,6 +11,7 @@ import (
 
 	"github.com/nevindra/bites/internal/engine"
 	"github.com/nevindra/bites/internal/jsoncodec"
+	"github.com/nevindra/bites/internal/xmlcodec"
 )
 
 type wrapKind uint8
@@ -45,7 +46,8 @@ type outPlan struct {
 	alts     []alt     // a OneOf: its variants, in order (oneof.go)
 	oneOf    string    // a OneOf: its name, OneOf2 to OneOf4
 	wk       wrapKind
-	enc      *jsoncodec.Encoder // the value, or a wrapper's Body, or an Events' T; nil when there is no body
+	enc      *jsoncodec.Encoder // the value, or a wrapper's Body, or an Events' T; nil when there is no body or it is XML
+	xenc     *xmlcodec.Encoder  // the value or a wrapper's Body when it is an XML struct (ADR 0120); nil otherwise
 	// sizeHint is the length of this route's last large JSON body, with an eighth of slack, or 0:
 	// the next answer reserves it at once rather than growing by doubling (engine.Response.Reserve).
 	sizeHint atomic.Int64
@@ -176,6 +178,14 @@ func (a *App) compileOutput(t reflect.Type) (*outPlan, error) {
 					return nil, refusalf("%s is the Body of %s; a stream is the whole return type, not the body of a wrapper (its status and headers are its own fields)", streamLabel(f.Type), strings.SplitN(t.Name(), "[", 2)[0])
 				}
 				p.bodyOff = f.Offset
+				if xmlcodec.IsXML(f.Type) {
+					x, err := xmlcodec.CompileEncoder(f.Type)
+					if err != nil {
+						return nil, refusalf("the output type cannot be written as XML: %v", err)
+					}
+					p.xenc = x
+					return p, nil
+				}
 				e, err := encode(f.Type)
 				if err != nil {
 					return nil, err
@@ -184,6 +194,14 @@ func (a *App) compileOutput(t reflect.Type) (*outPlan, error) {
 			}
 			return p, nil
 		}
+	}
+	if xmlcodec.IsXML(t) {
+		x, err := xmlcodec.CompileEncoder(t)
+		if err != nil {
+			return nil, refusalf("the output type cannot be written as XML: %v", err)
+		}
+		p.xenc = x
+		return p, nil
 	}
 	e, err := encode(t)
 	if err != nil {
@@ -336,7 +354,7 @@ func (p *outPlan) write(a *App, ex *engine.Exchange, src unsafe.Pointer, ctx con
 	jsonType := true
 	if p.wk != wrapNone {
 		hdr := *(*Header)(unsafe.Add(src, p.hdrOff))
-		jsonType = p.enc != nil || raw
+		jsonType = p.enc != nil || p.xenc != nil || raw
 		if p.hasETag && len(hdr) > 0 && headerValue(hdr, "ETag") != "" {
 			a.internalError(ex, errETagInHeader(p.wk))
 			return
@@ -376,6 +394,10 @@ func (p *outPlan) write(a *App, ex *engine.Exchange, src unsafe.Pointer, ctx con
 		}
 		return
 	}
+	if p.xenc != nil {
+		p.writeXML(a, ex, r, src, jsonType)
+		return
+	}
 	if p.enc == nil {
 		return
 	}
@@ -394,6 +416,26 @@ func (p *outPlan) write(a *App, ex *engine.Exchange, src unsafe.Pointer, ctx con
 	}
 	*body = nb
 	p.noteSize(len(nb) - start)
+}
+
+// mediaXML is the Content-Type of an XML answer (ADR 0120).
+const mediaXML = "application/xml; charset=utf-8"
+
+// writeXML writes the XML Body of an answer whose status and headers are written. ownType is
+// false when the handler's Header gave a Content-Type of its own.
+//
+//go:noinline
+func (p *outPlan) writeXML(a *App, ex *engine.Exchange, r *engine.Response, src unsafe.Pointer, ownType bool) {
+	if ownType {
+		r.Header("Content-Type", mediaXML)
+	}
+	body := r.Body()
+	nb, err := p.xenc.Append(*body, unsafe.Add(src, p.bodyOff))
+	if err != nil {
+		a.internalError(ex, err)
+		return
+	}
+	*body = nb
 }
 
 // locationOK checks the Location of a Created or a redirect before anything is written: either

@@ -182,6 +182,9 @@ func (r Request) RemoteAddr() netip.AddrPort {
 	if !r.live() {
 		return netip.AddrPort{}
 	}
+	if g := r.run.guard; g != nil {
+		return g.peer
+	}
 	return r.run.ex.RemoteAddrPort()
 }
 
@@ -200,6 +203,9 @@ func (r Request) RequestID() string {
 func (r Request) SetRequestID(id string) {
 	if r.live() {
 		r.run.reqID = id
+		if r.run.guard != nil {
+			return
+		}
 		r.run.ex.SetRequestID(id)
 		r.run.ex.Context().SetRequestID(id)
 	}
@@ -209,7 +215,7 @@ func (r Request) SetRequestID(id string) {
 // middleware that adds it on the way out never sees (ADR 0028, ADR 0032). The first-party
 // middleware that decorate every answer call it before next: RequestID and CORS.
 func (r Request) addFaultHeader(name, value string) {
-	if r.live() {
+	if r.live() && r.run.guard == nil {
 		r.run.ex.AddFaultHeader(name, value)
 	}
 }
@@ -444,6 +450,7 @@ type chainRun struct {
 	rc    *reqctx.Ctx  // the request's context, which holds what AddLogAttrs(ctx, ...) kept, read at End
 	err   error        // the last error answered (NoteError), told to Observers at End
 	reqID string       // SetRequestID, kept until End (the engine clears its own once the answer is built)
+	guard *guardConn   // a Guard's check (ADR 0121): ex is nil, and the connection is read from here
 
 	// Observers (ADR 0051): when Start and End ran, and the context each Start returned, in order.
 	began, ended time.Time

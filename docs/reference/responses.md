@@ -21,6 +21,9 @@ What Registration refuses in an Output:
 | `*File`, or a File as a wrapper's Body | `the handler returns *File; a File is returned by value, because the answer is built from its fields once` |
 | an interface output with no `Returns` | see [`Returns`](#returns) |
 | a `OneOf` variant that cannot be a return type, or a `OneOf` anywhere but the whole return type | see [`OneOf2`](#oneof2) |
+| an XML struct an encoder cannot write | `the output type cannot be written as XML: Order.Qty has no xml tag; ...`, the refusals of an XML Body ([input](./input.md#body-types)) |
+
+**An XML answer.** A plain return value, or the `Body` of `OK`, `Created` or `Accepted`, whose type is a struct with an `XMLName xml.Name` field is written as XML with `Content-Type: application/xml; charset=utf-8` ([ADR 0120](../adr/0120-a-struct-with-an-xmlname-is-an-xml-body-read-by-a-plan-of-our-own-over-rawtoken.md)): no XML declaration, the root element with its namespace as `xmlns`, attributes, the text of a `,chardata` member, `a>b` as nested elements, an absent `Opt` left out, a list as repeated elements, text escaped as `xml.EscapeText` does. The tag names each element, not the value of `XMLName`. Errors are still problem+json, and a route answers in one format: there is no `Accept` negotiation. The API document states the answer as `application/xml` with the OpenAPI `xml` object.
 
 Guide: [responses](../guide/responses.md), [conditional requests](../guide/conditional-requests.md). Decisions: [ADR 0013](../adr/0013-other-statuses-are-wrapper-types.md), [ADR 0089](../adr/0089-an-answer-carries-a-validator-and-a-write-checks-the-version-it-read.md), [ADR 0043](../adr/0043-cookies-and-bodies-other-than-json.md), [ADR 0030](../adr/0030-streaming-is-a-return-type.md).
 

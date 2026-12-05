@@ -1,0 +1,21 @@
+const DefaultConnectionTimeout
+const DefaultKeepaliveMinTime
+const DefaultMaxConcurrentStreams
+const DefaultMaxHeaderListSize
+const DefaultMaxRecvMsgSize
+field Options.Addr string
+field Options.ConnectionTimeout time.Duration
+field Options.KeepaliveMinTime time.Duration
+field Options.Listener net.Listener
+field Options.MaxConcurrentStreams int
+field Options.MaxHeaderListSize int
+field Options.MaxRecvMsgSize int
+field Options.StatsHandlers []stats.Handler
+field Options.TLS *tls.Config
+func New(app *bites.App, o Options) *Server
+method Registrar.RegisterService func(desc *grpc.ServiceDesc, impl any)
+method Server.Public func() *Registrar
+method Server.Require func(p bites.Policy, more ...bites.Policy) *Registrar
+type Options struct
+type Registrar struct
+type Server struct

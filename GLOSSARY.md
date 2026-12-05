@@ -67,11 +67,19 @@ _Avoid_: level, layer, container
 
 **Policy**:
 The value that decides who may call a route, a `bites.Policy` made only by the Policy constructors: `bites.Allow(fn)` takes `func(ctx, d D) error`, a Provider that returns no value, whose dependencies come from the route's Providers and whose error is the answer. It is given to `app.Require`; every route is on a Router that states one, or is Public, and the policies of every Router around a route all run, outermost first, and each must allow ([ADR 0102](docs/adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)).
-_Avoid_: guard, authorizer, permission middleware, access rule
+_Avoid_: guard for a Policy (a Guard is the Policy compiled for a request that is not an HTTP route, below), authorizer, permission middleware, access rule
+
+**Guard**:
+A Policy, or several, compiled by `app.Check` with the app's Providers to check a request that did not come through an HTTP route: `app.Guard(p, more...)` makes a `bites.Guard`, and its `Check(ctx, bites.GuardRequest{...})` returns nil or a `*bites.GuardError` with the status an HTTP route would have answered. It is how `grpcbites` runs the app's policies before a gRPC call, so who may call is written once ([ADR 0121](docs/adr/0121-a-grpc-service-is-served-by-a-module-on-its-own-listener-and-its-policies-are-the-apps-through-a-guard.md)). It decides allow or deny only.
+_Avoid_: interceptor or auth middleware for it, a Policy called a guard
 
 **Public**:
-The statement that anyone may call a route: `app.Public()` is the Router whose routes run no Policy. Nothing opens a Router that has a policy, so a route can be closed further inside a scope and never opened ([ADR 0102](docs/adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)).
+The statement that anyone may call a route: `app.Public()` is the Router whose routes run no Policy. Nothing opens a Router that has a policy, so a route can be closed further inside a scope and never opened. A gRPC service is public when it is registered on `srv.Public()` of `grpcbites` ([ADR 0102](docs/adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md), [ADR 0121](docs/adr/0121-a-grpc-service-is-served-by-a-module-on-its-own-listener-and-its-policies-are-the-apps-through-a-guard.md)).
 _Avoid_: anonymous, unauthenticated, allow-all, open route
+
+**Registrar**:
+Where a gRPC service is registered in `grpcbites`: `srv.Public()` or `srv.Require(policy)` returns one, and nothing else does, so a service states who may call it as a route does through its Router. It is a `grpc.ServiceRegistrar`, so the generated `RegisterXServer` takes it ([ADR 0121](docs/adr/0121-a-grpc-service-is-served-by-a-module-on-its-own-listener-and-its-policies-are-the-apps-through-a-guard.md)).
+_Avoid_: calling the `*grpcbites.Server` a registrar, since it registers nothing
 
 **Wire name**:
 The name a client sends or receives for a field: the exact name in its source tag (`query:"per-page"`), a `form` or `json` tag, or for a member with none the Go name turned by the Naming policy.

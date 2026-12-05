@@ -12,6 +12,7 @@ import (
 
 	"github.com/nevindra/bites/internal/jsoncodec"
 	"github.com/nevindra/bites/internal/wire"
+	"github.com/nevindra/bites/internal/xmlcodec"
 )
 
 // Registration reads an Input type once and turns it into a plan: for each section, its fields'
@@ -112,18 +113,20 @@ const (
 	bodyUpload    // an Upload: read by the handler, part by part (ADR 0044)
 	bodyMultipart // a Form section that holds a file, multipart: see multipart.go
 	bodyReader    // a BodyReader: the body as an io.Reader, read by the handler as it arrives (ADR 0044)
+	bodyXML       // a struct with an XMLName field, read as XML (ADR 0120)
 )
 
 type bodyPlan struct {
 	kind   bodyKind
 	off    uintptr
 	dec    *jsoncodec.Decoder
-	rawOff uintptr         // Raw[T]: where the exact bytes are kept
-	valOff uintptr         // Raw[T]: where the decoded value is
-	form   *textSection    // a Form section: the fields, compiled like a query section
-	opt    bool            // Opt[T]: a request with no body leaves it unset (ADR 0044)
-	optOff uintptr         // Opt[T]: where its presence flag is
-	rules  wire.FieldRules // the Body field's own rule tags, checked on the whole body and stated in the API document
+	xdec   *xmlcodec.Decoder // an XML Body, or a Raw[T] of an XML struct (ADR 0120); nil for every other
+	rawOff uintptr           // Raw[T]: where the exact bytes are kept
+	valOff uintptr           // Raw[T]: where the decoded value is
+	form   *textSection      // a Form section: the fields, compiled like a query section
+	opt    bool              // Opt[T]: a request with no body leaves it unset (ADR 0044)
+	optOff uintptr           // Opt[T]: where its presence flag is
+	rules  wire.FieldRules   // the Body field's own rule tags, checked on the whole body and stated in the API document
 }
 
 // inputPlan is everything known about an Input at Registration.
@@ -865,6 +868,11 @@ func sectionDefaults(s *textSection) error {
 // codec does not read it, and a method that is accepted and ignored would leave a field required
 // that its author wrote a default for.
 func refuseBodyDefaults(goPath string, t reflect.Type, seen map[reflect.Type]bool) error {
+	return refuseDefaults(goPath, t, seen, "a JSON Body")
+}
+
+// refuseDefaults is refuseBodyDefaults for a body read as what says.
+func refuseDefaults(goPath string, t reflect.Type, seen map[reflect.Type]bool, what string) error {
 	for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice || t.Kind() == reflect.Array || t.Kind() == reflect.Map {
 		t = t.Elem()
 	}
@@ -873,11 +881,11 @@ func refuseBodyDefaults(goPath string, t reflect.Type, seen map[reflect.Type]boo
 	}
 	seen[t] = true
 	if reflect.PointerTo(t).Implements(defaulterType) {
-		return refusalf("%s: %s has a Defaults method, but a JSON Body does not read it: use Opt[T] and Or in the handler, or a Form section, whose fields are read like a Query", goPath, typeLabel(t))
+		return refusalf("%s: %s has a Defaults method, but %s does not read it: use Opt[T] and Or in the handler, or a Form section, whose fields are read like a Query", goPath, typeLabel(t), what)
 	}
 	for i := range t.NumField() {
 		if f := t.Field(i); f.IsExported() {
-			if err := refuseBodyDefaults(goPath, f.Type, seen); err != nil {
+			if err := refuseDefaults(goPath, f.Type, seen, what); err != nil {
 				return err
 			}
 		}
@@ -1149,6 +1157,30 @@ func isOwn(t reflect.Type, prefix string) bool {
 	return t.Kind() == reflect.Struct && t.PkgPath() == ownPkg && strings.HasPrefix(t.Name(), prefix)
 }
 
+// replacePath replaces old with new in msg where old starts a Go path: at the start of msg or
+// after a byte that cannot end an identifier, so a field SubOrder is not read as the type Order.
+func replacePath(msg, old, new string) string {
+	var b strings.Builder
+	for {
+		i := strings.Index(msg, old)
+		if i < 0 {
+			b.WriteString(msg)
+			return b.String()
+		}
+		c := byte(' ')
+		if i > 0 {
+			c = msg[i-1]
+		}
+		b.WriteString(msg[:i])
+		if c == '_' || c == '.' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' {
+			b.WriteString(old)
+		} else {
+			b.WriteString(new)
+		}
+		msg = msg[i+len(old):]
+	}
+}
+
 // body compiles the Body section; its type decides how the request body is read (ADR 0044).
 func (c *compiler) body(goPath string, t reflect.Type, off uintptr, rules *wire.FieldRules) (*bodyPlan, error) {
 	if o := findOneOf(t, map[reflect.Type]bool{}); o != nil {
@@ -1162,7 +1194,7 @@ func (c *compiler) body(goPath string, t reflect.Type, off uintptr, rules *wire.
 		if err := refuseBodyDefaults(goPath, dt, map[reflect.Type]bool{}); err != nil {
 			return nil, err
 		}
-		if err := c.refuseForeignTagsIn(goPath, dt, map[reflect.Type]bool{}); err != nil {
+		if err := c.refuseForeignTagsIn(goPath, dt, map[reflect.Type]bool{}, false); err != nil {
 			return nil, err
 		}
 		d, err := jsoncodec.CompileDecoder(dt, opts)
@@ -1170,6 +1202,28 @@ func (c *compiler) body(goPath string, t reflect.Type, off uintptr, rules *wire.
 			msg := err.Error()
 			if rest, ok := strings.CutPrefix(msg, typeLabel(dt)); ok && dt == t {
 				msg = goPath + rest
+			}
+			return nil, refusalf("%s", msg)
+		}
+		return d, nil
+	}
+	compileXML := func(dt reflect.Type) (*xmlcodec.Decoder, error) {
+		if rules.Checks() {
+			return nil, refusalf("%s is an XML struct, whose Body field takes no rule of its own: put the rules on its members", goPath)
+		}
+		if err := refuseDefaults(goPath, dt, map[reflect.Type]bool{}, "an XML Body"); err != nil {
+			return nil, err
+		}
+		if err := c.refuseForeignTagsIn(goPath, dt, map[reflect.Type]bool{}, true); err != nil {
+			return nil, err
+		}
+		d, err := xmlcodec.CompileDecoder(dt, xmlcodec.Options{Formats: c.a.formats, AllowUnknown: c.cfg.unknown, MaxDepth: c.a.limits.MaxDepth, MaxErrors: maxErrors})
+		if err != nil {
+			msg := err.Error()
+			if dt == t {
+				// The plan names a field from its type; the Input names it from the Body field,
+				// in every place the message names one.
+				msg = replacePath(msg, typeLabel(dt)+".", goPath+".")
 			}
 			return nil, refusalf("%s", msg)
 		}
@@ -1185,7 +1239,7 @@ func (c *compiler) body(goPath string, t reflect.Type, off uintptr, rules *wire.
 		if err != nil {
 			return nil, err
 		}
-		if b.kind != bodyJSON {
+		if b.kind != bodyJSON && b.kind != bodyXML {
 			return nil, refusalf("%s is Opt[%s]; an Opt Body is a JSON body that may be absent, and a %[2]s is a Body of its own: give it without Opt", goPath, typeLabel(elem))
 		}
 		b.opt, b.optOff = true, off+fOff
@@ -1202,6 +1256,18 @@ func (c *compiler) body(goPath string, t reflect.Type, off uintptr, rules *wire.
 		return nil, refusalf("%s holds a BodyReader; a BodyReader is the whole Body, read as it arrives, not a field of a JSON body", goPath)
 	case containsUpload(t, map[reflect.Type]bool{}):
 		return nil, refusalf("%s holds an Upload; an Upload is the whole Body, read part by part, not a field of a JSON body", goPath)
+	case isOwn(t, "Raw[") && xmlcodec.IsXML(t.Field(0).Type):
+		d, err := compileXML(t.Field(0).Type)
+		if err != nil {
+			return nil, err
+		}
+		return &bodyPlan{kind: bodyRaw, off: off, xdec: d, valOff: t.Field(0).Offset, rawOff: t.Field(1).Offset}, nil
+	case xmlcodec.IsXML(t):
+		d, err := compileXML(t)
+		if err != nil {
+			return nil, err
+		}
+		return &bodyPlan{kind: bodyXML, off: off, xdec: d}, nil
 	case isOwn(t, "Raw["):
 		d, err := compile(t.Field(0).Type)
 		if err != nil {
@@ -1220,5 +1286,5 @@ func (c *compiler) body(goPath string, t reflect.Type, off uintptr, rules *wire.
 		}
 		return &bodyPlan{kind: bodyJSON, off: off, dec: d}, nil
 	}
-	return nil, refusalf("%s is %s; a Body is a struct, slice or map (read as JSON), []byte, Raw[T], Upload or BodyReader, and a form is a Form section beside it", goPath, t)
+	return nil, refusalf("%s is %s; a Body is a struct, slice or map (read as JSON), a struct with an XMLName field (read as XML), []byte, Raw[T], Upload or BodyReader, and a form is a Form section beside it", goPath, t)
 }

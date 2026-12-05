@@ -98,6 +98,7 @@ In the order the guide teaches them. Each row is one guide page and the referenc
 | [Limits and timeouts](./guide/limits.md) | [`Limits`, route options](./reference/app.md), [`limit`](./reference/limit.md) | [Limits](./design/limits.md) |
 | [Deploying](./guide/deploying.md) | [`App.Listen`, `App.Shutdown`, options](./reference/app.md) | [The engine](./design/engine.md) |
 | [Background jobs](./guide/background-jobs.md) | [`pgjobs`](./reference/pgjobs.md) | [The engine](./design/engine.md) |
+| [Serving gRPC](./guide/grpc.md) | [`grpcbites`](./reference/grpcbites.md), [`App.Guard`](./reference/policies.md#appguard) | [Security](./design/security.md) |
 | [Caching and locks](./guide/caching.md) | [`cache`](./reference/cache.md), [`pgcache`](./reference/pgcache.md), [`rediscache`](./reference/rediscache.md) | [Caching](./design/caching.md) |
 | [Calling other services](./guide/http-client.md) | [`httpclient`](./reference/httpclient.md) | [HTTP client](./design/http-client.md) |
 | [Migrating the database](./guide/migrations.md) | [`migrate`](./reference/migrate.md), [`pgmigrate`](./reference/pgmigrate.md) | [Migrations](./design/migrations.md) |

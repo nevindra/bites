@@ -313,7 +313,7 @@ var jsonUnmarshalerType = reflect.TypeFor[interface{ UnmarshalJSON([]byte) error
 // (a Body member takes its name from json), a default (a member that may be missing is an
 // Opt[T]), a key of foreignTags, or one an edit or two from a key the Body reads. A type that
 // decodes itself is not walked: its fields are its own.
-func (c *compiler) refuseForeignTagsIn(goPath string, t reflect.Type, seen map[reflect.Type]bool) error {
+func (c *compiler) refuseForeignTagsIn(goPath string, t reflect.Type, seen map[reflect.Type]bool, xmlBody bool) error {
 	for {
 		if k, elem, _, _ := wire.PresenceOf(t); k != wire.None {
 			t = elem
@@ -335,18 +335,20 @@ func (c *compiler) refuseForeignTagsIn(goPath string, t reflect.Type, seen map[r
 			continue
 		}
 		fpath := goPath + "." + f.Name
-		if err := refuseBodyTag(fpath, f.Tag); err != nil {
+		if err := refuseBodyTag(fpath, f.Name, f.Tag, xmlBody); err != nil {
 			return err
 		}
-		if err := c.refuseForeignTagsIn(fpath, f.Type, seen); err != nil {
+		if err := c.refuseForeignTagsIn(fpath, f.Type, seen, xmlBody); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// refuseBodyTag refuses the tag of one member of a JSON Body, as refuseForeignTagsIn says.
-func refuseBodyTag(fpath string, tag reflect.StructTag) error {
+// refuseBodyTag refuses the tag of one member of a JSON Body, or of an XML Body when xmlBody is
+// set, as refuseForeignTagsIn says. name is the Go name of the member, which an XML Body's advice
+// offers as its element name.
+func refuseBodyTag(fpath, name string, tag reflect.StructTag, xmlBody bool) error {
 	if tag == "" {
 		return nil
 	}
@@ -357,6 +359,8 @@ func refuseBodyTag(fpath string, tag reflect.StructTag) error {
 	for _, k := range keys {
 		switch {
 		case slices.Contains(bodyKeys, k), slices.Contains(otherReaders, k):
+		case slices.Contains(sourceKeys, k) && xmlBody:
+			return refusalf("%s has a %s tag, but a member of an XML struct takes its name from xml, not %s: write xml:%q, or move the field out of the Body onto the Input", fpath, k, k, name)
 		case slices.Contains(sourceKeys, k):
 			return refusalf("%s has a %s tag, but a Body member takes its name from json, not %s: write json:%q, or move the field out of the Body onto the Input", fpath, k, k, tag.Get(k))
 		case k == wire.TagDefault:

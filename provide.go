@@ -706,6 +706,7 @@ type provFrame struct {
 	tail  provTail
 	slots [maxProviders]unsafe.Pointer
 	fail  [maxProviders]error // why a soft step failed, for its consumers
+	guard *guardOutcome       // a Guard's check (ADR 0121): ex is nil, and a refusal is kept here, not answered
 }
 
 // errAnswered is what a policy's check returns when it has already answered the request, with the
@@ -765,6 +766,16 @@ func (f *provFrame) fillDeps(st *provStep, d unsafe.Pointer) error {
 	return nil
 }
 
+// answer answers err, which policy (or a Provider, when "") returned: as the route's answer, or
+// kept for Guard.Check, which has no exchange to answer on.
+func (f *provFrame) answer(err error, policy string) {
+	if f.guard != nil {
+		f.guard.err, f.guard.policy = err, policy
+		return
+	}
+	f.a.answerError(f.ex, err)
+}
+
 // next runs the step after k, or the rest of the route.
 func (f *provFrame) next(k int) {
 	if k+1 < len(f.steps) {
@@ -805,7 +816,7 @@ func (p *provider[T, D]) run(f *provFrame, k int) {
 		// A step nothing hard needs keeps its failure for its consumers, unless an Input field
 		// Opt of it is there to read it and the error says more than "absent".
 		if !st.soft || (len(st.into) > 0 && !errors.Is(err, ErrNoCredential)) {
-			f.a.answerError(f.ex, err)
+			f.answer(err, "")
 			return
 		}
 		f.fail[k] = err

@@ -114,7 +114,12 @@ func (r Request) newRequestID() string {
 	if !r.live() {
 		return ""
 	}
-	b := r.run.ex.Slab().Reserve(generatedIDLen)
+	var b []byte
+	if r.run.guard != nil {
+		b = make([]byte, generatedIDLen)
+	} else {
+		b = r.run.ex.Slab().Reserve(generatedIDLen)
+	}
 	v := rand.Uint64()
 	for i := generatedIDLen - 1; i >= 0; i-- {
 		b[i] = hexDigits[v&15]

@@ -197,6 +197,9 @@ func (c *ecompiler) compile(t reflect.Type, path string, inField bool) (*enode, 
 		}
 		n.elem = en
 	case reflect.Struct:
+		if err := refuseXML(t, path); err != nil {
+			return nil, err
+		}
 		n.kind = eStruct
 		c.memo[t] = n
 		specs, err := collectFields(t, c.opt, typeName(t), false)

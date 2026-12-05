@@ -498,7 +498,7 @@ func TestEveryMistakeInAnInputIsRefusedAtRegistrationWithTheMessageWrittenForIt(
 		{"an interface in Body", func(a *bites.App) { here(); a.Public().Post("/x", ok[BodyAny]) },
 			"POST /x: BodyAny.Body.Extra: a field of interface type cannot be decoded", false},
 		{"a Body that is a string", func(a *bites.App) { here(); a.Public().Post("/x", ok[BodyString]) },
-			"POST /x: BodyString.Body is string; a Body is a struct, slice or map (read as JSON), []byte, Raw[T], Upload or BodyReader, and a form is a Form section beside it", false},
+			"POST /x: BodyString.Body is string; a Body is a struct, slice or map (read as JSON), a struct with an XMLName field (read as XML), []byte, Raw[T], Upload or BodyReader, and a form is a Form section beside it", false},
 		{"a Form of an int", func(a *bites.App) { here(); a.Public().Post("/x", ok[FormOfInt]) },
 			"POST /x: FormOfInt.Form is int; a Form is a struct whose fields are the form fields, and a field that may be missing is an Opt inside it", false},
 		{"a Form of an Opt", func(a *bites.App) { here(); a.Public().Post("/x", ok[FormOfOpt]) },

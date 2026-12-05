@@ -1314,6 +1314,19 @@ func (a *App) requestBody(reg *openapi.Registry, b *bodyPlan, t, input reflect.T
 		mode = openapi.RequestOpen
 	}
 	var content map[string]any
+	switch {
+	case b.xdec != nil:
+		xt := t
+		if isOwn(xt, "Raw[") {
+			xt = xt.Field(0).Type
+		}
+		s, err := reg.XMLSchema(xt, mode)
+		if err != nil {
+			return nil, sectionRefusal("Body", input, err)
+		}
+		content = map[string]any{openapi.MediaXML: map[string]any{"schema": s}}
+		return map[string]any{"required": !b.opt, "content": content}, nil
+	}
 	switch b.kind {
 	case bodyBytes:
 		content = map[string]any{"*/*": map[string]any{}}
@@ -1621,8 +1634,22 @@ func (a *App) answersOf(reg *openapi.Registry, t reflect.Type, p *outPlan) ([]an
 		}
 		return s, nil
 	}
+	xmlBody := func(bt reflect.Type) (map[string]any, error) {
+		s, err := reg.XMLSchema(bt, openapi.Response)
+		if err != nil {
+			return nil, refusalf("the API description cannot describe the response %s: %v", typeLabel(bt), err)
+		}
+		return s, nil
+	}
 	wrapped := func(status int, headers ...string) ([]answer, error) {
 		f, _ := t.FieldByName("Body")
+		if p.xenc != nil {
+			s, err := xmlBody(f.Type)
+			if err != nil {
+				return nil, err
+			}
+			return []answer{{status: status, media: openapi.MediaXML, schema: s, headers: headers}}, nil
+		}
 		s, err := body(f.Type)
 		if err != nil {
 			return nil, err
@@ -1631,6 +1658,13 @@ func (a *App) answersOf(reg *openapi.Registry, t reflect.Type, p *outPlan) ([]an
 	}
 	switch p.wk {
 	case wrapNone:
+		if p.xenc != nil {
+			s, err := xmlBody(t)
+			if err != nil {
+				return nil, err
+			}
+			return []answer{{status: 200, media: openapi.MediaXML, schema: s}}, nil
+		}
 		s, err := body(t)
 		if err != nil {
 			return nil, err

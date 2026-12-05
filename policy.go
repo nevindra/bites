@@ -230,7 +230,7 @@ func runPolicy(f *provFrame, k int, r policyRunner, label string) {
 		if err != errAnswered {
 			// Which policy said no is told to the access log, not to the client (ADR 0102).
 			f.req.AddLogAttrs(slog.String("policy", label))
-			f.a.answerError(f.ex, err)
+			f.answer(err, label)
 		}
 		return
 	}
@@ -451,7 +451,7 @@ func (n *anyOfNode) run(f *provFrame, k int) {
 		}
 		if !errors.Is(err, ErrNoCredential) {
 			f.req.AddLogAttrs(slog.String("policy", leaf.label))
-			f.a.answerError(f.ex, err)
+			f.answer(err, leaf.label)
 			return
 		}
 		if first == nil {
@@ -466,7 +466,7 @@ func (n *anyOfNode) run(f *provFrame, k int) {
 		}
 	}
 	f.req.AddLogAttrs(slog.String("policy", n.def.alts[0].label))
-	f.a.answerError(f.ex, withChallenges(first, challenges))
+	f.answer(withChallenges(first, challenges), n.def.alts[0].label)
 }
 
 // withChallenges gives the 401 err every challenge in challenges it does not carry already.

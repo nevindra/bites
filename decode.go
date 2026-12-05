@@ -16,6 +16,7 @@ import (
 	"github.com/nevindra/bites/internal/reqctx"
 	"github.com/nevindra/bites/internal/router"
 	"github.com/nevindra/bites/internal/wire"
+	"github.com/nevindra/bites/internal/xmlcodec"
 )
 
 // reqState is the list of input errors one request collects. It is pooled because the JSON
@@ -494,6 +495,9 @@ func (b *bodyPlan) read(a *App, ex *engine.Exchange, in unsafe.Pointer, errs *js
 		}
 		return b.readMultipart(a, ex, in, errs, cfg)
 	}
+	if b.xdec != nil {
+		return b.readXML(ex, in, errs, cfg)
+	}
 	head := ex.Head()
 	if b.kind == bodyForm {
 		return b.readForm(ex, in, errs, cfg, a.limits.MaxFields)
@@ -557,6 +561,102 @@ func (b *bodyPlan) read(a *App, ex *engine.Exchange, in unsafe.Pointer, errs *js
 		}
 	}
 	return true
+}
+
+// readXML reads an XML Body, or a Raw[T] of an XML struct (ADR 0120), as read reads a JSON one:
+// 415 for another media type or a charset other than UTF-8, the 413, 408 or 400 of a body that
+// could not be read, and every mistake in a value collected for the one 400. It is a function of
+// its own so that the frame of read, which every JSON request runs, does not grow.
+//
+//go:noinline
+func (b *bodyPlan) readXML(ex *engine.Exchange, in unsafe.Pointer, errs *jsoncodec.Errors, cfg *routeConfig) bool {
+	head := ex.Head()
+	if !(head.Chunked || head.ContentLength > 0) {
+		if !b.opt {
+			addRequired(errs, "body")
+		}
+		return true
+	}
+	if msg := xmlContentType(head); msg != "" {
+		problem(ex, 415, msg)
+		return false
+	}
+	body, err := ex.ReadBody(cfg.maxBody, cfg.bodyTimeout)
+	if err != nil {
+		var he *h1.Error
+		if errors.As(err, &he) {
+			problem(ex, he.Status, he.Reason)
+		} else {
+			problem(ex, 400, "")
+		}
+		return false
+	}
+	body, ok := decoded(ex, body, cfg)
+	if !ok {
+		return false
+	}
+	val := unsafe.Add(in, b.off)
+	if b.kind == bodyRaw {
+		// Capped at its length, as a JSON Raw's: the slice shares the slab (ADR 0008).
+		*(*[]byte)(unsafe.Add(val, b.rawOff)) = body[:len(body):len(body)]
+		val = unsafe.Add(val, b.valOff)
+	}
+	if b.opt {
+		*(*bool)(unsafe.Add(in, b.optOff)) = true
+	}
+	n0 := len(errs.List)
+	err = b.xdec.Decode(body, val, ex.Slab(), errs)
+	for i := n0; i < len(errs.List); i++ {
+		errs.List[i].Location = bodyLocation(errs.List[i].Location)
+	}
+	if err != nil {
+		var be *xmlcodec.BodyError
+		switch {
+		case errors.As(err, &be) && be.Status == 415:
+			problem(ex, 415, be.Message)
+			return false
+		case be != nil:
+			addError(errs, "body", be.Message)
+		default:
+			addError(errs, "body", "expected valid XML")
+		}
+	}
+	return true
+}
+
+// xmlContentType checks the Content-Type of an XML body: application/xml, text/xml or any
+// type/*+xml, any case, and a charset parameter, when there is one, of UTF-8. It returns the
+// detail of the 415, or "" when the body may be read. A missing Content-Type is not accepted, as
+// for JSON (ADR 0044).
+func xmlContentType(head *h1.Request) string {
+	const want = "the body must be sent as application/xml"
+	for i := range head.Headers {
+		h := &head.Headers[i]
+		if !equalFold(h.Name, "content-type") {
+			continue
+		}
+		v, params, _ := strings.Cut(string(h.Value), ";")
+		v = strings.ToLower(strings.TrimSpace(v))
+		typ, sub, _ := strings.Cut(v, "/")
+		if !(v == "application/xml" || v == "text/xml" || (typ != "" && len(sub) > len("+xml") && strings.HasSuffix(sub, "+xml"))) {
+			return want
+		}
+		for p := range strings.SplitSeq(params, ";") {
+			k, val, _ := strings.Cut(p, "=")
+			if !strings.EqualFold(strings.TrimSpace(k), "charset") {
+				continue
+			}
+			val = strings.Trim(strings.TrimSpace(val), `"`)
+			if !strings.EqualFold(val, "utf-8") {
+				if len(val) > 64 {
+					val = val[:64]
+				}
+				return "the body must be encoded as UTF-8, not " + strconv.Quote(val)
+			}
+		}
+		return ""
+	}
+	return want
 }
 
 // bodyLocation prefixes a location relative to the body root with the section's name.

@@ -1,0 +1,124 @@
+# grpcbites
+
+**The module that serves gRPC services from a bites app on a listener of its own, each service registered under the app's policies or stated public, with limits on by default and a handler's error answered as the status an HTTP route would give.**
+
+**Guide:** [gRPC](../guide/grpc.md) · **Design:** [security](../design/security.md)
+
+`github.com/nevindra/bites/modules/grpcbites` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), and its package is named `grpcbites`, so an application imports `google.golang.org/grpc` as `grpc` and this one with no alias. It depends on `google.golang.org/grpc` v1.85.0 and `google.golang.org/genproto/googleapis/rpc` for `errdetails`. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/grpcbites && go test ./...`. The decision is [ADR 0121](../adr/0121-a-grpc-service-is-served-by-a-module-on-its-own-listener-and-its-policies-are-the-apps-through-a-guard.md); the policies run through [`App.Guard`](./policies.md#appguard).
+
+```go
+app := bites.New()
+app.Provide(userFromToken) // func(ctx, bites.BearerCredential) (User, error)
+srv := grpcbites.New(app, grpcbites.Options{Addr: ":9090"})
+healthgrpc.RegisterHealthServer(srv.Public(), health.NewServer())
+orderpb.RegisterOrdersServer(srv.Require(bites.Authenticated[User]()), orders)
+app.ListenAndServe(ctx, ":8080")
+```
+
+### `grpcbites.New`
+
+```go
+func New(app *bites.App, o Options) *Server
+```
+
+New returns the gRPC server of `app` with the options `o` and gives it to `app.Manage` as a Component named `grpc` followed by `Addr` (`grpc:9090`): do not give it to `Manage` again. It starts after `app.Check` and after the app's HTTP listener is bound, listening on `Addr` (or accepting on `Listener`) and serving on a goroutine of its own; a listen that fails stops the start. It stops after the app's drain: `GracefulStop` lets the calls in flight end within what is left of `Options.ShutdownGrace`, and `Stop` cuts the rest, which is returned as the Component's error. It panics, naming the line, for a nil app, when neither or both of `Addr` and `Listener` are set, for a negative limit or one past what HTTP/2 can state (`grpcbites: New: Options.MaxConcurrentStreams is -1: a limit cannot be turned off; leave it 0 for its default (100) or give a positive number`), for a nil entry of `StatsHandlers`, and after `app.Check`.
+
+### `grpcbites.Options`
+
+```go
+type Options struct {
+	Addr                 string
+	Listener             net.Listener
+	TLS                  *tls.Config
+	MaxConcurrentStreams int
+	MaxHeaderListSize    int
+	MaxRecvMsgSize       int
+	ConnectionTimeout    time.Duration
+	KeepaliveMinTime     time.Duration
+	StatsHandlers        []stats.Handler
+}
+```
+
+`Addr` is the TCP address to listen on (`":9090"`); `Listener` is a listener to accept on instead (a test's `bufconn`), closed when the server stops; exactly one is set. `TLS`, when not nil, serves TLS with it, and an mTLS client's verified chains reach the policies as `Request.VerifiedChains`; nil serves plain HTTP/2 (h2c), for a network that encrypts for you. The limits, each 0 for its default and refused when negative: `MaxConcurrentStreams`, the calls one connection may have in flight, 100 (grpc-go's default is no limit); `MaxHeaderListSize`, the bytes of a call's metadata, 8 KiB, the default of bites' `Limits.MaxHead`, which a module cannot read from the app (grpc-go's is 16 MiB); `MaxRecvMsgSize`, the bytes of one message received, 4 MiB, over which a call is `ResourceExhausted`; `ConnectionTimeout`, the time a new connection has to finish its handshake, 10 s (grpc-go's is 120 s); `KeepaliveMinTime`, the shortest interval between a client's keepalive pings, 5 minutes, a client that pings more often being sent GOAWAY. `StatsHandlers` are given to grpc-go as `grpc.StatsHandler`, in order: otelgrpc's server handler records the metrics and spans this module does not.
+
+### `grpcbites.DefaultMaxConcurrentStreams`
+
+```go
+const DefaultMaxConcurrentStreams = 100
+```
+
+The calls one connection may have in flight when `Options.MaxConcurrentStreams` is 0.
+
+### `grpcbites.DefaultMaxHeaderListSize`
+
+```go
+const DefaultMaxHeaderListSize = 8 << 10
+```
+
+The bytes of a call's metadata when `Options.MaxHeaderListSize` is 0: 8 KiB, bites' default `Limits.MaxHead`.
+
+### `grpcbites.DefaultMaxRecvMsgSize`
+
+```go
+const DefaultMaxRecvMsgSize = 4 << 20
+```
+
+The bytes of one message a call receives when `Options.MaxRecvMsgSize` is 0: 4 MiB, grpc-go's own.
+
+### `grpcbites.DefaultConnectionTimeout`
+
+```go
+const DefaultConnectionTimeout = 10 * time.Second
+```
+
+The time a new connection has to finish its handshake when `Options.ConnectionTimeout` is 0: bites' `HeadTimeout`.
+
+### `grpcbites.DefaultKeepaliveMinTime`
+
+```go
+const DefaultKeepaliveMinTime = 5 * time.Minute
+```
+
+The shortest interval between a client's keepalive pings when `Options.KeepaliveMinTime` is 0: grpc-go's own enforcement policy, stated.
+
+### `grpcbites.Server`
+
+```go
+type Server struct{ /* unexported */ }
+```
+
+Server is the gRPC server of an app, made by `New`. It has no `RegisterService`, so it is not a `grpc.ServiceRegistrar`: a service is registered on the `Registrar` of `Public` or `Require`, and `orderpb.RegisterOrdersServer(srv, orders)` does not compile (`*grpcbites.Server does not implement grpc.ServiceRegistrar (missing method RegisterService)`), as a route on the app does not ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)).
+
+Every call, unary or streaming, goes through the module's interceptors, which recover a panic (`Internal`, logged with its stack), run the service's policies, call the handler, translate its error, and write one record, `grpc`, through the app's logger, with `method`, `code`, `duration`, `peer`, `request_id` (from the `x-request-id` metadata), `trace_id` and `span_id` (from `traceparent`; the call's own span, child of the caller's), `policy` (the policy that refused it) and `error` (the cause of an `Internal`, at level ERROR). The handler's context answers `bites.Logger`, `bites.Now` and `bites.TraceFrom` as a request's does. A handler's error is answered as an HTTP route answers it: an error that is already a gRPC status, wrapped or not, as `status.FromError` reads it; `context.Canceled` and `context.DeadlineExceeded` as their codes; located field errors (`bites.InvalidAt`, joined or wrapped) as `InvalidArgument`, `the request is not valid`, with an `errdetails.BadRequest` whose field violations are each location and message; a `bites.StatusError` or `bites.HasStatus` in the chain as the code of its status with its message (400 and 422 `InvalidArgument`, 401 `Unauthenticated`, 403 `PermissionDenied`, 404 and 410 `NotFound`, 408 and 504 `DeadlineExceeded`, 409 `Aborted`, 412 and 428 `FailedPrecondition`, 413 and 429 `ResourceExhausted`, 499 `Canceled`, 501 `Unimplemented`, 503 `Unavailable`, any other 4xx `FailedPrecondition`, any other 5xx `Internal` with `internal error`); anything else as `Internal`, `internal error`, its text in the record. `Options.ErrorMapper` is not asked for a handler's error, and a `StatusError`'s `WithCode` does not reach the client from a handler ([ADR 0121](../adr/0121-a-grpc-service-is-served-by-a-module-on-its-own-listener-and-its-policies-are-the-apps-through-a-guard.md), What it fails at). A call of a service nobody registered is `Unimplemented`.
+
+### `grpcbites.Server.Public`
+
+```go
+func (s *Server) Public() *Registrar
+```
+
+Public returns a Registrar whose services anyone may call: no policy runs before their methods. The health service, a reflection service on an internal port: what is meant to be open goes there, and nothing else. It panics for a nil Server.
+
+### `grpcbites.Server.Require`
+
+```go
+func (s *Server) Require(p bites.Policy, more ...bites.Policy) *Registrar
+```
+
+Require returns a Registrar whose services run `p` and every policy in `more`, in order, before each call of each of their methods; each must allow. They are checked by an [`App.Guard`](./policies.md#appguard) with the Providers given to `app.Provide` (a Router's own Providers and the app's middleware do not reach a gRPC call), against the call's metadata as headers (`:authority` as `Host`, binary `-bin` metadata and pseudo-headers left out), its peer, and its TLS state. A refusal is the policy's answer as a status: 401 `Unauthenticated`, 403 `PermissionDenied`, a 5xx `Internal` with its cause in the record, each with the policy named in the record. `app.Check` refuses a policy a Guard cannot evaluate (a `SignedURL`, a bundle field tagged `header`, `cookie` or `query`, a `Session`), naming the line the policy was made on. A zero Policy panics, naming its position and the line of `Require`, and so does a call after `app.Check`. `Require()` with no policy does not compile.
+
+### `grpcbites.Registrar`
+
+```go
+type Registrar struct{ /* unexported */ }
+```
+
+Registrar is where gRPC services are registered: `Server.Public` and `Server.Require` return one, and nothing else does, so a service states who may call it or that anyone may. It is a `grpc.ServiceRegistrar`, so the `RegisterXServer` function protoc-gen-go-grpc generates takes it.
+
+### `grpcbites.Registrar.RegisterService`
+
+```go
+func (r *Registrar) RegisterService(desc *grpc.ServiceDesc, impl any)
+```
+
+RegisterService registers the service `desc` describes, served by `impl`, under the Registrar's policies or as public; the generated `orderpb.RegisterOrdersServer(registrar, orders)` calls it. It panics, naming the line of the call, for a nil Registrar, a nil `desc` or a nil `impl`, an `impl` that does not implement `desc.HandlerType` (`grpcbites: RegisterService(orders.v1.Orders): *main.orders does not implement orderpb.OrdersServer: it has no method Cancel; embed the generated UnimplementedOrdersServer to serve only some methods`), a service whose name is already registered on the server (naming the first line), and a call once the server has started. grpc-go itself ends the process for the last three.

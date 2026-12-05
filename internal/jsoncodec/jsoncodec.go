@@ -314,3 +314,16 @@ func collectFields(t reflect.Type, o Options, path string, decoding bool) ([]fie
 	}
 	return out, nil
 }
+
+// refuseXML refuses a struct with an XMLName field of type xml.Name, which the core reads and
+// writes as XML (ADR 0120): only as a whole Body or a wrapper's Body. Anywhere the JSON codec
+// would meet one (a member of a JSON body, an event, a message, an error's body) it would be
+// written with an xml_name member, which nobody meant. An XMLName promoted from an embedded
+// struct counts: the XML codec reads only its own, so the JSON one must not take it either.
+func refuseXML(t reflect.Type, path string) error {
+	f, ok := t.FieldByName("XMLName")
+	if !ok || f.Type.PkgPath() != "encoding/xml" || f.Type.Name() != "Name" {
+		return nil
+	}
+	return refusal(path, "%s is an XML struct (it has XMLName), which is read and written as XML only as a whole Body or the Body of an answer, never inside JSON: make it the Body itself, or give the JSON shape a type of its own without XMLName", typeName(t))
+}

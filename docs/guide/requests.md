@@ -348,6 +348,7 @@ An `Opt` of a scalar, of a `Raw`, a `Form` or an `Upload` is refused at Registra
 |---|---|---|
 | a struct, slice or map | `application/json` or `*+json` | JSON |
 | [`Raw[T]`](../reference/input.md#raw) | the same | JSON, and the exact bytes kept: `in.Body.Bytes()` |
+| a struct with an `XMLName xml.Name` field | `application/xml`, `text/xml` or `*+xml`, in UTF-8 | XML: see [Reading an XML body](#reading-an-xml-body) |
 | `[]byte` | any | the bytes as sent |
 | [`Form`](../reference/input.md#form) (a field named `Form`, in place of `Body`) | `application/x-www-form-urlencoded`, or `multipart/form-data` when it holds a file | form fields and files |
 | [`Upload`](../reference/input.md#upload) | `multipart/form-data` | parts, read by the handler |
@@ -383,6 +384,33 @@ func store(ctx context.Context, in Blob) (bites.Created[int], error) {
 ```
 
 A form is read by the `Form` field (multipart when it holds a file) and a multipart body streamed by `Upload`: see [Forms and uploads](./forms-and-uploads.md).
+
+## Reading an XML body
+
+**A Body struct with an `XMLName xml.Name` field is read as XML, and an answer whose body is one is written as XML** ([ADR 0120](../adr/0120-a-struct-with-an-xmlname-is-an-xml-body-read-by-a-plan-of-our-own-over-rawtoken.md)). Use it for an integration that speaks XML (a carrier's webhook, a bank's API, a SOAP-like envelope); everything else is JSON. Every member has an `xml` tag naming the element as the integration's schema does: `xml:"Qty"`, `xml:"urn:shop Qty"` with a namespace, `xml:"id,attr"` for an attribute, `xml:",chardata"` for the element's text, `xml:"Tags>Tag"` for elements inside an element with no field of its own. `Opt[T]` is a member that may be absent, a slice is repeated elements, and the `validate`, `pattern` and `example` tags and `Validate` work as for JSON.
+
+<!-- compiles: decls -->
+```go
+type OrderLine struct {
+	SKU string `xml:"SKU" validate:"min=1"`
+	Qty int    `xml:"Qty" validate:"min=1"`
+}
+
+type PurchaseOrder struct {
+	XMLName xml.Name          `xml:"urn:shop Order"`
+	ID      string            `xml:"id,attr" validate:"min=1"`
+	Note    bites.Opt[string] `xml:"Note"`
+	Lines   []OrderLine       `xml:"Line" validate:"min=1"`
+}
+
+type CreatePurchase struct{ Body PurchaseOrder }
+
+func createPurchase(ctx context.Context, in CreatePurchase) (bites.Created[PurchaseOrder], error) {
+	return bites.Created[PurchaseOrder]{Location: "/orders/" + in.Body.ID, Body: in.Body}, nil
+}
+```
+
+The answer is `application/xml; charset=utf-8`. A mistake is a 400 problem+json located with the XML names: `body.@id` for the attribute, `body.Line[1].SKU` for an element of the second line, `body.Qtty` with `unknown field` for an element the type does not have (unless the route has [`AcceptUnknownMembers`](../reference/input.md#acceptunknownmembers)), `sent more than once` for a second `<Note>`. A body in another media type, or in a charset other than UTF-8, is a 415; a `<!DOCTYPE`, nesting past 64 elements, or anything after the root element is a 400 at `body`. `Raw[PurchaseOrder]` keeps the exact bytes for a signed webhook, as for JSON. A member with no `xml` tag, `,omitempty` (use `Opt`), `,innerxml`, `,any`, a pointer, a map or `Null[T]` is refused at Registration with what to write. Errors stay problem+json, there is no `Accept` negotiation (a route answers in one format), and bites is not a SOAP server: an envelope is a struct you write.
 
 ## Limits on the request
 

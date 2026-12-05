@@ -1,0 +1,116 @@
+{
+  "components": {},
+  "schema": {
+    "properties": {
+      "At": {
+        "format": "date-time",
+        "type": "string",
+        "xml": {
+          "namespace": "urn:audit"
+        }
+      },
+      "Line": {
+        "items": {
+          "properties": {
+            "Qty": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "SKU": {
+              "examples": [
+                "A-1"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "SKU",
+            "Qty"
+          ],
+          "type": "object",
+          "xml": {
+            "name": "Line"
+          }
+        },
+        "type": "array",
+        "xml": {
+          "wrapped": false
+        }
+      },
+      "Note": {
+        "type": "string"
+      },
+      "Qty": {
+        "format": "int64",
+        "type": "integer"
+      },
+      "Ship": {
+        "properties": {
+          "City": {
+            "type": "string"
+          },
+          "Zip": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "City",
+          "Zip"
+        ],
+        "type": "object"
+      },
+      "Tags": {
+        "items": {
+          "type": "string",
+          "xml": {
+            "name": "Tag"
+          }
+        },
+        "type": "array",
+        "xml": {
+          "name": "Tags",
+          "wrapped": true
+        }
+      },
+      "Total": {
+        "properties": {
+          "#text": {
+            "format": "double",
+            "type": "number",
+            "xml": {
+              "x-nodeType": "text"
+            }
+          },
+          "currency": {
+            "type": "string",
+            "xml": {
+              "attribute": true
+            }
+          }
+        },
+        "required": [
+          "currency",
+          "#text"
+        ],
+        "type": "object"
+      },
+      "id": {
+        "type": "string",
+        "xml": {
+          "attribute": true
+        }
+      }
+    },
+    "required": [
+      "id",
+      "Qty",
+      "Total",
+      "Ship"
+    ],
+    "type": "object",
+    "xml": {
+      "name": "Order",
+      "namespace": "urn:shop"
+    }
+  }
+}

@@ -271,3 +271,43 @@ func TestEveryMistakeInAPolicyOrAProviderIsRefusedAtRegistrationWithTheMessageWr
 			"GET /x: Empty needs 0 Providers and has 17 policies, 17 steps in all; a route runs at most 16 Providers and policies together: join policies that always go together into one function", false},
 	})
 }
+
+// The Guard's rows (ADR 0121): a policy a Guard cannot evaluate is refused by Check, naming the
+// line the policy was made on.
+
+func headerPolicy(context.Context, struct {
+	Tenant string `header:"X-Tenant"`
+}) error {
+	return nil
+}
+
+func headerDep(context.Context, struct {
+	Tenant string `header:"X-Tenant"`
+}) (PA, error) {
+	return PA{}, nil
+}
+
+func cartPolicy(context.Context, bites.Session[Cart]) error { return nil }
+
+func TestEveryMistakeInAGuardIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testing.T) {
+	runRefusals(t, "refusal_policy_test.go", []refusal{
+		{"a Guard given the zero Policy", func(a *bites.App) { here(); a.Guard(bites.Policy{}) },
+			"Guard: policy 1 is the zero Policy, which checks nothing: make one with bites.Allow, bites.Authenticated, bites.APIKey or bites.BearerToken", false},
+		{"a Guard made after Check", func(a *bites.App) { checked(a); here(); a.Guard(bites.BearerToken(bites.NewSecret("t"))) },
+			"app: Guard is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.New", false},
+		{"a Guard whose policy needs a type no app Provider covers", func(a *bites.App) { here(); a.Guard(bites.Authenticated[PA]()) },
+			"Guard: Policy (at refusal_policy_test.go:%[1]d) needs PA, and no Provider of PA covers this route; provide it with app.Provide, or, if it is a bundle of dependencies, write it as an unnamed struct in the parameter of the function (an unnamed struct is a bundle, a named type is one dependency)\n\tregistered at refusal_policy_test.go:%[1]d", true},
+		{"a Guard with a SignedURL", func(a *bites.App) { here(); a.Guard(bites.SignedURL(bites.NewSigner(key(1)))) },
+			"Guard: bites.SignedURL (at refusal_policy_test.go:%[1]d) is a SignedURL, which reads the query a Guard's request does not have, so it could never allow one: check the caller with BearerToken, APIKey or a Provider of a credential\n\tregistered at refusal_policy_test.go:%[1]d", true},
+		{"a Guard whose policy reads a header field of its bundle", func(a *bites.App) { here(); a.Guard(bites.Allow(headerPolicy)) },
+			"Guard: bites_test.headerPolicy (at refusal_policy_test.go:%[1]d) reads the header field Tenant of its bundle, which a Guard cannot decode: ask for Request and read it with req.Header, or ask for a credential type (BearerCredential, APIKeyCredential)\n\tregistered at refusal_policy_test.go:%[1]d", true},
+		{"a Guard whose Provider reads a header field of its bundle", func(a *bites.App) { here(); a.Provide(headerDep); a.Guard(bites.Authenticated[PA]()) },
+			"Guard: Provide[PA] (at refusal_policy_test.go:%[1]d) reads the header field Tenant of its bundle, which a Guard cannot decode: ask for Request and read it with req.Header, or ask for a credential type (BearerCredential, APIKeyCredential)\n\tregistered at refusal_policy_test.go:%[1]d", true},
+		{"a Guard whose policy needs a Session", func(a *bites.App) {
+			hereFirst()
+			bites.NewSessions[Cart](a, bites.SessionOptions{Keys: []bites.Key{key(1)}})
+			here()
+			a.Guard(bites.Allow(cartPolicy))
+		}, "Guard: NewSessions[Cart] (at refusal_policy_test.go:%[2]d) is needed by the Guard and changes the answer after the handler (a cookie), which a request that did not come through an HTTP route cannot carry: check the caller with a credential (BearerToken, APIKey, a Provider of a BearerCredential)\n\tregistered at refusal_policy_test.go:%[1]d", true},
+	})
+}

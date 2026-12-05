@@ -88,6 +88,18 @@ field FormFile.ContentType string
 field FormFile.DeclaredType string
 field FormFile.FileName string
 field FormFile.Size int64
+field GuardError.Code string
+field GuardError.Err error
+field GuardError.Fields []FieldError
+field GuardError.Message string
+field GuardError.Policy string
+field GuardError.Status int
+field GuardRequest.Header Header
+field GuardRequest.Method string
+field GuardRequest.Path string
+field GuardRequest.Peer netip.AddrPort
+field GuardRequest.TLS bool
+field GuardRequest.VerifiedChains [][]*x509.Certificate
 field Health.Live string
 field Health.Off bool
 field Health.Ready string
@@ -381,6 +393,7 @@ func WithMembers[T any](e *StatusError, members T) *StatusError
 func Worker(name string, run func(ctx context.Context) error) Task
 func Wrap(inner Middleware, fn func(ctx context.Context, req Request, next Next) (Response, error)) Middleware
 method App.Check func() error
+method App.Guard func(p Policy, more ...Policy) Guard
 method App.ListenAndServe func(ctx context.Context, addr string, opts ...ListenOption) error
 method App.Manage func(components ...any)
 method App.OpenAPIDocument func() ([]byte, error)
@@ -426,6 +439,9 @@ method EventSender.SendEvent func(ev Event, v T) error
 method FieldError.Error func() string
 method FormFile.Ext func() string
 method FormFile.Open func() (io.ReadSeekCloser, error)
+method Guard.Check func(ctx context.Context, r GuardRequest) error
+method GuardError.Error func() string
+method GuardError.Unwrap func() error
 method HasStatus.HTTPError func() *StatusError
 method Header.Add func(name, value string)
 method Header.Set func(name, value string)
@@ -615,6 +631,9 @@ type EveryOptions struct
 type FieldError struct
 type File struct
 type FormFile struct
+type Guard struct
+type GuardError struct
+type GuardRequest struct
 type HasStatus interface
 type Header map[string][]string
 type Health struct

@@ -1,0 +1,393 @@
+// Package grpcbites serves gRPC services from a bites app (ADR 0121): grpc-go on a listener of its
+// own, run as a Component of the app, with every service registered under the app's policies or
+// stated public, as every HTTP route is (ADR 0102).
+//
+//	srv := grpcbites.New(app, grpcbites.Options{Addr: ":9090"})
+//	healthgrpc.RegisterHealthServer(srv.Public(), health.NewServer())
+//	orderpb.RegisterOrdersServer(srv.Require(bites.Authenticated[User]()), orders)
+//
+// A gRPC method's types are the Go types generated from its .proto, the contract between services;
+// HTTP routes keep Go types as theirs. The *Server has no RegisterService, so a service that states
+// neither a policy nor Public does not compile: register it on the Registrar that Public or Require
+// returns, which is a grpc.ServiceRegistrar, so the Register function protoc-gen-go-grpc generates
+// takes it.
+//
+// The policies are those of the app, run through App.Guard: a Policy given to Require is checked
+// before each call of each method of the service, with the Providers given to app.Provide, and its
+// 401 is codes.Unauthenticated, its 403 codes.PermissionDenied. A handler's error is translated as
+// an HTTP route's is answered: a bites.StatusError or HasStatus to the code of its status, located
+// field errors (bites.InvalidAt) to codes.InvalidArgument with an errdetails.BadRequest, an error
+// that is already a gRPC status as it is, and anything else to codes.Internal with no message, its
+// text logged. A panic is recovered, logged with its stack and answered codes.Internal. Each call is
+// one log record, "grpc", through the app's logger.
+//
+// Metrics and spans are not built here: give otelgrpc's stats handler in Options.StatsHandlers.
+package grpcbites
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"net"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/nevindra/bites"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/stats"
+)
+
+// The defaults of Options, and grpc-go's own (v1.85.0, server.go and internal/transport/defaults.go)
+// that they replace.
+const (
+	// DefaultMaxConcurrentStreams is the calls one connection may have in flight; grpc-go's is
+	// math.MaxUint32, no limit.
+	DefaultMaxConcurrentStreams = 100
+	// DefaultMaxHeaderListSize is the bytes of a call's metadata, the 8 KiB of bites' request head
+	// (Limits.MaxHead); grpc-go's is 16 MiB.
+	DefaultMaxHeaderListSize = 8 << 10
+	// DefaultMaxRecvMsgSize is the bytes of one message a call receives, grpc-go's own 4 MiB.
+	DefaultMaxRecvMsgSize = 4 << 20
+	// DefaultConnectionTimeout is how long a new connection has to finish its handshake, bites'
+	// HeadTimeout; grpc-go's is 120 s.
+	DefaultConnectionTimeout = 10 * time.Second
+	// DefaultKeepaliveMinTime is the shortest interval between a client's keepalive pings that
+	// the server accepts; a client that pings more often is sent GOAWAY. It is grpc-go's own.
+	DefaultKeepaliveMinTime = 5 * time.Minute
+)
+
+// Options configures a Server. A zero limit is its default, a negative one panics in New: no limit
+// can be turned off.
+type Options struct {
+	// Addr is the TCP address the server listens on, ":9090". Exactly one of Addr and Listener is
+	// set.
+	Addr string
+	// Listener is a listener the server accepts on instead of Addr: a test's bufconn, a socket the
+	// process was handed. The server closes it when it stops.
+	Listener net.Listener
+	// TLS, when not nil, serves TLS with it, and an mTLS client's verified chains reach the
+	// policies as Request.VerifiedChains. Nil serves plain HTTP/2, for a network that encrypts
+	// for you (a service mesh).
+	TLS *tls.Config
+	// MaxConcurrentStreams is the calls one connection may have in flight; 0 is
+	// DefaultMaxConcurrentStreams (100).
+	MaxConcurrentStreams int
+	// MaxHeaderListSize is the bytes of a call's metadata; 0 is DefaultMaxHeaderListSize (8 KiB).
+	// It is not read from the app's Limits, which a module cannot see.
+	MaxHeaderListSize int
+	// MaxRecvMsgSize is the bytes of one message a call receives; 0 is DefaultMaxRecvMsgSize
+	// (4 MiB). A larger message is codes.ResourceExhausted.
+	MaxRecvMsgSize int
+	// ConnectionTimeout is how long a new connection has to finish its handshake; 0 is
+	// DefaultConnectionTimeout (10 s).
+	ConnectionTimeout time.Duration
+	// KeepaliveMinTime is the shortest interval between keepalive pings a client may send; one
+	// that pings more often is sent GOAWAY. 0 is DefaultKeepaliveMinTime (5 min).
+	KeepaliveMinTime time.Duration
+	// StatsHandlers are given to grpc-go as grpc.StatsHandler, in order: otelgrpc's server
+	// handler records the metrics and spans this module does not. Nil adds none.
+	StatsHandlers []stats.Handler
+}
+
+// Server is a gRPC server of an app (ADR 0121): New makes it and gives it to app.Manage, so it
+// starts after the app has checked its registration and bound its HTTP listener, and stops after
+// the app's drain. Services are registered on the Registrar of Public or Require; the Server has
+// no RegisterService of its own.
+type Server struct {
+	app  *bites.App
+	name string
+	o    Options
+	g    *grpc.Server
+
+	mu       sync.Mutex
+	services map[string]*service // by the full service name, "orders.v1.Orders"
+	started  bool
+	life     context.Context // the Component's life: it carries the app's logger and clock
+	log      *slog.Logger
+}
+
+// service is one registered gRPC service: who may call it and where it was registered.
+type service struct {
+	guard  bites.Guard
+	public bool
+	where  string
+}
+
+// New returns the gRPC server of app with the options o and gives it to app.Manage (ADR 0121): do
+// not give it to Manage again. It panics for a nil app, when neither or both of Addr and Listener
+// are set, for a negative limit or one past what HTTP/2 can state, and when called after app.Check.
+func New(app *bites.App, o Options) *Server {
+	where := callerWhere(1)
+	if app == nil {
+		panic(refusal("New", where, "the app is nil: give the *bites.App the server belongs to, as grpcbites.New(app, grpcbites.Options{Addr: \":9090\"})"))
+	}
+	if err := o.fill(); err != nil {
+		panic(refusal("New", where, "%s", err))
+	}
+	s := &Server{app: app, o: o, services: map[string]*service{}}
+	s.name = "grpc"
+	if o.Addr != "" {
+		s.name = "grpc" + o.Addr
+	}
+	opts := []grpc.ServerOption{
+		grpc.MaxConcurrentStreams(uint32(o.MaxConcurrentStreams)),
+		grpc.MaxHeaderListSize(uint32(o.MaxHeaderListSize)),
+		grpc.MaxRecvMsgSize(o.MaxRecvMsgSize),
+		grpc.ConnectionTimeout(o.ConnectionTimeout),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: o.KeepaliveMinTime}),
+		grpc.ChainUnaryInterceptor(s.unary),
+		grpc.ChainStreamInterceptor(s.stream),
+		grpc.UnknownServiceHandler(s.unknown),
+	}
+	if o.TLS != nil {
+		opts = append(opts, grpc.Creds(credentials.NewTLS(o.TLS)))
+	}
+	for _, h := range o.StatsHandlers {
+		opts = append(opts, grpc.StatsHandler(h))
+	}
+	s.g = grpc.NewServer(opts...)
+	func() {
+		defer rewhere(where)
+		app.Manage(bites.Service{Name: s.name, Start: s.start, Stop: s.stop})
+	}()
+	return s
+}
+
+// fill checks o and fills in the defaults.
+func (o *Options) fill() error {
+	switch {
+	case o.Addr == "" && o.Listener == nil:
+		return errors.New("Options has no Addr and no Listener: set Addr to the address to listen on, \":9090\"")
+	case o.Addr != "" && o.Listener != nil:
+		return fmt.Errorf("Options sets both Addr (%q) and Listener: set one", o.Addr)
+	}
+	for _, l := range []struct {
+		name string
+		v    *int
+		def  int
+		max  int
+	}{
+		{"MaxConcurrentStreams", &o.MaxConcurrentStreams, DefaultMaxConcurrentStreams, math.MaxUint32},
+		{"MaxHeaderListSize", &o.MaxHeaderListSize, DefaultMaxHeaderListSize, math.MaxUint32},
+		{"MaxRecvMsgSize", &o.MaxRecvMsgSize, DefaultMaxRecvMsgSize, math.MaxInt32},
+	} {
+		switch {
+		case *l.v < 0:
+			return fmt.Errorf("Options.%s is %d: a limit cannot be turned off; leave it 0 for its default (%d) or give a positive number", l.name, *l.v, l.def)
+		case *l.v > l.max:
+			return fmt.Errorf("Options.%s is %d, past the most HTTP/2 can state (%d)", l.name, *l.v, l.max)
+		case *l.v == 0:
+			*l.v = l.def
+		}
+	}
+	for _, d := range []struct {
+		name string
+		v    *time.Duration
+		def  time.Duration
+	}{
+		{"ConnectionTimeout", &o.ConnectionTimeout, DefaultConnectionTimeout},
+		{"KeepaliveMinTime", &o.KeepaliveMinTime, DefaultKeepaliveMinTime},
+	} {
+		switch {
+		case *d.v < 0:
+			return fmt.Errorf("Options.%s is %v: a limit cannot be turned off; leave it 0 for its default (%v) or give a positive duration", d.name, *d.v, d.def)
+		case *d.v == 0:
+			*d.v = d.def
+		}
+	}
+	for i, h := range o.StatsHandlers {
+		if h == nil {
+			return fmt.Errorf("Options.StatsHandlers[%d] is nil", i)
+		}
+	}
+	return nil
+}
+
+// Registrar is where gRPC services are registered (ADR 0121): Server.Public or Server.Require
+// returns one, and nothing else does, so a service states who may call it or that anyone may. It
+// is a grpc.ServiceRegistrar, so the Register function protoc-gen-go-grpc generates takes it:
+//
+//	orderpb.RegisterOrdersServer(srv.Require(bites.Authenticated[User]()), orders)
+type Registrar struct {
+	s      *Server
+	guard  bites.Guard
+	public bool
+}
+
+var _ grpc.ServiceRegistrar = (*Registrar)(nil)
+
+// Public returns a Registrar whose services anyone may call: no policy runs before their methods.
+// The health service, a reflection service on an internal port: what is meant to be open.
+func (s *Server) Public() *Registrar {
+	s.mustServer("Public", callerWhere(1))
+	return &Registrar{s: s, public: true}
+}
+
+// Require returns a Registrar whose services run p and every policy in more, in order, before each
+// call of each of their methods; each must allow. They are the app's policies, checked by an
+// App.Guard with the Providers given to app.Provide: a Router's own Providers do not reach them.
+// app.Check refuses a policy a Guard cannot evaluate (a SignedURL, a bundle field tagged header,
+// cookie or query, a Session), naming the line the policy was made on. A zero Policy panics, naming
+// its position, and so does a call after app.Check.
+func (s *Server) Require(p bites.Policy, more ...bites.Policy) *Registrar {
+	where := callerWhere(1)
+	s.mustServer("Require", where)
+	defer rewhere(where)
+	return &Registrar{s: s, guard: s.app.Guard(p, more...)}
+}
+
+// RegisterService registers the gRPC service desc describes, served by impl, under the Registrar's
+// policies or as public. It is the method of grpc.ServiceRegistrar that the generated
+// RegisterXServer functions call. It panics, naming the line of the call, for a nil desc or impl,
+// an impl that does not implement desc.HandlerType (naming a method it lacks), a service whose name
+// is already registered on this Server, and a call once the Server has started: grpc-go itself
+// would end the process for the first three.
+func (r *Registrar) RegisterService(desc *grpc.ServiceDesc, impl any) {
+	where := callerWhere(1)
+	if r == nil || r.s == nil {
+		panic(refusal("RegisterService", where, "the Registrar is nil: get one from srv.Public() or srv.Require(policy)"))
+	}
+	if desc == nil {
+		panic(refusal("RegisterService", where, "the ServiceDesc is nil: give the generated one, &orderpb.Orders_ServiceDesc, or call the generated orderpb.RegisterOrdersServer(registrar, impl)"))
+	}
+	label := "RegisterService(" + desc.ServiceName + ")"
+	if impl == nil || isNilPointer(impl) {
+		panic(refusal(label, where, "the implementation is nil: give the value whose methods serve the service"))
+	}
+	if desc.HandlerType != nil {
+		ht := reflect.TypeOf(desc.HandlerType).Elem()
+		it := reflect.TypeOf(impl)
+		if !it.Implements(ht) {
+			missing := ""
+			for i := range ht.NumMethod() {
+				m := ht.Method(i)
+				if _, ok := it.MethodByName(m.Name); !ok && m.IsExported() {
+					missing = m.Name
+					break
+				}
+			}
+			why := "a method of it has another signature"
+			if missing != "" {
+				why = "it has no method " + missing
+			}
+			panic(refusal(label, where, "%v does not implement %v: %s; embed the generated Unimplemented%s to serve only some methods", it, ht, why, ht.Name()))
+		}
+	}
+	s := r.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started {
+		panic(refusal(label, where, "called after the server started: register every service before app.Check, ListenAndServe or Serve"))
+	}
+	if prev, ok := s.services[desc.ServiceName]; ok {
+		panic(refusal(label, where, "the service is already registered (at %s): a service is registered once, under one Registrar", prev.where))
+	}
+	s.services[desc.ServiceName] = &service{guard: r.guard, public: r.public, where: where}
+	s.g.RegisterService(desc, impl)
+}
+
+// mustServer panics for a nil Server, naming the method.
+func (s *Server) mustServer(method, where string) {
+	if s == nil || s.g == nil {
+		panic(refusal(method, where, "the Server is nil: make one with grpcbites.New(app, options)"))
+	}
+}
+
+// start is the Component's Start: listen, then serve on a goroutine of its own.
+func (s *Server) start(life context.Context) error {
+	s.mu.Lock()
+	s.started = true
+	s.life = life
+	s.log = bites.Logger(life)
+	s.mu.Unlock()
+	ln := s.o.Listener
+	if ln == nil {
+		var err error
+		if ln, err = net.Listen("tcp", s.o.Addr); err != nil {
+			return fmt.Errorf("grpcbites: listen on %s: %w", s.o.Addr, err)
+		}
+	}
+	s.log.Info("bites: gRPC listening", "addr", ln.Addr().String(), "tls", s.o.TLS != nil, "services", len(s.services))
+	go func() {
+		if err := s.g.Serve(ln); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			s.log.Error("bites: the gRPC server stopped serving", "addr", ln.Addr().String(), "err", err)
+		}
+	}()
+	return nil
+}
+
+// stop is the Component's Stop, after the app's drain: GracefulStop lets the calls in flight end
+// within ctx, the drain's grace, and Stop cuts what is left.
+func (s *Server) stop(ctx context.Context) error {
+	if ctx.Err() != nil {
+		// app.Close, or a test's end: no grace was given, so nothing is waited for or reported.
+		s.g.Stop()
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		s.g.GracefulStop()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		s.g.Stop()
+		<-done
+		return fmt.Errorf("grpcbites: the calls in flight did not end within the shutdown grace and were cut: %w", context.Cause(ctx))
+	}
+}
+
+// refusal is the panic value of a mistake at a call: what was called, why, and the line.
+func refusal(label, where, format string, args ...any) error {
+	return &refusalError{msg: "grpcbites: " + label + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + where}
+}
+
+// refusalError is the panic value of a mistake in a call of this package (ADR 0007): what was
+// called, the reason, and the file and line of the call.
+type refusalError struct{ msg string }
+
+func (e *refusalError) Error() string { return e.msg }
+
+// rewhere, deferred, re-panics a *bites.RegistrationError the core raised for a call this package
+// made on the application's behalf with the application's line, which the core cannot see.
+func rewhere(where string) {
+	v := recover()
+	if v == nil {
+		return
+	}
+	var re *bites.RegistrationError
+	if err, ok := v.(error); ok && errors.As(err, &re) {
+		msg, _, _ := strings.Cut(re.Error(), "\n\tregistered at ")
+		panic(&refusalError{msg: msg + "\n\tregistered at " + where})
+	}
+	panic(v)
+}
+
+// callerWhere is "file.go:line" of the caller skip frames above the function that calls it.
+func callerWhere(skip int) string {
+	_, file, line, ok := runtime.Caller(skip + 1)
+	if !ok {
+		return "unknown"
+	}
+	return fmt.Sprintf("%s:%d", filepath.Base(file), line)
+}
+
+func isNilPointer(v any) bool {
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Func, reflect.Interface, reflect.Slice, reflect.Chan:
+		return rv.IsNil()
+	}
+	return false
+}
