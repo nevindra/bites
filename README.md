@@ -201,7 +201,8 @@ bites is designed so an agent that sees only the signatures, the doc comments an
 | [`modules/storage`](modules/storage/) | files on a directory, S3-compatible stores (S3, R2, MinIO) or memory, with temporary URLs for download and direct upload |
 | [`modules/pgsession`](modules/pgsession/), [`modules/redissession`](modules/redissession/) | sessions in Postgres or Redis, revocable by owner |
 | [`modules/pgratelimit`](modules/pgratelimit/), [`modules/redisratelimit`](modules/redisratelimit/) | rate limits shared by every instance |
-| [`modules/pgnotify`](modules/pgnotify/), [`modules/natsbroker`](modules/natsbroker/) | a `realtime.Topics` across instances over Postgres `LISTEN`/`NOTIFY` or NATS |
+| [`modules/pgidempotency`](modules/pgidempotency/), [`modules/redisidempotency`](modules/redisidempotency/) | idempotency keys shared by every instance, so a retry on another instance gets the first answer, held to a spec |
+| [`modules/pgnotify`](modules/pgnotify/), [`modules/natsbroker`](modules/natsbroker/), [`modules/redisbroker`](modules/redisbroker/) | a `realtime.Topics` across instances over Postgres `LISTEN`/`NOTIFY`, NATS or Redis publish and subscribe |
 | [`modules/password`](modules/password/) | argon2id password hashes in one PHC string, checked in constant time, with their memory bounded |
 | [`modules/jwt`](modules/jwt/) | JWT verification, with JWKS |
 | [`modules/config`](modules/config/) | typed settings from flags, the environment and `.env`, JSON and YAML files |

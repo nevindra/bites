@@ -1350,3 +1350,22 @@ func TestTheStartUpSettingsMarkTheGoAwaySpreadDefaultOrCustom(t *testing.T) {
 		}
 	}
 }
+
+type ruledMsg struct {
+	Text string `validate:"min=1,max=5"`
+}
+
+func TestAMessageThatBreaksAValidateRuleIsMalformedAndClosesTheSocketWith1007NamingTheField(t *testing.T) {
+	srv, _, _ := startWS(t, func(app *bites.App) {
+		app.Public().WebSocket("/say", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[ruledMsg], error) {
+			return bites.Inbox[ruledMsg]{OnMessage: func(_ context.Context, m ruledMsg) error { return s.Send(wsOut{Text: m.Text}) }}, nil
+		})
+	})
+	w := memWS(t, srv, "/say")
+	w.text(`{"text":"ok"}`)
+	w.expectText(`{"text":"ok"}`)
+	w.text(`{"text":"far too long"}`)
+	if reason := w.expectClose(1007); !strings.Contains(reason, "message.text") {
+		t.Fatalf("the reason %q does not name message.text", reason)
+	}
+}

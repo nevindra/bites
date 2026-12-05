@@ -48,6 +48,8 @@ func TestEveryMistakeInAWebSocketRouteIsRefusedAtRegistrationWithTheMessageWritt
 			"WebSocket /x: the handler's Socket sends OK[github.com/nevindra/bites_test.wsOut], one of the framework's response types; a WebSocket message is a plain value, written as JSON (or []byte, written as a binary frame), and has no status or headers", false},
 		{"a Socket that sends a channel", func(a *bites.App) { here(); a.Public().WebSocket("/x", wsHandler[Empty, chan int, wsMsg]) },
 			"WebSocket /x: the Socket's message type cannot be written as JSON: chan int: a field of kind chan cannot be encoded", false},
+		{"an Inbox whose message has a Validate method", func(a *bites.App) { here(); a.Public().WebSocket("/x", wsHandler[Empty, wsOut, validatedMsg]) },
+			`WebSocket /x: the Inbox's message type validatedMsg has a Validate method, which is not run on a message: state a rule of one field in its validate or pattern tag (a message that breaks one is malformed, 1007), and check across fields in OnMessage, returning &bites.CloseError{Status: bites.CloseInvalidData, Reason: "..."} to close the socket or sending an answer to keep it`, false},
 		{"an Inbox whose message is a number", func(a *bites.App) { here(); a.Public().WebSocket("/x", wsHandler[Empty, wsOut, int]) },
 			"WebSocket /x: the Inbox's message type is int; a message is a struct, slice or map (read as JSON), []byte or Raw[T]", false},
 		{"an Inbox whose message holds an Upload", func(a *bites.App) { here(); a.Public().WebSocket("/x", wsHandler[Empty, wsOut, UploadInJSON]) },
@@ -215,3 +217,8 @@ func (strayServerOnlyFrame) ServerOnly() []string  { return []string{"Rfe"} }
 func (allServerOnlyFrame) Discriminator() string { return "type" }
 
 func (ruledVariantFrame) Discriminator() string { return "type" }
+
+// validatedMsg is a message type with a Validate method, which a message does not run.
+type validatedMsg struct{ Text string }
+
+func (m *validatedMsg) Validate() error { return nil }

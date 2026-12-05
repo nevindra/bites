@@ -212,12 +212,15 @@ func (s Session[T]) Get() (T, bool) {
 }
 
 // Set makes v the session's value, under a new session id, and saves it after the handler returns:
-// the sealed cookie, or with a Store the row and a cookie of the sealed id. The old id is deleted,
-// so an id that someone planted or saw before cannot follow the session up (session fixation): a
-// sign-in has one call to make, and it is the safe one. The session lives for MaxAge from the
-// save. It saves nothing when the answer is an error (a status of 400 or more), and when the
-// cookie would be over 4096 bytes or the Store fails the answer is a 500 that names the session
-// and says the cause is in the log (keep less in the session, or give SessionOptions a Store).
+// the sealed cookie, or with a Store the row and a cookie of the sealed id. The old id is deleted
+// once the answer carries the new cookie, so an id that someone planted or saw before cannot follow
+// the session up (session fixation): a sign-in has one call to make, and it is the safe one. The
+// session lives for MaxAge from the save. It saves nothing when the answer is an error (a status
+// of 400 or more); when a middleware turns the answer into one after the handler, the new row is
+// deleted and the old cookie keeps opening the session as it was, with a Warn. When the cookie
+// would be over 4096 bytes or the Store fails to save, the answer is a 500 that names the session
+// and says the cause is in the log (keep less in the session, or give SessionOptions a Store); a
+// failure to delete the old id, which comes after the answer is decided, is logged at Error.
 // Calling it twice keeps the last value; a Clear after a Set wins, and a Set after a Clear
 // starts a session again. Set on a Session that no NewSessions Provider filled panics, naming what
 // to change.
@@ -554,7 +557,7 @@ func (s *Sessions[T]) refresh(ctx context.Context, req Request, st *sessionState
 	var err error
 	now := s.a.clk.Now()
 	if s.store == nil {
-		c, err = s.save(ctx, now, "", st.val, false)
+		c, _, _, err = s.save(ctx, now, "", st.val, false)
 	} else {
 		var found bool
 		if found, err = s.store.Touch(ctx, st.id, now.Add(s.maxAge)); err == nil && !found {
@@ -569,7 +572,7 @@ func (s *Sessions[T]) refresh(ctx context.Context, req Request, st *sessionState
 	if err == nil {
 		var text string
 		if text, err = cookieText(&c); err == nil {
-			req.run.ex.SetLateCookie(s.name, text)
+			req.run.ex.SetLateCookie(s.name, text, nil)
 			return
 		}
 	}
@@ -610,7 +613,7 @@ func (s *Sessions[T]) fill(ctx context.Context, st *sessionState[T], plain []byt
 // Cleared, and returns the Set-Cookie to add to the answer. It does nothing for a session the
 // handler left alone, which costs a flag read. An error is the Store's, and turns the answer into
 // a 500 that names these sessions.
-func (s *Sessions[T]) after(ctx context.Context, slot unsafe.Pointer) (string, error) {
+func (s *Sessions[T]) after(ctx context.Context, slot unsafe.Pointer) (string, func(bool), error) {
 	st := (*Session[T])(slot).st
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -619,27 +622,58 @@ func (s *Sessions[T]) after(ctx context.Context, slot unsafe.Pointer) (string, e
 		// The answer is a WebSocket's 101, which cannot carry the cookie. Saving would end the old
 		// id of a store session with no new cookie to replace it, so nothing is saved.
 		s.a.log.Warn("bites: "+s.label+": the session was changed in a WebSocket handshake, whose answer cannot carry a cookie, so nothing was saved: change the session in a route that answers with a body", "cookie", s.name)
-		return "", nil
+		return "", nil, nil
 	}
 	switch st.op {
 	case opSet:
-		c, err := s.save(ctx, s.a.clk.Now(), st.id, st.val, true)
+		c, id, old, err := s.save(ctx, s.a.clk.Now(), st.id, st.val, true)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
-		return cookieText(&c)
+		text, err := cookieText(&c)
+		if err != nil || s.store == nil {
+			return text, nil, err
+		}
+		return text, s.settle(ctx, id, old), nil
 	case opClear:
 		if s.store != nil && st.id != "" {
 			if err := s.store.Delete(ctx, st.id); err != nil {
-				return "", err
+				return "", nil, err
 			}
 		}
 		c := s.cookie
 		c.Value = "deleted"
 		c.MaxAge = -1
-		return cookieText(&c)
+		text, err := cookieText(&c)
+		return text, nil, err
 	}
-	return "", nil
+	return "", nil, nil
+}
+
+// settle is told, as the answer's head is completed, whether the new cookie of a Set went into it.
+// It did: the old id is deleted, so a copy of the old cookie opens nothing. It did not (a
+// middleware turned the answer into an error after the handler, or the answer set the cookie
+// itself): the new row is deleted and the old one kept, so the browser, which still holds the old
+// cookie, stays signed in as it was, and the Set is dropped as a change with a failed answer is.
+// The head is not yet written but the answer is decided, so a failure here is logged, not
+// answered: an old id left behind opens until it expires.
+func (s *Sessions[T]) settle(ctx context.Context, id, old string) func(bool) {
+	return func(sent bool) {
+		ctx := context.WithoutCancel(ctx)
+		if !sent {
+			s.a.log.Warn("bites: "+s.label+": the answer did not carry the session's new cookie (a middleware changed it after the handler, or it set the cookie itself), so the Set was not kept and the session is as it was", "cookie", s.name)
+			if err := s.store.Delete(ctx, id); err != nil {
+				s.a.log.Error("bites: "+s.label+": the session row of a Set that was not sent could not be deleted; it is never opened and expires", "cookie", s.name, "err", err)
+			}
+			return
+		}
+		if old == "" {
+			return
+		}
+		if err := s.store.Delete(ctx, old); err != nil {
+			s.a.log.Error("bites: "+s.label+": the old id of a renewed session could not be deleted, so a copy of the old cookie opens until it expires", "cookie", s.name, "err", err)
+		}
+	}
 }
 
 // cookieText is the Set-Cookie value of c.
@@ -697,21 +731,21 @@ func (s Session[T]) RevokeOthers(ctx context.Context) (int, error) {
 }
 
 // save seals v into the session's cookie at now, and with a Store keeps it there under id, or
-// under a new id when id is empty or renew is true (the old id is then deleted).
-func (ss *Sessions[T]) save(ctx context.Context, now time.Time, id string, v T, renew bool) (SetCookie, error) {
+// under a new id when id is empty or renew is true. It returns the id kept and, when renew made a
+// new one, the old id, which the caller deletes (Sessions.settle).
+func (ss *Sessions[T]) save(ctx context.Context, now time.Time, id string, v T, renew bool) (SetCookie, string, string, error) {
 	data, err := jsonv2.Marshal(v)
 	if err != nil {
-		return SetCookie{}, fmt.Errorf("bites: the session value cannot be encoded: %w", err)
+		return SetCookie{}, "", "", fmt.Errorf("bites: the session value cannot be encoded: %w", err)
 	}
 	expires := now.Add(ss.maxAge)
 	var plain []byte
 	if ss.store == nil {
 		plain = sealPlain(modeCookie, now, data)
 	} else {
-		// The new row is saved before the old one is deleted, so a store that fails between the
-		// two leaves the session as it was (the old id still opens) and not signed out; a delete
-		// that fails after the save is the answer's error too, since an old id that lives on is
-		// what a renewal exists to end.
+		// The new row is saved here and the old id is returned, not deleted: the caller deletes it
+		// once the answer carries the new cookie (Sessions.settle), so an answer that loses the
+		// cookie leaves the browser's old one opening its session.
 		var old string
 		if id == "" || renew {
 			if renew {
@@ -728,16 +762,14 @@ func (ss *Sessions[T]) save(ctx context.Context, now time.Time, id string, v T, 
 			err = ss.store.Save(ctx, id, data, expires)
 		}
 		if err != nil {
-			return SetCookie{}, err
-		}
-		if old != "" {
-			if err := ss.store.Delete(ctx, old); err != nil {
-				return SetCookie{}, err
-			}
+			return SetCookie{}, "", "", err
 		}
 		plain = sealPlain(modeStore, now, raw)
+		c, err := ss.cookieFor(plain)
+		return c, id, old, err
 	}
-	return ss.cookieFor(plain)
+	c, err := ss.cookieFor(plain)
+	return c, "", "", err
 }
 
 // cookieFor seals plain into the session cookie, refusing one over what a browser keeps.
@@ -850,5 +882,6 @@ func (s *Sessions[T]) issue(a *App, v any) (SetCookie, error) {
 		return SetCookie{}, fmt.Errorf("bites: the session value is a %T, and these Sessions keep a %T", v, zero)
 	}
 	ctx := context.WithValue(context.Background(), serviceAppKey{}, &a.info)
-	return s.save(ctx, a.clk.Now(), "", t, false)
+	c, _, _, err := s.save(ctx, a.clk.Now(), "", t, false)
+	return c, err
 }

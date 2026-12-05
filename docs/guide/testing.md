@@ -498,22 +498,21 @@ func TestAWorkerRunsWhileTheAppServesAndStopsAtShutdown(t *testing.T) {
 }
 ```
 
-**A job made with [`bites.Every`](../reference/app.md#every) runs on the app's clock, so a test gives the app a `bitetest.Clock` and advances it instead of sleeping.** The first timer is armed before `bitetest.New` returns, so the first `Advance` cannot miss it; after a run the job arms the next, so a test that advances again waits for it with `clk.Next()`.
+**A job made with [`bites.Every`](../reference/app.md#every) runs on the app's clock, so a test gives the app a `bitetest.Clock` and advances it instead of sleeping.** The first timer is armed before `bitetest.New` returns, so the first `Advance` cannot miss it. The job runs on a goroutine of its own, so `Advance` can return before it has finished: [`clk.Settle()`](../reference/bitetest.md#bitetestclocksettle) waits until every run the clock started has returned, and the test then reads what the job did. The same holds for `bites.Cron`.
 
 <!-- compiles: decls -->
 ```go
 func TestThePurgeRunsAfterOneInterval(t *testing.T) {
 	clk := bitetest.NewClock()
-	ran := make(chan struct{}, 1)
+	var runs atomic.Int64
 	app := bites.New(bites.Options{Clock: clk})
-	app.Manage(bites.Every("purge", time.Hour, func(context.Context) error { ran <- struct{}{}; return nil }))
+	app.Manage(bites.Every("purge", time.Hour, func(context.Context) error { runs.Add(1); return nil }))
 	bitetest.New(t, app)
 
 	clk.Advance(time.Hour)
-	select {
-	case <-ran:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the purge did not run after an hour on the app's clock")
+	clk.Settle()
+	if runs.Load() != 1 {
+		t.Fatalf("the purge ran %d times after an hour on the app's clock; want 1", runs.Load())
 	}
 }
 ```

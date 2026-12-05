@@ -133,9 +133,12 @@ type ProviderExtras struct {
 // slot points to the provided value in its provider frame (a *Session[T]), alive until the
 // answer is written and never kept past the call. setCookie is a Set-Cookie header value to add
 // to the answer, "" when the value did not change, which is the case to keep free: it is a flag
-// read and nothing more. A non-nil err (the session store failed) turns the answer into a 500
-// problem+json naming ProviderExtras.Owner, logged with err, before anything is written.
-type AfterHandler func(ctx context.Context, slot unsafe.Pointer) (setCookie string, err error)
+// read and nothing more. sent, when not nil, is told as the answer's head is completed whether the
+// cookie went into it (a middleware may have turned the answer into an error after the handler,
+// or set the cookie itself), so a change the cookie stands for is kept or undone. A non-nil err (the
+// session store failed) turns the answer into a 500 problem+json naming ProviderExtras.Owner,
+// logged with err, before anything is written.
+type AfterHandler func(ctx context.Context, slot unsafe.Pointer) (setCookie string, sent func(bool), err error)
 
 // cookieLostKey marks the context an AfterHandler is given when the answer cannot carry a cookie.
 type cookieLostKey struct{}

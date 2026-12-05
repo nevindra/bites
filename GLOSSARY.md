@@ -486,7 +486,7 @@ The message of type `Out` that a family sends, from `TopicsOptions.GapNotice(key
 _Avoid_: OnGap (removed), resync callback
 
 **Broker**:
-What carries the messages of a Topics or a SocketOwners between the instances of an application ([ADR 0081](docs/adr/0081-a-topic-reaches-other-instances-through-a-broker-and-postgres-is-a-module.md)): the interface `realtime.Broker`, implemented by LocalBroker for one process, by a module for several (`pgnotify` for Postgres `LISTEN`/`NOTIFY`, `natsbroker` for core NATS, [ADR 0094](docs/adr/0094-a-nats-broker-is-a-module-with-at-most-once-delivery-and-a-name-is-its-subject.md)), and by `bitetest.Broker` in tests. It delivers a message to every instance, the publisher's included.
+What carries the messages of a Topics or a SocketOwners between the instances of an application ([ADR 0081](docs/adr/0081-a-topic-reaches-other-instances-through-a-broker-and-postgres-is-a-module.md)): the interface `realtime.Broker`, implemented by LocalBroker for one process, by a module for several (`pgnotify` for Postgres `LISTEN`/`NOTIFY`, `natsbroker` for core NATS, [ADR 0094](docs/adr/0094-a-nats-broker-is-a-module-with-at-most-once-delivery-and-a-name-is-its-subject.md), `redisbroker` for Redis or Valkey publish and subscribe, [ADR 0117](docs/adr/0117-a-redis-broker-is-a-module-over-publish-and-subscribe-with-one-pattern-subscription-an-instance.md)), and by `bitetest.Broker` in tests. It delivers a message to every instance, the publisher's included.
 _Avoid_: bus, pubsub, message queue, hub
 
 **Conformance suite**:
@@ -740,7 +740,7 @@ _Avoid_: throttle, quota manager
 _Avoid_: hit, increment, consume
 
 **Idempotency key**:
-The value of the `Idempotency-Key` header with which a client marks a write it may send again (a retry after a timeout, a redelivered webhook); the middleware of `bites/idempotency` claims it in an `idempotency.Store` before the handler runs, keeps the answer of a request that did its work, and answers the same request sent again with that answer and `Idempotent-Replayed: true`. A key belongs to the credentials that sent it, or to what `idempotency.Options.Scope` returns, and to one route ([ADR 0090](docs/adr/0090-a-write-sent-again-with-the-same-idempotency-key-is-answered-with-the-first-answer.md)).
+The value of the `Idempotency-Key` header with which a client marks a write it may send again (a retry after a timeout, a redelivered webhook); the middleware of `bites/idempotency` claims it in an `idempotency.Store` before the handler runs, keeps the answer of a request that did its work, and answers the same request sent again with that answer and `Idempotent-Replayed: true`. A key belongs to the credentials that sent it, or to what `idempotency.Options.Scope` returns, and to one route ([ADR 0090](docs/adr/0090-a-write-sent-again-with-the-same-idempotency-key-is-answered-with-the-first-answer.md)). Instances behind one balancer share their claims and answers through `pgidempotency` or `redisidempotency` ([ADR 0118](docs/adr/0118-an-idempotency-store-shared-by-instances-is-a-module-for-postgres-and-one-for-redis-held-to-the-idempotency-spec.md)).
 _Avoid_: request id, dedupe key, replay token, nonce
 
 **Claim**:

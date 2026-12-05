@@ -124,7 +124,7 @@ func (ex *Exchange) begin(headLen int) {
 		ex.bodyState = bodyUnread
 	}
 	ex.c.sc.resp.reset()
-	ex.c.sc.resp.lateName, ex.c.sc.resp.late = "", ""
+	ex.c.sc.resp.lateName, ex.c.sc.resp.late, ex.c.sc.resp.lateSent = "", "", nil
 	ex.c.sc.resp.fault = ex.c.sc.resp.fault[:0]
 }
 
@@ -143,15 +143,25 @@ func (ex *Exchange) AddFaultHeader(name, value string) {
 
 // SetLateCookie asks for the Set-Cookie value to be added to this request's answer when its head
 // is completed, unless the answer's status is 400 or more or the answer already sets a cookie
-// called name (the handler's own change wins). A second call replaces the first.
-func (ex *Exchange) SetLateCookie(name, value string) {
+// called name (the handler's own change wins). A second call replaces the first. sent, when not
+// nil, is called once as the head is completed, on the request's goroutine and before the head is
+// written, with whether the cookie went into it: a session whose store changed for the cookie
+// keeps or undoes that change by it. It is not called when no head is completed (the connection
+// failed first).
+func (ex *Exchange) SetLateCookie(name, value string, sent func(bool)) {
 	r := &ex.c.sc.resp
-	r.lateName, r.late = name, value
+	r.lateName, r.late, r.lateSent = name, value, sent
 }
 
-// appendLate adds the late Set-Cookie line to head when SetLateCookie's conditions hold.
+// appendLate adds the late Set-Cookie line to head when SetLateCookie's conditions hold, and tells
+// the sent function of SetLateCookie whether it did.
 func (r *Response) appendLate(head []byte) []byte {
-	if r.lateName == "" || r.status >= 400 || setsCookie(head, r.lateName) {
+	ok := r.lateName != "" && r.status < 400 && !setsCookie(head, r.lateName)
+	if f := r.lateSent; f != nil {
+		r.lateSent = nil
+		f(ok)
+	}
+	if !ok {
 		return head
 	}
 	head = append(head, "Set-Cookie: "...)
@@ -432,6 +442,7 @@ type Response struct {
 	// added when the head is completed unless the answer failed or sets a cookie of lateName
 	// itself. Kept across Respond, which a later step calls, and cleared when a request begins.
 	lateName, late string
+	lateSent       func(bool) // told whether the late cookie went into the head; nil for none
 
 	// fault is the header lines AddFaultHeader recorded, added to the 500 the engine writes
 	// after a panic. Kept across Respond and reset, and emptied when a request begins; its buffer

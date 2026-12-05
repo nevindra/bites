@@ -100,6 +100,7 @@ method Clock.AfterFunc func(d time.Duration, f func()) bites.Timer
 method Clock.Next func() (time.Time, bool)
 method Clock.Now func() time.Time
 method Clock.Pending func() int
+method Clock.Settle func()
 method EventStream.Close func()
 method EventStream.Next func() Event
 method EventStream.TryNext func(d time.Duration) (Event, error)

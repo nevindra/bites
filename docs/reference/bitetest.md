@@ -695,7 +695,7 @@ The kind of a Close frame; its `Code` and `Reason` are set.
 func (c *Client) Events(target string) *EventStream
 ```
 
-Events sends a GET for `target` with the Client's cookies and header fields and reads the head of the answer, which must be a 200 with the content type `text/event-stream`: the answer of a route that returns `bites.Events[T]`. Any other answer fails the test with its status and body; test such an answer with `Get`. The events are then read with `Next` as the app sends them, and the connection is closed when the test ends, or earlier by `Close`. A `Last-Event-ID` is given with `WithHeader`.
+Events sends a GET for `target` with the Client's cookies and header fields and reads the head of the answer, which must be a 200 with the content type `text/event-stream`: the answer of a route that returns `bites.Events[T]`. The app sends the head with the stream's first write, so `Events` returns once the stream has started: a stream of `realtime.Topics.Events` has joined its key by then (its first write is the comment `open`), and a message published after `Events` returns reaches it, with no wait for that comment. Any other answer fails the test with its status and body; test such an answer with `Get`. The events are then read with `Next` as the app sends them, and the connection is closed when the test ends, or earlier by `Close`. A `Last-Event-ID` is given with `WithHeader`.
 
 ```go
 events := c.Events("/orders/7/events")
@@ -860,7 +860,22 @@ AfterFunc schedules `f` to run once `d` has passed on this clock, that is during
 func (c *Clock) Advance(d time.Duration)
 ```
 
-Advance moves the clock forward by `d` and runs every function that falls due, earliest first, each with `Now` reading its own time, before it returns. A function may set new timers, which also run if they fall due within `d`.
+Advance moves the clock forward by `d` and runs every function that falls due, earliest first, each with `Now` reading its own time, before it returns. A function may set new timers, which also run if they fall due within `d`. A job of `bites.Every` or `bites.Cron` runs on a goroutine of its own, started by its timer, so it may still be running when `Advance` returns: call [`Settle`](#bitetestclocksettle) to wait for it.
+
+### `bitetest.Clock.Settle`
+
+```go
+func (c *Clock) Settle()
+```
+
+Settle waits until every run of a `bites.Every` or `bites.Cron` job that a timer of this clock started has returned, so a test reads what the job did without sleeping:
+
+```go
+clk.Advance(time.Hour) // the hourly sweep is due
+clk.Settle()           // and has finished
+```
+
+A run that has not returned after five real seconds (or the wait [`WaitEnv`](#bitetestwaitenv) sets) is a panic naming how many are still going (`bitetest: Clock.Settle: 1 job run(s) started by this clock's timers are still going after 5s: a job that waits on the test does not settle`): a job that waits on the test, as one that blocks to test an overlap, is not settled, so do not call `Settle` while one does. A job of `modules/pgjobs` is not one of these: its `pgjobstest.RunDue` runs the due jobs before it returns.
 
 ### `bitetest.Clock.Pending`
 

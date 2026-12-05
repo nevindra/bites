@@ -419,16 +419,16 @@ func TestTwoFilesUnderANameGivenToASingleFileIsA400NamingBodyCover(t *testing.T)
 	bites.NeedsRuleTags(t)
 	srv := startMP(t, mpApp(nil), bites.Limits{})
 	r := doRaw(t, srv, mpRequest("/mp", base(png("cover", "AGAIN"))))
-	problemAt(t, r, 400, "body.cover", "expected one file, got 2")
+	problemAt(t, r, 400, "form.cover", "expected one file, got 2")
 	r = doRaw(t, srv, mpRequest("/mp", base(fileField("floor", "a.png", "image/png", pngMagic+"1"), fileField("floor", "b.png", "image/png", pngMagic+"2"))))
-	problemAt(t, r, 400, "body.floor", "expected one file, got 2")
+	problemAt(t, r, 400, "form.floor", "expected one file, got 2")
 }
 
 func TestAMissingRequiredFileIsA400NamingBodyCover(t *testing.T) {
 	bites.NeedsRuleTags(t)
 	srv := startMP(t, mpApp(nil), bites.Limits{})
 	r := doRaw(t, srv, mpRequest("/mp", field("title", "x")+field("price", "1")+closing()))
-	problemAt(t, r, 400, "body.cover", "required")
+	problemAt(t, r, 400, "form.cover", "required")
 }
 
 func TestAFileOverMaxSizeIsA413NamingBodyCoverAndItsTemporaryFileIsClosed(t *testing.T) {
@@ -444,7 +444,7 @@ func TestAFileOverMaxSizeIsA413NamingBodyCoverAndItsTemporaryFileIsClosed(t *tes
 	}, bites.Limits{UploadDir: dir})
 	for _, n := range []int{1001, 400 << 10} {
 		r := doRaw(t, srv, mpRequest("/t", fileField("cover", "c.bin", "application/octet-stream", filler(n))+closing()))
-		problemAt(t, r, 413, "body.cover", "the file is over 1000 bytes")
+		problemAt(t, r, 413, "form.cover", "the file is over 1000 bytes")
 	}
 	if n := spills(t, dir); n != 0 {
 		t.Fatalf("%d temporary files open after the refusal", n)
@@ -459,7 +459,7 @@ func TestATextFieldOverMaxFieldBytesIsA413NamingIt(t *testing.T) {
 	bites.NeedsRuleTags(t)
 	srv := startMP(t, mpApp(nil), bites.Limits{MaxFieldBytes: 100})
 	r := doRaw(t, srv, mpRequest("/mp", field("title", strings.Repeat("a", 101))+field("price", "1")+png("cover", "C")+closing()))
-	problemAt(t, r, 413, "body.title", "the field is over 100 bytes")
+	problemAt(t, r, 413, "form.title", "the field is over 100 bytes")
 	r = doRaw(t, srv, mpRequest("/mp", field("title", strings.Repeat("a", 100))+field("price", "1")+png("cover", "C")+closing()))
 	if r.Status != 200 {
 		t.Fatalf("a field of exactly the limit: %d %s", r.Status, r.Text())
@@ -471,14 +471,14 @@ func TestATextFieldOverMaxFieldBytesIsA413NamingIt(t *testing.T) {
 		t.Fatalf("a field of 100 KiB: %d", r.Status)
 	}
 	r = doRaw(t, srv, mpRequest("/mp", field("title", strings.Repeat("a", 200<<10+1))+field("price", "1")+png("cover", "C")+closing()))
-	problemAt(t, r, 413, "body.title", "the field is over 204800 bytes")
+	problemAt(t, r, 413, "form.title", "the field is over 204800 bytes")
 }
 
 func TestAllTheTextOfARequestOverMaxFormBytesIsA413(t *testing.T) {
 	bites.NeedsRuleTags(t)
 	srv := startMP(t, mpApp(nil), bites.Limits{MaxFormBytes: 150})
 	r := doRaw(t, srv, mpRequest("/mp", field("title", strings.Repeat("a", 100))+field("tags", strings.Repeat("b", 51))+png("cover", "C")+closing()))
-	problemAt(t, r, 413, "body.tags", "all the text of the request is over 150 bytes")
+	problemAt(t, r, 413, "form.tags", "all the text of the request is over 150 bytes")
 }
 
 func TestAPartWithANameTheTypeLacksIsUnknownFieldAtBodyNameAndItsBytesAreNotKept(t *testing.T) {
@@ -486,13 +486,13 @@ func TestAPartWithANameTheTypeLacksIsUnknownFieldAtBodyNameAndItsBytesAreNotKept
 	dir := t.TempDir()
 	srv := startMP(t, mpApp(nil), bites.Limits{UploadDir: dir})
 	r := doRaw(t, srv, mpRequest("/mp", base(fileField("secret", "s.bin", "application/octet-stream", filler(400<<10)))))
-	problemAt(t, r, 400, "body.secret", "unknown field")
+	problemAt(t, r, 400, "form.secret", "unknown field")
 	if n := spills(t, dir); n != 0 {
 		t.Fatalf("%d temporary files for a part nobody asked for", n)
 	}
 	long := strings.Repeat("n", 100)
 	r = doRaw(t, srv, mpRequest("/mp", base(field(long, "v"))))
-	if !strings.Contains(r.Text(), `"location":"body.`+long[:64]+`"`) || strings.Contains(r.Text(), long[:65]) {
+	if !strings.Contains(r.Text(), `"location":"form.`+long[:64]+`"`) || strings.Contains(r.Text(), long[:65]) {
 		t.Fatalf("a name echoed in full: %s", r.Text())
 	}
 	// A route that accepts unknown members lets it pass.
@@ -523,23 +523,23 @@ func TestATextPartSentUnderAFileFieldsNameAndAFileUnderATextFieldsNameAreEach400
 	bites.NeedsRuleTags(t)
 	srv := startMP(t, mpApp(nil), bites.Limits{})
 	r := doRaw(t, srv, mpRequest("/mp", field("title", "x")+field("price", "1")+field("cover", "not a file")+closing()))
-	problemAt(t, r, 400, "body.cover", "a file part needs a filename")
+	problemAt(t, r, 400, "form.cover", "a file part needs a filename")
 	r = doRaw(t, srv, mpRequest("/mp", fileField("title", "t.txt", "text/plain", "x")+field("price", "1")+png("cover", "C")+closing()))
-	problemAt(t, r, 400, "body.title", "a text field was sent as a file")
+	problemAt(t, r, 400, "form.title", "a text field was sent as a file")
 }
 
 func TestATextFieldThatIsNotTheTypeIsA400NamingIt(t *testing.T) {
 	bites.NeedsRuleTags(t)
 	srv := startMP(t, mpApp(nil), bites.Limits{})
 	r := doRaw(t, srv, mpRequest("/mp", field("title", "x")+field("price", "cheap")+png("cover", "C")+closing()))
-	problemAt(t, r, 400, "body.price", "expected an integer")
+	problemAt(t, r, 400, "form.price", "expected an integer")
 }
 
 func TestEveryMistakeOfTheFormIsInOne400UpToTheCap(t *testing.T) {
 	bites.NeedsRuleTags(t)
 	srv := startMP(t, mpApp(nil), bites.Limits{})
 	r := doRaw(t, srv, mpRequest("/mp", field("price", "cheap")+fileField("cover", "c.gif", "image/gif", "G")+field("zzz", "1")+closing()))
-	for _, loc := range []string{"body.title", "body.price", "body.cover", "body.zzz"} {
+	for _, loc := range []string{"form.title", "form.price", "form.cover", "form.zzz"} {
 		if !strings.Contains(r.Text(), `"location":"`+loc+`"`) {
 			t.Errorf("%s is missing from the 400: %s", loc, r.Text())
 		}
@@ -559,12 +559,12 @@ func TestAQueryMistakeIsAnsweredBeforeTheBodyIsReadAndABodyMistakeListsEveryFiel
 	fmt.Fprint(c, upHead("POST", "/mp?page=x", "Expect: 100-continue\r\nContent-Length: "+strconv.Itoa(len(base()))+"\r\n\r\n"))
 	r := srv.ReadResponse(c, false)
 	problemAt(t, r, 400, "query.page", "expected an integer")
-	if strings.Contains(r.Text(), "body.") || ran != 0 {
+	if strings.Contains(r.Text(), "form.") || ran != 0 {
 		t.Fatalf("the body was read for a request whose query was wrong: %s ran=%d", r.Text(), ran)
 	}
 	// With the query right, the body mistakes are all listed.
 	r = doRaw(t, srv, mpRequest("/mp?page=1", field("price", "cheap")+closing()))
-	if r.Status != 400 || !strings.Contains(r.Text(), `"body.title"`) || !strings.Contains(r.Text(), `"body.price"`) || !strings.Contains(r.Text(), `"body.cover"`) {
+	if r.Status != 400 || !strings.Contains(r.Text(), `"form.title"`) || !strings.Contains(r.Text(), `"form.price"`) || !strings.Contains(r.Text(), `"form.cover"`) {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 }
@@ -596,7 +596,7 @@ func TestValidateSeesTheFilesSizeAndTypeBeforeTheHandler(t *testing.T) {
 		a.Public().Post("/v", func(context.Context, mpValidated) (bites.NoContent, error) { ran = true; return bites.NoContent{}, nil }, bites.MaxBody(8<<20))
 	}, bites.Limits{})
 	r := doRaw(t, srv, mpRequest("/v", png("cover", "12345")+closing()))
-	problemAt(t, r, 400, "body.cover", "too big for this route")
+	problemAt(t, r, 400, "form.cover", "too big for this route")
 	if mpValidateSaw.size != 13 || mpValidateSaw.typ != "image/png" || ran {
 		t.Fatalf("Validate saw %+v, handler ran %v", mpValidateSaw, ran)
 	}
@@ -988,7 +988,7 @@ func TestAListOfFilesOverItsItemsMaximumIsA400AtItsFieldAndTheFilesPastItAreNotR
 		body += fileField("more", strconv.Itoa(i)+".png", "image/png", "m")
 	}
 	r := doRaw(t, srv, mpRequest("/d", body+closing()))
-	if r.Status != 400 || !strings.Contains(r.Text(), `"location":"body.more"`) || !strings.Contains(r.Text(), "2") {
+	if r.Status != 400 || !strings.Contains(r.Text(), `"location":"form.more"`) || !strings.Contains(r.Text(), "2") {
 		t.Fatalf("three files for a list of at most two: %d %s", r.Status, r.Text())
 	}
 	if got != 0 {

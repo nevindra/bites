@@ -1122,19 +1122,24 @@ func TestASetInAWebSocketHandshakeIsLoggedBecauseItsAnswerCannotCarryTheCookie(t
 	}
 }
 
-func TestAStoreThatFailsToDeleteTheOldIdOfASetIsA500AndTheSessionStillOpens(t *testing.T) {
+func TestAStoreThatFailsToDeleteTheOldIdOfASetLogsItAndTheNewCookieIsSent(t *testing.T) {
 	st := &failingStore{memStore: newMemStore()}
 	var logs logBuf
 	srv := cartAppLogging(t, bites.SessionOptions{Keys: []bites.Key{key(1)}, Store: st}, &logs)
 	c := sessionCookie(t, srv.Fresh().Do(post2("/login", "")))
 	st.del.Store(true)
 	r := srv.Fresh().Do(post2("/login", c))
-	if r.Status != 500 || r.Get("set-cookie") != "" || !strings.Contains(r.Text(), "NewSessions[Cart] failed after the handler") {
+	// The answer was decided when the old id is deleted (as its head is completed), so the failure
+	// is logged and the new cookie is sent; the old id opens until it expires.
+	if r.Status != 204 || r.Get("set-cookie") == "" {
 		t.Fatalf("%d %v %s", r.Status, r.Header, r.Text())
 	}
+	if !strings.Contains(logs.String(), "the old id of a renewed session could not be deleted") {
+		t.Fatalf("the failed delete was not logged: %s", logs.String())
+	}
 	st.del.Store(false)
-	if got := srv.Fresh().Do(show(c)).Text(); got != `{"new":false,"items":["x"]}` {
-		t.Fatalf("the session a refused Set was renewing no longer opens: %s", got)
+	if got := srv.Fresh().Do(show(sessionCookie(t, r))).Text(); got != `{"new":false,"items":["x"]}` {
+		t.Fatalf("the new cookie does not open the session: %s", got)
 	}
 }
 
@@ -1190,5 +1195,36 @@ func TestASetInAWebSocketHandshakeWithAStoreSavesNothingSoTheOldSessionStillOpen
 	}
 	if !strings.Contains(logs.String(), "the session was changed in a WebSocket handshake, whose answer cannot carry a cookie, so nothing was saved") {
 		t.Fatalf("the dropped change was not logged:\n%s", &logs)
+	}
+}
+
+// vetoAfter is a middleware that lets the handler run and then answers 403 in its place, as an
+// audit or a policy checked on the answer would.
+var vetoAfter = bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+	next.Call(ctx)
+	return bites.Response{}, bites.Forbidden("vetoed after the handler")
+})
+
+func TestASetWhoseAnswerAMiddlewareTurnsInto403KeepsTheOldCookieWorkingAndLeavesNoNewRow(t *testing.T) {
+	st := newMemStore()
+	srv, _ := cartApp(t, bites.SessionOptions{Keys: []bites.Key{key(1)}, Store: st}, func(app *bites.App, _ *bites.Sessions[Cart]) {
+		app.Public().Post("/vetoed", func(_ context.Context, in struct{ S bites.Session[Cart] }) (bites.NoContent, error) {
+			cart, _ := in.S.Get()
+			cart.Items = append(cart.Items, "lost")
+			in.S.Set(cart)
+			return bites.NoContent{}, nil
+		}, bites.Use(vetoAfter))
+	})
+	before := sessionCookie(t, srv.Fresh().Do(add("tea", "")))
+	oldID := st.ids()[0]
+	r := srv.Fresh().Do(bitetest.Request{Method: "POST", Target: "/vetoed", Header: map[string][]string{"Cookie": {before}}})
+	if r.Status != 403 || r.Get("set-cookie") != "" {
+		t.Fatalf("the veto answered %d with Set-Cookie %q", r.Status, r.Get("set-cookie"))
+	}
+	if ids := st.ids(); len(ids) != 1 || ids[0] != oldID {
+		t.Fatalf("after the veto the store holds %q; want only the old id %s", ids, oldID)
+	}
+	if got := srv.Fresh().Do(show(before)).Text(); got != `{"new":false,"items":["tea"]}` {
+		t.Fatalf("the browser's cookie stopped working after a vetoed Set: %s", got)
 	}
 }

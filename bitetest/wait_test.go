@@ -214,3 +214,48 @@ func TestNewGoesOnWithAComponentThatIsNeverReadyAfterTheWaitAndNamesItInTheLog(t
 		t.Fatalf("the child took %v: the wait was not the one set", took)
 	}
 }
+
+func TestSettleReturnsOnlyAfterTheEveryAndCronRunsAnAdvanceStartedHaveReturned(t *testing.T) {
+	clk := bitetest.NewClock()
+	app := bites.New(bites.Options{Clock: clk})
+	var every, cron atomic.Int64
+	slow := func(n *atomic.Int64) func(context.Context) error {
+		return func(context.Context) error {
+			time.Sleep(30 * time.Millisecond) // real time: the run is still going when Advance returns
+			n.Add(1)
+			return nil
+		}
+	}
+	app.Manage(bites.Every("sweep", time.Hour, slow(&every)), bites.Cron("report", "CRON_TZ=UTC 0 * * * *", slow(&cron)))
+	bitetest.New(t, app)
+	clk.Advance(time.Hour)
+	clk.Settle()
+	if every.Load() != 1 || cron.Load() != 1 {
+		t.Fatalf("after Settle: every ran %d times, cron %d; want 1 and 1", every.Load(), cron.Load())
+	}
+	clk.Settle() // nothing going: returns at once
+}
+
+func TestSettlePanicsNamingTheRunsStillGoingWhenAJobWaitsOnTheTest(t *testing.T) {
+	clk := bitetest.NewClock()
+	app := bites.New(bites.Options{Clock: clk})
+	gate := make(chan struct{})
+	app.Manage(bites.Every("blocked", time.Hour, func(ctx context.Context) error {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+		}
+		return nil
+	}))
+	bitetest.New(t, app)
+	clk.Advance(time.Hour)
+	defer close(gate)
+	defer func() {
+		p, _ := recover().(string)
+		if !strings.Contains(p, "1 job run(s)") || !strings.Contains(p, "still going") {
+			t.Fatalf("Settle panicked with %q", p)
+		}
+	}()
+	clk.Settle()
+	t.Fatal("Settle returned while a run was blocked")
+}

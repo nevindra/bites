@@ -838,7 +838,7 @@ func (f *provFrame) runAfter(st *provStep, slot unsafe.Pointer) {
 	if f.ex.Pending().Status() == 101 {
 		ctx = contract.WithCookieLost(ctx) // a WebSocket's handshake cannot carry a cookie
 	}
-	cookie, err := st.after(ctx, slot)
+	cookie, sent, err := st.after(ctx, slot)
 	if err != nil {
 		f.a.log.Error("bites: "+st.owner+" failed after the handler", "err", err, "owner", st.owner, "method", string(f.ex.Head().Method), "path", string(f.ex.Head().Path))
 		problem(f.ex, 500, st.owner+" failed after the handler, so the answer was not sent; the cause is in the server log")
@@ -846,6 +846,6 @@ func (f *provFrame) runAfter(st *provStep, slot unsafe.Pointer) {
 	}
 	if cookie != "" {
 		name, _, _ := strings.Cut(cookie, "=")
-		f.ex.SetLateCookie(name, cookie)
+		f.ex.SetLateCookie(name, cookie, sent)
 	}
 }

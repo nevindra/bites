@@ -95,7 +95,7 @@ func (s shadow) canExpire(lapse bool) bool {
 // rig is the app of one run, the requests sent to it, and what was recorded.
 type rig struct {
 	t       *testing.T
-	srv     *bitetest.Client
+	srv     [2]*bitetest.Client // the instances: one with the in-memory store, two sharing a store
 	clk     *bitetest.Clock
 	lapse   bool // the configuration's ClaimsLapse
 	evicts  bool // the configuration's Evicts
@@ -115,14 +115,19 @@ type rig struct {
 
 var otherRe = regexp.MustCompile(`(?m)^\s*Other\s*=\s*\{([0-9, ]*)\}`)
 
-func newRig(t *testing.T, cfg spectest.Config) *rig {
+var evictsRe = regexp.MustCompile(`(?m)^\s*Evicts\s*=\s*TRUE`)
+
+// newRig is the app of one run of cfg. With newStore nil it is one instance with the in-memory
+// store of idempotency.New; with newStore it is two instances behind a balancer that share the store
+// it returns, request n going to instance n%2, on one clock.
+func newRig(t *testing.T, cfg spectest.Config, newStore func(*testing.T) idem.Store) *rig {
 	text, err := os.ReadFile(cfg.Path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r := &rig{t: t, clk: bitetest.NewClock(), other: map[int]bool{}, entered: make(chan int, 2*requests), stop: make(chan struct{}), sh: shadow{entry: "none"}}
 	r.lapse = regexp.MustCompile(`(?m)^\s*ClaimsLapse\s*=\s*TRUE`).Match(text)
-	r.evicts = regexp.MustCompile(`(?m)^\s*Evicts\s*=\s*TRUE`).Match(text)
+	r.evicts = evictsRe.Match(text)
 	if m := otherRe.FindSubmatch(text); m != nil {
 		for _, f := range strings.Split(string(m[1]), ",") {
 			if n, err := strconv.Atoi(strings.TrimSpace(f)); err == nil {
@@ -131,13 +136,24 @@ func newRig(t *testing.T, cfg spectest.Config) *rig {
 		}
 	}
 	opts := idem.Options{TTL: ttl, InFlight: inFlight, MaxAnswer: maxAnswer}
-	if r.evicts {
+	instances := 1
+	switch {
+	case newStore != nil && r.evicts:
+		t.Fatalf("%s drops answers to make room, which a shared store never does: run it with the in-memory store only", cfg.Base())
+	case newStore != nil:
+		opts.Store = newStore(t)
+		instances = 2
+	case r.evicts:
 		opts.MaxKeys = 1 // a second key makes room by dropping the first one's answer
 	}
-	app := bites.New(bites.Options{Clock: r.clk, Logger: slog.New(slog.DiscardHandler)})
-
-	app.Public().Post("/pay", r.handle, bites.Use(idem.New(opts)))
-	r.srv = bitetest.New(t, app)
+	for i := range instances {
+		app := bites.New(bites.Options{Clock: r.clk, Logger: slog.New(slog.DiscardHandler)})
+		app.Public().Post("/pay", r.handle, bites.Use(idem.New(opts)))
+		r.srv[i] = bitetest.New(t, app)
+	}
+	if instances == 1 {
+		r.srv[1] = r.srv[0]
+	}
 	t.Cleanup(func() { // runs before the server is closed: the held handlers return, and their requests end
 		close(r.stop)
 		r.sent.Wait()
@@ -240,7 +256,7 @@ func (r *rig) claim(n int) {
 	r.sent.Add(1)
 	go func() {
 		defer r.sent.Done()
-		ch <- r.srv.Do(req)
+		ch <- r.srv[n%2].Do(req)
 	}()
 	select {
 	case got := <-r.entered:
@@ -297,7 +313,7 @@ func (r *rig) evict() {
 	if !r.evicts {
 		return
 	}
-	resp := r.srv.Do(r.request(0, "another-key"))
+	resp := r.srv[0].Do(r.request(0, "another-key"))
 	switch resp.Status {
 	case 503:
 		return // the store holds only a claim, and a claim is never dropped to make room
@@ -371,8 +387,8 @@ func actor(a, b spectest.Step) int {
 }
 
 // play drives the code through the model's run and checks the recording against cfg.
-func play(t *testing.T, f spectest.Folder, cfg spectest.Config, trace []spectest.Step) {
-	r := newRig(t, cfg)
+func play(t *testing.T, f spectest.Folder, cfg spectest.Config, trace []spectest.Step, newStore func(*testing.T) idem.Store) {
+	r := newRig(t, cfg, newStore)
 	for i := 1; i < len(trace); i++ {
 		n := actor(trace[i-1], trace[i])
 		o := ""
@@ -391,7 +407,7 @@ func TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug(t *testing.T) {
 	for _, c := range f.Configs {
 		for _, plant := range c.Plants {
 			t.Run(c.Base()+"/"+plant, func(t *testing.T) {
-				play(t, f, c, spectest.PlantedRun(t, f, c, plant))
+				play(t, f, c, spectest.PlantedRun(t, f, c, plant), nil)
 			})
 		}
 	}
@@ -414,7 +430,7 @@ func TestTheCodeDoesWhatTheAcceptedRacesSayItDoes(t *testing.T) {
 			if !res.Violated() {
 				t.Fatalf("%s found no violation", race)
 			}
-			play(t, f, f.ConfigNamed(t, ok), res.Trace)
+			play(t, f, f.ConfigNamed(t, ok), res.Trace, nil)
 		})
 	}
 }
@@ -427,7 +443,7 @@ func TestTheCodeFollowsTheModelInSeededRandomOrders(t *testing.T) {
 		for seed := uint64(1); seed <= 40; seed++ {
 			t.Run(fmt.Sprintf("%s/seed=%d", name, seed), func(t *testing.T) {
 				rnd := rand.New(rand.NewPCG(seed, 97))
-				r := newRig(t, c)
+				r := newRig(t, c, nil)
 				for range 14 {
 					if !r.randomStep(rnd) {
 						break

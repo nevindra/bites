@@ -110,5 +110,117 @@
         "replace": "if e.claim {"
       }
     ]
+  },
+  {
+    "plant": "ClaimAtomic",
+    "test": {
+      "dir": "modules/pgidempotency",
+      "run": "TestTheStoreKeepsTheContractOfEveryIdempotencyStore"
+    },
+    "edits": [
+      {
+        "file": "modules/pgidempotency/pgidempotency.go",
+        "find": " too_large = false WHERE t.expires <= $5`",
+        "replace": " too_large = false`"
+      }
+    ]
+  },
+  {
+    "plant": "ClaimAtomic",
+    "test": {
+      "dir": "modules/redisidempotency",
+      "run": "TestTheStoreKeepsTheContractOfEveryIdempotencyStore"
+    },
+    "edits": [
+      {
+        "file": "modules/redisidempotency/redisidempotency.go",
+        "find": "if e and e > tonumber(ARGV[1]) then",
+        "replace": "if false then"
+      }
+    ]
+  },
+  {
+    "plant": "CompleteAlways",
+    "test": {
+      "dir": "specs/idempotency",
+      "run": "TestThePostgresStoreFollowsEveryRunTheModelGivesForAPlantedBug"
+    },
+    "edits": [
+      {
+        "file": "modules/pgidempotency/pgidempotency.go",
+        "find": "\t\tcomplete: `INSERT INTO ` + t + ` AS t (key, fingerprint, token, expires, status, content_type, headers, body, too_large) VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, $8)\nON CONFLICT (key) DO UPDATE SET fingerprint = excluded.fingerprint, token = NULL, expires = excluded.expires,\n\tstatus = excluded.status, content_type = excluded.content_type, headers = excluded.headers, body = excluded.body, too_large = excluded.too_large`,",
+        "replace": "\t\tcomplete: `UPDATE ` + t + ` SET fingerprint = $2, token = NULL, expires = $3, status = $4, content_type = $5, headers = $6, body = $7, too_large = $8 WHERE key = $1 AND token IS NOT NULL`,"
+      }
+    ]
+  },
+  {
+    "plant": "CompleteAlways",
+    "test": {
+      "dir": "specs/idempotency",
+      "run": "TestTheRedisStoreFollowsEveryRunTheModelGivesForAPlantedBug"
+    },
+    "edits": [
+      {
+        "file": "modules/redisidempotency/redisidempotency.go",
+        "find": "redis.call('DEL', KEYS[1])\nredis.call('HSET', KEYS[1], 's', 'd'",
+        "replace": "if redis.call('HGET', KEYS[1], 's') ~= 'c' then return 0 end\nredis.call('DEL', KEYS[1])\nredis.call('HSET', KEYS[1], 's', 'd'"
+      }
+    ]
+  },
+  {
+    "plant": "ReleaseKeepsAnswers",
+    "test": {
+      "dir": "specs/idempotency",
+      "run": "TestThePostgresStoreFollowsEveryRunTheModelGivesForAPlantedBug"
+    },
+    "edits": [
+      {
+        "file": "modules/pgidempotency/pgidempotency.go",
+        "find": "WHERE key = $1 AND token = $2`",
+        "replace": "WHERE key = $1 AND (token IS NULL OR token = $2)`"
+      }
+    ]
+  },
+  {
+    "plant": "ReleaseKeepsAnswers",
+    "test": {
+      "dir": "specs/idempotency",
+      "run": "TestTheRedisStoreFollowsEveryRunTheModelGivesForAPlantedBug"
+    },
+    "edits": [
+      {
+        "file": "modules/redisidempotency/redisidempotency.go",
+        "find": "if r[1] == 'c' and r[2] == ARGV[1] then",
+        "replace": "if r[1] ~= 'c' or r[2] == ARGV[1] then"
+      }
+    ]
+  },
+  {
+    "plant": "ReleaseChecksToken",
+    "test": {
+      "dir": "specs/idempotency",
+      "run": "TestThePostgresStoreFollowsEveryRunTheModelGivesForAPlantedBug"
+    },
+    "edits": [
+      {
+        "file": "modules/pgidempotency/pgidempotency.go",
+        "find": "WHERE key = $1 AND token = $2`",
+        "replace": "WHERE key = $1 AND token IS NOT NULL AND $2::bytea IS NOT NULL`"
+      }
+    ]
+  },
+  {
+    "plant": "ReleaseChecksToken",
+    "test": {
+      "dir": "specs/idempotency",
+      "run": "TestTheRedisStoreFollowsEveryRunTheModelGivesForAPlantedBug"
+    },
+    "edits": [
+      {
+        "file": "modules/redisidempotency/redisidempotency.go",
+        "find": "if r[1] == 'c' and r[2] == ARGV[1] then",
+        "replace": "if r[1] == 'c' then"
+      }
+    ]
   }
 ]

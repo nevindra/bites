@@ -51,9 +51,9 @@ import (
 // leaves nothing to derive from, so such a route must be given MaxBody. Choose Upload instead when
 // the handler must see the bytes while they arrive (a file larger than it can keep, a signature
 // checked on the way); choose a Form when it wants the fields and the files together as values. A
-// mistake is located as body.title, a list element as body.tags[1], a file as body.cover.
+// mistake is located as form.title, a list element as form.tags[1], a file as form.cover.
 //
-// A file that breaks a rule is a 400 at its field (body.cover) saying what was found; one over
+// A file that breaks a rule is a 400 at its field (form.cover) saying what was found; one over
 // maxsize is a 413. A file whose content is not allowed stops being read after its first 32 KiB,
 // so a 2 GiB file of the wrong type costs 32 KiB.
 //
@@ -648,7 +648,7 @@ func (r *mpRun) parts() bool {
 		idx, ok := s.lookup(h.Name)
 		if !ok {
 			if !s.unknown {
-				addError(r.errs, "body."+clipKey(string(h.Name)), msgUnknownField)
+				addError(r.errs, "form."+clipKey(string(h.Name)), msgUnknownField)
 			}
 			continue
 		}

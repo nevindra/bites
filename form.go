@@ -165,7 +165,7 @@ func (r *textRun) formPair(key, value []byte) bool {
 		name = k
 	} else {
 		if r.phase == 1 {
-			addError(r.errs, "body", msgEscape)
+			addError(r.errs, "form", msgEscape)
 		}
 		return true
 	}
@@ -173,7 +173,7 @@ func (r *textRun) formPair(key, value []byte) bool {
 	case ok:
 		r.offer(idx, value)
 	case r.phase == 1 && !r.sec.unknown:
-		addError(r.errs, "body."+clipKey(name), msgUnknownField)
+		addError(r.errs, "form."+clipKey(name), msgUnknownField)
 	}
 	return true
 }

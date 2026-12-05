@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nevindra/bites/internal/clock"
+	"github.com/nevindra/bites/internal/clockhook"
 )
 
 const (
@@ -205,12 +206,13 @@ func (c *cronJob) fire(g int64) {
 	case !run:
 		log.Warn("bites: job skipped: its time passed while the clock jumped or the process was paused", "job", c.name, "due", due.In(c.loc), "late", late.Round(time.Second), "grace", cronGrace, "dropped", skipped+1)
 	default:
-		go c.run(due)
+		go c.run(due, clockhook.Run(c.clk))
 	}
 }
 
-// run calls fn and logs how it ended.
-func (c *cronJob) run(due time.Time) {
+// run calls fn and logs how it ended; release ends a test clock's hold on it (bitetest.Clock.Settle).
+func (c *cronJob) run(due time.Time, release func()) {
+	defer release()
 	defer c.wg.Done()
 	defer func() {
 		c.mu.Lock()

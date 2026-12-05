@@ -73,7 +73,7 @@ In the order the guide teaches them. Each row is one guide page and the referenc
 |---|---|---|
 | [Middleware](./guide/middleware.md) | [Middleware](./reference/middleware.md) | [Middleware and Providers](./design/middleware-and-providers.md) |
 | [CORS, request IDs, access logs and timeouts](./guide/first-party-middleware.md) | [First-party middleware](./reference/middleware.md), [`AccessLog`](./reference/observability.md#accesslog) | [Middleware and Providers](./design/middleware-and-providers.md), [Observability](./design/observability.md) |
-| [Idempotency keys](./guide/idempotency.md) | [Idempotency](./reference/idempotency.md) | [Middleware and Providers](./design/middleware-and-providers.md) |
+| [Idempotency keys](./guide/idempotency.md) | [Idempotency](./reference/idempotency.md), [`pgidempotency`](./reference/pgidempotency.md), [`redisidempotency`](./reference/redisidempotency.md) | [Middleware and Providers](./design/middleware-and-providers.md) |
 | [Providers](./guide/providers.md) | [Providers](./reference/providers.md) | [Middleware and Providers](./design/middleware-and-providers.md) |
 | [Policies](./guide/policies.md) | [Policies](./reference/policies.md) | [Security](./design/security.md) |
 | [Security](./guide/security.md) | [Security](./reference/security.md), [`jwt`](./reference/jwt.md), [`password`](./reference/password.md), [`auth`](./reference/auth.md), [`pgsession`](./reference/pgsession.md), [`pgratelimit`](./reference/pgratelimit.md), [`redissession`](./reference/redissession.md), [`redisratelimit`](./reference/redisratelimit.md) | [Security](./design/security.md) |
@@ -82,7 +82,7 @@ In the order the guide teaches them. Each row is one guide page and the referenc
 
 | Topic | Reference | Design |
 |---|---|---|
-| [WebSockets](./guide/websockets.md) | [WebSockets](./reference/websocket.md), [`realtime`](./reference/realtime.md), [`pgnotify`](./reference/pgnotify.md), [`natsbroker`](./reference/natsbroker.md) | [WebSockets](./design/websocket.md) |
+| [WebSockets](./guide/websockets.md) | [WebSockets](./reference/websocket.md), [`realtime`](./reference/realtime.md), [`pgnotify`](./reference/pgnotify.md), [`natsbroker`](./reference/natsbroker.md), [`redisbroker`](./reference/redisbroker.md) | [WebSockets](./design/websocket.md) |
 
 ### Describing the API
 

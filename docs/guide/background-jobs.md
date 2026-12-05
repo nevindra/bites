@@ -75,7 +75,7 @@ func sendWelcome(ctx context.Context, job pgjobs.Job[Welcome]) error {
 }
 ```
 
-- **A job runs at least once, not exactly once.** An instance that dies after the mail left and before the completion was written leaves the job to run again once its lease runs out. Key what the handler writes on `job.ID` (or `job.ScheduledAt` for a periodic job) so a second run changes nothing.
+- **A job runs at least once, not exactly once.** An instance that dies after the mail left and before the completion was written leaves the job to run again once its lease runs out. Key what the handler writes on `job.ID` (or `job.ScheduledAt` for a periodic job) so a second run changes nothing. A row in this database keyed on the id is written once; a mail or a call to another service is made once only when that service takes the id as its idempotency key, as the mailer above does, and a claim row written before the effect narrows the window without closing it.
 - **A panic is a failed attempt**, logged with its stack. An attempt that runs past its kind's `Timeout` has its `ctx` cancelled and is a failed attempt too.
 - **A kind may give its own back-off**: `KindOptions{Backoff: func(attempt int) time.Duration { return time.Minute }}`.
 

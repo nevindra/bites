@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -175,5 +176,19 @@ func TestEventsOfAKeyThatIsEmptyOrThatTheBrokerRefusesIsAnErrorTheHandlerAnswers
 	srv, _, _ := eventsApp(t, rooms)
 	if rp := srv.Do(bitetest.Request{Method: "GET", Target: "/rooms/7/events"}); rp.Status != 500 {
 		t.Fatalf("a key the broker refuses answered %d %s, want the handler's error as a 500", rp.Status, rp.Text())
+	}
+}
+
+func TestAMessagePublishedRightAfterBitetestsEventsReturnsReachesTheStreamWithNoWaitForTheOpenComment(t *testing.T) {
+	rooms := local[wsOut]()
+	srv, _, _ := eventsApp(t, rooms)
+	for i := range 50 { // the head goes out with the comment open, written after the stream joined its key
+		room := strconv.Itoa(100 + i)
+		ev := srv.Events("/rooms/" + room + "/events")
+		rooms.Publish(room, wsOut{Text: "now"})
+		if got := ev.Next(); got.Data != `{"text":"now"}` {
+			t.Fatalf("round %d: the first event is %+v", i, got)
+		}
+		ev.Close()
 	}
 }

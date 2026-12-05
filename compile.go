@@ -38,7 +38,7 @@ const (
 	secNone secKind = 255 // a field with no source tag
 )
 
-var secNames = [...]string{"path", "query", "header", "cookie", "body", "body"}
+var secNames = [...]string{"path", "query", "header", "cookie", "form", "form"}
 
 // textField is one text value of an Input (a field tagged path, query, header or cookie) or one
 // member of a Form.

@@ -39,6 +39,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/internal/clock"
+	"github.com/nevindra/bites/internal/clockhook"
 	"github.com/nevindra/bites/internal/memconn"
 	"github.com/nevindra/bites/internal/servehook"
 	"github.com/nevindra/bites/internal/testcodec"
@@ -65,8 +66,37 @@ func (c *Clock) AfterFunc(d time.Duration, f func()) bites.Timer { return c.f.Af
 
 // Advance moves the clock forward by d and runs every function that falls due, earliest first,
 // each with Now reading its own time, before it returns. A function may set new timers, which also
-// run if they fall due within d.
+// run if they fall due within d. A job of bites.Every or bites.Cron runs on a goroutine of its own,
+// started by its timer, so it may still be running when Advance returns: call Settle to wait for it.
 func (c *Clock) Advance(d time.Duration) { c.f.Advance(d) }
+
+// Settle waits until every run of a bites.Every or bites.Cron job that a timer of this clock
+// started has returned, so a test reads what the job did without sleeping:
+//
+//	clk.Advance(time.Hour) // the hourly sweep is due
+//	clk.Settle()           // and has finished
+//
+// A run that has not returned after five real seconds (or the wait WaitEnv sets) is a
+// panic naming how many are still going: a job that waits on the test, as one that blocks to test an
+// overlap, is not settled, so do not call Settle while one does.
+func (c *Clock) Settle() {
+	d, err := waitFromEnv()
+	if err != nil {
+		panic("bitetest: Clock.Settle: " + err.Error())
+	}
+	if n := c.f.Settle(d); n > 0 {
+		panic(fmt.Sprintf("bitetest: Clock.Settle: %d job run(s) started by this clock's timers are still going after %s: a job that waits on the test does not settle", n, d))
+	}
+}
+
+func init() {
+	clockhook.Hold = func(clk any) func() {
+		if c, ok := clk.(*Clock); ok && c.f != nil {
+			return c.f.Hold()
+		}
+		return nil
+	}
+}
 
 // Pending is the number of functions waiting to run: a test reads it to know that the code under
 // test has set the timer it is about to expire, without sleeping.

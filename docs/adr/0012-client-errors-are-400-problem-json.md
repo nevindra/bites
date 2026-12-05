@@ -2,7 +2,7 @@
 
 **Every error the framework answers, and every error a handler returns, is problem+json, without exception.** bites serves no HTML page ([ADR 0078](0078-a-page-for-a-browser-is-a-page-and-a-form-it-shows-again-is-a-submitted-body.md)), so no answer needs a body a browser would show.
 
-When a request does not fit the route's input, the answer is `400 Bad Request`, `Content-Type: application/problem+json`, listing its errors, each with its location in wire names (`path.id`, `query.page_size`, `body.items[2].qty`) and a message that names what was expected. Decoding does not stop at the first error ([ADR 0015](0015-json-is-our-own-codec-on-jsontext.md)); a syntax error in a JSON body is the one that ends it.
+When a request does not fit the route's input, the answer is `400 Bad Request`, `Content-Type: application/problem+json`, listing its errors, each with its location in wire names (`path.id`, `query.page_size`, `body.items[2].qty`, and `form.cover` for a member of a `Form`, revised 2026-12-05 with [ADR 0044](0044-the-body-type-decides-how-a-body-is-read.md)) and a message that names what was expected. Decoding does not stop at the first error ([ADR 0015](0015-json-is-our-own-codec-on-jsontext.md)); a syntax error in a JSON body is the one that ends it.
 
 **Bounds.** At most 20 errors are listed, with `"truncated": true` when there were more, so a body of a million bad items cannot become a million-line answer. A message never echoes more than 64 bytes of the client's value, so an error answer cannot be used to reflect content.
 

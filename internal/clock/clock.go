@@ -46,6 +46,10 @@ func (real) AfterFunc(d time.Duration, f func()) Timer { return time.AfterFunc(d
 type Fake struct {
 	adv sync.Mutex // serialises Advance so timers fire in order
 
+	runs    sync.Mutex
+	going   int           // job runs a timer started that have not ended (Hold)
+	settled chan struct{} // closed and replaced each time going reaches zero
+
 	mu     sync.Mutex
 	now    time.Time
 	seq    uint64
@@ -53,7 +57,48 @@ type Fake struct {
 }
 
 // NewFake returns a fake clock reading start.
-func NewFake(start time.Time) *Fake { return &Fake{now: start} }
+func NewFake(start time.Time) *Fake { return &Fake{now: start, settled: make(chan struct{})} }
+
+// Hold marks one job run a timer of this clock started, and returns the function that marks it
+// ended; calling that function more than once counts once.
+func (f *Fake) Hold() func() {
+	f.runs.Lock()
+	f.going++
+	f.runs.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			f.runs.Lock()
+			f.going--
+			if f.going == 0 {
+				close(f.settled)
+				f.settled = make(chan struct{})
+			}
+			f.runs.Unlock()
+		})
+	}
+}
+
+// Settle waits until no run that Hold marked is going, at most d, and reports how many still are.
+func (f *Fake) Settle(d time.Duration) int {
+	deadline := time.Now().Add(d)
+	for {
+		f.runs.Lock()
+		n, ch := f.going, f.settled
+		f.runs.Unlock()
+		if n == 0 {
+			return 0
+		}
+		left := time.Until(deadline)
+		if left <= 0 {
+			return n
+		}
+		select {
+		case <-ch:
+		case <-time.After(left):
+		}
+	}
+}
 
 // Now is the fake time.
 func (f *Fake) Now() time.Time {

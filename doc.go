@@ -85,12 +85,29 @@
 //
 // A tag key that is not one of those is refused with the one to write instead, so a habit from
 // another framework (json on an Input field, binding:"required") stops at Registration. The rules
-// are tags in the words of go-playground/validator: validate:"min=1,max=200" (length, value or item
-// count), oneof=a b, email, unique, dive, multipleof, pattern:"^[a-z]+$" (a regular expression),
-// default:"50" (the value of an absent field) and example:"..." (what the API document shows). A
-// rule across fields is the Input's Validate() error method on the pointer receiver, which returns
-// bites.InvalidAt("query.until", "must not be before query.since") to name the field. MaxBody,
-// MaxParts and the other route options bound what a client may send.
+// are tags in the words of go-playground/validator, comma-separated in validate:"...", checked
+// where the field decodes and stated in the API document:
+//
+//   - min=, max=, len=: a string's length in characters (not bytes), a slice's or map's count of
+//     items, or a number's value, inclusive: validate:"min=1,max=200".
+//   - gt=, lt=: a number's exclusive bounds; multipleof=: a number's step.
+//   - oneof=a b c: the values allowed, space-separated, for a string or a number.
+//   - email, url, uri, uuid, hostname, ipv4, ipv6, ip, date, datetime: a string's format.
+//   - unique: a slice's items are distinct. dive: the rules after it apply to each item of a slice
+//     or map, as validate:"max=10,dive,min=1,max=32".
+//   - readonly: a member of a Body the server sends and a client may not.
+//   - accept=image/png image/jpeg, maxsize=5MiB, width=64-4096, height=64-4096: a FormFile's type
+//     read from its content, its size and an image's pixel bounds.
+//
+// Beside validate, pattern:"^[a-z]+$" is a regular expression a string must match (the subset that
+// Go and a browser agree on), default:"50" the value of an absent field, and example:"..." what the
+// API document shows. A plain field is required and an Opt[T] may be absent, so required and
+// omitempty are not words; gte and lte are min and max, eq is oneof, alpha and its kin are a
+// pattern, and a word that is not a rule is refused naming the nearest one. A rule across fields
+// (eqfield, required_if) is the Input's Validate() error method on the pointer receiver, which
+// returns bites.Invalid(&in.Body.End, "must be after the start") or bites.InvalidAt("query.until",
+// "must not be before query.since") to name the field. MaxBody, MaxParts and the other route
+// options bound what a client may send.
 //
 // # What a route returns
 //

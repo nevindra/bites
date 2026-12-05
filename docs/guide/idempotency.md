@@ -2,7 +2,7 @@
 
 **Answer a write that a client sends again, after a timeout or a redelivery, with the answer of the first one, so a payment is made once.**
 
-**Reference:** [Idempotency](../reference/idempotency.md) · **Design:** [Middleware and Providers](../design/middleware-and-providers.md)
+**Reference:** [Idempotency](../reference/idempotency.md), [`pgidempotency`](../reference/pgidempotency.md), [`redisidempotency`](../reference/redisidempotency.md) · **Design:** [Middleware and Providers](../design/middleware-and-providers.md)
 
 A client that times out on a `POST` does not know whether the server did the work. It sends the request again with the same `Idempotency-Key`, a value it made up (a UUID) and keeps for every attempt at that one request. The middleware of the package `bites/idempotency` claims the key before the handler runs, keeps the answer of a request that did its work, and answers the retry with it ([ADR 0090](../adr/0090-a-write-sent-again-with-the-same-idempotency-key-is-answered-with-the-first-answer.md)).
 
@@ -78,7 +78,26 @@ The in-memory store holds `MaxKeys` keys (10,000) and `MaxBytes` bytes (16 MiB) 
 
 ## Two instances
 
-**The in-memory store is per instance.** Behind a balancer, a retry that lands on another instance runs the handler again. Give `Store` an `idempotency.Store` that all instances share: three methods that `Claim` a key atomically with a token, `Complete` it with the answer and `Release` the claim that holds the token, each reading the time from `bites.Now(ctx)`, held to its promises by [`bitetest.TestIdempotencyStore`](../reference/bitetest.md#bitetesttestidempotencystore) ([testing a store you wrote](./testing.md#testing-a-store-you-wrote)). A Redis or Postgres store is a module when an application asks.
+**The in-memory store is per instance.** Behind a balancer, a retry that lands on another instance runs the handler again. Give `Store` a store all instances share: [`pgidempotency`](../reference/pgidempotency.md) keeps the keys in the Postgres you have, [`redisidempotency`](../reference/redisidempotency.md) in Redis or Valkey ([ADR 0118](../adr/0118-an-idempotency-store-shared-by-instances-is-a-module-for-postgres-and-one-for-redis-held-to-the-idempotency-spec.md)). Each claims a key in one atomic step across instances, so the handler runs once for the application, and a retry on the other instance gets the 409 or the replay.
+
+```go
+pool := pg.Open(url, pg.Options{})
+store := pgidempotency.New(pool)
+app.Manage(pool, store) // the pool makes the table at start; the Store checks it and deletes ended rows
+pay := idempotency.New(idempotency.Options{Required: true, Store: store})
+app.Public().Post("/accounts/{account}/charges", charge, bites.Use(pay))
+```
+
+```go
+client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+store := redisidempotency.New(client)
+app.Manage(store) // Check pings the server, and warns when it may evict a key
+pay := idempotency.New(idempotency.Options{Required: true, Store: store})
+```
+
+`MaxKeys` and `MaxBytes` bound the in-memory store only and are refused beside a `Store`. A shared store drops nothing to make room and has no bound on keys of its own, so a client that sends a new key on every request writes a row or a key each: put a [rate limiter](./security.md#limiting-requests) in front. The Postgres table is logged, so a crash or a failover keeps every claim. A Redis must not evict a claim: give it `maxmemory-policy noeviction` (with a `maxmemory`, a full server then answers every request with a key 503 and `Retry-After`), and know that a Redis without persistence loses its claims when it restarts.
+
+A store of your own is three methods that `Claim` a key atomically with a token, `Complete` it with the answer and `Release` the claim that holds the token, each reading the time from `bites.Now(ctx)`, held to its promises by [`bitetest.TestIdempotencyStore`](../reference/bitetest.md#bitetesttestidempotencystore) ([testing a store you wrote](./testing.md#testing-a-store-you-wrote)).
 
 ## Testing a handler behind it
 

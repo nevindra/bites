@@ -159,8 +159,8 @@ func TestAnInvoiceCanBeUploadedAndDownloadedAgain(t *testing.T) {
 func TestAnInvoiceThatIsNotAPDFOrIsTooBigIsRefused(t *testing.T) {
 	c := newClient(t)
 	newOrder(t, c)
-	c.PostForm("/orders/1/invoice", bitetest.Form{"invoice": bitetest.File("inv.pdf", []byte("just text"))}).ExpectInvalid("body.invoice")
-	c.PostForm("/orders/1/invoice", bitetest.Form{"other": bitetest.File("x.txt", []byte("x"))}).ExpectInvalid("body.invoice")
+	c.PostForm("/orders/1/invoice", bitetest.Form{"invoice": bitetest.File("inv.pdf", []byte("just text"))}).ExpectInvalid("form.invoice")
+	c.PostForm("/orders/1/invoice", bitetest.Form{"other": bitetest.File("x.txt", []byte("x"))}).ExpectInvalid("form.invoice")
 
 	big := append([]byte("%PDF-1.4 "), make([]byte, 6<<20)...)
 	c.PostForm("/orders/1/invoice", bitetest.Form{"invoice": bitetest.File("inv.pdf", big)}).Expect(413)

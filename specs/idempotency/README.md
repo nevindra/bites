@@ -2,11 +2,13 @@
 
 **Idempotency.tla models the requests that carry one `Idempotency-Key`, the entry the in-memory store keeps for it, the token each claim is taken with, the time that ends an entry and the pressure that drops one, so that a write sent again is answered with the first answer and the handler's work is done once ([ADR 0090](../../docs/adr/0090-a-write-sent-again-with-the-same-idempotency-key-is-answered-with-the-first-answer.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: e0aa12a (2026-12-03)
+Last verified against the code: 60e3163 (2026-12-05)
+
+Read again for the stores shared by instances, `modules/pgidempotency` and `modules/redisidempotency` ([ADR 0118](../../docs/adr/0118-an-idempotency-store-shared-by-instances-is-a-module-for-postgres-and-one-for-redis-held-to-the-idempotency-spec.md)): each `Claim` is one atomic step on the key (an `INSERT ... ON CONFLICT DO UPDATE ... WHERE expires <= now`, then a `SELECT` of the live row when the key is held; one Lua script), `Complete` replaces whatever the key holds, and `Release` removes only a claim holding the caller's token, which are the steps `Claim`, `Finish` and `Expire` as modelled; no store drops an entry to make room, so `Evict` is not theirs. The model is unchanged: the middleware keeps nothing of a key between its steps, so the requests of one key on two instances meeting one shared entry are the model's requests meeting one entry, and the conformance now plays the runs on two instances sharing each store.
 
 Read again for the change that moved the middleware to `bites/idempotency`, gave the store request and result structs with the clock from `bites.Now(ctx)`, and gave each claim a token that `Release` names: the token is modelled (`ReleaseChecksToken`), and the rest of the model was read against the new files and found unchanged.
 
-Sources: `idempotency/idempotency.go` (middleware.Serve, middleware.duplicate, middleware.answerOf, middleware.noteEvictions, newToken), `idempotency/memory.go` (memory.Claim, memory.Complete, memory.Release, memory.makeRoom, memory.sweepClaims)
+Sources: `idempotency/idempotency.go` (middleware.Serve, middleware.duplicate, middleware.answerOf, middleware.noteEvictions, newToken), `idempotency/memory.go` (memory.Claim, memory.Complete, memory.Release, memory.makeRoom, memory.sweepClaims), `modules/pgidempotency/pgidempotency.go` (Store.Claim, Store.Complete, Store.Release), `modules/redisidempotency/redisidempotency.go` (Store.Claim, Store.Complete, Store.Release)
 
 ## What it models
 
@@ -40,10 +42,13 @@ Properties (ADR 0090):
 - A store whose `Claim` or `Complete` errors (a 500 that runs nothing, or a log line that a retry may run again); `ErrStoreFull` (a 503 that runs nothing).
 - Answer bytes and the byte bound (an answer over `MaxAnswer` is kept as `TooLarge` by `middleware.answerOf`, and one larger than the whole store by `memory.Complete`: both are the step `large`); the order `makeRoom` drops answers in (any may go).
 - The replay's headers, `Idempotent-Replayed`, the access-log attribute, the `noteEvictions` log line; `Required` and the key's syntax (refused before the store); unclaimed methods.
-- Two instances behind a balancer: each has its own store, so each is this model.
+- Two instances behind a balancer with the in-memory store: each has its own store, so each is this model. With a shared store they are this model with the instances not told apart, which the conformance plays on two instances.
+- Clocks that differ between instances sharing a store: a claim taken on one ends earlier or later on another by the skew, as `InFlight` shorter or longer.
+- A shared store that loses an entry on its own: a Redis that evicts under memory pressure (any `maxmemory-policy` but `noeviction`, since every key has a TTL), restarts without persistence or fails over to a replica that had not received a claim. A lost claim is the step `EvictSparesClaims` forbids; `redisidempotency`'s `Check` warns of an evicting policy, and the Postgres table is logged so a crash or a failover keeps it.
+- A shared store that is full (Postgres out of disk, Redis over `maxmemory` with `noeviction`): `ErrStoreFull`, a 503 that runs nothing.
 - A client that goes away: the handler runs on and the answer is kept (`Complete` runs on `context.WithoutCancel`), the step `ok`.
 
-A store in another module is held by the interface, not this spec. None exists yet (item 1 of [`roadmap.md`](../../docs/roadmap.md)); a Redis or Postgres `idempotency.Store` must keep the contract in the doc comment of `idempotency.Store`, checked by `bitetest.TestIdempotencyStore` (ADR 0086), which these steps assume: `Claim` is atomic per key, an entry past its time no longer exists, `Complete` keeps the answer whether or not the claim is still the caller's, `Release` removes the claim that holds the caller's token and nothing else. A store that breaks one (`ClaimAtomic`, `CompleteAlways`, `ReleaseKeepsAnswers`, `ReleaseChecksToken` FALSE) is a plant. A shared store gets a spec of its own when written (ADR 0096).
+A store written outside this repository is held by the interface: it must keep the contract in the doc comment of `idempotency.Store`, checked by `bitetest.TestIdempotencyStore` (ADR 0086), which these steps assume: `Claim` is atomic per key, an entry past its time no longer exists, `Complete` keeps the answer whether or not the claim is still the caller's, `Release` removes the claim that holds the caller's token and nothing else. A store that breaks one (`ClaimAtomic`, `CompleteAlways`, `ReleaseKeepsAnswers`, `ReleaseChecksToken` FALSE) is a plant. The two shared stores of this repository, `pgidempotency` and `redisidempotency`, are held to this spec by the conformance below and by a mutation for each of those four plants.
 
 ## Configurations
 
@@ -59,7 +64,7 @@ The race the lapse leaves is now exactly one: a handler that runs longer than `I
 
 ## Calibration
 
-`go run ./cmd/mutate idempotency` runs the eight mutations of `mutations.json`; each makes its test fail.
+`go run ./cmd/mutate idempotency` runs the sixteen mutations of `mutations.json`, eight in the middleware and the in-memory store and four in each shared store; each makes its test fail.
 
 | Plant FALSE | Breaks | Run | Mutation test |
 |---|---|---|---|
@@ -84,11 +89,20 @@ Recorded per step: whether a handler was entered and has returned (`pc`), the an
 
 With each mutation back in, conformance fails on all but `ClaimAtomic`, which cannot be held from outside: lookup and write sit in one locked section of `memory.Claim`, so the planted `Look` is played as the `Claim` and `Write` is no step. `TestRequestsSentTogetherWithTheSameKeyRunTheHandlerOnce` (eight requests with one key, ten times: one handler entered, the rest 409) and `bitetest.TestIdempotencyStore` (eight callers, sixty rounds) cover it; its mutation opens a five-millisecond gap between lookup and write and both fail. With `ReleaseChecksToken`'s mutation in, the planted run of `Lapse.cfg` fails conformance: request 3 runs where the model says it is a 409.
 
+The shared stores are played by `shared_test.go` on two instances of the app, each with its own `idempotency.New` over one store, request `n` sent to instance `n % 2` on one `bitetest.Clock`; the configurations with `Evicts` are left out, since a shared store drops nothing to make room. `pgidempotency` runs on a schema of its own (`pgtest.Open`, skipped without `BITES_PG_URL`), `redisidempotency` under a prefix of its own (skipped without `BITES_REDIS_URL`).
+
+- `TestThePostgresStoreFollowsEveryRunTheModelGivesForAPlantedBug` and `TestTheRedisStoreFollowsEveryRunTheModelGivesForAPlantedBug`: the planted run of each plant of `Idempotency.cfg` and `Lapse.cfg`.
+- `TestTheSharedStoresDoWhatTheAcceptedRaceSaysTheyDo`: `LapseRunsTwice.cfg` against `Lapse.cfg`, on each store.
+- `TestTheSharedStoresFollowTheModelInSeededRandomOrders`: 20 seeded orders of up to 14 steps of `Idempotency.cfg` and `Lapse.cfg`, on each store.
+
+Each store's mutations: `ClaimAtomic` takes out the guard that a claim replaces only an ended entry (the `WHERE t.expires <= $5` of the `INSERT`, the liveness test of the claim script), so every caller is `Claimed`, which `TestTheStoreKeepsTheContractOfEveryIdempotencyStore` in the module fails (the suite's eight callers, and every subtest that expects `Running`); a claim through HTTP cannot be split, as for the memory store. `CompleteAlways` keeps an answer only over a claim (an `UPDATE ... WHERE token IS NOT NULL`, a script that returns when the key is not a claim), `ReleaseKeepsAnswers` lets `Release` remove an answer, `ReleaseChecksToken` lets it remove any claim; each fails the planted run of `Lapse.cfg` in the store's conformance test, at its last observation.
+
 ## How to run it
 
 ```sh
 npm ci --prefix specs                                     # once: the pinned model checker
 cd specs && go test -run Configuration .                  # the model, its plants and calibration
-cd specs && go test ./idempotency                         # conformance of the code to the model
-cd specs && go run ./cmd/mutate idempotency               # each mutation must fail its test
+cd specs && go test ./idempotency                         # conformance of the code to the model, the shared stores skipped
+cd specs && BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres BITES_REDIS_URL=redis://127.0.0.1:56379 go test ./idempotency   # and on each shared store
+cd specs && BITES_PG_URL=... BITES_REDIS_URL=... go run ./cmd/mutate idempotency   # each mutation must fail its test (both variables, or a store's mutation is a skip and fails)
 ```

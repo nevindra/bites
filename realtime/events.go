@@ -31,7 +31,9 @@ import (
 // Warn is logged, so a client never loses messages in silence and its EventSource reconnects. A
 // comment goes out every Limits.HeartbeatInterval (the interval a Socket is pinged at), so a proxy
 // does not close an idle stream. A broker that ends the key's subscription for good ends the
-// stream too, with a comment. A message published before the stream opened is not sent.
+// stream too, with a comment. A message published before the stream opened is not sent; the head
+// of the answer goes out with the comment "open", so a client that has read the head (bitetest's
+// Client.Events returns then) gets every message published after.
 //
 // It returns an error, and no stream, for an empty key, for one the broker does not carry, and on
 // a Topics NewTopics did not make: the handler returns it as its answer.

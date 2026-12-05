@@ -410,7 +410,7 @@ func TestEveryMistakeInAnInputIsRefusedAtRegistrationWithTheMessageWrittenForIt(
 		{"a map in Cookie", func(a *bites.App) { here(); a.Public().Get("/x", ok[MapCookie]) },
 			"GET /x: MapCookie.Filter is a map, which only a query value reads, as ?filter[key]=value; a cookie holds one value for each name, so give each key its own field", false},
 		{"a map in a Form", func(a *bites.App) { here(); a.Public().Post("/x", ok[MapForm]) },
-			"POST /x: MapForm.Form.Filter is a map, which only a query value reads, as ?filter[key]=value; a body holds one value for each name, so give each key its own field", false},
+			"POST /x: MapForm.Form.Filter is a map, which only a query value reads, as ?filter[key]=value; a form holds one value for each name, so give each key its own field", false},
 		{"a map of Opt in Query", func(a *bites.App) { here(); a.Public().Get("/x", ok[MapOfOpt]) },
 			"GET /x: MapOfOpt.Filter: a map value cannot be Opt[int], absence means nothing there", false},
 		{"a map of lists in Query", func(a *bites.App) { here(); a.Public().Get("/x", ok[MapOfList]) },

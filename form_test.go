@@ -70,20 +70,20 @@ func TestAFormFieldThatIsWrongIsA400NamingBodyDotTheField(t *testing.T) {
 	srv := start(t, formApp())
 	r := srv.Do(formReq("name=&page=x&age=0&tags=ok"))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
-		`{"location":"body.name","message":"must be at least 1 characters","rule":"length","min":1},`+
-		`{"location":"body.page","message":"expected an integer","rule":"type"},`+
-		`{"location":"body.age","message":"expected an integer of at least 1","rule":"range","min":1}]}`)
+		`{"location":"form.name","message":"must be at least 1 characters","rule":"length","min":1},`+
+		`{"location":"form.page","message":"expected an integer","rule":"type"},`+
+		`{"location":"form.age","message":"expected an integer of at least 1","rule":"range","min":1}]}`)
 	r = srv.Do(formReq("age=3"))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"body.name","message":"required","rule":"required"}]}`)
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"form.name","message":"required","rule":"required"}]}`)
 	r = srv.Do(formReq("name=a&age=3&age=4"))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"body.age","message":"sent more than once"}]}`)
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"form.age","message":"sent more than once"}]}`)
 }
 
 func TestAnEmptyFormBodyIsAFormWithNoFieldsSoRequiredFieldsAreMissing(t *testing.T) {
 	bites.NeedsRuleTags(t)
 	srv := start(t, formApp())
 	r := srv.Do(bitetest.Request{Method: "POST", Target: "/f"})
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"body.name","message":"required","rule":"required"},{"location":"body.age","message":"required","rule":"required"}]}`)
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"form.name","message":"required","rule":"required"},{"location":"form.age","message":"required","rule":"required"}]}`)
 }
 
 func TestAFormListElementThatIsWrongNamesItsIndex(t *testing.T) {
@@ -94,20 +94,20 @@ func TestAFormListElementThatIsWrongNamesItsIndex(t *testing.T) {
 		app.Public().Post("/f", func(_ context.Context, in in) (int, error) { return len(in.Form.N), nil })
 	})
 	r := srv.Do(formReq("n=1&n=x&n=3"))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"body.n[1]","message":"expected an integer","rule":"type"}]}`)
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"form.n[1]","message":"expected an integer","rule":"type"}]}`)
 }
 
 func TestAFormBodyWithAFieldTheTypeDoesNotHaveIsRefusedUnlessTheRouteAcceptsUnknownMembers(t *testing.T) {
 	bites.NeedsRuleTags(t)
 	r := start(t, formApp()).Do(formReq("name=a&age=1&extra=1&x%20y=2"))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"body.extra","message":"unknown field"},{"location":"body.x y","message":"unknown field"}]}`)
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"form.extra","message":"unknown field"},{"location":"form.x y","message":"unknown field"}]}`)
 	r = start(t, formApp(bites.AcceptUnknownMembers())).Do(formReq("name=a&age=1&extra=1"))
 	if r.Status != 200 {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 	long := strings.Repeat("k", 100)
 	r = start(t, formApp()).Do(formReq("name=a&age=1&" + long + "=1"))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"body.`+long[:64]+`","message":"unknown field"}]}`)
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"form.`+long[:64]+`","message":"unknown field"}]}`)
 }
 
 func TestAFormRouteGivenAnythingButAFormIsA415AndAJSONRouteGivenAFormIsA415(t *testing.T) {
@@ -142,11 +142,11 @@ func TestAFormValueWithABadPercentEscapeIsA400NamingTheField(t *testing.T) {
 	srv := start(t, formApp())
 	r := srv.Do(formReq("name=%zz&age=1&tags=%4"))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
-		`{"location":"body.name","message":"expected a valid percent-encoded value"},`+
-		`{"location":"body.tags","message":"expected a valid percent-encoded value"},`+
-		`{"location":"body.name","message":"required","rule":"required"}]}`)
+		`{"location":"form.name","message":"expected a valid percent-encoded value"},`+
+		`{"location":"form.tags","message":"expected a valid percent-encoded value"},`+
+		`{"location":"form.name","message":"required","rule":"required"}]}`)
 	r = srv.Do(formReq("name=a&age=1&%zz=1"))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"body","message":"expected a valid percent-encoded value"}]}`)
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"form","message":"expected a valid percent-encoded value"}]}`)
 }
 
 func TestAFormBodyOfAMillionAmpersandsIsA413AndCostsOneScan(t *testing.T) {

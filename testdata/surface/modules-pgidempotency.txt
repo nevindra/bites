@@ -1,0 +1,17 @@
+const DefaultSweepEvery
+const DefaultTable
+field Options.Log *slog.Logger
+field Options.SweepEvery time.Duration
+field Options.Table string
+func New(db pg.DB) *Store
+func NewWith(db pg.DB, o Options) *Store
+method Store.Check func(ctx context.Context) error
+method Store.Claim func(ctx context.Context, c idempotency.Claim) (idempotency.Entry, error)
+method Store.Complete func(ctx context.Context, c idempotency.Completion) error
+method Store.Migrations func() migrate.Set
+method Store.Name func() string
+method Store.Release func(ctx context.Context, key string, token idempotency.Token) error
+method Store.Run func(ctx context.Context) error
+method Store.Sweep func(ctx context.Context) (int, error)
+type Options struct
+type Store struct

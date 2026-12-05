@@ -23,6 +23,7 @@ Every exported name of `bites`, `bitetest` and `stdhttp`, one heading each, with
 | [bitetest](./bitetest.md) | `New`, `Client`, `Request`, `Response`, the WebSocket client `WS`, the fake `Clock`, the in-memory `Broker` and the conformance suites of the store interfaces |
 | [pgnotify](./pgnotify.md) | the module that carries a Topics and a SocketOwners between instances over Postgres `LISTEN`/`NOTIFY` |
 | [natsbroker](./natsbroker.md) | the module that carries a Topics and a SocketOwners between instances over core NATS, at most once, with a name as its subject under a prefix |
+| [redisbroker](./redisbroker.md) | the module that carries a Topics and a SocketOwners between instances over Redis or Valkey publish and subscribe, at most once, with a name as its channel under a prefix |
 | [pgsession](./pgsession.md) | the module that keeps sessions in Postgres as an `OwnerSessionStore`, revocable by owner |
 | [pgjobs](./pgjobs.md) | the module that keeps background jobs in Postgres: typed kinds enqueued in the caller's transaction, claimed under a lease, retried with back-off, unique and periodic across instances |
 | [pg](./pg.md) | the module that runs SQL written by hand: statements declared at package level and checked against the database by `Check`, rows read into structs by name, `Insert` and `Update` from the struct, `Tx`, constraint errors answered 409 or 422, keyset and offset pages (with a sort the client chooses from a list), seeds and factories, the statements observed and the slow ones logged, a pool with limits on, and `pgtest` |
@@ -31,6 +32,8 @@ Every exported name of `bites`, `bitetest` and `stdhttp`, one heading each, with
 | [pgratelimit](./pgratelimit.md) | the module that keeps the buckets of every `limit.Rate` in Postgres as a `limit.Store`, so a limit holds across instances |
 | [redissession](./redissession.md) | the module that keeps sessions in Redis or Valkey as an `OwnerSessionStore`, revocable by owner |
 | [redisratelimit](./redisratelimit.md) | the module that keeps the buckets of a `limit.Rate` in Redis or Valkey as a `limit.Store`, so a limit holds across instances |
+| [pgidempotency](./pgidempotency.md) | the module that keeps the claims and answers of `bites/idempotency` in a logged Postgres table as an `idempotency.Store`, shared by instances, with its table from `Migrations()` and a `Run` that deletes ended rows |
+| [redisidempotency](./redisidempotency.md) | the module that keeps the claims and answers of `bites/idempotency` in Redis or Valkey as an `idempotency.Store`, shared by instances, every call one Lua script |
 | [cache](./cache.md) | the module that keeps typed values with a lifetime, counters and atomic locks a holder can extend in a Store, with `Remember`, `StaleFor`, `Exclusive`, the memory store and the suite a Store is tested with |
 | [pgcache](./pgcache.md) | the module that keeps a Cache in Postgres as a `cache.Store`, with its table from `Migrations()` and a Component whose `Run` deletes expired rows |
 | [rediscache](./rediscache.md) | the module that keeps a Cache in Redis or Valkey as a `cache.Store`, every change one Lua script |
@@ -236,6 +239,7 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [`bitetest.Clock.Now`](./bitetest.md#bitetestclocknow)
 - [`bitetest.Clock.AfterFunc`](./bitetest.md#bitetestclockafterfunc)
 - [`bitetest.Clock.Advance`](./bitetest.md#bitetestclockadvance)
+- [`bitetest.Clock.Settle`](./bitetest.md#bitetestclocksettle)
 - [`bitetest.Clock.Pending`](./bitetest.md#bitetestclockpending)
 - [`bitetest.Clock.Next`](./bitetest.md#bitetestclocknext)
 - [Testing across instances](./bitetest.md#testing-across-instances)
@@ -809,6 +813,20 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [`pgcache.Store.Check`](./pgcache.md#pgcachestorecheck)
 - [`pgcache.Store.Sweep`](./pgcache.md#pgcachestoresweep)
 - [`pgcache.Store.Run`](./pgcache.md#pgcachestorerun)
+- [`pgidempotency.New`](./pgidempotency.md#pgidempotencynew)
+- [`pgidempotency.NewWith`](./pgidempotency.md#pgidempotencynewwith)
+- [`pgidempotency.Options`](./pgidempotency.md#pgidempotencyoptions)
+- [`pgidempotency.DefaultTable`](./pgidempotency.md#pgidempotencydefaulttable)
+- [`pgidempotency.DefaultSweepEvery`](./pgidempotency.md#pgidempotencydefaultsweepevery)
+- [`pgidempotency.Store`](./pgidempotency.md#pgidempotencystore)
+- [`pgidempotency.Store.Claim`](./pgidempotency.md#pgidempotencystoreclaim)
+- [`pgidempotency.Store.Complete`](./pgidempotency.md#pgidempotencystorecomplete)
+- [`pgidempotency.Store.Release`](./pgidempotency.md#pgidempotencystorerelease)
+- [`pgidempotency.Store.Migrations`](./pgidempotency.md#pgidempotencystoremigrations)
+- [`pgidempotency.Store.Name`](./pgidempotency.md#pgidempotencystorename)
+- [`pgidempotency.Store.Check`](./pgidempotency.md#pgidempotencystorecheck)
+- [`pgidempotency.Store.Sweep`](./pgidempotency.md#pgidempotencystoresweep)
+- [`pgidempotency.Store.Run`](./pgidempotency.md#pgidempotencystorerun)
 - [`pgjobs.New`](./pgjobs.md#pgjobsnew)
 - [`pgjobs.Options`](./pgjobs.md#pgjobsoptions)
 - [`pgjobs.Notifier`](./pgjobs.md#pgjobsnotifier)
@@ -978,10 +996,32 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [`realtime.PayloadError.Error`](./realtime.md#realtimepayloaderrorerror)
 - [`realtime.ErrBrokerDown`](./realtime.md#realtimeerrbrokerdown)
 - [`realtime.ErrBrokerClosed`](./realtime.md#realtimeerrbrokerclosed)
+- [`redisbroker.New`](./redisbroker.md#redisbrokernew)
+- [`redisbroker.NewWith`](./redisbroker.md#redisbrokernewwith)
+- [`redisbroker.Options`](./redisbroker.md#redisbrokeroptions)
+- [`redisbroker.DefaultMaxPayload`](./redisbroker.md#redisbrokerdefaultmaxpayload)
+- [`redisbroker.Broker`](./redisbroker.md#redisbrokerbroker)
+- [`redisbroker.Broker.Run`](./redisbroker.md#redisbrokerbrokerrun)
+- [`redisbroker.Broker.Close`](./redisbroker.md#redisbrokerbrokerclose)
+- [`redisbroker.Broker.Ready`](./redisbroker.md#redisbrokerbrokerready)
+- [`redisbroker.Broker.Publish`](./redisbroker.md#redisbrokerbrokerpublish)
+- [`redisbroker.Broker.Subscribe`](./redisbroker.md#redisbrokerbrokersubscribe)
+- [`redisbroker.Broker.Accepts`](./redisbroker.md#redisbrokerbrokeraccepts)
+- [`redisbroker.ErrClosed`](./redisbroker.md#redisbrokererrclosed)
 - [`rediscache.New`](./rediscache.md#rediscachenew)
 - [`rediscache.Store`](./rediscache.md#rediscachestore)
 - [`rediscache.Store.Name`](./rediscache.md#rediscachestorename)
 - [`rediscache.Store.Check`](./rediscache.md#rediscachestorecheck)
+- [`redisidempotency.New`](./redisidempotency.md#redisidempotencynew)
+- [`redisidempotency.NewWith`](./redisidempotency.md#redisidempotencynewwith)
+- [`redisidempotency.Options`](./redisidempotency.md#redisidempotencyoptions)
+- [`redisidempotency.DefaultPrefix`](./redisidempotency.md#redisidempotencydefaultprefix)
+- [`redisidempotency.Store`](./redisidempotency.md#redisidempotencystore)
+- [`redisidempotency.Store.Claim`](./redisidempotency.md#redisidempotencystoreclaim)
+- [`redisidempotency.Store.Complete`](./redisidempotency.md#redisidempotencystorecomplete)
+- [`redisidempotency.Store.Release`](./redisidempotency.md#redisidempotencystorerelease)
+- [`redisidempotency.Store.Name`](./redisidempotency.md#redisidempotencystorename)
+- [`redisidempotency.Store.Check`](./redisidempotency.md#redisidempotencystorecheck)
 - [`redisratelimit.New`](./redisratelimit.md#redisratelimitnew)
 - [`redisratelimit.NewWith`](./redisratelimit.md#redisratelimitnewwith)
 - [`redisratelimit.Options`](./redisratelimit.md#redisratelimitoptions)

@@ -20,6 +20,7 @@ import (
 	"[[.Core]]/limit"
 	"[[.Core]]/modules/auth"
 	"[[.Core]]/modules/pg"
+	"[[.Core]]/modules/pgsession"
 )
 
 // User is the signed-in user as handlers and clients see it: never the password hash.
@@ -82,6 +83,7 @@ type Auth struct {
 	db          pg.DB
 	accounts    *auth.Accounts[Account]
 	sessions    *bites.Sessions[Login]
+	store       *pgsession.Store // the sessions' store, bound to a transaction with On
 	signer      *bites.Signer
 	perAccount  *limit.Rate // reset and verification requests per account; the sign-in has its own, inside accounts
 	limits      limit.Store
@@ -106,6 +108,7 @@ func newAuth(app *bites.App, d Deps) *Auth {
 			PerEmail: limit.NewRate(limit.RateOptions{Name: "sign-in-email", Limit: 5, Period: time.Minute, Store: d.Limits}),
 		}),
 		sessions:   newSessions(app, d),
+		store:      d.Sessions,
 		signer:     bites.NewSigner(d.SignKey),
 		perAccount: limit.NewRate(limit.RateOptions{Name: "auth-account", Limit: 5, Period: time.Minute, Store: d.Limits}),
 		limits:     d.Limits,
@@ -389,19 +392,15 @@ func (a *Auth) ConfirmReset(ctx context.Context, in ConfirmReset) (bites.NoConte
 		if _, err := setPassword.Exec(ctx, tx, acct.ID, hash); err != nil {
 			return err
 		}
-		_, err = revokeTokensOf.Exec(ctx, tx, acct.ID)
+		if _, err := revokeTokensOf.Exec(ctx, tx, acct.ID); err != nil {
+			return err
+		}
+		// Every session ends, one opened by whoever knew the old password included, in the same
+		// transaction as the new password: both happen, or neither does.
+		_, err = a.store.On(tx).DeleteOwner(ctx, owner(acct.ID), "")
 		return err
 	})
-	if err != nil {
-		return bites.NoContent{}, err
-	}
-	// Every session ends, one opened by whoever knew the old password included. This runs after the
-	// commit: if it fails the answer is a 500 and the password is changed, so the user signs in
-	// with the new one and signs out everywhere.
-	if _, err := a.sessions.RevokeOwner(ctx, owner(in.User)); err != nil {
-		return bites.NoContent{}, err
-	}
-	return bites.NoContent{}, nil
+	return bites.NoContent{}, err
 }
 
 // queueVerification signs the link that verifies email for user and queues the job that delivers

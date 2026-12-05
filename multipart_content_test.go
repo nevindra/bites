@@ -101,21 +101,21 @@ func TestAFileWhoseContentIsNotInAcceptIsA400NamingBodyCoverAndSayingWhatItIs(t 
 	srv := startMP(t, mpApp(nil), bites.Limits{})
 	// Declared as a PNG, a PDF by its bytes.
 	r := doRaw(t, srv, mpRequest("/mp", field("title", "x")+field("price", "1")+fileField("cover", "c.png", "image/png", "%PDF-1.7 hello")+closing()))
-	problemAt(t, r, 400, "body.cover", "the file must be image/png or image/jpeg, and its content is application/pdf")
+	problemAt(t, r, 400, "form.cover", "the file must be image/png or image/jpeg, and its content is application/pdf")
 	if strings.Contains(r.Text(), "required") {
 		t.Fatalf("a file refused for its content is not also missing: %s", r.Text())
 	}
 	// Declared as a GIF, a GIF by its bytes: not in this Accept.
 	r = doRaw(t, srv, mpRequest("/mp", field("title", "x")+field("price", "1")+fileField("cover", "c.gif", "image/gif", "GIF89a....")+closing()))
-	problemAt(t, r, 400, "body.cover", "the file must be image/png or image/jpeg, and its content is image/gif")
+	problemAt(t, r, 400, "form.cover", "the file must be image/png or image/jpeg, and its content is image/gif")
 	// Plain text, and bytes that match nothing and are not text.
 	r = doRaw(t, srv, mpRequest("/mp", field("title", "x")+field("price", "1")+fileField("cover", "c.png", "image/png", "<svg onload=alert(1)/>")+closing()))
-	problemAt(t, r, 400, "body.cover", "the file must be image/png or image/jpeg, and its content is text/plain")
+	problemAt(t, r, 400, "form.cover", "the file must be image/png or image/jpeg, and its content is text/plain")
 	r = doRaw(t, srv, mpRequest("/mp", field("title", "x")+field("price", "1")+fileField("cover", "c.png", "image/png", "\x00\x01\x02")+closing()))
-	problemAt(t, r, 400, "body.cover", "the file must be image/png or image/jpeg, and its content is application/octet-stream")
+	problemAt(t, r, 400, "form.cover", "the file must be image/png or image/jpeg, and its content is application/octet-stream")
 	// An empty file is no image.
 	r = doRaw(t, srv, mpRequest("/mp", field("title", "x")+field("price", "1")+fileField("cover", "c.png", "image/png", "")+closing()))
-	problemAt(t, r, 400, "body.cover", "the file must be image/png or image/jpeg, and its content is application/octet-stream")
+	problemAt(t, r, 400, "form.cover", "the file must be image/png or image/jpeg, and its content is application/octet-stream")
 }
 
 func TestAFilesDeclaredTypeAndNameAreNeverChecked(t *testing.T) {
@@ -151,7 +151,7 @@ func TestAnImageWildcardAcceptsEveryImageTypeTheSnifferKnowsAndNeitherSvgNorHtml
 	}
 	for _, data := range []string{"<svg xmlns='http://www.w3.org/2000/svg'/>", "<!doctype html><script>x</script>"} {
 		r := doRaw(t, srv, mpRequest("/img", fileField("f", "a.svg", "image/svg+xml", data)+closing()))
-		problemAt(t, r, 400, "body.f", "the file must be image/*, and its content is text/plain")
+		problemAt(t, r, 400, "form.f", "the file must be image/*, and its content is text/plain")
 	}
 }
 
@@ -185,7 +185,7 @@ func TestAnImageOutsideDimensionsIsA400NamingBodyPicAndSayingTheSizeItHas(t *tes
 			{100, 19, "the image is 19 pixels high, at least 20 are required"},
 		} {
 			r := post(picRequest("image/"+kind, encoded(t, kind, c.w, c.h)))
-			if !strings.HasPrefix(r, "400 ") || !strings.Contains(r, `"location":"body.pic","message":"`+c.msg+`"`) {
+			if !strings.HasPrefix(r, "400 ") || !strings.Contains(r, `"location":"form.pic","message":"`+c.msg+`"`) {
 				t.Errorf("%s %dx%d: %s", kind, c.w, c.h, r)
 			}
 		}

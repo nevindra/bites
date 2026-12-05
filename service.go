@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nevindra/bites/internal/clock"
+	"github.com/nevindra/bites/internal/clockhook"
 	"github.com/nevindra/bites/internal/reqctx"
 	"github.com/nevindra/bites/migrate"
 )
@@ -817,14 +818,18 @@ func Every(name string, interval time.Duration, fn func(ctx context.Context) err
 			// The first timer is armed before Start returns, so the interval counts from the start
 			// and a test that advances the clock right after Start cannot miss it. Each timer
 			// carries its generation, so a tick of a timer that was replaced is ignored.
-			tick := make(chan int64, 1)
+			// A tick carries the hold of a test clock (clockhook), so bitetest.Clock.Settle waits for
+			// the run it starts; a tick dropped or stale releases it at once.
+			tick := make(chan everyTick, 1)
 			var gen atomic.Int64
 			arm := func(d time.Duration) clock.Timer {
 				g := gen.Add(1)
 				return clk.AfterFunc(d, func() {
+					t := everyTick{gen: g, release: clockhook.Run(clk)}
 					select {
-					case tick <- g:
+					case tick <- t:
 					default:
+						t.release()
 					}
 				})
 			}
@@ -843,15 +848,34 @@ func Every(name string, interval time.Duration, fn func(ctx context.Context) err
 	}}
 }
 
-func runEvery(ctx context.Context, clk clock.Clock, name string, interval time.Duration, fn func(context.Context) error, atStart bool, tick <-chan int64, gen *atomic.Int64, arm func(time.Duration) clock.Timer, due time.Time, t clock.Timer) {
-	defer func() { t.Stop() }()
+// everyTick is one call of an Every's timer: its generation, and the release of the test clock's
+// hold on the run it starts.
+type everyTick struct {
+	gen     int64
+	release func()
+}
+
+func runEvery(ctx context.Context, clk clock.Clock, name string, interval time.Duration, fn func(context.Context) error, atStart bool, tick chan everyTick, gen *atomic.Int64, arm func(time.Duration) clock.Timer, due time.Time, t clock.Timer) {
+	release := func() {}
+	defer func() {
+		t.Stop()
+		release()
+		select {
+		case x := <-tick:
+			x.release()
+		default:
+		}
+	}()
 	for startRun := atStart; ; {
+		release()
+		release = func() {}
 		if !startRun {
 			select {
 			case <-ctx.Done():
 				return
-			case g := <-tick:
-				if g != gen.Load() {
+			case x := <-tick:
+				release = x.release
+				if x.gen != gen.Load() {
 					continue
 				}
 			}

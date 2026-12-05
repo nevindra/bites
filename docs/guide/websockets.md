@@ -307,6 +307,18 @@ app.Manage(broker)
 
 It delivers at most once, so the gap of the third point below is how an application learns it missed a message, and a `Publish` made while the connection is down returns `natsbroker.ErrNotConnected`, which is a [`realtime.ErrBrokerDown`](../reference/realtime.md#realtimeerrbrokerdown), and sends nothing, so the same "treat a failed publish as a log line" applies. A key with a space, a `*` or `>`, or an empty part between dots is refused, because NATS would read it as something else: encode a key that comes from data (hex, or `base64.RawURLEncoding`) before it is given to a `Topics`. Decision: [ADR 0094](../adr/0094-a-nats-broker-is-a-module-with-at-most-once-delivery-and-a-name-is-its-subject.md).
 
+**Where the instances share Redis or Valkey, the broker is the module [`redisbroker`](../reference/redisbroker.md)**, which takes the application's go-redis client, as the Redis cache and session stores do, and has the same lifecycle and suite:
+
+```go
+client := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr}) // the app's client; the broker never closes it
+broker := redisbroker.NewWith(client, redisbroker.Options{
+	Prefix: "myapp", // the channel of "room.7" is "myapp:room.7"; applications on one server use different prefixes
+})
+app.Manage(broker)
+```
+
+It delivers at most once, as NATS does, with the gap of the third point below when its subscription connection was lost; a `Publish` that cannot reach Redis wraps `realtime.ErrBrokerDown`. It carries any key that is text, a payload over `MaxPayload` (1 MiB) is a `*realtime.PayloadError`, and a `*redis.Ring` is refused at `NewWith`. go-redis sends a `PUBLISH` again when its reply was lost, which can deliver a message twice: give the client `MaxRetries: -1` when a duplicate matters. Decision: [ADR 0117](../adr/0117-a-redis-broker-is-a-module-over-publish-and-subscribe-with-one-pattern-subscription-an-instance.md).
+
 A broker is a Component with a `Run`, a `Ready` and a `Close`, so `Manage` is all the wiring it needs: it starts the connection before the app listens, fails `/readyz` while the connection is down and closes it after the drain. A `realtime.NewLocalBroker()` is a Component too, ready at once, so the same line serves a program of one instance.
 
 **A broker that is closed or loses its credential ends its subscriptions, and the family says so.** A connection that drops and returns is a gap (the third point below); a failure that will not mend, such as `Close` or a revoked credential, is reported once to the topic, which logs it at Error with the topic's name, closes its sockets with [`CloseInternalError`](../reference/websocket.md#closeinternalerror) and ends its event streams with a comment, so a client reconnects and the next socket subscribes again, instead of every socket silently hearing nothing. A `Publish` that fails because the broker is down wraps `realtime.ErrBrokerDown`, and one after `Close` wraps `realtime.ErrBrokerClosed`; a handler that returns either answers 503, and `errors.Is` tells them from a message that is too large (`*realtime.PayloadError`). `Ready` is also how a failed `Publish` is told to be the broker's being down: a `Topics` asks a broker that has `Ready` (or the older [`realtime.BrokerReadiness`](../reference/realtime.md#realtimebrokerreadiness) `Listening`), and `/readyz` follows the same word through `Manage`. A broker you write implements `Subscribe(name, realtime.Subscriber)` and is held to the contract by `bitetest.TestBroker`.

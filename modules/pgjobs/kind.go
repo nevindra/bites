@@ -240,6 +240,17 @@ type kind struct {
 // job whose instance died mid-run is run again), so handle must be idempotent: key what it writes
 // on job.ID or job.ScheduledAt.
 //
+// A write to this database keyed on job.ID (a unique column, ON CONFLICT DO NOTHING) happens once.
+// An effect outside it (a mail, a call to another service) cannot be made to happen once by the queue: an
+// instance that dies after the effect and before the job is marked done runs it again. Pass
+// job.ID.String() to the other service as its idempotency key when it takes one (most mail and
+// payment APIs do), which makes the second call a no-op there:
+//
+//	return mailer.Send(ctx, job.Args.Email, text, job.ID.String())
+//
+// Without such a key, a claim row written before the effect (INSERT ... ON CONFLICT DO NOTHING on
+// job.ID) narrows the window to a death between the claim and the effect, and does not close it.
+//
 // The arguments are encoded with encoding/json/v2 when enqueued and decoded into T for each
 // attempt; a job whose arguments do not decode fails at once with the decoding error.
 //

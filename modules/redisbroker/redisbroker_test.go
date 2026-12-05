@@ -1,0 +1,976 @@
+package redisbroker_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/modules/redisbroker"
+	"github.com/nevindra/bites/realtime"
+	"github.com/redis/go-redis/v9"
+)
+
+// redisURL is the Redis or Valkey the integration tests use. They are skipped without it, with a
+// message naming the variable, so a run with no server says what it left out.
+func redisURL(t testing.TB) string {
+	t.Helper()
+	u := os.Getenv("BITES_REDIS_URL")
+	if u == "" {
+		t.Skip("BITES_REDIS_URL names no Redis or Valkey, so this test that needs one is skipped; for example BITES_REDIS_URL=redis://127.0.0.1:56379/0")
+	}
+	return u
+}
+
+// newClient returns a client of the test server, or of addr when it is given (a proxy in front of
+// it), closed at the end of the test.
+func newClient(t testing.TB, addr string) *redis.Client {
+	t.Helper()
+	o, err := redis.ParseURL(redisURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if addr != "" {
+		o.Addr = addr
+	}
+	c := redis.NewClient(o)
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+// unreachable is a client of a port nothing listens on.
+func unreachable(t testing.TB) *redis.Client {
+	c := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1, DialTimeout: 200 * time.Millisecond})
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+// logBuf is a log destination safe for the goroutines of the tests.
+type logBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *logBuf) Write(p []byte) (int, error) { l.mu.Lock(); defer l.mu.Unlock(); return l.b.Write(p) }
+func (l *logBuf) String() string              { l.mu.Lock(); defer l.mu.Unlock(); return l.b.String() }
+func (l *logBuf) logger() *slog.Logger        { return slog.New(slog.NewTextHandler(l, nil)) }
+
+var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
+
+var seq atomic.Int32
+
+// prefixFor is a prefix of its own to the test, so tests that share a server do not hear each
+// other; the Brokers of one instance set pass the same one.
+func prefixFor(testing.TB) string { return fmt.Sprintf("t_rb_%d_%d", os.Getpid(), seq.Add(1)) }
+
+// newBroker returns a started Broker on client, with the short backoff the tests need, once its
+// subscription is confirmed.
+func newBroker(t testing.TB, client redis.UniversalClient, prefix string, o redisbroker.Options) *redisbroker.Broker {
+	t.Helper()
+	o.Prefix = prefix
+	if o.MinBackoff == 0 {
+		o.MinBackoff, o.MaxBackoff = 20*time.Millisecond, 100*time.Millisecond
+	}
+	if o.Log == nil {
+		o.Log = quiet
+	}
+	b := redisbroker.NewWith(client, o)
+	go b.Run(context.Background())
+	t.Cleanup(func() { b.Close() })
+	waitFor(t, "the broker to subscribe", b.Ready)
+	return b
+}
+
+func waitFor(t testing.TB, what string, cond func() bool) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		if cond() {
+			return
+		}
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// proxy is a TCP forwarder in front of Redis that a test can cut, to make a client lose its
+// connections without touching the server, and hold cut to keep it down.
+type proxy struct {
+	ln      net.Listener
+	target  string
+	mu      sync.Mutex
+	conns   []net.Conn
+	paused  bool
+	stalled atomic.Bool // bytes are read and dropped, and nothing is closed
+	// splitAt, when positive, makes the next read from the server be forwarded in two parts: its
+	// first splitAt bytes, then the rest after holdFor, so a reply is cut by a quiet period.
+	splitAt atomic.Int64
+	holdFor time.Duration
+}
+
+func newProxy(t *testing.T) *proxy {
+	t.Helper()
+	o, err := redis.ParseURL(redisURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &proxy{ln: ln, target: o.Addr}
+	t.Cleanup(func() { ln.Close(); p.cut(false) })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			p.mu.Lock()
+			if p.paused {
+				p.mu.Unlock()
+				c.Close()
+				continue
+			}
+			s, err := net.Dial("tcp", p.target)
+			if err != nil {
+				p.mu.Unlock()
+				c.Close()
+				continue
+			}
+			p.conns = append(p.conns, c, s)
+			p.mu.Unlock()
+			go p.pump(s, c, false)
+			go p.pump(c, s, true)
+		}
+	}()
+	return p
+}
+
+// pump copies src to dst until either closes, dropping what it reads while the proxy is stalled.
+func (p *proxy) pump(dst, src net.Conn, fromServer bool) {
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := src.Read(buf)
+		if at := int(p.splitAt.Load()); fromServer && at > 0 && n > at && !p.stalled.Load() {
+			p.splitAt.Store(0)
+			if _, werr := dst.Write(buf[:at]); werr != nil {
+				break
+			}
+			time.Sleep(p.holdFor)
+			if _, werr := dst.Write(buf[at:n]); werr != nil {
+				break
+			}
+			continue
+		}
+		if n > 0 && !p.stalled.Load() {
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				break
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	dst.Close()
+	src.Close()
+}
+
+func (p *proxy) addr() string { return p.ln.Addr().String() }
+
+// cut closes every connection through the proxy; hold also refuses new ones until resume.
+func (p *proxy) cut(hold bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.paused = hold
+	for _, c := range p.conns {
+		c.Close()
+	}
+	p.conns = nil
+}
+
+func (p *proxy) resume() { p.mu.Lock(); p.paused = false; p.mu.Unlock() }
+
+type line struct {
+	Text string `json:"text"`
+}
+
+// ---- no server needed
+
+func TestNewRefusesAClientOrAnOptionThatCannotWorkNamingTheLine(t *testing.T) {
+	ok := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
+	defer ok.Close()
+	var nilClient *redis.Client
+	ring := redis.NewRing(&redis.RingOptions{Addrs: map[string]string{"a": "127.0.0.1:1"}})
+	defer ring.Close()
+	for name, tc := range map[string]struct {
+		c    redis.UniversalClient
+		o    redisbroker.Options
+		want string
+	}{
+		"no client":        {nil, redisbroker.Options{}, `redisbroker.NewWith: client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: "localhost:6379"})`},
+		"a nil pointer":    {nilClient, redisbroker.Options{}, "client is nil"},
+		"a ring":           {ring, redisbroker.Options{}, "client is a *redis.Ring, which sends a PUBLISH to the shard of its channel and the pattern subscription to the shard of the pattern"},
+		"long prefix":      {ok, redisbroker.Options{Prefix: strings.Repeat("p", 65)}, "is 65 bytes, over 64"},
+		"colon prefix":     {ok, redisbroker.Options{Prefix: "myapp:rt"}, `Prefix "myapp:rt" has ":" at byte 5, which the Broker puts between the prefix and the name`},
+		"glob prefix":      {ok, redisbroker.Options{Prefix: "app*"}, `has '*' at byte 3, which the pattern subscription "app*:*" would read as a glob`},
+		"bracket prefix":   {ok, redisbroker.Options{Prefix: "a[b]"}, "would read as a glob"},
+		"backslash prefix": {ok, redisbroker.Options{Prefix: `a\b`}, "would read as a glob"},
+		"question prefix":  {ok, redisbroker.Options{Prefix: "a?"}, "would read as a glob"},
+		"space prefix":     {ok, redisbroker.Options{Prefix: "my app"}, "has a space or control character"},
+		"utf8 prefix":      {ok, redisbroker.Options{Prefix: "a\xff"}, "is not valid UTF-8"},
+		"negative payload": {ok, redisbroker.Options{MaxPayload: -1}, "MaxPayload is -1: give a positive number of bytes, or zero for 1048576"},
+		"huge payload":     {ok, redisbroker.Options{MaxPayload: 512<<20 + 1}, "over the 536870912 bytes Redis accepts in a message"},
+		"backoff":          {ok, redisbroker.Options{MinBackoff: time.Second, MaxBackoff: time.Millisecond}, "MaxBackoff 1ms is below MinBackoff 1s"},
+		"negative":         {ok, redisbroker.Options{KeepAlive: -1}, "a duration is negative"},
+	} {
+		func() {
+			defer func() {
+				r, _ := recover().(string)
+				if !strings.Contains(r, tc.want) || !strings.Contains(r, "\n\tregistered at redisbroker_test.go:") {
+					t.Errorf("%s: panic %q, want %q and the line", name, r, tc.want)
+				}
+			}()
+			redisbroker.NewWith(tc.c, tc.o)
+		}()
+	}
+	defer func() {
+		r, _ := recover().(string)
+		if !strings.HasPrefix(r, "redisbroker.New: client is nil") || !strings.Contains(r, "registered at redisbroker_test.go:") {
+			t.Errorf("New(nil) panicked %q, want it to name New and the line", r)
+		}
+	}()
+	redisbroker.New(nil)
+}
+
+func TestANameIsRefusedOnlyWhenItIsNotTextAndNeverEscaped(t *testing.T) {
+	b := redisbroker.New(unreachable(t))
+	defer b.Close()
+	for name, want := range map[string]string{
+		"":                       "the name is empty",
+		"a\nb":                   "control character",
+		"a\x00b":                 "control character",
+		"a\tb":                   "control character",
+		strings.Repeat("n", 256): "256 bytes, over 255",
+		"bad\xffname":            "not valid UTF-8",
+	} {
+		err := b.Accepts(name)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Accepts(%q) = %v, want it to say %q", name, err, want)
+		}
+	}
+	for _, name := range []string{"room.7", "room.*", "a b", "user:42", "a..b", "café.1", "k.a@b.com", strings.Repeat("n", 255), "[x]?"} {
+		if err := b.Accepts(name); err != nil {
+			t.Errorf("Accepts(%q) = %v, want nil: a channel carries any text", name, err)
+		}
+	}
+}
+
+func TestAPublishWithNoServerIsErrBrokerDownAndAClosedBrokerIsErrClosed(t *testing.T) {
+	b := redisbroker.New(unreachable(t))
+	err := b.Publish(context.Background(), "room.1", []byte(`"x"`))
+	if !errors.Is(err, realtime.ErrBrokerDown) || errors.Is(err, realtime.ErrBrokerClosed) || !strings.Contains(err.Error(), `redisbroker: PUBLISH "room.1"`) {
+		t.Fatalf("a Publish to a server that is not there returned %v, want realtime.ErrBrokerDown naming the name", err)
+	}
+	failed := make(chan error, 2)
+	b.Subscribe("room.1", realtime.Subscriber{Deliver: func([]byte) {}, Fail: func(err error) { failed <- err }})
+	b.Close()
+	select {
+	case err := <-failed:
+		if !errors.Is(err, redisbroker.ErrClosed) || !errors.Is(err, realtime.ErrBrokerClosed) {
+			t.Fatalf("Fail was given %v, want ErrClosed, which is realtime.ErrBrokerClosed", err)
+		}
+	default:
+		t.Fatal("Close ended a subscription without calling its Fail")
+	}
+	if err := b.Publish(context.Background(), "n", []byte(`"x"`)); !errors.Is(err, redisbroker.ErrClosed) || !errors.Is(err, realtime.ErrBrokerClosed) {
+		t.Fatalf("Publish after Close is %v, want ErrClosed wrapping realtime.ErrBrokerClosed", err)
+	}
+	b.Subscribe("room.2", realtime.Subscriber{Deliver: func([]byte) {}, Fail: func(err error) { failed <- err }})
+	select {
+	case err := <-failed:
+		if !errors.Is(err, realtime.ErrBrokerClosed) {
+			t.Fatalf("a Subscribe after Close was told %v", err)
+		}
+	default:
+		t.Fatal("a Subscribe on a closed Broker returned a subscription that is silently dead: Fail was not called")
+	}
+}
+
+func TestAPublishWhoseCallerGaveUpIsTheCallersErrorAndNotABrokerThatIsDown(t *testing.T) {
+	b := redisbroker.New(unreachable(t))
+	defer b.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := b.Publish(ctx, "room.1", []byte(`1`))
+	if !errors.Is(err, context.Canceled) || errors.Is(err, realtime.ErrBrokerDown) {
+		t.Fatalf("a Publish with a cancelled context returned %v, want context.Canceled and not ErrBrokerDown", err)
+	}
+}
+
+func TestAPayloadOverMaxPayloadIsAPayloadErrorNamingTheLimitAndSendsNothing(t *testing.T) {
+	b := redisbroker.NewWith(unreachable(t), redisbroker.Options{MaxPayload: 10})
+	defer b.Close()
+	var pe *realtime.PayloadError
+	err := b.Publish(context.Background(), "room.1", bytes.Repeat([]byte("x"), 11))
+	if !errors.As(err, &pe) || pe.Name != "room.1" || pe.Size != 11 || pe.Limit != 10 {
+		t.Fatalf("a payload one byte over returned %#v, want a *realtime.PayloadError with Limit 10", err)
+	}
+	if !strings.Contains(err.Error(), "publish a reference") {
+		t.Fatalf("the error does not say what to do: %v", err)
+	}
+	d := redisbroker.New(unreachable(t))
+	defer d.Close()
+	err = d.Publish(context.Background(), "room.1", make([]byte, redisbroker.DefaultMaxPayload+1))
+	if !errors.As(err, &pe) || pe.Limit != 1<<20 {
+		t.Fatalf("the default limit is not 1 MiB: %v", err)
+	}
+}
+
+func TestAServerThatIsNotThereIsRetriedWithTheErrorAndThePauseLoggedAndTheBrokerIsNotReady(t *testing.T) {
+	var logs logBuf
+	b := redisbroker.NewWith(unreachable(t), redisbroker.Options{MinBackoff: 10 * time.Millisecond, MaxBackoff: 20 * time.Millisecond, Log: logs.logger()})
+	go b.Run(context.Background())
+	defer b.Close()
+	waitFor(t, "two retries to be logged", func() bool { return strings.Count(logs.String(), "retry_in") >= 2 })
+	if !strings.Contains(logs.String(), "the subscription connection to Redis ended, retrying") || !strings.Contains(logs.String(), "connection refused") {
+		t.Fatalf("the log does not say what failed and that it retries:\n%s", logs.String())
+	}
+	if b.Ready() {
+		t.Fatal("a Broker whose subscription never was confirmed is ready")
+	}
+}
+
+func TestACloseStopsRunAndEverythingAfterItIsRefused(t *testing.T) {
+	b := redisbroker.New(unreachable(t))
+	ran := make(chan error, 1)
+	go func() { ran <- b.Run(context.Background()) }()
+	time.Sleep(20 * time.Millisecond)
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-ran:
+		if err != nil {
+			t.Fatalf("Run returned %v after Close, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after Close")
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("a second Close returned %v", err)
+	}
+	late := redisbroker.New(unreachable(t))
+	late.Close()
+	if err := late.Run(context.Background()); !errors.Is(err, redisbroker.ErrClosed) {
+		t.Fatalf("Run after Close returned %v", err)
+	}
+}
+
+func TestARunCalledTwiceReturnsAnErrorNamingTheFix(t *testing.T) {
+	b := redisbroker.New(unreachable(t))
+	defer b.Close()
+	go b.Run(context.Background())
+	time.Sleep(20 * time.Millisecond)
+	if err := b.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "one Broker has one subscription connection") {
+		t.Fatalf("a second Run returned %v", err)
+	}
+}
+
+func TestSocketOwnersRefuseABrokerNameItDoesNotCarry(t *testing.T) {
+	b := redisbroker.New(unreachable(t))
+	defer b.Close()
+	defer func() {
+		r := recover()
+		if r == nil || !strings.Contains(fmt.Sprint(r), "the broker does not carry this name: the name has a control character") {
+			t.Fatalf("panic %v", r)
+		}
+	}()
+	realtime.NewSocketOwners("room.\n", b, realtime.SocketOwnersOptions{})
+}
+
+func TestTheBrokerIsAComponentWithRunReadyAndCloseAndNothingElse(t *testing.T) {
+	var b any = redisbroker.New(unreachable(t))
+	if _, ok := b.(bites.Runner); !ok {
+		t.Error("the Broker has no Run")
+	}
+	if r, ok := b.(bites.Readier); !ok || r.Ready() {
+		t.Errorf("a Broker that never subscribed: Readier %v, Ready %v, want the facet and false", ok, ok && r.Ready())
+	}
+	if _, ok := b.(io.Closer); !ok {
+		t.Error("the Broker has no Close")
+	}
+	if _, ok := b.(interface{ Listening() bool }); ok {
+		t.Error("the Broker has Listening, which Ready replaced")
+	}
+}
+
+func TestAModuleImportsOnlyTheExportedCore(t *testing.T) {
+	src, err := os.ReadFile("redisbroker.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(src), "bites/internal") {
+		t.Errorf("redisbroker.go imports the core's internal packages")
+	}
+}
+
+// ---- against a real Redis or Valkey
+
+func TestTheBrokerKeepsTheContractOfEveryBroker(t *testing.T) {
+	c := newClient(t, "")
+	bitetest.TestBroker(t, bitetest.BrokerSuite{
+		New: func(t *testing.T) (realtime.Broker, realtime.Broker) {
+			p := prefixFor(t)
+			return newBroker(t, c, p, redisbroker.Options{}), newBroker(t, c, p, redisbroker.Options{})
+		},
+		Name:       "conformance.topic",
+		Refused:    []string{"", "a\nb", "a\x00b", strings.Repeat("n", 256), "bad\xffname"},
+		MaxPayload: redisbroker.DefaultMaxPayload,
+	})
+}
+
+func TestANameIsTheChannelUnderThePrefixAndInstancesOfOtherPrefixesNeverHearIt(t *testing.T) {
+	c := newClient(t, "")
+	p := prefixFor(t)
+	a := newBroker(t, c, p, redisbroker.Options{})
+	other := newBroker(t, c, prefixFor(t), redisbroker.Options{})
+	ctx := context.Background()
+	raw := c.PSubscribe(ctx, p+":*")
+	defer raw.Close()
+	exact := c.Subscribe(ctx, p+":room.7")
+	defer exact.Close()
+	for _, ps := range []*redis.PubSub{raw, exact} {
+		if _, err := ps.Receive(ctx); err != nil { // the confirmation
+			t.Fatal(err)
+		}
+	}
+	heardByOther := make(chan []byte, 1)
+	other.Subscribe("room.7", realtime.Subscriber{Deliver: func(b []byte) { heardByOther <- b }})
+	if err := a.Publish(ctx, "room.7", []byte(`"hi"`)); err != nil {
+		t.Fatal(err)
+	}
+	for _, ps := range []*redis.PubSub{raw, exact} {
+		m, err := ps.ReceiveMessage(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.Channel != p+":room.7" || m.Payload != `"hi"` {
+			t.Fatalf("the channel was %q with %q, want %q: the name under the prefix, unchanged", m.Channel, m.Payload, p+":room.7")
+		}
+	}
+	select {
+	case b := <-heardByOther:
+		t.Fatalf("an instance of another prefix heard %q", b)
+	case <-time.After(150 * time.Millisecond):
+	}
+	// And what a plain client publishes under the prefix reaches a Broker's subscription.
+	got := make(chan string, 1)
+	a.Subscribe("raw.in", realtime.Subscriber{Deliver: func(b []byte) { got <- string(b) }})
+	if err := c.Publish(ctx, p+":raw.in", "1").Err(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case s := <-got:
+		if s != "1" {
+			t.Fatalf("heard %q", s)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the subscription did not hear a plain client")
+	}
+}
+
+func TestAPublishBeforeRunReachesThePeersAndTheOwnSubscriptionIsToldItsGap(t *testing.T) {
+	c := newClient(t, "")
+	p := prefixFor(t)
+	peer := newBroker(t, c, p, redisbroker.Options{})
+	heard := make(chan string, 1)
+	peer.Subscribe("n", realtime.Subscriber{Deliver: func(x []byte) { heard <- string(x) }})
+	b := redisbroker.NewWith(c, redisbroker.Options{Prefix: p, Log: quiet})
+	t.Cleanup(func() { b.Close() })
+	var gaps atomic.Int32
+	b.Subscribe("n", realtime.Subscriber{Deliver: func([]byte) {}, Gap: func() { gaps.Add(1) }})
+	if err := b.Publish(context.Background(), "n", []byte(`"early"`)); err != nil {
+		t.Fatalf("a Publish before Run returned %v, want it sent on the client's pool", err)
+	}
+	if got := <-heard; got != `"early"` {
+		t.Fatalf("the peer heard %q", got)
+	}
+	go b.Run(context.Background())
+	waitFor(t, "the gap of the subscription made before Run", func() bool { return gaps.Load() == 1 })
+}
+
+func TestAMessageForANameNobodyListensToIsDroppedAndALaterSubscriptionHearsOnlyLaterOnes(t *testing.T) {
+	c := newClient(t, "")
+	p := prefixFor(t)
+	a, b := newBroker(t, c, p, redisbroker.Options{}), newBroker(t, c, p, redisbroker.Options{})
+	if err := a.Publish(context.Background(), "room.1", []byte(`"early"`)); err != nil {
+		t.Fatalf("a publish to a name with no subscriber returned %v", err)
+	}
+	time.Sleep(100 * time.Millisecond) // the early message has reached b and been dropped there
+	got := make(chan string, 4)
+	defer b.Subscribe("room.1", realtime.Subscriber{Deliver: func(x []byte) { got <- string(x) }})()
+	// The subscription is live at once: the next message of a peer is heard, with no round trip to wait for.
+	if err := a.Publish(context.Background(), "room.1", []byte(`"late"`)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case x := <-got:
+		if x != `"late"` {
+			t.Fatalf("heard %s, want only the message published after the subscription", x)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the message published right after Subscribe was not heard")
+	}
+}
+
+func TestAPayloadOfTheLimitIsCarriedWholeAndOneByteMoreIsNotSent(t *testing.T) {
+	c := newClient(t, "")
+	p := prefixFor(t)
+	a := newBroker(t, c, p, redisbroker.Options{MaxPayload: 4096})
+	got := make(chan []byte, 2)
+	defer a.Subscribe("n", realtime.Subscriber{Deliver: func(x []byte) { got <- x }})()
+	if err := a.Publish(context.Background(), "n", bytes.Repeat([]byte("x"), 4096)); err != nil {
+		t.Fatal(err)
+	}
+	var pe *realtime.PayloadError
+	if err := a.Publish(context.Background(), "n", bytes.Repeat([]byte("x"), 4097)); !errors.As(err, &pe) || pe.Limit != 4096 {
+		t.Fatalf("a payload one byte over returned %v", err)
+	}
+	if x := <-got; len(x) != 4096 {
+		t.Fatalf("the payload of the limit arrived as %d bytes", len(x))
+	}
+	select {
+	case x := <-got:
+		t.Fatalf("a refused payload of %d bytes was delivered", len(x))
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestSeveralSubscriptionsOfOneNameShareTheConnectionAndEachGetsItsOwnBytes(t *testing.T) {
+	c := newClient(t, "")
+	b := newBroker(t, c, prefixFor(t), redisbroker.Options{})
+	got := make(chan []byte, 3)
+	var stops []func()
+	for range 3 {
+		stops = append(stops, b.Subscribe("n", realtime.Subscriber{Deliver: func(x []byte) { got <- x }}))
+	}
+	if err := b.Publish(context.Background(), "n", []byte("abc")); err != nil {
+		t.Fatal(err)
+	}
+	var all [][]byte
+	for range 3 {
+		select {
+		case x := <-got:
+			all = append(all, x)
+		case <-time.After(5 * time.Second):
+			t.Fatal("a subscription heard nothing")
+		}
+	}
+	all[0][0] = 'X'
+	if string(all[1]) != "abc" || string(all[2]) != "abc" {
+		t.Fatalf("a subscriber changing its bytes changed another's: %q", all)
+	}
+	stops[0]()
+	stops[1]()
+	if err := b.Publish(context.Background(), "n", []byte("def")); err != nil {
+		t.Fatal(err)
+	}
+	if x := <-got; string(x) != "def" {
+		t.Fatalf("the remaining subscription heard %q", x)
+	}
+	select {
+	case x := <-got:
+		t.Fatalf("a stopped subscription heard %q", x)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestALostConnectionIsMadeAgainLoggedAndTellsEverySubscriptionItsGapOnceAndReadyFollowsIt(t *testing.T) {
+	px := newProxy(t)
+	p := prefixFor(t)
+	var logs logBuf
+	b := newBroker(t, newClient(t, px.addr()), p, redisbroker.Options{Log: logs.logger()})
+	peer := newBroker(t, newClient(t, ""), p, redisbroker.Options{})
+	var gaps atomic.Int32
+	heard := make(chan string, 8)
+	b.Subscribe("room.1", realtime.Subscriber{Deliver: func(x []byte) { heard <- string(x) }, Gap: func() { gaps.Add(1) }})
+	b.Subscribe("room.2", realtime.Subscriber{Deliver: func([]byte) {}, Gap: func() { gaps.Add(1) }})
+	if gaps.Load() != 0 {
+		t.Fatalf("a subscription made while the connection was live was told of a gap")
+	}
+	if err := peer.Publish(context.Background(), "room.1", []byte(`"before"`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-heard; got != `"before"` {
+		t.Fatalf("heard %q", got)
+	}
+
+	px.cut(true)
+	waitFor(t, "the broker to notice", func() bool { return !b.Ready() })
+	waitFor(t, "the loss to be logged", func() bool {
+		return strings.Contains(logs.String(), "the subscription connection to Redis ended, retrying")
+	})
+	// A message the peer publishes now is lost to the cut instance: at most once.
+	if err := peer.Publish(context.Background(), "room.1", []byte(`"during"`)); err != nil {
+		t.Fatal(err)
+	}
+	// A publish from the cut instance cannot reach Redis, and says the broker is down.
+	if err := b.Publish(context.Background(), "room.1", []byte(`"unsent"`)); !errors.Is(err, realtime.ErrBrokerDown) {
+		t.Fatalf("Publish while the server was unreachable returned %v, want realtime.ErrBrokerDown", err)
+	}
+	// A subscription made while it is down is told of a gap too, once the connection is back.
+	b.Subscribe("room.3", realtime.Subscriber{Deliver: func([]byte) {}, Gap: func() { gaps.Add(1) }})
+	px.resume()
+	waitFor(t, "the broker to subscribe again", b.Ready)
+	waitFor(t, "three gaps", func() bool { return gaps.Load() == 3 })
+	time.Sleep(100 * time.Millisecond)
+	if n := gaps.Load(); n != 3 {
+		t.Fatalf("the subscriptions were told %d gaps, want one each (3)", n)
+	}
+	if err := peer.Publish(context.Background(), "room.1", []byte(`"after"`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-heard; got != `"after"` {
+		t.Fatalf("heard %q after the reconnect: the message of the gap is gone (at most once) and nothing unsent came late", got)
+	}
+	if !strings.Contains(logs.String(), "retry_in") || !strings.Contains(logs.String(), "redisbroker: subscribed") {
+		t.Fatalf("the retry and the new subscription were not logged:\n%s", logs.String())
+	}
+}
+
+func TestASilentConnectionIsPingedAndOneThatDoesNotAnswerIsMadeAgain(t *testing.T) {
+	px := newProxy(t)
+	p := prefixFor(t)
+	var logs logBuf
+	b := newBroker(t, newClient(t, px.addr()), p, redisbroker.Options{KeepAlive: 100 * time.Millisecond, Log: logs.logger()})
+	// An idle connection that answers its PINGs stays up.
+	time.Sleep(450 * time.Millisecond)
+	if !b.Ready() || strings.Contains(logs.String(), "retrying") {
+		t.Fatalf("an idle connection that answers PING was dropped:\n%s", logs.String())
+	}
+	// One whose bytes stop flowing is found by the unanswered PING within two periods.
+	px.stalled.Store(true) // the proxy stops forwarding without closing anything
+	waitFor(t, "the broker to notice the silent connection", func() bool { return !b.Ready() })
+	waitFor(t, "the log to say the PING went unanswered", func() bool {
+		return strings.Contains(logs.String(), "did not answer a PING on the subscription connection within 100ms")
+	})
+	px.stalled.Store(false)
+	waitFor(t, "the broker to subscribe again", b.Ready)
+}
+
+func TestAMessageCutByAQuietPeriodLongerThanKeepAliveIsDeliveredWhole(t *testing.T) {
+	px := newProxy(t)
+	px.holdFor = 150 * time.Millisecond // longer than KeepAlive, shorter than the PING's answer is waited for
+	p := prefixFor(t)
+	b := newBroker(t, newClient(t, px.addr()), p, redisbroker.Options{KeepAlive: 100 * time.Millisecond})
+	peer := newClient(t, "")
+	payload := `{"text":"` + strings.Repeat("m", 200) + `"}`
+	var gaps atomic.Int32
+	heard := make(chan string, 16)
+	defer b.Subscribe("room.1", realtime.Subscriber{Deliver: func(x []byte) { heard <- string(x) }, Gap: func() { gaps.Add(1) }})()
+	// The message as it arrives is a push of about 260 bytes: cut it in its header, in the channel
+	// and in the payload. A read deadline that ended inside it would lose it.
+	for _, at := range []int64{2, 12, 30, 100, 250} {
+		px.splitAt.Store(at)
+		if err := peer.Publish(context.Background(), p+":room.1", payload).Err(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case x := <-heard:
+			if x != payload {
+				t.Fatalf("cut at %d: delivered %q, want the message whole", at, x)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("cut at %d: the message was not delivered (%d gaps told)", at, gaps.Load())
+		}
+		if err := peer.Publish(context.Background(), p+":room.1", `"next"`).Err(); err != nil {
+			t.Fatal(err)
+		}
+		if x := <-heard; x != `"next"` {
+			t.Fatalf("cut at %d: the next message arrived as %q", at, x)
+		}
+	}
+	if n := gaps.Load(); n != 0 || !b.Ready() {
+		t.Fatalf("the connection was taken as lost (%d gaps, ready %v) for a message that came late but whole", n, b.Ready())
+	}
+}
+
+func TestATopicOnTheBrokerReachesTheListenersOfEveryInstanceAndTellsAGap(t *testing.T) {
+	px := newProxy(t)
+	p := prefixFor(t)
+	type frame struct {
+		Kind string `json:"kind"`
+		Text string `json:"text,omitempty"`
+	}
+	br := [2]*redisbroker.Broker{newBroker(t, newClient(t, px.addr()), p, redisbroker.Options{}), newBroker(t, newClient(t, ""), p, redisbroker.Options{})}
+	var topics [2]*realtime.Topics[frame]
+	var got [2]chan frame
+	for i := range topics {
+		got[i] = make(chan frame, 8)
+		topics[i] = realtime.NewTopics[frame]("room.", br[i], realtime.TopicsOptions[frame]{GapNotice: func(string) frame { return frame{Kind: "reload"} }})
+		if _, err := topics[i].Listen("1", func(f frame) { got[i] <- f }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := topics[1].Publish("1", frame{Kind: "message", Text: "hi"}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range got {
+		select {
+		case f := <-got[i]:
+			if f.Text != "hi" {
+				t.Fatalf("instance %d heard %+v", i, f)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("instance %d heard nothing", i)
+		}
+	}
+	px.cut(false)
+	select {
+	case f := <-got[0]:
+		if f.Kind != "reload" {
+			t.Fatalf("instance 0 heard %+v after its connection was cut, want the GapNotice", f)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the GapNotice did not reach the listener after the connection was cut and came back")
+	}
+	select {
+	case f := <-got[1]:
+		t.Fatalf("the instance whose connection stayed up was told %+v", f)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+func TestAFamilyKeyReachesTheInstanceThatHoldsTheSocketFromAnInstanceThatHoldsNone(t *testing.T) {
+	c := newClient(t, "")
+	p := prefixFor(t)
+	a, b := newBroker(t, c, p, redisbroker.Options{}), newBroker(t, c, p, redisbroker.Options{})
+	fa := realtime.NewTopics[line]("user.", a, realtime.TopicsOptions[line]{})
+	fb := realtime.NewTopics[line]("user.", b, realtime.TopicsOptions[line]{})
+	app := bites.New(bites.Options{Logger: quiet})
+	app.Public().WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[line]) (bites.SendOnly, error) {
+		return bites.SendOnly{}, fb.Subscribe("42", s)
+	})
+	ws := bitetest.New(t, app).Dial("/ws")
+	waitFor(t, "the socket to join", func() bool { return fb.Len("42") == 1 })
+	if err := fa.Publish("42", line{Text: "for you"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := ws.ReadText(); got != `{"text":"for you"}` {
+		t.Fatalf("the socket got %s", got)
+	}
+}
+
+func TestConcurrentSubscribeStopAndPublishNeverRaceOrLoseTheBroker(t *testing.T) {
+	c := newClient(t, "")
+	b := newBroker(t, c, prefixFor(t), redisbroker.Options{})
+	var wg sync.WaitGroup
+	var heard atomic.Int64
+	for w := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			name := fmt.Sprintf("n.%d", w%3)
+			for range 100 {
+				stop := b.Subscribe(name, realtime.Subscriber{Deliver: func([]byte) { heard.Add(1) }})
+				b.Publish(context.Background(), name, []byte(`1`))
+				stop()
+				stop()
+			}
+		}()
+	}
+	wg.Wait()
+	got := make(chan struct{}, 1)
+	defer b.Subscribe("after", realtime.Subscriber{Deliver: func([]byte) { got <- struct{}{} }})()
+	if err := b.Publish(context.Background(), "after", []byte(`1`)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-got:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the Broker stopped delivering after the churn")
+	}
+}
+
+func TestCloseReturnsPromptlyWhileRunWaitsOnAnIdleConnectionAndTheClientStaysOpen(t *testing.T) {
+	c := newClient(t, "")
+	b := redisbroker.NewWith(c, redisbroker.Options{Prefix: prefixFor(t), Log: quiet}) // KeepAlive 30s: Run sits in a read
+	ran := make(chan error, 1)
+	go func() { ran <- b.Run(context.Background()) }()
+	waitFor(t, "the broker to subscribe", b.Ready)
+	failed := make(chan error, 1)
+	b.Subscribe("n", realtime.Subscriber{Fail: func(err error) { failed <- err }})
+	start := time.Now()
+	b.Close()
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("Close took %v while the connection was idle", d)
+	}
+	if err := <-ran; err != nil {
+		t.Fatalf("Run returned %v", err)
+	}
+	if err := <-failed; !errors.Is(err, redisbroker.ErrClosed) {
+		t.Fatalf("Fail was given %v", err)
+	}
+	if b.Ready() {
+		t.Fatal("a closed Broker is ready")
+	}
+	if err := c.Ping(context.Background()).Err(); err != nil {
+		t.Fatalf("the Broker closed the application's client: %v", err)
+	}
+}
+
+func TestRunEndsWhenItsContextEndsAndTheSubscriptionsAreFailed(t *testing.T) {
+	c := newClient(t, "")
+	b := redisbroker.NewWith(c, redisbroker.Options{Prefix: prefixFor(t), Log: quiet})
+	ctx, cancel := context.WithCancel(context.Background())
+	ran := make(chan error, 1)
+	go func() { ran <- b.Run(ctx) }()
+	waitFor(t, "the broker to subscribe", b.Ready)
+	failed := make(chan error, 1)
+	b.Subscribe("n", realtime.Subscriber{Fail: func(err error) { failed <- err }})
+	cancel()
+	select {
+	case err := <-ran:
+		if err != nil {
+			t.Fatalf("Run returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return when its context ended")
+	}
+	if err := <-failed; !errors.Is(err, realtime.ErrBrokerClosed) {
+		t.Fatalf("Fail was given %v", err)
+	}
+	if err := b.Publish(context.Background(), "n", []byte("1")); !errors.Is(err, redisbroker.ErrClosed) {
+		t.Fatalf("Publish after Run ended returned %v", err)
+	}
+}
+
+func TestAClientTheApplicationClosedEndsRunWithAnErrorThatSaysTheOrder(t *testing.T) {
+	o, err := redis.ParseURL(redisURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := redis.NewClient(o)
+	c.Close()
+	b := redisbroker.NewWith(c, redisbroker.Options{Prefix: prefixFor(t), Log: quiet})
+	defer b.Close()
+	ran := make(chan error, 1)
+	go func() { ran <- b.Run(context.Background()) }()
+	select {
+	case err := <-ran:
+		if !errors.Is(err, redis.ErrClosed) || !strings.Contains(err.Error(), "close the client after the app has stopped") {
+			t.Fatalf("Run returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run kept retrying a client the application closed")
+	}
+}
+
+func TestABrokerGivenToManageIsRunByTheAppAndFeedsReadyzWithItsSubscription(t *testing.T) {
+	c := newClient(t, "")
+	app := bites.New(bites.Options{Logger: quiet})
+	app.Public()
+	broker := redisbroker.NewWith(c, redisbroker.Options{Prefix: prefixFor(t), Log: quiet})
+	app.Manage(broker)
+	client := bitetest.New(t, app)
+	waitFor(t, "the app to run the broker", broker.Ready)
+	client.Get("/readyz").Expect(200)
+	// A Broker that never subscribes: the app serves, and /readyz says it cannot hear.
+	app = bites.New(bites.Options{Logger: quiet})
+	app.Public()
+	down := redisbroker.NewWith(unreachable(t), redisbroker.Options{MinBackoff: 10 * time.Millisecond, MaxBackoff: 20 * time.Millisecond, Log: quiet})
+	app.Manage(down)
+	bitetest.New(t, app).Get("/readyz").Expect(503)
+}
+
+// TestTheAllocationsOfAPublishAndOfADeliveredMessage measures what ADR 0117 states: the
+// allocations of one Publish over the whole process (the Broker's and go-redis's on the publishing
+// goroutine, and Run reading the message back, since an instance hears its own prefix), and of one
+// message the subscription
+// connection reads and hands to its subscribers, for one subscriber and for each one more. The
+// messages are written by a raw connection that allocates nothing per message, so the process's
+// count is the receiving side's. The bounds are the measured numbers, so a change that raises one
+// fails here and states the new number in the ADR.
+func TestTheAllocationsOfAPublishAndOfADeliveredMessage(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector adds allocations; run without -race")
+	}
+	c := newClient(t, "")
+	p := prefixFor(t)
+	b := newBroker(t, c, p, redisbroker.Options{})
+	payload := []byte(`{"text":"a message of a room, of a usual size"}`)
+	ctx := context.Background()
+	perPublish := testing.AllocsPerRun(200, func() {
+		if err := b.Publish(ctx, "room.7", payload); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	o, _ := redis.ParseURL(redisURL(t))
+	raw, err := net.Dial("tcp", o.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if o.Password != "" || o.Username != "" {
+		t.Skip("the raw connection of this measurement does not authenticate")
+	}
+	go io.Copy(io.Discard, raw) // the integer replies of PUBLISH
+	channel := p + ":room.7"
+	cmd := fmt.Appendf(nil, "*3\r\n$7\r\nPUBLISH\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n", len(channel), channel, len(payload), payload)
+	const n = 2000
+	all := bytes.Repeat(cmd, n)
+	perMessage := func(subscribers int) float64 {
+		var count atomic.Int64
+		var stops []func()
+		for range subscribers {
+			stops = append(stops, b.Subscribe("room.7", realtime.Subscriber{Deliver: func([]byte) { count.Add(1) }}))
+		}
+		defer func() {
+			for _, s := range stops {
+				s()
+			}
+		}()
+		if _, err := raw.Write(cmd); err != nil { // warm up
+			t.Fatal(err)
+		}
+		waitFor(t, "the warm-up message", func() bool { return count.Load() == int64(subscribers) })
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		if _, err := raw.Write(all); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "every message", func() bool { return count.Load() == int64(subscribers*(n+1)) })
+		runtime.ReadMemStats(&after)
+		return float64(after.Mallocs-before.Mallocs) / n
+	}
+	one, three := perMessage(1), perMessage(3)
+	t.Logf("allocations: %.1f a Publish, %.2f a delivered message with one subscriber, %.2f with three (%.2f for each one more)", perPublish, one, three, (three-one)/2)
+	if perPublish > publishBound {
+		t.Errorf("a Publish allocates %.1f times, over the %d ADR 0117 states: state the new number there and why", perPublish, publishBound)
+	}
+	if one > deliverBound+0.5 {
+		t.Errorf("a delivered message allocates %.2f times, over the %d ADR 0117 states: state the new number there and why", one, deliverBound)
+	}
+	if extra := (three - one) / 2; extra > 1.5 {
+		t.Errorf("each subscriber beyond the first costs %.2f allocations, want 1 (its own copy of the payload)", extra)
+	}
+}
+
+// publishBound and deliverBound are the numbers of ADR 0117, measured on go-redis v9.23.0.
+const (
+	publishBound = 24
+	deliverBound = 12
+)

@@ -55,7 +55,10 @@ type eventOrEnd struct {
 // of the answer, which must be a 200 with the content type text/event-stream; any other answer
 // fails the test with its status and body (use Get to test an answer that is not a stream). The
 // events are then read with Next as the app sends them, and the connection is closed when the
-// test ends, or earlier by Close.
+// test ends, or earlier by Close. The app sends the head with the stream's first write, so Events
+// returns once the stream has started: a stream of realtime.Topics.Events has joined its key by
+// then (its first write is the comment "open"), and a message published after Events returns
+// reaches it, with no wait for that comment.
 //
 //	events := c.Events("/orders/7/events")
 //	ev := events.Next()

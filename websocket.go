@@ -74,7 +74,8 @@ var ErrSendQueueFull = engine.ErrWSQueueFull
 var ErrMalformedMessage = errors.New("bites: malformed message")
 
 // MalformedError is why a message did not decode into the route's message type: the located
-// errors, in the message's wire names.
+// errors, in the message's wire names. A message that is JSON for the type but breaks a rule of
+// its validate or pattern tags is malformed too, located the same way.
 type MalformedError struct {
 	// Errors are the located decoding errors, each at message.<field>.
 	Errors []FieldError
@@ -184,8 +185,8 @@ type Inbox[Msg any] struct {
 	// the handler. Nil means the socket only sends: a message from the client then closes it with
 	// CloseUnsupportedData (1003).
 	OnMessage func(ctx context.Context, msg Msg) error
-	// OnMalformed receives a message that did not decode: its bytes, which are its own, and the
-	// *MalformedError. Returning nil drops the message and keeps the socket; an error closes it
+	// OnMalformed receives a message that did not decode, or that broke a rule of Msg's validate or
+	// pattern tags: its bytes, which are its own, and the *MalformedError. Returning nil drops the message and keeps the socket; an error closes it
 	// as OnMessage's does. Nil means a malformed message closes the socket with CloseInvalidData
 	// (1007).
 	OnMalformed func(ctx context.Context, raw []byte, err error) error
@@ -819,6 +820,10 @@ func (a *App) compileSocket(p *wsPlan, t reflect.Type) error {
 func (a *App) compileMessage(p *wsPlan, t reflect.Type, unknown bool) error {
 	if o := findOneOf(t, map[reflect.Type]bool{}); o != nil {
 		return refusalf("the Inbox's message type holds a %s; a OneOf is a handler's return type, not a WebSocket message", oneOfName(o))
+	}
+	if isOwn(t, "Raw[") && hasValidate(t.Field(0).Type) || hasValidate(t) {
+		// Only an Input's Validate runs (ADR 0021): one on a message would be skipped in silence.
+		return refusalf("the Inbox's message type %s has a Validate method, which is not run on a message: state a rule of one field in its validate or pattern tag (a message that breaks one is malformed, 1007), and check across fields in OnMessage, returning &bites.CloseError{Status: bites.CloseInvalidData, Reason: \"...\"} to close the socket or sending an answer to keep it", typeLabel(t))
 	}
 	opts := jsoncodec.Options{Names: a.naming, Formats: a.formats, JSONSchemas: a.jsonSchemas, AllowUnknown: unknown, MaxDepth: a.limits.MaxDepth}
 	compile := func(dt reflect.Type) (*jsoncodec.Decoder, error) {
