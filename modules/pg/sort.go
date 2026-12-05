@@ -156,11 +156,12 @@ type SortedFeed[T any, P SortSpec] struct {
 // column, an empty Unique, a column T has no field for, a column listed twice and a column that
 // begins with a minus sign.
 func NewSortedFeed[T any, P SortSpec](sql string) *SortedFeed[T, P] {
-	where := callerWhere() + " pg.NewSortedFeed[" + typeName[T]() + ", " + typeName[P]() + "]"
+	kind := "pg.NewSortedFeed[" + typeName[T]() + ", " + typeName[P]() + "]"
 	var spec P
-	f := &SortedFeed[T, P]{s: newSorts[Sort[P], T](where, spec.SortBy()), feeds: map[Sort[P]]*Feed[T]{}}
+	f := &SortedFeed[T, P]{s: newSorts[Sort[P], T](callerWhere()+" "+kind, spec.SortBy()), feeds: map[Sort[P]]*Feed[T]{}}
 	for _, v := range f.s.values {
-		f.feeds[v] = newFeed[T](where+" sort "+string(v), sql, f.s.orders[v])
+		// newDecl puts the file and line before the kind, so the kind is given without them.
+		f.feeds[v] = newFeed[T](kind+" sort "+string(v), sql, f.s.orders[v])
 	}
 	return f
 }
@@ -187,11 +188,11 @@ type SortedPage[T any, P SortSpec] struct {
 // values (name and -name), the pg.Sort field with its default tag, a Page of its own for
 // each value, and the panics.
 func NewSortedPage[T any, P SortSpec](sql string) *SortedPage[T, P] {
-	where := callerWhere() + " pg.NewSortedPage[" + typeName[T]() + ", " + typeName[P]() + "]"
+	kind := "pg.NewSortedPage[" + typeName[T]() + ", " + typeName[P]() + "]"
 	var spec P
-	p := &SortedPage[T, P]{s: newSorts[Sort[P], T](where, spec.SortBy()), pages: map[Sort[P]]*Page[T]{}}
+	p := &SortedPage[T, P]{s: newSorts[Sort[P], T](callerWhere()+" "+kind, spec.SortBy()), pages: map[Sort[P]]*Page[T]{}}
 	for _, v := range p.s.values {
-		p.pages[v] = newPage[T](where+" sort "+string(v), sql, p.s.orders[v])
+		p.pages[v] = newPage[T](kind+" sort "+string(v), sql, p.s.orders[v])
 	}
 	return p
 }

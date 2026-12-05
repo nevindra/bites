@@ -120,14 +120,19 @@ func Begin(t testing.TB, db pg.DB) pg.DB {
 // Check prepares every declaration linked into the test binary against the database db reaches,
 // and fails the test with an error that lists every one that does not fit, with the line that
 // declared it: what pool.Check does at the start of the app, in a test, so `go test` fails before
-// a deploy does. One test in each package that declares statements, or one for the app, is enough.
-// Give it the pool of pgtest.Open after Migrate, or the transaction of Begin.
+// a deploy does. Then it holds every Feed to an index that serves its order (pg.CheckIndexes),
+// which pool.Check does not do at start, and fails the test with each that has none and the
+// CREATE INDEX to add. One test in each package that declares statements, or one for the app, is
+// enough. Give it the pool of pgtest.Open after Migrate, or the transaction of Begin.
 func Check(t testing.TB, db pg.DB) {
 	t.Helper()
 	if db == nil {
 		t.Fatal("pgtest.Check: the DB is nil: give the pool of pgtest.Open")
 	}
 	if err := checkhook.Decls(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	if err := pg.CheckIndexes(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -58,6 +58,29 @@ var (
 
 A column fills the field whose name in snake_case it is (`CreatedAt` is `created_at`); a `db` tag names another (`` `db:"mail"` ``) and `db:"-"` leaves a field out. A column with no field, a field with no column and a NULL in a field that is not an `Opt` are errors that name the line, the column and the field, never a silent zero. `NewQuery[int64]` reads a statement of one column.
 
+**Ask the database what a statement answers before you declare it.** The application `bites new` writes has a `describe` command (`go run . describe 'SELECT ...'`), which prints it as JSON, and `bites mcp` gives it to an agent as the `sql_describe` tool. Both prepare the statement without running it and give its columns with their Go types, its parameters and a struct that reads its rows. For `SELECT o.id, o.total, o.created_at, u.name FROM orders o LEFT JOIN users u ON u.id = o.user_id WHERE o.id = $1` the tool answers:
+
+```text
+Columns:
+  id  bigint  go bites.Opt[int64]  null unknown  from public.orders.id
+  total  bigint  go bites.Opt[int64]  null unknown  from public.orders.total
+  created_at  timestamp with time zone  go bites.Opt[time.Time]  null unknown  from public.orders.created_at
+  name  text  go bites.Opt[string]  null unknown  from public.users.name
+Parameters:
+  $1  bigint
+Note: the column "id" may or may not be NULL (the SQL has an outer join, after which a NOT NULL column is NULL where no row joined), so its field is a bites.Opt; make it int64 if it never is
+Note: ... the same for total, created_at and name
+Row type (rename Row):
+type Row struct {
+	ID        bites.Opt[int64]
+	Total     bites.Opt[int64]
+	CreatedAt bites.Opt[time.Time]
+	Name      bites.Opt[string]
+}
+```
+
+Paste the struct as the row type, make plain the fields the notes allow (the order's own columns here, since the order is the left side of the join), and declare `pg.NewQuery[Order]` with the same SQL: the pool's `Check` finds nothing to refuse. A misspelled table or column comes back in Postgres's words, with its hint (`Postgres refuses the statement: column "totl" does not exist (SQLSTATE 42703); Perhaps you meant to reference the column "orders.total".`). Postgres does not say which side of a join a column is on, so after a `LEFT JOIN` every column is "unknown", as is a column grouped by `ROLLUP`, `CUBE` or `GROUPING SETS`, of a view or of an expression; without a join a table's `NOT NULL` column is a plain field. Without the generated application, `pg.Describe(ctx, db, sql)` returns the same [`Description`](../reference/pg.md#pgdescription).
+
 ## Reading
 
 **A handler holds a `pg.DB` and calls the declaration:**
@@ -215,7 +238,7 @@ func (h *Orders) List(ctx context.Context, in struct {
 }
 ```
 
-The answer is `{"items": [...], "next": "..."}`, and the client sends `next` back as `?after=`; the last page has no `next`. Write the SQL without `ORDER BY` or `LIMIT`; give it an index that ends with the order's columns (`(user_id, created_at, id)`) and every page costs what the first does. `pg.FeedQuery` holds the paging parameters and their rules as tags: `limit` is 1 to 100 and 50 when absent, `after` is a cursor, and anything else is a 400 naming `query.limit` or `query.after`, with the bounds in the API document. Pass the struct the request decoded: a `pg.FeedQuery{}` built by hand has no limit, and `Fetch` refuses it. A cursor a client changed is a 400.
+The answer is `{"items": [...], "next": "..."}`, and the client sends `next` back as `?after=`; the last page has no `next`. Write the SQL without `ORDER BY` or `LIMIT`; give it an index that ends with the order's columns (`(user_id, created_at, id)`) and every page costs what the first does. **`pgtest.Check` fails a Feed no index serves**, with the line and the `CREATE INDEX` to add (`orders the rows of orders by (created_at, id) descending, and no index of orders holds those columns in that order ...`), and the generated `check` command lists it before a deploy; the app still starts without it. An index serves the order when it holds the order's columns next to each other in one direction, after any columns the `WHERE` compares with `=`; each sort of a `NewSortedFeed` needs its own ([`pg.CheckIndexes`](../reference/pg.md#pgcheckindexes)). `pg.FeedQuery` holds the paging parameters and their rules as tags: `limit` is 1 to 100 and 50 when absent, `after` is a cursor, and anything else is a 400 naming `query.limit` or `query.after`, with the bounds in the API document. Pass the struct the request decoded: a `pg.FeedQuery{}` built by hand has no limit, and `Fetch` refuses it. A cursor a client changed is a 400.
 
 **A table a person pages through by number is a Page**, with the total from the same statement:
 
@@ -228,6 +251,51 @@ page, err := usersByName.Fetch(ctx, h.db, in.PageQuery, in.OrgID) // pg.PageQuer
 ```
 
 `pg.PageQuery.Offset` stops at 10000 (`validate:"min=0,max=10000"` on its field), and a `limit` at 100; a list deeper than that is a Feed.
+
+## The rows each item of a list holds
+
+**Read the rows of every item of a page in one statement with `pg.NewKeyed`**, never one statement per item. A loop that calls `One` or `All` for each item is the N+1: 51 statements for a page of 50, fast on a laptop and slow under load.
+
+```go
+type Line struct {
+	ID      int64
+	OrderID int64
+	SKU     string `db:"sku"`
+	Qty     int32
+}
+
+var linesOf = pg.NewKeyed[int64, Line](`SELECT id, order_id, sku, qty FROM lines WHERE order_id = ANY($1) ORDER BY id`, "order_id")
+
+type OrderWithLines struct {
+	Order
+	Lines []Line
+}
+
+func (h *Orders) List(ctx context.Context, in struct {
+	UserID int64 `path:"user_id"`
+	pg.FeedQuery
+}) (pg.FeedPage[OrderWithLines], error) {
+	page, err := ordersOf.Fetch(ctx, h.db, in.FeedQuery, in.UserID)
+	if err != nil {
+		return pg.FeedPage[OrderWithLines]{}, err
+	}
+	ids := make([]int64, len(page.Items))
+	for i, o := range page.Items {
+		ids[i] = o.ID
+	}
+	lines, err := linesOf.Load(ctx, h.db, ids)
+	if err != nil {
+		return pg.FeedPage[OrderWithLines]{}, err
+	}
+	out := pg.FeedPage[OrderWithLines]{Items: make([]OrderWithLines, len(page.Items)), Next: page.Next}
+	for i, o := range page.Items {
+		out.Items[i] = OrderWithLines{Order: o, Lines: lines[o.ID]}
+	}
+	return out, nil
+}
+```
+
+`$1` is the keys as an array, so the `WHERE` holds the key column to them with `= ANY($1)`; the second argument of `NewKeyed` names that column. Every key you give is in the map, with an empty slice when it has no row, and the rows of a key keep the SQL's order. The same declaration reads one row for each key, the author of every post (`FROM users WHERE id = ANY($1)`, key `"id"`). Placeholders after `$1` take the arguments after the keys (`linesOf.Load(ctx, db, ids, tenant)`). The pool's `Check` holds `$1` to an array of the key column's type, `Load` refuses more than 10000 keys (load a page at a time), and a row of a key you did not ask for is an error, never a row put under the wrong item. `pgtest.Statements(t, db, 2, ...)` holds the handler to two statements.
 
 ## Sorting and filtering a list
 

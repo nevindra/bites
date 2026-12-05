@@ -237,6 +237,27 @@ func TestTheSchemaCommandPrintsTheTablesOfTheDatabaseAsJSON(t *testing.T) {
 	t.Fatalf("no notes.title column in %s", out)
 }
 
+func TestTheDescribeCommandPrintsTheColumnsOfAStatementAndAStructThatReadsThem(t *testing.T) {
+	t.Parallel()
+	d := testDeps(t)
+	bitetest.New(t, newApp(d))
+	code, out, errOut := execute(t, readyEnv(d.DB.ConnConfig().ConnString()), "describe", "SELECT id, title, created_at FROM notes WHERE id = $1")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	var desc pg.Description
+	if err := json.Unmarshal([]byte(out), &desc); err != nil {
+		t.Fatalf("stdout is not the description as JSON: %v\n%s", err, out)
+	}
+	if len(desc.Columns) != 3 || desc.Columns[1].GoType != "string" || len(desc.Params) != 1 || !strings.Contains(strings.Join(strings.Fields(desc.Struct), " "), "Title string") {
+		t.Fatalf("description: %s", out)
+	}
+	code, _, errOut = execute(t, readyEnv(d.DB.ConnConfig().ConnString()), "describe", "SELECT nope FROM notes")
+	if code != 1 || !strings.Contains(errOut, `column "nope" does not exist`) {
+		t.Fatalf("a statement Postgres refuses: exit %d, stderr %s", code, errOut)
+	}
+}
+
 func TestACommandOfTheAppRunsFromTheBinaryWithTheSettingsOfTheEnvironmentOnly(t *testing.T) {
 	t.Parallel()
 	d := testDeps(t)

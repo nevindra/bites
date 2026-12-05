@@ -68,10 +68,11 @@ A role opens the pool with `pg.Open` and `newApp` gives `app.Manage` the pool fi
 go run . help                   # the commands, one line each
 go run . openapi > openapi.json # the API document: no settings, no database
 go run . schema                 # the database schema as JSON
+go run . describe 'SELECT ...'   # the columns of a statement, their Go types and a struct that reads them
 go run . check                  # is this configuration ready to deploy?
 ```
 
-`openapi` and `schema` are how a tool reads the routes with their wire names and the tables without a running server. `check` reads the settings, builds the app and runs `app.Check`, connects to the database and prepares every declared statement (it applies no migration, so it changes nothing), and prints a finding on its own line for each thing the development defaults leave undone (TLS to the database, `APP_TRUSTED_PROXIES`, with `-auth` the keys, `https` origins, reset and verify pages, `deliverReset` and `deliverVerification`), naming the setting and the flag; it exits 1 if there is any. Run it with the production settings before each deploy. [`bites new` in the reference](../reference/tools.md#bites-new) has the contract of each command and its exit codes.
+`openapi` and `schema` are how a tool reads the routes with their wire names and the tables without a running server, and `describe` how it learns what a statement answers before it is declared. `check` reads the settings, builds the app and runs `app.Check`, connects to the database and prepares every declared statement and holds every Feed to an index that serves its order (it applies no migration, so it changes nothing), and prints a finding on its own line for each thing the development defaults leave undone (TLS to the database, `APP_TRUSTED_PROXIES`, with `-auth` the keys, `https` origins, reset and verify pages, `deliverReset` and `deliverVerification`), naming the setting and the flag; it exits 1 if there is any. Run it with the production settings before each deploy. [`bites new` in the reference](../reference/tools.md#bites-new) has the contract of each command and its exit codes.
 
 **A command of your own is a function in `commands.go`, a `case` in the `switch` of `run` in `cli.go`, and a line of `commands` there for `help`**: the function takes the writer to print on and the pool, which the case opens from the settings in the environment (a command's arguments are its own, so there are no flags). `notes-count` is the example, with its test. A name two cases share does not compile.
 
@@ -87,7 +88,7 @@ Every route states who may call it ([Policies](./policies.md)). Without `-auth` 
 
 ## The database and the tests
 
-**The tests need a Postgres server, named by `BITES_PG_URL`, and make a schema of their own on it.** Each test calls `testDeps(t)`, which is `pgtest.Open` (a fresh schema, dropped when the test ends) and `newDeps`; `bitetest.New(t, newApp(d))` then migrates it as a role does at start, so each test starts as a deploy to an empty database does, and the tests run in parallel and keep nothing ([Using the database](./database.md#testing)). Without the variable, the tests that need Postgres skip, saying what to set. Two tests run for the whole app: `TestTheAppRegisters` builds it with no database, so a Registration refusal fails `go test`, and `TestEveryStatementFitsTheDatabase` is `pgtest.Check`, so a misspelled column fails it with its line.
+**The tests need a Postgres server, named by `BITES_PG_URL`, and make a schema of their own on it.** Each test calls `testDeps(t)`, which is `pgtest.Open` (a fresh schema, dropped when the test ends) and `newDeps`; `bitetest.New(t, newApp(d))` then migrates it as a role does at start, so each test starts as a deploy to an empty database does, and the tests run in parallel and keep nothing ([Using the database](./database.md#testing)). Without the variable, the tests that need Postgres skip, saying what to set. Two tests run for the whole app: `TestTheAppRegisters` builds it with no database, so a Registration refusal fails `go test`, and `TestEveryStatementFitsTheDatabase` is `pgtest.Check`, so a misspelled column fails it with its line, and so does a Feed no index serves, with the `CREATE INDEX` to add.
 
 ## Adding a resource
 
@@ -127,11 +128,12 @@ The session is a [cookie kept in Postgres](./security.md#keeping-a-session) by `
 
 ## Asking the application: `bites mcp`
 
-**`bites mcp` is an MCP server an agent starts in the application's directory**, and `bites new` writes the `.mcp.json` that registers it for Claude Code and similar clients ([ADR 0115](../adr/0115-bites-mcp-gives-a-coding-agent-the-routes-the-schema-the-readiness-and-the-docs-of-the-version-an-application-uses.md)). It gives six tools: `routes` and `route` (the registered routes, and one operation in full), `schema` (the database, optionally one table), `check` (deployment readiness), and `docs_search` and `docs_read` (the bites documentation of the version `go.mod` requires, never the latest one). The first four run the application's own commands, so each is also a plain command when no MCP client is around:
+**`bites mcp` is an MCP server an agent starts in the application's directory**, and `bites new` writes the `.mcp.json` that registers it for Claude Code and similar clients ([ADR 0115](../adr/0115-bites-mcp-gives-a-coding-agent-the-routes-the-schema-the-readiness-and-the-docs-of-the-version-an-application-uses.md)). It gives seven tools: `routes` and `route` (the registered routes, and one operation in full), `schema` (the database, optionally one table), `sql_describe` (what a SQL statement answers, with a struct that reads its rows, before you declare it), `check` (deployment readiness), and `docs_search` and `docs_read` (the bites documentation of the version `go.mod` requires, never the latest one). The first five run the application's own commands, so each is also a plain command when no MCP client is around:
 
 ```sh
 go run . openapi     # the OpenAPI document
 go run . schema      # the database schema as JSON; needs APP_DATABASE_URL
+go run . describe 'SELECT id, title FROM notes WHERE id = $1'  # what the statement answers, as JSON; needs APP_DATABASE_URL
 go run . check       # deployment readiness: findings, or "ready"
 ```
 

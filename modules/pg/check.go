@@ -72,6 +72,11 @@ func checkStmt(ctx context.Context, db DB, s stmt) (problems []string, err error
 		return nil, err
 	}
 	tm := conn.TypeMap()
+	if s.keys != nil && len(desc.ParamOIDs) > 0 {
+		if p := checkKeys(tm, desc.ParamOIDs[0], s.keys); p != "" {
+			problems = append(problems, p)
+		}
+	}
 	switch {
 	case s.rt == nil && len(desc.Fields) > 0:
 		return []string{fmt.Sprintf("answers rows (%s): a statement that answers rows is declared with pg.NewQuery[T], whose One and All read them", fieldNames(desc.Fields))}, nil
@@ -111,6 +116,19 @@ func checkStmt(ctx context.Context, db DB, s stmt) (problems []string, err error
 		problems = append(problems, checkTable(ctx, sub, tm, s.table, desc.ParamOIDs)...)
 	}
 	return problems, nil
+}
+
+// checkKeys holds the $1 of a Keyed to an array whose element is the keys' type, so Load's keys
+// are sent as one array and matched with = ANY($1).
+func checkKeys(tm *pgtype.Map, oid uint32, k reflect.Type) string {
+	name := typeName0(tm, oid)
+	if !strings.HasPrefix(name, "_") {
+		return fmt.Sprintf("$1 is %s, one value, and Load sends the keys as an array: write the condition as key_column = ANY($1)", name)
+	}
+	if !canEncode(tm, oid, reflect.MakeSlice(reflect.SliceOf(k), 1, 1).Interface()) {
+		return fmt.Sprintf("$1 is an array of %s, and the keys are %s, which cannot be written to it: make K the Go type of the key column, or cast $1 in the SQL", strings.TrimPrefix(name, "_"), k)
+	}
+	return ""
 }
 
 // checkTable holds a table's fields to its columns: the types of the insert's parameters, the

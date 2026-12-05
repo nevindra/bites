@@ -4,6 +4,7 @@ const KindForeignKey ConstraintKind
 const KindNotNull ConstraintKind
 const KindReferenced ConstraintKind
 const KindUnique ConstraintKind
+const MaxKeys
 const ReadCommitted Isolation
 const RepeatableRead Isolation
 const Serializable Isolation
@@ -11,6 +12,16 @@ field ConstraintError.Columns []string
 field ConstraintError.Constraint string
 field ConstraintError.Kind ConstraintKind
 field ConstraintError.Table string
+field DescribedColumn.Column string
+field DescribedColumn.GoType string
+field DescribedColumn.Name string
+field DescribedColumn.Nullable string
+field DescribedColumn.Table string
+field DescribedColumn.Type string
+field Description.Columns []DescribedColumn
+field Description.Notes []string
+field Description.Params []string
+field Description.Struct string
 field Event.Args int
 field Event.Duration time.Duration
 field Event.Err error
@@ -69,9 +80,12 @@ field TxOptions.ReadOnly bool
 field Violation.Columns []string
 field Violation.Constraint string
 func Asc(columns ...string) Order
+func CheckIndexes(ctx context.Context, db DB) error
 func Desc(columns ...string) Order
+func Describe(ctx context.Context, db DB, sql string) (Description, error)
 func NewFactory[T any](table *Table[T], build func(n int) T) *Factory[T]
 func NewFeed[T any](sql string, order Order) *Feed[T]
+func NewKeyed[K comparable, T any](sql string, key string) *Keyed[K, T]
 func NewPage[T any](sql string, order Order) *Page[T]
 func NewQuery[T any](sql string) *Query[T]
 func NewSortedFeed[T any, P SortSpec](sql string) *SortedFeed[T, P]
@@ -92,6 +106,7 @@ method DB.QueryRow func(ctx context.Context, sql string, args ...any) pgx.Row
 method Factory.Insert func(ctx context.Context, db DB, overrides ...func(*T)) (T, error)
 method Factory.Make func(overrides ...func(*T)) T
 method Feed.Fetch func(ctx context.Context, db DB, q FeedQuery, args ...any) (FeedPage[T], error)
+method Keyed.Load func(ctx context.Context, db DB, keys []K, args ...any) (map[K][]T, error)
 method Page.Fetch func(ctx context.Context, db DB, q PageQuery, args ...any) (OffsetPage[T], error)
 method Pool.Begin func(ctx context.Context) (pgx.Tx, error)
 method Pool.BeginTx func(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error)
@@ -118,12 +133,15 @@ type ConstraintError struct
 type ConstraintKind string
 type Cursor string
 type DB interface
+type DescribedColumn struct
+type Description struct
 type Event struct
 type Factory[T any] struct
 type FeedPage[T any] struct
 type FeedQuery struct
 type Feed[T any] struct
 type Isolation string
+type Keyed[K comparable, T any] struct
 type Observer func(ctx context.Context, e Event)
 type OffsetPage[T any] struct
 type Options struct

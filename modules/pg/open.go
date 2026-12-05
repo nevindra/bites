@@ -60,7 +60,7 @@ type Options struct {
 //
 // Given to Manage, the pool runs the migration sets the app brings (it is the app's Migrator),
 // then in its Check connects to the database and prepares every statement declared with
-// NewQuery, NewStatement, NewTable, NewFeed and NewPage against it, so an unreachable database,
+// NewQuery, NewStatement, NewTable, NewFeed, NewPage and NewKeyed against it, so an unreachable database,
 // a malformed URL and a statement that does not fit the schema stop the start naming the cause;
 // it feeds /readyz with Ready and is closed after the app has drained. The zero Pool is not
 // usable: make one with Open. A *Pool is safe for use from many goroutines.
@@ -173,7 +173,8 @@ func setParam(cfg *pgxpool.Config, name string, opt, def time.Duration) {
 // and a field tagged default whose column has none. A declaration that answers rows must be a
 // NewQuery and one that answers none a NewStatement. Each is prepared in a transaction that is
 // rolled back. A declaration made after Check ran is usable, and is checked by the next Check; a
-// test runs it with pgtest.Check.
+// test runs it with pgtest.Check. Check does not hold a Feed to an index (CheckIndexes does, in
+// pgtest.Check and before a deploy), so a missing index never stops the app from starting.
 func (p *Pool) Check(ctx context.Context) error {
 	if p == nil || (p.pool == nil && p.err == nil) {
 		return errors.New("pg: the Pool is the zero value: make one with pg.Open")

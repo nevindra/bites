@@ -54,6 +54,7 @@ The application is one binary whose first argument names what it runs:
 ./notes check      # is this configuration ready for production? one finding a line, exit 1 if any
 ./notes openapi    # the API document, with no database
 ./notes schema     # the database schema as JSON
+./notes describe 'SELECT id, title FROM notes'  # a statement's columns, their Go types and a struct that reads them
 ```
 
 And the API has a typed client one command away:
@@ -132,7 +133,7 @@ More in [Getting started](docs/guide/getting-started.md), which also says how to
 bites is designed so an agent that sees only the signatures, the doc comments and the refusals uses it right on the first try ([Principles](#principles)). An application made by `bites new` carries that further:
 
 - **`AGENTS.md` and skills** (add a resource, a migration, a job, a test) say the rules a change keeps and where the documentation of its version is.
-- **`bites mcp`**, registered by the generated `.mcp.json`, gives an agent the routes, the database schema, the readiness check, and a search over the bites documentation of the exact version the application requires ([ADR 0115](docs/adr/0115-bites-mcp-gives-a-coding-agent-the-routes-the-schema-the-readiness-and-the-docs-of-the-version-an-application-uses.md)). Each tool is also a plain command, so an agent with no MCP client runs `go run . openapi`.
+- **`bites mcp`**, registered by the generated `.mcp.json`, gives an agent the routes, the database schema, what a SQL statement answers before it is declared, the readiness check, and a search over the bites documentation of the exact version the application requires ([ADR 0115](docs/adr/0115-bites-mcp-gives-a-coding-agent-the-routes-the-schema-the-readiness-and-the-docs-of-the-version-an-application-uses.md)). Each tool is also a plain command, so an agent with no MCP client runs `go run . openapi`.
 - **Refusals are written to be acted on**: each one names what to change, and each has a test that holds its exact words.
 
 ## Features

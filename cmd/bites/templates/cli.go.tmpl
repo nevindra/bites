@@ -26,6 +26,7 @@ var commands = []struct{ name, summary string }{
 	{"work", "run the job queue and the schedules only, with /livez and /readyz and no routes"},
 	{"openapi", "print the OpenAPI document as JSON; needs no settings and no database"},
 	{"schema", "print the database schema as JSON: tables, columns, keys, indexes and checks"},
+	{"describe", "print what the database says of one SQL statement as JSON, without running it: its columns, their Go types, its parameters and a struct that reads its rows"},
 	{"check", "check the settings, the routes and the database for a deploy; exits 1 with each finding on its own line"},
 	{"notes-count", "print how many notes there are"},
 	{"help", "list the commands"},
@@ -63,6 +64,13 @@ func run(ctx context.Context, args, environ []string, stdout, stderr io.Writer) 
 		err = openapi(stdout, rest)
 	case "schema":
 		err = withSettings(environ, rest, func(s Settings) error { return schema(ctx, stdout, s) })
+	case "describe":
+		// The one argument is the statement; the settings are the environment's.
+		if len(rest) != 1 {
+			err = errors.New("it takes one argument, the SQL statement in quotes: describe 'SELECT id, title FROM notes WHERE id = $1'")
+			break
+		}
+		err = withSettings(environ, nil, func(s Settings) error { return describe(ctx, stdout, s, rest[0]) })
 	case "check":
 		err = check(ctx, stdout, environ, rest)
 	case "notes-count":
@@ -142,4 +150,19 @@ func schema(ctx context.Context, w io.Writer, s Settings) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(sch)
+}
+
+// describe prints what the database the settings name says of sql as JSON (pg.Describe): it
+// prepares the statement in a transaction it rolls back, so nothing is read or written, and a
+// statement Postgres refuses is the error, in Postgres's words.
+func describe(ctx context.Context, w io.Writer, s Settings, sql string) error {
+	db := pg.Open(s.DatabaseURL, pg.Options{})
+	defer db.Close()
+	d, err := pg.Describe(ctx, db, sql)
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(d)
 }

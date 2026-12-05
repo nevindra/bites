@@ -9,6 +9,8 @@ import (
 type sqlFacts struct {
 	params  int    // the highest $n outside literals, quoted names and comments
 	lock    string // "FOR UPDATE" and the like, as written; "" when the statement takes none
+	outer   bool   // a LEFT, RIGHT or FULL join, after which a NOT NULL column may be NULL
+	sets    bool   // ROLLUP, CUBE or GROUPING SETS, whose subtotal rows hold NULL in a NOT NULL column
 	problem string // an unterminated literal, quoted name, comment or dollar-quoted string
 }
 
@@ -137,6 +139,12 @@ func readSQL(sql string) sqlFacts {
 			}
 			if f.lock == "" {
 				f.lock = lockIn(words)
+			}
+			if k := len(words); k >= 2 && (words[k-1] == "JOIN" || words[k-1] == "OUTER") && (words[k-2] == "LEFT" || words[k-2] == "RIGHT" || words[k-2] == "FULL") {
+				f.outer = true
+			}
+			if k := len(words); words[k-1] == "ROLLUP" || words[k-1] == "CUBE" || (k >= 2 && words[k-2] == "GROUPING" && words[k-1] == "SETS") {
+				f.sets = true
 			}
 			i = j
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r':

@@ -22,6 +22,11 @@
 // snake_case (CreatedAt is created_at), or the name in its db tag. A column T has no field for, a
 // field no column fills and a value that cannot be read into its field are errors that name the
 // declaration, the column and the field, never skipped. A field that may be NULL is a bites.Opt.
+// Describe says what a statement answers, with a struct that reads its rows, before it is declared.
+//
+// A list is a Feed or a Page, and the rows each item of it holds are read for the whole list in
+// one statement with NewKeyed, never with a statement per item. pgtest.Check holds every Feed to an
+// index that serves its order (CheckIndexes).
 //
 // An error of Postgres that the client caused is answered by the app with its status, through the
 // core's error mechanism (ADR 0049): a missing row 404, a unique or exclusion violation 409, a

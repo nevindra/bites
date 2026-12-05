@@ -1,0 +1,51 @@
+SELECT id, created_at FROM o WHERE user_id = $1
+  params: int8
+  id           table=629711 attnum=1 origin="o.id NOT NULL"
+  created_at   table=629711 attnum=3 origin="o.created_at NOT NULL"
+SELECT q.* FROM (SELECT id, created_at FROM o WHERE user_id = $1) AS q ORDER BY created_at, id LIMIT $2
+  params: int8 int8
+  id           table=629711 attnum=1 origin="o.id NOT NULL"
+  created_at   table=629711 attnum=3 origin="o.created_at NOT NULL"
+SELECT q.*, count(*) OVER () AS bites_total FROM (SELECT id, created_at FROM o) AS q ORDER BY id LIMIT $1 OFFSET $2
+  params: int8 int8
+  id           table=629711 attnum=1 origin="o.id NOT NULL"
+  created_at   table=629711 attnum=3 origin="o.created_at NOT NULL"
+  bites_total  table=0 attnum=0 origin=""
+SELECT o.id, l.sku FROM o JOIN l ON l.order_id = o.id
+  params:
+  id           table=629711 attnum=1 origin="o.id NOT NULL"
+  sku          table=629721 attnum=3 origin="l.sku NOT NULL"
+SELECT o.id, l.sku FROM o LEFT JOIN l ON l.order_id = o.id
+  params:
+  id           table=629711 attnum=1 origin="o.id NOT NULL"
+  sku          table=629721 attnum=3 origin="l.sku NOT NULL"
+SELECT id, user_id FROM ov
+  params:
+  id           table=629736 attnum=1 origin="ov.id"
+  user_id      table=629736 attnum=2 origin="ov.user_id"
+WITH c AS (SELECT id, note FROM o) SELECT id, note FROM c
+  params:
+  id           table=629711 attnum=1 origin="o.id NOT NULL"
+  note         table=629711 attnum=4 origin="o.note"
+SELECT id + 0 AS id, count(*) AS n, coalesce(note, '') AS note FROM o GROUP BY id
+  params:
+  id           table=0 attnum=0 origin=""
+  n            table=0 attnum=0 origin=""
+  note         table=0 attnum=0 origin=""
+SELECT id, order_id, sku FROM l WHERE order_id = ANY($1)
+  params: _int8
+  id           table=629721 attnum=1 origin="l.id NOT NULL"
+  order_id     table=629721 attnum=2 origin="l.order_id NOT NULL"
+  sku          table=629721 attnum=3 origin="l.sku NOT NULL"
+SELECT id, order_id FROM l WHERE order_id = ANY($1) AND sku = $2
+  params: _int8 text
+  id           table=629721 attnum=1 origin="l.id NOT NULL"
+  order_id     table=629721 attnum=2 origin="l.order_id NOT NULL"
+SELECT user_id, count(*) AS n FROM o GROUP BY ROLLUP (user_id)
+  params:
+  user_id      table=629711 attnum=2 origin="o.user_id NOT NULL"
+  n            table=0 attnum=0 origin=""
+SELECT user_id, created_at FROM o GROUP BY GROUPING SETS ((user_id), (created_at))
+  params:
+  user_id      table=629711 attnum=2 origin="o.user_id NOT NULL"
+  created_at   table=629711 attnum=3 origin="o.created_at NOT NULL"

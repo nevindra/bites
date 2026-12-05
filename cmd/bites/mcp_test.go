@@ -156,7 +156,7 @@ func TestEveryToolIsListedWithAnInputSchemaThatIsAJSONSchemaObject(t *testing.T)
 			}
 		}
 	}
-	if got, want := strings.Join(names, ","), "routes,route,schema,check,docs_search,docs_read"; got != want {
+	if got, want := strings.Join(names, ","), "routes,route,schema,sql_describe,check,docs_search,docs_read"; got != want {
 		t.Fatalf("tools %s, want %s", got, want)
 	}
 }
@@ -220,6 +220,48 @@ func TestSchemaReturnsTheDocumentOrOneTableAndNamesTheTablesWhenOneIsUnknown(t *
 	text, isErr = callTool(t, s, "schema", `{"table":"orders"}`)
 	if !isErr || !strings.Contains(text, "the tables are notes, users") {
 		t.Fatalf("%v: %s", isErr, text)
+	}
+}
+
+func TestSQLDescribePassesTheStatementAsOneArgumentAndWritesTheColumnsNotesAndStruct(t *testing.T) {
+	s, f := newTestServer(t)
+	sql := "SELECT id, title, n FROM notes WHERE id = $1"
+	f.answers["go run . describe "+sql] = fakeResult{out: `{"columns":[
+		{"name":"id","type":"uuid","go_type":"string","nullable":"no","table":"public.notes","column":"id"},
+		{"name":"n","type":"bigint","go_type":"bites.Opt[int64]","nullable":"unknown","table":"","column":""}],
+		"params":["uuid"],"struct":"type Row struct {\n\tID string\n\tN bites.Opt[int64]\n}",
+		"notes":["the column \"n\" may or may not be NULL (it is an expression), so its field is a bites.Opt; make it int64 if it never is"]}`}
+	text, isErr := callTool(t, s, "sql_describe", `{"sql":"`+sql+`"}`)
+	if isErr {
+		t.Fatal(text)
+	}
+	for _, want := range []string{"id  uuid  go string  null no  from public.notes.id", "n  bigint  go bites.Opt[int64]  null unknown  from an expression", "$1  uuid", "Note: the column \"n\" may or may not be NULL", "Row type (rename Row):\ntype Row struct {"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the answer lacks %q:\n%s", want, text)
+		}
+	}
+	if last := f.asked[len(f.asked)-1]; last != "go run . describe "+sql {
+		t.Errorf("asked %q", last)
+	}
+	if text, isErr := callTool(t, s, "sql_describe", `{"sql":" "}`); !isErr || !strings.Contains(text, "needs sql") {
+		t.Errorf("an empty statement: %v %s", isErr, text)
+	}
+	f.answers["go run . describe SELECT 1"] = fakeResult{errOut: "app: unknown command \"describe\"; the commands are:\n", err: exitErr(2)}
+	if text, isErr := callTool(t, s, "sql_describe", `{"sql":"SELECT 1"}`); !isErr || !strings.Contains(text, "made by an older bites new") {
+		t.Errorf("an app with no describe command: %v %s", isErr, text)
+	}
+	f.answers["go run . describe SELECT nope FROM notes"] = fakeResult{errOut: "demo describe: pg: Describe: Postgres refuses the statement: column \"nope\" does not exist (SQLSTATE 42703)\n", err: exitErr(1)}
+	text, isErr = callTool(t, s, "sql_describe", `{"sql":"SELECT nope FROM notes"}`)
+	if !isErr || !strings.HasPrefix(text, `Postgres refuses the statement: column "nope" does not exist (SQLSTATE 42703)`) || strings.Contains(text, "the command failed") {
+		t.Errorf("a statement Postgres refuses is its words alone: %v %s", isErr, text)
+	}
+	f.answers["go run . describe SELECT 3"] = fakeResult{errOut: "./app.go:3: undefined: x\n", err: exitErr(1)}
+	if text, isErr := callTool(t, s, "sql_describe", `{"sql":"SELECT 3"}`); !isErr || !strings.Contains(text, "the command failed") || !strings.Contains(text, "undefined: x") {
+		t.Errorf("a build failure is a failed command: %v %s", isErr, text)
+	}
+	f.answers["go run . describe SELECT 2"] = fakeResult{out: `{"columns":[],"params":[],"struct":"","notes":[]}`}
+	if text, _ := callTool(t, s, "sql_describe", `{"sql":"SELECT 2"}`); !strings.Contains(text, "declare it with pg.NewStatement") || !strings.Contains(text, "Parameters: none") {
+		t.Errorf("a statement with no rows: %s", text)
 	}
 }
 

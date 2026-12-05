@@ -53,6 +53,9 @@ func check(ctx context.Context, stdout io.Writer, environ, args []string) error 
 	// migration, so on a database no role has started against it names the tables that are missing.
 	if err := db.Check(ctx); err != nil {
 		findings = append(findings, "database: "+oneLine(err)+"; fix the URL, or start serve, web or work once against this database, which applies the migrations")
+	} else if err := pg.CheckIndexes(ctx, db); err != nil {
+		// The app starts without these indexes; its lists slow down as the tables grow.
+		findings = append(findings, "database: "+oneLine(err))
 	}
 	for _, f := range findings {
 		fmt.Fprintln(stdout, f)

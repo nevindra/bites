@@ -1,0 +1,155 @@
+package pg
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// ordered is a declaration read in an order an index should serve: a Feed, and each sort of a
+// SortedFeed, which is a Feed of its own.
+type ordered interface {
+	declaredAt() string
+	indexOrder() (sql string, o Order)
+}
+
+func (f *Feed[T]) indexOrder() (string, Order) { return f.first, f.order }
+
+// CheckIndexes holds every declared Feed, and every sort of a SortedFeed, to an index that serves
+// its order, and returns one error listing each that has none, with the line that declared it and
+// the CREATE INDEX to add, or nil when every one has (ADR 0099). A Feed reads a page as "the next
+// rows after the cursor in this order", which Postgres answers from an index by reading only the
+// page; without one it reads and sorts every row the WHERE matches for each page, which is fast on
+// a laptop's ten rows and slow on a table that grows.
+//
+// An order is served by a valid btree index of its table whose key columns hold the order's
+// columns next to each other, in the order's order and in one direction (an index can be read
+// backwards, so one index serves Asc and Desc): (created_at, id) is served by an index on
+// (created_at, id) and by one on (user_id, created_at, id), the second being the one a feed
+// WHERE user_id = $1 wants. A partial index counts. What cannot be checked is skipped: an order
+// column that is an expression, comes from a view, or comes from another table than the rest of
+// the order. A Page is not checked, since its total counts every matching row whatever the index.
+//
+// pgtest.Check runs it in the tests and the generated application's check command before a deploy;
+// Pool.Check does not, so a missing index never stops an app from starting. It prepares each
+// Feed in a transaction rolled back after it, as Check does, and a statement that does not
+// prepare is left to Check, which reports it.
+func CheckIndexes(ctx context.Context, db DB) error {
+	if db == nil {
+		return errors.New("pg: checking the indexes: the DB is nil: give the pool")
+	}
+	registry.mu.Lock()
+	var list []ordered
+	for _, d := range registry.list {
+		if o, ok := d.(ordered); ok {
+			list = append(list, o)
+		}
+	}
+	registry.mu.Unlock()
+	var problems []string
+	said := map[string]bool{} // a SortedFeed's name and -name want the same index: one line
+	for _, d := range list {
+		sql, o := d.indexOrder()
+		p, table, err := orderIndexProblem(ctx, db, sql, o)
+		if err != nil {
+			return fmt.Errorf("pg: checking the index of %s: %w", d.declaredAt(), err)
+		}
+		if p == "" {
+			continue
+		}
+		base, _, _ := strings.Cut(d.declaredAt(), " sort ")
+		if key := base + "|" + table + "|" + strings.Join(o.cols, ","); !said[key] {
+			said[key] = true
+			problems = append(problems, d.declaredAt()+": "+p)
+		}
+	}
+	if len(problems) == 0 {
+		return nil
+	}
+	head := fmt.Sprintf("%d Feeds have no index that serves their order", len(problems))
+	if len(problems) == 1 {
+		head = "1 Feed has no index that serves its order"
+	}
+	return fmt.Errorf("pg: %s:\n\t%s", head, strings.Join(problems, "\n\t"))
+}
+
+// orderIndexProblem prepares sql, finds the table its order columns come from and returns what is
+// wrong when none of that table's indexes serves o, with the table; "" when one does or it cannot
+// be checked.
+func orderIndexProblem(ctx context.Context, db DB, sql string, o Order) (problem, table string, err error) {
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	desc, err := tx.Conn().PgConn().Prepare(ctx, "", sql, nil)
+	if err != nil {
+		return "", "", nil // Check reports a statement that does not prepare
+	}
+	origin := map[string][2]uint32{}
+	for _, f := range desc.Fields {
+		origin[f.Name] = [2]uint32{f.TableOID, uint32(f.TableAttributeNumber)}
+	}
+	var oid uint32
+	atts := make([]int16, len(o.cols))
+	for i, c := range o.cols {
+		g := origin[c]
+		if g[0] == 0 || (oid != 0 && g[0] != oid) {
+			return "", "", nil // an expression, or columns of several tables: not checked
+		}
+		oid, atts[i] = g[0], int16(g[1])
+	}
+	var kind string
+	if err := tx.QueryRow(ctx, `SELECT c.oid::regclass::text, c.relkind::text FROM pg_class c WHERE c.oid = $1`, oid).Scan(&table, &kind); err != nil {
+		return "", "", err
+	}
+	if kind != "r" && kind != "p" {
+		return "", "", nil // a view has no index of its own
+	}
+	rows, err := tx.Query(ctx, `SELECT i.indkey::int2[], i.indoption::int2[], i.indnkeyatts
+		FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am am ON am.oid = c.relam
+		WHERE i.indrelid = $1 AND i.indisvalid AND am.amname = 'btree'`, oid)
+	if err != nil {
+		return "", "", err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var keys, opts []int16
+		var nkey int16
+		if err := rows.Scan(&keys, &opts, &nkey); err != nil {
+			return "", "", err
+		}
+		if serves(keys[:nkey], opts, atts) {
+			return "", "", nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", "", err
+	}
+	cols := strings.Join(o.cols, ", ")
+	dir := "ascending"
+	if o.desc {
+		dir = "descending"
+	}
+	return fmt.Sprintf("orders the rows of %s by (%s) %s, and no index of %s holds those columns in that order, so every page reads and sorts every row its WHERE matches: add CREATE INDEX ON %s (%s) in a migration, with first any column the WHERE compares with = to a parameter (CREATE INDEX ON %s (user_id, %s) for WHERE user_id = $1)", table, cols, dir, table, table, cols, table, cols), table, nil
+}
+
+// serves reports whether an index whose key columns are keys (attribute numbers, 0 for an
+// expression) with the options opts (bit 1 DESC) holds atts next to each other in that order, all
+// in one direction.
+func serves(keys, opts []int16, atts []int16) bool {
+	for start := 0; start+len(atts) <= len(keys); start++ {
+		ok := true
+		for i, a := range atts {
+			if keys[start+i] != a || opts[start+i]&1 != opts[start]&1 {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}

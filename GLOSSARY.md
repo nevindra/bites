@@ -554,7 +554,7 @@ _Avoid_: migration group, schema (for the set), plan
 ## Database
 
 **Declaration**:
-A statement of the `pg` module made once at package level, `pg.NewQuery[T]`, `pg.NewStatement`, `pg.NewTable[T]`, `pg.NewFeed[T]`, `pg.NewPage[T]` or their sorted forms, recording the line that made it, which `pg.Pool.Check` prepares against the database and every error of the statement names.
+A statement of the `pg` module made once at package level, `pg.NewQuery[T]`, `pg.NewStatement`, `pg.NewTable[T]`, `pg.NewFeed[T]`, `pg.NewPage[T]`, their sorted forms or `pg.NewKeyed[K, T]`, recording the line that made it, which `pg.Pool.Check` prepares against the database and every error of the statement names.
 _Avoid_: raw query, inline SQL, ORM, model, repository (for the declaration), query builder
 
 **Check (of declarations)**:
@@ -572,6 +572,18 @@ _Avoid_: duplicate key error, integrity error, conflict error (for the type)
 **Contention**:
 Postgres giving up on a statement because of other transactions (a serialization failure, a deadlock, a lock `NOWAIT` could not take), `pg.ErrContention`, answered 503 with `Retry-After` and never run again by `pg` itself.
 _Avoid_: retryable error, transient error
+
+**Keyed (declaration)**:
+A Declaration that reads the rows of many keys in one statement, `pg.NewKeyed[K, T](sql, key)` with `$1` the keys as an array (`WHERE order_id = ANY($1)`), read with `Load` into a map holding every key asked; how a list and the rows each item holds are read in two statements instead of one per item (the N+1).
+_Avoid_: relation, association, eager loading, preload, data loader, batch (pgx's word for something else)
+
+**Description (of a statement)**:
+What Postgres says a statement answers before it runs, `pg.Describe`: its columns with their Postgres and Go types and whether each may be NULL (`no`, `yes`, `unknown`), its placeholders' types and a struct that reads its rows; the generated `describe` command prints it and `bites mcp`'s `sql_describe` tool reads it.
+_Avoid_: introspection, explain (that is a plan), schema (that is the database's tables)
+
+**Index check**:
+`pg.CheckIndexes`: every Feed's order held to a btree index of its table that holds the order's columns next to each other in one direction, run by `pgtest.Check` and the generated `check` command and not at start, each Feed without one a finding with the `CREATE INDEX` to add.
+_Avoid_: query plan check, EXPLAIN check, index advisor
 
 **Feed**:
 A Declaration read a page at a time after a Cursor in a fixed order (keyset paging), so a deep page costs what the first does; `pg.NewFeed`, answering `pg.FeedPage`.

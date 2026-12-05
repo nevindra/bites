@@ -20,11 +20,17 @@ main: app.Manage(pg.Open(url, pg.Options{}))      a test: pgtest.Check(t, pool)
       a table's pg_attribute                  NOT NULL with no default and no field, a default or updated tag with no default
       a table's pg_trigger                    an updated tag with no BEFORE UPDATE row trigger naming its column
     one error listing every declaration that does not fit, each with its line
+pgtest.Check and the check command, after that
+  pg.CheckIndexes: each Feed's order traced to its table, held to a btree index holding it   a finding, never a refused start
+before declaring: go run . describe 'SQL' (sql_describe in bites mcp)
+  pg.Describe: prepare, rolled back; columns, Go types, NULL as no, yes or unknown, a struct
 a request
   findUser.One(ctx, h.db, id)
     arguments counted against $n, a row lock refused outside a transaction    before sending
     columns matched to fields (kept on the declaration), rows scanned
     no row: ErrNotFound (404), two rows: an error, 23505: ConstraintError (409), 40001: ErrContention (503)
+  linesOf.Load(ctx, h.db, ids)                                      pg.NewKeyed: the rows of every key, one statement
+    $1 the keys as an array (= ANY($1)), rows grouped by the key column, every key present
 ```
 
 ## Rules
@@ -38,12 +44,14 @@ a request
 7. **A sort the client chooses is a list the declaration holds, and each allowed sort is a Feed or a Page of its own**: the type of the `Sort` field is `pg.Sort` of a spec that states the columns (`pg.SortBy`), an enum of the list, so the core answers 400 `query.sort` for any other value, the text of a request never becomes SQL, and `Check` prepares every sort. A filter is the declared SQL's own optional condition. [ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md), [ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)
 8. **A seed is a Go function over declarations, run in one transaction by `pg.Seed`, and safe to run again**: bites has no environment to refuse it in, so the application calls it from a main of its own and `pgtest.CheckSeed` holds the seeds to running twice. A factory is a function from a number to a valid row, with overrides, and no random value. [ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md)
 9. **A statement is reported, never its arguments**: the pool writes a Warn line for a statement slower than 500 ms on the request's logger, with its declaration and no value, at the cost of one allocation a statement; `pg.Observe` and `pgtest.Statements` give a test the count and the list of what ran. [ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md)
+10. **The rows of many keys are one declared statement, never one per key**: `pg.NewKeyed[K, T](sql, key)` reads them with `$1` the keys as an array and returns every key's rows, so a list and what each item holds are two statements; the relation is the declared `WHERE`, not a model, and nothing loads behind the code's back. [ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md)
+11. **What a statement answers is asked of Postgres before it is declared, and a Feed is held to its index after**: `pg.Describe` (the generated `describe` command, `sql_describe` in `bites mcp`) gives the columns, their Go types and a struct, calling NULL unknown where a join or an expression hides it, and `pg.CheckIndexes` (in `pgtest.Check` and the `check` command, not at start) names each Feed no index serves with the `CREATE INDEX` to add. [ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md), [ADR 0115](../adr/0115-bites-mcp-gives-a-coding-agent-the-routes-the-schema-the-readiness-and-the-docs-of-the-version-an-application-uses.md)
 
 ## Decisions
 
 | ADR | What it decides |
 |---|---|
-| [0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md) | `modules/pg`: declared statements, the pool and its `Check`, rows by name, `Insert`, `Update` and `Delete` from the struct, `pg.Tx`, constraint and contention errors, Feed and Page with their `FeedQuery` and `PageQuery`, sorted lists, seeds and factories, observing statements, `Open`, `pgtest` |
+| [0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md) | `modules/pg`: declared statements, the pool and its `Check`, rows by name, `Insert`, `Update` and `Delete` from the struct, `pg.Tx`, constraint and contention errors, Feed and Page with their `FeedQuery` and `PageQuery`, sorted lists, `NewKeyed`, `Describe` and `CheckIndexes`, seeds and factories, observing statements, `Open`, `pgtest` |
 | [0014](../adr/0014-services-are-plain-go-values.md) | a handler reaches the database through the struct it is a method of, with no container |
 | [0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md) | how the tables the statements read are made and changed |
 | [0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md), [0088](../adr/0088-an-error-that-carries-data-states-its-type-with-error-status-and-sends-it-with-members.md) | how an error states its status and its members, which `pg`'s errors use |
@@ -56,3 +64,5 @@ a request
 - **A Feed ordered in two directions** (newest first, then a name ascending) is not built: the row comparison needs one direction.
 - **A partial update** (only the fields a PATCH sent) is a declared statement today; an `Update` of the fields an `Opt[Null[T]]` body holds waits for an application with many of them.
 - **A database other than Postgres** is a module of its own, when an application needs one.
+- **A `NewKeyed` of a composite key** (`(tenant_id, order_id)`) is not built: pgx cannot send an array of a struct, and no application has asked.
+- **`CheckIndexes` reads the catalog, not a plan**: an index that holds the order after a column the `WHERE` does not compare with `=` passes without serving it; reading `EXPLAIN` would need rows and parameters the check does not have.

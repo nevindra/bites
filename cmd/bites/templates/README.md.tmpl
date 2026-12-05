@@ -24,6 +24,7 @@ go run . web                    # HTTP only
 go run . work                   # the job queue and its schedules only, with /livez and /readyz
 go run . openapi > openapi.json # the API document: no settings, no database
 go run . schema                 # the database schema as JSON
+go run . describe 'SELECT ...'   # what a statement answers: its columns, their Go types and a struct that reads them
 go run . check                  # is this configuration ready to deploy? one finding per line, exit 1 if any
 go run . notes-count            # the example command of the app (commands.go)
 ```

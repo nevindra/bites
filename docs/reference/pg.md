@@ -236,6 +236,44 @@ func ReadSchema(ctx context.Context, db DB) (Schema, error)
 
 ReadSchema reads the shape of the database db reaches from Postgres's catalogs and returns it as a [`Schema`](#pgschema): in four read-only queries, with no write and no lock, the ordinary and partitioned tables of the schemas on the connection's `search_path` (`current_schemas(false)`), the ones the application's statements see, so a schema another service or test makes or drops at the same time neither shows nor fails it. The generated application's `schema` command prints it as JSON ([ADR 0113](../adr/0113-a-generated-application-is-one-binary-whose-first-argument-names-what-it-runs-and-its-built-in-commands-are-what-tools-read.md)). It returns the error of the first query that fails, and for a nil `db` an error saying to give the pool.
 
+### `pg.Describe`
+
+```go
+func Describe(ctx context.Context, db DB, sql string) (Description, error)
+```
+
+Describe asks Postgres what a statement answers without running it: it prepares `sql` as [`Pool.Check`](#pgpoolcheck) does (Postgres's parse and describe of an unnamed statement, in a transaction rolled back after it, so no row is read or written) and returns a [`Description`](#pgdescription): the columns with their Postgres types, the Go type of the field that reads each and whether it may be NULL, the types of `$1`, `$2` ..., and the source of a struct named `Row` that reads the rows. It is for writing a declaration: the generated application's `describe` command prints it as JSON and `bites mcp`'s `sql_describe` tool reads that ([ADR 0115](../adr/0115-bites-mcp-gives-a-coding-agent-the-routes-the-schema-the-readiness-and-the-docs-of-the-version-an-application-uses.md)), so an agent writes the row type once and right, then declares `pg.NewQuery[Row]` with the same SQL, which `Check` holds. A statement Postgres refuses is an error in its words and with its hint (`pg: Describe: Postgres refuses the statement: relation "ordrs" does not exist (SQLSTATE 42P01)`), which `sql_describe` returns alone; empty SQL, an unterminated literal or comment, and a nil `db` are errors saying what to give. Describe declares nothing and runs nothing.
+
+The Go type of a column is chosen from its Postgres type (`bigint` is `int64`, `text` is `string`, `uuid` is `uuid.UUID` (what `bites.NewID` makes, and a `bites.ULID` field reads it too), `timestamptz` and `date` are `time.Time`, `numeric` is `pgtype.Numeric`, `jsonb` is `json.RawMessage`, an array a slice of its element), each held to pgx's scan planner before it is suggested; a type with none (an enum) is `string` when pgx reads it as text. A column that may be NULL is a `bites.Opt` of the type: "may be" is `yes` for a column of a table that allows NULL, and `unknown` for an expression, a column of a view, and any column of a statement with a `LEFT`, `RIGHT` or `FULL` join, after which a `NOT NULL` column is NULL where no row joined, or grouped by `ROLLUP`, `CUBE` or `GROUPING SETS`, whose subtotal rows hold NULL ([probe](../research/pg-column-origin/README.md)). Each `unknown` has a note saying why and that the field can be the plain type if it never is NULL.
+
+### `pg.Description`
+
+```go
+type Description struct {
+	Columns []DescribedColumn `json:"columns"`
+	Params  []string          `json:"params"`
+	Struct  string            `json:"struct"`
+	Notes   []string          `json:"notes"`
+}
+```
+
+Description is what [`Describe`](#pgdescribe) returns. `Columns` are the result's columns in order, empty for a statement that answers no rows (declared with `NewStatement`). `Params` are the Postgres types of the placeholders as Postgres prints them (`bigint`, `text[]`). `Struct` is the Go source of `type Row struct { ... }`, a field per column named in CamelCase (`user_id` is `UserID`) with a `db` tag where the field's snake_case is not the column; it is empty for no rows, and when a column cannot be a field: a column with no name (`?column?`, an expression without `AS`) or two columns of one name, each a note saying to name it with `AS`. `Notes` are what to change before declaring, or what the struct guessed. Every list is present when empty.
+
+### `pg.DescribedColumn`
+
+```go
+type DescribedColumn struct {
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	GoType   string `json:"go_type"`
+	Nullable string `json:"nullable"`
+	Table    string `json:"table"`
+	Column   string `json:"column"`
+}
+```
+
+DescribedColumn is one column of a [`Description`](#pgdescription): its `Name` in the result (the field's column), its Postgres `Type`, the `GoType` of the field that reads it as Go source (`bites.Opt[string]` when it may be NULL), `Nullable` (`no`, `yes` or `unknown`, as `Describe` says), and the `Table` (`schema.name`) and `Column` it is read from, which differs from `Name` under an `AS`; both empty for an expression.
+
 ### `pg.Schema`
 
 ```go
@@ -606,6 +644,45 @@ func (p *SortedPage[T, P]) Fetch(ctx context.Context, db DB, sort Sort[P], q Pag
 
 Fetch is [`Page.Fetch`](#pgpagefetch) in the order `sort` names; an empty or unlisted sort is refused as for `SortedFeed.Fetch`.
 
+### `pg.NewKeyed`
+
+```go
+func NewKeyed[K comparable, T any](sql string, key string) *Keyed[K, T]
+```
+
+NewKeyed declares a statement that reads the rows of many keys at once, at package level so the pool's `Check` prepares it: the lines of every order of a page, the author of every post. A list and the rows each item holds are then two statements, never one for the list and one more for each item (the N+1, which [`pgtest.Statements`](#pgteststatements) shows in a test):
+
+```go
+var linesOf = pg.NewKeyed[int64, Line](`SELECT id, order_id, sku, qty FROM lines WHERE order_id = ANY($1) ORDER BY id`, "order_id")
+var authorsOf = pg.NewKeyed[int64, User](`SELECT id, name FROM users WHERE id = ANY($1)`, "id")
+```
+
+`$1` is the keys, an array, so the SQL reads every key's rows with `= ANY($1)`; `$2` and on are the arguments `Load` is given after the keys. `key` is the column of `T` that says which key a row belongs to. `Check` holds `$1` to an array of the key column's type (`$1 is int8, one value, and Load sends the keys as an array: write the condition as key_column = ANY($1)`, `$1 is an array of text, and the keys are int64, which cannot be written to it: make K the Go type of the key column, or cast $1 in the SQL`), besides what it holds any query to. It panics, naming the line, as `NewQuery` does, and for SQL with no `$1`, a `T` that is one value, a key column `T` has no field for, and a key field that may be NULL or is not of type `K` (`the key column "user_id" is Order.UserID (string), and the keys are int64: make the field int64, or declare pg.NewKeyed[string, app.Order]`). It is SQL written by hand like every declaration, not a relation of a model: which rows belong to a key is the `WHERE`, and a join, a filter or an order is in it ([ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md)).
+
+### `pg.Keyed`
+
+```go
+type Keyed[K comparable, T any] struct { /* unexported */ }
+```
+
+Keyed is a declared statement that reads the rows of many keys at once, made by [`pg.NewKeyed`](#pgnewkeyed). Its zero value is not usable.
+
+### `pg.Keyed.Load`
+
+```go
+func (q *Keyed[K, T]) Load(ctx context.Context, db DB, keys []K, args ...any) (map[K][]T, error)
+```
+
+Load runs the statement once for all of `keys` and returns the rows of each key in the order the SQL gives them. Every key asked is in the map, with an empty slice (never nil) when it has no row, so `out[k]` is read without a check. No key sends nothing and returns an empty map; a key given twice is sent once. `args` fill `$2`, `$3` ... as for `Query.All`, and a wrong number is an error before anything is sent. More keys than [`MaxKeys`](#pgmaxkeys) is an error before anything is sent, saying to load a page at a time. A row whose key was not asked is an error naming the declaration (`read a row whose user_id is 7, which was not among the keys: hold the key column to the keys in the WHERE`), never a row put under a key it does not belong to. It costs 30 allocations for one key and 5.2 for each further key with its row, against 4.1 a row of `Query.All` ([ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md)).
+
+### `pg.MaxKeys`
+
+```go
+const MaxKeys = 10000
+```
+
+MaxKeys is the most keys one [`Keyed.Load`](#pgkeyedload) takes. The keys of a load are the rows of a page, which `FeedQuery` and `PageQuery` bound at 100, so a load past it is a list read whole, which `Load` refuses rather than send an array the size of a table.
+
 ### `pg.Open`
 
 ```go
@@ -638,7 +715,24 @@ pg: 2 of 31 declarations do not fit the database:
 	users.go:20 pg.NewQuery[app.Stats]: the column "total" is text and cannot be read into Stats.Total (int64): change the field's type, or cast the column in the SQL
 ```
 
-It prepares every declaration (query, statement, table, feed, page) linked into the program: Postgres's parse and describe of an unnamed statement in a transaction rolled back after it, so no row is read or written. Reported: what Postgres refuses (an unknown table or column, a syntax error, a parameter whose type it cannot work out), in its words and with its hint; a column `T` has no field for, a field no column fills, a column whose type pgx cannot read into its field; a `NewStatement` that answers rows and a `NewQuery` that answers none; for a table, a field whose type cannot be written to its column, a `NOT NULL` column with no default that `T` has no field for, and a `default` tag on a column with no default. A declaration made after `Check` ran is usable and is checked by the next `Check`. A test runs the same check with [`pgtest.Check`](#pgtestcheck).
+It prepares every declaration (query, statement, table, feed, page, keyed) linked into the program: Postgres's parse and describe of an unnamed statement in a transaction rolled back after it, so no row is read or written. Reported: what Postgres refuses (an unknown table or column, a syntax error, a parameter whose type it cannot work out), in its words and with its hint; a column `T` has no field for, a field no column fills, a column whose type pgx cannot read into its field; a `NewStatement` that answers rows and a `NewQuery` that answers none; for a table, a field whose type cannot be written to its column, a `NOT NULL` column with no default that `T` has no field for, and a `default` tag on a column with no default. A declaration made after `Check` ran is usable and is checked by the next `Check`. A test runs the same check with [`pgtest.Check`](#pgtestcheck). `Check` does not hold a Feed to an index; [`CheckIndexes`](#pgcheckindexes) does, in `pgtest.Check` and the `check` command, so a missing index never stops the start.
+
+### `pg.CheckIndexes`
+
+```go
+func CheckIndexes(ctx context.Context, db DB) error
+```
+
+CheckIndexes holds every declared Feed, and every sort of a `SortedFeed`, to an index that serves its order, and returns one error listing each that has none, with the line that declared it and the index to create, or nil:
+
+```text
+pg: 1 Feed has no index that serves its order:
+	orders.go:14 pg.NewFeed[app.Order]: orders the rows of orders by (created_at, id) descending, and no index of orders holds those columns in that order, so every page reads and sorts every row its WHERE matches: add CREATE INDEX ON orders (created_at, id) in a migration, with first any column the WHERE compares with = to a parameter (CREATE INDEX ON orders (user_id, created_at, id) for WHERE user_id = $1)
+```
+
+An order is served by a valid btree index of its table whose key columns hold the order's columns next to each other, in that order and in one direction, since an index is read backwards as well: `(created_at, id)` is served by an index on `(created_at, id)`, on `(user_id, created_at, id)` and on `(created_at DESC, id DESC)`, and not by one on `(created_at DESC, id ASC)`, on `(created_at, user_id, id)` or on an expression. A partial index counts. What cannot be checked is skipped, not reported: an order column that is an expression, comes from a view, or comes from another table than the rest of the order. A `SortedFeed`'s `name` and `-name` want one index and are reported once. A `Page` is not checked, since its total counts every matching row whatever the index. Each Feed is prepared in a transaction rolled back after it; one that does not prepare is left to `Check`, which reports it.
+
+It is a finding, not a refusal at start: [`pgtest.Check`](#pgtestcheck) runs it, so `go test` fails on a feed with no index, and the generated application's `check` command lists it before a deploy, while [`Pool.Check`](#pgpoolcheck) does not, so an app that lacks an index still starts. A nil `db` is an error saying to give the pool.
 
 ### `pg.Pool.Ready`
 
@@ -820,7 +914,7 @@ Begin, in `github.com/nevindra/bites/modules/pg/pgtest`, begins a transaction on
 func Check(t testing.TB, db pg.DB)
 ```
 
-Check prepares every declaration linked into the test binary against the database db reaches (the pool of `pgtest.Open` after `Migrate`, or the transaction of `Begin`) and fails the test with the list of those that do not fit, each with the line that declared it: the check [`Pool.Check`](#pgpoolcheck) makes at the start of the app, in a test. A table whose id is `GENERATED ALWAYS AS IDENTITY` passes with the field tagged `db:",default"`, which `Insert` leaves out while it is zero: the check prepares the insert with `OVERRIDING SYSTEM VALUE`, since it prepares it with every field. A `GENERATED ALWAYS AS IDENTITY` column whose field is not tagged `db:",default"` is refused, since `Insert` would write it and Postgres would refuse the row: `the column "id" of ledger is GENERATED ALWAYS AS IDENTITY, which refuses a value, and LedgerRow.ID is not tagged default, so Insert would write it and Postgres would refuse the row: tag the field db:",default"`. One test per package that declares statements, or one for the app whose test binary imports them all, is enough.
+Check prepares every declaration linked into the test binary against the database db reaches (the pool of `pgtest.Open` after `Migrate`, or the transaction of `Begin`) and fails the test with the list of those that do not fit, each with the line that declared it: the check [`Pool.Check`](#pgpoolcheck) makes at the start of the app, in a test. A table whose id is `GENERATED ALWAYS AS IDENTITY` passes with the field tagged `db:",default"`, which `Insert` leaves out while it is zero: the check prepares the insert with `OVERRIDING SYSTEM VALUE`, since it prepares it with every field. A `GENERATED ALWAYS AS IDENTITY` column whose field is not tagged `db:",default"` is refused, since `Insert` would write it and Postgres would refuse the row: `the column "id" of ledger is GENERATED ALWAYS AS IDENTITY, which refuses a value, and LedgerRow.ID is not tagged default, so Insert would write it and Postgres would refuse the row: tag the field db:",default"`. Then it runs [`pg.CheckIndexes`](#pgcheckindexes) and fails the test with each Feed whose order no index serves, and the `CREATE INDEX` to add. One test per package that declares statements, or one for the app whose test binary imports them all, is enough.
 
 ### `pgtest.Exists`
 

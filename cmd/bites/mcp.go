@@ -172,7 +172,7 @@ func (s *mcpServer) handle(line []byte) *rpcResponse {
 			"protocolVersion": protocolVersion,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 			"serverInfo":      map[string]any{"name": "bites", "version": mcpVersion()},
-			"instructions":    "Tools for the bites application in the server's directory: routes and route (the API), schema (the database), check (deployment readiness), docs_search and docs_read (the bites documentation of the version the application requires). Search the docs before guessing an API.",
+			"instructions":    "Tools for the bites application in the server's directory: routes and route (the API), schema (the database), sql_describe (what a SQL statement answers, before it is declared), check (deployment readiness), docs_search and docs_read (the bites documentation of the version the application requires). Search the docs before guessing an API.",
 		})
 	case "ping":
 		return reply(map[string]any{})
@@ -231,6 +231,8 @@ var mcpTools = []tool{
 		obj([]string{"operationId"}, map[string]any{"operationId": str("the operationId, as routes prints it")})},
 	{"schema", "Return the database schema as the application's own database sees it (go run . schema): tables, columns, keys, indexes and constraints. Use it before writing a migration or a SQL statement. It needs the app's settings (APP_DATABASE_URL), so a failure here names what is missing.",
 		obj(nil, map[string]any{"table": str("optional table name; returns only that table")})},
+	{"sql_describe", "Ask the application's database what a SQL statement answers, without running it (go run . describe): each column with its Postgres type, the Go type of the field that reads it and whether it may be NULL, the types of $1, $2 ..., and a struct that reads the rows. Use it before declaring a pg.NewQuery[T], pg.NewFeed[T] or pg.NewPage[T], and paste the struct as the row type (renamed), so pool.Check finds nothing to refuse. A statement Postgres refuses comes back in Postgres's words. It needs the app's settings (APP_DATABASE_URL) and a migrated database.",
+		obj([]string{"sql"}, map[string]any{"sql": str("one SQL statement with $1, $2 ... placeholders, as it will be declared")})},
 	{"check", "Run the deployment readiness check (go run . check): one finding a line, or one line saying ready. Use it before calling a change done, and after a change to settings, migrations or the Dockerfile. A finding says what to change.",
 		obj(nil, map[string]any{})},
 	{"docs_search", "Search the bites documentation (guide, reference, design, ADRs and the glossary) of the exact bites version this application requires. Use it before writing code against a bites name, and when a Registration refusal says to change something. It returns the best sections, each with its file, heading and anchor; open one with docs_read.",
@@ -255,6 +257,7 @@ func (s *mcpServer) call(name string, raw json.RawMessage) (string, error) {
 		Count       int    `json:"count"`
 		Path        string `json:"path"`
 		Heading     string `json:"heading"`
+		SQL         string `json:"sql"`
 	}
 	known := false
 	for _, t := range mcpTools {
@@ -297,6 +300,11 @@ func (s *mcpServer) call(name string, raw json.RawMessage) (string, error) {
 			return "", err
 		}
 		return schemaTable(out, a.Table)
+	case "sql_describe":
+		if strings.TrimSpace(a.SQL) == "" {
+			return "", errors.New("sql_describe needs sql, the statement to describe")
+		}
+		return s.describeCommand(ctx, a.SQL)
 	case "check":
 		return s.checkCommand(ctx)
 	case "docs_search":
@@ -328,6 +336,27 @@ func (s *mcpServer) appCommand(ctx context.Context, cmd string) ([]byte, error) 
 		return nil, commandFailure(s.dir, "go run . "+cmd, out, errOut, err)
 	}
 	return []byte(out), nil
+}
+
+// describeCommand runs describe, whose exit 1 for a statement Postgres refuses is an answer: the
+// agent gets Postgres's words alone, as a tool error, not a failed command.
+func (s *mcpServer) describeCommand(ctx context.Context, sql string) (string, error) {
+	out, errOut, err := s.run.Run(ctx, s.dir, "go", "run", ".", "describe", sql)
+	if err == nil {
+		return describeText([]byte(out))
+	}
+	var ee interface{ ExitCode() int }
+	const refused = "Postgres refuses the statement: "
+	if errors.As(err, &ee) && ee.ExitCode() == 1 {
+		if _, words, ok := strings.Cut(errOut, refused); ok {
+			words = strings.TrimSpace(strings.SplitN(words, "\n", 2)[0])
+			return "", errors.New(refused + words + "\nFix the SQL and describe it again; schema lists the tables and their columns.")
+		}
+	}
+	if strings.Contains(errOut, "unknown command \"describe\"") {
+		return "", errors.New("this application has no describe command: it was made by an older bites new. Add the command to cli.go as a current bites new writes it (a line in commands, a case in run, and a function that prints pg.Describe as JSON), or update bites")
+	}
+	return "", commandFailure(s.dir, "go run . describe", out, errOut, err)
 }
 
 // checkCommand runs check, whose exit 1 is an answer: its stdout holds the findings.
@@ -474,6 +503,51 @@ func routeDetail(doc map[string]any, id string) (string, error) {
 	}
 	out, err := json.MarshalIndent(found, "", "  ")
 	return string(out), err
+}
+
+// describeText writes the description the describe command printed as JSON for an agent to read:
+// a line per column, the parameters, the notes and the struct.
+func describeText(out []byte) (string, error) {
+	var d struct {
+		Columns []struct {
+			Name, Type, Nullable, Table, Column string
+			GoType                              string `json:"go_type"`
+		}
+		Params []string
+		Struct string
+		Notes  []string
+	}
+	if err := json.Unmarshal(out, &d); err != nil {
+		return "", fmt.Errorf("go run . describe did not print a JSON description: %v", err)
+	}
+	var b strings.Builder
+	if len(d.Columns) == 0 {
+		b.WriteString("The statement answers no rows: declare it with pg.NewStatement.\n")
+	} else {
+		b.WriteString("Columns:\n")
+		for _, c := range d.Columns {
+			from := "an expression"
+			if c.Table != "" {
+				from = c.Table + "." + c.Column
+			}
+			fmt.Fprintf(&b, "  %s  %s  go %s  null %s  from %s\n", c.Name, c.Type, c.GoType, c.Nullable, from)
+		}
+	}
+	if len(d.Params) == 0 {
+		b.WriteString("Parameters: none\n")
+	} else {
+		b.WriteString("Parameters:\n")
+		for i, p := range d.Params {
+			fmt.Fprintf(&b, "  $%d  %s\n", i+1, p)
+		}
+	}
+	for _, n := range d.Notes {
+		fmt.Fprintf(&b, "Note: %s\n", n)
+	}
+	if d.Struct != "" {
+		fmt.Fprintf(&b, "Row type (rename Row):\n%s\n", d.Struct)
+	}
+	return strings.TrimSuffix(b.String(), "\n"), nil
 }
 
 // schemaTable narrows the schema document to one table. The document holds its tables as an
