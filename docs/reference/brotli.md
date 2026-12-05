@@ -4,7 +4,7 @@
 
 **Guide:** [responses](../guide/responses.md) · **Design:** [responses](../design/responses.md)
 
-`github.com/nevindra/bites/modules/brotli` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core takes none of its dependency, `github.com/andybalholm/brotli`. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/brotli && go test ./...`. The decision is [ADR 0061](../adr/0061-compression-chooses-among-the-apps-encoders-by-the-clients-weights-then-the-apps-order.md), its measurements in [`docs/research/encoders/`](../research/encoders/).
+`github.com/nevindra/bites/modules/brotli` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core takes none of its dependency, `github.com/andybalholm/brotli`. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/brotli && go test ./...`. The decision is [ADR 0061](../adr/0061-compression-chooses-among-the-apps-encoders-by-the-clients-weights-then-the-apps-order.md), its measurements in [`docs/research/encoders/` at 4d6702c](https://github.com/nevindra/bites/tree/4d6702cc13c9a65b88cdf6e4248bd63f68cbb756/docs/research/encoders).
 
 ```go
 app := bites.New(bites.Options{Compression: &bites.Compression{
@@ -34,4 +34,4 @@ Decoder is the brotli [`Decoder`](./app.md#decoder) for [`Decompress`](./input.m
 const Level = 1
 ```
 
-Level is the brotli level: 1, of the matchfinder writer (`NewWriterV2`). It took 1.05 to 1.14 times the CPU of gzip at `BestSpeed` and made answers 14 to 42% smaller than gzip's on the JSON of [`docs/research/encoders/`](../research/encoders/); the classic level 4 took 4 to 7 times gzip's CPU. An app that wants another level writes its own `Encoder`.
+Level is the brotli level: 1, of the matchfinder writer (`NewWriterV2`). It took 1.05 to 1.14 times the CPU of gzip at `BestSpeed` and made answers 14 to 42% smaller than gzip's on the JSON of [`docs/research/encoders/` at 4d6702c](https://github.com/nevindra/bites/tree/4d6702cc13c9a65b88cdf6e4248bd63f68cbb756/docs/research/encoders); the classic level 4 took 4 to 7 times gzip's CPU. An app that wants another level writes its own `Encoder`.

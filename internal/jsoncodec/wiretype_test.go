@@ -11,7 +11,7 @@ import (
 
 // wmap maps a codec type onto the "wire type" that encoding/json/v2 can handle by itself: a
 // struct rebuilt with reflect.StructOf and json tags carrying the policy names (the trick
-// proven in docs/research/facts/q1-naming). Embedded structs are flattened here by hand, Opt
+// proven in docs/research/facts/q1-naming at 4d6702c). Embedded structs are flattened here by hand, Opt
 // becomes a pointer with omitempty and Null a pointer, because v2 knows neither. toWire and
 // fromWire copy a value across.
 type wmap struct {

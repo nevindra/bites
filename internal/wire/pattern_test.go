@@ -74,7 +74,7 @@ func TestEveryPatternTheDialectCheckAcceptsCompilesInEcmaScriptAndMatchesAsGoDoe
 	}
 	node, err := exec.LookPath("node")
 	if err != nil {
-		t.Skip("node is not on PATH: the ECMA-262 side is not run (docs/research/pattern-dialect runs it)")
+		t.Skip("node is not on PATH: the ECMA-262 side is not run (docs/research/pattern-dialect at 4d6702c runs it)")
 	}
 	in, _ := json.Marshal(cands)
 	cmd := exec.Command(node, "-e", `const cs=JSON.parse(require('fs').readFileSync(0,'utf8'));

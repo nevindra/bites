@@ -16,7 +16,7 @@ import (
 // exponent, each member once, every member known, every required member present) and gives up on
 // anything else, leaving the tokenizer to decode the body again from its first byte. So every
 // error, and every body outside the subset, is answered by the one decoder that always was;
-// FuzzTheFastPathAgreesWithTheTokenizer holds the two to the same result (docs/research/hotpath-mac).
+// FuzzTheFastPathAgreesWithTheTokenizer holds the two to the same result (docs/research/hotpath-mac at 4d6702c).
 
 // flatFields reports whether n is a struct the fast path can decode whole, and the mask of its
 // required members: at most 64 fields, each a bool, a number, a string or an enum, or an Opt of

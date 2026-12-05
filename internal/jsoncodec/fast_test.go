@@ -196,7 +196,7 @@ func TestAFlatBodyWhoseFieldsHaveRulesStaysOnTheFastPathUntilARuleFails(t *testi
 }
 
 // The cost of a rule on the fast path: one body, decoded into a type whose second field is a
-// plain string and into one whose second field is checked as an email (docs/research/type-rules).
+// plain string and into one whose second field is checked as an email (docs/research/type-rules at 4d6702c).
 type (
 	benchPlain   struct{ Name, Mail string }
 	benchChecked struct {

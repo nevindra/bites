@@ -55,7 +55,7 @@ func selfSigned() *tls.Config {
 	return &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
 }
 
-// routeMiddleware is BITES_MW middleware on every route (docs/research/middleware-core): each
+// routeMiddleware is BITES_MW middleware on every route (docs/research/middleware-core at 4d6702c): each
 // reads a header and the path and adds a response header, which is what most real ones do.
 // Unset or 0 it is none, the route of milestone 1. BITES_MWKIND=bare makes each a pass-through.
 func routeMiddleware() []bites.RouteOption {
@@ -81,7 +81,7 @@ func routeMiddleware() []bites.RouteOption {
 	return []bites.RouteOption{bites.Use(ms...)}
 }
 
-// The BITES_VARIANT routes (docs/research/m2-request-path): the same two requests through what
+// The BITES_VARIANT routes (docs/research/m2-request-path at 4d6702c): the same two requests through what
 // milestone 2 steps 6 to 8 and 7 added to the request path. Unset, the routes of milestone 1.
 //
 //	prov   the Input asks for a Caller, whose Provider needs a Session, whose Provider reads a header

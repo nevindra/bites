@@ -18,7 +18,7 @@ import (
 
 // Window is the window of every frame: 1 MiB. RFC 9659 lets a zstd content coding use at most
 // 8 MiB, and a smaller window is what keeps an encoder state at about 1.5 MB instead of 9 MB
-// (docs/research/encoders); an answer longer than the window is still compressed, its matches
+// (docs/research/encoders at 4d6702c); an answer longer than the window is still compressed, its matches
 // reaching back at most 1 MiB.
 const Window = 1 << 20
 

@@ -51,7 +51,7 @@ func heapAndStack() uint64 {
 
 // settle is how long the test waits after opening connections: past the engine's 100 ms, so every
 // idle connection has parked, or with WithoutParking waits on a fresh goroutine's stack (ADR 0005).
-// tlsIdleCeiling is 20% over the 11.9 KB measured in docs/research/tls-idle (ADR 0017), for a
+// tlsIdleCeiling is 20% over the 11.9 KB measured in docs/research/tls-idle at 4d6702c (ADR 0017), for a
 // connection kept on a goroutine (WithoutParking).
 const tlsIdleCeiling uint64 = 14500
 

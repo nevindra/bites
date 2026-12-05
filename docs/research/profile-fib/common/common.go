@@ -47,7 +47,7 @@ type (
 )
 
 // BlockDelay is how long GET /block sleeps in every server: 10 ms of time.Sleep, the stand-in
-// for a database call (the "block" experiment, as in docs/research/engines/run1.sh).
+// for a database call (the "block" experiment, as in docs/research/engines/run1.sh at 4d6702c).
 const BlockDelay = 10 * time.Millisecond
 
 // StartStats installs the SIGUSR1 handler: on the signal the process runs two collections, then

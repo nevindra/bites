@@ -19,7 +19,7 @@ import (
 
 // Level is the brotli level: 1, of the matchfinder writer (NewWriterV2). It took about the CPU of
 // gzip at BestSpeed and made answers 14 to 42% smaller than gzip's on the JSON of
-// docs/research/encoders; level 4 took 4 to 8 times the CPU of gzip.
+// docs/research/encoders at 4d6702c; level 4 took 4 to 8 times the CPU of gzip.
 const Level = 1
 
 // encoder is the module's Encoder: a pool of writers, each used by one answer at a time.

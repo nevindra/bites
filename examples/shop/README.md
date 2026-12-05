@@ -2,7 +2,7 @@
 
 A catalog service and an orders service, each its own program, sharing nothing but HTTP. It shows what a split into services asks of bites: a token verified by the [`jwt` module](../../docs/reference/jwt.md), a call to another service with the [`httpclient` module](../../docs/reference/httpclient.md) and a located 400 a handler returns for what that service said, a WebSocket that only sends, a stream of events, an upload and its download through the [`storage` module](../../docs/reference/storage.md), settings read by [`config.Load`](../../docs/guide/configuration.md), and a test for each. It is its own Go module (its `go.mod` replaces the framework and the modules with the folders beside it, [ADR 0070](../../docs/adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)).
 
-It began as the application an agent built in the usability test of [ADR 0077](../../docs/adr/0077-four-principles-in-the-order-they-win.md)'s first principle ([`docs/research/agent-usability/`](../../docs/research/agent-usability/report.md)), and was changed to use what that test found missing. The stores are in memory, so it runs with nothing else installed.
+It began as the application an agent built in the usability test of [ADR 0077](../../docs/adr/0077-four-principles-in-the-order-they-win.md)'s first principle ([`docs/research/agent-usability/` at 4d6702c](https://github.com/nevindra/bites/blob/4d6702cc13c9a65b88cdf6e4248bd63f68cbb756/docs/research/agent-usability/report.md)), and was changed to use what that test found missing. The stores are in memory, so it runs with nothing else installed.
 
 ## What it does
 

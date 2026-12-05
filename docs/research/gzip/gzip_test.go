@@ -14,7 +14,7 @@ import (
 	nilotest "github.com/nevindra/bites/bitetest"
 )
 
-// jsonBody is the body of docs/research/decisions-bodies: a JSON list of about n bytes, more
+// jsonBody is the body of docs/research/decisions-bodies at 4d6702c: a JSON list of about n bytes, more
 // repetitive than real data, so its ratios are optimistic.
 func jsonBody(n int) []byte {
 	var sb strings.Builder

@@ -1,9 +1,9 @@
 // The fib server of the harness (github.com/lesismal/fib v1.6.0, the version of
-// docs/research/engines). fib is an event-loop engine, not a typed framework: it has no routing
+// docs/research/engines at 4d6702c). fib is an event-loop engine, not a typed framework: it has no routing
 // by pattern, no typed decoding and no schema, so this server routes on the path by hand and
 // reads and writes JSON by hand. It is compared as an engine (see bench/README.md).
 //
-// Mode: fib.DefaultConfig() with the synchronous handler, the one docs/research/engines
+// Mode: fib.DefaultConfig() with the synchronous handler, the one docs/research/engines at 4d6702c
 // measured as "fib": the handler runs on fib's worker pool, and GET /block blocks it with
 // time.Sleep. This is NOT the "fib-async" mode (c.Retain, the sleep on another goroutine).
 //

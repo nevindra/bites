@@ -23,7 +23,7 @@ type Pattern struct {
 
 // CompilePattern compiles src, the text of a pattern tag. An empty pattern, one that does not
 // compile, and one that uses a construct outside the common subset are errors that name the
-// construct (docs/research/pattern-dialect); the caller prefixes the tag.
+// construct (docs/research/pattern-dialect at 4d6702c); the caller prefixes the tag.
 func CompilePattern(src string) (*Pattern, error) {
 	if src == "" {
 		return nil, fmt.Errorf("an empty pattern matches every value: remove the tag or write a pattern")
@@ -239,7 +239,7 @@ func isHex(c byte) bool {
 }
 
 // generalCategory is the names \p{...} may take: the Unicode general categories, whose code
-// points Go and ECMA-262 agree on (docs/research/pattern-dialect).
+// points Go and ECMA-262 agree on (docs/research/pattern-dialect at 4d6702c).
 var generalCategory = func() map[string]bool {
 	m := map[string]bool{}
 	for _, n := range strings.Fields("L Lu Ll Lt Lm Lo M Mn Mc Me N Nd Nl No P Pc Pd Ps Pe Pi Pf Po S Sm Sc Sk So Z Zs Zl Zp C Cc Cf Cs Co") {

@@ -287,7 +287,7 @@ func (ex *Exchange) ReadBody(max int64, timeout time.Duration) ([]byte, error) {
 		}
 	}
 	// A body already whole in the read buffer is not waited for, so it needs no deadline: the
-	// usual small POST skips a clock read and two timer changes (docs/research/hotpath-mac).
+	// usual small POST skips a clock read and two timer changes (docs/research/hotpath-mac at 4d6702c).
 	if req.Chunked || int64(c.r1-c.r0) < req.ContentLength {
 		c.holdBody() // before the deadline: stopping a reader goroutine moves it
 		c.setReadDeadline(s.now().Add(timeout))

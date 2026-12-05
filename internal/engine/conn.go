@@ -425,7 +425,7 @@ func (c *conn) readHot(b []byte) (int, error) {
 // runtime's guard. A connection whose requests grew its stack to 8 KiB or more (a typed route
 // does, three middleware take it to 16) had it halved at every cycle, about a hundred a second
 // under load, and the next request grew it back with a copy: 21% of a typed route's p99, 26%
-// behind three middleware (docs/research/stack-shrink/). So a hot wait blocks under a frame of
+// behind three middleware (docs/research/stack-shrink/ at 4d6702c). So a hot wait blocks under a frame of
 // padding sized to keep it above that quarter, nothing at first: a wait that finds the stack
 // moved under it (shrunk, since a blocked goroutine does not grow) takes the next tier, 1 KiB
 // for a stack of 8 KiB, 3 KiB for 16, 7 KiB for 32. A larger stack is still halved. The tier

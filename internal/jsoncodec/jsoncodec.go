@@ -5,7 +5,7 @@
 //
 // Why not encoding/json/v2 alone: v2 has no naming policy, stops at the first semantic error,
 // copies every decoded string and moves the destination to the heap (probes in
-// docs/research/facts). What stays in the standard library is everything about the grammar:
+// docs/research/facts at 4d6702c). What stays in the standard library is everything about the grammar:
 // tokens come from encoding/json/jsontext, which checks the syntax, UTF-8 and duplicate
 // member names, so this package owns only the meaning of a value, never what JSON is.
 //

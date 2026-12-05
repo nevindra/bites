@@ -53,7 +53,7 @@ type (
 )
 
 // BlockDelay is how long GET /block sleeps in every server: 10 ms of time.Sleep, the stand-in
-// for a database call (the "block" experiment, as in docs/research/engines/run1.sh).
+// for a database call (the "block" experiment, as in docs/research/engines/run1.sh at 4d6702c).
 const BlockDelay = 10 * time.Millisecond
 
 // StartStats installs the SIGUSR1 handler: on the signal the process runs two collections, then
@@ -67,7 +67,7 @@ const BlockDelay = 10 * time.Millisecond
 // With $STACKS set it appends, every 10 ms, the bytes of goroutine stacks and the number of
 // goroutines to that file, one "<ns> <stack bytes> <goroutines> <gc cycles>" line each, without
 // running a collection: the stack a connection holds under load, and whether the collector
-// shrinks it (docs/research/stack-shrink/).
+// shrinks it (docs/research/stack-shrink/ at 4d6702c).
 func StartStats() {
 	if f := os.Getenv("STACKS"); f != "" {
 		go sampleStacks(f)

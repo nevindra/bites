@@ -17,7 +17,7 @@ var ErrBadEscape = errors.New("invalid percent-escape")
 // is never reused or returned to a pool, so nothing can write into them later. The garbage
 // collector treats the string's pointer as an ordinary reference into the buffer and keeps
 // the whole buffer alive for as long as any string does (probe q6-unsafe-string in
-// docs/research/facts/report.md: 0 of 100 strings corrupted and 0 of 100 buffers collected
+// docs/research/facts/report.md at 4d6702c: 0 of 100 strings corrupted and 0 of 100 buffers collected
 // while a string was held, 100 of 100 collected once dropped). unsafe.String's own contract
 // is the same single condition: the bytes must not be modified while the string exists.
 //

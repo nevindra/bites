@@ -1,5 +1,5 @@
 // The Huma server of the harness, on net/http through the humago adapter with DefaultConfig,
-// as in docs/research/std-huma. Types and tags are the contract; validation is JSON Schema
+// as in docs/research/std-huma at 4d6702c. Types and tags are the contract; validation is JSON Schema
 // from them: the body's members are required and unknown ones refused, page is required, a
 // type mismatch is a 422 (not a 400) as problem+json. DefaultConfig also adds a "$schema"
 // member and a Link header to every JSON answer, so its responses are larger than the others.

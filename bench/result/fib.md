@@ -2,7 +2,7 @@
 
 **Run:** `cd bench && ulimit -n 524288 && OUT=out/fib-compare SERVERS="nilogo fib" EXPS="get post idle block allocs" ./run.sh`, three interleaved rounds, on 2026-10-31 from 10:53 to 10:59 WIB. Same machine, pinning, client and routes as [`milestone1.md`](milestone1.md), but built with Go 1.27.3: `bench/go.mod` asks for it since fib v1.6.0 needs it, so the toolchain switched. The nilo-go figures here are compared with fib's from the same run, not with `milestone1.md`'s. Tree: the same uncommitted tree as `milestone1.md`, plus `/block` routes in the bench servers.
 
-**What fib is here:** [fib](https://github.com/lesismal/fib) v1.6.0, an event-loop engine, in `fib.DefaultConfig()` with the synchronous handler (the mode `docs/research/engines/` measured). Its routing, JSON scanning and answers are written by hand, with the same validation rules as nilo-go's route and a plain 400 for any mistake. So it is compared as an engine with hand-written code, not as a typed framework: its CPU and allocation figures are its engine's and that code's together.
+**What fib is here:** [fib](https://github.com/lesismal/fib) v1.6.0, an event-loop engine, in `fib.DefaultConfig()` with the synchronous handler (the mode `docs/research/engines/` at 4d6702c measured). Its routing, JSON scanning and answers are written by hand, with the same validation rules as nilo-go's route and a plain 400 for any mistake. So it is compared as an engine with hand-written code, not as a typed framework: its CPU and allocation figures are its engine's and that code's together.
 
 Every figure is the mean of three rounds with the min to max in brackets.
 
@@ -29,7 +29,7 @@ No run had an error.
 
 ## What it says
 
-- **Idle connections:** fib holds 3.7 times less a connection, because an idle connection has no goroutine at all, only its registration on epoll and its buffers' bookkeeping. This is the gap [ADR 0005](../../docs/adr/0005-our-own-http1-engine-with-a-goroutine-per-connection.md) chose to accept, and it is the same as `docs/research/engines/` found.
+- **Idle connections:** fib holds 3.7 times less a connection, because an idle connection has no goroutine at all, only its registration on epoll and its buffers' bookkeeping. This is the gap [ADR 0005](../../docs/adr/0005-our-own-http1-engine-with-a-goroutine-per-connection.md) chose to accept, and it is the same as `docs/research/engines/` at 4d6702c found.
 - **CPU and throughput:** fib serves 23% more GETs and 27% more POSTs at 31% less CPU a request, with a lower tail (p999 about 0.8 ms against 1.9 to 2.2 ms). How much of that is the engine and how much is the typed decoding and problem+json answers nilo-go does and fib's hand-written route does not is not known from this run; a CPU profile of both is the next measurement.
 - **Handlers that block:** both reach the same throughput and latency, close to the ideal, but fib's worker pool grows to a goroutine a blocked handler on top of its loops, and it peaks at 2.4 times nilo-go's memory. This is the case ADR 0005 was decided on, and it holds.
 - **Allocations:** nilo-go makes 2 a request against fib's 6, though fib's are smaller.

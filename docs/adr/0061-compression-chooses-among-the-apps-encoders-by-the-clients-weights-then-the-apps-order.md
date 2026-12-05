@@ -20,7 +20,7 @@ app := bites.New(bites.WithCompression(bites.Compression{
 
 **Allocations per request: 2 for a compressed typed JSON answer, with each encoder.** gzip's row of [ADR 0003](0003-the-trade-budget.md) holds as before (`budget_test.go`); the 4 KiB typed answer of that row is exactly 2 with zstd (`TestATypedJSONAnswerOf4KiBCompressedWithZstdAllocatesTwice`, `modules/zstd`) and with brotli (`TestATypedJSONAnswerOf4KiBCompressedWithBrotliAllocatesTwice`, `modules/brotli`). The choice reads the request's headers once per registered coding and allocates nothing.
 
-**CPU per compressed answer** (the axis ADR 0031 already pays per answer, not hidden in the 10% of ADR 0003), measured on the JSON of the gzip probe with one reused state, median of three runs on the Ryzen 7 9700X, Go 1.27.3, unpinned beside other work, every row 0 allocations ([`docs/research/encoders/`](../research/encoders/bench-output.txt), the program `encoders_test.go` beside it):
+**CPU per compressed answer** (the axis ADR 0031 already pays per answer, not hidden in the 10% of ADR 0003), measured on the JSON of the gzip probe with one reused state, median of three runs on the Ryzen 7 9700X, Go 1.27.3, unpinned beside other work, every row 0 allocations ([`docs/research/encoders/` at 4d6702c](https://github.com/nevindra/bites/blob/4d6702cc13c9a65b88cdf6e4248bd63f68cbb756/docs/research/encoders/bench-output.txt), the program `encoders_test.go` beside it):
 
 | body | gzip BestSpeed | zstd (the module) | brotli 1 (the module) | brotli 4, classic |
 |---|---|---|---|---|

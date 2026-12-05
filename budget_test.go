@@ -546,7 +546,7 @@ func TestAMiddlewareThatWritesNothingInTheSlabAddsNoByteToARequest(t *testing.T)
 	// Every byte a request allocates brings the next collection nearer, and with a live heap of a
 	// megabyte the collector's frequency follows the bytes a request allocates; that is what the
 	// p99 of a route behind middleware paid for the 80 bytes it reserved for RequestID and a
-	// RateLimiter whether they were there or not (docs/research/middleware-p99/).
+	// RateLimiter whether they were there or not (docs/research/middleware-p99/ at 4d6702c).
 	target := "/users/42?expand=true&page=3"
 	base := keepAliveBytes(t, memRig(t, func(a *App) { a.Public().Post("/users/{id}", budgetHandler) }), post(target, typedBody))
 	for _, tc := range []struct {
@@ -618,7 +618,7 @@ func TestAHeaderInTheInputAndInAMiddlewareShareOneSlabOfTwiceTheHead(t *testing.
 		t.Skip("the race detector changes allocation counts")
 	}
 	// The Input copies the 380 byte value and the head copy holds it too: a slab of the head's
-	// size alone would overflow into a third allocation (ADR 0022, docs/research/decisions-middleware R10).
+	// size alone would overflow into a third allocation (ADR 0022, docs/research/decisions-middleware at 4d6702c R10).
 	c := memRig(t, func(a *App) {
 		a.Public().Get("/a", func(context.Context, budgetAuthIn) (budgetOut, error) { return budgetOut{}, nil }, Use(readsHeader))
 	})
@@ -634,7 +634,7 @@ func TestAHeaderInTheInputAndInAMiddlewareShareOneSlabOfTwiceTheHead(t *testing.
 }
 
 // BenchmarkTypedPOSTBehindMiddleware is the ns/op beside the allocation rows above: the typed POST
-// of ADR 0003 over memory with 0, 1 and 3 route middleware (docs/research/middleware-core).
+// of ADR 0003 over memory with 0, 1 and 3 route middleware (docs/research/middleware-core at 4d6702c).
 func BenchmarkTypedPOSTBehindMiddleware(b *testing.B) {
 	for _, v := range []struct {
 		n    int

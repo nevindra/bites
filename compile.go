@@ -88,7 +88,7 @@ type textSection struct {
 }
 
 // lookup finds the field whose key is name. A section of a few fields is scanned, which is
-// cheaper than hashing the name (docs/research/hotpath-mac); a larger one uses the map.
+// cheaper than hashing the name (docs/research/hotpath-mac at 4d6702c); a larger one uses the map.
 func (s *textSection) lookup(name []byte) (int, bool) {
 	if len(s.keys) <= 8 {
 		for i, k := range s.keys {

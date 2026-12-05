@@ -1,6 +1,6 @@
 // The net/http baseline of the harness: ServeMux patterns, PathValue, strconv and the
 // encoding/json decoder and encoder, the code a Go developer writes without a framework (the
-// same baseline as docs/research/std-huma). Validation is what that code does by hand: the
+// same baseline as docs/research/std-huma at 4d6702c). Validation is what that code does by hand: the
 // path id, the page and the expand flag are parsed and a failure is a 400, the body must be
 // well-formed JSON with no unknown member. It does NOT notice a missing body member, and its
 // errors are plain text, not problem+json: the weakest validation of the four, so the cheapest.

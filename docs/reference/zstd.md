@@ -4,7 +4,7 @@
 
 **Guide:** [responses](../guide/responses.md) · **Design:** [responses](../design/responses.md)
 
-`github.com/nevindra/bites/modules/zstd` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core takes none of its dependency, `github.com/klauspost/compress/zstd`. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/zstd && go test ./...`. The decision is [ADR 0061](../adr/0061-compression-chooses-among-the-apps-encoders-by-the-clients-weights-then-the-apps-order.md), its measurements in [`docs/research/encoders/`](../research/encoders/).
+`github.com/nevindra/bites/modules/zstd` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core takes none of its dependency, `github.com/klauspost/compress/zstd`. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/zstd && go test ./...`. The decision is [ADR 0061](../adr/0061-compression-chooses-among-the-apps-encoders-by-the-clients-weights-then-the-apps-order.md), its measurements in [`docs/research/encoders/` at 4d6702c](https://github.com/nevindra/bites/tree/4d6702cc13c9a65b88cdf6e4248bd63f68cbb756/docs/research/encoders).
 
 ```go
 app := bites.New(bites.Options{Compression: &bites.Compression{

@@ -4,8 +4,8 @@
 # run.sh pins, rounds interleaved:
 #
 #   step17    b2b8576 against this checkout over TCP, the routes of milestone 1 and the variants
-#             of docs/research/m2-request-path (prov, valid, mw4, log): what step 17's pass on the
-#             Mac (docs/research/hotpath-mac) is worth over a real socket
+#             of docs/research/m2-request-path at 4d6702c (prov, valid, mw4, log): what step 17's pass on the
+#             Mac (docs/research/hotpath-mac at 4d6702c) is worth over a real socket
 #   profile   docs/research/profile-fib/run.sh on this checkout: the CPU profile of bites and fib
 #             that step 17 repeats, its numbers in $OUT/profile, its profiles in its own cache
 #   compare   run.sh with bites, nethttp, huma, nilo and fib, allocs get post idle: milestone 2's

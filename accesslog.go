@@ -109,7 +109,7 @@ func (l *accessLog) End(ctx context.Context, req Request, out Outcome) {
 	at = req.AppendLogAttrs(at)
 	// The record is built here rather than by LogAttrs: its time is the End the Outcome was
 	// measured to, on the app's clock, and it has no source, which would be this line for every
-	// request. That spares a clock read and runtime.Callers (docs/research/hotpath-mac).
+	// request. That spares a clock read and runtime.Callers (docs/research/hotpath-mac at 4d6702c).
 	r := slog.NewRecord(req.run.ended, l.o.Level, "request", 0)
 	r.AddAttrs(at...)
 	lg.Handler().Handle(ctx, r)

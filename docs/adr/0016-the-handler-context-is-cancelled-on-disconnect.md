@@ -4,7 +4,7 @@ The `ctx` a typed handler receives is cancelled when the connection closes while
 
 ## How a disconnect is noticed
 
-Noticing a disconnect while the handler runs needs something watching the socket. net/http pays for that with a goroutine for every request in flight (2,003 goroutines for 1,000 blocked requests, [`docs/research/engines/`](../research/engines/report.md)). Here, on Linux:
+Noticing a disconnect while the handler runs needs something watching the socket. net/http pays for that with a goroutine for every request in flight (2,003 goroutines for 1,000 blocked requests, [`docs/research/engines/` at 4d6702c](https://github.com/nevindra/bites/blob/4d6702cc13c9a65b88cdf6e4248bd63f68cbb756/docs/research/engines/report.md)). Here, on Linux:
 
 - **One watcher goroutine per engine** owns an epoll instance of its own. A connection's descriptor is added to it with `EPOLLRDHUP` while its handler runs, and removed when the handler returns. The watcher never reads, so the bytes of a pipelined next request stay where they are.
 - **It is armed lazily.** The descriptor is added only when someone first calls the context's `Done()` or `AfterFunc`. A handler that never looks at its context pays nothing; one that queries Postgres pays two `epoll_ctl` calls against a round trip of hundreds of microseconds. Arming allocates nothing only because the hangup callback is made once per connection and reads the current context from an atomic pointer; a closure made per arming would cost an allocation a request. Off Linux, and for a wrapped connection, a goroutine reads one byte instead; a byte that arrives is kept for the next request, as net/http does.

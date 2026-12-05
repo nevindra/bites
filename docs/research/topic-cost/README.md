@@ -31,7 +31,7 @@ The 0 came after two leaks were fixed in the same change, both found by this pro
 
 Before the plans were cached per `Out` type, each `NewTopic` compiled its own encoder and decoder; the cache makes the idle Topic's bytes its whole cost. The broker's subscription is `bitetest.Broker`'s; `pgnotify`'s is a struct of two functions and a flag in a map, of the same order. A key of a `Topics` is made when its first Socket joins and dropped when the last leaves, so it costs nothing while nobody is in it; a hand-made map of Topics (`examples/chat`) does the same with more code.
 
-Reading it for a design: a socket in a Topic per User, one per Space and three per conversation costs about 5 × 300 B (if it is the first in each) or 5 × 50 B (if not), against the 1695 B an idle socket costs (`docs/research/optimisation-pass/report.md`).
+Reading it for a design: a socket in a Topic per User, one per Space and three per conversation costs about 5 × 300 B (if it is the first in each) or 5 × 50 B (if not), against the 1695 B an idle socket costs (`docs/research/optimisation-pass/report.md` at 4d6702c).
 
 Run again for the move of the fan-out into `bites/realtime` (one `Topics` type, `NewLocalBroker`, a key holding its Sockets, event readers and functions), on an AMD Ryzen 7 9700X, Go 1.27.4, Linux, the working tree of 2026-12-03 on commit 2e9ce09, pinned to cores 2,3,10,11, three runs, rounds 3 and 4 of each, against the probe of commit 2e9ce09 itself (the old API) run the same way in the same session. `cost_test.go` now holds only `TestTopicsKeyCost`, rewritten to the new API, with the key made by `fmt.Sprint` inside the measured loop as the old probe made it:
 

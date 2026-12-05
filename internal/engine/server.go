@@ -5,7 +5,7 @@
 //
 // # Why this shape
 //
-// The prototype in docs/research/engines (variant b) held 2.9 KB of heap and stack per idle
+// The prototype in docs/research/engines at 4d6702c (variant b) held 2.9 KB of heap and stack per idle
 // connection and allocated nothing per request; net/http holds about 19 KB and allocates 13
 // times. What it costs is a second read syscall per request (the one-byte read, then the rest),
 // about 5% of plain throughput, which ADR 0003 accepts for the memory axis.
