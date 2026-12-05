@@ -49,6 +49,16 @@ A change is done when it carries all five:
 - **A revision edits its ADR in place.** The Decision says the rule as it holds now; the position it replaced moves under "What was rejected" with the evidence that moved it. A new number is only for a decision that did not exist before.
 - **An ADR is argued from this repository's evidence.** nilo is a source of ideas, never a reason: an idea taken from nilo is argued again here, and nilo's ADRs are not cited as authority ([ADR 0001](docs/adr/0001-independent-of-nilo.md)).
 - **A design is stress-tested before it is recommended**: put it against concrete scenarios (the reference workload of [ADR 0002](docs/adr/0002-the-reference-workload.md), a hostile client, the ADRs it touches), and say what it fails at alongside what it solves.
+- **The guide is written terse and code first, as Bun's docs are, and every agent writing or editing a page of `docs/guide/` follows this style without exception** ([ADR 0050](docs/adr/0050-the-documentation-is-three-layers-held-by-tests.md), measured in [`docs/research/docs-prose/`](docs/research/docs-prose/README.md)). Model it on [getting-started](docs/guide/getting-started.md) and [handlers](docs/guide/handlers.md):
+  - A section is a short heading naming the feature or task (sentence case, not a sentence), at most one lead-in sentence, the code, then short prose on what to notice. Never open a section with a paragraph of definitions.
+  - Sentences are short and declarative, about 8 to 15 words, present tense; an instruction is an imperative ("To change it, set `Options.ShutdownGrace`."). "You" sparingly; no "Let's", no hype, no emoji.
+  - A paragraph is one to three sentences and at most 80 words. A chain joined by semicolons becomes bullets; a list of tags, options, limits, statuses or refusals becomes a table, with the default in its own column.
+  - A default or limit is stated with its number, in bold: "Requests in flight get **25 seconds** by default."
+  - Bold is for a short label opening a paragraph (`**Health checks:**`) or a key number, never a sentence the rest of the paragraph explains.
+  - No ADR citation in a guide page: the design page on line 5 holds the why. One plain sentence of why is fine where a reader would ask.
+  - A name is linked to its reference heading the first time it appears on a page, not every time; a section ends with "See" and a link to the page it hands off to.
+  - No fact is dropped when a page is rewritten: every rule, default, limit, refusal and HTTP exchange survives as a table row, a bullet, a short sentence, or a link to the reference heading that states it (opened and checked). Wire output in `http` and `text` blocks is shown as sent, never pretty-printed.
+  - `TestTheGuideIsWrittenInItsStyle` refuses an ADR citation, a paragraph over 80 words and a bold opening sentence; the rest is held by review, so read the page against this list before calling it done.
 - **Markdown is one paragraph per line**, never hard-wrapped, and has no em dash: `go test` holds both for this file, the README, `SECURITY.md`, the glossary, the roadmap and every ADR, guide, reference and design page, but not `docs/research/` (`TestProseIsOneParagraphALineWithNoEmDash`, `proseFiles` in `docs_test.go:67`).
 
 ## Measuring

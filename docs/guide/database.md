@@ -1,10 +1,10 @@
 # Using the database
 
-**Read and write Postgres from your handlers with the `pg` module: SQL you write by hand, declared once and checked against the database before the first request, rows read into your structs by name, transactions, the 404, 409 and 422 a client should get, and pages a client reads in turn.**
+**Read and write Postgres from handlers with the `pg` module: SQL declared once and checked against the database at start, rows read into structs by name, transactions, 404, 409 and 422 answers, and pages.**
 
 **Reference:** [`pg`](../reference/pg.md) · **Design:** [Database](../design/database.md)
 
-`github.com/nevindra/bites/modules/pg` is a module of its own on pgx v5 ([ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md)), so an application that does not use it neither downloads nor links it. Make your tables with [Migrating the database](./migrations.md) first.
+`github.com/nevindra/bites/modules/pg` is a module of its own on pgx v5. An application that does not use it neither downloads nor links it. Make your tables with [Migrating the database](./migrations.md) first.
 
 ```sh
 go get github.com/nevindra/bites/modules/pg
@@ -12,7 +12,7 @@ go get github.com/nevindra/bites/modules/pg
 
 ## Opening the pool
 
-**Open the pool in `main` and give it to `app.Manage` first**, before everything that uses it and with the migrations it applies. The app then migrates, checks every statement against the database, serves, and closes the pool last:
+Open the pool in `main` and give it to `app.Manage` first, before everything that uses it, with the migrations it applies. The app then migrates, checks every statement against the database, serves, and closes the pool last.
 
 ```go
 func main() {
@@ -33,11 +33,25 @@ func main() {
 }
 ```
 
-The zero `pg.Options` has a connect timeout of 5 s, a statement timeout of 30 s and an idle-in-transaction timeout of 60 s; a setting in the URL is kept. `pg.Open` connects to nothing and returns no error: the pool's `Check`, which the app runs after the migrations, connects, and refuses the start when the database is down, the URL is not a Postgres connection string, or a declared statement does not fit the schema (one error that lists each with its line). `/readyz` is 503 until that check has passed. Two mistakes panic at `pg.Open` naming its line: a negative `MaxConns`, and a nil Observer in `Options.Observers`.
+The zero `pg.Options` sets these timeouts. A setting in the URL is kept.
+
+| Timeout | Default |
+|---|---|
+| Connect | **5 s** |
+| Statement | **30 s** |
+| Idle in transaction | **60 s** |
+
+`pg.Open` connects to nothing and returns no error. The pool's `Check`, which the app runs after the migrations, connects. It refuses the start when:
+
+- the database is down;
+- the URL is not a Postgres connection string;
+- a declared statement does not fit the schema. One error lists each, with its line.
+
+`/readyz` is 503 until that check has passed. Two mistakes panic at `pg.Open`, naming its line: a negative `MaxConns` and a nil Observer in `Options.Observers`.
 
 ## Declaring a statement
 
-**Every statement is a package-level variable**, so the pool's `Check` can prepare it before the first request and Postgres itself says when a table or column is misspelled:
+Every statement is a package-level variable. The pool's `Check` prepares it before the first request, and Postgres itself says when a table or column is misspelled.
 
 ```go
 type User struct {
@@ -56,9 +70,19 @@ var (
 )
 ```
 
-A column fills the field whose name in snake_case it is (`CreatedAt` is `created_at`); a `db` tag names another (`` `db:"mail"` ``) and `db:"-"` leaves a field out. A column with no field, a field with no column and a NULL in a field that is not an `Opt` are errors that name the line, the column and the field, never a silent zero. `NewQuery[int64]` reads a statement of one column.
+A column fills the field whose snake_case name it is: `CreatedAt` is `created_at`. A `db` tag names another column (`` `db:"mail"` ``), and `db:"-"` leaves a field out. `NewQuery[int64]` reads a statement of one column.
 
-**Ask the database what a statement answers before you declare it.** The application `bites new` writes has a `describe` command (`go run . describe 'SELECT ...'`), which prints it as JSON, and `bites mcp` gives it to an agent as the `sql_describe` tool. Both prepare the statement without running it and give its columns with their Go types, its parameters and a struct that reads its rows. For `SELECT o.id, o.total, o.created_at, u.name FROM orders o LEFT JOIN users u ON u.id = o.user_id WHERE o.id = $1` the tool answers:
+These are errors that name the line, the column and the field, never a silent zero:
+
+- a column with no field;
+- a field with no column;
+- a NULL in a field that is not an `Opt`.
+
+### Asking what a statement answers
+
+Ask the database before you declare a statement. The application `bites new` writes has a `describe` command, `go run . describe 'SELECT ...'`, which prints the answer as JSON. `bites mcp` gives it to an agent as the `sql_describe` tool.
+
+Both prepare the statement without running it. They give its columns with their Go types, its parameters and a struct that reads its rows. For `SELECT o.id, o.total, o.created_at, u.name FROM orders o LEFT JOIN users u ON u.id = o.user_id WHERE o.id = $1` the tool answers:
 
 ```text
 Columns:
@@ -79,11 +103,25 @@ type Row struct {
 }
 ```
 
-Paste the struct as the row type, make plain the fields the notes allow (the order's own columns here, since the order is the left side of the join), and declare `pg.NewQuery[Order]` with the same SQL: the pool's `Check` finds nothing to refuse. A misspelled table or column comes back in Postgres's words, with its hint (`Postgres refuses the statement: column "totl" does not exist (SQLSTATE 42703); Perhaps you meant to reference the column "orders.total".`). Postgres does not say which side of a join a column is on, so after a `LEFT JOIN` every column is "unknown", as is a column grouped by `ROLLUP`, `CUBE` or `GROUPING SETS`, of a view or of an expression; without a join a table's `NOT NULL` column is a plain field. Without the generated application, `pg.Describe(ctx, db, sql)` returns the same [`Description`](../reference/pg.md#pgdescription).
+Paste the struct as the row type. Make plain the fields the notes allow: here the order's own columns, since the order is the left side of the join. Declare `pg.NewQuery[Order]` with the same SQL and the pool's `Check` finds nothing to refuse.
+
+A misspelled table or column comes back in Postgres's words, with its hint:
+
+```text
+Postgres refuses the statement: column "totl" does not exist (SQLSTATE 42703); Perhaps you meant to reference the column "orders.total".
+```
+
+Postgres does not say which side of a join a column is on. So the null answer is "unknown" for:
+
+- every column after a `LEFT JOIN`;
+- a column grouped by `ROLLUP`, `CUBE` or `GROUPING SETS`;
+- a column of a view or of an expression.
+
+Without a join, a table's `NOT NULL` column is a plain field. Without the generated application, `pg.Describe(ctx, db, sql)` returns the same [`Description`](../reference/pg.md#pgdescription).
 
 ## Reading
 
-**A handler holds a `pg.DB` and calls the declaration:**
+A handler holds a `pg.DB` and calls the declaration:
 
 ```go
 type Users struct{ db pg.DB }
@@ -93,9 +131,16 @@ func (h *Users) Get(ctx context.Context, in struct{ ID int64 `path:"id"` }) (Use
 }
 ```
 
-`One` with no row returns an error that `errors.Is(err, pg.ErrNotFound)` and answers a 404 with the detail `not found`; the SQL goes to the log, not the client. For your own words, answer `bites.NotFound("no such user")` when `errors.Is(err, pg.ErrNotFound)`. `One` with two rows is an error, not the first row; `All` with no row is an empty slice.
+- `One` with no row returns an error where `errors.Is(err, pg.ErrNotFound)` holds. It answers a 404 with the detail `not found`. The SQL goes to the log, not the client.
+- For your own words, answer `bites.NotFound("no such user")` when `errors.Is(err, pg.ErrNotFound)`.
+- `One` with two rows is an error, not the first row.
+- `All` with no row is an empty slice.
 
-**Loading the resource a path names is this one call, with the owner in the `WHERE`.** There is no route model binding: a Provider cannot read the path, and the line it would save is the one that says whose row it is ([ADR 0023](../adr/0023-provided-sections-are-checked-at-registration.md)). A row of another user is the same 404 as a row that does not exist, so the answer does not say that it exists:
+### Loading the resource a path names
+
+Load it in one call, with the owner in the `WHERE`. There is no route model binding: a Provider cannot read the path, and the line it would save is the one that says whose row it is.
+
+A row of another user is the same 404 as a row that does not exist, so the answer does not say that it exists.
 
 ```go
 var findNote = pg.NewQuery[Note](`SELECT id, title, created_at FROM notes WHERE id = $1 AND user_id = $2`)
@@ -108,9 +153,11 @@ func (h *Notes) Get(ctx context.Context, in struct {
 }
 ```
 
-A handler that loads the row and then changes it does both in [`pg.Tx`](#transactions), reading it `FOR UPDATE`; a `DELETE` or an `UPDATE` by the key and the owner is one `ExecOne`, whose no row is the same 404.
+A handler that loads the row and then changes it does both in [`pg.Tx`](#transactions), reading it `FOR UPDATE`. A `DELETE` or an `UPDATE` by the key and the owner is one `ExecOne`, whose no row is the same 404.
 
-**An optional filter is part of the declared SQL**, and a `bites.Opt` argument is NULL when absent:
+### Optional filters
+
+An optional filter is part of the declared SQL. A `bites.Opt` argument is NULL when absent.
 
 ```go
 var ordersByStatus = pg.NewQuery[Order](`SELECT id, status, total FROM orders
@@ -124,11 +171,11 @@ func (h *Orders) List(ctx context.Context, in struct {
 }
 ```
 
-A statement whose text you build at run time cannot be declared and is checked by nothing; keep the variation in the SQL as above.
+A statement whose text you build at run time cannot be declared and is checked by nothing. Keep the variation in the SQL as above.
 
 ## Writing
 
-**Insert and update from the struct, through its declared table:**
+Insert and update from the struct, through its declared table:
 
 ```go
 func (h *Users) Create(ctx context.Context, in struct{ Body NewUser }) (bites.Created[User], error) {
@@ -137,9 +184,15 @@ func (h *Users) Create(ctx context.Context, in struct{ Body NewUser }) (bites.Cr
 }
 ```
 
-`Insert` returns the row as stored, with the key and the defaults. A field tagged `` `db:",default"` `` is left out while it is zero, so `ID` comes from the `bigserial` and `CreatedAt` from `DEFAULT now()`; set it and it is written. `Update` writes every field but the key to the row the key finds (the field `ID`, or the fields tagged `` `db:",key"` ``), leaves a zero `default` field as stored, and is `ErrNotFound` when no row has the key. To change only some columns, declare the `UPDATE` with `NewQuery` or `NewStatement`.
+`Insert` returns the row as stored, with the key and the defaults. A field tagged `` `db:",default"` `` is left out while it is zero, so `ID` comes from the `bigserial` and `CreatedAt` from `DEFAULT now()`. Set it and it is written.
 
-**`updated_at` is set by the database, and the field says so with `` `db:",updated"` ``.** `Insert` and `Update` never write it, whatever it holds, and read it back; the column's `DEFAULT now()` sets it on an insert and a trigger on every update, so a declared `UPDATE` sets it too. The pool's `Check` refuses the tag until the migration has both, and its message gives this SQL:
+`Update` writes every field but the key to the row the key finds. The key is the field `ID`, or the fields tagged `` `db:",key"` ``. It leaves a zero `default` field as stored and is `ErrNotFound` when no row has the key. To change only some columns, declare the `UPDATE` with `NewQuery` or `NewStatement`.
+
+### `updated_at`
+
+The database sets `updated_at`, and the field says so with `` `db:",updated"` ``. `Insert` and `Update` never write it, whatever it holds, and read it back. The column's `DEFAULT now()` sets it on an insert, and a trigger sets it on every update, so a declared `UPDATE` sets it too.
+
+The pool's `Check` refuses the tag until the migration has both. Its message gives this SQL:
 
 ```sql
 CREATE TABLE notes (
@@ -161,11 +214,17 @@ type Note struct {
 }
 ```
 
-The function is made once, in the first migration that needs it, and every table with an `updated_at` gets its own `CREATE TRIGGER`. `now()` is the time the transaction began, so two writes in one `pg.Tx` share it.
+Make the function once, in the first migration that needs it. Every table with an `updated_at` gets its own `CREATE TRIGGER`. `now()` is the time the transaction began, so two writes in one `pg.Tx` share it.
 
-**`Update` writes every column but the key, so the last write wins on all of them.** A row read, changed and written back undoes what another request wrote to it in between, and nothing fails. When the new value depends on the old one (a balance, a counter, a status that may only move forward), read the row with `SELECT ... FOR UPDATE` inside `pg.Tx` and update through that transaction, as the example under [Transactions](#transactions) does. A row that only one request writes at a time needs nothing more.
+### The last write wins
 
-**`Delete` removes the row of a key and is `ErrNotFound` when none was there**, so a handler that returns its error answers a second `DELETE` of the same row with a 404:
+`Update` writes every column but the key. A row read, changed and written back undoes what another request wrote to it in between, and nothing fails.
+
+When the new value depends on the old one (a balance, a counter, a status that may only move forward), read the row with `SELECT ... FOR UPDATE` inside `pg.Tx` and update through that transaction, as the example under [Transactions](#transactions) does. A row that only one request writes at a time needs nothing more.
+
+### Deleting
+
+`Delete` removes the row of a key and is `ErrNotFound` when none was there. A handler that returns its error answers a second `DELETE` of the same row with a 404.
 
 ```go
 func (h *Users) Remove(ctx context.Context, in struct{ ID int64 `path:"id"` }) (bites.NoContent, error) {
@@ -173,22 +232,26 @@ func (h *Users) Remove(ctx context.Context, in struct{ ID int64 `path:"id"` }) (
 }
 ```
 
-A row that others still refer to is a `ConstraintError` answered 409. A delete by anything but the key is a `NewStatement`. There is no `Upsert`: whether a conflict does nothing, replaces every column or some, and on which constraint, is not one shape, so write the `INSERT ... ON CONFLICT` as a declared statement and `Check` prepares it.
+- A row that others still refer to is a `ConstraintError`, answered 409.
+- A delete by anything but the key is a `NewStatement`.
+- There is no `Upsert`. Whether a conflict does nothing, replaces every column or some, and on which constraint, is not one shape. Write the `INSERT ... ON CONFLICT` as a declared statement and `Check` prepares it.
 
-**A duplicate is a 409 and a missing referred row a 422**, each a problem+json naming the constraint and its columns but never the values:
+### Duplicates and missing references
+
+A duplicate is a 409 and a missing referred row is a 422. Each is a problem+json that names the constraint and its columns, never the values:
 
 ```json
 {"title":"Conflict","status":409,"detail":"a record with these values already exists","constraint":"users_email_key","columns":["email"]}
 ```
 
-State the members on the routes that write, so the API document describes them; keep the options in a variable for a group of routes:
+State both on the routes that write, so the API document describes them. Keep the options in a variable for a group of routes:
 
 ```go
 writes := []bites.RouteOption{bites.ErrorStatus[pg.Violation](409), bites.ErrorStatus[pg.Violation](422)}
 app.Public().Post("/api/users", createUser, writes...)
 ```
 
-**To answer a field's location instead**, find the constraint you know:
+To answer a field's location instead, find the constraint you know:
 
 ```go
 u, err := users.Insert(ctx, h.db, user)
@@ -198,11 +261,11 @@ if errors.As(err, &ce) && ce.Constraint == "users_email_key" {
 }
 ```
 
-A NOT NULL or CHECK violation is a 500 logged with the constraint: the code sent what the schema refuses, so validate that rule in the Input.
+A NOT NULL or CHECK violation is a 500 logged with the constraint. The code sent what the schema refuses, so validate that rule in the Input.
 
 ## Transactions
 
-**Run statements that must happen together in `pg.Tx`, through the `tx` it gives:**
+Run statements that must happen together in `pg.Tx`, through the `tx` it gives:
 
 ```go
 var lockAccount = pg.NewQuery[Account](`SELECT id, balance FROM accounts WHERE id = $1 FOR UPDATE`)
@@ -218,13 +281,25 @@ err := pg.Tx(ctx, h.db, pg.TxOptions{}, func(tx pg.DB) error {
 })
 ```
 
-It commits when the function returns nil and rolls back when it returns an error or panics, with a context a leaving client does not cancel. Return every statement's error: a transaction whose statement failed cannot commit. Inside another transaction it is a savepoint. `pg.TxOptions{Isolation: pg.Serializable, ReadOnly: true}` sets the level and the access.
+- It commits when the function returns nil.
+- It rolls back when the function returns an error or panics, with a context a leaving client does not cancel.
+- Return every statement's error: a transaction whose statement failed cannot commit.
+- Inside another transaction it is a savepoint.
+- `pg.TxOptions{Isolation: pg.Serializable, ReadOnly: true}` sets the level and the access.
 
-**A row lock outside a transaction is refused** (`the SQL takes a row lock (FOR UPDATE) ... run it inside pg.Tx`), since the lock would end with the statement. **A serialization failure, a deadlock and a `NOWAIT` lock that was taken** are `pg.ErrContention` and answer 503 with `Retry-After: 1`; `pg.Tx` does not run your function again, because it cannot see what else the function did. Loop on `errors.Is(err, pg.ErrContention)` yourself when the function only touches the database.
+A row lock outside a transaction is refused, since the lock would end with the statement:
+
+```text
+the SQL takes a row lock (FOR UPDATE) ... run it inside pg.Tx
+```
+
+A serialization failure, a deadlock and a `NOWAIT` lock that was taken are `pg.ErrContention`. They answer 503 with `Retry-After: 1`. `pg.Tx` does not run your function again, because it cannot see what else the function did. Loop on `errors.Is(err, pg.ErrContention)` yourself when the function only touches the database.
 
 ## Pages
 
-**A list a client scrolls is a Feed**, read after a cursor in an order whose last column is unique:
+### A Feed
+
+A list a client scrolls is a Feed, read after a cursor in an order whose last column is unique:
 
 ```go
 var ordersOf = pg.NewFeed[Order](`SELECT id, total, created_at FROM orders WHERE user_id = $1`,
@@ -238,9 +313,25 @@ func (h *Orders) List(ctx context.Context, in struct {
 }
 ```
 
-The answer is `{"items": [...], "next": "..."}`, and the client sends `next` back as `?after=`; the last page has no `next`. Write the SQL without `ORDER BY` or `LIMIT`; give it an index that ends with the order's columns (`(user_id, created_at, id)`) and every page costs what the first does. **`pgtest.Check` fails a Feed no index serves**, with the line and the `CREATE INDEX` to add (`orders the rows of orders by (created_at, id) descending, and no index of orders holds those columns in that order ...`), and the generated `check` command lists it before a deploy; the app still starts without it. An index serves the order when it holds the order's columns next to each other in one direction, after any columns the `WHERE` compares with `=`; each sort of a `NewSortedFeed` needs its own ([`pg.CheckIndexes`](../reference/pg.md#pgcheckindexes)). `pg.FeedQuery` holds the paging parameters and their rules as tags: `limit` is 1 to 100 and 50 when absent, `after` is a cursor, and anything else is a 400 naming `query.limit` or `query.after`, with the bounds in the API document. Pass the struct the request decoded: a `pg.FeedQuery{}` built by hand has no limit, and `Fetch` refuses it. A cursor a client changed is a 400.
+The answer is `{"items": [...], "next": "..."}`. The client sends `next` back as `?after=`. The last page has no `next`.
 
-**A table a person pages through by number is a Page**, with the total from the same statement:
+- Write the SQL without `ORDER BY` or `LIMIT`.
+- Give it an index that ends with the order's columns, `(user_id, created_at, id)`, and every page costs what the first does.
+- `pg.FeedQuery` holds the paging parameters and their rules as tags: `limit` is 1 to 100 and **50** when absent, and `after` is a cursor. Anything else is a 400 naming `query.limit` or `query.after`, with the bounds in the API document.
+- Pass the struct the request decoded. A `pg.FeedQuery{}` built by hand has no limit, and `Fetch` refuses it.
+- A cursor a client changed is a 400.
+
+`pgtest.Check` fails a Feed no index serves, with the line and the `CREATE INDEX` to add. The generated `check` command lists it before a deploy. The app still starts without it.
+
+```text
+orders the rows of orders by (created_at, id) descending, and no index of orders holds those columns in that order ...
+```
+
+An index serves the order when it holds the order's columns next to each other in one direction, after any columns the `WHERE` compares with `=`. Each sort of a `NewSortedFeed` needs its own. See [`pg.CheckIndexes`](../reference/pg.md#pgcheckindexes).
+
+### A Page
+
+A table a person pages through by number is a Page, with the total from the same statement:
 
 ```go
 var usersByName = pg.NewPage[User](`SELECT id, email, name, age, created_at FROM users WHERE org_id = $1`,
@@ -250,11 +341,11 @@ page, err := usersByName.Fetch(ctx, h.db, in.PageQuery, in.OrgID) // pg.PageQuer
 // {"items": [...], "total": 47, "offset": 20}
 ```
 
-`pg.PageQuery.Offset` stops at 10000 (`validate:"min=0,max=10000"` on its field), and a `limit` at 100; a list deeper than that is a Feed.
+`pg.PageQuery.Offset` stops at **10000** (`validate:"min=0,max=10000"` on its field), and a `limit` at **100**. A list deeper than that is a Feed.
 
 ## The rows each item of a list holds
 
-**Read the rows of every item of a page in one statement with `pg.NewKeyed`**, never one statement per item. A loop that calls `One` or `All` for each item is the N+1: 51 statements for a page of 50, fast on a laptop and slow under load.
+Read the rows of every item of a page in one statement with `pg.NewKeyed`, never one statement per item. A loop that calls `One` or `All` for each item is the N+1: 51 statements for a page of 50, fast on a laptop and slow under load.
 
 ```go
 type Line struct {
@@ -295,11 +386,20 @@ func (h *Orders) List(ctx context.Context, in struct {
 }
 ```
 
-`$1` is the keys as an array, so the `WHERE` holds the key column to them with `= ANY($1)`; the second argument of `NewKeyed` names that column. Every key you give is in the map, with an empty slice when it has no row, and the rows of a key keep the SQL's order. The same declaration reads one row for each key, the author of every post (`FROM users WHERE id = ANY($1)`, key `"id"`). Placeholders after `$1` take the arguments after the keys (`linesOf.Load(ctx, db, ids, tenant)`). The pool's `Check` holds `$1` to an array of the key column's type, `Load` refuses more than 10000 keys (load a page at a time), and a row of a key you did not ask for is an error, never a row put under the wrong item. `pgtest.Statements(t, db, 2, ...)` holds the handler to two statements.
+- `$1` is the keys as an array, so the `WHERE` holds the key column to them with `= ANY($1)`. The second argument of `NewKeyed` names that column.
+- Every key you give is in the map, with an empty slice when it has no row. The rows of a key keep the SQL's order.
+- The same declaration reads one row for each key: the author of every post is `FROM users WHERE id = ANY($1)` with key `"id"`.
+- Placeholders after `$1` take the arguments after the keys: `linesOf.Load(ctx, db, ids, tenant)`.
+- The pool's `Check` holds `$1` to an array of the key column's type.
+- `Load` refuses more than **10000** keys. Load a page at a time.
+- A row of a key you did not ask for is an error, never a row put under the wrong item.
+- `pgtest.Statements(t, db, 2, ...)` holds the handler to two statements.
 
 ## Sorting and filtering a list
 
-**Let the client choose the order from a list you write**, with `NewSortedFeed` or `NewSortedPage`. Say what may be sorted by in a type with one method, and make the `Sort` field a `pg.Sort` of it:
+### Sorting
+
+Let the client choose the order from a list you write, with `NewSortedFeed` or `NewSortedPage`. Say what may be sorted by in a type with one method, and make the `Sort` field a `pg.Sort` of it:
 
 ```go
 type UserSort struct{}
@@ -320,16 +420,20 @@ func (h *Users) List(ctx context.Context, in struct {
 }
 ```
 
-`?sort=name` is ascending and `?sort=-name` descending; anything else (`?sort=password_hash`) is a 400 at `query.sort` that lists the values, and the API document lists them too. The text of the request never reaches the SQL: each allowed sort is a Feed declared at package level, which the pool's `Check` prepares like any other. `Unique` is a column unique among the rows (an id), which ends every order so rows that tie are neither skipped nor repeated. Four things to know:
+`?sort=name` is ascending and `?sort=-name` descending. Anything else, such as `?sort=password_hash`, is a 400 at `query.sort` that lists the values. The API document lists them too.
 
-- Give each sort an index that ends in the unique column (`(org_id, name, id)`), or each page of that sort sorts the matches. Nothing checks this.
-- A column that may be NULL cannot be sorted by, as in any Feed: select `coalesce(...)` in the SQL.
-- A cursor belongs to the sort that made it: a client that changes `sort` starts again from the first page, and a cursor sent with another sort is a 400.
-- One column and the unique one: `?sort=status,-created_at` is not built. List a computed column in the SQL when you need a combination.
+The text of the request never reaches the SQL. Each allowed sort is a Feed declared at package level, which the pool's `Check` prepares like any other. `Unique` is a column unique among the rows, such as an id. It ends every order, so rows that tie are neither skipped nor repeated.
+
+- Give each sort an index that ends in the unique column, `(org_id, name, id)`, or each page of that sort sorts the matches. Nothing checks this.
+- A column that may be NULL cannot be sorted by, as in any Feed. Select `coalesce(...)` in the SQL.
+- A cursor belongs to the sort that made it. A client that changes `sort` starts again from the first page, and a cursor sent with another sort is a 400.
+- One column and the unique one only: `?sort=status,-created_at` is not built. List a computed column in the SQL when you need a combination.
 
 A Page is the same, with `NewSortedPage` and `Fetch(ctx, db, sort, pageQuery, args...)`.
 
-**A filter needs nothing more than the declared SQL.** Write each optional condition so it is true when its argument is NULL, and pass the query field's `bites.Opt` as it is (an absent `Opt` is NULL):
+### Filtering
+
+A filter needs nothing more than the declared SQL. Write each optional condition so it is true when its argument is NULL, and pass the query field's `bites.Opt` as it is. An absent `Opt` is NULL.
 
 ```go
 var usersFiltered = pg.NewQuery[User](`SELECT id, email, name, age, created_at FROM users
@@ -342,13 +446,17 @@ var usersFiltered = pg.NewQuery[User](`SELECT id, email, name, age, created_at F
 users, err := usersFiltered.All(ctx, h.db, in.OrgID, in.Status, in.MinAge, in.Roles)
 ```
 
-A `?filter[status]=x` map is read by the handler into those arguments, and its allowed keys are decided by the map key type's `UnmarshalText`. Put the same conditions in a `NewFeed` or `NewPage` and the list pages. There is no filter language.
+A `?filter[status]=x` map is read by the handler into those arguments. The map key type's `UnmarshalText` decides its allowed keys. Put the same conditions in a `NewFeed` or `NewPage` and the list pages. There is no filter language.
 
 ## Identifiers that are not a sequence
 
-**Give a row an identifier a client cannot guess and an index can append to: make it with `bites.NewID(ctx)` or `bites.NewULID(ctx)`, and keep it in a `uuid` column.** A `bigserial` in a URL (`/orders/1043`) tells a client how many orders there are and where the next one is; a random version 4 UUID hides that and scatters every insert over the primary key index. Both generators write the time in milliseconds on the app's clock in the first 48 bits, so a row made later sorts after a row made earlier, and the rest is random ([ADR 0109](../adr/0109-a-public-id-is-a-uuid-version-7-or-a-ulid-made-on-the-apps-clock-and-ordered-by-when-it-was-made.md)).
+Give a row an identifier a client cannot guess and an index can append to. Make it with `bites.NewID(ctx)` or `bites.NewULID(ctx)` and keep it in a `uuid` column.
 
-**Choose by how the identifier is shown.**
+A `bigserial` in a URL (`/orders/1043`) tells a client how many orders there are and where the next one is. A random version 4 UUID hides that and scatters every insert over the primary key index.
+
+Both generators write the time in milliseconds on the app's clock in the first 48 bits, so a row made later sorts after a row made earlier. The rest is random.
+
+Choose by how the identifier is shown.
 
 | | `bites.NewID(ctx)`, a `uuid.UUID` | `bites.NewULID(ctx)`, a `bites.ULID` |
 |---|---|---|
@@ -358,7 +466,7 @@ A `?filter[status]=x` map is read by the handler into those arguments, and its a
 | A 400 says | `expected a UUID` | `expected a ULID: 26 characters of Crockford base32` |
 | Column | `uuid` | `uuid`, the same 16 bytes, so the index is as small and as ordered |
 
-An application whose identifiers are ULIDs still has a `uuid` column; only what the client sees differs. The two are never accepted for each other.
+An application whose identifiers are ULIDs still has a `uuid` column. Only what the client sees differs. The two are never accepted for each other.
 
 ```sql
 CREATE TABLE notes (
@@ -381,20 +489,20 @@ func (h *Notes) Create(ctx context.Context, in struct{ Body struct{ Body string 
 }
 ```
 
-`pg` stores and reads both with no tag: pgx does a `uuid.UUID`, and `ULID` carries `Value` and `Scan`. A ULID over a `text` column passes the pool's `Check` and reads back, but a write stores the 36 characters of uuid text, so use a `uuid` column.
+`pg` stores and reads both with no tag: pgx does a `uuid.UUID`, and `ULID` carries `Value` and `Scan`. A ULID over a `text` column passes the pool's `Check` and reads back, but a write stores the 36 characters of uuid text. Use a `uuid` column.
 
-**What to know:**
+What to know:
 
-- **`ctx` is how a test fixes the time.** `bites.NewID(ctx)` reads `bites.Now(ctx)`, so under `bitetest.NewClock()` the identifiers carry the fixed time, and three rows created in one test sort in the order they were created because the counter in the identifier keeps them strictly increasing, with no sleep. Advance the clock and the next one carries the later time. A `ctx` of no app (`context.Background()`) uses the machine's clock.
-- **Do not use `uuid.New()` for a key.** It is version 4, random, and scatters the index. The identifier states when the row was made to the millisecond; if that must not show, use `uuid.NewV4()` and give up the order.
-- **Do not mix the app's identifiers and `uuidv7()` of the database in a list that must be ordered within one millisecond.** Each orders its own; across them the order inside a millisecond is not creation order.
+- **`ctx` is how a test fixes the time.** `bites.NewID(ctx)` reads `bites.Now(ctx)`. Under `bitetest.NewClock()` the identifiers carry the fixed time. Three rows created in one test sort in creation order, because the counter in the identifier keeps them strictly increasing, with no sleep. Advance the clock and the next one carries the later time. A `ctx` of no app (`context.Background()`) uses the machine's clock.
+- **Do not use `uuid.New()` for a key.** It is version 4, random, and scatters the index. The identifier states when the row was made to the millisecond. If that must not show, use `uuid.NewV4()` and give up the order.
+- **Do not mix the app's identifiers and the database's `uuidv7()` in a list that must be ordered within one millisecond.** Each orders its own. Across them the order inside a millisecond is not creation order.
 - **Order across instances is by time only.** Two instances in one millisecond interleave by the random bits. A total order across instances is a sequence the database owns.
-- **A zero identifier is an unset field.** `uuid.UUID{}` and `bites.ULID{}` are never made by the generators; a client that sends one gets a 404, as for any identifier no row has.
-- **One identifier per resource is a type of your own.** `bites` makes no `ID[User]`; `type UserID struct{ uuid.UUID }` registered with `bites.TextFormat[UserID]("uuid")` is read with `expected a UUID` and keeps a note's identifier out of a user's place.
+- **A zero identifier is an unset field.** `uuid.UUID{}` and `bites.ULID{}` are never made by the generators. A client that sends one gets a 404, as for any identifier no row has.
+- **One identifier per resource is a type of your own.** `bites` makes no `ID[User]`. `type UserID struct{ uuid.UUID }` registered with `bites.TextFormat[UserID]("uuid")` is read with `expected a UUID` and keeps a note's identifier out of a user's place.
 
 ## Seeding and factories
 
-**Load the data a development database starts from with `pg.Seed`**, from a main of its own, after the migrations:
+Load the data a development database starts from with `pg.Seed`, from a main of its own, after the migrations:
 
 ```go
 // cmd/seed/main.go: the production image builds ./cmd/server and not this
@@ -421,15 +529,19 @@ func main() {
 }
 ```
 
-The seeds run in order in one transaction, so a seed that fails leaves none applied and the error names the function. **Every seed must be safe to run again** (`ON CONFLICT DO NOTHING`, or look first), because it will be: the next developer, the next deploy. bites has no environment, so it cannot refuse a seed in production; keep the call in a main the production image does not build, and let a test hold the seeds to running twice:
+The seeds run in order in one transaction. A seed that fails leaves none applied, and the error names the function.
+
+Every seed must be safe to run again (`ON CONFLICT DO NOTHING`, or look first), because it will be: the next developer, the next deploy. bites has no environment, so it cannot refuse a seed in production. Keep the call in a main the production image does not build, and let a test hold the seeds to running twice:
 
 ```go
 func TestTheSeedsAreSafeToRunAgain(t *testing.T) { pgtest.CheckSeed(t, pool, seedPlans, seedAdmin) }
 ```
 
-Reference data every environment needs (the plans themselves, the roles) belongs in a migration, which runs once. A seed is for the rest, and it is Go so it can hash a password with a [`password.Hasher`](../reference/password.md).
+Reference data every environment needs, the plans themselves or the roles, belongs in a migration, which runs once. A seed is for the rest. It is Go so it can hash a password with a [`password.Hasher`](../reference/password.md).
 
-**Build rows for a test or a seed with a factory**, which is a function from a number to a valid row:
+### Factories
+
+Build rows for a test or a seed with a factory, a function from a number to a valid row:
 
 ```go
 var userFactory = pg.NewFactory(users, func(n int) User {
@@ -441,17 +553,26 @@ ada := pgtest.Insert(t, db, userFactory, func(u *User) { u.Name = "Ada" })
 order := pgtest.Insert(t, db, orderFactory, func(o *Order) { o.UserID = u.ID }) // the parent first
 ```
 
-`n` is 1 for the first row the factory makes, then 2, so unique columns do not clash, from any goroutine. Leave a field tagged `default` unset and the column's default applies. A factory makes rows of one table: the user an order refers to is inserted on the line before and given by an override. `userFactory.Make(...)` builds the row without the database, and `userFactory.Insert(ctx, db, ...)` returns the error for a seed, where there is no test to fail.
+- `n` is 1 for the first row the factory makes, then 2, so unique columns do not clash, from any goroutine.
+- Leave a field tagged `default` unset and the column's default applies.
+- A factory makes rows of one table. The user an order refers to is inserted on the line before and given by an override.
+- `userFactory.Make(...)` builds the row without the database.
+- `userFactory.Insert(ctx, db, ...)` returns the error, for a seed, where there is no test to fail.
 
 ## Seeing the statements
 
-**A statement that takes longer than 500 ms is a Warn line** with no code of yours: the pool reports it on the request's logger, so it carries the `request_id` and the route:
+A statement that takes longer than **500 ms** is a Warn line with no code of yours. The pool reports it on the request's logger, so it carries the `request_id` and the route:
 
 ```text
 level=WARN msg="pg: slow statement" request_id=7f3a route="GET /orders" where="orders.go:41 pg.NewQuery[app.Order]" verb=SELECT duration=3.2s rows=18204 args=2 threshold=500ms
 ```
 
-The line has the declaration, never an argument (they may be a password or an email), and for a failure its SQLSTATE and not its text. A statement not declared with `pg` says that the pool's `Check` cannot see it. Change the threshold with `Options.SlowQuery` (negative for none). To see every statement while debugging, give `Options.Log` a logger at Debug level: each statement is a line with the same fields. For metrics, OpenTelemetry spans ([`modules/otelpg`](./observability.md#statements-and-jobs)) or a log of your own give `Options.Observers`, which are told beside the log and do not replace it; `pg.Observe(db, fn)` wraps any `DB` with the same event, and a test counts with it:
+The line has the declaration, never an argument, since they may be a password or an email. For a failure it has the SQLSTATE and not its text. A statement not declared with `pg` says that the pool's `Check` cannot see it.
+
+- Change the threshold with `Options.SlowQuery`. A negative value means none.
+- To see every statement while debugging, give `Options.Log` a logger at Debug level. Each statement is a line with the same fields.
+- For metrics, OpenTelemetry spans ([`modules/otelpg`](./observability.md#statements-and-jobs)) or a log of your own, give `Options.Observers`. They are told beside the log and do not replace it.
+- `pg.Observe(db, fn)` wraps any `DB` with the same event, and a test counts with it:
 
 ```go
 func TestTheOrdersListAsksTheDatabaseTwice(t *testing.T) {
@@ -462,11 +583,11 @@ func TestTheOrdersListAsksTheDatabaseTwice(t *testing.T) {
 }
 ```
 
-A list that asks once for each row fails with `11 statements ran, want 2` and `10 x users.go:12 pg.NewQuery[app.User]`, which is the N+1 and the line to change.
+A list that asks once for each row fails with `11 statements ran, want 2` and `10 x users.go:12 pg.NewQuery[app.User]`. That is the N+1 and the line to change.
 
 ## Testing
 
-**Give each test a pool on a schema of its own and a transaction of its own, and check every declaration in one test:**
+Give each test a pool on a schema of its own and a transaction of its own, and check every declaration in one test:
 
 ```go
 func newPool(t *testing.T) *pg.Pool {
@@ -486,9 +607,14 @@ func TestATakenEmailIsA409(t *testing.T) {
 }
 ```
 
-`pgtest.Check` fails with every declaration that does not fit, each with its line, so a misspelled column fails `go test` before it reaches a deploy; it is the check the pool runs at the start of the app. `pgtest.Open` has no tables until `pgtest.Migrate` applies the sets your app gives `Manage`. Tests that each `pgtest.Begin` run in parallel on one database and keep nothing; a `pg.Tx` in the code under test is a savepoint. A statement that fails outside a `pg.Tx` aborts the test's transaction, so a test that goes on after an expected failure runs it in `pg.Tx`.
+- `pgtest.Check` fails with every declaration that does not fit, each with its line, so a misspelled column fails `go test` before it reaches a deploy. It is the check the pool runs at the start of the app.
+- `pgtest.Open` has no tables until `pgtest.Migrate` applies the sets your app gives `Manage`.
+- Tests that each `pgtest.Begin` run in parallel on one database and keep nothing. A `pg.Tx` in the code under test is a savepoint.
+- A statement that fails outside a `pg.Tx` aborts the test's transaction. A test that goes on after an expected failure runs it in `pg.Tx`.
 
-**Assert with the declared statements.** Declare the query the assertion needs in the test file, where `pgtest.Check` holds it to the database like the rest:
+### Asserting with declared statements
+
+Declare the query the assertion needs in the test file, where `pgtest.Check` holds it to the database like the rest:
 
 ```go
 var userByEmail = pg.NewQuery[User](`SELECT id, email, name, age, created_at FROM users WHERE email = $1`)

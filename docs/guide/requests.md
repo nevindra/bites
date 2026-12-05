@@ -1,12 +1,21 @@
 # Requests
 
-**An Input is a flat struct: each field says where its value comes from with a tag, and its type decides how the text or JSON is decoded and whether it may be missing.**
+**Declare an Input struct whose field tags say where each value comes from, and its types say how it is decoded and whether it may be missing.**
 
 **Reference:** [Input types](../reference/input.md) · **Design:** [Request input](../design/request-input.md)
 
 ## One Input with every source
 
-**A field of the Input is read from the path, the query, a header or a cookie by its own tag (`path:"id"`, `query:"page"`, `header:"X-Token"`, `cookie:"session"`), and a field named `Body` or `Form` is the request body.** The tag is the name a client sends, written exactly as the client writes it, so nothing is worked out from the Go name for a tagged field. The running example of this page reads an order:
+A field is read from the path, the query, a header or a cookie by its tag. A field named `Body` or `Form` is the request body.
+
+| Tag | Reads |
+|---|---|
+| `path:"id"` | a path segment |
+| `query:"page"` | a query parameter |
+| `header:"X-Token"` | a request header |
+| `cookie:"session"` | a cookie |
+
+The tag is the name the client sends, written exactly as the client writes it. Nothing is worked out from the Go name of a tagged field. The running example of this page reads an order:
 
 <!-- compiles: decls -->
 ```go
@@ -45,7 +54,7 @@ func placeOrder(ctx context.Context, in PlaceOrder) (bites.Created[Receipt], err
 app.Public().Post("/shops/{shop_id}/orders", placeOrder)
 ```
 
-**Routes that share fields embed them.** A struct of tagged fields, embedded in an Input, gives the Input those fields, so twenty routes of a shop declare its path once and each reads `in.ShopID`:
+Routes that share fields embed them. A struct of tagged fields, embedded in an Input, gives the Input those fields. Twenty routes of a shop declare its path once and each reads `in.ShopID`:
 
 <!-- compiles: decls -->
 ```go
@@ -59,13 +68,17 @@ type RenameShop struct {
 }
 ```
 
-The embedded struct may be unexported, and a mistake in its fields is located as if they were the Input's own (`path.shop_id`). An embedded struct that has no tagged field is a value a Provider gives (`struct{ User }`), and an embedded pointer is refused. Two fields with one wire name in one place are refused at Registration ([Source tags](../reference/input.md#source-tags)).
+- The embedded struct may be unexported. A mistake in its fields is located as if they were the Input's own (`path.shop_id`).
+- A struct of tagged fields may be a filter or a page: `struct{ Filter; Paging }` reads the fields of both under their own tags.
+- An embedded struct that has no tagged field is a value a Provider gives (`struct{ User }`).
+- Embed by value. An embedded pointer is refused.
+- Two fields with one wire name in one place are refused at Registration, embedded or not ([Source tags](../reference/input.md#source-tags)).
 
-**An Input that still has a `Path`, `Query`, `Header` or `Cookie` section is refused at Registration**, with a message that gives the tags to write: those sections are retired, and a field says its own source.
+An Input that still has a `Path`, `Query`, `Header` or `Cookie` section is refused at Registration. The message gives the tags to write.
 
 ## Reading an Input
 
-**Three things say what a field is: its tag where it comes from and what it is called, its Go type what the value is, and its wrapper whether it may be missing.** Once those are known, a field reads as what the client sends:
+Three things say what a field is: its tag, its Go type and its wrapper.
 
 | To know | Said by | Example |
 |---|---|---|
@@ -75,7 +88,11 @@ The embedded struct may be unexported, and a mistake in its fields is located as
 | whether it may be missing | the wrapper, or a `default` tag | a plain field is required, `Opt[T]` may be absent, `Null[T]` may be `null` but must be sent, `Opt[Null[T]]` may be either |
 | a rule beyond the type | a tag of the field | `validate:"min=1,max=200"`, `validate:"oneof=a b"`, `pattern:"..."` ([Validation](./validation.md)) |
 
-**Every tag key on an Input field is read or refused, so a habit from another framework stops at Registration instead of being ignored.** A field takes `path`, `query`, `header`, `cookie` and the rule tags `validate`, `pattern`, `default` and `example`. `binding:"required"`, `minLength:"3"`, `required:"true"`, a misspelt `querry` (which names `query` as the nearest) and the rest of the list in [Validation](./validation.md#coming-from-fiber-or-gin) panic naming the field and what to write instead, and so do a `json` tag on a field of the Input (it names a member of a Body) and two source tags on one field. Tags for other readers (`json` in a Body, `db`, `gorm`) are left alone inside a Body ([ADR 0011](../adr/0011-one-naming-policy-for-wire-names.md), [ADR 0021](../adr/0021-validation-is-a-method-and-a-few-constraint-types.md)).
+Every tag key on an Input field is read or refused, so a habit from another framework stops at Registration instead of being ignored.
+
+- A field takes `path`, `query`, `header`, `cookie` and the rule tags `validate`, `pattern`, `default` and `example`.
+- These panic, naming the field and what to write instead: `binding:"required"`, `minLength:"3"`, `required:"true"`, a misspelt `querry` (which names `query` as the nearest), the rest of the list in [Validation](./validation.md#coming-from-fiber-or-gin), a `json` tag on a field of the Input (it names a member of a Body) and two source tags on one field.
+- Tags for other readers (`json` in a Body, `db`, `gorm`) are left alone inside a Body.
 
 Read that way, the running example accepts:
 
@@ -96,27 +113,55 @@ So the smallest body `placeOrder` accepts is:
 {"customer": "Ada", "lines": [{"sku": "A1", "qty": 2}], "note": null}
 ```
 
-A value converts back to a plain Go value where you need one: `string(in.Body.Name)` for a named string type, `in.Express.Or(false)` for an `Opt`. When a value is read by a type of your own (`type CustomerName string` with its own `UnmarshalText`), your service can take that type and nothing converts. The [API document](./openapi.md) lists every field with its wire name, type, whether it is required and its bounds, which is the quickest way to see an Input whole.
+A value converts back to a plain Go value where you need one: `string(in.Body.Name)` for a named string type, `in.Express.Or(false)` for an `Opt`. A type of your own, such as `type CustomerName string` with its own `UnmarshalText`, can be taken by your service as it is, and nothing converts.
 
-**A struct of tagged fields may be embedded, so a filter or a page is written once.** `struct{ Filter; Paging }` embedded in an Input reads the fields of both as the Input's own, under their own tags; two embedded structs with a field of one wire name are refused as any two fields with one wire name are. Embed by value; an embedded pointer is refused. A field's description is its doc comment, which the API document reads ([descriptions](./openapi.md)).
+A field's description is its doc comment, which the API document reads ([descriptions](./openapi.md)). The [API document](./openapi.md) lists every field with its wire name, type, whether it is required and its bounds. It is the quickest way to see an Input whole.
 
 ## Reading a path parameter
 
-**A field tagged `path:"name"` is filled from the `{name}` of the pattern, and the pattern must have a field for every wildcard and a wildcard for every field.** The pattern above says `{shop_id}`, so the field is `ShopID int64` with `path:"shop_id"`. A wildcard with no field, or a field with no wildcard, is refused at Registration. A segment that does not decode is a 400 at `path.shop_id` ([Routing](./routing.md#matching-a-wildcard-to-a-field)).
+A field tagged `path:"name"` is filled from the `{name}` of the pattern. The pattern above says `{shop_id}`, so the field is `ShopID int64` with `path:"shop_id"`.
+
+- The pattern needs a field for every wildcard and a wildcard for every field. A mismatch is refused at Registration.
+- A segment that does not decode is a 400 at `path.shop_id`.
+
+See [Routing](./routing.md#matching-a-wildcard-to-a-field).
 
 ## Reading a query parameter
 
-**A field tagged `query:"name"` is read from the query string by that name, and a key the Input does not name is ignored unless you ask for it to be refused.** A repeated key fills a list: `?coupon=a&coupon=b` gives `Coupon` two values. A comma is not a separator, because values contain commas ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)). An API that already sends `?stage=won,lost` tags the field `query:"stage,comma"` instead ([a list sent as one value](#a-list-sent-as-one-comma-separated-value)), and `?filter[name]=x&filter[age]=3` is a [map](#a-map-in-the-query).
+A field tagged `query:"name"` is read from the query string by that name. A key the Input does not name is ignored unless you ask for it to be refused.
 
-**An ignored key hides a misspelled filter.** `?knid=government` against a `Kind` field returns every row, and the answer looks exactly like a filter that worked. [`RejectUnknownQueryKeys()`](../reference/input.md#rejectunknownquerykeys) on a route, or [`Options.RejectUnknownQueryKeys`](../reference/app.md#options) for the whole app, makes each such key a 400 located `query.knid` with the sentence `unknown query parameter` and what the route takes (`; did you mean "kind"?; this route takes kind, page, tags`: the nearest declared key when one is close, then the declared keys), and [`AcceptUnknownQueryKeys()`](../reference/input.md#acceptunknownquerykeys) takes one route back out (a link shortener adds parameters to URLs your API did not ask for). The app-wide switch holds a route with no query field too: it takes no query at all. The default stays lenient because the parameters a proxy or an analytics tag adds would otherwise break working clients ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)).
+- A repeated key fills a list: `?coupon=a&coupon=b` gives `Coupon` two values.
+- A comma is not a separator, because values contain commas.
+- An API that already sends `?stage=won,lost` tags the field `query:"stage,comma"` ([a list sent as one value](#a-list-sent-as-one-comma-separated-value)).
+- `?filter[name]=x&filter[age]=3` is a [map](#a-map-in-the-query).
+
+An ignored key hides a misspelled filter. `?knid=government` against a `Kind` field returns every row, and the answer looks exactly like a filter that worked.
+
+| To refuse unknown keys | Use |
+|---|---|
+| one route | [`RejectUnknownQueryKeys()`](../reference/input.md#rejectunknownquerykeys) |
+| the whole app | [`Options.RejectUnknownQueryKeys`](../reference/app.md#options) |
+| take one route back out | [`AcceptUnknownQueryKeys()`](../reference/input.md#acceptunknownquerykeys) |
+
+Each such key is a 400 located `query.knid`, with the sentence `unknown query parameter` and what the route takes: `; did you mean "kind"?; this route takes kind, page, tags`. The nearest declared key comes first when one is close, then the declared keys.
+
+The app-wide switch holds a route with no query field too: it takes no query at all. A link shortener may need `AcceptUnknownQueryKeys`, because it adds parameters to URLs your API did not ask for.
+
+The default stays lenient because the parameters a proxy or an analytics tag adds would otherwise break working clients.
 
 ## Reading a header or a cookie
 
-**A field tagged `header:"X-Token"` or `cookie:"session"` is read like a query value, by the name in the tag.** A header's name is written as the client writes it, `header:"Idempotency-Key"` or `header:"If-None-Match"`, and matched without regard to case, so `header:"X-API-Key"` reads the `X-Api-Key` a client sends; a name that is not a header name (letters, digits and `-`) is refused. An error in a header is located by the name as the tag writes it, `header.X-Api-Key`. A cookie is named by its tag as well, and a name with a space, `=`, `&` or `;` is refused. A repeated header for a field that is not a list is a 400 ([ADR 0011](../adr/0011-one-naming-policy-for-wire-names.md)).
+A field tagged `header:"X-Token"` or `cookie:"session"` is read like a query value, by the name in the tag.
+
+- A header's name is written as the client writes it, `header:"Idempotency-Key"` or `header:"If-None-Match"`. It is matched without regard to case, so `header:"X-API-Key"` reads the `X-Api-Key` a client sends.
+- A name that is not a header name (letters, digits and `-`) is refused.
+- An error in a header is located by the name as the tag writes it, `header.X-Api-Key`.
+- A cookie is named by its tag. A name with a space, `=`, `&` or `;` is refused.
+- A repeated header for a field that is not a list is a 400.
 
 ## Text values are decoded by type
 
-**A path, query, header or cookie field (and a member of a `Form`) may be a string, a bool, an integer, a float, a `time.Time`, a `uuid.UUID`, a `bites.ULID`, a `Date`, a `TextUnmarshaler`, or a slice of one of these.** Anything else, such as a nested struct or a map, is refused at Registration ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)).
+A path, query, header or cookie field, and a member of a `Form`, may be a string, a bool, an integer, a float, a `time.Time`, a `uuid.UUID`, a `bites.ULID`, a `Date`, a `TextUnmarshaler`, or a slice of one of these. Anything else, such as a nested struct or a map, is refused at Registration.
 
 | Type | Accepts |
 |---|---|
@@ -131,7 +176,15 @@ A value converts back to a plain Go value where you need one: `string(in.Body.Na
 | a slice | the repeated key, one element each |
 | a slice tagged `,comma` | one value split at commas, in a query or a header field: `query:"stage,comma"` reads `?stage=won,lost` |
 
-**`uuid.UUID` means the standard library's.** Go 1.27 has a `uuid` package of its own, and the framework knows that type and no other: `import "uuid"`, then `ID uuid.UUID` tagged `path:"id"`, a query field or a Body member. A uuid type from a module, such as `github.com/google/uuid`'s, is a `TextUnmarshaler` like any other: it decodes, but it answers `expected a valid value of type uuid.UUID`, naming the Go type but not a format, and the API document calls it a plain string. Tell the app what it is once, with [`TextFormat`](../reference/app.md#textformat), and it gets the sentence `expected a UUID` and `format: uuid` everywhere, in requests and in responses:
+A repeated key for a field that is not a slice is a 400, never first-wins or last-wins. That closes parameter pollution. The rule tags of [Validation](./validation.md) are checked in any of these places.
+
+### `uuid.UUID`
+
+`uuid.UUID` means the standard library's. Go 1.27 has a `uuid` package of its own, and the framework knows that type and no other: `import "uuid"`, then `ID uuid.UUID` tagged `path:"id"`, a query field or a Body member.
+
+A uuid type from a module, such as `github.com/google/uuid`'s, is a `TextUnmarshaler` like any other. It decodes, but it answers `expected a valid value of type uuid.UUID`, naming the Go type but not a format, and the API document calls it a plain string.
+
+Tell the app what it is once, with [`TextFormat`](../reference/app.md#textformat). It then gets the sentence `expected a UUID` and `format: uuid` everywhere, in requests and in responses:
 
 ```go
 import guuid "github.com/google/uuid"
@@ -141,15 +194,21 @@ func newApp() *bites.App {
 }
 ```
 
-`*T` needs `UnmarshalText` and `T` needs `MarshalText`, or `New` panics naming the line; a registered type costs the two allocations any `TextUnmarshaler` costs in a text field. Until you do, the app names each such type once in its start-up log, at Info, with the first field that has it and this option written out: `bites: a uuid type is read as text with no format: ... give the app bites.TextFormat[uuid.UUID]("uuid") ...`, for a type named `UUID` in a package whose path holds `uuid`, read by a path, query, header, cookie or Form field.
+`*T` needs `UnmarshalText` and `T` needs `MarshalText`, or `New` panics naming the line. A registered type costs the two allocations any `TextUnmarshaler` costs in a text field.
 
-**A calendar date is a `bites.Date`.** A due date, a birthday or a billing day has no time of day and no zone, so it is not a `time.Time`. `Date` reads and writes `YYYY-MM-DD`, is stated as `format: date`, refuses a timestamp or `2026-02-30` with the fixed sentence `expected a date as YYYY-MM-DD`, and costs no allocation. It has no `Time` method, because a date has no instant and midnight UTC is a different day from midnight in Jakarta: write the zone where you need it, `d.In(loc)`, or build a date from a time with `bites.DateOf(t)`. See [`Date`](../reference/input.md#date).
+Until you register it, the app names each such type once in its start-up log, at Info. The line gives the first field that has it and the option written out: `bites: a uuid type is read as text with no format: ... give the app bites.TextFormat[uuid.UUID]("uuid") ...`. It applies to a type named `UUID` in a package whose path holds `uuid`, read by a path, query, header, cookie or Form field.
 
-A repeated key for a field that is not a slice is a 400, never first-wins or last-wins, which closes parameter pollution. The rule tags of [Validation](./validation.md) are checked in any of these places.
+### `bites.Date`
+
+A due date, a birthday or a billing day has no time of day and no zone, so it is not a `time.Time`. `Date` reads and writes `YYYY-MM-DD`, is stated as `format: date`, and costs no allocation. It refuses a timestamp or `2026-02-30` with the fixed sentence `expected a date as YYYY-MM-DD`.
+
+`Date` has no `Time` method, because a date has no instant and midnight UTC is a different day from midnight in Jakarta. Write the zone where you need it, `d.In(loc)`, or build a date from a time with `bites.DateOf(t)`. See [`Date`](../reference/input.md#date).
 
 ## A list sent as one comma-separated value
 
-**A slice field whose tag ends in `,comma` reads `?stage=won,lost` as a list of two, for an API whose clients already send lists that way.** The option is on the field, as `query:"stage,comma"` or `header:"X-Ids,comma"`, so the field says how its list is sent; a slice field without it is still filled from repeated keys. The handler uses it as a slice:
+A slice field whose tag ends in `,comma` reads `?stage=won,lost` as a list of two. Use it for an API whose clients already send lists that way.
+
+The option is on the field, as `query:"stage,comma"` or `header:"X-Ids,comma"`. A slice field without it is still filled from repeated keys. The handler uses it as a slice:
 
 <!-- compiles: decls -->
 ```go
@@ -161,13 +220,24 @@ type ListDeals struct {
 }
 ```
 
-Each element is decoded by its type with the rules after `dive`, so `?stage=won,bogus` is a 400 at `query.stage[1]` with `expected one of: won, lost, open`. `?stage=` is an empty list, an empty element (`won,,lost`) is decoded as the empty string and refused by a type that does not accept it, and `?stage=won&stage=lost` is a 400 `sent more than once`: one wire form per field. The API document says `type: array`, `style: form`, `explode: false`.
+Each element is decoded by its type with the rules after `dive`.
 
-**The price is that an element cannot contain a comma**, because nothing escapes it; if a value can, keep the repeated-key slice. `,comma` is refused in `path` and `cookie` fields, a `Form` and a JSON body, where a list is an array, on a field that is not a slice, and as an option other than the one it is. In a `header` field it reads one line, `X-Ids: 1, 2, 3`, trimming the spaces. To bound the count, put `min` and `max` in the field's `validate` tag. The `CommaSeparated` method of earlier versions is retired, and a type that still has it is refused with this tag in the message.
+- `?stage=won,bogus` is a 400 at `query.stage[1]` with `expected one of: won, lost, open`.
+- `?stage=` is an empty list.
+- An empty element (`won,,lost`) is decoded as the empty string and refused by a type that does not accept it.
+- `?stage=won&stage=lost` is a 400 `sent more than once`: one wire form per field.
+- The API document says `type: array`, `style: form`, `explode: false`.
+
+An element cannot contain a comma, because nothing escapes it. If a value can, keep the repeated-key slice.
+
+- `,comma` is refused in `path` and `cookie` fields, a `Form` and a JSON body (where a list is an array), on a field that is not a slice, and as an option other than the one it is.
+- In a `header` field it reads one line, `X-Ids: 1, 2, 3`, trimming the spaces.
+- To bound the count, put `min` and `max` in the field's `validate` tag.
+- The `CommaSeparated` method of earlier versions is retired. A type that still has it is refused with this tag in the message.
 
 ## A map in the query
 
-**A `map[string]V` in a query field reads the `deepObject` style, for an API that filters by fields the client chooses.** The key goes in brackets after the field's query name, and the handler ranges over the map:
+A `map[string]V` in a query field reads the `deepObject` style, for an API that filters by fields the client chooses. The key goes in brackets after the field's query name, and the handler ranges over the map:
 
 <!-- compiles: decls -->
 ```go
@@ -189,27 +259,55 @@ type ListAccounts struct {
 }
 ```
 
-`?filter[name]=acme&filter[status]=open&facet[size]=3` fills both. A key type that decodes itself decides the keys that are allowed, so `filter[nmae]=x` is a 400 at `query.filter[nmae]` saying `expected a valid value of type main.FilterKey`; a plain `string` key accepts any key. A map's keys have no rule tag. The value is decoded by its own type with its own rules, and a bad one is located at its member, `query.facet[size]`. `%5B` and `%5D` are the same brackets, as a browser form and `axios` send them. The API document says `style: deepObject`, `explode: true` and an object whose `additionalProperties` is the value's schema.
+`?filter[name]=acme&filter[status]=open&facet[size]=3` fills both.
 
-**The map is held to a bound.** Without one it takes at most `Limits.MaxFields` members (100), counted before the map is made; over it is one 400 at `query.filter`. To say your own number, put `min` and `max` in the field's `validate` tag, `validate:"max=10"`, which counts the members. A map nobody sent is a 400 `required` unless it is an `Opt`, and it has no default.
+- A key type that decodes itself decides the keys that are allowed. `filter[nmae]=x` is a 400 at `query.filter[nmae]` saying `expected a valid value of type main.FilterKey`. A plain `string` key accepts any key.
+- A map's keys have no rule tag.
+- The value is decoded by its own type with its own rules. A bad one is located at its member, `query.facet[size]`.
+- `%5B` and `%5D` are the same brackets, as a browser form and `axios` send them.
+- The API document says `style: deepObject`, `explode: true` and an object whose `additionalProperties` is the value's schema.
 
-**A mistake in the brackets is a 400 that says what to send**, never an ignored key: `filter=x`, `filter[`, `filter[]` and `filter[a]b` answer `expected the form filter[key]`, and `filter[a][b]` answers `nested keys are not supported`. A member sent twice is a 400 `sent more than once`. A key cannot contain `[` or `]`, because nothing escapes them. A map is refused in `path`, `header` and `cookie` fields and a `Form`, and its value cannot be a list, an `Opt` or a struct; for keys you know in advance, each with its own type, write fields and tag them `query:"filter[name]"`. A map costs 4 allocations a request, 6 from the ninth member, and a route without one costs what it did ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)).
+The map is held to a bound. Without one it takes at most `Limits.MaxFields` members (**100**), counted before the map is made. Over it is one 400 at `query.filter`. To set your own number, put `min` and `max` in the field's `validate` tag, `validate:"max=10"`, which counts the members. A map nobody sent is a 400 `required` unless it is an `Opt`, and it has no default.
+
+A mistake in the brackets is a 400 that says what to send, never an ignored key:
+
+- `filter=x`, `filter[`, `filter[]` and `filter[a]b` answer `expected the form filter[key]`.
+- `filter[a][b]` answers `nested keys are not supported`.
+- A member sent twice is a 400 `sent more than once`.
+- A key cannot contain `[` or `]`, because nothing escapes them.
+
+A map is refused in `path`, `header` and `cookie` fields and a `Form`. Its value cannot be a list, an `Opt` or a struct. For keys you know in advance, each with its own type, write fields and tag them `query:"filter[name]"`.
+
+A map costs **4** allocations a request, **6** from the ninth member. A route without one costs what it did.
 
 ## Marking a field optional, nullable or both
 
-**A plain field is required; `Opt[T]` may be absent; `Null[T]` may be `null`.** A pointer in an Input is refused at Registration, because it cannot say whether `nil` meant absent or null ([ADR 0041](../adr/0041-presence-is-a-type.md)).
+A plain field is required. `Opt[T]` may be absent. `Null[T]` may be `null`. A pointer in an Input is refused at Registration, because it cannot say whether `nil` meant absent or null.
 
-- [`Opt[T]`](../reference/input.md#opt): `in.Express.Or(false)` reads it with a default, `Get()` says whether it was sent, and the zero value is absent. A service that speaks `*T` takes `in.Express.Ptr()` (nil when absent, a copy otherwise) and hands one back with [`OptOf`](../reference/input.md#optof); the Input field is still an `Opt`, since a pointer there is refused. [`Some`](../reference/input.md#some) makes a present one.
-- [`Null[T]`](../reference/input.md#null): a body field sent as `null`. The zero value is null; [`NonNull`](../reference/input.md#nonnull) makes one with a value. In a text field `Null` is refused, because text has no null.
+- [`Opt[T]`](../reference/input.md#opt): `in.Express.Or(false)` reads it with a default, `Get()` says whether it was sent, and the zero value is absent. A service that speaks `*T` takes `in.Express.Ptr()` (nil when absent, a copy otherwise) and hands one back with [`OptOf`](../reference/input.md#optof). The Input field is still an `Opt`. [`Some`](../reference/input.md#some) makes a present one.
+- [`Null[T]`](../reference/input.md#null): a body field sent as `null`. The zero value is null. [`NonNull`](../reference/input.md#nonnull) makes one with a value. In a text field `Null` is refused, because text has no null.
 - `Opt[Null[T]]` is the PATCH field: absent leaves the stored value, `null` clears it, a value sets it.
 
-**A field that has a default is optional for the client and present for the handler.** Say the default in a `default` tag, in the text a client would send, and keep the field a plain type: with `Limit int` tagged `query:"limit" default:"50" validate:"min=1,max=100"`, `in.Limit` is 50 when the request omits it, there is no `Or(50)` to disagree with the document, and the API document gives the parameter `default: 50`. Registration holds the default to the field's own rules, so a `Limit` with `max=100` refuses `default:"500"` before the first request. It works on a query, header or cookie field and a member of a `Form`; a path parameter, an `Opt`, a list, a map, a file and a JSON body member have none (see [Rule tags](../reference/input.md#rule-tags)). The `Defaults` method of earlier versions is retired, and an Input that still has one is refused with the tag to write. Use `Opt` instead when the handler acts on the absence itself.
+A list is required too, so a request without `?coupon=` is a 400 unless the field is `Opt[[]string]`. A `json:",omitempty"` tag does not make a request field optional. Only `Opt` does.
 
-A list is required too, so a request without `?coupon=` is a 400 unless the field is `Opt[[]string]`. A `json:",omitempty"` tag does not make a request field optional; only `Opt` does.
+### Defaults
+
+A field with a default is optional for the client and present for the handler. Say the default in a `default` tag, in the text a client would send, and keep the field a plain type.
+
+With `Limit int` tagged `query:"limit" default:"50" validate:"min=1,max=100"`:
+
+- `in.Limit` is 50 when the request omits it. There is no `Or(50)` to disagree with the document.
+- The API document gives the parameter `default: 50`.
+- Registration holds the default to the field's own rules, so `default:"500"` is refused before the first request.
+
+A default works on a query, header or cookie field and a member of a `Form`. A path parameter, an `Opt`, a list, a map, a file and a JSON body member have none (see [Rule tags](../reference/input.md#rule-tags)). The `Defaults` method of earlier versions is retired, and an Input that still has one is refused with the tag to write. Use `Opt` instead when the handler acts on the absence itself.
 
 ## Wire names
 
-**One naming policy turns the Go names of body members into the names a client sends.** The default is snake_case: `PageSize` is `page_size`, `ItemID` is `item_id`, `HTTPStatus` is `http_status`. It names the members of a JSON `Body` and of a `Form` that carry no `json` or `form` tag, and error locations use the same names. A field tagged `path`, `query`, `header` or `cookie` is not renamed by it: its tag is the wire name ([ADR 0011](../adr/0011-one-naming-policy-for-wire-names.md)).
+One naming policy turns the Go names of body members into the names a client sends. The default is snake_case: `PageSize` is `page_size`, `ItemID` is `item_id`, `HTTPStatus` is `http_status`.
+
+- It names the members of a JSON `Body` and of a `Form` that carry no `json` or `form` tag. Error locations use the same names.
+- A field tagged `path`, `query`, `header` or `cookie` is not renamed by it. Its tag is the wire name.
 
 Choose another policy once, for the whole app, with [`Options.Naming`](../reference/app.md#options):
 
@@ -219,11 +317,22 @@ camel := bites.New(bites.Options{Naming: bites.CamelCase}) // ItemID is itemId, 
 camel.Public().Post("/shops/{shopId}/orders", placeOrder)
 ```
 
-[`SnakeCase`](../reference/app.md#snakecase) is the default and [`CamelCase`](../reference/app.md#camelcase) the other built in. A body type that already has `json` tags keeps them, and a tag wins over the policy; a member of a `Form` is named by `form:"name"` in the same way. Two fields that produce one wire name in one place are refused at Registration. A name no rule produces (`$top`, `page[size]`) is written in the tag, `query:"$top"`, since a tag is exact. One app has one policy; an API whose v1 is camelCase and v2 snake_case is two apps.
+[`SnakeCase`](../reference/app.md#snakecase) is the default and [`CamelCase`](../reference/app.md#camelcase) the other built in.
+
+- A body type that already has `json` tags keeps them. A tag wins over the policy. A member of a `Form` is named by `form:"name"` in the same way.
+- Two fields that produce one wire name in one place are refused at Registration.
+- A name no rule produces (`$top`, `page[size]`) is written in the tag, `query:"$top"`, since a tag is exact.
+- One app has one policy. An API whose v1 is camelCase and v2 snake_case is two apps.
 
 ## Seeing the names a client sends
 
-**Print the table with [`app.WriteWireTable`](../reference/app.md#appwritewiretable) when a name that matters appears nowhere in the source.** With a policy such as `CamelCase`, nobody writes `orgUnitId` in Go, so a review cannot grep for it and a reader cannot see a body's JSON shape without running the app. The method writes one block a route, with a row for each path, query, header and cookie field (named by its tag), each body field (nested ones as `shipTo.city`, lists as `lines[].sku`) and each success response:
+Print the table with [`app.WriteWireTable`](../reference/app.md#appwritewiretable) when a name that matters appears nowhere in the source. With a policy such as `CamelCase`, nobody writes `orgUnitId` in Go, so a review cannot grep for it.
+
+The method writes one block a route. Each block has a row for:
+
+- each path, query, header and cookie field, named by its tag;
+- each body field, with nested ones as `shipTo.city` and lists as `lines[].sku`;
+- each success response.
 
 <!-- compiles: body -->
 ```go
@@ -232,11 +341,13 @@ if err := app.WriteWireTable(os.Stdout); err != nil {
 }
 ```
 
-Call it from a test or a small `main` that builds the app, and keep the output in a golden file: a rename of a field then shows in a diff as a changed wire name, which is what a client breaks on. The table is read from the plans Registration built, with the app's own policy, so it is right for a policy only the application defines, and it is never out of step with the decoder ([ADR 0011](../adr/0011-one-naming-policy-for-wire-names.md)). The [API document](./openapi.md) says the same names too, but only for a route that is documented and in the shape of a schema.
+Call it from a test or a small `main` that builds the app, and keep the output in a golden file. A rename of a field then shows in a diff as a changed wire name, which is what a client breaks on.
+
+The table is read from the plans Registration built, with the app's own policy. It is right for a policy only the application defines, and never out of step with the decoder. The [API document](./openapi.md) says the same names too, but only for a route that is documented and in the shape of a schema.
 
 ## Reading a JSON body
 
-**A struct, slice or map `Body` is read as JSON when the request is `application/json` or any `*+json` type.** A mistake is a 400 that names the body location, and all of them are listed together ([ADR 0015](../adr/0015-json-is-our-own-codec-on-jsontext.md), [Errors](./errors.md)).
+A struct, slice or map `Body` is read as JSON when the request is `application/json` or any `*+json` type. A mistake is a 400 that names the body location, and all of them are listed together ([Errors](./errors.md)).
 
 ```http
 POST /shops/x/orders?express=maybe HTTP/1.1
@@ -250,18 +361,22 @@ Content-Type: application/problem+json
 {"title":"Bad Request","status":400,"errors":[{"location":"path.shop_id","message":"expected an integer","rule":"type"},{"location":"query.express","message":"expected true or false","rule":"type"},{"location":"header.Idempotency-Key","message":"required","rule":"required"},{"location":"body.lines[1].qty","message":"expected an integer","rule":"type"},{"location":"body.note","message":"expected a string","rule":"type"}]}
 ```
 
-Three more answers are worth knowing:
+Three more answers:
 
-- **A body whose `Content-Type` the route does not accept is a 415**, including a JSON body sent with none. It is the one input mistake that is not a 400, because the media type is wrong and not the content ([ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md)).
+- **A body whose `Content-Type` the route does not accept is a 415**, including a JSON body sent with none. It is the one input mistake that is not a 400, because the media type is wrong and not the content.
 - **An empty JSON body is a 400 `required` at `body`.** A `[]byte` body may be empty, and so may a body typed `bites.Opt[T]` (below).
-- **A member the Body type does not have is a 400 `unknown field` at `body.<name>`.** A misspelt field is a lost write if it is dropped silently. Opt out per route or group with [`AcceptUnknownMembers`](../reference/input.md#acceptunknownmembers), which a query field never needs, since it ignores keys it does not know.
+- **A member the Body type does not have is a 400 `unknown field` at `body.<name>`.** A misspelt field is a lost write if it is dropped silently. Opt out per route or group with [`AcceptUnknownMembers`](../reference/input.md#acceptunknownmembers). A query field never needs it, since it ignores keys it does not know.
 
 <!-- compiles: body -->
 ```go
 app.Public().Post("/shops/{shop_id}/orders", placeOrder, bites.AcceptUnknownMembers())
 ```
 
-**A type that writes its own JSON must say what it is.** A field whose type has its own `MarshalJSON` or `UnmarshalJSON`, such as pgx's `pgtype.Timestamptz` or a decimal, is read and written by those methods, but the API document cannot look inside a method and would call the field `{}`, which a generated client turns into `unknown`. So Registration refuses it, naming the route and the field, until the app declares the shape once with [`JSONSchemaOf`](../reference/app.md#jsonschemaof) ([ADR 0076](../adr/0076-a-type-that-writes-its-own-json-is-described-by-a-registration-or-refused.md)):
+### A type that writes its own JSON
+
+A field whose type has its own `MarshalJSON` or `UnmarshalJSON`, such as pgx's `pgtype.Timestamptz` or a decimal, is read and written by those methods. The API document cannot look inside a method and would call the field `{}`, which a generated client turns into `unknown`.
+
+So Registration refuses it, naming the route and the field, until the app declares the shape once with [`JSONSchemaOf`](../reference/app.md#jsonschemaof):
 
 ```go
 func newApp() *bites.App {
@@ -274,7 +389,9 @@ func newApp() *bites.App {
 }
 ```
 
-**A type of your own states its schema where it is declared, and can name its members.** A type that keeps every member a client sent (a document editor's node, a form builder's field) writes itself through `MarshalJSON`, and a registration far from it could say only `any`. Give the type a method `func (T) JSONSchema() bites.JSONSchema`, read once at Registration on a zero value, and name the members the clients read; `Open` leaves the rest open, which the document says as `additionalProperties: true`:
+A type of your own states its schema where it is declared, and can name its members. A type that keeps every member a client sent (a document editor's node, a form builder's field) writes itself through `MarshalJSON`, and a registration far from it could say only `any`.
+
+Give the type a method `func (T) JSONSchema() bites.JSONSchema`, read once at Registration on a zero value. Name the members the clients read. `Open` leaves the rest open, which the document says as `additionalProperties: true`:
 
 <!-- compiles: decls -->
 ```go
@@ -296,13 +413,18 @@ func (Node) JSONSchema() bites.JSONSchema {
 }
 ```
 
-A type is described one way: a type with the method that is also given to `JSONSchemaOf` is refused, as is one with a method that is not `func() bites.JSONSchema` and one whose JSON is written from its fields.
+A type is described one way. These are refused: a type with the method that is also given to `JSONSchemaOf`, one with a method that is not `func() bites.JSONSchema`, and one whose JSON is written from its fields.
 
-A `json.RawMessage` field is free-form by name and needs nothing. A type with only a text form is a string already, and takes [`TextFormat`](../reference/app.md#textformat) when it needs a format. A member that is "any JSON" accepts `null` as the bytes `null`; one whose shape the document should state, though the app does not decode it, is a [`RawJSON[T]`](../reference/input.md#rawjson) ([ADR 0087](../adr/0087-a-json-value-the-app-owns-is-raw-json-bytes-documented-as-a-type.md)).
+- A `json.RawMessage` field is free-form by name and needs nothing.
+- A type with only a text form is a string already. It takes [`TextFormat`](../reference/app.md#textformat) when it needs a format.
+- A member that is "any JSON" accepts `null` as the bytes `null`.
+- A member whose shape the document should state, though the app does not decode it, is a [`RawJSON[T]`](../reference/input.md#rawjson).
 
 ## A compressed request body
 
-**A body sent with `Content-Encoding: gzip` is refused with a 415 until the route says it decodes it.** Large JSON (a pasted sheet, a bulk import) compresses about 14 to 1, which saves time on a slow uplink and room under `MaxBody`. Give the route, a group or the app the codings it takes; the handler then reads the decoded body as if it had been sent plain:
+A body sent with `Content-Encoding: gzip` is refused with a 415 until the route says it decodes it. Large JSON (a pasted sheet, a bulk import) compresses about 14 to 1, which saves time on a slow uplink and room under `MaxBody`.
+
+Give the route, a group or the app the codings it takes. The handler then reads the decoded body as if it had been sent plain:
 
 <!-- compiles: decls -->
 ```go
@@ -317,11 +439,22 @@ func paste(ctx context.Context, in struct{ Body struct{ Cells []string } }) (int
 }
 ```
 
-[`MaxBody`](../reference/input.md#maxbody) counts the decoded size, never the compressed one, so a small body that expands a thousandfold is a 413 at the limit. A coding the route does not list is a 415 that says which it accepts, and a body that is not valid in its coding is a 400. `zstd.Decoder()` and `brotli.Decoder()` from the modules add `zstd` and `br`: `bites.Decompress(zstd.Decoder(), bites.GzipDecoder())`. Give every route the same codings with [`Options.Decompression`](../reference/app.md#options). A multipart `Form`, `Upload` or `BodyReader` body is a stream and is not decoded. See [`Decompress`](../reference/input.md#decompress).
+- [`MaxBody`](../reference/input.md#maxbody) counts the decoded size, never the compressed one. A small body that expands a thousandfold is a 413 at the limit.
+- A coding the route does not list is a 415 that says which it accepts.
+- A body that is not valid in its coding is a 400.
+- `zstd.Decoder()` and `brotli.Decoder()` from the modules add `zstd` and `br`: `bites.Decompress(zstd.Decoder(), bites.GzipDecoder())`.
+- [`Options.Decompression`](../reference/app.md#options) gives every route the same codings.
+- A multipart `Form`, `Upload` or `BodyReader` body is a stream and is not decoded.
+
+See [`Decompress`](../reference/input.md#decompress).
 
 ## A body that may be absent
 
-**`Body bites.Opt[T]` is a JSON body the client may leave out.** `T` is a struct, slice or map. A request with no body leaves the `Opt` unset, and the handler asks `Get`; a request with a body is read as any JSON body, so a required field inside is still required and `{}` is a sent body, not an absent one. In the API document the body is not required ([ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md)).
+`Body bites.Opt[T]` is a JSON body the client may leave out. `T` is a struct, slice or map.
+
+- A request with no body leaves the `Opt` unset, and the handler asks `Get`.
+- A request with a body is read as any JSON body. A required field inside is still required, and `{}` is a sent body, not an absent one.
+- In the API document the body is not required.
 
 <!-- compiles: decls -->
 ```go
@@ -342,7 +475,7 @@ An `Opt` of a scalar, of a `Raw`, a `Form` or an `Upload` is refused at Registra
 
 ## Reading the raw bytes of a body
 
-**The type of `Body` decides how it is read** ([ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md)).
+The type of `Body` decides how it is read.
 
 | `Body` is | Accepts | Read as |
 |---|---|---|
@@ -353,7 +486,13 @@ An `Opt` of a scalar, of a `Raw`, a `Form` or an `Upload` is refused at Registra
 | [`Form`](../reference/input.md#form) (a field named `Form`, in place of `Body`) | `application/x-www-form-urlencoded`, or `multipart/form-data` when it holds a file | form fields and files |
 | [`Upload`](../reference/input.md#upload) | `multipart/form-data` | parts, read by the handler |
 
-`Raw[T]` is for webhooks: Stripe and GitHub sign the exact bytes, and re-encoding the decoded value does not reproduce them. Check [`Raw.Bytes`](../reference/input.md#rawbytes) against the signature. The body is decoded before the handler runs, as every field is, so an unsigned body that is not the type's JSON is a 400 before the handler can check the signature; a caller without the secret learns the body's shape from it, never more. A webhook that must check the signature before anything is decoded takes `Body []byte` and decodes it itself after the check. **The signature header is an `Opt`.** A plain `string` header is required, so a request without it is a 400 naming the header before the handler runs, and the 401 a missing credential should get is never reached; with `Opt[string]` the absent header reaches the handler, which answers 401 for it and for a wrong one alike. A credential the framework can read without the body (a Bearer token, an API key) belongs in an auth Provider instead, which answers 401 on its own ([security](./security.md)).
+`Raw[T]` is for webhooks. Stripe and GitHub sign the exact bytes, and re-encoding the decoded value does not reproduce them. Check [`Raw.Bytes`](../reference/input.md#rawbytes) against the signature.
+
+The body is decoded before the handler runs, as every field is. An unsigned body that is not the type's JSON is a 400 before the handler can check the signature. A caller without the secret learns the body's shape from it, never more. A webhook that must check the signature before anything is decoded takes `Body []byte` and decodes it itself after the check.
+
+The signature header is an `Opt`. A plain `string` header is required, so a request without it is a 400 naming the header before the handler runs, and the 401 a missing credential should get is never reached. With `Opt[string]` the absent header reaches the handler, which answers 401 for it and for a wrong one alike.
+
+A credential the framework can read without the body (a Bearer token, an API key) belongs in an auth Provider instead, which answers 401 on its own ([security](./security.md)).
 
 <!-- compiles: decls -->
 ```go
@@ -383,11 +522,23 @@ func store(ctx context.Context, in Blob) (bites.Created[int], error) {
 }
 ```
 
-A form is read by the `Form` field (multipart when it holds a file) and a multipart body streamed by `Upload`: see [Forms and uploads](./forms-and-uploads.md).
+A form is read by the `Form` field (multipart when it holds a file) and a multipart body streamed by `Upload`. See [Forms and uploads](./forms-and-uploads.md).
 
 ## Reading an XML body
 
-**A Body struct with an `XMLName xml.Name` field is read as XML, and an answer whose body is one is written as XML** ([ADR 0120](../adr/0120-a-struct-with-an-xmlname-is-an-xml-body-read-by-a-plan-of-our-own-over-rawtoken.md)). Use it for an integration that speaks XML (a carrier's webhook, a bank's API, a SOAP-like envelope); everything else is JSON. Every member has an `xml` tag naming the element as the integration's schema does: `xml:"Qty"`, `xml:"urn:shop Qty"` with a namespace, `xml:"id,attr"` for an attribute, `xml:",chardata"` for the element's text, `xml:"Tags>Tag"` for elements inside an element with no field of its own. `Opt[T]` is a member that may be absent, a slice is repeated elements, and the `validate`, `pattern` and `example` tags and `Validate` work as for JSON.
+A Body struct with an `XMLName xml.Name` field is read as XML, and an answer whose body is one is written as XML. Use it for an integration that speaks XML (a carrier's webhook, a bank's API, a SOAP-like envelope). Everything else is JSON.
+
+Every member has an `xml` tag naming the element as the integration's schema does:
+
+| Tag | Reads |
+|---|---|
+| `xml:"Qty"` | the element `Qty` |
+| `xml:"urn:shop Qty"` | the element with a namespace |
+| `xml:"id,attr"` | an attribute |
+| `xml:",chardata"` | the element's text |
+| `xml:"Tags>Tag"` | elements inside an element with no field of its own |
+
+`Opt[T]` is a member that may be absent, and a slice is repeated elements. The `validate`, `pattern` and `example` tags and `Validate` work as for JSON.
 
 <!-- compiles: decls -->
 ```go
@@ -410,11 +561,33 @@ func createPurchase(ctx context.Context, in CreatePurchase) (bites.Created[Purch
 }
 ```
 
-The answer is `application/xml; charset=utf-8`. A mistake is a 400 problem+json located with the XML names: `body.@id` for the attribute, `body.Line[1].SKU` for an element of the second line, `body.Qtty` with `unknown field` for an element the type does not have (unless the route has [`AcceptUnknownMembers`](../reference/input.md#acceptunknownmembers)), `sent more than once` for a second `<Note>`. A body in another media type, or in a charset other than UTF-8, is a 415; a `<!DOCTYPE`, nesting past 64 elements, or anything after the root element is a 400 at `body`. `Raw[PurchaseOrder]` keeps the exact bytes for a signed webhook, as for JSON. A member with no `xml` tag, `,omitempty` (use `Opt`), `,innerxml`, `,any`, a pointer, a map or `Null[T]` is refused at Registration with what to write. Errors stay problem+json, there is no `Accept` negotiation (a route answers in one format), and bites is not a SOAP server: an envelope is a struct you write.
+The answer is `application/xml; charset=utf-8`. A mistake is a 400 problem+json located with the XML names:
+
+- `body.@id` for the attribute.
+- `body.Line[1].SKU` for an element of the second line.
+- `body.Qtty` with `unknown field` for an element the type does not have, unless the route has [`AcceptUnknownMembers`](../reference/input.md#acceptunknownmembers).
+- `sent more than once` for a second `<Note>`.
+
+Other refusals:
+
+- A body in another media type, or in a charset other than UTF-8, is a 415.
+- A `<!DOCTYPE`, nesting past **64** elements, or anything after the root element is a 400 at `body`.
+- A member with no `xml` tag, `,omitempty` (use `Opt`), `,innerxml`, `,any`, a pointer, a map or `Null[T]` is refused at Registration with what to write.
+
+`Raw[PurchaseOrder]` keeps the exact bytes for a signed webhook, as for JSON. Errors stay problem+json. There is no `Accept` negotiation: a route answers in one format. bites is not a SOAP server, so an envelope is a struct you write.
 
 ## Limits on the request
 
-**A request is bounded before your code sees it.** A head over 8 KiB is a 431, a body over 1 MiB is a 413, a slow body is a 408, and JSON nested deeper than 64 levels is a 400. All are on by default and change for the app or a route: [`MaxBody`](../reference/input.md#maxbody) and [`BodyTimeout`](../reference/input.md#bodytimeout) are route options, and [`Options.Limits`](../reference/app.md#options) sets the app's. See [Limits and timeouts](./limits.md) and [ADR 0024](../adr/0024-limits-are-on-by-default.md).
+A request is bounded before your code sees it. All limits are on by default.
+
+| Limit | Default | Answer |
+|---|---|---|
+| head | 8 KiB | 431 |
+| body | 1 MiB | 413 |
+| a slow body | | 408 |
+| JSON nesting | 64 levels | 400 |
+
+Change them for the app or a route. [`MaxBody`](../reference/input.md#maxbody) and [`BodyTimeout`](../reference/input.md#bodytimeout) are route options, and [`Options.Limits`](../reference/app.md#options) sets the app's. See [Limits and timeouts](./limits.md).
 
 ## Where to go next
 

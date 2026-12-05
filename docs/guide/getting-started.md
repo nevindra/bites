@@ -1,30 +1,20 @@
 # Getting started
 
-**Install bites, write a typed app of two routes, and see what a client gets when it is right, when it is wrong, and when you are.**
+**Write a typed HTTP API with `bites.New`, serve it with `App.ListenAndServe`, and test it with `bitetest`.**
 
 **Reference:** [`New`, `App`, options](../reference/app.md) · **Design:** [Principles](../design/principles.md)
 
-## Requirements
-
-**bites needs Go 1.27 or later.** Its route methods (`Get`, `Post` and the rest of a [`Router`](../reference/app.md#router)) are generic methods, which Go gained in 1.27, so that the compiler knows a handler's Input and output types at the call ([ADR 0004](../adr/0004-go-1-27-minimum.md)). The core imports the standard library only ([ADR 0006](../adr/0006-no-third-party-dependency-in-the-core.md)), so adding it adds no other module to yours.
-
-## Installing the module
-
-**Add the module and import the package `bites`.** The module path is `github.com/nevindra/bites` and the package is named `bites`, because a Go package name cannot contain a hyphen.
+## Install
 
 ```sh
 go get github.com/nevindra/bites
 ```
 
-**A module under `modules/` is fetched by the commit it is wanted at until the first tag** ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)): `go get github.com/nevindra/bites/modules/pgjobs@<commit>`, the newest commit of master. Import it in the code first, then fetch it, since `go mod tidy` removes a requirement no package imports. Each module requires the core, and a module beside it, at the commit it was last built against, so `go get` resolves them with no `replace`; ask for the core at the same commit when the application uses both, so the two agree: `go get github.com/nevindra/bites@<commit>`.
+Requires Go 1.27+. The core has no dependencies outside the standard library.
 
-**To start a whole application rather than this example, run `bites new`**: it writes the settings, the database, migrations, a resource with its tests, a Dockerfile, a CI workflow and the `AGENTS.md` an agent reads first ([A new application](./new-application.md)). This page builds the pieces by hand, to show what each one is.
+To scaffold a full application (settings, database, migrations, tests, Dockerfile, CI), run `bites new` instead. See [A new application](./new-application.md).
 
-Before 1.0 a release may change an API when that makes the design cleaner, and says what to change ([ADR 0034](../adr/0034-versioning-before-1-0.md)).
-
-## Writing a first app
-
-**A route is a plain function that takes a context and one Input struct and returns a value and an error.** The Input names where each field comes from with its own tag: `path:"id"`, `query:"page"`, `header:"X-Token"` or `cookie:"session"`, and a field named `Body` is the body ([ADR 0010](../adr/0010-one-input-struct-with-sections-by-field-name.md)). Nothing else is declared: no binding calls, no schema.
+## Basic setup
 
 <!-- compiles: decls -->
 ```go
@@ -73,13 +63,36 @@ func newApp() *bites.App {
 }
 ```
 
-`Get` returns a `Note`, which is answered as a 200 with the value as JSON. `Create` returns [`Created`](../reference/responses.md#created), a wrapper that makes the status 201 and sets the `Location` header ([ADR 0013](../adr/0013-other-statuses-are-wrapper-types.md)); `Route.URL` builds that URL from the `Route` that `Get` returned, so it is the route's own ([ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)). `Opt` says a field may be absent ([`Opt`](../reference/input.md#opt)), and a `validate:"min=1"` tag says a string must not be empty ([rule tags](../reference/input.md#rule-tags)). A plain field is required ([ADR 0041](../adr/0041-presence-is-a-type.md)).
+A handler is `func(ctx context.Context, in In) (Out, error)`. `In` is a struct whose tags say where each field comes from. `Out` is the response, encoded as JSON with a 200.
 
-The routes are added to a [`Router`](../reference/app.md#router), which comes only from [`App.Public`](../reference/policies.md#apppublic) or [`App.Require`](../reference/policies.md#apprequire), on an app made by [`New`](../reference/app.md#new). **Every route states who may call it by the Router it is on**: `app.Public()` says anyone may, and `app.Require(bites.Allow(fn))` gives the function that decides ([`Allow`](../reference/policies.md#allow)). The app has no `Get` of its own, so a route that states neither does not compile ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)). Keep the Router in a variable to add several routes to it; see [Policies](./policies.md) for signed-in users, admin groups and the rest, and [Routing](./routing.md) for patterns and groups. The handlers are method values of a struct, which is how a handler reaches a database: see [Handlers](./handlers.md#handlers-that-need-a-service).
+| Tag or field | Reads | Example |
+|---|---|---|
+| `path:"id"` | a path segment | `/notes/7` |
+| `query:"shout"` | a query parameter | `?shout=true` |
+| `header:"X-Token"` | a request header | `X-Token: abc` |
+| `cookie:"session"` | a cookie | `session=...` |
+| a field named `Body` | the JSON body | `{"title":"buy milk"}` |
 
-## Running it
+A plain field is required. `Opt[T]` may be absent. `validate:"min=1"` rejects an empty string.
 
-**[`App.ListenAndServe`](../reference/app.md#applistenandserve) listens on an address and serves until the context you give it ends, then drains the app and returns once the requests in flight have finished.** Settings go to `New` in one [`Options`](../reference/app.md#options) struct, and a zero field is its safe default.
+To answer with a status other than 200, return a wrapper. `Created[T]` answers 201 with a `Location` header; `Route.URL` builds it from the route `Get` returned.
+
+---
+
+## Public and protected routes
+
+Routes are added to a `Router`, never to the `App` directly. A `Router` comes from one of two methods:
+
+```go
+api := app.Public()                     // anyone may call these routes
+admin := app.Require(bites.Allow(isAdmin)) // only callers isAdmin allows
+```
+
+There is no `app.Get`. A route that does not state who may call it does not compile. See [Policies](./policies.md).
+
+---
+
+## Starting the server
 
 <!-- compiles: decls -->
 ```go
@@ -94,28 +107,29 @@ func main() {
 }
 ```
 
-The context ends on Ctrl-C or SIGTERM, and `ListenAndServe` then gives the requests in flight up to `Options.ShutdownGrace` (25 seconds when zero) to finish, and returns nil. The framework installs no signal handler of its own ([ADR 0029](../adr/0029-shutdown-drains-and-then-closes.md)); `signal.NotifyContext` is the application's. The app also answers `/livez` and `/readyz` with no setting, for an orchestrator's probes. [Deploying](./deploying.md) covers TLS, several listeners, proxies and what shutdown does with requests in flight.
+`ListenAndServe` serves until `ctx` ends, then drains. Requests in flight get **25 seconds** to finish by default; change it with `Options.ShutdownGrace`. bites installs no signal handler of its own.
 
-## What a client sees for a good request
+**Health checks:** `/livez` and `/readyz` are served by default.
 
-**A route that returns a value answers 200 with the JSON of that value.**
+For TLS, multiple listeners and proxies, see [Deploying](./deploying.md).
+
+---
+
+## Responses
+
+### Success
 
 ```http
 GET /notes/7?shout=true HTTP/1.1
-Host: localhost:8080
 
 HTTP/1.1 200 OK
 Content-Type: application/json
-Content-Length: 25
 
 {"id":7,"title":"A NOTE"}
 ```
 
-A `POST` with a title answers the 201 the wrapper declared:
-
 ```http
 POST /notes HTTP/1.1
-Host: localhost:8080
 Content-Type: application/json
 
 {"title":"buy milk"}
@@ -127,13 +141,12 @@ Content-Type: application/json
 {"id":1,"title":"buy milk"}
 ```
 
-## What a client sees for a bad request
+### Invalid input
 
-**A mistake in the input is a 400 that names every field the client got wrong, in the names the client uses.** The body is `application/problem+json` ([ADR 0012](../adr/0012-client-errors-are-400-problem-json.md)), and each entry of `errors` has a `location` and a `message`. The message never contains the value the client sent.
+Input that does not match the struct is a **400** in `application/problem+json`. The handler is not called. Every invalid field is listed, by the name the client sent:
 
 ```http
 GET /notes/abc?shout=maybe HTTP/1.1
-Host: localhost:8080
 
 HTTP/1.1 400 Bad Request
 Content-Type: application/problem+json
@@ -141,11 +154,13 @@ Content-Type: application/problem+json
 {"title":"Bad Request","status":400,"errors":[{"location":"path.id","message":"expected an integer","rule":"type"},{"location":"query.shout","message":"expected true or false","rule":"type"}]}
 ```
 
-Your handler did not run, and you wrote no code for this answer. The same holds for a body: an empty title, a member the type does not have, and a missing `Content-Type` are each refused before `Create` is called ([Requests](./requests.md), [Errors](./errors.md)).
+The message never echoes the value the client sent. Bodies are checked the same way: an empty title, an unknown member or a missing `Content-Type` is a 400. See [Requests](./requests.md) and [Errors](./errors.md).
 
-## What a Registration refusal looks like
+---
 
-**A mistake in the types is refused before the first request, and the program does not start.** The routes are recorded as they are added and compiled by [`App.Check`](../reference/app.md#appcheck), which `ListenAndServe`, `Serve` and `bitetest.New` call first. It returns every mistake at once, as [`RegistrationErrors`](../reference/app.md#registrationerrors), each a [`RegistrationError`](../reference/app.md#registrationerror) whose text names the route, the field and the file and line of the call ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)). Suppose the pattern names `{id}` and the Input forgot to declare it:
+## Registration errors
+
+A route whose types cannot work is refused before the first request. `App.Check` returns every such mistake at once; `ListenAndServe`, `Serve` and `bitetest.New` call it first.
 
 ```go
 type GetNote struct {
@@ -160,11 +175,11 @@ GET /notes/{id}: the pattern has {id}, but GetNote has no field tagged path:"id"
 	registered at main.go:14
 ```
 
-The same happens for a pointer field (use `Opt[T]` or `Null[T]`), a `Body` on a `GET`, two patterns that match the same requests, an `Upload` route with no `MaxBody`, and every other way a route cannot work. A refusal is output: each one has a row in the refusal table of the tests, so the message is something to read, not something to guess. A mistake that needs no other route to see (a nil handler, a pattern that is not a pattern) panics at the call instead.
+Also refused: a pointer field (use `Opt[T]` or `Null[T]`), a `Body` on a `GET`, two patterns matching the same requests, an `Upload` without `MaxBody`. A mistake visible from a single call, such as a nil handler, panics at that call.
 
-## Catching every refusal with one test
+---
 
-**Build the app in a test and call `Check`, and every refusal in the program fails that test.** Keep the routes in one function that returns the app, as `newApp` above does, and check it:
+## Testing
 
 <!-- compiles: decls -->
 ```go
@@ -180,14 +195,25 @@ func TestGettingANote(t *testing.T) {
 }
 ```
 
-[`bitetest.New`](../reference/bitetest.md#bitetestnew) serves the app over memory, through the same engine a socket would reach, so the second test needs no port ([Testing](./testing.md), [ADR 0027](../adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)).
+`bitetest.New` serves the app in memory through the same engine as a socket. No port is opened. See [Testing](./testing.md).
 
-## Where to go next
+---
 
-- [Coming from Gin, Echo or Fiber](./coming-from-gin-echo-fiber.md): what you wrote there, task by task, and what you write here.
-- [A new application](./new-application.md): `bites new`, the layout of an application, and sign-in with `-auth`.
-- [Handlers](./handlers.md): the handler's shape, services, the context, and what a handler must not do.
-- [Requests](./requests.md): everything a request can carry into an Input.
-- [Responses](./responses.md): statuses, headers and cookies.
-- [Errors](./errors.md): the answers you return on purpose.
-- [Deploying](./deploying.md): TLS, shutdown and proxies.
+## Modules
+
+Optional features live in modules under `modules/`. Until the first tag, fetch a module and the core at the same commit:
+
+```sh
+go get github.com/nevindra/bites/modules/pgjobs@<commit>
+go get github.com/nevindra/bites@<commit>
+```
+
+Import the package before running `go get`; `go mod tidy` removes a module nothing imports.
+
+## Next
+
+- [Coming from Gin, Echo or Fiber](./coming-from-gin-echo-fiber.md)
+- [Handlers](./handlers.md)
+- [Requests](./requests.md)
+- [Errors](./errors.md)
+- [Deploying](./deploying.md)

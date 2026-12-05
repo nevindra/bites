@@ -115,7 +115,7 @@ func TestTheAppRegisters(t *testing.T) {
 }
 ```
 
-Guide: [getting started](../guide/getting-started.md#what-a-registration-refusal-looks-like). Decision: [ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md).
+Guide: [getting started](../guide/getting-started.md#registration-errors). Decision: [ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md).
 
 ### `RegistrationErrors`
 

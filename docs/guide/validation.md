@@ -1,12 +1,14 @@
 # Validation
 
-**Types refuse what is the wrong kind of value; a field's tags carry the rules for one value, a `Validate` method says the rules across fields, and the 400 lists every mistake at once.**
+**Check a request with `validate` tags on the Input's fields and a `Validate` method across them, and read every mistake in one 400.**
 
 **Reference:** [Rule tags](../reference/input.md#rule-tags) · **Design:** [Request input](../design/request-input.md)
 
+Types refuse what is the wrong kind of value. A field's tags carry the rules for one value. A `Validate` method carries the rules across fields.
+
 ## Rules on a field
 
-**A field's rules are its tags, in go-playground/validator's words, and decoding checks them wherever the field decodes.** `validate:"min=3,max=40"` on a string bounds its length in characters, on an integer or a float its value, and on a list or a map how many items or members it holds; `len=4` is an exact length or count; `gt=0` and `lt=1` on a float bound it without including the value; `multipleof=5` says a number is a whole multiple of a step; `oneof=admin member` lists the only values a string or an integer may hold; `unique` says no item of a list repeats; `dive` applies the rules after it to each item of a list or each value of a map; `email`, `url`, `uri`, `uuid`, `hostname`, `ipv4`, `ipv6`, `ip`, `date` and `datetime` check a string's format; `readonly` marks a `Body` member only the server sends. `pattern:"^[a-z0-9-]+$"` is a regular expression a string matches, and `example:"Ada"` is the value the API description shows. Registration parses the tags once ([ADR 0021](../adr/0021-validation-is-a-method-and-a-few-constraint-types.md), [the full list](../reference/input.md#rule-tags)):
+A field's rules are its `validate` tags, in go-playground/validator's words. Decoding checks them wherever the field decodes. Registration parses the tags once. See [the full list](../reference/input.md#rule-tags).
 
 <!-- compiles: decls -->
 ```go
@@ -27,24 +29,94 @@ type Booking struct {
 	}
 }
 ```
+| Tag | Meaning |
+|---|---|
+| `min=3,max=40` | on a string, its length in characters; on an integer or a float, its value; on a list or a map, how many items or members |
+| `len=4` | an exact length or count |
+| `gt=0`, `lt=1` | a float bound that excludes the value |
+| `multipleof=5` | a whole multiple of a step |
+| `oneof=admin member` | the only values a string or an integer may hold |
+| `unique` | no item of a list repeats |
+| `dive` | applies the rules after it to each item of a list or each value of a map |
+| `email`, `url`, `uri`, `uuid`, `hostname`, `ipv4`, `ipv6`, `ip`, `date`, `datetime` | a string's format |
+| `readonly` | a `Body` member only the server sends |
+| `pattern:"^[a-z0-9-]+$"` | a regular expression a string matches |
+| `example:"Ada"` | the value the API description shows |
 
-The rule sits beside the field it bounds, so one look at the Input says what a request may hold. A field with rules works in a path, query, header, cookie, JSON body or `Form`, and inside `Opt` (an `Opt[T]`'s rules are about its `T`), `Null` and lists. The API description states each rule beside the field: `minLength` and `maxLength`, `minimum` and `maximum`, `exclusiveMinimum` and `exclusiveMaximum`, `multipleOf`, `enum`, `minItems` and `maxItems`, `uniqueItems`, `minProperties` and `maxProperties`, `pattern`, `format`, `readOnly` and `examples` ([The OpenAPI document](./openapi.md)). The `Body` field's own tag bounds the whole body: `Body []Item` with `validate:"max=100"`.
+The rule sits beside the field it bounds, so one look at the Input says what a request may hold.
 
-**A bound stops a list early.** In a JSON body the items past a list's `max` are skipped without being stored, and in a query or form the values are counted before the list is allocated, so the bound is also a limit on what one request can make the server hold. The 400 has one entry, at the list's location (`body.tags`), whatever the list held. A map's members past its `max` are skipped unstored too.
+- A field with rules works in a path, query, header, cookie, JSON body or `Form`, and inside `Opt`, `Null` and lists. An `Opt[T]`'s rules are about its `T`.
+- The `Body` field's own tag bounds the whole body: `Body []Item` with `validate:"max=100"`.
+- The API description states each rule beside the field: `minLength` and `maxLength`, `minimum` and `maximum`, `exclusiveMinimum` and `exclusiveMaximum`, `multipleOf`, `enum`, `minItems` and `maxItems`, `uniqueItems`, `minProperties` and `maxProperties`, `pattern`, `format`, `readOnly` and `examples`. See [The OpenAPI document](./openapi.md).
 
-**A float is compared as its own type, and a step with a tolerance.** `multipleof=0.01` on a float is checked by division with a tolerance a few units in the last place wide, so `0.3` is a multiple of `0.1`; money that must be exact is whole cents in an `int64` with `multipleof`. An integer has no exclusive bound: write `min=1`. A side is stated once, so `gt` beside `min` is refused.
+### Lists and maps
 
-**A UUID is already a type.** A `uuid.UUID` field (the Go 1.27 standard library package `uuid`; for a uuid type from a module, see [`TextFormat`](../reference/app.md#textformat)) decodes in every place a value is read, answers `expected a UUID` with the rule `type`, and is stated as `format: uuid`. It accepts what the standard library parses, which includes the `urn:uuid:` form and 32 digits without hyphens; for only the 36-character form, a string field with `validate:"uuid"`.
+A bound stops a list early.
 
-**A pattern is checked in a subset both ends read the same.** The API description states a `pattern` tag as `pattern`, which a client reads as an ECMA-262 expression. The match is unanchored in both, so write `^` and `$` when the whole value must match. The tag is a quoted Go string, so a backslash is written twice (`pattern:"^\\d+$"`). The failure is `must match the pattern` with the rule `pattern`; it holds neither the client's value nor the expression. Because the two engines disagree about some constructs, Registration refuses the ones that differ (a flag such as `(?i)`, `\s`, `.`, `\A`, `\z`, a POSIX class, `\pL` and the rest listed under [pattern tag](../reference/input.md#pattern-tag)) and names the construct. Write `[ \t\n\r\f]` for a space, `[^\n\r]` for any character, and `\p{L}` for a letter.
+- In a JSON body, the items past a list's `max` are skipped without being stored.
+- In a query or form, the values are counted before the list is allocated.
+- A map's members past its `max` are skipped unstored too.
 
-A value that fails is a decoding error at its location, with a fixed sentence that never contains what the client sent: `must be between 3 and 40 characters`, `expected an integer between 1 and 6`, `expected a number between 0.01 and 1000000`, `must be an email address`, `must have between 1 and 8 items`, `must have at most 20 members`, `repeats an earlier item`, `expected a number greater than 0`, `expected a multiple of 0.01`, `expected one of: single, double, suite`, `must match the pattern`, `is set by the server: leave it out`. A non-number keeps the base type's sentence, `expected an integer`. Length is counted in characters (Unicode code points), as JSON Schema counts it.
+So the bound is also a limit on what one request can make the server hold. The 400 has one entry, at the list's location (`body.tags`), whatever the list held.
 
-**A type that checks itself decodes itself.** A rule no tag states (a checksum, a normalised form) is the type's `UnmarshalText`: decoding calls it and a failure is a 400 naming the field, `expected a valid value of type main.IBAN`, without the client's value. A rule across fields is the Input's `Validate`, below.
+### Floats
+
+A float is compared as its own type, and a step with a tolerance.
+
+- `multipleof=0.01` on a float is checked by division with a tolerance a few units in the last place wide, so `0.3` is a multiple of `0.1`.
+- Money that must be exact is whole cents in an `int64` with `multipleof`.
+- An integer has no exclusive bound: write `min=1`.
+- A side is stated once, so `gt` beside `min` is refused.
+
+### UUIDs
+
+A UUID is already a type. A `uuid.UUID` field (the Go 1.27 standard library package `uuid`) decodes in every place a value is read, answers `expected a UUID` with the rule `type`, and is stated as `format: uuid`.
+
+- It accepts what the standard library parses, which includes the `urn:uuid:` form and 32 digits without hyphens.
+- For only the 36-character form, use a string field with `validate:"uuid"`.
+- For a uuid type from a module, see [`TextFormat`](../reference/app.md#textformat).
+
+### Patterns
+
+The API description states a `pattern` tag as `pattern`, which a client reads as an ECMA-262 expression. A pattern is checked in a subset both ends read the same.
+
+- The match is unanchored in both, so write `^` and `$` when the whole value must match.
+- The tag is a quoted Go string, so a backslash is written twice: `pattern:"^\\d+$"`.
+- The failure is `must match the pattern` with the rule `pattern`. It holds neither the client's value nor the expression.
+- Registration refuses the constructs the two engines disagree about, and names the construct: a flag such as `(?i)`, `\s`, `.`, `\A`, `\z`, a POSIX class, `\pL` and the rest listed under [pattern tag](../reference/input.md#pattern-tag).
+- Write `[ \t\n\r\f]` for a space, `[^\n\r]` for any character, and `\p{L}` for a letter.
+
+### Messages
+
+A value that fails is a decoding error at its location. The sentence is fixed and never contains what the client sent:
+
+- `must be between 3 and 40 characters`
+- `expected an integer between 1 and 6`
+- `expected a number between 0.01 and 1000000`
+- `must be an email address`
+- `must have between 1 and 8 items`
+- `must have at most 20 members`
+- `repeats an earlier item`
+- `expected a number greater than 0`
+- `expected a multiple of 0.01`
+- `expected one of: single, double, suite`
+- `must match the pattern`
+- `is set by the server: leave it out`
+
+A non-number keeps the base type's sentence, `expected an integer`. Length is counted in characters (Unicode code points), as JSON Schema counts it.
+
+### Types that check themselves
+
+A type that checks itself decodes itself. A rule no tag states (a checksum, a normalised form) is the type's `UnmarshalText`. Decoding calls it, and a failure is a 400 naming the field, `expected a valid value of type main.IBAN`, without the client's value.
+
+A rule across fields is the Input's `Validate`, below.
 
 ## Checking a rule across fields
 
-**An Input may have a `Validate() error` method, run after every field has decoded without an error.** It is where "the end is after the start" lives, because that needs two fields. It is declared on the Input's pointer receiver, so it runs on the Input the framework holds and the pointers it takes are into that Input, and it reports each mistake with [`Invalid`](../reference/errors.md#invalid), which takes the address of the field that is wrong and a message:
+An Input may have a `Validate() error` method. It runs after every field has decoded without an error. It is where "the end is after the start" lives, because that needs two fields.
+
+- Declare it on the Input's pointer receiver, so it runs on the Input the framework holds and the pointers it takes are into that Input.
+- Report each mistake with [`Invalid`](../reference/errors.md#invalid), which takes the address of the field that is wrong and a message.
 
 <!-- compiles: decls -->
 ```go
@@ -63,12 +135,10 @@ func book(ctx context.Context, in Booking) (bites.NoContent, error) {
 	return bites.NoContent{}, nil
 }
 ```
-
 <!-- compiles: body -->
 ```go
 app.Public().Post("/bookings", book)
 ```
-
 `errors.Join` of nothing is nil, so a request that passes is not slowed down. Each located error is answered in the same 400 as a decoding mistake, in the order you returned them:
 
 ```http
@@ -83,27 +153,42 @@ Content-Type: application/problem+json
 {"title":"Bad Request","status":400,"errors":[{"location":"body.end","message":"must be after body.start"},{"location":"body.cap","message":"must be at least query.guests"}]}
 ```
 
-A located error wrapped with `%w` is found too. **`Invalid` finds the location from the field's address**, so it is the wire location the decoder itself would give (`path.id`, `query.guests`, `header.X-Token`, a member of a `Form` as `form.title`, `body.end`, a member of a nested struct or an element of a list, `&in.Body.Lines[2].Qty` is `body.lines[2].qty`), and a rename of the field or of its tag cannot leave a stale string behind. The message is a format with arguments, as `fmt.Sprintf` takes them: `bites.Invalid(&in.Body.Cap, "must be at least %d", in.Guests)`.
+A located error wrapped with `%w` is found too.
 
-**A pointer that is not into the Input is a mistake of the code, answered 500 with the reason logged**, never a 400 with a location that points nowhere: `Invalid(&local, ...)`, or a pointer into a copy, is the usual cause. A handler, a Provider or a middleware holds a copy of the Input, not the Input `Validate` runs on, so a field they find wrong after a lookup is named by its location, with [`InvalidAt`](../reference/errors.md#invalidat):
+### Locations
+
+`Invalid` finds the location from the field's address. It is the wire location the decoder itself would give, so a rename of the field or of its tag cannot leave a stale string behind.
+
+- `path.id`, `query.guests`, `header.X-Token`
+- a member of a `Form`: `form.title`
+- `body.end`, a member of a nested struct, or an element of a list: `&in.Body.Lines[2].Qty` is `body.lines[2].qty`
+
+The message is a format with arguments, as `fmt.Sprintf` takes them: `bites.Invalid(&in.Body.Cap, "must be at least %d", in.Guests)`.
+
+A pointer that is not into the Input is a mistake of the code. It is answered **500** with the reason logged, never a 400 with a location that points nowhere. `Invalid(&local, ...)`, or a pointer into a copy, is the usual cause.
+
+### From a handler, Provider or middleware
+
+A handler, a Provider or a middleware holds a copy of the Input, not the Input `Validate` runs on. A field they find wrong after a lookup is named by its location, with [`InvalidAt`](../reference/errors.md#invalidat):
 
 ```go
 return bites.Created[Line]{}, bites.InvalidAt("body.sku", "names no product") // a SKU the catalogue does not have
 ```
 
-`InvalidAt` takes the location in the names the client uses and a message in the same format-and-arguments form, and it is answered in the same 400 as a decoding mistake. The framework cannot check the location it is given, so write it as the wire location the problem+json prints. A [`FieldError`](../reference/errors.md#fielderror) is what both return.
+- `InvalidAt` takes the location in the names the client uses, and a message in the same format-and-arguments form.
+- It is answered in the same 400 as a decoding mistake.
+- The framework cannot check the location it is given, so write it as the wire location the problem+json prints.
+- A [`FieldError`](../reference/errors.md#fielderror) is what both return.
 
 ## What runs when
 
-**Decoding runs first, `Validate` runs only on a fully decoded Input, and the handler runs last.** The order is fixed ([ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md), [Routing](./routing.md#the-order-a-request-goes-through)):
+Decoding runs first, `Validate` runs only on a fully decoded Input, and the handler runs last. See [Routing](./routing.md#the-order-a-request-goes-through).
 
 1. Every field is decoded, and each value's rule tags are checked with it. A mistake of type, presence or rule is collected, and the 400 lists them all.
 2. If decoding found none, `Validate` runs once, on the Input.
 3. If it returned none, the handler runs.
 
-Each rule is named in its entry by a `rule` code (`length`, `range`, `items`, `members`, `unique`, `multiple`, `pattern`, `format`, `values`, `readonly`), with `min` and `max` for `length`, `range`, `items` and `members`, `exclusive_min` or `exclusive_max` for a float `range` that excludes its bound, `multiple` for the step of `multiple`, and a `format` member for `format`, so a client can show the bounds in its own language. The errors of your own `Validate` carry no code. See [Errors](./errors.md#reading-a-400).
-
-So `Validate` never sees a half-filled Input, and a request with `"room":"x"` and nine guests is answered with those two mistakes alone; the cross-field mistakes appear once they are fixed:
+So `Validate` never sees a half-filled Input. A request with `"room":"x"` and nine guests is answered with those two mistakes alone. The cross-field mistakes appear once they are fixed:
 
 ```http
 POST /bookings?guests=9 HTTP/1.1
@@ -117,34 +202,73 @@ Content-Type: application/problem+json
 {"title":"Bad Request","status":400,"errors":[{"location":"query.guests","message":"expected an integer between 1 and 6","rule":"range","min":1,"max":6},{"location":"body.room","message":"must be between 3 and 40 characters","rule":"length","min":3,"max":40}]}
 ```
 
+Each rule is named in its entry by a `rule` code, so a client can show the bounds in its own language:
+
+| Code | Extra members |
+|---|---|
+| `length`, `range`, `items`, `members` | `min` and `max` |
+| `range` with an excluded float bound | `exclusive_min` or `exclusive_max` |
+| `multiple` | the step |
+| `format` | a `format` member |
+
+The other codes are `unique`, `pattern`, `values` and `readonly`. The errors of your own `Validate` carry no code. See [Errors](./errors.md#reading-a-400).
+
 ## Listing every error
 
-**The 400 lists up to 20 errors, in order, and says when it cut the list.** A client fixing a form wants every mistake in one round trip. Past 20 the list is cut and the answer carries `"truncated":true` ([ADR 0012](../adr/0012-client-errors-are-400-problem-json.md), [ADR 0024](../adr/0024-limits-are-on-by-default.md)). Each entry has a `location` and a `message`, and [Errors](./errors.md#reading-a-400) has the full shape.
+The 400 lists up to **20 errors**, in order, and says when it cut the list. A client fixing a form wants every mistake in one round trip. Past 20 the list is cut and the answer carries `"truncated":true`.
+
+Each entry has a `location` and a `message`. [Errors](./errors.md#reading-a-400) has the full shape.
 
 ## Returning a status instead of a located error
 
-**A `Validate` error with no located error in it is answered like a handler's error.** `return bites.Conflict("sold out")` is a 409, and any other error is a 500 with no message, logged ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)). Use this for a rule that is not about a field. A check that needs the database is the handler's job, not `Validate`'s: `Validate` has no context and must not block.
+A `Validate` error with no located error in it is answered like a handler's error.
+
+- `return bites.Conflict("sold out")` is a 409.
+- Any other error is a 500 with no message, logged.
+
+Use this for a rule that is not about a field. A check that needs the database is the handler's job, not `Validate`'s: `Validate` has no context and must not block.
 
 ## What is refused at Registration
 
-**A `Validate` that cannot be called is refused, naming the route**, as is a rule tag that cannot work. Each of these is a row of the refusal table ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)):
+A `Validate` that cannot be called is refused, naming the route, as is a rule tag that cannot work. Each of these is a row of the refusal table:
 
 - a `Validate` whose type is not `func() error`;
 - a `Validate` with a value receiver, because it would run on a copy and `Invalid(&in.Field, ...)` would point into the copy: write `func (in *Booking) Validate() error`;
 - a `Validate` on a `Body` or a `Form` type, which would never be called: only the Input's runs;
-- a `validate` tag with a word that is not a rule (`mx` says `did you mean max?`), a rule that does not fit the field's type (`email` on an `int`), a malformed argument, or bounds that leave no value (`min=5,max=2`); the message names the field, the tag and what to write ([validate tag](../reference/input.md#validate-tag));
+- a `validate` tag with a word that is not a rule (`mx` says `did you mean max?`), a rule that does not fit the field's type (`email` on an `int`), a malformed argument, or bounds that leave no value (`min=5,max=2`). The message names the field, the tag and what to write ([validate tag](../reference/input.md#validate-tag));
 - a `pattern` tag outside the subset RE2 and ECMA-262 read alike, or one that does not compile;
 - an `example` tag the field's own rules refuse;
-- a type that still declares a rule method (`Length`, `Range`, `Values`, `Check` and the rest): the methods are no longer read, so the message names the tag to write instead ([the reference](../reference/input.md#a-type-that-still-declares-a-rule-method));
+- a type that still declares a rule method (`Length`, `Range`, `Values`, `Check` and the rest). The methods are no longer read, so the message names the tag to write instead ([the reference](../reference/input.md#a-type-that-still-declares-a-rule-method));
 - a field with a tag another framework reads for a rule or a place (`binding`, `minLength`, `query` and the rest, listed under [Coming from Fiber or Gin](#coming-from-fiber-or-gin)), because bites would ignore it and the rule would not hold.
 
 ## What it does not do
 
-**A pattern outside the subset RE2 and ECMA-262 read alike is the type's own `UnmarshalText`**, which can use anything Go's `regexp` reads, but the API description cannot state it. Rules are not enforced on output, and a response schema states only the format, the enum, `readOnly` and the example.
+A pattern outside the subset RE2 and ECMA-262 read alike is the type's own `UnmarshalText`. It can use anything Go's `regexp` reads, but the API description cannot state it.
+
+Rules are not enforced on output. A response schema states only the format, the enum, `readOnly` and the example.
 
 ## Coming from Fiber or Gin
 
-**The `validate` tag of go-playground/validator, which Gin binds with and Fiber users reach for, is read by bites in the same words.** What bites leaves out is refused with the bites spelling, not ignored: `gte` and `lte` are `min` and `max` (a bound is inclusive and has one word); `required` is dropped, because a plain field is required and an `Opt[T]` may be absent; `omitempty` is an `Opt[T]`; `eq` is `oneof`; `alpha`, `numeric`, `startswith` and their kin are a `pattern`; `eqfield`, `required_if` and the other rules across fields are the Input's `Validate`. A field whose tag has another framework's key is refused too, with what to write instead: `binding`; `uri`, `param`, `params` and `reqHeader`; `minLength`, `maxLength`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `minItems`, `maxItems`, `format` and `enum`; `required`; `doc` and `description` on an Input field. A type that decodes itself is not looked into; `json`, `db`, `gorm` and `doc` are left alone ([ADR 0021](../adr/0021-validation-is-a-method-and-a-few-constraint-types.md)):
+bites reads the `validate` tag of go-playground/validator, which Gin binds with and Fiber users reach for, in the same words. What bites leaves out is refused with the bites spelling, not ignored:
+
+| Another framework | In bites |
+|---|---|
+| `gte`, `lte` | `min` and `max`: a bound is inclusive and has one word |
+| `required` | dropped: a plain field is required, and an `Opt[T]` may be absent |
+| `omitempty` | an `Opt[T]` |
+| `eq` | `oneof` |
+| `alpha`, `numeric`, `startswith` and their kin | a `pattern` |
+| `eqfield`, `required_if` and the other rules across fields | the Input's `Validate` |
+
+A field whose tag has another framework's key is refused too, with what to write instead:
+
+- `binding`
+- `uri`, `param`, `params` and `reqHeader`
+- `minLength`, `maxLength`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `minItems`, `maxItems`, `format` and `enum`
+- `required`
+- `doc` and `description` on an Input field
+
+A type that decodes itself is not looked into. `json`, `db`, `gorm` and `doc` are left alone.
 
 ```text
 POST /users: CreateUser.Body.Name: validate:"required,min=3": required is not a rule bites reads: a plain field is required, an Opt[T] may be absent: drop required
@@ -172,7 +296,6 @@ func (in *Signup) Validate() error {
 	return nil
 }
 ```
-
 ## Where to go next
 
 - [Errors](./errors.md): the 400 in full, and the answers you return on purpose.

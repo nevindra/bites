@@ -1,12 +1,12 @@
 # CORS, request IDs, access logs and timeouts
 
-**Four first-party pieces ship with bites: the middleware `CORS` and `RequestID`, which you register like your own, `Timeout`, an option of a route, and `AccessLog`, an Observer given to the app when it is made.**
+**Register `CORS` and `RequestID` like your own middleware, give `AccessLog` to `New` as an Observer, and give a route `Timeout` as an option.**
 
 **Reference:** [Middleware](../reference/middleware.md) · **Design:** [Middleware and Providers](../design/middleware-and-providers.md)
 
-They are in the root package and not a subpackage because each reaches the app's logger, its clock and the request's memory through the `Request` it is given ([ADR 0032](../adr/0032-four-first-party-middleware.md)). Each is made by a constructor that refuses a configuration that cannot work at Registration, so a typo in an origin is a panic at start-up and not a missing header in production. Read [the middleware page](./middleware.md) first for what a `Middleware` is and where it is registered.
+The four live in the root package because each reaches the app's logger, its clock and the request's memory through the `Request` it is given. Each constructor refuses a configuration that cannot work at Registration. A typo in an origin is a panic at start-up, not a missing header in production.
 
-The examples use one handler.
+Read [Middleware](./middleware.md) first for what a `Middleware` is and where it is registered. The examples use one handler.
 
 <!-- compiles: decls -->
 ```go
@@ -33,7 +33,7 @@ func slow(ctx context.Context, in Ping) (Pong, error) {
 
 ## Letting a browser page call the API
 
-**[`CORS`](../reference/middleware.md#cors) answers a preflight itself and adds the allow headers to every answer for a listed origin.** It is app middleware, because a preflight is an `OPTIONS` request that no route has, and app middleware runs before routing ([ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)).
+[`CORS`](../reference/middleware.md#cors) answers a preflight itself and adds the allow headers to every answer for a listed origin. It is app middleware: a preflight is an `OPTIONS` request that no route has, and app middleware runs before routing.
 
 <!-- compiles: body -->
 ```go
@@ -49,16 +49,20 @@ app.Use(bites.CORS(bites.CORSOptions{
 
 The fields of [`CORSOptions`](../reference/middleware.md#corsoptions):
 
-- `Origins` lists the allowed origins in full (`scheme://host[:port]`), matched exactly, or as a wildcard subdomain (`https://*.example.com`, see below). The single entry `"*"` allows any origin.
-- `AllowOrigin` decides, at run time, an origin that `Origins` does not list. `Origins` or `AllowOrigin` is required.
-- `Methods` are the methods a preflight may ask for: GET, HEAD and POST when empty.
-- `Headers` are the request headers beyond the safelisted ones that a preflight may ask for: none when empty, so a JSON API names `Content-Type`, and a token needs `Authorization`.
-- `ExposeHeaders` are the response headers a script may read.
-- `Credentials` allows cookies and authorization headers on cross-origin requests.
-- `MaxAge` is how long a browser may cache a preflight answer, in whole seconds; zero leaves the browser's default.
-- `Paths` limits CORS to part of the app, the path prefixes it covers; every path when empty.
+| Field | Meaning | Default |
+|---|---|---|
+| `Origins` | Allowed origins in full (`scheme://host[:port]`), matched exactly or as a wildcard subdomain (`https://*.example.com`). The single entry `"*"` allows any origin. | none |
+| `AllowOrigin` | Decides, at run time, an origin that `Origins` does not list. | none |
+| `Methods` | Methods a preflight may ask for. | GET, HEAD and POST |
+| `Headers` | Request headers beyond the safelisted ones that a preflight may ask for. A JSON API names `Content-Type`, and a token needs `Authorization`. | none |
+| `ExposeHeaders` | Response headers a script may read. | none |
+| `Credentials` | Allows cookies and authorization headers on cross-origin requests. | off |
+| `MaxAge` | How long a browser may cache a preflight answer, in whole seconds. | the browser's default |
+| `Paths` | Path prefixes CORS covers. | every path |
 
-**To give CORS to an API under `/api` and not to the pages beside it, set `Paths`; do not give it to the `/api` group.** A group's middleware runs after routing, and a preflight is an `OPTIONS` request no route has, so the router would answer it 405 before CORS saw it. `bites.Use(bites.CORS(...))` on a group or a route is refused at Registration for that reason, naming the route.
+`Origins` or `AllowOrigin` is required.
+
+To give CORS to an API under `/api` and not to the pages beside it, set `Paths`. Do not give it to the `/api` group. A group's middleware runs after routing, and a preflight is an `OPTIONS` request no route has, so the router would answer it 405 before CORS saw it. `bites.Use(bites.CORS(...))` on a group or a route is refused at Registration for that reason, naming the route.
 
 <!-- compiles: body -->
 ```go
@@ -87,13 +91,26 @@ Access-Control-Max-Age: 3600
 Vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers
 ```
 
-**A preflight that is not allowed gets the same 204 with none of the allow headers, which is what makes the browser refuse the real request.** The server has no other answer to give, since CORS is the browser's rule and not an access control: a request from an unlisted origin is served normally, without the headers. The headers of an allowed origin are added to every answer, a 404, a 405 and every problem+json included, so the page can read the error. The answer echoes the one origin (never a list) and carries `Vary: Origin`, so a shared cache does not hand one origin's answer to another; with `"*"` there is no `Vary`.
+A preflight that is not allowed gets the same 204 with none of the allow headers, which makes the browser refuse the real request. CORS is the browser's rule, not an access control, so the server has no other answer. A request from an unlisted origin is served normally, without the headers.
 
-**The constructor refuses what a browser would ignore.** It panics with a [`RegistrationError`](../reference/app.md#registrationerror) for no origin, an origin that is not a full origin (a path, a trailing slash, no scheme, `"null"`), a `*` that is not the whole leftmost label or a wildcard over fewer than two labels (`https://*.com`), `"*"` beside other origins, a wildcard subdomain or `AllowOrigin`, or together with `Credentials`, a method or header that is not an HTTP token, and a negative or sub-second `MaxAge`.
+- The headers of an allowed origin are added to every answer, a 404, a 405 and every problem+json included, so the page can read the error.
+- The answer echoes the one origin, never a list, and carries `Vary: Origin` so a shared cache does not hand one origin's answer to another. With `"*"` there is no `Vary`.
+
+The constructor refuses what a browser would ignore. It panics with a [`RegistrationError`](../reference/app.md#registrationerror) for:
+
+- no origin.
+- an origin that is not a full origin: a path, a trailing slash, no scheme, `"null"`.
+- a `*` that is not the whole leftmost label, or a wildcard over fewer than two labels (`https://*.com`).
+- `"*"` beside other origins, a wildcard subdomain or `AllowOrigin`, or together with `Credentials`.
+- a method or header that is not an HTTP token.
+- a negative or sub-second `MaxAge`.
 
 ## Letting every tenant's subdomain call the API
 
-**A SaaS that gives each tenant a subdomain lists one wildcard instead of a hundred origins.** `https://*.example.com` allows `https://acme.example.com` and `https://a.b.example.com`, and never the apex, which you list beside it when the marketing site calls the API too. The scheme and the port are matched as written, so `http://*.example.com` does not allow `https://acme.example.com`, and `https://*.example.com:8443` allows only that port. The part after `*.` needs at least two labels: `https://*.com` and `*.localhost` are refused when `CORS` is made, because one would allow every site under a top-level domain.
+A SaaS that gives each tenant a subdomain lists one wildcard instead of a hundred origins. `https://*.example.com` allows `https://acme.example.com` and `https://a.b.example.com`, and never the apex. List the apex beside it when the marketing site calls the API too.
+
+- The scheme and the port are matched as written. `http://*.example.com` does not allow `https://acme.example.com`, and `https://*.example.com:8443` allows only that port.
+- The part after `*.` needs at least two labels. `https://*.com` and `*.localhost` are refused when `CORS` is made, because one would allow every site under a top-level domain.
 
 <!-- compiles: body -->
 ```go
@@ -104,9 +121,19 @@ app.Use(bites.CORS(bites.CORSOptions{
 }))
 ```
 
-**A wildcard is matched label by label, not as a suffix.** `https://evilexample.com`, `https://example.com.evil.com`, `https://a.example.com.`, `https://a..example.com`, an origin with a path or a user, a different port and a different scheme are all unlisted and get no `Access-Control-Allow-Origin`. With `Credentials` the answer still echoes the one exact origin, never `*`.
+A wildcard is matched label by label, not as a suffix. These are unlisted and get no `Access-Control-Allow-Origin`:
 
-**A tenant's own domain is decided by `AllowOrigin`, which sees the origin and nothing else.** It is asked only for an origin that `Origins` did not match, and never for `null` or an origin that is not a lower-case `scheme://host[:port]`. It runs on the request's goroutine, concurrently with itself, so read a cache or a database that is safe for that, and keep it fast: every preflight from an unlisted origin reaches it.
+- `https://evilexample.com`, `https://example.com.evil.com`, `https://a.example.com.` and `https://a..example.com`.
+- an origin with a path or a user.
+- a different port or a different scheme.
+
+With `Credentials` the answer still echoes the one exact origin, never `*`.
+
+A tenant's own domain is decided by `AllowOrigin`, which sees the origin and nothing else.
+
+- It is asked only for an origin that `Origins` did not match, and never for `null` or an origin that is not a lower-case `scheme://host[:port]`.
+- It runs on the request's goroutine, concurrently with itself, so read a cache or a database that is safe for that.
+- Keep it fast: every preflight from an unlisted origin reaches it.
 
 <!-- compiles: body -->
 ```go
@@ -124,18 +151,22 @@ app.Use(bites.CORS(bites.CORSOptions{
 }))
 ```
 
-**Compare the whole origin against what you hold; a suffix check written by hand is how `evilexample.com` gets in.** `strings.HasSuffix(origin, "example.com")` allows `https://evilexample.com`, and `strings.Contains` allows `https://example.com.evil.com`. A lookup of the exact origin, as above, cannot be fooled; for a subdomain family use the wildcard entry, which has the dot and the label rules built in. `"*"` cannot be combined with a wildcard entry or with `AllowOrigin`, since it already allows every origin.
+Compare the whole origin against what you hold. A suffix check written by hand is how `evilexample.com` gets in: `strings.HasSuffix(origin, "example.com")` allows `https://evilexample.com`, and `strings.Contains` allows `https://example.com.evil.com`. A lookup of the exact origin, as above, cannot be fooled. For a subdomain family use the wildcard entry, which has the dot and the label rules built in. `"*"` cannot be combined with a wildcard entry or with `AllowOrigin`, since it already allows every origin.
 
 ## Giving every request an ID
 
-**[`RequestID`](../reference/middleware.md#requestid) gives each request an ID, sets it as a response header and makes every problem+json answer carry it as `request_id`.**
+[`RequestID`](../reference/middleware.md#requestid) gives each request an ID, sets it as a response header and makes every problem+json answer carry it as `request_id`.
 
 <!-- compiles: body -->
 ```go
 app.Use(bites.RequestID(bites.RequestIDOptions{Header: "X-Correlation-ID"}))
 ```
 
-[`RequestIDOptions`](../reference/middleware.md#requestidoptions) has one field, `Header`, the name of the request and response header; it is `X-Request-ID` when empty, and it must be an HTTP token. The ID is the one the client sent when it is well formed: 1 to 64 bytes, each a letter, a digit or one of `-_.:`, which covers a UUID, a ULID, a hex trace ID and the IDs that gateways add. Anything else is replaced and not rejected, because a client's formatting mistake is no reason to fail its request; the ID is echoed in a header, in every error body and in the log, so what could split a header or break a log line is kept out. Without a usable ID it generates 16 lower-case hex digits from a random 64-bit value. That finds one request in a log; it is not a secret or a token.
+[`RequestIDOptions`](../reference/middleware.md#requestidoptions) has one field, `Header`, the name of the request and response header. It is `X-Request-ID` when empty, and it must be an HTTP token.
+
+- **The client's ID is kept** when it is well formed: 1 to 64 bytes, each a letter, a digit or one of `-_.:`. That covers a UUID, a ULID, a hex trace ID and the IDs gateways add.
+- **Anything else is replaced, not rejected.** A client's formatting mistake is no reason to fail its request. The ID is echoed in a header, in every error body and in the log, so what could split a header or break a log line is kept out.
+- **With no usable ID**, it generates 16 lower-case hex digits from a random 64-bit value. That finds one request in a log. It is not a secret or a token.
 
 ```http
 GET /nope HTTP/1.1
@@ -150,7 +181,7 @@ X-Request-ID: 0f65dfe672f324af
 
 ## Logging each request
 
-**[`AccessLog`](../reference/observability.md#accesslog) is an [Observer](./observability.md): it writes one `slog` record, with the message `request`, when each request has really ended, after the last byte of its answer was written.** It is given to the app when it is made, with `Options.Observers`, not with `app.Use`.
+[`AccessLog`](../reference/observability.md#accesslog) is an [Observer](./observability.md). It writes one `slog` record, with the message `request`, when each request has really ended, after the last byte of its answer was written. Give it to the app with `Options.Observers`, not with `app.Use`.
 
 <!-- compiles: body -->
 ```go
@@ -161,25 +192,60 @@ logged := bites.New(bites.Options{Observers: []bites.Observer{bites.AccessLog(bi
 logged.Public().Get("/ping", ping)
 ```
 
-[`AccessLogOptions`](../reference/observability.md#accesslogoptions) has five fields: `Skip` and `Headers`, below, `Logger`, which is the app's own logger ([`Options.Logger`](../reference/app.md#options)) when nil, `Level`, `slog.LevelInfo` by default, and `Path`, a function that replaces the path of each record, for a route whose path holds a secret (`Path: func(p string) string { if strings.HasPrefix(p, "/feed/") { return "/feed/[secret]" }; return p }`; a panic in it logs `[path function panicked]`, never the raw path). A logger that is not enabled at the level costs one `Enabled` call and nothing else. The record has these attributes:
+[`AccessLogOptions`](../reference/observability.md#accesslogoptions) has five fields:
+
+| Field | Meaning | Default |
+|---|---|---|
+| `Logger` | The logger to write to. | the app's [`Options.Logger`](../reference/app.md#options) |
+| `Level` | The level of each record. | `slog.LevelInfo` |
+| `Path` | Replaces the path of each record, for a route whose path holds a secret. | the path |
+| `Skip` | Routes whose successes are not logged, below. | none |
+| `Headers` | Request headers to log, below. | none |
+
+A `Path` function looks like `func(p string) string { if strings.HasPrefix(p, "/feed/") { return "/feed/[secret]" }; return p }`. A panic in it logs `[path function panicked]`, never the raw path. A logger that is not enabled at the level costs one `Enabled` call and nothing else.
+
+The record has these attributes:
 
 - `method`, `path` (without the query, because a query is where secrets and personal data go), `status` (what was sent), `size` (the body bytes written, after gzip) and `duration` (from the parsed head to the last byte, on the app's [clock](../reference/app.md#clock)).
 - `request_id`, when a middleware set one, and `trace_id` and `span_id` when the request has a [trace](./observability.md#following-a-request-across-services).
-- `streaming=true` for a [stream](./streaming.md), `abandoned=true` when the client left, which is how a vanished client differs from a failure of the server ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)), and `panicked=true` after a panic.
-- `error`, the text of the error the handler or a middleware returned, when there was one, so the line of a failure says why on its own ([ADR 0051](../adr/0051-a-request-is-observed-when-it-starts-and-when-it-has-really-ended.md)).
-- Every attribute a Provider or middleware added with [`Request.AddLogAttrs`](../reference/middleware.md#requestaddlogattrs), or a handler with [`bites.AddLogAttrs(ctx, ...)`](../reference/observability.md#addlogattrs), such as the authenticated user ([ADR 0023](../adr/0023-provided-sections-are-checked-at-registration.md)).
+- `streaming=true` for a [stream](./streaming.md), `abandoned=true` when the client left, which tells a vanished client from a server failure, and `panicked=true` after a panic.
+- `error`, the text of the error the handler or a middleware returned, so the line of a failure says why on its own.
+- Every attribute a Provider or middleware added with [`Request.AddLogAttrs`](../reference/middleware.md#requestaddlogattrs), or a handler with [`bites.AddLogAttrs(ctx, ...)`](../reference/observability.md#addlogattrs), such as the authenticated user.
 
 ```text
 level=INFO msg=request method=GET path=/ping status=200 size=11 duration=0s request_id=13f054ce1fa30bca
 ```
 
-**Because the record is written at the real end, it tells the truth about the answers a middleware cannot see.** A stream's record has its real status, the bytes it sent and its whole life as the duration; a panic leaves a record with the 500 and `panicked=true`; a gzipped answer logs its compressed size; and a `Problem` a middleware returned, such as an auth middleware's 401 or the 503 of `Timeout`, logs the size of the body that was sent. Every request that reaches the app is logged, a 404, a 405 and a CORS preflight included, except a success on a route of `Skip`; the probes of [`Options.Health`](./deploying.md#health-readiness-and-the-shutdown-delay) are not. The record is written after the client has its answer, so a [test](./testing.md) that reads it waits for it.
+Because the record is written at the real end, it tells the truth about answers a middleware cannot see.
 
-**`Skip` keeps the successes of a noisy route out of the log, and `Headers` adds the request headers that say how a request came.** A scraper that reads `/metrics` every 15 seconds writes 5,760 lines a day that say nothing; with the route in `Skip` those lines are gone, and the request is still logged when it fails (a status of 500 or more, a panic, a stream that broke after its status, a client that gave up waiting), so a route that starts failing is seen. A 4xx is the client's mistake and stays skipped. The [observability guide](./observability.md#logging-each-request) shows it with `ServeMetrics`. An entry is the route's pattern as `Outcome.Route` has it, with its Router's prefix: `"/metrics"`, `"/v1/users/{id}"`, `"/debug/pprof/"` for a subtree mounted with `stdhttp.Handle`, `"/assets/{path...}"` for a `Static` at `/assets`. `app.Check()` refuses an entry that is not the pattern of a route, naming the nearest (`Skip "/metric" is not the pattern of any route, so it would skip nothing: did you mean "/metrics"?`), and an entry that is a health path, which is never logged anyway. Each name in `Headers` adds `header.` and its lower-case name, `header.user-agent=curl/8.5`, when the request carries it; at most eight, and a header that carries a credential (`Authorization`, `Cookie`, any name holding `token`, `secret`, `session`, `auth` and the like) is refused when `AccessLog` is called: log who is calling with `Request.AddLogAttrs` in the Provider that knows it, never the credential.
+- A stream's record has its real status, the bytes it sent and its whole life as the duration.
+- A panic leaves a record with the 500 and `panicked=true`.
+- A gzipped answer logs its compressed size.
+- A `Problem` a middleware returned, such as an auth middleware's 401 or the 503 of `Timeout`, logs the size of the body that was sent.
 
-**Its cost is 2 allocations with up to five attributes, and 3 with a request id, a trace, a header of `Headers` or any attribute beyond five**, because a `slog.Record` holds five attributes inline; eight headers cost the same 3, and a request skipped by `Skip` costs nothing ([ADR 0003](../adr/0003-the-trade-budget.md), the row for `AccessLog`). It panics if more than one options value is given, and for a `Skip` or `Headers` entry it refuses.
+Every request that reaches the app is logged, a 404, a 405 and a CORS preflight included, except a success on a route of `Skip`. The probes of [`Options.Health`](./deploying.md#health-readiness-and-the-shutdown-delay) are not logged. The record is written after the client has its answer, so a [test](./testing.md) that reads it waits for it.
 
-**A handler's own log lines carry `request_id` and `method` and `route`, and `request_id` joins them to the access line.** [`Logger(ctx)`](../reference/observability.md#logger) is the app's logger with those attributes added, and [`RequestIDFrom(ctx)`](../reference/middleware.md#requestidfrom) is the id alone, for a header you send on to another service or a field of your own. Both work on a context you derived and on one kept after the request ended.
+**`Skip` and `Headers`.** `Skip` keeps the successes of a noisy route out of the log. A scraper that reads `/metrics` every 15 seconds writes 5,760 lines a day that say nothing.
+
+With the route in `Skip` those lines are gone, and the request is still logged when it fails: a status of 500 or more, a panic, a stream that broke after its status, a client that gave up waiting. A 4xx is the client's mistake and stays skipped. The [observability guide](./observability.md#logging-each-request) shows it with `ServeMetrics`.
+
+An entry is the route's pattern as `Outcome.Route` has it, with its Router's prefix:
+
+- `"/metrics"`, `"/v1/users/{id}"`.
+- `"/debug/pprof/"` for a subtree mounted with `stdhttp.Handle`.
+- `"/assets/{path...}"` for a `Static` at `/assets`.
+
+`app.Check()` refuses an entry that is not the pattern of a route, naming the nearest: `Skip "/metric" is not the pattern of any route, so it would skip nothing: did you mean "/metrics"?`. It also refuses an entry that is a health path, which is never logged anyway.
+
+`Headers` adds the request headers that say how a request came. Each name adds `header.` and its lower-case name, such as `header.user-agent=curl/8.5`, when the request carries it.
+
+- At most **eight** names.
+- A header that carries a credential is refused when `AccessLog` is called: `Authorization`, `Cookie`, and any name holding `token`, `secret`, `session`, `auth` and the like.
+- To log who is calling, use `Request.AddLogAttrs` in the Provider that knows it, never the credential.
+
+**Cost.** **2 allocations** with up to five attributes. **3** with a request ID, a trace, a header of `Headers` or any attribute beyond five, because a `slog.Record` holds five attributes inline. Eight headers cost the same 3. A request skipped by `Skip` costs nothing. It panics if more than one options value is given, and for a `Skip` or `Headers` entry it refuses.
+
+A handler's own log lines. [`Logger(ctx)`](../reference/observability.md#logger) is the app's logger with `request_id`, `method` and `route` added, so `request_id` joins them to the access line. [`RequestIDFrom(ctx)`](../reference/middleware.md#requestidfrom) is the ID alone, for a header you send on to another service or a field of your own. Both work on a context you derived and on one kept after the request ended.
 
 <!-- compiles: body -->
 ```go
@@ -191,18 +257,22 @@ ping := func(ctx context.Context, _ struct{}) (string, error) {
 _ = ping
 ```
 
-`Logger` allocates when it is called (the `With`), so call it once and not for each line; a request that does not call it pays nothing. `Request.RequestID` stays for a middleware or an Observer, which hold a `Request` and not a context.
+`Logger` allocates when called (the `With`), so call it once, not for each line. A request that does not call it pays nothing. `Request.RequestID` stays for a middleware or an Observer, which hold a `Request` and not a context.
 
 ## Cutting off a slow handler
 
-**[`Timeout`](../reference/middleware.md#timeout) is a route option that cancels the request's context after a duration, waits for the handler to return, and then answers 503.** Give it to the routes that need a deadline; to give one to several, keep it in a `[]bites.RouteOption` and pass it to each with `opts...`. It is not middleware, so there is no order to get right, and a request no route matched has no timeout. The route states the 503 in its API document.
+[`Timeout`](../reference/middleware.md#timeout) is a route option. It cancels the request's context after a duration, waits for the handler to return, and then answers 503. The route states the 503 in its API document.
+
+To give one to several routes, keep it in a `[]bites.RouteOption` and pass it to each with `opts...`. It is not middleware, so there is no order to get right, and a request no route matched has no timeout.
 
 <!-- compiles: body -->
 ```go
 app.Public().Get("/slow", slow, bites.Timeout(2*time.Second))
 ```
 
-After the duration (measured on the app's clock, so a [test](./testing.md) moves a `bitetest.Clock` instead of waiting) the context is cancelled with `context.DeadlineExceeded` as its cause. The middleware keeps waiting: the handler is never abandoned and never answered over, because Go cannot stop a goroutine and a second goroutine writing a response while the handler might still act would break [ADR 0009](../adr/0009-the-response-comes-only-from-the-return-value.md). When the handler returns, the answer is a 503 whatever it returned (a value, an error or a stream), and its own answer is dropped:
+After the duration the context is cancelled with `context.DeadlineExceeded` as its cause. The duration is measured on the app's clock, so a [test](./testing.md) moves a `bitetest.Clock` instead of waiting.
+
+The middleware keeps waiting. The handler is never abandoned and never answered over: Go cannot stop a goroutine, and a second goroutine writing a response while the handler might still act would break the rule that the response comes only from the return value. When the handler returns, the answer is a 503 whatever it returned (a value, an error or a stream), and its own answer is dropped.
 
 ```http
 GET /slow HTTP/1.1
@@ -215,15 +285,19 @@ X-Request-ID: 73d00cb857a7ebf4
 {"title":"Service Unavailable","status":503,"detail":"the request did not finish in time","request_id":"73d00cb857a7ebf4"}
 ```
 
-A handler that ignores its context is therefore late, visibly. One that ran more than twice the deadline is logged at Warn with how long it ran ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)). The same context reaches a Provider's work and the middleware inside, which is the intent of a deadline. If the client left first, that cancellation wins and the 503 is written to nobody.
+- A handler that ignores its context is late, visibly. One that ran more than twice the deadline is logged at Warn with how long it ran.
+- The same context reaches a Provider's work and the middleware inside.
+- If the client left first, that cancellation wins and the 503 is written to nobody.
 
-**A stream is not under the deadline once the handler has returned it.** Its function runs after every middleware has returned, so the timeout bounds only the time to produce the stream; a stream that must end by a time ends itself on its context or its own timer. If the deadline passes before the handler returns the stream, the 503 replaces it and its function never runs. A duration of zero or less, or a second `Timeout` on one route, is refused at Registration naming the route. It allocates nothing for a request that finishes in time, after the first.
+A stream is not under the deadline once the handler has returned it. Its function runs after every middleware has returned, so the timeout bounds only the time to produce the stream. A stream that must end by a time ends itself on its context or its own timer. If the deadline passes before the handler returns the stream, the 503 replaces it and its function never runs.
 
-The other time limits, the ones the engine applies to every connection, are on [the limits page](./limits.md).
+A duration of zero or less, or a second `Timeout` on one route, is refused at Registration naming the route. For a request that finishes in time it allocates nothing, after the first.
+
+The time limits the engine applies to every connection are on [the limits page](./limits.md).
 
 ## Combining them, and in which order
 
-**Give `AccessLog` to `New`, and put `RequestID` first, then `CORS`; give `Timeout` to the routes that need it.** The first `app.Use` argument is outermost, so each middleware sees the answers of everything after it; `AccessLog`, an Observer, sees every answer whatever the order.
+Give `AccessLog` to `New`, put `RequestID` first, then `CORS`, and give `Timeout` to the routes that need it. The first `app.Use` argument is outermost, so each middleware sees the answers of everything after it. `AccessLog`, an Observer, sees every answer whatever the order.
 
 <!-- compiles: decls -->
 ```go
@@ -242,11 +316,15 @@ func newApp(logger *slog.Logger) *bites.App {
 }
 ```
 
-The reasons for each place:
+Why each goes where it does:
 
-- `RequestID` first, so every answer written inside it, a preflight and a 404 included, carries the ID. It is the one order the framework holds you to: `RequestID` is declared `First`, so one given after another middleware, or to a Router or a route, is refused at Registration with the line to change. A panic recovered by the engine after the ID was set carries it in the 500's body and in the same header, although the chain never returned.
-- `AccessLog` is not in the chain: it reads the ID that `RequestID` set and the answer that was sent, such as the CORS 204 and the timeout's 503, when the request has ended.
-- `CORS` outside every route's `Timeout`, as it always is, so the 503 of a timeout still carries the CORS headers and the page can read it.
-- A route's `Timeout` runs after routing, inside all of these.
+- **`RequestID` first**, so every answer written inside it, a preflight and a 404 included, carries the ID. It is the one order the framework enforces: given after another middleware, or to a Router or a route, it is refused at Registration with the line to change. A panic recovered by the engine after the ID was set carries it in the 500's body and in the same header, although the chain never returned.
+- **`AccessLog` is not in the chain.** It reads the ID that `RequestID` set and the answer that was sent, such as the CORS 204 and the timeout's 503, when the request has ended.
+- **`CORS` outside every route's `Timeout`**, as it always is, so the 503 of a timeout still carries the CORS headers and the page can read it.
+- **A route's `Timeout`** runs after routing, inside all of these.
 
-A panic recovered by the engine is a 500 written after these middleware were left, and it still carries what the client needs to read it: the request ID's header, and the CORS headers for the origin CORS decided before it called the route, so a browser shows the page the 500 and not a CORS error. A panic before CORS has decided (in a middleware registered outside it, or in `AllowOrigin`) gets no CORS headers, which is another reason to register CORS first. Security headers and rate-limit headers are not on that 500. Its access record says `status=500` and `panicked=true` ([ADR 0028](../adr/0028-panics-are-recovered-by-the-engine.md), [ADR 0032](../adr/0032-four-first-party-middleware.md)).
+A panic recovered by the engine is a 500 written after these middleware were left. It still carries what the client needs to read it: the request ID's header, and the CORS headers for the origin CORS decided before it called the route, so a browser shows the page the 500 and not a CORS error.
+
+- A panic before CORS has decided, in a middleware registered outside it or in `AllowOrigin`, gets no CORS headers. That is another reason to register CORS first.
+- Security headers and rate-limit headers are not on that 500.
+- Its access record says `status=500` and `panicked=true`.

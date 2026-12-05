@@ -168,6 +168,46 @@ func TestProseIsOneParagraphALineWithNoEmDash(t *testing.T) {
 	}
 }
 
+// guideParagraphMaxWords is the longest a paragraph or list item of the guide may be (ADR 0050):
+// about twice the p90 of the Bun and FastAPI pages measured in docs/research/docs-prose.
+const guideParagraphMaxWords = 80
+
+var (
+	mdLinkRe        = regexp.MustCompile(`\[([^\]]*)\]\([^)]*\)`)
+	guideADRRe      = regexp.MustCompile(`\(\.\./adr/|\bADR \d{4}\b`)
+	guideThesisLead = regexp.MustCompile(`^\*\*([^*]+[.!?])\*\*\s+\S`)
+)
+
+// The guide is written in one style (ADR 0050): the why lives in the design pages, so a guide page
+// cites no ADR; a paragraph is short; and a paragraph does not open with a bold sentence that the
+// rest of it explains (a bold label of a few words, such as "**Health checks:**" or "**Order.**", is allowed).
+func TestTheGuideIsWrittenInItsStyle(t *testing.T) {
+	files, _ := filepath.Glob(filepath.FromSlash("docs/guide/*.md"))
+	if len(files) == 0 {
+		t.Fatal("no pages under docs/guide")
+	}
+	for _, f := range files {
+		path := filepath.ToSlash(f)
+		t.Run(path, func(t *testing.T) {
+			p := readPage(t, path)
+			eachProseLine(p, func(n int, l string) {
+				if n <= 5 || strings.HasPrefix(l, "#") || strings.HasPrefix(strings.TrimSpace(l), "|") || strings.HasPrefix(l, "<!--") {
+					return
+				}
+				if guideADRRe.MatchString(l) {
+					t.Errorf("%s:%d: a guide page cites no ADR; the design page on line 5 holds the why, and one plain sentence is enough where a reader would ask", path, n)
+				}
+				if w := len(strings.Fields(mdLinkRe.ReplaceAllString(l, "$1"))); w > guideParagraphMaxWords {
+					t.Errorf("%s:%d: a paragraph of %d words; the guide keeps each under %d: split it, or make its list a table or bullets", path, n, w, guideParagraphMaxWords)
+				}
+				if m := guideThesisLead.FindStringSubmatch(l); m != nil && len(strings.Fields(m[1])) >= 5 {
+					t.Errorf("%s:%d: a paragraph opens with a bold sentence; write it plain, or use a bold label of a few words (\"**Name:** ...\")", path, n)
+				}
+			})
+		})
+	}
+}
+
 // slug is the anchor a heading gets on GitHub: lower case, punctuation other than '-' and '_'
 // dropped, spaces turned into '-'.
 func slug(heading string) string {

@@ -1,12 +1,14 @@
 # Responses
 
-**A handler answers with the value it returns: a plain value is a 200 with JSON, and a wrapper type chooses another status and carries headers and cookies.**
+**Return a plain value for a 200 with JSON, or a wrapper type to choose another status and carry headers and cookies.**
 
 **Reference:** [Responses](../reference/responses.md) · **Design:** [Responses](../design/responses.md)
 
 ## Answering with a plain value
 
-**A handler that returns a value `T` answers 200, with `T` as JSON and `Content-Type: application/json`.** A plain `T` is the same as [`OK[T]`](../reference/responses.md#ok) with no headers or cookies. There is no content negotiation: a typed value is always JSON ([ADR 0013](../adr/0013-other-statuses-are-wrapper-types.md), [ADR 0043](../adr/0043-cookies-and-bodies-other-than-json.md)). The running example of this page is a document:
+A handler that returns a value `T` answers 200, with `T` as JSON and `Content-Type: application/json`. A plain `T` is the same as [`OK[T]`](../reference/responses.md#ok) with no headers or cookies.
+
+There is no content negotiation: a typed value is always JSON. The running example of this page is a document:
 
 <!-- compiles: decls -->
 ```go
@@ -37,7 +39,7 @@ func (d *Docs) Create(ctx context.Context, in CreateDoc) (bites.Created[Doc], er
 
 ## Answering 201 with a Location
 
-**[`Created`](../reference/responses.md#created) is a 201 with a JSON body and the `Location` of what was made, built with [`Route.URL`](../reference/app.md#routeurl) from the typed Route of the record.** The URL comes from the route that serves the record, never from a string put together by hand, so it cannot drift from the pattern ([ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)). `Location` is required: the API document states it on every route that may answer a `Created`, with no option to give, and a `Created` with an empty `Location` is a logged 500 naming the route, and a `URL` that cannot be built (the zero `Route`, an empty path value) panics in the handler with a `*LinkError` naming the route and the field, which is the same logged 500.
+[`Created`](../reference/responses.md#created) is a 201 with a JSON body and the `Location` of what was made. Build the `Location` with [`Route.URL`](../reference/app.md#routeurl) from the typed Route of the record. The URL comes from the route that serves the record, never from a string put together by hand, so it cannot drift from the pattern.
 
 ```http
 POST /docs HTTP/1.1
@@ -52,9 +54,14 @@ Content-Type: application/json
 {"id":42,"title":"Plan"}
 ```
 
+`Location` is required. The API document states it on every route that may answer a `Created`, with no option to give.
+
+- A `Created` with an empty `Location` is a logged 500 naming the route.
+- A `URL` that cannot be built (the zero `Route`, an empty path value) panics in the handler with a `*LinkError` naming the route and the field. That is the same logged 500.
+
 ## The other status wrappers
 
-**Each wrapper is a type with the fields its status needs, plus `Header` and `Cookies`.** A handler that returns one has its status declared in its type, so the API description can state it ([ADR 0013](../adr/0013-other-statuses-are-wrapper-types.md)).
+Each wrapper is a type with the fields its status needs, plus `Header` and `Cookies`. The status is declared in the type, so the API description can state it.
 
 | Wrapper | Status | Fields beyond `Header` and `Cookies` |
 |---|---|---|
@@ -67,7 +74,10 @@ Content-Type: application/json
 | [`RedirectPermanent`](../reference/responses.md#redirectpermanent) | 308 | `Location` |
 | [`SeeOther`](../reference/responses.md#seeother) | 303 | `Location` |
 
-A redirect with an empty `Location` is a 500, logged, because it can only be a mistake; 301 and 302 are not offered, since a client may turn the POST they answer into a GET, which 303, 307 and 308 each say plainly. The zero `ETag` sends no tag. The framework never answers an error status from a wrapper: error statuses come from the returned error ([Errors](./errors.md)).
+- A redirect with an empty `Location` is a logged 500, because it can only be a mistake.
+- 301 and 302 are not offered. A client may turn the POST they answer into a GET, which 303, 307 and 308 each say plainly.
+- The zero `ETag` sends no tag.
+- A wrapper never answers an error status. Error statuses come from the returned error ([Errors](./errors.md)).
 
 <!-- compiles: decls -->
 ```go
@@ -86,7 +96,7 @@ func movedPermanently(ctx context.Context, in struct{}) (bites.RedirectPermanent
 
 ## Setting headers
 
-**`Header` on any wrapper is a map of response headers, with [`Header.Set`](../reference/responses.md#headerset) to replace a name and [`Header.Add`](../reference/responses.md#headeradd) to append.** Both make the map on first use, so the zero `Header` of a fresh wrapper takes them and nothing panics; a literal works as well. The framework owns `Date`, `Content-Length`, `Connection` and `Transfer-Encoding` and ignores them if you set them, because two of them would make the response unparseable. A `Content-Type` here replaces the default ([`Header`](../reference/responses.md#header)).
+`Header` on any wrapper is a map of response headers. [`Header.Set`](../reference/responses.md#headerset) replaces a name and [`Header.Add`](../reference/responses.md#headeradd) appends. Both make the map on first use, so the zero `Header` of a fresh wrapper takes them and nothing panics. A literal works as well.
 
 <!-- compiles: decls -->
 ```go
@@ -108,13 +118,21 @@ Content-Type: application/json
 {"id":42,"title":"Plan"}
 ```
 
-The `ETag` has its own field, made by [`ETagOf`](../reference/responses.md#etagof), and not a line of `Header` (an `ETag` there is a logged 500): the framework compares the whole `If-None-Match` list (weak tags, `*`), answers the 304 before encoding the body, and states the `ETag` and the 304 in the API document ([conditional requests](./conditional-requests.md)).
+- The framework owns `Date`, `Content-Length`, `Connection` and `Transfer-Encoding` and ignores them if you set them, because two of them would make the response unparseable.
+- A `Content-Type` here replaces the default ([`Header`](../reference/responses.md#header)).
+- A header whose name is chosen at run time cannot appear in the API description. A route that sends one declares it as a registration option.
 
-A header whose name is chosen at run time cannot appear in the API description; a route that sends one declares it as a registration option ([ADR 0013](../adr/0013-other-statuses-are-wrapper-types.md)).
+The `ETag` has its own field, made by [`ETagOf`](../reference/responses.md#etagof), and is not a line of `Header`. An `ETag` in `Header` is a logged 500. The framework compares the whole `If-None-Match` list (weak tags, `*`), answers the 304 before encoding the body, and states the `ETag` and the 304 in the API document. See [conditional requests](./conditional-requests.md).
 
 ## Setting a cookie
 
-**A [`SetCookie`](../reference/responses.md#setcookie) defaults to `HttpOnly`, `Secure`, `SameSite=Lax` and `Path=/`, and loosening any of them is written out.** A cookie that scripts in the page can read says so in the code that sets it: `NotHttpOnly`, `NotSecure`, or a different [`SameSite`](../reference/responses.md#samesite) of [`Lax`](../reference/responses.md#lax), [`Strict`](../reference/responses.md#strict) or [`NoSameSite`](../reference/responses.md#nosamesite). Browsers treat `localhost` as a secure context, so `Secure` does not get in the way of development ([ADR 0043](../adr/0043-cookies-and-bodies-other-than-json.md)).
+A [`SetCookie`](../reference/responses.md#setcookie) defaults to `HttpOnly`, `Secure`, `SameSite=Lax` and `Path=/`. Loosening any of them is written out in the code that sets it:
+
+- `NotHttpOnly` lets scripts in the page read the cookie.
+- `NotSecure` drops `Secure`.
+- A different [`SameSite`](../reference/responses.md#samesite): [`Lax`](../reference/responses.md#lax), [`Strict`](../reference/responses.md#strict) or [`NoSameSite`](../reference/responses.md#nosamesite).
+
+Browsers treat `localhost` as a secure context, so `Secure` does not get in the way of development.
 
 <!-- compiles: decls -->
 ```go
@@ -140,7 +158,7 @@ Set-Cookie: flash=welcome; Path=/; Max-Age=5; Secure; SameSite=Lax
 
 ## Answering with text or bytes
 
-**[`Text`](../reference/responses.md#text) is a 200 with a plain text body, and [`Bytes`](../reference/responses.md#bytes) is a 200 with any content type.** The body is copied as it is, never encoded as JSON. A `Bytes` content type is the handler's value, so Registration cannot see it: an empty one, one that is not `type/subtype`, or one with a control character is a 500, logged, per response ([ADR 0043](../adr/0043-cookies-and-bodies-other-than-json.md)).
+[`Text`](../reference/responses.md#text) is a 200 with a plain text body. [`Bytes`](../reference/responses.md#bytes) is a 200 with any content type. The body is copied as it is, never encoded as JSON.
 
 <!-- compiles: decls -->
 ```go
@@ -153,13 +171,17 @@ func exportCSV(ctx context.Context, in struct{}) (bites.Bytes, error) {
 }
 ```
 
+A `Bytes` content type is the handler's value, so Registration cannot see it. An empty one, one that is not `type/subtype`, or one with a control character is a logged 500, per response.
+
 `Attachment` makes the answer a download saved under that name, quoted and encoded for a name outside ASCII ([Files](./files.md#sending-a-file-as-a-download)).
 
-A body written over time is a [`Stream`](../reference/responses.md#stream) ([Streaming and SSE](./streaming.md)), and a file on disk is a [`File`](../reference/responses.md#file) ([Files](./files.md)).
+A body written over time is a [`Stream`](../reference/responses.md#stream) ([Streaming and SSE](./streaming.md)). A file on disk is a [`File`](../reference/responses.md#file) ([Files](./files.md)).
 
 ## Answering with one of several types
 
-**A handler that can answer with more than one type returns a [`OneOf2`](../reference/responses.md#oneof2), [`OneOf3`](../reference/responses.md#oneof3) or [`OneOf4`](../reference/responses.md#oneof4) of them, and chooses its answer with the method of the variant's letter.** `putDoc` below returns `PutAnswer`, an alias of `OneOf2[OK[Doc], Created[Doc]]`: `PutAnswer{}.A(...)` answers with the first type and `PutAnswer{}.B(...)` with the second. The compiler refuses a handler that returns anything else, Registration compiles each variant as if the handler returned it alone, and the API description gets each status and schema, with no option to write ([ADR 0013](../adr/0013-other-statuses-are-wrapper-types.md)). The variant is held in the OneOf, not boxed, so it costs what a plain value costs ([ADR 0003](../adr/0003-the-trade-budget.md)).
+A handler that can answer with more than one type returns a [`OneOf2`](../reference/responses.md#oneof2), [`OneOf3`](../reference/responses.md#oneof3) or [`OneOf4`](../reference/responses.md#oneof4) of them. It chooses its answer with the method of the variant's letter.
+
+`putDoc` below returns `PutAnswer`, an alias of `OneOf2[OK[Doc], Created[Doc]]`. `PutAnswer{}.A(...)` answers with the first type and `PutAnswer{}.B(...)` with the second.
 
 <!-- compiles: decls -->
 ```go
@@ -188,9 +210,23 @@ app.Public().Post("/docs", docs.Create)
 app.Public().Put("/docs/{id}", docs.putDoc)
 ```
 
-A variant that could not be returned alone (a type JSON cannot write, a pointer, an interface, a stream on a HEAD route), the same type named twice, a OneOf inside a OneOf, and a OneOf anywhere but as the whole return type are refused at Registration ([`OneOf2`](../reference/responses.md#oneof2) lists the messages). The one mistake the compiler and Registration cannot see is a OneOf returned with no variant chosen, its zero value, with a nil error: that is a logged 500, so a test that runs the handler should catch it ([Testing](./testing.md)). A test that calls the handler directly reads the answer with `Value()`.
+- The compiler refuses a handler that returns anything else.
+- Registration compiles each variant as if the handler returned it alone.
+- The API description gets each status and schema, with no option to write.
+- The variant is held in the OneOf, not boxed, so it costs what a plain value costs.
 
-**A handler with more than four answers, or one that already returns an interface of its own, returns the interface and declares each type it may hold with [`Returns`](../reference/responses.md#returns).** Registration needs a `Returns[T]()` for each type, compiles each answer then, and describes them as it describes a OneOf's variants.
+These are refused at Registration ([`OneOf2`](../reference/responses.md#oneof2) lists the messages):
+
+- a variant that could not be returned alone (a type JSON cannot write, a pointer, an interface, a stream on a HEAD route);
+- the same type named twice;
+- a OneOf inside a OneOf;
+- a OneOf anywhere but as the whole return type.
+
+The one mistake neither the compiler nor Registration can see is a OneOf returned with no variant chosen, its zero value, with a nil error. That is a logged 500, so a test that runs the handler should catch it ([Testing](./testing.md)). A test that calls the handler directly reads the answer with `Value()`.
+
+### Interface returns
+
+A handler with more than four answers, or one that already returns an interface of its own, returns the interface. It declares each type it may hold with [`Returns`](../reference/responses.md#returns). Registration needs a `Returns[T]()` for each type, compiles each answer then, and describes them as it describes a OneOf's variants.
 
 <!-- compiles: decls -->
 ```go
@@ -212,11 +248,31 @@ app.Public().Get("/find/{id}", findDoc,
 )
 ```
 
-A route whose output is an interface with no `Returns`, a `Returns[T]` whose `T` does not implement the interface, a repeated one, and `Returns` on a route whose output is not an interface are all refused at Registration. A handler that returns a type it did not declare is a logged 500 that names the `Returns` to add; the compiler cannot catch that, so a test that runs the handler should. An interface return costs one allocation more than a plain value or a OneOf, the one the handler makes boxing its value ([ADR 0003](../adr/0003-the-trade-budget.md)).
+Refused at Registration:
+
+- a route whose output is an interface with no `Returns`;
+- a `Returns[T]` whose `T` does not implement the interface;
+- a repeated `Returns`;
+- `Returns` on a route whose output is not an interface.
+
+A handler that returns a type it did not declare is a logged 500 that names the `Returns` to add. The compiler cannot catch that, so a test that runs the handler should.
+
+An interface return costs **one** allocation more than a plain value or a OneOf: the one the handler makes boxing its value.
 
 ## Compressing responses
 
-**Compression is off by default; [`Options.Compression`](../reference/app.md#options) turns it on for finished bodies of at least `MinSize` bytes, with the encoders you list, and `&bites.Compression{}` with gzip alone.** `bites.New(bites.Options{Compression: &bites.Compression{}})` uses the 1 KiB default, which is also the floor ([`MinCompressSize`](../reference/app.md#mincompresssize)). gzip is in the core; brotli and zstd are the modules [`modules/brotli`](../reference/brotli.md) and [`modules/zstd`](../reference/zstd.md), and the client's `Accept-Encoding` weights choose among what you list, your order breaking a tie ([ADR 0031](../adr/0031-gzip-only-and-off-by-default.md), [ADR 0061](../adr/0061-compression-chooses-among-the-apps-encoders-by-the-clients-weights-then-the-apps-order.md)). Your handler returns the plain value either way. The details, the order to list them in, and when to compress at the proxy instead, are in [Deploying](./deploying.md#compressing-responses).
+Compression is off by default. [`Options.Compression`](../reference/app.md#options) turns it on for finished bodies of at least `MinSize` bytes, with the encoders you list. `&bites.Compression{}` is gzip alone.
+
+```go
+bites.New(bites.Options{Compression: &bites.Compression{}})
+```
+
+- `MinSize` defaults to **1 KiB**, which is also the floor ([`MinCompressSize`](../reference/app.md#mincompresssize)).
+- gzip is in the core. brotli and zstd are the modules [`modules/brotli`](../reference/brotli.md) and [`modules/zstd`](../reference/zstd.md).
+- The client's `Accept-Encoding` weights choose among what you list, and your order breaks a tie.
+- Your handler returns the plain value either way.
+
+The details, the order to list the encoders in, and when to compress at the proxy instead, are in [Deploying](./deploying.md#compressing-responses).
 
 ## Where to go next
 

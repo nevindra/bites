@@ -1,12 +1,16 @@
 # Coming from Gin, Echo or Fiber
 
-**What a Gin, Echo or Fiber user writes for each common task, and what a bites user writes instead, with what bites leaves out on purpose and what it has not built yet.**
+**Map each common Gin, Echo or Fiber task to its bites equivalent, with what bites leaves out and what it has not built yet.**
 
 **Reference:** [the reference](../reference/README.md) · **Design:** [Principles](../design/principles.md)
 
-The three frameworks were read from their source on 2026-12-05: Gin after v1.12.0 with gin-contrib, Echo v5.4.7 with echo-contrib, and Fiber v3 after v3.7.0 with gofiber/contrib ([`docs/research/framework-source-compare/`](../research/framework-source-compare/report.md), whose inventories give each name its file and line). Their snippets below are written for those versions and are not compiled here; every bites block marked to compile is compiled by `go test`.
+The three frameworks were read from source on 2026-12-05: Gin after v1.12.0 with gin-contrib, Echo v5.4.7 with echo-contrib, and Fiber v3 after v3.7.0 with gofiber/contrib. The [inventories](../research/framework-source-compare/report.md) give each name its file and line. The Gin, Echo and Fiber snippets are not compiled here. Every bites block marked to compile is compiled by `go test`.
 
-**One difference explains most of the others.** In the three, a handler receives a context object and writes the answer through it (`c.JSON(200, x)`), and reads the request through it too (`c.Param`, `c.ShouldBindJSON`). In bites a handler is a typed function: it takes one Input struct whose tags say where each field comes from, and returns a value and an error, and that pair is the answer ([handlers](./handlers.md)). The types are also what routing, decoding, the 400 that names the field and the [OpenAPI document](./openapi.md) are made from, so a mistake in them is refused by `app.Check()` before the first request ([getting started](./getting-started.md#what-a-registration-refusal-looks-like)).
+One difference explains most of the others. In the three, a handler receives a context object. It reads the request (`c.Param`, `c.ShouldBindJSON`) and writes the answer (`c.JSON(200, x)`) through it.
+
+In bites a handler is a typed function. It takes one Input struct whose tags say where each field comes from, and returns a value and an error. That pair is the answer ([handlers](./handlers.md)).
+
+The same types make the routing, the decoding, the 400 that names the field and the [OpenAPI document](./openapi.md). A mistake in them is refused by `app.Check()` before the first request ([getting started](./getting-started.md#registration-errors)).
 
 ## A route and a path param
 
@@ -49,7 +53,9 @@ func getOrder(ctx context.Context, in GetOrder) (Order, error) {
 app.Public().Get("/orders/{id}", getOrder)
 ```
 
-A path segment that is not a number is a 400 problem+json naming `path.id`, written by the framework before the handler runs. The pattern is `net/http`'s: `{id}` for a segment and `{path...}` for the rest of the path ([routing](./routing.md)). `app.Public()` is not decoration: there is no `app.Get`, and why is under [groups and auth](#groups-and-who-may-call-a-route).
+A path segment that is not a number is a 400 problem+json naming `path.id`, written before the handler runs. The pattern is `net/http`'s: `{id}` for a segment, `{path...}` for the rest of the path ([routing](./routing.md)).
+
+`app.Public()` is required. There is no `app.Get`; see [groups and auth](#groups-and-who-may-call-a-route).
 
 ## Binding the query, headers, cookies and the body
 
@@ -80,7 +86,11 @@ func placeOrder(ctx context.Context, in PlaceOrder) (bites.Created[Order], error
 }
 ```
 
-A request that breaks three rules gets one 400 that lists the three, each at its wire location (`header.X-Tenant`, `body.email`, `body.qty`), and the handler never runs ([requests](./requests.md), [validation](./validation.md)). A rule across fields is a `Validate` method on the Input; a mistake only the handler can find, such as an email already taken, is `bites.Invalid(&in.Body.Email, "is taken")`, which locates it the same way ([errors](./errors.md#reading-a-400)). A form is a field named `Form` instead of `Body`, and an upload is an `Upload` read part by part ([forms and uploads](./forms-and-uploads.md)).
+A request that breaks three rules gets one 400 listing the three, each at its wire location (`header.X-Tenant`, `body.email`, `body.qty`). The handler never runs ([requests](./requests.md), [validation](./validation.md)).
+
+- A rule across fields is a `Validate` method on the Input.
+- A mistake only the handler can find, such as an email already taken, is `bites.Invalid(&in.Body.Email, "is taken")`. It is located the same way ([errors](./errors.md#reading-a-400)).
+- A form is a field named `Form` instead of `Body`. An upload is an `Upload` read part by part ([forms and uploads](./forms-and-uploads.md)).
 
 ## Returning JSON and a status
 
@@ -93,7 +103,9 @@ A request that breaks three rules gets one 400 that lists the three, each at its
 | `c.Redirect(302, url)` | `c.Redirect(302, url)` | `c.Redirect().To(url)` | `bites.Redirect{...}`, `bites.SeeOther{...}` |
 | `c.File(path)` | `c.File(path)` | `c.SendFile(path)` | `bites.FileRoot(root, name)` returned as a `File` |
 
-The response comes only from the return value: a handler never holds a writer, so it cannot write twice, write after a panic, or forget to `return` after `c.AbortWithStatusJSON` ([responses](./responses.md), [ADR 0009](../adr/0009-the-response-comes-only-from-the-return-value.md)). A status is a type: `OK[T]`, `Created[T]`, `Accepted[T]`, `NoContent`, a redirect, and the API document reads each route's statuses from them. Headers and cookies are fields of those types (`Header`, `Cookies`).
+The response comes only from the return value. A handler never holds a writer, so it cannot write twice, write after a panic, or forget to `return` after `c.AbortWithStatusJSON` ([responses](./responses.md)).
+
+A status is a type: `OK[T]`, `Created[T]`, `Accepted[T]`, `NoContent`, a redirect. The API document reads each route's statuses from them. Headers and cookies are fields of those types (`Header`, `Cookies`).
 
 ## Errors
 
@@ -114,7 +126,13 @@ func cancelOrder(ctx context.Context, in GetOrder) (bites.NoContent, error) {
 }
 ```
 
-Every error answer is `application/problem+json` (`{"title":"Conflict","status":409,"detail":"order 7 is already shipped"}`); the constructors cover 400 to 504, `NewError` any status from 400 to 599, and an error that is none of them is a 500 that never shows its text to the client ([errors](./errors.md)).
+Every error answer is `application/problem+json`:
+
+```json
+{"title":"Conflict","status":409,"detail":"order 7 is already shipped"}
+```
+
+The constructors cover 400 to 504, and `NewError` any status from 400 to 599. Any other error is a 500 that never shows its text to the client ([errors](./errors.md)).
 
 ## Groups and who may call a route
 
@@ -149,7 +167,9 @@ admin.Delete("/orders/{id}", cancelOrder)
 app.Public().Post("/shops/{shop_id}/orders", placeOrder)
 ```
 
-**A route that states neither a policy nor that it is public does not compile** ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)). The App has no `Get`, and `app.Require()` with no policy is a compile error, so the forgotten `auth` middleware on one route of a Gin group cannot happen. `Router.Group(prefix)` keeps the Router's policies, middleware and Providers and adds its prefix, whatever the order of the calls; a Router's middleware does not depend on being `Use`d before its routes are added, as a group's does in Gin ([policies](./policies.md), [routing](./routing.md)).
+A route that states neither a policy nor that it is public does not compile. The App has no `Get`, and `app.Require()` with no policy is a compile error. The forgotten `auth` middleware on one route of a Gin group cannot happen.
+
+`Router.Group(prefix)` keeps the Router's policies, middleware and Providers and adds its prefix. The order of the calls does not matter; in Gin a group's middleware must be `Use`d before its routes are added ([policies](./policies.md), [routing](./routing.md)).
 
 ## Middleware, and c.Set and c.Get
 
@@ -169,7 +189,15 @@ var stamp = bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, ne
 })
 ```
 
-A middleware sees a read-only view of the request and the response value the chain returned; it can answer instead of calling `next`, or add a header ([middleware](./middleware.md)). What Gin passes with `c.Set` is a [Provider](./providers.md) here: a function that makes a value of a type from the request, run only on the routes whose Input asks for that type, checked at Registration (a route that asks for a type no Provider makes is refused, where `c.MustGet` panics at the request), and replaced in a test. There is no `c.Set`/`c.Get` map, on purpose ([ADR 0023](../adr/0023-provided-sections-are-checked-at-registration.md)): a map of `any` is a type assertion that fails at run time, where a Provider's type is checked before the first request.
+A middleware sees a read-only view of the request and the response value the chain returned. It can answer instead of calling `next`, or add a header ([middleware](./middleware.md)).
+
+What Gin passes with `c.Set` is a [Provider](./providers.md) here: a function that makes a value of a type from the request.
+
+- It runs only on the routes whose Input asks for that type.
+- It is checked at Registration. A route that asks for a type no Provider makes is refused, where `c.MustGet` panics at the request.
+- It can be replaced in a test.
+
+There is no `c.Set`/`c.Get` map, on purpose. A map of `any` is a type assertion that fails at run time; a Provider's type is checked before the first request.
 
 ## What comes in the box
 
@@ -220,7 +248,11 @@ logged.Public().Post("/shops/{shop_id}/orders", placeOrder, bites.MaxBody(64<<10
 | expvar | by hand | by hand | `expvar.New()` | `stdhttp.Handle(app.Require(policy), "GET /debug/vars", http.DefaultServeMux)` |
 | Reverse proxy | `httputil.ReverseProxy` by hand | `middleware.Proxy(balancer)` | `proxy.Forward(addr)`, `proxy.Balancer(...)` | `stdhttp.Handle(r, "/legacy/", httputil.NewSingleHostReverseProxy(u))` |
 
-**The three pprof packages register their routes with no check of who asks**, so a goroutine dump, the command line and a CPU profile are public unless a middleware in front says otherwise. In bites, pprof and expvar are the standard library's, mounted with [`stdhttp.Handle`](../reference/stdhttp.md#stdhttphandle) on a Router, which states a policy or `Public()` like every route ([observability](./observability.md#profiling-with-pprof-and-expvar)). The same mount serves any `http.Handler`, a reverse proxy among them, with its limits: the body read whole up to `MaxBody`, no WebSocket through it, trailers dropped, and about 32 allocations a request ([mounting an http.Handler](./mounting-net-http.md#a-reverse-proxy)).
+The three pprof packages register their routes with no check of who asks. A goroutine dump, the command line and a CPU profile are public unless a middleware in front says otherwise.
+
+In bites, pprof and expvar are the standard library's, mounted with [`stdhttp.Handle`](../reference/stdhttp.md#stdhttphandle) on a Router. The Router states a policy or `Public()` like every route ([observability](./observability.md#profiling-with-pprof-and-expvar)).
+
+The same mount serves any `http.Handler`, a reverse proxy among them. Its limits: the body is read whole up to `MaxBody`, no WebSocket goes through it, trailers are dropped, and it costs about 32 allocations a request ([mounting an http.Handler](./mounting-net-http.md#a-reverse-proxy)).
 
 ## Testing
 
@@ -239,7 +271,9 @@ func TestOrders(t *testing.T) {
 }
 ```
 
-[`bitetest.New`](../reference/bitetest.md#bitetestnew) runs the whole engine over a connection in memory, so a test sees what a client sees, middleware, limits and problem+json included, with a clock you move and a WebSocket client ([testing](./testing.md)). A test written with `httptest` keeps working through [`stdhttp.Handler(app)`](./mounting-net-http.md#serving-the-app-from-a-nethttp-server).
+[`bitetest.New`](../reference/bitetest.md#bitetestnew) runs the whole engine over an in-memory connection. A test sees what a client sees: middleware, limits and problem+json included, with a clock you move and a WebSocket client ([testing](./testing.md)).
+
+A test written with `httptest` keeps working through [`stdhttp.Handler(app)`](./mounting-net-http.md#serving-the-app-from-a-nethttp-server).
 
 ## The API document
 
@@ -252,7 +286,7 @@ func TestOrders(t *testing.T) {
 app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Orders", Version: "1.0.0"})
 ```
 
-The Input, the output, the statuses, the rules, the policies' credentials and the middleware's answers (a 429 for a rate limit, a 403 for CSRF) are in the document because they are the route's types, so it cannot drift from the code; descriptions come from your doc comments ([the OpenAPI document](./openapi.md), [doc comments](./doc-comments.md)).
+The document holds the Input, the output, the statuses, the rules, the policies' credentials and the middleware's answers (a 429 for a rate limit, a 403 for CSRF). They are the route's types, so the document cannot drift from the code. Descriptions come from your doc comments ([the OpenAPI document](./openapi.md), [doc comments](./doc-comments.md)).
 
 ## Running and shutting down
 
@@ -270,17 +304,26 @@ func serveOrders(app *bites.App) error {
 }
 ```
 
-When the context ends, the app fails readiness, stops accepting, lets requests in flight finish within `Options.ShutdownGrace` (25 seconds), sends every WebSocket a 1001, and stops the [Components](./deploying.md#services-that-live-as-long-as-the-app) given to `app.Manage` in reverse order ([deploying](./deploying.md#shutting-down-without-dropping-requests)). The engine is bites' own HTTP/1.1, with TLS; HTTP/2 is served today only from a `net/http` server in front, through `stdhttp.Handler`, with [its costs and caveats](./deploying.md#http2-today-from-a-nethttp-server).
+When the context ends, the app:
+
+1. fails readiness and stops accepting;
+2. lets requests in flight finish within `Options.ShutdownGrace` (**25 seconds**);
+3. sends every WebSocket a 1001;
+4. stops the [Components](./deploying.md#services-that-live-as-long-as-the-app) given to `app.Manage`, in reverse order ([deploying](./deploying.md#shutting-down-without-dropping-requests)).
+
+The engine is bites' own HTTP/1.1, with TLS. HTTP/2 is served today only from a `net/http` server in front, through `stdhttp.Handler`, with [its costs and caveats](./deploying.md#http2-today-from-a-nethttp-server).
 
 ## What bites does not have, on purpose
 
-Each was weighed and refused, and the ADR says why and what to do instead.
+Each was weighed and refused.
 
-- **HTML templates, flash messages and method override** (`c.HTML`, `c.Render`, `_method`). bites answers JSON and problem+json and serves no HTML page; a browser's page is built by a front end, served as [static files](./files.md) ([ADR 0078](../adr/0078-a-page-for-a-browser-is-a-page-and-a-form-it-shows-again-is-a-submitted-body.md)).
-- **A redirect that adds or removes a trailing slash, a path repaired, and routing that ignores case** (Gin's `RedirectTrailingSlash` and `RedirectFixedPath`, Echo's `AddTrailingSlash` and `RemoveTrailingSlash`). A path is matched as sent, so `/orders/` and `/orders` are two routes, and a path that is not in its normal form is a 400, because a proxy that normalises differently from the app is how a policy on a route is bypassed ([ADR 0018](../adr/0018-the-router-follows-servemux-rules.md)). A value's shape, which a regular expression in a Gin or Fiber route checks, is a rule tag on its field here, and a mistake is a 400 that names it rather than a 404.
-- **A JSON codec you swap** (Gin's `go_json`, `jsoniter` and `sonic` build tags, Echo's `JSONSerializer`, Fiber's `JSONEncoder`). bites' codec is its own, because the 400 that names the field, the unknown member refused and the schema in the document all come from it ([ADR 0015](../adr/0015-json-is-our-own-codec-on-jsontext.md)).
-- **`c.Set` and `c.Get`**: a [Provider](./providers.md) gives a value of a type to the routes that ask for it, checked at Registration ([ADR 0023](../adr/0023-provided-sections-are-checked-at-registration.md)).
-- **A handler that writes the response.** The response is the return value; the one bend is a session's `Set` or `Clear` ([ADR 0009](../adr/0009-the-response-comes-only-from-the-return-value.md)).
+- **HTML templates, flash messages and method override** (`c.HTML`, `c.Render`, `_method`). bites answers JSON and problem+json and serves no HTML page. A front end builds the browser's page, served as [static files](./files.md).
+- **A redirect that adds or removes a trailing slash, a path repaired, and routing that ignores case** (Gin's `RedirectTrailingSlash` and `RedirectFixedPath`, Echo's `AddTrailingSlash` and `RemoveTrailingSlash`). A path is matched as sent, so `/orders/` and `/orders` are two routes.
+  - A path that is not in its normal form is a 400, because a proxy that normalises differently from the app is how a policy on a route is bypassed.
+  - A value's shape, which a regular expression in a Gin or Fiber route checks, is a rule tag on its field here. A mistake is a 400 that names it, not a 404.
+- **A JSON codec you swap** (Gin's `go_json`, `jsoniter` and `sonic` build tags, Echo's `JSONSerializer`, Fiber's `JSONEncoder`). bites' codec is its own, because the 400 that names the field, the refused unknown member and the schema in the document all come from it.
+- **`c.Set` and `c.Get`**: a [Provider](./providers.md) gives a value of a type to the routes that ask for it, checked at Registration.
+- **A handler that writes the response.** The response is the return value; the one bend is a session's `Set` or `Clear`.
 
 ## Not yet
 
