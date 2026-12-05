@@ -48,6 +48,7 @@ In the order the guide teaches them. Each row is one guide page and the referenc
 | [A new application](./guide/new-application.md) | [`bites new`](./reference/tools.md#bites-new) | [New applications](./design/new-application.md) |
 | [Handlers](./guide/handlers.md) | [`App`](./reference/app.md) | [Typed handlers](./design/typed-handlers.md) |
 | [Routing](./guide/routing.md) | [`App`, `Group`](./reference/app.md) | [Routing](./design/routing.md) |
+| [Coming from Gin, Echo or Fiber](./guide/coming-from-gin-echo-fiber.md) | [the reference](./reference/README.md), [`stdhttp`](./reference/stdhttp.md) | [Principles](./design/principles.md) |
 
 ### Reading a request
 

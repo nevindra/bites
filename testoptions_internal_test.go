@@ -25,3 +25,5 @@ func newWith(opts ...Option) *App {
 	}
 	return a
 }
+
+func WithHosts(hosts ...string) Option { return withHosts(hosts, "test") }

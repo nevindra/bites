@@ -184,6 +184,7 @@ func TestGettingANote(t *testing.T) {
 
 ## Where to go next
 
+- [Coming from Gin, Echo or Fiber](./coming-from-gin-echo-fiber.md): what you wrote there, task by task, and what you write here.
 - [A new application](./new-application.md): `bites new`, the layout of an application, and sign-in with `-auth`.
 - [Handlers](./handlers.md): the handler's shape, services, the context, and what a handler must not do.
 - [Requests](./requests.md): everything a request can carry into an Input.

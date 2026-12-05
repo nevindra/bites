@@ -286,6 +286,62 @@ func TestEveryMistakeInMiddlewareIsRefusedAtRegistrationWithTheMessageWrittenFor
 			bites.AccessLog(at(bites.AccessLogOptions{}), bites.AccessLogOptions{})
 		},
 			"AccessLog: 2 options values were given; give one AccessLogOptions", false},
+		{"AccessLog with an empty Skip entry is refused at construction", func(*bites.App) {
+			bites.AccessLog(at(bites.AccessLogOptions{Skip: []string{"/metrics", ""}}))
+		},
+			`AccessLog: Skip[1] is empty: give the pattern of a route, such as "/metrics"`, false},
+		{"AccessLog with a Skip entry without a leading slash is refused at construction", func(*bites.App) {
+			bites.AccessLog(at(bites.AccessLogOptions{Skip: []string{"metrics"}}))
+		},
+			`AccessLog: Skip[0] "metrics" does not start with a slash: give the route's pattern with its Router's prefix, such as "/metrics"`, false},
+		{"AccessLog with a Skip entry given twice is refused at construction", func(*bites.App) {
+			bites.AccessLog(at(bites.AccessLogOptions{Skip: []string{"/metrics", "/livez2", "/metrics"}}))
+		},
+			`AccessLog: Skip[2] "/metrics" is given twice (also Skip[0]): give each route once`, false},
+		{"AccessLog with a Skip entry that is no route's pattern is refused by Check, naming the nearest", func(*bites.App) {
+			app := bites.New(bites.Options{Observers: []bites.Observer{at(bites.AccessLog(bites.AccessLogOptions{Skip: []string{"/metric"}}))}})
+			app.Public().ServeMetrics("/metrics", bites.NewMetrics())
+			app.Public().Get("/users/{id}", ok[GetUser])
+			checked(app)
+		},
+			`AccessLog: Skip "/metric" is not the pattern of any route, so it would skip nothing: did you mean "/metrics"? An entry is the route's pattern with its Router's prefix and no method, as Outcome.Route has it`, false},
+		{"AccessLog with a Skip entry that is a path rather than a pattern is refused by Check, naming the pattern", func(*bites.App) {
+			app := bites.New(bites.Options{Observers: []bites.Observer{at(bites.AccessLog(bites.AccessLogOptions{Skip: []string{"/v1/users/7"}}))}})
+			app.Public().Group("/v1").Get("/users/{id}", ok[GetUser])
+			checked(app)
+		},
+			`AccessLog: Skip "/v1/users/7" is not the pattern of any route, so it would skip nothing: did you mean "/v1/users/{id}"? An entry is the route's pattern with its Router's prefix and no method, as Outcome.Route has it`, false},
+		{"AccessLog with a Skip entry in an app with no route is refused by Check", func(*bites.App) {
+			app := bites.New(bites.Options{Observers: []bites.Observer{at(bites.AccessLog(bites.AccessLogOptions{Skip: []string{"/metrics"}}))}})
+			checked(app)
+		},
+			`AccessLog: Skip "/metrics" is not the pattern of a route, and the app has no route: remove the entry`, false},
+		{"AccessLog with a Skip entry that is a health path is refused by Check", func(*bites.App) {
+			app := bites.New(bites.Options{Observers: []bites.Observer{at(bites.AccessLog(bites.AccessLogOptions{Skip: []string{"/readyz"}}))}})
+			app.Public().Get("/x", ok[Empty])
+			checked(app)
+		},
+			`AccessLog: Skip "/readyz" is the Ready path of Options.Health, whose probes are never observed or logged: remove the entry`, false},
+		{"AccessLog with a header name that is not a token is refused at construction", func(*bites.App) {
+			bites.AccessLog(at(bites.AccessLogOptions{Headers: []string{"User Agent"}}))
+		},
+			`AccessLog: Headers[0] "User Agent" is not an HTTP header name: use letters, digits and the symbols of RFC 9110 token, without spaces or colons`, false},
+		{"AccessLog with a header given twice in another case is refused at construction", func(*bites.App) {
+			bites.AccessLog(at(bites.AccessLogOptions{Headers: []string{"User-Agent", "user-agent"}}))
+		},
+			`AccessLog: Headers[1] "user-agent" is given twice (also Headers[0], as names are case-insensitive): give each header once`, false},
+		{"AccessLog with more than eight headers is refused at construction", func(*bites.App) {
+			bites.AccessLog(at(bites.AccessLogOptions{Headers: []string{"A", "B", "C", "D", "E", "F", "G", "H", "I"}}))
+		},
+			"AccessLog: 9 Headers were given, more than 8: each is an attribute of every record, so keep the few that say how a request came (User-Agent, a tenant or client header)", false},
+		{"AccessLog with the Authorization header is refused at construction", func(*bites.App) {
+			bites.AccessLog(at(bites.AccessLogOptions{Headers: []string{"User-Agent", "Authorization"}}))
+		},
+			`AccessLog: Headers[1] "Authorization" carries a credential, which a log must never hold: log who is calling with Request.AddLogAttrs in the Provider that knows it (a user's or a key's id), never the credential`, false},
+		{"AccessLog with a header whose name holds a credential word is refused at construction", func(*bites.App) {
+			bites.AccessLog(at(bites.AccessLogOptions{Headers: []string{"X-API-Key"}}))
+		},
+			`AccessLog: Headers[0] "X-API-Key" carries a credential, which a log must never hold: log who is calling with Request.AddLogAttrs in the Provider that knows it (a user's or a key's id), never the credential`, false},
 		{"Timeout of zero given to a route is refused", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.Timeout(0)) },
 			"GET /x: Timeout(0s) is not a deadline: give a positive duration such as 2*time.Second", false},
 		{"Timeout of a negative duration given to a route is refused", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.Timeout(-time.Second)) },

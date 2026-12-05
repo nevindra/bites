@@ -181,7 +181,7 @@ func routeNotes(app *bites.App) {
 
 **The order is fixed: app middleware, routing, group and route middleware, Providers and policies, decoding with `Validate`, then your handler.** ([ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md))
 
-1. App middleware (`app.Use`) runs before the route is matched, so it sees every request, including those that will be a 404 or 405 and a CORS preflight.
+1. App middleware (`app.Use`) runs before the route is matched, so it sees every request, including those that will be a 404 or 405 and a CORS preflight; only the health paths and the 421 of a host `Options.Hosts` does not list come before it.
 2. The route is matched; 404 and 405 are produced here.
 3. Group and route middleware run, outermost group first.
 4. The authentication Providers the Input needs run ([ADR 0023](../adr/0023-provided-sections-are-checked-at-registration.md)), then the Providers the route's [policies](./policies.md) need, then the policies, outermost scope first, then the Input's other Providers ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)).

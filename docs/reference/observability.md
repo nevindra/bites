@@ -95,7 +95,7 @@ Observers is the field of [`Options`](./app.md#options) that gives the app its O
 func AccessLog(opts ...AccessLogOptions) Observer
 ```
 
-AccessLog is the access log, an Observer: one `slog` record, `request`, for each observed request, written at End with the attributes `method`, `path` (without the query), `status` (what was sent), `size` (body bytes written, after gzip), `duration` (from the parsed head to the last byte), `request_id` (when a middleware set one), `trace_id` and `span_id` (when the request has a `Trace`), `streaming=true`, `abandoned=true`, `panicked=true`, `error` (the text of `Outcome.Err`, when the application returned an error the framework answered), then every attribute a Provider or middleware added with `Request.AddLogAttrs`.
+AccessLog is the access log, an Observer: one `slog` record, `request`, for each observed request, written at End with the attributes `method`, `path` (without the query), `status` (what was sent), `size` (body bytes written, after gzip), `duration` (from the parsed head to the last byte), `request_id` (when a middleware set one), `trace_id` and `span_id` (when the request has a `Trace`), `streaming=true`, `abandoned=true`, `panicked=true`, `error` (the text of `Outcome.Err`, when the application returned an error the framework answered), `header.<name>` for each of `AccessLogOptions.Headers` the request carries, then every attribute a Provider or middleware added with `Request.AddLogAttrs`.
 
 - A stream's record has its real status, the bytes it sent and its whole life as the duration.
 - A panic leaves a record with the 500 and `panicked=true`.
@@ -103,7 +103,9 @@ AccessLog is the access log, an Observer: one `slog` record, `request`, for each
 - When the client left, `size` is 0, `status` is what the chain left, and the record has `abandoned=true`.
 - The record's time is End on the app's clock (`Options.Clock`), and it has no source even when the handler has `AddSource`, since the source would be the same line of bites for every request.
 
-Allocations: 2 with up to five attributes, 3 with a request id, a trace or any attribute beyond five, because a `slog.Record` holds five inline ([ADR 0032](../adr/0032-four-first-party-middleware.md)). It panics when more than one options value is given (`AccessLog: 2 options values were given; give one AccessLogOptions`).
+- A request that succeeded on a route of `AccessLogOptions.Skip` writes no record.
+
+Allocations: 2 with up to five attributes, 3 with a request id, a trace, a header of `Headers` or any attribute beyond five, because a `slog.Record` holds five inline; a request skipped by `Skip` costs none ([ADR 0032](../adr/0032-four-first-party-middleware.md)). It panics when more than one options value is given (`AccessLog: 2 options values were given; give one AccessLogOptions`) and for a `Skip` or `Headers` entry refused at the call (see `AccessLogOptions`); `App.Check` refuses a `Skip` entry that names no route.
 
 ### `AccessLogOptions`
 
@@ -118,10 +120,22 @@ type AccessLogOptions struct {
 
 	// Path replaces the path of each record with what it returns.
 	Path func(path string) string
+
+	// Skip is the routes whose requests are not logged when they succeed, each a pattern as
+	// Outcome.Route has it. Nil logs every request.
+	Skip []string
+
+	// Headers is the request headers whose first value is added to each record as
+	// "header.<lower-case name>". Nil adds no header.
+	Headers []string
 }
 ```
 
 AccessLogOptions configures `AccessLog`. `Path` is for a route whose path holds a secret, such as a capability URL (a calendar feed, a download link, a password-reset link): it is given the raw path, without the query, and returns what is logged in its place, usually that path with the secret segment swapped for a placeholder. Nil logs the raw path. It is called once for each logged request, on the goroutine that ends it, so it must be quick and must not block; it is not called when the logger is not enabled at `Level`. A panic in it is recovered and logged at Error with the app's logger, and the record carries the path `[path function panicked]`, never the raw one, since a function that fails must not let a secret through. It changes only the record: the API document, a Trace's span and the Observer of another module still see the path.
+
+`Skip` is for a route whose every success would bury the lines that matter, such as the `/metrics` a scraper reads every 15 seconds. Each entry is the route's pattern as `Outcome.Route` has it: with its Router's prefix and no method, `"/v1/users/{id}"`, `"/metrics"` for `ServeMetrics`, `"/debug/pprof/"` for a subtree mounted with `stdhttp.Handle`, `"/assets/{path...}"` for a `Static` at `/assets`. A request on such a route is still logged when something went wrong: a status of 500 or more, a panic, a `Stream` or `Events` that failed after its status was sent, or a client that left before its answer (`Outcome.Abandoned`); a 4xx, a 404 the handler or `Static` answered included, is the client's mistake and stays skipped. A request no route matched (a 404 or a 405 of the router, a preflight) has no pattern and is never skipped. The lookup is a map built by `AccessLog`, and a skipped request allocates nothing. `AccessLog` panics for an empty entry (`AccessLog: Skip[1] is empty: give the pattern of a route, such as "/metrics"`), an entry without a leading slash and one given twice; `App.Check` refuses an entry that is not the pattern of a registered route, naming the nearest (`AccessLog: Skip "/metric" is not the pattern of any route, so it would skip nothing: did you mean "/metrics"? ...`), and an entry that is a path of `Options.Health`, whose probes are never observed or logged, each with the line of the `AccessLog` call.
+
+`Headers` is for what says how a request came, such as `User-Agent` or a tenant header. The attribute is keyed `header.` and the name in lower case (`header.user-agent`), the key made once by `AccessLog`; a header the request does not carry adds nothing. The value is the first one sent, as sent: its length is bounded by the head limit of `Options.Limits`, so it is not cut. `AccessLog` panics for a name that is not an RFC 9110 token, a name given twice (names are case-insensitive), more than eight names, and a header that carries a credential: `Authorization`, `Proxy-Authorization`, `Cookie`, and any name whose lower-case form holds `token`, `secret`, `password`, `passwd`, `session`, `api-key`, `apikey`, `csrf`, `xsrf`, `signature` or `auth`. Log who is calling with `Request.AddLogAttrs` in the Provider that knows it (a user's or a key's id), never the credential. A header present on the request costs what an attribute past the record's five costs, one allocation for any number of them ([ADR 0003](../adr/0003-the-trade-budget.md)).
 
 ## Metrics
 

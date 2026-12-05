@@ -9,13 +9,16 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/stdhttp"
 )
 
 // accessRecords are the "request" records a JSON handler wrote into lb, in order.
@@ -411,5 +414,68 @@ func TestTheAccessLogPathOptionThatPanicsLogsAPlaceholderNeverTheRawPath(t *test
 	}
 	if strings.Contains(lb.String(), "s3cr3t") || !strings.Contains(lb.String(), "AccessLogOptions.Path panicked") {
 		t.Fatalf("the secret leaked or the failure was not logged:\n%s", lb)
+	}
+}
+
+func TestASkippedRouteIsNotLoggedWhenItSucceedsOrTheClientErredAndIsLoggedWhenItFails(t *testing.T) {
+	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
+		app.Public().Get("/ping", ok[Empty])
+		app.Public().Get("/users/{id}", getUser)
+		app.Public().Get("/fail", func(context.Context, Empty) (Empty, error) { return Empty{}, errors.New("the database is down") })
+		app.Public().Get("/boom", func(context.Context, Empty) (Empty, error) { panic("boom") })
+		app.Public().Get("/s", func(context.Context, Empty) (bites.Stream, error) {
+			return bites.Stream{ContentType: "text/plain", Write: func(_ context.Context, w *bites.StreamWriter) error {
+				w.WriteString("part")
+				w.Flush()
+				return errors.New("the feed broke")
+			}}, nil
+		})
+		app.Public().Get("/kept", ok[Empty])
+	}, withObservers(bites.AccessLog(bites.AccessLogOptions{Skip: []string{"/ping", "/users/{id}", "/fail", "/boom", "/s"}})))
+	for _, target := range []string{"/ping", "/users/1", "/users/abc", "/fail", "/boom", "/kept", "/nope"} {
+		srv.Do(req("GET", target))
+	}
+	conn := srv.Conn("203.0.113.9:4000") // the cut stream is no response to read
+	conn.Write([]byte("GET /s HTTP/1.1\r\nHost: x\r\n\r\n"))
+	io.ReadAll(conn)
+	var got []string
+	for _, m := range waitRecords(t, srv, lb, 5) {
+		got = append(got, fmt.Sprint(m["path"], " ", m["status"]))
+	}
+	if want := "/fail 500, /boom 500, /kept 200, /nope 404, /s 200"; strings.Join(got, ", ") != want {
+		t.Fatalf("logged %v, want %s", got, want)
+	}
+}
+
+func TestSkipMatchesTheRoutePatternOfAStaticAMetricsAndAMountedSubtreeAsOutcomeRouteHasIt(t *testing.T) {
+	m := bites.NewMetrics()
+	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
+		app.Public().Group("/v1").Static("/assets", bites.Static{FS: fstest.MapFS{"a.txt": {Data: []byte("x")}}})
+		app.Public().ServeMetrics("/metrics", m)
+		stdhttp.Handle(app.Public().Group("/debug"), "/pprof/", http.NotFoundHandler())
+		app.Public().Get("/kept", ok[Empty])
+	}, withObservers(m, bites.AccessLog(bites.AccessLogOptions{Skip: []string{"/v1/assets/{path...}", "/metrics", "/debug/pprof/"}})))
+	// A file Static does not have is its 404 on a matched route: the client's mistake, skipped too.
+	for _, target := range []string{"/v1/assets/a.txt", "/v1/assets/missing.txt", "/metrics", "/debug/pprof/heap", "/kept"} {
+		if r := srv.Do(req("GET", target)); r.Status >= 500 {
+			t.Fatalf("%s: %d", target, r.Status)
+		}
+	}
+	if recs := waitRecords(t, srv, lb, 1); recs[0]["path"] != "/kept" {
+		t.Fatalf("%v", recs)
+	}
+}
+
+func TestTheAccessLogAddsEachHeaderItWasGivenAsHeaderDotItsLowerCaseNameAndNothingForOneAbsent(t *testing.T) {
+	srv, lb := startJSON(t, bitetest.NewClock(), func(app *bites.App) {
+		app.Public().Get("/users/{id}", getUser)
+	}, withObservers(bites.AccessLog(bites.AccessLogOptions{Headers: []string{"User-Agent", "X-Tenant", "Accept-Language"}})))
+	srv.Do(bitetestWith("/users/1", "user-agent", "curl/8.5", "X-Tenant", "acme"))
+	m := waitRecords(t, srv, lb, 1)[0]
+	if m["header.user-agent"] != "curl/8.5" || m["header.x-tenant"] != "acme" || m["status"] != 200.0 {
+		t.Fatalf("%v", m)
+	}
+	if v, ok := m["header.accept-language"]; ok {
+		t.Fatalf("an absent header was logged as %v", v)
 	}
 }

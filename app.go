@@ -217,6 +217,18 @@ type Options struct {
 	// proxy: Request.ClientAddr is the peer's address.
 	TrustedProxies TrustedProxies
 
+	// Hosts are the hosts the app serves (ADR 0119): a request whose Host is not one of them is
+	// answered 421 Misdirected Request, before any middleware, so a page on another site whose
+	// name was made to resolve to this server (DNS rebinding) or a Host chosen to poison the links
+	// the app builds is refused. An entry is a name ("api.example.com"), a wildcard over the
+	// labels in front of a name, never the name itself ("*.example.com"), an IPv4 address or an
+	// IPv6 address in brackets, each with an optional :port that then must match, or an address
+	// prefix ("10.0.0.0/8", any port) for callers that use the address, such as a metrics scraper
+	// calling the pod's IP. The health paths answer whatever the host, and Observers see a 421.
+	// Nil or empty serves every host. An entry that could never match, or would match every host,
+	// panics in New.
+	Hosts []string
+
 	// Health is the liveness and readiness paths (ADR 0052). The zero value serves "/livez" and
 	// "/readyz"; Health{Off: true} serves neither.
 	Health Health
@@ -490,6 +502,7 @@ type App struct {
 
 	statics []*staticRoute // App.Static and Group.Static, prepared when serving starts (ADR 0065)
 	proxies *proxyPolicy   // Options.TrustedProxies (ADR 0025); nil when no proxy is trusted
+	hosts   *hostPolicy    // Options.Hosts (ADR 0119); nil serves every host
 
 	origin      *originPolicy // Options.WebSocketOrigins and AnyWebSocketOrigin: the Origins every WebSocket route allows besides its own host (ADR 0046)
 	originWhere string        // where they were given, for the refusals that name the app's list (ADR 0057)
@@ -597,6 +610,9 @@ func (o Options) settings(where string) []option {
 	}
 	if o.TrustedProxies.given() {
 		add(withTrustedProxies(o.TrustedProxies, where))
+	}
+	if len(o.Hosts) > 0 {
+		add(withHosts(o.Hosts, where))
 	}
 	add(withHealth(o.Health, where))
 	if o.ShutdownDelay != 0 {
@@ -837,13 +853,23 @@ func (h handler) Serve(ex *engine.Exchange) {
 	if a.health.on && a.answerHealth(ex, head.Method, head.Path) {
 		return
 	}
+	if a.hosts != nil {
+		if detail, refused := a.hosts.misdirected(head); refused {
+			if len(a.obs) > 0 {
+				a.serveChain(ex, nil, nil, detail)
+			} else {
+				problem(ex, 421, detail)
+			}
+			return
+		}
+	}
 	if head.Asterisk {
 		r := ex.Respond(204)
 		r.Header("Allow", a.allow)
 		return
 	}
 	if len(a.mw) > 0 || len(a.obs) > 0 {
-		a.serveChain(ex, nil, nil)
+		a.serveChain(ex, nil, nil, "")
 		return
 	}
 	var ps router.Params
@@ -861,7 +887,7 @@ func (h handler) Serve(ex *engine.Exchange) {
 		rt.serve(a, ex, noescape(&ps), rc, nil)
 		return
 	}
-	a.serveChain(ex, rt, &ps)
+	a.serveChain(ex, rt, &ps, "")
 }
 
 // unmatched answers a request the router did not find a route for.
@@ -877,7 +903,8 @@ func (a *App) unmatched(ex *engine.Exchange, res router.Result, allow string) {
 }
 
 // Use adds app middleware (ADR 0048): it runs before the route is matched, so it sees every
-// request including a 404, a 405 and a CORS preflight. Calls add to the end of the chain, so the
+// request including a 404, a 405 and a CORS preflight, but not a health path or the 421 of a host
+// Options.Hosts does not list (ADR 0119). Calls add to the end of the chain, so the
 // first one given is outermost, wherever the call sits among the routes: it is read when a
 // request arrives, so a late call cannot skip a route. A nil middleware panics, and so do one
 // whose MiddlewareInfo says NotOnApp (bites/idempotency), one whose MiddlewareInfo cannot be kept,
@@ -1035,6 +1062,11 @@ func (a *App) logSettings() {
 		log("health paths", h.live+", "+h.ready+" (public)", a.custom["health"])
 	} else {
 		log("health paths", "off", true)
+	}
+	if a.hosts != nil {
+		log("hosts", a.hosts.list+" (any other is a 421)", true)
+	} else {
+		log("hosts", "any", false)
 	}
 	parking := "on"
 	if a.noPark {

@@ -2,7 +2,9 @@ package bites
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"strings"
 )
 
 // AccessLogOptions configures AccessLog.
@@ -24,6 +26,29 @@ type AccessLogOptions struct {
 	// raw path, since a function that fails must not let a secret through. It does not change the
 	// path the API document, a Trace's span or the Observer of another module sees.
 	Path func(path string) string
+
+	// Skip is the routes whose requests are not logged when they succeed, each the route's
+	// pattern as Outcome.Route has it: with its Router's prefix and no method, "/metrics",
+	// "/debug/pprof/" for a subtree mounted with stdhttp.Handle, "/assets/{path...}" for a Static
+	// at "/assets". A request on such a route is still logged when something went wrong: a status
+	// of 500 or more, a panic, a Stream or Events that failed after its status was sent, or a client
+	// that left before its answer (Outcome.Abandoned); a 4xx, a 404 the handler or Static answered
+	// included, is the client's mistake and stays skipped. A request no route matched (a 404 or a
+	// 405 of the router, a preflight) has no pattern and is never skipped. Check refuses an entry that is not the pattern of a registered route,
+	// naming the nearest, and an entry that is a path of Options.Health, whose probes are never
+	// observed or logged; AccessLog panics for an empty entry, one without a leading slash and one
+	// given twice. Nil, the zero value, logs every request.
+	Skip []string
+
+	// Headers is the request headers whose first value is added to each record as an attribute
+	// keyed "header." and the name in lower case, "header.user-agent"; a header the request does
+	// not carry adds nothing. The value is as sent: its length is bounded by the head limit of
+	// Options.Limits, so it is not cut. At most eight names, each an RFC 9110 token, given once
+	// (names are case-insensitive). A header that carries a credential is refused (Authorization,
+	// Proxy-Authorization, Cookie, and any name holding token, secret, password, passwd, session,
+	// api-key, apikey, csrf, xsrf, signature or auth): log who is calling with Request.AddLogAttrs
+	// in the Provider that knows it, never the credential. Nil, the zero value, adds no header.
+	Headers []string
 }
 
 // AccessLog is the access log of ADR 0032, an Observer (ADR 0051) given with
@@ -34,6 +59,7 @@ type AccessLogOptions struct {
 //	trace_id and span_id (when the request has a Trace, ADR 0059),
 //	streaming=true (an answer that is a Stream or an Events), abandoned=true (the client left),
 //	panicked=true (a panic was answered with a 500),
+//	header.<name> for each of AccessLogOptions.Headers the request carries,
 //	then every attribute a Provider or middleware added with Request.AddLogAttrs, or a handler with AddLogAttrs(ctx, ...) (ADR 0023)
 //
 // The path is the raw path without the query, because a query is where secrets and personal data
@@ -47,10 +73,12 @@ type AccessLogOptions struct {
 // When the client left (ADR 0016) nothing reached it, status is whatever the chain left (0 when
 // nothing) and size is 0, and the record has abandoned=true, which is how a vanished client
 // differs from a failure of the server (ADR 0049). Every request that reaches the app is logged,
-// 404, 405, a CORS preflight and a refusal by a middleware included; the health and readiness
-// probes of Options.Health are not observed and not logged.
+// 404, 405, a CORS preflight and a refusal by a middleware included, except a request that
+// succeeded on a route of AccessLogOptions.Skip; the health and readiness probes of
+// Options.Health are not observed and not logged.
 //
-// It panics when more than one options value is given.
+// It panics when more than one options value is given, and for a Skip or Headers entry that
+// AccessLogOptions refuses; Check refuses a Skip entry that names no route.
 func AccessLog(opts ...AccessLogOptions) Observer {
 	var o AccessLogOptions
 	switch len(opts) {
@@ -60,17 +88,129 @@ func AccessLog(opts ...AccessLogOptions) Observer {
 	default:
 		refuseMiddleware("AccessLog", "%d options values were given; give one AccessLogOptions", len(opts))
 	}
-	return &accessLog{o: o}
+	l := &accessLog{o: o, where: callerWhere()}
+	for i, p := range o.Skip {
+		switch {
+		case p == "":
+			refuseMiddleware("AccessLog", "Skip[%d] is empty: give the pattern of a route, such as \"/metrics\"", i)
+		case p[0] != '/':
+			refuseMiddleware("AccessLog", "Skip[%d] %q does not start with a slash: give the route's pattern with its Router's prefix, such as \"/metrics\"", i, p)
+		}
+		if j := indexOf(o.Skip[:i], p, false); j >= 0 {
+			refuseMiddleware("AccessLog", "Skip[%d] %q is given twice (also Skip[%d]): give each route once", i, p, j)
+		}
+		if l.skip == nil {
+			l.skip = make(map[string]struct{}, len(o.Skip))
+		}
+		l.skip[p] = struct{}{}
+	}
+	if len(o.Headers) > maxLoggedHeaders {
+		refuseMiddleware("AccessLog", "%d Headers were given, more than %d: each is an attribute of every record, so keep the few that say how a request came (User-Agent, a tenant or client header)", len(o.Headers), maxLoggedHeaders)
+	}
+	for i, h := range o.Headers {
+		if !isToken(h) {
+			refuseMiddleware("AccessLog", "Headers[%d] %q is not an HTTP header name: use letters, digits and the symbols of RFC 9110 token, without spaces or colons", i, h)
+		}
+		if j := indexOf(o.Headers[:i], h, true); j >= 0 {
+			refuseMiddleware("AccessLog", "Headers[%d] %q is given twice (also Headers[%d], as names are case-insensitive): give each header once", i, h, j)
+		}
+		lower := strings.ToLower(h)
+		if credentialHeader(lower) {
+			refuseMiddleware("AccessLog", "Headers[%d] %q carries a credential, which a log must never hold: log who is calling with Request.AddLogAttrs in the Provider that knows it (a user's or a key's id), never the credential", i, h)
+		}
+		l.heads = append(l.heads, loggedHeader{name: h, key: "header." + lower})
+	}
+	return l
+}
+
+// maxLoggedHeaders is the most AccessLogOptions.Headers holds, which sizes the record's buffer.
+const maxLoggedHeaders = 8
+
+// credentialWords are what a lower-case header name holds when its value is a credential.
+var credentialWords = [...]string{"authorization", "cookie", "token", "secret", "password", "passwd", "session", "api-key", "apikey", "csrf", "xsrf", "signature", "auth"}
+
+// credentialHeader reports whether the header called lower (in lower case) carries a credential,
+// which AccessLogOptions.Headers refuses.
+func credentialHeader(lower string) bool {
+	for _, w := range credentialWords {
+		if strings.Contains(lower, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// indexOf is the index of s in list, compared without regard to case when fold, or -1.
+func indexOf(list []string, s string, fold bool) int {
+	for i, v := range list {
+		if v == s || fold && strings.EqualFold(v, s) {
+			return i
+		}
+	}
+	return -1
 }
 
 // accessLog is the Observer AccessLog returns.
-type accessLog struct{ o AccessLogOptions }
+type accessLog struct {
+	o     AccessLogOptions
+	where string              // the call to AccessLog, for a refusal by Check
+	skip  map[string]struct{} // Skip as a set; nil when it is empty
+	heads []loggedHeader      // Headers, with their keys made once
+}
+
+// loggedHeader is a header of AccessLogOptions.Headers and the key of its attribute.
+type loggedHeader struct{ name, key string }
+
+// checkRoutes refuses each Skip entry that is no route's pattern, given the patterns of the app's
+// routes (what Outcome.Route can hold) and its health paths; Check calls it (routeChecker).
+func (l *accessLog) checkRoutes(patterns []string, health []healthPath) []*RegistrationError {
+	var errs []*RegistrationError
+	refuse := func(format string, args ...any) {
+		errs = append(errs, &RegistrationError{msg: "AccessLog: " + fmt.Sprintf(format, args...) + "\n\tregistered at " + l.where})
+	}
+next:
+	for _, p := range l.o.Skip {
+		for _, h := range health {
+			if h.path == p {
+				refuse("Skip %q is the %s path of Options.Health, whose probes are never observed or logged: remove the entry", p, h.name)
+				continue next
+			}
+		}
+		best, bestD := "", -1
+		for _, q := range patterns {
+			if q == p {
+				continue next
+			}
+			if d := editDistance(p, q); bestD < 0 || d < bestD {
+				best, bestD = q, d
+			}
+		}
+		if best == "" {
+			refuse("Skip %q is not the pattern of a route, and the app has no route: remove the entry", p)
+			continue
+		}
+		refuse("Skip %q is not the pattern of any route, so it would skip nothing: did you mean %q? An entry is the route's pattern with its Router's prefix and no method, as Outcome.Route has it", p, best)
+	}
+	return errs
+}
+
+// skipped reports whether the request is not logged: it succeeded on a route of Skip.
+func (l *accessLog) skipped(out *Outcome) bool {
+	if l.skip == nil || out.Status >= 500 || out.Panicked || out.Abandoned || out.Err != nil && out.Streamed && out.Status < 400 {
+		return false
+	}
+	_, ok := l.skip[out.Route]
+	return ok
+}
 
 // Start adds nothing: the record is written at End.
 func (l *accessLog) Start(ctx context.Context, _ Request) context.Context { return ctx }
 
 // End writes the record.
 func (l *accessLog) End(ctx context.Context, req Request, out Outcome) {
+	if l.skipped(&out) {
+		return
+	}
 	lg := l.o.Logger
 	if lg == nil {
 		lg = req.run.a.log
@@ -78,7 +218,9 @@ func (l *accessLog) End(ctx context.Context, req Request, out Outcome) {
 	if !lg.Enabled(ctx, l.o.Level) {
 		return
 	}
-	var buf [16]slog.Attr
+	// Room for every attribute End adds itself, so the slice grows only for those of AddLogAttrs:
+	// five, request_id, trace_id and span_id, three flags and error (12), and the headers.
+	var buf [12 + maxLoggedHeaders]slog.Attr
 	at := append(buf[:0],
 		slog.String("method", req.Method()),
 		slog.String("path", pathOf(l.o.Path, ctx, lg, req.Path())),
@@ -105,6 +247,11 @@ func (l *accessLog) End(ctx context.Context, req Request, out Outcome) {
 		// The application's error, so the access line of a failure says why on its own; only a
 		// failed request pays for the text (ADR 0051).
 		at = append(at, slog.String("error", out.Err.Error()))
+	}
+	for _, h := range l.heads {
+		if v := req.Header(h.name); v != "" {
+			at = append(at, slog.String(h.key, v))
+		}
 	}
 	at = req.AppendLogAttrs(at)
 	// The record is built here rather than by LogAttrs: its time is the End the Outcome was

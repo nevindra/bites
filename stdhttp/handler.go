@@ -29,8 +29,10 @@ import (
 // engine's goroutine for it, outside the allocation budget of ADR 0003.
 //
 // Handler starts serving the app, as Listen does: a route registered after it panics, so call
-// it after the last route. Shutdown and Close stop it with the app's other listeners (ADR 0068);
-// a request after that is a 503 problem+json. It panics for a nil app, and with the error of a Service whose Start failed (ADR 0079).
+// it after the last route. The app has no Shutdown method: it stops when the context given to its
+// ListenAndServe or Serve ends, with its other listeners (ADR 0068), so an app served only
+// through Handler is drained by giving it a listener of its own as well; a request after it
+// stopped is a 503 problem+json. It panics for a nil app, and with the error of a Service whose Start failed (ADR 0079).
 //
 //   - The app sees the request's method, the path and query of its URL (so http.StripPrefix in
 //     front of it works), its Host, every header but the hop-by-hop ones, its body, streamed,
@@ -41,8 +43,10 @@ import (
 //     the app (a stream that failed) aborts the response with http.ErrAbortHandler, so the
 //     client sees a cut answer, not a complete one.
 //   - A WebSocket upgrade takes over the connection with Hijack and joins it to the app's, so a
-//     WebSocket route works under an HTTP/1.1 net/http server (httptest.NewServer among them). A
-//     ResponseWriter that cannot hijack (HTTP/2, httptest.ResponseRecorder) gets a 501.
+//     WebSocket route works under an HTTP/1.1 net/http server (httptest.NewServer among them), and
+//     under one that also speaks HTTP/2, since a request over HTTP/2 cannot carry Upgrade and a
+//     client opens its WebSocket on an HTTP/1.1 connection to the same port. A ResponseWriter that
+//     cannot hijack (httptest.ResponseRecorder) gets a 501.
 //   - What it fails at: the app sees no TLS, so Request.Scheme is "http" unless a trusted proxy
 //     says otherwise, even when the net/http server terminated TLS itself; trailers are dropped.
 func Handler(app *bites.App) http.Handler {

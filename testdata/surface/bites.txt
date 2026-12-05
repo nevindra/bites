@@ -37,9 +37,11 @@ field Accepted.Cookies []SetCookie
 field Accepted.ETag ETag
 field Accepted.Header Header
 field Accepted.Location string
+field AccessLogOptions.Headers []string
 field AccessLogOptions.Level slog.Level
 field AccessLogOptions.Logger *slog.Logger
 field AccessLogOptions.Path func(path string) string
+field AccessLogOptions.Skip []string
 field BasicCredential.Password string
 field BasicCredential.User string
 field Bytes.Attachment string
@@ -153,6 +155,7 @@ field Options.Decompression []Decoder
 field Options.ErrorMapper func(error) *StatusError
 field Options.GoAwaySpread time.Duration
 field Options.Health Health
+field Options.Hosts []string
 field Options.Limits Limits
 field Options.Logger *slog.Logger
 field Options.Naming NamingPolicy

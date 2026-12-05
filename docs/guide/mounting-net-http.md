@@ -75,9 +75,43 @@ The handler sees the method, the decoded path, the query, every header, `Host`, 
 
 It cannot hijack the connection (the engine owns it), set per-request deadlines through `http.ResponseController` (the route's [limits](./limits.md) apply), send trailers or 1xx responses (dropped), or see `Request.TLS`. [The reference](../reference/stdhttp.md) lists them all with the measured cost.
 
+## A reverse proxy
+
+**`httputil.ReverseProxy` is an `http.Handler`, so a route that forwards to another service is a mount of it.** Gin has no proxy of its own and Echo's `middleware.Proxy` builds this same `httputil.ReverseProxy` for each request, while Fiber's `proxy` is a client of fasthttp's; here the proxy states who may call it like every route, and the Router's middleware runs before it.
+
+<!-- compiles -->
+```go
+package main
+
+import (
+	"net/http/httputil"
+	"net/url"
+
+	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/stdhttp"
+)
+
+func main() {
+	app := bites.New()
+	legacy, _ := url.Parse("http://legacy.internal:8080")
+	stdhttp.Handle(app.Public(), "/legacy/", httputil.NewSingleHostReverseProxy(legacy))
+	_ = app
+}
+```
+
+The upstream gets the method, the full path (`/legacy/orders`, the prefix included: wrap the proxy in `http.StripPrefix` to drop it), the query, the headers, the body, and an `X-Forwarded-For` naming the peer's address (`RemoteAddr`, the address of the proxy in front when there is one); the client gets the upstream's status, headers and body, and an upstream that flushes is streamed to the client chunk by chunk (`TestAReverseProxyMountedWithHandleForwardsMethodPathQueryBodyAndTheClientAddress` and `TestAReverseProxyStreamsAnUpstreamThatFlushesChunkByChunk` in `stdhttp/recipes_test.go`). What a mount cannot do limits the proxy, each limit held by a test:
+
+- **The request body is read whole before the proxy runs**, up to the route's [`MaxBody`](../reference/input.md#maxbody) (1 MiB by default), so a large upload is refused with a 413 rather than streamed; raise `MaxBody` on the mount for the largest body you forward.
+- **A body on GET, HEAD and DELETE is not read**, so the upstream gets none.
+- **No WebSocket goes through it**: the proxy cannot hijack the connection, so an upgrade is its 502 (`can't switch protocols using non-Hijacker ResponseWriter`). Serve the socket from the upstream's own address, or move the route into the app as a [WebSocket route](./websockets.md).
+- **The upstream's trailers are dropped**, and its `Trailer` header with them, so gRPC, which ends every answer with trailers, cannot be proxied this way.
+- **It is the slow path**: about 32 allocations a GET and 35 a POST of 1 KiB, before the proxy's own.
+
+A proxy with several upstreams, retries or health checks is a `Director`/`Rewrite` and a `Transport` of your own around `httputil.ReverseProxy`, mounted the same way; one built into bites waits on the [roadmap](../roadmap.md) (item 13).
+
 ## Serving the app from a net/http server
 
-**[`stdhttp.Handler(app)`](../reference/stdhttp.md#stdhttphandler) is the other way round: it returns the whole app as an `http.Handler`.** Use it to move an existing `net/http` service to bites one route at a time, and to keep tests written with `httptest`. Call it after the last route, since it starts serving the app; `app.Shutdown` stops it.
+**[`stdhttp.Handler(app)`](../reference/stdhttp.md#stdhttphandler) is the other way round: it returns the whole app as an `http.Handler`.** Use it to move an existing `net/http` service to bites one route at a time, and to keep tests written with `httptest`. Call it after the last route, since it starts serving the app. The app has no `Shutdown` method: it stops when the context given to its `ListenAndServe` ends, so an app served only through `Handler` is drained by giving it a listener of its own as well ([deploying](./deploying.md#http2-today-from-a-nethttp-server)).
 
 <!-- compiles: body -->
 ```go

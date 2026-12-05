@@ -420,12 +420,69 @@ func (a *App) Check() error {
 		compile(pr)
 	}
 	errs = append(errs, a.checkComponents()...)
+	errs = append(errs, a.checkObservers(pending)...)
 	a.logReplaced(pending)
 	if len(errs) > 0 {
 		a.checkErr = errs
 	}
 	a.checkDone = true
 	return a.checkErr
+}
+
+// routeChecker is an Observer the core made that checks itself against the app's routes at
+// Check (AccessLogOptions.Skip): patterns is every value Outcome.Route can hold, and health the
+// paths of Options.Health, which are never observed.
+type routeChecker interface {
+	checkRoutes(patterns []string, health []healthPath) []*RegistrationError
+}
+
+// healthPath is a path of Options.Health and the name of its field.
+type healthPath struct{ name, path string }
+
+// checkObservers runs the check of each Observer that is a routeChecker. The patterns are those
+// the Routers recorded, so a route Check refused still counts, and those of the route table,
+// each as Outcome.Route has it.
+func (a *App) checkObservers(pending []pendingRoute) []*RegistrationError {
+	var rcs []routeChecker
+	for _, o := range a.obs {
+		if rc, ok := o.(routeChecker); ok {
+			rcs = append(rcs, rc)
+		}
+	}
+	if rcs == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var patterns []string
+	add := func(p string) {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			patterns = append(patterns, p)
+		}
+	}
+	for _, pr := range pending {
+		full := pr.r.full + pr.p.Pattern
+		if pr.p.Kind == contract.KindStatic {
+			full = strings.TrimSuffix(full, "/") + "/{path...}" // registerStatic's pattern
+		}
+		add(full)
+	}
+	a.mu.Lock()
+	a.router.Each(func(_, _ string, rt *route) { add(rt.pattern) })
+	var health []healthPath
+	if h := &a.health; h.on {
+		for _, p := range []healthPath{{"Live", h.live}, {"Ready", h.ready}} {
+			if p.path != "" {
+				health = append(health, p)
+			}
+		}
+	}
+	a.mu.Unlock()
+	var errs []*RegistrationError
+	for _, rc := range rcs {
+		errs = append(errs, rc.checkRoutes(patterns, health)...)
+	}
+	return errs
 }
 
 // mustCheck is Check for a call that cannot return its error: a route refused is a panic with

@@ -30,6 +30,10 @@ func profile(ctx context.Context, in Profile) (User, error) { return in.User, ni
 
 Rate limiting by address, HSTS and the access log all need the client's real address and scheme. Behind a balancer, name it with [`Options.TrustedProxies`](../reference/app.md#trustedproxies), or every client has the balancer's address ([deploying](./deploying.md#behind-a-load-balancer)). With no proxy named, nothing a client sends can change its address.
 
+## Serving only your own hosts
+
+An app answers whatever `Host` a request carries unless it lists its own: list them in `Options.Hosts`, and a request for another host is a 421 before any middleware runs. That refuses a DNS rebinding page (a site whose name was made to resolve to your server) and a `Host` chosen to poison a password-reset link. Build such a link from your configured public URL all the same; the list is the second wall. How to list the names, the pod network a metrics scraper calls and `localhost` for `kubectl port-forward` is in [deploying](./deploying.md#serving-only-your-own-hosts) ([ADR 0119](../adr/0119-an-app-that-lists-its-hosts-answers-421-to-any-other-before-its-middleware.md)).
+
 ## Security headers on every answer
 
 **[`SecurityHeaders`](../reference/security.md#securityheaders) with no options is right for a JSON API.** It adds a `Content-Security-Policy` that lets nothing load and forbids framing, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy: geolocation=(), camera=(), microphone=()`, `Cross-Origin-Resource-Policy: same-site`, and, when the request came over HTTPS, `Strict-Transport-Security` for a year.

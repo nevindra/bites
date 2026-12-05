@@ -176,10 +176,12 @@ bites is designed so an agent that sees only the signatures, the doc comments an
 | Engine | net/http (Fiber: fasthttp) | net/http | its own HTTP/1.1, no net/http in the core |
 | Beyond routing | middleware ecosystems | middleware | Postgres, jobs, cache, storage, sign-in, an app generator |
 
+Coming from Gin, Echo or Fiber, most of what you write has a bites counterpart under another name (a binding is an Input, `c.JSON` is the return value, a group is a Router, `c.Set` is a Provider), and some is left out on purpose: [coming from Gin, Echo or Fiber](docs/guide/coming-from-gin-echo-fiber.md) maps one to the other, task by task.
+
 ## When not to use bites
 
 - **You serve HTML pages.** bites is a JSON API framework: no templates, no views, no flash messages ([ADR 0078](docs/adr/0078-a-page-for-a-browser-is-a-page-and-a-form-it-shows-again-is-a-submitted-body.md)).
-- **You need HTTP/2 or gRPC today.** The engine is HTTP/1.1 with TLS; HTTP/2 waits on the [roadmap](docs/roadmap.md).
+- **You need HTTP/2 or gRPC today.** The engine is HTTP/1.1 with TLS, and its own HTTP/2 waits on the [roadmap](docs/roadmap.md). HTTP/2 is served today by a `net/http` server in front, through `stdhttp.Handler`, as a slow path (about 64 allocations a request) on which the app sees no TLS, so it sends no HSTS of its own ([deploying](docs/guide/deploying.md#http2-today-from-a-nethttp-server)); gRPC is not, since its trailers are dropped.
 - **You need a stable API now.** bites is pre-1.0 and untagged.
 - **Your middleware is built on `net/http`.** It runs, mounted through `stdhttp`, but on a slower path ([ADR 0019](docs/adr/0019-plain-http-handlers-are-a-slow-path.md)).
 - **You cannot move to Go 1.27.** Route methods are generic methods, which 1.27 brought.

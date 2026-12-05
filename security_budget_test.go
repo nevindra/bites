@@ -1,9 +1,11 @@
 package bites
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"net/netip"
+	"strconv"
 	"testing"
 	"time"
 
@@ -86,6 +88,34 @@ func TestPublicHostAndPrefixAllocateNothingAndPublicURLAllocatesItsString(t *tes
 	}
 	if publicURLSink != "https://[2001:db8::1]:8443/api/users/42" {
 		t.Errorf("PublicURL = %q", publicURLSink)
+	}
+}
+
+func TestAHostsListCostsTheTypedRequestNothing(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector changes allocation counts")
+	}
+	// Three dozen entries with the match last, the worst a name walks, and an address matched by a
+	// prefix, which goes through netip.ParseAddr.
+	var many []string
+	for i := range 36 {
+		many = append(many, "svc"+strconv.Itoa(i)+".example.com", "*.svc"+strconv.Itoa(i)+".example.org")
+	}
+	for _, tc := range []struct {
+		name, host string
+		hosts      []string
+	}{
+		{"a name, matched by the last of 73 entries", "x", append(many[:len(many):len(many)], "x")},
+		{"an address with a port, matched by a prefix", "10.1.2.3:8080", append(many[:len(many):len(many)], "10.0.0.0/8")},
+		{"a wildcard, matched in front of its name", "a.b.svc35.example.org", many},
+	} {
+		c := memRigWith(t, []Option{WithHosts(tc.hosts...)}, func(a *App) { a.Public().Post("/users/{id}", budgetHandler) })
+		req := bytes.Replace(postWith("/users/42?expand=true&page=3", "", typedBody), []byte("Host: x\r\n"), []byte("Host: "+tc.host+"\r\n"), 1)
+		got := keepAlive(t, c, req, "HTTP/1.1 200 OK")
+		t.Logf("%s: %v allocations per request", tc.name, got)
+		if got != 2 {
+			t.Errorf("%s: allocs/request = %v, want exactly 2 (ADR 0119: matching the Host allocates nothing)", tc.name, got)
+		}
 	}
 }
 

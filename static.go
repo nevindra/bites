@@ -200,7 +200,7 @@ func registerStatic(a *App, outer, prefix string, s Static, opts []RouteOption, 
 	if len(cfg.each) > 0 {
 		cfg.addEach(info, label, where)
 	}
-	rt := newRoute("")
+	rt := newRoute(full + "/{path...}") // what Outcome.Route says, as RouteInfo.Pattern does
 	if err := a.router.Add("GET", full+"/{path...}", rt, where); err != nil {
 		panic(&RegistrationError{msg: err.Error()})
 	}

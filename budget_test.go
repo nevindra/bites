@@ -1160,6 +1160,47 @@ func TestAnAccessLogWithATraceCostsWhatTheTableOfADR0059Says(t *testing.T) {
 	}
 }
 
+// AccessLogOptions.Headers adds its attributes into the record's buffer, sized for all eight, with
+// keys made at construction, so a header costs only what an attribute past the record's inline
+// five costs (one allocation, once for any number); a configured header the request does not carry
+// costs nothing. A request that succeeds on a route of Skip writes no record and allocates
+// nothing for it (ADR 0003's row of AccessLog).
+func TestAnAccessLogWithHeadersOrSkipCostsWhatTheTableOfADR0003Says(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector changes allocation counts")
+	}
+	jsonDiscard := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	eight := []string{"User-Agent", "X-Tenant", "Accept-Language", "X-Client", "X-Region", "X-Build", "X-Device", "X-App"}
+	var sent8 string
+	for i, h := range eight {
+		sent8 += h + ": v" + strconv.Itoa(i) + "\r\n"
+	}
+	for _, tc := range []struct {
+		name  string
+		extra string
+		o     AccessLogOptions
+		want  float64
+	}{
+		{"no header configured", "", AccessLogOptions{}, 2},
+		{"three headers configured, none sent", "", AccessLogOptions{Headers: eight[:3]}, 2},
+		{"three headers configured and sent", "User-Agent: curl/8.5\r\nX-Tenant: acme\r\nAccept-Language: en\r\n", AccessLogOptions{Headers: eight[:3]}, 3},
+		{"eight headers configured and sent", sent8, AccessLogOptions{Headers: eight}, 3},
+		{"a route of Skip, succeeding", "", AccessLogOptions{Skip: []string{"/users/{id}"}}, 2},
+		{"a route of Skip, succeeding, eight headers sent", sent8, AccessLogOptions{Skip: []string{"/users/{id}"}, Headers: eight}, 2},
+	} {
+		tc.o.Logger = jsonDiscard
+		c := memRig(t, func(a *App) {
+			WithObserver(AccessLog(tc.o))(a)
+			a.Public().Post("/users/{id}", budgetHandler)
+		})
+		got := keepAlive(t, c, postWith("/users/42?expand=true&page=3", tc.extra, typedBody), "HTTP/1.1 200 OK")
+		t.Logf("%s: %v allocations per request", tc.name, got)
+		if got != tc.want {
+			t.Errorf("%s: allocs/request = %v, want exactly %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 // A request that never calls AddLogAttrs(ctx, ...) pays nothing for it, and the context stays in
 // its 144-byte size class (reqctx_test.go). The attributes live in the lazily made part of the
 // context (ADR 0032), so a handler that adds one pays three allocations on a line that is written:

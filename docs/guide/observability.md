@@ -39,6 +39,7 @@ End is given an [`Outcome`](../reference/observability.md#outcome): the route pa
 - A panic in Start is the request's panic: a 500, logged with its stack. A panic in End is logged and closes the connection, and the other Observers' End still run.
 - End runs on the connection's goroutine after the client has its answer: keep it short, and in a [test](./testing.md), call [`c.WaitEnded()`](../reference/bitetest.md#bitetestclientwaitended) before reading what it recorded, rather than reading it as soon as the request returns.
 - A request the engine refuses before it could parse its head, and the health probes, are not observed.
+- A request [`Options.Hosts`](./deploying.md#serving-only-your-own-hosts) refuses with a 421 is observed, Start and End with the status 421, though no middleware runs for it, so the access log and the metrics show the requests for a host the list forgot ([ADR 0119](../adr/0119-an-app-that-lists-its-hosts-answers-421-to-any-other-before-its-middleware.md)).
 
 An Observer that allocates nothing costs nothing: the typed JSON request stays at 2 allocations with any number of them ([ADR 0003](../adr/0003-the-trade-budget.md)).
 
@@ -89,6 +90,21 @@ func newReported(t tracker) *bites.App {
 
 **[`AccessLog()`](../reference/observability.md#accesslog) is the Observer that writes one `slog` record per request**, with its real status and size, after a stream has ended and after a panic too. Its attributes and options are on [the first-party page](./first-party-middleware.md#logging-each-request), which also shows how a handler's own lines carry `request_id`, `method` and `route`, and `request_id` joins them to the access line with [`Logger(ctx)`](../reference/observability.md#logger).
 
+**[`AccessLogOptions`](../reference/observability.md#accesslogoptions) shapes the log: `Skip` keeps the successes of a noisy route out of it, and `Headers` adds the request headers that say how a request came.** A scraper that reads `/metrics` every 15 seconds writes 5,760 lines a day that say nothing; with the route in `Skip` they are gone, and a request on it that fails (a status of 500 or more, a panic, a stream cut after its status, a client that gave up waiting) is still logged. An entry is the route's pattern with its Router's prefix, as `Outcome.Route` has it, and `app.Check()` refuses one that is no route's pattern, naming the nearest. `Headers: []string{"User-Agent"}` adds `header.user-agent=curl/8.5` to each line of a request that sent it; a header that carries a credential, such as `Authorization` or `Cookie`, is refused.
+
+<!-- compiles: decls -->
+```go
+func newShapedLog() *bites.App {
+	m := bites.NewMetrics()
+	app := bites.New(bites.Options{Observers: []bites.Observer{m, bites.AccessLog(bites.AccessLogOptions{
+		Skip:    []string{"/metrics"},   // a scrape that succeeds writes no line; one that fails does
+		Headers: []string{"User-Agent"}, // header.user-agent on each line of a request that sent it
+	})}})
+	app.Public().ServeMetrics("/metrics", m)
+	return app
+}
+```
+
 ## Counting requests for Prometheus
 
 **[`NewMetrics()`](../reference/observability.md#newmetrics) is an Observer that counts requests by method, route pattern and status code, and [`ServeMetrics`](../reference/observability.md#routerservemetrics) writes the counts in the Prometheus text format** ([ADR 0060](../adr/0060-metrics-are-an-observer-in-the-prometheus-text-format-labelled-by-what-the-app-bounds.md)). Nothing outside the standard library is involved.
@@ -121,6 +137,48 @@ http_server_requests_active 1
 **The labels cannot be chosen by a client.** `route` is the pattern you registered, so `/users/1` and `/users/2` are one series, and every 404 a scanner sends is in `route=""`; `method` is one of the nine standard methods or `OTHER`; `code` is a status your app answered. The number of series is your routes times the statuses each answers, and [`MetricsOptions.MaxSeries`](../reference/observability.md#metricsoptions) (10,000 by default) is the ceiling behind that. `Buckets` changes the histogram's bounds, which are Prometheus' defaults, 5 ms to 10 s.
 
 The metrics route is a route of the app: app middleware runs before it, so put your auth check there or serve it from a second `App` on an internal port, since one `Metrics` given to the public app can be served by another. It is observed like any route and is not in the [API document](./openapi.md). A request counts no allocation once its label set has a series.
+
+## Profiling with pprof and expvar
+
+**There is no pprof route of bites' own: the standard library's `net/http/pprof` and `expvar` are mounted with [`stdhttp.Handle`](../reference/stdhttp.md#stdhttphandle) on a Router that states who may read them.** Their imports register their handlers on `http.DefaultServeMux`, and mounting that mux on `/debug/pprof/` and `/debug/vars` serves them ([mounting an http.Handler](./mounting-net-http.md)). Fiber's `pprof` and `expvar` middleware, gin-contrib's `pprof.Register` and echo-contrib's `pprof.Register` serve the same pages with no check of who asks, so a profile, the command line and every goroutine's stack are public unless a middleware in front says otherwise; here a mount on `app.Public()` is a choice written in the code, and a mount that states nothing does not compile.
+
+<!-- compiles -->
+```go
+package main
+
+import (
+	"context"
+	_ "expvar"
+	"net/http"
+	_ "net/http/pprof"
+
+	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/stdhttp"
+)
+
+// operators is the policy of the debugging routes. A real one asks for the signed-in user
+// (see Policies); a header stands in for it here.
+func operators(_ context.Context, d struct {
+	XOps string `header:"X-Ops"`
+}) error {
+	if d.XOps != "on-call" {
+		return bites.Forbidden("operators only")
+	}
+	return nil
+}
+
+func main() {
+	app := bites.New()
+	ops := app.Require(bites.Allow(operators))
+	stdhttp.Handle(ops, "/debug/pprof/", http.DefaultServeMux)  // the index, heap, goroutine, profile, trace...
+	stdhttp.Handle(ops, "GET /debug/vars", http.DefaultServeMux) // expvar's JSON, memstats included
+	_ = app
+}
+```
+
+An operator gets the index, the profiles under it and the variables (the index, a goroutine profile and `/debug/vars` are what the test reads); anyone else gets the policy's 403 (or the 400 naming `header.X-Ops` when the header is missing, since the policy's Input requires it), and the handler never runs (`TestPprofAndExpvarMountedBehindAPolicyServeAnOperatorAndRefuseAnyoneElse` in `stdhttp/recipes_test.go`). A CPU profile (`/debug/pprof/profile?seconds=30`) holds its request for the seconds asked, so a `bites.Timeout` given to the mount must be longer than the longest profile you will ask for. [fgprof](https://github.com/felixge/fgprof) is an `http.Handler` too, mounted the same way (`stdhttp.Handle(ops, "GET /debug/fgprof", fgprof.Handler())`), with its module added to your application, never to bites.
+
+A mounted request is a slow path: about 32 allocations for a GET where a typed route costs 2 ([the reference](../reference/stdhttp.md)), which a profile read by an operator never notices. The mounts are left out of the [API document](./openapi.md). Keep the profiles off the public internet as well when you can, by serving them from a second `App` on an internal port.
 
 ## Watching WebSockets
 

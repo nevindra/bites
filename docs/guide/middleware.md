@@ -86,7 +86,7 @@ var maintenance = bites.MiddlewareFunc(func(ctx context.Context, req bites.Reque
 
 **Where a middleware is registered decides which requests it sees.** There are three places, and a request meets them in a fixed order ([ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md)).
 
-[`app.Use`](../reference/app.md#appuse) adds app middleware, which runs before the route is matched. It therefore sees every request, including those that will be a 404 or a 405 and a CORS preflight, which no route has. The first one given is outermost, and `app.Use` may be called before or after the routes, because the routes are compiled by `App.Check`.
+[`app.Use`](../reference/app.md#appuse) adds app middleware, which runs before the route is matched. It therefore sees every request, including those that will be a 404 or a 405 and a CORS preflight, which no route has; only the health paths and the 421 of a host [`Options.Hosts`](../reference/app.md#options) does not list are answered before it. The first one given is outermost, and `app.Use` may be called before or after the routes, because the routes are compiled by `App.Check`.
 
 [`Router.Use`](../reference/app.md#routeruse) adds middleware to every route of a Router and of the groups made from it, in any order relative to the routes. The option [`bites.Use`](../reference/middleware.md#use) does the same on one route.
 

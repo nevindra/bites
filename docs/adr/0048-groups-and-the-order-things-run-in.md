@@ -4,7 +4,7 @@
 
 **The order a request goes through, fixed:**
 
-1. App middleware, before the route is matched. It sees every request, including those that will be 404 or 405 and a CORS preflight `OPTIONS` that has no route of its own, which is why CORS is app middleware.
+1. App middleware, before the route is matched. It sees every request, including those that will be 404 or 405 and a CORS preflight `OPTIONS` that has no route of its own, which is why CORS is app middleware. Two answers come before it: the health paths ([ADR 0052](0052-health-and-readiness-follow-shutdown.md)) and, when `Options.Hosts` is set, the 421 of a request for a host the app does not list ([ADR 0119](0119-an-app-that-lists-its-hosts-answers-421-to-any-other-before-its-middleware.md)).
 2. Route matching: 404 and 405 are produced here, as problem+json ([ADR 0012](0012-client-errors-are-400-problem-json.md)).
 3. Router and route middleware (`Use`), the outermost Router's first, in the order of the `Use` calls within each scope, then the middleware built for the route by `UseEach` (below), the app's function first.
 4. The authentication Providers the Input needs ([ADR 0023](0023-provided-sections-are-checked-at-registration.md)), then the Providers the route's policies need, then the policies, the outermost Router's first ([ADR 0102](0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)), then the Input's other Providers.

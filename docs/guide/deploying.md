@@ -113,6 +113,78 @@ m := &autocert.Manager{Prompt: autocert.AcceptTOS, HostPolicy: autocert.HostWhit
 app.ListenAndServe(ctx, ":443", bites.TLS(&tls.Config{GetCertificate: m.GetCertificate, NextProtos: []string{"http/1.1", acme.ALPNProto}}))
 ```
 
+## HTTP/2 today, from a net/http server
+
+**The engine speaks HTTP/1.1, and its own HTTP/2 waits on the [roadmap](../roadmap.md) (item 15); to serve HTTP/2 now, put the app behind a `net/http` server with [`stdhttp.Handler`](../reference/stdhttp.md#stdhttphandler).** `net/http` terminates TLS and speaks h2 to the client, and hands each request to the app as HTTP/1.1 over a connection in memory, so the app's limits, middleware, refusals and problem+json are the ones it has on its own listener ([mounting an http.Handler](./mounting-net-http.md#serving-the-app-from-a-nethttp-server)). It is a slow path: about 64 allocations a request instead of 2, and about 5 µs a typed GET on a Ryzen 7 9700X ([the reference](../reference/stdhttp.md#stdhttphandler)). Most deployments do not need it, since a load balancer that speaks HTTP/2 to browsers and HTTP/1.1 to the app gives the same result at no cost.
+
+<!-- compiles -->
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/stdhttp"
+)
+
+func main() {
+	app := bites.New()
+	app.Use(bites.SecurityHeaders())
+	app.Public().Get("/ping", func(ctx context.Context, _ struct{}) (bites.Text, error) {
+		return bites.Text{Body: "pong"}, nil
+	})
+
+	h := stdhttp.Handler(app) // after the last route: it starts serving the app
+	srv := &http.Server{
+		Addr:              ":443",
+		ReadHeaderTimeout: 10 * time.Second, // net/http's own limits are yours to set
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// The app sees "http" as its scheme here, so SecurityHeaders sends no HSTS: send it.
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+			h.ServeHTTP(w, r)
+		}),
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	appCtx, stopApp := context.WithCancel(context.Background())
+	go func() {
+		<-ctx.Done()
+		grace, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		srv.Shutdown(grace) // net/http stops accepting and waits for its requests, which the app answers
+		stopApp()           // then the app drains and stops its Components
+	}()
+	go func() {
+		if err := srv.ListenAndServeTLS("cert.pem", "key.pem"); !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
+		}
+	}()
+	// The app's own listener, on an internal port: the health probes, the metrics, and the drain.
+	if err := app.ListenAndServe(appCtx, "127.0.0.1:8081"); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+The app has no `Shutdown` of its own: an app served only through `Handler` is never drained, so give it a listener with `ListenAndServe` (here an internal port, where the orchestrator's probes and a metrics scraper also go) and end that context after `net/http` has finished; from then on `Handler` answers 503 problem+json (`TestAnAppServedThroughHandlerStopsWhenTheContextOfItsOwnListenerEnds`). What changes behind `net/http`, each found by a test in `stdhttp/recipes_test.go` unless it says otherwise:
+
+- **A client gets HTTP/2 and the app's answer** (`TestAnAppServedByANetHTTPServerWithTLSAndHTTP2AnswersOverHTTP2ButSeesSchemeHTTP`).
+- **The app sees no TLS, so [`Request.Scheme`](../reference/middleware.md#requestscheme) is `"http"`.** `SecurityHeaders` therefore sends no `Strict-Transport-Security` (its other headers are sent), and [`Request.PublicURL`](../reference/middleware.md#requestpublicurl) builds `http://` links; the wrapper above sends HSTS itself, and the app's headers reach the client beside it (`TestHSTSSetByTheNetHTTPWrapperReachesTheClientBesideTheAppsHeaders`). The `Secure` attribute and the `__Host-` prefix of the CSRF cookie come from its options, not from the scheme, so they are unchanged (the test reads the CSRF cookie; the session cookie is set the same way, read from the code). The `otel` module's span records the scheme too, so it says `http` (read from the code).
+- **[`Request.VerifiedChains`](../reference/middleware.md#requestverifiedchains) is always empty**, read from the code rather than a test: a client certificate `net/http` verified does not reach the app, so serve [mTLS](#client-certificates-mtls) from the app's own `bites.TLS` listener.
+- **A WebSocket route still works.** A request over HTTP/2 cannot carry `Upgrade`, and Go's server leaves the extended CONNECT of RFC 8441 off, so a WebSocket client opens an HTTP/1.1 connection to the same TLS port, where `Handler` takes the connection over and the upgrade is a 101 (Go's client does it by itself). A `ResponseWriter` that cannot hijack gets a 501 problem+json.
+- **Trailers are dropped**, so this is no way to serve gRPC (roadmap item 16).
+
+**A certificate from ACME is `net/http`'s to get here.** The TLS is `net/http`'s, so the server's `TLSConfig` can be [autocert](https://pkg.go.dev/golang.org/x/crypto/acme/autocert)'s, `srv.TLSConfig = m.TLSConfig()` with `srv.ListenAndServeTLS("", "")`, which offers h2 and answers the tls-alpn-01 challenge. That is proved here only by the static certificate of the test, not run against a certificate authority, and it adds `golang.org/x` to your application, never to bites. Without HTTP/2, the app's own listener takes autocert's `GetCertificate` directly, [above](#certificates-from-an-acme-ca).
+
 ## Client certificates (mTLS)
 
 **Ask for client certificates with the config's `ClientAuth` and `ClientCAs`, and read the verified client in a Provider with [`Request.VerifiedChains`](../reference/middleware.md#requestverifiedchains).** `crypto/tls` does the verifying; the request offers only chains it verified, never a certificate that was asked for and not checked ([ADR 0066](../adr/0066-client-certificates-are-verified-by-the-tls-config-and-read-as-verified-chains.md)).
@@ -438,6 +510,26 @@ func newProxiedApp() *bites.App {
 
 Two more things follow from this. A [WebSocket](./websockets.md#choosing-which-sites-may-open-a-socket) compares the `Origin` to the request's `Host`, and to the forwarded host when `ForwardedHost` is set, and never infers the scheme of the connection, so a TLS-terminating balancer that forwards or rewrites the host works without listing your own origin. And a balancer's idle timeout should be shorter than the app's `IdleTimeout` (60 seconds), so the balancer closes first ([limits](./limits.md#timeouts)).
 
+## Serving only your own hosts
+
+**List the hosts your app serves in [`Options.Hosts`](../reference/app.md#options), and a request for any other is a 421 Misdirected Request, before any middleware runs.** Without the list the app answers whatever `Host` a request carries, which is what DNS rebinding needs (a page on another site whose name was made to resolve to your server's address) and what poisons a link built from the `Host` ([ADR 0119](../adr/0119-an-app-that-lists-its-hosts-answers-421-to-any-other-before-its-middleware.md)). Set it when the app is reachable from a browser at an address an attacker's page could aim at: a service on a developer's machine, an admin port on an office network, an app behind an ingress that answers any name.
+
+<!-- compiles: body -->
+```go
+app = bites.New(bites.Options{Hosts: []string{
+	"api.example.com", // the public name, at any port
+	"*.example.com",   // tenant.example.com and a.b.example.com, never example.com itself
+	"10.0.0.0/8",      // the pod network: a metrics scraper calling the pod's IP
+	"localhost",       // kubectl port-forward sends Host: localhost:8080
+}})
+```
+
+- **What a 421 means**: the request reached the app with a host the list does not hold. Its problem+json names the host (`the host "10.4.0.17:9090" is not one this app serves: Options.Hosts does not list it`), and the Observers see it, so the access log and the metrics show the 421s of a name you forgot. The start-up log has a `hosts` line with the list as it was read.
+- **Callers that use the address, not the name**: a Prometheus scrape of `/metrics` sends `Host: <pod IP>:<port>`; list the cluster's pod network as a prefix (`10.0.0.0/8`, or the CIDR your cluster gives pods). A prefix matches an address only, never a name, so `kubectl port-forward`, which sends `Host: localhost:<port>`, needs `localhost`. The kubelet's probes of `/livez` and `/readyz` are answered whatever the host.
+- **Behind an ingress or a balancer**, the host that arrives is the one the proxy sends: usually the client's, so list the public names; a proxy set to rewrite `Host` to the upstream's name sends that name instead. `X-Forwarded-Host` is not checked here.
+- **Ports**: an entry without a port matches any port, and `api.example.com:8443` matches only a request that sends `:8443`. `:80` and `:443` are refused, since a browser leaves the default port out of `Host`.
+- **Entries `New` refuses**, each with what to write instead: an empty entry (an unset variable split on commas), a URL or a path, `*` alone, a `*` that is not the whole first label, an IPv6 address without brackets (`[::1]`), a name that is not ASCII (write its `xn--` form), a prefix of length 0 and an entry listed twice.
+
 ## The PROXY protocol
 
 **A TCP balancer (an AWS NLB, HAProxy, nginx's `proxy_protocol`, an ingress in TCP mode) cannot add `X-Forwarded-For`, because it never reads HTTP; it says who the client is with a PROXY protocol header at the start of the connection instead.** Give the listener it connects to [`ProxyProtocol()`](../reference/app.md#proxyprotocol), and name the balancer's networks with `Options.TrustedProxies` as above ([ADR 0058](../adr/0058-the-proxy-protocol-is-turned-on-per-listener-and-accepted-only-from-a-trusted-proxy.md)):
@@ -478,4 +570,4 @@ level=INFO msg="bites: settings" setting="max connections" value=471852 source=d
 level=INFO msg="bites: settings" setting="idle connections park" value=on source=default
 ```
 
-Each listener adds its own `bites: listening` line with its network, address, whether it is TLS and whether it reads the PROXY protocol. The settings lines cover the head, fields, body, timeouts, the TLS handshake, the effective connection limit (computed from the process's file descriptor limit, not the word "default"), JSON depth, parking, the trusted proxies, the codings and their minimum size when compression is on, the WebSocket limits when the app has a WebSocket route, and each upload route's limits. The [limits page](./limits.md) says what each one does.
+Each listener adds its own `bites: listening` line with its network, address, whether it is TLS and whether it reads the PROXY protocol. The settings lines cover the head, fields, body, timeouts, the TLS handshake, the effective connection limit (computed from the process's file descriptor limit, not the word "default"), JSON depth, the hosts of `Options.Hosts` (`any` without them), parking, the trusted proxies, the codings and their minimum size when compression is on, the WebSocket limits when the app has a WebSocket route, and each upload route's limits. The [limits page](./limits.md) says what each one does.

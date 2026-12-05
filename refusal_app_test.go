@@ -42,6 +42,46 @@ func TestEveryMistakeInTheAppsSettingsOrItsServingIsRefusedAtRegistrationWithThe
 			bites.New(bites.Options{AnyWebSocketOrigin: true, WebSocketOrigins: []string{"https://a.example"}})
 		},
 			"Options.AnyWebSocketOrigin: it is true and WebSocketOrigins lists origins: AnyWebSocketOrigin lets every site in, so the list would mean nothing; keep one", false},
+		{"an empty entry in Hosts", hostsRefused(""),
+			"Options.Hosts: Hosts[0] \"\" is empty: list host names such as \"api.example.com\"; leave Hosts nil to serve every host", false},
+		{"a URL in Hosts", hostsRefused("https://api.example.com"),
+			"Options.Hosts: Hosts[0] \"https://api.example.com\" is a URL: list the host alone, such as \"api.example.com\", without a scheme or a path", false},
+		{"a host with a path in Hosts", hostsRefused("api.example.com/v1"),
+			"Options.Hosts: Hosts[0] \"api.example.com/v1\" has a path: list the host alone, such as \"api.example.com\"", false},
+		{"a userinfo in Hosts", hostsRefused("user@api.example.com"),
+			"Options.Hosts: Hosts[0] \"user@api.example.com\" has a userinfo: list the host alone, without user@", false},
+		{"a percent sign in Hosts", hostsRefused("[fe80::1%25eth0]"),
+			"Options.Hosts: Hosts[0] \"[fe80::1%25eth0]\" has a % sign: a Host never carries one (a percent-encoded name or an IPv6 zone); write the name or address as it is", false},
+		{"a name that is not ASCII in Hosts", hostsRefused("bücher.example"),
+			"Options.Hosts: Hosts[0] \"bücher.example\" is not ASCII: write an internationalised name in its xn-- form, as a client sends it in Host", false},
+		{"a character a host never carries in Hosts", hostsRefused("api example.com"),
+			"Options.Hosts: Hosts[0] \"api example.com\" has the character \" \", which a host name never carries: write letters, digits, '-', '_' and dots", false},
+		{"an empty label in Hosts", hostsRefused("api..example.com"),
+			"Options.Hosts: Hosts[0] \"api..example.com\" has an empty label: write a host such as \"api.example.com\", without two dots in a row or a dot in front", false},
+		{"a star alone in Hosts", hostsRefused("*"),
+			"Options.Hosts: Hosts[0] \"*\" matches every host, which is what leaving Hosts nil does: list the hosts the app serves, or leave Hosts nil", false},
+		{"a wildcard that is not the whole first label in Hosts", hostsRefused("api*.example.com"),
+			"Options.Hosts: Hosts[0] \"api*.example.com\" has a * that is not the whole first label: a wildcard is written \"*.example.com\" and matches one or more labels in front of example.com", false},
+		{"a wildcard over an address in Hosts", hostsRefused("*.10.0.0.1"),
+			"Options.Hosts: Hosts[0] \"*.10.0.0.1\" puts a wildcard over an address: list the address alone, or a prefix such as \"10.0.0.0/8\" for a range", false},
+		{"a name ending in digits that is no address in Hosts", hostsRefused("10.0.1"),
+			"Options.Hosts: Hosts[0] \"10.0.1\" ends in a label of digits but is not an IPv4 address: write the address whole, such as \"10.0.0.7\", or a prefix such as \"10.0.0.0/8\"", false},
+		{"an IPv6 address without brackets in Hosts", hostsRefused("::1"),
+			"Options.Hosts: Hosts[0] \"::1\" is an IPv6 address without brackets: write it as \"[::1]\", as a client sends it in Host", false},
+		{"brackets around a name in Hosts", hostsRefused("[localhost]"),
+			"Options.Hosts: Hosts[0] \"[localhost]\" has brackets around something that is not an IPv6 address: brackets are for an IPv6 address alone, such as \"[::1]\"", false},
+		{"a port that is not one in Hosts", hostsRefused("api.example.com:99999"),
+			"Options.Hosts: Hosts[0] \"api.example.com:99999\" has a port that is not one: write a port from 1 to 65535 after the colon, or none to match any port", false},
+		{"a default port in Hosts", hostsRefused("api.example.com:443"),
+			"Options.Hosts: Hosts[0] \"api.example.com:443\" names the port 443, which a client leaves out of Host for its scheme's default, so it would refuse every browser: drop :443, since an entry without a port matches any port", false},
+		{"a prefix with a port in Hosts", hostsRefused("10.0.0.0/8:9090"),
+			"Options.Hosts: Hosts[0] \"10.0.0.0/8:9090\" is not a prefix: write an address prefix in CIDR notation without brackets or a port, such as \"10.0.0.0/8\" or \"fd00::/8\"; a prefix matches every port", false},
+		{"a prefix of length 0 in Hosts", hostsRefused("0.0.0.0/0"),
+			"Options.Hosts: Hosts[0] \"0.0.0.0/0\" matches every address, so it would refuse no IP-literal host: list the networks the callers that use an address reach the app on, such as the pod network \"10.0.0.0/8\"", false},
+		{"an IPv4-mapped address beside its IPv4 form in Hosts", hostsRefused("10.0.0.5", "[::ffff:10.0.0.5]"),
+			"Options.Hosts: Hosts[1] \"[::ffff:10.0.0.5]\" is Hosts[0] \"10.0.0.5\" again once normalised (10.0.0.5): list each host once", false},
+		{"a host listed twice in Hosts", hostsRefused("api.example.com", "API.example.com."),
+			"Options.Hosts: Hosts[1] \"API.example.com.\" is Hosts[0] \"api.example.com\" again once normalised (api.example.com): list each host once", false},
 		{"TLS with a nil config", func(*bites.App) { here(); bites.TLS(nil) },
 			"TLS: the TLS config is nil; give a *tls.Config with a certificate", false},
 		{"TLS with a config that has no certificate", func(*bites.App) { here(); bites.TLS(&tls.Config{}) },
@@ -312,3 +352,8 @@ func (f writeOnlyText) MarshalText() ([]byte, error) { return f[:], nil }
 type readOnlyText [4]byte
 
 func (f *readOnlyText) UnmarshalText(b []byte) error { copy(f[:], b); return nil }
+
+// hostsRefused is a row that gives New the Hosts list hosts; here() and New share its line.
+func hostsRefused(hosts ...string) func(*bites.App) {
+	return func(*bites.App) { here(); bites.New(bites.Options{Hosts: hosts}) }
+}

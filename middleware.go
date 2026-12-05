@@ -480,8 +480,10 @@ func (r *chainRun) release() {
 
 // serveChain answers a request that has middleware or Observers: the app's (rt is nil, the route
 // is matched inside the chain) or only its route's (rt and ps are the match). An observed request
-// keeps its run until the engine calls End, after the last byte, which releases it.
-func (a *App) serveChain(ex *engine.Exchange, rt *route, ps *router.Params) {
+// keeps its run until the engine calls End, after the last byte, which releases it. A misdirected
+// request (ADR 0119; rt is nil) is answered its 421, misdirected being the detail, once the
+// Observers have started, and runs no middleware.
+func (a *App) serveChain(ex *engine.Exchange, rt *route, ps *router.Params, misdirected string) {
 	r := a.runs.Get().(*chainRun)
 	observed := len(a.obs) > 0
 	if observed {
@@ -521,6 +523,10 @@ func (a *App) serveChain(ex *engine.Exchange, rt *route, ps *router.Params) {
 	var ctx context.Context = rc
 	if observed {
 		ctx = r.observe(ctx)
+	}
+	if misdirected != "" {
+		problem(ex, 421, misdirected)
+		return
 	}
 	r.finish(r.step(ctx, start))
 }
