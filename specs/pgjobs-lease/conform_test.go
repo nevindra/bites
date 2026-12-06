@@ -81,6 +81,7 @@ type rig struct {
 	started chan int
 	ops     [maxRuns + 1]chan op
 	worked  [maxRuns + 1]chan struct{}
+	workErr [maxRuns + 1]error // what the Work of run n returned, read once worked[n] is closed
 	runs    atomic.Int32
 	tokens  map[string]int // claim token to run
 	phase   [maxRuns + 1]string
@@ -236,7 +237,7 @@ func (r *rig) claim() bool {
 	}
 	go func() {
 		defer close(r.worked[n])
-		r.c.Work(r.ctx)
+		_, r.workErr[n] = r.c.Work(r.ctx)
 	}()
 	select {
 	case got := <-r.started:
@@ -244,7 +245,11 @@ func (r *rig) claim() bool {
 		r.observe("Claim")
 		return true
 	case <-r.worked[n]:
-		// Work found nothing to claim: the job was not available. Reopen the slot.
+		// Work found nothing to claim: the job was not available, or Work failed, which is a
+		// failure of the test and not of the model. Reopen the slot.
+		if err := r.workErr[n]; err != nil {
+			r.t.Fatalf("Work failed before claiming: %v; the run so far:\n%s", err, r.rec.String())
+		}
 		r.worked[n] = make(chan struct{})
 		return false
 	case <-time.After(10 * time.Second):
