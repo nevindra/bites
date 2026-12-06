@@ -26,7 +26,7 @@ func slow(ctx context.Context, in Ping) (Pong, error) {
 	case <-time.After(10 * time.Second):
 		return Pong{OK: true}, nil
 	case <-ctx.Done():
-		return Pong{}, context.Cause(ctx)
+		return Pong{}, bites.Cause(ctx)
 	}
 }
 ```
@@ -291,7 +291,7 @@ X-Request-ID: 73d00cb857a7ebf4
 - The same context reaches a Provider's work and the middleware inside.
 - If the client left first, that cancellation wins and the 503 is written to nobody.
 
-A stream is not under the deadline once the handler has returned it. Its function runs after every middleware has returned, so the timeout bounds only the time to produce the stream. A stream that must end by a time ends itself on its context or its own timer. If the deadline passes before the handler returns the stream, the 503 replaces it and its function never runs.
+`Timeout` on a route that returns a Stream or Events is refused. The stream's function runs after every middleware has returned, so the deadline could bound only the time to produce it, and `Limits.HandlerTimeout` does that. A stream that must end by a time ends itself on its context or its own timer.
 
 A duration of zero or less, or a second `Timeout` on one route, is refused at Registration naming the route. For a request that finishes in time it allocates nothing, after the first.
 

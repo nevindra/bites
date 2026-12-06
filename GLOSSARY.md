@@ -286,7 +286,7 @@ Why a WebSocket ended, one of eight fixed values (`CloseCause`: client, server, 
 _Avoid_: close reason (that is the text sent with the status), close code
 
 **App origins**:
-The list `Options.WebSocketOrigins` gives, the origins of the app's own pages: the default of its WebSocket routes and of a `CSRF` with no `Origins`, which a route's own socket list (`AllowOrigins`) may only narrow ([ADR 0057](docs/adr/0057-csrf-trusts-the-browsers-origin-and-falls-back-to-a-double-submit-token.md)). CORS's origins are not taken from it.
+The list `Options.Origins` gives, the origins of the app's own pages: the default of its WebSocket routes and of a `CSRF` with no `Origins`, which a route's own socket list (`AllowOrigins`) may only narrow ([ADR 0057](docs/adr/0057-csrf-trusts-the-browsers-origin-and-falls-back-to-a-double-submit-token.md)). CORS's origins are not taken from it.
 _Avoid_: allow list, whitelist, trusted origins
 
 **Decoder**:
@@ -704,7 +704,7 @@ The `WWW-Authenticate` value of a 401, naming the scheme and realm a client must
 _Avoid_: auth header, prompt
 
 **Session**:
-A value of the application's type kept for a browser across requests, sealed in a cookie or held in a store, read as `Session[T]` through the Provider `NewSessions` registers (`Get`) and changed by `Set` and `Clear`, which the framework saves after the handler returns and sends as the answer's `Set-Cookie` ([ADR 0056](docs/adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md)).
+A value of the application's type kept for a browser across requests, sealed in a cookie or held in a store, read as `Session[T]` through the Provider `NewSessions` registers (`Get`) and changed by `Set` and `Clear`, which the framework saves after the handler returns and sends as the answer's `Set-Cookie`; a session that slides (`RefreshAfter`) still ends `MaxLifetime` after its `Set`, and an answer made for one is `Cache-Control: private, no-store` ([ADR 0056](docs/adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md)).
 _Avoid_: session for a WebSocket's value (that is `Inbox`), session bag, flash
 
 **Signer**:

@@ -22,8 +22,7 @@ import (
 type ULID [16]byte
 
 // ErrInvalidULID is the error ParseULID, ULID.UnmarshalText and a text ULID.Scan reads return. Its
-// text is fixed, so a Check method may return it and it reaches the client without the client's
-// value.
+// text is fixed, so an error that wraps it may reach the client without the client's value.
 var ErrInvalidULID = wire.ErrInvalidULID
 
 // ParseULID reads 26 characters of Crockford base32 in either case, or returns ErrInvalidULID: for

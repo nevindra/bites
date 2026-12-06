@@ -1,3 +1,5 @@
+const FailClosed FailMode
+const FailOpen
 field ConcurrencyOptions.Backlog int
 field ConcurrencyOptions.Limit int
 field ConcurrencyOptions.MaxWait time.Duration
@@ -21,6 +23,7 @@ field RateOptions.Key func(bites.Request) string
 field RateOptions.Limit int
 field RateOptions.MaxKeys int
 field RateOptions.Name string
+field RateOptions.OnStoreError FailMode
 field RateOptions.Period time.Duration
 field RateOptions.Store Store
 field Take.Burst int
@@ -35,12 +38,15 @@ method Concurrency.Serve func(ctx context.Context, req bites.Request, next bites
 method Concurrency.Stats func() ConcurrencyStats
 method Rate.Allow func(ctx context.Context, key string) error
 method Rate.Describe func() bites.MiddlewareInfo
+method Rate.Reset func(ctx context.Context, key string) error
 method Rate.Serve func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error)
+method Store.Reset func(ctx context.Context, limiter, key string) error
 method Store.Take func(ctx context.Context, t Take) (Decision, error)
 type Concurrency struct
 type ConcurrencyOptions struct
 type ConcurrencyStats struct
 type Decision struct
+type FailMode int
 type Rate struct
 type RateOptions struct
 type Store interface

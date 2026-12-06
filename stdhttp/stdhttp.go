@@ -44,6 +44,7 @@ import (
 	"weak"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/internal/servehook"
 )
 
 // call is the request a mounted handler serves, built from the engine's view of the head by a
@@ -67,6 +68,11 @@ func Methods() []string { return []string{"GET", "POST", "PUT", "PATCH", "DELETE
 // any other method is a 405 with an Allow header. A method outside Methods is allowed (a WebDAV handler: "PROPFIND /dav/"), written in
 // upper case. The request the handler sees has the full path, the Router's prefix included; wrap
 // h in http.StripPrefix to hand it the rest.
+//
+// A mounted handler is not bounded by Limits.HandlerTimeout, the 30 s a typed route gets by
+// default: pprof's CPU profile and a reverse proxy take longer. Give a Timeout in opts to bound
+// one. A mounted handler also takes any query key (AcceptUnknownQueryKeys is put before opts), and
+// a RejectUnknownQueryKeys in opts wins.
 //
 // opts are the route options of the typed routes (MaxBody, Timeout, Use), and like every route a
 // mount states who may call it by the Router it is given: app.Public() or app.Require(policy)
@@ -103,6 +109,7 @@ func Handle(r *bites.Router, pattern string, h http.Handler, opts ...bites.Route
 	}
 	provideCall(r)
 	opts = withAnswers(opts)
+	opts = append([]bites.RouteOption{servehook.NoDefaultTimeout().(bites.RouteOption)}, opts...)
 	for _, m := range methods {
 		if hasBody(m) {
 			r.Handle(m, path, serveBody(h), opts...)
@@ -152,9 +159,11 @@ func hasBody(m string) bool { return m != "GET" && m != "HEAD" && m != "DELETE" 
 // API document: a net/http handler's types say nothing about what it reads or answers
 // (ADR 0019, ADR 0069).
 func withAnswers(opts []bites.RouteOption) []bites.RouteOption {
-	return append(opts[:len(opts):len(opts)], bites.Undocumented(),
+	// A mounted handler reads the whole query itself, so it takes any key; a caller's own
+	// RejectUnknownQueryKeys comes after this and wins.
+	return append([]bites.RouteOption{bites.AcceptUnknownQueryKeys()}, append(opts[:len(opts):len(opts)], bites.Undocumented(),
 		bites.Returns[bites.Bytes](), bites.Returns[bites.Stream](),
-		bites.Returns[bites.NoContent](), bites.Returns[bites.NotModified]())
+		bites.Returns[bites.NoContent](), bites.Returns[bites.NotModified]())...)
 }
 
 func serveHead(h http.Handler) func(context.Context, headOnly) (any, error) {

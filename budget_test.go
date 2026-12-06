@@ -2037,7 +2037,7 @@ func TestAMultipartRequestCostsTheTextBlockAndOneBlockForEachFileKeptInMemoryAnd
 	dir := t.TempDir()
 	app := func(a *App) { a.Public().Post("/users/{id}", budgetMPHandler, MaxBody(8<<20)) }
 	c := func() net.Conn {
-		a := New(Options{Clock: clock.NewFake(time.Now()), Logger: quiet(), Limits: Limits{UploadDir: dir}})
+		a := New(Options{Clock: clock.NewFake(time.Now()), Logger: quiet(), AcceptUnknownQueryKeys: true, Limits: Limits{UploadDir: dir}})
 
 		app(a)
 		ln := memconn.Listen(a.clk)

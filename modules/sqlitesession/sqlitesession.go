@@ -243,7 +243,7 @@ type Bound struct {
 //
 //	err := sqlite.Tx(ctx, pool, sqlite.TxOptions{}, func(tx sqlite.DB) error {
 //		// UPDATE users SET password_hash = ... run on tx
-//		_, err := store.On(tx).DeleteOwner(ctx, owner, "")
+//		_, err := store.On(tx).DeleteOwner(ctx, owner, in.S.StoreID())
 //		return err
 //	})
 //

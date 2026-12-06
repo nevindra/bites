@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -183,11 +184,18 @@ func (f *fakeStore) Take(_ context.Context, t limit.Take) (limit.Decision, error
 	return limit.Decision{Allowed: true, Remaining: t.Burst - 1, Reset: t.Interval}, nil
 }
 
+func (f *fakeStore) Reset(_ context.Context, limiter, key string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.keys = append(f.keys, "reset "+limiter+"|"+key)
+	return f.err
+}
+
 func TestASharedStoreIsGivenTheLimitersNameAndTheKeyAndItsErrorIsA500(t *testing.T) {
 	st := &fakeStore{}
 	srv, _ := limited(t, func(app *bites.App) {
 		o := perMinute(10)
-		o.Store = st
+		o.Store, o.OnStoreError = st, limit.FailClosed
 		app.Use(limit.NewRate(o))
 	})
 	srv.Do(req("GET", "/users/7"))
@@ -197,6 +205,23 @@ func TestASharedStoreIsGivenTheLimitersNameAndTheKeyAndItsErrorIsA500(t *testing
 	}
 	st.err = errors.New("redis: connection refused")
 	wantProblem(t, srv.Do(req("GET", "/users/7")), 500, `{"title":"Internal Server Error","status":500}`)
+}
+
+func TestARateThatFailsOpenLetsTheRequestThroughWithNoRateLimitHeadersAndLogsAWarn(t *testing.T) {
+	st := &fakeStore{err: errors.New("redis: connection refused")}
+	var logs strings.Builder
+	srv, _ := limited(t, func(app *bites.App) {
+		o := perMinute(10)
+		o.Store, o.OnStoreError = st, limit.FailOpen
+		app.Use(limit.NewRate(o))
+	}, func(o *bites.Options) { o.Logger = slog.New(slog.NewTextHandler(&logs, nil)) })
+	r := srv.Do(req("GET", "/users/7"))
+	if r.Status != 200 || r.Get("ratelimit") != "" {
+		t.Fatalf("with the store down and FailOpen: %d, RateLimit %q, want 200 and none", r.Status, r.Get("ratelimit"))
+	}
+	if l := logs.String(); !strings.Contains(l, "level=WARN") || !strings.Contains(l, "limiter=default") || !strings.Contains(l, "connection refused") {
+		t.Fatalf("the failure was not logged at Warn naming the limiter and the error: %s", l)
+	}
 }
 
 func TestTheMemoryStoreKeepsTheContractOfEveryStore(t *testing.T) {

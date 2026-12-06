@@ -30,7 +30,7 @@ What Registration refuses (rows of the refusal table, after the label `WebSocket
 | a `Msg` JSON cannot decode into | `the Inbox's message type cannot be read from JSON: struct { C chan int }.C: a field of kind chan cannot be decoded` |
 | `Returns` | `Returns lists the answers of a handler that returns an interface, but a WebSocket handler returns an Inbox and answers 101: its messages are the Socket's and the Inbox's types` |
 | `MediaType` or `SendsHeader` | `SendsHeader states what a handler's answer sends, but a WebSocket route answers 101 with no body, and its messages are the Socket's type` |
-| `Options.GoAwaySpread` below zero | `Options.GoAwaySpread: the window is -1s, which is not a window: give a positive duration such as 10*time.Second, or zero for the default of 3s` |
+| `Options.WebSocketCloseSpread` below zero | `Options.WebSocketCloseSpread: the window is -1s, which is not a window: give a positive duration such as 10*time.Second, or zero for the default of 3s` |
 | `MaxMessage` of zero or below | `MaxMessage(0) is not a limit: it must be a positive number of bytes` |
 | `MaxMessage` above the reassembly budget | `MaxMessage is 134217728 bytes, above the app's reassembly budget of 67108864 bytes (Limits.ReassemblyBudget), so a message of that size could never be assembled: lower MaxMessage or raise the budget` |
 
@@ -401,7 +401,7 @@ MaxMessage sets the most bytes of one message, reassembled, this WebSocket route
 func AllowOrigins(origins ...string) RouteOption
 ```
 
-AllowOrigins lets the listed origins open a WebSocket on this route besides the request's own host. A browser attaches cookies to a WebSocket handshake from any site and CORS does not apply to WebSockets, so every WebSocket route checks `Origin` before its Providers run, and a refused one is a 403 problem+json. By default the Origin's authority must equal the request's `Host`, or the `X-Forwarded-Host` a trusted proxy wrote when [`TrustedProxies.ForwardedHost`](./app.md#trustedproxies) is set (what [`Request.PublicHost`](./middleware.md#requestpublichost) reads), compared without case, dropping a port only when it is the default of the Origin's own scheme; the scheme of the connection is never inferred, because behind a TLS-terminating proxy the engine sees plain HTTP. Each origin listed is a full origin, `scheme://host[:port]`, compared exactly after lower-casing. A nearer scope's list replaces an enclosing one's.
+AllowOrigins lets the listed origins open a WebSocket on this route besides the request's own host. A browser attaches cookies to a WebSocket handshake from any site and CORS does not apply to WebSockets, so every WebSocket route checks `Origin` before its Providers run, and a refused one is a 403 problem+json. By default the Origin's authority must equal the request's `Host`, or the `X-Forwarded-Host` a trusted proxy wrote when [`TrustedProxies.ForwardedHost`](./app.md#trustedproxies) is set (what [`Request.PublicHost`](./middleware.md#requestpublichost) reads), compared without case, dropping a port only when it is the default of the Origin's own scheme; the Origin's scheme must also equal the connection's when the app knows it (`https` over its own TLS, or the rightmost `X-Forwarded-Proto` a trusted proxy wrote), and is not compared when it knows neither, because behind a TLS-terminating proxy the engine sees plain HTTP and the scheme is never guessed. Each origin listed is a full origin, `scheme://host[:port]`, compared exactly after lower-casing. A nearer scope's list replaces an enclosing one's.
 
 Refused at Registration (after the label `WebSocket /x:`):
 
@@ -425,23 +425,23 @@ func AllowAnyOrigin() RouteOption
 
 AllowAnyOrigin lets a page on any site open a WebSocket on this route. It is its own name, not `AllowOrigins("*")`, so the choice shows in review and in a search: a browser attaches cookies to a WebSocket handshake from any site, so a route that authenticates by cookie is then open to cross-site hijacking. Given with `AllowOrigins` in one scope it is refused (above).
 
-### `Options.WebSocketOrigins`
+### `Options.Origins`
 
 ```go
-WebSocketOrigins   []string
-AnyWebSocketOrigin bool
+Origins   []string
+AnyOrigin bool
 ```
 
-WebSocketOrigins is the field of [`Options`](./app.md#options) that lists the origins of the app's own pages: `AllowOrigins` for every WebSocket route of the app, and the origins of a `CSRF` given none ([security](./security.md#csrfoptions)), so a page that holds forms and sockets is named once. A route's own `AllowOrigins` replaces it for that route and must be within it: a list outside the app's panics at Registration (`WebSocket /x: AllowOrigins("https://other.example") is not in the app's list (Options.WebSocketOrigins at app.go:12): add it there, or give the app no list and list origins per route`). A bad entry panics in `New`, naming the field (`Options.WebSocketOrigins: "b.example" has no scheme: ...`, `Options.WebSocketOrigins: "ftp://files.example" is not a full origin: it must start with http:// or https://`), and so does an empty non-nil list (`Options.WebSocketOrigins is empty: list the sites that may connect, set AnyWebSocketOrigin to say any may, or leave it nil for the route's own host only`). It does not set CORS's origins, which name a different trust. Both fields zero accept the route's own host only.
+Origins is the field of [`Options`](./app.md#options) that lists the origins of the app's own pages: `AllowOrigins` for every WebSocket route of the app, and the origins of a `CSRF` given none ([security](./security.md#csrfoptions)), so a page that holds forms and sockets is named once. A route's own `AllowOrigins` replaces it for that route and must be within it: a list outside the app's panics at Registration (`WebSocket /x: AllowOrigins("https://other.example") is not in the app's list (Options.Origins at app.go:12): add it there, or give the app no list and list origins per route`). A bad entry panics in `New`, naming the field (`Options.Origins: "b.example" has no scheme: ...`, `Options.Origins: "ftp://files.example" is not a full origin: it must start with http:// or https://`), and so does an empty non-nil list (`Options.Origins is empty: list the sites that may connect, set AnyOrigin to say any may, or leave it nil for the route's own host only`). It does not set CORS's origins, which name a different trust. Both fields zero accept the route's own host only.
 
-`AnyWebSocketOrigin` is `AllowAnyOrigin` for every WebSocket route of the app. Beside a `WebSocketOrigins` list it panics in `New`: the list would mean nothing, because every site is let in; keep one.
+`AnyOrigin` is `AllowAnyOrigin` for every WebSocket route of the app. Beside a `Origins` list it panics in `New`: the list would mean nothing, because every site is let in; keep one.
 
-### `Options.GoAwaySpread`
+### `Options.WebSocketCloseSpread`
 
 ```go
-GoAwaySpread time.Duration
+WebSocketCloseSpread time.Duration
 ```
 
-GoAwaySpread is the field of [`Options`](./app.md#options) that sets the longest window over which the drain spreads the Close [`CloseGoingAway`](#closegoingaway) (1001) it sends every open WebSocket, so the clients do not all reconnect to the next instance in the same moment. The window is 1 ms for each open socket, at most `GoAwaySpread`, and at most half of what is left of `Options.ShutdownGrace`, whichever is shortest; each socket is told after a random share of it. Zero is 3 seconds. It is a ceiling and not a delay: fewer sockets still get 1 ms each. The drain logs `bites: shutdown: WebSocket Close 1001 spread` with `sockets`, `window` and `asked`, as a warning that says `cut short by half of what is left of the grace` when it was shortened. It has no effect on an app with no WebSocket route, and is not `ShutdownDelay`. The start-up log lists `websocket shutdown close spread, at most` as `default` or `custom`. It panics in `New` for a negative value (`Options.GoAwaySpread: the window is -1s, which is not a window: give a positive duration such as 10*time.Second, or zero for the default of 3s`).
+WebSocketCloseSpread is the field of [`Options`](./app.md#options) that sets the longest window over which the drain spreads the Close [`CloseGoingAway`](#closegoingaway) (1001) it sends every open WebSocket, so the clients do not all reconnect to the next instance in the same moment. The window is 1 ms for each open socket, at most `WebSocketCloseSpread`, and at most half of what is left of `Options.ShutdownGrace`, whichever is shortest; each socket is told after a random share of it. Zero is 3 seconds. It is a ceiling and not a delay: fewer sockets still get 1 ms each. The drain logs `bites: shutdown: WebSocket Close 1001 spread` with `sockets`, `window` and `asked`, as a warning that says `cut short by half of what is left of the grace` when it was shortened. It has no effect on an app with no WebSocket route, and is not `ShutdownDelay`. The start-up log lists `websocket shutdown close spread, at most` as `default` or `custom`. It panics in `New` for a negative value (`Options.WebSocketCloseSpread: the window is -1s, which is not a window: give a positive duration such as 10*time.Second, or zero for the default of 3s`).
 
 Guide: [deploying](../guide/deploying.md#spreading-the-websocket-closes-of-a-rolling-deploy). Decision: [ADR 0029](../adr/0029-shutdown-drains-and-then-closes.md).

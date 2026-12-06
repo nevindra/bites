@@ -277,6 +277,9 @@
             },
             "description": "OK"
           },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
           "default": {
             "$ref": "#/components/responses/Error"
           }
@@ -351,6 +354,9 @@
             },
             "description": "OK"
           },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
           "default": {
             "$ref": "#/components/responses/Error"
           }
@@ -395,6 +401,9 @@
               }
             },
             "description": "OK"
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -469,6 +478,9 @@
               }
             },
             "description": "OK"
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
           },
           "default": {
             "$ref": "#/components/responses/Error"

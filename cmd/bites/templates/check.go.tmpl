@@ -83,6 +83,9 @@ func deployFindings(s Settings) []string {
 	if _, ok := s.TrustedProxies.Get(); !ok {
 		out = append(out, "APP_TRUSTED_PROXIES (-trusted-proxies): is not set, so every client has the address of the load balancer and the limits by address limit them all together; set it to the networks of the load balancers (10.0.0.0/8), or to an empty list if clients connect directly")
 	}
+	if s.ShutdownDelay == 0 {
+		out = append(out, "APP_SHUTDOWN_DELAY (-shutdown-delay): is 0, so the listener closes before the load balancer stops sending and a rolling deploy drops requests; set it to about the balancer's lag, 5s by default")
+	}
 [[- if .Auth]]
 	if s.SessionKey == s.SignKey {
 		out = append(out, "APP_SIGN_KEY: is the same as APP_SESSION_KEY: a key that seals the session cookies must not also sign the links; make another with openssl rand -hex 32")

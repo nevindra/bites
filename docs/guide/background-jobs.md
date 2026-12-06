@@ -2,7 +2,7 @@
 
 **Run the work a request starts but should not wait for as jobs in Postgres with the `pgjobs` module: enqueued in the request's transaction, run by every instance, retried on failure, tested without a sleep.**
 
-**Reference:** [`pgjobs`](../reference/pgjobs.md) · **Design:** [The engine](../design/engine.md)
+**Reference:** [`pgjobs`](../reference/pgjobs.md) · **Design:** [Background work](../design/background-work.md)
 
 `bites.Every` and `bites.Cron` run a function on a schedule, see [Deploying](./deploying.md#periodic-work-and-a-background-worker). They keep nothing, so a run that fails or an instance that dies loses the work.
 

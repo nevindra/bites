@@ -135,19 +135,17 @@ A field tagged `query:"name"` is read from the query string by that name. A key 
 - An API that already sends `?stage=won,lost` tags the field `query:"stage,comma"` ([a list sent as one value](#a-list-sent-as-one-comma-separated-value)).
 - `?filter[name]=x&filter[age]=3` is a [map](#a-map-in-the-query).
 
-An ignored key hides a misspelled filter. `?knid=government` against a `Kind` field returns every row, and the answer looks exactly like a filter that worked.
+An ignored key hides a misspelled filter. `?knid=government` against a `Kind` field would return every row, and the answer would look exactly like a filter that worked. So an unknown key is a 400 by default.
 
-| To refuse unknown keys | Use |
+Each such key is a 400 located `query.knid`, with the sentence `unknown query parameter` and what the route takes: `; did you mean "kind"?; this route takes kind, page, tags`. The nearest declared key comes first when one is close, then the declared keys. A route with no query field takes no query at all.
+
+| To ignore unknown keys | Use |
 |---|---|
-| one route | [`RejectUnknownQueryKeys()`](../reference/input.md#rejectunknownquerykeys) |
-| the whole app | [`Options.RejectUnknownQueryKeys`](../reference/app.md#options) |
-| take one route back out | [`AcceptUnknownQueryKeys()`](../reference/input.md#acceptunknownquerykeys) |
+| one route | [`AcceptUnknownQueryKeys()`](../reference/input.md#acceptunknownquerykeys) |
+| the whole app | [`Options.AcceptUnknownQueryKeys`](../reference/app.md#options) |
+| refuse again on one route | [`RejectUnknownQueryKeys()`](../reference/input.md#rejectunknownquerykeys) |
 
-Each such key is a 400 located `query.knid`, with the sentence `unknown query parameter` and what the route takes: `; did you mean "kind"?; this route takes kind, page, tags`. The nearest declared key comes first when one is close, then the declared keys.
-
-The app-wide switch holds a route with no query field too: it takes no query at all. A link shortener may need `AcceptUnknownQueryKeys`, because it adds parameters to URLs your API did not ask for.
-
-The default stays lenient because the parameters a proxy or an analytics tag adds would otherwise break working clients.
+An API that clients reach through a link shortener or an analytics tag may need `AcceptUnknownQueryKeys`, because those add parameters to URLs the API did not ask for. The start-up log shows `unknown query keys` as `ignored` when the app accepts them.
 
 ## Reading a header or a cookie
 

@@ -106,6 +106,18 @@ func TestEveryMistakeInSessionsIsRefusedAtRegistrationWithTheMessageWrittenForIt
 			bites.NewSessions[Cart](a, at(bites.SessionOptions{Keys: []bites.Key{key(1)}, MaxAge: time.Hour, RefreshAfter: time.Hour}))
 		},
 			"NewSessions[Cart]: RefreshAfter is 1h0m0s, but it must be under MaxAge (1h0m0s) and not negative, or a session would expire before it is refreshed: give MaxAge/2, or zero for a session that does not slide", false},
+		{"NewSessions with a negative MaxLifetime is refused at construction", func(a *bites.App) {
+			bites.NewSessions[Cart](a, at(bites.SessionOptions{Keys: []bites.Key{key(1)}, RefreshAfter: time.Hour, MaxLifetime: -time.Second}))
+		},
+			"NewSessions[Cart]: MaxLifetime is -1s, which is not a whole number of seconds: give zero for the default, or whole seconds", false},
+		{"NewSessions with a MaxLifetime and no RefreshAfter is refused at construction", func(a *bites.App) {
+			bites.NewSessions[Cart](a, at(bites.SessionOptions{Keys: []bites.Key{key(1)}, MaxLifetime: 48 * time.Hour}))
+		},
+			"NewSessions[Cart]: MaxLifetime is set but RefreshAfter is not, and a session that does not slide already ends MaxAge (24h0m0s) after its Set: give RefreshAfter, or drop MaxLifetime", false},
+		{"NewSessions with a MaxLifetime under MaxAge is refused at construction", func(a *bites.App) {
+			bites.NewSessions[Cart](a, at(bites.SessionOptions{Keys: []bites.Key{key(1)}, MaxAge: 2 * time.Hour, RefreshAfter: time.Hour, MaxLifetime: time.Hour}))
+		},
+			"NewSessions[Cart]: MaxLifetime is 1h0m0s, under MaxAge (2h0m0s), so the absolute end would come before the sliding one: give at least MaxAge, or zero for the default", false},
 		{"NewSessions of a type JSON cannot encode is refused at construction", func(a *bites.App) {
 			bites.NewSessions[sessionChan](a, at(bites.SessionOptions{Keys: []bites.Key{key(1)}}))
 		},

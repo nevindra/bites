@@ -38,11 +38,10 @@ import (
 // all of which is the intent of a deadline. An earlier cancellation (the client left) wins and
 // stays the cause; then the 503 is written to nobody.
 //
-// A Stream or Events (ADR 0030) is not under the deadline once the handler has returned it: its
-// function runs after every middleware has returned, so the timeout bounds only the time to
-// produce the stream. A stream that must end by a time ends itself on its context or its own
-// timer. If the deadline passes before the handler returns the stream, the 503 replaces it and
-// its function never runs.
+// A route that returns a Stream or Events is refused a Timeout (ADR 0030): its function runs after
+// every middleware has returned, so the deadline could bound only the time to produce the stream,
+// and Limits.HandlerTimeout does that. A stream that must end by a time ends itself on its context
+// or its own timer.
 //
 // It allocates nothing for a request that finishes in time after the first: the timer, its
 // callback and its state are reused. d must be positive and a route is given one Timeout; both
@@ -103,6 +102,25 @@ func newTimeout(d time.Duration) Middleware {
 		}
 		return problemResponse(503, "the request did not finish in time"), nil
 	})}
+}
+
+// defaultHandlerTimeout gives a typed route that states no Timeout the app's Limits.HandlerTimeout,
+// outermost among the route's middleware so it bounds them and the handler (design review
+// 2026-12-06 item 35). A route with a body gets the time of its body on top, which is its own BodyTimeout:
+// the body is read inside the chain, and a slow upload is the body timeout's to cut, not the
+// handler's. The middleware has no Describe: the 503
+// is not listed on every route of the API document, as the drain's and a Concurrency limit's are
+// not.
+func (a *App) defaultHandlerTimeout(cfg *routeConfig, in *inputPlan) {
+	if cfg.timeoutSet || cfg.noDefaultTimeout {
+		return
+	}
+	d := a.limits.HandlerTimeout
+	if in.body != nil {
+		d += cfg.bodyTimeout
+	}
+	m := newTimeout(d).(timeoutMiddleware).f
+	cfg.mw = append([]Middleware{m}, cfg.mw...)
 }
 
 // timeoutMiddleware is the Middleware of a Timeout option. It declares the 503 it answers when the deadline

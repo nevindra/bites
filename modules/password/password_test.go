@@ -273,6 +273,34 @@ func TestAHashWaitsForASlotAndGivesUpWhenItsContextIsDone(t *testing.T) {
 	}
 }
 
+func TestACallPastTheWaitingBoundIsErrBusyAtOnceAndOneWithinItStillWaits(t *testing.T) {
+	h := oneSlot()
+	h.slots <- struct{}{} // the only slot is taken
+	ctx, cancel := context.WithCancel(bg)
+	var wg sync.WaitGroup
+	for range waitersPerSlot {
+		wg.Go(func() { _, _ = h.Hash(ctx, "pw") })
+	}
+	for h.waiting.Load() < waitersPerSlot {
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := h.Hash(bg, "pw"); !errors.Is(err, ErrBusy) {
+		t.Fatalf("a call past the bound: err = %v, want ErrBusy", err)
+	}
+	if _, err := h.Check(bg, "pw", weak("pw", 8192, 1, 1, 16, 32)); !errors.Is(err, ErrBusy) {
+		t.Fatalf("a Check past the bound: err = %v, want ErrBusy", err)
+	}
+	cancel()
+	wg.Wait()
+	if n := h.waiting.Load(); n != 0 {
+		t.Fatalf("%d calls still counted as waiting after they gave up", n)
+	}
+	<-h.slots
+	if _, err := h.Hash(bg, "pw"); err != nil {
+		t.Fatalf("after the queue is gone: %v", err)
+	}
+}
+
 func TestNoMoreHoldersOfASlotRunAtOnceThanThereAreSlots(t *testing.T) {
 	h := &Hasher{}
 	h.slotsOnce.Do(func() { h.slots = make(chan struct{}, 2) })

@@ -66,6 +66,7 @@ Every setting is a field of `Settings` in `main.go`, read by [`config.Load`](./c
 - A missing, malformed or misspelled setting stops the start with a message naming each. `go run . -help` lists them.
 - The database URL is a `bites.Secret` and the keys are `bites.Key`s. They print as `[secret]` and `[key]`, have no flag and are set by their variable.
 - With `-auth`, `APP_HOSTS` lists the hosts the app answers on (default `localhost`); `check` reports the default, and a signed link route is refused without a list.
+- `APP_SHUTDOWN_DELAY` is how long the app serves on after a stop signal while readiness fails, **5 seconds** by default. `check` reports 0.
 - `APP_TRUSTED_PROXIES` names the networks of the load balancers in front of the app. Without it, every client has the balancer's address, and the limits by address limit them all together ([Deploying](./deploying.md#behind-a-load-balancer)).
 
 A role opens the pool with `pg.Open`. `newApp` gives `app.Manage` the pool first, then the app's migrations and the modules it uses (the job queue, with `-auth` the session and limit stores).
@@ -99,7 +100,7 @@ go run . check                  # is this configuration ready to deploy?
 - reads the settings, builds the app and runs `app.Check`;
 - connects to the database, prepares every declared statement, and holds every Feed to an index that serves its order;
 - applies no migration, so it changes nothing;
-- prints a finding on its own line for each thing the development defaults leave undone, naming the setting and the flag: TLS to the database, `APP_TRUSTED_PROXIES`, and with `-auth` the keys, `https` origins, reset and verify pages, `deliverReset` and `deliverVerification`;
+- prints a finding on its own line for each thing the development defaults leave undone, naming the setting and the flag: TLS to the database, `APP_TRUSTED_PROXIES`, an `APP_SHUTDOWN_DELAY` of 0, and with `-auth` the keys, `https` origins, reset and verify pages, `deliverReset` and `deliverVerification`;
 - exits 1 if there is any finding.
 
 Run it with the production settings before each deploy. [`bites new` in the reference](../reference/tools.md#bites-new) has the contract of each command and its exit codes.
@@ -156,7 +157,7 @@ Copy the shape of the notes, in four steps. Each is done when its check passes. 
 
 | Route | Who | What it does |
 |---|---|---|
-| `POST /auth/sign-up` | anyone | makes the account, queues the verification link and signs it in; a taken email is a 409 naming `users_email_key` |
+| `POST /auth/sign-up` | anyone | makes the account and queues the verification link, signs no one in, and answers 202 for a taken email too (its owner is queued a reset link); 5 a minute per email |
 | `POST /auth/sign-in` | anyone | `Accounts.Attempt` of the [auth module](../reference/auth.md): a wrong password and an email with no account are the same 401, in the same time; **5 tries a minute** per email and client address and **50** per email, then a 429 |
 | `POST /auth/password-reset` | anyone | always 202; for an account, queues a job that hands a signed link to `deliverReset` |
 | `POST /auth/password-reset/confirm` | whoever holds the link | sets the new password and ends every session and every API token; a used or older link is a 410 |
@@ -169,7 +170,7 @@ Copy the shape of the notes, in four steps. Each is done when its check passes. 
 | `GET /auth/tokens` | signed in by the session | the user's tokens, newest first, never a token or its hash |
 | `DELETE /auth/tokens/{id}` | signed in by the session | revokes a token (204); one revoked already, or another user's, is a 404 |
 
-- The session is a [cookie kept in Postgres](./security.md#keeping-a-session) by `pgsession`, for **30 days** from its last use. `CSRF` admits it only from the origins in `APP_ORIGINS`.
+- The session is a [cookie kept in Postgres](./security.md#keeping-a-session) by `pgsession`, for **30 days** from its last use and **90 days** from the sign-in at most. `CSRF` admits it only from the origins in `APP_ORIGINS`.
 - The routes for callers with no session are limited to **20** a minute per client address. `pgratelimit` keeps the limits in Postgres, so they hold for every instance.
 - The keys are `APP_SESSION_KEY` and `APP_SIGN_KEY`, 64 hexadecimal characters each (`openssl rand -hex 32`).
 
@@ -189,6 +190,7 @@ A client that is not a browser signs in with a personal API token. A user signed
 
 An email is verified by a signed link, delivered like the reset link.
 
+- Sign-up is always a 202, so it does not tell which emails exist; sign in next with `POST /auth/sign-in`.
 - Sign-up queues a `send-verification` job in the transaction of the insert. Its function calls `deliverVerification` in `jobs.go`, a placeholder that logs the link. `check` reports it until the line that marks it is deleted.
 - The link opens `APP_VERIFY_PAGE`. That page posts the query it was opened with, and no body, to `/auth/verify-email/confirm`.
 - The link works for **48 hours** and is signed for that route alone, so a reset link verifies nothing and a verification link resets nothing.

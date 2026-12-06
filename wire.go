@@ -1,10 +1,12 @@
 package bites
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"reflect"
 	"strings"
+	"sync"
 	"text/tabwriter"
 
 	"github.com/nevindra/bites/internal/jsoncodec"
@@ -19,6 +21,11 @@ type wireRoute struct {
 	in                     *inputPlan
 	out                    *outPlan
 	unknown                bool // the route accepts body members the type does not have
+
+	// locs and free are what lacks reads, found on the first InvalidAt a handler returns.
+	locsOnce sync.Once
+	locs     map[string]struct{} // every location of the Input, lower-cased, a list element as name[]
+	free     []string            // lower-cased prefixes under which any location is accepted
 }
 
 // WriteWireTable writes, route by route in registration order, every name a client sees: the
@@ -277,3 +284,107 @@ func descend(tw *tabwriter.Writer, section, goPath, wirePath string, t reflect.T
 
 // typeText is a type as a reader of the table knows it.
 func typeText(t reflect.Type) string { return t.String() }
+
+// lacks reports whether loc, an InvalidAt location, names nothing in the route's Input: its path,
+// query, header, cookie, Body or Form fields, read from the table WriteWireTable prints. A list
+// element (body.items[2].qty) is matched as body.items[].qty, a header or cookie name without
+// regard to case, and what lies under a map, an XML body or a Provider's section is accepted, since
+// the table does not name it. Found on the first call and kept; it runs on the error path only.
+func (r *wireRoute) lacks(a *App, loc string) bool {
+	r.locsOnce.Do(func() { r.collectLocations(a) })
+	if r.locs == nil {
+		return false
+	}
+	l := normalizeLocation(loc)
+	for {
+		if _, ok := r.locs[l]; ok {
+			return false
+		}
+		for _, f := range r.free {
+			if l == f || strings.HasPrefix(l, f) && (l[len(f)] == '.' || l[len(f)] == '[') {
+				return false
+			}
+		}
+		if !strings.HasSuffix(l, "[]") {
+			return true
+		}
+		l = strings.TrimSuffix(l, "[]")
+	}
+}
+
+// normalizeLocation lower-cases loc and turns each list index into [].
+func normalizeLocation(loc string) string {
+	var b strings.Builder
+	for i := 0; i < len(loc); i++ {
+		c := loc[i]
+		if c == '[' {
+			j := i + 1
+			for j < len(loc) && loc[j] >= '0' && loc[j] <= '9' {
+				j++
+			}
+			if j > i+1 && j < len(loc) && loc[j] == ']' {
+				b.WriteString("[]")
+				i = j
+				continue
+			}
+		}
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+// collectLocations fills locs and free from the rows of the route's Input. A failure to describe
+// the Input leaves locs nil, which accepts everything: the check never refuses a location on a
+// table it could not read.
+func (r *wireRoute) collectLocations(a *App) {
+	var buf bytes.Buffer
+	tw := tabwriter.NewWriter(&buf, 0, 8, 1, '\t', 0)
+	opts := jsoncodec.Options{Names: a.naming, Formats: a.formats, MaxDepth: a.limits.MaxDepth}
+	if err := r.rows(tw, opts); err != nil {
+		return
+	}
+	if err := tw.Flush(); err != nil {
+		return
+	}
+	locs := map[string]struct{}{}
+	var free []string
+	if len(r.in.provs) > 0 {
+		// A Provider reads its own header, cookie or query keys, which the table does not list.
+		free = append(free, "query", "header", "cookie")
+	}
+	for line := range strings.SplitSeq(buf.String(), "\n") {
+		var cols []string
+		for c := range strings.SplitSeq(line, "\t") {
+			if c = strings.TrimSpace(c); c != "" {
+				cols = append(cols, c)
+			}
+		}
+		if len(cols) < 3 || strings.HasPrefix(cols[0], "response") {
+			continue
+		}
+		section, wire := cols[0], cols[2]
+		locs[section] = struct{}{}
+		switch {
+		case wire == "(a map)" || strings.HasPrefix(wire, "(XML"):
+			free = append(free, section)
+		case strings.HasPrefix(wire, "("):
+		default:
+			full := section + "." + wire
+			if strings.HasPrefix(wire, "[") {
+				full = section + wire
+			}
+			full = strings.ToLower(full)
+			locs[full] = struct{}{}
+			if i := strings.Index(full, "{}"); i >= 0 {
+				free = append(free, full[:i])
+			}
+			if strings.HasPrefix(cols[len(cols)-1], "(recursive") {
+				free = append(free, full)
+			}
+		}
+	}
+	r.free, r.locs = free, locs
+}

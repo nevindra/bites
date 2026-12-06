@@ -248,6 +248,7 @@ func files(o options) []file {
 		{from: "notes.go.tmpl", to: "notes.go"},
 		{from: "notes_test.go.tmpl", to: "notes_test.go"},
 		{from: "descriptions_test.go.tmpl", to: "descriptions_test.go"},
+		{from: "source_rules_test.go.tmpl", to: "source_rules_test.go"},
 		{from: "auth.go.tmpl", to: "auth.go", auth: true},
 		{from: "auth_test.go.tmpl", to: "auth_test.go", auth: true},
 		{from: "tokens.go.tmpl", to: "tokens.go", auth: true},

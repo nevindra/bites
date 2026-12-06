@@ -185,6 +185,7 @@ func (a *App) shutdown(ctx context.Context) error {
 	errs := []error{a.beforeShutdown(ctx)}
 	if srv != nil {
 		if a.health.delay > 0 {
+			srv.RetireConnections()
 			a.waitDelay(ctx)
 		}
 		a.drains.drain() // the requests still waiting for a slot are sent away to retry elsewhere, after the delay that serves them

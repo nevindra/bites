@@ -37,6 +37,8 @@ func (d *Docs) Create(ctx context.Context, in CreateDoc) (bites.Created[Doc], er
 }
 ```
 
+A handler may return `*Doc`. `return nil, nil` is a logged **500**, not a 200 `null`: return a value, or an error such as `bites.NotFound(...)`. A `bitetest` test fails on it unless it calls `ExpectMistake`.
+
 ## Answering 201 with a Location
 
 [`Created`](../reference/responses.md#created) is a 201 with a JSON body and the `Location` of what was made. Build the `Location` with [`Route.URL`](../reference/app.md#routeurl) from the typed Route of the record. The URL comes from the route that serves the record, never from a string put together by hand, so it cannot drift from the pattern.

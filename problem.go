@@ -25,13 +25,15 @@ const maxErrors = 20
 //
 //	return User{}, fmt.Errorf("load user: %w", bites.NotFound("no user with id %d", id))
 //
-// The outer text ("load user") never reaches the client; only Message does. Any other error is a
+// The outer text ("load user") never reaches the client; only Message does, except for a 500, whose
+// Message goes to the log alone. A 5xx is logged at Error with the whole chain. Any other error is a
 // 500 with no message. The framework maps no driver's errors: turning pgx.ErrNoRows into a 404
 // is a line of the application's, in a handler or in Options.ErrorMapper.
 type StatusError struct {
 	// Status is the HTTP status of the answer, from 400 to 599; any other is a 500, logged.
 	Status int
-	// Message is the detail of the answer, and the only text of the error the client sees.
+	// Message is the detail of the answer, and the only text of the error the client sees; a 500's
+	// goes to the log alone, and the client reads its title.
 	Message string
 	code    string // WithCode: the machine-readable code, written as the problem's "code" member
 	typed   any    // WithMembers: a struct whose fields are members, written by the response codec
@@ -263,8 +265,10 @@ func UnsupportedMediaType(format string, args ...any) *StatusError {
 	return NewError(415, format, args...)
 }
 
-// InternalServerError is a 500 whose message the client reads, as written. An error that is not a
-// StatusError is a 500 with no message, which is almost always what you want.
+// InternalServerError is a 500 that carries a message for the log: the client reads only the
+// title, "Internal Server Error", and the message goes to the error log with the whole chain, so
+// a message built from an error (a table, a host) never reaches the client. An error that is not
+// a StatusError is the same 500, so use this when a 500 needs its own words in the log.
 func InternalServerError(format string, args ...any) *StatusError {
 	return NewError(500, format, args...)
 }

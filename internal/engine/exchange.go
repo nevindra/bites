@@ -125,6 +125,7 @@ func (ex *Exchange) begin(headLen int) {
 	}
 	ex.c.sc.resp.reset()
 	ex.c.sc.resp.lateName, ex.c.sc.resp.late, ex.c.sc.resp.lateSent = "", "", nil
+	ex.c.sc.resp.private = false
 	ex.c.sc.resp.fault = ex.c.sc.resp.fault[:0]
 }
 
@@ -153,13 +154,23 @@ func (ex *Exchange) SetLateCookie(name, value string, sent func(bool)) {
 	r.lateName, r.late, r.lateSent = name, value, sent
 }
 
+// MarkPrivate says this request's answer is personal: it was made for a credential the request
+// carried (a session, a cookie a Provider reads, a token), so a cache must not keep it. The head
+// then gets Cache-Control: private, no-store unless the answer already has a Cache-Control of its
+// own. It costs one store, and a request that never calls it pays nothing.
+func (ex *Exchange) MarkPrivate() { ex.c.sc.resp.private = true }
+
 // appendLate adds the late Set-Cookie line to head when SetLateCookie's conditions hold, and tells
-// the sent function of SetLateCookie whether it did.
+// the sent function of SetLateCookie whether it did. An answer that carries a late cookie, or that
+// MarkPrivate marked, also gets Cache-Control: private, no-store when it has no Cache-Control.
 func (r *Response) appendLate(head []byte) []byte {
 	ok := r.lateName != "" && r.status < 400 && !setsCookie(head, r.lateName)
 	if f := r.lateSent; f != nil {
 		r.lateSent = nil
 		f(ok)
+	}
+	if (ok || r.private) && r.status >= 200 && !hasHeader(head, "cache-control:") {
+		head = append(head, "Cache-Control: private, no-store\r\n"...)
 	}
 	if !ok {
 		return head
@@ -167,6 +178,22 @@ func (r *Response) appendLate(head []byte) []byte {
 	head = append(head, "Set-Cookie: "...)
 	head = appendClean(head, r.late)
 	return append(head, '\r', '\n')
+}
+
+// hasHeader reports whether head has a header line whose name and colon are key (lower case).
+func hasHeader(head []byte, key string) bool {
+	for len(head) > 0 {
+		i := bytes.IndexByte(head, '\n')
+		if i < 0 {
+			break
+		}
+		line := head[:i]
+		head = head[i+1:]
+		if len(line) >= len(key) && strings.EqualFold(string(line[:len(key)]), key) {
+			return true
+		}
+	}
+	return false
 }
 
 // setsCookie reports whether head has a Set-Cookie line for the cookie called name.
@@ -443,6 +470,10 @@ type Response struct {
 	// itself. Kept across Respond, which a later step calls, and cleared when a request begins.
 	lateName, late string
 	lateSent       func(bool) // told whether the late cookie went into the head; nil for none
+
+	// private is set by MarkPrivate: the answer is personal and gets Cache-Control: private,
+	// no-store when the handler set none. Cleared when a request begins.
+	private bool
 
 	// fault is the header lines AddFaultHeader recorded, added to the 500 the engine writes
 	// after a panic. Kept across Respond and reset, and emptied when a request begins; its buffer

@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hkdf"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
@@ -81,6 +83,15 @@ type SessionOptions struct {
 	// and the request goes on with the session it loaded.
 	RefreshAfter time.Duration
 
+	// MaxLifetime is the longest a session lives from the Set that made it, however much it slides
+	// (RefreshAfter): the sign-in time is sealed in the cookie and a slide never moves it, so a
+	// cookie that is stolen and kept in use still ends. It is read only when RefreshAfter is set;
+	// zero then means 30 days, or MaxAge when that is longer. It must be at least MaxAge, and is
+	// refused without RefreshAfter, because a session that does not slide already ends MaxAge after
+	// its Set. A Set starts the lifetime again, so Set on sign-in and not on every request. A
+	// session sealed before MaxLifetime was lowered is judged by the value in force now.
+	MaxLifetime time.Duration
+
 	// Sockets is what closes the WebSockets of an owner when Sessions.RevokeOwner ends the owner's
 	// sessions (ADR 0056): a *realtime.SocketOwners, the one the routes Add their sockets to, so
 	// "sign out everywhere" and a disabled User end the sockets a session opened, which are
@@ -149,7 +160,7 @@ type OwnerSessionStore interface {
 //	carts := bites.NewSessions[Cart](app, bites.SessionOptions{Keys: keys})
 type Sessions[T any] struct {
 	a      *App
-	aeads  []cipher.AEAD
+	keys   []*sessionKey // SessionOptions.Keys, the first seals
 	name   string
 	maxAge time.Duration
 	cookie SetCookie // the attributes every cookie it sets has
@@ -160,6 +171,7 @@ type Sessions[T any] struct {
 	socks  SocketCloser      // SessionOptions.Sockets, closed by RevokeOwner; nil for none
 	owner  func(T) string    // T's SessionOwner, nil when T states none
 	slide  time.Duration     // SessionOptions.RefreshAfter; zero for none
+	life   time.Duration     // SessionOptions.MaxLifetime in force; zero when the session does not slide
 	label  string            // "NewSessions[Login]", the verb of every refusal, log line and 500 of these sessions
 	noSess error             // the 401 of a request whose session holds no T, made once
 }
@@ -184,14 +196,19 @@ type Session[T any] struct {
 // both point to.
 type sessionState[T any] struct {
 	s     *Sessions[T]
-	val   T      // the value Get answers: the loaded one, or the one Set or Clear left
-	id    string // the store's id, when the session came from a store
-	found bool   // the request came with a session
-	has   bool   // the session holds a value now (found, or Set since)
+	val   T         // the value Get answers: the loaded one, or the one Set or Clear left
+	id    string    // the store's id, when the session came from a store
+	since time.Time // when the session was made by a Set, as its cookie says; zero for a new one
+	found bool      // the request came with a session
+	has   bool      // the session holds a value now (found, or Set since)
 
 	mu   sync.Mutex
 	op   sessionOp
 	done bool // the framework's step after the handler has run
+	// revokedOwn is set when RevokeOthers ran after a Set: it ended every row of the owner, this
+	// request's old id among them, on purpose, so a Set that finds that id gone is not a Set after a
+	// sign-out.
+	revokedOwn bool
 }
 
 // sessionOp is the change a handler asked for.
@@ -309,14 +326,62 @@ func (s Session[T]) StoreID() string {
 // answers for the session as the handler has left it.
 func (s Session[T]) IsNew() bool { return s.st == nil || !s.st.found }
 
-// sealed plaintext: a mode byte, the issue time in Unix seconds, then the JSON of T or the store id.
+// sealed plaintext: a mode byte, the issue time in Unix seconds (moved by every slide), the time
+// of the Set that made the session (never moved by a slide), then the JSON of T or the store id.
+// The cookie value is the epoch of its key, the nonce and the AES-GCM output (sessionKey).
 const (
 	modeCookie byte = 'c'
 	modeStore  byte = 's'
-	sealHead        = 1 + 8
+	sealHead        = 1 + 8 + 8
 	nonceLen        = 12
+	epochLen        = 4
 	storeIDLen      = 16
 )
+
+// keyEpoch is how long one derived key seals: an hour. A key is derived for each cookie name and
+// hour from a Key with HKDF-SHA256, so a seal never shares its AES key with one made in another
+// hour, and the 2^32 random-nonce seals NIST allows a key (SP 800-38D) are a million a second, not
+// a thousand (ADR 0056). Opening reads the epoch from the cookie, derives the key once and keeps
+// it, for the epochs a cookie that has not expired can have.
+const keyEpoch = time.Hour
+
+// sessionKey is one SessionOptions key and the AEADs derived from it, one for each hour.
+type sessionKey struct {
+	raw Key
+	mu  sync.RWMutex
+	by  map[uint32]cipher.AEAD
+}
+
+// aead is the AES-256-GCM for epoch under this key and cookie name, derived on first use. lo is
+// the oldest epoch still wanted: older ones are dropped, which bounds the map by the MaxAge.
+func (k *sessionKey) aead(name string, epoch, lo uint32) cipher.AEAD {
+	k.mu.RLock()
+	g := k.by[epoch]
+	k.mu.RUnlock()
+	if g != nil {
+		return g
+	}
+	var info [epochLen]byte
+	binary.BigEndian.PutUint32(info[:], epoch)
+	okm, err := hkdf.Key(sha256.New, k.raw[:], nil, "bites/session/v1\x00"+name+"\x00"+string(info[:]), 32)
+	if err != nil {
+		panic(err) // unreachable: 32 bytes are far under what HKDF-SHA256 gives
+	}
+	b, _ := aes.NewCipher(okm)
+	g, _ = cipher.NewGCM(b)
+	k.mu.Lock()
+	if k.by == nil {
+		k.by = map[uint32]cipher.AEAD{}
+	}
+	for e := range k.by {
+		if e < lo {
+			delete(k.by, e)
+		}
+	}
+	k.by[epoch] = g
+	k.mu.Unlock()
+	return g
+}
 
 // NewSessions makes the sessions of type T for app, and registers the two Providers a handler
 // reads them through: one of Session[T], which a handler asks for to Get, Set or Clear the
@@ -374,9 +439,7 @@ func NewSessions[T any](app *App, o SessionOptions) *Sessions[T] {
 				refuseMiddleware(fn, "Keys[%d] is the same key as Keys[%d]", i, j)
 			}
 		}
-		b, _ := aes.NewCipher(k[:])
-		g, _ := cipher.NewGCM(b)
-		s.aeads = append(s.aeads, g)
+		s.keys = append(s.keys, &sessionKey{raw: k})
 	}
 	path := o.Path
 	if path == "" {
@@ -415,6 +478,19 @@ func NewSessions[T any](app *App, o SessionOptions) *Sessions[T] {
 		refuseMiddleware(fn, "RefreshAfter is %v, but it must be under MaxAge (%v) and not negative, or a session would expire before it is refreshed: give MaxAge/2, or zero for a session that does not slide", o.RefreshAfter, s.maxAge)
 	}
 	s.slide = o.RefreshAfter
+	switch {
+	case o.MaxLifetime < 0 || o.MaxLifetime%time.Second != 0:
+		refuseMiddleware(fn, "MaxLifetime is %v, which is not a whole number of seconds: give zero for the default, or whole seconds", o.MaxLifetime)
+	case o.MaxLifetime > 0 && o.RefreshAfter == 0:
+		refuseMiddleware(fn, "MaxLifetime is set but RefreshAfter is not, and a session that does not slide already ends MaxAge (%v) after its Set: give RefreshAfter, or drop MaxLifetime", s.maxAge)
+	case o.MaxLifetime > 0 && o.MaxLifetime < s.maxAge:
+		refuseMiddleware(fn, "MaxLifetime is %v, under MaxAge (%v), so the absolute end would come before the sliding one: give at least MaxAge, or zero for the default", o.MaxLifetime, s.maxAge)
+	case o.RefreshAfter > 0:
+		s.life = max(o.MaxLifetime, 0)
+		if s.life == 0 {
+			s.life = max(30*24*time.Hour, s.maxAge)
+		}
+	}
 	var zero T
 	if _, err := jsonv2.Marshal(zero); err != nil {
 		refuseMiddleware(fn, "the session's type %s cannot be encoded as JSON, so it cannot be kept in a cookie or a store: give a type of plain fields", typeLabel(t))
@@ -556,6 +632,9 @@ func (s *Sessions[T]) load(ctx context.Context, req Request) (Session[T], error)
 				return Session[T]{}, &StatusError{Status: 500, Message: s.label + ": the session store failed to load the session; the cause is in the server log"}
 			}
 			if found {
+				if req.live() && req.run.ex != nil {
+					req.run.ex.MarkPrivate() // the answer is made for a session: no cache keeps it
+				}
 				if s.slide > 0 && now.Sub(sealedAt(plain)) >= s.slide {
 					s.refresh(ctx, req, st)
 				}
@@ -595,16 +674,20 @@ func (s *Sessions[T]) refresh(ctx context.Context, req Request, st *sessionState
 	var err error
 	now := s.a.clk.Now()
 	if s.store == nil {
-		c, _, _, err = s.save(ctx, now, "", st.val, false)
+		c, _, _, err = s.save(ctx, now, "", st.val, false, st.since)
 	} else {
 		var found bool
-		if found, err = s.store.Touch(ctx, st.id, now.Add(s.maxAge)); err == nil && !found {
+		expires := now.Add(s.maxAge)
+		if end := st.since.Add(s.life); s.life > 0 && expires.After(end) {
+			expires = end // the row does not outlive the session's MaxLifetime
+		}
+		if found, err = s.store.Touch(ctx, st.id, expires); err == nil && !found {
 			log.Info("bites: a session ended before it could be refreshed, so its cookie is not extended", "cookie", s.name)
 			return
 		}
 		if err == nil {
 			raw, _ := base64.RawURLEncoding.DecodeString(st.id)
-			c, err = s.cookieFor(sealPlain(modeStore, now, raw))
+			c, err = s.cookieFor(sealPlain(modeStore, now, st.since, raw), now)
 		}
 	}
 	if err == nil {
@@ -620,6 +703,7 @@ func (s *Sessions[T]) refresh(ctx context.Context, req Request, st *sessionState
 // fill sets st from an opened cookie, and says whether it holds a session.
 func (s *Sessions[T]) fill(ctx context.Context, st *sessionState[T], plain []byte) (bool, error) {
 	mode, body := plain[0], plain[sealHead:]
+	st.since = time.Unix(int64(binary.BigEndian.Uint64(plain[9:sealHead])), 0)
 	switch {
 	case mode == modeCookie && s.store == nil:
 		if jsonv2.Unmarshal(body, &st.val) != nil {
@@ -664,13 +748,30 @@ func (s *Sessions[T]) after(ctx context.Context, slot unsafe.Pointer) (string, f
 	}
 	switch st.op {
 	case opSet:
-		c, id, old, err := s.save(ctx, s.a.clk.Now(), st.id, st.val, true)
+		c, id, old, err := s.save(ctx, s.a.clk.Now(), st.id, st.val, true, time.Time{})
 		if err != nil {
 			return "", nil, err
 		}
 		text, err := cookieText(&c)
 		if err != nil || s.store == nil {
 			return text, nil, err
+		}
+		if old != "" && !st.revokedOwn {
+			// The new row is in. If the id the request loaded is gone, the session was ended since
+			// (RevokeOwner, a Clear or a Set elsewhere), and saving the Set would bring it back:
+			// look after the insert, so an end that came before it is seen here and one that comes
+			// after it deletes the new row too (DeleteOwner takes every row of the owner).
+			_, found, lerr := s.store.Load(ctx, old)
+			if lerr == nil && found {
+				return text, s.settle(ctx, id, old), nil
+			}
+			if derr := s.store.Delete(context.WithoutCancel(ctx), id); derr != nil {
+				s.a.log.Error("bites: "+s.label+": the row of a Set that was not kept could not be deleted; it is never opened and expires", "cookie", s.name, "err", derr)
+			}
+			if lerr != nil {
+				return "", nil, lerr
+			}
+			return "", nil, &StatusError{Status: 401, Message: s.label + ": the session ended while this request ran (it was signed out or revoked), so the Set was not kept: sign in again"}
 		}
 		return text, s.settle(ctx, id, old), nil
 	case opClear:
@@ -751,6 +852,9 @@ func (s Session[T]) RevokeOthers(ctx context.Context) (int, error) {
 		return 0, errors.New("bites: RevokeOthers on a session this request has Cleared, which leaves nothing to keep: call RevokeOthers before Clear, or end every session of the owner with Sessions.RevokeOwner")
 	case op == opSet:
 		keep = "" // the session Set saves is made after the handler returns, under an id no one holds yet
+		st.mu.Lock()
+		st.revokedOwn = true
+		st.mu.Unlock()
 	case id == "":
 		return 0, errors.New("bites: RevokeOthers on a new session, which is not in the store, so it has nothing to keep: Set the session first, or end every session of the owner with Sessions.RevokeOwner")
 	}
@@ -771,7 +875,10 @@ func (s Session[T]) RevokeOthers(ctx context.Context) (int, error) {
 // save seals v into the session's cookie at now, and with a Store keeps it there under id, or
 // under a new id when id is empty or renew is true. It returns the id kept and, when renew made a
 // new one, the old id, which the caller deletes (Sessions.settle).
-func (ss *Sessions[T]) save(ctx context.Context, now time.Time, id string, v T, renew bool) (SetCookie, string, string, error) {
+func (ss *Sessions[T]) save(ctx context.Context, now time.Time, id string, v T, renew bool, since time.Time) (SetCookie, string, string, error) {
+	if since.IsZero() {
+		since = now // a Set starts the session's lifetime
+	}
 	data, err := jsonv2.Marshal(v)
 	if err != nil {
 		return SetCookie{}, "", "", fmt.Errorf("bites: the session value cannot be encoded: %w", err)
@@ -779,7 +886,7 @@ func (ss *Sessions[T]) save(ctx context.Context, now time.Time, id string, v T, 
 	expires := now.Add(ss.maxAge)
 	var plain []byte
 	if ss.store == nil {
-		plain = sealPlain(modeCookie, now, data)
+		plain = sealPlain(modeCookie, now, since, data)
 	} else {
 		// The new row is saved here and the old id is returned, not deleted: the caller deletes it
 		// once the answer carries the new cookie (Sessions.settle), so an answer that loses the
@@ -802,18 +909,18 @@ func (ss *Sessions[T]) save(ctx context.Context, now time.Time, id string, v T, 
 		if err != nil {
 			return SetCookie{}, "", "", err
 		}
-		plain = sealPlain(modeStore, now, raw)
-		c, err := ss.cookieFor(plain)
+		plain = sealPlain(modeStore, now, since, raw)
+		c, err := ss.cookieFor(plain, now)
 		return c, id, old, err
 	}
-	c, err := ss.cookieFor(plain)
+	c, err := ss.cookieFor(plain, now)
 	return c, "", "", err
 }
 
 // cookieFor seals plain into the session cookie, refusing one over what a browser keeps.
-func (ss *Sessions[T]) cookieFor(plain []byte) (SetCookie, error) {
+func (ss *Sessions[T]) cookieFor(plain []byte, now time.Time) (SetCookie, error) {
 	c := ss.cookie
-	c.Value = ss.seal(plain)
+	c.Value = ss.seal(plain, now)
 	c.MaxAge = ss.maxAge
 	if n := ss.attrs + len(c.Value); n > maxCookieLen {
 		return SetCookie{}, fmt.Errorf("bites: the session cookie %s would be %d bytes, over the %d a browser keeps: keep less in the session, or give SessionOptions a Store", ss.name, n, maxCookieLen)
@@ -821,26 +928,44 @@ func (ss *Sessions[T]) cookieFor(plain []byte) (SetCookie, error) {
 	return c, nil
 }
 
-func sealPlain(mode byte, issued time.Time, body []byte) []byte {
+func sealPlain(mode byte, issued, since time.Time, body []byte) []byte {
 	p := make([]byte, sealHead, sealHead+len(body))
 	p[0] = mode
 	binary.BigEndian.PutUint64(p[1:], uint64(issued.Unix()))
+	binary.BigEndian.PutUint64(p[9:], uint64(since.Unix()))
 	return append(p, body...)
 }
 
-// seal encrypts plain with the first key, a fresh random nonce and the cookie's name as the
-// additional data, so a value sealed for another cookie never opens as this one.
-func (s *Sessions[T]) seal(plain []byte) string {
-	g := s.aeads[0]
-	out := make([]byte, nonceLen, nonceLen+len(plain)+g.Overhead())
-	rand.Read(out)
-	out = g.Seal(out, out[:nonceLen], plain, s.aad)
+// epochOf is the hour of t that names the key a cookie sealed then uses.
+func epochOf(t time.Time) uint32 {
+	return uint32(max(t.Unix(), 0) / int64(keyEpoch/time.Second))
+}
+
+// oldestEpoch is the first epoch a cookie that has not expired at now can have, an hour earlier
+// to allow for clocks of instances that differ.
+func (s *Sessions[T]) oldestEpoch(now time.Time) uint32 {
+	return epochOf(now.Add(-s.maxAge - keyEpoch))
+}
+
+// seal encrypts plain with the first key derived for now's hour, a random nonce and the cookie's
+// name as the additional data, so a value sealed for another cookie never opens as this one. The
+// value is the epoch, the nonce and the ciphertext; the epoch is not authenticated on its own,
+// because a changed one derives another key and nothing opens.
+func (s *Sessions[T]) seal(plain []byte, now time.Time) string {
+	epoch := epochOf(now)
+	g := s.keys[0].aead(s.name, epoch, s.oldestEpoch(now))
+	out := make([]byte, epochLen+nonceLen, epochLen+nonceLen+len(plain)+g.Overhead())
+	binary.BigEndian.PutUint32(out, epoch)
+	rand.Read(out[epochLen:])
+	out = g.Seal(out, out[epochLen:epochLen+nonceLen], plain, s.aad)
 	return base64.RawURLEncoding.EncodeToString(out)
 }
 
-// open decodes and opens a cookie value with each key in turn and checks its expiry. The value
-// is decoded into buf when it fits there, and the plaintext it returns is a slice of it: it is
-// valid until buf is used again. A value longer than a cookie can be is not looked at.
+// open decodes and opens a cookie value with each key in turn and checks its expiry and its
+// lifetime. The value is decoded into buf when it fits there, and the plaintext it returns is a
+// slice of it: it is valid until buf is used again. A value longer than a cookie can be is not
+// looked at, and neither is one whose epoch no unexpired cookie can have, so a client cannot make
+// the app derive a key for an hour it picks.
 func (s *Sessions[T]) open(value string, now time.Time, buf []byte) ([]byte, bool) {
 	if len(value) > maxCookieLen {
 		return nil, false
@@ -852,23 +977,34 @@ func (s *Sessions[T]) open(value string, now time.Time, buf []byte) ([]byte, boo
 	}
 	n, err := base64.RawURLEncoding.Decode(raw, unsafe.Slice(unsafe.StringData(value), len(value)))
 	raw = raw[:n]
-	if err != nil || len(raw) < nonceLen+sealHead {
+	if err != nil || len(raw) < epochLen+nonceLen+sealHead {
 		return nil, false
 	}
-	for i, g := range s.aeads {
+	epoch := binary.BigEndian.Uint32(raw)
+	lo := s.oldestEpoch(now)
+	if epoch < lo || epoch > epochOf(now)+1 {
+		return nil, false
+	}
+	body := raw[epochLen:]
+	for i, k := range s.keys {
+		g := k.aead(s.name, epoch, lo)
 		// The last key opens in place; an earlier one into a buffer of its own, because a failed
 		// Open may overwrite its destination and the next key needs the ciphertext whole.
 		var dst []byte
-		if i == len(s.aeads)-1 {
-			dst = raw[nonceLen:nonceLen]
+		if i == len(s.keys)-1 {
+			dst = body[nonceLen:nonceLen]
 		}
-		plain, err := g.Open(dst, raw[:nonceLen], raw[nonceLen:], s.aad)
+		plain, err := g.Open(dst, body[:nonceLen], body[nonceLen:], s.aad)
 		if err != nil {
 			continue
 		}
 		// The issue time is sealed, and the MaxAge in force now is added to it, so a MaxAge
-		// shortened in a deploy applies to the cookies already out.
+		// shortened in a deploy applies to the cookies already out. The start of the session
+		// bounds a session that slides in the same way.
 		if len(plain) < sealHead || int64(binary.BigEndian.Uint64(plain[1:]))+int64(s.maxAge/time.Second) <= now.Unix() {
+			return nil, false
+		}
+		if s.life > 0 && int64(binary.BigEndian.Uint64(plain[9:]))+int64(s.life/time.Second) <= now.Unix() {
 			return nil, false
 		}
 		return plain, true
@@ -920,6 +1056,6 @@ func (s *Sessions[T]) issue(a *App, v any) (SetCookie, error) {
 		return SetCookie{}, fmt.Errorf("bites: the session value is a %T, and these Sessions keep a %T", v, zero)
 	}
 	ctx := context.WithValue(context.Background(), serviceAppKey{}, &a.info)
-	c, _, _, err := s.save(ctx, a.clk.Now(), "", t, false)
+	c, _, _, err := s.save(ctx, a.clk.Now(), "", t, false, time.Time{})
 	return c, err
 }

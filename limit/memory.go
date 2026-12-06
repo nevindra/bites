@@ -60,6 +60,14 @@ func (b *memoryBuckets) take(key []byte, now time.Time, burst int, interval time
 	return Decision{Allowed: true, Remaining: int((limit - (next - t)) / int64(interval)), Reset: time.Duration(next - t)}
 }
 
+// reset drops key, which is the same as a full bucket: a key whose time has passed carries nothing.
+func (b *memoryBuckets) reset(key []byte) {
+	sh := &b.shards[maphash.Bytes(b.seed, key)%memShards]
+	sh.mu.Lock()
+	delete(sh.m, string(key))
+	sh.mu.Unlock()
+}
+
 // evict makes room in a full shard. It drops every key whose bucket is full again, which loses
 // nothing; when that frees less than an eighth of the shard (a client rotating keys faster than
 // they refill), it also drops keys in the map's own random order until an eighth is free. A sweep

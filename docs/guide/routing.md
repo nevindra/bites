@@ -77,7 +77,7 @@ A decoded `..` is only text. Code that turns a parameter into a file path should
 
 The more specific pattern wins, as in `ServeMux`. A literal segment beats a wildcard, so `/users/me` beats `/users/{id}` for the path `/users/me`.
 
-Two patterns that match exactly the same requests are a conflict. A conflict panics naming both patterns and where each was registered:
+Two patterns that match exactly the same requests are a conflict. `app.Check` refuses a conflict, naming both patterns and where each was registered:
 
 ```text
 pattern "GET /a/{y}" (registered at main.go:18) conflicts with pattern "GET /a/{x}" (registered at main.go:17): they match the same requests

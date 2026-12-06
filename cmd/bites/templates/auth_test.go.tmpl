@@ -25,24 +25,32 @@ func startAuth(t *testing.T) (*bitetest.Client, *outbox, *bitetest.Clock) {
 }
 
 // signUp makes the account of email with password and answers the client signed in to it, which keeps the session cookie.
+// A sign-up signs no one in, so it signs in next.
 func signUp(t *testing.T, srv *bitetest.Client, email, password string) *bitetest.Client {
 	t.Helper()
 	b := srv.Fresh()
-	if r := b.Post("/auth/sign-up", Credentials{Email: auth.Email(email), Password: password}); r.Status != 201 {
+	if r := b.Post("/auth/sign-up", Credentials{Email: auth.Email(email), Password: password}); r.Status != 202 {
 		t.Fatalf("sign-up: %d %s", r.Status, r.Text())
+	}
+	if r := b.Post("/auth/sign-in", Credentials{Email: auth.Email(email), Password: password}); r.Status != 200 {
+		t.Fatalf("sign-in after sign-up: %d %s", r.Status, r.Text())
 	}
 	return b
 }
 
-func TestSigningUpSignsInAndMeAnswersTheUser(t *testing.T) {
+func TestSigningUpSignsNoOneInAndSigningInAfterwardsMakesMeAnswerTheUser(t *testing.T) {
 	t.Parallel()
 	srv, _, _ := startAuth(t)
-	b := signUp(t, srv, adaEmail, "a long password")
+	fresh := srv.Fresh()
+	if r := fresh.Post("/auth/sign-up", Credentials{Email: auth.Email(adaEmail), Password: "a long password"}); r.Status != 202 || hasSession(fresh) {
+		t.Fatalf("sign-up: %d %s, signed in %v", r.Status, r.Text(), hasSession(fresh))
+	}
+	b := signUp(t, srv, "grace@example.com", "a long password")
 	if !hasSession(b) {
-		t.Fatal("sign-up set no session cookie")
+		t.Fatal("sign-in after sign-up set no session cookie")
 	}
 	r := b.Get("/auth/me")
-	if got := bitetest.JSON[User](r); r.Status != 200 || got.Email != adaEmail {
+	if got := bitetest.JSON[User](r); r.Status != 200 || got.Email != "grace@example.com" {
 		t.Fatalf("me: %d %s", r.Status, r.Text())
 	}
 	if strings.Contains(r.Text(), "argon2") {
@@ -66,14 +74,15 @@ func TestAClientActingAsAUserReachesMeWithNoSignIn(t *testing.T) {
 	}
 }
 
-func TestAnEmailThatHasAnAccountIsA409NamingTheConstraintWhateverItsCase(t *testing.T) {
+func TestAnEmailThatHasAnAccountGetsTheSame202AsANewOneWhateverItsCaseAndTheOwnerIsSentAResetLink(t *testing.T) {
 	t.Parallel()
-	srv, _, _ := startAuth(t)
-	signUp(t, srv, adaEmail, "a long password")
-	r := srv.Fresh().Post("/auth/sign-up", Credentials{Email: auth.Email(strings.ToUpper(adaEmail)), Password: "another password"})
-	if r.Status != 409 || !strings.Contains(r.Text(), "users_email_key") {
-		t.Fatalf("%d %s", r.Status, r.Text())
+	srv, box, _ := startAuth(t)
+	first := srv.Fresh().Post("/auth/sign-up", Credentials{Email: auth.Email(adaEmail), Password: "a long password"})
+	again := srv.Fresh().Post("/auth/sign-up", Credentials{Email: auth.Email(strings.ToUpper(adaEmail)), Password: "another password"})
+	if first.Status != 202 || again.Status != 202 || first.Text() != again.Text() {
+		t.Fatalf("a new email: %d %s\nan email with an account: %d %s", first.Status, first.Text(), again.Status, again.Text())
 	}
+	box.last(t, adaEmail) // the owner is told, by a reset link, that someone asked to sign up with the address
 }
 
 func TestSigningInWithTheRightPasswordStartsASession(t *testing.T) {
@@ -246,13 +255,28 @@ func TestSigningUpQueuesAVerificationLinkAndTheUserIsNotVerifiedYet(t *testing.T
 	}
 }
 
-func TestAnEmailThatHasAnAccountQueuesNoVerificationLinkForTheRefusedSignUp(t *testing.T) {
+func TestAnEmailThatHasAnAccountQueuesNoSecondVerificationLinkForTheSignUpThatChangedNothing(t *testing.T) {
 	t.Parallel()
 	srv, box, _ := startAuth(t)
 	signUp(t, srv, adaEmail, "a long password")
 	srv.Fresh().Post("/auth/sign-up", Credentials{Email: auth.Email(adaEmail), Password: "another password"})
 	if n := box.verifications(t, adaEmail); n != 1 {
 		t.Fatalf("%d verification links for one account, want 1", n)
+	}
+}
+
+func TestSigningUpIsLimitedPerEmailWithA429ThatTellsNothingAboutTheAccount(t *testing.T) {
+	t.Parallel()
+	srv, _, _ := startAuth(t)
+	signUp(t, srv, adaEmail, "a long password")
+	b := srv.Fresh()
+	var last *bitetest.Response
+	for range 6 {
+		last = b.Post("/auth/sign-up", Credentials{Email: auth.Email(adaEmail), Password: "another password"})
+	}
+	fresh := srv.Fresh().Post("/auth/sign-up", Credentials{Email: auth.Email("nobody." + adaEmail), Password: "another password"})
+	if last.Status != 429 || fresh.Status != 202 {
+		t.Fatalf("the sixth sign-up for one email: %d %s; a new email: %d %s", last.Status, last.Text(), fresh.Status, fresh.Text())
 	}
 }
 

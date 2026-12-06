@@ -89,7 +89,7 @@ func placeOrder(ctx context.Context, in PlaceOrder) (bites.Created[Order], error
 A request that breaks three rules gets one 400 listing the three, each at its wire location (`header.X-Tenant`, `body.email`, `body.qty`). The handler never runs ([requests](./requests.md), [validation](./validation.md)).
 
 - A rule across fields is a `Validate` method on the Input.
-- A mistake only the handler can find, such as an email already taken, is `bites.Invalid(&in.Body.Email, "is taken")`. It is located the same way ([errors](./errors.md#reading-a-400)).
+- A mistake only the handler can find, such as an email already taken, is `bites.InvalidAt("body.email", "is taken")`, since a handler holds a copy of the Input. It is listed in the same 400 ([errors](./errors.md#reading-a-400)).
 - A form is a field named `Form` instead of `Body`. An upload is an `Upload` read part by part ([forms and uploads](./forms-and-uploads.md)).
 
 ## Returning JSON and a status

@@ -224,7 +224,7 @@ func follow(ctx context.Context, in Export) (bites.Stream, error) {
 			for n := 1; ; n++ {
 				select {
 				case <-ctx.Done():
-					if errors.Is(context.Cause(ctx), bites.ErrServerClosed) {
+					if errors.Is(bites.Cause(ctx), bites.ErrServerClosed) {
 						return nil // the server is going away
 					}
 					return ctx.Err()

@@ -775,7 +775,7 @@ func (a *App) answerError(ex *engine.Exchange, err error) {
 		return
 	}
 	if se := findStatus(err); se != nil {
-		a.statusAnswer(ex, se)
+		a.answerStatus(ex, err, se)
 		return
 	}
 	if se := a.mapError(err); se != nil {
@@ -784,16 +784,31 @@ func (a *App) answerError(ex *engine.Exchange, err error) {
 			problem(ex, 500, "")
 			return
 		}
-		if se.Status >= 500 {
-			// A mapped 4xx is the client's mistake and the mapper has said so; a mapped 5xx is ours,
-			// and the real reason must not be lost behind the mapper's message.
-			h := ex.Head()
-			a.log.Error("bites: handler error", "err", err, "status", se.Status, "method", string(h.Method), "path", string(h.Path))
-		}
-		a.statusAnswer(ex, se)
+		a.answerStatus(ex, err, se)
 		return
 	}
 	a.internalError(ex, err)
+}
+
+// answerStatus answers with the status error se that was found in err or mapped from it. A 4xx is
+// the client's mistake and the error says so, so it is not logged. A 5xx is ours, so it is logged
+// at Error with the whole chain err (the text the wrapping added included, which the client never
+// reads), the status, the method and the path (design review 2026-12-06 item 55). A 500 sends no
+// message, only its title: a plain error is a 500 with none, and InternalServerError's text, which
+// is often an error's, can name a table or a host, so it goes to the log alone (item 54). The
+// other 5xx statuses send their message as written: it is the client's to read ("try again in a
+// minute").
+func (a *App) answerStatus(ex *engine.Exchange, err error, se *StatusError) {
+	if se.Status >= 500 && se.Status <= 599 {
+		h := ex.Head()
+		a.log.Error("bites: handler error", "err", err, "status", se.Status, "method", string(h.Method), "path", string(h.Path))
+		if se.Status == 500 && se.Message != "" {
+			c := *se
+			c.Message = ""
+			se = &c
+		}
+	}
+	a.statusAnswer(ex, se)
 }
 
 // internalError is the 500 with no detail, and the log line that carries the real reason. When
@@ -803,7 +818,10 @@ func (a *App) answerError(ex *engine.Exchange, err error) {
 func (a *App) internalError(ex *engine.Exchange, err error) {
 	h := ex.Head()
 	var rf *refusal
-	if errors.As(err, &rf) {
+	var lost *invalidField
+	// An Invalid that was never located points into a copy of the Input (a handler, a Provider or a
+	// middleware called it), which is the code's mistake and not a failure of the request.
+	if errors.As(err, &rf) || errors.As(err, &lost) {
 		a.log.Error("bites: handler error", "err", err, "method", string(h.Method), "path", string(h.Path), "mistake", true)
 	} else {
 		a.log.Error("bites: handler error", "err", err, "method", string(h.Method), "path", string(h.Path))

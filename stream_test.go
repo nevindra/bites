@@ -306,7 +306,7 @@ func TestMiddlewareThatReplacesAStreamWithAFreshResponseOrChangesItsStatusIsObey
 				ran.Add(1)
 				return e.Send("x")
 			}}, nil
-		})
+		}, bites.AcceptUnknownQueryKeys())
 	})
 	if rp := get(t, s, "/s?deny"); rp.Status != 403 || ran.Load() != 0 {
 		t.Errorf("replaced: %d, function ran %d times", rp.Status, ran.Load())

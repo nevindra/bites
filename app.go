@@ -54,6 +54,16 @@ type Limits struct {
 	// closed.
 	HandshakeTimeout time.Duration
 
+	// HandlerTimeout is how long a typed route's handler may run, 30 s, for every route that
+	// states no Timeout of its own: the request's context is cancelled with
+	// context.DeadlineExceeded at the deadline, and a handler that returns an error or nothing
+	// after it is answered 503 (a success it returns is kept, as Timeout keeps it). A route that
+	// needs longer gives Timeout(d); one with a Body of BodyReader or Upload kind (the handler
+	// reads the body itself) gets HandlerTimeout plus its BodyTimeout. A Stream or Events is
+	// bounded only until it is returned. A WebSocket and the routes the app registers for
+	// itself are not under it. The start-up log marks it default or custom.
+	HandlerTimeout time.Duration
+
 	// MaxMessage is the most bytes of one WebSocket message, reassembled, 64 KiB; over it the
 	// socket is closed with 1009. The MaxMessage option sets it for a route or a group.
 	MaxMessage int
@@ -111,6 +121,7 @@ func (l Limits) check(where string) {
 	neg("MaxConns", l.MaxConns < 0, l.MaxConns, "number of connections", "90% of the file descriptor limit")
 	neg("MaxDepth", l.MaxDepth < 0, l.MaxDepth, "number of levels", "64")
 	neg("HandshakeTimeout", l.HandshakeTimeout < 0, l.HandshakeTimeout, "duration", "10 s")
+	neg("HandlerTimeout", l.HandlerTimeout < 0, l.HandlerTimeout, "duration", "30 s")
 	neg("MaxMessage", l.MaxMessage < 0, l.MaxMessage, "number of bytes", "64 KiB")
 	neg("MessageTimeout", l.MessageTimeout < 0, l.MessageTimeout, "duration", "30 s")
 	neg("ReassemblyBudget", l.ReassemblyBudget < 0, l.ReassemblyBudget, "number of bytes", "64 MiB")
@@ -162,6 +173,9 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.HandshakeTimeout <= 0 {
 		l.HandshakeTimeout = 10 * time.Second
+	}
+	if l.HandlerTimeout <= 0 {
+		l.HandlerTimeout = 30 * time.Second
 	}
 	if l.MaxFieldBytes <= 0 {
 		l.MaxFieldBytes = 64 << 10
@@ -265,21 +279,22 @@ type Options struct {
 	// TraceContext is how W3C trace context is read (ADR 0059). The zero value reads none.
 	TraceContext TraceContext
 
-	// WebSocketOrigins are the origins every WebSocket route accepts besides its own host
-	// (ADR 0046); a route's AllowOrigins replaces them for it. AnyWebSocketOrigin accepts every
+	// Origins are the origins every WebSocket route accepts besides its own host
+	// (ADR 0046); a route's AllowOrigins replaces them for it. AnyOrigin accepts every
 	// origin, and is refused beside a list. Both zero accept the route's own host only.
-	WebSocketOrigins   []string
-	AnyWebSocketOrigin bool
+	Origins   []string
+	AnyOrigin bool
 
 	// WebSocketCompression offers permessage-deflate to every client that asks for it (ADR 0040).
 	// Nil is off.
 	WebSocketCompression *WebSocketCompression
 
-	// RejectUnknownQueryKeys makes every route answer a 400 for a query key its Input does not
-	// name, located query.<key> (ADR 0015). False ignores such a key, so a misspelled filter
-	// (?knid=government) returns every row and looks exactly like one that worked; a route's
-	// RejectUnknownQueryKeys and AcceptUnknownQueryKeys decide for it.
-	RejectUnknownQueryKeys bool
+	// AcceptUnknownQueryKeys makes every route ignore a query key its Input does not name. False,
+	// the default, answers a 400 located query.<key> for it (ADR 0042), because an ignored key means a
+	// misspelled filter (?knid=government) returns every row and looks exactly like one that worked.
+	// A route's RejectUnknownQueryKeys and AcceptUnknownQueryKeys decide for it. Set it for an API
+	// whose clients send parameters it did not declare, such as tracking parameters.
+	AcceptUnknownQueryKeys bool
 
 	// Types says how a type of another package is read and described: TextFormat for a type with
 	// a text form (another package's uuid), JSONSchemaOf for one that writes its own JSON (pgx's
@@ -292,8 +307,9 @@ type Options struct {
 	ShutdownGrace time.Duration
 
 	// ShutdownDelay is how long readiness fails and serving goes on, the listener open, before it
-	// closes (ADR 0052): a balancer learns of a deploy late. Zero is no delay; set it to about the
-	// balancer's lag behind one.
+	// closes (ADR 0052): a balancer learns of a deploy late. Every answer during it carries
+	// Connection: close, so pooled connections retire. Zero is no delay, and a rolling deploy then
+	// drops requests; set it to about the balancer's lag behind one (5 s in a generated app).
 	ShutdownDelay time.Duration
 
 	// ComponentTimeout is the longest a Component's Migrate, Check or start may take, and a stop
@@ -307,10 +323,10 @@ type Options struct {
 	// does.
 	AuthRealm string
 
-	// GoAwaySpread is the longest window over which the drain spreads the Close 1001 it sends
+	// WebSocketCloseSpread is the longest window over which the drain spreads the Close 1001 it sends
 	// every open WebSocket, so the clients do not all reconnect in the same moment (ADR 0029). Zero
 	// is 3 s.
-	GoAwaySpread time.Duration
+	WebSocketCloseSpread time.Duration
 
 	// NoParking keeps every idle connection on a goroutine of its own (ADR 0005). False, the
 	// default, parks a connection idle for 100 ms on the engine's epoll, which takes about 2 KB
@@ -448,7 +464,7 @@ type App struct {
 	statedErrors map[statedError]bool // the (status, type) pairs a route states with ErrorStatus[T]
 	testPlans    sync.Map             // reflect.Type -> *jsoncodec.Decoder: the plans bitetest reads answers with, nil for a type with none
 
-	rejectUnknownQuery bool // Options.RejectUnknownQueryKeys
+	acceptUnknownQuery bool // Options.AcceptUnknownQueryKeys
 	limits             Limits
 	uploads            []uploadRoute // the Upload and multipart Form routes, for the start-up log
 	uploadMem          atomic.Int64  // file bytes every multipart Form request holds in memory now (Limits.UploadMemory)
@@ -504,12 +520,13 @@ type App struct {
 	authRealm     string      // Options.AuthRealm; empty makes the realm the API document's title
 	noPark        bool        // Options.NoParking
 
-	statics []*staticRoute // App.Static and Group.Static, prepared when serving starts (ADR 0065)
-	proxies *proxyPolicy   // Options.TrustedProxies (ADR 0025); nil when no proxy is trusted
-	hosts   *hostPolicy    // Options.Hosts (ADR 0119); nil serves every host
-	seq     atomic.Int64   // counts the Require and Router.Provide calls, so Check knows which came first (ADR 0102)
+	statics   []*staticRoute // App.Static and Group.Static, prepared when serving starts (ADR 0065)
+	proxies   *proxyPolicy   // Options.TrustedProxies (ADR 0025); nil when no proxy is trusted
+	fwdWarned atomic.Bool    // the Warn for a forwarding header from an untrusted peer has been logged
+	hosts     *hostPolicy    // Options.Hosts (ADR 0119); nil serves every host
+	seq       atomic.Int64   // counts the Require and Router.Provide calls, so Check knows which came first (ADR 0102)
 
-	origin      *originPolicy // Options.WebSocketOrigins and AnyWebSocketOrigin: the Origins every WebSocket route allows besides its own host (ADR 0046)
+	origin      *originPolicy // Options.Origins and AnyOrigin: the Origins every WebSocket route allows besides its own host (ADR 0046)
 	originWhere string        // where they were given, for the refusals that name the app's list (ADR 0057)
 	wsRoutes    int           // the WebSocket routes, for the start-up log
 
@@ -527,8 +544,8 @@ type App struct {
 	stopping bool  // the drain has begun, by a context that ended or a Component that failed
 	stopErr  error // why the app stopped, when it was not a context: a Component's failure, or the drain's error
 
-	goAwaySpread time.Duration // Options.GoAwaySpread (ADR 0029); 0 for the engine's default
-	goAwayWhere  string        // where it was given, for the refusal of a second one
+	webSocketCloseSpread time.Duration // Options.WebSocketCloseSpread (ADR 0029); 0 for the engine's default
+	goAwayWhere          string        // where it was given, for the refusal of a second one
 
 	errMappers []func(error) *StatusError // Options.ErrorMapper (ADR 0049)
 
@@ -598,8 +615,8 @@ func (o Options) settings(where string) []option {
 		}
 		add(t.apply)
 	}
-	if o.RejectUnknownQueryKeys {
-		add(func(a *App) { a.rejectUnknownQuery = true; a.custom["rejectUnknownQuery"] = true })
+	if o.AcceptUnknownQueryKeys {
+		add(func(a *App) { a.acceptUnknownQuery = true; a.custom["acceptUnknownQuery"] = true })
 	}
 	if o.Compression != nil {
 		add(withCompression(*o.Compression, where))
@@ -639,15 +656,15 @@ func (o Options) settings(where string) []option {
 		add(withTraceContext(o.TraceContext, where))
 	}
 	switch {
-	case o.AnyWebSocketOrigin && len(o.WebSocketOrigins) > 0:
-		fail("AnyWebSocketOrigin", "it is true and WebSocketOrigins lists origins: AnyWebSocketOrigin lets every site in, so the list would mean nothing; keep one")
-	case o.AnyWebSocketOrigin:
+	case o.AnyOrigin && len(o.Origins) > 0:
+		fail("AnyOrigin", "it is true and Origins lists origins: AnyOrigin lets every site in, so the list would mean nothing; keep one")
+	case o.AnyOrigin:
 		add(withAllowAnyOrigin(where))
-	case o.WebSocketOrigins != nil:
-		add(withAllowOrigins(o.WebSocketOrigins, where))
+	case o.Origins != nil:
+		add(withAllowOrigins(o.Origins, where))
 	}
-	if o.GoAwaySpread != 0 {
-		add(withGoAwaySpread(o.GoAwaySpread, where))
+	if o.WebSocketCloseSpread != 0 {
+		add(withWebSocketCloseSpread(o.WebSocketCloseSpread, where))
 	}
 	if o.ComponentTimeout != 0 {
 		add(withComponentTimeout(o.ComponentTimeout, where))
@@ -696,6 +713,9 @@ func init() {
 		a.mu.Unlock()
 	}
 	servehook.NotReady = func(app any) []string { return app.(*App).notReady() }
+	servehook.NoDefaultTimeout = func() any {
+		return RouteOption(func(c *routeConfig) { c.noDefaultTimeout = true })
+	}
 	testcodec.Encode = func(app any, v any) ([]byte, error) {
 		a := app.(*App)
 		rv := reflect.ValueOf(v)
@@ -1008,7 +1028,7 @@ func (a *App) start() *engine.Server {
 			MessageTimeout:    a.limits.MessageTimeout,
 			HeartbeatInterval: a.limits.HeartbeatInterval,
 			MissedPongs:       a.limits.MissedPongs,
-			GoAwaySpread:      a.goAwaySpread,
+			GoAwaySpread:      a.webSocketCloseSpread,
 			ReassemblyBudget:  a.limits.ReassemblyBudget,
 			SendQueue:         a.limits.SendQueue,
 			SendBudget:        a.limits.SendBudget,
@@ -1042,6 +1062,7 @@ func (a *App) logSettings() {
 	log("idle timeout", l.IdleTimeout, g.IdleTimeout > 0)
 	log("write timeout", l.WriteTimeout, g.WriteTimeout > 0)
 	log("tls handshake timeout", l.HandshakeTimeout, g.HandshakeTimeout > 0)
+	log("handler timeout", l.HandlerTimeout, g.HandlerTimeout > 0)
 	log("max connections", l.MaxConns, g.MaxConns > 0)
 	log("json depth", l.MaxDepth, g.MaxDepth > 0)
 	log("errors listed in a 400", maxErrors, false)
@@ -1079,11 +1100,11 @@ func (a *App) logSettings() {
 		parking = "off"
 	}
 	log("idle connections park", parking, a.noPark)
-	unknownQuery := "ignored"
-	if a.rejectUnknownQuery {
-		unknownQuery = "rejected"
+	unknownQuery := "rejected"
+	if a.acceptUnknownQuery {
+		unknownQuery = "ignored"
 	}
-	log("unknown query keys", unknownQuery, a.rejectUnknownQuery)
+	log("unknown query keys", unknownQuery, a.acceptUnknownQuery)
 	if p := a.proxies; p != nil {
 		log("trusted proxies", fmt.Sprintf("%v, unix sockets %v, header %s, forwarded host %v, forwarded prefix %v", p.prefixes, p.unix, p.header, p.host, p.prefix), true)
 	} else {
@@ -1102,10 +1123,10 @@ func (a *App) logSettings() {
 		log("websocket heartbeat interval", l.HeartbeatInterval, g.HeartbeatInterval > 0)
 		log("websocket missed pongs before close", l.MissedPongs, g.MissedPongs > 0)
 		spread := 3 * time.Second
-		if a.goAwaySpread > 0 {
-			spread = a.goAwaySpread
+		if a.webSocketCloseSpread > 0 {
+			spread = a.webSocketCloseSpread
 		}
-		log("websocket shutdown close spread, at most", spread, a.goAwaySpread > 0)
+		log("websocket shutdown close spread, at most", spread, a.webSocketCloseSpread > 0)
 	}
 	for _, u := range a.uploads {
 		if u.plain {

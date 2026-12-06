@@ -149,7 +149,10 @@ func New[A any](o Options[A]) *Accounts[A] {
 //  3. It checks the password against the stored hash, in constant time, through the Hasher. A
 //     wrong password, an email with no account, an account with no password and a password
 //     over password.MaxLen bytes are one answer: ErrInvalidCredentials, a 401 with one detail.
-//  4. It hands the account to the caller, and if the stored hash was weaker than the Hasher's
+//  4. After a right password it calls PerClient.Reset for the email and address, so the tries a user
+//     spent mistyping it are forgiven; PerEmail is not reset. A Reset that fails is logged at Warn
+//     and the sign-in goes on.
+//  5. It hands the account to the caller, and if the stored hash was weaker than the Hasher's
 //     parameters it calls SetHash with the stronger one first. A SetHash that fails is logged as a
 //     warning (with the request's method and route and the error, and neither the password nor a hash) and the
 //     sign-in succeeds, since the password was right and the hash is tried again at the next
@@ -171,7 +174,8 @@ func (a *Accounts[A]) Attempt(ctx context.Context, client netip.Addr, email Emai
 	if len(email) > maxEmail {
 		return zero, ErrInvalidCredentials
 	}
-	if err := a.o.PerClient.Allow(ctx, string(email)+"|"+clientKey(client)); err != nil {
+	strict := string(email) + "|" + clientKey(client)
+	if err := a.o.PerClient.Allow(ctx, strict); err != nil {
 		return zero, err
 	}
 	if err := a.o.PerEmail.Allow(ctx, string(email)); err != nil {
@@ -188,10 +192,19 @@ func (a *Accounts[A]) Attempt(ctx context.Context, client netip.Addr, email Emai
 	switch {
 	case errors.Is(err, password.ErrTooLong):
 		return zero, ErrInvalidCredentials
+	case errors.Is(err, password.ErrBusy):
+		return zero, bites.ServiceUnavailable("too many sign-ins are being checked; retry in a second").WithHeader("Retry-After", "1")
 	case err != nil:
 		return zero, fmt.Errorf("auth: the password could not be checked: %w", err)
 	case !res.OK || hash == "":
 		return zero, ErrInvalidCredentials
+	}
+	// The password was right: the tries this email and address spent are forgiven, so a user who
+	// mistyped four times is not locked out of the fifth sign-in. PerEmail keeps its count, since
+	// it bounds guesses from many addresses. A store that fails to forget is logged, not an error.
+	if err := a.o.PerClient.Reset(ctx, strict); err != nil {
+		bites.Logger(ctx).Warn("auth: the tries of a successful sign-in were not forgiven, so they count against the next sign-in from this address",
+			"error", err)
 	}
 	if res.NewHash != "" {
 		if err := a.o.SetHash(ctx, acct, res.NewHash); err != nil {

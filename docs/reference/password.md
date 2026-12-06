@@ -17,7 +17,7 @@ type Hasher struct {
 }
 ```
 
-Hasher hashes and checks passwords, and holds the bound on how many run at once. The zero value is ready to use and has one optional setting, `Legacy` (below): at most 4 hashes run at once, or `GOMAXPROCS` when that is lower, so the peak is 64 MiB for each, 256 MiB at most. Make one for the program at start (`var passwords password.Hasher`) and share it, since the bound is the `Hasher`'s: two of them each allow their own hashes. It must not be copied after first use, and `go vet` reports a copy.
+Hasher hashes and checks passwords, and holds the bound on how many run at once. The zero value is ready to use and has one optional setting, `Legacy` (below): at most 4 hashes run at once, or `GOMAXPROCS` when that is lower, so the peak is 64 MiB for each, 256 MiB at most. Make one for the program at start (`var passwords password.Hasher`) and share it, since the bound is the `Hasher`'s: two of them each allow their own hashes. When 16 calls for each slot are already waiting, the next is [`ErrBusy`](#passworderrbusy) at once. It must not be copied after first use, and `go vet` reports a copy.
 
 ### `password.Hasher.Hash`
 
@@ -89,6 +89,14 @@ const MaxLen = 1024
 ```
 
 MaxLen is the longest password in bytes that `Hash` and `Check` accept. Argon2 has no limit of its own, so a hostile megabyte would cost CPU on every request. Bound the Input's field to it, so the client gets a 400 naming the field.
+
+### `password.ErrBusy`
+
+```go
+var ErrBusy error
+```
+
+ErrBusy is a `Hash` or `Check` refused because the `Hasher` already has 16 calls for each of its slots waiting (64 with the usual 4 slots), about a second of hashing. It is the `Hasher` telling the caller to shed load, not a problem with the password or the stored hash. Answer 503 with `Retry-After: 1`: `modules/auth` does. The bound is the `Hasher`'s, as the slots are, so two `Hasher`s each allow their own queue.
 
 ### `password.ErrEmpty`
 

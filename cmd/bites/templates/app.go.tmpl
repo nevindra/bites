@@ -26,6 +26,9 @@ type Deps struct {
 	Clock bites.Clock
 	// TrustedProxies are the networks of the load balancers in front of the app; none when empty.
 	TrustedProxies []netip.Prefix
+	// ShutdownDelay is how long the app serves on after a stop signal while readiness fails; zero
+	// is none, which a test wants.
+	ShutdownDelay time.Duration
 [[- if .Auth]]
 	// Sessions keeps the sessions on the server, so a sign-out ends one at once and a password
 	// change ends them all.
@@ -53,6 +56,7 @@ func newDeps(db *pg.Pool, s Settings) Deps {
 		DB:             db,
 		Jobs:           registerJobs(pgjobs.New(db)),
 		TrustedProxies: s.TrustedProxies.Or(nil),
+		ShutdownDelay:  s.ShutdownDelay,
 [[- if .Auth]]
 		Sessions:       pgsession.New(db),
 		Limits:         pgratelimit.New(db),
@@ -115,6 +119,7 @@ func newApp(d Deps) *bites.App {
 		Limits:         bites.Limits{MaxBody: 64 << 10},
 		Clock:          d.Clock,
 		TrustedProxies: bites.TrustedProxies{Prefixes: d.TrustedProxies},
+		ShutdownDelay:  d.ShutdownDelay,
 [[- if .Auth]]
 		Hosts:          d.Hosts,
 [[- end]]

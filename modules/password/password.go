@@ -30,7 +30,8 @@
 // asks for more than 128 MiB, 8 passes or 16 lanes is refused, since the hash may come from a table
 // an attacker wrote to. A Hasher runs at most 4 hashes at once (GOMAXPROCS when lower), because
 // each holds 64 MiB while it runs: at most 256 MiB however many sign-ins arrive. The others wait for
-// a slot or for their context.
+// a slot or for their context, and when 16 for each slot are already waiting the next call is
+// ErrBusy at once. The bound is the Hasher's, not the process's: two Hashers hold 8 hashes.
 package password
 
 import (
@@ -44,6 +45,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/crypto/argon2"
 )
@@ -62,6 +64,10 @@ const (
 	maxPasses  = 8
 	maxLanes   = 16
 	maxEncoded = 512
+
+	// waitersPerSlot is how many calls may wait for each slot before the next is ErrBusy: 64 in
+	// all with 4 slots, about a second of hashing at 70 ms a hash.
+	waitersPerSlot = 16
 )
 
 // MaxLen is the longest password in bytes that Hash and Check accept: 1024. Argon2 has no limit of
@@ -83,6 +89,13 @@ var (
 	// algorithm (bcrypt, argon2i, scrypt), another version, parameters over 128 MiB, 8 passes or 16
 	// lanes, or a salt outside 8 to 64 bytes or a key outside 16 to 64 bytes.
 	ErrUnsupported = errors.New("password: the stored hash is not one this module checks")
+	// ErrBusy is a Hash or Check refused because the Hasher already has 16 calls for each of its
+	// slots waiting (64 with the usual 4 slots), about a second of hashing: more would only hold
+	// connections for the length of a queue. It is the Hasher telling the caller to shed load, not
+	// a problem with the password or the stored hash. Answer 503 with Retry-After: 1
+	// (bites.ServiceUnavailable(...).WithHeader("Retry-After", "1")); modules/auth does. The bound
+	// is the Hasher's, as the slots are, so two Hashers each allow their own queue.
+	ErrBusy = errors.New("password: the hasher already has as many calls waiting for a hashing slot as it allows; answer 503 with Retry-After and let the client retry")
 )
 
 // Result is what Check found out. The zero Result is a wrong password.
@@ -128,6 +141,7 @@ type Hasher struct {
 
 	slotsOnce sync.Once
 	slots     chan struct{}
+	waiting   atomic.Int64 // calls waiting for a slot
 
 	decoyOnce sync.Once
 	decoy     string
@@ -143,6 +157,11 @@ func (h *Hasher) acquire(ctx context.Context) (func(), error) {
 		return func() { <-s }, nil
 	default:
 	}
+	if h.waiting.Add(1) > int64(waitersPerSlot*cap(s)) {
+		h.waiting.Add(-1)
+		return nil, ErrBusy
+	}
+	defer h.waiting.Add(-1)
 	select {
 	case s <- struct{}{}:
 		return func() { <-s }, nil

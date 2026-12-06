@@ -770,6 +770,7 @@ func decodeProviderSections(f *provFrame, st *provStep, d unsafe.Pointer) bool {
 		decodeHeaders(st.header, head, d, slab, &rs.errs)
 	}
 	if st.cookie != nil {
+		f.ex.MarkPrivate() // a cookie a Provider reads names a browser: the answer is personal
 		decodeCookies(st.cookie, head, d, slab, &rs.errs)
 	}
 	if st.query != nil {
@@ -793,6 +794,9 @@ func (f *provFrame) fillDeps(st *provStep, d unsafe.Pointer) error {
 		case dc.req:
 			*(*Request)(dst) = *f.req
 		case dc.cred != nil:
+			if f.ex != nil {
+				f.ex.MarkPrivate() // the answer is made for a credential: no cache keeps it
+			}
 			if err := dc.cred.fill(f.a, *f.req, dst); err != nil {
 				if dc.opt && errors.Is(err, ErrNoCredential) {
 					continue
@@ -896,6 +900,10 @@ func (f *provFrame) runAfter(st *provStep, slot unsafe.Pointer) {
 		ctx = contract.WithCookieLost(ctx) // a WebSocket's handshake cannot carry a cookie
 	}
 	cookie, sent, err := st.after(ctx, slot)
+	if se, ok := err.(*StatusError); ok && se.Status < 500 {
+		f.a.answerError(f.ex, se) // a change refused for what the client did: the session ended in flight
+		return
+	}
 	if err != nil {
 		f.a.log.Error("bites: "+st.owner+" failed after the handler", "err", err, "owner", st.owner, "method", string(f.ex.Head().Method), "path", string(f.ex.Head().Path))
 		problem(f.ex, 500, st.owner+" failed after the handler, so the answer was not sent; the cause is in the server log")

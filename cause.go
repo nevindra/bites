@@ -7,12 +7,13 @@ import (
 )
 
 // ErrClientGone is the cause of a request's context when the client disconnected while the
-// handler ran (ADR 0016). Compare it with what Cause returns:
+// handler ran (ADR 0016). Read it with bites.Cause, never with context.Cause, which cannot see it
+// and returns context.Canceled with no error to say so:
 //
 //	if bites.Cause(ctx) == bites.ErrClientGone { ... }
 //
-// context.Cause cannot report it, because the context package finds a cause only through a key
-// it does not export; it returns context.Canceled instead.
+// The context package finds a cause only through a key it does not export. A generated
+// application's source_rules_test.go fails for a call to context.Cause.
 var ErrClientGone = reqctx.ErrClientGone
 
 // Cause reports why ctx was cancelled, or nil while it is live. For a request's context, and for

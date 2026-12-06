@@ -84,19 +84,19 @@ func TestEveryMistakeInAWebSocketRouteIsRefusedAtRegistrationWithTheMessageWritt
 			a.Public().WebSocket("/x", wsOK, bites.AllowAnyOrigin(), at(bites.AllowOrigins("https://a.io")))
 		},
 			"WebSocket /x: AllowOrigins and AllowAnyOrigin() are both given in this scope: AllowAnyOrigin lets every site in, so the list would mean nothing; keep one", false},
-		{"Options.WebSocketOrigins with *", func(*bites.App) { here(); bites.New(bites.Options{WebSocketOrigins: []string{"*"}}) },
-			`Options.WebSocketOrigins("*") is refused: an Origin check that lets every site in is AllowAnyOrigin(), which says so in the code; use it if that is what you mean`, false},
-		{"Options.WebSocketOrigins with an entry that has no scheme", func(*bites.App) {
+		{"Options.Origins with *", func(*bites.App) { here(); bites.New(bites.Options{Origins: []string{"*"}}) },
+			`Options.Origins("*") is refused: an Origin check that lets every site in is AllowAnyOrigin(), which says so in the code; use it if that is what you mean`, false},
+		{"Options.Origins with an entry that has no scheme", func(*bites.App) {
 			here()
-			bites.New(bites.Options{WebSocketOrigins: []string{"https://a.io", "b.example"}})
+			bites.New(bites.Options{Origins: []string{"https://a.io", "b.example"}})
 		},
-			`Options.WebSocketOrigins("b.example") has no scheme: an origin is scheme://host[:port], such as https://app.example.com`, false},
-		{"Options.WebSocketOrigins with an empty list", func(*bites.App) { here(); bites.New(bites.Options{WebSocketOrigins: []string{}}) },
-			"Options.WebSocketOrigins is empty: list the sites that may connect, set AnyWebSocketOrigin to say any may, or leave it nil for the route's own host only", false},
-		{"AnyWebSocketOrigin beside a WebSocketOrigins list", func(*bites.App) {
-			bites.New(bites.Options{WebSocketOrigins: []string{at("https://a.io")}, AnyWebSocketOrigin: true})
+			`Options.Origins("b.example") has no scheme: an origin is scheme://host[:port], such as https://app.example.com`, false},
+		{"Options.Origins with an empty list", func(*bites.App) { here(); bites.New(bites.Options{Origins: []string{}}) },
+			"Options.Origins is empty: list the sites that may connect, set AnyOrigin to say any may, or leave it nil for the route's own host only", false},
+		{"AnyOrigin beside a Origins list", func(*bites.App) {
+			bites.New(bites.Options{Origins: []string{at("https://a.io")}, AnyOrigin: true})
 		},
-			"Options.AnyWebSocketOrigin: it is true and WebSocketOrigins lists origins: AnyWebSocketOrigin lets every site in, so the list would mean nothing; keep one", false},
+			"Options.AnyOrigin: it is true and Origins lists origins: AnyOrigin lets every site in, so the list would mean nothing; keep one", false},
 		{"MaxMessage of zero", func(a *bites.App) { here(); a.Public().WebSocket("/x", wsOK, bites.MaxMessage(0)) },
 			"WebSocket /x: MaxMessage(0) is not a limit: it must be a positive number of bytes", false},
 		{"a MaxMessage above the reassembly budget", func(a *bites.App) { here(); a.Public().WebSocket("/x", wsOK, bites.MaxMessage(128<<20)) },
@@ -143,6 +143,16 @@ func TestEveryMistakeInAWebSocketRouteIsRefusedAtRegistrationWithTheMessageWritt
 			realtime.NewTopics[User]("room.", refusalBroker{}, realtime.TopicsOptions[User]{MaxPayload: -1})
 		},
 			`realtime.NewTopics "room.": MaxPayload is -1, which is not a limit: give a positive number of bytes, or zero for 1 MiB`, false},
+		{"realtime.NewTopics with a negative MaxKeys is refused at construction", func(*bites.App) {
+			here()
+			realtime.NewTopics[User]("room.", refusalBroker{}, realtime.TopicsOptions[User]{MaxKeys: -1})
+		},
+			`realtime.NewTopics "room.": MaxKeys is -1, which is not a limit: give a positive number of keys, or zero for 1,000,000`, false},
+		{"realtime.NewTopics with a negative MaxKeysPerSocket is refused at construction", func(*bites.App) {
+			here()
+			realtime.NewTopics[User]("room.", refusalBroker{}, realtime.TopicsOptions[User]{MaxKeysPerSocket: -1})
+		},
+			`realtime.NewTopics "room.": MaxKeysPerSocket is -1, which is not a limit: give a positive number of keys, or zero for 256`, false},
 		{"realtime.NewTopics with a message type that cannot be encoded is refused at construction", func(*bites.App) {
 			here()
 			realtime.NewTopics[struct{ C chan int }]("room.", refusalBroker{}, realtime.TopicsOptions[struct{ C chan int }]{})
@@ -154,15 +164,15 @@ func TestEveryMistakeInAWebSocketRouteIsRefusedAtRegistrationWithTheMessageWritt
 		},
 			"Options.WebSocketCompression: MinSize is -1, which is not a size: give a number of bytes, or zero for the default of 256", false},
 		{"a WebSocket route listing an origin outside the app's list is refused", func(*bites.App) {
-			a := bites.New(bites.Options{WebSocketOrigins: []string{atFirst("https://app.example.com")}})
+			a := bites.New(bites.Options{Origins: []string{atFirst("https://app.example.com")}})
 
 			a.Public().WebSocket("/x", wsOK, at(bites.AllowOrigins("https://other.example")))
 			checked(a)
 		},
-			`WebSocket /x: AllowOrigins("https://other.example") is not in the app's list (Options.WebSocketOrigins at refusal_socket_test.go:%[2]d): add it there, or give the app no list and list origins per route
+			`WebSocket /x: AllowOrigins("https://other.example") is not in the app's list (Options.Origins at refusal_socket_test.go:%[2]d): add it there, or give the app no list and list origins per route
 	registered at refusal_socket_test.go:%[1]d`, true},
-		{"Options.WebSocketOrigins with an origin that is not http or https", func(*bites.App) { here(); bites.New(bites.Options{WebSocketOrigins: []string{"ftp://files.example"}}) },
-			`Options.WebSocketOrigins("ftp://files.example") is not a full origin: it must start with http:// or https://`, false},
+		{"Options.Origins with an origin that is not http or https", func(*bites.App) { here(); bites.New(bites.Options{Origins: []string{"ftp://files.example"}}) },
+			`Options.Origins("ftp://files.example") is not a full origin: it must start with http:// or https://`, false},
 		{"a Socket that sends a OneOf", func(a *bites.App) {
 			here()
 			a.Public().WebSocket("/x", wsHandler[Empty, bites.OneOf2[wsOut, Empty], wsMsg])

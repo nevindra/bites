@@ -37,11 +37,11 @@ func TestEveryMistakeInTheAppsSettingsOrItsServingIsRefusedAtRegistrationWithThe
 			"Options.ComponentTimeout: -1s is not a time to wait: give a positive duration, or zero for 30s", false},
 		{"a zero TypeInfo in Types", func(*bites.App) { here(); bites.New(bites.Options{Types: []bites.TypeInfo{{}}}) },
 			"Options.Types: Types[0] is the zero TypeInfo: make each with bites.TextFormat or bites.JSONSchemaOf", false},
-		{"AnyWebSocketOrigin with a list of origins", func(*bites.App) {
+		{"AnyOrigin with a list of origins", func(*bites.App) {
 			here()
-			bites.New(bites.Options{AnyWebSocketOrigin: true, WebSocketOrigins: []string{"https://a.example"}})
+			bites.New(bites.Options{AnyOrigin: true, Origins: []string{"https://a.example"}})
 		},
-			"Options.AnyWebSocketOrigin: it is true and WebSocketOrigins lists origins: AnyWebSocketOrigin lets every site in, so the list would mean nothing; keep one", false},
+			"Options.AnyOrigin: it is true and Origins lists origins: AnyOrigin lets every site in, so the list would mean nothing; keep one", false},
 		{"an empty entry in Hosts", hostsRefused(""),
 			"Options.Hosts: Hosts[0] \"\" is empty: list host names such as \"api.example.com\"; leave Hosts nil to serve every host", false},
 		{"a URL in Hosts", hostsRefused("https://api.example.com"),
@@ -154,6 +154,8 @@ func TestEveryMistakeInTheAppsSettingsOrItsServingIsRefusedAtRegistrationWithThe
 			"Options.Limits: Limits.MaxConns is -1, which is not a limit: a limit cannot be switched off, so give a positive number of connections, or zero for the default of 90% of the file descriptor limit", false},
 		{"a negative MaxDepth in Options.Limits is refused naming the field", func(*bites.App) { here(); bites.New(bites.Options{Limits: bites.Limits{MaxDepth: -1}}) },
 			"Options.Limits: Limits.MaxDepth is -1, which is not a limit: a limit cannot be switched off, so give a positive number of levels, or zero for the default of 64", false},
+		{"a negative HandlerTimeout in Options.Limits is refused naming the field", func(*bites.App) { here(); bites.New(bites.Options{Limits: bites.Limits{HandlerTimeout: -1}}) },
+			"Options.Limits: Limits.HandlerTimeout is -1ns, which is not a limit: a limit cannot be switched off, so give a positive duration, or zero for the default of 30 s", false},
 		{"a negative HandshakeTimeout in Options.Limits is refused naming the field", func(*bites.App) { here(); bites.New(bites.Options{Limits: bites.Limits{HandshakeTimeout: -1}}) },
 			"Options.Limits: Limits.HandshakeTimeout is -1ns, which is not a limit: a limit cannot be switched off, so give a positive duration, or zero for the default of 10 s", false},
 		{"TextFormat for bites.ULID", func(*bites.App) {
@@ -308,8 +310,8 @@ func TestEveryMistakeInTheAppsSettingsOrItsServingIsRefusedAtRegistrationWithThe
 			bites.New(bites.Options{TrustedProxies: at(bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}, Header: "X-Forwarded-Host"})})
 		},
 			`Options.TrustedProxies: Header "X-Forwarded-Host" does not carry the client's address: name X-Forwarded-For (the default), or the single-address header your proxy writes (CF-Connecting-IP, X-Real-IP); the forwarded host and prefix are ForwardedHost and ForwardedPrefix`, false},
-		{"a negative GoAwaySpread is refused", func(*bites.App) { here(); bites.New(bites.Options{GoAwaySpread: -time.Second}) },
-			"Options.GoAwaySpread: the window is -1s, which is not a window: give a positive duration such as 10*time.Second, or zero for the default of 3s", false},
+		{"a negative WebSocketCloseSpread is refused", func(*bites.App) { here(); bites.New(bites.Options{WebSocketCloseSpread: -time.Second}) },
+			"Options.WebSocketCloseSpread: the window is -1s, which is not a window: give a positive duration such as 10*time.Second, or zero for the default of 3s", false},
 	})
 }
 

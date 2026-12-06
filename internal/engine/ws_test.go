@@ -361,7 +361,7 @@ func TestShutdownSaysInItsLogWhenHalfOfItsContextCutTheWindowShorterThanAsked(t 
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	out := shutdownLog(t, ctx)
-	for _, want := range []string{"level=WARN", "cut short by half of what is left of Shutdown's context", "asked=3s", "Options.GoAwaySpread"} {
+	for _, want := range []string{"level=WARN", "cut short by half of what is left of Shutdown's context", "asked=3s", "Options.WebSocketCloseSpread"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("the log lacks %q:\n%s", want, out)
 		}

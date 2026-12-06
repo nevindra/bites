@@ -46,7 +46,8 @@ In the order the guide teaches them. Each row is one guide page and the referenc
 |---|---|---|
 | [Getting started](./guide/getting-started.md) | [`New`, `App`, options](./reference/app.md) | [Principles](./design/principles.md) |
 | [A new application](./guide/new-application.md) | [`bites new`](./reference/tools.md#bites-new) | [New applications](./design/new-application.md) |
-| [Handlers](./guide/handlers.md) | [`App`](./reference/app.md) | [Typed handlers](./design/typed-handlers.md) |
+| [Handlers](./guide/handlers.md) | [`App`](./reference/app.md) | [Background work](./design/background-work.md) | Components and tasks started with the app, schedules at a clock time, a job queue in the database, a change with several reactions and no event bus |
+| [Typed handlers](./design/typed-handlers.md) |
 | [Routing](./guide/routing.md) | [`App`, `Group`](./reference/app.md) | [Routing](./design/routing.md) |
 | [Coming from Gin, Echo or Fiber](./guide/coming-from-gin-echo-fiber.md) | [the reference](./reference/README.md), [`stdhttp`](./reference/stdhttp.md) | [Principles](./design/principles.md) |
 
@@ -97,7 +98,7 @@ In the order the guide teaches them. Each row is one guide page and the referenc
 |---|---|---|
 | [Limits and timeouts](./guide/limits.md) | [`Limits`, route options](./reference/app.md), [`limit`](./reference/limit.md) | [Limits](./design/limits.md) |
 | [Deploying](./guide/deploying.md) | [`App.Listen`, `App.Shutdown`, options](./reference/app.md) | [The engine](./design/engine.md) |
-| [Background jobs](./guide/background-jobs.md) | [`pgjobs`](./reference/pgjobs.md), [`sqlitejobs`](./reference/sqlitejobs.md) | [The engine](./design/engine.md) |
+| [Background jobs](./guide/background-jobs.md) | [`pgjobs`](./reference/pgjobs.md), [`sqlitejobs`](./reference/sqlitejobs.md) | [Background work](./design/background-work.md) |
 | [Serving gRPC](./guide/grpc.md) | [`grpcbites`](./reference/grpcbites.md), [`App.Guard`](./reference/policies.md#appguard) | [Security](./design/security.md) |
 | [Caching and locks](./guide/caching.md) | [`cache`](./reference/cache.md), [`pgcache`](./reference/pgcache.md), [`rediscache`](./reference/rediscache.md) | [Caching](./design/caching.md) |
 | [Calling other services](./guide/http-client.md) | [`httpclient`](./reference/httpclient.md) | [HTTP client](./design/http-client.md) |

@@ -165,8 +165,8 @@ func TestAStreamReturnedBeforeTheDeadlineKeepsRunningAfterIt(t *testing.T) {
 				w.Write([]byte("late data"))
 				return nil
 			}}, nil
-		}, bites.Timeout(time.Second))
-	}, func(o *bites.Options) { o.Clock = clk })
+		})
+	}, func(o *bites.Options) { o.Clock = clk; o.Limits.HandlerTimeout = time.Second })
 	ch := doAsync(srv, req("GET", "/s"))
 	<-running
 	clk.Advance(time.Hour) // far past the deadline: the chain has returned and the timer is gone
@@ -186,8 +186,8 @@ func TestAStreamReturnedAfterTheDeadlineIsReplacedBy503AndItsFunctionNeverRuns(t
 			close(entered)
 			<-release
 			return bites.Stream{ContentType: "application/octet-stream", Write: func(context.Context, *bites.StreamWriter) error { ran.Store(true); return nil }}, nil
-		}, bites.Timeout(time.Second))
-	}, func(o *bites.Options) { o.Clock = clk })
+		})
+	}, func(o *bites.Options) { o.Clock = clk; o.Limits.HandlerTimeout = time.Second })
 	ch := doAsync(srv, req("GET", "/s"))
 	<-entered
 	clk.Advance(time.Second)
@@ -217,5 +217,44 @@ func TestATimeoutRunsOnTheAppsClockSoTheRealOneNeverMatters(t *testing.T) {
 	clk.Advance(time.Hour)
 	if r := wait(t, ch); r.Status != 503 {
 		t.Fatal(r.Status)
+	}
+}
+
+func TestARouteWithNoTimeoutIsAnswered503WhenItsHandlerOverrunsLimitsHandlerTimeout(t *testing.T) {
+	clk := bitetest.NewClock()
+	entered, release := make(chan struct{}), make(chan struct{})
+	srv := startWith(t, func(app *bites.App) {
+		app.Public().Get("/slow", func(ctx context.Context, _ Empty) (User, error) {
+			close(entered)
+			<-release
+			return User{}, errors.New("late")
+		})
+	}, func(o *bites.Options) { o.Clock = clk; o.Limits.HandlerTimeout = 5 * time.Second })
+	ch := doAsync(srv, req("GET", "/slow"))
+	<-entered
+	clk.Advance(6 * time.Second)
+	close(release)
+	r := wait(t, ch)
+	if r.Status != 503 {
+		t.Fatalf("a handler past Limits.HandlerTimeout was answered %d, want 503: %s", r.Status, r.Text())
+	}
+}
+
+func TestARouteThatStatesATimeoutKeepsItInsteadOfLimitsHandlerTimeout(t *testing.T) {
+	clk := bitetest.NewClock()
+	entered, release := make(chan struct{}), make(chan struct{})
+	srv := startWith(t, func(app *bites.App) {
+		app.Public().Get("/long", func(ctx context.Context, _ Empty) (User, error) {
+			close(entered)
+			<-release
+			return User{}, nil
+		}, bites.Timeout(time.Hour))
+	}, func(o *bites.Options) { o.Clock = clk; o.Limits.HandlerTimeout = 5 * time.Second })
+	ch := doAsync(srv, req("GET", "/long"))
+	<-entered
+	clk.Advance(time.Minute)
+	close(release)
+	if r := wait(t, ch); r.Status != 200 {
+		t.Fatalf("a route with its own Timeout was answered %d, want 200", r.Status)
 	}
 }

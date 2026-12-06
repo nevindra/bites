@@ -238,7 +238,7 @@ func (p *routePlan) build(in unsafe.Pointer) (string, url.Values, error) {
 		}
 	}
 	var q url.Values
-	if p.query != nil {
+	if p.query != nil && len(p.query.fields) > 0 {
 		q = url.Values{}
 		for i := range p.query.fields {
 			f := &p.query.fields[i]

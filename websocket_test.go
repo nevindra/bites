@@ -341,6 +341,38 @@ func TestBehindAProxyThatRewritesHostTheOriginIsComparedWithTheForwardedHostItWr
 	}
 }
 
+func TestTheOriginsSchemeMustMatchTheSchemeATrustedProxyForwarded(t *testing.T) {
+	h := func(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+		return bites.Inbox[wsMsg]{}, nil
+	}
+	trust := func(o *bites.Options) {
+		o.TrustedProxies = bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}, ForwardedHost: true}
+	}
+	for _, tc := range []struct {
+		name, peer string
+		extra      []string
+		status     int
+	}{
+		{"an https origin when the proxy says https", "10.0.0.5:4000",
+			[]string{"X-Forwarded-Proto: https", "X-Forwarded-Host: chat.example.com", "Origin: https://chat.example.com"}, 101},
+		{"an http origin of the same host when the proxy says https", "10.0.0.5:4000",
+			[]string{"X-Forwarded-Proto: https", "X-Forwarded-Host: chat.example.com", "Origin: http://chat.example.com"}, 403},
+		{"an https origin when the proxy says http", "10.0.0.5:4000",
+			[]string{"X-Forwarded-Proto: http", "X-Forwarded-Host: chat.example.com", "Origin: https://chat.example.com"}, 403},
+		{"the rightmost element of X-Forwarded-Proto", "10.0.0.5:4000",
+			[]string{"X-Forwarded-Proto: http, https", "X-Forwarded-Host: chat.example.com", "Origin: https://chat.example.com"}, 101},
+		{"no X-Forwarded-Proto compares no scheme", "10.0.0.5:4000",
+			[]string{"X-Forwarded-Host: chat.example.com", "Origin: http://chat.example.com"}, 101},
+		{"a header from a peer that is not trusted is ignored", "203.0.113.9:4000",
+			[]string{"X-Forwarded-Proto: https", "Origin: http://test"}, 101},
+	} {
+		srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/open", h) }, trust)
+		if w := handshake(t, srv.Conn(tc.peer), "/open", tc.extra...); w.status != tc.status {
+			t.Errorf("%s: %d %s", tc.name, w.status, w.body)
+		}
+	}
+}
+
 func TestTheAppsOwnAllowedOriginsApplyToEveryWebSocketRouteAndARoutesOwnReplaceThem(t *testing.T) {
 	h := func(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
 		return bites.Inbox[wsMsg]{}, nil
@@ -348,7 +380,7 @@ func TestTheAppsOwnAllowedOriginsApplyToEveryWebSocketRouteAndARoutesOwnReplaceT
 	srv, _, _ := startWS(t, func(app *bites.App) {
 		app.Public().WebSocket("/a", h)
 		app.Public().Group("/g").WebSocket("/b", h, bites.AllowOrigins("https://other.example"))
-	}, func(o *bites.Options) { o.WebSocketOrigins = []string{"https://app.example", "https://other.example"} })
+	}, func(o *bites.Options) { o.Origins = []string{"https://app.example", "https://other.example"} })
 	for target, tc := range map[string]struct {
 		origin string
 		status int
@@ -1331,7 +1363,7 @@ func shutdownSpreadLog(t *testing.T, ctx context.Context, spread time.Duration) 
 	t.Helper()
 	e := newRoom()
 	lb := &logBuf{}
-	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(lb, nil)), GoAwaySpread: spread})
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(lb, nil)), WebSocketCloseSpread: spread})
 
 	app.Public().WebSocket("/rooms/{id}", e.join)
 	srv := bitetest.New(t, app)
@@ -1343,7 +1375,7 @@ func shutdownSpreadLog(t *testing.T, ctx context.Context, spread time.Duration) 
 	return lb.String()
 }
 
-func TestGoAwaySpreadSetsTheCeilingOfTheWindowShutdownLogs(t *testing.T) {
+func TestWebSocketCloseSpreadSetsTheCeilingOfTheWindowShutdownLogs(t *testing.T) {
 	out := shutdownSpreadLog(t, context.Background(), time.Millisecond)
 	for _, want := range []string{"sockets=3", "window=1ms", "asked=1ms"} {
 		if !strings.Contains(out, want) {
@@ -1356,7 +1388,7 @@ func TestGoAwaySpreadSetsTheCeilingOfTheWindowShutdownLogs(t *testing.T) {
 	}
 }
 
-func TestWithNoGoAwaySpreadTheWindowIsOneMillisecondASocketAsBefore(t *testing.T) {
+func TestWithNoWebSocketCloseSpreadTheWindowIsOneMillisecondASocketAsBefore(t *testing.T) {
 	out := shutdownSpreadLog(t, context.Background(), 0)
 	if !strings.Contains(out, "window=3ms") || !strings.Contains(out, "asked=3ms") || strings.Contains(out, "cut short") {
 		t.Fatalf("the default window changed:\n%s", out)
@@ -1374,7 +1406,7 @@ func TestShutdownSaysWhenHalfOfItsContextCutTheGoAwayWindowShorterThanAskedFor(t
 	}
 }
 
-func TestTheStartUpSettingsMarkTheGoAwaySpreadDefaultOrCustom(t *testing.T) {
+func TestTheStartUpSettingsMarkTheWebSocketCloseSpreadDefaultOrCustom(t *testing.T) {
 	for _, tc := range []struct {
 		spread        time.Duration
 		value, source string
@@ -1383,7 +1415,7 @@ func TestTheStartUpSettingsMarkTheGoAwaySpreadDefaultOrCustom(t *testing.T) {
 		{10 * time.Second, "10s", "custom"},
 	} {
 		lb := &logBuf{}
-		app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(lb, nil)), GoAwaySpread: tc.spread})
+		app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(lb, nil)), WebSocketCloseSpread: tc.spread})
 
 		app.Public().WebSocket("/rooms/{id}", newRoom().join)
 		bites.StartForTest(app)

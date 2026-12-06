@@ -122,6 +122,7 @@ field JSONSchema.Open bool
 field JSONSchema.Properties []JSONProperty
 field JSONSchema.Type string
 field Limits.BodyTimeout time.Duration
+field Limits.HandlerTimeout time.Duration
 field Limits.HandshakeTimeout time.Duration
 field Limits.HeadTimeout time.Duration
 field Limits.HeartbeatInterval time.Duration
@@ -159,14 +160,14 @@ field OK.Body T
 field OK.Cookies []SetCookie
 field OK.ETag ETag
 field OK.Header Header
-field Options.AnyWebSocketOrigin bool
+field Options.AcceptUnknownQueryKeys bool
+field Options.AnyOrigin bool
 field Options.AuthRealm string
 field Options.Clock Clock
 field Options.ComponentTimeout time.Duration
 field Options.Compression *Compression
 field Options.Decompression []Decoder
 field Options.ErrorMapper func(error) *StatusError
-field Options.GoAwaySpread time.Duration
 field Options.Health Health
 field Options.Hosts []string
 field Options.Limits Limits
@@ -174,14 +175,14 @@ field Options.Logger *slog.Logger
 field Options.Naming NamingPolicy
 field Options.NoParking bool
 field Options.Observers []Observer
-field Options.RejectUnknownQueryKeys bool
+field Options.Origins []string
 field Options.ShutdownDelay time.Duration
 field Options.ShutdownGrace time.Duration
 field Options.TraceContext TraceContext
 field Options.TrustedProxies TrustedProxies
 field Options.Types []TypeInfo
+field Options.WebSocketCloseSpread time.Duration
 field Options.WebSocketCompression *WebSocketCompression
-field Options.WebSocketOrigins []string
 field Outcome.Abandoned bool
 field Outcome.Duration time.Duration
 field Outcome.Err error
@@ -238,6 +239,7 @@ field SessionOptions.Cookie string
 field SessionOptions.Domain string
 field SessionOptions.Keys []Key
 field SessionOptions.MaxAge time.Duration
+field SessionOptions.MaxLifetime time.Duration
 field SessionOptions.NotSecure bool
 field SessionOptions.Path string
 field SessionOptions.RefreshAfter time.Duration

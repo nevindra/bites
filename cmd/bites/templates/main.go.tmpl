@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"[[.Core]]"
 	"[[.Core]]/migrate"
@@ -29,6 +30,10 @@ type Settings struct {
 	// them, or every client has the balancer's address and the limits by address limit them all
 	// together.
 	TrustedProxies [[`bites.Opt[[]netip.Prefix]`]] `env:"APP_TRUSTED_PROXIES" flag:"trusted-proxies"`
+	// ShutdownDelay is how long the app keeps serving after a stop signal while readiness fails,
+	// so the load balancer stops sending before the listener closes. Set it to about the
+	// balancer's lag; with 0 a rolling deploy drops requests.
+	ShutdownDelay time.Duration `env:"APP_SHUTDOWN_DELAY" flag:"shutdown-delay" default:"5s"`
 [[- if .Auth]]
 	// SessionKey seals the session cookies: 64 hexadecimal characters, openssl rand -hex 32.
 	SessionKey bites.Key `env:"APP_SESSION_KEY"`

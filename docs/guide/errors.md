@@ -109,7 +109,7 @@ Return a [`StatusError`](../reference/errors.md#statuserror) to answer with a st
 | [`UnprocessableEntity`](../reference/errors.md#unprocessableentity) | 422 |
 | [`PreconditionRequired`](../reference/errors.md#preconditionrequired) | 428 |
 | [`TooManyRequests`](../reference/errors.md#toomanyrequests) | 429 |
-| [`InternalServerError`](../reference/errors.md#internalservererror) | 500 |
+| [`InternalServerError`](../reference/errors.md#internalservererror) | 500: the message goes to the log, the client reads only the title |
 | [`NotImplemented`](../reference/errors.md#notimplemented) | 501 |
 | [`BadGateway`](../reference/errors.md#badgateway) | 502 |
 | [`ServiceUnavailable`](../reference/errors.md#serviceunavailable) | 503 |
@@ -280,7 +280,7 @@ app := bites.New(bites.Options{ErrorMapper: func(err error) *bites.StatusError {
 	case errors.As(err, &pg) && pg.Code == "23505": // unique_violation
 		return bites.Conflict("already exists").WithCode("duplicate")
 	case errors.As(err, &pg) && (pg.Code == "23503" || pg.Code == "23514"): // foreign_key, check
-		return bites.UnprocessableEntity("the record breaks a rule")
+		return bites.BadRequest("the record breaks a rule")
 	}
 	return nil
 }})
@@ -298,6 +298,8 @@ A handler then returns `fmt.Errorf("insert order: %w", err)` and the client gets
 ## An unknown error is a 500 with no detail
 
 An error with no status in its chain is a 500 with no message. It is logged with the method and path. What went wrong stays in your log, and the client learns nothing about your database.
+
+The same holds for `InternalServerError`: its message is logged, never sent. Every 5xx status error is logged at **Error** with the whole chain, wrapping text included, and a 4xx is not logged.
 
 ```http
 HTTP/1.1 500 Internal Server Error

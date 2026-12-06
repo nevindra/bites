@@ -315,7 +315,7 @@ A middleware that could not work is refused before the first request, naming whe
 - A `nil` `UseEach` function panics at the call. An error returned by one is returned by `App.Check` naming the route.
 - A `Use`, `UseEach` or `Provide` after `Check` panics, since the routes are already compiled. Before it, the order of these calls and of the routes never matters.
 
-What cannot be caught is what a middleware does at run time, because a middleware is opaque beyond what its `MiddlewareInfo` states. A [`Timeout`](./first-party-middleware.md#cutting-off-a-slow-handler) on a route that returns a stream bounds only the time to produce it.
+What cannot be caught is what a middleware does at run time, because a middleware is opaque beyond what its `MiddlewareInfo` states. A [`Timeout`](./first-party-middleware.md#cutting-off-a-slow-handler) on a route that returns a stream is refused, since the stream runs after the handler returns.
 
 ## Cost
 

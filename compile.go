@@ -347,7 +347,7 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 			}
 		}
 	}
-	if c.cfg.unknownQuery == queryReject || (c.cfg.unknownQuery == queryInherit && c.a.rejectUnknownQuery) {
+	if c.cfg.unknownQuery == queryReject || (c.cfg.unknownQuery == queryInherit && !c.a.acceptUnknownQuery) {
 		if p.query == nil {
 			// A route without a query field takes no query: an empty section makes the same check,
 			// so a misspelled key is no more welcome here than where it has neighbours.
@@ -1096,7 +1096,7 @@ func (c *compiler) csvField(kind secKind, tf textField, t reflect.Type, pk wire.
 
 // mapFieldOf compiles a map in the query, the members of a deepObject: `filter[name]=x&filter[age]=3`
 // fills map[string]V (ADR 0042). The key is decoded by the key type's own text decoding, so a key type
-// with Values lists the keys that are allowed, and the value by V's, as any text value is.
+// whose UnmarshalText accepts only some keys lists the keys that are allowed, and the value by V's, as any text value is.
 func (c *compiler) mapFieldOf(kind secKind, tf textField, t reflect.Type, pk wire.PresenceKind, off, vOff, fOff uintptr) (textField, error) {
 	if kind != secQuery {
 		return tf, refusalf("%s is a map, which only a query value reads, as ?%s[key]=value; a %s holds one value for each name, so give each key its own field", tf.goPath, tf.wire, secNames[kind])

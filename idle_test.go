@@ -50,16 +50,21 @@ func heapAndStack() uint64 {
 }
 
 // settle is how long the test waits after opening connections: past the engine's 100 ms, so every
-// idle connection has parked, or with WithoutParking waits on a fresh goroutine's stack (ADR 0005).
+// idle connection has parked, or with Options.NoParking waits on a fresh goroutine's stack (ADR 0005).
 // tlsIdleCeiling is 20% over the 11.9 KB measured in docs/research/tls-idle at 4d6702c (ADR 0017), for a
-// connection kept on a goroutine (WithoutParking).
+// connection kept on a goroutine (Options.NoParking).
 const tlsIdleCeiling uint64 = 14500
 
-// The ceilings of a parked connection (ADR 0005): 20% over what this test measured when parking
-// was built (1,170 B plain and 7,606 B over TLS, docs/research/parking).
+// The ceilings of a parked connection (ADR 0005, ADR 0003): about 15% over what this test measures
+// in its own 1,000-connection steps, 1,153 to 1,191 B plain, 1,177 to 1,292 B with the PROXY
+// protocol and 7,606 B over TLS (docs/research/parking), not over the 894 B that 10,000 to 20,000
+// connections give, which a test of 2,200 connections cannot reach. Design review 2026-12-06
+// item 43 tightened the plain ceiling from 1,400 B and gave the PROXY one its own; the final pass
+// of that review must run this test three times to confirm both hold.
 const (
-	parkedIdleCeiling    uint64 = 1400
-	parkedTLSIdleCeiling uint64 = 9100
+	parkedIdleCeiling      uint64 = 1370
+	parkedPROXYIdleCeiling uint64 = 1480
+	parkedTLSIdleCeiling   uint64 = 9100
 )
 
 const settle = 300 * time.Millisecond
@@ -114,9 +119,9 @@ func TestTheMarginalHeapAndStackOfAnIdleConnectionThroughTheWholeAppStaysUnderIt
 }
 
 // The same gate for a connection whose listener reads the PROXY protocol (ADR 0058): what it adds
-// is the 80-byte proxyConn, within the same ceiling.
+// is the 80-byte proxyConn, within a ceiling of its own.
 func TestTheMarginalHeapAndStackOfAnIdlePROXYProtocolConnectionStaysUnderItsCeiling(t *testing.T) {
-	t.Run("parked", func(t *testing.T) { idleMarginal(t, false, false, true, parkedIdleCeiling) })
+	t.Run("parked", func(t *testing.T) { idleMarginal(t, false, false, true, parkedPROXYIdleCeiling) })
 }
 
 // The same gate over TLS (ADR 0017): every connection has done its handshake and been served one

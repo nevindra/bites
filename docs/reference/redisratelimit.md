@@ -10,7 +10,7 @@
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379"}) // Valkey too
 store := redisratelimit.New(client)
 app.Manage(store) // optional: an unreachable Redis stops the start, naming the Store
-perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store})
+perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store, OnStoreError: limit.FailClosed})
 ```
 
 There is no table to create and nothing to sweep: a bucket is one key, and Redis deletes it when its TTL ends. A Store is a [Component](./app.md#appmanage) with one facet, [`Check`](#redisratelimitstorecheck), so giving it to `app.Manage` makes a Redis that does not answer a refusal of the start instead of a 500 on the first limited request; a Store that is not given to `Manage` works the same without the check.
@@ -89,6 +89,14 @@ type Store struct { /* unexported */ }
 ```
 
 Store implements `limit.Store` over Redis or Valkey. Make one with `New`; the zero value is not usable. It is safe for concurrent use, any number of limiters may share it, and any number of instances may share a Redis. A Redis error is returned wrapped, `redisratelimit: <operation>: <error>`, with `errors.Is` and `errors.As` working through it; a limiter answers a store error with a 500 and so fails closed.
+
+### `redisratelimit.Store.Reset`
+
+```go
+func (s *Store) Reset(ctx context.Context, limiter, key string) error
+```
+
+Reset deletes the key of the bucket of `key` for `limiter`, so the key's next `Take` finds a full bucket, as [`limit.Store`](./limit.md#limitstore) defines. A key with no bucket is not an error. You do not call it: [`limit.Rate.Reset`](./limit.md#limitratereset) does.
 
 ### `redisratelimit.Store.Take`
 

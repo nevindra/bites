@@ -291,21 +291,21 @@ A context that is already done stops the app at once. A test drains with [`bitet
 
 ## Spreading the WebSocket closes of a rolling deploy
 
-During a rolling deploy every WebSocket of the old instance reconnects to the instances that remain. [`Options.GoAwaySpread`](../reference/websocket.md#optionsgoawayspread) sets the longest window over which the drain spreads those closes.
+During a rolling deploy every WebSocket of the old instance reconnects to the instances that remain. [`Options.WebSocketCloseSpread`](../reference/websocket.md#optionswebsocketclosespread) sets the longest window over which the drain spreads those closes.
 
 The window is 1 ms a socket, at most the spread (**3 seconds** when you give nothing), and at most half of what is left of the grace. With 20,000 sockets the default tells about 6,700 clients a second to leave. If the instances that stay cannot take that, give a wider window:
 
 <!-- compiles: decls -->
 ```go
 func newChatApp() *bites.App {
-	return bites.New(bites.Options{GoAwaySpread: 10 * time.Second})
+	return bites.New(bites.Options{WebSocketCloseSpread: 10 * time.Second})
 }
 ```
 - **It is a ceiling, not a delay.** 2,000 sockets under 10 seconds are still spread over 2 seconds, so a small deploy is not slowed.
 - **Give `ShutdownGrace` more than twice the spread**, counted from when the drain starts: [`Options.ShutdownDelay`](../reference/observability.md#optionsshutdowndelay) and the Components' stops spend the grace too. Set the orchestrator's grace period to match (`terminationGracePeriodSeconds` in Kubernetes).
 - **Read the log.** The drain logs `bites: shutdown: WebSocket Close 1001 spread` with the `sockets`, the `window` it used and the `asked` window. When half of the grace cut the window, it is a warning that says so. The cure is a longer grace period, not a larger spread.
 - **Clients still decide when they arrive.** Write them to reconnect with a back-off and jitter of their own. A client that retries at once undoes the spread.
-- `GoAwaySpread` is not `Options.ShutdownDelay`. The delay keeps the listener open for a balancer that learns late. The spread paces the clients leaving.
+- `WebSocketCloseSpread` is not `Options.ShutdownDelay`. The delay keeps the listener open for a balancer that learns late. The spread paces the clients leaving.
 - `New` panics for a negative window.
 
 ## Services that live as long as the app
@@ -466,6 +466,7 @@ func newProbed() *bites.App {
 - Both are answered before app middleware, so an auth middleware does not refuse a probe and a rate limiter does not count one.
 - Both are not in the API document, not in the access log and not in the metrics.
 - A route registered at a health path is refused by `Check`, naming both.
+- While a Component starts (a migration, a cache warm-up), the app accepts no request, so `/livez` does not answer either. Give the orchestrator a `startupProbe` on `/livez` that outlasts the longest migration, or a liveness probe kills the pod in a loop.
 
 ```http
 GET /readyz HTTP/1.1
@@ -481,7 +482,8 @@ Readiness checks no dependency. A readiness that pinged Postgres would take ever
 
 Set the delay behind any balancer. Kubernetes removes a terminating pod's endpoint, and kube-proxy and the ingress apply that some seconds later. An AWS target group notices a failed readiness only after its interval times its threshold.
 
-- During the delay the listener is open and requests are served as usual, with readiness failing. Then the app drains as above.
+- During the delay the listener is open and requests are served as usual, with readiness failing. Every answer carries `Connection: close`, so the balancer's pooled connections retire one answer at a time instead of being reset when the idle ones close. Then the app drains as above.
+- The default is **0**, because only you know the balancer's lag; a rolling deploy with 0 drops requests. A [generated app](./new-application.md#the-settings) reads `APP_SHUTDOWN_DELAY`, **5 seconds** by default.
 - The delay is bounded by half of `ShutdownGrace`. With a 25-second grace and a 5-second delay the drain still has 20 seconds.
 - It runs on the app's clock, so a test moves a `bitetest.Clock` instead of waiting.
 
@@ -563,6 +565,8 @@ func newLogged() *bites.App {
 ## Behind a load balancer
 
 No proxy is trusted by default. The client address is the socket's, and `X-Forwarded-For` is just a header. A client cannot forge its address or scheme. Behind a balancer, [`Request.RemoteAddr`](../reference/middleware.md#requestremoteaddr) is the balancer's address.
+
+The first time a request from a peer that is not listed carries `X-Forwarded-For`, `X-Real-IP` or `Forwarded`, the app logs one Warn naming the peer and the header. The header is still ignored. If the peer is your balancer, name it:
 
 Name your balancers with [`Options.TrustedProxies`](../reference/app.md#trustedproxies). From then on:
 

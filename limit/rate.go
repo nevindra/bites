@@ -44,22 +44,47 @@ type RateOptions struct {
 	// keeps each one's buckets under its Name.
 	Store Store
 
+	// OnStoreError says what the limit does when Store returns an error: FailClosed answers the
+	// request with the error (a 500), FailOpen lets the request through and logs the error at
+	// Warn. It is required with Store, because the choice is the application's (a limit that
+	// protects a sign-in may want FailClosed, one that only smooths load FailOpen), and refused
+	// without one, since the in-memory store cannot fail.
+	OnStoreError FailMode
+
 	// MaxKeys bounds the in-memory store: 100,000 keys when zero, about 5 MB (50 B a key). It is
 	// refused together with Store.
 	MaxKeys int
 }
+
+// FailMode is what a Rate does when its Store returns an error (RateOptions.OnStoreError). The
+// zero value is no choice, which NewRate refuses together with a Store.
+type FailMode int
+
+const (
+	// FailClosed answers a request whose bucket the store could not read with the store's error,
+	// a 500. While the store is down, every request the limit covers fails.
+	FailClosed FailMode = iota + 1
+	// FailOpen lets a request whose bucket the store could not read go on, with no RateLimit
+	// headers, and logs the error at Warn on every such request. While the store is down the
+	// limit does not limit.
+	FailOpen
+)
 
 // Store keeps the buckets of Rate limiters outside the process, so several instances share them
 // (Redis, Postgres). Take spends Take.Cost requests of the bucket of Take.Key for the limiter
 // Take.Limiter, at bites.Now(ctx), for a bucket of Take.Burst requests that earns one back every
 // Take.Interval, and says what is left. A store keeps the buckets of each Limiter apart, so two
 // limiters with one key never share a bucket. It must be atomic for a limiter and a key: two
-// instances taking at once must not both get the last request. An error is the answer to the
-// request (a 500): a store that should fail open returns Allowed with its error swallowed, a
-// choice ADR 0055 leaves to the application. bitetest.TestRateLimitStore holds a Store to this
-// contract.
+// instances taking at once must not both get the last request. An error is handled as the
+// limit's RateOptions.OnStoreError says: FailClosed answers the request with it (a 500), FailOpen
+// logs it and lets the request through, so a store needs no wrapper to fail open.
+// bitetest.TestRateLimitStore holds a Store to this contract.
 type Store interface {
 	Take(ctx context.Context, t Take) (Decision, error)
+	// Reset forgets the bucket of key for limiter, so the key's next Take finds a full bucket.
+	// A key with no bucket is not an error, and no other key or limiter is touched. A Rate calls
+	// it from Rate.Reset, which a sign-in uses to forgive the tries of a user who got in.
+	Reset(ctx context.Context, limiter, key string) error
 }
 
 // Take is one request to a Store: what to spend, from which bucket. A Rate fills every field.
@@ -97,6 +122,7 @@ type Rate struct {
 	burst    int
 	key      func(bites.Request) string
 	store    Store
+	failOpen bool
 	mem      *memoryBuckets
 	name     string
 	policy   string // the RateLimit-Policy value, built once
@@ -135,11 +161,18 @@ func NewRate(o RateOptions) *Rate {
 	if o.MaxKeys > 0 && o.Store != nil {
 		refuse(fn, "MaxKeys is given with a Store: MaxKeys bounds the in-memory store, which a Store replaces, so bound the Store's own memory instead")
 	}
+	if o.Store != nil && o.OnStoreError != FailClosed && o.OnStoreError != FailOpen {
+		refuse(fn, "Store is given with no OnStoreError: say what the limit does while the store is down, limit.FailClosed to answer every request it covers with a 500, or limit.FailOpen to let them through with a Warn in the log")
+	}
+	if o.Store == nil && o.OnStoreError != 0 {
+		refuse(fn, "OnStoreError is given with no Store: it says what a failing Store does, and the in-memory store cannot fail, so remove it or give the Store")
+	}
 	l := &Rate{
 		interval: o.Period / time.Duration(o.Limit),
 		burst:    o.Burst,
 		key:      o.Key,
 		store:    o.Store,
+		failOpen: o.OnStoreError == FailOpen,
 		name:     o.Name,
 		policy:   `"` + o.Name + `";q=` + strconv.Itoa(o.Limit) + ";w=" + strconv.FormatInt(int64(o.Period/time.Second), 10),
 	}
@@ -179,7 +212,11 @@ func (l *Rate) Serve(ctx context.Context, req bites.Request, next bites.Next) (b
 		d, err = l.takeAddr(ctx, req)
 	}
 	if err != nil {
-		return bites.Response{}, err
+		if !l.failOpen {
+			return bites.Response{}, err
+		}
+		l.warnOpen(ctx, err)
+		return next.Call(ctx), nil
 	}
 	if !d.Allowed {
 		return bites.Response{}, l.refusal(d)
@@ -214,12 +251,44 @@ func (l *Rate) Describe() bites.MiddlewareInfo {
 func (l *Rate) Allow(ctx context.Context, key string) error {
 	d, err := l.take(ctx, bites.Now(ctx), key)
 	if err != nil {
+		if l.failOpen {
+			l.warnOpen(ctx, err)
+			return nil
+		}
 		return err
 	}
 	if !d.Allowed {
 		return l.refusal(d)
 	}
 	return nil
+}
+
+// Reset forgets key's bucket, so its next request finds the bucket full: what a sign-in calls
+// once the password was right, so the tries a user spent typing it wrongly do not count against
+// them later. It is for a key given to Allow or made by RateOptions.Key; the address a Rate
+// limits by itself has no string key to reset. It does not lift a limit another Rate keeps: reset
+// each Rate whose tries should be forgiven, and not the loose one that bounds an attacker who
+// spreads guesses over many addresses. A Store that fails is handled as Allow handles it: its error
+// is returned under FailClosed, and logged and dropped under FailOpen.
+func (l *Rate) Reset(ctx context.Context, key string) error {
+	if l.mem != nil {
+		l.mem.reset(unsafe.Slice(unsafe.StringData(key), len(key)))
+		return nil
+	}
+	if err := l.store.Reset(ctx, l.name, key); err != nil {
+		if l.failOpen {
+			l.warnOpen(ctx, err)
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// warnOpen logs a store error the limit let the request through on (FailOpen).
+func (l *Rate) warnOpen(ctx context.Context, err error) {
+	bites.Logger(ctx).Warn("bites: a limit's store failed and the request was let through (OnStoreError is FailOpen); the limit does not limit while the store is down",
+		"limiter", l.name, "error", err)
 }
 
 func (l *Rate) refusal(d Decision) error {

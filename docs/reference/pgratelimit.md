@@ -10,8 +10,8 @@
 db := pg.Open(cfg.DatabaseURL, pg.Options{})
 store := pgratelimit.New(db)
 app.Manage(db, store) // the pool makes the table at start; the store checks it and sweeps it
-perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store})
-invites := limit.NewRate(limit.RateOptions{Name: "invite", Limit: 20, Period: time.Hour, Store: store})
+perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store, OnStoreError: limit.FailClosed})
+invites := limit.NewRate(limit.RateOptions{Name: "invite", Limit: 20, Period: time.Hour, Store: store, OnStoreError: limit.FailClosed})
 ```
 
 A bucket is one row, the time it is next full (GCRA, as the in-memory store keeps it). The table, as version 1 of `Migrations` makes it for the default name:
@@ -121,6 +121,14 @@ func (s *Store) Take(ctx context.Context, t limit.Take) (limit.Decision, error)
 ```
 
 Take spends `t.Cost` requests (one when zero) of the bucket of `t.Key` for the limiter `t.Limiter` at `bites.Now(ctx)`, for a bucket of `t.Burst` requests that earns one back every `t.Interval`, and says what is left, as [`limit.Store`](./limit.md#limitstore) defines. It is one statement (`INSERT ... ON CONFLICT DO UPDATE ... WHERE ... RETURNING`), atomic for a limiter and a key across every instance that shares the table, so two callers never both get the last request. A refused request writes no new version of the row, so a client that keeps trying does not push its own `RetryAfter` away; its `RetryAfter` and `Reset` are read from the row as the statement began, so under heavy contention on one key `RetryAfter` can be a little early and is never negative. A `Burst` under one, an `Interval` that is not positive, a `Cost` that is negative or above `Burst`, or a `Burst` and `Interval` whose bucket does not fit in an int64 of nanoseconds is an error that says what to change, as is a failure of the database. You do not call it: the `limit.Rate` does.
+
+### `pgratelimit.Store.Reset`
+
+```go
+func (s *Store) Reset(ctx context.Context, limiter, key string) error
+```
+
+Reset deletes the row of the bucket of `key` for `limiter`, so the key's next `Take` finds a full bucket, as [`limit.Store`](./limit.md#limitstore) defines. A key with no row is not an error. You do not call it: [`limit.Rate.Reset`](./limit.md#limitratereset) does.
 
 ### `pgratelimit.Store.Sweep`
 

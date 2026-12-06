@@ -18,7 +18,7 @@ import (
 func main() {
 	flag.Parse()
 	common.StartStats()
-	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), AnyWebSocketOrigin: true})
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), AnyOrigin: true})
 
 	app.Public().WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[[]byte]) (bites.Inbox[[]byte], error) {
 		return bites.Inbox[[]byte]{OnMessage: func(_ context.Context, m []byte) error { return s.Send(m) }}, nil

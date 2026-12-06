@@ -262,11 +262,11 @@ func TestBracketsInTheWrongPlaceAreA400NamingTheKeyAndWhatToSend(t *testing.T) {
 }
 
 func TestAKeyThatIsNotTheMapsNameIsAnUnknownKeyAsBefore(t *testing.T) {
-	srv := mapSrv(t)
+	srv := mapSrv(t, func(o *bites.Options) { o.AcceptUnknownQueryKeys = true })
 	if r := getMap(srv, "/m?page=1&filters[a]=x&[a]=y&other[b]=z&filter[a]=1"); r.Status != 200 || r.Text() != `{"a":"1"}` {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
-	strict := mapSrv(t, func(o *bites.Options) { o.RejectUnknownQueryKeys = true })
+	strict := mapSrv(t)
 	wantProblem(t, getMap(strict, "/m?page=1&filter[a]=1&filters[a]=x"), 400,
 		`{"title":"Bad Request","status":400,"errors":[{"location":"query.filters[a]","message":"unknown query parameter; this route takes filter[key], page"}]}`)
 }

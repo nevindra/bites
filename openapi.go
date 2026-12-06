@@ -282,7 +282,7 @@ func MediaType(media string) RouteOption {
 // route of a group, so the API document lists it on every success status beside the ones the
 // framework states itself (a Created's Location, a File's ETag): T is the Go type of the value
 // and gives the header's schema, as it does for a Query field (a string, a number, a bool, a
-// named type with Length, Range, Pattern, Format or an Example method), and description says
+// named type of one of those), and description says
 // what the header means. The header is optional: a handler that always sets it says so in the
 // description. It is stated, not checked: a header not named is still sent, and a handler sends
 // one only through the Header of the value it returns, as before (ADR 0009).
@@ -1132,7 +1132,7 @@ func toAny(ss []string) []any {
 // parameters lists the fields of a text section as OpenAPI parameters. A field a Provider fills is
 // not in a section, so it is not a parameter.
 func (a *App) parameters(reg *openapi.Registry, s *textSection, in string) ([]any, error) {
-	if s == nil {
+	if s == nil || len(s.fields) == 0 { // the empty query section of a route that takes no query is no parameter
 		return nil, nil
 	}
 	descs, err := sectionDescriptions(s)
@@ -1301,7 +1301,7 @@ func sortedKeys(m map[string]string) []string {
 
 // textSchema is the schema of one text value. A type text decodes but the JSON schema generator
 // cannot describe is documented as a string, which is what it is on the wire.
-// An Example method its type's own rules refuse is the one error returned: it is a mistake of the
+// An example tag its field's own rules refuse is the one error returned: it is a mistake of the
 // application, and the document would state a value no client could send.
 func (a *App) textSchema(reg *openapi.Registry, t reflect.Type) (map[string]any, error) {
 	s, err := reg.Schema(t, openapi.Request)

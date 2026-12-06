@@ -371,7 +371,7 @@ func (c *conn) runStream(f *fault) (outcome int, panicked bool) {
 	chunked := req.Minor >= 1 && !sized
 	// A request body not read is not drained for a stream, and HTTP/1.0 ends the body by closing,
 	// except for a sized one, which says where it ends.
-	keep := req.KeepAlive && req.Minor >= 1 && !ex.closeAfter && !s.shutting.Load() && ex.bodyState != bodyUnread
+	keep := req.KeepAlive && req.Minor >= 1 && !ex.closeAfter && !s.shutting.Load() && !s.retiring.Load() && ex.bodyState != bodyUnread
 	if bytes.Equal(req.Method, headMethod) {
 		head := c.streamHead(chunked, keep, sized, length)
 		c.setWriteDeadline(s.now().Add(s.o.WriteTimeout))

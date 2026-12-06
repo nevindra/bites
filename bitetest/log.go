@@ -70,7 +70,7 @@ func (s *sink) report() {
 			}
 		}
 		if !covered {
-			s.tb.Errorf("bitetest: the app logged a framework mistake: its code made the framework answer a 500 or panic after the handler ran, and a client that retries repeats the write. Fix the code, or call c.ExpectMistake(\"<part of the message>\") if this test means to provoke it:\n\t%s", m)
+			s.tb.Errorf("bitetest: the app logged a framework mistake: its code made the framework answer a 500, panic or name a location the route lacks after the handler ran, and a client that retries repeats the write. Fix the code, or call c.ExpectMistake(\"<part of the message>\") if this test means to provoke it:\n\t%s", m)
 		}
 	}
 	for _, e := range expected {

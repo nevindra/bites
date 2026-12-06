@@ -25,7 +25,7 @@
 //	db := pg.Open(cfg.DatabaseURL, pg.Options{})
 //	store := pgratelimit.New(db)
 //	app.Manage(db, store)
-//	perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store})
+//	perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store, OnStoreError: limit.FailClosed})
 package pgratelimit
 
 import (
@@ -106,7 +106,7 @@ type Store struct {
 	running atomic.Bool
 }
 
-type queries struct{ take, read, sweep, schema string }
+type queries struct{ take, read, reset, sweep, schema string }
 
 // New returns a Store on db with the default table and sweep; it connects nothing and creates
 // nothing. db is the application's pool, the *pg.Pool of pg.Open, or any DB. New panics, naming
@@ -161,6 +161,7 @@ up AS (
 )
 SELECT (SELECT tat FROM up), (SELECT tat FROM cur)`,
 		read:  `SELECT tat FROM ` + t + ` WHERE key_hash = $1`,
+		reset: `DELETE FROM ` + t + ` WHERE key_hash = $1`,
 		sweep: fmt.Sprintf(`DELETE FROM %[1]s WHERE key_hash IN (SELECT key_hash FROM %[1]s WHERE tat < $1 LIMIT %d FOR UPDATE SKIP LOCKED)`, t, sweepBatch),
 		schema: fmt.Sprintf(`CREATE UNLOGGED TABLE IF NOT EXISTS %[1]s (
 	key_hash bytea PRIMARY KEY,
@@ -287,6 +288,16 @@ func (s *Store) Take(ctx context.Context, tk limit.Take) (limit.Decision, error)
 		RetryAfter: time.Duration(retry),
 		Reset:      time.Duration(tat - t),
 	}, nil
+}
+
+// Reset deletes the bucket of key for limiter, so the key's next Take finds a full one (see
+// limit.Store). A key with no row is not an error. Any failure of the database is an error, which
+// a limit.Rate handles as OnStoreError says.
+func (s *Store) Reset(ctx context.Context, limiter, key string) error {
+	if _, err := s.db.Exec(ctx, s.q.reset, hash(limiter, key)); err != nil {
+		return fmt.Errorf("pgratelimit: reset: %w", s.unmanaged(err))
+	}
+	return nil
 }
 
 // Sweep deletes the rows whose bucket has been full for longer than sweepGrace, in batches of

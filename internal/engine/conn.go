@@ -864,7 +864,7 @@ func (c *conn) handle() bool {
 		return true
 	}
 
-	keep := req.KeepAlive && !ex.closeAfter && !panicked && !s.shutting.Load()
+	keep := req.KeepAlive && !ex.closeAfter && !panicked && !s.shutting.Load() && !s.retiring.Load()
 	drain := int64(0)
 	if keep && ex.bodyState == bodyUnread {
 		switch {

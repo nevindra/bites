@@ -10,7 +10,7 @@ import (
 
 // mapField is what a text field that is a map in a Query adds (ADR 0042): `filter[name]=x` fills
 // map[K]V, the OpenAPI deepObject style. The key is decoded by K's own text decoding and the value
-// by V's, so a K with Values lists the keys that are allowed. The zero value is every other field.
+// by V's, so a K whose UnmarshalText accepts only some keys lists the keys that are allowed. The zero value is every other field.
 type mapField struct {
 	mapT, keyT, valT reflect.Type
 	mapIdx           int // the index in the section's maps

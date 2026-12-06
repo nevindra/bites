@@ -282,6 +282,8 @@ Each key is a topic made when its first socket subscribes and dropped when its l
 
 `Subscribe` returns an error for an empty key, and for one the broker does not carry, so return it from the handler. Take the key from what the handler knows (the User from a Provider, a room id it checked against the database), never straight from a client's message. The family holds a key for as long as a socket is in it.
 
+A family holds at most **1,000,000** keys (`TopicsOptions.MaxKeys`) and a socket is in at most **256** topics (`MaxKeysPerSocket`). A `Subscribe` past either returns an error wrapping `realtime.ErrTooManyKeys`; return it from the handler.
+
 A publish encodes and frames the message once and queues the same frame on every subscriber. It never blocks: a subscriber whose queue is full is closed and does not hold the others. A socket leaves every topic when it closes, so your own registry never leaks a closed socket.
 
 A message for one user, or for the members of a private room only, goes on a key of their own. A publish is one frame for every subscriber, so it cannot carry something meant for one of them. Examples are the sender's own acknowledgement, or a private room's activity that another member of the Space must not see.
@@ -556,16 +558,17 @@ Other origins are listed:
 <!-- compiles: body -->
 ```go
 // for every WebSocket route of the app
-app = bites.New(bites.Options{WebSocketOrigins: []string{"https://app.example.com"}})
+app = bites.New(bites.Options{Origins: []string{"https://app.example.com"}})
 
 // for one route; the route's list replaces the app's
 app.Public().WebSocket("/chat", (&Chat{}).Join, bites.AllowOrigins("https://app.example.com", "http://localhost:5173"))
 ```
 
-- [`Options.WebSocketOrigins`](../reference/websocket.md#optionswebsocketorigins) sets the app's list, the origins of your own pages. [`CSRF`](../reference/security.md#csrfoptions) with no `Origins` takes the same list, so a page with forms and sockets is named once. See the [security guide](./security.md#refusing-cross-site-forgeries).
+- [`Options.Origins`](../reference/websocket.md#optionsorigins) sets the app's list, the origins of your own pages. [`CSRF`](../reference/security.md#csrfoptions) with no `Origins` takes the same list, so a page with forms and sockets is named once. See the [security guide](./security.md#refusing-cross-site-forgeries).
 - [`AllowOrigins`](../reference/websocket.md#alloworigins) sets a route's or a group's list and narrows the app's. When the app has a list, an origin outside it panics at Registration (`WebSocket /chat: AllowOrigins("https://other.example") is not in the app's list ...`). To give one route an origin of its own, add it to the app's list, or give the app no list and list origins per route.
+- The request's own host matches when the Origin's scheme is the connection's: `https` over the app's TLS, or what a trusted proxy's `X-Forwarded-Proto` says. With neither, the scheme is not compared.
 - Each entry is a full origin, `scheme://host[:port]`, compared exactly after lower-casing.
-- [`AllowAnyOrigin`](../reference/websocket.md#allowanyorigin) and [`Options.AnyWebSocketOrigin`](../reference/websocket.md#optionswebsocketorigins) let any site in. They are separate names so the choice shows in review. A route that authenticates by cookie is then open to cross-site hijacking.
+- [`AllowAnyOrigin`](../reference/websocket.md#allowanyorigin) and [`Options.AnyOrigin`](../reference/websocket.md#optionsorigins) let any site in. They are separate names so the choice shows in review. A route that authenticates by cookie is then open to cross-site hijacking.
 - Refused at Registration: `AllowOrigins("*")`, `"null"`, an entry with no scheme, a path or a wildcard, and `AllowAnyOrigin` beside a list.
 
 ```http
@@ -612,7 +615,7 @@ Close a socket with `s.Close(status, reason)`, or by returning an error from `On
 [`Shutdown`](../reference/app.md#applistenandserve) sends every open WebSocket a close with [`CloseGoingAway`](../reference/websocket.md#closegoingaway) (1001).
 
 - Each is sent after a short random delay, **1 ms** a socket and at most **3 seconds**, so thousands of clients do not reconnect in the same millisecond.
-- [`Options.GoAwaySpread`](../reference/websocket.md#optionsgoawayspread) raises the 3 seconds for an app with more sockets than the other instances can take at once. See [deploying](./deploying.md#spreading-the-websocket-closes-of-a-rolling-deploy).
+- [`Options.WebSocketCloseSpread`](../reference/websocket.md#optionswebsocketclosespread) raises the 3 seconds for an app with more sockets than the other instances can take at once. See [deploying](./deploying.md#spreading-the-websocket-closes-of-a-rolling-deploy).
 - `OnClose` sees `CloseGoingAway` whether the client answers or not.
 
 Write the client so that 1001 and 1006 mean "reconnect with a back-off".
@@ -700,7 +703,7 @@ Every instance uses the same name and the shared broker. `Close` on any of them 
 - **A failed publish closes this instance's sockets and returns the count and the error.** The error says the other instances were not told. Retry the `Close`, which is safe to repeat, or report it.
 - **It listens while it holds a socket**, as a key of a `Topics` does. An instance with no socket of the family holds no broker subscription and needs no `Close`.
 - **A gap closes every socket of the family by default.** A broker that reports it may have lost orders (for Postgres, the `LISTEN` connection dropped and came back) cannot say whether a sign-out was among them. So each socket this instance holds is closed with [`CloseServiceRestart`](../reference/websocket.md#closeservicerestart) (1012).
-  - It is spread over a window of 1 ms a socket, at most the app's [`Options.GoAwaySpread`](../reference/websocket.md#optionsgoawayspread). The client reconnects, your Provider authenticates it again and a disabled user is refused. It costs a reconnect of every socket of the family on every reconnect of the broker's connection.
+  - It is spread over a window of 1 ms a socket, at most the app's [`Options.WebSocketCloseSpread`](../reference/websocket.md#optionswebsocketclosespread). The client reconnects, your Provider authenticates it again and a disabled user is refused. It costs a reconnect of every socket of the family on every reconnect of the broker's connection.
 - **`SocketOwnersOptions.OnGap`** replaces that, for an application that would rather log, or check its users in its own database and `Close` the ones signed out. Then a missed sign-out is yours to catch.
 - **A server that hears an order for the sockets of other code**, such as a cache that drops an entry, uses a `Topics` and [`Listen`](../reference/realtime.md#realtimetopicslisten) ([across several instances](#across-several-instances)), not `SocketOwners`.
 
@@ -731,7 +734,7 @@ A browser's `new WebSocket(url)` and `new EventSource(url)` send no header the p
 - **A cookie** needs nothing more. The session user of [security](./security.md#keeping-a-session) is a Provider like any other and works here as on any route.
 - **A ticket:** a token kept by the page's script is exchanged first for a short-lived ticket, which the page puts in the URL. A Provider reads it from a field of its dependencies tagged `query`. A Provider's dependency struct names the source of each field with a `header`, `query` or `cookie` tag.
 
-A Provider may read a `query` field only on a WebSocket route or a route that answers `Events`. It is decoded and checked as the Input's query is, and a strict query (`RejectUnknownQueryKeys`) lets its keys through.
+A Provider may read a `query` field only on a WebSocket route or a route that answers `Events`. It is decoded and checked as the Input's query is, and the unknown-key check of the query lets its keys through.
 
 <!-- compiles: decls -->
 ```go

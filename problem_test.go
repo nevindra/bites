@@ -146,7 +146,7 @@ func dbMapper(err error) *bites.StatusError {
 	case errors.As(err, &db) && db.Code == "23505":
 		return bites.Conflict("already exists").WithCode("duplicate")
 	case errors.As(err, &db) && db.Code == "23503":
-		return bites.UnprocessableEntity("refers to a record that does not exist")
+		return bites.BadRequest("refers to a record that does not exist")
 	}
 	return nil
 }
@@ -171,7 +171,7 @@ func TestAForeignErrorWrappedWithPercentWIsAnsweredByTheErrorMapper(t *testing.T
 		app.Public().Get("/other", failWith(fmt.Errorf("insert: %w", &dbError{Code: "XX000"})))
 	}, func(o *bites.Options) { o.ErrorMapper = dbMapper })
 	wantProblem(t, srv.Do(req("GET", "/dup")), 409, `{"title":"Conflict","status":409,"detail":"already exists","code":"duplicate"}`)
-	wantProblem(t, srv.Do(req("GET", "/fk")), 422, `{"title":"Unprocessable Content","status":422,"detail":"refers to a record that does not exist"}`)
+	wantProblem(t, srv.Do(req("GET", "/fk")), 400, `{"title":"Bad Request","status":400,"detail":"refers to a record that does not exist","errors":[]}`)
 	wantProblem(t, srv.Do(req("GET", "/none")), 404, `{"title":"Not Found","status":404,"detail":"no such record"}`)
 	wantProblem(t, srv.Do(req("GET", "/joined")), 404, `{"title":"Not Found","status":404,"detail":"no such record"}`)
 	// An error the mapper does not know is the 500 it always was, and says nothing.
@@ -474,5 +474,49 @@ func TestTheNamedConstructorsAnswerTheirOwnStatus(t *testing.T) {
 		if e.Status != status || e.Message != "m" {
 			t.Errorf("%d: got %d %q", status, e.Status, e.Message)
 		}
+	}
+}
+
+func TestInternalServerErrorSendsOnlyItsTitleAndLogsItsMessage(t *testing.T) {
+	srv, lb := startLogged(t, func(app *bites.App) {
+		app.Public().Get("/x", failWith(bites.InternalServerError("save failed: relation %q does not exist", "orders")))
+	})
+	r := srv.Do(req("GET", "/x"))
+	wantProblem(t, r, 500, `{"title":"Internal Server Error","status":500}`)
+	if log := lb.String(); !strings.Contains(log, `relation \"orders\" does not exist`) || !strings.Contains(log, "level=ERROR") || !strings.Contains(log, "status=500") {
+		t.Fatalf("the message of a 500 was not logged:\n%s", log)
+	}
+}
+
+func TestAFiveHundredFoundInTheChainIsLoggedWithTheWholeChain(t *testing.T) {
+	srv, lb := startLogged(t, func(app *bites.App) {
+		app.Public().Get("/x", failWith(fmt.Errorf("db: pool exhausted: %w", bites.ServiceUnavailable("busy, try later"))))
+		app.Public().Get("/y", failWith(fmt.Errorf("load: %w", bites.NotFound("no such deal"))), bites.ErrorStatuses(404))
+	})
+	wantProblem(t, srv.Do(req("GET", "/x")), 503, `{"title":"Service Unavailable","status":503,"detail":"busy, try later"}`)
+	if log := lb.String(); !strings.Contains(log, "db: pool exhausted: busy, try later") || !strings.Contains(log, "status=503") {
+		t.Fatalf("a 5xx in the chain was not logged with the wrapping text:\n%s", log)
+	}
+	lb2 := lb.String()
+	wantProblem(t, srv.Do(req("GET", "/y")), 404, `{"title":"Not Found","status":404,"detail":"no such deal"}`)
+	if lb.String() != lb2 {
+		t.Fatalf("a 4xx was logged:\n%s", lb.String())
+	}
+}
+
+func TestAnErrorStatusTheDocumentDoesNotListIsWarnedOfOncePerRouteAndStatus(t *testing.T) {
+	srv, lb := startLogged(t, func(app *bites.App) {
+		app.Public().Get("/a", failWith(bites.NotFound("no such deal")))
+		app.Public().Get("/b", failWith(bites.NotFound("no such deal")), bites.ErrorStatuses(404))
+		app.Public().Get("/c", failWith(bites.NotFound("no such deal")), bites.Undocumented())
+	})
+	for range 3 {
+		srv.Do(req("GET", "/a"))
+		srv.Do(req("GET", "/b"))
+		srv.Do(req("GET", "/c"))
+	}
+	log := lb.String()
+	if n := strings.Count(log, "does not list"); n != 1 || !strings.Contains(log, "route=/a") || !strings.Contains(log, "status=404") {
+		t.Fatalf("want one warning for /a, got %d:\n%s", n, log)
 	}
 }

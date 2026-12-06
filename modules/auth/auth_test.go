@@ -321,6 +321,21 @@ func TestAGuesserAtOneAddressCannotLockTheOwnerOutFromAnother(t *testing.T) {
 	loginFrom(c, "2001:db8:1:2:ffff::3", "ada@example.com", "wrong").Expect(429)
 }
 
+func TestARightPasswordForgivesTheTriesThisAddressSpentOnTheEmailButNotThePerEmailCount(t *testing.T) {
+	s := &store{}
+	s.add(account{ID: 7, Email: "ada@example.com", Hash: hashOfCorrect(t)})
+	c := loginApp(t, newAccounts(t, s, auth.Options[account]{PerClient: clientRate(3), PerEmail: rate(5)}), nil)
+
+	loginFrom(c, "198.51.100.9", "ada@example.com", "wrong one").Expect(401)
+	loginFrom(c, "198.51.100.9", "ada@example.com", "wrong two").Expect(401)
+	loginFrom(c, "198.51.100.9", "ada@example.com", correct).Expect(200) // the third try, forgiven now
+	// The strict bucket is full again: three more tries, where without the reset the next would be a 429.
+	loginFrom(c, "198.51.100.9", "ada@example.com", "wrong three").Expect(401)
+	loginFrom(c, "198.51.100.9", "ada@example.com", "wrong four").Expect(401)
+	// Five tries of the per-email limit are spent (1, 2, 3 above, then these two), so it is not reset.
+	loginFrom(c, "203.0.113.5", "ada@example.com", "wrong five").Expect(429)
+}
+
 func TestTheLooserLimitPerEmailStopsGuessesSpreadOverManyAddresses(t *testing.T) {
 	s := &store{}
 	s.add(account{ID: 7, Email: "ada@example.com", Hash: hashOfCorrect(t)})
@@ -411,11 +426,15 @@ func (failingStore) Take(context.Context, limit.Take) (limit.Decision, error) {
 	return limit.Decision{}, errors.New("the limit store is down")
 }
 
+func (failingStore) Reset(context.Context, string, string) error {
+	return errors.New("the limit store is down")
+}
+
 func TestALimitStoreThatFailsRefusesTheSignInAndNeverLetsItThroughUnlimited(t *testing.T) {
 	s := &store{}
 	s.add(account{ID: 7, Email: "ada@example.com", Hash: hashOfCorrect(t)})
 	a := newAccounts(t, s, auth.Options[account]{
-		PerClient: limit.NewRate(limit.RateOptions{Name: "login-client", Limit: 5, Period: time.Minute, Store: failingStore{}}),
+		PerClient: limit.NewRate(limit.RateOptions{Name: "login-client", Limit: 5, Period: time.Minute, Store: failingStore{}, OnStoreError: limit.FailClosed}),
 	})
 	got, err := a.Attempt(context.Background(), home, "ada@example.com", correct)
 	if err == nil || errors.Is(err, auth.ErrInvalidCredentials) || got.ID != 0 {

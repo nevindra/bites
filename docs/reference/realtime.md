@@ -88,6 +88,8 @@ type TopicsOptions[Out any] struct {
 	GapNotice  func(key string) Out
 	MaxPayload int
 	Log        *slog.Logger
+	MaxKeys          int
+	MaxKeysPerSocket int
 }
 ```
 
@@ -97,6 +99,8 @@ TopicsOptions are the settings of a Topics, given to `NewTopics` so that no mess
 - `GapNotice` is the message this instance sends to every Socket, reader and `Listen` function of a key it holds when the broker reports that messages may have been lost (for Postgres, the `LISTEN` connection dropped and came back), once the family is listening again: usually a message that tells a client to reload its state, and the cue for a cache that listens to clear itself. It is also the last event a reader of [`Events`](#realtimetopicsevents) gets when it fell too far behind and was closed. It is called with the key, on the broker's goroutine, and must not block; a panic in it is recovered and logged, and nothing is sent. Nil means a gap is logged at Warn, one line a second at most whatever the number of keys, and a reader that fell behind gets a comment only.
 - `MaxPayload` is the largest encoded message in bytes, checked on Publish (a [`*PayloadError`](#realtimepayloaderror), nothing sent) and on what arrives (dropped and logged). Zero means 1 MiB, whatever the broker accepts: a broker with a lower limit says so in the `*PayloadError` of the Publish that goes over it. A family on a `LocalBroker` encodes nothing and checks nothing. A payload that does not decode as `Out` is dropped and logged at Warn with the topic and the size.
 - `Log` receives what happens to a message in silence otherwise: one that did not decode, one over `MaxPayload`, a gap, a reader closed for falling behind. Nil means `slog.Default()`.
+- `MaxKeys` is the most keys the family holds at once on this instance: **1,000,000** when zero, a judgement and not a measurement. A `Subscribe`, `SubscribeUnless` or `Listen` that would make a key past it returns an error wrapping [`ErrTooManyKeys`](#realtimeerrtoomanykeys); a key already held is always joined. Negative panics in `NewTopics`.
+- `MaxKeysPerSocket` is the most topics one Socket is in at once, over every family: **256** when zero, a judgement and not a measurement. A `Subscribe` that would take a Socket past it returns an error wrapping `ErrTooManyKeys`; a key the Socket is in already is not counted again. Concurrent Subscribes of one Socket may pass it by a few. Negative panics in `NewTopics`.
 
 ### `realtime.Topics.Subscribe`
 
@@ -209,7 +213,7 @@ type SocketOwnersOptions struct {
 
 SocketOwnersOptions are the settings of a SocketOwners. The zero value is valid.
 
-`OnGap` replaces what happens when the broker reports that orders may have been lost (for Postgres, the `LISTEN` connection dropped and came back). A missed sign-out cannot be told from none, so the default fails closed: every Socket this SocketOwners holds on this instance is closed with [`CloseServiceRestart`](./websocket.md#closeservicerestart) (1012), each after a random share of a window of 1 ms a socket, at most the app's [`Options.GoAwaySpread`](./websocket.md#optionsgoawayspread), so the clients reconnect, are authenticated again by the Provider and are added again, and do not all arrive at once. The default costs a reconnect of every Socket of the family on every gap, and a gap is every reconnect of the broker's connection. Give `OnGap` to log instead, or to check each User in your own database and call `Close` for those signed out; it replaces the default entirely, so a missed sign-out is then yours to catch. It runs on the broker's goroutine, must not block, and a panic in it is recovered and logged at Error. Nil means the default. `Log` receives what happens to an order in silence otherwise (one that did not decode or named a status a server may not send, a gap); nil means `slog.Default()`.
+`OnGap` replaces what happens when the broker reports that orders may have been lost (for Postgres, the `LISTEN` connection dropped and came back). A missed sign-out cannot be told from none, so the default fails closed: every Socket this SocketOwners holds on this instance is closed with [`CloseServiceRestart`](./websocket.md#closeservicerestart) (1012), each after a random share of a window of 1 ms a socket, at most the app's [`Options.WebSocketCloseSpread`](./websocket.md#optionswebsocketclosespread), so the clients reconnect, are authenticated again by the Provider and are added again, and do not all arrive at once. The default costs a reconnect of every Socket of the family on every gap, and a gap is every reconnect of the broker's connection. Give `OnGap` to log instead, or to check each User in your own database and call `Close` for those signed out; it replaces the default entirely, so a missed sign-out is then yours to catch. It runs on the broker's goroutine, must not block, and a panic in it is recovered and logged at Error. Nil means the default. `Log` receives what happens to an order in silence otherwise (one that did not decode or named a status a server may not send, a gap); nil means `slog.Default()`.
 
 ### `realtime.SocketOwners.Add`
 
@@ -362,6 +366,14 @@ var ErrBrokerDown error
 ```
 
 ErrBrokerDown is what a `Publish` through a broker wraps when the broker cannot reach its server (Postgres is down, the NATS connection is being re-made, `Run` has not connected yet). Find it with `errors.Is` to tell "retry later" from a message that does not encode or is too large (a `*PayloadError`). It states its HTTP answer ([`HasStatus`](./errors.md#hasstatus)): a handler that returns it answers 503 with the generic detail "realtime messaging is unavailable: try again shortly", and the error's own text, which names the module and the cause, goes to the log. Nothing was sent.
+
+### `realtime.ErrTooManyKeys`
+
+```go
+var ErrTooManyKeys = errors.New("realtime: too many topic keys")
+```
+
+ErrTooManyKeys is wrapped by the error of a `Subscribe`, `SubscribeUnless` or `Listen` that would pass `TopicsOptions.MaxKeys` or `MaxKeysPerSocket`. Keys made from what a client sends let one Socket subscribe without end, so the bounds are on by default. Test for it with `errors.Is`; return it from the handler and the upgrade is refused.
 
 ### `realtime.ErrBrokerClosed`
 

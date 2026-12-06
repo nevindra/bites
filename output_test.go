@@ -574,3 +574,17 @@ func TestAContentDispositionInHeaderReplacesTheAttachmentAndAnEmptyAttachmentSen
 		t.Errorf("an empty Attachment sent %q", vs)
 	}
 }
+
+func TestANilPointerReturnedWithANilErrorIsA500AndAMistakeNotA200Null(t *testing.T) {
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	app.Public().Get("/u/{id}", func(_ context.Context, in GetUser) (*User, error) {
+		if in.ID == 1 {
+			return &User{ID: 1, Name: "Ada"}, nil
+		}
+		return nil, nil
+	})
+	c := bitetest.New(t, app)
+	c.ExpectMistake("the handler returned a nil pointer and no error")
+	c.Get("/u/1").Expect(200)
+	c.Get("/u/2").Expect(500)
+}

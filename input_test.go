@@ -644,8 +644,11 @@ func rejectingQuery(opts ...bites.RouteOption) func(*bites.App) {
 	return func(app *bites.App) { app.Public().Get("/f", echo[filterIn], opts...) }
 }
 
-func TestAnUnknownQueryKeyIsIgnoredByDefault(t *testing.T) {
+func TestAnUnknownQueryKeyIsA400ByDefaultAndARouteMayAcceptIt(t *testing.T) {
 	srv := start(t, rejectingQuery())
+	wantProblem(t, srv.Do(req("GET", "/f?knid=government&tags=a")), 400, `{"title":"Bad Request","status":400,"errors":[`+
+		`{"location":"query.knid","message":"unknown query parameter; did you mean \"kind\"?; this route takes kind, page, tags"}]}`)
+	srv = start(t, rejectingQuery(bites.AcceptUnknownQueryKeys()))
 	if r := srv.Do(req("GET", "/f?knid=government&tags=a")); r.Status != 200 {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
@@ -680,7 +683,7 @@ func TestAnUnknownQueryKeyIsEchoedOnlyAsTheKeyAndCutAtSixtyFourBytesAndAValueIsN
 }
 
 func TestABrokenPercentEscapeInAQueryKeyIsA400OnlyWhenUnknownKeysAreRejected(t *testing.T) {
-	if r := start(t, rejectingQuery()).Do(req("GET", "/f?%zz=1")); r.Status != 200 {
+	if r := start(t, rejectingQuery(bites.AcceptUnknownQueryKeys())).Do(req("GET", "/f?%zz=1")); r.Status != 200 {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 	r := start(t, rejectingQuery(bites.RejectUnknownQueryKeys())).Do(req("GET", "/f?%zz=1"))
@@ -702,13 +705,26 @@ func TestARouteThatRejectsUnknownQueryKeysMayBeGivenAnAcceptingOptionAfterItAndT
 	}
 }
 
-func TestTheAppWideSwitchRejectsUnknownKeysOnEveryRouteIncludingOnesWithNoQuerySectionAndARouteMayOptOut(t *testing.T) {
-	srv := startWith(t, func(app *bites.App) {
+func TestEveryRouteRejectsUnknownKeysByDefaultIncludingOnesWithNoQuerySectionAndARouteMayOptOut(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
 		app.Public().Get("/f", echo[filterIn])
 		app.Public().Get("/none", echo[Empty])
 		app.Public().Get("/loose", echo[Empty], bites.AcceptUnknownQueryKeys())
-	}, func(o *bites.Options) { o.RejectUnknownQueryKeys = true })
+	})
 	for target, want := range map[string]int{"/f?oops=1": 400, "/none?oops=1": 400, "/none": 200, "/loose?oops=1": 200, "/f?kind=a": 200} {
+		if r := srv.Do(req("GET", target)); r.Status != want {
+			t.Errorf("%s: %d %s, want %d", target, r.Status, r.Text(), want)
+		}
+	}
+}
+
+func TestTheAppWideAcceptSwitchIgnoresUnknownKeysOnEveryRouteAndARouteMayRejectThemAgain(t *testing.T) {
+	srv := startWith(t, func(app *bites.App) {
+		app.Public().Get("/f", echo[filterIn])
+		app.Public().Get("/none", echo[Empty])
+		app.Public().Get("/strict", echo[Empty], bites.RejectUnknownQueryKeys())
+	}, func(o *bites.Options) { o.AcceptUnknownQueryKeys = true })
+	for target, want := range map[string]int{"/f?oops=1": 200, "/none?oops=1": 200, "/strict?oops=1": 400, "/f?kind=a": 200} {
 		if r := srv.Do(req("GET", target)); r.Status != want {
 			t.Errorf("%s: %d %s, want %d", target, r.Status, r.Text(), want)
 		}

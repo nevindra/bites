@@ -351,6 +351,11 @@ func TestEveryMistakeInMiddlewareIsRefusedAtRegistrationWithTheMessageWrittenFor
 			a.Public().Get("/x", ok[Empty], bites.Timeout(time.Second), bites.Timeout(2*time.Second))
 		},
 			"GET /x: Timeout is given twice: a route has one deadline, so keep the one you want", false},
+		{"Timeout given to a route that returns a Stream is refused", func(a *bites.App) {
+			here()
+			a.Public().Get("/x", streamOK, bites.Timeout(time.Second))
+		},
+			"GET /x: Timeout bounds how long the handler takes to return, and a Stream or Events runs after the handler has returned, outside the deadline, so the option would bound only the time to start the stream: end the stream on its context or a timer of its own, and set Limits.HandlerTimeout to bound producing it; a Timeout given to a Group goes on each route that is not a stream", false},
 		{"RequestID given after another middleware in the same Use call", func(a *bites.App) { here(); a.Use(passthru, bites.RequestID()) },
 			"app: Use: middleware 2 is RequestID, declared First (so that every answer, a 404 and a preflight included, carries the id): it was given after a middleware of type bites.MiddlewareFunc: give RequestID as the first argument of the app's first Use call, before every other middleware", false},
 		{"RequestID given in a later Use call than another middleware", func(a *bites.App) {
@@ -438,18 +443,18 @@ func TestEveryMistakeInMiddlewareIsRefusedAtRegistrationWithTheMessageWrittenFor
 		},
 			"POST /x: UploadBody.Body is read as a stream, which the framework does not decode, but the route is given Decompress: a compressed multipart Form, Upload or BodyReader body is not supported, so drop Decompress from this route (an app-wide Options.Decompression leaves such a route alone)", false},
 		{"CSRF with no origin on an app with no list is refused when the app gets it", func(a *bites.App) { here(); a.Use(bites.CSRF(bites.CSRFOptions{})) },
-			`app: Use: CSRF: Origins is empty and the app has no list to take them from: list the full origins of the pages that send forms and scripts to this app ("https://app.example.com"), its own included, in CSRFOptions.Origins, or once for the app, WebSocket routes too, with Options.WebSocketOrigins`, false},
+			`app: Use: CSRF: Origins is empty and the app has no list to take them from: list the full origins of the pages that send forms and scripts to this app ("https://app.example.com"), its own included, in CSRFOptions.Origins, or once for the app, WebSocket routes too, with Options.Origins`, false},
 		{"CSRF with no origin on a route of an app with no list is refused at the route", func(a *bites.App) {
 			here()
 			a.Public().Post("/x", ok[Empty], bites.Use(bites.CSRF(bites.CSRFOptions{})))
 		},
-			`POST /x: CSRF: Origins is empty and the app has no list to take them from: list the full origins of the pages that send forms and scripts to this app ("https://app.example.com"), its own included, in CSRFOptions.Origins, or once for the app, WebSocket routes too, with Options.WebSocketOrigins`, false},
+			`POST /x: CSRF: Origins is empty and the app has no list to take them from: list the full origins of the pages that send forms and scripts to this app ("https://app.example.com"), its own included, in CSRFOptions.Origins, or once for the app, WebSocket routes too, with Options.Origins`, false},
 		{"CSRF with no origin on an app that allows any origin is refused when the app gets it", func(*bites.App) {
-			a := bites.New(bites.Options{AnyWebSocketOrigin: true})
+			a := bites.New(bites.Options{AnyOrigin: true})
 
 			a.Use(at(bites.CSRF(bites.CSRFOptions{})))
 		},
-			"app: Use: CSRF: Origins is empty and the app's list is Options.AnyWebSocketOrigin, which would let every site send requests with the user's cookies: list the origins in CSRFOptions.Origins, or give the app Options.WebSocketOrigins instead", false},
+			"app: Use: CSRF: Origins is empty and the app's list is Options.AnyOrigin, which would let every site send requests with the user's cookies: list the origins in CSRFOptions.Origins, or give the app Options.Origins instead", false},
 		{"CSRF with the origin * is refused at construction", func(*bites.App) {
 			bites.CSRF(at(bites.CSRFOptions{Origins: []string{"*"}}))
 		},

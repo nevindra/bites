@@ -360,7 +360,7 @@ rooms.Put("/{id}", func(ctx context.Context, in struct {
 }, bites.ErrorStatuses(404, 409, 412)) // this route may answer 404, 409 and 412
 ```
 
-The option states and does not check. A status the handler returns and the option does not name is still sent, and still covered by `default`.
+The option states and does not check. A status the handler returns and the option does not name is still sent, and still covered by `default`. The first time it is returned on a route, a Warn in the log says the document does not list it.
 
 A status whose answer carries data is stated with [`ErrorStatus[T]`](../reference/openapi.md#errorstatus) instead. The document then lists the fields of `T` beside the problem's own members. See [Errors](./errors.md#data-the-client-reads).
 
@@ -476,6 +476,7 @@ try {
 - **Every non-2xx answer throws a `ProblemError`.** It has the problem+json as `problem`, and `status`, `type`, `title`, `detail` and `errors` (the 400's list, located in wire names) as getters. An answer that is not problem+json is one too, with the status and the text.
 - **`createClient` takes** `baseUrl`; `fetch`, to use another; `headers`, an object or a function called before each request, where a credential goes (the schemes the document states are listed in the file's header); `credentials`, passed to `fetch`; and `query`, for an API key carried in the query.
 - **A format is the plain type with a comment** (`string /* date-time */`, `number /* int64 */`). A schema with no shape is `unknown /* a free-form object */`. The client never types a value `any`.
+- **A 64-bit integer is a `number`, which holds digits only to 2^53.** When no `maximum` below **9007199254740991** bounds it, `bites ts` prints `bites ts: warning: ...` on stderr naming the first places. Bound the field with `max`, or send it as a string.
 
 An event stream and a WebSocket. A route that answers `text/event-stream` has a method with its typed Input that returns the raw `Response`. Read `response.body` as a stream, or open the URL with an `EventSource`.
 

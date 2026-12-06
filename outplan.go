@@ -42,6 +42,7 @@ var wrapStatus = [...]int{wrapOK: 200, wrapCreated: 201, wrapAccepted: 202, wrap
 // all compiled at Registration.
 type outPlan struct {
 	dynamic  bool
+	ptr      bool      // the handler returns *T as its whole value: a nil one with a nil error is a mistake, not a null answer
 	variants []variant // dynamic: the types the route declared with Returns
 	alts     []alt     // a OneOf: its variants, in order (oneof.go)
 	oneOf    string    // a OneOf: its name, OneOf2 to OneOf4
@@ -86,7 +87,7 @@ func (a *App) compileOutput(t reflect.Type) (*outPlan, error) {
 	if t.Kind() == reflect.Interface {
 		return &outPlan{dynamic: true}, nil
 	}
-	p := &outPlan{}
+	p := &outPlan{ptr: t.Kind() == reflect.Pointer}
 	if t.Kind() == reflect.Pointer && isOneOf(t.Elem()) {
 		return nil, refusalf("the handler returns a pointer to a %s; a OneOf is returned by value, its variant chosen with the method of its letter", oneOfName(t.Elem()))
 	}
@@ -318,6 +319,12 @@ func (p *outPlan) nameRoute(label string) {
 // write answers with the value at src, a *T of the type the plan was compiled for. ctx is the
 // context the handler received, which a stream's function receives too.
 func (p *outPlan) write(a *App, ex *engine.Exchange, src unsafe.Pointer, ctx context.Context) {
+	if p.ptr && *(*unsafe.Pointer)(src) == nil {
+		// return nil, nil: a forgotten not-found would be a 200 with a body of null, which a client
+		// reads as success (design review 2026-12-06 item 60).
+		a.internalError(ex, refusalf("the handler returned a nil pointer and no error: return a value, or an error such as bites.NotFound(...) when there is nothing to return"))
+		return
+	}
 	if p.alts != nil {
 		p.writeOneOf(a, ex, src, ctx)
 		return

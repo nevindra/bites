@@ -142,6 +142,18 @@ func TestReadyFailsFromTheMomentShutdownStartsAndTheDelayKeepsServingUntilItEnds
 	}
 }
 
+func TestEveryAnswerDuringTheShutdownDelayEndsItsConnectionSoPooledConnectionsRetire(t *testing.T) {
+	app, srv, clk := healthApp(t, nil, func(o *bites.Options) { o.ShutdownDelay = 5 * time.Second })
+	done := make(chan error, 1)
+	go func() { done <- bites.ShutdownForTest(app, context.Background()) }()
+	waitFor(t, "the delay to be armed", func() bool { return clk.Pending() > 0 })
+	if r := srv.Do(req("GET", "/users/1")); r.Status != 200 || !strings.EqualFold(r.Get("connection"), "close") {
+		t.Fatalf("during the delay: %d, Connection %q, want 200 and close", r.Status, r.Get("connection"))
+	}
+	clk.Advance(5 * time.Second)
+	<-done
+}
+
 func TestTheShutdownDelayIsBoundedByHalfOfWhatIsLeftOfShutdownsContext(t *testing.T) {
 	app, _, clk := healthApp(t, nil, func(o *bites.Options) { o.ShutdownDelay, o.ShutdownGrace = time.Minute, 3*time.Minute })
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)

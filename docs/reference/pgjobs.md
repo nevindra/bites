@@ -2,7 +2,7 @@
 
 **The module that keeps an application's background jobs in Postgres: typed kinds, enqueued in the caller's transaction, claimed under a lease a heartbeat extends, retried with back-off, unique while waiting or running, periodic once per period across instances, and run at least once.**
 
-**Guide:** [Background jobs](../guide/background-jobs.md) · **Design:** [The engine](../design/engine.md)
+**Guide:** [Background jobs](../guide/background-jobs.md) · **Design:** [Background work](../design/background-work.md)
 
 `github.com/nevindra/bites/modules/pgjobs` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/jackc/pgx/v5` at v5.10.0 and on [`modules/pg`](./pg.md), whose `pg.DB` is what the Queue runs its statements on and whose `*pg.Pool` is the Component that migrates its tables; its `Notify` is an interface ([`pgjobs.Notifier`](#pgjobsnotifier)) that `modules/pgnotify`'s Broker satisfies, and the module imports neither. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/pgjobs && go test ./...`, and the tests that need a database run when `BITES_PG_URL` names one and are skipped, with a message naming it, otherwise. The decision is [ADR 0095](../adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md).
 

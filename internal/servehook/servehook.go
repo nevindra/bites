@@ -35,3 +35,9 @@ var NotReady func(app any) []string
 // no database pool to give Manage, so Check does not hold a store the app uses to being Managed:
 // bitetest.New calls it before Start. A deployment's start and `check` still do.
 var ByHand func(app any)
+
+// NoDefaultTimeout is a route option (a bites.RouteOption) that exempts the route from the app's
+// Limits.HandlerTimeout, which a typed route gets when it states no Timeout. stdhttp.Handle puts it
+// on a mounted http.Handler, whose work is not bounded by a typed handler's 30 s (pprof's default
+// CPU profile, a reverse proxy). An explicit Timeout on the route still applies.
+var NoDefaultTimeout func() any

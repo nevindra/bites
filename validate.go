@@ -488,3 +488,28 @@ func hasValidate(t reflect.Type) bool {
 	_, ok := reflect.PointerTo(t).MethodByName("Validate")
 	return ok
 }
+
+// checkLocations logs, as a mistake of the code, each InvalidAt location in err that the route's
+// Input does not have (ADR 0012): the 400 still lists it, so the client is answered, but a test
+// through bitetest fails on the line with mistake=true. It runs on the error path only and finds
+// nothing in an error that holds no located error.
+func (r *wireRoute) checkLocations(a *App, err error) {
+	var walk func(error)
+	walk = func(err error) {
+		switch e := err.(type) {
+		case nil:
+		case *FieldError:
+			if r.lacks(a, e.Location) {
+				a.log.Error("bites: InvalidAt was given a location the route's Input does not have; the 400 lists it, but no client can find that field: use a location of the Input (body.sku, query.limit, path.id), as WriteWireTable prints them",
+					"location", e.Location, "route", r.method+" "+r.pattern, "mistake", true)
+			}
+		case interface{ Unwrap() []error }:
+			for _, c := range e.Unwrap() {
+				walk(c)
+			}
+		case interface{ Unwrap() error }:
+			walk(e.Unwrap())
+		}
+	}
+	walk(err)
+}

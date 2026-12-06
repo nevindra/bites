@@ -31,7 +31,7 @@ import (
 // TestRateLimitStore checks a limit.Store against the contract of its doc comment, one subtest a
 // promise: a bucket of Burst requests that earns one back every Interval, a refused request that
 // spends nothing, Remaining, RetryAfter and Reset as the interface defines them, keys that never
-// share a bucket, limiters (Take.Limiter) that never share a bucket for one key, a Cost that
+// share a bucket, a Reset that gives its key a full bucket and no other, limiters (Take.Limiter) that never share a bucket for one key, a Cost that
 // spends that many requests (0 being 1) and one that is negative or above Burst refused with an
 // error, and Take atomic for a key under concurrent callers. newStore is called once for each
 // subtest and must return a store with no state of any earlier one (a new table, a new key
@@ -219,6 +219,30 @@ func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) limit.Store) {
 		}
 		if d := takeAs(t, s, "sign", "in\x00ada@example.com", base, 2, sec, 1); !d.Allowed || d.Remaining != 1 {
 			t.Fatalf("a limiter and a key shifted into one another share a bucket: %+v", d)
+		}
+	})
+	run("Reset gives its key a full bucket and touches no other key or limiter", func(t *testing.T, s limit.Store) {
+		exhaust(t, s, "k", base, 2, sec)
+		exhaust(t, s, "other", base, 2, sec)
+		if d := takeAs(t, s, "second", "k", base, 2, sec, 1); !d.Allowed {
+			t.Fatalf("a first request of another limiter: %+v", d)
+		}
+		if err := s.Reset(ctx, "suite", "k"); err != nil {
+			t.Fatalf("Reset returned the error %v", err)
+		}
+		if d := take(t, s, "k", base, 2, sec); !d.Allowed || d.Remaining != 1 {
+			t.Fatalf("the request after Reset: %+v, want a full bucket (Allowed, Remaining 1)", d)
+		}
+		if d := take(t, s, "other", base, 2, sec); d.Allowed {
+			t.Fatalf("Reset of one key gave another key's bucket back: %+v", d)
+		}
+		if d := takeAs(t, s, "second", "k", base, 2, sec, 1); d.Remaining != 0 {
+			t.Fatalf("Reset of one limiter's key touched another limiter's: %+v", d)
+		}
+	})
+	run("Reset of a key with no bucket is not an error", func(t *testing.T, s limit.Store) {
+		if err := s.Reset(ctx, "suite", "never taken"); err != nil {
+			t.Fatalf("Reset returned the error %v", err)
 		}
 	})
 	run("a Cost spends that many requests and a Cost of 0 spends one", func(t *testing.T, s limit.Store) {

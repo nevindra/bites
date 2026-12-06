@@ -110,6 +110,14 @@ func (t *topic[Out]) subscribe(s *realtimehook.Socket, skip func(Out) bool) {
 	t.sync()
 }
 
+// has reports whether the socket is in the topic.
+func (t *topic[Out]) has(s *realtimehook.Socket) bool {
+	t.mu.Lock()
+	_, ok := t.subs[s.W]
+	t.mu.Unlock()
+	return ok
+}
+
 func (t *topic[Out]) unsubscribe(s *realtimehook.Socket) {
 	t.mu.Lock()
 	_, had := t.subs[s.W]

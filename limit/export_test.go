@@ -39,3 +39,13 @@ func (m *memoryStore) Take(ctx context.Context, t Take) (Decision, error) {
 	m.mu.Unlock()
 	return b.take([]byte(t.Key), bites.Now(ctx), t.Burst, t.Interval, cost), nil
 }
+
+func (m *memoryStore) Reset(_ context.Context, limiter, key string) error {
+	m.mu.Lock()
+	b := m.by[limiter]
+	m.mu.Unlock()
+	if b != nil {
+		b.reset([]byte(key))
+	}
+	return nil
+}

@@ -690,7 +690,7 @@ Timeout ends the handler's context after `d` and answers the route 503 unless th
 
 When the rest of the chain has not returned after `d`, measured on the app's clock (so a test moves `bitetest.Clock` instead of waiting), the request's context is cancelled with `context.DeadlineExceeded` as its cause, and the route keeps waiting. The handler is never abandoned: Go cannot stop a goroutine, and answering while it still runs would put a second goroutine on the request ([ADR 0009](../adr/0009-the-response-comes-only-from-the-return-value.md), [ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)). When the handler returns, a success it returned (a 2xx or 3xx value) is kept and the overrun is logged at Warn every time, because the work is done and a 503 would make the client retry it. Anything else it returned (an error, a 4xx or a Stream) is replaced by a 503 problem+json and dropped; a handler that ignores its context is therefore late, visibly. One that ran more than twice the deadline is logged at Warn with how long it ran. A handler that returns before the deadline is not affected and the timer is stopped.
 
-The context is the request's own, so cancelling it also reaches a Provider's work and any middleware inside the deadline. An earlier cancellation (the client left) wins and stays the cause; then the 503 is written to nobody. A Stream or Events is not under the deadline once the handler has returned it: the timeout bounds only the time to produce the stream. If the deadline passes before the handler returns the stream, the 503 replaces it and its function never runs.
+The context is the request's own, so cancelling it also reaches a Provider's work and any middleware inside the deadline. An earlier cancellation (the client left) wins and stays the cause; then the 503 is written to nobody. A `Timeout` on a route that returns a Stream or Events is refused at Registration: the stream runs after the handler returns, outside the deadline, so [`Limits.HandlerTimeout`](./app.md#limits) bounds producing it and the stream ends itself on its context or a timer of its own.
 
 Allocations: none for a request that finishes in time, after the first ([ADR 0003](../adr/0003-the-trade-budget.md)).
 
@@ -698,6 +698,7 @@ What Registration refuses, after the route label:
 
 | Mistake | Message |
 |---|---|
+| `Timeout` on a route that returns a `Stream` or `Events` | `GET /x: Timeout bounds how long the handler takes to return, and a Stream or Events runs after the handler has returned, outside the deadline, ...` |
 | a zero or negative duration | `GET /x: Timeout(0s) is not a deadline: give a positive duration such as 2*time.Second` |
 | `Timeout` given twice to one route | `GET /x: Timeout is given twice: a route has one deadline, so keep the one you want` |
 
@@ -707,7 +708,7 @@ What Registration refuses, after the route label:
 app.Public().Get("/report", func(ctx context.Context, in struct{}) (bites.Text, error) {
 	select {
 	case <-ctx.Done():
-		return bites.Text{}, context.Cause(ctx)
+		return bites.Text{}, bites.Cause(ctx)
 	case <-time.After(time.Millisecond):
 		return bites.Text{Body: "done"}, nil
 	}

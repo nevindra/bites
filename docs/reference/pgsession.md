@@ -161,12 +161,12 @@ DB is what `New`, `NewWith` and `Store.On` accept: the two methods a Store runs 
 func (s *Store) On(db DB) *Bound
 ```
 
-On returns the Store bound to `db`, usually the application's transaction: every call of the result runs on `db` and nowhere else, so a session change commits or rolls back with the application's own statements. A password change sets the hash and ends every session of the owner in one transaction:
+On returns the Store bound to `db`, usually the application's transaction: every call of the result runs on `db` and nowhere else, so a session change commits or rolls back with the application's own statements. A password change sets the hash and ends the other sessions of the owner in one transaction, keeping the caller's by its `Session.StoreID`:
 
 ```go
 err := pg.Tx(ctx, pool, pg.TxOptions{}, func(tx pg.DB) error {
 	// UPDATE users SET password_hash = ... run on tx
-	_, err := store.On(tx).DeleteOwner(ctx, owner, "")
+	_, err := store.On(tx).DeleteOwner(ctx, owner, in.S.StoreID())
 	return err
 })
 ```

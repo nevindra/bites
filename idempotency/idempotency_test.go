@@ -528,7 +528,7 @@ func TestARequestThatLostItsClaimAndFailsDoesNotReleaseTheClaimOfTheRequestAfter
 		clk := bitetest.NewClock()
 		srv, logs := startLogged(t, func(app *bites.App) {
 			app.Public().Post("/pay", h.handler, bites.Use(idempotency.New(idempotency.Options{InFlight: time.Minute})))
-		}, func(o *bites.Options) { o.Clock = clk })
+		}, func(o *bites.Options) { o.Clock = clk; o.Limits.HandlerTimeout = time.Hour }) // the test advances the clock past InFlight while handlers block
 		return srv, clk, logs
 	}()
 	send := func(n int) <-chan *bitetest.Response {

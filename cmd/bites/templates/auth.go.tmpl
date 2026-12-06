@@ -109,13 +109,13 @@ func newAuth(app *bites.App, d Deps) *Auth {
 			// PerClient is the strict limit, per email and client address: a guesser spends its own
 			// address's 5 tries and cannot lock the owner out from another. PerEmail is the looser
 			// cap behind it for guesses spread over many addresses.
-			PerClient: limit.NewRate(limit.RateOptions{Name: "sign-in-client", Limit: 5, Period: time.Minute, Store: d.Limits}),
-			PerEmail:  limit.NewRate(limit.RateOptions{Name: "sign-in-email", Limit: 50, Period: time.Minute, Store: d.Limits}),
+			PerClient: limit.NewRate(limit.RateOptions{Name: "sign-in-client", Limit: 5, Period: time.Minute, Store: d.Limits, OnStoreError: limit.FailClosed}),
+			PerEmail:  limit.NewRate(limit.RateOptions{Name: "sign-in-email", Limit: 50, Period: time.Minute, Store: d.Limits, OnStoreError: limit.FailClosed}),
 		}),
 		sessions:   newSessions(app, d),
 		store:      d.Sessions,
 		signer:     bites.NewSigner(d.SignKey),
-		perAccount: limit.NewRate(limit.RateOptions{Name: "auth-account", Limit: 5, Period: time.Minute, Store: d.Limits}),
+		perAccount: limit.NewRate(limit.RateOptions{Name: "auth-account", Limit: 5, Period: time.Minute, Store: d.Limits, OnStoreError: limit.FailClosed}),
 		limits:     d.Limits,
 		resetPage:  d.ResetPage,
 		verifyPage: d.VerifyPage,
@@ -127,11 +127,11 @@ func newAuth(app *bites.App, d Deps) *Auth {
 func (a *Auth) routes(app *bites.App, public *bites.Router) {
 	// Signing up, in and the password reset are for callers with no session: each is limited per
 	// client address, and sign-in and the reset per account too, in the handler.
-	perAddress := limit.NewRate(limit.RateOptions{Name: "auth-address", Limit: 20, Period: time.Minute, Burst: 10, Store: a.limits})
+	perAddress := limit.NewRate(limit.RateOptions{Name: "auth-address", Limit: 20, Period: time.Minute, Burst: 10, Store: a.limits, OnStoreError: limit.FailClosed})
 	open := public.Group("/auth")
 	open.Use(perAddress)
 	open.Provide(clientOf)
-	open.Post("/sign-up", a.SignUp, bites.ErrorStatus[pg.Violation](409))
+	open.Post("/sign-up", a.SignUp, bites.ErrorStatuses(429))
 	open.Post("/sign-in", a.SignIn, bites.ErrorStatuses(401, 429))
 	open.Post("/password-reset", a.RequestReset, bites.ErrorStatuses(429))
 	// The signature is the check of these routes: whoever holds a link the app signed may use it.
@@ -156,8 +156,9 @@ func (a *Auth) routes(app *bites.App, public *bites.Router) {
 	session.Delete("/tokens/{id}", a.RevokeToken)
 }
 
-// newSessions is the sessions of the app: one lives 30 days from its last use, and a sign-out or a
-// password change ends it at once, since the store keeps it on the server. A test makes them again
+// newSessions is the sessions of the app: one lives 30 days from its last use and 90 days from the
+// sign-in at most, however much it is used, and a sign-out or a password change ends it at once,
+// since the store keeps it on the server. A test makes them again
 // from the same Deps on an app of their own, for bitetest.ActingAs to sign a client in with no
 // sign-in request: the keys and the cookie's name are the same, so the cookie opens in the app
 // under test. NewSessions also gives the app the Providers of Session[Login] and of Login, so a
@@ -169,6 +170,7 @@ func newSessions(app *bites.App, d Deps) *bites.Sessions[Login] {
 		Store:        d.Sessions,
 		MaxAge:       30 * 24 * time.Hour,
 		RefreshAfter: 24 * time.Hour,
+		MaxLifetime:  90 * 24 * time.Hour,
 	})
 }
 
@@ -228,34 +230,53 @@ type Credentials struct {
 
 // SignUp is the Input of POST /auth/sign-up.
 type SignUp struct {
-	Session bites.Session[Login]
-	Body    Credentials
+	Body Credentials
 }
 
-// SignUp makes an account, queues the link that verifies its email and signs it in. An email that has an account is a 409 naming the
-// constraint users_email_key: a sign-up cannot help telling that the address is taken, so the
-// limit by address on the route is what slows a list being checked.
-func (a *Auth) SignUp(ctx context.Context, in SignUp) (bites.Created[User], error) {
+// SignedUp is the answer to every sign-up, whatever the email.
+type SignedUp struct {
+	Message string
+}
+
+// SignUp makes an account, queues the link that verifies its email and answers 202. It answers the
+// same 202 for an email that already has an account, and then queues the owner a password reset
+// link instead (the mail of deliverReset says someone asked to sign up with the address), so the
+// answer does not tell a stranger which emails are registered. It signs no one in: the answer
+// could not differ, so the client signs in next with POST /auth/sign-in. Each email may be asked
+// for 5 times a minute, checked before the account is looked for, so the 429 tells nothing either.
+// The password is hashed in both cases, so the two take about as long.
+func (a *Auth) SignUp(ctx context.Context, in SignUp) (bites.Accepted[SignedUp], error) {
+	answer := bites.Accepted[SignedUp]{Body: SignedUp{Message: "if the address can be used, the account is made: sign in with it, and check your mail"}}
+	email := string(in.Body.Email)
+	if err := a.perAccount.Allow(ctx, "sign-up:"+email); err != nil {
+		return bites.Accepted[SignedUp]{}, err
+	}
 	hash, err := a.accounts.Hash(ctx, in.Body.Password)
 	if err != nil {
-		return bites.Created[User]{}, err
+		return bites.Accepted[SignedUp]{}, err
 	}
 	// The account and its verification mail are one transaction, so the job exists if and only if
 	// the account does; the mail itself is sent by deliverVerification (jobs.go) after the commit.
-	var acct Account
 	err = pg.Tx(ctx, a.db, pg.TxOptions{}, func(tx pg.DB) error {
-		var err error
-		acct, err = accounts.Insert(ctx, tx, Account{Email: string(in.Body.Email), PasswordHash: hash})
+		acct, err := accounts.Insert(ctx, tx, Account{Email: email, PasswordHash: hash})
 		if err != nil {
 			return err
 		}
 		return a.queueVerification(ctx, tx, acct.ID, acct.Email)
 	})
-	if err != nil {
-		return bites.Created[User]{}, err
+	if err == nil {
+		return answer, nil
 	}
-	in.Session.Set(Login{UserID: acct.ID})
-	return bites.Created[User]{Body: acct.User(), Location: "/auth/me"}, nil
+	var taken *pg.ConstraintError
+	if !errors.As(err, &taken) || taken.Constraint != "users_email_key" {
+		return bites.Accepted[SignedUp]{}, err
+	}
+	acct, err := accountByEmail.One(ctx, a.db, email)
+	if err != nil {
+		return bites.Accepted[SignedUp]{}, err
+	}
+	a.queueReset(ctx, acct)
+	return answer, nil
 }
 
 // Client is the address the request came from, as bites.Request.ClientAddr reads it: behind a
@@ -355,21 +376,26 @@ func (a *Auth) RequestReset(ctx context.Context, in RequestReset) (bites.Accepte
 	if err != nil {
 		return bites.Accepted[ResetRequested]{}, err
 	}
-	// The link names the user and a stamp of the password hash it was made for, so it stops
-	// working when the password changes: once it has been used, or after any other change.
+	a.queueReset(ctx, acct)
+	return answer, nil
+}
+
+// queueReset signs a password reset link for acct and queues the job that delivers it. The link
+// names the user and a stamp of the password hash it was made for, so it stops working when the
+// password changes: once it has been used, or after any other change. A failure is logged and
+// not returned: the answer of a request for a link is the 202 whether it was queued or not, since
+// a 500 would tell the client that the address has an account.
+func (a *Auth) queueReset(ctx context.Context, acct Account) {
 	signed, err := a.signer.SignURL(a.resetRoute, ConfirmReset{User: acct.ID, Stamp: stamp(acct.PasswordHash)}, bites.Now(ctx).Add(resetLife))
-	if err != nil {
-		return bites.Accepted[ResetRequested]{}, err
+	if err == nil {
+		_, query, _ := strings.Cut(signed, "?")
+		// The link is delivered by a job (deliverReset in jobs.go), so the answer does not wait for
+		// the mail provider and a mail that fails is tried again.
+		_, err = a.jobs.SendReset.Enqueue(ctx, a.db, ResetMail{Email: acct.Email, Link: a.resetPage + "?" + query})
 	}
-	_, query, _ := strings.Cut(signed, "?")
-	// The link is delivered by a job (deliverReset in jobs.go), so the answer does not wait for the
-	// mail provider and a mail that fails is tried again.
-	if _, err := a.jobs.SendReset.Enqueue(ctx, a.db, ResetMail{Email: acct.Email, Link: a.resetPage + "?" + query}); err != nil {
-		// Logged, and the answer is still the 202: a 500 here would tell the client that the
-		// address has an account.
+	if err != nil {
 		bites.Logger(ctx).ErrorContext(ctx, "the password reset link was not queued", "user", acct.ID, "error", err)
 	}
-	return answer, nil
 }
 
 // stamp is a short fingerprint of a password hash: it changes whenever the hash does.

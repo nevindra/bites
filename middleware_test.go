@@ -338,7 +338,10 @@ func TestARequestAMiddlewareKeptCannotSeeAnotherRequestsBytes(t *testing.T) {
 		mu.Unlock()
 		return next.Call(ctx), nil
 	})
-	srv := start(t, func(app *bites.App) { app.Use(keep); app.Public().Get("/users/{id}", getUser) })
+	srv := start(t, func(app *bites.App) {
+		app.Use(keep)
+		app.Public().Get("/users/{id}", getUser, bites.AcceptUnknownQueryKeys())
+	})
 	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	for i := range 300 {

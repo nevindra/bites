@@ -86,6 +86,14 @@ func TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageW
 			limit.NewRate(at(limit.RateOptions{Name: "api", Limit: 10, Period: time.Minute, MaxKeys: 10, Store: nopRateStore{}}))
 		},
 			"limit.NewRate: MaxKeys is given with a Store: MaxKeys bounds the in-memory store, which a Store replaces, so bound the Store's own memory instead", false},
+		{"limit.NewRate with a Store and no OnStoreError is refused at construction", func(*bites.App) {
+			limit.NewRate(at(limit.RateOptions{Name: "api", Limit: 10, Period: time.Minute, Store: nopRateStore{}}))
+		},
+			"limit.NewRate: Store is given with no OnStoreError: say what the limit does while the store is down, limit.FailClosed to answer every request it covers with a 500, or limit.FailOpen to let them through with a Warn in the log", false},
+		{"limit.NewRate with an OnStoreError and no Store is refused at construction", func(*bites.App) {
+			limit.NewRate(at(limit.RateOptions{Name: "api", Limit: 10, Period: time.Minute, OnStoreError: limit.FailOpen}))
+		},
+			"limit.NewRate: OnStoreError is given with no Store: it says what a failing Store does, and the in-memory store cannot fail, so remove it or give the Store", false},
 		{"limit.NewRate with a name that is not a token is refused at construction", func(*bites.App) {
 			limit.NewRate(at(limit.RateOptions{Name: `per "user"`, Limit: 10, Period: time.Minute}))
 		},
@@ -171,3 +179,5 @@ type nopRateStore struct{}
 func (nopRateStore) Take(context.Context, limit.Take) (limit.Decision, error) {
 	return limit.Decision{Allowed: true}, nil
 }
+
+func (nopRateStore) Reset(context.Context, string, string) error { return nil }

@@ -72,7 +72,7 @@ func runTS(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	for _, m := range skipped {
-		fmt.Fprintln(stderr, "bites ts: left out:", m)
+		fmt.Fprintln(stderr, "bites ts:", m)
 	}
 	if *out == "" {
 		_, err = io.WriteString(stdout, ts)
@@ -110,6 +110,7 @@ type tsGen struct {
 	taken   map[string]string // TypeScript name -> what holds it
 	errs    []string
 	skipped []string // operations left out of the client, each with the reason
+	wide    []string // where a 64-bit integer with no maximum within 2^53 is typed number
 	stream  bool     // the answer being mapped is an event stream
 }
 
@@ -199,7 +200,14 @@ func generateTS(doc []byte) (string, []string, error) {
 		}
 	}
 	h.WriteString("\n")
-	return h.String() + b.String(), g.skipped, nil
+	var notes []string
+	for _, m := range g.skipped {
+		notes = append(notes, "left out: "+m)
+	}
+	if w := g.wideWarning(); w != "" {
+		notes = append(notes, w)
+	}
+	return h.String() + b.String(), notes, nil
 }
 
 // securityNote lists the schemes the document states, so a reader knows what headers to give.
@@ -389,6 +397,31 @@ func (g *tsGen) typObject(m jm, ind, where string) string {
 	return strings.Join(parts, " | ")
 }
 
+// maxSafeInteger is the largest integer a JavaScript number holds exactly, 2^53 - 1.
+const maxSafeInteger = 9007199254740991
+
+// wideWarning is the line printed when the client types a 64-bit integer as number with nothing to
+// keep it below 2^53: a value past it loses digits in JSON.parse, in silence (ADR 0114). It names
+// the first places and what to change; "" when there are none.
+func (g *tsGen) wideWarning() string {
+	if len(g.wide) == 0 {
+		return ""
+	}
+	seen := map[string]bool{}
+	var uniq []string
+	for _, w := range g.wide {
+		if !seen[w] {
+			seen[w] = true
+			uniq = append(uniq, w)
+		}
+	}
+	shown := uniq
+	if len(shown) > 5 {
+		shown = shown[:5]
+	}
+	return fmt.Sprintf("warning: %d 64-bit integers are typed number, which loses digits above %d in JSON.parse (first: %s); bound each with max in its Input, or send the value as a string", len(uniq), maxSafeInteger, strings.Join(shown, ", "))
+}
+
 func literal(v any) string {
 	b, err := json.Marshal(v)
 	if err != nil {
@@ -407,6 +440,11 @@ func (g *tsGen) base(kind string, m jm, ind, where string) string {
 	case "string":
 		return "string" + note
 	case "integer", "number":
+		if kind == "integer" && (format == "int64" || format == "uint64") {
+			if mx, ok := m["maximum"].(float64); !ok || mx > maxSafeInteger {
+				g.wide = append(g.wide, where)
+			}
+		}
 		return "number" + note
 	case "boolean":
 		return "boolean"

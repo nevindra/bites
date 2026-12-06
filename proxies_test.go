@@ -438,3 +438,20 @@ func TestARequestKeptPastItsAnswerHasNoPublicHostPrefixOrURL(t *testing.T) {
 		t.Fatalf("a kept Request still answers: %q %q %q", kept.PublicHost(), kept.PublicPrefix(), kept.PublicURL("/x"))
 	}
 }
+
+func TestAForwardingHeaderFromAnUntrustedPeerIsLoggedOnceNamingThePeerAndTrustedProxies(t *testing.T) {
+	srv, logs := startLogged(t, func(app *bites.App) {
+		app.Use(whoIs)
+		app.Public().Get("/users/{id}", getUser)
+	})
+	srv.Do(fromPeer("10.1.2.3:4000")).Expect(200)
+	if strings.Contains(logs.String(), "TrustedProxies") {
+		t.Fatalf("logged for a request with no forwarding header: %s", logs.String())
+	}
+	srv.Do(fromPeer("10.1.2.3:4000", "X-Forwarded-For", "203.0.113.9")).Expect(200)
+	srv.Do(fromPeer("10.1.2.3:4000", "X-Forwarded-For", "203.0.113.10")).Expect(200)
+	l := logs.String()
+	if n := strings.Count(l, "carried a forwarding header"); n != 1 || !strings.Contains(l, "peer=10.1.2.3") || !strings.Contains(l, "header=X-Forwarded-For") {
+		t.Fatalf("want one Warn naming the peer and the header, got %d: %s", n, l)
+	}
+}

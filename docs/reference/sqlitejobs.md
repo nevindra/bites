@@ -2,7 +2,7 @@
 
 **The module that keeps the background jobs of an application on one instance in its SQLite file, in the names of [`pgjobs`](./pgjobs.md): typed kinds, enqueued in the caller's transaction, claimed inside a transaction that holds the write lock, under a lease a heartbeat extends, retried with back-off, unique while waiting or running, periodic once per period across a restart, and run at least once.**
 
-**Guide:** [Background jobs](../guide/background-jobs.md) · **Design:** [The engine](../design/engine.md)
+**Guide:** [Background jobs](../guide/background-jobs.md) · **Design:** [Background work](../design/background-work.md)
 
 `github.com/nevindra/bites/modules/sqlitejobs` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on [`modules/sqlite`](./sqlite.md), whose `sqlite.DB` is what the Queue runs its statements on and whose `*sqlite.Pool` is the Component that migrates its tables, and through it on `modernc.org/sqlite` at v1.63.0. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/sqlitejobs && go test ./...` and need no server and no variable. The decisions are [ADR 0122](../adr/0122-sqlite-is-a-module-of-its-own-with-pgs-shape-over-database-sql-and-modernc.md) (SQLite, one instance, stores in pg's shape) and [ADR 0095](../adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md) (the queue).
 

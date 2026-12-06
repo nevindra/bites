@@ -28,7 +28,7 @@ Each constructor refuses a configuration that cannot work with a `*bites.Registr
 func NewRate(o RateOptions) *Rate
 ```
 
-NewRate returns a token-bucket limiter. It panics when `Name` is empty or not up to 16 letters, digits, `-` or `_`; when `Limit` or `Period` is not positive, `Period` is not whole seconds, or the limit is more than one request a nanosecond; when `Burst` or `MaxKeys` is negative or the bucket takes more than ten years to refill; and when `MaxKeys` is given with a `Store`.
+NewRate returns a token-bucket limiter. It panics when `Name` is empty or not up to 16 letters, digits, `-` or `_`; when `Limit` or `Period` is not positive, `Period` is not whole seconds, or the limit is more than one request a nanosecond; when `Burst` or `MaxKeys` is negative or the bucket takes more than ten years to refill; when `MaxKeys` is given with a `Store`; when a `Store` is given without `OnStoreError`; and when `OnStoreError` is given without a `Store`.
 
 ### `limit.Rate`
 
@@ -62,19 +62,30 @@ Describe is what Registration reads through [`bites.Describer`](./middleware.md#
 func (l *Rate) Allow(ctx context.Context, key string) error
 ```
 
-Allow spends one request of `key`'s bucket: nil when the request may go on, a 429 `*bites.StatusError` with `Retry-After`, `RateLimit-Policy` and `RateLimit` when it may not, and the store's error when the store failed. `ctx` is the request's, or one derived from it, and the bucket is measured on the app's clock ([`bites.Now`](./app.md#now)); on another context it is the real clock. A limit per user is the user's Provider calling it, since middleware runs before any Provider, and a limit by a key in the body (the email of a sign-in) is the handler calling it with `in.Body.Email` and returning its error:
+Allow spends one request of `key`'s bucket: nil when the request may go on, a 429 `*bites.StatusError` with `Retry-After`, `RateLimit-Policy` and `RateLimit` when it may not, and the store's error when the store failed. `ctx` is the request's, or one derived from it, and the bucket is measured on the app's clock ([`bites.Now`](./app.md#now)); on another context it is the real clock. A limit per user is a policy that calls it with the user's id, since middleware runs before any Provider and a policy runs after the user's Provider; it limits the routes of its Router only, and the routes list the 429 with `ErrorStatuses(429)`. A limit by a key in the body (the email of a sign-in) is the handler calling it with `in.Body.Email` and returning its error:
 
 <!-- compiles: body -->
 ```go
 type User struct{ ID int64 }
 perUser := limit.NewRate(limit.RateOptions{Name: "per-user", Limit: 60, Period: time.Minute})
-app.Provide(func(ctx context.Context, _ struct{}) (User, error) {
-	u := User{ID: 1} // authenticate first
-	return u, perUser.Allow(ctx, strconv.FormatInt(u.ID, 10))
+app.Provide(func(context.Context, struct{}) (User, error) { return User{ID: 1}, nil }) // authenticate here
+perUserPolicy := bites.Allow(func(ctx context.Context, u User) error {
+	return perUser.Allow(ctx, strconv.FormatInt(u.ID, 10))
 })
+app.Require(bites.Authenticated[User](), perUserPolicy).Get("/me", func(context.Context, struct{}) (User, error) {
+	return User{ID: 1}, nil
+}, bites.ErrorStatuses(429))
 ```
 
-The API document cannot see a call inside a Provider or a handler, so give the routes [`ErrorStatuses(429)`](./openapi.md#errorstatuses): their 429 is then documented as the rate limit's answer, with its headers.
+The API document cannot see a call inside a policy or a handler, so give the routes [`ErrorStatuses(429)`](./openapi.md#errorstatuses): their 429 is then documented as the rate limit's answer, with its headers. A call inside the user's Provider limits every route that asks for the user and leaves the 429 out of all their documents, so a policy is the spelling.
+
+### `limit.Rate.Reset`
+
+```go
+func (l *Rate) Reset(ctx context.Context, key string) error
+```
+
+Reset forgets `key`'s bucket, so the key's next request finds the bucket full. It is for a key given to `Allow` or made by `RateOptions.Key`: a sign-in calls it once the password was right, so the tries a user spent mistyping it do not count against them later ([`auth.Accounts.Attempt`](./auth.md#authaccountsattempt) does that for `PerClient`). It does not lift another limit: reset the `Rate` whose tries should be forgiven, never the looser one that bounds guesses from many addresses. The address a `Rate` limits by itself has no string key to reset. A store that fails is handled as `Allow` handles it: its error is returned under `FailClosed`, logged at Warn and dropped under `FailOpen`.
 
 ### `limit.RateOptions`
 
@@ -86,21 +97,47 @@ type RateOptions struct {
 	Burst   int
 	Key     func(bites.Request) string
 	Store   Store
+	OnStoreError FailMode
 	MaxKeys int
 }
 ```
 
-RateOptions configures `NewRate`. `Name` is required: it is the policy's name in the headers, the `Take.Limiter` a `Store` keeps the buckets under, and what the refusal of a second limiter of that name says. `Limit` requests a `Period` (whole seconds) are required. `Burst` is `Limit` when zero. `Key` replaces the client address for `Serve`; a key of `""` is one bucket shared by every request that has it. `Store` is a shared store; without it the limiter's own in-memory store holds at most `MaxKeys` keys (100,000 when zero, about 50 B each), dropping first the keys whose bucket is full again.
+RateOptions configures `NewRate`. `Name` is required: it is the policy's name in the headers, the `Take.Limiter` a `Store` keeps the buckets under, and what the refusal of a second limiter of that name says. `Limit` requests a `Period` (whole seconds) are required. `Burst` is `Limit` when zero. `Key` replaces the client address for `Serve`; a key of `""` is one bucket shared by every request that has it. `Store` is a shared store; `OnStoreError` is required with it and refused without it, and says what the limit does when the store fails ([`FailMode`](#limitfailmode)). Without a `Store` the limiter's own in-memory store holds at most `MaxKeys` keys (100,000 when zero, about 50 B each), dropping first the keys whose bucket is full again.
+
+### `limit.FailMode`
+
+```go
+type FailMode int
+```
+
+FailMode says what a `Rate` does when its `Store` returns an error, as `RateOptions.OnStoreError`. The zero value is no choice, which `NewRate` refuses together with a `Store`.
+
+### `limit.FailClosed`
+
+```go
+const FailClosed FailMode = iota + 1
+```
+
+FailClosed answers a request whose bucket the store could not read with the store's error, a 500. While the store is down, every request the limit covers fails.
+
+### `limit.FailOpen`
+
+```go
+const FailOpen FailMode
+```
+
+FailOpen lets a request whose bucket the store could not read go on, with no `RateLimit` headers, and logs the error at Warn on every such request. While the store is down the limit does not limit.
 
 ### `limit.Store`
 
 ```go
 type Store interface {
 	Take(ctx context.Context, t Take) (Decision, error)
+	Reset(ctx context.Context, limiter, key string) error
 }
 ```
 
-Store keeps buckets outside the process, so several instances share them; one store serves every limiter, each under its `Take.Limiter`. `Take` spends `t.Cost` requests of the bucket of `t.Key` at `bites.Now(ctx)`, atomically for a limiter and a key. Its error is the answer (a 500): the limiter fails closed, and a store that should fail open returns `Allowed` and swallows its error. The key `Serve` gives is the address as text, or its `/64` prefix for IPv6. [`bitetest.TestRateLimitStore`](./bitetest.md#bitetesttestratelimitstore) holds a store to this contract; [`pgratelimit`](./pgratelimit.md) and [`redisratelimit`](./redisratelimit.md) are the first-party ones.
+`Reset` forgets the bucket of `key` for `limiter`, so the key's next `Take` finds a full one; a key with no bucket is not an error and no other key or limiter is touched. Store keeps buckets outside the process, so several instances share them; one store serves every limiter, each under its `Take.Limiter`. `Take` spends `t.Cost` requests of the bucket of `t.Key` at `bites.Now(ctx)`, atomically for a limiter and a key. Its error is the answer (a 500): the limiter fails closed, and a store that should fail open returns `Allowed` and swallows its error. The key `Serve` gives is the address as text, or its `/64` prefix for IPv6. [`bitetest.TestRateLimitStore`](./bitetest.md#bitetesttestratelimitstore) holds a store to this contract; [`pgratelimit`](./pgratelimit.md) and [`redisratelimit`](./redisratelimit.md) are the first-party ones.
 
 ### `limit.Take`
 

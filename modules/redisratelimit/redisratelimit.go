@@ -14,7 +14,7 @@
 //	client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
 //	store := redisratelimit.New(client)
 //	app.Manage(store) // an unreachable Redis stops the start
-//	perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store})
+//	perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store, OnStoreError: limit.FailClosed})
 //
 // One Store serves every limiter of the application: each limit.Rate's Name reaches Take in
 // Take.Limiter and is hashed in front of the key, so two limiters never share a bucket.
@@ -190,4 +190,14 @@ func (s *Store) Take(ctx context.Context, tk limit.Take) (limit.Decision, error)
 		RetryAfter: time.Duration(max(tat+spend-t-length, 1)) * us,
 		Reset:      time.Duration(tat-t) * us,
 	}, nil
+}
+
+// Reset deletes the bucket of key for limiter, so the key's next Take finds a full one (see
+// limit.Store). A key with no bucket is not an error. Any failure of Redis is an error, which a
+// limit.Rate handles as OnStoreError says.
+func (s *Store) Reset(ctx context.Context, limiter, key string) error {
+	if err := s.client.Del(ctx, s.key(limiter, key)).Err(); err != nil {
+		return fmt.Errorf("redisratelimit: reset: %w", err)
+	}
+	return nil
 }

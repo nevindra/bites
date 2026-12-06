@@ -737,9 +737,9 @@ func TestAPasswordChangeEndsTheSessionsOnlyWhenItsTransactionCommitsAndTheCaller
 	}) (bites.NoContent, error) {
 		login, _ := in.S.Get()
 		err := sqlite.Tx(ctx, pool, sqlite.TxOptions{}, func(tx sqlite.DB) error {
-			// every session of the owner ends in the transaction, this one too: the caller is signed
-			// in again with a new session once the transaction has committed
-			if _, err := st.On(tx).DeleteOwner(ctx, login.UserID, ""); err != nil {
+			// every other session of the owner ends in the transaction; this one is kept by its id,
+			// and the Set once the transaction has committed gives it a new id
+			if _, err := st.On(tx).DeleteOwner(ctx, login.UserID, in.S.StoreID()); err != nil {
 				return err
 			}
 			if in.Outcome != "commit" {

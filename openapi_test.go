@@ -297,8 +297,9 @@ func TestAProvidedFieldIsNotAParameterOrABody(t *testing.T) {
 	if _, ok := op["requestBody"]; ok {
 		t.Error("a requestBody")
 	}
-	if _, ok := op["responses"].(map[string]any)["400"]; ok {
-		t.Error("a route with only a Provider has no input to be a 400")
+	// A route with only a Provider takes no query, so a request with one is a 400 and the document lists it.
+	if jsonOf(op["responses"].(map[string]any)["400"]) != `{"$ref":"#/components/responses/InvalidInput"}` {
+		t.Errorf("responses: %s", jsonOf(op["responses"]))
 	}
 }
 
@@ -380,10 +381,10 @@ func TestEachWrapperIsDescribedByItsStatusAndMediaType(t *testing.T) {
 	if r := status("/login", "post"); dig(r, "303", "headers", "Location") == nil {
 		t.Errorf("SeeOther: %s", jsonOf(r))
 	}
-	if r := status("/old", "get"); len(r) != 2 || dig(r, "307", "headers", "Location") == nil || dig(r, "308") != nil {
+	if r := status("/old", "get"); len(r) != 3 || dig(r, "307", "headers", "Location") == nil || dig(r, "308") != nil {
 		t.Errorf("Redirect: %s", jsonOf(r))
 	}
-	if r := status("/moved", "get"); len(r) != 2 || dig(r, "308", "headers", "Location") == nil {
+	if r := status("/moved", "get"); len(r) != 3 || dig(r, "308", "headers", "Location") == nil {
 		t.Errorf("RedirectPermanent: %s", jsonOf(r))
 	}
 	for path, want := range map[string]string{"/avatars": "text/plain", "/blobs": "*/*", "/export": "*/*", "/feed": "*/*", "/events": "text/event-stream"} {
@@ -660,7 +661,7 @@ func TestARouteWhoseProviderReadsACredentialRequiresItsSchemeAndCanAnswer401(t *
 		t.Errorf("security: %s", got)
 	}
 	r := dig(doc, "paths", "/me", "get", "responses").(map[string]any)
-	if jsonOf(r["401"]) != `{"$ref":"#/components/responses/Unauthorized"}` || jsonOf(r["400"]) != `{"$ref":"#/components/responses/Error"}` {
+	if jsonOf(r["401"]) != `{"$ref":"#/components/responses/Unauthorized"}` || jsonOf(r["400"]) != `{"$ref":"#/components/responses/InvalidInput"}` {
 		t.Errorf("responses: %s", jsonOf(r))
 	}
 	if dig(doc, "components", "responses", "Unauthorized", "headers", "WWW-Authenticate") == nil {

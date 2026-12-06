@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -20,44 +22,45 @@ import (
 type RouteOption func(*routeConfig)
 
 type routeConfig struct {
-	maxBody        int64
-	bodyTimeout    time.Duration
-	unknown        bool
-	unknownQuery   uint8 // queryInherit, queryReject or queryAccept
-	maxBodySet     bool  // MaxBody was given by an option: an Upload route requires it (ADR 0044)
-	maxBodyDerived bool  // MaxBody was derived from the route's multipart Form (ADR 0044)
-	bodyTimeoutSet bool
-	maxParts       int            // MaxParts; zero is the default
-	decoders       []Decoder      // Decompress or Options.Decompression: the codings a request body may arrive in
-	decodersSet    bool           // Decompress was given by an option, not seeded from the app
-	maxInFlight    int            // MaxInFlight; zero is unlimited
-	inflight       *atomic.Int64  // the route's counter, made at Registration when maxInFlight is set
-	mw             []Middleware   // Use, in the order the options apply: outermost first
-	each           []eachHook     // UseEach, in the order the options apply: outermost first (ADR 0048)
-	provs          []provEntry    // the Provider in force for each type, nearest scope last applied (ADR 0023)
-	maxMessage     int            // MaxMessage; the WebSocket message limit (ADR 0046)
-	origin         *originPolicy  // AllowOrigins and AllowAnyOrigin, or the app's; nil allows the route's own host only
-	originKind     uint8          // originInherited, originListed or originAny
-	originDepth    int            // the scope that set origin, -1 for the app's
-	depth          int            // the scope the options now applying belong to: the app's is 0
-	timeoutSet     bool           // Timeout was given: its middleware is in mw
-	summary        string         // Summary, for the API document (ADR 0020)
-	description    string         // Description
-	operationID    string         // OperationID; empty to make one from the method and path
-	tags           []string       // Tag, outermost group first, without repeats
-	returns        []reflect.Type // Returns: what an interface-typed return may hold (ADR 0013)
-	undocumented   bool           // Undocumented: the route is left out of the API document (ADR 0069)
-	deprecated     bool           // Deprecated: the operation is marked deprecated, and RouteInfo says so
-	errorStatuses  []int          // ErrorStatuses: the error statuses the handler returns, for the API document
-	typedErrors    []typedError   // ErrorStatus: the error statuses with the type of their members, for the API document
-	mediaType      string         // MediaType: the media type of a Bytes, File or Stream answer, for the API document
-	sendsHeaders   []sentHeader   // SendsHeader: the headers a success answer carries, for the API document
-	signer         *Signer        // SignedURL: the Signer that checks the route's URL (ADR 0101)
-	signerOptional bool           // the SignedURL is one alternative of an AnyOf: a request may pass without a signature
-	policies       []policyEntry  // Policy, outermost scope first: each must allow (ADR 0102)
-	public         string         // where the innermost Public was given; "" when none was (ADR 0102)
-	publicDepth    int            // the scope that gave that Public
-	bad            string         // the first option whose value cannot work, as a sentence; empty when none
+	maxBody          int64
+	bodyTimeout      time.Duration
+	unknown          bool
+	unknownQuery     uint8 // queryInherit, queryReject or queryAccept
+	maxBodySet       bool  // MaxBody was given by an option: an Upload route requires it (ADR 0044)
+	maxBodyDerived   bool  // MaxBody was derived from the route's multipart Form (ADR 0044)
+	bodyTimeoutSet   bool
+	maxParts         int            // MaxParts; zero is the default
+	decoders         []Decoder      // Decompress or Options.Decompression: the codings a request body may arrive in
+	decodersSet      bool           // Decompress was given by an option, not seeded from the app
+	maxInFlight      int            // MaxInFlight; zero is unlimited
+	inflight         *atomic.Int64  // the route's counter, made at Registration when maxInFlight is set
+	mw               []Middleware   // Use, in the order the options apply: outermost first
+	each             []eachHook     // UseEach, in the order the options apply: outermost first (ADR 0048)
+	provs            []provEntry    // the Provider in force for each type, nearest scope last applied (ADR 0023)
+	maxMessage       int            // MaxMessage; the WebSocket message limit (ADR 0046)
+	origin           *originPolicy  // AllowOrigins and AllowAnyOrigin, or the app's; nil allows the route's own host only
+	originKind       uint8          // originInherited, originListed or originAny
+	originDepth      int            // the scope that set origin, -1 for the app's
+	depth            int            // the scope the options now applying belong to: the app's is 0
+	timeoutSet       bool           // Timeout was given: its middleware is in mw
+	noDefaultTimeout bool           // stdhttp.Handle: the route does not get Limits.HandlerTimeout; a Timeout still applies
+	summary          string         // Summary, for the API document (ADR 0020)
+	description      string         // Description
+	operationID      string         // OperationID; empty to make one from the method and path
+	tags             []string       // Tag, outermost group first, without repeats
+	returns          []reflect.Type // Returns: what an interface-typed return may hold (ADR 0013)
+	undocumented     bool           // Undocumented: the route is left out of the API document (ADR 0069)
+	deprecated       bool           // Deprecated: the operation is marked deprecated, and RouteInfo says so
+	errorStatuses    []int          // ErrorStatuses: the error statuses the handler returns, for the API document
+	typedErrors      []typedError   // ErrorStatus: the error statuses with the type of their members, for the API document
+	mediaType        string         // MediaType: the media type of a Bytes, File or Stream answer, for the API document
+	sendsHeaders     []sentHeader   // SendsHeader: the headers a success answer carries, for the API document
+	signer           *Signer        // SignedURL: the Signer that checks the route's URL (ADR 0101)
+	signerOptional   bool           // the SignedURL is one alternative of an AnyOf: a request may pass without a signature
+	policies         []policyEntry  // Policy, outermost scope first: each must allow (ADR 0102)
+	public           string         // where the innermost Public was given; "" when none was (ADR 0102)
+	publicDepth      int            // the scope that gave that Public
+	bad              string         // the first option whose value cannot work, as a sentence; empty when none
 }
 
 // answerOption names the first option given that states answers in the API document
@@ -139,7 +142,7 @@ func MaxParts(n int) RouteOption {
 // each is a 400 naming it (ADR 0015).
 func AcceptUnknownMembers() RouteOption { return func(c *routeConfig) { c.unknown = true } }
 
-// The three states of routeConfig.unknownQuery: the app's Options.RejectUnknownQueryKeys decides
+// The three states of routeConfig.unknownQuery: the app's Options.AcceptUnknownQueryKeys decides
 // unless the route says otherwise.
 const (
 	queryInherit uint8 = iota
@@ -149,16 +152,18 @@ const (
 
 // RejectUnknownQueryKeys makes a request to this route a 400
 // when its query holds a key that no field of the Input names with a query tag, located
-// query.<key> (ADR 0015). By default such a key is ignored. A route whose Input has no query
-// field is held to it too: it takes no query at all. The last of it and AcceptUnknownQueryKeys given to a route wins.
+// query.<key> (ADR 0042). That is what every route does unless Options.AcceptUnknownQueryKeys says
+// otherwise, so this option is for a route or a Group inside an app that accepts them. A route whose
+// Input has no query field is held to it too: it takes no query at all. The last of it and
+// AcceptUnknownQueryKeys given to a route wins.
 func RejectUnknownQueryKeys() RouteOption {
 	return func(c *routeConfig) { c.unknownQuery = queryReject }
 }
 
 // AcceptUnknownQueryKeys lets this route ignore query keys that no field of its Input names with a
-// query tag, as a route does by default. It is the way out of
-// Options.RejectUnknownQueryKeys for the route that must tolerate tracking parameters it did not
-// ask for.
+// query tag, where every route otherwise answers a 400 for one (ADR 0042). It is for the route that
+// must tolerate parameters it did not ask for, such as a tracking parameter or a cache-busting one;
+// Options.AcceptUnknownQueryKeys does the same for every route.
 func AcceptUnknownQueryKeys() RouteOption {
 	return func(c *routeConfig) { c.unknownQuery = queryAccept }
 }
@@ -398,6 +403,13 @@ type typedRoute[In, Out any] struct {
 	cfg routeConfig
 
 	validate func(*In) error // the Input's Validate (validatorOf); nil when it has none
+	wire     *wireRoute      // the route's wire table, which an InvalidAt location is checked against
+
+	// stated is the error statuses the route's API document lists, nil for a route left out of it:
+	// a status a handler returns outside it is warned of once (undeclared).
+	stated   map[int]struct{}
+	warnedMu sync.Mutex
+	warned   map[int]struct{}
 }
 
 // register is the whole of Registration of a typed route (ADR 0007), run by Check: add the
@@ -464,7 +476,12 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 	if out.wk >= wrapStream && method == "HEAD" {
 		fail(refusalf("a HEAD route cannot return a stream: its answer has no body to stream"))
 	}
-	a.wires = append(a.wires, &wireRoute{method: method, pattern: full, where: where, inT: reflect.TypeFor[In](), outT: outT, in: in, out: out, unknown: cfg.unknown})
+	if out.wk >= wrapStream && cfg.timeoutSet {
+		fail(refusalf("Timeout bounds how long the handler takes to return, and a Stream or Events runs after the handler has returned, outside the deadline, so the option would bound only the time to start the stream: end the stream on its context or a timer of its own, and set Limits.HandlerTimeout to bound producing it; a Timeout given to a Group goes on each route that is not a stream"))
+	}
+	var stated map[int]struct{}
+	wr := &wireRoute{method: method, pattern: full, where: where, inT: reflect.TypeFor[In](), outT: outT, in: in, out: out, unknown: cfg.unknown}
+	a.wires = append(a.wires, wr)
 	if !cfg.undocumented {
 		op, err := a.describeRoute(method, full, where, reflect.TypeFor[In](), in, outT, out, &cfg, c.provDefs, c.provSecs)
 		if err != nil {
@@ -472,10 +489,12 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 		}
 		if op != nil {
 			a.docs = append(a.docs, op)
+			stated = statedStatuses(op)
 		}
 	}
 	a.methods[method] = true
-	tr := &typedRoute[In, Out]{h: h, in: in, out: out, cfg: cfg}
+	a.defaultHandlerTimeout(&cfg, in)
+	tr := &typedRoute[In, Out]{h: h, in: in, out: out, cfg: cfg, wire: wr, stated: stated}
 	tr.validate = validatorOf[In](in)
 	rt.serve = tr.serve
 	rt.maxBody, rt.bodyTimeout = cfg.maxBody, cfg.bodyTimeout
@@ -543,6 +562,7 @@ func (rt *typedRoute[In, Out]) body(a *App, ex *engine.Exchange, ps *router.Para
 func (rt *typedRoute[In, Out]) call(a *App, ex *engine.Exchange, ctx context.Context, in In) {
 	if rt.validate != nil {
 		if err := rt.validate((*In)(noescapeP(unsafe.Pointer(&in)))); err != nil {
+			rt.wire.checkLocations(a, err)
 			a.answerInvalid(ex, err)
 			return
 		}
@@ -558,6 +578,8 @@ func (rt *typedRoute[In, Out]) call(a *App, ex *engine.Exchange, ctx context.Con
 		} else if rt.out.wk >= wrapStream || rt.out.alts != nil {
 			rt.out.discardStream(a, noescapeP(unsafe.Pointer(&out)))
 		}
+		rt.wire.checkLocations(a, err)
+		rt.warnUndeclared(a, ex, err)
 		a.answerError(ex, err)
 		return
 	}
@@ -577,4 +599,54 @@ func (a *App) addRoute(method, full, label, where string) *route {
 		panic(&RegistrationError{msg: err.Error()})
 	}
 	return rt
+}
+
+// statedStatuses is the error statuses an operation's API document lists, by number: its
+// responses, the answers its middleware declared, and the "default" every route has is not one.
+func statedStatuses(rd *routeDoc) map[int]struct{} {
+	set := map[int]struct{}{}
+	if rs, ok := rd.op["responses"].(map[string]any); ok {
+		for k := range rs {
+			if n, err := strconv.Atoi(k); err == nil {
+				set[n] = struct{}{}
+			}
+		}
+	}
+	for _, an := range rd.answers {
+		set[an.status] = struct{}{}
+	}
+	return set
+}
+
+// warnUndeclared logs, once for each status of the route, that a handler returned an error status
+// the route's API document does not list, so the document says less than the server does: a
+// client generated from it has no type for the answer (design review 2026-12-06 item 59). The
+// answer itself is unchanged. A 500 is the answer to a bug and is never listed; a route left out of
+// the document has nothing to drift from.
+func (rt *typedRoute[In, Out]) warnUndeclared(a *App, ex *engine.Exchange, err error) {
+	if rt.stated == nil {
+		return
+	}
+	se := findStatus(err)
+	if se == nil || se.Status < 400 || se.Status > 599 || se.Status == 500 {
+		return
+	}
+	if _, ok := rt.stated[se.Status]; ok {
+		return
+	}
+	rt.warnedMu.Lock()
+	_, seen := rt.warned[se.Status]
+	if !seen {
+		if rt.warned == nil {
+			rt.warned = map[int]struct{}{}
+		}
+		rt.warned[se.Status] = struct{}{}
+	}
+	rt.warnedMu.Unlock()
+	if seen {
+		return
+	}
+	h := ex.Head()
+	a.log.Warn("bites: a handler returned an error status the route's API document does not list: state it with ErrorStatuses, or ErrorStatus[T] when it has members",
+		"status", se.Status, "method", string(h.Method), "route", rt.wire.pattern)
 }

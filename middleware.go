@@ -543,6 +543,13 @@ func (a *App) serveChain(ex *engine.Exchange, rt *route, ps *router.Params, misd
 	// Room for what the first-party middleware of this chain write into the slab, counted at
 	// Registration (slabRoom): nothing for a chain without RequestID or a limit.Rate, since every
 	// byte a request allocates brings the next collection nearer (ADR 0003).
+	// buildRequest copies the head into the slab, which a route outside the chain does not: the
+	// room that copy takes is added back for a request with a body, so the body that came with the
+	// head, and the text a multipart form or a JSON string copies out of one, cost no allocation of
+	// their own (ADR 0003).
+	if h := ex.Head(); h.ContentLength > 0 || h.Chunked {
+		ex.AddSlab(ex.HeadLen())
+	}
 	room := a.room
 	if rt != nil {
 		room = rt.room

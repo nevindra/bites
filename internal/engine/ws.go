@@ -350,6 +350,14 @@ func (w *WS) Join(key any, fn func(*WS)) {
 	w.mu.Unlock()
 }
 
+// Joined is how many sets the socket is in now (the topics it subscribed to, in every family).
+func (w *WS) Joined() int {
+	w.mu.Lock()
+	n := len(w.leave)
+	w.mu.Unlock()
+	return n
+}
+
 // GoAwayWindow is the window n sockets are spread over when one go-away must not make them all
 // reconnect at once: the server's GoAwayPer a socket, at most its GoAwaySpread (ADR 0029).
 func (w *WS) GoAwayWindow(n int) time.Duration {

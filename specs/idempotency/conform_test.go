@@ -147,7 +147,7 @@ func newRig(t *testing.T, cfg spectest.Config, newStore func(*testing.T) idem.St
 		opts.MaxKeys = 1 // a second key makes room by dropping the first one's answer
 	}
 	for i := range instances {
-		app := bites.New(bites.Options{Clock: r.clk, Logger: slog.New(slog.DiscardHandler)})
+		app := bites.New(bites.Options{Clock: r.clk, Logger: slog.New(slog.DiscardHandler), Limits: bites.Limits{HandlerTimeout: 24 * time.Hour}})
 		app.Public().Post("/pay", r.handle, bites.Use(idem.New(opts)))
 		r.srv[i] = bitetest.New(t, app)
 	}

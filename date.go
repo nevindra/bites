@@ -19,8 +19,8 @@ import (
 type Date struct{ d wire.Date }
 
 // ErrInvalidDate is the error NewDate, ParseDate, Date.AddDays and Date.UnmarshalText return. Its
-// text, "expected a date as YYYY-MM-DD", is fixed, so a Check method may return it and it reaches
-// the client without the client's value.
+// text, "expected a date as YYYY-MM-DD", is fixed, so an error that wraps it may reach the client
+// without the client's value.
 var ErrInvalidDate = wire.ErrInvalidDate
 
 // NewDate returns the Date of a year (1 to 9999), a month and a day, or ErrInvalidDate for a day

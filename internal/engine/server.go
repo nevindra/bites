@@ -127,6 +127,7 @@ type Server struct {
 	leaveWin  time.Duration // the window the 1001 of every WebSocket is spread over (mu)
 
 	shutting atomic.Bool
+	retiring atomic.Bool // every answer says Connection: close, so a pooled connection retires before the listener does
 	quit     chan struct{}
 	quitOnce sync.Once
 	sem      chan struct{}
@@ -391,6 +392,12 @@ func (s *Server) remove(c *conn) {
 	}
 }
 
+// RetireConnections makes every answer from now on end its connection with Connection: close,
+// while the listener stays open: the first step of a shutdown delay, so a balancer's pooled
+// connections retire one answer at a time instead of being reset when the idle ones close (design
+// review 2026-12-06 item 37).
+func (s *Server) RetireConnections() { s.retiring.Store(true) }
+
 func (s *Server) stopAccepting() {
 	s.shutting.Store(true)
 	s.quitOnce.Do(func() { close(s.quit) })
@@ -442,7 +449,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		// context's half cut says so and what to change.
 		if win < asked {
 			s.o.Logger.Warn("bites: shutdown: WebSocket Close 1001 spread cut short by half of what is left of Shutdown's context",
-				"sockets", len(sockets), "window", win, "asked", asked, "fix", "give Shutdown a longer context, or Options.GoAwaySpread a shorter window")
+				"sockets", len(sockets), "window", win, "asked", asked, "fix", "give Shutdown a longer context, or Options.WebSocketCloseSpread a shorter window")
 		} else {
 			s.o.Logger.Info("bites: shutdown: WebSocket Close 1001 spread", "sockets", len(sockets), "window", win, "asked", asked)
 		}

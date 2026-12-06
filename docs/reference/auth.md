@@ -17,8 +17,8 @@ accounts := auth.New(auth.Options[Account]{
 	SetHash: func(ctx context.Context, a Account, hash string) error {
 		return setPassword.ExecOne(ctx, db, a.ID, hash)
 	},
-	PerClient: limit.NewRate(limit.RateOptions{Name: "login-client", Limit: 5, Period: time.Minute, Store: limits}),
-	PerEmail:  limit.NewRate(limit.RateOptions{Name: "login-email", Limit: 50, Period: time.Minute, Store: limits}),
+	PerClient: limit.NewRate(limit.RateOptions{Name: "login-client", Limit: 5, Period: time.Minute, Store: limits, OnStoreError: limit.FailClosed}),
+	PerEmail:  limit.NewRate(limit.RateOptions{Name: "login-email", Limit: 50, Period: time.Minute, Store: limits, OnStoreError: limit.FailClosed}),
 })
 
 // Client is the Provider of the address the request came from, which only the request has.
@@ -126,7 +126,8 @@ Attempt signs an email and a password in against the accounts and returns the ac
 1. **It takes one try from `PerClient` for the email and `client`, then one from `PerEmail` for the email, before it looks anything up.** The sixth try in a minute from one address is a 429 with `Retry-After`, for an email that has an account and for one that has none alike, a limited try costs no query, and a try `PerClient` refuses spends nothing of `PerEmail`. `client` is `Request.ClientAddr` from a Provider. A store that fails is an error and a 500: the sign-in is refused, never let through unlimited.
 2. **It calls `Find`.** An email with no account is checked against a decoy hash, so the call takes as long as for an account and the answer does not say which emails are registered ([the measurement](../research/auth/results.md)). Any other error of `Find` is returned as a 500.
 3. **It checks the password** against the stored hash, in constant time, through the `Hasher`. A wrong password, an email with no account, an account with no password and a password over `password.MaxLen` bytes are one answer: `ErrInvalidCredentials`, a 401 with one detail.
-4. **It hands over the account**, and if the stored hash was weaker than the `Hasher`'s parameters it calls `SetHash` with the stronger one first. A `SetHash` that fails is logged as a warning, `auth: a stronger password hash was not stored, so the sign-in goes on with the old one and it is tried again at the next sign-in`, with the request's method and route and the error, and neither the password nor a hash. The sign-in succeeds, since the password was right. It is the one failure of `Attempt` that is not returned.
+4. **It forgives the tries of a right password.** After step 3 it calls [`PerClient.Reset`](./limit.md#limitratereset) for the email and `client`, so the tries a user spent mistyping the password do not lock them out of the next sign-in. `PerEmail` is not reset, because it bounds guesses from many addresses. A `Reset` that fails is logged at Warn (`auth: the tries of a successful sign-in were not forgiven, so they count against the next sign-in from this address`) and the sign-in goes on.
+5. **It hands over the account**, and if the stored hash was weaker than the `Hasher`'s parameters it calls `SetHash` with the stronger one first. A `SetHash` that fails is logged as a warning, `auth: a stronger password hash was not stored, so the sign-in goes on with the old one and it is tried again at the next sign-in`, with the request's method and route and the error, and neither the password nor a hash. The sign-in succeeds, since the password was right. It is the one failure of `Attempt` that is not returned.
 
 A stored hash that cannot be read (`password.ErrMalformed`, `password.ErrUnsupported`) is not a wrong password but a damaged row: it is returned wrapped, a 500 that names the cause.
 

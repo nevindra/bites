@@ -383,6 +383,9 @@
             },
             "description": "OK"
           },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
           "default": {
             "$ref": "#/components/responses/Error"
           }
@@ -465,7 +468,7 @@
             "description": "Switching Protocols: the connection is now a WebSocket, whose messages x-websocket describes."
           },
           "400": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/InvalidInput"
           },
           "403": {
             "$ref": "#/components/responses/Error"
@@ -563,6 +566,9 @@
             },
             "description": "OK"
           },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
           "default": {
             "$ref": "#/components/responses/Error"
           }
@@ -649,6 +655,9 @@
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
           "412": {
             "$ref": "#/components/responses/Error"
           },
@@ -670,6 +679,9 @@
               "*/*": {}
             },
             "description": "OK"
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -695,6 +707,9 @@
               }
             },
             "description": "OK"
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -790,6 +805,9 @@
             },
             "description": "OK"
           },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
           "default": {
             "$ref": "#/components/responses/Error"
           }
@@ -810,6 +828,9 @@
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
           "default": {
             "$ref": "#/components/responses/Error"
           }
@@ -829,6 +850,9 @@
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
           },
           "default": {
             "$ref": "#/components/responses/Error"

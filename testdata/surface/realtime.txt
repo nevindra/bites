@@ -8,6 +8,8 @@ field Subscriber.Fail func(err error)
 field Subscriber.Gap func()
 field TopicsOptions.GapNotice func(key string) Out
 field TopicsOptions.Log *slog.Logger
+field TopicsOptions.MaxKeys int
+field TopicsOptions.MaxKeysPerSocket int
 field TopicsOptions.MaxPayload int
 field TopicsOptions.Resolve func(key string, v Out) (Out, bool)
 func NewLocalBroker() *LocalBroker
@@ -45,3 +47,4 @@ type TopicsOptions[Out any] struct
 type Topics[Out any] struct
 var ErrBrokerClosed error
 var ErrBrokerDown error
+var ErrTooManyKeys

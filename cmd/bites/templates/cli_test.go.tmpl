@@ -148,6 +148,18 @@ func TestCheckSaysEachSettingThatDoesNotLoadAndExitsWith1(t *testing.T) {
 	}
 }
 
+func TestCheckReportsAShutdownDelayOfZeroAndNotTheDefault(t *testing.T) {
+	t.Parallel()
+	_, out, _ := execute(t, devEnv(), "check")
+	if strings.Contains(out, "APP_SHUTDOWN_DELAY") {
+		t.Errorf("the default delay is reported:\n%s", out)
+	}
+	_, out, _ = execute(t, append(devEnv(), "APP_SHUTDOWN_DELAY=0"), "check")
+	if !strings.Contains(out, "APP_SHUTDOWN_DELAY (-shutdown-delay): is 0") {
+		t.Errorf("a delay of 0 is not reported:\n%s", out)
+	}
+}
+
 func TestCheckReportsTheFindingsOfTheDevelopmentDefaultsOnItsOwnLinesAndExitsWith1(t *testing.T) {
 	t.Parallel()
 	code, out, _ := execute(t, devEnv(), "check")

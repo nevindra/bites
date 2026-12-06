@@ -207,7 +207,7 @@ func TestARateOnTwoInstancesLimitsOnceNotTwice(t *testing.T) {
 	a, _, prefix := newStore(t, redisratelimit.Options{})
 	b := redisratelimit.NewWith(newClient(t), redisratelimit.Options{Prefix: prefix})
 	opts := func(s limit.Store) limit.RateOptions {
-		return limit.RateOptions{Name: "login", Limit: 3, Period: time.Minute, Store: s}
+		return limit.RateOptions{Name: "login", Limit: 3, Period: time.Minute, Store: s, OnStoreError: limit.FailClosed}
 	}
 	one, two := limit.NewRate(opts(a)), limit.NewRate(opts(b))
 	for i := range 3 {

@@ -523,9 +523,11 @@ type originPolicy struct {
 }
 
 // allows reports whether a handshake from origin to the host named by Host, or by fwd, the
-// X-Forwarded-Host a trusted proxy wrote ("" when none), may proceed.
-func (p *originPolicy) allows(origin, host, fwd string) bool {
-	if sameAuthority(origin, host) || (fwd != "" && sameAuthority(origin, fwd)) {
+// X-Forwarded-Host a trusted proxy wrote ("" when none), may proceed. scheme is the scheme the
+// app knows the connection has ("https" over its own TLS, or what a trusted proxy's
+// X-Forwarded-Proto says), "" when it knows none; a known scheme must be the Origin's.
+func (p *originPolicy) allows(origin, host, fwd, scheme string) bool {
+	if sameAuthority(origin, host, scheme) || (fwd != "" && sameAuthority(origin, fwd, scheme)) {
 		return true
 	}
 	if p == nil {
@@ -537,11 +539,15 @@ func (p *originPolicy) allows(origin, host, fwd string) bool {
 // sameAuthority compares the Origin's authority with the request's Host without case, dropping a
 // port only when it is the default of the Origin's own scheme, and never inferring the scheme of
 // the connection: behind a TLS-terminating proxy the engine sees plain HTTP while the browser's
-// Origin says https. Only http and https origins are compared; "null", a path, a userinfo or
-// another scheme never match.
-func sameAuthority(origin, host string) bool {
+// Origin says https. When the scheme is known (known is not ""), the Origin's must equal it, so a
+// page on http://host cannot open a socket on a host the app serves over https. Only http and
+// https origins are compared; "null", a path, a userinfo or another scheme never match.
+func sameAuthority(origin, host, known string) bool {
 	scheme, rest, ok := strings.Cut(origin, "://")
 	if !ok || (scheme != "http" && scheme != "https") || rest == "" || strings.ContainsAny(rest, "/?#@ ") {
+		return false
+	}
+	if known != "" && scheme != known {
 		return false
 	}
 	def := ":80"
@@ -633,17 +639,17 @@ func AllowAnyOrigin() RouteOption {
 	}
 }
 
-// withAllowOrigins is the option of Options.WebSocketOrigins: AllowOrigins for every WebSocket
+// withAllowOrigins is the option of Options.Origins: AllowOrigins for every WebSocket
 // route of the app. A route's own AllowOrigins replaces it for that route. A bad entry panics in
 // New, naming its call.
 func withAllowOrigins(origins []string, where string) option {
 	for _, o := range origins {
-		if msg := checkOriginEntry("Options.WebSocketOrigins", o); msg != "" {
+		if msg := checkOriginEntry("Options.Origins", o); msg != "" {
 			panic(&RegistrationError{msg: msg + "\n\tregistered at " + where})
 		}
 	}
 	if len(origins) == 0 {
-		panic(&RegistrationError{msg: "Options.WebSocketOrigins is empty: list the sites that may connect, set AnyWebSocketOrigin to say any may, or leave it nil for the route's own host only\n\tregistered at " + where})
+		panic(&RegistrationError{msg: "Options.Origins is empty: list the sites that may connect, set AnyOrigin to say any may, or leave it nil for the route's own host only\n\tregistered at " + where})
 	}
 	return func(a *App) {
 		a.origin = &originPolicy{list: lowerAll(origins)}
@@ -651,7 +657,7 @@ func withAllowOrigins(origins []string, where string) option {
 	}
 }
 
-// withAllowAnyOrigin is the option of Options.AnyWebSocketOrigin: AllowAnyOrigin for every
+// withAllowAnyOrigin is the option of Options.AnyOrigin: AllowAnyOrigin for every
 // WebSocket route of the app.
 func withAllowAnyOrigin(where string) option {
 	return func(a *App) {
@@ -660,7 +666,7 @@ func withAllowAnyOrigin(where string) option {
 	}
 }
 
-// withGoAwaySpread is the option of Options.GoAwaySpread: the longest window over which the drain
+// withWebSocketCloseSpread is the option of Options.WebSocketCloseSpread: the longest window over which the drain
 // spreads the Close 1001 it sends every open WebSocket, so that the clients do not all reconnect
 // to the next instance in the same moment (ADR 0029). The window is 1 ms for each open socket, at
 // most d, and at most half of what is left of the grace, whichever is shortest; each socket is
@@ -669,12 +675,12 @@ func withAllowAnyOrigin(where string) option {
 // second. d is a ceiling, not a delay. The drain logs the window it used, with a warning that says
 // so when the grace cut it. It has no effect on an app with no WebSocket route. New panics for a
 // negative d.
-func withGoAwaySpread(d time.Duration, where string) option {
+func withWebSocketCloseSpread(d time.Duration, where string) option {
 	return func(a *App) {
 		if d <= 0 {
-			panic(&RegistrationError{msg: fmt.Sprintf("Options.GoAwaySpread: the window is %v, which is not a window: give a positive duration such as 10*time.Second, or zero for the default of 3s\n\tregistered at %s", d, where)})
+			panic(&RegistrationError{msg: fmt.Sprintf("Options.WebSocketCloseSpread: the window is %v, which is not a window: give a positive duration such as 10*time.Second, or zero for the default of 3s\n\tregistered at %s", d, where)})
 		}
-		a.goAwaySpread, a.goAwayWhere = d, where
+		a.webSocketCloseSpread, a.goAwayWhere = d, where
 		a.custom["go-away spread"] = true
 	}
 }
@@ -925,7 +931,7 @@ func (rt *wsRoute[In, Out, Msg]) serve(a *App, ex *engine.Exchange, ps *router.P
 		return
 	}
 	origin, bad := originOf(ex)
-	if bad || (origin != "" && !p.origin.allows(origin, string(head.Host), a.proxies.forwardedHost(ex, a.hosts))) {
+	if bad || (origin != "" && !p.origin.allows(origin, string(head.Host), a.proxies.forwardedHost(ex, a.hosts), a.proxies.knownScheme(ex))) {
 		problem(ex, 403, "WebSocket route "+p.pattern+": the Origin of this handshake is not allowed")
 		return
 	}

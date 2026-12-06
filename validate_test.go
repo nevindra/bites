@@ -1123,3 +1123,55 @@ func TestInvalidFromAHandlerHoldingACopyIsA500AndInvalidAtFromItIsA400(t *testin
 		t.Fatalf("an Invalid a handler gives is not located: %d %s", r.Status, r.Text())
 	}
 }
+
+func TestAnInvalidAtLocationTheRouteLacksIsStillThe400ButLogsAMistakeThatFailsTheTest(t *testing.T) {
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	app.Public().Get("/h", func(_ context.Context, in struct {
+		Q string `query:"q"`
+	}) (bites.NoContent, error) {
+		return bites.NoContent{}, bites.InvalidAt("query.qq", "names no thing")
+	})
+	c := bitetest.New(t, app)
+	c.ExpectMistake("InvalidAt was given a location the route's Input does not have")
+	wantProblem(t, c.Do(req("GET", "/h?q=a")), 400, `{"title":"Bad Request","status":400,"errors":[{"location":"query.qq","message":"names no thing"}]}`)
+}
+
+func TestInvalidAtLocationsThatTheInputHasAreNeverAMistake(t *testing.T) {
+	type in struct {
+		ID   int64    `path:"id"`
+		Tags []string `query:"tags"`
+		Auth string   `header:"X-Token"`
+		Body struct {
+			Items []struct{ ProductID int64 }
+			Meta  map[string]struct{ N int }
+			Ship  struct{ City string }
+		}
+	}
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	app.Public().Post("/o/{id}", func(context.Context, in) (bites.NoContent, error) {
+		return bites.NoContent{}, errors.Join(
+			bites.InvalidAt("path.id", "a"), bites.InvalidAt("query.tags", "b"), bites.InvalidAt("query.tags[1]", "c"),
+			bites.InvalidAt("header.x-token", "d"), bites.InvalidAt("body", "e"), bites.InvalidAt("body.items[3].product_id", "f"),
+			bites.InvalidAt("body.items[3]", "g"), bites.InvalidAt("body.meta.anything.n", "h"), bites.InvalidAt("body.ship.city", "i"),
+		)
+	})
+	c := bitetest.New(t, app)
+	rq := jsonReq("POST", "/o/1?tags=a", `{"items":[],"meta":{},"ship":{"city":"x"}}`)
+	rq.Header["X-Token"] = []string{"t"}
+	r := c.Do(rq)
+	if r.Status != 400 || strings.Count(r.Text(), `"location"`) != 9 {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+}
+
+func TestInvalidFromAHandlerIsA500AndLogsAMistakeThatFailsTheTest(t *testing.T) {
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	app.Public().Get("/h", func(_ context.Context, in struct {
+		Q string `query:"q"`
+	}) (bites.NoContent, error) {
+		return bites.NoContent{}, bites.Invalid(&in.Q, "names nothing")
+	})
+	c := bitetest.New(t, app)
+	c.ExpectMistake("is not a field of the route's Input")
+	c.Get("/h?q=x").Expect(500)
+}

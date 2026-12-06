@@ -83,7 +83,29 @@ type TopicsOptions[Out any] struct {
 	// Log receives what happens to a message in silence otherwise: one that did not decode, one
 	// over MaxPayload, a gap, a reader closed for falling behind. Nil means slog.Default().
 	Log *slog.Logger
+	// MaxKeys is the most keys the family holds at once on this instance, each a topic in memory:
+	// 1,000,000 when zero, a judgement and not a measurement. A Subscribe, SubscribeUnless or
+	// Listen that would make a key past it returns an error wrapping ErrTooManyKeys and adds
+	// nothing; a key already held is always joined. Negative panics.
+	MaxKeys int
+	// MaxKeysPerSocket is the most topics one Socket is in at once, counted over every family it
+	// subscribed to: 256 when zero, a judgement and not a measurement. A Subscribe that would
+	// take a Socket past it returns an error wrapping ErrTooManyKeys and adds nothing; a key the
+	// Socket is in already is not counted again. Return the error from the handler and the
+	// upgrade is refused; a Socket that subscribes from a message should close itself with it.
+	// Negative panics. Concurrent Subscribes of one Socket may pass it by a few.
+	MaxKeysPerSocket int
 }
+
+const (
+	defaultMaxKeys          = 1_000_000
+	defaultMaxKeysPerSocket = 256
+)
+
+// ErrTooManyKeys is wrapped by the error of a Subscribe, SubscribeUnless or Listen that would pass
+// TopicsOptions.MaxKeys or MaxKeysPerSocket. Keys made from what a client sends let one Socket
+// subscribe without end, so the bounds are on by default; test for it with errors.Is.
+var ErrTooManyKeys = errors.New("realtime: too many topic keys")
 
 // NewTopics returns a Topics whose key k is the broker name prefix+k on every instance, so every
 // instance must use the same prefix and Out type, and the prefix must not begin another name the
@@ -103,6 +125,10 @@ func NewTopics[Out any](prefix string, broker Broker, o TopicsOptions[Out]) *Top
 		refuse(label, "the broker is nil: give the Broker this family publishes through, realtime.NewLocalBroker() for an application of one process")
 	case o.MaxPayload < 0:
 		refuse(label, "MaxPayload is %d, which is not a limit: give a positive number of bytes, or zero for 1 MiB", o.MaxPayload)
+	case o.MaxKeys < 0:
+		refuse(label, "MaxKeys is %d, which is not a limit: give a positive number of keys, or zero for 1,000,000", o.MaxKeys)
+	case o.MaxKeysPerSocket < 0:
+		refuse(label, "MaxKeysPerSocket is %d, which is not a limit: give a positive number of keys, or zero for 256", o.MaxKeysPerSocket)
 	}
 	pc, err := payloadCodecOf(reflect.TypeFor[Out]())
 	if err != nil {
@@ -110,6 +136,12 @@ func NewTopics[Out any](prefix string, broker Broker, o TopicsOptions[Out]) *Top
 	}
 	if o.MaxPayload == 0 {
 		o.MaxPayload = defaultMaxPayload
+	}
+	if o.MaxKeys == 0 {
+		o.MaxKeys = defaultMaxKeys
+	}
+	if o.MaxKeysPerSocket == 0 {
+		o.MaxKeysPerSocket = defaultMaxKeysPerSocket
 	}
 	if o.Log == nil {
 		o.Log = slog.Default()
@@ -147,6 +179,11 @@ func (ts *Topics[Out]) hold(key string, add func(t *topic[Out])) error {
 	ts.mu.Lock()
 	e := ts.m[key]
 	if e == nil {
+		if len(ts.m) >= ts.o.MaxKeys {
+			n := len(ts.m)
+			ts.mu.Unlock()
+			return fmt.Errorf("%w: Topics %q already holds %d keys, which is TopicsOptions.MaxKeys: a key made from what a client sends lets it make topics without end, so bound what the key can be (a room id the handler checked), or raise MaxKeys", ErrTooManyKeys, ts.prefix, n)
+		}
 		e = ts.entry(key)
 	}
 	e.pending++
@@ -237,6 +274,11 @@ func (ts *Topics[Out]) subscribe(key string, s *bites.Socket[Out], skip func(Out
 	c := realtimehook.SocketOf(s)
 	if c == nil {
 		return nil // a Socket that never opened has nothing to deliver to
+	}
+	if n := c.W.Joined(); n >= ts.o.MaxKeysPerSocket {
+		if t := ts.lookup(key); t == nil || !t.has(c) {
+			return fmt.Errorf("%w: this Socket is in %d topics, which is TopicsOptions.MaxKeysPerSocket of Topics %q: a key made from what a client sends lets one Socket subscribe without end, so bound what the keys can be, or raise MaxKeysPerSocket", ErrTooManyKeys, n, ts.prefix)
+		}
 	}
 	return ts.hold(key, func(t *topic[Out]) { t.subscribe(c, skip) })
 }

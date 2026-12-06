@@ -168,7 +168,7 @@ bites.Options{ErrorMapper: func(err error) *bites.StatusError {
 	case errors.As(err, &pg) && pg.Code == "23505":
 		return bites.Conflict("already exists").WithCode("duplicate")
 	case errors.As(err, &pg) && (pg.Code == "23503" || pg.Code == "23514"):
-		return bites.UnprocessableEntity("the record breaks a rule")
+		return bites.BadRequest("the record breaks a rule")
 	}
 	return nil
 }}
@@ -350,7 +350,7 @@ UnsupportedMediaType is a 415, for a content the handler checks after decoding. 
 func InternalServerError(format string, args ...any) *StatusError
 ```
 
-InternalServerError is a 500 whose message the client reads, as written. An error that is not a `StatusError` is a 500 with no message, which is almost always what you want.
+InternalServerError is a 500 that carries a message for the log: the client reads only the title, `Internal Server Error`, and the message goes to the error log with the whole chain, so a message built from an error (a table, a host) never reaches the client. An error that is not a `StatusError` is the same 500, so use this when a 500 needs its own words in the log. Every 5xx `StatusError` found in the chain, or mapped by `Options.ErrorMapper`, is logged at Error with the whole chain, the status, the method and the path; a 4xx is not logged.
 
 ### `NotImplemented`
 
@@ -386,7 +386,7 @@ func Invalid[F any](field *F, format string, args ...any) error
 
 Invalid is a located input error for the field `field` points to, from an Input's `Validate` method: the 400 lists it at the field's wire location (`path.id`, `query.limit`, `header.X-Token`, a `Form` member as `form.title`, `body.end`, `body.items[2].qty`), found from the field's address in the Input, so the location is the one the decoder itself gives and cannot drift from the field's name or tag. `field` must point into the Input that `Validate`'s pointer receiver points to: `&in.ID`, `&in.Body.End`, `&in.Body.Lines[2].Qty`, a member of a nested struct, an element of a slice. The message is `format` formatted with `args` as `fmt.Sprintf` does, a short sentence about the field without the client's value. Several are returned together with `errors.Join`, and a located error wrapped with `%w` is found too. The 400 lists them in the order returned, within the same cap of 20 and the same `truncated`.
 
-A pointer that is not into the Input (`Invalid(&local, ...)`, or a pointer into a copy, which is all a handler, a Provider or a middleware holds) cannot be located. It is a mistake of the code, answered 500 with the reason logged, never a 400 that points nowhere. Those use [`InvalidAt`](#invalidat).
+A pointer that is not into the Input (`Invalid(&local, ...)`, or a pointer into a copy, which is all a handler, a Provider or a middleware holds) cannot be located. It is a mistake of the code, answered 500 with the reason logged with `mistake=true` (which fails a [`bitetest`](./bitetest.md#bitetestnew) test), never a 400 that points nowhere. Those use [`InvalidAt`](#invalidat). A generated application's `source_rules_test.go` fails for a `bites.Invalid` outside a `Validate` method.
 
 `Validate` is a method of the Input, declared on the pointer receiver with the type `func() error`. It runs once, after every field has decoded without an error and before the handler, so it never sees a half-filled Input, and the pointer receiver is what lets `Invalid` find the field. It has no context and must not block; a check that needs a database is the handler's job. An error from `Validate` with no located error in it is answered as a handler's error would be: its status if it carries one (`Conflict(...)`), else a 500 with no message, logged.
 
@@ -431,7 +431,7 @@ Guide: [validation](../guide/validation.md).
 func InvalidAt(location, format string, args ...any) error
 ```
 
-InvalidAt is a located input error by its wire location, for a handler, a Provider or a middleware that finds a field wrong only after a lookup (an order that names a product that does not exist): `bites.InvalidAt("body.sku", "names no product")`. They hold a copy of the Input, so a pointer into it, which `Invalid` needs, is not available. Found anywhere in the returned error's tree, it makes the answer the 400 that lists it, and a status elsewhere in the tree does not change that. `location` is written by hand in wire names (`path.id`, `query.limit`, `header.X-Token`, `body.items[2].qty`); the framework cannot check it, so write it as the problem+json prints it. The message is `format` formatted with `args` as `fmt.Sprintf` does, a short sentence about the field without the client's value. It returns a `*FieldError`.
+InvalidAt is a located input error by its wire location, for a handler, a Provider or a middleware that finds a field wrong only after a lookup (an order that names a product that does not exist): `bites.InvalidAt("body.sku", "names no product")`. They hold a copy of the Input, so a pointer into it, which `Invalid` needs, is not available. Found anywhere in the returned error's tree, it makes the answer the 400 that lists it, and a status elsewhere in the tree does not change that. `location` is written by hand in wire names (`path.id`, `query.limit`, `header.X-Token`, `body.items[2].qty`); the framework cannot check it, so write it as the problem+json prints it. The message is `format` formatted with `args` as `fmt.Sprintf` does, a short sentence about the field without the client's value. It returns a `*FieldError`. A location the route's Input does not have is still listed, and is logged at Error with `mistake=true`, which fails a [`bitetest`](./bitetest.md#bitetestnew) test unless [`ExpectMistake`](./bitetest.md#bitetestclientexpectmistake) covers it; a list index matches `[]`, and a location under a map, an XML body or a Provider's section is accepted.
 
 ### `FieldError`
 
@@ -465,7 +465,7 @@ Error returns the location, a colon and a space, and the message (`body.end: mus
 var ErrClientGone = reqctx.ErrClientGone
 ```
 
-ErrClientGone is the cause of a request's context when the client disconnected while the handler ran ([ADR 0016](../adr/0016-the-handler-context-is-cancelled-on-disconnect.md)). Compare what [`Cause`](#cause) returns with it; `context.Cause` cannot report it and returns `context.Canceled`. When the cause is ErrClientGone and the handler returned an error, set no answer or panicked, nothing is written and the connection is closed; a value the handler returned is still written ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)). Its text is `bites: client disconnected`.
+ErrClientGone is the cause of a request's context when the client disconnected while the handler ran ([ADR 0016](../adr/0016-the-handler-context-is-cancelled-on-disconnect.md)). Read it with [`Cause`](#cause), never with `context.Cause`, which cannot see it and returns `context.Canceled`; a generated application's `source_rules_test.go` fails for a call to `context.Cause`. When the cause is ErrClientGone and the handler returned an error, set no answer or panicked, nothing is written and the connection is closed; a value the handler returned is still written ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)). Its text is `bites: client disconnected`.
 
 ### `Cause`
 

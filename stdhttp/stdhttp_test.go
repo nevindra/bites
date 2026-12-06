@@ -488,3 +488,32 @@ func TestAMountedHandlerBehindAPolicyNeverRunsForARequestThePolicyDenies(t *test
 		t.Fatalf("an allowed request: %d %s", r.Status, r.Text())
 	}
 }
+
+func TestAMountedHandlerIsNotCutByLimitsHandlerTimeoutButAnExplicitTimeoutStillBoundsIt(t *testing.T) {
+	clk := bitetest.NewClock()
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		<-release
+		fmt.Fprint(w, "done")
+	})
+	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Limits: bites.Limits{HandlerTimeout: 5 * time.Second}})
+	stdhttp.Handle(app.Public(), "GET /free", h)
+	stdhttp.Handle(app.Public(), "GET /bound", h, bites.Timeout(time.Second))
+	srv := bitetest.New(t, app)
+	got := make(chan int, 2)
+	for _, p := range []string{"/free", "/bound"} {
+		go func() { got <- srv.Do(bitetest.Request{Method: "GET", Target: p}).Status }()
+	}
+	<-entered
+	<-entered
+	clk.Advance(10 * time.Second)
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	a, b := <-got, <-got
+	if a+b != 200+503 {
+		t.Fatalf("statuses %d and %d: want 200 for the mount with no Timeout and 503 for the one with a Timeout of 1 s", a, b)
+	}
+}

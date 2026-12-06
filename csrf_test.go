@@ -84,13 +84,16 @@ func TestASafeRequestPassesAndGetsTheTokenCookieOnlyWhenItHasNone(t *testing.T) 
 	if r.Status != 200 || !strings.HasPrefix(sc, "__Host-csrf=") || !strings.HasSuffix(sc, "; Path=/; SameSite=Strict; Secure") || strings.Contains(sc, "HttpOnly") {
 		t.Fatalf("%d %s", r.Status, sc)
 	}
+	if got := r.Get("cache-control"); got != "private, no-store" {
+		t.Fatalf("an answer that issues the token cookie is Cache-Control %q, so a shared cache may hand the token to another browser", got)
+	}
 	token := strings.TrimPrefix(strings.Split(sc, ";")[0], "__Host-csrf=")
 	if len(token) != 43 {
 		t.Fatalf("token %q", token)
 	}
 	r = send(srv, bitetest.Request{Method: "GET", Target: "/users/7", Header: map[string][]string{"Cookie": {"__Host-csrf=" + token}}})
-	if r.Get("set-cookie") != "" {
-		t.Fatalf("a token was given again: %v", r.Header)
+	if r.Get("set-cookie") != "" || r.Get("cache-control") != "" {
+		t.Fatalf("a token was given again, or the answer was marked private for no reason: %v", r.Header)
 	}
 	if got := send(srv, transfer("Cookie", "__Host-session=abc; __Host-csrf="+token, "X-CSRF-Token", token)); got.Status != 200 {
 		t.Fatalf("the token given does not pass: %d", got.Status)
@@ -182,7 +185,7 @@ func wsAny(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsMsg], er
 }
 
 func TestACSRFWithNoOriginsTakesTheAppsListAndTheAppsWebSocketsUseTheSameOne(t *testing.T) {
-	srv := originsApp(t, bites.Options{WebSocketOrigins: []string{"https://app.example.com", "https://admin.example.com"}}, func(app *bites.App) {
+	srv := originsApp(t, bites.Options{Origins: []string{"https://app.example.com", "https://admin.example.com"}}, func(app *bites.App) {
 		app.Use(bites.CSRF(bites.CSRFOptions{}))
 		app.Public().Post("/transfer", func(context.Context, Empty) (struct{}, error) { return struct{}{}, nil })
 		app.Public().WebSocket("/live", wsAny)
@@ -204,7 +207,7 @@ func TestACSRFWithNoOriginsTakesTheAppsListAndTheAppsWebSocketsUseTheSameOne(t *
 }
 
 func TestACSRFWithNoOriginsOnAGroupOrARouteTakesTheAppsListToo(t *testing.T) {
-	srv := originsApp(t, bites.Options{WebSocketOrigins: []string{"https://app.example.com"}}, func(app *bites.App) {
+	srv := originsApp(t, bites.Options{Origins: []string{"https://app.example.com"}}, func(app *bites.App) {
 		noop := func(context.Context, Empty) (struct{}, error) { return struct{}{}, nil }
 		g := app.Public().Group("/g")
 		g.Use(bites.CSRF(bites.CSRFOptions{}))
@@ -226,7 +229,7 @@ func TestACSRFWithNoOriginsOnAGroupOrARouteTakesTheAppsListToo(t *testing.T) {
 }
 
 func TestACSRFThatListsOriginsOfItsOwnKeepsThemAndTheSocketsKeepTheAppsList(t *testing.T) {
-	srv := originsApp(t, bites.Options{WebSocketOrigins: []string{"https://app.example.com", "https://chat.example.com"}}, func(app *bites.App) {
+	srv := originsApp(t, bites.Options{Origins: []string{"https://app.example.com", "https://chat.example.com"}}, func(app *bites.App) {
 		app.Use(bites.CSRF(bites.CSRFOptions{Origins: []string{"https://app.example.com"}}))
 		app.Public().Post("/transfer", func(context.Context, Empty) (struct{}, error) { return struct{}{}, nil })
 		app.Public().WebSocket("/live", wsAny)
@@ -245,7 +248,7 @@ func TestACSRFThatListsOriginsOfItsOwnKeepsThemAndTheSocketsKeepTheAppsList(t *t
 
 func TestAnAppThatListsOriginsForCSRFAndForSocketsApartKeepsBothAsLongAsTheCSRFListIsWithinTheSocketOne(t *testing.T) {
 	// What an app written before the app's list was shared does: the same two calls, the same answers.
-	srv := originsApp(t, bites.Options{WebSocketOrigins: []string{"https://app.example.com", "https://chat.example.com"}}, func(app *bites.App) {
+	srv := originsApp(t, bites.Options{Origins: []string{"https://app.example.com", "https://chat.example.com"}}, func(app *bites.App) {
 		app.Use(bites.CSRF(appOnly))
 		app.Public().Post("/transfer", func(context.Context, Empty) (struct{}, error) { return struct{}{}, nil })
 		app.Public().WebSocket("/live", wsAny)
@@ -260,7 +263,7 @@ func TestAnAppThatListsOriginsForCSRFAndForSocketsApartKeepsBothAsLongAsTheCSRFL
 
 func TestCORSOriginsAreNeverTakenFromTheAppsListAndCORSWithNoneIsStillRefused(t *testing.T) {
 	got := recoverMessage(func() {
-		bites.New(bites.Options{WebSocketOrigins: []string{"https://app.example.com"}}).Use(bites.CORS(bites.CORSOptions{}))
+		bites.New(bites.Options{Origins: []string{"https://app.example.com"}}).Use(bites.CORS(bites.CORSOptions{}))
 	})
 	if !strings.Contains(got, "CORS:") || !strings.Contains(got, "Origins") {
 		t.Errorf("CORS with no origins on an app with a list: %q", got)

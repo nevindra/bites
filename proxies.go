@@ -168,6 +168,9 @@ func (r Request) ClientAddr() netip.Addr {
 	p := r.run.a.proxies
 	peer, trusted := r.run.peerOf(p)
 	if !trusted {
+		if !r.run.a.fwdWarned.Load() {
+			r.warnForwarded(peer)
+		}
 		return peer
 	}
 	if !p.list {
@@ -210,6 +213,25 @@ func (r Request) ClientAddr() netip.Addr {
 		}
 	}
 	return last
+}
+
+// warnForwarded logs, once for the app, that a request from an untrusted peer carried a header a
+// proxy writes: the header is ignored, so ClientAddr is the peer, which behind a load balancer is
+// the balancer for every client (design review 2026-12-06 item 36).
+func (r Request) warnForwarded(peer netip.Addr) {
+	for b := r.headers; len(b) > 0; {
+		var line string
+		line, b = lastLine(b)
+		for _, name := range [...]string{"X-Forwarded-For", "X-Real-IP", "Forwarded"} {
+			if _, ok := headerLineValue(line, name); ok {
+				if r.run.a.fwdWarned.CompareAndSwap(false, true) {
+					r.run.a.log.Warn("bites: a request from a peer that is not in Options.TrustedProxies carried a forwarding header, which is ignored, so Request.ClientAddr (and a limit.Rate by address) answers the peer; if the peer is your load balancer or proxy, list its network in Options.TrustedProxies; logged once",
+						"peer", peer, "header", name, "trusted_proxies", r.run.a.proxies != nil)
+				}
+				return
+			}
+		}
+	}
 }
 
 // Scheme is "https" when the request came over TLS the app terminated, the value of
@@ -283,6 +305,36 @@ func (p *proxyPolicy) forwardedHost(ex *engine.Exchange, hosts *hostPolicy) stri
 			v := hs[i].Value
 			if h := rightmost(unsafe.String(unsafe.SliceData(v), len(v))); validHost(h) && hosts.lists(h) {
 				return h
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
+// knownScheme is the scheme of the connection as far as the app knows it, taken from the head
+// for a WebSocket's Origin check (ADR 0046): "https" over the app's own TLS, the rightmost
+// X-Forwarded-Proto a trusted peer wrote when it says "http" or "https", and "" otherwise, so a
+// deployment with no TLS and no trusted proxy compares no scheme.
+func (p *proxyPolicy) knownScheme(ex *engine.Exchange) string {
+	if ex.IsTLS() {
+		return "https"
+	}
+	if p == nil {
+		return ""
+	}
+	if _, trusted := p.peer(ex); !trusted {
+		return ""
+	}
+	hs := ex.Head().Headers
+	for i := len(hs) - 1; i >= 0; i-- {
+		if equalFold(hs[i].Name, "x-forwarded-proto") {
+			v := hs[i].Value
+			switch h := rightmost(unsafe.String(unsafe.SliceData(v), len(v))); {
+			case strings.EqualFold(h, "https"):
+				return "https"
+			case strings.EqualFold(h, "http"):
+				return "http"
 			}
 			return ""
 		}

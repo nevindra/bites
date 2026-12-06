@@ -80,3 +80,7 @@ A topic was first a single `Topic`, a name the code knows: it existed where it h
 - **`TopicsOptions.OnGap(key)` and a `Topics.Resolve(fn)` setter** (the positions until 2026-12-03): see [ADR 0081](0081-a-topic-reaches-other-instances-through-a-broker-and-postgres-is-a-module.md), "Considered and what was rejected".
 
 **A key of a family can be listened to by the server's own code (revised 2026-11-17, from Athena).** `Topics.Listen(key, fn)` makes `fn` hear every message the topic of `key` delivers, after `Resolve`, with no Socket, and the key's `GapNotice` on a gap; the topic is held while it listens and dropped when its last Socket, reader and function have left, as a Socket holds it. It is how a cache drops an entry per key and how a test proves what a family delivers after `Resolve` without a WebSocket route and a dial. It returns an error for an empty key or one the broker does not carry, as `Subscribe` does.
+
+**The keys are bounded** ([design review 2026-12-06](../research/design-review-2026-12-06/README.md), item 42). `TopicsOptions.MaxKeys` (1,000,000) and `MaxKeysPerSocket` (256, counted over every family the Socket is in) are on by default, judgements and not measurements; a `Subscribe`, `SubscribeUnless` or `Listen` past either returns an error wrapping `realtime.ErrTooManyKeys` and adds nothing.
+
+**What was rejected (2026-12-06, [design review 2026-12-06](../research/design-review-2026-12-06/README.md), item 42).** Keys with no bound: a key made from client data let one Socket subscribe without end.

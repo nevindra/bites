@@ -403,7 +403,7 @@ For an e-mail that has no account, pass `""` as the stored hash. A lookup that f
 - **The hash carries its parameters** (`$argon2id$v=19$m=65536,t=3,p=1$salt$key`), so keep it whole in one text column.
 - **Parameters rise without a migration.** When a release raises them, `Check` hands back a `NewHash` for the old rows at the user's next sign-in, and one `UPDATE` stores it.
 - **Imported users** (bcrypt, say) are read through `Hasher.Legacy`, a function that returns a `password.Verifier` for the hashes it knows. They get a `NewHash` at their first sign-in too.
-- **Each hash takes about 70 ms and 64 MiB.** A `Hasher` runs at most **4** at once, or `GOMAXPROCS` when lower. The bound is fixed. A flood of sign-ins is a queue, not an out-of-memory.
+- **Each hash takes about 70 ms and 64 MiB.** A `Hasher` runs at most **4** at once, or `GOMAXPROCS` when lower. The bound is the `Hasher`'s, so make one for the program: two `Hasher`s run 8. A flood of sign-ins is a queue, not an out-of-memory. When **64** calls (16 a slot) already wait, the next gets `password.ErrBusy`, which `auth` answers 503 with `Retry-After: 1`; map it the same way in your own sign-up.
 - **Pass the request's context.** A client that leaves stops waiting.
 - **Put a [rate limit](#limiting-requests) under the sign-in route**, per account as well as per address.
 - **Do not skip the check for an account that does not exist.** An answer that is faster for an unknown e-mail tells an attacker who is registered. When the lookup finds no user, call `passwords.Check(ctx, password, "")`: it takes as long as a `Check` against a real hash, never reports OK, and you answer the same 401.
@@ -440,8 +440,8 @@ accounts := auth.New(auth.Options[Account]{
 	SetHash: func(ctx context.Context, a Account, hash string) error {
 		return setPassword.ExecOne(ctx, db, a.ID, hash)
 	},
-	PerClient: limit.NewRate(limit.RateOptions{Name: "login-client", Limit: 5, Period: time.Minute, Store: limits}),
-	PerEmail:  limit.NewRate(limit.RateOptions{Name: "login-email", Limit: 50, Period: time.Minute, Store: limits}),
+	PerClient: limit.NewRate(limit.RateOptions{Name: "login-client", Limit: 5, Period: time.Minute, Store: limits, OnStoreError: limit.FailClosed}),
+	PerEmail:  limit.NewRate(limit.RateOptions{Name: "login-email", Limit: 50, Period: time.Minute, Store: limits, OnStoreError: limit.FailClosed}),
 })
 
 type Credentials struct {
@@ -522,22 +522,18 @@ Content-Type: application/problem+json
 
 ### A limit per user
 
-Middleware runs before any Provider, so a limit per user goes in the Provider that knows the user. Authenticate, then call [`Allow`](../reference/limit.md#limitrateallow) and return its error. Every route that asks for the user is then limited per user:
+Give the Router a policy that calls [`Allow`](../reference/limit.md#limitrateallow) with the user's id. A policy runs after the user's Provider, so the user is known, and only the routes under that Router are limited:
 
 <!-- compiles: decls -->
 ```go
-func (a *Auth) LimitedUser(perUser *limit.Rate) func(context.Context, bites.BearerCredential) (User, error) {
-	return func(ctx context.Context, tok bites.BearerCredential) (User, error) {
-		u, err := a.UserOfToken(ctx, tok)
-		if err != nil {
-			return User{}, err
-		}
-		return u, perUser.Allow(ctx, strconv.FormatInt(u.ID, 10))
-	}
+func limitedPerUser(perUser *limit.Rate) bites.Policy {
+	return bites.Allow(func(ctx context.Context, u User) error {
+		return perUser.Allow(ctx, strconv.FormatInt(u.ID, 10))
+	})
 }
 ```
 
-The Provider still asks for the `BearerCredential`, so the API document keeps the Bearer scheme and its 401 for every route that asks for the user. `perUser.Allow` runs after the token is good.
+Give the routes [`ErrorStatuses(429)`](../reference/openapi.md#errorstatuses) so the API document lists the 429. Do not call `Allow` inside the user's Provider: every route that asks for the user is then limited, and the 429 is in none of their documents.
 
 ### A limit by a key in the body
 
@@ -577,8 +573,8 @@ With Postgres, use the module [`pgratelimit`](../reference/pgratelimit.md). It i
 db := pg.Open(cfg.DatabaseURL, pg.Options{})
 store := pgratelimit.New(db)
 app.Manage(db, store) // the pool makes the table at start; the store deletes the rows of buckets that have been full for a while
-perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store})
-invites := limit.NewRate(limit.RateOptions{Name: "invite", Limit: 20, Period: time.Hour, Store: store})
+perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store, OnStoreError: limit.FailClosed})
+invites := limit.NewRate(limit.RateOptions{Name: "invite", Limit: 20, Period: time.Hour, Store: store, OnStoreError: limit.FailClosed})
 ```
 
 The store is a Component that brings its own table. `app.Manage(db, store)` has the pool apply it at start and refuses to start on a table behind it. See [Migrating the database](./migrations.md).
@@ -586,7 +582,7 @@ The store is a Component that brings its own table. `app.Manage(db, store)` has 
 - Keep the cheap in-memory limit by address first (`app.Use` with a limiter that has no `Store`), so a flood is stopped before it reaches the database. Use the shared store for the limits that must hold across instances.
 - The time a bucket is measured on is the app's clock. Keep the instances' clocks within a second of each other (NTP): a skew of `s` moves a limit by `s` of bucket.
 - The table is `UNLOGGED`, so a crash or failover of Postgres resets every limit once.
-- A store's error is a 500. If you would rather let requests through while the database is down, make your store say so.
+- `OnStoreError` is required with a `Store`: `limit.FailClosed` answers every request the limit covers with a 500 while the database is down, `limit.FailOpen` lets them through and logs a Warn on each. Pick `FailClosed` for a sign-in limit and `FailOpen` for one that only smooths load.
 
 With Redis or Valkey, use the module [`redisratelimit`](../reference/redisratelimit.md). It takes the application's `redis.UniversalClient` and needs no table and no sweep, because Redis deletes a bucket when its TTL ends. A limit is one Lua script and one round trip, with the key kept only as a hash. One store serves every limiter as above.
 
@@ -596,7 +592,7 @@ Give it to `app.Manage`, and an unreachable Redis stops the start instead of fai
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
 store := redisratelimit.New(client)
 app.Manage(store) // optional: a Redis that does not answer PING stops the start
-perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store})
+perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store, OnStoreError: limit.FailClosed})
 ```
 
 Give the server `maxmemory-policy noeviction` (or room). A Redis that evicts buckets resets limits, and one that restarts without persistence resets them once.
@@ -742,21 +738,23 @@ A password change that must end the sessions atomically runs `DeleteOwner` in th
 
 A call on `store` itself runs on the pool, so forgetting the binding is a call you can see.
 
-The empty `keep` ends every session of the owner, this one too. So the handler signs the user in again with `Set`, which the framework saves once the handler returns:
+Pass the caller's own id as `keep`, from `Session.StoreID`, so every other session ends and this one stays. Then `Set` the session once more: the framework saves it with a new id after the handler returns, and the old id goes with it:
 
 ```go
 login, _ := in.S.Get()
 err := pg.Tx(ctx, pool, pg.TxOptions{}, func(tx pg.DB) error {
 	// UPDATE users SET password_hash = $1 WHERE id = $2, run on tx
-	_, err := store.On(tx).DeleteOwner(ctx, login.SessionOwner(), "")
+	_, err := store.On(tx).DeleteOwner(ctx, login.SessionOwner(), in.S.StoreID())
 	return err
 })
 if err != nil {
 	return bites.NoContent{}, err
 }
-in.S.Set(login) // the caller is signed in again, with a new id
+in.S.Set(login) // the caller keeps the session, with a new id
 return bites.NoContent{}, nil
 ```
+
+An empty `keep` ends every session of the owner, this one too, and a `Set` after it is a **401**: the session ended while the request ran, so the `Set` is not kept. Use an empty `keep` where the caller is not signed in, as in a password reset.
 
 ### A sliding session
 
@@ -777,7 +775,24 @@ bites.NewSessions[Cart](app, bites.SessionOptions{
 - To hang a row off the browser's session (a push subscription that ends with the cookie session), key it on a hash of `Session.StoreID()`.
 - A refresh that fails is logged at Warn and the request goes on.
 - `NewSessions` refuses a value that is negative or not under `MaxAge`. Zero (the default) never refreshes.
-- A refresh racing a revocation can put a deleted session back, like a `Set`. Keep the `User` Provider refusing a disabled user on every request.
+- A `Set` from a session loaded from a store is kept only if its id still exists. A `RevokeOwner` that ran first makes the `Set` a 401, so it cannot bring the session back. Keep the `User` Provider refusing a disabled user on every request anyway.
+
+Set `MaxLifetime` to end a sliding session at a fixed time after sign-in:
+
+```go
+bites.NewSessions[Cart](app, bites.SessionOptions{
+	Keys:         keys,
+	MaxAge:       24 * time.Hour,
+	RefreshAfter: 12 * time.Hour,
+	MaxLifetime:  7 * 24 * time.Hour, // however much it is used, a session ends 7 days after its Set
+})
+```
+
+- A slide never moves the start. A `Set` starts it again, so `Set` at sign-in and not on every request.
+- It is read only with `RefreshAfter`. Zero is **30 days**, or `MaxAge` when that is longer.
+- `NewSessions` refuses a value under `MaxAge`, and one without `RefreshAfter`.
+
+An answer that carries a session cookie, or was made for an open session, is sent `Cache-Control: private, no-store`, unless your handler set a `Cache-Control`.
 
 An app has one `NewSessions`. An answer carries one session cookie, so a second call is refused at its line, naming the first. Keep what both need in one session type.
 
@@ -792,18 +807,18 @@ A route a browser authenticates with a cookie needs [`CSRF`](../reference/securi
 app.Use(bites.CSRF(bites.CSRFOptions{Origins: []string{"https://app.example.com"}}))
 ```
 
-An app with forms and WebSockets lists its pages once. `CSRFOptions.Origins` left empty reads the origins of [`Options.WebSocketOrigins`](../reference/websocket.md#optionswebsocketorigins), the same list the app's WebSocket routes use. Adding a page's origin admits its forms and its sockets together, and the two cannot drift apart:
+An app with forms and WebSockets lists its pages once. `CSRFOptions.Origins` left empty reads the origins of [`Options.Origins`](../reference/websocket.md#optionsorigins), the same list the app's WebSocket routes use. Adding a page's origin admits its forms and its sockets together, and the two cannot drift apart:
 
 <!-- compiles: decls -->
 ```go
 func oneList() *bites.App {
-	app := bites.New(bites.Options{WebSocketOrigins: []string{"https://app.example.com", "https://admin.example.com"}})
+	app := bites.New(bites.Options{Origins: []string{"https://app.example.com", "https://admin.example.com"}})
 	app.Use(bites.CSRF(bites.CSRFOptions{})) // reads the app's list
 	return app
 }
 ```
 
-- `CSRF` with no origins on an app with no list, or with `Options.AnyWebSocketOrigin`, panics where it is given to the app.
+- `CSRF` with no origins on an app with no list, or with `Options.AnyOrigin`, panics where it is given to the app.
 - A list given to `CSRF` is its own and is not compared with the app's.
 - `AllowOrigins` on a socket route or group narrows the app's list and must be within it.
 - [`CORS`](./first-party-middleware.md) never takes the app's list. It lets another origin read answers, which is a different trust, so its `Origins` stay explicit.
@@ -905,7 +920,7 @@ func linkExpires(t *testing.T) {
 - **The method, the path and the query are signed.** A link signed for `GET` also opens a HEAD request and no other method. A one-click unsubscribe (a POST route) is signed for `POST` by its own route.
   - The path is the one your app routes, percent-encoded as the client will send it, and the query is as `url.Values.Encode` writes it. A mail client or proxy that re-encodes the URL breaks the signature, so test the link through the path it will take.
 - **The host is not signed, and `Options.Hosts` must be set.** `Check` refuses a route behind `SignedURL` on an app that lists no hosts. Behind a proxy, sign the path the app routes and give the result to [`Request.PublicURL`](../reference/middleware.md#requestpublicurl), which adds the scheme, the host and the proxy's prefix. In a mail sent by a worker with no request, write the public address of the site yourself in front of the signed path.
-- **`expires` and `signature` are the framework's query parameters.** A `query` field or a Provider that reads either is refused when the route is registered, and `RejectUnknownQueryKeys` lets them through. The API document lists them as required and states the 401 and the 403.
+- **`expires` and `signature` are the framework's query parameters.** A `query` field or a Provider that reads either is refused when the route is registered, and an unknown-key check lets them through. The API document lists them as required and states the 401 and the 403.
 - **A link or a token on one route is [`AnyOf`](../reference/policies.md#anyof).** Write `app.Require(bites.AnyOf(bites.SignedURL(signer), bites.BearerToken(token)))`. A valid link opens the route with no token. A bad link is a 403 and never falls back to the token. With neither, the answer is a 401. The route's plain `Route.URL` is the unsigned path there, and `SignURL` makes the link.
 - **Rotate keys as you do for sessions.** `bites.NewSigner(newKey, oldKey)` signs with `newKey` and still accepts links made with `oldKey`. Drop `oldKey` once the last link it signed has expired. Dropping a key voids every link it signed, which is how you revoke all of them.
 - **Use a key of its own for links**, not the one for `NewSessions`.
@@ -1007,8 +1022,8 @@ The order, outermost first:
 
 1. The request id, CORS, the security headers, the limit by address.
 2. CSRF on the cookie-authenticated routes.
-3. The Providers, where the user is authenticated and limited.
-4. The group's [policy](./policies.md).
+3. The Providers, where the user is authenticated.
+4. The group's [policies](./policies.md), where a limit per user is.
 
 <!-- compiles: body -->
 ```go
@@ -1017,9 +1032,8 @@ auth := &Auth{accounts: accounts}
 perIP := limit.NewRate(limit.RateOptions{Name: "api", Limit: 600, Period: time.Minute})
 perUser := limit.NewRate(limit.RateOptions{Name: "user", Limit: 60, Period: time.Minute})
 app.Use(bites.RequestID(), bites.SecurityHeaders(), perIP)
-api := app.Public().Group("/api")
-api.Provide(auth.LimitedUser(perUser)) // before Require, so the policy sees the limited User
-signedIn := api.Require(bites.Authenticated[User]())
+app.Provide(auth.UserOfToken)
+signedIn := app.Require(bites.Authenticated[User](), limitedPerUser(perUser)).Group("/api")
 signedIn.Get("/me", profile, bites.ErrorStatuses(429))
 ```
 

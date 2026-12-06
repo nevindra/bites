@@ -84,6 +84,8 @@ func (s *freeStore) Take(_ context.Context, t Take) (Decision, error) {
 	return Decision{Allowed: true, Remaining: t.Burst - 1, Reset: t.Interval}, nil
 }
 
+func (s *freeStore) Reset(context.Context, string, string) error { return nil }
+
 func TestTheRatesNameReachesAStoreInTheTakeWithNoAllocation(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
@@ -94,7 +96,7 @@ func TestTheRatesNameReachesAStoreInTheTakeWithNoAllocation(t *testing.T) {
 	// address given to a Store does (its text).
 	st := &freeStore{}
 	key := func(bites.Request) string { return "tenant-7" }
-	rate := NewRate(RateOptions{Name: "login", Limit: 1_000_000_000, Period: time.Second, Key: key, Store: st})
+	rate := NewRate(RateOptions{Name: "login", Limit: 1_000_000_000, Period: time.Second, Key: key, Store: st, OnStoreError: FailClosed})
 	c := memRig(t, func(a *bites.App) { a.Public().Post("/users/{id}", budgetHandler, bites.Use(rate)) })
 	got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
 	t.Logf("a typed JSON POST behind a Rate with a Store: %v allocations per request", got)

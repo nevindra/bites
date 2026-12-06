@@ -85,7 +85,7 @@ The mistakes in the Input and Output types are in [input](./input.md) and [respo
 func New(opts ...Options) *App
 ```
 
-New returns an App with no routes. It takes at most one `Options`, and a second panics: everything an app is set to is in one struct, so there is one place to read it. A setting that cannot work (a negative field of `Limits`, a `MinSize` below 1 KiB in `Compression`, a bad `WebSocketOrigins` entry) panics here, naming the field as `Options.<Field>:` and the line of the call. The defaults are the logger `slog.Default()`, the real clock, the naming policy `SnakeCase`, no compression, health at `/livez` and `/readyz`, parking on, and the limits of [`Limits`](#limits).
+New returns an App with no routes. It takes at most one `Options`, and a second panics: everything an app is set to is in one struct, so there is one place to read it. A setting that cannot work (a negative field of `Limits`, a `MinSize` below 1 KiB in `Compression`, a bad `Origins` entry) panics here, naming the field as `Options.<Field>:` and the line of the call. The defaults are the logger `slog.Default()`, the real clock, the naming policy `SnakeCase`, no compression, health at `/livez` and `/readyz`, parking on, and the limits of [`Limits`](#limits).
 
 Guide: [getting started](../guide/getting-started.md). Decision: [ADR 0026](../adr/0026-no-global-state-and-one-behaviour.md).
 
@@ -155,16 +155,16 @@ type Options struct {
 	Observers              []Observer
 	ErrorMapper            func(error) *StatusError
 	TraceContext           TraceContext
-	WebSocketOrigins       []string
-	AnyWebSocketOrigin     bool
+	Origins       []string
+	AnyOrigin     bool
 	WebSocketCompression   *WebSocketCompression
-	RejectUnknownQueryKeys bool
+	AcceptUnknownQueryKeys bool
 	Types                  []TypeInfo
 	ShutdownGrace          time.Duration
 	ShutdownDelay          time.Duration
 	ComponentTimeout       time.Duration
 	AuthRealm              string
-	GoAwaySpread           time.Duration
+	WebSocketCloseSpread           time.Duration
 	NoParking              bool
 }
 ```
@@ -183,9 +183,9 @@ Options are the settings of an App, given to [`New`](#new). A zero field is the 
 - **`Observers`** are called at the start and the end of every request, `Start` in the order given and `End` in reverse ([observability](./observability.md#observer)). A nil one panics.
 - **`ErrorMapper`** turns an error of a type the application does not own into the answer it stands for ([errors](./errors.md#optionserrormapper)). Nil maps nothing.
 - **`TraceContext`** is how W3C trace context is read ([`TraceContext`](./observability.md#tracecontext)). The zero value reads none.
-- **`WebSocketOrigins`** are the origins every WebSocket route accepts besides its own host, and `AnyWebSocketOrigin` accepts every origin and is refused beside a list; a route's `AllowOrigins` replaces them for it. Both zero accept the route's own host only. The same list is the origins `CSRF` accepts ([websocket](./websocket.md#alloworigins)).
-- **`WebSocketCompression`** offers permessage-deflate to every client that asks for it. Nil is off. **`GoAwaySpread`** is the longest window over which the drain spreads the Close 1001 it sends every open WebSocket; zero is 3 seconds ([websocket](./websocket.md)).
-- **`RejectUnknownQueryKeys`** makes every route answer a 400 for a query key its `Query` section does not name, located `query.<key>`. A route without a `Query` section is held to it too. [`RejectUnknownQueryKeys`](./input.md#rejectunknownquerykeys) does the same for one route, and [`AcceptUnknownQueryKeys`](./input.md#acceptunknownquerykeys) undoes it for one. The start-up log says `unknown query keys` is `rejected` and marks it `custom`. Decision: [ADR 0042](../adr/0042-text-values-are-decoded-by-type.md).
+- **`Origins`** are the origins every WebSocket route accepts besides its own host, and `AnyOrigin` accepts every origin and is refused beside a list; a route's `AllowOrigins` replaces them for it. Both zero accept the route's own host only. The same list is the origins `CSRF` accepts ([websocket](./websocket.md#alloworigins)).
+- **`WebSocketCompression`** offers permessage-deflate to every client that asks for it. Nil is off. **`WebSocketCloseSpread`** is the longest window over which the drain spreads the Close 1001 it sends every open WebSocket; zero is 3 seconds ([websocket](./websocket.md)).
+- **`AcceptUnknownQueryKeys`** makes every route ignore a query key its `Query` section does not name. False, the default, answers a 400 located `query.<key>` for it, and a route without a `Query` section takes no query at all. [`AcceptUnknownQueryKeys`](./input.md#acceptunknownquerykeys) does the same for one route, and [`RejectUnknownQueryKeys`](./input.md#rejectunknownquerykeys) undoes it for one. The start-up log says `unknown query keys` is `rejected`, or `ignored` and marked `custom` when this is set. Decision: [ADR 0042](../adr/0042-text-values-are-decoded-by-type.md).
 - **`Types`** say how a type of another package is read and described: [`TextFormat`](#textformat) and [`JSONSchemaOf`](#jsonschemaof).
 - **`ShutdownGrace`** is how long the drain may take once the context given to `ListenAndServe` or `Serve` is done, the delay and the Components' stops included. Zero is 25 seconds, under the 30 Kubernetes waits before it kills; it must be at least twice `ShutdownDelay`. **`ShutdownDelay`** is how long readiness fails and serving goes on, the listener open, before it closes: a balancer learns of a deploy late. Zero is no delay ([observability](./observability.md#health-readiness-and-the-shutdown-delay)). Decision: [ADR 0029](../adr/0029-shutdown-drains-and-then-closes.md).
 - **`ComponentTimeout`** is how long the app waits for one [Component](#appmanage)'s `Migrate`, `Check` or start to return, and for one stop called with a context already done (every one when the drain ran out of grace). Zero is 30 seconds. A function that has not returned by then is abandoned: logged, and the next one goes on. The start-up log says `component timeout` is `default` or `custom` when the app has Components. It panics for a negative value (`Options.ComponentTimeout: -1s is not a time to wait: give a positive duration, or zero for 30s`). Guide: [deploying](../guide/deploying.md#services-that-live-as-long-as-the-app). Decision: [ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md).
@@ -1088,7 +1088,7 @@ The options by page:
 
 | Option | What it does | Page |
 |---|---|---|
-| `MaxBody`, `BodyTimeout`, `MaxInFlight`, `MaxParts`, `AcceptUnknownMembers`, `RejectUnknownQueryKeys`, `AcceptUnknownQueryKeys` | the limits and mode of the body, and whether an unknown query key is refused | [input](./input.md#body-and-upload-options) |
+| `MaxBody`, `BodyTimeout`, `MaxInFlight`, `MaxParts`, `AcceptUnknownMembers`, `RejectUnknownQueryKeys`, `AcceptUnknownQueryKeys` | the limits and mode of the body, and whether an unknown query key is refused or ignored | [input](./input.md#body-and-upload-options) |
 | `Use`, `UseEach` | middleware, and middleware built from the route's identity | [middleware](./middleware.md#use) |
 | `Provide`, `Override` | Providers | [providers](./providers.md) |
 | `Returns` | the types an interface return may hold | [responses](./responses.md#returns) |
@@ -1114,6 +1114,7 @@ type Limits struct {
 	MaxDepth     int           // JSON nesting, 64; over it is a 400
 
 	HandshakeTimeout time.Duration
+	HandlerTimeout   time.Duration
 
 	MaxMessage        int
 	MessageTimeout    time.Duration
@@ -1144,6 +1145,7 @@ Limits are the limits of ADR 0024 that the app has. A zero field takes its defau
 | `MaxConns` | 90% of the process's file descriptor limit | not accepted: the engine stops calling accept |
 | `MaxDepth` | 64 levels of JSON nesting | 400 |
 | `HandshakeTimeout` | 10 s, from accept to the end of a TLS handshake | connection closed |
+| `HandlerTimeout` | 30 s, how long a typed route's handler may run when the route states no `Timeout`; a route that reads its own body (`BodyReader`, `Upload`) gets its `BodyTimeout` on top | context cancelled with `context.DeadlineExceeded`; an error or nothing returned after it is a 503, a success is kept and logged |
 | `MaxMessage` | 64 KiB, one WebSocket message reassembled | socket closed with `CloseMessageTooBig` (1009) |
 | `MessageTimeout` | 30 s, to finish a message that did not arrive whole | socket closed with `ClosePolicyViolation` (1008) |
 | `ReassemblyBudget` | 64 MiB, all WebSockets together | the socket that would pass it is closed with `CloseTryAgainLater` (1013) |

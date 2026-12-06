@@ -76,6 +76,19 @@ func TestABearerCredentialAProviderAsksForIsTheTokenOfAnyCaseOfTheScheme(t *test
 	}
 }
 
+func TestAnAnswerMadeForACredentialAProviderReadIsPrivateAndNoStoreAndOneThatReadNoneIsNot(t *testing.T) {
+	srv := start(t, authApp(func(app *bites.App) {
+		app.Provide(userOfToken)
+		app.Public().Get("/open", func(context.Context, struct{}) (string, error) { return "hello", nil })
+	}))
+	if got := srv.Do(authReq("Authorization", "Bearer "+goodToken)).Get("cache-control"); got != "private, no-store" {
+		t.Fatalf("an answer made for a Bearer token: %q", got)
+	}
+	if got := srv.Do(bitetest.Request{Method: "GET", Target: "/open"}).Get("cache-control"); got != "" {
+		t.Fatalf("an answer that read no credential: %q", got)
+	}
+}
+
 func TestARequestWithNoBearerTokenIsA401WithTheChallenge(t *testing.T) {
 	srv := start(t, authApp(func(app *bites.App) { app.Provide(userOfToken) }))
 	for name, r := range map[string]bitetest.Request{

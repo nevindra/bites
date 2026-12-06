@@ -400,3 +400,44 @@ func TestAMessageEverySocketSkipsIsNotEncodedAndSubscribeUnlessWithNilPanics(t *
 	}()
 	topic.SubscribeUnless("1", nil, nil)
 }
+
+func TestAFamilyThatHoldsMaxKeysRefusesAnotherKeyButStillJoinsOneItHolds(t *testing.T) {
+	rooms := realtime.NewTopics[wsOut]("room.", realtime.NewLocalBroker(), realtime.TopicsOptions[wsOut]{MaxKeys: 2})
+	stops := make([]func(), 0, 3)
+	for _, k := range []string{"a", "b"} {
+		stop, err := rooms.Listen(k, func(wsOut) {})
+		if err != nil {
+			t.Fatalf("Listen %q: %v", k, err)
+		}
+		stops = append(stops, stop)
+	}
+	if _, err := rooms.Listen("c", func(wsOut) {}); !errors.Is(err, realtime.ErrTooManyKeys) || !strings.Contains(err.Error(), "TopicsOptions.MaxKeys") {
+		t.Fatalf("a third key: %v, want an error wrapping ErrTooManyKeys that names MaxKeys", err)
+	}
+	if _, err := rooms.Listen("a", func(wsOut) {}); err != nil {
+		t.Fatalf("a key already held is refused: %v", err)
+	}
+	if rooms.Keys() != 2 {
+		t.Fatalf("Keys %d, want 2", rooms.Keys())
+	}
+	stops[0]()
+}
+
+func TestASocketPastMaxKeysPerSocketIsRefusedItsNextKeyAndNotOneItIsInAlready(t *testing.T) {
+	rooms := realtime.NewTopics[wsOut]("room.", realtime.NewLocalBroker(), realtime.TopicsOptions[wsOut]{MaxKeysPerSocket: 2})
+	errs := make(chan []error, 1)
+	srv, _, _ := startWS(t, func(app *bites.App) {
+		app.Public().WebSocket("/room/{id}", func(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+			errs <- []error{rooms.Subscribe("a", s), rooms.Subscribe("b", s), rooms.Subscribe("c", s), rooms.Subscribe("a", s)}
+			return bites.Inbox[wsMsg]{}, nil
+		})
+	})
+	memWS(t, srv, "/room/1")
+	got := <-errs
+	if got[0] != nil || got[1] != nil || !errors.Is(got[2], realtime.ErrTooManyKeys) || got[3] != nil {
+		t.Fatalf("Subscribe errors %v, want nil, nil, ErrTooManyKeys, nil", got)
+	}
+	if rooms.Keys() != 2 {
+		t.Fatalf("Keys %d: the refused key was made", rooms.Keys())
+	}
+}

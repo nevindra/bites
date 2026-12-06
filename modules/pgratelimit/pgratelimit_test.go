@@ -183,7 +183,7 @@ func TestARateOnTwoInstancesLimitsOnceNotTwice(t *testing.T) {
 	a, pool := newStore(t, pgratelimit.Options{})
 	b := pgratelimit.New(secondInstance(t, pool))
 	opts := func(s limit.Store) limit.RateOptions {
-		return limit.RateOptions{Name: "login", Limit: 3, Period: time.Minute, Store: s}
+		return limit.RateOptions{Name: "login", Limit: 3, Period: time.Minute, Store: s, OnStoreError: limit.FailClosed}
 	}
 	one, two := limit.NewRate(opts(a)), limit.NewRate(opts(b))
 	for i := range 3 {

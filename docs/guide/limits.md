@@ -35,6 +35,7 @@ Give [`Limits`](../reference/app.md#limits) to [`Options.Limits`](../reference/a
 | `MaxConns` | 90% of the file descriptor limit | the connection is not accepted |
 | `MaxDepth` | 64 levels of JSON nesting | a 400 |
 | `HandshakeTimeout` | 10 s | the TLS handshake fails and the connection is closed |
+| `HandlerTimeout` | 30 s, per route, for a route that states no `Timeout` | the handler's context is cancelled; a 503 unless the handler returned a success |
 | `MaxMessage` | 64 KiB | the WebSocket is closed with 1009 |
 | `MessageTimeout` | 30 s | the WebSocket is closed with 1008 |
 | `ReassemblyBudget` | 64 MiB | the WebSocket that would pass it is closed with 1013 |
@@ -214,11 +215,12 @@ slog.Info("reports", "running", s.Running, "waiting", s.Waiting, "shed", s.ShedF
 
 ## Timeouts
 
-Four timeouts bound a connection. None is the time a handler may take: that is [`bites.Timeout(d)`](./first-party-middleware.md#cutting-off-a-slow-handler), a route option for the routes that need it.
+Four timeouts bound a connection, and a fifth bounds the handler.
 
 - `HeadTimeout` is the time to read a request head. It bounds a client that opens a connection and trickles bytes.
 - `BodyTimeout` is the time to read a body, per route.
 - `IdleTimeout` is how long a keep-alive connection waits for its next request. It is **60 seconds**, above common load balancer idle timeouts, so the balancer closes first. Idle connections are [parked](./deploying.md#idle-connections-and-memory) and cost little.
+- `HandlerTimeout` is how long a typed route's handler may run: **30 seconds** by default, for every route that states no [`bites.Timeout(d)`](./first-party-middleware.md#cutting-off-a-slow-handler). A route that needs longer gives its own `Timeout`. A route that reads its own body (`BodyReader`, `Upload`) gets its `BodyTimeout` on top. The 503 is not listed on every route of the API document.
 - `WriteTimeout` is the time one write may take. A [stream](./streaming.md#slow-clients-and-write-deadlines) applies it to every chunk of at most 64 KiB and lifts only the total duration, so a long download is not cut and a client that never reads is.
 
 A test moves these on a `bitetest.Clock` and never waits: see [testing](./testing.md#moving-time).

@@ -327,3 +327,14 @@ func TestTheTypeScriptClientCallsTheApplicationOverHTTPInNode(t *testing.T) {
 		t.Errorf("node: %v\n%s", err, out)
 	}
 }
+
+func TestBitesTSWarnsOnStderrForA64BitIntegerWithNoMaximumWithin2To53(t *testing.T) {
+	doc := `{"openapi":"3.1.0","info":{"title":"t","version":"1"},"components":{"schemas":{"Order":{"type":"object","required":["id","qty"],"properties":{"id":{"type":"integer","format":"int64"},"qty":{"type":"integer","format":"int64","maximum":1000}}}}},"paths":{}}`
+	_, notes, err := generateTS([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(notes) != 1 || !strings.Contains(notes[0], "1 64-bit integers are typed number") || !strings.Contains(notes[0], "id") || strings.Contains(notes[0], "qty") {
+		t.Fatalf("notes: %q", notes)
+	}
+}

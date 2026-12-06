@@ -35,6 +35,9 @@ The shape of the body is taken from Huma. The reason for one shape is that, for 
 7. **When the context was cancelled because the client left, nothing is written and nothing is logged as an error.** The access log records the request as abandoned. The engine keeps it too: no 500 of its own when the handler set no answer or panicked, and the connection closes. [ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)
 8. **A timed-out handler is waited for, never abandoned.** The timeout cancels the request's own context with `context.DeadlineExceeded` as its cause, waits for the handler to return and answers 503 unless the handler returned a success, which is kept and logged; a handler that ran more than twice its deadline is logged at Warn. Answering while the handler still runs would mean a second goroutine touching the request and a response written while the handler might still act. [ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)
 
+9. **A 5xx is logged with the whole chain, and a 500 sends only its title.** A `StatusError` of 5xx, found in the chain or mapped, is logged at Error with the wrapping text, the status, the method and the path; a 4xx is not logged. `InternalServerError("save failed: %v", err)` goes to the log alone, since a message built from an error can name a table or a host. [0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)
+10. **A mistake in what the code returned is a logged 500 or a logged mistake, and `bitetest` fails on it.** An `Invalid` that points into a copy, an `InvalidAt` location the route lacks, and a nil pointer returned with a nil error carry `mistake=true`; a status the document does not list is warned of once for each route. [0012](../adr/0012-client-errors-are-400-problem-json.md), [0009](../adr/0009-the-response-comes-only-from-the-return-value.md)
+
 ## Decisions
 
 | ADR | What it decides |
