@@ -111,10 +111,14 @@ type Count struct {
 	// claim may take, as against those waiting for their RunAt, a back-off or a snooze (Jobs - Due).
 	// It is zero for every other state.
 	Due int
+	// OldestDue is the run time of the due job that has waited longest (for StateAvailable, the
+	// earliest RunAt at or before the database's now), so that now minus it is how far the queue is
+	// behind. It is the zero time when no job is due, and for every other state.
+	OldestDue time.Time
 }
 
 // Counts returns how many jobs each queue has in each state, and of the available ones how many are
-// due, the pairs with none left out, sorted by queue and state. It reads the whole table, so on a
+// due and since when the oldest has waited, in one statement, the pairs with none left out, sorted by queue and state. It reads the whole table, so on a
 // table of millions of completed jobs it takes as long as a scan of them; KeepCompleted is what
 // keeps it short.
 func (c *Queue) Counts(ctx context.Context) ([]Count, error) {
@@ -125,8 +129,12 @@ func (c *Queue) Counts(ctx context.Context) ([]Count, error) {
 	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (Count, error) {
 		var n Count
 		var st string
-		err := r.Scan(&n.Queue, &st, &n.Jobs, &n.Due)
+		var oldest *time.Time
+		err := r.Scan(&n.Queue, &st, &n.Jobs, &n.Due, &oldest)
 		n.State = State(st)
+		if oldest != nil {
+			n.OldestDue = *oldest
+		}
 		return n, err
 	})
 	if err != nil {
@@ -307,33 +315,40 @@ func scanRecord(row pgx.Row) (Record, error) {
 	return r, nil
 }
 
-// Paused is a queue an operator paused, from Pauses.
+// Paused is a queue that is paused, from Pauses and PauseOf.
 type Paused struct {
 	// Queue is the queue's name.
 	Queue string
-	// Reason is what Pause was given: why the queue waits, for whoever reads the operator page.
+	// Reason is what the last Pause was given: why the queue waits, for whoever reads the operator
+	// page.
 	Reason string
 	// Since is when the queue was paused, on the database's time (Options.Clock's when it is
-	// given); pausing it again keeps it.
+	// given); a Pause of a queue paused already replaces Reason and keeps Since.
 	Since time.Time
 }
 
 // Pause stops every instance from claiming jobs of queue until Resume, and records why, through q:
 // the pool, or the caller's transaction, so that the pause commits with what the caller writes
 // beside it (a pg.Tx's DB, a pgx.Tx), as Enqueue's does. It reports whether the queue was paused
-// already, in which case nothing changes: its reason and its time stay those of the Pause that
-// paused it, and reason is not recorded.
+// already, in which case reason replaces the reason recorded and the pause keeps its time (Since):
+// the last Pause says why the queue waits, so an operator's Pause replaces an automatic one. A
+// caller that must not replace a reason reads it first with PauseOf in the same transaction.
 //
 // Once the pause has committed (when Pause returns, through the pool) no instance claims a job of the
 // queue: a claim that began before it waits for it and then claims nothing, and Pause waits for the
 // claims already under way. Through a transaction, the claims of the queue wait from Pause until the
 // transaction ends, and claim nothing once it has committed; one that rolls back leaves the queue
 // as it was. Keep that transaction short. Jobs already running go on to their end, Enqueue still
-// stores jobs on the queue, and they wait.
+// stores jobs on the queue, and they wait. Pause is two statements, PauseOf's lock and the write,
+// in a transaction begun on q (a savepoint when q is a transaction), so wasPaused is the state it
+// replaced.
 //
 // It returns an error for a queue that is not one of Options.Queues, an empty reason, a nil q, and an
-// error of the database. A pause it makes is logged at Warn with the reason; the log line is written
-// when the statement has run, before a transaction commits.
+// error of the database. Through the Queue's own DB, a *pg.Pool or a *pgx.Conn, whose statements
+// commit as they run, a pause it makes is logged at Warn with the reason, and a reason it replaces
+// at Warn with both. Through anything else, which it takes as the caller's transaction, it logs
+// nothing, since the commit is not known when Pause returns: the caller logs or audits the pause
+// once it commits.
 func (c *Queue) Pause(ctx context.Context, q Querier, queue, reason string) (wasPaused bool, err error) {
 	if _, ok := c.opt.Queues[queue]; !ok {
 		return false, fmt.Errorf("pgjobs: Pause(%q): not one of Options.Queues (%s)", queue, strings.Join(c.queues, ", "))
@@ -344,16 +359,94 @@ func (c *Queue) Pause(ctx context.Context, q Querier, queue, reason string) (was
 	if q == nil || nilPointer(q) {
 		return false, fmt.Errorf("pgjobs: Pause(%q): q is nil: give the transaction the pause belongs to, or the pool", queue)
 	}
-	var paused bool
-	err = q.QueryRow(ctx, c.q.pause, queue, c.at(), clean(reason)).Scan(&paused)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return true, nil
-	}
+	var old Paused
+	err = atomically(ctx, q, func(tx Querier) error {
+		var err error
+		if old, wasPaused, err = c.pauseOf(ctx, tx, queue); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, c.q.pause, queue, c.at(), clean(reason))
+		return err
+	})
 	if err != nil {
 		return false, fmt.Errorf("pgjobs: Pause(%q): %w", queue, err)
 	}
-	c.log().Warn("pgjobs: the queue is paused; no instance claims its jobs until Resume", "table", c.table, "queue", queue, "reason", reason, "in_transaction", inTransaction(c.db, q))
-	return false, nil
+	switch {
+	case inTransaction(c.db, q):
+	case !wasPaused:
+		c.log().Warn("pgjobs: the queue is paused; no instance claims its jobs until Resume", "table", c.table, "queue", queue, "reason", reason)
+	case old.Reason != clean(reason):
+		c.log().Warn("pgjobs: the queue was paused already; its reason is replaced and its pause keeps its time", "table", c.table, "queue", queue, "reason", reason, "replaced", old.Reason, "since", old.Since)
+	}
+	return wasPaused, nil
+}
+
+// PauseOf reports whether queue is paused, and if so why and since when, through q, and locks the
+// queue's row so that what it read holds until q's transaction ends. Read it in the caller's
+// transaction before a Pause or a Resume that depends on it (a probe that resumes only its own
+// automatic pause, never an operator's): the row's lock (FOR UPDATE) waits for a Pause, a Resume or
+// a PauseOf that holds it, and holds off every other one, and the claims of the queue, until the
+// transaction commits or rolls back. A queue that has no row yet (no instance has claimed it and
+// none paused it) gets one, not paused, which holds off another Pause in the same way, so a
+// read of "not paused" holds too. Keep that transaction short, since the queue's claims wait for it.
+//
+// Through the pool the lock ends with the statement, so the answer is only a read: use Pauses for
+// an operator page. When the queue is not paused, Paused is the zero Paused and paused is false.
+// It returns an error for a queue that is not one of Options.Queues, a nil q, and an error of the
+// database, which, under REPEATABLE READ, may be a serialization failure to retry the
+// transaction on.
+func (c *Queue) PauseOf(ctx context.Context, q Querier, queue string) (p Paused, paused bool, err error) {
+	if _, ok := c.opt.Queues[queue]; !ok {
+		return Paused{}, false, fmt.Errorf("pgjobs: PauseOf(%q): not one of Options.Queues (%s)", queue, strings.Join(c.queues, ", "))
+	}
+	if q == nil || nilPointer(q) {
+		return Paused{}, false, fmt.Errorf("pgjobs: PauseOf(%q): q is nil: give the transaction the read belongs to, or the pool", queue)
+	}
+	p, paused, err = c.pauseOf(ctx, q, queue)
+	if err != nil {
+		return Paused{}, false, fmt.Errorf("pgjobs: PauseOf(%q): %w", queue, err)
+	}
+	return p, paused, nil
+}
+
+// pauseOf reads the queue's row FOR UPDATE, and inserts it when there is none. An insert that meets
+// a row another transaction made after this statement's snapshot reads it again: the row is never
+// deleted, so the second read finds it.
+func (c *Queue) pauseOf(ctx context.Context, q Querier, queue string) (Paused, bool, error) {
+	for range 2 {
+		var since *time.Time
+		var reason *string
+		err := q.QueryRow(ctx, c.q.pauseOf, queue).Scan(&since, &reason)
+		if err == nil {
+			if since == nil {
+				return Paused{}, false, nil
+			}
+			return Paused{Queue: queue, Reason: *reason, Since: *since}, true, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return Paused{}, false, err
+		}
+		tag, err := q.Exec(ctx, c.q.makeQueue, queue)
+		if err != nil {
+			return Paused{}, false, err
+		}
+		if tag.RowsAffected() == 1 {
+			return Paused{}, false, nil
+		}
+	}
+	return Paused{}, false, errors.New("the queue's row was made by another transaction and is not visible to this one's snapshot; retry the transaction")
+}
+
+// atomically runs fn in one transaction begun on q: a transaction of its own on a pool or a
+// connection, a savepoint in the caller's transaction. A q that cannot begin one runs fn as it is.
+func atomically(ctx context.Context, q Querier, fn func(Querier) error) error {
+	b, ok := q.(interface {
+		Begin(context.Context) (pgx.Tx, error)
+	})
+	if !ok {
+		return fn(q)
+	}
+	return pgx.BeginFunc(ctx, b, func(tx pgx.Tx) error { return fn(tx) })
 }
 
 // Resume lets the instances claim the jobs of queue again, through q: the pool, or the caller's
@@ -362,9 +455,13 @@ func (c *Queue) Pause(ctx context.Context, q Querier, queue, reason string) (was
 // wake-up is delivered when q's transaction commits and never for one that rolls back; without it
 // they claim at their next poll. Either way no claim sees the queue resumed before the resume has
 // committed: a claim reads the queue's row FOR SHARE, which waits for the transaction that holds it.
+// A Resume that depends on why the queue is paused reads it first with PauseOf in the same
+// transaction.
 //
 // It returns an error for a queue that is not one of Options.Queues, a nil q, an error of the
-// database, and in a transaction a failed wake-up, which aborts it. It is logged at Info.
+// database, and in a transaction a failed wake-up, which aborts it. Through the Queue's own DB, a
+// *pg.Pool or a *pgx.Conn, a resume is logged at Info; through the caller's transaction it is not,
+// as Pause's is not, and the caller logs it once it commits.
 func (c *Queue) Resume(ctx context.Context, q Querier, queue string) error {
 	if _, ok := c.opt.Queues[queue]; !ok {
 		return fmt.Errorf("pgjobs: Resume(%q): not one of Options.Queues (%s)", queue, strings.Join(c.queues, ", "))
@@ -380,19 +477,28 @@ func (c *Queue) Resume(ctx context.Context, q Querier, queue string) error {
 	if err != nil {
 		return fmt.Errorf("pgjobs: Resume(%q): %w", queue, err)
 	}
-	c.log().Info("pgjobs: the queue is resumed", "table", c.table, "queue", queue, "in_transaction", inTransaction(c.db, q))
+	if !inTransaction(c.db, q) {
+		c.log().Info("pgjobs: the queue is resumed", "table", c.table, "queue", queue)
+	}
 	return c.wake(ctx, q, queue)
 }
 
-// Pauses lists the paused queues, by name, for an operator page beside Counts.
-func (c *Queue) Pauses(ctx context.Context) ([]Paused, error) {
-	rows, err := c.db.Query(ctx, c.q.pauses)
-	if err != nil {
+// Pauses lists the paused queues, by name, through q (the pool for an operator page beside Counts,
+// or the caller's transaction, which sees its own uncommitted Pause and Resume). It takes no lock:
+// a decision on one queue's pause reads it with PauseOf. It returns an error for a nil q and an
+// error of the database.
+func (c *Queue) Pauses(ctx context.Context, q Querier) ([]Paused, error) {
+	if q == nil || nilPointer(q) {
+		return nil, errors.New("pgjobs: Pauses: q is nil: give the pool, or the transaction to read in")
+	}
+	var queues, reasons []string
+	var since []time.Time
+	if err := q.QueryRow(ctx, c.q.pauses).Scan(&queues, &since, &reasons); err != nil {
 		return nil, fmt.Errorf("pgjobs: pauses: %w", err)
 	}
-	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Paused, error) {
-		var p Paused
-		err := row.Scan(&p.Queue, &p.Since, &p.Reason)
-		return p, err
-	})
+	out := make([]Paused, len(queues))
+	for i := range queues {
+		out[i] = Paused{Queue: queues[i], Reason: reasons[i], Since: since[i]}
+	}
+	return out, nil
 }

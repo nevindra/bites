@@ -521,6 +521,33 @@ func TestAnErrorStatusTheDocumentDoesNotListIsWarnedOfOncePerRouteAndStatus(t *t
 	}
 }
 
+func TestStatusErrorMemberReadsBackAMemberWithMembersSetByItsWireNameAndNothingElse(t *testing.T) {
+	type details struct {
+		Conflicts []string
+		BlockID   int
+		Tagged    string `json:"renamed"`
+		hidden    int
+	}
+	e := bites.WithMembers(bites.Conflict("stale"), details{Conflicts: []string{"b1"}, BlockID: 3, Tagged: "x"})
+	if v, ok := e.Member("block_id"); !ok || v != 3 {
+		t.Fatalf("block_id: %v %v", v, ok)
+	}
+	if v, ok := e.Member("conflicts"); !ok || len(v.([]string)) != 1 {
+		t.Fatalf("conflicts: %v %v", v, ok)
+	}
+	if v, ok := e.Member("renamed"); !ok || v != "x" {
+		t.Fatalf("renamed: %v %v", v, ok)
+	}
+	for _, name := range []string{"tagged", "hidden", "detail", ""} {
+		if v, ok := e.Member(name); ok || v != nil {
+			t.Errorf("%q: %v %v", name, v, ok)
+		}
+	}
+	if v, ok := bites.Conflict("plain").Member("block_id"); ok || v != nil {
+		t.Fatalf("an error with no members: %v %v", v, ok)
+	}
+}
+
 func TestStatusErrorCodeReadsBackWhatWithCodeSetAndIsEmptyWithoutOne(t *testing.T) {
 	e := bites.Conflict("taken")
 	if e.Code() != "" {

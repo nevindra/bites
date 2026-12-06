@@ -71,7 +71,9 @@ type tokenError struct{ msg string }
 func (e *tokenError) Error() string { return "jwt: " + e.msg }
 
 // HTTPError is the 401 a client reads: the same text, without the package's name.
-func (e *tokenError) HTTPError() *bites.StatusError { return bites.Unauthorized("%s", e.msg) }
+func (e *tokenError) HTTPError() *bites.StatusError {
+	return bites.Unauthorized("%s", e.msg).WithCode("unauthorized")
+}
 
 // noToken is ErrNoToken: a 401 that is also an absent credential.
 type noToken struct{}
@@ -79,7 +81,9 @@ type noToken struct{}
 func (noToken) Error() string { return "jwt: there is no token" }
 
 // HTTPError is the 401 a client reads.
-func (noToken) HTTPError() *bites.StatusError { return bites.Unauthorized("a token is required") }
+func (noToken) HTTPError() *bites.StatusError {
+	return bites.Unauthorized("a token is required").WithCode("unauthorized")
+}
 
 // Unwrap makes it an absent credential, which AnyOf passes to the next policy and an Opt leaves
 // absent.

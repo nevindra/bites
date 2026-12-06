@@ -500,6 +500,7 @@ type App struct {
 	routes    []RouteInfo                 // one per route, appended under mu (ADR 0048)
 	routeList atomic.Pointer[[]RouteInfo] // routes as Routes reads it without mu, so a UseEach function may call it
 	wires     []*wireRoute                // one record per typed route, for WriteWireTable (ADR 0011)
+	sockets   []socketRules               // one record per WebSocket route, for checkSameRules (ADR 0123)
 	docs      []*routeDoc                 // one record per typed route, kept at Registration (ADR 0020)
 	docShapes map[string]string           // an OpenAPI path template -> the pattern that made it
 	docAuth   []docScheme                 // the security schemes the routes' Providers use, named in order (ADR 0069)

@@ -817,7 +817,7 @@ func (s *Sessions[T]) after(ctx context.Context, slot unsafe.Pointer) (string, f
 
 // ended is the 401 of a Set from a session that ended while the request ran.
 func (s *Sessions[T]) ended() error {
-	return &StatusError{Status: 401, Message: s.label + ": the session ended while this request ran (it was signed out or revoked), so the Set was not kept: sign in again"}
+	return &StatusError{Status: 401, Message: s.label + ": the session ended while this request ran (it was signed out or revoked), so the Set was not kept: sign in again", code: codeUnauthorized}
 }
 
 // settle is told, as the answer's head is completed, whether the new cookie of a Set went into it.

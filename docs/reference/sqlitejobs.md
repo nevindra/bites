@@ -218,7 +218,7 @@ Prune deletes the completed jobs that finished more than `KeepCompleted` ago and
 func (c *Queue) Counts(ctx context.Context) ([]Count, error)
 ```
 
-Counts returns how many jobs each queue has in each state, sorted by queue and state, pairs with none left out, and of the available jobs how many are due now on the Queue's clock (`Count.Due`). It reads the whole table.
+Counts returns how many jobs each queue has in each state, sorted by queue and state, pairs with none left out, and of the available jobs how many are due now on the Queue's clock (`Count.Due`) and the run time of the one that has waited longest (`Count.OldestDue`), in one statement. It reads the whole table.
 
 ### `sqlitejobs.Queue.List`
 
@@ -258,7 +258,29 @@ Cancel makes a job cancelled so it never runs again: an available one at once; a
 func (c *Queue) Pause(ctx context.Context, db sqlite.DB, queue, reason string) (wasPaused bool, err error)
 ```
 
-Pause stops the Worker from claiming the jobs of `queue` until `Resume`, and records `reason` and the time, through `db`: the pool, or the caller's transaction (`pool.BeginTx`), so the pause commits or rolls back with the caller's own write. It returns `wasPaused` true for a queue already paused, and then changes nothing: the first Pause's reason and time stay. Once the pause has committed no claim of the queue takes a job: through the pool that is when Pause returns; a transaction holds the write lock from Pause until it ends, and the claims wait for it. Jobs already running go on; Enqueue still stores jobs, which wait. The pause is in the database, so it holds across a restart. It returns an error for a queue not in `Options.Queues`, an empty reason and a nil `db`, and logs a pause it makes at Warn, with `in_transaction`, when its statement runs.
+Pause stops the Worker from claiming the jobs of `queue` until `Resume`, and records `reason` and the time, through `db`: the pool, or the caller's transaction (`pool.BeginTx`), so the pause commits or rolls back with the caller's own write. It returns `wasPaused` true for a queue already paused, and then replaces the reason and keeps the time (`Paused.Since`): the last Pause says why the queue waits, so an operator's Pause replaces an automatic one. A caller that must not replace a reason reads it first with [`PauseOf`](#sqlitejobsqueuepauseof) in the same transaction. Pause is a read and an upsert in one [`sqlite.Tx`](./sqlite.md#sqlitetx) on `db` (a savepoint in the caller's transaction). Once the pause has committed no claim of the queue takes a job: through the pool that is when Pause returns; a transaction holds the write lock from Pause until it ends, and the claims wait for it. Jobs already running go on; Enqueue still stores jobs, which wait. The pause is in the database, so it holds across a restart. It returns an error for a queue not in `Options.Queues`, an empty reason, a nil `db` and a `db` `sqlite.Tx` cannot begin on.
+
+Through the pool, whose statements commit as they run, a pause it makes is logged at Warn with the reason, and a reason it replaces at Warn with the old one and `since`. Through anything else, taken as the caller's transaction, it logs nothing, since the commit is not known when Pause returns: the caller logs or audits the pause after its commit.
+
+### `sqlitejobs.Queue.PauseOf`
+
+```go
+func (c *Queue) PauseOf(ctx context.Context, db sqlite.DB, queue string) (p Paused, paused bool, err error)
+```
+
+PauseOf reports whether `queue` is paused, and the reason and time when it is, through `db`. Read it in the caller's transaction before a Pause or a Resume that depends on it, as a probe that resumes only its own automatic pause does:
+
+```go
+err := sqlite.Tx(ctx, pool, sqlite.TxOptions{}, func(tx sqlite.DB) error {
+	p, paused, err := jobs.PauseOf(ctx, tx, "mail")
+	if err != nil || !paused || p.Reason != probeReason {
+		return err
+	}
+	return jobs.Resume(ctx, tx, "mail")
+})
+```
+
+SQLite has no row lock, and PauseOf takes none. A read-write transaction of `sqlite.Tx` or `pool.BeginTx` begins IMMEDIATE and holds the database's one write lock from its BEGIN to its end. So what PauseOf read in it holds against every other Pause, Resume and claim, of every process on the file, a queue with no row yet included. Keep the transaction short: every writer waits for it. Through the pool the read is a statement of its own, so the answer is only a read; use `Pauses` for an operator page. Not paused is the zero `Paused` and `paused` false. It returns an error for a queue not in `Options.Queues` and a nil `db`.
 
 ### `sqlitejobs.Queue.Resume`
 
@@ -266,15 +288,15 @@ Pause stops the Worker from claiming the jobs of `queue` until `Resume`, and rec
 func (c *Queue) Resume(ctx context.Context, db sqlite.DB, queue string) error
 ```
 
-Resume lets the Worker claim the queue's jobs again, through `db`: the pool, or the caller's transaction. Through the pool the Worker claims at once; through a transaction at its next poll, since it cannot tell when the transaction commits. No claim sees the queue resumed before that commit. Resuming a queue that is not paused changes nothing. It returns an error for a queue not in `Options.Queues` and a nil `db`, and logs at Info.
+Resume lets the Worker claim the queue's jobs again, through `db`: the pool, or the caller's transaction. Through the pool the Worker claims at once; through a transaction at its next poll, since it cannot tell when the transaction commits. No claim sees the queue resumed before that commit. Resuming a queue that is not paused changes nothing; a Resume that depends on why the queue is paused reads it first with `PauseOf` in the same transaction. It returns an error for a queue not in `Options.Queues` and a nil `db`. It logs at Info through the pool, and logs nothing through the caller's transaction, as Pause.
 
 ### `sqlitejobs.Queue.Pauses`
 
 ```go
-func (c *Queue) Pauses(ctx context.Context) ([]Paused, error)
+func (c *Queue) Pauses(ctx context.Context, db sqlite.DB) ([]Paused, error)
 ```
 
-Pauses lists the paused queues by name, for an operator page beside `Counts`.
+Pauses lists the paused queues by name, through `db`: the pool, for an operator page beside `Counts`, or the caller's transaction, which sees its own Pause and Resume before they commit. A decision on one queue's pause reads it with `PauseOf`. It returns an error for a nil `db`.
 
 ### `sqlitejobs.Paused`
 
@@ -286,7 +308,7 @@ type Paused struct {
 }
 ```
 
-Paused is a paused queue: its name, the reason the Pause that paused it was given, and when.
+Paused is a paused queue, from `Pauses` and `PauseOf`: its name, the reason the last Pause was given, and when it was first paused, on the Queue's clock to the millisecond. A Pause of a queue paused already replaces `Reason` and keeps `Since`.
 
 ### `sqlitejobs.Queue.Kind`
 
@@ -615,14 +637,15 @@ Outcome is what an attempt came to. `State` is the state it left the job in (emp
 
 ```go
 type Count struct {
-	Queue string
-	State State
-	Jobs  int
-	Due   int
+	Queue     string
+	State     State
+	Jobs      int
+	Due       int
+	OldestDue time.Time
 }
 ```
 
-Count is the jobs of one queue in one state. `Due` is how many of them are due now on the Queue's clock, for `StateAvailable`: the jobs a claim may take, where `Jobs - Due` wait for their `RunAt`, a back-off or a snooze. It is zero for every other state.
+Count is the jobs of one queue in one state. `Due` is how many of them are due now on the Queue's clock, for `StateAvailable`: the jobs a claim may take, where `Jobs - Due` wait for their `RunAt`, a back-off or a snooze. `OldestDue` is the `RunAt` of the due job that has waited longest, so now minus it is how far the queue is behind; it is the zero time when none is due. Both are zero for every other state.
 
 ### `sqlitejobs.ListOptions`
 

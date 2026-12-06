@@ -601,6 +601,7 @@ method SocketObserver.SocketPongMissed func(route string)
 method SpanID.String func() string
 method StatusError.Code func() string
 method StatusError.Error func() string
+method StatusError.Member func(name string) (any, bool)
 method StatusError.WithCode func(code string) *StatusError
 method StatusError.WithHeader func(name, value string) *StatusError
 method Task.Run func(ctx context.Context) error

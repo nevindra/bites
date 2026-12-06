@@ -393,7 +393,8 @@ type statements struct {
 	qRelease       *sqlite.Statement
 	qFence         *sqlite.Query[int64]
 	qCompleteIn    *sqlite.Statement
-	qPause         *sqlite.Query[int64]
+	qPauseOf       *sqlite.Query[Paused]
+	qPause         *sqlite.Statement
 	qResume        *sqlite.Statement
 	qPauses        *sqlite.Query[Paused]
 	qHeartbeat     *sqlite.Query[uuid.UUID]
@@ -403,7 +404,7 @@ type statements struct {
 	qGet           *sqlite.Query[jobRow]
 	qState         *sqlite.Query[string]
 	qStateOwn      *sqlite.Query[stateOwn]
-	qCounts        *sqlite.Query[Count]
+	qCounts        *sqlite.Query[countRow]
 	qList          *sqlite.Query[jobRow]
 	qRetryJob      *sqlite.Query[string]
 	qCancel        *sqlite.Query[int64]
@@ -480,11 +481,13 @@ RETURNING ` + cols)
 			qFence      = sqlite.NewQuery[int64](`UPDATE bites_jobs SET lease_until = lease_until WHERE id = $1 AND claim = $2 AND state = 'running' RETURNING 1`)
 			qCompleteIn = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'completed', finished_at = $3, lease_until = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`)
 
-			// qPause returns a row when it paused the queue and none when the queue was paused already,
-			// whose time and reason it keeps.
-			qPause = sqlite.NewQuery[int64](`INSERT INTO bites_jobs_queues (queue, paused_at, reason) VALUES ($1, $2, $3)
-ON CONFLICT (queue) DO UPDATE SET paused_at = excluded.paused_at, reason = excluded.reason WHERE bites_jobs_queues.paused_at IS NULL
-RETURNING 1`)
+			// qPauseOf reads the queue's pause; no row is a queue that is not paused. SQLite has no row
+			// lock: in the caller's transaction, begun IMMEDIATE, the write lock it holds from its BEGIN
+			// keeps what qPauseOf read until it ends. qPause runs after it in one transaction: it
+			// replaces the reason and keeps the time of a pause already there.
+			qPauseOf = sqlite.NewQuery[Paused](`SELECT queue, reason, paused_at AS since FROM bites_jobs_queues WHERE queue = $1 AND paused_at IS NOT NULL`)
+			qPause   = sqlite.NewStatement(`INSERT INTO bites_jobs_queues (queue, paused_at, reason) VALUES ($1, $2, $3)
+ON CONFLICT (queue) DO UPDATE SET paused_at = coalesce(bites_jobs_queues.paused_at, excluded.paused_at), reason = excluded.reason`)
 			qResume = sqlite.NewStatement(`UPDATE bites_jobs_queues SET paused_at = NULL, reason = NULL WHERE queue = $1 AND paused_at IS NOT NULL`)
 			qPauses = sqlite.NewQuery[Paused](`SELECT queue, reason, paused_at AS since FROM bites_jobs_queues WHERE paused_at IS NOT NULL ORDER BY queue`)
 
@@ -508,7 +511,7 @@ RETURNING 1`)
 			qGet      = sqlite.NewQuery[jobRow](`SELECT ` + cols + ` FROM bites_jobs WHERE id = $1`)
 			qState    = sqlite.NewQuery[string](`SELECT state FROM bites_jobs WHERE id = $1`)
 			qStateOwn = sqlite.NewQuery[stateOwn](`SELECT state, claim IS $2 AS ours FROM bites_jobs WHERE id = $1`)
-			qCounts   = sqlite.NewQuery[Count](`SELECT queue, state, count(*) AS jobs, sum(state = 'available' AND run_at <= $1) AS due FROM bites_jobs GROUP BY queue, state ORDER BY queue, state`)
+			qCounts   = sqlite.NewQuery[countRow](`SELECT queue, state, count(*) AS jobs, sum(state = 'available' AND run_at <= $1) AS due, min(CASE WHEN state = 'available' AND run_at <= $1 THEN run_at END) AS oldest_due FROM bites_jobs GROUP BY queue, state ORDER BY queue, state`)
 			// qList keeps the jobs whose state, queue and kind are $1, $2 and $3 and whose id sorts before
 			// $4, each only when not empty.
 			qList = sqlite.NewQuery[jobRow](`SELECT ` + cols + ` FROM bites_jobs
@@ -532,6 +535,7 @@ ORDER BY id DESC LIMIT $5`)
 			qRelease:       qRelease,
 			qFence:         qFence,
 			qCompleteIn:    qCompleteIn,
+			qPauseOf:       qPauseOf,
 			qPause:         qPause,
 			qResume:        qResume,
 			qPauses:        qPauses,
@@ -623,7 +627,7 @@ func (c *Queue) Check(ctx context.Context) error {
 	if err := c.checkVersion(ctx); err != nil {
 		return err
 	}
-	ps, err := c.Pauses(ctx)
+	ps, err := c.Pauses(ctx, c.db)
 	if err != nil {
 		return err
 	}

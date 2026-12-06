@@ -918,3 +918,46 @@ func TestAPropertyOfAJSONSchemaIsRefusedWhenItHasNoNameTwiceTheNameOrOpenWithNoP
 		})
 	}
 }
+
+// The Inputs of the rows of ADR 0123: a named type whose fields carry different rules.
+type (
+	SameName      string
+	SameNote      string
+	SameRulesBody struct {
+		Body struct {
+			Name SameName `validate:"min=1,max=64"`
+		}
+	}
+	SameRulesQuery struct {
+		Name SameName `query:"name"`
+	}
+	SameRulesNote struct {
+		Body struct {
+			Note SameNote `validate:"max=200"`
+		}
+	}
+	SameRulesPause struct {
+		Body struct {
+			Opt bites.Opt[struct {
+				Note SameNote `validate:"max=100"`
+			}]
+		}
+	}
+)
+
+func TestANamedTypeWhoseFieldsCarryDifferentRulesIsRefusedNamingEveryField(t *testing.T) {
+	runRefusals(t, "refusal_rules_test.go", []refusal{
+		{"a rule on one field of the type and none on another", func(a *bites.App) {
+			a.Public().Post("/names", atFirst(ok[SameRulesBody]))
+			a.Public().Get("/names", at(ok[SameRulesQuery]))
+		}, "the fields of type bites_test.SameName carry different rules, so one accepts a value another refuses: put the same validate and pattern tags on each, or check the value in an UnmarshalText of bites_test.SameName and drop the tags; a field whose rules differ on purpose takes another type (plain string, or a type of its own)" +
+			"\n\tPOST /names: SameRulesBody.Body.Name (body.name): validate:\"min=1,max=64\", registered at refusal_rules_test.go:%[2]d" +
+			"\n\tGET /names: SameRulesQuery.Name (query.name): no rule, registered at refusal_rules_test.go:%[1]d", true},
+		{"other numbers on a field in an inline struct inside an Opt", func(a *bites.App) {
+			a.Public().Post("/notes", atFirst(ok[SameRulesNote]))
+			a.Public().Post("/pause", at(ok[SameRulesPause]))
+		}, "the fields of type bites_test.SameNote carry different rules, so one accepts a value another refuses: put the same validate and pattern tags on each, or check the value in an UnmarshalText of bites_test.SameNote and drop the tags; a field whose rules differ on purpose takes another type (plain string, or a type of its own)" +
+			"\n\tPOST /notes: SameRulesNote.Body.Note (body.note): validate:\"max=200\", registered at refusal_rules_test.go:%[2]d" +
+			"\n\tPOST /pause: SameRulesPause.Body.Opt.Note (body.opt.note): validate:\"max=100\", registered at refusal_rules_test.go:%[1]d", true},
+	})
+}

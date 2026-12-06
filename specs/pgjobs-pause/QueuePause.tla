@@ -74,8 +74,9 @@ Finish(c) ==
   /\ phase' = [phase EXCEPT ![c] = "done"]
   /\ UNCHANGED <<rowExists, paused, pause, inserting, seenRow, seenPaused, takes>>
 
-\* Queue.Pause: INSERT ... ON CONFLICT DO UPDATE takes the row's lock, waiting for every FOR SHARE,
-\* or inserts the row when there is none.
+\* Queue.Pause: its first statement, PauseOf's SELECT ... FOR UPDATE, takes the row's lock, waiting
+\* for every FOR SHARE, or makeQueue inserts the row when there is none; its upsert follows in the
+\* same transaction.
 PauseBegin ==
   /\ pause = "idle"
   /\ \A c \in Claimers : ~share[c]

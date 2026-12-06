@@ -896,6 +896,7 @@ func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context
 		a.docs = append(a.docs, op)
 	}
 	a.methods["GET"] = true
+	a.sockets = append(a.sockets, socketRules{route: label, where: where, inT: reflect.TypeFor[In](), in: in, msgT: reflect.TypeFor[Msg]()})
 	wr := &wsRoute[In, Out, Msg]{h: h, in: in, cfg: cfg, plan: plan}
 	wr.validate = validatorOf[In](in)
 	rt.serve = wr.serve

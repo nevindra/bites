@@ -6,7 +6,7 @@
 
 ## Overview
 
-An application on Postgres runs three kinds of tables through one runner: its own, read from a folder of SQL files with `migrate.FS(name, fsys, dir)`, and those of the stores and queues (`pgjobs`, `pgsession`, `pgratelimit`, `pgcache`), each a Component that brings its set from a `Migrations()` method. The core says what a migration is and holds no driver; the module `pgmigrate` applies them on Postgres, and an application never calls it: the `*pg.Pool` it gives to `app.Manage` is the app's Migrator and runs every set at start.
+An application on Postgres runs three kinds of tables through one runner: its own, read from a folder of SQL files with `migrate.FS(name, fsys, dir)`, and those of the stores and queues (`pgjobs`, `pgsession`, `pgratelimit`, `pgcache`), each a Component that brings its set from a `Migrations()` method. The core says what a migration is and holds no driver; the module `pgmigrate` applies them on Postgres, and an application never calls it: the `*pg.Pool` it gives to `app.Manage` is the app's Migrator and runs every set at start, and an app on a plain `*pgxpool.Pool` gives `pgmigrate.Migrator(pool)`, which does the same.
 
 ```text
 main

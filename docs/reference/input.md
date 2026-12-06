@@ -687,6 +687,16 @@ GET /x: OldLengthIn.Slug: bites_test.oldLength has a Length method, which is no 
 POST /x: OldCheckIn.Body.S: bites_test.oldCheck has a Check method, which is no longer read: state the rule as a tag of the field (validate:"email", pattern:"..."), parse and check the value in the type's UnmarshalText, or check it in the Input's Validate
 ```
 
+### One set of rules for a named type
+
+The fields of one named type of the application carry the same value rules wherever they sit ([ADR 0123](../adr/0123-the-fields-of-one-named-type-carry-one-set-of-rules.md)). `Check` compares the `validate` and `pattern` rules of every field of such a type across every Input (path, query, header and cookie fields, `Form` members, the `Body` and its members at any depth, inside `Opt`, `Null` and lists, and the messages of a WebSocket route), as parsed, so their order does not matter. A type whose fields disagree is one `RegistrationError` naming each field with its rules, or `no rule`, and the line of its route. Presence (`Opt`, `Null`), `default`, `example` and `readonly` are not compared. A list or a map of the type is compared by the rules after `dive`. Not compared: a predeclared or unnamed type (`string`, `[]string`), a type that decodes itself (it takes no rule tag), and the framework's own types. A field whose rules differ on purpose takes another type: the base type or a type of its own.
+
+```text
+the fields of type bites_test.SameName carry different rules, so one accepts a value another refuses: put the same validate and pattern tags on each, or check the value in an UnmarshalText of bites_test.SameName and drop the tags; a field whose rules differ on purpose takes another type (plain string, or a type of its own)
+	POST /names: SameRulesBody.Body.Name (body.name): validate:"min=1,max=64", registered at refusal_rules_test.go:951
+	GET /names: SameRulesQuery.Name (query.name): no rule, registered at refusal_rules_test.go:952
+```
+
 ### A key a map allows
 
 A map's keys have no rule tag: a key type that allows only some keys decodes itself with `UnmarshalText`, and a key it refuses is a 400 at `query.filter[key]` (`expected a valid value of type main.FilterKey`, rule `type`). The API document states the key type's schema as `propertyNames`.

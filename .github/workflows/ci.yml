@@ -157,7 +157,7 @@ jobs:
       - name: Mutations
         working-directory: specs
         run: |
-          go run ./cmd/mutate pgjobs-lease pgjobs-pause pgjobs-limit pgmigrate-run
+          go run ./cmd/mutate pgjobs-lease pgjobs-pause pgjobs-pause-of pgjobs-limit pgmigrate-run
           go run ./cmd/mutate concurrency-limiter
           go run ./cmd/mutate sqlitejobs-lease sqlitejobs-pause sqlitejobs-limit sqlite-migrate-run
           go run ./cmd/mutate idempotency

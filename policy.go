@@ -298,7 +298,7 @@ func APIKey(header string, key Secret, more ...Secret) Policy {
 		got := sha256.Sum256(unsafe.Slice(unsafe.StringData(v), len(v)))
 		if !matchesAny(got, want) {
 			absentChallenge, _, _ := spec.challenge(f.a)
-			return (&StatusError{Status: 401, Message: "the API key is not valid"}).withChallenge(absentChallenge)
+			return (&StatusError{Status: 401, Message: "the API key is not valid", code: codeUnauthorized}).withChallenge(absentChallenge)
 		}
 		return nil
 	})
@@ -364,7 +364,7 @@ func BearerToken(token Secret, more ...Secret) Policy {
 		got := sha256.Sum256(unsafe.Slice(unsafe.StringData(rest), len(rest)))
 		if !matchesAny(got, want) {
 			_, invalid, _ := spec.challenge(f.a)
-			return (&StatusError{Status: 401, Message: "the Bearer token is not valid"}).withChallenge(invalid)
+			return (&StatusError{Status: 401, Message: "the Bearer token is not valid", code: codeUnauthorized}).withChallenge(invalid)
 		}
 		return nil
 	})

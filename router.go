@@ -476,6 +476,7 @@ func (a *App) Check() error {
 	for _, pr := range pending {
 		compile(pr)
 	}
+	errs = append(errs, a.checkSameRules()...)
 	errs = append(errs, a.checkGuards()...)
 	errs = append(errs, a.checkComponents()...)
 	errs = append(errs, a.checkObservers(pending)...)

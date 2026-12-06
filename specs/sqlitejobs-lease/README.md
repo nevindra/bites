@@ -2,7 +2,9 @@
 
 **SqliteLease.tla models one job of `modules/sqlitejobs` taken by successive runs under a lease, in one process or in two sharing the file, the handler's own transaction fenced with `Job.Fence` or completed with `Job.Complete`, and the writes that end an attempt guarded by the claim ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0122](../../docs/adr/0122-sqlite-is-a-module-of-its-own-with-pgs-shape-over-database-sql-and-modernc.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 804ea86 (2026-12-06)
+Last verified against the code: 28153f1 (2026-12-06)
+
+Read again for the working-tree change of 2026-12-06 that adds `Queue.PauseOf` and makes `Pause` replace a reason (not committed yet, so the line names its parent, HEAD at the time). `sqlitejobs.go` gained `qPauseOf`, `qPause` became an upsert run after it, and `qCounts` reads `OldestDue`; the claim, the heartbeat, the rescue, the writes that end an attempt and `Cancel` did not change, so the model is unchanged.
 
 Verified against the working-tree change of 2026-12-06: in `sqlitejobs.go` only `qPause` (it returns whether it paused) and `qCounts` (the due jobs) changed, neither of which the model reads, so the model is unchanged. The times stay on the Queue's clock: sqlitejobs runs on one file of one machine, whose processes share its clock.
 

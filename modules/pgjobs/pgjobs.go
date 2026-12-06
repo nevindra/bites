@@ -258,7 +258,7 @@ type Queue struct {
 
 type queries struct {
 	insert, existing, claim, complete, retry, fail, snooze, release, heartbeat     string
-	fence, completeIn, ensureQueues, pause, resume, pauses                         string
+	fence, completeIn, ensureQueues, pauseOf, makeQueue, pause, resume, pauses     string
 	claimLock, claimLimited                                                        string
 	rescue, prune, period, get, state, stateOwn, counts, retryJob, cancel, version string
 	migrations                                                                     []string // the SQL of version i+1
@@ -433,13 +433,20 @@ RETURNING ` + cols,
 		// lock, which the claim's FOR SHARE waits for: a claim that began before a Pause committed
 		// claims nothing once it has, and the Pause returns after the claims already under way.
 		ensureQueues: `INSERT INTO ` + qs + ` (queue) SELECT unnest($1::text[]) ON CONFLICT (queue) DO NOTHING`,
-		// pause returns a row when it paused the queue and none when the queue was paused already,
-		// whose time and reason it keeps. The conflict's row is locked either way.
+		// pauseOf reads the queue's row FOR UPDATE, which waits for a Pause, a Resume or another
+		// pauseOf that holds it and for the claims that read it FOR SHARE, and then holds it until the
+		// transaction ends. When the queue has no row, makeQueue inserts it: the new row, not yet
+		// committed, holds off another insert of it (an ensureQueues, a Pause) as the lock would.
+		pauseOf:   `SELECT paused_at, reason FROM ` + qs + ` WHERE queue = $1 FOR UPDATE`,
+		makeQueue: `INSERT INTO ` + qs + ` (queue) VALUES ($1) ON CONFLICT (queue) DO NOTHING`,
+		// pause runs after pauseOf in the same transaction, which made the row and holds it: it
+		// replaces the reason and keeps the time of a pause already there. It inserts the row too, so
+		// that it pauses the queue whatever pauseOf found.
 		pause: `INSERT INTO ` + qs + ` AS q (queue, paused_at, reason) VALUES ($1, ` + at(2) + `, $3)
-ON CONFLICT (queue) DO UPDATE SET paused_at = EXCLUDED.paused_at, reason = EXCLUDED.reason WHERE q.paused_at IS NULL
-RETURNING true`,
-		resume:    `UPDATE ` + qs + ` SET paused_at = NULL, reason = NULL WHERE queue = $1 AND paused_at IS NOT NULL RETURNING true`,
-		pauses:    `SELECT queue, paused_at, reason FROM ` + qs + ` WHERE paused_at IS NOT NULL ORDER BY queue`,
+ON CONFLICT (queue) DO UPDATE SET paused_at = coalesce(q.paused_at, EXCLUDED.paused_at), reason = EXCLUDED.reason`,
+		resume: `UPDATE ` + qs + ` SET paused_at = NULL, reason = NULL WHERE queue = $1 AND paused_at IS NOT NULL RETURNING true`,
+		// pauses is one row of three arrays, so that it runs through a Querier, which has no Query.
+		pauses:    `SELECT coalesce(array_agg(queue ORDER BY queue), '{}'), coalesce(array_agg(paused_at ORDER BY queue), '{}'), coalesce(array_agg(reason ORDER BY queue), '{}') FROM ` + qs + ` WHERE paused_at IS NOT NULL`,
 		heartbeat: `UPDATE ` + t + ` AS t SET lease_until = CASE WHEN t.state = 'running' THEN ` + at(1) + ` + ` + us(4) + ` ELSE t.lease_until END FROM unnest($2::uuid[], $3::uuid[]) AS h(id, claim) WHERE t.id = h.id AND t.claim = h.claim RETURNING t.id`,
 		rescue: `UPDATE ` + t + ` SET
 	state = CASE WHEN attempt >= max_attempts THEN 'failed' ELSE 'available' END,
@@ -457,7 +464,7 @@ RETURNING id, kind, queue, state, attempt`,
 		get:      `SELECT ` + cols + ` FROM ` + t + ` WHERE id = $1`,
 		state:    `SELECT state FROM ` + t + ` WHERE id = $1`,
 		stateOwn: `SELECT state, claim IS NOT DISTINCT FROM $2 FROM ` + t + ` WHERE id = $1`,
-		counts:   `SELECT queue, state, count(*), count(*) FILTER (WHERE state = 'available' AND run_at <= ` + at(1) + `) FROM ` + t + ` GROUP BY queue, state ORDER BY queue, state`,
+		counts:   `SELECT queue, state, count(*), count(*) FILTER (WHERE state = 'available' AND run_at <= ` + at(1) + `), min(run_at) FILTER (WHERE state = 'available' AND run_at <= ` + at(1) + `) FROM ` + t + ` GROUP BY queue, state ORDER BY queue, state`,
 		retryJob: `UPDATE ` + t + ` SET state = 'available', attempt = 0, run_at = ` + at(2) + `, finished_at = NULL, lease_until = NULL, claim = NULL WHERE id = $1 AND state <> 'running' RETURNING queue`,
 		cancel:   `UPDATE ` + t + ` SET state = 'cancelled', finished_at = ` + at(2) + `, lease_until = NULL, claim = NULL WHERE id IN (SELECT id FROM ` + t + ` WHERE id = $1 AND state IN ('available', 'running') FOR UPDATE) AND state IN ('available', 'running') RETURNING true`,
 		version:  `SELECT coalesce(max(version), 0) FROM ` + migrate.Table + ` WHERE set_name = $1`,
@@ -547,7 +554,7 @@ func (c *Queue) Check(ctx context.Context) error {
 	if err := c.checkVersion(ctx); err != nil {
 		return err
 	}
-	ps, err := c.Pauses(ctx)
+	ps, err := c.Pauses(ctx, c.db)
 	if err != nil {
 		return err
 	}

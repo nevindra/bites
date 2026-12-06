@@ -55,7 +55,23 @@ In a test, `pgtest.Open(t)` makes a pool on a fresh schema. `pgtest.Migrate(t, p
 
 A program that is not an app, such as a migration tool a deploy runs before the instances start, calls `pgmigrate.Run(ctx, pool, migrations)` itself.
 
-An app that runs `pgmigrate.Run` itself still gives `Manage` its `pg.Pool`. The pool is the `Migrator` a store that brings a set, such as `pgsession.Store`, needs. Without it `app.Check` refuses with `no Component is a Migrator to run them: give Manage the database pool that runs them`. The pool then finds the sets already applied and writes nothing.
+An app that runs `pgmigrate.Run` itself still gives `Manage` a `Migrator`. A store that brings a set, such as `pgsession.Store`, needs one. Without it `app.Check` refuses with `no Component is a Migrator to run them: give Manage the database pool that runs them`. The Migrator then finds the sets already applied and writes nothing.
+
+### A plain pgxpool
+
+An app that holds a `*pgxpool.Pool` and not a `pg.Pool` gives `Manage` [`pgmigrate.Migrator(pool)`](../reference/pgmigrate.md#pgmigratemigrator).
+
+```go
+pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+app.Manage(pgmigrate.Migrator(pool), migrations, pgsession.New(db))
+```
+
+It behaves as the `pg.Pool` does.
+
+- It runs on a connection of its own with no statement timeout, closed after the run.
+- A version marked `-- bites:no-transaction` gets that connection to itself.
+- Close the pool yourself: the Migrator does not own it.
+- Given a `*pgx.Conn` it runs on that connection as it is, and a timeout of the connection's own applies.
 
 ## Changing a table
 

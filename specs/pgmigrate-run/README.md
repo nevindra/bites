@@ -6,7 +6,7 @@ Last verified against the code: 804ea86 (2026-12-06)
 
 Verified against the working-tree change of 2026-12-06 that logs through the app's logger. Every `slog.Default()` in `modules/pgmigrate/pgmigrate.go` became `bites.Logger(ctx)`, which is the app's logger on a Service's life context and `slog.Default` elsewhere. It changes where a line is written and nothing about which instance holds the lock, what it reads or what it applies, so the model is unchanged.
 
-Sources: `modules/pgmigrate/pgmigrate.go` (Run, step, applied, upToDate, stepRetrying, outsideTransaction), `modules/pg/open.go` (Pool.Migrate)
+Sources: `modules/pgmigrate/pgmigrate.go` (Run, step, applied, upToDate, stepRetrying, outsideTransaction, Migrator), `modules/pg/open.go` (Pool.Migrate)
 
 ## What it models
 

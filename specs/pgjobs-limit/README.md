@@ -2,7 +2,9 @@
 
 **KeyLimit.tla models the claims of several instances taking the jobs of one limit key, under READ COMMITTED, so that no more of them run at once than the kind's `MaxRunningPerKey` ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 804ea86 (2026-12-06)
+Last verified against the code: 28153f1 (2026-12-06)
+
+Read again for the working-tree change of 2026-12-06 that adds `Queue.PauseOf` and makes `Pause` replace a reason (not committed yet, so the line names its parent, HEAD at the time). `buildQueries` gained `pauseOf` and `makeQueue`, and `pause`, `pauses` and `counts` changed; `claimLock`, `claimLimited` and the claim did not change, so the model is unchanged.
 
 Verified against the working-tree change of 2026-12-06 that reads job times on the database. The claim statements take their time and lease as `coalesce($1, statement_timestamp())` and a lease in microseconds instead of two times of the instance's clock; the lock, the statements' order and what they count did not change, so the model is unchanged.
 

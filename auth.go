@@ -24,7 +24,9 @@ import (
 // ErrNoCredential is wrapped by the error of a Provider or a policy whose request carries no
 // credential of the kind it reads: the 401 of a BearerCredential, a BasicCredential or an
 // APIKeyCredential that is absent, of APIKey and BearerToken, of SignedURL, and of the Provider of
-// T that Sessions registers when the session holds no T. Find it with errors.Is.
+// T that Sessions registers when the session holds no T. Find it with errors.Is. Each of those 401s
+// carries the code "unauthorized", as does one a credential's Provider returns with no code of its
+// own; a code the Provider gave is kept.
 //
 // It is what makes "absent" different from "bad". A field Opt[T] of an Input or a bundle is absent
 // when the Provider of T answers an error that wraps it, and AnyOf passes to its next policy on
@@ -83,6 +85,11 @@ type BasicCredential struct {
 // nothing compares a secret byte by byte. The tag is required: a field of this type with none is
 // refused.
 type APIKeyCredential string
+
+// codeUnauthorized is the "code" of every 401 the framework makes itself: a credential that is
+// absent, one that is not valid, a session that ended. A client branches on it, and the Provider
+// of an application writes it with WithCode("unauthorized") to answer the same.
+const codeUnauthorized = "unauthorized"
 
 const (
 	defaultRealm        = "api"
@@ -354,7 +361,7 @@ func (e *credentialError) Unwrap() []error { return e.errs }
 // absent is the 401 of a request that carries no credential of the kind, with the challenge when
 // there is one.
 func absent(detail, challenge string) error {
-	se := &StatusError{Status: 401, Message: detail}
+	se := &StatusError{Status: 401, Message: detail, code: codeUnauthorized}
 	if challenge != "" {
 		se = se.WithHeader("WWW-Authenticate", challenge)
 	}
@@ -433,16 +440,26 @@ func (s *credSpec) absentError(a *App) error {
 }
 
 // invalidated gives a 401 a Provider returned for a credential that was not good the challenge of
-// the credential it asked for, as RFC 9110 asks, unless the Provider gave one of its own.
+// the credential it asked for, as RFC 9110 asks, unless the Provider gave one of its own, and the
+// code "unauthorized" unless the Provider gave a code of its own.
 func (s *credSpec) invalidated(a *App, err error) error {
 	se := findStatus(err)
-	if se == nil || se.Status != 401 || se.hasHeader("WWW-Authenticate") {
+	if se == nil || se.Status != 401 {
 		return err
 	}
-	if _, inv, _ := s.challenge(a); inv != "" {
-		return se.WithHeader("WWW-Authenticate", inv)
+	out := se
+	if out.code == "" {
+		out = out.WithCode(codeUnauthorized)
 	}
-	return err
+	if !out.hasHeader("WWW-Authenticate") {
+		if _, inv, _ := s.challenge(a); inv != "" {
+			out = out.WithHeader("WWW-Authenticate", inv)
+		}
+	}
+	if out == se {
+		return err
+	}
+	return out
 }
 
 // fill reads the credential from req into dst, a BearerCredential, a BasicCredential or an

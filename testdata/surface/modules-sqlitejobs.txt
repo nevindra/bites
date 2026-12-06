@@ -17,6 +17,7 @@ const StateRunning State
 const Table
 field Count.Due int
 field Count.Jobs int
+field Count.OldestDue time.Time
 field Count.Queue string
 field Count.State State
 field EnqueueOptions.Delay time.Duration
@@ -112,7 +113,8 @@ method Queue.Migrations func() migrate.Set
 method Queue.Name func() string
 method Queue.Named func(name string) NamedQueue
 method Queue.Pause func(ctx context.Context, db sqlite.DB, queue, reason string) (wasPaused bool, err error)
-method Queue.Pauses func(ctx context.Context) ([]Paused, error)
+method Queue.PauseOf func(ctx context.Context, db sqlite.DB, queue string) (p Paused, paused bool, err error)
+method Queue.Pauses func(ctx context.Context, db sqlite.DB) ([]Paused, error)
 method Queue.Prune func(ctx context.Context) (int, error)
 method Queue.Resume func(ctx context.Context, db sqlite.DB, queue string) error
 method Queue.Retry func(ctx context.Context, id uuid.UUID) error

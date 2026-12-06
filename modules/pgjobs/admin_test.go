@@ -103,18 +103,19 @@ func TestRetryRunsAFailedJobAgainWithFreshAttemptsAndRefusesARunningOne(t *testi
 }
 
 // ADR 0095, "What an operator page needs": Counts splits the available jobs due now from those
-// waiting for their time, so a queue that is behind reads apart from one that holds delayed jobs.
-func TestCountsSaysHowManyAvailableJobsAreDueAndHowManyWait(t *testing.T) {
+// waiting for their time, so a queue that is behind reads apart from one that holds delayed jobs, and
+// OldestDue is the run time of the due job that has waited longest, so how far behind it is reads too.
+func TestCountsSaysHowManyAvailableJobsAreDueHowManyWaitAndSinceWhenTheOldestDueWaited(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{})
 	k := c.Kind("send", func(context.Context, pgjobs.Job[mail]) error { return nil })
-	for range 2 {
-		enqueue(t, k, w.pool, mail{})
-	}
+	first := enqueue(t, k, w.pool, mail{})
+	enqueue(t, k, w.pool, mail{})
 	enqueue(t, k, w.pool, mail{}, pgjobs.EnqueueOptions{Delay: time.Hour})
-	want := pgjobs.Count{Queue: pgjobs.DefaultQueue, State: pgjobs.StateAvailable, Jobs: 3, Due: 2}
-	if got := must(c.Counts(ctx)); len(got) != 1 || got[0] != want {
+	want := pgjobs.Count{Queue: pgjobs.DefaultQueue, State: pgjobs.StateAvailable, Jobs: 3, Due: 2, OldestDue: get(t, c, first.ID).RunAt}
+	got := must(c.Counts(ctx))
+	if len(got) != 1 || got[0].Jobs != want.Jobs || got[0].Due != want.Due || !got[0].OldestDue.Equal(want.OldestDue) {
 		t.Fatalf("Counts = %+v, want %+v", got, want)
 	}
 }

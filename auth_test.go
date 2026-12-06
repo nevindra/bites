@@ -103,6 +103,36 @@ func TestARequestWithNoBearerTokenIsA401WithTheChallenge(t *testing.T) {
 	}
 }
 
+func TestTheFrameworksOwn401ForAMissingOrABadCredentialCarriesTheCodeUnauthorized(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		app.Provide(userOfToken)
+		app.Provide(func(_ context.Context, d struct {
+			Key bites.APIKeyCredential `header:"X-API-Key"`
+		}) (apiClient, error) {
+			return apiClient{}, bites.Unauthorized("no such key").WithCode("key_revoked")
+		})
+		app.Public().Get("/me", whoami)
+		app.Public().Get("/client", func(context.Context, struct{ C apiClient }) (string, error) { return "", nil })
+	})
+	for name, r := range map[string]bitetest.Request{
+		"no token":         authReq(),
+		"a token not good": authReq("Authorization", "Bearer expired.token"),
+		"a Provider's 401": authReq("Authorization", "Bearer plain-401"),
+		"no API key":       {Method: "GET", Target: "/client"},
+	} {
+		got := srv.Do(r)
+		if got.Status != 401 || !strings.Contains(got.Text(), `"code":"unauthorized"`) {
+			t.Errorf("%s: %d %s", name, got.Status, got.Text())
+		}
+	}
+	got := srv.Do(bitetest.Request{Method: "GET", Target: "/client", Header: map[string][]string{"X-Api-Key": {"k"}}})
+	if got.Status != 401 || !strings.Contains(got.Text(), `"code":"key_revoked"`) {
+		t.Errorf("a code the Provider gave is kept: %d %s", got.Status, got.Text())
+	}
+}
+
+type apiClient struct{}
+
 func TestAMalformedBearerTokenIsA400WithInvalidRequest(t *testing.T) {
 	srv := start(t, authApp(func(app *bites.App) { app.Provide(userOfToken) }))
 	for _, v := range []string{"Bearer a b", "Bearer ab=cd", "Bearer =", "Bearer tok\"en"} {
@@ -122,7 +152,7 @@ func TestAMalformedBearerTokenIsA400WithInvalidRequest(t *testing.T) {
 func TestAProvidersA401ForATokenThatIsNotGoodGetsTheInvalidTokenChallengeAndTheRealmOfTheOptions(t *testing.T) {
 	srv := startWith(t, authApp(func(app *bites.App) { app.Provide(userOfToken) }), func(o *bites.Options) { o.AuthRealm = "orders" })
 	r := srv.Do(authReq("Authorization", "Bearer expired.token"))
-	wantProblem(t, r, 401, `{"title":"Unauthorized","status":401,"detail":"the Bearer token is not valid"}`)
+	wantProblem(t, r, 401, `{"title":"Unauthorized","status":401,"detail":"the Bearer token is not valid","code":"unauthorized"}`)
 	if r.Get("www-authenticate") != `Bearer realm="orders", error="invalid_token"` {
 		t.Fatalf("%v", r.Header)
 	}
@@ -363,7 +393,7 @@ func TestAProviderErrorTypeThatSaysItsStatusIsTheAnswerAndA401OneGetsTheChalleng
 		})
 	}))
 	r := srv.Do(authReq("Authorization", "Bearer x.y.z"))
-	wantProblem(t, r, 401, `{"title":"Unauthorized","status":401,"detail":"session revoked"}`)
+	wantProblem(t, r, 401, `{"title":"Unauthorized","status":401,"detail":"session revoked","code":"unauthorized"}`)
 	if r.Get("www-authenticate") != `Bearer realm="api", error="invalid_token"` {
 		t.Fatalf("%v", r.Header)
 	}

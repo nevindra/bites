@@ -6,9 +6,10 @@
 // "-- bites:no-transaction" holds one statement that cannot run in a transaction, such as
 // CREATE INDEX CONCURRENTLY, and runs alone on one connection under a session advisory lock.
 //
-// An application does not call it: it gives its sets to app.Manage beside the pg.Pool, whose
-// Migrate runs them through Run at start, before any Check. Run is for a program that is not an
-// app, such as a migration tool a deploy runs before the instances start:
+// An application does not call it: it gives its sets to app.Manage beside the Component that runs
+// them at start, before any Check: a pg.Pool, whose Migrate runs them through Run, or, for an
+// application that holds a plain *pgxpool.Pool, Migrator(pool). Run is for a program that is not
+// an app, such as a migration tool a deploy runs before the instances start:
 //
 //	//go:embed migrations/*.sql
 //	var files embed.FS
@@ -37,6 +38,59 @@ import (
 // Options.
 type DB interface {
 	Begin(ctx context.Context) (pgx.Tx, error)
+}
+
+// Migrator returns the Component that runs the migration sets of an application on db, for one that
+// holds a *pgxpool.Pool of its own and not a modules/pg pool (whose Migrate already does this).
+// Give it to app.Manage beside the Components that bring sets, and the app applies them through Run
+// at start, before any Check:
+//
+//	app.Manage(pgmigrate.Migrator(pool), orders)
+//
+// An app has one Migrator, so app.Check refuses a second, and refuses a Component that brings a
+// set when none is given. The Migrator does not own db: the application closes its pool.
+//
+// Given a *pgxpool.Pool, it runs on one connection of its own, opened for the migrations and closed
+// after them, with statement_timeout set to 0 and no tracer: a statement that takes minutes is not
+// stopped by a timeout the pool sets on every connection, a version marked NoTransaction has the
+// one connection it needs, and the waits for the lock of another instance hold no connection the
+// app serves requests on. Given any other DB (a *pgx.Conn) it runs on db as it is, and then a
+// timeout of db's own applies. What bounds a run is the context the app gives, whose limit is
+// Options.ComponentTimeout (30 seconds unless set): when a migration outlasts it, the error says to
+// raise the option or to apply the migrations before the deploy with Run in a job. A nil db
+// panics at this call.
+func Migrator(db DB) bites.Migrator {
+	if db == nil {
+		panic("pgmigrate.Migrator: db is nil: give the *pgxpool.Pool the app's queries use")
+	}
+	return migrator{db: db}
+}
+
+// migrator is the bites.Migrator Migrator returns.
+type migrator struct{ db DB }
+
+// Migrate applies sets in order through Run, on a connection of its own when db is a pool.
+func (m migrator) Migrate(ctx context.Context, sets ...migrate.Set) error {
+	var db DB = m.db
+	if p, ok := m.db.(interface{ Config() *pgxpool.Config }); ok {
+		cfg := p.Config().ConnConfig.Copy()
+		if cfg.RuntimeParams == nil {
+			cfg.RuntimeParams = map[string]string{}
+		}
+		cfg.RuntimeParams["statement_timeout"] = "0"
+		cfg.Tracer = nil
+		conn, err := pgx.ConnectConfig(ctx, cfg)
+		if err != nil {
+			return fmt.Errorf("pgmigrate: cannot open the connection the migrations run on: %w", err)
+		}
+		defer conn.Close(context.WithoutCancel(ctx))
+		db = conn
+	}
+	err := Run(ctx, db, sets...)
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("pgmigrate: the migrations did not finish in the time the app gives a Component to migrate (Options.ComponentTimeout, 30 seconds unless set): raise it for a migration that takes longer, or apply the migrations before the deploy with pgmigrate.Run in a job, and the app finds them applied: %w", err)
+	}
+	return err
 }
 
 // NoTransaction is the first line of a migration file that runs outside a transaction: the file

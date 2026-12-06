@@ -173,7 +173,7 @@ HTTP/1.1 401 Unauthorized
 WWW-Authenticate: Bearer realm="api"
 Content-Type: application/problem+json
 
-{"title":"Unauthorized","status":401,"detail":"a Bearer token is required"}
+{"title":"Unauthorized","status":401,"detail":"a Bearer token is required","code":"unauthorized"}
 ```
 
 How the Provider's error becomes an answer:
@@ -336,19 +336,23 @@ The `jwt` module uses the standard library's crypto and, for `JWKS`, `net/http`.
 
 Add it with `go get github.com/nevindra/bites/modules/jwt`. Until the first release tags the modules, do it from inside the repository. See [the API documentation UI](./api-docs-ui.md) for the same caveat.
 
-A 401 for a missing credential carries no `code`: the built-in credential types answer without one. To give it a `code`, write your own Provider that reads the header and returns `bites.Unauthorized(..).WithCode(..)`:
+### The code of a 401
 
-<!-- compiles: decls -->
-```go
-func userOfHeader(ctx context.Context, req bites.Request) (User, error) {
-	if req.Header("Authorization") == "" {
-		return User{}, bites.Unauthorized("sign in first").WithCode("sign_in_required")
-	}
-	return User{}, nil // look the credential up here
-}
+Every 401 the framework makes carries `"code":"unauthorized"`: a missing credential, an `APIKey` or `BearerToken` that does not match, a session that ended mid-request, and a 401 your credential Provider returns with no code of its own.
+
+```http
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer realm="api"
+Content-Type: application/problem+json
+
+{"title":"Unauthorized","status":401,"detail":"a Bearer token is required","code":"unauthorized"}
 ```
 
-The answer has `"code":"sign_in_required"` beside `detail`. A Provider that reads the header itself states no security scheme in the API document.
+- **Missing and bad share the code.** The `detail` and the `WWW-Authenticate` challenge (`error="invalid_token"`) tell them apart.
+- **A code you give stays.** `bites.Unauthorized("revoked").WithCode("token_revoked")` is sent as written.
+- **A 401 of a route's own handler** has no code until you give one.
+
+Keep asking for [`BearerCredential`](../reference/providers.md#bearercredential) rather than reading `Authorization` yourself: a Provider that reads the header with `req.Header` states no security scheme in the API document.
 
 ### What the API document says about it
 

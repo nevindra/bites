@@ -89,6 +89,43 @@ func WithMembers[T any](e *StatusError, members T) *StatusError {
 	return &c
 }
 
+// Member returns the member of the answer that WithMembers gave, found by its wire name, and
+// whether there is one. The wire name is the field's json tag name, or the snake_case of the Go
+// name (BlockID is "block_id"), as under the default Options.Naming; an app with another Naming
+// finds a field it did not tag by the Go name. It is how a test, an ErrorMapper or a middleware
+// reads back what an error sends, without a type assertion on the whole struct. The zero value
+// is nil and false: an error with no members, a name that no field has, an unexported field, and
+// a field the codec leaves out (json:"-") are all that. The value is a copy of the field as
+// WithMembers received it, an Opt is not unwrapped, and the code of WithCode is not a member: read
+// it with Code.
+func (e *StatusError) Member(name string) (any, bool) {
+	if e.typed == nil || name == "" {
+		return nil, false
+	}
+	rv := reflect.ValueOf(e.typed)
+	if rv.Kind() != reflect.Struct {
+		return nil, false
+	}
+	t := rv.Type()
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if !f.IsExported() || f.Anonymous {
+			continue
+		}
+		wn, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		switch wn {
+		case "-":
+			continue
+		case "":
+			wn = wire.SnakeCase(f.Name)
+		}
+		if wn == name {
+			return rv.Field(i).Interface(), true
+		}
+	}
+	return nil, false
+}
+
 // WithHeader returns a copy whose answer also carries the response header name: value, after
 // any it already carries. It is how a Provider, which answers only with an error, sends the
 // WWW-Authenticate challenge of a 401 or the Retry-After of a 429 (ADR 0054, ADR 0055). The

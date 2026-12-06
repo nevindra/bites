@@ -196,7 +196,7 @@ Prune deletes the completed jobs that finished more than `KeepCompleted` ago and
 func (c *Queue) Counts(ctx context.Context) ([]Count, error)
 ```
 
-Counts returns how many jobs each queue has in each state, sorted by queue and state, pairs with none left out, and of the available jobs how many are due now on the database's time (`Count.Due`). It reads the whole table: 41 to 45 ms for a million rows in [the measurement](../research/pgjobs/README.md).
+Counts returns how many jobs each queue has in each state, sorted by queue and state, pairs with none left out, and of the available jobs how many are due now on the database's time (`Count.Due`) and the run time of the one that has waited longest (`Count.OldestDue`), in one statement. It reads the whole table: 41 to 45 ms for a million rows in [the measurement](../research/pgjobs/README.md).
 
 ### `pgjobs.Queue.List`
 
@@ -236,7 +236,29 @@ Cancel makes a job cancelled so it never runs again: an available one at once; a
 func (c *Queue) Pause(ctx context.Context, q Querier, queue, reason string) (wasPaused bool, err error)
 ```
 
-Pause stops every instance from claiming the jobs of `queue` until `Resume`, and records `reason` and the time, through `q`: the pool, or the caller's transaction, so the pause commits or rolls back with the caller's own write. It returns `wasPaused` true for a queue already paused, and then changes nothing: the first Pause's reason and time stay. Once the pause has committed no claim of the queue takes a job: through the pool that is when Pause returns, the claims already under way having committed; through a transaction the queue's claims wait from Pause until it ends, so keep it short. Jobs already running go on; Enqueue still stores jobs, which wait. It returns an error for a queue not in `Options.Queues`, an empty reason and a nil `q`, and logs a pause it makes at Warn, with `in_transaction`, when its statement runs.
+Pause stops every instance from claiming the jobs of `queue` until `Resume`, and records `reason` and the time, through `q`: the pool, or the caller's transaction, so the pause commits or rolls back with the caller's own write. It returns `wasPaused` true for a queue already paused, and then replaces the reason and keeps the time (`Paused.Since`): the last Pause says why the queue waits, so an operator's Pause replaces an automatic one. A caller that must not replace a reason reads it first with [`PauseOf`](#pgjobsqueuepauseof) in the same transaction. Pause is `PauseOf`'s lock and an upsert in one transaction begun on `q` (a savepoint in the caller's). Once the pause has committed no claim of the queue takes a job: through the pool that is when Pause returns, the claims already under way having committed; through a transaction the queue's claims wait from Pause until it ends, so keep it short. Jobs already running go on; Enqueue still stores jobs, which wait. It returns an error for a queue not in `Options.Queues`, an empty reason and a nil `q`.
+
+Through the Queue's own DB, a `*pg.Pool` or a `*pgx.Conn`, whose statements commit as they run, a pause it makes is logged at Warn with the reason, and a reason it replaces at Warn with the old one and `since`. Through any other `Querier` (a `pgx.Tx`, a `pg.Tx`'s DB, a wrapper), taken as the caller's transaction, it logs nothing, since the commit is not known when Pause returns: the caller logs or audits the pause after its commit.
+
+### `pgjobs.Queue.PauseOf`
+
+```go
+func (c *Queue) PauseOf(ctx context.Context, q Querier, queue string) (p Paused, paused bool, err error)
+```
+
+PauseOf reports whether `queue` is paused, and the reason and time when it is, through `q`, and locks the queue's row (`SELECT ... FOR UPDATE`) until `q`'s transaction ends. Read it in the caller's transaction before a Pause or a Resume that depends on it, as a probe that resumes only its own automatic pause does:
+
+```go
+tx, err := pool.Begin(ctx)
+defer tx.Rollback(ctx)
+p, paused, err := jobs.PauseOf(ctx, tx, "mail")
+if paused && p.Reason == probeReason {
+	err = jobs.Resume(ctx, tx, "mail")
+}
+err = tx.Commit(ctx)
+```
+
+The lock waits for a Pause, a Resume or a PauseOf that holds the row, and holds off every other one, and the queue's claims, until the commit or rollback. A queue with no row yet (no instance has claimed it, none paused it) gets one, not paused, which holds off another Pause the same way, so a read of "not paused" holds too. Keep the transaction short. Through the pool the lock ends with the statement, so the answer is only a read; use `Pauses` for an operator page. Not paused is the zero `Paused` and `paused` false. Under REPEATABLE READ a row changed since the snapshot is a serialization error to retry on. It returns an error for a queue not in `Options.Queues` and a nil `q`. The rule is held by [`specs/pgjobs-pause-of`](../../specs/pgjobs-pause-of/README.md).
 
 ### `pgjobs.Queue.Resume`
 
@@ -244,15 +266,15 @@ Pause stops every instance from claiming the jobs of `queue` until `Resume`, and
 func (c *Queue) Resume(ctx context.Context, q Querier, queue string) error
 ```
 
-Resume lets the instances claim the queue's jobs again, through `q`: the pool, or the caller's transaction. They claim at their next poll, or at once with `Options.Notify`, whose wake-up goes through `q` and is delivered when its transaction commits. No claim sees the queue resumed before that commit. Resuming a queue that is not paused changes nothing. It returns an error for a queue not in `Options.Queues`, a nil `q`, and in a transaction a wake-up that failed, which aborts it; it logs at Info.
+Resume lets the instances claim the queue's jobs again, through `q`: the pool, or the caller's transaction. They claim at their next poll, or at once with `Options.Notify`, whose wake-up goes through `q` and is delivered when its transaction commits. No claim sees the queue resumed before that commit. Resuming a queue that is not paused changes nothing; a Resume that depends on why the queue is paused reads it first with `PauseOf` in the same transaction. It returns an error for a queue not in `Options.Queues`, a nil `q`, and in a transaction a wake-up that failed, which aborts it. It logs at Info through the Queue's own DB, a `*pg.Pool` or a `*pgx.Conn`, and logs nothing through the caller's transaction, as Pause.
 
 ### `pgjobs.Queue.Pauses`
 
 ```go
-func (c *Queue) Pauses(ctx context.Context) ([]Paused, error)
+func (c *Queue) Pauses(ctx context.Context, q Querier) ([]Paused, error)
 ```
 
-Pauses lists the paused queues by name, for an operator page beside `Counts`.
+Pauses lists the paused queues by name, through `q`: the pool, for an operator page beside `Counts`, or the caller's transaction, which sees its own Pause and Resume before they commit. It takes no lock; a decision on one queue's pause reads it with `PauseOf`. It returns an error for a nil `q`.
 
 ### `pgjobs.Paused`
 
@@ -264,7 +286,7 @@ type Paused struct {
 }
 ```
 
-Paused is a paused queue: its name, the reason the Pause that paused it was given, and when, on the database's time.
+Paused is a paused queue, from `Pauses` and `PauseOf`: its name, the reason the last Pause was given, and when it was first paused, on the database's time. A Pause of a queue paused already replaces `Reason` and keeps `Since`.
 
 ### `pgjobs.Queue.Kind`
 
@@ -573,14 +595,15 @@ Outcome is what an attempt came to. `State` is the state it left the job in (emp
 
 ```go
 type Count struct {
-	Queue string
-	State State
-	Jobs  int
-	Due   int
+	Queue     string
+	State     State
+	Jobs      int
+	Due       int
+	OldestDue time.Time
 }
 ```
 
-Count is the jobs of one queue in one state. `Due` is how many of them are due now on the database's time, for `StateAvailable`: the jobs a claim may take, where `Jobs - Due` wait for their `RunAt`, a back-off or a snooze. It is zero for every other state.
+Count is the jobs of one queue in one state. `Due` is how many of them are due now on the database's time, for `StateAvailable`: the jobs a claim may take, where `Jobs - Due` wait for their `RunAt`, a back-off or a snooze. `OldestDue` is the `RunAt` of the due job that has waited longest, so now minus it is how far the queue is behind; it is the zero time when none is due. Both are zero for every other state.
 
 ### `pgjobs.ListOptions`
 

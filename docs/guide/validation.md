@@ -106,11 +106,45 @@ A value that fails is a decoding error at its location. The sentence is fixed an
 
 A non-number keeps the base type's sentence, `expected an integer`. Length is counted in characters (Unicode code points), as JSON Schema counts it.
 
+### One type, one set of rules
+
+Every field of one named type carries the same rules. A field that leaves the tag out is refused at Registration:
+
+```go
+type Name string
+
+type CreateSpace struct {
+	Body struct {
+		Name Name `validate:"min=1,max=64"`
+	}
+}
+
+type PauseSpace struct {
+	Body struct {
+		Opt bites.Opt[struct {
+			Note Name // no rule: refused
+		}]
+	}
+}
+```
+
+```text
+the fields of type main.Name carry different rules, so one accepts a value another refuses: put the same validate and pattern tags on each, or check the value in an UnmarshalText of main.Name and drop the tags; a field whose rules differ on purpose takes another type (plain string, or a type of its own)
+	POST /spaces: CreateSpace.Body.Name (body.name): validate:"min=1,max=64", registered at main.go:31
+	POST /spaces/{id}/pause: PauseSpace.Body.Opt.Note (body.opt.note): no rule, registered at main.go:32
+```
+
+- `validate` and `pattern` rules are compared, in any order, and the rules after `dive` for a list of the type.
+- Presence (`Opt`, `Null`), `default`, `example` and `readonly` are not compared.
+- Every place counts: path, query, header, cookie, `Form`, `Body` at any depth, a WebSocket message.
+- `string`, `int`, an unnamed type, a type that checks itself and the framework's own types are not compared.
+- A field whose rules differ on purpose takes another type: `string`, or a type of its own.
+
 ### Types that check themselves
 
 A type that checks itself decodes itself. A rule no tag states (a checksum, a normalised form) is the type's `UnmarshalText`. Decoding calls it, and a failure is a 400 naming the field, `expected a valid value of type main.IBAN`, without the client's value.
 
-A domain type that checks itself in `UnmarshalText` shares its rule across every field of that type, so a forgotten tag cannot drop it. Its limits do not appear in the API description: the document calls it a plain string.
+A domain type that checks itself in `UnmarshalText` shares its rule across every field of that type, so it takes no tag and is never compared. For a type in many fields, it is the one place the rule lives. Its limits do not appear in the API description: the document calls it a plain string.
 
 A rule across fields is the Input's `Validate`, below.
 
@@ -257,6 +291,7 @@ A `Validate` that cannot be called is refused, naming the route, as is a rule ta
 - a `validate` tag with a word that is not a rule (`mx` says `did you mean max?`), a rule that does not fit the field's type (`email` on an `int`), a malformed argument, or bounds that leave no value (`min=5,max=2`). The message names the field, the tag and what to write ([validate tag](../reference/input.md#validate-tag));
 - a `pattern` tag outside the subset RE2 and ECMA-262 read alike, or one that does not compile;
 - an `example` tag the field's own rules refuse;
+- a named type whose fields carry different rules across the app's Inputs, naming each field, its rules and its route's line ([One type, one set of rules](#one-type-one-set-of-rules));
 - a type that still declares a rule method (`Length`, `Range`, `Values`, `Check` and the rest). The methods are no longer read, so the message names the tag to write instead ([the reference](../reference/input.md#a-type-that-still-declares-a-rule-method));
 - a field with a tag another framework reads for a rule or a place (`binding`, `minLength`, `query` and the rest, listed under [Coming from Fiber or Gin](#coming-from-fiber-or-gin)), because bites would ignore it and the rule would not hold.
 

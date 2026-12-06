@@ -45,7 +45,9 @@ func (invalidCredentials) Error() string { return "auth: " + invalidMessage }
 
 // HTTPError is the answer: a 401 whose detail is the same for every failed attempt. It builds a
 // new value each time, so no answer shares one that a later change could alter.
-func (invalidCredentials) HTTPError() *bites.StatusError { return bites.Unauthorized(invalidMessage) }
+func (invalidCredentials) HTTPError() *bites.StatusError {
+	return bites.Unauthorized(invalidMessage).WithCode("unauthorized")
+}
 
 // ErrInvalidCredentials is what Attempt answers when the email and the password do not sign
 // anyone in: a 401 with the detail "the email or the password is wrong", whether the password

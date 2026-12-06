@@ -88,6 +88,30 @@ func (e *StatusError) Code() string
 
 Code returns the machine-readable code set with [`WithCode`](#statuserrorwithcode), or `""` when the error has none and the answer carries no `code` member. It is how a test, an `ErrorMapper` or a middleware reads back what a constructor gave, without matching the message. The status and the message are the fields `Status` and `Message`, so they have no method.
 
+### `StatusError.Member`
+
+```go
+func (e *StatusError) Member(name string) (any, bool)
+```
+
+Member returns the member that [`WithMembers`](#withmembers) gave, found by its wire name, and whether there is one. The wire name is the field's `json` tag name, or the snake_case of the Go name (`BlockID` is `block_id`), as under the default `Options.Naming`; an app with another `Naming` finds a field it did not tag by that Go name's snake_case all the same. It is how a test, an `ErrorMapper` or a middleware reads back what an error sends without asserting the whole struct. The zero value, `nil` and `false`, is the answer for an error with no members, a name no field has, an unexported field, and a field written `json:"-"`. The value is the field as `WithMembers` received it, an `Opt` is not unwrapped, and the `code` of [`WithCode`](#statuserrorwithcode) is not a member: read it with [`Code`](#statuserrorcode).
+
+<!-- compiles: decls -->
+
+```go
+type BlockDetails struct {
+	BlockID int
+}
+
+func lastBlock(err *bites.StatusError) int {
+	v, ok := err.Member("block_id")
+	if !ok {
+		return 0
+	}
+	return v.(int)
+}
+```
+
 ### `StatusError.WithCode`
 
 ```go
@@ -212,7 +236,7 @@ BadRequest is a 400 for a mistake the Input's types could not catch. Its answer 
 func Unauthorized(format string, args ...any) *StatusError
 ```
 
-Unauthorized is a 401. It is what a Provider that authenticates returns ([providers](./providers.md#appprovide)).
+Unauthorized is a 401. It is what a Provider that authenticates returns ([providers](./providers.md#appprovide)). It carries no `code`: the 401 the framework makes itself (a credential that is absent or not good, a session that ended) carries `unauthorized`, and a Provider answers the same with `.WithCode("unauthorized")`.
 
 ### `Forbidden`
 

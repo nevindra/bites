@@ -263,11 +263,44 @@ return tx.Commit(ctx)
 - Give the pool, or a transaction to commit the pause with your own write.
 - Once the pause commits, no claim of the queue takes a job. Through the pool, that is when `Pause` returns.
 - While the transaction is open, the queue's claims wait for it. Keep it short.
-- `wasPaused` is true when the queue was paused already. Nothing changes then: the first reason and time stay.
+- `wasPaused` is true when the queue was paused already. The new reason replaces the old one; the pause keeps its first time.
 - `Resume(ctx, q, queue)` takes the same `q`. No claim sees the queue resumed before it commits, and the [`Notifier`](../reference/pgjobs.md#pgjobsnotifier) wake-up goes out at the commit.
 - Jobs already running go on. New jobs are stored and wait.
-- `Pauses` lists the paused queues with their reasons, for an operator page.
+- `Pauses(ctx, q)` lists the paused queues with their reasons, for an operator page.
 - The Queue's `Check` logs each paused queue when an instance starts.
+- Through the pool, `Pause` logs at Warn and `Resume` at Info. Through your transaction they log nothing, since its commit is not known yet. Log or audit after your commit.
+
+### Acting on the pause
+
+A probe that pauses on its own must not undo an operator's pause. Read the pause with [`PauseOf`](../reference/pgjobs.md#pgjobsqueuepauseof) in the same transaction, then decide.
+
+```go
+tx, err := pool.Begin(ctx)
+if err != nil {
+	return err
+}
+defer tx.Rollback(ctx)
+p, paused, err := jobs.PauseOf(ctx, tx, "mail")
+if err != nil {
+	return err
+}
+switch {
+case paused && p.Reason == probeReason:
+	err = jobs.Resume(ctx, tx, "mail")
+case !paused && providerDown:
+	_, err = jobs.Pause(ctx, tx, "mail", probeReason)
+}
+if err != nil {
+	return err
+}
+return tx.Commit(ctx)
+```
+
+- `PauseOf` locks the queue's row until the transaction ends. Another `Pause` or `Resume` waits, so what it read still holds when you write.
+- A queue with no row yet gets one, so a read of "not paused" holds too.
+- The queue's claims wait too. Keep the transaction short.
+- Through the pool the lock ends with the statement: the answer is only a read.
+- An operator's `Pause` replaces the probe's reason. The probe then reads the operator's reason and leaves the queue paused.
 
 ## Shutting down
 
@@ -292,7 +325,7 @@ With `-auth`, the password reset and the email verification links are jobs. [A n
 
 `Counts`, `List` and `Get` read the jobs for an operator page. `Retry` runs a failed job again and `Cancel` stops one.
 
-`Counts` gives each queue's jobs per state. For available jobs, `Due` counts those a claim may take now; the rest wait for their run time, a back-off or a snooze.
+`Counts` gives each queue's jobs per state. For available jobs, `Due` counts those a claim may take now; the rest wait for their run time, a back-off or a snooze. `OldestDue` is the run time of the due job that has waited longest: now minus it is how far the queue is behind.
 
 **Time:** every run time and lease is read on the database's clock, so instances whose clocks differ agree. A test that gives `Options.Clock` moves the queue with it instead.
 
@@ -300,7 +333,7 @@ An [`Observer`](../reference/pgjobs.md#pgjobsobserver) sees each attempt, with t
 
 ## On SQLite
 
-An application on one SQLite file uses [`sqlitejobs`](../reference/sqlitejobs.md), with the same names: `sqlitejobs.New(db)`, `jobs.Kind`, `Enqueue`, `Cron`, the Worker. A job enqueued in a transaction runs at the next poll, within **1 second**, since SQLite has no notification. See [SQLite](./sqlite.md#sessions-and-jobs).
+An application on one SQLite file uses [`sqlitejobs`](../reference/sqlitejobs.md), with the same names: `sqlitejobs.New(db)`, `jobs.Kind`, `Enqueue`, `Cron`, the Worker. A job enqueued in a transaction runs at the next poll, within **1 second**, since SQLite has no notification. `PauseOf` takes no lock there: your transaction holds the database's write lock from its BEGIN, so what it read holds until the commit. See [SQLite](./sqlite.md#sessions-and-jobs).
 
 ## Testing
 

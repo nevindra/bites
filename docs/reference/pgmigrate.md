@@ -4,7 +4,7 @@
 
 **Guide:** [Migrating the database](../guide/migrations.md) · **Design:** [Migrations](../design/migrations.md)
 
-An application does not call this module: it gives its sets to `app.Manage` and the [`pg.Pool`](./pg.md#pgpoolmigrate) it manages calls `Run` for it at start, before any `Check`. `Run` is for a program that is not an app, such as a migration tool a deploy runs before the instances start.
+An application does not call `Run`: it gives its sets to `app.Manage` and the [`pg.Pool`](./pg.md#pgpoolmigrate) it manages calls `Run` for it at start, before any `Check`; an app with a plain `*pgxpool.Pool` gives [`Migrator(pool)`](#pgmigratemigrator) instead. `Run` is for a program that is not an app, such as a migration tool a deploy runs before the instances start.
 
 `github.com/nevindra/bites/modules/pgmigrate` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/jackc/pgx/v5` at v5.10.0. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/pgmigrate && go test ./...`, and the tests that need a database run when `BITES_PG_URL` names one and are skipped, with a message naming it, otherwise. The decision is [ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md); the types are the core's [`migrate`](./migrate.md).
 
@@ -38,6 +38,24 @@ Run applies, set by set in the order given, every migration the database has not
 It returns an error and applies nothing for a set `migrate.Set.Check` refuses and for two sets of one name. It stops with an error naming the set and the version at a recorded migration whose checksum differs from the code's (`version 2 was changed after it was applied ... bring its SQL back and add the change as version 4`), at a version missing from the record, and at a migration that fails. A set recorded at a higher version than the code's (an older instance during a rolling deploy) is logged at Info and left as it is. A statement that cannot run in a transaction, such as `CREATE INDEX CONCURRENTLY`, fails unless its file is marked [`pgmigrate.NoTransaction`](#pgmigratenotransaction).
 
 When every set is already applied, `Run` only reads `bites_migrations`: it takes no lock and writes nothing, so a role that may not create tables starts after a deploy job applied the migrations. Otherwise each version runs under a `lock_timeout` of 3 seconds once it holds the lock, and a version whose statement cannot take its table lock is rolled back and tried again, up to 5 times with a wait that grows, so a migration waiting behind a long read does not queue the traffic of its table; after the fifth the error says so. `Run` sets no `statement_timeout`: the DB given decides. The pool of `pg.Open` has 30 seconds, which is why [`Pool.Migrate`](./pg.md#pgpoolmigrate) runs on a connection of its own and a deploy job that applies a longer migration gives `Run` a `*pgx.Conn`.
+
+### `pgmigrate.Migrator`
+
+```go
+func Migrator(db DB) bites.Migrator
+```
+
+Migrator returns the Component that runs the migration sets of an application on `db`, for one that holds a `*pgxpool.Pool` of its own and not a [`pg.Pool`](./pg.md#pgpoolmigrate), whose `Migrate` already does this. Give it to `app.Manage` beside the Components that bring sets, and the app applies them through [`Run`](#pgmigraterun) at start, before any `Check`. An app has one `Migrator`: `app.Check` refuses a second, and a Component that brings a set when none is given. The Migrator does not own `db`: the application closes its pool.
+
+Given a `*pgxpool.Pool`, it runs on one connection of its own, opened for the migrations and closed after them, with `statement_timeout` set to 0 and no tracer, as `pg.Pool.Migrate` does. A statement that takes minutes is not stopped by a timeout the pool sets on every connection, a version marked `NoTransaction` has the one connection it needs, and the waits for another instance's lock hold no connection the app serves requests on. Given any other `DB` (a `*pgx.Conn`) it runs on `db` as it is, and a timeout of `db`'s own applies. What bounds a run is the context the app gives, whose limit is `Options.ComponentTimeout` (**30 seconds** unless set): a migration that outlasts it fails with an error that says to raise the option or to apply the migrations before the deploy with `Run` in a job. A nil `db` panics at the call. Allocations: none per request; it runs once, at start.
+
+```go
+pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+if err != nil {
+	log.Fatal(err)
+}
+app.Manage(pgmigrate.Migrator(pool), migrations)
+```
 
 ### `pgmigrate.NoTransaction`
 

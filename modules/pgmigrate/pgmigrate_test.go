@@ -8,10 +8,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/migrate"
 	"github.com/nevindra/bites/modules/pgmigrate"
 )
@@ -265,4 +268,93 @@ func TestARunOnAppliedSetsWritesNothingSoAReadOnlyTransactionSucceeds(t *testing
 	if err := pgmigrate.Run(ctx, tx, s); err == nil {
 		t.Fatal("a Run on a read-only transaction applied a version it could not write")
 	}
+}
+
+// source is a MigrationSource that brings one set, as a module that keeps tables does.
+type source struct{ set migrate.Set }
+
+func (s source) Migrations() migrate.Set { return s.set }
+
+func TestMigratorRunsTheSetsOfAComponentOnAPlainPoolWhenTheAppStarts(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	s := w.set()
+	app := bites.New(bites.Options{})
+	app.Manage(pgmigrate.Migrator(w.pool), source{s})
+	bitetest.New(t, app)
+	if got := w.recorded(s.Name); len(got) != 2 {
+		t.Fatalf("recorded %v, want both versions", got)
+	}
+	if w.count(w.name+"_a") != 1 {
+		t.Fatal("version 1 did not run once")
+	}
+	if err := pgmigrate.Migrator(w.pool).Migrate(ctx, s); err != nil {
+		t.Fatalf("a second run of applied sets: %v", err)
+	}
+	if w.count(w.name+"_a") != 1 {
+		t.Fatal("an applied version ran again")
+	}
+}
+
+func TestMigratorRunsWithNoStatementTimeoutEvenWhenThePoolSetsOne(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	cfg := w.pool.Config()
+	cfg.ConnConfig.RuntimeParams["statement_timeout"] = "100"
+	short, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer short.Close()
+	s := migrate.Set{Name: "test/" + w.name, Migrations: []migrate.Migration{
+		{Version: 1, SQL: `SELECT pg_sleep(0.5); CREATE TABLE ` + w.name + `_a (n int);`},
+	}}
+	if err := pgmigrate.Migrator(short).Migrate(ctx, s); err != nil {
+		t.Fatalf("the Migrator stopped a slow statement the pool's timeout would have stopped: %v", err)
+	}
+	if w.count(w.name+"_a") != 0 {
+		t.Fatal("the table was not made")
+	}
+	s2 := migrate.Set{Name: "test/" + w.name + "b", Migrations: []migrate.Migration{
+		{Version: 1, SQL: `SELECT pg_sleep(0.5); CREATE TABLE ` + w.name + `_b (n int);`},
+	}}
+	if err := pgmigrate.Run(ctx, short, s2); err == nil {
+		t.Fatal("Run on the pool itself was not stopped by the pool's timeout, so this test shows nothing")
+	}
+}
+
+func TestMigratorGivesAVersionMarkedNoTransactionTheConnectionItNeedsOnAPool(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	s := migrate.Set{Name: "test/" + w.name, Migrations: []migrate.Migration{
+		{Version: 1, SQL: `CREATE TABLE ` + w.name + `_a (n int);`},
+		{Version: 2, SQL: pgmigrate.NoTransaction + "\nCREATE INDEX CONCURRENTLY IF NOT EXISTS " + w.name + "_a_n ON " + w.name + `_a (n);`},
+	}}
+	if err := pgmigrate.Migrator(w.pool).Migrate(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.recorded(s.Name); len(got) != 2 {
+		t.Fatalf("recorded %v", got)
+	}
+}
+
+func TestMigratorAnswersAMigrationThatOutlastsTheAppsTimeWithTheOptionToRaise(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	s := migrate.Set{Name: "test/" + w.name, Migrations: []migrate.Migration{{Version: 1, SQL: `SELECT pg_sleep(2)`}}}
+	c, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	err := pgmigrate.Migrator(w.pool).Migrate(c, s)
+	if err == nil || !strings.Contains(err.Error(), "Options.ComponentTimeout") {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestMigratorWithNoDBPanicsAtTheCallNamingWhatToGive(t *testing.T) {
+	defer func() {
+		if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "*pgxpool.Pool") {
+			t.Fatalf("recovered %v", r)
+		}
+	}()
+	pgmigrate.Migrator(nil)
 }
