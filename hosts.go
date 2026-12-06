@@ -29,6 +29,18 @@ type hostEntry struct {
 	port int          // the only port matched; 0 matches any
 }
 
+// checkSignedHosts refuses a route behind SignedURL on an app with no Options.Hosts (ADR 0119): a
+// signed link is given to a person (a reset mail, a download), so it is written as an absolute URL
+// with Request.PublicURL, which with no list answers the Host the client sent, a name an attacker
+// chose. Whether a handler calls PublicURL cannot be known at Registration, so the route that
+// asks for signed links is the signal.
+func (a *App) checkSignedHosts(cfg *routeConfig) error {
+	if cfg.signer == nil || a.hosts != nil {
+		return nil
+	}
+	return refusalf("the route is behind SignedURL, whose links are given to people as absolute URLs, and Options.Hosts is nil, so Request.PublicHost and PublicURL answer the Host the client sent, which an attacker can choose: set Options.Hosts to the hosts the app answers on")
+}
+
 // withHosts makes the app answer 421 to a request whose host list does not name (ADR 0119). New
 // panics for an entry that could never match or that would match more than it says: see
 // parseHostEntry.
@@ -214,6 +226,13 @@ func (p *hostPolicy) misdirected(head *h1.Request) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// lists reports whether host, a forwarded host a proxy wrote, is one the app serves: always when
+// p is nil (Options.Hosts is not set), and otherwise when an entry matches it. It allocates
+// nothing.
+func (p *hostPolicy) lists(host string) bool {
+	return p == nil || p.allows(unsafe.Slice(unsafe.StringData(host), len(host)))
 }
 
 // maxEchoedHost bounds the host a 421 repeats, so the answer does not grow with the head a client

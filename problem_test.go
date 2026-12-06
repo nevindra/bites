@@ -201,7 +201,7 @@ func TestAnErrorWithAStatusInItsChainIsNeverAskedOfTheErrorMapper(t *testing.T) 
 	wantProblem(t, srv.Do(req("GET", "/a")), 403, `{"title":"Forbidden","status":403,"detail":"not yours","code":"own"}`)
 	wantProblem(t, srv.Do(req("GET", "/b")), 404, `{"title":"Not Found","status":404,"detail":"no such order"}`)
 	wantProblem(t, srv.Do(req("GET", "/c")), 404, `{"title":"Not Found","status":404,"detail":"deal does not exist"}`)
-	wantProblem(t, srv.Do(req("GET", "/d")), 400, `{"title":"Bad Request","status":400,"detail":"bad"}`)
+	wantProblem(t, srv.Do(req("GET", "/d")), 400, `{"title":"Bad Request","status":400,"detail":"bad","errors":[]}`)
 	if asked != 0 {
 		t.Fatalf("the mapper was asked %d times for errors that already said their status", asked)
 	}
@@ -387,7 +387,7 @@ func TestAMessageWithNoArgumentsIsSentAsWrittenAndOneWithArgumentsIsFormatted(t 
 		app.Public().Get("/args", failWith(bites.NotFound("no %s with id %d", "note", 7)))
 		app.Public().Get("/new", failWith(bites.NewError(418, "the pot %q is a teapot", "p1")))
 	})
-	wantProblem(t, srv.Do(req("GET", "/plain")), 400, `{"title":"Bad Request","status":400,"detail":"100% of the rows, not 50%d"}`)
+	wantProblem(t, srv.Do(req("GET", "/plain")), 400, `{"title":"Bad Request","status":400,"detail":"100% of the rows, not 50%d","errors":[]}`)
 	wantProblem(t, srv.Do(req("GET", "/args")), 404, `{"title":"Not Found","status":404,"detail":"no note with id 7"}`)
 	wantProblem(t, srv.Do(req("GET", "/new")), 418, `{"title":"Status 418","status":418,"detail":"the pot \"p1\" is a teapot"}`)
 }

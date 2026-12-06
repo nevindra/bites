@@ -366,6 +366,34 @@ func (r *Response) Header(name string) (string, bool) {
 	return "", false
 }
 
+// carries reports whether the answer has a header called name already: one a middleware inside
+// this one added, or one the handler wrote into the head (a Bytes' Header). It reads, allocates
+// nothing and is for a middleware that adds a default only where nobody chose a value
+// (SecurityHeaders).
+func (r *Response) carries(name string) bool {
+	if _, ok := r.Header(name); ok {
+		return true
+	}
+	run := r.live()
+	if run == nil {
+		return false
+	}
+	head := run.ex.Pending().HeaderBlock()
+	for len(head) > 0 {
+		i := bytes.IndexByte(head, '\n')
+		line := head
+		if i >= 0 {
+			line, head = head[:i], head[i+1:]
+		} else {
+			head = nil
+		}
+		if len(line) > len(name) && line[len(name)] == ':' && strings.EqualFold(string(line[:len(name)]), name) {
+			return true
+		}
+	}
+	return false
+}
+
 // HeaderValues returns every value of a header a middleware set on this Response, matched
 // without regard to case, in the order they were added, or nil when there is none. It is the read
 // for a header sent on several lines, such as Set-Cookie, where Header gives the first only; the

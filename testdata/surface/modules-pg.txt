@@ -35,6 +35,7 @@ field FeedQuery.Limit int
 field OffsetPage.Items []T
 field OffsetPage.Offset int
 field OffsetPage.Total int64
+field Options.AcquireTimeout time.Duration
 field Options.ConnectTimeout time.Duration
 field Options.IdleInTransactionTimeout time.Duration
 field Options.Log *slog.Logger
@@ -167,5 +168,7 @@ type Statement struct
 type Table[T any] struct
 type TxOptions struct
 type Violation struct
+var ErrBusy error
 var ErrContention error
 var ErrNotFound error
+var ErrStatementTimeout

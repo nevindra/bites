@@ -35,12 +35,13 @@ type Options struct {
 	Retry             Retry
 	IdempotencyHeader string
 	NoTraceparent     bool
+	Observe           func(ctx context.Context, req *http.Request, attempt int) (context.Context, func(resp *http.Response, err error))
 	Log               *slog.Logger
 	Clock             bites.Clock
 }
 ```
 
-The zero value is a client with a 30 second timeout for each attempt, a 10 MiB cap on a response body and no retries. `Transport` makes the requests: nil means a clone of `http.DefaultTransport` (a connection pool of its own, the proxy environment variables honoured); a Transport given is used as it is and is the caller's to close. Whether a request was sent is read from `net/http`'s `httptrace` hooks, which an `*http.Transport` fires and a `RoundTripper` that wraps one passes on through the request's context; a `RoundTripper` that fires none gives no evidence, so for it every error has `Sent` true. `Timeout` bounds each attempt from its start to the end of its body being read or closed, 30 seconds when zero and never none; the whole call, retries and waits included, is bounded by the request's context. `MaxResponseBody` is the most bytes read of a response body, 10 MiB when zero; a larger body is not cut, reading it returns an error for which `errors.Is(err, ErrResponseTooLarge)` is true. `Retry` turns retries on and bounds them. `IdempotencyHeader` is the request header whose presence makes a request idempotent, `Idempotency-Key` when empty, the header bites' `idempotency` middleware reads. `NoTraceparent` stops the client from sending the trace of the request it is called from: by default a call whose context carries a trace (`bites.TraceFrom`, the context of a handler) sends a `traceparent` and a `tracestate` with a span of its own for each attempt, unless the request already has a `traceparent`. `Log` is where retries are logged; nil means `bites.Logger(ctx)` of the request's context, the application's logger with the request's id inside a handler. `Clock` is the clock the attempt timeout and the waits run on, so a test gives the `bitetest.Clock` it moves; nil is the real clock.
+The zero value is a client with a 30 second timeout for each attempt, a 10 MiB cap on a response body and no retries. `Transport` makes the requests: nil means a clone of `http.DefaultTransport` (a connection pool of its own, the proxy environment variables honoured); a Transport given is used as it is and is the caller's to close. Whether a request was sent is read from `net/http`'s `httptrace` hooks, which an `*http.Transport` fires and a `RoundTripper` that wraps one passes on through the request's context; a `RoundTripper` that fires none gives no evidence, so for it every error has `Sent` true. `Timeout` bounds each attempt from its start to the end of its body being read or closed, 30 seconds when zero and never none; the whole call, retries and waits included, is bounded by the request's context. `MaxResponseBody` is the most bytes read of a response body, 10 MiB when zero; a larger body is not cut, reading it returns an error for which `errors.Is(err, ErrResponseTooLarge)` is true. `Retry` turns retries on and bounds them. `IdempotencyHeader` is the request header whose presence makes a request idempotent, `Idempotency-Key` when empty, the header bites' `idempotency` middleware reads. `NoTraceparent` stops the client from sending the trace of the request it is called from: by default a call whose context carries a trace (`bites.TraceFrom`, the context of a handler) sends a `traceparent` and a `tracestate` that name the span of that request as the parent of the service called , unless the request already has a `traceparent`. `Observe`, when not nil, is called at the start of every attempt, retries included, with the call's context, the attempt's request (read it; do not change it or read its body) and the attempt's number, 1 for the first. It returns the context to read the trace from and a function the client calls once, with the response when its headers have arrived or with the error when the attempt failed, before any retry decision. A trace the returned context carries (`bites.ContextWithTrace`) is the one sent as the `traceparent`, so the service called takes the span recorded there as its parent. A nil function is one that does nothing; a panic in `Observe` is a panic of the call. [`otelbites.HTTPClient`](./otel.md#otelbiteshttpclient) is the function to give: one client span for each attempt. `Log` is where retries are logged; nil means `bites.Logger(ctx)` of the request's context, the application's logger with the request's id inside a handler. `Clock` is the clock the attempt timeout and the waits run on, so a test gives the `bitetest.Clock` it moves; nil is the real clock.
 
 ### `httpclient.Retry`
 
@@ -71,6 +72,14 @@ func (c *Client) Do(req *http.Request) (*http.Response, error)
 ```
 
 Do sends req and returns its response, trying again as `Options.Retry` allows. A response comes back with a nil error whatever its status, a 4xx or 5xx included; its body is not capped when it has none by definition (a HEAD answer, a 1xx, 204 or 304); a 429, 502, 503 or 504 that is not retried (retries off, attempts spent, a sent request that is not idempotent, a body that cannot be replayed, a `Retry-After` over `MaxDelay`) is returned as it is, and when retries are on a log line at Info gives the `reason`. The caller closes the body. A call that gets no response returns an `*Error`, and Do never returns another error type. The request is not modified, its context bounds the whole call, and a redirect is not followed: the 3xx is the response. The response's `Request` is req.
+
+### `httpclient.Client.Options`
+
+```go
+func (c *Client) Options() Options
+```
+
+Options returns the `Options` the Client was made with, as they were given: a field left zero is still zero, whatever default the Client then used (30 seconds for `Timeout`, 10 MiB for `MaxResponseBody`). A module that hands the Client a transfer of its own reads it to refuse a limit that cannot carry it: `storage.NewS3` does.
 
 ### `httpclient.Client.CloseIdleConnections`
 
@@ -419,3 +428,11 @@ Times returns the reply made to answer n calls in a row: `Status(503).Times(2)` 
 ## The log
 
 A retry is a Warn line, `httpclient: retrying`, with `method`, `url` (scheme, host and path), `attempt` (the one that failed), `max_attempts`, `sent`, `idempotent`, `wait` and `status` or `err`. A retryable response that was not retried, when `MaxAttempts` is above 1, is an Info line, `httpclient: not retried`, with the same attributes and the `reason`. A request that `net/http` wrote again on a new connection, when it is idempotent, is an Info line, `httpclient: the transport sent the request again on a new connection`. Nothing is logged for a call that succeeds on its first attempt or for a status that is never retried.
+
+### `httpclient.StatusError.Error`
+
+```go
+func (e *StatusError) Error() string
+```
+
+Error names the call and the answer: `httpclient: <method> <url>: <status> <text>`, then the problem's detail or its title when the answer carried a problem+json body.

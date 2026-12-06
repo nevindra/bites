@@ -401,6 +401,8 @@ func exported(t *testing.T, dir string) []string {
 	return slices.Compact(names)
 }
 
+var codeSpans = regexp.MustCompile("`([^`]+)`")
+
 // referenceHeadings maps each code-span heading of the reference ("### `App.Get`") to its page
 // and anchor.
 func referenceHeadings(t *testing.T) (map[string]string, []string) {
@@ -426,8 +428,11 @@ func referenceHeadings(t *testing.T) (map[string]string, []string) {
 			}
 			seen[s]++
 			index = append(index, fmt.Sprintf("- [%s](./%s#%s)", m[2], filepath.Base(f), anchor))
-			if strings.HasPrefix(m[2], "`") && strings.HasSuffix(m[2], "`") && strings.Count(m[2], "`") == 2 {
-				where[strings.Trim(m[2], "`")] = filepath.Base(f)
+			// A heading is one code span, or several joined by commas: "### `a.X.Put`, `b.Y.Put`".
+			if spans := codeSpans.FindAllStringSubmatch(m[2], -1); len(spans) > 0 && codeSpans.ReplaceAllString(m[2], "") == strings.Repeat(", ", len(spans)-1) {
+				for _, sp := range spans {
+					where[sp[1]] = filepath.Base(f)
+				}
 			}
 		})
 	}
@@ -442,6 +447,31 @@ func TestEveryExportedNameHasItsReferenceHeading(t *testing.T) {
 				t.Errorf("no heading \"### `%s`\" in docs/reference for the exported %s%s", pkg.prefix+name, pkg.prefix, name)
 			}
 		}
+	}
+}
+
+// Every package of every module under modules/ is held the same way, its headings named after the
+// package ("cache.Cache.Forget", "pg.Pool.Exec", "pgtest.Open").
+func TestEveryExportedNameOfEveryModuleHasItsReferenceHeading(t *testing.T) {
+	where, _ := referenceHeadings(t)
+	n := 0
+	for _, dir := range surfacePackages(t) {
+		if !strings.HasPrefix(dir, "modules/") {
+			continue
+		}
+		p, err := surfaceContext().ImportDir(dir, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n++
+		for _, name := range exported(t, dir) {
+			if where[p.Name+"."+name] == "" {
+				t.Errorf("no heading \"### `%s.%s`\" in docs/reference for the exported %s.%s of %s", p.Name, name, p.Name, name, dir)
+			}
+		}
+	}
+	if n < 20 {
+		t.Fatalf("found %d module packages: the walk is wrong", n)
 	}
 }
 

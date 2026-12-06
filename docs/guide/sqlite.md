@@ -26,6 +26,7 @@ app.Manage(db, migrations) // the pool is the Migrator, as pg's is
 |---|---|---|
 | foreign keys | on | SQLite ignores a foreign key by default |
 | journal | WAL | readers go on while one connection writes |
+| synchronous | `NORMAL`; `FULL` with `Options.Durable` | NORMAL can lose acknowledged commits on power loss or an OS crash; a process crash loses nothing |
 | busy timeout | **5 seconds** (`Options.BusyTimeout`) | a second writer waits, then is a 503 |
 | connections | **twice the CPUs, at least 4** (`Options.MaxConns`) | reads run in parallel |
 | transactions | `BEGIN IMMEDIATE` | a write transaction waits at its start, never halfway |

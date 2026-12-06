@@ -37,7 +37,8 @@ type TrustedProxies struct {
 	// Request.PublicHost then reads it from a trusted peer, and a WebSocket's Origin check accepts it
 	// as the request's own host (ADR 0046). False by default, because a balancer
 	// that writes X-Forwarded-For but passes X-Forwarded-Host through untouched would let a client
-	// name the host of every link the app builds.
+	// name the host of every link the app builds. When Options.Hosts is set, a forwarded host it
+	// does not list is not read.
 	ForwardedHost bool
 
 	// ForwardedPrefix says the trusted proxies write X-Forwarded-Prefix, the path prefix they
@@ -241,7 +242,9 @@ func (r Request) Scheme() string {
 // Host header otherwise. Of X-Forwarded-Host the rightmost element of the last line is read, the
 // one the nearest proxy wrote; it must be a host name, an IPv4 address or a bracketed IPv6
 // address, with an optional port, and anything else (a path, a userinfo, a space, an IPv6
-// address without brackets, a port past 65535) answers the Host header, never a guess.
+// address without brackets, a port past 65535) answers the Host header, never a guess. When
+// Options.Hosts is set, an X-Forwarded-Host it does not list is not read either, so a proxy that
+// lets a client's header through cannot name a host the app does not serve.
 //
 // It is what an absolute URL the app builds for a client needs, with Scheme and PublicPrefix
 // (PublicURL joins them). The empty string after the request was answered, and for an HTTP/1.0
@@ -253,7 +256,7 @@ func (r Request) PublicHost() string {
 	if p := r.run.a.proxies; p != nil && p.host {
 		if _, trusted := r.run.peerOf(p); trusted {
 			if v, ok := r.lastHeader("X-Forwarded-Host"); ok {
-				if h := rightmost(v); validHost(h) {
+				if h := rightmost(v); validHost(h) && r.run.a.hosts.lists(h) {
 					return h
 				}
 			}
@@ -267,7 +270,7 @@ func (r Request) PublicHost() string {
 // the rightmost element of the last line, when the peer is trusted and TrustedProxies.ForwardedHost
 // is set, and "" otherwise or when it is not a host. The string points into the read buffer, so it
 // is compared and dropped, never kept.
-func (p *proxyPolicy) forwardedHost(ex *engine.Exchange) string {
+func (p *proxyPolicy) forwardedHost(ex *engine.Exchange, hosts *hostPolicy) string {
 	if p == nil || !p.host {
 		return ""
 	}
@@ -278,7 +281,7 @@ func (p *proxyPolicy) forwardedHost(ex *engine.Exchange) string {
 	for i := len(hs) - 1; i >= 0; i-- {
 		if equalFold(hs[i].Name, "x-forwarded-host") {
 			v := hs[i].Value
-			if h := rightmost(unsafe.String(unsafe.SliceData(v), len(v))); validHost(h) {
+			if h := rightmost(unsafe.String(unsafe.SliceData(v), len(v))); validHost(h) && hosts.lists(h) {
 				return h
 			}
 			return ""

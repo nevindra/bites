@@ -32,6 +32,10 @@ var (
 func TestMain(m *testing.M) {
 	u := os.Getenv("BITES_PG_URL")
 	if u == "" {
+		if os.Getenv("CI") != "" {
+			fmt.Fprintln(os.Stderr, "CI is set, so a missing BITES_PG_URL is a failure and not a skip")
+			os.Exit(1)
+		}
 		os.Exit(m.Run())
 	}
 	ctx := context.Background()
@@ -53,6 +57,9 @@ func TestMain(m *testing.M) {
 
 func needDB(t *testing.T) {
 	if pool == nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal("CI is set, so a missing service is a failure and not a skip: " + "BITES_PG_URL names no Postgres, so this test that needs one is skipped; for example BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres")
+		}
 		t.Skip("BITES_PG_URL names no Postgres, so this test that needs one is skipped; for example BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres")
 	}
 }
@@ -184,5 +191,26 @@ func TestCheckPassesForDeclarationsThatFitAndFailsTheTestListingThoseThatDoNot(t
 	pgtest.Check(rec, pool)
 	if !strings.Contains(rec.msg, "pgtest_test.go:") || !strings.Contains(rec.msg, `column "txt" does not exist`) {
 		t.Fatalf("Check failed the test with %q; want the line and Postgres's words", rec.msg)
+	}
+}
+
+func TestATableOfTheTestSchemaIsNeverFoundInPublic(t *testing.T) {
+	needDB(t)
+	ctx := context.Background()
+	var ext bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE n.nspname = 'public')`).Scan(&ext); err != nil {
+		t.Fatal(err)
+	}
+	if ext {
+		t.Skip("an extension is installed in public, so public is on the test's search path by design")
+	}
+	if _, err := pool.Exec(ctx, `CREATE TABLE public.pgtest_leftover (id int)`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pool.Exec(ctx, `DROP TABLE public.pgtest_leftover`) })
+	p := pgtest.Open(t)
+	var n int
+	if err := p.QueryRow(ctx, `SELECT count(*) FROM pgtest_leftover`).Scan(&n); err == nil {
+		t.Fatal("a table left in public was found through the test's search path: a table the test did not make must be an error")
 	}
 }

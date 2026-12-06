@@ -9,12 +9,20 @@ export interface FieldError {
   /** Where the value was read, in wire names: path.id, query.page, body.name, header.x-trace-id. */
   location: string;
   message: string;
-  /** The machine-readable code of message, when it has one: type, required, length, range, items, nonempty, positive, values or check. */
+  /** The machine-readable code of message, when it has one: type, required, length, range, items, nonempty, positive, values, readonly, pattern, multiple, members, unique or format. */
   rule?: string;
-  /** The lower bound of a length, range or items rule. */
+  /** The inclusive lower bound of a length, range, items or members rule. */
   min?: number;
-  /** The upper bound of a length, range or items rule. */
+  /** The inclusive upper bound of a length, range, items or members rule. */
   max?: number;
+  /** The exclusive lower bound of a float range rule, in place of min. */
+  exclusive_min?: number;
+  /** The exclusive upper bound of a float range rule, in place of max. */
+  exclusive_max?: number;
+  /** The step of a multiple rule. */
+  multiple?: number;
+  /** The checked format of a format rule. */
+  format?: string;
 }
 
 /** A problem+json answer, as the server sent it. Members the document names beyond these are in the index signature. */
@@ -25,6 +33,8 @@ export interface Problem {
   detail?: string;
   instance?: string;
   request_id?: string;
+  /** The stable code the application gave the answer with WithCode. */
+  code?: string;
   /** Every error of an Input found by a 400, with its location. */
   errors?: FieldError[];
   /** True when the 400 lists fewer errors than were found. */

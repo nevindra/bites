@@ -107,7 +107,7 @@ Name is how the app's log and errors call the Store: `pgcache/<table>` (`pgcache
 func (s *Store) Check(ctx context.Context) error
 ```
 
-Check is the Store's start-up check, which the app runs after it has run the migrations: it reads the table's schema version once and refuses a table behind `Migrations` with `pgcache: the tables of set "pgcache/bites_cache" are at version 0 and this code needs version 1: give the set to app.Manage beside the pg.Pool, which applies versions 1 to 1 when the app starts (a tool runs pgmigrate.Run with it)`.
+Check is the Store's start-up check, which the app runs after it has run the migrations: it reads the table's schema version once and refuses a table behind `Migrations` with `pgcache: the tables of set "pgcache/bites_cache" are at version 0 and this code needs version 1: give the set to app.Manage beside the database pool (the pg.Pool or the sqlite.Pool), which applies versions 1 to 1 when the app starts (on Postgres, a tool runs pgmigrate.Run with it)`.
 
 ### `pgcache.Store.Sweep`
 
@@ -124,3 +124,25 @@ func (s *Store) Run(ctx context.Context) error
 ```
 
 Run deletes the expired rows every `SweepEvery` until `ctx` ends and returns nil once a sweep in progress has returned; the app calls it, on its own goroutine, when the Store is given to `Manage`. It sweeps first after one `SweepEvery`, on the app's clock (a `bitetest.Clock` moves it); a failed sweep is logged and tried again at the next tick. A sweep deletes the expired rows of every Cache in the table, so give `Manage` one Store for a table; a second `Run` while one goes on returns `pgcache: the Store is already running: give Manage one Store for a table, not two, and not the same Store twice`.
+
+### `pgcache.Store.Get`, `pgcache.Store.Set`, `pgcache.Store.Add`, `pgcache.Store.Delete`, `pgcache.Store.DeleteIf`, `pgcache.Store.ExtendIf`, `pgcache.Store.Increment`
+
+```go
+func (s *Store) Get(ctx context.Context, key string) (cache.Entry, bool, error)
+func (s *Store) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error
+func (s *Store) Add(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error)
+func (s *Store) Delete(ctx context.Context, key string) (bool, error)
+func (s *Store) DeleteIf(ctx context.Context, key string, value []byte) (bool, error)
+func (s *Store) ExtendIf(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error)
+func (s *Store) Increment(ctx context.Context, key string, delta int64, ttl time.Duration) (int64, error)
+```
+
+The seven methods of [`cache.Store`](./cache.md#cachestore) on a table, with the behaviour the Store documents, each one statement: `Add` is an `INSERT ... ON CONFLICT` whose conflicting row's lock decides who wins, `Increment` one `INSERT ... ON CONFLICT` that restarts an expired counter and adds to a live one, and `DeleteIf` and `ExtendIf` name the value and `expires > now`. Time is the app's clock (`bites.Now(ctx)`), never the database's.
+
+### `pgcache.NewWith`
+
+```go
+func NewWith(db pg.DB, o Options) *Store
+```
+
+NewWith is [`New`](#pgcachenew) with the knobs of [`Options`](#pgcacheoptions). It panics, naming the line that called it, when `db` is nil, `Table` is not a plain identifier of at most 50 bytes, or `SweepEvery` is negative.

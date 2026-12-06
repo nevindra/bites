@@ -182,7 +182,7 @@ func TestAStringRuleThatCannotWorkIsRefusedAtRegistrationNamingTheTagAndWhatToWr
 		`validate:"length=3"`:            "length is not a rule bites reads: a string's length and a list's count are min and max, or len for an exact one",
 		`validate:"gte=3"`:               "gte is not a rule bites reads: bites bounds are inclusive and have one word each: write min=3",
 		`validate:"lte=3"`:               "write max=3",
-		`validate:"required"`:            "required is not a rule bites reads: a plain field is required, an Opt[T] may be absent: drop required",
+		`validate:"required"`:            "required is not a rule bites reads: a plain field must be present and an Opt[T] may be absent, so drop required, and write min=1 to refuse an empty string or list",
 		`validate:"omitempty,max=3"`:     "drop omitempty",
 		`validate:"required_if=A 1"`:     "is a rule across fields",
 		`validate:"min=1,,max=3"`:        "an empty rule between two commas",

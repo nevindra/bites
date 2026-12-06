@@ -198,3 +198,16 @@ func (s *Store) Run(ctx context.Context) error
 ```
 
 Run deletes expired rows every `SweepEvery` until `ctx` ends and returns once a sweep in progress has ended, nil when `ctx` ended: it makes the Store a `bites.Runner`, which `app.Manage` runs on its own goroutine for the life of the app. It is built on [`bites.Every`](./app.md#every) named `sqlitesession/bites_sessions`, so the first sweep is after one `SweepEvery`, not at start, and it runs on the app's clock (`bitetest.Clock` in a test). A failed sweep is logged at Warn by `Every`, with the app's logger, and tried again at the next tick. A second `Run` on a Store that has run returns the error `sqlitesession: Run is already running, or has run: a Store has one sweep, so give it to app.Manage once`. Give a file one Store: a second Store given to the same app is refused by `app.Manage`, which panics with `"sqlitesession/bites_sessions" is given twice`, since both have that name, and two processes on one file sweep the same rows in turn, which is harmless and wasteful.
+
+### `sqlitesession.Bound.Load`, `sqlitesession.Bound.Save`, `sqlitesession.Bound.SaveOwned`, `sqlitesession.Bound.Touch`, `sqlitesession.Bound.Delete`, `sqlitesession.Bound.DeleteOwner`
+
+```go
+func (b *Bound) Load(ctx context.Context, id string) ([]byte, bool, error)
+func (b *Bound) Save(ctx context.Context, id string, data []byte, expires time.Time) error
+func (b *Bound) SaveOwned(ctx context.Context, id, owner string, data []byte, expires time.Time) error
+func (b *Bound) Touch(ctx context.Context, id string, expires time.Time) (bool, error)
+func (b *Bound) Delete(ctx context.Context, id string) error
+func (b *Bound) DeleteOwner(ctx context.Context, owner, keep string) (int, error)
+```
+
+Each is the Store's method of the same name ([`Store.Load`](#sqlitesessionstoreload), [`Store.Save`](#sqlitesessionstoresave) and the others) run on the DB the [`Bound`](#sqlitesessionbound) was made for by [`Store.On`](#sqlitesessionstoreon), so a session is saved in the transaction of the request that changed it.

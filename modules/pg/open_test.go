@@ -2,6 +2,7 @@ package pg
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -102,6 +103,51 @@ func TestOpenRefusesANegativeMaxConnsNamingTheLine(t *testing.T) {
 	}()
 	Open(bites.NewSecret("postgres://u:p@127.0.0.1:1/app"), Options{MaxConns: -1})
 	t.Fatal("Open did not panic")
+}
+
+func TestAPoolOfNoSizeHasTenConnectionsAndTheURLsOrTheOptionsSizeWins(t *testing.T) {
+	t.Parallel()
+	const u = "postgres://u:p@127.0.0.1:1/app"
+	for name, c := range map[string]struct {
+		url  string
+		o    Options
+		want int32
+	}{
+		"nothing given":  {u, Options{}, 10},
+		"the URL's size": {u + "?pool_max_conns=7", Options{}, 7},
+		"the Option":     {u + "?pool_max_conns=7", Options{MaxConns: 3}, 3},
+	} {
+		p := Open(bites.NewSecret(c.url), c.o)
+		if got := p.pool.Config().MaxConns; got != c.want {
+			t.Errorf("%s: MaxConns is %d, want %d", name, got, c.want)
+		}
+		p.Close()
+	}
+}
+
+func TestAStatementWaitingForAConnectionPastAcquireTimeoutIsErrBusyAnd503(t *testing.T) {
+	if noDB != "" {
+		t.Skip(noDB)
+	}
+	p := Open(bites.NewSecret(os.Getenv("BITES_PG_URL")), Options{MaxConns: 1, AcquireTimeout: 50 * time.Millisecond})
+	defer p.Close()
+	held, err := p.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Rollback(ctx)
+	_, err = p.Exec(ctx, `SELECT 1`)
+	if !errors.Is(err, ErrBusy) {
+		t.Fatalf("Exec with every connection held returned %v, want ErrBusy", err)
+	}
+	var he interface{ HTTPError() *bites.StatusError }
+	if !errors.As(err, &he) || he.HTTPError().Status != 503 {
+		t.Fatalf("ErrBusy is not a 503: %v", err)
+	}
+	held.Rollback(ctx)
+	if _, err := p.Exec(ctx, `SELECT 1`); err != nil {
+		t.Fatalf("Exec after the connection came back: %v", err)
+	}
 }
 
 // Not parallel: it narrows the registry of declarations while it runs (withOnly), and a parallel test
@@ -216,5 +262,18 @@ func TestAnAppWhoseDatabaseIsDownRefusesToStartNamingThePoolAndTheCause(t *testi
 	err := app.ListenAndServe(ctx, "127.0.0.1:0")
 	if err == nil || !strings.Contains(err.Error(), "*pg.Pool") || !strings.Contains(err.Error(), "Migrate") || !strings.Contains(err.Error(), "pg: cannot reach the database") {
 		t.Fatalf("ListenAndServe = %v; want a refusal that names the *pg.Pool, its Migrate and that it cannot reach the database", err)
+	}
+}
+
+func TestAPoolersRefusalOfAStartupParameterSaysWhatToChange(t *testing.T) {
+	err := errors.New(`FATAL: unsupported startup parameter: statement_timeout (SQLSTATE 08P01)`)
+	hint := poolerHint(err)
+	for _, want := range []string{"PgBouncer", "ignore_startup_parameters", "ALTER ROLE", "default_query_exec_mode=exec"} {
+		if !strings.Contains(hint, want) {
+			t.Errorf("hint = %q; want it to say %q", hint, want)
+		}
+	}
+	if poolerHint(errors.New("connection refused")) != "" || poolerHint(nil) != "" {
+		t.Error("a hint was given for an error that is not a pooler's refusal")
 	}
 }

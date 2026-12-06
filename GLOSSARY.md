@@ -900,11 +900,11 @@ _Avoid_: Worker alone for it (a `bites.Worker` is a Task that runs one function)
 _Avoid_: lock with a zero wait, `wait`, `block` (Laravel's), non-blocking lock
 
 **Accounts**:
-`auth.Accounts[A]`, made by `auth.New(auth.Options[A]{Find, SetHash, PerEmail})` in `modules/auth`: the one call that signs a user in, `Attempt(ctx, email, password)`, and the one that hashes a new password, `Hash`. `A` is the application's own account type, found and stored through its two functions; the session stays in the handler ([ADR 0104](docs/adr/0104-bites-new-auth-writes-sign-in-and-a-password-reset-as-the-applications-own-code.md)).
+`auth.Accounts[A]`, made by `auth.New(auth.Options[A]{Find, SetHash, PerClient, PerEmail})` in `modules/auth`: the one call that signs a user in, `Attempt(ctx, client, email, password)`, and the one that hashes a new password, `Hash`. `A` is the application's own account type, found and stored through its two functions; the session stays in the handler ([ADR 0104](docs/adr/0104-bites-new-auth-writes-sign-in-and-a-password-reset-as-the-applications-own-code.md)).
 _Avoid_: user store, authenticator, auth service, login manager, user provider (a Provider is the thing that makes a `User` from a session)
 
 **Attempt**:
-`Accounts.Attempt`, a sign-in: it takes one try from the email's limit, finds the account, checks the password (an email with no account against a decoy hash, so it takes as long), answers `ErrInvalidCredentials` for every failure, and stores a stronger hash when the stored one is weak, logging a failure to store it. Its doc comment lists each choice, and a test holds each.
+`Accounts.Attempt`, a sign-in: it takes one try from the limit of the email and client address and one from the email's looser cap, finds the account, checks the password (an email with no account against a decoy hash, so it takes as long), answers `ErrInvalidCredentials` for every failure, and stores a stronger hash when the stored one is weak, logging a failure to store it. Its doc comment lists each choice, and a test holds each.
 _Avoid_: authenticate, verify credentials, check password (the `Hasher`'s `Check` is one step of it)
 
 **Email**:

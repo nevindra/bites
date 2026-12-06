@@ -94,7 +94,7 @@ Name is what the log and the errors of a failed start call the Store by: `pgsess
 func (s *Store) Check(ctx context.Context) error
 ```
 
-Check is the Store's check at start, run by `app.Manage` after the pool has migrated: it reads the table's version in `bites_migrations` once and returns an error that names the set and says `give the set to app.Manage beside the pg.Pool` for a table behind `Migrations` (the Store was not given to `Manage` beside the pool it runs on, or the pool is another one), and nil otherwise. The start stops with that error, naming the Store.
+Check is the Store's check at start, run by `app.Manage` after the pool has migrated: it reads the table's version in `bites_migrations` once and returns an error that names the set and says `give the set to app.Manage beside the database pool` for a table behind `Migrations` (the Store was not given to `Manage` beside the pool it runs on, or the pool is another one), and nil otherwise. The start stops with that error, naming the Store.
 
 ### `pgsession.Store.Load`
 
@@ -196,3 +196,16 @@ func (s *Store) Run(ctx context.Context) error
 ```
 
 Run deletes expired rows every `SweepEvery` until `ctx` ends and returns once a sweep in progress has ended, nil when `ctx` ended: it makes the Store a `bites.Runner`, which `app.Manage` runs on its own goroutine for the life of the app. It is built on [`bites.Every`](./app.md#every) named `pgsession/<table>`, so the first sweep is after one `SweepEvery`, not at start, and it runs on the app's clock (`bitetest.Clock` in a test). A failed sweep is logged at Warn by `Every`, with the app's logger, and tried again at the next tick. A second `Run` on a Store that has run returns the error `pgsession: Run is already running, or has run: a Store has one sweep, so give it to app.Manage once`. Stores on one table sweep the same rows, which is harmless and wasteful: give a table to one Store; Stores on different tables each sweep their own.
+
+### `pgsession.Bound.Load`, `pgsession.Bound.Save`, `pgsession.Bound.SaveOwned`, `pgsession.Bound.Touch`, `pgsession.Bound.Delete`, `pgsession.Bound.DeleteOwner`
+
+```go
+func (b *Bound) Load(ctx context.Context, id string) ([]byte, bool, error)
+func (b *Bound) Save(ctx context.Context, id string, data []byte, expires time.Time) error
+func (b *Bound) SaveOwned(ctx context.Context, id, owner string, data []byte, expires time.Time) error
+func (b *Bound) Touch(ctx context.Context, id string, expires time.Time) (bool, error)
+func (b *Bound) Delete(ctx context.Context, id string) error
+func (b *Bound) DeleteOwner(ctx context.Context, owner, keep string) (int, error)
+```
+
+Each is the Store's method of the same name ([`Store.Load`](#pgsessionstoreload), [`Store.Save`](#pgsessionstoresave) and the others) run on the DB the [`Bound`](#pgsessionbound) was made for by [`Store.On`](#pgsessionstoreon), so a session is saved in the transaction of the request that changed it.

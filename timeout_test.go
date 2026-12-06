@@ -46,7 +46,7 @@ func TestAHandlerThatReturnsBeforeTheDeadlineIsUntouchedEvenWhenTheClockMovesLat
 	}
 }
 
-func TestAHandlerThatIgnoresItsContextIsWaitedForAndThenAnsweredWithA503NamingTheRequest(t *testing.T) {
+func TestAHandlerThatIgnoresItsContextIsWaitedForAndAnErrorItReturnsIsA503NamingTheRequest(t *testing.T) {
 	clk := bitetest.NewClock()
 	entered, release := make(chan struct{}), make(chan struct{})
 	var cause atomic.Value
@@ -56,7 +56,7 @@ func TestAHandlerThatIgnoresItsContextIsWaitedForAndThenAnsweredWithA503NamingTh
 			close(entered)
 			<-release
 			cause.Store(context.Cause(ctx))
-			return User{ID: 1, Name: "a handler that finished too late"}, nil
+			return User{}, errors.New("a handler that finished too late and failed")
 		}, bites.Timeout(time.Second))
 	}, func(o *bites.Options) { o.Clock = clk })
 	ch := doAsync(srv, bitetestWith("/slow", "X-Request-ID", "slow-1"))
@@ -81,7 +81,30 @@ func TestAHandlerThatIgnoresItsContextIsWaitedForAndThenAnsweredWithA503NamingTh
 	}
 }
 
-func TestAHandlerThatHonoursItsContextReturnsAtOnceAndWhateverItReturnsIsA503(t *testing.T) {
+func TestAHandlerThatReturnsASuccessAfterTheDeadlineKeepsItsAnswerAndLogsTheOverrun(t *testing.T) {
+	clk := bitetest.NewClock()
+	entered, release := make(chan struct{}), make(chan struct{})
+	srv, logs := startLogged(t, func(app *bites.App) {
+		app.Public().Get("/slow", func(ctx context.Context, _ Empty) (User, error) {
+			close(entered)
+			<-release
+			return User{ID: 1, Name: "the work is done"}, nil
+		}, bites.Timeout(time.Second))
+	}, func(o *bites.Options) { o.Clock = clk })
+	ch := doAsync(srv, req("GET", "/slow"))
+	<-entered
+	clk.Advance(1500 * time.Millisecond) // past the deadline, under twice it
+	close(release)
+	r := wait(t, ch)
+	if r.Status != 200 || !strings.Contains(r.Text(), "the work is done") {
+		t.Fatalf("a late success was not kept: %d %s", r.Status, r.Text())
+	}
+	if l := logs.String(); !strings.Contains(l, "returned a success after its Timeout") || !strings.Contains(l, "timeout=1s") {
+		t.Fatalf("the overrun of a kept success was not logged: %s", l)
+	}
+}
+
+func TestAHandlerThatHonoursItsContextReturnsAtOnceAndAnErrorItReturnsIsA503(t *testing.T) {
 	clk := bitetest.NewClock()
 	entered := make(chan struct{})
 	srv, logs := startLogged(t, func(app *bites.App) {
@@ -106,7 +129,7 @@ func TestATimeoutKeptInAnOptionListCoversTheRoutesGivenItAndNotTheOnesOutsideIt(
 	slow := func(ctx context.Context, _ Empty) (Empty, error) {
 		entered <- struct{}{}
 		<-ctx.Done()
-		return Empty{}, nil
+		return Empty{}, ctx.Err()
 	}
 	srv := startWith(t, func(app *bites.App) {
 		limits := []bites.RouteOption{bites.Timeout(time.Second)}
@@ -181,7 +204,7 @@ func TestATimeoutRunsOnTheAppsClockSoTheRealOneNeverMatters(t *testing.T) {
 		app.Public().Get("/slow", func(ctx context.Context, _ Empty) (Empty, error) {
 			close(entered)
 			<-ctx.Done()
-			return Empty{}, nil
+			return Empty{}, ctx.Err()
 		}, bites.Timeout(time.Hour))
 	}, func(o *bites.Options) { o.Clock = clk })
 	ch := doAsync(srv, req("GET", "/slow"))

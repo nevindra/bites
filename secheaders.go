@@ -184,27 +184,39 @@ func SecurityHeaders(opts ...SecurityHeadersOptions) Middleware {
 	}
 	return MiddlewareFunc(func(ctx context.Context, req Request, next Next) (Response, error) {
 		res := next.Call(ctx)
-		res.AddHeader("Content-Security-Policy", csp)
-		if frame != "" {
-			res.AddHeader("X-Frame-Options", frame)
+		// A header the answer carries already is kept: the page's own policy (a documentation page
+		// sets its CSP) or a nearer SecurityHeaders wins, so two policies never meet on one answer,
+		// where a browser would apply both and a second Cross-Origin-Resource-Policy line would
+		// make the header unreadable.
+		pageCSP := res.carries("Content-Security-Policy")
+		addDefault(&res, "Content-Security-Policy", csp)
+		if frame != "" && !pageCSP {
+			addDefault(&res, "X-Frame-Options", frame)
 		}
-		res.AddHeader("X-Content-Type-Options", "nosniff")
-		res.AddHeader("Referrer-Policy", ref)
+		addDefault(&res, "X-Content-Type-Options", "nosniff")
+		addDefault(&res, "Referrer-Policy", ref)
 		if pp != "" {
-			res.AddHeader("Permissions-Policy", pp)
+			addDefault(&res, "Permissions-Policy", pp)
 		}
-		res.AddHeader("Cross-Origin-Resource-Policy", corp)
+		addDefault(&res, "Cross-Origin-Resource-Policy", corp)
 		if coop != "" {
-			res.AddHeader("Cross-Origin-Opener-Policy", coop)
+			addDefault(&res, "Cross-Origin-Opener-Policy", coop)
 		}
 		if coep != "" {
-			res.AddHeader("Cross-Origin-Embedder-Policy", coep)
+			addDefault(&res, "Cross-Origin-Embedder-Policy", coep)
 		}
 		if hsts != "" && req.Scheme() == "https" {
-			res.AddHeader("Strict-Transport-Security", hsts)
+			addDefault(&res, "Strict-Transport-Security", hsts)
 		}
 		return res, nil
 	})
+}
+
+// addDefault adds the header unless the answer carries one called name already.
+func addDefault(res *Response, name, value string) {
+	if !res.carries(name) {
+		res.AddHeader(name, value)
+	}
 }
 
 // checkPolicy returns v, or def when v is empty, and refuses a v that is not one of values.

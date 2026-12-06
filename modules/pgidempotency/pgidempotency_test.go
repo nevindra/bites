@@ -244,7 +244,7 @@ func TestCheckRefusesATableBehindItsMigrationsAndSaysToGiveTheStoreToManage(t *t
 	if err == nil {
 		t.Fatal("Check passed on a database without its table")
 	}
-	for _, want := range []string{`set "pgidempotency/t_behind_`, "are at version 0", "needs version 1", "give the set to app.Manage beside the pg.Pool"} {
+	for _, want := range []string{`set "pgidempotency/t_behind_`, "are at version 0", "needs version 1", "give the set to app.Manage beside the database pool"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal %q does not say %q", err, want)
 		}

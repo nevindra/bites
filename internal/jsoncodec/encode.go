@@ -134,6 +134,9 @@ func (c *ecompiler) compile(t reflect.Type, path string, inField bool) (*enode, 
 	case ulidType:
 		return &enode{kind: eULID, typ: t}, nil
 	}
+	if msg := wire.DurationRefusal(t); msg != "" && !c.opt.Undescribed {
+		return nil, refusal(path, "%s", msg)
+	}
 	if err := wire.RuleMethodRefusal(t); err != nil {
 		return nil, refusal(path, "%v", err)
 	}

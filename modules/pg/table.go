@@ -277,7 +277,7 @@ func (t *Table[T]) Delete(ctx context.Context, db DB, key ...any) error {
 	}
 	tag, err := db.Exec(ctx, t.deleteSQL(), pgArgs(key)...)
 	if err != nil {
-		return translate(err, where)
+		return translate(err, where, t.deleteSQL())
 	}
 	if tag.RowsAffected() == 0 {
 		return fmt.Errorf("pg: %s: %w", where, ErrNotFound)
@@ -293,12 +293,12 @@ func (t *Table[T]) write(ctx context.Context, db DB, sql string, a []any, verb s
 	}
 	rows, err := db.Query(ctx, sql, a...)
 	if err != nil {
-		return zero, translate(err, where)
+		return zero, translate(err, where, sql)
 	}
 	defer rows.Close()
 	if !rows.Next() {
 		if err := rows.Err(); err != nil {
-			return zero, translate(err, where)
+			return zero, translate(err, where, sql)
 		}
 		return zero, fmt.Errorf("pg: %s: %w", where, ErrNotFound)
 	}
@@ -312,7 +312,7 @@ func (t *Table[T]) write(ctx context.Context, db DB, sql string, a []any, verb s
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return zero, translate(err, where)
+		return zero, translate(err, where, sql)
 	}
 	return out, nil
 }

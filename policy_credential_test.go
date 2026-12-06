@@ -91,6 +91,31 @@ func TestAPIKeyAllowsTheKeyItIsGivenAnd401sTheRestWithTheChallenge(t *testing.T)
 	}
 }
 
+func TestAnAPIKeyGivenTwoSecretsAllowsEitherSoAKeyRotatesWithoutDowntime(t *testing.T) {
+	app := newQuietApp()
+	app.Require(bites.APIKey("X-API-Key", bites.NewSecret("new_key"), bites.NewSecret("old_key"))).Get("/job", polPlain)
+	srv := bitetest.New(t, app)
+	get := func(key string) int {
+		return srv.Do(bitetest.Request{Method: "GET", Target: "/job", Header: map[string][]string{"X-API-Key": {key}}}).Status
+	}
+	for key, want := range map[string]int{"new_key": 200, "old_key": 200, "older_key": 401} {
+		if got := get(key); got != want {
+			t.Errorf("key %q: %d, want %d", key, got, want)
+		}
+	}
+}
+
+func TestABearerTokenGivenTwoSecretsAllowsEitherSoATokenRotatesWithoutDowntime(t *testing.T) {
+	app := newQuietApp()
+	app.Require(bites.BearerToken(bites.NewSecret("new.tok"), bites.NewSecret("old.tok"))).Get("/job", polPlain)
+	srv := bitetest.New(t, app)
+	for tok, want := range map[string]int{"new.tok": 200, "old.tok": 200, "older.tok": 401} {
+		if got := srv.Do(tokenReq("/job", tok)).Status; got != want {
+			t.Errorf("token %q: %d, want %d", tok, got, want)
+		}
+	}
+}
+
 func TestBearerTokenAllowsTheTokenItIsGivenAnd401sTheRestAndNeverWritesItAnywhere(t *testing.T) {
 	const tok = "s3cr3t.t0ken"
 	app := newQuietApp()
@@ -214,7 +239,7 @@ func TestAnyOfOfAnAuthenticatedPolicyAndATokenPassesAnAbsentCredentialOnAndAnswe
 
 func TestAnyOfOfASignedURLAndATokenOnOneRouteLetsEachInAndASignedLinkWorksWithoutAToken(t *testing.T) {
 	sg := bites.NewSigner(keyOf(1))
-	app := newQuietApp()
+	app := newQuietApp(func(o *bites.Options) { o.Hosts = []string{"test"} })
 	var show bites.Route[struct {
 		ID int `path:"id"`
 	}]

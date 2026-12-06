@@ -279,7 +279,7 @@ func TestTimeoutIsObservedWithThe503ItAnswered(t *testing.T) {
 		app.Public().Get("/slow", func(ctx context.Context, _ Empty) (Empty, error) {
 			clk.Advance(2 * time.Second)
 			<-ctx.Done()
-			return Empty{}, nil
+			return Empty{}, ctx.Err()
 		}, bites.Timeout(time.Second))
 	})
 	r := srv.Do(req("GET", "/slow"))

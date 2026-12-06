@@ -63,7 +63,7 @@ What Registration refuses, as rows of the refusal table (the label is the route,
 | a route on a nil `*Router` | `Router.Get: the Router is nil: get one from app.Public() or app.Require(policy)` |
 | an option `OpenAPI` or `ServeMetrics` have no use for | `OpenAPI /openapi.json: an option that describes an operation (Summary, Description, OperationID, Tag, Deprecated, Undocumented) is not an option of a route the app registers for itself, which is not in the API document and has no Input: it takes Use and UseEach` |
 | a dependency no Provider covers | `GET /x: Policy (at file.go:N) needs User, and no Provider of User covers this route; provide it with app.Provide, or, if it is a bundle of dependencies, write it as an unnamed struct in the parameter of the function (an unnamed struct is a bundle, a named type is one dependency)` |
-| a `path` tag, or a `Body` or `Form` section | `Allow: the dependency ID has a path tag, which a policy cannot read: the path and the body are the Input's, decoded after the policy has run; a check that needs the resource the route loads belongs in the handler, which returns Forbidden` |
+| a `path` tag, or a `Body` or `Form` section | `Allow: the dependency ID has a path tag, which a policy cannot read: it decides from a type a Provider made (an Org read with path:"org" on a Router whose prefix has {org}), so ask for that type; the body is the Input's, decoded after the policy has run` |
 | a `query` field where a browser sends headers | `GET /x: Empty: Policy (at file.go:N) reads T from the query, which a policy may do only on a route a browser opens without headers of its own, a WebSocket route or one that answers Events: elsewhere send the value in a header, or ask for it in the Input` |
 | dependencies that are a type no Provider provides, or unexported | `Allow: the policy's dependencies are int, which no Provider provides: ask for a provided type (a named type), Request, a credential type, or an unnamed struct of them, or struct{} when it needs none`; `Allow: the dependency user is unexported, so nothing can fill it` |
 | an `APIKey` with an empty key, a header that is not a token, or `Authorization` | `APIKey: the key is empty, which would be a key anyone can send (an unset setting): give the Secret the application keeps outside its source` |
@@ -115,10 +115,10 @@ signedIn.Get("/users", listUsers)
 ### `APIKey`
 
 ```go
-func APIKey(header string, key Secret) Policy
+func APIKey(header string, key Secret, more ...Secret) Policy
 ```
 
-APIKey makes the Policy that allows a request whose header called `header` holds `key`, and answers 401 otherwise. It is for a shared secret between the app and one caller, a job runner or a partner; keys that belong to many callers are looked up by a Provider that asks for an [`APIKeyCredential`](./providers.md#apikeycredential). The key is compared in constant time, over SHA-256 of both, so the comparison reveals nothing of the key's length or content. A request without the header is a 401 that wraps [`ErrNoCredential`](./security.md#errnocredential) with `WWW-Authenticate: APIKey realm="api", header="X-API-Key"`; one with a different key is a 401 with the same challenge; the header twice is a 400. A key in the query is not read. The API document states an `apiKey` scheme on the route. It panics when `key` is empty (an unset setting, which would be a key anyone can send), or `header` is not a header name or is `Authorization` or `Cookie`.
+APIKey makes the Policy that allows a request whose header called `header` holds `key`, and answers 401 otherwise. It is for a shared secret between the app and one caller, a job runner or a partner; keys that belong to many callers are looked up by a Provider that asks for an [`APIKeyCredential`](./providers.md#apikeycredential). The key is compared in constant time, over SHA-256 of both, so the comparison reveals nothing of the key's length or content. A request without the header is a 401 that wraps [`ErrNoCredential`](./security.md#errnocredential) with `WWW-Authenticate: APIKey realm="api", header="X-API-Key"`; one with a different key is a 401 with the same challenge; the header twice is a 400. A key in the query is not read. The API document states an `apiKey` scheme on the route. To rotate a key without downtime, give the new key and the old one, `APIKey(h, next, previous)`: a request is allowed when its key equals any of them, and every one is compared, so the time does not say which. It panics when a `key` is empty (an unset setting, which would be a key anyone can send), or `header` is not a header name or is `Authorization` or `Cookie`.
 
 <!-- compiles: body -->
 
@@ -131,10 +131,10 @@ keyed.Get("/users", listUsers)
 ### `BearerToken`
 
 ```go
-func BearerToken(token Secret) Policy
+func BearerToken(token Secret, more ...Secret) Policy
 ```
 
-BearerToken makes the Policy that allows a request whose `Authorization` header is `Bearer token`, and answers 401 otherwise. It is for a shared secret between the app and one caller; a token that belongs to a user is a [`BearerCredential`](./providers.md#bearercredential) a Provider verifies. The token is compared in constant time, over hashes. A request with no Bearer token is a 401 that wraps `ErrNoCredential` with `WWW-Authenticate: Bearer realm="api"`; a different token is a 401 with `error="invalid_token"`; a malformed header is a 400. The API document states an http `bearer` scheme on the route. It panics when `token` is empty.
+BearerToken makes the Policy that allows a request whose `Authorization` header is `Bearer token`, and answers 401 otherwise. It is for a shared secret between the app and one caller; a token that belongs to a user is a [`BearerCredential`](./providers.md#bearercredential) a Provider verifies. The token is compared in constant time, over hashes. A request with no Bearer token is a 401 that wraps `ErrNoCredential` with `WWW-Authenticate: Bearer realm="api"`; a different token is a 401 with `error="invalid_token"`; a malformed header is a 400. The API document states an http `bearer` scheme on the route. To rotate a token without downtime, give the new token and the old one, `BearerToken(next, previous)`. It panics when a `token` is empty.
 
 ### `SignedURL`
 
@@ -142,7 +142,7 @@ BearerToken makes the Policy that allows a request whose `Authorization` header 
 func SignedURL(s *Signer) Policy
 ```
 
-SignedURL makes the Policy that allows a request whose `expires` and `signature` query parameters `s` signed for its method, path and query and whose expiry has not passed ([ADR 0101](../adr/0101-a-signed-url-carries-an-expiry-and-a-signature-and-is-checked-before-the-input-is-decoded.md)). It is checked before the Input is decoded. A request with neither parameter is a 401 that wraps `ErrNoCredential`, which is what lets `AnyOf` offer a signed link or a token on one route; a signature that is present and not good, malformed or repeated, and one whose expiry has passed, are a 403 whose message says which. The expiry is read on the app's clock (`Options.Clock`). A route behind it whose Input reads a query field called `expires` or `signature` is refused. The API document states the two parameters as required (optional beside an `AnyOf`) with a 401 and a 403. Make the links with [`Signer.SignURL`](./security.md#signersignurl). It panics when `s` is nil or has no key.
+SignedURL makes the Policy that allows a request whose `expires` and `signature` query parameters `s` signed for its method, path and query and whose expiry has not passed ([ADR 0101](../adr/0101-a-signed-url-carries-an-expiry-and-a-signature-and-is-checked-before-the-input-is-decoded.md)). It is checked before the Input is decoded. A request with neither parameter is a 401 that wraps `ErrNoCredential`, which is what lets `AnyOf` offer a signed link or a token on one route; a signature that is present and not good, malformed or repeated, and one whose expiry has passed, are a 403 whose message says which. The expiry is read on the app's clock (`Options.Clock`). A route behind it whose Input reads a query field called `expires` or `signature` is refused, and so is any route behind it on an app whose [`Options.Hosts`](./app.md#options) is nil, since its links reach people as absolute URLs built from the host. The API document states the two parameters as required (optional beside an `AnyOf`) with a 401 and a 403. Make the links with [`Signer.SignURL`](./security.md#signersignurl). It panics when `s` is nil or has no key.
 
 ### `AnyOf`
 
@@ -193,9 +193,9 @@ Require returns a Router whose routes run the policies of `r` and then `p` and e
 func (r *Router) Group(prefix string) *Router
 ```
 
-Group returns a Router whose routes start with `prefix`, under `r`'s own prefix, with `r`'s policies, middleware and Providers. The prefix starts with a slash, does not end with one and has no wildcard; anything else panics (`group "admin": a group prefix starts with a slash, does not end with one, and has no wildcard; ...`). A Group takes no options: a setting that several routes share is a middleware (`Use`) or a Provider (`Provide`) of the Router, or a `[]RouteOption` given to each route with `opts...`. Policies are added with `Require`.
+Group returns a Router whose routes start with `prefix`, under `r`'s own prefix, with `r`'s policies, middleware and Providers. The prefix starts with a slash and does not end with one (`group "admin": a group prefix starts with a slash and does not end with one; ...`). It may hold single wildcards, as `Group("/orgs/{org}")`: every route under it has that path parameter, an Input may declare it with a `path` tag, a Provider added with [`Router.Provide`](./providers.md#routerprovide) may read it, and the API document lists it on every route. A wildcard that takes the rest of the path (`{rest...}`), `{$}`, a name an enclosing prefix already has, and any other mistake in the prefix panic. A Group takes no options: a setting that several routes share is a middleware (`Use`) or a Provider (`Provide`) of the Router, or a `[]RouteOption` given to each route with `opts...`. Policies are added with `Require`.
 
-Guide: [routing](../guide/routing.md#grouping-routes). Decision: [ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md).
+Guide: [routing](../guide/routing.md#grouping-routes), [an object in the path](../guide/policies.md#an-object-in-the-path). Decision: [ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md).
 
 ## A Guard: the policies of a request that is not an HTTP route
 

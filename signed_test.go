@@ -36,7 +36,7 @@ type signedRoutes struct {
 func signedApp(t *testing.T, s *bites.Signer, extra ...func(*bites.App)) (*bitetest.Client, *bitetest.Clock, *signedRoutes) {
 	t.Helper()
 	clk := bitetest.NewClock()
-	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	app := bites.New(bites.Options{Clock: clk, Hosts: []string{"test"}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	rs := &signedRoutes{}
 	signed := app.Require(bites.SignedURL(s))
 	rs.get = signed.Get("/files/{id}", signedHandler)
@@ -366,7 +366,7 @@ func TestNewSignerRefusesWhatCannotSign(t *testing.T) {
 
 func TestTheDocumentStatesTheTwoParametersAsRequiredAnd401And403OnASignedRouteAndAsOptionalBesideAToken(t *testing.T) {
 	sg := bites.NewSigner(keyOf(1))
-	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	app := bites.New(bites.Options{Hosts: []string{"test"}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	app.Require(bites.SignedURL(sg)).Get("/files/{id}", signedHandler)
 	app.Require(bites.AnyOf(bites.SignedURL(sg), bites.BearerToken(bites.NewSecret("tok")))).Get("/either/{id}", signedHandler)
 	app.Public().Get("/open/{id}", signedHandler)
@@ -413,7 +413,7 @@ func section(body string, start int, others ...int) string {
 
 func TestAnErrorStatusForAStatusTheSignedCheckAnswersIsRefused(t *testing.T) {
 	type blocked struct{ Why string }
-	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	app := bites.New(bites.Options{Hosts: []string{"test"}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	app.Require(bites.SignedURL(bites.NewSigner(keyOf(1)))).Get("/files/{id}", signedHandler, bites.ErrorStatus[blocked](403))
 	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Files", Version: "1"})
 	err := app.Check()

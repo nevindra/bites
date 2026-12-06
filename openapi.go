@@ -992,6 +992,14 @@ func (a *App) describeRoute(method, full, where string, inT reflect.Type, in *in
 			params = append(params, p)
 		}
 	}
+	// A wildcard of the route's group prefix that neither the Input nor a Provider reads is still a
+	// parameter of the operation (ADR 0023): the path says it, so the document does.
+	for _, name := range patternParams(full) {
+		p := map[string]any{"name": name, "in": "path", "required": true, "schema": map[string]any{"type": "string"}}
+		if sameParameter(params, p) == nil {
+			params = append(params, p)
+		}
+	}
 	if cfg.signer != nil {
 		// SignedURL (ADR 0101): the two parameters Signer.SignURL adds, which the route needs whatever
 		// its Input reads, unless another policy of an AnyOf may let the request through without them.
@@ -1727,7 +1735,7 @@ func (a *App) answersOf(reg *openapi.Registry, t reflect.Type, p *outPlan) ([]an
 // whole set of types can show (two types that cannot be told apart by name), so it panics with
 // the line that asked for the document.
 func (a *App) buildDocument() {
-	if a.docInfo == nil {
+	if a.docInfo == nil || a.doc != nil {
 		return
 	}
 	doc, err := a.marshalDocument()
@@ -1735,6 +1743,23 @@ func (a *App) buildDocument() {
 		panic(&RegistrationError{msg: "OpenAPI " + a.docPath + ": the API document cannot be built: " + err.Error() + "\n\tregistered at " + a.docWhere})
 	}
 	a.doc = doc
+}
+
+// checkDocument builds the document once Check has compiled every route, and keeps its bytes, so
+// a mistake of the whole set of types is a RegistrationError naming the line of the OpenAPI call
+// (ADR 0007), and the start does not build it again.
+func (a *App) checkDocument() []*RegistrationError {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.docInfo == nil || a.doc != nil {
+		return nil
+	}
+	doc, err := a.marshalDocument()
+	if err != nil {
+		return []*RegistrationError{{msg: "OpenAPI " + a.docPath + ": the API document cannot be built: " + err.Error() + "\n\tregistered at " + a.docWhere}}
+	}
+	a.doc = doc
+	return nil
 }
 
 func (a *App) marshalDocument() ([]byte, error) {
@@ -1826,24 +1851,53 @@ func (a *App) marshalDocument() ([]byte, error) {
 	return bytes.TrimRight(buf.Bytes(), "\n"), nil
 }
 
-// problemProps are the members every problem body can have, with extra added.
-func problemProps(extra map[string]any) map[string]any {
+// ruleCodes are the values of the "rule" member of an entry of a 400's errors list, in the order
+// of internal/wire's constants: the schema's enum is built from them, so a new code is in the
+// document the day it is written (design review 2026-12-06 item 16).
+var ruleCodes = []any{
+	wire.RuleType, wire.RuleRequired, wire.RuleLength, wire.RuleRange, wire.RuleItems,
+	wire.RuleNonEmpty, wire.RulePositive, wire.RuleValues, wire.RuleReadOnly, wire.RulePattern,
+	wire.RuleMultiple, wire.RuleMembers, wire.RuleUnique, wire.RuleFormat,
+}
+
+// fieldErrorSchema is one entry of the errors list: what invalidInputAs writes.
+func fieldErrorSchema() map[string]any {
 	str := map[string]any{"type": "string"}
-	p := map[string]any{
+	num := func(d string) map[string]any { return map[string]any{"type": "number", "description": d} }
+	return map[string]any{
+		"type": "object", "required": []any{"location", "message"},
+		"properties": map[string]any{
+			"location": str, "message": str,
+			"rule":          map[string]any{"type": "string", "enum": ruleCodes, "description": "The machine-readable code of the message. Absent when the message has none."},
+			"min":           num("The inclusive lower bound of a length, range, items or members rule. Absent when the rule has no lower bound."),
+			"max":           num("The inclusive upper bound of a length, range, items or members rule. Absent when the rule has no upper bound."),
+			"exclusive_min": num("The exclusive lower bound of a float range rule, in place of min."),
+			"exclusive_max": num("The exclusive upper bound of a float range rule, in place of max."),
+			"multiple":      num("The step of a multiple rule."),
+			"format":        map[string]any{"type": "string", "description": "The checked format of a format rule: email, uri, hostname, ipv4, ipv6, ip, date, date-time or uuid."},
+		},
+	}
+}
+
+// problemProps are the members every problem body can have. errors and truncated are on every
+// problem, not only the 400 of an Input: a 413 of a multipart body lists located errors too, and a
+// 400 a handler wrote has an empty list.
+func problemProps() map[string]any {
+	str := map[string]any{"type": "string"}
+	return map[string]any{
 		"title":      str,
 		"status":     map[string]any{"type": "integer"},
 		"detail":     str,
 		"request_id": str,
+		"code":       map[string]any{"type": "string", "description": "The stable code the application gave the answer with WithCode. Absent when it gave none."},
+		"errors":     map[string]any{"type": "array", "items": fieldErrorSchema(), "description": "The located errors of an input, empty for a 400 a handler wrote."},
+		"truncated":  map[string]any{"type": "boolean", "description": "True when errors lists fewer errors than were found."},
 	}
-	for k, v := range extra {
-		p[k] = v
-	}
-	return p
 }
 
-// problemSchema is the schema of the answer of ADR 0012, without a list of errors.
+// problemSchema is the schema of the answer of ADR 0012.
 func problemSchema() map[string]any {
-	return map[string]any{"type": "object", "required": []any{"title", "status"}, "properties": problemProps(nil)}
+	return map[string]any{"type": "object", "required": []any{"title", "status"}, "properties": problemProps()}
 }
 
 // errorResponses are the problem+json answers of ADR 0012, shared by every operation. They are
@@ -1851,20 +1905,8 @@ func problemSchema() map[string]any {
 // collide with them.
 func errorResponses() map[string]any {
 	str := map[string]any{"type": "string"}
-	props := problemProps
 	problem := problemSchema()
-	invalid := map[string]any{"type": "object", "required": []any{"title", "status", "errors"}, "properties": props(map[string]any{
-		"errors": map[string]any{"type": "array", "items": map[string]any{
-			"type": "object", "required": []any{"location", "message"},
-			"properties": map[string]any{
-				"location": str, "message": str,
-				"rule": map[string]any{"type": "string", "description": "The machine-readable code of the message: type, required, length, range, items, nonempty, positive, values or check. Absent when the message has none."},
-				"min":  map[string]any{"type": "integer", "description": "The lower bound of a length, range or items rule. Absent when the rule has no lower bound."},
-				"max":  map[string]any{"type": "integer", "description": "The upper bound of a length, range or items rule. Absent when the rule has no upper bound."},
-			},
-		}},
-		"truncated": map[string]any{"type": "boolean"},
-	})}
+	invalid := map[string]any{"type": "object", "required": []any{"title", "status", "errors"}, "properties": problemProps()}
 	content := func(s map[string]any) map[string]any {
 		return map[string]any{problemType: map[string]any{"schema": s}}
 	}

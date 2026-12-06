@@ -220,7 +220,13 @@ func (p *routePlan) build(in unsafe.Pointer) (string, url.Values, error) {
 		if part.wild < 0 {
 			continue
 		}
-		fi := p.path.pathMap[part.wild]
+		fi := -1
+		if p.path != nil {
+			fi = p.path.pathMap[part.wild]
+		}
+		if fi < 0 {
+			return "", nil, p.fail("", "a wildcard of the group's prefix has no field in the Input, so its value is not known here: declare it with a path tag, as `Org string `path:\"org\"``, to build this route's URL")
+		}
 		f := &p.path.fields[fi]
 		v := reflect.NewAt(p.pathTypes[fi], unsafe.Add(in, p.path.off+f.off)).Elem()
 		text, err := textOf(v)

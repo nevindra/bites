@@ -493,7 +493,7 @@ RETURNING id`)
 			qRescue = sqlite.NewQuery[rescued](`UPDATE bites_jobs SET
 	state = CASE WHEN attempt >= max_attempts THEN 'failed' ELSE 'available' END,
 	finished_at = CASE WHEN attempt >= max_attempts THEN $1 END,
-	run_at = $1, lease_until = NULL, claim = NULL,
+	run_at = strftime('%Y-%m-%dT%H:%M:%fZ', $1, '+' || min((1 << min(attempt - 1, 12)) - 1, 3600) || ' seconds'), lease_until = NULL, claim = NULL,
 	last_error = 'the lease ran out during attempt ' || attempt || ': the process that ran it stopped without finishing it (a crash, a kill, or a stop that could not wait)'
 WHERE id IN (SELECT id FROM bites_jobs WHERE state = 'running' AND lease_until < $1 LIMIT 1000)
 RETURNING id, kind, queue, state, attempt`)

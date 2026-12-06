@@ -66,3 +66,14 @@ func Page(path string, cfg Config) (page, script []byte)
 ```
 
 Page returns the HTML of the page and, for Swagger UI, the script it loads, for the configuration; `Mount` serves exactly these. It is for a test or a static build of the documentation, and panics like `Mount` on a bad configuration.
+
+### `docsui.Swagger`, `docsui.Scalar`
+
+```go
+const (
+	Swagger UI = iota
+	Scalar
+)
+```
+
+The two values of [`UI`](#docsuiui). `Swagger` is Swagger UI and the zero value; `Scalar` is Scalar's API reference.

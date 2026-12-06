@@ -118,6 +118,28 @@ func (c *csrf) Describe() MiddlewareInfo {
 	return d
 }
 
+// checkCrossSiteSession refuses a route that changes state and reads a session whose cookie is
+// SameSite=None, with no CSRF among the app's middleware or the route's (ADR 0057): the browser
+// sends that cookie on a form another site submits, so nothing else stands between the user's
+// session and a forged request. A Lax or Strict cookie is not sent on one, and a safe method
+// changes nothing. provs are the Providers the route runs.
+func (a *App) checkCrossSiteSession(method string, mw []Middleware, provs []*providerDef) error {
+	if !a.crossSite || safeMethod(method) {
+		return nil
+	}
+	reads := slices.ContainsFunc(provs, func(d *providerDef) bool {
+		return d.extras != nil && strings.HasPrefix(d.extras.Owner, "NewSessions[")
+	})
+	if !reads {
+		return nil
+	}
+	isCSRF := func(m Middleware) bool { d := infoOf(m); return d.Name == "CSRF" && d.writesOnly }
+	if slices.ContainsFunc(a.mw, isCSRF) || slices.ContainsFunc(mw, isCSRF) {
+		return nil
+	}
+	return refusalf("the route reads a session whose cookie is SameSite=None, which a browser sends on a request another site makes, and no CSRF middleware is on the app or the route: give app.Use(bites.CSRF(bites.CSRFOptions{Origins: ...})) with the origins of your front end, or use the zero SameSite (Lax), which that request does not carry")
+}
+
 // bindCSRF refuses a CSRF with no origins of its own on an app that has no list to give it.
 func bindCSRF(a *App) error {
 	switch list := a.origin; {

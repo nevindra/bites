@@ -308,7 +308,7 @@ Content-Type: application/problem+json
 
 - A value returned with an error is discarded. The error is answered.
 - When the context was cancelled because the client left, nothing is written and nothing is logged as an error.
-- A handler cut off by `Timeout` is waited for, and the answer is then a 503. See [First-party middleware](./first-party-middleware.md).
+- A handler cut off by `Timeout` is waited for. A success it returns late is kept; anything else is a 503. See [First-party middleware](./first-party-middleware.md).
 
 ## Panics
 

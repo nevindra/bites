@@ -147,11 +147,12 @@ type ifMatchField struct {
 }
 
 type compiler struct {
-	a      *App
-	method string
-	inName string // GetUser
-	params []string
-	cfg    routeConfig
+	a       *App
+	method  string
+	inName  string   // GetUser
+	params  []string // the named wildcards of the route's whole pattern, its Router's prefix first
+	nPrefix int      // how many of params the Router's prefix holds: every route under it has them
+	cfg     routeConfig
 
 	provDefs []*providerDef // the Providers the route runs, in order, for the API document (ADR 0069)
 	provSecs []*textSection // the Header and Cookie sections the route's Providers read, for the API document (ADR 0023)
@@ -268,6 +269,9 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 			case f.Name == "Body" || f.Name == "Form":
 				if hasValidate(f.Type) {
 					return refusalf("%s has a Validate method, but only the Input's Validate runs: move the checks to (*%s).Validate", where, c.inName)
+				}
+				if at, vt := nestedValidate(f.Type, where, map[reflect.Type]bool{}); vt != nil {
+					return refusalf("%s: %s has a Validate method, but only the Input's Validate runs: move the checks to (*%s).Validate", at, typeLabel(vt), c.inName)
 				}
 				if bodyAt != "" {
 					return refusalf("%s has both %s and %s, and a request has one body: keep Form for a form (urlencoded, or multipart when it holds a file), or Body for JSON, Raw[T], []byte, Upload or BodyReader", c.inName, bodyAt, where)
@@ -540,12 +544,14 @@ func firstField(t reflect.Type) string {
 }
 
 // matchPattern checks the path fields against the pattern's wildcards, both ways (ADR 0007): a
-// {name} with no field would run the handler with a zero, and a field with no {name} would never
-// be filled.
+// {name} of the route's own pattern with no field would run the handler with a zero, and a field
+// with no {name} would never be filled. A wildcard of the Router's prefix needs no field, since
+// the route has it whether the Input reads it or not; one that has a field is filled.
 func (c *compiler) matchPattern(p *inputPlan) error {
+	own := c.params[min(c.nPrefix, len(c.params)):]
 	if p.path == nil {
-		if len(c.params) > 0 {
-			return refusalf("the pattern has {%s}, but %s has no field tagged path:%q: add one, as %s string `path:%q`", c.params[0], c.inName, c.params[0], exportedName(c.params[0]), c.params[0])
+		if len(own) > 0 {
+			return refusalf("the pattern has {%s}, but %s has no field tagged path:%q: add one, as %s string `path:%q`", own[0], c.inName, own[0], exportedName(own[0]), own[0])
 		}
 		return nil
 	}
@@ -553,10 +559,14 @@ func (c *compiler) matchPattern(p *inputPlan) error {
 	s.pathMap = make([]int, len(c.params))
 	for pi, name := range c.params {
 		idx, ok := s.byName[name]
-		if !ok {
+		switch {
+		case ok:
+			s.pathMap[pi] = idx
+		case pi < c.nPrefix:
+			s.pathMap[pi] = -1
+		default:
 			return refusalf("the pattern has {%s}, but %s has no field tagged path:%q: add one, as %s string `path:%q`", name, c.inName, name, exportedName(name), name)
 		}
-		s.pathMap[pi] = idx
 	}
 	for _, f := range s.fields {
 		if !slices.Contains(c.params, f.wire) {

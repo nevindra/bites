@@ -145,7 +145,7 @@ Name is how the app's log and errors call the Store: `pgidempotency/<table>` (`p
 func (s *Store) Check(ctx context.Context) error
 ```
 
-Check is the Store's start-up check, which the app runs after it has run the migrations: it reads the table's schema version once and refuses a table behind `Migrations` with `pgidempotency: the tables of set "pgidempotency/bites_idempotency" are at version 0 and this code needs version 1: give the set to app.Manage beside the pg.Pool, ...`.
+Check is the Store's start-up check, which the app runs after it has run the migrations: it reads the table's schema version once and refuses a table behind `Migrations` with `pgidempotency: the tables of set "pgidempotency/bites_idempotency" are at version 0 and this code needs version 1: give the set to app.Manage beside the database pool, ...`.
 
 ### `pgidempotency.Store.Sweep`
 

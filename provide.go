@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"unsafe"
 
@@ -86,6 +87,9 @@ func (a *App) addProvider(def *providerDef, err error, where string) {
 	if err != nil {
 		panic(registrationFailure("app", err, where))
 	}
+	if err := def.checkPathDeps(nil, "the app"); err != nil {
+		panic(registrationFailure("app", err, where))
+	}
 	a.refuseLate("Provide", where)
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -109,7 +113,8 @@ type providerDef struct {
 	copyT   func(dst, src unsafe.Pointer) // *(*T)(dst) = *(*T)(src)
 	copyOpt func(dst, src unsafe.Pointer) // *(*Opt[T])(dst) = Some(*(*T)(src))
 	where   string
-	replace bool // Router.Provide: replaces the Provider of an enclosing scope for its routes, or adds one
+	replace bool  // Router.Provide: replaces the Provider of an enclosing scope for its routes, or adds one
+	seq     int64 // the order of the Router.Provide call among the app's Registration calls
 	extras  *contract.ProviderExtras
 	auth    *authDoc // the credentials a route asks for, set only on the entry the API document reads (see planProviders)
 	scheme  *credential
@@ -142,6 +147,23 @@ type textDep struct {
 	src   sourceTag
 	off   uintptr
 	where string
+}
+
+// checkPathDeps refuses a path field of the Provider's bundle that names a wildcard its scope's
+// prefix does not hold (params, the wildcards of the Router's prefix; none for the app), so every
+// route the Provider runs for has the value it reads (ADR 0023). scope names the scope in the
+// refusal.
+func (d *providerDef) checkPathDeps(params []string, scope string) error {
+	for _, td := range d.text {
+		if td.src.kind != secPath || slices.Contains(params, td.src.name) {
+			continue
+		}
+		if len(params) == 0 {
+			return refusalf("%s: the dependency %s reads path:%q, but %s has no wildcard in its prefix: add it to the Router's prefix, as Group(\"/orgs/{%s}\"), and provide with that Router's Provide", d.verb(), td.f.Name, td.src.name, scope, td.src.name)
+		}
+		return refusalf("%s: the dependency %s reads path:%q, which the prefix of %s does not hold (it has %s): a Provider reads only the wildcards of its Router's prefix, because every route under the Router has them and no other does", d.verb(), td.f.Name, td.src.name, scope, "{"+strings.Join(params, "}, {")+"}")
+	}
+	return nil
 }
 
 func (d *providerDef) verb() string {
@@ -230,9 +252,9 @@ func readDeps(verb, noun string, dt, self reflect.Type, provider bool) ([]depFie
 		var sources, rules []string
 		for _, k := range keys {
 			switch {
-			case k == "path":
-				return nil, nil, refusalf("%s: the dependency %s has a path tag, which a %s cannot read: the path and the body are the Input's, decoded after the %s has run; a check that needs the resource the route loads belongs in the handler, which returns Forbidden", verb, f.Name, noun, noun)
-			case k == "header" || k == "cookie" || k == "query":
+			case k == "path" && !provider:
+				return nil, nil, refusalf("%s: the dependency %s has a path tag, which a policy cannot read: it decides from a type a Provider made (an Org read with path:\"org\" on a Router whose prefix has {org}), so ask for that type; the body is the Input's, decoded after the policy has run", verb, f.Name)
+			case k == "path" || k == "header" || k == "cookie" || k == "query":
 				sources = append(sources, k)
 			case isRuleTag(k):
 				rules = append(rules, k)
@@ -365,8 +387,9 @@ func copyOptValue[T any](dst, src unsafe.Pointer) { *(*Opt[T])(dst) = Some(*(*T)
 
 // provEntry is a Provider in force in a scope, and the depth of the scope that registered it.
 type provEntry struct {
-	def   *providerDef
-	depth int
+	def      *providerDef
+	depth    int
+	replaced bool // a Router's Provider that took the place of one of an enclosing scope
 }
 
 // provideOption is the RouteOption of a Provide: applied in order from the outermost scope
@@ -382,7 +405,7 @@ func provideOption(def *providerDef, err error) RouteOption {
 		switch {
 		case def.replace && i >= 0 && c.provs[i].depth != c.depth:
 			ps := append([]provEntry(nil), c.provs...)
-			ps[i] = provEntry{def: def, depth: c.depth}
+			ps[i] = provEntry{def: def, depth: c.depth, replaced: true}
 			c.provs = ps
 		case i >= 0 && c.provs[i].depth == c.depth:
 			c.refuse("%s: this scope already has a Provider of %s (at %s); a scope has one Provider for a type", def.verb(), typeLabel(def.t), c.provs[i].def.where)
@@ -413,6 +436,7 @@ func enterScope(c *routeConfig) { c.depth++ }
 // value fills.
 type provStep struct {
 	node   provNode
+	path   *textSection // the path fields of a Router's Provider, or nil
 	header *textSection // the header fields of the bundle, or nil
 	cookie *textSection // its cookie fields, or nil
 	query  *textSection // its query fields, or nil; only on a WebSocket or event stream route
@@ -502,6 +526,9 @@ func (c *compiler) planProviders(fields []providedField) ([]provStep, error) {
 				return nil, err
 			}
 		}
+	}
+	if err := c.checkProvideOrder(); err != nil {
+		return nil, err
 	}
 	polAt := len(order)
 	elemOf := optElem
@@ -662,6 +689,8 @@ func (c *compiler) depSections(verb, noun string, dt reflect.Type, text []textDe
 		}
 		var at **textSection
 		switch kind {
+		case secPath:
+			at = &st.path
 		case secHeader:
 			at = &st.header
 		case secQuery:
@@ -680,7 +709,21 @@ func (c *compiler) depSections(verb, noun string, dt reflect.Type, text []textDe
 			return err
 		}
 	}
-	for _, s := range []*textSection{st.header, st.cookie, st.query} {
+	if s := st.path; s != nil {
+		s.pathMap = make([]int, len(c.params))
+		for pi, name := range c.params {
+			s.pathMap[pi] = -1
+			if idx, ok := s.byName[name]; ok {
+				s.pathMap[pi] = idx
+			}
+		}
+		for _, key := range s.keys {
+			if !slices.Contains(c.params, key) {
+				return refusalf("%s: %s reads path:%q, which this route's pattern does not have", c.inName, verb, key)
+			}
+		}
+	}
+	for _, s := range []*textSection{st.path, st.header, st.cookie, st.query} {
 		if s == nil {
 			continue
 		}
@@ -720,6 +763,9 @@ func decodeProviderSections(f *provFrame, st *provStep, d unsafe.Pointer) bool {
 	rs := getState()
 	defer putState(rs)
 	head, slab := f.ex.Head(), f.ex.Slab()
+	if st.path != nil {
+		decodePath(st.path, f.ps, d, slab, &rs.errs)
+	}
 	if st.header != nil {
 		decodeHeaders(st.header, head, d, slab, &rs.errs)
 	}
@@ -801,7 +847,7 @@ func (p *provider[T, D]) run(f *provFrame, k int) {
 	// that d changed behind that pointer, and the race detector's build then passed the zero value.
 	var d D
 	dp := noescapeP(unsafe.Pointer(&d))
-	if (st.header != nil || st.cookie != nil || st.query != nil) && !decodeProviderSections(f, st, dp) {
+	if (st.path != nil || st.header != nil || st.cookie != nil || st.query != nil) && !decodeProviderSections(f, st, dp) {
 		return
 	}
 	var v T
@@ -859,4 +905,39 @@ func (f *provFrame) runAfter(st *provStep, slot unsafe.Pointer) {
 		name, _, _ := strings.Cut(cookie, "=")
 		f.ex.SetLateCookie(name, cookie, sent)
 	}
+}
+
+// checkProvideOrder refuses a route whose policy reads a type that a Router's Provide replaced
+// after the policy's Router was made (ADR 0102): the replacement would change who the policy lets
+// in, and a Router "can be closed further, never opened". The types a policy reads are its
+// dependencies and, through the Providers the route resolves, theirs. A Provide called before the
+// Require that gave the policy is the one way to give a policy a different value of a type.
+func (c *compiler) checkProvideOrder() error {
+	for _, p := range c.cfg.policies {
+		if p.seq == 0 {
+			continue
+		}
+		reach := map[reflect.Type]bool{}
+		var walk func(deps []depField)
+		walk = func(deps []depField) {
+			for _, d := range deps {
+				if d.req || d.cred != nil || d.t == nil || reach[d.t] {
+					continue
+				}
+				reach[d.t] = true
+				if pr := c.providerOf(d.t); pr != nil {
+					walk(pr.deps)
+				}
+			}
+		}
+		for _, leaf := range p.def.leaves() {
+			walk(leaf.deps)
+		}
+		for _, e := range c.cfg.provs {
+			if e.replaced && e.def.seq > p.seq && reach[e.def.t] {
+				return refusalf("%s reads %s, and a Provide at %s replaces it for this route after the policy's Router was made: that would change who the policy lets in, and a Router can be closed further, never opened; to give a policy a different %s, call Provide on the Router before Require", p.def.verb(), typeLabel(e.def.t), e.def.where, typeLabel(e.def.t))
+			}
+		}
+	}
+	return nil
 }

@@ -315,6 +315,33 @@ func TestAHandlerServesAStoredObjectWithRangesAndValidators(t *testing.T) {
 	}
 }
 
+func TestAHandlerServesAnUploadedPageOrSVGAsASandboxedDownloadAndAnImageInline(t *testing.T) {
+	for name, mk := range map[string]func(*testing.T) storage.Store{"local": newLocal, "memory": newMemory} {
+		t.Run(name, func(t *testing.T) {
+			s := mk(t)
+			ctx := context.Background()
+			s.Put(ctx, "up/page.html", strings.NewReader("<script>1</script>"), storage.PutOptions{Size: 18, ContentType: "text/html"})
+			s.Put(ctx, "up/logo.svg", strings.NewReader("<svg/>"), storage.PutOptions{Size: 6, ContentType: "image/svg+xml"})
+			s.Put(ctx, "up/blob", strings.NewReader("x"), storage.PutOptions{Size: 1})
+			s.Put(ctx, "up/a.png", strings.NewReader("png"), storage.PutOptions{Size: 3, ContentType: "image/png"})
+			s.Put(ctx, "up/a.pdf", strings.NewReader("pdf"), storage.PutOptions{Size: 3, ContentType: "application/pdf"})
+			srv := start(t, fileApp(s))
+			for _, key := range []string{"up/page.html", "up/logo.svg", "up/blob"} {
+				r := srv.Get("/files/" + key).Expect(200)
+				if !strings.HasPrefix(r.Get("content-disposition"), "attachment") || r.Get("content-security-policy") != "sandbox" || r.Get("x-content-type-options") != "nosniff" {
+					t.Fatalf("%s: %v", key, r.Header)
+				}
+			}
+			for _, key := range []string{"up/a.png", "up/a.pdf"} {
+				r := srv.Get("/files/" + key).Expect(200)
+				if r.Get("content-disposition") != "" || r.Get("content-security-policy") != "" || r.Get("x-content-type-options") != "nosniff" {
+					t.Fatalf("%s: %v", key, r.Header)
+				}
+			}
+		})
+	}
+}
+
 func TestAHandlerStreamsAnUploadStraightIntoTheStore(t *testing.T) {
 	s := newMemory(t)
 	srv := start(t, fileApp(s))
@@ -340,7 +367,7 @@ func TestAnUploadOverTheDisksMaxSizeIsA413FromTheStore(t *testing.T) {
 func TestALocalDiskServesAndTakesFilesThroughSignedURLsOfRoutesTheApplicationRegisters(t *testing.T) {
 	clk := bitetest.NewClock()
 	signer := testSigner()
-	app := bites.New(bites.Options{Clock: clk})
+	app := bites.New(bites.Options{Clock: clk, Hosts: []string{"test"}})
 	type getQ struct {
 		Key        string `path:"key"`
 		Attachment string `query:"attachment"`

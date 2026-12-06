@@ -1,14 +1,16 @@
 # Instances running the migrations at once
 
-**MigrateRun.tla models the instances of an application that start together and each call `pgmigrate.Run` on one database (an app calls it through `Pool.Migrate` of its `pg.Pool`, which only checks the pool's own error and then runs `Run`), under READ COMMITTED, so that none fails on another's work ([ADR 0098](../../docs/adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
+**MigrateRun.tla models the instances of an application that start together and each call `pgmigrate.Run` on one database (an app calls it through `Pool.Migrate` of its `pg.Pool`, which opens a connection of its own with no statement_timeout and runs `Run` on it), under READ COMMITTED, so that none fails on another's work ([ADR 0098](../../docs/adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
 Last verified against the code: ccbdc30 (2026-12-04)
 
-Sources: `modules/pgmigrate/pgmigrate.go` (Run, step, applied), `modules/pg/open.go` (Pool.Migrate)
+Sources: `modules/pgmigrate/pgmigrate.go` (Run, step, applied, upToDate, stepRetrying, outsideTransaction), `modules/pg/open.go` (Pool.Migrate)
 
 ## What it models
 
 One set of `Versions` versions and the instances calling `Run`. Each version is one transaction of `step`: `Begin` takes the advisory lock (`qLock`, which waits for the transaction that holds it), `Read` reads the highest version committed in `bites_migrations` (`qApplied`; all applied, the transaction commits and the run ends), `Apply` runs the next version's SQL and records it (`qRecord`), and `Commit` makes the record visible and releases the lock. The record is a row under the primary key `(set_name, version)`: an insert of a version another transaction has recorded uncommitted waits for it, and fails once that one commits, as the second `CREATE TABLE` of one name does.
+
+Changed 2026-12-06 (design review items A23, A24 and A26), not yet re-run: `Run` first reads `bites_migrations` in a transaction that takes no lock and returns when every set is applied (`upToDate`), a step sets `lock_timeout` after it holds the lock and is tried again up to 5 times when its statement cannot take a lock (`stepRetrying`), and a file marked `-- bites:no-transaction` runs on one connection under a session lock (`outsideTransaction`). The first returns only when every version is already committed, so it applies nothing and cannot fail on another's work; the other two keep the lock first, as `step` does. The model is read as unchanged until the checker is run; run it, then the mutation, and move the date above.
 
 The property is `NoRunFails`: an instance whose `Run` fails on what another instance did breaks it.
 

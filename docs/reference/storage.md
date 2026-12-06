@@ -177,7 +177,7 @@ One page of a listing, in the order of the keys as bytes. Every key in `Objects`
 func Serve(ctx context.Context, s Store, key string) (bites.File, error)
 ```
 
-The answer of a handler that serves the object at `key`: a `bites.File` with its size, modification time and ETag, so ranges, `If-None-Match`, `If-Modified-Since` and `HEAD` are answered by the core and a 304 or a HEAD reads nothing from the store. The body is opened only when one is sent, with the request's context. The content type and Cache-Control are the ones stored with the object; an object with no stored type (one put in a Local directory by hand) gets the type of the key's extension, or `application/octet-stream`. Set `ContentType` on the result to say another and `Attachment` to make the browser save the file. A key that holds no object is `ErrNotFound` (404) and a key that breaks the rules is `ErrInvalidKey` (400). The store is asked twice, by `Stat` now and by `Open` when the body is sent; an object replaced between them fails that one answer with `ErrChanged`.
+The answer of a handler that serves the object at `key`: a `bites.File` with its size, modification time and ETag, so ranges, `If-None-Match`, `If-Modified-Since` and `HEAD` are answered by the core and a 304 or a HEAD reads nothing from the store. The body is opened only when one is sent, with the request's context. The content type and Cache-Control are the ones stored with the object; an object with no stored type (one put in a Local directory by hand) gets the type of the key's extension, or `application/octet-stream`. Set `ContentType` on the result to say another. An object whose type is not an image other than SVG, a PDF, a video or an audio is a download: the result has `Attachment` set to the last element of the key and `Content-Security-Policy: sandbox`, so an uploaded HTML or SVG file cannot run a script on the application's origin, and every result has `X-Content-Type-Options: nosniff`. Set `Attachment` to another name to save under it, or to `""` to show the object (it stays sandboxed); delete `Content-Security-Policy` from `Header` only for objects that people you trust put. A key that holds no object is `ErrNotFound` (404) and a key that breaks the rules is `ErrInvalidKey` (400). The store is asked twice, by `Stat` now and by `Open` when the body is sent; an object replaced between them fails that one answer with `ErrChanged`.
 
 ### `storage.MaxMetadataSize`
 
@@ -379,7 +379,7 @@ type S3Options struct {
 }
 ```
 
-`Endpoint` is the address of the store with a scheme and a host and no path; empty is AWS in `Region` (`https://s3.<Region>.amazonaws.com`). Cloudflare R2 is `https://<account>.r2.cloudflarestorage.com` with `Region` `auto`; MinIO is its address with any region (`us-east-1`). `Region` is the region the requests are signed for, `Bucket` the bucket, addressed in the path (`<endpoint>/<bucket>/<key>`). `Credentials` gives the keys every request is signed with: `StaticCredentials` for a key read from the application's configuration, or a `CredentialsFunc` of the application's own for temporary ones. Nothing is looked up in the environment or from an instance role by the module. `MaxSize` is zero for `DefaultMaxSize`, at most 5 GiB. `HTTPClient` is an [`httpclient.Doer`](./httpclient.md#httpclientdoer), the one method `Do(*http.Request) (*http.Response, error)` that an `*http.Client` and the `httpclient` module's `*Client` (timeouts, retries of what is safe, a trace) both have, and which this module and `jwt` take from that module instead of each naming its own; it must not follow redirects, which would send the signature somewhere the store did not name. Nil is a client that keeps up to 32 idle connections to the store, waits 60 seconds for its answer and has no timeout of its own, since an object is streamed and the context is the bound; a client given has the same responsibility. `Clock` nil is the system clock.
+`Endpoint` is the address of the store with a scheme and a host and no path; empty is AWS in `Region` (`https://s3.<Region>.amazonaws.com`). Cloudflare R2 is `https://<account>.r2.cloudflarestorage.com` with `Region` `auto`; MinIO is its address with any region (`us-east-1`). `Region` is the region the requests are signed for, `Bucket` the bucket, addressed in the path (`<endpoint>/<bucket>/<key>`). `Credentials` gives the keys every request is signed with: `StaticCredentials` for a key read from the application's configuration, or a `CredentialsFunc` of the application's own for temporary ones. Nothing is looked up in the environment or from an instance role by the module. `MaxSize` is zero for `DefaultMaxSize`, at most 5 GiB. `HTTPClient` is an [`httpclient.Doer`](./httpclient.md#httpclientdoer), the one method `Do(*http.Request) (*http.Response, error)` that an `*http.Client` and the `httpclient` module's `*Client` (timeouts, retries of what is safe, a trace) both have, and which this module and `jwt` take from that module instead of each naming its own; it must not follow redirects, which would send the signature somewhere the store did not name. `NewS3` refuses an `*httpclient.Client` whose `Timeout` is zero while `MaxSize` is over 30 MiB and one whose `MaxResponseBody` is under `MaxSize` (10 MiB when zero), which would stop a large object: give S3 a client of its own. Every call but the two that begin and end a multipart upload is declared idempotent with `httpclient.Idempotent`, and a part held in memory has `GetBody`, so a client with `Retry` repeats them; a body streamed from the caller is sent once. Nil is a client that keeps up to 32 idle connections to the store, waits 60 seconds for its answer and has no timeout of its own, since an object is streamed and the context is the bound; a client given has the same responsibility. `Clock` nil is the system clock.
 
 ### `storage.S3`
 
@@ -422,3 +422,27 @@ func TestPresigner(t *testing.T, newStore func(t *testing.T) storage.Store)
 ```
 
 Runs the promises of a `storage.Presigner` that do not depend on the disk: the method and expiry of each URL, the default and the bounds of `Expires`, the size of an upload, a key the rules refuse. The store `newStore` returns must implement `storage.Presigner`.
+
+### `storage.Local.Put`, `storage.Local.Open`, `storage.Local.Stat`, `storage.Local.Delete`, `storage.Local.List`
+
+The methods of [`storage.Store`](#storagestore) on a folder of the file system, with the behaviour the Store documents: `Put`, `Open`, `Stat`, `Delete` and `List`, each on a key that is a path inside the folder and nothing outside it.
+
+### `storage.Local.PresignGet`, `storage.Local.PresignPut`
+
+The methods of [`storage.Presigner`](#storagepresigner) on a folder. `PresignGet` signs the URL, and `Attachment`, when given, is the name it is asked to carry, for the application's route to set `File.Attachment` from. `PresignPut` signs the URL with the size, which the application's route passes to `Put`, so a body of another length is `ErrSizeMismatch`.
+
+### `storage.Memory.Put`, `storage.Memory.Open`, `storage.Memory.Stat`, `storage.Memory.Delete`, `storage.Memory.List`, `storage.Memory.Copy`
+
+The methods of [`storage.Store`](#storagestore) and [`storage.Copy`](#storagecopy) on the memory disk, with the behaviour the Store documents.
+
+### `storage.Memory.PresignGet`, `storage.Memory.PresignPut`
+
+The methods of [`storage.Presigner`](#storagepresigner) on the memory disk. The URL is `memory://` and the key, with the query `method=GET` and `expires` (Unix seconds), and for a put `method=PUT`, `expires` and `size`; the headers say the type and length to send.
+
+### `storage.S3.Put`, `storage.S3.Open`, `storage.S3.Stat`, `storage.S3.Delete`, `storage.S3.List`, `storage.S3.Copy`
+
+The methods of [`storage.Store`](#storagestore) and [`storage.Copy`](#storagecopy) on an S3 bucket, with the behaviour the Store documents.
+
+### `storage.S3.PresignGet`, `storage.S3.PresignPut`
+
+The methods of [`storage.Presigner`](#storagepresigner) on an S3 bucket. `PresignGet` answers with the content type stored with the object, and with `Content-Disposition` when `Attachment` is given. `PresignPut` signs `Content-Type` (the type of the key's extension) and `Content-Length`, so the client must send both as `Signed.Header` says.

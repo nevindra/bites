@@ -84,7 +84,7 @@ Use `Client.Do` for a download, a stream, or a body you read yourself. It return
 
 `JSON` takes an `httpclient.Doer`, and so do the other modules that make a request. A `Doer` is the one method `Do(*http.Request) (*http.Response, error)`. `*httpclient.Client` and `*http.Client` both have it.
 
-The [`jwt`](../reference/jwt.md#jwtjwksoptions) module's `JWKSOptions.Client` and the [`storage`](../reference/storage.md#storages3options) module's `S3Options.HTTPClient` are `httpclient.Doer` too. One client, with its timeouts, its retries and the trace of the request, serves the key set, the object store and the call to a payment API. Each of those two modules requires this one for the type.
+The [`jwt`](../reference/jwt.md#jwtjwksoptions) module's `JWKSOptions.Client` and the [`storage`](../reference/storage.md#storages3options) module's `S3Options.HTTPClient` are `httpclient.Doer` too. One client, with its timeouts, retries and trace, serves the key set and a payment API. Give the object store a client of its own: it needs a longer `Timeout` and a larger `MaxResponseBody` than the 30 seconds and 10 MiB that suit an API, and `storage.NewS3` refuses a client that cannot carry its `MaxSize`. Each of those two modules requires this one for the type.
 
 ## Reading a failure
 
@@ -162,7 +162,15 @@ Every retry is a log line.
 - A retryable answer that was not retried, when retries are on, is an Info line with its `reason`.
 - Inside a handler the line goes through `bites.Logger(ctx)`, so it has the request's id and joins the access log. Elsewhere, give `Options.Log`.
 
-A call made inside a handler also sends the request's trace: a `traceparent` with a span of its own for each attempt, so the service called appears in the same trace. `NoTraceparent` turns that off for an API that should not see your trace id.
+A call made inside a handler also sends the request's trace: a `traceparent` that names the request's span as the parent of the service called, so it appears in the same trace under your request. `NoTraceparent` turns that off for an API that should not see your trace id.
+
+To record a client span for each attempt, give `Options.Observe` the function of the `otel` module. Its span is then the parent sent.
+
+```go
+client := httpclient.New(httpclient.Options{Observe: otelbites.HTTPClient(otelbites.Config{TracerProvider: tp})})
+```
+
+The span has the method, the host, the status and the attempt number, and never the path or the query.
 
 ## Testing code that calls another service
 

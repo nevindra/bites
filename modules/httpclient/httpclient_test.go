@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -894,7 +895,7 @@ func TestTheErrorNamesTheURLWithoutItsQueryOrItsCredentials(t *testing.T) {
 	}
 }
 
-func TestACallInsideATraceSendsATraceparentWithASpanOfItsOwnForEachAttempt(t *testing.T) {
+func TestACallInsideATraceSendsTheSpanOfTheRequestItIsMadeFromAsTheParentOnEveryAttempt(t *testing.T) {
 	t.Parallel()
 	var mu sync.Mutex
 	var got []string
@@ -925,17 +926,10 @@ func TestACallInsideATraceSendsATraceparentWithASpanOfItsOwnForEachAttempt(t *te
 	if len(got) != 2 {
 		t.Fatalf("%d requests", len(got))
 	}
-	re := regexp.MustCompile(`^00-4bf92f3577b34da6a3ce929d0e0e4736-([0-9a-f]{16})-01$`)
-	var spans []string
 	for _, g := range got {
-		m := re.FindStringSubmatch(g)
-		if m == nil {
-			t.Fatalf("traceparent %q is not the caller's trace with its flags", g)
+		if g != "00-4bf92f3577b34da6a3ce929d0e0e4736-0102030405060708-01" {
+			t.Fatalf("traceparent %q is not the caller's trace, its span and its flags", g)
 		}
-		spans = append(spans, m[1])
-	}
-	if spans[0] == spans[1] || spans[0] == "0102030405060708" || spans[1] == "0102030405060708" {
-		t.Errorf("spans %v: each attempt has a span of its own, not the caller's", spans)
 	}
 	if state[0] != "vendor=1" {
 		t.Errorf("tracestate = %q", state[0])
@@ -1306,5 +1300,71 @@ func TestAnErrorNoRetryCanFixIsNotRetried(t *testing.T) {
 		if e.Reason != httpclient.ReasonPermanent || e.Attempts != 0 || e.Sent {
 			t.Errorf("header value %q: Reason=%q Attempts=%d Sent=%v; want permanent before any attempt", v, e.Reason, e.Attempts, e.Sent)
 		}
+	}
+}
+
+func TestObserveIsCalledForEachAttemptAndTheTraceItReturnsIsTheOneSent(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = append(got, r.Header.Get("Traceparent"))
+		n := len(got)
+		mu.Unlock()
+		if n == 1 {
+			w.WriteHeader(503)
+			return
+		}
+		w.WriteHeader(200)
+	}))
+	t.Cleanup(srv.Close)
+	tr, _ := bites.ParseTraceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	ctx := bites.ContextWithTrace(context.Background(), tr)
+	var attempts []int
+	var statuses []int
+	c := httpclient.New(httpclient.Options{
+		Retry: quick(2),
+		Observe: func(ctx context.Context, req *http.Request, attempt int) (context.Context, func(*http.Response, error)) {
+			attempts = append(attempts, attempt)
+			own := tr
+			own.Span = bites.SpanID{byte(attempt), 2, 3, 4, 5, 6, 7, 8}
+			return bites.ContextWithTrace(ctx, own), func(resp *http.Response, err error) {
+				if err != nil {
+					t.Errorf("attempt %d failed: %v", attempt, err)
+					return
+				}
+				statuses = append(statuses, resp.StatusCode)
+			}
+		},
+	})
+	resp, err := c.Do(newReq(t, ctx, "GET", srv.URL, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if !slices.Equal(attempts, []int{1, 2}) || !slices.Equal(statuses, []int{503, 200}) {
+		t.Errorf("attempts %v statuses %v", attempts, statuses)
+	}
+	want := []string{"00-4bf92f3577b34da6a3ce929d0e0e4736-0102030405060708-01", "00-4bf92f3577b34da6a3ce929d0e0e4736-0202030405060708-01"}
+	if !slices.Equal(got, want) {
+		t.Errorf("traceparents %q, want %q", got, want)
+	}
+}
+
+func TestObserveIsToldOfAnAttemptThatFailedAndNoTraceparentStillSendsNone(t *testing.T) {
+	t.Parallel()
+	var failed error
+	var asked atomic.Int32
+	c := httpclient.New(httpclient.Options{
+		NoTraceparent: true,
+		Observe: func(ctx context.Context, req *http.Request, attempt int) (context.Context, func(*http.Response, error)) {
+			asked.Add(1)
+			return ctx, func(_ *http.Response, err error) { failed = err }
+		},
+	})
+	_, err := c.Do(newReq(t, context.Background(), "GET", "http://"+closedAddr(t)+"/", nil))
+	if err == nil || failed == nil || asked.Load() != 1 {
+		t.Errorf("err %v, observed failure %v, asked %d times", err, failed, asked.Load())
 	}
 }

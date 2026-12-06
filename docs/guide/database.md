@@ -40,6 +40,9 @@ The zero `pg.Options` sets these timeouts. A setting in the URL is kept.
 | Connect | **5 s** |
 | Statement | **30 s** |
 | Idle in transaction | **60 s** |
+| Wait for a free connection | **5 s**, then a 503 (`pg.ErrBusy`) |
+
+The pool has **10** connections. Set `MaxConns` to the share of Postgres's `max_connections` that this app and each of its replicas may use.
 
 `pg.Open` connects to nothing and returns no error. The pool's `Check`, which the app runs after the migrations, connects. It refuses the start when:
 
@@ -48,6 +51,19 @@ The zero `pg.Options` sets these timeouts. A setting in the URL is kept.
 - a declared statement does not fit the schema. One error lists each, with its line.
 
 `/readyz` is 503 until that check has passed. Two mistakes panic at `pg.Open`, naming its line: a negative `MaxConns` and a nil Observer in `Options.Observers`.
+
+### Behind a connection pooler
+
+The pool sends `statement_timeout` and `idle_in_transaction_session_timeout` as startup parameters on every connection. PgBouncer refuses a startup parameter it does not know, so the first `Check` fails with `unsupported startup parameter`, and the error says what to change.
+
+- List both in the pooler: `ignore_startup_parameters = statement_timeout,idle_in_transaction_session_timeout`.
+- Set the timeouts on the role instead: `ALTER ROLE app SET statement_timeout = '30s'`.
+- In transaction pooling mode, append `?default_query_exec_mode=exec` to the URL: pgx's default caches prepared statements per connection, which a pooler older than PgBouncer 1.21 does not keep.
+- Run the migrations on the database's own address (`pgmigrate.Run` in a job), not the pooler's: a migration takes an advisory lock that belongs to one session.
+
+These settings come from the poolers' documentation and pgx's, not from a run against PgBouncer here.
+
+**Raw SQL.** `pg.DB` also has `Exec`, `Query` and `QueryRow`, which take SQL at the call. They are for modules, migration tools and test fixtures. A handler declares its statement, as below: a statement written at the call is not checked at start, is not read into a struct by name, and its 23505 is a 500 and not a 409.
 
 ## Declaring a statement
 
@@ -321,7 +337,7 @@ The answer is `{"items": [...], "next": "..."}`. The client sends `next` back as
 - Pass the struct the request decoded. A `pg.FeedQuery{}` built by hand has no limit, and `Fetch` refuses it.
 - A cursor a client changed is a 400.
 
-`pgtest.Check` fails a Feed no index serves, with the line and the `CREATE INDEX` to add. The generated `check` command lists it before a deploy. The app still starts without it.
+`pgtest.Check` fails a Feed no index serves, with the line and the `CREATE INDEX CONCURRENTLY IF NOT EXISTS` to add in a [file that runs outside a transaction](./migrations.md#without-a-transaction). The generated `check` command lists it before a deploy. The app still starts without it.
 
 ```text
 orders the rows of orders by (created_at, id) descending, and no index of orders holds those columns in that order ...
@@ -591,7 +607,7 @@ Give each test a pool on a schema of its own and a transaction of its own, and c
 
 ```go
 func newPool(t *testing.T) *pg.Pool {
-	pool := pgtest.Open(t) // a fresh schema of BITES_PG_URL, dropped when the test ends; skipped, saying so, without it
+	pool := pgtest.Open(t) // a fresh schema of BITES_PG_URL, dropped when the test ends; skipped, saying so, without it (a failure when `CI` is set)
 	pgtest.Migrate(t, pool, migrations)
 	return pool
 }
@@ -608,7 +624,7 @@ func TestATakenEmailIsA409(t *testing.T) {
 ```
 
 - `pgtest.Check` fails with every declaration that does not fit, each with its line, so a misspelled column fails `go test` before it reaches a deploy. It is the check the pool runs at the start of the app.
-- `pgtest.Open` has no tables until `pgtest.Migrate` applies the sets your app gives `Manage`.
+- `pgtest.Open` has no tables until `pgtest.Migrate` applies the sets your app gives `Manage`. Its `search_path` is its schema alone, so a table you forgot to migrate is an error and not a table another run left in `public`.
 - Tests that each `pgtest.Begin` run in parallel on one database and keep nothing. A `pg.Tx` in the code under test is a savepoint.
 - A statement that fails outside a `pg.Tx` aborts the test's transaction. A test that goes on after an expected failure runs it in `pg.Tx`.
 

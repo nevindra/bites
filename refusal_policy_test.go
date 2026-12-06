@@ -144,7 +144,11 @@ func TestEveryMistakeInAPolicyOrAProviderIsRefusedAtRegistrationWithTheMessageWr
 		{"a Provider with an unexported dependency", func(a *bites.App) { here(); a.Provide(hiddenDep) },
 			"app: Provide[PA]: the dependency b is unexported, so nothing can fill it", false},
 		{"a Provider that asks for a path value", func(a *bites.App) { here(); a.Provide(pathDep) },
-			"app: Provide[PA]: the dependency ID has a path tag, which a Provider cannot read: the path and the body are the Input's, decoded after the Provider has run; a check that needs the resource the route loads belongs in the handler, which returns Forbidden", false},
+			"app: Provide[PA]: the dependency ID reads path:\"id\", but the app has no wildcard in its prefix: add it to the Router's prefix, as Group(\"/orgs/{id}\"), and provide with that Router's Provide", false},
+		{"a Router's Provider that reads a path value its prefix does not hold", func(a *bites.App) { here(); a.Public().Group("/orgs/{org}").Provide(pathDep) },
+			"group \"/orgs/{org}\": Provide[PA]: the dependency ID reads path:\"id\", which the prefix of group \"/orgs/{org}\" does not hold (it has {org}): a Provider reads only the wildcards of its Router's prefix, because every route under the Router has them and no other does", false},
+		{"a Router with no wildcard in its prefix whose Provider reads a path value", func(a *bites.App) { here(); a.Public().Group("/g").Provide(pathDep) },
+			"group \"/g\": Provide[PA]: the dependency ID reads path:\"id\", but group \"/g\" has no wildcard in its prefix: add it to the Router's prefix, as Group(\"/orgs/{id}\"), and provide with that Router's Provide", false},
 		{"a Provider that asks for a section of an earlier version", func(a *bites.App) { here(); a.Provide(sectionDep) },
 			"app: Provide[PA]: the dependency Header is a section, which a Provider no longer takes: give each value its own field with a header tag, as `header:\"X-Token\"`", false},
 		{"a Provider that asks for a value with a tag it does not read", func(a *bites.App) { here(); a.Provide(jsonTagDep) },
@@ -200,6 +204,11 @@ func TestEveryMistakeInAPolicyOrAProviderIsRefusedAtRegistrationWithTheMessageWr
 			`APIKey: the header "X Key" is not an HTTP header name: write a name such as X-API-Key`, false},
 		{"APIKey reading Authorization is refused at construction", func(*bites.App) { here(); bites.APIKey("authorization", bites.NewSecret("k")) },
 			"APIKey: the header is authorization, whose value is not a bare key: use bites.BearerToken for a token in Authorization, or a header of the key's own (X-API-Key)", false},
+		{"APIKey with an empty second key is refused at construction", func(*bites.App) {
+			here()
+			bites.APIKey("X-API-Key", bites.NewSecret("k"), bites.Secret{})
+		},
+			"APIKey: the key (the 2 of those given) is empty, which would be a key anyone can send (an unset setting): give the Secret the application keeps outside its source", false},
 		{"BearerToken with an empty token is refused at construction", func(*bites.App) { here(); bites.BearerToken(bites.Secret{}) },
 			"BearerToken: the token is empty, which would be a token anyone can send (an unset setting): give the Secret the application keeps outside its source", false},
 		{"SignedURL with a nil Signer is refused at construction", func(*bites.App) { here(); bites.SignedURL(nil) },
@@ -238,10 +247,26 @@ func TestEveryMistakeInAPolicyOrAProviderIsRefusedAtRegistrationWithTheMessageWr
 			"NewSealer: key 2 is the same key as key 1", false},
 		{"NewSealer of a type that cannot be encoded as JSON is refused at construction", func(*bites.App) { here(); bites.NewSealer[chan int]("token", keyOf(1)) },
 			"NewSealer: chan int cannot be encoded as JSON: a sealed value is the JSON of its type, so give a type of exported fields, as a Session's", false},
+		{"a Router's Provide that replaces what its own policy reads is refused", func(a *bites.App) {
+			a.Provide(provA)
+			r := a.Require(atFirst(bites.Authenticated[PA]()))
+			at(r).Provide(provA)
+			atThird(r).Get("/x", ok[Empty])
+		}, "GET /x: Policy (at refusal_policy_test.go:%[2]d) reads PA, and a Provide at refusal_policy_test.go:%[1]d replaces it for this route after the policy's Router was made: that would change who the policy lets in, and a Router can be closed further, never opened; to give a policy a different PA, call Provide on the Router before Require\n\tregistered at refusal_policy_test.go:%[3]d", true},
+		{"a Provide on a Router under a policy that replaces what the policy reads is refused", func(a *bites.App) {
+			a.Provide(provA)
+			g := a.Require(atFirst(bites.Authenticated[PA]())).Group("/g")
+			at(g).Provide(provA)
+			atThird(g).Get("/x", ok[Empty])
+		}, "GET /g/x: Policy (at refusal_policy_test.go:%[2]d) reads PA, and a Provide at refusal_policy_test.go:%[1]d replaces it for this route after the policy's Router was made: that would change who the policy lets in, and a Router can be closed further, never opened; to give a policy a different PA, call Provide on the Router before Require\n\tregistered at refusal_policy_test.go:%[3]d", true},
 		{"a query field that reads the signature parameter of a route behind SignedURL is refused", func(a *bites.App) {
 			here()
 			a.Require(bites.SignedURL(bites.NewSigner(keyOf(1)))).Get("/x", ok[signedClash])
 		}, `GET /x: signedClash: the route is behind SignedURL, whose URL carries a query parameter "signature" of its own, and a query field or a Provider also reads "signature": rename that parameter, since the two would be one`, false},
+		{"a route behind SignedURL on an app with no Options.Hosts is refused", func(a *bites.App) {
+			here()
+			a.Require(bites.SignedURL(bites.NewSigner(keyOf(1)))).Get("/x", ok[Empty])
+		}, `GET /x: the route is behind SignedURL, whose links are given to people as absolute URLs, and Options.Hosts is nil, so Request.PublicHost and PublicURL answer the Host the client sent, which an attacker can choose: set Options.Hosts to the hosts the app answers on`, false},
 		{"two SignedURL policies of different Signers on one route are refused", func(a *bites.App) {
 			r := a.Require(bites.SignedURL(bites.NewSigner(keyOf(1))), bites.SignedURL(bites.NewSigner(keyOf(2))))
 			here()
@@ -252,7 +277,7 @@ func TestEveryMistakeInAPolicyOrAProviderIsRefusedAtRegistrationWithTheMessageWr
 		{"Authenticated of a type no Provider covers is refused, naming the policy", func(a *bites.App) { here(); a.Require(bites.Authenticated[PA]()).Get("/x", ok[Empty]) },
 			"GET /x: Policy (at refusal_policy_test.go:%[1]d) needs PA, and no Provider of PA covers this route; provide it with app.Provide, or, if it is a bundle of dependencies, write it as an unnamed struct in the parameter of the function (an unnamed struct is a bundle, a named type is one dependency)\n\tregistered at refusal_policy_test.go:%[1]d", true},
 		{"a path value in a policy's dependencies is refused", func(a *bites.App) { here(); a.Require(bites.Allow(pathPolicy)).Get("/x/{id}", ok[Empty]) },
-			"Allow: the dependency ID has a path tag, which a policy cannot read: the path and the body are the Input's, decoded after the policy has run; a check that needs the resource the route loads belongs in the handler, which returns Forbidden", false},
+			"Allow: the dependency ID has a path tag, which a policy cannot read: it decides from a type a Provider made (an Org read with path:\"org\" on a Router whose prefix has {org}), so ask for that type; the body is the Input's, decoded after the policy has run", false},
 		{"a Body section in a policy's dependencies is refused", func(a *bites.App) { here(); a.Require(bites.Allow(bodyPolicy)).Post("/x", ok[Empty]) },
 			"Allow: the dependency Body is a section a policy cannot read: the path and the body are the Input's, so ask for the value in the Input; a policy reads values from the headers, the cookies or (on a route a browser opens without headers) the query by their own tags", false},
 		{"a Form section in a policy's dependencies is refused", func(a *bites.App) { here(); a.Require(bites.Allow(formPolicy)).Post("/x", ok[Empty]) },

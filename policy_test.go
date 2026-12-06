@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -275,6 +277,38 @@ func TestATestSwapsWhoThePolicySeesByOverridingTheProviderNotThePolicy(t *testin
 	}
 }
 
+func TestAProvideOfATypeThePolicyDoesNotReadIsAllowedAfterTheRouterHoldingThePolicy(t *testing.T) {
+	app := newQuietApp()
+	app.Provide(polBearer(nil))
+	admin := app.Require(bites.Allow(isAdmin)).Group("/admin")
+	admin.Provide(func(context.Context, struct{}) (polTenant, error) { return polTenant{Name: "t"}, nil })
+	admin.Get("/stats", polPlain)
+	srv := bitetest.New(t, app)
+	if r := polGet(srv, "/admin/stats", "ada"); r.Status != 200 {
+		t.Fatalf("an admin on a route whose Router provides a tenant: %d %s", r.Status, r.Text())
+	}
+	if r := polGet(srv, "/admin/stats", "bob"); r.Status != 403 {
+		t.Fatalf("a user who is no admin: %d, want 403", r.Status)
+	}
+}
+
+func TestAProvideOfWhatThePolicyReadsAfterItsRouterWasMadeIsRefusedAtCheckNamingThePolicyAndTheProvide(t *testing.T) {
+	app := newQuietApp()
+	app.Provide(polBearer(nil))
+	admin := app.Require(bites.Allow(isAdmin)).Group("/admin")
+	admin.Provide(func(context.Context, struct{}) (polUser, error) { return polUser{ID: "fake", Admin: true}, nil })
+	admin.Get("/stats", polPlain)
+	err := app.Check()
+	if err == nil {
+		t.Fatal("Check allowed a Provide that opens a route the policy closed")
+	}
+	for _, want := range []string{"Policy (at policy_test.go:", "reads polUser", "a Provide at policy_test.go:", "call Provide on the Router before Require"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not say %q:\n%v", want, err)
+		}
+	}
+}
+
 func TestTheResourceLevelCheckIsTheHandlersForbiddenAfterThePolicyHasLetASignedInUserThrough(t *testing.T) {
 	owners := map[int]string{1: "ada", 2: "bob"}
 	app := newQuietApp()
@@ -475,4 +509,209 @@ func seventeen() []bites.Policy {
 		ps[i] = bites.Allow(allowAll)
 	}
 	return ps
+}
+
+// The scenarios of ADR 0102 and ADR 0023 for an object in the path: a Group prefix with a wildcard,
+// a Provider of the Router that reads it, and a policy that decides through the type it made.
+
+type orgT struct{ Name string }
+
+// orgOf is the Provider of an Org from the prefix's {org}: "ghost" is not an organisation.
+func orgOf(calls *atomic.Int64) func(context.Context, struct {
+	Name string `path:"org"`
+}) (orgT, error) {
+	return func(_ context.Context, d struct {
+		Name string `path:"org"`
+	}) (orgT, error) {
+		if calls != nil {
+			calls.Add(1)
+		}
+		if d.Name == "ghost" {
+			return orgT{}, bites.NotFound("no such organisation")
+		}
+		return orgT{Name: d.Name}, nil
+	}
+}
+
+// orgMemberOnly allows ada, who belongs to acme and to nobody else, and bob, who belongs to globex.
+func orgMemberOnly(_ context.Context, d struct {
+	User polUser
+	Org  orgT
+}) error {
+	if (d.User.ID == "ada" && d.Org.Name == "acme") || (d.User.ID == "bob" && d.Org.Name == "globex") {
+		return nil
+	}
+	return bites.Forbidden("you are not a member of %s", d.Org.Name)
+}
+
+type orgProject struct {
+	Org orgT
+	ID  int `path:"id"`
+}
+
+func orgApp(t *testing.T, calls *atomic.Int64, ran *atomic.Int64) *bitetest.Client {
+	t.Helper()
+	app := newQuietApp()
+	app.Provide(polBearer(nil))
+	org := app.Require(bites.Authenticated[polUser]()).Group("/orgs/{org}")
+	org.Provide(orgOf(calls))
+	member := org.Require(bites.Allow(orgMemberOnly))
+	member.Get("/projects/{id}", func(_ context.Context, in orgProject) (string, error) {
+		ran.Add(1)
+		return in.Org.Name + "/" + strconv.Itoa(in.ID), nil
+	})
+	member.Get("/name", func(_ context.Context, in struct {
+		Org  orgT
+		Name string `path:"org"`
+	}) (string, error) {
+		ran.Add(1)
+		return in.Org.Name + " " + in.Name, nil
+	})
+	member.Group("/teams/{team}").Get("/{id}", func(_ context.Context, in struct {
+		Org  orgT
+		Team string `path:"team"`
+		ID   int    `path:"id"`
+	}) (string, error) {
+		return in.Org.Name + "/" + in.Team + "/" + strconv.Itoa(in.ID), nil
+	})
+	return bitetest.New(t, app)
+}
+
+func TestAPolicyDecidesAboutTheOrgInThePathThroughTheTypeTheRoutersProviderMade(t *testing.T) {
+	var ran atomic.Int64
+	srv := orgApp(t, nil, &ran)
+	if r := polGet(srv, "/orgs/acme/projects/7", "ada"); r.Status != 200 || r.Text() != `"acme/7"` {
+		t.Fatalf("a member: %d %s", r.Status, r.Text())
+	}
+	r := polGet(srv, "/orgs/globex/projects/7", "ada")
+	wantProblem(t, r, 403, `{"title":"Forbidden","status":403,"detail":"you are not a member of globex"}`)
+	if got := ran.Load(); got != 1 {
+		t.Fatalf("the handler ran %d times, want only the member's", got)
+	}
+}
+
+func TestAnOrgTheProviderRefusesIsItsAnswerForEveryRouteUnderThePrefix(t *testing.T) {
+	var ran atomic.Int64
+	srv := orgApp(t, nil, &ran)
+	for _, target := range []string{"/orgs/ghost/projects/1", "/orgs/ghost/name", "/orgs/ghost/teams/a/1"} {
+		wantProblem(t, polGet(srv, target, "ada"), 404, `{"title":"Not Found","status":404,"detail":"no such organisation"}`)
+	}
+	if ran.Load() != 0 {
+		t.Fatalf("a handler ran for an org that does not exist")
+	}
+}
+
+func TestACallerWithNoCredentialIsThe401BeforeTheOrgIsLoaded(t *testing.T) {
+	var loaded, ran atomic.Int64
+	srv := orgApp(t, &loaded, &ran)
+	if r := polGet(srv, "/orgs/acme/projects/7", ""); r.Status != 401 {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+	if loaded.Load() != 0 || ran.Load() != 0 {
+		t.Fatalf("the org was loaded %d times and the handler ran %d times for a caller who is not signed in", loaded.Load(), ran.Load())
+	}
+}
+
+func TestAnInputMayDeclareAWildcardOfThePrefixAndGetsTheSameValueTheProviderRead(t *testing.T) {
+	var loaded, ran atomic.Int64
+	srv := orgApp(t, &loaded, &ran)
+	if r := polGet(srv, "/orgs/acme/name", "ada"); r.Status != 200 || r.Text() != `"acme acme"` {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+	if got := loaded.Load(); got != 1 {
+		t.Fatalf("the Provider of Org ran %d times for one request, want once", got)
+	}
+}
+
+func TestAWildcardOfAnInnerGroupAddsToThoseOfTheOuterOne(t *testing.T) {
+	var ran atomic.Int64
+	srv := orgApp(t, nil, &ran)
+	if r := polGet(srv, "/orgs/acme/teams/blue/3", "ada"); r.Status != 200 || r.Text() != `"acme/blue/3"` {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+	wantProblem(t, polGet(srv, "/orgs/globex/teams/blue/3", "ada"), 403, `{"title":"Forbidden","status":403,"detail":"you are not a member of globex"}`)
+}
+
+func TestAProvidersPathValueThatDoesNotDecodeIsA400NamingThePathField(t *testing.T) {
+	app := newQuietApp()
+	r := app.Public().Group("/orgs/{org}")
+	r.Provide(func(_ context.Context, d struct {
+		N int `path:"org"`
+	}) (orgT, error) {
+		return orgT{Name: strconv.Itoa(d.N)}, nil
+	})
+	r.Get("/x", func(_ context.Context, in struct{ Org orgT }) (string, error) { return in.Org.Name, nil })
+	srv := bitetest.New(t, app)
+	if got := srv.Get("/orgs/12/x").Expect(200).Text(); got != `"12"` {
+		t.Fatalf("%q", got)
+	}
+	srv.Get("/orgs/acme/x").ExpectInvalid("path.org")
+}
+
+func TestTheAPIDocumentListsTheWildcardsOfTheGroupPrefixOnEveryRouteUnderIt(t *testing.T) {
+	app := newQuietApp()
+	app.Provide(polBearer(nil))
+	org := app.Require(bites.Authenticated[polUser]()).Group("/orgs/{org}")
+	org.Provide(orgOf(nil))
+	org.Get("/a", func(context.Context, struct{ Org orgT }) (string, error) { return "a", nil })
+	org.Get("/b/{id}", func(_ context.Context, in struct {
+		ID int `path:"id"`
+	}) (string, error) {
+		return "b", nil
+	})
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+	doc, err := app.OpenAPIDocument()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var d struct {
+		Paths map[string]map[string]struct {
+			Parameters []struct {
+				Name     string
+				In       string
+				Required bool
+			}
+		}
+	}
+	if err := json.Unmarshal(doc, &d); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string][]string{"/orgs/{org}/a": {"org"}, "/orgs/{org}/b/{id}": {"id", "org"}} {
+		var got []string
+		for _, p := range d.Paths[path]["get"].Parameters {
+			if p.In != "path" || !p.Required {
+				t.Errorf("%s: parameter %+v is not a required path parameter", path, p)
+			}
+			got = append(got, p.Name)
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: path parameters %v, want %v", path, got, want)
+		}
+	}
+}
+
+type orgURLIn struct {
+	Org string `path:"org"`
+}
+
+func TestARouteURLNeedsTheGroupWildcardsInItsInputAndSaysSoWhenTheyAreNotThere(t *testing.T) {
+	app := newQuietApp()
+	r := app.Public().Group("/orgs/{org}")
+	with := r.Get("/with", func(context.Context, orgURLIn) (string, error) { return "x", nil })
+	without := r.Get("/without", func(context.Context, struct{}) (string, error) { return "x", nil })
+	if err := app.Check(); err != nil {
+		t.Fatal(err)
+	}
+	if u := with.URL(orgURLIn{Org: "acme"}); u != "/orgs/acme/with" {
+		t.Fatalf("%q", u)
+	}
+	var le *bites.LinkError
+	func() {
+		defer func() { le, _ = recover().(*bites.LinkError) }()
+		without.URL(struct{}{})
+	}()
+	if le == nil || !strings.Contains(le.Reason, "declare it with a path tag") {
+		t.Fatalf("%v", le)
+	}
 }

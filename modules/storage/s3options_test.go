@@ -8,10 +8,13 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/modules/httpclient"
 	"github.com/nevindra/bites/modules/storage"
 )
 
@@ -172,6 +175,56 @@ type countingDoer struct {
 }
 
 func (d *countingDoer) Do(r *http.Request) (*http.Response, error) { d.n++; return d.c.Do(r) }
+
+func TestNewS3RefusesAnHTTPClientWhoseTimeoutOrResponseCapCannotCarryMaxSize(t *testing.T) {
+	for name, c := range map[string]struct {
+		hc   *httpclient.Client
+		max  int64
+		want string
+	}{
+		"the default timeout":         {httpclient.New(httpclient.Options{MaxResponseBody: 2 << 30}), 0, "Timeout"},
+		"a cap under MaxSize":         {httpclient.New(httpclient.Options{Timeout: time.Hour, MaxResponseBody: 1 << 20}), 0, "MaxResponseBody"},
+		"the default cap under 1 GiB": {httpclient.New(httpclient.Options{Timeout: time.Hour}), 0, "MaxResponseBody"},
+	} {
+		func() {
+			defer func() {
+				p, _ := recover().(string)
+				if !strings.HasPrefix(p, "storage.NewS3: ") || !strings.Contains(p, c.want) || !strings.Contains(p, "registered at s3options_test.go:") {
+					t.Errorf("%s: panic %q", name, p)
+				}
+			}()
+			storage.NewS3(storage.S3Options{Region: "us-east-1", Bucket: "b", Credentials: storage.StaticCredentials("a", "b", ""), HTTPClient: c.hc, MaxSize: c.max})
+		}()
+	}
+	// A client that carries the largest object is accepted, and so is a small MaxSize with the defaults.
+	storage.NewS3(storage.S3Options{Region: "us-east-1", Bucket: "b", Credentials: storage.StaticCredentials("a", "b", ""), HTTPClient: httpclient.New(httpclient.Options{Timeout: time.Hour, MaxResponseBody: 2 << 30})})
+	storage.NewS3(storage.S3Options{Region: "us-east-1", Bucket: "b", Credentials: storage.StaticCredentials("a", "b", ""), HTTPClient: httpclient.New(httpclient.Options{}), MaxSize: 5 << 20})
+}
+
+func TestAnS3ClientWithRetriesRepeatsAReadThatAnsweredAnUnavailableStatus(t *testing.T) {
+	var gets atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "GET":
+			if gets.Add(1) == 1 {
+				w.WriteHeader(503)
+				return
+			}
+			w.Write([]byte("hello"))
+		}
+	}))
+	defer srv.Close()
+	hc := httpclient.New(httpclient.Options{Timeout: time.Hour, MaxResponseBody: 2 << 30, Retry: httpclient.Retry{MaxAttempts: 2, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond}})
+	s := storage.NewS3(storage.S3Options{Endpoint: srv.URL, Region: "us-east-1", Bucket: "b", Credentials: storage.StaticCredentials("a", "b", ""), HTTPClient: hc})
+	rc, err := s.Open(context.Background(), "k")
+	if err != nil {
+		t.Fatalf("Open after a 503 returned %v, want the GET repeated", err)
+	}
+	rc.Close()
+	if gets.Load() < 2 {
+		t.Fatalf("%d GETs, want the 503 repeated", gets.Load())
+	}
+}
 
 func TestStaticCredentialsWithAnEmptyKeyPanicsNamingTheLine(t *testing.T) {
 	defer func() {

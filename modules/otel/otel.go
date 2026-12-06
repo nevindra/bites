@@ -13,6 +13,9 @@
 // HTTP attributes of the OpenTelemetry semantic conventions (method, route, status, sizes),
 // records a 5xx and a panic as an error and an abandoned request as an event, and ends the span.
 //
+// HTTPClient is the other half: the function to give httpclient.Options.Observe, which records a
+// client span for each attempt of an outgoing call and sends its ids as the traceparent.
+//
 // The package is named otelbites and lives in modules/otel, so an application that sets up the SDK
 // imports go.opentelemetry.io/otel under its own name and this one under its own, with no alias
 // (ADR 0063).
@@ -25,6 +28,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 
 	"github.com/nevindra/bites"
@@ -90,6 +94,8 @@ const (
 	keyScheme         = "url.scheme"
 	keyClient         = "client.address"
 	keyServer         = "server.address"
+	keyServerPort     = "server.port"
+	keyResend         = "http.request.resend_count"
 	keyUserAgent      = "user_agent.original"
 	keyErrorType      = "error.type"
 	keyDBStatus       = "db.response.status_code"
@@ -253,4 +259,79 @@ func recordError(span trace.Span, err error, attrs []attribute.KeyValue) []attri
 	span.RecordError(err)
 	span.SetStatus(codes.Error, err.Error())
 	return attrs
+}
+
+// HTTPClient returns the function to give httpclient.Options.Observe: it records a client span for
+// each attempt of an outgoing call, a child of the span in the context of the call (the request's
+// server span inside a handler, a new trace outside one), and puts that span in the context it
+// returns, so the httpclient sends it as the traceparent and the service called takes it as its
+// parent. A call that is retried is one span for each attempt, each with its number.
+//
+//	client := httpclient.New(httpclient.Options{Observe: otelbites.HTTPClient(otelbites.Config{TracerProvider: tp})})
+//
+// The span is named after the method ("GET"), since the client knows no route template, and its
+// kind is client. It has http.request.method (an unknown method as "_OTHER" with
+// http.request.method_original), server.address, server.port, url.scheme, and
+// http.request.resend_count (the attempt's number less one) from the second attempt. It never
+// records the path, the query or a credential of the URL, which may hold an identifier or a
+// secret. Once the response headers arrive it records http.response.status_code and sets the span's
+// status to an error for a 4xx or 5xx; an attempt that failed records the error's type
+// (error.type) and the error, never the URL. The span ends at that point, not when the body has
+// been read. Config.Skip is not used here; Config.TracerProvider is, and with the no-op provider
+// no span is recorded and the trace of the call is left as it was.
+func HTTPClient(cfg Config) func(ctx context.Context, req *http.Request, attempt int) (context.Context, func(resp *http.Response, err error)) {
+	tp := cfg.TracerProvider
+	if tp == nil {
+		tp = gotel.GetTracerProvider()
+	}
+	tracer := tp.Tracer(ScopeName)
+	return func(ctx context.Context, req *http.Request, attempt int) (context.Context, func(*http.Response, error)) {
+		method := req.Method
+		if method == "" {
+			method = "GET"
+		}
+		attrs := make([]attribute.KeyValue, 0, 7)
+		if knownMethod(method) {
+			attrs = append(attrs, attribute.String(keyMethod, method))
+		} else {
+			attrs = append(attrs, attribute.String(keyMethod, "_OTHER"), attribute.String(keyMethodOriginal, method))
+			method = "HTTP"
+		}
+		if u := req.URL; u != nil {
+			attrs = append(attrs, attribute.String(keyScheme, u.Scheme), attribute.String(keyServer, u.Hostname()))
+			if p := u.Port(); p != "" {
+				if n, err := strconv.Atoi(p); err == nil {
+					attrs = append(attrs, attribute.Int(keyServerPort, n))
+				}
+			}
+		}
+		if attempt > 1 {
+			attrs = append(attrs, attribute.Int(keyResend, attempt-1))
+		}
+		parent := trace.SpanContextFromContext(ctx)
+		ctx, span := tracer.Start(ctx, method, trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attrs...))
+		sc := span.SpanContext()
+		if !sc.IsValid() || sc.SpanID() == parent.SpanID() {
+			// A no-op provider gives back the parent's context as the span's: there is no span of
+			// its own to name, so the call keeps the trace it had.
+			span.End()
+			return ctx, func(*http.Response, error) {}
+		}
+		// A span a sampler dropped has ids and no recording: the trace goes on, unsampled.
+		ctx = bites.ContextWithTrace(ctx, bites.Trace{ID: bites.TraceID(sc.TraceID()), Span: bites.SpanID(sc.SpanID()), Flags: byte(sc.TraceFlags()), State: sc.TraceState().String()})
+		return ctx, func(resp *http.Response, err error) {
+			switch {
+			case err != nil:
+				span.SetAttributes(attribute.String(keyErrorType, fmt.Sprintf("%T", err)))
+				span.SetStatus(codes.Error, "the attempt failed")
+			case resp != nil:
+				span.SetAttributes(attribute.Int(keyStatus, resp.StatusCode))
+				if resp.StatusCode >= 400 {
+					span.SetAttributes(attribute.String(keyErrorType, strconv.Itoa(resp.StatusCode)))
+					span.SetStatus(codes.Error, "")
+				}
+			}
+			span.End()
+		}
+	}
 }

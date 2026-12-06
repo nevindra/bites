@@ -108,7 +108,23 @@ func CompileTextWith(t reflect.Type, f Formats) (TextDecoder, error) {
 	return compileText(t, f)
 }
 
+var durationType = reflect.TypeFor[time.Duration]()
+
+// DurationRefusal is the reason a field of type time.Duration is refused in an Input or an output
+// (design review 2026-12-06 item 13), or "" for any other type. Go has no text form of a Duration
+// that a client would write, so every source would read an integer of nanoseconds (?timeout=30
+// is 30ns) and the document would say so.
+func DurationRefusal(t reflect.Type) string {
+	if t != durationType {
+		return ""
+	}
+	return "time.Duration is read as an integer of nanoseconds from every source, so ?timeout=30 would be 30ns and 5s would be refused: take an int field named for its unit (TimeoutSeconds int) and convert it in the handler, or a type of your own with UnmarshalText"
+}
+
 func compileText(t reflect.Type, f Formats) (TextDecoder, error) {
+	if msg := DurationRefusal(t); msg != "" {
+		return nil, fmt.Errorf("%s", msg)
+	}
 	if kind, elem, vOff, fOff := PresenceOf(t); kind != None {
 		inner, err := CompileTextWith(elem, f)
 		if err != nil {

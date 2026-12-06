@@ -85,3 +85,20 @@ func TestASecretIsNotWrittenByAnEncoderALoggerOrAFormatterAndCanBeReadWithReveal
 		t.Error("the zero Secret is not empty")
 	}
 }
+
+func TestAKeyIsNotWrittenByAnEncoderAsItsBytes(t *testing.T) {
+	type settings struct{ Key bites.Key }
+	j, err := json.Marshal(settings{Key: keyOf(3)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(j) != `{"Key":"[key]"}` {
+		t.Errorf("JSON: %s", j)
+	}
+	if got, _ := keyOf(3).MarshalText(); string(got) != "[key]" {
+		t.Errorf("MarshalText = %q", got)
+	}
+	if got, _ := json.Marshal(map[bites.Key]int{keyOf(3): 1}); strings.Contains(string(got), "\x03") || !strings.Contains(string(got), "[key]") {
+		t.Errorf("a Key as a map key: %s", got)
+	}
+}

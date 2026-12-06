@@ -252,6 +252,22 @@ func TestTheStartUpLogListsTheHostsAsNormalised(t *testing.T) {
 	}
 }
 
+func TestAnAppWithNoHostsWarnsAtStartThatPublicHostAnswersTheClientsHostAndOneWithHostsDoesNot(t *testing.T) {
+	for _, tc := range []struct {
+		hosts []string
+		warns bool
+	}{{nil, true}, {[]string{"api.example.com"}, false}} {
+		var b lockedBuilder
+		app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(&b, nil)), Hosts: tc.hosts})
+		app.Public().Get("/hello", ok[Empty])
+		bitetest.New(t, app)
+		got := strings.Contains(b.String(), "level=WARN") && strings.Contains(b.String(), "Request.PublicHost answers the Host the client sent")
+		if got != tc.warns {
+			t.Fatalf("Hosts %v: warning is %v, want %v:\n%s", tc.hosts, got, tc.warns, b.String())
+		}
+	}
+}
+
 // lockedBuilder is a strings.Builder a logger writes to and a test reads, under one lock.
 type lockedBuilder struct {
 	mu sync.Mutex

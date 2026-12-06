@@ -8,7 +8,7 @@
 // start on tables behind it, with the error of Set.Behind.
 //
 // A migration only goes forward: there is no down migration, and a migration that was applied
-// never changes (a runner compares its checksum and refuses).
+// never changes (a runner compares its checksum and refuses; a change of line endings alone is not a change).
 package migrate
 
 import (
@@ -38,10 +38,23 @@ type Migration struct {
 	SQL     string
 }
 
-// Checksum is the hex SHA-256 of m.SQL, which a runner records with the version and compares on
-// every run, so a migration changed after it was applied is refused rather than skipped.
+// Checksum is the hex SHA-256 of m.SQL with every CRLF read as LF, which a runner records with the
+// version and compares on every run, so a migration changed after it was applied is refused rather
+// than skipped. A line-ending change alone (Git's autocrlf, an editor) is not a change.
 func (m Migration) Checksum() string {
-	h := sha256.Sum256([]byte(m.SQL))
+	return sum(strings.ReplaceAll(m.SQL, "\r\n", "\n"))
+}
+
+// Matches reports whether recorded is the checksum a runner recorded for m: Checksum, or the
+// SHA-256 of m.SQL exactly as it is, which is what a runner recorded before line endings were
+// normalised. A runner compares with Matches, never with Checksum, so a set applied by an earlier
+// version is not refused for its line endings.
+func (m Migration) Matches(recorded string) bool {
+	return recorded == m.Checksum() || recorded == sum(m.SQL)
+}
+
+func sum(s string) string {
+	h := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(h[:])
 }
 
@@ -84,7 +97,7 @@ func (s Set) Behind(at int) error {
 	if at >= s.Version() {
 		return nil
 	}
-	return fmt.Errorf("the tables of set %q are at version %d and this code needs version %d: give the set to app.Manage beside the pg.Pool, which applies versions %d to %d when the app starts (a tool runs pgmigrate.Run with it)", s.Name, at, s.Version(), at+1, s.Version())
+	return fmt.Errorf("the tables of set %q are at version %d and this code needs version %d: give the set to app.Manage beside the database pool (the pg.Pool or the sqlite.Pool), which applies versions %d to %d when the app starts (on Postgres, a tool runs pgmigrate.Run with it)", s.Name, at, s.Version(), at+1, s.Version())
 }
 
 var fileRe = regexp.MustCompile(`^(\d+)_[a-z0-9_]+\.sql$`)

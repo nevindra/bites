@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -1226,5 +1227,43 @@ func TestASetWhoseAnswerAMiddlewareTurnsInto403KeepsTheOldCookieWorkingAndLeaves
 	}
 	if got := srv.Fresh().Do(show(before)).Text(); got != `{"new":false,"items":["tea"]}` {
 		t.Fatalf("the browser's cookie stopped working after a vetoed Set: %s", got)
+	}
+}
+
+// recordingSockets is a SocketCloser that records what RevokeOwner asked it to close.
+type recordingSockets struct {
+	owner  string
+	status uint16
+	reason string
+	calls  int
+	err    error
+}
+
+func (r *recordingSockets) Close(owner string, status uint16, reason string) (int, error) {
+	r.owner, r.status, r.reason = owner, status, reason
+	r.calls++
+	return 2, r.err
+}
+
+func TestRevokingAnOwnerClosesTheOwnersSocketsWith4401AfterTheSessionsEnd(t *testing.T) {
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	socks := &recordingSockets{}
+	logins := bites.NewSessions[Login](app, bites.SessionOptions{Keys: []bites.Key{key(1)}, Store: newMemStore(), Sockets: socks})
+	n, err := logins.RevokeOwner(context.Background(), "ana")
+	if err != nil || n != 0 {
+		t.Fatalf("RevokeOwner returned %d, %v", n, err)
+	}
+	if socks.calls != 1 || socks.owner != "ana" || socks.status != bites.CloseUnauthorized || socks.reason != "signed out" {
+		t.Fatalf("the sockets were asked %+v", socks)
+	}
+}
+
+func TestAFailureToCloseTheSocketsIsReturnedWithTheCountOfSessionsEnded(t *testing.T) {
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	socks := &recordingSockets{err: errors.New("the broker is down")}
+	logins := bites.NewSessions[Login](app, bites.SessionOptions{Keys: []bites.Key{key(1)}, Store: newMemStore(), Sockets: socks})
+	_, err := logins.RevokeOwner(context.Background(), "ana")
+	if err == nil || !strings.Contains(err.Error(), "some may still be open") || !strings.Contains(err.Error(), "the broker is down") {
+		t.Fatalf("RevokeOwner returned %v", err)
 	}
 }

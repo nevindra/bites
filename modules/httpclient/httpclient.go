@@ -91,10 +91,26 @@ type Options struct {
 	IdempotencyHeader string
 	// NoTraceparent stops the client from sending the trace of the request it is called from. By
 	// default a call whose context carries a trace (bites.TraceFrom: the context of a handler)
-	// sends a traceparent header, and a tracestate, with a span of its own for each attempt, unless
-	// the request already has a traceparent. Set it for an API of another organisation that
-	// should not see the trace id.
+	// sends a traceparent header, and a tracestate, that name the span of the request it is made
+	// from as the parent of the service called, unless the request already has a traceparent. The
+	// client records no span of its own: give Observe to have one recorded for each attempt, and
+	// that span is then the one the header names. Set NoTraceparent for an API of another
+	// organisation that should not see the trace id.
 	NoTraceparent bool
+	// Observe, when not nil, is called at the start of every attempt, the retries included, with
+	// the request's context, the request of the attempt (read it, do not change it or read its
+	// body) and the attempt's number, 1 for the first. It returns the context to read the trace
+	// from, and a function the client calls once, when the attempt's response headers have
+	// arrived (resp is that response, err nil) or the attempt failed (resp nil, err what the
+	// attempt failed with, before the client has decided on a retry). It is for recording a client span:
+	// otelbites.HTTPClient(otelbites.Config{...}) is that function, and a trace it puts in the
+	// returned context with bites.ContextWithTrace is the one sent as the traceparent, so the
+	// service called takes the span recorded here as its parent. A context derived from the one
+	// given still carries the request's trace, which is then sent, as with a nil Observe. The returned context only carries the trace: the
+	// attempt's timeout and cancellation stay the client's. Nil records nothing. A nil function is
+	// taken as one that does nothing. It runs on the caller's goroutine, once for each attempt, so
+	// keep it quick; a panic in it is a panic of the call.
+	Observe func(ctx context.Context, req *http.Request, attempt int) (context.Context, func(resp *http.Response, err error))
 	// Log is where retries are logged. Nil means bites.Logger(ctx) of the request's context, which
 	// is the application's logger with the request's id, method and route inside a handler, and
 	// slog.Default() elsewhere.
@@ -196,6 +212,12 @@ func New(o Options) *Client {
 	}
 	return c
 }
+
+// Options returns the Options the Client was made with, as they were given: a field left zero is
+// still zero, whatever default the Client then used (30 seconds for Timeout, 10 MiB for
+// MaxResponseBody). A module that hands the Client a transfer of its own, such as storage.NewS3,
+// reads it to refuse a limit that cannot carry the transfer.
+func (c *Client) Options() Options { return c.opt }
 
 // CloseIdleConnections closes the idle connections of the Transport, when it has that method (an
 // *http.Transport does). Call it when the Client is no longer used.
@@ -453,12 +475,20 @@ func (c *Client) attempt(req *http.Request, n int, idem bool) (resp *http.Respon
 		}
 		r.Body = body
 	}
+	tctx := parent
+	done := func(*http.Response, error) {}
+	if c.opt.Observe != nil {
+		if tc, d := c.opt.Observe(parent, r, n); d != nil {
+			tctx, done = tc, d
+		}
+	}
 	if !c.opt.NoTraceparent && r.Header.Get("Traceparent") == "" {
-		if tr, ok := bites.TraceFrom(parent); ok {
-			ch := tr.Child()
-			r.Header.Set("Traceparent", ch.Traceparent())
-			if ch.State != "" {
-				r.Header.Set("Tracestate", ch.State)
+		if tr, ok := bites.TraceFrom(tctx); ok {
+			// The span of the request that makes the call, or the span Observe recorded for this
+			// attempt: never a made-up child, since a span id no one recorded is a parent no backend has.
+			r.Header.Set("Traceparent", tr.Traceparent())
+			if tr.State != "" {
+				r.Header.Set("Tracestate", tr.State)
 			}
 		}
 	}
@@ -472,10 +502,14 @@ func (c *Client) attempt(req *http.Request, n int, idem bool) (resp *http.Respon
 			sent = true
 		}
 		if parent.Err() == nil && errors.Is(context.Cause(actx), errReplayRefused) {
+			done(nil, errReplayRefused)
 			return nil, errReplayRefused, true, replayed
 		}
-		return nil, timedOut(actx, parent, err), sent, replayed
+		err = timedOut(actx, parent, err)
+		done(nil, err)
+		return nil, err, sent, replayed
 	}
+	done(resp, nil)
 	resp.Request = req
 	b := &body{rc: resp.Body, left: c.maxBody, limit: c.maxBody, finish: finish, ctx: actx, parent: parent}
 	if resp.ContentLength > c.maxBody && hasBody(req.Method, resp.StatusCode) {

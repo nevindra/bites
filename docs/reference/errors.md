@@ -196,7 +196,7 @@ NewError returns a StatusError for `status`, which should be 400 or above; any o
 func BadRequest(format string, args ...any) *StatusError
 ```
 
-BadRequest is a 400 for a mistake the Input's types could not catch. Its answer has the second shape (`detail`), not the list of the decoding 400.
+BadRequest is a 400 for a mistake the Input's types could not catch. Its answer carries the message as `detail` and an empty `errors` list, so it fits the API document's 400; a mistake of one field is [`InvalidAt`](#invalidat), which locates it.
 
 ### `Unauthorized`
 
@@ -419,6 +419,7 @@ Refused at Registration:
 | a `Validate` of another type | `WrongValidate has a Validate method of type func() string; it must be func() error on the pointer receiver, func (in *WrongValidate) Validate() error` |
 | a value receiver | `ValueValidate.Validate has a value receiver, so it would run on a copy, and bites.Invalid(&in.Field, ...) would point into the copy: declare it func (in *ValueValidate) Validate() error` |
 | a `Validate` on a `Body` or `Form` type | `BodyValidate.Body has a Validate method, but only the Input's Validate runs: move the checks to (*BodyValidate).Validate` |
+| a `Validate` on a type nested in a `Body` or `Form` | `NestedValidate.Body.Items[]: bodyWithValidate has a Validate method, but only the Input's Validate runs: move the checks to (*NestedValidate).Validate` |
 
 Allocations: a `Validate` that returns nil adds none (2 for a typed JSON request); one that fails with one `Invalid` allocates 3 ([ADR 0003](../adr/0003-the-trade-budget.md), [ADR 0021](../adr/0021-validation-is-a-method-and-a-few-constraint-types.md)).
 

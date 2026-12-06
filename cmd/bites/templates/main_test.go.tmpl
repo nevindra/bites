@@ -28,6 +28,7 @@ func testDeps(t *testing.T) Deps {
 		SessionKey: bitetest.Key(),
 		SignKey:    bites.Key{2},
 		Origins:    []string{"http://localhost:3000"},
+		Hosts:      []string{"test"},
 		ResetPage:  "http://localhost:3000/reset-password",
 		VerifyPage: "http://localhost:3000/verify-email",
 [[- end]]

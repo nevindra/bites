@@ -65,6 +65,7 @@ Every setting is a field of `Settings` in `main.go`, read by [`config.Load`](./c
 
 - A missing, malformed or misspelled setting stops the start with a message naming each. `go run . -help` lists them.
 - The database URL is a `bites.Secret` and the keys are `bites.Key`s. They print as `[secret]` and `[key]`, have no flag and are set by their variable.
+- With `-auth`, `APP_HOSTS` lists the hosts the app answers on (default `localhost`); `check` reports the default, and a signed link route is refused without a list.
 - `APP_TRUSTED_PROXIES` names the networks of the load balancers in front of the app. Without it, every client has the balancer's address, and the limits by address limit them all together ([Deploying](./deploying.md#behind-a-load-balancer)).
 
 A role opens the pool with `pg.Open`. `newApp` gives `app.Manage` the pool first, then the app's migrations and the modules it uses (the job queue, with `-auth` the session and limit stores).
@@ -156,7 +157,7 @@ Copy the shape of the notes, in four steps. Each is done when its check passes. 
 | Route | Who | What it does |
 |---|---|---|
 | `POST /auth/sign-up` | anyone | makes the account, queues the verification link and signs it in; a taken email is a 409 naming `users_email_key` |
-| `POST /auth/sign-in` | anyone | `Accounts.Attempt` of the [auth module](../reference/auth.md): a wrong password and an email with no account are the same 401, in the same time; 5 tries a minute per email, then a 429 |
+| `POST /auth/sign-in` | anyone | `Accounts.Attempt` of the [auth module](../reference/auth.md): a wrong password and an email with no account are the same 401, in the same time; **5 tries a minute** per email and client address and **50** per email, then a 429 |
 | `POST /auth/password-reset` | anyone | always 202; for an account, queues a job that hands a signed link to `deliverReset` |
 | `POST /auth/password-reset/confirm` | whoever holds the link | sets the new password and ends every session and every API token; a used or older link is a 410 |
 | `POST /auth/verify-email/confirm` | whoever holds the link | sets `email_verified_at` if it is NULL and answers 204, the same 204 when used again; a changed or expired link is a 403, one for an address the account no longer has a 410 |

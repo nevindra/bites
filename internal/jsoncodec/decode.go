@@ -223,6 +223,9 @@ func (c *dcompiler) compileValue(t reflect.Type, path string, inField bool) (*dn
 	case ulidType:
 		return &dnode{kind: dULID, typ: t}, nil
 	}
+	if msg := wire.DurationRefusal(t); msg != "" && !c.opt.Undescribed {
+		return nil, refusal(path, "%s", msg)
+	}
 	if t.Kind() == reflect.Pointer {
 		if !c.opt.Undescribed {
 			return nil, refusal(path, "a pointer cannot say whether nil meant absent or null, use Opt[T] or Null[T]")

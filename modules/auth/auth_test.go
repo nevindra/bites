@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"runtime"
 	"slices"
 	"strings"
@@ -84,6 +85,14 @@ func rate(n int) *limit.Rate {
 	return limit.NewRate(limit.RateOptions{Name: "login-email", Limit: n, Period: time.Minute})
 }
 
+// clientRate is the strict limit: n tries a minute for an email from one client address.
+func clientRate(n int) *limit.Rate {
+	return limit.NewRate(limit.RateOptions{Name: "login-client", Limit: n, Period: time.Minute})
+}
+
+// home is the client address the tests sign in from.
+var home = netip.MustParseAddr("192.0.2.1")
+
 const correct = "correct horse battery staple"
 
 var (
@@ -112,6 +121,9 @@ func newAccounts(t testing.TB, s *store, o auth.Options[account]) *auth.Accounts
 	if o.SetHash == nil {
 		o.SetHash = s.setHash
 	}
+	if o.PerClient == nil {
+		o.PerClient = clientRate(1000)
+	}
 	if o.PerEmail == nil {
 		o.PerEmail = rate(1000)
 	}
@@ -119,7 +131,10 @@ func newAccounts(t testing.TB, s *store, o auth.Options[account]) *auth.Accounts
 }
 
 type credentials struct {
-	Body struct {
+	// Client stands for the Provider of the client address the application writes: the test sends it
+	// as a header.
+	Client string `header:"X-Client"`
+	Body   struct {
 		Email    auth.Email
 		Password string
 	}
@@ -139,7 +154,7 @@ func loginApp(t *testing.T, accounts *auth.Accounts[account], buf *bytes.Buffer)
 	}
 	app := bites.New(opts)
 	app.Public().Post("/login", func(ctx context.Context, in credentials) (signedIn, error) {
-		a, err := accounts.Attempt(ctx, in.Body.Email, in.Body.Password)
+		a, err := accounts.Attempt(ctx, netip.MustParseAddr(in.Client), in.Body.Email, in.Body.Password)
 		if err != nil {
 			return signedIn{}, err
 		}
@@ -149,13 +164,17 @@ func loginApp(t *testing.T, accounts *auth.Accounts[account], buf *bytes.Buffer)
 }
 
 func login(c *bitetest.Client, email, pw string) *bitetest.Response {
-	return c.Post("/login", map[string]string{"email": email, "password": pw})
+	return loginFrom(c, "192.0.2.1", email, pw)
+}
+
+func loginFrom(c *bitetest.Client, addr, email, pw string) *bitetest.Response {
+	return c.WithHeader("X-Client", addr).Post("/login", map[string]string{"email": email, "password": pw})
 }
 
 func TestAnAttemptWithTheRightPasswordReturnsTheAccount(t *testing.T) {
 	s := &store{}
 	s.add(account{ID: 7, Email: "ada@example.com", Hash: hashOfCorrect(t)})
-	got, err := newAccounts(t, s, auth.Options[account]{}).Attempt(context.Background(), "ada@example.com", correct)
+	got, err := newAccounts(t, s, auth.Options[account]{}).Attempt(context.Background(), home, "ada@example.com", correct)
 	if err != nil || got.ID != 7 {
 		t.Fatalf("Attempt = %+v, %v; want account 7", got, err)
 	}
@@ -212,7 +231,7 @@ func TestErrInvalidCredentialsIsAHasStatus401ThatEveryAnswerBuildsAnew(t *testin
 		t.Error("two answers are one value: a change to one would change the other")
 	}
 	s := &store{}
-	_, err := newAccounts(t, s, auth.Options[account]{}).Attempt(context.Background(), "nobody@example.com", correct)
+	_, err := newAccounts(t, s, auth.Options[account]{}).Attempt(context.Background(), home, "nobody@example.com", correct)
 	if !errors.Is(err, auth.ErrInvalidCredentials) {
 		t.Errorf("an unknown email = %v; want errors.Is ErrInvalidCredentials", err)
 	}
@@ -231,7 +250,7 @@ func TestAnyFindErrorThatIsA404IsAnUnknownEmail(t *testing.T) {
 			return account{ID: 1}, hashOfCorrect(t), bites.NotFound("none")
 		},
 	} {
-		_, err := newAccounts(t, &store{}, auth.Options[account]{Find: find}).Attempt(context.Background(), "x@example.com", correct)
+		_, err := newAccounts(t, &store{}, auth.Options[account]{Find: find}).Attempt(context.Background(), home, "x@example.com", correct)
 		if !errors.Is(err, auth.ErrInvalidCredentials) {
 			t.Errorf("%s: Attempt = %v; want ErrInvalidCredentials, and the hash a 404 returned is never read", name, err)
 		}
@@ -242,7 +261,7 @@ func TestAFindThatFailsIsAnErrorTheCallerSeesAndNever401(t *testing.T) {
 	boom := errors.New("connection refused")
 	_, err := newAccounts(t, &store{}, auth.Options[account]{
 		Find: func(context.Context, auth.Email) (account, string, error) { return account{}, "", boom },
-	}).Attempt(context.Background(), "x@example.com", correct)
+	}).Attempt(context.Background(), home, "x@example.com", correct)
 	if !errors.Is(err, boom) || errors.Is(err, auth.ErrInvalidCredentials) {
 		t.Fatalf("Attempt = %v; want the store's error, not the 401", err)
 	}
@@ -254,7 +273,7 @@ func TestAFindThatFailsIsAnErrorTheCallerSeesAndNever401(t *testing.T) {
 func TestAPasswordOverTheHashersLimitIsTheSame401AndIsNeverHashed(t *testing.T) {
 	s := &store{}
 	s.add(account{ID: 7, Email: "ada@example.com", Hash: hashOfCorrect(t)})
-	_, err := newAccounts(t, s, auth.Options[account]{}).Attempt(context.Background(), "ada@example.com", strings.Repeat("x", password.MaxLen+1))
+	_, err := newAccounts(t, s, auth.Options[account]{}).Attempt(context.Background(), home, "ada@example.com", strings.Repeat("x", password.MaxLen+1))
 	if !errors.Is(err, auth.ErrInvalidCredentials) {
 		t.Fatalf("Attempt = %v; want ErrInvalidCredentials", err)
 	}
@@ -263,7 +282,7 @@ func TestAPasswordOverTheHashersLimitIsTheSame401AndIsNeverHashed(t *testing.T) 
 func TestAStoredHashThatCannotBeReadIsAnErrorNamingTheCauseAndNever401(t *testing.T) {
 	s := &store{}
 	s.add(account{ID: 7, Email: "ada@example.com", Hash: "$2a$10$notargon"})
-	_, err := newAccounts(t, s, auth.Options[account]{}).Attempt(context.Background(), "ada@example.com", correct)
+	_, err := newAccounts(t, s, auth.Options[account]{}).Attempt(context.Background(), home, "ada@example.com", correct)
 	if !errors.Is(err, password.ErrUnsupported) || errors.Is(err, auth.ErrInvalidCredentials) {
 		t.Fatalf("Attempt = %v; want password.ErrUnsupported, wrapped, and not the 401", err)
 	}
@@ -272,7 +291,7 @@ func TestAStoredHashThatCannotBeReadIsAnErrorNamingTheCauseAndNever401(t *testin
 func TestATryPastTheLimitIsA429WithRetryAfterWhetherTheEmailHasAnAccountOrNot(t *testing.T) {
 	s := &store{}
 	s.add(account{ID: 7, Email: "ada@example.com", Hash: hashOfCorrect(t)})
-	c := loginApp(t, newAccounts(t, s, auth.Options[account]{PerEmail: rate(2)}), nil)
+	c := loginApp(t, newAccounts(t, s, auth.Options[account]{PerClient: clientRate(2)}), nil)
 
 	for _, email := range []string{"ada@example.com", "nobody@example.com"} {
 		login(c, email, "wrong one").Expect(401)
@@ -282,19 +301,61 @@ func TestATryPastTheLimitIsA429WithRetryAfterWhetherTheEmailHasAnAccountOrNot(t 
 			t.Errorf("%s: the 429 has no Retry-After: %v", email, r.Header)
 		}
 	}
-	// The limit is per email: another address is its own bucket.
+	// The limit is per email and client: another email is its own bucket.
 	login(c, "another@example.com", "wrong").Expect(401)
+}
+
+func TestAGuesserAtOneAddressCannotLockTheOwnerOutFromAnother(t *testing.T) {
+	s := &store{}
+	s.add(account{ID: 7, Email: "ada@example.com", Hash: hashOfCorrect(t)})
+	c := loginApp(t, newAccounts(t, s, auth.Options[account]{PerClient: clientRate(2)}), nil)
+
+	loginFrom(c, "198.51.100.9", "ada@example.com", "wrong one").Expect(401)
+	loginFrom(c, "198.51.100.9", "ada@example.com", "wrong two").Expect(401)
+	loginFrom(c, "198.51.100.9", "ada@example.com", "wrong three").Expect(429)
+	// The owner's address is its own bucket, so the owner signs in.
+	loginFrom(c, "203.0.113.5", "ada@example.com", correct).Expect(200)
+	// An IPv6 client is counted as its /64: a second address of the same /64 shares the bucket.
+	loginFrom(c, "2001:db8:1:2::1", "ada@example.com", "wrong").Expect(401)
+	loginFrom(c, "2001:db8:1:2::2", "ada@example.com", "wrong").Expect(401)
+	loginFrom(c, "2001:db8:1:2:ffff::3", "ada@example.com", "wrong").Expect(429)
+}
+
+func TestTheLooserLimitPerEmailStopsGuessesSpreadOverManyAddresses(t *testing.T) {
+	s := &store{}
+	s.add(account{ID: 7, Email: "ada@example.com", Hash: hashOfCorrect(t)})
+	c := loginApp(t, newAccounts(t, s, auth.Options[account]{PerEmail: rate(3)}), nil)
+
+	for _, addr := range []string{"198.51.100.1", "198.51.100.2", "198.51.100.3"} {
+		loginFrom(c, addr, "ada@example.com", "wrong").Expect(401)
+	}
+	loginFrom(c, "198.51.100.4", "ada@example.com", "wrong").Expect(429)
+	// Another email is not touched.
+	loginFrom(c, "198.51.100.4", "grace@example.com", "wrong").Expect(401)
+}
+
+func TestAStrictRefusalSpendsNothingOfThePerEmailLimit(t *testing.T) {
+	s := &store{}
+	a := newAccounts(t, s, auth.Options[account]{PerClient: clientRate(1), PerEmail: rate(2)})
+	ctx := context.Background()
+	for range 5 {
+		a.Attempt(ctx, home, "x@example.com", "a")
+	}
+	// Five tries from one address spent one of the email's 2: another address still has the second.
+	if _, err := a.Attempt(ctx, netip.MustParseAddr("198.51.100.1"), "x@example.com", "a"); !errors.Is(err, auth.ErrInvalidCredentials) {
+		t.Fatalf("a second address = %v; want a 401, the email's limit not spent by the refusals of the first", err)
+	}
 }
 
 func TestTheLimitIsTakenBeforeTheLookupSoALimitedTryCostsNoQuery(t *testing.T) {
 	s := &store{}
-	a := newAccounts(t, s, auth.Options[account]{PerEmail: rate(1)})
+	a := newAccounts(t, s, auth.Options[account]{PerClient: clientRate(1)})
 	ctx := context.Background()
-	if _, err := a.Attempt(ctx, "x@example.com", "a"); !errors.Is(err, auth.ErrInvalidCredentials) {
+	if _, err := a.Attempt(ctx, home, "x@example.com", "a"); !errors.Is(err, auth.ErrInvalidCredentials) {
 		t.Fatal(err)
 	}
 	finds := s.finds.Load()
-	_, err := a.Attempt(ctx, "x@example.com", "a")
+	_, err := a.Attempt(ctx, home, "x@example.com", "a")
 	var se *bites.StatusError
 	if !errors.As(err, &se) || se.Status != 429 {
 		t.Fatalf("second try = %v; want a 429", err)
@@ -308,18 +369,18 @@ func TestAnEmailMadeByConversionIsLimitedAndLookedUpInItsCanonicalForm(t *testin
 	s := &store{}
 	var seen []auth.Email
 	a := newAccounts(t, s, auth.Options[account]{
-		PerEmail: rate(1),
+		PerClient: clientRate(1),
 		Find: func(_ context.Context, e auth.Email) (account, string, error) {
 			seen = append(seen, e)
 			return account{}, "", noSuchAccount{}
 		},
 	})
 	ctx := context.Background()
-	if _, err := a.Attempt(ctx, " Ada@Example.COM ", "x"); !errors.Is(err, auth.ErrInvalidCredentials) {
+	if _, err := a.Attempt(ctx, home, " Ada@Example.COM ", "x"); !errors.Is(err, auth.ErrInvalidCredentials) {
 		t.Fatal(err)
 	}
 	// The same address in another spelling is the same bucket: the limit cannot be got round.
-	_, err := a.Attempt(ctx, "ADA@example.com", "x")
+	_, err := a.Attempt(ctx, home, "ADA@example.com", "x")
 	var se *bites.StatusError
 	if !errors.As(err, &se) || se.Status != 429 {
 		t.Fatalf("a second spelling = %v; want a 429", err)
@@ -331,10 +392,10 @@ func TestAnEmailMadeByConversionIsLimitedAndLookedUpInItsCanonicalForm(t *testin
 
 func TestAnEmailOver254BytesIsNoAccountsAndIsAnsweredWithoutALimitOrALookup(t *testing.T) {
 	s := &store{}
-	a := newAccounts(t, s, auth.Options[account]{PerEmail: rate(1)})
+	a := newAccounts(t, s, auth.Options[account]{PerClient: clientRate(1)})
 	long := auth.Email(strings.Repeat("a", 250) + "@b.co")
 	for range 3 {
-		if _, err := a.Attempt(context.Background(), long, correct); !errors.Is(err, auth.ErrInvalidCredentials) {
+		if _, err := a.Attempt(context.Background(), home, long, correct); !errors.Is(err, auth.ErrInvalidCredentials) {
 			t.Fatalf("Attempt = %v; want ErrInvalidCredentials, never a 429 or a store key of 255 bytes", err)
 		}
 	}
@@ -354,9 +415,9 @@ func TestALimitStoreThatFailsRefusesTheSignInAndNeverLetsItThroughUnlimited(t *t
 	s := &store{}
 	s.add(account{ID: 7, Email: "ada@example.com", Hash: hashOfCorrect(t)})
 	a := newAccounts(t, s, auth.Options[account]{
-		PerEmail: limit.NewRate(limit.RateOptions{Name: "login-email", Limit: 5, Period: time.Minute, Store: failingStore{}}),
+		PerClient: limit.NewRate(limit.RateOptions{Name: "login-client", Limit: 5, Period: time.Minute, Store: failingStore{}}),
 	})
-	got, err := a.Attempt(context.Background(), "ada@example.com", correct)
+	got, err := a.Attempt(context.Background(), home, "ada@example.com", correct)
 	if err == nil || errors.Is(err, auth.ErrInvalidCredentials) || got.ID != 0 {
 		t.Fatalf("Attempt = %+v, %v; want the store's error and no account", got, err)
 	}
@@ -381,7 +442,7 @@ func TestASignInWithAWeakerStoredHashStoresTheStrongerOneAndTheNextSignInNeedsNo
 	h := legacyHasher()
 	a := newAccounts(t, s, auth.Options[account]{Hasher: h})
 
-	got, err := a.Attempt(context.Background(), "ada@example.com", correct)
+	got, err := a.Attempt(context.Background(), home, "ada@example.com", correct)
 	if err != nil || got.ID != 7 {
 		t.Fatalf("Attempt = %+v, %v", got, err)
 	}
@@ -391,7 +452,7 @@ func TestASignInWithAWeakerStoredHashStoresTheStrongerOneAndTheNextSignInNeedsNo
 	if res, err := h.Check(context.Background(), correct, s.lastSet); err != nil || !res.OK {
 		t.Errorf("the stored hash does not check: %+v %v", res, err)
 	}
-	if _, err := a.Attempt(context.Background(), "ada@example.com", correct); err != nil || s.sets.Load() != 1 {
+	if _, err := a.Attempt(context.Background(), home, "ada@example.com", correct); err != nil || s.sets.Load() != 1 {
 		t.Errorf("second sign-in = %v with %d SetHash calls; want a sign-in that stores nothing", err, s.sets.Load())
 	}
 }
@@ -400,7 +461,7 @@ func TestAWrongPasswordNeverStoresAHash(t *testing.T) {
 	s := &store{}
 	s.add(account{ID: 7, Email: "ada@example.com", Hash: "legacy:" + correct})
 	a := newAccounts(t, s, auth.Options[account]{Hasher: legacyHasher()})
-	if _, err := a.Attempt(context.Background(), "ada@example.com", "not it"); !errors.Is(err, auth.ErrInvalidCredentials) {
+	if _, err := a.Attempt(context.Background(), home, "ada@example.com", "not it"); !errors.Is(err, auth.ErrInvalidCredentials) {
 		t.Fatal(err)
 	}
 	if s.sets.Load() != 0 {
@@ -448,7 +509,7 @@ func TestHashReturnsAHashAttemptAcceptsAndRefusesWhatThePasswordModuleRefuses(t 
 		t.Fatalf("Hash = %q, %v", hash, err)
 	}
 	s.add(account{ID: 3, Email: "new@example.com", Hash: hash})
-	if got, err := a.Attempt(context.Background(), "new@example.com", correct); err != nil || got.ID != 3 {
+	if got, err := a.Attempt(context.Background(), home, "new@example.com", correct); err != nil || got.ID != 3 {
 		t.Errorf("the account signed up with Hash does not sign in: %+v %v", got, err)
 	}
 	if _, err := a.Hash(context.Background(), ""); !errors.Is(err, password.ErrEmpty) {
@@ -483,11 +544,12 @@ func panicOf(f func()) (msg string) {
 	return ""
 }
 
-func TestNewRefusesAMissingFindSetHashOrPerEmailNamingTheLineThatCalledIt(t *testing.T) {
+func TestNewRefusesAMissingFindSetHashPerClientOrPerEmailNamingTheLineThatCalledIt(t *testing.T) {
 	ok := auth.Options[account]{
-		Find:     func(context.Context, auth.Email) (account, string, error) { return account{}, "", nil },
-		SetHash:  func(context.Context, account, string) error { return nil },
-		PerEmail: rate(5),
+		Find:      func(context.Context, auth.Email) (account, string, error) { return account{}, "", nil },
+		SetHash:   func(context.Context, account, string) error { return nil },
+		PerClient: clientRate(5),
+		PerEmail:  rate(5),
 	}
 	for _, tc := range []struct {
 		name string
@@ -498,8 +560,10 @@ func TestNewRefusesAMissingFindSetHashOrPerEmailNamingTheLineThatCalledIt(t *tes
 			"auth.New: Find is nil: give the function that returns the account with the email and its stored hash (a 404 error when there is none), such as func(ctx context.Context, email auth.Email) (Account, string, error)"},
 		{"SetHash", func(o *auth.Options[account]) { o.SetHash = nil },
 			"auth.New: SetHash is nil: give the function that stores a stronger hash for an account after a sign-in, such as func(ctx context.Context, a Account, hash string) error that updates the password column"},
+		{"PerClient", func(o *auth.Options[account]) { o.PerClient = nil },
+			"auth.New: PerClient is nil: a sign-in without a limit of tries per email and client address can be guessed at without end, and there is no switch to turn it off: give limit.NewRate(limit.RateOptions{Name: \"login-client\", Limit: 5, Period: time.Minute})"},
 		{"PerEmail", func(o *auth.Options[account]) { o.PerEmail = nil },
-			"auth.New: PerEmail is nil: a sign-in without a limit of tries per email can be guessed at without end, and there is no switch to turn it off: give limit.NewRate(limit.RateOptions{Name: \"login-email\", Limit: 5, Period: time.Minute})"},
+			"auth.New: PerEmail is nil: a sign-in without a limit of tries per email can be guessed at from many addresses without end, and there is no switch to turn it off: give limit.NewRate(limit.RateOptions{Name: \"login-email\", Limit: 50, Period: time.Minute})"},
 	} {
 		o := ok
 		tc.mod(&o)
@@ -526,11 +590,11 @@ func TestTheDecoyAnswersAsSlowlyAsARealAccount(t *testing.T) {
 	}
 	s := &store{}
 	s.add(account{ID: 7, Email: "ada@example.com", Hash: hashOfCorrect(t)})
-	a := newAccounts(t, s, auth.Options[account]{PerEmail: rate(100000)})
+	a := newAccounts(t, s, auth.Options[account]{PerClient: clientRate(100000), PerEmail: rate(100000)})
 	ctx := context.Background()
 	attempt := func(email auth.Email) time.Duration {
 		start := time.Now()
-		_, err := a.Attempt(ctx, email, "a wrong password")
+		_, err := a.Attempt(ctx, home, email, "a wrong password")
 		d := time.Since(start)
 		if !errors.Is(err, auth.ErrInvalidCredentials) {
 			t.Fatalf("Attempt(%q) = %v; a timed call must be a 401, or a 429 would be timed", email, err)

@@ -131,6 +131,7 @@ To answer HEAD yourself, register [`Router.Head`](../reference/app.md#routerhead
 [`Router.Group`](../reference/policies.md#routergroup) takes a path prefix and returns a [`Router`](../reference/app.md#router) with the same route methods.
 
 - The prefix starts with a slash and does not end with one.
+- The prefix may hold `{name}` wildcards, as `/orgs/{org}`. See [An object in the path](./policies.md#an-object-in-the-path).
 - Groups nest, and their prefixes add up.
 - A Router is only closed further. A group keeps the policies of the Router it came from and adds its own with [`Require`](../reference/policies.md#routerrequire).
 - Its middleware and Providers are added with `Use` and `Provide`. See [Middleware](./middleware.md) and [Providers](./providers.md).
@@ -163,8 +164,19 @@ Routes that share some keep them in a variable and pass it to each:
 func pages(app *bites.App) {
 	page := []bites.RouteOption{bites.Tag("pages")}
 	r := app.Public()
-	r.Get("/", root, page...)
+	r.Get("/{$}", root, page...)
 	r.Post("/login", root, page...)
+}
+```
+
+A route pattern that ends in `/` is refused, since it matches every path below it. Write `""` for the group's own path, `/{$}` for the path with its slash, and `/{rest...}` with a `path` field for a path and everything under it:
+
+<!-- compiles: decls -->
+```go
+func collection(app *bites.App) {
+	users := app.Public().Group("/users")
+	users.Get("", listUsers)       // GET /users, and nothing below it
+	users.Get("/{$}", listUsers)       // GET /users/ and nothing below it
 }
 ```
 

@@ -428,7 +428,7 @@ ON CONFLICT (queue) DO UPDATE SET paused_at = coalesce(q.paused_at, EXCLUDED.pau
 		rescue: `UPDATE ` + t + ` SET
 	state = CASE WHEN attempt >= max_attempts THEN 'failed' ELSE 'available' END,
 	finished_at = CASE WHEN attempt >= max_attempts THEN $1::timestamptz END,
-	run_at = $1, lease_until = NULL, claim = NULL,
+	run_at = $1::timestamptz + make_interval(secs => least(2 ^ least(attempt - 1, 12) - 1, 3600)), lease_until = NULL, claim = NULL,
 	last_error = 'the lease ran out during attempt ' || attempt || ': the instance that ran it stopped without finishing it (a crash, a lost connection to the database, or a stop that could not wait)'
 WHERE id IN (
 	SELECT id FROM ` + t + ` WHERE state = 'running' AND lease_until < $1

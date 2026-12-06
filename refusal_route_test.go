@@ -3,11 +3,13 @@ package bites_test
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/bitetest"
 )
 
 // The rows of the refusal table of ADR 0007 for a route and its scope: the handler, the method and
@@ -47,7 +49,15 @@ func TestEveryMistakeInARouteOrItsScopeIsRefusedAtRegistrationWithTheMessageWrit
 		},
 			`pattern "GET /dup" (registered at refusal_route_test.go:%d) conflicts with pattern "GET /dup" (registered at refusal_route_test.go:%d): they match the same requests`, true},
 		{"a group prefix without a slash", func(a *bites.App) { here(); a.Public().Group("admin") },
-			"group \"admin\": a group prefix starts with a slash, does not end with one, and has no wildcard; to give options to routes that share no prefix, keep them in a []bites.RouteOption and pass it to each route with opts...", false},
+			"group \"admin\": a group prefix starts with a slash and does not end with one; to give options to routes that share no prefix, keep them in a []bites.RouteOption and pass it to each route with opts...", false},
+		{"a group prefix that takes the rest of the path", func(a *bites.App) { here(); a.Public().Group("/files/{path...}") },
+			"group \"/files/{path...}\": a group prefix may hold {name}, one segment of the path, and not {name...} or {$}, which end a pattern: a route under the group could not follow them; put the catch-all in the route's own pattern", false},
+		{"a group prefix that repeats a wildcard of the prefix it is made from", func(a *bites.App) { here(); a.Public().Group("/orgs/{org}").Group("/teams/{org}") },
+			"group \"/orgs/{org}/teams/{org}\": the prefix repeats {org}, which an enclosing prefix already names: a name is one value of the path, so rename the inner one", false},
+		{"a route pattern that repeats a wildcard of its group's prefix", func(a *bites.App) { here(); a.Public().Group("/orgs/{org}").Get("/members/{org}", ok[Empty]) },
+			"GET /orgs/{org}/members/{org}: the pattern repeats {org}, which the prefix \"/orgs/{org}\" already names: every route under the group has it, so read it in the Input with a path:\"org\" field, or rename this wildcard", false},
+		{"a route pattern that ends in a slash", func(a *bites.App) { here(); a.Public().Group("/users").Get("/", ok[Empty]) },
+			"GET /users/: the pattern \"/\" ends in a slash, which matches every path below it, not only this one: write \"/{$}\" for the path itself (under a group, \"\" is the group's own path), or \"/{rest...}\" for the path and everything under it", false},
 		{"a route MaxBody of zero", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.MaxBody(0)) },
 			"GET /x: MaxBody(0) is not a limit: it must be a positive number of bytes", false},
 		{"a route BodyTimeout below zero", func(a *bites.App) { here(); a.Public().Post("/x", ok[Empty], bites.BodyTimeout(-time.Second)) },
@@ -169,9 +179,9 @@ func TestEveryMistakeInARouteOrItsScopeIsRefusedAtRegistrationWithTheMessageWrit
 			`GET /b: OperationID "list_users" names the same method of a generated client as the operationId "listUsers" of the route registered at refusal_route_test.go:%[2]d (given with OperationID): give each operation its own` + "\n\tregistered at refusal_route_test.go:%[1]d", true},
 		{"two routes whose method and path make one operationId", func(a *bites.App) {
 			a.Public().Get(atFirst("/x"), ok[Empty])
-			a.Public().Get(at("/x/"), ok[Empty])
+			a.Public().Get(at("/x/{$}"), ok[Empty])
 		},
-			`GET /x/: the operationId made from the method and path, "getX", names the same method of a generated client as the operationId "getX" of the route registered at refusal_route_test.go:%[2]d (made from its method and path): give this route its own with OperationID` + "\n\tregistered at refusal_route_test.go:%[1]d", true},
+			`GET /x/{$}: the operationId made from the method and path, "getX", names the same method of a generated client as the operationId "getX" of the route registered at refusal_route_test.go:%[2]d (made from its method and path): give this route its own with OperationID` + "\n\tregistered at refusal_route_test.go:%[1]d", true},
 		{"a Tag with no name", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.Tag()) },
 			"GET /x: Tag is given no name", false},
 		{"a Tag with an empty name", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.Tag("a", "")) },
@@ -181,11 +191,6 @@ func TestEveryMistakeInARouteOrItsScopeIsRefusedAtRegistrationWithTheMessageWrit
 			a.Public().Post(at("/u/{uid}"), ok[GetUser])
 		},
 			"POST /u/{uid}: the API document would hold /u/{uid} and /u/{id} as two paths, but OpenAPI treats paths that differ only in the names of their wildcards as one: use the same wildcard names in both (the other is registered at refusal_route_test.go:%[2]d)\n\tregistered at refusal_route_test.go:%[1]d", true},
-		{"two routes the document would hold as one operation", func(a *bites.App) {
-			a.Public().Get(atFirst("/x/"), ok[Empty])
-			a.Public().Get(at("/x/{$}"), ok[Empty])
-		},
-			"GET /x/{$}: the API document would hold GET /x/ twice: the route registered at refusal_route_test.go:%[2]d already describes it\n\tregistered at refusal_route_test.go:%[1]d", true},
 		{"OpenAPI called twice", func(a *bites.App) {
 			a.Public().OpenAPI(atFirst("/d"), bites.Info{Title: "t", Version: "1"})
 			a.Public().OpenAPI(at("/e"), bites.Info{Title: "t", Version: "1"})
@@ -265,4 +270,15 @@ func TestEveryMistakeInARouteOrItsScopeIsRefusedAtRegistrationWithTheMessageWrit
 		},
 			`OpenAPI /d: the API document cannot be built: openapi: two different types are both named github.com.nevindra.bites_test.Twin in package "github.com/nevindra/bites_test", so they cannot get distinct component names; give one of them another name`, false},
 	})
+}
+
+func TestTwoTypesGivenOneSchemaNameAreRefusedByCheckAndNotWhenTheAppStarts(t *testing.T) {
+	a := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	a.Public().OpenAPI("/d", bites.Info{Title: "t", Version: "1", SchemaName: func(_, _ string) string { return "Same" }})
+	a.Public().Get("/a", outOf[docAdmin])
+	a.Public().Get("/b", outOf[docMsg])
+	err := a.Check()
+	if err == nil || !strings.Contains(err.Error(), `OpenAPI /d: the API document cannot be built`) {
+		t.Fatalf("Check returned %v, want the refusal of the document", err)
+	}
 }

@@ -16,6 +16,7 @@ field Options.IdempotencyHeader string
 field Options.Log *slog.Logger
 field Options.MaxResponseBody int64
 field Options.NoTraceparent bool
+field Options.Observe func(ctx context.Context, req *http.Request, attempt int) (context.Context, func(resp *http.Response, err error))
 field Options.Retry Retry
 field Options.Timeout time.Duration
 field Options.Transport http.RoundTripper
@@ -43,6 +44,7 @@ func New(o Options) *Client
 func NewJSONRequest(ctx context.Context, method, url string, v any) (*http.Request, error)
 method Client.CloseIdleConnections func()
 method Client.Do func(req *http.Request) (*http.Response, error)
+method Client.Options func() Options
 method Doer.Do func(*http.Request) (*http.Response, error)
 method Error.Error func() string
 method Error.Unwrap func() error

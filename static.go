@@ -215,7 +215,7 @@ func registerStatic(a *App, outer, prefix string, s Static, opts []RouteOption, 
 	}
 	a.useOn(rt, cfg.mw)
 	rt.chain = len(cfg.mw) > 0
-	if err := a.guard(rt, &cfg, label, false); err != nil {
+	if err := a.guard(rt, &cfg, label, false, patternParams(full+"/{path...}")); err != nil {
 		panic(registrationFailure(label, err, where))
 	}
 	a.statics = append(a.statics, st)

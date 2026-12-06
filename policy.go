@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"log/slog"
 	"reflect"
 	"runtime"
@@ -48,6 +49,7 @@ func (d *policyDef) verb() string { return "Policy (at " + d.where + ")" }
 type policyEntry struct {
 	def   *policyDef
 	depth int
+	seq   int64 // the order of the Require call that gave it among the app's Registration calls; 0 for a Guard's
 }
 
 // policyRunner checks one request for one policy: nil allows, an error is the answer, and
@@ -68,9 +70,11 @@ type policyRunner interface {
 // A nil error allows the request; an error is the answer, and nothing after it runs (the Input is
 // not decoded, the handler is not called). Return bites.Forbidden for a caller who is known and
 // not allowed; a caller who is not signed in is answered 401 by the Provider the policy depends
-// on. A check that needs the resource the route loads (the owner of a post) is not a policy: the
-// route's Router requires "signed in", and the handler returns Forbidden once it has loaded the
-// post. A nil fn, and a D that is not one of the forms a dependency takes, panic here.
+// on. A policy never reads the path itself: a check about the object the path names (an Org of
+// /orgs/{org}) asks for the type a Provider of that Router made from it, as in Group and Provide,
+// so every route under the Router is decided the same way. A check that needs a resource only one
+// route loads (the owner of a post) is not a policy: the handler returns Forbidden once it has
+// loaded the post. A nil fn, and a D that is not one of the forms a dependency takes, panic here.
 func Allow[D any](fn func(ctx context.Context, d D) error) Policy {
 	where := callerWhere()
 	def, err := newPolicy(fn, where)
@@ -265,20 +269,21 @@ func newRequestPolicy(label, where string, cred *credential, signer *Signer, fn 
 // the key's length or content. A request without the header is a 401 that wraps ErrNoCredential,
 // with WWW-Authenticate: APIKey realm="api", header="X-API-Key"; one with a different key is a 401
 // with the same challenge; the header twice is a 400. A key in the query is not read. The API
-// document states an apiKey scheme on the route. It panics when key is empty (an unset setting,
-// which would otherwise be a key anyone could guess), or header is not a header name or is
-// Authorization or Cookie (use BearerToken for a token in Authorization).
-func APIKey(header string, key Secret) Policy {
+// document states an apiKey scheme on the route. To rotate a key without downtime, give the new
+// key and the old one, bites.APIKey("X-API-Key", next, previous), and drop the old one once the
+// caller sends the new: a request is allowed when its key equals any of them, and every one is
+// compared, so the time taken does not say which. It panics when a key is empty (an unset
+// setting, which would otherwise be a key anyone could guess), or header is not a header name or
+// is Authorization or Cookie (use BearerToken for a token in Authorization).
+func APIKey(header string, key Secret, more ...Secret) Policy {
 	where := callerWhere()
 	switch {
 	case !isToken(header):
 		panic(refusePolicy("APIKey", where, "the header %q is not an HTTP header name: write a name such as X-API-Key", header))
 	case strings.EqualFold(header, "Authorization") || strings.EqualFold(header, "Cookie"):
 		panic(refusePolicy("APIKey", where, "the header is %s, whose value is not a bare key: use bites.BearerToken for a token in Authorization, or a header of the key's own (X-API-Key)", header))
-	case key.Reveal() == "":
-		panic(refusePolicy("APIKey", where, "the key is empty, which would be a key anyone can send (an unset setting): give the Secret the application keeps outside its source"))
 	}
-	want := sha256.Sum256([]byte(key.Reveal()))
+	want := hashSecrets("APIKey", where, "key", key, more)
 	spec := &credSpec{kind: credAPIKey, in: "header", name: header}
 	return newRequestPolicy("bites.APIKey", where, spec.credential(), nil, func(f *provFrame, req Request) error {
 		v, n := req.uniqueHeader(header)
@@ -291,12 +296,39 @@ func APIKey(header string, key Secret) Policy {
 		}
 		// v is read, never written: viewed as bytes without the copy a conversion makes.
 		got := sha256.Sum256(unsafe.Slice(unsafe.StringData(v), len(v)))
-		if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
+		if !matchesAny(got, want) {
 			absentChallenge, _, _ := spec.challenge(f.a)
 			return (&StatusError{Status: 401, Message: "the API key is not valid"}).withChallenge(absentChallenge)
 		}
 		return nil
 	})
+}
+
+// hashSecrets is the SHA-256 of each secret of an APIKey or a BearerToken, which panics, naming
+// where, for an empty one: an unset setting would be a secret anyone can send.
+func hashSecrets(fn, where, noun string, first Secret, more []Secret) [][sha256.Size]byte {
+	out := make([][sha256.Size]byte, 0, 1+len(more))
+	for i, s := range append([]Secret{first}, more...) {
+		if s.Reveal() == "" {
+			which := ""
+			if i > 0 {
+				which = fmt.Sprintf(" (the %d of those given)", i+1)
+			}
+			panic(refusePolicy(fn, where, "the %s%s is empty, which would be a %s anyone can send (an unset setting): give the Secret the application keeps outside its source", noun, which, noun))
+		}
+		out = append(out, sha256.Sum256([]byte(s.Reveal())))
+	}
+	return out
+}
+
+// matchesAny reports whether got is one of want. Every hash is compared, so the time does not
+// say which one matched.
+func matchesAny(got [sha256.Size]byte, want [][sha256.Size]byte) bool {
+	ok := 0
+	for i := range want {
+		ok |= subtle.ConstantTimeCompare(got[:], want[i][:])
+	}
+	return ok == 1
 }
 
 // BearerToken makes the Policy that allows a request whose Authorization header is Bearer token,
@@ -308,13 +340,12 @@ func APIKey(header string, key Secret) Policy {
 // The token is compared in constant time, over hashes. A request with no Bearer token is a 401 that
 // wraps ErrNoCredential, with WWW-Authenticate: Bearer realm="api"; a different token is a 401 with
 // error="invalid_token"; a malformed Authorization header is a 400. The API document states an
-// http bearer scheme on the route. It panics when token is empty.
-func BearerToken(token Secret) Policy {
+// http bearer scheme on the route. To rotate a token without downtime, give the new one and the
+// old one, bites.BearerToken(next, previous), and drop the old one once the caller sends the new:
+// a request is allowed when its token equals any of them. It panics when a token is empty.
+func BearerToken(token Secret, more ...Secret) Policy {
 	where := callerWhere()
-	if token.Reveal() == "" {
-		panic(refusePolicy("BearerToken", where, "the token is empty, which would be a token anyone can send (an unset setting): give the Secret the application keeps outside its source"))
-	}
-	want := sha256.Sum256([]byte(token.Reveal()))
+	want := hashSecrets("BearerToken", where, "token", token, more)
 	spec := &credSpec{kind: credBearer}
 	return newRequestPolicy("bites.BearerToken", where, spec.credential(), nil, func(f *provFrame, req Request) error {
 		v, n := req.uniqueHeader("Authorization")
@@ -331,7 +362,7 @@ func BearerToken(token Secret) Policy {
 			return malformedCredential("the Bearer token is malformed", bad)
 		}
 		got := sha256.Sum256(unsafe.Slice(unsafe.StringData(rest), len(rest)))
-		if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
+		if !matchesAny(got, want) {
 			_, invalid, _ := spec.challenge(f.a)
 			return (&StatusError{Status: 401, Message: "the Bearer token is not valid"}).withChallenge(invalid)
 		}
@@ -501,8 +532,8 @@ func (t *guardTail) afterProviders(f *provFrame) { t.serve(f.a, f.ex, f.ps, f.ct
 // guard makes rt run the policies of cfg, and the Providers they need, before its serve, for a
 // route with no Input. It is called with the Registration lock held, after rt.serve is set; a
 // public route is left as it is and costs nothing more.
-func (a *App) guard(rt *route, cfg *routeConfig, label string, browserOpened bool) error {
-	c := &compiler{a: a, method: "GET", inName: label, cfg: *cfg, browserOpened: browserOpened}
+func (a *App) guard(rt *route, cfg *routeConfig, label string, browserOpened bool, params []string) error {
+	c := &compiler{a: a, method: "GET", inName: label, params: params, cfg: *cfg, browserOpened: browserOpened}
 	steps, err := c.planProviders(nil)
 	if err != nil || steps == nil {
 		return err

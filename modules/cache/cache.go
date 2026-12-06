@@ -20,13 +20,17 @@ package cache
 
 import (
 	"context"
+	"encoding"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -153,8 +157,8 @@ func checkTTL(what string, ttl time.Duration) error {
 	return nil
 }
 
-func (c *Cache) encode(key string, v any) ([]byte, error) {
-	b, err := json.Marshal(v)
+func encode[T any](c *Cache, key string, v T) ([]byte, error) {
+	b, err := marshal(v)
 	if err != nil {
 		return nil, fmt.Errorf("cache: the value for %q cannot be encoded as JSON: %w", key, err)
 	}
@@ -166,10 +170,11 @@ func (c *Cache) encode(key string, v any) ([]byte, error) {
 
 // Get returns the value cached under key, decoded as T, and whether there was one: a key that is
 // missing or has ended is (zero, false, nil). T is named at the call, c.Get[User](ctx, "user:42"),
-// since nothing else says it. A stored value that does not decode as T (the type changed since it
-// was written, or the key holds a counter or another type) is an error naming the key and T, and the
-// entry is left as it is; Remember treats the same entry as a miss and overwrites it. A Store failure
-// is an error.
+// since nothing else says it. A value of a struct type is stored with a tag of the shape of T (its JSON
+// field names and types): an entry written by another shape of T, such as before a field was added,
+// is a miss and is logged, so a new field never reads as zero from an old entry; Remember recomputes
+// and overwrites it. A stored value that does not decode as T (the key holds a counter or another
+// type) is an error naming the key and T, and the entry is left as it is. A Store failure is an error.
 func (c *Cache) Get[T any](ctx context.Context, key string) (T, bool, error) {
 	var zero T
 	k, err := c.key("v", key)
@@ -183,8 +188,13 @@ func (c *Cache) Get[T any](ctx context.Context, key string) (T, bool, error) {
 	if !ok {
 		return zero, false, nil
 	}
-	var v T
-	if err := json.Unmarshal(e.Value, &v); err != nil {
+	v, err := unmarshal[T](e.Value)
+	if errors.Is(err, errShape) {
+		c.o.Log.Warn("cache: an entry was written by another shape of the type Get wants, so it is a miss until it ends or is replaced",
+			"key", key, "type", fmt.Sprintf("%T", v))
+		return zero, false, nil
+	}
+	if err != nil {
 		return zero, false, fmt.Errorf("cache: the entry %q does not decode as %T: %w", key, v, err)
 	}
 	return v, true, nil
@@ -201,7 +211,7 @@ func (c *Cache) Set[T any](ctx context.Context, key string, v T, ttl time.Durati
 	if err := checkTTL("ttl", ttl); err != nil {
 		return err
 	}
-	b, err := c.encode(key, v)
+	b, err := encode(c, key, v)
 	if err != nil {
 		return err
 	}
@@ -212,11 +222,22 @@ func (c *Cache) Set[T any](ctx context.Context, key string, v T, ttl time.Durati
 }
 
 // Forget removes the value or counter under key and says whether there was one. Forgetting what is
-// not there is (false, nil).
+// not there is (false, nil). It first leaves a short note under the key (twice ComputeTimeout, plus a
+// second) that a Remember already running for the key checks after it stores: a run that began before
+// the Forget and stores the value it read before the write is removed again, so Forget after a write
+// is not undone by a fill that was in flight. Call it after the write has committed.
 func (c *Cache) Forget(ctx context.Context, key string) (bool, error) {
 	k, err := c.key("v", key)
 	if err != nil {
 		return false, err
+	}
+	tk, err := c.key("t", key)
+	if err != nil {
+		return false, err
+	}
+	note := strconv.FormatInt(bites.Now(ctx).UnixNano(), 10)
+	if err := c.o.Store.Set(ctx, tk, []byte(note), 2*c.o.ComputeTimeout+time.Second); err != nil {
+		return false, fmt.Errorf("cache: forget %q: %w", key, err)
 	}
 	ok, err := c.o.Store.Delete(ctx, k)
 	if err != nil {
@@ -325,7 +346,7 @@ func (c *Cache) Remember[T any](ctx context.Context, key string, ttl time.Durati
 		return &job{
 			k: k, key: key, ttl: ttl, ro: ro,
 			fn:    func(ctx context.Context) ([]byte, error) { return compute(ctx, fn) },
-			valid: func(b []byte) bool { var v T; return json.Unmarshal(b, &v) == nil },
+			valid: func(b []byte) bool { _, err := unmarshal[T](b); return err == nil },
 		}
 	}
 	read, found, fresh, err := c.read(ctx, k, key, ro.stale)
@@ -333,23 +354,22 @@ func (c *Cache) Remember[T any](ctx context.Context, key string, ttl time.Durati
 		return zero, err
 	}
 	if found {
-		var v T
-		if err := json.Unmarshal(read, &v); err == nil {
+		if v, err := unmarshal[T](read); err == nil {
 			if !fresh {
 				c.refresh(ctx, newJob())
 			}
 			return v, nil
 		} else {
 			c.o.Log.Warn("cache: an entry does not decode as the type Remember wants, so it is recomputed and replaced",
-				"key", key, "type", fmt.Sprintf("%T", v), "err", err)
+				"key", key, "type", fmt.Sprintf("%T", zero), "err", err)
 		}
 	}
 	b, err := c.wait(ctx, newJob())
 	if err != nil {
 		return zero, err
 	}
-	var v T
-	if err := json.Unmarshal(b, &v); err != nil {
+	v, err := unmarshal[T](b)
+	if err != nil {
 		return zero, fmt.Errorf("cache: the value computed for %q does not decode as %T: %w", key, v, err)
 	}
 	return v, nil
@@ -363,6 +383,9 @@ type job struct {
 	ro     rememberOptions
 	fn     func(context.Context) ([]byte, error)
 	valid  func([]byte) bool
+	// started is the app's now when the run began, before it read the Store: a Forget noted after
+	// it happened while the run was in flight.
+	started time.Time
 }
 
 // compute runs fn and encodes its value; a panic is its error.
@@ -376,7 +399,7 @@ func compute[T any](ctx context.Context, fn func(ctx context.Context) (T, error)
 	if err != nil {
 		return nil, err
 	}
-	return json.Marshal(v)
+	return marshal(v)
 }
 
 type panicError struct {
@@ -449,7 +472,10 @@ func (c *Cache) start(ctx context.Context, j *job) (*flight, bool) {
 }
 
 func (c *Cache) run(ctx context.Context, j *job) ([]byte, error) {
-	if b, ok, err := c.stored(ctx, j); err == nil && ok {
+	j.started = bites.Now(ctx)
+	if b, ok, err := c.stored(ctx, j); err != nil {
+		return nil, err
+	} else if ok {
 		return b, nil
 	}
 	if j.ro.exclusive {
@@ -472,9 +498,39 @@ func (c *Cache) fill(ctx, fnCtx context.Context, j *job) ([]byte, error) {
 		return nil, fmt.Errorf("cache: the value computed for %q is %d bytes encoded, over the limit of %d: cache a smaller value, or raise Options.MaxValueBytes", j.key, len(b), c.o.MaxValueBytes)
 	}
 	if err := c.o.Store.Set(ctx, j.k, b, j.ttl+j.ro.stale); err != nil {
-		return nil, fmt.Errorf("cache: set %q: %w", j.key, err)
+		// The value is computed and the caller is owed it: only the next caller pays for the failure.
+		c.o.Log.Warn("cache: the value was computed but could not be stored, so it is returned and not cached", "key", j.key, "err", err)
+		return b, nil
 	}
+	c.undoIfForgotten(ctx, j, b)
 	return b, nil
+}
+
+// undoIfForgotten removes the value b a run just stored when Forget was called for the key while the
+// run was in flight: the run may have read what the Forget was meant to replace. It removes b only,
+// never a value another caller stored after it.
+func (c *Cache) undoIfForgotten(ctx context.Context, j *job, b []byte) {
+	tk, err := c.key("t", j.key)
+	if err != nil {
+		return
+	}
+	e, ok, err := c.o.Store.Get(ctx, tk)
+	if err != nil {
+		c.o.Log.Warn("cache: could not check whether the key was forgotten while its value was computed", "key", j.key, "err", err)
+		return
+	}
+	if !ok {
+		return
+	}
+	n, err := strconv.ParseInt(string(e.Value), 10, 64)
+	if err != nil || !time.Unix(0, n).After(j.started) {
+		return
+	}
+	if _, err := c.o.Store.DeleteIf(ctx, j.k, b); err != nil {
+		c.o.Log.Warn("cache: the key was forgotten while its value was computed, and the value could not be removed", "key", j.key, "err", err)
+		return
+	}
+	c.o.Log.Info("cache: the key was forgotten while its value was being computed, so the computed value was removed from the cache and only its callers got it", "key", j.key)
 }
 
 // runExclusive is the run of a Remember with Exclusive: it runs the function only while it holds the
@@ -552,4 +608,116 @@ func (c *Cache) refresh(ctx context.Context, j *job) {
 			c.o.Log.Warn("cache: refreshing a stale entry failed; the stale value is served until its window ends", "key", j.key, "err", f.err)
 		}
 	}()
+}
+
+// errShape is the error of a stored value tagged with another shape of the type asked for.
+var errShape = errors.New("cache: the entry was written by another shape of the type")
+
+// shapes holds the tag of each type: a reflect.Type to its string, "" for a type with no struct.
+var shapes sync.Map
+
+// shapeTag is "~" and 16 hex digits of a hash of the JSON shape of T (field names, options and
+// types, through slices, maps and pointers) when T holds a struct, and "" for a number, a string or a
+// collection of them. JSON never starts with "~", and a counter is a number, so a tag can precede a
+// value without a counter or a scalar ever carrying one.
+func shapeTag[T any]() string {
+	t := reflect.TypeFor[T]()
+	if s, ok := shapes.Load(t); ok {
+		return s.(string)
+	}
+	var sb strings.Builder
+	tag := ""
+	if writeShape(&sb, t, map[reflect.Type]bool{}) {
+		h := fnv.New64a()
+		h.Write([]byte(sb.String()))
+		tag = fmt.Sprintf("~%016x~", h.Sum64())
+	}
+	shapes.Store(t, tag)
+	return tag
+}
+
+var (
+	jsonMarshaler = reflect.TypeFor[json.Marshaler]()
+	textMarshaler = reflect.TypeFor[encoding.TextMarshaler]()
+)
+
+// writeShape writes the shape of t to sb and says whether a struct was met.
+func writeShape(sb *strings.Builder, t reflect.Type, seen map[reflect.Type]bool) bool {
+	pt := reflect.PointerTo(t)
+	if t.Implements(jsonMarshaler) || pt.Implements(jsonMarshaler) || t.Implements(textMarshaler) || pt.Implements(textMarshaler) {
+		sb.WriteString("custom:" + t.String() + ";")
+		return false
+	}
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Array:
+		sb.WriteString(t.Kind().String() + "[")
+		r := writeShape(sb, t.Elem(), seen)
+		sb.WriteString("]")
+		return r
+	case reflect.Map:
+		sb.WriteString("map[" + t.Key().Kind().String() + "]")
+		return writeShape(sb, t.Elem(), seen)
+	case reflect.Interface:
+		sb.WriteString("any;")
+		return false
+	case reflect.Struct:
+		if seen[t] {
+			sb.WriteString("recursive:" + t.String() + ";")
+			return true
+		}
+		seen[t] = true
+		sb.WriteString("{")
+		for i := range t.NumField() {
+			f := t.Field(i)
+			if !f.IsExported() && !f.Anonymous {
+				continue
+			}
+			tag := f.Tag.Get("json")
+			if tag == "-" {
+				continue
+			}
+			name, opts, _ := strings.Cut(tag, ",")
+			if name == "" {
+				name = f.Name
+			}
+			sb.WriteString(name + "," + opts + ":")
+			writeShape(sb, f.Type, seen)
+			sb.WriteString(";")
+		}
+		sb.WriteString("}")
+		delete(seen, t)
+		return true
+	default:
+		sb.WriteString(t.Kind().String() + ";")
+		return false
+	}
+}
+
+// marshal encodes v as JSON, after its shape tag when its type has one.
+func marshal[T any](v T) ([]byte, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	tag := shapeTag[T]()
+	if tag == "" {
+		return b, nil
+	}
+	return append([]byte(tag), b...), nil
+}
+
+// unmarshal decodes b as T. A b that carries a tag and a T that has another is an error satisfying
+// errors.Is(err, errShape); an untagged b (a counter, a scalar, a value of another type) and a T
+// without a tag are read as JSON, and fail as before when they do not decode.
+func unmarshal[T any](b []byte) (T, error) {
+	var v T
+	have := ""
+	if len(b) >= 18 && b[0] == '~' && b[17] == '~' {
+		have, b = string(b[:18]), b[18:]
+	}
+	if want := shapeTag[T](); want != "" && have != "" && want != have {
+		return v, errShape
+	}
+	err := json.Unmarshal(b, &v)
+	return v, err
 }

@@ -108,6 +108,24 @@ func (c *Client) For(t testing.TB) *Client {
 	return &Client{tb: t, srv: c.srv, jar: c.jar, hdr: c.hdr}
 }
 
+// ExpectMistake says this test provokes a framework mistake on purpose: a line the app logs with
+// mistake=true, or a panic with a *bites.LinkError from Route.URL, whose message contains
+// contains (see New). A mistake the call does not cover fails the test when it ends, and so does a
+// call that no logged mistake matched. It must be called before the test ends and is for an app
+// that has no logger of its own: with Options.Logger set, bitetest does not read the log, so the
+// call fails the test saying so.
+//
+//	c.ExpectMistake("with no variant chosen")
+//	c.Get("/v").Expect(500)
+func (c *Client) ExpectMistake(contains string) {
+	c.tb.Helper()
+	if !c.srv.watched {
+		c.tb.Fatalf("bitetest: ExpectMistake(%q): the app has a logger of its own (Options.Logger), so bitetest cannot read its log; assert on that logger's output instead", contains)
+		return
+	}
+	c.srv.logs.s.expect(contains)
+}
+
 // ActingAs returns a Client that is signed in as value, with no sign-in request: it puts in the
 // Client the cookie that sessions gives a browser after a handler Sets value, made by that same
 // save and sealed with sessions' own keys, and kept in sessions' own Store when it has one. The

@@ -19,6 +19,9 @@ import (
 func TestARunThatMeetsAnotherInstancesVersionInFlightWaitsAndSucceeds(t *testing.T) {
 	u := os.Getenv("BITES_PG_URL")
 	if u == "" {
+		if os.Getenv("CI") != "" {
+			t.Fatal("CI is set, so a missing service is a failure and not a skip: " + "BITES_PG_URL names no Postgres, so this test that needs one is skipped; for example BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres")
+		}
 		t.Skip("BITES_PG_URL names no Postgres, so this test that needs one is skipped; for example BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres")
 	}
 	ctx := context.Background()

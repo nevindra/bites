@@ -2,9 +2,9 @@
 
 **SqliteMigrateRun.tla models the processes of an application that start together on one SQLite file and each call `Pool.Migrate` on a `sqlite.Pool` of their own, so that each version is applied once and none fails on another's work ([ADR 0122](../../docs/adr/0122-sqlite-is-a-module-of-its-own-with-pgs-shape-over-database-sql-and-modernc.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)). It is the SQLite counterpart of [`pgmigrate-run`](../pgmigrate-run/README.md), and the protocol it keeps is SQLite's, not Postgres's.**
 
-Last verified against the code: a42491f (2026-12-06)
+Last verified against the code: 485e7ec (2026-12-06)
 
-The code read is `modules/sqlite` as it stands uncommitted on a42491f; move the line above to the commit that lands it.
+Verified against the working-tree change of the 2026-12-06 design review (the commit holding it does not exist yet; move the line above to it). Two changes in `modules/sqlite`: `Options.Durable` makes `dsn` set `synchronous` FULL instead of NORMAL, which changes when a commit reaches the disk and nothing about which process holds the write lock or what it reads, so the model is unchanged; and `appliedVersion` accepts a recorded checksum through `migrate.Migration.Matches` (the CRLF-normalised checksum and the old raw one) where it compared with `Checksum()`, which only widens what one process's code accepts of its own history. The checksums stay outside the model (see What it leaves out), held by `TestAPoolMigratesTheSetsItIsGivenOnceAndRefusesAChangedVersion` and the `Matches` tests of `modules/migrate`.
 
 Sources: `modules/sqlite/open.go` (Pool.Migrate, dsn), `modules/sqlite/migrate.go` (runMigrations, migrateStep, appliedVersion), `modules/sqlite/tx.go` (Tx), `modules/sqlite/driver.go` (conn.BeginTx)
 

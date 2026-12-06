@@ -18,6 +18,7 @@ const CloseNormal uint16
 const ClosePolicyViolation uint16
 const CloseServiceRestart uint16
 const CloseTryAgainLater uint16
+const CloseUnauthorized uint16
 const CloseUnsupportedData uint16
 const DefaultCSP
 const DefaultPermissionsPolicy
@@ -241,6 +242,7 @@ field SessionOptions.NotSecure bool
 field SessionOptions.Path string
 field SessionOptions.RefreshAfter time.Duration
 field SessionOptions.SameSite SameSite
+field SessionOptions.Sockets SocketCloser
 field SessionOptions.Store SessionStore
 field SetCookie.Domain string
 field SetCookie.Expires time.Time
@@ -283,7 +285,7 @@ field TrustedProxies.Header string
 field TrustedProxies.Prefixes []netip.Prefix
 field TrustedProxies.UnixSockets bool
 field WebSocketCompression.MinSize int
-func APIKey(header string, key Secret) Policy
+func APIKey(header string, key Secret, more ...Secret) Policy
 func AcceptUnknownMembers() RouteOption
 func AcceptUnknownQueryKeys() RouteOption
 func AccessLog(opts ...AccessLogOptions) Observer
@@ -295,7 +297,7 @@ func AnyOf(p Policy, more ...Policy) Policy
 func Authenticated[T any]() Policy
 func BadGateway(format string, args ...any) *StatusError
 func BadRequest(format string, args ...any) *StatusError
-func BearerToken(token Secret) Policy
+func BearerToken(token Secret, more ...Secret) Policy
 func BodyTimeout(d time.Duration) RouteOption
 func CORS(o CORSOptions) Middleware
 func CSRF(o CSRFOptions) Middleware
@@ -452,6 +454,8 @@ method JSONSchema.Check func() error
 method Key.Format func(f fmt.State, verb rune)
 method Key.GoString func() string
 method Key.LogValue func() slog.Value
+method Key.MarshalJSON func() ([]byte, error)
+method Key.MarshalText func() ([]byte, error)
 method Key.String func() string
 method Key.UnmarshalText func(text []byte) error
 method LinkError.Error func() string
@@ -576,8 +580,10 @@ method SessionStore.Touch func(ctx context.Context, id string, expires time.Time
 method Sessions.RevokeOwner func(ctx context.Context, owner string) (int, error)
 method Signer.SignURL func[In any](route Route[In], in In, expires time.Time) (string, error)
 method Socket.Close func(status uint16, reason string) error
+method Socket.CloseAt func(t time.Time, status uint16, reason string) error
 method Socket.Context func() context.Context
 method Socket.Send func(v Out) error
+method SocketCloser.Close func(owner string, status uint16, reason string) (int, error)
 method SocketObserver.SocketClosed func(route string, info CloseInfo)
 method SocketObserver.SocketOpened func(route string)
 method SocketObserver.SocketPongMissed func(route string)
@@ -701,6 +707,7 @@ type Session[T any] struct
 type Sessions[T any] struct
 type SetCookie struct
 type Signer struct
+type SocketCloser interface
 type SocketObserver interface
 type Socket[Out any] struct
 type SpanID [8]byte

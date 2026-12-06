@@ -172,7 +172,7 @@ func TestAHeaderFieldXAPIKeyIsReadFromXAPIKeyAndItsErrorIsLocatedThere(t *testin
 	}
 }
 
-func TestACookieIsReadByNameAndARepeatedOneIsA400(t *testing.T) {
+func TestACookieIsReadByNameAndARepeatedOneTakesTheFirst(t *testing.T) {
 	type in struct {
 		SessionID string            `cookie:"session_id"`
 		Theme     bites.Opt[string] `cookie:"theme"`
@@ -183,7 +183,9 @@ func TestACookieIsReadByNameAndARepeatedOneIsA400(t *testing.T) {
 		t.Fatalf("%s", r.Text())
 	}
 	r = srv.Do(bitetest.Request{Method: "GET", Target: "/c", Header: map[string][]string{"Cookie": {`session_id=a; session_id=b`}}})
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"cookie.session_id","message":"sent more than once"}]}`)
+	if want := `{"session_id":"a"}`; !strings.HasPrefix(r.Text(), `{"session_id":"a"`) {
+		t.Fatalf("%s, want the first value %s", r.Text(), want)
+	}
 }
 
 func TestTheNamingPolicyOfTheAppRenamesTheBodyAndATagIsReadAsWritten(t *testing.T) {

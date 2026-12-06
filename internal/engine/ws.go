@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nevindra/bites/internal/clock"
 	"github.com/nevindra/bites/internal/wheel"
 	"github.com/nevindra/bites/internal/wire"
 	"github.com/nevindra/bites/internal/ws"
@@ -332,6 +333,9 @@ func (w *WS) Context() context.Context { return &w.ctx }
 
 // Logger is the logger of the server the socket belongs to.
 func (w *WS) Logger() *slog.Logger { return w.c.srv.o.Logger }
+
+// Clock is the clock of the server the socket belongs to, the app's Options.Clock.
+func (w *WS) Clock() clock.Clock { return w.c.srv.o.Clock }
 
 // Join records that the socket is in the set key names, which fn is called to leave when the
 // socket ends (a Topic removes it). A socket that has ended calls fn at once.

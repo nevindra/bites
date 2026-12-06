@@ -79,7 +79,13 @@ type S3Options struct {
 	// 5 GiB, which S3 takes in one request, or negative is refused.
 	MaxSize int64
 	// HTTPClient makes the requests: an *http.Client, or the httpclient module's *Client, whose
-	// failures say whether the request was sent and which retries what is safe. Nil is a
+	// failures say whether the request was sent and which retries what is safe. Give S3 a Client of
+	// its own: NewS3 refuses an httpclient.Client whose Timeout is zero (30 seconds for each attempt
+	// from the request to the last byte of its body) or whose MaxResponseBody is under MaxSize, since
+	// either stops a large object. The calls that do the same work when repeated (all but the two
+	// that begin and end a multipart upload) are declared idempotent with httpclient.Idempotent, and
+	// a part held in memory has GetBody, so a Client with Retry repeats them; a body streamed from
+	// the caller is sent once. Nil is a
 	// *http.Client with a transport that keeps up to 32 idle connections to the store and waits 60
 	// seconds for its answer, and no timeout of its own: an object is streamed, so the request's
 	// context is the bound. A client given has the same responsibility, and must not follow
@@ -148,6 +154,13 @@ func NewS3(o S3Options) *S3 {
 		tr.ResponseHeaderTimeout = 60 * time.Second
 		hc = &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}
+	if c, ok := hc.(*httpclient.Client); ok {
+		if co := c.Options(); co.Timeout == 0 && o.MaxSize > 30<<20 {
+			refuse("HTTPClient is an httpclient.Client with the default Timeout, 30 seconds for each attempt from the request to the last byte of its body, which stops an object that takes longer to stream: give S3 an httpclient.Client of its own with Timeout set for the largest object over your slowest link (MaxSize is %d bytes, which takes %s at 1 MiB/s), or lower MaxSize to 30 MiB or less", o.MaxSize, (time.Duration(o.MaxSize>>20) * time.Second))
+		} else if co.MaxResponseBody != 0 && co.MaxResponseBody < o.MaxSize || co.MaxResponseBody == 0 && 10<<20 < o.MaxSize {
+			refuse("HTTPClient is an httpclient.Client whose MaxResponseBody (%s) is under S3Options.MaxSize (%d bytes), so Open fails on a large object: raise its MaxResponseBody to at least MaxSize in an httpclient.Client of its own for S3, or lower MaxSize", capText(co.MaxResponseBody), o.MaxSize)
+		}
+	}
 	return &S3{
 		creds:  o.Credentials,
 		region: o.Region,
@@ -157,6 +170,13 @@ func NewS3(o S3Options) *S3 {
 		hc:     hc,
 		clock:  o.Clock,
 	}
+}
+
+func capText(n int64) string {
+	if n == 0 {
+		return "10 MiB, the default"
+	}
+	return fmt.Sprintf("%d bytes", n)
 }
 
 // signer returns the signer for one request, with the credentials the application's function gives
@@ -209,6 +229,12 @@ func (s *S3) send(ctx context.Context, c call) (*http.Response, error) {
 		return nil, err
 	}
 	var sent atomic.Bool
+	if c.method != "POST" {
+		// Every call but the two that begin and end a multipart upload does the same work when it is
+		// repeated (a PUT of the same bytes, a DELETE, a GET), so an httpclient.Client may repeat
+		// it after it was sent; it is a declaration only that client reads.
+		ctx = httpclient.Idempotent(ctx, true)
+	}
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteHeaders: func() { sent.Store(true) }})
 	req, err := http.NewRequestWithContext(ctx, c.method, u, nil)
 	if err != nil {
@@ -219,6 +245,14 @@ func (s *S3) send(ctx context.Context, c call) (*http.Response, error) {
 	if c.body != nil {
 		payload = unsignedPayload
 		req.Body = io.NopCloser(c.body)
+		if br, ok := c.body.(*bytes.Reader); ok {
+			// A part held in memory can be sent again, so the retries of an httpclient.Client apply
+			// to it; a body streamed from the caller cannot, and is sent once.
+			req.GetBody = func() (io.ReadCloser, error) {
+				br.Seek(0, io.SeekStart)
+				return io.NopCloser(br), nil
+			}
+		}
 		req.ContentLength = c.length
 		if c.length == 0 {
 			req.Body = http.NoBody

@@ -81,7 +81,7 @@ app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Shop", Version: "1.0.0"
 
 - What it returns is the name, whether or not the default would collide.
 - `.Request`, `.RequestOpen` or `.Response` is still added after it for a type whose request and response schemas differ.
-- A name with a character outside `A-Z a-z 0-9 . - _`, one name for two types, and a name another type has by default are refused when the app starts serving. The refusal names both types and the line that called `OpenAPI`.
+- A name with a character outside `A-Z a-z 0-9 . - _`, one name for two types, and a name another type has by default are refused by `app.Check()`. The refusal names both types and the line that called `OpenAPI`.
 
 ### Behind a proxy
 
@@ -120,7 +120,7 @@ Every typed route becomes an operation that lists its parameters, its request bo
 
 **Parameters.** The fields tagged `path`, `query`, `header` and `cookie` are parameters, named by their tags.
 
-- A list is an array. A `query:"tags,comma"` list in a query is an array with `style: form` and `explode: false`. In a header it has `style: simple`.
+- A list is an array. A `query:"tags,comma"` list in a query is an array with `style: form` and `explode: false`. A header list needs no tag option: it is an array in the header default style, `simple`.
 - A map in a query is an object with `style: deepObject` and `explode: true`. It has `additionalProperties` (the value's schema), `maxProperties` from its bound, and `propertyNames` when its key type lists the keys allowed.
 - An `Opt` is not required. A path parameter always is.
 - A field a [Provider](./providers.md) fills is not a parameter and not a body.

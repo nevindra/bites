@@ -44,6 +44,10 @@ type SocketOwners struct {
 	stop func()
 }
 
+// SocketOwners is a bites.SocketCloser: given as SessionOptions.Sockets, Sessions.RevokeOwner closes
+// the owner's sockets with it.
+var _ bites.SocketCloser = (*SocketOwners)(nil)
+
 // SocketOwnersOptions are the settings of a SocketOwners. The zero value is valid.
 type SocketOwnersOptions struct {
 	// OnGap replaces what happens when the broker reports that orders may have been lost (for

@@ -83,7 +83,7 @@ Strict-Transport-Security: max-age=31536000
 
 ### Pages that serve HTML
 
-Give them their own policy on their own Router. A header your handler sets is invisible to middleware, and a browser that receives two policies enforces both.
+Give them their own policy on their own Router. A header your handler sets is kept: `SecurityHeaders` adds only the headers the answer lacks, and two of them in one chain send each header once, the nearer one's.
 
 The frame policy is the CSP's `frame-ancestors`, and `X-Frame-Options` follows it. A policy without `frame-ancestors` is refused, since it would leave the pages frameable.
 
@@ -326,7 +326,7 @@ app.Provide(func(ctx context.Context, tok bites.BearerCredential) (Claims, error
 
 - **The key decides the algorithm.** A key is made with `jwt.HS256`, `jwt.RS256` or `jwt.ES256`. A token whose header names another algorithm, `none` included, is refused before its signature is read.
 - **Keys rotate by `kid`.** `jwt.Keys(old, new)` holds a fixed set, and a token must name its key when there are several. `jwt.JWKS` fetches your identity provider's set on the first token, again after an hour, and when a token names a key it lacks, at most once a minute whatever clients send.
-- **The claims.** `exp` is required. `exp`, `nbf` and `iat` are checked on the app's clock with 30 seconds of leeway (`Leeway`). `iss` and `aud` are checked when `Issuers` and `Audiences` are not empty: the token's `iss` must be one of the list and its `aud` must hold one of the other. Give both whenever the key set is shared with other services. The payload is then decoded into your type.
+- **The claims.** `exp` is required. `exp`, `nbf` and `iat` are checked on the app's clock with 30 seconds of leeway (`Leeway`). `aud` is always checked: `Audiences` is required, and the token's `aud` must hold one of them. `iss` is checked when `Issuers` is not empty: give it whenever the key set is shared with other services. A key private to your app may set `AnyAudience: true` instead of `Audiences`. The payload is then decoded into your type.
 - **Scopes.** Give the claim the type `jwt.Scopes` and a Policy asks `c.Scope.Has("orders:write")`, whether the provider sends `scope` as a string or `scp` as an array. Roles in a nested object (Keycloak's `realm_access.roles`) are a field of your own type. The module verifies tokens and does not issue them. A browser's sign-in is a session.
 - **The answers.** A bad, expired or foreign token is a 401 with `error="invalid_token"`. Its detail says which check failed (`the token has expired`, `the signature is not valid`, `the issuer is not the expected one`), and never the token or what was expected. A key set endpoint that is down is a 500, logged, and clients keep their tokens. Return the error `Verify` gave, as in the snippet: it already is the 401.
 - **No token.** A request with no Bearer header is the framework's own 401 and never reaches your Provider. For a token you read from somewhere else (a cookie) and find empty, `v.Verify(ctx, "")` is `jwt.ErrNoToken`. That is an absent credential that `AnyOf` passes to the next policy. A token that is there and not good stops at once.
@@ -416,7 +416,7 @@ The [`auth` module](../reference/auth.md) is a sign-in as one call, so the handl
 
 `Attempt` does all of this:
 
-- Takes one try from a limit per email.
+- Takes one try from a strict limit per email and client address, then one from a looser limit per email.
 - Finds the account.
 - Checks the password. An email with no account is checked against a decoy hash, so the answer does not come sooner.
 - Answers the same 401 for a wrong password, an unknown email and an account with no password.
@@ -440,7 +440,8 @@ accounts := auth.New(auth.Options[Account]{
 	SetHash: func(ctx context.Context, a Account, hash string) error {
 		return setPassword.ExecOne(ctx, db, a.ID, hash)
 	},
-	PerEmail: limit.NewRate(limit.RateOptions{Name: "login-email", Limit: 5, Period: time.Minute, Store: limits}),
+	PerClient: limit.NewRate(limit.RateOptions{Name: "login-client", Limit: 5, Period: time.Minute, Store: limits}),
+	PerEmail:  limit.NewRate(limit.RateOptions{Name: "login-email", Limit: 50, Period: time.Minute, Store: limits}),
 })
 
 type Credentials struct {
@@ -460,11 +461,19 @@ func (a *Auth) SignUp(ctx context.Context, in struct{ Body Credentials }) (bites
 	return bites.Created[User]{Body: acct.User(), Location: "/me"}, nil
 }
 
+// Client is the Provider of the address the request came from.
+type Client struct{ Addr netip.Addr }
+
+func clientOf(ctx context.Context, req bites.Request) (Client, error) {
+	return Client{Addr: req.ClientAddr()}, nil
+}
+
 func (a *Auth) LogIn(ctx context.Context, in struct {
+	Client  Client
 	Session bites.Session[Login]
 	Body    Credentials
 }) (User, error) {
-	acct, err := a.accounts.Attempt(ctx, in.Body.Email, in.Body.Password)
+	acct, err := a.accounts.Attempt(ctx, in.Client.Addr, in.Body.Email, in.Body.Password)
 	if err != nil {
 		return User{}, err // a 401 (auth.ErrInvalidCredentials) or a 429 with Retry-After
 	}
@@ -474,9 +483,11 @@ func (a *Auth) LogIn(ctx context.Context, in struct {
 ```
 
 - **Give the route `bites.ErrorStatuses(401, 429)`**, since the API document cannot see inside the handler.
-- **The limit by email is not the limit by address.** `Attempt` limits the tries at one account, so a guesser who spreads over many accounts is not slowed by it. Put a `limit.Rate` keyed by the client address on the route as well, as [Limiting requests](#limiting-requests) shows.
-- **Give `PerEmail` a shared store** (`pgratelimit` or `redisratelimit`) when the application runs more than one instance, or each instance counts its own five.
-- **The limit can be used to lock an account out.** Anyone can spend an address's five tries a minute, so its owner is told to retry after a few seconds for as long as the attacker keeps trying. That is the price of a limit that does not say which emails exist. A limit by address cannot do it, and a lock that lasts longer than the Period would be worse.
+- **Register `clientOf` with `Provide`** on the sign-in route's Router. `Attempt` takes the address from the handler because only the request has it; the zero `netip.Addr` is one shared bucket for every request with no address.
+- **`PerClient` is keyed on email and address.** A guesser is stopped at its own address, so it cannot lock the owner out from another. An IPv6 address counts as its `/64`. Its limit is **5 tries a minute** here.
+- **`PerEmail` is the looser cap behind it**, keyed on the email alone: **50 tries a minute** here. It bounds guesses spread over many addresses. Every attempt counts against it, the owner's too, so a botnet that spends the 50 still locks the owner out until the minute ends.
+- **A guesser is also slowed by address across accounts.** Put a `limit.Rate` keyed by the client address on the route as well, as [Limiting requests](#limiting-requests) shows.
+- **Give both a shared store** (`pgratelimit` or `redisratelimit`) when the application runs more than one instance, or each instance counts its own.
 - **A store that fails is a 500, not an open door.** When the limit's store cannot be reached the sign-in is refused.
 - **A stored hash that cannot be read is a 500 that names the cause**, not a wrong password. A damaged row is for the application to see.
 - **A failure to store a stronger hash is a logged warning and the sign-in succeeds**, since the password was right. The hash is tried again at the next sign-in.
@@ -634,6 +645,7 @@ HTTP/1.1 200 OK
 Set-Cookie: __Host-session=5Xq...; Path=/; Max-Age=86400; HttpOnly; Secure; SameSite=Lax
 ```
 
+- **A cross-site session needs CSRF.** With `SameSite: bites.NoSameSite`, `Check` refuses a route that changes state and reads the session unless `CSRF` is on the app or the route.
 - **The cookie is safe by default**: `HttpOnly`, `Secure`, `SameSite=Lax`, and the `__Host-` prefix. A browser accepts that prefix only from this host over HTTPS, so a sibling subdomain cannot plant one. Browsers treat `localhost` as secure, so development over plain HTTP works.
 - **The session lives `MaxAge`** (**24 hours**) from its last `Set`. The expiry is sealed inside, so a cookie kept longer does not keep the session. To make it slide, see [a sliding session](#a-sliding-session).
 - **Keys rotate.** Put the new key first. Keep the old one after it until the longest session has expired, then drop it.
@@ -685,7 +697,7 @@ func revoke(ctx context.Context, logins *bites.Sessions[Login], userID int64) (i
 
 Disable the user in your own database first, and make the `User` Provider refuse a disabled user on every request. A request that was already running can save its session back after the revocation, and the Provider is what refuses it.
 
-A user's open WebSockets are closed by the same handler, with [`SocketOwners`](./websockets.md#closing-every-socket-of-one-user).
+A user's open WebSockets are closed by the same call when the sessions are given the `SocketOwners` as `SessionOptions.Sockets` ([WebSockets](./websockets.md#closing-every-socket-of-one-user)).
 
 To sign out everywhere else, for a password change, call [`RevokeOthers`](../reference/security.md#sessionrevokeothers) on the session in hand. It ends every other session of the same user now and keeps this one, so the browser needs no new cookie and the handler returns none.
 
@@ -892,7 +904,7 @@ func linkExpires(t *testing.T) {
 
 - **The method, the path and the query are signed.** A link signed for `GET` also opens a HEAD request and no other method. A one-click unsubscribe (a POST route) is signed for `POST` by its own route.
   - The path is the one your app routes, percent-encoded as the client will send it, and the query is as `url.Values.Encode` writes it. A mail client or proxy that re-encodes the URL breaks the signature, so test the link through the path it will take.
-- **The host is not signed.** Behind a proxy, sign the path the app routes and give the result to [`Request.PublicURL`](../reference/middleware.md#requestpublicurl), which adds the scheme, the host and the proxy's prefix. In a mail sent by a worker with no request, write the public address of the site yourself in front of the signed path.
+- **The host is not signed, and `Options.Hosts` must be set.** `Check` refuses a route behind `SignedURL` on an app that lists no hosts. Behind a proxy, sign the path the app routes and give the result to [`Request.PublicURL`](../reference/middleware.md#requestpublicurl), which adds the scheme, the host and the proxy's prefix. In a mail sent by a worker with no request, write the public address of the site yourself in front of the signed path.
 - **`expires` and `signature` are the framework's query parameters.** A `query` field or a Provider that reads either is refused when the route is registered, and `RejectUnknownQueryKeys` lets them through. The API document lists them as required and states the 401 and the 403.
 - **A link or a token on one route is [`AnyOf`](../reference/policies.md#anyof).** Write `app.Require(bites.AnyOf(bites.SignedURL(signer), bites.BearerToken(token)))`. A valid link opens the route with no token. A bad link is a 403 and never falls back to the token. With neither, the answer is a 401. The route's plain `Route.URL` is the unsigned path there, and `SignURL` makes the link.
 - **Rotate keys as you do for sessions.** `bites.NewSigner(newKey, oldKey)` signs with `newKey` and still accepts links made with `oldKey`. Drop `oldKey` once the last link it signed has expired. Dropping a key voids every link it signed, which is how you revoke all of them.
@@ -1005,9 +1017,10 @@ auth := &Auth{accounts: accounts}
 perIP := limit.NewRate(limit.RateOptions{Name: "api", Limit: 600, Period: time.Minute})
 perUser := limit.NewRate(limit.RateOptions{Name: "user", Limit: 60, Period: time.Minute})
 app.Use(bites.RequestID(), bites.SecurityHeaders(), perIP)
-api := app.Require(bites.Authenticated[User]()).Group("/api") // signed in
-api.Provide(auth.LimitedUser(perUser))
-api.Get("/me", profile, bites.ErrorStatuses(429))
+api := app.Public().Group("/api")
+api.Provide(auth.LimitedUser(perUser)) // before Require, so the policy sees the limited User
+signedIn := api.Require(bites.Authenticated[User]())
+signedIn.Get("/me", profile, bites.ErrorStatuses(429))
 ```
 
 ## Testing them

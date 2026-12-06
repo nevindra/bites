@@ -5,10 +5,11 @@
 //	accounts := auth.New(auth.Options[Account]{
 //		Find:     func(ctx context.Context, email auth.Email) (Account, string, error) { ... }, // the account and its hash
 //		SetHash:  func(ctx context.Context, a Account, hash string) error { ... },           // a stronger hash, after a sign-in
-//		PerEmail: limit.NewRate(limit.RateOptions{Name: "login-email", Limit: 5, Period: time.Minute}),
+//		PerClient: limit.NewRate(limit.RateOptions{Name: "login-client", Limit: 5, Period: time.Minute}),
+//		PerEmail:  limit.NewRate(limit.RateOptions{Name: "login-email", Limit: 50, Period: time.Minute}),
 //	})
 //
-//	acct, err := accounts.Attempt(ctx, in.Body.Email, in.Body.Password) // a 401, a 429 or the account
+//	acct, err := accounts.Attempt(ctx, in.Client.Addr, in.Body.Email, in.Body.Password) // a 401, a 429 or the account
 //	in.Session.Set(Login{UserID: acct.ID})                              // the session stays in the handler
 //
 // The module owns the steps of a sign-in that an application gets wrong by leaving one out, and
@@ -25,6 +26,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"path/filepath"
 	"runtime"
 
@@ -52,8 +54,8 @@ func (invalidCredentials) HTTPError() *bites.StatusError { return bites.Unauthor
 // lists the status with bites.ErrorStatuses(401) when the API document should show it.
 var ErrInvalidCredentials error = invalidCredentials{}
 
-// Options says where an application keeps its accounts. Find, SetHash and PerEmail are required:
-// New panics naming the line that called it for a nil one, since a sign-in without a limit or
+// Options says where an application keeps its accounts. Find, SetHash, PerClient and PerEmail are
+// required: New panics naming the line that called it for a nil one, since a sign-in without a limit or
 // without a way to store a stronger hash is a hole, and there is no switch to turn the limit off.
 type Options[A any] struct {
 	// Find returns the account with the email and its stored hash, the whole PHC string of the
@@ -74,13 +76,23 @@ type Options[A any] struct {
 	// the old hash kept. Required.
 	SetHash func(ctx context.Context, a A, hash string) error
 
-	// PerEmail is the limit of tries per email: Attempt takes one try from it for every attempt,
-	// before it looks the email up, so an email with no account spends tries as one with an
-	// account does and the 429 does not say which emails exist. Make it with limit.NewRate and a
-	// Name of its own, such as "login-email", 5 tries a Minute; give it a Store (pgratelimit,
-	// redisratelimit) when the application runs more than one instance, so the limit holds across
-	// them. The limit by client address is a middleware of the route, since only the request has
-	// it. Required.
+	// PerClient is the strict limit of tries: Attempt takes one try from it for every attempt,
+	// keyed on the email and the client address together, before it looks the email up, so a
+	// guesser is stopped at its own address and cannot lock the account's owner out from another,
+	// and an email with no account spends tries as one with an account does, so the 429 does not
+	// say which emails exist. An IPv4 address counts as itself and an IPv6 one as its /64. Make it
+	// with limit.NewRate and a Name of its own, such as "login-client", 5 tries a Minute; give it a
+	// Store (pgratelimit, redisratelimit) when the application runs more than one instance, so the
+	// limit holds across them. Required.
+	PerClient *limit.Rate
+
+	// PerEmail is the looser limit behind PerClient: Attempt takes one try from it, keyed on the
+	// email alone, for every attempt PerClient allowed, so guesses spread over many addresses are
+	// still bounded for one account. Give it several times PerClient's rate, such as 50 tries a
+	// Minute (10 times the 5 of PerClient): the closer it is to PerClient, the less it is worth to
+	// an attacker who wants to lock the owner out, since every attempt counts against it, the
+	// owner's included. Make it with limit.NewRate and a Name of its own, such as "login-email".
+	// Required.
 	PerEmail *limit.Rate
 
 	// Hasher hashes and checks the passwords. Nil is a Hasher the module makes with the password
@@ -100,7 +112,7 @@ type Accounts[A any] struct {
 
 // New returns the Accounts of o. It connects to nothing and reads no account. It panics, with
 // `auth.New: <reason>` and `registered at file.go:N` naming the line that called it, when Find,
-// SetHash or PerEmail is nil.
+// SetHash, PerClient or PerEmail is nil.
 func New[A any](o Options[A]) *Accounts[A] {
 	_, file, line, _ := runtime.Caller(1)
 	fail := func(format string, args ...any) {
@@ -111,8 +123,10 @@ func New[A any](o Options[A]) *Accounts[A] {
 		fail("Find is nil: give the function that returns the account with the email and its stored hash (a 404 error when there is none), such as func(ctx context.Context, email auth.Email) (Account, string, error)")
 	case o.SetHash == nil:
 		fail("SetHash is nil: give the function that stores a stronger hash for an account after a sign-in, such as func(ctx context.Context, a Account, hash string) error that updates the password column")
+	case o.PerClient == nil:
+		fail("PerClient is nil: a sign-in without a limit of tries per email and client address can be guessed at without end, and there is no switch to turn it off: give limit.NewRate(limit.RateOptions{Name: \"login-client\", Limit: 5, Period: time.Minute})")
 	case o.PerEmail == nil:
-		fail("PerEmail is nil: a sign-in without a limit of tries per email can be guessed at without end, and there is no switch to turn it off: give limit.NewRate(limit.RateOptions{Name: \"login-email\", Limit: 5, Period: time.Minute})")
+		fail("PerEmail is nil: a sign-in without a limit of tries per email can be guessed at from many addresses without end, and there is no switch to turn it off: give limit.NewRate(limit.RateOptions{Name: \"login-email\", Limit: 50, Period: time.Minute})")
 	}
 	h := o.Hasher
 	if h == nil {
@@ -124,10 +138,11 @@ func New[A any](o Options[A]) *Accounts[A] {
 // Attempt signs an email and a password in against the accounts, and returns the account. It does
 // these things, in this order, so that an application does not write them and cannot leave one out:
 //
-//  1. It takes one try from PerEmail for the email, before it looks anything up. The sixth try
-//     in a minute (a limit of 5) is a 429 with Retry-After, for an email that has an account and for one that
-//     has none alike. A store that fails is an error and a 500: the sign-in is refused, never
-//     let through unlimited.
+//  1. It takes one try from PerClient for the email and client address together, then one from
+//     PerEmail for the email, before it looks anything up. The sixth try in a minute (a limit of 5)
+//     from one address is a 429 with Retry-After, for an email that has an account and for one that
+//     has none alike, and it spends nothing of PerEmail. A store that fails is an error and a 500:
+//     the sign-in is refused, never let through unlimited.
 //  2. It calls Find. An email with no account (an error that is a 404) is checked against a decoy
 //     hash, so the call takes as long as for an account and the answer does not say which emails
 //     are registered; any other error of Find is returned as a 500.
@@ -150,11 +165,14 @@ func New[A any](o Options[A]) *Accounts[A] {
 // The decoy hash is made by the first check that needs it, so the first unknown email a process
 // answers takes two hashes and the others one: a slower answer once per process, which tells an
 // attacker of one request that the address has no account, and tells nothing across requests.
-func (a *Accounts[A]) Attempt(ctx context.Context, email Email, plain string) (A, error) {
+func (a *Accounts[A]) Attempt(ctx context.Context, client netip.Addr, email Email, plain string) (A, error) {
 	var zero A
 	email = canonical(email)
 	if len(email) > maxEmail {
 		return zero, ErrInvalidCredentials
+	}
+	if err := a.o.PerClient.Allow(ctx, string(email)+"|"+clientKey(client)); err != nil {
+		return zero, err
 	}
 	if err := a.o.PerEmail.Allow(ctx, string(email)); err != nil {
 		return zero, err
@@ -182,6 +200,20 @@ func (a *Accounts[A]) Attempt(ctx context.Context, email Email, plain string) (A
 		}
 	}
 	return acct, nil
+}
+
+// clientKey is the part of the strict limit's key that names the client: an IPv4 address as it is,
+// an IPv6 one as its /64 (one subscriber holds the whole of it), the zero Addr as "unknown", which
+// every request with no address shares.
+func clientKey(a netip.Addr) string {
+	a = a.Unmap()
+	switch {
+	case !a.IsValid():
+		return "unknown"
+	case a.Is6():
+		return netip.PrefixFrom(a, 64).Masked().String()
+	}
+	return a.String()
 }
 
 // Hash returns the hash to store for a new account's password, a PHC string of the Hasher's

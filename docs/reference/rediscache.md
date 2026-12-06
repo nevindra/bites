@@ -55,3 +55,17 @@ func (s *Store) Check(ctx context.Context) error
 ```
 
 Check pings the server. The app calls it at start when the Store is given to `Manage`, so a wrong address or credential stops the app before it serves, with `rediscache: the server does not answer a PING, so the cache cannot work: check the client's address and credentials: <error>`, instead of failing the first request that caches.
+
+### `rediscache.Store.Get`, `rediscache.Store.Set`, `rediscache.Store.Add`, `rediscache.Store.Delete`, `rediscache.Store.DeleteIf`, `rediscache.Store.ExtendIf`, `rediscache.Store.Increment`
+
+```go
+func (s *Store) Get(ctx context.Context, key string) (cache.Entry, bool, error)
+func (s *Store) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error
+func (s *Store) Add(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error)
+func (s *Store) Delete(ctx context.Context, key string) (bool, error)
+func (s *Store) DeleteIf(ctx context.Context, key string, value []byte) (bool, error)
+func (s *Store) ExtendIf(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error)
+func (s *Store) Increment(ctx context.Context, key string, delta int64, ttl time.Duration) (int64, error)
+```
+
+The seven methods of [`cache.Store`](./cache.md#cachestore) on Redis and Valkey, each one Lua script on one key, so each is atomic across every instance and a cluster spreads the cache over its shards. Time is the app's clock (`bites.Now(ctx)`): the end of an entry is a field of its hash, and Redis's own TTL only frees space.

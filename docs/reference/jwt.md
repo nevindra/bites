@@ -90,13 +90,14 @@ type Config struct {
 	Keys      KeySource
 	Issuers   []string
 	Audiences []string
+	AnyAudience bool
 	Leeway    time.Duration
 	Clock     bites.Clock
 	MaxSize   int
 }
 ```
 
-Config configures `New`. `Keys` is required. `Issuers`, when not empty, are the `iss` values accepted: the token's `iss` must equal one of them. `Audiences`, when not empty, are the `aud` values accepted: the token's `aud` (a string or an array) must hold at least one of them. Empty checks nothing and so accepts a token from any issuer the key source has a key for: give both whenever the key source is shared. `Leeway` is the clock skew allowed for `exp`, `nbf` and `iat`: 30 seconds when zero, refused when negative or over 5 minutes. `Clock` is the clock the app was given (`bites.Options.Clock`), the real clock when nil. `MaxSize` is the longest token accepted in bytes, 8192 when zero, refused when negative.
+Config configures `New`. `Keys` is required. `Issuers`, when not empty, are the `iss` values accepted: the token's `iss` must equal one of them. `Audiences` are the `aud` values accepted: the token's `aud` (a string or an array) must hold at least one of them. It is required, because a verifier that checks no audience accepts a token the issuer made for another application. `AnyAudience`, when true, accepts any `aud` and is the one way to leave `Audiences` empty: use it only when the key is private to the app. `New` panics for empty `Audiences` without `AnyAudience`, and for both set. Empty `Issuers` checks no issuer: give it whenever the key source is shared. `Leeway` is the clock skew allowed for `exp`, `nbf` and `iat`: 30 seconds when zero, refused when negative or over 5 minutes. `Clock` is the clock the app was given (`bites.Options.Clock`), the real clock when nil. `MaxSize` is the longest token accepted in bytes, 8192 when zero, refused when negative.
 
 ### `jwt.Scopes`
 
@@ -144,7 +145,7 @@ Verifier verifies tokens and decodes their claims into `C`. It is safe for concu
 func New[C any](cfg Config) *Verifier[C]
 ```
 
-New returns a `Verifier` of `C`. It panics, with a message starting `jwt.New: ` and ending with the file and line of the call, for a nil `Keys`, a `Leeway` out of range and a negative `MaxSize`.
+New returns a `Verifier` of `C`. It panics, with a message starting `jwt.New: ` and ending with the file and line of the call, for a nil `Keys`, a `Leeway` out of range, a negative `MaxSize`, empty `Audiences` without `AnyAudience`, and `AnyAudience` with `Audiences`.
 
 ### `jwt.Verifier.Verify`
 
@@ -153,6 +154,22 @@ func (v *Verifier[C]) Verify(ctx context.Context, token string) (C, error)
 ```
 
 Verify checks the token and decodes its claims into a `C`; call it from a Provider that asks for a `bites.BearerCredential`, with `string(tok)`, and return its error as it is. An empty token is `ErrNoToken`. It checks, in this order: the size, the three strict base64url parts and the header (`crit` is refused), the key the `kid` names, that the header's `alg` is the key's algorithm, the signature, and only then the claims: `exp` is required, then `exp`, `nbf` and `iat` against the clock and the leeway, `iss` and `aud`. Unknown claims are ignored.
+
+### `jwt.Expiry`
+
+```go
+type Expiry struct{ Exp float64 }
+```
+
+Expiry is the `exp` claim of a token, for a claims type to embed. `Verify` has checked that it is there and has not passed. A WebSocket is authenticated once, at the handshake, so its handler closes the socket when the token expires: `s.CloseAt(in.Claims.ExpiresAt(), bites.CloseUnauthorized, "token expired")` ([`Socket.CloseAt`](./websocket.md#socketcloseat)). `Exp` is in seconds since the Unix epoch, as the token states it.
+
+### `jwt.Expiry.ExpiresAt`
+
+```go
+func (e Expiry) ExpiresAt() time.Time
+```
+
+ExpiresAt is the time `exp` names, without the leeway `Verify` allows. It is the zero time when `Exp` is zero or out of range, which `CloseAt` treats as already past.
 
 ### `jwt.JWKS`
 

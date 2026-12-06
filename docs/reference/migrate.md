@@ -41,7 +41,15 @@ Migration is one step of a set: `Version` is its place, counting from 1, and `SQ
 func (m Migration) Checksum() string
 ```
 
-Checksum is the hex SHA-256 of `SQL`, which a runner records with the version and compares on every run, so a migration changed after it was applied is refused rather than skipped. A change of a space or a comment changes it.
+Checksum is the hex SHA-256 of `SQL` with every CRLF read as LF, which a runner records with the version and compares on every run, so a migration changed after it was applied is refused rather than skipped. A change of a space or a comment changes it; a change of line endings alone (Git's `autocrlf`, an editor) does not.
+
+### `migrate.Migration.Matches`
+
+```go
+func (m Migration) Matches(recorded string) bool
+```
+
+Matches reports whether `recorded` is the checksum a runner recorded for the migration: `Checksum`, or the SHA-256 of `SQL` exactly as it is, which a runner recorded before line endings were normalised. A runner compares with `Matches`, so a set applied by an earlier version is not refused for its line endings.
 
 ### `migrate.Set`
 
@@ -76,7 +84,7 @@ Check returns what is wrong with the set, or nil: a `Name` that is not 1 to 100 
 func (s Set) Behind(at int) error
 ```
 
-Behind is the error a module returns when its tables are at version `at` and its code needs `Version()`: `the tables of set "pgjobs/bites_jobs" are at version 1 and this code needs version 3: give the set to app.Manage beside the pg.Pool, which applies versions 2 to 3 when the app starts (a tool runs pgmigrate.Run with it)`. It is nil when `at` is `Version()` or higher, since an instance of older code during a rolling deploy reads a higher version and goes on.
+Behind is the error a module returns when its tables are at version `at` and its code needs `Version()`: `the tables of set "pgjobs/bites_jobs" are at version 1 and this code needs version 3: give the set to app.Manage beside the database pool (the pg.Pool or the sqlite.Pool), which applies versions 2 to 3 when the app starts (on Postgres, a tool runs pgmigrate.Run with it)`. It is nil when `at` is `Version()` or higher, since an instance of older code during a rolling deploy reads a higher version and goes on.
 
 ### `migrate.FS`
 

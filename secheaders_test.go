@@ -1,6 +1,7 @@
 package bites_test
 
 import (
+	"context"
 	"net/netip"
 	"testing"
 	"time"
@@ -143,5 +144,47 @@ func TestNoHSTSLeavesItOutAndPreloadIsWrittenWhenAsked(t *testing.T) {
 	r := headersApp(bites.SecurityHeadersOptions{HSTSMaxAge: 2 * 365 * 24 * time.Hour, HSTSIncludeSubdomains: true, HSTSPreload: true}, trusted)(t).Do(https)
 	if got := r.Get("strict-transport-security"); got != "max-age=63072000; includeSubDomains; preload" {
 		t.Fatalf("%q", got)
+	}
+}
+
+func TestTwoSecurityHeadersInOneChainSendEachHeaderOnceAndTheNearerOneWins(t *testing.T) {
+	srv := startWith(t, func(app *bites.App) {
+		app.Use(bites.SecurityHeaders())
+		page := app.Public().Group("/page")
+		page.Use(bites.SecurityHeaders(bites.SecurityHeadersOptions{CSP: "default-src 'self'; frame-ancestors 'self'"}))
+		page.Get("/x", getUserRoot)
+		app.Public().Get("/api", getUserRoot)
+	})
+	r := srv.Do(req("GET", "/page/x"))
+	for _, name := range []string{"content-security-policy", "cross-origin-resource-policy", "x-content-type-options", "referrer-policy", "permissions-policy", "x-frame-options"} {
+		if n := len(r.Header[name]); n != 1 {
+			t.Errorf("%s was sent %d times: %v", name, n, r.Header[name])
+		}
+	}
+	if got := r.Get("content-security-policy"); got != "default-src 'self'; frame-ancestors 'self'" {
+		t.Errorf("the nearer policy did not win: %q", got)
+	}
+	if got := r.Get("x-frame-options"); got != "SAMEORIGIN" {
+		t.Errorf("x-frame-options = %q", got)
+	}
+	if got := srv.Do(req("GET", "/api")).Get("content-security-policy"); got != bites.DefaultCSP {
+		t.Errorf("the app's own routes lost the default policy: %q", got)
+	}
+}
+
+func TestSecurityHeadersKeepTheContentSecurityPolicyAHandlerWroteForItsPage(t *testing.T) {
+	const page = "default-src 'none'; script-src 'self' https://cdn.example; frame-ancestors 'none'"
+	srv := startWith(t, func(app *bites.App) {
+		app.Use(bites.SecurityHeaders())
+		app.Public().Get("/docs", func(context.Context, struct{}) (bites.Bytes, error) {
+			return bites.Bytes{ContentType: "text/html", Body: []byte("<p>"), Header: bites.Header{"Content-Security-Policy": {page}}}, nil
+		})
+	})
+	r := srv.Do(req("GET", "/docs"))
+	if got := r.Header["content-security-policy"]; len(got) != 1 || got[0] != page {
+		t.Fatalf("the page's policy was not the only one: %v", got)
+	}
+	if r.Get("x-content-type-options") != "nosniff" {
+		t.Errorf("the other defaults are still added: %v", r.Header)
 	}
 }

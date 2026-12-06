@@ -31,6 +31,27 @@ type Config struct {
 
 `TracerProvider` makes the tracer; `otel.GetTracerProvider()` of OpenTelemetry, the global one, when nil. `Skip`, when not nil, is asked at the start of every request, and a request it returns true for gets no span: no work is done for it and its trace is left as the core read it. It sees what is known before the router has run, the method, the path and the headers, not the route, so match a probe or a scrape by path (`func(r bites.Request) bool { return r.Path() == "/metrics" }`); keep it a comparison, since it runs on every request. Nil records a span for every request the app observes. The answers of `Options.Health` are never observed, so they need no `Skip`.
 
+### `otelbites.HTTPClient`
+
+```go
+func HTTPClient(cfg Config) func(ctx context.Context, req *http.Request, attempt int) (context.Context, func(resp *http.Response, err error))
+```
+
+HTTPClient returns the function to give `httpclient.Options.Observe`: it records a client span for each attempt of an outgoing call, a child of the span in the call's context (the request's server span inside a handler, a new trace outside one), and puts that span in the context it returns, so `httpclient` sends it as the `traceparent` and the service called takes it as its parent.
+
+```go
+client := httpclient.New(httpclient.Options{Observe: otelbites.HTTPClient(otelbites.Config{TracerProvider: tp})})
+```
+
+- **Name and kind:** the method (`GET`), kind client. The client knows no route template.
+- **Attributes:** `http.request.method` (an unknown method is `_OTHER` with `http.request.method_original`), `server.address`, `server.port`, `url.scheme`, `http.request.resend_count` from the second attempt, `http.response.status_code` and, for a 4xx or 5xx or a failed attempt, `error.type`.
+- **Never recorded:** the path, the query and the credentials of the URL, and the text of an error.
+- **Status:** error for a 4xx, a 5xx and a failed attempt.
+- **End:** when the response headers arrive, not when the body is read.
+- **No-op provider:** no span is recorded and the call keeps the trace it had. A sampler that drops the span still sends its ids, not sampled.
+
+`TracerProvider` of `Config` is used; `Skip` is not. The function takes only standard-library and core types, so this module does not import `httpclient`.
+
 ### `otelbites.ScopeName`
 
 ```go

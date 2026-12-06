@@ -1,10 +1,15 @@
 package bitetest
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/nevindra/bites"
 )
 
 // sink writes each log line into tb.Log until it is stopped. testing panics when Log is called
@@ -15,6 +20,17 @@ type sink struct {
 	tb   testing.TB
 	mu   sync.Mutex
 	done bool
+
+	// mistakes are the framework-mistake lines the app logged, and
+	// expected the ExpectMistake calls with whether a line matched each (ADR 0027).
+	mistakes []string
+	expected []*expectation
+}
+
+// expectation is one ExpectMistake: the text a logged mistake must contain, and whether one did.
+type expectation struct {
+	contains string
+	hit      bool
 }
 
 func (s *sink) Write(p []byte) (int, error) {
@@ -24,6 +40,44 @@ func (s *sink) Write(p []byte) (int, error) {
 		s.tb.Log(strings.TrimRight(string(p), "\n"))
 	}
 	return len(p), nil
+}
+
+// mistake records a framework-mistake line, to be matched against the ExpectMistake calls when
+// the test ends, so a call may come before or after the request that provokes it.
+func (s *sink) mistake(line string) {
+	s.mu.Lock()
+	s.mistakes = append(s.mistakes, line)
+	s.mu.Unlock()
+}
+
+func (s *sink) expect(contains string) {
+	s.mu.Lock()
+	s.expected = append(s.expected, &expectation{contains: contains})
+	s.mu.Unlock()
+}
+
+// report fails the test for each mistake no ExpectMistake covers and each ExpectMistake nothing
+// matched. It runs when the server stops, as a cleanup of the test, so it may call Errorf.
+func (s *sink) report() {
+	s.mu.Lock()
+	mistakes, expected := s.mistakes, s.expected
+	s.mu.Unlock()
+	for _, m := range mistakes {
+		covered := false
+		for _, e := range expected {
+			if strings.Contains(m, e.contains) {
+				e.hit, covered = true, true
+			}
+		}
+		if !covered {
+			s.tb.Errorf("bitetest: the app logged a framework mistake: its code made the framework answer a 500 or panic after the handler ran, and a client that retries repeats the write. Fix the code, or call c.ExpectMistake(\"<part of the message>\") if this test means to provoke it:\n\t%s", m)
+		}
+	}
+	for _, e := range expected {
+		if !e.hit {
+			s.tb.Errorf("bitetest: ExpectMistake(%q): the app logged no framework mistake containing it", e.contains)
+		}
+	}
 }
 
 func (s *sink) stop() {
@@ -48,6 +102,46 @@ func newTestLog(tb testing.TB) *testLog {
 		return a
 	}})
 	return &testLog{h, s}
+}
+
+// Handle records a line that is a framework mistake (see mistakeLine) before writing it.
+func (l *testLog) Handle(ctx context.Context, r slog.Record) error {
+	if line, ok := mistakeLine(r); ok {
+		l.s.mistake(line)
+	}
+	return l.Handler.Handle(ctx, r)
+}
+
+// mistakeLine reports whether r is a mistake of the framework's own kind: a line at Error with
+// mistake=true (a refusal the framework found in what a handler returned: a OneOf with no
+// variant, a Bytes with a bad content type, a Created with no Location), or the "panic serving
+// request" of a handler that panicked with a *bites.LinkError (Route.URL on a mistake of the
+// program). It returns the line as text.
+func mistakeLine(r slog.Record) (string, bool) {
+	if r.Level < slog.LevelError {
+		return "", false
+	}
+	var b strings.Builder
+	b.WriteString(r.Message)
+	found := false
+	r.Attrs(func(a slog.Attr) bool {
+		switch v := a.Value.Any().(type) {
+		case bool:
+			if a.Key == "mistake" && v {
+				found = true
+			}
+		case error:
+			var le *bites.LinkError
+			if a.Key == "panic" && errors.As(v, &le) {
+				found = true
+			}
+		}
+		if a.Key != "stack" {
+			fmt.Fprintf(&b, " %s=%v", a.Key, a.Value)
+		}
+		return true
+	})
+	return b.String(), found
 }
 
 func (l *testLog) WithAttrs(as []slog.Attr) slog.Handler {

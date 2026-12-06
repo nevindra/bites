@@ -5,6 +5,7 @@ field Set.Migrations []Migration
 field Set.Name string
 func FS(name string, fsys fs.FS, dir string) Set
 method Migration.Checksum func() string
+method Migration.Matches func(recorded string) bool
 method Set.Behind func(at int) error
 method Set.Check func() error
 method Set.Version func() int

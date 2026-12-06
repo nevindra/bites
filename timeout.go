@@ -10,7 +10,7 @@ import (
 	"github.com/nevindra/bites/internal/reqctx"
 )
 
-// Timeout ends the handler's context after d and answers the route 503 (ADR 0032, ADR 0049):
+// Timeout ends the handler's context after d and answers the route 503 unless the handler returned a success (ADR 0032, ADR 0049):
 //
 //	r.Get("/report", report, bites.Timeout(2*time.Second))
 //
@@ -26,10 +26,11 @@ import (
 // cancelled with context.DeadlineExceeded as its cause, and the route keeps waiting. The
 // handler is never abandoned: Go cannot stop a goroutine, and answering while it still runs
 // would put a second goroutine on the request and write a response while the handler might
-// still act (ADR 0009). When the handler returns, the answer is a 503 problem+json whatever it
-// returned (a value, an error or a Stream), and its own answer is dropped; a handler that ignores its
-// context is therefore late, visibly. One that ran more than twice the deadline is logged at
-// Warn with how long it ran. A handler that returns before the deadline is not affected, and
+// still act (ADR 0009). When the handler returns, a success it returned (a 2xx or 3xx value) is
+// kept and the overrun is logged at Warn every time, because the work is done and a 503 would
+// make the client retry it. Anything else it returned (an error, a 4xx, a Stream) is replaced by
+// a 503 problem+json and dropped; a handler that ignores its context is therefore late, visibly.
+// One that ran more than twice the deadline is logged at Warn with how long it ran. A handler that returns before the deadline is not affected, and
 // the timer is stopped.
 //
 // The context is the request's own: cancelling it also reaches a Provider's work and any
@@ -87,8 +88,15 @@ func newTimeout(d time.Duration) Middleware {
 			}
 			return res, nil
 		}
-		// The deadline passed first. The handler has returned now; its answer is dropped.
+		// The deadline passed first. The handler has returned now.
 		ran := d + time.Duration(a.clk.Now().UnixNano()-dl.at.Load())
+		if st := res.Status(); st >= 200 && st < 400 && !res.stream {
+			// A success is kept: the work is done, and a 503 would make the client retry it
+			// (ADR 0032, design review 2026-12-06 item 22).
+			a.log.Warn("bites: a handler returned a success after its Timeout; the answer was kept because the work is done",
+				"method", req.Method(), "path", req.Path(), "timeout", d, "ran", ran, "status", st, "request_id", req.RequestID())
+			return res, nil
+		}
 		if ran > 2*d {
 			a.log.Warn("bites: a handler returned long after its Timeout",
 				"method", req.Method(), "path", req.Path(), "timeout", d, "ran", ran, "request_id", req.RequestID())

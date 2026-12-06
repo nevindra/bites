@@ -89,7 +89,7 @@ func TestJWKSFetchesLazilyAndFindsRSAAndECKeys(t *testing.T) {
 	if srv.hits.Load() != 0 {
 		t.Fatal("fetched before the first lookup")
 	}
-	v := jwt.New[claims](jwt.Config{Keys: src, Clock: clockAt(base)})
+	v := jwt.New[claims](jwt.Config{AnyAudience: true, Keys: src, Clock: clockAt(base)})
 	ctx := context.Background()
 	if _, err := v.Verify(ctx, rsSign(t, rk, map[string]any{"alg": "RS256", "kid": "r"}, good(nil))); err != nil {
 		t.Fatal(err)
@@ -108,7 +108,7 @@ func TestAKeyAddedToTheSetLaterVerifiesAfterARefetch(t *testing.T) {
 	srv := newKeyServer(t, rsJWK("a", &a.PublicKey, nil))
 	c := clockAt(base)
 	src := jwt.JWKS(srv.URL, jwt.JWKSOptions{Clock: c})
-	v := jwt.New[claims](jwt.Config{Keys: src, Clock: c})
+	v := jwt.New[claims](jwt.Config{AnyAudience: true, Keys: src, Clock: c})
 	ctx := context.Background()
 	if _, err := v.Verify(ctx, rsSign(t, a, map[string]any{"alg": "RS256", "kid": "a"}, good(nil))); err != nil {
 		t.Fatal(err)
@@ -153,7 +153,7 @@ func TestAFailingServerWithNoCachedSetIsNotAnAnswerOf401(t *testing.T) {
 	srv := newKeyServer(t)
 	srv.set(500, "")
 	c := clockAt(base)
-	v := jwt.New[claims](jwt.Config{Keys: jwt.JWKS(srv.URL, jwt.JWKSOptions{Clock: c}), Clock: c})
+	v := jwt.New[claims](jwt.Config{AnyAudience: true, Keys: jwt.JWKS(srv.URL, jwt.JWKSOptions{Clock: c}), Clock: c})
 	tok := hsToken(secret, hs("x"), good(nil))
 	for i := 0; i < 3; i++ {
 		_, err := v.Verify(context.Background(), tok)
@@ -175,7 +175,7 @@ func TestAServerFailureAfterAGoodFetchStillVerifiesCachedKids(t *testing.T) {
 	srv := newKeyServer(t, rsJWK("a", &a.PublicKey, nil))
 	c := clockAt(base)
 	src := jwt.JWKS(srv.URL, jwt.JWKSOptions{Clock: c, MaxAge: time.Hour})
-	v := jwt.New[claims](jwt.Config{Keys: src, Clock: c})
+	v := jwt.New[claims](jwt.Config{AnyAudience: true, Keys: src, Clock: c})
 	tok := rsSign(t, a, map[string]any{"alg": "RS256", "kid": "a"}, good(nil))
 	if _, err := v.Verify(context.Background(), tok); err != nil {
 		t.Fatal(err)
@@ -238,7 +238,7 @@ func TestADuplicateKidKeepsTheFirstKey(t *testing.T) {
 	a := rsKey(t)
 	b := rsKey(t)
 	srv := newKeyServer(t, rsJWK("d", &a.PublicKey, nil), rsJWK("d", &b.PublicKey, nil))
-	v := jwt.New[claims](jwt.Config{Keys: jwt.JWKS(srv.URL, jwt.JWKSOptions{Clock: clockAt(base)}), Clock: clockAt(base)})
+	v := jwt.New[claims](jwt.Config{AnyAudience: true, Keys: jwt.JWKS(srv.URL, jwt.JWKSOptions{Clock: clockAt(base)}), Clock: clockAt(base)})
 	h := map[string]any{"alg": "RS256", "kid": "d"}
 	if _, err := v.Verify(context.Background(), rsSign(t, a, h, good(nil))); err != nil {
 		t.Fatal(err)
@@ -267,7 +267,7 @@ func TestADocumentOverMaxSizeOrNotAKeySetFails(t *testing.T) {
 func TestAHundredConcurrentLookupsOnAColdSetMakeOneFetch(t *testing.T) {
 	a := rsKey(t)
 	srv := newKeyServer(t, rsJWK("a", &a.PublicKey, nil))
-	v := jwt.New[claims](jwt.Config{Keys: jwt.JWKS(srv.URL, jwt.JWKSOptions{}), Clock: clockAt(base)})
+	v := jwt.New[claims](jwt.Config{AnyAudience: true, Keys: jwt.JWKS(srv.URL, jwt.JWKSOptions{}), Clock: clockAt(base)})
 	tok := rsSign(t, a, map[string]any{"alg": "RS256", "kid": "a"}, good(nil))
 	var wg sync.WaitGroup
 	errs := make(chan error, 100)
@@ -313,7 +313,7 @@ func TestJWKSRefusesAMistakeAtRegistration(t *testing.T) {
 func TestAClientThatLeavesDoesNotCancelTheFetchEveryOtherLookupWaitsFor(t *testing.T) {
 	rk := rsKey(t)
 	srv := newKeyServer(t, rsJWK("r", &rk.PublicKey, nil))
-	v := jwt.New[claims](jwt.Config{Keys: jwt.JWKS(srv.URL, jwt.JWKSOptions{}), Clock: clockAt(base)})
+	v := jwt.New[claims](jwt.Config{AnyAudience: true, Keys: jwt.JWKS(srv.URL, jwt.JWKSOptions{}), Clock: clockAt(base)})
 	gone, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := v.Verify(gone, rsSign(t, rk, map[string]any{"alg": "RS256", "kid": "r"}, good(nil))); err != nil {

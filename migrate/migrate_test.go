@@ -1,6 +1,8 @@
 package migrate_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -105,5 +107,39 @@ func TestAChecksumChangesWithTheSQLAndOnlyWithIt(t *testing.T) {
 	}
 	if (migrate.Migration{1, "CREATE TABLE u ()"}).Checksum() == a.Checksum() {
 		t.Fatal("two texts gave one checksum")
+	}
+}
+
+func TestAChangeOfLineEndingsAloneIsNotAChangeOfTheMigration(t *testing.T) {
+	lf, crlf := migrate.Migration{1, "CREATE TABLE t (\n  id int\n);\n"}, migrate.Migration{1, "CREATE TABLE t (\r\n  id int\r\n);\r\n"}
+	if lf.Checksum() != crlf.Checksum() {
+		t.Fatalf("checksums differ for one text in two line endings: %s %s", lf.Checksum(), crlf.Checksum())
+	}
+	if (migrate.Migration{1, "CREATE TABLE t (id int);"}).Checksum() == (migrate.Migration{1, "CREATE TABLE t (id  int);"}).Checksum() {
+		t.Fatal("a changed space gave one checksum")
+	}
+}
+
+func TestAChecksumRecordedOverTheRawBytesStillMatches(t *testing.T) {
+	m := migrate.Migration{1, "CREATE TABLE t (\r\n  id int\r\n);\r\n"}
+	raw := sha256.Sum256([]byte(m.SQL))
+	if !m.Matches(hex.EncodeToString(raw[:])) || !m.Matches(m.Checksum()) {
+		t.Fatal("Matches refused the checksum of the raw bytes or the normalised one")
+	}
+	if m.Matches(migrate.Migration{1, "SELECT 1"}.Checksum()) {
+		t.Fatal("Matches accepted the checksum of another text")
+	}
+}
+
+func TestTheMessageOfABehindSetNamesBothDatabasePoolsAndNotOnlyPostgres(t *testing.T) {
+	s := migrate.Set{Name: "x", Migrations: []migrate.Migration{{1, "SELECT 1"}, {2, "SELECT 2"}}}
+	err := s.Behind(0)
+	if err == nil {
+		t.Fatal("Behind(0) returned nil")
+	}
+	for _, want := range []string{"app.Manage beside the database pool", "pg.Pool", "sqlite.Pool", "versions 1 to 2"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("Behind = %q; want it to say %q", err, want)
+		}
 	}
 }

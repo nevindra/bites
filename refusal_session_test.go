@@ -88,6 +88,16 @@ func TestEveryMistakeInSessionsIsRefusedAtRegistrationWithTheMessageWrittenForIt
 			bites.NewSessions[Cart](a, at(bites.SessionOptions{Keys: []bites.Key{key(1)}, SameSite: bites.NoSameSite, NotSecure: true}))
 		},
 			"NewSessions[Cart]: SameSite is None without Secure, which browsers reject: drop NotSecure", false},
+		{"a state-changing route that reads a SameSite None session with no CSRF is refused at the route", func(a *bites.App) {
+			bites.NewSessions[Cart](a, bites.SessionOptions{Keys: []bites.Key{key(1)}, SameSite: bites.NoSameSite})
+			here()
+			a.Public().Post("/cart", addToCart)
+		},
+			"POST /cart: the route reads a session whose cookie is SameSite=None, which a browser sends on a request another site makes, and no CSRF middleware is on the app or the route: give app.Use(bites.CSRF(bites.CSRFOptions{Origins: ...})) with the origins of your front end, or use the zero SameSite (Lax), which that request does not carry", false},
+		{"NewSessions with Sockets for a type that states no owner is refused at construction", func(a *bites.App) {
+			bites.NewSessions[Cart](a, at(bites.SessionOptions{Keys: []bites.Key{key(1)}, Sockets: noSockets{}}))
+		},
+			"NewSessions[Cart]: SessionOptions.Sockets is set but Cart states no owner (a SessionOwner method), so RevokeOwner, the only call that closes them, cannot be used: add func (Cart) SessionOwner() string and a Store that implements OwnerSessionStore, or drop Sockets", false},
 		{"NewSessions with a negative MaxAge is refused at construction", func(a *bites.App) {
 			bites.NewSessions[Cart](a, at(bites.SessionOptions{Keys: []bites.Key{key(1)}, MaxAge: -time.Second}))
 		},
@@ -160,3 +170,8 @@ func TestAStoreWhoseTablesATestMadeByHandStartsUnderBitetestNewButNotUnderCheck(
 		t.Fatalf("Check of an app a deployment would start: %v", err)
 	}
 }
+
+// noSockets is a SocketCloser that closes nothing, for a row that only needs one.
+type noSockets struct{}
+
+func (noSockets) Close(string, uint16, string) (int, error) { return 0, nil }

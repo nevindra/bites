@@ -417,7 +417,7 @@ type Job[T any] struct {
 }
 ```
 
-Job is what a handler gets. `Attempt` is 1 on the first run; a snooze and a release at shutdown do not count, a lease that ran out does. When `Attempt` equals `MaxAttempts` and the handler returns an error, the job fails for good. `ScheduledAt` is when the job was first due (enqueued, its `RunAt` or `Delay`, or its period's start), to the millisecond, and does not change on a retry or a snooze: the value to key an idempotent write on. The attempt's `ctx` carries the trace the job was enqueued under, with a span of its own.
+Job is what a handler gets. `Attempt` is 1 on the first run; a snooze and a release at shutdown do not count, a lease that ran out does, and the job then waits `2^(attempt-1) - 1` seconds, at most an hour, before it is claimed again (the first rescue is due at once), so a job that kills its process does not run its attempts one after another. When `Attempt` equals `MaxAttempts` and the handler returns an error, the job fails for good. `ScheduledAt` is when the job was first due (enqueued, its `RunAt` or `Delay`, or its period's start), to the millisecond, and does not change on a retry or a snooze: the value to key an idempotent write on. The attempt's `ctx` carries the trace the job was enqueued under, with a span of its own.
 
 ### `sqlitejobs.Job.Fence`
 
@@ -799,3 +799,21 @@ func RunDue(t testing.TB, c *sqlitejobs.Queue) int
 ```
 
 RunDue runs every job of `c` that is due on its clock, on the test's goroutine, as [`Queue.Work`](#sqlitejobsqueuework) does, and returns how many attempts ran. Unlike `Work` it fails the test when an attempt it ran ended in an error (a handler's error, a panic, a timeout), naming the kind, the job id, the attempt and the error. A job that failed in an earlier call and succeeds in this one does not fail it. A test that expects a failure calls `Work` and reads the job with [`Queue.Get`](#sqlitejobsqueueget). Give the Queue a `bitetest.Clock` and `Advance` it to reach a delay or a back-off.
+
+### `sqlitejobs.NewWith`
+
+```go
+func NewWith(db sqlite.DB, o Options) *Queue
+```
+
+NewWith is [`New`](#sqlitejobsnew) with the knobs of [`Options`](#sqlitejobsoptions). It panics, naming the line that called it, when `db` is nil, a queue name is not a plain name or runs fewer than one job at once, a duration is negative, `PollEvery` is under 10ms, `Lease` is under a second, or an `Observer` is nil.
+
+### `sqlitejobs.Worker.Name`, `sqlitejobs.Worker.Check`, `sqlitejobs.Worker.Run`
+
+```go
+func (w *Worker) Name() string
+func (w *Worker) Check(ctx context.Context) error
+func (w *Worker) Run(ctx context.Context) error
+```
+
+The methods that make a [`Worker`](#sqlitejobsworker) a Component. `Name` is how the log and the errors of the app call it (`sqlitejobs worker`, and `pgjobs/<table> worker` for another table). `Check` refuses tables behind the Queue's `Migrations`: the Worker cannot claim from tables that were never made, and the error says to give the Queue to `app.Manage` beside the pool and before the Worker. `Run` starts the claiming, the heartbeat, the housekeeping and the schedules, and returns nil once `ctx` has ended and the running jobs have been waited for, put back or abandoned to their lease; it returns an error at once when the Queue already has a running Worker.

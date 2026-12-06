@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
@@ -66,6 +67,10 @@ CREATE TABLE ledger (
 func TestMain(m *testing.M) {
 	u := os.Getenv("BITES_PG_URL")
 	if u == "" {
+		if os.Getenv("CI") != "" {
+			fmt.Fprintln(os.Stderr, "CI is set, so a missing BITES_PG_URL is a failure and not a skip")
+			os.Exit(1)
+		}
 		noDB = "BITES_PG_URL names no Postgres, so this test that needs one is skipped; for example BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres"
 		os.Exit(m.Run())
 	}
@@ -1101,5 +1106,52 @@ func TestTheModuleImportsOnlyTheExportedCore(t *testing.T) {
 				t.Errorf("%s imports %s, the core's internal packages (ADR 0070)", f, im.Path.Value)
 			}
 		}
+	}
+}
+
+func TestAForeignKeyViolationIsToldFromTheStatementNotTheLanguageOfTheMessage(t *testing.T) {
+	// The detail is in Indonesian: nothing in it says "still referenced".
+	pe := &pgconn.PgError{Code: "23503", TableName: "orders", ConstraintName: "orders_user_id_fkey", Detail: "Kunci (user_id)=(1) masih dirujuk dari tabel \"orders\"."}
+	for _, tc := range []struct {
+		sql  string
+		want ConstraintKind
+	}{
+		{`DELETE FROM "users" WHERE id = $1`, KindReferenced},
+		{`INSERT INTO orders (user_id) VALUES ($1)`, KindForeignKey},
+		{`UPDATE users SET id = $1 WHERE id = $2`, KindReferenced},
+		{`UPDATE "orders" SET user_id = $1 WHERE id = $2`, KindForeignKey},
+		{`WITH x AS (SELECT 1) DELETE FROM users`, KindForeignKey}, // unknown statement: the English detail decides, and this one is not English
+	} {
+		var ce *ConstraintError
+		if err := translate(pe, "test", tc.sql); !errors.As(err, &ce) || ce.Kind != tc.want {
+			t.Errorf("%s: kind = %v (%v); want %s", tc.sql, ce, err, tc.want)
+		}
+	}
+	var ce *ConstraintError
+	if err := translate(pe, "test"); !errors.As(err, &ce) || ce.Kind != KindForeignKey || len(ce.Columns) != 1 || ce.Columns[0] != "user_id" {
+		t.Errorf("without a statement the kind is read from the English detail and the columns from its parentheses: %v, %v", ce, err)
+	}
+	en := &pgconn.PgError{Code: "23503", TableName: "orders", Detail: `Key (id)=(1) is still referenced from table "orders".`}
+	if err := translate(en, "test"); !errors.As(err, &ce) || ce.Kind != KindReferenced {
+		t.Errorf("the English detail without a statement: %v, %v", ce, err)
+	}
+}
+
+func TestStatementTimeoutIsANamedServiceUnavailableThatNamesTheDeclaration(t *testing.T) {
+	pe := &pgconn.PgError{Code: "57014", Message: "canceling statement due to statement timeout"}
+	err := translate(pe, "users.go:12 pg.NewQuery[User] (SELECT ...)")
+	if !errors.Is(err, ErrStatementTimeout) {
+		t.Fatalf("translate = %v; want pg.ErrStatementTimeout", err)
+	}
+	var st *bites.StatusError
+	if !errors.As(err, &st) || st.Status != 503 {
+		t.Errorf("status = %v; want a 503", st)
+	}
+	if !strings.Contains(err.Error(), "users.go:12") || !strings.Contains(err.Error(), "statement_timeout") || !strings.Contains(err.Error(), "Options.StatementTimeout") {
+		t.Errorf("error = %q; want the declaration and the setting that ended it", err)
+	}
+	cancelled := translate(fmt.Errorf("%w: %w", context.Canceled, pe), "users.go:12 pg.NewQuery[User]")
+	if errors.Is(cancelled, ErrStatementTimeout) || !errors.Is(cancelled, context.Canceled) {
+		t.Errorf("a statement cancelled with the caller's context = %v; want the context's error, not a timeout", cancelled)
 	}
 }

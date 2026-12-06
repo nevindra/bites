@@ -35,7 +35,24 @@ func Run(ctx context.Context, db DB, sets ...migrate.Set) error
 
 Run applies, set by set in the order given, every migration the database has not recorded, and returns once all are applied. Each version is one transaction: the advisory lock `bites/pgmigrate`, the record table made if it is missing, a read of the set's recorded versions, the next version's SQL and its record. An instance that waited for another's lock finds the version applied and goes on; a version that fails rolls back alone and the ones before it stay applied. Each applied version is logged on `slog.Default` at Info, `pgmigrate: applied` with the set and the version.
 
-It returns an error and applies nothing for a set `migrate.Set.Check` refuses and for two sets of one name. It stops with an error naming the set and the version at a recorded migration whose checksum differs from the code's (`version 2 was changed after it was applied ... bring its SQL back and add the change as version 4`), at a version missing from the record, and at a migration that fails. A set recorded at a higher version than the code's (an older instance during a rolling deploy) is logged at Info and left as it is. SQL that cannot run in a transaction, such as `CREATE INDEX CONCURRENTLY`, fails.
+It returns an error and applies nothing for a set `migrate.Set.Check` refuses and for two sets of one name. It stops with an error naming the set and the version at a recorded migration whose checksum differs from the code's (`version 2 was changed after it was applied ... bring its SQL back and add the change as version 4`), at a version missing from the record, and at a migration that fails. A set recorded at a higher version than the code's (an older instance during a rolling deploy) is logged at Info and left as it is. A statement that cannot run in a transaction, such as `CREATE INDEX CONCURRENTLY`, fails unless its file is marked [`pgmigrate.NoTransaction`](#pgmigratenotransaction).
+
+When every set is already applied, `Run` only reads `bites_migrations`: it takes no lock and writes nothing, so a role that may not create tables starts after a deploy job applied the migrations. Otherwise each version runs under a `lock_timeout` of 3 seconds once it holds the lock, and a version whose statement cannot take its table lock is rolled back and tried again, up to 5 times with a wait that grows, so a migration waiting behind a long read does not queue the traffic of its table; after the fifth the error says so. `Run` sets no `statement_timeout`: the DB given decides. The pool of `pg.Open` has 30 seconds, which is why [`Pool.Migrate`](./pg.md#pgpoolmigrate) runs on a connection of its own and a deploy job that applies a longer migration gives `Run` a `*pgx.Conn`.
+
+### `pgmigrate.NoTransaction`
+
+```go
+const NoTransaction = "-- bites:no-transaction"
+```
+
+NoTransaction is the first line of a migration file that runs outside a transaction. The file holds one statement, written to run again, since the statement and its record in `bites_migrations` are two steps:
+
+```sql
+-- bites:no-transaction
+CREATE INDEX CONCURRENTLY IF NOT EXISTS orders_created_at_id_idx ON orders (created_at, id)
+```
+
+It runs alone on one connection under a session advisory lock, then its record is written. Before it runs, an invalid index a failed build left, whose name the file's SQL holds, is dropped (`DROP INDEX CONCURRENTLY IF EXISTS`, logged at Warn), since `IF NOT EXISTS` takes it for the index. A file with several statements runs them in the implicit transaction Postgres gives a multi-statement query, so `CONCURRENTLY` fails in it. `Run` needs one connection for it: a `*pgx.Conn`, or a DB with the `Acquire` method of a `*pgxpool.Pool`. Any other DB, a `*pg.Pool` or a transaction, is refused with `the DB given to Run is a ..., which is not one connection`; `Pool.Migrate` gives it its own.
 
 ### `pgmigrate.DB`
 
@@ -45,4 +62,4 @@ type DB interface {
 }
 ```
 
-DB is what `Run` applies migrations through: the one method it calls, `Begin`, since each version is a transaction of its own and its advisory lock (`pg_advisory_xact_lock`) ends with it, so no pooled connection has to be held. A `*pg.Pool`, a `*pgxpool.Pool`, a `*pgx.Conn` and a `pg.DB` all satisfy it. `Run` takes it as an argument: there is no Options.
+DB is what `Run` applies migrations through: the one method it calls, `Begin`, since each version is a transaction of its own and its advisory lock (`pg_try_advisory_xact_lock`, tried again until it is held, never waited for inside a transaction, so a `NoTransaction` version cannot deadlock with it) ends with it, so no pooled connection has to be held. A `*pg.Pool`, a `*pgxpool.Pool`, a `*pgx.Conn` and a `pg.DB` all satisfy it. `Run` takes it as an argument: there is no Options.

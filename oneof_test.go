@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/bitetest"
 )
 
 // itemAnswer is the return type of a handler with four answers.
@@ -149,4 +150,14 @@ func TestTwoVariantsOfOneStatusWithDifferentSchemasAreAOneOfInTheDocument(t *tes
 	if s := dig(doc, "paths", "/w", "get", "responses", "200", "content", "application/json", "schema", "oneOf"); s == nil {
 		t.Errorf("two schemas of one status: %s", jsonOf(dig(doc, "paths", "/w", "get", "responses")))
 	}
+}
+
+func TestATestThatProvokesAFrameworkMistakeSaysSoWithExpectMistake(t *testing.T) {
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	app.Public().Get("/v", func(context.Context, none) (bites.OneOf2[Item, bites.NoContent], error) {
+		return bites.OneOf2[Item, bites.NoContent]{}, nil
+	})
+	srv := bitetest.New(t, app)
+	srv.ExpectMistake("with no variant chosen")
+	srv.Get("/v").Expect(500)
 }

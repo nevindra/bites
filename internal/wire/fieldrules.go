@@ -382,7 +382,7 @@ type word struct {
 var refusedWords = map[string]string{
 	"gte":        "bites bounds are inclusive and have one word each: write min=%[1]s",
 	"lte":        "bites bounds are inclusive and have one word each: write max=%[1]s",
-	"required":   "a plain field is required, an Opt[T] may be absent: drop required",
+	"required":   "a plain field must be present and an Opt[T] may be absent, so drop required, and write min=1 to refuse an empty string or list",
 	"omitempty":  "a plain field is required, an Opt[T] may be absent: drop omitempty and make the field an Opt[T] if it may be left out",
 	"eq":         "a value that must be one of a list is oneof: write oneof=%[1]s",
 	"ne":         "a value that must not be one of a list is checked in the Input's Validate",

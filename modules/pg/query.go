@@ -163,12 +163,12 @@ func (q *Query[T]) One(ctx context.Context, db DB, args ...any) (T, error) {
 	}
 	rows, err := db.Query(ctx, q.sql, pgArgs(args)...)
 	if err != nil {
-		return zero, translate(err, q.named())
+		return zero, translate(err, q.named(), q.sql)
 	}
 	defer rows.Close()
 	if !rows.Next() {
 		if err := rows.Err(); err != nil {
-			return zero, translate(err, q.named())
+			return zero, translate(err, q.named(), q.sql)
 		}
 		return zero, fmt.Errorf("pg: %s: %w", q.named(), ErrNotFound)
 	}
@@ -185,7 +185,7 @@ func (q *Query[T]) One(ctx context.Context, db DB, args ...any) (T, error) {
 		return zero, fmt.Errorf("pg: %s: found more than one row where One reads one: add the condition that makes the row unique, or read the rows with All", q.named())
 	}
 	if err := rows.Err(); err != nil {
-		return zero, translate(err, q.named())
+		return zero, translate(err, q.named(), q.sql)
 	}
 	return out, nil
 }
@@ -198,7 +198,7 @@ func pgArgs(in []any) []any { return args(in) }
 func readAll[T any](ctx context.Context, db DB, d *decl, rt *rowType, plans *planCache, sql string, sendArgs []any, extra int, total *int64) ([]T, error) {
 	rows, err := db.Query(ctx, sql, sendArgs...)
 	if err != nil {
-		return nil, translate(err, d.named())
+		return nil, translate(err, d.named(), sql)
 	}
 	defer rows.Close()
 	out := []T{}
@@ -217,7 +217,7 @@ func readAll[T any](ctx context.Context, db DB, d *decl, rt *rowType, plans *pla
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, translate(err, d.named())
+		return nil, translate(err, d.named(), sql)
 	}
 	if s != nil && total != nil {
 		*total = s.total
@@ -257,7 +257,7 @@ func (s *Statement) Exec(ctx context.Context, db DB, args ...any) (int64, error)
 	}
 	tag, err := db.Exec(ctx, s.sql, pgArgs(args)...)
 	if err != nil {
-		return 0, translate(err, s.named())
+		return 0, translate(err, s.named(), s.sql)
 	}
 	return tag.RowsAffected(), nil
 }

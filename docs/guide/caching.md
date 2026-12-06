@@ -71,8 +71,11 @@ Every call is a method of the Cache. To read and write by hand, use `c.Get[T]` (
 ```go
 p, ok, err := c.Get[Profile](ctx, "profile:7")
 err = c.Set(ctx, "profile:7", p, time.Hour)
-removed, err := c.Forget(ctx, "profile:7") // after a write
+removed, err := c.Forget(ctx, "profile:7") // after the write commits
 ```
+
+- A `Remember` already running for the key does not put back what it read before the write: `Forget` leaves a note that the run checks after it stores.
+- A struct value is stored with a tag of its shape. After a deploy that adds a field, old entries are misses (logged), not zero values.
 
 ## Serve a stale value while it refreshes
 

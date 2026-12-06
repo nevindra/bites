@@ -225,7 +225,9 @@ type Options struct {
 	// IPv6 address in brackets, each with an optional :port that then must match, or an address
 	// prefix ("10.0.0.0/8", any port) for callers that use the address, such as a metrics scraper
 	// calling the pod's IP. The health paths answer whatever the host, and Observers see a 421.
-	// Nil or empty serves every host. An entry that could never match, or would match every host,
+	// Nil or empty serves every host, and Request.PublicHost then answers the Host the client
+	// sent: start-up logs a warning, and a route behind SignedURL is refused at Check, since its
+	// links are built from that host. An entry that could never match, or would match every host,
 	// panics in New.
 	Hosts []string
 
@@ -487,6 +489,7 @@ type App struct {
 
 	provOpts  []RouteOption  // App.Provide and App.UseEach, in order: the enclosing scope of every route (ADR 0023)
 	provDefs  []*providerDef // the Providers of App.Provide, for Check's log of a Router's replacement
+	crossSite bool           // NewSessions was given SameSite None: a route that changes state and reads the session needs CSRF
 	pending   []pendingRoute // the routes the Routers recorded, compiled by Check (guarded by mu)
 	guards    []*guardDef    // App.Guard, compiled by Check (guarded by mu; ADR 0121)
 	checked   atomic.Bool    // Check has begun: a route or a scope added now is refused
@@ -504,6 +507,7 @@ type App struct {
 	statics []*staticRoute // App.Static and Group.Static, prepared when serving starts (ADR 0065)
 	proxies *proxyPolicy   // Options.TrustedProxies (ADR 0025); nil when no proxy is trusted
 	hosts   *hostPolicy    // Options.Hosts (ADR 0119); nil serves every host
+	seq     atomic.Int64   // counts the Require and Router.Provide calls, so Check knows which came first (ADR 0102)
 
 	origin      *originPolicy // Options.WebSocketOrigins and AnyWebSocketOrigin: the Origins every WebSocket route allows besides its own host (ADR 0046)
 	originWhere string        // where they were given, for the refusals that name the app's list (ADR 0057)
@@ -1068,6 +1072,7 @@ func (a *App) logSettings() {
 		log("hosts", a.hosts.list+" (any other is a 421)", true)
 	} else {
 		log("hosts", "any", false)
+		a.log.Warn("bites: Options.Hosts is nil, so any Host is served and Request.PublicHost answers the Host the client sent: a link built from it (a password-reset mail, a Location) can name a host the client chose; set Options.Hosts to the hosts this app answers on")
 	}
 	parking := "on"
 	if a.noPark {

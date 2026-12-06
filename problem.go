@@ -186,8 +186,10 @@ func sprintf(format string, args ...any) string {
 	return fmt.Sprintf(format, args...)
 }
 
-// BadRequest is a 400 for a mistake the Input's types could not catch. The message is format
-// formatted with args as fmt.Sprintf does, as in every constructor below.
+// BadRequest is a 400 for a mistake the Input's types could not catch and that names no field. The
+// message is format formatted with args as fmt.Sprintf does, as in every constructor below. Its
+// answer has the message in detail and an empty errors list, so it fits the document's 400; a
+// mistake of one field is InvalidAt, which locates it.
 func BadRequest(format string, args ...any) *StatusError { return NewError(400, format, args...) }
 
 // Unauthorized is a 401. A route's Provider that refuses with it sends the challenge its Policy
@@ -416,6 +418,13 @@ func (a *App) statusAnswer(ex *engine.Exchange, se *StatusError) {
 		} else {
 			*b = append(*b, `,"code":`...)
 			*b = appendQuoted(*b, se.code)
+		}
+	}
+	if status == 400 {
+		// The document's 400 requires errors (InvalidInput), so a 400 a handler wrote has an empty
+		// list and its message is in detail (design review 2026-12-06 item 17).
+		if _, ok := taken["errors"]; !ok {
+			*b = append(*b, `,"errors":[]`...)
 		}
 	}
 	*b = appendRequestID(*b, ex.RequestID())

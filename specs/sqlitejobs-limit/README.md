@@ -2,9 +2,9 @@
 
 **SqliteKeyLimit.tla models the claims of the Workers of every process on a SQLite file taking the jobs of one limit key, so that no more of them run at once than the kind's `MaxRunningPerKey` ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0122](../../docs/adr/0122-sqlite-is-a-module-of-its-own-with-pgs-shape-over-database-sql-and-modernc.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: a42491f (2026-12-06)
+Last verified against the code: 485e7ec (2026-12-06)
 
-The code it was read against is not committed yet: `modules/sqlitejobs` is new in the working tree on top of a42491f. Move the line to the commit that adds it.
+Verified against the working-tree change of the 2026-12-06 design review (the commit holding it does not exist yet; move the line above to it). The change: `qRescue` sets `run_at` to the rescue time plus 2^(attempt-1) - 1 seconds, at most an hour, so a rescued job is available again but not due at once. The model is unchanged: it leaves out the lease and the rescue, and a later `run_at` only delays when a claim may take the job, never whether more than the limit run or whether a claim commits after `Pause`.
 
 Sources: `modules/sqlitejobs/sqlitejobs.go`, `modules/sqlitejobs/service.go` (Queue.claim, runner.claimAll)
 

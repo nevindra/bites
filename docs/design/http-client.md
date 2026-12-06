@@ -10,7 +10,7 @@ bites' server side is built so that a mistake is refused before the first reques
 
 ```text
 Do(req)
-  attempt: clone the request, a timeout on the Options.Clock, a ClientTrace, a traceparent for this attempt
+  attempt: clone the request, a timeout on the Options.Clock, a ClientTrace, Options.Observe (a client span), its span or the request's own as traceparent
     WroteHeaders fires?  no  -> Sent false: nothing reached the server
                          yes -> Sent true: it may have, and the outcome is unknown
   a response?   not 429/502/503/504 -> returned, whatever its status
@@ -48,7 +48,7 @@ It is a module because it needs `net/http` and the core never imports it, and it
 ## Open questions
 
 - **A circuit breaker** is not built. Its trigger is an application whose calls to a failing dependency pile up work after the timeout times the attempts has been spent, shown by a measurement; the key (a host, a route or a name the caller gives) is decided then, by that use ([ADR 0097](../adr/0097-an-outbound-http-client-is-a-module-whose-every-failure-says-whether-the-request-was-sent.md)).
-- **Metrics and a span for an outbound call** are not recorded: the log line and the propagated trace are all. A client counter by host and status, or an OpenTelemetry client span in `modules/otel`, wait for an application that asks.
+- **A metric for an outbound call** is not recorded. A span is, through `Options.Observe`: `otelbites.HTTPClient` records one client span for each attempt and its ids are the `traceparent` sent. A client counter by host and status waits for an application that asks.
 - **Following redirects of `GET` and `HEAD` to the same host** is the first thing to add when an application downloads from a CDN that redirects.
 - **`PUT` and `DELETE` as idempotent by default** is revisited if declaring them is noise in the applications that use the client.
 - **The cost of a call** is 20 allocations and 1.6 KB beyond `http.Transport`'s own, with a time inside the spread; it has no budget row, since an outbound call is a network round trip ([ADR 0003](../adr/0003-the-trade-budget.md)).

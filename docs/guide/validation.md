@@ -234,7 +234,7 @@ A `Validate` that cannot be called is refused, naming the route, as is a rule ta
 
 - a `Validate` whose type is not `func() error`;
 - a `Validate` with a value receiver, because it would run on a copy and `Invalid(&in.Field, ...)` would point into the copy: write `func (in *Booking) Validate() error`;
-- a `Validate` on a `Body` or a `Form` type, which would never be called: only the Input's runs;
+- a `Validate` on a `Body` or a `Form` type, or on any type nested in one, which would never be called: only the Input's runs;
 - a `validate` tag with a word that is not a rule (`mx` says `did you mean max?`), a rule that does not fit the field's type (`email` on an `int`), a malformed argument, or bounds that leave no value (`min=5,max=2`). The message names the field, the tag and what to write ([validate tag](../reference/input.md#validate-tag));
 - a `pattern` tag outside the subset RE2 and ECMA-262 read alike, or one that does not compile;
 - an `example` tag the field's own rules refuse;
@@ -271,7 +271,7 @@ A field whose tag has another framework's key is refused too, with what to write
 A type that decodes itself is not looked into. `json`, `db`, `gorm` and `doc` are left alone.
 
 ```text
-POST /users: CreateUser.Body.Name: validate:"required,min=3": required is not a rule bites reads: a plain field is required, an Opt[T] may be absent: drop required
+POST /users: CreateUser.Body.Name: validate:"required,min=3": required is not a rule bites reads: a plain field must be present and an Opt[T] may be absent, so drop required, and write min=1 to refuse an empty string or list
 	registered at main.go:31
 ```
 

@@ -112,7 +112,7 @@ Name is what the log and the errors of a failed start call the Store by: `pgrate
 func (s *Store) Check(ctx context.Context) error
 ```
 
-Check is the Store's check at start, run by `app.Manage` after the pool has migrated: it reads the table's version in `bites_migrations` once and returns an error that names the set and says `give the set to app.Manage beside the pg.Pool` for a table behind `Migrations`, and nil otherwise. The start stops with that error, naming the Store.
+Check is the Store's check at start, run by `app.Manage` after the pool has migrated: it reads the table's version in `bites_migrations` once and returns an error that names the set and says `give the set to app.Manage beside the database pool` for a table behind `Migrations`, and nil otherwise. The start stops with that error, naming the Store.
 
 ### `pgratelimit.Store.Take`
 

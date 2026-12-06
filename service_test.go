@@ -1040,7 +1040,7 @@ func TestAnEveryWithAtStartSeesTheAppsClockAndLoggerAndLogsItsErrorLikeAnInterva
 		runs.Add(1)
 		return errors.New("cache cold")
 	}, func(o *bites.Options) { o.Logger = log })
-	svcEventually(t, "the warning", func() bool { return strings.Contains(lb.String(), "level=WARN") })
+	svcEventually(t, "the warning", func() bool { return strings.Contains(lb.String(), `err="cache cold"`) })
 	out := lb.String()
 	if !strings.Contains(out, `job=job`) || !strings.Contains(out, `err="cache cold"`) {
 		t.Fatalf("the Warn of the call at start does not name the job and the error:\n%s", out)

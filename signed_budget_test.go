@@ -18,7 +18,7 @@ func TestATypedJSONPOSTBehindSignedURLStillAllocatesTwice(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := memRig(t, func(a *App) { a.Require(SignedURL(sg)).Post("/users/{id}", budgetHandler) })
+	c := memRigWith(t, []Option{WithHosts("x")}, func(a *App) { a.Require(SignedURL(sg)).Post("/users/{id}", budgetHandler) })
 	got := keepAlive(t, c, post(target, typedBody), "HTTP/1.1 200 OK")
 	t.Logf("signed route: %v allocations per request", got)
 	if got != 2 {

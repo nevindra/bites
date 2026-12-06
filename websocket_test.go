@@ -546,6 +546,49 @@ func TestACloseWithAStatusAServerMayNotSendOrALongReasonIsRefusedAndClosesNothin
 	w.expectText(`{"text":"still open"}`)
 }
 
+func TestACloseAtClosesTheSocketWhenTheAppsClockReachesTheTimeAndNotBefore(t *testing.T) {
+	e := newRoom()
+	srv, clk, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
+	w := memWS(t, srv, "/rooms/1")
+	s := e.sock(t)
+	if err := s.CloseAt(clk.Now().Add(20*time.Second), bites.CloseUnauthorized, "token expired"); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(19 * time.Second)
+	w.text(`{"text":"still open"}`)
+	w.expectText(`{"text":"still open"}`)
+	clk.Advance(2 * time.Second)
+	if got := w.expectClose(4401); got != "token expired" {
+		t.Fatalf("reason %q", got)
+	}
+	w.closeWith(4401, "")
+	w.expectEOF()
+	if info := e.waitClosed(t); info.Status != 4401 || info.Reason != "token expired" || info.Remote {
+		t.Fatalf("%+v", info)
+	}
+}
+
+func TestACloseAtATimeThatHasPassedClosesAtOnceAndOneWithABadStatusIsRefused(t *testing.T) {
+	e := newRoom()
+	srv, clk, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
+	w := memWS(t, srv, "/rooms/1")
+	s := e.sock(t)
+	if err := s.CloseAt(clk.Now().Add(time.Minute), 1006, "x"); err == nil {
+		t.Fatal("CloseAt accepted a status a server may not send")
+	}
+	w.text(`{"text":"still open"}`)
+	w.expectText(`{"text":"still open"}`)
+	if err := s.CloseAt(clk.Now().Add(-time.Second), bites.CloseUnauthorized, "token expired"); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.expectClose(4401); got != "token expired" {
+		t.Fatalf("reason %q", got)
+	}
+	if err := s.CloseAt(clk.Now().Add(time.Hour), bites.CloseUnauthorized, ""); !errors.Is(err, bites.ErrSocketClosed) && err != nil {
+		t.Fatalf("CloseAt on a closing socket returned %v", err)
+	}
+}
+
 func TestAClientThatNeverAnswersAServerCloseIsDroppedAfterFiveSeconds(t *testing.T) {
 	e := newRoom()
 	srv, clk, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })

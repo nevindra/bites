@@ -438,9 +438,10 @@ func (p *outPlan) writeXML(a *App, ex *engine.Exchange, r *engine.Response, src 
 	*body = nb
 }
 
-// locationOK checks the Location of a Created or a redirect before anything is written: either
-// with an empty Location is a logged 500 naming the route, since a 201 names what it made and a
-// redirect where to go. It reports whether the answer may go on.
+// locationOK checks the Location of a Created or a redirect before anything is written. A redirect
+// with an empty Location is a logged 500 naming the route, since it names where to go; a Created
+// with one is sent as a 201 without a Location and logged at Error, since the record is made. It
+// reports whether the answer may go on.
 func (p *outPlan) locationOK(a *App, ex *engine.Exchange, src unsafe.Pointer) bool {
 	if !p.mustLoc {
 		return true
@@ -449,7 +450,11 @@ func (p *outPlan) locationOK(a *App, ex *engine.Exchange, src unsafe.Pointer) bo
 		return true
 	}
 	if p.wk == wrapCreated {
-		a.internalError(ex, refusalf("%s: a Created has an empty Location: a 201 names what it made, so set Location to the URL of the record, as route.URL(in) builds it", p.route))
+		// The handler has made the record by now, and a 500 would have the client repeat the
+		// write: the 201 goes without its Location and the mistake is logged (design review
+		// 2026-12-06 item 21, ADR 0013).
+		a.log.Error("bites: "+refusalf("%s: a Created has an empty Location: a 201 names what it made, so set Location to the URL of the record, as route.URL(in) builds it; the 201 was sent without it", p.route).Error(), "route", p.route, "mistake", true)
+		return true
 	} else {
 		a.internalError(ex, refusalf("%s: %s has an empty Location: a redirect names where to go, so set Location", p.route, aWrap(p.wk)))
 	}

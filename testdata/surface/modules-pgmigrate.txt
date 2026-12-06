@@ -1,3 +1,4 @@
+const NoTransaction
 func Run(ctx context.Context, db DB, sets ...migrate.Set) error
 method DB.Begin func(ctx context.Context) (pgx.Tx, error)
 type DB interface

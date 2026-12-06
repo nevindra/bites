@@ -49,6 +49,7 @@ import (
 	"io/fs"
 	"maps"
 	"mime"
+	"path"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -593,8 +594,16 @@ func checkExpires(d time.Duration) (time.Duration, error) {
 //
 // The content type and Cache-Control are the ones stored with the object (PutOptions). An object
 // that has no type stored (one put in a Local directory by hand) gets the type of the key's
-// extension, or application/octet-stream. Set ContentType on the result to say another, and
-// Attachment to make the browser save the file. A key that holds
+// extension, or application/octet-stream. Set ContentType on the result to say another.
+//
+// An object whose type is not an image other than SVG, a PDF, a video or an audio is served as a
+// download, never shown on the application's origin: the answer carries Attachment set to the last
+// element of the key and "Content-Security-Policy: sandbox", so an uploaded HTML or SVG file
+// cannot run a script with the application's cookies. Every answer carries
+// "X-Content-Type-Options: nosniff". Set Attachment to another name to save under it. To show such
+// an object in the browser, set Attachment to "" (it is still sandboxed, so its scripts do not
+// run), and delete "Content-Security-Policy" from Header only for objects that people you trust
+// put. A key that holds
 // no object is ErrNotFound, a 404, and a key that breaks the rules is ErrInvalidKey, a 400, so a
 // handler that serves a name from the client returns what File returned.
 //
@@ -607,6 +616,11 @@ func Serve(ctx context.Context, s Store, key string) (bites.File, error) {
 	}
 	f := bites.FileOpen(key, o.Size, o.ModTime, func(ctx context.Context) (io.ReadSeekCloser, error) { return s.Open(ctx, key) })
 	f.ContentType = o.ContentType
+	f.Header.Set("X-Content-Type-Options", "nosniff")
+	if !inlineSafe(o.ContentType, key) {
+		f.Attachment = path.Base(key)
+		f.Header.Set("Content-Security-Policy", "sandbox")
+	}
 	if o.ETag != "" {
 		f.Header.Set("ETag", `"`+o.ETag+`"`)
 	}
@@ -614,6 +628,27 @@ func Serve(ctx context.Context, s Store, key string) (bites.File, error) {
 		f.Header.Set("Cache-Control", o.CacheControl)
 	}
 	return f, nil
+}
+
+// inlineSafe says whether an object of this stored type (or, when none is stored, the type of the
+// key's extension) may be shown by the browser on the application's origin: an image other than
+// SVG, a PDF, a video or an audio. Anything else, including a type that is empty or does not
+// parse, is a download.
+func inlineSafe(contentType, key string) bool {
+	if contentType == "" {
+		contentType = mime.TypeByExtension(path.Ext(key))
+	}
+	mt, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false
+	}
+	switch {
+	case mt == "image/svg+xml":
+		return false
+	case mt == "application/pdf", strings.HasPrefix(mt, "image/"), strings.HasPrefix(mt, "video/"), strings.HasPrefix(mt, "audio/"):
+		return true
+	}
+	return false
 }
 
 // ctxReader stops a read when the context is done, so a Put whose caller left stops copying.

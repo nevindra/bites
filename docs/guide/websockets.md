@@ -647,21 +647,50 @@ func (f *Feed) Join(ctx context.Context, in struct{ Me Account }, s *bites.Socke
 	return bites.SendOnly{}, f.sockets.Add(strconv.FormatInt(in.Me.ID, 10), s)
 }
 
-// Disable signs a user out everywhere: sessions first, so no new request is let in, then sockets.
+// Disable signs a user out everywhere: the sessions end, then the sockets (see below).
 func (f *Feed) Disable(ctx context.Context, in struct{ ID int64 `path:"id"` }) (bites.NoContent, error) {
-	owner := strconv.FormatInt(in.ID, 10)
-	if _, err := f.sessions.RevokeOwner(ctx, owner); err != nil {
-		return bites.NoContent{}, err
-	}
-	_, err := f.sockets.Close(owner, 4401, "signed out")
+	_, err := f.sessions.RevokeOwner(ctx, strconv.FormatInt(in.ID, 10))
 	return bites.NoContent{}, err
 }
 ```
+
+Give the `SocketOwners` to the sessions, and `RevokeOwner` closes the owner's sockets with [`CloseUnauthorized`](../reference/websocket.md#closeunauthorized) (4401) after it ends the sessions:
+
+```go
+sockets := realtime.NewSocketOwners("signout", broker, realtime.SocketOwnersOptions{})
+logins := bites.NewSessions[Login](app, bites.SessionOptions{Keys: keys, Store: store, Sockets: sockets})
+```
+
+Without `Sockets`, call `sockets.Close(owner, bites.CloseUnauthorized, "signed out")` after `RevokeOwner`. A single sign-out (`Clear`) closes none: a socket is held by owner, not by session.
 
 - **`Add` returns an error for an empty owner.** Return it from the handler, so a socket that could not be closed later is never opened. Take the owner from the Provider's `User`, never from a message.
 - **`Close` returns how many sockets it closed** and logs one line with the owner, the count and the status. Each socket's `OnClose` sees the status and reason you gave. Use a status your client does not reconnect on (4401, not `CloseGoingAway`).
 - **A socket that opens while you revoke** can be missed, for the length of one handshake. Disable the user in your database before you revoke, so a handshake that begins afterwards is refused by your `User` Provider.
 - **With a `LocalBroker` it reaches this process's sockets.** With several instances, give it the broker they share, as below.
+
+### A socket outlives its token
+
+A socket is authenticated once, at the handshake. A token that expires while the socket is open does not close it. Close the socket at the token's expiry:
+
+```go
+type Claims struct {
+	jwt.Expiry
+	Sub string `json:"sub"`
+}
+
+func (f *Feed) JoinWithToken(ctx context.Context, in struct{ Claims Claims }, s *bites.Socket[Event]) (bites.SendOnly, error) {
+	if err := s.CloseAt(in.Claims.ExpiresAt(), bites.CloseUnauthorized, "token expired"); err != nil {
+		return bites.SendOnly{}, err
+	}
+	return bites.SendOnly{}, nil
+}
+```
+
+- **`CloseAt` closes at once when the time has passed**, so a token that expires during the handshake opens no socket.
+- **The timer lives only for a socket that calls it** and stops when the socket ends.
+- **The client reconnects with a new token.** 4401 tells it the credential, not the server, is the problem.
+
+See [`Socket.CloseAt`](../reference/websocket.md#socketcloseat) and [`jwt.Expiry`](../reference/jwt.md#jwtexpiry).
 
 ### With several instances
 

@@ -95,6 +95,14 @@ func (k Key) Format(f fmt.State, verb rune) { _, _ = f.Write([]byte(keyMask)) }
 // LogValue is "[key]", so a Key in a slog attribute is logged as nothing.
 func (k Key) LogValue() slog.Value { return slog.StringValue(keyMask) }
 
+// MarshalJSON writes the JSON string "[key]": a Key in a struct that is encoded for an answer, a
+// log or a debug dump never writes its bytes (a [32]byte would otherwise encode as 32 numbers).
+func (k Key) MarshalJSON() ([]byte, error) { return []byte(`"` + keyMask + `"`), nil }
+
+// MarshalText writes "[key]", as MarshalJSON does. A Key read back from it is refused by
+// UnmarshalText: a key is never written, only read from the settings.
+func (k Key) MarshalText() ([]byte, error) { return []byte(keyMask), nil }
+
 // UnmarshalText sets the Key from 64 hexadecimal characters or from base64 of 32 bytes (standard
 // or URL alphabet, padded or not). The error names what is wrong and never holds the value. A key
 // of all zeros is refused as a placeholder.

@@ -126,6 +126,10 @@ type server struct {
 	done chan error
 	logs *testLog
 	stop *stopper
+
+	// watched is whether bitetest installed the log it reads, which is when the app has no
+	// logger of its own: only then can it see a framework mistake (Client.ExpectMistake).
+	watched bool
 }
 
 // stopper is what the cleanup New registers holds of a server: what Close stops, given up once it
@@ -151,6 +155,7 @@ func (st *stopper) close() {
 	}
 	servehook.Close(app)
 	ln.Close()
+	logs.s.report()
 	logs.stop()
 }
 
@@ -175,11 +180,18 @@ func (st *stopper) close() {
 // process's default logger, so its start-up lines and handler errors show only when the test
 // fails or runs with -v. One that was given a logger keeps it. Nothing is logged into t after
 // the server is closed.
+//
+// When bitetest installed that log, the test also fails at its end for each framework mistake the
+// app logged, a line with mistake=true: a OneOf with no variant chosen, a Bytes with a content type
+// that is not type/subtype, a Created with an empty Location, or a handler that panicked on a
+// *bites.LinkError from Route.URL. Each was a 500 or a panic after the handler had written, and a
+// client that retries repeats the write. A test that provokes one on purpose says so with
+// Client.ExpectMistake.
 func New(t testing.TB, app *bites.App) *Client {
 	t.Helper()
 	s := &server{app: app, ln: memconn.Listen(clockOf(app)), done: make(chan error, 1)}
 	s.logs = newTestLog(t)
-	testlog.Set(app, slog.New(s.logs))
+	s.watched = testlog.Set(app, slog.New(s.logs))
 	s.stop = &stopper{app: app, ln: s.ln, logs: s.logs}
 	// Not Client.Close: the cleanup must not hold the Client, and through it the App (see stopper).
 	t.Cleanup(s.stop.close)

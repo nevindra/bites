@@ -1,6 +1,6 @@
 # auth
 
-**The module that signs a user in with one call: `Attempt` limits the tries per email, checks the password against a decoy when there is no such account, answers the same 401 for every failure, and stores a stronger hash when the stored one is weak.**
+**The module that signs a user in with one call: `Attempt` limits the tries per email and client address, checks the password against a decoy when there is no such account, answers the same 401 for every failure, and stores a stronger hash when the stored one is weak.**
 
 **Guide:** [security](../guide/security.md#signing-in-with-the-auth-module) · **Design:** [security](../design/security.md)
 
@@ -17,8 +17,16 @@ accounts := auth.New(auth.Options[Account]{
 	SetHash: func(ctx context.Context, a Account, hash string) error {
 		return setPassword.ExecOne(ctx, db, a.ID, hash)
 	},
-	PerEmail: limit.NewRate(limit.RateOptions{Name: "login-email", Limit: 5, Period: time.Minute, Store: limits}),
+	PerClient: limit.NewRate(limit.RateOptions{Name: "login-client", Limit: 5, Period: time.Minute, Store: limits}),
+	PerEmail:  limit.NewRate(limit.RateOptions{Name: "login-email", Limit: 50, Period: time.Minute, Store: limits}),
 })
+
+// Client is the Provider of the address the request came from, which only the request has.
+type Client struct{ Addr netip.Addr }
+
+func clientOf(ctx context.Context, req bites.Request) (Client, error) {
+	return Client{Addr: req.ClientAddr()}, nil
+}
 
 type Credentials struct {
 	Email    auth.Email
@@ -26,10 +34,11 @@ type Credentials struct {
 }
 
 func (a *Auth) LogIn(ctx context.Context, in struct {
+	Client  Client
 	Session bites.Session[Login]
 	Body    Credentials
 }) (User, error) {
-	acct, err := a.accounts.Attempt(ctx, in.Body.Email, in.Body.Password)
+	acct, err := a.accounts.Attempt(ctx, in.Client.Addr, in.Body.Email, in.Body.Password)
 	if err != nil {
 		return User{}, err // a 401, or a 429 with Retry-After
 	}
@@ -64,18 +73,21 @@ func (Email) JSONSchema() bites.JSONSchema
 
 ```go
 type Options[A any] struct {
-	Find     func(ctx context.Context, email Email) (A, string, error)
-	SetHash  func(ctx context.Context, a A, hash string) error
-	PerEmail *limit.Rate
-	Hasher   *password.Hasher
+	Find      func(ctx context.Context, email Email) (A, string, error)
+	SetHash   func(ctx context.Context, a A, hash string) error
+	PerClient *limit.Rate
+	PerEmail  *limit.Rate
+	Hasher    *password.Hasher
 }
 ```
 
-`A` is the application's own account type: the module never reads its fields. `Find`, `SetHash` and `PerEmail` are required, and `New` refuses a nil one.
+`A` is the application's own account type: the module never reads its fields. `Find`, `SetHash`, `PerClient` and `PerEmail` are required, and `New` refuses a nil one.
 
 - **`Find`** returns the account with the email and its stored hash, the whole PHC string of the `password` module (`$argon2id$...`), as the account's column holds it. The email is in the canonical form of `Email`. An email with no account is an error that is a 404: `pg.ErrNotFound`, `bites.NotFound(...)`, or any error whose chain holds a `bites.HasStatus` or a `*bites.StatusError` of status 404. `Attempt` then checks the password against a decoy and answers `ErrInvalidCredentials`, and the account and the hash a 404 returned are not read. Any other error is a failure of the store: `Attempt` returns it wrapped, and it is a 500. An account that has no password (it signs in another way) returns its value and an empty hash, and is answered `ErrInvalidCredentials` as an unknown email is.
 - **`SetHash`** stores a stronger hash as the account's new hash. `Attempt` calls it after a sign-in whose stored hash was weaker than the `Hasher`'s parameters or was read through `Hasher.Legacy`, so each account moves to the current parameters at its next sign-in. Its error does not fail the sign-in.
-- **`PerEmail`** is the limit of tries per email. Make it with `limit.NewRate` and a `Name` of its own, such as `login-email`, 5 tries a minute; give it a `Store` ([`pgratelimit`](./pgratelimit.md), [`redisratelimit`](./redisratelimit.md)) when the application runs more than one instance, so the limit holds across them. There is no way to turn the limit off. The limit by client address is a middleware of the route (`Rate.Serve`), since only the request has the address.
+- **`PerClient`** is the strict limit of tries, keyed on the email and the client address together. Make it with `limit.NewRate` and a `Name` of its own, such as `login-client`, **5 tries a minute**. A guesser is stopped at its own address and cannot lock the owner out from another. An IPv4 address counts as itself and an IPv6 one as its `/64`; the zero `netip.Addr` is one shared value, `unknown`.
+- **`PerEmail`** is the looser cap behind it, keyed on the email alone, **50 tries a minute** in the example, so guesses spread over many addresses are still bounded for one account. Every attempt counts against it, the owner's too: an attacker who spends it from many addresses still locks the owner out until the minute ends, which is why it is ten times `PerClient`. Make it with `limit.NewRate` and a `Name` of its own, such as `login-email`.
+- **Both** take a `Store` ([`pgratelimit`](./pgratelimit.md), [`redisratelimit`](./redisratelimit.md)) when the application runs more than one instance, so the limits hold across them. There is no way to turn either off. A limit by client address across all accounts is a middleware of the route (`Rate.Serve`).
 - **`Hasher`** hashes and checks. Nil is a `Hasher` the module makes: the `password` module's current parameters (argon2id, 64 MiB, 3 passes) and no `Legacy` reader. Give your own to read hashes of another algorithm through its `Legacy` field. A `Hasher` bounds how many hashes run at once, 4 at most, so share one between the `Accounts` that sign in the same users.
 
 ### `auth.New`
@@ -90,9 +102,10 @@ New returns the `Accounts` of `o`. It connects to nothing and reads no account. 
 |---|---|
 | `Find` is nil | `Find is nil: give the function that returns the account with the email and its stored hash (a 404 error when there is none), such as func(ctx context.Context, email auth.Email) (Account, string, error)` |
 | `SetHash` is nil | `SetHash is nil: give the function that stores a stronger hash for an account after a sign-in, such as func(ctx context.Context, a Account, hash string) error that updates the password column` |
-| `PerEmail` is nil | `PerEmail is nil: a sign-in without a limit of tries per email can be guessed at without end, and there is no switch to turn it off: give limit.NewRate(limit.RateOptions{Name: "login-email", Limit: 5, Period: time.Minute})` |
+| `PerClient` is nil | `PerClient is nil: a sign-in without a limit of tries per email and client address can be guessed at without end, and there is no switch to turn it off: give limit.NewRate(limit.RateOptions{Name: "login-client", Limit: 5, Period: time.Minute})` |
+| `PerEmail` is nil | `PerEmail is nil: a sign-in without a limit of tries per email can be guessed at from many addresses without end, and there is no switch to turn it off: give limit.NewRate(limit.RateOptions{Name: "login-email", Limit: 50, Period: time.Minute})` |
 
-Not refused, because nothing can see it before a call: a `PerEmail` with a `Limit` so large that it limits nothing, and a `Name` another limiter of the app also uses (a `Rate` made with `limit.NewRate` is checked against the others that the app's routes name, and one used only through `Allow` is not).
+Not refused, because nothing can see it before a call: a `PerClient` or `PerEmail` with a `Limit` so large that it limits nothing, and a `Name` another limiter of the app also uses (a `Rate` made with `limit.NewRate` is checked against the others that the app's routes name, and one used only through `Allow` is not).
 
 ### `auth.Accounts`
 
@@ -105,12 +118,12 @@ Accounts signs users in against the accounts of one `Options`. Make one with `Ne
 ### `auth.Accounts.Attempt`
 
 ```go
-func (a *Accounts[A]) Attempt(ctx context.Context, email Email, plain string) (A, error)
+func (a *Accounts[A]) Attempt(ctx context.Context, client netip.Addr, email Email, plain string) (A, error)
 ```
 
 Attempt signs an email and a password in against the accounts and returns the account. It does these things, in this order, and each is a choice an application does not write and cannot leave out:
 
-1. **It takes one try from `PerEmail` for the email, before it looks anything up.** The sixth try in a minute is a 429 with `Retry-After`, for an email that has an account and for one that has none alike, and a limited try costs no query. A store that fails is an error and a 500: the sign-in is refused, never let through unlimited.
+1. **It takes one try from `PerClient` for the email and `client`, then one from `PerEmail` for the email, before it looks anything up.** The sixth try in a minute from one address is a 429 with `Retry-After`, for an email that has an account and for one that has none alike, a limited try costs no query, and a try `PerClient` refuses spends nothing of `PerEmail`. `client` is `Request.ClientAddr` from a Provider. A store that fails is an error and a 500: the sign-in is refused, never let through unlimited.
 2. **It calls `Find`.** An email with no account is checked against a decoy hash, so the call takes as long as for an account and the answer does not say which emails are registered ([the measurement](../research/auth/results.md)). Any other error of `Find` is returned as a 500.
 3. **It checks the password** against the stored hash, in constant time, through the `Hasher`. A wrong password, an email with no account, an account with no password and a password over `password.MaxLen` bytes are one answer: `ErrInvalidCredentials`, a 401 with one detail.
 4. **It hands over the account**, and if the stored hash was weaker than the `Hasher`'s parameters it calls `SetHash` with the stronger one first. A `SetHash` that fails is logged as a warning, `auth: a stronger password hash was not stored, so the sign-in goes on with the old one and it is tried again at the next sign-in`, with the request's method and route and the error, and neither the password nor a hash. The sign-in succeeds, since the password was right. It is the one failure of `Attempt` that is not returned.
@@ -141,4 +154,16 @@ ErrInvalidCredentials is what `Attempt` answers when the email and the password 
 
 ## What it costs
 
-None of the core's four axes ([ADR 0003](../adr/0003-the-trade-budget.md)) moves: the module is not imported by the core. A call to `Attempt` costs the limit's one `Take` (a map lookup in memory, one statement in a store), one `Find`, and one argon2id hash of about 70 ms and 64 MiB on an idle Ryzen 7 9700X for an account or for the decoy alike, so a failed sign-in costs what a successful one does and a flood of them is bounded by the `Hasher` to four at once ([ADR 0100](../adr/0100-a-password-is-hashed-with-argon2id-by-a-module-whose-hash-carries-its-parameters-and-whose-memory-is-bounded.md)). A sign-in whose stored hash is weaker costs one more hash and one `SetHash`, once per account.
+None of the core's four axes ([ADR 0003](../adr/0003-the-trade-budget.md)) moves: the module is not imported by the core. A call to `Attempt` costs the two limits' one `Take` each (a map lookup in memory, one statement in a store), one `Find`, and one argon2id hash of about 70 ms and 64 MiB on an idle Ryzen 7 9700X for an account or for the decoy alike, so a failed sign-in costs what a successful one does and a flood of them is bounded by the `Hasher` to four at once ([ADR 0100](../adr/0100-a-password-is-hashed-with-argon2id-by-a-module-whose-hash-carries-its-parameters-and-whose-memory-is-bounded.md)). A sign-in whose stored hash is weaker costs one more hash and one `SetHash`, once per account.
+
+### `auth.Email.MarshalJSON`, `auth.Email.UnmarshalJSON`, `auth.Email.MarshalText`, `auth.Email.UnmarshalText`, `auth.Email.JSONSchema`
+
+```go
+func (e Email) MarshalJSON() ([]byte, error)
+func (e *Email) UnmarshalJSON(b []byte) error
+func (e Email) MarshalText() ([]byte, error)
+func (e *Email) UnmarshalText(text []byte) error
+func (Email) JSONSchema() bites.JSONSchema
+```
+
+An [`Email`](#authemail) encodes as a string, in JSON and as text, as it is held. Decoding trims and lower-cases the text and checks it: a value that is not an address is an error and leaves the `Email` unchanged, which the core reports as a 400 naming the field. `JSONSchema` states the API document's description of an `Email`: a string of format `email`.

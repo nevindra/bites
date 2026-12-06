@@ -121,7 +121,9 @@ func (p *inputPlan) decode(a *App, ex *engine.Exchange, ps *router.Params, in un
 func decodePath(s *textSection, ps *router.Params, in unsafe.Pointer, slab *wire.Slab, errs *jsoncodec.Errors) {
 	r := textRun{sec: s, base: unsafe.Add(in, s.off), slab: slab, errs: errs, phase: 1}
 	for pi := 0; pi < ps.N && pi < len(s.pathMap); pi++ {
-		r.offer(s.pathMap[pi], ps.Values[pi])
+		if idx := s.pathMap[pi]; idx >= 0 { // -1: a wildcard of the Router's prefix this section does not read
+			r.offer(idx, ps.Values[pi])
+		}
 	}
 }
 
@@ -194,7 +196,11 @@ func (r *textRun) offer(idx int, raw []byte) {
 		return
 	}
 	if f.list >= 0 && r.phase == 0 {
-		r.counts[f.list]++
+		if r.sec.kind == secHeader {
+			r.counts[f.list] += int32(countHeaderElems(raw))
+		} else {
+			r.counts[f.list]++
+		}
 		return
 	}
 	if r.phase == 0 {
@@ -228,8 +234,29 @@ func (r *textRun) offer(idx int, raw []byte) {
 		s = r.slab.Copy(bytes.TrimSpace(raw))
 	}
 	bit := uint64(1) << idx
+	if f.list >= 0 && r.sec.kind == secHeader {
+		// A header's list is its lines joined with commas (RFC 9110 section 5.3), so a repeated
+		// line and a comma inside one line are the same list. Empty elements are ignored (section 5.6.1.2).
+		for len(s) > 0 {
+			part := s
+			if j := strings.IndexByte(s, ','); j >= 0 {
+				part, s = s[:j], s[j+1:]
+			} else {
+				s = ""
+			}
+			if part = strings.Trim(part, " \t"); part != "" {
+				r.listItem(f, bit, part)
+			}
+		}
+		return
+	}
 	if f.list < 0 {
 		if r.seen&bit != 0 {
+			if r.sec.kind == secCookie {
+				// A browser sends two cookies of one name when one is set on / and one on /app
+				// (RFC 6265 section 5.4): the first, the most specific path, is the value.
+				return
+			}
 			if r.dup&bit == 0 {
 				r.dup |= bit
 				addError(r.errs, f.loc, msgRepeated)
@@ -246,6 +273,30 @@ func (r *textRun) offer(idx int, raw []byte) {
 		}
 		return
 	}
+	r.listItem(f, bit, s)
+}
+
+// countHeaderElems is how many elements a header line holds as a list: its non-empty parts
+// between commas, trimmed of spaces and tabs.
+func countHeaderElems(raw []byte) int {
+	n := 0
+	for len(raw) > 0 {
+		part := raw
+		if j := bytes.IndexByte(raw, ','); j >= 0 {
+			part, raw = raw[:j], raw[j+1:]
+		} else {
+			raw = nil
+		}
+		if len(bytes.Trim(part, " \t")) > 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// listItem stores one element of a list field: the n-th value of a repeated key, or one element
+// of a header's comma list.
+func (r *textRun) listItem(f *textField, bit uint64, s string) {
 	li := f.list
 	if r.bad&(1<<li) != 0 {
 		return
@@ -745,9 +796,17 @@ func (a *App) answerError(ex *engine.Exchange, err error) {
 	a.internalError(ex, err)
 }
 
-// internalError is the 500 with no detail, and the log line that carries the real reason.
+// internalError is the 500 with no detail, and the log line that carries the real reason. When
+// the reason is a mistake the framework found in what the handler returned (a OneOf with no
+// variant, a Bytes with a bad content type), the line carries mistake=true, which bitetest fails
+// a test for (ADR 0027).
 func (a *App) internalError(ex *engine.Exchange, err error) {
 	h := ex.Head()
-	a.log.Error("bites: handler error", "err", err, "method", string(h.Method), "path", string(h.Path))
+	var rf *refusal
+	if errors.As(err, &rf) {
+		a.log.Error("bites: handler error", "err", err, "method", string(h.Method), "path", string(h.Path), "mistake", true)
+	} else {
+		a.log.Error("bites: handler error", "err", err, "method", string(h.Method), "path", string(h.Path))
+	}
 	problem(ex, 500, "")
 }

@@ -30,6 +30,9 @@ func natsURL(t *testing.T) string {
 	t.Helper()
 	u := os.Getenv("BITES_NATS_URL")
 	if u == "" {
+		if os.Getenv("CI") != "" {
+			t.Fatal("CI is set, so a missing service is a failure and not a skip: " + "BITES_NATS_URL names no NATS server, so this test that needs one is skipped; for example BITES_NATS_URL=nats://127.0.0.1:54222")
+		}
 		t.Skip("BITES_NATS_URL names no NATS server, so this test that needs one is skipped; for example BITES_NATS_URL=nats://127.0.0.1:54222")
 	}
 	return u

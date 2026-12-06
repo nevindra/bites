@@ -261,7 +261,7 @@ _ = ping
 
 ## Cutting off a slow handler
 
-[`Timeout`](../reference/middleware.md#timeout) is a route option. It cancels the request's context after a duration, waits for the handler to return, and then answers 503. The route states the 503 in its API document.
+[`Timeout`](../reference/middleware.md#timeout) is a route option. It cancels the request's context after a duration, waits for the handler to return, and then answers 503 unless the handler returned a success. The route states the 503 in its API document.
 
 To give one to several routes, keep it in a `[]bites.RouteOption` and pass it to each with `opts...`. It is not middleware, so there is no order to get right, and a request no route matched has no timeout.
 
@@ -272,7 +272,9 @@ app.Public().Get("/slow", slow, bites.Timeout(2*time.Second))
 
 After the duration the context is cancelled with `context.DeadlineExceeded` as its cause. The duration is measured on the app's clock, so a [test](./testing.md) moves a `bitetest.Clock` instead of waiting.
 
-The middleware keeps waiting. The handler is never abandoned and never answered over: Go cannot stop a goroutine, and a second goroutine writing a response while the handler might still act would break the rule that the response comes only from the return value. When the handler returns, the answer is a 503 whatever it returned (a value, an error or a stream), and its own answer is dropped.
+The middleware keeps waiting. The handler is never abandoned and never answered over: Go cannot stop a goroutine, and a second writer would break the rule that the response comes only from the return value. 
+
+When the handler returns, a success (a 2xx or 3xx value) is kept and the overrun is logged at Warn, because a 503 would make the client retry finished work. An error, a 4xx or a stream is replaced by a 503 and dropped.
 
 ```http
 GET /slow HTTP/1.1

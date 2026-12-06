@@ -45,6 +45,17 @@ func TestAPoolOfAFileThatCannotBeOpenedFailsCheckAndMigrateAndEveryStatementNami
 	mustContain(t, (&Pool{}).Check(ctx), "the Pool is the zero value: make one with sqlite.Open")
 }
 
+func TestDurableMakesEveryConnectionSynchronousFull(t *testing.T) {
+	t.Parallel()
+	for durable, want := range map[bool]string{false: "1", true: "2"} {
+		p := openWith(t, Options{Durable: durable})
+		var got string
+		if err := p.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&got); err != nil || got != want {
+			t.Errorf("Durable %v: PRAGMA synchronous = %q, %v; want %q", durable, got, err, want)
+		}
+	}
+}
+
 func TestOpenSetsWhatSQLiteLeavesOffOnEveryConnection(t *testing.T) {
 	t.Parallel()
 	p := openWith(t, Options{BusyTimeout: 1234 * time.Millisecond})

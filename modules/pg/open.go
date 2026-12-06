@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -24,9 +25,16 @@ import (
 // (statement_timeout=..., connect_timeout=..., pool_max_conns=...) is kept where its Option is
 // zero; an Option that is set wins over the URL.
 type Options struct {
-	// MaxConns is the most connections the pool opens; 0 is pgxpool's default, the larger of 4 and
-	// the number of CPUs. A negative value is refused by Open.
+	// MaxConns is the most connections the pool opens; 0 is 10, or the URL's pool_max_conns when it
+	// gives one. It is a fixed number on purpose: a default that follows the number of CPUs is the
+	// node's, not the container's, and many replicas of it ask the database for more connections than
+	// it has. Give the most the database may serve this app, which is its max_connections less the
+	// other users, divided by the replicas. A negative value is refused by Open.
 	MaxConns int32
+	// AcquireTimeout bounds the wait for a free connection when all MaxConns are in use; 0 is 5
+	// seconds, a negative value none (the wait lasts as long as the statement's context). A wait that
+	// ends is ErrBusy, a 503 with Retry-After, never a statement that ran.
+	AcquireTimeout time.Duration
 	// ConnectTimeout bounds opening one connection; 0 is 5 seconds.
 	ConnectTimeout time.Duration
 	// StatementTimeout is the server's statement_timeout for every connection; 0 is 30 seconds, a
@@ -65,10 +73,13 @@ type Options struct {
 // it feeds /readyz with Ready and is closed after the app has drained. The zero Pool is not
 // usable: make one with Open. A *Pool is safe for use from many goroutines.
 type Pool struct {
-	pool   *pgxpool.Pool
-	err    error // why there is no pool: the URL could not be read
-	ready  atomic.Bool
-	closed atomic.Bool
+	pool    *pgxpool.Pool
+	err     error // why there is no pool: the URL could not be read
+	acquire time.Duration
+	max     int32        // MaxConns of the pool
+	inUse   atomic.Int32 // connections taken, or being taken, through conn: counted here because pgxpool.Stat allocates on every statement
+	ready   atomic.Bool
+	closed  atomic.Bool
 }
 
 var (
@@ -93,7 +104,7 @@ var (
 func Open(url bites.Secret, o Options) *Pool {
 	where := callerWhere()
 	if o.MaxConns < 0 {
-		panic(fmt.Errorf("%s: pg.Open: Options.MaxConns is %d, which is not a number of connections: leave it 0 for the default (the larger of 4 and the number of CPUs), or give the most the database may serve this app", where, o.MaxConns))
+		panic(fmt.Errorf("%s: pg.Open: Options.MaxConns is %d, which is not a number of connections: leave it 0 for the default (10), or give the most the database may serve this app", where, o.MaxConns))
 	}
 	for i, ob := range o.Observers {
 		if ob == nil {
@@ -106,8 +117,15 @@ func Open(url bites.Secret, o Options) *Pool {
 		// do), so the message is ours and says what usually makes a URL malformed.
 		return &Pool{err: fmt.Errorf("pg.Open: the database URL (%s) is not a Postgres connection string: give postgres://user:password@host:5432/database; a user or password that holds @ : / ? # or a space must be percent-encoded (%%40 %%3A %%2F %%3F %%23 %%20), and the port must be a number", where)}
 	}
-	if o.MaxConns > 0 {
+	switch {
+	case o.MaxConns > 0:
 		cfg.MaxConns = o.MaxConns
+	case !strings.Contains(url.Reveal(), "pool_max_conns"):
+		cfg.MaxConns = defaultMaxConns
+	}
+	acquire := durationOr(o.AcquireTimeout, 5*time.Second)
+	if o.AcquireTimeout < 0 {
+		acquire = 0
 	}
 	if o.ConnectTimeout > 0 || cfg.ConnConfig.ConnectTimeout == 0 {
 		cfg.ConnConfig.ConnectTimeout = durationOr(o.ConnectTimeout, 5*time.Second)
@@ -130,8 +148,11 @@ func Open(url bites.Secret, o Options) *Pool {
 	if err != nil {
 		return &Pool{err: fmt.Errorf("pg.Open: the pool could not be made from the database URL and Options given at %s: %v", where, err)}
 	}
-	return &Pool{pool: pool}
+	return &Pool{pool: pool, acquire: acquire, max: cfg.MaxConns}
 }
+
+// defaultMaxConns is the size of the pool when neither Options.MaxConns nor the URL says.
+const defaultMaxConns = 10
 
 func durationOr(d, def time.Duration) time.Duration {
 	if d == 0 {
@@ -182,11 +203,24 @@ func (p *Pool) Check(ctx context.Context) error {
 	if err := p.ping(ctx); err != nil {
 		return err
 	}
+	p.warnMaxConns(ctx)
 	if err := checkDecls(ctx, p); err != nil {
 		return err
 	}
 	p.ready.Store(!p.closed.Load())
 	return nil
+}
+
+// warnMaxConns logs at Warn when MaxConns alone is more than the max_connections of the server:
+// with replicas it is worse, so the line says to divide.
+func (p *Pool) warnMaxConns(ctx context.Context) {
+	var v string
+	if p.pool.QueryRow(ctx, "SHOW max_connections").Scan(&v) != nil {
+		return
+	}
+	if n, err := strconv.Atoi(v); err == nil && n > 0 && int(p.pool.Config().MaxConns) > n {
+		slog.Default().Warn("pg: Options.MaxConns is more than the max_connections of the database, so the pool cannot open its connections: give MaxConns the share of max_connections this app and each of its replicas may use", "MaxConns", p.pool.Config().MaxConns, "max_connections", n)
+	}
 }
 
 // Ready is whether the database was reachable and every declaration fitted it when Check ran, and
@@ -196,13 +230,34 @@ func (p *Pool) Ready() bool { return p != nil && p.ready.Load() }
 
 // Migrate applies the migration sets in order, each version in a transaction of its own under an
 // advisory lock, so instances that start together apply it once (see pgmigrate.Run, which it
-// runs through the pool): the app calls it with every set the Components of Manage bring, before
-// any Check. The pool is the one Migrator of an app: a second is refused by app.Check.
+// runs): the app calls it with every set the Components of Manage bring, before any Check. The
+// pool is the one Migrator of an app: a second is refused by app.Check.
+//
+// It runs on a connection of its own, opened for the migrations and closed after them, with no
+// statement_timeout, so a statement that takes minutes is not stopped by the 30 seconds of the
+// pool, and the waits of the lock of another instance do not use a connection the app needs. What
+// bounds it is the context the app gives, whose limit is Options.ComponentTimeout (30 seconds
+// unless set): a migration that needs longer is run before the deploy by pgmigrate.Run in a job, or
+// the option is raised, and the error says so. When every set is already applied it reads
+// bites_migrations and writes nothing. A version marked pgmigrate.NoTransaction (CREATE INDEX
+// CONCURRENTLY) runs alone on that connection.
 func (p *Pool) Migrate(ctx context.Context, sets ...migrate.Set) error {
 	if err := p.ping(ctx); err != nil {
 		return err
 	}
-	return pgmigrate.Run(ctx, p, sets...)
+	cfg := p.pool.Config().ConnConfig.Copy()
+	cfg.RuntimeParams["statement_timeout"] = "0"
+	cfg.Tracer = nil
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		return fmt.Errorf("pg: cannot open the connection the migrations run on: %w", err)
+	}
+	defer conn.Close(context.WithoutCancel(ctx))
+	err = pgmigrate.Run(ctx, conn, sets...)
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("pg: the migrations did not finish in the time the app gives a Component to migrate (Options.ComponentTimeout, 30 seconds unless set): raise it for a migration that takes longer, or apply the migrations before the deploy with pgmigrate.Run in a job, and the app finds them applied: %w", err)
+	}
+	return err
 }
 
 // ping is the error of a pool that has no database: the URL Open could not read, or a database
@@ -212,9 +267,20 @@ func (p *Pool) ping(ctx context.Context) error {
 		return p.err
 	}
 	if err := p.pool.Ping(ctx); err != nil {
-		return fmt.Errorf("pg: cannot reach the database: %w", err)
+		return fmt.Errorf("pg: cannot reach the database: %w%s", err, poolerHint(err))
 	}
 	return nil
+}
+
+// poolerHint says what to change when the server refused a startup parameter, which is what a
+// connection pooler such as PgBouncer does with the statement_timeout and
+// idle_in_transaction_session_timeout the pool sends on every connection: its words are "unsupported
+// startup parameter". It is empty for any other error.
+func poolerHint(err error) string {
+	if err == nil || !strings.Contains(err.Error(), "unsupported startup parameter") {
+		return ""
+	}
+	return ": the server, most likely a connection pooler such as PgBouncer, refuses the settings the pool sends when it connects (statement_timeout and idle_in_transaction_session_timeout): list them in the pooler's ignore_startup_parameters (PgBouncer: ignore_startup_parameters = statement_timeout,idle_in_transaction_session_timeout) and set them on the role instead (ALTER ROLE app SET statement_timeout = '30s'); behind a pooler in transaction mode also add default_query_exec_mode=exec to the URL, and run the migrations on the database's own address, not the pooler's"
 }
 
 // Close closes the connections once the statements running on them have finished, after which
@@ -229,44 +295,183 @@ func (p *Pool) Close() error {
 	return nil
 }
 
-// Begin starts a transaction on a connection of the pool.
-func (p *Pool) Begin(ctx context.Context) (pgx.Tx, error) {
+// ErrBusy is what a statement or a transaction answers when every connection of the pool stayed
+// in use for Options.AcquireTimeout: the statement was not sent. Returned from a handler it is a
+// 503 problem+json with Retry-After: 1. errors.Is(err, pg.ErrBusy) finds it.
+var ErrBusy error = busy{}
+
+type busy struct{}
+
+func (busy) Error() string {
+	return "pg: every connection of the pool is in use (Options.MaxConns), and none came free in time (Options.AcquireTimeout)"
+}
+func (busy) HTTPError() *bites.StatusError {
+	return bites.ServiceUnavailable("the database is busy; send the request again").WithHeader("Retry-After", "1")
+}
+
+// conn gives a connection of the pool: one when the pool has room is taken with no timer, and a wait
+// for one while every connection is in use is bounded by Options.AcquireTimeout, which ends as
+// ErrBusy. Its release is the caller's, through p.release. The connections in use are counted here
+// with an atomic, because asking the pgxpool.Pool (Stat) allocates on every statement.
+func (p *Pool) conn(ctx context.Context) (*pgxpool.Conn, error) {
 	if p.err != nil {
 		return nil, p.err
 	}
-	return p.pool.Begin(ctx)
+	n := p.inUse.Add(1)
+	if p.acquire <= 0 || n <= p.max {
+		c, err := p.pool.Acquire(ctx)
+		if err != nil {
+			p.inUse.Add(-1)
+		}
+		return c, err
+	}
+	actx, cancel := context.WithTimeout(ctx, p.acquire)
+	defer cancel()
+	c, err := p.pool.Acquire(actx)
+	if err != nil {
+		p.inUse.Add(-1)
+		if ctx.Err() == nil && actx.Err() != nil {
+			return nil, ErrBusy
+		}
+	}
+	return c, err
+}
+
+// release gives a connection taken with conn back to the pool.
+func (p *Pool) release(c *pgxpool.Conn) {
+	c.Release()
+	p.inUse.Add(-1)
+}
+
+// Begin starts a transaction on a connection of the pool.
+func (p *Pool) Begin(ctx context.Context) (pgx.Tx, error) {
+	return p.BeginTx(ctx, pgx.TxOptions{})
 }
 
 // BeginTx starts a transaction with the isolation level and access mode of opts; pg.Tx calls it.
 func (p *Pool) BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error) {
-	if p.err != nil {
-		return nil, p.err
+	c, err := p.conn(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return p.pool.BeginTx(ctx, opts)
+	tx, err := c.BeginTx(ctx, opts)
+	if err != nil {
+		p.release(c)
+		return nil, err
+	}
+	return &poolTx{Tx: tx, p: p, c: c}, nil
 }
 
-// Exec runs a statement that answers no rows.
+// poolTx gives its connection back to the pool when the transaction ends.
+type poolTx struct {
+	pgx.Tx
+	p *Pool
+	c *pgxpool.Conn
+}
+
+func (t *poolTx) Commit(ctx context.Context) error {
+	err := t.Tx.Commit(ctx)
+	t.release()
+	return err
+}
+
+func (t *poolTx) Rollback(ctx context.Context) error {
+	err := t.Tx.Rollback(ctx)
+	t.release()
+	return err
+}
+
+func (t *poolTx) release() {
+	if t.c != nil {
+		t.p.release(t.c)
+		t.c = nil
+	}
+}
+
+// Exec runs a statement that answers no rows. It takes SQL as a string and so skips Check and
+// the translation of errors that the declarations (NewQuery, NewStatement, NewTable) give: it is
+// for the modules of the core, a migration and a program that has no declaration to make, never
+// for a handler (ADR 0099).
 func (p *Pool) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-	if p.err != nil {
-		return pgconn.CommandTag{}, p.err
+	c, err := p.conn(ctx)
+	if err != nil {
+		return pgconn.CommandTag{}, err
 	}
-	return p.pool.Exec(ctx, sql, args...)
+	defer p.release(c)
+	return c.Exec(ctx, sql, args...)
 }
 
-// Query runs a statement and answers its rows.
+// Query runs a statement and answers its rows. Like Exec it takes SQL as a string, for the modules
+// and for a program that has no declaration to make; a handler declares its statement with NewQuery.
 func (p *Pool) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
-	if p.err != nil {
-		return nil, p.err
+	c, err := p.conn(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return p.pool.Query(ctx, sql, args...)
+	rows, err := c.Query(ctx, sql, args...)
+	if err != nil {
+		p.release(c)
+		return nil, err
+	}
+	return &poolRows{Rows: rows, p: p, c: c}, nil
 }
 
-// QueryRow runs a statement and answers its first row.
-func (p *Pool) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
-	if p.err != nil {
-		return errRow{p.err}
+// poolRows gives its connection back to the pool when the rows are closed.
+type poolRows struct {
+	pgx.Rows
+	p *Pool
+	c *pgxpool.Conn
+}
+
+func (r *poolRows) Close() {
+	r.Rows.Close()
+	r.release()
+}
+
+// Next closes the rows of pgx itself when it answers false, which does not reach Close above, so a
+// caller that reads to the end without a Close gives the connection back all the same.
+func (r *poolRows) Next() bool {
+	if r.Rows.Next() {
+		return true
 	}
-	return p.pool.QueryRow(ctx, sql, args...)
+	r.release()
+	return false
+}
+
+func (r *poolRows) release() {
+	if r.c != nil {
+		r.p.release(r.c)
+		r.c = nil
+	}
+}
+
+// QueryRow runs a statement and answers its first row. Like Exec it takes SQL as a string, for the
+// modules and for a program that has no declaration to make; a handler declares its statement with
+// NewQuery.
+func (p *Pool) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	rows, err := p.Query(ctx, sql, args...)
+	if err != nil {
+		return errRow{err}
+	}
+	return &poolRow{rows: rows}
+}
+
+// poolRow reads the first row of rows and closes them, which gives the connection back.
+type poolRow struct{ rows pgx.Rows }
+
+func (r *poolRow) Scan(dest ...any) error {
+	defer r.rows.Close()
+	if !r.rows.Next() {
+		if err := r.rows.Err(); err != nil {
+			return err
+		}
+		return pgx.ErrNoRows
+	}
+	if err := r.rows.Scan(dest...); err != nil {
+		return err
+	}
+	r.rows.Close()
+	return r.rows.Err()
 }
 
 type errRow struct{ err error }

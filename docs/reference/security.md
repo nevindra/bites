@@ -25,7 +25,7 @@ func SecurityHeaders(opts ...SecurityHeadersOptions) Middleware
 
 SecurityHeaders adds to every answer, errors included: `Content-Security-Policy` (`DefaultCSP` unless `CSP` is given), `X-Frame-Options` as the CSP's `frame-ancestors` says (`'none'` gives `DENY`, `'self'` gives `SAMEORIGIN`, a list of origins gives none), `X-Content-Type-Options: nosniff`, `Referrer-Policy` (`no-referrer` by default), `Permissions-Policy` (`DefaultPermissionsPolicy` by default), `Cross-Origin-Resource-Policy` (`same-site` by default), `Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy` (only when given) and, when `Request.Scheme` is `https`, `Strict-Transport-Security` (`max-age=31536000`). It allocates nothing.
 
-A header a handler sets is invisible to middleware, so a route that sends its own CSP under this middleware gets both, and a browser enforces both: put a page group's own `SecurityHeaders` on that group.
+A header the answer carries already is kept and not added again: one the handler wrote (a `Bytes`' `Header`) or one a nearer `SecurityHeaders` added. A route that sends its own CSP keeps it and, since the CSP then owns the framing, gets no `X-Frame-Options` from this middleware. Two `SecurityHeaders` in one chain send each header once, the nearer one's value, so a page group's own `SecurityHeaders` under the app's replaces its policy.
 
 It panics when more than one options value is given; the CSP has no `frame-ancestors` (`SecurityHeaders: CSP "default-src 'self'" has no frame-ancestors directive, so any site could frame these answers: ...`) or a byte a header cannot carry; the referrer policy is not one of the eight; the opener, embedder or resource policy is not one of its three values (`SecurityHeaders: CrossOriginOpenerPolicy "same-site" is not one of same-origin, same-origin-allow-popups, unsafe-none`); `PermissionsPolicy` is not a list of `name=value` members, leaves a quote or parenthesis open, or is given with `NoPermissionsPolicy`; `HSTSMaxAge` is negative or not whole seconds; `HSTSPreload` is asked without `HSTSIncludeSubdomains` and a year; or `NoHSTS` is given with an HSTS field.
 
@@ -126,6 +126,7 @@ Every mistake panics at the call, naming where it was called, with the label `Ne
 | the `__Host-` prefix with a `Domain`, a `Path` other than `/` or `NotSecure` | `Cookie "__Host-s" has the __Host- prefix, which browsers accept only with Secure, Path=/ and no Domain: drop the prefix or those options` |
 | the `__Secure-` prefix with `NotSecure` | `Cookie "__Secure-s" has the __Secure- prefix, which browsers accept only with Secure: drop the prefix or NotSecure` |
 | `SameSite` is `NoSameSite` with `NotSecure` | `SameSite is None without Secure, which browsers reject: drop NotSecure` |
+| a route that is not GET, HEAD, OPTIONS or TRACE reads the session, its `SameSite` is `NoSameSite` and no `CSRF` is on the app or the route (refused at `Check`, naming the route) | `the route reads a session whose cookie is SameSite=None, which a browser sends on a request another site makes, and no CSRF middleware is on the app or the route: give app.Use(bites.CSRF(bites.CSRFOptions{Origins: ...})) with the origins of your front end, or use the zero SameSite (Lax), which that request does not carry` |
 | `MaxAge` is negative or not whole seconds | `MaxAge is -1s, which is not a whole number of seconds: give zero for 24 hours, or whole seconds` |
 | `RefreshAfter` is negative or not under `MaxAge` | `RefreshAfter is 1h0m0s, but it must be under MaxAge (1h0m0s) and not negative, or a session would expire before it is refreshed: give MaxAge/2, or zero for a session that does not slide` |
 | `T` cannot be encoded as JSON | `the session's type sessionChan cannot be encoded as JSON, so it cannot be kept in a cookie or a store: give a type of plain fields` |
@@ -228,10 +229,21 @@ type SessionOptions struct {
 	NotSecure    bool
 	Store        SessionStore
 	RefreshAfter time.Duration
+	Sockets      SocketCloser
 }
 ```
 
-SessionOptions configures `NewSessions`. `Keys` are [`Key`s](#key), 32 random bytes each (read one from a setting with `ParseKey`); the first seals and every one opens, so a key is rotated by putting the new one first and dropping the old one after `MaxAge`. `Cookie` is `__Host-session` when empty (`session` when `Domain`, another `Path` or `NotSecure` rule the prefix out); the API document states it by this name, so it is written here and nowhere else. `MaxAge` is 24 hours when zero, counted from the last `Set`, sealed in the cookie and checked on every request. The cookie is always `HttpOnly`, and `Secure` and `SameSite=Lax` unless loosened. `RefreshAfter` makes a session slide: a request whose session was set more than `RefreshAfter` ago gets its expiry moved by the framework, so a session in use lives `MaxAge` from its last use and one left alone still expires. The Provider of `Session[T]` does it: with a `Store` by [`SessionStore.Touch`](#sessionstore), which changes the expiry and nothing else, under the same id; with none by sealing the value again. It adds the new cookie to the answer when its status is under 400 and the answer sets no cookie of the session's name itself, so a `Set` or `Clear` of the handler wins; a WebSocket's 101 is not refreshed. Zero is never. It must be under `MaxAge`, and `MaxAge/2` saves a session at most twice a `MaxAge`. A refresh that fails is logged at Warn (`bites: a session was not refreshed; it keeps the expiry of its last Set`) and the request goes on. A refresh never recreates a session that ended since the request loaded it: `Touch` finds no row, the slide is logged at Info (`bites: a session ended before it could be refreshed, so its cookie is not extended`) and the answer carries no new cookie, so a `RevokeOwner` ("sign out everywhere") holds against a request in flight. A `Set` in a handler still puts a deleted row back, so the Provider of the User must refuse a disabled User on every request.
+SessionOptions configures `NewSessions`. `Keys` are [`Key`s](#key), 32 random bytes each (read one from a setting with `ParseKey`); the first seals and every one opens, so a key is rotated by putting the new one first and dropping the old one after `MaxAge`. `Cookie` is `__Host-session` when empty (`session` when `Domain`, another `Path` or `NotSecure` rule the prefix out); the API document states it by this name, so it is written here and nowhere else. `MaxAge` is 24 hours when zero, counted from the last `Set`, sealed in the cookie and checked on every request. The cookie is always `HttpOnly`, and `Secure` and `SameSite=Lax` unless loosened. `RefreshAfter` makes a session slide: a request whose session was set more than `RefreshAfter` ago gets its expiry moved by the framework, so a session in use lives `MaxAge` from its last use and one left alone still expires. The Provider of `Session[T]` does it: with a `Store` by [`SessionStore.Touch`](#sessionstore), which changes the expiry and nothing else, under the same id; with none by sealing the value again. It adds the new cookie to the answer when its status is under 400 and the answer sets no cookie of the session's name itself, so a `Set` or `Clear` of the handler wins; a WebSocket's 101 is not refreshed. Zero is never. It must be under `MaxAge`, and `MaxAge/2` saves a session at most twice a `MaxAge`. A refresh that fails is logged at Warn (`bites: a session was not refreshed; it keeps the expiry of its last Set`) and the request goes on. A refresh never recreates a session that ended since the request loaded it: `Touch` finds no row, the slide is logged at Info (`bites: a session ended before it could be refreshed, so its cookie is not extended`) and the answer carries no new cookie, so a `RevokeOwner` ("sign out everywhere") holds against a request in flight. A `Set` in a handler still puts a deleted row back, so the Provider of the User must refuse a disabled User on every request. `Sockets` is what [`Sessions.RevokeOwner`](#sessionsrevokeowner) closes the owner's WebSockets with: give the [`realtime.SocketOwners`](./realtime.md#realtimesocketowners) the routes `Add` their sockets to. Nil closes none. It needs a `T` with `SessionOwner` and is refused without one.
+
+### `SocketCloser`
+
+```go
+type SocketCloser interface {
+	Close(owner string, status uint16, reason string) (int, error)
+}
+```
+
+SocketCloser closes the open WebSockets of one owner on every instance of the app; a [`*realtime.SocketOwners`](./realtime.md#realtimesocketowners) is one. Give it as `SessionOptions.Sockets`, and `Sessions.RevokeOwner` closes the owner's sockets with [`CloseUnauthorized`](./websocket.md#closeunauthorized) (4401) after it ends the sessions. The owner is the string the routes gave `SocketOwners.Add`, the one `SessionOwner` returns.
 
 ### `SessionStore`
 
@@ -275,7 +287,7 @@ Decision: [ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-
 func (s *Sessions[T]) RevokeOwner(ctx context.Context, owner string) (int, error)
 ```
 
-RevokeOwner ends every session of `owner` at once and returns how many it ended: "sign out everywhere", and a User who has been disabled. `T` must have `func (T) SessionOwner() string` and the `Store` must be an `OwnerSessionStore`, both checked by `NewSessions`; for a `T` without `SessionOwner` it returns an error saying what to add, and an empty owner is an error too, since it names no one. A browser that holds the cookie of an ended session is a new session on its next request. A request that loaded the session before the call and `Set`s it after puts it back, so the Provider of the User must refuse a disabled User on every request. To close the User's sockets as well, call [`realtime.SocketOwners.Close`](./realtime.md#realtimesocketownersclose) after this.
+RevokeOwner ends every session of `owner` at once, closes the owner's WebSockets when `SessionOptions.Sockets` is set (with `CloseUnauthorized`; an error from that is returned with the count, saying the sockets may still be open), and returns how many sessions it ended: "sign out everywhere", and a User who has been disabled. `T` must have `func (T) SessionOwner() string` and the `Store` must be an `OwnerSessionStore`, both checked by `NewSessions`; for a `T` without `SessionOwner` it returns an error saying what to add, and an empty owner is an error too, since it names no one. A browser that holds the cookie of an ended session is a new session on its next request. A request that loaded the session before the call and `Set`s it after puts it back, so the Provider of the User must refuse a disabled User on every request. With no `Sockets` set, close the User's sockets yourself with [`realtime.SocketOwners.Close`](./realtime.md#realtimesocketownersclose) after this.
 
 ```go
 func (l Login) SessionOwner() string { return l.UserID }
@@ -574,6 +586,22 @@ func (k Key) LogValue() slog.Value
 ```
 
 LogValue is `[key]`, so a Key in a `slog` attribute is logged as nothing.
+
+### `Key.MarshalJSON`
+
+```go
+func (k Key) MarshalJSON() ([]byte, error)
+```
+
+MarshalJSON writes the JSON string `"[key]"`: a Key in a struct that is encoded for an answer, a log or a debug dump never writes its bytes.
+
+### `Key.MarshalText`
+
+```go
+func (k Key) MarshalText() ([]byte, error)
+```
+
+MarshalText writes `[key]`, as `MarshalJSON` does. `UnmarshalText` refuses that text, so a key is read only from the settings, never written back.
 
 ### `Key.UnmarshalText`
 

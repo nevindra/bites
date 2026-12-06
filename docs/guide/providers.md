@@ -194,7 +194,7 @@ Content-Type: application/problem+json
 {"title":"Bad Request","status":400,"errors":[{"location":"header.X-Tenant","message":"required","rule":"required"}]}
 ```
 
-The path and the body belong to the Input. A `path` tag, or a `Body` or `Form` field, in a Provider's dependencies is refused, since a Provider runs on routes whose paths and bodies differ. Ask for the value in the Input, or send it in a header.
+The body belongs to the Input. A `Body` or `Form` field in a Provider's dependencies is refused, since a Provider runs on routes whose bodies differ. A `path` tag is allowed only on a Router's Provider, for a wildcard of the Router's prefix: see [An object in the path](./policies.md#an-object-in-the-path). Elsewhere, ask for the value in the Input, or send it in a header.
 
 A `query` tag is the one exception, on routes a browser opens without a header of its own: a WebSocket route, and a route that answers `Events`, which `EventSource` opens. There a Provider may read a ticket from the query, as [WebSockets](./websockets.md#a-browser-and-its-credential) shows. On any other route a Provider's `query` field is refused, naming the route.
 
@@ -320,7 +320,7 @@ This gives three guarantees:
   - A guard that did not mention it would answer 401 for it, and a function that refuses what it does not know would stop the program at start, naming it. The health paths of `Options.Health` are not passed: they are answered before routing and need no credential, which is what a load balancer's probe has.
 - **The user reaches only the handlers that ask.** `/ping`, with no `Account` in its Input, never runs the Provider and costs what a route with the guard costs. A Provider that finds no user in the context answers 401, which only an exempt route that asks for one can reach.
 
-The guard sees a request before the Input is decoded. It can read headers and cookies, not a path parameter or a body. A rule that depends on them (the owner of the order in the path) is checked in the Provider or the handler, with the proof already on the context.
+The guard sees a request before the Input is decoded. It can read headers and cookies, not a path parameter or a body. A rule that depends on them (the owner of the order in the path) is checked in the Provider or the handler, with the proof already on the context. For an object a group prefix names, see [An object in the path](./policies.md#an-object-in-the-path).
 
 A guard's refusal (the 401 above) is a returned error, answered as problem+json like any other ([errors](./errors.md)).
 
@@ -342,7 +342,7 @@ Everything refused:
 - a field of a type no Provider covers on that route, and a Provider whose dependency no Provider covers, naming the chain;
 - Providers that need each other (a cycle), and a Provider that needs its own type;
 - a `D` that is a type no Provider provides (`int`), an unexported field of a bundle, and a nil function;
-- a `path` tag, a `Path`, `Form` or `Body` field and a section of the earlier form (`Header struct{...}`) in a Provider's dependencies, a tag a dependency does not read, and a `query` field on a route that is not a WebSocket route or an event stream;
+- a `path` tag the Router's prefix does not hold (or on `app.Provide`), a `Path`, `Form` or `Body` field and a section of the earlier form (`Header struct{...}`) in a Provider's dependencies, a tag a dependency does not read, and a `query` field on a route that is not a WebSocket route or an event stream;
 - an `APIKeyCredential` with no tag, tagged `query`, or asked for as the whole `D`;
 - a `T` that is an unnamed struct, `Request`, a credential type or an `Opt`;
 - a second Provider of a type in the same scope, naming where the first was registered;

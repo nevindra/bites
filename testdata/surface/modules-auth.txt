@@ -1,9 +1,10 @@
 field Options.Find func(ctx context.Context, email Email) (A, string, error)
 field Options.Hasher *password.Hasher
+field Options.PerClient *limit.Rate
 field Options.PerEmail *limit.Rate
 field Options.SetHash func(ctx context.Context, a A, hash string) error
 func New[A any](o Options[A]) *Accounts[A]
-method Accounts.Attempt func(ctx context.Context, email Email, plain string) (A, error)
+method Accounts.Attempt func(ctx context.Context, client netip.Addr, email Email, plain string) (A, error)
 method Accounts.Hash func(ctx context.Context, plain string) (string, error)
 method Email.JSONSchema func() bites.JSONSchema
 method Email.MarshalJSON func() ([]byte, error)

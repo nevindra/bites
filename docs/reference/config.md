@@ -141,3 +141,11 @@ type Problem struct{ Key, Origin, Message string }
 ```
 
 Problem is one wrong setting. `Key` is the variable name of the field (`DATABASE_URL`), with an index for an element of a list (`PEERS[1]`), its flag (`-listen`) when it has no variable, the variable, key or flag of an unknown setting, or the file name for a file that could not be read. `Origin` says where the wrong value came from (`env TIMEOUT`, `file app.yaml, line 12`, `flag -peers`) and is empty for a missing setting. `Message` says what is wrong and never holds the value.
+
+### `config.Error.Error`
+
+```go
+func (e *Error) Error() string
+```
+
+Error lists the problems of an [`Error`](#configerror), one a line, after `config: N settings are wrong`.

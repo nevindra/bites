@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os/exec"
 	"strings"
 	"sync"
@@ -460,4 +461,108 @@ func optionsOf(fs ...func(*bites.Options)) bites.Options {
 		f(&o)
 	}
 	return o
+}
+
+func clientSpans(rec *tracetest.SpanRecorder) []sdktrace.ReadOnlySpan {
+	var out []sdktrace.ReadOnlySpan
+	for _, s := range rec.Ended() {
+		if s.SpanKind() == trace.SpanKindClient {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func TestEachAttemptOfAnOutgoingCallIsAClientSpanChildOfTheCallsSpanAndItsIDIsWhatIsSent(t *testing.T) {
+	rec, tp := recorder()
+	observe := otelbites.HTTPClient(otelbites.Config{TracerProvider: tp})
+	ctx, server := tp.Tracer("test").Start(context.Background(), "GET /orders", trace.WithSpanKind(trace.SpanKindServer))
+	defer server.End()
+
+	req, _ := http.NewRequest("POST", "https://user:hunter2@payments.example.com:8443/v1/charges/ch_secret?api_key=sekret", nil)
+	var sent []string
+	for attempt, status := range []int{503, 200} {
+		actx, done := observe(ctx, req, attempt+1)
+		tr, ok := bites.TraceFrom(actx)
+		if !ok || tr.ID.String() != server.SpanContext().TraceID().String() {
+			t.Fatalf("attempt %d: trace %+v ok %v", attempt+1, tr, ok)
+		}
+		sent = append(sent, tr.Span.String())
+		done(&http.Response{StatusCode: status}, nil)
+	}
+	spans := clientSpans(rec)
+	if len(spans) != 2 {
+		t.Fatalf("%d client spans, want one for each attempt", len(spans))
+	}
+	for i, s := range spans {
+		if s.SpanContext().SpanID().String() != sent[i] {
+			t.Errorf("attempt %d: the span id sent is %s, the one recorded %s", i+1, sent[i], s.SpanContext().SpanID())
+		}
+		if s.Parent().SpanID() != server.SpanContext().SpanID() {
+			t.Errorf("attempt %d: parent %s, want the call's span", i+1, s.Parent().SpanID())
+		}
+		if s.Name() != "POST" {
+			t.Errorf("name %q", s.Name())
+		}
+		a := attrs(s)
+		for k, want := range map[string]string{"http.request.method": "POST", "server.address": "payments.example.com", "url.scheme": "https"} {
+			if a[k].AsString() != want {
+				t.Errorf("%s = %q, want %q", k, a[k].AsString(), want)
+			}
+		}
+		if a["server.port"].AsInt64() != 8443 {
+			t.Errorf("server.port = %v", a["server.port"])
+		}
+		for k, v := range a {
+			if strings.Contains(v.Emit(), "hunter2") || strings.Contains(v.Emit(), "sekret") || strings.Contains(v.Emit(), "ch_secret") {
+				t.Errorf("%s carries part of the URL: %q", k, v.Emit())
+			}
+		}
+	}
+	if a := attrs(spans[0]); a["http.response.status_code"].AsInt64() != 503 || spans[0].Status().Code != codes.Error || a["http.request.resend_count"].Type() != attribute.INVALID {
+		t.Errorf("first attempt: %v %v", a, spans[0].Status())
+	}
+	if a := attrs(spans[1]); a["http.response.status_code"].AsInt64() != 200 || spans[1].Status().Code != codes.Unset || a["http.request.resend_count"].AsInt64() != 1 {
+		t.Errorf("second attempt: %v %v", a, spans[1].Status())
+	}
+}
+
+func TestAnAttemptThatFailedIsRecordedWithTheTypeOfItsErrorAndNotItsText(t *testing.T) {
+	rec, tp := recorder()
+	observe := otelbites.HTTPClient(otelbites.Config{TracerProvider: tp})
+	req, _ := http.NewRequest("GET", "http://payments.example.com/v1", nil)
+	_, done := observe(context.Background(), req, 1)
+	done(nil, errors.New("dial tcp 10.0.0.7: refused, token=sekret"))
+	spans := clientSpans(rec)
+	if len(spans) != 1 || spans[0].Status().Code != codes.Error || strings.Contains(spans[0].Status().Description, "sekret") {
+		t.Fatalf("%v", spans)
+	}
+	if got := attrs(spans[0])["error.type"].AsString(); got != "*errors.errorString" {
+		t.Errorf("error.type = %q", got)
+	}
+}
+
+func TestANoOpProviderRecordsNoClientSpanAndLeavesTheTraceOfTheCall(t *testing.T) {
+	observe := otelbites.HTTPClient(otelbites.Config{TracerProvider: noop.NewTracerProvider()})
+	tr, _ := bites.ParseTraceparent(traceparent)
+	ctx := bites.ContextWithTrace(context.Background(), tr)
+	req, _ := http.NewRequest("GET", "http://payments.example.com/", nil)
+	actx, done := observe(ctx, req, 1)
+	done(&http.Response{StatusCode: 200}, nil)
+	if got, _ := bites.TraceFrom(actx); got != tr {
+		t.Errorf("trace %+v, want the call's own %+v", got, tr)
+	}
+}
+
+func TestASamplerThatDropsAClientSpanStillSendsItsIDUnsampled(t *testing.T) {
+	rec := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec), sdktrace.WithSampler(sdktrace.NeverSample()))
+	observe := otelbites.HTTPClient(otelbites.Config{TracerProvider: tp})
+	req, _ := http.NewRequest("GET", "http://payments.example.com/", nil)
+	actx, done := observe(context.Background(), req, 1)
+	done(&http.Response{StatusCode: 200}, nil)
+	tr, ok := bites.TraceFrom(actx)
+	if !ok || tr.Sampled() || len(rec.Ended()) != 0 {
+		t.Errorf("trace %+v ok %v, %d spans recorded", tr, ok, len(rec.Ended()))
+	}
 }

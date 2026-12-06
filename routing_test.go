@@ -446,3 +446,13 @@ func TestRoutesMayBeCalledFromManyGoroutinesAtOnceAndTheFirstCallChecksTheAppOnc
 	}
 	wg.Wait()
 }
+
+func TestAGroupsOwnPathIsTheEmptyPatternAndNothingBelowItAnswers(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		app.Public().Group("/users").Get("", func(context.Context, struct{}) (string, error) { return "list", nil })
+	})
+	if got := srv.Get("/users").Expect(200).Text(); got != `"list"` {
+		t.Fatalf("%q", got)
+	}
+	srv.Get("/users/7/anything").Expect(404)
+}

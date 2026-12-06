@@ -37,6 +37,10 @@ type Settings struct {
 	// Origins are the origins of the pages that call the API with the session cookie; a request
 	// with the cookie from any other site is refused (CSRF).
 	Origins []string `env:"APP_ORIGINS" flag:"origins" default:"http://localhost:3000"`
+	// Hosts are the hosts the app answers on, such as api.example.com; a request for any other host
+	// is a 421. The signed links need the list, since a link built from a Host a client chose
+	// would send the mail to the client's site.
+	Hosts []string `env:"APP_HOSTS" flag:"hosts" default:"localhost"`
 	// ResetPage is the page of your front end that a reset link opens: it shows a form for the new
 	// password and posts it to /auth/password-reset/confirm with the query it was opened with.
 	ResetPage string `env:"APP_RESET_PAGE" flag:"reset-page" default:"http://localhost:3000/reset-password"`

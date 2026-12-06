@@ -15,6 +15,7 @@ type recorder struct {
 	testing.TB
 	mu       sync.Mutex
 	lines    []string
+	errs     []string
 	cleanups []func()
 }
 
@@ -23,6 +24,11 @@ func (r *recorder) Log(args ...any) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.lines = append(r.lines, strings.TrimSpace(sprint(args)))
+}
+func (r *recorder) Errorf(format string, args ...any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.errs = append(r.errs, fmt.Sprintf(format, args...))
 }
 func (r *recorder) Cleanup(f func()) { r.cleanups = append(r.cleanups, f) }
 func (r *recorder) finish() {
@@ -107,5 +113,57 @@ func TestStartKeepsTheLoggerAnAppWasGivenWithWithLogger(t *testing.T) {
 	rec.finish()
 	if !strings.Contains(own.String(), "bites: handler error") || len(rec.lines) != 0 || out.Len() != 0 {
 		t.Fatalf("own:\n%s\ntest log: %q\ndefault: %q", own.String(), rec.lines, out.String())
+	}
+}
+
+func TestALoggedFrameworkMistakeFailsTheTestWhenItEndsUnlessItWasExpected(t *testing.T) {
+	line := func(l *testLog, msg string, args ...any) { slog.New(l).Error(msg, args...) }
+
+	rec := &recorder{TB: t}
+	l := newTestLog(rec)
+	line(l, "bites: handler error", "err", "the handler returned a OneOf2 with no variant chosen", "mistake", true)
+	l.s.report()
+	if len(rec.errs) != 1 || !strings.Contains(rec.errs[0], "with no variant chosen") || !strings.Contains(rec.errs[0], "ExpectMistake") {
+		t.Fatalf("an unexpected mistake: %q", rec.errs)
+	}
+
+	rec = &recorder{TB: t}
+	l = newTestLog(rec)
+	line(l, "bites: handler error", "err", "a Bytes has the content type", "mistake", true)
+	l.s.expect("a Bytes has the content type")
+	l.s.report()
+	if len(rec.errs) != 0 {
+		t.Fatalf("an expected mistake failed the test: %q", rec.errs)
+	}
+
+	rec = &recorder{TB: t}
+	l = newTestLog(rec)
+	l.s.expect("with no variant chosen")
+	l.s.report()
+	if len(rec.errs) != 1 || !strings.Contains(rec.errs[0], "logged no framework mistake containing it") {
+		t.Fatalf("an expectation nothing matched: %q", rec.errs)
+	}
+}
+
+func TestALineThatIsNotAFrameworkMistakeNeverFailsTheTest(t *testing.T) {
+	rec := &recorder{TB: t}
+	l := newTestLog(rec)
+	lg := slog.New(l)
+	lg.Error("bites: handler error", "err", "the database is down")
+	lg.Warn("bites: something", "mistake", true)
+	lg.Error("panic serving request", "panic", "boom")
+	l.s.report()
+	if len(rec.errs) != 0 {
+		t.Fatalf("failed the test: %q", rec.errs)
+	}
+}
+
+func TestAHandlerThatPanicsOnALinkErrorIsAFrameworkMistake(t *testing.T) {
+	rec := &recorder{TB: t}
+	l := newTestLog(rec)
+	slog.New(l).Error("panic serving request", "panic", &bites.LinkError{Route: "GET /x", Reason: "is empty"}, "stack", "...")
+	l.s.report()
+	if len(rec.errs) != 1 || !strings.Contains(rec.errs[0], "GET /x") || strings.Contains(rec.errs[0], "stack=") {
+		t.Fatalf("a LinkError panic: %q", rec.errs)
 	}
 }

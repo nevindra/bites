@@ -50,6 +50,7 @@ func (h *Users) Get(ctx context.Context, in struct {
 | `pg.ConstraintError` of `KindForeignKey` | 422 with the members `constraint` and `columns` |
 | `pg.ConstraintError` of `KindNotNull`, `KindCheck` | 500, logged with the constraint |
 | [`pg.ErrContention`](#pgerrcontention) | 503 with `Retry-After: 1` |
+| [`pg.ErrStatementTimeout`](#pgerrstatementtimeout) | 503, logged with the declaration |
 | any other error of a statement | 500, logged with the declaration and Postgres's error |
 
 ### `pg.DB`
@@ -373,6 +374,22 @@ var ErrContention error
 
 ErrContention is what a statement or a commit answers when Postgres gave up on it because of other transactions: a serialization failure (40001), a deadlock (40P01) or a lock `NOWAIT` could not take (55P03). The transaction was rolled back and running it again may succeed. Returned from a handler it is a 503 with `Retry-After: 1`; `errors.Is(err, pg.ErrContention)` finds it for a caller that runs `pg.Tx` again itself.
 
+### `pg.ErrStatementTimeout`
+
+```go
+var ErrStatementTimeout error
+```
+
+ErrStatementTimeout is what a statement answers when the server cancelled it for running longer than `statement_timeout` (SQLSTATE 57014; `Options.StatementTimeout`, **30 seconds** by default). Returned from a handler it is a 503 problem+json: an answer the database did not give in time, not a bug of the code. Its text names the declaration that ran and the setting that ended it, and `Unwrap` gives the `*pgconn.PgError`. `errors.Is(err, pg.ErrStatementTimeout)` finds it. A statement cancelled because the caller's context ended is the context's error, not this one. Look for a missing index or a condition that reads too much before raising the limit.
+
+### `pg.ErrBusy`
+
+```go
+var ErrBusy error
+```
+
+ErrBusy is what a statement or a transaction answers when every connection of the pool stayed in use for `Options.AcquireTimeout` (5 seconds when zero): the statement was not sent. Returned from a handler it is a 503 with `Retry-After: 1`; `errors.Is(err, pg.ErrBusy)` finds it. A connection that is free at once costs no timer.
+
 ### `pg.ConstraintError`
 
 ```go
@@ -384,7 +401,7 @@ type ConstraintError struct {
 }
 ```
 
-ConstraintError is a statement that broke a constraint, found with `errors.As`. `Kind` is which kind; `Table` the table the constraint is on; `Constraint` its name (for `KindNotNull`, the column's); `Columns` its columns, read from Postgres's detail without the values, and empty when the detail names none (an expression index writes the expression). Its `Error` text names the declaration, the kind, the constraint, the table and the columns; `Unwrap` gives the `*pgconn.PgError` and, for a kind the client caused, the `*bites.StatusError` the answer is made from. A handler that wants a field's location maps the constraint it knows:
+ConstraintError is a statement that broke a constraint, found with `errors.As`. `Kind` is which kind; `Table` the table the constraint is on; `Constraint` its name (for `KindNotNull`, the column's); `Columns` its columns, read from the parentheses of Postgres's detail without the values (whatever the language of the server's messages), and empty when the detail names none (an expression index writes the expression). Its `Error` text names the declaration, the kind, the constraint, the table and the columns; `Unwrap` gives the `*pgconn.PgError` and, for a kind the client caused, the `*bites.StatusError` the answer is made from. A handler that wants a field's location maps the constraint it knows:
 
 ```go
 var ce *pg.ConstraintError
@@ -727,7 +744,7 @@ CheckIndexes holds every declared Feed, and every sort of a `SortedFeed`, to an 
 
 ```text
 pg: 1 Feed has no index that serves its order:
-	orders.go:14 pg.NewFeed[app.Order]: orders the rows of orders by (created_at, id) descending, and no index of orders holds those columns in that order, so every page reads and sorts every row its WHERE matches: add CREATE INDEX ON orders (created_at, id) in a migration, with first any column the WHERE compares with = to a parameter (CREATE INDEX ON orders (user_id, created_at, id) for WHERE user_id = $1)
+	orders.go:14 pg.NewFeed[app.Order]: orders the rows of orders by (created_at, id) descending, and no index of orders holds those columns in that order, so every page reads and sorts every row its WHERE matches: add a migration whose first line is -- bites:no-transaction and whose one statement is CREATE INDEX CONCURRENTLY IF NOT EXISTS orders_created_at_id_idx ON orders (created_at, id) (a plain CREATE INDEX blocks writes to the table while it builds), with first any column the WHERE compares with = to a parameter (ON orders (user_id, created_at, id) for WHERE user_id = $1)
 ```
 
 An order is served by a valid btree index of its table whose key columns hold the order's columns next to each other, in that order and in one direction, since an index is read backwards as well: `(created_at, id)` is served by an index on `(created_at, id)`, on `(user_id, created_at, id)` and on `(created_at DESC, id DESC)`, and not by one on `(created_at DESC, id ASC)`, on `(created_at, user_id, id)` or on an expression. A partial index counts. What cannot be checked is skipped, not reported: an order column that is an expression, comes from a view, or comes from another table than the rest of the order. A `SortedFeed`'s `name` and `-name` want one index and are reported once. A `Page` is not checked, since its total counts every matching row whatever the index. Each Feed is prepared in a transaction rolled back after it; one that does not prepare is left to `Check`, which reports it.
@@ -750,6 +767,8 @@ func (p *Pool) Migrate(ctx context.Context, sets ...migrate.Set) error
 
 Migrate applies the migration sets in order, each version in a transaction of its own under an advisory lock, recorded with its checksum in `bites_migrations`, so instances that start together apply it once: it is [`pgmigrate.Run`](./pgmigrate.md) on the pool. The app calls it once at start with every set its Components brought (the sets given to `app.Manage`, and each `Migrations()` of a store), before any `Check`; `app.Check` refuses an app with a set and no Migrator, and one with two. The errors are `Run`'s, naming the set and the version.
 
+It runs on a connection of its own, opened for the run and closed after it, with no `statement_timeout` (the pool's 30 seconds would stop a statement that needs longer). What bounds the run is the context the app gives, whose limit is `Options.ComponentTimeout` (30 seconds unless set); an error that ended on it says to raise it, or to apply the migrations before the deploy with `pgmigrate.Run` in a job, after which the app finds them applied and writes nothing. A version whose file starts with [`pgmigrate.NoTransaction`](./pgmigrate.md#pgmigratenotransaction) runs on that connection.
+
 ### `pg.Pool.Close`
 
 ```go
@@ -771,6 +790,7 @@ ConnConfig is a copy of the configuration the pool connects with (host, user, th
 ```go
 type Options struct {
 	MaxConns                 int32
+	AcquireTimeout           time.Duration
 	ConnectTimeout           time.Duration
 	StatementTimeout         time.Duration
 	IdleInTransactionTimeout time.Duration
@@ -780,7 +800,7 @@ type Options struct {
 }
 ```
 
-Options are the limits of the [`Pool`](#pgpool) `Open` makes and what it reports of its statements. `MaxConns` is the most connections; 0 is pgxpool's default, the larger of 4 and the number of CPUs. `ConnectTimeout` bounds opening one connection; 0 is 5 seconds. `StatementTimeout` is the server's `statement_timeout`; 0 is 30 seconds, negative is none. `IdleInTransactionTimeout` is the server's `idle_in_transaction_session_timeout`; 0 is 60 seconds, negative is none. A setting the URL gives (`?statement_timeout=1000&connect_timeout=2&pool_max_conns=20`) is kept where its Option is zero; an Option that is set wins.
+Options are the limits of the [`Pool`](#pgpool) `Open` makes and what it reports of its statements. `MaxConns` is the most connections; 0 is **10**, or the URL's `pool_max_conns` when it gives one: a fixed number, since the number of CPUs is the node's in a container and many replicas of it ask the database for more connections than it has, so give the share of `max_connections` this app and each replica may use (`Check` logs at Warn when `MaxConns` alone is over it). `AcquireTimeout` bounds the wait for a free connection when all are in use; 0 is 5 seconds, negative none; a wait that ends is [`ErrBusy`](#pgerrbusy), a 503. `ConnectTimeout` bounds opening one connection; 0 is 5 seconds. `StatementTimeout` is the server's `statement_timeout`; 0 is 30 seconds, negative is none. `IdleInTransactionTimeout` is the server's `idle_in_transaction_session_timeout`; 0 is 60 seconds, negative is none. A setting the URL gives (`?statement_timeout=1000&connect_timeout=2&pool_max_conns=20`) is kept where its Option is zero; an Option that is set wins. The two timeouts are sent as startup parameters on every connection (negative sends `0`), which a connection pooler such as PgBouncer refuses unless told to ignore them: see [Behind a connection pooler](../guide/database.md#behind-a-connection-pooler).
 
 - **`SlowQuery`** is how long a statement may take before the pool logs it at Warn; 0 is 500 milliseconds, negative none. The line is written on the logger of the request (`bites.Logger` of the statement's context, so it carries `request_id` and the route) with `where` (the declaration), `verb`, `duration`, `rows`, `args` (how many), `threshold`, the `sqlstate` of an error and never its text, and never an argument. A statement not declared with `pg` says so in the line.
 - **`Log`** is the logger the lines go to. Nil writes the slow statements on the request's logger and nothing else. A logger given here receives the slow statements and also every statement as a Debug line, which its handler shows or drops; Debug lines are written only to a logger given here, because asking the request's logger whether Debug is on would cost an allocation for each statement.
@@ -890,7 +910,7 @@ Insert is `Make` followed by the table's [`Insert`](#pgtableinsert), so a field 
 func Open(t testing.TB) *pg.Pool
 ```
 
-Open, in `github.com/nevindra/bites/modules/pg/pgtest`, makes a pool on a schema of its own in the database `BITES_PG_URL` names, and drops the schema with everything in it when the test ends, so tests that each `Open` run side by side and never meet one another's tables. The pool reaches the schema through its `search_path`, so statements name their tables unqualified as the application's do. It has no tables: give it the app's with [`pgtest.Migrate`](#pgtestmigrate). The test is skipped, saying how to run it (`BITES_PG_URL names no Postgres, so this test that needs one is skipped; for example BITES_PG_URL=postgres://...`), when the variable is not set, and fails when the database cannot be reached. It does not run the declaration check, since a fresh schema has no tables yet: `pgtest.Check` does, after `Migrate`.
+Open, in `github.com/nevindra/bites/modules/pg/pgtest`, makes a pool on a schema of its own in the database `BITES_PG_URL` names, and drops the schema with everything in it when the test ends, so tests that each `Open` run side by side and never meet one another's tables. The pool reaches the schema through its `search_path`, so statements name their tables unqualified as the application's do. The path holds the test's schema alone, so a table the test did not make is an error and never a table of the same name that another run left in `public`; `public` is added only when an extension is installed there, for its types and functions. It has no tables: give it the app's with [`pgtest.Migrate`](#pgtestmigrate). The test is skipped, saying how to run it (`BITES_PG_URL names no Postgres, so this test that needs one is skipped; for example BITES_PG_URL=postgres://...`), when the variable is not set (a failure when `CI` is set), and fails when the database cannot be reached. It does not run the declaration check, since a fresh schema has no tables yet: `pgtest.Check` does, after `Migrate`.
 
 ### `pgtest.Migrate`
 
@@ -971,3 +991,68 @@ func CheckSeed(t testing.TB, db pg.DB, seeds ...pg.SeedFunc)
 ```
 
 CheckSeed holds seeds to the rule that makes them safe to run on a database that already has their rows: it runs them twice in a transaction rolled back when the test ends, and fails when the second run fails or any table of the current schema has more rows after it, naming the table and both counts, with the advice to write each insert `ON CONFLICT DO NOTHING` or to look first. It counts the rows of every table of the schema and not their values, so a seed that rewrites a row differently each run is not seen. Run it on a database the migrations made: `func TestTheSeedsAreSafeToRunAgain(t *testing.T) { pgtest.CheckSeed(t, pool, seedPlans, seedAdmin) }`.
+
+### `pg.KindUnique`, `pg.KindExclusion`, `pg.KindForeignKey`, `pg.KindReferenced`, `pg.KindNotNull`, `pg.KindCheck`
+
+```go
+const (
+	KindUnique     ConstraintKind = "unique"
+	KindExclusion  ConstraintKind = "exclusion"
+	KindForeignKey ConstraintKind = "foreign_key"
+	KindReferenced ConstraintKind = "referenced"
+	KindNotNull    ConstraintKind = "not_null"
+	KindCheck      ConstraintKind = "check"
+)
+```
+
+The kinds of a [`ConstraintError`](#pgconstrainterror), by SQLSTATE and by what the constraint is on (never by the text of Postgres's message, which `lc_messages` changes).
+
+| Kind | SQLSTATE | Answer |
+|---|---|---|
+| `KindUnique` | 23505 | 409 |
+| `KindExclusion` | 23P01 | 409 |
+| `KindForeignKey` | 23503 on an insert or update of the referring row: it refers to a row that does not exist | 422 |
+| `KindReferenced` | 23503 on a delete or update of the referred row: other rows still refer to it | 409 |
+| `KindNotNull` | 23502 | 500, since the code sent it |
+| `KindCheck` | 23514 | 500, since the code sent it; a rule a client can break is validated in the Input first |
+
+### `pg.ConstraintError.Error`, `pg.ConstraintError.Unwrap`
+
+```go
+func (e *ConstraintError) Error() string
+func (e *ConstraintError) Unwrap() []error
+```
+
+`Error` names the declaration, the kind, the constraint, the table and the columns, then Postgres's message: `pg: <where>: <kind> violation of <constraint> on <table> (<columns>): <message>`. `Unwrap` gives the error of Postgres and, for a kind a client caused, the status error the answer is made from, so `errors.As` finds a `*pgconn.PgError` and a `*bites.StatusError` through it.
+
+### `pg.ReadCommitted`, `pg.RepeatableRead`, `pg.Serializable`
+
+```go
+const (
+	ReadCommitted  Isolation = "read committed"
+	RepeatableRead Isolation = "repeatable read"
+	Serializable   Isolation = "serializable"
+)
+```
+
+The isolation levels of Postgres, the values of [`Isolation`](#pgisolation) a `TxOptions` can name. The zero `Isolation` is the database's default, read committed unless the server is set otherwise.
+
+### `pg.Pool.Exec`, `pg.Pool.Query`, `pg.Pool.QueryRow`, `pg.Pool.Begin`, `pg.Pool.BeginTx`
+
+```go
+func (p *Pool) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+func (p *Pool) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+func (p *Pool) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+func (p *Pool) Begin(ctx context.Context) (pgx.Tx, error)
+func (p *Pool) BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error)
+```
+
+The methods that make a [`Pool`](#pgpool) a [`DB`](#pgdb). `Exec`, `Query` and `QueryRow` take the SQL as a string, so they skip `Check` and the translation of errors that the declarations give: they are for the modules of the core, a migration and a program that has no declaration to make, never for a handler. `Begin` starts a transaction on a connection of the pool, and `BeginTx` one with the isolation level and access mode of `opts`; [`pg.Tx`](#pgtx) calls it.
+
+### `pg.Sort.Values`
+
+```go
+func (Sort[P]) Values() []Sort[P]
+```
+
+Values are the sorts `P` allows, each column ascending then descending, in the order the columns are listed: what the core reads as the enum of a `Sort` field. The slice is new on each call.

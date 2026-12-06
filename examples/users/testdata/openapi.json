@@ -6,56 +6,65 @@
           "application/problem+json": {
             "schema": {
               "properties": {
-                "detail": {
+                "code": {
+                  "description": "The stable code the application gave the answer with WithCode. Absent when it gave none.",
                   "type": "string"
                 },
-                "request_id": {
-                  "type": "string"
-                },
-                "status": {
-                  "type": "integer"
-                },
-                "title": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "title",
-                "status"
-              ],
-              "type": "object"
-            }
-          }
-        },
-        "description": "An error answer (problem+json)."
-      },
-      "InvalidInput": {
-        "content": {
-          "application/problem+json": {
-            "schema": {
-              "properties": {
                 "detail": {
                   "type": "string"
                 },
                 "errors": {
+                  "description": "The located errors of an input, empty for a 400 a handler wrote.",
                   "items": {
                     "properties": {
+                      "exclusive_max": {
+                        "description": "The exclusive upper bound of a float range rule, in place of max.",
+                        "type": "number"
+                      },
+                      "exclusive_min": {
+                        "description": "The exclusive lower bound of a float range rule, in place of min.",
+                        "type": "number"
+                      },
+                      "format": {
+                        "description": "The checked format of a format rule: email, uri, hostname, ipv4, ipv6, ip, date, date-time or uuid.",
+                        "type": "string"
+                      },
                       "location": {
                         "type": "string"
                       },
                       "max": {
-                        "description": "The upper bound of a length, range or items rule. Absent when the rule has no upper bound.",
-                        "type": "integer"
+                        "description": "The inclusive upper bound of a length, range, items or members rule. Absent when the rule has no upper bound.",
+                        "type": "number"
                       },
                       "message": {
                         "type": "string"
                       },
                       "min": {
-                        "description": "The lower bound of a length, range or items rule. Absent when the rule has no lower bound.",
-                        "type": "integer"
+                        "description": "The inclusive lower bound of a length, range, items or members rule. Absent when the rule has no lower bound.",
+                        "type": "number"
+                      },
+                      "multiple": {
+                        "description": "The step of a multiple rule.",
+                        "type": "number"
                       },
                       "rule": {
-                        "description": "The machine-readable code of the message: type, required, length, range, items, nonempty, positive, values or check. Absent when the message has none.",
+                        "description": "The machine-readable code of the message. Absent when the message has none.",
+                        "enum": [
+                          "type",
+                          "required",
+                          "length",
+                          "range",
+                          "items",
+                          "nonempty",
+                          "positive",
+                          "values",
+                          "readonly",
+                          "pattern",
+                          "multiple",
+                          "members",
+                          "unique",
+                          "format"
+                        ],
                         "type": "string"
                       }
                     },
@@ -77,6 +86,106 @@
                   "type": "string"
                 },
                 "truncated": {
+                  "description": "True when errors lists fewer errors than were found.",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "title",
+                "status"
+              ],
+              "type": "object"
+            }
+          }
+        },
+        "description": "An error answer (problem+json)."
+      },
+      "InvalidInput": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "properties": {
+                "code": {
+                  "description": "The stable code the application gave the answer with WithCode. Absent when it gave none.",
+                  "type": "string"
+                },
+                "detail": {
+                  "type": "string"
+                },
+                "errors": {
+                  "description": "The located errors of an input, empty for a 400 a handler wrote.",
+                  "items": {
+                    "properties": {
+                      "exclusive_max": {
+                        "description": "The exclusive upper bound of a float range rule, in place of max.",
+                        "type": "number"
+                      },
+                      "exclusive_min": {
+                        "description": "The exclusive lower bound of a float range rule, in place of min.",
+                        "type": "number"
+                      },
+                      "format": {
+                        "description": "The checked format of a format rule: email, uri, hostname, ipv4, ipv6, ip, date, date-time or uuid.",
+                        "type": "string"
+                      },
+                      "location": {
+                        "type": "string"
+                      },
+                      "max": {
+                        "description": "The inclusive upper bound of a length, range, items or members rule. Absent when the rule has no upper bound.",
+                        "type": "number"
+                      },
+                      "message": {
+                        "type": "string"
+                      },
+                      "min": {
+                        "description": "The inclusive lower bound of a length, range, items or members rule. Absent when the rule has no lower bound.",
+                        "type": "number"
+                      },
+                      "multiple": {
+                        "description": "The step of a multiple rule.",
+                        "type": "number"
+                      },
+                      "rule": {
+                        "description": "The machine-readable code of the message. Absent when the message has none.",
+                        "enum": [
+                          "type",
+                          "required",
+                          "length",
+                          "range",
+                          "items",
+                          "nonempty",
+                          "positive",
+                          "values",
+                          "readonly",
+                          "pattern",
+                          "multiple",
+                          "members",
+                          "unique",
+                          "format"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "location",
+                      "message"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "request_id": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "integer"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "truncated": {
+                  "description": "True when errors lists fewer errors than were found.",
                   "type": "boolean"
                 }
               },

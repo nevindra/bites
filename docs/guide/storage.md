@@ -45,7 +45,15 @@ The credentials are yours to give, as a function the disk calls for every reques
 
 `HTTPClient` is an [`httpclient.Doer`](../reference/httpclient.md#httpclientdoer): the one `Do(*http.Request)` method that an `*http.Client` and the `httpclient` module's `*Client`, with its timeouts and retries, both have.
 
-## Keys
+Give S3 an `httpclient.Client` of its own. `NewS3` refuses one that cannot carry `MaxSize`:
+
+| Client | Refused when | Raise |
+|---|---|---|
+| `Timeout` | **0** (30 seconds for an attempt, body included) and `MaxSize` is over **30 MiB** | `Timeout`, for your largest object over your slowest link |
+| `MaxResponseBody` | under `MaxSize` (**10 MiB** by default) | `MaxResponseBody` to `MaxSize` |
+
+With `Retry` set, the client repeats a read, a delete and a part held in memory that failed. A body you stream to `Put` is sent once.
+
 
 A key is the name of an object: `avatars/42.png`. Every disk checks it the same way. A key is never changed to make it valid.
 
@@ -166,6 +174,16 @@ func (h *Handlers) Invoice(ctx context.Context, in GetInvoice) (bites.File, erro
 ```
 
 A key that holds nothing is a 404 with the message `no such file`, never the key.
+
+**What the browser shows.** An image other than SVG, a PDF, a video and an audio are shown in the page. Any other type, HTML and SVG included, is sent as a download.
+
+| Answer | Sent for a type outside the list |
+|---|---|
+| `Content-Disposition` | `attachment`, saved under the last part of the key |
+| `Content-Security-Policy` | `sandbox` |
+| `X-Content-Type-Options` | `nosniff`, on every answer |
+
+An uploaded page then cannot run a script with your cookies. To show such an object, set `f.Attachment = ""`. It is still sandboxed, so its scripts do not run. Delete `Content-Security-Policy` from `f.Header` only for objects that people you trust upload.
 
 ## Letting the client talk to the store
 

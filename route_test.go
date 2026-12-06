@@ -311,7 +311,7 @@ func TestASignedRouteHasNoPlainURLAndSignURLMakesTheURLTheRouteChecks(t *testing
 	sg := bites.NewSigner(keyOf(1))
 	other := bites.NewSigner(keyOf(2))
 	clk := bitetest.NewClock()
-	app := bites.New(bites.Options{Clock: clk, Logger: linkQuiet().Logger})
+	app := bites.New(bites.Options{Clock: clk, Hosts: []string{"test"}, Logger: linkQuiet().Logger})
 
 	file := app.Require(bites.SignedURL(sg)).Get("/files/{id}", signedHandler)
 	open := app.Public().Get("/open/{id}", signedHandler)

@@ -2,9 +2,9 @@
 
 **SqliteLease.tla models one job of `modules/sqlitejobs` taken by successive runs under a lease, in one process or in two sharing the file, the handler's own transaction fenced with `Job.Fence` or completed with `Job.Complete`, and the writes that end an attempt guarded by the claim ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0122](../../docs/adr/0122-sqlite-is-a-module-of-its-own-with-pgs-shape-over-database-sql-and-modernc.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: a42491f (2026-12-06)
+Last verified against the code: 485e7ec (2026-12-06)
 
-The code it was read against is not committed yet: `modules/sqlitejobs` is new in the working tree on top of a42491f. Move the line to the commit that adds it.
+Verified against the working-tree change of the 2026-12-06 design review (the commit holding it does not exist yet; move the line above to it). `qRescue` now sets `run_at` to the rescue time plus 2^(attempt-1) - 1 seconds, at most an hour (see What it leaves out for why the model is unchanged).
 
 Sources: `modules/sqlitejobs/sqlitejobs.go`, `modules/sqlitejobs/service.go` (Queue.claim, Queue.record, Queue.rescue, runner.beat), `modules/sqlitejobs/kind.go` (Job.Fence, Job.Complete), `modules/sqlitejobs/admin.go` (Queue.Cancel)
 
@@ -49,7 +49,7 @@ The properties are pgjobs' (`specs/pgjobs-lease`), unchanged: `NoStaleWrite`, `E
 
 ## What it leaves out
 
-Several jobs, queues, priorities and the claim's batch (the claim of one job does not depend on another's); `Retry` and the prune; the run's ctx, which `Cancel` and a heartbeat that finds the job gone cancel with `ErrLost` (the run's next `Fence` or `Complete` finds the job gone either way); a transaction that rolls back after `Complete` (the row is as before, the same as a `Crash` without the run's end); the release at shutdown (a `RecordSnooze` with the attempt given back is the same write); the wait for the lock running past the busy timeout (a write that gives up changes nothing: a `Cancel` returns `sqlite.ErrContention`, a record or heartbeat is tried again or left to the lease, as a `Crash`); unique keys and periodic jobs; the back-off and the run time. Time is two values, a lease that holds and one that ran out. A statement is atomic in SQLite, so a crash inside one is not modelled.
+Several jobs, queues, priorities and the claim's batch (the claim of one job does not depend on another's); `Retry` and the prune; the run's ctx, which `Cancel` and a heartbeat that finds the job gone cancel with `ErrLost` (the run's next `Fence` or `Complete` finds the job gone either way); a transaction that rolls back after `Complete` (the row is as before, the same as a `Crash` without the run's end); the release at shutdown (a `RecordSnooze` with the attempt given back is the same write); the wait for the lock running past the busy timeout (a write that gives up changes nothing: a `Cancel` returns `sqlite.ErrContention`, a record or heartbeat is tried again or left to the lease, as a `Crash`); unique keys and periodic jobs; the back-off and the run time (since 2026-12-06 a rescued job waits 2^(attempt-1) - 1 seconds, at most an hour, so the first rescue is still due at once and the configurations of at most 2 attempts are unchanged; the spec run is not repeated for it). Time is two values, a lease that holds and one that ran out. A statement is atomic in SQLite, so a crash inside one is not modelled.
 
 ## Configurations
 

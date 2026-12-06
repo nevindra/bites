@@ -20,7 +20,7 @@ import (
 // the fixtures that more than one file uses. A row's registration and the call to here() sit on
 // one line, so the line the message names is the line the row is on.
 
-var hereLine, firstLine int
+var hereLine, firstLine, thirdLine int
 
 // hereFirst is here for the earlier of two places a row's message names.
 func hereFirst() { firstLine = callLine() }
@@ -66,6 +66,12 @@ func atFirst[T any](v T) T {
 	return v
 }
 
+// atThird is at for a row whose message names a third place, which it formats as %[3]d.
+func atThird[T any](v T) T {
+	_, _, thirdLine, _ = runtime.Caller(1)
+	return v
+}
+
 // refusal is one row of a refusal table: a registration that must panic or be refused by Check,
 // and the message it must be refused with.
 type refusal struct {
@@ -100,6 +106,8 @@ func runRefusals(t *testing.T, file string, rows []refusal) {
 			switch {
 			case !row.full:
 				want += fmt.Sprintf("\n\tregistered at %s:%d", file, hereLine)
+			case strings.Contains(want, "%[3]d"):
+				want = fmt.Sprintf(want, hereLine, firstLine, thirdLine)
 			case strings.Count(want, "%d") == 2 || strings.Contains(want, "%[2]d"):
 				want = fmt.Sprintf(want, hereLine, firstLine)
 			default:

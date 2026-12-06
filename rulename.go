@@ -212,7 +212,7 @@ func nearRuleOf(t reflect.Type, goPath string) error {
 // retiredRules are the rule methods an earlier version read and this one does not, each with what
 // says it now (decisions D1, D2): a type that still declares one would lose its rule in silence.
 var retiredRules = map[string]string{
-	"CommaSeparated": `a list sent as one comma-separated value is a field tagged query:"tags,comma" (or header:"X-Tags,comma")`,
+	"CommaSeparated": `a list sent as one comma-separated value is a field tagged query:"tags,comma"`,
 	"Dimensions":     `an image's pixel bounds are the FormFile field's validate:"width=64-4096,height=64-4096"`,
 }
 

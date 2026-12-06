@@ -384,7 +384,7 @@ type createdShow struct {
 	ID int64 `path:"id"`
 }
 
-func TestACreatedWithAnEmptyLocationIsALogged500NamingTheRoute(t *testing.T) {
+func TestACreatedWithAnEmptyLocationIsStillA201AndTheMistakeIsLoggedNamingTheRoute(t *testing.T) {
 	srv, logs := startLogged(t, func(app *bites.App) {
 		app.Public().Post("/a", func(_ context.Context, in struct {
 			Empty bites.Opt[bool] `query:"empty"`
@@ -398,11 +398,11 @@ func TestACreatedWithAnEmptyLocationIsALogged500NamingTheRoute(t *testing.T) {
 	if r := srv.Do(bitetest.Request{Method: "POST", Target: "/a"}); r.Status != 201 || r.Get("location") != "/a/1" {
 		t.Fatalf("%d %v", r.Status, r.Header)
 	}
-	if r := srv.Do(bitetest.Request{Method: "POST", Target: "/a?empty=true"}); r.Status != 500 {
-		t.Fatalf("an empty Location is %d, not 500", r.Status)
+	if r := srv.Do(bitetest.Request{Method: "POST", Target: "/a?empty=true"}); r.Status != 201 || r.Get("location") != "" {
+		t.Fatalf("an empty Location is %d with location %q, want a 201 without one", r.Status, r.Get("location"))
 	}
-	if !strings.Contains(logs.String(), "POST /a: a Created has an empty Location: a 201 names what it made, so set Location to the URL of the record, as route.URL(in) builds it") {
-		t.Fatalf("the 500 is logged with its cause: %s", logs.String())
+	if !strings.Contains(logs.String(), "POST /a: a Created has an empty Location: a 201 names what it made, so set Location to the URL of the record, as route.URL(in) builds it") || !strings.Contains(logs.String(), "level=ERROR") {
+		t.Fatalf("the mistake is logged with its cause: %s", logs.String())
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -157,5 +158,42 @@ func TestFenceAndCompleteRefuseAJobNotGivenBySqlitejobsAndANilTx(t *testing.T) {
 	work(t, c)
 	if nilTx == nil || !strings.Contains(nilTx.Error(), "tx is nil: give the transaction of the handler's writes, begun with pool.BeginTx(ctx, nil)") {
 		t.Fatalf("Complete(nil): %v", nilTx)
+	}
+}
+
+// ADR 0095: a job taken back after its second attempt waits a back-off before it runs again, so a
+// job that kills its process does not run its attempts one after another as fast as they are claimed.
+func TestAJobTakenBackAfterItsSecondAttemptWaitsBeforeItRunsAgain(t *testing.T) {
+	w := newWorld(t)
+	clk := bitetest.NewClock()
+	c := w.client(sqlitejobs.Options{Clock: clk, Lease: time.Second})
+	started := make(chan int, 4)
+	block := make(chan struct{})
+	k := c.Kind("crashy", func(ctx context.Context, job sqlitejobs.Job[mail]) error {
+		started <- job.Attempt
+		<-block
+		return nil
+	})
+	e := enqueue(t, k, w.pool, mail{})
+	var runs sync.WaitGroup
+	defer runs.Wait()
+	defer close(block)
+	for attempt := 1; attempt <= 2; attempt++ {
+		runs.Go(func() { c.Work(context.Background()) })
+		if got := <-started; got != attempt {
+			t.Fatalf("the run %d claimed attempt %d", attempt, got)
+		}
+		clk.Advance(2 * time.Second) // its lease runs out: the process is taken to have died
+	}
+	if n := work(t, c); n != 0 {
+		t.Fatalf("a Work ran %d attempts at the moment the second attempt was taken back, want none until its back-off has passed", n)
+	}
+	if r := get(t, c, e.ID); r.State != sqlitejobs.StateAvailable || r.Attempt != 2 {
+		t.Fatalf("the job is %s, attempt %d; want available, attempt 2", r.State, r.Attempt)
+	}
+	clk.Advance(2 * time.Second)
+	runs.Go(func() { c.Work(context.Background()) })
+	if got := <-started; got != 3 {
+		t.Fatalf("after the back-off the job ran attempt %d, want 3", got)
 	}
 }

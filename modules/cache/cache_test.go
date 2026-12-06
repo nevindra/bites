@@ -667,3 +667,135 @@ func TestAStaleValueIsServedAtOnceWhileAnExclusiveRefreshRuns(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// setFails is a store that reads and deletes but cannot write a value.
+type setFails struct{ cache.Store }
+
+func (setFails) Set(context.Context, string, []byte, time.Duration) error {
+	return errors.New("disk full")
+}
+
+func TestAValueComputedIsReturnedWhenOnlyTheCacheWriteFailsAndTheFailureIsLogged(t *testing.T) {
+	var buf bytes.Buffer
+	c, ctx, _ := newCache(t, cache.Options{Store: setFails{cache.NewMemory(cache.MemoryOptions{})}, Log: slog.New(slog.NewTextHandler(&buf, nil))})
+	v, err := c.Remember(ctx, "k", time.Minute, func(context.Context) (int, error) { return 7, nil })
+	if err != nil || v != 7 {
+		t.Fatalf("Remember = (%d, %v); want the computed value and no error", v, err)
+	}
+	if !strings.Contains(buf.String(), "could not be stored") || !strings.Contains(buf.String(), "disk full") {
+		t.Fatalf("log = %q; want the failed write reported with its cause", buf.String())
+	}
+}
+
+func TestARunWhoseReReadFailsReturnsTheStoresErrorAndComputesNothing(t *testing.T) {
+	// The first read (the caller's) works; the run's own read of the store fails.
+	boom := errors.New("connection reset")
+	c, ctx, _ := newCache(t, cache.Options{Store: &skipFirstRead{Store: cache.NewMemory(cache.MemoryOptions{}), err: boom}})
+	var calls int
+	_, err := c.Remember(ctx, "k", time.Minute, func(context.Context) (int, error) { calls++; return 1, nil })
+	if !errors.Is(err, boom) || calls != 0 {
+		t.Fatalf("Remember = %v after %d calls; want the store's error and no computation", err, calls)
+	}
+}
+
+// skipFirstRead answers the first Get as a miss and fails every one after it.
+type skipFirstRead struct {
+	cache.Store
+	n   atomic.Int32
+	err error
+}
+
+func (s *skipFirstRead) Get(ctx context.Context, k string) (cache.Entry, bool, error) {
+	if s.n.Add(1) == 1 {
+		return cache.Entry{}, false, nil
+	}
+	return cache.Entry{}, false, s.err
+}
+
+func TestAForgetDuringARunningRememberIsNotUndoneByTheValueItStores(t *testing.T) {
+	c, ctx, clk := newCache(t, cache.Options{})
+	started, release := make(chan struct{}), make(chan struct{})
+	done := make(chan int, 1)
+	go func() {
+		v, _ := c.Remember(ctx, "k", time.Minute, func(context.Context) (int, error) {
+			close(started)
+			<-release
+			return 1, nil // the old row, read before the write
+		})
+		done <- v
+	}()
+	<-started
+	clk.Advance(time.Millisecond)
+	if _, err := c.Forget(ctx, "k"); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if v := <-done; v != 1 {
+		t.Fatalf("the caller got %d; it is owed the value its function returned", v)
+	}
+	if v, ok, _ := c.Get[int](ctx, "k"); ok {
+		t.Fatalf("Get = (%d, true); a value computed before the Forget must not be cached after it", v)
+	}
+	v, err := c.Remember(ctx, "k", time.Minute, func(context.Context) (int, error) { return 2, nil })
+	if err != nil || v != 2 {
+		t.Fatalf("Remember after the Forget = (%d, %v); want a fresh run", v, err)
+	}
+}
+
+func TestAForgetBeforeARunStartsDoesNotKeepItsValueOutOfTheCache(t *testing.T) {
+	c, ctx, clk := newCache(t, cache.Options{})
+	c.Forget(ctx, "k")
+	clk.Advance(time.Millisecond)
+	c.Remember(ctx, "k", time.Minute, func(context.Context) (int, error) { return 1, nil })
+	if v, ok, _ := c.Get[int](ctx, "k"); !ok || v != 1 {
+		t.Fatalf("Get = (%d, %v); a Forget that ended before the run began must not stop it caching", v, ok)
+	}
+}
+
+type profile struct {
+	Name string `json:"name"`
+}
+
+type profileV2 struct {
+	Name  string `json:"name"`
+	Admin bool   `json:"admin"`
+}
+
+func TestAnEntryWrittenByAnotherShapeOfTheTypeIsAMissAndIsRecomputed(t *testing.T) {
+	var buf bytes.Buffer
+	c, ctx, _ := newCache(t, cache.Options{Log: slog.New(slog.NewTextHandler(&buf, nil))})
+	if err := c.Set(ctx, "p", profile{Name: "ana"}, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := c.Get[profile](ctx, "p"); err != nil || !ok || got.Name != "ana" {
+		t.Fatalf("Get of the same shape = (%+v, %v, %v)", got, ok, err)
+	}
+	if _, ok, err := c.Get[profileV2](ctx, "p"); ok || err != nil {
+		t.Fatalf("Get of a shape with a new field = (%v, %v); want a miss, not a zero Admin", ok, err)
+	}
+	if !strings.Contains(buf.String(), "another shape") {
+		t.Fatalf("log = %q; want the miss explained", buf.String())
+	}
+	v, err := c.Remember(ctx, "p", time.Minute, func(context.Context) (profileV2, error) { return profileV2{Name: "ana", Admin: true}, nil })
+	if err != nil || !v.Admin {
+		t.Fatalf("Remember = (%+v, %v); want the entry recomputed", v, err)
+	}
+}
+
+func TestACounterAndAScalarCarryNoShapeTag(t *testing.T) {
+	c, ctx, _ := newCache(t, cache.Options{})
+	if _, err := c.Increment(ctx, "n", 2, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if n, ok, err := c.Get[int64](ctx, "n"); err != nil || !ok || n != 2 {
+		t.Fatalf("Get[int64] = (%d, %v, %v)", n, ok, err)
+	}
+	c.Set(ctx, "s", []string{"a"}, time.Minute)
+	if got, ok, _ := c.Get[[]string](ctx, "s"); !ok || len(got) != 1 {
+		t.Fatalf("Get of a slice of strings = (%v, %v)", got, ok)
+	}
+	c.Set(ctx, "u", user{ID: 1}, time.Minute)
+	if got, ok, err := c.Get[map[string]any](ctx, "u"); err != nil || !ok || got["id"] != float64(1) {
+		t.Fatalf("a reader that names no struct reads a struct entry as before: (%v, %v, %v)", got, ok, err)
+	}
+}

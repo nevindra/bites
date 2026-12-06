@@ -4,7 +4,7 @@
 // in production: the jwt module verifies tokens and does not issue them.
 //
 //	secret := []byte("a test secret of at least 32 bytes")
-//	v := jwt.New[Claims](jwt.Config{Keys: jwt.Keys(jwt.HS256("k1", secret)), Clock: clock})
+//	v := jwt.New[Claims](jwt.Config{AnyAudience: true, Keys: jwt.Keys(jwt.HS256("k1", secret)), Clock: clock})
 //	app.Provide(func(ctx context.Context, tok bites.BearerCredential) (Claims, error) {
 //		return v.Verify(ctx, string(tok))
 //	})

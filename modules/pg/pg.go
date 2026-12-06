@@ -39,6 +39,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -48,6 +49,14 @@ import (
 
 // DB is where a statement runs: a *pg.Pool, a pgx.Tx or a *pgx.Conn. A handler's struct holds
 // a DB (ADR 0014), so a test gives it the transaction of pgtest.Begin and production the pool.
+//
+// Exec, Query and QueryRow take SQL as a string at the call. They are what the declarations
+// (NewQuery, NewStatement, NewTable, NewFeed, NewPage, NewKeyed) and the modules that keep tables
+// run through, and a handler does not call them: a statement written there is not prepared by
+// Check, is not read into a struct by name, and its 23505 is a 500 and not a 409, since only the
+// declarations translate errors (ADR 0099). A statement a handler needs is declared at package
+// level. The rule has this one exception, for the code that has no declaration to make: a
+// migration tool, a test fixture, a module.
 type DB interface {
 	Begin(ctx context.Context) (pgx.Tx, error)
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
@@ -92,6 +101,26 @@ func (e *contentionError) Error() string {
 }
 func (e *contentionError) Unwrap() []error      { return []error{e.pg, e.st} }
 func (e *contentionError) Is(target error) bool { return target == ErrContention }
+
+// ErrStatementTimeout is what a statement answers when the server cancelled it for running longer
+// than statement_timeout (SQLSTATE 57014, Options.StatementTimeout, 30 seconds by default). Returned
+// from a handler it is a 503 problem+json, so the client sees an outage of the database's answer and
+// not a bug of the code; the error names the declaration that ran, which is what to look at (a
+// missing index, a query that reads too much). errors.Is(err, pg.ErrStatementTimeout) finds it. A
+// statement cancelled because the caller's context ended is not this error: it is the context's.
+var ErrStatementTimeout = errors.New("pg: the statement ran longer than statement_timeout")
+
+type timeoutError struct {
+	where string
+	pg    *pgconn.PgError
+	st    *bites.StatusError
+}
+
+func (e *timeoutError) Error() string {
+	return "pg: " + e.where + ": the server cancelled the statement because it ran longer than statement_timeout (Options.StatementTimeout, 30 seconds unless set, or the URL's): give the statement an index or a narrower condition, or raise the limit for this pool: " + e.pg.Error()
+}
+func (e *timeoutError) Unwrap() []error      { return []error{e.pg, e.st} }
+func (e *timeoutError) Is(target error) bool { return target == ErrStatementTimeout }
 
 // ConstraintKind is the kind of a constraint a statement broke.
 type ConstraintKind string
@@ -168,9 +197,11 @@ func (e *ConstraintError) Unwrap() []error {
 	return []error{e.pg, e.st}
 }
 
-// translate turns an error of a statement into what pg answers: a ConstraintError, a contention,
-// or the error wrapped with the declaration that ran it.
-func translate(err error, where string) error {
+// translate turns an error of a statement into what pg answers: a ConstraintError, a contention, a
+// statement timeout, or the error wrapped with the declaration that ran it. sql, when given, is the
+// statement that failed, which tells a foreign key violation of the referring row from one of the
+// referred row.
+func translate(err error, where string, sql ...string) error {
 	if err == nil {
 		return nil
 	}
@@ -186,6 +217,12 @@ func translate(err error, where string) error {
 	switch pe.Code {
 	case "40001", "40P01", "55P03":
 		return &contentionError{where: where, pg: pe, st: bites.ServiceUnavailable("the database was busy with other changes; send the request again").WithHeader("Retry-After", "1")}
+	case "57014":
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			// The caller's context ended and pgx cancelled the statement: the caller's error, not a timeout.
+			return fmt.Errorf("pg: %s: %w", where, err)
+		}
+		return &timeoutError{where: where, pg: pe, st: bites.ServiceUnavailable("the database took too long to answer and gave up on the request")}
 	case "23505", "23P01", "23503", "23502", "23514":
 	default:
 		return fmt.Errorf("pg: %s: %w", where, err)
@@ -199,7 +236,7 @@ func translate(err error, where string) error {
 		e.Kind = KindExclusion
 		e.st = bites.WithMembers(bites.Conflict("conflicts with an existing record"), Violation{e.Constraint, e.Columns})
 	case "23503":
-		if strings.Contains(pe.Detail, "still referenced") {
+		if referenced(pe, sql...) {
 			e.Kind = KindReferenced
 			e.st = bites.WithMembers(bites.Conflict("other records still refer to this one"), Violation{e.Constraint, e.Columns})
 		} else {
@@ -216,13 +253,54 @@ func translate(err error, where string) error {
 	return e
 }
 
-// detailColumns reads the columns from a detail of the form `Key (a, b)=(...) already exists.`;
-// the values after the = are never kept.
+// referenced says whether a foreign key violation (23503) is on the referred row, a delete or an
+// update that leaves rows pointing at it, and not on the referring row. It is read from the kind of
+// statement and its table, never from the text of Postgres's message, which lc_messages translates:
+// an INSERT writes the referring row, a DELETE the referred one, and an UPDATE the referred one when
+// its table is not the table that owns the constraint (pe.TableName). Only what the statement cannot
+// say (an unknown statement, an UPDATE of the constraint's own table, which a self-reference makes
+// ambiguous) falls back to the English text of the detail.
+func referenced(pe *pgconn.PgError, sql ...string) bool {
+	if len(sql) > 0 {
+		kind, table := statementOf(sql[0])
+		switch {
+		case kind == "insert":
+			return false
+		case kind == "delete":
+			return true
+		case kind == "update" && table != "" && pe.TableName != "" && !strings.EqualFold(table, pe.TableName):
+			return true
+		}
+	}
+	return strings.Contains(pe.Detail, "still referenced")
+}
+
+var statementRe = regexp.MustCompile(`(?is)^\s*(insert\s+into|update|delete\s+from)\s+(?:only\s+)?((?:"[^"]+"|\w+)(?:\.(?:"[^"]+"|\w+))?)`)
+
+// statementOf is the kind ("insert", "update", "delete", or "" for another) of a statement and its
+// table without schema or quotes.
+func statementOf(sql string) (kind, table string) {
+	m := statementRe.FindStringSubmatch(sql)
+	if m == nil {
+		return "", ""
+	}
+	kind = strings.ToLower(strings.Fields(m[1])[0])
+	table = m[2]
+	if i := strings.LastIndex(table, "."); i >= 0 {
+		table = table[i+1:]
+	}
+	return kind, strings.Trim(table, `"`)
+}
+
+// detailColumns reads the columns from a detail of the form `Key (a, b)=(...) already exists.`: the
+// first parenthesis up to )=( , whatever the language of the words before it. The values after the
+// = are never kept.
 func detailColumns(detail string) []string {
-	rest, ok := strings.CutPrefix(detail, "Key (")
-	if !ok {
+	open := strings.IndexByte(detail, '(')
+	if open < 0 {
 		return nil
 	}
+	rest := detail[open+1:]
 	end := strings.Index(rest, ")=(")
 	if end < 0 {
 		return nil

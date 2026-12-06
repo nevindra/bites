@@ -1,0 +1,148 @@
+name: ci
+
+# The core and every module are tested from their own folders with the services their tests need.
+# CI is set, so a test that needs Postgres, Redis or NATS and finds no URL fails instead of skipping.
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+env:
+  BITES_PG_URL: postgres://postgres:pg@localhost:5432/postgres
+  BITES_REDIS_URL: redis://localhost:6379/0
+  BITES_NATS_URL: nats://localhost:4222
+
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.work
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - run: go vet ./...
+      - run: go test ./...
+      - run: go test -race ./...
+
+  modules:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: pg
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+      nats:
+        image: nats:2
+        ports:
+          - 4222:4222
+    strategy:
+      fail-fast: false
+      matrix:
+        module:
+          - examples/chat
+          - examples/shop
+          - modules/auth
+          - modules/brotli
+          - modules/cache
+          - modules/config
+          - modules/docsui
+          - modules/grpcbites
+          - modules/httpclient
+          - modules/jwt
+          - modules/natsbroker
+          - modules/otel
+          - modules/otelpg
+          - modules/password
+          - modules/pg
+          - modules/pgcache
+          - modules/pgidempotency
+          - modules/pgjobs
+          - modules/pgmigrate
+          - modules/pgnotify
+          - modules/pgratelimit
+          - modules/pgsession
+          - modules/redisbroker
+          - modules/rediscache
+          - modules/redisidempotency
+          - modules/redisratelimit
+          - modules/redissession
+          - modules/sqlite
+          - modules/sqlitejobs
+          - modules/sqlitesession
+          - modules/storage
+          - modules/zstd
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.work
+      - name: Test with the workspace (core and module together)
+        working-directory: ${{ matrix.module }}
+        run: go test -race ./...
+      - name: Test against the pinned core (GOWORK=off)
+        working-directory: ${{ matrix.module }}
+        run: GOWORK=off go test ./...
+
+  specs:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: pg
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.work
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the pinned checker
+        working-directory: specs
+        run: npm ci
+      - name: Specs and their conformance
+        working-directory: specs
+        run: go test ./...
+      - name: Mutations
+        working-directory: specs
+        run: |
+          go run ./cmd/mutate pgjobs-lease pgjobs-pause pgjobs-limit pgmigrate-run
+          go run ./cmd/mutate concurrency-limiter
+          go run ./cmd/mutate sqlitejobs-lease sqlitejobs-pause sqlitejobs-limit sqlite-migrate-run
+          go run ./cmd/mutate idempotency

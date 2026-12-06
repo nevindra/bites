@@ -348,6 +348,18 @@ func TestAForwardedHostAndPrefixAreReadOnlyWhenTheAppSaysItsProxiesWriteThem(t *
 	}
 }
 
+func TestAForwardedHostThatOptionsHostsDoesNotListIsNotReadAndTheHostHeaderAnswers(t *testing.T) {
+	srv := located(t, rewriters, func(o *bites.Options) { o.Hosts = []string{"test", "api.example.com"} })
+	r := srv.Do(fromPeer("10.0.0.5:4000", "X-Forwarded-Host", "evil.example"))
+	if r.Get("x-host") != "test" || r.Get("x-url") != "http://test/rooms/7" {
+		t.Fatalf("a proxy passed a host the app does not serve through and PublicHost named it: %v", r.Header)
+	}
+	r = srv.Do(fromPeer("10.0.0.5:4000", "X-Forwarded-Host", "api.example.com"))
+	if r.Get("x-host") != "api.example.com" {
+		t.Fatalf("a listed forwarded host was not read: %v", r.Header)
+	}
+}
+
 func TestBehindAProxyThatStripsAPrefixThePublicURLHasTheForwardedSchemeHostAndPrefix(t *testing.T) {
 	srv := located(t, rewriters)
 	r := srv.Do(fromPeer("10.0.0.5:4000", "Host", "chat.internal:8080", "X-Forwarded-Host", "api.example.com",

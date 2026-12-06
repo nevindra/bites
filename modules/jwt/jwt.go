@@ -9,8 +9,9 @@
 // Verify checks, in this order: the size of the token, its three base64url parts and its header,
 // the key the header's kid names, the algorithm, the signature, and only then the claims. A token
 // must carry exp. exp, nbf and iat are compared with the clock given in Config.Clock, widened by
-// Config.Leeway (30 seconds when zero). iss and aud are checked when Config.Issuers and
-// Config.Audiences are set. The payload is decoded into the type C only after all of that holds.
+// Config.Leeway (30 seconds when zero). iss is checked when Config.Issuers is set, and aud is always
+// checked: Config.Audiences is required, and Config.AnyAudience is the one way to accept a token for
+// any audience. The payload is decoded into the type C only after all of that holds.
 //
 // Every failure of the token is one of the Err values below, which answer 401: a Provider that
 // returns it unchanged gives the client the challenge with error="invalid_token". A key source
@@ -235,9 +236,16 @@ type Config struct {
 	// give it whenever the key source is shared. One entry is the usual case, more are for a
 	// service that trusts several identity providers or a provider that renamed itself.
 	Issuers []string
-	// Audiences, when not empty, are the aud values accepted: the token's aud (a string or an
-	// array) must hold at least one of them. Empty checks nothing.
+	// Audiences are the aud values accepted: the token's aud (a string or an array) must hold at
+	// least one of them. Required: New panics when it is empty and AnyAudience is false, because a
+	// verifier that checks no audience accepts every token the key source's issuer made for any
+	// other application. Give the identifier of this API, as the identity provider calls it.
 	Audiences []string
+	// AnyAudience, when true, accepts a token whatever its aud holds, which is what an empty
+	// Audiences used to mean. Use it only when the key is private to this application (an HS256
+	// secret only it and its issuer know), never with a key set shared with other applications.
+	// New panics when it is true and Audiences is not empty. False when zero.
+	AnyAudience bool
 	// Leeway is the clock skew allowed for exp, nbf and iat. 30 seconds when zero; New refuses a
 	// negative one and one over 5 minutes.
 	Leeway time.Duration
@@ -253,13 +261,15 @@ type Verifier[C any] struct {
 	keys      KeySource
 	issuers   []string
 	audiences []string
+	anyAud    bool
 	leeway    time.Duration
 	now       func() time.Time
 	maxSize   int
 }
 
 // New returns a Verifier of C. It panics, naming the file and line of the call, for a nil Keys, a
-// Leeway that is negative or over 5 minutes, and a negative MaxSize.
+// Leeway that is negative or over 5 minutes, a negative MaxSize, empty Audiences without
+// AnyAudience, and AnyAudience with Audiences.
 func New[C any](cfg Config) *Verifier[C] {
 	where := caller()
 	switch {
@@ -269,8 +279,12 @@ func New[C any](cfg Config) *Verifier[C] {
 		fail("New", where, "Config.Leeway is %s and must be between 0 and 5m", cfg.Leeway)
 	case cfg.MaxSize < 0:
 		fail("New", where, "Config.MaxSize is %d and must not be negative", cfg.MaxSize)
+	case len(cfg.Audiences) == 0 && !cfg.AnyAudience:
+		fail("New", where, "Config.Audiences is empty, so no token's audience would be checked: give the identifier of this API (Audiences: []string{\"api\"}), or AnyAudience: true when the key is private to this application")
+	case len(cfg.Audiences) > 0 && cfg.AnyAudience:
+		fail("New", where, "Config.AnyAudience is true and Config.Audiences is set: drop one of them")
 	}
-	v := &Verifier[C]{keys: cfg.Keys, issuers: slices.Clone(cfg.Issuers), audiences: slices.Clone(cfg.Audiences), leeway: cfg.Leeway, now: time.Now, maxSize: cfg.MaxSize}
+	v := &Verifier[C]{keys: cfg.Keys, issuers: slices.Clone(cfg.Issuers), audiences: slices.Clone(cfg.Audiences), anyAud: cfg.AnyAudience, leeway: cfg.Leeway, now: time.Now, maxSize: cfg.MaxSize}
 	if v.leeway == 0 {
 		v.leeway = 30 * time.Second
 	}
@@ -284,6 +298,33 @@ func New[C any](cfg Config) *Verifier[C] {
 }
 
 var b64 = base64.RawURLEncoding.Strict()
+
+// Expiry is the exp claim of a token, for a claims type to embed: Verify has checked it is there
+// and has not passed, and ExpiresAt gives it to the handler of a WebSocket, which is
+// authenticated once, at the handshake, so that it can close the socket when the token expires:
+//
+//	type Claims struct {
+//		jwt.Expiry
+//		Sub string `json:"sub"`
+//	}
+//	// in the handler, with in.Claims the Provider's answer:
+//	s.CloseAt(in.Claims.ExpiresAt(), bites.CloseUnauthorized, "token expired")
+type Expiry struct {
+	// Exp is the expiry in seconds since the Unix epoch, as the token states it. Verify refuses a
+	// token that has none, so it is never zero in a claims type Verify returned.
+	Exp float64 `json:"exp"`
+}
+
+// ExpiresAt is the time the token's exp names, without the leeway Verify allows: a socket closed
+// then is closed when the token stops being good for a new request on a clock that agrees with the
+// issuer's. It is the zero time when Exp is zero or out of range.
+func (e Expiry) ExpiresAt() time.Time {
+	t, ok := numericDate(e.Exp)
+	if !ok || e.Exp == 0 {
+		return time.Time{}
+	}
+	return t
+}
 
 // registered is the part of the claims Verify reads itself.
 type registered struct {
@@ -465,7 +506,7 @@ func (v *Verifier[C]) checkClaims(payload []byte) error {
 	case len(v.issuers) > 0 && !slices.Contains(v.issuers, r.Iss):
 		return ErrIssuer
 	}
-	if len(v.audiences) > 0 {
+	if !v.anyAud {
 		for _, a := range aud {
 			if slices.Contains(v.audiences, a) {
 				return nil

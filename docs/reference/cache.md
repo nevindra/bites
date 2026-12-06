@@ -102,7 +102,7 @@ DefaultComputeTimeout is how long the function of a `Remember` may run when `Opt
 func (c *Cache) Get[T any](ctx context.Context, key string) (T, bool, error)
 ```
 
-Get returns the value cached under `key`, decoded as `T`, and whether there was one: a key that is missing or has ended is `(zero, false, nil)`. `T` is named at the call, `c.Get[User](ctx, "user:42")`, since nothing else says it. A stored value that does not decode as `T` is an error naming the key and `T`, and the entry is left as it is. A key that is empty, over the limit or not UTF-8, and a failure of the Store, are errors.
+Get returns the value cached under `key`, decoded as `T`, and whether there was one: a key that is missing or has ended is `(zero, false, nil)`. `T` is named at the call, `c.Get[User](ctx, "user:42")`, since nothing else says it. A value of a struct type is stored after a tag of the shape of `T` (its JSON field names, options and types): an entry written by another shape of `T`, such as before a field was added, is a miss and is logged at Warn, so a new field never reads as zero from an old entry. A number, a string and a collection of them carry no tag, and neither does a counter. A stored value that does not decode as `T` (the key holds a counter or another type) is an error naming the key and `T`, and the entry is left as it is. A key that is empty, over the limit or not UTF-8, and a failure of the Store, are errors.
 
 ### `cache.Cache.Set`
 
@@ -120,7 +120,7 @@ func (c *Cache) Remember[T any](ctx context.Context, key string, ttl time.Durati
 
 Remember returns the value cached under `key`, or computes it with `fn`, caches it for `ttl` and returns it; `T` is inferred from `fn`. `fn` is run once per key at a time in this process, however many callers miss at once: the others wait for that run and get its value, each decoded into a value of its own. Across instances every one that misses runs it once, unless the call gives [`Exclusive`](#cacheexclusive), which runs it on one instance at a time.
 
-`fn` runs on a context that keeps the caller's values (the app's clock, a trace) and that no caller can cancel, bounded by `Options.ComputeTimeout`, so a client that disconnects does not fail the callers waiting on its run; each caller waits only until its own `ctx` ends and then gets its error (`cache: waiting for the value of "k": context canceled`), and the run goes on and fills the cache. A panic in `fn` is an error returned to the callers (`the function given to Remember panicked: <value>`) and a log with the stack. An error from `fn` is returned to the callers waiting for it and is not cached. An entry that does not decode as `T` is logged at Warn and replaced. With `StaleFor`, a value past its `ttl` and inside the stale window is returned at once and refreshed once in the background; a failed refresh is logged and the stale value is served until its window ends.
+`fn` runs on a context that keeps the caller's values (the app's clock, a trace) and that no caller can cancel, bounded by `Options.ComputeTimeout`, so a client that disconnects does not fail the callers waiting on its run; each caller waits only until its own `ctx` ends and then gets its error (`cache: waiting for the value of "k": context canceled`), and the run goes on and fills the cache. A panic in `fn` is an error returned to the callers (`the function given to Remember panicked: <value>`) and a log with the stack. An error from `fn` is returned to the callers waiting for it and is not cached. An entry that does not decode as `T`, or that was written by another shape of `T`, is logged at Warn and replaced. When only the write of the computed value fails, the value is returned and the failure is logged at Warn: the caller is owed what `fn` returned, and the next caller pays. When the run's own read of the Store fails, `fn` is not run and the Store's error is returned. With `StaleFor`, a value past its `ttl` and inside the stale window is returned at once and refreshed once in the background; a failed refresh is logged and the stale value is served until its window ends.
 
 ### `cache.RememberOption`
 
@@ -154,7 +154,7 @@ It costs a round trip to the Store for the lock on every miss. The function's co
 func (c *Cache) Forget(ctx context.Context, key string) (bool, error)
 ```
 
-Forget removes the value or counter under `key` and says whether there was one. Forgetting what is not there is `(false, nil)`.
+Forget removes the value or counter under `key` and says whether there was one. Forgetting what is not there is `(false, nil)`. It first leaves a note under the key, for twice `ComputeTimeout` plus a second, that a `Remember` already running for the key checks after it stores: a run that began before the Forget and stored the value it read before the write has that value removed again (and only that value), so a Forget after a commit is not undone by a fill that was in flight. Between the fill's store and its check the old value can be read; a `Remember` that began after the Forget is not touched. It costs one more round trip to the Store.
 
 ### `cache.Cache.Increment`
 
@@ -347,3 +347,17 @@ func Context(t *testing.T) (context.Context, *bitetest.Clock)
 ```
 
 Context returns a context that carries an app on a new `bitetest.Clock`, which `bites.Now` reads, and the clock: a test of a Cache or a Store that moves time uses it as the suite does. The app is stopped when the test ends.
+
+### `cache.Memory.Get`, `cache.Memory.Set`, `cache.Memory.Add`, `cache.Memory.Delete`, `cache.Memory.DeleteIf`, `cache.Memory.ExtendIf`, `cache.Memory.Increment`
+
+```go
+func (m *Memory) Get(ctx context.Context, key string) (Entry, bool, error)
+func (m *Memory) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error
+func (m *Memory) Add(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error)
+func (m *Memory) Delete(ctx context.Context, key string) (bool, error)
+func (m *Memory) DeleteIf(ctx context.Context, key string, value []byte) (bool, error)
+func (m *Memory) ExtendIf(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error)
+func (m *Memory) Increment(ctx context.Context, key string, delta int64, ttl time.Duration) (int64, error)
+```
+
+The seven methods of [`cache.Store`](#cachestore) on the memory store, with the behaviour the Store documents, each atomic under the store's one lock. `Get` marks the entry recently used and returns the slice the store keeps: do not change it. `Set` stores a copy of the value, and an entry too large for `MaxBytes` alone is an error.

@@ -409,7 +409,7 @@ type requiredWord struct {
 
 func TestAMistakeInARuleTagIsAPanicWithTheCoresMessageAndTheFieldNamed(t *testing.T) {
 	mustPanic(t, `field N: validate:"mx=3": mx is not a rule: did you mean max?`, func() { config.Load[badRule](config.Sources{}) })
-	mustPanic(t, `field N: validate:"required": required is not a rule bites reads: a plain field is required, an Opt[T] may be absent`, func() { config.Load[requiredWord](config.Sources{}) })
+	mustPanic(t, `field N: validate:"required": required is not a rule bites reads: a plain field must be present and an Opt[T] may be absent, so drop required`, func() { config.Load[requiredWord](config.Sources{}) })
 	mustPanic(t, `field T is a time.Duration, whose bounds would be counted in nanoseconds`, func() { config.Load[ruleOnDuration](config.Sources{}) })
 	mustPanic(t, `field S: validate:"min=8"`, func() { config.Load[ruleOnSecret](config.Sources{}) })
 	mustPanic(t, `Name3 has a Length method, which is no longer read`, func() { config.Load[lengthMethod](config.Sources{}) })

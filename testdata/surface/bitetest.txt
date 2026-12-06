@@ -82,6 +82,7 @@ method Client.Delete func(target string) *Response
 method Client.Dial func(target string) *WS
 method Client.Do func(r Request) *Response
 method Client.Events func(target string) *EventStream
+method Client.ExpectMistake func(contains string)
 method Client.For func(t testing.TB) *Client
 method Client.Fresh func() *Client
 method Client.Get func(target string) *Response

@@ -440,6 +440,45 @@ func trimRecv(mt reflect.Type) string {
 	return reflect.FuncOf(in, out, mt.IsVariadic()).String()
 }
 
+// nestedValidate returns the Go path of the first type below t that has a Validate method, and
+// that type, or "" when none does. Only the Input's Validate runs, so one on a type nested in a
+// Body or a Form would be skipped in silence (design review 2026-12-06 item 18). A type that
+// decodes itself is not looked into: it reads its own value, Validate included if it wants.
+func nestedValidate(t reflect.Type, path string, seen map[reflect.Type]bool) (string, reflect.Type) {
+	if seen[t] {
+		return "", nil
+	}
+	seen[t] = true
+	if k, elem, _, _ := wire.PresenceOf(t); k != wire.None {
+		return nestedValidate(elem, path, seen)
+	}
+	if t.Kind() != reflect.Pointer && hasValidate(t) {
+		return path, t
+	}
+	if t.Kind() != reflect.Interface && (reflect.PointerTo(t).Implements(jsonUnmarshalerType) || reflect.PointerTo(t).Implements(textUnmarshalerType)) {
+		return "", nil
+	}
+	switch t.Kind() {
+	case reflect.Pointer:
+		return nestedValidate(t.Elem(), path, seen)
+	case reflect.Slice, reflect.Array:
+		return nestedValidate(t.Elem(), path+"[]", seen)
+	case reflect.Map:
+		return nestedValidate(t.Elem(), path+"[key]", seen)
+	case reflect.Struct:
+		for i := 0; i < t.NumField(); i++ {
+			f := t.Field(i)
+			if !f.IsExported() {
+				continue
+			}
+			if p, vt := nestedValidate(f.Type, path+"."+f.Name, seen); vt != nil {
+				return p, vt
+			}
+		}
+	}
+	return "", nil
+}
+
 // hasValidate reports whether a type has a Validate method of any kind, which nothing would call
 // on a Body or a Form.
 func hasValidate(t reflect.Type) bool {

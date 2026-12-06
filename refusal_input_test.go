@@ -8,6 +8,20 @@ import (
 	"github.com/nevindra/bites"
 )
 
+type CommaHeader struct {
+	Ids []int `header:"X-Ids,comma"`
+}
+
+type DurQuery struct {
+	Wait time.Duration `query:"wait"`
+}
+
+type DurBody struct {
+	Body struct {
+		Every time.Duration `json:"every"`
+	}
+}
+
 // The rows of the refusal table of ADR 0007 for the Input: its sections, their fields and types,
 // forms, files and uploads, defaults and wire names. The harness (here, at, the runner and the
 // shared fixtures) is refusal_test.go.
@@ -240,6 +254,9 @@ type (
 		Page int `query:"page"`
 	}
 	BodyValidate   struct{ Body bodyWithValidate }
+	NestedValidate struct {
+		Body struct{ Items []bodyWithValidate }
+	}
 	RawJSONAnyBody struct {
 		Body struct{ Style bites.RawJSON[any] }
 	}
@@ -338,7 +355,7 @@ func TestEveryMistakeInAnInputIsRefusedAtRegistrationWithTheMessageWrittenForIt(
 		{"a source tag with an empty name", func(a *bites.App) { here(); a.Public().Get("/x", ok[TagEmptyName]) },
 			`GET /x: TagEmptyName.Q has query:"", which names nothing: write the name a client sends, as query:"q"`, false},
 		{"a source tag option bites does not read", func(a *bites.App) { here(); a.Public().Get("/x", ok[TagBadOption]) },
-			`GET /x: TagBadOption.Q has query:"q,explode", whose option "explode" bites does not read: the one option is ,comma, on a query or header list (query:"tags,comma")`, false},
+			`GET /x: TagBadOption.Q has query:"q,explode", whose option "explode" bites does not read: the one option is ,comma, on a query list (query:"tags,comma")`, false},
 		{"a header tag that is not a header name", func(a *bites.App) { here(); a.Public().Get("/x", ok[TagBadHeaderName]) },
 			`GET /x: TagBadHeaderName.Token has header:"X Token", which is not a header name: a header name is letters, digits and -, as X-Request-Id`, false},
 		{"a path tag that is written with its braces", func(a *bites.App) { here(); a.Public().Get("/x/{id}", ok[TagBadPathName]) },
@@ -395,6 +412,12 @@ func TestEveryMistakeInAnInputIsRefusedAtRegistrationWithTheMessageWrittenForIt(
 			"GET /x: BadSection.Query has no source: give it a path, query, header or cookie tag, name it Body or Form, or provide its type string with app.Provide", false},
 		{"a section that is a pointer", func(a *bites.App) { here(); a.Public().Get("/x", ok[PtrSection]) },
 			"GET /x: PtrSection.Query is a Query section, which bites no longer reads: a field says where it comes from with its own tag, so write the fields on PtrSection itself (or on a struct it embeds, to share them): Page int `query:\"page\"`; and read them as in.Page, not in.Query.Page", false},
+		{"a ,comma on a header slice", func(a *bites.App) { here(); a.Public().Get("/x", ok[CommaHeader]) },
+			`GET /x: CommaHeader.Ids has header:"X-Ids,comma", but a header slice is always a comma list, its lines joined as RFC 9110 section 5.3 says: drop ,comma`, false},
+		{"a time.Duration in Query", func(a *bites.App) { here(); a.Public().Get("/x", ok[DurQuery]) },
+			"GET /x: DurQuery.Wait: time.Duration is read as an integer of nanoseconds from every source, so ?timeout=30 would be 30ns and 5s would be refused: take an int field named for its unit (TimeoutSeconds int) and convert it in the handler, or a type of your own with UnmarshalText", false},
+		{"a time.Duration in Body", func(a *bites.App) { here(); a.Public().Post("/x", ok[DurBody]) },
+			"POST /x: DurBody.Body.Every: time.Duration is read as an integer of nanoseconds from every source, so ?timeout=30 would be 30ns and 5s would be refused: take an int field named for its unit (TimeoutSeconds int) and convert it in the handler, or a type of your own with UnmarshalText", false},
 		{"a pointer in Query", func(a *bites.App) { here(); a.Public().Get("/x", ok[PtrQuery]) },
 			"GET /x: PtrQuery.Page: *int is a pointer; a pointer cannot say whether nil meant absent or null, use Opt[T] or Null[T]", false},
 		{"a Null in Query", func(a *bites.App) { here(); a.Public().Get("/x", ok[NullQuery]) },
@@ -436,9 +459,9 @@ func TestEveryMistakeInAnInputIsRefusedAtRegistrationWithTheMessageWrittenForIt(
 		{"a list in Path", func(a *bites.App) { here(); a.Public().Get("/x/{id}", ok[ListPath]) },
 			"GET /x/{id}: ListPath.ID is a list, but a path parameter holds one value", false},
 		{"a CSV in Path", func(a *bites.App) { here(); a.Public().Get("/x/{id}", ok[CSVPath]) },
-			`GET /x/{id}: CSVPath.ID has path:"id,comma", but ,comma is read on a query or a header value only: a path holds one value`, false},
+			`GET /x/{id}: CSVPath.ID has path:"id,comma", but ,comma is read on a query value only: a path holds one value`, false},
 		{"a CSV in Cookie", func(a *bites.App) { here(); a.Public().Get("/x", ok[CSVCookie]) },
-			`GET /x: CSVCookie.Ids has cookie:"ids,comma", but ,comma is read on a query or a header value only: a cookie holds one value`, false},
+			`GET /x: CSVCookie.Ids has cookie:"ids,comma", but ,comma is read on a query value only: a cookie holds one value`, false},
 		{"a CSV in a Form", func(a *bites.App) { here(); a.Public().Post("/x", ok[CSVForm]) },
 			`POST /x: CSVForm.Form.Ids has form:"ids,comma", whose options bites does not read: a form tag is the member's name alone`, false},
 		{"a CSV of Opt", func(a *bites.App) { here(); a.Public().Get("/x", ok[CSVOfOpt]) },
@@ -446,7 +469,7 @@ func TestEveryMistakeInAnInputIsRefusedAtRegistrationWithTheMessageWrittenForIt(
 		{"a CSV of CSV", func(a *bites.App) { here(); a.Public().Get("/x", ok[CSVOfCSV]) },
 			"GET /x: CSVOfCSV.Ids: []int64 is a slice; a slice is filled from repeated keys by the section, so its element type is what decodes from text", false},
 		{"a CommaSeparated method that returns false", func(a *bites.App) { here(); a.Public().Get("/x", ok[CSVFalseIn]) },
-			`GET /x: CSVFalseIn.Ids: csvFalse has a method CommaSeparated, which bites no longer reads: a list sent as one comma-separated value is a field tagged query:"tags,comma" (or header:"X-Tags,comma")`, false},
+			`GET /x: CSVFalseIn.Ids: csvFalse has a method CommaSeparated, which bites no longer reads: a list sent as one comma-separated value is a field tagged query:"tags,comma"`, false},
 		{"a Defaults method on the Input", func(a *bites.App) { here(); a.Public().Get("/x", ok[InputDefaults]) },
 			"GET /x: InputDefaults has a Defaults method, which bites no longer reads: a default is a tag on the field, as `query:\"limit\" default:\"50\"`", false},
 		{"a WireNames method on the Input", func(a *bites.App) { here(); a.Public().Get("/x", ok[InputWireNames]) },
@@ -475,6 +498,8 @@ func TestEveryMistakeInAnInputIsRefusedAtRegistrationWithTheMessageWrittenForIt(
 			"GET /x: WrongValidate has a Validate method of type func() string; it must be func() error on the pointer receiver, func (in *WrongValidate) Validate() error", false},
 		{"a Validate with a value receiver", func(a *bites.App) { here(); a.Public().Get("/x", ok[ValueValidate]) },
 			"GET /x: ValueValidate.Validate has a value receiver, so it would run on a copy, and bites.Invalid(&in.Field, ...) would point into the copy: declare it func (in *ValueValidate) Validate() error", false},
+		{"a Validate on a type nested in the Body", func(a *bites.App) { here(); a.Public().Post("/x", ok[NestedValidate]) },
+			"POST /x: NestedValidate.Body.Items[]: bodyWithValidate has a Validate method, but only the Input's Validate runs: move the checks to (*NestedValidate).Validate", false},
 		{"a Validate on a section instead of the Input", func(a *bites.App) { here(); a.Public().Post("/x", ok[BodyValidate]) },
 			"POST /x: BodyValidate.Body has a Validate method, but only the Input's Validate runs: move the checks to (*BodyValidate).Validate", false},
 		{"a RawJSON of an interface", func(a *bites.App) { here(); a.Public().Post("/x", ok[RawJSONAnyBody]) },

@@ -117,7 +117,7 @@ func appliedVersion(ctx context.Context, tx DB, s migrate.Set) (int, error) {
 		if v != at+1 {
 			return 0, fmt.Errorf("sqlite: migrate: set %q: %s records version %d after version %d; a version was deleted from it by hand, so put its row back", s.Name, migrate.Table, v, at)
 		}
-		if v <= s.Version() && s.Migrations[v-1].Checksum() != sum {
+		if v <= s.Version() && !s.Migrations[v-1].Matches(sum) {
 			return 0, fmt.Errorf("sqlite: migrate: set %q: version %d was changed after it was applied (its checksum is %s in %s and %s in the code): a migration that was applied never changes, so bring its SQL back and add the change as version %d", s.Name, v, sum, migrate.Table, s.Migrations[v-1].Checksum(), s.Version()+1)
 		}
 		at = v

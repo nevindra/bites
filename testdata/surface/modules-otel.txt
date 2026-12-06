@@ -1,5 +1,6 @@
 const ScopeName
 field Config.Skip func(bites.Request) bool
 field Config.TracerProvider trace.TracerProvider
+func HTTPClient(cfg Config) func(ctx context.Context, req *http.Request, attempt int) (context.Context, func(resp *http.Response, err error))
 func Tracing(cfg Config) bites.Observer
 type Config struct

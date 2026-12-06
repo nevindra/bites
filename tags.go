@@ -194,12 +194,14 @@ func inputTag(where string, f reflect.StructField) (sourceTag, error) {
 	for _, o := range strings.Split(opts, ",") {
 		switch {
 		case opts == "":
-		case o == "comma" && (key == "query" || key == "header"):
+		case o == "comma" && key == "query":
 			st.comma = true
+		case o == "comma" && key == "header":
+			return none, refusalf("%s has %s:%q, but a header slice is always a comma list, its lines joined as RFC 9110 section 5.3 says: drop ,comma", where, key, v)
 		case o == "comma":
-			return none, refusalf("%s has %s:%q, but ,comma is read on a query or a header value only: a %s holds one value", where, key, v, key)
+			return none, refusalf("%s has %s:%q, but ,comma is read on a query value only: a %s holds one value", where, key, v, key)
 		default:
-			return none, refusalf("%s has %s:%q, whose option %q bites does not read: the one option is ,comma, on a query or header list (query:\"tags,comma\")", where, key, v, o)
+			return none, refusalf("%s has %s:%q, whose option %q bites does not read: the one option is ,comma, on a query list (query:\"tags,comma\")", where, key, v, o)
 		}
 	}
 	switch key {

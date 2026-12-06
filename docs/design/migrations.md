@@ -12,14 +12,17 @@ An application on Postgres runs three kinds of tables through one runner: its ow
 main
   app.Manage(pool, migrate.FS("app", files, "migrations"), jobs, sessions)
 app.ListenAndServe: bind, then before the first accept
-  pool.Migrate(ctx, every set of every Component, in Manage order)      pgmigrate.Run on itself
+  pool.Migrate(ctx, every set of every Component, in Manage order)      pgmigrate.Run on a connection of its own, no statement_timeout
+    every set already applied: read bites_migrations, no lock, no write, return
     every Set checked (names, versions 1..n, SQL)            -> error, nothing applied
     for each Set, for each version not recorded, one transaction:
-      pg_advisory_xact_lock('bites/pgmigrate')               instances wait for one another
+      pg_try_advisory_xact_lock('bites/pgmigrate')           tried again until held, so none waits in a transaction
       CREATE TABLE IF NOT EXISTS bites_migrations
       read the Set's recorded versions                       a changed checksum -> error naming the version
       the version's SQL, then its row (set_name, version, checksum)
       commit                                                 a failure rolls back this version alone
+      lock_timeout 3 s after the lock; 55P03: rolled back, tried again, 5 times
+    a file that starts -- bites:no-transaction: one connection, session lock, its statement, then its row
   every Check, in Manage order
     each module's Component reads its Set's version once     behind -> Set.Behind's error, naming where the set is applied
 ```
@@ -31,6 +34,8 @@ app.ListenAndServe: bind, then before the first accept
 3. **Instances that start together apply each version once and none fails on another's work**: one advisory lock for every migration of a database, the record read after it. Checked by the spec `specs/pgmigrate-run`. [ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md), [ADR 0096](../adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)
 4. **A module that keeps tables is a Component that brings one Set and refuses to start behind it.** It has a `Migrations() migrate.Set` method, so `app.Manage(store)` is all an application writes, and its `Check` returns the one error of `Set.Behind`, which names where the set is applied; a `migrate.Set` given to `Manage` is a Component itself. It depends on the core for the types, never on the runner. An app that gives `Manage` a set and no pool, or two pools, is refused by `app.Check`. [ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md), [ADR 0095](../adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0082](../adr/0082-a-postgres-session-store-is-a-module.md), [ADR 0085](../adr/0085-a-postgres-rate-limit-store-is-a-module.md)
 5. **A folder of migrations that cannot work is a panic naming the file** when the program starts, as a Registration mistake is. [ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md), [ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)
+6. **A migration never queues the traffic of its table, and a run with nothing to do writes nothing.** Each version runs under a `lock_timeout` of 3 seconds after it holds the lock and is tried again up to 5 times; the run reads the record without a lock first and returns when every set is applied, so a least-privilege role starts after a deploy job; the run has a connection and a time limit of its own (the app's `ComponentTimeout`), not the request pool's 30 seconds. [ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)
+7. **A statement that cannot run in a transaction is a file that says so.** `-- bites:no-transaction` on the first line, one statement written to run again (`CREATE INDEX CONCURRENTLY IF NOT EXISTS`), run alone under a session lock; an invalid index a failed build left is dropped before it runs again. `CheckIndexes` advises this file. [ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)
 
 ## Decisions
 
@@ -43,6 +48,5 @@ app.ListenAndServe: bind, then before the first accept
 
 ## Open questions
 
-- **A version that runs outside a transaction**, for `CREATE INDEX CONCURRENTLY` on a large table, is not built; it waits for an application whose table is too large to lock for an index.
-- **A runner for another database** (MySQL, SQLite) waits for an application on one.
+- **A runner for MySQL** waits for an application on one. SQLite's is built: `sqlite.Pool.Migrate` applies the same `Set`s in the module, with the record table in `bites_migrations` ([ADR 0122](../adr/0122-sqlite-is-a-module-of-its-own-with-pgs-shape-over-database-sql-and-modernc.md)). `Set.Behind`'s message still names `pgmigrate` and `pg.Pool`, which is wrong for a SQLite application.
 - **A pool reached through a Provider and a query layer**, the rest of the roadmap's database layer, are not decided by this.

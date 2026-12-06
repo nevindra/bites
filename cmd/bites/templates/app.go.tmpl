@@ -38,6 +38,8 @@ type Deps struct {
 	SignKey bites.Key
 	// Origins are the origins of the pages that call the API with the session cookie.
 	Origins []string
+	// Hosts are the hosts the app answers on; any other Host is a 421.
+	Hosts []string
 	// ResetPage is the page of your front end that a reset link opens.
 	ResetPage string
 	// VerifyPage is the page of your front end that a verification link opens.
@@ -57,6 +59,7 @@ func newDeps(db *pg.Pool, s Settings) Deps {
 		SessionKey:     s.SessionKey,
 		SignKey:        s.SignKey,
 		Origins:        s.Origins,
+		Hosts:          s.Hosts,
 		ResetPage:      s.ResetPage,
 		VerifyPage:     s.VerifyPage,
 [[- end]]
@@ -71,6 +74,7 @@ func placeholderDeps() Deps {
 		SessionKey: bites.Key{1},
 		SignKey:    bites.Key{2},
 		Origins:    []string{"http://localhost:3000"},
+		Hosts:      []string{"localhost"},
 [[- end]]
 	})
 }
@@ -111,6 +115,9 @@ func newApp(d Deps) *bites.App {
 		Limits:         bites.Limits{MaxBody: 64 << 10},
 		Clock:          d.Clock,
 		TrustedProxies: bites.TrustedProxies{Prefixes: d.TrustedProxies},
+[[- if .Auth]]
+		Hosts:          d.Hosts,
+[[- end]]
 	})
 	d.manage(app)
 

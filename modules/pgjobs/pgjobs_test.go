@@ -28,6 +28,9 @@ func pgURL(t testing.TB) string {
 	t.Helper()
 	u := os.Getenv("BITES_PG_URL")
 	if u == "" {
+		if os.Getenv("CI") != "" {
+			t.Fatal("CI is set, so a missing service is a failure and not a skip: " + "BITES_PG_URL names no Postgres, so this test that needs one is skipped; for example BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres")
+		}
 		t.Skip("BITES_PG_URL names no Postgres, so this test that needs one is skipped; for example BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres")
 	}
 	return u
@@ -368,7 +371,7 @@ func TestCheckRefusesTablesBehindTheCodeSayingToGiveTheQueueToManage(t *testing.
 		if err == nil {
 			t.Fatalf("the %s's Check passed on a database with no jobs table", name)
 		}
-		for _, want := range []string{`set "pgjobs/` + w.table + `"`, "at version 0", fmt.Sprintf("needs version %d", c.Migrations().Version()), "give the set to app.Manage beside the pg.Pool", "versions 1 to"} {
+		for _, want := range []string{`set "pgjobs/` + w.table + `"`, "at version 0", fmt.Sprintf("needs version %d", c.Migrations().Version()), "give the set to app.Manage beside the database pool", "versions 1 to"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("the %s's refusal %q does not say %q", name, err, want)
 			}

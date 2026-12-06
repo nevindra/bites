@@ -612,7 +612,7 @@ Every connection is opened with what SQLite leaves off, each measured in [`docs/
 | `foreign_keys` | on | off: a foreign key is ignored |
 | `journal_mode` | `WAL`: readers go on beside the one writer | `delete`: readers wait for a writer |
 | `busy_timeout` | `Options.BusyTimeout`, **5 s** | 0: a second writer fails at once |
-| `synchronous` | `NORMAL` | `FULL` |
+| `synchronous` | `NORMAL`; `FULL` with `Options.Durable`. In WAL mode NORMAL can lose acknowledged commits on power loss or an operating-system crash (the file stays consistent; a process crash loses nothing) | `FULL` |
 | read-write transactions | begun `IMMEDIATE` | deferred |
 | double-quoted string literals | off: a misspelled `"column"` is an error | on: it is read as the string `'column'` |
 
@@ -746,6 +746,7 @@ QueryRowContext runs a statement and answers its first row, as `ExecContext` doe
 type Options struct {
 	MaxConns    int
 	BusyTimeout time.Duration
+	Durable     bool
 	SlowQuery   time.Duration
 	Log         *slog.Logger
 	Observers   []Observer
@@ -757,6 +758,7 @@ Options are the limits of the [`Pool`](#sqlitepool) `Open` makes and what it rep
 | Option | Default | What it is |
 |---|---|---|
 | `MaxConns` | twice the CPUs, at least **4**; all kept open when idle | the most connections. SQLite serves readers beside its one writer, each on a connection of its own, and a read waits in part on the file system, so reads gain past the CPUs: on 4 CPUs, 1, 2, 4, 8 and 16 connections read about 23k, 37k, 71k, 94k and 99k rows a second, the last within the spread of 8 (`TestThePoolSizeIsTwiceTheCPUs`). Negative is refused by `Open`. |
+| `Durable` | `false` (`synchronous=NORMAL`) | `true` sets `synchronous=FULL`: a commit is on the disk before it is acknowledged, at the cost of an fsync on each commit. With `false`, a power loss or an operating-system crash can lose the last acknowledged commits, such as an enqueued `sqlitejobs` job or a session just written, against its at-least-once promise |
 | `BusyTimeout` | **5 s** | how long a statement or a `BEGIN` waits for a lock another connection holds before it is `ErrContention`; negative is none, so a second writer fails at once |
 | `SlowQuery` | **500 ms** | how long a statement may take before the pool logs it at Warn; negative is none |
 | `Log` | nil | the logger of the pool's lines (see below) |
@@ -951,3 +953,42 @@ func CheckSeed(t testing.TB, db sqlite.DB, seeds ...sqlite.SeedFunc)
 ```
 
 CheckSeed holds seeds to the rule that makes them safe to run on a database that already has their rows: it runs them twice in a transaction it rolls back before it returns (not when the test ends, since the transaction holds the write lock), and fails when the second run fails or any table of the database has more rows after it, naming the table and both counts, with the advice to write each insert `ON CONFLICT DO NOTHING` or to look first. It counts rows, not their values. Give it the pool of `Open` after `Migrate`.
+
+### `sqlite.KindUnique`, `sqlite.KindForeignKey`, `sqlite.KindReferenced`, `sqlite.KindNotNull`, `sqlite.KindCheck`
+
+```go
+const (
+	KindUnique ConstraintKind = "unique"
+	KindForeignKey ConstraintKind = "foreign_key"
+	KindReferenced ConstraintKind = "referenced"
+	KindNotNull ConstraintKind = "not_null"
+	KindCheck ConstraintKind = "check"
+)
+```
+
+The kinds of a [`ConstraintError`](#sqliteconstrainterror), by SQLite's extended result code.
+
+| Kind | Code | Answer |
+|---|---|---|
+| `KindUnique` | 2067 and 1555 | 409 |
+| `KindForeignKey` | 787 on a statement that is not a DELETE: a row that refers to a row that does not exist | 422 |
+| `KindReferenced` | 787 on a DELETE: other rows still refer to it | 409 |
+| `KindNotNull` | 1299 | 500, since the code sent it |
+| `KindCheck` | 275 | 500, since the code sent it; a rule a client can break is validated in the Input first |
+
+### `sqlite.ConstraintError.Error`, `sqlite.ConstraintError.Unwrap`
+
+```go
+func (e *ConstraintError) Error() string
+func (e *ConstraintError) Unwrap() []error
+```
+
+`Error` names the declaration, the kind and what SQLite said. `Unwrap` gives the error of SQLite and, for a kind a client caused, the status error the answer is made from, so `errors.As` finds a `*bites.StatusError` through it.
+
+### `sqlite.Sort.Values`
+
+```go
+func (Sort[P]) Values() []Sort[P]
+```
+
+Values are the sorts `P` allows, each column ascending then descending, in the order the columns are listed: what the core reads as the enum of a `Sort` field. The slice is new on each call.

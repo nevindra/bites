@@ -145,7 +145,7 @@ Migrations is the schema of the Queue's tables as the [`migrate.Set`](./migrate.
 func (c *Queue) Check(ctx context.Context) error
 ```
 
-Check is the Queue's start-up check, which the app runs after it has run the migrations: it refuses tables behind `Migrations` with `pgjobs: the tables of set "pgjobs/bites_jobs" are at version 1 and this code needs version 3: give the set to app.Manage beside the pg.Pool, which applies versions 2 to 3 when the app starts (a tool runs pgmigrate.Run with it)`, logs tables ahead of this pgjobs at Info (a rolling deploy), and logs each paused queue at Warn with its reason, so the start-up log says why jobs wait.
+Check is the Queue's start-up check, which the app runs after it has run the migrations: it refuses tables behind `Migrations` with `pgjobs: the tables of set "pgjobs/bites_jobs" are at version 1 and this code needs version 3: give the set to app.Manage beside the database pool (the pg.Pool or the sqlite.Pool), which applies versions 2 to 3 when the app starts (on Postgres, a tool runs pgmigrate.Run with it)`, logs tables ahead of this pgjobs at Info (a rolling deploy), and logs each paused queue at Warn with its reason, so the start-up log says why jobs wait.
 
 ### `pgjobs.Queue.Name`
 
@@ -384,7 +384,7 @@ type Job[T any] struct {
 
 `LimitKey` is the key it was enqueued with, empty when none.
 
-Job is what a handler gets. `Attempt` is 1 on the first run; a snooze and a release at shutdown do not count, a lease that ran out does. When `Attempt` equals `MaxAttempts` and the handler returns an error, the job fails for good. `ScheduledAt` is when the job was first due (enqueued, its `RunAt` or `Delay`, or its period's start) and does not change on a retry or a snooze: the value to key an idempotent write on. The attempt's `ctx` carries the trace the job was enqueued under, with a span of its own (`bites.TraceFrom(ctx)`).
+Job is what a handler gets. `Attempt` is 1 on the first run; a snooze and a release at shutdown do not count, a lease that ran out does, and the job then waits `2^(attempt-1) - 1` seconds, at most an hour, before it is claimed again (the first rescue is due at once), so a job that kills its process does not run its attempts one after another. When `Attempt` equals `MaxAttempts` and the handler returns an error, the job fails for good. `ScheduledAt` is when the job was first due (enqueued, its `RunAt` or `Delay`, or its period's start) and does not change on a retry or a snooze: the value to key an idempotent write on. The attempt's `ctx` carries the trace the job was enqueued under, with a span of its own (`bites.TraceFrom(ctx)`).
 
 ### `pgjobs.Job.Fence`
 
@@ -757,3 +757,21 @@ func RunDue(t testing.TB, c *pgjobs.Queue) int
 ```
 
 RunDue runs every job of `c` that is due on its clock, on the test's goroutine, as [`Queue.Work`](#pgjobsqueuework) does, and returns how many attempts ran. Unlike `Work` it fails the test when an attempt it ran ended in an error (a handler's error, a panic, a timeout), naming the kind, the job id, the attempt and the error, since `Work` leaves the job to its back-off and the test would otherwise pass with the job's work undone. A job that failed in an earlier call and succeeds in this one does not fail it. A test that expects a failure calls `Work` and reads the job with [`Queue.Get`](#pgjobsqueueget). Give the Queue a `bitetest.Clock` and `Advance` it to reach a delay or a back-off.
+
+### `pgjobs.NewWith`
+
+```go
+func NewWith(db pg.DB, o Options) *Queue
+```
+
+NewWith is [`New`](#pgjobsnew) with the knobs of [`Options`](#pgjobsoptions). It panics, naming the line that called it, when `db` is nil, Table is not a plain identifier of at most 40 bytes, a queue name is not a plain name or runs fewer than one job at once, a duration is negative, `PollEvery` is under 10ms, `Lease` is under a second, or an `Observer` is nil.
+
+### `pgjobs.Worker.Name`, `pgjobs.Worker.Check`, `pgjobs.Worker.Run`
+
+```go
+func (w *Worker) Name() string
+func (w *Worker) Check(ctx context.Context) error
+func (w *Worker) Run(ctx context.Context) error
+```
+
+The methods that make a [`Worker`](#pgjobsworker) a Component. `Name` is how the log and the errors of the app call it (`pgjobs worker`, and `pgjobs/<table> worker` for another table). `Check` refuses tables behind the Queue's `Migrations`: the Worker cannot claim from tables that were never made, and the error says to give the Queue to `app.Manage` beside the pool and before the Worker. `Run` starts the claiming, the heartbeat, the housekeeping and the schedules, and returns nil once `ctx` has ended and the running jobs have been waited for, put back or abandoned to their lease; it returns an error at once when the Queue already has a running Worker.

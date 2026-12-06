@@ -337,7 +337,7 @@ Child returns the trace context of an outgoing call made from this request: the 
 func (t Trace) Traceparent() string
 ```
 
-Traceparent is the header that names this span as the parent of the next one, `00-<ID>-<Span>-<Flags>`, 55 bytes. Send `t.Child().Traceparent()` with an outgoing call, and `t.State` as its `tracestate`.
+Traceparent is the header that names this span as the parent of the next one, `00-<ID>-<Span>-<Flags>`, 55 bytes. Send `t.Child().Traceparent()` with an outgoing call only when the application records the span `Child` names; an outgoing call that records none sends `t.Traceparent()`, the request's own span, as the parent, so the service called has a parent a backend holds. [`httpclient`](./httpclient.md) does this, and records a client span for each attempt with `otelbites.HTTPClient` ([otel](./otel.md#otelbiteshttpclient)). Send `t.State` as its `tracestate`.
 
 ### `Trace.AppendTraceparent`
 

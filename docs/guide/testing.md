@@ -219,6 +219,19 @@ var buf bytes.Buffer
 app = bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(&buf, nil))})
 ```
 
+A line the framework logs with `mistake=true` fails the test when it ends. It marks a mistake in what a handler returned: a `OneOf` with no variant, a `Bytes` with a bad content type, a `Created` with no `Location`, a `Route.URL` that panics. The client got a 500 after the write had committed. A test that provokes one says so:
+
+<!-- compiles: decls -->
+```go
+func provokeAMistake(t *testing.T, app *bites.App) {
+	c := bitetest.New(t, app)
+	c.ExpectMistake("with no variant chosen")
+	c.Get("/v").Expect(500)
+}
+```
+
+A mistake no `ExpectMistake` covers fails the test with the logged line. An `ExpectMistake` no line matched fails it too. With a logger of your own, `ExpectMistake` fails the test, since `New` does not read that log. See [`ExpectMistake`](../reference/bitetest.md#bitetestclientexpectmistake).
+
 ## Testing what a client gets when it is wrong
 
 A mistake of the client is a problem+json answer. [`ExpectInvalid`](../reference/bitetest.md#bitetestresponseexpectinvalid) checks that it is a 400 and names the located error.

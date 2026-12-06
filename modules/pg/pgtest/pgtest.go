@@ -38,13 +38,19 @@ import (
 // Open makes a pool on a schema of its own in the database BITES_PG_URL names, so tests that each
 // Open run side by side without meeting one another's tables, and drops the schema, with
 // everything in it, when the test ends. The pool reaches the schema through its search_path, so
-// statements name their tables unqualified as the application's do. It has no tables yet: give
+// statements name their tables unqualified as the application's do, and nothing else is on the
+// path, so a table the test did not make is an error and never a table of the same name in public
+// (public is added only when an extension is installed there, for its types and functions). It has no tables yet: give
 // it the app's with Migrate. The test is skipped, saying how to run it, when BITES_PG_URL is not
-// set, and fails when the database cannot be reached.
+// set, unless the variable CI is set (a CI run), when the missing variable fails the test so a green run
+// cannot have tested no database, and fails when the database cannot be reached.
 func Open(t testing.TB) *pg.Pool {
 	t.Helper()
 	base := os.Getenv("BITES_PG_URL")
 	if base == "" {
+		if os.Getenv("CI") != "" {
+			t.Fatal("CI is set, so a missing service is a failure and not a skip: " + "BITES_PG_URL names no Postgres, so this test that needs one is skipped; for example BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres")
+		}
 		t.Skip("BITES_PG_URL names no Postgres, so this test that needs one is skipped; for example BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres")
 	}
 	ctx := context.Background()
@@ -65,15 +71,26 @@ func Open(t testing.TB) *pg.Pool {
 		admin.Exec(context.Background(), `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
 		admin.Close(context.Background())
 	})
-	pool := pg.Open(bites.NewSecret(withSearchPath(base, schema)), pg.Options{})
+	// A table missing from the test's schema must be an error, not a same-named table another run
+	// left in public: public is on the path only for the types and functions of an extension that
+	// lives there.
+	var ext bool
+	if err := admin.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE n.nspname = 'public')`).Scan(&ext); err != nil {
+		t.Fatalf("pgtest.Open: reading the extensions of the database: %v", err)
+	}
+	pool := pg.Open(bites.NewSecret(withSearchPath(base, schema, ext)), pg.Options{})
 	t.Cleanup(func() { pool.Close() })
 	return pool
 }
 
-// withSearchPath is the connection string with the server setting search_path = schema, public:
-// the test's own tables first, then what the database offers everyone (extensions).
-func withSearchPath(conn, schema string) string {
-	value := schema + ",public"
+// withSearchPath is the connection string with the server setting search_path = schema: the test's
+// own tables alone, so a table it lacks is an error. With public true (an extension is installed in
+// public) the path is schema, public, and a same-named table in public would then be reached.
+func withSearchPath(conn, schema string, public bool) string {
+	value := schema
+	if public {
+		value += ",public"
+	}
 	if strings.Contains(conn, "://") {
 		if u, err := url.Parse(conn); err == nil {
 			q := u.Query()

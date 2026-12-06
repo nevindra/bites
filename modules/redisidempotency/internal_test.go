@@ -16,6 +16,9 @@ import (
 func TestCheckLoadsTheThreeScriptsSoAServerThatCannotReadThemStopsTheStart(t *testing.T) {
 	u := os.Getenv("BITES_REDIS_URL")
 	if u == "" {
+		if os.Getenv("CI") != "" {
+			t.Fatal("CI is set, so a missing service is a failure and not a skip: " + "BITES_REDIS_URL names no Redis or Valkey, so this test that needs one is skipped; for example BITES_REDIS_URL=redis://127.0.0.1:56379/0")
+		}
 		t.Skip("BITES_REDIS_URL names no Redis or Valkey, so this test that needs one is skipped; for example BITES_REDIS_URL=redis://127.0.0.1:56379/0")
 	}
 	o, err := redis.ParseURL(u)

@@ -8,8 +8,8 @@
     "edits": [
       {
         "file": "modules/pgmigrate/pgmigrate.go",
-        "find": "\tif _, err := tx.Exec(ctx, qLock, lockKey); err != nil {\n\t\treturn false, fmt.Errorf(\"pgmigrate: set %q: taking the lock: %w\", s.Name, err)\n\t}\n",
-        "replace": ""
+        "find": "\t\tif got {\n\t\t\treturn tx, nil\n\t\t}\n",
+        "replace": "\t\t_ = got\n\t\treturn tx, nil\n"
       }
     ]
   }

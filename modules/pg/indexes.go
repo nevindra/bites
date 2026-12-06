@@ -132,7 +132,8 @@ func orderIndexProblem(ctx context.Context, db DB, sql string, o Order) (problem
 	if o.desc {
 		dir = "descending"
 	}
-	return fmt.Sprintf("orders the rows of %s by (%s) %s, and no index of %s holds those columns in that order, so every page reads and sorts every row its WHERE matches: add CREATE INDEX ON %s (%s) in a migration, with first any column the WHERE compares with = to a parameter (CREATE INDEX ON %s (user_id, %s) for WHERE user_id = $1)", table, cols, dir, table, table, cols, table, cols), table, nil
+	idx := indexName(table, o.cols)
+	return fmt.Sprintf("orders the rows of %s by (%s) %s, and no index of %s holds those columns in that order, so every page reads and sorts every row its WHERE matches: add a migration whose first line is -- bites:no-transaction and whose one statement is CREATE INDEX CONCURRENTLY IF NOT EXISTS %s ON %s (%s) (a plain CREATE INDEX blocks writes to the table while it builds), with first any column the WHERE compares with = to a parameter (ON %s (user_id, %s) for WHERE user_id = $1)", table, cols, dir, table, idx, table, cols, table, cols), table, nil
 }
 
 // serves reports whether an index whose key columns are keys (attribute numbers, 0 for an
@@ -152,4 +153,25 @@ func serves(keys, opts []int16, atts []int16) bool {
 		}
 	}
 	return false
+}
+
+// indexName is a name for the index CheckIndexes advises on table over cols: the table's own name
+// (without schema or quotes), the columns and _idx, lower case, with every other character an
+// underscore. IF NOT EXISTS needs a name.
+func indexName(table string, cols []string) string {
+	if i := strings.LastIndexByte(table, '.'); i >= 0 {
+		table = table[i+1:]
+	}
+	var b strings.Builder
+	for _, part := range append([]string{table}, append(cols, "idx")...) {
+		for _, r := range strings.ToLower(part) {
+			if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' {
+				b.WriteRune(r)
+			} else if r != '"' {
+				b.WriteByte('_')
+			}
+		}
+		b.WriteByte('_')
+	}
+	return strings.TrimSuffix(b.String(), "_")
 }

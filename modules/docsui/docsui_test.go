@@ -45,6 +45,11 @@ func TestThePageUnderTheDefaultSecurityHeadersStillLoadsItsPinnedCDNAssets(t *te
 	if got := r.Get("cross-origin-resource-policy"); got != "same-site" {
 		t.Errorf("cross-origin-resource-policy = %q", got)
 	}
+	// The page's own policy is the only one, so the CDN's script is allowed and the default
+	// "default-src 'none'" does not intersect it into a blank page.
+	if got := r.Header["content-security-policy"]; len(got) != 1 || !strings.Contains(got[0], "script-src 'self' https://cdn.jsdelivr.net;") {
+		t.Errorf("content-security-policy = %v", got)
+	}
 }
 
 func TestSwaggerUIIsServedWithAPinnedCDNVersionAndNoInlineScript(t *testing.T) {

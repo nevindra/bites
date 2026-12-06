@@ -182,7 +182,7 @@ func checkTheBinary(t *testing.T, dir string, auth bool) {
 	want := []string{"database: ", "APP_TRUSTED_PROXIES (-trusted-proxies): is not set"}
 	if auth {
 		env = append(env, "APP_SESSION_KEY="+strings.Repeat("ab", 32), "APP_SIGN_KEY="+strings.Repeat("cd", 32))
-		want = append(want, "APP_ORIGINS (-origins)", "APP_RESET_PAGE (-reset-page)", "APP_VERIFY_PAGE (-verify-page)", "deliverReset (jobs.go)", "deliverVerification (jobs.go)")
+		want = append(want, "APP_ORIGINS (-origins)", "APP_HOSTS (-hosts)", "APP_RESET_PAGE (-reset-page)", "APP_VERIFY_PAGE (-verify-page)", "deliverReset (jobs.go)", "deliverVerification (jobs.go)")
 	}
 	code, out, _ = binary(t, bin, env, "check")
 	if code != 1 {

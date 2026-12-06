@@ -82,6 +82,9 @@ func newHS(cfg jwt.Config) *jwt.Verifier[claims] {
 	if cfg.Clock == nil {
 		cfg.Clock = clockAt(base)
 	}
+	if len(cfg.Audiences) == 0 {
+		cfg.AnyAudience = true
+	}
 	return jwt.New[claims](cfg)
 }
 
@@ -111,7 +114,7 @@ func TestTheRFC7515HS256ExampleVerifiesAndItsClaimsDecode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v := jwt.New[claims](jwt.Config{Keys: jwt.Keys(jwt.HS256("", k)), Issuers: []string{"joe"}, Clock: clockAt(time.Unix(1300819000, 0))})
+	v := jwt.New[claims](jwt.Config{AnyAudience: true, Keys: jwt.Keys(jwt.HS256("", k)), Issuers: []string{"joe"}, Clock: clockAt(time.Unix(1300819000, 0))})
 	c, err := v.Verify(context.Background(), tok)
 	if err != nil {
 		t.Fatal(err)
@@ -119,7 +122,7 @@ func TestTheRFC7515HS256ExampleVerifiesAndItsClaimsDecode(t *testing.T) {
 	if !c.IsRoot {
 		t.Fatalf("claims = %+v, want is_root true", c)
 	}
-	late := jwt.New[claims](jwt.Config{Keys: jwt.Keys(jwt.HS256("", k)), Clock: clockAt(time.Unix(1300819380+31, 0))})
+	late := jwt.New[claims](jwt.Config{AnyAudience: true, Keys: jwt.Keys(jwt.HS256("", k)), Clock: clockAt(time.Unix(1300819380+31, 0))})
 	_, err = late.Verify(context.Background(), tok)
 	mustErr(t, err, jwt.ErrExpired)
 }
@@ -129,7 +132,7 @@ func TestTheRFC7515ES256ExampleVerifies(t *testing.T) {
 	x, _ := enc.DecodeString("f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU")
 	y, _ := enc.DecodeString("x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0")
 	pub := &ecdsa.PublicKey{Curve: elliptic.P256(), X: new(big.Int).SetBytes(x), Y: new(big.Int).SetBytes(y)}
-	v := jwt.New[claims](jwt.Config{Keys: jwt.Keys(jwt.ES256("", pub)), Clock: clockAt(time.Unix(1300819000, 0))})
+	v := jwt.New[claims](jwt.Config{AnyAudience: true, Keys: jwt.Keys(jwt.ES256("", pub)), Clock: clockAt(time.Unix(1300819000, 0))})
 	c, err := v.Verify(context.Background(), tok)
 	if err != nil {
 		t.Fatal(err)
@@ -175,7 +178,7 @@ func rsSign(t *testing.T, priv *rsa.PrivateKey, header, payload any) string {
 
 func TestAnES256TokenSignedWithAGeneratedKeyVerifiesAndADERSignatureDoesNot(t *testing.T) {
 	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	v := jwt.New[claims](jwt.Config{Keys: jwt.Keys(jwt.ES256("e", &priv.PublicKey)), Clock: clockAt(base)})
+	v := jwt.New[claims](jwt.Config{AnyAudience: true, Keys: jwt.Keys(jwt.ES256("e", &priv.PublicKey)), Clock: clockAt(base)})
 	h := map[string]any{"alg": "ES256", "kid": "e"}
 	tok := esSign(t, priv, h, good(nil))
 	if c, err := v.Verify(context.Background(), tok); err != nil || c.Sub != "ann" {
@@ -194,7 +197,7 @@ func TestAnES256TokenSignedWithAGeneratedKeyVerifiesAndADERSignatureDoesNot(t *t
 
 func TestAnRS256TokenVerifiesAndATamperedPayloadDoesNot(t *testing.T) {
 	priv := rsKey(t)
-	v := jwt.New[claims](jwt.Config{Keys: jwt.Keys(jwt.RS256("r", &priv.PublicKey)), Clock: clockAt(base)})
+	v := jwt.New[claims](jwt.Config{AnyAudience: true, Keys: jwt.Keys(jwt.RS256("r", &priv.PublicKey)), Clock: clockAt(base)})
 	h := map[string]any{"alg": "RS256", "kid": "r"}
 	tok := rsSign(t, priv, h, good(nil))
 	if c, err := v.Verify(context.Background(), tok); err != nil || c.Sub != "ann" {
@@ -218,7 +221,7 @@ func TestATokenWhoseAlgIsNoneIsRefusedWhateverItsSignature(t *testing.T) {
 		"RS256": jwt.RS256("", &rk.PublicKey),
 		"ES256": jwt.ES256("", &ek.PublicKey),
 	} {
-		v := jwt.New[claims](jwt.Config{Keys: jwt.Keys(key), Clock: clockAt(base)})
+		v := jwt.New[claims](jwt.Config{AnyAudience: true, Keys: jwt.Keys(key), Clock: clockAt(base)})
 		for _, alg := range []string{"none", "None", "NONE", ""} {
 			tok := b64j(map[string]any{"alg": alg}) + "." + b64j(good(nil)) + "."
 			_, err := v.Verify(context.Background(), tok)
@@ -231,7 +234,7 @@ func TestAnHMACTokenKeyedWithTheRSAPublicKeyIsRefusedAgainstAnRS256Key(t *testin
 	priv := rsKey(t)
 	der, _ := x509.MarshalPKIXPublicKey(&priv.PublicKey)
 	tok := hsToken(der, hs(""), good(nil))
-	v := jwt.New[claims](jwt.Config{Keys: jwt.Keys(jwt.RS256("", &priv.PublicKey)), Clock: clockAt(base)})
+	v := jwt.New[claims](jwt.Config{AnyAudience: true, Keys: jwt.Keys(jwt.RS256("", &priv.PublicKey)), Clock: clockAt(base)})
 	_, err := v.Verify(context.Background(), tok)
 	mustErr(t, err, jwt.ErrAlgorithm)
 }
@@ -331,7 +334,7 @@ func TestAClaimsTypeThatDoesNotFitIsMalformed(t *testing.T) {
 	type bad struct {
 		Sub int `json:"sub"`
 	}
-	v := jwt.New[bad](jwt.Config{Keys: jwt.Keys(jwt.HS256("", secret)), Clock: clockAt(base)})
+	v := jwt.New[bad](jwt.Config{AnyAudience: true, Keys: jwt.Keys(jwt.HS256("", secret)), Clock: clockAt(base)})
 	_, err := v.Verify(context.Background(), hsToken(secret, hs(""), good(nil)))
 	mustErr(t, err, jwt.ErrMalformed)
 }
@@ -426,14 +429,18 @@ func TestConstructorsRefuseAMistakeAndNameTheCaller(t *testing.T) {
 		"zero key":       func() { jwt.Keys(jwt.Key{}) },
 		"duplicate ids":  func() { jwt.Keys(k, jwt.HS256("a", secret)) },
 		"empty id among": func() { jwt.Keys(k, jwt.HS256("", secret)) },
-		"nil keys":       func() { jwt.New[claims](jwt.Config{}) },
+		"nil keys":       func() { jwt.New[claims](jwt.Config{AnyAudience: true}) },
 		"negative leeway": func() {
-			jwt.New[claims](jwt.Config{Keys: jwt.Keys(k), Leeway: -1})
+			jwt.New[claims](jwt.Config{AnyAudience: true, Keys: jwt.Keys(k), Leeway: -1})
 		},
 		"leeway over 5m": func() {
-			jwt.New[claims](jwt.Config{Keys: jwt.Keys(k), Leeway: 5*time.Minute + 1})
+			jwt.New[claims](jwt.Config{AnyAudience: true, Keys: jwt.Keys(k), Leeway: 5*time.Minute + 1})
 		},
-		"negative max size": func() { jwt.New[claims](jwt.Config{Keys: jwt.Keys(k), MaxSize: -1}) },
+		"no audience and no AnyAudience": func() { jwt.New[claims](jwt.Config{Keys: jwt.Keys(k)}) },
+		"audiences and AnyAudience": func() {
+			jwt.New[claims](jwt.Config{Keys: jwt.Keys(k), Audiences: []string{"api"}, AnyAudience: true})
+		},
+		"negative max size": func() { jwt.New[claims](jwt.Config{AnyAudience: true, Keys: jwt.Keys(k), MaxSize: -1}) },
 	}
 	for name, f := range cases {
 		msg := recovered(f)
@@ -441,7 +448,7 @@ func TestConstructorsRefuseAMistakeAndNameTheCaller(t *testing.T) {
 			t.Errorf("%s: panic = %q", name, msg)
 		}
 	}
-	if msg := recovered(func() { jwt.New[claims](jwt.Config{}) }); !strings.HasPrefix(msg, "jwt.New: ") {
+	if msg := recovered(func() { jwt.New[claims](jwt.Config{AnyAudience: true}) }); !strings.HasPrefix(msg, "jwt.New: ") {
 		t.Errorf("New panic = %q", msg)
 	}
 }
@@ -467,7 +474,7 @@ func meApp(t *testing.T, ks jwt.KeySource, c *clk) *bitetest.Client {
 	t.Helper()
 	app := bites.New(bites.Options{Clock: c, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 
-	v := jwt.New[claims](jwt.Config{Keys: ks, Clock: servehook.Clock(app).(bites.Clock)})
+	v := jwt.New[claims](jwt.Config{AnyAudience: true, Keys: ks, Clock: servehook.Clock(app).(bites.Clock)})
 	app.Provide(func(ctx context.Context, tok bites.BearerCredential) (claims, error) {
 		return v.Verify(ctx, string(tok))
 	})
@@ -520,7 +527,7 @@ func hsVerifier() *jwt.Verifier[struct {
 }] {
 	return jwt.New[struct {
 		Sub string `json:"sub"`
-	}](jwt.Config{Keys: jwt.Keys(jwt.HS256("", secret)), Clock: clockAt(base)})
+	}](jwt.Config{AnyAudience: true, Keys: jwt.Keys(jwt.HS256("", secret)), Clock: clockAt(base)})
 }
 
 func TestVerifyingAnHS256TokenAllocatesLittle(t *testing.T) {
@@ -553,7 +560,7 @@ func BenchmarkVerifyES256(b *testing.B) {
 	type c struct {
 		Sub string `json:"sub"`
 	}
-	v := jwt.New[c](jwt.Config{Keys: jwt.Keys(jwt.ES256("", &priv.PublicKey)), Clock: clockAt(base)})
+	v := jwt.New[c](jwt.Config{AnyAudience: true, Keys: jwt.Keys(jwt.ES256("", &priv.PublicKey)), Clock: clockAt(base)})
 	tok := esSign(&testing.T{}, priv, map[string]any{"alg": "ES256"}, good(nil))
 	ctx := context.Background()
 	b.ReportAllocs()
@@ -567,7 +574,7 @@ func BenchmarkVerifyRS256(b *testing.B) {
 	type c struct {
 		Sub string `json:"sub"`
 	}
-	v := jwt.New[c](jwt.Config{Keys: jwt.Keys(jwt.RS256("", &priv.PublicKey)), Clock: clockAt(base)})
+	v := jwt.New[c](jwt.Config{AnyAudience: true, Keys: jwt.Keys(jwt.RS256("", &priv.PublicKey)), Clock: clockAt(base)})
 	tok := rsSign(&testing.T{}, priv, map[string]any{"alg": "RS256"}, good(nil))
 	ctx := context.Background()
 	b.ReportAllocs()
@@ -634,7 +641,7 @@ func TestAClaimsTypeWithScopesFailsVerifyAsMalformedWhenTheClaimIsANumber(t *tes
 	type sc struct {
 		Scope jwt.Scopes `json:"scope"`
 	}
-	v := jwt.New[sc](jwt.Config{Keys: jwt.Keys(jwt.HS256("", secret)), Clock: clockAt(base)})
+	v := jwt.New[sc](jwt.Config{AnyAudience: true, Keys: jwt.Keys(jwt.HS256("", secret)), Clock: clockAt(base)})
 	if _, err := v.Verify(context.Background(), hsToken(secret, hs(""), good(map[string]any{"scope": 3}))); !errors.Is(err, jwt.ErrMalformed) {
 		t.Fatalf("Verify = %v, want ErrMalformed", err)
 	}
@@ -663,5 +670,24 @@ func TestSeveralIssuersAndAudiencesAreEachAcceptedAndAnyOtherIsRefused(t *testin
 		if tc.want == nil && err != nil || tc.want != nil && !errors.Is(err, tc.want) {
 			t.Errorf("%s: %v, want %v", tc.name, err, tc.want)
 		}
+	}
+}
+
+type expiringClaims struct {
+	jwt.Expiry
+	Sub string `json:"sub"`
+}
+
+func TestAClaimsTypeThatEmbedsExpiryAnswersTheTimeTheTokenExpires(t *testing.T) {
+	v := jwt.New[expiringClaims](jwt.Config{AnyAudience: true, Keys: jwt.Keys(jwt.HS256("", secret)), Clock: clockAt(base)})
+	c, err := v.Verify(context.Background(), hsToken(secret, hs(""), good(map[string]any{"exp": base.Add(90 * time.Minute).Unix()})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := c.ExpiresAt(), base.Add(90*time.Minute); !got.Equal(want) || c.Sub != "ann" {
+		t.Fatalf("ExpiresAt = %v and Sub = %q, want %v and ann", got, c.Sub, want)
+	}
+	if !(jwt.Expiry{}).ExpiresAt().IsZero() {
+		t.Fatal("the zero Expiry names a time, not the zero time")
 	}
 }

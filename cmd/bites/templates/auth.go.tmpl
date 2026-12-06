@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -105,7 +106,11 @@ func newAuth(app *bites.App, d Deps) *Auth {
 			SetHash: func(ctx context.Context, a Account, hash string) error {
 				return setPassword.ExecOne(ctx, d.DB, a.ID, hash)
 			},
-			PerEmail: limit.NewRate(limit.RateOptions{Name: "sign-in-email", Limit: 5, Period: time.Minute, Store: d.Limits}),
+			// PerClient is the strict limit, per email and client address: a guesser spends its own
+			// address's 5 tries and cannot lock the owner out from another. PerEmail is the looser
+			// cap behind it for guesses spread over many addresses.
+			PerClient: limit.NewRate(limit.RateOptions{Name: "sign-in-client", Limit: 5, Period: time.Minute, Store: d.Limits}),
+			PerEmail:  limit.NewRate(limit.RateOptions{Name: "sign-in-email", Limit: 50, Period: time.Minute, Store: d.Limits}),
 		}),
 		sessions:   newSessions(app, d),
 		store:      d.Sessions,
@@ -125,6 +130,7 @@ func (a *Auth) routes(app *bites.App, public *bites.Router) {
 	perAddress := limit.NewRate(limit.RateOptions{Name: "auth-address", Limit: 20, Period: time.Minute, Burst: 10, Store: a.limits})
 	open := public.Group("/auth")
 	open.Use(perAddress)
+	open.Provide(clientOf)
 	open.Post("/sign-up", a.SignUp, bites.ErrorStatus[pg.Violation](409))
 	open.Post("/sign-in", a.SignIn, bites.ErrorStatuses(401, 429))
 	open.Post("/password-reset", a.RequestReset, bites.ErrorStatuses(429))
@@ -252,19 +258,33 @@ func (a *Auth) SignUp(ctx context.Context, in SignUp) (bites.Created[User], erro
 	return bites.Created[User]{Body: acct.User(), Location: "/auth/me"}, nil
 }
 
+// Client is the address the request came from, as bites.Request.ClientAddr reads it: behind a
+// proxy, list its network in APP_TRUSTED_PROXIES or every client is the proxy's address.
+type Client struct {
+	Addr netip.Addr
+}
+
+// clientOf is the Provider of Client. Attempt takes the address as an argument because only the
+// request has it.
+func clientOf(_ context.Context, req bites.Request) (Client, error) {
+	return Client{Addr: req.ClientAddr()}, nil
+}
+
 // SignIn is the Input of POST /auth/sign-in.
 type SignIn struct {
+	Client  Client
 	Session bites.Session[Login]
 	Body    Credentials
 }
 
-// SignIn checks the password and starts a new session. Attempt takes one of the account's 5 tries
-// a minute (a 429 after that), answers the same 401 to a wrong password and to an email with no
+// SignIn checks the password and starts a new session. Attempt takes one of the 5 tries a minute
+// of the email from this client address and one of the email's 50 from every address (a 429 after
+// either), answers the same 401 to a wrong password and to an email with no
 // account, and stores a stronger hash when the old one is weak. Set gives the session a new id, so
 // an id planted in the browser before the sign-in is not the one that is signed in; the framework
 // saves it and sends the cookie after this returns.
 func (a *Auth) SignIn(ctx context.Context, in SignIn) (User, error) {
-	acct, err := a.accounts.Attempt(ctx, in.Body.Email, in.Body.Password)
+	acct, err := a.accounts.Attempt(ctx, in.Client.Addr, in.Body.Email, in.Body.Password)
 	if err != nil {
 		return User{}, err
 	}

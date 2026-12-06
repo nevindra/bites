@@ -158,10 +158,12 @@ A field tagged `header:"X-Token"` or `cookie:"session"` is read like a query val
 - An error in a header is located by the name as the tag writes it, `header.X-Api-Key`.
 - A cookie is named by its tag. A name with a space, `=`, `&` or `;` is refused.
 - A repeated header for a field that is not a list is a 400.
+- A header list is its lines joined with commas, so `X-Tags: a, b` and two `X-Tags` lines both give `a`, `b`. Empty elements are ignored. Do not tag it `,comma`.
+- A cookie name sent twice takes the first value, as a browser sends it when one cookie is set on `/` and another on `/app`.
 
 ## Text values are decoded by type
 
-A path, query, header or cookie field, and a member of a `Form`, may be a string, a bool, an integer, a float, a `time.Time`, a `uuid.UUID`, a `bites.ULID`, a `Date`, a `TextUnmarshaler`, or a slice of one of these. Anything else, such as a nested struct or a map, is refused at Registration.
+A path, query, header or cookie field, and a member of a `Form`, may be a string, a bool, an integer, a float, a `time.Time`, a `uuid.UUID`, a `bites.ULID`, a `Date`, a `TextUnmarshaler`, or a slice of one of these. Anything else, such as a nested struct, a map or a `time.Duration`, is refused at Registration. For a duration, take an `int` named for its unit (`TimeoutSeconds int`) and convert it in the handler.
 
 | Type | Accepts |
 |---|---|
@@ -208,7 +210,7 @@ A due date, a birthday or a billing day has no time of day and no zone, so it is
 
 A slice field whose tag ends in `,comma` reads `?stage=won,lost` as a list of two. Use it for an API whose clients already send lists that way.
 
-The option is on the field, as `query:"stage,comma"` or `header:"X-Ids,comma"`. A slice field without it is still filled from repeated keys. The handler uses it as a slice:
+The option is on a query field, as `query:"stage,comma"`. A query slice without it is filled from repeated keys. A header slice needs no option: it is always a comma list. The handler uses it as a slice:
 
 <!-- compiles: decls -->
 ```go

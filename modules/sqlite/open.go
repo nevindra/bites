@@ -35,6 +35,12 @@ type Options struct {
 	// (SQLite's busy_timeout) before it is ErrContention, a 503; 0 is 5 seconds, a negative value
 	// none, so a second writer fails at once.
 	BusyTimeout time.Duration
+	// Durable makes a commit reach the disk before it is acknowledged: synchronous FULL, where the
+	// zero value is NORMAL. With NORMAL in WAL mode a power loss or an operating-system crash can lose
+	// the last commits that were acknowledged (the file stays consistent, and a process crash loses
+	// nothing), which can drop an enqueued sqlitejobs job or a session just written. Set it when
+	// losing an acknowledged commit is worse than an fsync on every commit.
+	Durable bool
 	// SlowQuery is how long a statement may take before Open's pool logs it at Warn, with its
 	// declaration, duration, row count and number of arguments, never the arguments; 0 is 500
 	// milliseconds, a negative value none, which with Log nil turns the pool's log off.
@@ -64,8 +70,8 @@ type Options struct {
 // one with Open. A *Pool is safe for use from many goroutines.
 //
 // Each connection is opened with foreign_keys on (SQLite's default is off, which ignores a
-// foreign key), journal_mode WAL (readers go on beside the one writer), synchronous NORMAL,
-// busy_timeout of Options.BusyTimeout, SQLite's double-quoted string literals off (so a
+// foreign key), journal_mode WAL (readers go on beside the one writer), synchronous NORMAL (FULL
+// with Options.Durable: see there for what NORMAL can lose), busy_timeout of Options.BusyTimeout, SQLite's double-quoted string literals off (so a
 // misspelled "column" is an error, not a string), and every read-write transaction begun
 // IMMEDIATE (see Tx).
 type Pool struct {
@@ -152,7 +158,11 @@ func dsn(path string, o Options) string {
 	q.Set("_busy_timeout", strconv.FormatInt(busy.Milliseconds(), 10))
 	q.Set("_foreign_keys", "1")
 	q.Set("_journal_mode", "WAL")
-	q.Set("_synchronous", "NORMAL")
+	if o.Durable {
+		q.Set("_synchronous", "FULL")
+	} else {
+		q.Set("_synchronous", "NORMAL")
+	}
 	q.Set("_txlock", "immediate")
 	q.Set("_dqs", "0")
 	u.RawQuery = q.Encode()

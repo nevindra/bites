@@ -20,7 +20,7 @@ type claims struct {
 var secret = []byte("a test secret that is long enough")
 
 func TestATokenItMakesIsVerifiedByAnHS256KeyOfTheSameSecretAndKid(t *testing.T) {
-	v := jwt.New[claims](jwt.Config{Keys: jwt.Keys(jwt.HS256("k1", secret))})
+	v := jwt.New[claims](jwt.Config{AnyAudience: true, Keys: jwt.Keys(jwt.HS256("k1", secret))})
 	tok := jwttest.Token(t, secret, "k1", claims{Sub: "ada", Exp: time.Now().Add(time.Hour).Unix()})
 	got, err := v.Verify(context.Background(), tok)
 	if err != nil || got.Sub != "ada" {
@@ -29,7 +29,7 @@ func TestATokenItMakesIsVerifiedByAnHS256KeyOfTheSameSecretAndKid(t *testing.T) 
 }
 
 func TestAnExpiredTokenItMakesIsRefusedAsExpired(t *testing.T) {
-	v := jwt.New[claims](jwt.Config{Keys: jwt.Keys(jwt.HS256("", secret))})
+	v := jwt.New[claims](jwt.Config{AnyAudience: true, Keys: jwt.Keys(jwt.HS256("", secret))})
 	tok := jwttest.Token(t, secret, "", claims{Sub: "ada", Exp: time.Now().Add(-time.Hour).Unix()})
 	if _, err := v.Verify(context.Background(), tok); !errors.Is(err, jwt.ErrExpired) {
 		t.Fatalf("%v", err)

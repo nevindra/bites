@@ -44,6 +44,9 @@ The pool applies every set the app is given, yours and the modules', before any 
 - Instances that start together wait for one another and apply each version once.
 - A version that fails rolls back alone and the start fails with an error naming the set and the version. The versions before it stay applied, so fix the file and start again.
 - Each applied version is logged at Info.
+- A run on a database that is already at your versions reads `bites_migrations` and writes nothing, so a role that may not create tables starts after a deploy job applied them.
+- Migrations run on a connection of their own with no statement timeout, and each version gives up on a table lock after **3 s** and tries again, up to **5** times.
+- The run is bounded by `Options.ComponentTimeout`, **30 s** by default. For a migration that takes longer, raise it, or apply the migrations before the deploy.
 - An app given a set and no `pg.Pool` is refused by `app.Check`, naming the set. So is an app with two pools.
 
 A module's Component refuses to start on tables behind its set, naming what to do. An app whose set was never given to `Manage` fails at start, not at its first job.
@@ -56,14 +59,27 @@ A program that is not an app, such as a migration tool a deploy runs before the 
 
 Add a file. Never edit one that ran.
 
-The runner keeps the checksum of each applied file. It stops at one whose text changed, a space or a comment included, saying which version and what to add instead.
+The runner keeps the checksum of each applied file. It stops at one whose text changed, a space or a comment included, saying which version and what to add instead. A change of line endings alone (`\r\n` for `\n`) is not a change.
 
 There is no down migration. To undo a change, add a version that undoes it.
 
 During a rolling deploy the new code applies the new version and old instances keep running. A set recorded at a higher version than the code knows is left alone, and the old instances' Components start.
 
+## Without a transaction
+
+An index on a large table is built without blocking writes. Start the file with `-- bites:no-transaction` and give it one statement.
+
+```sql
+-- bites:no-transaction
+CREATE INDEX CONCURRENTLY IF NOT EXISTS orders_created_at_id_idx ON orders (created_at, id)
+```
+
+- It runs alone, on one connection, under a lock, then it is recorded. A crash between the two runs it again, so write it to be repeated.
+- An invalid index that a failed build left is dropped before the next try.
+- More than one statement fails: Postgres runs them in a transaction.
+- `pgmigrate.Run` needs a `*pgx.Conn` or a `*pgxpool.Pool` for it. `pgtest.Check` and the `check` command advise exactly this file for a Feed with no index.
+
 ## What it does not do
 
-- **`CREATE INDEX CONCURRENTLY`** cannot run in a transaction, so it fails. Create such an index by hand.
 - **Another database than Postgres** has no runner yet.
 - **A migration tool you already use** (goose, Atlas) keeps your own tables. Give the modules' sets to `app.Manage` beside it, since their record is the runner's.

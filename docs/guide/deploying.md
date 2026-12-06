@@ -618,7 +618,9 @@ func newProxiedApp() *bites.App {
 	return app
 }
 ```
-- **Turn on only what your proxy replaces.** Both are off by default, even for a trusted proxy. A balancer that writes `X-Forwarded-For` may pass a client's `X-Forwarded-Host` through untouched, and a host the client chooses in a password-reset link sends the reset to the attacker. Behind a balancer that forwards the `Host` header unchanged, leave `ForwardedHost` off: `Host` is already the public one.
+- **Turn on only what your proxy replaces.** Both are off by default, even for a trusted proxy. A client-chosen host in a password-reset link sends the reset to the attacker. Behind a balancer that forwards `Host` unchanged, leave `ForwardedHost` off.
+
+  When `Options.Hosts` is set, an `X-Forwarded-Host` it does not list is ignored. Without `Hosts`, `PublicURL` repeats the `Host` the client sent and the app logs a warning at start, so set `Hosts` first. `Check` refuses a route behind `SignedURL` while `Hosts` is nil.
 - **The nearest proxy's value is read**: the rightmost element of the last line. Behind two proxies, configure the nearest to pass the public host and the whole prefix on (`/api/v1`, not `/v1`).
 - **A value that is not a host, or not a clean absolute path, is ignored.** `PublicHost` is then `Host` and `PublicPrefix` is empty. An IPv6 host must be in brackets (`[2001:db8::1]:8443`). A prefix such as `//evil.example`, which a browser would read as another host, is refused.
 - **`Forwarded` (RFC 7239) is not read**, and naming it as `Header` is refused. A proxy that writes one family of headers often passes the other through, so reading both would let the client write the one your proxy does not touch.

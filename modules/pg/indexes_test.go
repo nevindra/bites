@@ -40,7 +40,7 @@ func TestAFeedWhoseOrderNoIndexHoldsIsNamedWithTheIndexToCreate(t *testing.T) {
 	msg := checkIndexesOf(t, db, func() {
 		NewFeed[idxRow](`SELECT id, user_id, name, created_at FROM idx_events WHERE user_id = $1`, Desc("created_at", "id"))
 	})
-	for _, want := range []string{"1 Feed has no index that serves its order", "indexes_test.go:", "pg.NewFeed[pg.idxRow]", "orders the rows of idx_events by (created_at, id) descending", "add CREATE INDEX ON idx_events (created_at, id) in a migration", "(user_id, created_at, id) for WHERE user_id = $1"} {
+	for _, want := range []string{"1 Feed has no index that serves its order", "indexes_test.go:", "pg.NewFeed[pg.idxRow]", "orders the rows of idx_events by (created_at, id) descending", "-- bites:no-transaction", "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_events_created_at_id_idx ON idx_events (created_at, id)", "(user_id, created_at, id) for WHERE user_id = $1"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("the error lacks %q:\n%s", want, msg)
 		}

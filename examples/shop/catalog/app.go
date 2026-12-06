@@ -135,8 +135,10 @@ func newApp(s Settings, store Store) *bites.App {
 	)
 
 	// A request with no Bearer token is a 401 before the Provider runs; the Provider answers a
-	// token that does not verify with a 401 that names the check that failed.
-	verifier := jwt.New[Claims](jwt.Config{Keys: jwt.Keys(jwt.HS256("k1", []byte(s.JWTSecret.Reveal())))})
+	// token that does not verify with a 401 that names the check that failed. The secret is private
+	// to this app, so AnyAudience says no other audience exists; a token from a shared identity
+	// provider names its API in Audiences instead.
+	verifier := jwt.New[Claims](jwt.Config{AnyAudience: true, Keys: jwt.Keys(jwt.HS256("k1", []byte(s.JWTSecret.Reveal())))})
 	app.Provide(func(ctx context.Context, token bites.BearerCredential) (Claims, error) {
 		return verifier.Verify(ctx, string(token))
 	})

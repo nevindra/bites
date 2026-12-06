@@ -335,7 +335,7 @@ func (a *App) eachBuiltin(rt *route, builtin, path, label, where string, opts []
 	}
 	a.useOn(rt, cfg.mw)
 	rt.chain = len(cfg.mw) > 0
-	if err := a.guard(rt, &cfg, label, false); err != nil {
+	if err := a.guard(rt, &cfg, label, false, patternParams(path)); err != nil {
 		panic(registrationFailure(label, err, where))
 	}
 }
@@ -432,7 +432,7 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 			fail(err)
 		}
 	}
-	c := &compiler{a: a, method: method, params: patternParams(full), cfg: cfg, browserOpened: eventStream(reflect.TypeFor[Out]())}
+	c := &compiler{a: a, method: method, params: patternParams(full), nPrefix: len(patternParams(prefix)), cfg: cfg, browserOpened: eventStream(reflect.TypeFor[Out]())}
 	in, err := c.compileInput(reflect.TypeFor[In]())
 	if err != nil {
 		fail(err)
@@ -483,6 +483,12 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 		fail(err)
 	}
 	if err := a.bindMiddleware(cfg.mw, where); err != nil {
+		fail(err)
+	}
+	if err := a.checkCrossSiteSession(method, cfg.mw, c.provDefs); err != nil {
+		fail(err)
+	}
+	if err := a.checkSignedHosts(&cfg); err != nil {
 		fail(err)
 	}
 	// Checked last, so a route with another mistake is refused for that one first (ADR 0102).

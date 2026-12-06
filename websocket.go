@@ -139,6 +139,10 @@ const (
 const (
 	// CloseNormal (1000): the purpose of the connection is fulfilled.
 	CloseNormal uint16 = ws.CloseNormal
+	// CloseUnauthorized (4401): the credential that opened the socket is no longer good: the User
+	// signed out (Sessions.RevokeOwner sends it), was disabled, or the token expired (Socket.CloseAt
+	// at the token's exp). A client does not reconnect with the same credential.
+	CloseUnauthorized uint16 = 4401
 	// CloseGoingAway (1001): the server is going away; Shutdown sends it to every socket.
 	CloseGoingAway uint16 = ws.CloseGoingAway
 	// CloseUnsupportedData (1003): the socket takes no message of this kind; sent for any message
@@ -273,6 +277,39 @@ func (s *Socket[Out]) Close(status uint16, reason string) error {
 		return ErrSocketClosed
 	}
 	return s.c.W.Close(status, reason)
+}
+
+// CloseAt closes the socket as Close does when the app's clock (Options.Clock) reaches t, and at
+// once when t has passed. A socket is authenticated once, at the handshake, so a socket that
+// outlives its credential must be closed by the handler: call CloseAt with the credential's
+// expiry, as s.CloseAt(claims.ExpiresAt(), bites.CloseUnauthorized, "token expired") for a JWT,
+// and the client connects again with a new token. It checks the status and the reason as Close
+// does and returns that error at once, and ErrSocketClosed for a socket that has ended. The timer
+// exists only for a socket that calls CloseAt and is stopped when the socket ends, so a socket
+// that never calls it costs nothing. Calling it again adds a second time: the earliest closes the
+// socket. Do not call it from a message handler on every message.
+func (s *Socket[Out]) CloseAt(t time.Time, status uint16, reason string) error {
+	if s == nil || s.c.W == nil {
+		return ErrSocketClosed
+	}
+	w := s.c.W
+	if !ws.ServerCloseCode(status) {
+		return ws.ErrCloseStatus
+	}
+	if len(reason) > 123 {
+		return ws.ErrControlTooLong
+	}
+	if !utf8.ValidString(reason) {
+		return errors.New("bites: a close reason must be valid UTF-8")
+	}
+	clk := w.Clock()
+	d := t.Sub(clk.Now())
+	if d <= 0 {
+		return w.Close(status, reason)
+	}
+	timer := clk.AfterFunc(d, func() { _ = w.Close(status, reason) })
+	w.Join(timer, func(*engine.WS) { timer.Stop() })
+	return nil
 }
 
 // Context is cancelled when the socket starts to close.
@@ -718,7 +755,7 @@ func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context
 	if int64(cfg.maxMessage) > a.limits.ReassemblyBudget {
 		fail(refusalf("MaxMessage is %d bytes, above the app's reassembly budget of %d bytes (Limits.ReassemblyBudget), so a message of that size could never be assembled: lower MaxMessage or raise the budget", cfg.maxMessage, a.limits.ReassemblyBudget))
 	}
-	c := &compiler{a: a, method: "GET", params: patternParams(full), cfg: cfg, browserOpened: true}
+	c := &compiler{a: a, method: "GET", params: patternParams(full), nPrefix: len(patternParams(prefix)), cfg: cfg, browserOpened: true}
 	in, err := c.compileInput(reflect.TypeFor[In]())
 	if err != nil {
 		fail(err)
@@ -752,6 +789,9 @@ func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context
 	wr.validate = validatorOf[In](in)
 	rt.serve = wr.serve
 	if err := a.bindMiddleware(cfg.mw, where); err != nil {
+		fail(err)
+	}
+	if err := a.checkSignedHosts(&cfg); err != nil {
 		fail(err)
 	}
 	if err := cfg.statesPolicy(howRoute); err != nil {
@@ -885,7 +925,7 @@ func (rt *wsRoute[In, Out, Msg]) serve(a *App, ex *engine.Exchange, ps *router.P
 		return
 	}
 	origin, bad := originOf(ex)
-	if bad || (origin != "" && !p.origin.allows(origin, string(head.Host), a.proxies.forwardedHost(ex))) {
+	if bad || (origin != "" && !p.origin.allows(origin, string(head.Host), a.proxies.forwardedHost(ex, a.hosts))) {
 		problem(ex, 403, "WebSocket route "+p.pattern+": the Origin of this handshake is not allowed")
 		return
 	}

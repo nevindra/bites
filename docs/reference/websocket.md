@@ -129,6 +129,25 @@ func (s *Socket[Out]) Close(status uint16, reason string) error
 
 Close starts the close handshake with a status and a reason. The status must be one a server may send (1000 to 1003, 1007 to 1014, 3000 to 4999; the [named ones](#closenormal) are constants) and the reason at most 123 bytes of UTF-8; otherwise it returns an error and leaves the socket open. Later sends fail with `ErrSocketClosed`; the connection ends when the client answers or after five seconds.
 
+### `Socket.CloseAt`
+
+```go
+func (s *Socket[Out]) CloseAt(t time.Time, status uint16, reason string) error
+```
+
+CloseAt closes the socket as [`Close`](#socketclose) does when the app's clock (`Options.Clock`) reaches `t`, and at once when `t` has passed. A socket is authenticated once, at the handshake, so a socket that outlives its credential must be closed by the handler: call `CloseAt` with the credential's expiry and [`CloseUnauthorized`](#closeunauthorized), and the client connects again with a new token. The status and reason are checked as `Close` checks them and the error is returned at once; a socket that has ended returns `ErrSocketClosed`. The timer exists only for a socket that calls `CloseAt` and is stopped when the socket ends. A second call adds a second time, and the earliest closes the socket.
+
+```go
+func joinWithToken(ctx context.Context, in struct{ Claims TokenClaims }, s *bites.Socket[Frame]) (bites.SendOnly, error) {
+	if err := s.CloseAt(in.Claims.ExpiresAt(), bites.CloseUnauthorized, "token expired"); err != nil {
+		return bites.SendOnly{}, err
+	}
+	return bites.SendOnly{}, nil
+}
+```
+
+Guide: [WebSockets](../guide/websockets.md). Decision: [ADR 0047](../adr/0047-a-socket-is-a-handle-and-a-topic-is-a-broadcast.md).
+
 ### `Socket.Context`
 
 ```go
@@ -211,6 +230,10 @@ const CloseNormal uint16 = 1000
 ```
 
 CloseNormal (1000): the purpose of the connection is fulfilled. The close statuses of RFC 6455 that the framework itself sends have a name, for [`Socket.Close`](#socketclose), [`CloseError`](#closeerror), [`realtime.SocketOwners.Close`](./realtime.md#realtimesocketownersclose) and a comparison with `CloseInfo.Status`; they are typed `uint16`, so they pass where a status goes. Any other status a server may send (1000 to 1003, 1007 to 1014, 3000 to 4999) is written as its number.
+
+### `CloseUnauthorized`
+
+`CloseUnauthorized` (4401): the credential that opened the socket is no longer good: the User signed out (`Sessions.RevokeOwner` sends it), was disabled, or the token expired (`Socket.CloseAt` at the token's `exp`). A client does not reconnect with the same credential.
 
 ### `CloseGoingAway`
 

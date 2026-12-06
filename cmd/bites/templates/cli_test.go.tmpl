@@ -44,6 +44,7 @@ func readyEnv(url string) []string {
 		"APP_SESSION_KEY=" + strings.Repeat("ab", 32),
 		"APP_SIGN_KEY=" + strings.Repeat("cd", 32),
 		"APP_ORIGINS=https://app.example.com",
+		"APP_HOSTS=api.example.com",
 		"APP_RESET_PAGE=https://app.example.com/reset-password",
 		"APP_VERIFY_PAGE=https://app.example.com/verify-email",
 [[- end]]
@@ -158,6 +159,7 @@ func TestCheckReportsTheFindingsOfTheDevelopmentDefaultsOnItsOwnLinesAndExitsWit
 		"APP_TRUSTED_PROXIES (-trusted-proxies): is not set",
 [[- if .Auth]]
 		`APP_ORIGINS (-origins): "http://localhost:3000" is not an https origin`,
+		"APP_HOSTS (-hosts): lists localhost",
 		`APP_RESET_PAGE (-reset-page): "http://localhost:3000/reset-password" is not an https URL`,
 		`APP_VERIFY_PAGE (-verify-page): "http://localhost:3000/verify-email" is not an https URL`,
 		"deliverReset (jobs.go): still only logs",

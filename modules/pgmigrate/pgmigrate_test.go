@@ -47,6 +47,9 @@ func newWorld(t *testing.T) *world {
 	t.Helper()
 	u := os.Getenv("BITES_PG_URL")
 	if u == "" {
+		if os.Getenv("CI") != "" {
+			t.Fatal("CI is set, so a missing service is a failure and not a skip: " + "BITES_PG_URL names no Postgres, so this test that needs one is skipped; for example BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres")
+		}
 		t.Skip("BITES_PG_URL names no Postgres, so this test that needs one is skipped; for example BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres")
 	}
 	pool, err := pgxpool.New(ctx, u)
@@ -201,5 +204,62 @@ func TestADatabaseAheadOfTheCodeIsLeftAsItIs(t *testing.T) {
 	}
 	if n := len(w.recorded(s.Name)); n != 2 {
 		t.Fatalf("%d versions recorded, want the 2 left as they were", n)
+	}
+}
+
+func TestAVersionMarkedNoTransactionRunsAloneAndIsRecorded(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	s := migrate.Set{Name: "test/" + w.name, Migrations: []migrate.Migration{
+		{Version: 1, SQL: `CREATE TABLE ` + w.name + `_a (n int)`},
+		{Version: 2, SQL: pgmigrate.NoTransaction + "\nCREATE INDEX CONCURRENTLY IF NOT EXISTS " + w.name + `_a_n_idx ON ` + w.name + `_a (n)`},
+	}}
+	if err := pgmigrate.Run(ctx, w.pool, s); err != nil {
+		t.Fatal(err)
+	}
+	var valid bool
+	if err := w.pool.QueryRow(ctx, `SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = $1`, w.name+"_a_n_idx").Scan(&valid); err != nil || !valid {
+		t.Fatalf("the index of version 2 is not built and valid: %v, %v", valid, err)
+	}
+	if n := len(w.recorded(s.Name)); n != 2 {
+		t.Fatalf("%d versions recorded, want 2", n)
+	}
+}
+
+func TestAVersionMarkedNoTransactionIsRefusedOnADBThatIsNotOneConnection(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	s := migrate.Set{Name: "test/" + w.name, Migrations: []migrate.Migration{
+		{Version: 1, SQL: pgmigrate.NoTransaction + "\nSELECT 1"},
+	}}
+	tx, err := w.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	err = pgmigrate.Run(ctx, tx, s)
+	if err == nil || !strings.Contains(err.Error(), "not one connection") {
+		t.Fatalf("Run on a transaction returned %v; want it to say what to give", err)
+	}
+}
+
+func TestARunOnAppliedSetsWritesNothingSoAReadOnlyTransactionSucceeds(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	s := w.set()
+	if err := pgmigrate.Run(ctx, w.pool, s); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := w.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if err := pgmigrate.Run(ctx, tx, s); err != nil {
+		t.Fatalf("a Run on a database already at the set's version wrote something: %v", err)
+	}
+	s.Migrations = append(s.Migrations, migrate.Migration{Version: 3, SQL: `SELECT 1`})
+	if err := pgmigrate.Run(ctx, tx, s); err == nil {
+		t.Fatal("a Run on a read-only transaction applied a version it could not write")
 	}
 }

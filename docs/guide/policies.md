@@ -63,7 +63,7 @@ func isAdmin(_ context.Context, u User) error {
 
 ## A shared secret is a policy
 
-A key that one caller holds, a job runner or a partner, is a policy of its own: `bites.APIKey("X-API-Key", key)` or `bites.BearerToken(token)`. Both take a [`Secret`](../reference/security.md#secret) the application keeps outside its source.
+A key that one caller holds, a job runner or a partner, is a policy of its own: `bites.APIKey("X-API-Key", key)` or `bites.BearerToken(token)`. Both take a [`Secret`](../reference/security.md#secret) the application keeps outside its source. To rotate it, pass the new secret and then the old one (`bites.APIKey("X-API-Key", next, previous)`), and drop the old one when the caller has switched.
 
 - A request without the key is a 401 with the challenge.
 - A different key is a 401.
@@ -141,9 +141,68 @@ A Router can be closed further, never opened. `Require` on a Router adds a polic
 
 A route that must be open under a closed prefix, such as `POST /admin/sign-in`, is added to `app.Public().Group("/admin")`. The prefix may be the same, and the two Routers are independent.
 
+## An object in the path
+
+A group prefix may hold a wildcard. Every route under it has that path parameter, and a Provider of the group reads it. A policy asks for the type the Provider made, so it decides about the object for every route under the prefix:
+
+<!-- compiles: decls -->
+```go
+type Org struct{ Name string }
+
+var orgMembers = map[string][]int64{"acme": {1, 2}, "globex": {3}}
+
+func loadOrg(ctx context.Context, d struct {
+	Name string `path:"org"`
+}) (Org, error) {
+	if _, ok := orgMembers[d.Name]; !ok {
+		return Org{}, bites.NotFound("no such organisation")
+	}
+	return Org{Name: d.Name}, nil
+}
+
+func isMember(ctx context.Context, d struct {
+	User User
+	Org  Org
+}) error {
+	if !slices.Contains(orgMembers[d.Org.Name], d.User.ID) {
+		return bites.Forbidden("you are not a member of %s", d.Org.Name)
+	}
+	return nil
+}
+
+type ShowProject struct {
+	Org Org
+	ID  int64 `path:"id"`
+}
+
+func showProject(ctx context.Context, in ShowProject) (string, error) {
+	return in.Org.Name + "/" + strconv.FormatInt(in.ID, 10), nil
+}
+```
+
+<!-- compiles: body -->
+```go
+org := app.Require(bites.Authenticated[User]()).Group("/orgs/{org}")
+org.Provide(loadOrg)
+member := org.Require(bites.Allow(isMember))
+member.Get("/projects/{id}", showProject) // GET /orgs/{org}/projects/{id}
+```
+
+A member of `acme` gets 200 on `/orgs/acme/projects/7`. The same user gets 403 on `/orgs/globex/projects/7`, and the handler does not run. A handler under `member` cannot skip the check.
+
+Notice:
+
+- The Provider reads `path:"org"` in its bundle. The group's prefix must hold that name, or `Provide` panics.
+- The Input does not declare `org`. It may, with `path:"org"`, and gets the same value.
+- A policy never reads the path. It asks for `Org`.
+- `loadOrg` runs once a request, before the policies that need `Org`. It answers 404 for an organisation that does not exist, even to a caller who is not a member. Return the same 403 for both when the organisation must stay secret.
+- The API document lists `org` as a path parameter of every route under the group.
+
+Refused at `Check`: a prefix that repeats a name (`/orgs/{org}/teams/{org}`), a route pattern that repeats one, and a wildcard that takes the rest of the path (`/files/{rest...}`) in a prefix.
+
 ## When the check needs the resource
 
-A policy runs before the Input is decoded. It cannot read the path or the body, and it cannot load the post a route is about.
+A policy runs before the Input is decoded. It cannot read the path or the body. For an object the whole prefix names, use a Provider as above. For a resource one route loads, the handler decides.
 
 "Only the author may delete a post" is decided in two places. The route states the policy that needs no post (signed in). The handler, once it has loaded the post, returns `Forbidden`:
 
@@ -175,7 +234,7 @@ posts := &Posts{authors: map[int64]int64{}}
 app.Require(bites.Authenticated[User]()).Delete("/posts/{id}", posts.Delete)
 ```
 
-A `path` tag or a `Body` in a policy's dependencies is refused with the same advice. Return `NotFound` instead of `Forbidden` when a caller should not learn that the post exists.
+A `path` tag or a `Body` in a policy's dependencies is refused, with the advice to ask for the type a Provider made. Return `NotFound` instead of `Forbidden` when a caller should not learn that the post exists.
 
 ## What runs first
 
@@ -196,7 +255,7 @@ A `Static` route runs its policy before it looks for the file, so a denied clien
 
 ## Testing with a policy
 
-Swap who the policy sees, not the policy. Replace the `User` Provider for the Router of the test with [`Router.Provide`](../reference/providers.md#routerprovide), and the application's own policy decides about the fake:
+Swap who the policy sees, not the policy. Replace the `User` Provider with [`Router.Provide`](../reference/providers.md#routerprovide) before the Router takes the policy, and the application's own policy decides about the fake:
 
 <!-- compiles: decls -->
 ```go
@@ -207,12 +266,14 @@ func adminRoutes(r *bites.Router) {
 
 <!-- compiles: body -->
 ```go
-asAdmin := app.Require(bites.Allow(isAdmin)).Group("/admin")
-asAdmin.Provide(func(context.Context, struct{}) (User, error) {
+r := app.Public().Group("/admin")
+r.Provide(func(context.Context, struct{}) (User, error) {
 	return User{ID: 1, Admin: true}, nil
 })
-adminRoutes(asAdmin)
+adminRoutes(r.Require(bites.Allow(isAdmin)))
 ```
+
+A `Provide` called after the policy's Router was made, on that Router or on one under it, replaces nothing the policy sees and is refused at `Check`: it would change who the policy lets in. To give a policy a different `User`, call `Provide` on the Router before `Require`.
 
 A test of something else, a handler's answers or a limit, adds its routes to `app.Public()`. There is no way to replace a policy: replacing one is a way to open a route.
 

@@ -15,7 +15,7 @@ handler returns error    the nearest StatusError or HasStatus in the chain -> it
                          no status in the chain -> the app's Options.ErrorMapper functions, in order, for a foreign error type
                          still none -> 500, no message, logged
 client left              nothing written, logged as abandoned
-Timeout(d) route option   waits for the handler, then 503
+Timeout(d) route option   waits for the handler, then 503 unless it returned a success
 request id               "request_id" as the last member, when a middleware set one
 ```
 
@@ -33,7 +33,7 @@ The shape of the body is taken from Huma. The reason for one shape is that, for 
 
 6. **A module error that blames the client carries a status; one that blames the application's code does not.** `pg.ErrNotFound` is a 404, `storage.ErrTooLarge` a 413, `pgjobs.ErrNotFound` a 404 and `ErrRunning` a 409, so a handler returns them as they are, with a detail that names no key, value or SQL. `password.ErrEmpty` and `password.ErrTooLong` carry none on purpose: reaching `Hash` with such a value means the Input did not bound the field, which is the application's bug and a loud 500, and the module imports no bites package. [ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)
 7. **When the context was cancelled because the client left, nothing is written and nothing is logged as an error.** The access log records the request as abandoned. The engine keeps it too: no 500 of its own when the handler set no answer or panicked, and the connection closes. [ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)
-8. **A timed-out handler is waited for, never abandoned.** The timeout cancels the request's own context with `context.DeadlineExceeded` as its cause, waits for the handler to return and answers 503 whatever the handler returned; a handler that ran more than twice its deadline is logged at Warn. Answering while the handler still runs would mean a second goroutine touching the request and a response written while the handler might still act. [ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)
+8. **A timed-out handler is waited for, never abandoned.** The timeout cancels the request's own context with `context.DeadlineExceeded` as its cause, waits for the handler to return and answers 503 unless the handler returned a success, which is kept and logged; a handler that ran more than twice its deadline is logged at Warn. Answering while the handler still runs would mean a second goroutine touching the request and a response written while the handler might still act. [ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)
 
 ## Decisions
 

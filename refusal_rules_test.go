@@ -575,7 +575,7 @@ func TestEveryMistakeInARuleTagIsRefusedAtRegistrationWithTheMessageWrittenForIt
 		{"lte, which bites writes max", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagLte]) },
 			"POST /x: TagLte.Body.Qty: validate:\"lte=99\": lte is not a rule bites reads: bites bounds are inclusive and have one word each: write max=99", false},
 		{"required, which a plain field already is", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagRequired]) },
-			"POST /x: TagRequired.Body.Name: validate:\"required,max=40\": required is not a rule bites reads: a plain field is required, an Opt[T] may be absent: drop required", false},
+			"POST /x: TagRequired.Body.Name: validate:\"required,max=40\": required is not a rule bites reads: a plain field must be present and an Opt[T] may be absent, so drop required, and write min=1 to refuse an empty string or list", false},
 		{"omitempty, which an Opt states", func(a *bites.App) { here(); a.Public().Get("/x", ok[TagOmitempty]) },
 			"GET /x: TagOmitempty.Sort: validate:\"omitempty,oneof=asc desc\": omitempty is not a rule bites reads: a plain field is required, an Opt[T] may be absent: drop omitempty and make the field an Opt[T] if it may be left out", false},
 		{"a rule across fields", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagCrossField]) },

@@ -80,6 +80,23 @@ type SessionOptions struct {
 	// session at most twice a MaxAge. A refresh that fails (the Store's error) is logged at Warn
 	// and the request goes on with the session it loaded.
 	RefreshAfter time.Duration
+
+	// Sockets is what closes the WebSockets of an owner when Sessions.RevokeOwner ends the owner's
+	// sessions (ADR 0056): a *realtime.SocketOwners, the one the routes Add their sockets to, so
+	// "sign out everywhere" and a disabled User end the sockets a session opened, which are
+	// authenticated once, at the handshake. Nil closes none: a socket then lives until its client
+	// or the server ends it. It needs a T with a SessionOwner method, as RevokeOwner does, and is
+	// refused without one.
+	Sockets SocketCloser
+}
+
+// SocketCloser closes the open WebSockets of one owner, on every instance of the app. A
+// *realtime.SocketOwners is one: give it as SessionOptions.Sockets and Sessions.RevokeOwner closes
+// the owner's sockets with CloseUnauthorized (4401) after it ends the sessions. The owner is the
+// string the routes gave SocketOwners.Add, the same SessionOwner returns. It returns how many
+// sockets of this instance it closed.
+type SocketCloser interface {
+	Close(owner string, status uint16, reason string) (int, error)
 }
 
 // SessionStore keeps sessions on the server (Redis, Postgres), for sessions too large for a
@@ -140,6 +157,7 @@ type Sessions[T any] struct {
 	attrs  int       // the length of the Set-Cookie value of an empty session cookie
 	store  SessionStore
 	ostore OwnerSessionStore // store, when T states an owner; nil otherwise
+	socks  SocketCloser      // SessionOptions.Sockets, closed by RevokeOwner; nil for none
 	owner  func(T) string    // T's SessionOwner, nil when T states none
 	slide  time.Duration     // SessionOptions.RefreshAfter; zero for none
 	label  string            // "NewSessions[Login]", the verb of every refusal, log line and 500 of these sessions
@@ -411,6 +429,17 @@ func NewSessions[T any](app *App, o SessionOptions) *Sessions[T] {
 		}
 		s.owner, s.ostore = owner, os
 	}
+	if o.Sockets != nil {
+		if s.ostore == nil {
+			refuseMiddleware(fn, "SessionOptions.Sockets is set but %s states no owner (a SessionOwner method), so RevokeOwner, the only call that closes them, cannot be used: add func (%[1]s) SessionOwner() string and a Store that implements OwnerSessionStore, or drop Sockets", typeLabel(t))
+		}
+		s.socks = o.Sockets
+	}
+	if o.SameSite == NoSameSite {
+		app.mu.Lock()
+		app.crossSite = true
+		app.mu.Unlock()
+	}
 	s.name = name
 	s.cookie = SetCookie{Name: name, Path: path, Domain: o.Domain, SameSite: o.SameSite, NotSecure: o.NotSecure}
 	s.aad = []byte(name)
@@ -466,7 +495,9 @@ func ownerMethod[T any](fn string) (func(T) string, bool) {
 }
 
 // RevokeOwner ends every session of owner at once and returns how many it ended: "sign out
-// everywhere", and a User who has been disabled. It needs a T with a SessionOwner method and a
+// everywhere", and a User who has been disabled. When SessionOptions.Sockets is set it then closes
+// the owner's WebSockets with CloseUnauthorized (4401), on every instance; if that fails the
+// sessions are ended already and the error says the sockets may still be open. It needs a T with a SessionOwner method and a
 // Store that is an OwnerSessionStore, which NewSessions checked; it returns an error for a T
 // without SessionOwner, and for an empty owner, which names no one. A browser that still holds
 // the cookie of an ended session is a new session on its next request. A request that
@@ -480,7 +511,14 @@ func (s *Sessions[T]) RevokeOwner(ctx context.Context, owner string) (int, error
 	if owner == "" {
 		return 0, errors.New("bites: RevokeOwner was given an empty owner, which names no one: pass the id of the User whose sessions end")
 	}
-	return s.ostore.DeleteOwner(ctx, owner, "")
+	n, err := s.ostore.DeleteOwner(ctx, owner, "")
+	if err != nil || s.socks == nil {
+		return n, err
+	}
+	if _, err := s.socks.Close(owner, CloseUnauthorized, "signed out"); err != nil {
+		return n, fmt.Errorf("bites: RevokeOwner ended %d sessions of %q, but closing the owner's sockets failed, so some may still be open: %w", n, owner, err)
+	}
+	return n, nil
 }
 
 // load is the Provider of Session[T]. It opens the request's session cookie and answers its

@@ -588,7 +588,7 @@ func TestACSVKeySentTwiceIsA400SentMoreThanOnce(t *testing.T) {
 }
 
 type CSVHeaderIn struct {
-	XIDs  []int  `header:"X-Ids,comma"`
+	XIDs  []int  `header:"X-Ids"`
 	Stage Stages `query:"stage,comma" validate:"min=1,max=2,dive,oneof=won lost open"`
 }
 
@@ -614,7 +614,7 @@ func TestTheAPIDocumentDescribesACSVQueryAsAnArrayInFormStyleWithoutExplode(t *t
 		app.Public().Get("/h", func(context.Context, CSVHeaderIn) (struct{}, error) { return struct{}{}, nil })
 	})
 	doc := srv.Do(bitetest.Request{Method: "GET", Target: "/openapi.json"}).Text()
-	for _, want := range []string{`"explode":false`, `"style":"form"`, `"style":"simple"`, `"type":"array"`} {
+	for _, want := range []string{`"explode":false`, `"style":"form"`, `"type":"array"`} {
 		if !strings.Contains(doc, want) {
 			t.Errorf("the document lacks %s", want)
 		}
@@ -730,8 +730,8 @@ func TestACSVParameterIsDocumentedAsAnArrayOfItsElementsWithTheItemsBound(t *tes
 	if s := schema(named); s["type"] != "array" || s["minItems"] != float64(1) || s["maxItems"] != float64(2) {
 		t.Errorf("a named CSV states its Items bound: %v", named)
 	}
-	if h := param("/h", "X-Ids"); schema(h)["type"] != "array" || h["style"] != "simple" {
-		t.Errorf("a header CSV is a simple array: %v", h)
+	if h := param("/h", "X-Ids"); schema(h)["type"] != "array" || h["style"] != nil {
+		t.Errorf("a header list is an array in the default (simple) style: %v", h)
 	}
 }
 
