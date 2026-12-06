@@ -431,12 +431,24 @@ func TestBeforeShutdownRunsAfterReadinessFailsAndBeforeTheShutdownDelayAndTheLis
 	done := make(chan error, 1)
 	go func() { done <- bites.ShutdownForTest(app, shutdownCtx(t)) }()
 	// The two probes' connections keep read deadlines on clk until the server has closed them,
-	// after Do returns; once they are closed the only timer left to wait for is the delay's.
+	// after Do returns. The delay's timer is then not the only one left: the engine's watchdog of
+	// the default handler deadline, armed by the probes, waits up to Limits.HandlerTimeout. So the
+	// clock moves 5 s at a time until Shutdown returns, whichever timer is pending first.
 	svcWithin(t, "BeforeShutdown", func() { <-probed })
 	srv.WaitEnded()
-	svcEventually(t, "the delay", func() bool { return clk.Pending() > 0 })
-	clk.Advance(5 * time.Second)
-	if err := <-done; err != nil {
+	var err error
+	svcEventually(t, "Shutdown, the delay passed", func() bool {
+		select {
+		case err = <-done:
+			return true
+		default:
+		}
+		if clk.Pending() > 0 {
+			clk.Advance(5 * time.Second)
+		}
+		return false
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	if ready != 503 || other != 200 || delayStarted != 0 {
@@ -1050,8 +1062,18 @@ func TestAPanicInTheCallAtStartOfAnEveryIsRecoveredAndTheLoopContinues(t *testin
 		return nil
 	}, func(o *bites.Options) { o.Logger = log })
 	svcEventually(t, "the Error", func() bool { return strings.Contains(lb.String(), "level=ERROR") })
-	tick(t, clk, time.Minute)
-	svcEventually(t, "the interval call", func() bool { return runs.Load() == 2 })
+	// The Error is logged inside the call's recovery, before the call has returned: a minute given
+	// then can land while the call at start is still returning, and the loop counts that tick as
+	// missed and arms the next one. So the clock moves a minute at a time until the interval call
+	// comes, which is what this test holds: the loop goes on after the panic.
+	svcEventually(t, "the interval call", func() bool {
+		if runs.Load() < 2 {
+			if _, ok := clk.Next(); ok {
+				clk.Advance(time.Minute)
+			}
+		}
+		return runs.Load() >= 2
+	})
 }
 
 func TestStopDuringTheCallAtStartCancelsItsContextAndWaitsForIt(t *testing.T) {

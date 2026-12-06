@@ -16,6 +16,19 @@ env:
 jobs:
   core:
     runs-on: ubuntu-latest
+    services:
+      # The test of bites new runs the generated application's own tests, which need Postgres.
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: pg
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

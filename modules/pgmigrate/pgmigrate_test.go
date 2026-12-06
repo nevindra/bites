@@ -227,7 +227,10 @@ func TestAVersionMarkedNoTransactionRunsAloneAndIsRecorded(t *testing.T) {
 }
 
 func TestAVersionMarkedNoTransactionIsRefusedOnADBThatIsNotOneConnection(t *testing.T) {
-	t.Parallel()
+	// Not parallel: this test holds a transaction open while Run waits for the one migration lock,
+	// and a parallel test running CREATE INDEX CONCURRENTLY under that lock waits for every open
+	// transaction to end, so the two wait on each other until the test binary times out (seen on
+	// CI, 2026-12-06). A test that is not parallel runs before the parallel ones start.
 	w := newWorld(t)
 	s := migrate.Set{Name: "test/" + w.name, Migrations: []migrate.Migration{
 		{Version: 1, SQL: pgmigrate.NoTransaction + "\nSELECT 1"},

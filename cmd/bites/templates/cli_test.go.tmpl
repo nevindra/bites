@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,12 +15,24 @@ import (
 	"[[.Core]]/modules/pgjobs"
 )
 
+// oneCommand keeps the commands these tests run one at a time, as one process runs one command: a
+// command opens the app's pool, and pg refuses a second checked pool for one database in a process,
+// so two commands at once in this test binary would refuse each other.
+var oneCommand sync.Mutex
+
+// runCommand is run, one command at a time.
+func runCommand(ctx context.Context, args, env []string, stdout, stderr io.Writer) int {
+	oneCommand.Lock()
+	defer oneCommand.Unlock()
+	return run(ctx, args, env, stdout, stderr)
+}
+
 // execute runs the binary's arguments as main does, with the environment env, and answers the exit
 // code and what it wrote.
 func execute(t *testing.T, env []string, args ...string) (code int, stdout, stderr string) {
 	t.Helper()
 	var out, errOut bytes.Buffer
-	code = run(context.Background(), args, env, &out, &errOut)
+	code = runCommand(context.Background(), args, env, &out, &errOut)
 	return code, out.String(), errOut.String()
 }
 
@@ -288,6 +302,8 @@ func TestEachRoleServesUntilItsContextEndsAndExitsWith0(t *testing.T) {
 		t.Run(role, func(t *testing.T) {
 			t.Parallel()
 			d := testDeps(t)
+			oneCommand.Lock() // before the timeout starts, so a role waiting its turn keeps its second
+			defer oneCommand.Unlock()
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			var out, errOut bytes.Buffer
