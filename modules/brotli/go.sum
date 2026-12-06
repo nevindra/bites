@@ -1,6 +1,6 @@
 github.com/andybalholm/brotli v1.2.7 h1:UgafRPGMam5ySHfRkhthMqOFA6IFoeF3D7mWIDLjG5A=
 github.com/andybalholm/brotli v1.2.7/go.mod h1:rzTDkvFWvIrjDXZHkuS16NPggd91W3kUSvPlQ1pLaKY=
-github.com/nevindra/bites v0.0.0-20261206115600-e814b58c0e97 h1:n3IsTAjo0346J66olza1ZgIFT2HO1wW2r4j8yrs1zcc=
-github.com/nevindra/bites v0.0.0-20261206115600-e814b58c0e97/go.mod h1:BjscC/y+88qZ08G6C+FAeQal/+5KFFOHJMHzE7YhmZw=
+github.com/nevindra/bites v0.0.0-20261206143306-804ea860b424 h1:zx0O+pyChVmAypxYR4LO6cKbnQB8sNaMye3zfMZy3Xg=
+github.com/nevindra/bites v0.0.0-20261206143306-804ea860b424/go.mod h1:BjscC/y+88qZ08G6C+FAeQal/+5KFFOHJMHzE7YhmZw=
 github.com/xyproto/randomstring v1.0.5 h1:YtlWPoRdgMu3NZtP45drfy1GKoojuR7hmRcnhZqKjWU=
 github.com/xyproto/randomstring v1.0.5/go.mod h1:rgmS5DeNXLivK7YprL0pY+lTuhNQW3iGxZ18UQApw/E=

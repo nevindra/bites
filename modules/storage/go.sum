@@ -1,4 +1,4 @@
-github.com/nevindra/bites v0.0.0-20261206115600-e814b58c0e97 h1:n3IsTAjo0346J66olza1ZgIFT2HO1wW2r4j8yrs1zcc=
-github.com/nevindra/bites v0.0.0-20261206115600-e814b58c0e97/go.mod h1:BjscC/y+88qZ08G6C+FAeQal/+5KFFOHJMHzE7YhmZw=
-github.com/nevindra/bites/modules/httpclient v0.0.0-20261206115600-e814b58c0e97 h1:9iDkA6+RlGixV4JE2/Kh6Fxv91ElfGLvSCpQtP4o0nY=
-github.com/nevindra/bites/modules/httpclient v0.0.0-20261206115600-e814b58c0e97/go.mod h1:ZwhTI3HnS3nJkaZwrQX08XRqJEYAvMzKPBx+yDmcKgo=
+github.com/nevindra/bites v0.0.0-20261206143306-804ea860b424 h1:zx0O+pyChVmAypxYR4LO6cKbnQB8sNaMye3zfMZy3Xg=
+github.com/nevindra/bites v0.0.0-20261206143306-804ea860b424/go.mod h1:BjscC/y+88qZ08G6C+FAeQal/+5KFFOHJMHzE7YhmZw=
+github.com/nevindra/bites/modules/httpclient v0.0.0-20261206143306-804ea860b424 h1:GNF0k2qXF+mQNxgv9lx0J/IrbtE7aRu0VJvo/z8CLD4=
+github.com/nevindra/bites/modules/httpclient v0.0.0-20261206143306-804ea860b424/go.mod h1:4utWE5HponVYvi5G1G9T/+fw4us+UF4+1gHbG481lS0=

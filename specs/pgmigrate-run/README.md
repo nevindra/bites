@@ -2,9 +2,9 @@
 
 **MigrateRun.tla models the instances of an application that start together and each call `pgmigrate.Run` on one database (an app calls it through `Pool.Migrate` of its `pg.Pool`, which opens a connection of its own with no statement_timeout and runs `Run` on it), under READ COMMITTED, so that none fails on another's work ([ADR 0098](../../docs/adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 455322e (2026-12-06)
+Last verified against the code: 804ea86 (2026-12-06)
 
-Verified against the working-tree change of 2026-12-06 that logs through the app's logger (the commit holding it does not exist yet; move the line above to it). Every `slog.Default()` in `modules/pgmigrate/pgmigrate.go` became `bites.Logger(ctx)`, which is the app's logger on a Service's life context and `slog.Default` elsewhere. It changes where a line is written and nothing about which instance holds the lock, what it reads or what it applies, so the model is unchanged.
+Verified against the working-tree change of 2026-12-06 that logs through the app's logger. Every `slog.Default()` in `modules/pgmigrate/pgmigrate.go` became `bites.Logger(ctx)`, which is the app's logger on a Service's life context and `slog.Default` elsewhere. It changes where a line is written and nothing about which instance holds the lock, what it reads or what it applies, so the model is unchanged.
 
 Sources: `modules/pgmigrate/pgmigrate.go` (Run, step, applied, upToDate, stepRetrying, outsideTransaction), `modules/pg/open.go` (Pool.Migrate)
 

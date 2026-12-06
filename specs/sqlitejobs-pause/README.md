@@ -2,9 +2,9 @@
 
 **SqlitePause.tla models `Queue.Pause` and `Queue.Resume` of a queue racing the claims of every process on the SQLite file, so that once Pause has returned no claim of the queue commits a job until Resume ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0122](../../docs/adr/0122-sqlite-is-a-module-of-its-own-with-pgs-shape-over-database-sql-and-modernc.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 455322e (2026-12-06)
+Last verified against the code: 804ea86 (2026-12-06)
 
-Verified against the working-tree change of 2026-12-06 (the commit holding it does not exist yet; move the line above to it). `Queue.Pause` and `Queue.Resume` take a `sqlite.DB`, the pool or the caller's transaction, and `Pause` reports whether the queue was paused already, keeping that pause's time and reason (`qPause` gained `WHERE paused_at IS NULL RETURNING 1`); `qCounts` counts the due jobs. The model's `Pause` and `Resume` are each one step, which is the commit of the statement's transaction: a transaction of the caller's holds the write lock from the statement to its end, so the claims are serialized with its commit as with the pool's. The conformance test now pauses and resumes in a transaction of the operator's and commits it. The model is unchanged.
+Verified against the working-tree change of 2026-12-06. `Queue.Pause` and `Queue.Resume` take a `sqlite.DB`, the pool or the caller's transaction, and `Pause` reports whether the queue was paused already, keeping that pause's time and reason (`qPause` gained `WHERE paused_at IS NULL RETURNING 1`); `qCounts` counts the due jobs. The model's `Pause` and `Resume` are each one step, which is the commit of the statement's transaction: a transaction of the caller's holds the write lock from the statement to its end, so the claims are serialized with its commit as with the pool's. The conformance test now pauses and resumes in a transaction of the operator's and commits it. The model is unchanged.
 
 Sources: `modules/sqlitejobs/sqlitejobs.go`, `modules/sqlitejobs/service.go` (Queue.claim), `modules/sqlitejobs/admin.go` (Queue.Pause, Queue.Resume)
 

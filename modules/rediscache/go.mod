@@ -3,8 +3,8 @@ module github.com/nevindra/bites/modules/rediscache
 go 1.27
 
 require (
-	github.com/nevindra/bites v0.0.0-20261206115600-e814b58c0e97
-	github.com/nevindra/bites/modules/cache v0.0.0-20261206115600-e814b58c0e97
+	github.com/nevindra/bites v0.0.0-20261206143306-804ea860b424
+	github.com/nevindra/bites/modules/cache v0.0.0-20261206143306-804ea860b424
 	github.com/redis/go-redis/v9 v9.23.0
 )
 
